@@ -65,6 +65,13 @@ dd if=/dev/random of=/mnt/s/data/film bs=1m count=40 2>/dev/null; dd if=/dev/ran
 cd /; srcend
 """
 CHANGE = r""". /tmp/t/help.sh; src rw $1 || exit 1; echo two > /mnt/s/usr/local/fsb/second; rm /mnt/s/usr/local/fsb/big; srcend"""
+# The disk $1 as the installer makes it for UEFI too: an EFI partition, from the swap partition's room.
+EFI = r""". /tmp/t/help.sh; swap=$(gpart show -p $1 | awk '$4 == "freebsd-swap" { print $3; exit }'); n=${swap##*p}; [ -n "$n" ] || exit 1
+src rw $1 || exit 1; mkdir -p /mnt/s/boot/efi /tmp/e; if [ $K = zfs ]; then e=/dev/gpt/efiboot0; else e=/dev/${1}p9; fi
+printf '%s\t/boot/efi\tmsdosfs\trw\t2\t2\n' $e >>/mnt/s/etc/fstab; cp /mnt/s/boot/loader.efi /tmp/loader.efi; srcend || exit 1
+gpart delete -i $n $1 && gpart add -t efi -s 260m -i 9 -l efiboot0 $1 && gpart add -t freebsd-swap -i $n $1 || exit 1
+newfs_msdos -F 32 -c 1 /dev/${1}p9 >/dev/null 2>&1 && mount -t msdosfs /dev/${1}p9 /tmp/e && mkdir -p /tmp/e/EFI/freebsd /tmp/e/EFI/BOOT || exit 1
+cp /tmp/loader.efi /tmp/e/EFI/freebsd/loader.efi && cp /tmp/loader.efi /tmp/e/EFI/BOOT/BOOTX64.EFI && umount /tmp/e && gpart show -p $1"""
 # Signal $1 to the run, $3 seconds after its log says $2.
 KILL = r"""L=/var/run/bko-holt/stick-backup.log; rm -f $L; while ! grep -q "$2" $L 2>/dev/null; do sleep 0.1; done; sleep $3; kill -$1 $(cat /tmp/pid)"""
 # The files of the disk $1, listed into /tmp/$2.*.
@@ -103,7 +110,7 @@ class Bench:
         t = self.tar("programs", {"bko-holt": self.holt.read_bytes(), "rustic-bko": self.rustic.read_bytes(),
                                   "bko-stick-backup": wrap.read_bytes(), "help.sh": HELP.encode(),
                                   "plant.sh": PLANT.encode(), "change.sh": CHANGE.encode(), "list.sh": LIST.encode(),
-                                  "kill.sh": KILL.encode()})
+                                  "kill.sh": KILL.encode(), "efi.sh": EFI.encode()})
         with Vm(self.base, self.work / "prepare.log", extra=[t]) as v:
             v.shell()
             v.ok("mount -u -o rw / && mkdir -p /tmp/x && tar -xf /dev/vtbd0 -C /tmp/x")
@@ -133,12 +140,14 @@ class Bench:
         v.ok("ln -s /usr/local/fsbtest /tmp/t")
         return v
 
-    def planted(self, guest: str, name: str) -> Path:
+    def planted(self, guest: str, name: str, efi: bool = False) -> Path:
         pc = self.pc(guest, name)
         s = self.work / "tool.raw"
         sparse_copy(self.base, s)
         with self.vm(s, [pc]) as v:
             v.ok("sh /tmp/t/plant.sh vtbd0", 300)
+            if efi:
+                print(v.ok("sh /tmp/t/efi.sh vtbd0", 300), flush=True)
             v.poweroff()
         s.unlink()
         return pc
@@ -229,14 +238,17 @@ def snaps(v: Vm, tool: str = "rustic-bko --no-cache --no-progress") -> list[dict
 def restic_reads(v: Vm) -> None:
     """The restic-bko of the image, which reads a repository as stock restic does."""
     m, _ = repo(v)
-    out = v.ok(f"restic-bko --no-cache --no-lock -r {m}/repo --password-file /tmp/pw check 2>&1 | tail -3", 600)
+    out = v.ok(f"restic-bko --no-cache --no-lock -r {m}/repo --password-file /tmp/pw check --read-data 2>&1 | tail -3", 900)
     check("no errors were found" in out, f"restic check: {out}")
     v.ok(f"umount {AT}")
 
 
 def case_full(b: Bench, guest: str, mode: str) -> None:
+    """MODE: how the stick starts.  efi: the PC starts by UEFI as well; the
+    guests themselves have no EFI partition."""
     n = f"full-{guest}-{mode}"
-    pc, s = b.planted(guest, n), b.stick(n)
+    pc, s = b.planted(guest, n, mode == "efi"), b.stick(n, 16 if guest.startswith("hardened") else 10)
+    how, mode = mode, "uefi" if mode == "efi" else mode
     with b.vm(s, [pc], mode) as v:
         rc, out = v.run("bko-stick-backup --dry-run", 400)
         check(rc == 0 and "DRY RUN" in out, f"dry run: {rc}: {tail(out)}")
@@ -265,14 +277,14 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
               f"snapshots: {[(x['id'][:8], x.get('tags')) for x in l]}")
         restic_reads(v)
         v.poweroff()
-    restore(b, n, guest, s, pc, l[1]["id"], mode)
+    restore(b, n, guest, s, pc, l[1]["id"], how)
 
 
 def case_restore(b: Bench, guest: str, mode: str) -> None:
     """The last part of `full` again, with the stick and the PC it left."""
     n = f"full-{guest}-{mode}"
     pc, s = b.work / f"{n}.qcow2", b.work / f"{n}.raw"
-    with b.vm(s, [pc], mode) as v:
+    with b.vm(s, [pc], "uefi" if mode == "efi" else mode) as v:
         l = snaps(v)
         v.poweroff()
     restore(b, n, guest, s, pc, l[1]["id"], mode)
@@ -284,7 +296,7 @@ def restore(b: Bench, n: str, guest: str, s: Path, pc: Path, snap: str, mode: st
     dst = b.work / f"{n}-dst.qcow2"
     size = json.loads(subprocess.run(["qemu-img", "info", "--output=json", str(pc)], check=True, capture_output=True).stdout)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(dst), str(size["virtual-size"])], check=True)
-    with b.vm(s, [pc, dst], mode) as v:
+    with b.vm(s, [pc, dst], "uefi" if mode == "efi" else mode) as v:
         print(v.ok("sh /tmp/t/list.sh vtbd0 src", 900), flush=True)
         m, _ = repo(v)
         v.ok(f"export M={m} S={snap}")
@@ -310,12 +322,12 @@ def boots(b: Bench, n: str, dst: Path, mode: str) -> None:
     key = VMS / g / "id_ed25519"
     port = 27000 + random.randrange(500)
     log = b.work / f"{n}-boot.log"
-    sh = f"""set -u; . {Path(__file__).resolve().parents[1]}/vm-lib.sh; trap vm_halt EXIT
-VM_IMAGE={dst} VM_IMAGE_KEY={key} vm_boot {g} {port} {b.work}/{n}-boot {"--uefi --no-secure-boot" if mode == "uefi" else ""} || exit 1
-T=120 vm_ssh 'uname -a; mount -p; cat /usr/local/fsb/second; ls -lo /usr/local/fsb/flag; zpool status -x 2>/dev/null; true'"""
+    sh = f"""set -u; export WORK={Path.home()}/backotter-work; . {Path(__file__).resolve().parents[1]}/vm-lib.sh; trap vm_halt EXIT
+VM_IMAGE={dst} VM_IMAGE_KEY={key} vm_boot {g} {port} {b.work}/{n}-boot {"--uefi --no-secure-boot" if mode == "efi" else ""} || exit 1
+T=120 vm_ssh 'uname -a; mount -p; cat /usr/local/fsb/second; ls -lo /usr/local/fsb/flag; zpool status -x 2>/dev/null; sysctl machdep.bootmethod; find /boot/efi -type f -exec sha256 {{}} +; true'"""
     r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True, timeout=900)
     log.write_text(r.stdout + r.stderr)
-    print(f"== the restored disk's own system ({mode})\n" + r.stdout, flush=True)
+    print(f"== the restored disk's own system ({"UEFI" if mode == "efi" else "BIOS"})\n" + r.stdout, flush=True)
     check(r.returncode == 0 and "two" in r.stdout, f"the restored disk didn't boot: {tail(r.stdout + r.stderr)}")
 
 
@@ -451,6 +463,10 @@ def case_pull(b: Bench) -> None:
         except Exception as e:   # noqa: BLE001 - the stick holds the system too
             out = f"nothing more was said: {e}"
         print(tail(out, 1500), flush=True)
+        try:   # Said by commands that are still in memory, if they are.
+            print(v.run("ulimit -l; sysctl vm.max_user_wired; grep -a memory /var/run/bko-holt/stick-backup.log", 20)[1], flush=True)
+        except Exception as e:   # noqa: BLE001
+            print(f"no more commands: {e}", flush=True)
         check("RESULT: FAIL" in out and "the stick isn't there any more" in out, "it doesn't say that the stick is gone")
         unwritten(v)
         v.cut()

@@ -976,9 +976,10 @@ impl Run<'_> {
         layout.put("snapshot_root", root);
         let f = &self.f;
         let os = |k: &str| f.layout.str_at(&["os", k]);
-        let count = match f.before.is_empty() {
-            true => 0,
-            false => snaps::parse(&f.before)?.len() as u64,
+        let count = if f.before.is_empty() {
+            0
+        } else {
+            snaps::parse(&f.before)?.len() as u64
         };
         let url = repo.to_string_lossy();
         let by = format!("bko-stick-backup ({})", f.stick.image);

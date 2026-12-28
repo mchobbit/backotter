@@ -50,7 +50,7 @@ pub(super) fn main(o: &Opts) -> u8 {
         return no("run it as root");
     }
     sys::no_core_dumps();
-    stay_in_memory();
+    let kept = stay_in_memory();
     let host = RealHost {
         log_path: freebsd::LOG.into(),
     };
@@ -81,6 +81,9 @@ pub(super) fn main(o: &Opts) -> u8 {
         disk: None,
         source: false,
     };
+    if let Err(e) = kept {
+        pc.log(&format!("this program can't be kept in memory: {e}"));
+    }
     let end = run(&mut pc, &o);
     Real::forget();
     if let Err(e) = slice4::put_away(&pc.sys) {
@@ -164,16 +167,34 @@ fn line(stop: impl Fn() -> bool) -> Option<String> {
 
 /// This program, its libraries too, kept in memory: once the stick it runs
 /// from is pulled out, it can still close what it can, and say so.
-fn stay_in_memory() {
+fn stay_in_memory() -> std::io::Result<()> {
     #[cfg(target_os = "freebsd")]
     {
+        const MEMLOCK: i32 = 6;
         unsafe extern "C" {
             fn mlockall(flags: i32) -> i32;
+            fn getrlimit(what: i32, limit: *mut [i64; 2]) -> i32;
+            fn setrlimit(what: i32, limit: *const [i64; 2]) -> i32;
         }
-        // SAFETY: no pointer; MCL_CURRENT only.  (When it fails, nothing is
-        // lost but this.)
-        let _ = unsafe { mlockall(1) };
+        let mut was = [0i64; 2];
+        // SAFETY: a struct rlimit is two rlim_t of 64 bits, which outlive
+        // the calls; mlockall takes no pointer, and 1 is MCL_CURRENT.
+        unsafe {
+            let had = getrlimit(MEMLOCK, &raw mut was) == 0;
+            // (The limit of a console's shell may be 64 KiB.)
+            if had {
+                setrlimit(MEMLOCK, &[i64::MAX; 2]);
+            }
+            let err = (mlockall(1) != 0).then(std::io::Error::last_os_error);
+            if had {
+                setrlimit(MEMLOCK, &raw const was);
+            }
+            if let Some(e) = err {
+                return Err(e);
+            }
+        }
     }
+    Ok(())
 }
 
 /// C is killed when this program is: a rustic-bko left alone would go on, and

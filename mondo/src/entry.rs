@@ -9,7 +9,8 @@ pub const NAME_MAX: usize = 255;
 
 /// A path below the target, checked: relative, no empty, `.` or `..`
 /// component, no NUL, within Linux's limits.  Empty is the root itself.
-/// The only way to make one is `clean`, so no code past the readers sees a
+///
+/// Only `clean` makes one from a name, so no code past the readers sees a
 /// path that could leave the tree by its spelling.  (Symbolic links on the
 /// way are the opener's part: `sys::open_dir_beneath`.)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
@@ -24,31 +25,36 @@ impl RelPath {
     /// A `..` component, a NUL, or a name Linux can't hold.  `..` is never
     /// resolved: no backup of Mondo's own has one.
     pub fn clean(name: &[u8]) -> Result<Self, String> {
+        // autorewritten
         if name.is_empty() {
             return Err("an empty name".into());
         }
         if name.contains(&0) {
             return Err("a name with a NUL byte".into());
         }
-        let mut out: Vec<u8> = Vec::with_capacity(name.len().min(PATH_MAX));
-        for part in name.split(|&c| c == b'/') {
-            match part {
-                b"" | b"." => continue,
-                b".." => return Err("a name with a \"..\" component".into()),
-                p if p.len() > NAME_MAX => {
-                    return Err(format!("a name with a component over {NAME_MAX} bytes"));
-                }
-                _ => {}
+        // The limit is checked at each component, so a hostile name of any
+        // length takes little more memory than the longest good one.
+        let mut path = Vec::with_capacity(name.len().min(PATH_MAX));
+        for part in name.split(|&b| b == b'/') {
+            if part.is_empty() || part == b"." {
+                continue;
             }
-            if !out.is_empty() {
-                out.push(b'/');
+            if part == b".." {
+                return Err("a name with a \"..\" component".into());
             }
-            out.extend_from_slice(part);
-            if out.len() >= PATH_MAX {
+            if part.len() > NAME_MAX {
+                return Err(format!("a name with a component over {NAME_MAX} bytes"));
+            }
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(part);
+            // Linux counts the NUL at the end too.
+            if path.len() >= PATH_MAX {
                 return Err(format!("a name of {PATH_MAX} bytes or more"));
             }
         }
-        Ok(Self(out))
+        Ok(Self(path))
     }
 
     pub fn is_root(&self) -> bool {
@@ -64,9 +70,9 @@ impl RelPath {
         if self.is_root() {
             return None;
         }
-        Some(match self.0.iter().rposition(|&c| c == b'/') {
-            Some(i) => (&self.0[..i], &self.0[i + 1..]),
-            None => (&[], &self.0),
+        Some(match self.0.iter().rposition(|&b| b == b'/') {
+            Some(slash) => (&self.0[..slash], &self.0[slash + 1..]),
+            None => (b"", &self.0),
         })
     }
 

@@ -22,28 +22,6 @@
 
 use crate::json::Value;
 
-/// The fallbacks, in order (rescue-screens.md's open question 6).
-pub const ORDER: [Way; 3] = [Way::Zoneinfo, Way::Rule, Way::Offset];
-
-/// Where zoneinfo is on this platform.
-pub fn zoneinfo_dir() -> &'static str {
-    if cfg!(target_os = "illumos") {
-        "/usr/share/lib/zoneinfo"
-    } else {
-        "/usr/share/zoneinfo"
-    }
-}
-
-/// The most of a TZif file read.
-pub const TZIF_MAX: usize = 256 * 1024;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Way {
-    Zoneinfo,
-    Rule,
-    Offset,
-}
-
 // Howard Hinnant's algorithm, both ways.  Its years start on March 1, so
 // February 29 is a year's last day, and it counts them in eras of 400
 // years, which are all 146,097 days long.  From March on, every five
@@ -435,16 +413,43 @@ fn day_of(y: i64, d: Date) -> i64 {
     }
 }
 
+/// The fallbacks, in order (rescue-screens.md's open question 6).
+pub const ORDER: [Way; 3] = [Way::Zoneinfo, Way::Rule, Way::Offset];
+
+/// Where zoneinfo is on this platform.
+pub fn zoneinfo_dir() -> &'static str {
+    if cfg!(target_os = "illumos") {
+        "/usr/share/lib/zoneinfo"
+    } else {
+        "/usr/share/zoneinfo"
+    }
+}
+
+/// The most of a TZif file read.
+pub const TZIF_MAX: usize = 256 * 1024;
+
+/// Where a machine's zone comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The image's zoneinfo, by the zone's name.
+    Zoneinfo,
+    /// The `time` section's `posix_rule`.
+    Rule,
+    /// Nowhere: each time's own offset.
+    Offset,
+}
+
 /// A TZif file's footer, its POSIX rule (version 2 and later): the text
 /// between the file's last two newlines.
 pub fn tzif_rule(b: &[u8]) -> Option<String> {
-    if !b.starts_with(b"TZif") || b.get(4).is_none_or(|v| *v < b'2') || b.last() != Some(&b'\n') {
+    let version = b.strip_prefix(b"TZif")?.first()?;
+    if *version < b'2' {
         return None;
     }
-    let body = &b[..b.len() - 1];
-    let nl = body.iter().rposition(|c| *c == b'\n')?;
-    let r = std::str::from_utf8(&body[nl + 1..]).ok()?;
-    (!r.is_empty() && r.is_ascii()).then(|| r.to_string())
+    let body = b.strip_suffix(b"\n")?;
+    let newline = body.iter().rposition(|c| *c == b'\n')?;
+    let rule = std::str::from_utf8(&body[newline + 1..]).ok()?;
+    (!rule.is_empty() && rule.is_ascii()).then(|| rule.to_string())
 }
 
 /// How one machine's times are shown.
@@ -463,64 +468,38 @@ pub enum Zone {
     Offset,
 }
 
-/// A valid Olson name: letters, digits, `/`, `_`, `-`, `+`, no `..`.
+/// A valid Olson name: letters, digits, `_`, `-` and `+`, in parts split
+/// by single `/`s.  It goes into a path, so it can't start with a `/`,
+/// and with no `.` at all it has no `..`.
 fn olson(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && !name.starts_with('/')
-        && !name
-            .split('/')
-            .any(|p| p.is_empty() || p == "." || p == "..")
+    let valid = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'+');
+    name.len() <= 64
         && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'_' | b'-' | b'+'))
+            .split('/')
+            .all(|part| !part.is_empty() && part.bytes().all(valid))
 }
 
 impl Zone {
     /// From a machine's `time` section (null before RT10l), reading
     /// zoneinfo through `read`.
     pub fn of(time: Option<&Value>, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Zone {
-        let Some(t) = time.filter(|v| v.as_object().is_some()) else {
+        // autorewritten
+        let Some(time) = time else {
             return Zone::Offset;
         };
-        let name = t
-            .get("zone")
-            .and_then(Value::as_str)
-            .filter(|n| olson(n))
-            .map(str::to_string);
+        let name = time.get_str("zone").filter(|n| olson(n));
         for way in ORDER {
-            match way {
-                Way::Zoneinfo => {
-                    if let Some(n) = &name {
-                        let path = format!("{}/{n}", zoneinfo_dir());
-                        if let Some(rule) = read(&path)
-                            .as_deref()
-                            .and_then(tzif_rule)
-                            .as_deref()
-                            .and_then(Rule::parse)
-                        {
-                            return Zone::Rule {
-                                name: Some(n.clone()),
-                                rule,
-                                way,
-                            };
-                        }
-                    }
-                }
-                Way::Rule => {
-                    if let Some(rule) = t
-                        .get("posix_rule")
-                        .and_then(Value::as_str)
-                        .and_then(Rule::parse)
-                    {
-                        return Zone::Rule {
-                            name: name.clone(),
-                            rule,
-                            way,
-                        };
-                    }
-                }
-                Way::Offset => return Zone::Offset,
+            let rule = match way {
+                Way::Zoneinfo => name
+                    .and_then(|n| read(&format!("{}/{n}", zoneinfo_dir())))
+                    .and_then(|file| tzif_rule(&file))
+                    .and_then(|footer| Rule::parse(&footer)),
+                Way::Rule => time.get_str("posix_rule").and_then(Rule::parse),
+                Way::Offset => break,
+            };
+            if let Some(rule) = rule {
+                let name = name.map(str::to_string);
+                return Zone::Rule { name, rule, way };
             }
         }
         Zone::Offset
@@ -532,8 +511,8 @@ impl Zone {
         match self {
             Zone::Utc => format!("{} UTC", civil(t, 0)),
             Zone::Rule { rule, .. } => {
-                let (o, name) = rule.at(t);
-                format!("{} {name}", civil(t, o))
+                let (rule_offset, name) = rule.at(t);
+                format!("{} {name}", civil(t, rule_offset))
             }
             Zone::Offset => format!("{} {}", civil(t, offset), offset_name(offset)),
         }

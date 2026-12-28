@@ -21,6 +21,7 @@ Cases (MODE: bios or uefi):
   full:GUEST:MODE  a backup by the loader's entry and one by item 5, both
                  listed by bko-rescue (item 6), one restored onto a blank disk,
                  which boots; the PC's disk has 0 writes
+  rest:GUEST:MODE  the second half of a full case again, from its restore on
   older          a new image over the stick: bko-rescue still lists them
 Exit 1 when a case fails.  Run on a KVM host under
 cmp-run.sh --reserve 4 3 (a full case: 7 3)."""
@@ -197,7 +198,7 @@ def case_menu(b: Bench, mode: str) -> None:
         print(t, flush=True)
         t = s.answer(MENU6, "1")
         check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
-        s.answer(BT.PROMPT.pattern, "kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
+        s.answer(BT.PROMPT.pattern, "kenv bko.stick-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
         t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $", "exit")
         print(t, flush=True)
         s.answer(MENU6, "")
@@ -272,7 +273,7 @@ def restore(v: Vm, host: str, target: str) -> None:
     print(t, flush=True)
     check("Backups found on this stick:" in t and host in t, f"{host}'s backups aren't listed: {t}")
     v.con.send(choose(t, r"(\d+)\) [^\n]*backups of ") + "\n")
-    s.answer(rb"Type the backup password[^\n]*: ?$", PW)
+    s.answer(rb"Type the backup password.*\n> ?$", PW)
     t = s.to(q, 600)
     print(t, flush=True)
     check(re.search(r"  1\) .*newest", t), "the first row isn't the newest")
@@ -292,10 +293,12 @@ def restore(v: Vm, host: str, target: str) -> None:
     while True:
         t = s.to(rb"or b to go back: $|" + q, 900)
         print(t, flush=True)
-        m = re.search(r"type (?:its size and name, |the last [^\n]*?, )?(.+?), or b to go back: $", t)
-        if not m:
+        m = re.search(r"type its size and name, (.+?), or b to go back:", t)
+        n = re.search(r"Type the last six characters of disk (\d+)'s serial, or b to go back: ?$", t)
+        if not (m or n):
             break
-        v.con.send(m[1] + "\n")   # W24: the confirmation.
+        # W24: the confirmation, as this disk's row says it (letter by letter there).
+        v.con.send((m[1] if m else choose(t, rf"Disk {n[1]}: [^\n]*serial ((?:\w )*\w)\n").replace(" ", "")[-6:]) + "\n")
     check("r) restore" in t.lower() or "[r, " in t, f"not the Review: {t}")
     v.con.send("r\n")
     t = s.to(rf"{host} is restored|h\) help|Problem:".encode(), 2700)
@@ -320,7 +323,7 @@ def hostname(t: str) -> str:
 
 def case_full(b: Bench, guest: str, mode: str) -> None:
     n = f"full-{guest}-{mode}"
-    pc, st, dst = b.pc(guest, n), b.stick(n), b.work / f"{n}-dst.qcow2"
+    pc, st = b.pc(guest, n), b.stick(n)
     with b.vm(st, [pc], mode) as v:
         loader(v, "p")
         Seen(v).to(BACKUP, 240)
@@ -335,16 +338,29 @@ def case_full(b: Bench, guest: str, mode: str) -> None:
         unwritten(v)
         v.con.send("\n")
         check(gone(v), "Enter after PASS didn't power the PC off")
+    case_rest(b, guest, mode)
+
+
+def case_rest(b: Bench, guest: str, mode: str) -> None:
+    n = f"full-{guest}-{mode}"
+    pc, st, dst = b.work / f"{n}.qcow2", b.work / f"{n}.raw", b.work / f"{n}-dst.qcow2"
     size = json.loads(subprocess.run(["qemu-img", "info", "--output=json", str(pc)], check=True, capture_output=True).stdout)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", str(dst), str(size["virtual-size"])], check=True)
     with b.vm(st, [dst], mode) as v:    # Another day: the PC's disk is new and blank.
         s = Seen(v)
         loader(v, "\r")
-        # Item 6 from the menu, as well as by itself: its first screen, a shell, the menu.
+        # A shell, and in it item 5 while the other console's bko-rescue, too, has the stick's
+        # partition mounted, read-only: a backup gets it back from both.
         s.answer(BT.RESCUE_FIRST, "s", 240, enter=False)
+        s.answer(BT.PROMPT.pattern, "/usr/local/lib/backotter/console --menu")
+        s.answer(MENU6, "5")
+        t = s.answer(OTHER, "")
+        print(plain(t)[-1500:], flush=True)
+        check("RESULT: PASS" not in t and "STOPPED" in t, "a backup of a blank PC didn't stop")
+        s.answer(MENU6, "")
         s.answer(BT.PROMPT.pattern, 'mount -p | grep bko-store; echo "M:$?"; exit')
         t = s.to(BT.RESCUE_FIRST, 120)
-        check("M:1" in t, f"a shell from the first screen still has the stick mounted: {plain(t)[:600]}")
+        check("M:1" in t, f"the stick's partition is still mounted after a backup's start: {plain(t)[:600]}")
         host = hostname(t)
         v.con.buf = b""
         v.con.send("L")                 # (Draws the screen again.)

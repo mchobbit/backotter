@@ -197,7 +197,8 @@ So the next run looks at 4 GiB, and:
 
 - a UFS2 labelled `BKOBACKUP`: "This stick has older backups.  They will be
   kept."  After `YES` it writes the entry back and gives the marker the new
-  `stick_id`.  bko-rescue offers the same before a restore;
+  `stick_id`.  bko-rescue needs no entry and writes none: it reads the
+  backups through a `gnop` device at that place (backup-store.md);
 - any other file system: refused, unless `--wipe-old-backups` is given, which
   the confirm screen names;
 - a `BKOBACKUP` with another signature beside it, or larger than its place:

@@ -2,8 +2,9 @@
 //! system doesn't mount, and how a whole-system backup reaches them
 //! (docs/design/truenas.md, decision 2; docs/design/zfsbootmenu.md).
 //!
-//! Linux has two rules for them, from the dump's `storage.zfs.tools` (what
-//! `zfs list` said, so the same list is worked out again at load):
+//! The list comes from the dump's `storage.zfs.tools` (what `zfs list`
+//! said), so that dump and load each work out the same one.  Three rules
+//! find BEs:
 //!
 //! - `ZFSBootMenu`'s: any filesystem whose mountpoint is `/` (not
 //!   necessarily `POOL/ROOT/NAME`), unless its user property
@@ -12,33 +13,35 @@
 //!   isn't one.
 //! - `TrueNAS`'s: every direct child of `boot-pool/ROOT` (each a legacy,
 //!   read-only root with `truenas:kernel_version` and `zectl:keep`).
+//! - illumos' (beadm's; docs/design/openindiana.md, FO3): `POOL/ROOT/NAME`
+//!   with a libbe uuid.
 //!
-//! A BE's descendant filesystems come with it.  The booted BE (mounted; on
-//! `TrueNAS` also the pool's bootfs) is never an inactive one: it is backed
-//! up where it is mounted.  Each inactive BE is listed in
-//! `storage.backup_sources` at `/run/bko-be/NAME` (NAME its last component;
-//! `/run/bko-be/POOL/NAME` when two pools have a BE of that name; every BE
-//! at `/run/bko-be/DATASET` where any two BEs' such places would nest, the
-//! booted, locked and busy ones' too), each
-//! descendant at that path plus its own mountpoint, with no `from` and the
-//! read-only mount a backup makes there (`ABRoot`'s mechanism,
-//! `crate::abroot`).  `/run` is a tmpfs on the running system, so a backup's
-//! mount points are never written to the source's datasets; load mounts
-//! the restored datasets at the same paths under its target, restores, and
-//! unmounts them (`crate::load::commands`).
+//! Elsewhere (FreeBSD's bectl) there is no rule: the inactive BEs come back
+//! empty.
 //!
-//! illumos has a third rule, beadm's (docs/design/openindiana.md, FO3;
-//! `list_for`): `POOL/ROOT/NAME` with a libbe uuid.  Booted is the one
-//! mnttab has at `/`, never the `mounted` column: `beadm mount` and a
-//! backup's own mounts say mounted too.  The directory is
+//! A BE's descendant filesystems come with it.  The booted BE is never an
+//! inactive one: it is backed up where it is mounted.  On Linux it is the
+//! mounted one (on `TrueNAS` also the pool's bootfs).  On illumos it is the
+//! one mnttab has at `/`, never the `mounted` column: `beadm mount` and a
+//! backup's own mounts say mounted too.
+//!
+//! Each inactive BE is listed in `storage.backup_sources` at
+//! `/run/bko-be/NAME` (NAME its last component; `places` has the longer
+//! names for BEs that would clash or nest), each descendant at that path
+//! plus its own mountpoint, with no `from` and the read-only mount a backup
+//! makes there (`ABRoot`'s mechanism, `crate::abroot`).  `/run` is a tmpfs
+//! on the running system, so a backup's mount points are never written to
+//! the source's datasets; load mounts the restored datasets at the same
+//! paths under its target, restores, and unmounts them
+//! (`crate::load::commands`).  On illumos the directory is
 //! `/var/run/bko-be` (a tmpfs there; illumos has no /run), and the mount is
 //! `bko-holt zfs-mount -r` (`crate::load::zfsmount`) where the dataset's
-//! mountpoint isn't legacy.  One mounted anywhere else at dump time is
-//! busy: a backup can't mount it, so it has no source.  Elsewhere
-//! (FreeBSD's bectl) there is no rule: the inactive BEs come back empty.
+//! mountpoint isn't legacy.
 //!
-//! A BE whose datasets' key isn't loaded at dump time can't be read: dump
-//! says so, and load makes it empty, as before.
+//! Two kinds of inactive BE have no source: dump says so, and load makes
+//! them empty.  A locked one, whose datasets' key isn't loaded at dump
+//! time, can't be read; a busy one (illumos), mounted anywhere else at dump
+//! time, can't be mounted by a backup.
 
 use crate::json::Value;
 use crate::load::zfsmount::RO_OPTIONS;
@@ -145,6 +148,11 @@ impl BootEnv {
     }
 }
 
+/// The pool a dataset is in.
+fn pool_of(ds: &str) -> &str {
+    ds.split_once('/').map_or(ds, |(pool, _)| pool)
+}
+
 /// V's text at the key K, to keep.
 fn s(v: &Value, k: &str) -> Option<String> {
     v.get_str(k).map(str::to_string)
@@ -222,6 +230,231 @@ fn var_run_is_tmpfs(storage: &Value) -> bool {
         .any(|m| m.get_str("target") == Some("/var/run") && m.get_str("fstype") == Some("tmpfs"))
 }
 
+/// Every BE of the dump's `storage.zfs.tools` (`tools`) of a Linux system,
+/// the booted ones too, by pool then dataset name.  `.inactive()` tells the
+/// ones a backup mounts itself.
+pub(crate) fn list(tools: &Value) -> Vec<BootEnv> {
+    // autorewritten
+    let by_name = filesystems(tools);
+    let found: Vec<(&str, Rule)> = by_name
+        .iter()
+        .filter_map(|(name, d)| Some((name.as_str(), linux_rule(&by_name, name, d)?)))
+        .collect();
+    // One inside another (a child with mountpoint=/) is the other's.
+    let inside_another = |name: &str| {
+        found
+            .iter()
+            .any(|(other, _)| *other != name && at_or_under(name, other))
+    };
+    let roots = found
+        .iter()
+        .filter(|(name, _)| !inside_another(name))
+        .copied()
+        .collect();
+    build(&by_name, &bootfs_list(tools), roots, BE_DIR)
+}
+
+/// The rule by which the filesystem NAME (its dataset D) is a BE's root on
+/// Linux, if one says so.
+fn linux_rule(by_name: &[(String, &Value)], name: &str, d: &Value) -> Option<Rule> {
+    // autorewritten
+    match name.split('/').collect::<Vec<_>>()[..] {
+        [TRUENAS_POOL, "ROOT", _] => return Some(Rule::TrueNas),
+        // The BEs' container, or a BE's own descendant: never a BE itself.
+        [TRUENAS_POOL, "ROOT", ..] => return None,
+        _ => {}
+    }
+    let active = || prop(by_name, name, ZBM_ACTIVE);
+    let shown = match d.get_str("mountpoint")? {
+        "/" => d.get_str("canmount") != Some("off") && active().as_deref() != Some("off"),
+        "legacy" => active().as_deref() == Some("on"),
+        _ => false,
+    };
+    shown.then_some(Rule::ZfsBootMenu)
+}
+
+/// The inactive BEs of `tools` (list, less the booted ones).
+#[cfg(test)]
+pub(crate) fn inactive(tools: &Value) -> Vec<BootEnv> {
+    list(tools).into_iter().filter(BootEnv::inactive).collect()
+}
+
+/// The BEs of a dump's `storage` made on FAM's system (None: Linux): dump
+/// and load both call it, so they agree.
+pub(crate) fn list_for(fam: Option<Family>, storage: &Value) -> Vec<BootEnv> {
+    match (fam, storage.at(&["zfs", "tools"])) {
+        (None, Some(tools)) => list(tools),
+        (Some(Family::Illumos), Some(tools)) => list_beadm(tools, storage),
+        _ => Vec::new(),
+    }
+}
+
+/// illumos' BEs, the booted one too; none when mnttab has no zfs at `/` (a
+/// rescue system's dump).
+fn list_beadm(tools: &Value, storage: &Value) -> Vec<BootEnv> {
+    // autorewritten
+    let Some(booted) = illumos_root(storage) else {
+        return Vec::new();
+    };
+    let by_name = filesystems(tools);
+    let bootfs = bootfs_list(tools);
+    let roots = by_name
+        .iter()
+        .filter(|(name, d)| is_beadm(&by_name, &bootfs, name, d))
+        .map(|(name, _)| (name.as_str(), Rule::Beadm))
+        .collect();
+    let mounts = zfs_mounts(storage);
+    let mut bes = build(&by_name, &bootfs, roots, ILLUMOS_BE_DIR);
+    for be in &mut bes {
+        be.mounted = be.dataset == booted;
+        if be.inactive() {
+            be.busy = mounts
+                .iter()
+                .find(|(ds, at)| be.holds(ds) && !in_illumos_be_dir(at))
+                .cloned();
+        }
+    }
+    bes
+}
+
+/// beadm's rule for the filesystem NAME (its dataset D): POOL/ROOT/NAME in a
+/// pool whose bootfs is under POOL/ROOT, with a libbe uuid of its own and a
+/// mountpoint (`/`, legacy, or a `beadm mount`'s); no container, and no
+/// zone's.
+fn is_beadm(by_name: &[(String, &Value)], bootfs: &[String], name: &str, d: &Value) -> bool {
+    // autorewritten
+    let [pool, "ROOT", _] = name.split('/').collect::<Vec<_>>()[..] else {
+        return false;
+    };
+    let container = format!("{pool}/ROOT/");
+    let mountpoint = d.get_str("mountpoint").unwrap_or_default();
+    bootfs.iter().any(|b| b.starts_with(&container))
+        && own_prop(d, LIBBE_UUID).is_some()
+        && d.get_str("canmount") != Some("off")
+        && (mountpoint == "legacy" || mountpoint.starts_with('/'))
+        && prop(by_name, name, LIBBE_PARENT).is_none()
+        && prop(by_name, name, "zoned").as_deref() != Some("on")
+}
+
+/// The BEs at ROOTS (dataset, rule), by dataset name, at their `places`
+/// under DIR.  `mounted` is what the dump's column says.
+fn build(
+    by_name: &[(String, &Value)],
+    bootfs: &[String],
+    mut roots: Vec<(&str, Rule)>,
+    dir: &str,
+) -> Vec<BootEnv> {
+    // autorewritten
+    roots.sort_by_key(|(name, _)| *name);
+    let names: Vec<&str> = roots.iter().map(|(name, _)| *name).collect();
+    let mut bes = Vec::new();
+    for ((dataset, rule), path) in roots.into_iter().zip(places(&names, dir)) {
+        let Some((_, d)) = by_name.iter().find(|(n, _)| n == dataset) else {
+            continue;
+        };
+        let mountpoint = s(d, "mountpoint").unwrap_or_default();
+        // Each descendant by its name below the BE's (`var/log`).
+        let mut below: Vec<(&str, &Value)> = by_name
+            .iter()
+            .filter_map(|(n, d)| Some((n.strip_prefix(dataset)?.strip_prefix('/')?, *d)))
+            .collect();
+        below.sort_by_key(|(rel, _)| *rel);
+        let key_missing = |d: &Value| d.get_str("keystatus") == Some("unavailable");
+        let locked = key_missing(d) || below.iter().any(|(_, d)| key_missing(d));
+        let children = below
+            .into_iter()
+            .map(|(rel, d)| {
+                let own_mp = s(d, "mountpoint").unwrap_or_default();
+                let no_files = d.get_str("canmount") == Some("off")
+                    || matches!(own_mp.as_str(), "none" | "-" | "");
+                BeDataset {
+                    dataset: format!("{dataset}/{rel}"),
+                    origin: s(d, "origin"),
+                    path: (!no_files).then(|| match child_rel(rule, &mountpoint, &own_mp) {
+                        Some(at) => format!("{path}{at}"),
+                        None => format!("{path}/{rel}"),
+                    }),
+                    mountpoint: own_mp,
+                }
+            })
+            .collect();
+        bes.push(BootEnv {
+            pool: pool_of(dataset).to_string(),
+            name: name_of(dataset).to_string(),
+            dataset: dataset.to_string(),
+            mountpoint,
+            origin: s(d, "origin"),
+            bootfs: bootfs.iter().any(|b| b == dataset),
+            mounted: d.get_str("mounted") == Some("yes"),
+            rule,
+            locked,
+            busy: None,
+            path,
+            children,
+        });
+    }
+    bes
+}
+
+/// A BE's name: its dataset's last component.
+fn name_of(ds: &str) -> &str {
+    ds.rsplit_once('/').map_or(ds, |(_, name)| name)
+}
+
+/// Where the BEs of the datasets ROOTS are mounted, in their order: each at
+/// DIR/NAME, or DIR/POOL/NAME where two pools share a NAME, or DIR/DATASET
+/// where even that clashes.
+///
+/// Where two of those nest (a BE named as a pool is, around that pool's BE;
+/// mounted both, one's files would hide under, or be backed up as, the
+/// other's), every BE is at DIR/DATASET: those never nest, since a BE
+/// inside another isn't one.  ROOTS are all the BEs, the booted, locked and
+/// busy ones too, so a BE's place doesn't hang on whether another is booted
+/// or its key loaded.
+fn places(roots: &[&str], dir: &str) -> Vec<String> {
+    // autorewritten
+    let whole = |ds: &str| format!("{dir}/{ds}");
+    let short = |ds: &str| {
+        let (pool, name) = (pool_of(ds), name_of(ds));
+        let namesakes = || roots.iter().filter(|r| **r != ds && name_of(r) == name);
+        if namesakes().count() == 0 {
+            format!("{dir}/{name}")
+        } else if namesakes().all(|r| pool_of(r) != pool) {
+            format!("{dir}/{pool}/{name}")
+        } else {
+            whole(ds)
+        }
+    };
+    let shorts: Vec<String> = roots.iter().map(|ds| short(ds)).collect();
+    // (Each is at or under itself; a second one is a clash.)
+    let nests = |place: &String| shorts.iter().filter(|p| at_or_under(p, place)).count() > 1;
+    if shorts.iter().any(nests) {
+        roots.iter().map(|ds| whole(ds)).collect()
+    } else {
+        shorts
+    }
+}
+
+/// Where in its BE a child with mountpoint MP is (`/var`); None where the
+/// mountpoint doesn't say (`legacy`, `/`).  A beadm BE's own mountpoint
+/// (`ROOT_MP`) can be a `beadm mount`'s, left behind: its children's inherited
+/// ones are under it.
+fn child_rel<'a>(rule: Rule, root_mp: &str, mp: &'a str) -> Option<&'a str> {
+    let inherited = if rule == Rule::Beadm && root_mp.starts_with('/') {
+        mp.strip_prefix(root_mp.trim_end_matches('/'))
+            .filter(|rest| rest.starts_with('/'))
+    } else {
+        None
+    };
+    let at = inherited.unwrap_or(mp);
+    (at.starts_with('/') && at != "/").then(|| at.trim_end_matches('/'))
+}
+
+/// Whether path A is path B or lies below it.
+fn at_or_under(a: &str, b: &str) -> bool {
+    a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
+}
+
 /// The options of a backup's read-only mount of a BE's dataset: mount.zfs
 /// wants `zfsutil` for a dataset whose mountpoint isn't `legacy` (the
 /// children's `/usr`, `ZFSBootMenu`'s `/`), and refuses it for a legacy one
@@ -237,171 +470,6 @@ pub(crate) fn ro_options(legacy: bool) -> String {
 /// The note each inactive BE's backup sources carry.
 pub(crate) fn note(name: &str) -> String {
     format!("ZFS boot environment {name} (not booted): a backup mounts it read-only here")
-}
-
-/// Every BE of the dump's `storage.zfs.tools` (`tools`) of a Linux system,
-/// the booted ones too, by pool then dataset name.  `.inactive()` tells the
-/// ones a backup mounts itself.
-pub(crate) fn list(tools: &Value) -> Vec<BootEnv> {
-    let by_name = filesystems(tools);
-    let mut roots: Vec<(String, Rule)> = Vec::new();
-    for (name, d) in &by_name {
-        let mp = s(d, "mountpoint").unwrap_or_default();
-        let canmount = s(d, "canmount").unwrap_or_else(|| "on".into());
-        let parts: Vec<&str> = name.split('/').collect();
-        let rule = if parts.len() == 3 && parts[0] == TRUENAS_POOL && parts[1] == "ROOT" {
-            Some(Rule::TrueNas)
-        } else if parts[0] == TRUENAS_POOL && parts.get(1) == Some(&"ROOT") {
-            // A BE's own descendant on TrueNAS: never a BE itself.
-            None
-        } else {
-            let active = prop(&by_name, name, ZBM_ACTIVE);
-            match mp.as_str() {
-                "/" if canmount != "off" && active.as_deref() != Some("off") => {
-                    Some(Rule::ZfsBootMenu)
-                }
-                "legacy" if active.as_deref() == Some("on") => Some(Rule::ZfsBootMenu),
-                _ => None,
-            }
-        };
-        if let Some(r) = rule {
-            roots.push((name.clone(), r));
-        }
-    }
-    // A candidate inside another (a child with mountpoint=/) is the other's.
-    let all: Vec<String> = roots.iter().map(|(n, _)| n.clone()).collect();
-    roots.retain(|(n, _)| {
-        !all.iter()
-            .any(|o| o != n && n.starts_with(&format!("{o}/")))
-    });
-    build(&by_name, &bootfs_list(tools), roots, BE_DIR, &|_, d| {
-        s(d, "mounted").as_deref() == Some("yes")
-    })
-}
-
-/// The BEs at ROOTS (dataset, rule), by dataset name, with their hinted
-/// paths under DIR; BOOTED says of a root what its `mounted` is.
-fn build(
-    by_name: &[(String, &Value)],
-    bootfs: &[String],
-    mut roots: Vec<(String, Rule)>,
-    dir: &str,
-    booted: &dyn Fn(&str, &Value) -> bool,
-) -> Vec<BootEnv> {
-    roots.sort_by(|a, b| a.0.cmp(&b.0));
-    // Hinted paths: DIR/NAME, or DIR/POOL/NAME where two pools share a
-    // NAME, or the whole dataset name where even that clashes; all whole
-    // where two would nest.
-    let last = |n: &str| n.rsplit('/').next().unwrap_or(n).to_string();
-    let pool_of = |n: &str| n.split('/').next().unwrap_or(n).to_string();
-    let count =
-        |f: &dyn Fn(&str) -> String, x: &str| roots.iter().filter(|(n, _)| f(n) == f(x)).count();
-    let pooled = |n: &str| format!("{}/{}", pool_of(n), last(n));
-    let short = |n: &str| {
-        if count(&last, n) == 1 {
-            format!("{dir}/{}", last(n))
-        } else if count(&pooled, n) == 1 {
-            format!("{dir}/{}", pooled(n))
-        } else {
-            format!("{dir}/{n}")
-        }
-    };
-    // Where two of those nest (a BE named as a pool is, around that pool's
-    // BE; mounted both, one's files would hide under, or be backed up as,
-    // the other's), every BE at its whole name: those never nest, since a
-    // BE inside another isn't one.  Decided over every root, the booted,
-    // locked and busy ones too, so a BE's place doesn't hang on whether
-    // another is booted or its key loaded.
-    let shorts: Vec<String> = roots.iter().map(|(n, _)| short(n)).collect();
-    let whole = shorts.iter().enumerate().any(|(i, a)| {
-        shorts
-            .iter()
-            .enumerate()
-            .any(|(j, b)| i != j && (at_or_under(a, b) || at_or_under(b, a)))
-    });
-    let mut out = Vec::new();
-    for (name, rule) in &roots {
-        let Some(d) = by_name.iter().find(|(n, _)| n == name).map(|(_, d)| *d) else {
-            continue;
-        };
-        let pool = pool_of(name);
-        let be = last(name);
-        let path = if whole {
-            format!("{dir}/{name}")
-        } else {
-            short(name)
-        };
-        let mountpoint = s(d, "mountpoint").unwrap_or_default();
-        let mut locked = s(d, "keystatus").as_deref() == Some("unavailable");
-        let mut children = Vec::new();
-        let mut kids: Vec<&(String, &Value)> = by_name
-            .iter()
-            .filter(|(n, _)| n.starts_with(&format!("{name}/")))
-            .collect();
-        kids.sort_by(|a, b| a.0.cmp(&b.0));
-        for (kn, kd) in kids {
-            locked |= s(kd, "keystatus").as_deref() == Some("unavailable");
-            let mp = s(kd, "mountpoint").unwrap_or_default();
-            let canmount = s(kd, "canmount").unwrap_or_else(|| "on".into());
-            let rel = &kn[name.len() + 1..];
-            let at = if canmount == "off" || matches!(mp.as_str(), "none" | "-" | "") {
-                None
-            } else if let Some(p) = child_rel(*rule, &mountpoint, &mp) {
-                Some(format!("{path}{p}"))
-            } else {
-                Some(format!("{path}/{rel}"))
-            };
-            children.push(BeDataset {
-                dataset: kn.clone(),
-                mountpoint: mp,
-                origin: s(kd, "origin"),
-                path: at,
-            });
-        }
-        out.push(BootEnv {
-            pool,
-            name: be,
-            dataset: name.clone(),
-            mountpoint,
-            origin: s(d, "origin"),
-            bootfs: bootfs.contains(name),
-            mounted: booted(name, d),
-            rule: *rule,
-            locked,
-            busy: None,
-            path,
-            children,
-        });
-    }
-    out
-}
-
-/// Where in its BE a child with mountpoint MP is (`/var`); None where the
-/// mountpoint doesn't say (`legacy`, `/`).  A beadm BE's own mountpoint
-/// (`ROOT_MP`) can be a `beadm mount`'s, left behind: its children's inherited
-/// ones are under it.
-fn child_rel<'a>(rule: Rule, root_mp: &str, mp: &'a str) -> Option<&'a str> {
-    let rel = if rule == Rule::Beadm && root_mp.starts_with('/') {
-        mp.strip_prefix(root_mp.trim_end_matches('/'))
-            .filter(|r| r.starts_with('/'))
-            .unwrap_or(mp)
-    } else {
-        mp
-    };
-    (rel.starts_with('/') && rel != "/").then(|| rel.trim_end_matches('/'))
-}
-
-/// The BEs of a dump's `storage` made on FAM's system (None: Linux): dump
-/// and load both call it, so they agree.
-pub(crate) fn list_for(fam: Option<Family>, storage: &Value) -> Vec<BootEnv> {
-    let (Some(dir), Some(tools)) = (be_dir(fam), storage.at(&["zfs", "tools"])) else {
-        return Vec::new();
-    };
-    if fam.is_none() {
-        list(tools)
-    } else {
-        list_beadm(tools, storage, dir)
-    }
 }
 
 /// ROOT's pool (ROOT the dataset mounted at `/`, with mountpoint `/`), if
@@ -460,49 +528,6 @@ pub(crate) fn bootfs_warning(tools: &Value, root: &str, src: &[BackupSource]) ->
     ))
 }
 
-/// illumos' BEs, the booted one too, at paths under DIR; none when mnttab
-/// has no zfs at `/` (a rescue system's dump).
-fn list_beadm(tools: &Value, storage: &Value, dir: &str) -> Vec<BootEnv> {
-    let Some(root) = illumos_root(storage) else {
-        return Vec::new();
-    };
-    let by_name = filesystems(tools);
-    let bootfs = bootfs_list(tools);
-    let roots = by_name
-        .iter()
-        .filter(|(n, d)| is_beadm(&by_name, &bootfs, n, d))
-        .map(|(n, _)| (n.clone(), Rule::Beadm))
-        .collect();
-    let mut out = build(&by_name, &bootfs, roots, dir, &|n, _| n == root);
-    let mounts = zfs_mounts(storage);
-    for be in out.iter_mut().filter(|b| b.inactive()) {
-        be.busy = mounts
-            .iter()
-            .find(|(ds, at)| be.holds(ds) && !in_illumos_be_dir(at))
-            .cloned();
-    }
-    out
-}
-
-/// beadm's rule for the filesystem NAME (its dataset D): POOL/ROOT/NAME in a
-/// pool whose bootfs is under POOL/ROOT, with a libbe uuid of its own and a
-/// mountpoint (`/`, legacy, or a `beadm mount`'s); no container, and no
-/// zone's.
-fn is_beadm(by_name: &[(String, &Value)], bootfs: &[String], name: &str, d: &Value) -> bool {
-    let [pool, "ROOT", _] = name.split('/').collect::<Vec<_>>()[..] else {
-        return false;
-    };
-    let mp = s(d, "mountpoint").unwrap_or_default();
-    bootfs
-        .iter()
-        .any(|b| b.starts_with(&format!("{pool}/ROOT/")))
-        && own_prop(d, LIBBE_UUID).is_some()
-        && s(d, "canmount").as_deref() != Some("off")
-        && (mp == "legacy" || mp.starts_with('/'))
-        && prop(by_name, name, LIBBE_PARENT).is_none()
-        && prop(by_name, name, "zoned").as_deref() != Some("on")
-}
-
 /// An illumos activation awaiting its reboot (`pkg update` leaves one): the
 /// bootfs BE isn't the booted one.  (the bootfs's dataset, the booted one's)
 pub(crate) fn pending(bes: &[BootEnv]) -> Option<(String, String)> {
@@ -534,12 +559,6 @@ pub(crate) fn zone_bes(tools: &Value, bes: &[BootEnv]) -> Vec<(String, Option<St
             Some((n.clone(), be.map(|b| b.name.clone())))
         })
         .collect()
-}
-
-/// The inactive BEs of `tools` (list, less the booted ones).
-#[cfg(test)]
-pub(crate) fn inactive(tools: &Value) -> Vec<BootEnv> {
-    list(tools).into_iter().filter(BootEnv::inactive).collect()
 }
 
 /// Each `TrueNAS` pool whose bootfs BE isn't the one mounted (booted): (the
@@ -659,11 +678,6 @@ fn hint(be: &BootEnv, ds: &str, legacy: bool, path: &str) -> MountHint {
                 .to_vec()
         }),
     }
-}
-
-/// Whether path A is path B or lies below it.
-fn at_or_under(a: &str, b: &str) -> bool {
-    a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
 }
 
 /// BE's descendants that another of them hides: two at one path (a legacy

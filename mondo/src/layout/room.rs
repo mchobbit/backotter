@@ -306,27 +306,56 @@ fn copies(layout: &Value, content: &Value) -> u64 {
     }
 }
 
+const MIB: u64 = 1 << 20;
+const TIB: u64 = 1 << 40;
+
+/// The file system CONTENT of a KIND, mounted at AT.
+fn volume_of(kind: &str, content: &Value, at: &str) -> Volume {
+    // autorewritten
+    let cluster = content.get_u64("sectors_per_cluster");
+    let cluster = cluster.map(|n| n.saturating_mul(512));
+    let block = content.get_u64("block_size").or(cluster).unwrap_or(4096);
+    let inode = content.get_u64("inode_size");
+    let features = content.arr_at(&["features"]).iter();
+    let features: Vec<&str> = features.filter_map(Value::as_str).collect();
+    // An older ext4 can be without extents, as ext3 is.
+    let old_ext4 = kind == "ext4" && !features.is_empty() && !features.contains(&"extent");
+    let usual = Volume::new(kind, block);
+    Volume {
+        at: vec![at.trim_matches('/').as_bytes().to_vec()],
+        inode: inode.unwrap_or(usual.inode),
+        inode_least: inode.unwrap_or(usual.inode_least),
+        packs: features.contains(&"inline_data"),
+        map: usual.map || old_ext4,
+        ..usual
+    }
+}
+
 /// How many files and directories fit on a file system of a KIND with CONTENT, on a device
 /// of so many BYTES: for certain, and at most.
 fn inodes_of(kind: &str, content: &Value, bytes: u64) -> (u64, u64) {
+    // autorewritten
+    // An ext has up to 11 of its own, and lost+found.
+    const OWN: u64 = 12;
     match (kind, content.get_u64("inodes")) {
-        // It has up to 11 of its own, and lost+found.  mke2fs rounds up to what fills
-        // blocks.
-        ("ext2" | "ext3" | "ext4", Some(n)) => (n.saturating_sub(12), n.saturating_add(n / 50)),
+        // mke2fs rounds up to what fills blocks.
+        ("ext2" | "ext3" | "ext4", Some(n)) => (n.saturating_sub(OWN), n.saturating_add(n / 50)),
         ("ext2" | "ext3" | "ext4", None) => {
             // In each group mke2fs rounds down.
             let n = usual_inodes(bytes);
-            ((n - n / 100).saturating_sub(12), u64::MAX)
+            ((n - n / 100).saturating_sub(OWN), u64::MAX)
         }
         // No more than a share of its room, which mkfs.xfs takes by the size.
         ("xfs", _) => {
-            let share = match bytes / GIB {
-                0..1024 => 25,
-                1024..51_200 => 5,
-                _ => 1,
+            let percent = if bytes < TIB {
+                25
+            } else if bytes < 50 * TIB {
+                5
+            } else {
+                1
             };
-            let size = content.get_u64("inode_size").unwrap_or(512).max(1);
-            (bytes / 100 * share / size, u64::MAX)
+            let inode = content.get_u64("inode_size").unwrap_or(512).max(1);
+            (bytes / 100 * percent / inode, u64::MAX)
         }
         _ => (u64::MAX, u64::MAX),
     }
@@ -335,112 +364,111 @@ fn inodes_of(kind: &str, content: &Value, bytes: u64) -> (u64, u64) {
 /// How many inodes mke2fs makes on a device of so many BYTES, by the shares that its own
 /// mke2fs.conf has.
 fn usual_inodes(bytes: u64) -> u64 {
-    let share = match bytes / GIB {
-        0 if bytes < GIB / 2 => 4096,
-        0..4096 => 16 << 10,
-        4096..16_384 => 32 << 10,
-        _ => 64 << 10,
+    // autorewritten
+    let bytes_for_each = if bytes < 512 * MIB {
+        4 << 10
+    } else if bytes < 4 * TIB {
+        16 << 10
+    } else if bytes < 16 * TIB {
+        32 << 10
+    } else {
+        64 << 10
     };
-    bytes / share
+    bytes / bytes_for_each
 }
 
 /// How many blocks mke2fs takes for the journal of a file system of so many BLOCKS
 /// (`ext2fs_default_journal_size`).
 fn journal(blocks: u64) -> u64 {
-    match blocks >> 10 {
+    // autorewritten
+    // Both in units of 1024 blocks.
+    let units = match blocks / 1024 {
         0..2 => 0,
-        2..32 => 1 << 10,
-        32..256 => 4 << 10,
-        256..512 => 8 << 10,
-        512..4096 => 16 << 10,
-        4096..8192 => 32 << 10,
-        8192..16_384 => 64 << 10,
-        16_384..32_768 => 128 << 10,
-        _ => 256 << 10,
-    }
+        2..32 => 1,
+        32..256 => 4,
+        256..512 => 8,
+        512..4096 => 16,
+        4096..8192 => 32,
+        8192..16_384 => 64,
+        16_384..32_768 => 128,
+        _ => 256,
+    };
+    units * 1024
 }
 
 /// What the file system V with CONTENT has for files when it is new, on a device of so
 /// many BYTES: at least.  TOTAL is what `df` said that the old one had in all.  The new
 /// one can have less: a newer mkfs makes a larger journal or log.
 fn new_holds(v: &Volume, content: &Value, bytes: u64, total: Option<u64>) -> u64 {
-    const MIB: u64 = 1 << 20;
+    // autorewritten
     match v.kind.as_str() {
-        "ext2" | "ext3" | "ext4" => {
-            let features = content.arr_at(&["features"]);
-            let has = |f: &str| features.iter().any(|x| x.as_str() == Some(f));
-            let journal = if has("has_journal") || features.is_empty() && v.kind != "ext2" {
-                journal(bytes / v.block).saturating_mul(v.block)
-            } else {
-                0
-            };
-            let inodes = content.get_u64("inodes");
-            let inodes = inodes.unwrap_or_else(|| usual_inodes(bytes));
-            let own = journal.saturating_add(inodes.saturating_mul(v.inode));
-            let all = bytes.saturating_sub(own);
-            // Without `df`: its maps, and the room for them to grow.
-            let less = all.saturating_sub(bytes / 100 + MIB);
-            let all = total.filter(|t| *t <= all).unwrap_or(less);
-            // lost+found; and with extents it keeps some from root too, and doesn't say so.
-            let kept = if v.map {
-                MIB
-            } else {
-                v.block.saturating_mul(4096)
-            };
-            all - kept.min(all / 50)
-        }
-        "xfs" => {
-            // Of the log `df` never tells.
-            let log = (bytes >> 11)
-                .max(64 * MIB)
-                .max(v.block.saturating_mul(2660));
-            let all = bytes.saturating_sub(log);
-            let all = total.map_or(all, |t| t.min(all));
-            // For its trees it keeps 2 % with blocks of 4 KiB, and more with smaller ones.
-            // And some so that it can write when it is full.
-            let trees = (all / 1000).saturating_mul((84_000 / v.block).max(13));
-            let full = v.block.saturating_mul(8192).min(all / 20);
-            all.saturating_sub(trees).saturating_sub(full + 5 * MIB)
-        }
+        "ext2" | "ext3" | "ext4" => ext_holds(v, content, bytes, total),
+        "xfs" => xfs_holds(v.block, bytes, total),
+        "f2fs" => f2fs_holds(bytes, total),
         "btrfs" | "nilfs2" => {
             let all = total.unwrap_or(bytes);
             all.saturating_sub(v.kept(all))
         }
-        // From knowledge of mkfs.f2fs: it looks for the smallest number of segments, of 2 MiB,
-        // that its cleaner can do with, and has tables besides.  `df` counts all of that as
-        // room, and as used.
-        "f2fs" => {
-            let segments = bytes / (2 * MIB);
-            let own = ((2 * segments).isqrt() + 16) * 2 * MIB;
-            let all = total.unwrap_or(bytes);
-            all.saturating_sub(own).saturating_sub(bytes / 100 * 3)
-        }
         // FAT has its root among the data.
-        _ => {
-            let all = total.unwrap_or(bytes / 100 * 98);
-            all.saturating_sub(v.block)
-        }
+        _ => total.unwrap_or(bytes / 100 * 98).saturating_sub(v.block),
     }
 }
 
-/// The file system CONTENT of a KIND, mounted at AT.
-fn volume_of(kind: &str, content: &Value, at: &str) -> Volume {
-    let features = content.arr_at(&["features"]).iter();
-    let features: Vec<&str> = features.filter_map(Value::as_str).collect();
-    let cluster = content.get_u64("sectors_per_cluster");
-    let cluster = cluster.map(|n| n.saturating_mul(512));
-    let block = content.get_u64("block_size").or(cluster).unwrap_or(4096);
-    let usual = Volume::new(kind, block);
-    let inode = content.get_u64("inode_size");
-    Volume {
-        at: vec![at.trim_matches('/').as_bytes().to_vec()],
-        inode: inode.unwrap_or(usual.inode),
-        inode_least: inode.unwrap_or(usual.inode_least),
-        packs: features.contains(&"inline_data"),
-        // An older ext4 can be without extents, as ext3 is.
-        map: usual.map || kind == "ext4" && !features.is_empty() && !features.contains(&"extent"),
-        ..usual
-    }
+fn ext_holds(v: &Volume, content: &Value, bytes: u64, total: Option<u64>) -> u64 {
+    // autorewritten
+    let features = content.arr_at(&["features"]);
+    // Where nobody says what it has, only an ext2 is without a journal.
+    let journals = if features.is_empty() {
+        v.kind != "ext2"
+    } else {
+        features.iter().any(|f| f.as_str() == Some("has_journal"))
+    };
+    let journal = if journals {
+        journal(bytes / v.block).saturating_mul(v.block)
+    } else {
+        0
+    };
+    let inodes = content.get_u64("inodes");
+    let inodes = inodes.unwrap_or_else(|| usual_inodes(bytes));
+    let all = bytes
+        .saturating_sub(journal)
+        .saturating_sub(inodes.saturating_mul(v.inode));
+    // Where `df` doesn't help: its maps, and the room for them to grow.
+    let less = all.saturating_sub(bytes / 100 + MIB);
+    let all = total.filter(|t| *t <= all).unwrap_or(less);
+    // lost+found; and with extents it keeps some from root too, and doesn't say so.
+    let kept = if v.map {
+        MIB
+    } else {
+        v.block.saturating_mul(4096)
+    };
+    all - kept.min(all / 50)
+}
+
+fn xfs_holds(block: u64, bytes: u64, total: Option<u64>) -> u64 {
+    // autorewritten
+    // Of the log `df` never tells.
+    let log = (bytes / 2048).max(64 * MIB).max(block.saturating_mul(2660));
+    let all = bytes.saturating_sub(log);
+    let all = total.map_or(all, |t| t.min(all));
+    // For its trees it keeps 2 % with blocks of 4 KiB, and more with smaller ones.
+    let per_mille = (84_000 / block).max(13);
+    let trees = (all / 1000).saturating_mul(per_mille);
+    // And some so that it can write when it is full.
+    let full = block.saturating_mul(8192).min(all / 20) + 5 * MIB;
+    all.saturating_sub(trees).saturating_sub(full)
+}
+
+/// From knowledge of mkfs.f2fs: it looks for the smallest number of segments that its
+/// cleaner can do with, and has tables besides.  `df` counts all of that as room, and as
+/// used.
+fn f2fs_holds(bytes: u64, total: Option<u64>) -> u64 {
+    const SEGMENT: u64 = 2 * MIB;
+    let segments = bytes / SEGMENT;
+    let cleaner = ((2 * segments).isqrt() + 16) * SEGMENT;
+    let tables = bytes / 100 * 3;
+    let all = total.unwrap_or(bytes);
+    all.saturating_sub(cleaner).saturating_sub(tables)
 }
 
 /// The words for bko-holt's `--fit` that make the file system on the device NAME,

@@ -295,67 +295,73 @@ pub struct Dump {
 /// The process ids whose program is deepin-immutable-ctl: a deploy, an
 /// undeploy, a merge or the cleanup timer's run (it has no idle service).
 fn ctl_jobs(sys: &Sys) -> Vec<String> {
-    sys.list("/proc")
-        .into_iter()
-        .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-        .filter(|p| {
-            sys.read(&format!("/proc/{p}/cmdline")).is_some_and(|c| {
-                let argv0 = c.split('\0').next().unwrap_or("");
+    // autorewritten
+    let runs_ctl = |pid: &str| {
+        sys.read(&format!("/proc/{pid}/cmdline"))
+            .is_some_and(|cmdline| {
+                let argv0 = cmdline.split('\0').next().unwrap_or_default();
                 argv0.rsplit('/').next() == Some(CTL)
             })
-        })
+    };
+    sys.list("/proc")
+        .into_iter()
+        .filter(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|name| runs_ctl(name))
         .collect()
 }
 
 /// The deployment the running system booted: GRUB's `BOOT_IMAGE` under
 /// `/boot/immutable/<id>/` (true: by its own entry, a rollback), else
-/// status.list's first, as deepin's `try_get_ostree` has it.  AT_START is
+/// status.list's first, as deepin's `try_get_ostree` has it.  `AT_START` is
 /// that list's ids when the system started (`BOOTED_LIST`): a deploy since
 /// then has put its own first in the list of now (IDS), which only does
 /// where the start's isn't there.
 fn booted(cmdline: &str, at_start: &[String], ids: &[String]) -> Option<(String, bool)> {
-    cmdline
-        .split_whitespace()
-        .find_map(|w| {
-            w.strip_prefix("BOOT_IMAGE=/boot/immutable/")?
-                .split_once('/')
-                .filter(|(_, f)| f.starts_with("vmlinuz-"))
-                .map(|(id, _)| (id.to_string(), true))
-        })
-        .or_else(|| at_start.first().or(ids.first()).map(|i| (i.clone(), false)))
+    // autorewritten
+    let by_entry = cmdline.split_whitespace().find_map(|word| {
+        let image = word.strip_prefix("BOOT_IMAGE=/boot/immutable/")?;
+        let (id, file) = image.split_once('/')?;
+        file.starts_with("vmlinuz-").then_some(id)
+    });
+    match by_entry {
+        Some(id) => Some((id.to_string(), true)),
+        None => Some((at_start.first().or(ids.first())?.clone(), false)),
+    }
 }
 
 /// Why writable mode is on, when it is.
 fn writable(sys: &Sys) -> Option<String> {
+    // autorewritten
     if sys.exists(WRITABLE_RUNNING) {
         return Some(format!("{WRITABLE_RUNNING} is there"));
     }
     if !sys.exists(WRITABLE) {
         return None;
     }
-    let Some(t) = sys.read(WRITABLE) else {
-        return Some(format!("{WRITABLE} can't be read, so it can't be told"));
-    };
-    writable_json(&t)
+    match sys.read(WRITABLE) {
+        Some(text) => writable_json(&text),
+        None => Some(format!("{WRITABLE} can't be read, so it can't be told")),
+    }
 }
 
 /// What `WRITABLE`'s text T has on, or why that can't be told: each switch is
 /// looked for under `conf`, and beside it too, and one that is in neither
 /// place as a true or false is never taken for off.
 fn writable_json(t: &str) -> Option<String> {
+    // autorewritten
     let Ok(v) = crate::json::parse(t) else {
         return Some(format!("{WRITABLE} isn't JSON, so it can't be told"));
     };
-    let has = |k: &str, on: bool| {
-        [v.get("conf").and_then(|c| c.get(k)), v.get(k)].contains(&Some(&Value::Bool(on)))
+    let is = |switch: &str, on: bool| {
+        [v.at(&["conf", switch]), v.get(switch)].contains(&Some(&Value::Bool(on)))
     };
-    if let Some(k) = SWITCHES.iter().find(|k| has(k, true)) {
+    if let Some(k) = SWITCHES.iter().find(|k| is(k, true)) {
         return Some(format!("{WRITABLE} has \"{k}\": true"));
     }
-    SWITCHES
-        .iter()
-        .find(|k| !has(k, false))
-        .map(|k| format!("{WRITABLE} has no \"{k}\" that is true or false, so it can't be told"))
+    let untold = SWITCHES.iter().find(|k| !is(k, false))?;
+    Some(format!(
+        "{WRITABLE} has no \"{untold}\" that is true or false, so it can't be told"
+    ))
 }
 
 /// deepin's part of the dump, when this is deepin.  SOURCES are the generic

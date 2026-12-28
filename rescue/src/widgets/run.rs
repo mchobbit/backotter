@@ -71,13 +71,18 @@ impl Io for Term {
 
 /// How a dialog's loop ended.
 enum Ran {
+    /// A button, or a key that does what one does.
     Act(Act),
+    /// `P` on the first screen, or `p` on the too-small notice.
     Plain,
+    /// A signal, a hang-up or an error.
     Quit,
+    /// The ticker said so.
     Done,
 }
 
 impl Ran {
+    /// The answer that is the same for every dialog.
     fn answer<T>(self) -> Answer<T> {
         match self {
             Ran::Act(Act::Back) => Answer::Back,

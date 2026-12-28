@@ -138,46 +138,54 @@ pub fn folder(st: &State) -> String {
 
 /// O said, and `sticks.json` updated for it at NOW (seconds).
 fn record(st: &State, o: &Outcome, now: i64, rep: &mut Report) -> Result<(), String> {
-    for l in &o.lines {
-        rep.note(format!("stick: {l}"));
+    // autorewritten
+    for line in &o.lines {
+        rep.note(format!("stick: {line}"));
     }
     rep.note(o.line());
     let now = bko_holt::report::rfc3339(u64::try_from(now).unwrap_or(0));
-    let list = super::recorded(&st.sticks, o, &now);
-    if list != st.sticks {
-        state::write_sticks(&st.dir, &list)?;
+    let sticks = super::recorded(&st.sticks, o, &now);
+    if sticks == st.sticks {
+        return Ok(());
     }
-    Ok(())
+    state::write_sticks(&st.dir, &sticks)
+}
+
+/// STICK's copy of the system.json of the machine ID, sum-checked, and
+/// naming that machine (a folder can be copied or edited by hand).
+fn this_machines_copy(m: &dyn Media, stick: &Stick, id: &str) -> Option<Value> {
+    super::copy_of(m.sys(), stick, id).filter(|copy| {
+        copy.str_at(&["machine", "install_id"])
+            .is_some_and(|named| named.eq_ignore_ascii_case(id))
+    })
 }
 
 /// Run step 8: the copies of this machine's system.json on the sticks
 /// that pass (each sum-checked), for `layouts_since` and `sequence`.
 pub fn copies(h: &mut dyn Host, st: &State) -> Vec<Value> {
+    // autorewritten
     let id = folder(st);
     let Some(m) = h.stick_media() else {
         return Vec::new();
     };
-    let f = find::find(m, &Ask::default(), Level::Write);
-    f.sticks
+    find::find(m, &Ask::default(), Level::Write)
+        .sticks
         .iter()
-        .filter(|s| s.refused.is_none())
-        .filter_map(|s| super::copy_of(m.sys(), s, &id))
-        .filter(|v| {
-            v.str_at(&["machine", "install_id"])
-                .is_some_and(|x| x.eq_ignore_ascii_case(&id))
-        })
+        .filter(|stick| stick.refused.is_none())
+        .filter_map(|stick| this_machines_copy(m, stick, &id))
         .collect()
 }
 
 /// A dry run's word on the stick: which it would write, or why none.
 pub fn dry_run(h: &mut dyn Host, rep: &mut Report) {
+    // autorewritten
     let Some(m) = h.stick_media() else {
         return;
     };
     match pick(m, &Ask::default(), Level::Write, &mut |l| rep.say(l)) {
-        Ok(s) => rep.say(&format!(
+        Ok(stick) => rep.say(&format!(
             "would write this machine's system.json to the stick {}",
-            s.words()
+            stick.words()
         )),
         Err(e) if e.code == "no_stick" => {
             rep.say("no rescue stick is plugged in: none would be written");
@@ -189,11 +197,10 @@ pub fn dry_run(h: &mut dyn Host, rep: &mut Report) {
 /// The `sequence` of the stick's copy B, when B is of the repository
 /// `REPOSITORY_ID`.
 fn sequence_there(b: &[u8], repository_id: Option<&str>) -> Option<u64> {
-    let v = bko_holt::json::parse(std::str::from_utf8(b).ok()?).ok()?;
-    let theirs = v.str_at(&["backup", "repository_id"]);
-    (theirs.is_some() && theirs == repository_id)
-        .then(|| v.get_u64("sequence"))
-        .flatten()
+    let copy = bko_holt::json::parse(std::str::from_utf8(b).ok()?).ok()?;
+    // Two that name no repository aren't of the same one.
+    let same = copy.str_at(&["backup", "repository_id"])? == repository_id?;
+    same.then(|| copy.get_u64("sequence")).flatten()
 }
 
 /// Run step 16, after a pass: TEXT (DOC parsed), the system.json just
@@ -210,61 +217,68 @@ pub fn after_pass(
     known: u64,
     rep: &mut Report,
 ) {
+    // autorewritten
     let stop = h.stop_flag();
     let now = h.now();
-    let Some(media) = h.stick_media() else {
+    let Some(m) = h.stick_media() else {
         return;
     };
-    let mut say = |line: &str| rep.say(line);
-    let found = match pick(media, &Ask::default(), Level::Write, &mut say) {
-        Ok(found) => found,
-        Err(e) if e.code == "no_stick" => {
-            rep.say("no rescue stick is plugged in: none written");
-            return;
-        }
-        Err(e) if e.code == "several_sticks" => {
-            rep.note(format!(
-                "no stick written: {} (`bko-backup stick --stick ID`)",
-                e.text.trim_end_matches("; choose one with --stick ID")
-            ));
-            return;
-        }
-        Err(e) => {
-            rep.note(format!("no stick written: {}", e.text));
-            return;
-        }
+    let stick = match pick(m, &Ask::default(), Level::Write, &mut |l| rep.say(l)) {
+        Ok(stick) => stick,
+        Err(e) => return none_picked(&e, rep),
     };
     let id = folder(st);
+    // Read before the write replaces it.
+    let unknown = super::held(m.sys(), &stick, &id)
+        .and_then(|copy| sequence_there(&copy.body, doc.str_at(&["backup", "repository_id"])))
+        .filter(|n| *n > known);
     let what = ToWrite {
         text,
         doc,
         folder: &id,
     };
-    let theirs = super::held(media.sys(), &found, &id)
-        .and_then(|c| sequence_there(&c.body, doc.str_at(&["backup", "repository_id"])))
-        .filter(|n| *n > known);
-    match update(media, &found, &what, stop) {
-        Ok(done) => {
-            if let Some(n) = theirs {
-                rep.note(format!(
-                    "stick {}: it held this machine's backup {n} of the same repository, which neither this machine's state nor its newest snapshots know (another copy of this machine wrote it, or this one was restored from an older backup): this run's took its place, the old copy kept there as {} until the next write when there was room",
-                    done.stick,
-                    super::write::PREV
-                ));
-            }
-            rep.stick = Some(done.to_json());
-            if let Err(e) = record(st, &done, now, rep) {
-                rep.note(format!("the stick was written, but {}: {e}", state::STICKS));
-            }
+    let done = match update(m, &stick, &what, stop) {
+        Ok(done) => done,
+        Err(e) => {
+            // `bko-backup stick` refuses a `stick_newer` the same: its words
+            // say the way out.
+            let later = if e.code == "stick_newer" {
+                ""
+            } else {
+                "; `bko-backup stick` writes it later"
+            };
+            rep.note(format!(
+                "the stick wasn't written ({}): {}{later}",
+                e.code, e.text
+            ));
+            return;
         }
-        // `bko-backup stick` refuses the same: its words say the way out.
-        Err(e) if e.code == "stick_newer" => {
-            rep.note(format!("the stick wasn't written ({}): {}", e.code, e.text));
-        }
-        Err(e) => rep.note(format!(
-            "the stick wasn't written ({}): {}; `bko-backup stick` writes it later",
-            e.code, e.text
+    };
+    if let Some(n) = unknown {
+        rep.note(format!(
+            "stick {}: it held this machine's backup {n} of the same repository, which neither this machine's state nor its newest snapshots know (another copy of this machine wrote it, or this one was restored from an older backup): this run's took its place, the old copy kept there as {} until the next write when there was room",
+            done.stick,
+            super::write::PREV
+        ));
+    }
+    rep.stick = Some(done.to_json());
+    if let Err(e) = record(st, &done, now, rep) {
+        rep.note(format!("the stick was written, but {}: {e}", state::STICKS));
+    }
+}
+
+/// Says why (E, `pick`'s) a run writes no stick.  None plugged in is the
+/// usual case, not kept in the result.
+fn none_picked(e: &Stop, rep: &mut Report) {
+    // autorewritten
+    match e.code {
+        "no_stick" => rep.say("no rescue stick is plugged in: none written"),
+        // A run takes no --stick: the command that does.
+        "several_sticks" => rep.note(format!(
+            "no stick written: {} (`bko-backup stick --stick ID`)",
+            e.text.trim_end_matches("; choose one with --stick ID")
         )),
+        _ => rep.note(format!("no stick written: {}", e.text)),
     }
 }
 

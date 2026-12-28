@@ -75,6 +75,7 @@ pub fn is_uuid(s: &str) -> bool {
 
 /// A version 4 (random) UUID from 16 random bytes, lowercase.
 pub fn uuid_v4(mut b: [u8; 16]) -> String {
+    // autoreviewed: original kept
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let mut h = String::with_capacity(32);
@@ -186,20 +187,85 @@ pub fn hardware(this: Option<&str>, snaps: &[SnapshotMachine], now: u64) -> Hard
 mod tests {
     use super::*;
 
+    const UUID: &str = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
+
+    fn id(text: &str) -> InstallId {
+        InstallId::parse(text).unwrap()
+    }
+
     #[test]
     fn ids() {
-        let u = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0";
-        assert_eq!(InstallId::parse(&format!("{u}\n")).unwrap().as_str(), u);
-        let up = InstallId::parse("ROOT-0F1E2D3C-4B5A-4968-8776-A5B4C3D2E1F0");
-        assert!(up.is_ok(), "any case is an ID");
-        assert_eq!(up.unwrap().uuid(), None, "root- is lowercase only");
-        let r = InstallId::parse(&format!("root-{}", u.to_uppercase())).unwrap();
-        assert_eq!(r.uuid().as_deref(), Some(u));
-        // A ZFS root's GUID: an ID, but no UUID.
-        let z = InstallId::parse("root-12345678901234567890").unwrap();
-        assert_eq!(z.uuid(), None);
-        for bad in ["", ".hidden", "a/b", "a b", &"x".repeat(65), "é"] {
-            assert!(InstallId::parse(bad).is_err(), "{bad:?}");
+        // autorewritten
+        let longest = "x".repeat(64);
+        for good in [UUID, "AB", "-a", "_", "a.", "a..b", &longest] {
+            assert_eq!(id(good).as_str(), good);
+        }
+        // The file's newline, and any other white space, at both ends.
+        assert_eq!(id(&format!("{UUID}\n")), id(UUID));
+        assert_eq!(id("\u{3000} ab\u{a0}\n"), id("ab"));
+
+        let too_long = "x".repeat(65);
+        for bad in ["", ".hidden", "..", "a/b", "a b", "a\nb", "é", &too_long] {
+            let e = InstallId::parse(bad).unwrap_err();
+            assert_eq!(e, format!("{bad:?} isn't an install ID"));
+        }
+        // The error shows the text without the white space around it.
+        let e = InstallId::parse(" a/b\n").unwrap_err();
+        assert_eq!(e, r#""a/b" isn't an install ID"#);
+    }
+
+    #[test]
+    fn an_id_is_shown_as_it_is() {
+        let ab = id("ab");
+        assert_eq!(format!("{ab}|{ab:>6}|{ab:.1}"), "ab|ab|ab");
+        assert_eq!(format!("{ab:?}"), r#"InstallId("ab")"#);
+    }
+
+    #[test]
+    fn the_uuid_in_an_id() {
+        // autorewritten
+        let upper = UUID.to_uppercase();
+        for with in [
+            UUID,
+            &upper,
+            &format!("root-{UUID}"),
+            &format!("root-{upper}"),
+        ] {
+            assert_eq!(id(with).uuid().as_deref(), Some(UUID), "{with}");
+        }
+        for without in [
+            "root-",
+            // A ZFS root's GUID.
+            "root-12345678901234567890",
+            // `root-` is lowercase only, and taken off once.
+            &format!("ROOT-{UUID}"),
+            &format!("root-root-{UUID}"),
+        ] {
+            assert_eq!(id(without).uuid(), None, "{without}");
+        }
+    }
+
+    #[test]
+    fn uuid_form() {
+        // autorewritten
+        assert!(is_uuid(UUID) && is_uuid(&UUID.to_uppercase()));
+        // One character less or more; 36 bytes, but not of ASCII.
+        for bad in [
+            "",
+            &UUID[1..],
+            &UUID[..35],
+            &format!("{UUID}0"),
+            &"é".repeat(18),
+        ] {
+            assert!(!is_uuid(bad), "{bad}");
+        }
+        // One wrong character, at every place.
+        for (i, c) in UUID.char_indices() {
+            for wrong in ["g", if c == '-' { "0" } else { "-" }] {
+                let mut bad = UUID.to_string();
+                bad.replace_range(i..=i, wrong);
+                assert!(!is_uuid(&bad), "{bad}");
+            }
         }
     }
 
@@ -209,62 +275,124 @@ mod tests {
         assert_eq!(u, "ffffffff-ffff-4fff-bfff-ffffffffffff");
         let u = uuid_v4([0; 16]);
         assert_eq!(u, "00000000-0000-4000-8000-000000000000");
-        assert!(is_uuid(&u));
+        let u = uuid_v4(std::array::from_fn(|i| u8::try_from(i * 0x11).unwrap()));
+        assert_eq!(u, "00112233-4455-4677-8899-aabbccddeeff");
+    }
+
+    #[test]
+    fn new_ids() {
         let a = InstallId::new_random().unwrap();
         let b = InstallId::new_random().unwrap();
-        assert!(a != b && a.uuid().as_deref() == Some(a.as_str()), "{a} {b}");
+        assert_ne!(a, b);
+        assert_eq!(a.uuid().as_deref(), Some(a.as_str()), "a lowercase UUID");
+        assert_eq!(&a.as_str()[14..15], "4", "the version of {a}");
     }
 
     #[test]
     fn random_source_refusals() {
+        // autorewritten
+        let refusal = |path: &Path| random_16(path).unwrap_err();
         let t = bko_holt::testutil::TempDir::new("bkob-rand");
-        let f = t.path().join("urandom");
-        std::fs::write(&f, "0123456789abcdefghij").unwrap();
-        assert!(random_16(&f).unwrap_err().contains("plain file"));
-        assert!(random_16(&t.path().join("none")).is_err());
-        #[cfg(unix)]
+
+        // A plain file, by itself or behind a link, whatever is in it.
+        let (full, empty) = (t.path().join("urandom"), t.path().join("empty"));
+        let link = t.path().join("link");
+        std::fs::write(&full, "0123456789abcdefghij").unwrap();
+        std::fs::write(&empty, "").unwrap();
+        std::os::unix::fs::symlink(&full, &link).unwrap();
+        for path in [&full, &empty, &link] {
+            let p = path.display();
+            let e = format!("{p} is a plain file, not the system's random source");
+            assert_eq!(refusal(path), e);
+        }
+
+        let none = t.path().join("none");
+        let e = format!(
+            "can't open {}, the system's random source: ",
+            none.display()
+        );
+        assert!(refusal(&none).starts_with(&e), "{}", refusal(&none));
+        // No plain file, but nothing to read bytes from.
+        let e = refusal(Path::new("/"));
         assert!(
-            random_16(Path::new("/dev/zero"))
-                .unwrap_err()
-                .contains("equal")
+            e.starts_with("can't read /, the system's random source: "),
+            "{e}"
+        );
+        // Too few bytes: none is made up.
+        assert_eq!(
+            refusal(Path::new("/dev/null")),
+            "can't read /dev/null, the system's random source: failed to fill whole buffer"
+        );
+        assert_eq!(
+            refusal(Path::new("/dev/zero")),
+            "/dev/zero gave 16 equal bytes: it isn't a working random source"
         );
     }
 
-    fn snap(time: u64, dmi: &str) -> SnapshotMachine {
+    const DAY: u64 = 86400;
+    const NOW: u64 = 100 * DAY;
+    /// The DMI UUIDs of this machine and of another.
+    const THIS: Option<&str> = Some("aaaa");
+    const OTHER: Option<&str> = Some("BBBB");
+
+    fn snap(time: u64, dmi_uuid: Option<&str>) -> SnapshotMachine {
         SnapshotMachine {
             time,
-            dmi_uuid: (!dmi.is_empty()).then(|| dmi.to_string()),
+            dmi_uuid: dmi_uuid.map(str::to_string),
         }
     }
 
     #[test]
-    fn hardware_rule() {
-        let day = 86400;
-        let now = 100 * day;
-        let (a, b) = ("aaaa", "BBBB");
-        // Nothing to compare.
-        assert_eq!(hardware(Some(a), &[], now), Hardware::Same);
-        assert_eq!(hardware(None, &[snap(now, b)], now), Hardware::Same);
-        assert_eq!(hardware(Some(a), &[snap(now, "")], now), Hardware::Same);
-        // This machine's newest, any case.
-        assert_eq!(
-            hardware(Some("bbbb"), &[snap(now - day, a), snap(now, b)], now),
-            Hardware::Same
-        );
-        // A replaced machine: every earlier snapshot is the old hardware's.
-        assert_eq!(
-            hardware(Some(a), &[snap(now - 2 * day, b), snap(now - day, b)], now),
-            Hardware::Replaced
-        );
-        // Alternating: this machine's snapshot within 30 days, then another's.
+    fn hardware_unknown() {
+        assert_eq!(hardware(THIS, &[], NOW), Hardware::Same);
+        for unknown in [None, Some("")] {
+            let s = [snap(NOW, OTHER)];
+            assert_eq!(hardware(unknown, &s, NOW), Hardware::Same);
+            // The newest counts, though an older one is another machine's.
+            let s = [snap(NOW - DAY, OTHER), snap(NOW, unknown)];
+            assert_eq!(hardware(THIS, &s, NOW), Hardware::Same);
+        }
+    }
+
+    #[test]
+    fn hardware_newest() {
+        // autorewritten
+        // This machine's, in any case and at any place in the list.
+        let mut s = [snap(NOW - DAY, OTHER), snap(NOW, Some("AAAA"))];
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Same);
+        s.reverse();
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Same);
+        // Two in the same second: the last in the list is the newest, and
+        // the other isn't an earlier one.
+        let mut s = [snap(NOW, THIS), snap(NOW, OTHER)];
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Replaced);
+        s.reverse();
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Same);
+    }
+
+    #[test]
+    fn hardware_replaced_or_alternating() {
+        // autorewritten
+        // Every snapshot is the old hardware's.
+        let s = [snap(NOW - 2 * DAY, OTHER), snap(NOW - DAY, OTHER)];
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Replaced);
+        // This machine's between two of the other's.
         let s = [
-            snap(now - day, b),
-            snap(now - 3 * day, a),
-            snap(now - 2 * day, b),
+            snap(NOW - DAY, OTHER),
+            snap(NOW - 3 * DAY, THIS),
+            snap(NOW - 2 * DAY, OTHER),
         ];
-        assert_eq!(hardware(Some(a), &s, now), Hardware::Alternating);
-        // This machine's last snapshot over 30 days ago: replaced back.
-        let s = [snap(now - 40 * day, a), snap(now - day, b)];
-        assert_eq!(hardware(Some(a), &s, now), Hardware::Replaced);
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Alternating);
+
+        // This machine's last snapshot 30 days before NOW, not before the
+        // newest; a second older, the machine is replaced back.
+        assert_eq!(ALTERNATING_WINDOW_SECS, 30 * DAY);
+        let mut s = [snap(NOW - 30 * DAY, THIS), snap(NOW - DAY, OTHER)];
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Alternating);
+        s[0].time -= 1;
+        assert_eq!(hardware(THIS, &s, NOW), Hardware::Replaced);
+        // A clock that stands near the epoch: the window starts there.
+        let s = [snap(0, THIS), snap(1, OTHER)];
+        assert_eq!(hardware(THIS, &s, 2), Hardware::Alternating);
     }
 }

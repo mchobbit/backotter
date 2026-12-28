@@ -1713,9 +1713,9 @@ pub(crate) fn only_copy_problems(
             out.extend(freebsd_lost(fam, layout, sys, &wiped, wipes, (x, is, *foreign)));
         }
     }
-    for (x, is, _) in unknown.iter().filter(|_| wipes) {
+    for (x, is, seen) in unknown.iter().filter(|_| wipes) {
         if !opts.accept_empty.contains(&x.dev) && !super::left_out::is(layout, &x.dev) {
-            out.extend(freebsd_unknown(layout, sys, &wiped, x, is));
+            out.extend(freebsd_unknown(layout, sys, &wiped, (x, is, *seen)));
         }
     }
     let apart = apart::all(layout);
@@ -1816,30 +1816,39 @@ fn own_places<'a>(
 
 /// `only_copy_problems`' problem for X, a partition of a `FreeBSD` dump that
 /// holds IS (`geom::unknown`), where its place on its own disk (`own_places`)
-/// isn't blank, or can't be read.
+/// isn't blank, or can't be read.  SEEN: the dump saw something there; else it
+/// was blank then (an older dump doesn't say), and what is there is newer.
 fn freebsd_unknown(
     layout: &Layout,
     sys: &Sys,
     wiped: &[(&Disk, &TargetDisk)],
-    x: &Unbacked,
-    is: &str,
+    (x, is, seen): (&Unbacked, &str, bool),
 ) -> Option<Problem> {
     let (dev, accepted) = (&x.dev, x.accepted);
     own_places((disk_of(layout, dev)?, dev), wiped).into_iter().find_map(|(t, b)| {
         let (blank, why) = super::target::read_dev(sys, b, |f| apart::blank(f));
         let on = t.path();
         let (text, why) = if blank == Some(false) {
+            let now = if seen {
+                format!("it held {is}, and /dev/{}, its place, isn't blank right now, but", b.name)
+            } else {
+                format!("the dump names nothing on it, but something is on /dev/{}, its place, now;", b.name)
+            };
             let text = format!(
-                "{dev}: it held {is}, and /dev/{}, its place, isn't blank right now, but {}; {}",
-                b.name,
+                "{dev}: {now} {}; {}",
                 x.reason(false),
                 x.todo(dev, &on, false)
             );
             (text, None)
         } else {
             let why = why?;
+            let what = if seen {
+                format!("what it held ({is}) is still")
+            } else {
+                "something is there now,".to_string()
+            };
             let text = format!(
-                "{dev}: {why}, so it isn't known whether what it held ({is}) is still on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+                "{dev}: {why}, so it isn't known whether {what} on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
                 x.reason(false)
             );
             (text, Some(why))

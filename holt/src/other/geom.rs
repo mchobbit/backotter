@@ -327,26 +327,14 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
         .collect()
 }
 
-/// Partition types that hold no files, whatever is in them: BIOS boot,
-/// `PReP`, FreeBSD's and `MidnightBSD`'s boot, Microsoft's reserved one, swap
-/// (Linux's, `FreeBSD`'s, `MidnightBSD`'s, NetBSD's), and an MBR's swap and
-/// extended partitions.
-const NO_FILES: [&str; 14] = [
-    "21686148-6449-6e6f-744e-656564454649",
-    "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
-    super::freebsd::FREEBSD_BOOT,
-    super::freebsd::MIDNIGHTBSD_BOOT,
-    "e3c9e316-0b5c-4db8-817d-f92df00215ae",
-    "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
-    "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
-    "85d5e45c-237c-11e1-b4b3-e89a8f7fc3a7",
-    "49f48d32-b10e-11dc-b99b-0019d1879648",
-    "0x82",
-    "0x05",
-    "0x0f",
-    "0x85",
-    "0x5",
-];
+/// Whether a partition of type PTYPE holds no files, whatever is in it: one
+/// with nothing to back up, or the boot code of `FreeBSD` or `MidnightBSD`.
+fn no_files(ptype: &str) -> bool {
+    super::freebsd::boot_type(ptype).is_some()
+        || crate::parttable::NOTHING_TO_BACK_UP
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(ptype))
+}
 
 /// What HEAD, the start of a partition no probe knows, says it is: Windows'
 /// `BitLocker` and `ReFS`, Apple's APFS and HFS+.
@@ -367,8 +355,7 @@ fn known_by_head(head: &[u8]) -> Option<&'static str> {
 /// and in which no probe knows anything: what it is, if its first bytes say,
 /// and null where they don't.  None where it is blank, or holds no files.
 pub(super) fn unrecognised(ptype: &str, src: &dyn crate::bytes::ByteSource) -> Option<Value> {
-    let no_files = NO_FILES.iter().any(|t| t.eq_ignore_ascii_case(ptype));
-    if no_files || crate::load::apart::blank(src) {
+    if no_files(ptype) || crate::load::apart::blank(src) {
         return None;
     }
     let ty = known_by_head(&src.read_at(0, 2048));
@@ -402,7 +389,7 @@ pub(crate) fn unknown(v: &Value) -> Vec<(Unbacked, String, bool)> {
                 && !["boot_code", "esp_image", "raw_partition", "geli", "label_partitions"]
                     .iter()
                     .any(|k| set(p, k))
-                && !NO_FILES.iter().any(|t| t.eq_ignore_ascii_case(ty))
+                && !no_files(ty)
         })
         .filter_map(|p| {
             let dev = p.get_str("name").filter(|n| !used(n))?;
@@ -968,6 +955,53 @@ pub(super) fn by_serial(e: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::sys::FakeRunner;
+
+    /// Leftovers in a partition whose type holds no files aren't an only copy,
+    /// neither for `dump` nor for `load`: each GPT and MBR type of them.
+    #[test]
+    fn types_that_hold_no_files_are_never_unknown() {
+        let junk = crate::bytes::MemSource(vec![0x5a; 8192]);
+        let plan = |ty: &str| {
+            let v = format!(
+                r#"{{"os": {{"family": "freebsd"}}, "storage": {{"disks": [{{"name": "ada0", "partitions": [
+                    {{"name": "ada0p1", "type": "{ty}", "content": null, "unrecognised": {{"type": null}}}}]}}]}}}}"#
+            );
+            unknown(&crate::json::parse(&v).unwrap()).len()
+        };
+        for ty in [
+            // MidnightBSD's data; ZFS on Solaris (/usr); an MBR's NTFS.
+            "85d5e45a-237c-11e1-b4b3-e89a8f7fc3a7",
+            "6a898cc3-1dd2-11b2-99a6-080020736631",
+            "0x07",
+        ] {
+            assert!(unrecognised(ty, &junk).is_some() && plan(ty) == 1, "{ty}");
+        }
+        for ty in [
+            // BIOS boot, PReP (GPT, MBR), Microsoft's reserved, ZFS's reserved.
+            "21686148-6449-6e6f-744e-656564454649",
+            "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
+            "0x41",
+            "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+            "6a945a3b-1dd2-11b2-99a6-080020736631",
+            // Swap: Linux (GPT, MBR), FreeBSD, MidnightBSD, NetBSD, Solaris.
+            "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+            "0x82",
+            "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
+            "85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7",
+            "49f48d32-b10e-11dc-b99b-0019d1879648",
+            "6a87c46f-1dd2-11b2-99a6-080020736631",
+            // An MBR's extended ones; FreeBSD's and MidnightBSD's boot.
+            "0x05",
+            "0x0f",
+            "0x85",
+            "83bd6b9d-7f41-11dc-be0b-001560b84f0f",
+            "85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7",
+        ] {
+            assert!(unrecognised(ty, &junk).is_none() && plan(ty) == 0, "{ty}");
+            let upper = ty.to_uppercase().replace("0X", "0x");
+            assert!(unrecognised(&upper, &junk).is_none(), "{upper}");
+        }
+    }
 
     /// `kern.geom.conftxt` as FreeBSD 15.1 printed it (2026-12-28): two disks
     /// with a mirror per partition, a disk with an MBR and a BSD disklabel in

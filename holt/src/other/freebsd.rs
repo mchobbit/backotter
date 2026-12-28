@@ -2379,6 +2379,17 @@ pub(super) mod tests {
             let p = said(&img, &own, &[]);
             let Some(holds) = holds else {
                 assert!(p.is_empty() && w.is_empty() && n.is_empty(), "{ty}: {p:?} {w:?} {n:?}");
+                // Something is there since the dump: it isn't what that held.
+                let mut later = img.clone();
+                later[40 * 512..8151 * 512].fill(0x5a);
+                let p = said(&later, &own, &[]);
+                if ty != UFS_T {
+                    assert!(p.is_empty(), "{ty}: {p:?}");
+                    continue;
+                }
+                let starts = "vtbd1p1: the dump names nothing on it, but something is on /dev/vtbd1p1, its place, now; ";
+                assert!(p.len() == 1 && p[0].starts_with(starts) && !p[0].contains("held"), "{p:?}");
+                assert!(said(&later, &own, &["--accept-empty", "vtbd1p1"]).is_empty());
                 continue;
             };
             assert!(w.len() == 1 && w[0].starts_with(&format!("vtbd1p1: it holds {holds}: ")), "{w:?}");

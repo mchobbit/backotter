@@ -217,6 +217,15 @@ def xattr_kind(name):
     return "other-xattr"
 
 
+def xattr_value(xattrs, name):
+    """fsmeta.py's xattr_value() (a copy, as UNREADABLE is), for a listing's values too: a
+    bcachefs_effective.project of 0, which bcachefs lists once a file was given ID 0, is none."""
+    v = xattrs.get(name)
+    if name == "bcachefs_effective.project" and re.fullmatch("(00|20|0a)*30(00|20|0a)*", v or ""):
+        return None
+    return v
+
+
 def _tkind(base, t):
     return {"dir": f"{base} (dirs)", "symlink": f"{base} (symlinks)"}.get(t, base)
 
@@ -271,7 +280,7 @@ def entry_diffs(path, b, a, atime_ok=True):
             d("acl", acl_attr(b.get("dacl") or [], a.get("dacl") or [], True), b.get("dacl"), a.get("dacl"))
     bx, ax = b.get("xattrs") or {}, a.get("xattrs") or {}
     for n in sorted(bx.keys() | ax.keys()):
-        if bx.get(n) != ax.get(n):
+        if xattr_value(bx, n) != xattr_value(ax, n):
             sv = f"{len(bx[n]) // 2} bytes" if n in bx else "absent"
             rv = f"{len(ax[n]) // 2} bytes" if n in ax else "absent"
             d(xattr_kind(n), xattr_attr(n), f"{disp(n)[:60]} {sv}", rv)

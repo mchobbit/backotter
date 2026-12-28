@@ -113,8 +113,8 @@ pub(crate) const RUN: &str = "--run";
 pub(crate) fn needed(c: &Cmd) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for p in programs(c) {
-        let tool = TOOLS.contains(&p.as_str()) && !c.may_lack.contains(&p.as_str());
-        if tool && !out.contains(&p) {
+        let name = p.as_str();
+        if TOOLS.contains(&name) && !c.may_lack.contains(&name) && !out.contains(&p) {
             out.push(p);
         }
     }
@@ -124,70 +124,75 @@ pub(crate) fn needed(c: &Cmd) -> Vec<String> {
 /// Stops at a step whose script runs what `TOOLS` doesn't name.
 #[cfg(debug_assertions)]
 pub(crate) fn assert_declared(c: &Cmd, archiver: &str) {
+    // autorewritten
     let exe = std::env::current_exe().unwrap_or_default();
+    let declared = |p: &str| {
+        [BUILTINS, TOOLS, VARIABLES].iter().any(|k| k.contains(&p))
+            || p == archiver
+            || exe == std::path::Path::new(p)
+    };
     for p in programs(c) {
         assert!(
-            [BUILTINS, TOOLS, VARIABLES].iter().any(|k| k.contains(&p.as_str()))
-                || p == archiver
-                || exe == std::path::Path::new(&p),
+            declared(&p),
             "`{p}` in a step's script: name it in load/shtools.rs TOOLS, so that a plan says when it isn't installed: {:?}",
             c.argv
         );
     }
 }
 
-/// The commands of the scripts C gives a shell on this system: not of
-/// what runs in the restored one (`chroot`'s), and not C's own program.  A
-/// script too long for an argument is the step's that writes it (`Cmd::sh`).
+/// The commands of the scripts C gives a shell on this system, in the order
+/// they stand there, and not C's own program.  A script too long for an
+/// argument is the step's that writes it (`Cmd::sh`).
 fn programs(c: &Cmd) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(script) = c.written_script() {
-        in_script(script, &[], &mut out);
-        return out;
+    match c.written_script() {
+        Some(script) => in_script(script, &[]),
+        None => in_argv(&c.argv),
     }
-    in_argv(&c.argv, &mut out);
-    if !out.is_empty() {
-        out.remove(0);
-    }
-    out
 }
 
-/// ARGV's program, then those of the script it gives a shell, itself or
-/// behind it (`unshare ... sh -c TEXT`), and of the command that script
-/// runs as its `"$@"`.
-fn in_argv(argv: &[String], out: &mut Vec<String>) {
-    let Some(prog) = argv.first() else {
-        return;
-    };
-    out.push(prog.clone());
-    let here = argv.iter().position(|a| a == "chroot").unwrap_or(argv.len());
-    let shell = |w: &[String]| {
-        (w[1] == "-c" || w[1] == "-ec") && ["sh", "bash", "/bin/sh"].contains(&w[0].as_str())
-    };
-    let Some(at) = argv[..here].windows(2).position(shell) else {
-        return;
+/// The commands of the script ARGV gives a shell, itself or behind its own
+/// program (`unshare ... sh -c TEXT`).  What stands behind a `chroot` runs in
+/// the restored system, so it isn't looked at.
+fn in_argv(argv: &[String]) -> Vec<String> {
+    // autorewritten
+    let here = argv.split(|a| a == "chroot").next().unwrap_or_default();
+    let shell = here.windows(2).position(|w| {
+        matches!(w[1].as_str(), "-c" | "-ec") && matches!(w[0].as_str(), "sh" | "bash" | "/bin/sh")
+    });
+    let Some(at) = shell else {
+        return Vec::new();
     };
     let script = argv.get(at + 2).map_or("", String::as_str);
-    in_script(script, argv.get(at + 4..).unwrap_or_default(), out);
+    // Its arguments begin behind its `$0`.
+    in_script(script, argv.get(at + 4..).unwrap_or_default())
 }
 
-/// The programs of SCRIPT, which has ARGS as its `"$@"`.
-fn in_script(script: &str, args: &[String], out: &mut Vec<String>) {
+/// The commands of SCRIPT, and those of the command it runs as its `"$@"`,
+/// which is in ARGS.
+fn in_script(script: &str, args: &[String]) -> Vec<String> {
+    // autorewritten
     let mut r = Reader::default();
     r.read(script);
+    let mut out = Vec::new();
     for w in r.words {
         if w == ARGS {
-            // Behind what the script takes off them first (a disk, the
-            // target), the chroot's is the only command, but where `RUN`
-            // says where it is.
-            let run = args.iter().position(|a| a == RUN).map(|i| i + 1);
-            let chroot = || args.iter().position(|a| a == "chroot");
-            let from = run.or_else(chroot).unwrap_or(0);
-            in_argv(&args[from..], out);
+            let run = run_by(args);
+            out.extend(run.first().cloned());
+            out.extend(in_argv(run));
         } else if !r.functions.contains(&w) {
             out.push(w);
         }
     }
+    out
+}
+
+/// The command a script runs as its `"$@"`, out of its ARGS.  What stands
+/// before it (a disk, the target) the script takes off first: `RUN` says
+/// where it begins, and without one only a `chroot` has anything before it.
+fn run_by(args: &[String]) -> &[String] {
+    let find = |word: &str| args.iter().position(|a| a == word);
+    let from = find(RUN).map(|i| i + 1).or_else(|| find("chroot"));
+    &args[from.unwrap_or(0)..]
 }
 
 /// Reads a script for the words in a command's place, as much of the
@@ -278,8 +283,8 @@ impl Reader {
                 }
                 _ => {
                     let w = self.word();
-                    let fd = w.chars().all(|c| c.is_ascii_digit())
-                        && matches!(self.peek(0), '<' | '>');
+                    let fd =
+                        w.chars().all(|c| c.is_ascii_digit()) && matches!(self.peek(0), '<' | '>');
                     if fd {
                         continue;
                     }
@@ -499,17 +504,29 @@ mod tests {
             ("a | b && c || d; e & f\ng", "a b c d e f g"),
             ("X=1 Y=$(a b) c x=$(d)", "a c d"),
             ("[ \"$(a x | b)\" = \"$((c - 1))\" ] || { d; }", "[ a b d"),
-            ("if a; then b; elif ! c; then d; else e; fi; f", "a b c d e f"),
-            ("until a; b; do c; done <\"$f\" >&2 2>/dev/null; d", "a b c d"),
+            (
+                "if a; then b; elif ! c; then d; else e; fi; f",
+                "a b c d e f",
+            ),
+            (
+                "until a; b; do c; done <\"$f\" >&2 2>/dev/null; d",
+                "a b c d",
+            ),
             ("for i in a \"$(b)\" 'c'; do d; done", "b d"),
-            ("case $(a) in x|y) b;; 'z z') c ;; *) d; esac; e", "a b c d e"),
+            (
+                "case $(a) in x|y) b;; 'z z') c ;; *) d; esac; e",
+                "a b c d e",
+            ),
             ("f() { a; }; f; b", "a b"),
             ("trap 'a \"$x\"' EXIT; exec b", "a trap b"),
             ("a <<E\nb\nE\nc # d; e", "a c"),
             ("a <(b | c) > d; (e; f)", "a b c e f"),
             ("a \"${x:-$(b)}\" ${y#*$'\\t'} \"it's\"; c", "a b c"),
             ("chroot /t sh -c 'a; b' && c", "chroot c"),
-            ("'a' b; \"$l\" c; /usr/gnu/bin/stat d", "a \"$l\" /usr/gnu/bin/stat"),
+            (
+                "'a' b; \"$l\" c; /usr/gnu/bin/stat d",
+                "a \"$l\" /usr/gnu/bin/stat",
+            ),
         ] {
             assert_eq!(of(script).join(" "), want, "{script}");
         }
@@ -521,12 +538,21 @@ mod tests {
 
     #[test]
     fn a_scripts_arguments() {
-        let c = Cmd::script("d=$1; shift; blockdev \"$d\"; \"$@\"", &["/dev/vda", "chroot", "/t", "grub-install"]);
+        let c = Cmd::script(
+            "d=$1; shift; blockdev \"$d\"; \"$@\"",
+            &["/dev/vda", "chroot", "/t", "grub-install"],
+        );
         assert_eq!(programs(&c), ["shift", "blockdev", "chroot"]);
         let c = Cmd::script("\"$@\" 2>e; cat e", &["rustic-bko", "restore"]);
         assert_eq!(programs(&c), ["rustic-bko", "cat"]);
         // Behind another program, and in the restored system.
-        let c = Cmd::new(&["unshare", "--mount", "sh", "-c", "mount x && exec chroot /t a"]);
+        let c = Cmd::new(&[
+            "unshare",
+            "--mount",
+            "sh",
+            "-c",
+            "mount x && exec chroot /t a",
+        ]);
         assert_eq!(programs(&c), ["mount", "chroot"]);
         let c = Cmd::new(&["chroot", "/t", "sh", "-c", "a; b"]);
         assert!(programs(&c).is_empty());
@@ -535,7 +561,11 @@ mod tests {
 
     #[test]
     fn needed_tools() {
-        let c = Cmd::new(&["sh", "-c", "flock 9; modprobe zfs; zpool list; zpool create x"]);
+        let c = Cmd::new(&[
+            "sh",
+            "-c",
+            "flock 9; modprobe zfs; zpool list; zpool create x",
+        ]);
         assert_eq!(needed(&c), ["flock", "modprobe", "zpool"]);
         assert_eq!(needed(&c.may_lack(&["flock", "modprobe"])), ["zpool"]);
     }
@@ -560,6 +590,9 @@ mod tests {
     fn a_tool_nobody_declared() {
         let ok = Cmd::new(&["sh", "-c", "dd if=/x; rustic-bko dump; \"$l\" y"]);
         assert_declared(&ok, "rustic-bko");
-        assert_declared(&Cmd::new(&["sh", "-c", "dd if=/x && newtool -f"]), "rustic-bko");
+        assert_declared(
+            &Cmd::new(&["sh", "-c", "dd if=/x && newtool -f"]),
+            "rustic-bko",
+        );
     }
 }

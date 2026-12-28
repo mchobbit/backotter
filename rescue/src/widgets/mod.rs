@@ -403,12 +403,22 @@ impl Dialog {
         d.focus = Focus::None;
         d
     }
+}
 
-    pub fn list(&self) -> Option<&List> {
-        self.parts.iter().find_map(|p| match p {
-            Part::List(l) => Some(l),
+/// What the first part of a kind holds, from the parts' `iter()` or
+/// `iter_mut()`.
+macro_rules! first_part {
+    ($parts:expr, $kind:ident) => {
+        $parts.find_map(|p| match p {
+            Part::$kind(x) => Some(x),
             _ => None,
         })
+    };
+}
+
+impl Dialog {
+    pub fn list(&self) -> Option<&List> {
+        first_part!(self.parts.iter(), List)
     }
 
     /// Whether the focus is on a list.
@@ -417,58 +427,37 @@ impl Dialog {
     }
 
     pub fn field(&self) -> Option<&Field> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Field(f) => Some(f),
-            _ => None,
-        })
+        first_part!(self.parts.iter(), Field)
     }
 
     pub fn field_mut(&mut self) -> Option<&mut Field> {
-        self.parts.iter_mut().find_map(|p| match p {
-            Part::Field(f) => Some(f),
-            _ => None,
-        })
+        first_part!(self.parts.iter_mut(), Field)
     }
 
     pub fn words_part(&self) -> Option<&Words> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Words(w) => Some(w),
-            _ => None,
-        })
+        first_part!(self.parts.iter(), Words)
     }
 
     pub fn cycle_part(&self) -> Option<&Cycle> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Cycle(x) => Some(x),
-            _ => None,
-        })
+        first_part!(self.parts.iter(), Cycle)
     }
 
     pub fn serials(&self) -> Option<&Serials> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Serials(x) => Some(x),
-            _ => None,
-        })
+        first_part!(self.parts.iter(), Serials)
     }
 
     pub fn serials_mut(&mut self) -> Option<&mut Serials> {
-        self.parts.iter_mut().find_map(|p| match p {
-            Part::Serials(x) => Some(x),
-            _ => None,
-        })
+        first_part!(self.parts.iter_mut(), Serials)
     }
 
-    /// Put the focus on part `i`'s field `row` (Review's mismatch).
+    /// Put the focus on the disks' field `row` (Review's mismatch).
     pub fn focus_serial(&mut self, row: usize) {
-        if let Some(i) = self
-            .parts
-            .iter()
-            .position(|p| matches!(p, Part::Serials(_)))
-        {
-            if let Part::Serials(s) = &mut self.parts[i] {
-                s.focus(row);
-            }
+        let disks = |p: &Part| matches!(p, Part::Serials(_));
+        if let Some(i) = self.parts.iter().position(disks) {
             self.focus = Focus::Part(i);
+        }
+        if let Some(s) = self.serials_mut() {
+            s.focus(row);
         }
     }
 
@@ -485,18 +474,16 @@ impl Dialog {
 
     /// A ticker's news: new text above the gauge, the bar and its line.
     pub fn set_progress(&mut self, text: Option<Clean>, pct: Option<u8>, line: Clean) {
-        let mut first = true;
+        // autorewritten
+        // The first text is the one above the gauge; what is under it
+        // stays.
+        let above = first_part!(self.parts.iter_mut(), Text);
+        if let (Some(above), Some(new)) = (above, text) {
+            *above = new;
+        }
         for p in &mut self.parts {
-            match p {
-                // The text above the gauge; what is under it stays.
-                Part::Text(t) if first => {
-                    first = false;
-                    if let Some(n) = &text {
-                        *t = n.clone();
-                    }
-                }
-                Part::Gauge(g) => g.set(pct, line.clone()),
-                _ => {}
+            if let Part::Gauge(g) = p {
+                g.set(pct, line.clone());
             }
         }
     }

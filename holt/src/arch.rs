@@ -212,24 +212,37 @@ pub(crate) fn efi_arch(machine: &str, platform_size: Option<u64>) -> Option<&'st
 /// The machine a dump V is of: its `os.machine`, else (a dump made before
 /// A3) `os.architecture`, else `x86_64`.
 pub(crate) fn dump_machine(v: &Value) -> String {
-    let at = |k: &str| {
-        v.at(&["os", k])
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-    };
-    at("machine")
-        .or_else(|| at("architecture"))
+    ["machine", "architecture"]
+        .iter()
+        .filter_map(|key| v.str_at(&["os", key]))
+        .map(str::trim)
+        .find(|name| !name.is_empty())
         .unwrap_or("x86_64")
         .to_string()
 }
 
-/// The names for the machine a dump V is of (`x86_64`'s for one load
-/// refuses, which never gets as far as the names).
+/// The names for the machine a dump V is of (`x86_64`'s for an architecture
+/// that has no row: load refuses that dump before it needs a name).
 pub(crate) fn names_of_dump(v: &Value) -> &'static Names {
     Arch::parse(&dump_machine(v))
         .unwrap_or(Arch::X86_64)
         .names()
+}
+
+/// 32-bit x86 as `uname -m` names it.
+const X86_32: [&str; 4] = ["i386", "i486", "i586", "i686"];
+
+/// The machine of the rescue system load restores the dump V from: the
+/// dump's own (`dump_machine`), but `x86_64` for a 32-bit x86 one (Tiny
+/// Hat's 32-bit image, which `check_load` takes from the 64-bit rescue image
+/// only).
+pub(crate) fn rescue_machine(v: &Value) -> String {
+    let machine = dump_machine(v);
+    if X86_32.contains(&machine.as_str()) {
+        "x86_64".into()
+    } else {
+        machine
+    }
 }
 
 /// Whether `load` may restore the dump V from the rescue system SYS: the
@@ -276,9 +289,6 @@ pub(crate) fn check_load(v: &Value, sys: &Sys) -> Result<(), String> {
     Ok(())
 }
 
-/// 32-bit x86 as `uname -m` names it.
-const X86_32: [&str; 4] = ["i386", "i486", "i586", "i686"];
-
 /// `check_load` of a dump of a 32-bit x86 machine DM on the rescue system's
 /// RM: only Tiny Hat's 32-bit image, dumped offline (its arch.cfg i686,
 /// boot.tinyhat.live false), and only from an `x86_64` rescue system: load
@@ -306,19 +316,6 @@ fn check_x86_32(v: &Value, dm: &str, rm: &str, known: &str) -> Result<(), String
     Err(format!(
         "the source system's architecture is {dm} (32-bit x86): bko-holt has no 32-bit build, so it can't dump a 32-bit system live, and load restores {known} systems only; the one 32-bit system it restores is Tiny Hat's 32-bit image, dumped offline with `bko-holt dump --disk` from BackOtter's 64-bit rescue image"
     ))
-}
-
-/// The machine of the rescue system load restores the dump V from: the
-/// dump's own (`dump_machine`), and `x86_64` for a 32-bit x86 one (Tiny
-/// Hat's 32-bit image, which `check_load` takes from the 64-bit rescue image
-/// only).
-pub(crate) fn rescue_machine(v: &Value) -> String {
-    let m = dump_machine(v);
-    if X86_32.contains(&m.as_str()) {
-        "x86_64".into()
-    } else {
-        m
-    }
 }
 
 #[cfg(test)]

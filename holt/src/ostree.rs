@@ -233,10 +233,12 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
         .and_then(|k| deployment_behind(sys, phys, k));
     let stateroot = booted.as_deref().and_then(deployment_of).map(|(s, _)| s);
 
-    // Each of these may warn of a file too large to read: their order is
-    // the warnings'.
+    // The order in which the dump looks at the system is fixed.  It is the
+    // warnings' too: each of these but `boot_links` may warn of a file too
+    // large to read.
     let deployments = deployments(sys, phys, booted.as_deref());
     let entries = loader_entries(sys, phys);
+    let boot_links = boot_links(sys, phys);
     let mut unread = Vec::new();
     let prepare_root = prepare_root(sys, &mut unread);
     let repo = repo_config(sys, phys, &mut unread);
@@ -254,7 +256,7 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
         .set("booted_deployment", booted)
         .set("deployments", deployments)
         .set("boot_loader", sys.readlink("/boot/loader"))
-        .set("boot_links", boot_links(sys, phys))
+        .set("boot_links", boot_links)
         .set("entries", entries)
         .set("prepare_root", prepare_root)
         .set("repo", repo)

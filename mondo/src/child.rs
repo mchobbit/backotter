@@ -10,9 +10,6 @@ use std::path::Path;
 use std::process::{self, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 
-/// The most of a program's stderr that is kept, for the message.
-pub const STDERR_MAX: usize = 4096;
-
 pub struct Child {
     name: String,
     /// The most bytes to give, and how many were given so far.
@@ -175,11 +172,19 @@ impl Drop for Child {
     }
 }
 
+/// The most of a program's stderr that is kept, for the message.
+pub const STDERR_MAX: usize = 4096;
+
+/// Whether SAID has bzip2's words for something that follows its stream.
 fn is_garbage(said: &[u8]) -> bool {
-    said.windows(16).any(|w| w == b"trailing garbage")
+    let words = b"trailing garbage";
+    said.windows(words.len()).any(|w| w == words)
 }
 
+/// Gives the program all of FROM, then the end of its input.  False: it
+/// ended before it had read everything.
 fn feed(mut from: Range, mut to: ChildStdin) -> io::Result<bool> {
+    // autorewritten
     let mut buf = vec![0; 64 << 10];
     loop {
         let n = match from.read(&mut buf) {
@@ -195,26 +200,24 @@ fn feed(mut from: Range, mut to: ChildStdin) -> io::Result<bool> {
     }
 }
 
-/// The first of what FROM gives; the rest is read too, so that the program
-/// never waits for us.
-fn first(from: ChildStderr) -> Vec<u8> {
+/// The first `STDERR_MAX` bytes of what FROM gives; the rest is read too, so
+/// that the program never waits for us.
+fn first(mut from: ChildStderr) -> Vec<u8> {
     let mut kept = Vec::new();
-    let mut from = from.take(STDERR_MAX as u64);
     // What can't be read of a message is no loss.
-    let _ = from.read_to_end(&mut kept);
-    let _ = io::copy(&mut from.into_inner(), &mut io::sink());
+    let _ = from.by_ref().take(STDERR_MAX as u64).read_to_end(&mut kept);
+    let _ = io::copy(&mut from, &mut io::sink());
     kept
 }
 
-/// The first line that says something.
+/// The first line that says something, to follow a message: ": " and at most
+/// 200 bytes of it.  Nothing if there's no such line.
 fn quote(said: &[u8]) -> String {
-    let line = said
-        .split(|&b| b == b'\n')
-        .map(<[u8]>::trim_ascii)
-        .find(|l| !l.is_empty());
-    line.map_or_else(String::new, |l| {
-        format!(": {}", show(&l[..l.len().min(200)]))
-    })
+    let mut lines = said.split(|&b| b == b'\n').map(<[u8]>::trim_ascii);
+    match lines.find(|l| !l.is_empty()) {
+        Some(line) => format!(": {}", show(&line[..line.len().min(200)])),
+        None => String::new(),
+    }
 }
 
 impl Read for Child {

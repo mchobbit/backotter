@@ -211,6 +211,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// mkinitcpio with the encrypt hook, GRUB in EFI/obarun on the ESP at
 /// /boot, grub-mkconfig; nothing in load knows 66 (docs/design/obarun.md);
 /// its scenario is `scenarios/obarun.rs`.
+/// Vendefoul Wolf 6 (Devuan 6 excalibur underneath, OpenRC, its own unsigned
+/// kernel) boots as Devuan does: initramfs-tools and grub-mkconfig; its
+/// Refracta puts shim and GRUB in EFI/BOOT only; its scenario, with what
+/// was read from its image, is `scenarios/vendefoul.rs`.
 pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // antiX 26 too: its os-release is Debian 13's verbatim (antiX says so
     // only in /etc/lsb-release), runit with no systemd, BIOS GRUB on an MBR;
@@ -312,6 +316,13 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Debian sid underneath, ABRoot v2 (crate::abroot): VERSION_ID="3.0",
     // taken by its major.  Not 2 (Orchid) until a guest shows it.
     ("vanilla", "3", "Vanilla OS 3"),
+    // Vendefoul Wolf (ID=vendefoul, ID_LIKE=debian, so the Devuan row doesn't
+    // take it): Devuan's VERSION_ID="6".  Read, and installed in a VM: the
+    // Bspwm edition of 2026-05-31, as its Refracta installs it.  Its other
+    // editions and later images are taken too when they say the same; the
+    // SonicDE edition says ID=Vendefoul and VERSION_ID=Excalibur
+    // (docs/design/vendefoul-wolf.md, "The os-release text"), and is refused.
+    ("vendefoul", "6", "Vendefoul Wolf 6"),
     // Rolling, Arch-based.
     ("cachyos", "", "CachyOS"),
     ("void", "", "Void Linux"),
@@ -891,6 +902,7 @@ pub(crate) mod tests {
         assert!(supported("pop", "24.04"));
         assert!(supported("sparky", "8.4"));
         assert!(supported("vanilla", "3"));
+        assert!(supported("vendefoul", "6"));
         assert!(supported("cachyos", ""));
         assert!(supported("void", ""));
         assert!(supported("nixos", "26.05"));
@@ -1336,6 +1348,49 @@ pub(crate) mod tests {
         for id in ["debian", "devuan", "kaos", "chimera"] {
             assert!(peppermint_codename_ok(id, None) && peppermint_codename_ok(id, Some("trixie")));
         }
+    }
+
+    /// Vendefoul Wolf's /usr/lib/os-release (/etc/os-release links to it), as
+    /// `VendefoulWolf-Bspwm-20260531_1352.iso`'s squashfs has it (read
+    /// 2026-12-28).
+    pub(crate) const VENDEFOUL: &str = "PRETTY_NAME=\"VendefoulWolf Bspwm GNU/Linux\"\nNAME=\"VendefoulWolf Bspwm GNU/Linux\"\nVERSION_ID=\"6\"\nVERSION=\"excalibur\"\nVERSION_CODENAME=\"excalibur\"\nID=vendefoul\nID_LIKE=debian\nHOME_URL=\"https://www.devuan.org/\"\nSUPPORT_URL=\"https://devuan.org/os/community\"\nBUG_REPORT_URL=\"https://bugs.devuan.org/\"\n";
+
+    #[test]
+    fn vendefoul() {
+        let o = parse(VENDEFOUL);
+        assert_eq!(o.get("ID"), Some("vendefoul"));
+        assert_eq!(o.get("VERSION_ID"), Some("6"));
+        assert_eq!(o.get("VERSION_CODENAME"), Some("excalibur"));
+        assert_eq!(o.get("ID_LIKE"), Some("debian"));
+        assert!(check_supported(Some(&o)).is_ok());
+        // Not on another Devuan, nor with no VERSION_ID: ID_LIKE=debian isn't
+        // enough, and the codename doesn't stand in for it.
+        for v in ["", "5", "7", "13", "60", "Excalibur"] {
+            let t = VENDEFOUL.replace("VERSION_ID=\"6\"", &format!("VERSION_ID=\"{v}\""));
+            let e = check_supported(Some(&parse(&t))).unwrap_err();
+            assert!(
+                e.contains(&format!("(ID=vendefoul, VERSION_ID={v})"))
+                    && e.contains("Vendefoul Wolf 6"),
+                "{e}"
+            );
+        }
+        // The SonicDE edition's ID and VERSION_ID: the ID's case counts, and
+        // each of the two alone is enough to refuse it.
+        for t in [
+            "ID=Vendefoul\nVERSION_ID=Excalibur\nID_LIKE=debian\n",
+            "ID=Vendefoul\nVERSION_ID=\"6\"\nID_LIKE=debian\n",
+            "ID=vendefoul\nVERSION_ID=Excalibur\nID_LIKE=debian\n",
+        ] {
+            assert!(check_supported(Some(&parse(t))).is_err(), "{t}");
+        }
+        // Not by its likeness, and Devuan stays as it was.
+        assert!(
+            check_supported(Some(&parse(
+                "ID=vendefoulish\nID_LIKE=\"vendefoul debian\"\nVERSION_ID=6\n"
+            )))
+            .is_err()
+        );
+        assert!(supported("devuan", "6") && !supported("devuan", "7"));
     }
 
     /// The gentoo guest's /etc/os-release (baselayout 2.18), the same as the

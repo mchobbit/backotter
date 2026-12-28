@@ -117,6 +117,7 @@ parrot	7	Parrot OS 7	parrot7	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	
 openmandriva	*	OpenMandriva Lx ROME	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
 openmamba	*	openmamba	openmamba	native	uefi gpt vfat luks btrfs	6	os_unsupported	?	-	-
 mocaccinoos	*	MocaccinoOS	-	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+vendefoul	6	Vendefoul Wolf 6	-	native	uefi gpt vfat ext4	6	os_unsupported	?	-	-
 pop	24	Pop!_OS 24.04	pop24	workaround	uefi gpt ext4 vfat swap	7	os_unsupported	build-host	-	-
 solus	4	Solus 4	solus49	workaround	uefi gpt ext4 vfat	7	os_unsupported	?	-	-
 aerynos	*	AerynOS	aerynos	workaround	uefi gpt vfat swap f2fs	7	os_unsupported	?	-	-

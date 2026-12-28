@@ -27,7 +27,7 @@ fn open_as() -> String {
 /// nothing in NVRAM (the rehearsal's `BootCurrent`, "UEFI QEMU `NVMe` Ctrl
 /// BKOPEPTEST 1"): `PciRoot(0x0)/Pci(0x4,0x0)/NVMe(0x1,...)`, no partition
 /// and no file.
-fn firmware_nvme_option() -> Vec<u8> {
+pub(super) fn firmware_nvme_option() -> Vec<u8> {
     let utf16 = |t: &str| -> Vec<u8> {
         t.encode_utf16()
             .chain([0])
@@ -165,7 +165,7 @@ fn tree() -> Tree {
 }
 
 /// The plan from a dump, vda going to vdb, with load's ARGS.
-fn plan(v: &Value, args: &[&str]) -> crate::load::commands::Built {
+pub(super) fn plan(v: &Value, args: &[&str]) -> crate::load::commands::Built {
     use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
     let l = Layout::from_json(v.clone()).unwrap();
     let args: Vec<String> = ["l.json"]

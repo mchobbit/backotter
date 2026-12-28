@@ -184,6 +184,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:
   LVM inside LUKS2, ext4 /boot; not LMDE 6; docs/design/lmde.md),
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
+  Vendefoul Wolf 6 (Devuan excalibur underneath, OpenRC; no restore tested yet; made for the Bspwm edition of 2026-05-31 as its
+  Refracta installer sets it up on UEFI with ext4; if the EFI partition also has another Linux's directory, the restore can write GRUB
+  over that system's; not the SonicDE edition, whose os-release says otherwise; docs/design/vendefoul-wolf.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   Parrot OS 7 (any 7.x, Debian 13 trixie underneath; its Calamares install, LUKS1 with /boot inside, btrfs @ and @home; docs/design/parrot.md),

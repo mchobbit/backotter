@@ -88,6 +88,8 @@ fn parse_rest(rest: &str) -> Result<Sftp, String> {
         return Err(format!("{FORM}: it names no path"));
     }
     let (user, hostport) = match auth.rsplit_once('@') {
+        // DECISION(sftp-keys-only): sftp works with a key file only. Alternative: ask for a
+        // password. User, 2026-12-10.
         Some((u, _)) if u.contains(':') => {
             return Err(format!(
                 "{FORM}: a password goes in no address (bko-holt logs in with a key: --ssh-key FILE)"
@@ -606,7 +608,7 @@ pub(crate) mod tests {
         let said = t.path().join("said");
         let ssh = t.path().join("ssh");
         std::fs::write(&ssh, format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&ssh);
         end_masters(&d, &ssh);
         let said = std::fs::read_to_string(&said).unwrap();
         let want: Vec<String> = found

@@ -394,6 +394,8 @@ impl App {
         d.buttons = vec![Button { label: Clean::ours(s::BTN_MAKE_IT), key: None, act: crate::ui::Act::Ok }, Button::back()];
         loop {
             match ui.input(&d) {
+                // DECISION(bug-report-redacted): a bug report is redacted unless YES is typed on
+                // Advanced. Alternative: ask each time. User, 2026-11-24.
                 Answer::Ok(t) if t.trim().eq_ignore_ascii_case(s::YES) => return Ok(true),
                 Answer::Ok(t) => {
                     d.value = t;

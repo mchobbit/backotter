@@ -294,6 +294,9 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             .iter()
             .any(|x| s(x, "name") == Some(dev));
         let array = is_array(v, dev);
+        // DECISION(gpt-over-array-in-use): an md array that is used as a whole under a GPT is
+        // refused before the erase, until --accept-empty. Alternative: go on, and stop at the
+        // mount. User, 2026-12-24.
         let gpt =
             (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
         let Some(d) = device_in(v, dev).filter(|d| gpt || blank(d, whole)) else {
@@ -370,15 +373,16 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
 /// GPT and MBR types, and BSD disklabel types, of partitions that are there
 /// to hold a filesystem.  Others with nothing recognised (BIOS boot,
 /// reserved, firmware's) are as they should be.
-const DATA_TYPES: [&str; 8] = [
+const DATA_TYPES: [&str; 9] = [
     // Linux filesystem, /home, /srv, extended boot; Microsoft basic data;
-    // FreeBSD UFS.
+    // FreeBSD UFS, MidnightBSD UFS.
     "0fc63daf-8483-4772-8e79-3d69d8477de4",
     "933ac7e1-2eb4-4f13-b844-0e14e2aef915",
     "3b8f8425-20e0-4f3b-907f-1a25a76f98e8",
     "bc13c2ff-59e6-4262-a352-b275fd6f7172",
     "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
     "516e7cb6-6ecf-11d6-8ff8-00022d09712b",
+    "0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7",
     "0x83",
     "0x07",
 ];
@@ -792,6 +796,9 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            // DECISION(unrecognised-mounted-device): a device in use whose content bko-holt doesn't
+            // know is refused until --accept-empty, and for / always. Alternative: leave it empty,
+            // with a note. Default, not asked.
             let would = if untargeted {
                 "as a disk with no partition table it would get no target either, its files restored into the filesystem above"
             } else if in_fstab {
@@ -1199,6 +1206,41 @@ mod tests {
         }
         for ty in NOTHING_TO_BACK_UP {
             assert_eq!(of(ty), 0, "{ty}");
+        }
+    }
+
+    /// On a FreeBSD or `MidnightBSD`, a UFS partition with nothing on it is
+    /// said, and an empty swap, boot or ZFS one of either's types isn't.
+    #[test]
+    fn a_bsds_own_types() {
+        let of = |ty: &str| {
+            unused(&j(&format!(
+                r#"{{"os": {{"family": "freebsd"}}, "storage": {{"disks": [{{"name": "vtbd0", "partitions": [{{"name": "vtbd0p3", "type": "{ty}", "content": null}}]}}]}}}}"#
+            )))
+            .len()
+        };
+        for (ufs, others) in [
+            (
+                "516e7cb6-6ecf-11d6-8ff8-00022d09712b",
+                [
+                    crate::other::freebsd::FREEBSD_BOOT,
+                    "516e7cb5-6ecf-11d6-8ff8-00022d09712b",
+                    "516e7cba-6ecf-11d6-8ff8-00022d09712b",
+                ],
+            ),
+            (
+                "0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7",
+                [
+                    crate::other::freebsd::MIDNIGHTBSD_BOOT,
+                    "85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7",
+                    "85d5e45d-237c-11e1-b4b3-e89a8f7fc3a7",
+                ],
+            ),
+        ] {
+            assert_eq!(of(ufs), 1, "{ufs}");
+            for ty in others {
+                assert_eq!(of(ty), 0, "{ty}");
+            }
         }
     }
 

@@ -4826,7 +4826,6 @@ mod tests {
     /// directory gone first, the log telling.
     #[test]
     fn text_mode_sigterm_ends_the_command_first() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::ExitStatusExt;
         let exe = std::env::current_exe().unwrap();
         let child = |v: &std::ffi::OsStr, path: Option<String>, state: Option<&std::path::Path>| {
@@ -4854,7 +4853,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let said = short.join("ssh-said");
         std::fs::write(bin.join("ssh"), format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
-        std::fs::set_permissions(bin.join("ssh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("ssh"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let out = child(short.as_os_str(), Some(path), Some(&state));
         let text = format!(
@@ -6252,9 +6251,7 @@ mod tests {
             "/fake-restic",
             "#!/bin/sh\necho 'error: the repository is gone' >&2\nexit 3\n",
         );
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(t0.p("/fake-restic"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::testutil::executable(t0.p("/fake-restic"));
         let (t, s, l) = restored("load-exec-fail", &archiver);
         t.file(&archiver, "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
@@ -7110,10 +7107,9 @@ mod tests {
         let bin = d.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let fake = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             let f = bin.join(name);
             std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&f);
             f
         };
         fake("cryptsetup", &format!("echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*) exit 2 ;; esac; exit 0", log.display()));
@@ -7844,7 +7840,6 @@ mod tests {
     /// colour on its standard error; then it ends, or with WAIT waits up to
     /// 30 s for SIGINT, which it takes as rustic-bko does (exit 130).
     fn fake_archiver(t: &Tree, wait: bool) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let status = |i: u32| {
             format!(
                 "{{\"message_type\":\"status\",\"seconds_elapsed\":{i},\"total_bytes\":300,\"bytes_done\":{},\"error_count\":0}}",
@@ -7864,8 +7859,7 @@ mod tests {
             "exit 0\n"
         };
         t.file("/fake-rustic", sh);
-        std::fs::set_permissions(t.p("/fake-rustic"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::testutil::executable(t.p("/fake-rustic"));
         t.p("/fake-rustic").to_string_lossy().into_owned()
     }
 
@@ -9243,7 +9237,6 @@ mod tests {
     /// empty directory, prints a status line and what it would restore as
     /// rustic-bko 0.12.0+backotter.7 does, and exits EXIT.
     fn fake_dry_archiver(t: &Tree, exit: i32) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let rec = t.p("/dry-argv").to_string_lossy().into_owned();
         let sh = format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > {rec}\n\
@@ -9256,7 +9249,7 @@ mod tests {
              exit {exit}\n"
         );
         t.file("/fake-dry", sh);
-        std::fs::set_permissions(t.p("/fake-dry"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(t.p("/fake-dry"));
         t.p("/fake-dry").to_string_lossy().into_owned()
     }
 
@@ -11372,14 +11365,12 @@ mod tests {
     /// success here would go on to the complete mark).
     #[test]
     fn an_interrupted_archiver_that_exits_0_is_still_stopped() {
-        use std::os::unix::fs::PermissionsExt;
         let t = Tree::new("load-exec-sigint-exit0");
         t.file(
             "/fake-rustic",
             "#!/bin/sh\ntrap 'exit 0' INT\necho '{\"message_type\":\"status\",\"seconds_elapsed\":1,\"total_bytes\":300,\"bytes_done\":100,\"error_count\":0}'\ni=0; while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done\nexit 7\n",
         );
-        std::fs::set_permissions(t.p("/fake-rustic"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::testutil::executable(t.p("/fake-rustic"));
         let fake = t.p("/fake-rustic").to_string_lossy().into_owned();
         let c = Cmd::new(&[fake.as_str()]).archiver();
         let asked = |evs: &[Value]| {

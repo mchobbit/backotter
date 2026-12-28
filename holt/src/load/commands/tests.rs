@@ -243,7 +243,6 @@ fn dracut_keeps_the_restored_images_modules() {
 #[cfg(unix)]
 #[test]
 fn dracut_bsdtar_keeps_the_restored_images_modules() {
-    use std::os::unix::fs::PermissionsExt;
     let t = crate::testutil::TempDir::new("dracut-bsdtar");
     let (r, l) = (t.path().join("root"), t.path().join("L"));
     let (k6, k7, k8, k9) = (
@@ -293,7 +292,7 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
     write(l.join(k8).join("usr/lib/dracut/modules.txt"), "systemd\nbtrfs\n");
     let skipcpio = r.join("usr/lib/dracut/skipcpio");
     write(skipcpio.clone(), "#!/bin/sh\ngrep '^main=' \"$1\"\n");
-    std::fs::set_permissions(&skipcpio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&skipcpio);
     let bsdtar = "L=\"$R/../L\"\ncase \"$1\" in\n\
          -tf) if [ \"$2\" = - ]; then k=$(sed -n 's/^main=//p'); [ -f \"$L/$k.list\" ] || exit 1; cat \"$L/$k.list\"; else sed -n 's/^early=//p' \"$2\" | tr , '\\n'; fi ;;\n\
          -xOf) k=$(sed -n 's/^main=//p'); [ -f \"$L/$k/$3\" ] || { echo \"bsdtar: $3: Not found in archive\" >&2; exit 1; }; cat \"$L/$k/$3\" ;;\n\
@@ -375,7 +374,7 @@ fn dracut_bsdtar_keeps_the_restored_images_modules() {
     assert!(!run_script(&script, &bin, &empty, &tmp, None).status.success());
     // dracut's failure is the script's, and the file is removed.
     write(skipcpio.clone(), "#!/bin/sh\ngrep '^main=' \"$1\"\n");
-    std::fs::set_permissions(&skipcpio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&skipcpio);
     let failing = fakes(t.path(), &[("dracut", "exit 3".into()), ("bsdtar", bsdtar)]);
     assert_eq!(
         run_script(&script, &failing, &r, &tmp, None).status.code(),
@@ -5251,8 +5250,7 @@ fn kaos_dracut_remakes_both_images() {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     let set_hook = |body: &str| {
         std::fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
-        let st = std::process::Command::new("chmod").args(["755"]).arg(&hook).status().unwrap();
-        assert!(st.success());
+        crate::testutil::executable(&hook);
     };
     set_hook(&format!(
         "echo hook; cat {c} 2>/dev/null; echo new > {i}; echo new > {f}",
@@ -5411,7 +5409,8 @@ fn kaos_dracut_remakes_both_images() {
     );
     // The hook's own failure is the step's, and the drop-in still goes.
     set_hook("exit 5");
-    assert_eq!(run_script(&script, &bin, &r, &tmp, None).status.code(), Some(5));
+    let o = run_script(&script, &bin, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(5), "{}", String::from_utf8_lossy(&o.stderr));
     assert!(!conf.exists());
     assert_eq!(mtime(&confd), dir_mtime);
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
@@ -8229,11 +8228,7 @@ fn bios_grub_install_with_nilfs2_at_the_disk_end() {
 fn grub_bios_nilfs2_hides_the_superblock_while_grub_runs() {
     let t = crate::testutil::Tree::new("grub-nilfs2");
     t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo \"flush $2\" >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
-    std::process::Command::new("chmod")
-        .arg("755")
-        .arg(t.p("/bin/blockdev"))
-        .status()
-        .unwrap();
+    crate::testutil::executable(t.p("/bin/blockdev"));
     let path = format!(
         "{}:{}",
         t.p("/bin").display(),
@@ -8331,11 +8326,7 @@ fn grub_bios_nilfs2_clears_again_when_nilfs2_writes_it_back() {
     t.file("/bin/blockdev", "#!/bin/sh\ncase $1 in --flushbufs) echo flush >> \"${2%/*}/log\" ;; --getsize64) wc -c < \"$2\" | tr -d ' ' ;; *) exit 1 ;; esac\n");
     t.file("/bin/sync", &format!("#!/bin/sh\necho sync >> {}/log\n", d.display()));
     for b in ["/bin/blockdev", "/bin/sync"] {
-        std::process::Command::new("chmod")
-            .arg("755")
-            .arg(t.p(b))
-            .status()
-            .unwrap();
+        crate::testutil::executable(t.p(b));
     }
     let path = format!(
         "{}:{}",
@@ -8817,10 +8808,7 @@ fn debian_grub_removable_script_runs() {
         let p = format!("{root}/grub-install");
         std::fs::write(&p, gi).unwrap();
         for f in [&p, &format!("{bin}/chroot")] {
-            std::process::Command::new("chmod")
-                .args(["+x", f])
-                .status()
-                .unwrap();
+            crate::testutil::executable(f);
         }
         let script = cmd.replace("/mnt/bko-target", &t);
         let ok = std::process::Command::new("sh")
@@ -14555,13 +14543,12 @@ fn luks2_open_gives_back_persistent_flags() {
 #[cfg(target_os = "linux")]
 #[test]
 fn zero_segment_stays_in_the_segment() {
-    use std::os::unix::fs::PermissionsExt;
     let t = crate::testutil::Tree::new("zero-segment");
     t.file(
         "/bin/blockdev",
         "#!/bin/sh\n[ \"$1\" = --getsz ] && echo $(($(stat -c %s \"$2\") / 512))\n",
     );
-    std::fs::set_permissions(t.p("/bin/blockdev"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(t.p("/bin/blockdev"));
     let img = t.p("/it's an image");
     let path = format!(
         "{}:{}",
@@ -14750,7 +14737,6 @@ fn atimes_list_names_the_dirs_find_leaves_out() {
 #[test]
 #[cfg(target_os = "linux")]
 fn atimes_round_trip_compressed() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
     let t = crate::testutil::Tree::new("atimes-gz");
     t.file("/etc/x", "x").file("/etc/y", "y").file("/run/z", "z");
@@ -14763,7 +14749,7 @@ fn atimes_round_trip_compressed() {
     let exe = p("back");
     let script = |path: &str, body: &str| {
         std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(path);
     };
     script(&exe, &format!("cat > {}", shell_quote(&out)));
     std::fs::create_dir(p("bad")).unwrap();
@@ -14865,7 +14851,7 @@ fn atimes_round_trip_compressed() {
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn atimes_dev_and_run_put_back() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::process::Command;
     let t = crate::testutil::Tree::new("atimes-devrun");
     t.file("/etc/x", "x")
@@ -14881,7 +14867,7 @@ fn atimes_dev_and_run_put_back() {
     let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
     let (run, out, exe) = (p("run"), p("out"), p("back"));
     std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&exe);
     let sh = |what: &str| {
         let s = atimes_script(&run, &exe, &root, what, &[], &[], None);
         let o = Command::new("bash").args(["-c", &s]).output().unwrap();
@@ -14979,7 +14965,6 @@ fn atimes_dev_and_run_put_back() {
 #[test]
 #[cfg(target_os = "linux")]
 fn atimes_apart_never_through_a_mount() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
         crate::skip::skip("no user namespace (unshare -rm)");
@@ -14995,7 +14980,7 @@ fn atimes_apart_never_through_a_mount() {
     let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
     let (run, out, exe) = (p("run"), p("out"), p("back"));
     std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&exe);
     // WHAT's script, run after MOUNT (a tmpfs at a path of T, with a file in
     // it), in a namespace of its own: the mount is gone when it ends.
     // Its stderr.
@@ -15068,7 +15053,7 @@ fn atimes_apart_never_through_a_mount() {
 #[test]
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn atimes_run_keep_lists_the_rest_apart() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::MetadataExt;
     use std::process::Command;
     let t = crate::testutil::Tree::hidden("atimes-keep");
     t.file("/run/mnt/data/f", "f")
@@ -15080,7 +15065,7 @@ fn atimes_run_keep_lists_the_rest_apart() {
     let p = |n: &str| d.path().join(n).to_string_lossy().into_owned();
     let (run, out, exe) = (p("run"), p("out"), p("back"));
     std::fs::write(&exe, format!("#!/bin/sh\ncat > {}\n", shell_quote(&out))).unwrap();
-    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&exe);
     let sh = |what: &str| {
         let s = atimes_script(&run, &exe, &root, what, &[], &[], Some("mnt"));
         let o = Command::new("bash").args(["-c", &s]).output().unwrap();
@@ -19404,12 +19389,11 @@ fn boot_key_adds(b: &Built) -> Vec<String> {
 /// warning.
 #[test]
 fn temp_key_removal_warns_when_the_temporary_key_is_gone() {
-    use std::os::unix::fs::PermissionsExt;
     let d = crate::testutil::TempDir::new("temp-key-removal");
     let log = d.path().join("log");
     let fake = d.path().join("cryptsetup");
     std::fs::write(&fake, format!("#!/bin/sh\necho \"cryptsetup $*\" >> {}\nexit 0\n", log.display())).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(&fake);
     let tmp = d.path().join("keys/cryptdata").to_string_lossy().into_owned();
     let script = temp_key_removal(&tmp, "cryptdata", "/dev/vdb3", "/mnt/bko-target", "/crypto_keyfile.bin", " --keyfile-offset=512 --keyfile-size=4096");
     let run = || {
@@ -21137,68 +21121,221 @@ fn orphan_ext4(bs: u64, n: u64, more: &str) -> Value {
     .unwrap()
 }
 
-/// mke2fs 1.47.4 makes an orphan file that Linux 6.19 to 7.3 refuses to
-/// mount ("orphan file too big") where the blocks are of 1024 or 2048 bytes
-/// and there are between 2^19 and 2^21 of them: load gives it the size
-/// there, and nowhere else, where its words are as before.
+/// The mke2fs of orphan_ext4(BS, N, MORE) asks for WANT blocks of orphan
+/// file, and for nothing else but what it always did.
+fn asks_for_orphan_blocks(bs: u64, n: u64, more: &str, want: Option<u64>) {
+    let c = orphan_ext4(bs, n, more);
+    let what = format!("{bs} {n} {more}");
+    assert_eq!(ext_orphan_blocks(&c), want, "{what}");
+    let a = mke2fs("/dev/x", &c);
+    assert!(
+        a.iter().any(|x| x.contains(",orphan_file,")),
+        "{what}: {a:?}"
+    );
+    // Without the option, every word is as for the same ext4 without the
+    // feature, but for the feature's name.
+    let less = c.compact().replace(r#""orphan_file","#, "");
+    let less = mke2fs("/dev/x", &crate::json::parse(&less).unwrap()).join(" ");
+    let option = want.map_or(String::new(), |w| format!(",orphan_file_size={w}"));
+    assert_eq!(
+        a.join(" ")
+            .replace(",orphan_file,", ",")
+            .replace(&option, ""),
+        less,
+        "{what}"
+    );
+    assert_eq!(
+        a.join(" ").matches("orphan_file_size=").count(),
+        usize::from(want.is_some()),
+        "{what}"
+    );
+}
+
+/// The source's own size, whenever the dump has it: whatever the file
+/// system's size, and however small, up to what every kernel mounts.
 #[test]
-fn mke2fs_is_given_the_orphan_files_size_only_where_its_own_is_too_big() {
+fn an_ext4s_orphan_file_is_as_big_as_the_sources() {
+    let sizes = [
+        1, 131_071, 131_072, 525_311, 525_312, 1_050_623, 1_050_624, 2_097_151, 2_097_152,
+        26_214_400,
+    ];
+    for (bs, most) in [
+        (1024, 512),
+        (2048, 512),
+        (4096, 512),
+        (16384, 512),
+        (32768, 256),
+        (65536, 128),
+    ] {
+        for n in sizes {
+            // 2 is what mke2fs 1.47.4 makes from 2^21 blocks on: kept too.
+            for own in [
+                1,
+                2,
+                32,
+                127,
+                128,
+                129,
+                244,
+                255,
+                256,
+                257,
+                511,
+                512,
+                513,
+                8192,
+                1 << 40,
+            ] {
+                let more = format!(r#", "orphan_file_blocks": {own}"#);
+                asks_for_orphan_blocks(bs, n, &more, Some(own.min(most)));
+            }
+        }
+    }
+    // bigalloc: the source's too, not rounded up to a cluster.
+    for (bs, n, cluster, own, want) in [
+        (1024, 525_312, 16384, 32, 32),
+        (4096, 1_024_000, 65536, 250, 250),
+        (4096, 2_097_152, 65536, 512, 512),
+        (4096, 2_097_152, 4_194_304, 1024, 512),
+        (65536, 2_097_152, 1_048_576, 512, 128),
+    ] {
+        let more = format!(r#", "cluster_size": {cluster}, "orphan_file_blocks": {own}"#);
+        asks_for_orphan_blocks(bs, n, &more, Some(want));
+    }
+}
+
+/// Where the dump doesn't say: 512 blocks (8 MiB at most) where mke2fs's own
+/// may not mount, and from 2^21 blocks on, where 1.47.4 makes 2.  Between
+/// those, and below, mke2fs is asked for nothing, as ever.
+#[test]
+fn an_orphan_file_of_unknown_size_is_the_usual_one() {
     for (bs, n, more, want) in [
         // Both sides of each boundary.
+        (1024, 131_071, "", None),
         (1024, 525_311, "", None),
         (1024, 525_312, "", Some(512)),
         (1024, 2_097_151, "", Some(512)),
-        (1024, 2_097_152, "", None),
+        (1024, 2_097_152, "", Some(512)),
         (2048, 1_050_623, "", None),
         (2048, 1_050_624, "", Some(512)),
         (2048, 2_097_151, "", Some(512)),
-        (2048, 2_097_152, "", None),
+        (2048, 2_097_152, "", Some(512)),
         (4096, 131_072, "", None),
         (4096, 2_097_151, "", None),
-        (4096, 26_214_400, "", None),
+        (4096, 2_097_152, "", Some(512)),
+        (4096, 26_214_400, "", Some(512)),
+        (32768, 2_097_151, "", None),
+        (32768, 2_097_152, "", Some(256)),
         (65536, 2_097_151, "", None),
-        (65536, 1 << 24, "", None),
-        // The source's own, where the dump has it, up to what mounts.
-        (1024, 999_424, r#", "orphan_file_blocks": 244"#, Some(244)),
-        (1024, 999_424, r#", "orphan_file_blocks": 512"#, Some(512)),
-        (1024, 999_424, r#", "orphan_file_blocks": 513"#, Some(512)),
+        (65536, 2_097_152, "", Some(128)),
+        (65536, 1 << 24, "", Some(128)),
+        // 0 is no size.
         (1024, 999_424, r#", "orphan_file_blocks": 0"#, Some(512)),
-        // --fit moved it out of the range.
-        (1024, 400_000, r#", "orphan_file_blocks": 244"#, None),
-        // bigalloc: rounded up to a cluster; 8 MiB at most.
+        (4096, 2_097_151, r#", "orphan_file_blocks": 0"#, None),
+        // bigalloc: mke2fs's own is rounded up to a cluster.
         (1024, 524_288, r#", "cluster_size": 16384"#, None),
         (1024, 525_312, r#", "cluster_size": 16384"#, Some(512)),
         (4096, 1_024_000, r#", "cluster_size": 2097152"#, None),
         (4096, 1_024_000, r#", "cluster_size": 4194304"#, Some(512)),
+        (4096, 2_097_024, r#", "cluster_size": 65536"#, None),
+        (4096, 2_097_152, r#", "cluster_size": 65536"#, Some(512)),
         (65536, 1_024_000, r#", "cluster_size": 67108864"#, Some(128)),
     ] {
-        let c = orphan_ext4(bs, n, more);
-        let what = format!("{bs} {n} {more}");
-        assert_eq!(ext_orphan_blocks(&c), want, "{what}");
-        let a = mke2fs("/dev/x", &c);
-        let e = &a[a.iter().position(|x| x == "-E").unwrap() + 1];
-        let seed = "hash_seed=0b0e2c6e-1111-4222-8333-444455557777";
-        let words = want.map_or(seed.to_string(), |w| format!("{seed},orphan_file_size={w}"));
-        assert_eq!(*e, words, "{what}");
-        assert!(a.iter().any(|x| x.contains(",orphan_file,")), "{what}: {a:?}");
+        asks_for_orphan_blocks(bs, n, more, want);
     }
     // An mke2fs too old for the feature isn't asked for either.
-    let c = crate::json::parse(
-        r#"{"type": "ext4", "block_size": 1024, "blocks": 999424, "features": ["has_journal", "extent"]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        mke2fs("/dev/x", &c).join(" "),
-        "mke2fs -F -q -t ext4 -O none,has_journal,extent -b 1024 /dev/x 999424k"
-    );
+    for (n, more) in [
+        (999_424, ""),
+        (2_097_152, ""),
+        (2_097_152, r#", "orphan_file_blocks": 512"#),
+    ] {
+        let c = crate::json::parse(&format!(
+            r#"{{"type": "ext4", "block_size": 1024, "blocks": {n}, "features": ["has_journal", "extent"]{more}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            mke2fs("/dev/x", &c).join(" "),
+            format!("mke2fs -F -q -t ext4 -O none,has_journal,extent -b 1024 /dev/x {n}k")
+        );
+    }
+    // --reformat's new ext4, whose blocks mke2fs chooses.
+    const GIB: u64 = 1 << 30;
+    for (bytes, want) in [
+        (8 * GIB - 1, None),
+        (8 * GIB, Some(512)),
+        (1 << 45, Some(512)),
+    ] {
+        assert_eq!(new_ext_orphan_blocks(bytes), want, "{bytes}");
+    }
+}
+
+/// --fit changes an ext4's number of blocks and never its block size: its
+/// orphan file stays as big as the source's, as resize2fs leaves it.  Where
+/// the dump doesn't say how big that is, the new number of blocks counts.
+#[test]
+fn a_fitted_ext4_keeps_the_sources_orphan_file() {
+    use crate::load::fit::{Target, fit};
+    const MIB: u64 = 1 << 20;
+    // An ext4 of 4096-byte blocks and MIB_WAS MiB, on a disk of its own, onto
+    // one so much bigger or smaller that it gets MIB_NOW: its mke2fs's words.
+    let words = |was: u64, now: u64, own: Option<u64>| {
+        let blocks = was * MIB / 4096;
+        let groups = blocks.div_ceil(32768);
+        let own = own.map_or(String::new(), |n| format!(r#", "orphan_file_blocks": {n}"#));
+        let c = format!(
+            r#"{{"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455556666", "label": null, "block_size": 4096, "blocks": {blocks}, "size_bytes": {}, "free_blocks": {}, "blocks_per_group": 32768, "first_data_block": 0, "inode_size": 256, "inodes_per_group": 8192, "inodes": {}, "free_inodes": {}, "features": ["extent", "64bit", "orphan_file", "sparse_super"]{own}}}"#,
+            was * MIB,
+            blocks - 1000,
+            groups * 8192,
+            groups * 8192 - 100
+        );
+        let (start, size) = (2048, was * 2048);
+        let disk = |mib: u64| (start + mib * 2048 + 34) * 512;
+        let v = crate::json::parse(&format!(
+            r#"{{"format": "bko-holt", "schema": 1, "storage": {{"disks": [{{"name": "vda", "size_bytes": {}, "logical_sector_size": 512, "partition_table": {{"type": "gpt", "uuid": "aa000000-0000-4000-8000-000000000001", "first_usable_lba": 34, "last_usable_lba": {}, "entry_count": 128}}, "partitions": [{{"name": "vda1", "number": 1, "start_lba": {start}, "end_lba": {}, "sectors": {size}, "start_bytes": {}, "size_bytes": {}, "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "uuid": "aa000000-0000-4000-8000-000000000002", "partlabel": "", "attributes": "0x0000000000000000", "content": {c}}}]}}]}}}}"#,
+            disk(was),
+            start + size,
+            start + size - 1,
+            start * 512,
+            size * 512,
+        ))
+        .unwrap();
+        let to = Target {
+            disk: "vda".into(),
+            path: "/dev/sdz".into(),
+            size_bytes: disk(now),
+        };
+        let f = fit(&v, &[to], 50);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let v = f.v.unwrap();
+        let c = v
+            .at(&["storage", "disks", "0", "partitions", "0", "content"])
+            .unwrap();
+        assert_eq!(num(c, "blocks"), Some(now * MIB / 4096));
+        mke2fs("/dev/x", c).join(" ")
+    };
+    // Shrunk and grown past 8 GiB.
+    for (was, now) in [(9216, 7168), (7168, 9216)] {
+        for own in [2, 448, 512] {
+            let w = words(was, now, Some(own));
+            assert!(
+                w.contains(&format!(" -E orphan_file_size={own} ")),
+                "{was} {now}: {w}"
+            );
+        }
+    }
+    let w = words(9216, 7168, None);
+    assert!(!w.contains("orphan_file_size"), "{w}");
+    let w = words(7168, 9216, None);
+    assert!(w.contains(" -E orphan_file_size=512 "), "{w}");
 }
 
 /// The plan says so where the orphan file isn't the source's size, or the
 /// layout doesn't give that; else it says nothing.
 #[test]
 fn a_note_says_when_the_orphan_file_isnt_the_sources_size() {
-    let notes = |more: &str| -> Vec<String> {
-        let c = orphan_ext4(1024, 999_424, more).compact();
+    let notes_of = |bs: u64, n: u64, more: &str| -> Vec<String> {
+        let c = orphan_ext4(bs, n, more).compact();
         let json = sample::bios_mbr();
         let at = json.find(r#""content": {"type": "ext4""#).unwrap() + r#""content": "#.len();
         let end = at + json[at..].find('}').unwrap() + 1;
@@ -21207,6 +21344,7 @@ fn a_note_says_when_the_orphan_file_isnt_the_sources_size() {
         assert_eq!(fmt.matches("orphan_file_size=").count(), 1, "{fmt}");
         b.notes.into_iter().filter(|n| n.contains("orphan file")).collect()
     };
+    let notes = |more: &str| notes_of(1024, 999_424, more);
     assert_eq!(notes(r#", "orphan_file_blocks": 244"#), Vec::<String>::new());
     assert_eq!(
         notes(r#", "orphan_file_blocks": 976"#),
@@ -21216,6 +21354,47 @@ fn a_note_says_when_the_orphan_file_isnt_the_sources_size() {
         notes(""),
         ["vda1: the layout doesn't say how big its ext4's orphan file (the feature orphan_file) is: it is made 512 blocks (512 KiB), the most that every kernel mounts (none of your files are in it)"]
     );
+    // 8 MiB is less than 512 blocks of 64 KiB.
+    assert_eq!(
+        notes_of(65536, 4096, r#", "orphan_file_blocks": 512"#),
+        [
+            "vda1: its ext4's orphan file (the feature orphan_file) is 512 blocks (32 MiB), more than many kernels mount: it is made 128 blocks (8 MiB), the most that every kernel mounts (none of your files are in it)"
+        ]
+    );
+    // An older backup of 2^21 blocks and more: 512 blocks are what every
+    // mke2fs but 1.47.4 makes there, so nothing is said.  Nor of a small one
+    // that is kept.
+    for (bs, more) in [
+        (1024, ""),
+        (4096, ""),
+        (16384, ""),
+        (4096, r#", "cluster_size": 65536"#),
+    ] {
+        assert_eq!(
+            notes_of(bs, 2_097_152, more),
+            Vec::<String>::new(),
+            "{bs}{more}"
+        );
+    }
+    assert_eq!(
+        notes_of(4096, 2_097_152, r#", "orphan_file_blocks": 2"#),
+        Vec::<String>::new()
+    );
+    // But 512 blocks of 32 or 64 KiB are more than 8 MiB, so it most likely
+    // shrinks; and with a cluster of 1024 blocks mke2fs's own was 1024.
+    for (bs, more, made) in [
+        (32768, "", "256 blocks (8 MiB)"),
+        (65536, "", "128 blocks (8 MiB)"),
+        (4096, r#", "cluster_size": 4194304"#, "512 blocks (2 MiB)"),
+    ] {
+        assert_eq!(
+            notes_of(bs, 2_097_152, more),
+            [format!(
+                "vda1: the layout doesn't say how big its ext4's orphan file (the feature orphan_file) is: it is made {made}, the most that every kernel mounts (none of your files are in it)"
+            )],
+            "{bs}{more}"
+        );
+    }
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's

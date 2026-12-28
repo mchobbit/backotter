@@ -646,7 +646,6 @@ const MOUNTED: Mounted<'static> = &[
 /// Runs the boot stage's check on T, with D, findmnt answering for M (a
 /// stand-in first on PATH): its exit status and stderr.
 fn check_with(t: &Tree, d: &Value, m: Mounted<'_>) -> (bool, String) {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::fs::canonicalize(t.root()).unwrap();
     let r = root.to_string_lossy();
     let bin = Tree::new("nitrux-findmnt");
@@ -658,7 +657,7 @@ fn check_with(t: &Tree, d: &Value, m: Mounted<'_>) -> (bool, String) {
         "/findmnt",
         "#!/bin/sh\nf=; m=; while [ $# -gt 0 ]; do case $1 in -o) f=$2; shift ;; -M) m=$2; shift ;; esac; shift; done\nawk -F '\\t' -v m=\"$m\" -v f=\"$f\" '$1 == m { print (f == \"UUID\" ? $2 : $3); x = 1 } END { exit !x }' \"$(dirname \"$0\")/table\"\n",
     );
-    std::fs::set_permissions(bin.p("/findmnt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::testutil::executable(bin.p("/findmnt"));
     let script = crate::load::nitrux::check_script(&r, d);
     let path = format!("{}:{}", bin.root().to_string_lossy(), std::env::var("PATH").unwrap_or_default());
     let o = std::process::Command::new("sh").args(["-c", &script]).env("PATH", path).output().unwrap();

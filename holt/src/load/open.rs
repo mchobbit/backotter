@@ -525,6 +525,19 @@ impl Builder<'_> {
     }
 }
 
+/// Stops (sh) ARRAY, a node of an md array, and waits until it is gone: the
+/// kernel takes its device away a moment after `mdadm --stop`, and until then
+/// `udevadm settle` has nothing to wait for and the node's link stays.  (One
+/// that udev put together again meanwhile has members, and stays too.)
+/// Here, not in testutil.rs, which is in the program: a change there makes
+/// every cell of HoltTest2 due.
+#[cfg(test)]
+pub(super) fn stop_md(array: &str) -> String {
+    format!(
+        "udevadm settle; d=/sys/devices/virtual/block/$(basename $(readlink -f {array})); mdadm --stop {array} || exit; for i in $(seq 100); do [ -e $d ] && [ -z \"$(ls $d/slaves)\" ] || break; sleep 0.1; done; udevadm settle"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{on_members, without_some};
@@ -767,9 +780,8 @@ mod tests {
             let stop = || {
                 ok("udevadm settle");
                 for h in ok(&holders).split_whitespace() {
-                    ok(&format!("mdadm --stop /dev/{h}"));
+                    ok(&super::stop_md(&format!("/dev/{h}")));
                 }
-                ok("udevadm settle");
             };
             let agree = |of: &[&str]| {
                 let read = |d: &&str| state(&FileSource::open_direct(Path::new(d)).unwrap());

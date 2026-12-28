@@ -723,6 +723,51 @@ pub fn is_root() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    //! What a test of the work's amount measures with.
+
+    use super::{Timespec, c_int};
+    use std::time::Duration;
+
+    /// `linux/time.h`.
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+
+    unsafe extern "C" {
+        safe fn clock_gettime(clock: c_int, out: &mut Timespec) -> c_int;
+    }
+
+    /// The CPU time this thread has had: other programs' isn't in it.
+    fn cpu() -> Duration {
+        let mut t = Timespec { sec: 0, nsec: 0 };
+        assert_eq!(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t), 0);
+        Duration::new(t.sec.try_into().unwrap(), t.nsec.try_into().unwrap())
+    }
+
+    /// WORK on N things at once costs about what it does on N things in
+    /// PARTS equal parts.  If it grows with the square of their number, it
+    /// costs up to PARTS times as much.  A machine with much else to do slows
+    /// both down, so no limit in seconds would do; what slows only one of
+    /// them down is gone at the next try.
+    pub(crate) fn assert_linear(n: usize, parts: usize, work: &dyn Fn(usize)) {
+        const LIMIT: u32 = 20;
+        let cost = |times: usize, n: usize| {
+            let before = cpu();
+            (0..times).for_each(|_| work(n));
+            cpu().checked_sub(before).unwrap()
+        };
+        let mut tries = Vec::new();
+        for _ in 0..3 {
+            let (whole, split) = (cost(1, n), cost(parts, n / parts));
+            if whole < split * LIMIT {
+                return;
+            }
+            tries.push((whole, split));
+        }
+        panic!("{n} at once, and in {parts} parts: {tries:?}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::target::testing::Tmp;

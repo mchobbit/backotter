@@ -5214,6 +5214,9 @@ impl Builder<'_> {
     /// unchanged (`lost_keyslot_notes` counts what doesn't come back).
     /// mkinitcpio's key file (pearOS) isn't gated here.
     fn dracut_key_restored(&self) -> bool {
+        // DECISION(key-file-slot-by-system): with dracut, the keyslot of a key file that only the
+        // initramfs names is made again on openmamba and MocaccinoOS alone. Alternative: on every
+        // dracut system. User, 2026-12-20.
         self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
             || self.layout.str_at(&["os", "id"]).is_some_and(|id| crate::keyboard::DRACUT_KEY_SYSTEMS.contains(&id))
     }
@@ -5978,6 +5981,9 @@ impl Builder<'_> {
             return geometry.ok();
         }
         let (off, ss) = geometry.ok()?;
+        // DECISION(unread-luks-header): a LUKS2 container whose metadata the dump couldn't read is
+        // refused until --accept-luks-defaults. Alternative: make it with cryptsetup's defaults,
+        // with a note. User, 2026-12-22.
         if given {
             let size = num(c, "header_size")
                 .filter(|&h| !super::luksunread::header_size_ok(h))
@@ -6274,6 +6280,9 @@ impl Builder<'_> {
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
             let view = self.passphrase_cost_view(&name, &c, file_slot, dmcrypt_key.map(|(n, _)| n));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
+            // DECISION(luks-passphrase-cost): a new passphrase's keyslot costs what the source's
+            // did, and is PBKDF2 where GRUB opens it. Alternative: let cryptsetup measure this PC.
+            // User, 2026-12-21.
             let (ks, doubt) = if grub {
                 match luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()) {
                     Ok(k) => (k, None),
@@ -8534,45 +8543,80 @@ fn ext_errors(c: &Value) -> Option<String> {
 }
 
 /// The blocks load has mke2fs make the ext content C's `orphan_file` of (-E
-/// `orphan_file_size=`), where mke2fs's own size may be one the kernel here
-/// refuses to mount (`orphan_file_too_big`: mke2fs 1.47.4 with blocks of 1024
-/// or 2048 bytes): the source's own, or where the dump hasn't it, or it is
-/// more than every kernel mounts, the most that every one does.  None
-/// anywhere else, and that command is as it always was.  Every mke2fs that
-/// has the feature has the option (e2fsprogs 1.47.0 brought both).
+/// `orphan_file_size=`): the source's own, however few, but no more than every
+/// kernel mounts (`ORPHAN_BLOCKS_MOST`, `ORPHAN_BYTES_MOST`).  Like
+/// resize2fs, --fit leaves it at that: it goes by neither the blocks nor the
+/// block size of C.
+///
+/// Where the dump doesn't say (an older one, or Mondo's layout), that most,
+/// but only where mke2fs's own may be one that the kernel here refuses to
+/// mount (`orphan_file_too_big`), or is 2 blocks by a mistake of 1.47.4's,
+/// where every other version makes 512 (`ORPHAN_FULL_FROM`).  None anywhere
+/// else, and that command is as it always was.  Every mke2fs that has the
+/// feature has the option (e2fsprogs 1.47.0 brought both).
 pub(crate) fn ext_orphan_blocks(c: &Value) -> Option<u64> {
-    use crate::probe::ext::{ORPHAN_BLOCKS_MOST, ORPHAN_BYTES_MOST, orphan_file_too_big};
+    use crate::probe::ext::{ORPHAN_FULL_FROM, orphan_file_too_big, orphan_most};
     let has = c
         .get("features")
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("orphan_file")));
-    let bs = num(c, "block_size").filter(|&b| b > 0)?;
-    // No size: kernelfs.rs's trial image, of fewer blocks than any limit.
-    let n = num(c, "blocks").unwrap_or(0);
-    if !has || !orphan_file_too_big(n, bs, ext_cluster_ratio(c)) {
+    // No block size: --reformat's, which mke2fs gives its own.
+    let bs = num(c, "block_size").unwrap_or(MKE2FS_BLOCK);
+    if !has || bs == 0 {
         return None;
     }
-    let most = ORPHAN_BLOCKS_MOST.min(ORPHAN_BYTES_MOST / bs).max(1);
-    let own = num(c, "orphan_file_blocks").filter(|&n| n > 0);
-    Some(own.map_or(most, |n| n.min(most)))
+    // No size: --reformat's again, or kernelfs.rs's trial image, of fewer
+    // blocks than any limit.
+    let n = num(c, "blocks").unwrap_or(0);
+    let most = orphan_most(bs);
+    match num(c, "orphan_file_blocks").filter(|&n| n > 0) {
+        Some(own) => Some(own.min(most)),
+        None => (n >= ORPHAN_FULL_FROM || orphan_file_too_big(n, bs, ext_cluster_ratio(c)))
+            .then_some(most),
+    }
 }
 
-/// The plan's note where `ext_orphan_blocks` isn't the size the source's ext
-/// content C had, or the dump doesn't say what that was.
+/// The blocks mke2fs makes by itself on a device of 512 MiB and more
+/// (mke2fs.conf's blocksize, in every distribution's).
+const MKE2FS_BLOCK: u64 = 4096;
+
+/// The `orphan_file_blocks` of the ext4 that --reformat makes on a device of
+/// BYTES, whose size and block size are mke2fs's to choose: what every mke2fs
+/// but 1.47.4 makes from `ORPHAN_FULL_FROM` blocks on.  None for a smaller
+/// one, where they agree.
+pub(crate) fn new_ext_orphan_blocks(bytes: u64) -> Option<u64> {
+    use crate::probe::ext::{ORPHAN_FULL_FROM, orphan_most};
+    (bytes / MKE2FS_BLOCK >= ORPHAN_FULL_FROM).then(|| orphan_most(MKE2FS_BLOCK))
+}
+
+/// The plan's note where `ext_orphan_blocks` is less than the source's ext
+/// content C had, or the dump doesn't say what that was and the source's may
+/// well have been bigger: mke2fs's own might not mount, or is the 512 blocks
+/// of `ORPHAN_FULL_FROM` and more, which with blocks over 16 KiB are past
+/// 8 MiB, so fewer are made.  None where it doesn't say and those 512 are
+/// made: they are what every mke2fs but 1.47.4 makes of that size, most likely
+/// the source's own number, and nothing for the user to look into.
 fn ext_orphan_note(c: &Value) -> Option<String> {
+    use crate::probe::ext::{ORPHAN_BLOCKS_MOST, orphan_file_too_big};
     let made = ext_orphan_blocks(c)?;
+    let bs = num(c, "block_size").unwrap_or(MKE2FS_BLOCK);
     let blocks = |n: u64| {
-        let size = crate::report::human(n.saturating_mul(num(c, "block_size").unwrap_or(0)));
+        let size = crate::report::human(n.saturating_mul(bs));
         format!("{n} blocks ({size})")
     };
     let ty = s(c, "type").unwrap_or_default();
-    match num(c, "orphan_file_blocks") {
+    match num(c, "orphan_file_blocks").filter(|&n| n > 0) {
         Some(n) if n == made => None,
         Some(n) => Some(format!(
             "its {ty}'s orphan file (the feature orphan_file) is {}, more than many kernels mount: it is made {}, the most that every kernel mounts (none of your files are in it)",
             blocks(n),
             blocks(made)
         )),
+        None if made == ORPHAN_BLOCKS_MOST
+            && !orphan_file_too_big(num(c, "blocks").unwrap_or(0), bs, ext_cluster_ratio(c)) =>
+        {
+            None
+        }
         None => Some(format!(
             "the layout doesn't say how big its {ty}'s orphan file (the feature orphan_file) is: it is made {}, the most that every kernel mounts (none of your files are in it)",
             blocks(made)
@@ -11339,6 +11383,9 @@ impl Builder<'_> {
             .any(|d| crate::load::shared::under_dir(&x.at, d));
         let is_its = |l: &&Value| s(l, "file").is_some_and(|f| crate::covered::trim(&f) == x.at);
         let mut its = self.btrfs_lines(devs).filter(is_its).peekable();
+        // DECISION(nofail-snapshot-not-live): a read-only snapshot whose fstab line has nofail or
+        // noauto isn't part of the live system, so it may fail. Alternative: every mounted one is.
+        // User, 2026-12-25.
         !is_aside && (its.peek().is_none() || its.any(may_stop_the_start))
     }
 
@@ -12988,6 +13035,14 @@ impl Builder<'_> {
             bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
+        // FreeBSD's UFS journals, each its new file system's own.
+        let journals = crate::other::freebsd::journal_paths(&self.layout.v);
+        let journals_any = !journals.is_empty();
+        bko_globs.extend(
+            journals
+                .iter()
+                .map(|p| format!("!{}", super::shared::glob_literal(p))),
+        );
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
         // A filesystem's second mount point (load/unlisted.rs), and what was
@@ -13190,6 +13245,13 @@ impl Builder<'_> {
             };
             let why = if self.btrfs.values().any(|p| !p.filled.is_empty()) {
                 format!("{why}; and what the mounted snapshots have that are filled after it")
+            } else {
+                why
+            };
+            let why = if journals_any {
+                format!(
+                    "{why}; and the journals of the source's UFS file systems (.sujournal): newfs made new ones, which the kernel writes to from the mount on"
+                )
             } else {
                 why
             };
@@ -13731,6 +13793,9 @@ impl Builder<'_> {
     /// snapshots made.
     pub(crate) fn live_shared(&self, fs: &Value, plan: &super::shared::Plan) -> BTreeSet<String> {
         let mut started = self.started(fs);
+        // DECISION(fstab-snapshot-is-live): a snapshot that fstab mounts without nofail or noauto
+        // is part of the live system wherever that is, below /mnt too. Alternative: not below /mnt
+        // or /media. User, 2026-12-26.
         started.extend(plan.needed.keys().cloned());
         let shared = plan.shared.iter();
         let shared = shared.filter(|x| is_live(&started, &x.path, x.readonly));
@@ -14732,6 +14797,9 @@ impl Builder<'_> {
                 let passed_over = !owns[0].eq_ignore_ascii_case(&picked)
                     && self.entry_bootloader_id().is_some()
                     && self.others_vendor_dir(&picked);
+                // DECISION(grub-dir-of-this-system): GRUB goes to this system's own directory on
+                // the ESP. Alternative: the one that the source's boot entry named, another
+                // system's. User, 2026-12-14.
                 let id = if passed_over { owns[0].clone() } else { picked.clone() };
                 // For `put_own_first`: ID, where GRUB is written, first.
                 let first_owns: Vec<String> = if owns[0].eq_ignore_ascii_case(&id) {
@@ -14853,6 +14921,9 @@ impl Builder<'_> {
                     owns = vec![id.clone()];
                 }
                 let own = owns[0].clone();
+                // DECISION(other-systems-fallback-loader): another system's loader in EFI/BOOT is
+                // kept, unless --removable. Alternative: write over it, as Ubuntu's grub-install
+                // does. User, 2026-12-14.
                 let others = if self.opts.removable || !self.grub_install_is_ubuntus() {
                     None
                 } else {
@@ -15840,6 +15911,9 @@ impl Builder<'_> {
                 true,
             );
             let slots = named(&|v| v.get(ASSUMED).is_some(), false);
+            // DECISION(unread-btrfs-properties): btrfs properties that the dump couldn't read are
+            // only noted, unless fstab mounts a default subvolume that isn't known. Alternative:
+            // refuse. User, 2026-12-22.
             if !ro.is_empty() {
                 self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read whether {} was read-only: restored writable (`btrfs property set -ts PATH ro true` makes one read-only)", some_of(&ro)));
             }
@@ -18191,6 +18265,9 @@ impl Builder<'_> {
         let note = format!(
             "{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are{but}"
         );
+        // DECISION(own-boot-entry-first): where the first boot entry would stop at another system's
+        // GRUB prompt, this system's goes first. Alternative: keep the source's order.
+        // User, 2026-12-15.
         self.own_first = Some((entry, format!("{what}, first: {head}")));
         Some(note)
     }

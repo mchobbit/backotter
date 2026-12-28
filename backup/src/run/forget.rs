@@ -260,6 +260,8 @@ pub fn select(
     let mut group: Vec<&Snapshot> = snaps
         .iter()
         .filter(|s| s.hostname == host && s.label.is_empty())
+        // DECISION(stick-backups-not-forgotten): backups made from the stick are neither counted
+        // nor forgotten. Alternative: keep only the newest few. Default, not asked.
         .filter(|s| s.has_tag(OWN_TAG) || is_own(s))
         .collect();
     let mut copies = leftovers(snaps);
@@ -306,6 +308,9 @@ pub fn select(
             if new_period && counts[k] > 0 {
                 counts[k] -= 1;
                 why.push(names[k]);
+                // DECISION(complete-beside-partial): beside a partial backup in a slot, the newest
+                // complete one of its period is kept too. Alternative: only the partial one.
+                // User, 2026-12-22.
                 if is_partial(s) {
                     // The whole list is searched, not neighbours as for
                     // the slots: a year's first days and its last can both
@@ -388,6 +393,8 @@ pub fn select(
             continue;
         }
         inconsistent += 1;
+        // DECISION(inconsistent-backups-kept): backups that failed the consistency check go after 7
+        // days, but the newest 3 stay. Alternative: other numbers, or keep all. User, 2026-12-14.
         if inconsistent > INCONSISTENT_KEPT && now - s.utc.0 >= INCONSISTENT_AGE {
             forget.push(s);
             sel.inconsistent.push(s.id.clone());
@@ -888,6 +895,9 @@ pub fn step(
                 ),
             )),
             Ok(ch) => match lost(&ch) {
+                // DECISION(damaged-backup-forgotten): a damaged backup goes once a later one is
+                // checked and a prune is due. Alternative: keep it until the user deletes it, as
+                // its other files can still be read. User, 2026-12-22.
                 Lost::Data => to_forget.push((id.clone(), s.time.clone(), missing_said(&ch))),
                 Lost::Nothing => here.push((id.clone(), BLOBS_BACK.into())),
                 Lost::Other(lines) => here.push((

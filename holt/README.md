@@ -276,11 +276,31 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   and Cinqcent, 2026-12-14), and BackShot1 on real hardware (x13,
   2026-12-15: 3.8.14 in A, 3.9.8 in B, both slots booted); no HoltTest2 or
   GuestTest2 run yet (docs/design/steamos.md, S6-S10);
-- FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26 (`src/other/freebsd.rs`),
+- FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26, MidnightBSD 4
+  (`src/other/freebsd.rs`; MidnightBSD runs FreeBSD's bko-holt; dump
+  and restore PASS on 4.1 guests, UFS and ZFS: docs/design/midnightbsd.md),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
   (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
   OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku
-  (`haiku.rs`): built for and run on each system itself;
+  (`haiku.rs`): built for and run on each system itself.  FreeBSD 14 and
+  later call an NVMe disk `nda0`, and an fstab from FreeBSD 13 may still
+  have `/dev/nvd0p2`, which `/dev` has as a link to `nda0p2`: the dump gives
+  such a line the partition the link leads to, and the restored fstab keeps
+  the name it had.  So the ESP that such a line of a ZFS system mounts is
+  made anew and its files are restored, as on every other FreeBSD PC; from
+  an older dump it is a raw copy, which also kept its OEM name and boot
+  code, DOS attributes, creation times and directory order.  For an older
+  dump, which gives those lines no device,
+  `load` takes `nda0p2` for `/dev/nvd0p2` only when the dump shows that the
+  kernel had such a name mounted, that `nda0p2` is on its disks and that
+  `nvd0p2` isn't; else the line stays without a device, as before.  Such a
+  dump doesn't say whether a UFS had a `.snap`, and the plan notes it.  (Also
+  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`.  A UFS's
+  soft-updates journal (`.sujournal`, FreeBSD's default) is made anew by
+  `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
+  over the new one while the kernel writes to it, it can spoil other files.
+  When you restore a UFS by hand, leave it out too (restic: `--exclude
+  /.sujournal`; rustic: `--glob '!/.sujournal'`));
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
   Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists
@@ -399,7 +419,9 @@ hand, then `--only boot`.
   and no table (`src/wholedisk.rs`; docs/design/holt-json.md, "What a disk
   holds itself").
 - `content` is parsed from the superblocks: ext2/3/4 (feature names as
-  dumpe2fs prints them, and the RAID stride and stripe width), XFS (as
+  dumpe2fs prints them, the RAID stride and stripe width, and the size of the
+  orphan file; what `load` does with that: docs/design/layload.md, "The size
+  of ext4's orphan file"), XFS (as
   mkfs.xfs/xfs_db name them, when it was made, and external log devices),
   btrfs, FAT, exFAT, NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
   size, KDF, data offset; never salts or digests), LVM PVs, md 0.90/1.x
@@ -1014,6 +1036,9 @@ Holt itself still builds with 1.85 (`rust-version`).  Without that
 toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
 --profile minimal`).  The other systems build with their own packaged Rust,
 1.85 or later.
+
+`testvm/list-decisions [NAME]` lists the design decisions marked in the
+source (`DECISION(name)`), of every program here.
 
 ## Tests
 

@@ -980,6 +980,9 @@ impl<'a> OwnPlaces<'a> {
             by: c.target.clone(),
             refused: another,
         });
+        // DECISION(disk-over-system-folder): the dump is refused while another disk is mounted over
+        // a folder of the system's own partitions; for a tmpfs, an overlay or a share it only
+        // warns. Alternative: always only warn. User, 2026-12-24.
         if !another {
             return None;
         }

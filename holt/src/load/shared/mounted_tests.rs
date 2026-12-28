@@ -1316,12 +1316,10 @@ impl Bench {
 
     /// A bench in DIR, which may be there.
     pub(crate) fn at(dir: std::path::PathBuf) -> Self {
-        use std::os::unix::fs::PermissionsExt;
         let b = Self { dir };
         for (p, body) in STAND_INS {
             b.write(&format!("bin/{p}"), &format!("#!/bin/sh\n{body}\n"));
-            let all = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(b.path(&format!("bin/{p}")), all).unwrap();
+            crate::testutil::executable(b.path(&format!("bin/{p}")));
         }
         for f in [
             "log",

@@ -168,6 +168,8 @@ pub fn plan(sys: &Sys, system: &System, held: &[String], erased: &[String]) -> R
             .cloned()
             .collect::<Vec<_>>()
     };
+    // DECISION(erase-stops-what-holds-a-disk): with --erase, load stops the LVM, LUKS, RAID and
+    // pools that hold the disk. Alternative: refuse, and say what to stop. User, 2026-11-13.
     for disk in held {
         let mut why: Vec<String> = Vec::new();
         let mut mine: Vec<(String, Action, Vec<String>)> = Vec::new();

@@ -13,6 +13,10 @@ As root, on the installed FreeBSD system, which has pkg and the network.
         put at DEST by rename.  --rebuild: build it even so.  --from-tar: the
         root is a tar on stdin (a root built before, trimmed or not), not
         pkg's.  Prints TOOLS_MB=N, the root's size, last.
+        On MidnightBSD (docs/design/midnightbsd.md, G7) the root can be
+        neither built nor run: it is FreeBSD 15's, for the stick.  A whole
+        one (bs1-tools-check) is current there, and --from-tar takes only one
+        that bs1-tools built before, with its manifest, as it is.
   bs1-tools plan ROOT
         what the rule keeps of ROOT and what it drops; changes nothing
   bs1-tools verify DIR
@@ -493,6 +497,41 @@ def pkg_abi():
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip() else "unknown"
 
 
+def ensure_foreign(dest, rebuild, from_tar):
+    """ensure on MidnightBSD, whose packages are for its own base and whose
+    kernel can't run the stick's: a whole root is kept, or put in place from
+    the tar on stdin; none is built and none is run."""
+    if rebuild:
+        raise Trouble("MidnightBSD can't build the stick's tool root (it is FreeBSD's bash and python3): backshot1 tools --from DIR sends one built before")
+    if from_tar:
+        new = f"{dest}.new-{os.getpid()}"
+        os.mkdir(new)
+        try:
+            r = subprocess.run(["tar", "-xpf", "-", "-C", new], stdin=sys.stdin.buffer, capture_output=True, text=False)
+            if r.returncode:
+                raise Trouble(f"the tar on stdin: {r.stderr.decode(errors='replace').strip()}")
+            why = check(new)
+            if why:
+                raise Trouble(f"the root sent {why}: on MidnightBSD it must be one bs1-tools built (on FreeBSD), with its {MANIFEST}")
+            old = f"{dest}.old-{os.getpid()}"
+            if os.path.lexists(dest):
+                os.rename(dest, old)
+            os.rename(new, dest)
+            os.sync()
+            shutil.rmtree(old, ignore_errors=True)
+        finally:
+            shutil.rmtree(new, ignore_errors=True)
+    else:
+        why = check(dest)
+        if why:
+            raise Trouble(f"the stick's tool root {why}, and MidnightBSD can't build it (it is FreeBSD's bash and python3): backshot1 tools --from DIR sends one built before")
+    have = read_manifest(dest)
+    print(f"bs1-tools: the tool root at {dest} is current: {have['mb']} MB, {have.get('abi', '?')}, built {have.get('built', '?')} "
+          f"(its files are whole; {os.uname().sysname} can't run it, the stick does)")
+    print(f"TOOLS_MB={have['mb']}")
+    return 0
+
+
 def ensure(dest, rebuild=False, from_tar=False):
     dest = os.path.abspath(dest.rstrip("/"))
     parent, name = os.path.split(dest)
@@ -503,6 +542,8 @@ def ensure(dest, rebuild=False, from_tar=False):
     for x in os.listdir(parent):
         if x.startswith((f"{name}.new-", f"{name}.old-")):
             shutil.rmtree(os.path.join(parent, x))
+    if os.uname().sysname == "MidnightBSD":
+        return ensure_foreign(dest, rebuild, from_tar)
     abi = pkg_abi()
     why = "--rebuild" if rebuild else "--from-tar" if from_tar else None
     if why is None:
@@ -603,7 +644,7 @@ def main(argv=None):
                 print(f"drop {r}: {w}")
             print(f"KEPT_MB={(kept + (1 << 20) - 1) >> 20}")
             return 0
-        if os.uname().sysname != "FreeBSD" or os.geteuid() != 0:
+        if os.uname().sysname != "FreeBSD" and not (a.cmd == "ensure" and os.uname().sysname == "MidnightBSD") or os.geteuid() != 0:
             raise Trouble("ensure and verify run as root on FreeBSD")
         if a.cmd == "verify":
             bash, py = verify(os.path.abspath(a.dir))

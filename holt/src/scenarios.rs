@@ -49,6 +49,7 @@ mod lmde7;
 mod luks_keys;
 mod mageia;
 mod mdwhole;
+mod midnightbsd;
 mod mint27;
 mod mocaccino;
 mod mountviews;

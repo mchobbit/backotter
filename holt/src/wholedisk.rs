@@ -320,6 +320,9 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
         // lists: only what is newer than the GPT can be all there is.  On an
         // md member that may be the array's filesystem: it stays a member.
         let first = newer_than_gpt(src, d.ss(), &found)?;
+        // DECISION(older-gpt-under-file-system): a disk with a file system on the whole of it, over
+        // an older GPT, comes back with the file system only. Alternative: keep the old table.
+        // User, 2026-12-24.
         if !member(&found) {
             let c = found.remove(first);
             found.insert(0, c);

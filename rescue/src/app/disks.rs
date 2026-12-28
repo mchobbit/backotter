@@ -969,6 +969,8 @@ impl App {
                     rows.push(o(&s::grow_lv_row(&m, lm, name, &gb(*to), unused.is_some())));
                 }
             }
+            // DECISION(bigger-disk-keeps-sizes): on a much bigger disk, keeping the old sizes is
+            // chosen at first. Alternative: Grow is. User, 2026-11-24.
             let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, title), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
             r.plain_items = rows;
             r.empty_takes = true;

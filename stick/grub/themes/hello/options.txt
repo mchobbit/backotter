@@ -1,0 +1,541 @@
+# BackOtter's GRUB theme "Hello", a plain list (theme.txt's comment first): the entries' own
+# titles in GRUB's font.  For "Other Options..." when options-efi.txt or options-pc.txt isn't
+# in the image.
+
+title-text: ""
+desktop-image: "otter.jpg"
+desktop-image-scale-method: "crop"
+desktop-color: "#FBF5EA"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#33231A"
+message-bg-color: "#FFFFFF"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# The countdown: hidden until GRUB counts down (a release image waits with no timeout).  GRUB draws
+# the plate's two round ends beside its width, so it is 232 wide.
++ progress_bar {
+    id = "__timeout__"
+    left = 100%-248
+    top = 16
+    width = 200
+    height = 32
+    font = "GNU Unifont Regular 16"
+    text_color = "#33231A"
+    bar_style = "count_*.png"
+    text = "Starting in %d s"
+}
+
++ boot_menu {
+    left = 10%-54
+    top = 12%-30
+    width = 512
+    height = 330
+    menu_pixmap_style = "list_*.png"
+    item_font = "GNU Unifont Regular 16"
+    selected_item_font = "GNU Unifont Regular 16"
+    item_color = "#33231A"
+    selected_item_color = "#33231A"
+    selected_item_pixmap_style = "line_*.png"
+    item_height = 22
+    item_spacing = 2
+    item_padding = 0
+    icon_width = 1
+    icon_height = 1
+    item_icon_space = 0
+    scrollbar = true
+    scrollbar_slice = "center"
+    scrollbar_width = 6
+    scrollbar_left_pad = 6
+    scrollbar_frame = "scroll_*.png"
+    scrollbar_thumb = "thumb_*.png"
+}
+
+# Over what a menu that is switched off still shows.
++ image {
+    file = "wall-top.jpg"
+    left = 0
+    top = 0
+    width = 100%
+    height = 32
+}
++ image {
+    file = "wall-left.jpg"
+    left = 0
+    top = 0
+    width = 32
+    height = 91%+1
+}
+
+# The menu in each size, of which one shows.  What comes first is painted on top.
+
+# 400 to 622 lines
++ canvas { left = 0 top = 0 width = 100% height = 627
+    + canvas { left = 0 top = 0 width = 100% height = -5200%+32966
+        + canvas { left = 0 top = 0 width = 100% height = 5200%-20400
+            + canvas { left = 0 top = 0 width = 100% height = 5200%-20400
+                + boot_menu {
+                    left = 10%-47
+                    top = 95%-10
+                    width = 277
+                    height = 28
+                    item_font = "GNU Unifont Regular 16"
+                    selected_item_pixmap_style = "keys-other60_*.png"
+                    item_height = 28
+                    item_spacing = 2000
+                    item_padding = 0
+                    icon_width = 1
+                    icon_height = 1
+                    item_icon_space = 10000
+                    scrollbar = false
+                    scrollbar_left_pad = 0
+                }
+            }
+        }
+    }
+}
+
+# 627 to 864 lines, 798 columns and more
++ canvas { left = 0 top = 0 width = 300%-1596 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1596 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1596 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1596 height = 871
+                + canvas { left = 0 top = 0 width = 300%-1596 height = -3700%+32832
+                    + canvas { left = 0 top = 0 width = 300%-1596 height = 3700%-22572
+                        + canvas { left = 0 top = 0 width = 300%-1596 height = 3700%-22572
+                            + boot_menu {
+                                left = 10%-60
+                                top = 95%-12
+                                width = 367
+                                height = 35
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys-other75_*.png"
+                                item_height = 35
+                                item_spacing = 2000
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 to 1252 lines, 798 to 1258 columns
++ canvas { left = 0 top = 0 width = 1277 height = 1268
+    + canvas { left = 0 top = 0 width = -2500%+32708 height = -2500%+32552
+        + canvas { left = 0 top = 0 width = 2500%-19152 height = 2500%-20904
+            + canvas { left = 0 top = 0 width = 2500%-19152 height = 2500%-20904
+                + canvas { left = 0 top = 0 width = 2500%-19152 height = 2500%-20904
+                    + boot_menu {
+                        left = 10%-60
+                        top = 95%-10
+                        width = 277
+                        height = 28
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "keys-other60_*.png"
+                        item_height = 28
+                        item_spacing = 2000
+                        item_padding = 0
+                        icon_width = 1
+                        icon_height = 1
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 871 to 1252 lines, 1277 columns and more
++ canvas { left = 0 top = 0 width = 300%-2554 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2554 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2554 height = 1268
+            + canvas { left = 0 top = 0 width = 300%-2554 height = -2500%+32552
+                + canvas { left = 0 top = 0 width = 300%-2554 height = 2500%-20904
+                    + canvas { left = 0 top = 0 width = 300%-2554 height = 2500%-20904
+                        + canvas { left = 0 top = 0 width = 300%-2554 height = 2500%-20904
+                            + boot_menu {
+                                left = 12%-129
+                                top = 95%-17
+                                width = 479
+                                height = 46
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys-other100_*.png"
+                                item_height = 46
+                                item_spacing = 2000
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 to 1700 lines, 1310 columns and more
++ canvas { left = 0 top = 0 width = 300%-2620 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2620 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2620 height = 1723
+            + canvas { left = 0 top = 0 width = 300%-2620 height = -1900%+34000
+                + canvas { left = 0 top = 0 width = 300%-2620 height = 1900%-22824
+                    + canvas { left = 0 top = 0 width = 300%-2620 height = 1900%-22824
+                        + canvas { left = 0 top = 0 width = 300%-2620 height = 1900%-22824
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1723 lines and more, 2534 columns and more
++ canvas { left = 0 top = 0 width = 300%-5068 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-5068 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-5068 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-5068 height = 100%
+                + canvas { left = 0 top = 0 width = 300%-5068 height = 700%-10338
+                    + canvas { left = 0 top = 0 width = 300%-5068 height = 700%-10338
+                        + canvas { left = 0 top = 0 width = 300%-5068 height = 700%-10338
+                            + canvas { left = 0 top = 0 width = 300%-5068 height = 700%-10338
+                                + boot_menu {
+                                    left = 14%-304
+                                    top = 95%-34
+                                    width = 926
+                                    height = 92
+                                    item_font = "GNU Unifont Regular 16"
+                                    selected_item_pixmap_style = "keys-other200_*.png"
+                                    item_height = 92
+                                    item_spacing = 2000
+                                    item_padding = 0
+                                    icon_width = 1
+                                    icon_height = 1
+                                    item_icon_space = 10000
+                                    scrollbar = false
+                                    scrollbar_left_pad = 0
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 627 lines and more, 480 to 790 columns
++ canvas { left = 0 top = 0 width = 798 height = 700%-3762
+    + canvas { left = 0 top = 0 width = -4100%+33180 height = 700%-3762
+        + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+            + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+                + boot_menu {
+                    left = 50%-199
+                    top = 97%-17
+                    width = 367
+                    height = 35
+                    item_font = "GNU Unifont Regular 16"
+                    selected_item_pixmap_style = "keys-other75_*.png"
+                    item_height = 35
+                    item_spacing = 2000
+                    item_padding = 0
+                    icon_width = 1
+                    icon_height = 1
+                    item_icon_space = 10000
+                    scrollbar = false
+                    scrollbar_left_pad = 0
+                }
+            }
+        }
+    }
+}
+
+# 1268 to 1700 lines, 798 to 1290 columns
++ canvas { left = 0 top = 0 width = 1310 height = 1723
+    + canvas { left = 0 top = 0 width = -2500%+33540 height = -1900%+34000
+        + canvas { left = 0 top = 0 width = 2500%-19152 height = 1900%-22824
+            + canvas { left = 0 top = 0 width = 2500%-19152 height = 1900%-22824
+                + canvas { left = 0 top = 0 width = 2500%-19152 height = 1900%-22824
+                    + boot_menu {
+                        left = 50%-199
+                        top = 97%-17
+                        width = 367
+                        height = 35
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "keys-other75_*.png"
+                        item_height = 35
+                        item_spacing = 2000
+                        item_padding = 0
+                        icon_width = 1
+                        icon_height = 1
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1723 lines and more, 798 to 2400 columns
++ canvas { left = 0 top = 0 width = 2534 height = 100%
+    + canvas { left = 0 top = 0 width = -1200%+31200 height = 700%-10338
+        + canvas { left = 0 top = 0 width = 1200%-8778 height = 700%-10338
+            + canvas { left = 0 top = 0 width = 1200%-8778 height = 700%-10338
+                + canvas { left = 0 top = 0 width = 1200%-8778 height = 700%-10338
+                }
+            }
+        }
+    }
+}
+
+# 1268 to 1700 lines, 1310 to 1700 columns
++ canvas { left = 0 top = 0 width = 1721 height = 1723
+    + canvas { left = 0 top = 0 width = -1900%+34000 height = -1900%+34000
+        + canvas { left = 0 top = 0 width = 1900%-23580 height = 1900%-22824
+            + canvas { left = 0 top = 0 width = 1900%-23580 height = 1900%-22824
+                + canvas { left = 0 top = 0 width = 1900%-23580 height = 1900%-22824
+                    + boot_menu {
+                        left = 9%-82
+                        top = 95%-17
+                        width = 479
+                        height = 46
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "keys-other100_*.png"
+                        item_height = 46
+                        item_spacing = 2000
+                        item_padding = 0
+                        icon_width = 1
+                        icon_height = 1
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 to 1700 lines, 1721 columns and more
++ canvas { left = 0 top = 0 width = 300%-3442 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-3442 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-3442 height = 1723
+            + canvas { left = 0 top = 0 width = 300%-3442 height = -1900%+34000
+                + canvas { left = 0 top = 0 width = 300%-3442 height = 1900%-22824
+                    + canvas { left = 0 top = 0 width = 300%-3442 height = 1900%-22824
+                        + canvas { left = 0 top = 0 width = 300%-3442 height = 1900%-22824
+                            + boot_menu {
+                                left = 9%-82
+                                top = 95%-22
+                                width = 627
+                                height = 61
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys-other133_*.png"
+                                item_height = 61
+                                item_spacing = 2000
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1723 lines and more, 798 to 1700 columns
++ canvas { left = 0 top = 0 width = 1751 height = 100%
+    + canvas { left = 0 top = 0 width = -1800%+32300 height = 700%-10338
+        + canvas { left = 0 top = 0 width = 1800%-13566 height = 700%-10338
+            + canvas { left = 0 top = 0 width = 1800%-13566 height = 700%-10338
+                + canvas { left = 0 top = 0 width = 1800%-13566 height = 700%-10338
+                    + boot_menu {
+                        left = 50%-255
+                        top = 97%-23
+                        width = 479
+                        height = 46
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "keys-other100_*.png"
+                        item_height = 46
+                        item_spacing = 2000
+                        item_padding = 0
+                        icon_width = 1
+                        icon_height = 1
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 2450 lines and more, 1751 to 2473 columns
++ canvas { left = 0 top = 0 width = 2534 height = 100%
+    + canvas { left = 0 top = 0 width = -1200%+32149 height = 700%-14700
+        + canvas { left = 0 top = 0 width = 1200%-19261 height = 700%-14700
+            + canvas { left = 0 top = 0 width = 1200%-19261 height = 700%-14700
+                + canvas { left = 0 top = 0 width = 1200%-19261 height = 700%-14700
+                    + canvas { left = 0 top = 0 width = 1200%-19261 height = 700%-14700
+                        + boot_menu {
+                            left = 50%-255
+                            top = 97%-23
+                            width = 479
+                            height = 46
+                            item_font = "GNU Unifont Regular 16"
+                            selected_item_pixmap_style = "keys-other100_*.png"
+                            item_height = 46
+                            item_spacing = 2000
+                            item_padding = 0
+                            icon_width = 1
+                            icon_height = 1
+                            item_icon_space = 10000
+                            scrollbar = false
+                            scrollbar_left_pad = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1723 to 2398 lines, 1751 to 2473 columns
++ canvas { left = 0 top = 0 width = 2534 height = 100%
+    + canvas { left = 0 top = 0 width = -1200%+32149 height = 2450
+        + canvas { left = 0 top = 0 width = 1200%-19261 height = -1300%+33572
+            + canvas { left = 0 top = 0 width = 1200%-19261 height = 1300%-20676
+                + canvas { left = 0 top = 0 width = 1200%-19261 height = 1300%-20676
+                    + canvas { left = 0 top = 0 width = 1200%-19261 height = 1300%-20676
+                        + boot_menu {
+                            left = 9%-32
+                            top = 95%-17
+                            width = 479
+                            height = 46
+                            item_font = "GNU Unifont Regular 16"
+                            selected_item_pixmap_style = "keys-other100_*.png"
+                            item_height = 46
+                            item_spacing = 2000
+                            item_padding = 0
+                            icon_width = 1
+                            icon_height = 1
+                            item_icon_space = 10000
+                            scrollbar = false
+                            scrollbar_left_pad = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# The otter below the menu, on upright screens.  Stretched to the screen: nearly all are 10:16 or 9:16.
+
+# 627 lines and more, 480 to 790 columns
++ canvas { left = 0 top = 0 width = 798 height = 700%-3762
+    + canvas { left = 0 top = 0 width = -4100%+33180 height = 700%-3762
+        + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+            + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+                + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                    + image {
+                        file = "upright.jpg"
+                        left = 0
+                        top = 0
+                        width = 100%
+                        height = 100%
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1268 lines and more, 798 to 1290 columns
++ canvas { left = 0 top = 0 width = 1310 height = 100%
+    + canvas { left = 0 top = 0 width = -2500%+33540 height = 700%-7608
+        + canvas { left = 0 top = 0 width = 2500%-19152 height = 700%-7608
+            + canvas { left = 0 top = 0 width = 2500%-19152 height = 700%-7608
+                + canvas { left = 0 top = 0 width = 2500%-19152 height = 700%-7608
+                    + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                        + image {
+                            file = "upright.jpg"
+                            left = 0
+                            top = 0
+                            width = 100%
+                            height = 100%
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1723 lines and more, 1310 to 1700 columns
++ canvas { left = 0 top = 0 width = 1721 height = 100%
+    + canvas { left = 0 top = 0 width = -1900%+34000 height = 700%-10338
+        + canvas { left = 0 top = 0 width = 1900%-23580 height = 700%-10338
+            + canvas { left = 0 top = 0 width = 1900%-23580 height = 700%-10338
+                + canvas { left = 0 top = 0 width = 1900%-23580 height = 700%-10338
+                    + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                        + image {
+                            file = "upright.jpg"
+                            left = 0
+                            top = 0
+                            width = 100%
+                            height = 100%
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 2450 lines and more, 1751 to 2400 columns
++ canvas { left = 0 top = 0 width = 2450 height = 700%-14700
+    + canvas { left = 0 top = 0 width = -1300%+33600 height = 700%-14700
+        + canvas { left = 0 top = 0 width = 1300%-21012 height = 700%-14700
+            + canvas { left = 0 top = 0 width = 1300%-21012 height = 700%-14700
+                + canvas { left = 0 top = 0 width = 1300%-21012 height = 700%-14700
+                    + canvas { left = 0 top = 0 width = 200%-63 height = 200%-63
+                        + image {
+                            file = "upright.jpg"
+                            left = 0
+                            top = 0
+                            width = 100%
+                            height = 100%
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

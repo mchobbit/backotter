@@ -1227,6 +1227,9 @@ impl<'a> Opener<'a> {
                 .map(|x| x.0.name.as_str())
                 .collect();
             let array = md.array();
+            // DECISION(partitioned-raid1-halves): two disks of one partitioned RAID1 are refused,
+            // also where the RAID1 was given up long ago. Alternative: work out the newer one, or
+            // let the user pick. User, 2026-12-24.
             if all.len() > 1 {
                 return refuse_dev(
                     "md_unhandled",
@@ -1409,6 +1412,8 @@ impl<'a> Opener<'a> {
                     .set("raid_devices", ndev)
                     .build(),
             );
+            // DECISION(degraded-array-backed-up): a degraded array or pool is backed up as it is,
+            // and marked as degraded. Alternative: refuse until it is repaired. User, 2026-12-08.
             if short || !stale.is_empty() {
                 self.degraded.push(
                     Obj::new()
@@ -1488,6 +1493,9 @@ impl<'a> Opener<'a> {
             }
         };
         if let Some(k) = json {
+            // DECISION(token-only-volume-stops): a LUKS volume that only a TPM, FIDO2 or clevis key
+            // opens stops the backup (bko-backup: token_only_stop). Alternative: back it up, and
+            // make a new container at the restore. User, 2026-12-08.
             if k.typable.is_empty() {
                 let m: Vec<String> = k
                     .machine
@@ -3229,6 +3237,9 @@ impl<'a> Opener<'a> {
                 "ext3" | "ext4" => {
                     let o = self.cmd(&["dumpe2fs", "-h", &d.name]);
                     match crate::rolog::parse_dumpe2fs(&o.stdout) {
+                        // DECISION(unclean-log-stops): a journal that needs replaying stops the
+                        // stick backup (plain disks: bko-stick-lib's refuse_dirty). Alternative:
+                        // read it as it is, with a warning. User, 2026-12-08.
                         Some(s) if s.dirty => {
                             return refuse_dev(
                                 "log_replay",
@@ -5597,6 +5608,8 @@ impl<'a> Opener<'a> {
                 let shown = mounted
                     .iter()
                     .any(|m| m.is_empty() || s.path == *m || s.path.starts_with(&format!("{m}/")));
+                // DECISION(unmounted-subvolumes-listed): btrfs subvolumes that nothing mounts are
+                // only listed, not backed up. Alternative: back them up, or stop. User, 2026-12-08.
                 if !shown {
                     self.unmounted.push(
                         Obj::new()

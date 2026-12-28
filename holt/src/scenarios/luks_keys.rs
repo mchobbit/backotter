@@ -885,7 +885,6 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
     // at all, so the luksRemoveKey of the temporary key in the same script
     // never runs; the text says what still opens it.
     {
-        use std::os::unix::fs::PermissionsExt;
         let line = bt[at..].lines().nth(1).unwrap();
         let script = line.strip_prefix("sh -c '").and_then(|l| l.strip_suffix('\'')).unwrap().replace("'\\''", "'");
         assert!(script.contains("luksRemoveKey"), "{script}");
@@ -894,7 +893,7 @@ fn luks1_mkinitcpio_files_key_file_pearos() {
         let fake = |name: &str, body: &str| {
             let f = d.path().join(name);
             std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&f);
             f
         };
         fake("cryptsetup", &format!("echo \"cryptsetup $*\" >> {}; exit 0", log.display()));

@@ -578,6 +578,9 @@ impl Builder<'_> {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
+        // DECISION(snapshots-may-not-fit): btrfs snapshots that may not fit are only named, before
+        // the erase and at the end. Alternative: refuse, or let the user pick which to restore.
+        // User, 2026-12-25.
         let what = if others.len() == 1 {
             "the snapshot may not fit".to_string()
         } else {
@@ -890,6 +893,8 @@ pub(crate) fn confirm(
         let details = format!("Details: {}{on}; no compression on the new disk", d.what);
         match &sums {
             Ok(sums) if sums[i] > d.most => {
+                // DECISION(space-check): a live system that can't fit is refused before the erase,
+                // unless --no-space-check. Alternative: only warn. User, 2026-12-25.
                 let need = sums[i].min(d.need);
                 let (needs, most) = figures(need, d.most);
                 let (place, way) = match &d.grown {

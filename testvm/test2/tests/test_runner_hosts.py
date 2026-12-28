@@ -395,8 +395,13 @@ class QueueCantWhy(unittest.TestCase):
         self.assertIsNone(self.why("debian13"))   # a Linux line has none
 
     def test_the_rescuer_guests_are_ht1_bsds(self):
-        """cant_why's rescuer guests are ht1-bsd.sh's RG, pattern by pattern."""
-        bsd = set(re.findall(r"^    ([a-z0-9*|]+)\)\n\s+(?:#.*\n\s+)*PLAT=\S+ RG=(\S+)", rd(os.path.join(HT, "ht1-bsd.sh")), re.M))
+        """cant_why's rescuer guests are ht1-bsd.sh's RG, pattern by pattern.  Its "# t2-only:" blocks hold guests
+        run by hand alone, which the queue doesn't take: left out here, and midnightbsd's rescuer is FreeBSD's."""
+        def arms(text):
+            return set(re.findall(r"^    ([a-z0-9*|]+)\)\n\s+(?:#.*\n\s+)*PLAT=\S+ RG=(\S+)", text, re.M))
+        whole = rd(os.path.join(HT, "ht1-bsd.sh"))
+        bsd = arms(re.sub(r"^# t2-only: \S+\n.*?^# t2-only-end\n", "", whole, flags=re.M | re.S))
+        self.assertEqual(arms(whole) - bsd, {("midnightbsd*", dict(bsd)["freebsd*|hardenedbsd*|ghostbsd*"])})
         q = set(re.findall(r"^    ([a-z0-9*|]+)\) rg=(\S+) ;;", rd(QUEUE), re.M))
         self.assertEqual(len(bsd), 6, bsd)
         self.assertEqual(q, bsd)

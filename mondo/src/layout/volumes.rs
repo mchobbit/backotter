@@ -1345,6 +1345,10 @@ mod tests {
                 |f| sized(f, 1, LvmSize::Percent(90)),
                 "isn't i-want-my-lvm's size",
             ),
+            (
+                |f| sized(f, 1, LvmSize::Percent(50)),
+                "isn't i-want-my-lvm's size",
+            ),
             // In whole KiB.
             (
                 |f| {
@@ -1352,6 +1356,13 @@ mod tests {
                     set(group(f), "/physical_volumes/0/dev_size_bytes", size);
                 },
                 "there vda3 has 16102982656 bytes, but the partition has 16102981632",
+            ),
+            (
+                |f| {
+                    let size = 16_102_980_000u64;
+                    set(group(f), "/physical_volumes/0/dev_size_bytes", size);
+                },
+                "there vda3 has 16102980000 bytes, but the partition has 16102981632",
             ),
             (
                 |f| set(group(f), "/physical_volumes/0/pe_count", 3840u64),

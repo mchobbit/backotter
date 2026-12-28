@@ -303,7 +303,9 @@ pub struct Screen {
     out: Out,
     term: Size,
     /// The canvas on the terminal now, and where (top, left, from 0).
+    /// None before the first frame.
     shown: Option<(Canvas, u16, u16)>,
+    /// The next frame writes every cell, not only what changed.
     full: bool,
     /// The next full frame clears the screen first, where the console
     /// clears: the first frame, after a resize, and after something else
@@ -314,11 +316,14 @@ pub struct Screen {
     /// The cursor's place, from 1; None when unknown (after the last
     /// column, or before the first frame).
     at: Option<(u16, u16)>,
+    /// The attributes of the terminal around a smaller canvas.  A change
+    /// shows at the next full frame.
     pub margin: Attr,
 }
 
 impl Screen {
     pub fn new(lines: Lines, colour: bool, caps: Caps, term: Size) -> Screen {
+        // autorewritten
         Screen {
             out: Out::new(lines, colour, caps),
             term,
@@ -353,7 +358,7 @@ impl Screen {
         if self.out.caps.hide_cursor && !caps.hide_cursor {
             self.out.show_cursor();
         }
-        self.out.end();
+        // What the old `Out` had to say goes out with the next frame.
         let pending = self.out.take();
         self.out = Out::new(lines, colour, caps);
         self.out.buf = pending;
@@ -386,7 +391,7 @@ impl Screen {
     /// Whether the next frame is a full one (the runner's periodic
     /// redraw counts from it).
     pub fn pending_full(&self) -> bool {
-        self.full || self.shown.is_none()
+        self.full
     }
 
     /// Whether a canvas of `rows` x `cols` fits the terminal.

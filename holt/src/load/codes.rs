@@ -511,65 +511,119 @@ impl<C: Code, S: AsRef<str>, const N: usize> PartialEq<[S; N]> for List<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::parse;
 
     /// Every code in holt-json.md's tables, in their order, and nothing
     /// else, so the spec and this file can't drift apart.  Read from the
     /// repository's docs/ when the tree has it (a copy of holt/ alone
-    /// skips the check, or fails with BKO_HOLT_NEED_SPEC set).
+    /// skips the check, or fails with `BKO_HOLT_NEED_SPEC` set).  All that
+    /// needs the spec is in this one test: a gate without docs/ skips it by
+    /// its name.
     #[test]
     fn the_spec_lists_every_code() {
+        // autorewritten
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs/design/holt-json.md");
         let Ok(spec) = std::fs::read_to_string(path) else {
             crate::skip::skip_unless(crate::skip::NEED_SPEC, &format!("{path} isn't here"));
             return;
         };
-        let section = |from: &str, to: &str| -> String {
-            let a = spec
-                .find(from)
-                .unwrap_or_else(|| panic!("no {from:?} in holt-json.md"));
-            let b = a + spec[a..]
-                .find(to)
-                .unwrap_or_else(|| panic!("no {to:?} after {from:?}"));
-            spec[a..b].to_string()
-        };
-        // The problems table: the first column of each row.
-        let rows = section("### Plan problems (exit 4)", "### Notes");
-        let table: Vec<&str> = rows
-            .lines()
-            .filter_map(|l| l.strip_prefix("| `"))
-            .filter_map(|l| l.split_once('`'))
-            .map(|(c, _)| c)
-            .collect();
+
+        let problems = section(&spec, "### Plan problems (exit 4)", "### Notes");
         let ours: Vec<&str> = ProblemCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(table, ours);
-        // The notes: each of ours is a `code` in the paragraph.
-        let notes = section("### Notes", "### Failures");
+        assert_eq!(first_column(problems), ours);
+        assert_eq!(reasons(row(problems, "fit_refused")), FIT_REASONS);
+        assert_eq!(reasons(row(problems, "reformat_refused")), REFORMAT_REASONS);
+        sizes_fields_are_in(row(problems, "layout_inconsistent"));
+
+        let failures = section(
+            &spec,
+            "### Failures (`failed.code`, exit 1)",
+            "The program's help texts",
+        );
+        assert_eq!(
+            first_column(failures),
+            FailureCode::ALL.map(FailureCode::as_str)
+        );
+
+        // The notes and the candidates' refusals are in running text.
+        let notes = section(&spec, "### Notes", "### Failures");
         for c in NoteCode::ALL {
-            assert!(
-                notes.contains(&format!("`{}`", c.as_str())),
-                "{c:?} isn't in holt-json.md's notes"
-            );
+            assert!(names(notes, c.as_str()), "{c:?} isn't in the notes");
         }
-        // The reasons, as fit_refused's and reformat_refused's rows give them.
-        let row = |code: &str| {
-            rows.lines()
-                .find(|l| l.starts_with(&format!("| `{code}`")))
-                .unwrap_or_else(|| panic!("no {code} row"))
-                .to_string()
-        };
-        let (fit_row, ref_row) = (row("fit_refused"), row("reformat_refused"));
-        for r in FIT_REASONS {
-            assert!(fit_row.contains(&format!("`{r}`")), "{r}");
+        let refused = section(
+            &spec,
+            "`refused` is null, or a code and text:",
+            "`sizes` has one verdict",
+        );
+        for c in RefusalCode::ALL {
+            assert!(names(refused, c.as_str()), "{c:?} isn't in the refusals");
         }
-        for r in REFORMAT_REASONS {
-            assert!(ref_row.contains(&format!("`{r}`")), "{r}");
-        }
-        // Every field sizes.rs gives its problems, whose one code is
-        // layout_inconsistent, is in that row (og2 review 2026-12-23).
-        let sizes = include_str!("sizes.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+
+        sources_refusals_are_in(section(
+            &spec,
+            "- Refusals, exit 1, everything opened closed again",
+            "### `bko-holt-recovery`",
+        ));
+    }
+
+    /// The spec's text from FROM up to TO.
+    fn section<'a>(spec: &'a str, from: &str, to: &str) -> &'a str {
+        let start = spec
+            .find(from)
+            .unwrap_or_else(|| panic!("no {from:?} in holt-json.md"));
+        let len = spec[start..]
+            .find(to)
+            .unwrap_or_else(|| panic!("no {to:?} after {from:?}"));
+        &spec[start..start + len]
+    }
+
+    /// The code that starts each row of a section's table.
+    fn first_column(section: &str) -> Vec<&str> {
+        section
+            .lines()
+            .filter_map(|l| l.strip_prefix("| `")?.split_once('`'))
+            .map(|(code, _)| code)
+            .collect()
+    }
+
+    fn row<'a>(section: &'a str, code: &str) -> &'a str {
+        section
+            .lines()
+            .find(|l| l.starts_with(&format!("| `{code}`")))
+            .unwrap_or_else(|| panic!("no {code} row"))
+    }
+
+    /// The values a row gives for its field `reason`: what is in backticks,
+    /// up to `other`, the last.
+    fn reasons(row: &str) -> Vec<&str> {
+        let (_, list) = row.split_once("`reason` (").expect("no reasons");
+        let (list, _) = list.split_once("`other`").expect("no `other`");
+        list.split('`')
+            .skip(1)
+            .step_by(2)
+            .chain(["other"])
+            .collect()
+    }
+
+    /// Whether TEXT has WORD in backticks.
+    fn names(text: &str, word: &str) -> bool {
+        text.contains(&format!("`{word}`"))
+    }
+
+    /// The string literals that stand right after CALL in SRC.  (One may
+    /// start on the next line: rustfmt wraps.)
+    fn literals_after<'a>(src: &'a str, call: &'a str) -> impl Iterator<Item = &'a str> {
+        src.split(call)
+            .skip(1)
+            .filter_map(|rest| rest.trim_start().strip_prefix('"')?.split_once('"'))
+            .map(|(literal, _)| literal)
+    }
+
+    /// Every field sizes.rs gives its problems, whose one code is
+    /// `layout_inconsistent`, is in that row (og2 review 2026-12-23).
+    fn sizes_fields_are_in(row: &str) {
+        // autorewritten
+        let (sizes, _) = include_str!("sizes.rs").split_once("#[cfg(test)]").unwrap();
         assert!(
             sizes
                 .split("ProblemCode::")
@@ -577,90 +631,55 @@ mod tests {
                 .all(|x| x.starts_with("LayoutInconsistent")),
             "sizes.rs gives another code too: its fields aren't all this row's"
         );
-        // (The literal may start on the next line: rustfmt wraps.)
-        let fields: Vec<&str> = sizes
-            .split(".with(")
-            .skip(1)
-            .filter_map(|x| x.trim_start().strip_prefix('"')?.split('"').next())
-            .collect();
+        let fields: Vec<&str> = literals_after(sizes, ".with(").collect();
+        // Two it surely gives, or the search finds nothing any more.
         assert!(
             fields.contains(&"dev") && fields.contains(&"last_usable_lba"),
             "{fields:?}"
         );
-        let inconsistent = row("layout_inconsistent");
         for f in fields {
             assert!(
-                inconsistent.contains(&format!("`{f}`")),
+                names(row, f),
                 "sizes.rs gives layout_inconsistent the field {f}, not in its row"
             );
         }
-        // The candidates' refusals, as the plan document's field list
-        // gives them.
-        let refused = section(
-            "`refused` is null, or a code and text:",
-            "`sizes` has one verdict",
-        );
-        for c in RefusalCode::ALL {
-            assert!(
-                refused.contains(&format!("`{}`", c.as_str())),
-                "{c:?} isn't in holt-json.md's candidates' refusals"
-            );
-        }
-        // The failures table: the first column of each row, in order.
-        let rows = section(
-            "### Failures (`failed.code`, exit 1)",
-            "The program's help texts",
-        );
-        let table: Vec<&str> = rows
-            .lines()
-            .filter_map(|l| l.strip_prefix("| `"))
-            .filter_map(|l| l.split_once('`'))
-            .map(|(c, _)| c)
-            .collect();
-        let ours: Vec<&str> = FailureCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(table, ours);
-        // `source open` and `close` have no enum of their refusals: a code is
-        // the first thing that each of these is given.
-        let list = section(
-            "- Refusals, exit 1, everything opened closed again",
-            "### `bko-holt-recovery`",
-        );
-        let mut seen = Vec::new();
-        for src in [
+    }
+
+    /// `source open` and `close` have no enum of their refusals: a code is
+    /// the first thing that each of these calls is given.
+    fn sources_refusals_are_in(list: &str) {
+        // autorewritten
+        let files = [
             include_str!("../source/close.rs"),
             include_str!("../source/deepin.rs"),
             include_str!("../source/extra.rs"),
             include_str!("../source/mod.rs"),
             include_str!("../source/open.rs"),
-        ] {
-            let calls = [
-                "refuse(",
-                "refuse_dev(",
-                "must(",
-                "twice(",
-                "mount_at(",
-                "code: ",
-                "\"code\", ",
-            ];
-            for x in calls.iter().flat_map(|c| src.split(c).skip(1)) {
-                let Some((code, _)) = x
-                    .trim_start()
-                    .strip_prefix('"')
-                    .and_then(|x| x.split_once('"'))
-                else {
-                    continue;
-                };
-                assert!(
-                    list.contains(&format!("`{code}`")),
-                    "source's {code} isn't in holt-json.md's refusals"
-                );
-                seen.push(code);
-            }
-        }
-        for c in ["zimaos", "lvm_failed", "state_unreadable", "btrfs_copies"] {
+        ];
+        let calls = [
+            "refuse(",
+            "refuse_dev(",
+            "must(",
+            "twice(",
+            "mount_at(",
+            "code: ",
+            "\"code\", ",
+        ];
+        let given: Vec<&str> = files
+            .iter()
+            .flat_map(|src| calls.iter().flat_map(|call| literals_after(src, call)))
+            .collect();
+        for code in &given {
             assert!(
-                seen.contains(&c),
-                "{c} isn't found in holt/src/source: {seen:?}"
+                names(list, code),
+                "source's {code} isn't in holt-json.md's refusals"
+            );
+        }
+        // Some it surely gives, or the search finds nothing any more.
+        for code in ["zimaos", "lvm_failed", "state_unreadable", "btrfs_copies"] {
+            assert!(
+                given.contains(&code),
+                "{code} isn't found in holt/src/source: {given:?}"
             );
         }
     }
@@ -669,18 +688,17 @@ mod tests {
     /// (and so in the spec's row, above): a new one can't drift past both.
     #[test]
     fn every_reason_given_is_listed() {
-        let given = |src: &str, call: &str| -> Vec<String> {
+        // autorewritten
+        // Only calls of the function itself, not of a method or of another
+        // whose name ends the same.
+        let given = |src: &'static str, call: &'static str| -> Vec<&str> {
             src.match_indices(call)
                 .filter(|(i, _)| {
                     !src[..*i].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '.')
                 })
-                // The literal may start on the next line (rustfmt wraps).
                 .filter_map(|(i, _)| {
-                    src[i + call.len()..]
-                        .trim_start()
-                        .strip_prefix('"')?
-                        .split_once('"')
-                        .map(|(r, _)| r.to_string())
+                    let args = src[i + call.len()..].trim_start();
+                    Some(args.strip_prefix('"')?.split_once('"')?.0)
                 })
                 .collect()
         };
@@ -690,75 +708,290 @@ mod tests {
             fit.len() > 20 && reformat.len() > 10,
             "{fit:?} {reformat:?}"
         );
-        for r in &fit {
+        for r in fit {
             assert!(
-                FIT_REASONS.contains(&r.as_str()),
+                FIT_REASONS.contains(&r),
                 "fit.rs gives {r:?}, not in FIT_REASONS"
             );
         }
-        for r in &reformat {
+        for r in reformat {
             assert!(
-                REFORMAT_REASONS.contains(&r.as_str()),
+                REFORMAT_REASONS.contains(&r),
                 "reformat.rs gives {r:?}, not in REFORMAT_REASONS"
             );
         }
     }
 
+    /// A code is its variant's name in snake case, so no two can be swapped;
+    /// and `ALL` has each variant once, in the enum's order.
     #[test]
-    fn text_is_the_display() {
-        let p = Problem::new(
+    fn a_code_is_its_variants_name() {
+        // autorewritten
+        fn snake(variant: &str) -> String {
+            let mut s = String::new();
+            for c in variant.chars() {
+                if c.is_uppercase() && !s.is_empty() {
+                    s.push('_');
+                }
+                s.push(c.to_ascii_lowercase());
+            }
+            s
+        }
+        macro_rules! check {
+            ($($codes:ident)*) => {$(
+                for (i, c) in $codes::ALL.iter().enumerate() {
+                    assert_eq!(c.as_str(), snake(&format!("{c:?}")));
+                    assert_eq!(*c as usize, i, "{c:?}'s place in ALL");
+                }
+            )*};
+        }
+        check!(ProblemCode NoteCode RefusalCode FailureCode);
+    }
+
+    #[test]
+    fn a_code_is_known_by_its_exact_spelling() {
+        // autorewritten
+        for c in ProblemCode::ALL {
+            assert_eq!(ProblemCode::parse(c.as_str()), Some(*c));
+        }
+        for c in NoteCode::ALL {
+            assert_eq!(NoteCode::parse(c.as_str()), Some(*c));
+        }
+        for s in [
+            "",
+            "nope",
+            "Not_Blank",
+            "not_blank ",
+            "not_blan",
+            "NotBlank",
+        ] {
+            assert_eq!(ProblemCode::parse(s), None, "{s:?}");
+        }
+        // A problem's code isn't a note's.
+        assert_eq!(NoteCode::parse("not_blank"), None);
+    }
+
+    fn not_blank() -> Problem {
+        Problem::new(
             ProblemCode::NotBlank,
             "vda -> /dev/vdb: the target isn't blank (ext4); give --erase /dev/vdb to wipe it",
         )
         .with("disk", "vda")
-        .with("target", "vdb");
+        .with("target", "vdb")
+    }
+
+    #[test]
+    fn text_is_the_display() {
+        let p = not_blank();
         assert_eq!(p.to_string(), p.text);
         assert_eq!(format!("{p:?}"), format!("{:?}", p.text));
         assert!(p.contains("isn't blank") && p.starts_with("vda ->"));
-        assert_eq!(p.str_field("disk"), Some("vda"));
+        // No padding and no cutting, whatever the format asks for.
+        let ab = Problem::from("ab");
+        assert_eq!(format!("{ab:>5}|{ab:<5}|{ab:.1}"), "ab|ab|ab");
+    }
+
+    #[test]
+    fn a_plain_text_is_an_other() {
+        // autorewritten
+        let text = String::from("x 1");
+        for p in [
+            Problem::from("x 1"),
+            Problem::from(&text),
+            Problem::from(text),
+        ] {
+            assert_eq!((p.code, p.text.as_str()), (ProblemCode::Other, "x 1"));
+            assert!(p.fields.is_empty());
+        }
+        assert_eq!(Note::from("a note").code, NoteCode::Other);
+    }
+
+    /// Two problems are equal in all they have; a problem and a text, in the
+    /// whole text.
+    #[test]
+    fn equality() {
+        // autorewritten
+        let on_vda = |code, text: &str| Problem::new(code, text).with("disk", "vda");
+        let p = on_vda(ProblemCode::NotRoot, "two");
+        assert_eq!(p, on_vda(ProblemCode::NotRoot, "two"));
+        assert_ne!(p, on_vda(ProblemCode::Other, "two"));
+        assert_ne!(p, on_vda(ProblemCode::NotRoot, "2"));
+        assert_ne!(p, Problem::new(ProblemCode::NotRoot, "two"));
+
+        for (text, same) in [
+            ("two", true),
+            ("tw", false),
+            ("wo", false),
+            ("two ", false),
+            ("Two", false),
+            ("", false),
+        ] {
+            let owned = text.to_string();
+            assert_eq!(p == *text, same, "{text:?}");
+            assert_eq!(p == text, same, "{text:?}");
+            assert_eq!(p == owned, same, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_field_given_again_is_replaced_in_its_place() {
+        let p = not_blank().with("disk", "vdc").with("bytes", 5_u64);
+        let keys: Vec<&str> = p.fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["disk", "target", "bytes"]);
+        assert_eq!(p.str_field("disk"), Some("vdc"));
+        assert_eq!(p.field("bytes").and_then(Value::as_u64), Some(5));
+        // Not a string, and not there.
+        assert_eq!(p.str_field("bytes"), None);
+        assert!(p.field("dis").is_none());
+    }
+
+    #[test]
+    fn to_json_puts_the_fields_after_code_and_text() {
+        // autorewritten
         assert_eq!(
-            p.to_json().compact(),
+            not_blank().to_json().compact(),
             r#"{"code":"not_blank","text":"vda -> /dev/vdb: the target isn't blank (ext4); give --erase /dev/vdb to wipe it","disk":"vda","target":"vdb"}"#
         );
-        let o: Problem = format!("x {}", 1).into();
-        assert_eq!((o.code, o.text.as_str()), (ProblemCode::Other, "x 1"));
-        let n: Note = "a note".into();
-        assert_eq!(n.code, NoteCode::Other);
-        // Through JSON and back, as --reformat's findings travel.
-        assert_eq!(Problem::from_json(&p.to_json()), Some(p.clone()));
+        // A field of one of those two names takes its place: no key is there
+        // twice.
+        let odd = Note::from("t")
+            .with("a", 1_u64)
+            .with("text", "mine")
+            .with("code", "c");
         assert_eq!(
-            Problem::from_json(&Value::from("plain")).map(|x| (x.code, x.text)),
-            Some((ProblemCode::Other, "plain".to_string()))
+            odd.to_json().compact(),
+            r#"{"code":"c","text":"mine","a":1}"#
         );
-        let unknown =
-            crate::json::parse(r#"{"code": "from_the_future", "text": "t", "disk": "vda"}"#)
-                .unwrap();
-        let u = Problem::from_json(&unknown).unwrap();
+        let list = Notes::from(vec!["one", "two"]);
         assert_eq!(
-            (u.code, u.str_field("disk")),
-            (ProblemCode::Other, Some("vda"))
+            list.to_json().compact(),
+            r#"[{"code":"other","text":"one"},{"code":"other","text":"two"}]"#
         );
-        assert_eq!(ProblemCode::parse("not_blank"), Some(ProblemCode::NotBlank));
-        assert_eq!(NoteCode::parse("nope"), None);
+    }
+
+    /// Through JSON and back, as --reformat's findings travel.
+    #[test]
+    fn what_to_json_wrote_is_read_back() {
+        // autorewritten
+        let p = not_blank();
+        assert_eq!(Problem::from_json(&p.to_json()), Some(p));
+
+        let back = |json: &str| Problem::from_json(&parse(json).unwrap());
+        assert_eq!(back(r#""plain""#), Some("plain".into()));
+        assert_eq!(back(r#""""#), Some("".into()));
+
+        // No code, or none that this bko-holt knows: `other`, and the rest
+        // is kept.
+        let other = Problem::from("t").with("disk", "vda");
+        for json in [
+            r#"{"code": "from_the_future", "text": "t", "disk": "vda"}"#,
+            r#"{"code": 7, "text": "t", "disk": "vda"}"#,
+            r#"{"disk": "vda", "text": "t"}"#,
+        ] {
+            assert_eq!(back(json), Some(other.clone()), "{json}");
+        }
+
+        // Without a text it is no problem at all.
+        for json in [
+            "{}",
+            "[]",
+            "null",
+            "5",
+            r#"["t"]"#,
+            r#"{"code": "not_root"}"#,
+            r#"{"code": "not_root", "text": 5}"#,
+        ] {
+            assert_eq!(back(json), None, "{json}");
+        }
+    }
+
+    /// Of a key that is there twice, the first `code` and `text` count, and
+    /// the last of any other, in the first one's place.
+    #[test]
+    fn a_key_there_twice_in_json() {
+        // autorewritten
+        let twice = |kv: &[(&str, &str)]| {
+            let kv = kv.iter().map(|(k, v)| ((*k).to_string(), Value::from(*v)));
+            Problem::from_json(&Value::Obj(kv.collect()))
+        };
+        assert_eq!(
+            twice(&[
+                ("a", "1"),
+                ("code", "not_root"),
+                ("text", "t"),
+                ("b", "2"),
+                ("a", "3"),
+                ("code", "held"),
+                ("text", "u"),
+            ]),
+            Some(
+                Problem::new(ProblemCode::NotRoot, "t")
+                    .with("a", "3")
+                    .with("b", "2")
+            )
+        );
     }
 
     #[test]
     fn lists_take_strings_and_coded_alike() {
+        // autorewritten
         let mut l = Problems::new();
+        assert_eq!(l, Problems::default());
         l.push("one".to_string());
         l.push(Problem::new(ProblemCode::NotRoot, "two"));
         l.extend(vec!["three".to_string()]);
         l.extend(Problems::from(vec!["four"]).iter().cloned());
+        l.extend(None::<Problem>);
         assert_eq!(l, vec!["one", "two", "three", "four"]);
         assert_eq!(l.len(), 4);
         assert_eq!(l.join("; "), "one; two; three; four");
-        assert!(l.has_text("two") && !l.has_text("tw"));
         assert_eq!(
             l.iter().map(|p| p.code.as_str()).collect::<Vec<_>>(),
             ["other", "not_root", "other", "other"]
         );
-        assert_eq!(format!("{l:?}"), r#"["one", "two", "three", "four"]"#);
         l.retain(|p| p.code == ProblemCode::Other);
         assert_eq!(l.texts(), vec!["one", "three", "four"]);
+
+        // One that is there twice stays twice.
+        let mut l: Problems = ["b", "a", "b"].into_iter().collect();
+        l.extend(["a"]);
+        l.push("a");
+        assert_eq!(l, ["b", "a", "b", "a", "a"]);
+        assert_eq!((&l).into_iter().count(), 5);
+        assert_eq!(l.into_iter().map(|p| p.text).collect::<String>(), "babaa");
+    }
+
+    #[test]
+    fn a_list_is_debugged_as_its_texts() {
+        let l = Problems::from(vec!["one", "t\"wo"]);
+        assert_eq!(format!("{l:?}"), r#"["one", "t\"wo"]"#);
+        assert_eq!(format!("{l:#?}"), "[\n    \"one\",\n    \"t\\\"wo\",\n]");
+    }
+
+    #[test]
+    fn a_list_has_whole_texts_only() {
+        let l = Problems::from(vec!["one", "two"]);
+        assert!(l.has_text("two") && l.contains(&"two") && l.contains(&"two".to_string()));
+        for part in ["tw", "wo", "", "two "] {
+            assert!(!l.has_text(part) && !l.contains(&part), "{part:?}");
+        }
+    }
+
+    /// The same texts in the same order, and as many of them.
+    #[test]
+    fn a_list_equals_its_texts() {
+        // autorewritten
+        let l = Problems::from(vec!["one", "two"]);
+        assert!(l == ["one", "two"] && l == vec!["one", "two"]);
+        assert!(l != ["one"] && l != vec!["one"]);
+        assert!(l != ["one", "two", "three"] && l != vec!["one", "two", "three"]);
+        assert!(l != ["two", "one"] && l != vec!["two", "one"]);
+        assert!(l != ["one", "tw"] && l != vec!["one", "tw"]);
+        // Two lists are compared with their codes too.
+        let coded = Problems::from(vec![
+            Problem::new(ProblemCode::NotRoot, "one"),
+            Problem::from("two"),
+        ]);
+        assert_ne!(l, coded);
     }
 }

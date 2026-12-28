@@ -324,6 +324,7 @@ fn choose(
     there: Option<(&[u8], u64)>,
     read: &mut dyn FnMut(&Snapshot) -> Result<Own, Stop>,
 ) -> Result<Option<Chosen>, Stop> {
+    // autoreviewed: original kept
     let mut checked: Vec<&Snapshot> = snaps
         .iter()
         .filter(|x| x.label.is_empty())
@@ -391,6 +392,7 @@ fn own_system(
     s: &Snapshot,
     say: &mut dyn FnMut(&str),
 ) -> Result<Own, Stop> {
+    // autoreviewed: original kept
     let why = match r.dump(
         &s.id,
         crate::run::SYSTEM_JSON_AT,
@@ -517,10 +519,10 @@ pub fn stick_this_machine(ask: &Ask, rep: &mut Report) -> Result<(), Stop> {
 ///
 /// As `repair`; off Linux, refused.
 pub fn repair_this_machine(want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     #[cfg(target_os = "linux")]
     {
-        let mut h = crate::run::live::System::default();
-        repair(&mut h, want, rep)
+        repair(&mut crate::run::live::System::default(), want, rep)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -541,35 +543,32 @@ pub fn repair_this_machine(want: Option<&str>, rep: &mut Report) -> Result<(), S
 pub fn repair(h: &mut dyn Host, want: Option<&str>, rep: &mut Report) -> Result<(), Stop> {
     h.start(Start::Check, &mut |l| rep.say(l))?;
     // This machine's folder, when it is set up: its copy's state said.
-    let id = state::load(&h.paths().state.clone())
-        .ok()
-        .map(|st| folder(&st));
+    let id = state::load(&h.paths().state).ok().map(|st| folder(&st));
     let stop = h.stop_flag();
     let m = h.stick_media().ok_or_else(no_media)?;
     repair_with(m, want, id.as_deref(), stop, rep)
 }
 
-/// What the partition of S, its FAT clean, holds of FOLDER's system.json:
-/// a usable copy, or what to run.
-fn copy_state(m: &dyn Media, s: &Stick, folder: &str) -> String {
-    let dev = &s.config_dev;
-    match super::copy_of(m.sys(), s, folder) {
-        Some(v)
-            if v.str_at(&["machine", "install_id"])
-                .is_some_and(|x| x.eq_ignore_ascii_case(folder)) =>
-        {
-            format!(
-                "{dev} holds this machine's system.json (sequence {}), its .sha256 matching",
-                v.get_u64("sequence")
-                    .map_or_else(|| "none".to_string(), |n| n.to_string())
-            )
-        }
-        _ if !super::has_folder(m.sys(), s, folder) => format!(
-            "{dev} holds no copy of this machine's system.json: the next backup, or `bko-backup stick`, writes one"
-        ),
-        _ => format!(
+/// What STICK's config partition, its FAT clean, holds of FOLDER's
+/// system.json: a usable copy, or what to run.
+fn copy_state(m: &dyn Media, stick: &Stick, folder: &str) -> String {
+    // autorewritten
+    let dev = &stick.config_dev;
+    if let Some(copy) = this_machines_copy(m, stick, folder) {
+        let sequence = copy
+            .get_u64("sequence")
+            .map_or_else(|| "none".to_string(), |n| n.to_string());
+        format!(
+            "{dev} holds this machine's system.json (sequence {sequence}), its .sha256 matching"
+        )
+    } else if super::has_folder(m.sys(), stick, folder) {
+        format!(
             "{dev}'s copy of this machine's system.json can't be used (missing, cut off, or failing its .sha256): `bko-backup stick` writes it again"
-        ),
+        )
+    } else {
+        format!(
+            "{dev} holds no copy of this machine's system.json: the next backup, or `bko-backup stick`, writes one"
+        )
     }
 }
 
@@ -585,96 +584,137 @@ pub fn repair_with(
     stop: Option<&AtomicBool>,
     rep: &mut Report,
 ) -> Result<(), Stop> {
+    // autorewritten
     let ask = Ask {
         stick: want.map(str::to_string),
         allow_fixed: None,
     };
-    let s = pick(m, &ask, Level::Repair, &mut |l| rep.say(l))?;
-    let dev = s.config_dev.clone();
+    let stick = pick(m, &ask, Level::Repair, &mut |l| rep.say(l))?;
+    match check_and_mend(m, &stick, stop, rep)? {
+        Checked::Good => {
+            if let Some(id) = machine {
+                rep.say(&copy_state(m, &stick, id));
+            }
+            Ok(())
+        }
+        Checked::Bad { tried } => make_again(m, &stick, tried.as_deref(), stop, rep),
+    }
+}
+
+/// What `check_and_mend` leaves of a config partition.
+enum Checked {
+    /// Clean, and the image's: as it was, or mended.
+    Good,
+    /// Only making it again is left.  TRIED: why the lighter repair,
+    /// `stick.json` alone, didn't do, when it was tried.
+    Bad { tried: Option<String> },
+}
+
+/// STICK's config partition checked, and what can be mended without losing
+/// a file on it mended: the FAT by fsck, `stick.json` by writing it again.
+///
+/// # Errors
+///
+/// STICK isn't there now, or in use (3); fsck couldn't run (1); as
+/// `rewrite_stick_json`.
+fn check_and_mend(
+    m: &mut dyn Media,
+    stick: &Stick,
+    stop: Option<&AtomicBool>,
+    rep: &mut Report,
+) -> Result<Checked, Stop> {
+    // autorewritten
+    let dev = &stick.config_dev;
     // Free in every namespace (a desktop's mount too) before fsck.
-    find::again(m, &s, Level::Repair)?;
-    rep.say(&format!("stick {}: checking {dev}", s.words()));
-    let fixed = m.fsck(&dev, true).map_err(|e| failed("fsck_failed", e))?;
-    let clean = m.fsck(&dev, false).map_err(|e| failed("fsck_failed", e))?;
-    let ours = find::read_config(m.sys(), &dev, &s.marker);
-    // Why the lighter repair, stick.json alone, didn't do.
-    let mut tried: Option<String> = None;
-    match (&ours, clean) {
-        (Ok(_), 0) => {
+    find::again(m, stick, Level::Repair)?;
+    rep.say(&format!("stick {}: checking {dev}", stick.words()));
+    let mut fsck = |fix| m.fsck(dev, fix).map_err(|e| failed("fsck_failed", e));
+    let fixed = fsck(true)?;
+    // -a's own status tells what it did; -n's, whether the FAT is clean.
+    let left = fsck(false)?;
+    match find::read_config(m.sys(), dev, &stick.marker) {
+        Ok(_) if left == 0 => {
             rep.say(&if fixed == 0 {
                 format!("{dev}: no errors found")
             } else {
                 format!("{dev}: repaired by fsck.vfat -a (it exited {fixed})")
             });
-            if let Some(id) = machine {
-                rep.say(&copy_state(m, &s, id));
-            }
-            return Ok(());
+            return Ok(Checked::Good);
         }
-        (Ok(_), n) => rep.say(&format!(
-            "{dev}: fsck.vfat -a didn't leave it clean (-n exits {n})"
+        Ok(_) => rep.say(&format!(
+            "{dev}: fsck.vfat -a didn't leave it clean (-n exits {left})"
         )),
-        (Err(bad), n) => {
+        Err(bad) => {
             rep.say(&format!("{dev} {}", bad.text));
-            if bad.stick_json_only && n == 0 {
-                match rewrite_stick_json(m, &s, stop, rep)? {
-                    Rewritten::Done => {
-                        if let Some(id) = machine {
-                            rep.say(&copy_state(m, &s, id));
-                        }
-                        return Ok(());
-                    }
+            if bad.stick_json_only && left == 0 {
+                return Ok(match rewrite_stick_json(m, stick, stop, rep)? {
+                    Rewritten::Done => Checked::Good,
                     Rewritten::Not(why) => {
                         rep.say(&format!("{dev}: {why}"));
-                        tried = Some(why);
+                        Checked::Bad { tried: Some(why) }
                     }
-                }
+                });
             }
         }
     }
-    let label = s.marker.label.clone();
-    let serial: String = s.marker.fat_serial.chars().filter(|c| *c != '-').collect();
+    Ok(Checked::Bad { tried: None })
+}
+
+/// STICK's config partition formatted and filled again, once `YES` is
+/// typed.  TRIED: `Checked::Bad`'s.
+///
+/// # Errors
+///
+/// Not confirmed, or STICK isn't there now, or in use (3); stopped, or
+/// mkfs, the mount or the writes failed (1).
+fn make_again(
+    m: &mut dyn Media,
+    stick: &Stick,
+    tried: Option<&str>,
+    stop: Option<&AtomicBool>,
+    rep: &mut Report,
+) -> Result<(), Stop> {
+    // autorewritten
+    let dev = &stick.config_dev;
+    let label = &stick.marker.label;
+    let serial = &stick.marker.fat_serial;
+    let id = stick.stick_id.as_deref();
     let prompt = format!(
-        "{dev} of {} is made again: every file on it goes (the machines' system.json copies, their restore logs, bko-rescue's reports, settings.json, bin/), and it gets label {label}, serial {}, the stick ID {}. The rest of the stick isn't touched. Type YES to go on: ",
-        s.disk.words(),
-        s.marker.fat_serial,
-        s.stick_id
-            .as_deref()
-            .unwrap_or("(a new one at the next write)")
+        "{dev} of {} is made again: every file on it goes (the machines' system.json copies, their restore logs, bko-rescue's reports, settings.json, bin/), and it gets label {label}, serial {serial}, the stick ID {}. The rest of the stick isn't touched. Type YES to go on: ",
+        stick.disk.words(),
+        id.unwrap_or("(a new one at the next write)")
     );
     if !m.confirm(&prompt) {
+        let tried = tried.map_or_else(String::new, |why| format!("{dev}: {why}; "));
         return Err(Stop::new(
             Exit::Refused,
             "not_confirmed",
-            format!(
-                "{}{dev} wasn't made again: YES wasn't typed (at a terminal)",
-                tried.map_or_else(String::new, |w| format!("{dev}: {w}; "))
-            ),
+            format!("{tried}{dev} wasn't made again: YES wasn't typed (at a terminal)"),
         ));
     }
     if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
-        return Err(Stop::new(
-            Exit::Failed,
+        return Err(failed(
             "interrupted",
             format!("{dev} wasn't made again: stopped"),
         ));
     }
     // The person may have taken minutes: the stick looked for again, the
     // partition still its and free, right before it is formatted.
-    find::again(m, &s, Level::Repair)?;
-    m.mkfs(&dev, &label, &serial)
+    find::again(m, stick, Level::Repair)?;
+    m.mkfs(dev, label, &serial.replace('-', ""))
         .map_err(|e| failed("mkfs_failed", e))?;
-    let at = m.mount(&dev, true).map_err(|e| failed("mount_failed", e))?;
-    let wrote = fill(&at, &s);
+    let at = m.mount(dev, true).map_err(|e| failed("mount_failed", e))?;
+    // Unmounted whether it was filled or not.
+    let filled = fill(&at, stick).map_err(|e| e.to_string());
     let off = m.unmount();
-    wrote.map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
-    off.map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
-    find::read_config(m.sys(), &dev, &s.marker)
+    filled
+        .and(off)
+        .map_err(|e| failed("repair_failed", format!("{dev}: {e}")))?;
+    find::read_config(m.sys(), dev, &stick.marker)
         .map_err(|e| failed("repair_failed", format!("{dev}, made again, {}", e.text)))?;
     rep.say(&format!(
-        "{dev} made again: {} with stick_id {}; the next backup writes this machine's system.json to it (other machines' and the stick backup's bin/ are gone)",
-        STICK_JSON,
-        s.stick_id.as_deref().unwrap_or("null")
+        "{dev} made again: {STICK_JSON} with stick_id {}; the next backup writes this machine's system.json to it (other machines' and the stick backup's bin/ are gone)",
+        id.unwrap_or("null")
     ));
     Ok(())
 }

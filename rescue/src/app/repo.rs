@@ -29,7 +29,7 @@ pub const CONFIG_MAX: usize = 64 * 1024;
 /// How long one repository run may take: an sftp server far away.
 pub const RUN_MS: u64 = 300_000;
 /// The fewest hex digits of the stick's repository ID compared: a
-/// shorter one says nothing, and is skipped.
+/// shorter one can't be checked, and fails closed (`id_check`).
 pub const ID_MIN: usize = 8;
 /// rustic-bko's repository for an sftp address: opendal's sftp service,
 /// its options in the environment (`sftp_env`).

@@ -11,36 +11,46 @@ use crate::sys::Sys;
 use crate::zfs_be::{self, BootEnv};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// A disk as a tool lists it: its name, size in bytes and model.
+type Listed = (String, u64, String);
+
+/// A row of mnttab: what is mounted, where, its file system's type, and the
+/// mount's options.
+type Mount = (String, String, String, String);
+
 /// `diskinfo -Hp`: "TYPE DISK VID PID SIZE RMV SSD", tab-separated.
-pub fn parse_diskinfo(text: &str) -> Vec<(String, u64, String)> {
+pub fn parse_diskinfo(text: &str) -> Vec<Listed> {
+    // autorewritten
     text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            if f.len() < 5 {
+        .filter_map(|line| {
+            let [_, disk, vendor, product, size, ..] = line.split('\t').collect::<Vec<_>>()[..]
+            else {
                 return None;
-            }
+            };
             Some((
-                f[1].to_string(),
-                f[4].trim().parse().ok()?,
-                format!("{} {}", f[2].trim(), f[3].trim()),
+                disk.to_string(),
+                size.trim().parse().ok()?,
+                format!("{} {}", vendor.trim(), product.trim()),
             ))
         })
         .collect()
 }
 
 /// /etc/mnttab: special, mount point, type, options, time.
-pub fn parse_mnttab(text: &str) -> Vec<(String, String, String, String)> {
+pub fn parse_mnttab(text: &str) -> Vec<Mount> {
+    // autorewritten
     text.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').collect();
-            (f.len() >= 4).then(|| {
-                (
-                    f[0].to_string(),
-                    f[1].to_string(),
-                    f[2].to_string(),
-                    f[3].to_string(),
-                )
-            })
+        .filter_map(|line| {
+            let [special, at, fstype, options, ..] = line.split('\t').collect::<Vec<_>>()[..]
+            else {
+                return None;
+            };
+            Some((
+                special.to_string(),
+                at.to_string(),
+                fstype.to_string(),
+                options.to_string(),
+            ))
         })
         .collect()
 }
@@ -49,41 +59,42 @@ pub fn parse_mnttab(text: &str) -> Vec<(String, String, String, String)> {
 /// "Vendor: V Product: P Revision: ..." (or "Model: M Revision: ...") and
 /// "Size: 17.18GB <17179869184 bytes>".  Devices without media (a CD
 /// drive's 0 bytes) are left out.
-pub fn parse_iostat_en(text: &str) -> Vec<(String, u64, String)> {
-    let mut out: Vec<(String, u64, String)> = Vec::new();
-    let mut cur: Option<(String, u64, String)> = None;
-    let between = |l: &str, from: &str, to: &[&str]| -> Option<String> {
-        let rest = &l[l.find(from)? + from.len()..];
-        let end = to
-            .iter()
-            .filter_map(|t| rest.find(t))
-            .min()
-            .unwrap_or(rest.len());
-        Some(rest[..end].trim().to_string())
-    };
-    for l in text.lines() {
-        if !l.starts_with(char::is_whitespace) && l.contains("Soft Errors:") {
-            out.extend(cur.take().filter(|d| d.1 > 0));
-            cur = l
-                .split_whitespace()
-                .next()
-                .map(|n| (n.to_string(), 0, String::new()));
-        } else if let Some(d) = cur.as_mut() {
-            if let Some(v) = between(l, "Vendor:", &["Product:"]) {
-                let p = between(l, "Product:", &["Revision:", "Serial No:"]).unwrap_or_default();
-                d.2 = format!("{v} {p}").trim().to_string();
-            } else if let Some(m) = between(l, "Model:", &["Revision:", "Serial No:"]) {
-                d.2 = m;
+pub fn parse_iostat_en(text: &str) -> Vec<Listed> {
+    // autorewritten
+    const AFTER_MODEL: &[&str] = &["Revision:", "Serial No:"];
+    let mut found: Vec<Listed> = Vec::new();
+    for line in text.lines() {
+        if line.contains("Soft Errors:") && !line.starts_with(char::is_whitespace) {
+            let name = line.split_whitespace().next().unwrap_or_default();
+            found.push((name.to_string(), 0, String::new()));
+        } else if let Some((_, size, model)) = found.last_mut() {
+            if let Some(vendor) = between(line, "Vendor:", &["Product:"]) {
+                let product = between(line, "Product:", AFTER_MODEL).unwrap_or_default();
+                *model = format!("{vendor} {product}").trim().to_string();
+            } else if let Some(name) = between(line, "Model:", AFTER_MODEL) {
+                *model = name.to_string();
             }
-            if let Some(n) = between(l, "Size:", &[])
-                .and_then(|s| s.split_once('<')?.1.split_whitespace().next()?.parse().ok())
-            {
-                d.1 = n;
+            if let Some(bytes) = bytes_of_size(line) {
+                *size = bytes;
             }
         }
     }
-    out.extend(cur.filter(|d| d.1 > 0));
-    out
+    found.retain(|(_, size, _)| *size > 0);
+    found
+}
+
+/// What LINE has after LABEL, up to the first of ENDS or its own end.
+fn between<'a>(line: &'a str, label: &str, ends: &[&str]) -> Option<&'a str> {
+    let (_, rest) = line.split_once(label)?;
+    let end = ends.iter().filter_map(|end| rest.find(end)).min();
+    Some(rest[..end.unwrap_or(rest.len())].trim())
+}
+
+/// The exact number in "Size: 17.18GB <17179869184 bytes>".
+fn bytes_of_size(line: &str) -> Option<u64> {
+    let (_, size) = line.split_once("Size:")?;
+    let (_, exact) = size.split_once('<')?;
+    exact.split_whitespace().next()?.parse().ok()
 }
 
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
@@ -108,7 +119,8 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
             sys.no_disks(why);
             format!("no disk listing: {why}")
         } else {
-            "`diskinfo -Hp` failed or ran out of time twice: the disks are `iostat -En`'s".to_string()
+            "`diskinfo -Hp` failed or ran out of time twice: the disks are `iostat -En`'s"
+                .to_string()
         });
         return raw_disks(sys, found);
     };
@@ -368,7 +380,10 @@ pub fn report(
         // vfstab names no filesystem of these disks (ZFS mounts the root
         // pool's datasets): load mounts the pool's.
         .set("fstab", Vec::<Value>::new())
-        .set("vfstab", sys.read_or_warn("/etc/vfstab", crate::mounts::FSTAB_SAYS))
+        .set(
+            "vfstab",
+            sys.read_or_warn("/etc/vfstab", crate::mounts::FSTAB_SAYS),
+        )
         .set("zfs", zfs)
         .set_some("backup_sources", sources);
     let boot = Obj::new()

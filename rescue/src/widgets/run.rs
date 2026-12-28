@@ -16,7 +16,7 @@
 
 use std::io;
 
-use crate::screen::Screen;
+use crate::screen::{self, Screen};
 use crate::secret::Secret;
 use crate::term::event::{Event, Term};
 use crate::term::keys::Key;
@@ -145,34 +145,9 @@ impl<I: Io> FullScreen<I> {
         self.io
     }
 
-    fn small(&self) -> bool {
-        !self.screen.fits(crate::screen::ROWS, crate::screen::COLS)
-    }
-
-    fn draw(&mut self, d: &mut Dialog) -> io::Result<()> {
-        let canvas = if self.small() {
-            too_small(self.screen.size())
-        } else {
-            d.canvas()
-        };
-        let bytes = self.screen.frame(&canvas);
-        self.io.write(&bytes)
-    }
-
-    fn change_profile(&mut self, lines: bool) {
-        if lines {
-            // Only the styles this console draws (profile.rs's table).
-            self.profile.lines = self.profile.lines.next_in(self.profile.draws);
-        } else {
-            self.profile.colour = !self.profile.colour;
-        }
-        self.screen
-            .set_profile(self.profile.lines, self.profile.colour, self.profile.caps);
-        self.io.set_profile(&self.profile);
-    }
-
     /// The loop of one dialog, until a button is pressed (`Ran::Act`),
-    /// the ticker says Done, or it has to end.
+    /// the ticker says Done, or it has to end.  A `fresh` dialog starts
+    /// with a full redraw.
     fn run(
         &mut self,
         d: &mut Dialog,
@@ -187,37 +162,37 @@ impl<I: Io> FullScreen<I> {
     fn run_watched(
         &mut self,
         d: &mut Dialog,
-        mut ticker: Option<&mut dyn FnMut() -> Tick>,
+        ticker: Option<&mut dyn FnMut() -> Tick>,
         fresh: bool,
-        mut watch: Option<&mut dyn FnMut(&Dialog)>,
+        watch: Option<&mut dyn FnMut(&Dialog)>,
     ) -> Ran {
-        match self.run_inner(d, &mut ticker, fresh, &mut watch) {
-            Ok(r) => r,
-            Err(e) => {
-                self.error = Some(e);
-                Ran::Quit
-            }
-        }
+        // autorewritten
+        self.run_inner(d, ticker, fresh, watch).unwrap_or_else(|e| {
+            self.error = Some(e);
+            Ran::Quit
+        })
     }
 
     fn run_inner(
         &mut self,
         d: &mut Dialog,
-        ticker: &mut Option<&mut dyn FnMut() -> Tick>,
+        mut ticker: Option<&mut dyn FnMut() -> Tick>,
         fresh: bool,
-        watch: &mut Option<&mut dyn FnMut(&Dialog)>,
+        mut watch: Option<&mut dyn FnMut(&Dialog)>,
     ) -> io::Result<Ran> {
+        // autorewritten
         let refresh_ms = self.profile.refresh_s.saturating_mul(1000).max(1000);
         let start = self.io.now_ms();
         if fresh {
             self.screen.invalidate();
         }
-        let mut next_tick = ticker.is_some().then_some(start);
+        let mut tick_at = start;
         loop {
             let now = self.io.now_ms();
-            if let (Some(t), Some(f)) = (next_tick, ticker.as_mut()) {
-                if now >= t {
-                    match f() {
+            let elapsed_s = now.saturating_sub(start) / 1000;
+            if let Some(tick) = &mut ticker {
+                if now >= tick_at {
+                    match tick() {
                         Tick::Done => return Ok(Ran::Done),
                         Tick::At {
                             text,
@@ -226,77 +201,123 @@ impl<I: Io> FullScreen<I> {
                             next_ms,
                         } => {
                             d.set_progress(text, pct, line);
-                            next_tick = Some(now.saturating_add(next_ms.max(10)));
+                            tick_at = now.saturating_add(next_ms.max(10));
                         }
                     }
                 }
-            }
-            if ticker.is_some() {
-                d.set_elapsed(now.saturating_sub(start) / 1000);
+                d.set_elapsed(elapsed_s);
             }
             if now >= self.full_at.saturating_add(refresh_ms) {
                 self.screen.invalidate();
             }
+            // Keys that came together are all handled before it draws.
             if !self.io.queued() {
-                if self.screen_is_full() {
-                    self.full_at = now;
-                }
-                self.draw(d)?;
+                self.draw(d, now)?;
             }
+
             // Wake for the ticker, the timer's next second and the redraw.
             let mut until = self.full_at.saturating_add(refresh_ms);
-            if let Some(t) = next_tick {
-                until = until.min(t);
-                let next_s = start + (now.saturating_sub(start) / 1000 + 1) * 1000;
-                until = until.min(next_s);
+            if ticker.is_some() {
+                let next_second = start + (elapsed_s + 1) * 1000;
+                until = until.min(tick_at).min(next_second);
             }
-            match self.io.next(Some(until))? {
-                Event::Key(k, _) if self.small() => match k {
-                    Key::Char('p' | 'P') => return Ok(Ran::Plain),
-                    Key::Char('s' | 'S') => return Ok(Ran::Act(Act::Shell)),
-                    Key::Enter => {
-                        let s = self.io.measure();
-                        self.screen.resize(s);
-                    }
-                    _ => {}
-                },
-                Event::Key(k, _) => match d.key(k) {
-                    Did::Press(i) => return Ok(Ran::Act(d.buttons[i].act)),
-                    Did::Pick => return Ok(Ran::Act(Act::Ok)),
-                    Did::Back => return Ok(Ran::Act(Act::Back)),
-                    Did::Letter(c) if d.hidden.iter().any(|b| b.key == Some(c)) => {
-                        if let Some(b) = d.hidden.iter().find(|b| b.key == Some(c)) {
-                            return Ok(Ran::Act(b.act));
-                        }
-                    }
-                    Did::Letter(c) if d.chrome.first => match c {
-                        'l' => self.change_profile(true),
-                        'c' => self.change_profile(false),
-                        'p' => return Ok(Ran::Plain),
-                        _ => {}
-                    },
-                    Did::Changed => {
-                        if let Some(w) = watch.as_mut() {
-                            w(d);
-                        }
-                    }
-                    _ => {}
-                },
-                Event::Resize(s) => self.screen.resize(s),
-                Event::Tick => {}
+            let ended = match self.io.next(Some(until))? {
+                Event::Key(k, _) if self.small() => self.key_when_small(k),
+                Event::Key(k, _) => self.key(d, k, &mut watch),
+                Event::Resize(size) => {
+                    self.screen.resize(size);
+                    None
+                }
+                Event::Tick => None,
                 Event::Signal(sig) => {
                     self.signal = Some(sig);
-                    return Ok(Ran::Quit);
+                    Some(Ran::Quit)
                 }
-                Event::Hangup => return Ok(Ran::Quit),
+                Event::Hangup => Some(Ran::Quit),
+            };
+            if let Some(ran) = ended {
+                return Ok(ran);
             }
         }
     }
 
-    /// Whether the next frame is a full one (a probe on a copy would cost
-    /// a canvas; the screen says it by its size and state instead).
-    fn screen_is_full(&self) -> bool {
-        self.screen.pending_full()
+    fn small(&self) -> bool {
+        !self.screen.fits(screen::ROWS, screen::COLS)
+    }
+
+    fn draw(&mut self, d: &mut Dialog, now: u64) -> io::Result<()> {
+        // autorewritten
+        // Any full frame, whatever asked for it, puts off the next redraw.
+        if self.screen.pending_full() {
+            self.full_at = now;
+        }
+        let canvas = if self.small() {
+            too_small(self.screen.size())
+        } else {
+            d.canvas()
+        };
+        let bytes = self.screen.frame(&canvas);
+        self.io.write(&bytes)
+    }
+
+    /// A key on the too-small notice; the dialog never sees it.
+    fn key_when_small(&mut self, k: Key) -> Option<Ran> {
+        // autorewritten
+        match k {
+            Key::Char('p' | 'P') => Some(Ran::Plain),
+            Key::Char('s' | 'S') => Some(Ran::Act(Act::Shell)),
+            Key::Enter => {
+                let size = self.io.measure();
+                self.screen.resize(size);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn key(
+        &mut self,
+        d: &mut Dialog,
+        k: Key,
+        watch: &mut Option<&mut dyn FnMut(&Dialog)>,
+    ) -> Option<Ran> {
+        // autorewritten
+        match d.key(k) {
+            Did::Press(i) => Some(Ran::Act(d.buttons[i].act)),
+            Did::Pick => Some(Ran::Act(Act::Ok)),
+            Did::Back => Some(Ran::Act(Act::Back)),
+            Did::Letter(c) => self.letter(d, c),
+            Did::Changed => {
+                if let Some(watch) = watch {
+                    watch(d);
+                }
+                None
+            }
+            Did::Nothing => None,
+        }
+    }
+
+    /// A letter none of the dialog's buttons has: one of its hidden ones,
+    /// else the first screen's `L`, `C` and `P`.
+    fn letter(&mut self, d: &Dialog, c: char) -> Option<Ran> {
+        // autorewritten
+        if let Some(b) = d.hidden.iter().find(|b| b.key == Some(c)) {
+            return Some(Ran::Act(b.act));
+        }
+        if !d.chrome.first {
+            return None;
+        }
+        let p = &mut self.profile;
+        match c {
+            // Only the styles this console draws (profile.rs's table).
+            'l' => p.lines = p.lines.next_in(p.draws),
+            'c' => p.colour = !p.colour,
+            'p' => return Some(Ran::Plain),
+            _ => return None,
+        }
+        self.screen.set_profile(p.lines, p.colour, p.caps);
+        self.io.set_profile(p);
+        None
     }
 }
 

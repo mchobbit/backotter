@@ -11,6 +11,7 @@ the verdict its Test2 cell gets.
 
 GentooCompression: gentoo-btrfs's LIMIT for how one file's data is stored, which hides nothing else.
 JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
+CrashedJudge: kinoite44 and kinoite45, whose judge.py may crash or say nothing: a FAIL, not fewer needs.
 OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own.
 FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
 one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
@@ -272,6 +273,24 @@ class JudgePy(unittest.TestCase):
                 with self.subTest(g, body=body):
                     self.assertEqual(self.judge(g, {"src-after.cmp.json": body} if body else {})[self.ATIMES], want)
 
+    def test_kinoites_judge_without_load_module(self):
+        """Python 3.15 (Kinoite 45's) has no loader.load_module(): kinoite44's judge.py, which kinoite45 runs too,
+        loads fsmeta.py without it."""
+        with tempfile.TemporaryDirectory() as d:
+            for p in (ST1 / "kinoite44/judge.py", TESTVM / "compare/fsmeta.py"):
+                shutil.copy(p, d)
+            (Path(d) / "logs/btrfs").mkdir(parents=True)
+            gone = ("import importlib.machinery, runpy, sys\n"
+                    "for c in importlib.machinery.SourceFileLoader.__mro__:\n"
+                    "    if 'load_module' in vars(c): del c.load_module\n"
+                    "assert not hasattr(importlib.machinery.SourceFileLoader, 'load_module')\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+            r = subprocess.run([sys.executable, "-B", "-c", gone, os.path.join(d, "judge.py"), os.path.join(d, "logs"), "btrfs"],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn(f"FAIL [btrfs] {self.ATIMES}: ", r.stdout)     # (an empty log dir: it ran to its end)
+
     def test_btrfs_options_need_every_direction_s_listing(self):
         full = "nocow ---C--- -\ncompress-zstd -------- zstd\n"
         good = {f"{d}.btrfs": full for d in ("src", "rr", "uu", "ru", "ur")}
@@ -282,6 +301,111 @@ class JudgePy(unittest.TestCase):
                     self.assertEqual(st, want, detail)
                     if want == "FAIL":
                         self.assertTrue(detail.endswith(": rustic->rustic: no full listing; restic->rustic: no full listing"), detail)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class CrashedJudge(unittest.TestCase):
+    """kinoite44's and kinoite45's check.sh, and the end of the inner.sh they share, where a judge crashed or
+    said nothing (p4t1 on kinoite45, 2026-12-28: three crashed judges, and a PASS).  The guest is a stand-in:
+    its programs run here, on a made-up judge.py that does what the test says for each file system."""
+    JUDGE = """import json, os, sys
+fs, here = sys.argv[2], os.path.dirname(os.path.abspath(__file__))
+does = json.load(open(os.path.join(here, "does.json"))).get(fs, "ok")
+if does == "raise": raise AttributeError("no load_module")
+if does != "silent":
+    print(f"PASS [{fs}] hard links: same")
+    print(f"{'FAIL' if does == 'fails' else 'LIMIT'} [{fs}] birth times: gone")
+sys.exit(3 if does == "stops" else 0)
+"""
+    LIB = """vm_boot() { :; }
+vm_halt() { :; }
+vm_put() { :; }
+vm_ssh() {
+    case $1 in
+    "mkdir -p "*) ;;
+    *inner.sh) [[ -z ${INNER_RC:-} ]] || return "$INNER_RC"; bash "$GUEST/end.sh" ;;
+    *) bash -c "$1" ;;
+    esac
+}
+"""
+    NONROOT = ("PASS", "[btrfs] non-root backup and restore (uid 4321)")
+    GUESTS = ("kinoite44", "kinoite45")
+
+    def check(self, guest, does, need_filter="", inner_rc="", done=()):
+        """([(status, need, detail)], exit status, rows_stic's verdict) of GUEST's check.sh."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            here, bk, tools = root / "testvm/stictest1" / guest, root / "guest", root / "tools"
+            for p in (here, root / "testvm/stictest1/kinoite44", root / "testvm/compare", bk / "logs", tools, root / "bin"):
+                p.mkdir(parents=True, exist_ok=True)
+            for fs in ("btrfs", "ext4", "vfat"):
+                (bk / "logs" / fs).mkdir()
+                (bk / "logs" / fs / "status").write_text("done 0\n" if fs in done else "")
+            (bk / "judge.py").write_text(self.JUDGE)
+            (bk / "does.json").write_text(json.dumps(does))
+            (root / "testvm/vm-lib.sh").write_text(self.LIB)
+            (root / "testvm/compare/verdict.py").write_text("import json\nprint(json.dumps({'verdict': 'PASS'}))\n")
+            for n, body in (("qemu-img", ":"), ("timeout", 'shift; exec "$@"'), ("sleep", ":")):
+                (tools / n).write_text(f"#!/bin/sh\n{body}\n")
+                (tools / n).chmod(0o755)
+
+            def moved(t):      # (and nothing here may signal this machine's own programs)
+                return t.replace("/root/bk", str(bk)).replace("/mnt/bkw/logs", str(bk / "logs")).replace("/mnt/bko-ram", str(root / "ram")).replace("pkill", "true")
+            end = text("kinoite44", "inner.sh").split('echo "nonroot $?" >>$L0/status\n')
+            self.assertEqual(len(end), 2)
+            (bk / "end.sh").write_text(f"set -u\nB={bk} L0={bk}/logs\n" + moved(end[1]))
+            (here / "check.sh").write_text(moved(text(guest, "check.sh")))
+            env = dict(os.environ, HOME=d, BKO_TESTVM=str(root / "testvm"), BKST_INNER="1", GUEST=str(bk), INNER_RC=inner_rc,
+                       PATH=f"{tools}:{os.path.dirname(BASH)}:{os.environ['PATH']}")
+            env.pop("STC_LOGS", None)
+            r = subprocess.run([BASH, str(here / "check.sh"), str(root / "bin"), "1", "t", need_filter], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=120)
+        lines = RS.parse_lines(r.stdout)
+        return lines, r.returncode, RS.judge(lines, r.returncode)[0]
+
+    def harness(self, lines):
+        """The file systems that a "FAIL harness: [FS] " line names, in order."""
+        return [m[1] for st, need, detail in lines if (st, need) == ("FAIL", "harness") for m in [re.match(r"\[(\w+)\] ", detail)] if m]
+
+    def test_judges_that_ran_keep_their_meaning(self):
+        for g in self.GUESTS:
+            for does, last, rc, verdict in (({}, "LIMIT", 0, "PASS"), ({"ext4": "fails"}, "FAIL", 1, "FAIL")):
+                with self.subTest(g, does=does):
+                    lines, code, said = self.check(g, does)
+                    self.assertEqual([x[:2] for x in lines],
+                                     [x for fs in ("btrfs", "ext4", "vfat")
+                                      for x in (("PASS", f"[{fs}] hard links"), (last if fs == "ext4" else "LIMIT", f"[{fs}] birth times"))] + [self.NONROOT])
+                    self.assertEqual((code, said), (rc, verdict))
+
+    def test_a_crashed_or_silent_judge_fails(self):
+        for g in self.GUESTS:
+            for does in (dict.fromkeys(("btrfs", "ext4", "vfat"), "raise"), {"ext4": "raise"}, {"vfat": "silent"}, {"btrfs": "silent"},
+                         {"btrfs": "stops"}):
+                with self.subTest(g, does=does):
+                    lines, code, said = self.check(g, does)
+                    self.assertEqual((self.harness(lines), code, said), (list(does), 1, "HARNESS"), lines)
+
+    def test_a_need_filter(self):
+        for g in self.GUESTS:
+            for does, words, want, rc in (({}, "ext4. hard", [("PASS", "[ext4] hard links")], 0),
+                                          ({}, "uid 4321", [self.NONROOT], 0),
+                                          ({}, "no such need", [], 1),
+                                          ({"ext4": "raise"}, "hard links", [("PASS", "[btrfs] hard links"), ("FAIL", "harness"), ("PASS", "[vfat] hard links")], 1)):
+                with self.subTest(g, does=does, words=words):
+                    lines, code, _ = self.check(g, does, words)
+                    self.assertEqual(([x[:2] for x in lines], code), (want or [("FAIL", "harness")], rc))     # (none: "no results")
+
+    def test_an_inner_sh_that_never_reached_its_judges(self):
+        """Gone with the connection (255), or out of time (124) after btrfs's pass."""
+        for g in self.GUESTS:
+            with self.subTest(g, rc=255):
+                lines, code, said = self.check(g, {}, inner_rc="255")
+                self.assertEqual((self.harness(lines), code, said), (["btrfs", "ext4", "vfat"], 1, "HARNESS"), lines)
+            for does, want in (({}, ["ext4", "vfat"]), ({"btrfs": "raise"}, ["btrfs", "ext4", "vfat"])):
+                with self.subTest(g, rc=124, does=does):
+                    lines, code, said = self.check(g, does, inner_rc="124", done=("btrfs",))
+                    self.assertEqual((self.harness(lines), code, said), (want, 1, "HARNESS"), lines)
+                    self.assertEqual(("PASS", "[btrfs] hard links", "same") in lines, not does)
 
 
 @unittest.skipUnless(BASH, "no bash 4.4 here")

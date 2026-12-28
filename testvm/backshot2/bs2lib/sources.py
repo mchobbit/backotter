@@ -78,6 +78,10 @@ EXCLUDE = {
     "mageia10": ("later", "nothing of BackShot2 is written for or run on Mageia yet (docs/design/mageia.md, "
                           "Out of scope): a later lane"),
     "mageia10-luks": ("later", "as mageia10"),
+    "kinoite45": ("later", "nothing of BackShot2 is run on Kinoite 45 yet: its boot entries start with /boot and fstab "
+                           "mounts /boot ro, both new since kinoite44, and its size would need a slim image or the "
+                           "user's word to keep it whole, as kinoite44 (docs/design/bazzite45-aurora.md, What P4 did): "
+                           "a later lane"),
     "tinyhat64": ("later", "nothing of BackShot2 is written for or run on Tiny Hat yet (docs/design/tinyhat.md): "
                           "its XFS TINYHAT holds 25 MiB free and its root is an overlay, which BackShot2's layout "
                           "drift (bytes used x1.1) doesn't fit; a later lane"),

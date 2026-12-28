@@ -994,7 +994,7 @@ mod tests {
                 h[8192..8200].copy_from_slice(b"LUKSMETA");
             }
             for i in clevis {
-                let at = 8192 + 16 + 28 * i;
+                let at = 8192 + 16 + 32 * i;
                 h[at..at + 16].copy_from_slice(&crate::source::parse::CLEVIS_UUID);
             }
             t.file("/dev/vda2", h);

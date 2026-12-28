@@ -471,36 +471,41 @@ impl Snap {
 
     /// What it lacks, in its tags' order, its names cleaned for a screen.
     pub fn gaps(&self) -> Vec<Gap> {
-        let name = |x: &str| Clean::line(x, 40).as_str().to_string();
-        self.tags
-            .iter()
-            .filter_map(|t| match t.split_once(':') {
-                Some(("partial", n)) => Some(Gap::Partial(n.parse().ok())),
-                Some(("excluded", x)) => Some(Gap::LeftOut(name(x))),
-                Some(("degraded", x)) => Some(Gap::Degraded(name(x))),
-                None if t == "restore-refused" => Some(Gap::Refused),
-                None if t == "restore-asks" => Some(Gap::Asks),
-                _ => None,
-            })
-            .collect()
+        self.tags.iter().filter_map(|t| gap(t)).collect()
     }
 
     /// The one word for what it lacks, on the list and in Review:
     /// "degraded" when that is all, else "incomplete"; None, nothing.
     pub fn mark(&self) -> Option<&'static str> {
-        let g = self.gaps();
-        if g.is_empty() {
-            return None;
-        }
-        Some(if g.iter().all(|x| matches!(x, Gap::Degraded(_))) {
-            super::strings::DEGRADED
+        let gaps = self.gaps();
+        if gaps.is_empty() {
+            None
+        } else if gaps.iter().all(|g| matches!(g, Gap::Degraded(_))) {
+            Some(super::strings::DEGRADED)
         } else {
-            super::strings::INCOMPLETE
-        })
+            Some(super::strings::INCOMPLETE)
+        }
     }
 
+    /// Its first 8 characters, taken before the cleaning: `Clean::line`
+    /// would end a longer ID in its cut mark.
     pub fn short_id(&self) -> Clean {
-        Clean::line(&self.id.chars().take(8).collect::<String>(), 8)
+        let first: String = self.id.chars().take(8).collect();
+        Clean::line(&first, 8)
+    }
+}
+
+/// What TAG says a backup lacks; None for any other tag.
+fn gap(tag: &str) -> Option<Gap> {
+    // autorewritten
+    let clean = |name: &str| Clean::line(name, 40).as_str().to_string();
+    match tag.split_once(':') {
+        Some(("partial", count)) => Some(Gap::Partial(count.parse().ok())),
+        Some(("excluded", what)) => Some(Gap::LeftOut(clean(what))),
+        Some(("degraded", name)) => Some(Gap::Degraded(clean(name))),
+        None if tag == "restore-refused" => Some(Gap::Refused),
+        None if tag == "restore-asks" => Some(Gap::Asks),
+        _ => None,
     }
 }
 

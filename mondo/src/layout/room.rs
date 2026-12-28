@@ -144,6 +144,7 @@ impl Place {
     /// What helps where the files don't fit; GAIN is how much larger the disk has to
     /// be, where that is known.
     pub fn remedy(&self, gain: Option<u64>) -> String {
+        // autorewritten
         let at = self.mounted();
         let Some(fit) = &self.fit else {
             return format!(
@@ -153,15 +154,10 @@ impl Place {
                  --layout"
             );
         };
-        let disk = gain.map_or_else(
-            || "a larger disk".into(),
-            |g| {
-                format!(
-                    "a disk that is at least {} larger than the old one",
-                    size(g)
-                )
-            },
-        );
+        let disk = match gain.map(size) {
+            Some(gain) => format!("a disk that is at least {gain} larger than the old one"),
+            None => "a larger disk".into(),
+        };
         format!(
             "restore onto {disk}, with `--fit {}` in each `bko-holt load` command: {at} gets the \
              new room",
@@ -190,8 +186,8 @@ pub fn gain(need: Need, holds: u64, v: &Volume) -> u64 {
     let lacks = need.saturating_sub(holds);
     // The new room is a file system's too, and it isn't to be full at once.
     let share = if v.is_btrfs() { 7 } else { 20 };
-    let more = lacks / share + need / 100 * 4;
-    lacks.saturating_add(more).div_ceil(GIB).max(1) * GIB
+    let spare = lacks / share + need / 100 * 4;
+    lacks.saturating_add(spare).div_ceil(GIB).max(1) * GIB
 }
 
 /// The file systems of LAYOUT that fstab mounts, or that were mounted by hand, the root

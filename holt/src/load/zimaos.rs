@@ -167,58 +167,56 @@ fn raw_wants(layout: &Value) -> Vec<(usize, Option<u64>, Option<String>)> {
 /// every start the dump's, p1-p7 its size, p8 too unless FITTED.  Each
 /// fault, in words.
 pub fn table_faults(z: &Value, d: &super::layout::Disk, fitted: bool) -> Vec<String> {
-    use super::layout::TableKind;
-    let mut out = Vec::new();
-    if d.table.as_ref().map(|t| t.kind) != Some(TableKind::Gpt) {
-        out.push(format!("{}'s partition table isn't GPT", d.name));
+    // autorewritten
+    let mut faults = Vec::new();
+    if d.table.as_ref().map(|t| t.kind) != Some(super::layout::TableKind::Gpt) {
+        faults.push(format!("{}'s partition table isn't GPT", d.name));
     }
-    let ss = d.sector_size;
-    for i in 0..8 {
-        let n = i as u32 + 1;
-        let Some(p) = d.parts.iter().find(|p| p.number == n) else {
-            out.push(format!("{} has no partition {n} ({})", d.name, NAMES[i]));
+    for (i, name) in NAMES.into_iter().enumerate() {
+        let n = i + 1;
+        let Some(p) = d.parts.iter().find(|p| p.number as usize == n) else {
+            faults.push(format!("{} has no partition {n} ({name})", d.name));
             continue;
         };
-        let lc = |x: &Option<String>| x.as_deref().unwrap_or("").to_ascii_lowercase();
-        if p.label.as_deref() != Some(NAMES[i])
-            || lc(&p.uuid) != GUIDS[i]
-            || p.ptype.to_ascii_lowercase() != TYPES[i]
-        {
-            out.push(format!(
-                "partition {n} ({}) is named {:?}, of type {}, PARTUUID {}: the installer's is {}, {}, {}",
-                p.name,
-                p.label.as_deref().unwrap_or(""),
-                p.ptype.to_ascii_lowercase(),
-                lc(&p.uuid),
-                NAMES[i],
-                TYPES[i],
-                GUIDS[i]
+
+        let label = p.label.as_deref().unwrap_or("");
+        let ptype = p.ptype.to_ascii_lowercase();
+        let uuid = p.uuid.as_deref().unwrap_or("").to_ascii_lowercase();
+        if label != name || ptype != TYPES[i] || uuid != GUIDS[i] {
+            faults.push(format!(
+                "partition {n} ({}) is named {label:?}, of type {ptype}, PARTUUID {uuid}: the installer's is {name}, {}, {}",
+                p.name, TYPES[i], GUIDS[i]
             ));
         }
-        let Some(dp) = part(z, i) else {
-            out.push(format!("boot.zimaos has no partition {n}"));
+
+        let Some(dumped) = part(z, i) else {
+            faults.push(format!("boot.zimaos has no partition {n}"));
             continue;
         };
-        let want = |k: &str| dp.get(k).and_then(Value::as_u64);
-        let (start, size) = (p.start_lba.checked_mul(ss), p.sectors.checked_mul(ss));
-        if start.is_none() || start != want("start_bytes") {
-            out.push(format!(
-                "{} (p{n}) starts at byte {} in this plan, at {} in the dump",
-                NAMES[i],
-                start.map_or("?".into(), |x| x.to_string()),
-                want("start_bytes").map_or("?".into(), |x| x.to_string())
+        // A place past u64 is a fault too, whatever the dump has.
+        let start = p.start_lba.checked_mul(d.sector_size);
+        let want = dumped.get_u64("start_bytes");
+        if start.is_none() || start != want {
+            let byte = |at: Option<u64>| at.map_or("?".into(), |b| b.to_string());
+            faults.push(format!(
+                "{name} (p{n}) starts at byte {} in this plan, at {} in the dump",
+                byte(start),
+                byte(want)
             ));
         }
-        if (i < 7 || !fitted) && (size.is_none() || size != want("size_bytes")) {
-            out.push(format!(
-                "{} (p{n}) is {} in this plan, {} in the dump{}",
-                NAMES[i],
-                size.map_or("?".into(), crate::report::human),
-                want("size_bytes").map_or("?".into(), crate::report::human),
-                if i < 7 {
-                    ""
-                } else {
+        let is_p8 = n == 8;
+        let size = p.sectors.checked_mul(d.sector_size);
+        let want = dumped.get_u64("size_bytes");
+        if !(is_p8 && fitted) && (size.is_none() || size != want) {
+            let human = |size: Option<u64>| size.map_or("?".into(), crate::report::human);
+            faults.push(format!(
+                "{name} (p{n}) is {} in this plan, {} in the dump{}",
+                human(size),
+                human(want),
+                if is_p8 {
                     " (only --fit-largest or --fit changes it)"
+                } else {
+                    ""
                 }
             ));
         }
@@ -230,12 +228,12 @@ pub fn table_faults(z: &Value, d: &super::layout::Disk, fitted: bool) -> Vec<Str
         .map(|p| format!("{} (partition {})", p.name, p.number))
         .collect();
     if !extra.is_empty() {
-        out.push(format!(
+        faults.push(format!(
             "partitions besides the installer's eight: {}",
             extra.join(", ")
         ));
     }
-    out
+    faults
 }
 
 /// The disks among DISKS (kernel name, partition table) that aren't one of
@@ -245,22 +243,27 @@ pub fn duplicate_disks(
     disks: &[(String, Option<&crate::parttable::Table>)],
     targets: &[String],
 ) -> Vec<(String, Vec<String>)> {
-    disks
-        .iter()
-        .filter(|(n, _)| !targets.contains(n))
-        .filter_map(|(n, t)| {
-            let Some(crate::parttable::Table::Gpt { gpt, .. }) = t else {
-                return None;
-            };
-            let hits: Vec<String> = gpt
-                .parts
-                .iter()
-                .filter(|p| GUIDS.contains(&p.uuid.to_ascii_lowercase().as_str()))
-                .map(|p| format!("partition {} ({})", p.number, p.uuid.to_ascii_lowercase()))
-                .collect();
-            (!hits.is_empty()).then(|| (n.clone(), hits))
-        })
-        .collect()
+    // autorewritten
+    let mut duplicates = Vec::new();
+    for (name, table) in disks {
+        let Some(crate::parttable::Table::Gpt { gpt, .. }) = table else {
+            continue;
+        };
+        if targets.contains(name) {
+            continue;
+        }
+        let hits: Vec<String> = gpt
+            .parts
+            .iter()
+            .map(|p| (p.number, p.uuid.to_ascii_lowercase()))
+            .filter(|(_, uuid)| GUIDS.contains(&uuid.as_str()))
+            .map(|(number, uuid)| format!("partition {number} ({uuid})"))
+            .collect();
+        if !hits.is_empty() {
+            duplicates.push((name.clone(), hits));
+        }
+    }
+    duplicates
 }
 
 /// The plan's problems about this machine (load/plan.rs `check`): on a
@@ -273,24 +276,25 @@ pub fn host_problems(
     system: &super::target::System,
     mapping: &super::target::Mapping,
 ) -> Vec<String> {
+    // autorewritten
     if of(&layout.v).is_none() {
         return Vec::new();
     }
     let targets: Vec<String> = mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
-    let disks: Vec<(String, Option<&crate::parttable::Table>)> = system
+    let disks: Vec<_> = system
         .disks
         .iter()
         .map(|d| (d.b.name.clone(), d.table.as_ref()))
         .collect();
     duplicate_disks(&disks, &targets)
         .into_iter()
-        .map(|(n, hits)| {
-            let desc = system
-                .disk(&n)
-                .map_or_else(|| format!("/dev/{n}"), super::target::TargetDisk::describe);
+        .map(|(name, hits)| {
+            let disk = system
+                .disk(&name)
+                .map_or_else(|| format!("/dev/{name}"), super::target::TargetDisk::describe);
+            let hits = hits.join(", ");
             format!(
-                "ZimaOS: {desc} isn't a target, and it carries ZimaOS's fixed PARTUUIDs too ({}): the restored system's init needs root=PARTUUID on exactly one disk, and drops to sulogin with two; detach that disk (or erase it) before the restore and before the restored system's first boot",
-                hits.join(", ")
+                "ZimaOS: {disk} isn't a target, and it carries ZimaOS's fixed PARTUUIDs too ({hits}): the restored system's init needs root=PARTUUID on exactly one disk, and drops to sulogin with two; detach that disk (or erase it) before the restore and before the restored system's first boot"
             )
         })
         .collect()

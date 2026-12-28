@@ -152,12 +152,6 @@ const FILES_MAX: usize = 4 << 20;
 /// Of so many files of one set the other names are known.
 const LINKED_MAX: usize = 1 << 20;
 
-/// Files up to this long can be in the inode itself.
-const INLINE: u64 = 1 << 10;
-
-/// F2FS keeps files up to this long in their inodes, at most.
-const F2FS_INLINE: u64 = 3692;
-
 /// An ext inode holds a symbolic link up to this long.
 const FAST_LINK: usize = 59;
 
@@ -298,6 +292,12 @@ fn judge(
 pub(crate) const BTRFS: &str = "a btrfs can compress files, and then they take less; and what its own \
                                 tables will take isn't known either";
 
+/// Files up to this long can be in the inode itself.
+const INLINE: u64 = 1 << 10;
+
+/// F2FS keeps files up to this long in their inodes, at most.
+const F2FS_INLINE: u64 = 3692;
+
 /// A file system that files are to go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
@@ -339,15 +339,16 @@ enum Way {
 impl Volume {
     /// One of a KIND with blocks of BLOCK, as it is made where nothing else is known.
     pub fn new(kind: &str, block: u64) -> Self {
+        // autorewritten
+        let inode = match kind {
+            "xfs" | "jfs" => 512,
+            _ => 256,
+        };
         Self {
             at: Vec::new(),
             kind: kind.into(),
             block: block.max(1),
-            inode: if matches!(kind, "xfs" | "jfs") {
-                512
-            } else {
-                256
-            },
+            inode,
             inode_least: 256,
             packs: matches!(kind, "ext4" | "f2fs"),
             map: matches!(kind, "ext2" | "ext3"),
@@ -355,6 +356,7 @@ impl Volume {
     }
 
     fn way(&self) -> Way {
+        // autorewritten
         match self.kind.as_str() {
             "ext2" | "ext3" | "ext4" => Way::Apart,
             "xfs" | "jfs" => Way::Among,
@@ -362,6 +364,7 @@ impl Volume {
             "tmpfs" => Way::Tmpfs,
             "f2fs" => Way::Nodes,
             "nilfs2" => Way::Log,
+            // btrfs, and the most careful guess for one that nobody thought of.
             _ => Way::Trees,
         }
     }
@@ -373,8 +376,7 @@ impl Volume {
 
     /// `/ and /srv`.
     fn show(&self) -> String {
-        let one = |at: &Vec<u8>| show(&[b"/", &at[..]].concat());
-        let all: Vec<String> = self.at.iter().map(one).collect();
+        let all: Vec<String> = self.at.iter().map(|at| format!("/{}", show(at))).collect();
         all.join(" and ")
     }
 
@@ -392,6 +394,7 @@ impl Volume {
 
     /// What of so many FREE bytes may not be for files.
     pub(crate) fn kept(&self, free: u64) -> u64 {
+        // autorewritten
         const GIB: u64 = 1 << 30;
         match self.way() {
             // It gives room to data or to its trees in pieces of up to a GiB, and the trees
@@ -405,15 +408,15 @@ impl Volume {
 
     /// How many inodes there are where `statfs` says N.  F2FS counts its free blocks.
     fn inodes(&self, n: u64) -> u64 {
-        if self.way() == Way::Nodes {
-            u64::MAX
-        } else {
-            n
+        match self.way() {
+            Way::Nodes => u64::MAX,
+            _ => n,
         }
     }
 
     /// What each file, directory or link takes for itself: at least, about, and at most.
     fn object(&self) -> [u64; 3] {
+        // autorewritten
         match self.way() {
             Way::Among => [self.inode_least, self.inode, self.inode],
             Way::Apart | Way::Fat | Way::Tmpfs => [0; 3],
@@ -427,22 +430,21 @@ impl Volume {
 
     /// What there is besides `statfs`'s free room: mkfs.xfs made the first inodes.
     fn made(&self) -> u64 {
-        if self.way() == Way::Among {
-            self.inode.saturating_mul(64)
-        } else {
-            0
+        match self.way() {
+            Way::Among => self.inode.saturating_mul(64),
+            _ => 0,
         }
     }
 
     /// What attributes of so many BYTES take at most: a small inode has room for few.
     fn attributes(&self, bytes: u64) -> u64 {
-        let blocks = |n: u64| n.div_ceil(self.block).saturating_mul(self.block);
+        let blocks = || bytes.div_ceil(self.block).saturating_mul(self.block);
         match self.way() {
-            Way::Apart if bytes > self.inode.saturating_sub(160) => blocks(bytes),
-            Way::Among if bytes > self.inode / 5 => blocks(bytes).saturating_add(self.block),
-            Way::Nodes if bytes > 150 => blocks(bytes),
+            Way::Apart if bytes > self.inode.saturating_sub(160) => blocks(),
+            Way::Among if bytes > self.inode / 5 => blocks().saturating_add(self.block),
+            Way::Nodes if bytes > 150 => blocks(),
             Way::Trees => bytes.saturating_mul(2),
-            Way::Apart | Way::Among | Way::Fat | Way::Tmpfs | Way::Nodes | Way::Log => 0,
+            _ => 0,
         }
     }
 
@@ -456,61 +458,59 @@ impl Volume {
         }
     }
 
-    /// What HELD takes.
+    /// What HELD takes: its blocks, and what it takes for itself.
     fn need(&self, held: Held) -> Need {
-        let [own_least, own, own_most] = self.object();
-        let (blocks, least, more) = match held.what {
-            What::Bare => (0, 0, 0),
-            What::Dir | What::Full | What::Long => (1, 0, 0),
-            What::File => {
-                let whole = held.len.div_ceil(self.block);
-                let nodes = self.way() == Way::Nodes;
-                let inline = if nodes { F2FS_INLINE } else { INLINE };
-                let packed = self.packs && held.len <= inline;
-                let least = if packed { 0 } else { held.blocks };
-                if nodes && packed {
-                    return own_in_node(self.block, held.blocks);
-                }
-                let per = self.block / 4;
-                let (map, most) = if self.map {
-                    (map_blocks(held.blocks, per), map_blocks(whole, per))
-                } else if matches!(self.way(), Way::Nodes | Way::Log) {
-                    let (few, each) = if nodes { (870, 1000) } else { (6, 200) };
-                    let of = |n: u64| if n > few { n.div_ceil(each) + 2 } else { 0 };
-                    (of(held.blocks), of(whole))
-                } else if held.blocks < whole {
-                    // Each block can be a piece of its own, at most 16 bytes in a list.
-                    (0, held.blocks.saturating_mul(16).div_ceil(self.block) + 1)
-                } else {
-                    (0, 0)
-                };
-                (
-                    held.blocks.saturating_add(map),
-                    least,
-                    most.saturating_sub(map),
-                )
-            }
+        // autorewritten
+        let [least, likely, most] = match held.what {
+            What::Bare => [0; 3],
+            What::Dir | What::Full | What::Long => [0, 1, 1],
+            What::File => self.blocks(held),
         };
-        let bytes = |n: u64| n.saturating_mul(self.block);
+        let [own_least, own, own_most] = self.object();
+        let bytes = |blocks: u64, own: u64| blocks.saturating_mul(self.block).saturating_add(own);
         Need {
-            likely: bytes(blocks).saturating_add(own),
-            least: bytes(least).saturating_add(own_least),
-            most: bytes(blocks.saturating_add(more)).saturating_add(own_most),
+            likely: bytes(likely, own),
+            least: bytes(least, own_least),
+            most: bytes(most, own_most),
             files: 1,
             least_files: 1,
         }
     }
-}
 
-/// What a file that F2FS keeps in its inode takes: that BLOCK, and the BLOCKS of its data
-/// if it isn't kept there after all.
-fn own_in_node(block: u64, blocks: u64) -> Need {
-    Need {
-        likely: block,
-        least: block,
-        most: block.saturating_mul(1 + blocks),
-        files: 1,
-        least_files: 1,
+    /// The blocks that the file HELD takes: at least, about, and at most.
+    fn blocks(&self, held: Held) -> [u64; 3] {
+        // autorewritten
+        let nodes = self.way() == Way::Nodes;
+        let inline = if nodes { F2FS_INLINE } else { INLINE };
+        let packed = self.packs && held.len <= inline;
+        if packed && nodes {
+            // Its inode's block has room for it.  At most it isn't kept there after all.
+            return [0, 0, held.blocks];
+        }
+        let least = if packed { 0 } else { held.blocks };
+        let [likely, most] = self.lists(held);
+        let with = |lists: u64| held.blocks.saturating_add(lists);
+        [least, with(likely), with(most)]
+    }
+
+    /// The blocks that say where those of the file HELD are: about, and at most.
+    fn lists(&self, held: Held) -> [u64; 2] {
+        // autorewritten
+        let whole = held.len.div_ceil(self.block);
+        // About: for the blocks that it has.  At most: as if it had no holes.
+        let both = [held.blocks, whole];
+        // The inode has room for FEW of them.  Past that a block lists about EACH.
+        let listed = |few, each| both.map(|n| if n > few { n.div_ceil(each) + 2 } else { 0 });
+        match self.way() {
+            _ if self.map => both.map(|n| map_blocks(n, self.block / 4)),
+            Way::Nodes => listed(870, 1000),
+            Way::Log => listed(6, 200),
+            // Each block can be a piece of its own, at most 16 bytes in a list.
+            _ if held.blocks < whole => {
+                [0, held.blocks.saturating_mul(16).div_ceil(self.block) + 1]
+            }
+            _ => [0, 0],
+        }
     }
 }
 
@@ -518,6 +518,60 @@ fn own_in_node(block: u64, blocks: u64) -> Need {
 /// empty, and XFS has a second list of them.
 fn in_directory(long: usize) -> u64 {
     2 * (long as u64 + 24)
+}
+
+/// A file or what else has an inode, in blocks of its file system.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    what: What,
+    len: u64,
+    blocks: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum What {
+    File,
+    Dir,
+    /// A directory with something in it, which therefore stays.
+    Full,
+    /// A symbolic link that an ext inode has no room for.
+    Long,
+    /// What has nothing but its inode.
+    Bare,
+}
+
+impl What {
+    fn is_dir(self) -> bool {
+        matches!(self, Self::Dir | Self::Full)
+    }
+}
+
+impl Held {
+    const BARE: Self = Self {
+        what: What::Bare,
+        len: 0,
+        blocks: 0,
+    };
+    const DIR: Self = Self {
+        what: What::Dir,
+        ..Self::BARE
+    };
+    const LONG: Self = Self {
+        what: What::Long,
+        ..Self::BARE
+    };
+
+    /// As a copy of it is on TO, from FROM.
+    fn copied(self, from: &Volume, to: &Volume) -> Self {
+        let whole = self.len.div_ceil(to.block);
+        let blocks = if to.way() == Way::Fat {
+            whole // it has no holes
+        } else {
+            let bytes = self.blocks.saturating_mul(from.block);
+            bytes.div_ceil(to.block).min(whole)
+        };
+        Self { blocks, ..self }
+    }
 }
 
 /// In bytes, and in inodes.
@@ -634,59 +688,6 @@ impl Need {
         self.most = self.most.saturating_sub(n.most);
         self.files = self.files.saturating_sub(n.files);
         self.least_files = self.least_files.saturating_sub(n.least_files);
-    }
-}
-
-/// A file or what else has an inode, in blocks of its file system.
-#[derive(Debug, Clone, Copy)]
-struct Held {
-    what: What,
-    len: u64,
-    blocks: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum What {
-    File,
-    Dir,
-    /// A directory with something in it, which therefore stays.
-    Full,
-    /// A symbolic link that an ext inode has no room for.
-    Long,
-    Bare,
-}
-
-impl What {
-    fn is_dir(self) -> bool {
-        matches!(self, Self::Dir | Self::Full)
-    }
-}
-
-impl Held {
-    const BARE: Self = Self {
-        what: What::Bare,
-        len: 0,
-        blocks: 0,
-    };
-    const DIR: Self = Self {
-        what: What::Dir,
-        ..Self::BARE
-    };
-    const LONG: Self = Self {
-        what: What::Long,
-        ..Self::BARE
-    };
-
-    /// As a copy of it is on TO, from FROM.
-    fn copied(self, from: &Volume, to: &Volume) -> Self {
-        let whole = self.len.div_ceil(to.block);
-        let bytes = self.blocks.saturating_mul(from.block);
-        let blocks = if to.way() == Way::Fat {
-            whole
-        } else {
-            bytes.div_ceil(to.block).min(whole)
-        };
-        Self { blocks, ..self }
     }
 }
 

@@ -24,28 +24,29 @@ pub(super) struct Row {
     pub fixture: Option<&'static str>,
 }
 
-/// The matrix, without its comments and the names of its columns.  A `-` is
-/// nothing.
+/// The rows of the matrix, without its comments and the names of its columns.
 pub(super) fn matrix() -> impl Iterator<Item = Row> {
-    let lines = MATRIX.lines().filter(|l| !l.starts_with('#')).skip(1);
-    lines.filter_map(|l| {
-        let f: Vec<&str> = l.split('\t').collect();
-        let [id, major, system, _, mondo, disks, _, _, _, grade, fixture] = f[..] else {
-            return None;
-        };
-        let some = |v: &'static str| Some(v).filter(|v| *v != "-");
-        Some(Row {
-            id,
-            major: some(major).unwrap_or(""),
-            system,
-            mondo,
-            disks: some(disks)
-                .into_iter()
-                .flat_map(str::split_whitespace)
-                .collect(),
-            grade,
-            fixture: some(fixture),
-        })
+    let lines = MATRIX.lines().filter(|l| !l.starts_with('#'));
+    lines.skip(1).filter_map(matrix_row)
+}
+
+/// LINE's row, if it has every column.  A `-` is nothing, but as a grade it
+/// stays: that of a system that `layout` refuses.
+fn matrix_row(line: &'static str) -> Option<Row> {
+    // autorewritten
+    let columns: Vec<&str> = line.split('\t').collect();
+    let [id, major, system, _, mondo, disks, _, _, _, grade, fixture] = columns[..] else {
+        return None;
+    };
+    let given = |column: &'static str| (column != "-").then_some(column);
+    Some(Row {
+        id,
+        major: given(major).unwrap_or(""),
+        system,
+        mondo,
+        disks: given(disks).unwrap_or("").split_whitespace().collect(),
+        grade,
+        fixture: given(fixture),
     })
 }
 

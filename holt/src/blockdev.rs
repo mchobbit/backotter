@@ -78,7 +78,7 @@ pub(crate) fn parse_udev(text: &str) -> Udev {
 }
 
 /// Whether the kernel hides the whole disk KNAME, as READ finds it in sysfs:
-/// one controller's path to an NVMe namespace (`nvme0c0n1`), whose I/O all
+/// one controller's path to an `NVMe` namespace (`nvme0c0n1`), whose I/O all
 /// goes through the disk it does show (`nvme0n1`).  There is no /dev node
 /// for it, and no partition.
 pub fn hidden(read: impl Fn(&str) -> Option<String>, kname: &str) -> bool {
@@ -93,26 +93,26 @@ pub fn hidden(read: impl Fn(&str) -> Option<String>, kname: &str) -> bool {
 /// zeros (`eui.0100000000000000`).  A copy, and a disk behind the same USB
 /// bridge, may have it all the same.
 pub fn wwn(read: impl Fn(&str) -> Option<String>, kname: &str) -> Option<String> {
+    // autorewritten
     if hidden(&read, kname) {
         return None;
     }
     let id = ["wwid", "device/wwid"]
         .iter()
-        .filter_map(|f| read(&format!("/sys/block/{kname}/{f}")))
-        .map(|t| t.trim().to_ascii_lowercase())
-        .find(|t| !t.is_empty())?;
-    let (kind, value) = id.split_once('.')?;
-    let value = match kind {
-        "naa" if value.starts_with('3') => return None,
+        .filter_map(|file| read(&format!("/sys/block/{kname}/{file}")))
+        .map(|text| text.trim().to_ascii_lowercase())
+        .find(|id| !id.is_empty())?;
+    let value = match id.split_once('.')? {
+        ("naa", value) if value.starts_with('3') => return None,
         // (Its first digit is the kind of NAA name.)
-        "naa" => value.get(1..)?,
-        "eui" | "uuid" => value,
+        ("naa", value) => value.get(1..)?,
+        ("eui" | "uuid", value) => value,
         _ => return None,
     };
     let digits: Vec<char> = value.chars().filter(char::is_ascii_alphanumeric).collect();
-    let real =
-        digits.iter().filter(|c| **c != '0').count() > 1 && digits.iter().any(|c| *c != digits[0]);
-    real.then_some(id)
+    let all_the_same = digits.iter().all(|c| *c == digits[0]);
+    let lone_in_zeros = digits.iter().filter(|c| **c != '0').count() == 1;
+    (!all_the_same && !lone_in_zeros).then_some(id)
 }
 
 #[derive(Debug, Clone, Default)]

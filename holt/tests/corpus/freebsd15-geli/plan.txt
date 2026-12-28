@@ -101,7 +101,7 @@ sh -c 'b=$(realpath /mnt/bko-target/boot 2>/dev/null) || exit 0; case $b in /mnt
 # the restored system's zpool.cache names the new pool
 sh -c 'set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f /mnt/bko-target$c ] && [ ! -L /mnt/bko-target$c ] || continue; r=$(cd -P /mnt/bko-target${c%/*} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in /mnt/bko-target/*) ;; *) echo "$c leads outside the target ($r): left as it is" >&2; continue ;; esac; for o; do [ "$o" != "$r" ] || continue 2; done; set -- "$@" "$r"; done; [ $# -gt 0 ] || exit 0; for p in zroot; do zpool set cachefile="$1" "$p" || exit 1; done; f=$1; shift; for c; do cat "$f" > "$c" || exit 1; done'
 # vtbd0p1: whether the EFI partition got a loader
-sh -c '[ -n "$(find /mnt/bko-target/boot/efi -type f -iname '\''*.efi'\'' 2>/dev/null | head -1)" ] || echo '\''warning: the restored EFI partition (/boot/efi) has no loader on it, as the backup has nothing of it: this disk won'\''\'\'''\''t start with UEFI. FreeBSD'\''\'\'''\''s loader is the restored system'\''\'\'''\''s /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition'\'' >&2'
+sh -c '[ -n "$(find "$1" -type f -iname '\''*.efi'\'' 2>/dev/null | head -1)" ] || printf '\''%s\n'\'' "$2" >&2' sh /mnt/bko-target/boot/efi 'warning: the restored EFI partition (/boot/efi) has no loader on it, as the backup has nothing of it: this disk won'\''t start with UEFI. FreeBSD'\''s loader is the restored system'\''s /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition'
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 

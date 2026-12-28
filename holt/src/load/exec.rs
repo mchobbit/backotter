@@ -1435,11 +1435,16 @@ const CHECK_REPO: &str = "\n    To find what is damaged in the repository, run `
 /// answering (pulled out, or a bad block under a directory), and the
 /// archiver goes on into the empty directory: this system's own memory.
 fn target_gone(layout: &Layout, opts: &Options, sys: &Sys) -> Option<String> {
-    let (State::NotDone | State::Partly, why) = state_of(layout, opts, sys, Stage::Mount) else {
-        return None;
-    };
+    let there = super::target::scan(sys, opts, &[]).mounts;
+    if there.iter().any(|m| m.target == opts.target) {
+        // (Its other file systems: as status reads them.)
+        let (st, _) = state_of(layout, opts, sys, Stage::Mount);
+        if !matches!(st, State::NotDone | State::Partly) {
+            return None;
+        }
+    }
     Some(format!(
-        "\n    The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more ({why}). `dmesg` may say more. What was copied after that is in this system's own {}: check the disk, restart this system, then start again.",
+        "\n    The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more. `dmesg` may say more. What was copied after that is in this system's own {}: check the disk, restart this system, then start again.",
         opts.target
     ))
 }
@@ -7584,7 +7589,7 @@ mod tests {
         let e = run(true);
         assert!(
             !e.contains(CHECK_REPO)
-                && e.contains("The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more (not mounted: /mnt/bko-target"),
+                && e.contains("The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more."),
             "{e}"
         );
     }

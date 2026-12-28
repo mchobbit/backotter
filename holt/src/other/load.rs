@@ -1479,14 +1479,16 @@ impl Builder<'_> {
             if !on_esp(&src) || !crate::load::commands::safe_target_subpath(&file) {
                 continue;
             }
-            let dir = q(&format!("{t}{file}"));
-            let said = q(&format!(
+            let said = format!(
                 "warning: the restored EFI partition ({file}) has no loader on it, as the backup has nothing of it: this disk won't start with UEFI. FreeBSD's loader is the restored system's /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition"
-            ));
+            );
             out.push(
-                Cmd::new(&["sh", "-c", &format!("[ -n \"$(find {dir} -type f -iname '*.efi' 2>/dev/null | head -1)\" ] || echo {said} >&2")])
-                    .warns()
-                    .why(format!("{src}: whether the EFI partition got a loader")),
+                Cmd::script(
+                    "[ -n \"$(find \"$1\" -type f -iname '*.efi' 2>/dev/null | head -1)\" ] || printf '%s\\n' \"$2\" >&2",
+                    &[format!("{t}{file}"), said],
+                )
+                .warns()
+                .why(format!("{src}: whether the EFI partition got a loader")),
             );
         }
         out

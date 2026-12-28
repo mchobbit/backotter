@@ -152,104 +152,71 @@ struct Judge<'a> {
     facts: &'a Facts,
     /// Disks fstab names without `nofail`: internal, whatever sysfs says.
     fstab_disks: BTreeSet<String>,
+    /// The file systems seen, each to be named once: a pool or dataset by its
+    /// name, any other by its devices.
     judged: BTreeSet<String>,
     said: Vec<String>,
     refused: Vec<String>,
 }
 
 impl Judge<'_> {
-    fn internal(&self, d: &str) -> bool {
-        self.fstab_disks.contains(d)
-            || self
-                .facts
-                .disks
-                .get(d)
-                .is_some_and(|x| !(x.removable || x.usb || x.sd))
-    }
-
-    fn is_target(&self, devs: &[String]) -> bool {
-        self.setup.target_uuid.is_some_and(|t| {
-            devs.iter().any(|d| {
-                self.facts
-                    .uuid_of
-                    .get(d)
-                    .is_some_and(|u| u.eq_ignore_ascii_case(t))
-            })
-        })
-    }
-
     /// WHAT, a file system of FSTYPE from SOURCE on block devices DEVS.
     fn judge(&mut self, what: &str, fstype: &str, source: &str, devs: &[String]) {
+        // autorewritten
         if devs.is_empty() || self.is_target(devs) {
             return;
         }
         let disks = self.facts.disks_under(devs);
-        let part = disks.iter().any(|d| self.recorded.contains(d));
         let elsewhere = disks.is_empty() && devs.iter().any(|d| self.facts.elsewhere.contains(d));
-        let disks: Vec<&String> = disks
-            .iter()
-            .filter(|d| !self.recorded.contains(*d))
-            .collect();
-        if disks.is_empty() && !elsewhere {
+        let unrecorded: Vec<&String> = disks.difference(self.recorded).collect();
+        if unrecorded.is_empty() && !elsewhere {
             return;
         }
-        let inner: Vec<&String> = disks.iter().copied().filter(|d| self.internal(d)).collect();
-        // Of a pool some of whose disks are recorded, the pool is judged.
+        let in_part = unrecorded.len() < disks.len();
+
+        // Of a pool some of whose disks are recorded, the pool is judged, not
+        // each of its datasets.
+        let pool = format!("ZFS pool {}", pool_of(source));
         let (what, key) = match fstype {
-            "zfs" if part => {
-                let pool = format!("ZFS pool {}", pool_of(source));
-                (pool.clone(), pool)
-            }
-            "zfs" => (what.to_string(), source.to_string()),
-            _ => (what.to_string(), devs.join(",")),
+            "zfs" if in_part => (pool.as_str(), pool.clone()),
+            "zfs" => (what, source.to_string()),
+            _ => (what, devs.join(",")),
         };
         if !self.judged.insert(key) {
             return;
         }
+
         if elsewhere {
             self.said.push(format!(
                 "{what} is on no disk of this machine: not in the backup"
             ));
             return;
         }
+        let internal: Vec<&String> = unrecorded
+            .iter()
+            .copied()
+            .filter(|d| self.is_internal(d))
+            .collect();
         // DECISION(removable-disks-not-in-backup): file systems on USB, SD and removable disks
         // aren't in the backup, which is said. Alternative: offer them at setup. User, 2026-12-14.
-        if inner.is_empty() {
+        if internal.is_empty() {
             // A removable, USB or SD disk's: not judged, but said, so every
             // file system left out of the backup is named.
-            let on: Vec<String> = disks.iter().map(|d| self.facts.disk_shown(d)).collect();
-            let on = on.join(", ");
-            self.said.push(if part {
+            let on = self.disks_shown(&unrecorded);
+            self.said.push(if in_part {
                 format!("{what} is on {on} too (removable), which isn't recorded: a restore can't make it without that disk")
             } else {
                 format!("{what} on {on} (removable): not in the backup")
             });
             return;
         }
-        let left_pool = |p: &str| {
-            let guid = self.facts.pool_guids.get(p);
-            self.setup.left_out_dataset(p) || guid.is_some_and(|g| self.setup.left_out_pool(g))
-        };
-        let left = if fstype == "zfs" {
-            self.setup.left_out_dataset(source) || left_pool(pool_of(source))
-        } else {
-            // On volumes of a left-out pool: left out with it.
-            let of_left_pool = |d: &String| {
-                let pools = self.facts.volume_pools.get(d);
-                pools.is_some_and(|p| p.iter().all(|p| left_pool(p)))
-            };
-            devs.iter()
-                .filter_map(|d| self.facts.uuid_of.get(d))
-                .any(|u| self.setup.left_out_uuid(u))
-                || devs.iter().all(of_left_pool)
-        };
-        let on: Vec<String> = inner.iter().map(|d| self.facts.disk_shown(d)).collect();
-        let on = on.join(", ");
-        if part {
+        let on = self.disks_shown(&internal);
+        if in_part {
+            // Left out or not: load can't make what it has half of.
             self.refused.push(format!(
                 "{what} is on {on} too, an internal disk setup didn't record: a restore can't make it without that disk: run setup again, to record it"
             ));
-        } else if left {
+        } else if self.is_left_out(fstype, source, devs) {
             self.said.push(format!(
                 "{what} on {on}: left out by setup: a restore doesn't bring it back"
             ));
@@ -258,6 +225,48 @@ impl Judge<'_> {
                 "{what} is on {on}, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out"
             ));
         }
+    }
+
+    fn is_target(&self, devs: &[String]) -> bool {
+        self.setup
+            .target_uuid
+            .is_some_and(|t| self.uuids(devs).any(|u| u.eq_ignore_ascii_case(t)))
+    }
+
+    /// Whether disk D is internal.  One of which nothing is known isn't.
+    fn is_internal(&self, d: &str) -> bool {
+        let built_in = |disk: &Disk| !(disk.removable || disk.usb || disk.sd);
+        self.fstab_disks.contains(d) || self.facts.disks.get(d).is_some_and(built_in)
+    }
+
+    /// Whether setup left it out: a dataset by its name or with its pool, any
+    /// other by a UUID, or with the pools whose volumes it is on.
+    fn is_left_out(&self, fstype: &str, source: &str, devs: &[String]) -> bool {
+        if fstype == "zfs" {
+            return self.setup.left_out_dataset(source) || self.is_pool_left_out(pool_of(source));
+        }
+        let on_left_out_pools = |d: &String| {
+            let pools = self.facts.volume_pools.get(d);
+            pools.is_some_and(|pools| pools.iter().all(|p| self.is_pool_left_out(p)))
+        };
+        self.uuids(devs).any(|u| self.setup.left_out_uuid(u)) || devs.iter().all(on_left_out_pools)
+    }
+
+    /// Whether setup left out pool P: as a dataset, or by its GUID (another
+    /// pool may have a left-out one's name since).
+    fn is_pool_left_out(&self, p: &str) -> bool {
+        let guid = self.facts.pool_guids.get(p);
+        self.setup.left_out_dataset(p) || guid.is_some_and(|g| self.setup.left_out_pool(g))
+    }
+
+    /// The file system UUIDs on DEVS.
+    fn uuids(&self, devs: &[String]) -> impl Iterator<Item = &String> {
+        devs.iter().filter_map(|d| self.facts.uuid_of.get(d))
+    }
+
+    fn disks_shown(&self, disks: &[&String]) -> String {
+        let shown: Vec<String> = disks.iter().map(|d| self.facts.disk_shown(d)).collect();
+        shown.join(", ")
     }
 }
 

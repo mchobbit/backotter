@@ -13,11 +13,12 @@ use crate::bytes::{ByteSource, le16, le32, le64, sub, u8_at};
 use crate::json::Obj;
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
-    let b = src.read_exact_at(0, 512)?;
-    match sub(&b, 3, 8) {
-        b"NTFS    " => ntfs(&b),
-        b"EXFAT   " => exfat(&b),
-        _ => vfat(src, &b),
+    let boot_sector = src.read_exact_at(0, 512)?;
+    let oem_name = sub(&boot_sector, 3, 8);
+    match oem_name {
+        b"NTFS    " => ntfs(&boot_sector),
+        b"EXFAT   " => exfat(&boot_sector),
+        _ => vfat(src, &boot_sector),
     }
 }
 
@@ -313,7 +314,10 @@ mod tests {
         assert_eq!(d.get("sectors_per_track").and_then(Value::as_u64), Some(63));
         assert_eq!(d.get("heads").and_then(Value::as_u64), Some(255));
         // A sample's zeros are zeros.
-        let d = probe(&MemSource(fat32(1_048_576, 1, "EFI"))).unwrap().details.build();
+        let d = probe(&MemSource(fat32(1_048_576, 1, "EFI")))
+            .unwrap()
+            .details
+            .build();
         assert_eq!(d.get("sectors_per_track").and_then(Value::as_u64), Some(0));
         assert_eq!(d.get("heads").and_then(Value::as_u64), Some(0));
     }

@@ -2181,6 +2181,58 @@ fn zimaos_leave_out_disk() {
     }
 }
 
+/// The data disk left out, encrypted with a TPM's enrolment and recognised here
+/// by its serial: the plan's `tokens` don't have the enrolment, which stays as
+/// it is, and report-bug's pairs don't have the disk, which load would refuse
+/// (`--map` of a disk left out).
+#[test]
+fn zimaos_left_out_disk_has_no_enrolment_and_no_pair() {
+    use crate::load::Parsed;
+    let t = Tree::new("scn-zimaos-left-out-luks");
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let blank = vec![0u8; 72 * super::MIB];
+    t.disk("vdc", "253:32", &blank, 512)
+        .disk("vdd", "253:48", &blank, 512);
+    t.file("/sys/block/vdd/device/model", "NAS DISK\n")
+        .file("/sys/block/vdd/device/serial", "NAS-77\n");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    for (what, mut v, _) in with_data_disk() {
+        let system = s(zz(&v), &["partitions", "0", "device"]).trim_end_matches('1').to_string();
+        let Some(Value::Arr(disks)) = v.at_mut(&["storage", "disks"]) else {
+            panic!("disks")
+        };
+        let sdk = disks.iter_mut().find(|d| s(d, &["name"]) == "sdk").unwrap();
+        sdk.put("model", "NAS DISK");
+        sdk.put("serial", "NAS-77");
+        let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "a1a1a1a1-0000-4000-8000-000000000002", "label": null, "version": "2", "tokens": [{"type": "systemd-tpm2"}]}"#;
+        *sdk.at_mut(&["partitions", "0", "content"]).unwrap() = crate::json::parse(luks).unwrap();
+        let text = v.pretty();
+        let opts = |a: &[&str]| {
+            let map = format!("{system}=vdc");
+            let x: Vec<String> = ["l.json", "--map", &map].iter().chain(a).map(ToString::to_string).collect();
+            let Ok(Parsed::Run(o)) = crate::load::parse_args(&x) else {
+                panic!("{x:?}")
+            };
+            o
+        };
+        let tokens = |a: &[&str]| {
+            let (_, out, _) = crate::load::run(&opts(a), &text, &sys);
+            arr(&crate::json::parse(&out).unwrap(), &["tokens"]).len()
+        };
+        assert_eq!(tokens(&["--json"]), 1, "{what}");
+        assert_eq!(tokens(&["--json", "--leave-out-disk", "sdk"]), 0, "{what}");
+        let pairs = |a: &[&str]| {
+            let mut p = crate::load::disk_pairs(&opts(a), &text, &sys).0;
+            p.sort();
+            p
+        };
+        let own = (system.clone(), "vdc".to_string());
+        assert_eq!(pairs(&[]), [("sdk".into(), "vdd".into()), own.clone()], "{what}");
+        assert_eq!(pairs(&["--leave-out-disk", "sdk"]), [own], "{what}");
+    }
+}
+
 /// A NAS has several data disks, and a bay may hold a blank one: one problem
 /// names all those in use, since bko-rescue and bko-stick-restore read only
 /// the first such problem; with them left out the plan is that of a dump

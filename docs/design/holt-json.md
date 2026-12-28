@@ -1007,7 +1007,8 @@ Field by field:
   bioctl's at RT10c); bko-rescue's own cap stays 1 KiB.
   `shared_at_boot`: the source asked once for the group.
 - `tokens`: TPM2, FIDO2, clevis and other LUKS2 tokens and ZFS or GELI
-  equivalents not restored, to enrol again (Done screen).
+  equivalents not restored, to enrol again (Done screen).  Not those on a
+  disk that `--leave-out-disk` or `--pools` leaves out: it stays as it is.
 - `reformat`: for each mount point `--reformat` could name, the types it
   could become and, per type, null (allowed) or the refusal it would get,
   each worked out by `reformat::work_out` as a trial (pure, no disk read).

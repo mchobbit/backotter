@@ -39,7 +39,8 @@ for bash's `read`.
       (containers made anew), and each kept LUKS2 header's TPM2, FIDO2,
       PKCS#11 or clevis token (sealed to the old machine, or to a key it may
       not have):  CONTAINER KIND KEPT.  A kept header whose metadata the
-      dump couldn't read has its tokens read from its file in HDRDIR.
+      dump couldn't read has its tokens read from its file in HDRDIR.  Not
+      those on a disk that PLAN gives no target: it is left as it is.
   bko-stick-stacks esp-unmounted PLAN TARGET
       Each directory load's text plan installs a boot loader on as the ESP
       with no vfat mounted there under TARGET (esp_unmounted): none is fine.
@@ -1073,9 +1074,28 @@ def header_tokens(path):
     return [t for t in max(whole, key=lambda c: c[1])[2] if isinstance(t, dict)]
 
 
+def without_target(p, d):
+    """The devices of the layout D that are on a disk with no target in the
+    plan P (one left out), stacked ones too: the restore doesn't touch them."""
+    disks = {(x.get("source") or {}).get("name") for x in p.get("disks") or [] if not x.get("target")}
+    out = {n for n, (k, _) in devices(d).items() if k.get("name") in disks}
+    stacked = [x for sect in ("md_arrays", "dm_devices") for x in storage(d).get(sect) or []]
+    more = True
+    while more:
+        more = False
+        for x in stacked:
+            on = [m.get("device") for m in (x.get("md") or {}).get("members") or []] + (x.get("slaves") or [])
+            if x.get("name") not in out and any(n in out for n in on):
+                # load refuses to leave out half of what is on several disks.
+                out.add(x.get("name"))
+                more = True
+    return out
+
+
 def tokens(plan_path, layout_path, hdrdir=None):
     p = load(plan_path)
     d = load(layout_path)
+    untouched = without_target(p, d)
     seen = set()
     for t in p.get("tokens") or []:
         key = (str(t.get("container")), str(t.get("kind")))
@@ -1093,6 +1113,8 @@ def tokens(plan_path, layout_path, hdrdir=None):
                 crypt_names[s] = (x.get("dm") or {}).get("dm_name") or x.get("name")
     for h in kept_headers(d):
         dev = h.get("device")
+        if dev in untouched:
+            continue
         k, part = devs.get(dev, (None, None))
         c = ((part or k) or {}).get("content") or {}
         toks = c.get("tokens") or []
@@ -1112,7 +1134,7 @@ def tokens(plan_path, layout_path, hdrdir=None):
     kept = {h.get("device") for h in kept_headers(d)}
     for dev, (k, part) in sorted(devices(d).items(), key=lambda x: str(x[0])):
         c = ((part if part is not None else k) or {}).get("content") or {}
-        if c.get("type") != "crypto_LUKS" or str(c.get("version")) != "1" or dev in kept:
+        if c.get("type") != "crypto_LUKS" or str(c.get("version")) != "1" or dev in kept or dev in untouched:
             continue
         try:
             n = int(c.get("keyslots_active") or 0)

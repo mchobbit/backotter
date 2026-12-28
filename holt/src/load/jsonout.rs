@@ -932,7 +932,9 @@ pub(crate) fn zfs_key_asks(
 
 /// The LUKS2 tokens the restore doesn't bring back (TPM2, FIDO2, a
 /// recovery key's): each to enrol again.  A kept header brings its own.
-fn tokens_json(layout: &Layout) -> Value {
+/// LAYOUT is the one the stages build from: a disk that --leave-out-disk or
+/// --pools leaves out stays as it is, with its enrolments.
+pub(crate) fn tokens_json(layout: &Layout) -> Vec<Value> {
     let v = &layout.v;
     let mut out = Vec::new();
     let mut devs: Vec<(String, Value)> = Vec::new();
@@ -983,7 +985,7 @@ fn tokens_json(layout: &Layout) -> Value {
             );
         }
     }
-    Value::Arr(out)
+    out
 }
 
 /// For each mount point --reformat could name, the types it could become
@@ -1313,7 +1315,10 @@ pub fn plan_doc(
         .set("candidates", candidates)
         .set("erase", opts.erase.clone())
         .set("keys", keys_json(layout, opts, p))
-        .set("tokens", tokens_json(layout))
+        .set(
+            "tokens",
+            facts.map_or_else(|| tokens_json(layout), |f| f.tokens.clone()),
+        )
         .set("reformat", reformat_json(layout, layout_text, opts))
         .set("fit", fit_json(opts, &p.fit))
         .set("problems", p.problems.to_json())

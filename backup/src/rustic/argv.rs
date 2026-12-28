@@ -46,30 +46,31 @@ fn path_arg(p: &Path, what: &str) -> Result<String, String> {
 impl Globals {
     /// # Errors
     ///
-    /// A path that isn't absolute and UTF-8, or a profile whose name
-    /// doesn't end in `.toml` (rustic-bko would look for `NAME.toml`).
+    /// A path that isn't absolute and UTF-8 or holds a control character,
+    /// or a profile whose name doesn't end in `.toml` (rustic-bko would
+    /// look for `NAME.toml`).
     pub fn args(&self) -> Result<Vec<String>, String> {
+        // autorewritten
         let profile = path_arg(&self.profile, "the profile")?;
-        if Path::new(&profile).extension().is_none_or(|e| e != "toml") {
+        if self.profile.extension().is_none_or(|e| e != "toml") {
             return Err(format!(
                 "the profile {profile:?}: its name must end in .toml"
             ));
         }
-        let mut a = vec![
-            "-P".to_string(),
+        let password_file = path_arg(&self.password_file, "the password file")?;
+
+        let mut args = vec![
+            "-P".into(),
             profile,
-            "--password-file".to_string(),
-            path_arg(&self.password_file, "the password file")?,
-            "--no-progress".to_string(),
+            "--password-file".into(),
+            password_file,
+            "--no-progress".into(),
         ];
         match &self.cache {
-            Cache::Dir(d) => {
-                a.push("--cache-dir".to_string());
-                a.push(path_arg(d, "the cache")?);
-            }
-            Cache::None => a.push("--no-cache".to_string()),
+            Cache::Dir(dir) => args.extend(["--cache-dir".into(), path_arg(dir, "the cache")?]),
+            Cache::None => args.push("--no-cache".into()),
         }
-        Ok(a)
+        Ok(args)
     }
 }
 

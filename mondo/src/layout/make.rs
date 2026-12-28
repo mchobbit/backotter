@@ -549,27 +549,25 @@ impl Work<'_> {
         self.parts.get(name).copied()
     }
 
-    /// The JSON pointer of the device NAME.
+    /// The JSON pointer of the device NAME, empty if the layout has none.
     pub(super) fn path(&self, name: &str) -> String {
-        if let Some((i, j)) = self.part(name) {
-            return format!("/storage/disks/{i}/partitions/{j}");
+        if let Some((disk, part)) = self.part(name) {
+            return format!("/storage/disks/{disk}/partitions/{part}");
         }
-        let lvs = &self.volumes.lvs;
-        let at = lvs.iter().position(|l| l.name == name);
-        at.map_or_else(String::new, |k| format!("/storage/dm_devices/{k}"))
+        let place = self.volumes.lvs.iter().position(|lv| lv.name == name);
+        place.map_or_else(String::new, |i| format!("/storage/dm_devices/{i}"))
     }
 
     /// NAME as the user knows it: an LV by its group and name.
     pub(super) fn called(&self, name: &str) -> String {
-        let lv = self.volumes.lvs.iter().find(|l| l.name == name);
-        lv.map_or_else(|| name.into(), |l| format!("{}/{}", l.vg, l.volume))
+        let lv = self.volumes.lvs.iter().find(|lv| lv.name == name);
+        lv.map_or_else(|| name.into(), |lv| format!("{}/{}", lv.vg, lv.volume))
     }
 
     /// The device whose file system was at MOUNT.
     pub(super) fn at(&self, mount: &str) -> Option<&str> {
-        let mut all = self.contents.iter();
-        let found = all.find(|(_, c)| c.is_at(mount))?;
-        Some(found.0)
+        let found = self.contents.iter().find(|(_, c)| c.is_at(mount));
+        found.map(|(name, _)| name.as_str())
     }
 
     /// The device that holds the files of `/boot`.

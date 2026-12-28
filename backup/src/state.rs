@@ -12,8 +12,8 @@
 //! - `layouts-since`: `{"repository_id", "layouts_since"}`, the time for
 //!   that repository alone;
 //! - `sticks.json`: each stick written (`stick_id`, `written`, `sequence`);
-//! - `setup-made`: only between a setup that made a repository and stopped
-//!   and the next setup (`SETUP_MADE`);
+//! - `setup-made`: only between a setup that made a repository, or added a
+//!   recovery key to one, and stopped and the next setup (`SETUP_MADE`);
 //! - `lvm-live`: the thin LVs a run stopped at their pool's ceiling, read
 //!   live by every run until setup (which removes it) (`LVM_LIVE`);
 //! - `damaged`, `read-all`, `read-packs`, `read-share` (run/owed.rs) and
@@ -58,10 +58,12 @@ pub const READ_SHARE: &str = "read-share";
 /// is due; by `bko-backup prune` when it passed.
 pub const PRUNED: &str = "pruned";
 
-/// Written by a setup that made a new repository and stopped before its
-/// state was written: `{"install_id", "repository_id"}`, so setup run
+/// Written by a setup that made a new repository, or added a recovery key
+/// to one, and stopped before its state was written: `{"install_id",
+/// "repository_id", "recovery_key", "made"}`.  With `made`, setup run
 /// again takes that repository (empty, its own) as this machine's without
-/// asking, under the same install ID.  Removed once setup writes the state.
+/// asking, under the same install ID; with `recovery_key` it knows that
+/// the words of one open it.  Removed once setup writes the state.
 pub const SETUP_MADE: &str = "setup-made";
 
 pub const STICKS_FORMAT: &str = "bko-backup-sticks";

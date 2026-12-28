@@ -1099,6 +1099,91 @@ exit 1
     assert_eq!(go(&mut t, false).code, "no_repository");
 }
 
+/// A recovery key added to a repository that was there already, by a setup
+/// that stops after it: setup again knows of it, and doesn't say that only
+/// the password opens the repository.  Where setup can't write that down, it
+/// says so.  The tools are a script, as above.
+#[test]
+fn a_recovery_key_of_a_setup_that_stopped() {
+    let tmp = TempDir::new("bkob-key");
+    let tp = tmp.path();
+    let made = tp.join("made");
+    let script = format!(
+        r#"#!/bin/sh
+for a; do
+	case $a in
+	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
+	--help) echo '--add-file'; exit ;;
+	key) exit ;;
+	init) : >'{0}'; exit ;;
+	config)
+		[ -e '{0}' ] && echo '{{"version": 2, "id": "{1}"}}' && exit
+		echo 'No repository config file found' >&2
+		;;
+	snapshots) echo '[]'; exit ;;
+	esac
+done
+exit 1
+"#,
+        made.display(),
+        "5".repeat(64)
+    );
+    let tools = tp.join("tools");
+    write(&tools, script.as_bytes());
+    let mut t = machine(tp, &tools, &tools);
+    let mark = t.paths.state.join("setup-made");
+    let plain = answers(
+        tp,
+        "plain",
+        r#", "recovery_key": false, "adopt_empty": true"#,
+    );
+    let keyed = |n: u32| {
+        let rest = format!(
+            r#", "recovery_words_file": "{}", "adopt_empty": true"#,
+            tp.join(format!("words{n}")).display()
+        );
+        answers(tp, &format!("keyed{n}"), &rest)
+    };
+    let says = |rep: &Report, what: &str| rep.said.iter().any(|l| l.contains(what));
+    let only = "no recovery key: only the password opens the repository";
+    // A new repository without one: only the password opens it.
+    let (d, rep) = set_up(&mut t, &plain, false);
+    d.unwrap();
+    assert!(says(&rep, only), "{:?}", rep.said);
+    // Setup adds one, and stops at the bundle's link.
+    let link = t.sbin.join("bko-backup");
+    std::fs::remove_file(&link).unwrap();
+    write(&link, b"#!/bin/sh\n");
+    let e = set_up(&mut t, &keyed(1), false).0.unwrap_err();
+    assert_eq!(e.code, "bundle", "{e:?}");
+    assert!(!config(&t).recovery_key);
+    let noted = bko_holt::json::parse(&std::fs::read_to_string(&mark).unwrap()).unwrap();
+    assert_eq!(noted.get_bool("recovery_key"), Some(true));
+    assert_eq!(noted.get_bool("made"), Some(false), "it was there before");
+    std::fs::remove_file(&link).unwrap();
+    let (d, rep) = set_up(&mut t, &plain, false);
+    d.unwrap();
+    assert!(!says(&rep, "only the password opens"), "{:?}", rep.said);
+    assert!(config(&t).recovery_key && !mark.exists());
+    // It can't be noted (a folder where the new file is written first).
+    let stuck = t.paths.state.join("setup-made.new");
+    std::fs::create_dir_all(stuck.join("x")).unwrap();
+    let (d, rep) = set_up(&mut t, &keyed(2), false);
+    d.unwrap();
+    assert!(
+        says(&rep, "setup couldn't note that it added a recovery key ("),
+        "{:?}",
+        rep.said
+    );
+    // A repository setup knows of no key for: not said to have none.
+    std::fs::remove_dir_all(&stuck).unwrap();
+    std::fs::remove_file(t.paths.state.join("config.json")).unwrap();
+    let (d, rep) = set_up(&mut t, &plain, false);
+    d.unwrap();
+    assert!(!says(&rep, only), "{:?}", rep.said);
+    assert!(says(&rep, "unless an earlier setup showed you 12 words"));
+}
+
 /// QA 22: Windows on the system disk, which nothing mounts.  Setup refuses
 /// it, by name, until the answers leave it out; a run then says it each
 /// time and saves the rest.

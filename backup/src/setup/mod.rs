@@ -239,6 +239,9 @@ struct Made {
     repository_id: String,
     /// The recovery key was added to it.
     recovery_key: bool,
+    /// Setup made it.  False: it was there before, and only its recovery
+    /// key is setup's, so setup again judges it as any other.
+    made: bool,
 }
 
 fn made_json(m: &Made) -> String {
@@ -246,6 +249,7 @@ fn made_json(m: &Made) -> String {
         .set("install_id", m.install_id.as_str())
         .set("repository_id", m.repository_id.as_str())
         .set("recovery_key", m.recovery_key)
+        .set("made", m.made)
         .build()
         .pretty()
 }
@@ -259,6 +263,8 @@ fn parse_made(t: &str) -> Option<Made> {
             .filter(|r| crate::rustic::parse::is_id(r))?
             .to_string(),
         recovery_key: matches!(v.get("recovery_key"), Some(Value::Bool(true))),
+        // (An earlier version's, which has no `made`, wrote only those.)
+        made: !matches!(v.get("made"), Some(Value::Bool(false))),
     })
 }
 
@@ -902,6 +908,7 @@ fn steps(
     let made = prev
         .made
         .as_ref()
+        .filter(|m| m.made)
         .filter(|m| o.new_id || prev.id.as_ref().is_none_or(|p| *p == m.install_id));
     let mut install_id = match (&prev.id, o.new_id, made) {
         (p, _, Some(m)) if p.as_ref() != Some(&m.install_id) => {
@@ -1322,7 +1329,10 @@ fn steps(
         prev.config
             .as_ref()
             .is_some_and(|c| c.repository_id == *id && c.recovery_key)
-            || made.is_some_and(|m| m.repository_id == *id && m.recovery_key)
+            || prev
+                .made
+                .as_ref()
+                .is_some_and(|m| m.repository_id == *id && m.recovery_key)
     });
     let make_key = ask.recovery(has_key)?;
     if make_key {
@@ -1401,6 +1411,7 @@ fn steps(
                 install_id: install_id.clone(),
                 repository_id: c.id.clone(),
                 recovery_key: false,
+                made: true,
             };
             state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
                 .map_err(|e| {
@@ -1416,15 +1427,21 @@ fn steps(
         if let (Some(w), Some(rp)) = (&words, repo.as_ref()) {
             add_recovery_key(&r, &rustic_exe, &paths.work, stop, w, &cfg_id, rp, rep)
                 .map_err(|e| with_made(e, made_now))?;
-            if made_new {
-                // Setup again knows the key is there.
-                let mark = Made {
-                    install_id: install_id.clone(),
-                    repository_id: cfg_id.clone(),
-                    recovery_key: true,
-                };
-                let _ =
-                    state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes());
+            // Setup again knows the key is there, should this one stop.
+            let mark = Made {
+                install_id: install_id.clone(),
+                repository_id: cfg_id.clone(),
+                recovery_key: true,
+                made: made_new
+                    || made
+                        .is_some_and(|m| m.install_id == install_id && m.repository_id == cfg_id),
+            };
+            if let Err(e) =
+                state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
+            {
+                rep.note(format!(
+                    "setup couldn't note that it added a recovery key ({e}): if it stops before its end, the next setup doesn't know of the key and offers to make one; this key's 12 words open the repository all the same"
+                ));
             }
         }
         Ok((r, cfg_id, made_new))
@@ -1460,8 +1477,11 @@ fn steps(
         recovery_key = true;
     } else if recovery_key {
         rep.say("no new recovery key: the earlier one's words still open the repository");
-    } else {
+    } else if made_new {
         rep.note("no recovery key: only the password opens the repository");
+    } else {
+        // An earlier setup may have added one and not have noted it.
+        rep.note("no recovery key was made: only the password opens the repository, unless an earlier setup showed you 12 words for it, which then still open it");
     }
     for l in offers::luks_lines(&offers::luks(&layout)) {
         rep.say(&l);
@@ -2259,6 +2279,7 @@ mod tests {
             install_id: InstallId::parse("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0").unwrap(),
             repository_id: "a".repeat(64),
             recovery_key: true,
+            made: false,
         };
         assert_eq!(parse_made(&made_json(&m)), Some(m));
         assert_eq!(parse_made("{}"), None);

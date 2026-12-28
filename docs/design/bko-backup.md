@@ -478,9 +478,14 @@ root).*  Where this section left it open:
   earlier password or REST URL zeroed once replaced).  A setup that stops
   before a new repository is made leaves none, nor a words file (one it
   wrote is zeroed and removed); one that stops after says so and leaves
-  `setup-made` (`{"install_id", "repository_id", "recovery_key"}`) in
-  `/var/lib/backotter`, so setup again takes that repository, empty, as
-  this machine's without asking, under its install ID.
+  `setup-made` (`{"install_id", "repository_id", "recovery_key",
+  "made"}`) in `/var/lib/backotter`, so setup again takes that repository,
+  empty, as this machine's without asking, under its install ID.  A setup
+  that added a recovery key to a repository that was there already leaves it
+  too, with `made` false: setup again then knows of the key, and nothing
+  more.  A write of it that fails after the key was added is said.  Setup
+  says that only the password opens a repository only of one it just made:
+  of another, an earlier setup may have added a key that it doesn't know of.
 - Signals: SIGINT, SIGTERM or SIGHUP at a prompt ends setup at once
   (the terminal's echo put back; nothing is written while a prompt
   waits).  Between prompts it stops setup before the next step that

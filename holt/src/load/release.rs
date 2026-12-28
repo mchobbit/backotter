@@ -119,7 +119,8 @@ pub(super) fn describe(b: &BlockDev) -> String {
     }
 }
 
-/// The VG UUID (no dashes) of an LVM dm device's uuid, "LVM-" + 32 + 32.
+/// The VG UUID (no dashes) of an LVM dm device's uuid: "LVM-", 32 characters
+/// of the VG's, 32 of the LV's.
 fn lvm_vg_uuid(dm_uuid: &str) -> Option<String> {
     // `get`, not indexing: the uuid comes from sysfs through a lossy UTF-8
     // read, so a cut can land inside a multi-byte char (as in report::dm_json).
@@ -129,6 +130,7 @@ fn lvm_vg_uuid(dm_uuid: &str) -> Option<String> {
 /// `dmsetup info -c --noheadings --separator : -o name,open`: each mapping's
 /// open count.  None when dmsetup isn't there to ask.
 pub(crate) fn dm_open_counts(sys: &Sys) -> Option<Vec<(String, u32)>> {
+    // autorewritten
     let out = sys.run(
         "dmsetup",
         &[
@@ -141,12 +143,12 @@ pub(crate) fn dm_open_counts(sys: &Sys) -> Option<Vec<(String, u32)>> {
             "name,open",
         ],
     )?;
-    Some(
-        out.lines()
-            .filter_map(|l| l.trim().rsplit_once(':'))
-            .filter_map(|(n, c)| Some((n.to_string(), c.trim().parse().ok()?)))
-            .collect(),
-    )
+    let count = |line: &str| {
+        // The last colon: a name can have one too.
+        let (name, open) = line.trim().rsplit_once(':')?;
+        Some((name.to_string(), open.trim().parse().ok()?))
+    };
+    Some(out.lines().filter_map(count).collect())
 }
 
 /// What each of HELD (target disks named with --erase, busy only because

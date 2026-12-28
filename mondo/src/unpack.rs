@@ -16,15 +16,6 @@ use crate::target::{Mount, Target};
 use crate::write::{Holes, Stopped, put};
 use std::collections::HashMap;
 
-/// A run that began to write.
-#[derive(Debug)]
-pub struct Outcome {
-    pub report: Report,
-    /// Why it ended before its end.  The report then has what was done and
-    /// what had failed until then.
-    pub stopped: Option<Stopped>,
-}
-
 /// Each file system that LAYOUT's fstab mounts from its own disks is one of
 /// MOUNTS, of its type.  Else `/boot`'s files, say, would go into the root
 /// file system, and nothing would say so.  `load` mounts the `noauto` ones too,
@@ -125,7 +116,17 @@ fn is_same_type(a: &str, b: &str) -> bool {
     a == b || (is_ext(a) && is_ext(b))
 }
 
+/// A run that began to write.
+#[derive(Debug)]
+pub struct Outcome {
+    pub report: Report,
+    /// Why it ended before its end.  The report then has what was done and
+    /// what had failed until then.
+    pub stopped: Option<Stopped>,
+}
+
 pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Progress) -> Outcome {
+    // autorewritten
     let mut run = Run {
         target,
         progress,
@@ -136,6 +137,7 @@ pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Pro
     };
     let told = known(media, &mut run.report);
     let stopped = run.all(media, tools, &told).err();
+    // One that stopped within a set still has that set's number.
     run.report.set = None;
     no_checksum(media, &mut run.report);
     Outcome {
@@ -154,8 +156,30 @@ struct Run<'a> {
     bigs: Bigs,
 }
 
+/// The order of it all.
 impl Run<'_> {
     fn all(&mut self, media: &Media, tools: &Tools, told: &Told) -> Result<(), Stopped> {
+        // autorewritten
+        self.sets(media, tools, told)?;
+        self.big_files(media, tools)?;
+        std::mem::take(&mut self.bigs).split(&mut self.report);
+
+        // After all files, since a new one inherits its directory's default ACL.
+        let mut names = Names::default();
+        self.lists(media, &mut names)?;
+
+        self.progress.at("directory times", self.done, true);
+        let later = std::mem::take(&mut self.later);
+        meta::finish(self.target, &later, &mut names, &mut self.report)?;
+
+        self.progress.at("writing to disk", self.done, true);
+        self.target
+            .sync()
+            .map_err(|failed| Stopped(format!("not all is on the disk: {}", failed.join("; "))))
+    }
+
+    fn sets(&mut self, media: &Media, tools: &Tools, told: &Told) -> Result<(), Stopped> {
+        // autorewritten
         let last = media.sets.last().map_or(0, |s| s.number);
         for s in &media.sets {
             self.report.set = Some(s.number);
@@ -165,39 +189,54 @@ impl Run<'_> {
             self.done = self.done.saturating_add(s.size);
         }
         self.report.set = None;
+        Ok(())
+    }
+
+    fn big_files(&mut self, media: &Media, tools: &Tools) -> Result<(), Stopped> {
+        // autorewritten
         self.later.links_mut().next_set();
         for b in media.bigs.iter().filter(|b| !b.info.is_image()) {
             let what = format!("big file {}", show(&b.info.name));
             self.progress.at(&what, self.done, true);
             self.big(b, &what, &mut |out| slices::copy(media, b, tools, out))?;
-            let size = b.parts.iter().map(|p| p.size);
-            self.done = size.fold(self.done, u64::saturating_add);
+            let sizes = b.parts.iter().map(|p| p.size);
+            self.done = sizes.fold(self.done, u64::saturating_add);
         }
-        std::mem::take(&mut self.bigs).split(&mut self.report);
+        Ok(())
+    }
 
-        let mut names = Names::default();
+    /// Mondo's attribute lists: each set's, then the big files'.
+    fn lists(&mut self, media: &Media, names: &mut Names) -> Result<(), Stopped> {
+        // autorewritten
         self.progress.at("attributes", self.done, true);
         for s in &media.sets {
             self.report.set = Some(s.number);
             self.progress.at("attributes", self.done, false);
-            let (x, a) = (s.xattrs.as_ref(), s.acls.as_ref());
-            let (later, report) = (&self.later, &mut self.report);
-            meta::lists(self.target, media, x, a, later, &mut names, report)?;
+            meta::lists(
+                self.target,
+                media,
+                s.xattrs.as_ref(),
+                s.acls.as_ref(),
+                &self.later,
+                names,
+                &mut self.report,
+            )?;
         }
         self.report.set = None;
-        let (x, a) = (media.big_xattrs.as_ref(), media.big_acls.as_ref());
-        let (later, report) = (&self.later, &mut self.report);
-        meta::lists(self.target, media, x, a, later, &mut names, report)?;
-
-        self.progress.at("directory times", self.done, true);
-        let later = std::mem::take(&mut self.later);
-        meta::finish(self.target, &later, &mut names, &mut self.report)?;
-        self.progress.at("writing to disk", self.done, true);
-        self.target
-            .sync()
-            .map_err(|failed| Stopped(format!("not all is on the disk: {}", failed.join("; "))))
+        meta::lists(
+            self.target,
+            media,
+            media.big_xattrs.as_ref(),
+            media.big_acls.as_ref(),
+            &self.later,
+            names,
+            &mut self.report,
+        )
     }
+}
 
+/// One set.
+impl Run<'_> {
     fn set(
         &mut self,
         media: &Media,
@@ -206,6 +245,7 @@ impl Run<'_> {
         star: Option<&Sockets>,
         what: &str,
     ) -> Result<(), Stopped> {
+        // autorewritten
         // A set without a list is among the media's notes.
         let names = media.names(s).unwrap_or_else(|e| {
             let text = format!("its file list can't be read: {e}");
@@ -215,8 +255,8 @@ impl Run<'_> {
         });
         let mut listed = Listing::new(names.unwrap_or_default());
         let end = match media.reader(s, tools) {
-            Ok(mut r) => self.members(&mut *r, Holes::of(s.format), &mut listed, what)?,
-            Err(e) => Err(e),
+            Ok(mut reader) => self.members(&mut *reader, Holes::of(s.format), &mut listed, what)?,
+            Err(damage) => Err(damage),
         };
         self.set_end(end, &listed, star);
         Ok(())
@@ -230,47 +270,50 @@ impl Run<'_> {
         listed: &mut Listing,
         what: &str,
     ) -> Result<Result<SetEnd, SetDamage>, Stopped> {
+        // autorewritten
         self.later.links_mut().next_set();
         loop {
-            let e = match reader.step() {
+            match reader.step() {
                 Err(damage) => return Ok(Err(damage)),
                 Ok(Step::End(end)) => return Ok(Ok(end)),
                 Ok(Step::Skipped { name, code, text }) => {
                     listed.see(&name);
-                    let item = Item::about(code, no_slash(&name), text);
-                    self.report.incomplete(item);
-                    continue;
+                    self.report
+                        .incomplete(Item::about(code, no_slash(&name), text));
                 }
-                Ok(Step::Entry(e)) => e,
-            };
-            listed.see(e.path.bytes());
-            put(
-                self.target,
-                &e,
-                holes,
-                &mut |out| reader.data(out),
-                &mut self.later,
-                &mut self.report,
-            )?;
-            let at = self.done.saturating_add(reader.offset());
-            self.progress.at(what, at, false);
+                Ok(Step::Entry(e)) => {
+                    listed.see(e.path.bytes());
+                    put(
+                        self.target,
+                        &e,
+                        holes,
+                        &mut |out| reader.data(out),
+                        &mut self.later,
+                        &mut self.report,
+                    )?;
+                    let at = self.done.saturating_add(reader.offset());
+                    self.progress.at(what, at, false);
+                }
+            }
         }
     }
 
+    /// How the set ended, and what LISTED has that didn't come.
     fn set_end(
         &mut self,
         end: Result<SetEnd, SetDamage>,
         listed: &Listing,
         star: Option<&Sockets>,
     ) {
+        // autorewritten
         let damaged = end.is_err();
         match end {
-            Ok(end) => {
+            Ok(SetEnd { split_links, notes }) => {
                 self.report.counts.sets += 1;
-                for link in end.split_links {
+                for link in split_links {
                     split_link(&link.names, link.nlink.into(), &mut self.report);
                 }
-                for text in end.notes {
+                for text in notes {
                     self.report.note(Item::general(Code::Records, text));
                 }
             }
@@ -282,11 +325,9 @@ impl Run<'_> {
         }
         for (is_loss, item) in listed.unseen(damaged, star) {
             // A piece of a name is no path that a list could have.
-            let path = item
-                .path
-                .as_ref()
-                .filter(|_| item.code != Code::NewlineName);
-            if let Some(Ok(path)) = path.map(|p| RelPath::clean(p)) {
+            let is_path = item.code != Code::NewlineName;
+            let path = item.path.as_deref().filter(|_| is_path);
+            if let Some(Ok(path)) = path.map(RelPath::clean) {
                 self.later.missing(path);
             }
             if is_loss {
@@ -296,38 +337,93 @@ impl Run<'_> {
             }
         }
     }
+}
 
-    /// One big file, its data from COPY.
+/// One big file.
+impl Run<'_> {
+    /// Makes B, its data from COPY, and compares them with what slice 0 says.
     fn big(
         &mut self,
         b: &BigFile,
         what: &str,
         copy: &mut dyn FnMut(&mut dyn DataSink) -> Result<BigEnd, DataError>,
     ) -> Result<(), Stopped> {
-        let info = &b.info;
-        let name = no_slash(&info.name);
+        // autorewritten
+        let Some(e) = self.big_entry(&b.info) else {
+            return Ok(());
+        };
+        // `None` if it could be linked to, or copied from, an earlier name:
+        // then nobody asks for its own data.
+        let mut copied = None;
+        let mut fill = |out: &mut dyn DataSink| {
+            let end = copy(&mut Watched {
+                out,
+                progress: self.progress,
+                what,
+                done: self.done,
+            });
+            copied = Some(end.clone());
+            Ok(DataEnd {
+                bytes: end?.bytes,
+                ..DataEnd::default()
+            })
+        };
+        let files = self.report.counts.files;
+        let made = put(
+            self.target,
+            &e,
+            Holes::of_big(b),
+            &mut fill,
+            &mut self.later,
+            &mut self.report,
+        )?;
+        let is_file = e.has_data;
+        if !made || !is_file {
+            return Ok(());
+        }
+        // `put` counted it among the sets' files.
+        let counts = &mut self.report.counts;
+        counts.big_files += counts.files - files;
+        counts.files = files;
+        self.bigs.add(&b.info, &e.path);
+        match copied {
+            None => {}
+            // On the report as damaged.
+            Some(Err(_)) => self.later.links_mut().forget(&e.path),
+            Some(Ok(end)) => self.compare(&b.info, &e.path, &end),
+        }
+        Ok(())
+    }
+
+    /// The big file that INFO describes.  `None`: it can't be made, and that
+    /// is on the report.
+    fn big_entry(&mut self, info: &Slice0) -> Option<Entry> {
+        // autorewritten
         let path = match RelPath::clean(&info.name) {
-            Ok(p) => p,
-            Err(e) => {
-                self.report.incomplete(Item::about(Code::BadName, name, e));
-                return Ok(());
+            Ok(path) => path,
+            Err(why) => {
+                self.report
+                    .incomplete(Item::about(Code::BadName, no_slash(&info.name), why));
+                return None;
             }
         };
-        let holes = Holes::of_big(b);
-        let kind = match info.mode & 0o170_000 {
-            0o040_000 => Kind::Dir,
-            0o100_000 => Kind::File,
+        let is_file = match info.mode & 0o170_000 {
+            0o100_000 => true,
+            0o040_000 => false,
             _ => {
                 self.report.incomplete(no_data(info));
-                return Ok(());
+                return None;
             }
         };
-        let is_file = kind == Kind::File;
         let file = self.bigs.file(info).filter(|_| is_file);
-        let first = self.later.links().name(file, 0).cloned();
-        let e = Entry {
-            path: path.clone(),
-            kind: first.map_or(kind, |to| Kind::HardLink { to }),
+        let kind = match self.later.links().name(file, 0) {
+            Some(first) => Kind::HardLink { to: first.clone() },
+            None if is_file => Kind::File,
+            None => Kind::Dir,
+        };
+        Some(Entry {
+            path,
+            kind,
             file,
             has_data: is_file,
             uid: info.uid,
@@ -338,57 +434,24 @@ impl Run<'_> {
             xattrs: Vec::new(),
             acl_access: Vec::new(),
             acl_default: Vec::new(),
-            size: None, // compared here, under a code of its own
-        };
-        // Asked for unless it could be linked to, or copied from, an earlier
-        // name.
-        let (mut asked, mut end) = (false, None);
-        let files = self.report.counts.files;
-        let (done, progress) = (self.done, &mut *self.progress);
-        let mut fill = |out: &mut dyn DataSink| {
-            asked = true;
-            let mut out = Watched {
-                out,
-                progress: &mut *progress,
-                what,
-                done,
-            };
-            let got = copy(&mut out)?;
-            end = Some(got);
-            Ok(DataEnd {
-                bytes: got.bytes,
-                ..DataEnd::default()
-            })
-        };
-        let (later, report) = (&mut self.later, &mut self.report);
-        let made = put(self.target, &e, holes, &mut fill, later, report)?;
-        if !is_file || !made {
-            return Ok(());
-        }
-        let counts = &mut self.report.counts;
-        counts.big_files += counts.files - files;
-        counts.files = files;
-        self.bigs.add(info, &path);
-        if !asked {
-            return Ok(());
-        }
-        let Some(end) = end else {
-            // Damaged, and on the report as that.
-            self.later.links_mut().forget(&path);
-            return Ok(());
-        };
-        let text = info.differs(&end);
+            size: None, // `compare` does it, under a code of its own
+        })
+    }
+
+    /// Compares the data that came to PATH, which END sums up, with what INFO
+    /// says of them.
+    fn compare(&mut self, info: &Slice0, path: &RelPath, end: &BigEnd) {
+        // autorewritten
         if info.md5.is_none() {
             self.report
                 .note(Item::about(Code::Records, path.bytes(), NO_MD5));
         }
-        if let Some(text) = text {
+        if let Some(text) = info.differs(end) {
             // The next name's own slices may be better.
-            self.later.links_mut().forget(&path);
+            self.later.links_mut().forget(path);
             self.report
                 .incomplete(Item::about(Code::Mismatch, path.bytes(), text));
         }
-        Ok(())
     }
 }
 
@@ -405,6 +468,7 @@ impl DataSink for Watched<'_> {
         self.progress.at(self.what, self.done, false);
         self.out.data(buf)
     }
+
     fn hole(&mut self, len: u64) -> Result<(), set::SinkError> {
         self.out.hole(len)
     }

@@ -25543,6 +25543,18 @@ fn xattr_on_is_attributes_in_directories() {
     }
 }
 
+/// A dataset that only a disk left out hid isn't hidden here: no note says
+/// that it comes back empty.
+#[test]
+fn what_a_disk_left_out_hid_is_not_said_to_be_empty() {
+    let mut v = freebsd_zfs_with(&[("/d", "zroot/d")], &[("zroot/d", &[("mountpoint", "/d")], &[])]);
+    let over = crate::json::parse(r#"{"target": "/d", "source": "/dev/vtbd9p1", "device": "vtbd9p1", "fstype": "ufs", "options": "rw"}"#).unwrap();
+    at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap().push(over);
+    let b = freebsd_plan(&v);
+    assert!(!b.notes.iter().any(|n| n.contains("was hidden when")), "{:?}", b.notes);
+    assert!(words(&b, Stage::Mount).contains("zfs mount zroot/d\n"), "{}", words(&b, Stage::Mount));
+}
+
 /// BSD night Z's w70: a disk that a `zpool replace` or `zpool detach` took out
 /// of a pool keeps its label, and close looked for the pool there: "the disks
 /// don't show it done: not done (not made: /dev/vtbd3)", with all restored.

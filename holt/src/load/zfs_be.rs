@@ -859,16 +859,18 @@ impl Builder<'_> {
 
     /// `Mounted`, worked out once: each dataset asks, and a server has
     /// thousands.
+    /// The source's mounts but those of a disk left out: they cover nothing
+    /// here, as the restore puts their files where they would be seen.
+    pub(crate) fn mounts_here(&self) -> Vec<Value> {
+        let here = |m: &&Value| s(m, "device").is_none_or(|d| self.names.src_of_path(&d).is_some());
+        self.layout.arr(&["storage", "mounts"]).iter().filter(here).cloned().collect()
+    }
+
     fn mounted(&self) -> &Mounted {
         self.zfs_mounted.get_or_init(|| {
             let mut hidden = std::collections::HashSet::new();
             if self.fam == Some(crate::other::Family::FreeBsd) {
-                // (What a disk left out had mounted covers nothing here:
-                // the restore puts its files where they would be seen.)
-                let mounts: Vec<Value> = self.layout.arr(&["storage", "mounts"]).iter()
-                    .filter(|m| s(m, "device").is_none_or(|d| self.names.src_of_path(&d).is_some()))
-                    .cloned().collect();
-                for (m, _) in crate::other::freebsd::hidden_mounts(&mounts) {
+                for (m, _) in crate::other::freebsd::hidden_mounts(&self.mounts_here()) {
                     hidden.extend(s(m, "source").zip(s(m, "target")));
                 }
             }

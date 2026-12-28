@@ -11602,7 +11602,8 @@ impl Builder<'_> {
                 let pool = source.split('/').next().unwrap_or_default();
                 m.get_str("fstype") != Some("zfs") || self.pools.contains(&self.zname(pool))
             };
-            let hidden = crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]));
+            let mounts = self.mounts_here();
+            let hidden = crate::other::freebsd::hidden_mounts(&mounts);
             let said: Vec<String> = hidden.into_iter().filter(|(m, _)| here(m)).map(crate::other::freebsd::hidden_text).collect();
             self.notes.extend(said);
             return;

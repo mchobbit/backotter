@@ -141,13 +141,9 @@ impl Builder<'_> {
             let why = format!(
                 "{name}: the restored key file {path} must be the key it was made with"
             );
-            out.push(if linux {
-                Cmd::new(&["sh", "-c", &script]).why(why)
-            } else {
-                Cmd::new(&["sh", "-c", &format!("( {script} ) || :")])
-                    .warns()
-                    .why(why)
-            });
+            let script = if linux { script } else { format!("( {script} ) || :") };
+            let c = Cmd::new(&["sh", "-c", &script]).why(why);
+            out.push(if linux { c } else { c.warns() });
         }
         out
     }

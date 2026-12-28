@@ -76,95 +76,83 @@ fn entry_json(e: &Entry) -> Value {
         .build()
 }
 
-/// TEXT, the file's contents.  Each entry is checked as config.json's
-/// hooks are (a name, a command whose first word is an absolute path or a
-/// bare name, a timeout in range).
+/// The entries in TEXT, the file's contents.  One that is wrong refuses them
+/// all.
 ///
 /// # Errors
 ///
 /// Why it isn't such a file.
 pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
-    let v = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
-    let Some(o) = v.as_object() else {
-        return Err("not an object".into());
-    };
-    if let Some((k, _)) = o
-        .iter()
-        .find(|(k, _)| !matches!(k.as_str(), "format" | "schema" | "hooks"))
-    {
-        return Err(format!("unknown key {k:?}"));
-    }
-    if v.get_str("format") != Some(FORMAT)
-        || v.get("schema").and_then(Value::as_u64) != Some(SCHEMA)
-    {
+    // autorewritten
+    let file = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
+    only_keys(&file, &["format", "schema", "hooks"])?;
+    if file.get_str("format") != Some(FORMAT) || file.get_u64("schema") != Some(SCHEMA) {
         return Err(format!("not {FORMAT} schema {SCHEMA}"));
     }
-    let list = v
-        .get("hooks")
-        .and_then(Value::as_array)
-        .ok_or("no hooks list")?;
-    list.iter()
+    let hooks = file.get_arr("hooks").ok_or("no hooks list")?;
+    hooks
+        .iter()
         .enumerate()
-        .map(|(i, e)| entry(e).map_err(|why| format!("hooks[{i}]: {why}")))
+        .map(|(i, hook)| entry(hook).map_err(|why| format!("hooks[{i}]: {why}")))
         .collect()
 }
 
-fn entry(e: &Value) -> Result<Entry, String> {
-    let Some(o) = e.as_object() else {
-        return Err("not an object".into());
-    };
-    if let Some((k, _)) = o
+/// Refuses V unless it is an object with no keys but KNOWN.
+fn only_keys(v: &Value, known: &[&str]) -> Result<(), String> {
+    let members = v.as_object().ok_or("not an object")?;
+    match members
         .iter()
-        .find(|(k, _)| !matches!(k.as_str(), "name" | "post" | "timeout_s" | "run" | "group"))
+        .find(|(key, _)| !known.contains(&key.as_str()))
     {
-        return Err(format!("unknown key {k:?}"));
+        Some((key, _)) => Err(format!("unknown key {key:?}")),
+        None => Ok(()),
     }
-    let run = e.get_str("run").unwrap_or("");
-    if run.is_empty() || run.chars().any(|c| c.is_control() || c == '/') {
-        return Err("no run stamp".into());
+}
+
+fn entry(v: &Value) -> Result<Entry, String> {
+    // autorewritten
+    only_keys(v, &["name", "post", "timeout_s", "run", "group"])?;
+    let run = v
+        .get_str("run")
+        .filter(|stamp| !stamp.is_empty() && !stamp.contains(|c: char| c.is_control() || c == '/'))
+        .ok_or("no run stamp")?;
+    let group = v.get("group").map(group).transpose()?;
+
+    // The rest is checked as config.json's hooks are, by their own reader: a
+    // name, a command whose first word is an absolute path or a bare name, a
+    // timeout in range.  It refuses a hook with neither pre nor post, but an
+    // entry may have no post while its pre runs: a stand-in for that pre,
+    // which is never run, gets it through.
+    let mut as_hook = Obj::new();
+    for key in ["name", "post", "timeout_s"] {
+        as_hook.put_some(key, v.get(key).cloned());
     }
-    let group = match e.get("group") {
-        None => None,
-        Some(g) => Some(group(g)?),
-    };
-    // The same checks as config.json's, through its own reader (a running
-    // pre's entry with no post checked as a hook with a pre).
-    let as_hook = Obj::new()
-        .set_some("name", e.get("name").cloned())
-        .set_some("post", e.get("post").cloned())
-        .set_some(
-            "pre",
-            (e.get("post").is_none() && group.is_some())
-                .then(|| Value::from(vec!["/".to_string()])),
-        )
-        .set_some("timeout_s", e.get("timeout_s").cloned())
-        .build();
-    let h = config::hook(&as_hook, "it")?;
-    if h.post.is_none() && group.is_none() {
-        return Err("no post".into());
+    if group.is_some() && v.get("post").is_none() {
+        as_hook.put("pre", vec!["/"]);
     }
+    let hook = config::hook(&as_hook.build(), "it")?;
+
     Ok(Entry {
-        name: h.name,
-        post: h.post,
-        timeout_s: h.timeout_s,
+        name: hook.name,
+        post: hook.post,
+        timeout_s: hook.timeout_s,
         run: run.to_string(),
         group,
     })
 }
 
-fn group(g: &Value) -> Result<Group, String> {
-    let ok = g.as_object().is_some_and(|o| {
-        o.iter()
-            .all(|(k, _)| matches!(k.as_str(), "pgid" | "start"))
-    });
-    let pgid = g
-        .get("pgid")
-        .and_then(Value::as_u64)
+fn group(v: &Value) -> Result<Group, String> {
+    // autorewritten
+    let keys_ok = only_keys(v, &["pgid", "start"]).is_ok();
+    // The next run kills this group, as root: never group 1, init's, and
+    // never another one a number too big for a pgid would wrap round to.
+    let pgid = v
+        .get_u64("pgid")
         .and_then(|n| i32::try_from(n).ok())
-        .filter(|n| *n > 1);
-    match (ok, pgid, g.get("start").and_then(Value::as_u64)) {
-        (true, Some(pgid), Some(start)) => Ok(Group { pgid, start }),
-        _ => Err("group: {\"pgid\": a process group past 1, \"start\": its leader's start}".into()),
+        .filter(|&n| n > 1);
+    match (pgid, v.get_u64("start")) {
+        (Some(pgid), Some(start)) if keys_ok => Ok(Group { pgid, start }),
+        _ => Err(r#"group: {"pgid": a process group past 1, "start": its leader's start}"#.into()),
     }
 }
 

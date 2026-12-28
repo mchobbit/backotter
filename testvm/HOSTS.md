@@ -706,7 +706,12 @@ other sessions' runs.
      target list --installed` shows on Copland, with rustfmt and clippy in every toolchain
      (`for t in $(rustup toolchain list | cut -d' ' -f1); do rustup
      component add rustfmt clippy --toolchain $t; done`). Only Chopin had
-     rustfmt until 2026-11-30, when all five hosts got it.
+     rustfmt until 2026-11-30, when all five hosts got it. Seen 2026-12-28:
+     1.95.0 has no clippy on Cage and Czerny, so the lint audit leaves them
+     out, and no rust-src on Clementi, where the first OpenBSD or DragonFly
+     cross build downloads it.
+   - 1.94.1 stays on every host while Haiku's packaged Rust is that old:
+     gate:holt and gate:rescue check with it too (their haiku step).
    - For OtterGrind2 (docs/design/ottergrind2.md §7.3; OG2-1, 2026-12-21,
      on all six grind hosts): `nightly-2026-10-31` with llvm-tools (and
      miri, rust-src on Chopin and Cinqcent); `cargo +1.95.0 install --locked

@@ -115,6 +115,156 @@ pub struct Media {
     pub notes: Vec<Item>,
 }
 
+/// A number as Mondo writes it: digits alone, no sign.  Leading zeros pass.
+fn parse<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
+    if !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(b).ok()?.parse().ok()
+}
+
+/// Numbers that aren't there; hostile ones can leave four billion out.
+#[derive(Default)]
+struct Gaps {
+    count: u64,
+    shown: Vec<String>,
+}
+
+impl Gaps {
+    /// FROM up to and without TO; nothing if there's nothing between.
+    fn add(&mut self, from: u64, to: u64) {
+        // autorewritten
+        if from >= to {
+            return;
+        }
+        self.count += to - from;
+        let last = to - 1;
+        match self.shown.len() {
+            0..10 if from == last => self.shown.push(from.to_string()),
+            0..10 => self.shown.push(format!("{from} to {last}")),
+            10 => self.shown.push("and more".into()),
+            _ => {}
+        }
+    }
+
+    fn show(&self) -> String {
+        self.shown.join(", ")
+    }
+
+    fn refuse(&self, code: &'static str, what: &str) -> Result<(), Refusal> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let text = format!("these {what} are missing: {}", self.show());
+        Err(Refusal::new(code, text))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum List {
+    Files,
+    Xattrs,
+    Acls,
+}
+
+/// What the media hold, by number.
+#[derive(Default)]
+struct Found {
+    sets: BTreeMap<u32, (Format, Option<Codec>, Place)>,
+    /// By the big file's number, then the slice's.
+    slices: BTreeMap<u32, BTreeMap<u32, (Option<Codec>, Place)>>,
+    /// No number: the big files'.
+    lists: HashMap<(List, Option<u32>), Place>,
+}
+
+/// What a file in `archives/` is, by its name.
+#[derive(Debug, PartialEq, Eq)]
+enum Name<'a> {
+    /// Number, format, suffix.
+    Set(u32, Format, &'a str),
+    /// `.tar.bz2`, from before Mondo 1.12.
+    OldSet,
+    List(List, Option<u32>),
+    /// The file's number, the slice's, the suffix.
+    Slice(u32, u32, &'a str),
+    /// Mondo's too, and not needed.
+    Other,
+    Unknown,
+}
+
+impl<'a> Name<'a> {
+    fn of(name: &'a str) -> Self {
+        Self::known(name).unwrap_or(Self::Unknown)
+    }
+
+    fn known(name: &'a str) -> Option<Self> {
+        // autorewritten
+        if matches!(
+            name,
+            "THIS-CD-NUMBER"
+                | "SERIAL-STRING"
+                | "NOT-THE-LAST"
+                | "filelist.full.gz"
+                | "filelist.full"
+                | "biggielist.txt"
+                | "mondoarchive.log"
+        ) {
+            return Some(Self::Other);
+        }
+        if let Some(rest) = name.strip_prefix("slice-") {
+            return Self::slice(rest);
+        }
+        if let Some(n) = name.strip_prefix("filelist.") {
+            return Some(Self::List(List::Files, Some(Self::number(n, 1)?)));
+        }
+        for (prefix, kind) in [("xattr_list.", List::Xattrs), ("acl_list.", List::Acls)] {
+            if let Some(rest) = name.strip_prefix(prefix) {
+                let n = match rest.strip_suffix(".gz")? {
+                    "big" => None,
+                    n => Some(Self::number(n, 1)?),
+                };
+                return Some(Self::List(kind, n));
+            }
+        }
+        let (n, rest) = name.split_once('.')?;
+        let n = Self::number(n, 1)?;
+        // Level 0 leaves a dot at the end, which some file systems drop.
+        let (format, suffix) = rest.split_once('.').unwrap_or((rest, ""));
+        match format {
+            "afio" => Some(Self::Set(n, Format::Afio, suffix)),
+            "star" => Some(Self::Set(n, Format::Star, suffix)),
+            "tar" => Some(Self::OldSet),
+            "mondoarchive" if suffix == "log" => Some(Self::Other),
+            _ => None,
+        }
+    }
+
+    /// `0000001.00002.dat.gz`: what follows `slice-`.
+    fn slice(rest: &'a str) -> Option<Self> {
+        let mut words = rest.splitn(4, '.');
+        let file = Self::number(words.next()?, 7)?;
+        let part = Self::number(words.next()?, 5)?;
+        if words.next()? != "dat" {
+            return None;
+        }
+        // As with the sets, the dot can be there without a suffix.
+        Some(Self::Slice(file, part, words.next().unwrap_or_default()))
+    }
+
+    /// The number S, filled up with zeros to WIDTH digits.  With more or
+    /// fewer zeros it's none, or two names would be one set.
+    fn number(s: &str, width: usize) -> Option<u32> {
+        let n: u32 = parse(s.as_bytes())?;
+        (format!("{n:0width$}") == s).then_some(n)
+    }
+}
+
+fn twice(what: &str, a: &Place, b: &Place, discs: &[Medium]) -> Refusal {
+    let show = |p: &Place| format!("{} on medium {}", p.rel, discs[p.medium].number);
+    let text = format!("{what} is there twice: {} and {}", show(a), show(b));
+    Refusal::new("set_twice", text)
+}
+
 impl Media {
     /// The media in DIRS, in any order.
     ///
@@ -858,147 +1008,6 @@ fn small_file(top: &Path, rel: &str) -> io::Result<Vec<u8>> {
     let mut b = Vec::new();
     Range::whole(Arc::new(src)).read_to_end(&mut b)?;
     Ok(b)
-}
-
-fn twice(what: &str, a: &Place, b: &Place, discs: &[Medium]) -> Refusal {
-    let show = |p: &Place| format!("{} on medium {}", p.rel, discs[p.medium].number);
-    let text = format!("{what} is there twice: {} and {}", show(a), show(b));
-    Refusal::new("set_twice", text)
-}
-
-/// A number as Mondo writes it: digits, no more of them than needed.
-fn parse<T: std::str::FromStr>(b: &[u8]) -> Option<T> {
-    if !b.iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    std::str::from_utf8(b).ok()?.parse().ok()
-}
-
-/// Numbers that aren't there; hostile ones can leave four billion out.
-#[derive(Default)]
-struct Gaps {
-    count: u64,
-    shown: Vec<String>,
-}
-
-impl Gaps {
-    /// FROM up to and without TO; nothing if there's nothing between.
-    fn add(&mut self, from: u64, to: u64) {
-        if from >= to {
-            return;
-        }
-        self.count += to - from;
-        if self.shown.len() < 10 {
-            self.shown.push(match to - from {
-                1 => format!("{from}"),
-                _ => format!("{from} to {}", to - 1),
-            });
-        } else if self.shown.len() == 10 {
-            self.shown.push("and more".into());
-        }
-    }
-
-    fn show(&self) -> String {
-        self.shown.join(", ")
-    }
-
-    fn refuse(&self, code: &'static str, what: &str) -> Result<(), Refusal> {
-        if self.count == 0 {
-            return Ok(());
-        }
-        let text = format!("these {what} are missing: {}", self.show());
-        Err(Refusal::new(code, text))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum List {
-    Files,
-    Xattrs,
-    Acls,
-}
-
-/// What the media hold, by number.
-#[derive(Default)]
-struct Found {
-    sets: BTreeMap<u32, (Format, Option<Codec>, Place)>,
-    slices: BTreeMap<u32, BTreeMap<u32, (Option<Codec>, Place)>>,
-    /// No number: the big files'.
-    lists: HashMap<(List, Option<u32>), Place>,
-}
-
-/// What a file in `archives/` is, by its name.
-#[derive(Debug, PartialEq, Eq)]
-enum Name<'a> {
-    /// Number, format, suffix.
-    Set(u32, Format, &'a str),
-    /// `.tar.bz2`, from before Mondo 1.12.
-    OldSet,
-    List(List, Option<u32>),
-    /// The file's number, the slice's, the suffix.
-    Slice(u32, u32, &'a str),
-    /// Mondo's too, and not needed.
-    Other,
-    Unknown,
-}
-
-impl<'a> Name<'a> {
-    fn of(name: &'a str) -> Self {
-        Self::known(name).unwrap_or(Self::Unknown)
-    }
-
-    fn known(name: &'a str) -> Option<Self> {
-        // No leading zeros, or two names would be one set.
-        let number = |s: &str| {
-            let n: u32 = parse(s.as_bytes())?;
-            (n.to_string() == s).then_some(n)
-        };
-        let padded = |s: &str, width| {
-            let n: u32 = parse(s.as_bytes())?;
-            (format!("{n:0width$}") == s).then_some(n)
-        };
-        if let "THIS-CD-NUMBER" | "SERIAL-STRING" | "NOT-THE-LAST" | "filelist.full.gz"
-        | "filelist.full" | "biggielist.txt" | "mondoarchive.log" = name
-        {
-            return Some(Self::Other);
-        }
-        if let Some(rest) = name.strip_prefix("slice-") {
-            let (file, rest) = rest.split_once('.')?;
-            let (part, rest) = rest.split_once('.')?;
-            let suffix = rest.strip_prefix("dat")?;
-            let suffix = match suffix.strip_prefix('.') {
-                Some(s) => s,
-                None if suffix.is_empty() => "",
-                None => return None,
-            };
-            return Some(Self::Slice(padded(file, 7)?, padded(part, 5)?, suffix));
-        }
-        if let Some(n) = name.strip_prefix("filelist.") {
-            return Some(Self::List(List::Files, Some(number(n)?)));
-        }
-        for (prefix, kind) in [("xattr_list.", List::Xattrs), ("acl_list.", List::Acls)] {
-            if let Some(n) = name.strip_prefix(prefix) {
-                return Some(Self::List(
-                    kind,
-                    match n.strip_suffix(".gz")? {
-                        "big" => None,
-                        n => Some(number(n)?),
-                    },
-                ));
-            }
-        }
-        let (n, rest) = name.split_once('.')?;
-        let n = number(n)?;
-        // Level 0 leaves a dot at the end, which some file systems drop.
-        let (format, suffix) = rest.split_once('.').unwrap_or((rest, ""));
-        match format {
-            "afio" => Some(Self::Set(n, Format::Afio, suffix)),
-            "star" => Some(Self::Set(n, Format::Star, suffix)),
-            "tar" => Some(Self::OldSet),
-            "mondoarchive" => (suffix == "log").then_some(Self::Other),
-            _ => None,
-        }
-    }
 }
 
 /// Holds a small file whole.

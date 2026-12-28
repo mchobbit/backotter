@@ -25,10 +25,10 @@
 //! clean shutdown leaves them (`flags_cmd`: `.fsckme.flg` removed,
 //! `.XLOADED` false); an offline dump's are restored as they are.
 
+use super::RUN_DIR;
 use super::commands::{Builder, Cmd, log_copy};
 use crate::easyos::{BOOTX64, ESP_AT, INITRD, LIMINE_CONF, TEMPWORK, UPPER};
 use crate::json::Value;
-use super::RUN_DIR;
 
 /// Where the boot stage's log goes: the working partition's root, beside
 /// the working directory (EasyOS's /mnt/<dev>/bko-holt), never in the
@@ -39,13 +39,15 @@ pub const LOG_IN_WKG: &str = "bko-holt";
 pub fn of(layout: &Value) -> Option<&Value> {
     layout
         .at(&["boot", "easyos"])
-        .filter(|v| v.as_object().is_some())
+        .filter(|e| e.as_object().is_some())
 }
 
+/// V's string K.
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
+/// The strings in the array V; anything else in it is passed over.
 fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
@@ -57,26 +59,26 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 
 /// boot.easyos's partition of ROLE (esp, wkg).
 pub fn part<'a>(e: &'a Value, role: &str) -> Option<&'a Value> {
-    e.get("partitions")
-        .and_then(Value::as_array)?
+    e.get_arr("partitions")?
         .iter()
-        .find(|x| x.get("role").and_then(Value::as_str) == Some(role))
+        .find(|p| p.get_str("role") == Some(role))
 }
 
 /// Where the working partition is in the tree, as the dump has it, when it
 /// is one load can put in a path: /mnt/<a kernel name>.
 pub fn wkg_at(e: &Value) -> Option<String> {
-    let at = part(e, "wkg").and_then(|p| s(p, "at"))?;
-    let n = at.strip_prefix("/mnt/")?;
-    crate::sys::safe_name(n, b"-_").then_some(at)
+    let at = part(e, "wkg")?.get_str("at")?;
+    let name = at.strip_prefix("/mnt/")?;
+    crate::sys::safe_name(name, b"-_").then(|| at.to_string())
 }
 
-/// The working directory as the dump has it ("" or a relative path).
+/// The working directory as the dump has it ("" or a relative path), when
+/// it is one load can put in a path.
 fn wkg_dir(e: &Value) -> Option<String> {
-    let d = s(e, "wkg_dir")?;
-    (crate::puppy::safe_rel(&d) && !d.starts_with('/')).then_some(d)
+    s(e, "wkg_dir").filter(|dir| !dir.starts_with('/') && crate::puppy::safe_rel(dir))
 }
 
+/// REL in the working directory DIR, from the working partition's root.
 fn in_tree(dir: &str, rel: &str) -> String {
     if dir.is_empty() {
         rel.to_string()
@@ -89,21 +91,37 @@ fn in_tree(dir: &str, rel: &str) -> String {
 /// directory's initrd (`crate::other::restored_marker`; each distinct path
 /// made once and kept for the process).
 pub fn marker(layout: &Value) -> &'static str {
+    // autorewritten
+    use std::collections::BTreeSet;
     use std::sync::Mutex;
-    static MADE: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    static MADE: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
+
     let e = of(layout);
     let at = e.and_then(wkg_at).unwrap_or_else(|| "/mnt".into());
     let dir = e.and_then(wkg_dir).unwrap_or_default();
-    let want = format!("{}/{}", at.trim_start_matches('/'), in_tree(&dir, INITRD));
+    let path = format!("{}/{}", at.trim_start_matches('/'), in_tree(&dir, INITRD));
+
     let Ok(mut made) = MADE.lock() else {
         return "mnt";
     };
-    if let Some(m) = made.iter().find(|m| **m == want) {
-        return m;
+    if let Some(known) = made.get(path.as_str()) {
+        return known;
     }
-    let m: &'static str = Box::leak(want.into_boxed_str());
-    made.push(m);
-    m
+    let new: &'static str = Box::leak(path.into_boxed_str());
+    made.insert(new);
+    new
+}
+
+/// Whether the dump says the working partition's root had no lost+found
+/// (an older dump doesn't say).
+fn no_lost_found(e: &Value) -> bool {
+    e.bool_at(&["wkg", "root_lost_found"]) == Some(false)
+}
+
+/// Whether the dump is of a running EasyOS (boot.easyos.live): its
+/// snapshot then holds the running flags (`flags_cmd`).
+fn live(e: &Value) -> bool {
+    e.get_bool("live") == Some(true)
 }
 
 /// A file the boot stage's check wants: its path in the tree, its size and
@@ -130,11 +148,6 @@ pub struct Want {
     pub whiteouts: String,
 }
 
-/// Whether the dump says the working partition's root had no lost+found.
-fn no_lost_found(e: &Value) -> bool {
-    e.at(&["wkg", "root_lost_found"]) == Some(&Value::Bool(false))
-}
-
 /// The mark the format stage leaves when it made the working partition's
 /// ext4 (`easyos_format_mark`), in `RUN_DIR` (gone at a reboot).
 pub(crate) fn lost_found_mark() -> String {
@@ -152,12 +165,6 @@ pub(crate) fn lost_found_cmd(dir: &str, mark: &str) -> String {
     format!(
         "m={m}; [ -e \"$m\" ] || exit 0; d={d}; if [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ \"$(stat -c %u:%g:%a \"$d\")\" = 0:0:700 ] && [ -z \"$(ls -A \"$d\")\" ]; then rmdir \"$d\"; elif [ -e \"$d\" ] || [ -L \"$d\" ]; then echo \"easyos: $d isn't mke2fs's empty lost+found: left\" >&2; fi; rm -f \"$m\""
     )
-}
-
-/// Whether the dump is of a running EasyOS (boot.easyos.live): its
-/// snapshot then holds the running flags (`flags_cmd`).
-fn live(e: &Value) -> bool {
-    e.get("live") == Some(&Value::Bool(true))
 }
 
 /// Where `flags_cmd` keeps the times it puts back, in `RUN_DIR` (gone at a
@@ -283,7 +290,8 @@ fi
 /// dump, so a different count is no mismatch).
 pub fn check_script(t: &str, w: &Want) -> String {
     let q = super::shell_quote;
-    let line = |kind: &str, f: &WantFile| format!("{kind} {} {} {}\n", q(&f.path), q(&f.size), q(&f.sha));
+    let line =
+        |kind: &str, f: &WantFile| format!("{kind} {} {} {}\n", q(&f.path), q(&f.size), q(&f.sha));
     let files: String = w.files.iter().map(|f| line("wf", f)).collect();
     let esp: String = w.esp.iter().map(|f| line("ef", f)).collect();
     format!(
@@ -316,13 +324,21 @@ echo "easyos: the working partition has the kernel, the initrd and the sfs as th
         upper = UPPER,
         work = TEMPWORK,
         nesp = w.esp.len(),
-        wo = if w.whiteouts.is_empty() { "?" } else { &w.whiteouts },
+        wo = if w.whiteouts.is_empty() {
+            "?"
+        } else {
+            &w.whiteouts
+        },
     )
 }
 
 /// boot.easyos's check wants (`check_script`).
 pub fn want(e: &Value) -> Want {
-    let num = |v: Option<&Value>| v.and_then(Value::as_u64).map(|n| n.to_string()).unwrap_or_default();
+    let num = |v: Option<&Value>| {
+        v.and_then(Value::as_u64)
+            .map(|n| n.to_string())
+            .unwrap_or_default()
+    };
     let ok = |p: &str| crate::puppy::safe_rel(p) && !p.is_empty();
     let wf = |v: Option<&Value>| -> Option<WantFile> {
         let v = v.filter(|v| !v.is_null())?;
@@ -434,8 +450,10 @@ impl Builder<'_> {
             .and_then(|x| s(x, "device"))
             .and_then(|d| self.names.dev(&d))?;
         let made = format.iter().any(|c| {
-            matches!(c.argv.first().map(String::as_str), Some("mke2fs" | "mkfs.ext4"))
-                && c.argv.contains(&node)
+            matches!(
+                c.argv.first().map(String::as_str),
+                Some("mke2fs" | "mkfs.ext4")
+            ) && c.argv.contains(&node)
         });
         made.then(|| {
             Cmd::new(&["sh", "-c", &format!("mkdir -p {RUN_DIR} && printf '%s\\n' {} > {}", super::shell_quote(&node), super::shell_quote(&lost_found_mark()))])
@@ -469,12 +487,23 @@ impl Builder<'_> {
             return None;
         }
         let (at, dir) = (wkg_at(e)?, wkg_dir(e)?);
-        let shown = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        let shown = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
         let what = format!(
             "EasyOS: dumped running, so the restored working directory's running flags are reset as a clean shutdown leaves them: {shown}.fsckme.flg removed (rc.sysinit's: else the restored first boot is one after an improper shutdown, and e2fsck -p -f makes a lost+found the source's ext4 hasn't), unless it asks for a check (REQUEST); {shown}.XLOADED's true written false in place (xwin's: else the restored first X start waits on its 30-second \"X exited uncleanly\" dialog); their times, the working directory's and every other file kept as the backup has them"
         );
         self.notes.push(what.clone());
-        Some(Cmd::new(&["sh", "-c", &flags_cmd(&format!("{}{at}", self.opts.target), &dir, &shown)]).why(what))
+        Some(
+            Cmd::new(&[
+                "sh",
+                "-c",
+                &flags_cmd(&format!("{}{at}", self.opts.target), &dir, &shown),
+            ])
+            .why(what),
+        )
     }
 
     /// The FAT's mount options for the restore: those of ownership and mode
@@ -500,7 +529,10 @@ impl Builder<'_> {
                 s(m, "options").unwrap_or_default(),
                 s(m, "super_options").unwrap_or_default()
             );
-            for o in all.split(',').filter(|o| OWNER.iter().any(|k| o.starts_with(k))) {
+            for o in all
+                .split(',')
+                .filter(|o| OWNER.iter().any(|k| o.starts_with(k)))
+            {
                 if !kept.iter().any(|k| k == o) {
                     kept.push(o.to_string());
                 }
@@ -538,7 +570,8 @@ impl Builder<'_> {
         }
         for (role, what) in ROLES {
             let Some(p) = part(e, role) else {
-                self.problems.push(format!("EasyOS: the dump has no {what}"));
+                self.problems
+                    .push(format!("EasyOS: the dump has no {what}"));
                 continue;
             };
             // The image's geometry: the FAT as it was, the working
@@ -556,7 +589,10 @@ impl Builder<'_> {
                     }
                 }
             }
-            if let (Some(was), Some(n)) = (p.get("start_bytes").and_then(Value::as_u64), now("start_bytes")) {
+            if let (Some(was), Some(n)) = (
+                p.get("start_bytes").and_then(Value::as_u64),
+                now("start_bytes"),
+            ) {
                 if was != n {
                     self.problems.push(format!("EasyOS: {what} ({dev}) would start at byte {n} instead of the image's {was}"));
                 }
@@ -616,8 +652,18 @@ impl Builder<'_> {
             return;
         }
         for (b, h, what, gap) in [
-            (a.get("mbr_code_b64"), a.get("mbr_code_sha256"), "the MBR's boot code", None),
-            (a.at(&["gap", "image_b64"]), a.at(&["gap", "sha256"]), "the gap's Limine stage 2", a.get("gap")),
+            (
+                a.get("mbr_code_b64"),
+                a.get("mbr_code_sha256"),
+                "the MBR's boot code",
+                None,
+            ),
+            (
+                a.at(&["gap", "image_b64"]),
+                a.at(&["gap", "sha256"]),
+                "the gap's Limine stage 2",
+                a.get("gap"),
+            ),
         ] {
             let Some(text) = b.and_then(Value::as_str) else {
                 continue;
@@ -647,7 +693,12 @@ impl Builder<'_> {
         self.notes.push(what.into());
         out.push(Cmd::note(what));
         let w = want(e);
-        if w.files.len() < 3 || w.files.iter().chain(&w.esp).any(|f| f.size.is_empty() || f.sha.is_empty()) {
+        if w.files.len() < 3
+            || w.files
+                .iter()
+                .chain(&w.esp)
+                .any(|f| f.size.is_empty() || f.sha.is_empty())
+        {
             self.notes.push("EasyOS: the dump has no size or SHA-256 of some of the kernel, the initrd, the sfs and Limine's files, so those are checked for being there only".into());
         }
         out.push(
@@ -722,7 +773,11 @@ mod tests {
         let w = Want {
             wkg_at: "/mnt/nvme0n1p2".into(),
             dir: "easyos".into(),
-            files: vec![f("easyos/vmlinuz", b"k"), f("easyos/initrd", b"i"), f(sfs_rel, sfs)],
+            files: vec![
+                f("easyos/vmlinuz", b"k"),
+                f("easyos/initrd", b"i"),
+                f(sfs_rel, sfs),
+            ],
             esp: vec![f("limine.conf", conf), f("EFI/BOOT/BOOTX64.EFI", b"MZ")],
             whiteouts: "0".into(),
         };
@@ -731,14 +786,20 @@ mod tests {
         t.file(&format!("{p}/easyos/vmlinuz"), "k")
             .file(&format!("{p}/easyos/initrd"), "i")
             .file(&format!("{p}/{sfs_rel}"), sfs)
-            .file(&format!("{p}/easyos/.session/session1/etc/hostname"), "easy\n")
+            .file(
+                &format!("{p}/easyos/.session/session1/etc/hostname"),
+                "easy\n",
+            )
             .dir(&format!("{p}/easyos/.session/tempwork"))
             .file("/run/easyos/esp/limine.conf", conf)
             .file("/run/easyos/esp/EFI/BOOT/BOOTX64.EFI", "MZ");
         let root = t.root().to_string_lossy().into_owned();
         let (ok, out, err) = run(&check_script(&root, &w));
         assert!(ok && err.is_empty(), "{out}{err}");
-        assert!(out.contains("0 whiteouts") && out.contains("the FAT has 2 files"), "{out}");
+        assert!(
+            out.contains("0 whiteouts") && out.contains("the FAT has 2 files"),
+            "{out}"
+        );
         // Four things wrong: the sfs's bytes, tempwork not empty, no
         // initrd, limine.conf changed.
         t.file(&format!("{p}/{sfs_rel}"), b"hsqs easY")
@@ -755,7 +816,11 @@ mod tests {
         ] {
             assert!(err.contains(want), "{want}: {err}");
         }
-        assert!(err.trim_end().ends_with("easyos: 4 mismatches in the restored working partition and FAT"), "{err}");
+        assert!(
+            err.trim_end()
+                .ends_with("easyos: 4 mismatches in the restored working partition and FAT"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -763,11 +828,16 @@ mod tests {
         let v = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "easyos", "partitions": [{"role": "wkg", "at": "/mnt/nvme0n1p2"}]}}}"#).unwrap();
         assert_eq!(marker(&v), "mnt/nvme0n1p2/easyos/initrd");
         assert!(std::ptr::eq(marker(&v), marker(&v)));
-        assert_eq!(crate::other::restored_marker(&v), "mnt/nvme0n1p2/easyos/initrd");
+        assert_eq!(
+            crate::other::restored_marker(&v),
+            "mnt/nvme0n1p2/easyos/initrd"
+        );
         // A place that isn't /mnt/<name> isn't put in a path.
         let bad = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "easyos", "partitions": [{"role": "wkg", "at": "/etc/../x"}]}}}"#).unwrap();
         assert_eq!(wkg_at(of(&bad).unwrap()), None);
-        let bad = crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "../x", "partitions": []}}}"#).unwrap();
+        let bad =
+            crate::json::parse(r#"{"boot": {"easyos": {"wkg_dir": "../x", "partitions": []}}}"#)
+                .unwrap();
         assert_eq!(wkg_dir(of(&bad).unwrap()), None);
     }
 
@@ -776,7 +846,13 @@ mod tests {
     fn times(p: &std::path::Path) -> (i64, i64, i64, i64, u64) {
         use std::os::unix::fs::MetadataExt;
         let m = std::fs::symlink_metadata(p).unwrap();
-        (m.atime(), m.atime_nsec(), m.mtime(), m.mtime_nsec(), m.ino())
+        (
+            m.atime(),
+            m.atime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ino(),
+        )
     }
 
     /// Sets P's atime and mtime to SECS.123456789 (touch -d).
@@ -803,13 +879,28 @@ mod tests {
     /// bytes, so the script's own reads of them must be undone.
     #[cfg(target_os = "linux")]
     fn set_dir_times(p: &std::path::Path, secs: u64) {
-        let day = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() + 86_400;
-        for (which, at) in [("-a", format!("@{day}.987654321")), ("-m", format!("@{secs}.123456789"))] {
-            let o = std::process::Command::new("touch").args(["-h", which, "-d", &at]).arg(p).output().unwrap();
+        let day = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 86_400;
+        for (which, at) in [
+            ("-a", format!("@{day}.987654321")),
+            ("-m", format!("@{secs}.123456789")),
+        ] {
+            let o = std::process::Command::new("touch")
+                .args(["-h", which, "-d", &at])
+                .arg(p)
+                .output()
+                .unwrap();
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         }
         let (a, an, m, mn, _) = times(p);
-        assert!((a, an) > (m, mn), "{}: atime {a}.{an} not after mtime {m}.{mn}", p.display());
+        assert!(
+            (a, an) > (m, mn),
+            "{}: atime {a}.{an} not after mtime {m}.{mn}",
+            p.display()
+        );
     }
 
     /// A running EasyOS's snapshot: rc.sysinit's .fsckme.flg removed,
@@ -823,28 +914,57 @@ mod tests {
         let t = crate::testutil::Tree::new("easyos-flags");
         let d = t.p("/wkg/easyos");
         let (dt, xt) = (t.p("/run/dt"), t.p("/run/xt"));
-        let sh = || flags_script(&t.p("/wkg").to_string_lossy(), "easyos", "easyos/", &dt.to_string_lossy(), &xt.to_string_lossy());
+        let sh = || {
+            flags_script(
+                &t.p("/wkg").to_string_lossy(),
+                "easyos",
+                "easyos/",
+                &dt.to_string_lossy(),
+                &xt.to_string_lossy(),
+            )
+        };
         t.file("/wkg/easyos/.fsckme.flg", "vda2,ext4,")
             .file("/wkg/easyos/.XLOADED", "true")
             .file("/wkg/easyos/vmlinuz", "k");
-        std::fs::set_permissions(t.p("/wkg/easyos/.XLOADED"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(
+            t.p("/wkg/easyos/.XLOADED"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         let x = t.p("/wkg/easyos/.XLOADED");
         set_times(&x, 1_797_083_567);
         set_dir_times(&d, 1_797_083_529);
         let (xb, db) = (times(&x), times(&d));
         let (ok, out, err) = run(&sh());
         assert!(ok && err.is_empty(), "{err}");
-        assert!(out.contains("easyos: running flag easyos/.fsckme.flg removed, as rc.shutdown removes it"), "{out}");
-        assert!(out.contains("easyos: running flag easyos/.XLOADED true written false"), "{out}");
+        assert!(
+            out.contains(
+                "easyos: running flag easyos/.fsckme.flg removed, as rc.shutdown removes it"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("easyos: running flag easyos/.XLOADED true written false"),
+            "{out}"
+        );
         // The times before each change, said (for a stop a reboot follows).
         for f in ["easyos", "easyos/.fsckme.flg", "easyos/.XLOADED"] {
-            assert!(out.contains(&format!("easyos: running flags: before the reset, {}/{f} had atime ", t.p("/wkg").display())), "{f}: {out}");
+            assert!(
+                out.contains(&format!(
+                    "easyos: running flags: before the reset, {}/{f} had atime ",
+                    t.p("/wkg").display()
+                )),
+                "{f}: {out}"
+            );
         }
         assert!(!t.p("/wkg/easyos/.fsckme.flg").exists());
         assert_eq!(times(&x), xb, "the same inode, its atime and mtime kept");
         assert_eq!(std::fs::read(&x).unwrap(), b"false");
         set_times(&x, 1_797_083_567);
-        assert_eq!(std::fs::metadata(&x).unwrap().permissions().mode() & 0o7777, 0o644);
+        assert_eq!(
+            std::fs::metadata(&x).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
         assert_eq!(times(&d), db, "the working directory's times kept");
         assert!(!dt.exists() && !xt.exists());
         assert_eq!(std::fs::read(t.p("/wkg/easyos/vmlinuz")).unwrap(), b"k");
@@ -864,18 +984,39 @@ mod tests {
         let t = crate::testutil::Tree::new("easyos-flags-left");
         let sh = |d: &str| {
             let d = t.p(d).to_string_lossy().into_owned();
-            flags_script(&d, "", "", &t.p("/run/dt").to_string_lossy(), &t.p("/run/xt").to_string_lossy())
+            flags_script(
+                &d,
+                "",
+                "",
+                &t.p("/run/dt").to_string_lossy(),
+                &t.p("/run/xt").to_string_lossy(),
+            )
         };
-        t.file("/a/.fsckme.flg", "vda2,ext4,REQUEST").file("/a/.XLOADED", "false");
+        t.file("/a/.fsckme.flg", "vda2,ext4,REQUEST")
+            .file("/a/.XLOADED", "false");
         let (ok, out, err) = run(&sh("/a"));
-        assert!(ok && err.is_empty() && out.contains(".fsckme.flg asks for a file system check") && !out.contains("running flag"), "{out}{err}");
-        assert_eq!(std::fs::read(t.p("/a/.fsckme.flg")).unwrap(), b"vda2,ext4,REQUEST");
+        assert!(
+            ok && err.is_empty()
+                && out.contains(".fsckme.flg asks for a file system check")
+                && !out.contains("running flag"),
+            "{out}{err}"
+        );
+        assert_eq!(
+            std::fs::read(t.p("/a/.fsckme.flg")).unwrap(),
+            b"vda2,ext4,REQUEST"
+        );
         assert_eq!(std::fs::read(t.p("/a/.XLOADED")).unwrap(), b"false");
         t.file("/b/.XLOADED", "true\n").file("/b/tgt", "true");
         std::os::unix::fs::symlink(t.p("/b/tgt"), t.p("/b/.fsckme.flg")).unwrap();
         let (ok, out, err) = run(&sh("/b"));
-        assert!(ok && out.is_empty() && err.contains(".fsckme.flg isn't a regular file: left"), "{out}{err}");
-        assert!(t.p("/b/.fsckme.flg").is_symlink() && std::fs::read(t.p("/b/.XLOADED")).unwrap() == b"true\n");
+        assert!(
+            ok && out.is_empty() && err.contains(".fsckme.flg isn't a regular file: left"),
+            "{out}{err}"
+        );
+        assert!(
+            t.p("/b/.fsckme.flg").is_symlink()
+                && std::fs::read(t.p("/b/.XLOADED")).unwrap() == b"true\n"
+        );
         t.file("/c/tgt", "true");
         std::os::unix::fs::symlink(t.p("/c/tgt"), t.p("/c/.XLOADED")).unwrap();
         let (ok, out, err) = run(&sh("/c"));
@@ -896,7 +1037,15 @@ mod tests {
         let t = crate::testutil::Tree::new("easyos-flags-resume");
         let d = t.p("/wkg");
         let (dt, xt) = (t.p("/run/dt"), t.p("/run/xt"));
-        let sh = || flags_script(&d.to_string_lossy(), "", "", &dt.to_string_lossy(), &xt.to_string_lossy());
+        let sh = || {
+            flags_script(
+                &d.to_string_lossy(),
+                "",
+                "",
+                &dt.to_string_lossy(),
+                &xt.to_string_lossy(),
+            )
+        };
         t.file("/wkg/.XLOADED", "true").dir("/run");
         let x = t.p("/wkg/.XLOADED");
         set_times(&x, 1_797_083_567);
@@ -904,14 +1053,27 @@ mod tests {
         let (xb, db) = (times(&x), times(&d));
         // The first run stopped after .fsckme.flg's removal and after
         // .XLOADED's write, before either's times were put back.
-        let o = std::process::Command::new("touch").arg("-r").arg(&d).arg(&dt).output().unwrap();
+        let o = std::process::Command::new("touch")
+            .arg("-r")
+            .arg(&d)
+            .arg(&dt)
+            .output()
+            .unwrap();
         assert!(o.status.success());
-        let o = std::process::Command::new("touch").arg("-r").arg(&x).arg(&xt).output().unwrap();
+        let o = std::process::Command::new("touch")
+            .arg("-r")
+            .arg(&x)
+            .arg(&xt)
+            .output()
+            .unwrap();
         assert!(o.status.success());
         std::fs::write(&x, "false").unwrap();
         set_times(&d, 1_800_000_000);
         let (ok, out, err) = run(&sh());
-        assert!(ok && err.is_empty() && out.contains("running flag .XLOADED true written false"), "{out}{err}");
+        assert!(
+            ok && err.is_empty() && out.contains("running flag .XLOADED true written false"),
+            "{out}{err}"
+        );
         assert_eq!((times(&x), times(&d)), (xb, db));
         assert!(!dt.exists() && !xt.exists());
     }
@@ -920,8 +1082,18 @@ mod tests {
     /// tree paths), with the test's own saves in /run.
     #[cfg(target_os = "linux")]
     fn flags_in(t: &crate::testutil::Tree, root: &str, dir: &str) -> String {
-        let shown = if dir.is_empty() { String::new() } else { format!("{dir}/") };
-        flags_script(&t.p(root).to_string_lossy(), dir, &shown, &t.p("/run/dt").to_string_lossy(), &t.p("/run/xt").to_string_lossy())
+        let shown = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        flags_script(
+            &t.p(root).to_string_lossy(),
+            dir,
+            &shown,
+            &t.p("/run/dt").to_string_lossy(),
+            &t.p("/run/xt").to_string_lossy(),
+        )
     }
 
     /// A .fsckme.flg that isn't rc.sysinit's DEV,ext4, is left, and said;
@@ -931,18 +1103,40 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn flags_fsckme_only_rc_sysinits() {
         let t = crate::testutil::Tree::new("easyos-flags-fsck");
-        for (i, c) in ["vda2,ext4,MAXIMAL", "v da2,ext4,", ",ext4,", "", "vda2,ext3,", "vda2,ext4,\n"].iter().enumerate() {
+        for (i, c) in [
+            "vda2,ext4,MAXIMAL",
+            "v da2,ext4,",
+            ",ext4,",
+            "",
+            "vda2,ext3,",
+            "vda2,ext4,\n",
+        ]
+        .iter()
+        .enumerate()
+        {
             let w = format!("/w{i}");
             t.file(&format!("{w}/.fsckme.flg"), *c);
             let (ok, out, err) = run(&flags_in(&t, &w, ""));
-            assert!(ok && out.is_empty() && err.contains(".fsckme.flg doesn't hold rc.sysinit's DEV,ext4,: left"), "{c:?}: {out}{err}");
-            assert_eq!(std::fs::read(t.p(&format!("{w}/.fsckme.flg"))).unwrap(), c.as_bytes());
+            assert!(
+                ok && out.is_empty()
+                    && err.contains(".fsckme.flg doesn't hold rc.sysinit's DEV,ext4,: left"),
+                "{c:?}: {out}{err}"
+            );
+            assert_eq!(
+                std::fs::read(t.p(&format!("{w}/.fsckme.flg"))).unwrap(),
+                c.as_bytes()
+            );
         }
         t.file("/r/.fsckme.flg", "vda2,ext4,REQUEST");
         set_dir_times(&t.p("/r"), 1_797_083_529);
         let before = times(&t.p("/r"));
         let (ok, out, err) = run(&flags_in(&t, "/r", ""));
-        assert!(ok && err.is_empty() && out.contains("asks for a file system check") && !out.contains("before the reset"), "{out}{err}");
+        assert!(
+            ok && err.is_empty()
+                && out.contains("asks for a file system check")
+                && !out.contains("before the reset"),
+            "{out}{err}"
+        );
         assert_eq!(times(&t.p("/r")), before);
         assert!(!t.p("/run/dt").exists());
     }
@@ -961,13 +1155,21 @@ mod tests {
         t.file("/a/.XLOADED", "abcd").dir("/run");
         set_times(&x, 1_797_083_567);
         let before = times(&x);
-        let o = std::process::Command::new("touch").arg("-r").arg(&x).arg(t.p("/run/xt.new")).output().unwrap();
+        let o = std::process::Command::new("touch")
+            .arg("-r")
+            .arg(&x)
+            .arg(t.p("/run/xt.new"))
+            .output()
+            .unwrap();
         assert!(o.status.success());
         set_times(&x, 1_800_000_000); // (what the stopped run's read did, say)
         let (ok, out, err) = run(&flags_in(&t, "/a", ""));
         assert!(ok && out.is_empty() && err.is_empty(), "{out}{err}");
         let now = times(&x);
-        assert_eq!((now, std::fs::read(&x).unwrap()), (before, b"abcd".to_vec()));
+        assert_eq!(
+            (now, std::fs::read(&x).unwrap()),
+            (before, b"abcd".to_vec())
+        );
         assert!(!t.p("/run/xt.new").exists() && !t.p("/run/xt").exists());
         // Another load's save, a file of other bytes.
         let x = t.p("/b/.XLOADED");
@@ -976,9 +1178,15 @@ mod tests {
         set_times(&x, 1_797_083_567);
         let before = times(&x);
         let (ok, out, err) = run(&flags_in(&t, "/b", ""));
-        assert!(ok && out.is_empty() && err.contains(".XLOADED doesn't hold true or false now: left"), "{out}{err}");
+        assert!(
+            ok && out.is_empty() && err.contains(".XLOADED doesn't hold true or false now: left"),
+            "{out}{err}"
+        );
         let now = times(&x);
-        assert_eq!((now, std::fs::read(&x).unwrap()), (before, b"hello world".to_vec()));
+        assert_eq!(
+            (now, std::fs::read(&x).unwrap()),
+            (before, b"hello world".to_vec())
+        );
         assert!(!t.p("/run/xt").exists() && !t.p("/run/xt.new").exists());
         // Short other bytes (read): its own times kept too.
         let x = t.p("/c/.XLOADED");
@@ -993,7 +1201,10 @@ mod tests {
         // A stop between the truncation and the write: written false.
         t.file("/d/.XLOADED", "").file("/run/xt", "");
         let (ok, out, err) = run(&flags_in(&t, "/d", ""));
-        assert!(ok && err.is_empty() && out.contains(".XLOADED true written false"), "{out}{err}");
+        assert!(
+            ok && err.is_empty() && out.contains(".XLOADED true written false"),
+            "{out}{err}"
+        );
         assert_eq!(std::fs::read(t.p("/d/.XLOADED")).unwrap(), b"false");
     }
 
@@ -1003,24 +1214,41 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn flags_never_outside_the_partition() {
         let t = crate::testutil::Tree::new("easyos-flags-out");
-        t.file("/out/easyos/.fsckme.flg", "vda2,ext4,").file("/out/easyos/.XLOADED", "true").dir("/wkg/real");
+        t.file("/out/easyos/.fsckme.flg", "vda2,ext4,")
+            .file("/out/easyos/.XLOADED", "true")
+            .dir("/wkg/real");
         std::os::unix::fs::symlink(t.p("/out"), t.p("/wkg/a")).unwrap();
         let (ok, out, err) = run(&flags_in(&t, "/wkg", "a/easyos"));
-        assert!(ok && out.is_empty() && err.contains("outside the working partition's") && err.contains("no running flag reset"), "{out}{err}");
+        assert!(
+            ok && out.is_empty()
+                && err.contains("outside the working partition's")
+                && err.contains("no running flag reset"),
+            "{out}{err}"
+        );
         assert!(t.p("/out/easyos/.fsckme.flg").exists());
         assert_eq!(std::fs::read(t.p("/out/easyos/.XLOADED")).unwrap(), b"true");
         // A relative link that stays inside: followed.
         t.file("/wkg/real/easyos/.XLOADED", "true");
         std::os::unix::fs::symlink("real", t.p("/wkg/b")).unwrap();
         let (ok, out, err) = run(&flags_in(&t, "/wkg", "b/easyos"));
-        assert!(ok && err.is_empty() && out.contains("running flag b/easyos/.XLOADED true written false"), "{out}{err}");
+        assert!(
+            ok && err.is_empty()
+                && out.contains("running flag b/easyos/.XLOADED true written false"),
+            "{out}{err}"
+        );
         // The working directory itself a link.
         std::os::unix::fs::symlink("real/easyos", t.p("/wkg/easyos")).unwrap();
         let (ok, _, err) = run(&flags_in(&t, "/wkg", "easyos"));
-        assert!(ok && err.contains("is a link: no running flag reset"), "{err}");
+        assert!(
+            ok && err.contains("is a link: no running flag reset"),
+            "{err}"
+        );
         // None there.
         let (ok, _, err) = run(&flags_in(&t, "/wkg", "none"));
-        assert!(ok && err.contains("isn't a directory: no running flag reset"), "{err}");
+        assert!(
+            ok && err.contains("isn't a directory: no running flag reset"),
+            "{err}"
+        );
     }
 
     /// What it can't do fails the step (exit 1): no place for the saves, a
@@ -1031,18 +1259,32 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let t = crate::testutil::Tree::new("easyos-flags-fail");
         t.file("/w/.fsckme.flg", "vda2,ext4,").file("/notadir", "");
-        let sh = flags_script(&t.p("/w").to_string_lossy(), "", "", &t.p("/notadir/dt").to_string_lossy(), &t.p("/notadir/xt").to_string_lossy());
+        let sh = flags_script(
+            &t.p("/w").to_string_lossy(),
+            "",
+            "",
+            &t.p("/notadir/dt").to_string_lossy(),
+            &t.p("/notadir/xt").to_string_lossy(),
+        );
         let (ok, _, _) = run(&sh);
         assert!(!ok);
         assert!(t.p("/w/.fsckme.flg").exists());
         if crate::sys::euid() == 0 {
             return;
         }
-        std::fs::set_permissions(t.p("/w/.fsckme.flg"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::set_permissions(
+            t.p("/w/.fsckme.flg"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
         let (ok, out, _) = run(&flags_in(&t, "/w", ""));
         assert!(!ok && !out.contains("removed"), "{out}");
         assert!(t.p("/w/.fsckme.flg").exists());
-        std::fs::set_permissions(t.p("/w/.fsckme.flg"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(
+            t.p("/w/.fsckme.flg"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
     }
 
     /// Runs SCRIPT as root of a user namespace (`unshare -r`: the test's
@@ -1080,7 +1322,11 @@ mod tests {
         let at = |n: &str| t.p(n).to_string_lossy().into_owned();
         let mk = |n: &str, mode: u32| {
             t.dir(&format!("{n}/lost+found"));
-            std::fs::set_permissions(t.p(&format!("{n}/lost+found")), std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::set_permissions(
+                t.p(&format!("{n}/lost+found")),
+                std::fs::Permissions::from_mode(mode),
+            )
+            .unwrap();
         };
         let as_root = |script: &str| {
             if crate::sys::euid() == 0 {
@@ -1109,7 +1355,10 @@ mod tests {
         mk("/c", 0o755);
         for d in ["/b", "/c"] {
             let (ok, _, err) = as_root(&with_mark(d)).unwrap();
-            assert!(ok && err.contains("isn't mke2fs's empty lost+found: left"), "{d}: {err}");
+            assert!(
+                ok && err.contains("isn't mke2fs's empty lost+found: left"),
+                "{d}: {err}"
+            );
             assert!(t.p(&format!("{d}/lost+found")).exists());
         }
         // A symlink: left, its target too.
@@ -1117,13 +1366,19 @@ mod tests {
         std::fs::set_permissions(t.p("/e/tgt"), std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(t.p("/e/tgt"), t.p("/e/lost+found")).unwrap();
         let (_, _, err) = as_root(&with_mark("/e")).unwrap();
-        assert!(err.contains("left") && t.p("/e/lost+found").is_symlink() && t.p("/e/tgt").exists(), "{err}");
+        assert!(
+            err.contains("left") && t.p("/e/lost+found").is_symlink() && t.p("/e/tgt").exists(),
+            "{err}"
+        );
         // None: nothing said.
         t.dir("/f");
         let (ok, _, err) = as_root(&with_mark("/f")).unwrap();
         assert!(ok && err.is_empty(), "{err}");
         // A name with a quote in it is quoted.
-        assert!(lost_found_cmd("/mnt/x'y", "/run/m").contains(&super::super::shell_quote("/mnt/x'y/lost+found")));
+        assert!(
+            lost_found_cmd("/mnt/x'y", "/run/m")
+                .contains(&super::super::shell_quote("/mnt/x'y/lost+found"))
+        );
     }
 
     /// The resume sequence: format (the mark), mount (mke2fs's lost+found
@@ -1144,7 +1399,11 @@ mod tests {
             std::fs::set_permissions(&lf, std::fs::Permissions::from_mode(0o700)).unwrap();
         };
         let ns = |s: &str| {
-            if crate::sys::euid() == 0 { Some(run(s)) } else { run_as_ns_root(s) }
+            if crate::sys::euid() == 0 {
+                Some(run(s))
+            } else {
+                run_as_ns_root(s)
+            }
         };
         // Format: the file system and the mark.
         mke2fs();
@@ -1154,7 +1413,10 @@ mod tests {
             crate::skip::skip("no user namespaces here");
             return;
         };
-        assert!(ok && err.is_empty() && !lf.exists() && !t.p("/run/mark").exists(), "{err}");
+        assert!(
+            ok && err.is_empty() && !lf.exists() && !t.p("/run/mark").exists(),
+            "{err}"
+        );
         // Restore: the snapshot's own, exactly mke2fs's shape.
         mke2fs();
         // A resume's mount stage: left.

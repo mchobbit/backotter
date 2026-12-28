@@ -112,21 +112,26 @@ pub(crate) fn marks(
     opts: &super::Options,
     sys: &Sys,
 ) -> Vec<(String, String)> {
+    // autorewritten
+    // (Before `status::read`, which reads all the disks.)
     if Family::of_layout(&layout.v).is_none() {
         return Vec::new();
     }
     let r = status::read(layout, opts, sys);
+    // The layout as the stages built from it (--fit-largest's).
     let (layout, mapping, system) = (&*r.layout, &r.mapping, &r.system);
     let ours = layout_uuids(layout);
     let known = mapping.pairs.iter().all(|(src, tgt)| {
-        matches!((layout.disk(src), system.disk(tgt)), (Some(d), Some(t)) if t.is_ours(d, &ours))
+        let both = layout.disk(src).zip(system.disk(tgt));
+        both.is_some_and(|(disk, target)| target.is_ours(disk, &ours))
     });
     if known {
         return Vec::new();
     }
-    there(stage, layout, mapping, system, &r.built, sys).map_or_else(Vec::new, |says| {
-        status::disk_marks(MADE, &says, mapping, system, sys)
-    })
+    let Some(says) = there(stage, layout, mapping, system, &r.built, sys) else {
+        return Vec::new();
+    };
+    status::disk_marks(MADE, &says, mapping, system, sys)
 }
 
 /// Whether the targets TGTS hold what load made there, by their marks.

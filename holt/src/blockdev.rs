@@ -225,8 +225,9 @@ pub(crate) fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// The block device NAME, a partition of PARENT or a whole device.  Its
-/// files are read in the order of the fields, and so `Sys` warns of them.
+/// The block device NAME, a partition of PARENT or a whole device.  Reads
+/// `dev`, the udev record, then what each field's initialiser needs, in the
+/// order written below: keep that order, as `Sys`'s warnings come in it too.
 fn read_dev(sys: &Sys, name: &str, parent: Option<&str>) -> BlockDev {
     // autorewritten
     let whole = parent.is_none();

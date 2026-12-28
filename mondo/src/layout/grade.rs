@@ -161,7 +161,8 @@ fn striped(group: &Value) -> bool {
 }
 
 /// Whether `/` is in TREE's top level, whose path is empty.  What was mounted
-/// counts only where fstab has no `/`.
+/// counts where fstab has no `/`, or one that names no subvolume (`listed` has
+/// the mount's then).
 fn root_at_top(tree: &btrfs::Tree) -> bool {
     let path = tree.listed.get("/").or_else(|| tree.shown.get("/"));
     path.is_some_and(String::is_empty)

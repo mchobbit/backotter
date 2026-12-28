@@ -14,9 +14,9 @@ off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
 ("bko-holt support", below). `bko-holt dump` PASSes on both 4.1 guests ("The
 first real dumps", below), and both came back whole from a restore ("The restore
 test", below). The user approved
-that result on 2026-12-27, so G6 is done. G7, the hardware run, is set for
-the X13: everything for it is built and rehearsed in QEMU, not run on the
-machine ("BackShot1 on the X13 (G7)", below).
+that result on 2026-12-27, so G6 is done. G7, the hardware run, PASSed on the
+X13 on 2026-12-28, with UFS ("The run's result", below). 4.1 on ZFS has not
+been run on hardware.
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -550,7 +550,27 @@ ZFS.  Snapshots made through nullfs before then don't have the flag; a new
 backup does.  Until the release BackShot1's `verify` still FAILs on `zfs` for
 the two files `adopt` leaves (the host key and its `.pub`); it can stay strict.
 
-### The run (written 2026-12-27, not started)
+### The run's result (2026-12-28): PASS
+
+UFS, on the X13's disk 214532A60C34, from the FreeBSD 15.1 rescue stick (image
+dev.20261227.59f522a), with the Lexar as the lane drive and the tools in
+`~/backotter-work/midnightbsd-x13/MANIFEST`. Run
+`midnightbsd-4.1.0-20261228-002911`.
+
+| Step | Result |
+|---|---|
+| Install 4.1, first start by its own firmware entry | OK |
+| Backup, then a read of all its data | OK, 1.5 min |
+| Erase, restore, start | OK, `cycle 1` in 6 min |
+| The restored tree before its first start | no differences |
+| The layout | no differences |
+| 48,455 files against the manifest | 0 unexpected (30 changed, 3 added and 1 missing, all as at any start) |
+
+The ASIX AX88179B adapter (`ue0`, `if_axge`) carried the whole run, on the stick
+and in 4.1; the Realtek wasn't needed. Logs on Bigfoot:
+`~/backotter-work/midnightbsd-x13/state/g7-20261228/`.
+
+### The run, step by step (done on 2026-12-28)
 
 #### What it erases
 
@@ -813,8 +833,8 @@ applies as is:
 | G4 | `SUPPORTED` row, unit tests (os-release as written by rc.d, and the uname fallback), a `midnightbsd` scenario | `holt-warm test` green. PASS 2026-12-26 |
 | G5 | Adversarial review (High) of every `holt/src` change | no open finding. G4's change reviewed 2026-12-26, its findings fixed |
 | G6 | HoltTest of a restore from the FreeBSD rescue image, with an fsmeta/judge comparison | the user approves the result (M2-M4). Both PASS and approved 2026-12-27 |
-| G7 | BackShot1 on a testbed (the X13), only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS. Built and rehearsed in QEMU 2026-12-27, also over a FreeBSD like the one now on the X13; not run on the machine: it waits for the user's yes ("The run") |
-| G8 | The row in `bs1-all.md`, and a memory note | — |
+| G7 | BackShot1 on a testbed (the X13), only on the user's say-so and on the disk serial the user confirms; bs1-adopt's `mport` branch (M7) | a full cycle PASS. Built and rehearsed in QEMU 2026-12-27, also over a FreeBSD like the one now on the X13; not run on the machine: it waits for the user's yes ("The run"); **PASS 2026-12-28** |
+| G8 | The row in `bs1-all.md`, and a memory note | done 2026-12-28 |
 
 What this needs from the main machine, by the CLAUDE.md rules: publishing the
 `midnightbsd4` guest to the vm-store (Chopin), and any new build guest. A

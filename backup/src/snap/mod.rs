@@ -211,14 +211,14 @@ fn mount_at<'a>(layout: &'a Value, target: &str) -> Option<&'a Value> {
 }
 
 /// Whether the entry at PATH is a boot file system: `/boot`, `/efi`,
-/// `/boot/efi`, or an ESP the dump found mounted there.
+/// `/boot/efi`, or an ESP the dump found mounted there (its `mounted_at`
+/// is one path or a list).
 pub fn is_boot(layout: &Value, path: &str) -> bool {
+    let is_path = |v: &Value| v.as_str() == Some(path);
     BOOT_PATHS.contains(&path)
-        || layout.arr_at(&["boot", "esps"]).iter().any(|e| {
-            e.get_str("mounted_at") == Some(path)
-                || e.arr_at(&["mounted_at"])
-                    .iter()
-                    .any(|m| m.as_str() == Some(path))
+        || layout.arr_at(&["boot", "esps"]).iter().any(|esp| {
+            esp.get("mounted_at").is_some_and(is_path)
+                || esp.arr_at(&["mounted_at"]).iter().any(is_path)
         })
 }
 
@@ -229,67 +229,75 @@ fn ro_super(layout: &Value, from: &str) -> bool {
         .is_some_and(|o| o.split(',').next() == Some("ro"))
 }
 
-/// The LVM volume group and LV of the entry's device, when it is an LV.
-fn lv_of(layout: &Value, e: &Entry) -> Option<(String, String)> {
-    let dev = e.device.as_deref()?;
+/// The entry's device, when it is a device-mapper one.
+fn dm_device<'a>(layout: &'a Value, e: &Entry) -> Option<&'a Value> {
+    let name = e.device.as_deref()?;
     layout
         .arr_at(&["storage", "dm_devices"])
         .iter()
-        .find(|d| d.get_str("name") == Some(dev))
-        .and_then(|d| {
-            Some((
-                d.str_at(&["dm", "vg"])?.to_string(),
-                d.str_at(&["dm", "lv"])?.to_string(),
-            ))
-        })
+        .find(|d| d.get_str("name") == Some(name))
+}
+
+/// The LVM volume group and LV of the entry's device, when it is an LV.
+fn lv_of(layout: &Value, e: &Entry) -> Option<(String, String)> {
+    let d = dm_device(layout, e)?;
+    Some((
+        d.str_at(&["dm", "vg"])?.to_string(),
+        d.str_at(&["dm", "lv"])?.to_string(),
+    ))
+}
+
+/// The options of the system's mount at FROM, then its superblock's.
+fn mount_opts<'a>(layout: &'a Value, from: &str) -> impl Iterator<Item = &'a str> {
+    let mount = mount_at(layout, from);
+    ["options", "super_options"]
+        .into_iter()
+        .filter_map(move |k| mount?.get_str(k))
+        .flat_map(|o| o.split(','))
 }
 
 const IDMAPPED: &str =
     "its mount is idmapped (owners read through a mapping a snapshot's mount wouldn't have)";
 
-/// The options of the system's mount at FROM and of its superblock.
-fn mount_opts(layout: &Value, from: &str) -> Vec<String> {
-    mount_at(layout, from)
-        .map(|m| {
-            [m.get_str("options"), m.get_str("super_options")]
-                .iter()
-                .flatten()
-                .flat_map(|o| o.split(','))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// Why the system's mount of ZFS entry E at FROM reads differently from
-/// its snapshot's: a legacy dataset's mount options (fstab's, which the
-/// snapshot's mount doesn't get; its properties it does), an idmapped
-/// mount.
+/// its snapshot's, or None: a legacy dataset's mount options (fstab's,
+/// which the snapshot's mount doesn't get; its properties it does), an
+/// idmapped mount.
 fn zfs_differs(layout: &Value, e: &Entry, from: &str) -> Option<String> {
     if zfs_legacy(layout, &e.source) {
-        view_differs(layout, e, from, false)
-    } else {
-        mount_opts(layout, from)
-            .iter()
-            .any(|o| o == "idmapped")
-            .then(|| IDMAPPED.to_string())
+        return view_differs(layout, e, from, false);
     }
+    mount_opts(layout, from)
+        .any(|o| o == "idmapped")
+        .then(|| IDMAPPED.into())
+}
+
+/// Whether dataset DS is `mountpoint=legacy` in the dump.
+fn zfs_legacy(layout: &Value, ds: &str) -> bool {
+    layout
+        .arr_at(&["storage", "zfs", "tools", "datasets"])
+        .iter()
+        .any(|d| d.get_str("name") == Some(ds) && d.get_str("mountpoint") == Some("legacy"))
 }
 
 /// Why a snapshot's own mount (a new superblock, mounted with the run's
 /// options) would read the entry differently from the system's mount at
-/// FROM, or None: an `SELinux` context option (`context=`, `fscontext=`,
-/// `defcontext=`, `rootcontext=`: the labels read are the mount's), with
-/// ALL, `noacl` or `nouser_xattr` (ACLs or xattrs hidden live), an idmapped
-/// mount (owners read through its mapping), or ext4's fscrypt (`encrypt`:
-/// the keys are the live superblock's).  ALL false: the context options
-/// and the mapping only (ZFS: the rest are its dataset's properties, which
-/// a snapshot's mount takes too).
+/// FROM, or None:
+///
+/// - an `SELinux` context option (`context=`, `fscontext=`, `defcontext=`,
+///   `rootcontext=`): the labels read are the mount's;
+/// - an idmapped mount: owners are read through its mapping;
+/// - with ALL, `noacl` or `nouser_xattr`: ACLs or xattrs are hidden live;
+/// - with ALL, ext4's fscrypt (`encrypt`): the keys are the live
+///   superblock's.
+///
+/// ALL is false for ZFS: the rest are its dataset's properties, which a
+/// snapshot's mount takes too.
 pub fn view_differs(layout: &Value, e: &Entry, from: &str, all: bool) -> Option<String> {
-    for o in &mount_opts(layout, from) {
-        let o = o.as_str();
-        let (k, _) = o.split_once('=').unwrap_or((o, ""));
-        if matches!(k, "context" | "fscontext" | "defcontext" | "rootcontext") {
+    // autorewritten
+    for o in mount_opts(layout, from) {
+        let name = o.split_once('=').map_or(o, |(name, _)| name);
+        if matches!(name, "context" | "fscontext" | "defcontext" | "rootcontext") {
             return Some(format!(
                 "its mount has the SELinux option {o}, which a snapshot's mount wouldn't carry (its labels would read differently)"
             ));
@@ -303,33 +311,15 @@ pub fn view_differs(layout: &Value, e: &Entry, from: &str, all: bool) -> Option<
             ));
         }
     }
-    if all && e.fstype == "ext4" {
-        let dev = e.device.as_deref()?;
-        let encrypted = layout
-            .arr_at(&["storage", "dm_devices"])
+    let encrypted = |d: &Value| {
+        d.arr_at(&["content", "features"])
             .iter()
-            .find(|d| d.get_str("name") == Some(dev))
-            .is_some_and(|d| {
-                d.arr_at(&["content", "features"])
-                    .iter()
-                    .any(|f| f.as_str() == Some("encrypt"))
-            });
-        if encrypted {
-            return Some(
-                "its ext4 has fscrypt encryption (`encrypt`): the keys are its live mount's, so a snapshot's mount would show encrypted names"
-                    .into(),
-            );
-        }
-    }
-    None
-}
-
-/// Whether dataset DS is `mountpoint=legacy` in the dump.
-fn zfs_legacy(layout: &Value, ds: &str) -> bool {
-    layout
-        .arr_at(&["storage", "zfs", "tools", "datasets"])
-        .iter()
-        .any(|d| d.get_str("name") == Some(ds) && d.get_str("mountpoint") == Some("legacy"))
+            .any(|f| f.as_str() == Some("encrypt"))
+    };
+    (all && e.fstype == "ext4" && dm_device(layout, e).is_some_and(encrypted)).then(|| {
+        "its ext4 has fscrypt encryption (`encrypt`): the keys are its live mount's, so a snapshot's mount would show encrypted names"
+            .into()
+    })
 }
 
 /// The tree's entries an LVM snapshot could be made of: on an LV

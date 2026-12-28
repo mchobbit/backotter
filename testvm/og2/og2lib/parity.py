@@ -580,12 +580,22 @@ def explain(kind, path, before, after, fs):
         return [("holes", T.size_class(b.get("size"), True), ek, f"{kind}: {disp(path)}")]
     bx, ax = b.get("xattrs") or {}, a.get("xattrs") or {}
     out = []
+
+    def said(v):
+        """(length, words) of a value; an unreadable one's length is unknown (None)."""
+        if v is None:
+            return None, "absent"
+        if v.startswith(fm.UNREADABLE):
+            return None, f"unreadable ({disp(bytes.fromhex(v[len(fm.UNREADABLE):]))})"
+        return len(v) // 2, f"{len(v) // 2} bytes"
+
     for name in sorted(bx.keys() | ax.keys()):
-        if fm.xattr_kind(name) != kind or fm.xattr_value(bx, name) == fm.xattr_value(ax, name):
+        v = fm.xattr_value(bx, name)
+        # As fsmeta.differences: unreadable on both sides differs too.
+        if fm.xattr_kind(name) != kind or v == fm.xattr_value(ax, name) and not (v or "").startswith(fm.UNREADABLE):
             continue
-        vc = T.xattr_class(name, len(bx[name]) // 2) if name in bx else "extra"
-        sv = f"{len(bx[name]) // 2} bytes" if name in bx else "absent"
-        rv = f"{len(ax[name]) // 2} bytes" if name in ax else "absent"
+        (n, sv), (_, rv) = said(bx.get(name)), said(ax.get(name))
+        vc = T.xattr_class(name, n) if name in bx else "extra"
         out.append((T.xattr_attr(name), vc, ek, f"{kind}: {disp(path)}: {disp(name)[:60]}: source {sv}, restored {rv}"))
     return out or [(kind, "plain", ek, f"{kind}: {disp(path)}")]
 

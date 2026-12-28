@@ -144,7 +144,7 @@ pub struct Note {
     pub text: String,
 }
 
-/// Where a value of the layout is from, most trusted first.
+/// Where a value of the layout is from, the most trusted first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Whence {
     Record,
@@ -155,6 +155,7 @@ pub enum Whence {
     User,
 }
 
+/// Where the value at `path` is from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
     /// A JSON pointer, as every `path` here.
@@ -164,6 +165,7 @@ pub struct Origin {
     pub checked_by: Vec<&'static str>,
 }
 
+/// Why a point is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenKind {
     Guess,
@@ -176,7 +178,7 @@ pub enum OpenKind {
     Possible,
 }
 
-/// What a wrong guess leads to, the worst first.
+/// What a wrong guess leads to, the worst first: `Ord` goes by this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     /// The restore can stop, with the disks already erased.
@@ -189,9 +191,10 @@ pub enum Level {
 }
 
 impl Level {
+    /// The worst first, as the page has them.
     pub const ALL: [Self; 4] = [Self::Stop, Self::Start, Self::Loss, Self::Differs];
 
-    /// As the layout has it.
+    /// The layout's word for it.
     pub const fn name(self) -> &'static str {
         match self {
             Self::Stop => "stop",
@@ -201,8 +204,9 @@ impl Level {
         }
     }
 
-    /// Above its open points on the page.
+    /// The line above its open points on the page.
     pub const fn heading(self) -> &'static str {
+        // autorewritten
         match self {
             Self::Stop => {
                 "If one of these is wrong, the restore can stop halfway, with the disks already \

@@ -372,29 +372,6 @@ pub(crate) fn parse_compsize(out: &str) -> Option<(u64, u64, u64, u64)> {
     Some((percent, disk, uncompressed, referenced))
 }
 
-/// boot.steamos and what goes with it in the rest of the dump.
-pub(crate) struct Dump {
-    pub json: Value,
-    /// `storage.backup_sources`: the eight, in place of the mounts'.
-    pub sources: Vec<BackupSource>,
-    /// The devices of the eight (the others' sources aren't in the tree).
-    pub devices: Vec<String>,
-    /// boot.kernels.installed's entries for the other slot's kernels.
-    pub kernels: Vec<Value>,
-    /// The allocation profiles and the `top_level` of the
-    /// other rootfs, read during dump's own mount of it (sysfs has them only
-    /// while it's mounted, and no mount reaches its top level after): to
-    /// `crate::report::btrfs_json`, so load's mkfs.btrfs gets its -d/-m and
-    /// its ro comes back.
-    pub btrfs_profiles: Vec<Record>,
-    pub btrfs_top_levels: Vec<Record>,
-}
-
-const ROOT_NOTE: &str = "SteamOS's booted rootfs, the btrfs top level: its /etc is an overlay (upper /var/lib/overlays/etc/upper), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
-const AUTOMOUNT_NOTE: &str = "SteamOS: an automount that unmounts after a minute idle; a backup holds it mounted while it reads it (a read-only bind of it into the backup tree keeps it busy), or mounts it read-only here as `mount` says";
-const HINT_NOTE: &str = "SteamOS's other slot, not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for the btrfs and ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
-const PLAIN_NOTE: &str = "SteamOS: one of the eight partitions, at its path in the backup tree; mount it read-only here as `mount` says where nothing mounts it";
-
 /// The eight partitions on the disk holding `/`, from the dump's disks:
 /// (the roles found, by partlabel; the disk's other partlabels).  None when
 /// `/` isn't on a partition named rootfs-A or rootfs-B.
@@ -815,6 +792,29 @@ fn own_mount_records(
     (profiles.map(record), Some(record(top_level)))
 }
 
+/// boot.steamos and what goes with it in the rest of the dump.
+pub(crate) struct Dump {
+    pub json: Value,
+    /// `storage.backup_sources`: the eight, in place of the mounts'.
+    pub sources: Vec<BackupSource>,
+    /// The devices of the eight (the others' sources aren't in the tree).
+    pub devices: Vec<String>,
+    /// boot.kernels.installed's entries for the other slot's kernels.
+    pub kernels: Vec<Value>,
+    /// The allocation profiles and the `top_level` of the
+    /// other rootfs, read during dump's own mount of it (sysfs has them only
+    /// while it's mounted, and no mount reaches its top level after): to
+    /// `crate::report::btrfs_json`, so load's mkfs.btrfs gets its -d/-m and
+    /// its ro comes back.
+    pub btrfs_profiles: Vec<Record>,
+    pub btrfs_top_levels: Vec<Record>,
+}
+
+const ROOT_NOTE: &str = "SteamOS's booted rootfs, the btrfs top level: its /etc is an overlay (upper /var/lib/overlays/etc/upper), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
+const AUTOMOUNT_NOTE: &str = "SteamOS: an automount that unmounts after a minute idle; a backup holds it mounted while it reads it (a read-only bind of it into the backup tree keeps it busy), or mounts it read-only here as `mount` says";
+const HINT_NOTE: &str = "SteamOS's other slot, not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for the btrfs and ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
+const PLAIN_NOTE: &str = "SteamOS: one of the eight partitions, at its path in the backup tree; mount it read-only here as `mount` says where nothing mounts it";
+
 /// Whether systemd says UNIT is active, or being started; None when it gives
 /// no answer (where commands run and there is a systemctl).
 fn active(sys: &Sys, unit: &str) -> Option<bool> {
@@ -827,6 +827,58 @@ fn active(sys: &Sys, unit: &str) -> Option<bool> {
     }
 }
 
+/// Whether steamcl finds a program to start on the efi partition of a slot,
+/// as `read_slot` has it.  One that wasn't read counts as having one.
+fn has_loader(slot: &Value) -> bool {
+    let program = |key| slot.bool_at(&[key, "efi_program"]) == Some(true);
+    slot.bool_at(&["read", "efi"]) != Some(true) || program("loader") || program("grubx64_efi")
+}
+
+/// The updaters' marks and services (RAUC, ATOMUPD: `active`'s answers).
+fn pending_json(sys: &Sys, rauc: Option<bool>, atomupd: Option<bool>) -> Obj {
+    let slot = sys.read_trim(SYNC_TRIGGER);
+    Obj::new()
+        .set("reboot_for_update", sys.exists(REBOOT_FOR_UPDATE))
+        .set("sync_trigger", sys.exists(SYNC_TRIGGER))
+        .set("sync_trigger_slot", slot)
+        .set("rauc_active", rauc)
+        .set("atomupd_active", atomupd)
+}
+
+/// The partition R at its path in the backup tree, SELF the booted slot.
+fn backup_source(r: &Role, slf: &str) -> Option<BackupSource> {
+    // autorewritten
+    let path = tree_path(&r.partlabel, slf)?;
+    let fstype = r.fstype.clone().unwrap_or_default();
+    let from = r.mounted_at.clone().filter(|at| at == path);
+    // Every entry nothing has mounted at its path says how.
+    let mount = from.is_none().then(|| {
+        let device = format!("/dev/disk/by-partlabel/{}", r.partlabel);
+        MountHint {
+            fstype: fstype.clone(),
+            options: crate::abroot::ro_options(&fstype),
+            command: crate::rolog::hint_command(&fstype, &device, path),
+            device,
+        }
+    });
+    let note = match path {
+        "/" => ROOT_NOTE,
+        "/efi" | "/esp" => AUTOMOUNT_NOTE,
+        "/var/mnt" | "/var/mnt/var" | "/var/mnt/efi" => HINT_NOTE,
+        _ => PLAIN_NOTE,
+    };
+    Some(BackupSource {
+        path: path.to_string(),
+        from,
+        device: Some(r.dev.clone()),
+        source: r.node(),
+        subvol: (fstype == "btrfs").then(|| "/".to_string()),
+        fstype,
+        mount,
+        note: Some(note.to_string()),
+    })
+}
+
 /// boot.steamos for a running `SteamOS` system: OS is os-release's ID, DISKS
 /// the dump's; OWN tells whether another disk is over one of the eight, which
 /// refuses the dump (`refusal`).  None when this isn't `SteamOS`, or `/` isn't
@@ -837,20 +889,17 @@ pub(crate) fn read(
     disks: &[Value],
     own: &crate::covered::OwnPlaces<'_>,
 ) -> Option<Dump> {
+    // autorewritten
     if os != Some(OS_ID) {
         return None;
     }
-    let Some((slf, roles, extra)) = find(disks) else {
+    let Some((slf, roles, other_partitions)) = find(disks) else {
         sys.warn_refused("SteamOS: / is not on a GPT partition named rootfs-A or rootfs-B, so the dump has no boot.steamos: bko-holt load restores SteamOS's own layout only, and refuses this one", None);
         return None;
     };
-    let oth = other_slot(&slf);
-    let role = |l: &str| roles.iter().find(|r| r.partlabel == l);
-    let missing: Vec<&str> = LABELS
-        .iter()
-        .copied()
-        .filter(|l| role(l).is_none())
-        .collect();
+    let role = |label: &str| roles.iter().find(|r| r.partlabel == label);
+    let mut missing = LABELS.to_vec();
+    missing.retain(|label| role(label).is_none());
     if !missing.is_empty() {
         sys.warn_refused(
             format!(
@@ -860,136 +909,77 @@ pub(crate) fn read(
             None,
         );
     }
+
     // An update running: dump makes no mounts of its own (RAUC writes the
     // other slot's partitions raw); the plan refuses such a dump anyway.
-    let (rauc, atomupd) = (active(sys, "rauc.service"), active(sys, "atomupd.service"));
-    let skip = rauc == Some(true);
-    if skip {
-        sys.warn_refused("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them, and load refuses this dump; dump again once it has finished", None);
-    }
-    if rauc.is_none() {
-        sys.warn("SteamOS: systemctl gave no answer about rauc.service, so whether an update is being written can't be told: if one is, the other slot is half-written in this backup; see that none is, or dump and back up again");
+    let rauc = active(sys, "rauc.service");
+    let atomupd = active(sys, "atomupd.service");
+    let may_mount = rauc != Some(true);
+    match rauc {
+        Some(true) => sys.warn_refused("SteamOS: rauc.service is active (an update is being written): the other slot's partitions weren't mounted to read them, and load refuses this dump; dump again once it has finished", None),
+        Some(false) => {}
+        None => sys.warn("SteamOS: systemctl gave no answer about rauc.service, so whether an update is being written can't be told: if one is, the other slot is half-written in this backup; see that none is, or dump and back up again"),
     }
 
-    // The ESP.
     let said = Coded::default();
-    let mut confs = Vec::new();
-    let esp = role("esp").and_then(|r| {
-        with_mounted(sys, r, !skip, &said, |base| {
-            let (o, c) = esp_json(sys, base);
-            confs = c;
-            o
-        })
-    });
-    // Each slot: its efi, rootfs and var.
+    let (esp, confs) = role("esp")
+        .and_then(|r| with_mounted(sys, r, may_mount, &said, |base| esp_json(sys, base)))
+        .unzip();
+    let mut confs = confs.unwrap_or_default();
+    let mut boot_other = Obj::new();
+    for (slot, conf) in &confs {
+        boot_other.put(slot, conf_flag(conf, "boot-other"));
+    }
+
     let mut slots = Vec::new();
     let mut kernels = Vec::new();
-    let mut profiles = Vec::new();
-    let mut tops = Vec::new();
+    let mut btrfs_profiles = Vec::new();
+    let mut btrfs_top_levels = Vec::new();
     for s in SLOTS {
-        let loader = confs
-            .iter()
-            .find(|(x, _)| *x == s)
-            .and_then(|(_, c)| conf_loader(c));
-        let r = read_slot(sys, s, s == slf, &role, !skip, &said, loader);
-        if let Some(p) = r.profiles {
-            profiles.push(p);
-        }
-        if let Some(t) = r.top_level {
-            tops.push(t);
-        }
+        let conf = confs.iter().find(|(slot, _)| *slot == s);
+        let loader = conf.and_then(|(_, conf)| conf_loader(conf));
+        let slot = read_slot(sys, s, s == slf, &role, may_mount, &said, loader);
+        btrfs_profiles.extend(slot.profiles);
+        btrfs_top_levels.extend(slot.top_level);
         if s != slf {
-            kernels.extend(r.kernels);
+            kernels.extend(slot.kernels);
         }
-        slots.push(r.json.build());
+        let json = slot.json.build();
+        // The slot steamcl boots is one of those with a loader.
+        if !has_loader(&json) {
+            confs.retain(|(slot, _)| *slot != s);
+        }
+        slots.push(json);
     }
+    let (selected, fallback) = selected(&confs).unzip();
+    let esp = esp.map(|o| {
+        o.set("selected", selected)
+            .set("selected_fallback", fallback)
+            .set("boot_other", boot_other)
+    });
 
-    // The slot steamcl boots: of those with a loader (an efi partition that
-    // wasn't read counts as having one).
-    let boot_other = {
-        let mut o = Obj::new();
-        for (s, c) in &confs {
-            o.put(s, conf_flag(c, "boot-other"));
-        }
-        o.build()
-    };
-    confs.retain(|(s, _)| {
-        let is = |v: &Value, k: &str| v.at(&[k, "efi_program"]) == Some(&Value::Bool(true));
-        !slots.iter().any(|v: &Value| {
-            v.get("slot").and_then(Value::as_str) == Some(*s)
-                && v.at(&["read", "efi"]) == Some(&Value::Bool(true))
-                && !is(v, "loader")
-                && !is(v, "grubx64_efi")
-        })
-    });
-    let sel = selected(&confs);
-    let esp_json = esp.map(|mut o| {
-        o.put("selected", sel.as_ref().map(|x| x.0.clone()));
-        o.put("selected_fallback", sel.as_ref().map(|x| x.1));
-        o.put("boot_other", boot_other.clone());
-        o.build()
-    });
-    let sync = sys.read_trim(SYNC_TRIGGER);
-    let pending = Obj::new()
-        .set("reboot_for_update", sys.exists(REBOOT_FOR_UPDATE))
-        .set("sync_trigger", sys.exists(SYNC_TRIGGER))
-        .set("sync_trigger_slot", sync.filter(|t| !t.is_empty()))
-        .set("rauc_active", rauc)
-        .set("atomupd_active", atomupd);
     let mut json = Obj::new()
         .set("self", slf.as_str())
-        .set("other", oth)
+        .set("other", other_slot(&slf))
         .set("roles", roles.iter().map(Role::json).collect::<Vec<_>>())
-        .set("missing_roles", missing.clone())
-        .set("other_partitions", extra)
-        .set("esp", esp_json)
+        .set("missing_roles", missing)
+        .set("other_partitions", other_partitions)
+        .set("esp", esp)
         .set("slots", slots)
-        .set("pending", pending)
-        .set("mounts_skipped", skip)
+        .set("pending", pending_json(sys, rauc, atomupd))
+        .set("mounts_skipped", !may_mount)
         .set("warnings", said.warnings())
         .set("warning_codes", said.codes())
         .build();
     let unread = crate::load::steamos::unread(&json);
     // (Not root: said once for the whole dump.)
-    if sys.privileged && !skip && !unread.is_empty() {
+    if sys.privileged && may_mount && !unread.is_empty() {
         sys.warn_refused(format!("SteamOS: {} couldn't be read, so whether this system can be restored isn't known: load refuses this layout; dump and back up again once they can be read", unread.join(", ")), None);
     }
 
-    // backup_sources: the eight at the tree's paths.
     let mut sources: Vec<BackupSource> = roles
         .iter()
-        .filter_map(|r| {
-            let path = tree_path(&r.partlabel, &slf)?;
-            let fstype = r.fstype.clone().unwrap_or_default();
-            let from = r.mounted_at.clone().filter(|m| m == path);
-            let hint = MountHint {
-                device: format!("/dev/disk/by-partlabel/{}", r.partlabel),
-                fstype: fstype.clone(),
-                options: crate::abroot::ro_options(&fstype),
-                command: crate::rolog::hint_command(
-                    &fstype,
-                    &format!("/dev/disk/by-partlabel/{}", r.partlabel),
-                    path,
-                ),
-            };
-            let note = match path {
-                "/" => ROOT_NOTE,
-                "/efi" | "/esp" => AUTOMOUNT_NOTE,
-                "/var/mnt" | "/var/mnt/var" | "/var/mnt/efi" => HINT_NOTE,
-                _ => PLAIN_NOTE,
-            };
-            Some(BackupSource {
-                path: path.to_string(),
-                subvol: (fstype == "btrfs").then(|| "/".to_string()),
-                from: from.clone(),
-                device: Some(r.dev.clone()),
-                fstype,
-                source: r.node(),
-                // Every entry nothing has mounted at its path says how.
-                mount: from.is_none().then_some(hint),
-                note: Some(note.to_string()),
-            })
-        })
+        .filter_map(|r| backup_source(r, &slf))
         .collect();
     sources.sort_by(|a, b| a.path.cmp(&b.path));
     let refusals = own.refusals("SteamOS", &sources);
@@ -999,46 +989,38 @@ pub(crate) fn read(
     Some(Dump {
         json,
         sources,
-        devices: roles.iter().map(|r| r.dev.clone()).collect(),
+        devices: roles.into_iter().map(|r| r.dev).collect(),
         kernels,
-        btrfs_profiles: profiles,
-        btrfs_top_levels: tops,
+        btrfs_profiles,
+        btrfs_top_levels,
     })
 }
 
 /// Why a dump can't be used, when it's `SteamOS`'s and refused.
 pub(crate) fn refusal(v: &Value) -> Option<String> {
-    let r: Vec<&str> = v
-        .at(&["boot", "steamos", "refusals"])
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    (!r.is_empty()).then(|| r.join("; "))
+    let refusals = v.arr_at(&["boot", "steamos", "refusals"]);
+    let texts: Vec<&str> = refusals.iter().filter_map(Value::as_str).collect();
+    (!texts.is_empty()).then(|| texts.join("; "))
 }
 
 /// BOOT (the dump's boot section) with boot.steamos in it and the other
 /// slot's kernels in boot.kernels.installed (the booted slot's are /boot's,
 /// marked with their slot).
 pub(crate) fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
+    // autorewritten
     let Some(d) = d else { return boot };
-    let slf = d
-        .json
-        .get("self")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some(a) = boot
+    if let Some(installed) = boot
         .at_mut(&["kernels", "installed"])
         .and_then(Value::as_array_mut)
     {
-        for k in a.iter_mut() {
-            if let (Value::Obj(o), Some(s)) = (k, &slf) {
-                if !o.iter().any(|(x, _)| x == "slot") {
-                    o.push(("slot".into(), Value::from(s.as_str())));
+        if let Some(slf) = d.json.get_str("self") {
+            for kernel in installed.iter_mut() {
+                if kernel.get("slot").is_none() {
+                    kernel.put("slot", slf);
                 }
             }
         }
-        a.extend(d.kernels.iter().cloned());
+        installed.extend_from_slice(&d.kernels);
     }
     boot.put("steamos", d.json.clone());
     boot

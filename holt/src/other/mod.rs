@@ -83,6 +83,15 @@ impl Family {
         matches!(self, Self::Redox | Self::Genode)
     }
 
+    /// `mount -o`'s word for no options of its own on FAM: a BSD's mount
+    /// knows no "defaults" ("mount option <defaults> is unknown").
+    pub(crate) fn no_mount_options(fam: Option<Self>) -> &'static str {
+        match fam {
+            Some(Self::FreeBsd | Self::NetBsd | Self::OpenBsd | Self::DragonFly) => "rw",
+            _ => "defaults",
+        }
+    }
+
     /// A report's family: os.family, absent from Linux's.
     pub fn of_layout(v: &Value) -> Option<Self> {
         v.at(&["os", "family"])

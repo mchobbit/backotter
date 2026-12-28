@@ -1920,6 +1920,19 @@ pub(super) mod tests {
         assert!(dropped.is_empty(), "{dropped:#?}");
     }
 
+    /// Bsd-night U, b03: a root that fstab mounts `ro` (an appliance's):
+    /// load's `mount -o defaults` failed after the wipe ("mount option
+    /// <defaults> is unknown").
+    #[test]
+    fn no_mount_by_defaults() {
+        let (t, r, _) = uefi_ufs("fbsd-ro", "/dev/vtbd0p2", None);
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\tro\t1\t1\n");
+        let (_, b, lines) = dump_and_plan(&t, r);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target";
+        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+    }
+
     /// `uefi_ufs` on NVMe disks, nda0 and nda1 (/data), whose fstab and
     /// mounts have their other names; LINKS: with /dev's links from those.
     fn nda_ufs(tag: &str, links: bool) -> (crate::testutil::Tree, crate::sys::FakeRunner) {

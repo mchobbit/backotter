@@ -12315,6 +12315,9 @@ impl Builder<'_> {
                     format!("{opts},errors=remount-ro")
                 };
             }
+            if opts == "defaults" {
+                opts = crate::other::Family::no_mount_options(self.fam).into();
+            }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
                 file.clone(),

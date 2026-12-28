@@ -170,12 +170,6 @@ fn needs(f: &[&Feature]) -> String {
 /// What an XFS with crc always has besides: mkfs.xfs refuses one without.
 const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
-/// The types whose driver the kernel must have at all (ext2's and ext3's
-/// can be ext4's).
-const DRIVERS: [&str; 8] = [
-    "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
-];
-
 /// What the image's filesystem is made without: what names the source's, and
 /// its size and what follows from it.  (A second XFS or btrfs of a UUID
 /// that's mounted wouldn't mount.)  Nor an ext's errors behaviour: the trial
@@ -207,6 +201,76 @@ const LEFT_OUT: [&str; 24] = [
     "errors_behavior",
 ];
 
+/// The image's path for mkfs, in the tmpfs.
+const IMAGE: &str = "./i";
+
+/// C for the image: without its names and its size (`LEFT_OUT`), nor the
+/// features OFF.
+fn scratch(c: &Value, off: &[&Feature]) -> Value {
+    // autorewritten
+    let is_off = |name: &str| off.iter().any(|f| f.name == name);
+    let mut c = c.clone();
+    let Value::Obj(fields) = &mut c else {
+        return c;
+    };
+    fields.retain(|(key, _)| !LEFT_OUT.contains(&key.as_str()));
+    // mkfs.f2fs -C turns casefold on by itself.
+    if is_off("casefold") {
+        fields.retain(|(key, _)| key != "encoding");
+    }
+    for (key, value) in fields {
+        if let ("features" | "compat_ro_features" | "version_flags", Value::Arr(list)) =
+            (key.as_str(), value)
+        {
+            list.retain(|f| !f.as_str().is_some_and(is_off));
+        }
+    }
+    if is_off(XFS_V4.name) { xfs_v5(c) } else { c }
+}
+
+/// The XFS C with crc, and what mkfs.xfs then takes: inodes of 512 bytes or
+/// more, blocks (and a directory's) of 1024, and a log of version 2.
+fn xfs_v5(mut c: Value) -> Value {
+    // autorewritten
+    let mut features = super::readback::features(&c);
+    features.extend(XFS_V5.map(String::from));
+    c.put("features", features);
+    for (key, least) in [
+        ("inode_size", 512),
+        ("block_size", 1024),
+        ("dir_block_size", 1024),
+        ("log_version", 2),
+    ] {
+        // One C doesn't give stays mkfs's own choice.
+        if let Some(n) = c.get_u64(key) {
+            c.put(key, n.max(least));
+        }
+    }
+    c
+}
+
+/// load's own mkfs command for C on the image, and the image's size in MiB
+/// (mkfs.xfs makes none under 300, and zeroes a log of 64).
+fn mkfs(ty: &str, c: &Value) -> Option<(Vec<String>, u32)> {
+    // autorewritten
+    Some(match ty {
+        "xfs" => (commands::mkfs_xfs(IMAGE, c, None), 512),
+        "btrfs" => {
+            let devices = [IMAGE.to_string()];
+            (commands::mkfs_btrfs(&devices, c, &Value::Null), 256)
+        }
+        "ext4" => (commands::mke2fs(IMAGE, c), 64),
+        "f2fs" => (commands::mkfs_f2fs(IMAGE, c), 128),
+        _ => return None,
+    })
+}
+
+/// The types whose driver the kernel must have at all (ext2's and ext3's
+/// can be ext4's).
+const DRIVERS: [&str; 8] = [
+    "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "nilfs2", "jfs", "vfat",
+];
+
 /// The memory the image and its tmpfs can take, and what must be free for it.
 const TMPFS_MIB: u32 = 256;
 const FREE_MIB: u64 = 384;
@@ -214,9 +278,6 @@ const FREE_MIB: u64 = 384;
 /// How long a trial may take, all its tries together: it ends itself, well
 /// before `sys::TIME_LIMIT`, which would kill `unshare` and nothing of it.
 const TRIAL_SECS: u64 = 20;
-
-/// The image's path for mkfs, in the tmpfs.
-const IMAGE: &str = "./i";
 
 /// A filesystem format makes and a stage mounts.
 struct Made<'a> {
@@ -269,76 +330,6 @@ fn made(built: &Built) -> Vec<Made<'_>> {
         }
     }
     out
-}
-
-/// C for the image: without its names and its size (`LEFT_OUT`), nor the
-/// features OFF.
-fn scratch(c: &Value, off: &[&Feature]) -> Value {
-    let Value::Obj(kv) = c else {
-        return c.clone();
-    };
-    let is_off = |f: &str| off.iter().any(|o| o.name == f);
-    let out = Value::Obj(
-        kv.iter()
-            .filter(|(k, _)| !LEFT_OUT.contains(&k.as_str()))
-            // mkfs.f2fs -C turns casefold on by itself.
-            .filter(|(k, _)| !(k == "encoding" && is_off("casefold")))
-            .map(|(k, v)| {
-                let v = match v {
-                    Value::Arr(a)
-                        if k == "features" || k == "compat_ro_features" || k == "version_flags" =>
-                    {
-                        Value::Arr(
-                            a.iter()
-                                .filter(|f| !f.as_str().is_some_and(is_off))
-                                .cloned()
-                                .collect(),
-                        )
-                    }
-                    v => v.clone(),
-                };
-                (k.clone(), v)
-            })
-            .collect(),
-    );
-    if is_off(XFS_V4.name) {
-        return xfs_v5(out);
-    }
-    out
-}
-
-/// The XFS C with crc, and what mkfs.xfs then takes: inodes of 512 bytes or
-/// more, blocks (and a directory's) of 1024, and a log of version 2.
-fn xfs_v5(mut c: Value) -> Value {
-    let mut f = super::readback::features(&c);
-    f.extend(XFS_V5.map(str::to_string));
-    c.put("features", f);
-    for (k, least) in [
-        ("inode_size", 512),
-        ("block_size", 1024),
-        ("dir_block_size", 1024),
-        ("log_version", 2),
-    ] {
-        if let Some(n) = c.get(k).and_then(Value::as_u64) {
-            c.put(k, n.max(least));
-        }
-    }
-    c
-}
-
-/// load's own mkfs command for C on the image, and the image's size in MiB
-/// (mkfs.xfs makes none under 300, and zeroes a log of 64).
-fn mkfs(ty: &str, c: &Value) -> Option<(Vec<String>, u32)> {
-    Some(match ty {
-        "xfs" => (commands::mkfs_xfs(IMAGE, c, None), 512),
-        "btrfs" => (
-            commands::mkfs_btrfs(&[IMAGE.to_string()], c, &Value::Null),
-            256,
-        ),
-        "ext4" => (commands::mke2fs(IMAGE, c), 64),
-        "f2fs" => (commands::mkfs_f2fs(IMAGE, c), 128),
-        _ => return None,
-    })
 }
 
 /// What `unshare` runs, in a mount namespace of its own, where the tmpfs,

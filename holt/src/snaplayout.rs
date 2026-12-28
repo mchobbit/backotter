@@ -319,7 +319,7 @@ fn layout_of(system: &Value, in_snap: &str) -> Result<(String, usize), (E, Strin
     Ok((text, headers))
 }
 
-/// The flags that take a value, in the order `asked` takes the values apart.
+/// The flags that take a value: each has its variable in `asked`.
 const VALUE_FLAGS: [&str; 7] = [
     "--repo",
     "--repo-file",
@@ -382,34 +382,39 @@ fn asked(args: &[String], json: bool) -> Result<(Ask, String), (E, String)> {
         return Err((E::SchemaUnknown, why));
     }
     let bad = |why: &str| Err((E::BadArgs, why.to_string()));
-    let mut values = [const { None::<String> }; VALUE_FLAGS.len()];
+    let mut repo = None;
+    let mut repo_file = None;
+    let mut password_file = None;
+    let mut ssh_key = None;
+    let mut snapshot = None;
+    let mut install_id = None;
+    let mut archiver = None;
     let mut files = Vec::new();
     let mut rest = args.iter();
     while let Some(a) = rest.next() {
-        if let Some(i) = VALUE_FLAGS.iter().position(|flag| a == flag) {
-            let Some(value) = rest.next() else {
-                return bad(&format!("{a} needs a value"));
-            };
-            if values[i].replace(value.clone()).is_some() {
-                return bad(&format!("{a} is given twice"));
-            }
-        } else if jsonout::is_json_flag(a) {
+        let slot = match a.as_str() {
+            "--repo" => &mut repo,
+            "--repo-file" => &mut repo_file,
+            "--password-file" => &mut password_file,
+            "--ssh-key" => &mut ssh_key,
+            "--snapshot" => &mut snapshot,
+            "--install-id" => &mut install_id,
+            "--archiver" => &mut archiver,
             // `main` has found it already: JSON.
-        } else if a.starts_with('-') {
-            return bad(&format!("unknown argument {a:?}"));
-        } else {
-            files.push(a);
+            json if jsonout::is_json_flag(json) => continue,
+            flag if flag.starts_with('-') => return bad(&format!("unknown argument {a:?}")),
+            _ => {
+                files.push(a);
+                continue;
+            }
+        };
+        let Some(value) = rest.next() else {
+            return bad(&format!("{a} needs a value"));
+        };
+        if slot.replace(value.clone()).is_some() {
+            return bad(&format!("{a} is given twice"));
         }
     }
-    let [
-        repo,
-        repo_file,
-        password_file,
-        ssh_key,
-        snapshot,
-        install_id,
-        archiver,
-    ] = values;
     let [out] = files[..] else {
         return bad("give the one file to write the layout to");
     };

@@ -439,6 +439,8 @@ fn a_checked_backup_that_cant_be_read_is_said() {
         let of = |what: &str| said.iter().filter(|l| l.starts_with(what)).count();
         assert_eq!((of(&unread), of(skipped)), (1, 1), "{said:?}");
         assert_eq!(doc.get_str("layouts_since"), found.then_some(since));
+        let key = doc.get("layouts_since_unread");
+        assert_eq!(key.is_some(), !found, "{key:?}");
         assert_eq!(doc.get_u64("sequence"), Some(8));
         let unknown = said.iter().any(|l| l.contains("isn't known now"));
         assert_eq!(unknown, !found, "{said:?}");

@@ -2093,6 +2093,7 @@ fn backup_step(
             }
         ));
     }
+    let since_unread = since.is_none() && !carried.unread.is_empty();
     let repository = o.system_repo.clone();
     if let system::Repository::Drive(d) = &repository {
         rep.say(&format!(
@@ -2113,6 +2114,7 @@ fn backup_step(
         capture: rep.capture.clone(),
         at_setup: st.config.keyboard_at_setup.as_ref(),
         layouts_since: since.clone(),
+        since_unread,
         password_hint: st.config.password_hint.clone(),
     })
     .map_err(|e| failed("system_json", e))?;
@@ -2199,8 +2201,8 @@ fn backup_step(
     o.snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
     Ok(SavedDoc {
         text,
-        since_unread: since.is_none() && !carried.unread.is_empty(),
         since,
+        since_unread,
         known,
     })
 }

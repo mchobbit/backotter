@@ -2170,7 +2170,10 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   result.  When the state has none, the checked ones before the newest are
   then read too, until one says it (`decide::carried`).  With none that
   does, and one unread, this backup says none and the state is left without
-  one, so that a later run looks again: never the run's own time.
+  one, so that a later run looks again: never the run's own time.  This
+  backup then has `layouts_since_unread: true`, so that bko-stick-backup,
+  which reads only the newest checked one, doesn't take it for the first
+  (stick-config.md, step 4).
 - `password_hint` when set.
 
 The snapshot's copy always has `layout`; only the stick's may have

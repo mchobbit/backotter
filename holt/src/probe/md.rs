@@ -207,67 +207,90 @@ pub struct Member {
     start: u64,
 }
 
-/// The md superblock of SRC, a whole disk with sectors of SS bytes, if it is
-/// such an array's.  None for one whose checksum is wrong, which the kernel
-/// doesn't take, and for the last partition's own, which with metadata 0.90 is
-/// where the disk's would be, but for no more than that has room for.  Of
-/// several, the newest array's, as mdadm takes it.
+/// The md superblock of SRC, a whole disk with sectors of SS bytes, if its
+/// array is such a RAID1.
+///
+/// Of several superblocks the newest array's counts, as mdadm takes it,
+/// whatever that array is.  Left out are one whose checksum is wrong, which
+/// the kernel doesn't take, and a partition's own (`is_partitions`).
 pub fn member(src: &dyn ByteSource, ss: u64) -> Option<Member> {
+    // autorewritten
     let table = crate::parttable::read_table(src, ss);
-    let parts = table.map(|t| t.extents()).unwrap_or_default();
+    let partitions = table.map(|t| t.extents()).unwrap_or_default();
+    let member_at = |(version, at)| {
+        let b = src.read_exact_at(at, SB_SIZE)?;
+        if le32(&b, 0) != MAGIC {
+            return None;
+        }
+        if version != "0.90" {
+            return member_1(&b, version, at);
+        }
+        let of_a_partition = partitions.iter().any(|&(_, start, sectors)| {
+            is_partitions(&b, at, start.saturating_mul(ss), sectors.saturating_mul(ss))
+        });
+        if of_a_partition { None } else { member_090(&b) }
+    };
     (locations(src.size()).into_iter())
-        .filter_map(|(version, at)| {
-            let b = src.read_exact_at(at, SB_SIZE)?;
-            if le32(&b, 0) != MAGIC {
-                return None;
-            }
-            if version != "0.90" {
-                let own = le32(&b, 4) == 1 && le64(&b, 144).checked_mul(512) == Some(at);
-                let whole = crate::mdsb::csum(&b) == Some(le32(&b, crate::mdsb::CSUM));
-                return (own && whole).then(|| Member {
-                    version,
-                    uuid: mdadm_uuid(sub(&b, 16, 16)),
-                    name: crate::bytes::label(sub(&b, 32, 32)),
-                    level: le32(&b, 72),
-                    created: le64(&b, 64) & 0xff_ffff_ffff,
-                    updated: le64(&b, 192) & 0xff_ffff_ffff,
-                    start: le64(&b, 128),
-                });
-            }
-            let last = |(_, start, n): &(u32, u64, u64)| {
-                let at = at.checked_sub(start.saturating_mul(ss));
-                let places = locations(n.saturating_mul(ss));
-                let own = |o: u64| Some(o) == at && size_090(&b) <= o;
-                places.iter().any(|(v, o)| *v == version && own(*o))
-            };
-            let own = le32(&b, 4) == 0 && !parts.iter().any(last);
-            (own && whole_090(&b)).then(|| Member {
-                version,
-                uuid: uuid_090(&b),
-                name: None,
-                level: le32(&b, 28),
-                created: u64::from(le32(&b, 24)),
-                updated: u64::from(le32(&b, 128)),
-                start: 0,
-            })
-        })
+        .filter_map(member_at)
         .max_by_key(|m| m.created)
         .filter(|m| m.level == 1 && m.start == 0)
+}
+
+/// Whether the 0.90 superblock B, at byte AT of the disk, is that of the
+/// partition of SIZE bytes from byte START on: the last partition's can lie
+/// just where the disk's would.  One for more than the partition has room for
+/// is the disk's.
+fn is_partitions(b: &[u8], at: u64, start: u64, size: u64) -> bool {
+    let Some(inside) = at.checked_sub(start) else {
+        return false;
+    };
+    locations(size).contains(&("0.90", inside)) && size_090(b) <= inside
+}
+
+/// What the 1.x superblock B says, if it is whole and belongs at byte AT.
+fn member_1(b: &[u8], version: &'static str, at: u64) -> Option<Member> {
+    // autorewritten
+    let belongs = le32(b, 4) == 1 && le64(b, 144).checked_mul(512) == Some(at);
+    let whole = crate::mdsb::csum(b) == Some(le32(b, crate::mdsb::CSUM));
+    // A time's low 40 bits are its seconds, the others microseconds.
+    let seconds = |at| le64(b, at) & 0xff_ffff_ffff;
+    (belongs && whole).then(|| Member {
+        version,
+        uuid: mdadm_uuid(sub(b, 16, 16)),
+        name: crate::bytes::label(sub(b, 32, 32)),
+        level: le32(b, 72),
+        created: seconds(64),
+        updated: seconds(192),
+        start: le64(b, 128),
+    })
+}
+
+/// What the 0.90 superblock B says, if it is whole.
+fn member_090(b: &[u8]) -> Option<Member> {
+    // autorewritten
+    (le32(b, 4) == 0 && whole_090(b)).then(|| Member {
+        version: "0.90",
+        uuid: uuid_090(b),
+        name: None,
+        level: le32(b, 28),
+        created: le32(b, 24).into(),
+        updated: le32(b, 128).into(),
+        start: 0,
+    })
 }
 
 /// Whether the 0.90 superblock B has the checksum the kernel wants
 /// (`calc_sb_csum`, `md_csum_fold`): of its words, that field as zero, the
 /// carry folded in, and compared as 16 bits.
 fn whole_090(b: &[u8]) -> bool {
-    let fold = |n: u32| {
-        let n = (n & 0xffff).saturating_add(n >> 16);
-        (n & 0xffff).saturating_add(n >> 16)
-    };
-    let has = le32(b, 152);
+    let stored = u64::from(le32(b, 152));
     let words: u64 = b.chunks_exact(4).map(|w| u64::from(le32(w, 0))).sum();
-    let sum = words.saturating_sub(u64::from(has));
-    let (low, carry) = (le32(&sum.to_le_bytes(), 0), le32(&sum.to_le_bytes(), 4));
-    fold(low.wrapping_add(carry)) == fold(has)
+    let sum = words.saturating_sub(stored);
+    // In the kernel's 32 bits, a carry out of this is lost.
+    let sum = (sum & 0xffff_ffff).saturating_add(sum >> 32) & 0xffff_ffff;
+    // Twice, as the first can carry again.
+    let fold = |n: u64| (n & 0xffff).saturating_add(n >> 16);
+    fold(fold(sum)) == fold(fold(stored))
 }
 
 impl Member {

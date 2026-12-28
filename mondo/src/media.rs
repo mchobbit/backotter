@@ -265,6 +265,120 @@ fn twice(what: &str, a: &Place, b: &Place, discs: &[Medium]) -> Refusal {
     Refusal::new("set_twice", text)
 }
 
+fn small_file(top: &Path, rel: &str) -> io::Result<Vec<u8>> {
+    let src = open_regular(top, rel)?;
+    if src.size() > SMALL_MAX {
+        return Err(io::Error::other("it is too long"));
+    }
+    let mut b = Vec::new();
+    Range::whole(Arc::new(src)).read_to_end(&mut b)?;
+    Ok(b)
+}
+
+/// The medium in DIR, by the number it gives itself.
+fn medium(dir: &Path) -> Result<Medium, Refusal> {
+    // autorewritten
+    const REL: &str = "archives/THIS-CD-NUMBER";
+    let no = |why: String| {
+        let text = format!("{} isn't a Mondo medium: {why}", dir.display());
+        Refusal::new("not_a_medium", text)
+    };
+    let text = small_file(dir, REL).map_err(|e| no(format!("{REL}: {e}")))?;
+    let number = parse(text.trim_ascii()).filter(|&n| n > 0);
+    Ok(Medium {
+        number: number.ok_or_else(|| no(format!("{REL} holds no number")))?,
+        dir: dir.to_owned(),
+    })
+}
+
+/// The media in DIRS by number: 1 to the last, none missing or twice.
+fn discs(dirs: &[PathBuf]) -> Result<Vec<Medium>, Refusal> {
+    // autorewritten
+    let discs: Result<Vec<_>, _> = dirs.iter().map(|d| medium(d)).collect();
+    let mut discs = discs?;
+    discs.sort_by_key(|d| d.number);
+    for pair in discs.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.number == b.number {
+            let (n, a, b) = (a.number, a.dir.display(), b.dir.display());
+            let text = format!("{a} and {b} are both medium {n}");
+            return Err(Refusal::new("medium_twice", text));
+        }
+    }
+    let mut missing = Gaps::default();
+    let mut next = 1;
+    for d in &discs {
+        missing.add(next, d.number.into());
+        next = u64::from(d.number) + 1;
+    }
+    missing.refuse("medium_missing", "media")?;
+    let Some(last) = discs.last().map(|d| d.number) else {
+        return Err(Refusal::new("medium_missing", "no medium was given"));
+    };
+    for d in &discs {
+        let n = d.number;
+        // Only that it exists counts, as for Mondo.
+        let mark = d.dir.join("archives/NOT-THE-LAST");
+        let more = mark.symlink_metadata().is_ok();
+        let text = match (more, n == last) {
+            (true, true) => format!("medium {n} isn't the last one; the ones after it are missing"),
+            (false, false) => format!("medium {n} says it is the last one, and it isn't"),
+            _ => continue,
+        };
+        return Err(Refusal::new("medium_missing", text));
+    }
+    Ok(discs)
+}
+
+/// What is needed of `images/all.tar.gz`.  Of a name that is there twice, the last one.
+#[derive(Default)]
+struct AllTar {
+    cfg: Option<Vec<u8>>,
+    bigs: Option<Vec<u8>>,
+    /// The other `LAYOUT_RECORDS` that are there.
+    for_layout: BTreeMap<String, Small>,
+}
+
+impl AllTar {
+    /// Takes them out of TAR.  The error says why TAR can't be read to its end, or why one
+    /// of the two that `unpack` goes by can't; what came before stays.
+    fn fill(&mut self, tar: &mut star::Reader) -> Result<(), String> {
+        // autorewritten
+        loop {
+            let e = match tar.step().map_err(|e| e.text)? {
+                Step::Entry(e) => e,
+                Step::Skipped { .. } => continue,
+                Step::End(_) => return Ok(()),
+            };
+            let mut whole = |max| {
+                let mut keep = Keep::new(max);
+                match tar.data(&mut keep) {
+                    Ok(_) => Ok(keep.bytes),
+                    Err(e) => Err(format!("one of the records: {}", why(e))),
+                }
+            };
+            let name = std::str::from_utf8(e.path.bytes()).unwrap_or_default();
+            match (name, &e.kind) {
+                ("tmp/mondorestore.cfg", Kind::File) => self.cfg = Some(whole(CFG_MAX)?),
+                ("tmp/biggielist.txt", Kind::File) => self.bigs = Some(whole(FILELIST_MAX)?),
+                (name, kind) if LAYOUT_RECORDS.contains(&name) => {
+                    // `unpack` has no use for it: a bad one is no damage to
+                    // tell of, unless the next step finds it too.
+                    let small = if *kind == Kind::File {
+                        let mut keep = Keep::new(LAYOUT_RECORD_MAX);
+                        let got = tar.data(&mut keep);
+                        keep.small(got.map(|_| ()))
+                    } else {
+                        no_file(kind)
+                    };
+                    self.for_layout.insert(name.into(), small);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 impl Media {
     /// The media in DIRS, in any order.
     ///
@@ -272,6 +386,7 @@ impl Media {
     ///
     /// Every reason not to start: docs/design/mondo-unpack.md, "Refusals".
     pub fn open(dirs: &[PathBuf], tools: &Tools) -> Result<Self, Refusal> {
+        // autorewritten
         let mut m = Self {
             discs: discs(dirs)?,
             serial: None,
@@ -302,123 +417,88 @@ impl Media {
         self.notes.push(Item::general(Code::Records, text));
     }
 
+    /// The serial string that all media have, to be shown.
     fn one_serial(&mut self) -> Result<Option<String>, Refusal> {
-        let serials: Vec<_> = self
-            .discs
-            .iter()
-            .map(|d| small_file(&d.dir, "archives/SERIAL-STRING").ok())
-            .map(|s| s.map(|b| b.trim_ascii().to_vec()))
-            .map(|s| s.filter(|b| !b.is_empty()))
-            .collect();
-        if serials.len() == 1 && serials[0].is_none() {
+        // autorewritten
+        // An empty one says as little as none.
+        let serial = |d: &Medium| {
+            let text = small_file(&d.dir, "archives/SERIAL-STRING").ok()?;
+            Some(text.trim_ascii().to_vec()).filter(|s| !s.is_empty())
+        };
+        let first = serial(&self.discs[0]);
+        for d in &self.discs[1..] {
+            let text = match (&first, &serial(d)) {
+                (Some(a), Some(b)) if a == b => continue,
+                (Some(_), Some(_)) => {
+                    format!("medium {} is from another backup than medium 1", d.number)
+                }
+                _ => "not every medium has a serial string".into(),
+            };
+            return Err(Refusal::new("mixed_backups", text));
+        }
+        if first.is_none() {
             self.note("the medium has no serial string, so nothing says which backup it is of");
         }
-        for (d, s) in self.discs.iter().zip(&serials) {
-            if serials.len() > 1 && (s.is_none() || *s != serials[0]) {
-                let what = if s.is_none() || serials[0].is_none() {
-                    "not every medium has a serial string".into()
-                } else {
-                    format!("medium {} is from another backup than medium 1", d.number)
-                };
-                return Err(Refusal::new("mixed_backups", what));
-            }
-        }
-        Ok(serials.into_iter().next().flatten().map(|s| show(&s)))
+        Ok(first.map(|s| show(&s)))
     }
 
     /// `images/all.tar.gz`: the configuration, checked, and the names of the
     /// big files.
     fn read_records(&mut self) -> Result<Option<Vec<Vec<u8>>>, Refusal> {
+        // autorewritten
         const REL: &str = "images/all.tar.gz";
         let no = |text: String| Refusal::new("no_records", text);
-        let first = &self.discs[0].dir;
-        let src = open_regular(first, REL)
+        let src = open_regular(&self.discs[0].dir, REL)
             .map_err(|e| no(format!("medium 1 has no {REL} that can be read: {e}")))?;
         let unpacked = Gunzip::new(Range::whole(Arc::new(src)), RECORDS_MAX);
         let mut tar = star::Reader::new(star::Input::Packed(Box::new(unpacked)));
-        let (mut cfg, mut bigs) = (None, None);
-        let damage = loop {
-            let e = match tar.step() {
-                Ok(Step::Entry(e)) => e,
-                Ok(Step::End(_)) => break None,
-                Ok(Step::Skipped { .. }) => continue,
-                Err(e) => break Some(e.text),
-            };
-            let name = std::str::from_utf8(e.path.bytes()).unwrap_or_default();
-            let for_layout = LAYOUT_RECORDS.contains(&name);
-            if e.kind != Kind::File {
-                if for_layout {
-                    self.record_files.insert(name.into(), no_file(&e.kind));
-                }
-                continue;
-            }
-            let (to, max) = match e.path.bytes() {
-                b"tmp/mondorestore.cfg" => (&mut cfg, CFG_MAX),
-                b"tmp/biggielist.txt" => (&mut bigs, FILELIST_MAX),
-                _ => {
-                    // `unpack` has no use for it: a bad one is no damage to
-                    // tell of, unless the next step finds it too.
-                    if for_layout {
-                        let mut keep = Keep::new(LAYOUT_RECORD_MAX);
-                        let got = tar.data(&mut keep);
-                        let small = keep.small(got.map(|_| ()));
-                        self.record_files.insert(name.into(), small);
-                    }
-                    continue;
-                }
-            };
-            let mut keep = Keep::new(max);
-            match tar.data(&mut keep) {
-                Ok(_) => *to = Some(keep.bytes),
-                Err(e) => break Some(format!("one of the records: {}", why(e))),
-            }
-        };
-        if let Some(b) = &cfg {
-            let name = LAYOUT_RECORDS[0].to_owned();
-            self.record_files.insert(name, Small::Bytes(b.clone()));
-        }
-        // Past the damage nobody knows what there was.
-        let lost = damage.as_ref().map_or(Small::Absent, |e| {
-            Small::Unreadable(format!("{REL} is damaged before it: {e}"))
-        });
-        for name in LAYOUT_RECORDS {
-            let slot = self.record_files.entry(name.into());
-            slot.or_insert_with(|| lost.clone());
-        }
-        let Some(cfg) = cfg else {
+        let mut all = AllTar::default();
+        let damage = all.fill(&mut tar).err();
+
+        let Some(cfg) = all.cfg else {
             let why = damage.map_or_else(String::new, |e| format!(": {e}"));
             return Err(no(format!("{REL} has no mondorestore.cfg{why}")));
         };
+        // Past the damage nobody knows what there was.
+        let unseen = damage.as_ref().map_or(Small::Absent, |e| {
+            Small::Unreadable(format!("{REL} is damaged before it: {e}"))
+        });
+        self.record_files = LAYOUT_RECORDS
+            .map(|name| (name.to_owned(), unseen.clone()))
+            .into();
+        self.record_files.extend(all.for_layout);
+        let name = LAYOUT_RECORDS[0].to_owned();
+        self.record_files.insert(name, Small::Bytes(cfg.clone()));
+
         if let Some(e) = damage {
             self.note(format!("{REL} is damaged after its configuration: {e}"));
         }
         self.configure(&cfg)?;
-        let bigs = match bigs {
-            Some(b) => Some(b),
-            // The last medium has it too.
-            None => self.discs.last().and_then(|d| {
-                let src = open_regular(&d.dir, "archives/biggielist.txt").ok()?;
-                let mut b = Vec::new();
-                let max = FILELIST_MAX + 1;
-                Range::new(Arc::new(src), 0, max).read_to_end(&mut b).ok()?;
-                Some(b)
-            }),
-        };
-        match bigs.map(|b| lists::names(&mut b.as_slice())).transpose() {
-            Ok(names) => Ok(names),
-            Err(e) => Err(no(format!("the list of big files can't be used: {e}"))),
-        }
+        let bigs = all.bigs.or_else(|| self.last_biggielist());
+        bigs.map(|b| lists::names(&mut b.as_slice()))
+            .transpose()
+            .map_err(|e| no(format!("the list of big files can't be used: {e}")))
+    }
+
+    /// The list of the big files that the last medium has by itself.
+    fn last_biggielist(&self) -> Option<Vec<u8>> {
+        let src = open_regular(&self.discs.last()?.dir, "archives/biggielist.txt").ok()?;
+        // One byte more than it may have: a longer one is to be refused, not cut.
+        let mut src = Range::new(Arc::new(src), 0, FILELIST_MAX + 1);
+        let mut b = Vec::new();
+        src.read_to_end(&mut b).ok()?;
+        Some(b)
     }
 
     /// `mondorestore.cfg`: `key value`, one a line.
     fn configure(&mut self, cfg: &[u8]) -> Result<(), Refusal> {
-        let text = String::from_utf8_lossy(cfg);
-        let mut differential = None;
-        for line in text.lines() {
+        // autorewritten
+        let r = &mut self.records;
+        let mut full = false;
+        for line in String::from_utf8_lossy(cfg).lines() {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
             let value = value.trim();
-            let yes = || matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "1");
-            let r = &mut self.records;
+            let yes = || matches!(&value.to_ascii_lowercase()[..], "true" | "yes" | "1");
             match key {
                 "files-in-filelist" => r.files = value.parse().ok(),
                 "last-filelist-number" => r.last_set = value.parse().ok(),
@@ -426,34 +506,30 @@ impl Media {
                 "acl" => r.acl = yes(),
                 "xattr" => r.xattr = yes(),
                 "datestamp" => r.made = Some(value.to_owned()).filter(|v| !v.is_empty()),
+                "differential" if value == "0" => full = true,
                 "differential" => {
-                    if value != "0" {
-                        return Err(Refusal::new(
-                            "differential",
-                            format!(
-                                "the backup is marked differential (\"{}\"): it only has what \
-                                 changed since a full one.  Mondo also marks one so that was \
-                                 made with -D before there was a full one, though it is full; \
-                                 the media don't tell which it is",
-                                show(value.as_bytes())
-                            ),
-                        ));
-                    }
-                    differential = Some(());
+                    let text = format!(
+                        "the backup is marked differential (\"{}\"): it only has what \
+                         changed since a full one.  Mondo also marks one so that was \
+                         made with -D before there was a full one, though it is full; \
+                         the media don't tell which it is",
+                        show(value.as_bytes())
+                    );
+                    return Err(Refusal::new("differential", text));
                 }
                 _ => {}
             }
         }
-        if differential.is_none() {
-            self.note("the records don't say whether the backup is differential; taken as full");
-        }
-        if let Some(t @ ("tape" | "udev" | "cdstream")) = self.records.media_type.as_deref() {
+        if let Some(t @ ("tape" | "udev" | "cdstream")) = r.media_type.as_deref() {
             let text = format!("backups of the kind \"{t}\" can't be read");
             return Err(Refusal::new("media_type", text));
         }
-        if self.records.last_set.is_none() {
+        if r.last_set.is_none() {
             let top = small_file(&self.discs[0].dir, "LAST-FILELIST-NUMBER").ok();
-            self.records.last_set = top.and_then(|b| parse(b.trim_ascii()));
+            r.last_set = top.and_then(|b| parse(b.trim_ascii()));
+        }
+        if !full {
+            self.note("the records don't say whether the backup is differential; taken as full");
         }
         Ok(())
     }
@@ -943,71 +1019,6 @@ impl Media {
         let parts = self.bigs.iter().flat_map(|b| &b.parts).map(|p| p.size);
         sets.chain(parts).fold(0, u64::saturating_add)
     }
-}
-
-/// The media in DIRS by number: 1 to the last, none missing or twice.
-fn discs(dirs: &[PathBuf]) -> Result<Vec<Medium>, Refusal> {
-    let mut discs = Vec::new();
-    for dir in dirs {
-        let no = |why: String| {
-            Refusal::new(
-                "not_a_medium",
-                format!("{} isn't a Mondo medium: {why}", dir.display()),
-            )
-        };
-        let b = small_file(dir, "archives/THIS-CD-NUMBER")
-            .map_err(|e| no(format!("archives/THIS-CD-NUMBER: {e}")))?;
-        let number = parse(b.trim_ascii())
-            .filter(|&n: &u32| n > 0)
-            .ok_or_else(|| no("archives/THIS-CD-NUMBER holds no number".into()))?;
-        discs.push(Medium {
-            number,
-            dir: dir.clone(),
-        });
-    }
-    discs.sort_by_key(|d| d.number);
-    let mut missing = Gaps::default();
-    let mut next = 1;
-    for (i, d) in discs.iter().enumerate() {
-        if i > 0 && discs[i - 1].number == d.number {
-            let (a, b) = (discs[i - 1].dir.display(), d.dir.display());
-            let text = format!("{a} and {b} are both medium {}", d.number);
-            return Err(Refusal::new("medium_twice", text));
-        }
-        missing.add(next, d.number.into());
-        next = u64::from(d.number) + 1;
-    }
-    missing.refuse("medium_missing", "media")?;
-    if discs.is_empty() {
-        return Err(Refusal::new("medium_missing", "no medium was given"));
-    }
-    let last = discs.len();
-    for (d, i) in discs.iter().zip(1..) {
-        // Only that it exists counts, as for Mondo.
-        let more = d
-            .dir
-            .join("archives/NOT-THE-LAST")
-            .symlink_metadata()
-            .is_ok();
-        let n = d.number;
-        let text = match (more, i == last) {
-            (true, true) => format!("medium {n} isn't the last one; the ones after it are missing"),
-            (false, false) => format!("medium {n} says it is the last one, and it isn't"),
-            _ => continue,
-        };
-        return Err(Refusal::new("medium_missing", text));
-    }
-    Ok(discs)
-}
-
-fn small_file(top: &Path, rel: &str) -> io::Result<Vec<u8>> {
-    let src = open_regular(top, rel)?;
-    if src.size() > SMALL_MAX {
-        return Err(io::Error::other("it is too long"));
-    }
-    let mut b = Vec::new();
-    Range::whole(Arc::new(src)).read_to_end(&mut b)?;
-    Ok(b)
 }
 
 /// Holds a small file whole.

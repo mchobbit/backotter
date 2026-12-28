@@ -376,10 +376,10 @@ impl Builder<'_> {
     /// the ext4 plainly, the FAT with the ownership and mode options the
     /// backup read it with (`easyos_esp_options`).
     pub(crate) fn easyos_mounts(&mut self, e: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
-        let mut out = Vec::new();
+        // autorewritten
+        let mut mounts = Vec::new();
         for (role, what) in ROLES {
-            let Some(x) = part(e, role) else {
+            let Some(p) = part(e, role) else {
                 continue; // easyos_problems says so
             };
             let at = if role == "esp" {
@@ -387,31 +387,29 @@ impl Builder<'_> {
             } else {
                 wkg_at(e)
             };
-            let (Some(src), Some(ty), Some(at)) =
-                (s(x, "device"), s(x, "fstype").filter(|y| !y.is_empty()), at)
-            else {
+            let fstype = p.get_str("fstype").filter(|t| !t.is_empty());
+            let (Some(source), Some(fstype), Some(at)) = (p.get_str("device"), fstype, at) else {
                 self.problems.push(format!(
                     "EasyOS: the dump doesn't say which device, filesystem or place {what} is"
                 ));
                 continue;
             };
-            let Some(node) = self.names.dev(&src) else {
+            let Some(node) = self.names.dev(source) else {
                 self.problems
-                    .push(format!("EasyOS: {what} is {src}, which isn't restored"));
+                    .push(format!("EasyOS: {what} is {source}, which isn't restored"));
                 continue;
             };
-            let opts = if ty == "vfat" {
+            let options = if fstype == "vfat" {
                 self.easyos_esp_options()
             } else {
                 "defaults".to_string()
             };
-            out.push((
-                at.clone(),
-                Cmd::new(&["mount", "-t", &ty, "-o", &opts, &node, &format!("{t}{at}")])
-                    .why(format!("EasyOS: {what}, at {at} in the backup's tree")),
-            ));
+            let dir = format!("{}{at}", self.opts.target);
+            let mount = Cmd::new(&["mount", "-t", fstype, "-o", &options, &node, &dir])
+                .why(format!("EasyOS: {what}, at {at} in the backup's tree"));
+            mounts.push((at, mount));
         }
-        out
+        mounts
     }
 
     /// After the working partition's mount, before the restore: mke2fs's
@@ -425,12 +423,17 @@ impl Builder<'_> {
     /// whatever is there.  A dump that doesn't say (older) keeps it.  None
     /// where nothing is to be done.
     pub(crate) fn easyos_lost_found(&self, e: &Value, p: &str) -> Option<Cmd> {
+        // autorewritten
         if wkg_at(e).as_deref() != Some(p) || !no_lost_found(e) {
             return None;
         }
+        let root = format!("{}{p}", self.opts.target);
         Some(
-            Cmd::new(&["sh", "-c", &lost_found_cmd(&format!("{}{p}", self.opts.target), &lost_found_mark())])
-                .why("EasyOS: the working partition's root had no lost+found (the image's ext4 has none); mke2fs's, empty, removed before the restore, once after this load's format stage made it"),
+            Cmd::new(&["sh", "-c", &lost_found_cmd(&root, &lost_found_mark())]).why(
+                "EasyOS: the working partition's root had no lost+found (the image's ext4 has \
+                 none); mke2fs's, empty, removed before the restore, once after this load's \
+                 format stage made it",
+            ),
         )
     }
 
@@ -438,23 +441,25 @@ impl Builder<'_> {
     /// the mark that this stage made the working partition's ext4 (FORMAT
     /// has its mke2fs), so mke2fs's lost+found is the only one there.
     pub(crate) fn easyos_format_mark(&self, format: &[Cmd]) -> Option<Cmd> {
-        let e = of(&self.layout.v)?;
-        if !no_lost_found(e) {
+        // autorewritten
+        let e = of(&self.layout.v).filter(|e| no_lost_found(e))?;
+        let node = self.names.dev(part(e, "wkg")?.get_str("device")?)?;
+        let makes_it = |c: &Cmd| {
+            let program = c.argv.first().map(String::as_str);
+            matches!(program, Some("mke2fs" | "mkfs.ext4")) && c.argv.contains(&node)
+        };
+        if !format.iter().any(makes_it) {
             return None;
         }
-        let node = part(e, "wkg")
-            .and_then(|x| s(x, "device"))
-            .and_then(|d| self.names.dev(&d))?;
-        let made = format.iter().any(|c| {
-            matches!(
-                c.argv.first().map(String::as_str),
-                Some("mke2fs" | "mkfs.ext4")
-            ) && c.argv.contains(&node)
-        });
-        made.then(|| {
-            Cmd::new(&["sh", "-c", &format!("mkdir -p {RUN_DIR} && printf '%s\\n' {} > {}", super::shell_quote(&node), super::shell_quote(&lost_found_mark()))])
-                .why("EasyOS: this stage made the working partition's ext4, so the mount stage may remove mke2fs's lost+found (the source had none)")
-        })
+        let script = format!(
+            "mkdir -p {RUN_DIR} && printf '%s\\n' {} > {}",
+            super::shell_quote(&node),
+            super::shell_quote(&lost_found_mark())
+        );
+        Some(Cmd::new(&["sh", "-c", &script]).why(
+            "EasyOS: this stage made the working partition's ext4, so the mount stage may \
+             remove mke2fs's lost+found (the source had none)",
+        ))
     }
 
     /// The format and restore stages' command, for a dump of a running
@@ -463,15 +468,12 @@ impl Builder<'_> {
     /// files (a restore made again is a new start for the boot stage's
     /// reset: its flags and times are the snapshot's again).
     pub(crate) fn easyos_flags_clear(&self) -> Option<Cmd> {
-        let e = of(&self.layout.v)?;
-        if !live(e) {
-            return None;
-        }
+        of(&self.layout.v).filter(|e| live(e))?;
         let [dt, xt, xn] = flags_refs();
-        Some(
-            Cmd::new(&["rm", "-f", &dt, &xt, &xn])
-                .why("EasyOS: no times an earlier load saved for the running flags' reset (the boot stage's) are left"),
-        )
+        Some(Cmd::new(&["rm", "-f", &dt, &xt, &xn]).why(
+            "EasyOS: no times an earlier load saved for the running flags' reset (the boot \
+             stage's) are left",
+        ))
     }
 
     /// The boot stage's reset of the running flags (`flags_cmd`), for a
@@ -506,31 +508,23 @@ impl Builder<'_> {
     /// the source mounted it with, where it was mounted (FAT keeps neither),
     /// else "defaults" (EasyOS mounts it nowhere).
     fn easyos_esp_options(&self) -> String {
+        // autorewritten
         const OWNER: [&str; 5] = ["uid=", "gid=", "fmask=", "dmask=", "umask="];
-        let from = self
-            .layout
-            .arr(&["storage", "backup_sources"])
-            .iter()
-            .find(|b| b.get("path").and_then(Value::as_str) == Some(ESP_AT))
-            .and_then(|b| s(b, "from"));
-        let mut kept: Vec<String> = Vec::new();
-        if let Some(m) = from.and_then(|f| {
+        let find = |list: &str, k: &str, v: &str| {
             self.layout
-                .arr(&["storage", "mounts"])
+                .arr(&["storage", list])
                 .iter()
-                .find(|m| s(m, "target").as_deref() == Some(f.as_str()))
-        }) {
-            let all = format!(
-                "{},{}",
-                s(m, "options").unwrap_or_default(),
-                s(m, "super_options").unwrap_or_default()
-            );
-            for o in all
-                .split(',')
-                .filter(|o| OWNER.iter().any(|k| o.starts_with(k)))
-            {
-                if !kept.iter().any(|k| k == o) {
-                    kept.push(o.to_string());
+                .find(|x| x.get_str(k) == Some(v))
+        };
+        let mount = find("backup_sources", "path", ESP_AT)
+            .and_then(|b| b.get_str("from"))
+            .and_then(|from| find("mounts", "target", from));
+        let mut kept: Vec<&str> = Vec::new();
+        for list in ["options", "super_options"] {
+            let options = mount.and_then(|m| m.get_str(list)).unwrap_or_default();
+            for o in options.split(',') {
+                if OWNER.iter().any(|k| o.starts_with(k)) && !kept.contains(&o) {
+                    kept.push(o);
                 }
             }
         }
@@ -545,13 +539,11 @@ impl Builder<'_> {
     /// (its own metadata kept): overlayfs's work directory, which it wants
     /// empty at mount.
     pub(crate) fn easyos_restore_globs(&self) -> Vec<String> {
-        let Some(e) = of(&self.layout.v) else {
-            return Vec::new();
-        };
-        match (wkg_at(e), wkg_dir(e)) {
-            (Some(at), Some(dir)) => vec![format!("!{at}/{}/**", in_tree(&dir, TEMPWORK))],
-            _ => Vec::new(),
-        }
+        let place = of(&self.layout.v).and_then(|e| Some((wkg_at(e)?, wkg_dir(e)?)));
+        place
+            .map(|(at, dir)| format!("!{at}/{}/**", in_tree(&dir, TEMPWORK)))
+            .into_iter()
+            .collect()
     }
 
     /// What load doesn't restore on EasyOS (plan problems), and what the

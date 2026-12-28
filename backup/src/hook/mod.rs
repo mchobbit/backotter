@@ -404,7 +404,9 @@ impl Session {
     /// `post`.
     fn run_pre(&self, h: &Hook, pre: &[String], rep: &mut Report) -> Ran {
         // autorewritten
-        // What became of recording the group; None: never started.
+        // What became of recording the group; None: never told of one (the
+        // pre didn't start, had no thread to read its output, or its group
+        // couldn't be read).
         let recorded = std::cell::Cell::new(None);
         let record = |group: Group| {
             let mut entries = self.owed.clone();
@@ -1594,7 +1596,8 @@ mod tests {
         );
         let mysql = db::Db::new(db::Kind::MySql, "mysql.service", "/var/lib/mysql");
         assert_eq!(with_tools(&mysql, &["mariadb-dump"]), missing("mysqldump"));
-        // Two of a kind come before a tool that isn't there.
+        // MySQL and MariaDB: two of a kind come before a missing tool.
+        // PostgreSQL: a missing pg_dumpall comes first.
         let env = ExampleEnv {
             have: &|_| false,
             postmaster_pid: &|_| None,

@@ -614,7 +614,7 @@ impl Builder<'_> {
             return;
         };
         match self.planned_id(uuid, path) {
-            // As text: the file's own "0269" isn't what the boot stage writes.
+            // As text: where dump read no number, `old` is the file's own text.
             Some(new) if new.to_string() == old => self.notes.push(format!("health-checker: {HC_STATE}'s LAST_WORKING_BTRFS_ID={old} names {path} (LAST_WORKING_SNAPSHOT); that subvolume is ID {new} here too, as planned: the boot stage reads it back with btrfs subvolume show and keeps the file as it is unless the ID differs")),
             Some(new) => self.notes.push(format!("health-checker: {HC_STATE}'s LAST_WORKING_BTRFS_ID={old} names {path} (LAST_WORKING_SNAPSHOT), which is ID {new} here, as planned: the boot stage rewrites the ID from the path, read back with btrfs subvolume show ({old} -> {new}), and keeps the rest of the file byte for byte")),
             None => self.problems.push(format!("health-checker: {HC_STATE}'s LAST_WORKING_SNAPSHOT={path} isn't a subvolume in the layout: its LAST_WORKING_BTRFS_ID={old} can't be made to name it, and its rollback would set a wrong default")),
@@ -1730,11 +1730,11 @@ mod tests {
         );
         // The ID as the file has it, when that is no number: compared as text.
         let b = with(
-            r#"{"last_working_btrfs_id": null, "last_working_btrfs_id_raw": "0269", "last_working_snapshot": "/@/.snapshots/2/snapshot"}"#,
+            r#"{"last_working_btrfs_id": null, "last_working_btrfs_id_raw": "269 ", "last_working_snapshot": "/@/.snapshots/2/snapshot"}"#,
         );
         said(
             &b.notes,
-            "LAST_WORKING_BTRFS_ID=0269 names /@/.snapshots/2/snapshot (LAST_WORKING_SNAPSHOT), which is ID 269 here",
+            "LAST_WORKING_BTRFS_ID=269  names /@/.snapshots/2/snapshot (LAST_WORKING_SNAPSHOT), which is ID 269 here",
         );
         let b = with("{}");
         problems_are(
@@ -1808,8 +1808,8 @@ mod tests {
     }
 
     /// A filesystem that isn't the layout's: all that the boot stage would
-    /// check is on it, so it ends there.  Its case matters to the problem
-    /// alone.
+    /// check is on it, so it ends there.  The layout's own UUID in capitals is
+    /// that problem too, but the boot stage finds the filesystem.
     #[test]
     fn an_unknown_root_filesystem() {
         // autorewritten

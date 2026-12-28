@@ -635,8 +635,9 @@ impl App {
         };
         self.plan = Some(p.clone());
         // A disk left out here, after the passphrases: those typed for it go,
-        // and the plan is made again, as this one was given their files.
-        if !self.leave_out.is_empty() && self.key_retry.is_none() {
+        // and the plan is made again, as this one was given their files.  (One with
+        // a problem may name no keys for that alone.)
+        if !self.leave_out.is_empty() && self.key_retry.is_none() && p.problems.is_empty() {
             let keys = self.asked_keys();
             if self.drop_unasked(&keys) {
                 return Go::Stay;

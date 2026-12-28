@@ -307,8 +307,9 @@ def content_uuids(d):
 
 def disks_under(d, name):
     """The names of the disks the layout's device NAME is on, through LUKS,
-    LVM and md."""
+    LVM and md (or a partition of an array)."""
     above = {x.get("name"): x for sect in ("md_arrays", "dm_devices") for x in storage(d).get(sect) or []}
+    above.update({p.get("name"): {"slaves": [x.get("name")]} for x in storage(d).get("md_arrays") or [] for p in x.get("partitions") or []})
     devs, out, seen, todo = devices(d), set(), set(), [name]
     while todo:
         n = todo.pop()
@@ -331,9 +332,6 @@ def on_disks(layout_path, disks, *names):
         for x in st.get("dm_devices") or []:
             dm = x.get("dm") or {}
             if name in (dm.get("dm_name"), f"{dm.get('vg')}/{dm.get('lv')}"):
-                on.add(x.get("name"))
-        for x in st.get("md_arrays") or []:
-            if name in [p.get("name") for p in x.get("partitions") or []]:
                 on.add(x.get("name"))
         # An LV that wasn't active has no device: its group's.
         for vg in (st.get("lvm") or {}).get("volume_groups") or []:

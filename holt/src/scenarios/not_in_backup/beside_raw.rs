@@ -269,6 +269,50 @@ fn what_is_on_a_partition_beside_a_raw_volume_offers_to_leave_the_disk_out() {
     }
 }
 
+/// A mirror over sdk and sdl, of each of which the backup has a raw volume; sdk restored in place and the old sdl chosen for the
+/// system's disk: that is wiped, and refused, with both left out too, so it isn't
+/// offered.  On new disks for the others it is.
+#[test]
+fn a_mirror_with_a_half_on_the_systems_target_is_not_offered_to_leave_out() {
+    let add = |t: &Tree| {
+        lvm_disks(t, 2, &[("blob2", 1, 1, b"some bytes".to_vec())]);
+        let on = ["sdk", "sdl"].map(|d| extra_of(t, d, None, [LINUX, ""], &member()));
+        array(t, "1.2", &[&on[0], &on[1]], &on_md());
+    };
+    let t = kdelinux::kdelinux_tree(true);
+    add(&t);
+    let v = run(&t, true, kdelinux::kdelinux_runner());
+    let t = Tree::new("not-in-backup-mirror");
+    add(&t);
+    let on = itself(&t, &[("sdk", "vdd"), ("sdl", "vde")]);
+    for (i, d) in ["vdc", "vdf"].iter().enumerate() {
+        on.disk(
+            d,
+            &format!("253:{}", 160 + i * 16),
+            &vec![0u8; 200 * MIB],
+            512,
+        );
+    }
+    let out = ["--leave-out-disk", "sdk", "--leave-out-disk", "sdl"];
+    for (system, sdl, offered) in [
+        ("vdc", "vde", true),
+        ("vdc", "vdf", true),
+        ("vde", "vdf", false),
+    ] {
+        let args = in_place(&[("nvme0n1", system), ("sdk", "vdd"), ("sdl", sdl)]);
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{system}, {sdl}: {p:?}");
+        assert_eq!(p[0].str_field("dev"), Some("md0"));
+        assert_eq!(p[0].str_field("target"), Some("vdd"));
+        let text = &p[0].text;
+        assert_eq!(text.contains("--leave-out-disk"), offered, "{sdl}: {text}");
+        assert_eq!(p[0].field("disks").is_some(), offered, "{sdl}");
+        // As it is once they are left out.
+        let left = problems(&v, &on, &in_place(&[("nvme0n1", system)]), &out);
+        assert_eq!(left.is_empty(), offered, "{system}: {left:?}");
+    }
+}
+
 /// The disk that holds them chosen for another old disk, the system's: to leave
 /// sdk out wouldn't spare it, so only --accept-empty is named, and no `disks`.
 #[test]

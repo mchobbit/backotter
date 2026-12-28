@@ -1634,13 +1634,18 @@ pub fn md_partitions(dev: &str, parts: &str, many: bool, disk: Option<&str>, unr
         None if undated => format!("{dev} is on {on} right now.  It can't be told whether that is the old one, or one that an earlier restore made.  This may be {their} only copy."),
         None => format!("{dev} is on {on} right now, and that is {their} only copy."),
     };
+    let lacks = match (apart, many) {
+        (false, _) => format!("{was} mounted nowhere when the backup was made"),
+        (true, false) => "isn't the system's own, and the backup holds only what is".to_string(),
+        (true, true) => "aren't the system's own, and the backup holds only what is".to_string(),
+    };
     let keep = if apart {
         format!("copy off what {hold}, or back {them} up another way: a new backup of this system wouldn't have {them}, mounted or not")
     } else {
         format!("mount {them} and back up again, or copy off what {hold}")
     };
     format!(
-        "{dev} is an md (software RAID) array.  Its {its} {parts} {was} mounted nowhere when the backup was made, so the backup has none of the files on {them}.  {is}\n\n\
+        "{dev} is an md (software RAID) array.  Its {its} {parts} {lacks}, so the backup has none of the files on {them}.  {is}\n\n\
          If you go on, the restore makes {dev} anew without partitions, and may erase what was on {them}.  Nothing can give those files back after that.  To keep them, say No and {keep}.\n\n\
          Restore {dev} without {them}?"
     )

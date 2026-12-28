@@ -4007,8 +4007,11 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
     let apart = md.replace(r#""partitions""#, r#""why": "unmounted", "way": null, "partitions""#);
     let on_lv = apart.replace(r#""partitions""#, r#""undated": true, "partitions""#);
     let not_in = "a new backup of this system wouldn't have it, mounted or not.";
+    let not_its = "Its partition md0p2 (ext4) isn't the system's own, and the backup holds only what is, so the backup has none of the files on it.";
+    let several = apart.replace(r#"["md0p2 (ext4)"]"#, r#"["md0p2 (ext4)", "md0p1 (ext4, mounted at /srv)"]"#);
     for (json, dev, title, says) in [
-        (&apart, "md0", part, [its, "right now, and that is its only copy.", not_in]),
+        (&apart, "md0", part, [not_its, "right now, and that is its only copy.", not_in]),
+        (&several, "md0", part, ["Its partitions md0p2 (ext4), md0p1 (ext4, mounted at /srv) aren't the system's own, and the backup holds only what is,", "that is their only copy.", "wouldn't have them, mounted or not."]),
         (&on_lv, "md0", part, ["or one that an earlier restore made.", "This may be its only copy.", not_in]),
         (&md.to_string(), "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
         (&unread, "md0", part, [its, "It isn't known whether md0 is still on", "Restore md0 without it?"]),
@@ -4691,6 +4694,29 @@ fn leaving_a_disk_out_on_review_forgets_its_passphrase_and_target() {
         st.ours.push("sdb".into());
         assert!(!seen.holds(&st, super::restore::Wipe::Due));
     }
+}
+
+/// The same where Review's plan has a problem, and so names no keys: that says
+/// nothing of the passphrase, which stays.
+#[test]
+fn a_problem_on_review_forgets_no_passphrase_with_a_disk_left_out() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    t.seen.borrow_mut().review_plan = Some(|_, p| {
+        let given = LOVELACE_KEYS.replace(r#""given": false"#, r#""given": true"#);
+        let mut p = crate::json::parse(&p.replace(&given, "[]")).unwrap();
+        p.put("problems", crate::json::parse(r#"[{"code": "no_such_disk", "text": "there is no disk nvme0n1 here", "dev": "nvme0n1"}]"#).unwrap());
+        p.compact()
+    });
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Reply::Yes, P, Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Secrets(vec![pass.clone(), pass.clone()]), P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(t.app.leave_out, ["sdb"]);
+    assert_eq!(t.app.keys.len(), 1, "{:?}", ui.titles());
 }
 
 /// A disk left out, its row chosen on Disks: asked again; No takes it back

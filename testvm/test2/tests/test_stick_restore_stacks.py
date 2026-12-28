@@ -1482,12 +1482,14 @@ echo "NOW ${SRCS[*]} on ${TARGETS[*]}, other ${OTHER[*]}, fit $FIT"
         dm = lambda n, on, **k: {"name": n, "slaves": [on], "dm": k}
         (self.t / "layout.json").write_text(json.dumps({"storage": {
             "disks": [part("vda", "vda1", "vda2"), part("sdk", "sdk1", "sdk2", "sdk3")],
-            "md_arrays": [{"name": "md0", "partitions": [{"name": "md0p1"}], "md": {"members": [{"device": "sdk2"}]}}],
+            "md_arrays": [{"name": "md0", "partitions": [{"name": "md0p1"}, {"name": "md0p2"}], "md": {"members": [{"device": "sdk2"}]}}],
             "dm_devices": [dm("dm-1", "sdk1", dm_name="nas-vault", target="lvm", vg="nas", lv="vault"), dm("dm-2", "dm-1", dm_name="mine", target="crypt"),
+                           dm("dm-4", "md0p1", dm_name="onmd", target="crypt"), dm("dm-5", "md0p2", dm_name="arr-data", target="lvm", vg="arr", lv="data"),
                            dm("dm-3", "vda2", dm_name="sys-root", target="lvm", vg="sys", lv="root")],
-            "lvm": {"volume_groups": [{"name": "nas", "physical_volumes": [{"device": "sdk1"}], "logical_volumes": [{"name": "vault"}, {"name": "idle"}]}]}}}))
+            "lvm": {"volume_groups": [{"name": "nas", "physical_volumes": [{"device": "sdk1"}], "logical_volumes": [{"name": "vault"}, {"name": "idle"}]},
+                                          {"name": "arr", "physical_volumes": [{"device": "md0p2"}], "logical_volumes": [{"name": "data"}, {"name": "shut"}]}]}}}))
         self.plan(self.COPY)
-        given = 'ACCEPT=(nas/vault sys/root mine nas/idle md0p1 sdk3 vda1 typo /dev/sdb /dev/sda) LUKSDEF=(nas/vault vda2)\n'
+        given = 'ACCEPT=(nas/vault sys/root mine nas/idle md0p1 onmd dm-4 arr/data arr/shut sdk3 vda1 typo /dev/sdb /dev/sda) LUKSDEF=(nas/vault vda2)\n'
         show = 'echo "ACCEPT=${ACCEPT[*]-} LUKSDEF=${LUKSDEF[*]-}"\n'
         r = self.run_bash("y\n", given + self.CHOSEN + show)
         self.assertIn("ACCEPT=sys/root vda1 typo /dev/sda LUKSDEF=vda2\n", r.stdout, r.stdout + r.stderr)
@@ -1495,7 +1497,7 @@ echo "NOW ${SRCS[*]} on ${TARGETS[*]}, other ${OTHER[*]}, fit $FIT"
         self.assertIn("--accept-empty nas/vault: not needed, as its disk is left out", (self.t / "work" / "run.log").read_text())
         # Not left out: as given.
         r = self.run_bash("\n", given + self.CHOSEN + show)
-        self.assertIn("ACCEPT=nas/vault sys/root mine nas/idle md0p1 sdk3 vda1 typo /dev/sdb /dev/sda LUKSDEF=nas/vault vda2\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn("ACCEPT=nas/vault sys/root mine nas/idle md0p1 onmd dm-4 arr/data arr/shut sdk3 vda1 typo /dev/sdb /dev/sda LUKSDEF=nas/vault vda2\n", r.stdout, r.stdout + r.stderr)
         # Left out before the disks were chosen, with all that was accepted.
         self.plan()
         r = self.run_bash("", "LEAVE_OUT=(sdk) ACCEPT=(nas/vault) LUKSDEF=(sdk3)\n" + self.CHOSEN.replace("(vda sdk)", "(vda)").replace("(sda sdb)", "(sda)") + show)
@@ -1892,9 +1894,14 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
              "To keep those files, answer no, mount them, then back up again, or copy off what they hold."),
             # On a data disk of a system that is backed up as its own partitions.
             (["md0p2 (ext4)"], {"why": "unmounted", "way": None, "undated": True},
-             "md0 is an md (software RAID) array.  Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.  "
+             "md0 is an md (software RAID) array.  Its partition md0p2 (ext4) isn't the system's own, and the backup holds only what is, so the backup has none of the files on it.  "
              "md0 is on /dev/sdb now.  It can't be told whether that is the old one, or one that an earlier restore made: this may be their only copy.  The restore makes md0 anew without partitions, and may erase what was on it.  "
              "To keep those files, answer no, copy off what it holds, or back it up another way: a new backup of this system wouldn't have it, mounted or not."),
+            # One of them was mounted.
+            (["md0p2 (ext4)", "md0p1 (ext4, mounted at /srv)"], {"why": "unmounted", "way": None, "container_at": "sdb1"},
+             "md0 is an md (software RAID) array.  Its partitions md0p2 (ext4), md0p1 (ext4, mounted at /srv) aren't the system's own, and the backup holds only what is, so the backup has none of the files on them.  "
+             "md0 is on /dev/sdb now, and that is their only copy.  The restore makes md0 anew without partitions, and may erase what was on them.  "
+             "To keep those files, answer no, copy off what they hold, or back them up another way: a new backup of this system wouldn't have them, mounted or not."),
         ):
             self.plan(dict(md, partitions=parts, **more))
             r = self.run_bash(["md0"], "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")

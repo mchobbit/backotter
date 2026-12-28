@@ -33,12 +33,15 @@ fn small() -> Vec<u8> {
     e
 }
 
+/// The disk of T's system.
+fn system_disk(t: &Tree) -> &'static str {
+    let has = |d: &&str| std::path::Path::new(&t.p(&format!("/dev/{d}"))).exists();
+    ["nvme0n1", "vda", "sdz"].into_iter().find(has).unwrap()
+}
+
 /// The volume group nas on sdk and on the disk of T's system, with nas/vault, of
 /// KIND, on disk ON of them (0: sdk), mounted if UP.
 fn both(t: &Tree, kind: &str, on: usize, up: bool) {
-    let system = ["nvme0n1", "vda", "sdz"];
-    let has = |d: &&&str| std::path::Path::new(&t.p(&format!("/dev/{d}"))).exists();
-    let system = system.iter().find(has).unwrap();
     let holds = match kind {
         "ntfs" => ntfs(),
         "luks" => luks::sample::luks2(ID, ""),
@@ -50,7 +53,7 @@ fn both(t: &Tree, kind: &str, on: usize, up: bool) {
         _ => small(),
     };
     let extents = if kind == "ntfs" { 16 } else { 12 };
-    on_both(t, system, &[("vault", extents, on, holds)]);
+    on_both(t, system_disk(t), &[("vault", extents, on, holds)]);
     let (nr, dev) = if kind == "luks" {
         let uuid = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
         let mut fs = vec![0u8; 48 * MIB];
@@ -288,5 +291,154 @@ fn in_place_an_md_partition_beside_a_raw_volume_is_refused_on_every_own_tree() {
         );
         let args = in_place(&[("nvme0n1", "vdc"), ("sdk", "vdd")]);
         assert!(only_copies(&v, &on, &args, &[]).is_empty(), "{on_lv}");
+    }
+}
+
+/// The array md0 on nas/vault, of the group on both disks: md0p1 (ext4) mounted if
+/// UP, md0p2 (ext4) if IDLE, and with OTHER a `ReiserFS` on md0p3 and a mounted one on
+/// md0p4.
+fn parts_on_both(t: &Tree, up: bool, idle: bool, other: bool) {
+    on_both(t, system_disk(t), &[("vault", 16, 0, member())]);
+    let mut reiser = vec![0u8; 0x1003d];
+    reiser[0x10034..].copy_from_slice(b"ReIsEr2Fs");
+    let all = [
+        (true, small()),
+        (idle, ext4(0x77, "idle")),
+        (other, reiser.clone()),
+        (other, reiser),
+    ];
+    let mut img = vec![0u8; 60 * MIB];
+    const SIZE: u32 = 24576;
+    let mut there = Vec::new();
+    for (n, (_, fs)) in (1u32..).zip(&all).filter(|(_, (is, _))| *is) {
+        let start = 2048 + (n - 1) * SIZE;
+        mbr_entry(&mut img[..512], n as usize - 1, 0, 0x83, start, SIZE);
+        put(&mut img, start as usize, &fs[..fs.len().min(12 * MIB)]);
+        there.push((n, start));
+    }
+    array(t, "1.2", &["dm-21"], &img);
+    for (n, start) in there {
+        let (dev, nr) = (format!("md0p{n}"), format!("259:{}", 40 + n));
+        t.partition("md0", &dev, &nr, n, start.into(), SIZE.into(), &img);
+    }
+    if up {
+        mounted(t, "91 1 259:41 / /media/mine rw - ext4 /dev/md0p1 rw");
+    }
+    if other {
+        mounted(t, "92 1 259:44 / /media/old rw - reiserfs /dev/md0p4 rw");
+    }
+}
+
+/// `--accept-empty md0` gives up every partition of it, so the refusal names them
+/// all: those that were mounted, and those of a type that isn't known, too.  They
+/// alone refuse nothing.
+#[test]
+fn an_md_arrays_refusal_names_every_partition_that_goes() {
+    let here = |up, idle, other| {
+        in_place_of(&|t| {
+            t.file("/proc/self/mountinfo", "");
+            data_disk(t, "sdz", (8, 240), &mbr_disk(&[0u8; 512]));
+            parts_on_both(t, up, idle, other);
+        })
+    };
+    let was = "were mounted nowhere, or outside the system's own tree, when the dump was made";
+    let idle = r#"["md0p1 (ext4)","md0p2 (ext4)"]"#;
+    let two = r#"["md0p2 (ext4)","md0p1 (ext4, mounted at /media/mine)"]"#;
+    let all = r#"["md0p2 (ext4)","md0p1 (ext4, mounted at /media/mine)","md0p3 (unknown type)","md0p4 (reiserfs, mounted at /media/old)"]"#;
+    for (idle, other, names) in [
+        (true, false, Some(two)),
+        (true, true, Some(all)),
+        (false, false, None),
+        (false, true, None),
+    ] {
+        let on = here(true, idle, other);
+        for (os, disk, v) in own_trees(&|t| parts_on_both(t, true, idle, other)) {
+            if ["ZimaOS", "Puppy", "EasyOS"].contains(&os) {
+                continue;
+            }
+            let what = format!("{os}, {idle}, {other}");
+            let args = in_place(&[(disk, "vdc"), ("sdk", "vdd")]);
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), usize::from(idle), "{what}: {p:?}");
+            let Some(names) = names else { continue };
+            let parts = p[0].field("partitions").map(Value::compact);
+            assert_eq!(parts.as_deref(), Some(names), "{what}");
+            let list = names.trim_matches(['[', ']', '"']).replace(r#"",""#, ", ");
+            let starts = format!(
+                "md0: its partitions {list} {was}, and the backup of {os} is its own tree, "
+            );
+            assert!(p[0].text.starts_with(&starts), "{what}: {}", p[0].text);
+            assert_eq!(why_and_way(&p[0]), ("unmounted", None), "{what}");
+            let accept = ["--accept-empty", "md0"];
+            assert!(only_copies(&v, &on, &args, &accept).is_empty(), "{what}");
+        }
+    }
+    // None mounted: as before.
+    let t = kdelinux::kdelinux_tree(true);
+    parts_on_both(&t, false, true, false);
+    let v = run(&t, true, kdelinux::kdelinux_runner());
+    let args = in_place(&[("nvme0n1", "vdc"), ("sdk", "vdd")]);
+    let p = only_copies(&v, &here(false, true, false), &args, &[]);
+    let parts = p[0].field("partitions").map(Value::compact);
+    assert!(
+        p[0].text
+            .contains("md0p2 (ext4) were mounted nowhere when the dump was made, and"),
+        "{p:?}"
+    );
+    assert_eq!(parts.as_deref(), Some(idle));
+}
+
+/// Three layers up from the LV: a LUKS container on an md array on it.  Mounted, it
+/// is refused as one straight on the LV is; one that nothing had mounted has a note.
+#[test]
+fn a_mounted_volume_in_luks_on_md_on_a_tied_lv_is_refused() {
+    let add = |t: &Tree, up: bool| {
+        on_both(t, system_disk(t), &[("vault", 16, 0, member())]);
+        array(t, "1.2", &["dm-21"], &luks::sample::luks2(ID, ""));
+        let uuid = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+        let mut fs = vec![0u8; 48 * MIB];
+        put(&mut fs, 0, &small());
+        mapped(t, 42, ["mine", &uuid, "md0"], &fs);
+        if up {
+            mounted(
+                t,
+                "91 1 251:42 / /media/vault rw - ext4 /dev/mapper/mine rw",
+            );
+        }
+    };
+    let on = in_place_of(&|t| {
+        t.file("/proc/self/mountinfo", "");
+        data_disk(t, "sdz", (8, 240), &mbr_disk(&[0u8; 512]));
+        add(t, false);
+    });
+    for up in [true, false] {
+        for (os, disk, v) in own_trees(&|t| add(t, up)) {
+            if ["ZimaOS", "Puppy", "EasyOS"].contains(&os) {
+                continue;
+            }
+            let args = in_place(&[(disk, "vdc"), ("sdk", "vdd")]);
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), usize::from(up), "{os}: {p:?}");
+            if !up {
+                continue;
+            }
+            let text = &p[0].text;
+            for says in [
+                "dm-42: its ext4 \"mine\" is on /dev/vdd1 right now",
+                "though it was mounted at /media/vault when the dump was made",
+                "then give --accept-empty dm-42 to restore onto /dev/vdd ",
+            ] {
+                assert!(text.contains(says), "{os}: {says}: {text}");
+            }
+            assert_eq!(why_and_way(&p[0]), ("own_tree", None), "{os}");
+            assert!(p[0].field("disks").is_none(), "{os}");
+            for name in ["dm-42", "mine"] {
+                let accept = ["--accept-empty", name];
+                assert!(
+                    only_copies(&v, &on, &args, &accept).is_empty(),
+                    "{os}: {name}"
+                );
+            }
+        }
     }
 }

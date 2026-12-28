@@ -423,78 +423,16 @@ fn stale(group: &str, why: &str) -> Refusal {
     )
 }
 
+fn unclear(group: &str, what: &str) -> Refusal {
+    let text = format!("/etc/lvm/backup/{group} isn't understood: {what}");
+    Refusal::new("not_understood", text)
+}
+
 fn number_of(v: &Value, key: &str, group: &str) -> Result<u64, Refusal> {
     v.get_u64(key).ok_or_else(|| {
         let what = v.get_str("name").unwrap_or(group);
-        Refusal::new(
-            "not_understood",
-            format!("/etc/lvm/backup/{group} isn't understood: {what} has no usable {key}"),
-        )
+        unclear(group, &format!("{what} has no usable {key}"))
     })
-}
-
-/// The extents an LV's segments take, and how many in all.
-fn extents(lv: &Value, group: &str) -> Result<(Vec<Run>, u64), Refusal> {
-    let bad = || {
-        let what = lv.get_str("name").unwrap_or("a volume");
-        Refusal::new(
-            "not_understood",
-            format!("/etc/lvm/backup/{group} isn't understood: the segments of {what}"),
-        )
-    };
-    let (mut all, mut total) = (Vec::new(), 0u64);
-    for s in lv.arr_at(&["segments"]) {
-        let count = number_of(s, "extent_count", group)?;
-        let stripes = s.arr_at(&["stripes"]);
-        let n = u64::try_from(stripes.len() / 2).unwrap_or(0);
-        if n == 0 || stripes.len() % 2 != 0 || count == 0 || count % n != 0 {
-            return Err(bad());
-        }
-        for pair in stripes.chunks(2) {
-            let (Some(pv), Some(first)) = (pair[0].as_str(), pair[1].as_u64()) else {
-                return Err(bad());
-            };
-            all.push((pv.to_string(), first, count / n));
-        }
-        total = total.checked_add(count).ok_or_else(bad)?;
-    }
-    Ok((all, total))
-}
-
-/// Of a PV: its device, how many extents it has, and those in use, each run
-/// with its end.
-type Used = (String, u64, Vec<(u64, u64)>);
-
-/// LVM's label is in the first four sectors, and what follows it is on the next
-/// page.
-const LVM_LABEL: u64 = 4096;
-/// Where LVM has the first extent, unless it was told otherwise or the disk
-/// asks for more: since 2.02.73, of 2010.
-const LVM_START: u64 = 1 << 20;
-
-/// How many extents of EXTENT bytes the PV P has, if DEVICE, with sectors of SECTOR
-/// bytes, has room for them.
-fn pv_extents(
-    p: &Value,
-    group: &str,
-    extent: u64,
-    device: &str,
-    sector: u64,
-) -> Result<u64, Refusal> {
-    let number = |key| number_of(p, key, group);
-    let (size, start) = (number("dev_size_bytes")?, number("pe_start_bytes")?);
-    let count = number("pe_count")?;
-    let end = count.checked_mul(extent).and_then(|n| n.checked_add(start));
-    let why = if start < LVM_LABEL {
-        "its extents begin where LVM has its own label on"
-    } else if start % sector != 0 {
-        "its extents begin inside a sector of"
-    } else if end.is_none_or(|e| e > size) {
-        "its extents don't fit on"
-    } else {
-        return Ok(count);
-    };
-    Err(stale(group, &format!("{why} {device}")))
 }
 
 /// The group as its file has it, once nothing speaks against the file.
@@ -503,6 +441,7 @@ fn from_file(
     g: &Group<'_>,
     text: &VgText,
 ) -> Result<(Value, Vec<Volume>), Refusal> {
+    // autorewritten
     if let Some((lv, kind)) = text.odd.first() {
         let (lv, kind) = (show(lv.as_bytes()), show(kind.as_bytes()));
         let text = format!(
@@ -511,87 +450,38 @@ fn from_file(
         );
         return Err(Refusal::new("lvm_segment", text));
     }
-    let facts = work.facts;
-    let source = format!("/etc/lvm/backup/{}", g.name);
     let extent = number_of(&text.group, "extent_size_bytes", &g.name)?;
     if !extent_size(extent) {
-        return Err(Refusal::new(
-            "not_understood",
-            format!("{source} isn't understood: extents of {extent} bytes"),
-        ));
+        return Err(unclear(&g.name, &format!("extents of {extent} bytes")));
     }
+    let source = format!("/etc/lvm/backup/{}", g.name);
     let mut value = text.group.clone();
     if value.get("metadata_copies").is_none_or(Value::is_null) {
         value.put("metadata_copies", 0u64);
-        let text = format!(
-            "/etc/lvm/backup/{} has no metadata_copies, as with an LVM of before 2010: 0 is taken",
-            g.name
-        );
+        let text =
+            format!("{source} has no metadata_copies, as with an LVM of before 2010: 0 is taken");
         work.marks.note("lvm_old", text);
     }
-    // Its PVs, and where each of them is.
-    let mut used: BTreeMap<String, Used> = BTreeMap::new();
-    let mut pvs = Vec::new();
-    for p in text.group.arr_at(&["physical_volumes"]) {
-        let id = p.get_str("id").unwrap_or("");
-        let row = rows(facts).iter().filter(|r| is_pv(r));
-        let row = row.into_iter().find(|r| r.id.as_deref() == Some(id));
-        let Some(row) = row else {
-            return Err(lost_pv(g, p));
-        };
-        let device = row.device.trim_start_matches("/dev/").to_string();
-        let size = number_of(p, "dev_size_bytes", &g.name)?;
-        let (i, j) = work.part(&device).ok_or_else(|| lost_pv(g, p))?;
-        let disk = &work.disks[i];
-        let there = disk.parts[j].sectors.checked_mul(disk.sector);
-        if there.is_none_or(|t| size / 1024 != t / 1024) {
-            return Err(stale(
-                &g.name,
-                &format!(
-                    "there {device} has {size} bytes, but the partition has {}",
-                    there.unwrap_or(0)
-                ),
-            ));
-        }
-        let count = pv_extents(p, &g.name, extent, &device, disk.sector)?;
-        let name = p.get_str("name").unwrap_or("").to_string();
-        used.insert(name, (device.clone(), count, Vec::new()));
-        pvs.push(with_device(p, &device));
-    }
-    value.put("physical_volumes", Value::Arr(pvs));
 
-    let mut volumes = Vec::new();
-    for lv in text.group.arr_at(&["logical_volumes"]) {
-        let name = lv.get_str("name").unwrap_or("").to_string();
-        let (takes, total) = extents(lv, &g.name)?;
-        let mut runs: Vec<Run> = Vec::new();
-        for (pv, first, count) in takes {
-            let no = || stale(&g.name, &format!("{name} is on extents that aren't free"));
-            let (device, all, taken) = used.get_mut(&pv).ok_or_else(no)?;
-            let end = first
-                .checked_add(count)
-                .filter(|e| e <= all)
-                .ok_or_else(no)?;
-            if taken.iter().any(|(a, b)| first < *b && *a < end) {
-                return Err(no());
-            }
-            taken.push((first, end));
-            runs.push((device.clone(), first, count));
-        }
-        volumes.push(Volume {
-            vg: g.name.clone(),
-            lv: name,
-            bytes: total
-                .checked_mul(extent)
-                .ok_or_else(|| stale(&g.name, "its sizes"))?,
-            runs,
-        });
+    // By the file's own names for them, as the volumes have them.
+    let mut pvs: BTreeMap<&str, Pv> = BTreeMap::new();
+    let mut values = Vec::new();
+    for p in text.group.arr_at(&["physical_volumes"]) {
+        let pv = find_pv(work, g, p, extent)?;
+        values.push(with_device(p, &pv.device));
+        pvs.insert(p.get_str("name").unwrap_or(""), pv);
     }
-    let sure = check_volumes(facts, g, text, extent, &volumes)?;
+    value.put("physical_volumes", Value::Arr(values));
+    let lvs = text.group.arr_at(&["logical_volumes"]).iter();
+    let volumes = lvs
+        .map(|lv| place(lv, &g.name, extent, &mut pvs))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let sure = check_volumes(work.facts, g, text, extent, &volumes)?;
     let path = format!("/storage/lvm/volume_groups/{}", work.volumes.groups.len());
     if sure {
-        work.marks
-            .checked(path.clone(), Whence::File, &source, &["mountlist", "fdisk"]);
+        let by = ["mountlist", "fdisk"];
+        work.marks.checked(path.clone(), Whence::File, &source, &by);
     } else {
         let volumes = listing(&volumes, extent);
         unchecked(work, &g.name, &volumes, (path.clone(), &source));
@@ -599,6 +489,170 @@ fn from_file(
     odd_starts(work, &value, &path, &source);
     Ok((value, volumes))
 }
+
+/// A PV of the file on its device.
+struct Pv {
+    device: String,
+    /// How many it has.
+    extents: u64,
+    /// The runs in use: where each begins, and its end.
+    taken: BTreeMap<u64, u64>,
+}
+
+impl Pv {
+    /// Takes COUNT extents from FIRST on.  `false`: they aren't all there, or
+    /// not free.
+    fn take(&mut self, first: u64, count: u64) -> bool {
+        // autorewritten
+        let end = first.checked_add(count).filter(|e| *e <= self.extents);
+        let Some(end) = end else { return false };
+        // No two overlap, so of those that begin before END the last one also
+        // ends last.
+        let last = self.taken.range(..end).next_back();
+        if last.is_some_and(|(_, e)| *e > first) {
+            return false;
+        }
+        self.taken.insert(first, end);
+        true
+    }
+}
+
+/// LVM's label is in the first four sectors, and what follows it is on the next
+/// page.
+const LVM_LABEL: u64 = 4096;
+
+/// Where the PV P of the file is, by its id, if the partition there has the
+/// file's size and room for its extents.
+fn find_pv(work: &Work<'_>, g: &Group<'_>, p: &Value, extent: u64) -> Result<Pv, Refusal> {
+    // autorewritten
+    let lost = || lost_pv(g, p);
+    let number = |key| number_of(p, key, &g.name);
+    let id = p.get_str("id").unwrap_or("");
+    let mut rows = rows(work.facts).iter().filter(|r| is_pv(r));
+    let row = rows.find(|r| r.id.as_deref() == Some(id));
+    let device = row.ok_or_else(lost)?.device.trim_start_matches("/dev/");
+    let size = number("dev_size_bytes")?;
+    let (i, j) = work.part(device).ok_or_else(lost)?;
+    let disk = &work.disks[i];
+    let there = disk.parts[j].sectors.checked_mul(disk.sector);
+    if there.is_none_or(|t| size / 1024 != t / 1024) {
+        let there = there.unwrap_or(0);
+        let why = format!("there {device} has {size} bytes, but the partition has {there}");
+        return Err(stale(&g.name, &why));
+    }
+
+    let start = number("pe_start_bytes")?;
+    let extents = number("pe_count")?;
+    let end = extents
+        .checked_mul(extent)
+        .and_then(|n| n.checked_add(start));
+    let why = if start < LVM_LABEL {
+        "its extents begin where LVM has its own label on"
+    } else if start % disk.sector != 0 {
+        "its extents begin inside a sector of"
+    } else if end.is_none_or(|e| e > size) {
+        "its extents don't fit on"
+    } else {
+        return Ok(Pv {
+            device: device.into(),
+            extents,
+            taken: BTreeMap::new(),
+        });
+    };
+    Err(stale(&g.name, &format!("{why} {device}")))
+}
+
+/// The volume LV of the file, once its extents are taken from PVS.
+fn place(
+    lv: &Value,
+    group: &str,
+    extent: u64,
+    pvs: &mut BTreeMap<&str, Pv>,
+) -> Result<Volume, Refusal> {
+    // autorewritten
+    let name = lv.get_str("name").unwrap_or("");
+    let (mut runs, count) = extents(lv, group)?;
+    for (device, first, count) in &mut runs {
+        let pv = pvs.get_mut(device.as_str());
+        let pv = pv.and_then(|pv| pv.take(*first, *count).then_some(pv));
+        let not_free = || stale(group, &format!("{name} is on extents that aren't free"));
+        device.clone_from(&pv.ok_or_else(not_free)?.device);
+    }
+    let bytes = count.checked_mul(extent);
+    Ok(Volume {
+        vg: group.into(),
+        lv: name.into(),
+        bytes: bytes.ok_or_else(|| stale(group, "its sizes"))?,
+        runs,
+    })
+}
+
+/// The extents an LV's segments take, by the file's names for the PVs, and how
+/// many in all.
+fn extents(lv: &Value, group: &str) -> Result<(Vec<Run>, u64), Refusal> {
+    // autorewritten
+    let bad = || {
+        let what = lv.get_str("name").unwrap_or("a volume");
+        unclear(group, &format!("the segments of {what}"))
+    };
+    let (mut runs, mut total) = (Vec::new(), 0u64);
+    for s in lv.arr_at(&["segments"]) {
+        let count = number_of(s, "extent_count", group)?;
+        // For each stripe a PV, and its first extent there.
+        let places = s.arr_at(&["stripes"]);
+        let stripes = places.len() as u64 / 2;
+        if stripes == 0 || places.len() % 2 != 0 || count == 0 || count % stripes != 0 {
+            return Err(bad());
+        }
+        for place in places.chunks(2) {
+            let (Some(pv), Some(first)) = (place[0].as_str(), place[1].as_u64()) else {
+                return Err(bad());
+            };
+            runs.push((pv.to_string(), first, count / stripes));
+        }
+        total = total.checked_add(count).ok_or_else(bad)?;
+    }
+    Ok((runs, total))
+}
+
+/// A PV of the file that no row of the mountlist has.
+fn lost_pv(g: &Group<'_>, pv: &Value) -> Refusal {
+    // autorewritten
+    // Mindi leaves out a device without a number in its name.
+    let whole = |path: &&str| {
+        let device = path.strip_prefix("/dev/");
+        device.is_some_and(|d| split(d).is_none())
+    };
+    let by_commands = g.commands.into_iter().flat_map(|c| &c.pvs);
+    let mut paths = by_commands
+        .map(String::as_str)
+        .chain(pv.get_str("device_hint"));
+    if let Some(disk) = paths.find(whole) {
+        return whole_disk(disk, &format!("the volume group {}", g.name));
+    }
+    let id = show(pv.get_str("id").unwrap_or("?").as_bytes());
+    let why = format!("the mountlist has no physical volume {id}");
+    stale(&g.name, &why)
+}
+
+/// PV with `device` after its hint, as holt has it.
+fn with_device(pv: &Value, device: &str) -> Value {
+    // autorewritten
+    let mut o = Obj::new();
+    for (k, v) in pv.as_object().into_iter().flatten() {
+        o.put(k, v.clone());
+        if k == "device_hint" {
+            o.put("device", device);
+        }
+    }
+    // Last, if there is no hint.
+    o.put("device", device);
+    o.build()
+}
+
+/// Where LVM has the first extent, unless it was told otherwise or the disk
+/// asks for more: since 2.02.73, of 2010.
+const LVM_START: u64 = 1 << 20;
 
 /// An open point for each PV of the GROUP at PATH, from the file SOURCE, that has
 /// its first extent where LVM usually doesn't.  Nothing else in a backup has
@@ -638,35 +692,6 @@ fn unchecked(work: &mut Work<'_>, group: &str, volumes: &str, (path, source): (S
     };
     work.marks
         .guess("lvm_unchecked", vec![path], (Whence::File, source), words);
-}
-
-/// A PV of the file that no row of the mountlist has.
-fn lost_pv(g: &Group<'_>, pv: &Value) -> Refusal {
-    let hint = pv.get_str("device_hint").unwrap_or("").to_string();
-    // Mindi leaves out a device without a number in its name.
-    let listed = g.commands.iter().flat_map(|c| &c.pvs);
-    let mut all = listed.chain([&hint]);
-    if let Some(d) = all.find(|d| d.starts_with("/dev/") && split(&d[5..]).is_none()) {
-        return whole_disk(d, &format!("the volume group {}", g.name));
-    }
-    let id = show(pv.get_str("id").unwrap_or("?").as_bytes());
-    stale(
-        &g.name,
-        &format!("the mountlist has no physical volume {id}"),
-    )
-}
-
-/// PV with `device` after its hint, as holt has it.
-fn with_device(pv: &Value, device: &str) -> Value {
-    let mut o = Obj::new();
-    for (k, v) in pv.as_object().into_iter().flatten() {
-        o.put(k, v.clone());
-        if k == "device_hint" {
-            o.put("device", device);
-        }
-    }
-    o.put("device", device);
-    o.build()
 }
 
 /// Whether some size proves the file; `lvm_stale` if one speaks against it.

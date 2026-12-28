@@ -166,6 +166,7 @@ enum Read {
 
 /// What a choice prompt got.
 enum Pick {
+    /// A number, counted from 0.
     Num(usize),
     /// One of the lettered choices, by its index.
     Choice(usize),
@@ -185,9 +186,8 @@ pub struct Plain<L: Line> {
     lines: Lines,
     started: bool,
     /// Bytes of a line not yet ended (a progress dialog reads with
-    /// timeouts).
+    /// timeouts), and one past LINE_MAX when it is too long.
     pending: Vec<u8>,
-    overflow: bool,
     /// A CR ended the last line: drop the LF after it.
     after_cr: bool,
     error: Option<io::Error>,
@@ -195,54 +195,45 @@ pub struct Plain<L: Line> {
 
 /// Letters plain mode gives buttons: their own, then b for Back, s for
 /// Shell, o for OK, else the first free letter of the label, else any.
+/// A button that finds no letter free is left out.
 fn letters(buttons: &[Button], taken: &[char]) -> Vec<Opt> {
-    let mut used: Vec<char> = taken.to_vec();
+    // autorewritten
+    let mut used = taken.to_vec();
     used.extend(buttons.iter().filter_map(|b| b.key));
-    let mut v = Vec::new();
+    let mut opts = Vec::new();
     for b in buttons {
-        let fixed = b.key.or(match b.act {
+        let usual = match b.act {
             Act::Back => Some('b'),
             Act::Shell => Some('s'),
             Act::Ok => Some('o'),
             Act::Other(_) => None,
-        });
-        let key = match fixed {
-            Some(k) if b.key.is_some() || !used.contains(&k) => k,
-            _ => {
-                let from_label = b
-                    .label
-                    .chars()
-                    .map(|c| c.to_ascii_lowercase())
-                    .filter(|c| c.is_ascii_lowercase());
-                match from_label.chain('a'..='z').find(|c| !used.contains(c)) {
-                    Some(k) => k,
-                    None => continue,
-                }
-            }
         };
+        let label = b.label.chars().map(|c| c.to_ascii_lowercase());
+        let free = usual
+            .into_iter()
+            .chain(label.filter(char::is_ascii_lowercase))
+            .chain('a'..='z')
+            .find(|c| !used.contains(c));
+        let Some(key) = b.key.or(free) else { continue };
         used.push(key);
-        v.push(Opt {
+        opts.push(Opt {
             key,
             label: lower_first(&b.label),
             act: b.act,
         });
     }
-    v
+    opts
 }
 
 /// A button's label as a choice: "Use recovery key instead" reads "use
 /// recovery key instead"; "OK" stays as it is.
-fn lower_first(c: &Clean) -> Clean {
-    let l = c.as_str();
-    if l.chars().all(|c| !c.is_lowercase()) {
-        return c.clone();
+fn lower_first(label: &Clean) -> Clean {
+    if !label.chars().any(char::is_lowercase) {
+        return label.clone();
     }
-    let mut cs = l.chars();
-    let first: String = cs
-        .next()
-        .map(|c| c.to_lowercase().collect())
-        .unwrap_or_default();
-    Clean::line(&(first + cs.as_str()), l.len() + 4)
+    let mut rest = label.chars();
+    let first = rest.next().into_iter().flat_map(char::to_lowercase);
+    Clean::line(&first.chain(rest).collect::<String>(), usize::MAX)
 }
 
 impl<L: Line> Plain<L> {
@@ -254,7 +245,6 @@ impl<L: Line> Plain<L> {
             lines,
             started: false,
             pending: Vec::new(),
-            overflow: false,
             after_cr: false,
             error: None,
         }
@@ -279,23 +269,20 @@ impl<L: Line> Plain<L> {
 
     /// One `Clean` line as this terminal shows it.
     fn shown(&self, c: &Clean) -> String {
-        let lines = if self.lines == Lines::Utf8 {
-            Lines::Utf8
-        } else {
-            Lines::Ascii
-        };
+        let lines = self.lines;
         c.chars().map(|ch| text::shown(ch, lines)).collect()
     }
 
     /// Text, wrapped at WIDTH, a line each.
     fn say(&mut self, t: &Clean) -> io::Result<()> {
+        // autorewritten
         if t.is_empty() {
             return Ok(());
         }
         let mut s = String::new();
-        for l in text::wrap(t, WIDTH) {
-            s.push_str(&self.shown(&l));
-            s.push('\n');
+        for line in text::wrap(t, WIDTH) {
+            s += &self.shown(&line);
+            s += "\n";
         }
         self.out(&s)
     }
@@ -310,41 +297,102 @@ impl<L: Line> Plain<L> {
         self.say(&c.title)
     }
 
+    /// The next line, its control characters dropped.  After a timeout
+    /// the next call goes on with what was typed of it.
     fn read_line(&mut self, timeout: Option<u64>) -> io::Result<Read> {
+        // autorewritten
         loop {
             let b = match self.line.read(timeout)? {
                 Byte::Got(b) => b,
                 Byte::Timeout => return Ok(Read::Timeout),
                 Byte::Signal => {
                     self.pending.clear();
-                    self.overflow = false;
                     return Ok(Read::Eof);
                 }
-                Byte::Eof if self.pending.is_empty() && !self.overflow => return Ok(Read::Eof),
+                Byte::Eof if self.pending.is_empty() => return Ok(Read::Eof),
                 // A last line with no newline.
                 Byte::Eof => b'\n',
             };
-            if std::mem::take(&mut self.after_cr) && b == b'\n' {
-                continue;
-            }
-            if b == b'\n' || b == b'\r' {
-                self.after_cr = b == b'\r';
-                let raw = std::mem::take(&mut self.pending);
-                if std::mem::take(&mut self.overflow) {
-                    return Ok(Read::TooLong);
+            let after_cr = std::mem::take(&mut self.after_cr);
+            match b {
+                b'\n' if after_cr => {}
+                b'\n' | b'\r' => {
+                    self.after_cr = b == b'\r';
+                    let typed = std::mem::take(&mut self.pending);
+                    if typed.len() > LINE_MAX {
+                        return Ok(Read::TooLong);
+                    }
+                    let mut line = String::from_utf8_lossy(&typed).into_owned();
+                    line.retain(|c| !c.is_control());
+                    return Ok(Read::Line(line));
                 }
-                let s: String = String::from_utf8_lossy(&raw)
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .collect();
-                return Ok(Read::Line(s));
-            }
-            if self.pending.len() < LINE_MAX {
-                self.pending.push(b);
-            } else {
-                self.overflow = true;
+                // One byte past LINE_MAX is enough to tell.
+                _ if self.pending.len() > LINE_MAX => {}
+                _ => self.pending.push(b),
             }
         }
+    }
+
+    /// The password's bytes, with echo off, and whether more were typed
+    /// than a `Secret` holds; None for Ctrl-C, Ctrl-D on an empty line,
+    /// or the end of input.
+    fn read_secret(&mut self) -> io::Result<Option<(Secret, bool)>> {
+        // autorewritten
+        const CTRL_C: u8 = 0x03;
+        const CTRL_D: u8 = 0x04;
+        const CTRL_U: u8 = 0x15;
+        const BACKSPACE: u8 = 0x08;
+        const DEL: u8 = 0x7f;
+        let mut secret = Secret::new();
+        let mut too_long = false;
+        loop {
+            let b = match self.line.read(None)? {
+                Byte::Got(b) => b,
+                Byte::Timeout => continue,
+                Byte::Eof | Byte::Signal => return Ok(None),
+            };
+            let after_cr = std::mem::take(&mut self.after_cr);
+            match b {
+                b'\n' if after_cr => {}
+                b'\n' | b'\r' => {
+                    self.after_cr = b == b'\r';
+                    return Ok(Some((secret, too_long)));
+                }
+                CTRL_C => return Ok(None),
+                CTRL_D if secret.is_empty() => return Ok(None),
+                CTRL_U => {
+                    secret.clear();
+                    too_long = false;
+                }
+                BACKSPACE | DEL => {
+                    secret.pop_char();
+                }
+                0x00..=0x1f => {}
+                _ => {
+                    if !secret.push_byte(b) {
+                        too_long = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn act<T>(a: Act) -> Answer<T> {
+        match a {
+            Act::Back => Answer::Back,
+            Act::Shell => Answer::Shell,
+            Act::Other(n) => Answer::Button(n),
+            // OK is each dialog's own to answer.
+            Act::Ok => Answer::Quit,
+        }
+    }
+
+    /// A dialog's answer: Quit for an error, which `error` then tells.
+    fn done<T>(&mut self, r: io::Result<Answer<T>>) -> Answer<T> {
+        r.unwrap_or_else(|e| {
+            self.error = Some(e);
+            Answer::Quit
+        })
     }
 
     /// The lettered choices on lines of their own, then `Choose [...]: `,
@@ -626,23 +674,6 @@ impl<L: Line> Plain<L> {
         }
     }
 
-    fn act<T>(a: Act) -> Answer<T> {
-        match a {
-            Act::Back => Answer::Back,
-            Act::Shell => Answer::Shell,
-            Act::Other(n) => Answer::Button(n),
-            // OK is each dialog's own to answer.
-            Act::Ok => Answer::Quit,
-        }
-    }
-
-    fn done<T>(&mut self, r: io::Result<Answer<T>>) -> Answer<T> {
-        r.unwrap_or_else(|e| {
-            self.error = Some(e);
-            Answer::Quit
-        })
-    }
-
     /// A numbered list: rows already laid out.
     fn list(
         &mut self,
@@ -773,44 +804,6 @@ impl<L: Line> Plain<L> {
                     "That's longer than {max} characters: type it again.\n"
                 ))?,
                 Read::Line(s) => return Ok(Answer::Ok(s)),
-            }
-        }
-    }
-
-    /// The password's bytes, with echo off; None for Ctrl-C, Ctrl-D on
-    /// an empty line, or the end of input.
-    fn read_secret(&mut self) -> io::Result<Option<(Secret, bool)>> {
-        let mut s = Secret::new();
-        let mut too_long = false;
-        loop {
-            let b = match self.line.read(None)? {
-                Byte::Got(b) => b,
-                Byte::Timeout => continue,
-                Byte::Eof | Byte::Signal => return Ok(None),
-            };
-            if std::mem::take(&mut self.after_cr) && b == b'\n' {
-                continue;
-            }
-            match b {
-                b'\r' | b'\n' => {
-                    self.after_cr = b == b'\r';
-                    return Ok(Some((s, too_long)));
-                }
-                0x03 => return Ok(None),
-                0x04 if s.is_empty() => return Ok(None),
-                0x7f | 0x08 => {
-                    s.pop_char();
-                }
-                0x15 => {
-                    s.clear();
-                    too_long = false;
-                }
-                b if b < 0x20 => {}
-                b => {
-                    if !s.push_byte(b) {
-                        too_long = true;
-                    }
-                }
             }
         }
     }

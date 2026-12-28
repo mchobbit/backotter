@@ -169,12 +169,18 @@ pub fn newfs_from_probe(fam: Family, d: &Value) -> Option<String> {
 #[derive(Debug)]
 struct DiskSeen {
     d: RawDisk,
+    /// OpenBSD's disklabel UID, as hw.disknames gives it.
     duid: Option<String>,
+    /// The disklabel, as disklabel(8) prints it and as read; None where it
+    /// isn't the disk's own.
     label: Option<(String, Label)>,
+    /// The table's partitions.
     found: Vec<Found>,
     /// The disklabel's partitions: (name, `LabelPart`, contents).
     lparts: Vec<(String, bsdlabel::LabelPart, Vec<Content>)>,
+    /// NetBSD's wedges: (dk0, name, start sector).
     wedges: Vec<(String, String, u64)>,
+    /// What is on a disk with no partitions of either kind.
     whole: Vec<Content>,
     table: Option<Table>,
 }
@@ -182,33 +188,30 @@ struct DiskSeen {
 /// The device a spec names: /dev/ld0a, /dev/rld0a, /dev/dk2, NAME=wedge,
 /// OpenBSD's DUID.a.
 fn resolve(spec: &str, seen: &[DiskSeen]) -> Option<String> {
-    if let Some(n) = spec.strip_prefix("NAME=") {
-        return seen
-            .iter()
-            .flat_map(|s| s.wedges.iter())
-            .find(|(_, name, _)| name == n)
-            .map(|(dk, _, _)| dk.clone());
+    // autorewritten
+    if let Some(wanted) = spec.strip_prefix("NAME=") {
+        let mut wedges = seen.iter().flat_map(|s| &s.wedges);
+        let (dk, _, _) = wedges.find(|(_, name, _)| name == wanted)?;
+        return Some(dk.clone());
     }
     if let Some((duid, letter)) = spec.split_once('.') {
         if duid.len() == 16 && duid.chars().all(|c| c.is_ascii_hexdigit()) {
-            let s = seen.iter().find(|s| s.duid.as_deref() == Some(duid))?;
-            return Some(format!("{}{letter}", s.d.name));
+            let disk = seen.iter().find(|s| s.duid.as_deref() == Some(duid))?;
+            return Some(format!("{}{letter}", disk.d.name));
         }
     }
-    let s = spec.strip_prefix("/dev/")?;
-    let s = s
+    let node = spec.strip_prefix("/dev/")?;
+    // The raw device's r goes (rld0a); raid0a's is its own.
+    let name = node
         .strip_prefix('r')
-        .filter(|x| seen.iter().any(|d| x.starts_with(&d.d.name)) || x.starts_with("dk"))
-        .unwrap_or(s);
-    for d in seen {
-        if d.d.name == s
-            || d.lparts.iter().any(|(n, _, _)| n == s)
-            || d.wedges.iter().any(|(dk, _, _)| dk == s)
-        {
-            return Some(s.to_string());
-        }
-    }
-    None
+        .filter(|n| n.starts_with("dk") || seen.iter().any(|s| n.starts_with(&s.d.name)))
+        .unwrap_or(node);
+    let known = seen.iter().any(|s| {
+        s.d.name == name
+            || s.lparts.iter().any(|(part, _, _)| part == name)
+            || s.wedges.iter().any(|(dk, _, _)| dk == name)
+    });
+    known.then(|| name.to_string())
 }
 
 pub fn report(

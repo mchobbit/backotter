@@ -34,6 +34,7 @@ pub struct Config {
 ///
 /// As every parser: a line that isn't understood.
 pub fn mondo(text: &[u8]) -> Result<Config, NotUnderstood> {
+    // autoreviewed: original kept
     const WHAT: &str = "mondorestore.cfg";
     let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
     for row in rows(WHAT, text) {
@@ -65,6 +66,7 @@ pub fn mondo(text: &[u8]) -> Result<Config, NotUnderstood> {
 ///
 /// As `mondo`.
 pub fn mke2fs(text: &[u8]) -> Result<Mke2fs, NotUnderstood> {
+    // autoreviewed: original kept
     const WHAT: &str = "/etc/mke2fs.conf";
     let mut out = Mke2fs::default();
     let mut section = "";
@@ -441,6 +443,8 @@ mod tests {
     use crate::layout::Small;
     use crate::layout::gather::fixture;
 
+    const GRUB: &str = "/etc/default/grub";
+
     fn file(name: &str, path: &str) -> Vec<u8> {
         match &fixture::load(name).files[path] {
             Small::Bytes(b) => b.clone(),
@@ -448,134 +452,213 @@ mod tests {
         }
     }
 
-    /// What is cut off in a command would else be a text like any other.
-    #[test]
-    fn a_command_has_its_end() {
-        for (text, ok) in [
-            ("A=`x -y || echo z`", true),
-            ("A=\"$(x)\"", true),
-            ("A='`'", true),
-            ("A=`x -y", false),
-            ("A=\"`x\"", false),
-            ("A=$(x", false),
-        ] {
-            assert_eq!(shell("x", text.as_bytes()).is_ok(), ok, "{text}");
-        }
+    /// A command line's words, as `cmdline` gives them.
+    fn words(of: &[(&str, Option<&str>)]) -> Cmdline {
+        let owned = |(k, v): &(&str, Option<&str>)| ((*k).to_owned(), v.map(str::to_owned));
+        of.iter().map(owned).collect()
+    }
+
+    /// PARSED is an error on LINE, with TEXT.
+    #[track_caller]
+    fn refused<T: std::fmt::Debug>(parsed: Result<T, NotUnderstood>, line: u32, text: &str) {
+        let e = parsed.unwrap_err();
+        assert_eq!((e.line, &e.text[..]), (line, text));
     }
 
     #[test]
     fn mondos_own_configuration() {
-        let c = mondo(b"boot-type UEFI\nbootloader.ver \nbootloader.name GRUB\nxattr TRUE\nx\n")
-            .unwrap();
-        assert_eq!(c.boot_type.as_deref(), Some("UEFI"));
-        assert_eq!((c.loader_version, c.loader_device), (None, None));
-        assert_eq!((c.loader_name.as_deref(), c.xattrs), (Some("GRUB"), true));
-        assert!(mondo(b"boot-type BIOS\nboot-type BIOS\n").is_ok());
-        let e = mondo(b"boot-type BIOS\nboot-type UEFI\n").unwrap_err();
-        assert_eq!((&e.what[..], e.line), ("mondorestore.cfg", 2));
-        assert!(mondo(b"boot-type \xff\n").is_err());
-        assert_eq!((c.acls, c.star), (false, false));
-        let c = mondo(b"use-star yes\nacl TRUE\nxattr FALSE\n").unwrap();
-        assert_eq!((c.acls, c.xattrs, c.star), (true, false, true));
-    }
+        // autorewritten
+        let c = mondo(b"boot-type UEFI\nbootloader.ver \nbootloader.name GRUB\nxattr TRUE\nx\n");
+        let expected = Config {
+            boot_type: Some("UEFI".into()),
+            loader_name: Some("GRUB".into()),
+            xattrs: true,
+            ..Config::default()
+        };
+        assert_eq!(c, Ok(expected));
 
-    #[test]
-    fn mke2fs_conf_as_mke2fs_reads_it() {
-        let m = mke2fs(&file("deb", "etc/mke2fs.conf")).unwrap();
-        let base = "sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr";
-        assert_eq!(m.defaults["base_features"], base);
-        assert_eq!(
-            (&m.defaults["blocksize"][..], &m.defaults["inode_size"][..]),
-            ("4096", "256")
-        );
-        assert!(m.types["ext4"]["features"].starts_with("has_journal,extent,"));
-        assert_eq!(m.types["small"]["blocksize"], "1024");
+        let c = mondo(b"use-star yes\nacl TRUE\nxattr FALSE\n");
+        let expected = Config {
+            acls: true,
+            star: true,
+            ..Config::default()
+        };
+        assert_eq!(c, Ok(expected));
 
-        let odd =
-            b"; x\n# y\n[options]\nproceed_delay = 1\n[defaults]\n\ta = 1\n a = 2\n[fs_types]\n\
-                    t = {\nf = \"x, y\"\n}\nt = {\ng = 1\n}\n";
-        let m = mke2fs(odd).unwrap();
-        assert_eq!((&m.defaults["a"][..], m.defaults.len()), ("1", 1));
-        assert_eq!(
-            (&m.types["t"]["f"][..], &m.types["t"]["g"][..]),
-            ("x, y", "1")
-        );
-        for bad in [
-            "a = 1",
-            "[defaults",
-            "[x]\na",
-            "[x]\n}",
-            "[x]\na = {\nb = {\n}\n}",
-            "[x]\na = {",
-            "[x]\na = {\n[y]",
-            "[x]\na = \"b",
-        ] {
-            assert!(mke2fs(bad.as_bytes()).is_err(), "{bad}");
+        // Only a space ends the key; the value can have some.
+        let c = mondo(b"bootloader.device  /dev/sda b \nbootloader.ver 2.12\nboot-type\tUEFI\n");
+        let expected = Config {
+            loader_device: Some("/dev/sda b".into()),
+            loader_version: Some("2.12".into()),
+            ..Config::default()
+        };
+        assert_eq!(c, Ok(expected));
+
+        for (value, yes) in [("1", true), ("Yes", true), ("on", false), ("", false)] {
+            let c = mondo(format!("acl {value}").as_bytes()).unwrap();
+            assert_eq!(c.acls, yes, "{value}");
         }
     }
 
     #[test]
-    fn shell_files_are_unquoted_and_not_expanded() {
-        let of = |v: &str| {
-            let text = format!("A={v}\n");
-            shell("x", text.as_bytes()).map(|mut s| s.remove("A").unwrap())
+    fn mondo_says_one_thing_of_a_key() {
+        // autorewritten
+        assert!(mondo(b"boot-type BIOS\nboot-type BIOS \n").is_ok());
+        assert!(mondo(b"acl\nacl \n").is_ok());
+        for (first, second) in [
+            ("boot-type BIOS", "boot-type UEFI"),
+            ("acl TRUE", "acl true"),
+            ("acl", "acl yes"),
+            ("unknown 1", "unknown"),
+        ] {
+            let text = format!("{first}\n\n# c\n{second}\n");
+            refused(mondo(text.as_bytes()), 4, second);
+        }
+        let e = mondo(b"boot-type \xff\n").unwrap_err();
+        assert_eq!((&e.what[..], e.line), ("mondorestore.cfg", 1));
+        // The first bad line counts, whatever is wrong with it.
+        refused(mondo(b"a 1\na 2\n\xff\n"), 2, "a 2");
+        refused(mondo(b"a 1\n\x1b\na 2\n"), 2, "\u{1b}");
+    }
+
+    #[test]
+    fn mke2fs_conf_as_mke2fs_reads_it() {
+        // autorewritten
+        let m = mke2fs(&file("deb", "etc/mke2fs.conf")).unwrap();
+        let base = "sparse_super,large_file,filetype,resize_inode,dir_index,ext_attr";
+        assert_eq!(m.defaults["base_features"], base);
+        assert_eq!(m.defaults["blocksize"], "4096");
+        assert_eq!(m.defaults["inode_size"], "256");
+        assert!(m.types["ext4"]["features"].starts_with("has_journal,extent,"));
+        assert_eq!(m.types["small"]["blocksize"], "1024");
+
+        let odd = [
+            "; x",
+            "# y",
+            "[options]",
+            "proceed_delay = 1",
+            "group = {",
+            "a = 3",
+            "}",
+            "[ defaults ]",
+            "a = 4",
+            "[defaults]",
+            "\ta = 1",
+            " a = 2",
+            "group = {",
+            "b = 5",
+            "}",
+            "[fs_types]",
+            "outside = 6",
+            "t = {",
+            "f = \"x, y\"",
+            "}",
+            "empty = {",
+            "}",
+            "t = {",
+            "f = z",
+            "g = 1",
+            "}",
+        ];
+        let m = mke2fs(odd.join("\n").as_bytes()).unwrap();
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            let owned = |&(k, v): &(&str, &str)| (k.to_owned(), v.to_owned());
+            pairs.iter().map(owned).collect()
         };
+        assert_eq!(m.defaults, map(&[("a", "1")]));
+        let t = map(&[("f", "x, y"), ("g", "1")]);
+        assert_eq!(m.types, BTreeMap::from([("t".to_owned(), t)]));
+    }
+
+    #[test]
+    fn a_value_of_mke2fs_conf() {
+        // autorewritten
+        for (raw, value) in [
+            ("a=1", "1"),
+            ("a =", ""),
+            ("a = b = c", "b = c"),
+            ("a = 1 # d", "1 # d"),
+            ("a = \"\"", ""),
+            ("a = \" b \"", " b "),
+            ("a = \"x\"y\"", "x\"y"),
+            ("a = f\"", "f\""),
+            ("a = \"{\"", "{"),
+        ] {
+            let m = mke2fs(format!("[defaults]\n{raw}").as_bytes()).unwrap();
+            assert_eq!(m.defaults["a"], value, "{raw}");
+        }
+        let m = mke2fs(b"[defaults]\n}=2").unwrap();
+        assert_eq!(m.defaults["}"], "2");
+    }
+
+    #[test]
+    fn what_mke2fs_conf_cannot_have() {
+        // autorewritten
+        // The last line is the bad one, in a section of no use too.
+        for text in [
+            "a = 1",
+            "a = {",
+            "[]\na = 1",
+            "[",
+            "[defaults",
+            "[defaults] # x",
+            "[x]\na",
+            "[x]\n= 1",
+            "[x]\n}",
+            "[x]\na = {\n}\n}",
+            "[x]\na = {\nb = {",
+            "[x]\na = {\n[y]",
+            "[x]\na = \"b",
+            "[x]\na = \"",
+        ] {
+            let n = u32::try_from(text.lines().count()).unwrap();
+            let last = text.lines().last().unwrap();
+            refused(mke2fs(format!("{text}\n\u{1b}\n").as_bytes()), n, last);
+        }
+        assert_eq!(mke2fs(b"a").unwrap_err().what, "/etc/mke2fs.conf");
+        // Only a `#` makes a comment of any bytes.
+        assert!(mke2fs(b"# \xff").is_ok());
+        assert!(mke2fs(b"; \xff").is_err());
+
+        refused(mke2fs(b"[x]\na = {"), 0, "a has no end");
+        refused(mke2fs(b"[x]\na = {\nb"), 3, "b");
+    }
+
+    #[test]
+    fn shell_files_are_unquoted_and_not_expanded() {
+        // autorewritten
         for (raw, value) in [
             ("", ""),
             ("a", "a"),
             ("\"a b\"", "a b"),
             ("'a \"b\" \\'", "a \"b\" \\"),
             ("\"a\\\"b\\$c\\\\d\\e\"", "a\"b$c\\d\\e"),
-            ("a # b", "a"),
-            ("\"a\" # b", "a"),
-            ("a#b", "a#b"),
+            ("\"\\`\\\\\"", "`\\"),
+            ("\"a\\\\\" # \"", "a\\"),
             ("$x", "$x"),
-            (
-                "`lsb_release -i -s 2> /dev/null || echo Debian`",
-                "`lsb_release -i -s 2> /dev/null || echo Debian`",
-            ),
-            ("$(sed 's, .*$,,g' /etc/x)", "$(sed 's, .*$,,g' /etc/x)"),
-            ("\"$(sed \"s, x,\" /etc/x)\"", "$(sed \"s, x,\" /etc/x)"),
+            ("{a}*~!", "{a}*~!"),
+            ("a\u{a0}b", "a\u{a0}b"),
+            // Comments.
+            ("a # b", "a"),
+            ("a\t#", "a"),
+            ("a # 'b;", "a"),
+            ("\"a\" # b", "a"),
+            ("'a' # b'", "a"),
+            (" # c", ""),
+            ("#c", "#c"),
+            ("a#b", "a#b"),
         ] {
-            assert_eq!(of(raw).as_deref(), Ok(value), "{raw}");
+            let text = format!("A={raw}\n");
+            let s = shell("x", text.as_bytes()).unwrap();
+            assert_eq!((&s["A"][..], s.len()), (value, 1), "{raw}");
         }
         for bad in [
-            "a b", "\"a", "'a", "\"a\"b", "a;b", "a\"b\"", "a\\ b", "a|b",
+            "a b", " b", "\"a", "\"a\\\"", "'a", "\"a\"b", "\"a\"#b", "'a'#b", "'a''b'", "a;b",
+            "a\"b\"", "a'b'", "a\\ b", "a|b", "a&b", "a<b", "a>b", "a(b", "a)b",
         ] {
-            assert_eq!(of(bad).unwrap_err().line, 1, "{bad}");
+            let line = format!("A={bad}");
+            refused(shell("x", line.as_bytes()), 1, &line);
         }
-        for bad in ["A", "export A=b", "1A=b", "=b", "A =b", "A-B=c"] {
-            assert!(shell("x", bad.as_bytes()).is_err(), "{bad}");
-        }
-        // The shell itself reads this one, for grub-mkconfig.
-        let grub = "/etc/default/grub";
-        let all = shell(
-            grub,
-            b"export  A=\"b c\"\nexport GRUB_COLOR_NORMAL=x/y\nD=e\n",
-        )
-        .unwrap();
-        assert_eq!((&all["A"][..], &all["D"][..], all.len()), ("b c", "e", 3));
-        for bad in ["export", "export A", "export A=b c", "exportA B=c"] {
-            assert!(shell(grub, bad.as_bytes()).is_err(), "{bad}");
-        }
-        // As Linux Mint's and kdump-tools' own.
-        let mint = b"#! /bin/sh\nset -e\n\n# the GRUB_NAME\nif true; then\n  \
-                     GRUB_DISTRIBUTOR=\"Ubuntu\"\nfi\n\
-                     GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX a=b\"\n";
-        let own = drop_in(grub, mint).unwrap();
-        assert_eq!((&own["GRUB_DISTRIBUTOR"][..], own.len()), ("Ubuntu", 2));
-        assert_eq!(own["GRUB_CMDLINE_LINUX"], "$GRUB_CMDLINE_LINUX a=b");
-        assert!(shell(grub, mint).is_err());
-        for bad in [
-            "test x && GRUB_A=b",
-            "GRUB_A=b c",
-            "GRUB_A=\"b",
-            "GRUB_A =b",
-        ] {
-            assert!(drop_in(grub, bad.as_bytes()).is_err(), "{bad}");
-        }
-        let twice = shell("x", b"# c\n\nA=1\nA=2\n").unwrap();
-        assert_eq!((&twice["A"][..], twice.len()), ("2", 1));
 
         let os = shell("x", &file("ubuefi", "usr/lib/os-release")).unwrap();
         assert_eq!((&os["ID"][..], &os["VERSION_ID"][..]), ("ubuntu", "24.04"));
@@ -584,46 +667,291 @@ mod tests {
     }
 
     #[test]
+    fn a_command_stays_as_it_is() {
+        // autorewritten
+        for command in [
+            "`lsb_release -i -s 2> /dev/null || echo Debian`",
+            "$(sed 's, .*$,,g' /etc/x)",
+            "`x -y || echo z`",
+            "`x` # c",
+            "a;b $(c)",
+            "a\\`b c",
+            "`x\\\\`",
+        ] {
+            let s = shell("x", format!("A={command}").as_bytes()).unwrap();
+            assert_eq!(s["A"], command);
+        }
+        for (raw, value) in [
+            ("\"$(x)\"", "$(x)"),
+            ("\"$(sed \"s, x,\" /etc/x)\"", "$(sed \"s, x,\" /etc/x)"),
+            ("\"`x`\" # c", "`x`"),
+            ("\"$(x)\" # say \"hi\"", "$(x)\" # say \"hi"),
+            ("\"$(x)\\\"", "$(x)\\"),
+            ("'`'", "`"),
+            ("'$('", "$("),
+        ] {
+            let s = shell("x", format!("A={raw}").as_bytes()).unwrap();
+            assert_eq!(s["A"], value, "{raw}");
+        }
+        // What is cut off in a command would else be a text like any other.
+        for cut in [
+            "`x -y",
+            "\"`x\"",
+            "`x\\`",
+            "$(x",
+            "\"$(x\"",
+            "$(x $(y)",
+            "a # $(",
+            "\"$(x)",
+            "\"$(x)\" b",
+        ] {
+            let text = format!("A={cut}");
+            assert!(shell("x", text.as_bytes()).is_err(), "{cut}");
+        }
+    }
+
+    #[test]
+    fn the_name_of_an_assignment() {
+        // autorewritten
+        assert_eq!(shell("x", b"_a1=b").unwrap()["_a1"], "b");
+        for bad in [
+            "A",
+            "export A=b",
+            "1A=b",
+            "=b",
+            "A =b",
+            "A+=b",
+            "A-B=c",
+            "\u{e9}=b",
+        ] {
+            refused(shell("x", bad.as_bytes()), 1, bad);
+        }
+        // The shell itself reads this one, for grub-mkconfig.
+        let all = b"export  A=\"b c\"\nexport GRUB_COLOR_NORMAL=x/y\nD=e\n";
+        let all = shell(GRUB, all).unwrap();
+        assert_eq!((&all["A"][..], &all["D"][..], all.len()), ("b c", "e", 3));
+        assert!(shell("/etc/default/grub.d/x", b"export A=b").is_ok());
+        for bad in [
+            "export",
+            "export A",
+            "export A=b c",
+            "exportA B=c",
+            "export\tA=b",
+            "export export A=b",
+        ] {
+            refused(shell(GRUB, bad.as_bytes()), 1, bad);
+        }
+    }
+
+    #[test]
+    fn a_drop_in_has_business_of_its_own() {
+        // autorewritten
+        // As Linux Mint's and kdump-tools' own.
+        let mint = b"#! /bin/sh\nset -e\n\n# the GRUB_NAME\nif true; then\n  \
+                     GRUB_DISTRIBUTOR=\"Ubuntu\"\nfi\n\
+                     GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX a=b\"\n";
+        let own = drop_in(GRUB, mint).unwrap();
+        assert_eq!((&own["GRUB_DISTRIBUTOR"][..], own.len()), ("Ubuntu", 2));
+        assert_eq!(own["GRUB_CMDLINE_LINUX"], "$GRUB_CMDLINE_LINUX a=b");
+        refused(shell(GRUB, mint), 2, "set -e");
+
+        let own = drop_in(GRUB, b"A=b c\nB=c\n").unwrap();
+        assert_eq!((&own["B"][..], own.len()), ("c", 1));
+        for bad in [
+            "test x && GRUB_A=b",
+            "GRUB_A=b c",
+            "GRUB_A=\"b",
+            "GRUB_A =b",
+            "A=b c # GRUB_",
+        ] {
+            refused(drop_in(GRUB, bad.as_bytes()), 1, bad);
+        }
+        assert!(drop_in(GRUB, b"echo \xff").is_err());
+    }
+
+    #[test]
+    fn the_values_a_later_line_is_over() {
+        // autorewritten
+        let mut s = shell("x", b"# c\n\nA=1\nB=x\nA=2\nB=x\nA=3\n").unwrap();
+        assert_eq!((&s["A"][..], &s["B"][..], s.len()), ("3", "x", 2));
+        let over = [("A", "1"), ("B", "x"), ("A", "2")];
+        assert_eq!(s.over, over.map(|(k, v)| (k.to_owned(), v.to_owned())));
+        assert_eq!(s.every("A").collect::<Vec<_>>(), ["3", "1", "2"]);
+        assert_eq!(s.every("C").count(), 0);
+
+        s.set("A", "4".into());
+        assert_eq!(s.every("A").collect::<Vec<_>>(), ["4", "1", "2", "3"]);
+        s.remove("A");
+        assert_eq!(s.every("A").collect::<Vec<_>>(), ["1", "2", "3"]);
+    }
+
+    #[test]
     fn the_kernels_command_line() {
+        // autorewritten
         let one = |l: &str| cmdline("x", l.as_bytes());
-        let pair = |k: &str, v: Option<&str>| (k.to_owned(), v.map(str::to_owned));
-        assert_eq!(
-            one("root=UUID=a ro  x=\"b c\" \"y=d e\" z= \"q r\"\n").unwrap(),
-            [
-                pair("root", Some("UUID=a")),
-                pair("ro", None),
-                pair("x", Some("b c")),
-                pair("y", Some("d e")),
-                pair("z", Some("")),
-                pair("q r", None),
-            ]
-        );
-        assert_eq!(one("# a comment\n\nro\nquiet\n").unwrap().len(), 2);
-        for bad in ["x=\"b c", "=b", "\"\"", "a\u{1b}"] {
-            assert!(one(bad).is_err(), "{bad}");
+        let expected = [
+            ("root", Some("UUID=a")),
+            ("ro", None),
+            ("x", Some("b c")),
+            ("y", Some("d e")),
+            ("z", Some("")),
+            ("q r", None),
+        ];
+        let text = "root=UUID=a ro  x=\"b c\" \"y=d e\" z= \"q r\"\n";
+        assert_eq!(one(text), Ok(words(&expected)));
+        let expected = [("ro", None), ("a\u{a0}b", None), ("quiet", None)];
+        let text = "# a comment\n\nro\ta\u{a0}b\nquiet\n";
+        assert_eq!(one(text), Ok(words(&expected)));
+        assert_eq!(one(""), Ok(words(&[])));
+        for bad in ["x=\"b c", "a\"", "=b", "\"\"", "\"=b\"", "a\u{1b}"] {
+            refused(one(&format!("a\n{bad}\n\"\n")), 2, bad);
+        }
+        // A quote ends on its own line.
+        refused(one("a=\"b\nc\""), 1, "a=\"b");
+    }
+
+    #[test]
+    fn a_command_line_has_an_end() {
+        let full = vec!["a"; WORDS_MAX].join(" ");
+        let after = |more: &str| cmdline("x", format!("{full}{more}").as_bytes());
+        assert_eq!(after("\n# c\n").unwrap().len(), WORDS_MAX);
+        refused(after(" b"), 1, "it has too many words");
+        refused(after("\nb\n\u{1b}"), 2, "it has too many words");
+        // A line that can't be read says so first.
+        refused(after("\nb \""), 2, "b \"");
+        refused(after(" b \"\n"), 1, &full[..200]);
+    }
+
+    /// A menu has words that no `cmdline` would cut like this.
+    #[test]
+    fn a_word_with_odd_quotes() {
+        // autorewritten
+        for (word, key, value) in [
+            ("a", "a", None),
+            ("a=", "a", Some("")),
+            ("a=b=c", "a", Some("b=c")),
+            ("a=\"b\"", "a", Some("b")),
+            ("a=\"b", "a", Some("b")),
+            ("a=b\"", "a", Some("b\"")),
+            ("a=\"b\"c", "a", Some("b\"c")),
+            ("a=\"\"b\"\"", "a", Some("\"b\"")),
+            ("a=\"", "a", Some("")),
+            ("a\"b\"=c", "a\"b\"", Some("c")),
+            ("a='b'", "a", Some("'b'")),
+            ("\"a", "a", None),
+            ("\"a=b\"", "a", Some("b")),
+            ("\"a=b\"c", "a", Some("b\"c")),
+            ("\"a\"=\"b\"", "a\"", Some("\"b")),
+            ("\"a=\"b\"\"", "a", Some("\"b\"")),
+        ] {
+            let expected = Some((key.to_owned(), value.map(str::to_owned)));
+            assert_eq!(kernel_word(word), expected, "{word}");
+        }
+        for nothing in ["", "=", "=a", "\"", "\"\"", "\"=a\""] {
+            assert_eq!(kernel_word(nothing), None, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn a_file_no_parser_can_use() {
+        // autorewritten
+        let raw = b"a\xffb\tc\r\nd\0\x1b[e\x7f\xc2\x85f\n";
+        assert_eq!(legible(raw), "a\u{fffd}b c \nd  [e  f\n");
+        for (text, left) in [
+            ("", ""),
+            ("a", "a\n"),
+            ("a # b\n\n# c\n \u{a0}#d\r\ne\r\n", "a # b\n\ne\n"),
+        ] {
+            assert_eq!(uncommented(text), left, "{text:?}");
+        }
+        let expected = [
+            ("a", Some("b=c")),
+            ("d", Some("e\"f")),
+            ("g", None),
+            ("#", None),
+            ("h", Some("")),
+        ];
+        let text = "a=b=c\u{a0}\"'d\\'=\"e\"f\" 'g'\\\n# \"\" =x \\ h=";
+        assert_eq!(bare_words(text), words(&expected));
+    }
+
+    #[test]
+    fn the_command_line_in_settings_no_parser_can_use() {
+        // autorewritten
+        const KEY: &str = "GRUB_CMDLINE_LINUX";
+        let (a, b, c) = (("a", None), ("b", None), ("c", None));
+        for (text, expected) in [
+            ("GRUB_DEFAULT=a\nb\n", &[][..]),
+            ("GRUB_CMDLINE_LINUX=a\nb", &[a]),
+            (
+                "x; export GRUB_CMDLINE_LINUX=\"a b\"; c",
+                &[a, ("b\";", None), c],
+            ),
+            (
+                "GRUB_CMDLINE_LINUX_DEFAULT='a'\nGRUB_CMDLINE_LINUX=b",
+                &[a, b],
+            ),
+            (
+                "GRUB_CMDLINE_LINUX=\"root=x y=\"",
+                &[("root", Some("x")), ("y", Some(""))],
+            ),
+            (
+                "GRUB_CMDLINE_LINUX+=\"$GRUB_CMDLINE_LINUX a\"",
+                &[("$GRUB_CMDLINE_LINUX", None), a],
+            ),
+            (
+                "GRUB_CMDLINE_LINUX a=b # c",
+                &[(KEY, None), ("a", Some("b")), ("#", None), c],
+            ),
+            (
+                "GRUB_CMDLINE_LINUX=\"a x=$GRUB_CMDLINE_LINUX\"",
+                &[a, ("$GRUB_CMDLINE_LINUX", None)],
+            ),
+            // On the next lines too, or until the text ends.
+            ("GRUB_CMDLINE_LINUX=a\\\\ \nb\\\nc\nd", &[a, b, c]),
+            ("GRUB_CMDLINE_LINUX=\"a\n\nb\nc\"\nd", &[a, b, c]),
+            ("GRUB_CMDLINE_LINUX='a\nb'\nc", &[a, b]),
+            ("GRUB_CMDLINE_LINUX='a\nb", &[a, b]),
+            ("GRUB_CMDLINE_LINUX=a\\", &[a]),
+            // One quote inside another counts too.
+            (
+                "GRUB_CMDLINE_LINUX=\"a'\"\nGRUB_CMDLINE_LINUX=b\nc",
+                &[a, b, c],
+            ),
+        ] {
+            assert_eq!(grub_words(text), words(expected), "{text}");
         }
     }
 
     #[test]
     fn the_label_of_a_boot_entry() {
+        // autorewritten
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let csv = |s: &str| boot_csv(&utf16(s));
+        let entry = |file: &str, label: &str| (file.to_owned(), label.to_owned());
+
         let real = file("ubuefi", "boot/efi/EFI/ubuntu/BOOTX64.CSV");
-        let ubuntu = ("shimx64.efi".to_owned(), "Ubuntu".to_owned());
+        let ubuntu = entry("shimx64.efi", "Ubuntu");
         assert_eq!(boot_csv(&real).unwrap(), std::slice::from_ref(&ubuntu));
         let marked = [&[0xff, 0xfe], &real[..]].concat();
         assert_eq!(boot_csv(&marked).unwrap(), [ubuntu]);
-        let utf16 = |s: &str| {
-            s.encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(boot_csv(&utf16("a,b\r\n\r\nc,d,e\0")).unwrap().len(), 2);
-        assert!(boot_csv(&[]).unwrap().is_empty());
-        assert!(boot_csv(&real[..real.len() - 1]).is_err());
-        assert!(boot_csv(&[0, 0xd8]).is_err());
-        for bad in ["a", ",b", "a,b\u{1b}[2J"] {
-            assert!(boot_csv(&utf16(bad)).is_err(), "{bad}");
-        }
+
+        assert_eq!(boot_csv(&[]), Ok(vec![]));
+        assert_eq!(csv("\u{feff}\u{feff}\0\0"), Ok(vec![]));
+        let entries = vec![entry("a", "b"), entry("c", "d"), entry(" ", "")];
+        assert_eq!(csv("a,b\r\n\u{a0}\r\nc,d,e,\n ,\0\0"), Ok(entries));
+
         // In the bytes of another encoding it makes no sense.
-        assert!(boot_csv(b"shimx64.efi,Ubuntu").is_err());
+        for bytes in [&real[..real.len() - 1], &[0, 0xd8], b"\n\0a"] {
+            refused(boot_csv(bytes), 0, "it isn't UTF-16");
+        }
+        let e = boot_csv(b"shimx64.efi,Ubuntu").unwrap_err();
+        assert_eq!((&e.what[..], e.line), ("BOOTX64.CSV", 1));
+        for bad in [" a ", ",b", "a,b\u{1b}[2J", "a,b,\u{1b}", "a\0,b"] {
+            refused(csv(&format!("a,b\n\r\n{bad}\n\nc")), 3, bad);
+        }
+        // Only a line's end takes the `\r` with it.
+        refused(csv("a,b\r"), 1, "a,b\r");
+        refused(csv("a,b\r\0"), 1, "a,b\r");
     }
 }

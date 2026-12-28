@@ -32,10 +32,10 @@ pub mod words;
 
 pub use run::{FullScreen, Io};
 
-use crate::screen::{Canvas, BACKGROUND, COLS, DIALOG, ROWS};
+use crate::screen::{BACKGROUND, COLS, Canvas, DIALOG, ROWS};
 use crate::term::keys::Key;
 use crate::term::out::Attr;
-use crate::text::{self, Clean, CUT};
+use crate::text::{self, CUT, Clean};
 use crate::ui::{self, Act, Button, Chrome};
 
 use cycle::Cycle;
@@ -72,7 +72,10 @@ pub(crate) const NO: usize = usize::MAX;
 
 /// Bold on the dialog: the notice line, and a menu's row when the focus
 /// is elsewhere.
-pub const NOTE: Attr = Attr { bold: true, ..DIALOG };
+pub const NOTE: Attr = Attr {
+    bold: true,
+    ..DIALOG
+};
 
 pub enum Part {
     /// Wrapped at TEXT_W; a newline starts a paragraph.
@@ -93,7 +96,7 @@ pub enum Part {
 
 impl Part {
     fn takes_focus(&self) -> bool {
-        matches!(self, Part::List(_) | Part::Field(_) | Part::View(_) | Part::Words(_) | Part::Serials(_) | Part::Cycle(_))
+        !matches!(self, Part::Text(_) | Part::Gap(_) | Part::Gauge(_))
     }
 
     /// The dialog's own text, where it scrolls.
@@ -152,7 +155,8 @@ pub struct Dialog {
 /// cells, or a button alone, gets two spaces each side.
 pub fn button_text(b: &Clean, alone: bool) -> Clean {
     let pad = if alone || b.width() <= 2 { "  " } else { " " };
-    Clean::ours(&format!("<{pad}")).join("", b).join(&format!("{pad}>"), &Clean::default())
+    // The label is Clean already, and so is all we add.
+    Clean::ours(&format!("<{pad}{}{pad}>", b.as_str()))
 }
 
 /// Text and a gap after it, when there is text.
@@ -165,7 +169,19 @@ fn text_part(parts: &mut Vec<Part>, t: &Clean) {
 
 impl Dialog {
     pub fn new(chrome: Chrome, parts: Vec<Part>, buttons: Vec<Button>) -> Dialog {
-        let mut d = Dialog { chrome, parts, buttons, focus: Focus::None, notice: None, esc: None, pick: false, hidden: Vec::new(), esc_back: false, start: 0, heights: Vec::new() };
+        let mut d = Dialog {
+            chrome,
+            parts,
+            buttons,
+            focus: Focus::None,
+            notice: None,
+            esc: None,
+            pick: false,
+            hidden: Vec::new(),
+            esc_back: false,
+            start: 0,
+            heights: Vec::new(),
+        };
         // Trailing gaps would only push the buttons down.
         while matches!(d.parts.last(), Some(Part::Gap(_))) {
             d.parts.pop();
@@ -180,7 +196,9 @@ impl Dialog {
     /// gauge: the text above that changes as it runs.
     fn scroll_cut_text(&mut self) {
         self.layout();
-        let Some(i) = self.parts.iter().rposition(|p| matches!(p, Part::Text(_))) else { return };
+        let Some(i) = self.parts.iter().rposition(|p| matches!(p, Part::Text(_))) else {
+            return;
+        };
         if self.parts.iter().any(|p| matches!(p, Part::Gauge(_))) {
             return;
         }
@@ -195,9 +213,17 @@ impl Dialog {
     /// The first list, field or view, else the first button; text that
     /// scrolls only where there is nothing else.
     fn first_focus(&self) -> Focus {
-        match self.parts.iter().position(|p| p.takes_focus() && !p.is_text()) {
+        match self
+            .parts
+            .iter()
+            .position(|p| p.takes_focus() && !p.is_text())
+        {
             Some(i) => Focus::Part(i),
-            None if self.buttons.is_empty() => self.parts.iter().position(Part::is_text).map_or(Focus::None, Focus::Part),
+            None if self.buttons.is_empty() => self
+                .parts
+                .iter()
+                .position(Part::is_text)
+                .map_or(Focus::None, Focus::Part),
             None => Focus::Button(0),
         }
     }
@@ -218,95 +244,6 @@ impl Dialog {
         d
     }
 
-    /// Fields of a passphrase, their labels padded to one width.
-    pub fn passphrase(p: &ui::Passphrase) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &p.text);
-        let w = p.labels.iter().map(Clean::width).max().unwrap_or(0);
-        for l in &p.labels {
-            let label = l.join(&" ".repeat(w - l.width()), &Clean::default());
-            parts.push(Part::Field(Field::password().labelled(label, PASS_W)));
-        }
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &p.after);
-        let mut d = Dialog::new(p.chrome.clone(), parts, p.buttons.clone());
-        d.notice = p.notice.clone();
-        d
-    }
-
-    /// Review: the disks with their fields; the focus in the first.
-    pub fn review(r: &ui::Review, typed: &[String]) -> Dialog {
-        let mut parts = Vec::new();
-        let rows: Vec<(Clean, u16)> = r.rows.iter().map(|x| (x.text.clone(), x.width)).collect();
-        // The list right under the text, as drawn: the fullest case needs
-        // every row.
-        if rows.is_empty() {
-            text_part(&mut parts, &r.text);
-        } else if !r.text.is_empty() {
-            parts.push(Part::Text(r.text.clone()));
-        }
-        if !rows.is_empty() {
-            parts.push(Part::Serials(Serials::new(&rows, typed)));
-        }
-        if !r.after.is_empty() {
-            parts.push(Part::Text(r.after.clone()));
-            parts.push(Part::Gap(1));
-        }
-        let mut d = Dialog::new(r.chrome.clone(), parts, r.buttons.clone());
-        d.notice = r.notice.clone();
-        d
-    }
-
-    pub fn cycle(c: &ui::Cycle) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &c.text);
-        parts.push(Part::Cycle(Cycle::new(&c.rows, [c.as_was.clone(), c.changed.clone(), c.cant.clone()])));
-        text_part(&mut parts, &c.after);
-        Dialog::new(c.chrome.clone(), parts, c.buttons.clone())
-    }
-
-    pub fn serials(&self) -> Option<&Serials> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Serials(x) => Some(x),
-            _ => None,
-        })
-    }
-
-    pub fn serials_mut(&mut self) -> Option<&mut Serials> {
-        self.parts.iter_mut().find_map(|p| match p {
-            Part::Serials(x) => Some(x),
-            _ => None,
-        })
-    }
-
-    pub fn cycle_part(&self) -> Option<&Cycle> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Cycle(x) => Some(x),
-            _ => None,
-        })
-    }
-
-    /// Every password field's secret, in order, each left empty.
-    pub fn take_secrets(&mut self) -> Vec<crate::secret::Secret> {
-        self.parts
-            .iter_mut()
-            .filter_map(|p| match p {
-                Part::Field(f) if f.is_password() => Some(f.take_secret()),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Put the focus on part `i`'s field `row` (Review's mismatch).
-    pub fn focus_serial(&mut self, row: usize) {
-        if let Some(i) = self.parts.iter().position(|p| matches!(p, Part::Serials(_))) {
-            if let Part::Serials(s) = &mut self.parts[i] {
-                s.focus(row);
-            }
-            self.focus = Focus::Part(i);
-        }
-    }
-
     pub fn radio(r: &ui::Radio) -> Dialog {
         let mut parts = Vec::new();
         text_part(&mut parts, &r.text);
@@ -314,7 +251,9 @@ impl Dialog {
         parts.push(Part::Gap(1));
         text_part(&mut parts, &r.after);
         if let Some(l) = &r.try_it {
-            parts.push(Part::Field(Field::text("", ui::INPUT_MAX).labelled(l.clone(), TRY_W)));
+            parts.push(Part::Field(
+                Field::text("", ui::INPUT_MAX).labelled(l.clone(), TRY_W),
+            ));
             parts.push(Part::Gap(1));
         }
         Dialog::new(r.chrome.clone(), parts, r.buttons.clone())
@@ -343,11 +282,6 @@ impl Dialog {
         d
     }
 
-    /// Whether the focus is on a list.
-    pub fn on_list(&self) -> bool {
-        matches!(self.focus, Focus::Part(i) if matches!(self.parts.get(i), Some(Part::List(_))))
-    }
-
     pub fn input(i: &ui::Input) -> Dialog {
         let mut parts = Vec::new();
         text_part(&mut parts, &i.text);
@@ -363,22 +297,6 @@ impl Dialog {
         d
     }
 
-    pub fn words(w: &ui::Words) -> Dialog {
-        let mut parts = Vec::new();
-        text_part(&mut parts, &w.text);
-        parts.push(Part::Words(Words::new()));
-        parts.push(Part::Gap(1));
-        text_part(&mut parts, &w.after);
-        Dialog::new(w.chrome.clone(), parts, w.buttons.clone())
-    }
-
-    pub fn words_part(&self) -> Option<&Words> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Words(w) => Some(w),
-            _ => None,
-        })
-    }
-
     pub fn password(p: &ui::Password) -> Dialog {
         let mut parts = Vec::new();
         text_part(&mut parts, &p.text);
@@ -388,12 +306,78 @@ impl Dialog {
         Dialog::new(p.chrome.clone(), parts, p.buttons.clone())
     }
 
+    /// Fields of a passphrase, their labels padded to one width.
+    pub fn passphrase(p: &ui::Passphrase) -> Dialog {
+        let mut parts = Vec::new();
+        text_part(&mut parts, &p.text);
+        let w = p.labels.iter().map(Clean::width).max().unwrap_or(0);
+        for l in &p.labels {
+            let label = l.join(&" ".repeat(w - l.width()), &Clean::default());
+            parts.push(Part::Field(Field::password().labelled(label, PASS_W)));
+        }
+        parts.push(Part::Gap(1));
+        text_part(&mut parts, &p.after);
+        let mut d = Dialog::new(p.chrome.clone(), parts, p.buttons.clone());
+        d.notice = p.notice.clone();
+        d
+    }
+
+    pub fn words(w: &ui::Words) -> Dialog {
+        let mut parts = Vec::new();
+        text_part(&mut parts, &w.text);
+        parts.push(Part::Words(Words::new()));
+        parts.push(Part::Gap(1));
+        text_part(&mut parts, &w.after);
+        Dialog::new(w.chrome.clone(), parts, w.buttons.clone())
+    }
+
+    /// Review: the disks with their fields; the focus in the first.
+    pub fn review(r: &ui::Review, typed: &[String]) -> Dialog {
+        let mut parts = Vec::new();
+        let rows: Vec<(Clean, u16)> = r.rows.iter().map(|x| (x.text.clone(), x.width)).collect();
+        // The list right under the text, as drawn: the fullest case needs
+        // every row.
+        if rows.is_empty() {
+            text_part(&mut parts, &r.text);
+        } else if !r.text.is_empty() {
+            parts.push(Part::Text(r.text.clone()));
+        }
+        if !rows.is_empty() {
+            parts.push(Part::Serials(Serials::new(&rows, typed)));
+        }
+        if !r.after.is_empty() {
+            parts.push(Part::Text(r.after.clone()));
+            parts.push(Part::Gap(1));
+        }
+        let mut d = Dialog::new(r.chrome.clone(), parts, r.buttons.clone());
+        d.notice = r.notice.clone();
+        d
+    }
+
+    pub fn cycle(c: &ui::Cycle) -> Dialog {
+        let mut parts = Vec::new();
+        text_part(&mut parts, &c.text);
+        parts.push(Part::Cycle(Cycle::new(
+            &c.rows,
+            [c.as_was.clone(), c.changed.clone(), c.cant.clone()],
+        )));
+        text_part(&mut parts, &c.after);
+        Dialog::new(c.chrome.clone(), parts, c.buttons.clone())
+    }
+
     pub fn question(q: &ui::Question) -> Dialog {
-        let mut buttons = vec![Button { label: q.yes.clone(), key: None, act: Act::Ok }, Button {
-            label: q.no.clone(),
-            key: None,
-            act: Act::Other(NO),
-        }];
+        let mut buttons = vec![
+            Button {
+                label: q.yes.clone(),
+                key: None,
+                act: Act::Ok,
+            },
+            Button {
+                label: q.no.clone(),
+                key: None,
+                act: Act::Other(NO),
+            },
+        ];
         buttons.extend(q.buttons.iter().cloned());
         let mut d = Dialog::new(q.chrome.clone(), vec![Part::Text(q.text.clone())], buttons);
         d.start = usize::from(q.no_first);
@@ -405,7 +389,11 @@ impl Dialog {
     }
 
     pub fn message(m: &ui::Message) -> Dialog {
-        let mut d = Dialog::new(m.chrome.clone(), vec![Part::Text(m.text.clone())], m.buttons.clone());
+        let mut d = Dialog::new(
+            m.chrome.clone(),
+            vec![Part::Text(m.text.clone())],
+            m.buttons.clone(),
+        );
         d.esc_back = m.esc_back;
         if m.focus < d.buttons.len() {
             d.start = m.focus;
@@ -415,11 +403,19 @@ impl Dialog {
     }
 
     pub fn view(v: &ui::TextView) -> Dialog {
-        Dialog::new(v.chrome.clone(), vec![Part::View(View::new(v.lines.clone()))], v.buttons.clone())
+        Dialog::new(
+            v.chrome.clone(),
+            vec![Part::View(View::new(v.lines.clone()))],
+            v.buttons.clone(),
+        )
     }
 
     pub fn progress(p: &ui::Progress) -> Dialog {
-        let mut parts = vec![Part::Text(p.text.clone()), Part::Gap(1), Part::Gauge(Gauge::new())];
+        let mut parts = vec![
+            Part::Text(p.text.clone()),
+            Part::Gap(1),
+            Part::Gauge(Gauge::new()),
+        ];
         if !p.after.is_empty() {
             parts.push(Part::Gap(1));
             parts.push(Part::Text(p.after.clone()));
@@ -431,6 +427,111 @@ impl Dialog {
         // reaches a button, and no cursor is parked away from the bar.
         d.focus = Focus::None;
         d
+    }
+
+    pub fn list(&self) -> Option<&List> {
+        self.parts.iter().find_map(|p| match p {
+            Part::List(l) => Some(l),
+            _ => None,
+        })
+    }
+
+    /// Whether the focus is on a list.
+    pub fn on_list(&self) -> bool {
+        matches!(self.focus, Focus::Part(i) if matches!(self.parts.get(i), Some(Part::List(_))))
+    }
+
+    pub fn field(&self) -> Option<&Field> {
+        self.parts.iter().find_map(|p| match p {
+            Part::Field(f) => Some(f),
+            _ => None,
+        })
+    }
+
+    pub fn field_mut(&mut self) -> Option<&mut Field> {
+        self.parts.iter_mut().find_map(|p| match p {
+            Part::Field(f) => Some(f),
+            _ => None,
+        })
+    }
+
+    pub fn words_part(&self) -> Option<&Words> {
+        self.parts.iter().find_map(|p| match p {
+            Part::Words(w) => Some(w),
+            _ => None,
+        })
+    }
+
+    pub fn cycle_part(&self) -> Option<&Cycle> {
+        self.parts.iter().find_map(|p| match p {
+            Part::Cycle(x) => Some(x),
+            _ => None,
+        })
+    }
+
+    pub fn serials(&self) -> Option<&Serials> {
+        self.parts.iter().find_map(|p| match p {
+            Part::Serials(x) => Some(x),
+            _ => None,
+        })
+    }
+
+    pub fn serials_mut(&mut self) -> Option<&mut Serials> {
+        self.parts.iter_mut().find_map(|p| match p {
+            Part::Serials(x) => Some(x),
+            _ => None,
+        })
+    }
+
+    /// Put the focus on part `i`'s field `row` (Review's mismatch).
+    pub fn focus_serial(&mut self, row: usize) {
+        if let Some(i) = self
+            .parts
+            .iter()
+            .position(|p| matches!(p, Part::Serials(_)))
+        {
+            if let Part::Serials(s) = &mut self.parts[i] {
+                s.focus(row);
+            }
+            self.focus = Focus::Part(i);
+        }
+    }
+
+    /// Every password field's secret, in order, each left empty.
+    pub fn take_secrets(&mut self) -> Vec<crate::secret::Secret> {
+        self.parts
+            .iter_mut()
+            .filter_map(|p| match p {
+                Part::Field(f) if f.is_password() => Some(f.take_secret()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A ticker's news: new text above the gauge, the bar and its line.
+    pub fn set_progress(&mut self, text: Option<Clean>, pct: Option<u8>, line: Clean) {
+        let mut first = true;
+        for p in &mut self.parts {
+            match p {
+                // The text above the gauge; what is under it stays.
+                Part::Text(t) if first => {
+                    first = false;
+                    if let Some(n) = &text {
+                        *t = n.clone();
+                    }
+                }
+                Part::Gauge(g) => g.set(pct, line.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    pub fn set_elapsed(&mut self, secs: u64) {
+        for p in &mut self.parts {
+            if let Part::Gauge(g) = p {
+                g.elapsed_s = secs;
+            }
+        }
     }
 
     /// A view's box has no blank row above its text.
@@ -449,7 +550,8 @@ impl Dialog {
     /// text under it has two.  Text that scrolls takes its rows as text
     /// does, and always has one.
     fn layout(&mut self) {
-        let lines = |t: &Clean| u16::try_from(text::wrap(t, usize::from(TEXT_W)).len()).unwrap_or(u16::MAX);
+        let lines =
+            |t: &Clean| u16::try_from(text::wrap(t, usize::from(TEXT_W)).len()).unwrap_or(u16::MAX);
         let len = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
         let least = |n: u16| n.clamp(1, 3);
         let mut fixed = 0u16;
@@ -494,7 +596,9 @@ impl Dialog {
             }
         }
         let (rows, above) = need;
-        let beside = fixed.saturating_add(above).saturating_add(text_want.saturating_sub(above).min(2));
+        let beside = fixed
+            .saturating_add(above)
+            .saturating_add(text_want.saturating_sub(above).min(2));
         let whole = rows.min(MAX_BODY.saturating_sub(beside));
         let mut text_room = MAX_BODY.saturating_sub(fixed.saturating_add(flex_least.max(whole)));
         let text_used = text_want.min(text_room);
@@ -572,7 +676,10 @@ impl Dialog {
         c.text(0, 0, &o(" BackOtter rescue"), BACKGROUND);
         let mut room = 56;
         if !self.chrome.banner.is_empty() {
-            let b = self.chrome.banner.truncate(usize::from(COLS) - BANNER_COL as usize - 12);
+            let b = self
+                .chrome
+                .banner
+                .truncate(usize::from(COLS) - BANNER_COL as usize - 12);
             c.text(0, BANNER_COL, &b, BACKGROUND);
             room = usize::from(COLS) - BANNER_COL as usize - b.width() - 2;
         }
@@ -583,12 +690,18 @@ impl Dialog {
         c.frame(top, BOX_LEFT, h, BOX_W, DIALOG);
         c.shadow(top, BOX_LEFT, h, BOX_W);
         if !self.chrome.title.is_empty() {
-            let t = Clean::ours(" ").join("", &self.chrome.title.truncate(usize::from(BOX_W) - 6)).join(" ", &Clean::default());
+            let t = Clean::ours(" ")
+                .join("", &self.chrome.title.truncate(usize::from(BOX_W) - 6))
+                .join(" ", &Clean::default());
             c.text(top, BOX_LEFT + (BOX_W - t.width() as u16) / 2, &t, DIALOG);
         }
         // The parts.
         let last = top + h - 1;
-        let bottom = if self.buttons.is_empty() { last } else { last - 2 };
+        let bottom = if self.buttons.is_empty() {
+            last
+        } else {
+            last - 2
+        };
         let mut row = top + 1 + u16::from(!self.is_view());
         for (i, p) in self.parts.iter().enumerate() {
             let ph = self.heights[i];
@@ -607,7 +720,9 @@ impl Dialog {
                         }
                         // Text cut by the layout ends in CUT.
                         if k + 1 == shown && shown < w.len() {
-                            let cut = l.truncate(usize::from(TEXT_W) - 2).join(" ", &Clean::ours(&CUT.to_string()));
+                            let cut = l
+                                .truncate(usize::from(TEXT_W) - 2)
+                                .join(" ", &Clean::ours(&CUT.to_string()));
                             c.text(r, TEXT_COL, &cut, DIALOG);
                         } else {
                             c.text(r, TEXT_COL, l, DIALOG);
@@ -634,8 +749,18 @@ impl Dialog {
         if !self.buttons.is_empty() {
             self.draw_buttons(&mut c, last - 1);
         }
-        let keys = self.chrome.keys.clone().filter(|_| !self.on_text()).unwrap_or_else(|| self.key_line());
-        c.text(ROWS - 1, 0, &o(" ").join("", &keys).truncate(usize::from(COLS) - 1), BACKGROUND);
+        let keys = self
+            .chrome
+            .keys
+            .clone()
+            .filter(|_| !self.on_text())
+            .unwrap_or_else(|| self.key_line());
+        c.text(
+            ROWS - 1,
+            0,
+            &o(" ").join("", &keys).truncate(usize::from(COLS) - 1),
+            BACKGROUND,
+        );
         c
     }
 
@@ -643,24 +768,35 @@ impl Dialog {
     /// character that isn't ASCII.
     fn hint(&self) -> Option<Clean> {
         self.parts.iter().find_map(|p| match p {
-            Part::Field(f) if f.non_ascii() => {
-                Some(Clean::ours("A key typed isn't plain ASCII: the keyboard must match the password's."))
-            }
+            Part::Field(f) if f.non_ascii() => Some(Clean::ours(
+                "A key typed isn't plain ASCII: the keyboard must match the password's.",
+            )),
             _ => None,
         })
     }
 
     fn draw_buttons(&self, c: &mut Canvas, row: u16) {
         let alone = self.buttons.len() == 1;
-        let texts: Vec<Clean> = self.buttons.iter().map(|b| button_text(&b.label.truncate(40), alone)).collect();
+        let texts: Vec<Clean> = self
+            .buttons
+            .iter()
+            .map(|b| button_text(&b.label.truncate(40), alone))
+            .collect();
         let widths: u16 = texts.iter().map(|t| t.width() as u16).sum::<u16>();
         let between = texts.len() as u16 - 1;
         // Many buttons: the gaps narrow until the row fits inside the box.
-        let gap = (1..=BUTTON_GAP).rev().find(|g| widths + g * between <= BOX_W - 4).unwrap_or(1);
+        let gap = (1..=BUTTON_GAP)
+            .rev()
+            .find(|g| widths + g * between <= BOX_W - 4)
+            .unwrap_or(1);
         let total = widths + gap * between;
         let mut col = BOX_LEFT + BOX_W.saturating_sub(total) / 2;
         for (i, t) in texts.iter().enumerate() {
-            let a = if self.focus == Focus::Button(i) { DIALOG.focus() } else { DIALOG };
+            let a = if self.focus == Focus::Button(i) {
+                DIALOG.focus()
+            } else {
+                DIALOG
+            };
             c.text(row, col, t, a);
             if self.focus == Focus::Button(i) {
                 c.cursor = Some((row, col + 1));
@@ -679,7 +815,14 @@ impl Dialog {
         if on_text {
             k.push("Arrows: line | Space: page".into());
         } else if message {
-            k.push(if self.buttons.len() > 1 { "Arrows: text and buttons" } else { "Arrows: text" }.into());
+            k.push(
+                if self.buttons.len() > 1 {
+                    "Arrows: text and buttons"
+                } else {
+                    "Arrows: text"
+                }
+                .into(),
+            );
         }
         for p in self.parts.iter().filter(|_| !on_text) {
             match p {
@@ -731,7 +874,10 @@ impl Dialog {
         // Too long for the row: the arrows' words go, then Tab's.
         let fits = |k: &[String]| k.join(" | ").chars().count() < usize::from(COLS) - 1;
         if !fits(&k) {
-            for s in k.iter_mut().filter(|s| s.starts_with("Arrows: ") && !s.contains('|')) {
+            for s in k
+                .iter_mut()
+                .filter(|s| s.starts_with("Arrows: ") && !s.contains('|'))
+            {
                 *s = "Arrows".into();
             }
         }
@@ -749,7 +895,12 @@ impl Dialog {
         if self.buttons.is_empty() {
             return None;
         }
-        Some(self.buttons.iter().position(|b| b.act == Act::Ok).unwrap_or(0))
+        Some(
+            self.buttons
+                .iter()
+                .position(|b| b.act == Act::Ok)
+                .unwrap_or(0),
+        )
     }
 
     fn back(&self) -> Option<usize> {
@@ -758,8 +909,13 @@ impl Dialog {
 
     /// The parts and buttons Tab visits, in order.
     fn targets(&self) -> Vec<Focus> {
-        let mut v: Vec<Focus> =
-            self.parts.iter().enumerate().filter(|(_, p)| p.takes_focus()).map(|(i, _)| Focus::Part(i)).collect();
+        let mut v: Vec<Focus> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.takes_focus())
+            .map(|(i, _)| Focus::Part(i))
+            .collect();
         v.extend((0..self.buttons.len()).map(Focus::Button));
         v
     }
@@ -772,7 +928,11 @@ impl Dialog {
     /// The part that is a message's text, where it scrolls: nothing else
     /// but the buttons takes the focus.
     fn message_text(&self) -> Option<usize> {
-        let mut takers = self.parts.iter().enumerate().filter(|(_, p)| p.takes_focus());
+        let mut takers = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.takes_focus());
         let (i, p) = takers.next()?;
         (p.is_text() && takers.next().is_none()).then_some(i)
     }
@@ -798,11 +958,15 @@ impl Dialog {
                 (Part::Field(f), Key::Char(_) | Key::Space | Key::Backspace) => Some(f.key(k)),
                 (Part::Words(w), Key::Char(_) | Key::Space | Key::Backspace) => Some(w.key(k)),
                 (Part::List(l), Key::Up | Key::Down) => Some(l.key(k)),
-                (Part::Serials(x), Key::Char(_) | Key::Space | Key::Backspace | Key::Up | Key::Down) => Some(x.key(k)),
+                (
+                    Part::Serials(x),
+                    Key::Char(_) | Key::Space | Key::Backspace | Key::Up | Key::Down,
+                ) => Some(x.key(k)),
                 (Part::Cycle(x), Key::Up | Key::Down | Key::Space) => Some(x.key(k)),
-                (Part::View(v), Key::Up | Key::Down | Key::Left | Key::Right | Key::Space | Key::Backspace) => {
-                    Some(v.key(k))
-                }
+                (
+                    Part::View(v),
+                    Key::Up | Key::Down | Key::Left | Key::Right | Key::Space | Key::Backspace,
+                ) => Some(v.key(k)),
                 _ => None,
             };
             if let Some(changed) = typed {
@@ -849,7 +1013,14 @@ impl Dialog {
                             return Did::Changed;
                         }
                         Part::Field(_) => {
-                            if let Some(j) = self.parts.iter().enumerate().skip(i + 1).find(|(_, p)| matches!(p, Part::Field(_))).map(|(j, _)| j) {
+                            if let Some(j) = self
+                                .parts
+                                .iter()
+                                .enumerate()
+                                .skip(i + 1)
+                                .find(|(_, p)| matches!(p, Part::Field(_)))
+                                .map(|(j, _)| j)
+                            {
                                 self.focus = Focus::Part(j);
                                 return Did::Changed;
                             }
@@ -871,7 +1042,8 @@ impl Dialog {
             // A message's text, from its buttons: the focus stays, so
             // Enter is still the button's.
             Key::Up | Key::Down if matches!(self.focus, Focus::Button(_)) => {
-                if let Some(Part::View(v)) = self.message_text().and_then(|i| self.parts.get_mut(i)) {
+                if let Some(Part::View(v)) = self.message_text().and_then(|i| self.parts.get_mut(i))
+                {
                     if v.key(k) {
                         return Did::Changed;
                     }
@@ -881,7 +1053,11 @@ impl Dialog {
             Key::Left | Key::Right => match self.focus {
                 Focus::Button(i) => {
                     let n = self.buttons.len();
-                    self.focus = Focus::Button(if k == Key::Left { (i + n - 1) % n } else { (i + 1) % n });
+                    self.focus = Focus::Button(if k == Key::Left {
+                        (i + n - 1) % n
+                    } else {
+                        (i + 1) % n
+                    });
                     Did::Changed
                 }
                 _ => Did::Nothing,
@@ -894,53 +1070,6 @@ impl Dialog {
                 }
             }
             _ => Did::Nothing,
-        }
-    }
-
-    pub fn list(&self) -> Option<&List> {
-        self.parts.iter().find_map(|p| match p {
-            Part::List(l) => Some(l),
-            _ => None,
-        })
-    }
-
-    pub fn field(&self) -> Option<&Field> {
-        self.parts.iter().find_map(|p| match p {
-            Part::Field(f) => Some(f),
-            _ => None,
-        })
-    }
-
-    pub fn field_mut(&mut self) -> Option<&mut Field> {
-        self.parts.iter_mut().find_map(|p| match p {
-            Part::Field(f) => Some(f),
-            _ => None,
-        })
-    }
-
-    /// A ticker's news: new text above the gauge, the bar and its line.
-    pub fn set_progress(&mut self, text: Option<Clean>, pct: Option<u8>, line: Clean) {
-        let mut first = true;
-        for p in &mut self.parts {
-            match p {
-                // The text above the gauge; what is under it stays.
-                Part::Text(t) if first => {
-                    first = false;
-                    if let Some(n) = &text {
-                        *t = n.clone();
-                    }
-                }
-                Part::Gauge(g) => g.set(pct, line.clone()),
-                _ => {}
-            }
-        }
-    }
-
-    pub fn set_elapsed(&mut self, secs: u64) {
-        for p in &mut self.parts {
-            if let Part::Gauge(g) = p {
-                g.elapsed_s = secs;
-            }
         }
     }
 }
@@ -956,11 +1085,17 @@ mod tests {
     }
 
     fn items(n: usize) -> Vec<(Clean, Clean)> {
-        (0..n).map(|i| (o(&format!("item{i}")), o(&format!("the {i}th")))).collect()
+        (0..n)
+            .map(|i| (o(&format!("item{i}")), o(&format!("the {i}th"))))
+            .collect()
     }
 
     fn rows(c: &Canvas) -> Vec<String> {
-        c.dump(Lines::Utf8, true).lines().take(24).map(|s| s.to_string()).collect()
+        c.dump(Lines::Utf8, true)
+            .lines()
+            .take(24)
+            .map(|s| s.to_string())
+            .collect()
     }
 
     #[test]
@@ -968,35 +1103,76 @@ mod tests {
         assert_eq!(button_text(&o("OK"), false).as_str(), "<  OK  >");
         assert_eq!(button_text(&o("Back"), false).as_str(), "< Back >");
         assert_eq!(button_text(&o("Close"), true).as_str(), "<  Close  >");
-        assert_eq!(button_text(&o("Type a location"), false).as_str(), "< Type a location >");
+        assert_eq!(
+            button_text(&o("Type a location"), false).as_str(),
+            "< Type a location >"
+        );
     }
 
     #[test]
     fn the_box_sits_where_the_mocks_put_it() {
         // Machine's: 13 rows of parts, an 18-row box from row 4.
-        let mut r = Radio::new(Chrome::ours("Machine", "Which machine is this?"), o("one\ntwo"), vec![o("a"), o("b"), o("c")], None);
+        let mut r = Radio::new(
+            Chrome::ours("Machine", "Which machine is this?"),
+            o("one\ntwo"),
+            vec![o("a"), o("b"), o("c")],
+            None,
+        );
         r.after = o("three\nfour\n\nfive");
         r.buttons.push(Button::shell());
         let mut d = Dialog::radio(&r);
         let c = d.canvas();
         let rows = rows(&c);
-        assert!(rows[3].starts_with("  ┌") && rows[3].ends_with("┐  "), "{:?}", rows[3]);
+        assert!(
+            rows[3].starts_with("  ┌") && rows[3].ends_with("┐  "),
+            "{:?}",
+            rows[3]
+        );
         assert!(rows[20].starts_with("  └"), "{:?}", rows[20]);
         assert!(rows[0].starts_with(" BackOtter rescue") && rows[0].ends_with("Machine"));
-        assert!(rows[8].starts_with("  │  ┌"), "the list's own frame at column 6: {:?}", rows[8]);
+        assert!(
+            rows[8].starts_with("  │  ┌"),
+            "the list's own frame at column 6: {:?}",
+            rows[8]
+        );
         assert!(rows[9].starts_with("  │  │ ( ) a"), "{:?}", rows[9]);
-        assert!(rows[19].contains("<  OK  >    < Back >    < Shell >"), "{:?}", rows[19]);
-        assert!(rows[23].starts_with(" Arrows: choose | Tab: next | Enter: OK | s: shell | Esc: back"), "{:?}", rows[23]);
+        assert!(
+            rows[19].contains("<  OK  >    < Back >    < Shell >"),
+            "{:?}",
+            rows[19]
+        );
+        assert!(
+            rows[23].starts_with(" Arrows: choose | Tab: next | Enter: OK | s: shell | Esc: back"),
+            "{:?}",
+            rows[23]
+        );
     }
 
     #[test]
     fn many_buttons_narrow_their_gaps_to_fit_the_box() {
         let mut m = Message::new(Chrome::ours("a", "Problem"), o("x"));
-        m.buttons = ["Network", "Try again", "Shell", "Report", "Raw output", "Back"].iter().map(|l| Button::other(l, None, 1)).collect();
+        m.buttons = [
+            "Network",
+            "Try again",
+            "Shell",
+            "Report",
+            "Raw output",
+            "Back",
+        ]
+        .iter()
+        .map(|l| Button::other(l, None, 1))
+        .collect();
         let r = rows(&Dialog::message(&m).canvas());
         let row = r.iter().find(|l| l.contains("< Network >")).unwrap();
-        assert!(row.starts_with("  │") && row.trim_end().ends_with('│'), "inside the box: {row:?}");
-        assert!(row.contains("< Network > < Try again > < Shell > < Report > < Raw output > < Back >") || row.contains("< Network >  < Try again >"), "{row:?}");
+        assert!(
+            row.starts_with("  │") && row.trim_end().ends_with('│'),
+            "inside the box: {row:?}"
+        );
+        assert!(
+            row.contains("< Network > < Try again > < Shell > < Report > < Raw output > < Back >")
+                || row.contains("< Network >  < Try again >"),
+            "{row:?}"
+        );
     }
 
     #[test]
@@ -1022,11 +1198,19 @@ mod tests {
         let mut m = Menu::new(Chrome::ours("a", "b"), o("x"), items(3));
         m.buttons = vec![Button::shell(), Button::ok(), Button::back()];
         let mut d = Dialog::menu(&m);
-        assert_eq!(d.key(Key::Enter), Did::Pick, "a menu's row is picked, as its OK would");
+        assert_eq!(
+            d.key(Key::Enter),
+            Did::Pick,
+            "a menu's row is picked, as its OK would"
+        );
         assert_eq!(d.key(Key::Esc), Did::Press(2));
         assert_eq!(d.key(Key::Char('S')), Did::Press(0), "either case");
         assert_eq!(d.key(Key::Char('L')), Did::Letter('l'));
-        assert_eq!(d.key(Key::Char('3')), Did::Nothing, "letters only, never a jump to a row");
+        assert_eq!(
+            d.key(Key::Char('3')),
+            Did::Nothing,
+            "letters only, never a jump to a row"
+        );
         // No Back button: Esc does nothing.
         let mut d = Dialog::message(&Message::new(Chrome::ours("a", "b"), o("hello")));
         assert_eq!(d.key(Key::Esc), Did::Nothing);
@@ -1055,13 +1239,25 @@ mod tests {
         assert_eq!(d.focus, Focus::Button(1));
         assert_eq!(d.key(Key::Enter), Did::Press(1));
         assert_eq!(d.buttons[1].act, Act::Other(NO));
-        assert_eq!(d.key(Key::Esc), Did::Nothing, "Esc does nothing unless asked");
+        assert_eq!(
+            d.key(Key::Esc),
+            Did::Nothing,
+            "Esc does nothing unless asked"
+        );
         q.no = o("Keep going");
         q.esc_no = true;
         let mut d = Dialog::question(&q);
         d.key(Key::Left);
-        assert_eq!(d.key(Key::Esc), Did::Press(1), "Esc is No wherever the focus is");
-        assert!(d.key_line().as_str().ends_with("Esc: keep going"), "{}", d.key_line().as_str());
+        assert_eq!(
+            d.key(Key::Esc),
+            Did::Press(1),
+            "Esc is No wherever the focus is"
+        );
+        assert!(
+            d.key_line().as_str().ends_with("Esc: keep going"),
+            "{}",
+            d.key_line().as_str()
+        );
         q.buttons = vec![Button::back()];
         let mut d = Dialog::question(&q);
         assert_eq!(d.key(Key::Esc), Did::Press(2), "a Back button comes first");
@@ -1071,48 +1267,101 @@ mod tests {
     fn the_key_line_names_what_enter_presses() {
         let enter = |d: &Dialog| {
             let k = d.key_line();
-            k.as_str().split(" | ").find(|s| s.starts_with("Enter: ")).map(str::to_string)
+            k.as_str()
+                .split(" | ")
+                .find(|s| s.starts_with("Enter: "))
+                .map(str::to_string)
         };
         let mut q = Question::new(Chrome::ours("a", "b"), o("Sure?"));
         assert_eq!(enter(&Dialog::question(&q)).as_deref(), Some("Enter: Yes"));
         q.no_first = true;
         let mut d = Dialog::question(&q);
-        assert_eq!(enter(&d).as_deref(), Some("Enter: No"), "the focus is on No");
+        assert_eq!(
+            enter(&d).as_deref(),
+            Some("Enter: No"),
+            "the focus is on No"
+        );
         d.key(Key::Left);
-        assert_eq!(enter(&d).as_deref(), Some("Enter: Yes"), "it follows Left and Right");
+        assert_eq!(
+            enter(&d).as_deref(),
+            Some("Enter: Yes"),
+            "it follows Left and Right"
+        );
         let r = rows(&d.canvas());
-        assert!(r[23].contains("Enter: Yes"), "and the canvas's key line: {:?}", r[23]);
+        assert!(
+            r[23].contains("Enter: Yes"),
+            "and the canvas's key line: {:?}",
+            r[23]
+        );
         let mut d = Dialog::menu(&Menu::new(Chrome::ours("a", "b"), o("x"), items(3)));
-        assert_eq!(enter(&d).as_deref(), Some("Enter: OK"), "from the list, the dialog's OK");
+        assert_eq!(
+            enter(&d).as_deref(),
+            Some("Enter: OK"),
+            "from the list, the dialog's OK"
+        );
         d.key(Key::Tab);
         assert_eq!(enter(&d).as_deref(), Some("Enter: OK"));
         d.key(Key::Tab);
         assert_eq!(enter(&d).as_deref(), Some("Enter: Back"));
         let p = Progress::new(Chrome::ours("Restore", "Restoring"), o("stages"));
-        assert_eq!(enter(&Dialog::progress(&p)), None, "no focus: Enter does nothing");
+        assert_eq!(
+            enter(&Dialog::progress(&p)),
+            None,
+            "no focus: Enter does nothing"
+        );
     }
 
     #[test]
     fn long_text_gives_way_to_the_list() {
         // A problem's text may be 2 KiB: here it wraps to well over 15
         // lines, above a radio list of 6 disks.
-        let long = o(&"The disk you picked is smaller than the one it was backed up from.  ".repeat(16));
+        let long =
+            o(&"The disk you picked is smaller than the one it was backed up from.  ".repeat(16));
         let disks: Vec<Clean> = (0..6).map(|i| o(&format!("disk{i}  500 GB"))).collect();
         let mut r = Radio::new(Chrome::ours("Disks", "Which disk?"), long, disks, Some(0));
         r.buttons.push(Button::shell());
         let mut d = Dialog::radio(&r);
         for down in 0..=5 {
             let rs = rows(&d.canvas());
-            let bottom = rs.iter().position(|l| l.starts_with("  └")).expect("the bottom border");
-            assert!(rs[bottom].trim_end().ends_with('┘'), "the border is whole: {:?}", rs[bottom]);
-            assert!(rs[bottom - 1].contains("<  OK  >    < Back >    < Shell >"), "{:?}", rs[bottom - 1]);
+            let bottom = rs
+                .iter()
+                .position(|l| l.starts_with("  └"))
+                .expect("the bottom border");
+            assert!(
+                rs[bottom].trim_end().ends_with('┘'),
+                "the border is whole: {:?}",
+                rs[bottom]
+            );
+            assert!(
+                rs[bottom - 1].contains("<  OK  >    < Back >    < Shell >"),
+                "{:?}",
+                rs[bottom - 1]
+            );
             let notice: String = rs[bottom - 2].chars().skip(3).collect();
-            assert!(rs[bottom - 2].starts_with("  │") && notice.trim() == "│", "the notice row is clear: {:?}", rs[bottom - 2]);
-            assert!(rs[23].starts_with(" Arrows: choose"), "the key line: {:?}", rs[23]);
+            assert!(
+                rs[bottom - 2].starts_with("  │") && notice.trim() == "│",
+                "the notice row is clear: {:?}",
+                rs[bottom - 2]
+            );
+            assert!(
+                rs[23].starts_with(" Arrows: choose"),
+                "the key line: {:?}",
+                rs[23]
+            );
             let chosen = format!("(*) disk{down}");
-            let at = rs.iter().position(|l| l.contains(&chosen)).expect("the chosen row shows");
+            let at = rs
+                .iter()
+                .position(|l| l.contains(&chosen))
+                .expect("the chosen row shows");
             assert!(at < bottom - 2, "above the buttons: row {at}");
-            let cut = |l: &String| l.chars().skip(usize::from(TEXT_COL)).take(usize::from(TEXT_W)).collect::<String>().trim_end().ends_with(" >");
+            let cut = |l: &String| {
+                l.chars()
+                    .skip(usize::from(TEXT_COL))
+                    .take(usize::from(TEXT_W))
+                    .collect::<String>()
+                    .trim_end()
+                    .ends_with(" >")
+            };
             assert!(rs.iter().any(cut), "the text is cut with >");
             assert!(d.heights.iter().sum::<u16>() <= MAX_BODY);
             d.key(Key::Down);
@@ -1126,7 +1375,11 @@ mod tests {
     /// serial (`own_serial`) the second, as a long name and serial do.
     fn review(n: usize, after: &str) -> ui::Review {
         let row = |i: usize| ui::SerialRow {
-            text: o(&format!("ERASED  1.00 TB  Samsung SSD 990 PRO 1TB\n{:40}{}", "", own_serial(i))),
+            text: o(&format!(
+                "ERASED  1.00 TB  Samsung SSD 990 PRO 1TB\n{:40}{}",
+                "",
+                own_serial(i)
+            )),
             expect: own_serial(i)[9..].to_string(),
             width: 6,
             ask: Clean::default(),
@@ -1141,7 +1394,11 @@ mod tests {
             blocked: None,
             notice: None,
             plain: Clean::default(),
-            buttons: vec![Button::new("Restore", None, Act::Ok), Button::other("Commands", Some('c'), 1), Button::back()],
+            buttons: vec![
+                Button::new("Restore", None, Act::Ok),
+                Button::other("Commands", Some('c'), 1),
+                Button::back(),
+            ],
         }
     }
 
@@ -1159,9 +1416,18 @@ mod tests {
             for i in 0..n {
                 let c = d.canvas();
                 let rs = rows(&c);
-                let field = c.cursor.map(|(r, _)| usize::from(r)).expect("the field typed into shows");
-                assert!(rs[field].contains("Samsung") && rs[field + 1].contains(&own_serial(i)), "disk {i} of {n}: {rs:#?}");
-                assert!(rs.iter().any(|l| l.contains("it is the right disk.")), "the text above the list stays whole: {rs:#?}");
+                let field = c
+                    .cursor
+                    .map(|(r, _)| usize::from(r))
+                    .expect("the field typed into shows");
+                assert!(
+                    rs[field].contains("Samsung") && rs[field + 1].contains(&own_serial(i)),
+                    "disk {i} of {n}: {rs:#?}"
+                );
+                assert!(
+                    rs.iter().any(|l| l.contains("it is the right disk.")),
+                    "the text above the list stays whole: {rs:#?}"
+                );
                 d.key(Key::Enter);
             }
             assert_eq!(d.focus, Focus::Button(0));
@@ -1170,9 +1436,26 @@ mod tests {
 
     /// The rows between the list's frame and the buttons.
     fn under_the_list(rs: &[String]) -> Vec<String> {
-        let from = rs.iter().rposition(|l| l.contains("└─") && l.starts_with("  │")).map_or(0, |i| i + 1);
-        let to = rs.iter().position(|l| l.contains("< Back >")).expect("the buttons");
-        rs[from..to].iter().map(|l| l.chars().skip(usize::from(TEXT_COL)).take(usize::from(TEXT_W)).collect::<String>().trim_end().to_string()).filter(|l| !l.is_empty()).collect()
+        let from = rs
+            .iter()
+            .rposition(|l| l.contains("└─") && l.starts_with("  │"))
+            .map_or(0, |i| i + 1);
+        let to = rs
+            .iter()
+            .position(|l| l.contains("< Back >"))
+            .expect("the buttons");
+        rs[from..to]
+            .iter()
+            .map(|l| {
+                l.chars()
+                    .skip(usize::from(TEXT_COL))
+                    .take(usize::from(TEXT_W))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .filter(|l| !l.is_empty())
+            .collect()
     }
 
     /// Whatever the disks and however long the text under them, all of it
@@ -1181,14 +1464,25 @@ mod tests {
     fn everything_under_the_disks_can_be_read_on_review() {
         for n in [1, 2, 3, 4, 9, 30] {
             for long in (1..=12).chain([20, 40]) {
-                let want: Vec<String> = (0..long).map(|i| format!("line {i} under the list")).collect();
+                let want: Vec<String> = (0..long)
+                    .map(|i| format!("line {i} under the list"))
+                    .collect();
                 let mut d = Dialog::review(&review(n, &want.join("\n")), &[]);
                 for i in 0..n {
                     let c = d.canvas();
                     let rs = rows(&c);
-                    let field = c.cursor.map(|(r, _)| usize::from(r)).expect("the field typed into shows");
-                    assert!(rs[field + 1].contains(&own_serial(i)), "disk {i} of {n}, {long} lines: {rs:#?}");
-                    assert!(rs.iter().any(|l| l.contains("it is the right disk.")), "the text above the list: {rs:#?}");
+                    let field = c
+                        .cursor
+                        .map(|(r, _)| usize::from(r))
+                        .expect("the field typed into shows");
+                    assert!(
+                        rs[field + 1].contains(&own_serial(i)),
+                        "disk {i} of {n}, {long} lines: {rs:#?}"
+                    );
+                    assert!(
+                        rs.iter().any(|l| l.contains("it is the right disk.")),
+                        "the text above the list: {rs:#?}"
+                    );
                     assert_eq!(d.key(Key::Tab), Did::Changed);
                 }
                 let first = under_the_list(&rows(&d.canvas()));
@@ -1197,24 +1491,42 @@ mod tests {
                     assert_eq!(d.focus, Focus::Button(0), "{n} disks, {long} lines");
                     continue;
                 }
-                assert_eq!(first.last().map(String::as_str), Some("v more below"), "{n} disks, {long} lines: {first:#?}");
-                assert!(d.canvas().cursor.is_some() && !d.typing(), "the focus is on the text");
+                assert_eq!(
+                    first.last().map(String::as_str),
+                    Some("v more below"),
+                    "{n} disks, {long} lines: {first:#?}"
+                );
+                assert!(
+                    d.canvas().cursor.is_some() && !d.typing(),
+                    "the focus is on the text"
+                );
                 // Down to its end, then up to its start.
-                for (k, end) in [(Key::Down, "v more below"), (Key::Up, "^ more above"), (Key::Space, "v more below"), (Key::Backspace, "^ more above")] {
+                for (k, end) in [
+                    (Key::Down, "v more below"),
+                    (Key::Up, "^ more above"),
+                    (Key::Space, "v more below"),
+                    (Key::Backspace, "^ more above"),
+                ] {
                     let mut seen = std::collections::BTreeSet::new();
                     let mut presses = 0;
                     loop {
                         let shown = under_the_list(&rows(&d.canvas()));
                         seen.extend(shown.iter().cloned());
                         if d.key(k) == Did::Nothing {
-                            assert!(!shown.iter().any(|l| l == end), "{k:?} went on to the end: {shown:#?}");
+                            assert!(
+                                !shown.iter().any(|l| l == end),
+                                "{k:?} went on to the end: {shown:#?}"
+                            );
                             break;
                         }
                         presses += 1;
                         assert!(presses <= long, "{k:?} never ends");
                     }
                     for l in &want {
-                        assert!(seen.contains(l), "{l:?} never showed, {n} disks, {long} lines, {k:?}: {seen:#?}");
+                        assert!(
+                            seen.contains(l),
+                            "{l:?} never showed, {n} disks, {long} lines, {k:?}: {seen:#?}"
+                        );
                     }
                 }
                 // Only Enter on Restore starts: here it goes on to it.
@@ -1234,25 +1546,52 @@ mod tests {
         r.chrome.keys = Some(o("Type the serials"));
         let mut d = Dialog::review(&r, &[]);
         let marker = |c: &Canvas, t: &str| {
-            let r = rows(c).iter().rposition(|l| l.contains(t)).unwrap_or_else(|| panic!("no {t:?}: {:#?}", rows(c))) as u16;
+            let r = rows(c)
+                .iter()
+                .rposition(|l| l.contains(t))
+                .unwrap_or_else(|| panic!("no {t:?}: {:#?}", rows(c))) as u16;
             (r, c.get(r, TEXT_COL).map(|x| x.attr))
         };
         let c = d.canvas();
-        assert_eq!(marker(&c, "v more below").1, Some(DIALOG), "the focus is in a field");
-        assert!(rows(&c)[23].starts_with(" Type the serials "), "{:?}", rows(&c)[23]);
+        assert_eq!(
+            marker(&c, "v more below").1,
+            Some(DIALOG),
+            "the focus is in a field"
+        );
+        assert!(
+            rows(&c)[23].starts_with(" Type the serials "),
+            "{:?}",
+            rows(&c)[23]
+        );
         for _ in 0..3 {
             d.key(Key::Tab);
         }
         d.key(Key::Down);
         let c = d.canvas();
         let (at, attr) = marker(&c, "v more below");
-        assert_eq!((attr, c.cursor), (Some(DIALOG.focus()), Some((at, TEXT_COL))));
-        assert!(rows(&c)[23].starts_with(" Arrows: line | Space: page | Tab: next | c: commands | Esc: back  "), "{:?}", rows(&c)[23]);
-        assert_eq!(d.key(Key::Right), Did::Nothing, "wrapped: nothing is off to the side");
+        assert_eq!(
+            (attr, c.cursor),
+            (Some(DIALOG.focus()), Some((at, TEXT_COL)))
+        );
+        assert!(
+            rows(&c)[23]
+                .starts_with(" Arrows: line | Space: page | Tab: next | c: commands | Esc: back  "),
+            "{:?}",
+            rows(&c)[23]
+        );
+        assert_eq!(
+            d.key(Key::Right),
+            Did::Nothing,
+            "wrapped: nothing is off to the side"
+        );
         while d.key(Key::Down) == Did::Changed {}
         let c = d.canvas();
         let above = marker(&c, "^ more above");
-        assert_eq!((above.1, c.cursor), (Some(DIALOG.focus()), Some((above.0, TEXT_COL))), "at the end, the way back");
+        assert_eq!(
+            (above.1, c.cursor),
+            (Some(DIALOG.focus()), Some((above.0, TEXT_COL))),
+            "at the end, the way back"
+        );
         // The buttons' letters work, and Tab goes on to them.
         assert_eq!(d.key(Key::Char('c')), Did::Press(1));
         d.key(Key::Tab);
@@ -1264,20 +1603,49 @@ mod tests {
     /// them scrolls, and Enter there never picks a disk nor presses OK.
     #[test]
     fn the_text_under_a_menu_and_a_radio_list_scrolls() {
-        let after = (0..20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let after = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut m = Menu::new(Chrome::ours("Disks", "b"), o("x"), items(3));
         m.after = o(&after);
-        let mut r = Radio::new(Chrome::ours("Disks", "b"), o("x"), vec![o("a"), o("b")], Some(0));
+        let mut r = Radio::new(
+            Chrome::ours("Disks", "b"),
+            o("x"),
+            vec![o("a"), o("b")],
+            Some(0),
+        );
         r.after = o(&after);
         for mut d in [Dialog::menu(&m), Dialog::radio(&r)] {
             assert!(d.on_list(), "the list has the focus first");
-            assert!(!d.key_line().as_str().contains("Space: page"), "{}", d.key_line().as_str());
+            assert!(
+                !d.key_line().as_str().contains("Space: page"),
+                "{}",
+                d.key_line().as_str()
+            );
             d.key(Key::Tab);
-            assert_eq!(under_the_list(&rows(&d.canvas())).last().map(String::as_str), Some("v more below"));
+            assert_eq!(
+                under_the_list(&rows(&d.canvas()))
+                    .last()
+                    .map(String::as_str),
+                Some("v more below")
+            );
             while d.key(Key::Down) == Did::Changed {}
-            assert_eq!(under_the_list(&rows(&d.canvas())).last().map(String::as_str), Some("line 19"));
-            assert_eq!(d.list().and_then(|l| l.cur), Some(0), "the arrows moved the text, not the list");
-            assert_eq!((d.key(Key::Enter), d.focus), (Did::Changed, Focus::Button(0)));
+            assert_eq!(
+                under_the_list(&rows(&d.canvas()))
+                    .last()
+                    .map(String::as_str),
+                Some("line 19")
+            );
+            assert_eq!(
+                d.list().and_then(|l| l.cur),
+                Some(0),
+                "the arrows moved the text, not the list"
+            );
+            assert_eq!(
+                (d.key(Key::Enter), d.focus),
+                (Did::Changed, Focus::Button(0))
+            );
         }
         // A gauge's text changes as it runs: as before.
         let mut p = Progress::new(Chrome::ours("a", "b"), o("stages"));
@@ -1295,28 +1663,58 @@ mod tests {
         for long in (1..=20).chain([40, 90]) {
             let want: Vec<String> = (0..long).map(|i| format!("line {i} of the help")).collect();
             let mut m = Message::new(Chrome::ours("Review", "Problem"), o(&want.join("\n")));
-            m.buttons = vec![Button::other("It may be erased", None, 40), Button::other("Try again", None, 41), Button::shell(), Button::back()];
+            m.buttons = vec![
+                Button::other("It may be erased", None, 40),
+                Button::other("Try again", None, 41),
+                Button::shell(),
+                Button::back(),
+            ];
             m.focus = 1;
             let mut q = Question::new(Chrome::ours("Review", "Erase it?"), o(&want.join("\n")));
             q.no_first = true;
             q.buttons = vec![Button::back()];
-            for (mut d, name) in [(Dialog::message(&m), "Try again"), (Dialog::question(&q), "No")] {
+            for (mut d, name) in [
+                (Dialog::message(&m), "Try again"),
+                (Dialog::question(&q), "No"),
+            ] {
                 let body = |d: &mut Dialog| -> Vec<String> {
                     let rs = rows(&d.canvas());
-                    let from = rs.iter().position(|l| l.starts_with("  \u{250c}")).expect("the box") + 1;
-                    let to = rs.iter().position(|l| l.contains("< Back >")).expect("the buttons");
-                    rs[from..to].iter().map(|l| l.replace('\u{2502}', " ").trim().to_string()).filter(|l| !l.is_empty()).collect()
+                    let from = rs
+                        .iter()
+                        .position(|l| l.starts_with("  \u{250c}"))
+                        .expect("the box")
+                        + 1;
+                    let to = rs
+                        .iter()
+                        .position(|l| l.contains("< Back >"))
+                        .expect("the buttons");
+                    rs[from..to]
+                        .iter()
+                        .map(|l| l.replace('\u{2502}', " ").trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect()
                 };
                 let start = |d: &mut Dialog| {
                     assert_eq!(d.focus, Focus::Button(1), "{long} lines");
-                    assert_eq!(d.key(Key::Enter), Did::Press(1), "{long} lines: Enter is {name}");
+                    assert_eq!(
+                        d.key(Key::Enter),
+                        Did::Press(1),
+                        "{long} lines: Enter is {name}"
+                    );
                     d.canvas().cursor
                 };
                 let at = start(&mut d);
                 if long <= usize::from(MAX_BODY) {
                     assert_eq!(body(&mut d), want, "whole");
-                    assert_eq!((d.key(Key::Down), d.key(Key::Up)), (Did::Nothing, Did::Nothing));
-                    assert!(d.key_line().as_str().contains("Left/Right: button"), "{}", d.key_line().as_str());
+                    assert_eq!(
+                        (d.key(Key::Down), d.key(Key::Up)),
+                        (Did::Nothing, Did::Nothing)
+                    );
+                    assert!(
+                        d.key_line().as_str().contains("Left/Right: button"),
+                        "{}",
+                        d.key_line().as_str()
+                    );
                     let n = d.buttons.len();
                     for b in (2..n).chain([0, 1]) {
                         d.key(Key::Tab);
@@ -1324,7 +1722,13 @@ mod tests {
                     }
                     continue;
                 }
-                assert!(d.key_line().as_str().starts_with(&format!("Arrows: text and buttons | Enter: {name} | ")), "{}", d.key_line().as_str());
+                assert!(
+                    d.key_line()
+                        .as_str()
+                        .starts_with(&format!("Arrows: text and buttons | Enter: {name} | ")),
+                    "{}",
+                    d.key_line().as_str()
+                );
                 let mut read = body(&mut d);
                 assert_eq!(read.pop().as_deref(), Some("v more below"), "{long} lines");
                 while d.key(Key::Down) == Did::Changed {
@@ -1346,8 +1750,18 @@ mod tests {
                 }
                 assert_eq!(d.key(Key::Space), Did::Changed, "a page");
                 assert_eq!(body(&mut d)[0], "^ more above");
-                assert!(d.key_line().as_str().starts_with("Arrows: line | Space: page | Tab: next | "), "{}", d.key_line().as_str());
-                assert_eq!(d.key(Key::Enter), Did::Changed, "never pressed from the text");
+                assert!(
+                    d.key_line()
+                        .as_str()
+                        .starts_with("Arrows: line | Space: page | Tab: next | "),
+                    "{}",
+                    d.key_line().as_str()
+                );
+                assert_eq!(
+                    d.key(Key::Enter),
+                    Did::Changed,
+                    "never pressed from the text"
+                );
                 start(&mut d);
             }
         }
@@ -1357,7 +1771,10 @@ mod tests {
     /// field, and what is typed goes there.
     #[test]
     fn long_text_above_a_field_leaves_the_focus_in_the_field() {
-        let long = o(&(0..30).map(|i| format!("line {i}.")).collect::<Vec<_>>().join("\n"));
+        let long = o(&(0..30)
+            .map(|i| format!("line {i}."))
+            .collect::<Vec<_>>()
+            .join("\n"));
         let i = ui::Input::new(Chrome::ours("a", "b"), long.clone());
         let p = ui::Password::new(Chrome::ours("a", "b"), long);
         for mut d in [Dialog::input(&i), Dialog::password(&p)] {
@@ -1366,16 +1783,29 @@ mod tests {
             for k in [Key::Char('s'), Key::Space, Key::Char('x')] {
                 assert_eq!(d.key(k), Did::Changed);
             }
-            assert_eq!((d.key(Key::Up), d.key(Key::Down)), (Did::Nothing, Did::Nothing));
+            assert_eq!(
+                (d.key(Key::Up), d.key(Key::Down)),
+                (Did::Nothing, Did::Nothing)
+            );
             assert!(rows(&d.canvas()).iter().any(|l| l.contains("v more below")));
             while !d.on_text() {
                 assert_eq!(d.key(Key::Tab), Did::Changed);
                 assert_ne!(d.focus, field, "Tab never reaches the text");
             }
             while d.key(Key::Down) == Did::Changed {}
-            assert!(rows(&d.canvas()).iter().any(|l| l.contains("line 29.")), "its end");
-            assert_eq!((d.key(Key::Enter), d.focus), (Did::Changed, Focus::Button(0)));
-            assert_eq!(d.field().map(Field::count), Some(3), "typed in the field alone");
+            assert!(
+                rows(&d.canvas()).iter().any(|l| l.contains("line 29.")),
+                "its end"
+            );
+            assert_eq!(
+                (d.key(Key::Enter), d.focus),
+                (Did::Changed, Focus::Button(0))
+            );
+            assert_eq!(
+                d.field().map(Field::count),
+                Some(3),
+                "typed in the field alone"
+            );
         }
     }
 
@@ -1385,24 +1815,52 @@ mod tests {
     #[test]
     fn the_disk_chosen_to_be_erased_shows_whole() {
         for tall in 1..=6 {
-            let item = |i: usize| (0..tall).map(|k| format!("disk{i} row {k}")).collect::<Vec<_>>().join("\n  ");
+            let item = |i: usize| {
+                (0..tall)
+                    .map(|k| format!("disk{i} row {k}"))
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            };
             let mut r = Radio::new(
                 Chrome::ours("Disks", "Where does it go?"),
-                o("From the backup of nas:\n  Old disk 4: X, 500 GB, /srv\n  serial S9\n\nPut it on this disk of this computer.  The disk you pick is ERASED."),
+                o(
+                    "From the backup of nas:\n  Old disk 4: X, 500 GB, /srv\n  serial S9\n\nPut it on this disk of this computer.  The disk you pick is ERASED.",
+                ),
                 (0..4).map(|i| o(&item(i))).collect(),
                 Some(0),
             );
-            r.after = o("Already used: a\nAlready used: b\nAlready used: c\nNot offered: this stick");
+            r.after =
+                o("Already used: a\nAlready used: b\nAlready used: c\nNot offered: this stick");
             let mut d = Dialog::radio(&r);
-            for (i, k) in [(0, Key::Down), (1, Key::Down), (2, Key::Down), (3, Key::Up), (2, Key::Up), (1, Key::Up), (0, Key::Up)] {
+            for (i, k) in [
+                (0, Key::Down),
+                (1, Key::Down),
+                (2, Key::Down),
+                (3, Key::Up),
+                (2, Key::Up),
+                (1, Key::Up),
+                (0, Key::Up),
+            ] {
                 let rs = rows(&d.canvas());
                 let shows = |t: &str| rs.iter().any(|l| l.contains(t));
-                assert!(shows(&format!("(*) disk{i} row 0")), "disk {i} of {tall} rows: {rs:#?}");
+                assert!(
+                    shows(&format!("(*) disk{i} row 0")),
+                    "disk {i} of {tall} rows: {rs:#?}"
+                );
                 for row in 0..tall.min(4) {
-                    assert!(shows(&format!("disk{i} row {row}")), "disk {i} of {tall} rows, row {row}: {rs:#?}");
+                    assert!(
+                        shows(&format!("disk{i} row {row}")),
+                        "disk {i} of {tall} rows, row {row}: {rs:#?}"
+                    );
                 }
-                assert!(shows("The disk you pick is ERASED."), "the text above the list stays whole: {rs:#?}");
-                assert!(shows("Already used: a"), "the text under it keeps two rows: {rs:#?}");
+                assert!(
+                    shows("The disk you pick is ERASED."),
+                    "the text above the list stays whole: {rs:#?}"
+                );
+                assert!(
+                    shows("Already used: a"),
+                    "the text under it keeps two rows: {rs:#?}"
+                );
                 d.key(k);
             }
         }
@@ -1433,13 +1891,18 @@ mod tests {
             d.key(Key::Down);
         }
         let r = rows(&d.canvas());
-        assert!(r.iter().any(|l| l.contains("^ more above")) && r.iter().any(|l| l.contains("item20")));
+        assert!(
+            r.iter().any(|l| l.contains("^ more above")) && r.iter().any(|l| l.contains("item20"))
+        );
     }
 
     #[test]
     fn a_view_box_has_no_blank_row_above_its_text() {
         let lines: Vec<Clean> = (0..40).map(|i| o(&format!("line {i}"))).collect();
-        let mut d = Dialog::view(&TextView::new(Chrome::ours("Review", "Every command, in order"), lines));
+        let mut d = Dialog::view(&TextView::new(
+            Chrome::ours("Review", "Every command, in order"),
+            lines,
+        ));
         let r = rows(&d.canvas());
         assert!(r[1].starts_with("  ┌"), "{:?}", r[1]);
         assert!(r[2].starts_with("  │ line 0"), "{:?}", r[2]);

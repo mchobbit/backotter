@@ -139,58 +139,75 @@ fn section(text: &[u8], suffix: &str) -> Range<u32> {
     start..end.map_or(u32::MAX, |(n, _)| n)
 }
 
+/// Lossy: damage behind the first entry is no reason to refuse the file.
+fn lossy_lines(text: &[u8]) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    text.split(|&b| b == b'\n').map(String::from_utf8_lossy)
+}
+
 /// The versions of the kernels on the lines `linux` of TEXT.  In a file that
 /// grub-mkconfig made only `10_linux` has this system's: another's, which
 /// `30_os-prober` finds, aren't in the backup.
 fn kernels(text: &[u8]) -> BTreeSet<String> {
+    // autorewritten
     let mut all = BTreeSet::new();
-    let lines = || text.split(|&b| b == b'\n').map(String::from_utf8_lossy);
-    let mut own = !lines().any(|l| mark(&l, "BEGIN ").is_some());
-    for l in lines() {
-        if let Some(path) = mark(&l, "BEGIN ") {
-            own = path.ends_with("/10_linux");
+    let mut own = !lossy_lines(text).any(|l| mark(&l, "BEGIN ").is_some());
+    for l in lossy_lines(text) {
+        if let Some(script) = mark(&l, "BEGIN ") {
+            own = script.ends_with("/10_linux");
         } else if mark(&l, "END ").is_some() {
             own = false;
-        }
-        let mut words = l.split_ascii_whitespace();
-        let linux = matches!(words.next(), Some("linux" | "linux16" | "linuxefi"));
-        let image = words.next().filter(|_| own && linux).map(unquoted);
-        let version = image.as_deref().and_then(|i| {
-            let name = i.rsplit('/').next()?;
-            name.strip_prefix("vmlinuz-")
-        });
-        let version = version.filter(|v| plain(v) && is_kernel(v));
-        if all.len() < WORDS_MAX {
-            all.extend(version.map(ToString::to_string));
+        } else if own && all.len() < WORDS_MAX {
+            all.extend(version(&l));
         }
     }
     all
 }
 
+/// The version of the kernel that LINE loads, by the name of its file.
+fn version(line: &str) -> Option<String> {
+    let mut words = line.split_ascii_whitespace();
+    let ("linux" | "linux16" | "linuxefi") = words.next()? else {
+        return None;
+    };
+    let image = unquoted(words.next()?);
+    let version = image.rsplit('/').next()?.strip_prefix("vmlinuz-")?;
+    (plain(version) && is_kernel(version)).then(|| version.into())
+}
+
 /// The entries of TEXT that aren't on the lines OTHERS.
 fn entries(text: &[u8], others: &Range<u32>) -> Vec<(String, Cmdline)> {
+    // autorewritten
     let mut all: Vec<(String, Cmdline)> = Vec::new();
-    let lines = text.split(|&b| b == b'\n').map(String::from_utf8_lossy);
-    for (n, l) in (1..).zip(lines) {
-        let l = l.trim();
-        let (first, rest) = l.split_once([' ', '\t']).unwrap_or((l, ""));
+    for (n, l) in (1..).zip(lossy_lines(text)) {
         if others.contains(&n) {
             continue;
         }
-        if first == "menuentry" && all.len() < WORDS_MAX {
-            let rest = rest.trim_start();
-            let name = match rest.chars().next() {
-                Some(q @ ('\'' | '"')) => rest[1..].split(q).next(),
-                _ => rest.split_ascii_whitespace().next(),
-            };
-            all.push((name.unwrap_or_default().into(), Cmdline::new()));
-        } else if matches!(first, "linux" | "linux16" | "linuxefi") {
-            if let Some((_, line)) = all.last_mut().filter(|(_, l)| l.is_empty()) {
-                line.extend(options(rest).into_iter().skip(1).take(WORDS_MAX));
+        let l = l.trim();
+        let (first, rest) = l.split_once([' ', '\t']).unwrap_or((l, ""));
+        match first {
+            "menuentry" if all.len() < WORDS_MAX => {
+                all.push((name(rest.trim_start()).into(), Cmdline::new()));
             }
+            "linux" | "linux16" | "linuxefi" => {
+                // An entry has one such line; the first with words counts.
+                if let Some((_, words)) = all.last_mut().filter(|(_, words)| words.is_empty()) {
+                    // The kernel's own name first.
+                    words.extend(options(rest).into_iter().skip(1).take(WORDS_MAX));
+                }
+            }
+            _ => {}
         }
     }
     all
+}
+
+/// An entry's name, which REST starts with, in quotes or without.
+fn name(rest: &str) -> &str {
+    let name = match rest.chars().next() {
+        Some(quote @ ('\'' | '"')) => rest[1..].split(quote).next(),
+        _ => rest.split_ascii_whitespace().next(),
+    };
+    name.unwrap_or_default()
 }
 
 /// The words of a kernel's command line, with GRUB's quotes: `'`, `"` and a

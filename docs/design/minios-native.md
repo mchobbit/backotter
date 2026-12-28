@@ -7,8 +7,11 @@ The study behind this, with the reasons for and against, is
 the real image showed some of its guesses to be wrong or incomplete.
 
 Status: the code and its tests are written (`holt/src/minios.rs`,
-`holt/src/load/minios.rs`, `holt/src/scenarios/minios.rs`). No guest has been
-built and no restore has been run.
+`holt/src/load/minios.rs`, `holt/src/scenarios/minios.rs`). Two private guests
+were built on 2026-12-28 with MiniOS's own installer
+(`testvm/make-minios.sh`): `minios6` (V1, Secure Boot on) and `minios6-bios`
+(V4). HoltTest1 restored both. The results are in section 7. No real machine has
+been tested.
 
 ## 1. What the image and the installer say
 
@@ -21,7 +24,7 @@ it needs a guest.
 |---|---|
 | `/usr/lib/os-release` is Debian 13's word for word: `ID=debian`, `VERSION_ID="13"` | Read |
 | `/etc/minios-release` holds `NAME="MiniOS Linux"`, `VERSION="6.0.5"`, `EDITION="standard"` | Read |
-| No package owns that file, and the installer doesn't remove it, so it stays after a native install | Read; not checked on a guest |
+| No package owns that file, and the installer doesn't remove it, so it stays after a native install | Read, and seen on both guests |
 | `dracut-core` 106 and `minios-native-dracut` 3.11.0 are installed; `dracut` and `initramfs-tools` aren't | Read |
 | `dracut --force --kver K` writes `/boot/initrd.img-K`: the name is dracut's own default there | Read |
 | `lsinitrd` and `cpio` are there | Read |
@@ -125,7 +128,8 @@ same way (`anduinos_signed_grub`).
    `minios-native-dracut`.
    The exception: GRUB is only in `EFI/BOOT`, and the fallback loader there is a
    copy of another loader on the ESP. Nothing starts that GRUB then. The other
-   loader is named, and `load` refuses it. A copy of shim is not another loader:
+   loader is named, and `load` refuses it (section 6 has one case that this
+   misses). A copy of shim is not another loader:
    shim is told by its own name (`shimx64.efi`) in any directory, or by
    `bootx64.efi` in `EFI/minios` only. Limine may be kept as
    `EFI/limine/BOOTX64.EFI`.
@@ -212,8 +216,7 @@ same way (`anduinos_signed_grub`).
   `/etc/minios-release`; an ESP whose small `grub.cfg` names another file system.
 - **No change elsewhere:** a real Debian 13 is still accepted, and every stored
   dump gives the plan it gave before.
-- **Guests, later, after the user's go-ahead:** V1 with Secure Boot on, and V4.
-  Then HoltTest and a comparison, by `docs/os-branches.md`.
+- **Guests:** V1 with Secure Boot on, and V4 (section 7).
 
 ## 5. Size
 
@@ -222,9 +225,37 @@ a simpler rule.
 
 ## 6. Open points
 
-- That `/etc/minios-release` is still there after a native install. Read from
-  the code, not seen on a guest.
-- That a restored V1 starts with Secure Boot on.
+- V2, V3 and V7 have been tested only on made-up systems, not on guests.
+- **A loader that hides:** on V1, a copy of rEFInd (or another loader) in
+  shim's place in `EFI/BOOT`, with no firmware entry and no `LoaderInfo` that
+  names it. `dump` then names GRUB, and `load` accepts it. The ESP comes back as
+  it was, so the machine should start as the source did.
+- **A rare refusal of a healthy V1 or V2:** the user keeps a second copy of
+  `EFI/BOOT` on the ESP under another name, and starts MiniOS from another
+  disk's boot menu. `dump` then names that menu, and `load` refuses. Started from
+  its own disk, the same system is accepted.
 - The stick style, later: the user may add it.
 - A general refusal where `/` isn't on a disk. It would protect other live
   systems too, but it touches every Linux dump. It isn't part of this branch.
+
+## 7. HoltTest1 on the guests
+
+Run `minios2` on Copland, 2026-12-28, with `bko-holt` built from `5451f31eb`.
+Both guests gave the same result:
+
+- **Passed:** every stage of `load`; the refusals of three unsafe targets; the
+  restored disk starts by itself, with the same state as the source (`running`);
+  the two dumps agree, with 0 differences. The restored `minios6` starts with
+  Secure Boot on.
+- **Failed, so the run says FAIL:** one file is missing,
+  `/var/lib/dracut/console-setup-dir/etc/console-setup/null`.
+
+That file is dracut's, not the user's. dracut's `console-setup` module deletes
+and remakes `/var/lib/dracut/console-setup-dir` each time it runs, and `load`
+runs dracut. The source's run was during the install, before the first start had
+made `/etc/console-setup/cached_UTF-8_del.kmap.gz`, so `setupcon` wrote the empty
+file `null`. In the restore the cache is there, and dracut copies the keyboard
+map from it instead. The cache itself came back unchanged.
+
+`judge.py` has a rule for another file of that directory (`tmpkbd.XXXXXX`,
+AnduinOS), but none for this one. Whether to add one is the user's decision.

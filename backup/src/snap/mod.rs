@@ -566,15 +566,19 @@ impl SnapPlan {
         self.entries.iter().filter(|e| e.listed != Listed::No)
     }
 
+    /// The btrfs file systems snapshotted.
+    fn btrfs_groups(&self) -> impl Iterator<Item = &btrfs::FsPlan> {
+        self.groups.iter().filter_map(|g| match g {
+            Group::Btrfs(p) => Some(p),
+            Group::Zfs(_) | Group::Lvm(_) => None,
+        })
+    }
+
     /// The tree's paths that are a btrfs's top level, snapshotted: its
     /// snapshot holds the run's `.bko-backup-snap` folder (excluded).
     pub fn top_level_paths(&self) -> Vec<String> {
-        self.groups
-            .iter()
-            .flat_map(|g| match g {
-                Group::Btrfs(p) => p.top_sources.clone(),
-                Group::Zfs(_) | Group::Lvm(_) => Vec::new(),
-            })
+        self.btrfs_groups()
+            .flat_map(|p| p.top_sources.iter().cloned())
             .collect()
     }
 
@@ -582,20 +586,17 @@ impl SnapPlan {
     /// kind that snapshots, read live, and each btrfs with a nested
     /// subvolume read live (a swap file).  Empty: no third dump.
     pub fn live_scopes(&self) -> BTreeSet<String> {
-        let mut out: BTreeSet<String> = self
+        // autorewritten
+        let of_entries = self
             .entries
             .iter()
             .filter(|e| matches!(e.read, Read::Live { kind: Some(_), .. }))
-            .filter_map(|e| e.scope.clone())
-            .collect();
-        for g in &self.groups {
-            if let Group::Btrfs(p) = g {
-                if !p.live().is_empty() {
-                    out.insert(shape::btrfs_scope(&p.uuid));
-                }
-            }
-        }
-        out
+            .filter_map(|e| e.scope.clone());
+        let of_nested = self
+            .btrfs_groups()
+            .filter(|p| !p.live().is_empty())
+            .map(|p| shape::btrfs_scope(&p.uuid));
+        of_entries.chain(of_nested).collect()
     }
 
     /// Whether an entry is read from the system's own mount (live, or a
@@ -614,31 +615,28 @@ impl SnapPlan {
     /// nested subvolume's view, is read live (or from a read-only mount of
     /// the system's).
     pub fn package_paths(&self) -> Vec<String> {
-        let mut places: Vec<(&str, bool)> = self
+        // autorewritten
+        let entries = self
             .entries
             .iter()
-            .map(|e| (e.path.as_str(), Self::read_from_system(e)))
-            .collect();
-        for g in &self.groups {
-            if let Group::Btrfs(p) = g {
-                places.extend(
-                    p.binds
-                        .iter()
-                        .filter(|b| !b.entry)
-                        .map(|b| (b.path.as_str(), !b.snapshot)),
-                );
-            }
-        }
+            .map(|e| (e.path.as_str(), Self::read_from_system(e)));
+        let nested = self
+            .btrfs_groups()
+            .flat_map(|p| &p.binds)
+            .filter(|b| !b.entry)
+            .map(|b| (b.path.as_str(), !b.snapshot));
+        let places: Vec<(&str, bool)> = entries.chain(nested).collect();
+        let from_system = |db: &str| {
+            places
+                .iter()
+                .filter(|(at, _)| btrfs::under(db, at))
+                .max_by_key(|(at, _)| crate::tree::components(at).len())
+                .is_some_and(|(_, from_system)| *from_system)
+        };
         listing::PACKAGE_DBS
             .iter()
-            .filter(|p| {
-                places
-                    .iter()
-                    .filter(|(at, _)| btrfs::under(p, at))
-                    .max_by_key(|(at, _)| crate::tree::components(at).len())
-                    .is_some_and(|(_, live)| *live)
-            })
-            .map(|p| (*p).to_string())
+            .filter(|db| from_system(db))
+            .map(|db| (*db).to_string())
             .collect()
     }
 

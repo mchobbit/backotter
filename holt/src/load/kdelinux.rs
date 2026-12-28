@@ -605,35 +605,38 @@ impl Builder<'_> {
 
     /// The check's expectations, from boot.sysupdate.kdelinux.
     fn kdelinux_want(k: &Value) -> Want {
-        let images = objs(k.get("images"))
-            .iter()
-            .map(|i| {
-                (
-                    s(i, "version").unwrap_or_default(),
-                    s(i, "file").unwrap_or_default(),
-                    i.get("size").and_then(Value::as_u64),
-                )
-            })
-            .collect();
-        let rw: Vec<String> = objs(k.get("images"))
-            .iter()
-            .filter(|i| i.get("etc_mstack_rw_data") == Some(&Value::Bool(true)))
-            .filter_map(|i| s(i, "version"))
-            .map(|v| format!("etc_{v}.mstack"))
-            .collect();
+        // autorewritten
+        let images = objs(k.get("images"));
+        // The dump notes an mstack's `rw/data` with the image of its version.
+        let had_rw_data = |mstack: &str| {
+            images
+                .iter()
+                .filter(|i| i.get_bool("etc_mstack_rw_data") == Some(true))
+                .filter_map(|i| i.get_str("version"))
+                .any(|version| mstack == format!("etc_{version}.mstack"))
+        };
         Want {
-            images,
+            images: images
+                .iter()
+                .map(|i| {
+                    (
+                        s(i, "version").unwrap_or_default(),
+                        s(i, "file").unwrap_or_default(),
+                        i.get_u64("size"),
+                    )
+                })
+                .collect(),
             booted: s(k, "booted_version").unwrap_or_default(),
             halves: objs(k.get("half_versions"))
                 .iter()
-                .filter(|h| h.get("booted") != Some(&Value::Bool(true)))
-                .filter_map(|h| s(h, "version"))
+                .filter(|half| half.get_bool("booted") != Some(true))
+                .filter_map(|half| s(half, "version"))
                 .collect(),
             mstacks: strs(k.get("mstacks"))
                 .into_iter()
-                .map(|m| {
-                    let r = rw.contains(&m);
-                    (m, r)
+                .map(|mstack| {
+                    let rw_data = had_rw_data(&mstack);
+                    (mstack, rw_data)
                 })
                 .collect(),
             etc_snapshots: strs(k.get("etc_snapshots")),
@@ -643,33 +646,45 @@ impl Builder<'_> {
 
     /// The boot stage on KDE Linux (docs/design/kde-linux.md, "load").
     pub(crate) fn kdelinux_boot(&mut self, k: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.kdelinux_problems(k);
         let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored btrfs top level (a file only the restore writes)"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "KDE Linux: the ESP, the UKIs, loader.conf, the image files and the /etc layers are restored as they were; no initramfs, no bootctl install, no chroot";
-        self.notes.push(what.into());
-        out.push(Cmd::note(what));
+        let as_they_were = "KDE Linux: the ESP, the UKIs, loader.conf, the image files and the \
+                            /etc layers are restored as they were; no initramfs, no bootctl \
+                            install, no chroot";
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: the restored btrfs top level (a \
+                 file only the restore writes)"
+            )),
+            self.atimes_cmd(&t, "if-missing"),
+            Cmd::note(as_they_were),
+        ];
+        self.notes.push(as_they_were.into());
+
         let want = Self::kdelinux_want(k);
         // Boot counting: names kept as they were.
-        let booted_counted: Vec<String> = self
-            .layout
-            .arr(&["boot", "sysupdate", "ukis"])
-            .iter()
-            .filter(|u| s(u, "version").as_deref() == Some(want.booted.as_str()))
-            .filter(|u| u.get("tries_left").and_then(Value::as_u64).is_some())
-            .filter_map(|u| s(u, "name"))
-            .collect();
-        for n in booted_counted {
-            self.notes.push(format!("KDE Linux: the booted version's UKI is still {n}, with a boot counter (backed up before its boot was blessed): kept as it was, so the restored machine's first boot counts it down again"));
+        for uki in self.layout.arr(&["boot", "sysupdate", "ukis"]) {
+            let is_booted = uki.get_str("version") == Some(&want.booted);
+            let is_counted = uki.get_u64("tries_left").is_some();
+            if let Some(name) = uki.get_str("name").filter(|_| is_booted && is_counted) {
+                self.notes.push(format!(
+                    "KDE Linux: the booted version's UKI is still {name}, with a boot counter \
+                     (backed up before its boot was blessed): kept as it was, so the restored \
+                     machine's first boot counts it down again"
+                ));
+            }
         }
         out.push(
             Cmd::new(&["sh", "-c", &check_script(&t, &want)])
-                .why("each UKI has its image file with the dump's size, the booted version's UKI, image and /etc layers are there, and systemd-boot is on the ESP, in the restored tree")
+                .why(
+                    "each UKI has its image file with the dump's size, the booted version's UKI, \
+                     image and /etc layers are there, and systemd-boot is on the ESP, in the \
+                     restored tree",
+                )
                 .warns(),
         );
+
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }

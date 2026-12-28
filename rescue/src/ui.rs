@@ -486,6 +486,7 @@ pub struct Question {
 
 impl Question {
     pub fn new(chrome: Chrome, text: Clean) -> Question {
+        // autoreviewed: original kept
         Question {
             chrome,
             text,
@@ -667,6 +668,7 @@ pub enum Reply {
 
 impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // autoreviewed: original kept
         match self {
             Reply::Pick(i) => write!(f, "Pick({i})"),
             Reply::Text(s) => write!(f, "Text({s:?})"),
@@ -718,6 +720,7 @@ impl Scripted {
         c: &Chrome,
         ok: impl FnOnce(Reply) -> Option<T>,
     ) -> Answer<T> {
+        // autoreviewed: original kept
         self.asked.push((kind, c.title.as_str().to_string()));
         let r = match self.replies.pop_front() {
             Some(r) => r,
@@ -823,6 +826,7 @@ impl Ui for Scripted {
     }
 
     fn passphrase(&mut self, d: &Passphrase) -> Answer<Vec<Secret>> {
+        // autoreviewed: original kept
         let n = d.labels.len();
         self.next("passphrase", &d.chrome, |r| match r {
             Reply::Secrets(mut v) if v.len() == n => {
@@ -837,6 +841,7 @@ impl Ui for Scripted {
     }
 
     fn review(&mut self, d: &Review, typed: &mut Vec<String>) -> Answer<()> {
+        // autoreviewed: original kept
         let n = d.rows.len();
         let mut got: Option<Vec<String>> = None;
         let a = self.next("review", &d.chrome, |r| match r {
@@ -873,101 +878,712 @@ impl Ui for Scripted {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+    use std::panic;
+
     use super::*;
+
+    const KINDS: [&str; 13] = [
+        "menu",
+        "radio",
+        "input",
+        "password",
+        "yes_no",
+        "message",
+        "view",
+        "progress",
+        "words",
+        "passphrase",
+        "review",
+        "cycle",
+        "choose",
+    ];
+
+    fn chrome() -> Chrome {
+        Chrome::ours("Screen", "Say \"when\"")
+    }
+
+    fn blank() -> Clean {
+        Clean::default()
+    }
+
+    fn text() -> Clean {
+        Clean::ours("Some text")
+    }
+
+    fn ok_back() -> Vec<Button> {
+        vec![Button::ok(), Button::back()]
+    }
+
+    fn rows(n: usize) -> Vec<Clean> {
+        vec![Clean::ours("row"); n]
+    }
+
+    fn menu(n: usize) -> Menu {
+        Menu::new(chrome(), blank(), vec![(Clean::ours("tag"), blank()); n])
+    }
+
+    fn radio(n: usize) -> Radio {
+        Radio::new(chrome(), blank(), rows(n), None)
+    }
+
+    fn choose(n: usize) -> Choose {
+        Choose::new(chrome(), blank(), rows(n), None)
+    }
+
+    fn input(max: usize) -> Input {
+        Input {
+            max,
+            ..Input::new(chrome(), blank())
+        }
+    }
+
+    fn passphrase(n: usize) -> Passphrase {
+        Passphrase::new(chrome(), blank(), rows(n))
+    }
+
+    fn progress() -> Progress {
+        Progress::new(chrome(), blank())
+    }
+
+    fn review(n: usize) -> Review {
+        // autorewritten
+        let row = SerialRow {
+            text: blank(),
+            expect: "a9c1".into(),
+            width: 6,
+            ask: blank(),
+            wrong: blank(),
+            confirmed: blank(),
+        };
+        Review {
+            chrome: chrome(),
+            text: blank(),
+            rows: vec![row; n],
+            after: blank(),
+            blocked: None,
+            notice: None,
+            plain: blank(),
+            buttons: vec![],
+        }
+    }
+
+    fn cycle(n: usize) -> Cycle {
+        // autorewritten
+        let row = CycleRow {
+            label: blank(),
+            choices: rows(1),
+            start: 0,
+            note: blank(),
+        };
+        Cycle {
+            chrome: chrome(),
+            text: blank(),
+            rows: vec![row; n],
+            after: blank(),
+            as_was: blank(),
+            changed: blank(),
+            cant: blank(),
+            buttons: vec![],
+        }
+    }
+
+    fn working() -> Tick {
+        Tick::At {
+            text: None,
+            pct: Some(10),
+            line: blank(),
+            next_ms: 500,
+        }
+    }
+
+    /// Show the dialog of this kind, with two rows where it has rows.
+    fn show(ui: &mut dyn Ui, kind: &str) -> Answer<()> {
+        // autorewritten
+        match kind {
+            "menu" => ui.menu(&menu(2)).map(drop),
+            "radio" => ui.radio(&radio(2)).map(drop),
+            "input" => ui.input(&input(9)).map(drop),
+            "password" => ui.password(&Password::new(chrome(), blank())).map(drop),
+            "yes_no" => ui.yes_no(&Question::new(chrome(), blank())).map(drop),
+            "message" => ui.message(&Message::new(chrome(), blank())),
+            "view" => ui.view(&TextView::new(chrome(), vec![])),
+            "progress" => ui.progress(&progress(), &mut || Tick::Done),
+            "words" => ui.words(&Words::new(chrome(), blank(), blank())).map(drop),
+            "passphrase" => ui.passphrase(&passphrase(2)).map(drop),
+            "review" => ui.review(&review(2), &mut vec![]),
+            "cycle" => ui.cycle(&cycle(2)).map(drop),
+            "choose" => ui.choose(&choose(2)).map(drop),
+            _ => unreachable!("{kind}"),
+        }
+    }
+
+    fn panic_text<T>(f: impl FnOnce() -> T) -> String {
+        match panic::catch_unwind(panic::AssertUnwindSafe(f)) {
+            Ok(_) => panic!("it didn't panic"),
+            Err(e) => *e.downcast::<String>().expect("the panic's text"),
+        }
+    }
+
+    fn refuses<T>(reply: Reply, ask: impl FnOnce(&mut Scripted) -> Answer<T>) {
+        let mut ui = Scripted::new([reply]);
+        let text = panic_text(|| ask(&mut ui));
+        assert!(text.contains("isn't a reply to"), "{text}");
+    }
+
+    fn exposed(answer: Answer<Secret>) -> Vec<u8> {
+        match answer {
+            Answer::Ok(secret) => secret.expose().to_vec(),
+            _ => panic!("not a secret"),
+        }
+    }
+
+    #[test]
+    fn map_changes_only_ok() {
+        assert_eq!(Answer::Ok(2).map(|x| x * 2), Answer::Ok(4));
+        let same = |answer: Answer<u8>| answer.map(|_| -> u8 { panic!("called") });
+        assert_eq!(same(Answer::Back), Answer::Back);
+        assert_eq!(same(Answer::Shell), Answer::Shell);
+        assert_eq!(same(Answer::Button(7)), Answer::Button(7));
+        assert_eq!(same(Answer::Plain), Answer::Plain);
+        assert_eq!(same(Answer::Quit), Answer::Quit);
+    }
+
+    #[test]
+    fn buttons_have_their_label_letter_and_act() {
+        // autorewritten
+        let button = |label: &str, key, act| Button {
+            label: Clean::ours(label),
+            key,
+            act,
+        };
+        assert_eq!(Button::ok(), button("OK", None, Act::Ok));
+        assert_eq!(Button::back(), button("Back", None, Act::Back));
+        assert_eq!(Button::shell(), button("Shell", Some('s'), Act::Shell));
+        assert_eq!(
+            Button::other("Log", Some('L'), 4),
+            button("Log", Some('l'), Act::Other(4))
+        );
+        // Only ASCII letters are lowered.
+        assert_eq!(Button::new("x", Some('É'), Act::Ok).key, Some('É'));
+    }
+
+    #[test]
+    fn chrome_starts_plain() {
+        // autorewritten
+        let c = Chrome::ours("Disks", "Which disk?");
+        assert_eq!(
+            c,
+            Chrome {
+                screen: Clean::ours("Disks"),
+                title: Clean::ours("Which disk?"),
+                keys: None,
+                first: false,
+                banner: blank(),
+            }
+        );
+        let first = Chrome {
+            first: true,
+            ..c.clone()
+        };
+        assert_eq!(c.first(), first);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_unclean_screen_name_is_told_before_the_title() {
+        let text = panic_text(|| Chrome::ours("screen\x07", "title\x07"));
+        assert!(text.contains("screen"), "{text}");
+    }
+
+    /// The dialogs have no `==`; their Debug names every field.
+    fn assert_same<T: Debug>(got: T, want: T) {
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+    }
+
+    #[test]
+    fn lists_start_with_their_defaults() {
+        // autorewritten
+        let pick_first = || Clean::ours("Pick one first: move to it with the arrows.");
+        let items = vec![(Clean::ours("a"), Clean::ours("first"))];
+        assert_same(
+            Menu::new(chrome(), text(), items.clone()),
+            Menu {
+                chrome: chrome(),
+                text: text(),
+                items,
+                start: 0,
+                focus_button: None,
+                after: blank(),
+                notice: None,
+                plain_text: None,
+                plain_items: vec![],
+                buttons: ok_back(),
+            },
+        );
+        assert_same(
+            Radio::new(chrome(), text(), rows(2), Some(1)),
+            Radio {
+                chrome: chrome(),
+                text: text(),
+                items: rows(2),
+                chosen: Some(1),
+                none: pick_first(),
+                after: blank(),
+                try_it: None,
+                blocked: vec![],
+                plain_items: vec![],
+                empty_takes: false,
+                buttons: ok_back(),
+            },
+        );
+        assert_same(
+            Choose::new(chrome(), text(), rows(2), Some(1)),
+            Choose {
+                chrome: chrome(),
+                text: text(),
+                items: rows(2),
+                chosen: Some(1),
+                none: pick_first(),
+                between: blank(),
+                value: String::new(),
+                focus_field: false,
+                after: blank(),
+                buttons: ok_back(),
+            },
+        );
+    }
+
+    #[test]
+    fn fields_start_with_their_defaults() {
+        // autorewritten
+        assert_same(
+            Input::new(chrome(), text()),
+            Input {
+                chrome: chrome(),
+                text: text(),
+                value: String::new(),
+                max: 256,
+                label: None,
+                after: blank(),
+                notice: None,
+                buttons: ok_back(),
+            },
+        );
+        assert_same(
+            Password::new(chrome(), text()),
+            Password {
+                chrome: chrome(),
+                text: text(),
+                after: blank(),
+                buttons: ok_back(),
+            },
+        );
+        assert_same(
+            Words::new(chrome(), text(), Clean::ours("On one line")),
+            Words {
+                chrome: chrome(),
+                text: text(),
+                plain: Clean::ours("On one line"),
+                after: blank(),
+                buttons: ok_back(),
+            },
+        );
+        assert_same(
+            Passphrase::new(chrome(), text(), rows(2)),
+            Passphrase {
+                chrome: chrome(),
+                text: text(),
+                labels: rows(2),
+                after: blank(),
+                notice: None,
+                buttons: ok_back(),
+            },
+        );
+    }
+
+    #[test]
+    fn questions_and_text_start_with_their_defaults() {
+        // autorewritten
+        assert_same(
+            Question::new(chrome(), text()),
+            Question {
+                chrome: chrome(),
+                text: text(),
+                yes: Clean::ours("Yes"),
+                no: Clean::ours("No"),
+                no_first: false,
+                esc_no: false,
+                buttons: vec![],
+            },
+        );
+        assert_same(
+            Message::new(chrome(), text()),
+            Message {
+                chrome: chrome(),
+                text: text(),
+                buttons: vec![Button::ok()],
+                focus: 0,
+                esc_back: false,
+            },
+        );
+        assert_same(
+            TextView::new(chrome(), rows(2)),
+            TextView {
+                chrome: chrome(),
+                lines: rows(2),
+                buttons: vec![Button::new("Close", None, Act::Ok)],
+            },
+        );
+        assert_same(
+            Progress::new(chrome(), text()),
+            Progress {
+                chrome: chrome(),
+                text: text(),
+                after: blank(),
+                hidden: vec![],
+                buttons: vec![],
+            },
+        );
+    }
+
+    #[test]
+    fn a_serial_matches_whatever_its_case_and_spaces() {
+        // autorewritten
+        for (typed, expect) in [
+            ("f3a9c1", "F3A9C1"),
+            (" F3 a9\tc1\n", "f3A9C1"),
+            ("f3a9c1", "F3A9 C1"),
+            ("f3\u{a0}a9c1", "f3a9c1"),
+            ("é", "É"),
+            ("k", "\u{212a}"), // the Kelvin sign
+        ] {
+            assert!(matches(typed, expect), "{typed:?} {expect:?}");
+        }
+        for (typed, expect) in [
+            ("", "f3a9c1"),
+            ("f3a9c", "f3a9c1"),
+            ("f3a9c11", "f3a9c1"),
+            ("f3a9c2", "f3a9c1"),
+            ("f3\u{200b}a9c1", "f3a9c1"), // a zero-width space is no space
+            ("ss", "ß"),
+            // A character at a time: a last sigma isn't told from others.
+            ("ας", "ΑΣ"),
+            // Nothing to confirm by: nothing confirms it.
+            ("", ""),
+            (" ", " \t"),
+            ("a", ""),
+        ] {
+            assert!(!matches(typed, expect), "{typed:?} {expect:?}");
+        }
+    }
+
+    /// Only the methods every Ui must have.
+    struct Least;
+
+    impl Ui for Least {
+        fn menu(&mut self, _: &Menu) -> Answer<usize> {
+            Answer::Back
+        }
+        fn radio(&mut self, d: &Radio) -> Answer<usize> {
+            Answer::Ok(d.items.len())
+        }
+        fn input(&mut self, _: &Input) -> Answer<String> {
+            Answer::Back
+        }
+        fn password(&mut self, _: &Password) -> Answer<Secret> {
+            Answer::Back
+        }
+        fn yes_no(&mut self, _: &Question) -> Answer<bool> {
+            Answer::Back
+        }
+        fn message(&mut self, _: &Message) -> Answer<()> {
+            Answer::Back
+        }
+        fn view(&mut self, _: &TextView) -> Answer<()> {
+            Answer::Back
+        }
+        fn progress(&mut self, _: &Progress, _: &mut dyn FnMut() -> Tick) -> Answer<()> {
+            Answer::Back
+        }
+        fn words(&mut self, _: &Words) -> Answer<Secret> {
+            Answer::Back
+        }
+    }
+
+    #[test]
+    fn a_ui_quits_the_dialogs_it_never_shows() {
+        // autorewritten
+        let mut ui = Least;
+        for kind in ["passphrase", "cycle", "choose"] {
+            assert_eq!(show(&mut ui, kind), Answer::Quit, "{kind}");
+        }
+        let mut typed = vec!["kept".to_string()];
+        assert_eq!(ui.review(&review(1), &mut typed), Answer::Quit);
+        assert_eq!(typed, ["kept"]);
+        assert!(!ui.full_screen());
+        let mut moved = |row| panic!("moved to {row}");
+        assert_eq!(ui.radio_live(&radio(5), &mut moved), Answer::Ok(5));
+    }
+
+    #[test]
+    fn a_replys_debug_shows_all_but_a_secrets_bytes() {
+        // autorewritten
+        for (reply, shown) in [
+            (Reply::Pick(3), "Pick(3)"),
+            (Reply::Text("a\"b".into()), r#"Text("a\"b")"#),
+            (Reply::Secret(b"hunter2".to_vec()), "Secret(<7 bytes>)"),
+            (
+                Reply::Secrets(vec![b"x".to_vec(), vec![]]),
+                r#"Secrets(["<1 bytes>", "<0 bytes>"])"#,
+            ),
+            (Reply::Serials(vec!["a9c1".into()]), r#"Serials(["a9c1"])"#),
+            (Reply::Choices(vec![0, 2]), "Choices([0, 2])"),
+            (Reply::Yes, "Yes"),
+            (Reply::No, "No"),
+            (Reply::Ok, "Ok"),
+            (Reply::Back, "Back"),
+            (Reply::Shell, "Shell"),
+            (Reply::Button(7), "Button(7)"),
+            (Reply::Plain, "Plain"),
+            (Reply::Quit, "Quit"),
+        ] {
+            assert_eq!(format!("{reply:?}"), shown);
+            // One line, also inside something printed with `{:#?}`.
+            assert_eq!(format!("{reply:#?}"), shown);
+        }
+    }
 
     #[test]
     fn scripted_replies_in_order_and_records_what_was_asked() {
+        // autorewritten
         let mut ui = Scripted::new([
             Reply::Pick(1),
             Reply::Back,
             Reply::Text("x".into()),
             Reply::Secret(b"pw".to_vec()),
+            Reply::Yes,
             Reply::No,
+            Reply::Secret(b"twelve words".to_vec()),
+            Reply::Choices(vec![9, 0]),
+            Reply::Pick(1),
+            Reply::Text("y".into()),
+            Reply::Shell,
         ]);
-        let c = Chrome::ours("Machine", "Which machine?");
-        let m = Menu::new(
-            c.clone(),
-            Clean::ours(""),
-            vec![(Clean::ours("a"), Clean::ours("")); 2],
-        );
-        assert_eq!(ui.menu(&m), Answer::Ok(1));
-        assert_eq!(ui.menu(&m), Answer::Back);
+        let question = Question::new(Chrome::ours("Disks", "Erase it?"), blank());
+        assert_eq!(ui.menu(&menu(2)), Answer::Ok(1));
+        assert_eq!(ui.menu(&menu(2)), Answer::Back);
+        assert_eq!(ui.input(&input(9)), Answer::Ok("x".to_string()));
+        let password = Password::new(chrome(), blank());
+        assert_eq!(exposed(ui.password(&password)), b"pw");
+        assert_eq!(ui.yes_no(&question), Answer::Ok(true));
+        assert_eq!(ui.yes_no(&question), Answer::Ok(false));
+        let words = Words::new(chrome(), blank(), blank());
+        assert_eq!(exposed(ui.words(&words)), b"twelve words");
+        assert_eq!(ui.cycle(&cycle(2)), Answer::Ok(vec![9, 0]));
+        assert_eq!(ui.choose(&choose(2)), Answer::Ok(Chosen::Row(1)));
+        let typed = Chosen::Typed("y".to_string());
+        assert_eq!(ui.choose(&choose(2)), Answer::Ok(typed));
+
+        assert_eq!(ui.replies, [Reply::Shell]);
+        let when = "Say \"when\"".to_string();
+        let erase = "Erase it?".to_string();
         assert_eq!(
-            ui.input(&Input::new(c.clone(), Clean::ours(""))),
-            Answer::Ok("x".to_string())
+            ui.asked,
+            [
+                ("menu", when.clone()),
+                ("menu", when.clone()),
+                ("input", when.clone()),
+                ("password", when.clone()),
+                ("yes_no", erase.clone()),
+                ("yes_no", erase),
+                ("words", when.clone()),
+                ("cycle", when.clone()),
+                ("choose", when.clone()),
+                ("choose", when),
+            ]
         );
-        match ui.password(&Password::new(c.clone(), Clean::ours(""))) {
-            Answer::Ok(s) => assert_eq!(s.expose(), b"pw"),
-            _ => panic!("not a secret"),
+    }
+
+    #[test]
+    fn every_dialog_can_be_left() {
+        // autorewritten
+        for kind in KINDS {
+            let mut ui = Scripted::new([
+                Reply::Back,
+                Reply::Shell,
+                Reply::Button(99),
+                Reply::Plain,
+                Reply::Quit,
+            ]);
+            assert_eq!(show(&mut ui, kind), Answer::Back, "{kind}");
+            assert_eq!(show(&mut ui, kind), Answer::Shell, "{kind}");
+            assert_eq!(show(&mut ui, kind), Answer::Button(99), "{kind}");
+            assert_eq!(show(&mut ui, kind), Answer::Plain, "{kind}");
+            assert_eq!(show(&mut ui, kind), Answer::Quit, "{kind}");
+            assert!(ui.asked.iter().all(|(asked, _)| *asked == kind), "{kind}");
         }
-        assert_eq!(
-            ui.yes_no(&Question::new(c, Clean::ours(""))),
-            Answer::Ok(false)
-        );
-        assert_eq!(ui.asked.len(), 5);
-        assert_eq!(ui.asked[0], ("menu", "Which machine?".to_string()));
-        assert_eq!(ui.asked[3].0, "password");
+    }
+
+    #[test]
+    fn a_dialog_takes_only_its_own_replies() {
+        // autorewritten
+        let replies = [
+            (Reply::Pick(1), &["menu", "radio", "choose"][..]),
+            (Reply::Text("x".into()), &["input", "choose"]),
+            (Reply::Secret(b"hunter2".to_vec()), &["password", "words"]),
+            (
+                Reply::Secrets(vec![b"hunter2".to_vec(); 2]),
+                &["passphrase"],
+            ),
+            (Reply::Serials(vec!["x".into(); 2]), &["review"]),
+            (Reply::Choices(vec![0; 2]), &["cycle"]),
+            (Reply::Yes, &["yes_no"]),
+            (Reply::No, &["yes_no"]),
+            (Reply::Ok, &["message", "view", "progress"]),
+        ];
+        for (reply, takers) in replies {
+            for kind in KINDS {
+                let mut ui = Scripted::new([reply.clone(), Reply::Back]);
+                if takers.contains(&kind) {
+                    assert_eq!(show(&mut ui, kind), Answer::Ok(()), "{kind} {reply:?}");
+                } else {
+                    // The reply's Debug: no secret's bytes.
+                    assert_eq!(
+                        panic_text(|| show(&mut ui, kind)),
+                        format!(r#"scripted Ui: {reply:?} isn't a reply to {kind} "Say \"when\"""#)
+                    );
+                }
+                // Asked and used up, even by the wrong dialog.
+                assert_eq!(ui.asked, [(kind, "Say \"when\"".to_string())]);
+                assert_eq!(ui.replies, [Reply::Back]);
+            }
+        }
+    }
+
+    #[test]
+    fn running_out_of_replies_fails_the_test() {
+        for kind in KINDS {
+            let mut ui = Scripted::default();
+            assert_eq!(
+                panic_text(|| show(&mut ui, kind)),
+                format!(r#"scripted Ui: no reply left for {kind} "Say \"when\"""#)
+            );
+            assert_eq!(ui.asked, [(kind, "Say \"when\"".to_string())]);
+        }
+    }
+
+    #[test]
+    fn a_pick_must_be_one_of_the_rows() {
+        for n in [0, 2] {
+            refuses(Reply::Pick(n), |ui| ui.menu(&menu(n)));
+            refuses(Reply::Pick(n), |ui| ui.radio(&radio(n)));
+            refuses(Reply::Pick(n), |ui| ui.choose(&choose(n)));
+        }
+    }
+
+    #[test]
+    fn typed_text_must_fit_its_field() {
+        // autorewritten
+        // The field's own limit, but never more than INPUT_MAX, counted in
+        // characters: each of these is two bytes.
+        for (max, fits) in [(0, 0), (3, 3), (INPUT_MAX, 256), (1000, 256)] {
+            let text = "é".repeat(fits);
+            let mut ui = Scripted::new([Reply::Text(text.clone())]);
+            assert_eq!(ui.input(&input(max)), Answer::Ok(text));
+            let long = "é".repeat(fits + 1);
+            refuses(Reply::Text(long), |ui| ui.input(&input(max)));
+        }
+        let text = "é".repeat(256);
+        let mut ui = Scripted::new([Reply::Text(text.clone())]);
+        assert_eq!(ui.choose(&choose(0)), Answer::Ok(Chosen::Typed(text)));
+        refuses(Reply::Text("é".repeat(257)), |ui| ui.choose(&choose(0)));
+    }
+
+    #[test]
+    fn a_passphrase_dialog_takes_a_secret_a_field() {
+        // autorewritten
+        let secrets = Reply::Secrets(vec![b"one".to_vec(), b"two".to_vec()]);
+        let mut ui = Scripted::new([secrets.clone()]);
+        let Answer::Ok(got) = ui.passphrase(&passphrase(2)) else {
+            panic!("not the secrets");
+        };
+        let got: Vec<&[u8]> = got.iter().map(Secret::expose).collect();
+        assert_eq!(got, [b"one", b"two"]);
+        refuses(secrets.clone(), |ui| ui.passphrase(&passphrase(1)));
+        refuses(secrets, |ui| ui.passphrase(&passphrase(3)));
+    }
+
+    #[test]
+    fn a_cycle_list_takes_a_choice_a_row() {
+        refuses(Reply::Choices(vec![0; 2]), |ui| ui.cycle(&cycle(1)));
+        refuses(Reply::Choices(vec![0; 2]), |ui| ui.cycle(&cycle(3)));
+    }
+
+    #[test]
+    fn review_replaces_what_was_typed_only_when_it_is_answered() {
+        // autorewritten
+        let serials = |n| Reply::Serials(vec!["new".to_string(); n]);
+        let mut ui = Scripted::new([Reply::Back, serials(1), serials(3), serials(2)]);
+        // Longer than the rows, to see that none of it stays.
+        let old = vec!["old".to_string(); 3];
+        let mut typed = old.clone();
+        assert_eq!(ui.review(&review(2), &mut typed), Answer::Back);
+        assert_eq!(typed, old);
+        for _ in 0..2 {
+            panic_text(|| ui.review(&review(2), &mut typed));
+            assert_eq!(typed, old);
+        }
+        assert_eq!(ui.review(&review(2), &mut typed), Answer::Ok(()));
+        assert_eq!(typed, ["new", "new"]);
     }
 
     #[test]
     fn scripted_progress_runs_the_ticker_to_its_end() {
+        // autorewritten
         let mut ui = Scripted::new([Reply::Ok, Reply::Button(3)]);
-        let mut n = 0;
-        let p = Progress::new(Chrome::ours("Restore", "Restoring"), Clean::ours(""));
-        let mut t = || {
-            n += 1;
-            if n == 5 {
-                Tick::Done
-            } else {
-                Tick::At {
-                    text: None,
-                    pct: Some(n * 10),
-                    line: Clean::ours(""),
-                    next_ms: 500,
-                }
+        let mut calls = 0;
+        let mut tick = || {
+            calls += 1;
+            match calls {
+                5 => Tick::Done,
+                _ => working(),
             }
         };
-        assert_eq!(ui.progress(&p, &mut t), Answer::Ok(()));
-        assert_eq!(ui.progress(&p, &mut t), Answer::Button(3));
-        assert_eq!(n, 6);
+        assert_eq!(ui.progress(&progress(), &mut tick), Answer::Ok(()));
+        // Any other reply asks it once.
+        assert_eq!(ui.progress(&progress(), &mut tick), Answer::Button(3));
+        assert_eq!(calls, 6);
     }
 
     #[test]
-    #[should_panic(expected = "isn't a reply to")]
-    fn a_wrong_reply_fails_the_test() {
-        let mut ui = Scripted::new([Reply::Yes]);
-        ui.menu(&Menu::new(Chrome::ours("a", "b"), Clean::ours(""), vec![]));
+    fn scripted_progress_gives_up_on_a_ticker_with_no_end() {
+        let mut ui = Scripted::new([Reply::Ok]);
+        let mut calls = 0;
+        let mut tick = || {
+            calls += 1;
+            working()
+        };
+        assert_eq!(ui.progress(&progress(), &mut tick), Answer::Ok(()));
+        assert_eq!(calls, 100_000);
     }
 
     #[test]
-    #[should_panic(expected = "no reply left")]
-    fn running_out_fails_the_test() {
-        Scripted::default().message(&Message::new(Chrome::ours("a", "b"), Clean::ours("")));
+    fn scripted_progress_ticks_before_it_takes_a_reply() {
+        let mut ui = Scripted::new([Reply::Ok]);
+        let mut tick = || panic!("the ticker's own");
+        let shown = panic::AssertUnwindSafe(|| ui.progress(&progress(), &mut tick));
+        assert!(panic::catch_unwind(shown).is_err());
+        assert_eq!((ui.asked.len(), ui.replies.len()), (0, 1));
     }
 
     #[test]
-    fn a_secret_reply_never_shows_its_bytes() {
-        let r = Reply::Secret(b"hunter2".to_vec());
-        assert_eq!(format!("{r:?}"), "Secret(<7 bytes>)");
-        let mut ui = Scripted::new([r]);
-        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ui.yes_no(&Question::new(Chrome::ours("a", "b"), Clean::ours("")));
-        }));
-        let msg = got
-            .err()
-            .and_then(|e| e.downcast::<String>().ok())
-            .map(|s| *s)
-            .unwrap_or_default();
-        assert!(
-            msg.contains("isn't a reply to") && !msg.contains("hunter2"),
-            "{msg}"
-        );
-    }
-
-    #[test]
-    fn map_keeps_the_other_answers() {
-        assert_eq!(Answer::Ok(2).map(|x| x * 2), Answer::Ok(4));
-        assert_eq!(Answer::<u8>::Shell.map(|x| x), Answer::Shell);
-        assert_eq!(Answer::<u8>::Button(7).map(|x| x), Answer::Button(7));
+    fn a_scripted_radio_live_is_a_radio() {
+        let mut ui = Scripted::new([Reply::Pick(1)]);
+        ui.moves.push_back(vec![0, 1]);
+        let mut moved = |row| panic!("moved to {row}");
+        assert_eq!(ui.radio_live(&radio(2), &mut moved), Answer::Ok(1));
+        assert_eq!(ui.asked[0].0, "radio");
+        assert_eq!(ui.moves, [[0, 1]], "left for the Ui around it");
     }
 }

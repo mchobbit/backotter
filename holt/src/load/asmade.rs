@@ -1,18 +1,22 @@
 //! Whether a target of this session's restore still holds the file systems
-//! that load made there, for status.  NetBSD, OpenBSD and DragonFly have MBRs
-//! with a signature of 0, and give each new UFS and HAMMER2 an identifier of
-//! its own (newfs can't be told the source's), so nothing on such a disk is
-//! the layout's and `target::check_target` can't tell the restore's own from
-//! somebody else's.  So once a partition, assemble or format stage has ended,
-//! the marks (`MADE`) say what each partition of the targets holds, by its
-//! kind and the identifier it was made with, and by nothing else.  A mount, a
-//! copy and a boot stage change none of that; another newfs or another disk
-//! do, and so does a dd that reaches the superblock (or HAMMER2's volume
-//! header).  What changes behind an identifier that stays isn't seen: files
-//! that somebody changed or deleted, or a dd further in.
+//! that load made there, for status.
 //!
-//! Only status goes by it (`status::read_as`).  Every run that may write
-//! refuses such a target without --erase, as before.
+//! NetBSD, OpenBSD and `DragonFly` have MBRs with a signature of 0, and give
+//! each new UFS and HAMMER2 an identifier of its own (newfs can't be told the
+//! source's).  So nothing on such a disk is the layout's, and
+//! `target::check_target` can't tell the restore's own from somebody else's.
+//!
+//! What tells them apart is the marks (`MADE`): once a partition, assemble or
+//! format stage has ended, they say what each partition of the targets holds,
+//! by its kind and the identifier it was made with, and by nothing else.
+//! - A mount, a copy and a boot stage change none of that.
+//! - Another newfs or another disk do, and so does a dd that reaches the
+//!   superblock (or HAMMER2's volume header).
+//! - What changes behind an identifier that stays isn't seen: files that
+//!   somebody changed or deleted, or a dd further in.
+//!
+//! Only status goes by them (`status::read_as`).  Every run that may write
+//! refuses such a target without --erase all the same.
 
 use super::Stage;
 use super::anew;
@@ -20,9 +24,10 @@ use super::commands::Built;
 use super::layout::Layout;
 use super::status::{self, disk_says};
 use super::target::{Mapping, System, layout_uuids};
-use crate::bytes::{ByteSource, FileSource};
+use crate::bytes::{ByteSource, FileSource, hex};
 use crate::other::Family;
 use crate::other::softraid::META_OFFSET;
+use crate::probe::probe_all;
 use crate::sys::Sys;
 
 /// The marks (`status::disk_marks`): `there`'s lines.  In `RUN_DIR`, so a
@@ -41,57 +46,59 @@ fn there(
     built: &Built,
     sys: &Sys,
 ) -> Option<String> {
-    let fam = Family::of_layout(&layout.v);
-    let mut out = String::new();
+    // autorewritten
     let places = anew::on_the_disks(layout, mapping, system, built);
-    // A file system or pool that isn't on the disks themselves is in something
-    // that assemble makes there: its identifier is what shows.
-    let mut files = built.filesystems.iter().map(|x| &x.0);
-    let within = !built.pools.is_empty() || files.any(|n| places.iter().all(|x| x.1 != *n));
-    if within && ended >= Stage::Assemble && places.iter().all(|x| x.0 != Stage::Assemble) {
+    // A pool, or a file system that isn't on the disks themselves, is inside
+    // something that assemble makes there: the container's identifier is what
+    // shows.  Without a container among PLACES, nothing would.
+    let on_the_disks = |node: &str| places.iter().any(|(_, place)| place == node);
+    let inside =
+        !built.pools.is_empty() || !built.filesystems.iter().all(|(n, ..)| on_the_disks(n));
+    let container = places.iter().any(|(stage, _)| *stage == Stage::Assemble);
+    if inside && !container && ended >= Stage::Assemble {
         return None;
     }
+
+    let family = Family::of_layout(&layout.v);
+    let mut lines = String::new();
     for (stage, node) in places {
+        // (Where only partition writes, nothing has to be.)
         let made = stage != Stage::Partition && stage <= ended;
-        let path = status::read_path(sys, fam, &node);
+        let path = status::read_path(sys, family, &node);
         if !made && !sys.exists(&path) {
             continue;
         }
-        let says = sys.open_dev(&path).and_then(|dev| held(&dev));
-        if made
-            && !says
-                .as_ref()
-                .is_some_and(|x| x.iter().any(|x| x.1.is_some()))
-        {
+        let on = sys.open_dev(&path).and_then(|dev| held(&dev));
+        let identified = on.iter().flatten().any(|(_, uuid)| uuid.is_some());
+        if made && !identified {
             return None;
         }
-        out += &node;
-        match says {
-            None => out += " unreadable",
-            Some(on) if on.is_empty() => out += " -",
+        lines += &node;
+        match on {
+            None => lines += " unreadable",
+            Some(on) if on.is_empty() => lines += " -",
             Some(on) => {
                 for (kind, uuid) in on {
-                    out += &format!(" {kind} {}", uuid.as_deref().unwrap_or("-"));
+                    lines += &format!(" {kind} {}", uuid.as_deref().unwrap_or("-"));
                 }
             }
         }
-        out.push('\n');
+        lines += "\n";
     }
-    Some(out)
+    Some(lines)
 }
 
 /// The kind and identifier of each thing on DEV.  None: it can't be read.
 fn held(dev: &FileSource) -> Option<Vec<(String, Option<String>)>> {
-    let mut on: Vec<_> = crate::probe::probe_all(dev)
-        .into_iter()
-        .map(|c| (c.kind, c.uuid))
-        .collect();
-    // (A softraid chunk, which no probe knows: its volume's UUID.)
-    let meta = dev.read_at(META_OFFSET, 32);
-    if let Some(uuid) = meta.strip_prefix(b"marcCRAM").and_then(|m| m.get(8..24)) {
-        let hex = uuid.iter().map(|b| format!("{b:02x}")).collect();
-        on.push(("softraid".into(), Some(hex)));
+    // autorewritten
+    let probed = probe_all(dev).into_iter().map(|c| (c.kind, c.uuid));
+    let mut on: Vec<_> = probed.collect();
+    // A softraid chunk, which no probe knows: its volume's UUID.
+    let meta = dev.read_exact_at(META_OFFSET, 32);
+    if let Some(meta) = meta.filter(|m| m.starts_with(b"marcCRAM")) {
+        on.push(("softraid".into(), Some(hex(&meta[16..]))));
     }
+    // (Asked last: it tells of every read above.)
     dev.read_error().is_none().then_some(on)
 }
 

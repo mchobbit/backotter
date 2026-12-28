@@ -403,9 +403,10 @@ pub struct List<C: Code>(pub Vec<Coded<C>>);
 pub type Problems = List<ProblemCode>;
 pub type Notes = List<NoteCode>;
 
+/// By hand: a derive would ask for a default code.
 impl<C: Code> Default for List<C> {
     fn default() -> Self {
-        Self(Vec::new())
+        Self::new()
     }
 }
 
@@ -427,7 +428,7 @@ impl<C: Code> List<C> {
         self.0.iter().any(|x| x.text == text)
     }
 
-    /// `has_text`, for a list's callers that had a Vec<String>
+    /// `has_text`, for a list's callers that had a `Vec<String>`
     /// (`problems.contains(&text)`).
     pub fn contains(&self, text: &impl AsRef<str>) -> bool {
         self.has_text(text.as_ref())
@@ -445,11 +446,18 @@ impl<C: Code> List<C> {
     pub fn to_json(&self) -> Value {
         Value::Arr(self.0.iter().map(Coded::to_json).collect())
     }
+
+    /// Whether their texts are exactly TEXTS, in that order.
+    fn texts_are<S: AsRef<str>>(&self, texts: &[S]) -> bool {
+        let ours = self.0.iter().map(|x| x.text.as_str());
+        ours.eq(texts.iter().map(AsRef::as_ref))
+    }
 }
 
+/// As the Vec's.
 impl<C: Code> fmt::Debug for List<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.0.iter()).finish()
+        fmt::Debug::fmt(&self.0, f)
     }
 }
 
@@ -489,14 +497,14 @@ impl<C: Code, T: Into<Coded<C>>> From<Vec<T>> for List<C> {
 }
 
 impl<C: Code, S: AsRef<str>> PartialEq<Vec<S>> for List<C> {
-    fn eq(&self, o: &Vec<S>) -> bool {
-        self.0.len() == o.len() && self.0.iter().zip(o).all(|(a, b)| a.text == b.as_ref())
+    fn eq(&self, texts: &Vec<S>) -> bool {
+        self.texts_are(texts)
     }
 }
 
 impl<C: Code, S: AsRef<str>, const N: usize> PartialEq<[S; N]> for List<C> {
-    fn eq(&self, o: &[S; N]) -> bool {
-        self.0.len() == N && self.0.iter().zip(o).all(|(a, b)| a.text == b.as_ref())
+    fn eq(&self, texts: &[S; N]) -> bool {
+        self.texts_are(texts)
     }
 }
 

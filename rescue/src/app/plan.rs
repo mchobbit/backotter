@@ -799,6 +799,9 @@ pub fn fits(s: Option<&Size>) -> Fits {
         "same" => Fits::Same,
         "smaller_slack" => s.fit_pct.map_or(Fits::Refused, Fits::LittleSmaller),
         "smaller" if s.data_fits == Some(true) => match s.fit_pct {
+            // DECISION(size-offer-limit): up to 10 % smaller, a change of size is offered; beyond
+            // that, the user decides on a screen of its own. Alternative: another limit, or always
+            // ask. User, 2026-11-24.
             Some(p) if pct <= OFFER_PCT => Fits::LittleSmaller(p),
             Some(p) => Fits::MuchSmaller(Fit::Pct(p)),
             None if s.fill => Fits::MuchSmaller(Fit::Fill),

@@ -175,6 +175,9 @@ pub struct Keep {
 
 impl Default for Keep {
     fn default() -> Self {
+        // DECISION(keep-policy): 7 daily, 5 weekly and 12 monthly backups are kept, with a prune
+        // every 7 days (config.json's keep). Alternative: other numbers, or keep all.
+        // User, 2026-12-14.
         Keep {
             daily: 7,
             weekly: 5,
@@ -196,6 +199,9 @@ pub struct Room {
 
 impl Default for Room {
     fn default() -> Self {
+        // DECISION(snapshot-room-margins): with less room than this, no snapshot is made and the
+        // files are read live (config.json's room). Alternative: other numbers, or a snapshot all
+        // the same. User, 2026-12-14.
         Room {
             thin_start_pct: 70,
             thin_stop_pct: 90,

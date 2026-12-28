@@ -178,6 +178,9 @@ pub(crate) fn settle(layout: &Layout, hidden: &mut Hidden) -> Option<(Layout, Ve
         let shown = f.by.as_ref().is_some_and(|c| c.is_union_with(target(e)));
         let from = comes_from(&layout.v, &bare, &seen, e, f.guessed);
         let from = from.filter(|(read, via)| !shown || !read.is_empty() || via.is_some());
+        // DECISION(hidden-disk-restored-where-read): a disk hidden at its place in fstab gets its
+        // files back from where else they were read. Alternative: go by fstab alone, and leave them
+        // out. User, 2026-12-24.
         if let Some((read, via)) = from {
             let stays = stays(&layout.v, e);
             if !stays {

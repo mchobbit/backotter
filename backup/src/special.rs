@@ -51,6 +51,9 @@ pub fn refused(layout: &Value, live: &Live) -> Option<(&'static str, String, &'s
     if let Some(c) = &live.container {
         return Some(("container", format!("a container ({c})"), "not a machine"));
     }
+    // DECISION(unusual-systems-refused): containers, ostree, SteamOS, deepin's immutable system and
+    // the like are refused at setup. Alternative: back up their files, with a warning.
+    // User, 2026-12-14.
     let named: Option<(&'static str, &str, &'static str)> = if deepin {
         Some((
             "deepin",

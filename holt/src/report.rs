@@ -2134,6 +2134,9 @@ fn devices(
     // an opened LUKS container) is theirs: load would find nothing to make
     // it on, and refuse the layout.
     let on_out = |b: &BlockDev, out: &[String]| {
+        // DECISION(only-disk-leaves-out-stacks): --only-disk also leaves out the RAID, LUKS and
+        // pools that are on left-out disks alone. Alternative: keep them, and load refuses the
+        // layout. Default, not asked.
         crate::load::release::bases(&all, &b.name)
             .iter()
             .all(|d| out.contains(d))

@@ -2147,6 +2147,9 @@ case $hrc in
                 die "it can't be built degraded from this backup: the system starts by BIOS ($BIOSBOOT, and it has no EFI partition), but the backup was made on a stick that had started by UEFI, with the disk its boot loader was on missing, and so says UEFI. Start the stick by BIOS (the firmware's legacy or CSM boot), make the backup again and restore that one; nothing was changed"
             [[ ${ESPLEFT[0]-} != lostesp ]] || die "it can't be built degraded: $(esp_gone), and ${ESPLEFT[4]}; nothing was changed"
             echo "Restored from what the backup has, it is built DEGRADED: as it was when the backup was made."
+            # DECISION(degraded-restore): with too few disks, an array or pool is built degraded
+            # once DEGRADED is typed. Alternative: refuse, or restore the files only.
+            # User, 2026-12-08.
             confirm_word "Type DEGRADED to build it degraded (anything else stops, nothing changed): " DEGRADED
             LAYOUT=$WORK/layout-degraded.json BUILT_DEGRADED=yes
             say "built degraded, from the members the backup has"
@@ -2405,6 +2408,9 @@ if [[ -n $x && $BUILT_DEGRADED == yes ]]; then
     [[ ${#ESPLEFT[@]} -eq 0 ]] || why="$(esp_gone), and $why"
     die "it can't be built degraded: $why; nothing was changed"
 elif [[ -n $x ]]; then
+    # DECISION(boot-loader-without-esp): with no EFI partition for the boot loader, the restore is
+    # refused before the erase. Alternative: restore the files, without a boot loader.
+    # User, 2026-12-16.
     die "it can't be restored: load's plan installs the boot loader at $x, but mounts no EFI partition there (its ESP may be on a disk that isn't restored, or not where fstab mounts one), so its boot stage would fail with the disks erased; nothing was changed"
 fi
 # Built degraded, where an ESP may be missing: refused too when load's boot

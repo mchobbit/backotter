@@ -96,6 +96,9 @@ const TAKES_EXTRA: [&str; 3] = ["KDE Linux", "Tiny Hat", "Ubuntu Core"];
 /// tree is: one of those, whose plan refuses to erase them where they are, or
 /// `SteamOS`, whose plan only warns of them (the user's call).
 pub(crate) fn has_extra(v: &Value) -> Option<(&'static str, &'static str)> {
+    // DECISION(steamos-extra-partition): SteamOS: a partition of the user's own beside the system's
+    // gets only a warning, and a restore in place erases it. Alternative: refuse until
+    // --accept-empty, as KDE Linux, Tiny Hat and Ubuntu Core do. User, 2026-12-24.
     let warns = |os: &str| os == "SteamOS";
     crate::covered::tree_of(v).filter(|(os, _)| TAKES_EXTRA.contains(os) || warns(os))
 }
@@ -203,6 +206,9 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
         .collect();
     // (A dump that refused has no disk with the tree.)
     let tree = used.iter().any(|d| of_tree(d));
+    // DECISION(raw-volume-disk-beside-own-tree): where the backup is the system's own tree, a data
+    // disk of which it has only a volume's image is refused until --leave-out-disk. Alternative:
+    // restore the image, and note that the rest comes back empty. User, 2026-12-24.
     let refused = |d: &str| {
         let with = layout.tied_disks(d);
         tree && !with.iter().any(|x| of_tree(x)) && with.iter().any(|x| empty(x))
@@ -1484,6 +1490,9 @@ impl Unbacked {
 
     /// SRC of LAYOUT, mounted nowhere when the dump was made.
     fn unmounted(layout: &Layout, src: &str) -> Self {
+        // DECISION(unmounted-fs-only-copy): a restore in place over a file system that was mounted
+        // nowhere at the backup is refused until --accept-empty; onto other disks there is only a
+        // note. Alternative: always only a note. Default, not asked.
         Self::nowhere(layout, src, "it was mounted nowhere when the dump was made")
     }
 
@@ -1533,6 +1542,9 @@ impl Unbacked {
 
     /// SRC of LAYOUT, if it is an `extra_partition`.
     pub(super) fn beside(layout: &Layout, src: &str) -> Option<Self> {
+        // DECISION(extra-partition-beside-system): KDE Linux, Tiny Hat, Ubuntu Core: a restore in
+        // place that would erase a partition of the user's own is refused until --accept-empty.
+        // Alternative: only warn, as on SteamOS. User, 2026-12-24.
         let at = extra_partition(layout, src)?;
         Some(if at.is_empty() {
             Self::unmounted(layout, src)
@@ -1629,6 +1641,9 @@ fn held_of<'a>(
         let mut held: Vec<_> = held
             .filter_map(|(t, n, is)| Some((t, Ok((format!("/dev/{n}"), is?)))))
             .collect();
+        // DECISION(unread-only-copy): a target that can't be read well enough to tell counts as
+        // holding the only copy, so it is refused until --accept-empty. Alternative: go on with a
+        // warning. User, 2026-12-22.
         if held.is_empty() {
             all.extend(unread.map(|(t, why)| (t, Err(why))));
         }
@@ -2055,6 +2070,8 @@ pub(crate) fn stale_pool_problems(
     }
     let wiped = wiped(layout, sys, system, mapping);
     for z in &built.zfs_stale {
+        // DECISION(stale-same-name-pool): an old exported pool on a target, with an imported pool's
+        // name, is refused until --accept-empty. Alternative: only a note. Default, not asked.
         if opts.accept_empty.contains(&z.dev) || z.guid.is_empty() {
             continue;
         }
@@ -2437,6 +2454,8 @@ impl Builder<'_> {
             .filter(|d| self.opts.accept_empty.contains(d))
             .cloned()
             .collect();
+        // DECISION(pool-not-imported): a ZFS pool that wasn't imported at the backup is refused
+        // until --accept-empty. Alternative: only a note. Default, not asked.
         if asked.is_empty() {
             let dev = on.first().map_or("", String::as_str);
             self.coded(
@@ -2474,6 +2493,9 @@ impl Builder<'_> {
         let Some((os, tree)) = own_tree(&self.layout.v) else {
             return;
         };
+        // DECISION(own-tree-pool): a ZFS pool on the disk of a system that is backed up as its own
+        // tree is refused until --accept-empty. Alternative: make it again empty, with a note.
+        // User, 2026-12-25.
         let kept = kept_pools(self.layout).into_iter().filter(|x| x.made);
         for Kept { text, names, .. } in kept {
             if names.iter().any(|n| self.opts.accept_empty.contains(n)) {
@@ -2499,6 +2521,9 @@ impl Builder<'_> {
             return;
         };
         let out: Vec<String> = others.iter().map(|(n, _)| n.clone()).collect();
+        // DECISION(data-disk-beside-own-tree): where the backup is the system's own tree, a second
+        // disk stops the plan until --leave-out-disk (SteamOS: steamos.rs). Alternative: leave it
+        // out by itself, with a note. User, 2026-12-03.
         let stuck = cant_leave_out(self.layout, &out, &system);
         let text = self.images_text(os, tree, &others, stuck.as_deref());
         let text = text.unwrap_or_else(|| {
@@ -2683,6 +2708,9 @@ impl Builder<'_> {
             && !snapshot()
             && !self.has_files(src, c)
             && !self.volatile(vg, lv);
+        // DECISION(lvm-not-in-backup): a restore in place over a file system on a logical volume
+        // that no backup has is refused until --accept-empty, and may be again after a restore.
+        // Alternative: only a note. User, 2026-12-25.
         is_one.then(|| {
             Unbacked::nowhere(
                 self.layout,
@@ -2823,6 +2851,9 @@ impl Builder<'_> {
     fn partly_mounted(&self, src: &str) -> Option<Unbacked> {
         let parts = covered::only_parts(&self.dumped.v, src, self.is_hidden(src));
         parts.first()?;
+        // DECISION(partly-read-disk): a restore in place over a disk of which only a directory was
+        // mounted at the backup is refused until --accept-empty. Alternative: only a note.
+        // User, 2026-12-25.
         Some(Unbacked {
             dev: src.to_string(),
             mount: fstab_line(self.layout, src).1,

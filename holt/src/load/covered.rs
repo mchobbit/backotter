@@ -393,6 +393,9 @@ impl Builder<'_> {
         // (Of the whole filesystem: NONE is of what was hidden.)
         let devs = covered::devices(v, all[0].0);
         let part = all.iter().any(|(_, c)| c.seen != Seen::Nothing);
+        // DECISION(hidden-fs-only-copy): a restore in place over a file system that another mount
+        // hid at the backup is refused until --accept-empty. Alternative: only a note.
+        // User, 2026-12-24.
         let lack = if part || self.hidden.has_any(v, &devs) {
             Lack::HiddenPart
         } else {

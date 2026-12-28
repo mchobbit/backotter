@@ -542,6 +542,9 @@ impl Builder<'_> {
                     a.comes_back()
                 ));
             } else {
+                // DECISION(boot-area-missing): a boot area that the backup hasn't is refused until
+                // --accept-empty, where the system may not start without it. Alternative: always
+                // only a note. User, 2026-12-22.
                 let again = self.boot_area_again(&a);
                 self.coded(
                     Problem::new(

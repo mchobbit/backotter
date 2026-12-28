@@ -170,63 +170,75 @@ pub fn jfs(src: &dyn ByteSource) -> Option<Content> {
 
 #[cfg(test)]
 pub mod sample {
+    fn put(img: &mut [u8], at: usize, bytes: &[u8]) {
+        img[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// The bytes of TEXT, cut to a field of LEN.
+    fn cut(text: &str, len: usize) -> &[u8] {
+        &text.as_bytes()[..text.len().min(len)]
+    }
+
+    /// A UUID whose bytes count up from FIRST.
+    fn uuid_from(first: u8) -> [u8; 16] {
+        std::array::from_fn(|i| first + i as u8)
+    }
+
     /// An erofs superblock (at 1024) of BLOCKS blocks of `1 << BITS` bytes,
     /// UUID bytes from ID (padded with zeros).
     pub fn erofs(blocks: u32, bits: u8, id: &str) -> Vec<u8> {
-        let mut img = vec![0u8; 8192];
-        img[1024..1028].copy_from_slice(&0xe0f5_e1e2_u32.to_le_bytes());
-        img[1036] = bits;
-        img[1060..1064].copy_from_slice(&blocks.to_le_bytes());
-        let n = id.len().min(16);
-        img[1072..1072 + n].copy_from_slice(&id.as_bytes()[..n]);
+        let mut img = vec![0; 8192];
+        let b = &mut img[1024..];
+        put(b, 0, &0xe0f5_e1e2_u32.to_le_bytes());
+        b[12] = bits;
+        put(b, 36, &blocks.to_le_bytes());
+        put(b, 48, cut(id, 16));
         img
     }
 
     /// A dm-verity hash device's superblock as `veritysetup format` writes
     /// it (version 1, sha256, 4 KiB blocks).
     pub fn verity_hash() -> Vec<u8> {
-        let mut img = vec![0u8; 8192];
-        img[0..8].copy_from_slice(b"verity\0\0");
-        img[8..12].copy_from_slice(&1u32.to_le_bytes());
-        img[12..16].copy_from_slice(&1u32.to_le_bytes());
-        for (i, b) in img[16..32].iter_mut().enumerate() {
-            *b = 0x29 + i as u8;
-        }
-        img[32..38].copy_from_slice(b"sha256");
-        img[64..68].copy_from_slice(&4096u32.to_le_bytes());
-        img[68..72].copy_from_slice(&4096u32.to_le_bytes());
-        img[72..80].copy_from_slice(&848_648_u64.to_le_bytes());
+        // autorewritten
+        let mut img = vec![0; 8192];
+        put(&mut img, 0, b"verity\0\0");
+        put(&mut img, 8, &1u32.to_le_bytes()); // version
+        put(&mut img, 12, &1u32.to_le_bytes()); // hash type
+        put(&mut img, 16, &uuid_from(0x29));
+        put(&mut img, 32, b"sha256");
+        put(&mut img, 64, &4096u32.to_le_bytes()); // data block size
+        put(&mut img, 68, &4096u32.to_le_bytes()); // hash block size
+        put(&mut img, 72, &848_648_u64.to_le_bytes()); // data blocks
         img
     }
 
+    /// A swap area of PAGES 4 KiB pages (at least 1), as mkswap -L LABEL
+    /// leaves it.
     pub fn swap(pages: u32, label: &str) -> Vec<u8> {
-        let mut img = vec![0u8; pages as usize * 4096];
-        img[1024..1028].copy_from_slice(&1u32.to_le_bytes());
-        img[1028..1032].copy_from_slice(&(pages - 1).to_le_bytes());
-        for (i, b) in img[1036..1052].iter_mut().enumerate() {
-            *b = 0xc0 + i as u8;
-        }
-        img[1052..1052 + label.len()].copy_from_slice(label.as_bytes());
-        img[4086..4096].copy_from_slice(b"SWAPSPACE2");
+        let mut img = vec![0; pages as usize * 4096];
+        put(&mut img, 1024, &1u32.to_le_bytes()); // version
+        put(&mut img, 1028, &(pages - 1).to_le_bytes()); // last page
+        put(&mut img, 1036, &uuid_from(0xc0));
+        put(&mut img, 1052, label.as_bytes());
+        put(&mut img, 4086, b"SWAPSPACE2");
         img
     }
 
     /// A JFS superblock at 32 KiB, as mkfs.jfs -L LABEL leaves it (4 KiB
     /// blocks, inline log) and, for version 2, `jfs_tune` -U after it.
     pub fn jfs(version: u32, label: &str) -> Vec<u8> {
-        let mut img = vec![0u8; 0x10000];
-        let b = &mut img[0x8000..0x8100];
-        b[0..4].copy_from_slice(b"JFS1");
-        b[4..8].copy_from_slice(&version.to_le_bytes());
-        b[8..16].copy_from_slice(&262_144_u64.to_le_bytes());
-        b[16..20].copy_from_slice(&4096u32.to_le_bytes());
-        b[24..28].copy_from_slice(&512u32.to_le_bytes());
-        b[36..40].copy_from_slice(&0x0000_0800u32.to_le_bytes());
-        b[101..101 + label.len().min(11)].copy_from_slice(&label.as_bytes()[..label.len().min(11)]);
-        for (i, x) in b[136..152].iter_mut().enumerate() {
-            *x = 0x50 + i as u8;
-        }
-        b[152..152 + label.len().min(16)].copy_from_slice(&label.as_bytes()[..label.len().min(16)]);
+        // autorewritten
+        let mut img = vec![0; 0x10000];
+        let b = &mut img[0x8000..];
+        put(b, 0, b"JFS1");
+        put(b, 4, &version.to_le_bytes());
+        put(b, 8, &262_144_u64.to_le_bytes()); // size, in hardware blocks
+        put(b, 16, &4096u32.to_le_bytes()); // block size
+        put(b, 24, &512u32.to_le_bytes()); // hardware block size
+        put(b, 36, &0x0000_0800u32.to_le_bytes()); // inline log
+        put(b, 101, cut(label, 11)); // version 1's label
+        put(b, 136, &uuid_from(0x50));
+        put(b, 152, cut(label, 16));
         img
     }
 }

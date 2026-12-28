@@ -14,6 +14,7 @@ use crate::tree::others::{self, Facts, OWN_MOUNTS, waited_for};
 use crate::tree::sources::pool_of;
 use bko_holt::disksel::{Here, resolve};
 use bko_holt::mounts::{FstabEntry, Mount, is_layout_mount};
+use bko_holt::report::human;
 use bko_holt::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -196,25 +197,22 @@ fn pool_id(facts: &Facts, ds: &str) -> LeftOutId {
     }
 }
 
-/// `vdb (MODEL, 1 TiB, serial S)`.
+/// Disk D with what is known of it: `vdb (MODEL, 1 TiB, serial S)`.
 pub fn shown(facts: &Facts, d: &str) -> String {
-    let Some(x) = facts.disks.get(d) else {
+    // autorewritten
+    let Some(disk) = facts.disks.get(d) else {
         return d.to_string();
     };
-    let mut parts = Vec::new();
-    if let Some(m) = &x.model {
-        parts.push(m.clone());
-    }
-    if x.size_bytes > 0 {
-        parts.push(bko_holt::report::human(x.size_bytes));
-    }
-    if let Some(s) = &x.serial {
-        parts.push(format!("serial {s}"));
-    }
-    if parts.is_empty() {
+    let size = (disk.size_bytes > 0).then(|| human(disk.size_bytes));
+    let serial = disk.serial.as_ref().map(|s| format!("serial {s}"));
+    let known: Vec<String> = [disk.model.clone(), size, serial]
+        .into_iter()
+        .flatten()
+        .collect();
+    if known.is_empty() {
         d.to_string()
     } else {
-        format!("{d} ({})", parts.join(", "))
+        format!("{d} ({})", known.join(", "))
     }
 }
 
@@ -223,23 +221,21 @@ pub fn shown(facts: &Facts, d: &str) -> String {
 /// two disks here have (two cheap disks, an `NVMe` drive's namespaces, to
 /// each of which udev 257 gives an `ID_SERIAL` of its own).
 fn own_serial(facts: &Facts, d: &str) -> Option<String> {
+    // autorewritten
+    let serials = facts.disks.get(d)?.serials();
     let here: Vec<Here<'_>> = facts
         .disks
         .iter()
-        .map(|(name, x)| Here {
+        .map(|(name, disk)| Here {
             name,
-            serials: x.serials(),
+            serials: disk.serials(),
             parts: Vec::new(),
         })
         .collect();
-    // (The system is read only for a path, which a serial isn't.)
-    let found = |s: &str| resolve(&Sys::host(), "--only-disk", s, &here);
-    facts
-        .disks
-        .get(d)?
-        .serials()
-        .into_iter()
-        .find(|s| serial_ok(s) && found(s).as_deref() == Ok(d))
+    // The system is read only for a path, which a `serial_ok` one isn't.
+    let sys = Sys::host();
+    let finds_d = |s: &str| resolve(&sys, "--only-disk", s, &here).is_ok_and(|found| found == d);
+    serials.into_iter().find(|s| serial_ok(s) && finds_d(s))
 }
 
 /// How config.json records disk D (each run's `--only-disk`): its serial;
@@ -247,31 +243,28 @@ fn own_serial(facts: &Facts, d: &str) -> Option<String> {
 /// kernel name can change when disks are added or moved; bko-holt's
 /// `--only-disk` takes both).
 pub fn record_id(d: &Disk) -> (String, Option<String>) {
-    match &d.serial {
-        Some(s) => (s.clone(), None),
-        None => (
-            d.name.clone(),
-            Some(format!(
-                "{} has no serial{}: recorded by its kernel name {}, which can change when disks are added or moved (run setup again then)",
-                d.shown,
-                if d.serials.is_empty() {
-                    ""
-                } else {
-                    " of its own"
-                },
-                d.name
-            )),
-        ),
+    // autorewritten
+    if let Some(serial) = &d.serial {
+        return (serial.clone(), None);
     }
+    let of_its_own = if d.serials.is_empty() {
+        ""
+    } else {
+        " of its own"
+    };
+    let line = format!(
+        "{} has no serial{of_its_own}: recorded by its kernel name {}, which can change when disks are added or moved (run setup again then)",
+        d.shown, d.name
+    );
+    (d.name.clone(), Some(line))
 }
 
 /// A serial `--only-disk` can be given: printable (a space in it too), and
 /// not one it would take for a path.
 fn serial_ok(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
+    (1..=128).contains(&s.len())
         && !s.starts_with('/')
-        && s.chars().all(|c| c == ' ' || c.is_ascii_graphic())
+        && s.bytes().all(|b| matches!(b, b' '..=b'~'))
 }
 
 /// What one disk's answer was.

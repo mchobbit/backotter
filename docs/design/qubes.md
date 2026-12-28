@@ -680,6 +680,9 @@ references are to files and functions.
   snapshot, a volatile volume; nor a pool's with an imported one's name
   (a warning of its own says it). (The rescue stick's backup stops before its
   dump: `source open` refuses a filesystem nothing mounts, `uncovered`.)
+  On a system whose backup is its own partitions (KDE Linux, SteamOS and
+  others) it doesn't say to mount one and back up again, which gets it into
+  no backup there, but to back it up another way.
 - **Thin usage** (`thin_usage`): `data_used_bytes` and
   `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,
   from one bare `dmsetup status` (one per device if that fails). Every

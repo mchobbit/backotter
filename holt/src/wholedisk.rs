@@ -492,9 +492,21 @@ pub(crate) fn warn_unstarted(sys: &Sys, devs: &[Dev], is_said: impl Fn(&str) -> 
     arrays.retain(|(_, on)| !on.iter().any(|d| is_said(d)));
     for (a, on) in arrays {
         sys.warn(format!(
-            "{a}: an md array that is assembled but not started (on {}): this dump has neither it nor what is on it, and a restore makes neither; if that is what is wanted, start it (`mdadm --run /dev/{a}`) and dump again",
-            on.join(", ")
+            "{a}: an md array that is assembled but not started (on {}): this dump has neither it nor what is on it, and a restore makes neither; {}",
+            on.join(", "),
+            again(sys, &format!("start it (`mdadm --run /dev/{a}`)"))
         ));
+    }
+}
+
+/// What to do for an md array that the dump lacks: HOW to start it, then dump
+/// again; but where the backup is the system's own partitions, that gets it
+/// into none.
+fn again(sys: &Sys, how: &str) -> String {
+    if crate::report::has_own_tree(sys) {
+        format!("if it holds data, {}", crate::load::unbacked::ANOTHER_WAY)
+    } else {
+        format!("if that is what is wanted, {how} and dump again")
     }
 }
 
@@ -542,7 +554,8 @@ fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content],
                 "{on}: {it_is}, so a restore makes nothing of it; if it belongs in that array, put it back there and dump again"
             )),
             None if member(found) => sys.warn(format!(
-                "{on}: its array isn't running, so this dump has neither the array nor what is on it, and a restore makes neither; if that is what is wanted, start it and dump again"
+                "{on}: its array isn't running, so this dump has neither the array nor what is on it, and a restore makes neither; {}",
+                again(sys, "start it")
             )),
             // (`Builder::closed_luks_note` says so at the restore.)
             None if closed => sys.warn(format!(

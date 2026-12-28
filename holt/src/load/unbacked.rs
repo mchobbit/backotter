@@ -144,6 +144,11 @@ pub(crate) fn own_tree_id(id: Option<&str>) -> bool {
     id.is_some_and(|id| ids.contains(&id))
 }
 
+/// What the dump says to do for a filesystem on another disk of such a system:
+/// mounting it, or starting what it is on, gets it into no backup.
+pub(crate) const ANOTHER_WAY: &str =
+    "back it up another way, as the backup of this system is its own partitions only";
+
 /// The devices the backup's sources are on (`storage.backup_sources`'
 /// `device`s).
 pub(crate) fn source_devices(layout: &Layout) -> Vec<String> {
@@ -656,7 +661,7 @@ fn under(layout: &Layout, src: &str) -> Vec<String> {
 /// Whether SRC is a disk or partition of the disk that the tree of a system is
 /// on that has partitions of the user's own beside it (`has_extra`), or what
 /// is on one, however many layers up.
-fn on_the_trees_disk(layout: &Layout, src: &str) -> bool {
+pub(crate) fn on_the_trees_disk(layout: &Layout, src: &str) -> bool {
     if has_extra(&layout.v).is_none() {
         return false;
     }

@@ -2813,7 +2813,9 @@ fn no_esp(e: &mounts::FstabEntry) -> String {
 /// BESIDE (`beside_own_tree`): a partition or LV of the user's own there is
 /// said whatever it holds, NTFS, exFAT or another system's ESP too, and
 /// mounting it doesn't get it into the backup.  What load makes nothing of
-/// there is load/apart.rs's (`dumped`).
+/// there is load/apart.rs's (`dumped`).  On another disk of such a system
+/// mounting it doesn't help either (`apart`); it does for what is on the
+/// tree's own disk and isn't BESIDE it, the system's ESP.
 /// SEEDS (`built_on_seeds`): a mounted btrfs shows the files on its seeds.
 fn warn_unmounted<'a>(
     sys: &Sys,
@@ -2824,10 +2826,11 @@ fn warn_unmounted<'a>(
     beside: Option<&crate::load::layout::Layout>,
     seeds: &BTreeMap<String, Vec<btrfs::Seed>>,
 ) -> Vec<&'a Value> {
-    use crate::load::unbacked::FILLED;
+    use crate::load::unbacked::{ANOTHER_WAY, FILLED, on_the_trees_disk};
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let own_tree = has_own_tree(sys);
     // Whether `no_esp` is said of an ESP that fstab has at /boot.
-    let no_esp_said = !has_own_tree(sys) && !mounts.iter().any(|m| m.target == "/boot");
+    let no_esp_said = !own_tree && !mounts.iter().any(|m| m.target == "/boot");
     let mut lvs: Vec<&Value> = Vec::new();
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
@@ -2968,10 +2971,12 @@ fn warn_unmounted<'a>(
         } else {
             "a restore makes it anew, empty"
         };
-        let todo = extra.map_or_else(
-            || "if it holds data, mount it and dump and back up again, or back it up another way".into(),
-            |(_, todo)| todo,
-        );
+        let apart = own_tree && !beside.is_some_and(|l| on_the_trees_disk(l, name(x).as_str()));
+        let todo = match extra {
+            Some((_, todo)) => todo,
+            None if apart => format!("if it holds data, {ANOTHER_WAY}"),
+            None => "if it holds data, mount it and dump and back up again, or back it up another way".into(),
+        };
         sys.warn(format!(
             "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; {todo}"
         ));
@@ -2993,9 +2998,12 @@ fn said(sys: &Sys, ty: &str, esp: bool, file: &str, options: &[&str]) -> bool {
                 || (at == "/boot" && (esp || crate::boot::is_gentoo(sys)))))
 }
 
-/// Whether the backup of this system is its own tree, by its os-release.
-fn has_own_tree(sys: &Sys) -> bool {
-    let os = crate::osrel::read(sys);
+/// Whether the backup of this system is its own tree, by its os-release: for
+/// `EasyOS` and Puppy the one that the dump makes, as theirs is another's.
+pub(crate) fn has_own_tree(sys: &Sys) -> bool {
+    let os = crate::easyos::live_os(sys)
+        .or_else(|| crate::puppy::live_os(sys))
+        .or_else(|| crate::osrel::read(sys));
     crate::load::unbacked::own_tree_id(os.as_ref().and_then(|o| o.get("ID")))
 }
 

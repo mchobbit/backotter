@@ -10,9 +10,10 @@
 //! Pure: the facts are gathered by the host.
 
 use crate::config::{LeftOut, LeftOutId};
-use crate::tree::others::{Facts, OWN_MOUNTS, waited_for};
+use crate::tree::others::{self, Facts, OWN_MOUNTS, waited_for};
 use crate::tree::sources::pool_of;
 use bko_holt::disksel::{Here, resolve};
+use bko_holt::mounts::{FstabEntry, Mount, is_layout_mount};
 use bko_holt::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,7 +36,7 @@ pub struct Fs {
 /// What setup does with a disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
-    /// The system needs it: recorded, can't be left out.
+    /// The system needs it (why): recorded, can't be left out.
     Needed(String),
     /// Another internal disk: recorded, or its file systems left out.
     Ask,
@@ -57,6 +58,134 @@ pub struct Disk {
     pub fss: Vec<Fs>,
 }
 
+/// The disks of FACTS that hold a file system the system mounts or fstab
+/// mounts at boot, each with its file systems, in kernel-name order; and
+/// the needed disks NEEDED (kernel name, why) among them, or added when
+/// no such file system is found on them.  The tool's own mounts are left
+/// out, and so is TARGET's file system (a local target, by UUID).
+pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) -> Vec<Disk> {
+    // autorewritten
+    let mut found = Found {
+        facts,
+        target,
+        by_disk: BTreeMap::new(),
+        seen: BTreeSet::new(),
+    };
+    // The mounts first: what is both mounted and in fstab is named by its
+    // mount.
+    for m in &facts.mounts {
+        if is_layout_mount(m) && !is_own_mount(m) {
+            let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
+            found.add(&m.target, &m.fstype, &m.source, &devs, false);
+        }
+    }
+    let waited: Vec<(&FstabEntry, Vec<String>)> = facts
+        .fstab
+        .iter()
+        .filter(|e| waited_for(e))
+        .map(|e| (e, facts.devices(&e.vfstype, &e.spec, None)))
+        .collect();
+    for (e, devs) in &waited {
+        let what = format!("fstab's {}", e.file);
+        found.add(&what, &e.vfstype, &e.spec, devs, true);
+    }
+
+    let mut by_disk = found.by_disk;
+    for (d, _) in needed {
+        by_disk.entry(d.clone()).or_default();
+    }
+    let fstab_disks: BTreeSet<String> = waited
+        .iter()
+        .flat_map(|(_, devs)| facts.disks_under(devs))
+        .collect();
+    // Internal, whatever sysfs says, when the boot waits for it.
+    let is_internal = |d: &str| {
+        let built_in = |x: &others::Disk| !(x.removable || x.usb || x.sd);
+        fstab_disks.contains(d) || facts.disks.get(d).is_some_and(built_in)
+    };
+    by_disk
+        .into_iter()
+        .map(|(name, fss)| Disk {
+            shown: shown(facts, &name),
+            serials: facts
+                .disks
+                .get(&name)
+                .map(others::Disk::serials)
+                .unwrap_or_default(),
+            serial: own_serial(facts, &name),
+            role: match needed.iter().find(|(d, _)| *d == name) {
+                Some((_, why)) => Role::Needed(why.clone()),
+                None if is_internal(&name) => Role::Ask,
+                None => Role::Removable,
+            },
+            // Copied, so that a disk's rows lie together in memory: every
+            // answer is compared with each of them.
+            fss: fss.clone(),
+            name,
+        })
+        .collect()
+}
+
+/// Whether M is `OWN_MOUNTS` or under it.
+fn is_own_mount(m: &Mount) -> bool {
+    m.target
+        .strip_prefix(OWN_MOUNTS)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// The file systems `survey` has found.
+struct Found<'a> {
+    facts: &'a Facts,
+    target: Option<&'a str>,
+    /// Each disk's, in the order found.
+    by_disk: BTreeMap<String, Vec<Fs>>,
+    /// Each disk with the key of every file system listed on it.
+    seen: BTreeSet<(String, String)>,
+}
+
+impl Found<'_> {
+    /// Lists the file system WHAT, of FSTYPE from SOURCE on block devices
+    /// DEVS, on each disk under them, once; the target's isn't listed.
+    fn add(&mut self, what: &str, fstype: &str, source: &str, devs: &[String], waited_for: bool) {
+        // autorewritten
+        let uuid = devs.iter().find_map(|d| self.facts.uuid_of.get(d));
+        let is_target = |u: &String| self.target.is_some_and(|t| u.eq_ignore_ascii_case(t));
+        if uuid.is_some_and(is_target) {
+            return;
+        }
+        // One mounted at several places is listed once, but each dataset of
+        // a pool for itself.
+        let (id, key) = if fstype == "zfs" {
+            let key = format!("zfs:{}:{what}", pool_of(source));
+            (Some(pool_id(self.facts, source)), key)
+        } else if let Some(u) = uuid {
+            let key = format!("uuid:{}", u.to_lowercase());
+            (Some(LeftOutId::Uuid(u.clone())), key)
+        } else {
+            (None, format!("dev:{}", devs.join(",")))
+        };
+        let fs = Fs {
+            what: what.to_string(),
+            fstype: fstype.to_string(),
+            source: source.to_string(),
+            id,
+            waited_for,
+        };
+        for d in self.facts.disks_under(devs) {
+            let listed = self.by_disk.entry(d.clone()).or_default();
+            if self.seen.insert((d, key.clone())) {
+                listed.push(fs.clone());
+            } else if waited_for && fs.id.is_some() {
+                // fstab's line for a file system already listed mounted:
+                // it says whether the boot waits for it.
+                if let Some(first) = listed.iter_mut().find(|f| f.id == fs.id) {
+                    first.waited_for = true;
+                }
+            }
+        }
+    }
+}
+
 /// What the pool of dataset DS is left out by: its GUID, or its name when
 /// `zpool` gave none.
 fn pool_id(facts: &Facts, ds: &str) -> LeftOutId {
@@ -65,116 +194,6 @@ fn pool_id(facts: &Facts, ds: &str) -> LeftOutId {
         Some(guid) => LeftOutId::Pool { name, guid },
         None => LeftOutId::Dataset(name),
     }
-}
-
-/// The disks of FACTS that hold a file system the system mounts or fstab
-/// mounts at boot, each with its file systems, in kernel-name order; and
-/// the needed disks NEEDED (kernel name, why) among them, or added when
-/// no such file system is found on them.  The tool's own mounts are left
-/// out, and so is TARGET's file system (a local target, by UUID).
-pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) -> Vec<Disk> {
-    let fstab_disks: BTreeSet<String> = facts
-        .fstab
-        .iter()
-        .filter(|e| waited_for(e))
-        .flat_map(|e| facts.disks_under(&facts.devices(&e.vfstype, &e.spec, None)))
-        .collect();
-    let mut by_disk: BTreeMap<String, Vec<Fs>> = BTreeMap::new();
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut add = |what: String, fstype: &str, source: &str, devs: &[String], waited: bool| {
-        if devs.is_empty() {
-            return;
-        }
-        let uuid = devs.iter().find_map(|d| facts.uuid_of.get(d)).cloned();
-        if target.is_some_and(|t| uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(t))) {
-            return;
-        }
-        let id = if fstype == "zfs" {
-            Some(pool_id(facts, source))
-        } else {
-            uuid.map(LeftOutId::Uuid)
-        };
-        let key = match &id {
-            Some(LeftOutId::Dataset(p) | LeftOutId::Pool { name: p, .. }) => {
-                format!("zfs:{p}:{what}")
-            }
-            Some(
-                LeftOutId::Uuid(u) | LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. },
-            ) => {
-                format!("uuid:{}", u.to_lowercase())
-            }
-            None => format!("dev:{}", devs.join(",")),
-        };
-        for d in facts.disks_under(devs) {
-            if !seen.insert((d.clone(), key.clone())) {
-                // fstab's line for a file system already listed mounted:
-                // it says whether the boot waits for it.
-                if waited {
-                    if let Some(f) = by_disk
-                        .get_mut(&d)
-                        .and_then(|v| v.iter_mut().find(|f| f.id == id && id.is_some()))
-                    {
-                        f.waited_for = true;
-                    }
-                }
-                continue;
-            }
-            by_disk.entry(d).or_default().push(Fs {
-                what: what.clone(),
-                fstype: fstype.to_string(),
-                source: source.to_string(),
-                id: id.clone(),
-                waited_for: waited,
-            });
-        }
-    };
-    for m in &facts.mounts {
-        if !bko_holt::mounts::is_layout_mount(m)
-            || m.target == OWN_MOUNTS
-            || m.target.starts_with(&format!("{OWN_MOUNTS}/"))
-        {
-            continue;
-        }
-        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
-        add(m.target.clone(), &m.fstype, &m.source, &devs, false);
-    }
-    for e in facts.fstab.iter().filter(|e| waited_for(e)) {
-        let devs = facts.devices(&e.vfstype, &e.spec, None);
-        add(
-            format!("fstab's {}", e.file),
-            &e.vfstype,
-            &e.spec,
-            &devs,
-            true,
-        );
-    }
-    let mut names: BTreeSet<String> = by_disk.keys().cloned().collect();
-    names.extend(needed.iter().map(|(d, _)| d.clone()));
-    names
-        .into_iter()
-        .map(|name| {
-            let x = facts.disks.get(&name);
-            let role = match needed.iter().find(|(d, _)| *d == name) {
-                Some((_, why)) => Role::Needed(why.clone()),
-                None if fstab_disks.contains(&name)
-                    || x.is_some_and(|x| !(x.removable || x.usb || x.sd)) =>
-                {
-                    Role::Ask
-                }
-                None => Role::Removable,
-            };
-            Disk {
-                shown: shown(facts, &name),
-                serials: x
-                    .map(crate::tree::others::Disk::serials)
-                    .unwrap_or_default(),
-                serial: own_serial(facts, &name),
-                fss: by_disk.get(&name).cloned().unwrap_or_default(),
-                role,
-                name,
-            }
-        })
-        .collect()
 }
 
 /// `vdb (MODEL, 1 TiB, serial S)`.

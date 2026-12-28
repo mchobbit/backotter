@@ -1,13 +1,14 @@
 //! `/run/backotter/hooks-pending` (docs/design/bko-backup.md, Run steps 1,
 //! 5 and 7): the `post` of every hook whose `pre` was started and whose
-//! `post` hasn't run yet, written before the `pre` starts and rewritten as
+//! `post` hasn't run yet.  Written before the `pre` starts and rewritten as
 //! each `post` ends, so a run killed in between (SIGKILL, a crash) leaves
 //! them for the next run's preflight to run first.  In `/run`: a reboot
-//! clears it, and the services it was for start afresh with it.  While a
-//! `pre` runs, its process group is in it too (its `post`'s entry, or one
-//! of its own for a hook with no `post`), so the next run ends what a
-//! killed run's `pre` left running before anything else; once the `pre`
-//! ended, its group is struck (what it left then is for its `post`).
+//! clears it, and the services it was for start afresh with it.
+//!
+//! While a `pre` runs, its process group is in it too (in its `post`'s
+//! entry, or in one of its own for a hook with no `post`), so the next run
+//! ends what a killed run's `pre` left running before anything else.  Once
+//! the `pre` ended, its group is struck: what it left then is for its `post`.
 //!
 //! ```json
 //! {"format": "bko-backup-hooks-pending", "schema": 1,
@@ -16,12 +17,13 @@
 //!             "group": {"pgid": 4242, "start": 123456}}, ...]}
 //! ```
 //!
-//! In the order the `pre`s started (the `post`s run in reverse).  Root's
-//! (the run's user's), 0600, in a folder only it can write, never through a
-//! link: each write a new file synced and renamed over the old, the folder
-//! synced (state.rs's `write_file`); the last `post` run removes it.  A
-//! file that isn't so, or doesn't parse, is never run: the run stops and
-//! names it.
+//! In the order the `pre`s started (the `post`s run in reverse).
+//!
+//! What it holds is run as root, so it is root's (the run's user's), 0600,
+//! in a folder only it can write, never through a link.  Each write is a new
+//! file synced and renamed over the old, the folder synced (state.rs's
+//! `write_file`); the last `post` run removes it.  A file that isn't so, or
+//! doesn't parse, is never run: the run stops and names it.
 
 use super::exec::Group;
 use crate::config;
@@ -31,7 +33,7 @@ use std::path::Path;
 
 pub const FORMAT: &str = "bko-backup-hooks-pending";
 pub const SCHEMA: u64 = 1;
-/// The biggest file read.
+/// The biggest file read, in bytes.
 pub const MAX: u64 = 1 << 20;
 
 /// One `post` owed, or a `pre` running.
@@ -49,32 +51,29 @@ pub struct Entry {
 
 /// The file's text for ENTRIES.
 pub fn render(entries: &[Entry]) -> String {
-    let list: Vec<Value> = entries
-        .iter()
-        .map(|e| {
-            Obj::new()
-                .set("name", e.name.as_str())
-                .set_some("post", e.post.clone().map(Value::from))
-                .set("timeout_s", e.timeout_s)
-                .set("run", e.run.as_str())
-                .set_some(
-                    "group",
-                    e.group.map(|g| {
-                        Obj::new()
-                            .set("pgid", u64::from(g.pgid.unsigned_abs()))
-                            .set("start", g.start)
-                            .build()
-                    }),
-                )
-                .build()
-        })
-        .collect();
+    let hooks: Vec<Value> = entries.iter().map(entry_json).collect();
     Obj::new()
         .set("format", FORMAT)
         .set("schema", SCHEMA)
-        .set("hooks", list)
+        .set("hooks", hooks)
         .build()
         .pretty()
+}
+
+fn entry_json(e: &Entry) -> Value {
+    // autorewritten
+    let group = e.group.map(|g| {
+        Obj::new()
+            .set("pgid", g.pgid.unsigned_abs())
+            .set("start", g.start)
+    });
+    Obj::new()
+        .set("name", &e.name)
+        .set_some("post", e.post.clone())
+        .set("timeout_s", e.timeout_s)
+        .set("run", &e.run)
+        .set_some("group", group)
+        .build()
 }
 
 /// TEXT, the file's contents.  Each entry is checked as config.json's

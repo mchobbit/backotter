@@ -1,30 +1,38 @@
 use super::*;
 use crate::load::commands::tests::fakes;
-use crate::load::shtools;
+use crate::load::{jsonout, shtools};
 use crate::testutil::TempDir;
 
-const HEX: &str = "7b40aec268a7440f8f89a54fd4e78c25";
 const UUID: &str = "7b40aec2-68a7-440f-8f89-a54fd4e78c25";
+const HEX: &str = "7b40aec268a7440f8f89a54fd4e78c25";
 const LV: &str = "LVM-GI1a3evCGLjCRqZ3TLdlm24hMB09zjnerzGZRXs18Jz2qb7Cn6nj20Q2dny8ce5p";
+/// vgcfgrestore's arguments before the group.
+const ARGS: &str = "--devices /dev/mapper/x --file /run/x.vg";
+
+fn opened(name: &str, uuid: Option<&str>) -> Opened {
+    Opened {
+        name: name.into(),
+        uuid: uuid.map(Into::into),
+    }
+}
+
+/// VG's vgcfgrestore as a step of its own.
+fn plain(vg: &str) -> Cmd {
+    let command = format!("vgcfgrestore {ARGS} {vg}");
+    Cmd::new(&command.split(' ').collect::<Vec<_>>())
+}
 
 /// VG's step with the mappings NAMES open (each of the container UUID).
 fn step(vg: &str, names: &[&str]) -> Cmd {
-    let opened: Vec<Opened> = names
-        .iter()
-        .map(|n| Opened { name: (*n).to_string(), uuid: Some(UUID.into()) })
-        .collect();
+    let opened: Vec<Opened> = names.iter().map(|n| opened(n, Some(UUID))).collect();
     restore_step(&opened, vg, plain(vg))
-}
-
-fn plain(vg: &str) -> Cmd {
-    Cmd::new(&["vgcfgrestore", "--devices", "/dev/mapper/x", "--file", "/run/x.vg", vg])
 }
 
 /// The group in a name, as libdevmapper's `_unquote` reads it: hyphens
 /// doubled in VG and LV names, one alone between the two.
 #[test]
 fn the_group_lvm_reads_in_a_name() {
-    // autoreviewed: original kept
+    // autorewritten
     for (dm, vg) in [
         ("lvmlmde", "lvmlmde"),
         ("lvmlmde-root", "lvmlmde"),
@@ -39,12 +47,36 @@ fn the_group_lvm_reads_in_a_name() {
         ("a-", "a-"),
         ("a--", "a-"),
         ("a---", "a--"),
+        ("-", "-"),
         ("-x", ""),
         ("luks-7b40aec2-68a7", "luks"),
         ("vg0_crypt", "vg0_crypt"),
+        (r"a\x20b-x", r"a\x20b"),
         ("", ""),
     ] {
         assert_eq!(lvm_reads(dm), vg, "{dm}");
+    }
+    for (vg, dm) in [("vg0", "vg0"), ("my-vg", "my--vg"), ("a--b-", "a----b--")] {
+        assert_eq!(dm_vg(vg), dm);
+        assert_eq!(lvm_reads(dm), vg);
+        assert_eq!(lvm_reads(&format!("{dm}-root")), vg);
+    }
+}
+
+/// The UUID as luksFormat writes it and as the source has it, each once.  One
+/// that the dump couldn't read, or that isn't one, leaves the name to go by.
+#[test]
+fn how_a_mappings_line_begins() {
+    // autorewritten
+    let lines = |uuid| opened("x", uuid).lines();
+    let of = |hex: &str| ["1", "2"].map(|v| format!("x/CRYPT-LUKS{v}-{hex}-"));
+    assert_eq!(lines(Some(UUID)), of(HEX));
+
+    let (mixed, mixed_hex) = (UUID.replace('b', "B"), HEX.replace('b', "B"));
+    assert_eq!(lines(Some(&mixed)), [of(HEX), of(&mixed_hex)].concat());
+
+    for unknown in [None, Some(""), Some(HEX), Some(&UUID[1..])] {
+        assert_eq!(lines(unknown), ["x/CRYPT-LUKS"], "{unknown:?}");
     }
 }
 
@@ -52,7 +84,7 @@ fn the_group_lvm_reads_in_a_name() {
 /// vgcfgrestore's own words are in it as they were.
 #[test]
 fn only_a_like_name_changes_the_step() {
-    // autoreviewed: original kept
+    // autorewritten
     for (vg, name) in [
         ("vg0", "cryptroot"),
         ("vg0", "vg0_crypt"),
@@ -73,56 +105,133 @@ fn only_a_like_name_changes_the_step() {
         ("a-", "a-"),
     ] {
         let c = step(vg, &["cryptswap", name]);
-        assert_eq!(vgcfgrestore_of(&c), Some(&plain(vg).argv[..]), "{vg} {name}");
-        assert_eq!(c.argv.last().unwrap(), vg);
-        assert_eq!(crate::load::jsonout::program_of(&c).as_deref(), Some("vgcfgrestore"));
+        let restore = plain(vg).argv;
+        assert_eq!(vgcfgrestore_of(&c), Some(&restore[..]), "{vg} {name}");
+        assert_eq!(jsonout::program_of(&c).as_deref(), Some("vgcfgrestore"));
         assert_eq!(shtools::needed(&c), ["dmsetup", "vgcfgrestore"]);
         shtools::assert_declared(&c, "rustic-bko");
-        assert!(!c.argv.iter().any(|a| a.contains("cryptswap")), "{:?}", c.argv);
         // The plan says why, and shows vgcfgrestore as it is run.
         let shown = c.shell();
-        assert!(shown.contains(&format!("takes the LUKS mapping {name}, opened above")), "{shown}");
-        assert!(shown.contains(&format!(" --run vgcfgrestore --devices /dev/mapper/x --file /run/x.vg {vg}\n")), "{shown}");
+        assert!(!shown.contains("cryptswap"), "{shown}");
+        let why = format!("takes the LUKS mapping {name}, opened above");
+        assert!(shown.contains(&why), "{shown}");
+        let run = format!(" --run {}\n", restore.join(" "));
+        assert!(shown.contains(&run), "{shown}");
     }
 }
 
-/// The step run by sh, with DEVICES (`NAME/UUID` lines; None: dmsetup
-/// fails) there: vgcfgrestore's arguments, or what refused it.
-fn run(c: &Cmd, devices: Option<&[String]>) -> Result<String, String> {
-    run_dmsetup(c, devices.unwrap_or_default(), i32::from(devices.is_none()))
+/// The whole step, for two mappings by such names and one by another: of
+/// vgcfgrestore's own step it has the command alone.
+#[test]
+fn the_step_with_like_names() {
+    // autorewritten
+    let mappings = [
+        opened("my--vg-b", None),
+        opened("cryptroot", None),
+        opened("my--vg", Some(UUID)),
+    ];
+    let restore = Cmd {
+        env: vec![("LC_ALL".into(), "C".into())],
+        ..plain("my-vg").why("the metadata")
+    };
+    let args = format!(
+        "my-vg my--vg my--vg-b/CRYPT-LUKS my--vg/CRYPT-LUKS1-{HEX}- my--vg/CRYPT-LUKS2-{HEX}- \
+         --run vgcfgrestore {ARGS} my-vg"
+    );
+    let args: Vec<&str> = args.split(' ').collect();
+    let expected = Cmd::script(SCRIPT, &args).why(
+        "volume group my-vg: vgcfgrestore goes by the name and takes the LUKS mapping \
+         my--vg-b, my--vg, opened above, for an active logical volume of my-vg; it is told to \
+         go on (--yes) only when nothing else by such a name is there, so no real one",
+    );
+    assert_eq!(restore_step(&mappings, "my-vg", restore), expected);
 }
 
-/// The same with a dmsetup that lists DEVICES and exits STATUS.
-fn run_dmsetup(c: &Cmd, devices: &[String], status: i32) -> Result<String, String> {
-    // autoreviewed: original kept
+/// The command is vgcfgrestore's by that very name, first in the step or
+/// behind the first `--run` of this script, not of another.
+#[test]
+fn whose_command_is_vgcfgrestore() {
+    // autorewritten
+    let run = ["vg0", "vg0", "--run", "vgcfgrestore", "vg0"];
+    for (c, command) in [
+        (Cmd::new(&["vgcfgrestore", "vg0"]), Some("vgcfgrestore vg0")),
+        (Cmd::new(&["vgcfgrestore"]), Some("vgcfgrestore")),
+        (Cmd::new(&["/sbin/vgcfgrestore", "vg0"]), None),
+        (Cmd::new(&["lvs", "vgcfgrestore"]), None),
+        (Cmd::default(), None),
+        (Cmd::script(SCRIPT, &run), Some("vgcfgrestore vg0")),
+        (Cmd::script(SCRIPT, &run[2..]), Some("vgcfgrestore vg0")),
+        (Cmd::script(SCRIPT, &run[..3]), None),
+        (Cmd::script(SCRIPT, &run[3..]), None),
+        (Cmd::script(SCRIPT, &["--run", "lvs", "vgcfgrestore"]), None),
+        (Cmd::script("exec \"$@\"", &run), None),
+        // A group called `--run`, which LVM refuses: the first one counts.
+        (Cmd::script(SCRIPT, &[&["--run"], &run[1..]].concat()), None),
+    ] {
+        let found = vgcfgrestore_of(&c).map(|argv| argv.join(" "));
+        assert_eq!(found.as_deref(), command, "{:?}", c.argv);
+    }
+}
+
+/// dmsetup's line for the mapping NAME of the container UUID.
+fn luks(name: &str) -> String {
+    format!("{name}/CRYPT-LUKS2-{HEX}-{name}")
+}
+
+/// The same for an LV.
+fn lv(name: &str) -> String {
+    format!("{name}/{LV}")
+}
+
+/// The step run by sh, with a dmsetup that lists DEVICES (`NAME/UUID` lines)
+/// and exits STATUS: vgcfgrestore's arguments, or what refused it.
+fn run(c: &Cmd, devices: &[String], status: i32) -> Result<String, String> {
+    // autorewritten
     let dir = TempDir::new("vgname");
     let root = dir.path().to_str().unwrap();
-    let args = "[ \"$*\" = '--manglename none info -c --noheadings --separator / -o name,uuid' ] || exit 99";
-    let list: String = devices.iter().map(|x| format!("{x}\n")).collect();
-    std::fs::write(format!("{root}/list"), list).unwrap();
+    std::fs::write(format!("{root}/list"), devices.join("\n")).unwrap();
+    let args = "--manglename none info -c --noheadings --separator / -o name,uuid";
+    let dmsetup = format!("[ \"$*\" = '{args}' ] || exit 99; cat {root}/list; exit {status}");
+    let vgcfgrestore = format!("echo \"$PPID $*\" > {root}/ran; exit 5");
     let bin = fakes(
         dir.path(),
-        &[
-            ("dmsetup", format!("{args}; cat {root}/list; exit {status}")),
-            ("vgcfgrestore", format!("echo \"$*\" > {root}/ran; exit 5")),
-        ],
+        &[("dmsetup", dmsetup), ("vgcfgrestore", vgcfgrestore)],
     );
     let out = std::process::Command::new(&c.argv[0])
         .args(&c.argv[1..])
         .env("PATH", format!("{bin}:/usr/bin:/bin"))
+        .current_dir(root)
         .output()
         .unwrap();
-    match std::fs::read_to_string(format!("{root}/ran")) {
-        // Its status is the step's.
-        Ok(ran) => {
-            assert_eq!(out.status.code(), Some(5));
-            Ok(ran.trim_end().into())
-        }
-        Err(_) => {
-            assert_eq!(out.status.code(), Some(1));
-            Err(String::from_utf8(out.stderr).unwrap())
-        }
-    }
+    let Ok(ran) = std::fs::read_to_string(format!("{root}/ran")) else {
+        assert_eq!(out.status.code(), Some(1));
+        return Err(String::from_utf8(out.stderr).unwrap());
+    };
+    // It is the step's own process, its status the step's.
+    assert_eq!(out.status.code(), Some(5));
+    let (parent, args) = ran.trim_end().split_once(' ').unwrap();
+    assert_eq!(parent, std::process::id().to_string());
+    Ok(args.into())
+}
+
+/// VG's vgcfgrestore as it is, so that LVM asks.
+fn asking(vg: &str) -> String {
+    format!("{ARGS} {vg}")
+}
+
+/// The same with --yes.
+fn with_yes(vg: &str) -> String {
+    format!("{ARGS} {vg} --yes")
+}
+
+/// What the step for VG says when DEVICE stops it.
+fn stopped_by(device: &str, vg: &str) -> String {
+    format!(
+        "volume group {vg}: the device-mapper device {device} is there, an active logical \
+         volume of a group of this name or something else LVM takes for one, so its metadata \
+         is not written: deactivate it (vgchange --activate n {vg}, or dmsetup remove), then \
+         run assemble again\n"
+    )
 }
 
 /// --yes only when load's own mapping is all that LVM can take for a volume
@@ -130,23 +239,37 @@ fn run_dmsetup(c: &Cmd, devices: &[String], status: i32) -> Result<String, Strin
 /// there, and with no list of the devices LVM asks by itself.
 #[test]
 fn yes_only_over_loads_own_mapping() {
-    // autoreviewed: original kept
-    const BARE: &str = "--devices /dev/mapper/x --file /run/x.vg";
-    let luks = |name: &str| format!("{name}/CRYPT-LUKS2-{HEX}-{name}");
-    let lv = |name: &str| format!("{name}/{LV}");
-    let all = |x: &[String]| x.to_vec();
-    for (vg, name) in [("lvmlmde", "lvmlmde"), ("my-vg", "my--vg-crypt"), ("a-", "a-"), ("vg0", r"vg0-gro\xc3\x9f")] {
+    // autorewritten
+    for (vg, name) in [
+        ("lvmlmde", "lvmlmde"),
+        ("my-vg", "my--vg-crypt"),
+        ("a-", "a-"),
+        ("vg0", r"vg0-gro\xc3\x9f"),
+    ] {
         let q = dm_vg(vg);
         let c = step(vg, &[name]);
-        // Others' names: another group whose name begins so, one with this
-        // group's hyphens single, and this step's own words.
-        let far = [lv(&format!("{q}2-root")), lv(&format!("{q}--x-root")), lv("other-root"), luks("cryptroot"), "nothing/".into()];
-        for there in [all(&[luks(name)]), [all(&far), all(&[luks(name)])].concat(), [all(&[luks(name)]), all(&far)].concat()] {
-            assert_eq!(run(&c, Some(&there)).as_deref(), Ok(&*format!("{BARE} {vg} --yes")), "{there:?}");
+        let own = [luks(name)];
+        // Others' names: two groups whose names begin so, another group, a
+        // LUKS mapping, and a device with no UUID.
+        let far = [
+            lv(&format!("{q}2-root")),
+            lv(&format!("{q}--x-root")),
+            lv("other-root"),
+            luks("cryptroot"),
+            "nothing/".into(),
+        ];
+        for there in [
+            own.to_vec(),
+            [&far[..], &own].concat(),
+            [&own[..], &far].concat(),
+        ] {
+            assert_eq!(run(&c, &there, 0), Ok(with_yes(vg)), "{there:?}");
         }
-        for there in [None, Some(&[][..]), Some(&far[..]), Some(&["No devices found".to_string()][..])] {
-            assert_eq!(run(&c, there).as_deref(), Ok(&*format!("{BARE} {vg}")), "{there:?}");
+        for there in [&[][..], &far, &["No devices found".into()]] {
+            assert_eq!(run(&c, there, 0), Ok(asking(vg)), "{there:?}");
         }
+        assert_eq!(run(&c, &[], 1), Ok(asking(vg)));
+
         let real = format!("{q}-root");
         for bad in [
             // A real LV, of this group or of another with its name; the
@@ -157,16 +280,21 @@ fn yes_only_over_loads_own_mapping() {
             // Something else by such a name: another container's mapping,
             // one with no UUID, one with a space in its name.
             luks(&real),
-            format!("{name}/CRYPT-LUKS2-{}-{name}", HEX.replace('7', "8")),
+            luks(name).replace(HEX, &HEX.replace('7', "8")),
             format!("{name}/CRYPT-PLAIN-{name}"),
             format!("{name}/"),
             format!("{q}-a b/{LV}"),
             // LVM counts these too.
             lv(&q),
         ] {
-            for there in [vec![bad.clone()], vec![luks(name), bad.clone()], vec![bad.clone(), luks(name)]] {
-                let e = run(&c, Some(&there)).expect_err(&bad);
-                assert!(e.starts_with(&format!("volume group {vg}: the device-mapper device ")) && e.contains("its metadata is not written"), "{there:?}: {e}");
+            // (A space ends the name for the script.)
+            let device = bad.split(['/', ' ']).next().unwrap();
+            for there in [
+                vec![bad.clone()],
+                vec![luks(name), bad.clone()],
+                vec![bad.clone(), luks(name)],
+            ] {
+                assert_eq!(run(&c, &there, 0), Err(stopped_by(device, vg)), "{there:?}");
             }
         }
     }
@@ -178,33 +306,60 @@ fn yes_only_over_loads_own_mapping() {
 /// with the whole list.
 #[test]
 fn no_yes_from_a_failed_dmsetup() {
-    // autoreviewed: original kept
-    let c = step("lvmlmde", &["lvmlmde"]);
-    let own = format!("lvmlmde/CRYPT-LUKS2-{HEX}-lvmlmde");
-    let real = format!("lvmlmde-root/{LV}");
-    let bare = "--devices /dev/mapper/x --file /run/x.vg lvmlmde";
-    assert_eq!(run_dmsetup(&c, &[own.clone()], 0), Ok(format!("{bare} --yes")));
-    for there in [vec![own.clone()], vec![format!("other-root/{LV}"), own.clone()], vec![]] {
-        assert_eq!(run_dmsetup(&c, &there, 1).as_deref(), Ok(bare), "{there:?}");
+    // autorewritten
+    let vg = "lvmlmde";
+    let c = step(vg, &[vg]);
+    let (own, real) = (luks(vg), lv("lvmlmde-root"));
+    assert_eq!(run(&c, &[own.clone()], 0), Ok(with_yes(vg)));
+    for there in [
+        vec![own.clone()],
+        vec![lv("other-root"), own.clone()],
+        vec![],
+    ] {
+        assert_eq!(run(&c, &there, 1), Ok(asking(vg)), "{there:?}");
     }
-    for there in [vec![real.clone()], vec![own.clone(), real.clone()], vec![real, own]] {
-        let e = run_dmsetup(&c, &there, 1).unwrap_err();
-        assert!(e.starts_with("volume group lvmlmde: the device-mapper device lvmlmde-root is there"), "{there:?}: {e}");
+    for there in [
+        vec![real.clone()],
+        vec![own.clone(), real.clone()],
+        vec![real, own],
+    ] {
+        assert_eq!(
+            run(&c, &there, 1),
+            Err(stopped_by("lvmlmde-root", vg)),
+            "{there:?}"
+        );
     }
 }
 
-/// Two containers under one group, both by such names; and a container whose
-/// UUID the dump couldn't read.
+/// Two containers under one group, both by such names (LUKS1 is as good as
+/// LUKS2); and one whose UUID the dump couldn't read, where any LUKS mapping
+/// by its name is load's.
 #[test]
 fn more_mappings_and_an_unread_uuid() {
-    // autoreviewed: original kept
+    // autorewritten
     let c = step("vg0", &["vg0-a", "vg0-b"]);
-    let line = |n: &str| format!("{n}/CRYPT-LUKS1-{HEX}-{n}");
-    let yes = "--devices /dev/mapper/x --file /run/x.vg vg0 --yes";
-    assert_eq!(run(&c, Some(&[line("vg0-a"), line("vg0-b")])).as_deref(), Ok(yes));
-    assert!(run(&c, Some(&[line("vg0-a"), line("vg0-c")])).is_err());
-    let unread = Opened { name: "vg0".into(), uuid: None };
-    assert_eq!(unread.lines(), ["vg0/CRYPT-LUKS"]);
-    let upper = Opened { name: "x".into(), uuid: Some(UUID.to_uppercase()) };
-    assert_eq!(upper.lines().len(), 4);
+    let luks1 = |name: &str| luks(name).replace("LUKS2", "LUKS1");
+    assert_eq!(
+        run(&c, &[luks1("vg0-a"), luks1("vg0-b")], 0),
+        Ok(with_yes("vg0"))
+    );
+    assert_eq!(
+        run(&c, &[luks1("vg0-a"), luks1("vg0-c")], 0),
+        Err(stopped_by("vg0-c", "vg0"))
+    );
+
+    let c = restore_step(&[opened("vg0", None)], "vg0", plain("vg0"));
+    assert_eq!(run(&c, &[luks("vg0")], 0), Ok(with_yes("vg0")));
+    assert_eq!(run(&c, &[lv("vg0")], 0), Err(stopped_by("vg0", "vg0")));
+}
+
+/// A device's name is no pattern for the files where the step runs: `list`,
+/// which `run` writes there, isn't taken for a device by the group's name.
+#[test]
+fn a_star_in_a_devices_name() {
+    let c = step("list", &["list"]);
+    assert_eq!(
+        run(&c, &["li*".into(), luks("list")], 0),
+        Ok(with_yes("list"))
+    );
 }

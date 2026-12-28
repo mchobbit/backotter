@@ -933,6 +933,7 @@ fn aside(l: &Lab) {
         format!("  umount {top}"),
     ];
     let i = l.at(&format!("say {}", cmds[0])).expect("no commands");
+    assert!(l.did[i - 1].ends_with("and then run this again:"));
     let said: Vec<&str> = l.did[i..i + 4].iter().map(|d| &d[4..]).collect();
     assert_eq!(said, cmds);
 }
@@ -1064,6 +1065,12 @@ fn n10_d22_good_work_is_never_thrown_away() {
         assert_eq!(l.go(&ANEW), End::Partial);
         assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
     }
+    // Nor when it would fit then.
+    let mut l = cut("d22none2", &["--try-anyway"]);
+    l.free.bytes = 15 * GIB - 100_000;
+    std::fs::remove_file(l.top.p(&format!("{m}/last-run.json"))).unwrap();
+    assert_eq!(l.go(&["--try-anyway"]), End::Pass);
+    assert!(l.top.p(&at).exists() && l.at("rustic init").is_none());
     // The same choice filled the stick: only when it then fits.
     let need = 4 * GIB + 11 * GIB - 300_000;
     for (free, goes) in [(need, true), (need - 1, false)] {

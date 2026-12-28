@@ -1644,7 +1644,7 @@ impl Run<'_> {
         // (Commands to type are lines of their own, as they are.)
         let said = |w: &str, how: &dyn Fn(&str) -> String| -> Vec<String> {
             let mut l = w.lines();
-            let mut t = vec![how(bare(l.next().unwrap_or_default()))];
+            let mut t = vec![how(bare(l.next().unwrap_or_default())).replace(":.", ":")];
             t.extend(l.map(str::to_string));
             t
         };

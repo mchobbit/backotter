@@ -603,7 +603,7 @@ impl Machine {
                 return Ok(());
             }
             return Err(format!(
-                "{at}/{REPO} holds no backup any more, but there was one: {} says so.  {damaged}.  {}",
+                "{at}/{REPO} holds no backup any more, but there was one, by {}.  {damaged}.  {}",
                 t.join(", "),
                 self.set_aside()
             ));

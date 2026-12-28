@@ -11,7 +11,7 @@
 use crate::screen::{Canvas, DIALOG};
 use crate::secret::Secret;
 use crate::term::keys::Key;
-use crate::text::{cap, Clean};
+use crate::text::{Clean, cap};
 
 use super::TEXT_COL;
 
@@ -34,25 +34,35 @@ pub struct Field {
 }
 
 impl Field {
-    /// A text box starting with `value` (cut to `max` characters, any
-    /// control character dropped).
+    /// A text box starting with `value` (any control character dropped,
+    /// then cut to `max` characters).
     pub fn text(value: &str, max: usize) -> Field {
-        let v: String = value.chars().filter(|c| !c.is_control()).take(max).collect();
-        Field { value: Value::Text(v), max, label: None, width: FIELD_W }
+        let kept = value.chars().filter(|c| !c.is_control()).take(max);
+        Field::new(Value::Text(kept.collect()), max)
     }
 
+    /// An empty password box.  A `Secret` is full at CAP bytes, so with
+    /// longer characters it stops the typing before `max` does.
     pub fn password() -> Field {
-        Field { value: Value::Secret(Secret::new()), max: crate::secret::CAP, label: None, width: FIELD_W }
+        Field::new(Value::Secret(Secret::new()), crate::secret::CAP)
+    }
+
+    fn new(value: Value, max: usize) -> Field {
+        Field {
+            value,
+            max,
+            label: None,
+            width: FIELD_W,
+        }
     }
 
     /// A shorter field after words of its own on the row, two spaces
     /// between: `Try it here:  [          ]`.  At most FIELD_W cells, and
-    /// the label is cut to leave the field room.
+    /// the label is cut to leave the field room.  At least 3: the `<`, a
+    /// character and the insertion point.
     pub fn labelled(mut self, label: Clean, width: u16) -> Field {
-        let width = width.clamp(3, FIELD_W);
-        let room = usize::from(FIELD_W - width);
-        self.label = Some(label.truncate(room));
-        self.width = width;
+        self.width = width.clamp(3, FIELD_W);
+        self.label = Some(label.truncate(usize::from(FIELD_W - self.width)));
         self
     }
 
@@ -99,7 +109,7 @@ impl Field {
                 return match &mut self.value {
                     Value::Text(s) => s.pop().is_some(),
                     Value::Secret(s) => s.pop_char(),
-                }
+                };
             }
             _ => return false,
         };
@@ -161,7 +171,10 @@ mod tests {
         f.draw(&mut c, 0, focused);
         let d = c.dump(Lines::Utf8, true);
         let mut l = d.lines();
-        (l.next().unwrap_or("").to_string(), l.nth(1).unwrap_or("").to_string())
+        (
+            l.next().unwrap_or("").to_string(),
+            l.nth(1).unwrap_or("").to_string(),
+        )
     }
 
     #[test]
@@ -184,12 +197,17 @@ mod tests {
 
     #[test]
     fn a_long_value_scrolls_sideways() {
-        let v: String = (0..100).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+        let v: String = (0..100)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
         let f = Field::text(&v, 256);
         let (glyphs, _) = row(&f, true);
         let inside = &glyphs[5..5 + 66];
         assert!(inside.starts_with('<'));
-        assert!(inside.trim_end().ends_with(&v[v.len() - 10..]), "the end shows: {inside:?}");
+        assert!(
+            inside.trim_end().ends_with(&v[v.len() - 10..]),
+            "the end shows: {inside:?}"
+        );
         assert_eq!(&glyphs[71..72], "]");
     }
 

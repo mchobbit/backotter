@@ -902,7 +902,10 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         // `wiped_again` refuses what would wipe it once more.)
         let unknown = t.use_unknown.as_deref();
         let unknown = unknown.filter(|_| !load_wiped(layout, d, t, sys));
-        check_target(d, t, opts, &ours, own, recorded, wrote, unknown, &mut m, sys);
+        let can_fit = crate::other::Family::of_layout(&layout.v).is_none();
+        check_target(
+            d, t, opts, &ours, own, recorded, wrote, unknown, can_fit, &mut m, sys,
+        );
         m.pairs.push((d.name.clone(), t.b.name.clone()));
         if let Some(x) = t.b.transport() {
             m.transports.push((t.b.name.clone(), x));
@@ -3276,6 +3279,7 @@ pub(crate) const UNTOLD: &str = "what is on it now isn't told for the restore's 
 /// WROTE: this session's partition stage wrote T for SRC: --erase, which
 /// would wipe the restore, is never the way on from what is there now.
 /// UNKNOWN: T's `use_unknown`, unless load wrote T in this session.
+/// CAN_FIT: --fit-largest takes this layout (fit.rs: a Linux one).
 #[allow(clippy::too_many_arguments)]
 fn check_target(
     src: &Disk,
@@ -3286,6 +3290,7 @@ fn check_target(
     recorded: bool,
     wrote: bool,
     unknown: Option<&str>,
+    can_fit: bool,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -3327,11 +3332,16 @@ fn check_target(
     // With --fit-largest or --fit the sizes are the fit's business (fit.rs),
     // which says what it changes and refuses what it can't fit.
     if t.b.size_bytes < src.size_bytes && opts.fit_by(&src.name).is_none() {
+        let fit = if can_fit {
+            ", or --fit-largest PCT to fit the layout to it"
+        } else {
+            ""
+        };
         m.problems.push(
             about(
                 ProblemCode::TargetTooSmall,
                 format!(
-                    "{who}: the target is smaller ({} < {}); version 1 needs the same size or bigger, or --fit-largest PCT to fit the layout to it",
+                    "{who}: the target is smaller ({} < {}); version 1 needs the same size or bigger{fit}",
                     crate::report::human(t.b.size_bytes),
                     crate::report::human(src.size_bytes)
                 ),
@@ -5532,7 +5542,7 @@ mod tests {
         assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
         let codes = |recorded: bool| {
             let mut m = Mapping::default();
-            check_target(d, tg, &o, &ours, false, recorded, false, None, &mut m, &s);
+            check_target(d, tg, &o, &ours, false, recorded, false, None, true, &mut m, &s);
             m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
         };
         assert!(codes(false).contains(&C::NotBlank));
@@ -5842,6 +5852,13 @@ mod tests {
             p.text,
             "vda -> /dev/vdc: the target is smaller (8 GiB < 16 GiB); version 1 needs the same size or bigger, or --fit-largest PCT to fit the layout to it"
         );
+        // (Not for another system's, whose fit fit.rs refuses: bsd-night U.)
+        let mut l = layout();
+        let family = crate::json::parse(r#"{"family": "freebsd"}"#).unwrap();
+        l.v.put("os", family);
+        let o = opts(&["--map", "vda=vdc"]);
+        let said = one(&map(&l, &o, &scan(&s, &o, &[]), &s), C::TargetTooSmall).text;
+        assert!(said.ends_with("version 1 needs the same size or bigger"), "{said}");
         assert_eq!(
             (p.str_field("disk"), p.str_field("target")),
             (Some("vda"), Some("vdc"))

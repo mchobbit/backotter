@@ -21,7 +21,7 @@ use crate::target::{Mount, Target, below};
 use crate::unpack::Same;
 use crate::write::{FileSink, Holes, Out};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher as _, RandomState};
 use std::io;
 
@@ -31,6 +31,119 @@ pub(crate) const PER_SET: u64 = 20 << 20;
 
 /// What Mondo counts before it closes a set: the blocks that the files had.
 const SET_FULL: u64 = 16 << 20;
+
+/// The big files that are regular files, each of their names.
+fn big_files(media: &Media) -> impl Iterator<Item = &Slice0> {
+    let all = media.bigs.iter().map(|b| &b.info);
+    all.filter(|i| !i.is_image() && i.mode >> 12 == 0o10)
+}
+
+/// The big files that come back as files of their own, and what each took: another
+/// name of one before it is a hard link to that.
+pub(crate) fn bigs(media: &Media) -> impl Iterator<Item = (&[u8], u64)> {
+    let mut seen = HashSet::new();
+    let own = big_files(media).filter(move |i| Same::of(i).is_none_or(|s| seen.insert(s)));
+    own.map(|i| {
+        // `blocks` also has what the old file system needed to find them.
+        let whole = i.size.div_ceil(4096).saturating_mul(4096);
+        let took = i.blocks.saturating_mul(512);
+        (no_slash(&i.name), took.min(whole))
+    })
+}
+
+/// About how much the files need on each of VOLUMES, by the lists alone.  A set with
+/// files on two of them counts for none.
+pub(crate) fn rough(names: &Names, volumes: &[&Volume]) -> Vec<u64> {
+    // autorewritten
+    let mut all = vec![0; volumes.len()];
+    let of = |dir: &String| on(volumes.iter().copied(), dir.as_bytes());
+    for (dirs, sets) in &names.sets {
+        let mut places = dirs.iter().map(of);
+        let first = places.next().flatten();
+        if places.all(|place| place == first) {
+            add(&mut all, first, sets.saturating_mul(PER_SET));
+        }
+    }
+    for (dir, bytes) in &names.big_bytes {
+        add(&mut all, of(dir), *bytes);
+    }
+    all
+}
+
+/// N more in ALL for the volume PLACE.  What is on none isn't counted.
+fn add(all: &mut [u64], place: Option<usize>, n: u64) {
+    if let Some(place) = place {
+        all[place] = all[place].saturating_add(n);
+    }
+}
+
+/// More than they need on each of VOLUMES, and how many files there are, by the lists
+/// and by how long each set is: it counts for each file system that has files of it.
+/// Only files that shrink a lot can still take more.  `None`: the lists don't have all.
+pub(crate) fn at_worst(media: &Media, volumes: &[Volume]) -> Option<Vec<(u64, u64)>> {
+    // autorewritten
+    if media.short_lists {
+        return None;
+    }
+    let mut bytes = vec![0; volumes.len()];
+    let mut files = vec![0; volumes.len()];
+    // By a set's number, how many of its names are on which volume.
+    let mut sets: BTreeMap<u32, BTreeMap<usize, u64>> = BTreeMap::new();
+    gather::each_name(media, |name, set| {
+        let place = on(volumes, name);
+        add(&mut bytes, place, in_directory(name.len()));
+        add(&mut files, place, 1);
+        if let Some(set) = set {
+            let names = sets.entry(set).or_default();
+            if let Some(place) = place {
+                *names.entry(place).or_default() += 1;
+            }
+        }
+        Ok(())
+    })
+    .ok()?;
+    for s in &media.sets {
+        // An empty list isn't that of a set which is there: its files can be anywhere.
+        let anywhere = || (0..volumes.len()).map(|place| (place, 0)).collect();
+        for (place, names) in sets.remove(&s.number).unwrap_or_else(anywhere) {
+            // Mondo counts no inodes, and nothing for a file that was in one.
+            let v = &volumes[place];
+            let [.., own] = v.object();
+            let small = v.block.saturating_add(own).saturating_mul(names);
+            let full = SET_FULL.saturating_add(small);
+            add(&mut bytes, Some(place), s.size.max(PER_SET).max(full));
+        }
+    }
+    let mut seen = HashSet::new();
+    for i in big_files(media) {
+        // A link to another file system is a copy.
+        let place = on(volumes, no_slash(&i.name));
+        if Same::of(i).is_none_or(|s| seen.insert((s, place))) {
+            add(&mut bytes, place, i.size);
+        }
+    }
+    let bytes = bytes.into_iter().map(|n| n.saturating_add(n / 100 * 15));
+    Some(bytes.zip(files).collect())
+}
+
+/// Which of VOLUMES PATH is on.
+pub(crate) fn on<'a>(volumes: impl IntoIterator<Item = &'a Volume>, path: &[u8]) -> Option<usize> {
+    let all = volumes.into_iter().enumerate();
+    let all = all.flat_map(|(i, v)| v.at.iter().map(move |at| (i, &at[..])));
+    longest(all, path)
+}
+
+/// Which of PLACES PATH is on.
+pub(crate) fn deepest<'a>(places: impl Iterator<Item = &'a [u8]>, path: &[u8]) -> Option<usize> {
+    longest(places.enumerate(), path)
+}
+
+/// The number of the longest of PLACES that has PATH.  Of two alike it is the last: that
+/// one is mounted over the other.
+fn longest<'a>(places: impl Iterator<Item = (usize, &'a [u8])>, path: &[u8]) -> Option<usize> {
+    let on = places.filter(|(_, at)| below(at, path).is_some());
+    on.max_by_key(|(_, at)| at.len()).map(|(i, _)| i)
+}
 
 /// How many files are remembered, with their paths some 60 bytes each.  Of those after
 /// them it isn't known whether they replace one, so they add nothing to `Need::least`.
@@ -47,116 +160,6 @@ const F2FS_INLINE: u64 = 3692;
 
 /// An ext inode holds a symbolic link up to this long.
 const FAST_LINK: usize = 59;
-
-/// The big files that come back as files, not as links to the name before.
-fn big_files(media: &Media) -> impl Iterator<Item = &Slice0> {
-    let files = media.bigs.iter().map(|b| &b.info);
-    files.filter(|i| !i.is_image() && i.mode >> 12 == 0o10)
-}
-
-/// The big files that come back as files of their own, and what each took: another
-/// name of one before it is a hard link to that.
-pub(crate) fn bigs(media: &Media) -> impl Iterator<Item = (&[u8], u64)> {
-    let mut seen = HashSet::new();
-    let files = big_files(media).filter(move |i| Same::of(i).is_none_or(|s| seen.insert(s)));
-    files.map(|i| {
-        let whole = i.size.div_ceil(4096).saturating_mul(4096);
-        let bytes = i.blocks.saturating_mul(512).min(whole);
-        (no_slash(&i.name), bytes)
-    })
-}
-
-/// About how much the files need on each of VOLUMES, by the lists alone.  A set with
-/// files on two of them counts for none.
-pub(crate) fn rough(names: &Names, volumes: &[&Volume]) -> Vec<u64> {
-    let mut all = vec![0; volumes.len()];
-    let of = |dir: &String| on(volumes.iter().copied(), dir.as_bytes());
-    for (dirs, n) in &names.sets {
-        let on: BTreeSet<Option<usize>> = dirs.iter().map(of).collect();
-        if on.len() == 1 {
-            let bytes = n.saturating_mul(PER_SET);
-            for place in on {
-                add(&mut all, place, bytes);
-            }
-        }
-    }
-    for (dir, bytes) in &names.big_bytes {
-        add(&mut all, of(dir), *bytes);
-    }
-    all
-}
-
-fn add(all: &mut [u64], place: Option<usize>, bytes: u64) {
-    if let Some(n) = place.and_then(|p| all.get_mut(p)) {
-        *n = n.saturating_add(bytes);
-    }
-}
-
-/// More than they need on each of VOLUMES, and how many files there are, by the lists
-/// and by how long each set is: it counts for each file system that has files of it.
-/// Only files that shrink a lot can still take more.  `None`: the lists don't have all.
-pub(crate) fn at_worst(media: &Media, volumes: &[Volume]) -> Option<Vec<(u64, u64)>> {
-    if media.short_lists {
-        return None;
-    }
-    let of = |name: &[u8]| on(volumes, name);
-    let mut sets: BTreeMap<u32, BTreeMap<usize, u64>> = BTreeMap::new();
-    let mut all = vec![(0_u64, 0_u64); volumes.len()];
-    let put = |all: &mut [(u64, u64)], place: Option<usize>, bytes: u64, files: u64| {
-        if let Some(n) = place.and_then(|p| all.get_mut(p)) {
-            *n = (n.0.saturating_add(bytes), n.1.saturating_add(files));
-        }
-    };
-    gather::each_name(media, |name, set| {
-        let place = of(name);
-        put(&mut all, place, in_directory(name.len()), 1);
-        if let Some(set) = set {
-            let on = sets.entry(set).or_default();
-            if let Some(place) = place {
-                *on.entry(place).or_default() += 1;
-            }
-        }
-        Ok(())
-    })
-    .ok()?;
-    for s in &media.sets {
-        // An empty list isn't that of a set which is there.
-        let any = || (0..volumes.len()).map(|p| (p, 0)).collect();
-        for (place, n) in sets.remove(&s.number).unwrap_or_else(any) {
-            let v = &volumes[place];
-            // Mondo counts no inodes, and nothing for a file that was in one.
-            let [.., own] = v.object();
-            let each = v.block.saturating_add(own);
-            let small = SET_FULL.saturating_add(each.saturating_mul(n));
-            put(&mut all, Some(place), s.size.max(PER_SET).max(small), 0);
-        }
-    }
-    let mut seen = HashSet::new();
-    for i in big_files(media) {
-        let place = of(no_slash(&i.name));
-        if Same::of(i).is_none_or(|s| seen.insert((s, place))) {
-            put(&mut all, place, i.size, 0);
-        }
-    }
-    let more = |(n, files): (u64, u64)| (n.saturating_add(n / 100 * 15), files);
-    Some(all.into_iter().map(more).collect())
-}
-
-/// Which of VOLUMES PATH is on.
-pub(crate) fn on<'a>(volumes: impl IntoIterator<Item = &'a Volume>, path: &[u8]) -> Option<usize> {
-    let all = volumes.into_iter().enumerate();
-    let all = all.flat_map(|(i, v)| v.at.iter().map(move |at| (i, at)));
-    let on = all.filter(|(_, at)| below(at, path).is_some());
-    on.max_by_key(|(_, at)| at.len()).map(|(i, _)| i)
-}
-
-/// Which of PLACES PATH is on.
-pub(crate) fn deepest<'a>(places: impl Iterator<Item = &'a [u8]>, path: &[u8]) -> Option<usize> {
-    let on = places
-        .enumerate()
-        .filter(|(_, at)| below(at, path).is_some());
-    on.max_by_key(|(_, at)| at.len()).map(|(i, _)| i)
-}
 
 /// The file systems of MOUNTS, each once, and the first mount of each.  PLACES are the
 /// layout's, which knows more of them.
@@ -1082,6 +1085,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::target::testing::{as_root, mount_tmpfs, rel, run};
     use crate::unpack::tests::big_file;
+    use std::collections::BTreeSet;
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;

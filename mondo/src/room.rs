@@ -23,7 +23,7 @@ use crate::write::{FileSink, Holes, Out};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher as _, RandomState};
-use std::io;
+use std::{io, iter};
 
 /// About what the files of a set take.  Mondo closes a set after the file with which
 /// it has 16 MiB, on five real backups 18 to 21 MiB on the disk.
@@ -144,16 +144,6 @@ fn longest<'a>(places: impl Iterator<Item = (usize, &'a [u8])>, path: &[u8]) -> 
     let on = places.filter(|(_, at)| below(at, path).is_some());
     on.max_by_key(|(_, at)| at.len()).map(|(i, _)| i)
 }
-
-/// How many files are remembered, with their paths some 60 bytes each.  Of those after
-/// them it isn't known whether they replace one, so they add nothing to `Need::least`.
-const FILES_MAX: usize = 4 << 20;
-
-/// Of so many files of one set the other names are known.
-const LINKED_MAX: usize = 1 << 20;
-
-/// An ext inode holds a symbolic link up to this long.
-const FAST_LINK: usize = 59;
 
 /// The file systems of MOUNTS, each once, and the first mount of each.  PLACES are the
 /// layout's, which knows more of them.
@@ -693,6 +683,16 @@ impl Need {
     }
 }
 
+/// How many files are remembered, with their paths some 60 bytes each.  Of those after
+/// them it isn't known whether they replace one, so they add nothing to `Need::least`.
+const FILES_MAX: usize = 4 << 20;
+
+/// Of so many files of one set the other names are known.
+const LINKED_MAX: usize = 1 << 20;
+
+/// An ext inode holds a symbolic link up to this long.
+const FAST_LINK: usize = 59;
+
 /// One of the files that are counted.
 struct Object {
     /// Its volume.
@@ -728,6 +728,7 @@ pub struct Room {
 impl Room {
     /// What is on none of VOLUMES isn't counted.
     pub fn new(volumes: Vec<Volume>) -> Self {
+        // autorewritten
         let volumes = volumes.into_iter().map(|v| (v, Need::default()));
         Self {
             volumes: volumes.collect(),
@@ -754,14 +755,18 @@ impl Room {
         on(self.volumes.iter().map(|(v, _)| v), path.bytes())
     }
 
-    fn key(&self, path: &RelPath) -> u64 {
-        self.hash.hash_one(path.bytes())
+    fn key(&self, path: &[u8]) -> u64 {
+        self.hash.hash_one(path)
+    }
+
+    /// The number in `objects` of what is at PATH by now, if that is known.
+    fn number(&self, path: &[u8]) -> Option<u32> {
+        self.there.get(&self.key(path)).copied()
     }
 
     /// What is at PATH by now, if that is known.
     fn at(&self, path: &[u8]) -> Option<&Object> {
-        let n = self.there.get(&self.hash.hash_one(path))?;
-        self.objects.get(*n as usize)
+        self.number(path).map(|n| &self.objects[n as usize])
     }
 
     /// Whether what isn't in `there` may be on the target all the same.
@@ -777,125 +782,149 @@ impl Room {
     }
 
     /// The volume on which `unpack` makes PATH, if it makes it: a directory if DIR.  As
-    /// `way_in` in write.rs it goes through directories alone, never through a link, and
-    /// makes those that the backup lacks.  And as `look` there it leaves a directory that
-    /// has something in it, or is a mount point.
+    /// `look` in write.rs it leaves a directory that has something in it, or is a mount
+    /// point.
     fn place(&mut self, path: &RelPath, dir: bool) -> Option<usize> {
         let on = self.on(path)?;
-        let up = path.split().map_or(&b""[..], |(up, _)| up);
-        let ends = (0..up.len()).filter(|&i| up[i] == b'/');
-        for end in ends.chain([up.len()]).filter(|&end| end > 0) {
-            let one = &up[..end];
-            match self.at(one) {
-                Some(o) if o.held.what.is_dir() => {}
-                Some(_) => return None,
-                None if self.forgets() || self.mounted(one) => {}
-                None => {
-                    let one = RelPath::clean(one).ok()?; // a part of a clean path is one
-                    self.put(&one, self.on(&one)?, None, Held::DIR);
-                }
-            }
-        }
+        self.way_in(path, on)?;
         let full = |o: &Object| o.held.what == What::Full;
         let stays = || self.mounted(path.bytes()) || self.at(path.bytes()).is_some_and(full);
         (dir || !stays()).then_some(on)
     }
 
-    /// PATH is now a name of OBJECT, on the volume ON.  What it was stays if it has
-    /// another name.
-    fn name(&mut self, path: &RelPath, on: usize, object: Option<u32>) {
-        let key = self.key(path);
-        let old = match object {
-            Some(n) => self.there.insert(key, n),
-            None => self.there.remove(&key),
-        };
-        let Some(old) = old else {
-            // In the directory it is new.
-            let (up, name) = path.split().unwrap_or_default();
-            self.volumes[on].1.add(Need {
-                most: in_directory(name.len()),
-                ..Need::default()
-            });
-            if let Some(&up) = self.there.get(&self.hash.hash_one(up)) {
-                self.objects[up as usize].held.what = What::Full;
+    /// As `way_in` in write.rs it goes to PATH, on the volume ON, through directories
+    /// alone, never through a link, and makes those that the backup lacks.  `None`: there is
+    /// no way.
+    fn way_in(&mut self, path: &RelPath, on: usize) -> Option<()> {
+        // autorewritten
+        let path = path.bytes();
+        // Each slash ends a directory above PATH, the topmost first.
+        for end in (0..path.len()).filter(|&i| path[i] == b'/') {
+            let dir = &path[..end];
+            match self.at(dir) {
+                Some(o) if o.held.what.is_dir() => {}
+                Some(_) => return None,
+                None if self.forgets() || self.mounted(dir) => {}
+                None => {
+                    // Nothing is mounted at or below it, so it is on ON as PATH is.
+                    let dir = RelPath::clean(dir).ok()?; // a part of a clean path is one
+                    self.put(&dir, on, None, Held::DIR);
+                }
             }
-            return;
-        };
-        let o = &mut self.objects[old as usize];
-        o.names -= 1;
-        let (v, need) = &mut self.volumes[o.on as usize];
-        need.take(if o.names == 0 {
-            v.need(o.held)
-        } else {
-            v.name()
-        });
+        }
+        Some(())
     }
 
     /// HELD is now at PATH, on the volume ON, and is FILE there.
     fn put(&mut self, path: &RelPath, on: usize, file: Option<u64>, held: Held) {
-        let object = u32::try_from(self.objects.len()).ok();
-        let object = object.filter(|_| !self.forgets());
+        // autorewritten
+        let next = u32::try_from(self.objects.len()).ok();
+        let object = next.filter(|_| !self.forgets());
         let (v, all) = &mut self.volumes[on];
-        let mut need = v.need(held);
+        let need = v.need(held);
         if object.is_some() {
+            all.add(need);
             self.objects.push(Object {
                 on: u32::try_from(on).unwrap_or(u32::MAX),
                 names: 1,
                 held,
             });
         } else {
-            need = need.unsure();
+            all.add(need.unsure());
         }
-        all.add(need);
         self.name(path, on, object);
         if let Some(file) = file.filter(|_| self.files.len() < self.max.1) {
             self.files.insert((file, on), Inode { object, held });
         }
     }
 
+    /// PATH is now a name of OBJECT, on the volume ON.
+    fn name(&mut self, path: &RelPath, on: usize, object: Option<u32>) {
+        // autorewritten
+        let key = self.key(path.bytes());
+        let old = match object {
+            Some(n) => self.there.insert(key, n),
+            None => self.there.remove(&key),
+        };
+        if let Some(old) = old {
+            return self.unname(old);
+        }
+        // In the directory it is new.
+        let (up, name) = path.split().unwrap_or_default();
+        self.volumes[on].1.add(Need {
+            most: in_directory(name.len()),
+            ..Need::default()
+        });
+        if let Some(up) = self.number(up) {
+            self.objects[up as usize].held.what = What::Full;
+        }
+    }
+
+    /// OBJECT has a name less, and stays if it has another.
+    fn unname(&mut self, object: u32) {
+        let o = &mut self.objects[object as usize];
+        o.names -= 1;
+        let (v, all) = &mut self.volumes[o.on as usize];
+        all.take(if o.names == 0 {
+            v.need(o.held)
+        } else {
+            v.name()
+        });
+    }
+
+    /// PATH is one more name of OBJECT, which is on the volume ON as PATH is.  If it was one
+    /// already, `name` takes that one off again.
+    fn another_name(&mut self, path: &RelPath, on: usize, object: Option<u32>) {
+        // autorewritten
+        let mut need = self.volumes[on].0.name();
+        if let Some(n) = object {
+            let o = &mut self.objects[n as usize];
+            o.names = o.names.saturating_add(1);
+        } else {
+            need = need.unsure();
+        }
+        self.volumes[on].1.add(need);
+        self.name(path, on, object);
+    }
+
     /// PATH is one more name of FILE, if that has one on the volume ON.  Else it is a copy
     /// of where it is.  Where it is nowhere any more PATH is made only with data of its
     /// own, LEN bytes.
     fn link(&mut self, path: &RelPath, on: usize, file: Option<u64>, len: Option<u64>) {
+        // autorewritten
         let to = &self.volumes[on].0;
-        let (block, more) = (to.block, to.name());
-        let at = |on: usize| Some((on, *self.files.get(&(file?, on))?));
+        let has_links = to.way() != Way::Fat;
+        // Where FILE was put in this set: PATH's own volume comes first.
+        let puts = || {
+            let volumes = iter::once(on).chain(0..self.volumes.len());
+            volumes.filter_map(|v| Some((v, *self.files.get(&(file?, v))?)))
+        };
+        // One that isn't remembered may be there still.
         let is_there = |i: &Inode| {
             let object = i.object.map(|n| &self.objects[n as usize]);
             object.is_none_or(|o| o.names > 0)
         };
-        let all = std::iter::once(on).chain(0..self.volumes.len());
-        let mut all = all.filter_map(at);
-        let first = all.clone().find(|(_, i)| is_there(i));
-        if let Some((_, here)) = first.filter(|&(v, _)| v == on && to.way() != Way::Fat) {
-            let more = if let Some(n) = here.object {
-                if self.there.get(&self.key(path)) == Some(&n) {
-                    return; // it is one already
-                }
-                let o = &mut self.objects[n as usize];
-                o.names = o.names.saturating_add(1);
-                more
-            } else {
-                more.unsure()
-            };
-            self.volumes[on].1.add(more);
-            return self.name(path, on, here.object);
+        let there = puts().find(|(_, i)| is_there(i));
+        if let Some((_, i)) = there.filter(|&(v, _)| v == on && has_links) {
+            return self.another_name(path, on, i.object);
         }
-        let held = first.or_else(|| len.and_then(|_| all.next()));
-        let held = held.map(|(from, i)| i.held.copied(&self.volumes[from].0, to));
-        let own = |len: u64| Held {
+        // With data it is made even if FILE is gone, and is as long as that was.
+        let from = there.or_else(|| len.and_then(|_| puts().next()));
+        let copy = from.map(|(v, i)| i.held.copied(&self.volumes[v].0, to));
+        let own = len.map(|len| Held {
             what: What::File,
             len,
-            blocks: len.div_ceil(block),
-        };
-        if held.is_none() && self.files.len() >= self.max.1 {
+            blocks: len.div_ceil(to.block),
+        });
+        if copy.is_none() && self.files.len() >= self.max.1 {
             // It may be a name of one that isn't remembered.
-            let need = to.need(len.map_or(Held::BARE, own)).unsure();
+            let need = to.need(own.unwrap_or(Held::BARE)).unsure();
             self.volumes[on].1.add(need);
             return self.name(path, on, None);
         }
-        let held = held.or_else(|| len.map(own));
-        if let Some(held) = held.filter(|h| to.way() != Way::Fat || h.what == What::File) {
+        // FAT has files, but nothing else that can have two names.
+        let held = copy.or(own);
+        if let Some(held) = held.filter(|h| has_links || h.what == What::File) {
             self.put(path, on, file, held);
         }
     }
@@ -908,28 +937,28 @@ impl Room {
         holes: Holes,
         fill: &mut dyn FnMut(&mut dyn DataSink) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
+        // autorewritten
         let Some(on) = self.place(path, false) else {
             return fill(&mut NullSink::default());
         };
         let v = &self.volumes[on].0;
-        let blocks = Blocks::new(v.block);
-        let mut sink = FileSink::new(&blocks, holes);
-        let end = fill(&mut sink);
+        let out = Blocks::new(v.block);
+        let mut sink = FileSink::new(&out, holes);
+        let filled = fill(&mut sink);
         // Of a damaged file the start is written too.  Nothing can fail here but a
         // file that is longer than one can be, and that isn't written.
-        let whole = sink.finish().is_ok();
-        let len = if whole { blocks.end.get() } else { 0 };
+        let (len, blocks) = match sink.finish() {
+            Ok(()) if v.way() == Way::Fat => (out.end.get(), out.end.get().div_ceil(v.block)),
+            Ok(()) => (out.end.get(), out.n.get()),
+            Err(_) => (0, 0),
+        };
         let held = Held {
             what: What::File,
             len,
-            blocks: match v.way() {
-                _ if !whole => 0,
-                Way::Fat => len.div_ceil(v.block),
-                _ => blocks.n.get(),
-            },
+            blocks,
         };
         self.put(path, on, file, held);
-        end
+        filled
     }
 
     /// The big file that SAME says it is: a link where it was there before.
@@ -940,6 +969,7 @@ impl Room {
         holes: Holes,
         fill: &mut dyn FnMut(&mut dyn DataSink) -> Result<T, DataError>,
     ) -> Result<T, DataError> {
+        // autorewritten
         let next = self.bigs.len() as u64;
         let file = same.map(|s| *self.bigs.entry(s).or_insert(next));
         let known = |f: u64| (0..self.volumes.len()).any(|v| self.files.contains_key(&(f, v)));
@@ -955,9 +985,10 @@ impl Room {
     /// The big file PATH isn't as it was: another name of it is written in full, as its
     /// own slices may be better.
     pub(crate) fn spoilt(&mut self, path: &RelPath) {
-        let Some(&n) = self.there.get(&self.key(path)) else {
+        let Some(n) = self.number(path.bytes()) else {
             return;
         };
+        // With two it is a link to one that is right.
         if self.objects[n as usize].names == 1 {
             self.files.retain(|_, i| i.object != Some(n));
         }
@@ -965,20 +996,20 @@ impl Room {
 
     /// The object E that isn't a file with data of its own.
     pub(crate) fn other(&mut self, e: &Entry) {
+        // autorewritten
         if e.kind == Kind::Dir {
             return self.directory(&e.path);
         }
         let Some(on) = self.place(&e.path, false) else {
             return;
         };
-        let v = &self.volumes[on].0;
         let held = match &e.kind {
             Kind::HardLink { .. } => {
-                let len = e.size.unwrap_or(0);
-                return self.link(&e.path, on, e.file, Some(len).filter(|_| e.has_data));
+                let len = e.has_data.then(|| e.size.unwrap_or(0));
+                return self.link(&e.path, on, e.file, len);
             }
             // There are no others.
-            _ if v.way() == Way::Fat => return,
+            _ if self.volumes[on].0.way() == Way::Fat => return,
             Kind::Symlink { target } if target.len() > FAST_LINK => Held::LONG,
             _ => Held::BARE,
         };
@@ -1000,13 +1031,15 @@ impl Room {
 
     /// PATH has the attributes ALL, if it is there.
     pub(crate) fn attributes(&mut self, path: &RelPath, all: &[Xattr]) {
-        let there = self.at(path.bytes()).is_some() || self.mounted(path.bytes());
-        if !there && !self.forgets() {
+        // autorewritten
+        let known = self.at(path.bytes()).is_some() || self.mounted(path.bytes());
+        if !known && !self.forgets() {
             return;
         }
         let bytes = |(name, value): &Xattr| (name.len() + value.len() + 24) as u64;
         let bytes = all.iter().map(bytes).fold(0, u64::saturating_add);
-        if let Some((v, need)) = self.on(path).map(|on| &mut self.volumes[on]) {
+        if let Some(on) = self.on(path) {
+            let (v, need) = &mut self.volumes[on];
             need.most = need.most.saturating_add(v.attributes(bytes));
         }
     }

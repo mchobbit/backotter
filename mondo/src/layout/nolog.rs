@@ -36,15 +36,6 @@ impl Guessed {
     }
 }
 
-/// A partition before it has a place.
-struct Wanted {
-    number: u32,
-    bytes: u64,
-    kind: Option<&'static str>,
-    /// Where its size is from; `None` for one that is made up.
-    from: Option<(Whence, &'static str)>,
-}
-
 /// The disk NAME, of which fdisk's block D has no table that can be used.
 ///
 /// A need goes on with a stand-in: `make` reports all needs at once, and
@@ -325,54 +316,79 @@ fn id(
     Ok(signature(&hex[..8]).unwrap_or_else(|| "00000001".into()))
 }
 
+/// A partition before it has a place.
+struct Wanted {
+    number: u32,
+    /// 0 where no record has its size.
+    bytes: u64,
+    /// The GUID of its type, on an MBR too; `None` where no row tells it.
+    kind: Option<&'static str>,
+    /// Where its size is from; `None` for one that is made up.
+    from: Option<(Whence, &'static str)>,
+}
+
 /// The partitions some record names, by their numbers.
 fn wanted(facts: &Facts, name: &str, uefi: bool, gpt: bool, boot: bool) -> Vec<Wanted> {
+    // autorewritten
     let mut all: BTreeMap<u32, Wanted> = BTreeMap::new();
+    // Of two rows with one number the first counts.
     for (number, r) in rows(facts, name) {
-        let esp = facts.esps.iter().any(|e| e.mount == r.mount) && r.format == "vfat";
-        let kind = match r.format.as_str() {
-            _ if esp && uefi => ESP,
-            "swap" => SWAP,
-            "lvm" => LVM,
-            _ => LINUX,
-        };
-        let device = &r.device;
-        let mut swaps = facts.swaps.here().into_iter().flatten();
-        let used = !r.swap_size() || swaps.any(|s| s.path == *device);
-        let kib = match r.size {
-            // The page with the header isn't in /proc/swaps' size.
-            RowSize::Kib(k) if r.swap_size() => k.saturating_add(4),
-            RowSize::Kib(k) => k,
-            RowSize::Lvm | RowSize::Raid | RowSize::Unknown => 0,
-        };
-        let from = (used && kib > 0).then_some((Whence::Record, MOUNTLIST));
-        all.entry(number).or_insert(Wanted {
-            number,
-            bytes: kib.saturating_mul(1024),
-            kind: Some(kind),
-            from,
-        });
+        all.entry(number)
+            .or_insert_with(|| by_row(facts, number, r, uefi));
     }
-    for (n, kib) in facts.partitions.here().into_iter().flatten() {
-        let Some((_, number)) = disks::split(n).filter(|(d, _)| *d == name) else {
+    // The kernel's sizes go before Mindi's.
+    for (partition, kib) in facts.partitions.here().into_iter().flatten() {
+        let Some((_, number)) = disks::split(partition).filter(|(disk, _)| *disk == name) else {
             continue;
         };
-        let bytes = kib.saturating_mul(1024);
         let w = all.entry(number).or_insert(Wanted {
             number,
-            bytes,
+            bytes: 0,
             kind: None,
             from: None,
         });
-        (w.bytes, w.from) = (bytes, Some((Whence::Log, PROC)));
+        w.bytes = kib.saturating_mul(1024);
+        w.from = Some((Whence::Log, PROC));
     }
     let mut all: Vec<Wanted> = all.into_values().collect();
-    // One that small has no other use.
-    let small = |w: &&mut Wanted| w.kind.is_none() && w.bytes <= 2 * MIB;
-    if let Some(w) = all.iter_mut().find(|w| gpt && boot && small(w)) {
-        w.kind = Some(BIOS_BOOT);
+    if gpt && boot {
+        // One that small has no other use.
+        let small = |w: &&mut Wanted| w.kind.is_none() && w.bytes <= 2 * MIB;
+        if let Some(w) = all.iter_mut().find(small) {
+            w.kind = Some(BIOS_BOOT);
+        }
     }
     all
+}
+
+/// The partition NUMBER, as the row R of the mountlist has it.
+fn by_row(facts: &Facts, number: u32, r: &MountRow, uefi: bool) -> Wanted {
+    // autorewritten
+    let on_esp = || facts.esps.iter().any(|e| e.mount == r.mount);
+    let kind = match r.format.as_str() {
+        "vfat" if uefi && on_esp() => ESP,
+        "swap" => SWAP,
+        "lvm" => LVM,
+        _ => LINUX,
+    };
+    let kib = match r.size {
+        // The page with the header isn't in /proc/swaps' size.
+        RowSize::Kib(k) if r.swap_size() => k.saturating_add(4),
+        RowSize::Kib(k) => k,
+        RowSize::Lvm | RowSize::Raid | RowSize::Unknown => 0,
+    };
+    // Mindi makes up the size of a swap that isn't in use.
+    let in_use = || {
+        let mut swaps = facts.swaps.here().into_iter().flatten();
+        swaps.any(|s| s.path == r.device)
+    };
+    let recorded = kib > 0 && (!r.swap_size() || in_use());
+    Wanted {
+        number,
+        bytes: kib.saturating_mul(1024),
+        kind: Some(kind),
+        from: recorded.then_some((Whence::Record, MOUNTLIST)),
+    }
 }
 
 /// The partitions one after the other, in the order of their numbers.
@@ -383,58 +399,26 @@ fn place(
     path: &str,
     (gpt, sector): (bool, u64),
 ) -> Result<Vec<Part>, Refusal> {
-    let big = || needs_log(&format!("the sizes on {disk} are too big for any disk"));
+    // autorewritten
+    let too_big = || needs_log(&format!("the sizes on {disk} are too big for any disk"));
+    // Each starts on a multiple of 1 MiB, the first at 1 MiB.
     let step = MIB / sector;
-    let (mut parts, mut next): (Vec<Part>, u64) = (Vec::new(), step);
+    let mut next = step;
+    let mut before = 0;
+    let mut parts = Vec::new();
     for w in wanted {
         let name = disks::part_name(disk, w.number);
         let path = format!("{path}/partitions/{}", parts.len());
-        let before = parts.last().map_or(0, |p| p.number);
         if w.number > before + 1 {
             let gap = disks::part_name(disk, before + 1);
             work.nolog.said.entry("gaps").or_default().push(gap);
         }
+        before = w.number;
 
-        let set = format!("{name}.start");
-        let start = if let Some(n) = work.asked.number(&set) {
-            let at = format!("{path}/start_lba");
-            work.marks.answered(&set, at, &n.to_string(), None);
-            n
-        } else {
-            work.nolog
-                .add("starts", format!("{path}/start_lba"), disk.into());
-            next
-        };
-
-        let set = format!("{name}.sectors");
-        let recorded = w.bytes.div_ceil(sector);
-        let sectors = if let Some(n) = work.asked.number(&set) {
-            let backup = (recorded.to_string(), w.from.map_or("", |f| f.1));
-            let backup = w.from.map(|_| (backup.0.as_str(), backup.1));
-            let at = format!("{path}/sectors");
-            work.marks.answered(&set, at, &n.to_string(), backup);
-            n
-        } else if let Some((from, source)) = w.from {
-            work.marks.value(format!("{path}/sectors"), from, source);
-            recorded
-        } else if w.bytes == 0 {
-            let why = format!("how many sectors {name} had");
-            work.marks.need(set, why, None);
-            step
-        } else {
-            work.nolog
-                .add("starts", format!("{path}/sectors"), disk.into());
-            if w.kind == Some(SWAP) {
-                work.nolog
-                    .said
-                    .entry("idle")
-                    .or_default()
-                    .push(name.clone());
-            }
-            recorded
-        };
-        let end = start.checked_add(sectors).ok_or_else(big)?;
-        next = end.checked_next_multiple_of(step).ok_or_else(big)?;
+        let start = start(work, disk, &name, &path, next);
+        let sectors = sectors(work, w, disk, &name, &path, sector);
+        let end = start.checked_add(sectors).ok_or_else(too_big)?;
+        next = end.checked_next_multiple_of(step).ok_or_else(too_big)?;
 
         let kind = kind(work, w, &name, gpt, &path)?;
         let uuid = disks::given_uuid(work, &name, gpt, &path)?;
@@ -452,6 +436,57 @@ fn place(
     Ok(parts)
 }
 
+/// Where the partition NAME starts: as answered, else at NEXT.
+fn start(work: &mut Work<'_>, disk: &str, name: &str, path: &str, next: u64) -> u64 {
+    let path = format!("{path}/start_lba");
+    let set = format!("{name}.start");
+    if let Some(n) = work.asked.number(&set) {
+        work.marks.answered(&set, path, &n.to_string(), None);
+        return n;
+    }
+    work.nolog.add("starts", path, disk.into());
+    next
+}
+
+/// How many sectors the partition NAME has.
+fn sectors(
+    work: &mut Work<'_>,
+    w: &Wanted,
+    disk: &str,
+    name: &str,
+    path: &str,
+    sector: u64,
+) -> u64 {
+    // autorewritten
+    let path = format!("{path}/sectors");
+    let set = format!("{name}.sectors");
+    let known = w.bytes.div_ceil(sector);
+    if let Some(n) = work.asked.number(&set) {
+        // One that Mindi made up is nothing to go against.
+        let text = known.to_string();
+        let backup = w.from.map(|(_, source)| (text.as_str(), source));
+        work.marks.answered(&set, path, &n.to_string(), backup);
+        return n;
+    }
+    if let Some((from, source)) = w.from {
+        work.marks.value(path, from, source);
+        return known;
+    }
+    if w.bytes == 0 {
+        work.marks
+            .need(set, format!("how many sectors {name} had"), None);
+        // While the answer is missing, 1 MiB.
+        return MIB / sector;
+    }
+    work.nolog.add("starts", path, disk.into());
+    if w.kind == Some(SWAP) {
+        let idle = work.nolog.said.entry("idle").or_default();
+        idle.push(name.into());
+    }
+    known
+}
+
+/// The type of the partition NAME, as its table has it.
 fn kind(
     work: &mut Work<'_>,
     w: &Wanted,
@@ -459,8 +494,9 @@ fn kind(
     gpt: bool,
     path: &str,
 ) -> Result<String, Refusal> {
-    let set = format!("{name}.type");
+    // autorewritten
     let path = format!("{path}/type");
+    let set = format!("{name}.type");
     if let Some(given) = disks::given_kind(work, &set, gpt)? {
         work.marks.answered(&set, path, &given, None);
         return Ok(given);

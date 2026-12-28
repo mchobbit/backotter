@@ -85,6 +85,11 @@ fn strs(v: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+/// Whether V has `true` at PATH: anything else there, or nothing, is a no.
+fn is_true(v: &Value, path: &[&str]) -> bool {
+    v.at(path) == Some(&Value::Bool(true))
+}
+
 /// Whether the dump was made on the running system (p7 as files there).
 pub fn live(z: &Value) -> bool {
     z.get_bool("live") == Some(true)
@@ -303,15 +308,15 @@ pub fn host_problems(
 impl Builder<'_> {
     /// p7 (live) and p8 at the backup's tree, which no fstab line mounts.
     pub(crate) fn zimaos_mounts(&mut self, z: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
+        // autorewritten
         let mut out = Vec::new();
         for (i, at) in tree(z) {
             let what = format!("p{} ({})", i + 1, NAMES[i]);
-            let Some(x) = part(z, i) else {
+            let Some(p) = part(z, i) else {
                 continue; // zimaos_problems says so
             };
-            let (Some(src), Some(ty)) = (s(x, "device"), s(x, "fstype").filter(|y| !y.is_empty()))
-            else {
+            let fstype = s(p, "fstype").filter(|ty| !ty.is_empty());
+            let (Some(src), Some(ty)) = (s(p, "device"), fstype) else {
                 self.problems.push(format!(
                     "ZimaOS: the dump doesn't say which device or filesystem {what} is"
                 ));
@@ -322,21 +327,11 @@ impl Builder<'_> {
                     .push(format!("ZimaOS: {what} is {src}, which isn't restored"));
                 continue;
             };
-            out.push((
-                at.to_string(),
-                Cmd::new(&[
-                    "mount",
-                    "-t",
-                    &ty,
-                    "-o",
-                    "defaults",
-                    &node,
-                    &format!("{t}{at}"),
-                ])
-                .why(format!(
-                    "ZimaOS: {what}, at {at} in the backup's tree, where ZimaOS mounts it"
-                )),
-            ));
+            let dir = format!("{}{at}", self.opts.target);
+            let mount = Cmd::new(&["mount", "-t", &ty, "-o", "defaults", &node, &dir]).why(
+                format!("ZimaOS: {what}, at {at} in the backup's tree, where ZimaOS mounts it"),
+            );
+            out.push((at.to_string(), mount));
         }
         out
     }
@@ -345,15 +340,17 @@ impl Builder<'_> {
     /// restored empty (the /etc overlay's work directory, overlayfs's
     /// scratch, which it wants empty at mount), the directory itself kept.
     pub(crate) fn zimaos_restore_globs(&self) -> Vec<String> {
-        match of(&self.layout.v) {
-            Some(z) if live(z) => vec![format!("!{OVERLAY_AT}/{WORK}/**")],
-            _ => Vec::new(),
+        if of(&self.layout.v).is_some_and(live) {
+            vec![format!("!{OVERLAY_AT}/{WORK}/**")]
+        } else {
+            Vec::new()
         }
     }
 
     /// What load doesn't restore on `ZimaOS` (plan problems), and what the
     /// plan should say (notes).
     fn zimaos_problems(&mut self, z: &Value) {
+        // autorewritten
         for r in strs(z.get("refusals")) {
             self.problems
                 .push(format!("the dump refused this system: {r}"));
@@ -366,111 +363,40 @@ impl Builder<'_> {
                 "ZimaOS: the dump says the source didn't boot by UEFI, and ZimaOS boots by UEFI only (GRUB's EFI/BOOT/BOOTX64.EFI on p1)".into(),
             );
         }
-        let live = live(z);
-        for i in 0..8 {
-            let Some(p) = part(z, i) else {
-                self.problems.push(format!(
-                    "ZimaOS: the dump has no partition {} ({})",
-                    i + 1,
-                    NAMES[i]
-                ));
-                continue;
-            };
-            if s(p, "partuuid").map(|u| u.to_ascii_lowercase()).as_deref() != Some(GUIDS[i])
-                || s(p, "partlabel").as_deref() != Some(NAMES[i])
-            {
-                self.problems.push(format!(
-                    "ZimaOS: the dump's partition {} isn't the installer's {} ({})",
-                    i + 1,
-                    NAMES[i],
-                    GUIDS[i]
-                ));
-            }
-        }
-        // The raw ones: p1-p6 (p7 too offline) raw, the tree's not.
-        let raws: Vec<String> = crate::rawpart::of_layout(&self.layout.v)
-            .into_iter()
-            .map(|(n, _, _)| n)
-            .collect();
-        for i in 0..8 {
-            let Some(dev) = part(z, i).and_then(|p| s(p, "device")) else {
-                continue;
-            };
-            let want = i < raw_n(z);
-            if raws.contains(&dev) != want {
-                self.problems.push(format!(
-                    "ZimaOS: {dev} ({}) is {} in the dump, and a {} dump takes it {}",
-                    NAMES[i],
-                    if want {
-                        "not a raw partition"
-                    } else {
-                        "a raw partition"
-                    },
-                    if live { "live" } else { "dump --disk" },
-                    if want {
-                        "raw (byte for byte)"
-                    } else {
-                        "as files"
-                    }
-                ));
-            }
-        }
-        for (i, _) in tree(z) {
-            let Some(p) = part(z, i) else { continue };
-            if s(p, "fstype").as_deref() != Some("ext4") {
-                self.problems.push(format!(
-                    "ZimaOS: {} holds {}, not ext4",
-                    NAMES[i],
-                    s(p, "fstype").unwrap_or_else(|| "nothing known".into())
-                ));
-            }
-            if s(p, "fs_uuid").is_none_or(|u| u.is_empty()) {
-                self.problems.push(format!(
-                    "ZimaOS: the dump has no filesystem UUID of {}, which is made again with it",
-                    NAMES[i]
-                ));
-            }
-        }
-        // The gate's file (`marker`).
-        if live {
-            if z.at(&["overlay", "upper_etc"]) != Some(&Value::Bool(true)) {
-                self.problems.push(format!("ZimaOS: the dump didn't see p7's {UPPER} (the /etc overlay's upper), which the boot stage's gate takes to mean the restore is done: a layout bko-holt hasn't seen"));
-            }
-        } else if z.at(&["data", "log"]) != Some(&Value::Bool(true)) {
-            // The dump read p8 for it (boot.zimaos.data), as GNOME OS's
-            // records restored_marker_present: without it the gate would
-            // never open, however complete the restore.
-            let read = z.at(&["data", "read"]) == Some(&Value::Bool(true));
-            self.problems.push(if read {
-                format!("ZimaOS: the dump saw no {DATA_LOG} on p8 (casaos-data; ZimaOS's /var/log, made on its first boot), which the boot stage's gate takes to mean the restore is done ({MARKER_OFFLINE}): ZimaOS never booted from this disk; boot it once, and dump again")
-            } else {
-                format!("ZimaOS: the dump couldn't read p8 (casaos-data) for its {DATA_LOG}, which the boot stage's gate takes to mean the restore is done ({MARKER_OFFLINE}): dump again with p8 readable")
-            });
-        }
-        // The table: as the dump has it; only p8's size may change.
-        match disk_of(self.layout, z) {
-            None => self
-                .problems
-                .push("ZimaOS: the plan has no disk holding the dump's p1 (casaos-boot)".into()),
-            Some(d) => {
-                let fitted = self.opts.fit_by(&d.name).is_some();
-                let faults = table_faults(z, d, fitted);
-                if !faults.is_empty() {
-                    self.problems.push(format!(
-                        "ZimaOS: the plan's table of {} isn't the installer's as the dump has it (only casaos-data, p8, may change size, and only under --fit-largest or --fit): {}",
-                        d.name,
-                        faults.join("; ")
-                    ));
-                }
-            }
-        }
-        if z.at(&["boot", "fallback"]) != Some(&Value::Bool(true)) {
+        self.problems.extend(record_faults(z));
+        self.problems.extend(capture_faults(&self.layout.v, z));
+        self.problems.extend(tree_faults(z));
+        self.problems.extend(gate_fault(z));
+        self.problems.extend(self.zimaos_table_problem(z));
+        self.zimaos_notes(z);
+    }
+
+    /// The plan's table held to the dump's: only p8's size may change.
+    fn zimaos_table_problem(&self, z: &Value) -> Option<String> {
+        // autorewritten
+        let Some(d) = disk_of(self.layout, z) else {
+            return Some("ZimaOS: the plan has no disk holding the dump's p1 (casaos-boot)".into());
+        };
+        let faults = table_faults(z, d, self.opts.fit_by(&d.name).is_some());
+        (!faults.is_empty()).then(|| {
+            format!(
+                "ZimaOS: the plan's table of {} isn't the installer's as the dump has it (only casaos-data, p8, may change size, and only under --fit-largest or --fit): {}",
+                d.name,
+                faults.join("; ")
+            )
+        })
+    }
+
+    /// What the plan should say of a `ZimaOS` restore (notes).
+    fn zimaos_notes(&mut self, z: &Value) {
+        // autorewritten
+        if !is_true(z, &["boot", "fallback"]) {
             self.notes.push(format!("ZimaOS: p1 had no {FALLBACK} when the dump was made, so no NVRAM entry is made for it (it is restored as it was)"));
         }
         if self.opts.no_nvram || self.opts.removable {
             self.notes.push(format!("ZimaOS: no NVRAM entry is made (--no-nvram or --removable): the restored disk boots by p1's {FALLBACK}, the removable path, where the firmware looks for one; nothing is written to p1, which is restored byte for byte"));
         }
-        if live {
+        if live(z) {
             self.notes.push(format!("ZimaOS: p7 (casaos-overlay) is restored as files, so its inode numbers are new: zimaos-etc-overlay's {ETC_STATE} record names the old upper_etc's, and the first restored boot adopts the upper as a legacy generation and builds /etc once more (docs/design/zimaos.md, decision 1; a dump --disk takes p7 raw)"));
         }
         self.notes.push("ZimaOS: boot the restored disk with the source's disk detached: both carry the installer's fixed PARTUUIDs, and ZimaOS's init drops to sulogin when it finds two".into());
@@ -478,9 +404,10 @@ impl Builder<'_> {
 
     /// The boot stage on `ZimaOS` (docs/design/zimaos.md, plan item 5).
     pub(crate) fn zimaos_boot(&mut self, z: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.zimaos_problems(z);
         let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
+        let gate = format!(
             "refuses to start unless {t}/{} is there: the restored {}",
             marker(&self.layout.v),
             if live(z) {
@@ -488,39 +415,26 @@ impl Builder<'_> {
             } else {
                 "p8 (casaos-data)"
             }
-        ))];
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        );
         let what = "ZimaOS: p1 (GRUB, GRUB.CFG, grubenv), the slots and the boot state are restored byte for byte, p7 and p8 as files; no grub-install, no initramfs, no chroot (there is no root to chroot into: / is a slot's squashfs): every PARTUUID, the FAT serial and grubenv's MACHINE_ID are kept, so the restored system boots its slot as the source did, with no first boot";
         self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        let tdev = disk_of(self.layout, z)
-            .and_then(|d| self.names.mapping.target_of(&d.name))
-            .map(|x| format!("/dev/{x}"));
-        let Some(tdev) = tdev else {
+        let mut out = vec![
+            Cmd::note(gate),
+            Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"),
+            Cmd::note(what),
+        ];
+        let target = disk_of(self.layout, z).and_then(|d| self.names.mapping.target_of(&d.name));
+        let Some(target) = target else {
             self.problems
                 .push("ZimaOS: ZimaOS's disk has no target".into());
             return out;
         };
-        let exe = std::env::current_exe()
-            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-        // Not `warns`, nor `|| true`: a mismatch fails the boot stage here,
-        // before the NVRAM entry, also on a `--through` run that took the
-        // restore as done by its marker though a raw write had failed.
-        let reads: u64 = raw_wants(&self.layout.v)
-            .iter()
-            .filter(|(i, ..)| *i < raw_n(z))
-            .filter_map(|(_, size, _)| *size)
-            .sum();
+        let tdev = format!("/dev/{target}");
         let nvram = self.zimaos_makes_nvram(z);
-        let mut check = vec![exe.as_str(), "zimaos-check", &self.opts.layout, &tdev];
+        out.push(self.zimaos_check_cmd(z, &tdev, nvram));
         if nvram {
-            check.push("--nvram");
+            out.extend(nvram_entry(&tdev));
         }
-        out.push(
-            Cmd::new(&check)
-                .why(format!("the target's own GPT has the installer's eight as the dump has them; every raw partition (p1-p{}) is the dump's byte for byte (its SHA-256: it reads about {}), so the restore stage's raw writes all finished; and the restored p1 (read, not mounted) has the dump's {GRUBENV} keys (the slots' state, MACHINE_ID), {GRUB_CFG} (its root=PARTUUIDs the restored slots'), FAT serial and label. Any mismatch stops this stage before the NVRAM entry; where a raw partition isn't the dump's, it says what to do if this restore broke off and what to do if the restored ZimaOS has booted since{}", raw_n(z), about(reads), if nvram { " (then with the NVRAM entry's command, to run by hand)" } else { "" })),
-        );
-        out.extend(self.zimaos_nvram(z, &tdev));
         out.push(
             log_copy(&format!("{t}{DATA_AT}"), &format!("{t}/{LOG}"))
                 .why(format!("this restore's log, on the restored p8 (ZimaOS's /DATA/{LOG_DIR}), never in p7's {UPPER}")),
@@ -529,37 +443,154 @@ impl Builder<'_> {
         out
     }
 
-    /// Whether the boot stage makes `ZimaOS`'s NVRAM entry (`zimaos_nvram`):
+    /// `bko-holt zimaos-check` of the target disk TDEV, NVRAM saying whether
+    /// the stage makes the NVRAM entry after it.  Not `warns`, nor
+    /// `|| true`: a mismatch fails the boot stage here, before that entry,
+    /// also on a `--through` run that took the restore as done by its marker
+    /// though a raw write had failed.
+    fn zimaos_check_cmd(&self, z: &Value, tdev: &str, nvram: bool) -> Cmd {
+        // autorewritten
+        let exe = super::zfs_be::self_exe();
+        let mut argv = vec![exe.as_str(), "zimaos-check", &self.opts.layout, tdev];
+        if nvram {
+            argv.push("--nvram");
+        }
+        let n_raw = raw_n(z);
+        let reads: u64 = raw_wants(&self.layout.v)
+            .iter()
+            .filter(|(i, ..)| *i < n_raw)
+            .filter_map(|(_, size, _)| *size)
+            .sum();
+        let reads = about(reads);
+        let by_hand = if nvram {
+            " (then with the NVRAM entry's command, to run by hand)"
+        } else {
+            ""
+        };
+        Cmd::new(&argv).why(format!("the target's own GPT has the installer's eight as the dump has them; every raw partition (p1-p{n_raw}) is the dump's byte for byte (its SHA-256: it reads about {reads}), so the restore stage's raw writes all finished; and the restored p1 (read, not mounted) has the dump's {GRUBENV} keys (the slots' state, MACHINE_ID), {GRUB_CFG} (its root=PARTUUIDs the restored slots'), FAT serial and label. Any mismatch stops this stage before the NVRAM entry; where a raw partition isn't the dump's, it says what to do if this restore broke off and what to do if the restored ZimaOS has booted since{by_hand}"))
+    }
+
+    /// Whether the boot stage makes `ZimaOS`'s NVRAM entry (`nvram_entry`):
     /// not `--no-nvram` nor `--removable`, a UEFI layout, and the dump saw
     /// p1's `BOOTX64.EFI` (`boot.fallback`).
     fn zimaos_makes_nvram(&self, z: &Value) -> bool {
         !self.opts.no_nvram
             && !self.opts.removable
             && self.layout.uefi()
-            && z.at(&["boot", "fallback"]) == Some(&Value::Bool(true))
+            && is_true(z, &["boot", "fallback"])
     }
+}
 
-    /// The NVRAM entry legacy-installer's `register_uefi_boot_entry` makes
-    /// (`efibootmgr -c -d DISK -p 1 -L ZimaOS -l '\EFI\BOOT\BOOTX64.EFI'`,
-    /// which puts it first in BootOrder), the old "ZimaOS" ones and those
-    /// for this partition and loader deleted first.
-    fn zimaos_nvram(&mut self, z: &Value, tdev: &str) -> Vec<Cmd> {
-        if !self.zimaos_makes_nvram(z) {
-            return Vec::new();
+/// Where the dump's own record of the eight isn't the installer's: one
+/// missing, or under another name or PARTUUID.
+fn record_faults(z: &Value) -> Vec<String> {
+    // autorewritten
+    let mut out = Vec::new();
+    for (i, (name, guid)) in NAMES.into_iter().zip(GUIDS).enumerate() {
+        let n = i + 1;
+        let Some(p) = part(z, i) else {
+            out.push(format!("ZimaOS: the dump has no partition {n} ({name})"));
+            continue;
+        };
+        let has_guid = s(p, "partuuid").is_some_and(|u| u.eq_ignore_ascii_case(guid));
+        if !has_guid || s(p, "partlabel").as_deref() != Some(name) {
+            out.push(format!(
+                "ZimaOS: the dump's partition {n} isn't the installer's {name} ({guid})"
+            ));
         }
-        let mut dedupe = efi_dedupe(tdev, 1, NVRAM_LOADER);
-        dedupe
-            .argv
-            .extend(["--label".to_string(), NVRAM_LABEL.to_string()]);
-        vec![
-            dedupe.why(format!("NVRAM's entries for p1 and {NVRAM_LOADER}, and those labelled \"{NVRAM_LABEL}\" (an earlier install's or restore's), deleted, as ZimaOS's bootstrap deletes them before it makes its own")),
-            Cmd::new(&[
-                "efibootmgr", "--quiet", "--create", "--disk", tdev, "--part", "1",
-                "--label", NVRAM_LABEL, "--loader", NVRAM_LOADER,
-            ])
-            .why("ZimaOS: the NVRAM entry legacy-installer's register_uefi_boot_entry makes, first in BootOrder"),
-        ]
     }
+    out
+}
+
+/// Where the dump took one of the eight the wrong way: p1-p6 (p7 too
+/// offline) go raw, the tree's as files.
+fn capture_faults(layout: &Value, z: &Value) -> Vec<String> {
+    // autorewritten
+    let raws: Vec<String> = crate::rawpart::of_layout(layout)
+        .into_iter()
+        .map(|(dev, _, _)| dev)
+        .collect();
+    let dump = if live(z) { "live" } else { "dump --disk" };
+    let mut out = Vec::new();
+    for (i, name) in NAMES.into_iter().enumerate() {
+        let Some(dev) = part(z, i).and_then(|p| s(p, "device")) else {
+            continue;
+        };
+        let wants_raw = i < raw_n(z);
+        if raws.contains(&dev) == wants_raw {
+            continue;
+        }
+        let (is, takes_it) = if wants_raw {
+            ("not a raw partition", "raw (byte for byte)")
+        } else {
+            ("a raw partition", "as files")
+        };
+        out.push(format!(
+            "ZimaOS: {dev} ({name}) is {is} in the dump, and a {dump} dump takes it {takes_it}"
+        ));
+    }
+    out
+}
+
+/// Why the tree's filesystems can't be made again as they were: not ext4,
+/// or of no known UUID.
+fn tree_faults(z: &Value) -> Vec<String> {
+    // autorewritten
+    let mut out = Vec::new();
+    for (i, _) in tree(z) {
+        let Some(p) = part(z, i) else { continue };
+        let name = NAMES[i];
+        let fstype = s(p, "fstype").unwrap_or_else(|| "nothing known".into());
+        if fstype != "ext4" {
+            out.push(format!("ZimaOS: {name} holds {fstype}, not ext4"));
+        }
+        if s(p, "fs_uuid").is_none_or(|u| u.is_empty()) {
+            out.push(format!(
+                "ZimaOS: the dump has no filesystem UUID of {name}, which is made again with it"
+            ));
+        }
+    }
+    out
+}
+
+/// Why the boot stage's gate would never open, however complete the restore:
+/// the dump didn't see its file (`marker`).  Offline the dump read p8 for it
+/// (boot.zimaos.data), as GNOME OS's records `restored_marker_present`.
+fn gate_fault(z: &Value) -> Option<String> {
+    // autorewritten
+    if live(z) {
+        (!is_true(z, &["overlay", "upper_etc"])).then(|| format!("ZimaOS: the dump didn't see p7's {UPPER} (the /etc overlay's upper), which the boot stage's gate takes to mean the restore is done: a layout bko-holt hasn't seen"))
+    } else if is_true(z, &["data", "log"]) {
+        None
+    } else if is_true(z, &["data", "read"]) {
+        Some(format!(
+            "ZimaOS: the dump saw no {DATA_LOG} on p8 (casaos-data; ZimaOS's /var/log, made on its first boot), which the boot stage's gate takes to mean the restore is done ({MARKER_OFFLINE}): ZimaOS never booted from this disk; boot it once, and dump again"
+        ))
+    } else {
+        Some(format!(
+            "ZimaOS: the dump couldn't read p8 (casaos-data) for its {DATA_LOG}, which the boot stage's gate takes to mean the restore is done ({MARKER_OFFLINE}): dump again with p8 readable"
+        ))
+    }
+}
+
+/// The NVRAM entry legacy-installer's `register_uefi_boot_entry` makes
+/// (`efibootmgr -c -d DISK -p 1 -L ZimaOS -l '\EFI\BOOT\BOOTX64.EFI'`,
+/// which puts it first in BootOrder), the old "ZimaOS" ones and those
+/// for this partition and loader deleted first.
+fn nvram_entry(tdev: &str) -> [Cmd; 2] {
+    // autorewritten
+    let mut dedupe = efi_dedupe(tdev, 1, NVRAM_LOADER);
+    dedupe
+        .argv
+        .extend(["--label".to_string(), NVRAM_LABEL.to_string()]);
+    [
+        dedupe.why(format!("NVRAM's entries for p1 and {NVRAM_LOADER}, and those labelled \"{NVRAM_LABEL}\" (an earlier install's or restore's), deleted, as ZimaOS's bootstrap deletes them before it makes its own")),
+        Cmd::new(&[
+            "efibootmgr", "--quiet", "--create", "--disk", tdev, "--part", "1",
+            "--label", NVRAM_LABEL, "--loader", NVRAM_LOADER,
+        ])
+        .why("ZimaOS: the NVRAM entry legacy-installer's register_uefi_boot_entry makes, first in BootOrder"),
+    ]
 }
 
 // --- zimaos-check ------------------------------------------------------------

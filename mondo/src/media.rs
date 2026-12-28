@@ -536,7 +536,8 @@ impl Media {
 
     /// What is in every medium's `archives/`, by name.
     fn scan(&mut self) -> Result<Found, Refusal> {
-        let mut f = Found::default();
+        // autorewritten
+        let mut found = Found::default();
         let (mut odd, mut odd_shown) = (0u64, Vec::new());
         for (medium, d) in self.discs.iter().enumerate() {
             let top = d.dir.join("archives");
@@ -545,53 +546,25 @@ impl Media {
                 Refusal::new("not_a_medium", text)
             };
             for e in top.read_dir().map_err(gone)? {
-                let name = e.map_err(gone)?.file_name();
-                let known = name.to_str().map(|n| (n, Name::of(n)));
-                let Some((name, kind)) = known.filter(|(_, k)| *k != Name::Unknown) else {
+                let raw = e.map_err(gone)?.file_name();
+                // One that isn't UTF-8 is as unknown as an empty one.
+                let name = raw.to_str().unwrap_or_default();
+                let kind = Name::of(name);
+                if kind == Name::Unknown {
                     odd += 1;
                     if odd_shown.len() < 5 {
-                        odd_shown.push(show(name.as_encoded_bytes()));
+                        odd_shown.push(show(raw.as_encoded_bytes()));
                     }
                     continue;
-                };
+                }
                 let place = Place {
                     medium,
                     rel: format!("archives/{name}"),
                 };
-                let suffix = |s: &str| {
-                    Codec::from_suffix(s).ok_or_else(|| {
-                        // The suffix can be anything.
-                        let shown = show(place.rel.as_bytes());
-                        let text = format!("{shown} isn't packed in a way Mondo has");
-                        Refusal::new("unknown_suffix", text)
-                    })
-                };
-                match kind {
-                    Name::Set(n, format, s) => {
-                        let set = (format, suffix(s)?, place.clone());
-                        if let Some(other) = f.sets.insert(n, set) {
-                            return Err(twice(&format!("set {n}"), &other.2, &place, &self.discs));
-                        }
-                    }
-                    Name::OldSet => {
-                        let shown = show(place.rel.as_bytes());
-                        let text = format!("{shown} is of a kind only very old Mondos made");
-                        return Err(Refusal::new("unknown_suffix", text));
-                    }
-                    Name::List(kind, n) => {
-                        // Every later medium has the big files' again.
-                        f.lists.insert((kind, n), place);
-                    }
-                    Name::Slice(n, part, s) => {
-                        let codec = suffix(s)?;
-                        let parts = f.slices.entry(n).or_default();
-                        if let Some(other) = parts.insert(part, (codec, place.clone())) {
-                            let what = format!("slice {part} of big file {n}");
-                            return Err(twice(&what, &other.1, &place, &self.discs));
-                        }
-                    }
-                    Name::Other if name == "0.mondoarchive.log" => self.log = Some(place),
-                    Name::Other | Name::Unknown => {}
+                if name == "0.mondoarchive.log" {
+                    self.log = Some(place);
+                } else {
+                    self.sort_in(&mut found, &kind, place)?;
                 }
             }
         }
@@ -601,15 +574,49 @@ impl Media {
                 "{odd} files in archives/ aren't Mondo's and weren't read: {shown}"
             ));
         }
-        Ok(f)
+        Ok(found)
+    }
+
+    /// Puts the file at PLACE where its name says it belongs.
+    fn sort_in(&self, found: &mut Found, name: &Name<'_>, place: Place) -> Result<(), Refusal> {
+        // autorewritten
+        let refused = |why: &str| {
+            // The suffix can be anything.
+            let text = format!("{} {why}", show(place.rel.as_bytes()));
+            Refusal::new("unknown_suffix", text)
+        };
+        let codec = |suffix: &str| {
+            Codec::from_suffix(suffix).ok_or_else(|| refused("isn't packed in a way Mondo has"))
+        };
+        match *name {
+            Name::Set(n, format, suffix) => {
+                let set = (format, codec(suffix)?, place.clone());
+                if let Some((.., other)) = found.sets.insert(n, set) {
+                    return Err(twice(&format!("set {n}"), &other, &place, &self.discs));
+                }
+            }
+            Name::OldSet => return Err(refused("is of a kind only very old Mondos made")),
+            Name::List(kind, n) => {
+                // Every later medium has the big files' again.
+                found.lists.insert((kind, n), place);
+            }
+            Name::Slice(n, part, suffix) => {
+                let slice = (codec(suffix)?, place.clone());
+                if let Some((_, other)) = found.slices.entry(n).or_default().insert(part, slice) {
+                    let what = format!("slice {part} of big file {n}");
+                    return Err(twice(&what, &other, &place, &self.discs));
+                }
+            }
+            Name::Other | Name::Unknown => {}
+        }
+        Ok(())
     }
 
     fn take_sets(&mut self, found: &Found, bigs: Option<&[Vec<u8>]>) -> Result<(), Refusal> {
+        // autorewritten
         let mut missing = Gaps::default();
-        let mut next = 0u64;
-        // Mondo makes a set's lists only if there is such a set.
-        let lists = found.lists.keys().filter_map(|&(_, n)| n).max();
-        let lists = lists.map_or(0, |n| u64::from(n) + 1);
+        // One past the last set that is there.
+        let mut next = 0;
         for (&n, (format, codec, place)) in &found.sets {
             missing.add(next, n.into());
             next = u64::from(n) + 1;
@@ -626,44 +633,19 @@ impl Media {
                 acls: list(List::Acls),
             });
         }
-        let counted = (self.records.files, self.count_listed(bigs));
-        if let Some(last) = self.records.last_set {
-            let end = u64::from(last) + 1;
-            // Mondo drops an empty last list without lowering the number.
-            // A lost set looks the same, but for the files it takes away.
-            let whole = matches!(counted, (Some(all), Some(listed)) if all <= listed);
-            if next > 0 && next == u64::from(last) && lists <= next && whole {
-                self.note(format!(
-                    "the records count set {last}, which had no files in it and isn't there"
-                ));
-            } else {
-                missing.add(next, end.max(lists));
-            }
-            if next > end {
-                let more = next - end;
-                self.note(format!(
-                    "{more} sets past the last one the records have ({last}); they're restored too"
-                ));
-            }
-        } else {
-            missing.add(next, lists.max(1));
-        }
+        // One past the last set by the lists: Mondo makes a set's only if there is such a set.
+        let lists = found.lists.keys().filter_map(|&(_, n)| n).max();
+        let lists = lists.map_or(0, |n| u64::from(n) + 1);
+        // And by the records.
+        let end = match self.records.last_set {
+            Some(last) => self.end_by_records(last.into(), next, bigs),
+            // There is always a set 0.
+            None => 1,
+        };
+        missing.add(next, end.max(lists));
         missing.refuse("set_missing", "file sets")?;
         if self.records.last_set.is_none() {
-            if let (Some(all), Some(listed)) = counted {
-                if all > listed {
-                    let text = format!(
-                        "the records count {all} files, the file lists {listed}, and nothing \
-                         says how many sets there were: some are missing after set {}",
-                        next.saturating_sub(1)
-                    );
-                    return Err(Refusal::new("set_missing", text));
-                }
-            }
-            self.note(
-                "the records don't say how many file sets there are, so one missing at the end \
-                 may go unseen",
-            );
+            self.without_last_set(next - 1, bigs)?;
         }
         let mut unlisted = Gaps::default();
         for s in self.sets.iter().filter(|s| s.filelist.is_none()) {
@@ -676,6 +658,86 @@ impl Media {
             ));
         }
         Ok(())
+    }
+
+    /// One past the last set there has to be, when the records say it is LAST and the
+    /// sets that are there end before NEXT.
+    fn end_by_records(&mut self, last: u64, next: u64, bigs: Option<&[Vec<u8>]>) -> u64 {
+        // autorewritten
+        let end = last + 1;
+        if next > end {
+            let more = next - end;
+            self.note(format!(
+                "{more} sets past the last one the records have ({last}); they're restored too"
+            ));
+        }
+        // Mondo drops an empty last list without lowering the number.
+        // A lost set looks the same, but for the files it takes away.
+        let counts = || (self.records.files, self.count_listed(bigs));
+        let none_lost = || matches!(counts(), (Some(all), Some(listed)) if all <= listed);
+        if next > 0 && next == last && none_lost() {
+            self.note(format!(
+                "the records count set {last}, which had no files in it and isn't there"
+            ));
+            return last;
+        }
+        end
+    }
+
+    /// The records don't say which set is the last.  Their count of files can still tell
+    /// that more is missing after LAST, the last one there is.
+    fn without_last_set(&mut self, last: u64, bigs: Option<&[Vec<u8>]>) -> Result<(), Refusal> {
+        // autorewritten
+        match (self.records.files, self.count_listed(bigs)) {
+            (Some(all), Some(listed)) if all > listed => {
+                let text = format!(
+                    "the records count {all} files, the file lists {listed}, and nothing \
+                     says how many sets there were: some are missing after set {last}"
+                );
+                Err(Refusal::new("set_missing", text))
+            }
+            _ => {
+                self.note(
+                    "the records don't say how many file sets there are, so one missing at the \
+                     end may go unseen",
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// The files in the sets' lists and in BIGS, Mondo's list of the big
+    /// ones: what the records' own count is of.  `None` as `count_names`.
+    fn count_listed(&self, bigs: Option<&[Vec<u8>]>) -> Option<u64> {
+        let bigs = bigs.unwrap_or_default().iter();
+        let regular = bigs.filter(|n| !is_device(n)).count() as u64;
+        Some(self.count_names()?.saturating_add(regular))
+    }
+
+    /// The lines of all the sets' file lists; `None` if one can't be read,
+    /// which the comparison with its set will say.
+    fn count_names(&self) -> Option<u64> {
+        // autorewritten
+        let mut lines = 0;
+        // They can be long, so none is held whole.
+        let mut buf = vec![0; 64 << 10];
+        for s in &self.sets {
+            let list = self.file(s.filelist.as_ref()?).ok()?;
+            let list = Range::whole(Arc::new(list));
+            let (mut at, mut last) = (0, b'\n');
+            loop {
+                let n = list.peek(at, &mut buf).ok()?;
+                let Some(&end) = buf[..n].last() else {
+                    break;
+                };
+                lines += buf[..n].iter().map(|&b| u64::from(b == b'\n')).sum::<u64>();
+                last = end;
+                at += n as u64;
+            }
+            // The last line may have no newline.
+            lines += u64::from(last != b'\n');
+        }
+        Some(lines)
     }
 
     /// The mount points of the file systems that find a file's blocks by a map, as ext2
@@ -768,38 +830,6 @@ impl Media {
                 ));
             }
         }
-    }
-
-    /// The files in the sets' lists and in BIGS, Mondo's list of the big
-    /// ones: what the records' own count is of.  `None` as `count_names`.
-    fn count_listed(&self, bigs: Option<&[Vec<u8>]>) -> Option<u64> {
-        let bigs = bigs.unwrap_or_default().iter();
-        let regular = bigs.filter(|n| !is_device(n)).count() as u64;
-        Some(self.count_names()?.saturating_add(regular))
-    }
-
-    /// The lines of all the sets' file lists; `None` if one can't be read,
-    /// which the comparison with its set will say.
-    fn count_names(&self) -> Option<u64> {
-        let mut lines = 0;
-        let mut buf = vec![0; 64 << 10];
-        for s in &self.sets {
-            let mut r = Range::whole(Arc::new(self.file(s.filelist.as_ref()?).ok()?));
-            let mut last = b'\n';
-            loop {
-                match r.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        lines += buf[..n].split(|&b| b == b'\n').count() as u64 - 1;
-                        last = buf[n - 1];
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(_) => return None,
-                }
-            }
-            lines += u64::from(last != b'\n');
-        }
-        Some(lines)
     }
 
     /// Every program the backup needs is there.

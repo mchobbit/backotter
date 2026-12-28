@@ -16,7 +16,7 @@ same day that led to the decision; it recommended Lilidog alone.
 | Guest builder `testvm/make-lilidog.sh`; review | Done 2026-12-28. Its own test passes |
 | Private guests (the rehearsal) | Done 2026-12-28. Five, on Cinqcent in `/bkoscratch/lilidog-wt/vms`. See "The guests" |
 | HoltTest1 | PASS on all five, 2026-12-28, run `lili1` (`bko-holt` 0007c897ae9d) |
-| Restore comparison | Done. Waits for the user's approval. See "HoltTest1" |
+| Restore comparison | Approved by the user, 2026-12-28. See "HoltTest1" |
 | BackShot1 on a laptop | Not started. Needs the user's word and a named laptop |
 | Row in bs1-all.md, memory note | Not started |
 

@@ -250,13 +250,15 @@ The walk of an overlay's upper directory (Linux alone) while its files go: readi
 load's check of a restored SteamOS is a script for Linux's sh, which illumos's (ksh93) doesn't parse.
 
 - lib-bko_holt load::steamos::tests::check_boot_records
-- lib-bko_holt load::steamos::tests::check_grub_and_fsids
+- lib-bko_holt load::steamos::tests::check_grub_kernel_and_initramfs
+- lib-bko_holt load::steamos::tests::check_grub_search_and_fsids
 - lib-bko_holt load::steamos::tests::check_ignores_dev_conf
 - lib-bko_holt load::steamos::tests::check_own_loader
 - lib-bko_holt load::steamos::tests::check_partsets_and_gpt
 - lib-bko_holt load::steamos::tests::check_passes
 - lib-bko_holt load::steamos::tests::check_slot_with_part_of_grub
 - lib-bko_holt load::steamos::tests::check_slot_without_grub
+- lib-bko_holt load::steamos::tests::check_the_esp
 - lib-bko_holt load::steamos::tests::efi_programs
 
 ## illumos-tools: illumos

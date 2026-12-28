@@ -218,117 +218,167 @@ fn deployment_of(path: &str) -> Option<(String, String)> {
     Some((stateroot.to_string(), name.to_string()))
 }
 
+/// A config that is there and can't be read, and why: what it asks for
+/// isn't known, which isn't that it asks for nothing.
+type Unread = (String, String);
+
 /// boot.ostree, for the running system whose physical root is mounted at
 /// PHYS (/sysroot).
 pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
+    // autorewritten
     let phys = phys.trim_end_matches('/');
     let cmdline_karg = sys.read("/proc/cmdline").and_then(|c| karg(&c));
-    let booted_path = cmdline_karg.as_deref().and_then(|k| resolve(sys, phys, k));
-    let booted = booted_path.as_deref().and_then(deployment_of);
+    let booted = cmdline_karg
+        .as_deref()
+        .and_then(|k| deployment_behind(sys, phys, k));
+    let stateroot = booted.as_deref().and_then(deployment_of).map(|(s, _)| s);
 
-    // Every deployment of every stateroot, with its origin.
-    let mut deployments = Vec::new();
+    // Each of these may warn of a file too large to read: their order is
+    // the warnings'.
+    let deployments = deployments(sys, phys, booted.as_deref());
+    let entries = loader_entries(sys, phys);
+    let mut unread = Vec::new();
+    let prepare_root = prepare_root(sys, &mut unread);
+    let repo = repo_config(sys, phys, &mut unread);
+    let grubenv = grubenv(sys);
+    for (f, why) in &unread {
+        sys.warn(format!("ostree: {f} can't be read ({why}), so whether it asks for fs-verity, which the archiver doesn't keep, can't be told: if it does, the restored system won't boot, or ostree won't take its restored objects"));
+    }
+    let unread: Vec<String> = unread.into_iter().map(|(f, _)| f).collect();
+
+    Obj::new()
+        .set("booted", sys.exists("/run/ostree-booted"))
+        .set("karg", cmdline_karg)
+        .set("physical_root", phys)
+        .set("stateroot", stateroot)
+        .set("booted_deployment", booted)
+        .set("deployments", deployments)
+        .set("boot_loader", sys.readlink("/boot/loader"))
+        .set("boot_links", boot_links(sys, phys))
+        .set("entries", entries)
+        .set("prepare_root", prepare_root)
+        .set("repo", repo)
+        .set("bootupd_state", sys.is_file("/boot/bootupd-state.json"))
+        .set("update_initramfs_ostree", update_initramfs_ostree(sys))
+        .set("grubenv", grubenv)
+        .set("image", bootc_image(sys))
+        .set_some("unread", (!unread.is_empty()).then_some(unread))
+        .build()
+}
+
+/// The path, from the physical root's top, of the deployment that an
+/// `ostree=` word leads to.
+fn deployment_behind(sys: &Sys, phys: &str, karg: &str) -> Option<String> {
+    resolve(sys, phys, karg).filter(|path| deployment_of(path).is_some())
+}
+
+/// Every deployment of every stateroot, with its origin.  BOOTED: the
+/// booted one's path.
+fn deployments(sys: &Sys, phys: &str, booted: Option<&str>) -> Vec<Value> {
+    // autorewritten
+    let mut found = Vec::new();
     for stateroot in sys.list(&format!("{phys}/ostree/deploy")) {
-        let dir = format!("{phys}/ostree/deploy/{stateroot}/deploy");
-        for name in sys.list(&dir) {
-            let Some((csum, serial)) = parse_deployment(&name) else {
+        let dir = format!("/ostree/deploy/{stateroot}/deploy");
+        for name in sys.list(&format!("{phys}{dir}")) {
+            let Some((checksum, serial)) = parse_deployment(&name) else {
                 continue;
             };
-            if !sys.is_dir(&format!("{dir}/{name}"))
-                || sys.readlink(&format!("{dir}/{name}")).is_some()
-            {
+            let path = format!("{dir}/{name}");
+            let mounted = format!("{phys}{path}");
+            // `is_dir` follows a link, and a link to a deployment isn't one.
+            if !sys.is_dir(&mounted) || sys.readlink(&mounted).is_some() {
                 continue;
             }
-            let origin = sys
-                .read(&format!("{dir}/{name}.origin"))
-                .map(|t| parse_ini(&t));
-            let origin = origin
-                .as_deref()
-                .and_then(|o| {
-                    ini_get(o, "origin", "container-image-reference")
-                        .or_else(|| ini_get(o, "origin", "refspec"))
-                })
-                .map(str::to_string);
-            let is_booted = booted
-                .as_ref()
-                .is_some_and(|(s, n)| *s == stateroot && *n == name);
-            deployments.push(
+            found.push(
                 Obj::new()
                     .set("stateroot", stateroot.as_str())
-                    .set("checksum", csum)
+                    .set("checksum", checksum)
                     .set("serial", serial)
-                    .set("path", format!("/ostree/deploy/{stateroot}/deploy/{name}"))
-                    .set("booted", is_booted)
-                    .set("origin", origin)
-                    .set("has_etc", sys.is_dir(&format!("{dir}/{name}/etc")))
+                    .set("path", path.as_str())
+                    .set("booted", booted == Some(path.as_str()))
+                    .set("origin", origin(sys, &mounted))
+                    .set("has_etc", sys.is_dir(&format!("{mounted}/etc")))
                     .build(),
             );
         }
     }
+    found
+}
 
-    // The loader entries, each with the deployment its ostree= leads to.
-    let entries_dir = "/boot/loader/entries";
-    let entries: Vec<Value> = sys
-        .list(entries_dir)
-        .into_iter()
-        .filter(|f| f.ends_with(".conf"))
-        .filter_map(|f| {
-            sys.read(&format!("{entries_dir}/{f}"))
-                .map(|t| (f, bls_kv(&t)))
-        })
-        .map(|(f, kv)| {
-            let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-            let options = get("options");
-            let target = options.as_deref().and_then(karg);
-            let leads = target.as_deref().and_then(|k| resolve(sys, phys, k));
-            let dep = leads.as_deref().and_then(deployment_of);
+/// The image or the branch that the deployment at PATH was made from, by
+/// the .origin file beside it.
+fn origin(sys: &Sys, path: &str) -> Option<String> {
+    let ini = parse_ini(&sys.read(&format!("{path}.origin"))?);
+    ini_get(&ini, "origin", "container-image-reference")
+        .or_else(|| ini_get(&ini, "origin", "refspec"))
+        .map(str::to_string)
+}
+
+/// The loader entries, each with the deployment its `ostree=` leads to.
+fn loader_entries(sys: &Sys, phys: &str) -> Vec<Value> {
+    // autorewritten
+    let dir = "/boot/loader/entries";
+    let mut entries = Vec::new();
+    for file in sys.list(dir) {
+        if !file.ends_with(".conf") {
+            continue;
+        }
+        let Some(text) = sys.read(&format!("{dir}/{file}")) else {
+            continue;
+        };
+        let kv = bls_kv(&text);
+        let get = |key: &str| first_of(&kv, key);
+        let target = get("options").and_then(karg);
+        let deployment = target
+            .as_deref()
+            .and_then(|k| deployment_behind(sys, phys, k));
+        entries.push(
             Obj::new()
-                .set("file", f.as_str())
+                .set("file", file)
                 .set("title", get("title"))
                 .set("version", get("version"))
                 .set("linux", get("linux"))
                 .set("initrd", get("initrd"))
-                .set("options", options)
+                .set("options", get("options"))
                 .set("ostree", target)
-                .set(
-                    "deployment",
-                    dep.map(|(s, n)| format!("/ostree/deploy/{s}/deploy/{n}")),
-                )
-                .build()
-        })
-        .collect();
+                .set("deployment", deployment)
+                .build(),
+        );
+    }
+    entries
+}
 
-    // ostree/boot.N -> boot.N.M, which the ostree= paths go through.
-    let mut boot_links = Obj::new();
-    for e in sys.list(&format!("{phys}/ostree")) {
-        if e.starts_with("boot.") {
-            if let Some(t) = sys.readlink(&format!("{phys}/ostree/{e}")) {
-                boot_links.put(&e, t);
-            }
+/// ostree/boot.N -> boot.N.M, which the `ostree=` paths go through.
+fn boot_links(sys: &Sys, phys: &str) -> Obj {
+    let mut links = Obj::new();
+    for name in sys.list(&format!("{phys}/ostree")) {
+        if name.starts_with("boot.") {
+            links.put_some(&name, sys.readlink(&format!("{phys}/ostree/{name}")));
         }
     }
+    links
+}
 
-    // composefs and the read-only sysroot.  ostree (otcore_load_config)
-    // loads each file into one GKeyFile, and loading clears it first, so
-    // /etc's file, when there is one, replaces /usr/lib's whole: no key falls
-    // back to /usr/lib's.  A key the effective file leaves out is null
-    // (ostree's built-in default).
-    let mut prepare = Obj::new();
+/// composefs and the read-only sysroot.  ostree (`otcore_load_config`)
+/// loads each file into one `GKeyFile`, and loading clears it first, so
+/// /etc's file, when there is one, replaces /usr/lib's whole: no key falls
+/// back to /usr/lib's.  A key the effective file leaves out is null
+/// (ostree's built-in default).
+fn prepare_root(sys: &Sys, unread: &mut Vec<Unread>) -> Obj {
+    // autorewritten
     let mut effective = Vec::new();
     let mut files = Vec::new();
-    // The configs that are there and can't be read, and why: what they ask
-    // for isn't known, which isn't that they ask for nothing.
-    let mut unread: Vec<(String, String)> = Vec::new();
+    let mut failed = None;
     for f in [
         "/usr/lib/ostree/prepare-root.conf",
         "/etc/ostree/prepare-root.conf",
     ] {
         match sys.read_or_why(f) {
             Ok(None) => {}
-            Ok(Some(b)) => {
-                effective = parse_ini(&String::from_utf8_lossy(&b));
+            Ok(Some(bytes)) => {
+                effective = parse_ini(&String::from_utf8_lossy(&bytes));
                 files.push(f);
-                unread.clear();
+                failed = None;
             }
             Err(why) => {
                 // /usr/lib's values may not count, but one that asks for
@@ -337,78 +387,62 @@ pub(crate) fn json(sys: &Sys, phys: &str) -> Value {
                 if !matches!(asked, Some("verity" | "signed")) {
                     effective.clear();
                 }
-                unread = vec![(f.to_string(), why)];
+                failed = Some((f.to_string(), why));
             }
         }
     }
-    prepare.put("composefs", ini_get(&effective, "composefs", "enabled"));
-    prepare.put("readonly", ini_get(&effective, "sysroot", "readonly"));
-    prepare.put("files", files);
+    unread.extend(failed);
+    Obj::new()
+        .set("composefs", ini_get(&effective, "composefs", "enabled"))
+        .set("readonly", ini_get(&effective, "sysroot", "readonly"))
+        .set("files", files)
+}
 
+/// What the repository's config says of its mode, the sysroot and
+/// fs-verity; None without one that can be read.
+fn repo_config(sys: &Sys, phys: &str, unread: &mut Vec<Unread>) -> Option<Obj> {
+    // autorewritten
     let config = format!("{phys}/ostree/repo/config");
-    let config = sys.read_or_why(&config).unwrap_or_else(|why| {
+    let bytes = sys.read_or_why(&config).unwrap_or_else(|why| {
         unread.push((config, why));
         None
-    });
-    let repo = config.map(|b| {
-        let ini = parse_ini(&String::from_utf8_lossy(&b));
-        let mut fsv = Obj::new();
-        for (s, k, v) in &ini {
-            if s == "ex-fsverity" {
-                fsv.put(k, v.as_str());
-            }
+    })?;
+    let ini = parse_ini(&String::from_utf8_lossy(&bytes));
+    let mut fsverity = Obj::new();
+    for (section, key, value) in &ini {
+        if section == "ex-fsverity" {
+            fsverity.put(key, value.as_str());
         }
-        let has_fsv = ini.iter().any(|(s, _, _)| s == "ex-fsverity");
+    }
+    Some(
         Obj::new()
             .set("mode", ini_get(&ini, "core", "mode"))
             .set("sysroot_readonly", ini_get(&ini, "sysroot", "readonly"))
             .set("sysroot_bootloader", ini_get(&ini, "sysroot", "bootloader"))
-            .set(
-                "ex_fsverity",
-                if has_fsv { fsv.build() } else { Value::Null },
-            )
-            .build()
-    });
+            .set("ex_fsverity", (!fsverity.is_empty()).then_some(fsverity)),
+    )
+}
 
-    let grubenv = ["/boot/grub2/grubenv", "/boot/grub/grubenv"]
+/// GRUB's boot counting, from the first environment block that reads
+/// (Fedora's GRUB lives in /boot/grub2).
+fn grubenv(sys: &Sys) -> Option<Obj> {
+    // autorewritten
+    let text = ["/boot/grub2/grubenv", "/boot/grub/grubenv"]
         .iter()
-        .find_map(|f| sys.read(f))
-        .map(|t| {
-            let env = crate::boot::parse_grubenv(&t);
-            let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-            Obj::new()
-                .set("boot_success", get("boot_success"))
-                .set("boot_counter", get("boot_counter"))
-                .set("next_entry", get("next_entry"))
-                .build()
-        });
+        .find_map(|f| sys.read(f))?;
+    let env = crate::boot::parse_grubenv(&text);
+    let get = |key: &str| first_of(&env, key);
+    Some(
+        Obj::new()
+            .set("boot_success", get("boot_success"))
+            .set("boot_counter", get("boot_counter"))
+            .set("next_entry", get("next_entry")),
+    )
+}
 
-    for (f, why) in &unread {
-        sys.warn(format!("ostree: {f} can't be read ({why}), so whether it asks for fs-verity, which the archiver doesn't keep, can't be told: if it does, the restored system won't boot, or ostree won't take its restored objects"));
-    }
-    let unread: Vec<String> = unread.into_iter().map(|(f, _)| f).collect();
-
-    let mut o = Obj::new()
-        .set("booted", sys.exists("/run/ostree-booted"))
-        .set("karg", cmdline_karg)
-        .set("physical_root", phys)
-        .set("stateroot", booted.as_ref().map(|(s, _)| s.clone()))
-        .set(
-            "booted_deployment",
-            booted.map(|(s, n)| format!("/ostree/deploy/{s}/deploy/{n}")),
-        )
-        .set("deployments", deployments)
-        .set("boot_loader", sys.readlink("/boot/loader"))
-        .set("boot_links", boot_links)
-        .set("entries", entries)
-        .set("prepare_root", prepare)
-        .set("repo", repo)
-        .set("bootupd_state", sys.is_file("/boot/bootupd-state.json"))
-        .set("update_initramfs_ostree", update_initramfs_ostree(sys))
-        .set("grubenv", grubenv)
-        .set("image", bootc_image(sys));
-    o.put_some("unread", (!unread.is_empty()).then_some(unread));
-    o.build()
+/// KEY's value, the first one where it is repeated.
+fn first_of<'a>(kv: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    kv.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
 }
 
 /// Whether the system makes its own initramfs where ostree's loader entries

@@ -9,7 +9,7 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, be32, is_zero, label, le32, le64, sub, uuid};
+use crate::bytes::{ByteSource, be32, is_zero, label, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
 
 /// Page sizes a Linux swap header may be built for.
@@ -90,43 +90,39 @@ pub fn swap_fits(src: &dyn ByteSource, c: &Content) -> bool {
 }
 
 pub fn iso9660(src: &dyn ByteSource) -> Option<Content> {
+    // autorewritten
     let b = src.read_exact_at(0x8000, 2048)?;
-    if sub(&b, 1, 5) != b"CD001" || b[0] != 1 {
+    // Type 1: the primary volume descriptor.
+    if sub(&b, 0, 6) != b"\x01CD001" {
         return None;
     }
     let blocks = u64::from(le32(&b, 80));
-    let block_size = u64::from(crate::bytes::le16(&b, 128));
-    let d = Obj::new()
-        .set("system_id", label(sub(&b, 8, 32)))
-        .set("publisher", label(sub(&b, 318, 128)))
-        .set("size_bytes", blocks * block_size)
-        .set("creation_time", label(sub(&b, 813, 16)));
-    // blkid's UUID for ISO9660 is the creation time, digits only.
-    let created = String::from_utf8_lossy(sub(&b, 813, 16)).to_string();
-    let uuid = (created.len() == 16
-        && created.bytes().all(|c| c.is_ascii_digit())
-        && created != "0000000000000000")
-        .then(|| {
-            format!(
-                "{}-{}-{}-{}-{}-{}-{}",
-                &created[0..4],
-                &created[4..6],
-                &created[6..8],
-                &created[8..10],
-                &created[10..12],
-                &created[12..14],
-                &created[14..16]
-            )
-        });
+    let block_size = u64::from(le16(&b, 128));
+    let created = sub(&b, 813, 16);
     Some(Content {
         kind: "iso9660".into(),
         usage: "filesystem",
-        uuid,
+        uuid: iso9660_uuid(created),
         label: label(sub(&b, 40, 32)),
         version: None,
-        details: d,
+        details: Obj::new()
+            .set("system_id", label(sub(&b, 8, 32)))
+            .set("publisher", label(sub(&b, 318, 128)))
+            .set("size_bytes", blocks * block_size)
+            .set("creation_time", label(created)),
         extra: None,
     })
+}
+
+/// blkid's UUID for ISO9660 is the creation time, year to hundredths of a
+/// second, with dashes: digits only, and not all of them 0 (no time set).
+fn iso9660_uuid(created: &[u8]) -> Option<String> {
+    let digits = std::str::from_utf8(created).ok()?;
+    if !digits.bytes().all(|c| c.is_ascii_digit()) || digits.bytes().all(|c| c == b'0') {
+        return None;
+    }
+    let parts = [0..4, 4..6, 6..8, 8..10, 10..12, 12..14, 14..16];
+    Some(parts.map(|part| &digits[part]).join("-"))
 }
 
 pub fn jfs(src: &dyn ByteSource) -> Option<Content> {

@@ -3849,6 +3849,27 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
         let unused = |src: String| names.layout.disk(&src).is_some_and(|d| !d.used);
         v.get("vdevs").is_none() && (vdev_gone(names, v, n) || names.src_of_path(&path(n, v)).is_some_and(unused))
     };
+    // The disk a hot spare stands in for, or one of a `zpool replace`, wiped:
+    // as gone as one that isn't there (`one_of` makes the other).
+    fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
+        let pair = matches!(v.get_str("vdev_type"), Some("spare" | "replacing"));
+        if let Some(Value::Obj(kids)) = v.get_mut("vdevs") {
+            for (n, k) in kids {
+                if pair && gone(n, k) {
+                    k.put("not_present", 1u64);
+                }
+                mark(k, gone);
+            }
+        }
+    }
+    if let Some(v) = p.get_mut("vdevs") {
+        mark(v, &gone);
+        if let Some(Value::Obj(logs)) = v.get_mut("logs") {
+            for (_, k) in logs {
+                mark(k, &gone);
+            }
+        }
+    }
     for (k, word, class) in [("l2cache", "cache device", "cache"), ("spares", "hot spare", "spare")] {
         if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
             let mut left = Vec::new();

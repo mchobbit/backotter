@@ -25423,6 +25423,18 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     assert!(l.problems.is_empty(), "{:?}", l.problems);
     assert!(!words(&l, Stage::Assemble).contains(" cache "), "{}", words(&l, Stage::Assemble));
     says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
+
+    // One that a hot spare stands in for: the spare is made in its place.
+    let tops = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "vdevs", "zroot"]).get_mut("vdevs").unwrap();
+    let mut kids = crate::json::parse(r#"{"/dev/vtbd1": {"name": "/dev/vtbd1", "vdev_type": "disk", "path": "/dev/vtbd1", "state": "OFFLINE"}}"#).unwrap();
+    for (n, k) in tops.as_object().unwrap().to_vec() {
+        kids.put(&n, k);
+    }
+    let pair = crate::json::Obj::new().set("name", "spare-0").set("vdev_type", "spare").set("vdevs", kids).build();
+    *tops = crate::json::Obj::new().set("spare-0", pair).build();
+    let l = freebsd_plan(&v);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert!(words(&l, Stage::Assemble).contains(" zroot /dev/vtbd4p"), "{}", words(&l, Stage::Assemble));
 }
 
 /// BSD night Z: a UFS on a ZFS volume that fstab mounts. The volume came back

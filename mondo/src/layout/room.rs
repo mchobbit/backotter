@@ -475,68 +475,71 @@ fn f2fs_holds(bytes: u64, total: Option<u64>) -> u64 {
 /// mounted at AT, larger on a larger disk: `fit::one_raw` and `fit::pick_lv` in
 /// holt/src/load/fit.rs.  `None`: there are none, or it isn't certain.
 fn fit(layout: &Value, name: &str, at: &str) -> Option<String> {
-    let (own, bytes) = device(layout, name)?;
-    let content = own.get("content")?;
+    // autorewritten
+    let (device, bytes) = device(layout, name)?;
+    let content = device.get("content")?;
     // It makes these larger, and the first ones only where they fill their device.
-    match content.get_str("type")? {
+    let grows = match content.get_str("type")? {
         "ext2" | "ext3" | "ext4" | "xfs" => {
             let blocks = content.get_u64("blocks")?;
-            if blocks.checked_mul(content.get_u64("block_size")?)? != bytes {
-                return None;
-            }
+            blocks.checked_mul(content.get_u64("block_size")?)? == bytes
         }
-        "btrfs" | "f2fs" | "nilfs2" => {}
-        _ => return None,
+        "btrfs" | "f2fs" | "nilfs2" => true,
+        _ => false,
+    };
+    if !grows {
+        return None;
     }
-    let volume = own.get("dm").is_some();
-    let part = if volume {
-        let [on] = own.arr_at(&["slaves"]) else {
-            return None;
-        };
-        on.as_str()?
-    } else {
-        name
+    let Some(dm) = device.get("dm") else {
+        return Some(format!("{}=fill", filled_disk(layout, name)?));
     };
-    // The largest partition of its disk alone changes.
-    let has = |d: &&Value| {
-        let mut parts = d.arr_at(&["partitions"]).iter();
-        parts.any(|p| p.get_str("name") == Some(part))
+    // Of a group on that partition alone, the volume at `/`.
+    let [part] = device.arr_at(&["slaves"]) else {
+        return None;
     };
-    let disk = layout.arr_at(&["storage", "disks"]).iter().find(has)?;
+    let disk = filled_disk(layout, part.as_str()?)?;
+    let groups = layout.arr_at(&["storage", "lvm", "volume_groups"]);
+    let group = by_name(groups, dm.get_str("vg")?)?;
+    let one_pv = group.arr_at(&["physical_volumes"]).len() == 1;
+    let grows = at == "/" && one_pv && can_grow(group, dm.get_str("lv")?);
+    grows.then(|| format!("{disk}=fill-lv"))
+}
+
+/// The disk that has the partition PART, if that takes the new room of a larger one: the
+/// largest partition alone changes.
+fn filled_disk<'a>(layout: &'a Value, part: &str) -> Option<&'a str> {
+    // autorewritten
+    let mut disks = layout.arr_at(&["storage", "disks"]).iter();
+    let disk = disks.find(|d| by_name(d.arr_at(&["partitions"]), part).is_some())?;
     let parts = disk.arr_at(&["partitions"]);
     let sectors = |p: &Value| p.get_u64("sectors").unwrap_or(0);
     let most = parts.iter().map(sectors).max()?;
     let mut largest = parts.iter().filter(|p| sectors(p) == most);
-    let one = largest.next()?.get_str("name") == Some(part) && largest.next().is_none();
+    let alone = largest.next()?.get_str("name") == Some(part) && largest.next().is_none();
     // An extended partition isn't moved, nor what is in it.
     let extended = |p: &Value| matches!(p.get_str("type"), Some("0x05" | "0x0f" | "0x85"));
-    if !one || parts.iter().any(extended) {
-        return None;
+    if alone && !parts.iter().any(extended) {
+        disk.get_str("name")
+    } else {
+        None
     }
-    let disk = disk.get_str("name")?;
-    if !volume {
-        return Some(format!("{disk}=fill"));
-    }
-    // Of a group on this partition alone, the volume at `/`, if it is in one piece
-    // after the other.
-    let (vg, lv) = (own.str_at(&["dm", "vg"])?, own.str_at(&["dm", "lv"])?);
-    let named = |v: &&Value, n: &str| v.get_str("name") == Some(n);
-    let mut groups = layout.arr_at(&["storage", "lvm", "volume_groups"]).iter();
-    let group = groups.find(|g| named(g, vg))?;
+}
+
+/// Whether the volume LV of GROUP is in one piece after the other, and no snapshot has to
+/// do with it.
+fn can_grow(group: &Value, lv: &str) -> bool {
+    // autorewritten
     let volumes = group.arr_at(&["logical_volumes"]);
-    let segments = volumes.iter().find(|v| named(v, lv))?;
-    let segments = segments.arr_at(&["segments"]);
-    let plain = |s: &Value| {
+    let own = by_name(volumes, lv).map_or(&[][..], |v| v.arr_at(&["segments"]));
+    let linear = |s: &Value| {
         s.get_str("type") == Some("striped") && s.get_u64("stripe_count").unwrap_or(1) == 1
     };
-    let origin = volumes.iter().flat_map(|v| v.arr_at(&["segments"]));
-    let mut origin = origin.filter(|s| s.get_str("type") == Some("snapshot"));
-    let grows = at == "/"
-        && group.arr_at(&["physical_volumes"]).len() == 1
-        && !segments.is_empty()
-        && segments.iter().all(plain)
-        && !origin.any(|s| [s.get_str("origin"), s.get_str("cow_store")].contains(&Some(lv)));
-    grows.then(|| format!("{disk}=fill-lv"))
+    let of_snapshot = |s: &Value| {
+        s.get_str("type") == Some("snapshot")
+            && [s.get_str("origin"), s.get_str("cow_store")].contains(&Some(lv))
+    };
+    let mut all = volumes.iter().flat_map(|v| v.arr_at(&["segments"]));
+    !own.is_empty() && own.iter().all(linear) && !all.any(of_snapshot)
 }
 
 /// Warns where the files may not fit, by a rough count.

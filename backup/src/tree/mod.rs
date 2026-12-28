@@ -126,35 +126,39 @@ impl<'a> Setup<'a> {
         Setup {
             left_out: &c.left_out,
             target_uuid: match &c.target {
-                Target::Local { uuid } => Some(uuid.as_str()),
+                Target::Local { uuid } => Some(uuid),
                 Target::Rest { .. } => None,
             },
         }
     }
 
+    /// Whether what an entry leaves out passes TEST.
+    fn any_id(&self, test: impl Fn(&LeftOutId) -> bool) -> bool {
+        self.left_out.iter().any(|l| test(&l.id))
+    }
+
     /// Whether setup left out the file system with UUID U.
     pub fn left_out_uuid(&self, u: &str) -> bool {
-        self.left_out
-            .iter()
-            .any(|l| matches!(&l.id, LeftOutId::Uuid(x) if x.eq_ignore_ascii_case(u)))
+        self.any_id(|id| matches!(id, LeftOutId::Uuid(x) if x.eq_ignore_ascii_case(u)))
     }
 
     /// The entries that name device D: by its UUID, its partition's PARTUUID,
-    /// or for a ZFS vdev its pool's GUID.
+    /// or for a ZFS vdev its pool's GUID (not where something else is on a
+    /// device of that pool now: `old_pool`).
     pub fn naming<'d>(&self, d: &'d coverage::Dev) -> impl Iterator<Item = &'a LeftOut> + 'd
     where
         'a: 'd,
     {
-        let same = |a: Option<&String>, b: &str| a.is_some_and(|a| a.eq_ignore_ascii_case(b));
+        // autorewritten
+        let is = |own: Option<&String>, u: &str| own.is_some_and(|x| x.eq_ignore_ascii_case(u));
         self.left_out.iter().filter(move |l| match &l.id {
-            LeftOutId::Uuid(u) => same(d.uuid.as_ref(), u),
-            LeftOutId::Partuuid(p) | LeftOutId::Held { partuuid: p, .. } => {
-                same(d.partuuid.as_ref(), p)
+            LeftOutId::Uuid(u) => is(d.uuid.as_ref(), u),
+            LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => {
+                is(d.partuuid.as_ref(), u)
             }
             LeftOutId::Pool { guid, .. } => {
-                d.fstype.as_deref() == Some("zfs_member")
-                    && same(d.uuid.as_ref(), guid)
-                    && !d.old_pool
+                let vdev = d.fstype.as_deref() == Some("zfs_member") && !d.old_pool;
+                vdev && is(d.uuid.as_ref(), guid)
             }
             LeftOutId::Dataset(_) => false,
         })
@@ -164,50 +168,43 @@ impl<'a> Setup<'a> {
     /// is still what setup saw (`coverage::unlike`); or it is a ZFS volume
     /// of a dataset, or of a pool, that is left out.
     pub fn left_out_device(&self, d: &coverage::Dev) -> bool {
+        let volume = d.volume.as_deref();
+        let pool = d.pool.as_deref();
         self.naming(d).any(|l| coverage::unlike(l, d).is_none())
-            || d.volume
-                .as_deref()
-                .is_some_and(|v| self.left_out_dataset(v))
-            || d.pool.as_deref().is_some_and(|g| self.left_out_pool(g))
+            || volume.is_some_and(|v| self.left_out_dataset(v))
+            || pool.is_some_and(|guid| self.left_out_pool(guid))
     }
 
     /// Whether setup left out the ZFS pool with GUID G.
     pub fn left_out_pool(&self, g: &str) -> bool {
-        self.left_out
-            .iter()
-            .any(|l| matches!(&l.id, LeftOutId::Pool { guid, .. } if guid == g))
+        self.any_id(|id| matches!(id, LeftOutId::Pool { guid, .. } if guid == g))
     }
 
-    /// Whether setup left out dataset DS, or a dataset it is under.
+    /// Whether setup left out dataset DS, or a dataset it is under.  (Not
+    /// whether it left out DS's pool by its GUID: DS doesn't tell that.)
     pub fn left_out_dataset(&self, ds: &str) -> bool {
-        self.left_out.iter().any(|l| match &l.id {
-            LeftOutId::Dataset(x) => {
-                ds == x
-                    || ds
-                        .strip_prefix(x.as_str())
-                        .is_some_and(|r| r.starts_with('/'))
-            }
-            LeftOutId::Uuid(_)
-            | LeftOutId::Partuuid(_)
-            | LeftOutId::Held { .. }
-            | LeftOutId::Pool { .. } => false,
-        })
+        let of = |x: &str| {
+            ds.strip_prefix(x)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        self.any_id(|id| matches!(id, LeftOutId::Dataset(x) if of(x)))
     }
 
     /// Whether an entry names what ID names: a partition whatever is on it,
-    /// a pool by its GUID, or by its name where one of the two has no GUID.
+    /// two pools by their GUIDs.  Where one of the two is a dataset, which has
+    /// no GUID, the pool goes by its name.
     pub fn left_out_id(&self, id: &LeftOutId) -> bool {
-        let mut entries = self.left_out.iter().map(|l| &l.id);
+        // autorewritten
         match id {
             LeftOutId::Uuid(u) => self.left_out_uuid(u),
-            LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => entries.any(|e| {
+            LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => self.any_id(|e| {
                 matches!(e, LeftOutId::Partuuid(x) | LeftOutId::Held { partuuid: x, .. }
                     if x.eq_ignore_ascii_case(u))
             }),
-            LeftOutId::Dataset(d) => {
-                let pool = sources::pool_of(d);
-                self.left_out_dataset(d)
-                    || entries.any(|e| matches!(e, LeftOutId::Pool { name, .. } if name == pool))
+            LeftOutId::Dataset(ds) => {
+                let pool = sources::pool_of(ds);
+                self.left_out_dataset(ds)
+                    || self.any_id(|e| matches!(e, LeftOutId::Pool { name, .. } if name == pool))
             }
             LeftOutId::Pool { name, guid } => {
                 self.left_out_pool(guid) || self.left_out_dataset(name)
@@ -1898,16 +1895,30 @@ pub(crate) mod tests {
             ("", "", "dm-9", "", "is in use (with dm-9 on it)"),
         ] {
             let mut l = corpus("chimera-zfs");
-            let q = |x: &str| if x.is_empty() { String::new() } else { format!("{x:?}") };
+            let q = |x: &str| {
+                if x.is_empty() {
+                    String::new()
+                } else {
+                    format!("{x:?}")
+                }
+            };
             let one = part(21, DATA, &content(&q(other)), "")
-                .replace(r#""mounted_at": []"#, &format!(r#""mounted_at": [{}]"#, q(at)))
-                .replace(r#""holders": []"#, &format!(r#""holders": [{}]"#, q(holder)));
+                .replace(
+                    r#""mounted_at": []"#,
+                    &format!(r#""mounted_at": [{}]"#, q(at)),
+                )
+                .replace(
+                    r#""holders": []"#,
+                    &format!(r#""holders": [{}]"#, q(holder)),
+                );
             let two = part(22, DATA, &content(""), "");
             add(&mut l, PARTS, &format!("[{one}, {two}]"));
             let both = label("tank", "77", 0, "vda21").replace(r#""vda21""#, r#""vda21", "vda22""#);
             add(&mut l, zfs, &format!("[{both}]"));
             if !swap.is_empty() {
-                l.at_mut(&["storage"]).unwrap().put("swaps", bko_holt::json::parse(swap).unwrap());
+                l.at_mut(&["storage"])
+                    .unwrap()
+                    .put("swaps", bko_holt::json::parse(swap).unwrap());
             }
             let asks = if now.contains(used) {
                 "don't import that pool, which would destroy what vda21 holds now"
@@ -1918,7 +1929,10 @@ pub(crate) mod tests {
                 "ZFS pool tank has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded; vda21, which has its labels, {now}, so a restore would be refused: {asks}: save what vda21 holds, clear those labels (`zpool labelclear -f /dev/vda21`) and make vda21 anew; setup can't leave it out: what vda21 holds now would go with it"
             );
             let (name, guid) = ("tank".into(), "77".into());
-            let before = [LeftOutId::Pool { name, guid }, LeftOutId::Dataset("tank".into())];
+            let before = [
+                LeftOutId::Pool { name, guid },
+                LeftOutId::Dataset("tank".into()),
+            ];
             for lo in [vec![], left(before)] {
                 let view = Setup {
                     left_out: &lo,
@@ -1947,27 +1961,52 @@ pub(crate) mod tests {
         let name = imported[0].get_str("name").unwrap();
         let spare = r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
         for (label, whose) in [
-            (label(name, "77", 0, "vda21"), "that wasn't imported when the dump was made (the imported"),
+            (
+                label(name, "77", 0, "vda21"),
+                "that wasn't imported when the dump was made (the imported",
+            ),
             // (The dump has one record of each pool.)
-            (String::new(), "which was imported without it when the dump was made"),
-            (spare.to_string(), "spare or cache device, but is none of an imported pool"),
+            (
+                String::new(),
+                "which was imported without it when the dump was made",
+            ),
+            (
+                spare.to_string(),
+                "spare or cache device, but is none of an imported pool",
+            ),
         ] {
             let mut l = corpus("chimera-zfs");
             add(&mut l, PARTS, &format!("[{}]", part(21, DATA, xfs, "")));
             if label.is_empty() {
-                add(&mut l, &[zfs, &["0", "member_devices"]].concat(), r#"["vda21"]"#);
+                add(
+                    &mut l,
+                    &[zfs, &["0", "member_devices"]].concat(),
+                    r#"["vda21"]"#,
+                );
             } else {
                 add(&mut l, zfs, &format!("[{label}]"));
             }
-            let id = LeftOutId::Pool { name: name.into(), guid: "77".into() };
+            let id = LeftOutId::Pool {
+                name: name.into(),
+                guid: "77".into(),
+            };
             for lo in [vec![], left([id])] {
                 let view = Setup {
                     left_out: &lo,
                     target_uuid: None,
                 };
-                for e in [plan(&l, &view).map(|_| whose).unwrap_err().text, plan_restorable(&l, &view).map(|_| whose).unwrap_err().text] {
-                    assert!(e.starts_with("vda21 has the label") && e.contains(whose), "{e}");
-                    assert!(e.contains("has the signature of xfs too, so a restore would be refused: "), "{e}");
+                for e in [
+                    plan(&l, &view).map(|_| whose).unwrap_err().text,
+                    plan_restorable(&l, &view).map(|_| whose).unwrap_err().text,
+                ] {
+                    assert!(
+                        e.starts_with("vda21 has the label") && e.contains(whose),
+                        "{e}"
+                    );
+                    assert!(
+                        e.contains("has the signature of xfs too, so a restore would be refused: "),
+                        "{e}"
+                    );
                     assert_eq!(e.matches("a restore would be refused").count(), 1, "{e}");
                 }
             }
@@ -1976,8 +2015,15 @@ pub(crate) mod tests {
             if label.is_empty() {
                 continue;
             }
-            let taken = sources::labels_taken(&l).into_iter().flatten().next().unwrap();
-            l.put("warnings", vec![Value::from(format!("ZFS: {}, and so on", taken.why))]);
+            let taken = sources::labels_taken(&l)
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap();
+            l.put(
+                "warnings",
+                vec![Value::from(format!("ZFS: {}, and so on", taken.why))],
+            );
             let partuuid = "bc000000-0000-4000-8000-000000000021".into();
             let holds = "zfs_member 77".into();
             let lo = left([LeftOutId::Held { partuuid, holds }]);
@@ -1987,7 +2033,10 @@ pub(crate) mod tests {
             };
             let refused = plan_restorable(&l, &view).err().map(|e| e.text);
             assert_eq!(refused, None, "{whose}");
-            assert!(stored::stored(&l, &view).arr_at(&["warnings"]).is_empty(), "{whose}");
+            assert!(
+                stored::stored(&l, &view).arr_at(&["warnings"]).is_empty(),
+                "{whose}"
+            );
         }
     }
 

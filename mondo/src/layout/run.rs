@@ -592,9 +592,9 @@ blank, bko-holt says so and wants --erase with its name too.";
 /// order, and what each step does to the disk.  With CHECK the first is a look
 /// at the file: `load` sees no change made after this.
 fn steps(layout: &Value, file: &Path, media: &[PathBuf], check: bool) -> String {
-    let disks = layout.arr_at(&["storage", "disks"]);
+    // autorewritten
+    let disks = layout.arr_at(&["storage", "disks"]).iter();
     let disks: Vec<(String, String)> = disks
-        .iter()
         .map(|d| {
             let name = render::plain(d.get_str("name").unwrap_or("?"));
             (name, show::size(d.get_u64("size_bytes").unwrap_or(0)))
@@ -604,80 +604,88 @@ fn steps(layout: &Value, file: &Path, media: &[PathBuf], check: bool) -> String 
     for (name, _) in &disks {
         let _ = write!(load, " --map {name}=TARGET");
     }
-    let mut unpack = format!("bko-mondo unpack --layout {}", quoted(file));
-    for m in media {
-        let _ = write!(unpack, " --media {}", quoted(m));
-    }
-    let one = disks.len() == 1;
-    let it = if one { "TARGET" } else { "each TARGET" };
-    let boot = if layout.str_at(&["firmware", "mode"]) == Some("uefi") {
-        "makes the initramfs and GRUB's menu there, sees to GRUB on the EFI system\n      \
-         partition, and enters the system in this machine's firmware"
-            .to_string()
-    } else {
-        let mut all = layout.arr_at(&["storage", "disks"]).iter();
-        let first = all.find(|d| d.get("boot_code").is_some_and(|b| !b.is_null()));
-        let first = first.and_then(|d| d.get_str("name")).filter(|_| !one);
-        let on = first.map_or_else(
-            || "TARGET".into(),
-            |n| format!("{}'s TARGET", render::plain(n)),
-        );
-        format!(
-            "makes the initramfs and GRUB's menu there, and writes GRUB to the start of\n      {on}"
-        )
+
+    let mut out = String::from("Next, as root, one after the other:\n");
+    let mut step = |command: &str, does: &str| {
+        let _ = write!(out, "  {command}\n      {does}\n");
     };
-    let mut all = Vec::new();
     if check {
-        let look = "looks at the file and the backup once more; writes nothing";
-        all.push((command("--check", file, media), look.to_string()));
+        step(
+            &command("--check", file, media),
+            "looks at the file and the backup once more; writes nothing",
+        );
     }
     let mut open = layout.arr_at(&["mondo", "open"]).iter();
     if open.any(|o| o.get_str("code") == Some(room::CODE)) {
-        let count = with_media("check --layout", file, media);
-        let does = "counts how much room the files need; writes nothing.  It reads the whole\n      \
-                    backup, about as long as unpack.  Go on only if its last line says that\n      \
-                    the files fit.  It ends with exit status 7 if they don't, or may not";
-        all.push((count, does.into()));
-    }
-    all.extend([
-        (
-            load.clone(),
-            "shows what will be done; writes nothing".into(),
-        ),
-        (
-            format!("{load} --through mount --commit"),
-            format!(
-                "ERASES {it}, makes the partitions and file systems on it, and mounts\n      \
-                 them at /mnt/bko-target"
-            ),
-        ),
-        (unpack, "writes the files of the backup there".into()),
-        (format!("{load} --only boot --commit"), boot),
-        (
-            format!("{load} --only close --commit"),
-            "unmounts it all: then the machine can be started from it".into(),
-        ),
-    ]);
-    let mut out = String::from("Next, as root, one after the other:\n");
-    for (command, does) in all {
-        let _ = write!(out, "  {command}\n      {does}\n");
-    }
-    if let [(_, size)] = &disks[..] {
-        let _ = write!(
-            out,
-            "TARGET is the disk to erase, at least {size}.\nName it {LINK}\n"
+        step(
+            &with_media("check --layout", file, media),
+            "counts how much room the files need; writes nothing.  It reads the whole\n      \
+             backup, about as long as unpack.  Go on only if its last line says that\n      \
+             the files fit.  It ends with exit status 7 if they don't, or may not",
         );
+    }
+    step(&load, "shows what will be done; writes nothing");
+    let it = if disks.len() == 1 {
+        "TARGET"
+    } else {
+        "each TARGET"
+    };
+    step(
+        &format!("{load} --through mount --commit"),
+        &format!(
+            "ERASES {it}, makes the partitions and file systems on it, and mounts\n      \
+             them at /mnt/bko-target"
+        ),
+    );
+    step(
+        &with_media("unpack --layout", file, media),
+        "writes the files of the backup there",
+    );
+    step(&format!("{load} --only boot --commit"), &boot(layout));
+    step(
+        &format!("{load} --only close --commit"),
+        "unmounts it all: then the machine can be started from it",
+    );
+
+    let _ = if let [(_, size)] = &disks[..] {
+        writeln!(
+            out,
+            "TARGET is the disk to erase, at least {size}.\nName it {LINK}"
+        )
     } else {
         let sizes: Vec<_> = disks.iter().map(|(n, s)| format!("{n} {s}")).collect();
-        let _ = write!(
+        let sizes = sizes.join(", ");
+        writeln!(
             out,
-            "Each TARGET is a disk to erase, of at least the old one's size: {}.\nName each {LINK}\n",
-            sizes.join(", ")
-        );
-    }
+            "Each TARGET is a disk to erase, of at least the old one's size: {sizes}.\n\
+             Name each {LINK}"
+        )
+    };
     out
 }
 
+/// What `load --only boot` does.  Of several disks it names the one that GRUB
+/// is written to.
+fn boot(layout: &Value) -> String {
+    // autorewritten
+    if layout.str_at(&["firmware", "mode"]) == Some("uefi") {
+        return "makes the initramfs and GRUB's menu there, sees to GRUB on the EFI system\n      \
+                partition, and enters the system in this machine's firmware"
+            .into();
+    }
+    let disks = layout.arr_at(&["storage", "disks"]);
+    let has_code = |d: &&Value| d.get("boot_code").is_some_and(|b| !b.is_null());
+    let name = disks.iter().find(has_code).and_then(|d| d.get_str("name"));
+    let on = match name {
+        Some(name) if disks.len() > 1 => format!("{}'s TARGET", render::plain(name)),
+        _ => "TARGET".into(),
+    };
+    format!(
+        "makes the initramfs and GRUB's menu there, and writes GRUB to the start of\n      {on}"
+    )
+}
+
+/// `bko-mondo layout` in one of its forms that take FILE.
 fn command(form: &str, file: &Path, media: &[PathBuf]) -> String {
     with_media(&format!("layout {form}"), file, media)
 }
@@ -692,14 +700,11 @@ fn with_media(command: &str, file: &Path, media: &[PathBuf]) -> String {
 
 /// PATH as a shell takes it.  One that has no text form is only shown.
 fn quoted(path: &Path) -> String {
-    let bytes = path.as_os_str().as_bytes();
-    let Some(text) = path
-        .to_str()
-        .filter(|t| !t.chars().any(|c| c.is_control() || entry::unseen(c)))
-    else {
-        return entry::show(bytes);
-    };
-    show::word(text)
+    let odd = |c: char| c.is_control() || entry::unseen(c);
+    match path.to_str() {
+        Some(text) if !text.contains(odd) => show::word(text),
+        _ => entry::show(path.as_os_str().as_bytes()),
+    }
 }
 
 #[cfg(test)]

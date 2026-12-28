@@ -302,100 +302,115 @@ impl Block {
         set(&mut self.disk.sector_size, size)
     }
 
+    /// The header of the partitions, or a row below it.
     fn table(&mut self, line: &str) -> Option<()> {
+        // autorewritten
         let Some(columns) = self.columns else {
-            let words: Vec<_> = line.split_whitespace().collect();
-            let (kind, columns) = match words[..] {
-                [
-                    "Device",
-                    "Boot",
-                    "Start",
-                    "End",
-                    "Sectors",
-                    "Size",
-                    "Id",
-                    "Type",
-                ] => (TableKind::Dos, Columns::Dos),
-                ["Device", "Start", "End", "Sectors", "Size", "Type"] => {
-                    (TableKind::Gpt, Columns::Gpt)
-                }
-                [
-                    "Device",
-                    "Boot",
-                    "Start",
-                    "End",
-                    "Blocks",
-                    "Id",
-                    "System" | "Type",
-                ] => (TableKind::Dos, Columns::DosBlocks),
-                ["#", "Start", "End", "Size", "Type", "Name"]
-                | ["Device", "Start", "End", "Size", "Type"] => {
-                    (TableKind::Gpt, Columns::GptRounded)
-                }
-                _ => return None,
-            };
-            self.columns = Some(columns);
-            return (self.disk.table == Some(kind)).then_some(());
+            return self.header(line);
         };
         if columns == Columns::GptRounded {
             // A number or a device, and what is left is of no use.
-            let first = line.split_whitespace().next()?;
-            let known = number(first).is_some() || first.starts_with(&self.disk.device);
+            let start = line.split_whitespace().next()?;
+            let known = number(start).is_some() || start.starts_with(&self.disk.device);
             return known.then_some(());
         }
         let part = self.row(line, columns)?;
-        // GPT behind a protective MBR that fdisk could make nothing of.
-        let hidden = part.kind == PartKind::Mbr(0xee);
-        if hidden || self.disk.parts.len() == PARTS_MAX {
+        if self.disk.parts.len() == PARTS_MAX {
             return None;
         }
         self.disk.parts.push(part);
         Some(())
     }
 
+    /// It has to be one of the table that the label named.
+    fn header(&mut self, line: &str) -> Option<()> {
+        // autorewritten
+        let words: Vec<_> = line.split_whitespace().collect();
+        let (kind, columns) = match words.join(" ").as_str() {
+            "Device Boot Start End Sectors Size Id Type" => (TableKind::Dos, Columns::Dos),
+            "Device Start End Sectors Size Type" => (TableKind::Gpt, Columns::Gpt),
+            "Device Boot Start End Blocks Id System" | "Device Boot Start End Blocks Id Type" => {
+                (TableKind::Dos, Columns::DosBlocks)
+            }
+            "# Start End Size Type Name" | "Device Start End Size Type" => {
+                (TableKind::Gpt, Columns::GptRounded)
+            }
+            _ => return None,
+        };
+        self.columns = Some(columns);
+        (self.disk.table == Some(kind)).then_some(())
+    }
+
+    /// `/dev/vda1 * 2048 2000895 1998848 976M 83 Linux`.  GPT has neither the
+    /// `*` nor the `83`, and the old form has blocks in place of both sizes.
     fn row(&self, line: &str, columns: Columns) -> Option<Part> {
+        // autorewritten
         let mut rest = line;
         let device = word(&mut rest)?;
-        let number_ = part_number(&self.disk.device, device)?;
         let mut start = word(&mut rest)?;
-        let active = columns != Columns::Gpt && start == "*";
+        let active = start == "*" && columns != Columns::Gpt;
         if active {
             start = word(&mut rest)?;
         }
         let (start, end) = (number(start)?, number(word(&mut rest)?)?);
         let sectors = end.checked_sub(start)?.checked_add(1)?;
+
         let size = word(&mut rest)?;
-        if columns == Columns::DosBlocks {
-            // `+`: half a block more.
-            let bytes = sectors.checked_mul(u64::from(self.disk.sector_size?))?;
-            let odd = if bytes % 1024 == 0 { "" } else { "+" };
-            (size == format!("{}{odd}", bytes / 1024)).then_some(())?;
+        let agrees = if columns == Columns::DosBlocks {
+            size == self.blocks(sectors)?
         } else {
-            (number(size)? == sectors).then_some(())?;
             // `13.1G`, for people.
             let shown = word(&mut rest)?.trim_end_matches(|c: char| c.is_ascii_uppercase());
-            let digits = |c: char| c.is_ascii_digit() || c == '.';
-            (!shown.is_empty() && shown.chars().all(digits)).then_some(())?;
-        }
-        let kind = if columns == Columns::Gpt {
-            PartKind::Gpt(rest.trim().into())
-        } else {
-            let id = word(&mut rest)?;
-            let hex = id.len() <= 2 && id.bytes().all(|b| b.is_ascii_hexdigit());
-            PartKind::Mbr(u8::from_str_radix(id, 16).ok().filter(|_| hex)?)
+            let figure =
+                !shown.is_empty() && shown.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.'));
+            figure && number(size)? == sectors
         };
-        let known = NAMES.iter().find(|(name, _)| *name == rest.trim());
-        if let (PartKind::Mbr(id), Some((_, its))) = (&kind, known) {
-            (id == its).then_some(())?;
+        if !agrees {
+            return None;
         }
-        (!rest.trim().is_empty()).then(|| Part {
+
+        let id = match columns {
+            Columns::Gpt => None,
+            _ => Some(word(&mut rest)?),
+        };
+        let name = rest.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let kind = match id {
+            Some(id) => PartKind::Mbr(Self::mbr_type(id, name)?),
+            None => PartKind::Gpt(name.into()),
+        };
+        Some(Part {
             device: device.into(),
-            number: number_,
+            number: part_number(&self.disk.device, device)?,
             start,
             sectors,
             active,
             kind,
         })
+    }
+
+    /// SECTORS as the older form shows them, in KiB.
+    fn blocks(&self, sectors: u64) -> Option<String> {
+        let bytes = sectors.checked_mul(u64::from(self.disk.sector_size?))?;
+        // `+`: half a block more.
+        let more = if bytes % 1024 == 0 { "" } else { "+" };
+        Some(format!("{}{more}", bytes / 1024))
+    }
+
+    /// The type of an MBR partition: ID in hex, if NAME isn't another's.
+    fn mbr_type(id: &str, name: &str) -> Option<u8> {
+        // autorewritten
+        // `from_str_radix` would take a `+`.
+        if id.len() > 2 || id.starts_with('+') {
+            return None;
+        }
+        let id = u8::from_str_radix(id, 16).ok()?;
+        // GPT behind a protective MBR that fdisk could make nothing of.
+        let hidden = id == 0xee;
+        let damaged = NAMES.iter().any(|&(n, its)| n == name && its != id);
+        (!hidden && !damaged).then_some(id)
     }
 
     /// What only the whole block can show.

@@ -190,12 +190,13 @@ pub fn review_row(word: &str, size: &str, name: &str, tail: &str, width: u16) ->
 
 /// The disks key K's containers are on, here: `the system disk
 /// (CT1000P3PSSD8)`, found by the mount points they held among each old
-/// disk's; empty when any can't be.  A disk is named once, by the first of them,
-/// and of a ZFS mirror each disk is.
+/// disk's; empty when any can't be.  A disk is named once, by `/` if it had that,
+/// else by the first of them, and of a ZFS mirror each disk is.
 fn key_disks(p: &Plan, k: &Key) -> Vec<String> {
     let (mut v, mut named) = (Vec::new(), Vec::new());
     let most = if k.kind == "zfs" { p.disks.len() } else { 1 };
-    for h in k.holds.iter().take(6) {
+    let (root, rest): (Vec<_>, Vec<_>) = k.holds.iter().partition(|h| *h == "/");
+    for h in root.into_iter().chain(rest).take(6) {
         let on: Vec<_> = p.disks.iter().filter(|d| d.source.mounts.iter().any(|m| m == h)).take(most).collect();
         if on.is_empty() {
             return Vec::new();
@@ -1487,7 +1488,7 @@ mod tests {
     use super::*;
 
     /// A key names each disk it opens once, whatever was mounted from it, and both
-    /// disks of a ZFS mirror.
+    /// disks of a ZFS mirror.  The disk with `/` is the system's, wherever `/` comes.
     #[test]
     fn a_key_names_each_disk_once() {
         let pair = |src: &str, node: &str| plan::Pair {
@@ -1496,9 +1497,11 @@ mod tests {
         };
         let disk = |node: &str, model: &str| plan::Disk { node: node.into(), model: Some(model.into()), ..Default::default() };
         let p = Plan { disks: vec![pair("vda", "sda"), pair("vdb", "sdb")], candidates: vec![disk("sda", "One"), disk("sdb", "Two")], ..Default::default() };
-        let key = |kind: &str| Key { kind: kind.into(), holds: vec!["/".into(), "/home".into()], ..Default::default() };
-        assert_eq!(key_disks(&p, &key("zfs")), ["the system disk (One)", "the system disk (Two)"]);
-        assert_eq!(key_disks(&p, &key("luks")), ["the system disk (One)"]);
+        for holds in [["/", "/home"], ["/home", "/"]] {
+            let key = |kind: &str| Key { kind: kind.into(), holds: holds.map(String::from).into(), ..Default::default() };
+            assert_eq!(key_disks(&p, &key("zfs")), ["the system disk (One)", "the system disk (Two)"]);
+            assert_eq!(key_disks(&p, &key("luks")), ["the system disk (One)"]);
+        }
     }
 
     /// Commands (holt-json.md's open question 38): open's commands first

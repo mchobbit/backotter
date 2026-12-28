@@ -812,8 +812,8 @@ instead: only the key file's keyslot comes back (its code in `--json` is
 back, but for one with a requirement that load refuses (above).
 
 Where crypttab's key file came before the passphrase in the source's header,
-the passphrase's keyslot still costs what it did there, not what the key
-file's did (docs/design/layload.md, "Keys follow the original system").
+the new passphrase's keyslot still costs what the passphrase's did there, not
+what the key file's did (docs/design/layload.md, "Keys follow the original system").
 
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of

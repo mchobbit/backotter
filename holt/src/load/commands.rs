@@ -6071,9 +6071,14 @@ impl Builder<'_> {
         // found: never the passphrase's cost.
         let dmcrypt_key = self.dmcrypt_key(&name, &open_as, s(&c, "uuid").as_deref());
         // Likewise the slot of the key file crypttab opens it with: never
-        // the passphrase's cost, where that slot is the first.
-        let pin = self.crypttab_key_file_slot(&open_as, &c, &version);
-        let tab_file = self.crypttab_key(&name, &open_as, s(&c, "uuid").as_deref(), pin);
+        // the passphrase's cost, where that slot is the first.  Only where a
+        // passphrase stays, --key-file's or the one GRUB asks for: the
+        // temporary key alone, which boot removes, takes the first's still.
+        let grub = self.grub_reads_boot_through(&name);
+        let pin = self.crypttab_key_file_slot(&open_as, &c);
+        let tab_file = self
+            .crypttab_key(&name, &open_as, s(&c, "uuid").as_deref(), pin)
+            .filter(|_| grub || self.opts.key_file(&open_as).is_some());
         if version == "1" {
             if let Some(ci) = s(&c, "cipher") {
                 a.push(format!("--cipher={ci}"));
@@ -6112,27 +6117,31 @@ impl Builder<'_> {
             // A keyslot the dump found a key file opening
             // (`content.key_files`) isn't the passphrase's: left out of
             // the choice while another is left (load/lukskeys.rs).  So too
-            // crypttab's key file's, where it is the first.
+            // crypttab's key file's, where it is the first
+            // (`past_key_file`).
             // When GRUB reads /boot through it, GRUB's cryptomount asks for
             // the passphrase first, and GRUB before 2.14 opens PBKDF2
             // keyslots only: the keyslot is PBKDF2 always, at the cost
             // `luks_grub_passphrase_keyslot` copies (crypto-3, the user's
             // decision, 2026-12-21), or benchmarked here where the dump
             // leaves that in doubt, and a note says why.
-            let grub = self.grub_reads_boot_through(&name);
-            let slot = |k: Option<(u64, Option<u64>)>| k.map(|(n, _)| n);
-            let view = self.passphrase_cost_view(&name, &c, pin.filter(|_| grub), slot(dmcrypt_key), slot(tab_file));
+            let view = self.passphrase_cost_view(&name, &c, pin.filter(|_| grub), dmcrypt_key.map(|(n, _)| n));
+            let past = tab_file.and_then(|(n, _)| Self::past_key_file(&view, n, grub));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             // DECISION(luks-passphrase-cost): a new passphrase's keyslot costs what the source's
             // did, and is PBKDF2 where GRUB opens it. Alternative: let cryptsetup measure this PC.
             // User, 2026-12-21.
             let (ks, doubt) = if grub {
-                match luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()) {
+                let chosen = match &past {
+                    Some(p) => luks_grub_keyslot_past_key_file(p, argon2.as_deref()),
+                    None => luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()),
+                };
+                match chosen {
                     Ok(k) => (k, None),
                     Err(d) => (Value::Null, Some(d)),
                 }
             } else {
-                (luks_passphrase_keyslot(&view), None)
+                (luks_passphrase_keyslot(past.as_ref().unwrap_or(&view)), None)
             };
             // Whose recorded key size is the volume key's.  With nothing
             // copied, a keyslot that may be the passphrase's still, which
@@ -6734,17 +6743,17 @@ impl Builder<'_> {
         self.reaches(dev, name)
     }
 
-    /// The keyslot crypttab's `key-slot=` names for its key file of the LUKS
-    /// VERSION container opened as OPEN_AS (its LUKS content C).  None where
+    /// The keyslot crypttab's `key-slot=` names for its key file of the
+    /// LUKS2 container opened as OPEN_AS (its LUKS content C).  None where
     /// crypttab gives no key file (keyctl's key name is a passphrase's):
     /// the keyslot isn't the typed passphrase's for that, as systemd tries
     /// /etc/cryptsetup-keys.d/NAME.key in it by itself, and Debian a
     /// keyscript's key.
-    fn crypttab_key_file_slot(&self, open_as: &str, c: &Value, version: &str) -> Option<u64> {
+    fn crypttab_key_file_slot(&self, open_as: &str, c: &Value) -> Option<u64> {
         let e = self.layout.crypttab_entry(open_as, s(c, "uuid").as_deref())?;
         let file = Self::keyctl_key(e).is_none()
             && s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""));
-        if file { crypttab_key_slot(e, version).ok().flatten() } else { None }
+        if file { crypttab_key_slot(e, "2").ok().flatten() } else { None }
     }
 
     /// The source's GRUB's version, in a note's words, when it may open
@@ -19310,7 +19319,7 @@ const KEY_FILES: &str = "left out as a key file's (as the dump found, or cryptta
 /// times slower, so a count under this one is no benchmark's: somebody chose
 /// it, as for a random key, which needs none (1000 is cryptsetup's least,
 /// and what systemd-cryptenroll gives its own).
-const WEAK_PASSPHRASE_ITERATIONS: u64 = 100_000;
+pub(crate) const WEAK_PASSPHRASE_ITERATIONS: u64 = 100_000;
 
 /// The luks2 keyslots of C, the whole LUKS2 content, that may be the
 /// passphrase's which GRUB asks for, and those left out as key files'.  The
@@ -19462,6 +19471,24 @@ pub(crate) fn luks_grub_passphrase_keyslot(
         Ok(most.clone())
     } else {
         Err(KeyslotDoubt { why, hash: new_hash, first })
+    }
+}
+
+/// The same where crypttab's key file has the first keyslot, which PAST is
+/// without (`Builder::past_key_file`): what the key file's cost is doesn't
+/// matter.  With too few iterations for a passphrase, none is copied.
+fn luks_grub_keyslot_past_key_file(past: &Value, argon2: Option<&str>) -> Result<Value, KeyslotDoubt> {
+    let k = luks_grub_passphrase_keyslot(past, past, argon2)?;
+    match num(&k, "kdf_iterations").filter(|&n| n < WEAK_PASSPHRASE_ITERATIONS) {
+        None => Ok(k),
+        Some(n) => Err(KeyslotDoubt {
+            why: vec![format!(
+                "beside crypttab's key file's keyslot, the source's PBKDF2 keyslot with the most iterations is {}, whose {n} are too few for a typed passphrase (under {WEAK_PASSPHRASE_ITERATIONS}) and aren't copied",
+                keyslots_called(std::slice::from_ref(&k))
+            )],
+            hash: None,
+            first: k,
+        }),
     }
 }
 

@@ -24,8 +24,9 @@
 //! and cost alone (`content.crypttab_key_file`, the same three fields; one
 //! object): load otherwise takes the cheapest slot's cost.  LUKS1's has
 //! `other_iterations` too where that slot is the first active one, whose
-//! cost the header's record has: the next one's that clevis doesn't hold,
-//! which is the passphrase's as far as the dump can tell.  Not tried, so
+//! cost the header's record has: the next one's that clevis doesn't hold and
+//! that isn't too cheap for a passphrase, which is the passphrase's as far
+//! as the dump can tell.  Not tried, so
 //! nothing recorded and load's rule as it was: a file that isn't plain
 //! (below), one crypttab reads a part of (`keyfile-offset=`,
 //! `keyfile-size=`), a test that costs too much (`affordable`), and those
@@ -208,6 +209,24 @@ fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]
     }
     let mut own = others.iter().filter(|(i, _)| !held.contains(i));
     own.clone().find(|(i, _)| !opened(*i)).or_else(|| own.next()).map(|(_, c)| *c)
+}
+
+/// Whether ITERATIONS of PBKDF2 are too few for a typed passphrase, as a
+/// random key's are, and so not the cost to take for it past a key file's
+/// slot: under `WEAK_PASSPHRASE_ITERATIONS`, unless FILE, the iterations of
+/// the key file's own, are fewer still.
+pub(crate) fn too_cheap(iterations: u64, file: Option<u64>) -> bool {
+    iterations < crate::load::commands::WEAK_PASSPHRASE_ITERATIONS && file.is_none_or(|f| f >= iterations)
+}
+
+/// For crypttab's key file in slot N of the LUKS1 header on NODE:
+/// `other_iterations`, but of no slot that clevis holds, nor one too cheap
+/// for a passphrase (`too_cheap`).
+fn past_key_file(sys: &Sys, node: &str, n: u64) -> Option<u64> {
+    let file = luks1_iterations(sys, node, n);
+    let mut held = clevis_slots(sys, node)?;
+    held.extend((0..LUKS1_SLOTS).filter(|&i| luks1_iterations(sys, node, i).is_some_and(|c| too_cheap(c, file))));
+    other_iterations(sys, node, n, &[], &held)
 }
 
 /// The slots that clevis holds in the LUKS1 header on NODE (luksmeta, in
@@ -481,7 +500,7 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
             if let Some(n) = own_slot(k, whole, 0) {
                 let mut e = entry(k, Some(n), &version, &node);
                 if version == "1" {
-                    if let Some(i) = clevis_slots(sys, &node).and_then(|held| other_iterations(sys, &node, n, &[], &held)) {
+                    if let Some(i) = past_key_file(sys, &node, n) {
                         e.put("other_iterations", i);
                     }
                 }
@@ -974,7 +993,8 @@ mod tests {
 
     /// LUKS1 with crypttab's key file in the first active slot: the next
     /// one's count is the passphrase's, but not a slot's that clevis holds
-    /// (luksmeta); with another before it, or no other left, no count.
+    /// (luksmeta) nor one too cheap for a passphrase; with another before
+    /// it, or no other left, no count.
     #[test]
     fn crypttabs_first_luks1_slot_has_the_passphrases_count_too() {
         let other = |slots: &[(usize, u32)], clevis: &[usize], file: u32| {
@@ -1008,12 +1028,19 @@ mod tests {
             assert_eq!(e.get_u64("slot"), Some(u64::from(file)));
             e.get_u64("other_iterations")
         };
-        assert_eq!(other(&[(0, 5000), (1, 6000)], &[], 0), Some(6000));
-        assert_eq!(other(&[(2, 5000), (4, 6000), (5, 7000)], &[], 2), Some(6000));
-        assert_eq!(other(&[(0, 5000), (1, 1000), (2, 7000)], &[1], 0), Some(7000));
-        assert_eq!(other(&[(0, 5000), (1, 1000)], &[1], 0), None);
-        assert_eq!(other(&[(0, 5000), (1, 6000)], &[], 1), None);
-        assert_eq!(other(&[(3, 5000)], &[], 3), None);
+        const K: u32 = 1000;
+        assert_eq!(other(&[(0, 500 * K), (1, 600 * K)], &[], 0), Some(600_000));
+        assert_eq!(other(&[(2, 500 * K), (4, 600 * K), (5, 700 * K)], &[], 2), Some(600_000));
+        assert_eq!(other(&[(0, 500 * K), (1, 300 * K), (2, 700 * K)], &[1], 0), Some(700_000));
+        assert_eq!(other(&[(0, 500 * K), (1, 300 * K)], &[1], 0), None);
+        assert_eq!(other(&[(0, 500 * K), (1, 600 * K)], &[], 1), None);
+        assert_eq!(other(&[(3, 500 * K)], &[], 3), None);
+        // A random key's few are passed over (layout A), or leave none (B),
+        // unless the key file's own are fewer still.
+        assert_eq!(other(&[(0, 500 * K), (1, K), (2, 700 * K)], &[], 0), Some(700_000));
+        assert_eq!(other(&[(0, 500 * K), (1, 99_999)], &[], 0), None);
+        assert_eq!(other(&[(0, 500 * K), (1, 100 * K)], &[], 0), Some(100_000));
+        assert_eq!(other(&[(0, K), (1, K), (2, 3 * K)], &[], 0), Some(3000));
     }
 
     /// A crypttab line giving a device a key (by its device, resolved):

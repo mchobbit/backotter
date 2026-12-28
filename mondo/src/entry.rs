@@ -194,7 +194,7 @@ pub struct AclEntry {
     pub perm: u8,
 }
 
-/// In the kernel's own order.
+/// In the kernel's own order, which an ACL is sorted by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AclTag {
     UserObj,
@@ -215,7 +215,8 @@ pub struct Entry {
     /// The same number for each name of one file, and for no other file of
     /// its set (or of the big files).  `None`: it can't have other names.
     pub file: Option<u64>,
-    /// Of a `HardLink`: the backup can give the file's data here too.
+    /// Of a `HardLink`: the backup can give the file's data here too, should
+    /// there be nothing to link to.
     pub has_data: bool,
     pub uid: u32,
     pub gid: u32,
@@ -224,7 +225,7 @@ pub struct Entry {
     pub mtime: Time,
     /// afio keeps none: `None`, and the writer uses `mtime`, as afio does.
     pub atime: Option<Time>,
-    /// star's; an afio set's are in Mondo's lists.
+    /// star's, as the ACLs are; an afio set's are in Mondo's lists.
     pub xattrs: Vec<Xattr>,
     pub acl_access: Vec<AclEntry>,
     pub acl_default: Vec<AclEntry>,

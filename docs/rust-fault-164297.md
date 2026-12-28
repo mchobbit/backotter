@@ -90,6 +90,8 @@ repair is in LLVM, so the LLVM version decides.
 
 | Rust | LLVM | Faulty code in it? | Does the example go wrong? | How we know |
 |---|---|---|---|---|
+| 1.85.1 | 19.1.7 | **yes** | not tested | tested: LLVM's own test |
+| 1.91.0 | 21.1.2 | **yes** | not tested | tested: LLVM's own test |
 | 1.94.1 | 21.1.8 | **yes** | no | tested, both |
 | 1.95.0 | 22.1.2 | **yes** | no | tested, both; read in the source |
 | 1.96.0 | 22.1.2 | **yes** | **yes**, with Debian's (LLVM 22.1.8) | tested; read in the source |
@@ -105,8 +107,9 @@ repair is in LLVM, so the LLVM version decides.
 
 "Tested, both" means that we ran two tests. One is the example. The other is
 the test that LLVM's own developers wrote for the repair: it fails with the
-LLVM of 1.94.1, 1.95.0 and the nightly, and passes with that of 1.101.0. With
-the flag it passes everywhere. We did not look at Rust older than 1.94.1.
+LLVM of 1.85.1, 1.91.0, 1.94.1, 1.95.0 and the nightly, and passes with that of
+1.101.0. With the flag it passes everywhere. We did not try the example with
+Rust older than 1.94.1.
 
 - **The repair** is [LLVM pull request 234202](https://github.com/llvm/llvm-project/pull/234202),
   of 2026-10-21. It is one line. LLVM has it from 23.1.5 on. LLVM 22 did not
@@ -193,13 +196,22 @@ Other builds without the flag:
 - Tests (`cargo test`): we don't ship them. The planner bs2_plan is the
   exception. It is a test program, but OtterGrind2 and BackShot2 trust its
   answers, so it gets the flag.
-- cargo-zigbuild, which `stick/zig-tools.sh` installs. It is a build tool of
-  someone else, and we don't ship it.
+- Tools of other people that we use only for our builds and tests. We don't ship
+  them:
+  - cargo-zigbuild, which `stick/zig-tools.sh` installs.
+  - The program `bcachefs`, which `testvm/holttest1d/make-bcachefs-tools.sh`
+    builds with `make` and Debian 13's Rust, 1.85.1. That Rust has the faulty
+    code. HoltTest1 uses this program for sources with bcachefs. We have not
+    seen it go wrong. But if such a test fails for no clear reason, think of
+    this.
+  - redoxfs and redox_installer, which `testvm/make-redox.sh` tells you to
+    install with Rust 1.94.1. It uses them to make the Redox guest.
 
 `testvm/test2/tests/test_rust_164297.py` guards this table. It fails when a
 script in `stick/`, `testvm/` or `rescue-gui/` makes a release build with cargo
 without the flag. It reads the text of the scripts, so it can miss a command
-that a script puts together from variables.
+that a script puts together from variables. It doesn't see a build that `make`
+starts, or a command that a script only tells you to run.
 
 ## How a build shows that it had the flag
 
@@ -208,7 +220,7 @@ right after the Rust version:
 
 | Program | Where | What it says |
 |---|---|---|
-| rustic-bko | the file `rustic-commit` next to it, last line | `rustc 1.95.0 (...) -C llvm-args=-unroll-runtime=false` |
+| rustic-bko | the file `rustic-commit` next to it, the line that starts with `rustc` | `rustc 1.95.0 (...) -C llvm-args=-unroll-runtime=false` |
 | bko-backup, bko-mondo | the file `PROGRAM.build` next to it | `rust rustc 1.95.0 (...) -C llvm-args=...` |
 | bko-rescue | the file `bko-rescue.built` next to it | `rust=rustc 1.95.0 (...) -C llvm-args=...` |
 | bko-holt | the build's `info.json`, `"rustc"`; HoltTest2 copies it to its `BUILD-INFO` | the same text |
@@ -277,7 +289,9 @@ and illumos are full "lto=fat" builds without the flag.
 - **Don't put the flag in a cargo config file.** Cargo ignores `rustflags` in
   `config.toml` as soon as the variable `RUSTFLAGS` is set.
 - **`CARGO_ENCODED_RUSTFLAGS` beats `RUSTFLAGS`**, even when it is empty. Our
-  scripts clear it, and the fork's script refuses to run with it.
+  scripts that build on a host clear it, and the fork's script refuses to run
+  with it. A build in a guest doesn't get the host's variable. If you type a
+  build command yourself, check that your shell doesn't have it.
 - **The value has a space in it.** In a guest the command goes through another
   shell, which can be csh. Keep the single quotes:
   `env RUSTFLAGS='$UNROLL_FIX' cargo build`.

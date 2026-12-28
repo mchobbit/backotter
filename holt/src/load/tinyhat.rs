@@ -445,236 +445,863 @@ impl Builder<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{GRUB_IA32, LOG_IN_DATA, MARKER, SHIM_X64, esp_loader, no_reserve, of, part};
+    use crate::bytes::{base64, sha256_hex};
     use crate::json::Value;
+    use crate::load::commands::{Built, Cmd, build};
+    use crate::load::layout::Layout;
     use crate::load::snapcore::{boot_area_writes, boot_areas_main, mbr_first_start};
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, Stage, parse_args};
     use crate::testutil::Tree;
+
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap()
+    }
+
+    #[test]
+    fn reads_the_dump() {
+        // autorewritten
+        assert!(of(&json(r#"{"boot": {"tinyhat": {}}}"#)).is_some());
+        for other in ["{}", "null", r#"{"boot": {}}"#] {
+            assert_eq!(of(&json(other)), None, "{other}");
+        }
+        for value in ["null", "[]", "true", r#""tinyhat""#] {
+            let v = json(&format!(r#"{{"boot": {{"tinyhat": {value}}}}}"#));
+            assert_eq!(of(&v), None, "{value}");
+        }
+        // The first partition of a role, whatever a later one has.
+        let th = json(
+            r#"{"partitions": [7, {"role": "esp"}, {"role": "boot", "n": 1}, {"role": "boot", "n": 2}]}"#,
+        );
+        assert_eq!(part(&th, "boot").and_then(|p| p.get_u64("n")), Some(1));
+        assert_eq!(part(&th, "data"), None);
+        assert_eq!(part(&json(r#"{"partitions": {}}"#), "esp"), None);
+    }
+
+    #[test]
+    fn only_i686_has_grubs_32_bit_loader() {
+        assert_eq!(esp_loader(Some("i686")), GRUB_IA32);
+        for arch in [None, Some("x86_64"), Some(""), Some("I686"), Some("i686 ")] {
+            assert_eq!(esp_loader(arch), SHIM_X64, "{arch:?}");
+        }
+    }
+
+    // ---- the plan, of tinyhat64's dump (tests/corpus/tinyhat64)
+
+    /// The dump with CHANGES made: (a path under boot.tinyhat, or from
+    /// `storage` on; the JSON to put there).  The MBR's code and the gap are
+    /// short ones that fit their hashes: the corpus has the code left out,
+    /// and its gap takes long to hash in every plan.
+    fn dump(changes: &[(&str, &str)]) -> Value {
+        // autorewritten
+        let mut v = json(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/tinyhat64/src.json"
+        )));
+        let (code, gap) = (area(&[0xeb; 440]), area(&[0x52; 1024]));
+        let own = [
+            ("boot_areas.mbr_code_b64", code.0.as_str()),
+            ("boot_areas.mbr_code_sha256", &code.1),
+            ("boot_areas.gap.image_b64", &gap.0),
+            ("boot_areas.gap.sha256", &gap.1),
+        ];
+        for (path, value) in own.iter().chain(changes) {
+            let mut steps: Vec<&str> = path.split('.').collect();
+            if steps[0] != "storage" {
+                steps.splice(0..0, ["boot", "tinyhat"]);
+            }
+            let key = steps.pop().unwrap();
+            v.at_mut(&steps).expect(path).put(key, json(value));
+        }
+        v
+    }
+
+    /// The JSON strings of BYTES' base64 and SHA-256.
+    fn area(bytes: &[u8]) -> (String, String) {
+        let quoted = |s: String| format!("\"{s}\"");
+        (quoted(base64(bytes)), quoted(sha256_hex(bytes)))
+    }
+
+    /// V planned with ARGS, its disks mapped as in MAPPING.
+    fn plan_onto(v: Value, args: &[&str], mapping: &Mapping) -> Built {
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let Ok(Parsed::Run(opts)) = parse_args(&args) else {
+            panic!("{args:?}");
+        };
+        build(&Layout::from_json(v).unwrap(), &opts, mapping)
+    }
+
+    /// V planned onto vdb.
+    fn plan(v: Value) -> Built {
+        plan_onto(v, &["/l.json"], &onto_vdb())
+    }
+
+    fn onto_vdb() -> Mapping {
+        Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            ..Mapping::default()
+        }
+    }
+
+    /// LINES' Tiny Hat ones are as many as WANT, each with WANT's text in it,
+    /// in that order.
+    #[track_caller]
+    fn says(lines: &[String], want: &[&str]) {
+        let ours: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.starts_with("Tiny Hat") || l.starts_with("the dump refused"))
+            .collect();
+        assert!(
+            ours.len() == want.len() && ours.iter().zip(want).all(|(l, w)| l.contains(w)),
+            "want {want:#?}\ngot {ours:#?}"
+        );
+    }
+
+    /// The mount commands of the three partitions, in a line each.
+    fn mounts(b: &Built) -> Vec<String> {
+        // autorewritten
+        b.stage(Stage::Mount)
+            .iter()
+            .filter(|c| {
+                c.why
+                    .as_deref()
+                    .is_some_and(|w| w.contains("in the backup's tree"))
+            })
+            .map(|c| c.argv.join(" "))
+            .collect()
+    }
+
+    /// The boot stage's step whose why has TEXT in it, and its place.
+    fn boot_step<'a>(b: &'a Built, text: &str) -> Option<(usize, &'a Cmd)> {
+        b.stage(Stage::Boot)
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.why.as_deref().is_some_and(|w| w.contains(text)))
+    }
+
+    const DETACH: &str = "with the source's disk detached";
+    const SECURE_BOOT: &str = "under Secure Boot a new machine needs";
+    const AS_THEY_WERE: &str = "are restored as they were";
+
+    /// The untouched dump: no problem, the notes in their order, and the
+    /// boot stage's steps in theirs.
+    #[test]
+    fn plans_the_64_bit_image() {
+        // autorewritten
+        let b = plan(dump(&[]));
+        says(&b.problems, &[]);
+        says(&b.notes, &[DETACH, SECURE_BOOT, AS_THEY_WERE]);
+        let steps = [
+            MARKER,
+            "the restored atimes",
+            AS_THEY_WERE,
+            "the restored TINYHAT has the kernel",
+            "vda -> /dev/vdb: the MBR's boot code",
+            "this restore's log",
+        ]
+        .map(|why| boot_step(&b, why).expect(why));
+        assert!(steps.is_sorted_by(|a, b| a.0 < b.0), "{steps:?}");
+        let (_, check) = steps[3];
+        assert!(check.warns);
+        assert!(check.argv[2].contains("size=682459136; sha=46d84773b73a50c84688c925e226a1f515ced51050b9f3b7a05d133b9eb85e80; root=root-1795643898;"));
+        assert!(check.argv[2].contains(SHIM_X64.path));
+        let (_, areas) = steps[4];
+        assert!(
+            areas.argv[2].ends_with(" boot-areas /l.json vda /dev/vdb"),
+            "{areas:?}"
+        );
+        let (_, log) = steps[5];
+        let data = "/mnt/bko-target/persist";
+        assert!(
+            log.argv
+                .ends_with(&[data.into(), format!("{data}/{LOG_IN_DATA}")]),
+            "{log:?}"
+        );
+        assert_eq!(
+            no_reserve("/a b").argv,
+            ["xfs_io", "-x", "-c", "resblks 0", "/a b"]
+        );
+    }
+
+    /// Everything wrong at once: each problem and note, in the order they
+    /// are told.
+    #[test]
+    fn problems_and_notes_in_their_order() {
+        // autorewritten
+        let v = dump(&[
+            ("refusals", r#"["one", 2, "two"]"#),
+            ("boot.arch_cfg.arch", r#""riscv64""#),
+            ("partitions.0.size_bytes", "5"),
+            ("partitions.0.start_bytes", "6"),
+            ("partitions.1.role", r#""gone""#),
+            ("boot_areas.mbr_code_b64", r#""!""#),
+            ("boot_areas.gap.sha256", "null"),
+            ("boot.squashfs.sha256", "null"),
+        ]);
+        let mapping = Mapping {
+            bigger: vec!["vda".into()],
+            ..onto_vdb()
+        };
+        let b = plan_onto(
+            v,
+            &["/l.json", "--new-uuids", "--removable", "--no-nvram"],
+            &mapping,
+        );
+        says(
+            &b.problems,
+            &[
+                "the dump refused this system: one",
+                "the dump refused this system: two",
+                "Tiny Hat with --new-uuids isn't restored",
+                "tinyhat_arch=riscv64: load restores the x86_64 image",
+                "the ESP (p1) (vda1) would be 16777216 bytes instead of the image's 5: only THDATA",
+                "the ESP (p1) (vda1) would start at byte 1048576 instead of the image's 6",
+                "the dump has no TINYHAT (p2)",
+                "the MBR's boot code in the dump isn't base64",
+                "the gap's core.img in the dump isn't what its SHA-256 says",
+            ],
+        );
+        says(
+            &b.notes,
+            &[
+                "the target is bigger than vda; Tiny Hat itself grows THDATA (p3)",
+                "the ESP's EFI/BOOT/BOOTX64.EFI is the removable path UEFI boots",
+                DETACH,
+                SECURE_BOOT,
+                AS_THEY_WERE,
+                "the dump has no size or SHA-256 of tinyhat/root.sfs",
+            ],
+        );
+        // THDATA fitted to the bigger disk: nothing left for Tiny Hat to grow.
+        let b = plan_onto(dump(&[]), &["/l.json", "--fit-largest", "10"], &mapping);
+        says(&b.notes, &[DETACH, SECURE_BOOT, AS_THEY_WERE]);
+    }
+
+    /// The 32-bit image is restored from an offline dump only, and boots by
+    /// BIOS only.
+    #[test]
+    fn the_32_bit_image_only_offline() {
+        // autorewritten
+        let i686 = ("boot.arch_cfg.arch", r#""i686""#);
+        let offline = ("live", "false");
+        let b = plan_onto(
+            dump(&[i686, offline]),
+            &["/l.json", "--no-nvram"],
+            &onto_vdb(),
+        );
+        says(&b.problems, &[]);
+        says(
+            &b.notes,
+            &[
+                "the ESP's EFI/BOOT/BOOTIA32.EFI is restored as a file",
+                DETACH,
+                "boots by BIOS only",
+                AS_THEY_WERE,
+            ],
+        );
+        let (_, check) = boot_step(&b, GRUB_IA32.what).unwrap();
+        assert!(check.argv[2].contains(GRUB_IA32.path));
+        // One that doesn't say it was offline was made live.
+        for live in ["true", "null"] {
+            let b = plan(dump(&[i686, ("live", live)]));
+            says(&b.problems, &["this dump says it was made live"]);
+        }
+        let b = plan(dump(&[i686, offline, ("boot_areas", "null")]));
+        says(&b.problems, &["the restored disk wouldn't boot"]);
+        says(&b.notes, &[DETACH, AS_THEY_WERE]);
+        for (arch, shown) in [("null", "(nothing):"), (r#""""#, ":")] {
+            let b = plan(dump(&[("boot.arch_cfg.arch", arch), offline]));
+            says(
+                &b.problems,
+                &[&format!("arch.cfg says tinyhat_arch={shown}")],
+            );
+        }
+    }
+
+    /// p1 and p2 stay as the image has them; THDATA may differ.
+    #[test]
+    fn only_thdata_may_change() {
+        // autorewritten
+        let b = plan(dump(&[
+            // What the dump doesn't say isn't compared.
+            ("partitions.0.size_bytes", "null"),
+            ("partitions.0.start_bytes", "-1"),
+            ("partitions.1.size_bytes", "9"),
+            ("partitions.2.size_bytes", "9"),
+            ("partitions.2.start_bytes", "9"),
+        ]));
+        says(
+            &b.problems,
+            &["TINYHAT (p2) (vda2) would be 750780416 bytes instead of the image's 9"],
+        );
+        // A size the layout lacks is a problem, a start isn't.
+        let b = plan(dump(&[("partitions.1.device", r#""vdx9""#)]));
+        says(
+            &b.problems,
+            &[
+                "TINYHAT (p2) is vdx9, which isn't restored",
+                "TINYHAT (p2) (vdx9) would be of no size the layout says bytes instead of the image's 750780416",
+            ],
+        );
+    }
+
+    /// The boot areas: what `boot-areas` would refuse is a problem of the
+    /// plan's, one for each area.
+    #[test]
+    fn boot_area_problems() {
+        // autorewritten
+        let (long, long_sha) = area(&[1; 441]);
+        let (odd, odd_sha) = area(&[1; 700]);
+        let first = "the first partition of vda started at sector";
+        for (changes, want) in [
+            (
+                &[("boot_areas.first_partition_lba", "4096")][..],
+                &[&*format!(
+                    "{first} 4096 and would start at 2048, not at 2048"
+                )][..],
+            ),
+            (
+                &[("boot_areas.first_partition_lba", "null")],
+                &[&format!("{first} ? and")],
+            ),
+            // The lowest partition of the table, not the first listed.
+            (
+                &[("storage.disks.0.partitions.2.start_lba", "64")],
+                &[&format!("{first} 2048 and would start at 64,")],
+            ),
+            // The table is checked before the areas, and alone.
+            (
+                &[
+                    ("boot_areas.first_partition_lba", "1"),
+                    ("boot_areas.gap.image_b64", r#""!""#),
+                ],
+                &[&format!("{first} 1 and")],
+            ),
+            (
+                &[
+                    ("boot_areas.mbr_code_b64", &long),
+                    ("boot_areas.mbr_code_sha256", &long_sha),
+                ],
+                &["the MBR's boot code in the dump is over 440 bytes"],
+            ),
+            (
+                &[
+                    ("boot_areas.gap.image_b64", &odd),
+                    ("boot_areas.gap.sha256", &odd_sha),
+                ],
+                &["the gap's core.img in the dump doesn't start at sector 1 in whole sectors"],
+            ),
+            (
+                &[("boot_areas.gap.image_b64", r#""!""#)],
+                &["the gap's core.img in the dump isn't base64"],
+            ),
+            (
+                &[("boot_areas.mbr_code_sha256", r#""00""#)],
+                &["the MBR's boot code in the dump isn't what its SHA-256 says"],
+            ),
+            (
+                &[
+                    ("boot_areas.mbr_code_b64", "null"),
+                    ("boot_areas.gap", "null"),
+                ],
+                &[],
+            ),
+            (
+                &[("boot_areas", "7")],
+                &[
+                    "the first partition of  started at sector ? and would start at ?, not at 2048",
+                    "Tiny Hat: , the disk with Tiny Hat's partitions, isn't mapped",
+                ],
+            ),
+        ] {
+            says(&plan(dump(changes)).problems, want);
+        }
+    }
+
+    /// No boot areas: said in a note, unless load/bootarea.rs tells of the
+    /// error; and no step writes them.
+    #[test]
+    fn without_boot_areas() {
+        // autorewritten
+        let none = ("boot_areas", "null");
+        let b = plan(dump(&[none]));
+        says(&b.problems, &[]);
+        says(
+            &b.notes,
+            &[
+                "the restored disk boots by UEFI only",
+                DETACH,
+                SECURE_BOOT,
+                AS_THEY_WERE,
+            ],
+        );
+        assert!(boot_step(&b, "the MBR's boot code").is_none());
+        let b = plan(dump(&[none, ("boot_areas_error", "null")]));
+        says(&b.notes, &[DETACH, SECURE_BOOT, AS_THEY_WERE]);
+    }
+
+    /// The disk with the partitions mapped nowhere: no step for its boot
+    /// areas, and the ones after it are there.
+    #[test]
+    fn an_unmapped_disk() {
+        // autorewritten
+        let b = plan_onto(dump(&[]), &["/l.json"], &Mapping::default());
+        says(
+            &b.problems,
+            &[
+                "the ESP (p1) is vda1, which isn't restored",
+                "TINYHAT (p2) is vda2, which isn't restored",
+                "THDATA (p3) is vda3, which isn't restored",
+                "vda, the disk with Tiny Hat's partitions, isn't mapped to a target",
+            ],
+        );
+        assert!(boot_step(&b, "the MBR's boot code").is_none());
+        assert!(boot_step(&b, "this restore's log").is_some());
+    }
+
+    /// What the dump has of the squashfs is checked, what it lacks is noted;
+    /// the names in the scripts are quoted.
+    #[test]
+    fn checks_what_the_dump_has() {
+        // autorewritten
+        for (key, value, script, noted) in [
+            ("size_bytes", "0", "size=0; sha=46d8", false),
+            ("size_bytes", "null", "size=''; sha=46d8", true),
+            ("sha256", r#""""#, "size=682459136; sha='';", true),
+        ] {
+            let b = plan(dump(&[(&format!("boot.squashfs.{key}"), value)]));
+            let (_, check) = boot_step(&b, "the restored TINYHAT has").unwrap();
+            assert!(check.argv[2].contains(script), "{script}: {check:?}");
+            let has_note = b
+                .notes
+                .iter()
+                .any(|n| n.contains("is checked for being there only"));
+            assert_eq!(has_note, noted, "{key} {value}");
+        }
+        let v = dump(&[("data.current_root", "null")]);
+        let b = plan_onto(v, &["/a b's.json"], &onto_vdb());
+        let (_, check) = boot_step(&b, "the restored TINYHAT has").unwrap();
+        assert!(check.argv[2].contains("; root='';"), "{check:?}");
+        let (_, areas) = boot_step(&b, "the MBR's boot code").unwrap();
+        assert!(
+            areas.argv[2].ends_with(r" boot-areas '/a b'\''s.json' vda /dev/vdb"),
+            "{areas:?}"
+        );
+    }
+
+    const ESP: &str = "/dev/vdb1 /mnt/bko-target/run/tinyhat/esp";
+    const BOOT: &str = "/dev/vdb2 /mnt/bko-target/run/tinyhat/boot";
+    const DATA: &str = "/dev/vdb3 /mnt/bko-target/persist";
+
+    /// The options go by the file system, not by the partition's role; a
+    /// partition the dump tells too little of is a problem, and the others
+    /// are mounted.
+    #[test]
+    fn mounts_the_partitions() {
+        // autorewritten
+        let b = plan(dump(&[
+            ("partitions.1.fstype", r#""ext4""#),
+            ("partitions.2.fstype", r#""vfat""#),
+        ]));
+        let owners = "uid=1000,gid=1000,fmask=0022,dmask=0022";
+        assert_eq!(
+            mounts(&b),
+            [
+                format!("mount -t vfat -o {owners},tz=UTC {DATA}"),
+                format!("mount -t ext4 -o defaults {BOOT}"),
+                format!("mount -t vfat -o {owners},tz=UTC {ESP}"),
+            ]
+        );
+        let b = plan(dump(&[
+            ("partitions.0.device", "null"),
+            ("partitions.1.fstype", r#""""#),
+        ]));
+        assert_eq!(mounts(&b), [format!("mount -t xfs -o nouuid {DATA}")]);
+        says(
+            &b.problems,
+            &[
+                "the dump doesn't say which device or filesystem the ESP (p1) is",
+                "the dump doesn't say which device or filesystem TINYHAT (p2) is",
+                "the ESP (p1) () would be of no size",
+            ],
+        );
+        // An empty name is a name, of no device.
+        let b = plan(dump(&[("partitions.0.device", r#""""#)]));
+        says(
+            &b.problems,
+            &[
+                "the ESP (p1) is , which isn't restored",
+                "the ESP (p1) () would be of no size",
+            ],
+        );
+    }
+
+    /// The ESP keeps the owner and mode options of the mount the backup read
+    /// it through: the first source of that path, the first mount there.
+    /// (The plan adds the clock's option, tz=UTC, in the place of `defaults`
+    /// or after the others.)
+    #[test]
+    fn esp_owner_options() {
+        // autorewritten
+        let source = r#"{"path": "/run/tinyhat/esp", "from": "/media/x"}"#;
+        let mount = r#"{"target": "/media/x", "options": "rw,uid=5"}"#;
+        let bare = r#"{"target": "/media/x", "options": "rw", "super_options": "ro"}"#;
+        // Only exact repeats go; one with a space or a capital isn't taken.
+        let many = r#"{"target": "/media/x", "options": "rw,umask=7,uid=0, gid=1",
+            "super_options": "GID=2,uid=1000,uid=0,fmask=1,dmask=2,gid=3"}"#;
+        let no_from = r#"{"path": "/run/tinyhat/esp", "from": null}"#;
+        let elsewhere = r#"{"target": "/media/y", "options": "uid=6"}"#;
+        for (sources, all_mounts, want) in [
+            (source, &*format!("{elsewhere}, {mount}"), "uid=5,tz=UTC"),
+            (
+                source,
+                many,
+                "umask=7,uid=0,uid=1000,fmask=1,dmask=2,gid=3,tz=UTC",
+            ),
+            (source, bare, "tz=UTC"),
+            (source, elsewhere, "tz=UTC"),
+            (source, &format!("{bare}, {mount}"), "tz=UTC"),
+            (&format!("{no_from}, {source}"), mount, "tz=UTC"),
+        ] {
+            let b = plan(dump(&[
+                ("storage.backup_sources", &format!("[{sources}]")),
+                ("storage.mounts", &format!("[{all_mounts}]")),
+            ]));
+            assert!(
+                mounts(&b).contains(&format!("mount -t vfat -o {want} {ESP}")),
+                "{want}: {:?}",
+                mounts(&b)
+            );
+        }
+    }
+
+    // ---- the boot areas written back (load/snapcore.rs)
 
     /// boot.tinyhat's boot areas as the dump of tinyhat64 has them: the
     /// MBR's 440 bytes, and the gap's sectors 1 to 438 (GRUB's core.img).
     fn layout(code: &[u8], gap: &[u8], first: u64) -> Value {
-        // autoreviewed: original kept
-        crate::json::parse(&format!(
-            r#"{{"boot": {{"tinyhat": {{"disk": "vda", "boot_areas": {{"disk": "vda", "first_partition_lba": {first}, "mbr_code_b64": "{}", "mbr_code_sha256": "{}", "gap": {{"first_sector": 1, "sectors": {n}, "last_sector": {n}, "bytes": {b}, "sha256": "{}", "image_b64": "{}"}}}}}}}}}}"#,
-            crate::bytes::base64(code),
-            crate::bytes::sha256_hex(code),
-            crate::bytes::sha256_hex(gap),
-            crate::bytes::base64(gap),
+        // autorewritten
+        let ((code, code_sha), (image, sha)) = (area(code), area(gap));
+        json(&format!(
+            r#"{{"boot": {{"tinyhat": {{"disk": "vda", "boot_areas": {{
+                "disk": "vda", "first_partition_lba": {first},
+                "mbr_code_b64": {code}, "mbr_code_sha256": {code_sha},
+                "gap": {{"first_sector": 1, "sectors": {n}, "last_sector": {n}, "bytes": {bytes},
+                         "sha256": {sha}, "image_b64": {image}}}}}}}}}}}"#,
             n = gap.len() / 512,
-            b = gap.len(),
+            bytes = gap.len(),
         ))
-        .unwrap()
     }
+
+    const CODE: [u8; 440] = [0xeb; 440];
+    static GAP: [u8; 438 * 512] = [0x52; 438 * 512];
 
     /// An MBR whose partitions start at STARTS, with the code and id
     /// bytes 0-445 all 0x77 (what boot-areas must leave as they are past
     /// byte 440).
     fn mbr(starts: &[u32]) -> Vec<u8> {
-        // autoreviewed: original kept
+        // autorewritten
         let mut m = vec![0x77u8; 512];
         m[446..].fill(0);
-        for (i, s) in starts.iter().enumerate() {
-            let e = &mut m[446 + 16 * i..446 + 16 * (i + 1)];
-            e[4] = if i == 0 { 0xef } else { 0x83 };
-            e[8..12].copy_from_slice(&s.to_le_bytes());
-            e[12..16].copy_from_slice(&256u32.to_le_bytes());
+        for (i, start) in starts.iter().enumerate() {
+            let entry = &mut m[446 + 16 * i..][..16];
+            entry[4] = if i == 0 { 0xef } else { 0x83 };
+            entry[8..12].copy_from_slice(&start.to_le_bytes());
+            entry[12..16].copy_from_slice(&256u32.to_le_bytes());
         }
-        m[510] = 0x55;
-        m[511] = 0xaa;
+        m[510..].copy_from_slice(&[0x55, 0xaa]);
         m
+    }
+
+    /// `boot-areas` of LAYOUT onto a file with DISK's bytes: its exit code,
+    /// and the file after it.
+    fn boot_areas(layout: &Value, disk: &[u8]) -> (u8, Vec<u8>) {
+        let t = Tree::new("tinyhat-areas");
+        t.file("/layout.json", layout.compact()).file("/disk", disk);
+        let path = |p: &str| t.p(p).to_string_lossy().into_owned();
+        let code = boot_areas_main(&[path("/layout.json"), "vda".into(), path("/disk")]);
+        (code, std::fs::read(t.p("/disk")).unwrap())
     }
 
     /// The MBR's code at 0, and the gap at sector 1 padded with zeros to the
     /// first partition (sector 2048); bytes 440-511 never.
     #[test]
     fn writes_the_mbr_code_and_the_gap() {
-        // autoreviewed: original kept
-        let code = vec![0xebu8; 440];
-        let gap = vec![0x52u8; 438 * 512];
-        let v = layout(&code, &gap, 2048);
-        let w = boot_area_writes(&v, "vda").unwrap();
-        assert_eq!(
-            w.iter().map(|(o, b, _)| (*o, b.len())).collect::<Vec<_>>(),
-            vec![(0, 440), (512, 2047 * 512)]
-        );
-        assert!(w[1].1[438 * 512..].iter().all(|&b| b == 0));
+        // autorewritten
+        let v = layout(&CODE, &GAP, 2048);
+        let writes = boot_area_writes(&v, "vda").unwrap();
+        let places: Vec<_> = writes.iter().map(|(at, b, _)| (*at, b.len())).collect();
+        assert_eq!(places, [(0, 440), (512, 2047 * 512)]);
+        assert!(writes[1].1[GAP.len()..].iter().all(|&b| b == 0));
         // On a file standing in for the target: its table (p1 at 2048) is
         // left as it is, and an old core.img's tail past the new one is
         // zeroed, as the source's sectors 439-2047 are.
-        let t = Tree::new("tinyhat-areas");
+        let table = mbr(&[2048, 34816, 35072]);
         let mut disk = vec![0x99u8; 3 << 20];
-        disk[..512].copy_from_slice(&mbr(&[2048, 34816, 35072]));
-        t.file("/layout.json", v.compact()).file("/disk", &disk);
-        let p = |x: &str| t.p(x).to_string_lossy().into_owned();
-        assert_eq!(
-            boot_areas_main(&[p("/layout.json"), "vda".into(), p("/disk")]),
-            0
-        );
-        let d = std::fs::read(t.p("/disk")).unwrap();
-        assert_eq!(d[..440], code[..]);
-        assert_eq!(d[440..512], mbr(&[2048, 34816, 35072])[440..]);
-        assert_eq!(d[512..512 + gap.len()], gap[..]);
-        assert!(d[512 + gap.len()..2048 * 512].iter().all(|&b| b == 0));
-        assert!(d[2048 * 512..].iter().all(|&b| b == 0x99));
+        disk[..512].copy_from_slice(&table);
+        let (exit, after) = boot_areas(&v, &disk);
+        assert_eq!(exit, 0);
+        let gap_end = 512 + GAP.len();
+        assert_eq!(after[..440], CODE);
+        assert_eq!(after[440..512], table[440..]);
+        assert_eq!(after[512..gap_end], GAP);
+        assert!(after[gap_end..2048 * 512].iter().all(|&b| b == 0));
+        assert!(after[2048 * 512..].iter().all(|&b| b == 0x99));
+        assert_eq!(after.len(), disk.len());
     }
 
     /// p1 not at 2048 (in the dump, or on the target's own table), a gap
-    /// that would reach it, or a gap whose bytes aren't its hash's: nothing
-    /// is written.
+    /// that would reach it, a gap whose bytes aren't its hash's, or another
+    /// disk's: nothing is written.
     #[test]
     fn refuses_a_gap_that_isnt_tiny_hats() {
-        // autoreviewed: original kept
-        let code = vec![0xebu8; 440];
-        let gap = vec![0x52u8; 438 * 512];
-        let e = boot_area_writes(&layout(&code, &gap, 4096), "vda").unwrap_err();
-        assert!(e.contains("started at sector 4096, not at 2048"), "{e}");
-        let big = vec![0x52u8; 2048 * 512];
-        let e = boot_area_writes(&layout(&code, &big, 2048), "vda").unwrap_err();
-        assert!(
-            e.contains("would reach the first partition at sector 2048"),
-            "{e}"
-        );
-        let bad = crate::json::parse(
-            &layout(&code, &gap, 2048)
-                .compact()
-                .replace(&crate::bytes::sha256_hex(&gap), &"0".repeat(64)),
-        )
-        .unwrap();
-        let e = boot_area_writes(&bad, "vda").unwrap_err();
-        assert!(
-            e.contains("the gap's core.img: its bytes aren't the dump's"),
-            "{e}"
-        );
-        assert!(
-            boot_area_writes(&layout(&code, &gap, 2048), "vdb")
-                .unwrap_err()
-                .contains("vda's, not vdb's")
-        );
+        // autorewritten
+        let good = layout(&CODE, &GAP, 2048);
+        let bad_hash = json(&good.compact().replace(&sha256_hex(&GAP), &"0".repeat(64)));
+        for (v, disk, want) in [
+            (
+                &layout(&CODE, &GAP, 4096),
+                "vda",
+                "started at sector 4096, not at 2048",
+            ),
+            (
+                &layout(&CODE, &vec![0x52; 2048 * 512], 2048),
+                "vda",
+                "would reach the first partition at sector 2048",
+            ),
+            (
+                &bad_hash,
+                "vda",
+                "the gap's core.img: its bytes aren't the dump's",
+            ),
+            (&good, "vdb", "vda's, not vdb's"),
+        ] {
+            let e = boot_area_writes(v, disk).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
+        }
         // The target's table says p1 is at 1024: refused before any write.
-        let t = Tree::new("tinyhat-areas-p1");
         let mut disk = vec![0x99u8; 2 << 20];
         disk[..512].copy_from_slice(&mbr(&[1024, 34816]));
-        t.file("/layout.json", layout(&code, &gap, 2048).compact())
-            .file("/disk", &disk);
-        let p = |x: &str| t.p(x).to_string_lossy().into_owned();
-        assert_eq!(
-            boot_areas_main(&[p("/layout.json"), "vda".into(), p("/disk")]),
-            1
-        );
-        assert_eq!(std::fs::read(t.p("/disk")).unwrap(), disk);
+        assert!(boot_areas(&good, &disk) == (1, disk));
         // The reader of the table.
         assert_eq!(mbr_first_start(&mbr(&[34816, 2048])), Ok(2048));
-        assert!(
-            mbr_first_start(&mbr(&[]))
-                .unwrap_err()
-                .contains("no partition")
-        );
-        assert!(mbr_first_start(&[0u8; 512]).unwrap_err().contains("55AA"));
-    }
-
-    #[cfg(target_os = "linux")]
-    fn run(script: &str) -> (bool, String, String) {
-        // autoreviewed: original kept
-        let o = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .output()
-            .unwrap();
-        (
-            o.status.success(),
-            String::from_utf8_lossy(&o.stdout).into_owned(),
-            String::from_utf8_lossy(&o.stderr).into_owned(),
-        )
-    }
-
-    /// A restored tree as tinyhat64's.
-    #[cfg(target_os = "linux")]
-    fn tree(sfs: &[u8]) -> Tree {
-        let t = Tree::new("tinyhat-check");
-        t.file("/run/tinyhat/boot/boot/vmlinuz", "k")
-            .file("/run/tinyhat/boot/boot/initramfs.img", "i")
-            .file("/run/tinyhat/boot/boot/grub/grub.cfg", "g")
-            .file("/run/tinyhat/boot/tinyhat/root.sfs", sfs)
-            .file("/run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI", "MZ")
-            .dir("/persist/root-1795643898/upper");
-        t
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn check_passes_and_fails() {
-        // autoreviewed: original kept
-        use super::{SHIM_X64, check_script};
-        let sfs = b"hsqs and the rest";
-        let sha = crate::bytes::sha256_hex(sfs);
-        let n = sfs.len().to_string();
-        let t = tree(sfs);
-        let root = t.root().to_string_lossy().into_owned();
-        let (ok, out, err) = run(&check_script(&root, &n, &sha, "root-1795643898", SHIM_X64));
-        assert!(ok && err.is_empty(), "{out}{err}");
-        assert!(out.contains("THDATA has root-1795643898"), "{out}");
-        // Unchecked figures: the files only.
-        assert!(run(&check_script(&root, "", "", "", SHIM_X64)).0);
-        // Four things wrong at once.
-        t.file("/run/tinyhat/boot/tinyhat/root.sfs", b"hsqs and the resT");
-        std::fs::remove_file(t.p("/run/tinyhat/boot/boot/initramfs.img")).unwrap();
-        std::fs::remove_file(t.p("/run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI")).unwrap();
-        let (ok, _, err) = run(&check_script(&root, &n, &sha, "root-1", SHIM_X64));
-        assert!(!ok, "{err}");
-        for want in [
-            "TINYHAT has no boot/initramfs.img",
-            "tinyhat/root.sfs's SHA-256 is",
-            "the ESP has no EFI/BOOT/BOOTX64.EFI",
-            "THDATA has no root-1/upper",
-        ] {
-            assert!(err.contains(want), "{want}: {err}");
+        for (table, want) in [(mbr(&[]), "no partition"), (vec![0; 512], "55AA")] {
+            let e = mbr_first_start(&table).unwrap_err();
+            assert!(e.contains(want), "{want}: {e}");
         }
-        assert!(
-            err.trim_end()
-                .ends_with("tinyhat: 4 mismatches in the restored TINYHAT, ESP and THDATA"),
-            "{err}"
-        );
-        // A link where the kernel should be is no kernel; a wrong size.
-        std::fs::remove_file(t.p("/run/tinyhat/boot/boot/vmlinuz")).unwrap();
-        t.symlink("/run/tinyhat/boot/boot/vmlinuz", "grub/grub.cfg");
-        let (ok, _, err) = run(&check_script(&root, "5", "", "", SHIM_X64));
-        assert!(
-            !ok && err.contains("TINYHAT has no boot/vmlinuz")
-                && err.contains("tinyhat/root.sfs is 17 bytes, not the dump's 5"),
-            "{err}"
-        );
     }
 
-    /// The 32-bit image's ESP has GRUB's BOOTIA32.EFI and no BOOTX64.EFI:
-    /// checked for that, and the check for shim fails on it.
-    #[test]
+    /// The check script, run on trees like tinyhat64's.
     #[cfg(target_os = "linux")]
-    fn check_looks_for_bootia32_on_i686() {
-        // autoreviewed: original kept
-        use super::{GRUB_IA32, SHIM_X64, check_script, esp_loader};
-        assert_eq!(esp_loader(Some("i686")), GRUB_IA32);
-        assert_eq!(esp_loader(Some("x86_64")), SHIM_X64);
-        let t = tree(b"hsqs");
-        std::fs::remove_file(t.p("/run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI")).unwrap();
-        t.file("/run/tinyhat/esp/EFI/BOOT/BOOTIA32.EFI", "MZ");
-        let root = t.root().to_string_lossy().into_owned();
-        let (ok, out, err) = run(&check_script(&root, "", "", "root-1795643898", GRUB_IA32));
-        assert!(ok && err.is_empty(), "{out}{err}");
-        assert!(
-            out.contains("the ESP has EFI/BOOT/BOOTIA32.EFI") && !out.contains("BOOTX64"),
-            "{out}"
-        );
-        let (ok, _, err) = run(&check_script(&root, "", "", "", SHIM_X64));
-        assert!(
-            !ok && err.contains("the ESP has no EFI/BOOT/BOOTX64.EFI"),
-            "{err}"
-        );
-        std::fs::remove_file(t.p("/run/tinyhat/esp/EFI/BOOT/BOOTIA32.EFI")).unwrap();
-        let (ok, _, err) = run(&check_script(&root, "", "", "", GRUB_IA32));
-        assert!(
-            !ok && err.contains(
-                "the ESP has no EFI/BOOT/BOOTIA32.EFI (GRUB's 32-bit UEFI loader; the image boots by BIOS)"
-            ),
-            "{err}"
-        );
+    mod check {
+        use super::super::{EspLoader, GRUB_IA32, SHIM_X64, check_script};
+        use crate::bytes::sha256_hex;
+        use crate::testutil::Tree;
+
+        const KERNEL: &str = "/run/tinyhat/boot/boot/vmlinuz";
+        const INITRAMFS: &str = "/run/tinyhat/boot/boot/initramfs.img";
+        const GRUB_CFG: &str = "/run/tinyhat/boot/boot/grub/grub.cfg";
+        const SFS: &str = "/run/tinyhat/boot/tinyhat/root.sfs";
+        const SHIM: &str = "/run/tinyhat/esp/EFI/BOOT/BOOTX64.EFI";
+        const IA32: &str = "/run/tinyhat/esp/EFI/BOOT/BOOTIA32.EFI";
+        const ROOT: &str = "root-1795643898";
+        const SFS_BYTES: &[u8] = b"hsqs and the rest";
+        /// What the script says of an ESP without shim.
+        const NO_SHIM: &str =
+            "the ESP has no EFI/BOOT/BOOTX64.EFI (shim at the removable path, which UEFI boots)";
+
+        /// A restored tree, in a directory whose name the script must quote.
+        fn tree() -> Tree {
+            let t = Tree::new("tinyhat-check it's $HOME");
+            t.file(KERNEL, "k")
+                .file(INITRAMFS, "i")
+                .file(GRUB_CFG, "g")
+                .file(SFS, SFS_BYTES)
+                .file(SHIM, "MZ")
+                .dir(&format!("/persist/{ROOT}/upper"));
+            t
+        }
+
+        fn remove(t: &Tree, path: &str) {
+            std::fs::remove_file(t.p(path)).unwrap();
+        }
+
+        /// SCRIPT's stdout where it passes, else its stderr; the other is
+        /// empty.
+        fn run(script: &str) -> Result<String, String> {
+            // autorewritten
+            let o = std::process::Command::new("sh")
+                .args(["-c", script])
+                .output()
+                .unwrap();
+            let [out, err] = [o.stdout, o.stderr].map(|b| String::from_utf8(b).unwrap());
+            let (said, other) = if o.status.success() {
+                (Ok(out), err)
+            } else {
+                (Err(err), out)
+            };
+            assert_eq!(other, "", "{said:?}");
+            said
+        }
+
+        fn check(
+            t: &Tree,
+            size: &str,
+            sha: &str,
+            root: &str,
+            loader: EspLoader,
+        ) -> Result<String, String> {
+            let target = t.root().to_string_lossy();
+            run(&check_script(&target, size, sha, root, loader))
+        }
+
+        /// What the script says of MISMATCHES.
+        fn fails(mismatches: &[&str]) -> Result<String, String> {
+            Err(format!(
+                "tinyhat: {}\ntinyhat: {} mismatches in the restored TINYHAT, ESP and THDATA\n",
+                mismatches.join("\ntinyhat: "),
+                mismatches.len()
+            ))
+        }
+
+        #[test]
+        fn passes_a_restored_tree() {
+            // autorewritten
+            let (t, sha) = (tree(), sha256_hex(SFS_BYTES));
+            let has = "tinyhat: TINYHAT has the kernel, the initramfs, GRUB's configuration and tinyhat/root.sfs";
+            assert_eq!(
+                check(&t, "17", &sha, ROOT, SHIM_X64),
+                Ok(format!(
+                    "{has} (17 bytes); the ESP has EFI/BOOT/BOOTX64.EFI; THDATA has {ROOT}\n"
+                ))
+            );
+            // Unchecked figures: the files only.
+            assert_eq!(
+                check(&t, "", "", "", SHIM_X64),
+                Ok(format!("{has}; the ESP has EFI/BOOT/BOOTX64.EFI\n"))
+            );
+            // The upper itself may be a link to a directory.
+            t.dir("/persist/root-2")
+                .symlink("/persist/root-2/upper", "../state")
+                .dir("/persist/state");
+            assert!(check(&t, "", "", "root-2", SHIM_X64).is_ok());
+        }
+
+        /// Every mismatch at once, in the script's order; then one by one.
+        #[test]
+        fn says_every_mismatch() {
+            // autorewritten
+            let no_upper = "THDATA has no root-1/upper, the overlay upper of this squashfs";
+            let sha = sha256_hex(SFS_BYTES);
+            let t = tree();
+            for f in [KERNEL, INITRAMFS, GRUB_CFG, SHIM] {
+                remove(&t, f);
+            }
+            let changed = format!(
+                "tinyhat/root.sfs's SHA-256 is {sha}, not the dump's {}",
+                "0".repeat(64)
+            );
+            assert_eq!(
+                check(&t, "5", &"0".repeat(64), "root-1", SHIM_X64),
+                fails(&[
+                    "TINYHAT has no boot/vmlinuz",
+                    "TINYHAT has no boot/initramfs.img",
+                    "TINYHAT has no boot/grub/grub.cfg",
+                    "tinyhat/root.sfs is 17 bytes, not the dump's 5",
+                    &changed,
+                    NO_SHIM,
+                    no_upper,
+                ])
+            );
+            // The size and the SHA-256, each without the other.
+            let t = tree();
+            assert_eq!(
+                check(&t, "5", "", "", SHIM_X64),
+                fails(&["tinyhat/root.sfs is 17 bytes, not the dump's 5"])
+            );
+            assert_eq!(
+                check(&t, "", &"0".repeat(64), "", SHIM_X64),
+                fails(&[&changed])
+            );
+            // The root's directory without its upper.
+            t.dir("/persist/root-1");
+            assert_eq!(
+                check(&t, "17", &sha, "root-1", SHIM_X64),
+                fails(&[no_upper])
+            );
+            remove(&t, SFS);
+            assert_eq!(
+                check(&t, "17", &sha, ROOT, SHIM_X64),
+                fails(&["TINYHAT has no tinyhat/root.sfs"])
+            );
+            // A squashfs of the right size with one byte changed; a missing
+            // initramfs beside a kernel that is there.
+            let t = tree();
+            let bytes = b"hsqs and the resT";
+            t.file(SFS, bytes);
+            remove(&t, INITRAMFS);
+            let changed = format!(
+                "tinyhat/root.sfs's SHA-256 is {}, not the dump's {sha}",
+                sha256_hex(bytes)
+            );
+            assert_eq!(
+                check(&t, "17", &sha, "", SHIM_X64),
+                fails(&["TINYHAT has no boot/initramfs.img", &changed])
+            );
+        }
+
+        #[test]
+        fn fails_on_no_target() {
+            let script = check_script("/no/such/target", "", "", "", SHIM_X64);
+            assert_eq!(run(&script), Err(String::new()));
+        }
+
+        /// A link where a file or the root's directory should be is a
+        /// mismatch, though what it leads to is right.
+        #[test]
+        fn follows_no_link() {
+            // autorewritten
+            for (path, want) in [
+                (KERNEL, "TINYHAT has no boot/vmlinuz"),
+                (SFS, "TINYHAT has no tinyhat/root.sfs"),
+                (SHIM, NO_SHIM),
+            ] {
+                let t = tree();
+                let moved = format!("{path}.moved");
+                std::fs::rename(t.p(path), t.p(&moved)).unwrap();
+                t.symlink(path, moved.rsplit('/').next().unwrap());
+                assert_eq!(check(&t, "", "", ROOT, SHIM_X64), fails(&[want]));
+            }
+            let t = tree();
+            t.symlink("/persist/root-1", ROOT);
+            assert_eq!(
+                check(&t, "", "", "root-1", SHIM_X64),
+                fails(&["THDATA has no root-1/upper, the overlay upper of this squashfs"])
+            );
+        }
+
+        /// The 32-bit image's ESP has GRUB's BOOTIA32.EFI and no BOOTX64.EFI:
+        /// checked for that, and the check for shim fails on it.
+        #[test]
+        fn looks_for_bootia32_on_i686() {
+            // autorewritten
+            let t = tree();
+            remove(&t, SHIM);
+            t.file(IA32, "MZ");
+            let out = check(&t, "", "", ROOT, GRUB_IA32).unwrap();
+            assert!(
+                out.contains("the ESP has EFI/BOOT/BOOTIA32.EFI") && !out.contains("BOOTX64"),
+                "{out}"
+            );
+            assert_eq!(check(&t, "", "", "", SHIM_X64), fails(&[NO_SHIM]));
+            remove(&t, IA32);
+            assert_eq!(
+                check(&t, "", "", "", GRUB_IA32),
+                fails(&[
+                    "the ESP has no EFI/BOOT/BOOTIA32.EFI (GRUB's 32-bit UEFI loader; the image boots by BIOS)"
+                ])
+            );
+        }
     }
 }

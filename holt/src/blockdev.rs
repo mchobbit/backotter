@@ -152,41 +152,37 @@ impl BlockDev {
     }
     pub fn sysfs(&self) -> String {
         match &self.parent {
-            Some(p) => format!("/sys/block/{p}/{}", self.name),
+            Some(disk) => format!("/sys/block/{disk}/{}", self.name),
             None => format!("/sys/block/{}", self.name),
         }
     }
-    /// The transport the disk hangs off, best guess.
+    /// The transport the disk hangs off, best guess: by its name where the
+    /// driver has names of its own, else the bus udev found.
     pub fn transport(&self) -> Option<String> {
-        if self.name.starts_with("nvme") {
-            return Some("nvme".into());
+        // autorewritten
+        const BY_NAME: [(&str, &str); 4] = [
+            ("nvme", "nvme"),
+            ("mmcblk", "mmc"),
+            ("vd", "virtio"),
+            ("xvd", "xen"),
+        ];
+        let by_name = BY_NAME
+            .iter()
+            .find(|(prefix, _)| self.name.starts_with(prefix));
+        if let Some(&(_, transport)) = by_name {
+            return Some(transport.to_string());
         }
-        if self.name.starts_with("mmcblk") {
-            return Some("mmc".into());
-        }
-        if self.name.starts_with("vd") {
-            return Some("virtio".into());
-        }
-        if self.name.starts_with("xvd") {
-            return Some("xen".into());
-        }
-        match self.udev.get("ID_BUS") {
-            Some("usb") => Some("usb".into()),
-            Some("ata") => Some("sata".into()),
-            Some("scsi") => {
-                if self
-                    .udev
-                    .get("ID_PATH")
-                    .is_some_and(|p| p.contains("virtio"))
-                {
-                    Some("virtio-scsi".into())
-                } else {
-                    Some("scsi".into())
-                }
-            }
-            Some(other) => Some(other.to_string()),
-            None => None,
-        }
+        let on_virtio = || {
+            self.udev
+                .get("ID_PATH")
+                .is_some_and(|path| path.contains("virtio"))
+        };
+        let transport = match self.udev.get("ID_BUS")? {
+            "ata" => "sata",
+            "scsi" if on_virtio() => "virtio-scsi",
+            bus => bus,
+        };
+        Some(transport.to_string())
     }
 }
 
@@ -227,76 +223,71 @@ pub(crate) fn kind_of(name: &str) -> Kind {
     }
 }
 
-fn read_dev(sys: &Sys, sysfs: &str, name: &str, kind: Kind, parent: Option<&str>) -> BlockDev {
-    let devno = sys.read_trim(&format!("{sysfs}/dev")).unwrap_or_default();
-    let queue = match parent {
-        Some(p) => format!("/sys/block/{p}/queue"),
-        None => format!("{sysfs}/queue"),
+/// The block device NAME, a partition of PARENT or a whole device.  Its
+/// files are read in the order of the fields, and so `Sys` warns of them.
+fn read_dev(sys: &Sys, name: &str, parent: Option<&str>) -> BlockDev {
+    // autorewritten
+    let whole = parent.is_none();
+    let disk_dir = format!("/sys/block/{}", parent.unwrap_or(name));
+    let dir = if whole {
+        disk_dir.clone()
+    } else {
+        format!("{disk_dir}/{name}")
     };
-    let flag = |p: &str| sys.read_trim(p).map(|v| v == "1");
-    let attr = |p: &str| sys.read_trim(&format!("{sysfs}/device/{p}"));
+    let own = |file: &str| format!("{dir}/{file}");
+    // A partition has no queue of its own.
+    let queue = |file: &str| format!("{disk_dir}/queue/{file}");
+    let flag = |path: &str| sys.read_trim(path).map(|v| v == "1");
+
+    let devno = sys.read_trim(&own("dev")).unwrap_or_default();
     let udev = sys
         .read(&format!("/run/udev/data/b{devno}"))
-        .map(|t| parse_udev(&t))
+        .map(|text| parse_udev(&text))
         .unwrap_or_default();
-    let whole = parent.is_none();
+    // Only a whole disk gets these, though udev copies some of a disk's
+    // properties to its partitions.
+    let disk_attr = |file: &str| whole.then(|| sys.read_trim(&own(file))).flatten();
+    let disk_prop = |key: &str| whole.then(|| udev.get(key)).flatten();
+
     BlockDev {
         name: name.to_string(),
-        kind,
-        size_bytes: sys.read_u64(&format!("{sysfs}/size")).unwrap_or(0) * 512,
-        parent: parent.map(str::to_string),
-        partition_number: sys
-            .read_u64(&format!("{sysfs}/partition"))
-            .map(|n| n as u32),
-        start_sectors: sys.read_u64(&format!("{sysfs}/start")),
-        holders: sys.list(&format!("{sysfs}/holders")),
-        slaves: sys.list(&format!("{sysfs}/slaves")),
-        logical_block_size: sys
-            .read_u64(&format!("{queue}/logical_block_size"))
-            .unwrap_or(512),
-        physical_block_size: sys
-            .read_u64(&format!("{queue}/physical_block_size"))
-            .unwrap_or(512),
-        rotational: flag(&format!("{queue}/rotational")),
-        removable: if whole {
-            flag(&format!("{sysfs}/removable"))
+        kind: if whole {
+            kind_of(name)
         } else {
-            None
+            Kind::Partition
         },
-        read_only: flag(&format!("{sysfs}/ro")),
-        discard_max_bytes: sys.read_u64(&format!("{queue}/discard_max_bytes")),
-        model: if whole { attr("model") } else { None },
-        vendor: if whole { attr("vendor") } else { None },
-        // A whole disk's serial: its driver's (device/serial: SCSI, SATA,
-        // NVMe), else udev's ID_SERIAL_SHORT, else the block device's own
+        devno,
+        size_bytes: sys.read_u64(&own("size")).unwrap_or(0) * 512,
+        parent: parent.map(str::to_string),
+        partition_number: sys.read_u64(&own("partition")).map(|n| n as u32),
+        start_sectors: sys.read_u64(&own("start")),
+        holders: sys.list(&own("holders")),
+        slaves: sys.list(&own("slaves")),
+        logical_block_size: sys.read_u64(&queue("logical_block_size")).unwrap_or(512),
+        physical_block_size: sys.read_u64(&queue("physical_block_size")).unwrap_or(512),
+        rotational: flag(&queue("rotational")),
+        removable: whole.then(|| flag(&own("removable"))).flatten(),
+        read_only: flag(&own("ro")),
+        discard_max_bytes: sys.read_u64(&queue("discard_max_bytes")),
+        model: disk_attr("device/model"),
+        vendor: disk_attr("device/vendor"),
+        // The driver's (device/serial: SCSI, SATA, NVMe), else udev's
+        // ID_SERIAL_SHORT, else the block device's own
         // (/sys/block/NAME/serial: virtio-blk, which has no device/serial;
         // holt-json.md open question 43).  Trimmed; empty is none.
-        serial: if whole {
-            attr("serial")
-                .or_else(|| {
-                    udev.get("ID_SERIAL_SHORT")
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .map(str::to_string)
-                })
-                .or_else(|| sys.read_trim(&format!("{sysfs}/serial")))
-        } else {
-            None
-        },
-        wwid: if whole {
-            attr("wwid").or_else(|| udev.get("ID_WWN").map(str::to_string))
-        } else {
-            None
-        },
-        firmware: if whole {
-            attr("firmware_rev").or_else(|| attr("rev"))
-        } else {
-            None
-        },
-        dm_name: sys.read_trim(&format!("{sysfs}/dm/name")),
-        dm_uuid: sys.read_trim(&format!("{sysfs}/dm/uuid")),
-        loop_backing_file: sys.read_trim(&format!("{sysfs}/loop/backing_file")),
-        devno,
+        serial: disk_attr("device/serial")
+            .or_else(|| {
+                disk_prop("ID_SERIAL_SHORT")
+                    .map(str::trim)
+                    .filter(|serial| !serial.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| disk_attr("serial")),
+        wwid: disk_attr("device/wwid").or_else(|| disk_prop("ID_WWN").map(str::to_string)),
+        firmware: disk_attr("device/firmware_rev").or_else(|| disk_attr("device/rev")),
+        dm_name: sys.read_trim(&own("dm/name")),
+        dm_uuid: sys.read_trim(&own("dm/uuid")),
+        loop_backing_file: sys.read_trim(&own("loop/backing_file")),
         udev,
     }
 }
@@ -389,28 +380,18 @@ fn splice_md_snapshots(out: &mut Vec<BlockDev>) {
 /// drives) are left out, and so are source open's snapshots of md members
 /// (`splice_md_snapshots`).
 pub(crate) fn scan(sys: &Sys) -> Vec<BlockDev> {
+    // autorewritten
     let mut out = Vec::new();
-    for name in sys.list("/sys/block") {
-        let sysfs = format!("/sys/block/{name}");
-        let dev = read_dev(sys, &sysfs, &name, kind_of(&name), None);
+    for disk in sys.list("/sys/block") {
+        let dev = read_dev(sys, &disk, None);
         if dev.size_bytes == 0 {
             continue;
         }
-        let parts: Vec<String> = sys
-            .list(&sysfs)
-            .into_iter()
-            .filter(|e| sys.is_file(&format!("{sysfs}/{e}/partition")))
-            .collect();
+        let dir = dev.sysfs();
         out.push(dev);
-        for p in parts {
-            out.push(read_dev(
-                sys,
-                &format!("{sysfs}/{p}"),
-                &p,
-                Kind::Partition,
-                Some(&name),
-            ));
-        }
+        let mut parts = sys.list(&dir);
+        parts.retain(|entry| sys.is_file(&format!("{dir}/{entry}/partition")));
+        out.extend(parts.iter().map(|part| read_dev(sys, part, Some(&disk))));
     }
     splice_md_snapshots(&mut out);
     out

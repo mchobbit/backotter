@@ -27,7 +27,8 @@
 #               uncommitted edits, and the file is a commit's); WHY goes into
 #               info.txt
 #   --check     resolve and check the toolchains as a run would (the refusals
-#               below), print them and each step's command, run nothing
+#               below), print them, the build's settings and each step's command,
+#               run nothing
 #
 # Toolchains: every cargo step runs on one pinned rustup toolchain, the same
 # on every host whatever its rustup default (cargo +TOOLCHAIN, with
@@ -39,6 +40,16 @@
 #                        major.minor must be holt/Cargo.toml's rust-version
 #                        (and holt/clippy.toml's msrv): a bump of one without
 #                        the other refuses
+#
+# The build: the dev profile, at opt-level 1 and with line tables as its only debug
+# information (CARGO_PROFILE_DEV_*, exported here for every cargo step: they share
+# one target directory).  Nearly all of the layer's time was unoptimised test code
+# running: 3,594 s on Cinqcent in the night to 2026-12-28, 1,185 s of it one test of
+# tests/odd_numbers.rs.  Optimised, the layer took 809 s on a busy Czerny that day
+# (the build 202 s, the library's tests 463 s, odd_numbers 93 s), and 843 s
+# on Cage, against 1,711 s there an hour before.  Debug assertions and overflow checks
+# stay on, as odd_numbers needs (it looks for the panic of a sum that wrapped): the
+# dev profile has them at any opt-level.
 #
 # Steps, each with its exit and seconds in steps.tsv (STEP RC SECS NOTE):
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
@@ -130,6 +141,7 @@ msrv_mm=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
 [[ $msrv_mm == "$rv_mm" ]] ||
     die "the MSRV toolchain $msrv_tc is Rust $msrv_mm, holt/Cargo.toml's rust-version is $rv: move HOLT_MSRV_TOOLCHAIN's default here (and holt/clippy.toml's msrv) with the rust-version"
 
+export CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only     # (the header says why)
 C=("$cargo" "+$tc" test --locked --offline)
 left_out=(--skip golden_)     # of cargo-test
 [[ -z $no_spec ]] || left_out+=(--skip the_spec_lists_every_code)
@@ -137,6 +149,7 @@ M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
 if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
+        "CARGO_PROFILE_DEV_OPT_LEVEL=$CARGO_PROFILE_DEV_OPT_LEVEL" "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
         "msrv: ${M[*]}" "cargo-test: ${C[*]} --no-fail-fast -- ${left_out[*]}" \
         "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \

@@ -556,6 +556,7 @@ me=$(basename "$0")
 tc=${1#+}; shift
 [[ ${1:-} == -V ]] && { echo "$me $tc (fake 2026-01-01)"; exit 0; }
 echo "$* SPEC=${BKO_HOLT_NEED_SPEC-unset} ROOT=${BKO_HOLT_NEED_ROOT-unset} DUMPS=${BKO_HOLT_DUMPS:+set}" >>"$FAKE_LOG"
+echo "$1 ${CARGO_PROFILE_DEV_OPT_LEVEL-unset} ${CARGO_PROFILE_DEV_DEBUG-unset}" >>"$FAKE_LOG.profile"
 case "$*" in
     *golden_plans*) cp "$FAKE_FX/../p3/holt/diff-clean.json" "$BKO_HOLT_PLANS_OUT/diff.json"; cat "$FAKE_FX/../p3/holt/golden-pass.log" ;;
     *redact_dumps*) cat "$FAKE_FX/../p3/holt/redact-corpus-pass.log" ;;
@@ -613,6 +614,13 @@ class Script(unittest.TestCase):
                          ["test --locked --offline --no-fail-fast -- --skip golden_ SPEC=1 ROOT=unset DUMPS="])
         self.assertEqual({c.split(" SPEC=")[1] for c in calls if "--test" in c or "--exact" in c or c.startswith("check")},
                          {"unset ROOT=unset DUMPS=", "unset ROOT=unset DUMPS=set"})
+
+    def test_every_cargo_step_builds_with_the_same_settings(self):
+        """Whatever the caller's: unlike ones would build the shared target directory anew at each step."""
+        self.run_it(CARGO_PROFILE_DEV_OPT_LEVEL="0", CARGO_PROFILE_DEV_DEBUG="2")
+        self.assertEqual(tg.read_file(self.log + ".profile").splitlines(),
+                         ["check 1 line-tables-only"] + ["test 1 line-tables-only"] * 4)
+        self.assertIn("\nCARGO_PROFILE_DEV_OPT_LEVEL=1\nCARGO_PROFILE_DEV_DEBUG=line-tables-only\n", self.sh("--check").stdout)
 
     @unittest.skipUnless(hasattr(os, "O_NOATIME"), "Linux alone can read a directory and leave its atime")
     def test_the_sampler_leaves_a_directorys_atime(self):

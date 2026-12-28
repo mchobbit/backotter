@@ -4,41 +4,60 @@
 //! LVs, and with no terminal the answer is no ("Restore aborted", exit 5).
 //! It counts them by name alone (LVM 2.03's tools/vgcfgrestore.c,
 //! `_check_all_dm_devices`): every device-mapper device whose name, taken
-//! apart as `VG-LV`, gives VG, whatever its UUID says it is.  LMDE's
-//! installer calls its LUKS mapping and the group in it alike (`lvmlmde`:
-//! VG "lvmlmde", LV ""), so the mapping that assemble has just opened, the
-//! group's own PV, looks like an active LV (HoltTest1 lmde1); `vg0-crypt`
-//! under the group vg0 would too.
+//! apart as `VG-LV`, gives VG, whatever its UUID says it is.
+//!
+//! LMDE's installer calls its LUKS mapping and the group in it alike
+//! (`lvmlmde`: VG "lvmlmde", LV ""), so the mapping that assemble has just
+//! opened, the group's own PV, looks like an active LV (HoltTest1 lmde1).
+//! `vg0-crypt` under the group vg0 would too.
 //!
 //! Only for such a layout, vgcfgrestore is run by `SCRIPT`, which looks at
 //! the devices there are at that moment and answers yes only when load's
-//! own mappings are all that LVM can mean.
+//! own mappings are all that LVM can mean.  A yes over a real LV would
+//! rewrite the metadata under it.
 
 use super::commands::Cmd;
 use super::shtools::RUN;
 
 /// `sh -c SCRIPT sh VG DM_VG OWN... --run vgcfgrestore ... VG`.  DM_VG is
 /// VG as a device-mapper name begins with it (`dm_vg`), each OWN how the
-/// line of a mapping that load opened begins (`Opened::line`).
+/// line of a mapping that load opened begins (`Opened::lines`).
 ///
-/// - The devices are `dmsetup`'s, the list LVM itself goes by, a line each,
-///   `NAME/UUID` as the kernel has both (`--manglename none`: else dmsetup
-///   writes `\x20` as a space; no name has a `/`).  Those that LVM takes for VG's LVs
-///   are the names DM_VG, DM_VG-LV (a hyphen doubled is one of the group's
-///   name), and, for a VG that ends in a hyphen, that hyphen alone.
+/// It goes through the devices whose names LVM takes for VG's LVs:
+///
 /// - One that is no OWN ends it: a real LV (of this VG or of another by the
 ///   same name: their UUIDs begin `LVM-`), or a mapping that isn't load's.
 /// - With an OWN there, and only then, --yes.  Without any the command runs
 ///   as it is, and LVM asks, and refuses, by itself.
-/// - A dmsetup that failed may have left a device out (it goes on after one
-///   whose info call fails, and exits 1), so its list never gives --yes:
-///   LVM asks.  One that is no OWN ends it all the same.
-const SCRIPT: &str = "vg=$1; q=$2; shift 2; own=; yes=; ok=--yes; while [ \"$1\" != --run ]; do own=\"$own $1\"; shift; done; shift; set -f; \
-     l=$(dmsetup --manglename none info -c --noheadings --separator / -o name,uuid) || ok=; for d in $l; do \
-     case ${d%%/*} in \"$q\" | \"${q%-}\" | \"$q\"-[!-]*) ;; *) continue ;; esac; \
-     mine=; for o in $own; do case $d in \"$o\"*) mine=1 ;; esac; done; \
-     [ -n \"$mine\" ] || { printf 'volume group %s: the device-mapper device %s is there, an active logical volume of a group of this name or something else LVM takes for one, so its metadata is not written: deactivate it (vgchange --activate n %s, or dmsetup remove), then run assemble again\\n' \"$vg\" \"${d%%/*}\" \"$vg\" >&2; exit 1; }; \
-     yes=$ok; done; exec \"$@\" $yes";
+///
+/// The plan shows this text and its checksum covers it: a changed byte is a
+/// changed plan.
+const SCRIPT: &str = concat!(
+    r#"vg=$1; q=$2; shift 2; own=; yes=; ok=--yes; "#,
+    r#"while [ "$1" != --run ]; do own="$own $1"; shift; done; shift; "#,
+    // $l and $own are split into words below, and a name may hold a `*`.
+    r#"set -f; "#,
+    // The list LVM itself goes by, a line each, NAME/UUID as the kernel has
+    // both (--manglename none: else dmsetup writes `\x20` as a space).  No
+    // name has a `/`.
+    r#"l=$(dmsetup --manglename none info -c --noheadings --separator / -o name,uuid) "#,
+    // A dmsetup that failed may have left a device out (it goes on after one
+    // whose info call fails, and exits 1), so its list never gives --yes:
+    // LVM asks.  One in it that is no OWN ends the step all the same.
+    r#"|| ok=; "#,
+    r#"for d in $l; do "#,
+    // The names LVM takes for VG's LVs: DM_VG; for a VG that ends in a
+    // hyphen, also DM_VG with that hyphen single; and DM_VG-LV (a doubled
+    // hyphen there is the group's name going on).
+    r#"case ${d%%/*} in "$q" | "${q%-}" | "$q"-[!-]*) ;; *) continue ;; esac; "#,
+    r#"mine=; for o in $own; do case $d in "$o"*) mine=1 ;; esac; done; "#,
+    r#"[ -n "$mine" ] || { printf 'volume group %s: the device-mapper device %s is there, "#,
+    r#"an active logical volume of a group of this name or something else LVM takes for one, "#,
+    r#"so its metadata is not written: deactivate it (vgchange --activate n %s, "#,
+    r#"or dmsetup remove), then run assemble again\n' "$vg" "${d%%/*}" "$vg" >&2; exit 1; }; "#,
+    r#"yes=$ok; done; "#,
+    r#"exec "$@" $yes"#,
+);
 
 /// A LUKS mapping that assemble has opened.
 #[derive(Debug, Clone, PartialEq)]

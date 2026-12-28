@@ -270,10 +270,17 @@ class HostTest(unittest.TestCase):
         self.assertIn(f"target={self.dir}/target\n", log)
         self.assertIn(f"tmp={self.ram}/holt-warm-f14.", log)
         self.assertIn("tmpdir-exists\n", log)
-        self.assertIn("args=test --offline --lib stick::\n", log)
+        self.assertIn("args=test --no-fail-fast --offline --lib stick::\n", log)
         self.assertIn("stick=1\n", log)                          # its tests of the stick's programs may not skip
         self.assertTrue(os.path.isfile(os.path.join(self.dir, ".last-used")))
         self.assertEqual(os.listdir(self.ram), [], "TMPDIR left behind")
+
+    def test_no_fail_fast_is_given_once(self):
+        """cargo refuses it twice; after -- it is the test programs' own argument."""
+        for args, want in ((["--no-fail-fast", "--lib"], "args=test --offline --no-fail-fast --lib\n"),
+                           (["--lib", "--", "--no-fail-fast"], "args=test --no-fail-fast --offline --lib -- --no-fail-fast\n")):
+            self.assertEqual(self.run_test(*args).returncode, 0)
+            self.assertIn(want, rd(self.log))
 
     def test_half_the_cpus_and_line_tables_unless_set(self):
         """One job leaves half the host to the others, and builds what a backtrace needs; the
@@ -301,6 +308,12 @@ class HostTest(unittest.TestCase):
         self.assertEqual(self.run_test().returncode, 2)
 
 
+LAYOUT = "mondo/tests/fixtures/layout/"
+# Files beside holt/; the last two aren't read by its tests.
+BESIDE = ("stick/illumos/checks.sh", "stick/haiku/checks.sh", "mondo/src/lib.rs", "mondo/src/layout/fs.rs", LAYOUT + "deb.json",
+          LAYOUT + "deb.plan", "stick/illumos/build.sh", LAYOUT + "deb/df.txt")
+
+
 class MacSide(unittest.TestCase):
     """What the tests of testvm/holt-warm share: a copy of it in a small repository, and stand-ins
     for all it calls.  Every host is this machine.  The prune to the cap is off but where a test
@@ -322,6 +335,8 @@ class MacSide(unittest.TestCase):
         for n in STICK:
             wr(os.path.join(self.repo, STICK_BIN, n), f"# {n}\n", 0o755)
         wr(os.path.join(self.repo, STICK_BIN, "bko-other"), "# read by no test of holt's\n", 0o755)
+        for p in BESIDE:
+            wr(os.path.join(self.repo, p), "x\n")
         self.bin = os.path.join(self.t, "bin")
         self.calls = os.path.join(self.t, "calls")
         # ssh [-o X]... HOST CMD: CMD here, with HOST logged; rsync with HOST:PATH as PATH.
@@ -423,13 +438,16 @@ class Mac(MacSide):
         self.assertFalse(os.path.exists(os.path.join(d, "src", "holt", "target")), "target/ synced")
         self.assertTrue(os.path.isfile(os.path.join(d, "src", "testvm", "test2", "classes.json")))
         self.assertTrue(os.path.isfile(os.path.join(d, "src", "docs", "design", "holt-json.md")))
-        self.assertEqual(sorted(os.listdir(os.path.join(d, "src", STICK_BIN))), sorted(STICK))
+        got = {os.path.relpath(os.path.join(p, n), os.path.join(d, "src")) for x in ("stick", "mondo")
+               for p, _, ns in os.walk(os.path.join(d, "src", x)) for n in ns}
+        # What holt's tests read, and no more.
+        self.assertEqual(got, set(BESIDE[:-2]) | {f"{STICK_BIN}/{n}" for n in STICK})
         self.assertTrue(os.path.isfile(os.path.join(d, ".holt-warm-host.sh")))
         self.assertTrue(os.path.isfile(os.path.join(d, ".last-used")))
         c = self.calls_()
         self.assertEqual(c[0], "pick --reserve 1 4 --hosts " + self.build_hosts())
         self.assertIn("cmp --reserve 1 4 tag=holt-warm:f14", c)
-        self.assertIn(f"cargo test --offline --lib stick:: in {d}/src/holt", c)
+        self.assertIn(f"cargo test --no-fail-fast --offline --lib stick:: in {d}/src/holt", c)
         self.assertEqual({x for x in c if x.startswith("ssh ")}, {"ssh m@copland.local"})
 
     def test_test_syncs_holds_and_drops_a_removed_one(self):
@@ -515,7 +533,7 @@ class Mac(MacSide):
         self.assertTrue(os.path.isdir(os.path.join(self.root, "old", "src")))
         c = self.calls_()
         self.assertIn("cmp --reserve 1 4 tag=holt-warm:f14", c)
-        self.assertIn(f"cargo test --offline in {self.root}/f14/src/holt", c)
+        self.assertIn(f"cargo test --no-fail-fast --offline in {self.root}/f14/src/holt", c)
 
     def test_cap_from_the_environment(self):
         """80 GiB unless BKO_HOLT_WARM_CAP says otherwise; 0 starts no prune, and what is no
@@ -543,7 +561,7 @@ class Mac(MacSide):
         tag(self.root, "old")
         r = self.hw("test", "f14", "--", "--lib", BKO_HOLT_WARM_CAP="0.000001")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"cargo test --offline --lib in {self.root}/f14/src/holt", self.calls_())
+        self.assertIn(f"cargo test --no-fail-fast --offline --lib in {self.root}/f14/src/holt", self.calls_())
         self.assertNotIn("freed", rd(os.path.join(self.root, ".prune.log")), "the prune isn't at its du any more")
         os.unlink(gate)
         self.assertIn(f"can't tell what {self.root} holds", self.pruned())

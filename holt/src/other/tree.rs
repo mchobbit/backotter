@@ -19,7 +19,7 @@
 
 use super::Found;
 use super::RawDisk;
-use super::freebsd::{ReadDisk, geom_disks, geom_parents, resolve, resolve_all};
+use super::freebsd::{ALIASES, ReadDisk, geom_disks, geom_parents, resolve, resolve_all};
 use crate::json::{Obj, Value};
 use crate::mounts::{self, FstabEntry};
 use crate::osrel::OsRelease;
@@ -782,11 +782,6 @@ pub(super) fn firmware(
 }
 
 // ---- fstab --------------------------------------------------------------------
-
-/// The names one driver's disks have beside their own: the kernel makes
-/// /dev/nvd0p2 a link to nda0p2.  A system from before FreeBSD 14 has the
-/// second in its fstab.
-const ALIASES: [(&str, &str); 2] = [("nda", "nvd"), ("sdda", "mmcsd")];
 
 /// NAME's driver, its disk's name and what is after that: nda, nda0, p2.
 fn parts_of(name: &str) -> Option<(&str, &str, &str)> {

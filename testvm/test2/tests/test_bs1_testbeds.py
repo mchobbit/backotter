@@ -43,20 +43,28 @@ WRITES = (["stage", "TOOLS"], ["adopt"], ["phase1"], ["phase1", "--detach"], ["t
 
 SSH = r"""#!/bin/bash
 exec 9>&-    # as ssh itself does with every descriptor but 0-2
-for a; do l=$a; case $a in root@*|backotter@*) who=$a ;; esac; done
+# ssh's own words (fd 3) go to -E's file where there is one, as ssh's do; with
+# LogLevel=DEBUG1 (the first LogLevel counts) they say how far it got (says).
+exec 3>&2
+level=
+says() { [ "$level" != DEBUG1 ] || printf '%s\r\n' "$*" >&3; }
+for a; do [ "${l:-}" != -E ] || exec 3>>"$a"; l=$a; case $a in LogLevel=*) level=${level:-${a#*=}} ;; esac; case $a in root@*|backotter@*) who=$a ;; esac; done
 M=$T/m/${who#*@}
-[ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }
+[ -d "$M" ] || { echo "ssh: $who: no route" >&3; exit 255; }
+says "debug1: Connecting to ${who#*@} [${who#*@}] port 22."
 # sshd's penalty: so many connections dropped (M/drops).
 n=$(cat "$M/drops" 2>/dev/null || echo 0)
 [ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/drops"; echo "$who dropped" >>"$T/log"
-    echo "kex_exchange_identification: read: Connection reset by peer" >&2; exit 255; }
+    echo "kex_exchange_identification: read: Connection reset by peer" >&3; exit 255; }
 # A machine not adopted yet has the old login (M/old-login), the others the
 # pinned key, whose options name IdentitiesOnly.
 login=pinned takes=pinned
 case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ ! -e "$M/old-login" ] || takes=old
 [ ! -e "$M/no-login" ] || takes=none
-[ $login = $takes ] || { echo "$who: Permission denied" >&2; exit 255; }
+[ $login = $takes ] || { echo "$who: Permission denied" >&3; exit 255; }
+says "Authenticated to ${who#*@} ([${who#*@}]:22) using \"publickey\"."
+says "debug1: Sending command: $l"    # with its line breaks, as ssh's
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
 # drive_check's: the drive's files match, or with T/drive-check-real, the
@@ -96,6 +104,10 @@ case $l in
 *'grep -qx STICK_SWITCH'*) [ ! -e "$T/old-stage" ] || exit 1 ;;
 *bs1-to-stick*) [ ! -e "$T/stays" ] || exit 0; mv "$M" "$T/m/192.0.2.54" ;;
 *restore.exit*) echo 0 ;;
+# With T/strict, a round's restore left its strict.txt on the drive.
+*bs1-verify*) [ ! -e "$T/strict" ] || { n=$(ls "$T/drive/backshot1/runs/$RUN/restores" | wc -l | tr -d ' ')
+        mkdir "$T/drive/backshot1/runs/$RUN/restores/r$n"; echo "found $n" >"$T/drive/backshot1/runs/$RUN/restores/r$n/strict.txt"; }
+    [ ! -e "$T/verify-rc" ] || { echo "RESULT FAIL"; exit "$(cat "$T/verify-rc")"; } ;;
 *'systemctl reboot'*) mv "$M" "$T/m/$(cat "$T/restored-as")" ;;
 *'ls $v'*) echo 7 ;;
 esac
@@ -227,14 +239,28 @@ class Confs(unittest.TestCase):
 
     def test_the_switch_is_g3s(self):
         """Its stick's serial with it, as the switch writes to that stick."""
-        self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "g3") for c in [self.read(f"{n}.conf")]},
-                         {"a100": ("", ""), "a100-bsd": ("", "20240418000000"), "x13": ("", ""), "g3": ("yes", "FC27186B4E209")})
+        self.assertEqual({n: (c["STICK_SWITCH"], c["STICK_SERIAL"]) for n in ("a100", "a100-bsd", "x13", "x13-bsd", "g3") for c in [self.read(f"{n}.conf")]},
+                         {"a100": ("", ""), "a100-bsd": ("", "07188A90D1861099"), "x13": ("", ""),
+                          "x13-bsd": ("", "07188A90D1861099"), "g3": ("yes", "FC27186B4E209")})
 
     def test_the_freebsd_lane_is_the_a100(self):
         a, b = self.read("a100.conf"), self.read("a100-bsd.conf")
         self.assertEqual(b["LANE_OS"], "freebsd")
         for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
             self.assertEqual(a[k], b[k], k)
+
+    def test_x13_bsd_is_the_x13_with_the_lanes_stick_and_its_own_drive(self):
+        x, l, b = self.read("x13.conf"), self.read("a100-bsd.conf"), self.read("x13-bsd.conf")
+        for k in ("SOURCE_HOST", "FORMER_NAMES", "INTERNAL_SERIAL", "ONBOARD_MACS"):
+            self.assertEqual(x[k], b[k], k)
+        for k in ("LANE_OS", "BACKUP_LABEL", "STICK_SERIAL"):
+            self.assertEqual(l[k], b[k], k)
+        def raw(name):
+            return dict(ln.split("=", 1) for ln in (BS1 / name).read_text().splitlines() if ln.startswith(("LANE_SERIAL=", "NEVER_SERIAL=")))
+        a100, x13 = raw("a100-bsd.conf"), raw("x13-bsd.conf")
+        self.assertEqual(a100["NEVER_SERIAL"], x13["NEVER_SERIAL"])
+        self.assertNotEqual(a100["LANE_SERIAL"], x13["LANE_SERIAL"])
+        self.assertEqual(x13["LANE_SERIAL"], "5403529639613871")
 
 
     def test_every_conf_sweeps_the_shared_adapters(self):
@@ -400,32 +426,41 @@ class AnotherUp(Case):
 
     PAIRS = (("x13", X13, A100, "84:a9:38:9f:66:52"), ("a100", A100, X13, "1c:83:41:e8:f7:38"))
 
-    def on_the_stick(self, serial, other):
+    def on_the_stick(self, serial, other, gone=False):
+        """GONE: as reboot leaves it (the stick booted again by hand, say)."""
         for m in (self.t / "m").iterdir():
             shutil.rmtree(m)
         self.machine("thinkpad.local", other)
         self.machine("192.0.2.54", serial)
         (self.state(serial) / "rescue-ip").write_text("192.0.2.54\n")
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(serial) / f).unlink(missing_ok=True)
+            if gone:
+                (self.state(serial) / f).touch()
 
     def test_on_its_stick(self):
-        for conf, serial, other, _ in self.PAIRS:
-            copy = self.saved_copy(serial)
-            for args, last in ((["list"], "bs1-list"), (["plan", RUN], "--plan-only"), (["phase2", RUN], "restore.out"),
-                               (["put-run", RUN], "put"), (["save-run", RUN], "save"), (["release-drive"], "sh -s --"), (["reboot"], "reboot")):
-                with self.subTest(conf=conf, args=args):
-                    self.on_the_stick(serial, other)
-                    (self.t / "restored-as").write_text("gone")
-                    # save and put run for real: a run on the drive, or none.
-                    shutil.rmtree(self.t / "drive", ignore_errors=True)
-                    (self.t / "drive/backshot1/runs").mkdir(parents=True)
-                    if args[0] != "put-run":
-                        shutil.copytree(copy, self.t / "drive/backshot1/runs" / RUN)
-                    r, log = self.go(*args, conf=conf)
-                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                    self.assertIn("backotter@192.0.2.54 ", log[-1])
-                    self.assertIn(last, log[-1])
-                    self.assertEqual({ln for ln in log if "thinkpad" in ln},
-                                     set() if args[0] == "reboot" else {"root@thinkpad.local check"})
+        """The stick answers first, and no name is tried as root; with
+        stick-last the names are, and the one that answers isn't it."""
+        for gone in (False, True):
+            for conf, serial, other, _ in self.PAIRS:
+                shutil.rmtree(self.t / "backotter-work/backshot1-runs", ignore_errors=True)
+                copy = self.saved_copy(serial)
+                for args, last in ((["list"], "bs1-list"), (["plan", RUN], "--plan-only"), (["phase2", RUN], "restore.out"),
+                                   (["put-run", RUN], "put"), (["save-run", RUN], "save"), (["release-drive"], "sh -s --"), (["reboot"], "reboot")):
+                    with self.subTest(gone=gone, conf=conf, args=args):
+                        self.on_the_stick(serial, other, gone)
+                        (self.t / "restored-as").write_text("gone")
+                        # save and put run for real: a run on the drive, or none.
+                        shutil.rmtree(self.t / "drive", ignore_errors=True)
+                        (self.t / "drive/backshot1/runs").mkdir(parents=True)
+                        if args[0] != "put-run":
+                            shutil.copytree(copy, self.t / "drive/backshot1/runs" / RUN)
+                        r, log = self.go(*args, conf=conf)
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                        self.assertIn("backotter@192.0.2.54 ", log[-1])
+                        self.assertIn(last, log[-1])
+                        self.assertEqual({ln for ln in log if ln.startswith("root@")},
+                                         {"root@thinkpad.local check"} if gone and args[0] != "reboot" else set())
 
     def test_a_whole_cycle(self):
         for conf, serial, other, mac in self.PAIRS:
@@ -556,7 +591,8 @@ class Penalty(Case):
         self.machine(self.STICK, serial)
         (self.t / "m" / self.STICK / "drops").write_text(str(drops))
         (self.state(A100) / "rescue-ip").write_text(self.STICK + "\n")
-        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)     # found, as find-rescue does
+        for f in ("rescue-gone", "stick-last"):     # found, as find-rescue does
+            (self.state(A100) / f).unlink(missing_ok=True)
 
     def sleeps(self):
         return len((self.t / "sleeps").read_text().splitlines())
@@ -577,11 +613,12 @@ class Penalty(Case):
         self.assertEqual(self.go("phase2", RUN)[0].returncode, 0)
 
     def test_not_for_ever(self):
-        for args in (["reboot"], ["phase2", RUN]):
+        # phase2: the last one is machine_check's, which waits no more.
+        for args, asked in ((["reboot"], 4), (["phase2", RUN], 5)):
             with self.subTest(args=args):
                 self.stick(99)
                 r, log = self.go(*args)
-                self.assertEqual((r.returncode, log), (1, [f"backotter@{self.STICK} dropped"] * 4))
+                self.assertEqual((r.returncode, log), (1, [f"backotter@{self.STICK} dropped"] * asked))
                 self.assertEqual(self.sleeps(), 3)
                 self.assertIn(f"can't check that backotter@{self.STICK} is a100, the machine with disk {A100} (exit 255): nothing done", r.stderr)
 
@@ -655,7 +692,7 @@ class State(Case):
         self.assertEqual(self.go("reboot")[0].returncode, 0)
         self.assertTrue((self.state(A100) / "rescue-gone").exists())
         # And one that finds another address replaces it, whole (and the
-        # stick is there again: no rescue-gone).
+        # stick is there again: no rescue-gone, no stick-last).
         (self.t / "m/gone").rename(self.t / "m/192.0.2.70")
         (self.t / "arp").write_text(self.ARP)
         before = f.stat().st_ino
@@ -698,6 +735,7 @@ class State(Case):
         (self.t / "g3-d7.conf").write_text(g3 + "USB_MACS_NONE=yes\n")
         for c, want in ((None, f"{self.USB} 1c:83:41:e8:f7:38"), ("x13", f"{self.USB} 84:a9:38:9f:66:52"),
                         ("g3", f"{self.USB} e0:51:d8:20:b1:d5"), ("a100-bsd", f"{self.USB} 1c:83:41:e8:f7:38"),
+                        ("x13-bsd", f"{self.USB} 84:a9:38:9f:66:52"),
                         (self.conf(SOURCE_HOST="thinkpad"), f"{self.USB} 84:a9:38:9f:66:52 1c:83:41:e8:f7:38"),
                         (str(self.t / "g3-d7.conf"), "e0:51:d8:20:b1:d5")):
             for env in ({}, {"USB_MACS_NONE": "yes"}):
@@ -760,6 +798,8 @@ class WrongMachine(Case):
             with self.subTest(args=args):
                 _, log = self.go(*args)
                 (self.t / "m/a100.local").exists() or (self.t / "m/192.0.2.54").rename(self.t / "m/a100.local")
+                # host_seen's look for a stick's marker changes nothing.
+                log = [ln for ln in log if not ln.endswith(" test ! -e /cdrom/.disk/backotter.json")]
                 # find_host's first, machine_check's second, at least.
                 first = [ln.endswith(" check") for ln in log].index(False)
                 self.assertGreaterEqual(first, 2, log)
@@ -772,7 +812,7 @@ class WrongMachine(Case):
         (self.state(A100) / "rescue-ip").write_text("192.0.2.9\n")
         for args in (["phase2", RUN], ["reboot"], ["release-drive"]):
             with self.subTest(args=args):
-                self.assertEqual(self.refused(args, None, A100), ["backotter@192.0.2.9 check"])
+                self.assertEqual(set(self.refused(args, None, A100)), {"backotter@192.0.2.9 check"})
 
     def test_a_serial_that_only_contains_it(self):
         self.machine("a100.local", A100 + "X")
@@ -1350,16 +1390,19 @@ class Saved(Case):
 
     def test_saved_before_a_restore(self):
         """Phase 1 ended after its driver: phase2, and cycle before its first
-        round, save what isn't saved, and once only."""
+        round, save what isn't saved, and once only (cycle's second save is
+        its round's)."""
         (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
         (self.t / "restored-as").write_text("a100.local")
         r, log = self.go("cycle", RUN, "1", "--erase-serial", A100)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.files(self.copy), self.want)
-        self.assertEqual([ln for ln in log if ln.endswith(" save")], ["root@a100.local save"])
+        self.assertEqual([ln for ln in log if ln.endswith(" save")], ["root@a100.local save"] * 2)
         self.assertLess(log.index("root@a100.local save"), min(i for i, ln in enumerate(log) if "bs1-to-stick" in ln))
         shutil.rmtree(self.saved)
         (self.t / "m/a100.local").rename(self.t / "m/192.0.2.54")
+        for f in ("rescue-gone", "stick-last"):     # the stick again, found as find-rescue does
+            (self.state(A100) / f).unlink()
         r, log = self.go("phase2", RUN)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.files(self.copy), self.want)
@@ -1378,6 +1421,51 @@ class Saved(Case):
         r, _ = self.go("phase2", RUN)
         self.assertEqual((r.returncode, len(r.stderr.splitlines())), (0, 1), r.stderr)    # the testbed's line alone
         self.assertFalse(self.copy.exists())
+
+    def cycle(self, count=1):
+        """A cycle of the saved run, each round leaving a strict.txt."""
+        (self.t / "arp").write_text("? (192.0.2.54) at 1c:83:41:e8:f7:38 [ether] on eth0\n")
+        (self.t / "restored-as").write_text("a100.local")
+        (self.t / "strict").touch()
+        return self.go("cycle", RUN, str(count), "--erase-serial", A100)
+
+    def test_each_round_saves_what_its_restore_found(self):
+        self.phase1()
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("WARNING", r.stderr)
+        self.assertNotIn(self.PW, r.stdout + r.stderr)
+        self.assertEqual(self.files(self.copy), {**self.want, "restores/r1/strict.txt": "found 1\n", "restores/r2/strict.txt": "found 2\n"})
+        self.private(self.saved)
+        order = ["save" if ln.endswith(" save") else "verify" for ln in log if ln.endswith(" save") or "bs1-verify" in ln]
+        self.assertEqual(order, ["verify", "save"] * 2)
+
+    def test_a_failed_verify_is_saved_too(self):
+        """And the cycle still stops there, in the words bs1-all reads."""
+        self.phase1()
+        (self.t / "verify-rc").write_text("3")
+        r, log = self.cycle(2)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(r.stderr.splitlines()[-1], "backshot1: round 1 of 2 failed at verify")
+        self.assertNotIn("PASS", r.stdout)
+        self.assertEqual(self.files(self.copy), {**self.want, "restores/r1/strict.txt": "found 1\n"})
+        self.assertEqual(len([ln for ln in log if ln.endswith(" save")]), 1)
+
+    def test_a_save_that_fails_after_a_verify_only_warns(self):
+        self.phase1()
+        (self.t / "broken").touch()
+        warning = f"backshot1: WARNING: {RUN}'s record is saved here, but not what the drive has now (above)"
+        for rc, want in ((None, 0), ("1", 1)):
+            with self.subTest(verify=rc):
+                if rc:
+                    (self.t / "verify-rc").write_text(rc)
+                r, _ = self.cycle()
+                self.assertEqual(r.returncode, want, r.stdout + r.stderr)
+                self.assertEqual("=== 1 of 1 rounds passed" in r.stdout, want == 0)
+                self.assertIn("can't copy", r.stderr)
+                self.assertIn(warning, r.stderr)
+                self.assertNotIn("the backup is lost with it", r.stderr)
+                self.assertEqual(self.files(self.copy), self.want)
 
     def test_never_over_another(self):
         self.phase1()

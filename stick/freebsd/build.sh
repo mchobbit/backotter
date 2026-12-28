@@ -326,7 +326,9 @@ EOF
 # (GEOM_RAID, in GENERIC) doesn't taste at boot: tasting started the internal
 # disks' RAID volumes and rebuilt a dirty one, writing metadata and data
 # (docs/design/ro-boot-other.md).  `sysctl kern.geom.raid.enable=1` and a
-# retaste bring them back for a user who wants one.
+# retaste bring them back for a user who wants one.  The kernel's messages on
+# the screen have the dark slate behind them that the Linux image's boot
+# screen has, not black (vt(4); a BIOS PC's text screen stays black).
 {
     echo '# BackOtter rescue stick.'
     echo 'vfs.mountroot.timeout="10"'
@@ -334,9 +336,18 @@ EOF
     echo 'boot_multicons="YES"'
     echo 'hint.uart.0.baud="115200"'
     echo "$GRAID_OFF"
+    echo 'kern.vt.color.0.rgb="#1F2937"'
     cat "in/boot-tail.$([ "${TEST:-0}" = 1 ] && echo test || echo release)"
 } >root/boot/loader.conf
 grep -qxF "$GRAID_OFF" root/boot/loader.conf || die "root/boot/loader.conf lacks $GRAID_OFF"
+
+# BackOtter's boot screen in the place of the loader's menu.  loader.lua reads
+# local.lua if there is one; none of FreeBSD's own files changes.
+[ ! -e root/boot/lua/local.lua ] || die "the memstick has a /boot/lua/local.lua of its own"
+grep -qF 'try_include("local")' root/boot/lua/loader.lua || die "loader.lua doesn't read local.lua any more"
+mkdir -p root/boot/images/backotter
+install -m 444 in/*.lua root/boot/lua/
+install -m 444 in/*.png root/boot/images/backotter/
 
 # BackOtter's console on ttyv0 and the serial console, logged in as root
 # by getty itself, as agetty --autologin --login-program does on Linux; ttyv1
@@ -380,12 +391,10 @@ install -m 755 in/bko-holt root/usr/local/bin/
 install -m 755 in/bko-rescue root/usr/local/bin/
 install -m 755 in/bko-stick-backup root/usr/local/bin/
 install -m 644 in/backotter.json root/.disk/
-# The loader menu's entry "Back up this PC to this stick": loader.lua loads
-# local.lua by itself.  The menu it adds to must be the one it was written for.
-grep -q '^try_include("local")' root/boot/lua/loader.lua && grep -q '^menu.welcome = {' root/boot/lua/menu.lua ||
-    die "the loader's menu isn't the one local.lua adds an entry to"
-[ ! -e root/boot/lua/local.lua ] || die "the memstick has a /boot/lua/local.lua already"
-install -m 444 in/local.lua root/boot/lua/
+# backotter-backup.lua (installed above) adds the entry "Back up this PC to this
+# stick" to FreeBSD's own menu, which must be the one it was written for.
+grep -q '^menu.welcome = {' root/boot/lua/menu.lua ||
+    die "the loader's menu isn't the one backotter-backup.lua adds an entry to"
 # What the backup and bko-rescue's look for backups run (bko-holt's stick/slice4).
 for f in sbin/gpart sbin/newfs sbin/fsck_ffs sbin/tunefs sbin/mount sbin/umount sbin/mount_nullfs \
     sbin/gnop sbin/zfs sbin/zpool sbin/kldload bin/df bin/kenv usr/bin/lockf \

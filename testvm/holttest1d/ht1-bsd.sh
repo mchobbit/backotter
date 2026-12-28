@@ -222,6 +222,14 @@ case $G in
     freebsd*|hardenedbsd*|ghostbsd*)
         PLAT=freebsd RG=freebsd15-ufs DISK=vtbd RAWSFX= BOOTSTATE=$SERVICE_STATE
         ATTR_KINDS=(acl user system) ;;
+# t2-only: midnightbsd
+    # FreeBSD 13's base under partition types of its own (docs/design/midnightbsd.md):
+    # as a FreeBSD source, in FreeBSD's rescuer.  By hand until a Test2 guest is one;
+    # then its arm above, and no block, so that a change here keys that guest's cells.
+    midnightbsd*)
+        PLAT=freebsd RG=freebsd15-ufs DISK=vtbd RAWSFX= BOOTSTATE=$SERVICE_STATE
+        ATTR_KINDS=(acl user system) ;;
+# t2-only-end
     netbsd*|alpinebsd*)
         PLAT=netbsd RG=netbsd11 DISK=ld RAWSFX=d BOOTSTATE=$SERVICE_STATE
         MTREE_KEYS=type,uid,gid,mode,nlink,size,link,time,flags,sha256
@@ -457,6 +465,17 @@ SECTORS='sectors() { case $(uname) in FreeBSD) diskinfo /dev/$1 | cut -f4 ;; Dra
 # the promoted holt-bin's, vouched for by its SHA256SUMS (ht_holt_pick).
 HOLT=""; ht_holt_pick "$PLAT"
 gdir=$W/vms/$G gkey=$gdir/id_ed25519
+# t2-only: guest-dir
+# HT_GUEST_DIR=DIR (as ht1.sh's): the guest is read from DIR, an absolute path to a folder
+# named GUEST with what ~/backotter-work/vms/GUEST would hold.  Its image may have another
+# name, as there (gimg, below).  The rescuer is still vms' own.  The report has a note.
+if [[ -n ${HT_GUEST_DIR:-} ]]; then
+    gdir=${HT_GUEST_DIR%/} gkey=${HT_GUEST_DIR%/}/id_ed25519
+    [[ $gdir == /* && ${gdir##*/} == "$G" && -f $gkey ]] && compgen -G "$gdir/*.qcow2" >/dev/null ||
+        { echo "ht1-bsd: HT_GUEST_DIR=$HT_GUEST_DIR: an absolute path to a folder named $G, with its *.qcow2 and id_ed25519 in it" >&2; exit 2; }
+    ht_note "set for debugging or tests: HT_GUEST_DIR=$HT_GUEST_DIR"
+fi
+# t2-only-end
 rdir=$W/vms/$RG rkey=$rdir/id_ed25519
 # GELI (docs/design/geli.md, freebsd15-geli): the loader asks for the
 # passphrase in console-passphrase, so the source and the restored disks boot

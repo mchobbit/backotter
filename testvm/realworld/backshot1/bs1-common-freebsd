@@ -586,8 +586,10 @@ drop_tree() {
 
 # pkg's packages (the base system's too, on pkgbase), NAME<tab>VERSION.  pkg -N
 # first: without a bootstrapped pkg, /usr/sbin/pkg would offer to fetch one.
+# MidnightBSD: mport's, by its database.
 package_list() {
-    if pkg -N >/dev/null 2>&1; then pkg query '%n %v' | tr ' ' '\t'
+    if command -v mport >/dev/null; then mport query -a '%n %v' | tr ' ' '\t'
+    elif pkg -N >/dev/null 2>&1; then pkg query '%n %v' | tr ' ' '\t'
     else echo "no package manager known"
     fi 2>/dev/null | LC_ALL=C sort
 }

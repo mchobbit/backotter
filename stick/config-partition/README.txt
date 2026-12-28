@@ -83,9 +83,13 @@ What you need
 How to make a backup
 
   1. Shut the PC down normally, and start it from the stick.
-  2. Choose "Back up this PC" in the first menu.  On the FreeBSD stick the
-     line is "Back up this PC to this stick": press P.
-     BackOtter's own menu has the same as item 5.
+  2. On the Linux stick, choose "Back up this PC" in the first menu.
+     On the FreeBSD stick, let BackOtter start.  On its first screen press
+     Tab and then s, for the shell.  Type menu there, and press Enter.  Then
+     choose item 5, "Back up this PC to this stick".  The Linux stick has
+     that item too.
+     (If the FreeBSD stick's first menu has the line "Back up this PC to this
+     stick", you can also press P there.)
   3. Type a password for the backups.  Without it nobody can read them, and
      nobody can recover a lost password.  Keep it somewhere safe.
   4. Read the list on the screen.  It names the disks, and what the backup

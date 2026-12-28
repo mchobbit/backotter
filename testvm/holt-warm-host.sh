@@ -4,7 +4,8 @@
 # of stale tags.  testvm/holt-warm runs it from the Mac; nothing else should.
 #
 #   holt-warm-host.sh test DIR TOOLCHAIN [CARGO_TEST_ARG...]
-#       In DIR's src/holt: cargo test --offline with CARGO_TARGET_DIR=DIR/target
+#       In DIR's src/holt: cargo test --no-fail-fast --offline (one run names the
+#       failures of every test program) with CARGO_TARGET_DIR=DIR/target
 #       (warm: it is kept), Rust TOOLCHAIN (RUSTUP_TOOLCHAIN, never the host's
 #       rustup default; build-holt.sh's rule), the host row's rustup_home and
 #       cargo_home when unset (hosts.sh hosts_rust_env), and TMPDIR in the RAM
@@ -103,8 +104,11 @@ do_test() {
     local half=$((($(getconf _NPROCESSORS_ONLN) + 1) / 2))
     export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-$half} RUST_TEST_THREADS=${RUST_TEST_THREADS:-$half}
     export CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-line-tables-only}
-    echo "holt-warm: $(hostname -s) $dir rust $tc: cargo test --offline $*"
-    (cd "$dir/src/holt" && cargo test --offline "$@")
+    # Not twice: cargo refuses a flag given again.
+    local all=--no-fail-fast a
+    for a; do case $a in --) break ;; --no-fail-fast) all="" ;; esac; done
+    echo "holt-warm: $(hostname -s) $dir rust $tc: cargo test ${all:+$all }--offline $*"
+    (cd "$dir/src/holt" && cargo test ${all:+"$all"} --offline "$@")
 }
 
 # ROOT, the real path of the tags' directory $1, and GIVEN, its last name as given: busy() needs both.

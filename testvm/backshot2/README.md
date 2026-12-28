@@ -387,6 +387,10 @@ isn't set.  An unknown `BS2_WORD` writes none (with a note), even with
 `BS2_LEDGER=1`.  `BS2_NO_LEDGER` always wins: no rows, no note (the
 leftovers set and shrink set it).  The ledger is append-only, so stray rows
 can't be removed later.  The PASS skip (`done()`) reads the ledger as before.
+A row's `copy` is the copy of the repo that ran the case (`bs2-wt`, or `BS2_WT`'s),
+its `attempt` 2 when a HARNESS result was run again, and a tier 0 PASS with no
+dry runs (the plan and its invariants alone) says `extra.dry_runs` false.  Rows
+from before 2026-12-27 all say `bs2-wt` and attempt 1, and never `dry_runs`.
 Test2's planners never read these rows: `ledger.view()` gives them only when
 asked (`bs2=True`).
 
@@ -548,7 +552,7 @@ today; bs2-host prepares it from its corpus dump, no boot, generation
 case, and the word lists its tiers 1 and 2 as SKIPPED) or SKIPPED with the
 piece that builds it: A8 (BackShot1's real machines),
 "later" (`EXCLUDE`: guix15-luks, LUKS1; pclinuxos and pclinuxos-bios, nothing
-of BackShot2 written for PCLinuxOS yet; mageia10 and mageia10-luks, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; uc24-fde, not a HoltTest2 source).
+of BackShot2 written for PCLinuxOS yet; mageia10 and mageia10-luks, nor for Mageia; kdelinux, nor for KDE Linux; steamos3, nor for SteamOS; qubes43, nor for Qubes OS; uc24-fde, not a HoltTest2 source).
 `uefi()` comes from the dump (tier 2 for those only, on the cases that
 touch an ESP or the NVRAM, `case.touches_esp`); `secs(source, tier)` is a
 case's seconds: measured for Alpine's four and Guix's two, else 0.7 of

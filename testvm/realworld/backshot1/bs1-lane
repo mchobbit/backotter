@@ -37,7 +37,8 @@ fi
 
 die() { echo "bs1-lane: $*" >&2; exit 1; }
 
-[ "$(uname -s)" = FreeBSD ] || die "this is $(uname -s), not FreeBSD"
+# (MidnightBSD, installed by midnightbsd-bootstrap.sh, has the same tools.)
+case $(uname -s) in FreeBSD | MidnightBSD) ;; *) die "this is $(uname -s), not FreeBSD" ;; esac
 [ "$(id -u)" -eq 0 ] || die "run it as root (mdo on the stick)"
 
 ident() {

@@ -9,13 +9,19 @@ console's items 5 and 6, and a restore through bko-rescue's own screens.
 IMG: a --test image (its first console is the serial port).  BINS: a folder
 with bko-holt, bko-rescue and rustic-bko for FreeBSD.  WORK: a folder in
 /mnt/bko-ram.  `prepare` makes WORK/test.img, IMG with the programs, the
-console and the loader's local.lua of this tree in it.  The guests' images
+console and the loader's files of this tree in it, with BackOtter's boot
+screen put aside: then FreeBSD's own menu comes, the only one with the entry
+(docs/design/freebsd-stick-backup.md, "How the menu entry works").  Only the
+case item5 has the boot screen in its place, as a user's stick.  The guests' images
 (VMS, default ~/backotter-work/vms) are only read, through overlays.
 
 Cases (MODE: bios or uefi):
   menu:MODE      the loader's menu on the serial console: the default is the
                  rescue; P starts the backup there, once per boot
-  screen:MODE    the same with the release image's loader.conf, on the screen
+  item5:MODE     the stick as users have it: BackOtter's boot screen comes and
+                 has no row for a backup; the way that the README gives does:
+                 bko-rescue's shell, menu, item 5
+  screen:MODE    the same as menu with the release image's loader.conf, on the screen
                  (WORK/screen-MODE-*.ppm): the serial
                  console says that the backup runs on ttyv0
   full:GUEST:MODE  a backup by the loader's entry and one by item 5, both
@@ -104,7 +110,8 @@ class Bench:
                        ("usr/local/bin/rustic-bko", self.bins / "rustic-bko"),
                        ("usr/local/bin/bko-stick-backup", ROOT / "stick/freebsd/bko-stick-backup"),
                        ("usr/local/lib/backotter/console", ROOT / "stick/bsd/console"),
-                       ("boot/lua/local.lua", ROOT / "stick/freebsd/local.lua"),
+                       *((f"boot/lua/{f.name}", f) for f in sorted((ROOT / "stick/freebsd/loader").glob("*.lua"))),
+                       *((f"boot/images/backotter/{f.name}", f) for f in sorted((ROOT / "stick/freebsd/loader/images").iterdir())),
                        ("release", ROOT / "stick/freebsd/boot-tail.release"), ("test", ROOT / "stick/freebsd/boot-tail.test")):
             (d / p).parent.mkdir(parents=True, exist_ok=True)
             (d / p).write_bytes(src.read_bytes())
@@ -117,7 +124,8 @@ class Bench:
         with Vm(self.test, self.work / "prepare.log", extra=[tar]) as v:
             v.shell()
             v.ok("mount -u -o rw / && mkdir -p /tmp/x && tar -xf /dev/vtbd0 -C /tmp/x")
-            v.ok("cd /tmp/x && for f in $(find usr boot -type f); do rm -f /$f; cp $f /$f && chmod 755 /$f || exit 1; done; cd /")
+            v.ok("cd /tmp/x && for f in $(find usr boot -type f); do mkdir -p /${f%/*}; rm -f /$f; cp $f /$f && chmod 755 /$f || exit 1; done; cd /")
+            v.ok("mv /boot/lua/backotter.lua /boot/lua/backotter.aside")   # So local.lua leaves FreeBSD's menu in its place.
             for f in tools[1].replace("\\\n", " ").split():
                 v.ok(f"ls /{f}")
             v.ok("cp /boot/loader.conf /tmp/lc; n=$(wc -l </tmp/lc); head -n $((n - $(wc -l </tmp/x/test))) /tmp/lc >/tmp/lc.head; cat /tmp/lc.head /tmp/x/test | cmp - /tmp/lc")
@@ -139,6 +147,17 @@ class Bench:
             v.ok("mount -u -o rw / && mkdir -p /tmp/x && tar -xf /dev/vtbd0 -C /tmp/x")
             v.ok("n=$(wc -l </boot/loader.conf); head -n $((n - 1 - $(wc -l </tmp/x/test))) /boot/loader.conf >/tmp/lc.head; cat /tmp/lc.head /tmp/x/release >/boot/loader.conf; sync")
             v.poweroff()
+
+    def make_whole(self) -> Path:
+        """The same with BackOtter's boot screen, as in the image that users get."""
+        img = self.work / "whole.img"
+        if not img.exists():
+            sparse_copy(self.test, img)
+            with Vm(img, self.work / "prepare.log") as v:
+                v.shell()
+                v.ok("mount -u -o rw / && mv /boot/lua/backotter.aside /boot/lua/backotter.lua && sync")
+                v.poweroff()
+        return img
 
     def stick(self, name: str, img: Path | None = None, gib: float = 10) -> Path:
         p = self.work / f"{name}.raw"
@@ -200,7 +219,7 @@ def case_menu(b: Bench, mode: str) -> None:
         print(t, flush=True)
         t = s.answer(MENU6, "1")
         check("  Enter: start bko-rescue\n" in t and "5) Back up this PC to this stick\n  6) Restore a backup" in t, t)
-        s.answer(BT.PROMPT.pattern, "kenv bko.stick-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
+        s.answer(BT.PROMPT.pattern, "kenv bko.stick-hidden-entry; kenv bko.stick-backup; sysctl -n kern.console; ls /var/run/backotter/boot-backup; ps -axo tt,command | grep '[b]ackotter/console'")
         t = s.answer(rb"backotter/console[^\n]*\n(?:[^\n]*\n)*?[^\n]*[$#] $",
                      "(BKO_CONSOLE_LIB=1 . /usr/local/lib/backotter/console; shutdown() { echo EN''D; }; echo WORK''ING; sleep 4; result_screen 0; echo BA''CK)")
         print(t, flush=True)
@@ -211,6 +230,29 @@ def case_menu(b: Bench, mode: str) -> None:
         s.answer(BT.PROMPT.pattern, "exit")
         s.answer(MENU6, "")
         s.to(BT.RESCUE_FIRST, 120)
+        unwritten(v)
+        v.cut()
+    with st.open("rb") as f:
+        f.seek(4 << 30)
+        check(not f.read(1 << 20).strip(b"\0"), "partition 4 was written to")
+
+
+def case_item5(b: Bench, mode: str) -> None:
+    pc, st = b.pc("freebsd15-ufs", f"item5-{mode}"), b.stick(f"item5-{mode}", b.make_whole())
+    with b.vm(st, [pc], mode) as v:
+        s = Seen(v)
+        t = s.to(BT.RESCUE_FIRST, 300)   # The countdown runs out.
+        flat = plain(t)
+        for w in BT.LOADER_ROWS:
+            check(w in flat or w in plain(re.sub(r"(?s)(.)\1", r"\1", t)), f"{w!r} isn't on BackOtter's boot screen: {flat[:3000]}")
+        for w in ("Back up this", "Autoboot in", "Welcome to FreeBSD", "BackOtter: no", "can't start", "stopped:"):
+            check(w not in flat, f"{w!r} is on the screen before bko-rescue")
+        time.sleep(1)
+        v.con.send("\ts")
+        s.answer(BT.PROMPT.pattern, "kenv -q bko.stick-hidden-entry; kenv -q bko.stick-backup; menu", 60)
+        t = s.answer(MENU6, "5", 60)
+        check("5) Back up this PC to this stick" in t, t)
+        s.answer(ASK, "\x03", 300)       # The backup's password: enough, Ctrl-C.
         unwritten(v)
         v.cut()
     with st.open("rb") as f:

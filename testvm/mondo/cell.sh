@@ -3,7 +3,7 @@
 # guest is backed up by real Mondo, restored onto blank disks by bko-mondo and
 # bko-holt, started from them alone, and compared.
 #
-#   WEAR_TAG=mondo:RUN:GUEST cmp-run.sh --reserve D M cell.sh GUEST [restore|made|kept OLD MADE]
+#   WEAR_TAG=mondo:RUN:GUEST cmp-run.sh --reserve D M cell.sh GUEST [restore|backup|made|kept OLD MADE]
 #
 # Runs on a test host, not as root, from a copy of the work tree.  GUEST is a guest of
 # the host, or one that made.sh makes.  FILES has recipe.sh's fixed set.  CODE has
@@ -18,6 +18,10 @@
 # OUT/GUEST/state if they have less than KEEP MiB (5000), and `restore` goes on from
 # the backup that is there.  `made` only makes such a source, starts it, adds the
 # awkward files, reads it, and leaves its disk there.
+#
+# `backup` ends once the backup is made and the source is read, and restores nothing: the ISO
+# files are in OUT/GUEST/iso, beside what stick.sh takes of the source: src-meta.json.gz,
+# src-volumes.json.gz, src-changed and facts/truth.txt.
 #
 # `kept` restores a backup that old.sh made and kept (its ISO=N), by Mondo 3.3 say: OLD is
 # what old.sh left of it, and MADE what `made` left of the source that old.sh was given.
@@ -41,6 +45,8 @@
 #                 fedora44-uefi 14330  13069: 15, its sets aren't packed
 #                 mint22        18384  22096: 22    zorin18      16947  21941: 22
 #                 mint22-ext4   21903  20702: 22    zorin18-ext4 19797  18551: 21
+#   PACK=OPTS   Mondo's options for the sets and the media, as in PACK="-L -3 -s 4480m",
+#               instead of the table's below.
 #   SSD=1       then the ISO files are read from the SSD instead.  Off: heavy work
 #               belongs in the RAM disk (CLAUDE.md).
 #   MORE=N FIT=...  target disks N GiB larger than the source's, and the options
@@ -76,11 +82,13 @@ zorin18) opts=(-L -3 -s 4480m) ;;
 elementary8) opts=(-G -3 -s 8960m) ;;
 *) opts=(-G -3 -s 4480m) ;;
 esac
+[[ -z ${PACK:-} ]] || read -ra opts <<< "$PACK"
 star=""; [[ " ${opts[*]} " != *" -R "* ]] || star=star
 more=$((${MORE:-0} << 30)); read -ra fit <<< "${FIT:-}"
 [[ ${#fit[@]} == 0 || $more -gt 0 ]] || { echo "FIT is for a larger disk: MORE=N"; exit 2; }
 
-stage=HARNESS vm="" watch="" key="" result="" error="" large=""
+stage=HARNESS vm="" watch="" key="" result="" error="" large="" only=""
+[[ $FROM != backup ]] || only=yes FROM=""
 say() { echo "$((SECONDS - t0)) s: $*" | tee -a "$O/times.txt"; }
 took() { printf '%s\t%s\n' "$1" "$2" >> "$O/took.tsv"; }    # NAME SECONDS
 note() { [[ -n $result ]] || { result=$1 error=$2; say "$1: $2"; }; }
@@ -269,10 +277,7 @@ r() { on "$rkey" /root/cell/rescuer.sh "$@"; }
 fetch() { (set -o pipefail; on "$rkey" 'cp /run/bko-holt/log/load.log /root/cell/out/ 2>/dev/null; tar -cf - -C /root/cell out' | tar -xf - -C "$O" --transform 's,^out,restore,') ||
     fail HARNESS "what the steps wrote didn't come back whole"; }
 # The last step, its exit status and its last words.
-step_error() {
-    local n c; read -r n c _ < <(tail -n 1 "$O/restore/steps.tsv")
-    echo "$n ended with $c: $(cat "$O/restore/$n".{out,err} | grep . | tail -n 1 | cut -c1-300)"
-}
+step_error() { python3 -I -B "$HERE/stick-judge.py" step "$O"; }
 
 # The rescue system for UEFI has the ids of ubuntu26-uefi's disk, and the one for BIOS
 # those of debian13's: for that guest it gets new ones first.  The one for UEFI does so
@@ -366,6 +371,7 @@ if [[ -z $FROM ]]; then
     ((rc == 0)) || fail BACKUP "$(tr -d '\033' < "$O/log/mondoarchive" | grep -aiE 'fatal|error|sorry' | tail -n 1 | cut -c1-300)"
     # (ext4 gives back what was removed only once that is in its journal.)
     stage=HARNESS; ((logs == 0)) || fail HARNESS "Mondo's logs and the facts didn't come back whole"
+    [[ -z $only ]] || (set -o pipefail; TMO=1200 on "$gkey" "tar -cf - -C $WORK iso" | tar -xf - -C "$O") || fail HARNESS "copying the ISO files"
     on "$gkey" "rm -r $WORK/{tmp,scratch}; sync; fstrim $WORK; umount $WORK" || fail HARNESS "the work disk is busy"
     used=$(on "$gkey" "df -m --output=source,used -x tmpfs -x devtmpfs -x efivarfs -x squashfs | sort -u -k 1,1 | awk '\$2 ~ /^[0-9]+\$/ {n += \$2} END {print n}'")
     [[ $used == [1-9]* ]] || fail HARNESS "df of the source once more"
@@ -388,6 +394,7 @@ if [[ ! -s $O/src-meta.json.gz ]]; then
     took "fsmeta of the source" $((SECONDS - s)); down
 fi
 [[ $FROM != made ]] || { note HARNESS "no cell: only made, started and read"; exit; }
+[[ -z $only ]] || { large=yes; note HARNESS "no cell: only backed up and read"; exit; }     # (no disk is needed any more)
 if [[ -z $FROM ]]; then
     # Is there room for the restored disk?  It gets a third more than what is used, for
     # the hard links that come back as files of their own.  The source's disks have

@@ -28,7 +28,7 @@ is host-lost; the gate first waits for the host to be back and settled, then rer
 still run there, no reboot seen; a slow layer's host-lost result stops nothing, run_layers' "go").  A fast layer that doesn't pass answers stop-family (no guest
 of the calling family starts), a slow one stop-starts.
 
-    gate:holt          holt-test.sh under cmp-run.sh --reserve 2 4, in RAM, every cargo step
+    gate:holt          holt-test.sh under cmp-run.sh --reserve 7 4, in RAM, every cargo step
                        on one pinned rustup toolchain (HOLT_RUST_TOOLCHAIN, 1.94.1): msrv
                        (cargo +1.85.1 check --lib --bins, holt/Cargo.toml's rust-version),
                        cargo test (--skip golden_), the golden plans in report mode (diff.json goes
@@ -38,9 +38,9 @@ of the calling family starts), a slow one stop-starts.
                        checked nothing FAILs it, but for the few that may (gate_judge_holt.py), and
                        the note says how many were ignored or checked nothing and what is new since
                        the last PASS.  docs/design/holt-json.md, which holt's codes are compared
-                       with, and rescue/, whose reader one test builds (the step backup-store),
-                       are put beside the copy's holt/ as the copy's commit has them
-                       (put_committed)
+                       with, rescue/, whose reader one test builds (the step backup-store), and
+                       what holt/tests/mondo_layouts.rs reads of mondo/ are put beside the
+                       copy's holt/ as the copy's commit has them (put_committed)
     gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
                        terminal tests that need no person (testvm/rescue/pty-test.py,
                        demo-test.py, app-test.py).  rescue/ is in no private copy: it is put
@@ -122,7 +122,7 @@ import sys
 import threading
 import time
 
-from . import AUDIT_LEDGER, DEFAULT_HOSTS, HOLT_SPEC, gate_hosts, host_class, parse_utc, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HOLT_SPEC, MONDO_READ, gate_hosts, host_class, parse_utc, utc_now
 from . import hosts as hosts_table
 from .hostjob import (  # noqa: F401 - host_job and its helpers, as gate.X too
     CMP_RUN, FETCH_SCRIPT, POLL_S, UNKNOWN_MAX, HostIO, JobFailure, _q, guards_of, host_job, host_lost, host_seen,
@@ -594,7 +594,8 @@ def run_holt(env, host, attempt):
                 if "h1-raw" in str(x)), None)
     tree, why = copy_tree(env, host)
     if not why:
-        why = put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1] or put_rescue(env, host, tree)[1]
+        why = (put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1] or put_rescue(env, host, tree)[1]
+               or put_committed(env, host, *MONDO_READ, tree=tree)[1])
     if why:
         return harness(why)
     # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet; the
@@ -627,7 +628,7 @@ def run_holt(env, host, attempt):
     return _finish(o, host, out, t, tag, res)
 
 
-COMMIT_MARK = "T2-COMMIT"   # in COPY/rescue and COPY/docs: the commit they are of (rescue-test.sh's info.txt names it)
+COMMIT_MARK = "T2-COMMIT"   # in COPY/rescue, COPY/docs and COPY/mondo: the commit they are of (rescue-test.sh's info.txt names it)
 PUT_COMMITTED = r'''
 set -e
 cd %(copy)s
@@ -768,35 +769,40 @@ def fork_commits(env, names):
 FRESH_SLACK_S = 600   # the hosts' clocks against the Mac's
 
 
-def fork_results_date(local, name):
-    """The epoch of the date= line of NAME's fetched info.txt (audit-host.sh writes it when
-    its job reaches NAME's spec), or None when there's none to read."""
-    import datetime
+def fork_results_info(local, name):
+    """NAME's fetched info.txt (audit-host.sh's: name, date, seconds, ...), {} when there's none to read."""
     base = os.path.join(local, "fork-tests")
     try:
         dirs = sorted(os.listdir(base))
     except OSError:
-        return None
+        return {}
     for d in dirs:
         try:
             with open(os.path.join(base, d, "info.txt"), encoding="utf-8", errors="replace") as f:
                 kv = parse_kv(f.read())
         except OSError:
             continue
-        if kv.get("name") != name or not kv.get("date"):
-            continue
-        try:
-            return datetime.datetime.strptime(kv["date"], "%Y-%m-%d %H:%M:%S %z").timestamp()
-        except ValueError:
-            return None
-    return None
+        if kv.get("name") == name and kv.get("date"):
+            return kv
+    return {}
+
+
+def fork_results_date(local, name):
+    """The epoch of the date= line of NAME's fetched info.txt (audit-host.sh writes it when
+    its job reaches NAME's spec), or None when there's none to read."""
+    import datetime
+    try:
+        return datetime.datetime.strptime(fork_results_info(local, name).get("date", ""), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    except ValueError:
+        return None
 
 
 def run_forks(env, names, attempt, commits):
     """gate:fork:NAME for NAMES: fork-tests.sh --force on the Mac, one run per host (the
     hosts' jobs carry their own wear tags): {name: Outcome}.  A NAME.report is judged only
     when that host's fork-tests.sh finished (exit 0 or 1: every job of it completed) and its
-    results date from this attempt: else HARNESS, whatever report there is."""
+    results date from this attempt: else HARNESS, whatever report there is.  waits_s is what the
+    call took beyond NAME's own seconds: the wait in cmp-run.sh's line, and the host's other fork."""
     from . import bko_git
     out = {n: harness(f"no backotter branch of {n} in BKO_GIT") for n in names if n not in commits}
     names = [n for n in names if n in commits]
@@ -824,6 +830,7 @@ def run_forks(env, names, attempt, commits):
             [f"{n}={commits[n]}" for n in ns]
         env.log(f"fork-tests.sh {' '.join(argv[2:])} (job {run}-{host})")
         t0, start = time.time(), utc_now()
+        # (with the wait in cmp-run.sh's line; the job has audit-lib.sh's JOB_LIMIT from its start)
         r = env.io.local(argv, cwd=os.path.join(env.checkout, "testvm", "audit"), env=e, timeout=4 * 3600)
         with lock:
             results[host] = (r[0], r[1], start, t0, int(time.time() - t0))
@@ -844,7 +851,8 @@ def run_forks(env, names, attempt, commits):
             may_run = not (r2 == 0 and ans.strip() == "over")
         for n in ns:
             if rc not in (0, 1):   # a job didn't complete: what's there may be an earlier run's (R13)
-                o = harness(JobFailure(f"fork-tests.sh exit {rc} on {host}: " + tail(text),
+                ended = re.search(r"^.* was ended at its limit of .*$", text or "", re.M)     # (audit-lib.sh's wait_tag)
+                o = harness(JobFailure(f"fork-tests.sh exit {rc} on {host}: " + (ended.group(0) if ended else tail(text)),
                                        still_running=may_run))
             else:
                 try:
@@ -860,6 +868,8 @@ def run_forks(env, names, attempt, commits):
                 else:
                     o = fork_outcome(n, report, env.baseline, f"fork-tests.sh exit {rc}, no {n}.report: " + tail(text))
             o.wall_s, o.start = wall, start
+            secs = fork_results_info(local, n).get("seconds", "") if rc in (0, 1) else ""
+            o.waits_s = max(wall - int(secs), 0) if secs.isdigit() else 0
             o.logs = f"{host}:~/backotter-work/bko-audit/logs/{run}-{host}.log"
             o.wear = {f"gate:{run}:fork@{host}": None}
             o.meta["commits"] = {k: v for k, v in commits.items() if k == n or (n == "rustic" and k == "rustic_core")}

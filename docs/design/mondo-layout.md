@@ -810,7 +810,9 @@ the file system gets a feature that the installed GRUB and kernel can read.  Onl
 GRUB of another, older system on the same machine couldn't.
 `orphan_file` is as `mke2fs.conf` has it, and a wrong one does no harm with a kernel of
 5.15 or later.  It would change what is made on Debian's family, so it needs a comparison
-and the user's approval.
+and the user's approval.  Mondo doesn't record that file's size: `layout` won't give one,
+and `bko-holt load` chooses it, 512 blocks from 8 GiB on (layload.md, "The size of ext4's
+orphan file").
 
 **Too small.**  What can't be made on its device is `fs_small`: ext on under
 128 blocks, XFS under 16 MiB, swap under 40 KiB, FAT under 64 KiB (run; mke2fs

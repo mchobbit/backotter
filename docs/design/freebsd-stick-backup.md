@@ -34,9 +34,14 @@ How sure each statement is:
 
 ### Backing up
 
-1. Boot the PC from the stick.  In the loader's menu, pick **Back up this PC
-   to this stick**.  A rescue boot gets the same from the console menu:
-   `5) Back up this PC to this stick`.
+1. Boot the PC from the stick, and pick `5) Back up this PC to this stick`
+   in the console's menu: Tab and then `s` on bko-rescue's first screen opens
+   a shell, and `menu` there opens that menu.  (A new stick's first screen
+   starts in a text field, which would take the `s` without the Tab.)
+   *Provisional, user to decide:* this design wants the row **Back up this PC
+   to this stick** in the first menu too.  BackOtter's boot screen
+   (freebsd-boot-screen.md) has no such row.  Only FreeBSD's own menu has it,
+   which comes when the boot screen can't.
 2. The stick shows what it found: the system, its disks (model, serial,
    size), the used space, the room on the stick, and what won't be saved.
 3. Type a backup password, twice on the first run, once later.
@@ -67,15 +72,23 @@ The console menu also gets `6) Restore a backup`, which starts bko-rescue.
 
 ### How the menu entry works
 
-Built in step 6 (2026-12-28).
+Built in step 6 (2026-12-28), and joined the same day with BackOtter's boot
+screen, which was made at the same time.
 
-- **The loader entry** is `stick/freebsd/local.lua`, installed as
-  `/boot/lua/local.lua`.  The image's `/boot/lua/loader.lua` loads that file
-  by itself, after `loader.conf` and before the menu.  The entry is the second
-  line, key `P`.  It sets `bko.stick-backup=1` in the kernel's environment and
-  boots.  The first line stays the default, by Enter or when the countdown
-  ends, and is now called "Boot BackOtter rescue".  If anything in the file
-  fails, FreeBSD's own menu comes up without the entry.
+- **Normally nobody sees the loader entry** (provisional, user to decide).  It
+  is in FreeBSD's own menu, and BackOtter's boot screen comes in that menu's
+  place, without such a row.  So a backup starts from item 5 of the console's
+  menu.  bko-rescue has no row for it either: its shell opens that menu.  A row
+  on the boot screen needs a letter (`p` is the loader's prompt there), new
+  pictures, and the user's approval of the new look.
+- **The loader entry** is `stick/freebsd/loader/backotter-backup.lua`.  The
+  image's `/boot/lua/loader.lua` loads `/boot/lua/local.lua` by itself, after
+  `loader.conf` and before the menu, and that loads the boot screen first and
+  then this file.  When the boot screen can't come, FreeBSD's menu does, and
+  the entry is its second line, key `P`.  It sets `bko.stick-backup=1` in the
+  kernel's environment and boots.  The first line stays the default, by Enter
+  or when the countdown ends, and is called "Boot BackOtter rescue".  If
+  anything in the file fails, FreeBSD's own menu comes up without the entry.
 - **The console** (`stick/bsd/console`) reads the variable with `kenv` and
   starts the backup once per boot, on the primary console only: the first name
   in the sysctl `kern.console`.  The release image's is the screen (`ttyv0`).
@@ -695,11 +708,25 @@ own Try again and Start again (the same `load` stages were run by hand).
 | FreeBSD 14, 15 | yes | supported by dump and load; guests exist |
 | GhostBSD 26 | yes | same |
 | HardenedBSD 15 | yes | same |
-| MidnightBSD 4.1 | when its row in bko-holt is in `main` | not in this branch's `holt/src` |
+| MidnightBSD 4 | refused by name, for now | bko-holt supports it on its own system; from the stick nothing was built or tried (below) |
 | Any other | refused by name | dump's list decides, not a second list |
 
 The stick's own ZFS must be at least as new as the PC's.  A pool with features
 the stick doesn't know is refused with that reason.
+
+**What MidnightBSD would take**, by reading the code (2026-12-28; not tried):
+
+- `source open` must take the ID, and know MidnightBSD's own partition types
+  (`disks.rs` knows only FreeBSD's): today its boot partition would count as
+  data of an unknown kind, and the backup would end PARTIAL.
+- `dump --altroot` (`tree.rs`) makes os-release anew as the PC's `rc.d` script
+  does.  It knows the commands `freebsd-version` and `ghostbsd-version`, not
+  `midnightbsd-version`.
+- The stick's kernel calls an NVMe disk `nda0`, MidnightBSD's calls it `nvd0`.
+  The name table for that exists; it needs a test with MidnightBSD's dump.
+- Boot code: the restore must take MidnightBSD's own from the restored system.
+- Guests: UFS and ZFS, a backup from the stick, a restore that boots, and the
+  comparison of the two systems.  Its restore output needs the user's approval.
 
 ## 6. The code
 
@@ -935,12 +962,16 @@ can't show what a cheap stick's own cache loses.
 
 **The menus** (step 6): `testvm/realworld/freebsd-menus-qemu.py` drives the
 loader's menu, the console and bko-rescue's own screens on a private image.
+Since BackOtter's boot screen was joined in, the script puts that aside in its
+image, so that FreeBSD's menu comes; only `item5` has it in its place.  With
+the join, `menu` and `item5` were run; the other cases ran before it.
 Its cases are run by name; the results of 2026-12-28:
 
 | Case | What it shows | Result |
 |---|---|---|
 | `menu:bios`, `menu:uefi` | On the serial console: the default starts the rescue and no backup; `P` starts the backup, once per boot, on the first console; nothing written before `YES`; keys typed while a stand-in for a backup runs don't answer the result screen | PASS |
-| `screen:bios`, `screen:uefi` | The same with the release image's settings, on the screen | PASS, screenshots looked at |
+| `item5:bios`, `item5:uefi` | The stick as users have it: BackOtter's boot screen comes, without a row for a backup; Tab, `s`, `menu` and item 5 on a new stick start the backup, up to its password question; nothing written | PASS |
+| `screen:bios`, `screen:uefi` | The same as `menu` with the release image's settings, on the screen | PASS, screenshots looked at |
 | `full:freebsd15-ufs:bios` | A backup from the loader's entry and one from item 5, both listed by bko-rescue; the newest restored through its own screens to a blank disk, which boots; 0 writes to the PC's disk by the backups | PASS |
 | `full:freebsd15:uefi` | The same with ZFS | PASS |
 | `older` | After a new image over the stick: the older backups are listed, and one is restored and boots, without a write to the partition table | PASS |
@@ -1067,10 +1098,10 @@ Taken while building (2026-12-28), each as the safer or simpler choice:
   backups, type no `YES`: that would format it (stick-promises.md, W6).
 - **M3.** While bko-rescue holds a chosen backup open for a restore, a backup
   isn't started on another console.
-- **M4.** A backup from the loader's entry runs on the first console only.  On
+- **M4.** A backup from the loader's entry (normally hidden, section 1) runs on the first console only.  On
   the release image that is the screen, also for a PC driven over a serial
   line; there, use item 5.
-- **M5.** The loader's first line reads "Boot BackOtter rescue", not "Boot
+- **M5.** The first line of FreeBSD's own menu reads "Boot BackOtter rescue", not "Boot
   Multi user".
 - **M6.** The README's part about backups to the stick is on every stick's
   settings partition, the other BSDs' too.  It says which two sticks do it.

@@ -1954,7 +1954,8 @@ pub const STOP_TITLE: &str = "Stop the restore?";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Erase {
     /// The erase that Review confirmed hasn't begun.  The restore goes on
-    /// while the question is open, so it says when that was.
+    /// while the question is open, so it says when that was.  An earlier
+    /// restore may have erased the disks.
     NotYet,
     /// Its partition stage has begun, and not ended.
     Begun,
@@ -1971,7 +1972,7 @@ pub fn stop_text(name: &str, copying: bool, erase: Erase) -> String {
     };
     let then = match erase {
         Erase::Over => None,
-        Erase::NotYet => Some("When this question opened, the disks had not been erased yet.  On the next screen, Try again starts again and erases them."),
+        Erase::NotYet => Some("When this question opened, this attempt had not erased the disks yet.  On the next screen, Try again starts again and erases them."),
         Erase::Begun => Some("The disks may be erased by then.  On the next screen, Try again starts again and erases them."),
         Erase::Asked => Some("The disks may be erased by then.  On the next screen, Try again asks you to confirm the disks again."),
     };
@@ -2190,8 +2191,9 @@ pub const BTN_HELP: &str = "Help";
 pub const FAILURE_KEYS: &str = "Tab: buttons | Enter: press | h: help | r: report | s: shell";
 pub const POWER_OFF_TITLE: &str = "Turn the computer off?";
 pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart, the restore may have to start again from the beginning: what this session knows of them goes with the power.";
-/// The same before the erase that Review confirmed has begun.
-pub const POWER_OFF_NOT_ERASED: &str = "The disks stay as they are.  They have not been erased yet.  After a restart, the restore has to start again from the beginning.";
+/// The same before the erase that Review confirmed has begun.  An earlier
+/// restore may have erased the disks, so it speaks of this attempt alone.
+pub const POWER_OFF_NOT_ERASED: &str = "The disks stay as they are.  This attempt has not erased the disks yet.  After a restart, the restore has to start again from the beginning.";
 /// And where they may have been erased, or not, or written by something else.
 pub const POWER_OFF_UNSURE: &str = "The disks stay as they are.  After a restart, the restore may have to start again from the beginning.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
@@ -2285,8 +2287,9 @@ pub fn stopped_why(copying: bool) -> String {
 }
 pub const STOPPED_TODO: &str = "Try again goes on from where it stopped, while this computer stays on.";
 /// The same, and `GENERAL_TODO`'s first sentence, before the erase that
-/// Review confirmed has begun: Try again does it.
-pub const TODO_START_AGAIN: &str = "Try again starts again and erases the disks.  They have not been erased yet.";
+/// Review confirmed has begun: Try again does it.  Of this attempt alone,
+/// as POWER_OFF_NOT_ERASED.
+pub const TODO_START_AGAIN: &str = "Try again starts again and erases the disks.  This attempt has not erased the disks yet.";
 /// Once it has begun, and not ended.
 pub const TODO_ERASE_AGAIN: &str = "Try again starts again and erases the disks.";
 /// Where it asks first (Shell was opened, or another load was running).

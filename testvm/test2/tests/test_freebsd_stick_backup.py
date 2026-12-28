@@ -1,7 +1,7 @@
 """The FreeBSD rescue stick's backup to itself, around the program (docs/design/
 freebsd-stick-backup.md, step 6): what the README on every stick says of the promises
-(docs/design/stick-promises.md; the tests' names begin with the promise), the loader menu's entry
-(run where this machine has a Lua) and what build.sh puts into the image and refuses.
+(docs/design/stick-promises.md; the tests' names begin with the promise), the entry in FreeBSD's own
+loader menu (run where this machine has a Lua) and what build.sh puts into the image and refuses.
 The console's part is test_console_launcher.py's.  No host, no VM."""
 
 import os
@@ -105,15 +105,15 @@ print(booted[1], env["bko.stick-backup"], table.concat(e[2].alias), env.loader_m
 
 
 class Loader(unittest.TestCase):
-    path = os.path.join(FBSD, "local.lua")
+    path = os.path.join(FBSD, "loader", "backotter-backup.lua")
 
     def test_the_console_reads_what_the_entry_sets(self):
-        lua = rd("stick", "freebsd", "local.lua")
+        lua = rd("stick", "freebsd", "loader", "backotter-backup.lua")
         self.assertIn('loader.setenv("bko.stick-backup", "1")', lua)
         self.assertIn("kenv -q bko.stick-backup", rd("stick", "bsd", "console"))
         # A failure in the file leaves FreeBSD's own menu, so the image's checks ask whether it worked.
-        self.assertIn('loader.setenv("bko.stick-entry", "1")', lua)
-        checks = [x for x in rd("stick", "freebsd", "checks.sh").splitlines() if "bko.stick-entry" in x]
+        self.assertIn('loader.setenv("bko.stick-hidden-entry", "1")', lua)
+        checks = [x for x in rd("stick", "freebsd", "checks.sh").splitlines() if "bko.stick-hidden-entry" in x]
         self.assertEqual([len(x) < 300 for x in checks], [True])
         # Second, after the rescue: the first is what Enter and the countdown take.
         self.assertRegex(lua, r"if i == 1 then\s+all\[#all \+ 1\] = backup")
@@ -121,9 +121,21 @@ class Loader(unittest.TestCase):
     def test_only_what_the_loaders_lua_has(self):
         # Its Lua has no table, os, debug or coroutine library: "table.insert" while the menu was
         # drawn ended it at the loader's prompt (found on the image, 2026-12-28).
-        code = re.sub(r"--[^\n]*", "", rd("stick", "freebsd", "local.lua"))
+        code = re.sub(r"--[^\n]*", "", rd("stick", "freebsd", "loader", "backotter-backup.lua"))
         self.assertNotRegex(code, r"\b(table|os|debug|coroutine|utf8|math|package)\.")
         self.assertRegex(code, r"\bpcall\(with_backup\)")
+
+    def test_the_boot_screen_has_no_such_row_and_the_words_say_so(self):
+        # Provisional (docs/design/freebsd-stick-backup.md, "How the menu entry works").
+        screen = rd("stick", "freebsd", "loader", "backotter.lua")
+        self.assertNotIn("Back up", screen)
+        hook = rd("stick", "freebsd", "loader", "local.lua")
+        self.assertLess(hook.index('require("backotter")'), hook.index('require, "backotter-backup"'))
+        readme = " ".join(rd("stick", "config-partition", "README.txt").split())
+        self.assertIn('On its first screen press Tab and then s, for the shell. Type menu there, and press Enter. Then '
+                      'choose item 5, "Back up this PC to this stick"', readme)   # (freebsd-menus-qemu.py item5)
+        self.assertRegex(rd("rescue", "src", "app", "strings.rs"), r"s: shell")
+        self.assertIn("alias menu='$BKO_MENU'", rd("stick", "bsd", "console"))
 
     @unittest.skipUnless(LUA, "no Lua here (the image's own is tried in the boot test)")
     def test_the_entry_and_a_loader_without_that_menu(self):
@@ -143,8 +155,10 @@ class Image(unittest.TestCase):
             conf = rd("stick", p, "platform.conf")
             self.assertNotIn("local.lua", conf)
             self.assertNotIn("bko-stick-backup", conf)
-        self.assertRegex(rd("stick", "freebsd", "platform.conf"), r"(?m)^BUILD_FILES=\(.*\bbko-stick-backup local\.lua\)$")
-        self.assertIn("install -m 444 in/local.lua root/boot/lua/", self.build)
+        self.assertRegex(rd("stick", "freebsd", "platform.conf"), r"(?m)^BUILD_FILES=\(.*\bbko-stick-backup\)$")
+        # backotter-backup.lua is one of loader/*.lua, which test_freebsd_boot_screen.py follows into the image.
+        self.assertIn("install -m 444 in/*.lua root/boot/lua/", self.build)
+        self.assertIn("grep -q '^menu.welcome = {' root/boot/lua/menu.lua ||\n    die ", self.build)
 
     def test_w20_the_image_ends_before_the_backups_start(self):
         start = re.search(r"const START: u64 = (\d+) << (\d+);", rd("holt", "src", "stick", "slice4.rs"))

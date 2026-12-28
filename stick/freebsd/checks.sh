@@ -66,6 +66,10 @@ SSH_ASKPASS=/tmp/bko-askpass SSH_ASKPASS_REQUIRE=force ssh -o LogLevel=ERROR \
   -o NumberOfPasswordPrompts=1 "$1@127.0.0.1" "$2" </dev/null 2>&1
 r=$?; rm -f /tmp/bko-askpass; exit $r
 EOF
+# loader-test.lua, which the image doesn't have: BackOtter's boot screen in a made-up loader, with the image's own files.
+base64 -d <<'EOF' | gunzip >/tmp/bko-loader-test.lua
+@LOADER_TEST@
+EOF
 check kernel 'k=$(/usr/libexec/flua /tmp/bko-json.lua /.disk/backotter.json kernel); test "$(uname -r)" = "$k" || { echo "uname -r says $(uname -r), the marker $k"; exit 1; }; echo "$k, as in the marker"'
 check hostname 'test "$(hostname)" = backotter && hostname'
 check rootfs 'set -- $(mount -p | awk "\$2 == \"/\""); echo "$1 $3 $4"; test "$3" = ufs && case $4 in ro|ro,*) ;; *) exit 1 ;; esac && ! touch /.bko-rw-test 2>/dev/null'
@@ -84,6 +88,7 @@ check rescue-tty 'test -x /usr/local/bin/bko-rescue || { echo "no bko-rescue on 
 check rescue-profile 'sh /tmp/bko-rp.sh'
 check dump-schemas 'sh /tmp/bko-ds.sh'
 check holt-features 'sh /tmp/bko-hf.sh'
+check boot-screen '/usr/libexec/flua /tmp/bko-loader-test.lua /boot/lua /boot/images/backotter >/tmp/bko-lt.out 2>&1; r=$?; grep -v "^ok " /tmp/bko-lt.out; exit $r'
 check zfs-no-autoimport 'test "$(sysrc -n zfs_enable)" = NO && ! kldstat -q -n zfs.ko && echo "zfs_enable is NO, zfs.ko not loaded"'
 check ro-boot-graid 'v=$(sysctl -n kern.geom.raid.enable) || exit 1; echo "kern.geom.raid.enable: $v"; test "$v" = 0'
 check geli-module 'geli load || { echo "geli load failed"; exit 1; }; kldstat -q -m g_eli || { echo "geli load ran, no g_eli module"; exit 1; }; echo "geli load: g_eli loaded"'
@@ -94,6 +99,8 @@ check ttyv1-root-shell 'ps -ax -o tt= -o user= -o comm= | awk "\$1 == \"v1\" && 
 check sshd-off-at-boot 'test "$(sysrc -n sshd_enable)" = NO && ! service sshd onestatus >/dev/null 2>&1 && ! ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
 check remote-access '/usr/local/lib/backotter/remote-access >/tmp/ra.out 2>&1 || { tail -n 3 /tmp/ra.out; exit 1; }; out=$(sh /tmp/bko-ssh.sh backotter whoami); test "$out" = backotter || { echo "$out" | tail -n 3; exit 1; }; echo "password login over SSH works"'
 check root-ssh-refused 'out=$(sh /tmp/bko-ssh.sh root "echo logged-in"); case $out in *logged-in*) echo "root logged in"; exit 1 ;; *"Permission denied"*) echo "refused, even with the right password" ;; *) echo "$out"; exit 1 ;; esac'
-check stick-backup-menus 'test "$(kenv -q bko.stick-entry)" = 1 || { echo "the loader has no entry for the backup"; exit 1; }; test -z "$(kenv -q bko.stick-backup)" && grep -q "5) Back up this PC to this stick" /usr/local/lib/backotter/console && test -x /usr/local/bin/bko-stick-backup && echo ok'
+# Only that FreeBSD's own menu, which nobody sees while BackOtter's boot screen works (loader-menu), has the entry.
+check hidden-backup-entry 'test "$(kenv -q bko.stick-hidden-entry)" = 1 || { echo "the menu of FreeBSD, behind the boot screen, has no entry for the backup"; exit 1; }; echo ok'
+check stick-backup-item 'test -z "$(kenv -q bko.stick-backup)" && grep -q "5) Back up this PC to this stick" /usr/local/lib/backotter/console && test -x /usr/local/bin/bko-stick-backup && echo ok'
 check marker 'm=$(/usr/libexec/flua /tmp/bko-json.lua /.disk/backotter.json image_id platform base.os base.release zfs.version "#zfs.features") || exit 1; set -- $m; test "$2" = freebsd && test "$6" -gt 0 && echo "$1 $2 $3 $4 zfs $5 $6 features"'
 check memory 'echo "$(top -b | sed -n "s/^Mem: //p") of $(( $(sysctl -n hw.physmem) / 1048576 )) MB"'

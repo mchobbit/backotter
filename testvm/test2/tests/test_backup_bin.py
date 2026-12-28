@@ -146,7 +146,7 @@ class BuildHolt(unittest.TestCase):
     def test_a_bad_crate(self):
         r = self.run_bh("linux", HOLT_CRATE="stick")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("HOLT_CRATE=stick: holt, rescue or backup", r.stderr)
+        self.assertIn("HOLT_CRATE=stick: holt, rescue, backup or mondo", r.stderr)
 
     def test_the_tree_holds_every_file_the_crate_includes(self):
         """bko-backup's include_str! outside backup/ and holt/ come from stick/config-partition/,
@@ -567,6 +567,14 @@ class RefreshHoltArm64(unittest.TestCase):
         self.built("bko-holt", "netbsd/bko-holt")
         self.note = os.path.join(self.src, "linux-arm64", "bko-holt.build")
         wr(self.note, build_note("linux-arm64/bko-holt\n", H40))
+        # bko-mondo's builds, which either Linux folder takes along.
+        self.mb = os.path.join(self.t, "mondo")
+        for p in ("linux", "linux-arm64"):
+            self.mondo(p)
+
+    def mondo(self, p, commit=H40):
+        wr(os.path.join(self.mb, p, "bko-mondo"), f"{p}/bko-mondo\n", 0o755)
+        wr(os.path.join(self.mb, p, "bko-mondo.build"), build_note(f"{p}/bko-mondo\n", commit))
 
     def built(self, *rels):
         self.builds += rels
@@ -577,17 +585,24 @@ class RefreshHoltArm64(unittest.TestCase):
 
     def run_it(self, *plats):
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-holt.sh"), H40, self.CODE] + list(plats),
-                              env=dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr), capture_output=True, text=True)
+                              env=dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, MONDO_BUILD=self.mb),
+                              capture_output=True, text=True)
 
     def test_named(self):
         r = self.run_it("linux", "linux-arm64")
         self.assertEqual(r.returncode, 0, r.stderr)
         d = os.path.join(self.w, "holt-bin")
         self.assertEqual(rd(os.path.join(d, "SHA256SUMS")),
-                         f"{sha('bko-holt' + chr(10))}  linux/bko-holt\n{sha('linux-arm64/bko-holt' + chr(10))}  linux-arm64/bko-holt\n")
+                         "".join(f"{sha((n if (p, n) == ('linux', 'bko-holt') else f'{p}/{n}') + chr(10))}  {p}/{n}\n"
+                                 for p in ("linux", "linux-arm64") for n in ("bko-holt", "bko-mondo")))
         self.assertEqual(rd(os.path.join(d, "linux-arm64", "SHA256SUMS")),
-                         f"{sha(H40 + chr(10))}  ./COMMIT\n{sha('linux-arm64/bko-holt' + chr(10))}  ./bko-holt\n")
-        self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-holt"])
+                         f"{sha(H40 + chr(10))}  ./COMMIT\n{sha('linux-arm64/bko-holt' + chr(10))}  ./bko-holt\n"
+                         f"{sha('linux-arm64/bko-mondo' + chr(10))}  ./bko-mondo\n"
+                         f"{sha(rd(os.path.join(d, 'linux-arm64', 'holt-mondo')))}  ./holt-mondo\n")
+        self.assertEqual(rd(os.path.join(d, "linux-arm64", "holt-mondo")),
+                         f"commit {H40}\n{sha('linux-arm64/bko-holt' + chr(10))}  /usr/local/bin/bko-holt\n"
+                         f"{sha('linux-arm64/bko-mondo' + chr(10))}  /usr/local/bin/bko-mondo\n")
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "linux"))), ["COMMIT", "bko-holt", "bko-mondo", "holt-mondo"])
         # A later refresh of the others keeps its line.
         self.assertEqual(self.run_it("netbsd").returncode, 0)
         self.assertIn("  linux-arm64/bko-holt\n", rd(os.path.join(d, "SHA256SUMS")))
@@ -705,6 +720,54 @@ class BinInstall(unittest.TestCase):
     def test_usage(self):
         self.assertEqual(self.install("../x").returncode, 2)
         self.assertEqual(self.install("a", "b").returncode, 2)
+
+
+@unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
+class BinInstallProfile(unittest.TestCase):
+    """stick/bko-bin-install.sh and the profile that each rustic-bko.digest names, as
+    build-round.sh writes it.  On a host with no bko-bin and no images/ yet: no flock or GNU cp."""
+
+    # (the host-side builds' lines go on after the profile: a blank, or cargo's settings)
+    RELEASE = {"linux": "profile release ", "linux-arm64": "profile release ", "dragonfly": "profile release ",
+               "freebsd": "profile release", "illumos": "profile release", "omnios": "profile release", "haiku": "profile release"}
+    CARGO_FAST = "profile fast CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16"
+
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-bin-profile-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def install(self, env=None, **lines):
+        """A round of RELEASE's platforms, LINES' ones with another profile line, installed."""
+        r, sums = os.path.join(self.t, "roundrel19", "bin"), ""
+        for p, line in dict(self.RELEASE, **lines).items():
+            for n, text in (("restic-bko", "x"), ("rustic-bko", "y"), ("restic-bko.digest", "go version go1.26.10 linux/amd64\n"),
+                            ("rustic-bko.digest", f"rustic-bko {p}, native\nsources 1 2\n{line}\ndigest 3\n")):
+                wr(os.path.join(r, p, n), text)
+                sums += f"{sha(text)}  ./{p}/{n}\n"
+        wr(os.path.join(r, "SHA256SUMS"), sums)
+        e = {k: v for k, v in os.environ.items() if k != "BKO_ALLOW_FAST_PROFILE"}
+        return subprocess.run([BASH, os.path.join(STICK, "bko-bin-install.sh"), "rel19"],
+                              env=dict(e, BKO_WORK=self.t, **(env or {})), capture_output=True, text=True, timeout=120)
+
+    def test_a_release_round_is_taken(self):
+        r = self.install()
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        self.assertEqual(sorted(p for p in os.listdir(os.path.join(self.t, "bko-bin")) if p.islower()), sorted(self.RELEASE))
+
+    def test_a_fast_one_is_refused_with_its_platforms(self):
+        for lines, names in (({"freebsd": "profile fast", "haiku": "profile fast"}, "freebsd haiku"),
+                             ({"linux": self.CARGO_FAST}, "linux")):
+            with self.subTest(names=names):
+                r = self.install(**lines)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(f"a rustic-bko of the fast profile for {names}: build the round again", r.stderr)
+                self.assertEqual(os.listdir(self.t), ["roundrel19"])
+
+    def test_the_users_override(self):
+        r = self.install({"BKO_ALLOW_FAST_PROFILE": "1"}, haiku="profile fast")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WARNING: a rustic-bko of the fast profile for haiku: taken anyway", r.stderr)
+        self.assertTrue(os.path.exists(os.path.join(self.t, "bko-bin", "haiku", "rustic-bko")))
 
 
 class BundleCheck(unittest.TestCase):

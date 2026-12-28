@@ -16,7 +16,8 @@ filesystem the running system has mounted from the disk, and stops, before
 changing anything, if the disk holds a filesystem that isn't mounted.  Not
 covered: the other BSDs, illumos and Haiku, which need their own rescue
 images, and btrfs subvolumes or ZFS datasets that aren't mounted.  FreeBSD
-has a lane of its own on the A100 ("FreeBSD: the a100-bsd lane" below).
+has a lane of its own on the A100 ("FreeBSD: the a100-bsd lane" below),
+which the X13 can borrow for MidnightBSD ("MidnightBSD (G7)" there).
 
 An encrypted install needs its passphrase, in plain text with no final
 newline (`printf '%s'`), in `backshot1/keys/disk-passphrase` on the backup
@@ -35,6 +36,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
+| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 125 GB Lexar stick, `5403529639613871`, since 2026-12-28) | yes |
 | `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
@@ -607,16 +609,41 @@ only that one is saved for `plan` and `phase2`.  It pings the network of the ins
 to a /22 (a TP-Link Deco's 192.168.68.0/22), only the address's own /24 on a
 wider one.  `BS1_PREFIX=192.168.1` says which /24 instead.
 
-The stick's sshd takes `backotter` alone, and after a few tries as root (the
+The stick's sshd takes `backotter` alone.  After a few tries as root (the
 driver looking for the installed system under its names) it drops every
-connection from the controller for up to 20 s: "Connection reset by peer", ssh
-exit 255 (g3, 2026-12-13).  So `find-rescue` and `reboot` don't try root once
-the network is known, and a step that finds the stick silent asks it again
-every 20 s, three times, before it stops.  `reboot` asks root once, and only
-when the stick isn't what answers at its address: it restarts whichever of
-the two systems is up, by what it is (the stick's marker and the internal
-disk), the installed system as `restart` does; with neither it restarts
-nothing (FreeBSD lane: "Known gaps").
+connection from the controller for 15 to 20 s: "Connection reset by peer" or
+"Connection closed by ADDRESS port 22", ssh exit 255 (g3, 2026-12-13 and
+2026-12-27).  The driver does three things about it:
+
+- **It asks the stick first.**  Once `find-rescue` has saved the stick's
+  address, each step first asks that address as `backotter`, until `reboot`
+  restarts the stick or a step finds the installed system up.  If the stick
+  answers, with its marker and the testbed's internal disk, the step doesn't
+  try root.  If not, it looks for the installed system as before.  A stick
+  booted by hand later is still found: `find-rescue`, or the first step that
+  reaches it, puts it first again.  Two files in the state folder keep this:
+  `stick-last` (don't ask the stick first) and `rescue-gone` (the stick was
+  restarted, so the installed system may have its address by now, and is
+  looked for there too).  Only a stick that `find-rescue` or `wait-install`
+  finds clears `rescue-gone`: a step may have reached one that was still
+  shutting down.  `find-rescue` doesn't try root once the network is known.
+- **It asks a stick that refuses again**, every 20 s, three times, and says
+  so.  That goes for every command that reads, copies files or tidies up on
+  the stick.  It only does so when ssh's own log (`LogLevel=DEBUG1`) proves
+  that the connection was dropped before the login, so nothing had run.  With
+  a login in the log, or no proof either way, the step stops as it would have.
+  You see ssh's errors, but not the rest of that log.
+  A command's input is made afresh for each try, and the internal disk is
+  checked again after each wait.  The check before each step
+  (`machine_check`) and `reboot` also ask again when nothing answers at all.
+- **It sends some commands once only**, whatever ssh says: phase 2's restore,
+  the start of a bootstrap, `format-lane`, the ZimaOS backup and the stick's
+  reboot.
+
+`reboot` asks root once, and only when the stick isn't what answers at its
+address: it restarts whichever of the two systems is up, by what it is (the
+stick's marker and the internal disk), the installed system as `restart`
+does; with neither it restarts nothing (FreeBSD lane: "Known gaps").
 
 ## The hands-free cycle
 
@@ -644,10 +671,12 @@ Then:
     backshot1 --on x13 cycle NAME COUNT --erase-serial SERIAL [--reformat MOUNT=TYPE]...
 
 does COUNT rounds of `to-stick`, `plan`, `phase2`, `reboot`, `wait-host` and
-`verify`, and stops at the first failure.  `--phase1` in place of NAME takes
-a new backup first, with `phase1 --detach`, and the rounds restore that run
-(the refusals below then read its baseline).  `--erase-serial`, the internal
-disk's serial number from the conf, is the authorization that
+`verify`, and stops at the first failure.  After each `verify`, passed or
+failed, it does `save-run` ("A run's copy on the controller"): a copy that
+fails is a warning, and the round's result stands.  `--phase1` in place of
+NAME takes a new backup first, with `phase1 --detach`, and the rounds restore
+that run (the refusals below then read its baseline).  `--erase-serial`, the
+internal disk's serial number from the conf, is the authorization that
 clicking Done gives by hand: this erases that disk, COUNT times.  The boot
 entry is `bs1-to-stick`'s "BKO rescue", made again each round (it deletes
 any left over) and deleted again by each round's `reboot`, and the restore
@@ -2612,7 +2641,8 @@ and 15.2 on 2026-12-19 (`tools-20261218b-152`, the 15.1-based stick):
 | `ufs` | none | PASS, `cycle` | 52,837 | `freebsd-15.2-20261219-065200` |
 | `zfs-bootpool-geli` | drive (family F), typed once at the install's first boot | PASS, `cycle` | 52,854 | `freebsd-15.2-20261219-083232` |
 
-**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000, keyed:
+**Hardware.**  The FreeBSD stick (`STICK_SERIAL` 20240418000000 for these runs; since
+2026-12-27 a 58 GB PNY, 07188A90D1861099, not yet booted; keyed:
 `backotter@` by key, root by `mdo`) and the lane drive, a 128 GB PNY USB
 2.0 stick (`LANE_SERIAL` 0719940DA82A3D44), GPT + UFS2 labelled `BS1BSD`,
 in one of the A100's own ports: the card reader it replaced, behind the
@@ -2888,6 +2918,81 @@ since 2026-12-19; 15.1's with `--release 15.1` or `FREEBSD_RELEASE=15.1`).
 freebsd-bootstrap-qemu.sh alone) installs with `--stock-esp` and checks
 the ESP is in no fstab line and not mounted.
 
+### MidnightBSD (G7)
+
+MidnightBSD 4.1.0 on the same lane: `midnightbsd-bootstrap.sh`
+(testvm/realworld/), run on the FreeBSD stick.  Its conf is
+`x13-bsd.conf` (`--on x13-bsd`): the X13, with the A100 lane's
+stick moved over and a drive of its own.  **Rehearsed in QEMU only**
+(2026-12-27); results and what is open: docs/design/midnightbsd.md,
+"BackShot1 on the X13 (G7)".  **For the first run, follow "The run" there**:
+the person's steps, what must hold before anything is erased, how to stop.
+The X13 has the user's own FreeBSD, and no script checks for that.
+
+**The media, once.**  No MidnightBSD medium installs 4.1.0, so
+`testvm/midnightbsd/make-dist.sh FROM_DIR OUT_DIR` builds the installer's
+sets from the release's commit, with its own release Makefile, in a
+throwaway boot of the `midnightbsd41` guest (on a farm host).  OUT_DIR's
+`*.txz`, `MANIFEST`, `source` and `SHA256SUMS` go in
+`TOOLS_DIR/midnightbsd/media/`; `stage` or `stage --rescue` puts them on
+the drive.
+
+On Bigfoot, `~/backotter-work/midnightbsd-x13/` has it all (its `MANIFEST`):
+`tools/` is TOOLS_DIR, `tool-root/` is TOOL_ROOT.
+
+**An install.**  LAYOUT is `zfs` or `ufs`, each as MidnightBSD's own
+installer lays it out; it ERASES the disk.  With `K` and `s1` as for
+FreeBSD above:
+
+    export BS1_STATE=~/backotter-work/midnightbsd-x13/state   # not x13.conf's
+    bs() { testvm/realworld/backshot1/backshot1 --on x13-bsd "$@"; }   # from the repository's root
+    bs find-rescue                         # after the F12 boot of the stick
+    bs format-lane 5403529639613871             # shows the drive; with --yes it ERASES it (once, for a new drive)
+    bs stage --rescue TOOLS_DIR            # this machine's bs1.conf, the script, the sets
+    B=/mnt/bs1-backup/backshot1 R=$(cat $BS1_STATE/rescue-ip)
+    export BS1_HOST=$R                     # the installed system has the same MAC, so mostly the same address
+    s1 backotter@$R "mdo sh $B/midnightbsd/midnightbsd-bootstrap.sh 214532A60C34 LAYOUT $B/midnightbsd/media $B/keys x13"
+    s1 backotter@$R 'mdo cat /var/run/backotter/midnightbsd-install.exit'   # until it holds 0
+    s1 backotter@$R 'mdo tail -n 3 /var/run/backotter/midnightbsd-install.out'   # BKO-MIDNIGHTBSD-INSTALL-OK
+    bs reboot                              # BootNext: the new "MidnightBSD" entry
+    bs wait-host
+    bs adopt                               # installs packages by mport: needs the internet
+    bs restart                             # the second boot writes /etc/host.conf anew: before
+                                           #   the backup, or verify finds it changed
+    bs tools --from TOOL_ROOT              # a new drive has no tool root
+    bs stage TOOLS_DIR
+    bs preflight                           # UNLOCK=none
+    bs phase1                              # RUN=midnightbsd-4.1.0-STAMP
+    bs cycle RUN 1 --erase-serial 214532A60C34
+
+What differs from FreeBSD:
+
+- The NVMe disk is `nvd0` on the installed system and `nda0` on the stick.
+- Packages are mport's.  mDNS is the base system's `mdnsd`; its ipfw rules
+  don't let mDNS queries in, so `x13.local` may not answer: keep
+  `BS1_HOST` (should the router give the installed system another address,
+  look it up by its MAC).
+- The stick's tool root is FreeBSD 15's bash and python3, which MidnightBSD
+  can neither build nor run.  `bs1-tools` there keeps a whole one that is
+  on the drive, and otherwise asks for `backshot1 tools --from DIR`.
+- The script's header lists where the install differs from what a person at
+  MidnightBSD's installer gets.
+
+**Known gap (ZFS).**  rustic-bko loses one thing here: a file whose `uarch`
+flag is off on ZFS comes back with it on.  It records "no flags" only where
+it can tell the file is on ZFS; BackShot1 backs up through nullfs mounts,
+and there it asks by an ioctl that OpenZFS 2.1 doesn't have (ENOTTY).  On
+FreeBSD 15 the ioctl answers.  `adopt` leaves two such files, the host
+key and its `.pub`, so `verify` on `zfs` FAILs on those two until the fork
+is fixed.  They are not in the churn list, on purpose.
+
+**Rehearsal.**  `bs1-qemu-bsd.py --layouts midnightbsd-zfs` (or
+`midnightbsd-ufs`) `--tool-root DIR`, with `MIDNIGHTBSD_MEDIA` (default
+`~/backotter-work/midnightbsd-dist/`) holding the sets.  Such a run has an
+Intel network port (e1000e).  `bs1-qemu-x13.py IMG MEDIA_DIR TOP WORK_DIR`
+does the X13's whole run, on a disk that holds a FreeBSD like the user's; TOP
+is the directory with `tools/` and `tool-root/`.
+
 ## Network repository
 
 A testbed's drive is a partition of its rescue stick, too small for the
@@ -2968,8 +3073,9 @@ is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
 more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
 the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
-found before the first boot, which nothing can make again): `save-run NAME`
-after a restore adds it to the copy, and `put-run` leaves it here.
+found before the first boot, which nothing can make again): `cycle` adds it to
+the copy after each `verify`, passed or failed; after a restore by hand,
+`save-run NAME` does.  `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
 
@@ -4142,12 +4248,14 @@ files to 0600, cupsd's two cache directories and, in an overlay,
 `printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
 systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
 grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
-for sure), and the rules that were there (`/boot`'s labels by load's
-`setfiles`, `/tmp`'s at a first boot, `btrfs.compression`, the overlays'
-origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
+for sure), and the rules that were there (a label in `/boot` that load's
+`setfiles` made the policy's, `/tmp`'s at a first boot, `btrfs.compression`,
+the overlays' origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
 `/.autorelabel` in it was relabelled by the boot after the restore, so another
 label alone is expected there, but not none or `unlabeled_t`, nor under `/boot`
-another type than the policy's there.  The comparison counts what it expected
+another type than the policy's there.  Where no such relabel ran, a path in
+`/boot` or `/etc/kernel` that had no label in the baseline must have none (user,
+2026-12-27), as in HoltTest1's judge.  The comparison counts what it expected
 (`metadata: ...`).  In the 122 pairs of manifests kept from 2026-11-16 to
 2026-12-21 nothing else had moved, but for the `btrfs.compression` of one Aeon
 baseline without flags (below).  A new one is a fault until its writer is
@@ -4238,14 +4346,26 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
-**It is a note to the restore so far: it has never run on a real machine**, so
-what it finds, or that it couldn't be made, is printed, again among the
-restore's last lines, and stops nothing there.  `verify` reads `strict.txt`: an
-entry `restored wrong` (below) is a failed check, and anything else it found,
-or that it couldn't be made, was left out or isn't there, is said, again just
-before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
+**It is a note to the restore so far**: what it finds, or that it couldn't be
+made, is printed, again among the restore's last lines, and stops nothing
+there.  `verify` reads `strict.txt`: an entry `restored wrong` (below) is a
+failed check, and anything else it found, or that it couldn't be made, was
+left out or isn't there, is said, again just before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
 difference, or none being made, fail the restore, before the boot loader is
 redone.
+
+It has run on a real machine three times, all on the A100 (Linux, UEFI,
+LUKS2, ext4), and neither it nor the layout comparison (below) found a
+difference:
+
+- MX Linux 25.4, `debian-13-20261225-091458` (docs/design/mx.md);
+- Mageia 10 with `--luks`, `mageia-10-20261226-202611`
+  (docs/design/mageia.md, "What F21 found");
+- LMDE 7, `linuxmint-7-20261227-055550` (docs/design/lmde.md).
+
+Both become `check` after one clean btrfs run and one clean ZFS or FreeBSD
+run (the user, 2026-12-27): a false difference under `STRICT=check` leaves a
+machine that can't boot.
 
 The source keeps running between its baseline and its backup, a minute or
 more, and what it changed meanwhile is no fault.  The snapshot's own metadata
@@ -4288,9 +4408,10 @@ disk `--grow`.  The attempt's record is `layout-compare.txt`; of a value over
 500 characters it has only the part around the first difference, marked
 `(cut: ...)`, and the two dumps have the whole.
 
-**It is a note so far: it has never run on a real machine**, so what it finds,
-or that it couldn't be made, is printed, again just before the `RESULT`, and
-stops nothing.  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
+**It is a note so far**: what it finds, or that it couldn't be made, is
+printed, again just before the `RESULT`, and stops nothing.  Its clean runs on
+real machines, and when it becomes `check`, are the strict comparison's
+(above).  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
 check.
 
 `judge.py` knows what two boots of one virtual machine may differ in.  A real

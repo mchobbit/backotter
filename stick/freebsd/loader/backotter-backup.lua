@@ -1,6 +1,11 @@
--- BackOtter rescue stick (FreeBSD): the loader menu's entry "Back up this PC
--- to this stick" (docs/design/freebsd-stick-backup.md).  /boot/lua/loader.lua
--- loads this file, after loader.conf and before the menu, on BIOS and UEFI.
+-- BackOtter rescue stick (FreeBSD): the entry "Back up this PC to this stick"
+-- in FreeBSD's own menu (docs/design/freebsd-stick-backup.md, "How the menu
+-- entry works").  local.lua loads this file, after loader.conf and before the
+-- menu, on BIOS and UEFI.
+--
+-- Normally nobody sees that menu: BackOtter's boot screen comes in its place
+-- and has no such entry (provisional; the user decides whether it gets one).
+-- FreeBSD's menu comes when the boot screen can't.
 --
 -- The entry boots the same system with bko.stick-backup=1 in the kernel's
 -- environment, which BackOtter's console reads (stick/bsd/console).  The
@@ -46,7 +51,8 @@ local ok, why = pcall(function()
 		return good and all or entries()
 	end
 	loader.setenv("loader_menu_multi_user_prompt", "BackOtter rescue")
-	loader.setenv("bko.stick-entry", "1")	-- For checks.sh: the entry is there.
+	-- For checks.sh: the entry is in FreeBSD's menu.  Not that anybody sees it.
+	loader.setenv("bko.stick-hidden-entry", "1")
 end)
 if not ok then
 	print("BackOtter: no menu entry for the backup: " .. tostring(why))

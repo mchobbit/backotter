@@ -298,6 +298,11 @@ These look like such differences, but aren't:
 - **On some BIOS PCs, FreeBSD's loader asks for the PC's own disk passphrase
   before our menu.**  That comes from how the loader is built.  Whether ours
   can be built without it must be tried.  It is in section 4.
+- **The first menu of the FreeBSD stick has no row for a backup; the Linux
+  stick's has one.**  Provisional, user to decide.  FreeBSD's own menu has the
+  row, but BackOtter's boot screen normally comes in its place.  There a backup
+  starts from item 5 of the console's menu, which both sticks have.  No promise
+  is about where a backup is started.
 - **FreeBSD can't set a whole disk read-only as Linux does.**  N1 is about the
   result, and the lab measured no writes.
 - **No plain-text restore program on FreeBSD.**  Both sticks have bko-rescue.

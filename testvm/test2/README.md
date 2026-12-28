@@ -21,7 +21,7 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [+json] [+reformat]` | the due HoltTest cells | one line |
 | `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
 | `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
-| `HoltTest2All` | all 118 sources and their 27 variant cells (7 of them `+reformat`, 7 `+rescue`, 2 `+json`), fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2All` | all 119 sources and their 27 variant cells (7 of them `+reformat`, 7 `+rescue`, 2 `+json`), fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `HoltTest2 G+rescue` | bko-rescue restoring on the serial console of a real rescue image (docs/design/rescue-tui.md, "The +rescue cells": debian13, freebsd15, netbsd11, openbsd8, dragonfly6, omnios60, haiku6), fresh | runs them anyway |
 | `HoltTest2 G+json` | the rebuild and the verify again with `load --json`, held to the text run (docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli), fresh | runs them anyway |
@@ -42,10 +42,11 @@ gives it its golden plan (a source with no corpus dump is a golden_plans
 failure).
 So too, since 2026-11-18, alpine324-uefi, alpine324-lvm, alpine324-luks,
 openbsd8-crypt and truenas25-mirror: GuestTest2 guests, no HoltTest2 sources until
-their dumps are in holt/tests/corpus (its README, "Adding a source").  So too, since 2026-12-02, qubes43:
-a GuestTest2 guest (a console probe: `guest/probe-qubes.sh`, the check boot of
-qubes.md; `--try` and the update round never), no HoltTest2 source until a HoltTest1
-run's dump.  uc24-fde is in neither yet: it needs a vm-run-options with its TPM and
+their dumps are in holt/tests/corpus (its README, "Adding a source").  qubes43
+is a GuestTest2 guest since 2026-12-02 (a console probe: `guest/probe-qubes.sh`, the
+check boot of qubes.md; `--try` and the update round never) and a HoltTest2 source since
+2026-12-27 (kind `offline`, on /bkoscratch; first PASS that day).
+uc24-fde is in neither yet: it needs a vm-run-options with its TPM and
 variables and ht1.sh's same-machine boot (ubuntu-core.md U6).
 
 `WORD All` is the same as `WORDAll`, and `HoltTest2 D` or `HoltTest2 2D` the same as
@@ -275,7 +276,8 @@ bko-rescue it tests; not where that one's newest run is a FAIL with the harness,
 and image as they are now (a FAIL on one host stops it on every host with the same image, though
 each made its own one-time rescuer), or its launcher or driver has changed since too.  Any code change
 makes it due (`holt:pair`), as ImgTest2 wants a PASS of an image's own two; a new image alone
-leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
+leaves it soft-stale.  All seven take ~62 gm; SweepTest2 has them too, since
+2026-12-27 (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
 2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
 follows its guest's golden plan after a code change, as `+bigger` does, and runs too
 (`holt:protocol`) when git can't show the change or it is of load --json's own files
@@ -319,7 +321,7 @@ runs.  A fresh word's cells always run.  `T2_GATE_ADOPT=0` in the shell that sta
 The loops also check that an upgrade keeps deduplicating (SPEC3 2's snapshot identity): each
 tool's new build and an old one must cut every file into the same blobs.  loop.sh takes the old
 one from the host, per tool (`old_build`): the newest from before the one under test that isn't
-the same binary, of the sets bko-bin has been (`bko-bin`, Chopin's `bko-bin.prev-*`), else of the
+the same binary, of the sets bko-bin has been (`bko-bin`, each host's `bko-bin.prev-*`), else of the
 host's rounds.  The row's `meta.loop` has the sha256 of both (`new`, `old`, the old one's path
 too).  A host with none has a SKIP need for it (`sparse-xfs/old-restic`), which isn't counted as
 a PASS and fails nothing; the row's note and the report's line say so (`no older restic-bko on
@@ -366,9 +368,6 @@ notes what is held.  A hold is independent of the specs, so a guest's spec, limi
 or class entries landing later don't undo it.  `T2_UNHOLD=GUEST[,GUEST...]` (or `all`) in
 t2's environment runs a held guest's cells anyway, for its owner.  To undo a hold, delete
 its line (an empty `guests`, or no file, holds nothing); `t2 self-test` checks the file.
-Since 2026-11-18 it holds slackware15 and slackware15-uefi: another session's guests, in
-progress, whose HoltTest2 FAILs made stop-os linux skip the other Linux cells (HoltTest2All
-t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes land.
 
 ## A check that went: needs-gone.json
 
@@ -488,7 +487,8 @@ the row (`extra.skipped`, `extra.ignored`), their counts into the report, with w
 the layer's last PASS (in HoltTest2's report, whose fast gate it is, in short with the cell's
 reasons).  docs/design/holt-json.md, which `the_spec_lists_every_code` compares holt's codes with,
 is COMMIT_SCOPE's too: the copies' commit's is put into the copy, and
-`BKO_HOLT_NEED_SPEC=1` fails the test without it.  With `holt/src/load/codes.rs` uncommitted, which
+`BKO_HOLT_NEED_SPEC=1` fails the test without it.  mondo/'s sources and layout fixtures, which
+holt/tests/mondo_layouts.rs reads, are too: a mondo test that finds none FAILs the layer.  With `holt/src/load/codes.rs` uncommitted, which
 a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
 count (`valid: false`).
 
@@ -702,7 +702,8 @@ up to the allowance, don't count toward that rule; what it writes over the allow
 every other cell's bytes, do.  holt:kdelinux has 38 GB, est. from its HoltTest1 disk peaks (30.15
 and 30.08 GB, 2026-12-12), for the same reason.  holt:vanilla3 has 36 GB: it runs on /bkoscratch
 (holt_disk_mode) and writes ~30 GB a run (29.57 and 29.98 GB measured, 2026-11-17), so
-without it any HoltTest2 with vanilla3 stopped every later start.  The stop's words and the
+without it any HoltTest2 with vanilla3 stopped every later start.  holt:qubes43 has 72 GB: it
+writes 59.1 to 59.7 GB a run (measured 2026-12-27), on /bkoscratch too.  The stop's words and the
 report's budget line still give the true total, the line adding how much of it was allowed.
 
 The report has a line per cell (ran or skipped, verdict, rule, why, gm, GB, host,
@@ -820,7 +821,7 @@ seeded rows).
 ## Stand-ins until later pieces
 
 Until M1 affected.sh v1 serves the carry rule and any holt code change outside
-`plan_visible` reaches all 118 sources; until G2 a judge change makes cells due
+`plan_visible` reaches all 119 sources; until G2 a judge change makes cells due
 (`policy.judge_change`); until H3 `+close` is refused, variants run as runs of their
 own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 

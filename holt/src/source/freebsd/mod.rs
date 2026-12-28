@@ -1605,15 +1605,16 @@ impl<'a> Opener<'a> {
         let os = tree::os_release(&self.tree).or_else(|e| refuse("system_unknown", e))?;
         let get = |k: &str| os.get(k).unwrap_or("").to_string();
         let (id, version, name) = (get("ID"), get("VERSION_ID"), get("PRETTY_NAME"));
-        // (Those that start as FreeBSD does; `supported` says which count.
-        // MidnightBSD is here on purpose, for the next step, though the usage
-        // doesn't name it: it is refused by its name until `supported` has it.)
-        let known = ["freebsd", "ghostbsd", "hardenedbsd", "midnightbsd"].contains(&id.as_str());
+        // (`supported` says which versions count.  It has MidnightBSD too, which
+        // bko-holt dumps when it runs there; dumping it from the stick wasn't
+        // built or tried, so it is refused by its name here:
+        // docs/design/freebsd-stick-backup.md, section 5.)
+        let known = ["freebsd", "ghostbsd", "hardenedbsd"].contains(&id.as_str());
         if !known || !crate::osrel::supported(&id, &version) {
             return refuse(
                 "unsupported_system",
                 format!(
-                    "this PC's system is {} (ID={id}, VERSION_ID={version}): bko-holt doesn't back up this one",
+                    "this PC's system is {} (ID={id}, VERSION_ID={version}): the rescue stick doesn't back up this one",
                     if name.is_empty() {
                         "of an unknown name"
                     } else {

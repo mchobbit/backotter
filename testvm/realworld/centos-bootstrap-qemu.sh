@@ -819,7 +819,7 @@ CONF
 #!/bin/bash
 # centos-bootstrap-qemu.sh's ssh for backshot1: to this run's VM alone.
 a=("\$@") i=0
-while [[ \${a[i]:-} == -[oi] ]]; do i=\$((i + 2)); done
+while [[ \${a[i]:-} == -[oiE] ]]; do i=\$((i + 2)); done
 case \${a[i]:-} in
 root@127.0.0.1 | backotter@127.0.0.1) echo "\${a[i]}" >>"$DRV/ssh-calls.log"; exec "$ssh" -F "$DRV/ssh_config" "\$@" ;;
 esac

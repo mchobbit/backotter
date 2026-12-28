@@ -44,7 +44,10 @@ export PATH
 # printf: dash's echo would read a mount point's backslashes.
 say() { printf 'release-drive: %s\n' "$*"; }
 
-if [ "$(uname -s)" = FreeBSD ]; then
+# MidnightBSD's tools are FreeBSD's.
+os=$(uname -s)
+[ "$os" != MidnightBSD ] || os=FreeBSD
+if [ "$os" = FreeBSD ]; then
     lane=/dev/ufs/$L
     # The provider behind the label (da1p1), from glabel; the drive may have
     # been mounted by either name.
@@ -198,7 +201,7 @@ sync
 # Nothing else on the drive's disk: another partition mounted (a removable
 # drive's mounts go first; the rescue disk's /cdrom stays), swap, a mapped or
 # opened volume, or a file system the kernel still has.
-if [ "$(uname -s)" != FreeBSD ]; then
+if [ "$os" != FreeBSD ]; then
     for d in $devs; do
         # The disk under it, through any mapping (lsblk -s: its parents).
         disk=$(lsblk -nrso NAME,TYPE "$d" 2>/dev/null | awk '$2 == "disk" { print $1; exit }')

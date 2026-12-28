@@ -1924,12 +1924,11 @@ fn a_dataset_mounted_by_hand_stops_the_export() {
     }
 }
 
-/// MidnightBSD is refused by its name for as long as `osrel` doesn't have it.
+/// MidnightBSD is refused by its name, though `osrel` has it: bko-holt dumps it
+/// when it runs there, not yet from the stick.
 #[test]
 fn midnightbsd_is_refused_by_name() {
-    if crate::osrel::supported("midnightbsd", "4.1") {
-        return;
-    }
+    assert!(crate::osrel::supported("midnightbsd", "4.1"));
     let mut m = ufs_pc();
     let mut f = system(UFS_FSTAB);
     f[3].1 = "NAME=MidnightBSD\nID=midnightbsd\nVERSION_ID=4.1\nPRETTY_NAME=\"MidnightBSD 4.1\"\n"

@@ -1,14 +1,15 @@
 """gate:holt beside its cargo steps (test_gate has those): what holt's tests left unchecked, read,
 judged, kept and compared with the last PASS (t2lib/gate_judge_holt.py), and its two files of
 docs/ put into the copy as a commit has them (gate.put_committed, for real, on this machine):
-bko-holt's JSON protocol, so that the_spec_lists_every_code checks, and the audit ledger.  No
-host needed.
+bko-holt's JSON protocol, so that the_spec_lists_every_code checks, and the audit ledger; and what
+holt/tests/mondo_layouts.rs reads of mondo/.  No host needed.
 
 Fixtures (tests/fixtures/holt_gate/): a cargo test's output on Cinqcent at ebffdefd2 (2026-12-23),
 cut to its heads and results, every ignored test, every test that checked nothing, and a few more;
 and the ignored tests that pin a bug, run there the same day, cut to their results.  How those are
 judged is test_gate_holt_pins.py's."""
 
+import hashlib
 import json
 import os
 import re
@@ -27,7 +28,8 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
-from t2lib import AUDIT_LEDGER, COMMIT_SCOPE, HOLT_SPEC, RESCUE_SCAN, SCOPE, copies, gate, hostrun, keys  # noqa: E402
+from t2lib import (AUDIT_LEDGER, COMMIT_SCOPE, HOLT_SPEC, MONDO_READ, RESCUE_SCAN, SCOPE, copies, gate, hostrun,  # noqa: E402
+                   keys)
 from t2lib import gate_judge_holt as judge  # noqa: E402
 import test_gate as tg  # noqa: E402 - its fakes and facts
 import test_gate_rescue as tgr  # noqa: E402 - its I/O that counts, on this machine
@@ -103,6 +105,22 @@ class Sources(unittest.TestCase):
             self.assertIsNotNone(body, t)
             self.assertRegex(body.group(2), r"\b(skip::skip|skip_unless)\(", t)
 
+    def test_the_mondo_tests_read_what_is_keyed_and_put_there(self):
+        """And say so where it isn't there, which fails the layer: none is in SKIPS_OK."""
+        text = self.src["holt/tests/mondo_layouts.rs"]
+        self.assertEqual(re.findall(r'"\.\./(mondo/[^"]+)"', text), [MONDO_READ[1], MONDO_READ[0]])
+        self.assertEqual(text.count("is_dir() {\n        skip::skip("), 2)
+        self.assertNotIn('println!("skipped', text)
+        for t in re.findall(r"#\[test\]\nfn (\w+)", text):
+            self.assertNotIn(t, judge.SKIPS_OK["cargo-test.log"])
+        names = re.search(r"const NAMES: \[&str; \d+\] = \[(.*?)\];", text).group(1).replace('"', "").split(", ")
+        files = {f"{MONDO_READ[1]}/{n}.{x}" for n in names for x in ("json", "plan")}
+        pats = [p[len("tree:"):] for p in gate.layer_entry(gate.load_layers(REPO), "holt")["harness"] if p.startswith("tree:mondo/")]
+        have = [p for p in tg.repo_source().files() if any(keys.glob_re(x).match(p) for x in pats)]
+        self.assertEqual({p for p in have if not p.startswith(MONDO_READ[0] + "/")}, files)
+        self.assertIn("mondo/src/lib.rs", have)
+        self.assertIn("mondo/src/layout/fs.rs", have)      # (it takes a file of holt's)
+
     def test_the_spec_test_is_the_one_the_script_asks_for_or_leaves_out(self):
         name = judge.SPEC_TEST.rsplit("::", 1)[-1]
         codes = self.src[gate.HOLT_CODES]
@@ -129,7 +147,7 @@ class Sources(unittest.TestCase):
         e = gate.layer_entry(gate.load_layers(REPO), "holt")
         self.assertIn({"path": "~/backotter-work/bko-bin/linux/rustic-bko", "need": True}, e["host_inputs"])
         self.assertIn("$HOME/backotter-work/bko-bin/linux/rustic-bko", call)
-        sticks = [p for p in e["harness"] if p.startswith("stick/")]
+        sticks = [p for p in e["harness"] if p.startswith("stick/layer/")]
         self.assertEqual(sorted(sticks), sorted("stick/layer/usr/local/bin/" + n for n in set(re.findall(
             r'join\("(bko-(?!holt)[a-z-]+)"\)', rs))))
         warm = tg.read_file(os.path.join(REPO, "testvm", "holt-warm"))
@@ -160,12 +178,49 @@ class Inputs(unittest.TestCase):
                 self.assertEqual([p for p in pats for q in mine if keys.glob_re(p).match(q)], [], f"{fam}:{n}")
 
 
+    def test_every_file_holts_tests_read_beside_holt_is_keyed(self):
+        """The rescue images' checks.sh and Test2's sources (golden_plans.rs), and mondo/ (mondo_layouts.rs)."""
+        src = tg.repo_source()
+        key = lambda s: resolve(s).key  # noqa: E731
+        was, holds = key(src), "testvm/test2/holds.json"
+
+        class Edited:
+            def __init__(self, path, data):
+                self.path, self.data = path, data
+
+            def __getattr__(self, name):
+                return getattr(src, name)
+
+            def read(self, path):
+                return self.data if path == self.path else src.read(path)
+
+            def sha256(self, path):
+                return hashlib.sha256(self.data).hexdigest() if path == self.path else src.sha256(path)
+        for p in ("stick/illumos/checks.sh", "stick/haiku/checks.sh", holds, "mondo/src/layout/fs.rs", MONDO_READ[1] + "/deb.json",
+                  MONDO_READ[1] + "/rlvm.plan"):
+            self.assertNotEqual(key(Edited(p, src.read(p) + b"\n")), was, p)
+        for p in ("stick/linux/checks.sh", "mondo/README.md", MONDO_READ[1] + "/README", MONDO_READ[1] + "/deb/README"):
+            self.assertEqual(key(Edited(p, b"x\n")), was, p)                           # none of them reads it
+        classes = json.loads(src.read("testvm/test2/classes.json"))
+        for part, same in (("holt", False), ("stic", True)):
+            c = dict(classes, **{part: dict(classes[part], new=1)})
+            self.assertEqual(key(Edited("testvm/test2/classes.json", json.dumps(c).encode())) == was, same, part)
+
+    def test_the_file_systems_tools_are_keyed(self):
+        h = gate.layer_entry(gate.load_layers(REPO), "holt")["host"]
+        for p in ("f2fs-tools", "jfsutils", "nilfs-tools"):
+            self.assertIn("pkg:" + p, h)
+
+
 class FromACommit(unittest.TestCase):
-    """docs/design/holt-json.md and docs/audit-ledger.md are planned, shipped and measured as a commit
-    has them."""
+    """docs/design/holt-json.md, docs/audit-ledger.md and what the tests read of mondo/ are planned,
+    shipped and measured as a commit has them."""
+
+    LIB, DEB = MONDO_READ[0] + "/lib.rs", MONDO_READ[1] + "/deb.json"
 
     LAYERS = {"v": 1, "layers": {
-        "holt": {"part": "fast", "families": ["gate", "holt"], "harness": ["holt/**", HOLT_SPEC, AUDIT_LEDGER], "judge": []},
+        "holt": {"part": "fast", "families": ["gate", "holt"], "judge": [], "harness": [
+            "holt/**", HOLT_SPEC, AUDIT_LEDGER, "tree:mondo/src/**/*.rs", f"tree:{MONDO_READ[1]}/*.json"]},
         "bin:abi": {"part": "fast", "families": ["gate"], "harness": ["testvm/**", "holt/**"], "judge": []}}}
 
     def setUp(self):
@@ -175,6 +230,7 @@ class FromACommit(unittest.TestCase):
         for p, t in {"testvm/test2/gate/layers.json": json.dumps(self.LAYERS), "testvm/x.sh": "x\n",
                      "stick/y": "y\n", "holt/src/lib.rs": "// lib\n", "rescue/src/main.rs": "fn main() {}\n",
                      HOLT_SPEC: "# spec\n", AUDIT_LEDGER: "# ledger\n", "docs/design/other.md": "# other\n",
+                     self.LIB: "pub mod json;\n", self.DEB: "{}\n", "mondo/README.md": "# mondo\n",
                      "docs/README.md": "# docs\n"}.items():
             world.write(self.repo, p, t)
         world.git(self.repo, "init", "-q", "-b", "main")
@@ -193,6 +249,7 @@ class FromACommit(unittest.TestCase):
         self.assertEqual(resolve(keys.CheckoutSource(self.repo)).unknown, [])
         world.write(self.repo, HOLT_SPEC, "# spec, edited\n")
         world.write(self.repo, AUDIT_LEDGER, "# ledger, edited\n")
+        world.write(self.repo, self.LIB, "pub mod edited;\n")
         world.write(self.repo, "docs/design/new.md", "# untracked\n")
         now = copies.preview(self.repo)
         self.assertEqual((now.id, now.dirty, now.hashes), (pv.id, {}, pv.hashes))   # no copy, no dirty row
@@ -202,6 +259,7 @@ class FromACommit(unittest.TestCase):
         self.assertNotEqual(two, k)
         self.assertEqual(self.key("gate:bin:abi"), other)
         world.write(self.repo, "docs/design/other.md", "# other, edited\n")      # no input of any cell
+        world.write(self.repo, "mondo/README.md", "# mondo, edited\n")
         self.commit_all("three")
         self.assertEqual((self.key(), self.key("gate:bin:abi")), (two, other))
 
@@ -236,8 +294,10 @@ class FromACommit(unittest.TestCase):
         self.assertEqual([n for n in os.listdir(copy) if n.startswith(".docs")], [])
         self.assertEqual(gate.put_committed(env, "local", HOLT_SPEC, AUDIT_LEDGER), (self.commit, None))
         self.assertEqual(len(env.io.sent), 1)                                  # there: nothing is sent again
+        self.assertEqual(gate.put_committed(env, "local", *MONDO_READ), (self.commit, None))
+        self.assertEqual(sorted(copies.tree_hashes(copy, ("mondo",))), ["mondo/T2-COMMIT", self.LIB, self.DEB])
         self.assertEqual(gate.put_rescue(env, "local"), (self.commit, None))   # beside it
-        self.assertEqual([p for p in copies.tree_hashes(copy, SCOPE) if p.startswith(("docs", "rescue"))], [])
+        self.assertEqual([p for p in copies.tree_hashes(copy, SCOPE) if p.startswith(("docs", "rescue", "mondo"))], [])
         # measured from the copy, here and by the copy's own t2lib on a host, the key is the plan's
         self.assertEqual(resolve(keys.TreeSource(copy, scope=SCOPE + COMMIT_SCOPE)).key, self.key())
         ctx = hostrun.HostCtx(tool=os.path.join(copy, "testvm", "test2", "t2-host"))
@@ -255,13 +315,15 @@ class FromACommit(unittest.TestCase):
 
 
 class Planned(unittest.TestCase):
-    """The planner's word on an uncommitted edit of either."""
+    """The planner's word on an uncommitted edit of any."""
 
     @classmethod
     def setUpClass(cls):
         cls.w = world.World(tempfile.mkdtemp(prefix="plan-", dir=_tmp))
         spec = json.loads(cls.w.read("testvm/test2/gate/layers.json"))
         spec["entries"]["holt"] = {"part": "fast", "harness": [HOLT_SPEC, AUDIT_LEDGER]}
+        for x in MONDO_READ:
+            cls.w.edit(x + "/lib.rs", "// x\n")
         cls.w.edit(HOLT_SPEC, "# spec\n")
         cls.w.edit(AUDIT_LEDGER, "# ledger\n")
         cls.w.edit("testvm/test2/gate/layers.json", json.dumps(spec), commit=True)
@@ -278,6 +340,10 @@ class Planned(unittest.TestCase):
             self.assertEqual((c.status, len([n for n in p.notes if "docs/" in n])), ("current", i + 1))
             self.assertIn(f"the uncommitted edit of {path} is not tested: gate:holt takes it from a commit", p.notes)
             self.assertIn(f"reads {path} at {self.w.head()[:7]}: its uncommitted edit is not tested", c.reasons)
+        for x in MONDO_READ:
+            self.w.edit(x + "/lib.rs", "// edited\n")
+            c = self.w.plan("GateTest2 plan", (row,)).cell("gate:holt")
+            self.assertIn(f"reads {x} at {self.w.head()[:7]}: its uncommitted edit is not tested", c.reasons)
         self.w.edit(HOLT_SPEC, "# edited\n", commit=True)
         p = self.w.plan("GateTest2 plan", (row,))
         self.assertEqual((p.cell("gate:holt").status, p.cell("gate:holt").rule), ("due", "changed:harness"))
@@ -374,7 +440,7 @@ class Judge(unittest.TestCase):
                 self.assertEqual((o.verdict, o.needs["skips"]), ("FAIL", "FAIL"), (t, log))
 
     def test_a_cargo_test_that_failed_is_not_compared(self):
-        """cargo test stops after the first test binary that failed: its lists are part of them."""
+        """A test binary that crashed gave only part of its own lists."""
         o = self.judge(cargo_test=101, rows=last(cargo={"ignored": 76}))
         self.assertEqual((o.verdict, o.needs["cargo-test"], o.needs["skips"]), ("FAIL", "FAIL", "SKIP"))
         self.assertNotIn("skipped", o.extra)
@@ -443,6 +509,13 @@ class HoltIO(tgr.RescueIO):
         super().__init__(files, **k)
         self.dirty = dirty or {}
 
+    def sh(self, host, cmd, timeout=60, input=None):
+        """docs/ and mondo/ are each there once they were put."""
+        if "T2-COMMIT" in cmd and input is None:
+            top = re.search(r"/(\w+)/T2-COMMIT", cmd).group(1)
+            return (0 if any(f"t=.{top}.part" in c for _, c, _ in self.put) else 1), "", ""
+        return super().sh(host, cmd, timeout, input)
+
     def script(self, host, script, data, timeout=120):
         got = super().script(host, script, data, timeout)
         if "tree" in got:
@@ -467,9 +540,11 @@ class Runner(unittest.TestCase):
         io = HoltIO(run_files())
         r = self.go(io)
         self.assertEqual((r["exit"], [c["verdict"] for c in r["cells"]]), (0, ["PASS"]))
-        git = next(c[1] for c in io.calls if c[0] == "local")
-        self.assertEqual((git[:4], git[-3:]), (["git", "-C", REPO, "archive"], [io.COMMIT, HOLT_SPEC, AUDIT_LEDGER]))
-        self.assertEqual([(h, b) for h, _, b in io.put], [(r["cells"][0]["host"], b"a tar")])
+        git = [c[1] for c in io.calls if c[0] == "local"]
+        self.assertEqual([(g[:4], g[g.index(io.COMMIT):]) for g in git],
+                         [(["git", "-C", REPO, "archive"], [io.COMMIT, *p])
+                          for p in ((HOLT_SPEC, AUDIT_LEDGER), ("rescue",), MONDO_READ)])
+        self.assertEqual([(h, b) for h, _, b in io.put], [(r["cells"][0]["host"], b"a tar")] * 3)
         start = next(c[2] for c in io.calls if c[0] == "start")
         self.assertIn("/testvm/test2/gate/holt-test.sh --out ", start)
         self.assertNotIn("--no-spec", start)
@@ -590,17 +665,17 @@ class Script(unittest.TestCase):
                           f"RESCUE={self.top}/holt/../rescue"])
         self.assertNotIn("no_spec", info)
         self.assertEqual([c for c in calls if c.startswith("test") and "--test" not in c and "--exact" not in c],
-                         ["test --locked --offline -- --skip golden_ SPEC=1 ROOT=unset DUMPS="])
+                         ["test --locked --offline --no-fail-fast -- --skip golden_ SPEC=1 ROOT=unset DUMPS="])
         self.assertEqual({c.split(" SPEC=")[1] for c in calls if "--test" in c or "--exact" in c or c.startswith("check")},
                          {"unset ROOT=unset DUMPS=", "unset ROOT=unset DUMPS=set"})
 
     def test_no_spec(self):
         o, info, calls = self.run_it("--no-spec", "its codes have uncommitted edits")
         self.assertEqual((o.verdict, info["no_spec"]), ("PASS", "its codes have uncommitted edits"))
-        self.assertIn("test --locked --offline -- --skip golden_ --skip the_spec_lists_every_code SPEC=1 ROOT=unset DUMPS=", calls)
+        self.assertIn("test --locked --offline --no-fail-fast -- --skip golden_ --skip the_spec_lists_every_code SPEC=1 ROOT=unset DUMPS=", calls)
         self.assertEqual(o.extra["skipped"][judge.SPEC_TEST], "its codes have uncommitted edits")
         r = self.sh("--check", "--no-spec", "x")
-        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.94.1 test --locked --offline -- --skip golden_ "
+        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_ "
                       "--skip the_spec_lists_every_code\n", r.stdout)
         r = self.sh("--check", "--no-spec")
         self.assertEqual((r.returncode, r.stderr), (2, "holt-test: --no-spec says why\n"))

@@ -172,6 +172,7 @@ def run(case, name, source, gen, dump, tier, run_name, port, here, testvm, root,
         line["scratch"] = "ssd"   # (in RAM, as every case before A2: no field)
     with open(f"{root}/runs/{run_name}/tier{tier}.jsonl", "a") as f:
         f.write(json.dumps(line) + "\n")
-    L.write_rows(run_name, source, gen, [(name, case, v, fails or [check or ""])], tier=tier, wall=wall, bins=bins)
+    L.write_rows(run_name, source, gen, [(name, case, v, fails or [check or ""])], tier=tier, wall=wall, bins=bins,
+                 attempt=attempt)
     print(json.dumps(line))
     return 0 if v == "PASS" else 1

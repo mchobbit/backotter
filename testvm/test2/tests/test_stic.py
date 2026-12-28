@@ -584,6 +584,17 @@ class TestRowsStic(unittest.TestCase):
         self.assertEqual(rows_stic.judge([("PASS", "a", "")], 0, limits_classed=[])[0], "PASS")
         self.assertEqual(rows_stic.judge([("PASS", "a", "")], 0, limits_classed=[], prev_needs=["a"])[0], "PASS")
 
+    def test_a_pass_that_became_a_known_limit_is_a_note(self):
+        lines = [("PASS", "a", ""), ("LIMIT", "b", "no room"), ("LIMIT", "c", "always")]
+        v = rows_stic.judge(lines, 0, limits_classed=["b", "c"], prev_needs=["a", "b"])
+        self.assertEqual((v[0], v[1], v[2]["b"], v[4]), ("PASS", "pass", "LIMIT", []))
+        self.assertEqual(v[5], ["was PASS, is LIMIT now: b"])
+        for prev in (["a"], None):          # (b was a LIMIT in the last pass too; no pass to compare with)
+            self.assertEqual(rows_stic.judge(lines, 0, limits_classed=["b", "c"], prev_needs=prev)[5], [])
+        # one limits.json doesn't know says so itself, and fails
+        v = rows_stic.judge(lines, 0, limits_classed=["c"], prev_needs=["a", "b"])
+        self.assertEqual((v[0], v[5]), ("FAIL", ["LIMIT-NEW b: not in limits.json or the last pass"]))
+
     def test_prev_needs_only_while_its_check_is_the_same(self):
         now = argparse.Namespace(groups={"harness": "h", "judge": "j"})
         pc = argparse.Namespace(cell="stic:x", res={"chopin": now})

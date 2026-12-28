@@ -10,7 +10,8 @@
 //! ask mkfs for, so the plan refuses it.
 
 use super::commands::{
-    BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_superseded, xfs_ascii_ci,
+    BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_orphan_blocks,
+    ext_superseded, xfs_ascii_ci,
 };
 use crate::json::Value;
 use crate::sys::Sys;
@@ -366,6 +367,19 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
             }
         }
     }
+    // The orphan file's size, where mke2fs was given one: the source's, and
+    // not one that the kernel may refuse to mount.  What the probe can't read
+    // is left to the mount.
+    if ext {
+        let made = got.get("orphan_file_blocks").and_then(Value::as_u64);
+        if let (Some(w), Some(g)) = (ext_orphan_blocks(want), made) {
+            if w != g {
+                out.push(format!(
+                    "{dev}: its orphan file reads back as {g} blocks, not the {w} mke2fs was asked for"
+                ));
+            }
+        }
+    }
     let (w, g) = (features(want), features(got));
     // XFS's ASCII case-insensitive names, a superblock version bit.
     if ty == "xfs" && want.get("version_flags").is_some() && xfs_ascii_ci(want) != xfs_ascii_ci(got)
@@ -533,6 +547,40 @@ mod tests {
             )
             .is_empty()
         );
+        // The orphan file's size is held to what mke2fs was asked for: the
+        // source's, up to 512 blocks, or 512 where the dump doesn't say and
+        // mke2fs's own may be wrong.  Elsewhere it isn't asked.
+        let new = content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root"));
+        let sized = |c: &Value, blocks: u64, orphan: Option<u64>| {
+            let c = with(&with(c, "block_size", 1024u64.into()), "blocks", blocks.into());
+            orphan.map_or(c.clone(), |n| with(&c, "orphan_file_blocks", n.into()))
+        };
+        for (n, had, made, asked) in [
+            (999_424, Some(244), Some(244), None),
+            (999_424, Some(244), Some(976), Some(244)),
+            (999_424, Some(976), Some(512), None),
+            (999_424, None, Some(512), None),
+            (999_424, None, Some(976), Some(512)),
+            // The probe couldn't read it: the mount says.
+            (999_424, Some(244), None, None),
+            (400_000, Some(97), Some(97), None),
+            (400_000, Some(244), Some(97), Some(244)),
+            (400_000, None, Some(97), None),
+            // From 2^21 blocks on, where mke2fs 1.47.4 makes 2.
+            (2_097_152, Some(512), Some(512), None),
+            (2_097_152, Some(512), Some(2), Some(512)),
+            (2_097_152, Some(2), Some(2), None),
+            (2_097_152, Some(2), Some(512), Some(2)),
+            (2_097_152, None, Some(2), Some(512)),
+            (2_097_152, None, Some(512), None),
+        ] {
+            let d = differences("/dev/vdb2", &sized(&new, n, had), &sized(&new, n, made));
+            let want: Vec<String> = asked
+                .map(|a| format!("/dev/vdb2: its orphan file reads back as {} blocks, not the {a} mke2fs was asked for", made.unwrap()))
+                .into_iter()
+                .collect();
+            assert_eq!(d, want, "{n} {had:?} {made:?}");
+        }
         // cmds-8: the superblock's errors behaviour is held to the source's.
         let src = content(ext::sample::image(T_COMPAT, T_INCOMPAT, T_RO, "root"));
         for e in ["remount-ro", "panic"] {

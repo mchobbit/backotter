@@ -24,8 +24,9 @@
 # there goes (back) to bko-rescue.
 #
 # FreeBSD's stick can also back the PC up to itself
-# (docs/design/freebsd-stick-backup.md).  The loader's entry "Back up this PC
-# to this stick" sets bko.stick-backup=1 in the kernel's environment; the
+# (docs/design/freebsd-stick-backup.md).  The entry "Back up this PC to this
+# stick" in FreeBSD's own loader menu, which comes only when BackOtter's boot
+# screen can't, sets bko.stick-backup=1 in the kernel's environment; the
 # primary console then runs bko-stick-backup once per boot, before anything
 # else, and shows its result.  Menu item 5 runs the same, and item 6 starts
 # bko-rescue.  While a backup runs, the other consoles show the menu and not

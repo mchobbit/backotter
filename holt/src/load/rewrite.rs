@@ -3638,7 +3638,6 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
     #[cfg(unix)]
     #[test]
     fn bsdtar_lists_openmandrivas_images() {
-        use std::os::unix::fs::PermissionsExt;
         let t = crate::testutil::TempDir::new("rewrite-bsdtar");
         let bin = t.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -3648,7 +3647,7 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
             "#!/bin/sh\n[ \"$1 $2\" = '-tf -' ] || exit 2\nin=$(cat)\ncase $in in *good*|*partial*) ;; *) exit 1 ;; esac\nprintf '%s\\n' ./usr/lib/modules/7.2.7-desktop-1omv2690/kernel/fs/xfs/xfs.ko.zst usr/lib/dracut/modules.txt\ncase $in in *partial*) exit 1 ;; esac\n",
         )
         .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&fake);
         let (good, bad) = (t.path().join("good.img"), t.path().join("bad.img"));
         std::fs::write(&good, "ZSTD good\n").unwrap();
         std::fs::write(&bad, "ZSTD\n").unwrap();

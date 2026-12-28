@@ -138,7 +138,7 @@ const DRIVERS: [&str; 8] = [
 /// its size and what follows from it.  (A second XFS or btrfs of a UUID
 /// that's mounted wouldn't mount.)  Nor an ext's errors behaviour: the trial
 /// mount of one that says panic would panic the rescue system at an error.
-const LEFT_OUT: [&str; 23] = [
+const LEFT_OUT: [&str; 24] = [
     "uuid",
     "label",
     "blocks",
@@ -150,6 +150,7 @@ const LEFT_OUT: [&str; 23] = [
     "raid_stripe_width",
     "descriptor_size",
     "reserved_gdt_blocks",
+    "orphan_file_blocks",
     "ag_blocks",
     "ag_count",
     "stripe_unit",
@@ -956,14 +957,18 @@ mod tests {
             .set("hash_seed", "h-h")
             .set("descriptor_size", 64u64)
             .set("reserved_gdt_blocks", 127u64)
+            .set("orphan_file_blocks", 512u64)
             .set("errors_behavior", "panic")
-            .set("features", vec!["resize_inode", "extent", "casefold"])
+            .set(
+                "features",
+                vec!["orphan_file", "resize_inode", "extent", "casefold"],
+            )
             .build();
         // Nor -e panic: the trial's mount mustn't panic the rescue system.
         let (argv, mib) = mkfs("ext4", &scratch(&ext4, &[&casefold(5, 2)])).unwrap();
         assert_eq!(
             argv.join(" "),
-            "mke2fs -F -q -t ext4 -O none,resize_inode,extent -b 4096 -I 256 ./i"
+            "mke2fs -F -q -t ext4 -O none,orphan_file,resize_inode,extent -b 4096 -I 256 ./i"
         );
         assert_eq!(mib, 64);
         let btrfs = crate::json::Obj::new()
@@ -1264,10 +1269,9 @@ mod tests {
     fn the_script() {
         let dir = crate::testutil::TempDir::new("kernelfs-sh");
         let fake = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             let p = dir.path().join(name);
             std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&p);
         };
         let d = dir.path().display().to_string();
         std::fs::create_dir(dir.path().join("w")).unwrap();
@@ -1513,7 +1517,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_trial_that_hangs_leaves_nothing() {
-        use std::os::unix::fs::PermissionsExt;
         use std::process::{Command, Stdio};
         // As a user, in a user namespace: some systems have it off.
         let user = ["-U", "-r"];
@@ -1536,7 +1539,7 @@ mod tests {
             "#!/bin/sh\ntrap '' TERM HUP\nsh -c 'while :; do sleep 1; done' \"$0\" &\nwhile :; do sleep 1; done\n",
         )
         .unwrap();
-        std::fs::set_permissions(&mkfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&mkfs);
         let tree = Tree::new("kernelfs");
         let s = sys(&tree, DEB13, FakeRunner::default());
         let c = pclos();

@@ -342,7 +342,8 @@ pub fn dump_partition(
                 .find(|e| {
                     e.spec == dev
                         || (e.spec.ends_with(".eli")
-                            && freebsd::resolve(&e.spec, seen).as_deref() == Some(f.name.as_str()))
+                            && freebsd::resolve(&freebsd::real_spec(sys, &e.spec), seen).as_deref()
+                                == Some(f.name.as_str()))
                 })
                 .map(|e| e.file.clone())
             {
@@ -3214,6 +3215,41 @@ pub(crate) mod tests {
         );
     }
 
+    /// A UFS root on GELI and a swap mounted by the NVMe disk's other name
+    /// (/dev/nvd0p3.eli for nda0p3.eli): the same dump as by its own, with
+    /// .snap, and the swap on a partition with GELI metadata isn't onetime.
+    #[test]
+    fn a_geli_root_by_an_nvme_disks_other_name() {
+        let (t, r) = freebsd_ufs_on_geli();
+        for n in ["vtbd0", "vtbd0p3.eli"] {
+            let dev = t.root().join("dev");
+            std::fs::rename(dev.join(n), dev.join(n.replace("vtbd", "nda"))).unwrap();
+        }
+        for p in ["p2", "p3"] {
+            t.symlink(&format!("/dev/nvd0{p}"), &format!("nda0{p}"));
+        }
+        let own = |s: &str| s.replace("vtbd", "nda");
+        let mut fake = crate::sys::FakeRunner::default();
+        for (k, v) in &r.answers {
+            fake.answers.insert(own(k), own(v));
+        }
+        for (k, v) in &r.errs {
+            fake.errs.insert(own(k), own(v));
+        }
+        let fake = fake
+            .with("mount -p", "/dev/nvd0p3.eli\t/\tufs\trw\t1 1\n")
+            .with("swapctl -l", "Device:       1024-blocks      Used:\n/dev/nvd0p2.eli     971 0\n/dev/nvd0p3.eli     971 0\n");
+        let sys = Sys::new(t.root(), Box::new(fake), true);
+        let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+        let p3 = v.at(&["storage", "disks", "0", "partitions", "2"]).unwrap();
+        assert_eq!(p3.get("mounted_at"), Some(&Value::from(vec!["/"])));
+        assert_eq!(p3.get("snap_dir"), Some(&Value::Bool(true)));
+        let swaps: Vec<_> = v.arr_at(&["storage", "swaps"]).iter().collect();
+        let of = |k: &str| swaps.iter().map(|s| s.get(k).cloned()).collect::<Vec<_>>();
+        assert_eq!(of("device"), [Some("nda0p2".into()), Some("nda0p3".into())]);
+        assert_eq!(of("onetime"), [Some(Value::Bool(true)), Some(Value::Bool(false))]);
+    }
+
     #[test]
     fn resolve_eli_names() {
         let (t, r) = freebsd_ufs_on_geli();
@@ -4000,7 +4036,6 @@ pub(crate) mod tests {
     /// go on; the temporary key's removal is the next step, so it stays.
     #[test]
     fn setkey_resolves_the_key_files_inside_the_target_under_sh() {
-        use std::os::unix::fs::PermissionsExt;
         let two = |both: bool| {
             move |r: &mut Value| {
                 put(r, "keyed_by", Value::from(if both { "both" } else { "keyfile" }));
@@ -4017,7 +4052,7 @@ pub(crate) mod tests {
         let fake = |name: &str, body: String| {
             let f = bin.join(name);
             std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&f);
         };
         fake("geli", format!("echo \"geli $*\" >> {}", log.display()));
         // key-path T K: refuses B.key with $CODE, else prints T/r/K.
@@ -4367,7 +4402,7 @@ pub(crate) mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("geli"), "#!/bin/sh\necho \"$*\" >\"$3\"\n").unwrap();
-        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("geli"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("run").display().to_string();
         let run = |t: &std::path::Path| {
@@ -4455,7 +4490,7 @@ pub(crate) mod tests {
             "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("geli"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("geli"));
         // A cat that fails with $FAIL "cat", its target already truncated
         // by the shell (a write stopped part-way, or a full disk).
         std::fs::write(
@@ -4463,7 +4498,7 @@ pub(crate) mod tests {
             "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n",
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("cat"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("cat"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let meta = tmp.path().join("meta").display().to_string();
         let bk = |src: &str, dev: &str| Backup {
@@ -4633,7 +4668,6 @@ pub(crate) mod tests {
     /// device into the backup, failing for the device $FAIL names; cat
     /// fails with $FAIL "cat", its target already truncated by the shell.
     fn backup_bin(tmp: &std::path::Path) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for (n, body) in [
@@ -4641,7 +4675,7 @@ pub(crate) mod tests {
             ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n"),
         ] {
             std::fs::write(bin.join(n), body).unwrap();
-            std::fs::set_permissions(bin.join(n), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(bin.join(n));
         }
         format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
     }
@@ -4972,7 +5006,7 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(bin.join("zpool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(bin.join("zpool"));
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let run = |t: &std::path::Path| {
             let _ = std::fs::remove_file(&log);

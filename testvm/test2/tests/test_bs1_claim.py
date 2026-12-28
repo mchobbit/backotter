@@ -373,11 +373,12 @@ class Tool(Claims, unittest.TestCase):
 
 
 SSH_JOB = r"""#!/bin/bash
-# JOB_SH for real, against T/proc; the rest is test_bs1_testbeds' ssh.
+# JOB_SH for real, against T/proc, as on Linux wherever the test runs (macOS
+# would list its own processes); the rest is test_bs1_testbeds' ssh.
 for l; do case $l in root@*|backotter@*) who=$l ;; esac; done
 case $l in
 *'sh -s -- ') if [ -d "$T/m/${who#*@}" ] && [ -d "$T/proc" ] && { [ -e "$T/m/${who#*@}/stick" ] || [ "${who%@*}" = root ]; }; then
-    echo "$who job" >>"$T/log"; sed "s#/proc/#$T/proc/#g" | sh -s; exit; fi ;;
+    echo "$who job" >>"$T/log"; { echo 'uname() { echo Linux; }'; sed "s#/proc/#$T/proc/#g"; } | sh -s; exit; fi ;;
 esac
 exec "$T/bin/ssh.tb" "$@"
 """
@@ -539,7 +540,8 @@ class Driver(Claims, TB.Case):
                 r, log = self.go("phase2", RUN)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn(f"(bs1-restore, pid 345, on the {'installed system' if where == 'host' else 'stick'})", r.stderr)
-                self.assertEqual([ln for ln in log if not ln.endswith("check") and "test ! -e" not in ln and not ln.endswith("job")], [])
+                self.assertEqual([ln for ln in log if not ln.endswith("check") and "test ! -e" not in ln and "test -e /cdrom" not in ln
+                                  and not ln.endswith("job")], [])
                 self.assertEqual(self.the_claim()["machine_id"], "mac")
 
     def cut(self, keep, rc):

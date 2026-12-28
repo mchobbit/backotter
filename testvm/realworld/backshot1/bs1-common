@@ -19,6 +19,10 @@ export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 # the firmware check's imports were the first, and the manifest counted the
 # .pyc files they wrote into the restored system as added.
 export PYTHONDONTWRITEBYTECODE=1
+# MidnightBSD (docs/design/midnightbsd.md, G7) is FreeBSD here: the same
+# tools by the same names.  Its bash's own OSTYPE is midnightbsd4.1 or bsd44,
+# by the package's build.
+[[ $OSTYPE == linux* || $OSTYPE == freebsd* || $(uname -s) != MidnightBSD ]] || OSTYPE=freebsd-midnightbsd
 
 HERE=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck disable=SC1091

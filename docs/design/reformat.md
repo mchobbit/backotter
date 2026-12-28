@@ -167,6 +167,9 @@ which the layout records (`boot.kernels`, `boot.packages`):
   `-c options=`.
 - **ext4**: the features the restored system's `e2fsprogs` version makes by
   default (its fsck has to know them).  `plan` names the list it uses.
+  With `orphan_file` on 8 GiB or more, `mke2fs` is asked for the 512 blocks
+  that every version but 1.47.4, the image's, makes there (layload.md, "The
+  size of ext4's orphan file").
 - **btrfs**: `mkfs.btrfs -O` with the features that version of `btrfs-progs`
   makes by default.
 - **The tools themselves**: the restored system must have the new type's
@@ -554,7 +557,8 @@ the restore.  Fixed:
   the restore as left out under `HT_REFORMAT`.
 - **bs1-manifest** allows a file under `/boot` whose extended attributes differ
   in its SELinux label only: the boot stage's `setfiles` (judge.py's
-  BOOT_STAGE already did).  Tumbleweed's one failing bs1-verify check.
+  BOOT_STAGE already did).  Tumbleweed's one failing bs1-verify check.  Since
+  2026-12-27 not one that had no label (`bko-holt no-label`).
 - **bs1-qemu.py**: a source that booted through the firmware's own entry for
   the disk (BootCurrent with no `HD()` node: Manjaro, with no NVRAM of its
   own) has nothing for load to recreate, and its restored boot now gets the

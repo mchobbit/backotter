@@ -314,6 +314,37 @@ fn a_pool_on_two_disks_is_left_out_with_both() {
     assert!(takes(&v, &t, &[SYS], &[LEAVE, "sdk", LEAVE, "sdl"]).0);
 }
 
+/// A spare or a cache device that is a whole disk, with no partition table and
+/// no serial: its label has no pool's GUID, but its own tells that it is the disk
+/// left out, and the system doesn't go onto it.  Onto another pool's it does.
+#[test]
+fn a_left_out_spare_is_no_target() {
+    for (state, class) in [(3, "spares"), (4, "l2cache")] {
+        let t = kdelinux::kdelinux_tree(true);
+        pool_disk(&t, "sdk", (8, 160), &pool("tank", 777, 0, "sdk1"));
+        let on = |guid: u64| {
+            let cfg = format!(r#"{{"version": 5000, "state": {state}, "guid": {guid}}}"#);
+            let mut img = zfs::pack::vdev(64 * MIB, &crate::json::parse(&cfg).unwrap());
+            img.resize(200 * MIB, 0);
+            img
+        };
+        t.disk("sdl", "8:176", &on(5), 512);
+        let more = format!(r#", "{class}": {{{}}}"#, vdev("sdl"));
+        let v = run(&t, true, kde_and(imported_with("tank", 777, "sdk1", &more)));
+        let args = in_place(&[("nvme0n1", "vdd")]);
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend([LEAVE, "sdk", LEAVE, "sdl"]);
+        let r = rescue(&["vdd"]);
+        for (guid, refused) in [(5, true), (6, false)] {
+            r.disk("vdd", "253:0", &on(guid), 512);
+            let (code, text) = load(&v, &r, &args);
+            let says = "the target is sdl, which --leave-out-disk leaves untouched; refused";
+            assert_eq!(text.contains(says), refused, "{class} {guid}: {text}");
+            assert_eq!(code == EXIT_PLAN_PROBLEMS, refused, "{class} {guid}: {text}");
+        }
+    }
+}
+
 /// One with a part on the system's own disk, imported or not: its data disk
 /// can't be left out, and neither load nor dump says that it can.
 #[test]

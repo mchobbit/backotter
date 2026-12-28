@@ -96,31 +96,31 @@ fn places(mounts: &[Row<'_>], listed: &[MountRow]) -> Vec<Second> {
     seconds
 }
 
-/// NAME from DIR on, where it is below that.  NAME has no slash at its start.
+/// What follows DIR and a slash in NAME, if NAME is below DIR.  NAME has no slash at its
+/// start.
 fn below<'a>(name: &'a [u8], dir: &str) -> Option<&'a [u8]> {
     let rest = name.strip_prefix(dir.trim_start_matches('/').as_bytes())?;
     rest.strip_prefix(b"/").filter(|r| !r.is_empty())
 }
 
-/// What NAMES have below AT, from there, but for OTHER and what is below that.
+/// The part after AT of those NAMES that are below it.  Where OTHER is below AT, as
+/// `/boot/efi` is below `/boot`, OTHER and all that is in it are left out.
 fn names_at<'a>(names: &[&'a [u8]], at: &str, other: &str) -> BTreeSet<&'a [u8]> {
-    let aside = below(&other.as_bytes()[1..], at);
-    let own = |n: &&[u8]| {
-        aside.is_none_or(|a| {
-            let rest = n.strip_prefix(a);
-            rest.is_none_or(|r| !r.is_empty() && !r.starts_with(b"/"))
-        })
+    let other = below(&other.as_bytes()[1..], at);
+    let in_other = |name: &[u8]| {
+        let rest = other.and_then(|o| name.strip_prefix(o));
+        rest.is_some_and(|r| r.is_empty() || r.starts_with(b"/"))
     };
     let all = names.iter().filter_map(|n| below(n, at));
-    all.filter(own).collect()
+    all.filter(|n| !in_other(n)).collect()
 }
 
 /// Whether the backup has the ESP's files at both places of S, by NAMES, which are all
 /// that it has there.  They must be the same names: else it was only a directory of the
 /// ESP, or the ESP's own place was left out, and this is no second copy.
 fn copied(names: &[&[u8]], s: &Second) -> bool {
-    let there = names_at(names, &s.at, &s.own);
-    !there.is_empty() && there == names_at(names, &s.own, &s.at)
+    let copy = names_at(names, &s.at, &s.own);
+    !copy.is_empty() && copy == names_at(names, &s.own, &s.at)
 }
 
 /// Of the backup on MEDIA, whose log is LOG.  Where a list can't be read nothing is

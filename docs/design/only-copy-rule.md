@@ -21,8 +21,12 @@ A kind or list that is written in another way isn't seen. For a list, the row on
 what it is for: it proves nothing of a restore. And there is one place for each kind (a
 partition of a data disk on an ordinary system), not each combination.
 
-**Known gap** (also in the table): an unmounted RedoxFS, where the rescue system has
-`redoxfs-mkfs`.
+**Known gaps:**
+- (also in the table) an unmounted RedoxFS, where the rescue system has `redoxfs-mkfs`;
+- a boot environment of the stick's own pool that the stick couldn't mount, as the root has
+  no `/run`, or has a `/run/bko-be` of its own: the dump lists it as a source all the same.
+  Only the stick's list of what isn't in the backup says so, when it is made;
+- an unmounted NTFS or exFAT in FreeBSD's GELI: only a note.
 
 ## 1. The rule
 
@@ -216,8 +220,11 @@ array, as any type is.
   made anew.
 - An older dump has the type already, so this works with old backups too. A second restore
   isn't refused: the place is blank then.
-- The BSDs' dumps say what was mounted too, but only Linux's dump warns. A FUSE mount on
-  FreeBSD (ntfs-3g) doesn't say of which device it is: with one there, only the note.
+- The other systems' dumps say what was mounted too, but only Linux's dump warns. OpenBSD
+  and NetBSD mount an MBR's partition by its letter in the disklabel: the dump lists it in
+  both, and either one's mount counts. A FUSE mount on FreeBSD or OpenBSD (ntfs-3g) doesn't
+  say of which device it is: with one there, only the note. What NetBSD says of one isn't
+  known.
 - **Mounted, it is as before:** the backup has its files, and a note says that its
   partition is left empty. A restore in place isn't refused, puts nothing of it back, and
   mounts nothing there: what the backup has of it is to be restored by hand. On a system

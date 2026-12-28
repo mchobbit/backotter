@@ -291,8 +291,25 @@ fn an_ntfs_on_an_lv_or_an_arrays_partition_or_mounted() {
     }
 }
 
+/// A mount of FUSE that names no device hides none on Linux, where an NTFS's names its own.
+#[test]
+fn a_plain_fuse_mount_hides_no_idle_ntfs_on_linux() {
+    for at in ["/mnt/x", "/run/user/1000/doc"] {
+        let t = machine("not-in-backup-fuse", "", "");
+        Part.put(&t, &ntfs(), "ntfs");
+        mounted(&t, &format!("990 1 0:90 / {at} rw - fuse /dev/fuse rw"));
+        let v = run(&t, true, FakeRunner::default());
+        assert_eq!(warned(&v, "sdk1").len(), 1, "{at}");
+        let (it, args) = (itself(&t, &DISKS), in_place(&DISKS));
+        assert_eq!(only_copies(&v, &it, &args, &[]).len(), 1, "{at}");
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        assert_eq!(load(&v, &it, &args).0, EXIT_PLAN_PROBLEMS, "{at}");
+    }
+}
+
 /// The other systems' dumps say too what was mounted; but not of which device a mount by
-/// `FreeBSD`'s FUSE (ntfs-3g) is, so there it isn't known.
+/// `FreeBSD`'s or OpenBSD's FUSE (ntfs-3g) is, so there it isn't known.  (What a target
+/// there has: other/load.rs `an_idle_ntfs_is_looked_for_off_linux`.)
 #[test]
 fn an_idle_ntfs_off_linux_is_one_too() {
     for name in ["freebsd15", "netbsd11", "openbsd8"] {
@@ -301,14 +318,38 @@ fn an_idle_ntfs_off_linux_is_one_too() {
         let part = part.unwrap();
         let ntfs = r#"{"type": "ntfs", "uuid": "0123456789ABCDEF"}"#;
         part.put("content", crate::json::parse(ntfs).unwrap());
+        // (Not where the disklabel has the system's own.)
+        part.put("start_lba", 34u64);
         let dev = part.get_str("name").unwrap().to_string();
         let lost = |v: &Value| planned(v).unbacked.iter().any(|x| x.dev == dev);
         assert!(lost(&v), "{name} {dev}");
-        let fuse = r#"{"target": "/mnt/win", "source": "/dev/fuse", "fstype": "fusefs"}"#;
-        let mounts = v.at_mut(&["storage", "mounts"]);
-        let mounts = mounts.and_then(Value::as_array_mut).unwrap();
-        mounts.push(crate::json::parse(fuse).unwrap());
-        assert!(!lost(&v), "{name} {dev}");
+        for source in ["/dev/fuse", "fusefs"] {
+            let mut v = v.clone();
+            let fuse = format!(r#"{{"target": "/mnt/win", "source": "{source}"}}"#);
+            let mounts = v.at_mut(&["storage", "mounts"]);
+            let mounts = mounts.and_then(Value::as_array_mut).unwrap();
+            mounts.push(crate::json::parse(&fuse).unwrap());
+            assert!(!lost(&v), "{name} {dev} {source}");
+        }
+    }
+    // On `FreeBSD`, whose partitions have nodes: as on Linux.
+    use crate::load::{commands, target, unbacked};
+    let (t, v) = dumped(Part, &ntfs(), "ntfs");
+    let restored = itself(&t, &DISKS);
+    std::fs::write(restored.p("/dev/vdd1"), vec![0u8; 64 * MIB]).unwrap();
+    let blank = rescue(&["vdc", "vdd"]);
+    for (t, n) in [(itself(&t, &DISKS), 1), (restored, 0), (blank, 0)] {
+        let args = [&["l.json".to_string()][..], &in_place(&DISKS)].concat();
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let l = Layout::from_json(v.clone()).unwrap();
+        let p = target::prepare(&l, &o, &sys);
+        let b = commands::build(&p.layout, &o, &p.mapping);
+        let fam = Some(crate::other::Family::FreeBsd);
+        let p = unbacked::only_copy_problems(fam, &p.layout, &o, &sys, &p.system, &p.mapping, &b);
+        assert_eq!(p.len(), n, "{p:?}");
     }
 }
 

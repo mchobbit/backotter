@@ -895,17 +895,38 @@ pub(crate) fn idle_left_empty(layout: &Layout, src: &str) -> bool {
                 .any(|k| set(k))
     };
     let recorded = |k: &str| layout.v.at(&["storage", k]).and_then(Value::as_array);
-    // (`FreeBSD`'s mounts by FUSE, as ntfs-3g makes, don't say of which device.)
-    let fuse = |m: &Value| m.get_str("source") == Some("/dev/fuse");
+    // (`FreeBSD`'s and OpenBSD's mounts by FUSE, as ntfs-3g makes, don't say of which
+    // device; Linux's do.)
+    let off_linux = Family::of_layout(&layout.v).is_some();
+    let fuse = |m: &Value| matches!(m.get_str("source"), Some("/dev/fuse" | "fusefs"));
     let known = match recorded("mounts") {
-        Some(m) if m.iter().any(fuse) => false,
+        Some(m) if off_linux && m.iter().any(fuse) => false,
         Some(m) if !m.is_empty() => true,
         _ => recorded("backup_sources").is_some(),
     };
     known
         && layout.device(src).is_some_and(there)
+        && !mounted_by_letter(layout, src)
         && !source_devices(layout).iter().any(|x| x == src)
         && super::steamos::of(&layout.v).is_none()
+}
+
+/// Whether partition SRC was mounted, or is in the backup, by the letter that its disk's
+/// disklabel has for it: OpenBSD and `NetBSD` mount an MBR's partition by that alone, and
+/// their dumps list it in both.
+fn mounted_by_letter(layout: &Layout, src: &str) -> bool {
+    let disks = layout.arr(&["storage", "disks"]).iter();
+    let mut parts = disks.flat_map(|d| d.arr_at(&["partitions"]).iter().map(move |p| (d, p)));
+    let found = parts.find(|(_, p)| p.get_str("name") == Some(src));
+    let Some((d, start)) = found.and_then(|(d, p)| Some((d, p.get_u64("start_lba")?))) else {
+        return false;
+    };
+    let sources = source_devices(layout);
+    let its = |l: &Value| {
+        let read = || sources.iter().any(|x| l.get_str("name") == Some(x));
+        l.get_u64("start_lba") == Some(start) && (!l.arr_at(&["mounted_at"]).is_empty() || read())
+    };
+    d.arr_at(&["label_partitions"]).iter().any(its)
 }
 
 /// What a restore does to SRC, which load makes nothing on, as the dump says
@@ -1235,6 +1256,13 @@ fn look_for<T>(
     (held, unread.filter(|_| !super::target::other_disk(d, &t.b)))
 }
 
+/// The partition of target T that begins where SRC did, a partition of source disk D.
+fn same_start<'t>((d, src): (&Disk, &str), t: &'t TargetDisk) -> Option<&'t BlockDev> {
+    let p = d.parts.iter().find(|p| p.name == src)?;
+    let at = p.start_lba.saturating_mul(d.sector_size / 512);
+    t.parts.iter().find(|b| b.start_sectors == Some(at))
+}
+
 /// Whether DEV is source disk D or a partition of it.
 fn is_on(d: &Disk, dev: &str) -> bool {
     d.name == dev || d.parts.iter().any(|p| p.name == dev)
@@ -1256,13 +1284,6 @@ pub(super) fn wiped<'a>(
     sys: &Sys,
     system: &'a System,
     mapping: &Mapping,
-/// The partition of target T that begins where SRC did, a partition of source disk D.
-fn same_start<'t>((d, src): (&Disk, &str), t: &'t TargetDisk) -> Option<&'t BlockDev> {
-    let p = d.parts.iter().find(|p| p.name == src)?;
-    let at = p.start_lba.saturating_mul(d.sector_size / 512);
-    t.parts.iter().find(|b| b.start_sectors == Some(at))
-}
-
 ) -> Vec<(&'a Disk, &'a TargetDisk)> {
     let pairs = mapping.pairs.iter();
     pairs
@@ -1543,14 +1564,10 @@ fn held_now<'a>(
             .filter_map(|(t, n, is)| Some((*t, format!("/dev/{n}"), (*is)?)));
         let at = at.min_by_key(|(.., is)| !is.sure);
         let at = at.or_else(|| {
-            if fam.is_none() || !held.is_empty() {
-                return None;
-            }
-            // (Its own disk's target first, as `look_everywhere`.)
-            let own = wiped.iter().filter(|(o, _)| o.name == d.name);
-            let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
-            let mut all = own.chain(others);
-            all.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?, UNSURE)))
+            let (t, at) = fam
+                .filter(|_| held.is_empty())
+                .and_then(|_| scanned_on(d, wiped, twin, &ty, &uuid))?;
+            Some((t, at, UNSURE))
         });
         let Some((t, at, is)) = at else {
             if let Some((t, why)) = why {
@@ -1561,6 +1578,22 @@ fn held_now<'a>(
         Some((leaf.clone(), t, Place::At(at, is), ty, uuid))
     });
     found.or(unread)
+}
+
+/// Where a target of WIPED has, by the scan (`scanned`), what has the type TY and UUID,
+/// which was on source disk D: as `look_everywhere`, D's own target first, and none of a
+/// disk that had the same itself (TWIN).
+fn scanned_on<'a>(
+    d: &Disk,
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+    twin: impl Fn(&Disk) -> bool,
+    ty: &str,
+    uuid: &str,
+) -> Option<(&'a TargetDisk, String)> {
+    let own = wiped.iter().filter(|(o, _)| o.name == d.name);
+    let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
+    let mut all = own.chain(others);
+    all.find_map(|(_, t)| Some((*t, scanned(t, ty, uuid)?)))
 }
 
 /// A container's type in words.
@@ -1804,8 +1837,10 @@ fn disk_of<'a>(layout: &'a Layout, dev: &str) -> Option<&'a Disk> {
 /// device there with what that says of it (`as_dumped`); or, where none does,
 /// one whose place for it can't be read (`look_for`'s reason), so that isn't
 /// known.  C: what the dump has on X's device; HOLDS: what that is, if load
-/// makes nothing of it (apart.rs).
+/// makes nothing of it (apart.rs).  FAM: the system load runs on (None: Linux), as in
+/// `held_now`.
 fn held_of<'a>(
+    fam: Option<Family>,
     layout: &Layout,
     sys: &Sys,
     wiped: &[(&'a Disk, &'a TargetDisk)],
@@ -1852,6 +1887,7 @@ fn held_of<'a>(
             let mut there = own.chain(others);
             let at = there.find_map(|(_, t)| Some((*t, apart::found(sys, t, d, part, holds)?)));
             let nothing = |_: &Content, _: &dyn ByteSource| None::<()>;
+            // (Linux alone: only its dumps have these.)
             all.push(match at {
                 Some((t, at)) => (t, Ok((at, is))),
                 None => match look_everywhere(None, sys, (d, on), wiped, |_| true, nothing).1 {
@@ -1874,8 +1910,7 @@ fn held_of<'a>(
         let asked = x.lack == Lack::Unmounted
             && on == src
             && !layout.device(src).is_some_and(is_esp);
-        // (Linux alone: only its dumps say what was mounted, `unbacked`.)
-        let (held, unread) = look_everywhere(None, sys, (d, on), wiped, twin, |here, f| {
+        let (held, unread) = look_everywhere(fam, sys, (d, on), wiped, twin, |here, f| {
             let ids = here.uuid.as_deref().zip(uuid.as_deref());
             let same = here.kind == ty && ids.is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
             same.then(|| {
@@ -1884,10 +1919,20 @@ fn held_of<'a>(
                 is.or((asked && may_hold_more(&ty, shows, &here)).then_some(UNSURE))
             })
         });
+        let found = !held.is_empty();
         let held = held.into_iter();
         let mut held: Vec<_> = held
             .filter_map(|(t, n, is)| Some((t, Ok((format!("/dev/{n}"), is?)))))
             .collect();
+        // (An NTFS or exFAT with that UUID is the dump's: load makes none.)
+        let is = if LEFT_EMPTY.contains(&ty.as_str()) {
+            FOUND
+        } else {
+            UNSURE
+        };
+        let id = uuid.filter(|_| fam.is_some() && !found);
+        let seen = id.and_then(|u| scanned_on(d, wiped, twin, &ty, &u));
+        held.extend(seen.map(|(t, at)| (t, Ok((at, is)))));
         // DECISION(unread-only-copy): a target that can't be read well enough to tell counts as
         // holding the only copy, so it is refused until --accept-empty. Alternative: go on with a
         // warning. User, 2026-12-22.
@@ -2156,11 +2201,11 @@ pub(crate) fn only_copy_problems(
         let unmarked = unmarked(layout, src);
         if disk_of(layout, src).is_none() && !beside_the_tree(layout, src) && !unmarked {
             let c = c.unwrap_or(&Value::Null);
-            let p = stacked_only_copy(layout, sys, &wiped, x, (c, &ty));
+            let p = stacked_only_copy(fam, layout, sys, &wiped, x, (c, &ty));
             out.extend(p.map(|p| marked(p, holds, &ty)));
             continue;
         }
-        let Some((t, held)) = held_of(layout, sys, &wiped, x, c, holds) else {
+        let Some((t, held)) = held_of(fam, layout, sys, &wiped, x, c, holds) else {
             continue;
         };
         let dev = lv_name(layout, src).unwrap_or_else(|| src.clone());
@@ -2327,8 +2372,9 @@ fn lvs_text(lvs: &[LostLv<'_>], own: bool) -> String {
 /// dump found it (`marked_under`, `held_now`), or none does and its place can't
 /// be read (`unread`).  Its fields as the plain one's, and the container's
 /// type and where it is (`container`, `container_at`; not with `unread`),
-/// as `zfs_stale_pool`'s.
+/// as `zfs_stale_pool`'s.  FAM: the system load runs on (None: Linux).
 fn stacked_only_copy(
+    fam: Option<Family>,
     layout: &Layout,
     sys: &Sys,
     wiped: &[(&Disk, &TargetDisk)],
@@ -2337,8 +2383,7 @@ fn stacked_only_copy(
 ) -> Option<Problem> {
     let src = &x.dev;
     let leaves = marked_under(layout, src, 0);
-    // (Linux alone, as `held_of`.)
-    let (leaf, t, place, cty, uuid) = held_now(None, layout, sys, wiped, &leaves)?;
+    let (leaf, t, place, cty, uuid) = held_now(fam, layout, sys, wiped, &leaves)?;
     let label = s(c, "label")
         .map(|l| format!(" \"{l}\""))
         .unwrap_or_default();

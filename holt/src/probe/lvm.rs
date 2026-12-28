@@ -124,6 +124,7 @@ pub(crate) fn thin_pool_own_in<'a>(d: &'a Value, find: &dyn Fn(&str) -> Option<&
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    // autoreviewed: original kept
     let head = src.read_exact_at(0, 2048)?;
     let (sector, label) = (0..4)
         .map(|s| (s, sub(&head, s * 512, 512)))
@@ -257,45 +258,48 @@ pub fn unread_pvs<'a>(
     devs: impl IntoIterator<Item = &'a Value>,
     vgs: &[Value],
 ) -> Vec<(&'a Value, &'a str)> {
-    let mut seen: Vec<&str> = vgs
-        .iter()
-        .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|p| p.get("id").and_then(Value::as_str))
-        .collect();
+    // autorewritten
+    // The hidden layers last: the LV itself is the one to say.
     let mut devs: Vec<&Value> = devs.into_iter().collect();
     devs.sort_by_key(|d| d.at(&["dm", "lv_layer"]).is_some());
-    let named = |n: &str| {
-        let is = |x: &&Value| x.get("name").and_then(Value::as_str) == Some(n);
-        devs.iter().copied().find(is)
+    let named = |name: &str| {
+        devs.iter()
+            .copied()
+            .find(|d| d.get_str("name") == Some(name))
     };
-    let mut out = Vec::new();
+    let mut seen: Vec<&str> = vgs
+        .iter()
+        .filter_map(|vg| vg.get_arr("physical_volumes"))
+        .flatten()
+        .filter_map(|pv| pv.get_str("id"))
+        .collect();
+    let mut unread = Vec::new();
     for &d in &devs {
-        let st = |k: &str| d.at(&["content", k]).and_then(Value::as_str);
-        let Some(why) = st("metadata_error").filter(|e| ![EMPTY, IGNORED].contains(e)) else {
+        let content = |key: &str| d.str_at(&["content", key]);
+        let Some(why) = content("metadata_error") else {
             continue;
         };
-        // A second area may have read well.
-        if st("type") != Some("LVM2_member")
-            || st("vg_name").is_some()
+        if why == EMPTY
+            || why == IGNORED
+            || content("type") != Some("LVM2_member")
+            // A second area may have read well.
+            || content("vg_name").is_some()
             || thin_pool_own_in(d, &named)
         {
             continue;
         }
-        if let Some(u) = st("uuid") {
-            if seen.contains(&u) {
-                continue;
-            }
-            seen.push(u);
-        }
+        // A raw one is seen too: what shows its label again isn't said either.
+        let uuid = content("uuid");
+        let again = uuid.is_some_and(|uuid| seen.contains(&uuid));
+        seen.extend(uuid);
         let raw = ["raw_volume", "raw_partition"]
             .iter()
-            .any(|k| d.get(k).is_some_and(|r| !r.is_null()));
-        if !raw {
-            out.push((d, why));
+            .any(|key| d.get(key).is_some_and(|image| !image.is_null()));
+        if !again && !raw {
+            unread.push((d, why));
         }
     }
-    out
+    unread
 }
 
 // --- LVM's configuration syntax ---------------------------------------------
@@ -312,6 +316,7 @@ pub mod sample {
 
     /// As `pv`, with `metadata` in place of METADATA.
     pub fn pv_with(text_at: u64, area_size: u64, metadata: &str) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut img = vec![0u8; 4 << 20];
         let l = &mut img[512..1024];
         l[0..8].copy_from_slice(b"LABELONE");
@@ -368,6 +373,7 @@ mod tests {
     /// holders gives the layers alone.
     #[test]
     fn thin_pool_own_sub_lvs() {
+        // autoreviewed: original kept
         // (name, layer, vg, holders)
         let devs: &[(&str, Option<&str>, &str, &[&str])] = &[
             ("tmeta", Some("tmeta"), "g", &["tpool"]),
@@ -439,6 +445,7 @@ mod tests {
 
     #[test]
     fn pv_probe_reads_metadata() {
+        // autoreviewed: original kept
         let c = probe(&MemSource(pv(512, 1 << 20))).unwrap();
         assert_eq!(c.kind, "LVM2_member");
         assert_eq!(
@@ -466,6 +473,7 @@ mod tests {
     /// Names that read as numbers: the group's, a PV's and an LV's.
     #[test]
     fn pv_probe_reads_number_like_names() {
+        // autoreviewed: original kept
         let text = METADATA
             .replacen("vg0 {", "2024 {", 1)
             .replace("\npv0 {", "\n1.5 {")
@@ -491,6 +499,7 @@ mod tests {
     /// Two metadata areas: what the first's error becomes with each second.
     #[test]
     fn pv_second_metadata_area() {
+        // autoreviewed: original kept
         let two = |second: &dyn Fn(&mut [u8])| {
             let mut img = pv(512, 64 << 10);
             // The second area, a copy of the first at 128 KiB.
@@ -526,6 +535,7 @@ mod tests {
 
     #[test]
     fn unread_pvs_each_once_and_only_without_a_group() {
+        // autoreviewed: original kept
         let dev = |name: &str, more: &str, err: &str| {
             crate::json::parse(&format!(
                 r#"{{"name":"{name}"{more},"content":{{"type":"LVM2_member","uuid":"u1","metadata_error":"{err}"}}}}"#
@@ -593,6 +603,7 @@ mod tests {
 
     #[test]
     fn pv_metadata_wraps_around() {
+        // autoreviewed: original kept
         let area = 8192u64;
         let at = area - 1000;
         let c = probe(&MemSource(pv(at, area))).unwrap();
@@ -609,6 +620,7 @@ mod tests {
 
     #[test]
     fn pv_metadata_problems() {
+        // autoreviewed: original kept
         // Empty location: an orphan PV.
         let mut img = pv(512, 1 << 20);
         img[4096 + 40..4096 + 56].fill(0);
@@ -686,6 +698,7 @@ mod tests {
 
     #[test]
     fn not_a_pv() {
+        // autoreviewed: original kept
         assert!(probe(&MemSource(vec![0u8; 4096])).is_none());
         let mut img = pv(512, 1 << 20);
         img[512 + 24] = b'X';

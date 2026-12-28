@@ -319,57 +319,65 @@ fn uses(sys: &Sys, nodes: &[Node<'_>], mounts: &[Mount], swaps: &[String]) -> Ve
 /// The ISO 9660 primary volume descriptor's signature, 32769 bytes in.
 const ISO_MAGIC: &[u8] = b"CD001";
 
-/// D's partition 1 when it is an ISO 9660: its device.
+/// D's partition 1 when it is an ISO 9660: its device.  It is opened only
+/// when udev doesn't say so already.
 fn iso_partition(sys: &Sys, d: &Disk) -> Option<String> {
-    let p = d.parts.iter().find(|p| p.number == 1)?;
-    let dev = format!("/dev/{}", p.name);
-    if udev(sys, &p.devno, "ID_FS_TYPE").as_deref() == Some("iso9660") {
+    let p1 = d.parts.iter().find(|p| p.number == 1)?;
+    let dev = format!("/dev/{}", p1.name);
+    if udev(sys, &p1.devno, "ID_FS_TYPE").as_deref() == Some("iso9660") {
         return Some(dev);
     }
-    let src = sys.open_dev(&dev)?;
-    (src.read_exact_at(32769, ISO_MAGIC.len()).as_deref() == Some(ISO_MAGIC)).then_some(dev)
+    let magic = sys.open_dev(&dev)?.read_exact_at(32769, ISO_MAGIC.len())?;
+    (magic == ISO_MAGIC).then_some(dev)
 }
 
 /// The sticks plugged in, each judged at LEVEL; ASK's `allow_fixed`
 /// (resolved by the media) is the one fixed disk that may pass.
 pub fn find(m: &mut dyn Media, ask: &Ask, level: Level) -> Finding {
-    let allow = ask.allow_fixed.as_deref().map(|d| m.resolve(d));
-    let also = allow
-        .as_deref()
-        .and_then(|a| a.strip_prefix("/dev/"))
-        .map(str::to_string);
-    let found: Vec<(Disk, String)> = disks(m.sys(), also.as_deref())
+    // autorewritten
+    let allow = ask.allow_fixed.as_deref().map(|dev| m.resolve(dev));
+    let also = allow.as_deref().and_then(|dev| dev.strip_prefix("/dev/"));
+    // Every disk is looked at before the first marker is mounted.
+    let isos: Vec<(Disk, String)> = disks(m.sys(), also)
         .into_iter()
-        .filter_map(|d| iso_partition(m.sys(), &d).map(|p| (d, p)))
+        .filter_map(|disk| {
+            let p1 = iso_partition(m.sys(), &disk)?;
+            Some((disk, p1))
+        })
         .collect();
-    let mut f = Finding::default();
-    for (d, p1) in found {
-        let text = match m.marker(&p1) {
-            Ok(Some(t)) => t,
-            Ok(None) => continue,
-            Err(e) => {
-                f.unreadable
-                    .push(format!("{}: its partition 1 can't be read: {e}", d.words()));
-                continue;
+    let mut found = Finding::default();
+    for (disk, p1) in isos {
+        match marker_on(m, &p1) {
+            Ok(Some((marker, doc))) => {
+                let stick = judge(m.sys(), disk, marker, doc, allow.as_deref(), level);
+                found.sticks.push(stick);
             }
-        };
-        let parsed = bko_holt::json::parse(&text)
-            .map_err(|e| format!("isn't JSON ({e:?})"))
-            .and_then(|v| bko_holt::stick::parse_marker(&text).map(|mk| (mk, v)));
-        let (marker, doc) = match parsed {
-            Ok(x) => x,
-            Err(e) => {
-                f.unreadable.push(format!(
-                    "{}: its image marker (/.disk/backotter.json) {e}",
-                    d.words()
-                ));
-                continue;
-            }
-        };
-        f.sticks
-            .push(judge(m.sys(), d, marker, doc, allow.as_deref(), level));
+            // Some other image's stick (an installer's).
+            Ok(None) => {}
+            Err(why) => found.unreadable.push(format!("{}: {why}", disk.words())),
+        }
     }
-    f
+    found
+}
+
+/// The image marker on the ISO 9660 of P1, and the same as a document;
+/// None when there is none.
+///
+/// # Errors
+///
+/// Why it can't be read, in words to go after the disk's.
+fn marker_on(m: &mut dyn Media, p1: &str) -> Result<Option<(Marker, Value)>, String> {
+    // autorewritten
+    let text = m
+        .marker(p1)
+        .map_err(|e| format!("its partition 1 can't be read: {e}"))?;
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    let bad = |why: String| format!("its image marker (/.disk/backotter.json) {why}");
+    let doc = bko_holt::json::parse(&text).map_err(|e| bad(format!("isn't JSON ({e:?})")))?;
+    let marker = bko_holt::stick::parse_marker(&text).map_err(bad)?;
+    Ok(Some((marker, doc)))
 }
 
 /// Conditions 2 to 4 for the disk D whose marker is MARKER.
@@ -381,6 +389,7 @@ pub fn judge(
     allow: Option<&str>,
     level: Level,
 ) -> Stick {
+    // autorewritten
     let mut s = Stick {
         disk: d,
         marker,
@@ -391,6 +400,81 @@ pub fn judge(
     };
     s.refused = refusal(sys, &mut s, allow, level);
     s
+}
+
+/// The first of the conditions S fails.  S's `config_dev` and `stick_id`
+/// are filled in on the way, as far as it gets.
+fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Option<Refusal> {
+    // autorewritten
+    let disk = s.disk.words();
+    if let Some(other) = s.marker.platform.as_deref().filter(|p| *p != "linux") {
+        return Some(no(
+            "not_linux",
+            format!("{disk}: its image restores {other} systems, not this Linux one"),
+        ));
+    }
+
+    // Condition 2: the config partition is there, is the image's size, and
+    // holds what the image put there.
+    let number = s.marker.number;
+    let Some(part) = s.disk.parts.iter().find(|p| p.number == number) else {
+        return Some(no(
+            "file_copied",
+            format!(
+                "{disk} has the image's files but no partition {number}: it was written with a file-copying tool (Rufus in ISO mode, Ventoy); write the image raw (dd, Etcher, GNOME Disks)"
+            ),
+        ));
+    };
+    s.config_dev = format!("/dev/{}", part.name);
+    let bytes = part.bytes;
+    // The marker isn't trusted: its sectors may be too many to multiply.
+    let want = s.marker.sectors.saturating_mul(512);
+    if bytes != want {
+        return Some(no(
+            "repartitioned",
+            format!(
+                "{disk}: partition {number} is {bytes} bytes and the image made it {want}: the stick was repartitioned or reformatted since writing; write the image again"
+            ),
+        ));
+    }
+    let config = read_config(sys, &s.config_dev, &s.marker);
+    s.stick_id = match &config {
+        Ok(id) => id.clone(),
+        // For `stick repair`, which keeps it when it can still be read.
+        Err(_) => any_stick_id(sys, &s.config_dev),
+    };
+    if let (Level::Write, Err(bad)) = (level, config) {
+        let code = if bad.text.starts_with("can't") {
+            "unreadable"
+        } else {
+            "reformatted"
+        };
+        return Some(no(code, format!("{disk}: {} {}", s.config_dev, bad.text)));
+    }
+
+    // Condition 3.
+    let stick = s.words();
+    if !s.disk.in_use.is_empty() {
+        return Some(no(
+            "in_use",
+            format!(
+                "{stick} is in use ({}): unmount its partitions (or close what holds them) first",
+                s.disk.in_use.join("; ")
+            ),
+        ));
+    }
+
+    // Condition 4.
+    let dev = format!("/dev/{}", s.disk.name);
+    if !(s.disk.removable || s.disk.usb || allow == Some(dev.as_str())) {
+        return Some(no(
+            "fixed_disk",
+            format!(
+                "{stick} is neither removable nor on USB: to write it, name it, `bko-backup stick --allow-fixed-disk {dev}`"
+            ),
+        ));
+    }
+    None
 }
 
 /// S (`find`'s, passed at LEVEL) looked for again, just before its config
@@ -482,75 +566,6 @@ pub fn again(m: &mut dyn Media, s: &Stick, level: Level) -> Result<(), Stop> {
             ),
         )
     })
-}
-
-fn refusal(sys: &Sys, s: &mut Stick, allow: Option<&str>, level: Level) -> Option<Refusal> {
-    let n = s.marker.number;
-    let w = s.disk.words();
-    if let Some(p) = s.marker.platform.as_deref().filter(|p| *p != "linux") {
-        return Some(no(
-            "not_linux",
-            format!("{w}: its image restores {p} systems, not this Linux one"),
-        ));
-    }
-    let Some(part) = s.disk.parts.iter().find(|p| p.number == n) else {
-        return Some(no(
-            "file_copied",
-            format!(
-                "{w} has the image's files but no partition {n}: it was written with a file-copying tool (Rufus in ISO mode, Ventoy); write the image raw (dd, Etcher, GNOME Disks)"
-            ),
-        ));
-    };
-    s.config_dev = format!("/dev/{}", part.name);
-    let want = s.marker.sectors.saturating_mul(512);
-    if part.bytes != want {
-        return Some(no(
-            "repartitioned",
-            format!(
-                "{w}: partition {n} is {} bytes and the image made it {want}: the stick was repartitioned or reformatted since writing; write the image again",
-                part.bytes
-            ),
-        ));
-    }
-    let fat = read_config(sys, &s.config_dev, &s.marker);
-    s.stick_id = match &fat {
-        Ok(id) => id.clone(),
-        // For `stick repair`, which keeps it when it can still be read.
-        Err(_) => any_stick_id(sys, &s.config_dev),
-    };
-    if level == Level::Write {
-        if let Err(why) = fat {
-            return Some(no(
-                if why.text.starts_with("can't") {
-                    "unreadable"
-                } else {
-                    "reformatted"
-                },
-                format!("{w}: {} {}", s.config_dev, why.text),
-            ));
-        }
-    }
-    let w = s.words();
-    if !s.disk.in_use.is_empty() {
-        return Some(no(
-            "in_use",
-            format!(
-                "{w} is in use ({}): unmount its partitions (or close what holds them) first",
-                s.disk.in_use.join("; ")
-            ),
-        ));
-    }
-    let named = allow == Some(format!("/dev/{}", s.disk.name).as_str());
-    if !(s.disk.removable || s.disk.usb || named) {
-        return Some(no(
-            "fixed_disk",
-            format!(
-                "{w} is neither removable nor on USB: to write it, name it, `bko-backup stick --allow-fixed-disk /dev/{}`",
-                s.disk.name
-            ),
-        ));
-    }
-    None
 }
 
 /// Why a config partition isn't the image's.

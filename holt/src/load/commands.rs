@@ -17422,6 +17422,9 @@ impl Builder<'_> {
                 args.extend([u, dev]);
             }
         }
+        // DECISION(mx-debian-grub-cfg): on an ESP that MX or antiX shares, EFI/debian/grub.cfg is made
+        // to start this system when the Debian that it starts isn't restored, as their installer does.
+        // Alternative: leave it as the backup has it. User, 2026-12-28.
         Some(
             Cmd::script(GRUB_DEBIAN_STUB, &args)
                 .why(format!("EFI/debian/grub.cfg gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, if what it leads to isn't restored and is on no other disk of the machine; else it stays as it is", gazelle_called(self.gazelle().unwrap_or(id))))

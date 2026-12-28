@@ -489,7 +489,8 @@ the machine then, and says what it did.
 | leads to a filesystem that is on no disk of the machine | replaces the content |
 | leads to one that load made empty, because it wasn't mounted when the dump was made | replaces the content: the usual dual boot on one disk |
 | leads to a filesystem that is restored, or is on another disk of the machine | leaves it byte for byte |
-| names a LUKS container (`cryptomount -u`) that is on a disk and closed | leaves it byte for byte |
+| names a closed LUKS container (`cryptomount -u`) that load made empty | replaces the content |
+| names any other closed LUKS container that is on a disk | leaves it byte for byte |
 | leads to a filesystem that load made empty and that is on another disk too: the source's old disk, still attached | leaves it, with a warning that gives the command to run if that disk goes |
 | holds anything but the lines that `grub-install` writes, or names no UUID, or one of a ZFS pool or a FAT | leaves it, with a warning |
 | isn't there | makes nothing |
@@ -500,8 +501,11 @@ It also leaves the file, with a warning, if:
 - `EFI/MX/grub.cfg` isn't there, or leads to a filesystem that isn't found;
 - a disk is part of an array, a volume group or a bcache that isn't all active and readable:
   the Debian may be in there. An array can be assembled and not started, and a group can
-  have one volume that isn't active; both count. A thin snapshot that LVM leaves inactive
-  does too, so there the file is never corrected by itself;
+  have one volume that isn't active; both count. The same goes for three harmless things, with
+  which load never corrects the file by itself:
+  - a thin snapshot that LVM leaves inactive;
+  - a disk of a volume group that holds no volume;
+  - an Intel or DDF RAID, whose container is never active itself;
 - `blkid` isn't there or fails, or the new file can't be written.
 
 What counts as a file that `grub-install` writes:

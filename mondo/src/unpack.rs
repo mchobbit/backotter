@@ -36,67 +36,93 @@ pub struct Outcome {
 ///
 /// `target`: the first that isn't.
 pub fn is_mounted(layout: &Value, mounts: &[Mount]) -> Result<(), Refusal> {
-    let of_disks = layout.arr_at(&["storage", "disks"]).iter();
-    let parts = of_disks.flat_map(|d| d.arr_at(&["partitions"]));
-    let all: Vec<&Value> = parts
-        .chain(layout.arr_at(&["storage", "dm_devices"]))
-        .collect();
-    let fstab = layout.arr_at(&["storage", "fstab"]).iter();
-    let fstab = fstab.filter(|l| !left_out(layout, l, mounts));
-    let fstab = fstab.map(|l| (l.get_str("resolves_to"), l.get_str("file"), l));
-    let by_hand = layout.arr_at(&["storage", "backup_sources"]).iter();
-    let by_hand = by_hand.map(|l| (l.get_str("device"), l.get_str("path"), l));
-    for (on, file, l) in fstab.chain(by_hand) {
-        let (Some(on), Some(file)) = (on, file) else {
+    // autorewritten
+    let storage = |list| layout.arr_at(&["storage", list]).iter();
+    let fstab = storage("fstab")
+        .filter(|l| !left_out(layout, l, mounts))
+        .map(|l| (l, l.get_str("resolves_to"), l.get_str("file")));
+    let by_hand = storage("backup_sources").map(|l| (l, l.get_str("device"), l.get_str("path")));
+    for (line, device, place) in fstab.chain(by_hand) {
+        let (Some(device), Some(place)) = (device, place) else {
             continue;
         };
-        if !file.starts_with('/') {
+        if !place.starts_with('/') {
             continue; // swap
         }
-        let device = all.iter().find(|d| d.get_str("name") == Some(on));
-        let want = device.and_then(|d| d.str_at(&["content", "type"]));
-        let want = want.unwrap_or("?");
-        let at = file.trim_matches('/').as_bytes();
-        // One driver has the three, and may call itself by another's name.
-        let ext = |t: &str| matches!(t, "ext2" | "ext3" | "ext4");
-        let same = |t: &str| t == want || (ext(t) && ext(want));
-        // Of two on one place the later one is what is seen.
-        let subvolume = device
-            .filter(|_| want == btrfs::KIND)
-            .and_then(|d| btrfs::wanted(layout, d.get("content")?, l));
-        let other = |m: &Mount| {
-            let is = m.root.strip_prefix(b"/").unwrap_or(&m.root);
-            subvolume.as_ref().is_some_and(|w| w.as_bytes() != is)
-        };
-        let why = match mounts.iter().rfind(|m| m.at.bytes() == at) {
-            Some(m) if same(&m.fstype) && other(m) => {
-                let text = format!(
-                    "the layout has {} of a btrfs at {}, and in the target that shows {} of it",
-                    btrfs::the(&subvolume.unwrap_or_default()),
-                    show(file.as_bytes()),
-                    show(&m.root)
-                );
-                return Err(Refusal::new("target", text));
-            }
-            Some(m) if same(&m.fstype) => continue,
-            Some(m) => format!("is of the type {}", show(m.fstype.as_bytes())),
-            None => "isn't mounted".into(),
-        };
-        let text = format!(
-            "the layout has a file system of the type {} at {}, and in the target that {why}",
-            show(want.as_bytes()),
-            show(file.as_bytes())
-        );
-        return Err(Refusal::new("target", text));
+        is_there(layout, line, device, place, mounts)
+            .map_err(|text| Refusal::new("target", text))?;
     }
     Ok(())
 }
 
 /// Whether L, a line of LAYOUT's fstab that MOUNTS lack, is one that `load` leaves out.
 fn left_out(layout: &Value, l: &Value, mounts: &[Mount]) -> bool {
-    let at = l.get_str("file").unwrap_or_default().trim_matches('/');
-    let there = mounts.iter().any(|m| m.at.bytes() == at.as_bytes());
-    !there && btrfs::passed_over(layout, l)
+    let place = l.get_str("file").unwrap_or_default();
+    seen_at(place, mounts).is_none() && btrfs::passed_over(layout, l)
+}
+
+/// What is seen at PLACE: of two that are mounted there, the later one.
+fn seen_at<'a>(place: &str, mounts: &'a [Mount]) -> Option<&'a Mount> {
+    let at = place.trim_matches('/').as_bytes();
+    mounts.iter().rfind(|m| m.at.bytes() == at)
+}
+
+/// Whether PLACE shows what LINE of LAYOUT mounts there from DEVICE.  The error
+/// says how it doesn't.
+fn is_there(
+    layout: &Value,
+    line: &Value,
+    device: &str,
+    place: &str,
+    mounts: &[Mount],
+) -> Result<(), String> {
+    // autorewritten
+    let content = content_of(layout, device);
+    let want = content.and_then(|c| c.get_str("type")).unwrap_or("?");
+    let other = |why: &str| {
+        Err(format!(
+            "the layout has a file system of the type {} at {}, and in the target that {why}",
+            show(want.as_bytes()),
+            show(place.as_bytes())
+        ))
+    };
+    let Some(seen) = seen_at(place, mounts) else {
+        return other("isn't mounted");
+    };
+    if !is_same_type(&seen.fstype, want) {
+        return other(&format!("is of the type {}", show(seen.fstype.as_bytes())));
+    }
+    let subvolume = content
+        .filter(|_| want == btrfs::KIND)
+        .and_then(|c| btrfs::wanted(layout, c, line));
+    let shown = seen.root.strip_prefix(b"/").unwrap_or(&seen.root);
+    match subvolume {
+        Some(path) if path.as_bytes() != shown => Err(format!(
+            "the layout has {} of a btrfs at {}, and in the target that shows {} of it",
+            btrfs::the(&path),
+            show(place.as_bytes()),
+            show(&seen.root)
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What LAYOUT has on the partition or volume NAME.
+fn content_of<'a>(layout: &'a Value, name: &str) -> Option<&'a Value> {
+    let storage = layout.get("storage")?;
+    let disks = storage.arr_at(&["disks"]).iter();
+    let partitions = disks.flat_map(|d| d.arr_at(&["partitions"]));
+    let volumes = storage.arr_at(&["dm_devices"]);
+    let mut devices = partitions.chain(volumes);
+    let device = devices.find(|d| d.get_str("name") == Some(name))?;
+    device.get("content")
+}
+
+/// ext2, ext3 and ext4 are one: one driver has the three, and may call itself by
+/// another's name.
+fn is_same_type(a: &str, b: &str) -> bool {
+    let is_ext = |t| matches!(t, "ext2" | "ext3" | "ext4");
+    a == b || (is_ext(a) && is_ext(b))
 }
 
 pub fn run(media: &Media, tools: &Tools, target: &mut Target, progress: &mut Progress) -> Outcome {

@@ -777,11 +777,7 @@ mod tests {
             format!("#!/bin/sh\n[ \"$1\" = softraid0 ] || exit 1\ncat <<'X'\n{BIOCTL_V}X\n"),
         );
         let bin = t.p("/bin");
-        std::process::Command::new("chmod")
-            .arg("755")
-            .arg(bin.join("bioctl"))
-            .status()
-            .unwrap();
+        crate::testutil::executable(bin.join("bioctl"));
         let path = format!(
             "{}:{}",
             bin.display(),
@@ -1325,11 +1321,7 @@ mod tests {
         let log = t.p("/log");
         let fake = |name: &str, body: &str| {
             t.file(&format!("/bin/{name}"), format!("#!/bin/sh\n{body}\n"));
-            std::process::Command::new("chmod")
-                .arg("755")
-                .arg(bin.join(name))
-                .status()
-                .unwrap();
+            crate::testutil::executable(bin.join(name));
         };
         // Every fstat lists files on other trees: the root, a tree under
         // $m, one whose name starts with $m's.  The rescue image's fstat -f

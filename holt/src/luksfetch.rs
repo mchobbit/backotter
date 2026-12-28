@@ -1046,7 +1046,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&arch);
         (d, files, arch)
     }
 
@@ -1344,7 +1344,7 @@ mod tests {
             "#!/bin/sh\necho 'error: it wrote more than it should' >&2\nexit 1\n",
         )
         .unwrap();
-        std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&arch);
         let list = entries(&layout(vec![h("luks2-header-a.img", b"A")])).unwrap();
         let (code, why) = fetch(&list, &d.path().join("h"), &fetcher(&arch, "latest")).unwrap_err();
         assert_eq!(code, E::HeaderFetchFailed, "{why}");
@@ -1370,7 +1370,7 @@ mod tests {
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&arch);
         let f = Fetch {
             repo: crate::repofile::STANDS_FOR.into(),
             repo_file: Some(at.clone()),

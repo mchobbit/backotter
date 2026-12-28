@@ -1060,10 +1060,9 @@ mod tests {
     fn scripts_under_sh() {
         let (_d, t) = dir("keylink-sh");
         let fake = |name: &str, body: &str| {
-            use std::os::unix::fs::PermissionsExt;
             let f = Path::new(&t).join(name);
             std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&f);
             f
         };
         // cryptsetup: logs its words; exits $OPENS (0: opens, 2: no key),

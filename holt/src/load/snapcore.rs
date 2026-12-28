@@ -621,11 +621,7 @@ mod tests {
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done\n",
         )
         .unwrap();
-        std::process::Command::new("chmod")
-            .arg("755")
-            .arg(&exe)
-            .status()
-            .unwrap();
+        crate::testutil::executable(&exe);
         let layout = format!("{dir}/l a.json");
         let (ok, out, err) = run(&boot_areas_script(&exe, &layout, "vda", "/dev/vdb"));
         assert!(ok, "{err}");

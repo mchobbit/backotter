@@ -707,13 +707,8 @@ fn openindiana_pending_activation_scripts() {
     // gives a directory's entries as ZFS does.
     let root = t.root().to_string_lossy().into_owned();
     let tool = |name: &str, body: &str| {
-        use std::os::unix::fs::PermissionsExt;
         t.file(&format!("/bin/{name}"), format!("#!/bin/sh\n{body}\n"));
-        std::fs::set_permissions(
-            t.p(&format!("/bin/{name}")),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        crate::testutil::executable(t.p(&format!("/bin/{name}")));
     };
     tool(
         "zfs",

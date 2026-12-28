@@ -475,7 +475,6 @@ fn openmamba_dracut_is_the_loop_host_only() {
 /// with the modules and resume= it had.
 #[test]
 fn openmamba_dracut_names_the_image_it_reads() {
-    use std::os::unix::fs::PermissionsExt;
     let t = crate::testutil::TempDir::new("openmamba-dracut");
     let (r, bin, tmp) = (t.path().join("root"), t.path().join("bin"), t.path().join("tmp"));
     for d in [r.join(format!("usr/lib/modules/{KV}/kernel/fs/btrfs")), bin.clone(), tmp.clone()] {
@@ -493,7 +492,7 @@ fn openmamba_dracut_names_the_image_it_reads() {
     for (name, body) in [("lsinitrd", lsinitrd.as_str()), ("dracut", "printf '[%s]' \"$@\"; echo")] {
         let f = bin.join(name);
         std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&f);
     }
     for script in [OPENMAMBA_DRACUT_EACH_KERNEL, OPENMAMBA_DRACUT_EACH_KERNEL_TAB] {
         let script = script.replace("/lib/modules/*", "$R/lib/modules/*").replace("\"/$p\"", "\"$R/$p\"");

@@ -1275,6 +1275,7 @@ fn check_listed(
     problems.extend(missing_tools(sys, &built, &scripts));
     if wipes && crate::other::Family::current() == Some(crate::other::Family::FreeBsd) {
         problems.extend(geom_held(sys, &mapping));
+        problems.extend(left_open(opts, &system, &mapping, &built));
     }
     // The backup itself, while the disks still hold what they held.
     if wipes {
@@ -1631,6 +1632,48 @@ fn geom_held(sys: &Sys, mapping: &target::Mapping) -> Vec<Problem> {
             .with("disk", src.as_str())
             .with("target", tgt.as_str())
             .with("uses", names),
+        )
+    };
+    mapping.pairs.iter().filter_map(one).collect()
+}
+
+/// Targets that an earlier load's own mounts or pool keep open: the partition
+/// stage lets go of them on Linux (release.rs); here it can't write the disk.
+fn left_open(
+    opts: &Options,
+    system: &target::System,
+    mapping: &target::Mapping,
+    built: &Built,
+) -> Vec<Problem> {
+    let on = |dev: &str, tgt: &str| {
+        let rest = dev.strip_prefix("/dev/").unwrap_or(dev).strip_prefix(tgt);
+        rest.is_some_and(|r| r.is_empty() || r.starts_with(['p', 's']))
+    };
+    let one = |(src, tgt): &(String, String)| {
+        let mounts = system.mounts.iter().filter(|m| {
+            on(&m.source, tgt) && std::path::Path::new(&m.target).starts_with(&opts.target)
+        });
+        let mut uses: Vec<String> = mounts
+            .map(|m| format!("{} mounted at {}", m.source, m.target))
+            .collect();
+        let pools = system.pools.iter().filter(|p| {
+            p.is_ours(&built.pools, &opts.target) && p.devices.iter().any(|d| on(d, tgt))
+        });
+        uses.extend(pools.map(|p| format!("pool {} imported", p.name)));
+        if uses.is_empty() {
+            return None;
+        }
+        Some(
+            Problem::new(
+                ProblemCode::InUse,
+                format!(
+                    "{src} -> /dev/{tgt}: an earlier restore is still open there ({}), so it can't be written: run the same with --only close --commit first, then run this again",
+                    uses.join(", ")
+                ),
+            )
+            .with("disk", src.as_str())
+            .with("target", tgt.as_str())
+            .with("uses", uses),
         )
     };
     mapping.pairs.iter().filter_map(one).collect()
@@ -3770,6 +3813,52 @@ Options:
             "{:?}",
             p.problems
         );
+    }
+
+    /// What an earlier load left mounted or imported on a target: said
+    /// before the run, as FreeBSD writes no disk that is open.
+    #[test]
+    fn an_earlier_restore_still_open_is_named() {
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let mut built = commands::build(&l, &opts(&[]), &Mapping::default());
+        built.pools = vec!["zroot".into()];
+        let m = Mapping {
+            pairs: vec![("vtbd0".into(), "vtbd2".into())],
+            ..Mapping::default()
+        };
+        let t = tree();
+        let bare = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let sys = |mounts: &[(&str, &str)], altroot: &str, dev: &str| target::System {
+            mounts: mounts
+                .iter()
+                .map(|(s, t)| crate::mounts::Mount {
+                    source: (*s).to_string(),
+                    target: (*t).to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            pools: vec![target::ImportedPool {
+                name: "zroot".into(),
+                altroot: altroot.into(),
+                devices: vec![dev.into()],
+            }],
+            ..target::scan(&bare, &opts(&[]), &[])
+        };
+        let at = opts(&[]).target;
+        let said = |s: &target::System| -> Vec<String> {
+            left_open(&opts(&[]), s, &m, &built).into_iter().map(|p| p.text).collect()
+        };
+        let p = said(&sys(&[("/dev/vtbd2p3", at.as_str())], "-", "vtbd2p3"));
+        assert!(p.len() == 1 && p[0].contains(&format!("(/dev/vtbd2p3 mounted at {at}),")), "{p:?}");
+        let p = said(&sys(&[], &at, "vtbd2p3"));
+        assert!(p.len() == 1 && p[0].contains("(pool zroot imported),"), "{p:?}");
+        // Another disk's, a memory disk there, another system's pool.
+        for s in [
+            sys(&[("/dev/vtbd20p3", at.as_str()), ("tmpfs", at.as_str())], "-", "vtbd2p3"),
+            sys(&[("/dev/vtbd2p3", "/mnt/else")], &at, "vtbd20p3"),
+        ] {
+            assert!(said(&s).is_empty());
+        }
     }
 
     /// Text mode: a key file that isn't there or is empty, and a question

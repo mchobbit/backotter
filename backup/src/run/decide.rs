@@ -38,19 +38,22 @@ pub fn iso_weekday(secs: i64) -> u32 {
 
 /// The group's newest checked snapshot (Run step 11's C): of HOST, no
 /// label (the run's `--group-by host,label` group), without
-/// `bko-unchecked`, and not EXCEPT (the run's own); each backup once
-/// (`leftovers`).
+/// `bko-unchecked` or `bko-damaged`, and not EXCEPT (the run's own); each
+/// backup once (`leftovers`).
 pub fn newest_checked<'a>(
     snaps: &'a [Snapshot],
     host: &str,
     except: Option<&str>,
 ) -> Option<&'a Snapshot> {
+    // autorewritten
+    // The left-over copies go first: one whose standing copy is damaged
+    // isn't a checked backup.
     each_once(snaps)
         .into_iter()
         .filter(|s| s.hostname == host && s.label.is_empty())
         .filter(|s| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG))
         .filter(|s| Some(s.id.as_str()) != except)
-        .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+        .max_by_key(|s| (s.utc, &s.id))
 }
 
 /// What the group's checked backups carry on to the next one.
@@ -76,6 +79,7 @@ pub fn carried(
     known: bool,
     read: &mut dyn FnMut(&Snapshot) -> Result<Option<Value>, String>,
 ) -> Carried {
+    // autorewritten
     let mut out = Carried::default();
     let mut times = Vec::new();
     let mut said = false;
@@ -85,17 +89,20 @@ pub fn carried(
         match read(&s) {
             Ok(Some(doc)) => {
                 out.sequence = out.sequence.max(system::sequence_of(&doc));
+                // The one it says, else the snapshot's own time.
                 times.push(system::snapshot_since(Some(&doc), Some(&s)));
                 said = doc
                     .get_str(bko_holt::stick::LAYOUTS_SINCE_KEY)
-                    .is_some_and(|t| system::stamp(t).is_some());
+                    .and_then(system::stamp)
+                    .is_some();
             }
             Ok(None) => break,
-            Err(e) => out.unread.push((s.id.clone(), e)),
+            Err(why) => out.unread.push((s.id.clone(), why)),
         }
         if known || said {
             break;
         }
+        // Every copy of this backup, not S alone.
         rest.retain(|o| o.first_id() != s.first_id());
     }
     if said || out.unread.is_empty() {
@@ -111,20 +118,26 @@ fn state_tag(t: &str) -> bool {
         || t.starts_with("inconsistent:")
 }
 
+/// The tags of S that no tag change touches, sorted: their order says
+/// nothing.
+fn lasting_tags(s: &Snapshot) -> Vec<&str> {
+    let mut tags: Vec<&str> = s.tags.iter().map(String::as_str).collect();
+    tags.retain(|t| !state_tag(t));
+    tags.sort_unstable();
+    tags
+}
+
 /// Whether A and B are one backup saved twice: the same first ID and the
-/// same tree, alike but for the tags this tool changes.
+/// same tree (a known one), alike but for the tags this tool changes.
 fn same_backup(a: &Snapshot, b: &Snapshot) -> bool {
-    let others = |s: &Snapshot| {
-        let mut t: Vec<String> = s.tags.clone();
-        t.retain(|t| !state_tag(t));
-        t.sort_unstable();
-        t
-    };
     a.utc == b.utc
         && a.first_id() == b.first_id()
         && !a.tree.is_empty()
-        && (&a.tree, &a.hostname, &a.label, &a.paths) == (&b.tree, &b.hostname, &b.label, &b.paths)
-        && others(a) == others(b)
+        && a.tree == b.tree
+        && a.hostname == b.hostname
+        && a.label == b.label
+        && a.paths == b.paths
+        && lasting_tags(a) == lasting_tags(b)
 }
 
 /// The copies left over in SNAPS by a tag change that was cut short, each
@@ -136,6 +149,8 @@ fn same_backup(a: &Snapshot, b: &Snapshot) -> bool {
 /// `bko-read-owed` does both, and on means a read too many, never one too
 /// few.
 pub fn leftovers(snaps: &[Snapshot]) -> Vec<(&Snapshot, &Snapshot)> {
+    // autorewritten
+    // The greatest stands; the ID only settles a tie.
     let rank = |s: &Snapshot| {
         (
             s.has_tag(DAMAGED_TAG),
@@ -150,7 +165,7 @@ pub fn leftovers(snaps: &[Snapshot]) -> Vec<(&Snapshot, &Snapshot)> {
             let stands = snaps
                 .iter()
                 .filter(|o| same_backup(s, o))
-                .max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id)))?;
+                .max_by(|a, b| (rank(a), &a.id).cmp(&(rank(b), &b.id)))?;
             (stands.id != s.id).then_some((s, stands))
         })
         .collect()

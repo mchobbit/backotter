@@ -149,8 +149,9 @@ pub(crate) fn problems(
         .collect()
 }
 
-/// Whether something holds K's node here, which `KeptWipe::dev` gives by its
-/// kernel name or as /dev/mapper/NAME.
+/// Whether something holds K's node here, found by its kernel name or as
+/// /dev/mapper/NAME.  An md array's, which `KeptWipe::dev` gives as
+/// /dev/md/NAME, is never found: it's left to `guard` to see it open.
 fn is_open(k: &KeptWipe, system: &System) -> bool {
     let node = k.dev.trim_start_matches("/dev/");
     let dm_name = node.strip_prefix("mapper/");
@@ -684,7 +685,8 @@ mod tests {
     }
 
     impl Rescue {
-        /// KEPT: the dump kept both containers' headers; else neither's.
+        /// KEPT: the dump kept both containers' headers; else neither's, and
+        /// the folder that `opts` names for them isn't there.
         fn new(name: &str, kept: bool) -> Self {
             // autorewritten
             use std::os::unix::fs::PermissionsExt;
@@ -711,15 +713,16 @@ mod tests {
             for (p, mode) in [("/k/pw", 0o600), ("/k", 0o700)] {
                 std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(mode)).unwrap();
             }
-            let headers = BOXES.map(|Luks { part, uuid, .. }| {
+            let keep_header = |Luks { part, uuid, .. }: Luks| {
                 let file = format!("/hdr/{part}.img");
                 t.file(&file, format!("{part}'s header"));
                 let sha256 = crate::bytes::sha256_file(&t.p(&file)).unwrap();
                 format!(
                     r#"{{"device": "{part}", "luks_uuid": "{uuid}", "file": "{part}.img", "sha256": "{sha256}"}}"#
                 )
-            });
-            let lay = two_boxes(kept.then(|| headers.join(", ")).as_deref());
+            };
+            let headers = kept.then(|| BOXES.map(keep_header).join(", "));
+            let lay = two_boxes(headers.as_deref());
             let rustic = "rustic 0.12.0+backotter.4\n";
             let runner = FakeRunner::default().with("/usr/sbin/rustic-bko --version", rustic);
             Self {

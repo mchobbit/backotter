@@ -151,14 +151,17 @@ fn harmless(line: &str) -> bool {
 /// A block while it is read.
 struct Block {
     disk: Disk,
+    /// The first line: its number, and all of it.
     line: u32,
     head: String,
-    /// Of the first line.
+    /// Of the whole disk, by the first line.
     sectors: Option<u64>,
-    /// Bytes: of a sector, by the `Units` line.
+    /// Bytes of a sector, by the `Units` line.
     unit: Option<u64>,
+    /// Whether these lines have been there.
     model: bool,
     io_size: bool,
+    /// By the header of the partitions, once it has been there.
     columns: Option<Columns>,
 }
 
@@ -173,8 +176,10 @@ enum Columns {
 }
 
 impl Block {
-    /// HEAD is LINE after `Disk /`.
+    /// LINE is the first one, and HEAD what follows `Disk /` in it.
     fn new(n: u32, line: &str, head: &str) -> Self {
+        // autorewritten
+        // A line that isn't as it should be still has to name its disk.
         let device = head.split([':', ' ']).next().unwrap_or_default();
         let mut b = Self {
             disk: Disk {
@@ -205,45 +210,53 @@ impl Block {
     /// `dev/vda: 16 GiB, 17179869184 bytes, 33554432 sectors`; the sectors
     /// since 2.22.
     fn first_line(&mut self, head: &str) -> Option<()> {
+        // autorewritten
         let (device, sizes) = head.split_once(": ")?;
         if !device.starts_with("dev/") || device.contains(char::is_whitespace) {
             return None;
         }
         self.disk.device = format!("/{device}");
+        // `16 GiB` is for people.
         let mut sizes = sizes.split(", ").skip(1);
         self.disk.bytes = number(sizes.next()?.strip_suffix(" bytes")?)?;
-        self.sectors = match sizes.next() {
-            Some(s) => Some(number(s.strip_suffix(" sectors")?)?),
-            None => None,
-        };
+        if let Some(sectors) = sizes.next() {
+            self.sectors = Some(number(sectors.strip_suffix(" sectors")?)?);
+        }
         sizes.next().is_none().then_some(())
     }
 
-    /// A line of the block; `None` if it isn't understood.  Nothing but rows
-    /// can come twice: a second one would be another disk's.
+    /// A line of the block; `None` if it isn't understood.  What tells
+    /// something of the disk can't come twice, but for rows: a second one would
+    /// be another disk's.
     fn take(&mut self, line: &str) -> Option<()> {
+        // autorewritten
+        if let Some(sizes) = line.strip_prefix("Sector size (logical/physical): ") {
+            return self.sector_size(sizes);
+        }
         // Numbers of no use, and forms that vary: only the size is taken.
         let other = matches!(self.disk.table, Some(TableKind::Other(_)));
-        if self.disk.form == Form::Cylinders || other {
-            if let Some(v) = line.strip_prefix("Sector size (logical/physical): ") {
-                return self.sector_size(v);
-            }
+        if other || self.disk.form == Form::Cylinders {
             return Some(());
+        }
+        // With `=` up to 2.25.
+        let units = line.strip_prefix("Units: ");
+        if let Some(units) = units.or_else(|| line.strip_prefix("Units = ")) {
+            return self.units(units);
         }
         let (key, value) = line.split_once(": ").unwrap_or((line, ""));
         match key {
-            "Disk model" => first(&mut self.model).map(|()| {
-                self.disk.model = Some(value.trim().into()).filter(|m: &String| !m.is_empty());
-            }),
-            "Units" => self.units(value),
-            "Sector size (logical/physical)" => self.sector_size(value),
+            "Disk model" => {
+                first(&mut self.model)?;
+                self.disk.model = Some(value.trim().to_owned()).filter(|m| !m.is_empty());
+                Some(())
+            }
             "I/O size (minimum/optimal)" => first(&mut self.io_size),
             "Disklabel type" | "Disk label type" => {
                 let kind = match value {
+                    "" => return None,
                     "gpt" => TableKind::Gpt,
                     "dos" => TableKind::Dos,
-                    "" => return None,
-                    _ => TableKind::Other(value.into()),
+                    other => TableKind::Other(other.into()),
                 };
                 set(&mut self.disk.table, kind)
             }
@@ -251,43 +264,41 @@ impl Block {
                 let id = match self.disk.table {
                     Some(TableKind::Gpt) => guid(value)?,
                     Some(TableKind::Dos) => signature(value)?,
-                    // Before 2.22 only: those have cylinders.
+                    // Without a label only before 2.22: those have cylinders.
                     _ => return None,
                 };
                 set(&mut self.disk.id, id)
             }
             "Alignment offset" | "Geometry" => Some(()),
-            _ => {
-                if let Some(v) = line.strip_prefix("Units = ") {
-                    return self.units(v);
-                }
-                // 2.22: `255 heads, 63 sectors/track, 1305 cylinders, ...`.
-                if line.contains(" heads, ") && line.contains(" sectors/track, ") {
-                    return Some(());
-                }
-                self.table(line)
-            }
+            // 2.22: `255 heads, 63 sectors/track, 1305 cylinders, ...`.
+            _ if line.contains(" heads, ") && line.contains(" sectors/track, ") => Some(()),
+            _ => self.table(line),
         }
     }
 
     /// `sectors of 1 * 512 = 512 bytes`, or cylinders.
     fn units(&mut self, value: &str) -> Option<()> {
+        // autorewritten
         if value.starts_with("cylinders of ") && self.unit.is_none() {
             self.disk.form = Form::Cylinders;
             return Some(());
         }
-        let v = value.strip_prefix("sectors of 1 * ")?;
-        let (one, all) = v.strip_suffix(" bytes")?.split_once(" = ")?;
+        let sum = value.strip_prefix("sectors of 1 * ")?;
+        let (one, all) = sum.strip_suffix(" bytes")?.split_once(" = ")?;
         let unit = number(one)?;
-        (number(all)? == unit).then_some(())?;
+        if number(all)? != unit {
+            return None;
+        }
         set(&mut self.unit, unit)
     }
 
-    /// `512 bytes / 4096 bytes`.
+    /// `512 bytes / 4096 bytes`: the first is the one that counts.
     fn sector_size(&mut self, value: &str) -> Option<()> {
-        let logical = value.split_once(" bytes / ")?.0;
+        let (logical, _) = value.split_once(" bytes / ")?;
         let size = u32::try_from(number(logical)?).ok()?;
-        (size.is_power_of_two() && (512..=4096).contains(&size)).then_some(())?;
+        if !size.is_power_of_two() || !(512..=4096).contains(&size) {
+            return None;
+        }
         set(&mut self.disk.sector_size, size)
     }
 

@@ -262,6 +262,8 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
 - The minimum is Rust 1.95 (user, 2026-12-28), for every bko* program (bko-holt,
   bko-backup, bko-rescue, bko-mondo) and the rustic forks: rustic_core 0.15.0
   needs it. Going above 1.95 is the user's decision.
+- Every release build has the flag against Rust issue 164297 (a fault that
+  silently makes wrong code): docs/rust-fault-164297.md.
 
 ## Naming
 - BackOtter abbreviates to `bko`/`BKO` (restic-bko, BKO-CHECK), never `bo`/`BO`.

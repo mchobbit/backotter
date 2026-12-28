@@ -93,11 +93,14 @@ pub(crate) fn below(dir: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// A line of /proc/self/mountinfo.  Other systems' lists have no mount IDs:
+/// there `id` and `parent` are 0.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Mount {
     pub id: u32,
     pub parent: u32,
     pub devno: String,
+    /// The directory of the filesystem that is mounted (findmnt's FSROOT).
     pub root: String,
     pub target: String,
     pub options: String,
@@ -106,32 +109,232 @@ pub struct Mount {
     pub super_options: String,
 }
 
+/// `/proc/self/mountinfo` (`proc_pid_mountinfo(5)`), less the lines that aren't
+/// whole.
 pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        let Some(dash) = f.iter().position(|x| *x == "-") else {
-            continue;
-        };
-        if dash < 6 || f.len() < dash + 3 {
-            continue;
-        }
-        let (Ok(id), Ok(parent)) = (f[0].parse(), f[1].parse()) else {
-            continue;
-        };
-        out.push(Mount {
-            id,
-            parent,
-            devno: f[2].to_string(),
-            root: unescape(f[3]),
-            target: unescape(f[4]),
-            options: f[5].to_string(),
-            fstype: f[dash + 1].to_string(),
-            source: unescape(f[dash + 2]),
-            super_options: f.get(dash + 3).map(ToString::to_string).unwrap_or_default(),
-        });
+    text.lines().filter_map(mount_of).collect()
+}
+
+fn mount_of(line: &str) -> Option<Mount> {
+    // autorewritten
+    // Only one space ends a field: the source can be empty.
+    let f: Vec<&str> = line.split(' ').collect();
+    // After the options come any number of optional fields (`shared:1`), and
+    // a lone `-` ends them.
+    let dash = f.iter().position(|x| *x == "-")?;
+    let (&[id, parent, devno, root, target, options, ..], &[_, fstype, source, ..]) =
+        f.split_at(dash)
+    else {
+        return None;
+    };
+    Some(Mount {
+        id: id.parse().ok()?,
+        parent: parent.parse().ok()?,
+        devno: devno.to_string(),
+        root: unescape(root),
+        target: unescape(target),
+        options: options.to_string(),
+        fstype: fstype.to_string(),
+        source: unescape(source),
+        super_options: f.get(dash + 3).copied().unwrap_or_default().to_string(),
+    })
+}
+
+/// Virtual filesystems that say nothing about the disk layout.
+///
+/// erofs isn't here: an erofs view, KDE Linux's or GNOME OS's /usr, is left out
+/// by `report::erofs_view`, which sees the device or image file under it; an
+/// erofs on a plain partition stays a layout mount.
+pub(crate) const PSEUDO: &[&str] = &[
+    "proc",
+    "sysfs",
+    "devtmpfs",
+    "devpts",
+    "tmpfs",
+    "securityfs",
+    "cgroup",
+    "cgroup2",
+    "pstore",
+    "efivarfs",
+    "bpf",
+    "debugfs",
+    "tracefs",
+    "configfs",
+    "fusectl",
+    "mqueue",
+    "hugetlbfs",
+    "autofs",
+    "binfmt_misc",
+    "rpc_pipefs",
+    "nsfs",
+    "ramfs",
+    "selinuxfs",
+    "fuse.gvfsd-fuse",
+    "fuse.portal",
+    "nfsd",
+    "overlay",
+    "squashfs",
+    "fuse.lxcfs",
+];
+
+/// Whether M is part of the disk layout: neither a virtual filesystem nor
+/// Proxmox VE's own.
+pub fn is_layout_mount(m: &Mount) -> bool {
+    !PSEUDO.contains(&m.fstype.as_str()) && !is_pmxcfs(m)
+}
+
+/// Proxmox VE's cluster file system, pmxcfs: a FUSE view (`/dev/fuse on
+/// /etc/pve type fuse`) of /var/lib/pve-cluster/config.db, which is a file
+/// on `/` and comes back with it.  Only that mount: another plain `fuse`
+/// mount is taken as one of the layout's.
+pub fn is_pmxcfs(m: &Mount) -> bool {
+    m.fstype == "fuse" && m.target == "/etc/pve"
+}
+
+/// Whether ROOT (a mount's FSROOT) is a strict subdirectory of ANC.
+fn strictly_under(root: &str, anc: &str) -> bool {
+    below(anc.trim_end_matches('/'), root.trim_end_matches('/'))
+}
+
+/// The mount M is an alias of, if any: another of MOUNTS of the same
+/// filesystem whose FSROOT is a parent directory of M's, so M's files are
+/// already in it (ostree's /etc, a bind of /root/ostree/deploy/S/deploy/C.N/etc
+/// beside /sysroot's /root; its stateroot var; any bind of a directory).
+/// Of several, the deepest, and of equally deep ones the first.  A btrfs
+/// subvolume's own root is never an alias, though the top level (FSROOT /) is
+/// mounted too: it's another subvolume, not a directory of one.
+pub fn alias_of<'a>(m: &Mount, mounts: &[&'a Mount]) -> Option<&'a Mount> {
+    // autorewritten
+    let btrfs = m.fstype == "btrfs";
+    if btrfs && m.is_subvolume_root() {
+        return None;
     }
-    out
+    mounts
+        .iter()
+        .copied()
+        // Another is one with another ID: in a list without them none is.
+        .filter(|o| o.id != m.id && o.devno == m.devno && o.fstype == m.fstype)
+        .filter(|o| strictly_under(&m.root, &o.root))
+        .filter(|o| !btrfs || o.is_subvolume_root())
+        .min_by_key(|o| std::cmp::Reverse(o.root.len()))
+}
+
+impl Mount {
+    /// The btrfs subvolume (subvol=) of a btrfs mount, as the kernel writes it
+    /// (`bare`).
+    pub fn btrfs_subvol(&self) -> Option<String> {
+        kernel_subvol(&self.super_options).map(str::to_string)
+    }
+
+    /// Whether a btrfs mount shows a subvolume's own root (FSROOT is its
+    /// subvol=), not a directory inside it.  A mount without subvol= (older
+    /// kernels) counts as one.
+    pub fn is_subvolume_root(&self) -> bool {
+        // `root` has no escapes left for `bare` to undo.
+        kernel_subvol(&self.super_options)
+            .is_none_or(|subvol| bare(subvol) == self.root.trim_matches('/'))
+    }
+
+    /// Whether it is a union in user space of several directories.
+    pub(crate) fn is_union(&self) -> bool {
+        source_dirs(&self.fstype, &self.source).len() > 1
+    }
+
+    /// The directories this mount is a view of: an overlay's layers, or what
+    /// another filesystem has as its source (`source_dirs`).
+    fn views(&self) -> Vec<String> {
+        // autorewritten
+        if self.fstype != "overlay" {
+            let dirs = source_dirs(&self.fstype, &self.source);
+            return dirs.into_iter().map(str::to_string).collect();
+        }
+        let options = self.super_options.split(',');
+        let mut layers = Vec::new();
+        for (name, value) in options.filter_map(|o| o.split_once('=')) {
+            match name {
+                "lowerdir" => layers.extend(lower_dirs(&unescape(value))),
+                "lowerdir+" | "upperdir" => layers.push(unescape(value)),
+                _ => {}
+            }
+        }
+        layers
+    }
+
+    /// Whether this mount is a view of what its mount point showed before:
+    /// an overlay with that directory as a layer (systemd-sysext's over a
+    /// /usr of its own), or a filesystem whose source that directory is.
+    fn views_its_place(&self) -> bool {
+        let at = self.target.trim_end_matches('/');
+        self.views().iter().any(|d| d.trim_end_matches('/') == at)
+    }
+
+    /// Whether it is a view of the directory AT or of one below it: an
+    /// overlay over /srv whose layers are /srv/base and /srv/up.
+    pub(crate) fn views_in(&self, at: &str) -> bool {
+        self.views().iter().any(|d| d == at || below(at, d))
+    }
+
+    /// The mount as layout.json has it.  DEVICE is the one that it is on;
+    /// USAGE is the filesystem's size, what is free, and what of that is for
+    /// ordinary users.
+    pub fn to_json(&self, device: Option<&str>, usage: Option<(u64, u64, u64)>) -> Value {
+        // autorewritten
+        let mut o = Obj::new()
+            .set("target", self.target.as_str())
+            .set("source", self.source.as_str())
+            .set("fstype", self.fstype.as_str())
+            .set("devno", self.devno.as_str())
+            .set("device", device)
+            .set("root", self.root.as_str())
+            .set("options", self.options.as_str())
+            .set("super_options", self.super_options.as_str());
+        if let Some((total, free, available)) = usage {
+            o.put("size_bytes", total);
+            o.put("used_bytes", total.saturating_sub(free));
+            o.put("available_bytes", available);
+        }
+        o.build()
+    }
+}
+
+/// The directories that SOURCE, of a mount of the type FSTYPE, names: the one
+/// that it shows (ecryptfs, bindfs), or the several of a union in user space,
+/// each with its whole path (`/a:/b`, as mergerfs has it with fsname=, or
+/// `/a;/b`, mhddfs).  A union's whole source comes first, as it could be one
+/// directory's name too.  By itself mergerfs leaves out what they all begin
+/// with, and so names none.
+pub(crate) fn source_dirs<'a>(fstype: &str, source: &'a str) -> Vec<&'a str> {
+    // autorewritten
+    let is_dir = |d: &str| d.starts_with('/') && !d.starts_with("/dev/");
+    if !is_dir(source) {
+        return vec![];
+    }
+    let mut dirs = vec![source];
+    if fstype == "fuse" || fstype.starts_with("fuse.") {
+        let branches: Vec<&str> = source.split([':', ';', ',']).collect();
+        if branches.len() > 1 && branches.iter().all(|b| is_dir(b)) {
+            dirs.extend(branches);
+        }
+    }
+    dirs
+}
+
+/// The directories of an overlay's lowerdir=, a colon in one of them
+/// written `\:`.
+fn lower_dirs(list: &str) -> Vec<String> {
+    // autorewritten
+    let mut dirs = Vec::new();
+    let mut dir = String::new();
+    let mut chars = list.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ':' => dirs.push(std::mem::take(&mut dir)),
+            '\\' => dir.extend(chars.next()),
+            _ => dir.push(c),
+        }
+    }
+    dirs.push(dir);
+    dirs
 }
 
 /// The mount that hides M, one of ALL (/proc/self/mountinfo's list), at its
@@ -249,190 +452,6 @@ pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
         }
     }
     false
-}
-
-/// Virtual filesystems that say nothing about the disk layout.
-pub(crate) const PSEUDO: &[&str] = &[
-    "proc",
-    "sysfs",
-    "devtmpfs",
-    "devpts",
-    "tmpfs",
-    "securityfs",
-    "cgroup",
-    "cgroup2",
-    "pstore",
-    "efivarfs",
-    "bpf",
-    "debugfs",
-    "tracefs",
-    "configfs",
-    "fusectl",
-    "mqueue",
-    "hugetlbfs",
-    "autofs",
-    "binfmt_misc",
-    "rpc_pipefs",
-    "nsfs",
-    "ramfs",
-    "selinuxfs",
-    "fuse.gvfsd-fuse",
-    "fuse.portal",
-    "nfsd",
-    "overlay",
-    "squashfs",
-    // (erofs isn't here: an erofs view, KDE Linux's or GNOME OS's /usr, is
-    // left out by report::erofs_view, which sees the device or image file
-    // under it; an erofs on a plain partition stays a layout mount.)
-    "fuse.lxcfs",
-];
-
-pub fn is_layout_mount(m: &Mount) -> bool {
-    !PSEUDO.contains(&m.fstype.as_str()) && !is_pmxcfs(m)
-}
-
-/// Proxmox VE's cluster file system, pmxcfs: a FUSE view (`/dev/fuse on
-/// /etc/pve type fuse`) of /var/lib/pve-cluster/config.db, which is a file
-/// on `/` and comes back with it.  Only that mount: another plain `fuse`
-/// mount is taken as one of the layout's, as before.
-pub fn is_pmxcfs(m: &Mount) -> bool {
-    m.fstype == "fuse" && m.target == "/etc/pve"
-}
-
-/// Whether ROOT (a mount's FSROOT) is a strict subdirectory of ANC.
-fn strictly_under(root: &str, anc: &str) -> bool {
-    let (r, a) = (root.trim_end_matches('/'), anc.trim_end_matches('/'));
-    !r.is_empty() && r != a && r.starts_with(&format!("{a}/"))
-}
-
-/// The mount M is an alias of, if any: another of MOUNTS of the same
-/// filesystem whose FSROOT is a parent directory of M's, so M's files are
-/// already in it (ostree's /etc, a bind of /root/ostree/deploy/S/deploy/C.N/etc
-/// beside /sysroot's /root; its stateroot var; any bind of a directory).
-/// Of several, the deepest.  A btrfs subvolume's own root is never an
-/// alias, though the top level (FSROOT /) is mounted too: it's another
-/// subvolume, not a directory of one.
-pub fn alias_of<'a>(m: &Mount, mounts: &[&'a Mount]) -> Option<&'a Mount> {
-    if m.fstype == "btrfs" && m.is_subvolume_root() {
-        return None;
-    }
-    mounts
-        .iter()
-        .copied()
-        .filter(|o| {
-            !std::ptr::eq(*o, m) && o.id != m.id && o.devno == m.devno && o.fstype == m.fstype
-        })
-        .filter(|o| o.fstype != "btrfs" || o.is_subvolume_root())
-        .filter(|o| strictly_under(&m.root, &o.root))
-        .fold(None, |best: Option<&Mount>, o| match best {
-            Some(b) if b.root.len() >= o.root.len() => Some(b),
-            _ => Some(o),
-        })
-}
-
-impl Mount {
-    /// The btrfs subvolume (subvol=) of a btrfs mount, as the kernel writes it
-    /// (`bare`).
-    pub fn btrfs_subvol(&self) -> Option<String> {
-        kernel_subvol(&self.super_options).map(str::to_string)
-    }
-    /// Whether a btrfs mount shows a subvolume's own root (FSROOT is its
-    /// subvol=), not a directory inside it.  A mount without subvol= (older
-    /// kernels) counts as one.
-    pub fn is_subvolume_root(&self) -> bool {
-        match self.btrfs_subvol() {
-            Some(sv) => bare(&sv) == self.root.trim_matches('/'),
-            None => true,
-        }
-    }
-    /// Whether it is a union in user space of several directories.
-    pub(crate) fn is_union(&self) -> bool {
-        source_dirs(&self.fstype, &self.source).len() > 1
-    }
-    /// The directories this mount is a view of: an overlay's layers, or what
-    /// another filesystem has as its source (`source_dirs`).
-    fn views(&self) -> Vec<String> {
-        if self.fstype != "overlay" {
-            let dirs = source_dirs(&self.fstype, &self.source).into_iter();
-            return dirs.map(str::to_string).collect();
-        }
-        let mut out = Vec::new();
-        for (k, v) in self
-            .super_options
-            .split(',')
-            .filter_map(|o| o.split_once('='))
-        {
-            match k {
-                "lowerdir" => out.extend(lower_dirs(&unescape(v))),
-                "lowerdir+" | "upperdir" => out.push(unescape(v)),
-                _ => {}
-            }
-        }
-        out
-    }
-    /// Whether this mount is a view of what its mount point showed before:
-    /// an overlay with that directory as a layer (systemd-sysext's over a
-    /// /usr of its own), or a filesystem whose source that directory is.
-    fn views_its_place(&self) -> bool {
-        let at = self.target.trim_end_matches('/');
-        self.views().iter().any(|d| d.trim_end_matches('/') == at)
-    }
-    /// Whether it is a view of the directory AT or of one below it: an
-    /// overlay over /srv whose layers are /srv/base and /srv/up.
-    pub(crate) fn views_in(&self, at: &str) -> bool {
-        self.views().iter().any(|d| d == at || below(at, d))
-    }
-    pub fn to_json(&self, device: Option<&str>, usage: Option<(u64, u64, u64)>) -> Value {
-        let mut o = Obj::new()
-            .set("target", self.target.as_str())
-            .set("source", self.source.as_str())
-            .set("fstype", self.fstype.as_str())
-            .set("devno", self.devno.as_str())
-            .set("device", device)
-            .set("root", self.root.as_str())
-            .set("options", self.options.as_str())
-            .set("super_options", self.super_options.as_str());
-        if let Some((total, free, avail)) = usage {
-            o.put("size_bytes", total);
-            o.put("used_bytes", total.saturating_sub(free));
-            o.put("available_bytes", avail);
-        }
-        o.build()
-    }
-}
-
-/// The directories that SOURCE, of a mount of the type FSTYPE, names: the one
-/// that it shows (ecryptfs, bindfs), or the several of a union in user space,
-/// each with its whole path (`/a:/b`, as mergerfs has it with fsname=, or
-/// `/a;/b`, mhddfs).  By itself mergerfs leaves out what they all begin with,
-/// and so names none.
-pub(crate) fn source_dirs<'a>(fstype: &str, source: &'a str) -> Vec<&'a str> {
-    let is_dir = |d: &&str| d.starts_with('/') && !d.starts_with("/dev/");
-    let mut out = vec![source];
-    if fstype == "fuse" || fstype.starts_with("fuse.") {
-        let branches: Vec<&str> = source.split([':', ';', ',']).collect();
-        if branches.len() > 1 && branches.iter().all(is_dir) {
-            out.extend(branches);
-        }
-    }
-    out.retain(is_dir);
-    out
-}
-
-/// The directories of an overlay's lowerdir=, a colon in one of them
-/// written `\:`.
-fn lower_dirs(list: &str) -> Vec<String> {
-    let (mut out, mut dir) = (Vec::new(), String::new());
-    let mut chars = list.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            ':' => out.push(std::mem::take(&mut dir)),
-            '\\' => dir.extend(chars.next()),
-            c => dir.push(c),
-        }
-    }
-    out.push(dir);
-    out
 }
 
 #[derive(Debug, Clone, PartialEq)]

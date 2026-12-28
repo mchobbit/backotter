@@ -543,7 +543,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
             .collect(),
         _ => sys
             .ask("mount", &["-p"])
-            .map(|t| mounts::parse_fstab(&t))
+            .map(|t| mounts::parse_mount_p(&t))
             .unwrap_or_default(),
     };
     // Something is always mounted at / (Haiku lists its /boot).
@@ -1200,7 +1200,28 @@ impl Builder<'_> {
     /// target device's sectors, and the tunefs settings newfs doesn't take.
     pub(crate) fn other_newfs(&mut self, src: &str, dev: &str) -> Vec<Cmd> {
         let p = self.layout.device(src).cloned().unwrap_or(Value::Null);
-        let Some(cmd) = s(&p, "newfs") else {
+        self.newfs_of(src, &p, dev)
+    }
+
+    /// The UFS on the source's ZFS volume DS (the dump's `ufs` of it, FreeBSD's
+    /// only), made on it here, HERE: an fstab line for one that has none stops
+    /// the restored system at its start, in single-user mode.
+    pub(crate) fn zvol_newfs(&mut self, ds: &Value, here: &str) -> Vec<Cmd> {
+        let (Some(name), Some(p)) = (s(ds, "name"), ds.get("ufs").filter(|p| !p.is_null()).cloned()) else {
+            return vec![];
+        };
+        let dev = format!("/dev/zvol/{here}");
+        let mut out = vec![Cmd::script(
+            r#"i=0; while [ ! -c "$1" ]; do i=$((i+1)); [ $i -le 100 ] || { echo "$1 didn't appear" >&2; exit 1; }; sleep 0.1; done"#,
+            &[dev.as_str()],
+        )];
+        out.extend(self.newfs_of(&format!("ZFS volume {name}"), &p, &dev));
+        out
+    }
+
+    /// `other_newfs`, with P the dump's record of the UFS on SRC.
+    fn newfs_of(&mut self, src: &str, p: &Value, dev: &str) -> Vec<Cmd> {
+        let Some(cmd) = s(p, "newfs") else {
             self.problems.push(format!(
                 "{src}: UFS, but the dump has no newfs command for it (dumpfs -m)"
             ));
@@ -1242,7 +1263,7 @@ impl Builder<'_> {
             }
         } else if self.fam == Some(Family::FreeBsd) {
             if let Some(said) =
-                newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, &p))
+                newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, p))
             {
                 why += &format!("; {said}");
             }
@@ -1427,6 +1448,47 @@ impl Builder<'_> {
         out
     }
 
+    /// The GEOM labels (glabel) of what a pool or GELI is on, before those are
+    /// made, on the label's own device (/dev/label/NAME), as the source has
+    /// them: with a pool or GELI on it, the partition can't be written to, and
+    /// a pool on the partition itself would take the label's sector.
+    pub(crate) fn glabels_below(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for (src, tgt) in self.names.mapping.pairs.clone() {
+            let Some(d) = self.layout.disk(&src).cloned() else {
+                continue;
+            };
+            let parts = d.parts.iter().map(|p| (&p.name, part_node(Family::FreeBsd, &d, &tgt, p.number)));
+            for (name, node) in std::iter::once((&d.name, format!("/dev/{tgt}"))).chain(parts) {
+                let Some(v) = self.layout.device(name) else {
+                    continue;
+                };
+                let below = v.at(&["content", "type"]).and_then(Value::as_str).is_some_and(|t| t == "zfs_member" || t == "geli")
+                    || v.get("geli").is_some_and(|g| !g.is_null());
+                let Some((l, at)) = s(v, "glabel").filter(|_| below).and_then(|l| {
+                    let at = super::freebsd::glabel_node("label/", l.as_bytes())?;
+                    Some((l, format!("/dev/{at}")))
+                }) else {
+                    continue;
+                };
+                out.push(
+                    Cmd::new(&["glabel", "label", &l, &node])
+                        .why(format!("{name}: GEOM label {l}, as the source's, and on it what the source had there"))
+                        .made_on(vec![src.clone()]),
+                );
+                out.push(
+                    Cmd::script(
+                        r#"i=0; while [ ! -c "$1" ]; do i=$((i+1)); [ $i -le 100 ] || { echo "$1 didn't appear" >&2; exit 1; }; sleep 0.1; done"#,
+                        &[at.as_str()],
+                    )
+                    .made_on(vec![src.clone()]),
+                );
+                self.names.made.insert(name.clone(), at);
+            }
+        }
+        out
+    }
+
     /// GEOM labels (glabel) on the partitions the source had them on,
     /// after their filesystems: a label takes the last sector.
     pub(crate) fn other_glabels(&mut self) -> Vec<Cmd> {
@@ -1436,6 +1498,10 @@ impl Builder<'_> {
                 continue;
             };
             for p in &d.parts {
+                // (Made already: `glabels_below`.)
+                if self.names.made.get(&p.name).is_some_and(|n| n.starts_with("/dev/label/")) {
+                    continue;
+                }
                 if let Some(l) = self.layout.device(&p.name).and_then(|v| s(v, "glabel")) {
                     let node = part_node(Family::FreeBsd, &d, &tgt, p.number);
                     out.push(
@@ -1465,6 +1531,7 @@ impl Builder<'_> {
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
+        out.extend(self.key_locations());
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.
         for e in self.layout.arr(&["storage", "fstab"]).to_vec() {
@@ -1813,7 +1880,9 @@ impl Builder<'_> {
             Family::NetBsd | Family::OpenBsd => {
                 "mount | sed -n 's/^.* on \\(.*\\) type .*/\\1/p'".to_string()
             }
-            _ => "mount -p | awk '{ print $2 }'".to_string(),
+            // (Not `mount -p`'s second word: a name with a space is two.  In
+            // C.UTF-8, or FreeBSD's mount changes an accent: sys::locale_for.)
+            _ => "LC_ALL=C.UTF-8 mount | sed -n 's/^.* on \\(\\/.*\\) ([^()]*)$/\\1/p'".to_string(),
         };
         // On a softraid volume (OpenBSD), umount can find the restored
         // tree busy with no file open on it, fstat showing nothing: a

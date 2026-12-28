@@ -3,6 +3,9 @@
 #
 # Disks:
 #   vtbd0 (16 GiB) -> /dev/sdq
+#
+# Notes:
+#   - ZFS boot environments that weren't the running one when the dump was made, so the backup has none of their files: zroot/ROOT/14.5-RELEASE_2026-11-06_085140 (551 MiB); they are made empty, so none of them can be started (to have one, start it, and dump and back up that too)
 
 # ---- partition ----
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
@@ -67,7 +70,7 @@ bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 
 # ---- close ----
 # everything under the target, deepest first
-sh -c 'mount -p | awk '\''{ print $2 }'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
+sh -c 'LC_ALL=C.UTF-8 mount | sed -n '\''s/^.* on \(\/.*\) ([^()]*)$/\1/p'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
 zpool export zroot
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit

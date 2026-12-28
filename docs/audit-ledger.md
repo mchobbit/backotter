@@ -4,7 +4,7 @@ The 2026-12-14 restore-fidelity audit left audit tests that fail because the fin
 
 Status: **open** = fixable on Linux, needs the owner's approval and a comparison run unless the 'unblocks' column says a note only; **held** = deferred by the owner (B5, waiting for a BIOS PC; crypto-3's rest, kept as it is); **needs-owner** = waits on a policy decision; **needs-BSD** = BSD, illumos or Haiku, checked from code only, needs such a host or guest.
 
-Totals: 45 ignored audit tests. By status: held 4, needs-BSD 13, needs-owner 0, open 28. Batches 1 to 7 fixed eight more (immutable-1, r2bugreport-4, r2fields-7, records-1, zfs-1, open-5, records-7 twice): their rows are gone. Eighteen rows are fixed and no longer ignored (other-1, r2numbers-1, r2numbers-4, cmds-4, fit-1, cmds-5, cmds-8, niche-4, other-6; from audit-20261214-r11-zfsds, cmds-6, zfs-4, r2names-2, zfs-2, cmds2-6; from fix/btrfs-names-second-places, records-4 and records-6; from fix/start-again-leftover-mount, r2rerun-3; and, from fix/ufs-tunefs, r2errors-1). crypto-3's GRUB half is fixed too (audit-20261214-r10-kdf): its test passes, no longer ignored, and its row is now the held rest's. The tree's 12 other ignored tests are not audit findings: 7 need root (in the lib and `root_stack`), 3 need a real image, 2 run by hand (`corpus_build`, d9's record).
+Totals: 44 ignored audit tests. By status: held 4, needs-BSD 12, needs-owner 0, open 28. Batches 1 to 7 fixed eight more (immutable-1, r2bugreport-4, r2fields-7, records-1, zfs-1, open-5, records-7 twice): their rows are gone. Nineteen rows are fixed and no longer ignored (other-1, r2numbers-1, r2numbers-4, cmds-4, fit-1, cmds-5, cmds-8, niche-4, other-6; from audit-20261214-r11-zfsds, cmds-6, zfs-4, r2names-2, zfs-2, cmds2-6; from fix/btrfs-names-second-places, records-4 and records-6; from fix/start-again-leftover-mount, r2rerun-3; from fix/ufs-tunefs, r2errors-1; and, from fix/bsd-night-z, r2bsd-1). crypto-3's GRUB half is fixed too (audit-20261214-r10-kdf): its test passes, no longer ignored, and its row is now the held rest's. The tree's 12 other ignored tests are not audit findings: 7 need root (in the lib and `root_stack`), 3 need a real image, 2 run by hand (`corpus_build`, d9's record).
 
 | id | test | severity | cluster | status | what unblocks it |
 |---|---|---|---|---|---|
@@ -20,7 +20,7 @@ Totals: 45 ignored audit tests. By status: held 4, needs-BSD 13, needs-owner 0, 
 | other-3 | `other::geli::tests::key_files_of_a_provider_only_fstab_lists` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | other-4 | `other::freebsd::tests::a_data_mount_the_dump_cannot_resolve_is_not_dropped` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | other-5 | `other::geli::tests::geli_on_a_whole_disk_is_recorded_and_remade` | unbootable | A18 | needs-BSD | a BSD host or guest |
-| r2bsd-1 | `load::commands::tests::audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
+| r2bsd-1 | `load::commands::tests::audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout` | unbootable | A18 | fixed on fix/bsd-night-z | passes, no longer ignored |
 | r2bsd-2 | `other::load::tests::audit_r2bsd_2_an_imaged_esps_fallback_loader_is_not_overwritten` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-3 | `other::labelled::tests::audit_r2bsd_3_openbsd_on_gpt_is_refused_or_planned_on_real_nodes` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-4 | `other::load::tests::audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node` | unbootable | A18 | needs-BSD | a BSD host or guest |
@@ -45,7 +45,7 @@ Totals: 45 ignored audit tests. By status: held 4, needs-BSD 13, needs-owner 0, 
 | r2errors-1 | `other::geli::tests::audit_r2errors1_tunefs_acls_are_dumped` | fidelity | A18 | fixed on fix/ufs-tunefs | passes there; no longer ignored; HoltTest1 PASS 2026-12-27 (run acl1a, chopin) on two copies of freebsd15-ufs, one with `tunefs -a` on and one with `-N`: the switch and a planted ACL came back |
 | r2fields-1 | `load::commands::tests::audit_r2fields1_systemd_boots_saved_default_is_not_lost_silently` | fidelity | B18 | open | a plan note now; efibootmgr half needs approval and an OVMF VM |
 | r2fields-2 | `load::commands::tests::audit_r2fields2_md_members_keep_write_mostly_and_failfast` | fidelity | B15 | open | approval; md VM |
-| r2fields-3 | `scenarios::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for` | fidelity | B24 | open | a plan note; nothing needed |
+| r2fields-3 | `scenarios::audit_r2fields3_zfs_space_quotas_and_delegations_are_asked_for` | fidelity | B24 | open | FreeBSD and MidnightBSD: dumped and set again since fix/bsd-night-z (`report/zfs_rules.rs`); Linux and illumos: open, a plan note; nothing needed |
 | r2fields-4 | `load::commands::tests::audit_r2fields4_uefi_entries_keep_inactive_and_out_of_order` | fidelity | B18 | open | a plan note now; the rest needs approval and an OVMF VM |
 | r2fields-5 | `load::commands::tests::audit_r2fields5_md_keeps_its_ppl_and_write_journal` | fidelity | B15 | open | approval; md VM |
 | r2fields-6 | `load::commands::tests::audit_r2fields6_quota_limits_are_not_lost_silently` | fidelity | B24 | open | a plan note; nothing needed |

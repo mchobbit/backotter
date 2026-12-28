@@ -394,7 +394,7 @@ impl RealRunner {
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
-            .env("LC_ALL", "C")
+            .env("LC_ALL", locale_for(exe, cfg!(target_os = "freebsd")))
             .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2031,6 +2031,16 @@ impl Sys {
         };
         parse_df_pk(&out)
     }
+}
+
+/// The locale the program EXE runs in: C, for words and numbers as this
+/// program reads them.  On `FreeBSD` (and `MidnightBSD`), `mount` and `df` are
+/// written with libxo, which takes names for UTF-8 and turns them into the
+/// locale's characters: in C, the mount point /srv/donn\u{e9}es came out with
+/// one byte that is no UTF-8, or none.  C.UTF-8 has C's words.
+fn locale_for(exe: &Path, freebsd: bool) -> &'static str {
+    let libxo = exe.file_name().is_some_and(|n| n == "mount" || n == "df");
+    if freebsd && libxo { "C.UTF-8" } else { "C" }
 }
 
 /// `O_NOFOLLOW | O_NONBLOCK`, from each platform's fcntl.h (holt has no
@@ -4115,6 +4125,14 @@ mod tests {
             assert!(tz.abs() <= 15 * 60, "{tz}");
             assert_eq!(Sys::host().sys_tz_minuteswest(), Some(tz));
         }
+    }
+
+    #[test]
+    fn mount_and_df_keep_accents_on_freebsd() {
+        assert_eq!(locale_for(Path::new("/sbin/mount"), true), "C.UTF-8");
+        assert_eq!(locale_for(Path::new("df"), true), "C.UTF-8");
+        assert_eq!(locale_for(Path::new("/sbin/zfs"), true), "C");
+        assert_eq!(locale_for(Path::new("/usr/bin/mount"), false), "C");
     }
 
     #[test]

@@ -1697,6 +1697,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// BSD night Z's a50: GELI on a glabel (`geli init label/NAME`) has its
+    /// metadata in the label's last sector, the partition's last but one,
+    /// where the dump didn't look: a pool on it was "isn't a device the
+    /// layout knows", and a UFS on it wasn't restored.
+    #[test]
+    fn geli_on_a_glabel_is_dumped_and_made_on_the_label() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut img = std::fs::read(t.root().join("dev/vtbd0")).unwrap();
+        // The metadata one sector down, and the label where it was.
+        let last = 8150 * 512;
+        let geli = probe::geli::sample::sector(7, 0x282, 22, 256, 0, 6102 * 512, 4096, 1, 3_031_038, 0);
+        img[last - 512..last].copy_from_slice(&geli);
+        let label = &mut img[last..last + 512];
+        label.fill(0);
+        label[..12].copy_from_slice(b"GEOM::LABEL\0");
+        label[16] = 2;
+        label[20..23].copy_from_slice(b"glr");
+        label[36..44].copy_from_slice(&(6103 * 512u64).to_le_bytes());
+        t.file("/dev/vtbd0", &img);
+        t.file("/etc/fstab", "/dev/label/glr.eli\t/\tufs\trw\t1\t1\n");
+        let r = r.with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let p = v.at(&["storage", "disks", "0", "partitions", "2"]).unwrap();
+        assert_eq!(p.get_str("glabel"), Some("glr"));
+        assert_eq!(p.at(&["content", "type"]).and_then(Value::as_str), Some("geli"));
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let at = |w: &str| lines.iter().position(|l| l.starts_with(w)).unwrap_or_else(|| panic!("{w:?} not in {lines:#?}"));
+        let label = at("Assemble: glabel label glr /dev/vtbd4p3");
+        let init = lines.iter().position(|l| l.starts_with("Assemble: geli init ") && l.contains("-B none /dev/label/glr  #")).unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(label < init, "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("Format: newfs ") && l.contains("/dev/label/glr.eli")), "{lines:#?}");
+    }
+
     /// cnames-3: a GEOM label's name (glabel label) and a GPT name GEOM
     /// makes no node of, as `names_of` gives them.
     #[test]
@@ -2151,6 +2184,38 @@ pub(crate) mod tests {
         assert_eq!(dump(&[eli, p1], &[], true, &["vtbd0", "vtbd1"]), none);
         assert_eq!(dump(&[eli], &[], true, &["vtbd0"]), none);
         assert_eq!(dump(&[eli], &[], false, &["vtbd1"]), none);
+    }
+
+    /// BSD night Z, 2026-12-28: a pool with a device missing or a kind of
+    /// device load doesn't make is said by the dump, while something can be
+    /// done about it: refused (raidz, special), or made without (a mirror).
+    #[test]
+    fn a_pool_load_refuses_or_makes_smaller_is_said_by_the_dump() {
+        let dump = |vdevs: &str, special: &str| {
+            let (t, r) = two_zroots();
+            let json = format!(r#"{{"pools": {{"zroot": {{"vdevs": {{"zroot": {{"vdevs": {{{vdevs}}}}}}}{special}}}}}}}"#);
+            let r = r
+                .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -j --json-int -P zroot", &json);
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, Some(&os), "x", &[]);
+            let refused: Vec<String> = v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("for its pool zroot")).map(str::to_string).collect();
+            let without = sys.warnings().into_iter().filter(|w| w.contains("a restore makes")).collect::<Vec<_>>();
+            (refused, without)
+        };
+        let here = r#""/dev/vtbd1p1": {"name": "/dev/vtbd1p1", "vdev_type": "disk", "path": "/dev/vtbd1p1"}"#;
+        let gone = r#""5990407340329938835": {"name": "5990407340329938835", "vdev_type": "disk", "path": "5990407340329938835"}"#;
+        let group = |ty: &str| format!(r#""{ty}-0": {{"name": "{ty}-0", "vdev_type": "{ty}", "vdevs": {{{here}, {gone}}}}}"#);
+        assert_eq!(dump(here, ""), (vec![], vec![]));
+        let (refused, without) = dump(&group("mirror"), "");
+        assert_eq!(refused, Vec::<String>::new());
+        assert!(without.len() == 1 && without[0].contains("5990407340329938835 of its mirror-0 was gone or empty"), "{without:?}");
+        let (refused, without) = dump(&group("raidz"), "");
+        assert_eq!(without, Vec::<String>::new());
+        assert!(refused.len() == 1 && refused[0].starts_with("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool zroot: ZFS vdev 5990407340329938835 isn't"), "{refused:?}");
+        let (refused, _) = dump(here, r#", "special": {"/dev/vtbd0p3.eli": {"name": "/dev/vtbd0p3.eli", "vdev_type": "disk", "path": "/dev/vtbd0p3.eli"}}"#);
+        assert!(refused.len() == 1 && refused[0].contains("ZFS pool zroot has special vdevs"), "{refused:?}");
     }
 
     /// The pool of a disk left out has no say in whether load refuses the

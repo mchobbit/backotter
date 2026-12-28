@@ -84,11 +84,14 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
                 name,
             ],
         ) {
-            for l in out.lines() {
-                let f: Vec<&str> = l.split('\t').collect();
-                if f.len() < 3 {
+            for l in pool_prop_records(&out) {
+                let Some((prop, (value, source))) = l
+                    .split_once('\t')
+                    .and_then(|(p, r)| Some((p, r.rsplit_once('\t')?)))
+                else {
                     continue;
-                }
+                };
+                let f = [prop, value, source];
                 if let Some(i) = ["size", "allocated", "free"].iter().position(|k| *k == f[0]) {
                     space[i] = f[1].parse().ok();
                 }
@@ -128,6 +131,9 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
             let e = tool_error("zpool", &why, "ZFS pools are imported", &lacks);
             error.get_or_insert(e);
         }
+        if let Some(w) = vdev_props_warning(sys, name) {
+            sys.warn(w);
+        }
         pools.push(
             Obj::new()
                 .set("name", name)
@@ -163,6 +169,47 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
         .build()
 }
 
+/// OUT, `zpool get -H -o property,value,source`'s, by property: a user
+/// property's value (`zpool set org.x:y=...`) may have line breaks.
+fn pool_prop_records(out: &str) -> Vec<String> {
+    let whole = |r: &str| {
+        let mut f = r.rsplit('\t');
+        matches!(f.next(), Some("-" | "local" | "default" | "received")) && f.count() >= 2
+    };
+    let mut recs: Vec<String> = Vec::new();
+    let mut open = false;
+    for l in out.lines() {
+        match recs.last_mut().filter(|_| open) {
+            Some(r) => {
+                r.push('\n');
+                r.push_str(l);
+            }
+            None => recs.push(l.to_string()),
+        }
+        let r = recs.last().map_or("", String::as_str);
+        open = r.split('\t').next().is_some_and(|p| p.contains(':')) && !whole(r);
+    }
+    recs
+}
+
+/// Of pool NAME's devices with settings of their own (`zpool set checksum_n=5
+/// POOL DEVICE`, ZFS 2.2 and newer): that load doesn't make those again.
+fn vdev_props_warning(sys: &Sys, name: &str) -> Option<String> {
+    let args = ["get", "-H", "-o", "name,property,value,source", "all", name, "all-vdevs"];
+    let out = sys.run("zpool", &args)?;
+    let set: Vec<String> = out
+        .lines()
+        .filter_map(|l| {
+            let (dev, rest) = l.split_once('\t')?;
+            let (prop, _) = rest.split_once('\t')?;
+            l.ends_with("\tlocal").then(|| format!("{prop} of {dev}"))
+        })
+        .collect();
+    (!set.is_empty()).then(|| {
+        format!("ZFS pool {name}: a restore doesn't set again what was set on its devices: {}; after a restore, set it by hand (`zpool set`)", set.join(", "))
+    })
+}
+
 /// A clone keeps its origin's key, so its encryption root can be neither it
 /// nor a parent of it; load can't make such a dataset and refuses the plan
 /// (audit zfs-2).  Said now, while the source is there to change.
@@ -180,6 +227,65 @@ fn clone_key_warnings(sys: &Sys, datasets: &[Value]) {
         );
         sys.warn_refused(why, None);
     }
+}
+
+/// What a backup of the mounted file systems lacks of DATASETS (`zfs list`'s,
+/// as the dump has them), as a sentence each for the dump's warnings and
+/// load's notes: the file systems that aren't mounted and hold something, and
+/// apart from them the boot environments beside ROOT, the booted one's
+/// dataset, which load makes too, but which can't be started then.  One holds
+/// something when ZFS counts files in it (`objects`, report/zfs_rules.rs) or,
+/// where that isn't known (its key isn't loaded, an old pool), when it refers
+/// to more than the pool's emptiest file system does: an empty one refers to
+/// as much as any other empty one of its pool (96 KiB with an ashift of 12,
+/// more on a raidz).
+pub(crate) fn unmounted_data(datasets: &[Value], root: Option<&str>) -> Vec<String> {
+    let pool = |n: &str| n.split('/').next().unwrap_or_default().to_string();
+    let fs = |d: &&Value| d.get_str("type") == Some("filesystem");
+    let refers = |d: &Value| d.get("referenced").and_then(Value::as_u64);
+    let mut least: BTreeMap<String, u64> = BTreeMap::new();
+    for d in datasets.iter().filter(fs) {
+        if let (Some(n), Some(r)) = (d.get_str("name"), refers(d)) {
+            least.entry(pool(n)).and_modify(|l| *l = r.min(*l)).or_insert(r);
+        }
+    }
+    // (zroot/ROOT/default's, never a pool's own dataset's.)
+    let beside = root.and_then(|r| r.rsplit_once('/')).filter(|(up, _)| up.contains('/'));
+    let is_be = |n: &str| {
+        beside.is_some_and(|(up, _)| n.strip_prefix(up).is_some_and(|r| r.starts_with('/')))
+            && root.is_some_and(|r| !n.strip_prefix(r).is_some_and(|x| x.is_empty() || x.starts_with('/')))
+    };
+    let (mut data, mut bes) = (Vec::new(), Vec::new());
+    for d in datasets.iter().filter(fs).filter(|d| d.get_str("mounted") == Some("no")) {
+        let (Some(n), Some(r)) = (d.get_str("name"), refers(d)) else {
+            continue;
+        };
+        // (An empty one's two: its top directory and one of ZFS's own.)
+        let holds = d.get("objects").and_then(Value::as_u64).map(|n| n > 2);
+        if holds.unwrap_or(r > least.get(&pool(n)).copied().unwrap_or(0).min(1 << 20)) {
+            let to = if is_be(n) { &mut bes } else { &mut data };
+            to.push(format!("{n} ({})", crate::report::human(r)));
+        }
+    }
+    let list = |v: &[String]| {
+        let more = v.len().saturating_sub(10);
+        let more = if more == 0 { String::new() } else { format!(" and {more} more") };
+        format!("{}{more}", v[..v.len().min(10)].join(", "))
+    };
+    let mut out = Vec::new();
+    if !data.is_empty() {
+        out.push(format!(
+            "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}; they are made empty (mount them, or load their keys and mount them, and dump and back up again to have them)",
+            list(&data)
+        ));
+    }
+    if !bes.is_empty() {
+        out.push(format!(
+            "ZFS boot environments that weren't the running one when the dump was made, so the backup has none of their files: {}; they are made empty, so none of them can be started (to have one, start it, and dump and back up that too)",
+            list(&bes)
+        ));
+    }
+    out
 }
 
 /// In a source the rescue stick opened (`Sys::source`) the opener imported
@@ -588,11 +694,16 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
             _ => "unknown",
         }
     }
-    fn vdev(name: &str, kids: Vec<(String, Value)>) -> Value {
+    // The state of each that isn't there (`vdev_gone` asks).
+    let mut closed: BTreeMap<String, String> = BTreeMap::new();
+    fn vdev(name: &str, state: Option<&String>, kids: Vec<(String, Value)>) -> Value {
         let ty = vtype(name);
         let mut o = Obj::new().set("name", name).set("vdev_type", ty);
         if ty == "disk" {
             o.put("path", name);
+            if let Some(state) = state {
+                o.put("state", state.as_str());
+            }
         }
         if !kids.is_empty() {
             let mut k = Obj::new();
@@ -620,6 +731,10 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
             break;
         }
         let indent = body.len() - body.trim_start().len();
+        let state = body.split_whitespace().nth(1).unwrap_or_default();
+        if matches!(state, "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE") {
+            closed.insert(name.to_string(), state.to_string());
+        }
         match indent {
             0 => {
                 // The pool's own line, by its whole name: ZFS allows
@@ -653,7 +768,7 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
                 .1
                 .last_mut()?
                 .1
-                .push((name.to_string(), vdev(name, vec![]))),
+                .push((name.to_string(), vdev(name, closed.get(name), vec![]))),
             _ => return None,
         }
     }
@@ -670,9 +785,9 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
         for (n, kids) in tops {
             let kids: Vec<(String, Value)> = kids
                 .iter()
-                .map(|(cn, gk)| (cn.clone(), vdev(cn, gk.clone())))
+                .map(|(cn, gk)| (cn.clone(), vdev(cn, closed.get(cn), gk.clone())))
                 .collect();
-            t.put(n, vdev(n, kids));
+            t.put(n, vdev(n, closed.get(n), kids));
         }
         let t = t.build();
         if key == "vdevs" {
@@ -995,6 +1110,28 @@ fn labels_on(l: &Value) -> String {
     )
 }
 
+/// Warns of each imported pool of POOLS, the dump V's, with a device that is
+/// gone or empty: what load makes it without, or that load refuses it.
+fn dead_vdev_warnings(sys: &Sys, v: &Value, pools: &[Value]) {
+    if pools.is_empty() {
+        return;
+    }
+    let Ok(l) = crate::load::layout::Layout::from_json(v.clone()) else {
+        return;
+    };
+    for p in pools {
+        for w in crate::load::commands::made_without(&l, p) {
+            sys.warn(w);
+        }
+        let mut refused = crate::load::commands::vdev_refusals(&l, p);
+        refused.retain(|r| r.contains(crate::load::commands::GONE));
+        if !refused.is_empty() {
+            let n = p.get_str("name").unwrap_or("?");
+            sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Replace the device (`zpool replace {n}`), then dump and back up again", refused.join("; ")), None);
+        }
+    }
+}
+
 /// A warning for each pool of dump V's labels that isn't imported, for which
 /// load refuses the dump (`commands::unimported_pools`, the test it uses
 /// itself), and the mark for that: no backup has what is in it, and else only
@@ -1032,6 +1169,10 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     use crate::load::commands::{imported_guid, label_pool, LabelPool};
     let zfs = v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
     let pools = zfs.arr_at(&["tools", "imported_pools"]);
+    // (FreeBSD's says more: `freebsd::warn_split_pools`.)
+    if fam != Some(Family::FreeBsd) {
+        dead_vdev_warnings(sys, v, pools);
+    }
     // Of those with a name or a GUID of their own, not what is in raw volumes
     // alone.
     let idle = crate::load::commands::unimported_pools(zfs, v.arr_at(&["storage", "dm_devices"]));
@@ -2391,6 +2532,27 @@ mod tests {
             etc_upper: None,
             ..Default::default()
         })
+    }
+
+    /// BSD night Z's w65: a pool's user properties, whose values may have
+    /// line breaks and tabs, and what is set on its devices.
+    #[test]
+    fn a_pools_user_properties_and_its_devices_settings() {
+        let r = runner(None, false);
+        let get = r.answers["zpool get -H -p -o property,value,source all rpool"].clone();
+        let r = r
+            .with("zpool get -H -p -o property,value,source all rpool", &format!("{get}org.x:own\tval\tlocal\norg.x:two\ta\nb\tc\nd\tlocal\norg.x:e\t\tlocal\ncomment\tlast\tlocal\n"))
+            .with("zpool get -H -o name,property,value,source all rpool all-vdevs", "vda3\tcomment\tone\tlocal\nvda3\tsize\t7\t-\nvda3\torg.x:vd\tv\tlocal\nvdb3\tchecksum_n\t5\tlocal\n");
+        let t = crate::testutil::Tree::new("zfs-pool-props");
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let v = zfs_tools_json(&s, true, &[]);
+        let own = v.at(&["imported_pools", "0", "local_properties"]).unwrap();
+        for (k, want) in [("org.x:own", "val"), ("org.x:two", "a\nb\tc\nd"), ("org.x:e", ""), ("comment", "last")] {
+            assert_eq!(own.get_str(k), Some(want), "{k}: {}", own.compact());
+        }
+        assert_eq!(own.get("b"), None);
+        let w = s.warnings();
+        assert!(w.iter().any(|w| w.contains("ZFS pool rpool: a restore doesn't set again what was set on its devices: comment of vda3, org.x:vd of vda3, checksum_n of vdb3;")), "{w:?}");
     }
 
     /// Tools that fail where load then refuses the dump (its tools error, or

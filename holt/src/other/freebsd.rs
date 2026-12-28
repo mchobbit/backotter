@@ -392,6 +392,49 @@ pub fn resolve(
     None
 }
 
+/// The device of the layout that DEV, a name GEOM gives one beside its own
+/// (without /dev/), is: gpt/LABEL, gptid/UUID, label/NAME (glabel),
+/// diskid/DISK-SERIAL with what follows it for a partition, each a GELI
+/// provider's too with .eli; and X.nop (gnop) is X, as gnop keeps nothing on
+/// the disk.  `zpool status` names a pool's devices so where the pool was
+/// made or last imported by them.  None where no device has the name, or two
+/// have it.
+pub(crate) fn layout_dev(layout: &crate::load::layout::Layout, dev: &str) -> Option<String> {
+    let here = |n: String| layout.device(&n).is_some().then_some(n);
+    if let Some(x) = dev.strip_suffix(".eli") {
+        return here(format!("{}.eli", layout_dev(layout, x)?));
+    }
+    if let Some(x) = dev.strip_suffix(".nop") {
+        return here(x.to_string()).or_else(|| layout_dev(layout, x));
+    }
+    let disks = layout.arr(&["storage", "disks"]);
+    let mut found: Vec<String> = Vec::new();
+    if dev.starts_with("diskid/") {
+        for d in disks {
+            let node = d.get_str("serial").and_then(|x| glabel_node("diskid/", format!("DISK-{x}").as_bytes()));
+            let rest = node.and_then(|n| dev.strip_prefix(&n).map(str::to_string));
+            found.extend(rest.zip(d.get_str("name")).and_then(|(r, n)| here(format!("{n}{r}"))));
+        }
+    } else {
+        let (class, _) = dev.split_once('/')?;
+        for p in disks.iter().flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"]))) {
+            let node = match class {
+                "gpt" => p.get_str("partlabel").and_then(gpt_node),
+                "gptid" => p.get_str("uuid").map(|u| format!("gptid/{}", u.to_ascii_lowercase())),
+                "label" => p.get_str("glabel").and_then(|l| glabel_node("label/", l.as_bytes())),
+                _ => None,
+            };
+            if node.as_deref() == Some(dev) {
+                found.extend(p.get_str("name").map(str::to_string));
+            }
+        }
+    }
+    match &found[..] {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
 /// The disks a FreeBSD dump keeps for --only-disk ONLY and --exclude-disk
 /// EXCLUDE: as Linux's (`crate::report::choose_disks`), of the disks
 /// kern.disks lists, named by kernel name, /dev path or serial (diskinfo's
@@ -443,6 +486,27 @@ pub fn geom_disks(conftxt: &str) -> Vec<(String, Vec<String>)> {
         }
     }
     out
+}
+
+/// The provider that the GEOM label NAME (gpt/zfs0, label/tank, diskid/DISK-Xp3;
+/// with .eli, the GELI on it) is another name of, in the tree
+/// `kern.geom.conftxt` prints: the first above it that is no label.
+pub(crate) fn under_label(conftxt: &str, name: &str) -> Option<String> {
+    let (bare, eli) = name.strip_suffix(".eli").map_or((name, ""), |n| (n, ".eli"));
+    let mut above: Vec<(usize, &str, &str)> = Vec::new();
+    for l in conftxt.lines() {
+        let mut w = l.split_whitespace();
+        let (Some(depth), Some(class), Some(n)) = (w.next().and_then(|d| d.parse().ok()), w.next(), w.next()) else {
+            continue;
+        };
+        above.retain(|(d, ..)| *d < depth);
+        if n == bare && class == "LABEL" {
+            let (.., on) = above.iter().rev().find(|(_, c, _)| *c != "LABEL")?;
+            return Some(format!("{on}{eli}"));
+        }
+        above.push((depth, class, n));
+    }
+    None
 }
 
 /// A disk as `resolve` takes it: the disk, its partitions, its GEOM
@@ -520,7 +584,7 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
             out.push((d, why));
         }
     };
-    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_fstab(&t)) else {
+    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_mount_p(&t)) else {
         return any("`mount -p` doesn't say what is mounted on it");
     };
     let mut pools: Option<Vec<(String, Vec<String>)>> = None;
@@ -628,9 +692,102 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     on
 }
 
+/// The disks' and pools' mounts of MOUNTS (`storage.mounts`, in `mount -p`'s
+/// order, the oldest first) that a later one hides, mounted at the same place
+/// or on a directory above it, each with the one that hides it.  (A nullfs or
+/// unionfs over one may show its files: not said.)
+pub(crate) fn hidden_mounts(mounts: &[Value]) -> Vec<(&Value, &Value)> {
+    let ty = |m: &Value| m.get_str("fstype").unwrap_or_default().to_string();
+    let mut out = Vec::new();
+    // From the last: the last mount at each path so far.
+    let mut later: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, m) in mounts.iter().enumerate().rev() {
+        let (ty, source) = (ty(m), m.get_str("source").unwrap_or_default());
+        let t = m.get_str("target").unwrap_or_default().trim_end_matches('/');
+        if t.is_empty() {
+            continue;
+        }
+        if matches!(ty.as_str(), "zfs" | "ufs" | "msdosfs" | "ext2fs") && !source.contains('@') {
+            let above = std::iter::successors(Some(t), |p| p.rsplit_once('/').map(|(up, _)| up));
+            let by = above.filter_map(|p| later.get(p)).max();
+            out.extend(by.map(|x| (m, &mounts[*x])));
+        }
+        if !matches!(ty.as_str(), "nullfs" | "unionfs") {
+            later.entry(t).or_insert(i);
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// What the dump warns, and load says, of one of `hidden_mounts`.
+pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
+    let g = |v: &Value, k: &str| v.get_str(k).unwrap_or_default().to_string();
+    format!(
+        "{}, mounted at {}, was hidden when the dump was made by {}, mounted at {} after it: the backup has none of its files, and a restore makes it empty (to have them, unmount what hides it, then dump and back up again)",
+        g(m, "source"),
+        g(m, "target"),
+        g(by, "source"),
+        g(by, "target")
+    )
+}
+
+/// The ZFS volume that SPEC is, by /dev/zvol/VOLUME or by the label or the ID
+/// of the UFS on it (`glabel status`: `sysctl kern.geom.conftxt` has those of
+/// the disks and memory disks alone).
+pub(super) fn volume_of(sys: &Sys, spec: &str) -> Option<String> {
+    if let Some(n) = spec.strip_prefix("/dev/zvol/") {
+        return Some(n.to_string());
+    }
+    let label = spec.strip_prefix("/dev/").filter(|n| n.starts_with("ufs/") || n.starts_with("ufsid/"))?;
+    let on = sys.run("glabel", &["status", "-s"])?.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next() == Some(label)).then(|| w.nth(1)?.strip_prefix("zvol/").map(str::to_string)).flatten()
+    });
+    on
+}
+
+/// Gives each ZFS volume of ZFS that a line of LINES, the mounts and fstab,
+/// has as a UFS, by /dev/zvol/VOLUME or by the UFS's label or ID
+/// (/dev/ufs/NAME, /dev/ufsid/ID), its `ufs`: the `newfs` that makes it again
+/// and its `tunefs` settings, as a partition's, those `names`, and the ID.
+fn add_zvol_ufs<'e>(sys: &Sys, zfs: &mut Value, lines: impl Iterator<Item = &'e mounts::FstabEntry>) {
+    let vols: Vec<(String, Option<&str>)> = lines
+        .filter(|m| m.vfstype == "ufs")
+        .filter_map(|m| {
+            let own = m.spec.starts_with("/dev/zvol/");
+            Some((volume_of(sys, &m.spec)?, (!own).then_some(m.spec.as_str())))
+        })
+        .collect();
+    let list = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut);
+    for d in list.into_iter().flatten() {
+        let Some(name) = d.get_str("name").filter(|n| vols.iter().any(|(v, _)| v == n)) else {
+            continue;
+        };
+        let mut names: Vec<&str> = vols.iter().filter(|(v, _)| v == name).filter_map(|(_, n)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        let id = names.iter().find_map(|n| n.strip_prefix("/dev/ufsid/"));
+        let dev = format!("/dev/zvol/{name}");
+        let newfs = sys.run("dumpfs", &["-m", &dev]).and_then(|t| newfs_of(&t, &dev));
+        if let Some(newfs) = newfs {
+            let mut ufs = Obj::new().set("newfs", newfs).set("tunefs", tunefs_of(sys, &dev));
+            if !names.is_empty() {
+                ufs = ufs.set("names", names.clone());
+            }
+            if let Some(id) = id {
+                ufs = ufs.set("content", Obj::new().set("uuid", id));
+            }
+            d.put("ufs", ufs);
+        }
+    }
+}
+
 /// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
 /// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
-/// device (`unknown_vdevs`, load's own check).
+/// device (`unknown_vdevs`, load's own check).  And of what else load
+/// refuses of a pool's devices, or makes the pool without: said now, while
+/// the pool can still be put right, not when its disks are all that is lost.
 fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], left_out: &[String]) {
     let v = Obj::new()
         .set("format", crate::report::FORMAT)
@@ -642,13 +799,22 @@ fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], lef
     };
     for p in l.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
         let (mut vdevs, mut disks) = (Vec::new(), Vec::new());
+        for w in crate::load::commands::made_without(&l, p) {
+            sys.warn(w);
+        }
+        let mut refused = crate::load::commands::vdev_refusals(&l, p);
         for x in crate::load::commands::unknown_vdevs(&l, p) {
             let mut on = disks_of(sys, std::slice::from_ref(&x), seen);
             on.retain(|d| left_out.contains(d));
             if !on.is_empty() {
+                refused.retain(|r| !r.contains(&x));
                 vdevs.push(x);
             }
             disks.extend(on);
+        }
+        if !refused.is_empty() {
+            let n = p.get_str("name").unwrap_or("?");
+            sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Where a device is missing, replace it (`zpool replace {n}`) or, a log, remove it (`zpool remove {n}`); then dump and back up again.  Or, if the system can do without the pool, export it (`zpool export {n}`) and dump and back up without its disks (--exclude-disk)", refused.join("; ")), None);
         }
         if vdevs.is_empty() {
             continue;
@@ -772,15 +938,22 @@ pub fn report_only(
             continue;
         };
         let name = d.name.clone();
-        let (table, found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
+        let (table, mut found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
         let mut labels = Vec::new();
-        for f in &found {
-            if let Some(l) = glabel(&OffsetSource {
+        for f in &mut found {
+            let mut part = OffsetSource {
                 inner: &src,
                 start: f.start,
                 len: f.size,
-            }) {
+            };
+            if let Some(l) = glabel(&part) {
                 labels.push((f.name.clone(), l));
+                // What is on the label ends before the label's own sector:
+                // GELI has its metadata in the last one there.
+                if f.contents.is_empty() {
+                    part.len = part.len.saturating_sub(d.sector);
+                    f.contents = probe::probe_all(&part);
+                }
             }
         }
         whole.push(if table.is_none() {
@@ -794,7 +967,7 @@ pub fn report_only(
         tables.push(table);
         seen.push((d, found, labels));
     }
-    let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
+    let mount_list = mounts::parse_mount_p(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     // The partition a mount, an fstab line or a swap is on.
     let device = |spec: &str| resolve(&real_spec(sys, spec), &seen);
     // What --only-disk leaves out: the devices (disks and partitions) of
@@ -1075,6 +1248,17 @@ pub fn report_only(
         &out_pools,
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
+    crate::report::add_zfs_rules(sys, &mut zfs);
+    let lines = sys.read("/etc/fstab").map(|t| mounts::parse_fstab(&t)).unwrap_or_default();
+    add_zvol_ufs(sys, &mut zfs, mount_list.iter().chain(&lines));
+    // (Said now, while the source is there to mount them.)
+    let root = mount_list.iter().find(|m| m.file == "/" && m.vfstype == "zfs").map(|m| m.spec.as_str());
+    for w in crate::report::unmounted_data(zfs.arr_at(&["tools", "datasets"]), root) {
+        sys.warn(w);
+    }
+    for h in hidden_mounts(&mounts_json) {
+        sys.warn(hidden_text(h));
+    }
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)
@@ -1095,9 +1279,7 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
-    if !left_out.is_empty() {
-        warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
-    }
+    warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
     let mut evidence = vec![format!(
         "machdep.bootmethod says {}",
         firmware.to_uppercase()
@@ -1370,6 +1552,26 @@ pub(super) mod tests {
                 None
             ]
         );
+    }
+
+    /// The coordinator's review of BSD night Z: a UFS on a ZFS volume that
+    /// fstab names by its label or its ID.
+    #[test]
+    fn a_ufs_on_a_volume_is_found_by_its_label_and_id() {
+        let t = crate::testutil::Tree::new("zvol-ufs");
+        let labels = "                 ufs/other  N/A  vtbd0p2\n                  ufs/vola  N/A  zvol/vm/a\n    ufsid/68aa00112233aabb  N/A  zvol/vm/a\n";
+        let r = crate::sys::FakeRunner::default()
+            .with("glabel status -s", labels)
+            .with("dumpfs -m /dev/zvol/vm/a", "# newfs command for x\nnewfs -L vola -O 2 -U /dev/zvol/vm/a \n");
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut zfs = crate::json::parse(r#"{"tools": {"datasets": [{"name": "vm/a"}, {"name": "vm/b"}]}}"#).unwrap();
+        let lines = crate::mounts::parse_fstab("/dev/ufs/vola /a ufs rw 2 2\n/dev/ufsid/68aa00112233aabb /a2 ufs ro 0 0\n/dev/ufs/other /o ufs rw 2 2\n");
+        add_zvol_ufs(&sys, &mut zfs, lines.iter());
+        let of = |i: usize| zfs.arr_at(&["tools", "datasets"])[i].get("ufs").cloned();
+        let a = of(0).unwrap();
+        assert_eq!(a.get("names").unwrap().compact(), r#"["/dev/ufs/vola","/dev/ufsid/68aa00112233aabb"]"#);
+        assert_eq!(a.at(&["content", "uuid"]).and_then(Value::as_str), Some("68aa00112233aabb"));
+        assert_eq!(of(1), None);
     }
 
     /// cnames-3 edges, against `g_label.c`'s `g_label_mangle_name`,

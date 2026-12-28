@@ -462,6 +462,12 @@ hand, then `--only boot`.
   of, and a former cache or spare device's doesn't say whose it was.  A pool
   with an imported one's name is said with the same care, to be imported
   under another.
+  On FreeBSD and MidnightBSD each dataset also has its `quotas` for users,
+  groups and projects and its `allow` (what `zfs allow` lets others do),
+  which `zfs get all` doesn't list, by number, and one that isn't mounted
+  its `objects`, how many files and directories it holds
+  (`src/report/zfs_rules.rs`); on Linux and illumos they aren't recorded
+  (docs/audit-ledger.md, r2fields-3).
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,
@@ -918,6 +924,46 @@ for (mounted elsewhere or locked then, or an older dump).  When the bootfs
 isn't the booted one (`pkg update` or `beadm activate`, not rebooted yet),
 format makes the booted one the bootfs, and the boot stage the other again
 once it has seen its files there.
+
+On FreeBSD and MidnightBSD, a backup of the running system has the ZFS
+datasets that are mounted, and `load` mounts each where the source had it:
+one with mountpoint=legacy that fstab mounts, a jail's, one mounted by hand
+or by `bectl mount`.  Not in the backup, and so:
+
+- A dataset that isn't mounted (canmount=noauto, a key that isn't loaded, a
+  boot environment that isn't the running one) comes back empty.  `dump`
+  warns of each that holds files, by name, and `load`'s plan says it again.
+- Snapshots, clones, holds and bookmarks: what was a clone comes back as a
+  dataset of its own, and needs the room of one.  So does a file whose
+  blocks were shared with another's (`cp` on ZFS 2.2 and newer).
+- What another mount hid, mounted later at the same place or on a directory
+  above it: it comes back empty.  `dump` warns of it, and `load` says it.
+- What a ZFS volume holds, other than a UFS that the source had mounted, by
+  /dev/zvol/VOLUME or by its label (/dev/ufs/NAME): the volume comes back
+  empty, and `load` says so.  A UFS that wasn't mounted, but is in fstab, is
+  made again empty.  Not made again: a partition table on a volume, and what
+  is on its partitions.
+- `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
+  the files of every snapshot again.  `load` leaves them out.
+
+`quota`, `refquota`, the quotas for users, groups and projects, and what `zfs
+allow` permits are set once the files are there.  Files can take more room
+than on the source, where they were written before `compression` or `copies`
+was changed: a quota they are over already isn't set, and `load` says so.
+A cache device, hot spare or part of a mirror that was dead or empty when the
+dump was made is left out of the new pool, and said; a hot spare that was
+standing in for a dead device takes its place for good.  A device counts as
+dead too when it was offline or gone and its name is of a disk or partition
+with something else on it now: nothing is ever made there.  A raidz with a
+dead device, and special, dedup and draid vdevs, are refused before anything
+is erased; `dump` warns of that too.  A property whose value came with `zfs
+receive` keeps the value, but as one set on that dataset (`zfs get` then says
+"local", not "received").  Properties set on a pool's devices (`zpool set
+PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
+
+FreeBSD reads no path of 1,024 bytes or more.  A backup reads the files below
+another directory, and so names one whose path is only just shorter as one it
+couldn't read: it isn't in the backup.
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with

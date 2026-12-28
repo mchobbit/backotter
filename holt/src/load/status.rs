@@ -1466,10 +1466,12 @@ pub(crate) fn read_as<'a>(
     // carrying the source's UUID.
     // (An OpenBSD softraid volume stays attached after close, as
     // other/softraid.rs says: its partitions don't count as open.)
+    // (Nor does a FreeBSD glabel's /dev/label/NAME, which is there as long as
+    // its disk is.)
     let containers: Vec<(String, String)> = built
         .made
         .iter()
-        .filter(|(_, n)| !crate::other::softraid::is_volume_node(n) && is_here(n))
+        .filter(|(_, n)| closes(n) && is_here(n))
         .cloned()
         .collect();
     // (What a killed run left mounted in RUN_DIR too, which close takes off.)
@@ -2412,6 +2414,12 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         })
         .collect();
     doc.set("bystanders", bystanders).build()
+}
+
+/// Whether the close stage takes NODE, which the assemble stage made, away.
+fn closes(node: &str) -> bool {
+    let label = node.starts_with("/dev/label/") && !node.ends_with(".eli");
+    !label && !crate::other::softraid::is_volume_node(node)
 }
 
 #[cfg(test)]
@@ -4697,6 +4705,17 @@ mod tests {
             .find(|r| r.0 == Stage::Close)
             .unwrap();
         assert_ne!(close.2, "still open", "{close:?}");
+    }
+
+    /// BSD night Z: a pool on a glabel was restored, and load ended with
+    /// "close ran, but the disks don't show it done: not done (still open)".
+    #[test]
+    fn a_freebsd_glabel_is_nothing_that_close_takes_away() {
+        assert!(!closes("/dev/label/tank%200"));
+        assert!(!closes("/dev/label/swap"));
+        for n in ["/dev/label/tank.eli", "/dev/vtbd4p2.eli", "/dev/mapper/label", "/dev/md/0", "/dev/gpt/label"] {
+            assert!(closes(n), "{n}");
+        }
     }
 
     /// The mounted snapshots that the restore stage makes don't keep the mount

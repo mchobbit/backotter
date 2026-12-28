@@ -1785,7 +1785,7 @@ fn the_keyboard_offer_and_the_keyboard_screen() {
     let stick = german_stick();
     let bsd = Where { os: Os::FreeBsd, ssh: false, serial: false };
     let mut t = t_with("stick-three", "lovelace", bsd, false, |f| f.stick = Some(stick));
-    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(ui.flat("The backup password", 0).contains("lovelace's backup names German (de, nodeadkeys): set it by hand"));
 }
@@ -1855,7 +1855,7 @@ fn the_offer_takes_setups_keyboard_first_then_the_machines() {
     let stick = keyboard_stick(r#"{"at_setup":{"layout":"fr","variant":null},"canonical":{"layout":"de","variant":null,"from":"xkb"}}"#);
     let bsd = Where { os: Os::FreeBsd, ssh: false, serial: false };
     let mut t = t_with("stick-three", "lovelace", bsd, false, |f| f.stick = Some(stick));
-    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(ui.flat("The backup password", 0).contains("lovelace's backup names French (AZERTY) (fr): set it by hand"));
 }

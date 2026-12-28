@@ -81,6 +81,10 @@ pub fn scan_failed(why: &str) -> String {
 pub fn scan_failed_stick(why: &str) -> String {
     format!("Looking for backups on this stick failed, so there may be some all the same: {why}")
 }
+/// The FreeBSD stick's own backups, a row below the machines it knows.
+pub fn machine_row_stick(names: &[String]) -> String {
+    format!("On this stick: {}", found_of(names))
+}
 /// Nothing found, and the scan couldn't look in these.
 pub fn scan_skipped(devices: &[String]) -> String {
     format!("No backups were found here, but these couldn't be searched: {}.", some_of(devices))
@@ -206,7 +210,7 @@ pub fn drive_copies(name: &str, drive: &str, disks: &[String]) -> String {
     format!("{} drives plugged in are {drive}, or copies of it (one file system UUID):\n{}\n\nbko-rescue doesn't guess which holds {name}'s newest backups.  Unplug all but the one to restore from, then choose Look again.", disks.len(), list.join("\n"))
 }
 pub fn drive_cant_look(name: &str, drive: &str) -> String {
-    format!("{name}'s backups are on {drive}, but this stick can't look for drives: it has no bko-store.\n\nType the location of the backups' folder on the drive instead.")
+    format!("{name}'s backups are on {drive}, and this stick can't look for backups on other drives.\n\nPlug the drive in, open the shell and mount it there.  Then type the location of the backups' folder on it.")
 }
 /// The password screen for a machine whose drive was found.
 pub fn kept_on_drive(name: &str, disk: &str, url: &str) -> String {

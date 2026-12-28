@@ -865,12 +865,29 @@ impl App {
                 items.push(o(&s::machine_row(n.as_str(), os.as_str(), &self.machine_when(m))));
             }
         }
+        // The FreeBSD stick's own backups are rows here too: behind Type a
+        // location nobody would look for them.
+        let mut stores = Vec::new();
+        if self.looks_on_stick() {
+            if let Some(g) = self.scan(ui) {
+                return g;
+            }
+            stores = self.found.clone().unwrap_or_default();
+        }
+        for st in &stores {
+            let names: Vec<String> = st.machines.iter().map(|m| m.name().as_str().to_string()).collect();
+            items.push(Clean::line(&s::machine_row_stick(&names), cap::LINE));
+        }
         let here = ms.iter().position(|m| m.this_computer && m.ok());
-        let chosen = self.machine_focus.take().or(self.machine).or(here);
-        let text = match here {
+        let on_stick = self.found_pick.filter(|&i| self.store.is_some() && i < stores.len()).map(|i| ms.len() + i);
+        let chosen = self.machine_focus.take().or(self.machine).or(on_stick).or(here);
+        let mut text = match here {
             Some(h) => o(&s::machine_here(names[h].as_str(), &self.machine_when(&ms[h]))),
             None => o(s::MACHINE_NONE_HERE),
         };
+        if let Some(u) = self.unsure_of_stick(&stores) {
+            text = text.join("\n\n", &Clean::text(&u, cap::PROBLEM));
+        }
         let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::MACHINE_TITLE).first(), text, items, chosen);
         r.none = o(s::MACHINE_PICK_FIRST);
         r.blocked = blocked;
@@ -900,6 +917,7 @@ impl App {
                 self.forget_store();
                 self.on_to_repository()
             }
+            Answer::Ok(i) if i >= ms.len() => self.pick_store(i - ms.len()),
             Answer::Ok(_) => Go::Stay,
             Answer::Button(B_LOCATION) => {
                 self.location_why = None;
@@ -1186,7 +1204,7 @@ impl App {
         if !self.stick_mounted {
             return;
         }
-        if self.step == Step::Location {
+        if matches!(self.step, Step::Machine | Step::Location) {
             self.release(None);
         } else {
             self.release_stores();
@@ -1249,6 +1267,30 @@ impl App {
         self.on_to_repository()
     }
 
+    /// The look on the FreeBSD stick failed, or couldn't read partition 4:
+    /// said beside what the screen has.
+    fn unsure_of_stick(&self, stores: &[scan::Store]) -> Option<String> {
+        if !self.looks_on_stick() || !stores.is_empty() {
+            return None;
+        }
+        self.unsure()
+    }
+
+    /// Nothing listed, and the scan failed or couldn't look everywhere: said,
+    /// never passed off as "no backups".  The reason is cut short: the screen
+    /// has the field and its help to show too.
+    fn unsure(&self) -> Option<String> {
+        if let Some(w) = &self.found_failed {
+            let w = Clean::line(w, 120);
+            Some(if self.looks_on_stick() { s::scan_failed_stick(w.as_str()) } else { s::scan_failed(w.as_str()) })
+        } else if !self.found_skipped.is_empty() {
+            let names: Vec<String> = self.found_skipped.iter().map(|k| Clean::line(k.device.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
+            Some(s::scan_skipped(&names))
+        } else {
+            None
+        }
+    }
+
     /// Type a location: with backups found, one dialog with their list
     /// (a row per disk, the first chosen) and the field; else the field
     /// alone.
@@ -1260,25 +1302,13 @@ impl App {
         let stores = self.found.clone().unwrap_or_default();
         let mut text = Clean::default();
         let here = self.looks_on_stick();
-        // (The stick knows no machine, and has backups on its partition 4.)
-        let none_yet = |w: &&str| here && !stores.is_empty() && *w == s::LOCATION_EMPTY;
+        let unsure = if stores.is_empty() { self.unsure() } else { None };
+        // (The stick knows no machine, and has backups on its partition 4, or
+        // may have some.)
+        let none_yet = |w: &&str| here && (!stores.is_empty() || unsure.is_some()) && *w == s::LOCATION_EMPTY;
         if let Some(w) = self.location_why.filter(|w| by_itself && !none_yet(w)) {
             text = o(w).join("\n\n", &Clean::default());
         }
-        // Nothing listed, and the scan failed or couldn't look everywhere:
-        // said, never passed off as "no backups".  The reason is cut short:
-        // the screen has the field and its help to show too.
-        let unsure = if !stores.is_empty() {
-            None
-        } else if let Some(w) = &self.found_failed {
-            let w = Clean::line(w, 120);
-            Some(if here { s::scan_failed_stick(w.as_str()) } else { s::scan_failed(w.as_str()) })
-        } else if !self.found_skipped.is_empty() {
-            let names: Vec<String> = self.found_skipped.iter().map(|k| Clean::line(k.device.trim_start_matches("/dev/"), 24).as_str().to_string()).collect();
-            Some(s::scan_skipped(&names))
-        } else {
-            None
-        };
         if let Some(u) = &unsure {
             text = text.join("", &Clean::text(u, cap::PROBLEM)).join("\n\n", &Clean::default());
         }
@@ -1357,7 +1387,8 @@ impl App {
         if self.drive_at.is_some() {
             return Go::Swap(Step::Repository);
         }
-        let can_look = self.looker().is_some();
+        // The FreeBSD stick looks at itself only: Look again would never find it.
+        let can_look = self.looker().is_some_and(|l| !l.stick_only());
         if let Some(g) = self.scan(ui) {
             return g;
         }

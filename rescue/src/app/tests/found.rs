@@ -909,7 +909,7 @@ fn a_drive_here_without_the_backups_or_left_by_back() {
     assert_eq!(t.app.run(&mut ui), Exit::Quit);
     assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::LOCATION_TITLE]);
     let d = ui.text(s::DRIVE_TITLE, 0);
-    assert!(ui.flat(s::DRIVE_TITLE, 0).contains("this stick can't look for drives: it has no bko-store."), "{d}");
+    assert!(ui.flat(s::DRIVE_TITLE, 0).contains("this stick can't look for backups on other drives."), "{d}");
     assert!(!d.contains("Look again"), "{d}");
 }
 
@@ -1143,6 +1143,63 @@ fn n13_a_damaged_partition_4_is_said_and_not_taken_for_no_backups() {
     t.app.run(&mut ui);
     let flat = ui.flat(s::LOCATION_TITLE, 0);
     assert!(flat.contains("Looking for backups on this stick failed, so there may be some all the same: ") && flat.contains(words), "{flat}");
+}
+
+#[test]
+fn n13_a_failed_or_partial_look_never_stands_beside_none_has_been_backed_up() {
+    // A stick that knows no machine: its settings are there and good.
+    let doc = String::from_utf8(fixture("scenarios/stick-missing/02-stick/stdout")).unwrap().replace(r#""state":"missing""#, r#""state":"ok""#);
+    let failed = "exit 1: bko-holt store: partition 4 can't be read; it may hold backups, so let no backup format it\n".to_string();
+    let skipped = r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[{"device":"/dev/da0s4","why":"mount: Input/output error"}]}"#.to_string();
+    for (found, says) in [(failed, "it may hold backups"), (skipped, "da0s4")] {
+        let mut t = scanning_on(BSD, "stick-missing", "shared", Some(doc.clone()), vec![found], lovelace_only());
+        let mut ui = Shots::new(script(&[&start(), &[P, Reply::Quit]]));
+        t.app.run(&mut ui);
+        let flat = ui.flat(s::LOCATION_TITLE, 0);
+        assert!(flat.contains(says) && !flat.contains("none has been backed up"), "{flat}");
+    }
+}
+
+#[test]
+fn w23_a_stick_that_knows_machines_shows_its_own_backups_on_the_first_screen() {
+    let mut t = scanning_on(BSD, "stick-three", "lovelace", None, vec![slice4_doc(), slice4_doc()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(3), Sec(PASSWORD.to_vec()), P, P, P, Back, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let first = ui.text(s::MACHINE_TITLE, 0);
+    assert!(first.contains("On this stick: backups of lovelace and babbage"), "{first}");
+    assert!(ui.titles().contains(&"Which backup?".to_string()), "{:?}", ui.titles());
+    assert!(ran(&t).iter().any(|l| l.contains(&format!("--repository /var/run/bko-store/da0s4/backotter/machines/{ID}/repo "))), "{:?}", ran(&t));
+    // Back again: the same row is chosen.
+    assert!(ui.text(s::MACHINE_TITLE, 1).contains("(*) On this stick: "), "{}", ui.text(s::MACHINE_TITLE, 1));
+    ui.golden(s::MACHINE_TITLE, 0, "machine-freebsd-stick");
+    // A look that failed is said there too; and a shell gets partition 4.
+    let mut t = scanning_on(BSD, "stick-three", "lovelace", None, vec!["exit 1: bko-holt store: it can't be read\n".into()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    let flat = ui.flat(s::MACHINE_TITLE, 0);
+    assert!(flat.contains("Looking for backups on this stick failed, so there may be some all the same: "), "{flat}");
+    assert_eq!(stores_calls(&t).last().unwrap(), "release");
+}
+
+#[test]
+fn the_freebsd_stick_offers_no_look_again_for_a_drive_it_never_looks_at() {
+    let stick = drive_stick(&lovelace_drive("BKOBACKUP", "WX12", "ext4", ID));
+    let mut t = scanning_on(BSD, "stick-three", "lovelace", Some(stick), vec![nothing_found()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let flat = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(flat.contains("this stick can't look for backups on other drives.") && flat.contains("mount it there"), "{flat}");
+    assert!(!flat.contains("Look again"), "{flat}");
+}
+
+#[test]
+fn the_pipes_end_gives_the_freebsd_stick_back_too() {
+    let mut t = on_the_stick(vec![slice4_doc()]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Reply::Quit]]));
+    t.app.run(&mut ui);
+    crate::pipe::run::end(&mut t.app);
+    assert_eq!(stores_calls(&t).last().unwrap(), "release", "the chosen repository's too");
 }
 
 /// The other BSDs' sticks have no backups of their own: nothing looks.

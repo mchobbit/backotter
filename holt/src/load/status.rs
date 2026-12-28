@@ -1552,7 +1552,11 @@ pub(crate) fn read_as<'a>(
         }
         // NTFS and exFAT: the format stage leaves them empty (BackOtter
         // makes neither), so they carry no UUID after it (audit r2stacks-2).
-        if matches!(ty, Some("ntfs" | "exfat")) {
+        // So are what another system has beside FreeBSD, its Linux swap too
+        // (bsd-night U u02).
+        let from = Family::of_layout(&layout.v);
+        let content = layout.content(name);
+        if content.is_some_and(|c| commands::passed_over(c, from, false)) {
             return;
         }
         if illumos && ty == Some("zfs_member") {
@@ -4678,6 +4682,31 @@ mod tests {
         t.file("/dev/vdb1", vec![0u8; 65536]);
         let r = close();
         assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
+    }
+
+    /// Bsd-night U, u02: a restore of a FreeBSD beside a Linux went through
+    /// every stage and then said "close ran, but the disks don't show it done":
+    /// it wanted the ext4, the btrfs and the Linux swap that load had left out.
+    #[test]
+    fn close_wants_nothing_of_another_systems_beside_freebsd() {
+        let t = rescue_j("status-close-beside-freebsd", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let part = |i: &'static str| ["storage", "disks", "0", "partitions", i, "content"];
+        for ty in ["ext4", "btrfs", "swap", "crypto_LUKS"] {
+            let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            v.at_mut(&["os"]).unwrap().put("family", "freebsd");
+            v.at_mut(&part("0")).unwrap().put("type", "ufs");
+            v.at_mut(&part("1")).unwrap().put("type", ty);
+            record(&t, &v.compact(), &s);
+            t.file("/dev/vdbs1", vec![0u8; 65536]);
+            t.file("/dev/vdbs2", vec![0u8; 65536]);
+            let lay = Layout::from_json(v).unwrap();
+            let r = rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s).0;
+            let r = r.into_iter().find(|r| r.0 == Stage::Close).unwrap();
+            // (The UFS is wanted: this test doesn't make it.)
+            let want = (State::NotDone, "not made: /dev/vdbs1");
+            assert_eq!((r.1, r.2.as_str()), want, "{ty}: {r:?}");
+        }
     }
 
     /// An md member the kernel had marked faulty and out of the array is

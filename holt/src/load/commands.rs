@@ -9664,9 +9664,13 @@ pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
 /// Whether `format` makes nothing of a content for its kind alone, on a
 /// system of the family FAM (none: Linux): NTFS and exFAT, whose device it
 /// leaves empty; swap on a system other than Linux, which needs no format;
+/// what another system has beside `FreeBSD` (`beside_freebsd`);
 /// and a FAT whose bytes the partition stage has written (IMAGED: its
 /// partition's `esp_image`).
 pub(super) fn passed_over(c: &Value, fam: Option<crate::other::Family>, imaged: bool) -> bool {
+    if crate::other::geom::is_foreign(fam, c) {
+        return true;
+    }
     match maker("", c, fam) {
         Ok(Maker::LeftEmpty) => true,
         Ok(Maker::Swap) => fam.is_some_and(|f| !f.on_linux()),

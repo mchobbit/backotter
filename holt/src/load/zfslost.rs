@@ -209,7 +209,7 @@ fn sets(layout: &Layout) -> Vec<Set> {
         } else {
             d.get_str("type") != Some("filesystem") || !(hidden || beside || idle())
         };
-        if there || !hidden && is_source(layout, &name) {
+        if there || !hidden && is_source(layout, &name, beside) {
             return None;
         }
         let cloned = d.get_str("origin").is_some_and(|o| !matches!(o, "" | "-"));
@@ -235,10 +235,17 @@ fn sets(layout: &Layout) -> Vec<Set> {
     all.filter_map(set).collect()
 }
 
-/// Whether the backup has dataset NAME.
-fn is_source(layout: &Layout, name: &str) -> bool {
+/// Whether the backup has dataset NAME.  BESIDE: of a pool that the stick didn't open
+/// (`By`): the dump has a source for each boot environment there too, but the stick mounts,
+/// and so reads, only those of the pools that it opened.
+fn is_source(layout: &Layout, name: &str, beside: bool) -> bool {
+    let its = |b: &Value| {
+        let names = [b.get_str("source"), b.str_at(&["mount", "device"])];
+        let path = Path::new(b.get_str("path").unwrap_or_default());
+        names.contains(&Some(name)) && !(beside && path.starts_with(crate::zfs_be::BE_DIR))
+    };
     let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
-    sources.any(|b| [b.get_str("source"), b.str_at(&["mount", "device"])].contains(&Some(name)))
+    sources.any(its)
 }
 
 /// Whether volume NAME is the system's for swap, or for illumos' crash dumps

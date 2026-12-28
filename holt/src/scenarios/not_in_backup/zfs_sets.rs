@@ -308,16 +308,20 @@ fn on_device(v: &Value, dev: &str, f: impl Fn(&mut Value)) -> Value {
 /// which it hasn't.
 #[test]
 fn a_pool_in_geli_is_looked_for_on_its_partition() {
-    let geli = |size: u64| {
+    let made = |size: u64, iterations: i32, keylen: u16| {
         let mut b = vec![0u8; 64 * MIB];
-        let meta =
-            crate::probe::geli::sample::sector(7, 0x282, 22, 256, 0, size, 4096, 1, 3000, 0xa5);
+        let meta = crate::probe::geli::sample::sector(
+            7, 0x282, 22, keylen, 0, size, 4096, 1, iterations, 0xa5,
+        );
         b[64 * MIB - 512..].copy_from_slice(&meta);
         b
     };
+    let geli = |size: u64| made(size, 3000, 256);
+    let read =
+        |img: &[u8]| crate::probe::geli::probe(&crate::bytes::MemSource(img.to_vec())).unwrap();
     let (_, v) = with_pool(lost());
     let img = geli(64 << 20);
-    let c = crate::probe::geli::probe(&crate::bytes::MemSource(img.clone())).unwrap();
+    let c = read(&img);
     let v = on_device(&v, "/dev/sdk1.eli", |d| {
         let part = d.at_mut(&["partitions", "0"]).unwrap();
         let was = part.get("content").cloned().unwrap();
@@ -355,13 +359,56 @@ fn a_pool_in_geli_is_looked_for_on_its_partition() {
     let unread = on(&geli(32 << 20));
     crate::bytes::fail_read(&unread.p("/dev/vdd1"), 64 * MIB as u64 - 512);
     assert_eq!(refused(&unread), 1);
+    // That another partition's was read says nothing of this one's.
+    let mut two = mbr_disk(&geli(32 << 20));
+    two.resize(144 * MIB, 0);
+    mbr_entry(&mut two[..512], 1, 0, 0x83, 147_456, 131_072);
+    put(&mut two, 147_456, &geli(32 << 20));
+    let t = machine("not-in-backup-zfs-geli", "", "");
+    data_disk(&t, "sdk", (8, 160), &two);
+    t.partition("sdk", "sdk2", "8:162", 2, 147_456, 131_072, &two);
+    let two = itself(&t, &DISKS);
+    assert_eq!(refused(&two), 0);
+    crate::bytes::fail_read(&two.p("/dev/vdd1"), 64 * MIB as u64 - 512);
+    assert_eq!(refused(&two), 1);
+
+    // `geli resize` changes the size, and nothing of the cipher: on the dump's own disk,
+    // where it was, that is no other one.
+    let mut known = v.clone();
+    let disks = known.at_mut(&["storage", "disks"]);
+    for d in disks.and_then(Value::as_array_mut).unwrap() {
+        d.put("serial", "SOURCE-1");
+        d.put("model", "DISK");
+    }
+    let of = |img: &[u8], serial: &str| {
+        let t = on(img);
+        t.file("/sys/block/vdd/device/model", "DISK\n").file(
+            "/run/udev/data/b253:32",
+            format!("E:ID_SERIAL_SHORT={serial}\n"),
+        );
+        let p = [
+            only_copies(&known, &t, &args, &[]),
+            off_linux(&known, &t, &args),
+        ];
+        p.map(|p| {
+            let undated = |p: &Problem| p.field("undated") == Some(&Value::Bool(true));
+            assert!(p.iter().all(undated), "{p:?}");
+            p.len()
+        })
+    };
+    let grown = geli(96 << 20);
+    assert_eq!(of(&img, "SOURCE-1"), [1, 1]);
+    assert_eq!(of(&grown, "SOURCE-1"), [1, 1]);
+    assert_eq!(of(&made(96 << 20, 3000, 128), "SOURCE-1"), [0, 0]);
+    assert_eq!(of(&grown, "ANOTHER-1"), [0, 0]);
+    assert_eq!(of(&grown, ""), [0, 0]);
 
     // On a disk that is now another source disk's target, unless that disk is known to
-    // be another, or had one like it itself.
+    // be another.  (One like it on that source disk may have been another pool's.)
     let args = in_place(&[("sda", "vdd"), ("sdk", "vdc")]);
-    let moved = |v: &Value, serial: &str| {
+    let moved = |v: &Value, img: &[u8], serial: &str| {
         let t = itself(&with_pool(lost()).0, &DISKS);
-        let on = on(&img);
+        let on = on(img);
         std::fs::copy(on.p("/dev/vdd1"), t.p("/dev/vdd1")).unwrap();
         std::fs::copy(on.p("/dev/vdd"), t.p("/dev/vdd")).unwrap();
         t.file(
@@ -370,10 +417,9 @@ fn a_pool_in_geli_is_looked_for_on_its_partition() {
         );
         only_copies(v, &t, &args, &[])
     };
-    let p = moved(&v, "");
+    let p = moved(&v, &img, "");
     assert_eq!(p.len(), 1, "{p:?}");
     assert_eq!(p[0].str_field("target"), Some("vdd"));
-    let mut had = v.clone();
     let mut other = v.clone();
     for d in other
         .at_mut(&["storage", "disks"])
@@ -382,19 +428,23 @@ fn a_pool_in_geli_is_looked_for_on_its_partition() {
     {
         d.put("serial", "SOURCE-1");
     }
-    let disks = had
-        .at_mut(&["storage", "disks"])
-        .and_then(Value::as_array_mut);
-    let sda = disks
-        .unwrap()
-        .iter_mut()
-        .find(|d| d.get_str("name") == Some("sda"));
-    sda.unwrap()
-        .at_mut(&["partitions", "0"])
-        .unwrap()
-        .put("content", c.to_json());
-    assert!(moved(&had, "").is_empty());
-    assert!(moved(&other, "ANOTHER-1").is_empty());
+    assert!(moved(&other, &img, "ANOTHER-1").is_empty());
+    // (A passphrase's iterations are worked out for each provider.)
+    let its = made(64 << 20, 5000, 256);
+    for (had, now, asks) in [(&img, &img, 1), (&its, &img, 1), (&its, &its, 0)] {
+        let mut v = v.clone();
+        let disks = v.at_mut(&["storage", "disks"]);
+        let mut disks = disks.and_then(Value::as_array_mut).unwrap().iter_mut();
+        let sda = disks.find(|d| d.get_str("name") == Some("sda")).unwrap();
+        let part = sda.at_mut(&["partitions", "0"]).unwrap();
+        part.put("content", read(had).to_json());
+        let p = moved(&v, now, "");
+        assert_eq!(p.len(), asks, "{p:?}");
+        assert!(
+            p.iter().all(|p| p.str_field("target") == Some("vdd")),
+            "{p:?}"
+        );
+    }
 }
 
 /// illumos names a pool's whole disk without the slice that ZFS is on; and where the
@@ -550,6 +600,31 @@ fn a_pool_that_the_stick_did_not_open_is_not_in_its_backup() {
     let blank = rescue(&["vdc", "vdd"]);
     assert!(only_copies(&v, &blank, &args, &[]).is_empty());
 
+    // The dump has a source for a boot environment of any pool; the stick reads only
+    // those of the pools that it opened.
+    let mut old = set("tank/ROOT/old", fs, false, 900 << 20, None);
+    old.put("mountpoint", "/");
+    old.put("canmount", "noauto");
+    let mut bes = v.clone();
+    let tools = ["storage", "zfs", "tools"];
+    let sets = bes.at_mut(&[&tools[..], &["datasets"]].concat());
+    sets.and_then(Value::as_array_mut).unwrap().push(old);
+    let (_, sources, said) = crate::zfs_be::dump_sources(None, bes.at(&tools).unwrap());
+    let paths: Vec<_> = sources.iter().map(|b| b.path.as_str()).collect();
+    assert_eq!((paths, said.len()), (vec!["/run/bko-be/old"], 0));
+    for b in &sources {
+        push(
+            &mut bes,
+            &["storage", "backup_sources"],
+            &b.to_json().compact(),
+        );
+    }
+    let p = of(&bes);
+    assert_eq!(
+        named(&p[0]),
+        ["tank/srv", "tank/idle", "tank/vm", "tank/ROOT/old"]
+    );
+
     // What the user had it back up as well is in it.
     for source in [
         r#"{"path": "/srv", "fstype": "zfs", "source": "tank/srv", "device": null}"#,
@@ -684,12 +759,9 @@ fn off_linux(v: &Value, t: &Tree, args: &[String]) -> Vec<Problem> {
             let b = std::fs::read(t.p(&format!("/dev/{n}"))).unwrap_or_default();
             b.len() > 512 && b[b.len() - 512..].starts_with(b"GEOM::ELI")
         };
-        let part = format!("{name}1");
-        d.signatures = if sector(&part) {
-            vec![format!("{part}: geli")]
-        } else {
-            Vec::new()
-        };
+        let parts = ["1", "2"].map(|n| format!("{name}{n}")).into_iter();
+        let geli = parts.filter(|p| sector(p));
+        d.signatures = geli.map(|p| format!("{p}: geli")).collect();
     }
     let family = Some(crate::other::Family::FreeBsd);
     zfslost::problems(family, &p.layout, &o, &sys, &p.system, &p.mapping)

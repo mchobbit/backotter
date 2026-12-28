@@ -94,7 +94,10 @@ can't keep the devices' GUIDs. So:
   there beside new data disks has none of it;
 - one device with the dump's `vdev_guid`: it is the source's pool;
 - none the same, or a dump without them: `undated`; so too in a LUKS container or md array
-  that was made at another time, and in GELI, which has no ID (its size and cipher tell).
+  that was made at another time, and in GELI, which has no ID (its size and cipher tell;
+  on a disk of the same identity, at the same place, the cipher alone, as `geli resize`
+  changes the size). Where disks have no identity, one alike on another source disk's target
+  is asked about too, unless its metadata is that source disk's own and not the pool's.
   Refused too, as for LVM (user,
   2026-12-25): a restored server's new VM disks are in no backup either. (illumos can't
   set the pool GUID, so there an earlier restore's pool isn't found.)
@@ -137,7 +140,9 @@ with ZFS without one. So one such pool makes the whole layout the stick's.
 - **The stick** reads what the system mounts itself. All else is asked about, another boot
   environment's own datasets too. A pool that was imported there already, and so isn't
   under that root, isn't in its backup, mounted or not, but for what is one of the backup's
-  sources. The problem has `beside` for such a pool, and the way is to export it first.
+  sources (not its boot environments: the dump lists them as sources, but the stick mounts
+  only those of the pools it opened). The problem has `beside` for such a pool, and the way
+  is to export it first.
 - **bko-backup** also reads an unmounted dataset with `canmount=on`, a path and its key. It
   makes no backup if it can't, unless that dataset is left out. Such a dataset has no entry
   in `backup_sources`, so it goes by these properties.

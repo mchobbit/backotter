@@ -1193,7 +1193,7 @@ fn look_for<T>(
     let begins = d.parts.iter().find(|p| p.name == src);
     let begins = begins.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
     let there = |b: &BlockDev| begins.is_some() && b.start_sectors == begins;
-    let own = t.parts.iter().find(|p| there(p));
+    let own = same_start((d, src), t);
     let (mut held, mut unread) = (Vec::new(), None);
     for b in std::iter::once(&t.b).chain(&t.parts) {
         let (found, why) = super::target::read_dev(sys, b, |f| {
@@ -1256,6 +1256,13 @@ pub(super) fn wiped<'a>(
     sys: &Sys,
     system: &'a System,
     mapping: &Mapping,
+/// The partition of target T that begins where SRC did, a partition of source disk D.
+fn same_start<'t>((d, src): (&Disk, &str), t: &'t TargetDisk) -> Option<&'t BlockDev> {
+    let p = d.parts.iter().find(|p| p.name == src)?;
+    let at = p.start_lba.saturating_mul(d.sector_size / 512);
+    t.parts.iter().find(|b| b.start_sectors == Some(at))
+}
+
 ) -> Vec<(&'a Disk, &'a TargetDisk)> {
     let pairs = mapping.pairs.iter();
     pairs
@@ -1998,9 +2005,11 @@ fn is_its(d: &Disk, o: &Disk, t: &TargetDisk) -> bool {
 }
 
 /// Where a target of WIPED has the GELI provider on ON, disk D or a partition of it,
-/// whose metadata SHOWS has: by its size and cipher, as it has no ID.  On the target of
-/// another source disk too, as in `look_everywhere`: not on one that is known to be
-/// another disk, nor where that source disk had one like it itself.
+/// whose metadata SHOWS has: by its size and cipher, as it has no ID.  On a disk that is
+/// known to be D by its identity, where ON was, by its cipher alone: `geli resize` changes
+/// the size.  On the target of another source disk too, as in `look_everywhere`: not on one
+/// that is known to be another disk, nor what is that source disk's own by all that the
+/// metadata says.  (By size and cipher alone, that may be of another pool.)
 fn in_geli<'a>(
     fam: Option<Family>,
     layout: &Layout,
@@ -2009,36 +2018,46 @@ fn in_geli<'a>(
     (d, on): (&Disk, &str),
     shows: &Value,
 ) -> Option<(&'a TargetDisk, Result<(String, Is), String>)> {
-    let same = |x: &Value| {
-        let mut all = ["type", "provsize", "sectorsize", "ealgo", "keylen"].iter();
-        all.all(|k| x.get(k) == shows.get(k))
-    };
-    let had = |o: &Disk| {
+    const CIPHER: &[&str] = &["type", "sectorsize", "ealgo", "keylen"];
+    const EACH: &[&str] = &["provsize", "iterations", "keys", "flags_raw"];
+    let alike = |a: &Value, b: &Value, by: &[&str]| by.iter().all(|k| a.get(k) == b.get(k));
+    let same = |a: &Value, b: &Value| alike(a, b, CIPHER) && alike(a, b, EACH);
+    let owns = |o: &Disk, here: &Value| {
         let mut names = std::iter::once(&o.name).chain(o.parts.iter().map(|p| &p.name));
-        names.any(|n| layout.content(n).is_some_and(same))
+        !same(here, shows) && names.any(|n| layout.content(n).is_some_and(|c| same(here, c)))
     };
-    let there = wiped.iter().filter_map(|(o, t)| {
+    let on_target = |(o, t): &(&'a Disk, &'a TargetDisk)| {
         let its = is_its(d, o, t);
-        if !its && (super::target::other_disk(d, &t.b) || had(o)) {
+        if !its && super::target::other_disk(d, &t.b) {
             return None;
         }
-        let read = std::cell::Cell::new(false);
         let at = if its { (d, on) } else { (*o, "") };
-        let (held, unread) = look_for(fam, sys, at, t, |here, _| {
-            read.set(read.get() || here.kind == "geli");
-            same(&here.to_json()).then_some(())
+        let (read, unread) = look_for(fam, sys, at, t, |here, _| {
+            (here.kind == "geli").then(|| here.to_json())
         });
         let unread = unread.filter(|_| its);
-        // (Off Linux the scan's word counts too, as in `pool_now`: not where a GELI
-        // was read here, and is another.)
-        let seen = |x: &String| Some(x.split_once(": geli")?.0.to_string());
-        let scan = fam.filter(|_| its && !read.get());
-        let scan = scan.and_then(|_| t.signatures.iter().find_map(seen));
-        let held = held.into_iter().next().map(|(n, ())| n);
-        let at = held.or(scan.filter(|n| n == on || unread.is_none()));
+        let place = same_start(at, t).or((on == d.name).then_some(&t.b));
+        let place = place.filter(|_| its).map(|b| b.name.as_str());
+        let resized = super::target::same_identity(d, &t.b);
+        let held = read.iter().find(|(n, here)| {
+            let size = alike(here, shows, &["provsize"]) || resized && place == Some(n);
+            size && alike(here, shows, CIPHER) && (its || !owns(o, here))
+        });
+        // (Off Linux the scan's word counts too, as in `pool_now`: not of a device whose
+        // GELI was read here, and is another.)
+        let scan = t.signatures.iter().filter(|_| fam.is_some() && its);
+        let mut scan = scan
+            .filter_map(|x| Some(x.split_once(": geli")?.0))
+            .filter(|n| {
+                !read.iter().any(|(r, _)| r == n) && (place == Some(n) || unread.is_none())
+            });
+        let at = held.map(|(n, _)| n.as_str()).or_else(|| scan.next());
         let at = at.map(|n| Ok((format!("/dev/{n}"), IN_GELI)));
         Some((*t, at.or(unread.map(Err))?))
-    });
+    };
+    // (Its own first, so that the problem names the right one.)
+    let (own, others): (Vec<_>, Vec<_>) = wiped.iter().partition(|(o, t)| is_its(d, o, t));
+    let there = own.into_iter().chain(others).filter_map(on_target);
     there.min_by_key(|(_, x)| rank(x))
 }
 

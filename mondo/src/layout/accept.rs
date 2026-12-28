@@ -280,25 +280,27 @@ pub fn token(file: &Value, made: &Value, all: &[Edit]) -> String {
 #[must_use]
 pub fn current(file: &Value, judged: &Judged) -> Value {
     let accepted = file.at(&["mondo", "accepted"]).filter(|_| judged.accepted);
-    let mut mondo = judged.made.get("mondo").cloned().unwrap_or(Value::Null);
-    mondo.put("accepted", accepted.cloned());
-    let mut out = file.clone();
-    out.put("mondo", mondo);
-    out.put("format", if judged.open() { DRAFT } else { READY });
-    out
+    let format = if judged.open() { DRAFT } else { READY };
+    marked(file, judged, accepted.cloned(), format)
 }
 
 /// FILE, accepted at WHEN: what `--accept` writes.
 #[must_use]
 pub fn accept(file: &Value, judged: &Judged, when: &str) -> Value {
-    let mut out = current(file, judged);
-    out.put("format", READY);
     let accepted = Obj::new()
         .set("when", when)
         .set("sha256", judged.token.as_str());
-    if let Some(m) = out.get_mut("mondo") {
-        m.put("accepted", accepted);
-    }
+    marked(file, judged, Some(accepted.build()), READY)
+}
+
+/// FILE's own values, with the `mondo` block that was made, ACCEPTED in it,
+/// and FORMAT.
+fn marked(file: &Value, judged: &Judged, accepted: Option<Value>, format: &str) -> Value {
+    let mut mondo = judged.made.get("mondo").cloned().unwrap_or(Value::Null);
+    mondo.put("accepted", accepted);
+    let mut out = file.clone();
+    out.put("mondo", mondo);
+    out.put("format", format);
     out
 }
 

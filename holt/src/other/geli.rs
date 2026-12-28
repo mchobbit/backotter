@@ -3758,7 +3758,11 @@ pub(crate) mod tests {
                 put(r, "sectorsize", Value::from(512u64));
             });
             let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+            let end = p3.get_u64("start_lba").unwrap() + sectors - 1;
             put(p3, "sectors", Value::from(sectors));
+            if sectors <= 1 << 40 {
+                put(p3, "end_lba", Value::from(end));
+            }
             Layout::from_json(v)
         };
         let why = sized(1 << 55).err().unwrap();

@@ -304,6 +304,15 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64), unmade: &[&Value]) 
             v.compact()
         ));
     }
+    // A partition's three numbers, of which the table is made from two and
+    // read back by the third.
+    if let (Some(start), Some(len), Some(end)) = (n("start_lba"), n("sectors"), n("end_lba")) {
+        if start.saturating_add(len) != end.saturating_add(1) {
+            return Some(format!(
+                "{name}: the layout gives start_lba {start}, sectors {len} and end_lba {end}, which don't fit together: the layout file is damaged or was changed"
+            ));
+        }
+    }
     kv.iter()
         .find_map(|(_, x)| impossible_size(x, name, (sector, extent), unmade))
 }
@@ -2237,6 +2246,19 @@ mod tests {
     use super::*;
 
     /// A line's type tells whether it mounts a btrfs, or its device does.
+    /// The table is made from a partition's start and length, and read back
+    /// by its end: a dump where they disagree would be refused only after
+    /// the wipe.
+    #[test]
+    fn a_partition_whose_numbers_disagree_is_refused() {
+        let with = |end: u64| {
+            impossible_numbers(&crate::json::parse(&format!(r#"{{"storage": {{"disks": [{{"partitions": [{{"name": "vda1", "start_lba": 2048, "sectors": 100, "end_lba": {end}}}]}}]}}}}"#)).unwrap())
+        };
+        assert_eq!(with(2147), None);
+        let e = with(2148).unwrap();
+        assert!(e.starts_with("vda1: the layout gives start_lba 2048, sectors 100 and end_lba 2148, which don't fit together"), "{e}");
+    }
+
     #[test]
     fn which_lines_of_fstab_mount_a_btrfs() {
         let v = crate::json::parse(&sample::bios_mbr()).unwrap();

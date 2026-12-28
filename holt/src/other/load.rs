@@ -2913,6 +2913,7 @@ mod tests {
         for (p, (n, e)) in parts.iter_mut().zip([(1_u64, EFI), (2, SWAP), (4, ROOT)]) {
             p.put("number", n);
             p.put("sectors", e.2);
+            p.put("end_lba", p.get_u64("start_lba").unwrap() + e.2 - 1);
             p.put("uuid", e.0);
         }
         Layout::from_json(v).unwrap()

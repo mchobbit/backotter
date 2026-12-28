@@ -545,14 +545,6 @@ pub(crate) fn parameters_json(text: &str) -> Option<Obj> {
     )
 }
 
-/// N in `system-N-link`.
-fn generation_number(name: &str) -> Option<u64> {
-    name.strip_prefix("system-")?
-        .strip_suffix("-link")?
-        .parse()
-        .ok()
-}
-
 /// What grub.cfg's `search` commands look for ({kind: fs-uuid, label or
 /// file; value}), and the root every `linux` line names (Guix 1.5.0's
 /// `root=`, older Guix's `--root=`; a `UUID=` or `LABEL=` before it is
@@ -638,87 +630,109 @@ fn core_img_part(sys: &Sys) -> Option<String> {
     crate::load::grubprefix::numbered_partition(&prefix)
 }
 
+/// N in `system-N-link`.
+fn generation_number(name: &str) -> Option<u64> {
+    name.strip_prefix("system-")?
+        .strip_suffix("-link")?
+        .parse()
+        .ok()
+}
+
 /// boot.store on Guix System (None elsewhere): the store, the system
 /// profile, the current generation's number, each generation's boot
-/// parameters, the current generation's GRUB (its manifest's `grub-pc`,
-/// `grub` or `grub-efi`, when that has an i386-pc platform; an installed
-/// system's profile may list none, nor its store hold one), whether
-/// /boot/grub/i386-pc holds the boot.img and core.img grub-install wrote
-/// there (what load's grub-bios-setup writes to the new disk), and
-/// /boot/grub/grub.cfg's searches and the roots its `linux` lines name.
+/// parameters, the current generation's GRUB, whether /boot/grub/i386-pc
+/// holds the boot.img and core.img grub-install wrote there (what load's
+/// grub-bios-setup writes to the new disk), and /boot/grub/grub.cfg's
+/// searches and the roots its `linux` lines name.
 pub(crate) fn guix_json(sys: &Sys) -> Option<Value> {
+    // autorewritten
     if !is_guix(sys) {
         return None;
     }
+    // The profile's own link, not what it leads to in the end: that is in
+    // the store, and has no number.
     let current = sys
         .readlink(GUIX_SYSTEM_PROFILE)
-        .and_then(|l| generation_number(l.rsplit('/').next().unwrap_or(&l)));
-    let mut gens: Vec<(u64, String)> = sys
-        .list("/var/guix/profiles")
-        .into_iter()
-        .filter_map(|n| generation_number(&n).map(|g| (g, n)))
-        .collect();
-    gens.sort();
-    let list: Vec<Value> = gens
-        .iter()
-        .map(|(n, name)| {
-            let link = format!("/var/guix/profiles/{name}");
-            let dir = resolve(sys, &link);
-            let mut o = Obj::new()
-                .set("number", *n)
-                .set("system", sys.readlink(&link));
-            match dir
-                .as_deref()
-                .and_then(|d| sys.read(&format!("{d}/parameters")))
-                .and_then(|t| parameters_json(&t))
-            {
-                Some(p) => o.0.extend(p.0),
-                None => {
-                    sys.warn(format!("Guix: {link}'s boot parameters can't be read"));
-                    o.put("parameters", Value::Null);
-                }
-            }
-            o.build()
-        })
-        .collect();
-    let grub = resolve(sys, &format!("{GUIX_SYSTEM_PROFILE}/profile/manifest"))
-        .and_then(|p| sys.read(&p))
-        .map(|m| parse_manifest(&m))
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(n, _, o, path)| {
-            matches!(n.as_str(), "grub-pc" | "grub" | "grub-efi")
-                && o == "out"
-                && sys.is_dir(&format!("{path}/lib/grub/i386-pc"))
-        })
-        .map(|(_, _, _, path)| path);
-    let cfg = "/boot/grub/grub.cfg";
-    let grub_cfg = resolve(sys, cfg).and_then(|p| sys.read(&p)).map(|t| {
-        let (searches, roots) = grub_cfg_searches(&t);
-        Obj::new()
-            .set("path", cfg)
-            .set(
-                "searches",
-                searches
-                    .into_iter()
-                    .map(|(k, v)| Obj::new().set("kind", k).set("value", v).build())
-                    .collect::<Vec<_>>(),
-            )
-            .set("roots", roots)
-            .build()
-    });
+        .and_then(|link| generation_number(link.rsplit('/').next()?));
+    let generations = generations_json(sys);
+    let grub = bios_grub(sys);
+    // Before core_img_part, whose warnings are the last.
+    let grub_cfg = grub_cfg_json(sys);
     Some(
         Obj::new()
             .set("system", "guix")
             .set("store", "/gnu/store")
             .set("profile", GUIX_SYSTEM_PROFILE)
             .set("current", current)
-            .set("generations", list)
+            .set("generations", generations)
             .set("grub", grub)
             .set("boot_img", sys.is_file("/boot/grub/i386-pc/boot.img"))
             .set("core_img", sys.is_file("/boot/grub/i386-pc/core.img"))
             .set("core_img_part", core_img_part(sys))
             .set("grub_cfg", grub_cfg)
+            .build(),
+    )
+}
+
+/// Each generation, by number: the store item its link names, and its boot
+/// parameters.  A warning for one whose parameters can't be read.
+fn generations_json(sys: &Sys) -> Vec<Value> {
+    // autorewritten
+    let mut links: Vec<(u64, String)> = sys
+        .list("/var/guix/profiles")
+        .into_iter()
+        .filter_map(|name| Some((generation_number(&name)?, name)))
+        .collect();
+    links.sort();
+    links
+        .into_iter()
+        .map(|(number, name)| {
+            let link = format!("/var/guix/profiles/{name}");
+            let mut generation = Obj::new()
+                .set("number", number)
+                .set("system", sys.readlink(&link));
+            let parameters = resolve(sys, &link)
+                .and_then(|dir| sys.read(&format!("{dir}/parameters")))
+                .and_then(|text| parameters_json(&text));
+            if let Some(parameters) = parameters {
+                generation.0.extend(parameters.0);
+            } else {
+                sys.warn(format!("Guix: {link}'s boot parameters can't be read"));
+                generation.put("parameters", Value::Null);
+            }
+            generation.build()
+        })
+        .collect()
+}
+
+/// The current generation's GRUB: the store path of its manifest's
+/// `grub-pc`, `grub` or `grub-efi`, when that has an i386-pc platform (an
+/// installed system's profile may list none, nor its store hold one).
+fn bios_grub(sys: &Sys) -> Option<String> {
+    system_manifest(sys)
+        .into_iter()
+        .find(|(name, _, output, path)| {
+            matches!(name.as_str(), "grub-pc" | "grub" | "grub-efi")
+                && output == "out"
+                && sys.is_dir(&format!("{path}/lib/grub/i386-pc"))
+        })
+        .map(|(_, _, _, path)| path)
+}
+
+fn grub_cfg_json(sys: &Sys) -> Option<Value> {
+    // autorewritten
+    let path = "/boot/grub/grub.cfg";
+    let text = sys.read(&resolve(sys, path)?)?;
+    let (searches, roots) = grub_cfg_searches(&text);
+    let searches: Vec<Obj> = searches
+        .into_iter()
+        .map(|(kind, value)| Obj::new().set("kind", kind).set("value", value))
+        .collect();
+    Some(
+        Obj::new()
+            .set("path", path)
+            .set("searches", searches)
+            .set("roots", roots)
             .build(),
     )
 }

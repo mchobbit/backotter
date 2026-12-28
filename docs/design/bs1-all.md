@@ -117,7 +117,7 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 17
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 56 library rows and 18
 bootstrap rows, 11 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
@@ -127,7 +127,7 @@ FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 4 bootstrap (1228) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 14 library, 3 bootstrap (716) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 10 bootstrap (995) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default), VitruvianOS | 6 library, 11 bootstrap (1030) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -281,7 +281,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `waiting` | string | set aside, and why: the driver skips the row |
 | `notes` | string | |
 
-**Classifying the 44 bootstraps.** A bootstrap row runs when the driver can do
+**Classifying the 45 bootstraps.** A bootstrap row runs when the driver can do
 it end to end from the stick, a person typing a passphrase at a boot being the
 one exception (NEED-PASSPHRASE). Anything else a person must do, an input the
 farm doesn't have, support that isn't on main, or hardware only another
@@ -290,8 +290,8 @@ testbed has sets it aside with `waiting`:
 - 16 are covered by a library row (no reinstall): debian14, deepin, gentoo
   (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, nitrux, obarun, pika,
   slackware, steamos, tuxedo, void-zbm.
-- 17 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lmde7, lubuntu, mint27, mx, nobara,
-  parrot, pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
+- 18 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lmde7, lubuntu, mint27, mx, nobara,
+  parrot, pclinuxos, pearos, peppermint, puppy, sparky, ultramarine, vitruvian. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
@@ -430,6 +430,15 @@ reach these rows (not in rows.json): the table's order does it, rows 1 and 2
 | 2 | `bsd-zfs-bootpool-geli` | `zfs-bootpool-geli` | drive (family F) | 1: the install's first boot (before adopt), F11's record; maybe a 2nd at the stick's loader, which may probe row 1's GELIBOOT disk (inferred from F10; F11's to-stick from F10's disk found the stick in about 2 min, no prompt recorded): stay for row 2's to-stick | `restart` after adopt (the typed boot isn't `drive`), then `cycle 1` | 25 | F11: bootstrap to adopt 5 min, the restart about 2 (up in 81 s), phase 1 5 min, the cycle 6 min; the three-boot check (drive present, absent: typed once, present) about 15 more, if repeated |
 | 3 | `bsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | F8: bootstrap to PHASE 1 OK 20 min with the tool root's first build (181 s), the cycle 6 min |
 | 4 | `bsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | F9: to-stick to RESULT PASS 26 min (install about 2, adopt 3, phase 1 5, the cycle 6) |
+
+**MidnightBSD 4.1**, the same lane on the X13 (`--on x13-bsd`; its own lane
+drive, serial in `x13-bsd.conf`), also outside rows.json and never driven by
+bs1-all. Steps: docs/design/midnightbsd.md, "The run, step by step".
+
+| row | layout | unlock | typed | round | min | record |
+|---|---|---|---|---|---|---|
+| `midnightbsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | PASS on the X13 2026-12-28: 48,455 files, 0 unexpected; the cycle 6 min |
+| `midnightbsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | PASS on the X13 2026-12-28: 48,458 files, 0 unexpected; needs rustic-bko 0.12.0+backotter.14 |
 
 About 110 min, plus the two swaps and typing waits (est.). Row ids are this
 table's, not rows.json's. Each row is: to-stick from the last row's system

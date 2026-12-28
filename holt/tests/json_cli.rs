@@ -1556,7 +1556,7 @@ fn luks_headers_fetches_what_load_reads() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bko_holt::testutil::executable(&arch);
     let arch = arch.to_string_lossy().into_owned();
     // uc24-fde's dump, its two headers' sizes and SHA-256 the test files'.
     let mut v = json::parse(include_str!("corpus/uc24-fde/src.json")).unwrap();
@@ -1752,7 +1752,7 @@ fn luks_headers_fetches_what_load_reads() {
         "#!/bin/sh\nprintf 'enter password for repository: ' >&2\nexit 1\n",
     )
     .unwrap();
-    std::fs::set_permissions(&asker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bko_holt::testutil::executable(&asker);
     let o = run(
         &[
             "luks-headers",
@@ -1935,7 +1935,7 @@ fn luks_headers_refuses_its_arguments() {
         format!("#!/bin/sh\ntouch '{}'\nexit 1\n", t.p("/ran").display()),
     )
     .unwrap();
-    std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bko_holt::testutil::executable(&arch);
     let arch = arch.to_string_lossy().into_owned();
     let layout = path("layout.json");
     std::fs::write(&layout, LAYOUT).unwrap();
@@ -2060,7 +2060,7 @@ fn snapshot_layout_writes_the_snapshots_own_layout() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&arch, std::fs::Permissions::from_mode(0o755)).unwrap();
+    bko_holt::testutil::executable(&arch);
     let arch = arch.to_string_lossy().into_owned();
     let dump = json::parse(include_str!("corpus/debian13-stack/src.json")).unwrap();
     let system = format!(

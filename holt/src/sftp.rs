@@ -606,7 +606,7 @@ pub(crate) mod tests {
         let said = t.path().join("said");
         let ssh = t.path().join("ssh");
         std::fs::write(&ssh, format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
-        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&ssh);
         end_masters(&d, &ssh);
         let said = std::fs::read_to_string(&said).unwrap();
         let want: Vec<String> = found

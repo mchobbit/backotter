@@ -540,7 +540,8 @@ class Driver(Claims, TB.Case):
                 r, log = self.go("phase2", RUN)
                 self.assertEqual(r.returncode, 1, r.stderr)
                 self.assertIn(f"(bs1-restore, pid 345, on the {'installed system' if where == 'host' else 'stick'})", r.stderr)
-                self.assertEqual([ln for ln in log if not ln.endswith("check") and "test ! -e" not in ln and not ln.endswith("job")], [])
+                self.assertEqual([ln for ln in log if not ln.endswith("check") and "test ! -e" not in ln and "test -e /cdrom" not in ln
+                                  and not ln.endswith("job")], [])
                 self.assertEqual(self.the_claim()["machine_id"], "mac")
 
     def cut(self, keep, rc):

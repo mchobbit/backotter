@@ -90,7 +90,7 @@ def ssh_text():
     s = s.replace("printf '%s\\n' \"$who $l\" >>\"$T/log\"\n", REAL + "printf '%s\\n' \"$who $l\" >>\"$T/log\"\n", 1)
     # An installed system (M/installed) takes root alone.
     s = s.replace("# sshd's penalty", '[ ! -e "$M/installed" ] || case $who in backotter@*) echo "$who denied" >>"$T/log"; '
-                  'echo "$who: Permission denied" >&2; exit 255 ;; esac\n# sshd\'s penalty', 1)
+                  'echo "$who: Permission denied" >&3; exit 255 ;; esac\n# sshd\'s penalty', 1)
     i = s.index('case $l in\n*"bs1-list\\" --resolve"*)') + len("case $l in\n")
     return s[:i] + MORE.lstrip("\n") + s[i:]
 
@@ -287,6 +287,7 @@ class FindHost(Case):
         everybody); once reboot has restarted it (rescue-gone), asked last,
         and the installed system found there (one MAC, one DHCP lease)."""
         self.machine("192.0.2.54", X13)     # the restored system, at the old rescue-ip
+        (self.t / "m/192.0.2.54/installed").touch()
         self.machine("192.0.2.55", X13)     # a stick, by its marker
         (self.t / "m/192.0.2.55/stick").touch()
         (self.state(X13) / "rescue-ip").write_text("192.0.2.54\n")
@@ -893,7 +894,8 @@ class RebootByWhatAnswers(Case):
             shutil.rmtree(m)
         (self.t / "sleeps").write_text("")
         (self.state(A100) / "rescue-ip").write_text(self.IP + "\n")
-        (self.state(A100) / "rescue-gone").unlink(missing_ok=True)
+        for f in ("rescue-gone", "stick-last"):
+            (self.state(A100) / f).unlink(missing_ok=True)
         if what:
             self.machine(self.IP, A100)
             m = self.t / "m" / self.IP
@@ -921,6 +923,8 @@ class RebootByWhatAnswers(Case):
                 self.assertEqual((self.t / "m" / self.IP / "boot_id").read_text(), "2\n")
                 # backotter tried once (refused), never the stick's restart.
                 self.assertEqual([ln for ln in log if ln.startswith("backotter@")], [f"backotter@{self.IP} denied"])
+                # It was found up: no stick was restarted.
+                self.assertTrue((self.state(A100) / "stick-last").exists())
                 self.assertFalse((self.state(A100) / "rescue-gone").exists())
 
     def test_the_stick(self):
@@ -1001,7 +1005,7 @@ SLOW_BANNER = r"""n=$(cat "$M/slow-banner" 2>/dev/null || echo 0)
 for a; do case $a in ConnectTimeout=*) echo "${a#ConnectTimeout=}" >>"$T/timeouts" ;; esac; done
 case "$*" in *IdentitiesOnly*) ;; *) echo "$who" >>"$T/old-logins" ;; esac
 [ "$n" -eq 0 ] || { echo $((n - 1)) >"$M/slow-banner"; echo "$who slow" >>"$T/log"
-    echo "Connection timed out during banner exchange" >&2; echo "Connection to ${who#*@} port 22 timed out" >&2; exit 255; }
+    echo "Connection timed out during banner exchange" >&3; echo "Connection to ${who#*@} port 22 timed out" >&3; exit 255; }
 """
 
 
@@ -1017,7 +1021,7 @@ class SlowBanner(Case):
     def setUp(self):
         super().setUp()
         s = (self.t / "bin/ssh").read_text()
-        at = '[ -d "$M" ] || { echo "ssh: $who: no route" >&2; exit 255; }\n'
+        at = '[ -d "$M" ] || { echo "ssh: $who: no route" >&3; exit 255; }\n'
         assert s.count(at) == 1
         exe(self.t / "bin/ssh", s.replace(at, at + SLOW_BANNER, 1))
         self.bsd = dict(LANE_OS="freebsd", LANE_SERIAL="L", STICK_SERIAL="T", BACKUP_LABEL="BS1BSD")
@@ -1214,7 +1218,9 @@ class Bootstrap(Case):
         self.assertIn("within 2 min", r.stderr)
 
     def test_only_on_its_stick(self):
+        # The installed system, by name, and at the stick's old address (one lease).
         self.machine("a100.local", A100)
+        (self.t / "m/192.0.2.54/installed").touch()
         r, log = self.boot()
         self.assertEqual(r.returncode, 3)
         self.assertIn("installed system is up", r.stderr)

@@ -56,7 +56,7 @@ ST=/mnt/bko-ram/holttest1d/debug-state/$G
 # another's on the port.
 RPAT="^qemu-system.*$(sed 's/[][\.*^$]/\\&/g' <<<"$R")/"
 case $G in
-    freebsd*|hardenedbsd*|ghostbsd*) PLAT=freebsd ;;
+    freebsd*|hardenedbsd*|ghostbsd*|midnightbsd*) PLAT=freebsd ;;
     netbsd*|alpinebsd*) PLAT=netbsd ;;
     openbsd*) PLAT=openbsd ;;
     dragonfly*) PLAT=dragonfly ;;
@@ -65,7 +65,9 @@ case $G in
     redox|sculpt*) echo "ht1-debug: $G is checked offline (ht1-offline.sh), with no rebuild to loop over" >&2; exit 2 ;;
     *) PLAT=linux ;;
 esac
-[[ -d $W/vms/$G ]] || { echo "ht1-debug: no guest $G in $W/vms" >&2; exit 2; }
+# HT_GUEST_DIR: as ht1.sh's, which gets it from the environment and checks it.
+GDIR=${HT_GUEST_DIR:-$W/vms/$G}
+[[ -d $GDIR ]] || { echo "ht1-debug: no guest $G in ${GDIR%/*}" >&2; exit 2; }
 mountpoint -q /mnt/bko-ram || { echo "ht1-debug: no RAM disk at /mnt/bko-ram" >&2; exit 1; }
 
 ht1() {  # PHASE... (with the env: HT_QUICK, HT_THROUGH, HT_KEEP)
@@ -96,7 +98,7 @@ setup)
             # of this script's own (the bko-holt build, cargo's target/).
             local_gib=$("$HERE/ram-size.sh" "$G" 2>/dev/null | awk 'NF >= 3 { print $2 + 2 }')
             if [[ -z $local_gib ]]; then   # no ram-size.sh beside it: the old rule
-                used=$(du -s --block-size=1G "$W/vms/$G"/*.qcow2 2>/dev/null | awk '{s += $1} END {print s + 0}')
+                used=$(du -s --block-size=1G "$GDIR"/*.qcow2 2>/dev/null | awk '{s += $1} END {print s + 0}')
                 local_gib=$(( used * 5 / 2 + 4 ))
             fi
         fi

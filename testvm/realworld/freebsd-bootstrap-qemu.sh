@@ -89,7 +89,23 @@
 # LAYOUTS, or WITH_GHOSTBSD=1 (set by bs1-qemu-bsd.py when a later layout is
 # GhostBSD's), the VM has 8 GiB of
 # RAM (the bootstrap's live system: 4 GB in an md), the NVMe 32 GiB and the
-# lane drive 32 GiB (the ISO, 4.1 GB, and the runs).  Every boot runs under
+# lane drive 32 GiB (the ISO, 4.1 GB, and the runs).
+#
+# midnightbsd-zfs and midnightbsd-ufs (docs/design/midnightbsd.md, G7; named,
+# not in all): midnightbsd-bootstrap.sh from the stick, with the sets that
+# testvm/midnightbsd/make-dist.sh made, from MIDNIGHTBSD_MEDIA (default
+# ~/backotter-work/midnightbsd-dist/), staged into the drive's
+# backshot1/midnightbsd/media; polled by midnightbsd-install.exit;
+# BKO-MIDNIGHTBSD-INSTALL-OK.  With one of them in LAYOUTS, or
+# WITH_MIDNIGHTBSD=1 (bs1-qemu-bsd.py's), the conf is x13-bsd.conf's and the
+# host x13, not a100-bsd.conf's and a100, the network port is an Intel one
+# (e1000e: em(4), as the X13's own port; QEMU has no I219-V), and the lane
+# drive is 16 GiB.  The disk alone then answers as for the others, plus:
+# BootCurrent "MidnightBSD", MidnightBSD 4.1.0's kernel and userland, the
+# disk by its name there, nvd0 (nda0 on the stick), and the layout's file
+# systems and swap as MidnightBSD's installer lays them out.
+#
+# Every boot runs under
 # testvm/console-boot.py, which types the passphrase at any GELI prompt; the
 # prompts are counted: one at each zfs-geli or zfs-bootpool-geli boot (the
 # stick's loader asks too over zfs-geli's GELIBOOT disk), none elsewhere;
@@ -106,7 +122,7 @@
 set -euo pipefail
 LAYOUTS=zfs
 case ${1:-} in
-zfs | ufs | zfs-geli | zfs-bootpool-geli | ghostbsd-zfs | *,* ) LAYOUTS=$1; shift ;;
+zfs | ufs | zfs-geli | zfs-bootpool-geli | ghostbsd-zfs | midnightbsd-zfs | midnightbsd-ufs | *,* ) LAYOUTS=$1; shift ;;
 all) LAYOUTS=zfs,ufs,zfs-geli; shift ;;
 esac
 USAGE="usage: freebsd-bootstrap-qemu.sh [LAYOUTS] TEST_IMG MEDIA_DIR WORK_DIR [PORT]"
@@ -134,7 +150,8 @@ die() { echo "freebsd-bootstrap-qemu: $*" >&2; exit 1; }
 check() { if "${@:2}"; then echo "  ok    $1"; else echo "  FAIL  $1"; fails+=("$1"); fi; }
 IFS=, read -r -a layouts <<<"$LAYOUTS"
 for l in "${layouts[@]}"; do
-    case $l in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; ghostbsd-zfs) WITH_GHOSTBSD=1 ;; *) die "no layout \"$l\" (zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs)" ;; esac
+    case $l in zfs | ufs | zfs-geli | zfs-bootpool-geli) ;; ghostbsd-zfs) WITH_GHOSTBSD=1 ;; midnightbsd-zfs | midnightbsd-ufs) WITH_MIDNIGHTBSD=1 ;;
+    *) die "no layout \"$l\" (zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs, midnightbsd-zfs, midnightbsd-ufs)" ;; esac
 done
 GHOSTBSD_MEDIA=${GHOSTBSD_MEDIA:-$HOME/backotter-work/img-media/ghostbsd}
 STOCK_ESP=
@@ -148,6 +165,13 @@ if [[ ${WITH_GHOSTBSD:-} == 1 ]]; then
     ((${#isos[@]} == 1)) || die "GHOSTBSD_MEDIA ($GHOSTBSD_MEDIA) holds ${#isos[@]} GhostBSD-*.iso, not one"
     GISO=${isos[0]}
     [[ -s $GISO.sha256 ]] || die "no $GISO.sha256"
+fi
+MIDNIGHTBSD_MEDIA=${MIDNIGHTBSD_MEDIA:-$HOME/backotter-work/midnightbsd-dist}
+CONF=a100-bsd.conf NIC=virtio-net-pci MIDNIGHT=
+if [[ ${WITH_MIDNIGHTBSD:-} == 1 ]]; then
+    MIDNIGHT=1 HOSTNAME_=x13 CONF=x13-bsd.conf NIC=e1000e
+    [[ $LANE_SIZE != 8G ]] || LANE_SIZE=16G
+    [[ -s $MIDNIGHTBSD_MEDIA/MANIFEST && -s $MIDNIGHTBSD_MEDIA/source ]] || die "MIDNIGHTBSD_MEDIA ($MIDNIGHTBSD_MEDIA) has no MANIFEST and source (testvm/midnightbsd/make-dist.sh's)"
 fi
 
 mkdir -p "$W"
@@ -194,7 +218,7 @@ dd if="$W/never.part" of="$W/never.raw" bs=1M seek=1 conv=notrunc,sparse status=
 rm -f "$W/never.part"
 
 {
-    cat "$HERE/backshot1/a100-bsd.conf"
+    cat "$HERE/backshot1/$CONF"
     echo "# freebsd-bootstrap-qemu.sh's serials (QEMU's serial= is da(4)'s and nda(4)'s ident)"
     echo "FORMER_NAMES="
     echo "INTERNAL_SERIAL=$SERIAL"
@@ -225,6 +249,12 @@ cp "$RUSTIC" "$T/rustic-bko"
 if [[ -n $GISO ]]; then
     mkdir -p "$T/ghostbsd/media"
     for x in "$GISO" "$GISO.sha256"; do ln "$x" "$T/ghostbsd/media/" 2>/dev/null || cp "$x" "$T/ghostbsd/media/"; done
+fi
+if [[ -n $MIDNIGHT ]]; then
+    mkdir -p "$T/midnightbsd/media"
+    for x in "$MIDNIGHTBSD_MEDIA"/*; do
+        [[ ! -f $x ]] || ln "$x" "$T/midnightbsd/media/" 2>/dev/null || cp "$x" "$T/midnightbsd/media/"
+    done
 fi
 
 cp "$IMG" "$W/stick.img"
@@ -264,7 +294,7 @@ vm() {      # vm NAME refuse|rescue|disk: starts QEMU in the background, under c
         -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF/OVMF_CODE_4M.fd" \
         -drive "if=pflash,format=raw,unit=1,file=$W/vars.fd" \
         -device usb-ehci,id=ehci -device virtio-rng-pci "${d[@]}" \
-        -nic "user,model=virtio-net-pci,mac=00:e0:4c:68:23:c3,hostfwd=tcp:127.0.0.1:$PORT-:22" \
+        -nic "user,model=$NIC,mac=00:e0:4c:68:23:c3,hostfwd=tcp:127.0.0.1:$PORT-:22" \
         -serial stdio </dev/null >"$W/qemu-$1.log" 2>&1 &
     qemu_pid=$!
 }
@@ -349,6 +379,9 @@ check "the bootstrap, its shim and the media are on the drive" on backotter "mdo
 if [[ -n $GISO ]]; then
     check "GhostBSD's bootstrap and ISO are on the drive" on backotter "mdo test -x $B/ghostbsd/ghostbsd-bootstrap.sh -a -s $B/ghostbsd/media/${GISO##*/} -a -s $B/ghostbsd/media/${GISO##*/}.sha256" </dev/null
 fi
+if [[ -n $MIDNIGHT ]]; then
+    check "MidnightBSD's bootstrap and sets are on the drive" on backotter "mdo test -x $B/midnightbsd/midnightbsd-bootstrap.sh -a -s $B/midnightbsd/media/MANIFEST -a -s $B/midnightbsd/media/base.txz" </dev/null
+fi
 
 first=1 prev=
 for L in "${layouts[@]}"; do
@@ -361,11 +394,17 @@ for L in "${layouts[@]}"; do
     fi
     first=
     c=rescue; [[ $L == "${layouts[0]}" ]] || c=rescue-$L
-    # The layout's bootstrap: FreeBSD's, or GhostBSD's (ghostbsd-zfs).
+    # The layout's bootstrap: FreeBSD's, GhostBSD's (ghostbsd-zfs) or
+    # MidnightBSD's; and the disk's name in the installed system.
+    nvme=nda0; [[ $L != midnightbsd-* ]] || nvme=nvd0
     if [[ $L == ghostbsd-* ]]; then
         bs=ghostbsd-bootstrap.sh run="mdo sh $B/ghostbsd/ghostbsd-bootstrap.sh $SERIAL ${L#ghostbsd-} $B/ghostbsd/media $B/keys $HOSTNAME_${STOCK_ESP:+ $STOCK_ESP}"
         rf=/var/run/backotter/ghostbsd-install ok=BKO-GHOSTBSD-INSTALL-OK label=GhostBSD file='nda0p1:/efi/ghostbsd/bootx64.efi' limit=3600
         media="$B/ghostbsd/media/${GISO##*/}" tmpw=/tmp/bko-bs1-ghost
+    elif [[ $L == midnightbsd-* ]]; then
+        bs=midnightbsd-bootstrap.sh run="mdo sh $B/midnightbsd/midnightbsd-bootstrap.sh $SERIAL ${L#midnightbsd-} $B/midnightbsd/media $B/keys $HOSTNAME_"
+        rf=/var/run/backotter/midnightbsd-install ok=BKO-MIDNIGHTBSD-INSTALL-OK label=MidnightBSD file='(nda0p1|gpt/efiboot0):/efi/midnightbsd/loader.efi' limit=2400
+        media=$B/midnightbsd/media/base.txz tmpw=/tmp/bko-bs1-midnight
     else
         bs=freebsd-bootstrap.sh run="mdo sh $B/freebsd/freebsd-bootstrap.sh $REL_ARG$SERIAL $L $B/freebsd/$MEDIA_SUB $B/keys $HOSTNAME_"
         rf=/var/run/backotter/freebsd-install ok=BKO-FREEBSD-INSTALL-OK label=FreeBSD file='(nda0p[0-9]+|gpt/efiboot0):/efi/freebsd/loader.efi' limit=2400
@@ -398,7 +437,7 @@ for L in "${layouts[@]}"; do
     check "$L: BootNext is the new $label entry Boot${entry:-?}, on the ESP's loader" \
         sh -c "test -n '$entry' && grep -qx 'BootNext *: *$entry' '$W/efibootmgr-$L.txt' && grep -A1 -E '^[+ ]?Boot${entry}[* ] $label ' '$W/efibootmgr-$L.txt' | grep -qiE '$file'"
     check "$L: nothing of nda0 mounted, no pool imported, no GELI attached, /mnt/bko-install and the live system gone" \
-        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install && ! mount -p | grep -q /tmp/bko-bs1-ghost && mdo sh -c 'test ! -e /tmp/bko-bs1-ghost/live && test ! -s /var/run/backotter/ghostbsd-live.md' && test \"\$(mdo mdconfig -l 2>/dev/null)\" = '$mds0'" </dev/null
+        on backotter "! mount -p | grep -q '^/dev/nda0' && test -z \"\$(mdo zpool list -H 2>/dev/null)\" && test -z \"\$(mdo geli status -s 2>/dev/null)\" && test ! -e /mnt/bko-install && ! mount -p | grep -qE '/tmp/bko-bs1-(ghost|midnight)' && mdo sh -c 'test ! -e /tmp/bko-bs1-ghost/live && test ! -s /var/run/backotter/ghostbsd-live.md' && test \"\$(mdo mdconfig -l 2>/dev/null)\" = '$mds0'" </dev/null
     check "$L: the lane drive is still at /mnt/bs1-backup, its media readable" \
         on backotter "mount -p | grep -q '^/dev/ufs/BS1BSD[[:space:]]*/mnt/bs1-backup[[:space:]]' && mdo test -s $media" </dev/null
     # What that check saw, for a failure's diagnosis.
@@ -427,13 +466,17 @@ for L in "${layouts[@]}"; do
     fi
     echo "  ok    root's SSH, with the fixed host key, $((SECONDS - t0)) s after power-on"
     # shellcheck disable=SC2016  # expanded on the installed system
-    on root 'hostname; freebsd-version -ku; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l nda0; zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done; sed "s/^/OSREL /" /etc/os-release; sed "s/^/FSTAB /" /etc/fstab; ls /etc/rc.conf.d | sed "s/^/RCCONFD /"; ps -axo comm | sed "s/^/PROC /"; id tester 2>&1 | sed "s/^/TESTER /"; grep "^autologin" /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed "s/^/LIGHTDM /"; glabel status -s 2>/dev/null | sed "s/^/GLABEL /"' </dev/null >"$W/$L-facts.txt" 2>&1 || true
-    check "$L: host name a100" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
+    on root 'hostname; freebsd-version -ku; midnightbsd-version -ku 2>/dev/null | sed "s/^/MIDNIGHT /"; uname -r; efibootmgr -v; mount -p; swapctl -l; gpart show -l $(sysctl -n kern.disks); zpool list -v 2>/dev/null; zfs list 2>/dev/null; bectl list 2>/dev/null; geli status 2>/dev/null; ls /etc/ssh/ssh_host_*; pw usershow root; grep -i "^PermitRootLogin" /etc/ssh/sshd_config; cat /etc/rc.conf; echo "BOOT-LINK $(readlink /boot)"; grep -E "^(geli_|geom_eli_passphrase_prompt|vfs.root.mountfrom)" /boot/loader.conf; for p in $(geli status -s 2>/dev/null | awk "{ print \$3 }"); do echo "GELI-FLAGS $p $(geli dump /dev/$p 2>/dev/null | awk "\$1 == \"flags:\" { print \$2 }")"; done; sed "s/^/OSREL /" /etc/os-release; sed "s/^/FSTAB /" /etc/fstab; ls /etc/rc.conf.d | sed "s/^/RCCONFD /"; ps -axo comm | sed "s/^/PROC /"; id tester 2>&1 | sed "s/^/TESTER /"; grep "^autologin" /usr/local/etc/lightdm/lightdm.conf 2>/dev/null | sed "s/^/LIGHTDM /"; glabel status -s 2>/dev/null | sed "s/^/GLABEL /"' </dev/null >"$W/$L-facts.txt" 2>&1 || true
+    check "$L: host name $HOSTNAME_" test "$(on root 'hostname -s' </dev/null)" = "$HOSTNAME_"
     cur=$(sed -n 's/^BootCurrent: *//p' "$W/$L-facts.txt")
     check "$L: the firmware booted Boot$cur, the bootstrap's Boot$entry" test -n "$entry" -a "$cur" = "$entry"
     # (GhostBSD's base: 15.1's, as before.)
     r=$REL; [[ $L != ghostbsd-* ]] || r=15.1
-    check "$L: FreeBSD $r" grep -q "^${r//./\\.}-RELEASE" "$W/$L-facts.txt"
+    if [[ $L == midnightbsd-* ]]; then
+        check "$L: MidnightBSD 4.1.0, kernel and userland" test "$(grep -cx 'MIDNIGHT 4\.1\.0' "$W/$L-facts.txt")" = 2
+    else
+        check "$L: FreeBSD $r" grep -q "^${r//./\\.}-RELEASE" "$W/$L-facts.txt"
+    fi
     check "$L: root's password locked" sh -c "grep -q '^root:\\*:' '$W/$L-facts.txt'"
     check "$L: one host key, the fixed one" sh -c "test \"\$(grep -c '^/etc/ssh/ssh_host_.*_key\$' '$W/$L-facts.txt')\" = 1 && grep -q '^/etc/ssh/ssh_host_ed25519_key\$' '$W/$L-facts.txt'"
     # (GhostBSD: per interface, as NetworkMgr writes it.)
@@ -445,7 +488,7 @@ for L in "${layouts[@]}"; do
     if [[ $L == ghostbsd-* && -n $STOCK_ESP ]]; then
         check "$L: the ESP not mounted, as a stock install (--stock-esp)" sh -c "! grep -qE '^/dev/nda0p1[[:space:]]' '$W/$L-facts.txt' && ! grep -qE '^FSTAB [^#]*[[:space:]]/boot/efi[[:space:]]' '$W/$L-facts.txt'"
     else
-        check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(nda0p[0-9]+|gpt/efiboot0)[[:space:]]+(/bootpool)?/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
+        check "$L: the ESP at /boot/efi" sh -c "grep -qE '^/dev/(${nvme}p[0-9]+|gpt/efiboot0)[[:space:]]+(/bootpool)?/boot/efi[[:space:]]+msdosfs' '$W/$L-facts.txt'"
     fi
     case $L in
     ghostbsd-zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
@@ -466,6 +509,15 @@ for L in "${layouts[@]}"; do
             sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p2[[:space:]]' '$W/$L-facts.txt' && test '$bes' = 1" ;;
     ufs) check "ufs: / is UFS on nda0, swap on nda0" \
             sh -c "grep -qE '^/dev/nda0p[0-9]+[[:space:]]+/[[:space:]]+ufs' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p[0-9]+[[:space:]]' '$W/$L-facts.txt'" ;;
+    midnightbsd-zfs) bes=$(on root 'bectl list -H | wc -l' </dev/null | tr -d ' ' || true)
+        check "$L: / is zroot/ROOT/default, one BE ($bes), swap on nvd0p2" \
+            sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^/dev/nvd0p2[[:space:]]' '$W/$L-facts.txt' && test '$bes' = 1"
+        # The pool as 4.1's own zpool makes it: OpenZFS 2.1's features.
+        n=$(on root 'zpool get -H -o property,value all zroot | grep -c "^feature@.*[[:space:]]\(enabled\|active\)$"; zpool get -H -o value compatibility zroot' </dev/null | tr '\n' ' ' || true)
+        check "$L: zroot has 4.1's 33 features, compatibility off ($n)" test "$n" = "33 off " ;;
+    midnightbsd-ufs) check "$L: / is UFS on nvd0p2, swap on nvd0p3" \
+            sh -c "grep -qE '^/dev/nvd0p2[[:space:]]+/[[:space:]]+ufs' '$W/$L-facts.txt' && grep -qE '^/dev/nvd0p3[[:space:]]' '$W/$L-facts.txt'"
+        check "$L: / has soft updates and their journal" on root "mount | grep -q ' on / (ufs, .*journaled soft-updates'" </dev/null ;;
     zfs-geli) check "zfs-geli: / is zroot/ROOT/default on a GELI provider, the swap onetime (.eli)" \
             sh -c "grep -qE '^zroot/ROOT/default[[:space:]]+/[[:space:]]+zfs' '$W/$L-facts.txt' && grep -qE '^[[:space:]]+nda0p[0-9]+\\.eli' '$W/$L-facts.txt' && grep -qE '^/dev/nda0p2\\.eli[[:space:]]' '$W/$L-facts.txt'"
         ;;

@@ -70,10 +70,11 @@ pub(super) fn why_not(id: &str, major: &str) -> &'static str {
 }
 
 /// Those of bko-holt's systems that aren't Linux.
-pub(super) const OTHERS: [&str; 12] = [
+pub(super) const OTHERS: [&str; 13] = [
     "freebsd",
     "hardenedbsd",
     "ghostbsd",
+    "midnightbsd",
     "netbsd",
     "alpinebsd",
     "openbsd",

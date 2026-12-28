@@ -50,6 +50,7 @@ pub const OS_NAMES: &[(&str, &str)] = &[
     ("aerynos", "AerynOS"),
     ("proxmox", "Proxmox"),
     ("freebsd", "FreeBSD"),
+    ("midnightbsd", "MidnightBSD"),
     ("netbsd", "NetBSD"),
     ("openbsd", "OpenBSD"),
     ("dragonfly", "DragonFly"),

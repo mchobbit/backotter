@@ -8,11 +8,15 @@ mod common;
 use bko_holt::json::{self, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
 
 thread_local! {
     /// Where this thread last panicked, and its words.
     static PANIC: RefCell<Option<String>> = const { RefCell::new(None) };
 }
+
+/// The places a panic has been shown of.
+static SHOWN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
 
 /// The numbers of V, each by its path and its field: the path without
 /// indices and with the kind of the object it is in ("content(ext4)").
@@ -89,7 +93,17 @@ fn no_number_of_a_layout_wraps() {
             .map(ToString::to_string)
             .or_else(|| i.payload().downcast_ref::<String>().cloned())
             .unwrap_or_default();
-        PANIC.set(Some(format!("{at}: {why}")));
+        let what = format!("{at}: {why}");
+        // Each place's first panic at once, with how it was come to: one that
+        // can't unwind (a failed check of an unsafe function, a misaligned
+        // pointer) ends the process here, and nothing below would tell it.
+        // Not by eprintln: what the test harness captures is lost with it.
+        if SHOWN.lock().is_ok_and(|mut s| s.insert(at)) {
+            let mut err = std::io::stderr();
+            let _ = writeln!(err, "panicked at {what}");
+            let _ = writeln!(err, "{}", std::backtrace::Backtrace::force_capture());
+        }
+        PANIC.set(Some(what));
     }));
     let found: std::sync::Mutex<BTreeMap<String, BTreeSet<String>>> = std::sync::Mutex::default();
     let next = std::sync::atomic::AtomicUsize::new(0);

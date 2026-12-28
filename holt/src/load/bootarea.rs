@@ -15,16 +15,21 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::device_in;
+use super::shell_quote;
 use crate::json::Value;
 use crate::other::Family;
+use crate::other::freebsd::{FREEBSD_BOOT, MIDNIGHTBSD_BOOT, boot_type, is_midnightbsd};
+use crate::other::geli::fstab_src;
 use crate::sys::Sys;
+use crate::zfs_be::mounted_root;
 
 /// Which boot area it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum What {
     /// An EFI system partition mounted nowhere.
     Esp,
-    /// A boot partition's code (`freebsd-boot`, a BIOS boot partition).
+    /// A boot partition's code (`freebsd-boot`, `mnbsd-boot`, a BIOS boot
+    /// partition).
     BootCode,
     /// The code in a GPT disk's first sector (an MBR disk whose first
     /// sector can't be read has no partition table to restore).
@@ -394,12 +399,13 @@ pub(crate) fn warn(sys: &Sys, v: &Value) {
 /// The two signs an older bko-holt's dump gives of a boot area it read in
 /// part and kept as if whole: an ESP kept raw because its FAT couldn't be
 /// read (since 2026-12-18), and a FreeBSD started by BIOS with nothing but
-/// zeros in every freebsd-boot partition.
-fn old_signs(v: &Value) -> Vec<(String, String)> {
+/// zeros in every boot partition of its own.  FILES: `Builder::boot_files`.
+fn old_signs(v: &Value, files: &BootFiles) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let Some(fam) = Family::of_layout(v) else {
         return out;
     };
+    let own = own_boot_type(v);
     let mut code: Vec<(&str, &str, bool)> = Vec::new();
     for d in arr(v, &["storage", "disks"]) {
         let disk = s(d, "name").unwrap_or_default();
@@ -413,36 +419,95 @@ fn old_signs(v: &Value) -> Vec<(String, String)> {
                     "WARNING: {dev}: the dump's copy of this EFI system partition may be damaged: a read error stopped the look at its FAT ({why}), and that bko-holt kept zeros for what it couldn't read; it is written back as it is, so if the restored machine doesn't start, put its boot loader there again"
                 )));
             }
-            if s(p, "type")
-                .is_some_and(|t| t.eq_ignore_ascii_case(crate::other::freebsd::FREEBSD_BOOT))
-            {
+            if s(p, "type").is_some_and(|t| t.eq_ignore_ascii_case(own)) {
                 code.push((disk, dev, p.str_at(&["boot_code", "kind"]) == Some("empty")));
             }
         }
     }
     if fam == Family::FreeBsd && bios(v) && code.iter().all(|c| c.2) {
+        let ty = boot_type(own).unwrap_or_default();
         for (disk, dev, _) in code {
             out.push((disk.to_string(), format!(
-                "WARNING: {dev}: the dump found no boot code in this freebsd-boot partition, though the source started by BIOS: an older bko-holt said that of one it couldn't read too; if the restored machine doesn't start, {}",
-                bootcode_again(v, dev)
+                "WARNING: {dev}: the dump found no boot code in this {ty} partition, though the source started by BIOS: an older bko-holt said that of one it couldn't read too; if the restored machine doesn't start, {}",
+                bootcode_again(v, dev, files)
             )));
         }
     }
     out
 }
 
+/// The type of the boot partitions that start V's system.  A disk it shares
+/// with the other of FreeBSD and `MidnightBSD` can have that one's too.
+fn own_boot_type(v: &Value) -> &'static str {
+    if is_midnightbsd(v) {
+        MIDNIGHTBSD_BOOT
+    } else {
+        FREEBSD_BOOT
+    }
+}
+
+/// Where the user takes the boot files from that start the restored system,
+/// in the words and commands of the messages that say to.
+struct BootFiles {
+    from: &'static str,
+    /// The commands that mount what they are in, before the one that takes
+    /// them, and those that unmount it, after.
+    open: String,
+    close: String,
+    /// What /boot is under.
+    root: &'static str,
+    /// An ESP's mount point meanwhile, and the command that makes it.
+    esp: &'static str,
+    make_esp: &'static str,
+    /// What else to know, in the brackets after the commands.
+    know: &'static str,
+}
+
+impl BootFiles {
+    /// The rescue system's own: FreeBSD's.
+    fn rescue() -> Self {
+        Self {
+            from: "from this rescue system",
+            open: String::new(),
+            close: String::new(),
+            root: "",
+            esp: "/mnt",
+            make_esp: "",
+            know: "",
+        }
+    }
+}
+
 /// How to put FreeBSD's boot code back in the source's partition DEV, once
 /// restored.
-fn bootcode_again(v: &Value, dev: &str) -> String {
+fn bootcode_again(v: &Value, dev: &str, files: &BootFiles) -> String {
+    let part = device_in(v, dev);
+    if let Some(other) = part
+        .and_then(|p| s(p, "type"))
+        .filter(|t| !t.eq_ignore_ascii_case(own_boot_type(v)))
+        .and_then(boot_type)
+    {
+        return format!(
+            "put its boot code back from the system it belongs to: this {other} partition doesn't start the one restored"
+        );
+    }
     let zfs = arr(v, &["storage", "mounts"])
         .iter()
         .any(|m| s(m, "target") == Some("/") && s(m, "fstype") == Some("zfs"));
-    let n = device_in(v, dev)
+    let n = part
         .and_then(|p| p.get("number"))
         .and_then(Value::as_u64)
         .map_or_else(|| "N".to_string(), |n| n.to_string());
+    let BootFiles {
+        from,
+        open,
+        close,
+        root,
+        know,
+        ..
+    } = files;
     format!(
-        "write it again from this rescue system: gpart bootcode -p /boot/{} -i {n} DISK (DISK: the new disk)",
+        "write it again {from}: {open}gpart bootcode -p {root}/boot/{} -i {n} DISK{close} ({know}DISK: the new disk)",
         if zfs { "gptzfsboot" } else { "gptboot" }
     )
 }
@@ -498,10 +563,83 @@ impl Builder<'_> {
                 );
             }
         }
-        for (disk, text) in old_signs(&layout.v) {
+        for (disk, text) in old_signs(&layout.v, &self.boot_files()) {
             if self.names.mapping.target_of(&disk).is_some() {
                 self.notes.push(text);
             }
+        }
+    }
+
+    /// Where the boot files are that start the restored system.  FreeBSD's
+    /// are the rescue system's.  `MidnightBSD`'s are its own, in what was
+    /// restored: FreeBSD's know none of its partition types.  The user reads
+    /// this once close has unmounted that, exported its pool (so its import
+    /// needs no -f) and detached GELI's providers.  They mount it read-only,
+    /// under /tmp: a rescue system's /mnt can hold load's target.
+    fn boot_files(&self) -> BootFiles {
+        let v = &self.layout.v;
+        if !is_midnightbsd(v) {
+            return BootFiles::rescue();
+        }
+        const ROOT: &str = "/tmp/root";
+        let mut on: Vec<String> = Vec::new();
+        let (open, close) = if let Some(ds) = v.get("storage").and_then(mounted_root) {
+            let pool = ds.split('/').next().unwrap_or_default();
+            on.extend(
+                arr(v, &["storage", "zfs", "pools_from_labels"])
+                    .iter()
+                    .filter(|p| s(p, "name") == Some(pool))
+                    .flat_map(|p| arr(p, &["member_devices"]))
+                    .filter_map(|d| self.names.dev(d.as_str()?)),
+            );
+            // Under a name of its own where a pool here has its name, as load
+            // had it (`Mapping::pool_names`).
+            let here = self.zname(pool);
+            let import = if here == pool {
+                shell_quote(pool)
+            } else {
+                format!("-t {} {}", shell_quote(pool), shell_quote(&here))
+            };
+            (
+                format!(
+                    "zpool import -N -o readonly=on -R {ROOT} {import} && zfs mount {} && ",
+                    shell_quote(&self.zname(&ds))
+                ),
+                format!(" && zpool export {}", shell_quote(&here)),
+            )
+        } else {
+            let root = arr(v, &["storage", "fstab"])
+                .iter()
+                .find(|e| s(e, "file") == Some("/"))
+                .and_then(|e| Some(fstab_src(self.layout, e, s(e, "resolves_to")?.to_string())))
+                .and_then(|d| self.names.dev(&d));
+            let node = root.clone().unwrap_or_else(|| "NODE".into());
+            on.extend(root);
+            (
+                format!("mkdir -p {ROOT} && mount -t ufs -o ro {node} {ROOT} && "),
+                format!(" && umount {ROOT}"),
+            )
+        };
+        let geli: Vec<&str> = on.iter().filter_map(|d| d.strip_suffix(".eli")).collect();
+        BootFiles {
+            from: "from the restored system's own /boot, not this rescue system's, which doesn't know MidnightBSD's partition types",
+            open: geli
+                .iter()
+                .map(|d| format!("geli attach {d} && "))
+                .chain([open])
+                .collect(),
+            close: [close]
+                .into_iter()
+                .chain(geli.iter().map(|d| format!(" && geli detach {d}.eli")))
+                .collect(),
+            root: ROOT,
+            esp: "/tmp/esp",
+            make_esp: "mkdir -p /tmp/esp && ",
+            know: if geli.is_empty() {
+                "after load's close stage; "
+            } else {
+                "after load's close stage; geli attach takes a key file with -k; "
+            },
         }
     }
 
@@ -511,6 +649,16 @@ impl Builder<'_> {
             return None;
         }
         let file = self.boot_names().fallback_file;
+        let files = self.boot_files();
+        let BootFiles {
+            from,
+            open,
+            close,
+            root,
+            esp,
+            make_esp,
+            know,
+        } = &files;
         Some(match (self.fam, a.what) {
             (Some(Family::FreeBsd), What::Esp) => {
                 let node = self.names.dev(&a.dev).unwrap_or_else(|| "NODE".into());
@@ -520,16 +668,16 @@ impl Builder<'_> {
                     String::new()
                 };
                 format!(
-                    "before the first start by UEFI, put its boot loader there from this rescue system: {fs}mount -t msdosfs {node} /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/{file} && umount /mnt (as root)"
+                    "before the first start by UEFI, put its boot loader there {from}: {open}{fs}{make_esp}mount -t msdosfs {node} {esp} && mkdir -p {esp}/EFI/BOOT && cp {root}/boot/loader.efi {esp}/EFI/BOOT/{file} && umount {esp}{close} ({know}as root)"
                 )
             }
             (Some(Family::FreeBsd), What::BootCode) => {
                 format!(
                     "if it doesn't start, {}",
-                    bootcode_again(&self.layout.v, &a.dev)
+                    bootcode_again(&self.layout.v, &a.dev, &files)
                 )
             }
-            (Some(Family::FreeBsd), What::Mbr) => "if it doesn't start by BIOS, write it again from this rescue system: gpart bootcode -b /boot/pmbr DISK (DISK: the new disk)".into(),
+            (Some(Family::FreeBsd), What::Mbr) => format!("if it doesn't start by BIOS, write it again {from}: {open}gpart bootcode -b {root}/boot/pmbr DISK{close} ({know}DISK: the new disk)"),
             (_, What::Esp) => {
                 let fs = if a.no_fs {
                     "make a FAT file system on it and "
@@ -639,7 +787,7 @@ mod tests {
         for (p, v) in all {
             assert_eq!(unkept(&v), [], "{p}");
             assert_eq!(dump_warnings(&v), vec![], "{p}");
-            assert_eq!(old_signs(&v), [], "{p}");
+            assert_eq!(old_signs(&v, &BootFiles::rescue()), [], "{p}");
         }
     }
 
@@ -960,7 +1108,10 @@ mod tests {
                 } else {
                     let empty = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
                     part(&mut v, i).put("boot_code", empty);
-                    assert_eq!(old_signs(&v).len(), usize::from(k == "bios"));
+                    assert_eq!(
+                        old_signs(&v, &BootFiles::rescue()).len(),
+                        usize::from(k == "bios")
+                    );
                 }
             }
         }
@@ -1047,6 +1198,212 @@ mod tests {
         let mut v = corpus("omnios58");
         first(&mut v);
         assert_eq!(unkept(&v), []);
+    }
+
+    /// The corpus's GUEST as `MidnightBSD` would be, its ESP (if any) mounted
+    /// nowhere.
+    fn as_midnightbsd(guest: &str) -> Value {
+        let text = corpus(guest)
+            .compact()
+            .replace(FREEBSD_BOOT, MIDNIGHTBSD_BOOT);
+        let mut v = parse(&text).unwrap();
+        let os = v.at_mut(&["os"]).unwrap();
+        os.put("id", "midnightbsd");
+        os.put("version_id", "4.1.0");
+        for k in ["mounts", "fstab"] {
+            v.at_mut(&["storage", k])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .retain(|m| {
+                    let at = m.get("target").or_else(|| m.get("file"));
+                    at.and_then(Value::as_str) != Some("/boot/efi")
+                });
+        }
+        v
+    }
+
+    /// V's boot partition I has no code in the dump: as an old bko-holt left
+    /// it (`old_signs`).
+    fn empty_code(v: &mut Value, i: &str) {
+        let code = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
+        part(v, i).put("boot_code", code);
+    }
+
+    /// `MidnightBSD`'s boot areas are FreeBSD's under types of its own, but
+    /// what the user is told to put back is the restored system's own: the
+    /// FreeBSD rescue system's code doesn't know those types.  Close has
+    /// unmounted the restored system by then, so each says how to mount it.
+    #[test]
+    fn midnightbsd_takes_its_own_boot_files() {
+        const OWN: &str = "from the restored system's own /boot, not this rescue system's, which doesn't know MidnightBSD's partition types: ";
+        const ZFS: &str =
+            "zpool import -N -o readonly=on -R /tmp/root zroot && zfs mount zroot/ROOT/default && ";
+        const UFS: &str = "mkdir -p /tmp/root && mount -t ufs -o ro /dev/sdqp2 /tmp/root && ";
+        let says = |b: &Built, what: &str| {
+            assert!(
+                b.notes.iter().any(|n| n.ends_with(what)),
+                "{what}: {:?}",
+                b.notes
+            );
+            let rescue = |n: &String| n.contains("from this rescue system:");
+            assert!(!b.notes.iter().any(rescue), "{:?}", b.notes);
+        };
+        for (guest, open, file, close) in [
+            ("freebsd15", ZFS, "gptzfsboot", " && zpool export zroot"),
+            ("ghostbsd26", UFS, "gptboot", " && umount /tmp/root"),
+        ] {
+            let v = as_midnightbsd(guest);
+            assert_eq!(plan(&v, &[]).problems, Vec::<String>::new(), "{guest}");
+            let mut empty = v.clone();
+            empty_code(&mut empty, "0");
+            let b = plan(&empty, &[]);
+            assert!(
+                b.notes
+                    .iter()
+                    .any(|n| n.contains("in this mnbsd-boot partition")),
+                "{:?}",
+                b.notes
+            );
+            says(
+                &b,
+                &format!(
+                    "; if the restored machine doesn't start, write it again {OWN}{open}gpart bootcode -p /tmp/root/boot/{file} -i 1 DISK{close} (after load's close stage; DISK: the new disk)"
+                ),
+            );
+            let mut unread = v.clone();
+            let code = crate::other::boot_code_obj(&[], "none").build();
+            unread
+                .at_mut(&["storage", "disks", "0"])
+                .unwrap()
+                .put("boot_code", code);
+            says(
+                &plan(&unread, &["--accept-empty", "vtbd0"]),
+                &format!(
+                    "; if it doesn't start by BIOS, write it again {OWN}{open}gpart bootcode -b /tmp/root/boot/pmbr DISK{close} (after load's close stage; DISK: the new disk)"
+                ),
+            );
+        }
+        // By UEFI, on GELI: its providers are attached first.  The ESP isn't
+        // mounted on /mnt, which would hide what load has under it.
+        for (guest, keys, open, close) in [
+            (
+                "freebsd15-geli",
+                &["--key-file", "vtbd0p3=/k/geli.pass"][..],
+                "zpool import -N -o readonly=on -R /tmp/root zroot && zfs mount zroot/ROOT/default",
+                "zpool export zroot",
+            ),
+            (
+                "freebsd15-geli-ufs",
+                &[
+                    "--key-file",
+                    "vtbd0p3=/k/geli.pass",
+                    "--key-file",
+                    "vtbd0p3:1=/k/geli.pass1",
+                ],
+                "mkdir -p /tmp/root && mount -t ufs -o ro /dev/sdqp3.eli /tmp/root",
+                "umount /tmp/root",
+            ),
+        ] {
+            let mut v = as_midnightbsd(guest);
+            unread_esp(&mut v, "0");
+            let b = plan(&v, &[keys, &["--accept-empty", "vtbd0p1"]].concat());
+            assert_eq!(b.problems, Vec::<String>::new(), "{guest}");
+            says(
+                &b,
+                &format!(
+                    "; before the first start by UEFI, put its boot loader there {OWN}geli attach /dev/sdqp3 && {open} && mkdir -p /tmp/esp && mount -t msdosfs /dev/sdqp1 /tmp/esp && mkdir -p /tmp/esp/EFI/BOOT && cp /tmp/root/boot/loader.efi /tmp/esp/EFI/BOOT/BOOTX64.EFI && umount /tmp/esp && {close} && geli detach /dev/sdqp3.eli (after load's close stage; geli attach takes a key file with -k; as root)"
+                ),
+            );
+            // What it says of the pool and the providers is what close does.
+            let closes: Vec<String> = b
+                .stage(Stage::Close)
+                .iter()
+                .map(|c| c.shell().trim_end().to_string())
+                .collect();
+            assert!(
+                closes.contains(&"geli detach /dev/sdqp3.eli".to_string()),
+                "{guest}: {closes:?}"
+            );
+            assert_eq!(
+                closes.contains(&"zpool export zroot".to_string()),
+                guest == "freebsd15-geli"
+            );
+        }
+        // A pool of its name is imported here: its import again gives it
+        // another name too.
+        let mut v = as_midnightbsd("freebsd15");
+        empty_code(&mut v, "0");
+        let l = Layout::from_json(v).unwrap();
+        let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string()]) else {
+            panic!()
+        };
+        let m = Mapping {
+            pairs: vec![("vtbd0".into(), "sdq".into())],
+            pool_names: vec![("zroot".into(), "zroot_bko".into())],
+            ..Mapping::default()
+        };
+        let b = commands::build(&l, &o, &m);
+        assert!(
+            b.notes.iter().any(|n| n.contains("zpool import -N -o readonly=on -R /tmp/root -t zroot zroot_bko && zfs mount zroot_bko/ROOT/default && ")
+                && n.contains(" && zpool export zroot_bko (")),
+            "{:?}",
+            b.notes
+        );
+    }
+
+    /// A disk FreeBSD and `MidnightBSD` share has a boot partition of each.
+    /// Only the dumped system's own counts, and only it is given that
+    /// system's boot files.
+    #[test]
+    fn a_shared_disks_other_boot_partition_isnt_its_own() {
+        for (midnight, own, other) in [
+            (false, "freebsd-boot", "mnbsd-boot"),
+            (true, "mnbsd-boot", "freebsd-boot"),
+        ] {
+            let mut v = if midnight {
+                as_midnightbsd("freebsd15-mirror")
+            } else {
+                corpus("freebsd15-mirror")
+            };
+            let theirs = if midnight {
+                FREEBSD_BOOT
+            } else {
+                MIDNIGHTBSD_BOOT
+            };
+            v.at_mut(&["storage", "disks", "1", "partitions", "0"])
+                .unwrap()
+                .put("type", theirs);
+            let files = BootFiles::rescue();
+            assert_eq!(old_signs(&v, &files), []);
+            // Its own has no code: the other's, which has, doesn't hide it.
+            let mut empty = v.clone();
+            empty_code(&mut empty, "0");
+            let w = old_signs(&empty, &files);
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(
+                w[0].1.starts_with("WARNING: vtbd0p1: ")
+                    && w[0].1.contains(&format!("in this {own} partition")),
+                "{w:?}"
+            );
+            // The other's has none: nothing to say of this system.
+            let mut foreign = v.clone();
+            foreign
+                .at_mut(&["storage", "disks", "1", "partitions", "0"])
+                .unwrap()
+                .put(
+                    "boot_code",
+                    parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap(),
+                );
+            assert_eq!(old_signs(&foreign, &files), []);
+            // Unread, it is asked about, without this system's files.
+            assert_eq!(
+                bootcode_again(&v, "vtbd1p1", &files),
+                format!(
+                    "put its boot code back from the system it belongs to: this {other} partition doesn't start the one restored"
+                )
+            );
+            assert!(bootcode_again(&v, "vtbd0p1", &files).contains("gpart bootcode -p "));
+        }
     }
 
     /// A gap that couldn't be read is named by its disk.
@@ -1180,11 +1537,11 @@ mod tests {
         let empty = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
         part(&mut v, "0").put("boot_code", empty.clone());
         // Its twin has the code: nothing to say.
-        assert_eq!(old_signs(&v), []);
+        assert_eq!(old_signs(&v, &BootFiles::rescue()), []);
         v.at_mut(&["storage", "disks", "1", "partitions", "0"])
             .unwrap()
             .put("boot_code", empty);
-        let w = old_signs(&v);
+        let w = old_signs(&v, &BootFiles::rescue());
         assert_eq!(w.len(), 2, "{w:?}");
         assert!(
             w[0].1
@@ -1195,6 +1552,6 @@ mod tests {
         if let Some(l) = v.at_mut(&["boot", "loader"]) {
             l.put("firmware", "uefi");
         }
-        assert_eq!(old_signs(&v), []);
+        assert_eq!(old_signs(&v, &BootFiles::rescue()), []);
     }
 }

@@ -390,6 +390,16 @@ mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
 (installboot, makebootable), and restores with rustic-bko built for that
 system.
 
+On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
+firmware, as it does on Linux.  A PC without an entry for the restored EFI
+partition starts its `EFI/BOOT/BOOTX64.EFI`, which their installers write; if
+the backup has none, the boot stage warns and gives the `efibootmgr` command.
+`load --erase` there also clears the last MiB of the disk and of each old and
+new partition, where ZFS, GELI and GEOM keep labels: without that, an old pool
+or an old request for a passphrase came back with the new system.  A ZFS
+encryption root gets its own `keylocation` again; if the key file in the
+backup isn't the key given with `--key-file`, the boot stage warns.
+
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
 0.11.4+backotter.8; an older one ignores the variable, and the plan refuses

@@ -1526,6 +1526,9 @@ impl Builder<'_> {
         if let Some(c) = self.cache_rewrite() {
             out.push(c);
         }
+        if fam == Family::FreeBsd {
+            out.extend(self.freebsd_efi_check());
+        }
         if matches!(fam, Family::NetBsd | Family::OpenBsd) {
             out.extend(self.labelled_boot(fam));
         }
@@ -1563,6 +1566,40 @@ impl Builder<'_> {
                 .why("this restore's log, on the restored system"),
         );
         out
+    }
+
+    /// A UEFI source's ESPs, once their files are back: a warning where no
+    /// firmware would start them.  load makes no firmware entry on `FreeBSD`
+    /// (Linux's does), so a PC that has none for the ESP starts only its
+    /// EFI/BOOT/BOOTX64.EFI, which the installer writes beside its own
+    /// EFI/freebsd/loader.efi, but an ESP needn't have.
+    fn freebsd_efi_check(&self) -> Option<Cmd> {
+        if self.layout.v.at(&["firmware", "mode"]).and_then(Value::as_str) != Some("uefi") {
+            return None;
+        }
+        let t = self.opts.target.trim_end_matches('/');
+        let mut args: Vec<String> = Vec::new();
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let (Some(file), Some(src)) = (s(e, "file"), s(e, "resolves_to")) else {
+                continue;
+            };
+            let p = self.layout.device(&src);
+            let is_esp = p.and_then(|v| s(v, "type")).is_some_and(|ty| ty.eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b"));
+            let Some(node) = self.names.dev(&src).filter(|_| is_esp && crate::load::commands::safe_target_subpath(&file)) else {
+                continue;
+            };
+            args.extend([
+                format!("{t}{file}"),
+                node.trim_start_matches("/dev/").to_string(),
+                p.and_then(|v| s(v, "uuid")).unwrap_or_default(),
+            ]);
+        }
+        (!args.is_empty()).then(|| {
+            Cmd::script(FREEBSD_EFI, &args)
+                .warns()
+                .may_lack(&["efibootmgr"])
+                .why("whether a PC's firmware can start this: by EFI/BOOT on the ESP, or an entry it has for it")
+        })
     }
 
     /// The restored system's zpool.cache files (/etc/zfs's, /boot/zfs's,
@@ -1873,6 +1910,9 @@ fn cache_pools(
 /// import; the kernel asking for a GELI passphrase at boot).
 /// (seek in sectors: a partition needn't be whole MiBs.)
 const FREEBSD_ERASE: &str = r#"z() { d=$1; set -- $(diskinfo "$d" 2>/dev/null); [ $# -ge 4 ] || return 0; n=$((1048576 / $2)); [ "$n" -le "$4" ] || n=$4; for at in 0 $(($4 - n)); do dd if=/dev/zero of="$d" bs="$2" count="$n" seek="$at" conv=notrunc 2>/dev/null; done; }; for p in "$1"[ps][0-9]*; do case ${p##*/} in *.*) ;; *) z "$p"; gpart destroy -F "${p#/dev/}" 2>/dev/null ;; esac; done; gpart destroy -F "${1#/dev/}" 2>/dev/null; z "$1"; true"#;
+/// `freebsd_efi_check`: for each ESP, $1 its directory, $2 its partition and $3
+/// that's GUID.
+const FREEBSD_EFI: &str = r#"d=$1 p=$2; while [ $# -ge 3 ]; do for f in "$1"/[Ee][Ff][Ii]/[Bb][Oo][Oo][Tt]/[Bb][Oo][Oo][Tt]*.[Ee][Ff][Ii]; do [ ! -f "$f" ] || exit 0; done; [ -z "$3" ] || ! efibootmgr -v 2>/dev/null | grep -qiF "$3" || exit 0; shift 3; done; l=$(cd "$d" && find . -type f -name '[Ll][Oo][Aa][Dd][Ee][Rr]*.[Ee][Ff][Ii]' | head -n 1); echo "warning: this PC's firmware won't start the restored system by itself: its EFI partition ($p) has no EFI/BOOT/BOOTX64.EFI, and the firmware no entry for it. Make one, from this rescue system with that partition mounted: efibootmgr -a -c -l $p:${l#.} -L FreeBSD" >&2"#;
 /// Zeroes the last MiB of each device given.
 const FREEBSD_ENDS: &str = r#"for d; do set -- $(diskinfo "$d"); [ $# -ge 4 ] || exit 1; n=$((1048576 / $2)); [ "$n" -le "$4" ] || n=$4; dd if=/dev/zero of="$d" bs="$2" count="$n" seek=$(($4 - n)) conv=notrunc 2>/dev/null || exit 1; done"#;
 
@@ -3232,6 +3272,40 @@ mod tests {
             newfs_msdos("/dev/nda0p1", &c, Some(Family::FreeBsd)).join(" "),
             "newfs_msdos -F 32 -c 1 -r 32 -n 2 /dev/nda0p1"
         );
+    }
+
+    /// The boot stage's word on an ESP no firmware would start: silent with
+    /// EFI/BOOT there, in any case, or a firmware entry for its GUID.
+    #[test]
+    fn an_esp_no_firmware_would_start_is_said() {
+        let t = std::env::temp_dir().join(format!("bko-bsd-efi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(t.join("bin")).unwrap();
+        for d in ["a/efi/freebsd", "b/EFI/Boot"] {
+            std::fs::create_dir_all(t.join(d)).unwrap();
+        }
+        std::fs::write(t.join("a/efi/freebsd/loader.efi"), "x").unwrap();
+        std::fs::write(t.join("b/EFI/Boot/bootx64.efi"), "x").unwrap();
+        let tool = t.join("bin/efibootmgr");
+        std::fs::write(&tool, "#!/bin/sh\necho ' Boot0001* FreeBSD HD(1,GPT,cc06ee16-0258-11f2-9483-84a9389f6652,0x28,0x82000)'\n").unwrap();
+        std::fs::set_permissions(&tool, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", t.join("bin").display(), std::env::var("PATH").unwrap());
+        let said = |esps: &[(&str, &str)]| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", FREEBSD_EFI, "sh"]).env("PATH", &path);
+            for (d, guid) in esps {
+                c.arg(t.join(d)).args(["nda0p1", guid]);
+            }
+            let o = c.output().unwrap();
+            assert!(o.status.success());
+            String::from_utf8(o.stderr).unwrap()
+        };
+        let w = said(&[("a", "11111111-0258-11f2-9483-84a9389f6652")]);
+        assert!(w.starts_with("warning: ") && w.ends_with("efibootmgr -a -c -l nda0p1:/efi/freebsd/loader.efi -L FreeBSD\n"), "{w}");
+        assert_eq!(said(&[("a", "CC06EE16-0258-11F2-9483-84A9389F6652")]), "");
+        assert_eq!(said(&[("b", "11111111-0258-11f2-9483-84a9389f6652")]), "");
+        assert_eq!(said(&[("a", "11111111-0258-11f2-9483-84a9389f6652"), ("b", "2222")]), "");
+        std::fs::remove_dir_all(&t).unwrap();
     }
 
     /// --erase on `FreeBSD`, by a sh on files in place of devices: the ends of

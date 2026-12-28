@@ -6,7 +6,9 @@ held to the same bytes and only on an MX baseline, and lightdm-shutdown's
 inode flags of every regular file, with the btrfs.compression property the
 kernel writes for a restored compress flag (openSUSE Aeon,
 aeon-20261121-20261123-131915); and gcov's counter files, rewritten by a
-coverage-built program (PikaOS 4, pika-4-20261127-070909).  No root, no VM."""
+coverage-built program (PikaOS 4, pika-4-20261127-070909); and anacron's and
+cron's mail to root in /var/mail/mail (AV Linux 25's rehearsal, 2026-12-28).
+No root, no VM."""
 
 import base64
 import contextlib
@@ -708,6 +710,194 @@ class MxRunlevel(unittest.TestCase):
     def test_the_rest_is_held(self):
         self.held(lambda: (self.touch(self.REL), self.touch("etc/hostname"), self.touch(self.BY)),
                   "changed: etc/hostname", f"changed: {self.BY}")
+
+
+def mail(sender="Anacron <root@avltest>", subject="Anacron job 'cron.daily' on avltest", text="run-parts: debug\n",
+         envelope="From root@avltest Mon Dec 28 20:03:52 2026", more=""):
+    """One message as exim4's address_file transport appends it."""
+    return (f"{envelope}\nReturn-path: <root@avltest>\nEnvelope-to: root@avltest\nDelivery-date: Mon, 28 Dec 2026 20:03:52 +0100\n"
+            f"Received: from root by avltest with local (Exim 4.98.2)\n\tid 1vZ-1; Mon, 28 Dec 2026 20:03:52 +0100\n"
+            f"From: {sender}\nTo: root@avltest\nSubject: {subject}\n{more}Content-Type: text/plain; charset=UTF-8\n\n{text}\n")
+
+
+ANACRON = mail()
+CRON = mail("root@avltest (Cron Daemon)", "Cron <root@avltest> test -x /usr/bin/x && x --quiet")
+OTHER = mail("Mallory <m@example.org>", "hello", envelope="From m@example.org Mon Dec 28 20:03:52 2026")
+
+
+class RootMail(unittest.TestCase):
+    """exim4 without an alias for root delivers root's mail to /var/mail/mail
+    (AV Linux 25's rehearsal, 2026-12-28, whose verify failed on that path
+    alone: anacron's cron.daily had printed something on the source after its
+    baseline).  anacron's and cron's mail there is expected, added or appended
+    to what the baseline had; nothing else is."""
+
+    REL = "var/mail/mail"
+    ROUTER = "etc/exim4/conf.d/router/mmm_mail4root"
+    PROGRAMS = ("usr/sbin/anacron", "usr/sbin/cron")
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, self.ROUTER, "mail4root:\n  data = /var/mail/mail\n")
+        for p in self.PROGRAMS:
+            put(self.root, p, "\x7fELF")
+        put(self.root, "var/mail/tester").chmod(0o660)
+
+    def put(self, content, mode=0o600, rel=REL):
+        put(self.root, rel, content).chmod(mode)
+        os.utime(self.root / rel, (time.time() + 100,) * 2)
+
+    def write(self, name, owner=("8", "8"), attrs="-"):
+        """The tree's manifest, every file root's but for REL's OWNER, and
+        with REL's ATTRS."""
+        out = self.t / name
+        with mock.patch.object(M, "xattrs", lambda p: attrs if str(p).endswith("/" + self.REL) else "-"):
+            M.write(str(self.root), str(out))
+        rows = [ln.split("\t") for ln in out.read_text().splitlines()]
+        out.write_text("".join("\t".join(r if r[0].startswith("/") else [*r[:2], *(owner if r[0] == self.REL else ("0", "0")), *r[4:]]) + "\n"
+                               for r in rows))
+        return str(out)
+
+    def compare(self, change, **after):
+        a = self.write("a.tsv")
+        change()
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(a, self.write("b.tsv", **after))
+        return rc, buf.getvalue()
+
+    def fine(self, change, count, said):
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{count}, of which unexpected: 0", out)
+        self.assertIn(f"root's mail: {said}", out)
+
+    def held(self, change, *lines, **after):
+        rc, out = self.compare(change, **after)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.split("files compared: ")[1].splitlines()[1:], list(lines), out)
+        self.assertNotIn("root's mail: ", out)
+
+    def gone(self):
+        (self.root / self.REL).unlink(missing_ok=True)
+
+    def test_added(self):
+        for content, said in ((ANACRON, "1 new messages in var/mail/mail since the baseline, all from anacron,"),
+                              (CRON, "1 new messages in var/mail/mail since the baseline, all from cron,"),
+                              # As the program writes it, "root" not qualified.
+                              (mail("Anacron <root>") + mail("root (Cron Daemon)", "Cron <root@avltest> x"), "2 new"),
+                              (ANACRON + CRON + ANACRON, "3 new messages in var/mail/mail since the baseline, all from anacron and cron,"),
+                              # A line of the text that would start a message is escaped.
+                              (mail(text="one\n\n>From root@avltest Mon\nFrom: x\n"), "1 new")):
+            with self.subTest(said=said):
+                self.gone()
+                self.fine(lambda: self.put(content), "added: 1", said)
+
+    def test_changed(self):
+        # The later runs': what was there stays, whoever sent it.
+        for before, more in ((ANACRON, ANACRON), (ANACRON, CRON + ANACRON), (OTHER, ANACRON), (ANACRON + OTHER + CRON, CRON), ("", ANACRON)):
+            with self.subTest(before=len(before), more=len(more)):
+                self.put(before)
+                self.fine(lambda: self.put(before + more), "changed: 1", f"{more.count('Return-path')} new messages")
+
+    def test_changed_with_a_baseline_from_before_the_row(self):
+        self.put(ANACRON)
+        a = Path(self.write("a.tsv"))
+        a.write_text("".join(ln for ln in a.read_text().splitlines(True) if not ln.startswith(M.ROOT_MAIL_ROW)))
+        self.put(ANACRON + ANACRON)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(M.compare(str(a), self.write("b.tsv")), 0)
+
+    def test_an_after_manifest_without_the_row(self):
+        with mock.patch.object(M, "root_mail", lambda p: None):
+            self.held(lambda: self.put(ANACRON), f"added: {self.REL}")
+
+    def test_unchanged(self):
+        self.put(ANACRON)
+        rc, out = self.compare(lambda: None)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("root's mail: ", out)
+
+    def test_missing(self):
+        self.put(ANACRON)
+        self.held(self.gone, f"missing: {self.REL}")
+
+    def test_what_was_there_changed(self):
+        for before, after in ((ANACRON + CRON, ANACRON),                                    # shorter
+                              (ANACRON + CRON, CRON + ANACRON + ANACRON),                   # another order
+                              (ANACRON, ANACRON.replace("debug", "debugger")),
+                              (ANACRON, ANACRON.replace("debug", "xebug") + ANACRON),       # as long, other bytes
+                              (ANACRON, "\0" * len(ANACRON) + ANACRON),                     # zeroed
+                              (ANACRON, ""), (ANACRON, ANACRON),                            # emptied; a new mtime alone
+                              (ANACRON, ANACRON[:-1] + "more\n\n")):                        # not at a message's end
+            with self.subTest(before=before[-20:], after=after[-20:]):
+                self.put(before)
+                self.held(lambda: self.put(after), f"changed: {self.REL}")
+
+    def test_another_senders_mail(self):
+        for bad in (OTHER, ANACRON + OTHER, OTHER + ANACRON, "", "text\n", "\0" * 100, "x\n" + ANACRON, ANACRON + "From \n",
+                    mail(envelope="From m@avltest Mon Dec 28 20:03:52 2026"),
+                    mail(sender="Anacron <m@avltest>"), mail(subject="hello"), mail(more="From: m@avltest\n"),
+                    mail("root@avltest (Cron Daemon)", "Cron <www-data@avltest> x"),
+                    # One program's From: with the other's Subject:.
+                    mail(subject="Cron <root@avltest> x")):
+            with self.subTest(bad=bad[:300]):
+                self.gone()
+                self.held(lambda: self.put(bad), f"added: {self.REL}")
+                if bad:
+                    self.put(CRON)
+                    self.held(lambda: self.put(CRON + bad), f"changed: {self.REL}")
+
+    def test_too_big(self):
+        with mock.patch.object(M, "ROOT_MAIL_MAX", len(ANACRON) - 1):
+            self.held(lambda: self.put(ANACRON), f"added: {self.REL}")
+
+    def test_another_mode_owner_or_attribute(self):
+        attrs = "user.x=" + base64.b64encode(b"y").decode()
+        for mode, after in ((0o644, {}), (0o660, {}), (0o600, {"owner": ("0", "8")}), (0o600, {"owner": ("8", "0")}), (0o600, {"attrs": attrs})):
+            with self.subTest(mode=oct(mode), after=after):
+                self.gone()
+                self.held(lambda: self.put(ANACRON, mode), f"added: {self.REL}", **after)
+        self.put(ANACRON)
+        self.held(lambda: self.put(ANACRON + CRON, 0o644), f"changed: {self.REL} (mode 0o100600 -> 0o100644)")
+        self.put(ANACRON)
+        self.held(lambda: self.put(ANACRON + CRON), f"changed: {self.REL} (uid 8 -> 0)", owner=("0", "8"))
+
+    def test_another_type(self):
+        (self.root / "var/mail/x").write_text(ANACRON)
+        for make, unmake in ((lambda p: p.symlink_to("x"), Path.unlink), (Path.mkdir, Path.rmdir)):
+            self.held(lambda: make(self.root / self.REL), f"added: {self.REL}")
+            unmake(self.root / self.REL)
+
+    def test_without_exim_or_the_sender(self):
+        # Another system, or one where they came with the restore.
+        for rel, content in ((self.ROUTER, ANACRON), (self.PROGRAMS[0], ANACRON), (self.PROGRAMS[1], CRON), (self.PROGRAMS[1], ANACRON + CRON)):
+            with self.subTest(rel=rel):
+                self.gone()
+                (self.root / rel).unlink()
+                self.held(lambda: self.put(content), f"added: {self.REL}")
+                self.gone()
+                self.held(lambda: (self.put(content), put(self.root, rel, "x")), *sorted((f"added: {rel}", f"added: {self.REL}")))
+
+    def test_other_mailboxes(self):
+        self.held(lambda: self.put(ANACRON, 0o660, "var/mail/tester"), "changed: var/mail/tester")
+        for rel in ("var/mail/root", "var/mail/mail.1", "var/mail/mail2", "home/m/var/mail/mail"):
+            with self.subTest(rel=rel):
+                self.held(lambda: self.put(ANACRON, rel=rel), *(f"added: {p}" for p in ([] if not rel.startswith("home") else
+                          ["home", "home/m", "home/m/var", "home/m/var/mail"]) + [rel]))
+
+    def test_the_row(self):
+        # Its place, and no text of the mail in the manifest.
+        self.put(ANACRON + OTHER)
+        rows = Path(self.write("a.tsv")).read_text().splitlines()
+        i = next(i for i, ln in enumerate(rows) if ln.startswith(self.REL + "\t"))
+        name, row = rows[i - 1].split("\t")
+        both = (ANACRON + OTHER).encode()
+        self.assertEqual((name, json.loads(row)), ("/root-mail", [
+            [len(ANACRON), hashlib.sha256(ANACRON.encode()).hexdigest(), "anacron"], [len(both), hashlib.sha256(both).hexdigest(), None]]))
+        self.assertNotIn("/root-mail", M.read(str(self.t / "a.tsv"))[0])
 
 
 class Boot66Churn(unittest.TestCase):

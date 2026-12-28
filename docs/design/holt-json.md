@@ -1965,7 +1965,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `no_root`, `two_roots`,
   `puppy_frugal` (no installed root but a Puppy Linux frugal install:
   read it with `dump --disk`), `easyos_wkg` (no installed root but
-  EasyOS's working partition: read it with `dump --disk`), `mount_failed`, `close_failed`,
+  EasyOS's working partition: read it with `dump --disk`), `zimaos` (no
+  installed root but ZimaOS's slots: read it with `dump --disk`),
+  `mount_failed`, `close_failed`,
   `names_differ` (two LUKS volumes here would have one name, by crypttab
   or the kernel command lines; or the names differ still after opening
   again), `not_internal`,

@@ -30,7 +30,8 @@ use crate::sys::Sys;
 struct Feature {
     /// As the probe names it, in the content's features.
     name: &'static str,
-    /// The first Linux release with it.
+    /// The first Linux release with it; (0, 0): each has it, unless built
+    /// without.
     since: (u32, u32),
     /// The kernel option it needs whatever the release: it's always tried.
     config: Option<&'static str>,
@@ -42,8 +43,11 @@ struct Feature {
 impl Feature {
     /// Whether a filesystem of the features HAVE has it.
     fn is_in(&self, have: &[String]) -> bool {
-        let has = |n: &str| have.iter().any(|h| h == n);
-        self.lacks.map_or_else(|| has(self.name), |l| !has(l))
+        let has = |name: &str| have.iter().any(|h| h == name);
+        match self.lacks {
+            Some(lacked) => !has(lacked),
+            None => has(self.name),
+        }
     }
 }
 
@@ -56,12 +60,11 @@ const fn feature(name: &'static str, major: u32, minor: u32) -> Feature {
     }
 }
 
+/// Its release is each type's own.
 const fn casefold(major: u32, minor: u32) -> Feature {
     Feature {
-        name: "casefold",
-        since: (major, minor),
         config: Some("CONFIG_UNICODE"),
-        lacks: None,
+        ..feature("casefold", major, minor)
     }
 }
 
@@ -76,7 +79,7 @@ const XFS_V4: Feature = Feature {
 };
 
 /// An XFS with ASCII case-insensitive names (mkfs.xfs -n version=ci; its
-/// version_flags' asciici).  The option came with Linux 6.2 (every older
+/// `version_flags`' asciici).  The option came with Linux 6.2 (every older
 /// one mounts it), and it's off in Debian's 6.19.
 const XFS_ASCII_CI: Feature = Feature {
     name: "asciici",
@@ -84,9 +87,6 @@ const XFS_ASCII_CI: Feature = Feature {
     config: Some("CONFIG_XFS_SUPPORT_ASCII_CI"),
     lacks: None,
 };
-
-/// What an XFS with crc always has besides: mkfs.xfs refuses one without.
-const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
 /// By type, those load asks mkfs for.
 const FEATURES: [(&str, &[Feature]); 4] = [
@@ -127,6 +127,48 @@ const FEATURES: [(&str, &[Feature]); 4] = [
     ),
     ("f2fs", &[casefold(5, 4)]),
 ];
+
+/// The features of C (a TY) that a Linux KERNEL needn't have, by its
+/// release (all of them when it can't be read): the newest first, those that
+/// depend on how it was built before them.
+fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
+    // autorewritten
+    let mut have = super::readback::features(c);
+    // XFS's asciici is a version bit, not a feature.
+    if ty == "xfs" && commands::xfs_ascii_ci(c) {
+        have.push(XFS_ASCII_CI.name.to_string());
+    }
+    let release = super::reformat::kernel_version(kernel);
+    let in_doubt = |f: &Feature| f.config.is_some() || release.is_none_or(|r| r < f.since);
+    let mut doubts: Vec<&Feature> = FEATURES
+        .iter()
+        .filter(|(of, _)| *of == ty)
+        .flat_map(|(_, features)| *features)
+        .filter(|f| f.is_in(&have) && in_doubt(f))
+        .collect();
+    // Stable: those of one release stay in the table's order.
+    doubts.sort_by_key(|f| std::cmp::Reverse((f.config.is_some(), f.since)));
+    doubts
+}
+
+/// "metadir, parent".
+fn names(f: &[&Feature]) -> String {
+    f.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
+}
+
+/// What a kernel needs to have the features F.
+fn needs(f: &[&Feature]) -> String {
+    let options: Vec<&str> = f.iter().filter_map(|f| f.config).collect();
+    let built = format!("built with {}", options.join(" and "));
+    match f.iter().map(|f| f.since).max().unwrap_or_default() {
+        (0, 0) => format!("a kernel {built}"),
+        (major, minor) if options.is_empty() => format!("Linux {major}.{minor} or newer"),
+        (major, minor) => format!("Linux {major}.{minor} or newer, {built}"),
+    }
+}
+
+/// What an XFS with crc always has besides: mkfs.xfs refuses one without.
+const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
 /// The types whose driver the kernel must have at all (ext2's and ext3's
 /// can be ext4's).
@@ -226,27 +268,6 @@ fn made(built: &Built) -> Vec<Made<'_>> {
             });
         }
     }
-    out
-}
-
-/// The features of C (a TY) that a Linux KERNEL needn't have, by its
-/// release (all of them when it can't be read): the newest first, those that
-/// depend on how it was built before them.
-fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
-    let mut have = super::readback::features(c);
-    // XFS's asciici is a version bit, not a feature.
-    if ty == "xfs" && commands::xfs_ascii_ci(c) {
-        have.push(XFS_ASCII_CI.name.to_string());
-    }
-    let release = super::reformat::kernel_version(kernel);
-    let mut out: Vec<&Feature> = FEATURES
-        .iter()
-        .filter(|(t, _)| *t == ty)
-        .flat_map(|(_, f)| f.iter())
-        .filter(|f| f.is_in(&have))
-        .filter(|f| f.config.is_some() || release.is_none_or(|r| r < f.since))
-        .collect();
-    out.sort_by_key(|f| std::cmp::Reverse((f.config.is_some(), f.since)));
     out
 }
 
@@ -483,22 +504,6 @@ fn enough_memory(sys: &Sys) -> bool {
     available_kib(sys).is_none_or(|kib| kib >= FREE_MIB * 1024)
 }
 
-/// "metadir, parent".
-fn names(f: &[&Feature]) -> String {
-    f.iter().map(|f| f.name).collect::<Vec<_>>().join(", ")
-}
-
-/// What a kernel needs to have FEATURES.
-fn needs(f: &[&Feature]) -> String {
-    let with: Vec<&str> = f.iter().filter_map(|f| f.config).collect();
-    let built = format!("built with {}", with.join(" and "));
-    match f.iter().map(|f| f.since).max().unwrap_or_default() {
-        (0, 0) => format!("a kernel {built}"),
-        (major, minor) if with.is_empty() => format!("Linux {major}.{minor} or newer"),
-        (major, minor) => format!("Linux {major}.{minor} or newer, {built}"),
-    }
-}
-
 /// What is said of M on KERNEL.
 struct Finding<'a> {
     m: &'a Made<'a>,
@@ -686,7 +691,7 @@ mod tests {
     use crate::testutil::Tree;
     use std::time::Duration;
 
-    /// Debian 13's, which hasn't XFS's metadir, and two that have it all.
+    /// Debian 13's, which hasn't XFS's metadir, and one that has it all.
     const DEB13: &str = "6.12.118+deb13-amd64";
     const NEW: &str = "7.2.12+deb13-amd64";
     const FILESYSTEMS: &str = "nodev\tsysfs\nnodev\ttmpfs\n\text3\n\text4\n\txfs\n";

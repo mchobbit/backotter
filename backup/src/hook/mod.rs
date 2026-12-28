@@ -118,6 +118,7 @@ impl std::fmt::Debug for Session {
 /// The filter for what hooks write: the repository's password (from the
 /// state folder STATE) and bko-holt's scrubs.
 pub fn redactor(state: &Path) -> Arc<Redactor> {
+    // autoreviewed: original kept
     let mut r = Redactor::new();
     if let Ok(Some(mut pw)) = crate::state::read_own(state, crate::state::PASSWORD, 4096) {
         let first = pw.lines().next().unwrap_or("").to_string();
@@ -892,330 +893,827 @@ pub fn offers(dbs: &[db::Db], hooks: &[Hook], env: &ExampleEnv<'_>) -> (Vec<Offe
 
 #[cfg(test)]
 mod tests {
+    use super::exec::{End, Group, Stage};
+    use super::pending::Entry;
     use super::*;
+    use crate::config::{Hook, LeftOut, LeftOutId, OnFail};
+    use crate::exit::{Exit, Stop};
+    use crate::run::report::Report;
+    use crate::rustic::redact::Redactor;
+    use crate::system::{Capture, How};
+    use bko_holt::testutil::TempDir;
     use std::collections::BTreeSet;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
 
-    fn row(p: &str, how: How) -> Capture {
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    // ---- how a command ended
+
+    #[test]
+    fn a_line_shows_the_output_of_a_failure_only() {
+        // autorewritten
+        let failed = Ran {
+            name: "pg".into(),
+            stage: Stage::Pre,
+            pending: false,
+            end: End::Exit(1),
+            secs: 3,
+            tail: strings(&["no space", "giving up"]),
+        };
+        assert_eq!(
+            failed.line(),
+            "hook pg pre exited 1 (3 s): no space / giving up"
+        );
+        let silent = Ran {
+            tail: Vec::new(),
+            ..failed.clone()
+        };
+        assert_eq!(silent.line(), "hook pg pre exited 1 (3 s)");
+        let passed = Ran {
+            stage: Stage::Post,
+            pending: true,
+            end: End::Exit(0),
+            ..failed.clone()
+        };
+        assert_eq!(
+            passed.line(),
+            "hook pg post (left by a killed run) exited 0 (3 s)"
+        );
+
+        let json = |ran: &Ran| {
+            ran.to_json()
+                .pretty()
+                .split_whitespace()
+                .collect::<String>()
+        };
+        assert_eq!(
+            json(&failed),
+            r#"{"name":"pg","stage":"pre","pending":false,"ok":false,"end":"exited1","seconds":3}"#
+        );
+        assert_eq!(
+            json(&passed),
+            r#"{"name":"pg","stage":"post","pending":true,"ok":true,"end":"exited0","seconds":3}"#
+        );
+    }
+
+    #[test]
+    fn what_a_pre_s_end_leads_to() {
+        // autorewritten
+        use PreVerdict::{Fail, Go, Stopped, Warn};
+        // (its end, under on_fail fail, under on_fail warn)
+        for (end, fail, warn) in [
+            (End::Exit(0), Go, Go),
+            (End::Exit(1), Fail, Warn),
+            (End::Signal(9), Fail, Warn),
+            (End::TimedOut(5), Fail, Warn),
+            (End::NotStarted("x".into()), Fail, Warn),
+            (End::Stopped, Stopped, Stopped),
+        ] {
+            assert_eq!(pre_verdict(&end, OnFail::Fail), fail, "{end}");
+            assert_eq!(pre_verdict(&end, OnFail::Warn), warn, "{end}");
+        }
+    }
+
+    // ---- a run's session, its commands none that can be started
+
+    /// A name in no folder of the hooks' `PATH`: its call ends at once.
+    const NOWHERE: &str = "bko-no-such-command";
+
+    /// A folder as `/run/backotter` is: open to nobody else.
+    fn closed_dir() -> TempDir {
+        let dir = TempDir::new("bkob-hooks");
+        chmod(dir.path(), 0o700);
+        dir
+    }
+
+    /// 0755 makes every read and write of the pending file fail.
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn session(dir: &TempDir, stop: Option<&'static AtomicBool>) -> Session {
+        let file = dir.path().join("hooks-pending");
+        Session::new(file, "now".into(), stop, Arc::new(Redactor::new()), None)
+    }
+
+    fn hook(name: &str, pre: Option<&str>, post: Option<&str>, on_fail: OnFail) -> Hook {
+        Hook {
+            name: name.into(),
+            pre: pre.map(|exe| strings(&[exe])),
+            post: post.map(|exe| strings(&[exe])),
+            covers: vec![format!("{name}.service")],
+            timeout_s: 5,
+            on_fail,
+        }
+    }
+
+    fn owed(name: &str, run: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            post: Some(strings(&[NOWHERE])),
+            timeout_s: 5,
+            run: run.into(),
+            group: None,
+        }
+    }
+
+    /// The commands REP tells of, in the order they ran.
+    fn ran(rep: &Report) -> Vec<(&str, Stage, bool)> {
+        rep.hooks
+            .iter()
+            .map(|r| (r.name.as_str(), r.stage, r.pending))
+            .collect()
+    }
+
+    fn assert_stop(done: Result<(), Stop>, code: &str, text: &str) {
+        let stop = done.unwrap_err();
+        assert_eq!((stop.exit, stop.code), (Exit::Failed, code), "{stop:?}");
+        assert!(stop.text.contains(text), "{stop:?}");
+    }
+
+    #[test]
+    fn a_failed_pre_warns_or_ends_the_run() {
+        // autorewritten
+        let dir = closed_dir();
+        let mut s = session(&dir, None);
+        let mut rep = Report::default();
+        let hooks = [
+            hook("bare", None, Some(NOWHERE), OnFail::Fail),
+            hook("warns", Some(NOWHERE), None, OnFail::Warn),
+            hook("fails", Some(NOWHERE), Some(NOWHERE), OnFail::Fail),
+            hook("never", Some(NOWHERE), Some(NOWHERE), OnFail::Fail),
+        ];
+        assert_stop(
+            s.pres(&hooks, &mut rep),
+            "hook_failed",
+            "nothing saved (its hook says on_fail fail)",
+        );
+        assert!(s.ran_pre);
+        assert_eq!(
+            ran(&rep),
+            [("warns", Stage::Pre, false), ("fails", Stage::Pre, false)]
+        );
+        assert_eq!(s.covered, ["bare.service"]);
+        assert_eq!(
+            s.failed,
+            [
+                ("warns".to_string(), strings(&["warns.service"])),
+                ("fails".to_string(), strings(&["fails.service"])),
+            ]
+        );
+        // Kept for the result: the warning, not what the error says already.
+        assert_eq!(rep.said.len(), 1, "{:?}", rep.said);
+        assert!(
+            rep.said[0].ends_with(
+                "; its hook says on_fail warn: the run goes on, warns.service not covered by it"
+            ),
+            "{:?}",
+            rep.said
+        );
+        // The post of the pre that failed is owed too, on disk as in memory.
+        assert_eq!(s.owed, [owed("bare", "now"), owed("fails", "now")]);
+        assert_eq!(pending::read(&s.file).unwrap().unwrap(), s.owed);
+        assert_eq!(
+            format!("{s:?}"),
+            format!("Session({}, 2 owed)", s.file.display())
+        );
+    }
+
+    #[test]
+    fn a_warning_names_no_units_when_the_hook_covers_none() {
+        // autorewritten
+        let dir = closed_dir();
+        let mut rep = Report::default();
+        let mut h = hook("lock", Some(NOWHERE), None, OnFail::Warn);
+        h.covers.clear();
+        session(&dir, None).pres(&[h], &mut rep).unwrap();
+        assert!(
+            rep.said[0].ends_with("on_fail warn: the run goes on"),
+            "{:?}",
+            rep.said
+        );
+    }
+
+    #[test]
+    fn a_pre_doesn_t_run_when_its_post_can_t_be_recorded() {
+        // autorewritten
+        let dir = closed_dir();
+        let mut s = session(&dir, None);
+        let mut rep = Report::default();
+        chmod(dir.path(), 0o755);
+        let hooks = [hook("pg", Some(NOWHERE), Some(NOWHERE), OnFail::Warn)];
+        assert_stop(
+            s.pres(&hooks, &mut rep),
+            "hooks_pending",
+            "so its pre wasn't run: nothing saved",
+        );
+        assert!(!s.ran_pre && s.owed.is_empty() && s.failed.is_empty() && rep.hooks.is_empty());
+    }
+
+    #[test]
+    fn the_stop_flag_stops_the_pres_never_the_posts() {
+        // autorewritten
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let dir = closed_dir();
+        let mut s = session(&dir, Some(&STOP));
+        let mut rep = Report::default();
+        s.pres(&[], &mut rep).unwrap();
+        let hooks = [hook("pg", Some(NOWHERE), Some(NOWHERE), OnFail::Warn)];
+        assert_stop(
+            s.pres(&hooks, &mut rep),
+            "interrupted",
+            "before the hooks were done: nothing saved",
+        );
+        assert!(!s.ran_pre && s.owed.is_empty() && rep.hooks.is_empty());
+
+        s.owed = vec![owed("pg", "now")];
+        s.posts(&mut rep);
+        assert!(matches!(rep.hooks[0].end, End::NotStarted(_)), "{rep:?}");
+    }
+
+    #[test]
+    fn posts_run_last_to_first_whatever_fails() {
+        // autorewritten
+        let dir = closed_dir();
+        let mut s = session(&dir, None);
+        let no_post = Entry {
+            post: None,
+            ..owed("no-post", "now")
+        };
+        s.owed = vec![owed("a", "now"), no_post, owed("b", "now")];
+        pending::write(&s.file, &s.owed).unwrap();
+        let mut rep = Report::default();
+        s.posts(&mut rep);
+        assert_eq!(
+            ran(&rep),
+            [("b", Stage::Post, false), ("a", Stage::Post, false)]
+        );
+        assert_eq!(rep.said, [rep.hooks[0].line(), rep.hooks[1].line()]);
+        assert!(s.owed.is_empty() && !s.file.exists());
+
+        // The file can't be rewritten: said, and the rest run all the same.
+        s.owed = vec![owed("a", "now"), owed("b", "now")];
+        chmod(dir.path(), 0o755);
+        let mut rep = Report::default();
+        s.posts(&mut rep);
+        assert_eq!(rep.hooks.len(), 2);
+        assert!(s.owed.is_empty());
+        assert!(
+            rep.said[1].ends_with("the next run runs hook b's post again")
+                && rep.said[3].ends_with("the next run runs hook a's post again"),
+            "{:?}",
+            rep.said
+        );
+    }
+
+    #[test]
+    fn what_a_killed_run_left_runs_first() {
+        // autorewritten
+        let dir = closed_dir();
+        let s = session(&dir, None);
+        let mut rep = Report::default();
+        s.run_pending(&mut rep).unwrap();
+        assert!(rep.said.is_empty() && !s.file.exists());
+
+        // A process group nobody has: nothing to kill, nothing to say.
+        let gone = Some(Group {
+            pgid: i32::MAX,
+            start: 1,
+        });
+        let only_a_pre = Entry {
+            post: None,
+            group: gone,
+            ..owed("c", "r3")
+        };
+        let mut a = owed("a", "r1");
+        a.group = gone;
+        pending::write(&s.file, &[a, owed("b", "r2"), only_a_pre.clone()]).unwrap();
+        s.run_pending(&mut rep).unwrap();
+        assert_eq!(
+            ran(&rep),
+            [("b", Stage::Post, true), ("a", Stage::Post, true)]
+        );
+        assert_eq!(
+            rep.said,
+            [
+                "2 post hook(s) a killed run left (a, of run r1; b, of run r2): run first"
+                    .to_string(),
+                format!("{} (struck all the same)", rep.hooks[0].line()),
+                format!("{} (struck all the same)", rep.hooks[1].line()),
+            ]
+        );
+        assert!(!s.file.exists());
+
+        // No post among them: the file goes, with nothing more to say.
+        pending::write(&s.file, &[only_a_pre]).unwrap();
+        let mut rep = Report::default();
+        s.run_pending(&mut rep).unwrap();
+        assert!(rep.said.is_empty() && rep.hooks.is_empty() && !s.file.exists());
+    }
+
+    #[test]
+    fn a_bad_pending_file_is_never_run() {
+        // autorewritten
+        let dir = closed_dir();
+        let s = session(&dir, None);
+        let mut rep = Report::default();
+        std::fs::write(&s.file, "junk").unwrap();
+        chmod(&s.file, 0o600);
+        let way_out = format!(
+            ": post hooks a killed run left can't be run from it; run them by hand, remove {}, and run again",
+            s.file.display()
+        );
+        assert_stop(s.run_pending(&mut rep), "hooks_pending", &way_out);
+        // Sound, but in a folder others can look into.
+        pending::write(&s.file, &[owed("a", "r1")]).unwrap();
+        chmod(dir.path(), 0o755);
+        assert_stop(s.run_pending(&mut rep), "hooks_pending", &way_out);
+        assert!(rep.said.is_empty() && rep.hooks.is_empty() && s.file.exists());
+    }
+
+    #[test]
+    fn the_filter_knows_the_password_s_first_line() {
+        // autorewritten
+        let dir = closed_dir();
+        let write = |text: &str| {
+            let file: PathBuf = dir.path().join(crate::state::PASSWORD);
+            std::fs::write(&file, text).unwrap();
+            chmod(&file, 0o600);
+        };
+        assert!(redactor(dir.path()).is_empty());
+        write(" otter pup \nraft\n");
+        assert_eq!(
+            redactor(dir.path()).line("[ otter pup ] raft"),
+            "[***] raft"
+        );
+        // Too long for a password: passed over.
+        write(&"x".repeat(4097));
+        assert!(redactor(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn commands_others_could_change_are_refused() {
+        // autorewritten
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let dir = closed_dir();
+        let open = dir.path().join("open.sh");
+        std::fs::write(&open, "").unwrap();
+        chmod(&open, 0o777);
+        let open = open.to_str().unwrap();
+        let mut empty = hook("empty", None, None, OnFail::Fail);
+        empty.pre = Some(Vec::new());
+        let hooks = [
+            hook("fine", Some(NOWHERE), None, OnFail::Fail),
+            empty,
+            hook("a", Some(open), Some(open), OnFail::Fail),
+            hook("b", None, Some(open), OnFail::Fail),
+        ];
+        let lines = refused(&hooks);
+        let starts = ["a's pre", "a's post", "b's post"].map(|which| {
+            format!("hook {which} command {open} is refused, as it would run as root: ")
+        });
+        assert_eq!(lines.len(), starts.len(), "{lines:?}");
+        for (line, start) in lines.iter().zip(&starts) {
+            assert!(line.starts_with(start), "{line}");
+        }
+
+        // The run ends on the first, before any hook, the stop flag set too.
+        let mut s = session(&dir, Some(&STOP));
+        let mut rep = Report::default();
+        let first = format!("{}: nothing saved", lines[0]);
+        assert_stop(s.pres(&hooks, &mut rep), "hook_failed", &first);
+        assert!(!s.ran_pre && rep.hooks.is_empty());
+    }
+
+    // ---- what is read live, what is backed up
+
+    fn row(path: &str, how: How) -> Capture {
         Capture {
-            path: p.into(),
+            path: path.into(),
             fstype: "ext4".into(),
             how,
         }
     }
 
     #[test]
-    fn pre_rules() {
-        assert_eq!(pre_verdict(&End::Exit(0), OnFail::Fail), PreVerdict::Go);
-        assert_eq!(pre_verdict(&End::Exit(1), OnFail::Fail), PreVerdict::Fail);
-        assert_eq!(pre_verdict(&End::Exit(1), OnFail::Warn), PreVerdict::Warn);
-        assert_eq!(
-            pre_verdict(&End::TimedOut(5), OnFail::Warn),
-            PreVerdict::Warn
-        );
-        assert_eq!(
-            pre_verdict(&End::TimedOut(5), OnFail::Fail),
-            PreVerdict::Fail
-        );
-        assert_eq!(
-            pre_verdict(&End::NotStarted("x".into()), OnFail::Fail),
-            PreVerdict::Fail
-        );
-        assert_eq!(pre_verdict(&End::Signal(9), OnFail::Fail), PreVerdict::Fail);
-        assert_eq!(
-            pre_verdict(&End::Stopped, OnFail::Warn),
-            PreVerdict::Stopped
-        );
-    }
-
-    #[test]
     fn when_the_posts_run() {
+        // autorewritten
+        let boot = strings(&["/boot/efi"]);
         let none = BTreeSet::new();
-        let boot = vec!["/boot/efi".to_string()];
-        let all = [row("/", How::Snapshot), row("/srv", How::Quiescent)];
-        assert!(posts_after_snapshots(&all, &boot, &none));
+        let early = |rows: &[Capture]| posts_after_snapshots(rows, &boot, &none);
+        let root = || row("/", How::Snapshot);
+        assert!(early(&[]));
+        assert!(early(&[root(), row("/srv", How::Quiescent)]));
         // A boot file system read live: it must come out unchanged.
-        let esp = [
-            row("/", How::Snapshot),
-            row("/boot/efi", How::LiveUnchanged),
-        ];
-        assert!(posts_after_snapshots(&esp, &boot, &none));
+        assert!(early(&[root(), row("/boot/efi", How::LiveUnchanged)]));
+        assert!(!early(&[root(), row("/boot/efi", How::Live)]));
         // A small file system read live isn't one.
-        let small = [row("/", How::Snapshot), row("/data", How::LiveUnchanged)];
-        assert!(!posts_after_snapshots(&small, &boot, &none));
-        let live = [row("/", How::Snapshot), row("/home", How::Live)];
-        assert!(!posts_after_snapshots(&live, &boot, &none));
-        let mut re = BTreeSet::new();
-        re.insert("/srv".to_string());
-        assert!(!posts_after_snapshots(&all, &boot, &re));
-        assert!(posts_after_snapshots(&[], &boot, &none));
+        assert!(!early(&[root(), row("/data", How::LiveUnchanged)]));
+        assert!(!early(&[root(), row("/home", How::Live)]));
+
+        // Found read-write, a mount needs the lock whatever its row says.
+        let remounted = BTreeSet::from(["/srv".to_string(), "/boot/efi".to_string()]);
+        for found in [
+            row("/srv", How::Quiescent),
+            row("/boot/efi", How::LiveUnchanged),
+        ] {
+            assert!(!posts_after_snapshots(&[root(), found], &boot, &remounted));
+        }
     }
 
     #[test]
-    fn rows_and_what_is_backed_up() {
-        let c = [
+    fn under_goes_by_components() {
+        // autorewritten
+        for (path, dir) in [
+            ("/a", "/a"),
+            ("/a/b", "/a"),
+            ("/a/b", "/a//"),
+            ("/a", "/a/"),
+            ("/a/", "/a"),
+            ("/a", "/"),
+            ("/a", ""),
+            ("a", "/"),
+        ] {
+            assert!(under(path, dir), "{path} is under {dir}");
+        }
+        for (path, dir) in [("/ab", "/a"), ("/a", "/a/b"), ("/", "/a"), ("/b/a", "/a")] {
+            assert!(!under(path, dir), "{path} isn't under {dir}");
+        }
+    }
+
+    #[test]
+    fn the_deepest_row_holds_a_path() {
+        // autorewritten
+        let rows = [
+            row("/var/lib/db", How::Live),
             row("/", How::Live),
             row("/var", How::Snapshot),
-            row("/var/lib/db", How::Live),
         ];
-        assert_eq!(row_of(&c, "/var/lib/x").unwrap().path, "/var");
-        assert_eq!(row_of(&c, "/var/lib/db/a").unwrap().path, "/var/lib/db");
-        assert_eq!(row_of(&c, "/var/lib/dbx").unwrap().path, "/var");
-        assert_eq!(row_of(&c, "/etc").unwrap().path, "/");
-        assert!(row_of(&[row("/srv", How::Live)], "/etc").is_none());
-        let lo = [LeftOut {
-            id: crate::config::LeftOutId::Uuid("u".into()),
-            path: Some("/srv".into()),
-        }];
-        assert!(backed_up("/var/lib/db", &c, &[], &lo));
-        assert!(!backed_up("/srv/pg", &c, &[], &lo));
-        assert!(!backed_up(
-            "/var/tmp/big/x",
-            &c,
-            &["/var/tmp/big".into()],
-            &[]
-        ));
-        assert!(backed_up(
-            "/var/tmp/bigger",
-            &c,
-            &["/var/tmp/big".into()],
-            &[]
-        ));
+        for (path, holder) in [
+            ("/var/lib/db/a", "/var/lib/db"),
+            ("/var/lib/dbx", "/var"),
+            ("/var/lib/x", "/var"),
+            ("/etc", "/"),
+        ] {
+            assert_eq!(row_of(&rows, path).unwrap().path, holder, "{path}");
+        }
+        assert!(row_of(&rows[..1], "/etc").is_none());
+        // Two mounts on one folder: the later one is on top.
+        let stacked = [row("/srv/", How::Snapshot), row("/srv", How::Live)];
+        assert_eq!(row_of(&stacked, "/srv/x"), Some(&stacked[1]));
     }
 
-    fn pg() -> db::Db {
+    #[test]
+    fn what_is_backed_up() {
+        // autorewritten
+        let rows = [row("/srv", How::Live), row("/var", How::Snapshot)];
+        let left_out = |path: Option<&str>| {
+            [LeftOut {
+                id: LeftOutId::Uuid("u".into()),
+                path: path.map(str::to_string),
+            }]
+        };
+        assert!(!backed_up("/etc", &rows, &[], &[]));
+        let excludes = strings(&["/var/tmp/big"]);
+        assert!(!backed_up("/var/tmp/big/x", &rows, &excludes, &[]));
+        assert!(backed_up("/var/tmp/bigger", &rows, &excludes, &[]));
+        assert!(!backed_up("/srv/pg", &rows, &[], &left_out(Some("/srv"))));
+        assert!(backed_up("/var/lib", &rows, &[], &left_out(Some("/srv"))));
+        // Setup never leaves out `/`, nor anything by an entry with no path.
+        assert!(backed_up("/srv/pg", &rows, &[], &left_out(Some("/"))));
+        assert!(backed_up("/srv/pg", &rows, &[], &left_out(None)));
+    }
+
+    // ---- the databases' warning
+
+    fn postgres(version: u32) -> db::Db {
         db::Db::new(
             db::Kind::PostgreSql,
-            "postgresql@16-main.service",
-            "/var/lib/postgresql/16/main",
+            format!("postgresql@{version}-main.service"),
+            format!("/var/lib/postgresql/{version}/main"),
         )
     }
 
+    fn mariadb() -> db::Db {
+        db::Db::new(db::Kind::MariaDb, "mariadb.service", "/var/lib/mysql")
+    }
+
+    fn sqlite() -> db::Db {
+        db::Db::new(db::Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db")
+    }
+
+    /// The warnings for D, no hook set up and nothing left out.
+    fn warnings_for(d: &db::Db, capture: &[Capture]) -> Vec<String> {
+        warnings(std::slice::from_ref(d), capture, &[], &[], &[], &[])
+    }
+
     #[test]
-    fn the_database_warning() {
+    fn a_database_read_live_is_warned_of() {
+        // autorewritten
         let live = [row("/", How::Live)];
-        let snap = [row("/", How::Snapshot)];
-        let w = warnings(&[pg()], &live, &[], &[], &[], &[]);
-        assert_eq!(w.len(), 1);
-        assert!(w[0].contains("postgresql@16-main.service (PostgreSQL, its data in /var/lib/postgresql/16/main) is on / (ext4), read live"), "{w:?}");
-        assert!(w[0].contains("pg_dumpall"));
-        // Covered by a hook whose pre passed; crash-consistent on a snapshot.
+        assert_eq!(
+            warnings_for(&postgres(16), &live),
+            [
+                "database: postgresql@16-main.service (PostgreSQL, its data in /var/lib/postgresql/16/main) is on / (ext4), read live: its files were copied while it wrote them, so a restore may not start it cleanly; a hook that dumps it (setup offers pg_dumpall) before the backup and names postgresql@16-main.service in its covers ends this warning"
+            ]
+        );
+        let lite = &warnings_for(&sqlite(), &live)[0];
+        assert!(lite.starts_with("database: the SQLite database /var/lib/gitea/gitea.db that gitea.service holds open is on / (ext4), read live"), "{lite}");
         assert!(
-            warnings(
-                &[pg()],
-                &live,
-                &["postgresql.service".into()],
-                &[],
-                &[],
-                &[]
-            )
-            .is_empty()
+            lite.contains("copies it (sqlite3's .backup) or stops its service before"),
+            "{lite}"
         );
-        assert!(warnings(&[pg()], &snap, &[], &[], &[], &[]).is_empty());
-        assert!(warnings(&[pg()], &[row("/", How::LiveUnchanged)], &[], &[], &[], &[]).is_empty());
-        // Its hook's pre failed (on_fail warn).
-        let w = warnings(
-            &[pg()],
-            &live,
-            &[],
-            &[("pg".into(), vec!["postgresql".into()])],
-            &[],
-            &[],
-        );
-        assert!(
-            w[0].contains("hook pg names it, but its pre failed"),
-            "{w:?}"
-        );
-        // Not backed up at all: nothing to warn of.
-        assert!(
-            warnings(
-                &[pg()],
-                &live,
-                &[],
-                &[],
-                &["/var/lib/postgresql".into()],
-                &[]
-            )
-            .is_empty()
-        );
-        let lite = db::Db::new(db::Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db");
-        let w = warnings(&[lite], &live, &[], &[], &[], &[]);
-        assert!(w[0].starts_with("database: the SQLite database /var/lib/gitea/gitea.db that gitea.service holds open is on /"), "{w:?}");
+        assert!(warnings_for(&mariadb(), &live)[0].contains("(setup offers mysqldump)"));
+        // Crash-consistent on a snapshot, or checked to be unchanged.
+        for how in [How::Snapshot, How::LiveUnchanged] {
+            assert!(warnings_for(&postgres(16), &[row("/", how)]).is_empty());
+        }
+        // Sorted, each once.
+        let both = [postgres(16), mariadb(), postgres(16)];
+        let lines = warnings(&both, &live, &[], &[], &[], &[]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("mariadb.service"), "{lines:?}");
     }
 
     #[test]
-    fn files_elsewhere_and_containers() {
-        // Its WAL on a file system read live, its data snapshotted.
-        let mut d = pg();
-        d.extra = vec!["/srv/wal/pg_wal".into()];
-        let c = [row("/", How::Snapshot), row("/srv", How::Live)];
-        let w = warnings(&[d.clone()], &c, &[], &[], &[], &[]);
-        assert_eq!(w.len(), 1, "{w:?}");
+    fn hooks_and_what_is_left_out_end_the_warning() {
+        // autorewritten
+        let live = [row("/", How::Live)];
+        let of = |covered: &[&str], failed: &[&str], excludes: &[&str]| {
+            let failed: Vec<_> = failed
+                .iter()
+                .map(|name| ((*name).to_string(), strings(&["postgresql"])))
+                .collect();
+            let (covered, excludes) = (strings(covered), strings(excludes));
+            warnings(&[postgres(16)], &live, &covered, &failed, &excludes, &[])
+        };
+        assert!(of(&["postgresql.service"], &["pg"], &[]).is_empty());
+        assert!(of(&[], &[], &["/var/lib/postgresql"]).is_empty());
+        assert_eq!(of(&["mariadb.service"], &[], &[]).len(), 1);
+        // The hooks that would have covered it, had their pre passed, are named.
+        let lines = of(&[], &["pg", "lock"], &[]);
         assert!(
-            w[0].contains("its data in /var/lib/postgresql/16/main): its files in /srv/wal/pg_wal are on /srv (ext4), read live"),
-            "{w:?}"
+            lines[0].ends_with("; hook pg, lock names it, but its pre failed"),
+            "{lines:?}"
         );
-        // The WAL's file system excluded, or its data left out: none.
-        assert!(warnings(&[d.clone()], &c, &[], &[], &["/srv/wal".into()], &[]).is_empty());
-        assert!(warnings(&[d], &c, &[], &[], &["/var/lib/postgresql".into()], &[]).is_empty());
-        // In a container: its place unknown, said while anything is live.
-        let mut box_ = db::Db::new(db::Kind::MySql, "mysqld", "/var/lib/mysql");
-        box_.contained = true;
-        let w = warnings(&[box_.clone()], &c, &[], &[], &[], &[]);
-        assert!(w[0].contains("mysqld (MySQL) runs in a container"), "{w:?}");
-        assert!(w[0].contains("dumps it (in its container)"), "{w:?}");
-        assert!(
-            warnings(
-                &[box_.clone()],
-                &[row("/", How::Snapshot)],
-                &[],
-                &[],
-                &[],
-                &[]
-            )
-            .is_empty()
-        );
-        assert!(warnings(&[box_.clone()], &c, &["mysqld".into()], &[], &[], &[]).is_empty());
-        // No example for it.
-        let (o, notes) = offers(&[box_], &[], &env_all());
-        assert!(o.is_empty() && notes.is_empty());
+        // A failed hook for another unit isn't.
+        let other = [("pg".to_string(), strings(&["postgresql"]))];
+        let lines = warnings(&[mariadb()], &live, &[], &other, &[], &[]);
+        assert!(lines[0].contains("ends this warning"), "{lines:?}");
     }
 
-    fn env_all() -> ExampleEnv<'static> {
+    #[test]
+    fn files_elsewhere_are_looked_at_too() {
+        // autorewritten
+        let rows = [
+            row("/", How::Snapshot),
+            row("/fast", How::Snapshot),
+            row("/srv", How::Live),
+        ];
+        // The first place read live, past those that aren't.
+        let mut d = postgres(16);
+        d.extra = strings(&["/fast/space", "/srv/wal/pg_wal", "/srv/space"]);
+        let lines = warnings_for(&d, &rows);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("its data in /var/lib/postgresql/16/main): its files in /srv/wal/pg_wal are on /srv (ext4), read live"), "{lines:?}");
+        // One place excluded: the next is named.  All of them, or its data
+        // (the rest of its files are no restore): none.
+        let without = |dir: &str| {
+            let d = std::slice::from_ref(&d);
+            warnings(d, &rows, &[], &[], &strings(&[dir]), &[])
+        };
+        assert!(without("/srv/wal")[0].contains("its files in /srv/space are on /srv"));
+        assert!(without("/srv").is_empty());
+        assert!(without("/var/lib/postgresql").is_empty());
+    }
+
+    #[test]
+    fn a_container_s_place_is_unknown() {
+        // autorewritten
+        let mut d = db::Db::new(db::Kind::MySql, "mysqld", "/var/lib/mysql");
+        d.contained = true;
+        // Said while anything at all is read live.
+        let rows = [row("/", How::Snapshot), row("/srv", How::Live)];
+        let lines = warnings_for(&d, &rows);
+        assert_eq!(
+            lines,
+            [
+                "database: mysqld (MySQL) runs in a container (another mount namespace): where its files are on this system isn't known, nor whether they are read live; a hook that dumps it (in its container) before the backup and names mysqld in its covers ends this warning"
+            ]
+        );
+        assert!(warnings_for(&d, &rows[..1]).is_empty());
+        assert!(warnings_for(&d, &[row("/", How::LiveUnchanged)]).is_empty());
+        let covered = strings(&["mysqld"]);
+        assert!(warnings(&[d.clone()], &rows, &covered, &[], &[], &[]).is_empty());
+        // No example for it, and it doesn't count against its kind.
+        let (found, notes) = offers(&[d, mariadb()], &[], &has_all());
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(names(&found), ["mariadb"]);
+    }
+
+    // ---- setup's examples
+
+    /// Every tool there, no `postmaster.pid`.
+    fn has_all() -> ExampleEnv<'static> {
         ExampleEnv {
             have: &|_| true,
             postmaster_pid: &|_| None,
         }
     }
 
+    fn names(offers: &[Offer]) -> Vec<&str> {
+        offers.iter().map(|o| o.hook.name.as_str()).collect()
+    }
+
+    /// The shell line of HOOK's `pre`.
+    fn script(hook: &Hook) -> &str {
+        match hook.pre.as_deref().unwrap() {
+            [sh, c, script] if sh == "sh" && c == "-c" => script,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The shell line of the example for D, alone of its kind, with only
+    /// TOOLS there; or why there is none.
+    fn with_tools(d: &db::Db, tools: &[&str]) -> Result<String, String> {
+        let env = ExampleEnv {
+            have: &|tool| tools.contains(&tool),
+            postmaster_pid: &|_| None,
+        };
+        example(d, &[], &env, true).map(|hook| script(&hook.unwrap()).to_string())
+    }
+
+    #[test]
+    fn an_example_s_hook() {
+        // autorewritten
+        let hook = example(&postgres(16), &[], &has_all(), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hook.name, "postgresql");
+        assert_eq!(hook.covers, ["postgresql@16-main.service"]);
+        assert_eq!(hook.post, None);
+        assert_eq!(hook.on_fail, OnFail::Fail);
+        assert_eq!(hook.timeout_s, crate::config::HOOK_TIMEOUT_DEFAULT);
+        assert_eq!(
+            script(&hook),
+            "umask 077 && mkdir -p /var/backups/bko-backup && runuser -u postgres -- pg_dumpall --clean --if-exists > /var/backups/bko-backup/postgresql@16-main.sql.new && mv -f /var/backups/bko-backup/postgresql@16-main.sql.new /var/backups/bko-backup/postgresql@16-main.sql"
+        );
+        // Read back as config.json reads it.
+        assert_eq!(crate::config::hook(&hook.to_json(), "h").unwrap(), hook);
+        assert_eq!(example(&sqlite(), &[], &has_all(), true), Ok(None));
+    }
+
+    #[test]
+    fn an_example_s_tools() {
+        // autorewritten
+        let missing = |tool: &str| Err(format!("{tool} isn't in the hooks' PATH ({})", exec::PATH));
+        let pg = postgres(16);
+        // No runuser (Alpine's busybox): su.
+        let su = with_tools(&pg, &["pg_dumpall", "su"]).unwrap();
+        assert!(
+            su.contains(
+                "&& su -s /bin/sh postgres -c 'pg_dumpall --clean --if-exists' > /var/backups/"
+            ),
+            "{su}"
+        );
+        assert_eq!(with_tools(&pg, &["runuser", "su"]), missing("pg_dumpall"));
+        assert_eq!(with_tools(&pg, &["pg_dumpall"]), missing("runuser (or su)"));
+
+        let maria = with_tools(&mariadb(), &["mariadb-dump", "mysqldump"]).unwrap();
+        assert!(maria.contains("&& mariadb-dump --all-databases --single-transaction --routines --events --triggers > /var/backups/bko-backup/mariadb.sql.new"), "{maria}");
+        let older = with_tools(&mariadb(), &["mysqldump"]).unwrap();
+        assert!(older.contains("&& mysqldump --all-databases "), "{older}");
+        assert_eq!(
+            with_tools(&mariadb(), &[]),
+            missing("mariadb-dump (or mysqldump)")
+        );
+        let mysql = db::Db::new(db::Kind::MySql, "mysql.service", "/var/lib/mysql");
+        assert_eq!(with_tools(&mysql, &["mariadb-dump"]), missing("mysqldump"));
+        // Two of a kind come before a tool that isn't there.
+        let env = ExampleEnv {
+            have: &|_| false,
+            postmaster_pid: &|_| None,
+        };
+        let why = example(&mysql, &[], &env, false).unwrap_err();
+        assert!(why.contains("naming its socket (--socket)"), "{why}");
+        let why = example(&pg, &[], &env, false).unwrap_err();
+        assert!(why.starts_with("pg_dumpall isn't in"), "{why}");
+    }
+
     #[test]
     fn setup_s_offers() {
-        let maria = db::Db::new(db::Kind::MariaDb, "mariadb.service", "/var/lib/mysql");
-        let lite = db::Db::new(db::Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db");
-        let (o, notes) = offers(&[pg(), pg(), maria.clone(), lite], &[], &env_all());
+        // autorewritten
+        // One per unit, in the order found, none for SQLite.
+        let (found, notes) = offers(
+            &[postgres(16), postgres(16), mariadb(), sqlite()],
+            &[],
+            &has_all(),
+        );
         assert!(notes.is_empty(), "{notes:?}");
-        assert_eq!(o.len(), 2);
-        let h = &o[0].hook;
-        assert_eq!(h.name, "postgresql");
-        assert_eq!(h.covers, ["postgresql@16-main.service"]);
-        assert_eq!(h.post, None);
-        assert_eq!(h.on_fail, OnFail::Fail);
-        let cmd = &h.pre.as_ref().unwrap()[2];
-        assert_eq!(
-            cmd,
-            &format!(
-                "umask 077 && mkdir -p {DUMP_DIR} && runuser -u postgres -- pg_dumpall --clean --if-exists > {DUMP_DIR}/postgresql@16-main.sql.new && mv -f {DUMP_DIR}/postgresql@16-main.sql.new {DUMP_DIR}/postgresql@16-main.sql"
-            )
-        );
-        assert_eq!(o[1].hook.name, "mariadb");
-        assert!(o[1].hook.pre.as_ref().unwrap()[2].contains(" mariadb-dump --all-databases "));
-        assert!(o[1].hook.pre.as_ref().unwrap()[2].contains("/mariadb.sql.new"));
-        // Read back as config.json reads it.
-        let v = h.to_json();
-        assert_eq!(&crate::config::hook(&v, "h").unwrap(), h);
-        // A hook covers it already; a name taken.
-        let mut mine = h.clone();
-        mine.covers = vec!["postgresql.service".into()];
-        mine.name = "mariadb".into();
-        let (o, _) = offers(&[pg(), maria.clone()], &[mine], &env_all());
-        assert_eq!(o.len(), 1);
-        assert_eq!(o[0].hook.name, "mariadb-2");
-        // No runuser (Alpine's busybox): su; no mariadb-dump: mysqldump.
-        let some = ExampleEnv {
-            have: &|t| !matches!(t, "runuser" | "mariadb-dump"),
+        assert_eq!(names(&found), ["postgresql", "mariadb"]);
+        assert_eq!(found[0].db, postgres(16));
+
+        // One covered by a hook already, the other's name taken twice.
+        let hooks = [
+            hook("mariadb", Some(NOWHERE), None, OnFail::Fail),
+            hook("mariadb-2", Some(NOWHERE), None, OnFail::Fail),
+        ]
+        .map(|h| Hook {
+            covers: strings(&["postgresql.service"]),
+            ..h
+        });
+        let (found, _) = offers(&[postgres(16), mariadb()], &hooks, &has_all());
+        assert_eq!(names(&found), ["mariadb-3"]);
+
+        // Why there is none is said, once for each server.
+        let env = ExampleEnv {
+            have: &|tool| tool != "pg_dumpall",
             postmaster_pid: &|_| None,
         };
-        let (o, _) = offers(&[pg(), maria.clone()], &[], &some);
-        assert!(
-            o[0].hook.pre.as_ref().unwrap()[2]
-                .contains("&& su -s /bin/sh postgres -c 'pg_dumpall --clean --if-exists' > "),
-            "{o:?}"
-        );
-        assert!(o[1].hook.pre.as_ref().unwrap()[2].contains("&& mysqldump --all-databases "));
-        // Its dump tool missing: none, said.
-        let none = ExampleEnv {
-            have: &|t| t != "pg_dumpall",
-            postmaster_pid: &|_| None,
-        };
-        let (o, notes) = offers(&[pg()], &[], &none);
-        assert!(o.is_empty());
-        assert!(
-            notes[0].contains("pg_dumpall isn't in the hooks' PATH"),
-            "{notes:?}"
-        );
+        let (found, notes) = offers(&[postgres(16), postgres(16)], &[], &env);
+        assert!(found.is_empty());
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("no example hook for postgresql@16-main.service (PostgreSQL): pg_dumpall isn't in the hooks' PATH"), "{notes:?}");
     }
 
     #[test]
     fn two_servers_of_a_kind() {
-        let mut old = pg();
-        old.unit = "postgresql@15-main.service".into();
-        old.path = "/var/lib/postgresql/15/main".into();
-        let pid = |d: &str| {
-            Some(if d.contains("/15/") {
-                "811\n/var/lib/postgresql/15/main\n1766300000\n5432\n/var/run/postgresql\n*\n"
-                    .to_string()
-            } else {
-                "812\n/var/lib/postgresql/16/main\n1766300000\n5433\n/var/run/postgresql\n*\n"
-                    .to_string()
-            })
+        // autorewritten
+        // Each PostgreSQL is dumped by its own port.
+        let two = [postgres(15), postgres(16)];
+        let pid_file = |dir: &str| {
+            let port = if dir.contains("/15/") { 5432 } else { 5433 };
+            Some(format!(
+                "811\n{dir}\n1766300000\n{port}\n/var/run/postgresql\n*\n"
+            ))
         };
         let env = ExampleEnv {
             have: &|_| true,
-            postmaster_pid: &pid,
+            postmaster_pid: &pid_file,
         };
-        let (o, notes) = offers(&[old.clone(), pg()], &[], &env);
+        let (found, notes) = offers(&two, &[], &env);
         assert!(notes.is_empty(), "{notes:?}");
-        let cmds: Vec<&str> = o
-            .iter()
-            .map(|x| x.hook.pre.as_ref().unwrap()[2].as_str())
-            .collect();
-        assert!(cmds[0].contains("pg_dumpall --clean --if-exists -p 5432 -h /var/run/postgresql > /var/backups/bko-backup/postgresql@15-main.sql.new"), "{cmds:?}");
-        assert!(cmds[1].contains("-p 5433 -h /var/run/postgresql > /var/backups/bko-backup/postgresql@16-main.sql.new"), "{cmds:?}");
-        assert_eq!(o[1].hook.name, "postgresql-2");
+        assert_eq!(names(&found), ["postgresql", "postgresql-2"]);
+        for (offer, dump) in found.iter().zip([
+            "pg_dumpall --clean --if-exists -p 5432 -h /var/run/postgresql > /var/backups/bko-backup/postgresql@15-main.sql.new",
+            "pg_dumpall --clean --if-exists -p 5433 -h /var/run/postgresql > /var/backups/bko-backup/postgresql@16-main.sql.new",
+        ]) {
+            assert!(script(&offer.hook).contains(dump), "{offer:?}");
+        }
         // Without postmaster.pid: neither is offered, each said.
-        let (o, notes) = offers(&[old, pg()], &[], &env_all());
-        assert!(o.is_empty());
-        assert_eq!(notes.len(), 2);
+        let (found, notes) = offers(&two, &[], &has_all());
+        assert!(found.is_empty());
+        assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(notes[0].contains("its port isn't known"), "{notes:?}");
-        // Two MySQL-family servers: none, said.
-        let a = db::Db::new(db::Kind::MySql, "mysqld@a.service", "/srv/a");
-        let b = db::Db::new(db::Kind::MariaDb, "mariadb@b.service", "/srv/b");
-        let (o, notes) = offers(&[a, b], &[], &env_all());
-        assert!(o.is_empty());
+        // One that a hook covers still makes two.
+        let mut mine = hook("mine", Some(NOWHERE), None, OnFail::Fail);
+        mine.covers = strings(&["postgresql@15-main"]);
+        assert!(offers(&two, &[mine], &has_all()).0.is_empty());
+        // One server with two data folders is alone.
+        let mut second = postgres(16);
+        second.path = "/srv/pg".into();
+        let (found, _) = offers(&[postgres(16), second], &[], &has_all());
+        assert_eq!(names(&found), ["postgresql"]);
+
+        // MySQL and MariaDB share a default: neither is offered.
+        let mysql = db::Db::new(db::Kind::MySql, "mysqld@a.service", "/srv/a");
+        let (found, notes) = offers(&[mysql, mariadb()], &[], &has_all());
+        assert!(found.is_empty());
+        assert_eq!(notes.len(), 2, "{notes:?}");
         assert!(
             notes[0].contains("naming its socket (--socket)"),
             "{notes:?}"
         );
-        // The port and folder read; a folder that isn't plain left out.
-        assert_eq!(
-            pg_target("1\n/d\n0\n5432\n/tmp\n"),
-            Some((5432, Some("/tmp".into())))
-        );
-        assert_eq!(pg_target("1\n/d\n0\n5432\n/a b'\n"), Some((5432, None)));
-        assert_eq!(pg_target("1\n/d\n0\n5432\n"), Some((5432, None)));
-        assert_eq!(pg_target("1\n/d\n0\nx\n"), None);
     }
 
     #[test]
-    fn lines() {
-        let r = Ran {
-            name: "pg".into(),
-            stage: Stage::Pre,
-            pending: false,
-            end: End::Exit(1),
-            secs: 3,
-            tail: vec!["no space".into()],
-        };
-        assert_eq!(r.line(), "hook pg pre exited 1 (3 s): no space");
-        let r = Ran {
-            stage: Stage::Post,
-            pending: true,
-            end: End::Exit(0),
-            ..r
-        };
-        assert_eq!(
-            r.line(),
-            "hook pg post (left by a killed run) exited 0 (3 s)"
-        );
-        assert_eq!(r.to_json().get_str("stage"), Some("post"));
+    fn a_postmaster_pid_s_port_and_folder() {
+        // autorewritten
+        let target = |end: &str| pg_target(&format!("811\n/data\n1766300000\n{end}"));
+        for (end, dir) in [
+            ("5432\n/tmp\n", Some("/tmp")),
+            (" 5432 \r\n /run/pg_1.a-b \r\n*\n", Some("/run/pg_1.a-b")),
+            ("5432\n", None),
+            ("5432\n\n", None),
+            // A folder that isn't plain would be read by the shell.
+            ("5432\n/a b\n", None),
+            ("5432\n/a'b\n", None),
+            ("5432\n/a$b\n", None),
+            ("5432\nrun\n", None),
+        ] {
+            assert_eq!(
+                target(end),
+                Some((5432, dir.map(str::to_string))),
+                "{end:?}"
+            );
+        }
+        for end in ["", "\n/tmp\n", "x\n", "0\n/tmp\n", "65536\n/tmp\n"] {
+            assert_eq!(target(end), None, "{end:?}");
+        }
     }
 }

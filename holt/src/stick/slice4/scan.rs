@@ -32,6 +32,13 @@ pub const ROOT: &str = "/var/run/bko-store";
 const BACKUP_LOCK: &str = "/var/run/bko-holt/stick-backup.lock";
 const LIMIT: Duration = Duration::from_secs(120);
 
+/// The lock is held: by a backup, or by the other console's look, which can
+/// take a while on a slow stick.
+pub(super) const BUSY: &str = "a backup to this stick, or another look for backups, is running on another console: look again when it has ended";
+/// Partition 4 is in the table, and nothing in it can be recognised: a run
+/// that was stopped before it made the file system, or damaged backups.
+const UNREADABLE: &str = "bko-holt can't tell what is on partition 4 of this stick\npartition 4 can't be read; it may hold backups, so let no backup format it";
+
 /// The stick, for `backupstore::scan`.
 pub struct StickHost {
     sys: Sys,
@@ -39,14 +46,18 @@ pub struct StickHost {
 }
 
 /// Why slice 4 can't be read, for the person who wants to restore: the
-/// backup's words speak of writing.  The last line is what bko-rescue shows.
-fn words(r: &Refusal) -> String {
+/// backup's words speak of writing.  The last line is what bko-rescue shows,
+/// cut at 120 characters.
+pub(super) fn words(r: &Refusal) -> String {
     let short = match r.code {
         "two_sticks" => {
             "two BackOtter sticks are plugged in: take the other one out, and look again"
         }
         "damaged" | "unreadable" => {
             "partition 4 of this stick is damaged or can't be read, and BackOtter can't repair it"
+        }
+        "foreign" if r.why.contains(super::LINUX_BACKUPS) => {
+            "the backups on this stick are a Linux BackOtter stick's: the FreeBSD stick can't read them"
         }
         "foreign" => "what is in partition 4's place on this stick isn't BackOtter's backups",
         "other_stick" => "partition 4 of this stick belongs to another stick",
@@ -189,7 +200,11 @@ impl Host for StickHost {
         Ok(match plan.state() {
             State::Ours => here(entry, Vec::new()),
             State::Older => here(if plan.entry { entry } else { nop }, Vec::new()),
-            // (A damaged start can be taken for these: stick-promises.md, N11.)
+            // Its file system can't be recognised: never "no backups" (N13).
+            State::Stopped if plan.inodes.is_none() => return Err(UNREADABLE.into()),
+            // An empty file system; or no partition 4, and nothing in its
+            // place that is known (damaged backups under a new image are
+            // taken for that too: stick-promises.md, N11).
             State::None | State::Stopped => Vec::new(),
             State::Damaged(_) | State::Foreign(_) => Vec::new(),
         })
@@ -263,9 +278,7 @@ pub fn main(args: &[String]) -> u8 {
         {
             Ok(Some(l)) => Some(l),
             Ok(None) => {
-                return no(
-                    "a backup to this stick is running on another console: look again once it has ended",
-                );
+                return no(BUSY);
             }
             Err(e) => return no(&e),
         }

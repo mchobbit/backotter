@@ -1,7 +1,7 @@
 //! `StickHost`: bko-rescue's list of the backups on slice 4.  The tests'
 //! names begin with the promise they hold (docs/design/stick-promises.md).
 
-use super::super::scan::StickHost;
+use super::super::scan::{BUSY, StickHost, words};
 use super::*;
 use crate::backupstore::scan::{KEPT, Released, release, release_all, scan};
 
@@ -202,6 +202,58 @@ fn w9_n13_a_partition_4_that_cant_be_used_is_said_so_in_the_last_line() {
         e.lines().last().unwrap().contains("isn't BackOtter's"),
         "{e}"
     );
+}
+
+#[test]
+fn n13_a_damaged_superblock_is_never_no_backups() {
+    let lab = Lab::with_backups();
+    {
+        // UFS2's magic number, at the end of the superblock.
+        let st = lab.st.borrow();
+        let mut b = st.superblock();
+        b[1372..1376].fill(0xa5);
+        st.put_superblock(&b);
+    }
+    // The backup's own look takes it for unfinished: the known fault, W6/N11.
+    assert_eq!(lab.look(false).unwrap().state(), &State::Stopped);
+    let e = lab.scan("ttyv0").unwrap_err();
+    let last = e.lines().last().unwrap();
+    assert!(
+        last.contains("partition 4 can't be read; it may hold backups"),
+        "{e}"
+    );
+    assert!(last.len() <= 120, "bko-rescue cuts it there");
+    lab.nothing_written();
+}
+
+#[test]
+fn a_linux_sticks_backups_are_called_that() {
+    let r = Refusal {
+        code: "foreign",
+        why: format!("it holds something else: {LINUX_BACKUPS} (btrfs, 9 GiB)"),
+    };
+    let e = words(&r);
+    let last = e.lines().last().unwrap();
+    assert!(last.contains("a Linux BackOtter stick's") && last.len() <= 120);
+    assert!(!last.contains("isn't BackOtter's"), "{e}");
+}
+
+#[test]
+fn a_backup_says_that_the_older_backups_are_mounted_through_gnop() {
+    let lab = Lab::with_backups();
+    lab.reflash();
+    lab.scan("ttyv0").unwrap();
+    let e = lab.look(false).unwrap_err();
+    assert_eq!(e.code, "mounted");
+    assert!(
+        e.why.contains("older backups") && e.why.contains("run `umount "),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn a_held_lock_may_be_a_look_and_not_a_backup() {
+    assert!(BUSY.contains("or another look for backups") && BUSY.len() <= 120);
 }
 
 #[test]

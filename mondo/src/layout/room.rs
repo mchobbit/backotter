@@ -575,14 +575,22 @@ pub(super) mod tests {
     use super::super::{Found, gather::fixture};
     use super::*;
 
+    const MIB: u64 = 1 << 20;
+    const TIB: u64 = 1 << 40;
+    const EXT4: &str = r#"{"type": "ext4"}"#;
+
     /// The real backup NAME.
     fn real(name: &str) -> Facts {
         super::super::facts::read(&fixture::load(name))
     }
 
-    /// The open point of F with the answers SET, its text and what it leads to.
-    fn point(f: &Facts, set: &[&str]) -> Option<(String, String)> {
-        let v = made(f, set);
+    fn json(text: &str) -> Value {
+        crate::json::parse(text).unwrap()
+    }
+
+    /// The open point of F, its text and what it leads to.
+    fn point(f: &Facts) -> Option<(String, String)> {
+        let v = made(f, &[]);
         let mut open = v.arr_at(&["mondo", "open"]).iter();
         let o = open.find(|o| o.get_str("code") == Some(CODE))?;
         let get = |k| o.get_str(k).unwrap().to_string();
@@ -593,51 +601,963 @@ pub(super) mod tests {
         f.names.sets.insert(vec![dir.into()], n);
     }
 
+    /// The one of ALL that is mounted at AT.
     fn of<'a>(all: &'a [Place], at: &str) -> &'a Place {
         all.iter().find(|p| p.at == at).unwrap()
     }
 
-    /// They are in sets as all other files, and take room below the mount point.
-    #[test]
-    fn what_was_in_mounted_snaps_counts_and_is_a_reason() {
-        let mut f = ubuefi();
-        sets(&mut f, "usr", 700);
-        let why = |f: &Facts| told(&made(f, &[]), CODE, "why").to_string();
-        assert_eq!(point(&f, &[]), None);
-        let snap = "/var/lib/snapd/snaps/core24_1643.snap /snap/core24/1643 squashfs ro,nodev";
-        mount(&mut f, snap);
-        below(&mut f, "snap/core24/1643", 9000);
-        assert_eq!(point(&f, &[]), None);
-        sets(&mut f, "snap/core24/1643", 200);
-        let (what, _) = point(&f, &[]).unwrap();
-        assert!(
-            what.starts_with("the files may not fit on / (ext4 on vda2)"),
-            "{what}"
-        );
-        let snaps = "comes back as files beside the image";
-        assert!(why(&f).contains(snaps));
-        // Not of too many others.
-        f.names.sets.remove(&vec!["snap/core24/1643".to_string()]);
-        sets(&mut f, "usr", 900);
-        f.names.below.remove("snap/core24/1643");
-        assert!(why(&f).contains(WHY) && !why(&f).contains(snaps));
+    /// What F's layout has at `/`.
+    fn root(f: &Facts) -> Place {
+        of(&places(f, &made(f, &[])), "/").clone()
     }
+
+    /// V's value at the JSON pointer PATH, to change it.
+    fn at_mut<'a>(v: &'a mut Value, path: &str) -> &'a mut Value {
+        let steps: Vec<&str> = path.split('/').skip(1).collect();
+        v.at_mut(&steps).unwrap()
+    }
+
+    /// Adds ONE to the list that V has at PATH.
+    fn push(v: &mut Value, path: &str, one: Value) {
+        at_mut(v, path).as_array_mut().unwrap().push(one);
+    }
+
+    /// `vda1` and `vda2`, of 10000 MiB each and with CONTENT, and what is mounted of them:
+    /// fstab's lines and what the user mounted by hand, each as (AT, DEVICE).
+    fn two(content: &str, fstab: &[(&str, &str)], by_hand: &[(&str, &str)]) -> Value {
+        // autorewritten
+        let part =
+            |n| format!(r#"{{"name": "vda{n}", "sectors": 20480000, "content": {content}}}"#);
+        let list = |all: &[(&str, &str)], keys: [&str; 2]| {
+            let one = |(at, device): &(&str, &str)| {
+                Obj::new().set(keys[0], *at).set(keys[1], *device).build()
+            };
+            Value::Arr(all.iter().map(one).collect())
+        };
+        let disks = format!(
+            r#"[{{"name": "vda", "logical_sector_size": 512, "partitions": [{}, {}]}}]"#,
+            part(1),
+            part(2)
+        );
+        let storage = Obj::new()
+            .set("disks", json(&disks))
+            .set("fstab", list(fstab, ["file", "resolves_to"]))
+            .set("backup_sources", list(by_hand, ["path", "device"]));
+        Obj::new().set("storage", storage).build()
+    }
+
+    // What is said of one file system.
+
+    /// What the restored elementary8 had, by its record: all, and the files alone.  And
+    /// two that never were.
+    #[test]
+    fn how_full_it_gets_is_told_with_what_to_do() {
+        // autorewritten
+        let place = root(&real("elementary8"));
+        let fill = |likely, least| Fill {
+            place: place.clone(),
+            need: Need {
+                likely,
+                least,
+                most: likely,
+                ..Need::default()
+            },
+        };
+        for (likely, least, text, fits) in [
+            (
+                13_396_553_728,
+                13_247_111_168,
+                "12.5 GiB, and it holds 11.4 GiB: they don't fit",
+                "no",
+            ),
+            (
+                12_000_000_000,
+                12_000_000_000,
+                "11.2 GiB, and it holds 11.4 GiB: that is too close to say whether they fit",
+                "unsure",
+            ),
+            (
+                11_000_000_000,
+                11_000_000_000,
+                "10.2 GiB, and it holds 11.4 GiB: they fit",
+                "yes",
+            ),
+        ] {
+            let f = fill(likely, least);
+            let start = "/ (ext4 on data/root): the files take about ";
+            assert_eq!(f.text(), format!("{start}{text}"));
+            assert_eq!(f.remedy().is_some(), fits != "yes");
+            let doc = f.json();
+            assert_eq!(doc.get_str("fits"), Some(fits));
+            assert_eq!(doc.get_u64("needs_bytes"), Some(likely));
+            assert_eq!(doc.get_u64("needs_at_least_bytes"), Some(least));
+            assert_eq!(doc.get_u64("holds_bytes"), Some(12_263_636_992));
+            assert_eq!(doc.get_str("mounted_at"), Some("/"));
+            assert_eq!(doc.get_str("fit"), Some("vda=fill-lv"));
+            assert_eq!(doc.get_str("remedy"), f.remedy().as_deref());
+        }
+        let want = "restore onto a disk that is at least 2 GiB larger than the old one, with `--fit \
+                    vda=fill-lv` in each `bko-holt load` command: / gets the new room";
+        assert_eq!(fill(13_396_553_728, 13_247_111_168).remedy().unwrap(), want);
+    }
+
+    /// Where only what directories and attributes can take is too much, and where the
+    /// inodes are.
+    #[test]
+    fn what_else_can_be_too_little_is_told_too() {
+        // autorewritten
+        let place = root(&real("elementary8"));
+        let files = place.holds.files;
+        let need = Need {
+            likely: 11_000_000_000,
+            least: 11_000_000_000,
+            most: 12_000_000_000,
+            files,
+            least_files: files,
+        };
+        let fill = |need| Fill {
+            place: place.clone(),
+            need,
+        };
+        let close = fill(need);
+        let text = "/ (ext4 on data/root): the files take about 10.2 GiB, and up to 11.2 GiB \
+                    with their directories and attributes, and it holds 11.4 GiB: that is too \
+                    close to say whether they fit";
+        assert_eq!(close.text(), text);
+        assert!(close.remedy().unwrap().contains("at least 1 GiB"));
+        let doc = close.json();
+        assert_eq!(doc.get_u64("needs_at_most_bytes"), Some(12_000_000_000));
+        assert_eq!(doc.get_u64("needs_inodes"), Some(files));
+        assert_eq!(doc.get_u64("holds_inodes"), Some(files));
+
+        // One more is too close, and so many more are too many.
+        let with = |files| {
+            fill(Need {
+                files,
+                least_files: files,
+                most: need.likely,
+                ..need
+            })
+        };
+        assert_eq!(with(files).fits(), Fits::Yes);
+        for (more, fits, end) in [
+            (
+                files + 1,
+                Fits::Unsure,
+                "that is too close to say whether they fit",
+            ),
+            (place.holds.most_files + 1, Fits::No, "they don't fit"),
+        ] {
+            let fill = with(more);
+            assert_eq!(fill.fits(), fits);
+            let want = format!(
+                "/ (ext4 on data/root): the files take about 10.2 GiB, and it holds 11.4 GiB.  \
+                 They are {more} files, directories and links, and it has about {files} inodes: \
+                 {end}"
+            );
+            assert_eq!(fill.text(), want);
+            assert_eq!(fill.remedy(), Some(more_inodes("/", more)));
+        }
+        // They come first, also where the bytes don't fit.
+        let both = fill(Need {
+            likely: TIB,
+            least: TIB,
+            files: files + 1,
+            ..need
+        });
+        assert_eq!(both.remedy(), Some(more_inodes("/", files + 1)));
+    }
+
+    /// A name can come from the backup: a line for the user has nothing in it that moves the
+    /// cursor.  The JSON has it as it is, and every key even where there is no value.
+    #[test]
+    fn odd_names_are_plain_in_the_text_and_whole_in_the_json() {
+        // autorewritten
+        let holds = Holds {
+            bytes: 0,
+            most: u64::MAX,
+            files: u64::MAX,
+            most_files: u64::MAX,
+        };
+        let mut place = Place {
+            at: "/a\tb".into(),
+            also: vec!["/c\td".into()],
+            called: "ext4 on e\tf".into(),
+            volume: Volume::new("ext4", 4096),
+            holds,
+            used: None,
+            fit: Some("g\th=fill".into()),
+        };
+        assert_eq!(place.named(), "/a?b and /c?d (ext4 on e?f)");
+        let want = "restore onto a larger disk, with `--fit g?h=fill` in each `bko-holt load` \
+                    command: /a?b and /c?d gets the new room";
+        assert_eq!(place.remedy(None), want);
+        let doc = |place: &Place| {
+            let need = Need::default();
+            let place = place.clone();
+            Fill { place, need }.json().compact()
+        };
+        let want = json(
+            r#"{"mounted_at": "/a\tb", "also_mounted_at": ["/c\td"], "on": "ext4 on e\tf",
+                "needs_bytes": 0, "needs_at_least_bytes": 0, "needs_at_most_bytes": 0,
+                "holds_bytes": 0, "needs_inodes": 0, "holds_inodes": null, "fits": "yes",
+                "fit": "g\th=fill", "remedy": null}"#,
+        );
+        assert_eq!(doc(&place), want.compact());
+        place.fit = None;
+        assert!(json(&doc(&place)).get("fit").unwrap().is_null());
+        let want = "a larger disk alone doesn't help /a?b and /c?d: bko-mondo knows no `--fit` that \
+                    makes it larger.  The files can be restored by themselves: mount a larger, \
+                    empty file system, and give its mount point to `bko-mondo unpack --target \
+                    DIR`, without --layout";
+        assert_eq!(place.remedy(Some(GIB)), want);
+    }
+
+    #[test]
+    fn a_tenth_more_inodes_than_files_are_asked_for() {
+        let want = "a larger disk alone doesn't help: /srv needs a file system with more inodes.  \
+                    The files can be restored by themselves: make a file system that is large \
+                    enough and has at least 1100 inodes (for ext4 `mkfs.ext4 -N 1100`), mount it, \
+                    and give its mount point to `bko-mondo unpack --target DIR`, without --layout";
+        assert_eq!(more_inodes("/srv", 1000), want);
+        assert!(more_inodes("/", u64::MAX).contains(&format!("-N {}`", u64::MAX)));
+    }
+
+    #[test]
+    fn a_disk_that_is_larger_by_the_gain_is_enough() {
+        // autorewritten
+        let need = |likely| Need {
+            likely,
+            least: likely,
+            most: likely + likely / 50,
+            ..Need::default()
+        };
+        let (ext4, btrfs) = (Volume::new("ext4", 4096), Volume::new("btrfs", 4096));
+        // Of elementary8.
+        assert_eq!(gain(need(13_396_553_728), 12_263_636_992, &ext4), 2 * GIB);
+        for likely in [1, GIB, 50 * GIB - 1, 50 * GIB, 7000 * GIB + 5] {
+            for old in [likely, likely - likely / 7, likely / 3] {
+                // Of new room the file system takes some for itself.
+                let new = old + gain(need(likely), old, &ext4) / 1000 * 984;
+                // A btrfs keeps an eighth of it.
+                let more = gain(need(likely), old, &btrfs);
+                let on_btrfs = old + more - btrfs.kept(more);
+                for (bytes, most) in [(new, new), (on_btrfs, u64::MAX)] {
+                    let holds = Holds {
+                        bytes,
+                        most,
+                        files: 0,
+                        most_files: 0,
+                    };
+                    assert_eq!(need(likely).fits(holds), Fits::Yes, "{likely} {holds:?}");
+                }
+            }
+        }
+        // Even for nothing it is one GiB, and what is likely counts where it is more.
+        assert_eq!(gain(Need::default(), 0, &ext4), GIB);
+        let likely = Need {
+            likely: 100 * GIB,
+            ..Need::default()
+        };
+        // 100, a 20th or a 7th of them, and 4 % of the whole.
+        assert_eq!(gain(likely, 0, &ext4), 109 * GIB);
+        assert_eq!(gain(likely, 0, &btrfs), 119 * GIB);
+    }
+
+    // Which there are.
+
+    #[test]
+    fn of_two_on_one_place_the_later_one_is_seen() {
+        // autorewritten
+        let on = |fstab: &[(&str, &str)], by_hand: &[(&str, &str)]| -> Vec<String> {
+            let all = places(&Facts::default(), &two(EXT4, fstab, by_hand));
+            all.iter().map(Place::named).collect()
+        };
+        let (first, second) = (["/srv (ext4 on vda1)"], ["/srv (ext4 on vda2)"]);
+        assert_eq!(on(&[("/srv", "vda1"), ("/srv", "vda2")], &[]), second);
+        assert_eq!(on(&[("/srv", "vda2"), ("/srv", "vda1")], &[]), first);
+        // fstab's comes after what was mounted by hand.
+        assert_eq!(on(&[("/srv", "vda2")], &[("/srv", "vda1")]), second);
+        assert_eq!(on(&[("/srv", "vda1")], &[("/srv", "vda2")]), first);
+        // A slash more is no other place, and is kept.
+        let slash = on(&[("/srv/", "vda2")], &[("/srv", "vda1")]);
+        assert_eq!(slash, ["/srv/ (ext4 on vda2)"]);
+        // What isn't there hides nothing.
+        assert_eq!(on(&[("/srv", "vda1"), ("/srv", "vda9")], &[]), first);
+        assert_eq!(on(&[("none", "vda1"), ("srv", "vda2")], &[]), [""; 0]);
+    }
+
+    /// Its room is there once, whatever is in either place.
+    #[test]
+    fn what_is_mounted_twice_is_one_place() {
+        // autorewritten
+        let mut f = deb();
+        let mut v = made(&f, &[]);
+        let lines = at(&v, "/storage/fstab").as_array().unwrap().iter();
+        let mut root = lines.filter(|l| l.get_str("file") == Some("/"));
+        let mut again = root.next().unwrap().clone();
+        set(&mut again, "/file", "/srv/x");
+        push(&mut v, "/storage/fstab", again);
+        let all = places(&f, &v);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].named(), "/ and /srv/x (ext4 on vda3)");
+        assert!(all[0].volume.has(b"") && all[0].volume.has(b"srv/x"));
+        let names = &mut f.names;
+        names.sets = [(vec![String::new(), "srv/x".to_string()], 3)].into();
+        let volumes: Vec<&Volume> = all.iter().map(|p| &p.volume).collect();
+        assert_eq!(rough(names, &volumes), [3 * PER_SET, 0]);
+        let mut fill = Fill {
+            place: all[0].clone(),
+            need: Need::default(),
+        };
+        let doc = fill.json();
+        let also = doc.arr_at(&["also_mounted_at"]).iter();
+        assert_eq!(
+            also.map(Value::as_str).collect::<Vec<_>>(),
+            [Some("/srv/x")]
+        );
+        fill.need.files = 10_000_000;
+        let want = more_inodes("/ and /srv/x", 10_000_000);
+        assert_eq!(fill.remedy(), Some(want));
+    }
+
+    /// The root is the first, whatever comes first in fstab.  The others go by their bytes, in
+    /// which `-` is before `/`.
+    #[test]
+    fn they_are_in_the_order_of_their_paths() {
+        // autorewritten
+        let lines = [
+            ("/a/b", "vda1"),
+            ("/a-b", "vda1"),
+            ("/x", "vda2"),
+            ("/", "vda2"),
+        ];
+        let all = places(&Facts::default(), &two(EXT4, &lines, &[]));
+        let named: Vec<String> = all.iter().map(Place::named).collect();
+        let want = ["/ and /x (ext4 on vda2)", "/a-b and /a/b (ext4 on vda1)"];
+        assert_eq!(named, want);
+    }
+
+    /// bko-holt doesn't mount a `noauto` line where the layout says what was mounted, and
+    /// this wasn't.
+    #[test]
+    fn a_line_that_is_not_mounted_is_no_place() {
+        let lines = [("/", "vda1"), ("/srv", "vda2")];
+        for (by_hand, want) in [(&[("/", "vda1")][..], 1), (&[], 2)] {
+            let mut v = two(EXT4, &lines, by_hand);
+            at_mut(&mut v, "/storage/fstab/1").put("options", "noauto");
+            assert_eq!(places(&Facts::default(), &v).len(), want);
+        }
+    }
+
+    #[test]
+    fn a_device_has_the_size_that_the_layout_says() {
+        // autorewritten
+        let v = json(
+            r#"{"storage": {
+              "dm_devices": [{"name": "a", "size_bytes": 5}, {"name": "b"}],
+              "disks": [
+                {"logical_sector_size": 512, "partitions": [
+                  {"name": "a", "sectors": 1}, {"name": "b", "sectors": 1}, {"name": "c"},
+                  {"name": "d", "sectors": 18446744073709551615}, {"name": "e", "sectors": 3}]},
+                {"logical_sector_size": 4096, "partitions": [
+                  {"name": "c", "sectors": 2}, {"name": "d", "sectors": 3}, {"name": "e", "sectors": 4}]}
+            ]}}"#,
+        );
+        let size = |name| device(&v, name).map(|(_, bytes)| bytes);
+        // A volume comes before a partition of the same name, even one without a size.
+        assert_eq!((size("a"), size("b")), (Some(5), None));
+        // A partition without a size, or with one that can't be, is passed over.
+        assert_eq!((size("c"), size("d")), (Some(2 * 4096), Some(3 * 4096)));
+        assert_eq!((size("e"), size("f")), (Some(3 * 512), None));
+    }
+
+    #[test]
+    fn a_place_is_as_large_as_df_says_or_a_little_less_than_its_device() {
+        // autorewritten
+        let mut f = ubuefi();
+        let v = made(&f, &[]);
+        let before = root(&f);
+        let bytes = device(&v, "vda2").unwrap().1;
+        let mut with = |total, used| {
+            f.df = Found::Here(Vec::new());
+            free(&mut f, "/dev/vda2", "/", total, used, 10);
+            of(&places(&f, &v), "/").clone()
+        };
+        let kib = bytes / 1024 / 100 * 97;
+        let by_df = with(kib, 5000);
+        // But for the 16 MiB that an ext4 keeps for itself.
+        assert_eq!(by_df.holds.bytes, kib * 1024 - 16 * MIB);
+        assert_eq!(by_df.holds.most, kib * 1024);
+        assert_eq!(by_df.used, Some(5000 << 10));
+        // Another size than the file system has by now, or one that can't be.
+        for (total, used) in [(bytes / 1024 / 2, 5), (bytes / 1024 + 1, 5), (99, 100)] {
+            let without = with(total, used);
+            // Its journal has 64 MiB, and an inode 256 bytes.
+            let own = 64 * MIB + 999_744 * 256;
+            let own = own + bytes / 100 + MIB + 16 * MIB;
+            assert_eq!(without.holds.bytes, bytes - own, "{total} {used}");
+            assert_eq!((without.holds.most, without.used), (bytes, None));
+            assert_eq!((&without.at, &without.fit), (&before.at, &before.fit));
+        }
+    }
+
+    /// The last row of a place that can be is the one that counts, if its size is right: at
+    /// least 85 % of the device, and no more than all of it.
+    #[test]
+    fn a_row_of_df_must_be_of_this_file_system() {
+        // autorewritten
+        const ALL: u64 = 10_000 << 10;
+        const LEAST: u64 = 8500 << 10;
+        let v = two(EXT4, &[("/srv", "vda1")], &[]);
+        for (rows, want) in [
+            (&[(ALL, 1)][..], Some((ALL, 1))),
+            (&[(ALL + 1, 1)], None),
+            (&[(LEAST, 1)], Some((LEAST, 1))),
+            (&[(LEAST - 1, 1)], None),
+            (&[(ALL, 1), (LEAST, 2)], Some((LEAST, 2))),
+            // More in use than there is.
+            (&[(ALL, 1), (LEAST, LEAST + 1)], Some((ALL, 1))),
+            (&[(ALL, 1), (LEAST, LEAST)], Some((LEAST, LEAST))),
+            // It was mounted over, by another one.
+            (&[(ALL, 1), (LEAST - 1, 2)], None),
+        ] {
+            let mut f = Facts::default();
+            for (total, used) in rows {
+                free(&mut f, "/dev/vda1", "/srv", *total, *used, 0);
+            }
+            free(&mut f, "/dev/vda1", "/srv/", LEAST, 3, 0);
+            let p = places(&f, &v).swap_remove(0);
+            let bytes = want.map(|(total, used)| (total << 10, used << 10));
+            assert_eq!(p.used, bytes.map(|b| b.1), "{rows:?}");
+            assert_eq!(p.holds.most, bytes.map_or(ALL << 10, |b| b.0), "{rows:?}");
+        }
+    }
+
+    /// `/` and `/home` are subvolumes of one btrfs, and have its room once; what was
+    /// mounted by hand too.
+    #[test]
+    fn a_btrfs_is_one_place_whatever_is_mounted_of_it() {
+        // autorewritten
+        let mut f = on_btrfs(&[
+            ("/", "subvol=@", "subvolid=256,subvol=/@"),
+            ("/home", "subvol=@home", "subvolid=257,subvol=/@home"),
+            ("/srv/x", "", "subvolid=258,subvol=/@x"),
+        ]);
+        let v = made(&f, &[]);
+        let all = places(&f, &v);
+        let whole = of(&all, "/").clone();
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!(whole.also, ["/home", "/srv/x"]);
+        assert_eq!(whole.called, "btrfs on vda3");
+        let total = 13_775_872 * 1024;
+        assert_eq!(whole.holds.bytes, total - total / 8);
+        // It can hold more than it shows.
+        assert_eq!((whole.holds.most, whole.holds.files), (u64::MAX, u64::MAX));
+        assert_eq!(whole.fit.as_deref(), Some("vda=fill"));
+        assert_eq!(whole.used, Some(1_932_948 << 10));
+        // Twice as much for all data.
+        let rows = here(&mut f.df).iter_mut();
+        rows.filter(|d| d.device == "/dev/vda3")
+            .for_each(|d| d.total /= 2);
+        assert_eq!(root(&f).holds.bytes, total / 2 - total / 16);
+        // Without `df` it goes by the layout.
+        here(&mut f.df).clear();
+        assert_eq!(of(&places(&f, &v), "/").holds.bytes, whole.holds.bytes);
+
+        // Never a `No`, and never a `Yes` that isn't sure.
+        let fill = |likely, most| Fill {
+            place: whole.clone(),
+            need: Need {
+                likely,
+                least: likely,
+                most,
+                ..Need::default()
+            },
+        };
+        assert_eq!(fill(5 * GIB, 6 * GIB).fits(), Fits::Yes);
+        assert_eq!(fill(10 * GIB, 12 * GIB).fits(), Fits::Unsure);
+        let much = fill(50 * GIB, 60 * GIB);
+        assert_eq!(much.fits(), Fits::Unsure);
+        let end = "and it holds 11.5 GiB: whether they fit can't be told beforehand";
+        assert!(much.text().ends_with(end), "{}", much.text());
+        assert!(much.remedy().unwrap().contains("`--fit vda=fill`"));
+    }
+
+    /// One that has all data twice on its one device has half the room.  Two copies on two
+    /// devices are another thing.
+    #[test]
+    fn a_btrfs_with_all_data_twice_has_half_the_room() {
+        // autorewritten
+        let own = r#"{"type": "btrfs", "uuid": "u"}"#;
+        let nameless = r#"{"type": "btrfs"}"#;
+        // It keeps an eighth.
+        let (whole, half) = (8750 * MIB, 4375 * MIB);
+        for (content, listed, want) in [
+            (own, r#""uuid": "u", "data": ["single"]"#, whole),
+            (own, r#""uuid": "u", "data": ["dup"]"#, half),
+            (own, r#""uuid": "u", "data": ["single", "dup"]"#, half),
+            (own, r#""uuid": "u", "data": ["raid1"]"#, whole),
+            (own, r#""uuid": "x", "data": ["dup"]"#, whole),
+            (own, r#""data": ["dup"]"#, whole),
+            (nameless, r#""data": ["dup"]"#, whole),
+        ] {
+            let mut v = two(content, &[("/", "vda1")], &[]);
+            let mut one = json(&format!("{{{listed}}}"));
+            let data = one.get("data").unwrap().clone();
+            one.put("allocation_profiles", Obj::new().set("data", data));
+            at_mut(&mut v, "/storage").put("btrfs", vec![one]);
+            let all = places(&Facts::default(), &v);
+            assert_eq!(all[0].holds.bytes, want, "{content} {listed}");
+        }
+    }
+
+    // What they hold.
+
+    #[test]
+    fn a_volume_is_as_its_content_says() {
+        // autorewritten
+        let of = |f: &Facts, at: &str| of(&places(f, &made(f, &[])), at).volume.clone();
+        let esp = of(&ubuefi(), "/boot/efi");
+        assert_eq!((esp.kind.as_str(), esp.block), ("vfat", 4096));
+        let xfs = of(&rlvm(), "/");
+        assert_eq!((xfs.kind.as_str(), xfs.inode), ("xfs", 512));
+        // Of its whole device, as mkfs.xfs has it, 25 % can be inodes.
+        let bytes = 3_511_296 * 4096;
+        assert_eq!(root(&rlvm()).holds.files, bytes / 100 * 25 / 512);
+        let ext4 = of(&deb(), "/");
+        assert_eq!((ext4.block, ext4.inode), (4096, 256));
+        assert!(!ext4.map && !ext4.packs);
+        assert!(of(&real("devuan6"), "/").map);
+
+        let volume = |kind, content| volume_of(kind, &json(content), "/x/");
+        for (content, want) in [
+            (r#"{"inode_size": 1024}"#, (1024, 1024)),
+            ("{}", (512, 256)),
+        ] {
+            let v = volume("xfs", content);
+            assert_eq!((v.inode, v.inode_least), want);
+        }
+        // An ext4 that was an ext3 once finds its blocks as that does.
+        let v = volume("ext4", r#"{"features": ["has_journal", "inline_data"]}"#);
+        assert!(v.map && v.packs && v.has(b"x"));
+        // Where nobody says what it has, it is as they are made.
+        assert!(!volume("ext4", "{}").map && volume("ext3", "{}").map);
+        for (content, block) in [
+            (r#"{"sectors_per_cluster": 16}"#, 8192),
+            (r#"{"sectors_per_cluster": 16, "block_size": 1024}"#, 1024),
+            (r#"{"block_size": 0}"#, 1),
+            ("{}", 4096),
+        ] {
+            assert_eq!(volume("vfat", content).block, block, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_file_system_has_so_many_inodes() {
+        // autorewritten
+        for (kind, content, bytes, want) in [
+            ("ext4", r#"{"inodes": 65536}"#, 1, (65_524, 66_846)),
+            ("ext4", "{}", 400 * MIB, (101_364, u64::MAX)),
+            // It is by the device that mke2fs decides, not by what is left of it.
+            ("ext4", "{}", GIB / 2 - 1, (129_749, u64::MAX)),
+            ("ext4", "{}", GIB / 2, (32_429, u64::MAX)),
+            ("ext2", "{}", GIB, (64_869, u64::MAX)),
+            ("ext3", "{}", 4 * TIB - 1, (265_751_089, u64::MAX)),
+            ("ext4", "{}", 4 * TIB, (132_875_539, u64::MAX)),
+            ("ext4", "{}", 5 * TIB, (166_094_427, u64::MAX)),
+            ("ext4", "{}", 16 * TIB - 1, (531_502_190, u64::MAX)),
+            ("ext4", "{}", 16 * TIB, (265_751_090, u64::MAX)),
+            ("ext4", "{}", 20 * TIB, (332_188_865, u64::MAX)),
+            ("xfs", "{}", 100 * 512, (25, u64::MAX)),
+            ("xfs", "{}", TIB - 1, (TIB / 100 * 25 / 512, u64::MAX)),
+            ("xfs", "{}", TIB, (TIB / 100 * 5 / 512, u64::MAX)),
+            (
+                "xfs",
+                "{}",
+                50 * TIB - 1,
+                ((TIB / 2 - 1) * 5 / 512, u64::MAX),
+            ),
+            ("xfs", "{}", 50 * TIB, (TIB / 2 / 512, u64::MAX)),
+            (
+                "xfs",
+                r#"{"inode_size": 1024}"#,
+                100 * TIB,
+                (TIB / 1024, u64::MAX),
+            ),
+            // That can't be, and is no reason to stop.
+            ("xfs", r#"{"inode_size": 0}"#, 100, (25, u64::MAX)),
+            ("vfat", "{}", GIB, (u64::MAX, u64::MAX)),
+            ("btrfs", "{}", GIB, (u64::MAX, u64::MAX)),
+        ] {
+            let got = inodes_of(kind, &json(content), bytes);
+            assert_eq!(got, want, "{kind} {content} {bytes}");
+        }
+    }
+
+    #[test]
+    fn a_journal_is_as_large_as_mke2fs_makes_it() {
+        // autorewritten
+        for (blocks, want) in [
+            (2047, 0),
+            (2048, 1024),
+            (32_767, 1024),
+            (32_768, 4096),
+            (262_143, 4096),
+            (262_144, 8192),
+            (524_287, 8192),
+            (524_288, 16_384),
+            (3_443_968, 16_384),
+            ((4 << 20) - 1, 16_384),
+            (4 << 20, 32_768),
+            ((8 << 20) - 1, 32_768),
+            (8 << 20, 65_536),
+            (13_107_200, 65_536),
+            (16 << 20, 131_072),
+            ((32 << 20) - 1, 131_072),
+            (32 << 20, 262_144),
+            (52_428_800, 262_144),
+        ] {
+            assert_eq!(journal(blocks), want, "{blocks}");
+        }
+    }
+
+    /// What a new one of a KIND holds.
+    fn holds(kind: &str, content: &str, bytes: u64, total: Option<u64>) -> u64 {
+        let content = json(content);
+        new_holds(&volume_of(kind, &content, "/"), &content, bytes, total)
+    }
+
+    /// A journal is counted where there is one, or where nobody says.
+    #[test]
+    fn what_a_new_ext_keeps_goes_by_its_features() {
+        // autorewritten
+        let new =
+            |kind, features| holds(kind, &format!(r#"{{"features": {features}}}"#), GIB, None);
+        let without = new("ext4", r#"["extent"]"#);
+        for features in ["[]", "null", r#"["has_journal", "extent"]"#] {
+            let less = without - new("ext4", features);
+            // 32 MiB, but for the 2 % of it that weren't taken off.
+            assert!((31 * MIB..=32 * MIB).contains(&less), "{features}: {less}");
+        }
+        assert!(new("ext2", "[]") > new("ext3", "[]") + 31 * MIB);
+
+        // With extents it keeps 16 MiB, and else room for lost+found.
+        for (kind, features, kept) in [
+            ("ext2", "[]", 1),
+            ("ext3", r#"["has_journal"]"#, 1),
+            ("ext4", r#"["has_journal"]"#, 1),
+            ("ext4", r#"["has_journal", "extent"]"#, 16),
+        ] {
+            let content = format!(r#"{{"features": {features}, "inodes": 65536}}"#);
+            let of = |total| holds(kind, &content, GIB, Some(total));
+            assert_eq!(of(900 * MIB), (900 - kept) * MIB, "{kind} {features}");
+            // `df` is believed up to what the journal and 16 MiB of inodes leave.
+            let journal = if kind == "ext2" { 0 } else { 32 };
+            let left = (1024 - 16 - journal) * MIB;
+            assert_eq!(of(left), left - kept * MIB, "{kind} {features}");
+            let by_device = left - GIB / 100 - MIB;
+            assert_eq!(of(left + 1), by_device - kept * MIB, "{kind} {features}");
+        }
+    }
+
+    /// An XFS's log grows with its device, and its trees with smaller blocks.
+    #[test]
+    fn what_a_new_xfs_keeps_goes_by_its_size_and_its_blocks() {
+        // autorewritten
+        // 1 TiB, with a log of 512 MiB, 2 % for the trees, 32 MiB and 5 MiB.
+        let all = TIB - GIB / 2;
+        let kept = all / 1000 * 20 + 37 * MIB;
+        assert_eq!(holds("xfs", "{}", TIB, None), all - kept);
+        // `df` doesn't tell of the log.
+        assert_eq!(holds("xfs", "{}", TIB, Some(TIB)), all - kept);
+        // With the largest blocks 1.3 %, and 8192 of them.
+        let kept = all / 1000 * 13 + 517 * MIB;
+        assert_eq!(
+            holds("xfs", r#"{"block_size": 65536}"#, TIB, None),
+            all - kept
+        );
+        // The log has 2660 blocks at least.
+        let all = 10 * GIB - 2660 * 65_536;
+        let kept = all / 1000 * 13 + all / 20 + 5 * MIB;
+        let content = r#"{"block_size": 65536}"#;
+        assert_eq!(holds("xfs", content, 10 * GIB, None), all - kept);
+    }
+
+    /// The real ones: what `df` had in all is more than there is for files.
+    #[test]
+    fn an_f2fs_and_a_nilfs2_keep_some_for_their_cleaners() {
+        // autorewritten
+        for (kind, kib, less) in [
+            // 6727 segments, of which mkfs.f2fs keeps some 130, and 3 % for its tables.
+            (
+                "f2fs",
+                13_773_824,
+                131 * 2 * MIB + 27_551_744 * 512 / 100 * 3,
+            ),
+            ("nilfs2", 13_770_748, 13_770_748 * 1024 / 100 * 8),
+        ] {
+            let mut f = deb();
+            root_is(&mut f, kind, "rw");
+            let root = root(&f);
+            assert_eq!(root.holds.bytes, kib * 1024 - less, "{kind}");
+            // No file takes less there than its blocks.
+            assert_eq!(root.holds.most, kib * 1024, "{kind}");
+            assert_eq!(root.fit.as_deref(), Some("vda=fill"), "{kind}");
+        }
+    }
+
+    /// What mke2fs 1.47.2, mkfs.xfs 6.13.0 and mkfs.fat made on files of these sizes, by
+    /// `statfs`, in KiB: the device, the whole and what was free.  Of what an ext4 says is
+    /// free its last 2 % or 16 MiB can't be written to; one large file took the last column,
+    /// in whole MiB.  A 0 is a number that nobody has.
+    const MADE: &str = "
+        kind inode   inodes block     device      total       free     took
+        xfs    512        0  4096     307200     241664     221360   221248
+        xfs    512        0  4096     409600     344064     316692        0
+        xfs    512        0  4096     524288     458752     423440   422912
+        xfs    512        0  4096    1048576     983040     931112   930816
+        xfs    512        0  4096    2097152    2031616    1959628  1958976
+        xfs    512        0  4096    5242880    5177344    5045112  5044672
+        xfs    512        0  4096   14680064   14614528   14301592        0
+        xfs    512        0  4096   52428800   52363264   51327552        0
+        xfs    512        0  4096  943718400  943257600  925163532        0
+        xfs    512        0  4096 2147483648 2146435072 2105303188        0
+        xfs    512        0  1024     307200     241664     213675        0
+        xfs    512        0  1024    1048576     983040     894632        0
+        xfs    512        0  1024   52428800   52363264   48088227        0
+        xfs    512        0  2048    5242880    5177344    4960334        0
+        xfs    512        0 16384    1048576     983040     917328        0
+        xfs    512        0 16384   52428800   52363264   51579024        0
+        xfs    512        0 32768    1048576     965216     899424        0
+        xfs    512        0 65536    5242880    5078400    4754560        0
+        ext4   256    16384  1024      65536      56037      55991    54272
+        ext4   256    16384  4096      65536      57300      57148        0
+        ext4   256    76912  1024     307200     277623     277534   273408
+        ext4   256    32768  4096     524288     498900     498748   487424
+        ext4   256    65536  4096    1048576     996780     996500   979968
+        ext4   256   400192  4096    1048576     910976     910696        0
+        ext4   256   131072  4096    2097152    1992552    1992016  1975296
+        ext4   256   327680  4096    5242880    5074592    5073288  5056512
+        ext4   512   327680  4096    5242880    4992672    4991372        0
+        ext4   256   917504  1024   14680064   14376032   14375506        0
+        ext4   256 13107200  4096  209715200  205314024  205311948        0
+        ext3   256    62464  4096     999424     966120     966076        0
+        ext2   256    32768  4096     524288     515668     515644   515072
+        vfat     0        0   512     524288     516204     516203        0
+        vfat     0        0  4096     307200     306572     306568        0
+        vfat     0        0  2048     102400     102182     102182        0";
+
+    #[test]
+    fn a_new_file_system_holds_at_least_so_much() {
+        // autorewritten
+        let mut rows = 0;
+        for row in MADE.trim().lines().skip(1) {
+            let (kind, numbers) = row.trim().split_once(' ').unwrap();
+            let numbers = numbers.split_whitespace().map(|n| n.parse().unwrap());
+            let numbers: Vec<u64> = numbers.collect();
+            let [inode, inodes, block, device, total, free, took] = numbers[..] else {
+                panic!("{row}");
+            };
+            let mut content = Obj::new()
+                .set("block_size", block)
+                .set("inode_size", inode)
+                .set_some("inodes", Some(inodes).filter(|n| *n > 0));
+            match kind {
+                "ext4" => content.put("features", vec!["has_journal", "extent"]),
+                "ext3" => content.put("features", vec!["has_journal"]),
+                _ => {}
+            }
+            let content = content.build();
+            let v = volume_of(kind, &content, "/");
+            // The old one by `df`, the same with a journal that an older mkfs made
+            // smaller, and none.
+            for df in [Some(total), Some((total + 50_000).min(device)), None] {
+                let holds = new_holds(&v, &content, device * 1024, df.map(|t| t * 1024));
+                let holds = holds / 1024;
+                let full = holds / 103 * 100; // with this `Need::fits` says yes
+                let of_it = df.is_none_or(|t| t == total);
+                let sure = if of_it { holds } else { full };
+                assert!(sure <= free, "{row}, {df:?}: {sure}");
+                assert!(took == 0 || full <= took, "{row}, {df:?}: {full}");
+                // Nor is it so little that a restore that fits is called too close.
+                let least = free - free / 100 * 4 - 5000;
+                assert!(holds >= least, "{row}, {df:?}: {holds}");
+            }
+            rows += 1;
+        }
+        assert_eq!(rows, 34);
+    }
+
+    // What makes them larger.
+
+    const PARTS: &str = "/storage/disks/0/partitions";
+    const VG: &str = "/storage/lvm/volume_groups/0";
+    /// The volume `root` in it.
+    const LV: &str = "/storage/lvm/volume_groups/0/logical_volumes/1";
+
+    fn changed(v: &Value, change: fn(&mut Value)) -> Value {
+        let mut v = v.clone();
+        change(&mut v);
+        v
+    }
+
+    /// Layouts, and the word for the file system at `/`.  They are bko-holt's to say:
+    /// each was put to `fit_each` in holt/src/load/fit.rs, with a disk 8 GiB larger.
+    pub(crate) fn fits() -> Vec<(&'static str, Value, Option<&'static str>)> {
+        // autorewritten
+        let (deb, lvm) = (made(&deb(), &[]), made(&rlvm(), &[]));
+        assert_eq!(at(&lvm, &format!("{LV}/name")).as_str(), Some("root"));
+        let none = |name, v: &Value, change| (name, changed(v, change), None);
+        vec![
+            ("a partition", deb.clone(), Some("vda=fill")),
+            ("a volume", lvm.clone(), Some("vda=fill-lv")),
+            none("one block less than its device", &deb, |v| {
+                let path = format!("{PARTS}/2/content/blocks");
+                let n = at(v, &path).as_u64().unwrap();
+                set(v, &path, n - 1);
+            }),
+            none("not the largest", &deb, |v| {
+                let n = at(v, &format!("{PARTS}/2/sectors")).as_u64().unwrap();
+                set(v, &format!("{PARTS}/1/sectors"), n + 8);
+            }),
+            none("as large as another", &deb, |v| {
+                let n = at(v, &format!("{PARTS}/2/sectors")).clone();
+                set(v, &format!("{PARTS}/1/sectors"), n);
+            }),
+            none("as large as one after it", &deb, |v| {
+                let mut one = at(v, &format!("{PARTS}/2")).clone();
+                set(&mut one, "/name", "vda9");
+                push(v, PARTS, one);
+            }),
+            none("striped", &lvm, |v| {
+                set(v, &format!("{LV}/segments/0/stripe_count"), 2u64);
+            }),
+            none("of another kind", &lvm, |v| {
+                set(v, &format!("{LV}/segments/0/type"), "thin");
+            }),
+            none("with a snapshot", &lvm, |v| {
+                push(
+                    v,
+                    &format!("{VG}/logical_volumes"),
+                    snapshot("root", "swap"),
+                );
+            }),
+            none("on two disks", &lvm, |v| {
+                let path = format!("{VG}/physical_volumes");
+                let one = at(v, &format!("{path}/0")).clone();
+                push(v, &path, one);
+            }),
+        ]
+    }
+
+    /// A volume that is a snapshot of ORIGIN and keeps what changes in COW.
+    fn snapshot(origin: &str, cow: &str) -> Value {
+        json(&format!(
+            r#"{{"name": "s", "segments": [{{"type": "snapshot", "origin": "{origin}",
+                "cow_store": "{cow}", "extent_count": 1}}]}}"#
+        ))
+    }
+
+    /// The word for the volume `root` of V, mounted at AT.
+    fn fit_of_root(v: &Value, at: &str) -> Option<String> {
+        let mut all = v.arr_at(&["storage", "dm_devices"]).iter();
+        let own = all.find(|d| d.str_at(&["dm", "lv"]) == Some("root"));
+        fit(v, own.unwrap().get_str("name").unwrap(), at)
+    }
+
+    #[test]
+    fn only_words_that_bko_holt_takes_are_named() {
+        for (name, v, want) in fits() {
+            let all = places(&deb(), &v);
+            assert_eq!(of(&all, "/").fit.as_deref(), want, "{name}");
+        }
+        // `fill-lv` grows the root's volume, and no other.
+        let v = made(&rlvm(), &[]);
+        assert_eq!(fit_of_root(&v, "/").as_deref(), Some("vda=fill-lv"));
+        assert_eq!(fit_of_root(&v, "/home"), None);
+    }
+
+    /// What bko-holt may not make larger gets no word.
+    #[test]
+    fn nor_is_there_a_word_where_it_is_not_certain() {
+        // autorewritten
+        let v = made(&deb(), &[]);
+        assert_eq!(fit(&v, "vda3", "/srv").as_deref(), Some("vda=fill"));
+        for kind in ["0x05", "0x0f", "0x85"] {
+            let mut v = v.clone();
+            set(&mut v, &format!("{PARTS}/1/type"), kind);
+            assert_eq!(fit(&v, "vda3", "/"), None, "{kind}");
+        }
+        // It says that it is a volume, but not of what.
+        let mut odd = v.clone();
+        at_mut(&mut odd, &format!("{PARTS}/2")).put("dm", Value::Null);
+        assert_eq!(fit(&odd, "vda3", "/"), None);
+
+        let v = made(&rlvm(), &[]);
+        for (name, v) in [
+            (
+                "a volume that keeps a snapshot's changes",
+                changed(&v, |v| {
+                    push(
+                        v,
+                        &format!("{VG}/logical_volumes"),
+                        snapshot("swap", "root"),
+                    );
+                }),
+            ),
+            (
+                "a volume with nothing in it",
+                changed(&v, |v| {
+                    set(v, &format!("{LV}/segments"), Value::Arr(Vec::new()));
+                }),
+            ),
+            (
+                "on two partitions",
+                changed(&v, |v| {
+                    let all = v.arr_at(&["storage", "dm_devices"]).len();
+                    for i in 0..all {
+                        push(v, &format!("/storage/dm_devices/{i}/slaves"), "vda2".into());
+                    }
+                }),
+            ),
+            (
+                "one of its pieces is striped",
+                changed(&v, |v| {
+                    let mut one = at(v, &format!("{LV}/segments/0")).clone();
+                    set(&mut one, "/stripe_count", 2u64);
+                    push(v, &format!("{LV}/segments"), one);
+                }),
+            ),
+        ] {
+            assert_eq!(fit_of_root(&v, "/"), None, "{name}");
+        }
+        // Another volume's snapshot is no hindrance, nor is a number that nobody gave.
+        let v = changed(&v, |v| {
+            push(v, &format!("{VG}/logical_volumes"), snapshot("swap", "x"));
+            set(v, &format!("{LV}/segments/0/stripe_count"), Value::Null);
+        });
+        assert_eq!(fit_of_root(&v, "/").as_deref(), Some("vda=fill-lv"));
+    }
+
+    // The open point.
 
     /// The whole backup whose files didn't fit on a disk of the old size: 12794 MiB
     /// were in use on a larger one.
     #[test]
     fn the_real_one_that_did_not_fit_is_warned_of() {
-        let (what, risk) = point(&real("elementary8"), &[]).unwrap();
+        let f = real("elementary8");
+        let (what, risk) = point(&f).unwrap();
         let want = "the files may not fit on / (ext4 on data/root).  It holds 11.4 GiB, of which 9.8 \
                     GiB were in use, and restored they may take about 13.2 GiB";
         assert_eq!(what, want);
         assert!(risk.contains("`--fit vda=fill-lv`"), "{risk}");
-        let v = made(&real("elementary8"), &[]);
-        assert_eq!(v.get_str("format"), Some(assemble::DRAFT));
+        assert_eq!(made(&f, &[]).get_str("format"), Some(assemble::DRAFT));
     }
 
     #[test]
     fn those_that_did_fit_are_not() {
+        // autorewritten
         for name in [
             "deb",
             "ubuefi",
@@ -662,646 +1582,91 @@ pub(super) mod tests {
             "zorin18",
             "zorin18-ext4",
         ] {
-            assert_eq!(point(&real(name), &[]), None, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_place_is_as_large_as_df_says_or_a_little_less_than_its_device() {
-        let mut f = ubuefi();
-        let v = made(&f, &[]);
-        let root = of(&places(&f, &v), "/").clone();
-        let bytes = device(&v, "vda2").unwrap().1;
-        f.df = Found::Here(Vec::new());
-        free(&mut f, "/dev/vda2", "/", bytes / 1024 / 100 * 97, 5000, 10);
-        let by_df = of(&places(&f, &v), "/").clone();
-        // But for the 16 MiB that an ext4 keeps for itself.
-        let total = bytes / 1024 / 100 * 97 * 1024;
-        assert_eq!(by_df.holds.bytes, total - (16 << 20));
-        assert_eq!(by_df.holds.most, total);
-        assert_eq!(by_df.used, Some(5000 << 10));
-        // Another size than the file system has by now, or one that can't be.
-        for (total, used) in [(bytes / 1024 / 2, 5), (bytes / 1024 + 1, 5), (99, 100)] {
-            f.df = Found::Here(Vec::new());
-            free(&mut f, "/dev/vda2", "/", total, used, 10);
-            let without = of(&places(&f, &v), "/").clone();
-            // Its journal has 64 MiB, and an inode 256 bytes.
-            let own = (64 << 20) + 999_744 * 256;
-            let own = own + bytes / 100 + (1 << 20) + (16 << 20);
-            assert_eq!(without.holds.bytes, bytes - own, "{total} {used}");
-            assert_eq!((without.holds.most, without.used), (bytes, None));
-            assert_eq!((&without.at, &without.fit), (&root.at, &root.fit));
-        }
-    }
-
-    /// A journal is counted where there is one, or where nobody says; and an XFS's log grows
-    /// with its device.
-    #[test]
-    fn what_a_new_one_keeps_goes_by_its_kind() {
-        const GIB: u64 = 1 << 30;
-        let holds = |kind: &str, more: &str, bytes: u64| {
-            let inode = if kind == "xfs" { 512 } else { 256 };
-            let text = format!(r#"{{"block_size": 4096, "inode_size": {inode}{more}}}"#);
-            let content = crate::json::parse(&text).unwrap();
-            new_holds(&volume_of(kind, &content, "/"), &content, bytes, None)
-        };
-        let without = holds("ext4", r#", "features": ["extent"]"#, GIB);
-        for more in ["", r#", "features": ["has_journal", "extent"]"#] {
-            let less = without - holds("ext4", more, GIB);
-            // 32 MiB, but for the 2 % of it that weren't taken off.
-            assert!((31 << 20..=32 << 20).contains(&less), "{more}: {less}");
-        }
-        let ext2 = holds("ext2", "", GIB);
-        assert!(ext2 > holds("ext3", "", GIB) + (31 << 20));
-        // 1 TiB, with a log of 512 MiB, 2 % for the trees, 32 MiB and 5 MiB.
-        let all = 1024 * GIB - GIB / 2;
-        assert_eq!(
-            holds("xfs", "", 1024 * GIB),
-            all - all / 1000 * 20 - (37 << 20)
-        );
-    }
-
-    /// What mke2fs 1.47.2, mkfs.xfs 6.13.0 and mkfs.fat made on files of these sizes, by
-    /// `statfs`, in KiB: the device, the whole and what was free.  Of what an ext4 says is
-    /// free its last 2 % or 16 MiB can't be written to; one large file took the last column,
-    /// in whole MiB.
-    #[test]
-    fn a_new_file_system_holds_at_least_so_much() {
-        const X: (&str, u64, u64) = ("xfs", 512, 0);
-        const E: &str = "ext4";
-        for ((kind, inode, inodes), block, device, total, free, took) in [
-            (X, 4096, 307_200, 241_664, 221_360, 221_248),
-            (X, 4096, 409_600, 344_064, 316_692, 0),
-            (X, 4096, 524_288, 458_752, 423_440, 422_912),
-            (X, 4096, 1_048_576, 983_040, 931_112, 930_816),
-            (X, 4096, 2_097_152, 2_031_616, 1_959_628, 1_958_976),
-            (X, 4096, 5_242_880, 5_177_344, 5_045_112, 5_044_672),
-            (X, 4096, 14_680_064, 14_614_528, 14_301_592, 0),
-            (X, 4096, 52_428_800, 52_363_264, 51_327_552, 0),
-            (X, 4096, 943_718_400, 943_257_600, 925_163_532, 0),
-            (X, 4096, 2_147_483_648, 2_146_435_072, 2_105_303_188, 0),
-            (X, 1024, 307_200, 241_664, 213_675, 0),
-            (X, 1024, 1_048_576, 983_040, 894_632, 0),
-            (X, 1024, 52_428_800, 52_363_264, 48_088_227, 0),
-            (X, 2048, 5_242_880, 5_177_344, 4_960_334, 0),
-            (X, 16_384, 1_048_576, 983_040, 917_328, 0),
-            (X, 16_384, 52_428_800, 52_363_264, 51_579_024, 0),
-            (X, 32_768, 1_048_576, 965_216, 899_424, 0),
-            (X, 65_536, 5_242_880, 5_078_400, 4_754_560, 0),
-            ((E, 256, 16_384), 1024, 65_536, 56_037, 55_991, 54_272),
-            ((E, 256, 16_384), 4096, 65_536, 57_300, 57_148, 0),
-            ((E, 256, 76_912), 1024, 307_200, 277_623, 277_534, 273_408),
-            ((E, 256, 32_768), 4096, 524_288, 498_900, 498_748, 487_424),
-            ((E, 256, 65_536), 4096, 1_048_576, 996_780, 996_500, 979_968),
-            ((E, 256, 400_192), 4096, 1_048_576, 910_976, 910_696, 0),
-            (
-                (E, 256, 131_072),
-                4096,
-                2_097_152,
-                1_992_552,
-                1_992_016,
-                1_975_296,
-            ),
-            (
-                (E, 256, 327_680),
-                4096,
-                5_242_880,
-                5_074_592,
-                5_073_288,
-                5_056_512,
-            ),
-            ((E, 512, 327_680), 4096, 5_242_880, 4_992_672, 4_991_372, 0),
-            (
-                (E, 256, 917_504),
-                1024,
-                14_680_064,
-                14_376_032,
-                14_375_506,
-                0,
-            ),
-            (
-                (E, 256, 13_107_200),
-                4096,
-                209_715_200,
-                205_314_024,
-                205_311_948,
-                0,
-            ),
-            (("ext3", 256, 62_464), 4096, 999_424, 966_120, 966_076, 0),
-            (
-                ("ext2", 256, 32_768),
-                4096,
-                524_288,
-                515_668,
-                515_644,
-                515_072,
-            ),
-            (("vfat", 0, 0), 512, 524_288, 516_204, 516_203, 0),
-            (("vfat", 0, 0), 4096, 307_200, 306_572, 306_568, 0),
-            (("vfat", 0, 0), 2048, 102_400, 102_182, 102_182, 0),
-        ] {
-            let has = match kind {
-                "ext4" => r#", "features": ["has_journal", "extent"]"#,
-                "ext3" => r#", "features": ["has_journal"]"#,
-                _ => "",
-            };
-            let n = if inodes == 0 {
-                String::new()
-            } else {
-                format!(r#", "inodes": {inodes}"#)
-            };
-            let content = format!(r#"{{"block_size": {block}, "inode_size": {inode}{has}{n}}}"#);
-            let content = crate::json::parse(&content).unwrap();
-            let v = volume_of(kind, &content, "/");
-            let name = format!("{kind} {block} {device}");
-            // The old one by `df`, the same with a journal that an older mkfs made
-            // smaller, and none.
-            for df in [Some(total), Some((total + 50_000).min(device)), None] {
-                let holds = new_holds(&v, &content, device * 1024, df.map(|t| t * 1024));
-                let kib = holds / 1024;
-                let full = kib / 103 * 100; // with this `Need::fits` says yes
-                let of_it = df.is_none_or(|t| t == total);
-                let holds = if of_it { kib } else { full };
-                assert!(holds <= free, "{name}, {df:?}: {holds} of {free}");
-                assert!(took == 0 || full <= took, "{name}, {df:?}: {full}, {took}");
-                // Nor is it so little that a restore that fits is called too close.
-                let least = free - free / 100 * 4 - 5000;
-                assert!(kib >= least, "{name}, {df:?}: {kib} of {free}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_journal_is_as_large_as_mke2fs_makes_it() {
-        for (blocks, want) in [
-            (2047, 0),
-            (2048, 1024),
-            (32_768, 4096),
-            (262_143, 4096),
-            (262_144, 8192),
-            (524_288, 16_384),
-            (3_443_968, 16_384),
-            (4 << 20, 32_768),
-            (13_107_200, 65_536),
-            (16 << 20, 131_072),
-            (52_428_800, 262_144),
-        ] {
-            assert_eq!(journal(blocks), want, "{blocks}");
+            assert_eq!(point(&real(name)), None, "{name}");
         }
     }
 
     #[test]
     fn the_warning_names_each_that_may_be_too_small() {
+        // autorewritten
         let mut f = rlvm();
         sets(&mut f, "", 40);
-        assert_eq!(point(&f, &[]), None);
+        assert_eq!(point(&f), None);
         sets(&mut f, "boot", 45);
-        assert_eq!(point(&f, &[]), None);
+        assert_eq!(point(&f), None);
         sets(&mut f, "boot", 46);
-        let (what, risk) = point(&f, &[]).unwrap();
+        let (what, risk) = point(&f).unwrap();
         assert!(what.starts_with("the files may not fit on /boot (xfs on vda2).  It holds"));
-        assert!(!what.contains("And on"), "{what}");
+        assert!(!what.contains("And they"), "{what}");
         assert!(risk.contains("a larger disk alone doesn't help /boot"));
+        // Those two, and the last one.
+        let why = told(&made(&f, &[]), CODE, "why").to_string();
+        let end = format!("{WHY}.  There are 87 sets, and most hold about 20 MiB each");
+        assert_eq!(why, end);
         // The big files alone are enough.
-        f.names.big_bytes = [(String::new(), 1 << 40)].into();
-        let (what, _) = point(&f, &[]).unwrap();
+        f.names.big_bytes = [(String::new(), TIB)].into();
+        let (what, risk) = point(&f).unwrap();
         assert!(what.contains("on / (xfs on rl_rocky10-lvm/root).  It holds"));
         assert!(what.contains("about 1 TiB.  And they may not fit on /boot (xfs on vda2)."));
+        let both = "/ gets the new room.  And a larger disk alone doesn't help /boot";
+        assert!(risk.contains(both), "{risk}");
         // What two have between them is nobody's.
         f.names.big_bytes.clear();
         f.names.sets = [(vec![String::new(), "boot".into()], 100_000)].into();
-        assert_eq!(point(&f, &[]), None);
-    }
-
-    /// Layouts, and the word for the file system at `/`.  They are bko-holt's to say:
-    /// each was put to `fit_each` in holt/src/load/fit.rs, with a disk 8 GiB larger.
-    pub(crate) fn fits() -> Vec<(&'static str, Value, Option<&'static str>)> {
-        const VG: &str = "/storage/lvm/volume_groups/0";
-        let (deb, lvm) = (made(&deb(), &[]), made(&rlvm(), &[]));
-        let with = |v: &Value, change: &dyn Fn(&mut Value)| {
-            let mut v = v.clone();
-            change(&mut v);
-            v
-        };
-        let root = format!("{VG}/logical_volumes/1");
-        assert_eq!(at(&lvm, &format!("{root}/name")).as_str(), Some("root"));
-        let push = |v: &mut Value, path: &str, one: Value| {
-            let mut all = at(v, path).as_array().unwrap().clone();
-            all.push(one);
-            set(v, path, Value::Arr(all));
-        };
-        vec![
-            ("a partition", deb.clone(), Some("vda=fill")),
-            ("a volume", lvm.clone(), Some("vda=fill-lv")),
-            (
-                "one block less than its device",
-                with(&deb, &|v| {
-                    let path = "/storage/disks/0/partitions/2/content/blocks";
-                    let n = at(v, path).as_u64().unwrap();
-                    set(v, path, n - 1);
-                }),
-                None,
-            ),
-            (
-                "not the largest",
-                with(&deb, &|v| {
-                    let path = "/storage/disks/0/partitions";
-                    let n = at(v, &format!("{path}/2/sectors")).as_u64().unwrap();
-                    set(v, &format!("{path}/1/sectors"), n + 8);
-                }),
-                None,
-            ),
-            (
-                "as large as another",
-                with(&deb, &|v| {
-                    let path = "/storage/disks/0/partitions";
-                    let n = at(v, &format!("{path}/2/sectors")).as_u64().unwrap();
-                    set(v, &format!("{path}/1/sectors"), n);
-                }),
-                None,
-            ),
-            (
-                "as large as one after it",
-                with(&deb, &|v| {
-                    let path = "/storage/disks/0/partitions";
-                    let mut one = at(v, &format!("{path}/2")).clone();
-                    set(&mut one, "/name", "vda9");
-                    push(v, path, one);
-                }),
-                None,
-            ),
-            (
-                "striped",
-                with(&lvm, &|v| {
-                    set(v, &format!("{root}/segments/0/stripe_count"), 2u64);
-                }),
-                None,
-            ),
-            (
-                "of another kind",
-                with(&lvm, &|v| {
-                    set(v, &format!("{root}/segments/0/type"), "thin");
-                }),
-                None,
-            ),
-            (
-                "with a snapshot",
-                with(&lvm, &|v| {
-                    let snapshot = r#"{"name": "s", "segments": [{"type": "snapshot",
-                        "origin": "root", "cow_store": "swap", "extent_count": 1}]}"#;
-                    let one = crate::json::parse(snapshot).unwrap();
-                    push(v, &format!("{VG}/logical_volumes"), one);
-                }),
-                None,
-            ),
-            (
-                "on two disks",
-                with(&lvm, &|v| {
-                    let path = format!("{VG}/physical_volumes");
-                    let one = at(v, &format!("{path}/0")).clone();
-                    push(v, &path, one);
-                }),
-                None,
-            ),
-        ]
+        assert_eq!(point(&f), None);
     }
 
     #[test]
-    fn only_words_that_bko_holt_takes_are_named() {
-        for (name, v, want) in fits() {
-            let all = places(&deb(), &v);
-            assert_eq!(of(&all, "/").fit.as_deref(), want, "{name}");
-        }
-        // `fill-lv` grows the root's volume, and no other.
-        let v = made(&rlvm(), &[]);
-        let name = at(&v, "/storage/dm_devices").as_array().unwrap().iter();
-        let mut name = name.filter(|d| d.str_at(&["dm", "lv"]) == Some("root"));
-        let name = name.next().unwrap().get_str("name").unwrap();
-        assert_eq!(fit(&v, name, "/").as_deref(), Some("vda=fill-lv"));
-        assert_eq!(fit(&v, name, "/home"), None);
+    fn what_just_fits_is_not_warned_of() {
+        let mut f = rlvm();
+        let room = root(&f).holds.bytes;
+        f.names.big_bytes = [(String::new(), room)].into();
+        assert_eq!(point(&f), None);
+        f.names.big_bytes = [(String::new(), room + 1)].into();
+        assert!(point(&f).is_some());
     }
 
+    /// They are in sets as all other files, and take room below the mount point.
     #[test]
-    fn a_disk_that_is_larger_by_the_gain_is_enough() {
-        let need = |likely| Need {
-            likely,
-            least: likely,
-            most: likely + likely / 50,
-            ..Need::default()
-        };
-        let ext4 = Volume::new("ext4", 4096);
-        // Of elementary8.
-        assert_eq!(gain(need(13_396_553_728), 12_263_636_992, &ext4), 2 * GIB);
-        for likely in [1, GIB, 50 * GIB - 1, 50 * GIB, 7000 * GIB + 5] {
-            for holds in [likely, likely - likely / 7, likely / 3] {
-                // Of new room the file system takes some for itself.
-                let new = holds + gain(need(likely), holds, &ext4) / 1000 * 984;
-                let fits = need(likely).fits(Holds {
-                    bytes: new,
-                    most: new,
-                    files: 0,
-                    most_files: 0,
-                });
-                assert_eq!(fits, Fits::Yes, "{likely} {holds}");
-                // A btrfs keeps an eighth of it.
-                let btrfs = Volume::new("btrfs", 4096);
-                let more = gain(need(likely), holds, &btrfs);
-                let holds = Holds {
-                    bytes: holds + more - btrfs.kept(more),
-                    most: u64::MAX,
-                    files: 0,
-                    most_files: 0,
-                };
-                assert_eq!(need(likely).fits(holds), Fits::Yes, "{likely} {holds:?}");
-            }
-        }
-    }
-
-    /// `/` and `/home` are subvolumes of one btrfs, and have its room once; what was
-    /// mounted by hand too.
-    #[test]
-    fn a_btrfs_is_one_place_whatever_is_mounted_of_it() {
-        let mut f = on_btrfs(&[
-            ("/", "subvol=@", "subvolid=256,subvol=/@"),
-            ("/home", "subvol=@home", "subvolid=257,subvol=/@home"),
-            ("/srv/x", "", "subvolid=258,subvol=/@x"),
-        ]);
-        let v = made(&f, &[]);
-        let all = places(&f, &v);
-        let root = of(&all, "/").clone();
-        assert_eq!(all.len(), 2, "{all:?}");
-        assert_eq!(root.also, ["/home", "/srv/x"]);
-        assert_eq!(root.called, "btrfs on vda3");
-        let total = 13_775_872 * 1024;
-        assert_eq!(root.holds.bytes, total - total / 8);
-        // It can hold more than it shows.
-        assert_eq!((root.holds.most, root.holds.files), (u64::MAX, u64::MAX));
-        assert_eq!(root.fit.as_deref(), Some("vda=fill"));
-        assert_eq!(root.used, Some(1_932_948 << 10));
-        // Twice as much for all data.
-        for d in here(&mut f.df)
-            .iter_mut()
-            .filter(|d| d.device == "/dev/vda3")
-        {
-            d.total /= 2;
-        }
-        let half = of(&places(&f, &made(&f, &[])), "/").holds.bytes;
-        assert_eq!(half, total / 2 - total / 16);
-        // Without `df` it goes by the layout.
-        here(&mut f.df).clear();
-        assert_eq!(of(&places(&f, &v), "/").holds.bytes, root.holds.bytes);
-
-        // Never a `No`, and never a `Yes` that isn't sure.
-        let fill = |likely, most| Fill {
-            place: root.clone(),
-            need: Need {
-                likely,
-                least: likely,
-                most,
-                ..Need::default()
-            },
-        };
-        assert_eq!(fill(5 * GIB, 6 * GIB).fits(), Fits::Yes);
-        let much = fill(50 * GIB, 60 * GIB);
-        assert_eq!(much.fits(), Fits::Unsure);
-        let end = "and it holds 11.5 GiB: whether they fit can't be told beforehand";
-        assert!(much.text().ends_with(end), "{}", much.text());
-        assert!(much.remedy().unwrap().contains("`--fit vda=fill`"));
-        assert_eq!(fill(10 * GIB, 12 * GIB).fits(), Fits::Unsure);
+    fn what_was_in_mounted_snaps_counts_and_is_a_reason() {
+        // autorewritten
+        let mut f = ubuefi();
+        sets(&mut f, "usr", 700);
+        let why = |f: &Facts| told(&made(f, &[]), CODE, "why").to_string();
+        assert_eq!(point(&f), None);
+        let snap = "/var/lib/snapd/snaps/core24_1643.snap /snap/core24/1643 squashfs ro,nodev";
+        mount(&mut f, snap);
+        below(&mut f, "snap/core24/1643", 9000);
+        assert_eq!(point(&f), None);
+        sets(&mut f, "snap/core24/1643", 200);
+        let (what, _) = point(&f).unwrap();
+        let start = "the files may not fit on / (ext4 on vda2)";
+        assert!(what.starts_with(start), "{what}");
+        let snaps = ".  And what was in a mounted image, as a snap is one, comes back as files \
+                     beside the image.  There are 901 sets";
+        assert!(why(&f).contains(snaps), "{}", why(&f));
+        // Not where it is another file system that is too small.
+        let mut esp = f.clone();
+        esp.names.sets = [(vec!["boot/efi".into()], 900)].into();
+        assert!(why(&esp).starts_with(&format!("{WHY}.  There are")));
+        // Not of too many others.
+        f.names.sets.remove(&vec!["snap/core24/1643".to_string()]);
+        sets(&mut f, "usr", 900);
+        f.names.below.remove("snap/core24/1643");
+        assert!(why(&f).starts_with(&format!("{WHY}.  There are")));
     }
 
     #[test]
     fn a_btrfs_that_may_be_too_small_is_warned_of_with_what_is_unknown() {
+        // autorewritten
         let mut f = on_btrfs(&[("/", "subvol=@", "subvolid=256,subvol=/@")]);
-        assert_eq!(point(&f, &[]), None);
+        assert_eq!(point(&f), None);
         sets(&mut f, "usr", 900);
-        let (what, risk) = point(&f, &[]).unwrap();
-        assert!(
-            what.starts_with("the files may not fit on / (btrfs on vda3)"),
-            "{what}"
-        );
+        let (what, risk) = point(&f).unwrap();
+        let start = "the files may not fit on / (btrfs on vda3)";
+        assert!(what.starts_with(start), "{what}");
         assert!(risk.contains("`--fit vda=fill`"), "{risk}");
         let v = made(&f, &[]);
-        assert!(told(&v, CODE, "why").ends_with(BTRFS));
-    }
-
-    /// The real ones: what `df` had in all is more than there is for files.
-    #[test]
-    fn an_f2fs_and_a_nilfs2_keep_some_for_their_cleaners() {
-        for (kind, total, less) in [
-            // 6727 segments, of which mkfs.f2fs keeps some 130, and 3 % for its tables.
-            (
-                "f2fs",
-                13_773_824_u64,
-                131 * (2 << 20) + (27_551_744 * 512 / 100 * 3),
-            ),
-            ("nilfs2", 13_770_748, 13_770_748 * 1024 / 100 * 8),
-        ] {
-            let mut f = deb();
-            root_is(&mut f, kind, "rw");
-            let v = made(&f, &[]);
-            let root = of(&places(&f, &v), "/").clone();
-            assert_eq!(root.holds.bytes, total * 1024 - less, "{kind}");
-            // No file takes less there than its blocks.
-            assert_eq!(root.holds.most, total * 1024, "{kind}");
-            assert_eq!(root.fit.as_deref(), Some("vda=fill"), "{kind}");
-        }
-    }
-
-    /// What the restored elementary8 had, by its record: all, and the files alone.  And
-    /// two that never were.
-    #[test]
-    fn how_full_it_gets_is_told_with_what_to_do() {
-        let f = real("elementary8");
-        let place = of(&places(&f, &made(&f, &[])), "/").clone();
-        let fill = |likely, least| Fill {
-            place: place.clone(),
-            need: Need {
-                likely,
-                least,
-                most: likely,
-                ..Need::default()
-            },
-        };
-        let start = "/ (ext4 on data/root): the files take about ";
-        for (likely, least, text, fits) in [
-            (
-                13_396_553_728,
-                13_247_111_168,
-                "12.5 GiB, and it holds 11.4 GiB: they don't fit",
-                "no",
-            ),
-            (
-                12_000_000_000,
-                12_000_000_000,
-                "11.2 GiB, and it holds 11.4 GiB: that is too close to say whether they fit",
-                "unsure",
-            ),
-            (
-                11_000_000_000,
-                11_000_000_000,
-                "10.2 GiB, and it holds 11.4 GiB: they fit",
-                "yes",
-            ),
-        ] {
-            let f = fill(likely, least);
-            assert_eq!(f.text(), format!("{start}{text}"));
-            let doc = f.json();
-            assert_eq!(doc.get_str("fits"), Some(fits));
-            assert_eq!(doc.get_u64("needs_bytes"), Some(likely));
-            assert_eq!(doc.get_u64("holds_bytes"), Some(12_263_636_992));
-            assert_eq!(doc.get_str("mounted_at"), Some("/"));
-            assert_eq!(doc.get_str("fit"), Some("vda=fill-lv"));
-            assert_eq!(doc.get_str("remedy").is_some(), fits != "yes");
-            assert_eq!(f.remedy().is_some(), fits != "yes");
-        }
-        let want = "restore onto a disk that is at least 2 GiB larger than the old one, with `--fit \
-                    vda=fill-lv` in each `bko-holt load` command: / gets the new room";
-        assert_eq!(fill(13_396_553_728, 13_247_111_168).remedy().unwrap(), want);
-    }
-
-    /// Where only what directories and attributes can take is too much, and where the
-    /// inodes are.
-    #[test]
-    fn what_else_can_be_too_little_is_told_too() {
-        let f = real("elementary8");
-        let place = of(&places(&f, &made(&f, &[])), "/").clone();
-        let files = place.holds.files;
-        let need = Need {
-            likely: 11_000_000_000,
-            least: 11_000_000_000,
-            most: 12_000_000_000,
-            files,
-            least_files: files,
-        };
-        let fill = |need| Fill {
-            place: place.clone(),
-            need,
-        };
-        let text = "/ (ext4 on data/root): the files take about 10.2 GiB, and up to 11.2 GiB \
-                    with their directories and attributes, and it holds 11.4 GiB: that is too \
-                    close to say whether they fit";
-        assert_eq!(fill(need).text(), text);
-        assert!(fill(need).remedy().unwrap().contains("at least 1 GiB"));
-        let doc = fill(need).json();
-        assert_eq!(doc.get_u64("needs_at_most_bytes"), Some(12_000_000_000));
-        let of = |k| doc.get_u64(k);
-        assert_eq!(of("needs_inodes"), Some(files));
-        assert_eq!(of("holds_inodes"), Some(files));
-
-        // One more is too close, and so many more are too many.
-        let with = |files| {
-            fill(Need {
-                files,
-                least_files: files,
-                most: need.likely,
-                ..need
-            })
-        };
-        assert_eq!(with(files).fits(), Fits::Yes);
-        assert_eq!(with(files + 1).fits(), Fits::Unsure);
-        let many = with(place.holds.most_files + 1);
-        assert_eq!(many.fits(), Fits::No);
-        let text = many.text();
-        let start = "/ (ext4 on data/root): the files take about 10.2 GiB, and it holds 11.4 GiB.  \
-                     They are ";
-        assert!(text.starts_with(start), "{text}");
-        let end = format!("and it has about {files} inodes: they don't fit");
-        assert!(text.ends_with(&end), "{text}");
-        let remedy = many.remedy().unwrap();
-        assert!(remedy.starts_with("a larger disk alone doesn't help: / needs"));
-    }
-
-    #[test]
-    fn a_file_system_has_so_many_inodes() {
-        const TIB: u64 = 1 << 40;
-        let content = |n: &str| crate::json::parse(n).unwrap();
-        let none = content("{}");
-        for (kind, content, bytes, want) in [
-            ("ext4", content(r#"{"inodes": 65536}"#), 1, (65_524, 66_846)),
-            ("ext4", none.clone(), 400 << 20, (101_364, u64::MAX)),
-            // It is by the device that mke2fs decides, not by what is left of it.
-            ("ext4", none.clone(), (GIB / 2) - 1, (129_749, u64::MAX)),
-            ("ext4", none.clone(), GIB / 2, (32_429, u64::MAX)),
-            ("ext2", none.clone(), GIB, (64_869, u64::MAX)),
-            ("ext4", none.clone(), 5 * TIB, (166_094_427, u64::MAX)),
-            ("ext4", none.clone(), 20 * TIB, (332_188_865, u64::MAX)),
-            ("xfs", none.clone(), 100 * 512, (25, u64::MAX)),
-            ("xfs", none.clone(), TIB, (TIB / 100 * 5 / 512, u64::MAX)),
-            (
-                "xfs",
-                content(r#"{"inode_size": 1024}"#),
-                100 * TIB,
-                (TIB / 1024, u64::MAX),
-            ),
-            ("vfat", none.clone(), GIB, (u64::MAX, u64::MAX)),
-            ("btrfs", none, GIB, (u64::MAX, u64::MAX)),
-        ] {
-            let got = inodes_of(kind, &content, bytes);
-            assert_eq!(got, want, "{kind} {bytes}");
-        }
-    }
-
-    #[test]
-    fn a_volume_is_as_its_content_says() {
-        let of = |f: &Facts, at: &str| {
-            let all = places(f, &made(f, &[]));
-            all.into_iter().find(|p| p.at == at).unwrap().volume
-        };
-        let esp = of(&ubuefi(), "/boot/efi");
-        assert_eq!((esp.kind.as_str(), esp.block), ("vfat", 4096));
-        let root = of(&rlvm(), "/");
-        assert_eq!((root.kind.as_str(), root.inode), ("xfs", 512));
-        // Of its whole device, as mkfs.xfs has it, 25 % can be inodes.
-        let (f, v) = (rlvm(), made(&rlvm(), &[]));
-        let bytes = 3_511_296 * 4096;
-        let root = places(&f, &v).swap_remove(0);
-        assert_eq!(root.holds.files, bytes / 100 * 25 / 512);
-        let root = of(&deb(), "/");
-        assert_eq!((root.block, root.inode), (4096, 256));
-        let content = |c| crate::json::parse(c).unwrap();
-        let of_xfs = |c| volume_of("xfs", &content(c), "/");
-        let v = [of_xfs(r#"{"inode_size": 1024}"#), of_xfs("{}")];
-        let v = v.map(|v| (v.inode, v.inode_least));
-        assert_eq!(v, [(1024, 1024), (512, 256)]);
-        assert!(!root.map && !root.packs);
-        assert!(of(&real("devuan6"), "/").map);
-        // An ext4 that was an ext3 once finds its blocks as that does.
-        let content = crate::json::parse(r#"{"features": ["has_journal", "inline_data"]}"#);
-        let v = volume_of("ext4", &content.unwrap(), "/x/");
-        assert!(v.map && v.packs && v.has(b"x"));
-    }
-
-    /// Its room is there once, whatever is in either place.
-    #[test]
-    fn what_is_mounted_twice_is_one_place() {
-        let mut f = deb();
-        let mut v = made(&f, &[]);
-        let path = "/storage/fstab";
-        let mut lines = at(&v, path).as_array().unwrap().clone();
-        let root = lines.iter().find(|l| l.get_str("file") == Some("/"));
-        let mut again = root.unwrap().clone();
-        set(&mut again, "/file", "/srv/x");
-        lines.push(again);
-        set(&mut v, path, Value::Arr(lines));
-        let all = places(&f, &v);
-        assert_eq!(all.len(), 2);
-        assert_eq!(all[0].named(), "/ and /srv/x (ext4 on vda3)");
-        assert!(all[0].volume.has(b"") && all[0].volume.has(b"srv/x"));
-        let names = &mut f.names;
-        names.sets = [(vec![String::new(), "srv/x".to_string()], 3)].into();
-        let volumes: Vec<&Volume> = all.iter().map(|p| &p.volume).collect();
-        assert_eq!(rough(names, &volumes), [3 * PER_SET, 0]);
-        let need = Need::default();
-        let doc = Fill {
-            place: all[0].clone(),
-            need,
-        };
-        let doc = doc.json();
-        let also = doc.arr_at(&["also_mounted_at"]);
-        assert_eq!(
-            also.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
-            [Some("/srv/x")]
-        );
+        assert!(told(&v, CODE, "why").ends_with(&format!(".  But {BTRFS}")));
     }
 }

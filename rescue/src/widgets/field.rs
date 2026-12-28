@@ -135,39 +135,44 @@ impl Field {
         }
     }
 
-    /// `[`, the field, `]` at `row`.
+    /// The label, then `[`, the field, `]`, at `row`.
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
-        let o = Clean::ours;
-        let mut left = TEXT_COL;
-        if let Some(l) = &self.label {
-            c.text(row, TEXT_COL, l, DIALOG);
-            left += l.width() as u16 + 2;
+        // autorewritten
+        let mut bracket = TEXT_COL;
+        if let Some(label) = &self.label {
+            c.text(row, TEXT_COL, label, DIALOG);
+            bracket += label.width() as u16 + 2;
         }
-        let fw = self.width;
-        c.text(row, left, &o("["), DIALOG);
-        c.text(row, left + 1 + fw, &o("]"), DIALOG);
-        let w = usize::from(fw);
-        // Room for the characters: the field less the insertion cell.
-        let room = w - 1;
-        let shown: Clean = match &self.value {
-            Value::Text(s) => Clean::line(s, cap::LINE),
-            Value::Secret(s) => o(&"*".repeat(s.chars().min(w))),
-        };
-        let n = shown.width();
-        let visible = if n <= room {
-            shown
-        } else {
-            let tail: String = shown.chars().skip(n - (room - 1)).collect();
-            o("<").join("", &Clean::line(&tail, w))
-        };
-        let a = if focused { DIALOG.focus() } else { DIALOG };
-        c.fill(row, left + 1, 1, fw, a);
-        let at = c.text(row, left + 1, &visible, a);
+        let inside = bracket + 1;
+        c.text(row, bracket, &Clean::ours("["), DIALOG);
+        c.text(row, inside + self.width, &Clean::ours("]"), DIALOG);
+
+        let attr = if focused { DIALOG.focus() } else { DIALOG };
+        c.fill(row, inside, 1, self.width, attr);
+        let used = c.text(row, inside, &self.visible(), attr);
         if focused {
-            let col = left + 1 + at;
-            c.fill(row, col, 1, 1, DIALOG);
-            c.cursor = Some((row, col));
+            let next = inside + used;
+            c.fill(row, next, 1, 1, DIALOG);
+            c.cursor = Some((row, next));
         }
+    }
+
+    /// What shows of the value: all of it, or `<` and its end.  At most the
+    /// field less one cell, which is the insertion point's.
+    fn visible(&self) -> Clean {
+        // autorewritten
+        let room = usize::from(self.width) - 1;
+        let shown = match &self.value {
+            Value::Text(s) => Clean::line(s, cap::LINE),
+            // One star too many is enough to scroll; more look the same.
+            Value::Secret(s) => Clean::ours(&"*".repeat(s.chars().min(room + 1))),
+        };
+        let len = shown.width();
+        if len <= room {
+            return shown;
+        }
+        let end: String = shown.chars().skip(len - (room - 1)).collect();
+        Clean::line(&format!("<{end}"), room)
     }
 }
 

@@ -1,36 +1,41 @@
 //! The layout comparison (docs/design/bko-backup.md, Run steps 6 and 10):
-//! two dumps compared on what load builds from (partition tables, md
-//! arrays, LUKS and the other file systems' signatures, LVs, btrfs
+//! two dumps compared on what load builds from: partition tables, md
+//! arrays, the signatures of LUKS and the file systems, LVs, btrfs
 //! subvolumes, ZFS datasets, the tree's sources on the recorded disks, the
-//! EFI boot entries), not on sizes in use, times, counters or generation
-//! numbers, and without the run's own snapshots (btrfs
-//! `/.bko-backup-snap/...`, LVs and ZFS snapshots named `bko-backup-...`,
-//! a classic LVM snapshot's `snapshotN` (its `cow_store` one of the run's),
-//! device-mapper's `-real` and `-cow` of a classic LVM snapshot, the
-//! throwaway `bko-holt-<pid>-<tag>` snapshot `bko-holt ro-mount` makes to
-//! replay a log into, a thin pool's `transaction_id`, which every thin
-//! snapshot made or removed moves) or its own mounts under
-//! `/run/bko-backup`.  A difference at step 6 means the layout
-//! changed between the dump and the snapshots; at step 10, for a file
-//! system read live, during the read.
+//! EFI boot entries.  A difference at step 6 means the layout changed
+//! between the dump and the snapshots; at step 10, for a file system read
+//! live, during the read.
 //!
-//! A shape is a map from an item's name (`subvolume UUID ID`, `lv VG/LV`)
-//! to its scope (which file system or pool it belongs to: the third dump
-//! compares only the scopes read live) and its value (its fields, as
-//! compact JSON).
+//! Sizes in use, times, counters and generation numbers don't count.
+//! Neither do the run's own things:
+//! - its snapshots: btrfs `/.bko-backup-snap/...`, LVs and ZFS snapshots
+//!   named `bko-backup-...`;
+//! - what a classic LVM snapshot of it adds: the metadata's `snapshotN`
+//!   (its `cow_store` one of the run's LVs), device-mapper's `-real` and
+//!   `-cow`;
+//! - a thin pool's `transaction_id`, which every thin snapshot made or
+//!   removed moves;
+//! - the throwaway `bko-holt-<pid>-<tag>` snapshot `bko-holt ro-mount`
+//!   makes to replay a log into;
+//! - its mounts under `/run/bko-backup`.
 
 use crate::tree::sources;
 use bko_holt::json::{Obj, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// One item: its scope and its fields.
+/// One item of a layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
+    /// Which file system or pool it belongs to: the third dump compares
+    /// only the scopes read live.
     pub scope: String,
+    /// What is compared of it: its fields as compact JSON, in some items
+    /// with a word or two beside them.
     pub value: String,
 }
 
-/// What a dump comes to.
+/// What a dump comes to: its items by name (`subvolume UUID ID`,
+/// `lv VG/LV`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Shape(pub BTreeMap<String, Item>);
 

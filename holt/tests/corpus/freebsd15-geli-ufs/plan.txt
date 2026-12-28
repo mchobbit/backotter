@@ -32,11 +32,11 @@ newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 /dev/sdqp1
 # vtbd0p3.eli: UFS as the source's (dumpfs -m); dumpfs's -s 28819448 is in 512-byte units, and newfs counts this device's 4096-byte sectors: -s 3602431
 newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 3602431 /dev/sdqp3.eli
 # vtbd0p3.eli: the source's ID (/dev/ufsid/bc00000000000002)
-bko-holt ufs-id /dev/sdqp3.eli bc00000000000002
+bko-holt ufs-id --may-fail /dev/sdqp3.eli bc00000000000002
 # vtbd0p4.eli: UFS as the source's (dumpfs -m)
 newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -k 1312 -m 8 -o time -s 1050616 /dev/sdqp4.eli
 # vtbd0p4.eli: the source's ID (/dev/ufsid/bc00000000000003)
-bko-holt ufs-id /dev/sdqp4.eli bc00000000000003
+bko-holt ufs-id --may-fail /dev/sdqp4.eli bc00000000000003
 
 # ---- mount ----
 mkdir -p /mnt/bko-target

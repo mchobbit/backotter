@@ -340,7 +340,8 @@ mod tests {
 
     /// A LUKS1 header as cryptsetup lays one out (`struct luks_phdr`), with
     /// KEY's digest at COUNT.  Its offsets are written out, not the module's
-    /// own; no byte the module has no business with is 0.
+    /// own.  Of the bytes the module has no business with, only the NULs that
+    /// end cipherName and cipherMode are 0.
     fn header(key: &[u8], count: u32, hash: &str) -> Vec<u8> {
         // autorewritten
         let mut h = vec![0xc5u8; 592];

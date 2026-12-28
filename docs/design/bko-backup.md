@@ -3203,6 +3203,7 @@ the other way); BB15 follows on the user's go.
   backup/Cargo.toml.  A tarball there that was changed, or has no line in its
   SHA256SUMS, stops the script: it never gets a new sum.  The machine's user runs
   `sudo ./backotter-backup-VERSION-linux-ARCH/linux-ARCH/bko-backup setup`.
+  With `--kinds` it can also make a `.deb` and an `.rpm` (distribution.md, "Built (DI2)").
 - **The bundle's proof.**  `testvm/backup-bundle-check.sh RUN GUEST TARBALL`
   installs a tarball in a guest and uses it: unpack, `setup --answers`,
   `run`, `check --full`, `status`, bko-holt's `snapshot-layout` of the
@@ -3210,13 +3211,14 @@ the other way); BB15 follows on the user's go.
   Chopin, debian13, 2026-12-22, a staged amd64 set (bko-backup and bko-holt
   of this branch, rustic-bko .10): PASS in under two minutes; a tarball with
   one byte added to bko-holt FAILs.  arm64's has not been run: part 2, step 9.
+  With two packages it proves those instead (distribution.md, "Built (DI2)").
 - **HoltTest2.**  t2's `holt_code_paths` is `holt/` alone and no family
   watches `backup/`, so a bko-backup commit makes no cell due (tested).
 - **Not built: the bundle on the image** (open question 2's partition 1,
   `backotter/bin/linux-ARCH/`).  It changes what the Linux image carries: its
   bins digest, provenance, boot checks and the 256 MiB partition's room
-  (about 48 MB an architecture).  A step of its own; until then the tarball
-  is the only way to install.
+  (about 48 MB an architecture).  A step of its own; until then only the tarball
+  and the packages (not released yet) install it.
 
 Scratch builds of f4255a43 (promoted nowhere; Chopin and Bigfoot,
 `~/backotter-work/bko-backup-bb13/bin`):

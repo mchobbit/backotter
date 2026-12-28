@@ -1,0 +1,70 @@
+{
+  "format": "bko-backup-config",
+  "schema": 1,
+  "target": {
+    "kind": "local",
+    "uuid": "7d0f6c1e-3b52-4c8a-9e1f-2a6b8c4d5e10"
+  },
+  "repository_id": "5c1f0d3e9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d",
+  "disks": ["S4EWNX0R123456"],
+  "left_out": [
+    {
+      "uuid": "ABCD-1234",
+      "path": "/srv"
+    },
+    {
+      "partuuid": "bc000001-03"
+    },
+    {
+      "partuuid": "bc000001-05",
+      "holds": "ext4 3f0a5f0e-6f0c-4a53-8d0c-0d1f6a6b7c80",
+      "path": "/data"
+    },
+    {
+      "dataset": "tank/scratch",
+      "path": "/tank/scratch"
+    },
+    {
+      "dataset": "old",
+      "guid": "11853472909130283291"
+    }
+  ],
+  "asked_all": true,
+  "excludes": ["/home/m/.cache", "/var/tmp/big"],
+  "hooks": [
+    {
+      "name": "postgresql",
+      "pre": ["/usr/local/sbin/dump-postgresql"],
+      "post": ["/bin/rm", "-f", "/var/backups/postgresql.sql"],
+      "covers": ["postgresql@16-main.service"],
+      "timeout_s": 3600,
+      "on_fail": "fail"
+    },
+    {
+      "name": "mail",
+      "pre": ["sh", "-c", "sync"],
+      "covers": [],
+      "timeout_s": 60,
+      "on_fail": "warn"
+    }
+  ],
+  "keyboard_at_setup": {
+    "layout": "de",
+    "variant": "nodeadkeys"
+  },
+  "password_hint": "the blue notebook",
+  "recovery_key": true,
+  "keep": {
+    "daily": 7,
+    "weekly": 5,
+    "monthly": 12,
+    "prune_days": 7
+  },
+  "room": {
+    "thin_start_pct": 70,
+    "thin_stop_pct": 90,
+    "btrfs_free_pct": 10,
+    "zfs_free_pct": 10,
+    "quota_left_pct": 10
+  }
+}

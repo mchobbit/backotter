@@ -1,6 +1,8 @@
 [package]
 name = "bko-backup"
-version = "0.1.0"
+# DECISION(first-package-version): the first .deb and .rpm are 0.2.0, as 0.1.0 doesn't know their
+# folder, /usr/libexec/backotter. Alternative: another number, such as 1.0.0. Default, not asked.
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Back up the running Linux system with rustic-bko, its disk layout in each snapshot, for bko-rescue to restore"

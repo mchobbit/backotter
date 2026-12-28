@@ -204,7 +204,9 @@ class BuildHolt(unittest.TestCase):
 class Untouched(unittest.TestCase):
     """bko-backup lives outside holt/ so that its commits make no HoltTest2 cell due (decision 2)."""
 
-    PATHS = ["backup/src/main.rs", "backup/Cargo.toml", "backup/Cargo.lock", "backup/tests/run_whole.rs"]
+    PATHS = ["backup/src/main.rs", "backup/Cargo.toml", "backup/Cargo.lock", "backup/tests/run_whole.rs",
+             "stick/backup-package.sh", "stick/backup-package-install.sh", "stick/backup-package-remove.sh",
+             "stick/backup-package-licence.txt"]
 
     def test_not_in_holts_code(self):
         self.assertEqual(carry.holt_code_paths(self.PATHS + ["holt/src/main.rs"]), ["holt/src/main.rs"])

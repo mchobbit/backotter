@@ -1232,15 +1232,10 @@ fn with_partitions(layout: &str, parts: &str) -> String {
     v.compact()
 }
 
-/// QA 2, 8, 10, 43: an earlier bko-backup's setup didn't ask about all that a
-/// run refuses now (`Config::asked_all`).  With its config.json a run stops
-/// before it backs up or changes anything, and status, which still works,
-/// says why.  Setup again, and the runs go.  Without the tools: a script
-/// answers what setup asks of them.
-#[test]
-fn an_earlier_setup_has_to_be_run_again() {
-    let tmp = TempDir::new("bkob-asked");
-    let tp = tmp.path();
+/// rustic-bko and bko-holt as one script in TP, for setup and a run's start.
+/// It says that a repository is there once `init` ran, and makes no file in
+/// it: a run stops at it (`no_repository`).
+fn stand_ins(tp: &Path) -> PathBuf {
     let made = tp.join("made");
     let script = format!(
         r#"#!/bin/sh
@@ -1248,6 +1243,7 @@ for a; do
 	case $a in
 	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
 	--help) echo '--add-file'; exit ;;
+	key) exit ;;
 	init) : >'{0}'; exit ;;
 	config)
 		[ -e '{0}' ] && echo '{{"version": 2, "id": "{1}"}}' && exit
@@ -1263,6 +1259,19 @@ exit 1
     );
     let tools = tp.join("tools");
     write(&tools, script.as_bytes());
+    tools
+}
+
+/// QA 2, 8, 10, 43: an earlier bko-backup's setup didn't ask about all that a
+/// run refuses now (`Config::asked_all`).  With its config.json a run stops
+/// before it backs up or changes anything, and status, which still works,
+/// says why.  Setup again, and the runs go.  Without the tools: a script
+/// answers what setup asks of them.
+#[test]
+fn an_earlier_setup_has_to_be_run_again() {
+    let tmp = TempDir::new("bkob-asked");
+    let tp = tmp.path();
+    let tools = stand_ins(tp);
     let mut t = machine(tp, &tools, &tools);
     // (The repository has no backup yet: setup asks to take it again.)
     let plain = answers(
@@ -1319,6 +1328,63 @@ exit 1
     assert_eq!(go(&mut t, false).code, "no_repository");
 }
 
+/// A run goes on with the settings that each package's setup wrote, from
+/// 0.2.0 on: a sample of them, with this machine's drive, repository and disk
+/// put in, gets a run as far as a setup made just now does.  What is checked
+/// once the repository is open isn't reached here.
+///
+/// A release that writes other settings adds its own
+/// `tests/data/config-VERSION.json`, with every key it can write, and never
+/// changes an old one.
+#[test]
+fn the_settings_of_every_package_still_run() {
+    let tmp = TempDir::new("bkob-samples");
+    let tp = tmp.path();
+    let tools = stand_ins(tp);
+    let mut t = machine(tp, &tools, &tools);
+    let plain = answers(tp, "plain", r#", "recovery_key": false"#);
+    set_up(&mut t, &plain, false).0.unwrap();
+    let file = t.paths.state.join("config.json");
+    let read = |p: &Path| bko_holt::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let now = read(&file);
+
+    let _turn = turn();
+    let o = Options {
+        dry_run: false,
+        no_stick: true,
+    };
+    let go = |t: &mut Test| run::run(t, &o, &mut Report::default()).unwrap_err();
+    let e = go(&mut t);
+    assert_eq!((e.exit, e.code), (Exit::Failed, "no_repository"), "{e:?}");
+
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
+    let mut samples: Vec<PathBuf> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|f| f.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    samples.sort();
+    assert!(samples.contains(&data.join("config-0.2.0.json")));
+    for sample in samples {
+        let mut v = read(&sample);
+        *v.get_mut("target").unwrap().get_mut("uuid").unwrap() = UUID.into();
+        for k in ["repository_id", "disks"] {
+            *v.get_mut(k).unwrap() = now.get(k).unwrap().clone();
+        }
+        std::fs::write(&file, v.pretty()).unwrap();
+        let e = go(&mut t);
+        // DECISION(old-settings-still-run): from 0.2.0 on, a new version's backups go on with the
+        // settings of every earlier package, as a package upgrade runs no setup. Alternative:
+        // stop them until setup runs again. Default, not asked.
+        assert_eq!(
+            (e.exit, e.code),
+            (Exit::Failed, "no_repository"),
+            "{}: {e:?}",
+            sample.display()
+        );
+    }
+}
+
 /// A recovery key added to a repository that was there already, by a setup
 /// that stops after it: setup again knows of it, and doesn't say that only
 /// the password opens the repository.  Where setup can't write that down, it
@@ -1327,29 +1393,7 @@ exit 1
 fn a_recovery_key_of_a_setup_that_stopped() {
     let tmp = TempDir::new("bkob-key");
     let tp = tmp.path();
-    let made = tp.join("made");
-    let script = format!(
-        r#"#!/bin/sh
-for a; do
-	case $a in
-	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
-	--help) echo '--add-file'; exit ;;
-	key) exit ;;
-	init) : >'{0}'; exit ;;
-	config)
-		[ -e '{0}' ] && echo '{{"version": 2, "id": "{1}"}}' && exit
-		echo 'No repository config file found' >&2
-		;;
-	snapshots) echo '[]'; exit ;;
-	esac
-done
-exit 1
-"#,
-        made.display(),
-        "5".repeat(64)
-    );
-    let tools = tp.join("tools");
-    write(&tools, script.as_bytes());
+    let tools = stand_ins(tp);
     let mut t = machine(tp, &tools, &tools);
     let mark = t.paths.state.join("setup-made");
     let plain = answers(

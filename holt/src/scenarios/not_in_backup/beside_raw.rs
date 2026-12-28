@@ -45,7 +45,7 @@ const KINDS: [(&str, &str, &str); 5] = [
 ];
 
 /// A member of an md array.
-fn member() -> Vec<u8> {
+pub(super) fn member() -> Vec<u8> {
     md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0)
 }
 
@@ -57,7 +57,7 @@ fn on_md() -> Vec<u8> {
 }
 
 /// That P offers to leave sdk out, as `disk_not_in_backup` does.
-fn offers(p: &Problem, os: &str, what: &str) {
+pub(super) fn offers(p: &Problem, os: &str, what: &str) {
     assert!(p.text.ends_with(LEAVE), "{what}: {}", p.text);
     assert_eq!(disks_in(p, "disks"), ["sdk"], "{what}");
     assert_eq!(p.str_field("os"), Some(os), "{what}");
@@ -86,7 +86,7 @@ fn vault(t: &Tree, kind: &str) {
 
 /// A rescue system on the machine whose data disk ADD makes: that is vdd, and
 /// vdc is blank, for the system's own.
-fn in_place_of(add: &dyn Fn(&Tree)) -> Tree {
+pub(super) fn in_place_of(add: &dyn Fn(&Tree)) -> Tree {
     let t = Tree::new("not-in-backup-beside-raw");
     add(&t);
     let it = itself(&t, &[("sdk", "vdd")]);
@@ -94,7 +94,7 @@ fn in_place_of(add: &dyn Fn(&Tree)) -> Tree {
     it
 }
 
-fn texts(p: &[Problem]) -> Vec<String> {
+pub(super) fn texts(p: &[Problem]) -> Vec<String> {
     p.iter().map(|p| p.text.clone()).collect()
 }
 
@@ -265,6 +265,101 @@ fn what_is_on_a_partition_beside_a_raw_volume_offers_to_leave_the_disk_out() {
             let own = in_place(&[(disk, "vdc")]);
             let left = problems(&v, &on, &own, &["--leave-out-disk", "sdk"]);
             assert_eq!(texts(&left), was, "{what}");
+        }
+    }
+}
+
+/// A mirror over sdk and sdl, of each of which the backup has a raw volume; sdk restored in place and the old sdl chosen for the
+/// system's disk: that is wiped, and refused, with both left out too, so it isn't
+/// offered.  On new disks for the others it is.
+#[test]
+fn a_mirror_with_a_half_on_the_systems_target_is_not_offered_to_leave_out() {
+    let add = |t: &Tree| {
+        lvm_disks(t, 2, &[("blob2", 1, 1, b"some bytes".to_vec())]);
+        let on = ["sdk", "sdl"].map(|d| extra_of(t, d, None, [LINUX, ""], &member()));
+        array(t, "1.2", &[&on[0], &on[1]], &on_md());
+    };
+    let t = kdelinux::kdelinux_tree(true);
+    add(&t);
+    let v = run(&t, true, kdelinux::kdelinux_runner());
+    let t = Tree::new("not-in-backup-mirror");
+    add(&t);
+    let on = itself(&t, &[("sdk", "vdd"), ("sdl", "vde")]);
+    for (i, d) in ["vdc", "vdf"].iter().enumerate() {
+        on.disk(
+            d,
+            &format!("253:{}", 160 + i * 16),
+            &vec![0u8; 200 * MIB],
+            512,
+        );
+    }
+    let out = ["--leave-out-disk", "sdk", "--leave-out-disk", "sdl"];
+    for (system, sdl, offered) in [
+        ("vdc", "vde", true),
+        ("vdc", "vdf", true),
+        ("vde", "vdf", false),
+    ] {
+        let args = in_place(&[("nvme0n1", system), ("sdk", "vdd"), ("sdl", sdl)]);
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{system}, {sdl}: {p:?}");
+        assert_eq!(p[0].str_field("dev"), Some("md0"));
+        assert_eq!(p[0].str_field("target"), Some("vdd"));
+        let text = &p[0].text;
+        assert_eq!(text.contains("--leave-out-disk"), offered, "{sdl}: {text}");
+        assert_eq!(p[0].field("disks").is_some(), offered, "{sdl}");
+        // As it is once they are left out.
+        let left = problems(&v, &on, &in_place(&[("nvme0n1", system)]), &out);
+        assert_eq!(left.is_empty(), offered, "{system}: {left:?}");
+    }
+}
+
+/// The disk that holds them chosen for another old disk, the system's: to leave
+/// sdk out wouldn't spare it, so only --accept-empty is named, and no `disks`.
+#[test]
+fn on_another_disks_target_leaving_the_disk_out_is_not_offered() {
+    let two = |t: &Tree| {
+        lvm_disk(t, &[("a", 8, ext4(0x44, "a")), ("b", 8, ext4(0x55, "b"))]);
+    };
+    let closed = |t: &Tree| {
+        lvm_disk(t, &[]);
+        let on = luks::sample::luks2(ID, "");
+        let on = &on[..on.len().min(64 * MIB)];
+        extra_of(t, "sdk", None, [LINUX, "ext4"], on);
+    };
+    let stacked = |t: &Tree| {
+        lvm_disk(t, &[]);
+        extra_of(t, "sdk", None, [LINUX, "ext4"], &member());
+        array(t, "1.2", &["sdk2"], &on_md());
+    };
+    let one = |t: &Tree| vault(t, "luks");
+    let adds: [(&str, &dyn Fn(&Tree)); 4] = [
+        ("one", &one),
+        ("two", &two),
+        ("closed", &closed),
+        ("stacked", &stacked),
+    ];
+    for (what, add) in adds {
+        let t = kdelinux::kdelinux_tree(true);
+        add(&t);
+        let v = run(&t, true, kdelinux::kdelinux_runner());
+        let on = in_place_of(add);
+        for (args, offered) in [
+            (in_place(&[("nvme0n1", "vdc"), ("sdk", "vdd")]), true),
+            (in_place(&[("nvme0n1", "vdd"), ("sdk", "vdc")]), false),
+        ] {
+            let p = only_copies(&v, &on, &args, &[]);
+            assert_eq!(p.len(), 1, "{what}: {p:?}");
+            assert_eq!(p[0].str_field("target"), Some("vdd"), "{what}");
+            let text = &p[0].text;
+            assert!(text.contains("--accept-empty "), "{what}: {text}");
+            assert_eq!(text.contains("--leave-out-disk"), offered, "{what}: {text}");
+            for k in ["disks", "os", "images"] {
+                assert_eq!(p[0].field(k).is_some(), offered, "{what}: {k}");
+            }
+            let lvs = p[0].field("lvs").and_then(Value::as_array);
+            for lv in lvs.into_iter().flatten() {
+                assert_eq!(lv.get("disks").is_some(), offered, "{what}: {lv:?}");
+            }
         }
     }
 }

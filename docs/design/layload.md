@@ -628,6 +628,9 @@ live on.
   over a filesystem on an md array that runs on an LV.  So it is, since that day, on a data disk of a system whose backup is its own tree
   (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), where the backup has the
   image of a raw volume beside it; `--leave-out-disk` is the other way there.
+  Where the volume group is on that system's own disk too, that way isn't
+  there, and an LV on the data disk whose files were mounted is refused as
+  well (`on_a_tied_lv`; the user, 2026-12-28).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its
@@ -1436,7 +1439,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   imported there; left out, that image isn't written
   either.  Where nothing was mounted or imported there, the disk is made, and
   what is on another LV of it (a filesystem mounted nowhere, a LUKS container
-  that was closed, a member of an md array that wasn't running) is refused
+  that was closed, a member of an md array that wasn't running), or on a
+  partition of an md array there that nothing had mounted, is refused
   only in a restore in place, until `--accept-empty` names it or
   `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
   and bko-stick-restore offer both.  So a disk

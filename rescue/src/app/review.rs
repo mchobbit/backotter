@@ -270,19 +270,25 @@ impl App {
         if let Some(k) = keys.iter().find(|k| !ASKED.contains(&k.unlock.as_str())) {
             return self.key_blocked(ui, k);
         }
-        // Key files from an earlier plan whose groups are gone.
-        let groups: Vec<String> = keys.iter().map(|k| k.group.clone()).collect();
+        self.drop_unasked(&keys);
+        if keys.is_empty() {
+            return self.after_keys(ui);
+        }
+        Go::To(Step::Passphrase(0))
+    }
+
+    /// Key files from an earlier plan whose groups are gone from KEYS; whether
+    /// there were any.
+    fn drop_unasked(&mut self, keys: &[Key]) -> bool {
+        let had = self.keys.len();
         self.keys.retain(|(g, _, p)| {
-            let keep = groups.contains(g);
+            let keep = keys.iter().any(|k| k.group == *g);
             if !keep {
                 sys::wipe_file(p);
             }
             keep
         });
-        if keys.is_empty() {
-            return self.after_keys(ui);
-        }
-        Go::To(Step::Passphrase(0))
+        self.keys.len() < had
     }
 
     /// A key this stick can't ask for: say so, never skip it.
@@ -628,6 +634,15 @@ impl App {
             Err(g) => return g,
         };
         self.plan = Some(p.clone());
+        // A disk left out here, after the passphrases: those typed for it go,
+        // and the plan is made again, as this one was given their files.  (One with
+        // a problem may name no keys for that alone.)
+        if !self.leave_out.is_empty() && self.key_retry.is_none() && p.problems.is_empty() {
+            let keys = self.asked_keys();
+            if self.drop_unasked(&keys) {
+                return Go::Stay;
+            }
+        }
         let open = self.status.as_ref().is_none_or(|st| st.open);
         // What still blocks the run.  Start again's `--only close` comes
         // first when anything is open, and lets go of what `ours_busy`
@@ -1055,11 +1070,11 @@ impl App {
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.partitions.is_empty() {
-                s::MD_PARTITIONS_TODO.to_string()
+                if lack == plan::Lack::UnmountedApart { s::MD_PARTITIONS_APART_TODO } else { s::MD_PARTITIONS_TODO }.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
-                let apart = x.lvs.iter().all(|l| plan::Lack::of(l) == plan::Lack::UnmountedApart);
+                let apart = x.lvs.iter().all(|l| matches!(plan::Lack::of(l), plan::Lack::UnmountedApart | plan::Lack::OwnTree));
                 if apart { s::ONLY_COPY_LVS_APART_TODO } else { s::ONLY_COPY_LVS_TODO }.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
@@ -1189,7 +1204,7 @@ impl App {
         } else if !x.partitions.is_empty() {
             let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref());
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref(), x.undated, lack == plan::Lack::UnmountedApart);
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
@@ -1260,6 +1275,14 @@ impl App {
         q.esc_no = true;
         match ui.yes_no(&q) {
             Answer::Ok(true) => {
+                // Nor is their target one that the status read before should
+                // name: Try again compares a new one with it (`Seen::holds`).
+                let gone: Vec<String> = self.map.iter().filter(|(src, _, _)| disks.contains(src)).map(|(_, node, _)| node.clone()).collect();
+                if let Some(st) = &mut self.status {
+                    for on in [&mut st.ours, &mut st.earlier, &mut st.recorded, &mut st.partitioned] {
+                        on.retain(|n| !gone.contains(n));
+                    }
+                }
                 for d in disks {
                     if !self.leave_out.contains(d) {
                         self.leave_out.push(d.clone());

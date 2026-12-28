@@ -105,6 +105,10 @@ class Loader(unittest.TestCase):
         lua = rd("stick", "freebsd", "local.lua")
         self.assertIn('loader.setenv("bko.stick-backup", "1")', lua)
         self.assertIn("kenv -q bko.stick-backup", rd("stick", "bsd", "console"))
+        # A failure in the file leaves FreeBSD's own menu, so the image's checks ask whether it worked.
+        self.assertIn('loader.setenv("bko.stick-entry", "1")', lua)
+        checks = [x for x in rd("stick", "freebsd", "checks.sh").splitlines() if "bko.stick-entry" in x]
+        self.assertEqual([len(x) < 300 for x in checks], [True])
         # Second, after the rescue: the first is what Enter and the countdown take.
         self.assertRegex(lua, r"if i == 1 then\s+all\[#all \+ 1\] = backup")
 

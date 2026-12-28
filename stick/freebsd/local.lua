@@ -46,6 +46,7 @@ local ok, why = pcall(function()
 		return good and all or entries()
 	end
 	loader.setenv("loader_menu_multi_user_prompt", "BackOtter rescue")
+	loader.setenv("bko.stick-entry", "1")	-- For checks.sh: the entry is there.
 end)
 if not ok then
 	print("BackOtter: no menu entry for the backup: " .. tostring(why))

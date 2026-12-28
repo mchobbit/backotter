@@ -220,6 +220,8 @@ const TEXTS: &[(&str, &str)] = &[
     ("osrel::parse", "PRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\nID=debian\nVERSION_ID=\"13\"\n"),
     ("blockdev::parse_udev*", "S:disk/by-uuid/0b7e3c52\nS:disk/by-label/root\nL:0\nE:ID_FS_TYPE=ext4\nE:ID_FS_LABEL_ENC=root\\x20fs\n"),
     ("tz*", "CET-1CEST,M3.5.0,M10.5.0/3\n2026-12-08T10:00:00Z\n"),
+    ("mounts::parse_mount_p", "/dev/ada0p2\t\t/\t\tufs\trw\t\t1 1\n/dev/ada1p1\t\t/my data\tufs\trw\t\t2 2\nzroot/a name of more than 24 /mnt/a place of more than 24 zfs\trw,noatime,nfsv4acls 0 0\n"),
+    ("load::ufsid::parse_id", "6592f1b3a1b2c3d4\n0000000000000000\n"),
 ];
 
 /// TARGET's seeds, from the repo at ROOT: none over the target's

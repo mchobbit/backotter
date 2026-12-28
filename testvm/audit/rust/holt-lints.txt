@@ -53,6 +53,7 @@ src/other/bsdlabel.rs
 src/other/geli.rs
 src/other/softraid.rs
 src/other/labelled.rs
+src/load/ufsid.rs
 
 [clippy.toml]
 msrv = "1.85"

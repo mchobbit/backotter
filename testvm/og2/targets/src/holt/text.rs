@@ -302,6 +302,8 @@ pub const ARMS: &[Arm] = &[
         d(bko_holt::fuzz_api::ovlorigin_pairs(t));
         let _ = t;
     })),
+    ("mounts::parse_mount_p", |t, _b| d(bko_holt::mounts::parse_mount_p(t))),
+    ("load::ufsid::parse_id", |t, _b| lines(t, |l| d(bko_holt::load::ufsid::parse_id(l)))),
 ];
 
 /// An overlay arm: runs only in a build with the overlay.

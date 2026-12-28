@@ -503,55 +503,70 @@ pub(crate) mod tests {
     use crate::term::out::{Caps, LineSet, Lines};
     use crate::testkit::{Checker, Rules};
     use crate::text::Clean;
-    use crate::ui::{Button, Chrome, Menu, Message, Password, Progress, Question, Radio};
+    use crate::ui::{
+        Button, Choose, Chosen, Chrome, Cycle, CycleRow, Input, Menu, Message, Passphrase,
+        Password, Progress, Question, Radio, Review, SerialRow, TextView, Words,
+    };
     use std::collections::VecDeque;
 
     /// Events at set times; time moves only as the runner waits.  With
-    /// none left, a hang-up.
+    /// none left, a hang-up, or an error if `next_fails`.
     pub struct FakeIo {
         pub script: VecDeque<(u64, Event)>,
         pub now: u64,
         pub size: Size,
         pub frames: Vec<Vec<u8>>,
         pub profiles: Vec<Profile>,
+        /// Until when each wait was to last.
+        pub waits: Vec<u64>,
+        pub next_fails: bool,
+        /// Writes that work before one fails.
+        pub writes_left: usize,
     }
 
     impl FakeIo {
         pub fn new(script: &[(u64, Event)]) -> FakeIo {
+            // autorewritten
             FakeIo {
                 script: script.iter().copied().collect(),
                 now: 0,
-                size: Size {
-                    rows: 24,
-                    cols: 80,
-                    assumed: false,
-                },
+                size: size(24, 80),
                 frames: Vec::new(),
                 profiles: Vec::new(),
+                waits: Vec::new(),
+                next_fails: false,
+                writes_left: usize::MAX,
             }
         }
     }
 
     impl Io for FakeIo {
         fn next(&mut self, until: Option<u64>) -> io::Result<Event> {
-            match (self.script.front(), until) {
-                (Some(&(at, _)), Some(u)) if at > u => {
-                    self.now = self.now.max(u);
-                    Ok(Event::Tick)
-                }
-                (Some(&(at, e)), _) => {
-                    self.script.pop_front();
-                    self.now = self.now.max(at);
-                    if let Event::Resize(s) = e {
-                        self.size = s;
-                    }
-                    Ok(e)
-                }
-                (None, _) => Ok(Event::Hangup),
+            // autorewritten
+            let until = until.expect("a wait always ends");
+            self.waits.push(until);
+            assert!(self.waits.len() < 1000, "the loop spins");
+            let Some(&(at, event)) = self.script.front() else {
+                return if self.next_fails {
+                    Err(io::ErrorKind::BrokenPipe.into())
+                } else {
+                    Ok(Event::Hangup)
+                };
+            };
+            // An event that waits already comes even when `until` is past.
+            if at > until && at > self.now {
+                self.now = self.now.max(until);
+                return Ok(Event::Tick);
             }
+            self.script.pop_front();
+            self.now = self.now.max(at);
+            if let Event::Resize(s) = event {
+                self.size = s;
+            }
+            Ok(event)
         }
         fn queued(&self) -> bool {
-            false
+            self.script.front().is_some_and(|&(at, _)| at <= self.now)
         }
         fn now_ms(&mut self) -> u64 {
             self.now
@@ -560,6 +575,10 @@ pub(crate) mod tests {
             self.size
         }
         fn write(&mut self, b: &[u8]) -> io::Result<()> {
+            if self.writes_left == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.writes_left -= 1;
             self.frames.push(b.to_vec());
             Ok(())
         }
@@ -569,6 +588,7 @@ pub(crate) mod tests {
     }
 
     pub fn profile(lines: Lines, colour: bool, caps: Caps) -> Profile {
+        // autorewritten
         Profile {
             plain: None,
             lines,
@@ -584,28 +604,50 @@ pub(crate) mod tests {
         }
     }
 
+    fn size(rows: u16, cols: u16) -> Size {
+        Size {
+            rows,
+            cols,
+            assumed: false,
+        }
+    }
+
+    fn key(at: u64, k: Key) -> (u64, Event) {
+        (at, Event::Key(k, 1))
+    }
+
+    /// Each key 10 ms after the one before.
     fn keys(ks: &[Key]) -> Vec<(u64, Event)> {
-        ks.iter()
-            .enumerate()
-            .map(|(i, &k)| (i as u64 * 10, Event::Key(k, i as u32)))
+        (1..).zip(ks).map(|(i, &k)| key(i * 10, k)).collect()
+    }
+
+    /// The keys that type `s`.
+    fn typing(s: &str) -> Vec<Key> {
+        s.chars()
+            .map(|c| if c == ' ' { Key::Space } else { Key::Char(c) })
             .collect()
     }
 
-    fn ui(script: &[(u64, Event)]) -> FullScreen<FakeIo> {
+    fn ui_sized(script: &[(u64, Event)], size: Size) -> FullScreen<FakeIo> {
         let p = profile(Lines::Utf8, true, Caps::ALL);
-        FullScreen::new(
-            FakeIo::new(script),
-            &p,
-            Size {
-                rows: 24,
-                cols: 80,
-                assumed: false,
-            },
-        )
+        FullScreen::new(FakeIo::new(script), &p, size)
+    }
+
+    fn ui(script: &[(u64, Event)]) -> FullScreen<FakeIo> {
+        ui_sized(script, size(24, 80))
+    }
+
+    /// A terminal where these keys are pressed, one at a time.
+    fn pressed(ks: &[Key]) -> FullScreen<FakeIo> {
+        ui(&keys(ks))
     }
 
     fn o(s: &str) -> Clean {
         Clean::ours(s)
+    }
+
+    fn chrome() -> Chrome {
+        Chrome::ours("Test", "A dialog")
     }
 
     fn menu() -> Menu {
@@ -613,9 +655,48 @@ pub(crate) mod tests {
         Menu::new(Chrome::ours("Test", "A menu"), o("Pick one."), items)
     }
 
+    fn radio(chosen: Option<usize>) -> Radio {
+        let items = vec![o("a"), o("b"), o("c")];
+        Radio::new(chrome(), o("Pick."), items, chosen)
+    }
+
+    /// A progress dialog with a Cancel button, 1, on `x`.
+    fn progress() -> Progress {
+        let mut p = Progress::new(
+            Chrome::ours("Restore", "Restoring lovelace"),
+            o("Copying your files back."),
+        );
+        p.buttons = vec![Button::other("Cancel", Some('x'), 1)];
+        p
+    }
+
+    fn step(pct: Option<u8>, next_ms: u64) -> Tick {
+        Tick::At {
+            text: None,
+            pct,
+            line: o("of 61.2 GB"),
+            next_ms,
+        }
+    }
+
+    fn sent(f: &FullScreen<FakeIo>) -> String {
+        String::from_utf8_lossy(&f.io.frames.concat()).into_owned()
+    }
+
+    fn lens(f: &FullScreen<FakeIo>) -> Vec<usize> {
+        f.io.frames.iter().map(Vec::len).collect()
+    }
+
+    /// Which of the frames sent are full ones.
+    fn full(f: &FullScreen<FakeIo>) -> Vec<usize> {
+        let lens = lens(f);
+        (0..lens.len()).filter(|&i| lens[i] > 1500).collect()
+    }
+
     /// Every frame sent is allowed for the profile; the screen they
     /// leave, as text.
     fn checked(f: &FullScreen<FakeIo>) -> String {
+        // autorewritten
         let mut ck = Checker::new(Rules {
             lines: Lines::Utf8,
             colour: true,
@@ -637,176 +718,89 @@ pub(crate) mod tests {
         s
     }
 
+    // The loop.
+
     #[test]
     fn a_menu_moves_and_enter_picks() {
-        let mut f = ui(&keys(&[
+        // autorewritten
+        let mut f = pressed(&[
             Key::Down,
             Key::Down,
             Key::Up,
             Key::Down,
             Key::Down,
             Key::Enter,
-        ]));
+        ]);
         assert_eq!(f.menu(&menu()), Answer::Ok(3));
         checked(&f);
+        assert_eq!(lens(&f).len(), 6, "one before each key");
         // One full frame, then small diffs.
-        assert!(f.io.frames[0].len() > 1500);
-        assert!(
-            f.io.frames[1..].iter().all(|fr| fr.len() < 200),
-            "{:?}",
-            f.io.frames.iter().map(Vec::len).collect::<Vec<_>>()
-        );
+        assert_eq!(full(&f), [0]);
+        assert!(lens(&f)[1..].iter().all(|&n| n < 200), "{:?}", lens(&f));
     }
 
     #[test]
-    fn esc_backs_out_and_buttons_answer() {
-        assert_eq!(ui(&keys(&[Key::Esc])).menu(&menu()), Answer::Back);
-        let mut m = menu();
-        m.buttons.push(Button::shell());
-        m.buttons.push(Button::other("Keyboard", Some('k'), 7));
-        assert_eq!(ui(&keys(&[Key::Char('s')])).menu(&m), Answer::Shell);
-        assert_eq!(ui(&keys(&[Key::Char('K')])).menu(&m), Answer::Button(7));
-        assert_eq!(
-            ui(&keys(&[Key::Tab, Key::Tab, Key::Enter])).menu(&m),
-            Answer::Back
-        );
+    fn keys_that_came_together_are_drawn_once() {
+        let mut f = ui(&[
+            key(10, Key::Down),
+            key(10, Key::Down),
+            key(10, Key::Down),
+            key(20, Key::Enter),
+        ]);
+        assert_eq!(f.menu(&menu()), Answer::Ok(3));
+        assert_eq!(lens(&f).len(), 2, "at 0 and after the three");
     }
 
     #[test]
-    fn a_radio_with_nothing_chosen_says_why_ok_waits() {
-        let r = Radio::new(
-            Chrome::ours("Machine", "Which machine?"),
-            o("Pick."),
-            vec![o("a"), o("b")],
-            None,
-        );
-        let mut f = ui(&keys(&[
-            Key::Enter,
-            Key::Enter,
-            Key::Down,
-            Key::Down,
-            Key::Enter,
-        ]));
-        assert_eq!(f.radio(&r), Answer::Ok(1));
-        let shown = String::from_utf8_lossy(&f.io.frames.concat()).to_string();
-        assert!(shown.contains("Pick one first"), "the notice");
-        checked(&f);
+    fn a_waiting_dialog_is_redrawn_in_full_every_refresh() {
+        let mut f = ui(&[key(150_000, Key::Enter)]);
+        assert_eq!(f.menu(&menu()), Answer::Ok(0));
+        assert_eq!(f.io.waits, [60_000, 120_000, 180_000]);
+        assert_eq!(full(&f), [0, 1, 2], "at 0, 60 and 120 s: {:?}", lens(&f));
     }
 
-    /// Type a location with backups found: Enter on the list takes the
-    /// row; typing in the field and Enter takes the address; Enter on a
-    /// row with something typed still takes the row; OK with an empty
-    /// field takes the row.
+    /// The time runs from the last full frame, whatever made it full, and
+    /// on from one dialog to the next; a small one doesn't put it off.
     #[test]
-    fn a_list_and_a_field_answer_a_row_or_what_was_typed() {
-        let mut c = crate::ui::Choose::new(
-            Chrome::ours("Machine", "Where is the backup?"),
-            o("Found:"),
-            vec![o("disk a"), o("disk b")],
-            Some(0),
-        );
-        c.between = o("Or type:");
-        c.buttons = vec![Button::ok(), Button::shell()];
-        let mut f = ui(&keys(&[Key::Down, Key::Enter]));
-        assert_eq!(f.choose(&c), Answer::Ok(crate::ui::Chosen::Row(1)));
-        assert!(
-            checked(&f).contains("(*) disk b"),
-            "the choice follows the focus"
-        );
-        let mut f = ui(&keys(&[Key::Enter]));
-        assert_eq!(
-            f.choose(&c),
-            Answer::Ok(crate::ui::Chosen::Row(0)),
-            "the first row chosen at the start"
-        );
-        let mut f = ui(&keys(&[
-            Key::Tab,
-            Key::Char('/'),
-            Key::Char('s'),
-            Key::Enter,
-        ]));
-        assert_eq!(
-            f.choose(&c),
-            Answer::Ok(crate::ui::Chosen::Typed("/s".into())),
-            "s is typed in the field, not Shell"
-        );
-        let mut f = ui(&keys(&[
-            Key::Tab,
-            Key::Char('/'),
-            Key::Tab,
-            Key::Tab,
-            Key::Tab,
-            Key::Enter,
-        ]));
-        assert_eq!(
-            f.choose(&c),
-            Answer::Ok(crate::ui::Chosen::Row(0)),
-            "the list again: its row"
-        );
-        let mut f = ui(&keys(&[Key::Tab, Key::Tab, Key::Enter]));
-        assert_eq!(
-            f.choose(&c),
-            Answer::Ok(crate::ui::Chosen::Row(0)),
-            "OK, the field empty"
-        );
-        let mut f = ui(&keys(&[
-            Key::Tab,
-            Key::Char('/'),
-            Key::Char('x'),
-            Key::Tab,
-            Key::Enter,
-        ]));
-        assert_eq!(
-            f.choose(&c),
-            Answer::Ok(crate::ui::Chosen::Typed("/x".into())),
-            "OK with an address typed"
-        );
-        c.focus_field = true;
-        c.value = "/y".into();
-        let mut f = ui(&keys(&[Key::Enter]));
-        assert_eq!(
-            f.choose(&c),
-            Answer::Ok(crate::ui::Chosen::Typed("/y".into())),
-            "the focus in the field"
-        );
+    fn the_refresh_counts_from_the_last_full_frame() {
+        // autorewritten
+        let mut f = ui(&[
+            key(10_000, Key::Down),
+            key(20_000, Key::Enter),
+            (30_000, Event::Resize(size(30, 100))),
+            key(40_000, Key::Enter),
+        ]);
+        assert_eq!(f.menu(&menu()), Answer::Ok(1));
+        assert_eq!(f.menu(&menu()), Answer::Ok(0));
+        assert_eq!(f.io.waits, [60_000, 60_000, 80_000, 90_000]);
+        assert_eq!(full(&f), [0, 2, 3]);
+        // A refused OK is no new start.
+        let mut f = ui(&[key(70_000, Key::Enter), key(80_000, Key::Esc)]);
+        assert_eq!(f.radio(&radio(None)), Answer::Back);
+        assert_eq!(f.io.waits, [60_000, 120_000, 120_000]);
+        assert_eq!(full(&f), [0, 1]);
     }
 
     #[test]
-    fn a_password_is_typed_and_comes_back_as_a_secret() {
-        let ks = [
-            Key::Char('p'),
-            Key::Char('w'),
-            Key::Char('x'),
-            Key::Backspace,
-            Key::Space,
-            Key::Char('s'),
-            Key::Enter,
-        ];
-        let mut f = ui(&keys(&ks));
-        match f.password(&Password::new(
-            Chrome::ours("Repository", "The backup password"),
-            o("Type it."),
-        )) {
-            Answer::Ok(s) => assert_eq!(s.expose(), b"pw s"),
-            _ => panic!("no secret"),
-        }
-        let sent = String::from_utf8_lossy(&f.io.frames.concat()).to_string();
-        assert!(!sent.contains("pw"), "no cell ever holds the secret");
-        assert!(checked(&f).contains("[****"));
+    fn a_refresh_of_nothing_is_once_a_second() {
+        let mut f = ui(&[key(1500, Key::Enter)]);
+        f.profile.refresh_s = 0;
+        assert_eq!(f.menu(&menu()), Answer::Ok(0));
+        assert_eq!(f.io.waits, [1000, 2000]);
     }
 
+    /// A redraw that falls due while keys are queued comes once they are
+    /// handled.
     #[test]
-    fn yes_no_and_message() {
-        let q = Question::new(Chrome::ours("a", "b"), o("Sure?"));
-        assert_eq!(ui(&keys(&[Key::Enter])).yes_no(&q), Answer::Ok(true));
-        assert_eq!(
-            ui(&keys(&[Key::Right, Key::Enter])).yes_no(&q),
-            Answer::Ok(false)
-        );
-        assert_eq!(
-            ui(&keys(&[Key::Enter])).message(&Message::new(Chrome::ours("a", "b"), o("Hi."))),
-            Answer::Ok(())
-        );
+    fn a_redraw_due_waits_for_the_queued_keys() {
+        let mut f = ui(&[
+            key(60_000, Key::Down),
+            key(60_000, Key::Down),
+            key(60_010, Key::Enter),
+        ]);
+        assert_eq!(f.menu(&menu()), Answer::Ok(2));
+        assert_eq!(full(&f), [0, 1]);
+        assert_eq!(f.io.waits, [60_000, 60_000, 120_000]);
     }
 
     #[test]
@@ -817,60 +811,74 @@ pub(crate) mod tests {
         let mut f = ui(&[]);
         assert_eq!(f.menu(&menu()), Answer::Quit);
         assert_eq!(f.signal(), None);
+        assert!(f.error().is_none());
+    }
+
+    /// The app may still ask something before it sees the signal: that
+    /// runs, and the signal stays until a newer one.
+    #[test]
+    fn a_signal_outlives_the_next_dialogs() {
+        // autorewritten
+        let mut f = ui(&[
+            (5, Event::Signal(15)),
+            key(10, Key::Enter),
+            (15, Event::Signal(1)),
+        ]);
+        assert_eq!(f.menu(&menu()), Answer::Quit);
+        assert_eq!(f.menu(&menu()), Answer::Ok(0));
+        assert_eq!(f.signal(), Some(15));
+        assert_eq!(f.menu(&menu()), Answer::Quit);
+        assert_eq!(f.signal(), Some(1));
+    }
+
+    #[test]
+    fn an_error_quits_and_is_kept() {
+        // autorewritten
+        let kind = |f: &FullScreen<FakeIo>| f.error().map(io::Error::kind);
+        let mut f = pressed(&[Key::Down, Key::Enter]);
+        f.io.writes_left = 1;
+        assert_eq!(f.menu(&menu()), Answer::Quit);
+        assert_eq!(kind(&f), Some(io::ErrorKind::WriteZero));
+        assert_eq!(f.signal(), None);
+        // The next dialog runs, and a newer error takes its place.
+        f.io.writes_left = usize::MAX;
+        assert_eq!(f.menu(&menu()), Answer::Ok(0));
+        assert_eq!(kind(&f), Some(io::ErrorKind::WriteZero));
+        f.io.next_fails = true;
+        assert_eq!(f.menu(&menu()), Answer::Quit);
+        assert_eq!(kind(&f), Some(io::ErrorKind::BrokenPipe));
     }
 
     #[test]
     fn a_small_terminal_gets_the_notice_until_it_grows() {
-        let small = Size {
-            rows: 14,
-            cols: 60,
-            assumed: false,
-        };
-        let p = profile(Lines::Utf8, true, Caps::ALL);
+        // autorewritten
+        let small = size(14, 60);
         let script = [
-            (10, Event::Key(Key::Down, 1)),
-            (
-                20,
-                Event::Resize(Size {
-                    rows: 24,
-                    cols: 80,
-                    assumed: false,
-                }),
-            ),
-            (30, Event::Key(Key::Enter, 2)),
+            key(10, Key::Down),
+            (20, Event::Resize(size(24, 80))),
+            key(30, Key::Enter),
         ];
-        let mut f = FullScreen::new(FakeIo::new(&script), &p, small);
+        let mut f = ui_sized(&script, small);
         assert_eq!(
             f.menu(&menu()),
             Answer::Ok(0),
             "Down went to the notice, not the menu"
         );
-        let first = String::from_utf8_lossy(&f.io.frames[0]).to_string();
+        let first = String::from_utf8_lossy(&f.io.frames[0]);
         assert!(
             first.contains("This window is too small") && first.contains("60 columns and 14 rows")
         );
-        let after = String::from_utf8_lossy(&f.io.frames.concat()).to_string();
-        assert!(after.contains("A menu"), "the dialog after the resize");
-        // p goes on in plain mode; Enter measures again.
-        let mut f = FullScreen::new(
-            FakeIo::new(&[(10, Event::Key(Key::Char('p'), 1))]),
-            &p,
-            small,
-        );
-        assert_eq!(f.menu(&menu()), Answer::Plain);
-        let mut f = FullScreen::new(
-            FakeIo::new(&[
-                (10, Event::Key(Key::Enter, 1)),
-                (20, Event::Key(Key::Enter, 2)),
-            ]),
-            &p,
-            small,
-        );
-        f.io.size = Size {
-            rows: 30,
-            cols: 100,
-            assumed: false,
-        };
+        assert!(sent(&f).contains("A menu"), "the dialog after the resize");
+
+        // One row or one column too few is too small.
+        for s in [size(23, 80), size(24, 79)] {
+            let mut f = ui_sized(&keys(&[Key::Enter]), s);
+            assert_eq!(f.menu(&menu()), Answer::Quit, "{s:?}");
+        }
+
+        // Enter measures again.
+        let mut f = ui_sized(&keys(&[Key::Enter, Key::Enter]), small);
+        f.io.size = size(30, 100);
         assert_eq!(
             f.menu(&menu()),
             Answer::Ok(0),
@@ -879,17 +887,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_notice_takes_p_and_s_and_no_other_key() {
+        // autorewritten
+        let on_notice = |ks: &[Key]| ui_sized(&keys(ks), size(14, 60)).menu(&menu());
+        // The menu has no Shell button, and isn't the first screen.
+        for c in ['p', 'P'] {
+            assert_eq!(on_notice(&[Key::Char(c)]), Answer::Plain);
+        }
+        for c in ['s', 'S'] {
+            assert_eq!(on_notice(&[Key::Char(c)]), Answer::Shell);
+        }
+        let others = [Key::Esc, Key::Tab, Key::Char('l'), Key::Char('x')];
+        assert_eq!(on_notice(&others), Answer::Quit, "the hang-up after them");
+    }
+
+    #[test]
     fn the_first_screen_takes_l_c_and_p() {
+        // autorewritten
         let mut m = menu();
         m.chrome = m.chrome.first();
-        let mut f = ui(&keys(&[Key::Char('L'), Key::Char('c'), Key::Char('P')]));
+        let mut f = pressed(&[Key::Char('L'), Key::Char('c'), Key::Char('P')]);
         assert_eq!(f.menu(&m), Answer::Plain);
-        assert_eq!((f.profile.lines, f.profile.colour), (Lines::Dec, false));
-        assert_eq!(f.io.profiles.len(), 2);
+        let style = |p: &Profile| (p.lines, p.colour);
+        assert_eq!(style(&f.profile), (Lines::Dec, false));
+        let told: Vec<_> = f.io.profiles.iter().map(style).collect();
+        assert_eq!(told, [(Lines::Dec, true), (Lines::Dec, false)]);
+        assert_eq!(full(&f), [0, 1, 2], "each change is drawn in full");
         // Elsewhere they do nothing.
-        let mut f = ui(&keys(&[Key::Char('l'), Key::Char('p'), Key::Enter]));
+        let mut f = pressed(&[Key::Char('l'), Key::Char('c'), Key::Char('p'), Key::Enter]);
         assert_eq!(f.menu(&menu()), Answer::Ok(0));
-        assert_eq!(f.profile.lines, Lines::Utf8);
+        assert_eq!(style(&f.profile), (Lines::Utf8, true));
+        assert!(f.io.profiles.is_empty());
     }
 
     /// On a console that can't draw DEC (the Linux VT), L skips it.
@@ -897,71 +925,559 @@ pub(crate) mod tests {
     fn l_skips_what_the_console_cant_draw() {
         let mut m = menu();
         m.chrome = m.chrome.first();
-        let mut f = ui(&keys(&[Key::Char('L'), Key::Char('P')]));
+        let mut f = pressed(&[Key::Char('L'), Key::Char('P')]);
         f.profile.draws = LineSet::NO_DEC;
         assert_eq!(f.menu(&m), Answer::Plain);
         assert_eq!(f.profile.lines, Lines::Ascii);
     }
 
-    #[test]
-    fn a_waiting_dialog_is_redrawn_in_full_every_refresh() {
-        let mut f = ui(&[(150_000, Event::Key(Key::Enter, 1))]);
-        assert_eq!(f.menu(&menu()), Answer::Ok(0));
-        let full: Vec<usize> =
-            f.io.frames
-                .iter()
-                .map(Vec::len)
-                .filter(|&n| n > 1500)
-                .collect();
-        assert_eq!(
-            full.len(),
-            3,
-            "at 0, 60 and 120 s: {:?}",
-            f.io.frames.iter().map(Vec::len).collect::<Vec<_>>()
-        );
-    }
+    // Progress: the ticker and the timer.
 
     #[test]
     fn progress_ticks_to_done_with_small_steps() {
-        let mut p = Progress::new(
-            Chrome::ours("Restore", "Restoring lovelace"),
-            o("Copying your files back."),
-        );
-        p.buttons = vec![Button::other("Cancel", Some('x'), 1)];
-        let mut f = ui(&[]);
-        f.io.script.push_back((1_000_000, Event::Key(Key::Esc, 1)));
+        // autorewritten
+        let mut f = ui(&[key(1_000_000, Key::Esc)]);
         let mut n = 0u8;
         let mut tick = || {
             n += 1;
             if n > 20 {
                 Tick::Done
             } else {
-                Tick::At {
-                    text: None,
-                    pct: Some(n * 5),
-                    line: o("of 61.2 GB"),
-                    next_ms: 500,
-                }
+                step(Some(n * 5), 500)
             }
         };
-        assert_eq!(f.progress(&p, &mut tick), Answer::Ok(()));
+        assert_eq!(f.progress(&progress(), &mut tick), Answer::Ok(()));
         let screen = checked(&f);
         // Past the first frame and the first step, each update is small:
         // the bar's new cells, the figures, and the timer once a second.
-        let sizes: Vec<usize> = f.io.frames.iter().map(Vec::len).collect();
+        let sizes = lens(&f);
         assert!(sizes[2..].iter().all(|&s| s < 60), "{sizes:?}");
         assert!(
             screen.contains("100 %") && screen.contains("0:09"),
             "the timer counts:\n{screen}"
         );
-        // A button's letter leaves it, Enter doesn't.
-        let mut f = ui(&keys(&[Key::Enter, Key::Char('x')]));
-        let mut tick = || Tick::At {
-            text: None,
-            pct: None,
-            line: o("running"),
-            next_ms: 5,
+    }
+
+    #[test]
+    fn a_ticker_done_at_once_draws_nothing() {
+        let mut f = ui(&[(0, Event::Signal(15))]);
+        assert_eq!(
+            f.progress(&progress(), &mut || Tick::Done),
+            Answer::Ok(()),
+            "Done comes before the signal"
+        );
+        assert!(f.io.frames.is_empty());
+        assert_eq!(f.signal(), None);
+    }
+
+    /// The timer counts from this dialog's start, and wakes the loop on
+    /// its own seconds however long the ticker sleeps.
+    #[test]
+    fn the_timer_wakes_the_loop_each_second() {
+        // autorewritten
+        let mut f = ui(&[key(5300, Key::Enter), key(7500, Key::Char('x'))]);
+        assert_eq!(f.menu(&menu()), Answer::Ok(0));
+        let mut asked = 0;
+        let mut tick = || {
+            asked += 1;
+            step(None, 60_000)
         };
-        assert_eq!(f.progress(&p, &mut tick), Answer::Button(1));
+        assert_eq!(f.progress(&progress(), &mut tick), Answer::Button(1));
+        assert_eq!(asked, 1);
+        assert_eq!(f.io.waits[1..], [6300, 7300, 8300]);
+        assert!(checked(&f).contains("0:02"));
+    }
+
+    #[test]
+    fn a_ticker_is_asked_every_10_ms_at_most() {
+        let mut f = ui(&[key(25, Key::Char('x'))]);
+        let mut asked = 0;
+        let mut tick = || {
+            asked += 1;
+            step(None, 0)
+        };
+        assert_eq!(f.progress(&progress(), &mut tick), Answer::Button(1));
+        assert_eq!((asked, &f.io.waits[..]), (3, &[10, 20, 30][..]));
+    }
+
+    #[test]
+    fn a_ticker_goes_on_under_the_notice() {
+        // autorewritten
+        let mut f = ui_sized(&[], size(14, 60));
+        f.io.script.push_back(key(1_000_000, Key::Enter));
+        let mut left = 3;
+        let mut tick = || {
+            left -= 1;
+            if left == 0 {
+                Tick::Done
+            } else {
+                step(None, 100)
+            }
+        };
+        assert_eq!(f.progress(&progress(), &mut tick), Answer::Ok(()));
+        assert_eq!(f.io.now, 200);
+    }
+
+    #[test]
+    fn progress_is_left_by_a_letter_drawn_or_hidden() {
+        // autorewritten
+        let run = |p: &Progress, ks: &[Key]| pressed(ks).progress(p, &mut || step(None, 5));
+        let mut p = progress();
+        // Nothing has the focus: Enter does nothing.
+        assert_eq!(run(&p, &[Key::Enter, Key::Char('x')]), Answer::Button(1));
+        assert_eq!(run(&p, &[Key::Char('l')]), Answer::Quit);
+        p.hidden = vec![
+            Button::other("Log", Some('l'), 2),
+            Button::other("Log again", Some('l'), 3),
+            Button::other("Hidden by Cancel", Some('x'), 4),
+        ];
+        assert_eq!(run(&p, &[Key::Char('L')]), Answer::Button(2));
+        assert_eq!(run(&p, &[Key::Char('x')]), Answer::Button(1));
+        // The first screen's own letters come after a hidden one.
+        p.chrome = p.chrome.first();
+        assert_eq!(run(&p, &[Key::Char('l')]), Answer::Button(2));
+        assert_eq!(run(&p, &[Key::Char('p')]), Answer::Plain);
+        p.buttons = vec![Button::ok()];
+        assert_eq!(run(&p, &[Key::Tab, Key::Enter]), Answer::Ok(()));
+    }
+
+    // Each dialog's answers.
+
+    #[test]
+    fn esc_backs_out_and_buttons_answer() {
+        // autorewritten
+        assert_eq!(pressed(&[Key::Esc]).menu(&menu()), Answer::Back);
+        let mut m = menu();
+        m.buttons.push(Button::shell());
+        m.buttons.push(Button::other("Keyboard", Some('k'), 7));
+        assert_eq!(pressed(&[Key::Char('s')]).menu(&m), Answer::Shell);
+        assert_eq!(pressed(&[Key::Char('K')]).menu(&m), Answer::Button(7));
+        assert_eq!(
+            pressed(&[Key::Tab, Key::Tab, Key::Enter]).menu(&m),
+            Answer::Back
+        );
+        assert_eq!(
+            pressed(&[Key::Down, Key::Tab, Key::Enter]).menu(&m),
+            Answer::Ok(1),
+            "OK picks the current row too"
+        );
+    }
+
+    #[test]
+    fn a_menu_of_nothing_goes_back() {
+        let m = Menu::new(chrome(), o("No disks."), Vec::new());
+        assert_eq!(pressed(&[Key::Enter]).menu(&m), Answer::Back);
+        assert_eq!(pressed(&[Key::Tab, Key::Enter]).menu(&m), Answer::Back);
+    }
+
+    #[test]
+    fn a_radio_with_nothing_chosen_says_why_ok_waits() {
+        // autorewritten
+        let mut f = pressed(&[Key::Enter, Key::Tab, Key::Enter, Key::Enter]);
+        assert_eq!(f.radio(&radio(None)), Answer::Quit);
+        assert!(checked(&f).contains("Pick one first"), "said again");
+        assert_eq!(full(&f), [0], "the notice is a small change");
+        let mut f = pressed(&[Key::Enter, Key::Enter, Key::Down, Key::Down, Key::Enter]);
+        assert_eq!(f.radio(&radio(None)), Answer::Ok(1));
+        assert!(sent(&f).contains("Pick one first"));
+        assert!(
+            !checked(&f).contains("Pick one first"),
+            "a key takes it away"
+        );
+    }
+
+    #[test]
+    fn a_blocked_row_says_why_ok_waits() {
+        // autorewritten
+        let mut r = radio(Some(1));
+        r.blocked = vec![
+            (0, o("Not a.")),
+            (1, o("Bad checksum.")),
+            (1, o("Never said.")),
+        ];
+        let mut f = pressed(&[Key::Enter]);
+        assert_eq!(f.radio(&r), Answer::Quit);
+        assert!(checked(&f).contains("Bad checksum."));
+        assert_eq!(full(&f), [0]);
+        assert_eq!(
+            pressed(&[Key::Enter, Key::Down, Key::Enter]).radio(&r),
+            Answer::Ok(2)
+        );
+    }
+
+    #[test]
+    fn a_live_radio_tells_each_row_once() {
+        // autorewritten
+        let mut r = radio(Some(0));
+        r.try_it = Some(o("Try it here:"));
+        r.blocked = vec![(1, o("Not b."))];
+        let told = |r: &Radio, ks: &[Key]| {
+            let mut rows = Vec::new();
+            let mut f = pressed(ks);
+            let answer = f.radio_live(r, &mut |i| rows.push(i));
+            checked(&f);
+            (answer, rows)
+        };
+        // Not the row it starts on, nor its row again for a key typed to
+        // try it, or once OK was refused.
+        assert_eq!(told(&r, &[Key::Tab, Key::Esc]), (Answer::Back, vec![]));
+        let ks = [
+            Key::Up,
+            Key::Down,
+            Key::Enter,
+            Key::Tab,
+            Key::Char('q'),
+            Key::Enter,
+            Key::Tab,
+            Key::Tab,
+            Key::Tab,
+            Key::Down,
+            Key::Down,
+            Key::Enter,
+        ];
+        assert_eq!(told(&r, &ks), (Answer::Ok(2), vec![1, 2]));
+        let ks = [Key::Down, Key::Down, Key::Up, Key::Esc];
+        assert_eq!(told(&r, &ks), (Answer::Back, vec![1, 2, 1]));
+        r.chosen = None;
+        let ks = [Key::Enter, Key::Down, Key::Enter];
+        assert_eq!(told(&r, &ks), (Answer::Ok(0), vec![0]));
+    }
+
+    /// Type a location with backups found: Enter on the list takes the
+    /// row; typing in the field and Enter takes the address; Enter on a
+    /// row with something typed still takes the row; OK with an empty
+    /// field takes the row.
+    #[test]
+    fn a_list_and_a_field_answer_a_row_or_what_was_typed() {
+        // autorewritten
+        let mut c = Choose::new(
+            Chrome::ours("Machine", "Where is the backup?"),
+            o("Found:"),
+            vec![o("disk a"), o("disk b")],
+            Some(0),
+        );
+        c.between = o("Or type:");
+        c.buttons = vec![Button::ok(), Button::shell()];
+        let row = |i| Answer::Ok(Chosen::Row(i));
+        let typed = |s: &str| Answer::Ok(Chosen::Typed(s.into()));
+        let choose = |c: &Choose, ks: &[Key]| pressed(ks).choose(c);
+
+        let mut f = pressed(&[Key::Down, Key::Enter]);
+        assert_eq!(f.choose(&c), row(1));
+        assert!(
+            checked(&f).contains("(*) disk b"),
+            "the choice follows the focus"
+        );
+        assert_eq!(
+            choose(&c, &[Key::Enter]),
+            row(0),
+            "the first row chosen at the start"
+        );
+        assert_eq!(
+            choose(&c, &[Key::Tab, Key::Char('/'), Key::Char('s'), Key::Enter]),
+            typed("/s"),
+            "s is typed in the field, not Shell"
+        );
+        let back_to_the_list = [
+            Key::Tab,
+            Key::Char('/'),
+            Key::Tab,
+            Key::Tab,
+            Key::Tab,
+            Key::Enter,
+        ];
+        assert_eq!(
+            choose(&c, &back_to_the_list),
+            row(0),
+            "the list again: its row"
+        );
+        assert_eq!(
+            choose(&c, &[Key::Tab, Key::Tab, Key::Enter]),
+            row(0),
+            "OK, the field empty"
+        );
+        assert_eq!(
+            choose(&c, &[Key::Tab, Key::Space, Key::Enter]),
+            row(0),
+            "only a space typed"
+        );
+        assert_eq!(
+            choose(
+                &c,
+                &[
+                    Key::Tab,
+                    Key::Char('/'),
+                    Key::Char('x'),
+                    Key::Tab,
+                    Key::Enter
+                ]
+            ),
+            typed("/x"),
+            "OK with an address typed"
+        );
+        c.focus_field = true;
+        c.value = "/y ".into();
+        assert_eq!(
+            choose(&c, &[Key::Enter]),
+            typed("/y "),
+            "the focus in the field, the text as it was typed"
+        );
+        c.value.clear();
+        c.chosen = None;
+        let mut f = pressed(&[Key::Enter]);
+        assert_eq!(f.choose(&c), Answer::Quit);
+        assert!(checked(&f).contains("Pick one first"));
+        assert_eq!(full(&f), [0]);
+    }
+
+    #[test]
+    fn an_input_answers_what_was_typed() {
+        let mut i = Input::new(chrome(), o("Type it."));
+        assert_eq!(pressed(&[Key::Enter]).input(&i), Answer::Ok(String::new()));
+        i.value = " a".into();
+        let ks = [Key::Char('b'), Key::Space, Key::Enter];
+        assert_eq!(pressed(&ks).input(&i), Answer::Ok(" ab ".into()));
+        assert_eq!(pressed(&[Key::Esc]).input(&i), Answer::Back);
+    }
+
+    #[test]
+    fn a_password_is_typed_and_comes_back_as_a_secret() {
+        // autorewritten
+        let ks = [
+            Key::Char('p'),
+            Key::Char('w'),
+            Key::Char('x'),
+            Key::Backspace,
+            Key::Space,
+            Key::Char('s'),
+            Key::Enter,
+        ];
+        let mut f = pressed(&ks);
+        match f.password(&Password::new(
+            Chrome::ours("Repository", "The backup password"),
+            o("Type it."),
+        )) {
+            Answer::Ok(s) => assert_eq!(s.expose(), b"pw s"),
+            _ => panic!("no secret"),
+        }
+        assert!(!sent(&f).contains("pw"), "no cell ever holds the secret");
+        assert!(checked(&f).contains("[****"));
+    }
+
+    #[test]
+    fn a_passphrase_answers_each_field_in_order() {
+        // autorewritten
+        let labels = vec![o("Passphrase:"), o("Type it again:")];
+        let p = Passphrase::new(chrome(), o("A new one."), labels);
+        let ks = [
+            typing("one"),
+            vec![Key::Enter],
+            typing("two"),
+            vec![Key::Enter],
+        ]
+        .concat();
+        match pressed(&ks).passphrase(&p) {
+            Answer::Ok(s) => {
+                let s: Vec<_> = s.iter().map(Secret::expose).collect();
+                assert_eq!(s, [b"one", b"two"]);
+            }
+            _ => panic!("no secrets"),
+        }
+        assert!(matches!(pressed(&[Key::Esc]).passphrase(&p), Answer::Back));
+    }
+
+    #[test]
+    fn the_words_say_what_is_missing_then_answer() {
+        // autorewritten
+        let w = Words::new(chrome(), o("Type them."), o(""));
+        let mut f = pressed(&[Key::Enter]);
+        assert!(matches!(f.words(&w), Answer::Quit));
+        assert!(checked(&f).contains("word 1 is empty"));
+        assert_eq!(full(&f), [0]);
+
+        let mut ks = vec![Key::Enter];
+        ks.extend(typing(&"abandon ".repeat(11)));
+        ks.extend(typing("abou"));
+        ks.push(Key::Enter);
+        match pressed(&ks).words(&w) {
+            Answer::Ok(s) => {
+                let want = "abandon ".repeat(11) + "about";
+                assert_eq!(s.expose(), want.as_bytes());
+            }
+            _ => panic!("no words"),
+        }
+        assert!(matches!(pressed(&[Key::Esc]).words(&w), Answer::Back));
+    }
+
+    #[test]
+    fn yes_no_message_and_view() {
+        // autorewritten
+        let mut q = Question::new(chrome(), o("Sure?"));
+        assert_eq!(pressed(&[Key::Enter]).yes_no(&q), Answer::Ok(true));
+        assert_eq!(
+            pressed(&[Key::Right, Key::Enter]).yes_no(&q),
+            Answer::Ok(false)
+        );
+        q.buttons = vec![Button::back(), Button::other("Why", Some('w'), 0)];
+        assert_eq!(pressed(&[Key::Esc]).yes_no(&q), Answer::Back);
+        assert_eq!(pressed(&[Key::Char('w')]).yes_no(&q), Answer::Button(0));
+
+        let mut m = Message::new(chrome(), o("Hi."));
+        assert_eq!(pressed(&[Key::Enter]).message(&m), Answer::Ok(()));
+        m.esc_back = true;
+        assert_eq!(pressed(&[Key::Esc]).message(&m), Answer::Back);
+
+        let mut v = TextView::new(chrome(), vec![o("one"), o("two")]);
+        assert_eq!(pressed(&[Key::Enter]).view(&v), Answer::Ok(()));
+        v.buttons.push(Button::shell());
+        assert_eq!(pressed(&[Key::Char('s')]).view(&v), Answer::Shell);
+    }
+
+    fn review() -> Review {
+        // autorewritten
+        let row = |text: &str, expect: &str, wrong: &str| SerialRow {
+            text: o(text),
+            expect: expect.into(),
+            width: 8,
+            ask: o(""),
+            wrong: o(wrong),
+            confirmed: o(""),
+        };
+        Review {
+            chrome: chrome(),
+            text: o("These disks are erased."),
+            rows: vec![
+                row("disk one", "AB1", "Not disk one's."),
+                row("disk two", "CD2", "Not disk two's."),
+            ],
+            after: o(""),
+            blocked: None,
+            notice: None,
+            plain: o(""),
+            buttons: vec![Button::new("Restore", None, Act::Ok), Button::back()],
+        }
+    }
+
+    fn values(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Enter goes through the fields to Restore; the first row that is
+    /// wrong gets the focus, so typing goes on there.
+    #[test]
+    fn review_needs_every_row_confirmed() {
+        // autorewritten
+        let r = review();
+        let ks = [
+            typing("ab1"),
+            vec![Key::Enter],
+            typing("CD"),
+            vec![Key::Enter, Key::Enter],
+        ]
+        .concat();
+        let mut typed = Vec::new();
+        let mut f = pressed(&ks);
+        assert_eq!(f.review(&r, &mut typed), Answer::Quit);
+        let screen = checked(&f);
+        assert!(screen.contains("Not disk two's.") && !screen.contains("Not disk one's."));
+        assert_eq!(full(&f), [0]);
+        assert_eq!(typed, values(&["ab1", "CD"]));
+
+        let ks = [ks, vec![Key::Char('2'), Key::Enter, Key::Enter]].concat();
+        typed.clear();
+        assert_eq!(pressed(&ks).review(&r, &mut typed), Answer::Ok(()));
+        assert_eq!(typed, values(&["ab1", "CD2"]));
+
+        // Both wrong: the first is said, and its field has the focus.
+        let ks = [Key::Enter, Key::Enter, Key::Enter, Key::Char('x')];
+        let mut typed = Vec::new();
+        let mut f = pressed(&ks);
+        assert_eq!(f.review(&r, &mut typed), Answer::Quit);
+        assert!(sent(&f).contains("Not disk one's."));
+        assert_eq!(typed, values(&["x", ""]));
+    }
+
+    #[test]
+    fn review_hands_back_what_was_typed_with_every_answer() {
+        // autorewritten
+        for (last, answer) in [
+            ((90, Event::Hangup), Answer::Quit),
+            ((90, Event::Signal(15)), Answer::Quit),
+            (key(90, Key::Esc), Answer::Back),
+        ] {
+            let mut typed = values(&["AB"]);
+            let script = [key(10, Key::Char('1')), last];
+            assert_eq!(ui(&script).review(&review(), &mut typed), answer);
+            assert_eq!(typed, values(&["AB1", ""]));
+        }
+    }
+
+    #[test]
+    fn review_never_passes_a_blocked_plan_or_an_unknown_serial() {
+        // autorewritten
+        let to_restore = [Key::Enter, Key::Enter, Key::Enter];
+        let mut r = review();
+        r.blocked = Some(o("The plan has a problem."));
+        let mut typed = values(&["AB1", "wrong"]);
+        let mut f = pressed(&to_restore);
+        assert_eq!(f.review(&r, &mut typed), Answer::Quit);
+        assert!(
+            checked(&f).contains("The plan has a problem."),
+            "before any row"
+        );
+
+        let mut r = review();
+        r.rows[1].expect = " ".into();
+        for value in ["", " "] {
+            let mut typed = values(&["AB1", value]);
+            assert_eq!(
+                pressed(&to_restore).review(&r, &mut typed),
+                Answer::Quit,
+                "nothing to confirm it by"
+            );
+        }
+    }
+
+    #[test]
+    fn a_review_of_no_disks_leaves_typed_alone() {
+        let mut r = review();
+        r.rows.clear();
+        let mut typed = values(&["kept"]);
+        assert_eq!(
+            pressed(&[Key::Enter]).review(&r, &mut typed),
+            Answer::Ok(())
+        );
+        assert_eq!(typed, values(&["kept"]));
+    }
+
+    #[test]
+    fn a_cycle_answers_each_rows_choice() {
+        // autorewritten
+        let row = |start| CycleRow {
+            label: o("/  "),
+            choices: vec![o("ext4"), o("xfs"), o("btrfs")],
+            start,
+            note: o(""),
+        };
+        let c = Cycle {
+            chrome: chrome(),
+            text: o("Filesystems."),
+            rows: vec![row(0), row(2)],
+            after: o(""),
+            as_was: o("as it was"),
+            changed: o("changed"),
+            cant: o("can't"),
+            buttons: vec![Button::ok(), Button::back()],
+        };
+        assert_eq!(pressed(&[Key::Enter]).cycle(&c), Answer::Ok(vec![0, 2]));
+        let ks = [Key::Space, Key::Down, Key::Space, Key::Space, Key::Enter];
+        assert_eq!(pressed(&ks).cycle(&c), Answer::Ok(vec![1, 1]));
+        assert_eq!(pressed(&[Key::Space, Key::Esc]).cycle(&c), Answer::Back);
+    }
+
+    /// The app hands the terminal back before a shell by this.
+    #[test]
+    fn it_is_full_screen() {
+        assert!(ui(&[]).full_screen());
     }
 }

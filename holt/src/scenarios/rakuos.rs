@@ -2,12 +2,17 @@
 //! bootc's lay it out: nobody had seen one when this was written.
 
 use super::ostree::{kinoite_ostree, kinoite_runner};
-use super::{LINUX, MIB, arr, put, refusals, run, s, set_in};
+use super::{LINUX, MIB, arr, plan_text_of, put, refusals, run, s, set_in};
 use crate::json::Value;
+use crate::load::codes::{Notes, Problem};
+use crate::load::commands::{self, Built};
+use crate::load::layout::Layout;
+use crate::load::target::Mapping;
+use crate::load::{Options, Parsed, Stage, parse_args, rawlist};
 use crate::parttable::ESP;
 use crate::parttable::build::{GptSpec, write_gpt};
 use crate::probe::{btrfs, ext, fat, luks};
-use crate::sys::{FakeRunner, Sys};
+use crate::sys::{FakeRunner, Runner, Sys};
 use crate::testutil::Tree;
 
 const CSUM: &str = "10e6a37fe91449ab0256dc707f50023505f76d29b6d34844b63843d0950f7de6";
@@ -476,7 +481,10 @@ fn another_layout() {
 #[test]
 fn anacondas_fstab() {
     let t = kinoite_ostree();
-    t.file("/usr/lib/os-release", OS_RELEASE);
+    // (Without the label `fedora`, as in `rakuos_tree`.)
+    let image = btrfs::sample::image("", 0x1 | 0x20 | 0x40 | 0x100 | 0x200);
+    t.file("/dev/vda3", image)
+        .file("/usr/lib/os-release", OS_RELEASE);
     let v = run(&t, true, kinoite_runner());
     let lines = arr(&v, &["storage", "fstab"]);
     assert!(lines.len() == 5 && lines.iter().all(|l| l.get("derived").is_none()));
@@ -746,4 +754,310 @@ fn supported_release() {
             &OS_RELEASE.replace("VERSION_ID=45", &format!("VERSION_ID={v}"))
         ));
     }
+}
+
+/// load's plan of V, `rakuos_dump`'s, onto a blank vdb.
+fn planned(v: &Value, args: &[&str]) -> Built {
+    let map = Mapping {
+        pairs: vec![("vda".into(), "vdb".into())],
+        ..Mapping::default()
+    };
+    let l = Layout::from_json(v.clone()).unwrap();
+    commands::build(&l, &opts(args), &map)
+}
+
+fn opts(args: &[&str]) -> Options {
+    let a: Vec<String> = ["l.json"]
+        .iter()
+        .chain(args)
+        .map(ToString::to_string)
+        .collect();
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        panic!("{args:?}")
+    };
+    o
+}
+
+/// The installer's layout, planned: the root and the EFI partition mounted
+/// by dump's lines, nothing regenerated, and the notes.
+#[test]
+fn plans() {
+    for encrypted in [false, true] {
+        let mut v = rakuos_dump(encrypted);
+        let b = planned(&v, &["--repo", "/r"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let root = if encrypted {
+            "/dev/mapper/root"
+        } else {
+            "/dev/vdb3"
+        };
+        let m = plan_text_of(b.stage(Stage::Mount));
+        for want in [
+            format!("mount -t btrfs -o subvol=/@ {root} /mnt/bko-target\n"),
+            "mount -t auto -o defaults /dev/vdb2 /mnt/bko-target/boot\n".into(),
+            " /dev/vdb1 /mnt/bko-target/boot/efi\n".into(),
+        ] {
+            assert!(m.contains(&want), "{want}: {m}");
+        }
+        let boot = plan_text_of(b.stage(Stage::Boot));
+        assert!(
+            boot.contains("d=/boot/efi/EFI/fedora; dev=/dev/vdb1\n"),
+            "{boot}"
+        );
+        for no in ["chroot ", "dracut", "grub2-install", "luksAddKey"] {
+            let runs = |l: &str| !l.starts_with('#') && l.contains(no);
+            assert!(!boot.lines().any(runs), "{no}: {boot}");
+        }
+        let luks = |b: &Built| b.notes.iter().any(|n| n.starts_with("RakuOS with LUKS: "));
+        assert_eq!(luks(&b), encrypted, "{:?}", b.notes);
+        if encrypted {
+            let made = plan_text_of(b.stage(Stage::Assemble));
+            assert!(
+                made.contains("cryptsetup luksFormat ") && made.contains(&format!("--uuid={LUKS}")),
+                "{made}"
+            );
+            let asks: Vec<_> = b.keys.iter().map(|k| (&*k.names[0], k.unlock)).collect();
+            assert_eq!(asks, [("root", "passphrase")]);
+        }
+        // The key that the firmware must have, where the source used it.
+        for on in [false, true] {
+            set_in(&mut v, &["firmware", "secure_boot"], on.into());
+            let note = "RakuOS: on another computer with Secure Boot on, RakuOS's key must be enrolled again before it starts";
+            assert_eq!(planned(&v, &[]).notes.iter().any(|n| n == note), on);
+        }
+    }
+    // The user's own line for the EFI partition, `noauto`, is mounted too.
+    let t = rakuos_tree(false);
+    edit(&t, "/etc/fstab", |f| {
+        f + "UUID=1E3B-F9F2 /boot/efi vfat noauto,umask=0077 0 0\n"
+    });
+    let b = planned(&dumped(&t).unwrap(), &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let m = plan_text_of(b.stage(Stage::Mount));
+    assert!(m.contains(" /dev/vdb1 /mnt/bko-target/boot/efi\n"), "{m}");
+}
+
+/// load refuses what dump warned of, in the same words, and what crypttab
+/// asks for beside it.
+#[test]
+fn load_refuses() {
+    let v = rakuos_dump(true);
+    let refused = |v: &Value| {
+        let p = planned(v, &[]).problems;
+        let said = said(v);
+        assert!(
+            !said.is_empty() && said.iter().all(|x| p.contains(x)),
+            "{said:?}: {p:?}"
+        );
+        p
+    };
+    let with = |path: &[&str], x: Value| {
+        let mut v = v.clone();
+        set_in(&mut v, path, x);
+        v
+    };
+    let content = ["storage", "disks", "0", "partitions", "2", "content"];
+    refused(&with(&["firmware", "mode"], "bios".into()));
+    refused(&with(
+        &["storage", "fstab", "1", "options"],
+        "subvol=/root".into(),
+    ));
+    refused(&with(
+        &["boot", "ostree", "entries"],
+        Value::Arr(Vec::new()),
+    ));
+    refused(&with(&["boot", "rakuos", "fsverity"], "yes".into()));
+    refused(&with(&[&content[..], &["version"]].concat(), "1".into()));
+    let tpm = json(r#"[{"id": "0", "type": "systemd-tpm2", "keyslots": ["1"]}]"#);
+    let p = refused(&with(&[&content[..], &["tokens"]].concat(), tpm));
+    assert_eq!(p.len(), 1, "{p:?}");
+    // One whose EFI partition wasn't mounted (dump makes none), and one that
+    // isn't of a running ostree system.
+    refused(&with(&["boot", "rakuos", "boot_uuid"], Value::Null));
+    refused(&with(&["boot", "ostree"], Value::Null));
+    // --accept-luks-defaults is no answer to a header that wasn't read.
+    let unread = with(&[&content[..], &["json_error"]].concat(), "bad at 3".into());
+    let p = planned(&unread, &["--accept-luks-defaults", "vda3"]).problems;
+    assert!(said(&unread).iter().all(|x| p.contains(x)), "{p:?}");
+
+    let line = |k: &str, o: &str| {
+        let e = format!(
+            r#"[{{"name": "root", "device": "UUID={LUKS}", "key_file": "{k}", "options": ["{o}"]}}]"#
+        );
+        planned(&with(&["storage", "crypttab"], json(&e)), &[]).problems
+    };
+    assert_eq!(line("none", "luks"), Vec::<String>::new());
+    assert!(
+        line("/etc/key", "luks")
+            .iter()
+            .any(|p| p.starts_with("ostree: crypttab's root opens with the key file \"/etc/key\""))
+    );
+    assert!(
+        line("none", "tpm2-device=auto")
+            .iter()
+            .any(|p| p.starts_with("ostree: crypttab's root has tpm2-device=auto"))
+    );
+
+    // Fedora's with LUKS stays refused.
+    let p = planned(&with(&["os", "id"], "fedora".into()), &[]).problems;
+    assert!(
+        p.iter().any(|p| p
+            .starts_with("ostree with LUKS isn't restored unless the system is openKylin, ")
+            && p.contains(", or RakuOS, whose passphrase installs are restored: ")),
+        "{p:?}"
+    );
+}
+
+/// What load says of the boot loader in the backup (`rawlist::check_shim`),
+/// problems and notes, the same when asked twice.
+fn looked(v: &Value, args: &[&str], r: impl Runner + 'static) -> (Vec<String>, Vec<String>) {
+    let o = opts(args);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let t = Tree::new("scn-rakuos-shim");
+    let sys = Sys::new(t.root(), Box::new(r), true);
+    let cell = rawlist::Listed::new();
+    let cell = rawlist::may_list(&o).then_some(&cell);
+    let look = || {
+        let (mut p, mut n) = (Vec::new(), Notes::new());
+        let exe = Some("/usr/bin/bko");
+        rawlist::check_shim(&sys, &l, &o, exe, cell, &mut p, &mut n);
+        let text = |x: &Problem| x.text.clone();
+        (
+            p.iter().map(text).collect::<Vec<_>>(),
+            n.iter().map(|x| x.text.clone()).collect::<Vec<_>>(),
+        )
+    };
+    let first = look();
+    assert_eq!(look(), first);
+    first
+}
+
+/// Before anything is written, the backup must have the shim: listed by
+/// rustic and by restic, with it and without.
+#[test]
+fn the_backup_has_the_boot_loader() {
+    const REPO: [&str; 4] = ["--repo", "/r", "--password-file", "/pw"];
+    let v = rakuos_dump(false);
+    let none = (Vec::new(), Vec::new());
+    let lost = |snap: &str| {
+        (
+            vec![format!(
+                "RakuOS: snapshot {snap} has no boot loader (/boot/efi/EFI/fedora/shim*.efi), so the restored system wouldn't start: the EFI partition wasn't mounted at /boot/efi while the backup was made. Choose another snapshot, or mount it, then dump and back up again"
+            )],
+            Vec::new(),
+        )
+    };
+
+    let rustic = |snap: &str| {
+        format!(
+            "/usr/bin/bko -P {} --repository /r --password-file /pw --no-progress ls --json --long --recursive {snap}:/boot/efi/EFI/fedora",
+            crate::load::archprofile::path()
+        )
+    };
+    let node = |p: &str, ty: &str| format!(r#"{{"path": "{p}", "type": "{ty}", "size": 9}}"#);
+    let grub = node("grubx64.efi", "file");
+    let with = |cmd: &str, out: &str| FakeRunner::default().with(cmd, out);
+    let good = format!("[{grub},\n{}]\n", node("shimx64.efi", "file"));
+    let r = with(&rustic("latest"), &good);
+    let calls = r.calls.clone();
+    assert_eq!(looked(&v, &REPO, r), none);
+    assert_eq!(*calls.borrow(), [rustic("latest")], "listed once");
+    for bad in [
+        "[]".to_string(),
+        format!("[{grub}]"),
+        format!("[{}]", node("shimx64.efi", "dir")),
+        format!("[{}]", node("old/shimx64.efi", "file")),
+    ] {
+        assert_eq!(
+            looked(&v, &REPO, with(&rustic("latest"), &bad)),
+            lost("latest")
+        );
+    }
+    let mut sub = REPO.to_vec();
+    sub.extend(["--snapshot", "1a2b"]);
+    assert_eq!(looked(&v, &sub, with(&rustic("1a2b"), &good)), none);
+
+    let mut a = REPO.to_vec();
+    a.extend(["--archiver", "restic-bko"]);
+    let cmd = "/usr/bin/bko --repo /r --password-file /pw ls --json --recursive latest /boot/efi/EFI/fedora";
+    let head = "{\"id\":\"1a\",\"struct_type\":\"snapshot\"}\n";
+    let file =
+        |f: &str| head.to_string() + &node(&format!("/boot/efi/EFI/fedora/{f}"), "file") + "\n";
+    assert_eq!(looked(&v, &a, with(cmd, &file("shimx64.efi"))), none);
+    assert_eq!(
+        looked(&v, &a, with(cmd, &file("grubx64.efi"))),
+        lost("latest")
+    );
+    assert_eq!(looked(&v, &a, with(cmd, head)), lost("latest"));
+
+    // rustic says so where there is no such directory; any other failure is
+    // one to look.
+    struct Fails(&'static str);
+    impl Runner for Fails {
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn run_archiver(
+            &self,
+            p: &str,
+            _: &[&str],
+            _: &[(String, String)],
+            _: bool,
+        ) -> Result<String, String> {
+            Err(format!("{p} exited 1: {}", self.0))
+        }
+    }
+    assert_eq!(
+        looked(&v, &REPO, Fails("Node `EFI` not found in tree.")),
+        lost("latest")
+    );
+    let (p, n) = looked(&v, &REPO, Fails("No suitable id found for `latest`."));
+    assert_eq!(
+        (p, n),
+        (
+            vec!["RakuOS: its boot loader couldn't be looked for in the backup: listing /boot/efi/EFI/fedora of snapshot latest failed (/usr/bin/bko exited 1: No suitable id found for `latest`.); without it the restored system wouldn't start, with the disks already erased".to_string()],
+            Vec::new()
+        )
+    );
+}
+
+/// Where the archiver can't be asked, a note says so; not in a stage after
+/// the restore, nor on another system.
+#[test]
+fn the_boot_loader_not_looked_for() {
+    let v = rakuos_dump(false);
+    let at = |v: &Value, args: &[&str]| {
+        let r = FakeRunner::default();
+        let calls = r.calls.clone();
+        let (p, n) = looked(v, args, r);
+        assert!(p.is_empty() && calls.borrow().is_empty(), "{args:?}: {p:?}");
+        n
+    };
+    let note = |why: &str| {
+        [format!(
+            "RakuOS: its boot loader (/boot/efi/EFI/fedora/shim*.efi) wasn't looked for in the backup, as {why}; a backup made while the EFI partition wasn't mounted lacks it, and the restored system wouldn't start"
+        )]
+    };
+    assert_eq!(at(&v, &[]), note("there is no --repo"));
+    assert_eq!(
+        at(&v, &["--repo", "/r"]),
+        note("the archiver would ask for the password (give --password-file)")
+    );
+    assert_eq!(
+        at(
+            &v,
+            &["--repo", "/r", "--json", "--through", "boot", "--commit"]
+        ),
+        note("--json lists it only with --password-file")
+    );
+    assert!(at(&v, &["--only", "boot"]).is_empty());
+    // It is among the plan's checks.
+    let t = Tree::new("scn-rakuos-check");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let l = Layout::from_json(v.clone()).unwrap();
+    let p = crate::load::plan::check(&l, &opts(&[]), &sys);
+    let want = &note("there is no --repo")[0];
+    assert!(p.notes.iter().any(|n| n.text == *want), "{:?}", p.notes);
+    let kinoite = run(&kinoite_ostree(), true, kinoite_runner());
+    assert!(at(&kinoite, &[]).is_empty());
 }

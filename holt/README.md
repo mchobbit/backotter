@@ -247,7 +247,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   says: that backend can require fs-verity, which a backup doesn't keep.  `load` version 1 refuses
   some of their layouts: BIOS boot, LUKS and LVM unless the system is
   openKylin (whose update-initramfs makes its own initramfs under
-  /boot/ostree), no
+  /boot/ostree; LUKS opened by a passphrase on RakuOS too), no
   separate /boot, composefs `verity` or `signed` ("What load does" below);
 - ABRoot v2 (Vanilla OS 3, `src/abroot.rs`): two read-only roots on LVM
   thin LVs, the init LV with both roots' kernels, /var and /etc's overlay.
@@ -900,6 +900,12 @@ them), that
 initramfs has the drivers of the source's disk only, so a target on
 another transport (NVMe to virtio-blk, say), or one whose transport can't
 be told, is refused (docs/design/openkylin.md, "bko-holt support").
+On RakuOS, LUKS2 opened by a passphrase alone is restored too, and a layout
+that `dump` warned of is refused in the same words (`src/rakuos.rs`).  As
+nothing mounts its EFI partition, a backup can lack the boot loader: with
+--repo, load looks for `EFI/fedora/shim*.efi` in the snapshot before it
+writes anything (`src/load/rawlist.rs`), and the boot stage looks for it in
+the restored tree (docs/design/rakuos-support.md).
 
 On any system, a LUKS cipher that isn't AES (SM4, serpent, twofish,
 adiantum) on a disk being restored is tried on the rescue first: the

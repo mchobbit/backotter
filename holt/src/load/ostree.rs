@@ -148,9 +148,12 @@ fn running_var_in_physical_root(layout: &Layout) -> Option<String> {
     .then(|| rel.to_string())
 }
 
-/// os-release's ID of the one ostree system whose LUKS and LVM load restores
+/// os-release's ID of the one ostree system whose LVM, and own LUKS, load restores
 /// (docs/design/openkylin.md, "bko-holt support").
 const OPENKYLIN: &str = "openkylin";
+/// The other whose LUKS it restores, by a passphrase alone
+/// (docs/design/rakuos-support.md, section 5).
+const RAKUOS: &str = crate::rakuos::OS_ID;
 
 /// Whether crypttab's device SPEC names something the restore keeps as it
 /// was: `UUID=` (the LUKS header's, given to luksFormat), `PARTUUID=` and
@@ -423,8 +426,11 @@ impl Builder<'_> {
         if any_content(self.layout, "crypto_LUKS") || crypttab {
             if ith {
                 self.ostree_luks_problems();
+            } else if self.layout.str_at(&["os", "id"]) == Some(RAKUOS) {
+                self.ostree_crypttab_problems();
+                self.notes.push("RakuOS with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot with a passphrase by the image's own initramfs, which finds it by the boot entries' rd.luks.name=; nothing is remade".into());
             } else {
-                self.problems.push("ostree with LUKS isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs): here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
+                self.problems.push("ostree with LUKS isn't restored unless the system is openKylin, which makes its own initramfs under /boot/ostree (its update-initramfs), or RakuOS, whose passphrase installs are restored: here its crypttab and keys are in a deployment's etc, and the unlocking (rd.luks.uuid=, TPM2 or FIDO2 tokens) is untested".into());
             }
         }
         if any_content(self.layout, "LVM2_member")
@@ -461,6 +467,11 @@ impl Builder<'_> {
         if !fstab("/boot") {
             self.problems.push("ostree without a separate /boot in fstab isn't restored yet: the loader entries' paths are then inside the physical root".into());
         }
+        if self.layout.str_at(&["os", "id"]) == Some(RAKUOS)
+            && self.layout.v.at(&["firmware", "secure_boot"]) == Some(&Value::Bool(true))
+        {
+            self.notes.push("RakuOS: on another computer with Secure Boot on, RakuOS's key must be enrolled again before it starts".into());
+        }
         if o.get("bootupd_state") != Some(&Value::Bool(true)) {
             self.notes.push("ostree: no /boot/bootupd-state.json, so this /boot and ESP weren't written by bootupd; they're restored as they were, but only bootupd's layout is tested".into());
         }
@@ -484,6 +495,40 @@ impl Builder<'_> {
     /// (`crypttab_spec_kept`): the image's crypttab
     /// names it as the source's hardware had it.
     fn ostree_luks_problems(&mut self) {
+        self.ostree_crypttab_problems();
+        for c in all_devices(&self.layout.v)
+            .filter_map(|x| x.get("content"))
+            .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
+        {
+            let types: Vec<&str> = c
+                .get("tokens")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|t| t.get("type").and_then(Value::as_str))
+                .collect();
+            if !types.is_empty() {
+                self.problems.push(format!(
+                    "ostree: the LUKS2 container {} has tokens ({}); a token's unlocking on ostree is untested",
+                    c.get("uuid").and_then(Value::as_str).unwrap_or("?"),
+                    types.join(", ")
+                ));
+            }
+        }
+        if self
+            .layout
+            .v
+            .at(&["boot", "packages", "cryptsetup-initramfs"])
+            .is_none_or(Value::is_null)
+        {
+            self.problems.push("ostree with LUKS: no cryptsetup-initramfs among the packages, so the restored initramfs has no cryptroot bko-holt knows to unlock the container with".into());
+        }
+        self.notes.push("ostree with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot by the initramfs restored as it was (initramfs-tools' cryptroot, with its crypttab and any keyscript inside it); nothing is remade".into());
+    }
+
+    /// What of `ostree_luks_problems` crypttab and mkinitcpio's hook ask for,
+    /// on `RakuOS` too.
+    fn ostree_crypttab_problems(&mut self) {
         if let Some((file, ..)) = self.layout.encrypt_hook_key() {
             self.problems.push(format!("ostree: mkinitcpio's encrypt hook opens the root container with {file} (FILES=); on ostree only a passphrase is restored: the boot stage adds no keyslot for it"));
         }
@@ -527,34 +572,6 @@ impl Builder<'_> {
                 ));
             }
         }
-        for c in all_devices(&self.layout.v)
-            .filter_map(|x| x.get("content"))
-            .filter(|c| c.get("type").and_then(Value::as_str) == Some("crypto_LUKS"))
-        {
-            let types: Vec<&str> = c
-                .get("tokens")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|t| t.get("type").and_then(Value::as_str))
-                .collect();
-            if !types.is_empty() {
-                self.problems.push(format!(
-                    "ostree: the LUKS2 container {} has tokens ({}); a token's unlocking on ostree is untested",
-                    c.get("uuid").and_then(Value::as_str).unwrap_or("?"),
-                    types.join(", ")
-                ));
-            }
-        }
-        if self
-            .layout
-            .v
-            .at(&["boot", "packages", "cryptsetup-initramfs"])
-            .is_none_or(Value::is_null)
-        {
-            self.problems.push("ostree with LUKS: no cryptsetup-initramfs among the packages, so the restored initramfs has no cryptroot bko-holt knows to unlock the container with".into());
-        }
-        self.notes.push("ostree with LUKS: the container is made again with the source's UUID, cipher, key size and keyslot cost (luksFormat; its header written back instead when the dump kept it), and opened at boot by the initramfs restored as it was (initramfs-tools' cryptroot, with its crypttab and any keyscript inside it); nothing is remade".into());
     }
 
     /// initramfs-tools' MODULES=dep on an ostree system that makes its own
@@ -663,8 +680,10 @@ impl Builder<'_> {
         let what = "ostree: /boot, the ESP and /ostree are restored verbatim; no initramfs, no grub2-mkconfig, no grub2-install, no chroot";
         self.notes.push(what.into());
         out.push(Cmd::note(what));
+        let mut check = check_script(&t, o.get("boot_loader").and_then(Value::as_str));
+        check += &crate::rakuos::shim_script(&self.layout.v, |d| self.names.dev(d));
         out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, o.get("boot_loader").and_then(Value::as_str))])
+            Cmd::new(&["sh", "-c", &check])
                 .why("each loader entry's kernel, initramfs and deployment are in the restored tree, by its boot.N")
                 .warns(),
         );
@@ -1380,6 +1399,43 @@ mod tests {
         std::fs::remove_file(format!("{r}/boot/loader")).unwrap();
         let (ok, _, err) = sh(&check_script(&r, None));
         assert!(!ok && err.contains("/boot/loader isn't a symlink"), "{err}");
+    }
+
+    /// `RakuOS`'s check looks for the shim too, on a restored tree with it
+    /// and without, by either case; another system's doesn't.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn consistency_check_wants_rakuos_shim() {
+        let v = crate::scenarios::rakuos::rakuos_dump(false);
+        let node = |d: &str| (d == "vda1").then(|| "/dev/vdb1".to_string());
+        let d = crate::testutil::TempDir::new("ostree-check-shim");
+        let r = restored(&d);
+        let script = check_script(&r, None) + &crate::rakuos::shim_script(&v, node);
+        let want = format!(
+            "RakuOS: no boot loader (shim*.efi) in {r}/boot/efi/EFI/fedora, so the restored system wouldn't start: the EFI partition wasn't mounted while the backup was made. Copy the EFI directory from another backup to {r}/boot/efi (/dev/vdb1), then run the boot stage again (--only boot)\n"
+        );
+        // No directory at all, an empty one, and one with GRUB alone.
+        let fails = || {
+            let (ok, _, err) = sh(&script);
+            assert!(!ok);
+            assert_eq!(err, want);
+        };
+        fails();
+        let efi = format!("{r}/boot/efi/EFI/fedora");
+        std::fs::create_dir_all(&efi).unwrap();
+        fails();
+        std::fs::write(format!("{efi}/grubx64.efi"), "g").unwrap();
+        std::fs::write(format!("{efi}/shimx64.efi.old"), "s").unwrap();
+        fails();
+        for shim in ["shimx64.efi", "SHIM.EFI"] {
+            let shim = format!("{efi}/{shim}");
+            std::fs::write(&shim, "s").unwrap();
+            let (ok, out, err) = sh(&script);
+            assert!(ok && err.is_empty(), "{out}{err}");
+            assert!(out.starts_with("ostree: 2 loader entries, "), "{out}");
+            std::fs::remove_file(&shim).unwrap();
+        }
+        assert_eq!(crate::rakuos::shim_script(&kinoite(), node), "");
     }
 
     /// Both forms of the loader entries pass the check, on /boot as ostree

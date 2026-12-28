@@ -1140,6 +1140,15 @@ fn check_listed(
         }
         None => opts,
     };
+    super::rawlist::check_shim(
+        sys,
+        layout,
+        opts,
+        exe.as_deref(),
+        listed,
+        &mut raw_problems,
+        &mut raw_notes,
+    );
     let built = commands::build(layout, opts, &mapping);
     super::space::confirm(
         sys,

@@ -1346,7 +1346,7 @@ fn installers_efi_dir(dir: &str) -> bool {
     VENDOR_EFI_DIRS.iter().any(is)
         || crate::osrel::SUPPORTED
             .iter()
-            .any(|(id, ..)| *id != "aurora" && is(id))
+            .any(|(id, ..)| !matches!(*id, "aurora" | "rakuos") && is(id))
 }
 
 /// What to do when this system, its directory EFI/OWN, doesn't start.
@@ -14194,6 +14194,9 @@ impl Builder<'_> {
         if let Some(n) = super::nitrux::of(&self.layout.v) {
             return self.nitrux_boot(&n.clone());
         }
+        // Before the test for ostree: a RakuOS without it is refused too.
+        let why = crate::rakuos::refusals(&self.layout.v);
+        self.problems.extend(why.into_iter().map(|r| r.text));
         if let Some(o) = super::ostree::of(&self.layout.v) {
             return self.ostree_boot(&o.clone());
         }
@@ -17178,9 +17181,9 @@ impl Builder<'_> {
     /// distribution: some derivatives install there, so a directory by
     /// their own name beside it can be a stale one (and securebootfix's
     /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).  Nor is
-    /// EFI/aurora, though `SUPPORTED` has Aurora: its image has Fedora's
-    /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
-    /// directory, and one by that name is a chosen one.  For `VitruvianOS`
+    /// EFI/aurora or EFI/rakuos, though `SUPPORTED` has both: their images
+    /// have Fedora's shim and GRUB, in EFI/fedora, so no installer of their
+    /// own makes that directory, and one by that name is a chosen one.  For `VitruvianOS`
     /// any but its own counts as one (`vitruvian_efi_dir`, `whose_dir`).
     fn others_vendor_dir(&self, dir: &str) -> bool {
         if let Some(own) = self.vitruvian_efi_dir() {

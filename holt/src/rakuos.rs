@@ -335,16 +335,7 @@ fn not_the_esp(
     if !efi_partitions(disk).any(|p| p.get_str("name") == dev) {
         return Some("it isn't on the disk that holds /boot".into());
     }
-    let shim = |f: &Value| {
-        let p = f.get_str("path").unwrap_or("").to_ascii_lowercase();
-        let file = p.strip_prefix("efi/fedora/").unwrap_or("");
-        file.starts_with("shim") && file.ends_with(".efi") && !file.contains('/')
-    };
-    let mut esps = v.arr_at(&["boot", "esps"]).iter();
-    let files = esps
-        .find(|e| e.get_str("mounted_at") == Some(ESP_AT))
-        .map_or(&[][..], |e| e.arr_at(&["contents", "files"]));
-    if !files.iter().any(shim) {
+    if esp(v).and_then(shims_dir).is_none() {
         return Some("it has no EFI/fedora/shim*.efi".into());
     }
     let named = v.str_at(&["boot", "rakuos", "boot_uuid"]);
@@ -357,6 +348,53 @@ fn not_the_esp(
             have.unwrap_or("(unknown)")
         )),
     }
+}
+
+/// Whether FILE, one in `RakuOS`'s directory, is a shim.
+pub(crate) fn is_shim(file: &str) -> bool {
+    let f = file.to_ascii_lowercase();
+    f.starts_with("shim") && f.ends_with(".efi") && !f.contains('/')
+}
+
+/// The EFI partition mounted at /boot/efi.
+fn esp(v: &Value) -> Option<&Value> {
+    let mut esps = v.arr_at(&["boot", "esps"]).iter();
+    esps.find(|e| e.get_str("mounted_at") == Some(ESP_AT))
+}
+
+/// EFI/fedora as the EFI partition ESP spells it, if it has a shim there.
+fn shims_dir(esp: &Value) -> Option<&str> {
+    let mut files = esp.arr_at(&["contents", "files"]).iter();
+    files.find_map(|f| {
+        let (dir, file) = f.get_str("path")?.rsplit_once('/')?;
+        (dir.eq_ignore_ascii_case("EFI/fedora") && is_shim(file)).then_some(dir)
+    })
+}
+
+/// Where a backup of the layout V has `RakuOS`'s shim; None for another
+/// system's, and where the dump saw none, which `refusals` refuses.
+pub(crate) fn shim_dir(v: &Value) -> Option<String> {
+    let ours = v.str_at(&["os", "id"]) == Some(OS_ID);
+    let dir = esp(v).filter(|_| ours).and_then(shims_dir)?;
+    Some(format!("{ESP_AT}/{dir}"))
+}
+
+/// What the boot stage runs after `check_script`, whose `$t` it uses: the
+/// restored tree must have the shim.  Nothing on another system.  NODE gives
+/// the restored one of a source's device.
+pub(crate) fn shim_script(v: &Value, node: impl Fn(&str) -> Option<String>) -> String {
+    let Some(dir) = shim_dir(v) else {
+        return String::new();
+    };
+    let dev = esp(v).and_then(|e| e.get_str("device")).unwrap_or("?");
+    let dev = node(dev).unwrap_or_else(|| dev.to_string());
+    format!(
+        r#"d={}; dev={}
+ls "$t$d" 2>/dev/null | grep -qi '^shim.*[.]efi$' || {{ echo "RakuOS: no boot loader (shim*.efi) in $t$d, so the restored system wouldn't start: the EFI partition wasn't mounted while the backup was made. Copy the EFI directory from another backup to $t{ESP_AT} ($dev), then run the boot stage again (--only boot)" >&2; exit 1; }}
+"#,
+        crate::load::shell_quote(&dir),
+        crate::load::shell_quote(&dev),
+    )
 }
 
 /// The partition or other device under NAME, if that is a crypt mapping.

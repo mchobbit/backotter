@@ -11,6 +11,9 @@
 //! problem.  The listing also says which image has a SHA-256 beside it
 //! (`IMAGE.sha256`), which the restore stage then checks it by
 //! (load/rawvol.rs).
+//!
+//! `check_shim` looks in the same way for the boot loader of a `RakuOS`
+//! backup.
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode};
 use super::layout::Layout;
@@ -54,13 +57,13 @@ impl Listing {
     /// The archiver's `ls` output (`ls_argv`): rustic's one JSON array, of
     /// objects (--long: `path`, relative to the directory listed, `type`,
     /// `size`) or of bare paths; restic's JSON lines, with absolute paths,
-    /// the first the snapshot's.
-    fn parse(out: &str) -> Option<Self> {
+    /// the first the snapshot's.  DIR: the directory listed.
+    fn parse(out: &str, dir: &str) -> Option<Self> {
         let full = |p: &str| {
             if p.starts_with('/') {
                 p.to_string()
             } else {
-                format!("{}/{p}", crate::luksfetch::BKO_DIR)
+                format!("{dir}/{p}")
             }
         };
         let nodes: Vec<Value> = match out.trim_start().starts_with('[') {
@@ -120,10 +123,9 @@ pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
     env
 }
 
-/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
-/// sizes (with LONG, which restic does without): its arguments.
-fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
-    let dir = crate::luksfetch::BKO_DIR;
+/// The archiver's listing of DIR in the snapshot, as JSON with sizes (with
+/// LONG, which restic does without): its arguments.
+fn ls_argv(opts: &Options, repo: &str, dir: &str, long: bool) -> Vec<String> {
     let restic = super::rawvol::is_restic(&opts.archiver);
     let mut a = repo_args(opts, repo);
     let (words, end): (&[&str], Vec<String>) = if restic {
@@ -228,8 +230,43 @@ pub(crate) fn hidden(opts: &Options, repo: &str) -> Option<&'static str> {
         .then_some("the repository's address here has REDACTED for its password")
 }
 
-/// The listing, or why the archiver didn't give one; listed once for CELL.
-pub(crate) type Listed = OnceCell<Result<Listing, String>>;
+/// What of the snapshot was listed, each directory once: its listing, or why
+/// the archiver didn't give one.
+#[derive(Default)]
+pub(crate) struct Listed {
+    images: OnceCell<Result<Listing, String>>,
+    shim: OnceCell<Result<Listing, String>>,
+}
+
+impl Listed {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// The archiver's listing of DIR, or why there is none; EXE is its path.
+fn list(sys: &Sys, opts: &Options, repo: &str, exe: &str, dir: &str) -> Result<Listing, String> {
+    let env = repo_env(opts, repo);
+    let asks = asks_password(opts);
+    let run = |long: bool| {
+        let a = ls_argv(opts, repo, dir, long);
+        let args: Vec<&str> = a.iter().map(String::as_str).collect();
+        sys.run_archiver(exe, &args, &env, asks)
+    };
+    // rustic before 0.12 refuses --long with --json (a usage error,
+    // exit 2): the names alone then, without sizes.
+    let out = run(true).or_else(|e| {
+        if e.contains(" exited 2") && !super::rawvol::is_restic(&opts.archiver) {
+            run(false)
+        } else {
+            Err(e)
+        }
+    })?;
+    Listing::parse(&out, dir).ok_or_else(|| "its listing isn't one bko-holt can read".into())
+}
+
+/// Why a plan with a repository doesn't ask the archiver: `asks_password`.
+const WOULD_ASK: &str = "the archiver would ask for the password (give --password-file)";
 
 /// What the plan's checks say of the images (PROBLEMS, NOTES), and the
 /// snapshot's listing for the restore stage's commands: None when there is
@@ -259,7 +296,6 @@ pub(crate) fn check(
         return None;
     }
     let exe = exe?;
-    let asks = asks_password(opts);
     let unlooked = |why: &str| {
         Note::new(
             NoteCode::RawImagesUnchecked,
@@ -269,10 +305,8 @@ pub(crate) fn check(
             ),
         )
     };
-    if asks && !opts.commit {
-        notes.push(unlooked(
-            "the archiver would ask for the password (give --password-file)",
-        ));
+    if asks_password(opts) && !opts.commit {
+        notes.push(unlooked(WOULD_ASK));
         return None;
     }
     let cell = cell?;
@@ -280,36 +314,20 @@ pub(crate) fn check(
         notes.push(unlooked(why));
         return None;
     }
-    let listed = cell.get_or_init(|| {
-        let env = repo_env(opts, repo);
-        let run = |long: bool| {
-            let a = ls_argv(opts, repo, long);
-            let args: Vec<&str> = a.iter().map(String::as_str).collect();
-            sys.run_archiver(exe, &args, &env, asks)
-        };
-        // rustic before 0.12 refuses --long with --json (a usage error,
-        // exit 2): the names alone then, without sizes.
-        let out = run(true).or_else(|e| {
-            if e.contains(" exited 2") && !super::rawvol::is_restic(&opts.archiver) {
-                run(false)
+    let dir = crate::luksfetch::BKO_DIR;
+    let listed = cell.images.get_or_init(|| {
+        // A backup without the directory (one made by hand): it has none of
+        // the images, and each volume is a problem of its own.
+        list(sys, opts, repo, exe, dir).or_else(|e| {
+            if e.trim_end()
+                .ends_with("Node `.bko-holt` not found in tree.")
+            {
+                Ok(Listing::default())
             } else {
                 Err(e)
             }
-        });
-        // A backup without the directory (one made by hand): it has none of
-        // the images, and each volume is a problem of its own.
-        let out = match out {
-            Err(e)
-                if e.trim_end()
-                    .ends_with("Node `.bko-holt` not found in tree.") =>
-            {
-                return Ok(Listing::default());
-            }
-            out => out?,
-        };
-        Listing::parse(&out).ok_or_else(|| "its listing isn't one bko-holt can read".into())
+        })
     });
-    let dir = crate::luksfetch::BKO_DIR;
     let snap = &opts.snapshot;
     let problem = |path: Option<&str>, why: &str, text: String| {
         Problem::new(ProblemCode::RawImageMissing, text)
@@ -381,4 +399,54 @@ pub(crate) fn check(
         }
     }
     Some(l.clone())
+}
+
+/// The same for the boot loader of a `RakuOS` backup (PROBLEMS, NOTES;
+/// docs/design/rakuos-support.md, section 4): nothing mounts its EFI
+/// partition, so one backup can lack what the dump saw.
+pub(crate) fn check_shim(
+    sys: &Sys,
+    layout: &Layout,
+    opts: &Options,
+    exe: Option<&str>,
+    cell: Option<&Listed>,
+    problems: &mut Vec<Problem>,
+    notes: &mut Notes,
+) {
+    let Some(dir) = crate::rakuos::shim_dir(&layout.v).filter(|_| before_restore(opts)) else {
+        return;
+    };
+    let why = match opts.repo.as_deref() {
+        None => Some("there is no --repo"),
+        Some(_) if asks_password(opts) && !opts.commit => Some(WOULD_ASK),
+        Some(_) if cell.is_none() => Some("--json lists it only with --password-file"),
+        Some(repo) => hidden(opts, repo),
+    };
+    if let Some(why) = why {
+        notes.push(format!(
+            "RakuOS: its boot loader ({dir}/shim*.efi) wasn't looked for in the backup, as {why}; a backup made while the EFI partition wasn't mounted lacks it, and the restored system wouldn't start"
+        ));
+        return;
+    }
+    // (Without the archiver, that is the problem.)
+    let (Some(repo), Some(exe), Some(cell)) = (opts.repo.as_deref(), exe, cell) else {
+        return;
+    };
+    let shim = |p: &String| {
+        let file = p.strip_prefix(&dir).and_then(|f| f.strip_prefix('/'));
+        file.is_some_and(crate::rakuos::is_shim)
+    };
+    let snap = &opts.snapshot;
+    let text = match cell.shim.get_or_init(|| list(sys, opts, repo, exe, &dir)) {
+        Ok(l) if l.0.keys().any(shim) => return,
+        // (rustic fails where there is no such directory.)
+        Err(e) if !e.trim_end().ends_with(" not found in tree.") => format!(
+            "RakuOS: its boot loader couldn't be looked for in the backup: listing {dir} of snapshot {snap} failed ({}); without it the restored system wouldn't start, with the disks already erased",
+            super::plan::text_repo_redacted(e)
+        ),
+        _ => format!(
+            "RakuOS: snapshot {snap} has no boot loader ({dir}/shim*.efi), so the restored system wouldn't start: the EFI partition wasn't mounted at /boot/efi while the backup was made. Choose another snapshot, or mount it, then dump and back up again"
+        ),
+    };
+    problems.push(Problem::from(text));
 }

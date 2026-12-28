@@ -2,6 +2,7 @@
 //! all of it, so that none of it is missing from the layout in silence.
 
 use super::facts::Facts;
+use super::grubcfg::GrubFacts;
 use super::make::{Words, Work};
 use super::names::is_loader;
 use super::refuse::Family;
@@ -81,70 +82,97 @@ pub(super) fn plan(work: &mut Work<'_>, section: &Value, mounts: &[Value]) {
 
 /// What a file of the system would say, and every system has.
 fn files(work: &Work<'_>, section: &Value, out: &mut Unknown) {
+    // autorewritten
     let facts = work.facts;
     if facts.hostname.here().is_none() {
         let why = lacks("/etc/hostname", &facts.hostname);
-        out.add(
-            ["/host/hostname".into()],
-            format!("the machine's name ({why})"),
-        );
+        add_file_gap(out, "/host/hostname", "the machine's name", &why);
     }
+    os_version(work, out);
+    grub_defaults(facts, out);
+    menu_language(facts, section, out);
+    resume(facts, out);
+}
+
+/// WHAT isn't known, which would be at PATH, and WHY not.
+fn add_file_gap(out: &mut Unknown, path: &str, what: &str, why: &str) {
+    out.add([path.into()], format!("{what} ({why})"));
+}
+
+fn os_version(work: &Work<'_>, out: &mut Unknown) {
+    // autorewritten
+    let facts = work.facts;
     let os = facts.os_release.here();
-    let os_lacks = || match &facts.os_set {
+    // A line without a value says as little as none.
+    let unsaid = |key: &str| os.and_then(|o| o.get(key)).is_none_or(String::is_empty);
+    // With the user's answer in its place, `os_release` isn't the file's.
+    let why = || match facts.os_set {
         Some(_) => "no os-release says it".into(),
         None => lacks("/etc/os-release", &facts.os_release),
     };
-    // A line without a value says as little as none.
-    let says = |k: &str| os.and_then(|o| o.get(k)).is_some_and(|v| !v.is_empty());
-    let key = "VERSION_CODENAME";
-    if work.family == Family::Debian && !says(key) {
-        let why = os_lacks();
-        let text = format!("the name of the system's version, {key} ({why})");
-        out.add(["/os/version_codename".into()], text);
+    if work.family == Family::Debian && unsaid("VERSION_CODENAME") {
+        let what = "the name of the system's version, VERSION_CODENAME";
+        add_file_gap(out, "/os/version_codename", what, &why());
     }
     // Kali is taken without it; the others are told by it.
-    let key = "VERSION_ID";
-    if os.is_some() && !says(key) {
-        let why = os_lacks();
-        let text = format!("the system's version, {key} ({why})");
-        out.add(["/os/version_id".into()], text);
+    if os.is_some() && unsaid("VERSION_ID") {
+        let what = "the system's version, VERSION_ID";
+        add_file_gap(out, "/os/version_id", what, &why());
     }
-    let key = "GRUB_DISTRIBUTOR";
-    let why = match (facts.grub_unread(key), facts.grub_setting(key)) {
-        (Some(file), _) => Some(format!("{} can't be used", show(file.as_bytes()))),
-        (None, None) => Some(lacks("/etc/default/grub", &facts.default_grub)),
-        (None, Some(_)) => None,
+}
+
+/// The settings in `/etc/default/grub` and in the files that are over it.
+fn grub_defaults(facts: &Facts, out: &mut Unknown) {
+    // autorewritten
+    let path = "/boot/grub/default_grub";
+    let unread = |key: &str| {
+        let file = facts.grub_unread(key)?;
+        Some(format!("{} can't be used", show(file.as_bytes())))
     };
-    if let Some(why) = why {
-        let text = format!("what GRUB's menu calls the system, {key} ({why})");
-        out.add(["/boot/grub/default_grub".into()], text);
+
+    let key = "GRUB_DISTRIBUTOR";
+    let unset = || {
+        let none = facts.grub_setting(key).is_none();
+        none.then(|| lacks("/etc/default/grub", &facts.default_grub))
+    };
+    if let Some(why) = unread(key).or_else(unset) {
+        let what = format!("what GRUB's menu calls the system, {key}");
+        add_file_gap(out, path, &what, &why);
     }
-    // Without a line nothing was set; in such a file there is one, or can be.
+
+    // Without a line nothing was set; in a file that can't be used there is one,
+    // or can be.
     let key = "GRUB_ENABLE_CRYPTODISK";
-    if let Some(file) = facts.grub_unread(key) {
-        let file = show(file.as_bytes());
-        let text = format!("whether GRUB can open encrypted disks, {key} ({file} can't be used)");
-        out.add(["/boot/grub/default_grub".into()], text);
+    if let Some(why) = unread(key) {
+        let what = format!("whether GRUB can open encrypted disks, {key}");
+        add_file_gap(out, path, &what, &why);
     }
-    let menu = format!(
-        "{}/grub.cfg",
-        section.str_at(&["grub", "dir"]).unwrap_or_default()
-    );
-    let cfg = facts.grub_cfg.get(&menu);
-    let lost = cfg.filter(|c| c.here().is_none_or(super::grubcfg::GrubFacts::lang_lost));
-    if let Some(cfg) = lost {
-        let why = lacks(&menu, cfg);
-        let text = format!("the language of GRUB's menu, which will be English ({why})");
-        out.add(["/boot/grub/grub_cfg/lang".into()], text);
+}
+
+fn menu_language(facts: &Facts, section: &Value, out: &mut Unknown) {
+    // autorewritten
+    let dir = section.str_at(&["grub", "dir"]).unwrap_or_default();
+    let file = format!("{dir}/grub.cfg");
+    let Some(menu) = facts.grub_cfg.get(&file) else {
+        return;
+    };
+    if menu.here().is_none_or(GrubFacts::lang_lost) {
+        let what = "the language of GRUB's menu, which will be English";
+        add_file_gap(out, "/boot/grub/grub_cfg/lang", what, &lacks(&file, menu));
     }
+}
+
+fn resume(facts: &Facts, out: &mut Unknown) {
+    // autorewritten
     // Without the file nothing was set.
-    let resume = &facts.resume;
-    let set = resume.here().and_then(|r| r.get("RESUME"));
-    let set = set.is_some_and(|r| !r.is_empty());
-    if !set && *resume != Found::Absent {
-        let why = lacks("/etc/initramfs-tools/conf.d/resume", resume);
-        let text = format!("where a hibernated system is looked for, RESUME ({why})");
-        out.add(["/boot/initramfs/resume".into()], text);
+    if facts.resume == Found::Absent {
+        return;
+    }
+    let set = facts.resume.here().and_then(|r| r.get("RESUME"));
+    if set.is_none_or(String::is_empty) {
+        let what = "where a hibernated system is looked for, RESUME";
+        let why = lacks("/etc/initramfs-tools/conf.d/resume", &facts.resume);
+        add_file_gap(out, "/boot/initramfs/resume", what, &why);
     }
 }
 

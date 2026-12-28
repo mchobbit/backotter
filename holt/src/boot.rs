@@ -1580,6 +1580,8 @@ pub(crate) struct Evidence<'a> {
     /// `loader_info` and `shim_variables` are left unset; a loader found on
     /// an ESP with shim beside it is taken as loaded by shim.
     pub offline: bool,
+    /// The system is `MiniOS` (`crate::minios::is_minios`).
+    pub minios: bool,
 }
 
 /// The loader on `x86_64` (`crate::arch::X86_64`'s names), for the tests.
@@ -1690,19 +1692,15 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
             why.push("shim's MOK variables are set".into());
             shim = true;
         }
-        let minios_grub = format!("{}/{}", crate::minios::ESP_DIR, n.grub);
-        if has(crate::minios::DRACUT)
-            && e.esp_files
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(&minios_grub))
-        {
+        let minios_grub = e
+            .minios
+            .then(|| crate::minios::esp_grub(&e.esp_files, e.fallback_copy_of.as_deref(), n));
+        if let Some(f) = minios_grub.flatten() {
             // Whatever menu started it, or comes first in NVRAM: another
-            // system's on the same ESP (systemd-boot, rEFInd) isn't its own.
+            // system's, on this ESP or another disk's, isn't its own.
             shim = true;
             name = Some("grub");
-            why.push(format!(
-                "an ESP holds MiniOS's own shim and GRUB ({minios_grub})"
-            ));
+            why.push(format!("an ESP holds MiniOS's shim and GRUB ({f})"));
         }
         if name.is_none() {
             let lc: Vec<String> = e.esp_files.iter().map(|f| f.to_ascii_lowercase()).collect();
@@ -2146,6 +2144,7 @@ pub(crate) fn boot_json(
         fallback_copy_of,
         zbm_images: zbm_images.iter().map(|i| i.path.clone()).collect(),
         offline,
+        minios: crate::minios::is_minios(sys),
     };
     let mut loader = detect_loader_on(&ev, names);
     if let (Some(m), Value::Obj(o)) = (mok_json(sys, packages), &mut loader) {
@@ -2553,6 +2552,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         });
         assert_eq!(v.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(v.get("via_shim"), Some(&Value::Bool(true)));
@@ -2598,6 +2598,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 fallback_copy_of: None,
                 zbm_images: vec![],
                 offline,
+                minios: false,
             });
             assert_eq!(v.get_str("name"), Some("grub"), "{esp_files:?}");
             v.get_bool("via_shim")
@@ -2637,6 +2638,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         };
         // systemd-boot by its path, then by LoaderInfo.
         let mut e = base(true);
@@ -2811,6 +2813,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         };
         let v = detect_loader(&e(&[
             "EFI/BOOT/bootx64.efi",
@@ -3743,6 +3746,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         });
         assert_eq!(l.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(l.get("via_shim"), Some(&Value::Bool(true)));
@@ -3766,6 +3770,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         });
         assert!(l.get("shim_package").is_none());
         let v = "7.3.3-200.fc44.x86_64";
@@ -3958,6 +3963,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         });
         assert_eq!(l.get("name").and_then(Value::as_str), Some("grub"));
         assert_eq!(
@@ -3994,6 +4000,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: copy.map(str::to_string),
             zbm_images: vec![],
             offline: false,
+            minios: false,
         };
         let l = detect_loader(&ev("\\EFI\\AnduinOS\\shimx64.efi", None));
         assert_eq!(l.get("name").and_then(Value::as_str), Some("grub"));
@@ -4079,6 +4086,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             fallback_copy_of: None,
             zbm_images: vec![],
             offline: false,
+            minios: false,
         };
         let mut e = base(false);
         e.mbr_codes = vec![("vda".into(), "lilo".into())];
@@ -4290,6 +4298,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
                 fallback_copy_of: None,
                 zbm_images: vec![],
                 offline: false,
+                minios: false,
             }
         }
         let p = &pk(&["clr-boot-manager", "shim-signed", "dracut"]);

@@ -96,6 +96,13 @@ same way (`anduinos_signed_grub`).
    - **A tree that isn't running:** where the last check fails and the tree has no
      `/proc/self/mountinfo`, or its `fstab` mounts `/boot/efi`, `dump` says that
      it can't tell how this MiniOS starts, and to use `bko-holt source open`.
+   - **The same in a disk already opened with `source open`:** where `fstab`
+     mounts `/boot/efi`, the disks don't show whether this MiniOS starts by UEFI
+     or BIOS. With its ESP mounted, that happens only where some disk has BIOS
+     boot code and the rescue system started by BIOS. The way out is to start
+     the rescue system by UEFI, open the disk again and dump again: `dump` then
+     takes the machine for UEFI. With its ESP not mounted, that wouldn't help,
+     and the text says to connect the disk that has it.
    - **No `/etc/minios-release`, but `minios-native-dracut` is installed:** the
      text says to put the file back. Otherwise it would pass for a Debian 13 with
      dracut, and `load` would fail only after it had written the disk.
@@ -110,10 +117,18 @@ same way (`anduinos_signed_grub`).
    `dracut-core` doesn't, as that would change other systems' dumps.
    With `initramfs-tools` in its place, the system is an ordinary Debian there,
    and nothing special is needed.
-5. **`boot.loader`:** with GRUB in `EFI/minios`, it is GRUB through shim, whatever
-   menu started MiniOS and whatever comes first in the boot order. Another
-   system on the same ESP may have systemd-boot, rEFInd or Limine. Only on
-   MiniOS: told by `minios-native-dracut`, which no other system has.
+5. **`boot.loader`:** with GRUB in `EFI/minios` or `EFI/BOOT`, it is GRUB through
+   shim, whatever menu started MiniOS and whatever comes first in the boot
+   order. Another system, on the same ESP or on another disk, may have
+   systemd-boot, rEFInd or Limine. Only on MiniOS: told by
+   `/etc/minios-release`, so also where `initramfs-tools` replaced
+   `minios-native-dracut`.
+   The exception: GRUB is only in `EFI/BOOT`, and the fallback loader there is a
+   copy of another loader on the ESP. Nothing starts that GRUB then. The other
+   loader is named, and `load` refuses it.
+   The name must be right in the dump, as `load` uses it for more than its own
+   check: under GRUB, `--reformat` makes only ext4 of the file system with
+   `/boot`, and under another name it would allow xfs.
 
 ### `load`
 
@@ -177,10 +192,16 @@ same way (`anduinos_signed_grub`).
 - **Scenario `holt/src/scenarios/minios.rs`:** V1, V2, V3, V4 and V7, each from
   dump to plan, with the real os-release and the real file names. Each plan is checked
   for what it must run and must not run.
-- **V3 on a shared ESP:** started from another system's menu; another system's
-  GRUB in `EFI/BOOT`; no boot entry; 32-bit firmware.
+- **Started from another menu** (rEFInd, systemd-boot, Limine): V1, V2 and V3,
+  and V3 with `initramfs-tools`. With the menu on another disk, the plan is the
+  same as without it. With the menu on the same ESP, its boot entry is made
+  again too.
+- **Another loader in shim's place in `EFI/BOOT`** (V1): refused by `load`.
+- **V3 on a shared ESP:** another system's GRUB in `EFI/BOOT`; no boot entry;
+  32-bit firmware.
 - **Refusals:** stick style with overlay and with aufs; V5, also with `grub-pc`
-  added and nothing else done; V6; a tree that isn't running; version 5; no
+  added and nothing else done; V6; a tree that isn't running; a disk opened by
+  `source open` beside one with BIOS boot code; version 5; no
   `/etc/minios-release`; an ESP whose small `grub.cfg` names another file system.
 - **No change elsewhere:** a real Debian 13 is still accepted, and every stored
   dump gives the plan it gave before.

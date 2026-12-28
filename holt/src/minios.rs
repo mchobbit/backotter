@@ -30,6 +30,28 @@ pub(crate) const ESP_DIR: &str = "EFI/minios";
 /// Its GRUB's own small configuration there.
 pub(crate) const ESP_GRUB_CFG: &str = "EFI/minios/grub.cfg";
 
+/// The GRUB image that starts `MiniOS`, of an ESP's FILES: its installer's in
+/// `ESP_DIR`, or in EFI/BOOT unless the fallback loader there is a copy of
+/// one that isn't shim (`FALLBACK_COPY_OF`: systemd-boot's, rEFInd's), which
+/// starts no GRUB.  N: the machine's names.
+pub(crate) fn esp_grub<'f>(
+    files: &'f [String],
+    fallback_copy_of: Option<&str>,
+    n: &crate::arch::Names,
+) -> Option<&'f str> {
+    let find = |dir: &str| {
+        let want = format!("{dir}/{}", n.grub);
+        files.iter().find(|f| f.eq_ignore_ascii_case(&want))
+    };
+    let is_shim = |f: &str| {
+        let name = |p: &str| p.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        [name(n.fallback), name(n.shim)].contains(&name(f))
+    };
+    find(ESP_DIR)
+        .or_else(|| find("EFI/BOOT").filter(|_| fallback_copy_of.is_none_or(is_shim)))
+        .map(String::as_str)
+}
+
 pub(crate) fn is_minios(sys: &Sys) -> bool {
     sys.is_file(RELEASE)
 }
@@ -97,6 +119,22 @@ pub(crate) fn refusal(sys: &Sys, v: &Value) -> Option<String> {
             a.iter()
                 .any(|e| e.get("file").and_then(Value::as_str) == Some("/boot/efi"))
         });
+    if esp && sys.offline_source() {
+        // With an ESP mounted, only BIOS boot code on some disk and a rescue
+        // system started by BIOS make it read as BIOS (efi::machine_is_uefi).
+        let mounted = v
+            .at(&["boot", "esps"])
+            .and_then(Value::as_array)
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|e| e.get("mounted_at").and_then(Value::as_str) == Some("/boot/efi"))
+            });
+        return Some(if mounted {
+            "the disks don't show whether this MiniOS starts by UEFI or BIOS: it has an EFI system partition, but a disk of this computer has boot code for BIOS, and the rescue system started by BIOS.  If MiniOS starts by UEFI, start the rescue system by UEFI too, open the disk again with `bko-holt source open`, then dump again.  If it starts by BIOS, it isn't supported as it is, as it has no GRUB of its own"
+        } else {
+            "the disks don't show whether this MiniOS starts by UEFI or BIOS: its /etc/fstab has an EFI system partition at /boot/efi, but none is mounted there.  Connect the disk that has it, open the source again with `bko-holt source open`, then dump again"
+        }.into());
+    }
     if esp || !sys.is_file("/proc/self/mountinfo") {
         return Some("dump can't tell how this MiniOS starts: it isn't running, or its /proc and /sys aren't there.  For MiniOS installed on a disk in native (Classic) mode, open the disk with `bko-holt source open` and dump there; a MiniOS stick isn't supported".into());
     }

@@ -92,6 +92,8 @@ impl Builder<'_> {
     /// that names the file system with /boot, or hands over to `MiniOS`'s
     /// own in EFI/minios, which does.
     fn minios_grub_problem(&self, loader: &str) -> Option<String> {
+        // Dump names GRUB, whatever menu started the source, wherever the ESP
+        // has it for MiniOS (`crate::minios::esp_grub`).
         if loader != "grub" {
             return Some(format!(
                 "its loader on UEFI is GRUB, and the dump found {loader}"

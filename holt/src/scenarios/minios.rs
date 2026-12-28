@@ -342,7 +342,7 @@ fn minios_dumps() {
     assert_eq!(loader.get("via_shim"), Some(&Value::Bool(true)));
     assert_eq!(
         s(loader, &["evidence", "1"]),
-        "an ESP holds MiniOS's own shim and GRUB (EFI/minios/grubx64.efi)"
+        "an ESP holds MiniOS's shim and GRUB (EFI/minios/grubx64.efi)"
     );
 }
 
@@ -482,29 +482,121 @@ fn minios_with_its_esp_unmounted() {
     );
 }
 
-/// V3 is `MiniOS`'s GRUB whatever menu started it, or comes first in NVRAM:
-/// another system's loader on the same ESP isn't the one to restore.
+/// The other loaders whose menu may start `MiniOS`, and their `LoaderInfo`.
+const MENUS: [(&str, &str); 3] = [
+    ("\\EFI\\refind\\refind_x64.efi", ""),
+    (
+        "\\EFI\\systemd\\systemd-bootx64.efi",
+        "systemd-boot 257.9-1~deb13u1",
+    ),
+    ("\\EFI\\limine\\limine_x64.efi", "Limine 12.9.6"),
+];
+
+/// T started by entry Boot0002, OTHER, first in the boot order; INFO is its
+/// `LoaderInfo`.
+fn started_by(t: &Tree, i: Install, other: Vec<u8>, info: &str) {
+    let mut order = vec![7u8, 0, 0, 0, 2, 0];
+    if i == V3 {
+        order.extend([0, 0, 1, 0]);
+    }
+    t.file(&efivar("Boot0002"), other)
+        .file(&efivar("BootOrder"), order)
+        .file(&efivar("BootCurrent"), [6u8, 0, 0, 0, 2, 0]);
+    if !info.is_empty() {
+        let mut b = vec![6u8, 0, 0, 0];
+        b.extend(info.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        t.file(
+            &format!(
+                "/sys/firmware/efi/efivars/LoaderInfo-{}",
+                crate::efi::LOADER
+            ),
+            b,
+        );
+    }
+}
+
+/// What a plan says and does.
+fn whole(b: &Built) -> (String, Vec<String>, Vec<String>) {
+    (plan_text(b), b.notes.clone(), b.problems.clone())
+}
+
+/// It is `MiniOS`'s GRUB whatever menu started it, or comes first in NVRAM.
+/// Another disk's menu changes nothing in the plan, for V3 without
+/// minios-native-dracut neither; one on the same ESP keeps its entry.
 #[test]
 fn minios_started_from_another_menu() {
-    for file in [
-        "\\EFI\\refind\\refind_x64.efi",
-        "\\EFI\\systemd\\systemd-bootx64.efi",
-        "\\EFI\\limine\\limine_x64.efi",
-    ] {
-        let t = minios(V3);
+    let initramfs_tools = |t: &Tree| {
+        let f = "/var/lib/dpkg/status";
+        let own = std::fs::read_to_string(t.p(f)).unwrap();
+        assert!(own.contains("minios-native-dracut"));
+        t.file(f, own.replace("minios-native-dracut", "initramfs-tools"));
+    };
+    for (i, debians) in [(V1, false), (V2, false), (V3, false), (V3, true)] {
+        let tree = || {
+            let t = minios(i);
+            if debians {
+                initramfs_tools(&t);
+            }
+            t
+        };
+        let xfs =
+            |v: &Value| crate::load::reformat::work_out(v, &[("/".into(), "xfs".into())]).problems;
+        let own = dump(&tree());
+        let plan = whole(&plan_of(&own, &[]));
+        assert!(plan.2.is_empty(), "{i:?} {:?}", plan.2);
+        if debians {
+            assert!(plan.0.contains("update-initramfs"), "{}", plan.0);
+        }
+        for (file, info) in MENUS {
+            let t = tree();
+            let (start, n) = GEOM[0];
+            let other = efi_load_option("Other", 1, start, n, GONE, file);
+            started_by(&t, i, other, info);
+            let v = dump(&t);
+            for k in ["name", "via_shim", "package"] {
+                let of = |v: &Value| v.at(&["boot", "loader", k]).cloned();
+                assert_eq!(of(&v), of(&own), "{i:?} {file} {k}");
+            }
+            assert_eq!(s(&v, &["boot", "loader", "name"]), "grub");
+            assert_eq!(whole(&plan_of(&v, &[])), plan, "{i:?} {file}");
+            assert_eq!(xfs(&v), xfs(&own), "{i:?} {file}");
+
+            let t = tree();
+            t.file(
+                &file.replace('\\', "/").replace("/EFI", "/boot/efi/EFI"),
+                "l",
+            );
+            started_by(&t, i, boot_entry("Other", file), info);
+            let v = dump(&t);
+            assert_eq!(s(&v, &["boot", "loader", "name"]), "grub", "{file}");
+            let bt = boot_stage(&plan_of(&v, &[]));
+            assert!(bt.contains(&format!("Other --loader '{file}'")), "{bt}");
+            let own = bt.contains(&format!("MiniOS --loader '{ENTRY_FILE}'"));
+            assert_eq!(own, i == V3, "{bt}");
+        }
+    }
+}
+
+/// Another loader took shim's place in EFI/BOOT: nothing starts V1's GRUB
+/// there, so it isn't its loader, and load refuses it.
+#[test]
+fn minios_whose_fallback_loader_is_another() {
+    for ((file, info), name) in MENUS.into_iter().zip(["refind", "systemd-boot", "limine"]) {
+        let t = minios(V1);
         t.file(
             &file.replace('\\', "/").replace("/EFI", "/boot/efi/EFI"),
-            "l",
+            vec![9u8; 400],
         )
-        .file(&efivar("Boot0002"), boot_entry("Other", file))
-        .file(&efivar("BootOrder"), [7u8, 0, 0, 0, 2, 0, 1, 0])
-        .file(&efivar("BootCurrent"), [6u8, 0, 0, 0, 2, 0]);
+        .file("/boot/efi/EFI/boot/bootx64.efi", vec![9u8; 400]);
+        started_by(&t, V1, boot_entry("Other", file), info);
         let v = dump(&t);
-        assert_eq!(s(&v, &["boot", "loader", "name"]), "grub", "{file}");
-        let bt = boot_stage(&plan_of(&v, &[]));
+        assert_eq!(s(&v, &["boot", "loader", "name"]), name);
+        let b = plan_of(&v, &[]);
+        assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
         assert!(
-            bt.contains(&format!("MiniOS --loader '{ENTRY_FILE}'")),
-            "{bt}"
+            b.problems[0].contains(&format!("the dump found {name}")),
+            "{:?}",
+            b.problems
         );
     }
 }
@@ -683,6 +775,50 @@ fn minios_tree_that_is_not_running() {
     std::fs::remove_dir_all(v1.p("/proc/self")).unwrap();
     std::fs::remove_file(v1.p("/etc/fstab")).unwrap();
     assert!(refused(&v1).contains("bko-holt source open"));
+}
+
+/// V1 in a source opened from a rescue system: another disk's BIOS boot code
+/// hides how it starts where the rescue system started by BIOS, and the way
+/// out, a rescue system started by UEFI, works.
+#[test]
+fn minios_opened_beside_a_disk_with_boot_code() {
+    let tree = || {
+        let t = minios(V1);
+        t.disk("sdb", "8:16", &image(V4), 512);
+        t
+    };
+    let opened = |t: &Tree| {
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_source(Some(
+            crate::sys::SourceChroot {
+                altroot: "/mnt/bko-src".into(),
+                ..Default::default()
+            },
+        ));
+        crate::dump(&sys)
+    };
+    let by_bios = tree();
+    std::fs::remove_dir_all(by_bios.p("/sys/firmware")).unwrap();
+    let e = opened(&by_bios).expect_err("dumped");
+    assert!(
+        e.starts_with("the disks don't show whether this MiniOS starts by UEFI or BIOS"),
+        "{e}"
+    );
+    assert!(e.contains("start the rescue system by UEFI too"), "{e}");
+    let v = opened(&tree()).unwrap();
+    assert_eq!(s(&v, &["firmware", "mode"]), "uefi");
+    assert_eq!(s(&v, &["boot", "loader", "name"]), "grub");
+    // Without that disk the ESP says it.
+    let alone = minios(V1);
+    std::fs::remove_dir_all(alone.p("/sys/firmware")).unwrap();
+    let v = opened(&alone).unwrap();
+    assert_eq!(s(&v, &["firmware", "mode"]), "uefi");
+    // Its ESP not mounted: starting by UEFI wouldn't help, and isn't said.
+    for t in [&by_bios, &tree()] {
+        let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+        t.file("/proc/self/mountinfo", m.lines().next().unwrap());
+        let e = opened(t).expect_err("dumped");
+        assert!(e.contains("Connect the disk that has it"), "{e}");
+    }
 }
 
 /// `MiniOS` without its file isn't taken for a Debian 13.

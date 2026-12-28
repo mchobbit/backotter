@@ -8,16 +8,17 @@ pub struct MountRow {
     pub device: String,
     /// Unescaped; `lvm`, `raid`, `swap`, `image` and `none` as they are.
     pub mount: String,
-    /// What the file has, where `fs::put_right` found that to be another
-    /// device's.
+    /// The mount point in the file, where `fs::put_right` found that to be
+    /// another device's.
     pub listed: Option<String>,
     pub format: String,
     pub size: RowSize,
     /// A UUID, a PV's id or a label: which, only fstab says.
     pub id: Option<String>,
     pub line: u32,
-    /// The line, if nothing can be made from this row: it only tells what was
-    /// there, so that the refusal can name RAID or ZFS, and not the line.
+    /// The line, if nothing can be made from this row.  The row is only kept
+    /// to tell what was there, so that the refusal can name RAID or ZFS, and
+    /// not the line.
     pub odd: Option<String>,
 }
 
@@ -26,9 +27,9 @@ pub enum RowSize {
     Kib(u64),
     Lvm,
     Raid,
-    /// `-1`, Mindi's own sign that it found none: of an array for one whose
-    /// partitions aren't of RAID's type, and of any other where fdisk isn't
-    /// installed or the disk isn't there.  `refuse::no_size` tells which.
+    /// `-1`, Mindi's own sign that it found none: for an array, that its
+    /// partitions aren't of RAID's type; for any other device, that fdisk
+    /// isn't installed or the disk isn't there.  `refuse::no_size` tells which.
     Unknown,
 }
 
@@ -36,6 +37,7 @@ impl MountRow {
     /// Whether Mindi took the size as that of a swap: one that isn't in use
     /// gets a made-up one.
     pub(super) fn swap_size(&self) -> bool {
+        // It went by the mount point it wrote, right or not.
         self.listed.as_ref().unwrap_or(&self.mount) == "swap"
     }
 
@@ -43,6 +45,11 @@ impl MountRow {
     pub(super) fn not_understood(&self) -> NotUnderstood {
         bad(WHAT, self.line, self.odd.as_deref().unwrap_or_default())
     }
+}
+
+/// The first row that nothing can be made from, if ROWS have one.
+pub(super) fn odd(rows: &[MountRow]) -> Option<&MountRow> {
+    rows.iter().find(|r| r.odd.is_some())
 }
 
 /// # Errors
@@ -98,11 +105,6 @@ pub fn parse(text: &[u8]) -> Result<Vec<MountRow>, NotUnderstood> {
 }
 
 pub(super) const WHAT: &str = "mountlist.txt";
-
-/// The row that nothing can be made from, if ROWS have one.
-pub(super) fn odd(rows: &[MountRow]) -> Option<&MountRow> {
-    rows.iter().find(|r| r.odd.is_some())
-}
 
 fn row(words: &[&str], line: u32) -> Option<MountRow> {
     let (device, mount, format, size, id) = match *words {

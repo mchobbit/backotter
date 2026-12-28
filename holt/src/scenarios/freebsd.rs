@@ -95,3 +95,53 @@ fn freebsd_pools_glob_file() {
         .expect("the restore names it");
     assert!(w < r, "{}", rs.iter().map(Cmd::shell).collect::<String>());
 }
+
+/// A dataset with ZFS's own encryption, its raw key in a file on the root's
+/// dataset (the X13, 2026-12-28): made with the key where the rescue system
+/// has it, it must name the source's place again, or it stays locked.
+#[test]
+fn a_zfs_keys_place_is_the_sources_again() {
+    use crate::load::{Stage, commands::Cmd};
+    let build = |loc: &str, extra: &[&str]| {
+        let mut v = corpus_dump("freebsd14");
+        let tools = member(member(member(&mut v, "storage"), "zfs"), "tools");
+        let Value::Arr(ds) = member(tools, "datasets") else {
+            unreachable!()
+        };
+        for d in ds.iter_mut() {
+            d.put("encryption", "off");
+        }
+        ds.push(crate::json::parse(&format!(r#"{{"name": "zroot/secret", "type": "filesystem", "mountpoint": "/secret", "canmount": "on", "mounted": "yes", "encryption": "aes-256-gcm", "encryptionroot": "zroot/secret", "keyformat": "raw", "keylocation": "{loc}", "keystatus": "available", "properties": {{}}}}"#)).unwrap());
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let mut args = vec!["l.json".to_string()];
+        args.extend(extra.iter().map(ToString::to_string));
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        crate::load::commands::build(
+            &l,
+            &o,
+            &crate::load::target::Mapping {
+                pairs: vec![("vtbd0".into(), "vtbd0".into())],
+                ..Default::default()
+            },
+        )
+    };
+    let key = ["--key-file", "zroot/secret=/tmp/k"];
+    let b = build("file:///root/zfs.key", &key);
+    let cmds: Vec<String> = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
+    let at = |what: &str| cmds.iter().position(|c| c.contains(what));
+    let set = at("zfs set keylocation=file:///root/zfs.key zroot/secret").expect("set back");
+    // Another key than the restored file's is said, not a stop.
+    let check = at("warning: ZFS encryption root zroot/secret: the restored /root/zfs.key").unwrap();
+    assert!(check < set && cmds[check].contains(") || :"), "{cmds:?}");
+    let b = build("prompt", &key);
+    assert!(b.stage(Stage::Boot).iter().any(|c| c.shell().contains("zfs set keylocation=prompt zroot/secret")));
+    // Without the key: where it is, and that the backup has it.
+    let b = build("file:///root/zfs.key", &[]);
+    assert!(
+        b.problems.iter().any(|p| p == "ZFS encryption root zroot/secret: give its new key with --key-file zroot/secret=FILE (the source keeps its raw key in /root/zfs.key, which isn't encrypted: restore that file from the backup first, and give it)"),
+        "{:?}",
+        b.problems
+    );
+}

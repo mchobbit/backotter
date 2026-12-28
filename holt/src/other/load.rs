@@ -1500,6 +1500,8 @@ impl Builder<'_> {
                 out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {snap} ] || {{ touch -r {top} {r} && rmdir {snap} && touch -r {r} {top}; }}")]).why(format!("{file} had no .snap on the source (its directory's times kept)")));
             }
         }
+        out.extend(self.zfs_key_file_checks(&t).into_iter().map(Cmd::key_step));
+        out.extend(self.zfs_key_locations());
         if let Some(c) = self.cache_rewrite() {
             out.push(c);
         }

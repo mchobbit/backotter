@@ -8016,7 +8016,7 @@ impl Builder<'_> {
         out.push(Cmd::new(&["sh", "-c", &format!("umask 077; {make_key}")]).why(format!("ZFS encryption root {name}: a new {fmt} key (the data is all rewritten by the restore)")));
     }
 
-    fn dataset(&self, name: &str) -> Option<Value> {
+    pub(super) fn dataset(&self, name: &str) -> Option<Value> {
         self.layout
             .v
             .at(&["storage", "zfs", "tools", "datasets"])
@@ -8150,7 +8150,7 @@ impl Builder<'_> {
                         // A passphrase kept in a file inside the encrypted
                         // datasets (ZFSBootMenu's /etc/zfs/zroot.key) can't
                         // be read before they exist.
-                        let kept = self.key_file_in_tree(ds).map(|p| format!(" (the source keeps its passphrase in {p}, inside the encrypted datasets: give that passphrase)")).unwrap_or_default();
+                        let kept = self.key_file_in_tree(ds).map(|p| self.kept_key(&p, "passphrase", "passphrase")).unwrap_or_default();
                         self.coded(Problem::new(ProblemCode::KeyNeeded, format!("ZFS encryption root {name}: give its new key with --key-file {name}=FILE{kept}")).with("name", &name).with("group", &name).with("kind", "zfs"));
                     }
                     format!("{RUN_DIR}/keys/{}", name.replace('/', "_"))
@@ -10217,7 +10217,7 @@ impl Builder<'_> {
                 self.opts.key_file(&name).is_none() && matches!(fmt.as_str(), "raw" | "hex");
             let refuse = |this: &mut Self| {
                 if need_random {
-                    let kept = this.key_file_in_tree(&ds).map(|p| format!(" (the source keeps its {fmt} key in {p}, inside the encrypted datasets: give that key)")).unwrap_or_default();
+                    let kept = this.key_file_in_tree(&ds).map(|p| this.kept_key(&p, &format!("{fmt} key"), "key")).unwrap_or_default();
                     this.problem_once_coded(Problem::new(ProblemCode::KeyNeeded, format!("ZFS encryption root {name}: give its new key with --key-file {name}=FILE{kept}")).with("name", &name).with("group", &name).with("kind", "zfs"));
                 }
             };
@@ -14148,32 +14148,7 @@ impl Builder<'_> {
         // Translate dataset pool prefixes through self.zname() so a renamed
         // target pool (when the rescue host already has a pool of the same
         // name) never touches the host pool's keylocation or cachefile.
-        for ds in self
-            .layout
-            .v
-            .at(&["storage", "zfs", "tools", "datasets"])
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let name = s(&ds, "name").unwrap_or_default();
-            let pool = name.split('/').next().unwrap_or("");
-            if s(&ds, "encryptionroot").as_deref() != Some(name.as_str())
-                || !self.pools.contains(&self.zname(pool))
-            {
-                continue;
-            }
-            let loc = s(&ds, "keylocation").unwrap_or("prompt".into());
-            out.push(
-                Cmd::new(&[
-                    "zfs",
-                    "set",
-                    &format!("keylocation={loc}"),
-                    &self.zname(&name),
-                ])
-                .why(format!("{name}: unlocks as the source did")),
-            );
-        }
+        out.extend(self.zfs_key_locations());
         for p in self
             .layout
             .v

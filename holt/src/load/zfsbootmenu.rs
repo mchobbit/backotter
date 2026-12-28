@@ -81,12 +81,55 @@ impl Builder<'_> {
         (mount.1 == "zfs").then_some(path)
     }
 
+    /// The plan's words on the key file PATH in the restored tree
+    /// (`key_file_in_tree`), which holds WHAT: inside what it opens, or in a
+    /// dataset that isn't encrypted, where the backup has it as any file.
+    pub(crate) fn kept_key(&self, path: &str, what: &str, short: &str) -> String {
+        let on = self
+            .layout
+            .arr(&["storage", "mounts"])
+            .iter()
+            .filter_map(|m| Some((s(m, "target")?, s(m, "source")?)))
+            .filter(|(t, _)| t == "/" || path.starts_with(&format!("{}/", t.trim_end_matches('/'))))
+            .max_by_key(|(t, _)| t.len())
+            .and_then(|(_, ds)| s(&self.dataset(&ds)?, "encryption"));
+        if on.as_deref() == Some("off") {
+            format!(" (the source keeps its {what} in {path}, which isn't encrypted: restore that file from the backup first, and give it)")
+        } else {
+            format!(" (the source keeps its {what} in {path}, inside the encrypted datasets: give that {short})")
+        }
+    }
+
+    /// Each encryption root's keylocation as the source's again: it was made
+    /// with the key's place here, in the rescue system, where the restored
+    /// one would look for it in vain.
+    pub(crate) fn zfs_key_locations(&self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for ds in self.layout.arr(&["storage", "zfs", "tools", "datasets"]) {
+            let name = s(ds, "name").unwrap_or_default();
+            let pool = name.split('/').next().unwrap_or("");
+            if s(ds, "encryptionroot").as_deref() != Some(name.as_str())
+                || !self.pools.contains(&self.zname(pool))
+            {
+                continue;
+            }
+            let loc = s(ds, "keylocation").unwrap_or("prompt".into());
+            let set = format!("keylocation={loc}");
+            out.push(
+                Cmd::new(&["zfs", "set", &set, &self.zname(&name)])
+                    .why(format!("{name}: unlocks as the source did")),
+            );
+        }
+        out
+    }
+
     /// The boot stage's check of each encryption root whose key file is in
     /// the restored tree and whose key --key-file gave: the restored file
     /// (resolved inside the target T by `bko-holt key-path`; a refusal
     /// fails the step) is that key, byte for byte but for the one
     /// newline at the end libzfs drops from a passphrase or hex key
     /// (`key_file_check`).  The restored file is never rewritten.
+    /// Off Linux, where no initramfs has it, another key is a warning.
     pub(crate) fn zfs_key_file_checks(&self, t: &str) -> Vec<Cmd> {
         let mut out = Vec::new();
         for ds in self.layout.arr(&["storage", "zfs", "tools", "datasets"]) {
@@ -98,9 +141,16 @@ impl Builder<'_> {
             else {
                 continue;
             };
-            let msg = format!(
-                "ZFS encryption root {name}: the restored {path} is not the key --key-file {name}={key} gave, so the initramfs would carry a key that does not open the pool; give the key the source kept there"
-            );
+            let linux = self.fam.is_none();
+            let msg = if linux {
+                format!(
+                    "ZFS encryption root {name}: the restored {path} is not the key --key-file {name}={key} gave, so the initramfs would carry a key that does not open the pool; give the key the source kept there"
+                )
+            } else {
+                format!(
+                    "warning: ZFS encryption root {name}: the restored {path}, where the restored system looks for its key, is not the key --key-file {name}={key} gave: put that key there, or {name} stays locked"
+                )
+            };
             let raw = s(ds, "keyformat").as_deref() == Some("raw");
             // PATH as the restored system reads it (its initramfs, a
             // chroot at T's root): resolved inside T (`bko-holt key-path`,
@@ -108,11 +158,18 @@ impl Builder<'_> {
             // rescue system, where an absolute link or `..` past / would
             // compare the rescuer's file.  A refusal fails the step: the
             // restored file can't be shown to be the key.
-            let refused = format!(
+            let refused = if linux {
+                format!(
                 "ZFS encryption root {name}: bko-holt key-path refused the restored key file {path} (above), so it can't be checked against the key --key-file {name}={key} gave, and the initramfs may carry no key that opens the pool. Nothing was changed: the pool opens with that key. To go on, put {path} (or the file a symbolic link on its path leads to, on a filesystem the restore brings back) back in the restored tree as the source had it, and run the boot stage again"
-            );
+                )
+            } else {
+                format!(
+                    "warning: ZFS encryption root {name}: the restored key file {path} can't be checked (above): if it isn't the key --key-file {name}={key} gave, {name} stays locked"
+                )
+            };
             let failed = format!(
-                "ZFS encryption root {name}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {path} was not checked; exit status"
+                "{}ZFS encryption root {name}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so the restored key file {path} was not checked; exit status",
+                if linux { "" } else { "warning: " }
             );
             let script = format!(
                 "k=$({}) || {{ s=$?; case $s in {}|{}) echo {} >&2 ;; *) echo {} \"$s\" >&2 ;; esac; exit $s; }}; {}",
@@ -123,12 +180,16 @@ impl Builder<'_> {
                 shell_quote(&failed),
                 key_file_check(&shell_quote(key), crate::keylink::VAR, raw, &msg),
             );
-            out.push(
-                Cmd::new(&["sh", "-c", &script])
-                .why(format!(
-                    "{name}: the restored key file {path} must be the key it was made with"
-                )),
+            let why = format!(
+                "{name}: the restored key file {path} must be the key it was made with"
             );
+            out.push(if linux {
+                Cmd::new(&["sh", "-c", &script]).why(why)
+            } else {
+                Cmd::new(&["sh", "-c", &format!("( {script} ) || :")])
+                    .warns()
+                    .why(why)
+            });
         }
         out
     }

@@ -693,36 +693,110 @@ pub(super) fn guesses(work: &mut Work<'_>) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::fdisk::Form;
-    use super::super::mountlist::RowSize;
+    use super::super::facts::Facts;
+    use super::super::fdisk::{Form, TableKind};
+    use super::super::mountlist::{MountRow, RowSize};
     use super::super::testing::*;
     use super::super::{Bad, Found, NotUnderstood};
     use crate::json::Value;
 
-    fn part(v: &Value, i: usize) -> (u64, u64, u64, String) {
-        let p = &v.arr_at(&["storage", "disks", "0", "partitions"])[i];
-        let get = |k| p.get_u64(k).unwrap();
-        let kind = p.get_str("type").unwrap().to_string();
-        (get("number"), get("start_lba"), get("sectors"), kind)
+    const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+    const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
+    const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    const SWAP: &str = "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f";
+
+    const SIZE: &str = "/storage/disks/0/size_bytes";
+    const SIGNATURE: &str = "/storage/disks/0/partition_table/disk_signature";
+    const GUID: &str = "/storage/disks/0/partition_table/disk_guid";
+
+    /// Number, start, sectors and type of each partition of the first disk.
+    fn parts(v: &Value) -> Vec<(u64, u64, u64, &str)> {
+        let all = v.arr_at(&["storage", "disks", "0", "partitions"]).iter();
+        all.map(|p| {
+            let get = |k| p.get_u64(k).unwrap();
+            let kind = p.get_str("type").unwrap();
+            (get("number"), get("start_lba"), get("sectors"), kind)
+        })
+        .collect()
     }
 
-    const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+    fn part(v: &Value, i: usize) -> (u64, u64, u64, &str) {
+        parts(v)[i]
+    }
+
+    fn table(v: &Value, disk: usize) -> &str {
+        let path = format!("/storage/disks/{disk}/partition_table/type");
+        at(v, &path).as_str().unwrap()
+    }
+
+    /// The answers that V's open point CODE offers.
+    fn change<'a>(v: &'a Value, code: &str) -> Vec<&'a str> {
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let point = all.find(|o| o.get_str("code") == Some(code)).unwrap();
+        let all = point.arr_at(&["change"]).iter();
+        all.filter_map(Value::as_str).collect()
+    }
+
+    /// The needs of a layout that isn't made for want of answers.
+    fn needs(f: &Facts, set: &[&str]) -> Vec<String> {
+        let s = stopped(f, set);
+        assert_eq!(s.why.code, "needs_answer", "{}", s.why.text);
+        s.needs.into_iter().map(|n| n.name).collect()
+    }
+
+    fn row_of<'a>(f: &'a mut Facts, device: &str) -> &'a mut MountRow {
+        let mut rows = here(&mut f.mountlist).iter_mut();
+        rows.find(|r| r.device == device).unwrap()
+    }
+
+    /// What each `grub.cfg` of F says of the table.
+    fn grub_module(f: &mut Facts, module: Option<&str>) {
+        for g in f.grub_cfg.values_mut() {
+            if let Found::Here(g) = g {
+                g.modules = module.into_iter().map(Into::into).collect();
+            }
+        }
+    }
+
+    /// The kernel's list has only these.
+    fn kernel(f: &mut Facts, all: &[(&str, u64)]) {
+        *here(&mut f.partitions) = all.iter().map(|(n, kib)| ((*n).into(), *kib)).collect();
+    }
+
+    /// F's log with an fdisk that rounds: no partitions that can be used.
+    fn rounded(mut f: Facts) -> Facts {
+        let d = vda(&mut f);
+        (d.form, d.parts) = (Form::Rounded, Vec::new());
+        f
+    }
+
+    /// A data disk `vdb` with one partition.
+    fn second_disk(f: &mut Facts) {
+        let id = "11111111-2222-3333-4444-555555555555";
+        row(f, &format!("/dev/vdb1 /srv ext4 1048576 {id}"));
+        line(f, &format!("UUID={id} /srv ext4 defaults 2"));
+        below(f, "srv", 9);
+    }
 
     #[test]
     fn an_mbr_is_worked_out_from_the_mountlist() {
+        // autorewritten
         let v = made(&no_log(deb()), &[]);
-        assert_eq!(part(&v, 0), (1, 2048, 1_998_848, "0x83".into()));
-        assert_eq!(part(&v, 2).3, "0x83");
-        // The made-up size of a swap that `/proc/swaps` doesn't confirm.
-        assert_eq!(part(&v, 1), (2, 2_000_896, 3_999_744, "0x82".into()));
-        assert!(
-            at(&v, "/storage/disks/0/partitions/0/bootable")
-                .as_bool()
-                .unwrap()
+        assert_eq!(
+            parts(&v),
+            [
+                (1, 2048, 1_998_848, "0x83"),
+                // The made-up size of a swap that `/proc/swaps` doesn't confirm.
+                (2, 2_000_896, 3_999_744, "0x82"),
+                (3, 6_000_640, 27_551_744, "0x83"),
+            ]
         );
-        let id = "/storage/disks/0/partition_table/disk_signature";
-        assert_eq!(at(&v, id).as_str(), Some("6fbfc5db"));
-        assert_eq!(from(&v, id), "record");
+        for (i, is) in [true, false, false].into_iter().enumerate() {
+            let path = format!("/storage/disks/0/partitions/{i}/bootable");
+            assert_eq!(at(&v, &path).as_bool(), Some(is));
+        }
+        assert_eq!(at(&v, SIGNATURE).as_str(), Some("6fbfc5db"));
+        assert_eq!(from(&v, SIGNATURE), "record");
         assert_eq!(
             open(&v),
             [
@@ -739,34 +813,171 @@ mod tests {
                 "types"
             ]
         );
-        // That size may be one that Mindi made up.
-        let all = v.arr_at(&["mondo", "open"]);
-        let starts = all.iter().find(|o| o.get_str("code") == Some("starts"));
-        let what = starts.unwrap().get_str("what").unwrap();
-        assert!(what.contains("size of the swap vda2 may be one"), "{what}");
     }
 
     #[test]
-    fn the_old_disk_is_never_too_small() {
-        // Its size is what the partitions need, and with GPT 33 sectors more:
-        // many an installer leaves nothing behind the last one.
-        for (f, copy) in [(deb(), 0), (ubuefi(), 33), (rlvm(), 33)] {
-            let v = made(&no_log(f.clone()), &[]);
-            let parts = at(&v, "/storage/disks/0/partitions").as_array().unwrap();
-            let (_, start, sectors, _) = part(&v, parts.len() - 1);
-            let size = |v: &Value| at(v, "/storage/disks/0/size_bytes").as_u64().unwrap();
-            assert_eq!(size(&v), (start + sectors + copy) * 512);
-            assert!(size(&v) <= size(&made(&f, &[])));
+    fn every_guess_is_told_once_with_the_answers_that_change_it() {
+        // autorewritten
+        let v = made(&no_log(deb()), &[]);
+        let all = [
+            (
+                "table",
+                "the kind of partition table: vda MBR",
+                &["vda.table=gpt"][..],
+            ),
+            (
+                "disk_size",
+                "the size of the disk, just what the partitions need: vda 16 GiB, 33552384 \
+                 sectors",
+                &["vda.sectors=33552384"],
+            ),
+            (
+                "sector_size",
+                "512-byte sectors on vda",
+                &["vda.sector-size=4096"],
+            ),
+            (
+                // That size may be one that Mindi made up.
+                "starts",
+                "the partitions of vda lie one after the other, by number: vda1 at sector 2048, \
+                 1998848 long; vda2 at sector 2000896, 3999744 long; vda3 at sector 6000640, \
+                 27551744 long; the size of the swap vda2 may be one that Mondo made up",
+                &[
+                    "vda1.start=2048",
+                    "vda2.start=2000896",
+                    "vda2.sectors=3999744",
+                    "vda3.start=6000640",
+                ],
+            ),
+            (
+                "types",
+                "the types go by what is on the partitions: vda1 Linux; vda2 Linux swap; \
+                 vda3 Linux",
+                &["vda1.type=0x83", "vda2.type=0x82", "vda3.type=0x83"],
+            ),
+            ("bootable", "vda1 has the active flag", &[]),
+        ];
+        for (code, what, answers) in all {
+            assert_eq!(told(&v, code, "what"), what);
+            assert_eq!(told(&v, code, "why"), super::ONLY_LOG);
+            assert_eq!(change(&v, code), answers);
+        }
+        let source = |code| told(&v, code, "source");
+        assert_eq!(source("starts"), "mountlist.txt");
+        assert_eq!(source("sector_size"), "the usual size");
+    }
+
+    #[test]
+    fn two_disks_share_their_open_points() {
+        // autorewritten
+        let mut f = no_log(deb());
+        second_disk(&mut f);
+        let v = made(&f, &[]);
+        let what = told(&v, "table", "what");
+        assert_eq!(what, "the kind of partition table: vda MBR; vdb MBR");
+        let what = told(&v, "starts", "what");
+        assert!(what.starts_with("the partitions of vda, vdb lie"), "{what}");
+        assert_eq!(
+            told(&v, "sector_size", "what"),
+            "512-byte sectors on vda, vdb"
+        );
+        // The MBR is vda's: the other id is made up.
+        let id = at(&v, "/storage/disks/1/partition_table/disk_signature");
+        let id = id.as_str().unwrap();
+        assert_eq!(
+            told(&v, "disk_id", "what"),
+            format!("a new disk id: vdb {id}")
+        );
+        assert_eq!(change(&v, "disk_id"), [format!("vdb.id={id}")]);
+    }
+
+    #[test]
+    fn a_partuuid_of_an_mbr_makes_its_id_matter() {
+        // autorewritten
+        let level = |uuid: &str| {
+            let mut f = no_log(ubuefi());
+            line(&mut f, &format!("PARTUUID={uuid} /old ext4 nofail"));
+            let v = made(&f, &[]);
+            let risk = told(&v, "disk_id", "risk").starts_with("PARTUUID=, as fstab");
+            (told(&v, "disk_id", "level").to_string(), risk)
+        };
+        assert_eq!(level("11223344-01"), ("start".into(), true));
+        for other in ["11223344-", "11223344-1-2", "00000000-01", "1122334-01"] {
+            assert_eq!(level(other), ("differs".into(), false), "{other}");
         }
     }
 
     #[test]
+    fn the_old_disk_is_never_too_small() {
+        // autorewritten
+        // Its size is what the partitions need, and with GPT 33 sectors more:
+        // many an installer leaves nothing behind the last one.
+        for (f, copy) in [(deb(), 0), (ubuefi(), 33), (rlvm(), 33)] {
+            let v = made(&no_log(f.clone()), &[]);
+            let (_, start, sectors, _) = *parts(&v).last().unwrap();
+            let size = |v: &Value| at(v, SIZE).as_u64().unwrap();
+            assert_eq!(size(&v), (start + sectors + copy) * 512);
+            assert!(size(&v) <= size(&made(&f, &[])));
+        }
+        // 128 entries take fewer of the big sectors.
+        let v = made(&no_log(ubuefi()), &["vda.sector-size=4096"]);
+        let (_, start, sectors, _) = part(&v, 1);
+        assert_eq!(at(&v, SIZE).as_u64(), Some((start + sectors + 5) * 4096));
+    }
+
+    #[test]
+    fn a_partition_starts_on_a_whole_mib() {
+        // autorewritten
+        let mut f = no_log(deb());
+        row_of(&mut f, "/dev/vda1").size = RowSize::Kib(999_425);
+        let v = made(&f, &[]);
+        assert_eq!(part(&v, 0), (1, 2048, 1_998_850, "0x83"));
+        assert_eq!(part(&v, 1).1, 2_002_944);
+        // Its last sector is one that it doesn't fill.
+        let v = made(&f, &["vda.sector-size=4096"]);
+        assert_eq!(part(&v, 0), (1, 256, 249_857, "0x83"));
+        assert_eq!(part(&v, 1).1, 250_368);
+        // The next one follows an answer too.
+        let v = made(&f, &["vda1.start=4096", "vda1.sectors=2000000"]);
+        assert_eq!(part(&v, 0), (1, 4096, 2_000_000, "0x83"));
+        assert_eq!(part(&v, 1).1, 2_004_992);
+    }
+
+    #[test]
+    fn a_swap_in_use_has_its_recorded_size() {
+        // autorewritten
+        let mut f = no_log(deb());
+        f.swaps = deb().swaps;
+        let v = made(&f, &[]);
+        assert_eq!(part(&v, 1).2, 3_999_744);
+        let sectors = "/storage/disks/0/partitions/1/sectors";
+        assert_eq!(from(&v, sectors), "record");
+        assert!(!told(&v, "starts", "what").contains("made up"));
+        // The other one's is a guess.
+        f.swaps = Found::Absent;
+        assert_eq!(from(&made(&f, &[]), sectors), "derived");
+    }
+
+    #[test]
+    fn the_first_row_of_a_partition_and_the_kernels_last_size_count() {
+        let mut f = no_log(deb());
+        row(&mut f, &format!("/dev/vda3 / ext4 13000000 {ROOT}"));
+        assert_eq!(part(&made(&f, &[]), 2).2, 27_551_744);
+        kernel(&mut f, &[("vda3", 13_000_000), ("vda3", 13_500_000)]);
+        let v = made(&f, &[]);
+        assert_eq!(part(&v, 2), (3, 6_000_640, 27_000_000, "0x83"));
+        assert_eq!(from(&v, "/storage/disks/0/partitions/2/sectors"), "log");
+    }
+
+    #[test]
     fn a_bios_boot_partition_is_put_into_the_gap() {
+        // autorewritten
         let v = made(&no_log(rlvm()), &[]);
-        let kind = "21686148-6449-6e6f-744e-656564454649";
-        assert_eq!(part(&v, 0), (1, 2048, 2048, kind.into()));
-        assert_eq!(part(&v, 1), (2, 4096, 2_097_152, LINUX.into()));
+        assert_eq!(part(&v, 0), (1, 2048, 2048, BIOS_BOOT));
+        assert_eq!(part(&v, 1), (2, 4096, 2_097_152, LINUX));
         assert_eq!(part(&v, 2).1, 2_101_248);
+        let what = told(&v, "bios_boot", "what");
+        assert_eq!(what, "vda1 is the BIOS boot partition, 1 MiB");
         let open = open(&v);
         for code in ["bios_boot", "disk_id", "lvm_unchecked", "starts"] {
             assert!(open.contains(&code), "{code}: {open:?}");
@@ -775,14 +986,35 @@ mod tests {
     }
 
     #[test]
+    fn a_small_partition_that_no_row_has_is_the_bios_boot_one() {
+        // autorewritten
+        let kinds = |kib| {
+            let mut f = no_log(rlvm());
+            kernel(&mut f, &[("vda1", kib)]);
+            let v = made(&f, &[]);
+            let all = parts(&v).into_iter();
+            all.map(|p| (p.0, p.3 == BIOS_BOOT)).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(2048), [(1, true), (2, false), (3, false)]);
+        let more = [(1, false), (2, false), (3, false), (4, true)];
+        assert_eq!(kinds(2049), more);
+        // What has a row has its own use.
+        let mut f = no_log(rlvm());
+        row(&mut f, "/dev/vda1 swap swap 1020");
+        let v = made(&f, &[]);
+        assert_eq!(part(&v, 0), (1, 2048, 2048, SWAP));
+        assert_eq!(part(&v, 3).3, BIOS_BOOT);
+    }
+
+    #[test]
     fn uefi_means_gpt_and_an_esp() {
+        // autorewritten
         let v = made(&no_log(ubuefi()), &[]);
-        let esp = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
-        assert_eq!(part(&v, 0), (1, 2048, 1_562_624, esp.into()));
+        assert_eq!(part(&v, 0), (1, 2048, 1_562_624, ESP));
         assert!(open(&v).contains(&"fat_bits"));
         assert!(!open(&v).contains(&"bios_boot"));
         // The same backup gives the same made-up GUID.
-        let id = |v: &Value| at(v, "/storage/disks/0/partition_table/disk_guid").clone();
+        let id = |v: &Value| at(v, GUID).clone();
         assert_eq!(id(&v), id(&made(&no_log(ubuefi()), &[])));
         let mut other = no_log(ubuefi());
         other.records_sha256 = "0".repeat(64);
@@ -790,39 +1022,81 @@ mod tests {
     }
 
     #[test]
+    fn an_mbr_has_its_own_types() {
+        let v = made(&no_log(rlvm()), &["vda.table=dos"]);
+        assert_eq!(part(&v, 1).3, "0x8e");
+        let v = made(&no_log(ubuefi()), &["vda.table=dos"]);
+        assert_eq!(part(&v, 0).3, "0xef");
+        // UEFI doesn't look at the active flag.
+        assert!(!open(&v).contains(&"bootable"));
+    }
+
+    #[test]
     fn a_gap_in_the_numbers_stays_and_is_told_of() {
         let mut f = no_log(ubuefi());
-        here(&mut f.mountlist)[0].device = "/dev/vda4".into();
+        row_of(&mut f, "/dev/vda2").device = "/dev/vda4".into();
         let v = made(&f, &[]);
         assert_eq!(part(&v, 1).0, 4);
-        let all = v.arr_at(&["mondo", "open"]);
-        let starts = all.iter().find(|o| o.get_str("code") == Some("starts"));
-        let what = starts.unwrap().get_str("what").unwrap();
-        assert!(what.contains("vda2"), "{what}");
+        let what = told(&v, "starts", "what");
+        let gap = "long; there may have been a partition vda2 too";
+        assert!(what.ends_with(gap), "{what}");
     }
 
     #[test]
     fn what_cannot_be_worked_out_is_refused() {
+        // autorewritten
         let mut f = no_log(deb());
-        here(&mut f.mountlist)[0].device = "/dev/vda5".into();
+        row_of(&mut f, "/dev/vda3").device = "/dev/vda5".into();
         refused(&f, &[], "needs_log", "logical partitions");
         // The log can be there without it.
         let list = "without the list of partition tables in Mondo's log";
         refused(&f, &[], "needs_log", list);
+        // An extended one has 1 KiB.
         let mut f = no_log(deb());
-        here(&mut f.mountlist)[0].size = RowSize::Kib(3 << 30);
+        kernel(&mut f, &[("vda4", 1)]);
+        refused(&f, &[], "needs_log", "logical partitions");
+        kernel(&mut f, &[("vda4", 2)]);
+        assert_eq!(part(&made(&f, &[]), 3).2, 4);
+
+        let mut f = no_log(deb());
+        row_of(&mut f, "/dev/vda3").size = RowSize::Kib(3 << 30);
         refused(&f, &[], "needs_log", "too big for an MBR");
+        row_of(&mut f, "/dev/vda3").size = RowSize::Kib(u64::MAX);
+        refused(&f, &[], "needs_log", "the sizes on vda are too big");
+    }
+
+    #[test]
+    fn an_mbr_counts_to_32_bits() {
+        let f = no_log(deb());
+        let v = made(&f, &["vda.sectors=4294967295"]);
+        assert_eq!(at(&v, SIZE).as_u64(), Some(4_294_967_295 * 512));
+        let more = "vda.sectors=4294967296";
+        refused(&f, &[more], "needs_log", "too big for an MBR");
+        made(&no_log(ubuefi()), &[more]);
+    }
+
+    #[test]
+    fn the_first_thing_that_is_wrong_is_told() {
+        // autorewritten
+        let f = no_log(deb());
+        let (kind, sectors) = ("vda1.type=0fc63daf-8483-4772-8e79-3d69d8477de4", u64::MAX);
+        let sectors = format!("vda.sectors={sectors}");
+        let id = "vda.id=0fc63daf-8483-4772-8e79-3d69d8477de4";
+        refused(&f, &[kind, &sectors, id], "usage", "--set vda1.type=");
+        refused(&f, &[&sectors, id], "usage", "no disk is that big");
+        refused(&f, &["vda.sectors=4294967296", id], "needs_log", "an MBR");
+        refused(&f, &[id], "usage", "this disk's id is 8 hex digits");
+        // A size before the type of the same partition.
+        let start = format!("vda1.start={}", u64::MAX);
+        refused(&f, &[&start, kind], "needs_log", "the sizes on vda");
     }
 
     #[test]
     fn the_table_is_asked_for_where_nothing_tells_it() {
+        // autorewritten
         let mut f = no_log(deb());
         f.mbr = Found::Absent;
-        for g in f.grub_cfg.values_mut() {
-            if let Found::Here(g) = g {
-                g.modules.clear();
-            }
-        }
+        grub_module(&mut f, None);
         let s = stopped(&f, &[]);
         assert_eq!(s.why.code, "needs_answer");
         assert_eq!(s.needs[0].name, "vda.table");
@@ -836,7 +1110,23 @@ mod tests {
     }
 
     #[test]
+    fn all_that_is_missing_is_asked_for_at_once() {
+        // autorewritten
+        let mut f = no_log(deb());
+        f.mbr = Found::Absent;
+        grub_module(&mut f, None);
+        row_of(&mut f, "/dev/vda1").size = RowSize::Kib(0);
+        assert_eq!(needs(&f, &[]), ["vda.table", "vda1.sectors"]);
+        // Before what is refused, too: that may be for want of an answer.
+        let id = "vda.id=11223344";
+        assert_eq!(needs(&f, &[id]), ["vda.table", "vda1.sectors"]);
+        let set = ["vda.table=dos", "vda1.sectors=1998848"];
+        assert_eq!(part(&made(&f, &set), 0).2, 1_998_848);
+    }
+
+    #[test]
     fn answers_take_the_place_of_guesses() {
+        // autorewritten
         let set = [
             "vda.table=dos",
             "vda.id=11223344",
@@ -863,47 +1153,87 @@ mod tests {
                 "running_kernel"
             ]
         );
-        let overruled = v.arr_at(&["mondo", "open"]);
-        let one = overruled
-            .iter()
-            .find(|o| o.get_str("code") == Some("overruled"));
-        let what = one.unwrap().get_str("what").unwrap();
+        let what = told(&v, "overruled", "what");
         assert!(what.contains("6fbfc5db"), "{what}");
+        // A size that Mindi made up is nothing to go against, a recorded one is.
+        let v = made(&no_log(deb()), &["vda2.sectors=4000000"]);
+        assert!(!open(&v).contains(&"overruled"));
+        let v = made(&no_log(deb()), &["vda1.sectors=1998000"]);
+        let what = told(&v, "overruled", "what");
+        assert!(what.ends_with("the backup says 1998848"), "{what}");
     }
 
     #[test]
     fn what_is_left_of_the_log_is_used() {
+        // autorewritten
         // /proc/partitions knows the disk's size, and a partition that no
         // row has.
         let mut f = rlvm();
         f.fdisk = Found::Absent;
         let v = made(&f, &[]);
-        assert_eq!(
-            at(&v, "/storage/disks/0/size_bytes").as_u64(),
-            Some(17_179_869_184)
-        );
-        assert_eq!(from(&v, "/storage/disks/0/size_bytes"), "log");
+        assert_eq!(at(&v, SIZE).as_u64(), Some(17_179_869_184));
+        assert_eq!(from(&v, SIZE), "log");
         assert_eq!(part(&v, 0).2, 2048);
         assert_eq!(from(&v, "/storage/disks/0/partitions/0/sectors"), "log");
         assert!(!open(&v).contains(&"disk_size"));
+        // The answer is in sectors, and so is what it goes against.
+        let v = made(&f, &["vda.sectors=33554440"]);
+        let what = told(&v, "overruled", "what");
+        assert!(what.ends_with("the backup says 33554432"), "{what}");
 
         // An old form of fdisk's has the size, the sectors and the GUID.
-        let mut f = rlvm();
-        let d = vda(&mut f);
-        (d.form, d.parts) = (Form::Rounded, Vec::new());
+        let mut f = rounded(rlvm());
+        vda(&mut f).bytes += 1 << 20;
         let v = made(&f, &[]);
-        let id = "/storage/disks/0/partition_table/disk_guid";
-        assert_eq!(from(&v, id), "log");
+        assert_eq!(at(&v, SIZE).as_u64(), Some(17_180_917_760));
+        assert_eq!(from(&v, GUID), "log");
         let open = open(&v);
         assert!(
             !open.contains(&"sector_size") && !open.contains(&"table"),
             "{open:?}"
         );
         assert!(open.contains(&"starts"));
+        let why = "Mondo's log has it only in a form that can't be used";
+        assert_eq!(told(&v, "starts", "why"), why);
+    }
+
+    #[test]
+    fn a_sector_size_that_no_disk_has_is_none() {
+        for (says, start, guessed) in [(512, 2048, false), (4096, 256, false), (1024, 2048, true)] {
+            let mut f = rounded(ubuefi());
+            vda(&mut f).sector_size = Some(says);
+            let v = made(&f, &[]);
+            assert_eq!(part(&v, 0).1, start);
+            assert_eq!(open(&v).contains(&"sector_size"), guessed, "{says}");
+        }
+    }
+
+    #[test]
+    fn the_mbr_itself_has_the_id_before_fdisk() {
+        // autorewritten
+        let mut f = rounded(deb());
+        vda(&mut f).id = Some("AABBCCDD".into());
+        let id = |f: &Facts| {
+            let v = made(f, &[]);
+            (
+                at(&v, SIGNATURE).as_str().unwrap().to_string(),
+                from(&v, SIGNATURE).to_string(),
+            )
+        };
+        assert_eq!(id(&f), ("6fbfc5db".into(), "record".into()));
+        // 0 is no id.
+        if let Found::Here(m) = &mut f.mbr {
+            m.signature = 0;
+        }
+        assert_eq!(id(&f), ("aabbccdd".into(), "log".into()));
+        // Nor is one that the table can't have.
+        vda(&mut f).id = Some("38593463-1ce1-4f69-b7fd-dc78158014ff".into());
+        assert_eq!(id(&f).1, "derived");
     }
 
     #[test]
     fn text_that_is_not_understood_is_not_a_missing_log() {
+        // autorewritten
         let mut f = deb();
         f.fdisk = Found::Bad(Bad::NotUnderstood(NotUnderstood {
             what: "the log's fdisk section".into(),
@@ -919,14 +1249,48 @@ mod tests {
 
     #[test]
     fn grub_in_the_mbr_and_grub_cfg_must_agree() {
+        // autorewritten
         let mut f = no_log(deb());
-        for g in f.grub_cfg.values_mut() {
-            if let Found::Here(g) = g {
-                g.modules = ["part_gpt".to_string()].into();
-            }
-        }
-        refused(&f, &[], "records_disagree", "--set vda.table=");
+        grub_module(&mut f, Some("part_gpt"));
+        let text = "is dos by BOOTLOADER.MBR, but gpt by grub.cfg.  If one is right, give `--set \
+                    vda.table=...`";
+        refused(&f, &[], "records_disagree", text);
         assert!(open(&made(&f, &["vda.table=dos"])).contains(&"starts"));
+        // fdisk is asked before both.
+        f.fdisk = rounded(deb()).fdisk;
+        assert_eq!(vda(&mut f).table, Some(TableKind::Dos));
+        assert_eq!(table(&made(&f, &[]), 0), "dos");
+    }
+
+    #[test]
+    fn each_disk_has_the_table_that_its_records_tell() {
+        // autorewritten
+        let mut f = no_log(deb());
+        second_disk(&mut f);
+        let tables = |f: &Facts| {
+            let v = made(f, &[]);
+            [table(&v, 0), table(&v, 1)].map(String::from)
+        };
+        let core_at = |f: &mut Facts, sector| {
+            if let Found::Here(m) = &mut f.mbr {
+                m.core_sector = sector;
+            }
+        };
+        // The other one is taken to have the first one's.
+        grub_module(&mut f, None);
+        assert_eq!(tables(&f), ["dos", "dos"]);
+        core_at(&mut f, 2048);
+        assert_eq!(tables(&f), ["gpt", "gpt"]);
+        // The MBR is vdb's here, and grub.cfg tells of the disk with /boot: both
+        // are right.
+        grub_module(&mut f, Some("part_msdos"));
+        here(&mut f.config).loader_device = Some("/dev/vdb".into());
+        assert_eq!(tables(&f), ["dos", "gpt"]);
+        // Without GRUB in it the MBR tells nothing.
+        if let Found::Here(m) = &mut f.mbr {
+            m.grub = false;
+        }
+        assert_eq!(tables(&f), ["dos", "dos"]);
     }
 
     #[test]

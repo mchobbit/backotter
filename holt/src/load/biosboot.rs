@@ -169,6 +169,9 @@ impl Builder<'_> {
                     "`install-mbr {dev}`, or `dd if=/usr/lib/syslinux/mbr/mbr.bin of={dev} bs=440 count=1`"
                 )
             };
+            // DECISION(bios-boot-code-only-noted): boot code in an MBR that the dump doesn't record
+            // is only warned of. Alternative: refuse, or record it and write it back.
+            // Default, not asked.
             said.push(format!(
                 "WARNING: {src}'s MBR holds {}, not GRUB's, which starts the GRUB installed in its partition {part}; Linux dumps don't record the MBR's code, so {dev}'s MBR gets none and the disk won't start by BIOS{to_part}; after the restore, put boot code in {dev}'s MBR by hand from the rescue: a generic MBR again ({generic}), or GRUB itself (`{tool} --target=i386-pc {dev}` in a chroot of the restored system)",
                 mbr_code_words(kind),

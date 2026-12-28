@@ -209,28 +209,34 @@ mod tests {
     fn bundle_checked() {
         let t = bko_holt::testutil::TempDir::new("bkob-bundle");
         let d = t.path();
+        // Not the umask's mode: a file its group can write is refused.
+        let put = |name: &str, b: &[u8]| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(d.join(name), b).unwrap();
+            std::fs::set_permissions(d.join(name), std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
         assert!(verify(d).unwrap_err().text.contains("install the bundle"));
-        std::fs::write(d.join(RUSTIC), b"r").unwrap();
-        std::fs::write(d.join(HOLT), b"h").unwrap();
+        put(RUSTIC, b"r");
+        put(HOLT, b"h");
         let sum = |b: &[u8]| bko_holt::bytes::sha256_hex(b);
-        std::fs::write(d.join(SUMS), format!("{}  rustic-bko\n", sum(b"r"))).unwrap();
+        put(SUMS, format!("{}  rustic-bko\n", sum(b"r")).as_bytes());
         assert!(
             verify(d)
                 .unwrap_err()
                 .text
                 .contains("doesn't name bko-holt")
         );
-        std::fs::write(
-            d.join(SUMS),
+        put(
+            SUMS,
             format!(
                 "{}  rustic-bko\n{}  linux-arm64/bko-holt\n",
                 sum(b"r"),
                 sum(b"h")
-            ),
-        )
-        .unwrap();
+            )
+            .as_bytes(),
+        );
         verify(d).unwrap();
-        std::fs::write(d.join(HOLT), b"changed").unwrap();
+        put(HOLT, b"changed");
         assert!(
             verify(d)
                 .unwrap_err()

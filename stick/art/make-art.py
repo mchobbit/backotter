@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""BackOtter's placeholder boot artwork (docs/design/plymouth.md, "The look", OQ1, OQ2).
+"""The boot splash's placeholder artwork (docs/design/plymouth.md, "The look", OQ1, OQ2).
 
-Usage: make-art.py            write stick/art/logo.svg, stick/art/watermark.png, the
-                              GRUB theme's PNGs in stick/grub/themes/bko/ and the
+Usage: make-art.py            write stick/art/logo.svg, stick/art/watermark.png and the
                               plymouth theme's watermark in stick/layer/
        make-art.py --check    regenerate into a temp dir and compare byte for byte with
                               the committed files (exit 1 and name them if any differ)
@@ -21,11 +20,8 @@ The files:
                                           watermark
   stick/layer/usr/share/plymouth/themes/bko/watermark.png  the same bytes, in the
                                           plymouth theme (the layer's copy, an image input)
-  stick/grub/themes/bko/logo.png          the same bytes, for GRUB's theme
-  stick/grub/themes/bko/select_{w,c,e}.png  the selected item's bar, 8x32 each: a left
-                                          cap, the middle, a right cap (no n/s/corner
-                                          pieces, so the bar adds no top or bottom pad)
-  stick/grub/themes/bko/scrollbar_{frame,thumb}_c.png  the boot menu's scrollbar, 8x32
+
+GRUB's pictures are not from here: make-grub-art.py.
 
 Placeholder art: replace it when real art comes (OQ1).  The colours are the GUI
 branch's palette (OQ2): background #1F2937, accent #2563EB, text #F3F4F6.
@@ -40,13 +36,10 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STICK = os.path.dirname(HERE)
-GRUB_THEME = os.path.join(STICK, "grub", "themes", "bko")
 
-BG = "#1F2937"        # the splash and GRUB background (not drawn in the logo itself)
+BG = "#1F2937"        # the splash background (not drawn in the logo itself)
 ACCENT = "#2563EB"
 TEXT = "#F3F4F6"
-TRACK = "#374151"     # the scrollbar's frame (the RAM-copy bar's track colour)
-MUTED = "#9CA3AF"     # the scrollbar's thumb
 FUR = "#8D5B3A"       # the otter (the mark's own colours, not the palette's)
 FUR_DARK = "#5E3B24"
 CREAM = "#EADBC8"
@@ -254,30 +247,6 @@ def svg_text(w, h, items):
     return "\n".join(lines) + "\n"
 
 
-# --- The GRUB pieces --------------------------------------------------------------------
-
-def rounded_rect(x0, y0, x1, y1, rx, ry):
-    pts = (arc_pts(x1 - rx, y0 + ry, rx, ry, 90, 0) + arc_pts(x1 - rx, y1 - ry, rx, ry, 0, -90)
-           + arc_pts(x0 + rx, y1 - ry, rx, ry, -90, -180) + arc_pts(x0 + rx, y0 + ry, rx, ry, 180, 90))
-    return [pts]
-
-
-def bar_piece(side):
-    """8x32: GRUB scales it to the row's height (item_height 21), so the corners
-    are drawn 5 wide and 8 tall here to come out about 5x5 on screen."""
-    if side == "c":
-        shape = rect(0, 0, 8, 32)
-    elif side == "w":
-        shape = rounded_rect(0, 0, 20, 32, 5, 8)
-    else:
-        shape = rounded_rect(-12, 0, 8, 32, 5, 8)
-    return png_bytes(8, 32, rasterize(8, 32, [(rgba(ACCENT), shape)]))
-
-
-def solid(w, h, col):
-    return png_bytes(w, h, rasterize(w, h, [(rgba(col), rect(0, 0, w, h))]))
-
-
 def outputs():
     """{path relative to stick/: bytes}."""
     items = logo()
@@ -286,12 +255,6 @@ def outputs():
         "art/logo.svg": svg_text(480, 120, items).encode(),
         "art/watermark.png": wm,
         "layer/usr/share/plymouth/themes/bko/watermark.png": wm,
-        "grub/themes/bko/logo.png": wm,
-        "grub/themes/bko/select_w.png": bar_piece("w"),
-        "grub/themes/bko/select_c.png": bar_piece("c"),
-        "grub/themes/bko/select_e.png": bar_piece("e"),
-        "grub/themes/bko/scrollbar_frame_c.png": solid(8, 32, TRACK),
-        "grub/themes/bko/scrollbar_thumb_c.png": solid(8, 32, MUTED),
     }
 
 

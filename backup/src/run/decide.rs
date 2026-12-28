@@ -117,6 +117,8 @@ pub fn each_once(snaps: &[Snapshot]) -> Vec<&Snapshot> {
 /// its group, the packs it adds over C in full and of the rest those
 /// `SHARE/7` chooses; with none, all of it (open question 4).
 pub fn read_plan(c: Option<&str>, share: u32) -> ReadData {
+    // DECISION(read-back-share): after each backup, its new packs and a seventh of the older ones
+    // are read back. Alternative: read all, or only the new ones. User, 2026-12-14.
     match c {
         Some(parent) => ReadData::New {
             parent: parent.to_string(),
@@ -501,6 +503,9 @@ pub fn install_id_check(newest: &NewestSystem, id: &InstallId) -> Result<(), Sto
                     crate::system::FORMAT
                 ));
             }
+            // DECISION(two-machines-one-repository): another machine's repository is refused; a
+            // restored copy needs `setup --new-id`. Alternative: ask once at setup.
+            // User, 2026-12-14.
             match v.str_at(&["machine", "install_id"]) {
                 Some(theirs) if theirs.eq_ignore_ascii_case(&ours) => Ok(()),
                 theirs => refuse(format!(

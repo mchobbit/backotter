@@ -121,6 +121,9 @@ pub fn confirm_by(c: &plan::Disk) -> (String, bool) {
             let v: Vec<char> = x.chars().filter(|c| !c.is_whitespace()).collect();
             (v[v.len().saturating_sub(SERIAL_TAIL)..].iter().collect(), true)
         }
+        // DECISION(no-serial-confirmation): a disk without a serial of its own is confirmed by its
+        // size and kernel name. Alternative: size and model, as rescue-screens.md says, or a plain
+        // yes. Default, not asked.
         None => (format!("{} {}", gb(c.size_bytes), Clean::line(&c.node, NODE_MAX).as_str()), false),
     }
 }
@@ -988,6 +991,8 @@ impl App {
         // A LUKS2 volume whose metadata the backup couldn't read: made with
         // cryptsetup's defaults on a yes, and not asked again.
         let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
+        // DECISION(only-confirmed-disks): a plan that would touch a disk that wasn't chosen stops
+        // until that disk is unplugged. Alternative: offer to go on. User, 2026-12-09.
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             // Its way on is a disk unplugged (or one pulled by mistake):
             // whatever its answer, every confirmation is typed again.

@@ -135,6 +135,8 @@ fn failing_tools(sys: &Sys, built: &Built) -> Vec<Problem> {
         (!groups.is_empty()).then_some("version"),
         steps("lvcreate").next().map(|_| "segtypes"),
     ];
+    // DECISION(failed-lvm-or-zfs-tool): an LVM or ZFS tool that fails here is refused before the
+    // erase, and no option goes on. Alternative: go on with a warning. User, 2026-12-22.
     let failed = asked
         .into_iter()
         .flatten()

@@ -141,7 +141,12 @@ class Case(unittest.TestCase):
         exe(self.t / "bin/sleep", '#!/bin/sh\n[ ! -x "$T/on-sleep" ] || "$T/on-sleep"\nexit 0\n')
         exe(self.t / "bin/ping", "#!/bin/sh\nexit 1\n")
         shtools.short_sweep(self.t / "bin")
-        exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp" 2>/dev/null\n')
+        # With no T/arp: a neighbour that is no testbed's, as a LAN always has.
+        # With none at all arp_an, on a Mac, asks launchd for the Mac's own ARP
+        # table, with short sleeps (test_bs1_find_rescue.py tests that, with a
+        # launchctl of its own).  The one here fails: never the real one.
+        exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp" 2>/dev/null || echo "? (192.0.2.1) at 02:00:00:00:00:01 [ether] on eth0"\n')
+        exe(self.t / "bin/launchctl", "#!/bin/sh\nexit 5\n")
         exe(self.t / "bin/lsblk", '#!/bin/sh\n[ "$*" = "-dno SERIAL" ] || exit 2\ncat "$SERIALS"\n')
         # FreeBSD's, and the stick's mdo.
         exe(self.t / "bin/sysctl", "#!/bin/sh\necho da0 nda0\n")

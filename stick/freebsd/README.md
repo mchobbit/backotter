@@ -41,7 +41,11 @@ the copy (2026-12-28).
   same directory, makes the image from that `root/`.
 - `boot-tail.release`, `boot-tail.test`: the end of `loader.conf` in the
   release image and in its test copy (below).
+- `loader/`: BackOtter's boot screen, in the place of the loader's menu
+  (`../../docs/design/freebsd-boot-screen.md`).
 - `checks.sh`, `config-checks.sh`: `boot-test.py --platform freebsd`'s checks.
+  `loader-test.lua`: the boot screen's, which `boot-test.py` types into the
+  image (it isn't part of it).
 
 ## The image
 
@@ -100,6 +104,10 @@ What changes from the memstick:
   disks at boot, which would start their RAID volumes and rebuild a dirty
   one (`../../docs/design/ro-boot-other.md`); `sysctl
   kern.geom.raid.enable=1` and a retaste bring them back.
+  `kern.vt.color.0.rgb` puts dark slate behind the kernel's messages.
+- `/boot/lua/local.lua` and `/boot/lua/backotter*.lua`, with the pictures in
+  `/boot/images/backotter/`: BackOtter's menu.  FreeBSD's `loader.lua` reads
+  `local.lua` just before its own menu; no file of FreeBSD's changes.
 - getty runs BackOtter's console (`/usr/local/lib/backotter/console`, from
   `../bsd/`) as root on `ttyv0` and the serial console (`ttyu0`-`ttyu3`, on
   whichever is the console): `gettytab` entries `backotter` and

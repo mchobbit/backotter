@@ -218,6 +218,8 @@ impl Judge<'_> {
             ));
             return;
         }
+        // DECISION(removable-disks-not-in-backup): file systems on USB, SD and removable disks
+        // aren't in the backup, which is said. Alternative: offer them at setup. User, 2026-12-14.
         if inner.is_empty() {
             // A removable, USB or SD disk's: not judged, but said, so every
             // file system left out of the backup is named.

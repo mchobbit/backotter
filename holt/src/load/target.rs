@@ -2811,6 +2811,9 @@ pub fn erase_gate(
         // A source disk with no table: the disk must hold nothing but what
         // load puts there (`as_load_left_tableless`; review-today P-8).
         let known = has_kernel_identity(sys, t);
+        // DECISION(erase-non-blank-target): a target that isn't blank must be named with --erase,
+        // the source's own disk too. Alternative: no flag for a disk that carries the backup's own
+        // identifiers. User, 2026-11-24.
         if t.blank()
             || is_erased(opts, t, sys)
             || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(layout, d, t, sys)))

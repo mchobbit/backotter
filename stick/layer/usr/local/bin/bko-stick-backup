@@ -1325,6 +1325,8 @@ copy_tools "$CFG"
 # The users' desktop keyboard layouts too, where this bko-holt reads them
 # (holt-json.md's open question 33).
 DUMP_EXTRA=()
+# DECISION(desktop-keyboard-recorded): the users' desktop keyboard layouts are always recorded.
+# Alternative: only the system's. User, 2026-12-07.
 [[ $("$BIN/bko-holt" dump --help 2>&1) != *--keyboard-desktop* ]] || DUMP_EXTRA=(--keyboard-desktop)
 run cat "$marker"
 run uname -a
@@ -1475,6 +1477,8 @@ else
         open_stacked
     else
         [[ ${#ROOTS[@]} -ge 1 ]] || die "no installed system on the internal disks"
+        # DECISION(two-systems-stop-backup): more than one installed system stops the backup.
+        # Alternative: ask which one is meant. Default, not asked.
         [[ ${#ROOTS[@]} -eq 1 ]] || die "more than one installed system (${ROOTS[*]}); $THIS handles one"
         ROOT=${ROOTS[0]}
         mount_installed "$ROOT"
@@ -1547,12 +1551,17 @@ if [[ $STACKED == yes && $(source_doc "$SRC_DOC" luks) -gt 0 ]]; then
     # finds them (the tree is read-only: they can't go in it).
     [[ $("$BIN/bko-holt" dump --help 2>&1) == *'`all` for every LUKS2'* ]] ||
         die "this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't keep every LUKS2 header (dump --keep-luks-header all), which a restore needs to give the volumes back as they are: write a newer image to the stick"
+    # DECISION(luks-headers-kept): the backup keeps the LUKS2 headers, so the old passphrases work
+    # after a restore. Alternative: make new containers, with a passphrase typed at the restore.
+    # User, 2026-12-08.
     HDR_DIR=$WORK/luks-headers
     DUMP_EXTRA+=(--keep-luks-header all --luks-header-dir "$HDR_DIR")
 fi
 chroot_dump "$WORK/layout.json" || die "$DUMP_WHY"
 # What the dump warns of, said before the confirmation.
 "$STOREPY" warnings "$WORK/layout.json" >"$WORK/warnings.txt" 2>>"$LOG" || die "can't read the layout's warnings"
+# DECISION(backup-that-load-refuses): a backup whose restore would be refused is made all the same,
+# ends PARTIAL and is tagged. Alternative: refuse the backup. User, 2026-12-22.
 if grep -q $'^refused\t' "$WORK/warnings.txt"; then
     RESTORE=refused
 elif grep -q $'^ask\t' "$WORK/warnings.txt"; then

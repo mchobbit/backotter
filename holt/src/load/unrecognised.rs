@@ -308,6 +308,9 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             .iter()
             .any(|x| s(x, "name") == Some(dev));
         let array = is_array(v, dev);
+        // DECISION(gpt-over-array-in-use): an md array that is used as a whole under a GPT is
+        // refused before the erase, until --accept-empty. Alternative: go on, and stop at the
+        // mount. User, 2026-12-24.
         let gpt =
             (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
         let untold = device_in(v, dev).is_some_and(|d| untold_geli(d, e));
@@ -824,6 +827,9 @@ impl Builder<'_> {
                 ));
                 continue;
             }
+            // DECISION(unrecognised-mounted-device): a device in use whose content bko-holt doesn't
+            // know is refused until --accept-empty, and for / always. Alternative: leave it empty,
+            // with a note. Default, not asked.
             let would = if untargeted {
                 "as a disk with no partition table it would get no target either, its files restored into the filesystem above"
             } else if in_fstab {

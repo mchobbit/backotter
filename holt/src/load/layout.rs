@@ -1860,6 +1860,9 @@ impl Layout {
                     }
                 },
             };
+            // DECISION(own-tree-pool-disk-stays): a disk with a ZFS pool's label can't be left out;
+            // a pool under an older GPT, or in LUKS, goes with its disks. Alternative: leave it out
+            // where the whole pool goes. Default, not asked.
             if self.label_keeps(d) {
                 problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;

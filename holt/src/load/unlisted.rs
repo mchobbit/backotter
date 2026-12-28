@@ -697,6 +697,9 @@ impl Builder<'_> {
             });
             return false;
         }
+        // DECISION(fstab-place-not-mounted-at-dump): an fstab line whose place had nothing mounted
+        // at the backup isn't mounted for the restore: those files go to the file system below.
+        // Alternative: put them on the disk that fstab names. Default, not asked.
         let mut line = UnmountedLine {
             at,
             src: src.to_string(),
@@ -830,6 +833,8 @@ impl Builder<'_> {
         let Some(subvol) = self.gone(e) else {
             return false;
         };
+        // DECISION(gone-subvolume-line): an fstab line of a btrfs subvolume that the source no
+        // longer had isn't mounted, with a note. Alternative: refuse the plan. User, 2026-12-25.
         self.notes.push(format!(
             "fstab's {} ({src}) names btrfs subvolume {subvol}, which the source didn't have either when it was dumped, so it isn't mounted for the restore; the restored fstab still lists it, as the source's did",
             trim(file)
@@ -1157,6 +1162,8 @@ impl Builder<'_> {
                 self.tell_below(&u);
             }
         }
+        // DECISION(mounted-by-hand-also-restored): a file system mounted by hand gets its files
+        // back, and no line in fstab. Alternative: leave it out, or add a line. User, 2026-12-16.
         let all = self.unlisted_sources();
         let mut mounted = self.mounted_identities(&have);
         for u in &all {

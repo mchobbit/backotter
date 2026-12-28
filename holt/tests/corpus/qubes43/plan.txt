@@ -139,7 +139,7 @@ mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_
 tune2fs -r 13107 /dev/sdq2
 # check: /dev/sdq2 is ext4 with the source's features (read back by bko-holt's own probe)
 # dm-5: ext4
-mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000008 -b 4096 -I 256 -N 1310720 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000009,stride=16,stripe_width=16,desc_size=64,resize=2153775104 /dev/mapper/qubes_dom0-root 20971520k
+mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000008 -b 4096 -I 256 -N 1310720 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000009,stride=16,stripe_width=16,desc_size=64,resize=2153775104,orphan_file_size=512 /dev/mapper/qubes_dom0-root 20971520k
 tune2fs -r 262144 /dev/mapper/qubes_dom0-root
 # check: /dev/mapper/qubes_dom0-root is ext4 with the source's features (read back by bko-holt's own probe)
 # dm-6: swap

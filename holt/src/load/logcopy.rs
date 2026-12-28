@@ -208,6 +208,8 @@ pub fn main(args: &[String]) -> u8 {
         return 2;
     };
     let src = format!("{RUN_DIR}/log");
+    // DECISION(restore-log-on-system): the restore's log is left in the restored system's
+    // /var/log/bko-holt. Alternative: leave no trace there. Default, not asked.
     match copy(Path::new(&src), root, dir) {
         Ok(Dir::Made(d)) => {
             println!("log-copy: {src} into {}", d.display());

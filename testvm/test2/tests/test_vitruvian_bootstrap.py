@@ -1188,6 +1188,11 @@ class Guest(unittest.TestCase):
                            f"'SOURCE,FSTYPE {t}/efi') echo /dev/vda2 vfat ;;\nesac",
                 "getent": f"case \"$3$2\" in\nroot) echo 'root:{g['root']}:20000::::::' ;;\ntester) echo 'tester:{g['tester']}:20000::::::' ;;\nesac"}.items():
             exe(self.bin / name, f"#!/bin/sh\n{text}\n")
+        # The guest's stat and wc are GNU's.  macOS's stat has no -c, and its wc pads the number: there, and only there, stand-ins
+        # for the forms that the script uses.  They read the real files.
+        if subprocess.run(["/usr/bin/stat", "-c", "%a", t], capture_output=True).returncode:
+            exe(self.bin / "stat", '#!/bin/sh\n[ $# = 3 ] && [ "$1 $2" = "-c %a" ] || exit 9\nexec /usr/bin/stat -f %Lp "$3"\n')
+            exe(self.bin / "wc", '#!/bin/sh\n[ "$*" = -l ] || exit 9\n/usr/bin/wc -l | tr -d " "\n')
         rc, s, err = self.bash(f"name={self.NAME}\n{self.constants()}{self.heredoc_function('check_script')}check_script")
         self.assertEqual(rc, 0, err)
         for old, new in (("/proc/cmdline", "cmdline"), ("/proc/consoles", "consoles"), ("/etc/fstab", "fstab"), ("/etc/os-release", "os-release"),

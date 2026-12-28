@@ -2251,6 +2251,69 @@ fn load_remakes_a_bigalloc_ext4() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// An ext4's orphan file is made as big as the source's, by whatever mke2fs is
+/// here, and is what the dump's probe reads: with 8 GiB and more too, where
+/// mke2fs 1.47.4 makes 2 blocks by itself and the others 512.  One of more
+/// than 512 gets 512, and so does one of a dump that doesn't say.
+#[test]
+fn load_makes_an_ext4s_orphan_file_as_big() {
+    use bko_holt::load::readback;
+    if need("mke2fs").is_none() || need("tune2fs").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-load-orphan");
+    let mut wrong = Vec::new();
+    for (i, (bs, mib, own, want)) in [
+        ("4096", 8192, 512, 512),
+        ("4096", 8192, 2, 2),
+        ("4096", 8192, 600, 512),
+        ("4096", 8192, 0, 512),
+        ("4096", 512, 32, 32),
+        ("1024", 976, 244, 244),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let what = format!("{mib} MiB of {bs}-byte blocks, {own}");
+        let src = image(&dir, &format!("src{i}"), mib);
+        let size = format!("orphan_file_size={}", own.max(1));
+        let args = [
+            "-q",
+            "-F",
+            "-t",
+            "ext4",
+            "-b",
+            bs,
+            "-O",
+            "orphan_file",
+            "-E",
+            &size,
+            s(&src),
+        ];
+        run("mke2fs", &args);
+        let mut c = probe::content_json(&probe_file(&src));
+        let read = c.get("orphan_file_blocks").and_then(Value::as_u64);
+        assert_eq!(read, Some(own.max(1)), "{what}");
+        if own == 0 {
+            c.put("orphan_file_blocks", Value::Null);
+        }
+        std::fs::remove_file(&src).unwrap();
+        match format_as_load(&dir, &format!("new{i}"), mib, &c) {
+            Err(e) => wrong.push(format!("{what}: {e}")),
+            Ok(new) => {
+                let got = probe::content_json(&probe_file(&new));
+                let made = got.get("orphan_file_blocks").and_then(Value::as_u64);
+                if made != Some(want) {
+                    wrong.push(format!("{what}: {made:?}, not {want}"));
+                }
+                wrong.extend(readback::differences(&what, &c, &got));
+                std::fs::remove_file(&new).unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// An ext4 with `uninit_bg` and no `metadata_csum` (e2fsprogs 1.42's defaults:
 /// RHEL 7, Ubuntu 16.04) keeps it: mke2fs sets it when -O names it.
 #[test]

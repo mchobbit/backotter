@@ -295,7 +295,12 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   kernel had such a name mounted, that `nda0p2` is on its disks and that
   `nvd0p2` isn't; else the line stays without a device, as before.  Such a
   dump doesn't say whether a UFS had a `.snap`, and the plan notes it.  (Also
-  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`);
+  `sdda0` and `mmcsd0`; MidnightBSD's kernel calls the disk itself `nvd0`.  A UFS's
+  soft-updates journal (`.sujournal`, FreeBSD's default) is made anew by
+  `newfs`, with `newfs`'s own size, and the backup's copy isn't restored: put
+  over the new one while the kernel writes to it, it can spoil other files.
+  When you restore a UFS by hand, leave it out too (restic: `--exclude
+  /.sujournal`; rustic: `--glob '!/.sujournal'`));
 - Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
   reads them off their disks from Linux, and `load` rebuilds them from Linux.
   Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists

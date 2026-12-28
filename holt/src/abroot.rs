@@ -218,12 +218,33 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// The entry that a `menuentry REST` line begins.  Its title: what the
+    /// double quotes hold, else the first word.
+    fn begun(rest: &str) -> Self {
+        // autorewritten
+        let quoted = rest
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|r| r.split_once('"'));
+        let mut words = rest.split_whitespace();
+        Self {
+            title: match quoted {
+                Some((title, _)) => title.to_string(),
+                None => words.clone().next().map(unquote).unwrap_or_default(),
+            },
+            class: words
+                .find(|w| *w == "--class")
+                .and_then(|_| words.next())
+                .map(unquote),
+            ..Self::default()
+        }
+    }
+
     /// The root label the entry leads to: the first directory of its
     /// configfile, in `init`.
     pub(crate) fn label(&self) -> Option<String> {
-        let p = self.configfile.as_deref()?;
-        let p = strip_device(p).trim_start_matches('/');
-        let (dir, rest) = p.split_once('/')?;
+        let path = strip_device(self.configfile.as_deref()?);
+        let (dir, rest) = path.trim_start_matches('/').split_once('/')?;
         (!dir.is_empty() && !rest.is_empty()).then(|| dir.to_string())
     }
 }
@@ -236,66 +257,32 @@ pub(crate) fn strip_device(p: &str) -> &str {
     }
 }
 
+/// S without the spaces around it, then without the quotes around that.
 fn unquote(s: &str) -> String {
     s.trim().trim_matches('"').trim_matches('\'').to_string()
 }
 
 /// The master grub.cfg: its `set default=` (the first) and its menuentries.
 pub(crate) fn parse_master(text: &str) -> (Option<String>, Vec<Entry>) {
+    // autorewritten
     let mut default = None;
     let mut entries: Vec<Entry> = Vec::new();
+    // Whether the line is in the last entry's block.
     let mut inside = false;
-    for line in text.lines() {
-        let l = line.trim();
-        if l.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = l.strip_prefix("menuentry ") {
-            let title = match rest
-                .trim_start()
-                .strip_prefix('"')
-                .and_then(|r| r.split_once('"'))
-            {
-                Some((t, _)) => t.to_string(),
-                None => rest
-                    .split_whitespace()
-                    .next()
-                    .map(unquote)
-                    .unwrap_or_default(),
-            };
-            let words: Vec<&str> = rest.split_whitespace().collect();
-            let class = words
-                .iter()
-                .position(|w| *w == "--class")
-                .and_then(|i| words.get(i + 1))
-                .map(|w| unquote(w));
-            entries.push(Entry {
-                title,
-                class,
-                ..Entry::default()
-            });
+    for line in text.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("menuentry ") {
+            entries.push(Entry::begun(rest));
             inside = true;
-            continue;
-        }
-        if l.starts_with('}') {
+        } else if line.starts_with('}') {
             inside = false;
-            continue;
-        }
-        if !inside {
-            if default.is_none() {
-                if let Some(v) = l.strip_prefix("set default=") {
-                    default = Some(unquote(v));
-                }
+        } else if let Some(entry) = entries.last_mut().filter(|_| inside) {
+            if let Some(v) = line.strip_prefix("set root=") {
+                entry.root = Some(unquote(v));
+            } else if let Some(v) = line.strip_prefix("configfile ") {
+                entry.configfile = Some(unquote(v));
             }
-            continue;
-        }
-        let Some(e) = entries.last_mut() else {
-            continue;
-        };
-        if let Some(v) = l.strip_prefix("set root=") {
-            e.root = Some(unquote(v));
-        } else if let Some(v) = l.strip_prefix("configfile ") {
-            e.configfile = Some(unquote(v));
+        } else if default.is_none() {
+            default = line.strip_prefix("set default=").map(unquote);
         }
     }
     (default, entries)
@@ -318,40 +305,35 @@ pub(crate) struct RootCfg {
 }
 
 pub(crate) fn parse_abroot_cfg(text: &str, label: &str) -> RootCfg {
+    // autorewritten
     let mut c = RootCfg::default();
-    let mut search: Option<String> = None;
-    let prefix = format!("/{label}/");
+    let in_label = format!("/{label}/");
+    // The UUID of the block's last `search`, if that was by UUID.
+    let mut search = None;
     for line in text.lines() {
-        let w: Vec<&str> = line.split_whitespace().collect();
-        match w.first() {
-            Some(&("menuentry" | "submenu" | "}")) => search = None,
-            Some(&"search") => {
-                search = w
-                    .iter()
-                    .any(|x| *x == "--fs-uuid" || *x == "-u")
-                    .then(|| {
-                        w.last()
-                            .filter(|x| !x.starts_with('-'))
-                            .map(ToString::to_string)
-                    })
-                    .flatten();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            ["menuentry" | "submenu" | "}", ..] => search = None,
+            ["search", ref args @ ..] => {
+                let by_uuid = args.contains(&"--fs-uuid") || args.contains(&"-u");
+                search = args
+                    .last()
+                    .filter(|last| by_uuid && !last.starts_with('-'))
+                    .copied();
             }
-            Some(&"linux")
-                if c.linux.is_none()
-                    && w.get(1)
-                        .is_some_and(|k| strip_device(k).starts_with(&prefix)) =>
+            ["linux", kernel, ref options @ ..]
+                if c.linux.is_none() && strip_device(kernel).starts_with(&in_label) =>
             {
                 c.linux = Some(line.trim().to_string());
-                c.kernel = w.get(1).map(ToString::to_string);
-                c.root = w
+                c.kernel = Some(kernel.to_string());
+                c.root = options
                     .iter()
-                    .skip(2)
-                    .find_map(|x| x.strip_prefix("root="))
+                    .find_map(|o| o.strip_prefix("root="))
                     .map(str::to_string);
-                c.search_uuid = search.clone();
+                c.search_uuid = search.map(str::to_string);
             }
-            Some(&"initrd") if c.linux.is_some() && c.initrd.is_none() => {
-                c.initrd = w.get(1).map(ToString::to_string);
+            ["initrd", initrd, ..] if c.linux.is_some() && c.initrd.is_none() => {
+                c.initrd = Some(initrd.to_string());
             }
             _ => {}
         }

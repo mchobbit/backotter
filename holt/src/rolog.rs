@@ -154,82 +154,87 @@ fn kname_ok(kname: &str) -> bool {
 /// What the log of the TY filesystem on DEV (kernel name KNAME) needs; and,
 /// when a snapshot of DEV alone can't take its replay, why.
 fn probe(sys: &Sys, ty: &str, dev: &str, kname: &str) -> (Log, Option<String>) {
+    // autorewritten
     match ty {
         "xfs" => (xfslog::state(sys, dev, kname), None),
-        "ext3" | "ext4" => {
-            // ext3 is ext4's driver too: /sys/fs/ext4/NAME while mounted.
-            if kname_ok(kname) && sys.is_dir(&format!("/sys/fs/ext4/{kname}")) {
-                return (Log::Active, None);
-            }
-            // Not known: nor is whether its journal is on another device.
-            let unknown = |why: String| {
-                (
-                    Log::Unknown(why),
-                    Some("whether its journal is on another device isn't known, and a replay would write that device".to_string()),
-                )
-            };
-            if !sys.installed("dumpe2fs") {
-                return unknown("no dumpe2fs".into());
-            }
-            match sys
-                .run_any("dumpe2fs", &["-h", dev])
-                .as_deref()
-                .and_then(parse_dumpe2fs)
-            {
-                Some(e) if !e.dirty => (Log::Clean, None),
-                Some(e) => (
-                    Log::Dirty,
-                    e.external_journal.then(|| {
-                        "its journal is on another device, which the replay would write".into()
-                    }),
-                ),
-                None => unknown(format!("`dumpe2fs -h {dev}` gave no features")),
-            }
+        "ext3" | "ext4" => probe_ext(sys, dev, kname),
+        "btrfs" => probe_btrfs(sys, dev, kname),
+        _ => {
+            let why = format!("{ty} isn't a type handled here");
+            (Log::Unknown(why), None)
         }
-        "btrfs" => {
-            let unknown = |why: String| {
-                (
-                    Log::Unknown(why),
-                    Some("how many devices it spans isn't known, and a replay into a snapshot of one would write the others".to_string()),
-                )
-            };
-            if !sys.installed("btrfs") {
-                return unknown("no btrfs".into());
-            }
-            let Some(b) = sys
-                .run_any("btrfs", &["inspect-internal", "dump-super", dev])
-                .as_deref()
-                .and_then(parse_dump_super)
-            else {
-                return unknown(format!(
-                    "`btrfs inspect-internal dump-super {dev}` gave no log_root"
-                ));
-            };
-            // Mounted: the kernel lists the device under the fs's sysfs.
-            if kname_ok(kname)
-                && safe_name(&b.fsid, b"-")
-                && sys.exists(&format!("/sys/fs/btrfs/{}/devices/{kname}", b.fsid))
-            {
-                return (Log::Active, None);
-            }
-            let log = if b.log_root == 0 {
-                Log::Clean
-            } else {
-                Log::Dirty
-            };
-            let wide = (b.num_devices != 1).then(|| {
-                format!(
-                    "it spans {} devices, and a replay into a snapshot of one would write the others",
-                    b.num_devices
-                )
-            });
-            (log, wide)
-        }
-        _ => (
-            Log::Unknown(format!("{ty} isn't a type handled here")),
-            None,
-        ),
     }
+}
+
+/// `probe` of an ext3 or ext4.
+fn probe_ext(sys: &Sys, dev: &str, kname: &str) -> (Log, Option<String>) {
+    // autorewritten
+    // ext3 is ext4's driver too: /sys/fs/ext4/NAME while mounted.
+    if kname_ok(kname) && sys.is_dir(&format!("/sys/fs/ext4/{kname}")) {
+        return (Log::Active, None);
+    }
+    match ext_super(sys, dev) {
+        Ok(sb) if !sb.dirty => (Log::Clean, None),
+        Ok(sb) => {
+            let why = "its journal is on another device, which the replay would write";
+            (Log::Dirty, sb.external_journal.then(|| why.into()))
+        }
+        // Not known: nor is whether its journal is on another device.
+        Err(e) => {
+            let why = "whether its journal is on another device isn't known, and a replay would write that device";
+            (Log::Unknown(e), Some(why.into()))
+        }
+    }
+}
+
+/// The superblock of the ext3 or ext4 on DEV, or why it isn't known.
+fn ext_super(sys: &Sys, dev: &str) -> Result<ExtSuper, String> {
+    if !sys.installed("dumpe2fs") {
+        return Err("no dumpe2fs".into());
+    }
+    sys.run_any("dumpe2fs", &["-h", dev])
+        .and_then(|out| parse_dumpe2fs(&out))
+        .ok_or_else(|| format!("`dumpe2fs -h {dev}` gave no features"))
+}
+
+/// `probe` of a btrfs.
+fn probe_btrfs(sys: &Sys, dev: &str, kname: &str) -> (Log, Option<String>) {
+    // autorewritten
+    let sb = match btrfs_super(sys, dev) {
+        Ok(sb) => sb,
+        Err(e) => {
+            let why = "how many devices it spans isn't known, and a replay into a snapshot of one would write the others";
+            return (Log::Unknown(e), Some(why.into()));
+        }
+    };
+    // Mounted: the kernel lists the device under the fs's sysfs.
+    if kname_ok(kname)
+        && safe_name(&sb.fsid, b"-")
+        && sys.exists(&format!("/sys/fs/btrfs/{}/devices/{kname}", sb.fsid))
+    {
+        return (Log::Active, None);
+    }
+    let log = match sb.log_root {
+        0 => Log::Clean,
+        _ => Log::Dirty,
+    };
+    let wide = (sb.num_devices != 1).then(|| {
+        format!(
+            "it spans {} devices, and a replay into a snapshot of one would write the others",
+            sb.num_devices
+        )
+    });
+    (log, wide)
+}
+
+/// The superblock of the btrfs on DEV, or why it isn't known.
+fn btrfs_super(sys: &Sys, dev: &str) -> Result<BtrfsSuper, String> {
+    if !sys.installed("btrfs") {
+        return Err("no btrfs".into());
+    }
+    sys.run_any("btrfs", &["inspect-internal", "dump-super", dev])
+        .and_then(|out| parse_dump_super(&out))
+        .ok_or_else(|| format!("`btrfs inspect-internal dump-super {dev}` gave no log_root"))
 }
 
 /// What the log of the TY filesystem on DEV (kernel name KNAME) needs.

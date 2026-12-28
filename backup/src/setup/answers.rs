@@ -198,6 +198,7 @@ impl Answers {
     ///
     /// Exit 2: it can't be read, or isn't answers.
     pub fn read(file: &std::path::Path) -> Result<Self, Stop> {
+        // autoreviewed: original kept
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
         let mut t = String::new();
@@ -233,6 +234,7 @@ impl Answers {
 
     #[allow(clippy::too_many_lines, reason = "the answers, key by key")]
     fn from_json(v: &Value) -> Result<Self, String> {
+        // autoreviewed: original kept
         keys(
             v,
             "answers",
@@ -367,224 +369,588 @@ impl Answers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bko_holt::testutil::TempDir;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
 
-    fn minimal() -> &'static str {
-        r#"{"format": "bko-backup-answers", "schema": 1,
-            "target": {"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"},
-            "password_file": "/root/pw", "keyboard": "ssh", "recovery_key": false}"#
+    const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
+
+    /// The fewest keys there may be.
+    const MINIMAL: [&str; 6] = [
+        r#""format": "bko-backup-answers""#,
+        r#""schema": 1"#,
+        r#""target": {"kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001"}"#,
+        r#""password_file": "/root/pw""#,
+        r#""keyboard": "ssh""#,
+        r#""recovery_key": false"#,
+    ];
+
+    fn minimal() -> String {
+        format!("{{{}}}", MINIMAL.join(", "))
     }
 
-    #[test]
-    fn a_file_others_can_write_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-        let t = bko_holt::testutil::TempDir::new("bkob-answers-mode");
-        let f = t.path().join("answers.json");
-        std::fs::write(&f, minimal()).unwrap();
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(Answers::read(&f).is_ok());
-        for mode in [0o664, 0o646] {
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
-            let e = Answers::read(&f).unwrap_err();
-            assert_eq!(e.exit, Exit::Usage, "{e:?}");
-            assert!(e.text.contains("can be written by others"), "{e:?}");
-        }
+    /// The minimal answers with the keys in MORE before them.  Of a key
+    /// that is there twice the first counts, so MORE's do.
+    fn with(more: &str) -> String {
+        format!("{{{more}, {}}}", MINIMAL.join(", "))
+    }
+
+    /// `with`, but KEY isn't there.
+    fn without(key: &str, more: &str) -> String {
+        let quoted = format!("{key:?}");
+        let mut members = MINIMAL.to_vec();
+        members.retain(|m| !m.starts_with(&quoted));
+        assert_eq!(members.len(), MINIMAL.len() - 1, "{key}");
+        members.insert(0, more);
+        format!("{{{}}}", members.join(", "))
+    }
+
+    /// The answers in TEXT, which are good.
+    #[track_caller]
+    fn taken(text: &str) -> Answers {
+        Answers::parse(text).unwrap_or_else(|e| panic!("{e:?} for {text}"))
+    }
+
+    /// TEXT is refused, and what is said is ERROR.
+    #[track_caller]
+    fn refused(text: &str, error: &str) {
+        let e = Answers::parse(text).expect_err(text);
+        assert_eq!(e, bad_answers(&format!("the answers: {error}")), "{text}");
+    }
+
+    fn bad_answers(text: &str) -> Stop {
+        Stop::new(Exit::Usage, "bad_answers", text)
     }
 
     #[test]
     fn minimal_answers() {
-        let a = Answers::parse(minimal()).unwrap();
-        assert_eq!(a.keyboard, Keyboard::Ssh);
-        assert!(a.record.is_empty() && a.leave_out.is_empty() && a.excludes.is_empty());
-        assert!(!a.recovery_key && !a.first_run && !a.adopt_empty);
-        assert_eq!(a.password_file, PathBuf::from("/root/pw"));
-        assert_eq!(a.bundle, None);
-        assert_eq!(a.hooks, None);
+        // autorewritten
+        assert_eq!(
+            taken(&minimal()),
+            Answers {
+                record: Vec::new(),
+                leave_out: Vec::new(),
+                target: TargetAnswer::Local {
+                    uuid: UUID.into(),
+                    holds_data_ok: false,
+                },
+                password_file: "/root/pw".into(),
+                adopt_empty: false,
+                keyboard: Keyboard::Ssh,
+                password_hint: None,
+                recovery_key: false,
+                recovery_words_file: None,
+                excludes: Vec::new(),
+                hooks: None,
+                bundle: None,
+                first_run: false,
+            }
+        );
+    }
+
+    /// Every key but `recovery_key`, which is true by default.
+    #[test]
+    fn full_answers() {
+        // autorewritten
+        let text = r#"{"format": "bko-backup-answers", "schema": 1,
+            "disks": {"record": ["S1"], "leave_out": ["/srv", "tank"]},
+            "target": {"kind": "rest", "url": "rest:http://nas:8000/abc"},
+            "password_file": "/root/pw", "adopt_empty": true,
+            "keyboard": {"layout": "de", "variant": "nodeadkeys"},
+            "password_hint": "the blue notebook",
+            "recovery_words_file": "/root/words",
+            "excludes": ["/var/tmp/big", "/srv"], "hooks": [],
+            "bundle": "/root/b/linux-amd64", "first_run": true}"#;
+        assert_eq!(
+            taken(text),
+            Answers {
+                record: vec!["S1".into()],
+                leave_out: vec!["/srv".into(), "tank".into()],
+                target: TargetAnswer::Rest {
+                    url: "rest:http://nas:8000/abc".into(),
+                    login_password_file: None,
+                },
+                password_file: "/root/pw".into(),
+                adopt_empty: true,
+                keyboard: Keyboard::Xkb {
+                    layout: "de".into(),
+                    variant: "nodeadkeys".into(),
+                },
+                password_hint: Some("the blue notebook".into()),
+                recovery_key: true,
+                recovery_words_file: Some("/root/words".into()),
+                excludes: vec!["/var/tmp/big".into(), "/srv".into()],
+                hooks: Some(Vec::new()),
+                bundle: Some("/root/b/linux-amd64".into()),
+                first_run: true,
+            }
+        );
     }
 
     #[test]
     fn hooks_given() {
-        let a = Answers::parse(&minimal().replace(
-            r#""keyboard""#,
-            r#""hooks": [{"name": "pg", "pre": ["sh", "-c", "pg_dumpall > /var/backups/pg.sql"],
-                           "covers": ["postgresql.service"]},
-                          {"name": "lock", "pre": ["/usr/local/sbin/hold"], "post": ["/usr/local/sbin/release"],
-                           "timeout_s": 60, "on_fail": "warn"}],
-                "keyboard""#,
-        ))
-        .unwrap();
-        let h = a.hooks.unwrap();
-        assert_eq!(h.len(), 2);
-        assert_eq!(h[0].covers, ["postgresql.service"]);
-        assert_eq!(h[1].on_fail, config::OnFail::Warn);
+        // autorewritten
+        let hooks = r#""hooks": [
+            {"name": "pg", "pre": ["sh", "-c", "pg_dumpall > /var/backups/pg.sql"],
+             "covers": ["postgresql.service"]},
+            {"name": "lock", "pre": ["/usr/local/sbin/hold"], "post": ["/usr/local/sbin/release"],
+             "timeout_s": 60, "on_fail": "warn"}]"#;
         assert_eq!(
-            Answers::parse(&minimal().replace(r#""keyboard""#, r#""hooks": [], "keyboard""#))
-                .unwrap()
-                .hooks,
-            Some(Vec::new())
+            taken(&with(hooks)).hooks.unwrap(),
+            [
+                config::Hook {
+                    name: "pg".into(),
+                    pre: Some(vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "pg_dumpall > /var/backups/pg.sql".into()
+                    ]),
+                    post: None,
+                    covers: vec!["postgresql.service".into()],
+                    timeout_s: config::HOOK_TIMEOUT_DEFAULT,
+                    on_fail: config::OnFail::Fail,
+                },
+                config::Hook {
+                    name: "lock".into(),
+                    pre: Some(vec!["/usr/local/sbin/hold".into()]),
+                    post: Some(vec!["/usr/local/sbin/release".into()]),
+                    covers: Vec::new(),
+                    timeout_s: 60,
+                    on_fail: config::OnFail::Warn,
+                },
+            ]
         );
     }
 
+    /// Nothing is trimmed or tidied, and `/` is a path too.
     #[test]
-    fn full_answers() {
-        let a = Answers::parse(
-            r#"{"format": "bko-backup-answers", "schema": 1,
-                "disks": {"record": ["S1"], "leave_out": ["/srv", "tank"]},
-                "target": {"kind": "rest", "url": "rest:http://nas:8000/abc"},
-                "password_file": "/root/pw", "adopt_empty": true,
-                "keyboard": {"layout": "de", "variant": "nodeadkeys"},
-                "password_hint": "the blue notebook",
-                "recovery_words_file": "/root/words",
-                "excludes": ["/var/tmp/big"], "hooks": [],
-                "bundle": "/root/b/linux-amd64", "first_run": true}"#,
-        )
-        .unwrap();
-        assert_eq!(a.record, ["S1"]);
-        assert_eq!(a.leave_out, ["/srv", "tank"]);
-        assert_eq!(
-            a.target,
-            TargetAnswer::Rest {
-                url: "rest:http://nas:8000/abc".into(),
-                login_password_file: None,
-            }
-        );
-        assert!(a.recovery_key && a.first_run && a.adopt_empty);
-        assert_eq!(
-            a.keyboard,
-            Keyboard::Xkb {
-                layout: "de".into(),
-                variant: "nodeadkeys".into()
-            }
-        );
-        assert_eq!(a.password_hint.as_deref(), Some("the blue notebook"));
+    fn values_are_kept_as_they_are() {
+        // autorewritten
+        let a = taken(&with(
+            r#""disks": {"record": [" a ", "a"]}, "password_hint": " h ",
+               "password_file": "/root//x/../pw/ ", "bundle": "/""#,
+        ));
+        assert_eq!(a.record, [" a ", "a"]);
+        assert_eq!(a.password_hint.as_deref(), Some(" h "));
+        // As text: two paths that differ in a `//` are equal.
+        assert_eq!(a.password_file.to_str(), Some("/root//x/../pw/ "));
+        assert_eq!(a.bundle, Some("/".into()));
+    }
+
+    #[test]
+    fn of_a_key_twice_the_first_counts() {
+        let a = taken(&with(r#""first_run": true, "first_run": "yes""#));
+        assert!(a.first_run);
+    }
+
+    #[test]
+    fn a_target_that_holds_data() {
+        // autorewritten
+        for ok in [true, false] {
+            let target = format!(
+                r#""target": {{"kind": "local", "uuid": "{UUID}", "holds_data_ok": {ok}}}"#
+            );
+            assert_eq!(
+                taken(&with(&target)).target,
+                TargetAnswer::Local {
+                    uuid: UUID.into(),
+                    holds_data_ok: ok,
+                }
+            );
+        }
     }
 
     /// A rest-server's login: its name in the URL, its password in a file,
-    /// both or neither.
+    /// both or neither.  An error about them doesn't quote the URL: it may
+    /// hold a password.
     #[test]
     fn rest_logins() {
-        let m = minimal();
-        let rest = |url: &str| {
-            m.replace(
-                r#""kind": "local", "uuid": "1b2c3d4e-0000-4000-8000-000000000001""#,
-                &format!(r#""kind": "rest", "url": {url}"#),
-            )
-        };
-        let a = Answers::parse(&rest(
-            r#""rest:https://m@nas/abc", "login_password_file": "/root/l""#,
-        ))
-        .unwrap();
+        // autorewritten
+        let rest = |more: &str| with(&format!(r#""target": {{"kind": "rest", "url": {more}}}"#));
         assert_eq!(
-            a.target,
+            taken(&rest(
+                r#""rest:https://m@nas/abc", "login_password_file": "/root/l""#
+            ))
+            .target,
             TargetAnswer::Rest {
                 url: "rest:https://m@nas/abc".into(),
                 login_password_file: Some("/root/l".into()),
             }
         );
-        for (bad, why) in [
+        refused(
+            &rest(r#""rest:https://m:secret@nas/abc""#),
+            "target.url has a login but there is no target.login_password_file",
+        );
+        refused(
+            &rest(r#""rest:https://nas/abc", "login_password_file": "/root/l""#),
+            "target.login_password_file, but target.url has no login (USER@ before the host)",
+        );
+        refused(
+            &rest(r#""rest:https://m@nas/abc", "login_password_file": "l""#),
+            r#"target.login_password_file: "l" isn't an absolute path"#,
+        );
+    }
+
+    #[test]
+    fn not_json() {
+        assert_eq!(
+            Answers::parse("{").unwrap_err(),
+            bad_answers(r#"not JSON: ParseError { offset: 1, message: "expected a key" }"#)
+        );
+    }
+
+    #[test]
+    fn refusals_of_the_whole() {
+        // autorewritten
+        refused("[]", "answers: not an object");
+        for (more, error) in [
             (
-                rest(r#""rest:https://m@nas/abc""#),
-                "no target.login_password_file",
+                r#""colour": 1, "size": 1"#,
+                r#"answers: unknown key "colour""#,
             ),
+            (r#""format": "x""#, r#"format isn't "bko-backup-answers""#),
+            (r#""schema": 0"#, "schema 0: this bko-backup reads schema 1"),
+            (r#""schema": 2"#, "schema 2: this bko-backup reads schema 1"),
             (
-                rest(r#""rest:https://nas/abc", "login_password_file": "/root/l""#),
-                "no login",
+                r#""schema": 18446744073709551615"#,
+                "schema 18446744073709551615: this bko-backup reads schema 1",
             ),
+            (r#""schema": -1"#, "no schema"),
+            (r#""schema": 1.0"#, "no schema"),
+            (r#""schema": "1""#, "no schema"),
+        ] {
+            refused(&with(more), error);
+        }
+    }
+
+    /// A key that has to be there and isn't.  Each case has a mistake in the
+    /// key read next as well, and that isn't the one said.
+    #[test]
+    fn keys_left_out() {
+        // autorewritten
+        for (key, more, error) in [
             (
-                rest(r#""rest:https://m@nas/abc", "login_password_file": "l""#),
-                "target.login_password_file",
+                "format",
+                r#""schema": 2"#,
+                r#"format isn't "bko-backup-answers""#,
+            ),
+            ("schema", r#""disks": 1"#, "no schema"),
+            ("target", r#""password_file": 1"#, "no target"),
+            ("password_file", r#""keyboard": 1"#, "no password_file"),
+            ("keyboard", r#""password_hint": 1"#, "no keyboard"),
+            (
+                "recovery_key",
+                r#""excludes": 1"#,
+                "recovery_key without recovery_words_file: the words must go somewhere to be kept",
             ),
         ] {
-            let e = Answers::parse(&bad).unwrap_err();
-            assert!(e.text.contains(why), "{e:?}");
+            refused(&without(key, more), error);
         }
     }
 
     #[test]
-    fn refusals() {
-        let m = minimal();
-        let cases: Vec<(String, &str)> = vec![
-            ("[]".into(), "not an object"),
-            (m.replace("bko-backup-answers", "x"), "format"),
-            (m.replace(r#""schema": 1"#, r#""schema": 2"#), "schema 2"),
+    fn refusals_in_disks() {
+        // autorewritten
+        for (disks, error) in [
+            ("null", "disks: not an object"),
             (
-                m.replace(r#""keyboard""#, r#""colour": 1, "keyboard""#),
-                "unknown key",
+                r#"{"record": 1, "skip": []}"#,
+                r#"disks: unknown key "skip""#,
             ),
             (
-                m.replace(r#""keyboard": "ssh""#, r#""keyboard": "console""#),
-                "\"ssh\" or",
+                r#"{"leave_out": 1, "record": 1}"#,
+                "disks.record: not a list",
+            ),
+            (r#"{"record": null}"#, "disks.record: not a list"),
+            (r#"{"record": ["a", "a"]}"#, r#"disks.record: "a" twice"#),
+            // The first that comes again, not the first that is repeated.
+            (
+                r#"{"record": ["a", "b", "b", "a"]}"#,
+                r#"disks.record: "b" twice"#,
             ),
             (
-                m.replace(r#""recovery_key": false"#, r#""recovery_key": true"#),
-                "recovery_words_file",
+                r#"{"record": ["a", "a", 1]}"#,
+                "disks.record[2]: not a string",
             ),
-            (
-                m.replace(
-                    r#""recovery_key": false"#,
-                    r#""recovery_key": false, "recovery_words_file": "/w""#,
-                ),
-                "without recovery_key",
-            ),
-            (
-                m.replace(r#", "recovery_key": false"#, ""),
-                "recovery_words_file",
-            ),
-            (m.replace("/root/pw", "pw"), "absolute"),
-            (
-                m.replace(r#""keyboard""#, r#""excludes": ["/a/"], "keyboard""#),
-                "plain form",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""excludes": ["/a, b"], "keyboard""#),
-                "comma",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""excludes": ["/a\u001b[D"], "keyboard""#),
-                "control character",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""hooks": [{"name": "pg"}], "keyboard""#),
-                "neither pre nor post",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""hooks": {"name": "pg"}, "keyboard""#),
-                "hooks: not a list",
-            ),
-            (
-                m.replace(
-                    r#""keyboard""#,
-                    r#""hooks": [{"name": "a", "pre": ["true"]}, {"name": "a", "pre": ["false"]}], "keyboard""#,
-                ),
-                "twice",
-            ),
-            (
-                m.replace(r#""kind": "local""#, r#""kind": "sftp""#),
-                "local or rest",
-            ),
-            (
-                m.replace(
-                    r#""keyboard""#,
-                    r#""disks": {"record": ["a", "a"]}, "keyboard""#,
-                ),
-                "twice",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""disks": {"skip": []}, "keyboard""#),
-                "unknown key",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""first_run": "yes", "keyboard""#),
-                "not true or false",
-            ),
-            (
-                m.replace(r#""keyboard""#, r#""password_hint": "a\nb", "keyboard""#),
-                "control character",
-            ),
-        ];
-        for (t, why) in cases {
-            let e = Answers::parse(&t).expect_err(&t);
-            assert_eq!(e.exit, Exit::Usage);
-            assert!(e.text.contains(why), "{} (wanted {why}) for {t}", e.text);
+            (r#"{"leave_out": [""]}"#, "disks.leave_out[0]: empty"),
+        ] {
+            refused(&with(&format!(r#""disks": {disks}"#)), error);
         }
+    }
+
+    #[test]
+    fn refusals_in_target() {
+        // autorewritten
+        for (target, error) in [
+            ("1", "target.kind: not a string"),
+            (r#"{"disk": 1}"#, "target.kind: not a string"),
+            (
+                r#"{"kind": "sftp", "disk": 1}"#,
+                r#"target.kind "sftp": local or rest"#,
+            ),
+            (
+                r#"{"kind": "local", "url": "u"}"#,
+                r#"target: unknown key "url""#,
+            ),
+            (
+                r#"{"kind": "local", "holds_data_ok": 1}"#,
+                "target.uuid: not a string",
+            ),
+            (
+                r#"{"kind": "local", "uuid": "u", "holds_data_ok": 1}"#,
+                "target.holds_data_ok: not true or false",
+            ),
+            (
+                r#"{"kind": "rest", "uuid": "u"}"#,
+                r#"target: unknown key "uuid""#,
+            ),
+            (
+                r#"{"kind": "rest", "login_password_file": 1}"#,
+                "target.url: not a string",
+            ),
+            (
+                r#"{"kind": "rest", "url": "u", "login_password_file": null}"#,
+                "target.login_password_file: not a string",
+            ),
+        ] {
+            refused(&with(&format!(r#""target": {target}"#)), error);
+        }
+    }
+
+    #[test]
+    fn refusals_of_the_other_keys() {
+        // autorewritten
+        let long = "x".repeat(1025);
+        for (more, error) in [
+            (
+                r#""password_file": "pw""#,
+                r#"password_file: "pw" isn't an absolute path"#,
+            ),
+            (r#""password_file": """#, "password_file: empty"),
+            (
+                r#""keyboard": "console""#,
+                r#"keyboard: "ssh" or {"layout", "variant"}"#,
+            ),
+            (r#""keyboard": {}"#, "no keyboard.layout"),
+            (
+                r#""password_hint": "a\nb""#,
+                r#"password_hint: a control character in "a\nb""#,
+            ),
+            // Past ASCII there are control characters too.
+            (
+                r#""password_hint": "\u0085""#,
+                r#"password_hint: a control character in "\u{85}""#,
+            ),
+            (
+                &format!(r#""password_hint": "{long}""#),
+                "password_hint: over 1024 bytes",
+            ),
+            (
+                r#""recovery_key": true"#,
+                "recovery_key without recovery_words_file: the words must go somewhere to be kept",
+            ),
+            (
+                r#""recovery_words_file": "/w""#,
+                "recovery_words_file without recovery_key",
+            ),
+            (
+                r#""excludes": ["/ok", "/a/"]"#,
+                r#"excludes: "/a/" isn't an absolute folder in plain form (not /)"#,
+            ),
+            (r#""excludes": ["/a/", "/a/"]"#, r#"excludes: "/a/" twice"#),
+            (
+                r#""excludes": ["/a, b"]"#,
+                r#"excludes: "/a, b" has a comma in it, which the tag that names a left-out folder can't hold: rename the folder, or leave out one above it"#,
+            ),
+            (
+                r#""excludes": ["/a\u001b[D"]"#,
+                r#"excludes[0]: a control character in "/a\u{1b}[D""#,
+            ),
+            (r#""hooks": {"name": "pg"}"#, "hooks: not a list"),
+            (
+                r#""hooks": [{"name": "pg"}]"#,
+                "hooks[0]: neither pre nor post",
+            ),
+            (
+                r#""hooks": [{"name": "a", "pre": ["x"]}, {"name": "b", "pre": ["x"]},
+                             {"name": "b", "pre": ["y"]}, {"name": "a", "pre": ["y"]}]"#,
+                r#"hooks' names: "b" twice"#,
+            ),
+            (
+                r#""hooks": [{"name": "a", "pre": ["x"]}, {"name": "a", "pre": ["x"]}, 1]"#,
+                "hooks[2]: not an object",
+            ),
+        ] {
+            refused(&with(more), error);
+        }
+    }
+
+    /// Null is a value, and a wrong one: no key takes its default for it.
+    #[test]
+    fn null_is_not_a_key_left_out() {
+        // autorewritten
+        for (key, error) in [
+            ("schema", "no schema"),
+            ("password_file", "password_file: not a string"),
+            ("keyboard", r#"keyboard: "ssh" or {"layout", "variant"}"#),
+            ("password_hint", "password_hint: not a string"),
+            ("recovery_key", "recovery_key: not true or false"),
+            ("recovery_words_file", "recovery_words_file: not a string"),
+            ("excludes", "excludes: not a list"),
+            ("hooks", "hooks: not a list"),
+            ("adopt_empty", "adopt_empty: not true or false"),
+            ("bundle", "bundle: not a string"),
+            ("first_run", "first_run: not true or false"),
+        ] {
+            refused(&with(&format!(r#""{key}": null"#)), error);
+        }
+    }
+
+    /// Of several mistakes the first one here is said, wherever the keys
+    /// are in the file.
+    #[test]
+    fn the_order_of_mistakes() {
+        // autorewritten
+        let mistakes = [
+            (r#""colour": 1"#, r#"answers: unknown key "colour""#),
+            (r#""format": 1"#, r#"format isn't "bko-backup-answers""#),
+            (r#""schema": null"#, "no schema"),
+            (r#""disks": 1"#, "disks: not an object"),
+            (
+                r#""target": {"kind": "rest", "url": "rest:http://m@nas/a"}"#,
+                "target.url has a login but there is no target.login_password_file",
+            ),
+            (r#""password_file": 1"#, "password_file: not a string"),
+            (
+                r#""keyboard": 1"#,
+                r#"keyboard: "ssh" or {"layout", "variant"}"#,
+            ),
+            (r#""password_hint": 1"#, "password_hint: not a string"),
+            (r#""recovery_key": 1"#, "recovery_key: not true or false"),
+            (
+                r#""recovery_words_file": 1"#,
+                "recovery_words_file: not a string",
+            ),
+            (
+                r#""excludes": ["/"]"#,
+                r#"excludes: "/" isn't an absolute folder in plain form (not /)"#,
+            ),
+            (r#""hooks": 1"#, "hooks: not a list"),
+            (r#""adopt_empty": 1"#, "adopt_empty: not true or false"),
+            (r#""bundle": 1"#, "bundle: not a string"),
+            (r#""first_run": 1"#, "first_run: not true or false"),
+        ];
+        for (i, (_, error)) in mistakes.iter().enumerate() {
+            // This one and all that are read after it, the last one first.
+            let more: Vec<&str> = mistakes[i..].iter().rev().map(|(key, _)| *key).collect();
+            refused(&with(&more.join(", ")), error);
+        }
+    }
+
+    /// An answers file in DIR with TEXT in it, that only its owner may write.
+    fn answers_file(dir: &TempDir, text: impl AsRef<[u8]>) -> PathBuf {
+        let file = dir.path().join("answers.json");
+        std::fs::write(&file, text).unwrap();
+        set_mode(&file, 0o644);
+        file
+    }
+
+    fn set_mode(file: &Path, mode: u32) {
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// FILE is refused, and what is said is its name and then ERROR.
+    #[track_caller]
+    fn file_refused(file: &Path, error: &str) {
+        let e = Answers::read(file).unwrap_err();
+        assert_eq!(e, bad_answers(&format!("{}{error}", file.display())));
+    }
+
+    #[test]
+    fn a_file_is_read() {
+        // autorewritten
+        let dir = TempDir::new("bkob-answers-read");
+        let file = answers_file(&dir, minimal());
+        assert_eq!(Answers::read(&file).unwrap(), taken(&minimal()));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(Answers::read(&link).unwrap(), taken(&minimal()));
+
+        answers_file(&dir, "[]");
+        file_refused(&file, ": the answers: answers: not an object");
+        answers_file(&dir, "{");
+        file_refused(
+            &file,
+            r#": not JSON: ParseError { offset: 1, message: "expected a key" }"#,
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read() {
+        let dir = TempDir::new("bkob-answers-none");
+        file_refused(
+            &dir.path().join("none"),
+            ": No such file or directory (os error 2)",
+        );
+        file_refused(dir.path(), ": Is a directory (os error 21)");
+    }
+
+    #[test]
+    fn a_file_others_can_write_is_refused() {
+        // autorewritten
+        let dir = TempDir::new("bkob-answers-mode");
+        // Not answers either: its mode is looked at first.
+        let file = answers_file(&dir, "[]");
+        for (mode, shown) in [(0o664, "0664"), (0o646, "0646"), (0o4662, "4662")] {
+            set_mode(&file, mode);
+            file_refused(
+                &file,
+                &format!(
+                    " can be written by others than its owner (mode {shown}): answers are taken only from a file only root can change"
+                ),
+            );
+        }
+    }
+
+    /// Only root can give a file away: without root nothing is tested.
+    #[test]
+    fn a_file_of_another_user_is_refused() {
+        // autorewritten
+        if bko_holt::sys::euid() != 0 {
+            return;
+        }
+        let dir = TempDir::new("bkob-answers-owner");
+        let file = answers_file(&dir, minimal());
+        std::os::unix::fs::chown(&file, Some(1234), None).unwrap();
+        // The owner is said first, also where others may write it.
+        for mode in [0o600, 0o666] {
+            set_mode(&file, mode);
+            file_refused(
+                &file,
+                " belongs to user 1234: answers are taken only from root's own file",
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_file() {
+        // autorewritten
+        const MAX: usize = 1 << 20;
+        let dir = TempDir::new("bkob-answers-size");
+        let mut text = minimal().into_bytes();
+        text.resize(MAX, b' ');
+        let file = answers_file(&dir, &text);
+        assert!(Answers::read(&file).is_ok());
+
+        // What comes after the first byte too many isn't read.
+        text.extend(b" \xff");
+        answers_file(&dir, &text);
+        file_refused(&file, ": over 1048576 bytes");
+
+        // That byte alone isn't a character, which is said first.
+        text.truncate(MAX);
+        text.extend("é".bytes());
+        answers_file(&dir, &text);
+        file_refused(&file, ": stream did not contain valid UTF-8");
     }
 }

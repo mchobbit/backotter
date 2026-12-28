@@ -245,11 +245,11 @@ echo "kdelinux: $nuki UKIs, each with its image file; the booted version $booted
 impl Builder<'_> {
     /// The dump's KDE Linux btrfs: the one on the top level's device.
     fn kdelinux_fs(&self, k: &Value) -> Option<Value> {
-        let dev = self.kname(&s(k, "top_device")?);
+        let top = self.kname(k.get_str("top_device")?);
         self.layout
             .arr(&["storage", "btrfs"])
             .iter()
-            .find(|fs| strs(fs.get("devices")).iter().any(|d| self.kname(d) == dev))
+            .find(|fs| strs(fs.get("devices")).iter().any(|d| self.kname(d) == top))
             .cloned()
     }
 
@@ -259,19 +259,16 @@ impl Builder<'_> {
     /// btrfs's devices compare equal (a mismatch would drop the shared
     /// snapshots silently: full copies, no error).
     pub(crate) fn kname(&self, d: &str) -> String {
+        // autorewritten
         let d = d.strip_prefix("/dev/").unwrap_or(d);
-        if let Some(name) = d.strip_prefix("mapper/") {
-            if let Some(n) = self
-                .layout
+        let mapped = d.strip_prefix("mapper/").and_then(|name| {
+            self.layout
                 .arr(&["storage", "dm_devices"])
                 .iter()
-                .find(|x| x.at(&["dm", "dm_name"]).and_then(Value::as_str) == Some(name))
-                .and_then(|x| s(x, "name"))
-            {
-                return n;
-            }
-        }
-        d.to_string()
+                .find(|x| x.str_at(&["dm", "dm_name"]) == Some(name))?
+                .get_str("name")
+        });
+        mapped.unwrap_or(d).to_string()
     }
 
     /// The mounts `btrfs_plans` plans shared snapshots by, for the btrfs
@@ -283,33 +280,31 @@ impl Builder<'_> {
     /// home are made after the restore as snapshots sharing their extents
     /// (Decision 6), from those restored before them.
     pub(crate) fn kdelinux_btrfs_mounts(&self, devs: &[String], subs: &[Sub]) -> Vec<Mount> {
-        let Some(k) = of(&self.layout.v) else {
-            return Vec::new();
-        };
-        let Some(top) = s(k, "top_device").map(|d| self.kname(&d)) else {
-            return Vec::new();
-        };
-        if !devs.iter().any(|d| self.kname(d) == top) {
+        // autorewritten
+        let top = of(&self.layout.v)
+            .and_then(|k| k.get_str("top_device"))
+            .map(|d| self.kname(d));
+        if !top.is_some_and(|top| devs.iter().any(|d| self.kname(d) == top)) {
             return Vec::new();
         }
         let uuids: Vec<&str> = subs.iter().filter_map(|x| x.uuid.as_deref()).collect();
-        let mut out = vec![Mount {
+        let is_snapshot = |x: &Sub| x.parent_uuid.as_deref().is_some_and(|p| uuids.contains(&p));
+        let in_slot = |path: &str| {
+            super::shared::snapper_slot(path).is_some() || super::shared::slot_child(path).is_some()
+        };
+        let mut mounts = vec![Mount {
             target: "/".into(),
             subvol: String::new(),
         }];
-        out.extend(
+        mounts.extend(
             subs.iter()
-                .filter(|x| !x.parent_uuid.as_deref().is_some_and(|p| uuids.contains(&p)))
-                .filter(|x| {
-                    super::shared::snapper_slot(&x.path).is_none()
-                        && super::shared::slot_child(&x.path).is_none()
-                })
+                .filter(|x| !is_snapshot(x) && !in_slot(&x.path))
                 .map(|x| Mount {
                     target: format!("/{}", x.path),
                     subvol: x.path.clone(),
                 }),
         );
-        out
+        mounts
     }
 
     /// Where the source had mounted what the tree has at AT: the ESP's
@@ -317,79 +312,74 @@ impl Builder<'_> {
     /// mount's).
     pub(crate) fn kdelinux_source_at(&self, at: &str) -> Option<String> {
         let k = of(&self.layout.v)?;
-        if at == ESP_AT {
-            return k
-                .at(&["esp", "mounted_at"])
-                .and_then(Value::as_str)
-                .map(str::to_string);
-        }
-        if at == "/" {
-            return s(k, "top");
-        }
-        None
+        let source = match at {
+            ESP_AT => k.str_at(&["esp", "mounted_at"]),
+            "/" => k.get_str("top"),
+            _ => None,
+        };
+        source.map(str::to_string)
     }
 
     /// The mount stage's tree on KDE Linux: the btrfs top level at the
     /// target (`subvol=/`, compressed as the source's was), then the ESP
     /// at `@system/boot`.
     pub(crate) fn kdelinux_mounts(&mut self, k: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
-        let mut out = Vec::new();
-        let top = s(k, "top").unwrap_or_else(|| "/system".into());
-        let src_opts = self
-            .layout
-            .arr(&["storage", "mounts"])
-            .iter()
-            .rev()
-            .find(|m| {
-                s(m, "target").as_deref() == Some(top.as_str())
-                    && s(m, "fstype").as_deref() == Some("btrfs")
-            })
-            .map(|m| {
-                format!(
-                    "{},{}",
-                    s(m, "options").unwrap_or_default(),
-                    s(m, "super_options").unwrap_or_default()
-                )
-            })
-            .unwrap_or_default();
-        let compress: Vec<&str> = src_opts
-            .split(',')
-            .filter(|o| o.starts_with("compress=") || o.starts_with("compress-force="))
-            .take(1)
-            .collect();
-        let mut opts = vec!["subvol=/"];
-        opts.extend(compress.iter().copied());
-        match s(k, "top_device").map(|d| self.kname(&d)).and_then(|d| self.names.dev(&d).map(|n| (d, n))) {
-            Some((d, node)) => out.push((
+        // autorewritten
+        let t = &self.opts.target;
+        let mut mounts = Vec::new();
+
+        let top = k.get_str("top").unwrap_or("/system");
+        let mut opts = "subvol=/".to_string();
+        if let Some(compress) = self.kdelinux_compress(top) {
+            opts = format!("{opts},{compress}");
+        }
+        let top_device = k.get_str("top_device");
+        let restored = top_device.and_then(|d| {
+            let d = self.kname(d);
+            Some((self.names.dev(&d)?, d))
+        });
+        match restored {
+            Some((node, d)) => mounts.push((
                 "/".to_string(),
-                Cmd::new(&["mount", "-t", "btrfs", "-o", &opts.join(","), &node, &t]).why(format!(
+                Cmd::new(&["mount", "-t", "btrfs", "-o", &opts, &node, t]).why(format!(
                     "KDE Linux: the btrfs top level ({d}, the source's {top}), / of the backup's tree: the image files, etc.mstack.v and @system"
                 )),
             )),
             None => self.problems.push(format!(
                 "KDE Linux: the btrfs top level is on {}, which isn't restored",
-                s(k, "top_device").unwrap_or_else(|| "a device the dump doesn't name".into())
+                top_device.unwrap_or("a device the dump doesn't name")
             )),
         }
-        let esp = k
-            .at(&["esp", "device"])
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let ty = esp
-            .as_deref()
+
+        let esp = k.str_at(&["esp", "device"]);
+        let fstype = esp
             .and_then(|d| self.layout.content(d))
-            .and_then(|c| s(c, "type"))
-            .unwrap_or_else(|| "vfat".into());
-        match esp.and_then(|d| self.names.dev(&d).map(|n| (d, n))) {
-            Some((d, node)) if checks::ESP_INSIDE_TOP => out.push((
+            .and_then(|c| c.get_str("type"))
+            .unwrap_or("vfat");
+        match esp.and_then(|d| Some((self.names.dev(d)?, d))) {
+            Some((node, d)) if checks::ESP_INSIDE_TOP => mounts.push((
                 ESP_AT.to_string(),
-                Cmd::new(&["mount", "-t", &ty, "-o", "defaults", &node, &format!("{t}{ESP_AT}")])
+                Cmd::new(&["mount", "-t", fstype, "-o", "defaults", &node, &format!("{t}{ESP_AT}")])
                     .why(format!("KDE Linux: the ESP ({d}), @system/boot in the backup's tree (gpt-auto mounts it at /boot)")),
             )),
             _ => self.problems.push("KDE Linux: the dump names no ESP that's restored, and the UKIs are on it".into()),
         }
-        out
+        mounts
+    }
+
+    /// The compress option the source had its btrfs mounted with at TOP,
+    /// by the last mount there: the one on top.
+    fn kdelinux_compress(&self, top: &str) -> Option<&str> {
+        // autorewritten
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let mount = mounts
+            .iter()
+            .rfind(|m| m.get_str("target") == Some(top) && m.get_str("fstype") == Some("btrfs"))?;
+        ["options", "super_options"]
+            .into_iter()
+            .filter_map(|key| mount.get_str(key))
+            .flat_map(|options| options.split(','))
+            .find(|o| o.starts_with("compress=") || o.starts_with("compress-force="))
     }
 
     /// What version 1 doesn't restore on KDE Linux (plan problems), and

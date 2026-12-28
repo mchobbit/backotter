@@ -612,18 +612,20 @@ pub enum Fits {
 }
 
 impl Need {
-    /// Of a file system that has HOLDS.
+    /// Of a file system that has HOLDS: the worse of the two answers.
     pub fn fits(self, holds: Holds) -> Fits {
         self.fits_bytes(holds).max(self.fits_files(holds))
     }
 
     /// By the bytes alone.
     pub fn fits_bytes(self, holds: Holds) -> Fits {
+        // autorewritten
+        let most = self.most.max(self.likely);
         // The file system's own tables grow too.
-        let more = |n: u64| n.saturating_add(n / 100 * 3);
+        let most = most.saturating_add(most / 100 * 3);
         if self.least > holds.most {
             Fits::No
-        } else if more(self.most.max(self.likely)) <= holds.bytes {
+        } else if most <= holds.bytes {
             Fits::Yes
         } else {
             Fits::Unsure
@@ -645,15 +647,12 @@ impl Need {
     /// much for HOLDS.
     fn told(self, holds: Holds) -> String {
         let bytes = |n: u64| format!("{} ({n} bytes)", size(n));
-        let about = format!("about {}", bytes(self.likely));
+        let mut text = format!("about {}", bytes(self.likely));
         if self.by_most(holds) {
-            format!(
-                "{about}, and up to {} with their directories and attributes",
-                bytes(self.most)
-            )
-        } else {
-            about
+            let most = bytes(self.most);
+            text = format!("{text}, and up to {most} with their directories and attributes");
         }
+        text
     }
 
     /// Whether it is only for the most they can take that they may not fit on HOLDS.
@@ -675,19 +674,22 @@ impl Need {
     }
 
     fn add(&mut self, n: Self) {
-        self.likely = self.likely.saturating_add(n.likely);
-        self.least = self.least.saturating_add(n.least);
-        self.most = self.most.saturating_add(n.most);
-        self.files = self.files.saturating_add(n.files);
-        self.least_files = self.least_files.saturating_add(n.least_files);
+        *self = self.with(n, u64::saturating_add);
     }
 
     fn take(&mut self, n: Self) {
-        self.likely = self.likely.saturating_sub(n.likely);
-        self.least = self.least.saturating_sub(n.least);
-        self.most = self.most.saturating_sub(n.most);
-        self.files = self.files.saturating_sub(n.files);
-        self.least_files = self.least_files.saturating_sub(n.least_files);
+        *self = self.with(n, u64::saturating_sub);
+    }
+
+    /// Each number put together with N's by F.
+    fn with(self, n: Self, f: impl Fn(u64, u64) -> u64) -> Self {
+        Self {
+            likely: f(self.likely, n.likely),
+            least: f(self.least, n.least),
+            most: f(self.most, n.most),
+            files: f(self.files, n.files),
+            least_files: f(self.least_files, n.least_files),
+        }
     }
 }
 

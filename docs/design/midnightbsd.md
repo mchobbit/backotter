@@ -15,8 +15,9 @@ off, and process 1 is still `init`. G4 is done: bko-holt accepts MidnightBSD 4
 first real dumps", below), and both came back whole from a restore ("The restore
 test", below). The user approved
 that result on 2026-12-27, so G6 is done. G7, the hardware run, PASSed on the
-X13 on 2026-12-28, with UFS ("The run's result", below). 4.1 on ZFS has not
-been run on hardware.
+X13 on 2026-12-28, with UFS ("The run's result", below), and with ZFS the same
+night: 48,458 files, 0 unexpected, with the rustic-bko that has the flag fix
+(below).
 
 MidnightBSD is a desktop-oriented FreeBSD derivative. 4.0 was released on
 2025-12-15 for amd64 and i386, built on FreeBSD 13-STABLE, with OpenZFS in
@@ -533,7 +534,7 @@ Logs: chopin `/bkoscratch/midnightbsd-g7-wt/ufs-over-freebsd/` (`run1-fail`,
 `run2-pass`, and `x13.sh`, the command). To repeat it, copy this branch's tree and
 `~/backotter-work/midnightbsd-x13/` to a farm host.
 
-### Known gap: a cleared `uarch` flag on ZFS, through nullfs
+### Fixed: a cleared `uarch` flag on ZFS, through nullfs
 
 ZFS sets `uarch` on every file it writes; `install(1)` leaves it cleared on
 files it copies from UFS.  Before OpenZFS 2.4 (MidnightBSD 4.1, and FreeBSD 14
@@ -543,12 +544,12 @@ back with `uarch` set.  On the whole 4.1 ZFS guest that was 23,758 of 45,022
 files.  restic-bko up to 0.20.0+backotter.6 loses it on every version, FreeBSD
 15 included.  UFS, and a backup of the ZFS paths themselves, aren't affected.
 
-Fixed on 2026-12-28 on the forks' local branches `fix/uarch` (0 files), **not
-released**: it changes restore output, so it waits for the user's approval.
-The fix also asks `lpathconf(_PC_MIN_HOLE_SIZE)`, which is always 512 on such a
-ZFS.  Snapshots made through nullfs before then don't have the flag; a new
-backup does.  Until the release BackShot1's `verify` still FAILs on `zfs` for
-the two files `adopt` leaves (the host key and its `.pub`); it can stay strict.
+Fixed on 2026-12-28 (output approved by the user that day): rustic_core
+0.14.0+backotter.14, rustic-bko 0.12.0+backotter.14, restic-bko
+0.20.0+backotter.7. They also ask `lpathconf(_PC_MIN_HOLE_SIZE)`, which is always
+512 on such a ZFS. Snapshots made through nullfs before then don't have the
+flag; a new backup does. BackShot1's `verify` stays strict. `bko-bin` and the
+rescue images made before then still hold the older versions.
 
 ### The run's result (2026-12-28): PASS
 

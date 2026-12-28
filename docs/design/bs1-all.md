@@ -438,6 +438,7 @@ bs1-all. Steps: docs/design/midnightbsd.md, "The run, step by step".
 | row | layout | unlock | typed | round | min | record |
 |---|---|---|---|---|---|---|
 | `midnightbsd-ufs` | `ufs` | none | 0 | `cycle 1` | 25 | PASS on the X13 2026-12-28: 48,455 files, 0 unexpected; the cycle 6 min |
+| `midnightbsd-zfs` | `zfs` | none | 0 | `cycle 1` | 25 | PASS on the X13 2026-12-28: 48,458 files, 0 unexpected; needs rustic-bko 0.12.0+backotter.14 |
 
 About 110 min, plus the two swaps and typing waits (est.). Row ids are this
 table's, not rows.json's. Each row is: to-stick from the last row's system

@@ -131,10 +131,15 @@ pub fn pbkdf2_sha256(password: &[u8], salt: &[u8], iterations: u32, len: usize) 
 }
 
 /// HEADER with its digest made for KEY at ITERATIONS: Ok(None) when it is
-/// at ITERATIONS already.  Err when HEADER is no LUKS1 SHA-256 header or
-/// KEY isn't its volume key.
+/// at ITERATIONS already.
+///
+/// # Errors
+///
+/// When HEADER is no LUKS1 SHA-256 header, KEY isn't its volume key, or
+/// ITERATIONS is below cryptsetup's least or above `ITERATIONS_MAX`.
 pub fn redigest(header: &[u8], key: &[u8], iterations: u32) -> Result<Option<Vec<u8>>, String> {
-    if header.len() < HEADER || &header[..6] != MAGIC || header[6..8] != [0, 1] {
+    // autorewritten
+    if header.len() < HEADER || !header.starts_with(MAGIC) || header[6..8] != [0, 1] {
         return Err("no LUKS1 header".into());
     }
     let hash = crate::bytes::cstr(&header[HASH..HASH + 32]);
@@ -158,19 +163,20 @@ pub fn redigest(header: &[u8], key: &[u8], iterations: u32) -> Result<Option<Vec
             "{iterations} iterations: more than bko-holt's most, {ITERATIONS_MAX}"
         ));
     }
+
     let salt = &header[SALT..SALT + SALT_LEN];
-    let now = crate::bytes::be32(header, ITER);
-    if pbkdf2_sha256(key, salt, now, DIGEST_LEN) != header[DIGEST..DIGEST + DIGEST_LEN] {
+    let digest_at = |count| pbkdf2_sha256(key, salt, count, DIGEST_LEN);
+    let own_count = crate::bytes::be32(header, ITER);
+    if digest_at(own_count) != header[DIGEST..DIGEST + DIGEST_LEN] {
         return Err("the volume key file isn't this header's key (its digest differs)".into());
     }
-    if now == iterations {
+    if own_count == iterations {
         return Ok(None);
     }
-    let mut h = header[..HEADER].to_vec();
-    h[DIGEST..DIGEST + DIGEST_LEN]
-        .copy_from_slice(&pbkdf2_sha256(key, salt, iterations, DIGEST_LEN));
-    h[ITER..ITER + 4].copy_from_slice(&iterations.to_be_bytes());
-    Ok(Some(h))
+    let mut new = header[..HEADER].to_vec();
+    new[DIGEST..DIGEST + DIGEST_LEN].copy_from_slice(&digest_at(iterations));
+    new[ITER..ITER + 4].copy_from_slice(&iterations.to_be_bytes());
+    Ok(Some(new))
 }
 
 /// The volume key in the file named, at most 1024 bytes, read straight into

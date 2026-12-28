@@ -81,7 +81,18 @@ OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
 OVMF_VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 
 here=$(dirname "$(realpath "$0")")
-die() { echo "make-minios: $*" >&2; exit 1; }
+said="" work="" qemu_pid="" server=""
+die() { said=yes; echo "make-minios: $*" >&2; exit 1; }
+# Every end has its line, "Done:" or "make-minios:", for whoever waits on the log.
+cleanup() {
+    local rc=$?
+    # A signal's end can come here with 0.
+    [[ -n $said ]] || echo "make-minios: stopped, $( ((rc)) && echo "exit $rc" || echo "by a signal")" >&2
+    [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || :
+    [[ -z $server ]] || kill "$server" 2>/dev/null || :
+    [[ -z $work ]] || { chmod -R u+w "$work"; rm -rf "$work"; }
+}
+trap cleanup EXIT
 
 # install_script HASH KEY: what the live system runs as root.  Its last line on
 # the serial console is BACKOTTER-INSTALL-OK or BACKOTTER-INSTALL-FAILED: WHY.
@@ -166,8 +177,9 @@ checks() {
     lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTTYPENAME,PARTLABEL,UUID,SERIAL; cat /etc/fstab; findmnt --real
     ls -l /boot; head -n 50 /etc/default/grub.d/*.cfg
     if [ "$FIRMWARE" = uefi ]; then
-        # The variable's fifth byte: 1 is on.  MiniOS has no mokutil of its own.
-        sb=$(od -An -tu1 -j4 -N1 /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | tr -d ' ')
+        # The variable's fifth byte: 1 is on.  Read whole, as uutils' od must
+        # (ubuntu-core/probe.sh).  MiniOS has no mokutil of its own.
+        sb=$(od -An -tu1 -v /sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c | awk 'NR == 1 { print $5 }')
         echo "--- Secure Boot (the firmware's SecureBoot variable): $sb"
         mokutil --sb-state
         efibootmgr -v
@@ -217,13 +229,6 @@ echo "Checking the SHA-256 of $iso"
 [[ $(sha256sum <"$iso" | cut -d' ' -f1) == "$ISO_SHA256" ]] || die "$iso isn't $ISO_NAME: its SHA-256 isn't $ISO_SHA256"
 
 work=$(mktemp -d)
-qemu_pid="" server=""
-cleanup() {
-    [[ -z $qemu_pid ]] || kill "$qemu_pid" 2>/dev/null || :
-    [[ -z $server ]] || kill "$server" 2>/dev/null || :
-    chmod -R u+w "$work"; rm -rf "$work"
-}
-trap cleanup EXIT
 
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
@@ -270,8 +275,12 @@ timeout "$INSTALL_TIMEOUT" qemu-system-x86_64 \
     -drive "file=$iso,media=cdrom,readonly=on" \
     -nic user,ipv6=off,model=virtio-net-pci \
     -kernel "$work/vmlinuz" -initrd "$work/initrd" -append "$append" \
-    -display none -serial file:install-serial.log -monitor none -no-reboot </dev/null ||
-    die "the install failed or timed out; see $out/install-serial.log"
+    -display none -serial file:install-serial.log -monitor none -no-reboot </dev/null &
+# In the background, so that cleanup can stop it (timeout passes TERM on).
+qemu_pid=$! rc=0
+wait "$qemu_pid" || rc=$?
+qemu_pid=""
+((rc == 0)) || die "the install failed or timed out (exit $rc); see $out/install-serial.log"
 echo "The install took $((SECONDS - t0)) s"
 grep -aq BACKOTTER-INSTALL-OK install-serial.log || {
     grep -a BACKOTTER-INSTALL-FAILED install-serial.log >&2 || :
@@ -309,3 +318,4 @@ qemu_pid=""
 
 qemu-img snapshot -c fresh-install "$DISK"
 echo "Done: $out/$DISK ($(du -h "$DISK" | cut -f1) on disk), snapshot \"fresh-install\""
+said=yes

@@ -816,6 +816,33 @@ mod tests {
         }
     }
 
+    /// A backup made with the EFI partition not mounted has nothing of it:
+    /// the restored disk won't start with UEFI, and the run says so.
+    #[test]
+    fn freebsd_an_efi_partition_without_a_loader_is_said() {
+        let run = |dir: &std::path::Path| {
+            let b = plan(&corpus("freebsd15-geli"), &["--target", dir.to_str().unwrap()]);
+            let c = b.stage(Stage::Boot).iter().find(|c| c.shell().contains("*.efi")).unwrap();
+            assert!(c.warns);
+            let o = std::process::Command::new(&c.argv[0]).args(&c.argv[1..]).output().unwrap();
+            assert!(o.status.success());
+            String::from_utf8(o.stderr).unwrap()
+        };
+        let t = crate::testutil::Tree::new("bootarea-esp");
+        t.dir("/boot/efi");
+        let e = run(&t.p("/"));
+        assert!(
+            e.starts_with("warning: the restored EFI partition (/boot/efi) has no loader on it")
+                && e.ends_with("copy it to efi/boot/bootx64.efi on that partition\n"),
+            "{e}"
+        );
+        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", "MZ");
+        assert_eq!(run(&t.p("/")), "");
+        // A BIOS source's: nothing is looked at.
+        let b = plan(&corpus("freebsd15"), &[]);
+        assert!(!b.stage(Stage::Boot).iter().any(|c| c.shell().contains("*.efi")));
+    }
+
     /// No dump there is says anything of its boot areas.
     #[test]
     fn a_whole_dump_says_nothing() {

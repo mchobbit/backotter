@@ -1459,6 +1459,39 @@ impl Builder<'_> {
         out
     }
 
+    /// A UEFI source's EFI partitions, looked at after the copy: one that
+    /// wasn't mounted when the backup was made (a system backed up from the
+    /// rescue stick with only its root mounted) comes back empty, and nothing
+    /// else puts a loader there.  Only said: what goes on it is the backup's.
+    fn freebsd_esp_checks(&self) -> Vec<Cmd> {
+        const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        let t = self.opts.target.trim_end_matches('/');
+        let on_esp = |dev: &str| {
+            let part = self.layout.device(dev);
+            part.and_then(|v| v.get_str("type"))
+                .is_some_and(|x| x.eq_ignore_ascii_case(ESP))
+        };
+        let mut out = Vec::new();
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let (Some(file), Some(src)) = (s(e, "file"), s(e, "resolves_to")) else {
+                continue;
+            };
+            if !on_esp(&src) || !crate::load::commands::safe_target_subpath(&file) {
+                continue;
+            }
+            let dir = q(&format!("{t}{file}"));
+            let said = q(&format!(
+                "warning: the restored EFI partition ({file}) has no loader on it, as the backup has nothing of it: this disk won't start with UEFI. FreeBSD's loader is the restored system's /boot/loader.efi: copy it to efi/boot/bootx64.efi on that partition"
+            ));
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("[ -n \"$(find {dir} -type f -iname '*.efi' 2>/dev/null | head -1)\" ] || echo {said} >&2")])
+                    .warns()
+                    .why(format!("{src}: whether the EFI partition got a loader")),
+            );
+        }
+        out
+    }
+
     /// The boot code went on with the table (partition stage); what's left
     /// is each pool's zpool.cache where the source kept it, and load's log.
     pub(crate) fn other_boot(&mut self, fam: Family) -> Vec<Cmd> {
@@ -1512,6 +1545,9 @@ impl Builder<'_> {
         }
         if let Some(c) = self.cache_rewrite() {
             out.push(c);
+        }
+        if fam == Family::FreeBsd && self.layout.uefi() {
+            out.extend(self.freebsd_esp_checks());
         }
         if matches!(fam, Family::NetBsd | Family::OpenBsd) {
             out.extend(self.labelled_boot(fam));

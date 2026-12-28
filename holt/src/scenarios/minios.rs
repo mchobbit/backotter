@@ -660,14 +660,23 @@ fn minios_whose_fallback_loader_is_another() {
             b.problems
         );
     }
+    // Started by another disk's menu, so that only shim's copy names GRUB:
+    // with no boot entry, any grubx64.efi on the ESP would.
+    let (start, n) = GEOM[0];
     for shim in ["minios/bootx64.efi", "ubuntu/shimx64.efi"] {
-        let t = minios(V1);
-        t.file(&format!("/boot/efi/EFI/{shim}"), vec![1u8; 300]);
-        let v = dump(&t);
-        let files = arr(&v, &["boot", "esps", "0", "contents", "files"]);
-        assert!(files.iter().any(|f| f.get("same_as").is_some()), "{shim}");
-        assert_eq!(s(&v, &["boot", "loader", "name"]), "grub", "{shim}");
-        boot_stage(&plan_of(&v, &[]));
+        for (file, info) in MENUS {
+            let t = minios(V1);
+            t.file(&format!("/boot/efi/EFI/{shim}"), vec![1u8; 300]);
+            let other = efi_load_option("Other", 1, start, n, GONE, file);
+            started_by(&t, V1, other, info);
+            let v = dump(&t);
+            let files = arr(&v, &["boot", "esps", "0", "contents", "files"]);
+            let copy = files.iter().any(|f| f.get("same_as").is_some());
+            assert!(copy, "{shim} {file}");
+            let name = s(&v, &["boot", "loader", "name"]);
+            assert_eq!(name, "grub", "{shim} {file}");
+            boot_stage(&plan_of(&v, &[]));
+        }
     }
 }
 

@@ -67,13 +67,15 @@ pub const LOG: &str = "var/lib/casaos_data/.bko-holt";
 pub fn of(layout: &Value) -> Option<&Value> {
     layout
         .at(&["boot", "zimaos"])
-        .filter(|v| v.as_object().is_some())
+        .filter(|z| z.as_object().is_some())
 }
 
+/// V's text under the key K.
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
+/// The texts of the list V; none where it is no list.
 fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
@@ -85,7 +87,7 @@ fn strs(v: Option<&Value>) -> Vec<String> {
 
 /// Whether the dump was made on the running system (p7 as files there).
 pub fn live(z: &Value) -> bool {
-    z.get("live") == Some(&Value::Bool(true))
+    z.get_bool("live") == Some(true)
 }
 
 /// `restored_marker` of LAYOUT.
@@ -104,11 +106,10 @@ fn raw_n(z: &Value) -> usize {
 
 /// boot.zimaos.partitions' entry of partition I (0 for p1).
 pub fn part(z: &Value, i: usize) -> Option<&Value> {
-    let n = i as u64 + 1;
-    z.get("partitions")
-        .and_then(Value::as_array)?
+    let number = i as u64 + 1;
+    z.get_arr("partitions")?
         .iter()
-        .find(|p| p.get("number").and_then(Value::as_u64) == Some(n))
+        .find(|p| p.get_u64("number") == Some(number))
 }
 
 /// The partition `--fit-largest` and `--fit` change on source disk DISK of
@@ -117,16 +118,17 @@ pub fn part(z: &Value, i: usize) -> Option<&Value> {
 /// exactly so big); None on any other layout, or any other disk
 /// (`crate::load::fit`'s `largest` and its fit go by it).
 pub fn fit_partition(v: &Value, disk: &str) -> Option<String> {
-    let dev = part(of(v)?, 7).and_then(|p| s(p, "device"))?;
-    v.at(&["storage", "disks"])?
-        .as_array()?
+    // autorewritten
+    let p8 = s(part(of(v)?, 7)?, "device")?;
+    let on_disk = v
+        .arr_at(&["storage", "disks"])
         .iter()
-        .find(|d| d.get("name").and_then(Value::as_str) == Some(disk))?
-        .get("partitions")?
-        .as_array()?
+        .find(|d| d.get_str("name") == Some(disk))?
+        .get_arr("partitions")?;
+    on_disk
         .iter()
-        .any(|p| p.get("name").and_then(Value::as_str) == Some(dev.as_str()))
-        .then_some(dev)
+        .any(|p| p.get_str("name") == Some(&p8))
+        .then_some(p8)
 }
 
 /// The tree's mounts: (index, where), p7 only live.
@@ -136,6 +138,27 @@ fn tree(z: &Value) -> Vec<(usize, &'static str)> {
     } else {
         vec![(7, DATA_AT)]
     }
+}
+
+/// The layout's disk holding p1 (by the dump's device name): `ZimaOS`'s.
+pub(crate) fn disk_of<'a>(layout: &'a Layout, z: &Value) -> Option<&'a super::layout::Disk> {
+    let p1 = part(z, 0)?.get_str("device")?;
+    layout
+        .disks
+        .iter()
+        .find(|d| d.parts.iter().any(|p| p.name == p1))
+}
+
+/// The dump's raw images of the eight (`crate::rawpart::of_layout`), by
+/// fixed PARTUUID: (index, size in bytes, SHA-256).
+fn raw_wants(layout: &Value) -> Vec<(usize, Option<u64>, Option<String>)> {
+    crate::rawpart::of_layout(layout)
+        .into_iter()
+        .filter_map(|(_, partuuid, image)| {
+            let i = GUIDS.iter().position(|g| *g == partuuid)?;
+            Some((i, image.get_u64("size_bytes"), s(&image, "sha256")))
+        })
+        .collect()
 }
 
 /// The dump's partition table of the layout's disk holding p1, checked
@@ -271,15 +294,6 @@ pub fn host_problems(
             )
         })
         .collect()
-}
-
-/// The layout's disk holding p1 (by the dump's device name): `ZimaOS`'s.
-pub(crate) fn disk_of<'a>(layout: &'a Layout, z: &Value) -> Option<&'a super::layout::Disk> {
-    let dev = part(z, 0).and_then(|p| s(p, "device"))?;
-    layout
-        .disks
-        .iter()
-        .find(|d| d.parts.iter().any(|p| p.name == dev))
 }
 
 impl Builder<'_> {
@@ -582,22 +596,6 @@ pub struct Checked {
     /// Where a raw partition isn't the dump's (or p1's files aren't): what
     /// to do, both ways (`remedy`).
     pub remedy: Option<String>,
-}
-
-/// The dump's raw images of the eight (`crate::rawpart::of_layout`), by
-/// fixed PARTUUID: (index, size in bytes, SHA-256).
-fn raw_wants(layout: &Value) -> Vec<(usize, Option<u64>, Option<String>)> {
-    crate::rawpart::of_layout(layout)
-        .into_iter()
-        .filter_map(|(_, uuid, r)| {
-            let i = GUIDS.iter().position(|g| *g == uuid)?;
-            Some((
-                i,
-                r.get("size_bytes").and_then(Value::as_u64),
-                s(&r, "sha256"),
-            ))
-        })
-        .collect()
 }
 
 /// SHA-256 of LEN bytes of SRC at START, read 4 MiB at a time; None where

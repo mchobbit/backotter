@@ -282,6 +282,9 @@ pub fn kylin_backup(
     fs_of: &dyn Fn(&str) -> Option<(String, String)>,
 ) -> Option<BackupSource> {
     const AT: &str = "/backup";
+    // DECISION(openkylin-backup-volume): openKylin's own /backup volume is in the backup, though it
+    // isn't mounted. Alternative: leave it out, as it holds backups of the same system.
+    // User, 2026-12-13.
     if os_id != Some("openkylin") || sources.iter().any(|s| s.path == AT) {
         return None;
     }

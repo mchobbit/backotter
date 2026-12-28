@@ -276,6 +276,9 @@ pub(super) fn lowered(mut fs: Value, c: &Value) -> (Value, String) {
         let was = strs(&fs, &["allocation_profiles", kind]);
         let Some(first) = was.first() else { continue };
         let can = was.iter().find(|p| fewest(p) <= n);
+        // DECISION(btrfs-with-missing-device): a btrfs that lacked a device is made on those it
+        // has, with a profile they allow and a warning. Alternative: refuse, or keep the profile on
+        // more disks. Default, not asked.
         if can.is_none() {
             let takes = fewest(first);
             said.extend([format!(
@@ -400,6 +403,9 @@ impl Builder<'_> {
                         .iter()
                         .any(|n| self.opts.accept_empty.contains(n))
                 {
+                    // DECISION(btrfs-on-seed-device): a btrfs built on a seed device is refused
+                    // until --accept-empty; then all files go to the added device, and the seed
+                    // comes back empty. Alternative: build both again. User, 2026-12-24.
                     let x = Sprout {
                         id: id.clone(),
                         on: on.clone(),

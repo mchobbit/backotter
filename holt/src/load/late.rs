@@ -80,6 +80,9 @@ impl Late {
     /// Whether the stage goes on where the step ends with the exit status STATUS.
     pub fn may_fail(&self, status: Option<i32>) -> bool {
         let is_absent = self.kind == Kind::Makes && status == Some(EXIT_NOT_THERE);
+        // DECISION(failed-snapshot-goes-on): a btrfs snapshot that isn't part of the live system
+        // and fails doesn't stop the restore, which ends with 7. Alternative: stop.
+        // User, 2026-12-25.
         !self.is_live || is_absent || self.kind == Kind::Id
     }
 
@@ -327,6 +330,9 @@ impl Run {
         let made = made.filter(|l| l.name.as_ref().is_some_and(|n| !self.is_missing(fs, n)));
         let tried = self.failed.iter();
         let tried = tried.filter(|f| f.late.kind == Kind::Makes && f.may_go);
+        // DECISION(oldest-snapshots-go-first): snapshots are made in the source's order, and the
+        // oldest go again if a live one has no room. Alternative: make the live ones first, which
+        // can take three times the room. User, 2026-12-26.
         let all = made.chain(tried.map(|f| &f.late)).filter(may_go);
         all.min_by_key(|l| (l.ids.0, &l.name)).cloned()
     }

@@ -77,6 +77,9 @@ pub(super) fn problems(
         let asks = !w.is_empty() && !opts.accept_empty.contains(&dev);
         let ours = target::load_wrote(layout, d, t, sys)
             || super::status::partition_unfinished_on(layout, src, t, sys);
+        // DECISION(left-out-ask-every-disk): where bko-backup left something out, load asks about
+        // every target that isn't blank. Alternative: work out which disk holds it, and ask about
+        // that one alone. User, 2026-12-24.
         if !asks || ours || blank(sys, t) {
             continue;
         }

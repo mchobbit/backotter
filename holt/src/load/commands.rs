@@ -5046,6 +5046,9 @@ impl Builder<'_> {
     /// unchanged (`lost_keyslot_notes` counts what doesn't come back).
     /// mkinitcpio's key file (pearOS) isn't gated here.
     fn dracut_key_restored(&self) -> bool {
+        // DECISION(key-file-slot-by-system): with dracut, the keyslot of a key file that only the
+        // initramfs names is made again on openmamba and MocaccinoOS alone. Alternative: on every
+        // dracut system. User, 2026-12-20.
         self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut")
             || self.layout.str_at(&["os", "id"]).is_some_and(|id| crate::keyboard::DRACUT_KEY_SYSTEMS.contains(&id))
     }
@@ -5810,6 +5813,9 @@ impl Builder<'_> {
             return geometry.ok();
         }
         let (off, ss) = geometry.ok()?;
+        // DECISION(unread-luks-header): a LUKS2 container whose metadata the dump couldn't read is
+        // refused until --accept-luks-defaults. Alternative: make it with cryptsetup's defaults,
+        // with a note. User, 2026-12-22.
         if given {
             let size = num(c, "header_size")
                 .filter(|&h| !super::luksunread::header_size_ok(h))
@@ -6106,6 +6112,9 @@ impl Builder<'_> {
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
             let view = self.passphrase_cost_view(&name, &c, file_slot, dmcrypt_key.map(|(n, _)| n));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
+            // DECISION(luks-passphrase-cost): a new passphrase's keyslot costs what the source's
+            // did, and is PBKDF2 where GRUB opens it. Alternative: let cryptsetup measure this PC.
+            // User, 2026-12-21.
             let (ks, doubt) = if grub {
                 match luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()) {
                     Ok(k) => (k, None),
@@ -11206,6 +11215,9 @@ impl Builder<'_> {
             .any(|d| crate::load::shared::under_dir(&x.at, d));
         let is_its = |l: &&Value| s(l, "file").is_some_and(|f| crate::covered::trim(&f) == x.at);
         let mut its = self.btrfs_lines(devs).filter(is_its).peekable();
+        // DECISION(nofail-snapshot-not-live): a read-only snapshot whose fstab line has nofail or
+        // noauto isn't part of the live system, so it may fail. Alternative: every mounted one is.
+        // User, 2026-12-25.
         !is_aside && (its.peek().is_none() || its.any(may_stop_the_start))
     }
 
@@ -13598,6 +13610,9 @@ impl Builder<'_> {
     /// snapshots made.
     pub(crate) fn live_shared(&self, fs: &Value, plan: &super::shared::Plan) -> BTreeSet<String> {
         let mut started = self.started(fs);
+        // DECISION(fstab-snapshot-is-live): a snapshot that fstab mounts without nofail or noauto
+        // is part of the live system wherever that is, below /mnt too. Alternative: not below /mnt
+        // or /media. User, 2026-12-26.
         started.extend(plan.needed.keys().cloned());
         let shared = plan.shared.iter();
         let shared = shared.filter(|x| is_live(&started, &x.path, x.readonly));
@@ -14599,6 +14614,9 @@ impl Builder<'_> {
                 let passed_over = !owns[0].eq_ignore_ascii_case(&picked)
                     && self.entry_bootloader_id().is_some()
                     && self.others_vendor_dir(&picked);
+                // DECISION(grub-dir-of-this-system): GRUB goes to this system's own directory on
+                // the ESP. Alternative: the one that the source's boot entry named, another
+                // system's. User, 2026-12-14.
                 let id = if passed_over { owns[0].clone() } else { picked.clone() };
                 // For `put_own_first`: ID, where GRUB is written, first.
                 let first_owns: Vec<String> = if owns[0].eq_ignore_ascii_case(&id) {
@@ -14716,6 +14734,9 @@ impl Builder<'_> {
                     owns = vec![id.clone()];
                 }
                 let own = owns[0].clone();
+                // DECISION(other-systems-fallback-loader): another system's loader in EFI/BOOT is
+                // kept, unless --removable. Alternative: write over it, as Ubuntu's grub-install
+                // does. User, 2026-12-14.
                 let others = if self.opts.removable || !self.grub_install_is_ubuntus() {
                     None
                 } else {
@@ -15697,6 +15718,9 @@ impl Builder<'_> {
                 true,
             );
             let slots = named(&|v| v.get(ASSUMED).is_some(), false);
+            // DECISION(unread-btrfs-properties): btrfs properties that the dump couldn't read are
+            // only noted, unless fstab mounts a default subvolume that isn't known. Alternative:
+            // refuse. User, 2026-12-22.
             if !ro.is_empty() {
                 self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read whether {} was read-only: restored writable (`btrfs property set -ts PATH ro true` makes one read-only)", some_of(&ro)));
             }
@@ -17591,6 +17615,9 @@ impl Builder<'_> {
             return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}"));
         }
         let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are");
+        // DECISION(own-boot-entry-first): where the first boot entry would stop at another system's
+        // GRUB prompt, this system's goes first. Alternative: keep the source's order.
+        // User, 2026-12-15.
         self.own_first = Some((entry, format!("{what}, first: {head}")));
         Some(note)
     }

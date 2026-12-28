@@ -221,6 +221,8 @@ lowmem_cap() {
             say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=$BKO_ARCHIVER_THREADS in the environment isn't a number from 1 to 1024: $n instead"
         fi
     fi
+    # DECISION(low-ram-mode): in low-RAM mode (under 3.0 GiB) the archivers get 2 threads and CPUs.
+    # Alternative: always all, or ask. User, 2026-12-15.
     export BKO_ARCHIVER_THREADS=$n GOMAXPROCS=$n RAYON_NUM_THREADS=$n
     cpus=$(first_cpus "$n")
     rc=$?
@@ -516,6 +518,9 @@ find_disks() {
         [[ $type == disk && $ro == 0 && $name != "$STICK" ]] || continue
         [[ " ${HOLD_DISKS[*]:-} " != *" $name "* ]] || continue
         real_disk "$name" || continue
+        # DECISION(usb-disks-are-external): USB disks, SD cards and eMMC (mmcblk) are never backed
+        # up or restored to by these scripts. Alternative: let the user name one.
+        # Default, not asked.
         if [[ $tran == usb || $name == mmcblk* ]]; then
             EXTERNALS+=("$name")
         else
@@ -1016,6 +1021,8 @@ nosig_part() {
         LEFT_EMPTY+=("$p")
         return 0
     fi
+    # DECISION(partition-without-filesystem): a partition in which nothing is recognised stops the
+    # backup until --leave-empty. Alternative: go on with a warning. Default, not asked.
     die "$p holds no filesystem $THIS can see (a volume not opened, as plain dm-crypt or VeraCrypt; raw data; or never formatted), so it wouldn't be backed up; $2${LEAVE_EMPTY_HINT:+; $LEAVE_EMPTY_HINT $p}"
 }
 
@@ -1048,6 +1055,9 @@ refuse_unmounted() {
             ! grep -qxF -- "$(dev_path "$p")" <<<"$devs" || continue
             at=$(findmnt -rn -o TARGET -S "$p" 2>/dev/null | head -n 1)
             [[ -z $at ]] || die "$p ($fs) is mounted at $at, not by the installed system at $SRC, so it wouldn't be backed up (unmount it there first); $1"
+            # DECISION(unmounted-fs-stops-backup): a file system that the installed system doesn't
+            # mount stops the stick backup. Alternative: back up the rest, and list it.
+            # Default, not asked.
             die "$p ($fs) isn't mounted by the installed system, so it wouldn't be backed up; $1"
         done < <(parts_of "$d")
     done

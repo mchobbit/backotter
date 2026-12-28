@@ -88,6 +88,8 @@ fn parse_rest(rest: &str) -> Result<Sftp, String> {
         return Err(format!("{FORM}: it names no path"));
     }
     let (user, hostport) = match auth.rsplit_once('@') {
+        // DECISION(sftp-keys-only): sftp works with a key file only. Alternative: ask for a
+        // password. User, 2026-12-10.
         Some((u, _)) if u.contains(':') => {
             return Err(format!(
                 "{FORM}: a password goes in no address (bko-holt logs in with a key: --ssh-key FILE)"

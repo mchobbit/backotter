@@ -956,6 +956,8 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
         said.refuse(code::ESP, format!("Puppy: the ESP {} couldn't be read, so what boots this install isn't known", f.esp.as_ref().map(name).unwrap_or_default()));
     }
     if esp.get("read") == Some(&Value::Bool(true)) && esp.get("shim") != Some(&Value::Bool(true)) {
+        // DECISION(puppy-without-shim): Puppy without FrugalPup's shim on the ESP is refused at the
+        // dump. Alternative: back it up with a warning. User, 2026-12-12.
         said.refuse(code::NO_SHIM, format!("Puppy: the ESP {} has no {SHIM} (FrugalPup's shim for a fixed disk), which the NVRAM entry \"{NVRAM_LABEL}\" boots: restored, this install would get no NVRAM entry and boot nothing; put FrugalPup's UEFI boot files back on the ESP, then dump", f.esp.as_ref().map(name).unwrap_or_default()));
     }
     let psubdir = if m.live {

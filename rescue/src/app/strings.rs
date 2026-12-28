@@ -321,6 +321,8 @@ pub const PORT_NO_CABLE: &str = "no cable plugged in";
 pub const PORT_NO_ADDRESS: &str = "cable in, but no address yet";
 pub const PORT_UP: &str = "cable in, with an address";
 pub const PORT_UNKNOWN: &str = "can't tell";
+// DECISION(wired-network-only): the rescue stick has no Wi-Fi. Alternative: ship the firmware, and
+// a screen for the network's password. User, 2026-11-08.
 pub const NO_WIFI: &str = "Wi-Fi can't be used from the rescue stick.";
 pub const BTN_TRY_AGAIN: &str = "Try again";
 pub const BTN_SET_BY_HAND: &str = "Set by hand";

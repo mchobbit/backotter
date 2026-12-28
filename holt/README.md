@@ -1032,6 +1032,9 @@ toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
 --profile minimal`).  The other systems build with their own packaged Rust,
 1.85 or later.
 
+`testvm/list-decisions [NAME]` lists the design decisions marked in the
+source (`DECISION(name)`), of every program here.
+
 ## Tests
 
 On a Debian 13 machine (the tests say so and fail anywhere else):

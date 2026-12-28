@@ -301,6 +301,8 @@ impl Builder<'_> {
         if self.opts.new_machine && !encrypted {
             self.problems.push("--new-machine is for an encrypted Ubuntu Core: this one isn't, and boots on any machine as it is".into());
         }
+        // DECISION(ubuntu-core-new-machine): an encrypted Ubuntu Core starts in recover mode only
+        // with --new-machine. Alternative: do so by itself where the PC differs. User, 2026-11-14.
         if encrypted && self.opts.new_machine {
             match recover_system(sc) {
                 Ok((_, why)) => self.notes.push(format!(

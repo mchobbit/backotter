@@ -2777,6 +2777,9 @@ impl<'a> One<'a> {
         size: u64,
         shrink: u64,
     ) -> Result<(), Why> {
+        // DECISION(fit-spare-room): shrinking onto a smaller disk must leave 1 GiB or 5 % of the
+        // used space free, the larger. Alternative: 10 % and 2 GiB, as rescue-screens.md proposes.
+        // Default, not asked.
         let Some((used, free)) = self.usage(dev, c) else {
             let text = format!(
                 "--fit-largest: {dev} ({kind}) would shrink by {}, and the dump doesn't say how much of it is used, so there's no telling the data would still fit",

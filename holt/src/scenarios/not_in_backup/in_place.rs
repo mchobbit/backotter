@@ -152,30 +152,6 @@ fn an_unmounted_esp_without_files_beside_an_own_tree_is_not_refused() {
     }
 }
 
-/// On an ordinary system an unmounted NTFS is left as it was: the plan's note
-/// says that its partition is left empty, and nothing else is said of it.
-#[test]
-fn an_unmounted_ntfs_elsewhere_is_said_by_the_plan_alone() {
-    let t = machine("not-in-backup-ntfs", "", "");
-    data_disk(&t, "sdk", (8, 160), &mbr_disk(&ntfs()));
-    let v = run(&t, true, FakeRunner::default());
-    assert_eq!(warned(&v, "sdk1"), Vec::<String>::new());
-    let disks = [("sda", "vdc"), ("sdk", "vdd")];
-    let (on, args) = (itself(&t, &disks), in_place(&disks));
-    assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0);
-    let p = problems(&v, &on, &args, &["--accept-empty", "sdk1"]);
-    assert!(
-        p.iter()
-            .any(|p| p.text.starts_with("--accept-empty sdk1: "))
-    );
-    let notes = planned(&v).notes;
-    let notes: Vec<&String> = notes.iter().filter(|n| n.starts_with("sdk1")).collect();
-    assert_eq!(
-        notes,
-        ["sdk1: ntfs isn't restored by BackOtter; the partition is left empty"]
-    );
-}
-
 /// The system's own ESP isn't taken for another's, wherever it is mounted, or
 /// if it isn't, and whatever else is: a mounted ESP is then the one that the
 /// dump took for the system's.  Nothing is said to come back empty of it, by
@@ -535,7 +511,8 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
         let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
         assert_eq!(p.len(), 0, "{os}: {p:?}");
     }
-    // Elsewhere one that is open but not mounted has the note alone, as ever.
+    // Elsewhere one that is open but not mounted has its note, and where the dump
+    // doesn't say which luksFormat made it, the plan can't tell and asks.
     let t = machine("not-in-backup-luks", "", "");
     data_disk(&t, "sdk", (8, 160), &mbr_disk(&header(ID)));
     let dm = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
@@ -548,7 +525,8 @@ fn a_partition_in_luks_beside_an_own_tree_is_refused_by_its_container() {
     );
     let disks = [("sda", "vdc"), ("sdk", "vdd")];
     let p = only_copies(&v, &itself(&t, &disks), &in_place(&disks), &[]);
-    assert_eq!(p.len(), 0, "{p:?}");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
 }
 
 /// A FAT that has no volume ID can't be told on a target.  Where its place
@@ -601,5 +579,46 @@ fn a_fat_without_a_volume_id_is_asked_about_where_its_place_cannot_be_read() {
             [unread(&dev, &at, "/dev/vdc", &why, anew)],
             "{os}"
         );
+    }
+}
+
+/// `--only plan` says what the whole run would be refused for, and fails by it.
+#[test]
+fn only_plan_refuses_what_the_whole_run_would() {
+    use crate::load::{EXIT_OK, EXIT_PLAN_PROBLEMS};
+    let t = machine("not-in-backup-only-plan", "", "");
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x66, "mine")));
+    let v = run(&t, true, FakeRunner::default());
+    let disks = [("sda", "vdc"), ("sdk", "vdd")];
+    let (on, args) = (itself(&t, &disks), in_place(&disks));
+    let all = only_copies(&v, &on, &args, &[]);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(only_copies(&v, &on, &args, &["--only", "plan"]), all);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let plan = [&args[..], &["--only", "plan"]].concat();
+    let (code, text) = load(&v, &on, &plan);
+    assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+    for (t, more) in [
+        (&on, &["--accept-empty", "sdk1"][..]),
+        (&rescue(&["vdc", "vdd"]), &[]),
+    ] {
+        let (code, text) = load(&v, t, &[&plan[..], more].concat());
+        assert_eq!(code, EXIT_OK, "{text}");
+    }
+
+    // What bko-backup left out, too, which each disk that isn't blank is asked about for.
+    let mut v = v;
+    v.at_mut(&["storage"])
+        .unwrap()
+        .put("left_out", vec!["/data"]);
+    let owned = in_place(&disks);
+    let accept = ["--accept-empty", "sdk1"];
+    for (more, n) in [(&[][..], 3), (&accept[..], 2)] {
+        let all = only_copies(&v, &on, &owned, more);
+        assert_eq!(all.len(), n, "{all:?}");
+        let of_plan = [more, &["--only", "plan"]].concat();
+        assert_eq!(only_copies(&v, &on, &owned, &of_plan), all);
+        let (code, text) = load(&v, &on, &[&plan[..], more].concat());
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
     }
 }

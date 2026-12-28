@@ -629,8 +629,9 @@ live on.
   (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), where the backup has the
   image of a raw volume beside it; `--leave-out-disk` is the other way there.
   Where the volume group is on that system's own disk too, that way isn't
-  there, and an LV on the data disk whose files were mounted is refused as
-  well (`on_a_tied_lv`; the user, 2026-12-28).
+  there, and what was mounted on the data disk is refused as well: an LV, and
+  on KDE Linux, Tiny Hat and Ubuntu Core a plain partition or an md array too
+  (`on_a_tied_disk`; the user, 2026-12-28).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its
@@ -1393,8 +1394,14 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   than being a problem; `plan` says as what (see `assemble`).  Not a raw
   volume that load makes something on (a LUKS container, LVM, md, ZFS, a
   btrfs over other devices too): that is refused with it or without, and the
-  source must be dumped and backed up again (qubes.md).  One LV each
-  time; a name that isn't such an LV is a problem.  Also a boot area the
+  source must be dumped and backed up again (qubes.md).  One name each
+  time; one that answers for nothing is a problem.  Also what no backup has
+  and a target holds now (`only_copy`; only-copy-rule.md): `DEV`, a partition,
+  disk, array or LV by its name in the layout (`sda3`); a ZFS pool, one of its
+  devices, or a volume or dataset of it (with all below it); a partition,
+  array or container with content that only udev has a name for, which is
+  erased, with nothing made there; and a target that isn't blank (`/dev/vdb`),
+  for what bko-backup left out.  Also a boot area the
   dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
   a partition, or the whole source disk for boot code in none; the restore
   goes on without it, and `plan` says what is left to do.  A disk that
@@ -1443,7 +1450,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   partition of an md array there that nothing had mounted, is refused
   only in a restore in place, until `--accept-empty` names it or
   `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
-  and bko-stick-restore offer both.  So a disk
+  and bko-stick-restore offer both.  The rule behind these, for every kind of
+  device, for a ZFS pool's volumes and unmounted datasets, and for what only
+  udev has a name for (BitLocker, ReiserFS), is in only-copy-rule.md.  So a disk
   with raw volumes alone may be left out too.  Such a pool whose disk can't be left out, as it is on the system's
   own disk, wholly or with one device, is refused until `--accept-empty`
   names one of its devices.  SRC is the layout's name for it (`sdb`, or
@@ -2731,7 +2740,8 @@ btrfs geometry and features.
   f2fs, nilfs2, JFS (not with an external log), bcachefs (on one device,
   unencrypted), FAT and swap, and on the other systems their own (UFS/FFS,
   HAMMER2, BFS, ZFS).  NTFS and exFAT partitions, say a Windows install next
-  to Linux, are left empty, and `plan` says so;
+  to Linux, are left empty, and `plan` says so (and refuses to erase one that
+  nothing had mounted on its own disk, until `--accept-empty`);
 - multipath, dm-integrity and dm-verity devices;
 - a PCLinuxOS root on LUKS, LVM or md RAID (its nash image;
   docs/design/pclinuxos.md).

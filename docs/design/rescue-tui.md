@@ -2028,7 +2028,8 @@ mount that refuses every mount).
   plan`) show no target as erased.  bko-rescue plans with `--through
   plan`, which computes them; the fix in holt (`opts.only.filter(writes)`)
   would touch text mode's `--only plan` notes, so it is left for a
-  holt change of its own.
+  holt change of its own.  (Since 2026-12-28 `--only plan` does report the
+  `only_copy` problems of the run that it plans, and fails by them.)
 - **Found in the mocks:** sizes of three figures are `32.0 GB` and `20.0
   GB`, not `32 GB` and `20 GB`; the decision's plain transcript asks
   `[1, 2, o, b]` where every list asks `[1-2, ...]`; the overview's "has

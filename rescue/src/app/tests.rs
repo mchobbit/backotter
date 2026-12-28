@@ -1092,6 +1092,7 @@ impl Ui for Shots {
     }
     fn yes_no(&mut self, d: &Question) -> Answer<bool> {
         self.shot(d.chrome.title.as_str(), Dialog::question(d));
+        self.lists.push((d.chrome.title.as_str().to_string(), d.text.as_str().lines().map(str::to_string).collect()));
         self.inner.yes_no(d)
     }
     fn message(&mut self, d: &Message) -> Answer<()> {
@@ -4035,6 +4036,156 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
             assert_eq!(t.app.accept_empty, accepted);
             assert_eq!(t.app.accept_empty_part, if dev == "md0" { accepted } else { vec![] });
         }
+    }
+}
+
+/// A ZFS pool with what no backup has (`only_copy` with `datasets`, the one rule,
+/// 2026-12-28): one question that names each, and a yes accepts the pool's device.
+#[test]
+fn a_pools_volumes_and_unmounted_datasets_are_erased_only_on_a_yes() {
+    let vm = r#"{"code": "only_copy", "text": "ZFS pool rpool", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": null, "pool": "rpool", "guid": "7", "datasets": [{"name": "rpool/data/vm-100-disk-0", "kind": "volume", "bytes": 57344}]}"#;
+    let old = r#"{"code": "only_copy", "text": "ZFS pool rpool", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": "mount them", "pool": "rpool", "guid": "7", "datasets": [{"name": "rpool/ROOT/a", "kind": "filesystem", "bytes": 5900000}, {"name": "rpool/ROOT/b", "kind": "filesystem", "bytes": null}], "undated": true}"#;
+    let unread = old.replace(r#""undated": true"#, r#""unread": "sdb1 can't be read at byte 0""#);
+    let hid = old.replace(r#""bytes": null"#, r#""bytes": null, "hidden": true"#).replace("mount them", "mount them, with nothing over them");
+    let beside = |v: &str| v.replace(r#""guid": "7""#, r#""guid": "7", "beside": true"#).replace("mount them", "export the pool on the rescue stick");
+    let (shut, shut_vm) = (beside(old), beside(vm));
+    for (json, todo, says) in [
+        (vm, "Else stop here, and copy off what they hold.", ["A part of ZFS pool rpool is not in the backup (a backup has files, not volumes", "right now, and that is its only copy.", "say No and copy off what it holds.", "Not in the backup: rpool/data/vm-100-disk-0"]),
+        (old, "Else stop here: mount them and back up again, or", ["Parts of ZFS pool rpool are not in the backup (they were mounted nowhere when", "or one that an earlier restore made.", "say No and mount them and back up again,", "Not in the backup: rpool/ROOT/a, rpool/ROOT/b"]),
+        (&unread, "Else stop here: mount them", ["rpool/ROOT/a, rpool/ROOT/b", "It isn't known whether the pool is still on", "This may be their only copy.", "Restore ZFS pool rpool without"]),
+        (&hid, "Else stop here: mount them, with nothing over them", ["(they were mounted nowhere, or hidden by another mount, when", "Restore ZFS pool rpool", "with nothing over them and back up", "rpool/ROOT/b"]),
+        (&shut, "Else stop here: export the pool on the rescue stick and back up again", ["not in the backup (the rescue stick that made the backup hadn't opened this pool).", "say No and export the pool", "right now", "rpool/ROOT/b"]),
+        (&shut_vm, "Else stop here, and copy off", ["machine's disk, and the rescue stick that made the backup hadn't opened this pool).", "right now", "say No and copy off", "vm-100-disk-0"]),
+    ] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let q = one_spaced(&ui.whole("Erase what the backup lacks?", 0));
+            for s in says {
+                assert!(q.contains(s), "{s:?}: {q}");
+            }
+            let q = one_spaced(&ui.flat("Erase what the backup lacks?", 0));
+            assert!(q.contains("Enter: No | Esc: no"), "{q}");
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert!(help.contains(&one_spaced(todo)), "{help}");
+            let accepted = if yes { vec!["vda3"] } else { vec![] };
+            assert_eq!(t.app.accept_empty, accepted);
+            assert_eq!(t.app.accept_empty_part, accepted);
+        }
+    }
+}
+
+/// However many it has: what a yes does and the question come first, and then every
+/// name, in the question and not in the problem, where they'd be cut off.
+#[test]
+fn a_pools_many_volumes_cut_nothing_off_the_question() {
+    let all: Vec<String> = (0..300).map(|i| format!("rpool/data/vm-{i}-disk-0")).collect();
+    let sets: Vec<String> = all.iter().map(|n| format!(r#"{{"name": "{n}", "kind": "volume", "bytes": 57344}}"#)).collect();
+    let text = format!("ZFS pool rpool is on /dev/sdb3 right now, but no backup has its {}", all.join(", "));
+    let json = format!(r#"{{"code": "only_copy", "text": "{text}", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": null, "pool": "rpool", "guid": "7", "datasets": [{}]}}"#, sets.join(", "));
+    let p = plan::problem(&crate::json::parse(&json).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::No]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+    assert!(help.contains("it would erase 300 parts of ZFS pool rpool that aren't in the backup."), "{help}");
+    let q = one_spaced(&ui.whole("Erase what the backup lacks?", 0));
+    let ask = q.find("Restore ZFS pool rpool without what they hold?").unwrap();
+    assert!(q.find("If you go on, the restore erases the pool").unwrap() < ask, "{q}");
+    let names = q.replace(' ', "");
+    for n in &all {
+        assert!(names.contains(n), "{n}: {q}");
+    }
+    assert!(ask < q.find("Not in the backup: rpool/data/vm-0-disk-0,").unwrap(), "{q}");
+}
+
+/// An md array whose partitions were mounted, on a system whose backup is its own
+/// partitions only: mounting them is no way to keep them.
+#[test]
+fn an_arrays_mounted_partitions_apart_have_their_own_words() {
+    let json = r#"{"code": "only_copy", "text": "x", "dev": "md0", "target": "sdb", "type": "linux_raid_member", "mount": "", "why": "own_tree", "way": null, "partitions": ["md0p1 (ext4, mounted at /media/mine)"]}"#;
+    let p = plan::problem(&crate::json::parse(json).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::No]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let q = one_spaced(&ui.whole("Erase what the backup lacks?", 0));
+    assert!(q.contains("isn't the system's own, and the backup holds only what is"), "{q}");
+    assert!(q.contains("or back it up another way") && !q.contains("mounted nowhere") && !q.contains("mount it and"), "{q}");
+    let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+    assert!(help.contains(&one_spaced(s::MD_PARTITIONS_APART_TODO)), "{help}");
+}
+
+/// What bko-holt knows by its name alone (BitLocker, ReiserFS): nothing is made in
+/// its place, and mounting it isn't the way to keep it.
+#[test]
+fn what_bko_holt_does_not_recognise_is_erased_only_on_a_yes() {
+    let json = r#"{"code": "only_copy", "text": "x", "dev": "sda3", "target": "sdb", "type": "BitLocker", "mount": "", "why": "unmounted", "way": null, "unrecognised": true}"#;
+    let maybe = json.replace(r#""unrecognised""#, r#""undated": true, "unrecognised""#);
+    let unread = json.replace(r#""unrecognised""#, r#""unread": "sdb3 can't be read at byte 0", "unrecognised""#);
+    for (json, says) in [
+        (json, "right now, and that is its only copy."),
+        (&maybe, "right now, and this may be its only copy."),
+        (&unread, "sdb3 can't be read at byte 0.  This may be its only copy."),
+    ] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+            for s in ["sda3 (BitLocker) held something that bko-holt doesn't recognise, and nothing had it mounted or open", &one_spaced(says), "erases it and puts nothing of it back", "Enter: No | Esc: no"] {
+                assert!(q.contains(s), "{s:?}: {q}");
+            }
+            assert!(!q.contains("anew"), "{q}");
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            let todo = if p.unread.is_some() { s::UNREAD_TODO } else { s::UNMADE_CONTENT_TODO };
+            assert!(help.contains(&one_spaced(todo)), "{help}");
+            let accepted = if yes { vec!["sda3"] } else { vec![] };
+            assert_eq!(t.app.accept_empty, accepted);
+            assert_eq!(t.app.accept_empty_gone, accepted);
+        }
+    }
+    // One that was mounted, where a backup is of the system's own partitions.
+    let own = json.replace(r#""unmounted""#, r#""own_tree""#);
+    let p = plan::problem(&crate::json::parse(&own).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let q = one_spaced(&ui.whole("Erase its only copy?", 0));
+    for s in ["doesn't recognise. A backup of this system holds the system's own partitions only, and sda3 isn't one of them,", "puts nothing of it back"] {
+        assert!(q.contains(s), "{s:?}: {q}");
+    }
+    assert!(!q.contains("anew") && !q.contains("nothing had it mounted"), "{q}");
+    let mut seen = t.app.changes(&plan::Plan::default());
+    seen.retain(|c| c.contains("sda3"));
+    assert_eq!(seen, ["sda3 is erased: what is on it isn't in the backup."]);
+}
+
+/// An NTFS or exFAT (the user, 2026-12-28) isn't made anew either, and nothing says to
+/// mount it.
+#[test]
+fn what_backotter_does_not_restore_is_erased_only_on_a_yes() {
+    let json = r#"{"code": "only_copy", "text": "x", "dev": "sda3", "target": "sdb", "type": "ntfs", "mount": "", "why": "unmounted", "way": null, "left_empty": true}"#;
+    let maybe = json.replace(r#""left_empty""#, r#""undated": true, "left_empty""#);
+    for (json, says) in [(json, "right now, and that is its only copy."), (&maybe, "Something like that is on")] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        let mut t = disks_t("app-lovelace", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+        ui.done();
+        let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+        for s in ["sda3 (ntfs) is a filesystem that BackOtter doesn't restore, and nothing had it mounted or open", says, "erases it and puts nothing of it back", "copy off what it holds"] {
+            assert!(q.contains(s), "{s:?}: {q}");
+        }
+        assert!(!q.contains("anew") && !q.contains("recognise") && !q.contains("mount it"), "{q}");
+        assert_eq!(t.app.accept_empty_gone, ["sda3"]);
     }
 }
 

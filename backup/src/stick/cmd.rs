@@ -31,7 +31,7 @@
 //!   the run's result stays as it was.
 
 use super::find::{self, Ask, Choice, Level, Stick};
-use super::{Media, Outcome, ToWrite, update};
+use super::{MACHINES, Media, Outcome, STICK_JSON, ToWrite, update};
 use crate::exit::{Exit, Stop};
 use crate::run::report::Report;
 use crate::run::{Host, Start};
@@ -39,11 +39,6 @@ use crate::rustic::Snapshot;
 use crate::state::{self, State};
 use bko_holt::json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// The shipped files a repaired partition gets again
-/// (stick/config-partition/).
-pub const SETTINGS: &str = include_str!("../../../stick/config-partition/settings.json");
-pub const README: &str = include_str!("../../../stick/config-partition/README.txt");
 
 fn failed(code: &'static str, why: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, why.to_string())
@@ -678,11 +673,16 @@ pub fn repair_with(
         .map_err(|e| failed("repair_failed", format!("{dev}, made again, {}", e.text)))?;
     rep.say(&format!(
         "{dev} made again: {} with stick_id {}; the next backup writes this machine's system.json to it (other machines' and the stick backup's bin/ are gone)",
-        super::STICK_JSON,
+        STICK_JSON,
         s.stick_id.as_deref().unwrap_or("null")
     ));
     Ok(())
 }
+
+/// The shipped files a repaired partition gets again
+/// (stick/config-partition/).
+pub const SETTINGS: &str = include_str!("../../../stick/config-partition/settings.json");
+pub const README: &str = include_str!("../../../stick/config-partition/README.txt");
 
 /// What `rewrite_stick_json` came to.
 enum Rewritten {
@@ -709,71 +709,67 @@ fn rewrite_stick_json(
     stop: Option<&AtomicBool>,
     rep: &mut Report,
 ) -> Result<Rewritten, Stop> {
+    // autorewritten
     let dev = &s.config_dev;
     // fsck may just have made it readable.
     let id = find::any_stick_id(m.sys(), dev).or_else(|| s.stick_id.clone());
     if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
-        return Err(Stop::new(
-            Exit::Failed,
+        return Err(failed(
             "interrupted",
-            format!("{dev}: stopped before {} was written", super::STICK_JSON),
+            format!("{dev}: stopped before {STICK_JSON} was written"),
         ));
     }
     find::again(m, s, Level::Repair)?;
     let at = m.mount(dev, true).map_err(|e| failed("mount_failed", e))?;
     let wrote = super::write::put_stick_json(m, &at, &stick_json(s, id.as_deref()));
     let off = m.unmount();
-    let sj = super::STICK_JSON;
-    let bad = |e: String| failed("repair_failed", format!("{dev}: {sj}: {e}"));
-    match (&wrote, off) {
-        (_, Ok(())) => {}
-        (Ok(()), Err(e)) => {
-            return Err(bad(format!("written, but the partition: {e}")));
-        }
-        (Err(w), Err(e)) => return Err(bad(format!("{w}; then the partition: {e}"))),
+    let bad = |e: String| failed("repair_failed", format!("{dev}: {STICK_JSON}: {e}"));
+    if let Err(off) = off {
+        return Err(bad(match wrote {
+            Ok(()) => format!("written, but the partition: {off}"),
+            Err(e) => format!("{e}; then the partition: {off}"),
+        }));
     }
-    let now = find::read_config(m.sys(), dev, &s.marker);
-    match (wrote, now) {
-        (Ok(()), Ok(now)) if now == id => {}
-        (Err(e), Ok(now)) if now == id => {
+    // Read back whether the write failed or not: what is there decides.
+    let not = match (wrote, find::read_config(m.sys(), dev, &s.marker)) {
+        (Ok(()), Ok(there)) if there == id => {
+            rep.say(&format!(
+                "{dev}: only {STICK_JSON} was bad: written again with stick_id {}; every other file on the partition was left as it is",
+                id.as_deref()
+                    .unwrap_or("null (the next write to the stick gives it a new one)")
+            ));
+            return Ok(Rewritten::Done);
+        }
+        (Err(e), Ok(there)) if there == id => {
             return Err(bad(format!(
                 "the new one is there, but may not be on the stick yet ({e}): run `bko-backup stick repair` again"
             )));
         }
-        (Err(e), _) => {
-            let room = if e.kind() == std::io::ErrorKind::StorageFull {
-                format!(
-                    " (the partition is full: to keep what is on it, mount it, delete what you can spare, {}/*/{}/ or {}/ say, and run `bko-backup stick repair` again)",
-                    super::MACHINES,
-                    super::write::LOGS,
-                    super::REPORTS
-                )
-            } else {
-                String::new()
-            };
-            return Ok(Rewritten::Not(format!(
-                "only {sj} is bad, but a new one couldn't be written: {e}{room}"
-            )));
-        }
-        (Ok(()), Err(e)) => {
-            return Ok(Rewritten::Not(format!(
-                "only {sj} was bad, but the new one doesn't read back: it {}",
-                e.text
-            )));
-        }
-        (Ok(()), Ok(_)) => {
-            return Ok(Rewritten::Not(format!(
-                "only {sj} was bad, but the new one doesn't read back: its stick_id isn't what was written"
-            )));
-        }
+        (Err(e), _) => format!(
+            "only {STICK_JSON} is bad, but a new one couldn't be written: {e}{}",
+            how_to_make_room(&e)
+        ),
+        (Ok(()), Err(e)) => format!(
+            "only {STICK_JSON} was bad, but the new one doesn't read back: it {}",
+            e.text
+        ),
+        (Ok(()), Ok(_)) => format!(
+            "only {STICK_JSON} was bad, but the new one doesn't read back: its stick_id isn't what was written"
+        ),
+    };
+    Ok(Rewritten::Not(not))
+}
+
+/// What to add to E, a failed write, when all it needs is room.
+fn how_to_make_room(e: &std::io::Error) -> String {
+    if e.kind() != std::io::ErrorKind::StorageFull {
+        return String::new();
     }
-    rep.say(&format!(
-        "{dev}: only {} was bad: written again with stick_id {}; every other file on the partition was left as it is",
-        super::STICK_JSON,
-        id.as_deref()
-            .unwrap_or("null (the next write to the stick gives it a new one)")
-    ));
-    Ok(Rewritten::Done)
+    format!(
+        " (the partition is full: to keep what is on it, mount it, delete what you can spare, {MACHINES}/*/{}/ or {}/ say, and run `bko-backup stick repair` again)",
+        super::write::LOGS,
+        super::REPORTS
+    )
 }
 
 /// A `stick.json` for S's image, its `stick_id` ID.
@@ -782,7 +778,7 @@ fn stick_json(s: &Stick, id: Option<&str>) -> Value {
         .set("format", "backotter-stick")
         .set("schema", 1u64)
         .set("image_id", s.marker.image_id.as_str())
-        .set("stick_id", id.map_or(Value::Null, |i| Value::Str(i.into())))
+        .set("stick_id", id.map_or(Value::Null, Value::from))
         .build()
 }
 
@@ -790,19 +786,23 @@ fn stick_json(s: &Stick, id: Option<&str>) -> Value {
 /// `stick.json` (image S's, its `stick_id` kept), the shipped
 /// `settings.json` and `README.txt`.
 fn fill(at: &std::path::Path, s: &Stick) -> std::io::Result<()> {
-    let sj = stick_json(s, s.stick_id.as_deref());
-    std::fs::create_dir_all(at.join(super::MACHINES))?;
-    for (p, b) in [
-        (super::STICK_JSON, sj.pretty()),
-        ("backotter/settings.json", SETTINGS.to_string()),
-        ("README.txt", README.to_string()),
+    // autorewritten
+    use std::fs::File;
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(at.join(MACHINES))?;
+    let stick_json = stick_json(s, s.stick_id.as_deref()).pretty();
+    for (path, text) in [
+        (STICK_JSON, stick_json.as_str()),
+        ("backotter/settings.json", SETTINGS),
+        ("README.txt", README),
     ] {
-        let mut f = std::fs::File::create(at.join(p))?;
-        std::io::Write::write_all(&mut f, b.as_bytes())?;
-        f.sync_all()?;
+        let mut file = File::create(at.join(path))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
     }
-    std::fs::File::open(at.join(super::DIR))?.sync_all()?;
-    std::fs::File::open(at)?.sync_all()
+    File::open(at.join(super::DIR))?.sync_all()?;
+    File::open(at)?.sync_all()
 }
 
 #[cfg(test)]

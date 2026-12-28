@@ -20,7 +20,7 @@ Totals: 45 ignored audit tests. By status: held 4, needs-BSD 13, needs-owner 0, 
 | other-3 | `other::geli::tests::key_files_of_a_provider_only_fstab_lists` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | other-4 | `other::freebsd::tests::a_data_mount_the_dump_cannot_resolve_is_not_dropped` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | other-5 | `other::geli::tests::geli_on_a_whole_disk_is_recorded_and_remade` | unbootable | A18 | needs-BSD | a BSD host or guest |
-| r2bsd-1 | `load::commands::tests::audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout` | unbootable | A18 | needs-BSD | a BSD host or guest; checked from code only |
+| r2bsd-1 | `load::commands::tests::audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout` | unbootable | A18 | fixed on fix/bsd-night-z | passes, no longer ignored |
 | r2bsd-2 | `other::load::tests::audit_r2bsd_2_an_imaged_esps_fallback_loader_is_not_overwritten` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-3 | `other::labelled::tests::audit_r2bsd_3_openbsd_on_gpt_is_refused_or_planned_on_real_nodes` | unbootable | A18 | needs-BSD | a BSD host or guest |
 | r2bsd-4 | `other::load::tests::audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node` | unbootable | A18 | needs-BSD | a BSD host or guest |

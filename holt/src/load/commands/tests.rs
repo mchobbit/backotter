@@ -20690,7 +20690,6 @@ fn an_opal_segment_is_not_remade_as_software_luks_silently() {
 /// /dev/label/*) is on a partition of the layout as much as one it names by
 /// the partition: load makes the pool, and doesn't refuse the dump.
 #[test]
-#[ignore = "r2bsd-1: a FreeBSD pool vdev named by label or id is refused"]
 fn audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout() {
     let j = corpus_json("freebsd14");
     assert!(
@@ -20711,6 +20710,7 @@ fn audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout() {
         "/dev/gptid/bc000000-0000-4000-8000-000000000004",
         "/dev/diskid/DISK-BKOIDENT1p3",
         "/dev/label/zdisk",
+        "/dev/vtbd0p3.nop",
     ] {
         let mut v = crate::json::parse(&j.replace("/dev/vtbd0p3", path)).unwrap();
         at_mut(&mut v, &["storage", "disks", "0"]).put("serial", "BKOIDENT1");

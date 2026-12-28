@@ -392,6 +392,49 @@ pub fn resolve(
     None
 }
 
+/// The device of the layout that DEV, a name GEOM gives one beside its own
+/// (without /dev/), is: gpt/LABEL, gptid/UUID, label/NAME (glabel),
+/// diskid/DISK-SERIAL with what follows it for a partition, each a GELI
+/// provider's too with .eli; and X.nop (gnop) is X, as gnop keeps nothing on
+/// the disk.  `zpool status` names a pool's devices so where the pool was
+/// made or last imported by them.  None where no device has the name, or two
+/// have it.
+pub(crate) fn layout_dev(layout: &crate::load::layout::Layout, dev: &str) -> Option<String> {
+    let here = |n: String| layout.device(&n).is_some().then_some(n);
+    if let Some(x) = dev.strip_suffix(".eli") {
+        return here(format!("{}.eli", layout_dev(layout, x)?));
+    }
+    if let Some(x) = dev.strip_suffix(".nop") {
+        return here(x.to_string()).or_else(|| layout_dev(layout, x));
+    }
+    let disks = layout.arr(&["storage", "disks"]);
+    let mut found: Vec<String> = Vec::new();
+    if dev.starts_with("diskid/") {
+        for d in disks {
+            let node = d.get_str("serial").and_then(|x| glabel_node("diskid/", format!("DISK-{x}").as_bytes()));
+            let rest = node.and_then(|n| dev.strip_prefix(&n).map(str::to_string));
+            found.extend(rest.zip(d.get_str("name")).and_then(|(r, n)| here(format!("{n}{r}"))));
+        }
+    } else {
+        let (class, _) = dev.split_once('/')?;
+        for p in disks.iter().flat_map(|d| d.arr_at(&["partitions"])) {
+            let node = match class {
+                "gpt" => p.get_str("partlabel").and_then(gpt_node),
+                "gptid" => p.get_str("uuid").map(|u| format!("gptid/{}", u.to_ascii_lowercase())),
+                "label" => p.get_str("glabel").and_then(|l| glabel_node("label/", l.as_bytes())),
+                _ => None,
+            };
+            if node.as_deref() == Some(dev) {
+                found.extend(p.get_str("name").map(str::to_string));
+            }
+        }
+    }
+    match &found[..] {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
 /// The disks a FreeBSD dump keeps for --only-disk ONLY and --exclude-disk
 /// EXCLUDE: as Linux's (`crate::report::choose_disks`), of the disks
 /// kern.disks lists, named by kernel name, /dev path or serial (diskinfo's

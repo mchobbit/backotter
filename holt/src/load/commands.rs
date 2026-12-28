@@ -1505,6 +1505,9 @@ impl Names<'_> {
                 }
             }
         }
+        if crate::other::Family::of_layout(&self.layout.v) == Some(crate::other::Family::FreeBsd) {
+            return crate::other::freebsd::layout_dev(self.layout, tail);
+        }
         None
     }
 }

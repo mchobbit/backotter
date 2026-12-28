@@ -46,6 +46,7 @@ pub(crate) fn loader_device_partuuid(sys: &Sys) -> Option<String> {
     var_utf16(sys, "LoaderDevicePartUUID", LOADER).map(|id| id.to_lowercase())
 }
 
+/// One step of a device path.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Node {
     Pci {
@@ -80,7 +81,9 @@ pub(crate) enum Node {
         partition: u32,
         start: u64,
         size: u64,
+        /// A GPT partition's GUID, or an MBR disk's signature in 8 hex digits.
         signature: String,
+        /// The partition table: 1 is MBR, 2 is GPT.
         format: u8,
     },
     CdRom {
@@ -103,16 +106,86 @@ pub(crate) enum Node {
     },
 }
 
+/// The ACPI ids (`Node::Acpi`'s `hid`) of a PCI and a PCI Express root bridge,
+/// PNP0A03 and PNP0A08.
+const PCI_ROOT: u32 = 0x0a03_41d0;
+const PCIE_ROOT: u32 = 0x0a08_41d0;
+
 impl Node {
+    /// The node of KIND and SUBTYPE that holds DATA.  What a node too short
+    /// for its kind lacks is 0 or empty.
+    fn new(kind: u8, subtype: u8, data: &[u8]) -> Self {
+        // autorewritten
+        match (kind, subtype) {
+            (1, 1) => Self::Pci {
+                function: u8_at(data, 0),
+                device: u8_at(data, 1),
+            },
+            (2, 1) => Self::Acpi {
+                hid: le32(data, 0),
+                uid: le32(data, 4),
+            },
+            (3, 0x02) => Self::Scsi {
+                target: le16(data, 0),
+                lun: le16(data, 2),
+            },
+            (3, 0x05) => Self::Usb {
+                port: u8_at(data, 0),
+                interface: u8_at(data, 1),
+            },
+            (3, 0x0b) => Self::Mac,
+            (3, 0x0c) => Self::Ipv4,
+            (3, 0x0d) => Self::Ipv6,
+            (3, 0x12) => Self::Sata {
+                port: le16(data, 0),
+                multiplier: le16(data, 2),
+                lun: le16(data, 4),
+            },
+            (3, 0x17) => Self::Nvme {
+                namespace: le32(data, 0),
+            },
+            (3, 0x18) => Self::Uri(String::from_utf8_lossy(data).into_owned()),
+            (4, 1) => Self::HardDrive {
+                partition: le32(data, 0),
+                start: le64(data, 4),
+                size: le64(data, 12),
+                // The signature's own type, which needn't fit the table's.
+                signature: match u8_at(data, 37) {
+                    1 => format!("{:08x}", le32(data, 20)),
+                    2 => guid(sub(data, 20, 16)),
+                    _ => String::new(),
+                },
+                format: u8_at(data, 36),
+            },
+            (4, 2) => Self::CdRom {
+                entry: le32(data, 0),
+            },
+            (4, 4) => Self::File(utf16le(data)),
+            (4, 6) => Self::FvFile(guid(data)),
+            (4, 7) => Self::Fv(guid(data)),
+            // Not the UEFI spec's list: its media vendor node is (4, 3), an
+            // `Other` here, and its (3, 4) is IEEE 1394 (RustAudit1 H3-08).
+            (1 | 3, 4) | (1 | 3 | 4, 0x0a) => Self::Vendor {
+                kind,
+                guid: guid(data),
+            },
+            (5, 1) => Self::Bbs {
+                device_type: le16(data, 0),
+                // The node's text isn't read: dumps have always had it empty.
+                description: String::new(),
+            },
+            _ => Self::Other { kind, subtype },
+        }
+    }
+
+    /// The node as the UEFI spec writes device paths, or nearly.
     pub(crate) fn text(&self) -> String {
+        // autorewritten
         match self {
             Self::Pci { device, function } => format!("Pci(0x{device:x},0x{function:x})"),
+            Self::Acpi { hid: PCI_ROOT, uid } => format!("PciRoot(0x{uid:x})"),
             Self::Acpi {
-                hid: 0x0a03_41d0,
-                uid,
-            } => format!("PciRoot(0x{uid:x})"),
-            Self::Acpi {
-                hid: 0x0a08_41d0,
+                hid: PCIE_ROOT,
                 uid,
             } => format!("PcieRoot(0x{uid:x})"),
             Self::Acpi { hid, uid } => format!("Acpi(0x{hid:08x},0x{uid:x})"),
@@ -127,7 +200,7 @@ impl Node {
             Self::Mac => "MAC()".into(),
             Self::Ipv4 => "IPv4()".into(),
             Self::Ipv6 => "IPv6()".into(),
-            Self::Uri(u) => format!("Uri({u})"),
+            Self::Uri(uri) => format!("Uri({uri})"),
             Self::HardDrive {
                 partition,
                 start,
@@ -135,26 +208,26 @@ impl Node {
                 signature,
                 format,
             } => {
-                let f = match format {
+                let table = match format {
                     1 => "MBR",
                     2 => "GPT",
                     _ => "?",
                 };
-                format!("HD({partition},{f},{signature},0x{start:x},0x{size:x})")
+                format!("HD({partition},{table},{signature},0x{start:x},0x{size:x})")
             }
             Self::CdRom { entry } => format!("CDROM(0x{entry:x})"),
-            Self::File(p) => format!("File({p})"),
-            Self::FvFile(g) => format!("FvFile({g})"),
-            Self::Fv(g) => format!("Fv({g})"),
-            Self::Vendor { kind, guid } => format!(
-                "Ven{}({guid})",
-                match kind {
+            Self::File(path) => format!("File({path})"),
+            Self::FvFile(guid) => format!("FvFile({guid})"),
+            Self::Fv(guid) => format!("Fv({guid})"),
+            Self::Vendor { kind, guid } => {
+                let kind = match kind {
                     1 => "Hw",
                     3 => "Msg",
                     4 => "Media",
                     _ => "",
-                }
-            ),
+                };
+                format!("Ven{kind}({guid})")
+            }
             Self::Bbs {
                 device_type,
                 description,
@@ -167,91 +240,28 @@ impl Node {
 /// The device paths in a load option's `FilePathList` (usually one; some
 /// firmware writes a vendor path before the real one).
 pub(crate) fn parse_device_paths(b: &[u8]) -> Vec<Vec<Node>> {
+    // autorewritten
     let mut paths = Vec::new();
-    let mut cur = Vec::new();
-    let mut i = 0;
-    while i + 4 <= b.len() {
-        let (t, st, len) = (b[i], b[i + 1], le16(b, i + 2) as usize);
-        if len < 4 || i + len > b.len() {
+    let mut path = Vec::new();
+    let mut rest = b;
+    // Each node: its kind, its subtype, its length (these 4 bytes too), data.
+    while let [kind, subtype, len_low, len_high, ..] = *rest {
+        let len = usize::from(u16::from_le_bytes([len_low, len_high]));
+        // A length under 4 or past the end: the nodes before it still count.
+        let Some(data) = rest.get(4..len) else {
             break;
+        };
+        rest = &rest[len..];
+        if kind != 0x7f {
+            path.push(Node::new(kind, subtype, data));
+        } else if !path.is_empty() {
+            // The end of this instance (subtype 0x01) or of the whole path
+            // (0xff): either way another path may follow.
+            paths.push(std::mem::take(&mut path));
         }
-        let d = &b[i + 4..i + len];
-        if t == 0x7f {
-            if !cur.is_empty() {
-                paths.push(std::mem::take(&mut cur));
-            }
-            // End of this instance (0x01) or of the whole path (0xff): either
-            // way another path may follow.
-            let _ = st;
-            i += len;
-            continue;
-        }
-        cur.push(match (t, st) {
-            (1, 1) => Node::Pci {
-                function: u8_at(d, 0),
-                device: u8_at(d, 1),
-            },
-            (2, 1) => Node::Acpi {
-                hid: le32(d, 0),
-                uid: le32(d, 4),
-            },
-            (3, 2) => Node::Scsi {
-                target: le16(d, 0),
-                lun: le16(d, 2),
-            },
-            (3, 5) => Node::Usb {
-                port: u8_at(d, 0),
-                interface: u8_at(d, 1),
-            },
-            (3, 0x12) => Node::Sata {
-                port: le16(d, 0),
-                multiplier: le16(d, 2),
-                lun: le16(d, 4),
-            },
-            (3, 0x17) => Node::Nvme {
-                namespace: le32(d, 0),
-            },
-            (3, 0x0b) => Node::Mac,
-            (3, 0x0c) => Node::Ipv4,
-            (3, 0x0d) => Node::Ipv6,
-            (3, 0x18) => Node::Uri(String::from_utf8_lossy(d).into_owned()),
-            (4, 1) => {
-                let format = u8_at(d, 36);
-                let sig_type = u8_at(d, 37);
-                let signature = match sig_type {
-                    1 => format!("{:08x}", le32(d, 20)),
-                    2 => guid(sub(d, 20, 16)),
-                    _ => String::new(),
-                };
-                Node::HardDrive {
-                    partition: le32(d, 0),
-                    start: le64(d, 4),
-                    size: le64(d, 12),
-                    signature,
-                    format,
-                }
-            }
-            (4, 2) => Node::CdRom { entry: le32(d, 0) },
-            (4, 4) => Node::File(utf16le(d)),
-            (4, 6) => Node::FvFile(guid(d)),
-            (4, 7) => Node::Fv(guid(d)),
-            (1 | 3 | 4, 4 | 0x0a) if (t, st) != (4, 4) => Node::Vendor {
-                kind: t,
-                guid: guid(d),
-            },
-            (5, 1) => Node::Bbs {
-                device_type: le16(d, 0),
-                description: crate::bytes::cstr(sub(d, 4, d.len())),
-            },
-            _ => Node::Other {
-                kind: t,
-                subtype: st,
-            },
-        });
-        i += len;
     }
-    if !cur.is_empty() {
-        paths.push(cur);
+    if !path.is_empty() {
+        paths.push(path);
     }
     paths
 }

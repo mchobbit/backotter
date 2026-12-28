@@ -258,7 +258,7 @@ pub(super) struct Counter {
     /// The set that names are from, and which of the directories had one.
     set: Option<(u32, BTreeSet<Vec<u8>>)>,
     /// `Names::sets`, of those before it.
-    sets: BTreeMap<Vec<String>, u64>,
+    sets: BTreeMap<BTreeSet<Vec<u8>>, u64>,
 }
 
 fn text(dir: &[u8]) -> String {
@@ -278,52 +278,60 @@ impl Counter {
         }
     }
 
-    /// The deepest of the directories that NAME is below.
-    fn dir<'n>(&self, name: &'n [u8]) -> &'n [u8] {
+    /// The deepest of the directories that NAME is below, and NAME from there.
+    fn split<'n>(&self, name: &'n [u8]) -> (&'n [u8], &'n [u8]) {
         let mut dir = name;
-        while let Some(i) = dir.iter().rposition(|&b| b == b'/') {
-            dir = &dir[..i];
+        while let Some(slash) = dir.iter().rposition(|&b| b == b'/') {
+            dir = &dir[..slash];
             if self.dirs.contains_key(dir) {
-                return dir;
+                return (dir, &name[slash + 1..]);
             }
         }
-        b""
+        (b"", name)
     }
 
     /// A name of SET, whose names come one after the other; `None` for a big file.
     pub(super) fn add(&mut self, name: &[u8], set: Option<u32>) {
+        // autorewritten
         if name.is_empty() {
             return;
         }
-        let dir = self.dir(name);
+        let (dir, rest) = self.split(name);
         if let Some(set) = set {
             self.in_set(set, dir);
         }
         // mkfs makes it, not a user.
-        let rest = &name[dir.len()..];
-        let made = rest.strip_prefix(b"/").unwrap_or(rest) == b"lost+found";
-        if let Some(n) = self.dirs.get_mut(dir).filter(|_| !made) {
+        if rest == b"lost+found" {
+            return;
+        }
+        if let Some(n) = self.dirs.get_mut(dir) {
             n.all += 1;
             n.big += u64::from(set.is_none());
         }
     }
 
+    /// SET has a name of DIR.  A set is over, and counts, when another begins.
     fn in_set(&mut self, set: u32, dir: &[u8]) {
-        if self.set.as_ref().is_none_or(|(n, _)| *n != set) {
-            let before = self.set.replace((set, BTreeSet::new()));
-            if let Some((_, dirs)) = before {
-                let dirs = dirs.iter().map(|d| text(d)).collect();
-                *self.sets.entry(dirs).or_default() += 1;
+        // autorewritten
+        match &mut self.set {
+            Some((now, dirs)) if *now == set => {
+                // Nearly every name is of a directory that is in it already.
+                if !dirs.contains(dir) {
+                    dirs.insert(dir.to_vec());
+                }
             }
-        }
-        if let Some((_, dirs)) = self.set.as_mut().filter(|(_, d)| !d.contains(dir)) {
-            dirs.insert(dir.to_vec());
+            _ => {
+                let begun = (set, BTreeSet::from([dir.to_vec()]));
+                if let Some((_, dirs)) = self.set.replace(begun) {
+                    *self.sets.entry(dirs).or_default() += 1;
+                }
+            }
         }
     }
 
     /// The big file NAME takes BYTES.  Only for the first of its names.
     pub(super) fn room(&mut self, name: &[u8], bytes: u64) {
-        let dir = self.dir(name);
+        let (dir, _) = self.split(name);
         if let Some(n) = self.dirs.get_mut(dir) {
             n.bytes = n.bytes.saturating_add(bytes);
         }
@@ -331,14 +339,16 @@ impl Counter {
 
     /// All that is counted, into NAMES.
     pub(super) fn done(self, names: &mut Names) {
-        let some = |of: fn(&Count) -> u64| {
-            let all = self.dirs.iter().map(move |(d, n)| (text(d), of(n)));
-            all.filter(|(_, n)| *n > 0).collect()
-        };
-        names.bigs = some(|n| n.big);
-        names.big_bytes = some(|n| n.bytes);
-        names.below = self.dirs.iter().map(|(d, n)| (text(d), n.all)).collect();
-        names.sets = self.sets;
+        // autorewritten
+        let each = |of: fn(&Count) -> u64| self.dirs.iter().map(move |(d, n)| (text(d), of(n)));
+        let some = |(_, n): &(String, u64)| *n > 0;
+        names.below = each(|n| n.all).collect();
+        names.bigs = each(|n| n.big).filter(some).collect();
+        names.big_bytes = each(|n| n.bytes).filter(some).collect();
+        let sets = self.sets.iter();
+        names.sets = sets
+            .map(|(dirs, n)| (dirs.iter().map(|d| text(d)).collect(), *n))
+            .collect();
     }
 }
 

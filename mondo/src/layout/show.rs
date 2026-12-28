@@ -261,33 +261,62 @@ fn wrap(out: &mut dyn Write, first: &str, rest: &str, text: &str) -> io::Result<
     broken(out, first, rest, text.split(' '))
 }
 
-/// As `wrap`, but only between the WORDS.
+/// As `wrap`, but only between the WORDS.  An empty one is one more space
+/// before the next: there are two after a sentence.
 fn broken<'a>(
     out: &mut dyn Write,
     first: &str,
     rest: &str,
     words: impl Iterator<Item = &'a str>,
 ) -> io::Result<()> {
+    // autorewritten
     let mut line = first.to_string();
-    // The spaces before the next word: two after a sentence.
-    let (mut empty, mut gap) = (true, 0);
+    // Whether LINE has a word yet: a line has at least one, however long, and
+    // no spaces before its first.
+    let mut begun = false;
+    let mut spaces = 0;
     for word in words {
         if word.is_empty() {
-            gap += 1;
+            spaces += 1;
             continue;
         }
-        if !empty && line.chars().count() + 1 + gap + word.chars().count() > WIDTH {
+        if begun && line.chars().count() + spaces + word.chars().count() > WIDTH {
             writeln!(out, "{}", line.trim_end())?;
             line = rest.into();
-            empty = true;
+            begun = false;
         }
-        if !empty {
-            line.push_str(&" ".repeat(1 + gap));
+        if begun {
+            line.extend(std::iter::repeat_n(' ', spaces));
         }
         line.push_str(word);
-        (empty, gap) = (false, 0);
+        begun = true;
+        spaces = 1;
     }
     writeln!(out, "{}", line.trim_end())
+}
+
+/// ROWS with their columns under each other, the sizes to the right.  The
+/// UUIDs come on lines of their own where one row would be too long.
+fn table_of(rows: &[[String; 6]], out: &mut dyn Write) -> io::Result<()> {
+    // autorewritten
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
+    let widths: [usize; 6] = std::array::from_fn(width);
+    let apart = widths.iter().map(|w| 2 + w).sum::<usize>() > WIDTH;
+    let [names, sizes, kinds, systems, places, _] = widths;
+    for [name, size, kind, fs, files, uuid] in rows {
+        let mut line = format!(
+            "  {name:names$}  {size:>sizes$}  {kind:kinds$}  {fs:systems$}  {files:places$}"
+        );
+        if !apart {
+            line.push_str("  ");
+            line.push_str(uuid);
+        }
+        writeln!(out, "{}", line.trim_end())?;
+        if apart && uuid != "-" {
+            writeln!(out, "  {:names$}  UUID {uuid}", "")?;
+        }
+    }
+    Ok(())
 }
 
 struct Page<'a> {
@@ -427,34 +456,6 @@ impl Page<'_> {
             get("uuid").map_or_else(|| "-".into(), |u| format!("{u}{of_uuid}")),
         ]
     }
-}
-
-/// ROWS with their columns under each other, the sizes to the right.  The
-/// UUIDs come on lines of their own where one row would be too long.
-fn table_of(rows: &[[String; 6]], out: &mut dyn Write) -> io::Result<()> {
-    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
-    let w: [usize; 6] = std::array::from_fn(width);
-    let apart = w.iter().map(|w| w + 2).sum::<usize>() > WIDTH;
-    for [name, size, kind, fs, file, uuid] in rows {
-        let (last, below) = if apart {
-            ("", &uuid[..])
-        } else {
-            (&uuid[..], "-")
-        };
-        let line = format!(
-            "  {name:<a$}  {size:>b$}  {kind:<c$}  {fs:<d$}  {file:<e$}  {last}",
-            a = w[0],
-            b = w[1],
-            c = w[2],
-            d = w[3],
-            e = w[4],
-        );
-        writeln!(out, "{}", line.trim_end())?;
-        if below != "-" {
-            writeln!(out, "  {:<a$}  UUID {below}", "", a = w[0])?;
-        }
-    }
-    Ok(())
 }
 
 /// fdisk's name of the types that are usual; else the type itself.

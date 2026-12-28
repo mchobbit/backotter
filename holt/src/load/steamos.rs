@@ -518,36 +518,30 @@ impl Builder<'_> {
     /// (it is zstd on Valve's; one alone doesn't force, and uncompressed the
     /// files don't fit the 5 GiB).
     pub(crate) fn steamos_mounts(&mut self, st: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
+        // autorewritten
+        let t = &self.opts.target;
         let Some(slf) = self_slot(st) else {
             self.problems.push("SteamOS: the dump doesn't say which slot it ran from (boot.steamos.self), so the tree can't be mounted".into());
             return Vec::new();
         };
         let mut out = Vec::new();
         for label in LABELS {
-            let Some(at) = tree_path(label, &slf) else {
+            // A missing role: steamos_problems says it.
+            let (Some(at), Some(r)) = (tree_path(label, &slf), role(st, label)) else {
                 continue;
             };
-            // A missing role: steamos_problems says it.
-            let Some(r) = role(st, label) else { continue };
-            let (Some(dev), Some(ty)) = (s(r, "device"), s(r, "fstype").filter(|x| !x.is_empty()))
-            else {
+            let fstype = r.get_str("fstype").filter(|ty| !ty.is_empty());
+            let (Some(dev), Some(ty)) = (r.get_str("device"), fstype) else {
                 self.problems.push(format!(
                     "SteamOS: the dump doesn't say which filesystem {label} holds"
                 ));
                 continue;
             };
-            let Some(node) = self.names.dev(&dev) else {
+            let Some(node) = self.names.dev(dev) else {
                 self.problems.push(format!(
                     "SteamOS: {label} is on {dev}, which isn't restored"
                 ));
                 continue;
-            };
-            let zstd = label.starts_with("rootfs-") && ty == "btrfs";
-            let opts = if zstd {
-                "compress-force=zstd"
-            } else {
-                "defaults"
             };
             let what = match at {
                 "/" => "the slot the dump ran from, its rootfs",
@@ -557,23 +551,19 @@ impl Builder<'_> {
                 p if p.starts_with("/var/mnt/") => "the other slot's",
                 _ => "the slot the dump ran from",
             };
-            let why = format!(
-                "SteamOS: {label}, {what}{}",
-                if zstd {
-                    "; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit"
-                } else {
-                    ""
-                }
-            );
-            let dir = if at == "/" {
-                t.clone()
+            let (opts, zstd) = if label.starts_with("rootfs-") && ty == "btrfs" {
+                (
+                    "compress-force=zstd",
+                    "; compress-force=zstd: Valve's image is zstd-compressed, and uncompressed its files don't fit",
+                )
             } else {
-                format!("{t}{at}")
+                ("defaults", "")
             };
-            out.push((
-                at.to_string(),
-                Cmd::new(&["mount", "-t", &ty, "-o", opts, &node, &dir]).why(why),
-            ));
+            // (`/` is the target itself, with no slash after it.)
+            let dir = format!("{t}{}", at.trim_end_matches('/'));
+            let mount = Cmd::new(&["mount", "-t", ty, "-o", opts, &node, &dir]);
+            let why = format!("SteamOS: {label}, {what}{zstd}");
+            out.push((at.to_string(), mount.why(why)));
         }
         out
     }

@@ -3049,9 +3049,14 @@ esac
 #   that write /boot have ended and layers-boot-check is gone
 #   (logs/rakuos-waits.txt): with that file there, the next start could go
 #   back to older package layers;
+# - RakuOS gives a unit only 15 s to start, so on a loaded host one times out
+#   now and then (tuned.service, 1 start in 12 on 2026-12-28, 1 to 14 s in the
+#   others): once the jobs have ended such a unit is started once more, and one
+#   that fails again stays failed, for the boot state's comparison;
 # - OSTREE_STATE has the package layers too, so each deployment's are held to
 #   the source's: the overlay on /usr with its lower directories, the layers'
-#   generations, rpm -qa, and each layered program run.  Its last line is
+#   generations, rpm -qa (the image's packages alone), rum list (the layers'
+#   own), and each layered program run.  Its last line is
 #   "layers whole" only when all of that was found (rakuos_layers_check);
 # - before each dump the EFI partition, which RakuOS never mounts, is mounted
 #   by the command that dump itself prints when it stops for the want of it;
@@ -3070,8 +3075,11 @@ rum layer-history 2>&1 || lost="$lost, rum layer-history failed"
 r=$(rpm -qa | sort)
 sed "s/^/rpm /" <<<"$r"
 [[ -n $r ]] || lost="$lost, rpm -qa lists nothing"
+o=$(rum list 2>/dev/null | sort)
+sed "s/^/layer-rpm /" <<<"$o"
 n=0
 while read -r p c; do
+    grep -q "^$p-[0-9]" <<<"$o" || lost="$lost, rum list has no $p"
     w=$(command -v "$c") && v=$(timeout 20 "$w" --version </dev/null 2>&1 || timeout 20 "$w" -V </dev/null 2>&1) && [[ $w == /usr/* ]] ||
         { lost="$lost, the layered $p does not run"; continue; }
     echo "layered $p: $w: $(head -n 1 <<<"$v")"; n=$((n + 1))
@@ -3085,11 +3093,18 @@ c=$(sed -nE "s#^.*RakuOS never mounts its EFI partition.*: (mount -o ro,umask=00
 $c || exit 1
 echo "$c"
 ls /boot/efi/EFI/fedora/shim*.efi'
+RAKUOS_WAIT='bash /run/bko-guest.sh wait || exit 1
+for u in $(systemctl --failed --plain --no-legend | cut -d " " -f 1); do
+    [[ $(systemctl show -p Result --value "$u") == timeout ]] || continue
+    systemctl start "$u" && r=runs || r="failed again"
+    echo "$u timed out as it started; started once more: $r"
+done
+exit 0'
 rakuos_wait() {  # KEY: after a start; a FAIL when the jobs don't end, and the run goes on
     [[ $1 == "$gkey" ]] || return 0
     echo "== $(date -u +%FT%TZ)" >> "$R/logs/rakuos-waits.txt"
     gput "$1" "$T/rakuos/guest.sh" /run/bko-guest.sh &&
-        TMO=2700 sshk "$1" 'bash /run/bko-guest.sh wait' >> "$R/logs/rakuos-waits.txt" 2>&1 ||
+        TMO=2700 sshk "$1" "$RAKUOS_WAIT" >> "$R/logs/rakuos-waits.txt" 2>&1 ||
         bad "rakuos: its own jobs after the start haven't ended (logs/rakuos-waits.txt): $(tail -n 1 "$R/logs/rakuos-waits.txt")"
 }
 rakuos_mount_esp() {  # WHO KEY: the EFI partition at /boot/efi before WHO's dump (source, restored), bko-holt in /root
@@ -3109,7 +3124,7 @@ rakuos_layers_check() {  # WHO (source, restored): both deployments' layers reco
             bad "rakuos: the package layers of logs/${f##*/} aren't the source's"; bad=1
         fi
     done
-    ((bad)) || ok "rakuos: the $1 system's package layers in both deployments$([[ $1 == source ]] || echo ", the source's"): $(grep -c '^rpm ' "$f") packages, $(grep '^layered ' "$f" | tr '\n' ';')"
+    ((bad)) || ok "rakuos: the $1 system's package layers in both deployments$([[ $1 == source ]] || echo ", the source's"): $(grep -c '^rpm ' "$f") packages of the image, $(grep -c '^layer-rpm ' "$f") of the layers, $(grep '^layered ' "$f" | tr '\n' ';')"
     return $bad
 }
 case $G in

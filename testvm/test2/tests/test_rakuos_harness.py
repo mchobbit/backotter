@@ -101,7 +101,8 @@ class Esp(Guest):
 
 
 class Layers(Guest):
-    def record(self, options=OVERLAY, user=".user.3", rpms="b-1\\na-1", history=0, run=0, packages="hello hello\n"):
+    def record(self, options=OVERLAY, user=".user.3", rpms="b-1\\na-1", history=0, run=0, packages="hello hello\n",
+               layered="pv-1:1.12-2\\nhello-2.12.3-2\\n"):
         """What the state command says of a guest with these layers."""
         for d in (".user.2", ".user.3", ".txn-12"):
             (self.t / "layers" / d).mkdir(exist_ok=True)
@@ -110,7 +111,7 @@ class Layers(Guest):
             (self.t / "layers/user").symlink_to(user)
         self.exe("bin/findmnt", f"echo '{options}'")
         self.exe("bin/rpm", f'printf "{rpms}"')
-        self.exe("bin/rum", f"echo 'No earlier package layer sets'; exit {history}")
+        self.exe("bin/rum", f"case $* in list) printf '{layered}' ;; layer-history) echo 'No earlier package layer sets'; exit {history} ;; esac")
         self.exe("bin/timeout", 'shift; exec "$@"')
         self.exe("usr/bin/hello", f"echo 'hello 2.12'; echo more; exit {run}")
         # (find -printf is GNU's: macOS has none.)
@@ -127,12 +128,12 @@ class Layers(Guest):
         self.assertEqual(self.record(), [
             "state", "== package layers", "usr " + OVERLAY.split(",")[2],
             "generation .user.2 ", "generation .user.3 ", "generation user .user.3", "No earlier package layer sets",
-            "rpm a-1", "rpm b-1", f"layered hello: {self.t}/usr/bin/hello: hello 2.12", "layers whole"])
+            "rpm a-1", "rpm b-1", "layer-rpm hello-2.12.3-2", "layer-rpm pv-1:1.12-2", f"layered hello: {self.t}/usr/bin/hello: hello 2.12", "layers whole"])
 
     def test_a_layer_that_is_not_there_is_never_whole(self):
         for want, kw in (("no layer among the lower", {"options": "ro,lowerdir=/run/rakuos/base-usr"}), ("no layer among", {"options": ""}),
                          ("no generation of the user layer", {"user": ""}), ("layer-history failed", {"history": 1}),
-                         ("rpm -qa lists nothing", {"rpms": ""}), ("the layered hello does not run", {"run": 1}),
+                         ("rpm -qa lists nothing", {"rpms": ""}), ("rum list has no hello", {"layered": "hello-doc-2.12\\n"}), ("the layered hello does not run", {"run": 1}),
                          ("the layered nosuch does not run", {"packages": "hello hello\nnosuch nosuch-program\n"}),
                          ("no layered program", {"packages": ""})):
             last = self.record(**kw)[-1]
@@ -176,6 +177,26 @@ class Starts(Guest):
         self.assertIn("still waiting for: x", r.stdout)
         r, log = self.ht1("vm_wait GKEY || echo no ssh", before="vm_wait() { return 1; }\n")
         self.assertEqual((r.stdout, log), ("no ssh\n", []))
+
+    def test_a_unit_that_timed_out_is_started_once_more(self):
+        self.exe("bin/systemctl", f"""echo "$*" >>{self.t}/log
+case $* in
+--failed*) echo "slow.service loaded failed failed Slow"; echo "stuck.service loaded failed failed x"; echo "bad.service loaded failed failed y" ;;
+"show -p Result --value bad.service") echo exit-code ;;
+show*) echo timeout ;;
+"start stuck.service") exit 1 ;;
+esac""")
+        script = self.ht1('printf %s "$RAKUOS_WAIT"')[0].stdout
+        self.assertIn("/run/bko-guest.sh wait", script)
+        for jobs, rc in (("exit 0", 0), ("exit 1", 1)):
+            self.exe("guest.sh", jobs)
+            (self.t / "log").write_text("")
+            r = bash(script.replace("/run/bko-guest.sh", f"{self.t}/guest.sh"), {"PATH": f"{self.t}/bin:{os.environ['PATH']}"})
+            started = [x for x in (self.t / "log").read_text().splitlines() if x.startswith("start ")]
+            self.assertEqual((r.returncode, started), (rc, [] if rc else ["start slow.service", "start stuck.service"]), r.stderr)
+            self.assertEqual(r.stdout.splitlines(), [] if rc else [
+                "slow.service timed out as it started; started once more: runs",
+                "stuck.service timed out as it started; started once more: failed again"])
 
     def test_bash_reads_each_command(self):
         cmd = """[[ -n x ]] && for i in 1 2; do echo "$i 'q' \\"d\\" \\\\ $(echo sub)"; done; cat"""

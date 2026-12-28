@@ -13,7 +13,7 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, be16, be32, be64, cstr, sub};
+use crate::bytes::{ByteSource, be16, be32, be64, cstr, is_zero, label, sha256_hex, sub};
 use crate::json::{self, Obj, Value};
 
 const MAGIC: &[u8] = b"LUKS\xba\xbe";
@@ -67,37 +67,47 @@ fn luks1(b: &[u8]) -> Content {
     }
 }
 
+/// The sizes a header (4 KiB binary, then JSON) may have.
+const MIN_SIZE: u64 = 16 << 10;
+const MAX_SIZE: u64 = 4 << 20;
+
 fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
-    let hdr_size = be64(b, 8);
-    let mut d = Obj::new()
-        .set("header_size", hdr_size)
-        .set("sequence_id", be64(b, 16));
-    d.put_some("subsystem", crate::bytes::label(sub(b, 208, 48)));
-    d.put("checksum_algorithm", cstr(sub(b, 72, 32)));
-    // The primary binary header's salt (for its checksum).
-    d.put_some("format_id", format_id(sub(b, 104, 64)));
-    // The JSON area follows the 4 KiB binary header, up to hdr_size.
-    if (16384..=4 << 20).contains(&hdr_size) {
-        let area = src.read_at(4096, (hdr_size - 4096) as usize);
-        let text = cstr(&area);
-        match json::parse(&text) {
-            Ok(v) => summarize(&v, &mut d),
-            Err(e) => d.put("json_error", format!("{} at {}", e.message, e.offset)),
-        }
-    } else {
-        d.put("json_error", format!("implausible header size {hdr_size}"));
+    // autorewritten
+    let size = be64(b, 8);
+    let mut details = Obj::new()
+        .set("header_size", size)
+        .set("sequence_id", be64(b, 16))
+        .set_some("subsystem", label(sub(b, 208, 48)))
+        .set("checksum_algorithm", cstr(sub(b, 72, 32)))
+        // The primary binary header's salt (for its checksum).
+        .set_some("format_id", format_id(sub(b, 104, 64)));
+    match metadata(src, size) {
+        Ok(json) => summarize(&json, &mut details),
+        Err(why) => details.put("json_error", why),
     }
-    let secondary = src.read_at(hdr_size.min(4 << 20), 6);
-    d.put("secondary_header", secondary == MAGIC2);
+    // The secondary header follows the primary; at a damaged size it is still
+    // looked for, but no further out than it can be.
+    let secondary = src.read_at(size.min(MAX_SIZE), MAGIC2.len());
+    details.put("secondary_header", secondary == MAGIC2);
     Content {
         kind: "crypto_LUKS".into(),
         usage: "crypto",
         uuid: Some(cstr(sub(b, 168, 40))),
-        label: crate::bytes::label(sub(b, 24, 48)),
+        label: label(sub(b, 24, 48)),
         version: Some("2".into()),
-        details: d,
+        details,
         extra: None,
     }
+}
+
+/// The JSON of a header of SIZE bytes, which is all that follows the 4 KiB
+/// binary header, or what is wrong with it.
+fn metadata(src: &dyn ByteSource, size: u64) -> Result<Value, String> {
+    if !(MIN_SIZE..=MAX_SIZE).contains(&size) {
+        return Err(format!("implausible header size {size}"));
+    }
+    let area = src.read_at(4096, (size - 4096) as usize);
+    json::parse(&cstr(&area)).map_err(|e| format!("{} at {}", e.message, e.offset))
 }
 
 /// Which luksFormat made a header, from SALT, a random salt luksFormat
@@ -108,12 +118,12 @@ fn luks2(src: &dyn ByteSource, b: &[u8]) -> Content {
 /// the same one back.  None where the salt is all zero (not a real
 /// header's).
 fn format_id(salt: &[u8]) -> Option<String> {
-    if salt.iter().all(|&b| b == 0) {
+    if is_zero(salt) {
         return None;
     }
-    let mut h = crate::bytes::sha256_hex(salt);
-    h.truncate(16);
-    Some(h)
+    let mut id = sha256_hex(salt);
+    id.truncate(16);
+    Some(id)
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -311,7 +321,7 @@ pub mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytes::MemSource;
+    use crate::bytes::{MemSource, sha256_hex};
 
     const U: &str = "6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a";
 
@@ -462,7 +472,7 @@ mod tests {
         let got = id(&a).unwrap();
         assert_eq!(got.len(), 16);
         assert!(got.bytes().all(|b| b.is_ascii_hexdigit()), "{got}");
-        assert_eq!(got, crate::bytes::sha256_hex(&[0x5a; 64])[..16]);
+        assert_eq!(got, sha256_hex(&[0x5a; 64])[..16]);
         // The same header with another sequence id, label and keyslots.
         let mut same = sample::luks2_plain(U, "other");
         same[104..168].fill(0x5a);
@@ -477,7 +487,7 @@ mod tests {
         b[6..8].copy_from_slice(&1u16.to_be_bytes());
         assert_eq!(id(&b), None);
         b[132..164].fill(0x77);
-        assert_eq!(id(&b).unwrap(), crate::bytes::sha256_hex(&[0x77; 32])[..16]);
+        assert_eq!(id(&b).unwrap(), sha256_hex(&[0x77; 32])[..16]);
     }
 
     #[test]

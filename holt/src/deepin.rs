@@ -286,12 +286,6 @@ impl Deployment {
     }
 }
 
-/// What dump found (`boot.deepin`).
-#[derive(Debug)]
-pub struct Dump {
-    pub json: Value,
-}
-
 /// The process ids whose program is deepin-immutable-ctl: a deploy, an
 /// undeploy, a merge or the cleanup timer's run (it has no idle service).
 fn ctl_jobs(sys: &Sys) -> Vec<String> {
@@ -364,85 +358,166 @@ fn writable_json(t: &str) -> Option<String> {
     ))
 }
 
+/// What dump found (`boot.deepin`).
+#[derive(Debug)]
+pub struct Dump {
+    pub json: Value,
+}
+
 /// deepin's part of the dump, when this is deepin.  SOURCES are the generic
 /// backup sources (`/`, `/persistent`, `/boot` and the ESP), `UUID_OF` a
 /// device's filesystem UUID.
-#[allow(clippy::too_many_lines)]
 pub fn read(
     sys: &Sys,
     os: Option<&OsRelease>,
     sources: &mut [BackupSource],
     uuid_of: &dyn Fn(&str) -> Option<String>,
 ) -> Option<Dump> {
+    // autorewritten
     if !is_deepin(os) {
         return None;
     }
-    let mut refusals: Vec<String> = Vec::new();
     let status = sys.read(STATUS_LIST);
     let persistent = sys.read(PERSISTENT_CONF);
-    if status.is_none() || persistent.is_none() {
-        let missing: Vec<&str> = [
-            (STATUS_LIST, status.is_none()),
-            (PERSISTENT_CONF, persistent.is_none()),
-        ]
-        .into_iter()
-        .filter_map(|(f, no)| no.then_some(f))
-        .collect();
-        return Some(Dump {
-            json: Obj::new()
-                .set("immutable", false)
-                .set(
-                    "refusals",
-                    vec![format!(
-                        "this deepin isn't the immutable one ({} can't be read): bko-holt supports deepin 25 as its installer makes it, with /persistent and deepin-immutable-ctl's deployments (docs/design/deepin.md)",
-                        missing.join(" and ")
-                    )],
-                )
-                .build(),
-        });
-    }
+    let (Some(status), Some(persistent)) = (&status, &persistent) else {
+        let mut missing = Vec::new();
+        if status.is_none() {
+            missing.push(STATUS_LIST);
+        }
+        if persistent.is_none() {
+            missing.push(PERSISTENT_CONF);
+        }
+        return Some(not_immutable(&missing));
+    };
+
     for s in sources.iter_mut().filter(|s| s.path == "/") {
         s.note = Some(ROOT_NOTE.to_string());
     }
     let uuid_at = |path: &str| {
-        sources
-            .iter()
-            .find(|s| s.path == path)
-            .and_then(|s| s.device.as_deref())
-            .and_then(uuid_of)
+        let source = sources.iter().find(|s| s.path == path)?;
+        uuid_of(source.device.as_deref()?)
     };
     let root_uuid = uuid_at("/");
     let data_uuid = uuid_at("/persistent");
-    if root_uuid.is_none() || data_uuid.is_none() {
-        refusals.push(format!(
-            "deepin: the filesystem{} not among the backup's sources with a UUID: /, /persistent and the /boot filesystem are what its boot needs (docs/design/deepin.md)",
-            match (&root_uuid, &data_uuid) {
-                (None, None) => "s at / and /persistent are",
-                (None, _) => " at / is",
-                _ => " at /persistent is",
+    let persistent_uuid = uuid_named(persistent);
+    let ids = status_ids(status);
+
+    let mut refusals = Vec::new();
+    refusals.extend(uuids_missing(root_uuid.as_deref(), data_uuid.as_deref()));
+    refusals.extend(boot_unmounted(sources));
+    refusals.extend(persistent_not_found(
+        persistent_uuid.as_deref(),
+        data_uuid.as_deref(),
+    ));
+    refusals.extend(being_changed(sys));
+    if ids.is_empty() {
+        refusals.push(format!("deepin: {STATUS_LIST} names no deployment"));
+    }
+
+    let running = running_deployment(sys, &ids);
+    let tree = Tree {
+        read: &|p| sys.read(p),
+        is_dir: &|p| sys.is_dir(p),
+    };
+    let mut deployments = Vec::new();
+    for id in &ids {
+        match Deployment::read(&tree, id) {
+            Err(e) => refusals.push(format!("deepin: deployment {id}: {e}")),
+            Ok(d) => {
+                let runs = running.as_ref().map(|(r, _)| r == id);
+                refusals.extend(unfinished(sys, &tree, &d, runs == Some(true)));
+                deployments.push(deployment_json(&tree, &d, runs));
             }
-        ));
+        }
     }
-    for p in ["/boot", "/boot/efi"] {
-        if !sources.iter().any(|s| s.path == p) {
-            refusals.push(format!(
+    if let (Some((running, by_entry)), Some(default)) = (&running, ids.first()) {
+        if running != default {
+            sys.warn(not_the_default(running, *by_entry, default));
+        }
+    }
+
+    Some(Dump {
+        json: Obj::new()
+            .set("immutable", true)
+            .set("root_uuid", root_uuid)
+            .set("data_uuid", data_uuid)
+            .set("persistent_uuid", persistent_uuid)
+            .set("status_list", ids)
+            .set("deployments", deployments)
+            .set("refusals", refusals)
+            .build(),
+    })
+}
+
+/// The dump of a deepin without the immutable system's files MISSING: the
+/// refusal alone.
+fn not_immutable(missing: &[&str]) -> Dump {
+    // autorewritten
+    let refusal = format!(
+        "this deepin isn't the immutable one ({} can't be read): bko-holt supports deepin 25 as its installer makes it, with /persistent and deepin-immutable-ctl's deployments (docs/design/deepin.md)",
+        missing.join(" and ")
+    );
+    Dump {
+        json: Obj::new()
+            .set("immutable", false)
+            .set("refusals", vec![refusal])
+            .build(),
+    }
+}
+
+/// The UUID that `PERSISTENT_CONF`'s text CONF finds `/persistent` by.
+fn uuid_named(conf: &str) -> Option<String> {
+    setting(conf, "PERSISTENT")?
+        .trim_matches(['"', '\''])
+        .strip_prefix("UUID=")
+        .map(str::to_string)
+}
+
+/// The refusal where `/` (ROOT) or `/persistent` (DATA) has no UUID.
+fn uuids_missing(root: Option<&str>, data: Option<&str>) -> Option<String> {
+    // autorewritten
+    let missing = match (root, data) {
+        (Some(_), Some(_)) => return None,
+        (None, None) => "filesystems at / and /persistent are",
+        (None, Some(_)) => "filesystem at / is",
+        (Some(_), None) => "filesystem at /persistent is",
+    };
+    Some(format!(
+        "deepin: the {missing} not among the backup's sources with a UUID: /, /persistent and the /boot filesystem are what its boot needs (docs/design/deepin.md)"
+    ))
+}
+
+/// A refusal for each of `/boot` and the ESP that isn't in SOURCES.
+fn boot_unmounted(sources: &[BackupSource]) -> Vec<String> {
+    // autorewritten
+    ["/boot", "/boot/efi"]
+        .into_iter()
+        .filter(|p| !sources.iter().any(|s| s.path == *p))
+        .map(|p| {
+            format!(
                 "deepin: nothing is mounted at {p}, where its UEFI install has a filesystem of its own: a backup would have none of its files; mount {p} and dump again (a BIOS install, with no /boot/efi, isn't supported yet)"
-            ));
-        }
-    }
-    let persistent_uuid = persistent
-        .as_deref()
-        .and_then(|t| setting(t, "PERSISTENT"))
-        .map(|v| v.trim_matches(['"', '\'']).to_string())
-        .and_then(|v| v.strip_prefix("UUID=").map(str::to_string));
-    if let Some(d) = &data_uuid {
-        if persistent_uuid.as_ref() != Some(d) {
-            refusals.push(format!(
-                "deepin: {PERSISTENT_CONF} names {}, not /persistent's UUID {d}: the next initramfs made wouldn't find it",
-                persistent_uuid.as_deref().unwrap_or("no UUID")
-            ));
-        }
-    }
+            )
+        })
+        .collect()
+}
+
+/// The refusal where `PERSISTENT_CONF` names another UUID (NAMED) than
+/// `/persistent`'s (DATA; without one `uuids_missing` has refused already).
+fn persistent_not_found(named: Option<&str>, data: Option<&str>) -> Option<String> {
+    let data = data?;
+    (named != Some(data)).then(|| {
+        format!(
+            "deepin: {PERSISTENT_CONF} names {}, not /persistent's UUID {data}: the next initramfs made wouldn't find it",
+            named.unwrap_or("no UUID")
+        )
+    })
+}
+
+/// The refusals of a system that can change under the backup: writable, or
+/// with deepin's own program at work.
+fn being_changed(sys: &Sys) -> Vec<String> {
+    // autorewritten
+    let mut refusals = Vec::new();
     if let Some(why) = writable(sys) {
         refusals.push(format!(
             "deepin: the system is writable, or will be at the next boot ({why}), and bko-holt backs up the immutable system only: turn it off with `deepin-immutable-writable disable`, restart, and dump again"
@@ -455,91 +530,75 @@ pub fn read(
             jobs.join(", ")
         ));
     }
-    let ids = status.as_deref().map(status_ids).unwrap_or_default();
-    if ids.is_empty() {
-        refusals.push(format!("deepin: {STATUS_LIST} names no deployment"));
+    refusals
+}
+
+/// `booted` for the system the dump runs on; None in an opened source, where
+/// no deployment runs.
+fn running_deployment(sys: &Sys, ids: &[String]) -> Option<(String, bool)> {
+    if sys.offline_source() {
+        return None;
     }
-    let running = if sys.offline_source() {
-        None
-    } else {
-        booted(
-            &sys.read("/proc/cmdline").unwrap_or_default(),
-            &sys.read(BOOTED_LIST)
-                .as_deref()
-                .map(status_ids)
-                .unwrap_or_default(),
-            &ids,
+    let cmdline = sys.read("/proc/cmdline").unwrap_or_default();
+    let at_start = status_ids(&sys.read(BOOTED_LIST).unwrap_or_default());
+    booted(&cmdline, &at_start, ids)
+}
+
+/// The refusals for the deployment D: the work still to be done on it and,
+/// when it RUNS, its layers that aren't there (`absent_layers` says why
+/// another deployment may lack them).
+fn unfinished(sys: &Sys, tree: &Tree<'_>, d: &Deployment, runs: bool) -> Vec<String> {
+    // autorewritten
+    let id = &d.id;
+    let mut refusals = Vec::new();
+    for work in d.pending(&|f| sys.exists(f)) {
+        refusals.push(format!(
+            "deepin: deployment {id}: {work}: restart, let the system settle (deepin-immutable-cleanup.timer runs a few minutes after the start), and dump again"
+        ));
+    }
+    if runs {
+        for layer in d.absent_layers(tree) {
+            refusals.push(format!(
+                "deepin: deployment {id}, which is running: its layer {layer} isn't there, so what it holds wouldn't be in the backup"
+            ));
+        }
+    }
+    refusals
+}
+
+/// The deployment D in `boot.deepin`; RUNS is None where that can't be said.
+fn deployment_json(tree: &Tree<'_>, d: &Deployment, runs: Option<bool>) -> Value {
+    // autorewritten
+    let layers: Vec<String> = OVERLAID
+        .iter()
+        .flat_map(|dir| d.stack(tree, dir))
+        .filter(|p| p.starts_with(OVERLAY))
+        .collect();
+    Obj::new()
+        .set("id", d.id.as_str())
+        .set("base", d.base.as_str())
+        .set("booted", runs)
+        .set("upper", d.upper.as_str())
+        .set("lower", d.lower.as_str())
+        .set("opt_upper", d.opt_upper.as_str())
+        .set("opt_lower", d.opt_lower.as_str())
+        .set("layers", layers)
+        .build()
+}
+
+/// The warning that the system runs RUNNING (`BY_ENTRY`: by its own GRUB
+/// entry, `booted`), where a restored one would start DEFAULT.
+fn not_the_default(running: &str, by_entry: bool, default: &str) -> String {
+    // autorewritten
+    if by_entry {
+        format!(
+            "deepin: this system runs the rollback deployment {running}, not GRUB's default ({default}): its /var shows changes the next ordinary start doesn't have; restart into the default entry before a backup you mean to keep"
         )
-    };
-    let tree = Tree {
-        read: &|p| sys.read(p),
-        is_dir: &|p| sys.is_dir(p),
-    };
-    let mut deployments: Vec<Value> = Vec::new();
-    for id in &ids {
-        match Deployment::read(&tree, id) {
-            Err(e) => refusals.push(format!("deepin: deployment {id}: {e}")),
-            Ok(d) => {
-                for p in d.pending(&|f| sys.exists(f)) {
-                    refusals.push(format!(
-                        "deepin: deployment {id}: {p}: restart, let the system settle (deepin-immutable-cleanup.timer runs a few minutes after the start), and dump again"
-                    ));
-                }
-                let runs = running.as_ref().map(|(r, _)| *r == d.id);
-                if runs == Some(true) {
-                    for p in d.absent_layers(&tree) {
-                        refusals.push(format!(
-                            "deepin: deployment {id}, which is running: its layer {p} isn't there, so what it holds wouldn't be in the backup"
-                        ));
-                    }
-                }
-                let mut layers: Vec<String> = Vec::new();
-                for dir in OVERLAID {
-                    for p in d.stack(&tree, dir) {
-                        if p.starts_with(OVERLAY) && !layers.contains(&p) {
-                            layers.push(p);
-                        }
-                    }
-                }
-                deployments.push(
-                    Obj::new()
-                        .set("id", d.id.as_str())
-                        .set("base", d.base.as_str())
-                        .set("booted", runs)
-                        .set("upper", d.upper.as_str())
-                        .set("lower", d.lower.as_str())
-                        .set("opt_upper", d.opt_upper.as_str())
-                        .set("opt_lower", d.opt_lower.as_str())
-                        .set("layers", layers)
-                        .build(),
-                );
-            }
-        }
+    } else {
+        format!(
+            "deepin: a deploy or an update since the last start made another deployment GRUB's default ({default}), and this system still runs {running}: a restored system would start the new one, which hasn't been tried, and the dump's versions and packages are the running one's; restart before a backup you mean to keep"
+        )
     }
-    if let (Some((r, by_entry)), Some(first)) = (&running, ids.first()) {
-        if r != first {
-            sys.warn(if *by_entry {
-                format!(
-                    "deepin: this system runs the rollback deployment {r}, not GRUB's default ({first}): its /var shows changes the next ordinary start doesn't have; restart into the default entry before a backup you mean to keep"
-                )
-            } else {
-                format!(
-                    "deepin: a deploy or an update since the last start made another deployment GRUB's default ({first}), and this system still runs {r}: a restored system would start the new one, which hasn't been tried, and the dump's versions and packages are the running one's; restart before a backup you mean to keep"
-                )
-            });
-        }
-    }
-    Some(Dump {
-        json: Obj::new()
-            .set("immutable", true)
-            .set("root_uuid", root_uuid)
-            .set("data_uuid", data_uuid)
-            .set("persistent_uuid", persistent_uuid)
-            .set("status_list", ids)
-            .set("deployments", deployments)
-            .set("refusals", refusals)
-            .build(),
-    })
 }
 
 /// The type of the LUKS2 token deepin's installer imports for the keyslot of

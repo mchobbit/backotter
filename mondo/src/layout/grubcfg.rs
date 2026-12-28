@@ -18,9 +18,9 @@ pub struct GrubFacts {
     pub modules: BTreeSet<String>,
     pub fs_uuids: BTreeSet<String>,
     pub cmdline: Cmdline,
-    /// The first `set lang=`, before the first entry.
+    /// The first `set lang=` that can be used, before the first entry.
     pub lang: Option<String>,
-    /// There is such a line, and its language can't be used.
+    /// There is such a line, but none whose language can be used.
     pub lang_odd: bool,
     /// It has a menu, or loads one: what stands before that was read whole.
     pub menu: bool,
@@ -40,46 +40,47 @@ impl GrubFacts {
         let named = self.lang_odd || self.modules.contains("gettext");
         self.lang.is_none() && (named || !self.menu)
     }
+
+    fn too_long(&self) -> bool {
+        let sizes = [self.modules.len(), self.fs_uuids.len(), self.cmdline.len()];
+        sizes.iter().any(|&n| n > WORDS_MAX)
+    }
 }
 
 /// # Errors
 ///
 /// It isn't text, or has too many words.
 pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
+    // autorewritten
     let mut out = GrubFacts::default();
-    // Until the first entry, in it, after it.
-    let (mut before, mut inside) = (true, false);
-    let mut first_read = false;
     let others = section(text, "os-prober");
+    let mut in_entry = false;
     for row in rows(what, text) {
         let (n, line) = row?;
         if others.contains(&n) {
             continue;
         }
-        let most = out.modules.len().max(out.fs_uuids.len());
-        if most.max(out.cmdline.len()) > WORDS_MAX {
+        if out.too_long() {
             return Err(bad(what, n, "it has too many words"));
         }
-        let mut words = line.split_ascii_whitespace();
-        let first = words.next().unwrap_or_default();
-        match first {
-            // `submenu` holds entries: the first is still to come, unless
-            // there was one.
-            "menuentry" if before => (before, inside, first_read) = (false, true, true),
-            "blscfg" => before = false,
-            "menuentry" | "submenu" | "}" if !before => inside = false,
-            _ => {}
-        }
-        out.menu |= matches!(first, "menuentry" | "blscfg");
-        out.bls |= first == "blscfg";
-        if !before && !inside {
-            break;
-        }
-        match first {
+        let (command, args) = line.split_once([' ', '\t']).unwrap_or((line, ""));
+        let mut words = args.split_ascii_whitespace();
+        match command {
+            // The end of the first entry, also if its `}` is lost.
+            "menuentry" | "submenu" | "}" if in_entry => break,
+            // A `submenu` before it only holds entries: the first is still to
+            // come.
+            "menuentry" => (in_entry, out.menu) = (true, true),
+            "blscfg" => {
+                (out.menu, out.bls) = (true, true);
+                if !in_entry {
+                    break;
+                }
+            }
             "insmod" => out.modules.extend(words.next().map(unquoted)),
             // The command of that module.
-            "cryptomount" => drop(out.modules.insert("cryptodisk".into())),
-            "search" if line.contains("--fs-uuid") || words.clone().any(|w| w == "-u") => {
+            "cryptomount" => out.modules.extend([String::from("cryptodisk")]),
+            "search" if args.contains("--fs-uuid") || words.clone().any(|w| w == "-u") => {
                 // Its place among the options isn't fixed, and `--set` and
                 // `--hint` can have a word of their own.
                 let ids = words.filter(|w| !w.starts_with('-'));
@@ -88,30 +89,29 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
             "search.fs_uuid" => out.fs_uuids.extend(words.next().and_then(uuid)),
             // The kernel's own name first.
             "linux" | "linux16" | "linuxefi" => {
-                out.cmdline
-                    .extend(options(line.split_at(first.len()).1).into_iter().skip(1));
+                out.cmdline.extend(options(args).into_iter().skip(1));
             }
-            "options" => out.cmdline.extend(options(line.split_at(first.len()).1)),
-            "set" => {
-                let rest = line.split_at(first.len()).1.trim_ascii_start();
-                if let Some(v) = rest.strip_prefix("kernelopts=") {
+            "options" => out.cmdline.extend(options(args)),
+            "set" => match args.trim_ascii_start().split_once('=') {
+                Some(("kernelopts", v)) => {
                     let v = v.trim_ascii();
                     let bare = v.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
                     out.cmdline.extend(options(bare.unwrap_or(v)));
-                } else if let (true, Some(v)) = (before, rest.strip_prefix("lang=")) {
-                    if out.lang.is_none() {
-                        out.lang = language(&unquoted(v.trim_ascii()));
-                        out.lang_odd = out.lang.is_none();
-                    }
                 }
-            }
+                Some(("lang", v)) if !in_entry && out.lang.is_none() => {
+                    out.lang = language(&unquoted(v.trim_ascii()));
+                    out.lang_odd = out.lang.is_none();
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
     out.kernels = kernels(text);
     out.entries = entries(text, &others);
-    // What `cmdline` has.
-    if first_read {
+    if in_entry {
+        // `cmdline` has this one's words.  It is there: `entries` finds every
+        // `menuentry` that is found here.
         out.entries.remove(0);
     }
     Ok(out)

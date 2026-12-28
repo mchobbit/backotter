@@ -707,6 +707,21 @@ fn unsure_snapshot(
     ))
 }
 
+/// Whether OPTS's copy goes on with an earlier session's (`--only open` after
+/// a restart), whose marks went with that session's memory: nothing says
+/// which snapshot it was.
+fn unrecorded_copy(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> bool {
+    opts.repo.is_some()
+        && sys.exists(&opened_marker())
+        && copied_snapshot(mapping, system, sys).is_none()
+        && !anew::here(mapping, system, sys)
+}
+
 /// The snapshot a copy with OPTS that begins now is of, for the copy marks,
 /// and what to say where a later run can't tell another from it.  Its ID;
 /// where the archiver doesn't say, what the marks there name, as it counts
@@ -2030,11 +2045,20 @@ pub(crate) fn snapshot_note(
     opts: &Options,
     sys: &Sys,
 ) -> Option<Note> {
-    let said = copies_over(would).then(|| unsure_snapshot(mapping, system, opts, sys))??;
-    let text = format!(
-        "WARNING: {said}, so this run takes it for that one; {}",
-        erase_first(mapping, system)
-    );
+    if !copies_over(would) {
+        return None;
+    }
+    let erase = erase_first(mapping, system);
+    let text = if let Some(said) = unsure_snapshot(mapping, system, opts, sys) {
+        format!("WARNING: {said}, so this run takes it for that one; {erase}")
+    } else if unrecorded_copy(mapping, system, opts, sys) {
+        format!(
+            "WARNING: this system has no record of which backup was being copied onto the disks before (it restarted since). If that wasn't {}, a newer one made meanwhile say, files of both will be there, as a copy deletes nothing; {erase}",
+            short_snapshot(&opts.snapshot)
+        )
+    } else {
+        return None;
+    };
     Some(Note::new(NoteCode::SnapshotUnchecked, text))
 }
 
@@ -3496,6 +3520,20 @@ mod tests {
         // Without --repo it was restored by hand: said, and done.
         let (st, why) = row(&[]);
         assert!(st == State::Done && why.contains("no record that its copy ended"), "{st:?} {why}");
+        // Which backup it was isn't known either: a newer one's files would
+        // come beside those only the older one has.
+        let said = |a: &[&str]| {
+            let o = opts_j(&[&["--map", "vda=vdb"], a].concat());
+            let p = target::prepare(&l, &o, &s);
+            let would = crate::load::plan::WouldRun { restore: true, ..Default::default() };
+            snapshot_note(&p.mapping, &p.system, &would, &o, &s).map(|n| n.text)
+        };
+        let n = said(&repo).unwrap();
+        assert!(n.contains("no record of which backup was being copied") && n.contains("--only partition with --erase /dev/vdb"), "{n}");
+        assert_eq!(said(&[]), None);
+        std::fs::remove_file(t.p(&opened_marker())).unwrap();
+        assert_eq!(said(&repo), None);
+        t.file(&opened_marker(), m.as_str());
         // The copy ended here: done.
         t.file(&restore_done_marker(), m.as_str());
         assert_eq!(row(&repo).0, State::Done);

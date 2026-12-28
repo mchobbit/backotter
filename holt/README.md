@@ -854,6 +854,9 @@ After a restart load no longer knows whether the copy had ended.  So once
 `--only open` has run, the restore stage counts as not done when `--repo` is
 given: it copies what is missing, and `--through close` can't go on to the boot
 stage with files missing.  `status` says that there is no record of the copy.
+Nor does load know which backup it was: give the same `--snapshot` again.  A
+newer backup's files would come beside those that only the older one has; load
+warns of it.
 
 One load that writes runs at a time on a machine, whatever its target disks:
 a second one is refused before it writes anything ("another bko-holt load is

@@ -13,8 +13,8 @@
   install comes after it.
 - **State.** The image was read, and both its installers were tried in a VM. The
   install script, its QEMU rehearsal, bko-holt's row and the tests are written.
-- **Not tested.** The install script has never run, and neither has its
-  rehearsal. Nobody has backed up or restored a Vendefoul Wolf system. No real
+- **Rehearsal: PASS**, 2026-12-28, on Cage, at the first run ("The rehearsal").
+- **Not tested.** Nobody has backed up or restored a Vendefoul Wolf system. No real
   machine and no encrypted install has been tried.
 - **Pause.** No restore test of any kind runs before the user says so. That
   covers HoltTest, BackShot1 and the rehearsal's second half.
@@ -224,11 +224,17 @@ starts a VM four times:
 
 - A service that isn't started fails the run. One that can't start in QEMU may be
   listed in `PLAIN_DOWN`, but only after a plain install shows the same. The list
-  is empty now, so the first run may stop there.
+  is empty, and the first run needed nothing in it.
 - Some of Devuan's service scripts report success although their program didn't
   start. The rehearsal can't see that. It prints the boot log's error lines to read.
 - Someone must look at the last screenshot: the script checks that the login
   screen's programs run, not what they draw.
+- **First run: PASS** (2026-12-28, Cage, `da7ea98b5`, rescue image
+  `dev.20261228.a155ae9`, about 4 minutes). The install took 65 s. The disk started
+  alone from `EFI/BOOT` with empty firmware settings, and root's SSH answered after
+  27 s. Every service was started. The last screenshot shows the login screen. The
+  boot log's one error line is from `saned`: "bind failed: Address already in use".
+  The records are on Cage, in `/bkoscratch/vendefoul-wt/rehearse1-pass`.
 - **The second half is off.** `VENDEFOUL_BS1=TOOLS_DIR` turns on a backup, a wipe
   and a restore. Don't set it before the user's go-ahead.
 
@@ -291,10 +297,9 @@ comparison.
 
 ## Unverified assumptions
 
-- live-config works when it is run in the entered live system. It was only read. If
-  it behaves differently, the script stops before it erases the disk.
-- The replayed install starts, on NVMe, with everything the trial left out.
-- Every service starts in QEMU.
+(The rehearsal settled three: live-config works in the entered live system, the
+replayed install starts from NVMe, and every service starts in QEMU.)
+
 - Firmware on a real machine starts `EFI/BOOT` with no boot entry. Only QEMU's
   was seen to.
 - `update-initramfs` works in a restore. In this image it is live-tools' wrapper,
@@ -313,7 +318,7 @@ comparison.
 
 In this order:
 
-1. **Rehearse** the plain install in QEMU, and correct this document by what it shows.
+1. **Rehearse** the plain install in QEMU: done, PASS.
 2. **Pause.** The user decides on the open point and says when HoltTest may run.
 3. **HoltTest** of the plain layout, with a private guest. The user approves the
    comparison.

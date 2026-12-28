@@ -5,10 +5,10 @@ branch `os/rakuos`, cut from `origin/main` (docs/os-branches.md). The facts and
 their sources are in [rakuos.md](rakuos.md). That study advised waiting; the
 user has since decided to go ahead.
 
-**Status: a design, reviewed twice on paper. Nothing is built, installed or
-tested.** It rests on bko-holt's code at 31185c7c8 and on RakuOS's published
-source. Nobody here has seen RakuOS run. Section 10 lists what the first
-install must show.
+**Status: built, and tried without a restore.** R1 to R4 are done: two real
+installs run in QEMU, this branch's bko-holt dumps both, and it plans both, onto
+a blank disk and in place. Nothing has been restored yet; that waits for the
+user's go. Section 10 says what the installs showed.
 
 **Decided by the user, 2026-12-28:**
 
@@ -25,7 +25,7 @@ install must show.
 Choices 2 and 4 in section 11 are still open. The text below assumes the
 recommended answers; choice 2 is built that way, and the user is told so.
 
-Paths are under `holt/src/` unless they start with another directory. M1 to M7
+Paths are under `holt/src/` unless they start with another directory. M1 to M8
 are messages, R1 to R8 pieces of work, A1 to A15 assumptions.
 
 ## 1. In short
@@ -62,8 +62,8 @@ tested), as its own installer's automatic partitioning makes it on UEFI:
 - any number of deployments, and the user's package layers, copied as files.
 
 **Refused.** One function, `rakuos::refusals(&Value)`, reads the finished
-layout. Dump and load both call it, so they say the same words. For M1 and M2
-dump stops, because the user can fix that at once. For the others dump writes
+layout. Dump and load both call it, so they say the same words. For M1, M2 and
+M8 dump stops, because the user can fix that at once. For the others dump writes
 the layout, warns with `warn_refused`, and load refuses the plan.
 
 | | When | Text |
@@ -75,6 +75,7 @@ the layout, warns with `warn_refused`, and load refuses the plan.
 | M5 | The root's container isn't opened by a passphrase alone | `RakuOS: the encrypted disk DEVICE WHY. Only a LUKS2 disk opened by a passphrase alone is restored`. For a container that isn't the root's: `RakuOS: the encrypted disk DEVICE isn't the root's, and no other is restored`. For a line of crypttab, see section 5 |
 | M6 | An entry has another LUKS word | `RakuOS: the boot entry FILE has WORD, which isn't restored: only a passphrase is` |
 | M7 | fs-verity is required | `RakuOS: FILE asks for fs-verity (WORD), which a backup doesn't keep, so the restored system wouldn't start`. For a setting that couldn't be read: `RakuOS: FILE couldn't be read, so whether it asks for fs-verity, which a backup doesn't keep, isn't known: if it does, the restored system wouldn't start` |
+| M8 | The dump is made by a user who isn't root. It is then the only reason given: that user can't look into the EFI partition or read the disks, so the other checks would name a wrong reason (R4 saw M2 say that the right partition had no shim) | `RakuOS: only root can read the EFI partition and the disks, by which bko-holt tells whether this system can be restored: run bko-holt dump as root` |
 
 **M2's reasons**, checked in this order:
 
@@ -149,6 +150,11 @@ At least one such entry must lead to the booted deployment. That also catches a
 read is refused by its name (`boot.rakuos.unread_entries`). `cmdline_json`
 (`boot.rs:1146`) already splits kernel words; its splitter is used here too.
 
+The entries also have `boot=UUID=`, with /boot's UUID. And
+`/boot/grub2/custom.cfg` has a rescue entry and a "previous package layers"
+entry for each deployment, with the same `root=` and `boot=` UUIDs. Load keeps
+both UUIDs, so these words still match after a restore. M4 doesn't check them.
+
 **Alternatives not taken:** calling the mount at /sysroot `/` in
 `backup_sources` alone, or a separate field such as `boot.ostree.root`. Load's
 mount stage and about ten other places read `storage.fstab`, so both need more
@@ -193,8 +199,14 @@ fine too. Dump also records, in a new `boot.rakuos`, the UUID that
 couldn't be read.
 
 The installer makes the directory `/boot/efi` on the boot partition, so it is
-there to mount on. While the partition is mounted read-only, RakuOS's own loader
-update should fail and try again at the next start (deduced).
+there to mount on.
+
+**M1's command must keep `ro`.** RakuOS's own loader update can run while the
+partition is mounted for a backup. It asks for a writable mount of its own. With
+ours read-only, that mount succeeds but is read-only too. The update's write
+then fails, and it is tried again at the next start. (R1 tried the mount; the
+failing write and the new try are from the update's source.) With ours writable,
+the update could change the boot loader while the backup reads it.
 
 **Guards against a backup made without it**
 
@@ -223,7 +235,7 @@ accept it with the comparison (R7).
 
 **What the installer makes:** a LUKS2 container with cryptsetup's defaults, and
 `rd.luks.name=UUID=root rd.luks.options=UUID=discard` in every boot entry. There
-is no crypttab. The image's own generic initramfs opens the container by those
+is no crypttab at all, in the deployment's `/etc` or the physical root's. The image's own generic initramfs opens the container by those
 words, so it doesn't need to be made again.
 
 **Why it can work:** load makes the container again with the same UUID, cipher,
@@ -232,11 +244,16 @@ load already asks for a passphrase (`load/commands.rs:6333-6400`). The new
 container has a new key inside and one passphrase; `lost_keyslot_notes` says so
 if the source had more.
 
-**A TPM install has the same kernel words.** The installer writes its crypttab
-into the physical root's `/etc`, not the deployment's, so crypttab doesn't show
-it either. The one sure sign is the token in the LUKS2 header. A user can add
-one later with RakuOS's `reenroll-tpm2`, so it is read at every dump
+**A TPM install has the same kernel words**, and no crypttab either: the
+installer tries to write one into the physical root's `/etc`, which doesn't
+exist, and only warns. The one sure sign is the token in the LUKS2 header. The
+installer makes one TPM key, bound to PCR 7. A user can add one later with
+RakuOS's `reenroll-tpm2`, so the header is read at every dump
 (`probe/luks.rs:198`).
+
+`reenroll-tpm2` also sets the header's `allow-discards` flag, and removing the
+TPM's key leaves that flag. It does no harm: load gives the new container the
+same flag (`cryptsetup open --persistent --allow-discards`, seen in R4's plan).
 
 **The change** in `ostree_problems` (`load/ostree.rs:421`):
 
@@ -262,10 +279,9 @@ one later with RakuOS's `reenroll-tpm2`, so it is read at every dump
 For a `systemd-tpm2` token the text adds: `Check that a passphrase opens it
 (cryptsetup open --test-passphrase --disable-external-tokens DEVICE), remove the
 TPM's key (systemd-cryptenroll --wipe-slot=tpm2 DEVICE), then dump and back up
-again`. Without `--disable-external-tokens` the TPM could open the disk by
-itself, and the check would pass with no passphrase asked for.
-That removes every TPM key; the installer probably makes two. For another token
-the text only names its type. `--keep-luks-header` doesn't change M5.
+again`. Without `--disable-external-tokens` the TPM opens the disk by itself, and
+the check passes with no passphrase asked for (seen in R4). The second command
+removes every TPM key. For another token the text only names its type. `--keep-luks-header` doesn't change M5.
 
 **M6 lists the good words, not the bad ones.** With a container, every entry
 with `ostree=` has `rd.luks.name=UUID=root` with that UUID. Beside it, only
@@ -364,9 +380,9 @@ comes from the ISO, so no network should be needed.
    Wait until `/var/lib/rakuos/layers-boot-check` is gone before switching off:
    with that file in the copy, the initramfs could go back to the older layers,
    which would look like a fault of the restore.
-7. Make a second deployment: ht1.sh needs exactly two. Try `ostree admin
-   deploy` of the same commit with one extra kernel word; if the layers don't
-   follow, use a real `bootc switch`, which downloads several GB (choice 5).
+7. Make a second deployment: ht1.sh needs exactly two. `ostree admin deploy` of
+   the same commit, with one extra kernel word, is enough: the package layers
+   follow. No `bootc switch` is needed.
 8. Before each dump or copy, wait until RakuOS's jobs that write /boot or the
    EFI partition have finished, and record it: `rakuos-os-entries` (2 minutes
    after the start), `rakuos-kernel-select-sync`, `rakuos-rescue-entries`,
@@ -455,23 +471,21 @@ install with the installer's `tpm2-luks-passphrase` and a software TPM.
 | A1 | Confirmed | `UUID=… /boot auto ro 0 0` is the only line, in both deployments' fstab |
 | A2 | Confirmed | Both entries have `root=UUID=`, `rootflags=subvol=/@` and `ostree=` once each, and alike. `kernel-select set ac` swaps the kernel files and leaves the entries as they were (not started again afterwards). They also have `boot=UUID=` (/boot's), which the spec didn't name |
 | A3 | Confirmed | Empty, root's, 0755. `mount -o ro,umask=0077 /dev/vda1 /boot/efi` works as printed. RakuOS's updater then gets a read-only mount too and can't write (its mount command was tried, not a real update) |
-| A4 | Confirmed | The partition isn't mounted, no automount waits for it, and there is no `/efi`. Only `bootloader-update` mounts it, in its own namespace, when there is a newer loader |
+| A4 | Confirmed | The partition isn't mounted, no automount waits for it, and there is no `/efi`. Two of RakuOS's jobs mount it for a moment, each in its own mount namespace, so a dump doesn't see it: `os-entries` mounts each EFI partition read-only, 2 minutes after the start, to look for other systems; `bootloader-update` mounts it writable when there is a newer loader |
 | A5 | Confirmed | `shim.efi`, `shimx64.efi` and `shimia32.efi`; `bootuuid.cfg` has the UUID that `blkid` gives for /boot |
 | A6 | Confirmed | LUKS2, one key slot (argon2id), no token, no flags, no crypttab in either `/etc`, mapper `root`. The words are `rd.luks.name=UUID=root`, `rd.luks.options=UUID=discard` and `rd.luks.options=discard` |
-| A7 | **Open**, for R4 | The mounts are as assumed: `/usr` and four `/run/rakuos/gens/.*` are overlays; `/nix` and `/var/lib/rakuos/layers` are directories of the root mounted again; nothing is on `/snap`; `findmnt` shows no erofs. What dump makes of them wasn't tried |
+| A7 | Confirmed (R4) | The sources are exactly `/` (from /sysroot, `/@`), `/boot` and `/boot/efi`. None is for `/usr`, `/nix`, `/snap` or the layers, and there is no erofs warning, or any other. The mounts: `/usr` and four `/run/rakuos/gens/.*` are overlays; `/nix` and `/var/lib/rakuos/layers` are directories of the root mounted again; nothing is on `/snap` |
 | A8 | Confirmed | dracut was run with `--no-hostonly` and holds no crypttab. The journal shows `systemd-cryptsetup@root` opening the disk by its UUID |
-| A9 | Confirmed | Neither setting is in the repository's config, and `prepare-root.conf` has `[composefs] enabled = yes`. No file has fs-verity: 0 of 221,188 objects, 2 deployment images and 223 layer files (`lsattr`; it does show `V` on a test file that has it) |
-| A10 | Confirmed | `COMPRESS_ZSTD` is in the superblock (`btrfs inspect-internal dump-super`). R4 checks that the dump says so |
-| A11 | Confirmed, but **one** token, not two | The TPM install wrote one `systemd-tpm2` token (PCR 7) in key slot 1, beside the passphrase in slot 0; a second one for the same PCRs is refused. `--wipe-slot=tpm2` removed it, and also two tokens put there by hand; the passphrase still opened the disk. `reenroll-tpm2` replaces the token and sets the header's `allow-discards` flag, which stays after the wipe. The installer's other TPM type, `tpm2-luks`, wasn't tried |
+| A9 | Confirmed | Neither setting is in the repository's config, and `prepare-root.conf` has `[composefs] enabled = yes`. No file has fs-verity: 0 of 221,188 objects, 2 deployment images and 223 layer files (`lsattr`; it does show `V` on a test file that has it). R4 looked at the layers' own images too, `layers/.NAME.N/usr.cfs`: 0 of 8 |
+| A10 | Confirmed | `COMPRESS_ZSTD` is in the superblock (`btrfs inspect-internal dump-super`), and in both dumps' features (R4). The plans mount the new root with `compress-force=zstd` |
+| A11 | Holds for what was tested: **one** token, not two | Tested: one install with `tpm2-luks-passphrase`, and tokens added by hand and by `reenroll-tpm2`, all with a software TPM. The install wrote one `systemd-tpm2` token (PCR 7) in key slot 1, beside the passphrase in slot 0; a second one for the same PCRs was refused. `--wipe-slot=tpm2` removed it, and also two tokens put there by hand; the passphrase still opened the disk. `reenroll-tpm2` replaces the token and sets `allow-discards`, which stays after the wipe. **Not tested:** the installer's other TPM type, `tpm2-luks`, and a real TPM chip. M5 looks for any token, so it should refuse those too |
 | A12 | Confirmed | `ID=rakuos`, `VERSION_ID=45`, `VARIANT_ID=kde`, no `OSTREE_VERSION` |
 | A13 | Confirmed | systemd 263 ran the unit from the SMBIOS credentials |
 | A14 | Confirmed | `Please enter passphrase for disk root:` comes on the serial console, with Plymouth on, and the typed passphrase opens the disk |
-| A15 | **Open**, for R4 | `@home` and `@snapshots` are there, empty and never mounted. What the dump records wasn't tried |
+| A15 | Confirmed (R4) | Both dumps record `@home` and `@snapshots` with `has_files: false`, and no warning says that they are mounted nowhere. Both in-place plans pass without `--accept-empty`; a note says that the two are made empty |
 
 **Also seen, for the pieces that follow:**
 
-- A TPM install has no crypttab at all: the installer tries to write one into the
-  physical root's `/etc`, which doesn't exist, and only warns.
 - The EFI partition has the GPT attribute `LegacyBIOSBootable`, and the btrfs has
   `BLOCK_GROUP_TREE`. The comparison in R7 should cover both.
 - `/boot/grub2/custom.cfg` holds a rescue entry and a "previous package layers"
@@ -480,6 +494,26 @@ install with the installer's `tpm2-luks-passphrase` and a software TPM.
   so no `bootc switch` was needed. Its own layer history starts empty.
 - OVMF can't start the ISO as a CD-ROM (shim fails to read GRUB); as a USB stick
   it starts.
+
+### What the dumps and plans showed (R4, 2026-12-28)
+
+Copies of both guests, on throwaway overlays, with this branch's bko-holt.
+Nothing was restored, and no target disk was written to.
+
+- **Dump.** The first one stops with M1. Its command, run as printed, mounts the
+  partition, and the next dump passes with no warning.
+- **Plans.** Four, without `--commit`, from a rescue system: each guest onto a
+  blank disk and in place. None is refused. Devices, UUIDs, PARTUUIDs, labels,
+  the attribute `LegacyBIOSBootable`, `block-group-tree` and the subvolumes match
+  the guests' `lsblk`, `blkid` and `findmnt`. Planned inside the running guest,
+  the LUKS one is refused, because its `/dev/mapper/root` is in use there.
+- **A TPM key** (software TPM, on the LUKS guest). Dump warns with M5, and load
+  refuses with it. M5's first command asks for the passphrase and fails on a
+  wrong one. Its second removes the token, and the next dump passes.
+- **A user who isn't root** was told that the right EFI partition was the wrong
+  one. M8 is the answer.
+
+The scenarios in `scenarios/rakuos.rs` are built from these two systems.
 
 ## 11. Choices for the user
 

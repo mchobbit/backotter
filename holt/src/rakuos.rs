@@ -141,6 +141,14 @@ pub(crate) fn refusals(v: &Value) -> Vec<Refusal> {
     if v.str_at(&["os", "id"]) != Some(OS_ID) {
         return Vec::new();
     }
+    // (What couldn't be read would be taken for something that isn't there: a
+    // boot loader, or the EFI partition's type.)
+    if v.get("privileged").and_then(Value::as_bool) == Some(false) {
+        return vec![Refusal {
+            text: "RakuOS: only root can read the EFI partition and the disks, by which bko-holt tells whether this system can be restored: run bko-holt dump as root".into(),
+            stops_dump: true,
+        }];
+    }
     let mut out = Vec::new();
     let mut other: Vec<String> = Vec::new();
     if v.at(&["boot", "ostree"]).is_none_or(Value::is_null) {

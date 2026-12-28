@@ -234,6 +234,7 @@ facts)
     verity "ostree objects" /sysroot/ostree/repo/objects
     verity "deployments' images" /sysroot/ostree/deploy -maxdepth 4 -name '.ostree.cfs'
     verity "layer store" /var/lib/rakuos/layers/store
+    verity "layers' images" /var/lib/rakuos/layers -maxdepth 2 -name usr.cfs
     row "A10 btrfs"; x btrfs inspect-internal dump-super "$r"; x findmnt -no OPTIONS /sysroot
     row "A12 os-release"; x cat /etc/os-release; echo "BKO OSTREE_VERSION lines: $(grep -c '^OSTREE_VERSION' /etc/os-release)"
     row "A15 @home and @snapshots, mounted?"; findmnt -rno TARGET,SOURCE | grep -E '\[/?@(home|snapshots)' || echo "neither is mounted"
@@ -302,6 +303,7 @@ offline)
     row "A9 fs-verity"; x cat "$arg/ostree/repo/config"
     verity "ostree objects" "$arg/ostree/repo/objects"
     verity "layer store" "$arg/ostree/deploy/default/var/lib/rakuos/layers/store"
+    verity "layers' images" "$arg/ostree/deploy/default/var/lib/rakuos/layers" -maxdepth 2 -name usr.cfs
     x ls -la "$arg/ostree/deploy/default/var/lib/rakuos" "$arg/ostree/deploy/default/var/lib/rakuos/layers"
     row "A10 btrfs"; x btrfs inspect-internal dump-super "$r"
     row "A15 @home and @snapshots"; subvolumes "$r"

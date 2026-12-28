@@ -182,14 +182,24 @@ we never saw it go wrong.
 | | | Haiku | 1.94.1 | yes, to be safe |
 | `testvm/holttest1d/holt-cross.sh` | bko-holt | FreeBSD, NetBSD, illumos, OpenBSD, DragonFly | 1.95.0 | yes, to be safe |
 | `testvm/bko-backup-proof/build.sh` | bko-holt, bko-backup (for a test) | Linux | 1.95.0 | yes, to be safe |
-| `testvm/og2/og2lib/faultguest.py`, `layouts.py`; `testvm/og2/fuzz/og2-fuzz` | bko-holt and og2-replay (for OtterGrind2's tests) | Linux | 1.95.0 | yes, to be safe |
+| `testvm/og2/og2lib/faultguest.py`, `layouts.py`; `testvm/og2/fuzz/og2-fuzz` | bko-holt, og2-replay and the planner bs2_plan (for OtterGrind2's tests) | Linux | 1.95.0 | yes, to be safe |
+| `testvm/backshot2/bs2all` | the planner bs2_plan (for BackShot2's tests) | Linux | 1.95.0 | yes, to be safe |
 | the commands in `holt/README.md` and `mondo/README.md` | bko-holt, bko-mondo | your own machine | yours | yes, before 1.100.0 |
 
 restic-bko is not in the table. It is written in Go, which doesn't use LLVM.
-Test builds (`cargo test`) don't get the flag either: we don't ship them.
+
+Other builds without the flag:
+
+- Tests (`cargo test`): we don't ship them. The planner bs2_plan is the
+  exception. It is a test program, but OtterGrind2 and BackShot2 trust its
+  answers, so it gets the flag.
+- cargo-zigbuild, which `stick/zig-tools.sh` installs. It is a build tool of
+  someone else, and we don't ship it.
 
 `testvm/test2/tests/test_rust_164297.py` guards this table. It fails when a
-script in `stick/` or `testvm/` makes a release build without the flag.
+script in `stick/`, `testvm/` or `rescue-gui/` makes a release build with cargo
+without the flag. It reads the text of the scripts, so it can miss a command
+that a script puts together from variables.
 
 ## How a build shows that it had the flag
 
@@ -201,11 +211,12 @@ right after the Rust version:
 | rustic-bko | the file `rustic-commit` next to it, last line | `rustc 1.95.0 (...) -C llvm-args=-unroll-runtime=false` |
 | bko-backup, bko-mondo | the file `PROGRAM.build` next to it | `rust rustc 1.95.0 (...) -C llvm-args=...` |
 | bko-rescue | the file `bko-rescue.built` next to it | `rust=rustc 1.95.0 (...) -C llvm-args=...` |
-| bko-holt | the build's `info.json`, `"rustc"` | the same text |
+| bko-holt | the build's `info.json`, `"rustc"`; HoltTest2 copies it to its `BUILD-INFO` | the same text |
+| bko-holt for ARM Linux | the file `bko-holt.build` next to it | `rust rustc 1.95.0 (...) -C llvm-args=...` |
 
 If a record doesn't name the flag, treat the build as one without it.
 
-Two scripts check this:
+Five scripts check this:
 
 - `stick/build-round.sh` reads the line `RUSTFLAGS for TARGET: ...` that the
   rustic fork's `build-backotter.sh` prints. If the line is missing, or
@@ -215,6 +226,17 @@ Two scripts check this:
   `BKO_ALLOW_NO_UNROLL_FIX=1`. It then installs the set and prints a warning.
   The set of today, `rel22`, needs that. (It also needs
   `BKO_ALLOW_FAST_PROFILE=1`, as before.)
+- `stick/img-refresh-rescue.sh` refuses a bko-rescue whose record doesn't name
+  the flag.
+- `stick/img-refresh-holt.sh` does the same for bko-holt and bko-mondo.
+- `stick/img-refresh-backup.sh` does the same for bko-backup. It doesn't look
+  at the bko-holt and rustic-bko that it puts next to it: the scripts above
+  checked those when they came in.
+
+These three take the same `BKO_ALLOW_NO_UNROLL_FIX=1`, with a warning. They
+refuse every build from before the flag, also one that is good, such as
+bko-rescue for illumos (Rust 1.100.1): build it again. They check only what
+comes in. A program that is in a set already stays there.
 
 To check a build while it runs, use `cargo build -v`. Each `rustc` line with
 `--target` must show the flag.
@@ -263,16 +285,27 @@ and illumos are full "lto=fat" builds without the flag.
   `RUSTFLAGS=` replaces the first. The static Linux builds have
   `-C target-feature=+crt-static` in it too, and holt-cross.sh has
   `--remap-path-prefix`.
-- **The flag doesn't reach everything.** Rust's standard library comes ready
-  made, so it doesn't get the flag. The exceptions are the builds that make
-  it themselves: DragonFly's rustic-bko, and holt-cross.sh for OpenBSD and
-  DragonFly. C code (zstd, ring) doesn't get it, because a C compiler
-  makes it. Build scripts and macros don't get it when there is a `--target`;
-  they run only during the build and aren't shipped.
+- **The flag reaches most of Rust's standard library, but not all.** The
+  library comes ready made. But in an "lto=fat" build its code is finished
+  inside our build, so it gets the flag too. We tested this on Linux with 1.95.0
+  and nightly-2026-10-31, on a small program: without the flag, the library's
+  functions had 29 and 15 pieces of code for left-over rounds. With the flag
+  they had none. Two cases stay without the flag:
+  - A "FAST" build doesn't do this, so there the library's ready-made code
+    stays as it is.
+  - One small part, `compiler_builtins`, is never finished inside our build.
+    (This is how Rust works, as far as we know; we did not test it.)
+
+  The builds that make the library themselves give the flag to all of it:
+  DragonFly's rustic-bko, and holt-cross.sh for OpenBSD and DragonFly.
+- **The flag doesn't reach C code** (zstd, ring, the system's C library),
+  because a C compiler makes it. Build scripts and macros don't get it either
+  when there is a `--target`; they run only during the build and aren't shipped.
 - **HoltTest2 looks for a ready-made bko-holt by its source code only.** A
   build of the same source without the flag looks the same to it, and it would
   use that one. So this change must be in place before the first HoltTest2 run
-  with Rust 1.95.0.
+  with Rust 1.95.0. `img-refresh-holt.sh` refuses such a build later, but the
+  tests have then run on it.
 - **The flag changes the program's bytes.** A check that compares bytes with an
   older build will differ. The cross-built bko-holt must pass its comparison
   with a native build (E2) again.
@@ -344,8 +377,9 @@ repository. Do the same in the rustic fork. In each place:
    Rust version text.
 2. In `stick/build-round.sh`, remove `built_flags`. In
    `stick/bko-bin-install.sh`, remove the check and `BKO_ALLOW_NO_UNROLL_FIX`.
+   In the three `stick/img-refresh-*.sh`, remove `flagged` and its calls.
 3. Remove `testvm/test2/tests/test_rust_164297.py`, and change the other tests
-   that name the flag (`git grep unroll-runtime`).
+   that name it (`git grep 164297` finds them too).
 4. In the fork, change `build-backotter.sh` and `BACKOTTER.md`.
 5. Remove the line in `CLAUDE.md`. Keep this file, and write at its top when
    and why the flag went.

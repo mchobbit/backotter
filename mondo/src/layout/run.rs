@@ -183,22 +183,43 @@ struct Read {
 
 impl Read {
     fn open(path: &Path) -> Result<Self, Refusal> {
+        // autorewritten
         let output = |e| Refusal::new("output", e);
-        let spot = Spot::find(path).map_err(output)?;
+        let no_layout = |e| Refusal::new("not_a_layout", e);
         let shown = entry::show(path.as_os_str().as_bytes());
+        let spot = Spot::find(path).map_err(output)?;
         if spot.is_link() {
             return Err(output(format!("{shown} is a symbolic link")));
         }
-        let no = |e: String| Refusal::new("not_a_layout", e);
-        let bytes = spot.read().map_err(no)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| no(format!("{shown} isn't UTF-8")))?;
-        let layout = json::parse(text).map_err(|e| no(format!("{shown} isn't JSON: {e}")))?;
+        let bytes = spot.read().map_err(no_layout)?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| no_layout(format!("{shown} isn't UTF-8")))?;
+        let layout =
+            json::parse(text).map_err(|e| no_layout(format!("{shown} isn't JSON: {e}")))?;
         Ok(Self {
             spot,
             bytes,
             layout,
         })
     }
+}
+
+/// The layout in FILE, held to MEDIA's backup.
+fn held(file: &Path, media: &Media, tools: &Tools) -> Result<(Value, Facts, Judged), Stop> {
+    let layout = Read::open(file)?.layout;
+    let facts = facts(media, tools)?;
+    let judged = accept::judge(&layout, &facts)?;
+    Ok((layout, facts, judged))
+}
+
+/// The file systems of the layout FILE, which is of MEDIA's backup, accepted or not.
+///
+/// # Errors
+///
+/// `--check`'s.
+pub fn places(file: &Path, media: &Media, tools: &Tools) -> Result<Vec<Place>, Stop> {
+    let (layout, facts, _) = held(file, media, tools)?;
+    Ok(room::places(&facts, &layout))
 }
 
 /// A layout that `unpack` may go by.
@@ -212,18 +233,6 @@ pub struct Usable {
     pub places: Vec<Place>,
 }
 
-/// The file systems of the layout FILE, which is of MEDIA's backup, accepted or not.
-///
-/// # Errors
-///
-/// `--check`'s.
-pub fn places(file: &Path, media: &Media, tools: &Tools) -> Result<Vec<Place>, Stop> {
-    let read = Read::open(file)?;
-    let facts = facts(media, tools)?;
-    accept::judge(&read.layout, &facts)?;
-    Ok(room::places(&facts, &read.layout))
-}
-
 /// The layout FILE is good for MEDIA and nothing in it waits for a yes: what
 /// `unpack --layout` asks before it writes.
 ///
@@ -231,9 +240,8 @@ pub fn places(file: &Path, media: &Media, tools: &Tools) -> Result<Vec<Place>, S
 ///
 /// `--check`'s, and `layout_not_accepted`.
 pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Result<Usable, Stop> {
-    let read = Read::open(file)?;
-    let facts = facts(media, tools)?;
-    let judged = accept::judge(&read.layout, &facts)?;
+    // autorewritten
+    let (layout, facts, judged) = held(file, media, tools)?;
     if judged.open() {
         let what = if judged.slipped() {
             "the layout isn't accepted, though its format says it is (it was changed by hand, or \
@@ -244,16 +252,12 @@ pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Re
         let text = format!("{what}: {}", command("--accept", file, dirs));
         return Err(Refusal::new("layout_not_accepted", text).into());
     }
-    let open = judged.made.arr_at(&["mondo", "open"]);
-    let mut look_at: Vec<Value> = open
-        .iter()
-        .filter(|o| matches!(show::level_of(o), Level::Start | Level::Loss))
-        .cloned()
-        .collect();
+    let mut look_at = judged.made.arr_at(&["mondo", "open"]).to_vec();
+    look_at.retain(|o| matches!(show::level_of(o), Level::Start | Level::Loss));
     look_at.sort_by_key(show::level_of);
     Ok(Usable {
-        places: room::places(&facts, &read.layout),
-        layout: read.layout,
+        places: room::places(&facts, &layout),
+        layout,
         look_at,
     })
 }

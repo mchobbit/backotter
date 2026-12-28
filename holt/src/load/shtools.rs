@@ -232,6 +232,11 @@ impl Reader {
         s.chars().enumerate().all(|(n, c)| self.peek(n) == c)
     }
 
+    /// Whether a character comes next that is none of ENDS.
+    fn before(&self, ends: &str) -> bool {
+        self.text.get(self.at).is_some_and(|c| !ends.contains(*c))
+    }
+
     /// Past the characters that come next, as long as IS holds for them.
     fn skip_while(&mut self, is: impl Fn(char) -> bool) {
         let rest = self.text.iter().skip(self.at);
@@ -261,6 +266,7 @@ impl Reader {
 
     /// Commands up to the text's end, or past the `)` that ends them.
     fn list(&mut self) {
+        // autorewritten
         // Whether the next word is a command's, and whether it is a
         // redirection's file.
         let (mut command, mut file) = (true, false);
@@ -268,7 +274,7 @@ impl Reader {
             match self.peek(0) {
                 ' ' | '\t' => self.at += 1,
                 '#' => {
-                    while self.at < self.text.len() && self.peek(0) != '\n' {
+                    while self.before("\n") {
                         self.at += 1;
                     }
                 }
@@ -294,6 +300,7 @@ impl Reader {
                     self.list();
                     command = false;
                 }
+                // `<(...)` is a word, or a redirection's file.
                 '<' | '>' if self.peek(1) == '(' => {
                     self.at += 2;
                     self.list();
@@ -301,38 +308,42 @@ impl Reader {
                 }
                 '<' if self.on("<<") => {
                     self.at += 2;
-                    while matches!(self.peek(0), '-' | ' ') {
-                        self.at += 1;
-                    }
-                    let end = self.word();
-                    let end = literal(&end).unwrap_or(end);
-                    self.here.push(end);
+                    self.here_document();
                 }
                 '<' | '>' => {
-                    self.at += 1;
                     while matches!(self.peek(0), '<' | '>' | '&' | '|') {
                         self.at += 1;
                     }
                     file = true;
                 }
                 _ => {
-                    let w = self.word();
-                    let fd =
-                        w.chars().all(|c| c.is_ascii_digit()) && matches!(self.peek(0), '<' | '>');
-                    if fd {
-                        continue;
+                    let word = self.word();
+                    let descriptor = matches!(self.peek(0), '<' | '>')
+                        && word.chars().all(|c| c.is_ascii_digit());
+                    if descriptor {
+                        // The `2` of `2>file`: part of the redirection.
+                    } else if file {
+                        file = false;
+                    } else if command {
+                        command = self.command(word);
                     }
-                    if std::mem::take(&mut file) || !command {
-                        continue;
-                    }
-                    command = self.command(w);
                 }
             }
         }
     }
 
+    /// Past the end's word of a here-document, which begins on the next line.
+    fn here_document(&mut self) {
+        while matches!(self.peek(0), '-' | ' ') {
+            self.at += 1;
+        }
+        let end = self.word();
+        self.here.push(literal(&end).unwrap_or(end));
+    }
+
     /// W, in a command's place: whether the next word is in one still.
     fn command(&mut self, w: String) -> bool {
+        // autorewritten
         if self.on("()") {
             self.at += 2;
             self.functions.push(w);
@@ -342,28 +353,25 @@ impl Reader {
             "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "!" | "{" | "exec" => true,
             "fi" | "done" | "esac" | "}" => false,
             "for" => {
-                while self.at < self.text.len() && !matches!(self.peek(0), ';' | '\n') {
-                    if matches!(self.peek(0), ' ' | '\t') {
-                        self.at += 1;
-                    } else {
-                        self.word();
-                    }
+                // `word` gets past a blank too.
+                while self.before(";\n") {
+                    self.word();
                 }
                 false
             }
             "case" => {
-                self.blanks();
-                self.word();
-                self.blanks();
-                self.word();
+                // `case WORD in`
+                for _ in 0..2 {
+                    self.blanks();
+                    self.word();
+                }
                 self.pattern()
             }
             "trap" => {
                 self.blanks();
                 let code = self.word();
-                if let Some(q) = code.chars().next().filter(|q| matches!(q, '"' | '\'')) {
-                    let code = code.trim_matches(q).replace("\\\"", "\"");
-                    self.read(&code);
+                if let Some(quote @ ('"' | '\'')) = code.chars().next() {
+                    self.read(&code.trim_matches(quote).replace("\\\"", "\""));
                 }
                 self.words.push(w);
                 false
@@ -378,17 +386,15 @@ impl Reader {
 
     /// Past a case's next pattern and its `)` (true), or its `esac`.
     fn pattern(&mut self) -> bool {
+        // autorewritten
         self.blanks();
         if self.on("esac") {
             self.at += 4;
             return false;
         }
-        while self.at < self.text.len() && self.peek(0) != ')' {
-            if matches!(self.peek(0), ' ' | '|' | '(') {
-                self.at += 1;
-            } else {
-                self.word();
-            }
+        // `word` gets past what stands between words too: a blank, `|`, `(`.
+        while self.before(")") {
+            self.word();
         }
         self.at += 1;
         true

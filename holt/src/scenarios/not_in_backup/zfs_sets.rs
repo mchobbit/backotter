@@ -430,13 +430,17 @@ fn the_sticks_and_bko_backups_layouts_are_told_apart() {
     );
     assert_eq!(of(&with(&["ZFS dataset tank (/tank)"])), none);
     // The stick's: it has what the system mounts, and each pool under its own root.
-    let mut stick = v.clone();
-    let pools = stick.at_mut(&["storage", "zfs", "tools", "imported_pools"]);
-    for p in pools.and_then(Value::as_array_mut).unwrap() {
-        let props = p.at_mut(&["properties"]).unwrap();
-        props.put("altroot", "/mnt/bko-src");
-    }
-    assert_eq!(of(&stick), ["tank/read", "tank/keys", "tank/vm"]);
+    // (TrueNAS has its data pools under /mnt when it runs, too.)
+    let under = |root: &str| {
+        let mut v = v.clone();
+        let pools = v.at_mut(&["storage", "zfs", "tools", "imported_pools"]);
+        for p in pools.and_then(Value::as_array_mut).unwrap() {
+            p.at_mut(&["properties"]).unwrap().put("altroot", root);
+        }
+        of(&v)
+    };
+    assert_eq!(under("/mnt/bko-src"), ["tank/read", "tank/keys", "tank/vm"]);
+    assert_eq!(under("/mnt"), ["tank/keys", "tank/vm"]);
     // What is too small to ask about is named, whoever made it.
     let (_, mut v) = with_pool(vec![sized("tank/x", 96)]);
     v.at_mut(&["storage"])

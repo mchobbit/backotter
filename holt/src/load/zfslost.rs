@@ -18,11 +18,11 @@
 //! what it hasn't (`By`).
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{imported_guid, pool_devices, zvols_of, Builder};
+use super::commands::{Builder, imported_guid, pool_devices, zvols_of};
 use super::layout::Layout;
 use super::rootmeta;
 use super::target::{Mapping, System};
-use super::{elsewhere, unbacked, Options};
+use super::{Options, elsewhere, unbacked};
 use crate::covered::{self, Hidden};
 use crate::json::{Obj, Value};
 use crate::other::Family;
@@ -38,6 +38,9 @@ pub const SMALL: u64 = 256 << 10;
 const OWN: u64 = 1 << 20;
 /// What versions of bko-backup before 2026-12-29 took for empty, and listed nowhere.
 const OLD_SMALL: u64 = 1 << 20;
+/// Where the rescue stick has the installed system (bko-stick-backup's `SRC`).
+/// (`TrueNAS` imports its pools under another root, /mnt, itself.)
+const STICK: &str = "/mnt/bko-src";
 /// How many a note names.
 const NAMED: usize = 10;
 
@@ -81,7 +84,7 @@ impl Set {
 
 /// What bko-backup made of a dataset that nothing had mounted, where LAYOUT is
 /// its: `snapshot_root` is there, as in the rescue stick's, which has each pool
-/// imported under a root of its own (`altroot`).
+/// imported under its own root (`altroot`: `STICK`).
 struct By<'a> {
     tool: bool,
     /// What isn't in the backup, in words (left_out.rs asks).  bko-backup writes it
@@ -110,7 +113,7 @@ impl<'a> By<'a> {
             .iter();
         let on_the_stick = pools.any(|p| {
             let alt = p.str_at(&["properties", "altroot"]);
-            p.get_str("name") == pool && alt.is_some_and(|a| a.starts_with('/'))
+            p.get_str("name") == pool && alt == Some(STICK)
         });
         let at = d.get_str("mountpoint").unwrap_or_default();
         self.tool

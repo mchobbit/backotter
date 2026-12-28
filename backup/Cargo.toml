@@ -59,6 +59,10 @@ harness = false
 name = "drive_root"
 harness = false
 
+[[test]]
+name = "place_root"
+harness = false
+
 [profile.release]
 lto = true
 strip = true

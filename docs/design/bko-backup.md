@@ -192,11 +192,15 @@ by name, rather than make a backup that would restore wrong.
    round, as their own bin set `backup-bin` (`linux-<arch>/{bko-backup,
    bko-holt, rustic-bko}` and one SHA256SUMS), built from that round's
    holt-bin and bko-bin files, never inside holt-bin (BB13).  Installed
-   together under `/usr/local/lib/backotter/` (open question 2).
+   together under `/usr/local/lib/backotter/` (open question 2) by setup,
+   or in `/usr/libexec/backotter/` by a package (distribution.md, "Built
+   (DI1)"); a command uses the bundle its own program is in.
    bko-backup runs the bundle's bko-holt for the read-backs
    (`snapshot-layout`, `luks-headers`), the commands a restore runs, and
-   for hint commands, always with `--archiver
-   /usr/local/lib/backotter/rustic-bko`, never a rustic-bko from PATH.
+   for hint commands; the read-backs with `--archiver` naming the
+   bundle's rustic-bko, never a rustic-bko from PATH.  Both programs are
+   started from copies in RAM of the bytes it checked, so a bundle
+   replaced meanwhile never mixes versions (DI1).
 5. **The snapshot format is bko-stick-backup's.**  `--as-path /` over a
    tree, the tool's own files with `--add-file` (system.json, LUKS2
    headers), `--set-atime yes`, `--group-by host,label`, `--host` the
@@ -363,7 +367,7 @@ refuses: see setup step 11).
    dump refuses, a system in "Refused in v1".  It runs the dry run's checks
    and shows what a backup would capture and how (the capture table,
    below).
-2. Install the bundle (open question 2).
+2. Install the bundle (open question 2); a package's stays where it is.
 3. **What is backed up.**  Every file system the system mounts or names
    in fstab (and every ZFS dataset of its pools), listed by disk with
    model, size and serial.  The internal disks the system needs (dump's
@@ -451,7 +455,9 @@ install.rs, schedule.rs, live.rs the machine's), backup/src/status.rs;
 whole-setup test tests/setup_whole.rs with rustic-bko .10 and bko-holt, no
 root).*  Where this section left it open:
 - Order: refusals, the bundle found and checked (and `/usr/local/lib`,
-  `/usr/local/sbin` and the folders above them closed to other users),
+  `/usr/local/sbin` and the folders above them closed to other users; a
+  package's bundle only checked where it is, and two bundles refused
+  first of all: DI1),
   then the target (step 4) before the disks (step 3), so the target's
   file system is never offered to be left out and a disk holding it
   can't be recorded (a target on a disk the system needs is refused,
@@ -626,7 +632,8 @@ root).*  Where this section left it open:
   the words go off the screen (scroll-back too) before two are typed
   back, three tries, and the words typed back go off it after.
 - Hooks (step 10): built in BB9 (see "Hooks", Built (BB9)).
-- Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`,
+- Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`
+  (a package's: `/usr/libexec/backotter/bko-backup run`),
   the file `bundle::verify` checks, never the `/usr/local/sbin` link
   (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
   exit 4 counted a success: the timer tries again; `KillMode=mixed`,
@@ -652,7 +659,8 @@ root).*  Where this section left it open:
   then exchanged with the old one in one step, `renameat2
   RENAME_EXCHANGE`, or moved in where the file system can't; SHA256SUMS
   flat) and the link `/usr/local/sbin/bko-backup`.  A file there that
-  isn't a link is refused.  An identical bundle is left as it is.
+  isn't a link is refused.  An identical bundle is left as it is.  Run
+  from `/usr/libexec/backotter/`, setup copies and links nothing (DI1).
 - `status`: no lock, nothing written (the repository opened as a dry
   run opens it); the last 5 runs' result.json, what holds the run lock
   now, the newest checked
@@ -727,7 +735,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    repository"; open question 11 for a restored copy).
    Busy checks (exit 4): a package
    manager holds its lock (dpkg, rpm, pacman, apk, xbps, zypper, emerge),
-   an updater from bs1-common's `UPDATERS` list is active.
+   an updater from bs1-common's `UPDATERS` list is active.  They come
+   after the repository is opened; but when the bundle's check fails, they
+   are asked at once: a package manager at work may be upgrading the bundle
+   itself, so the run is put off (exit 4), not failed (DI1).
 2. **Hold awake** for the whole run (logind inhibitor: sleep, idle, lid),
    as bs1-common's `hold_awake`.
 3. **Dump** in-process through `bko_holt::dump_layout` (BB0: the whole of
@@ -839,7 +850,7 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     is said and tagged (open question 14); a signal stops the run only
     after that, within 60 s.
 11. **Read-back**, every step against the new snapshot ID, every bko-holt
-    call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
+    call with `--archiver` naming the checked rustic-bko: `rustic-bko
     check ID --read-data --read-data-new --read-data-parent C
     --read-data-subset N/7`, C the group's newest checked snapshot and N
     the share of the old packs whose turn it is: the state's
@@ -1088,8 +1099,11 @@ this spec left it open, and what later steps fill in:
   a local repository is taken as this machine's by the folder it is in,
   which this install ID names, and its recorded ID; a REST one isn't
   (exit 1).
-- The bundle's SHA256SUMS (`/usr/local/lib/backotter`) is checked each
-  run; a mismatch stops it (exit 1).  Its folder, that folder's parents
+- The bundle's SHA256SUMS (`/usr/local/lib/backotter`, or a package's
+  `/usr/libexec/backotter`) is checked by each command that starts its
+  programs; a mismatch stops it (exit 1; a run is put off, exit 4, when a
+  package manager is at work), except `status`, which says it, prints the
+  rest and exits 0.  Its folder, that folder's parents
   and each file must be closed to other users' writes (a sticky folder
   root owns is allowed); no link is followed.
 - Review of BB6: system.json (step 1, the hardware check) is read from
@@ -3385,6 +3399,7 @@ the same sets go out with that round's images.
    (partition 1, `backotter/bin/linux-<arch>/`) so a plugged-in stick can
    install it.  `bko-backup setup` copies the bundle to
    `/usr/local/lib/backotter/` (bko-backup linked from `/usr/local/sbin`).
+   A `.deb` or `.rpm` is the other way (distribution.md).
    Immutable systems, NixOS and Guix, where that doesn't work, are
    refused in v1.
 3. **REST and the store layout.**  backup-store.md says every location uses

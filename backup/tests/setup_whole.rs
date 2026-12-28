@@ -37,6 +37,7 @@ use bko_backup::config::{Config, Keyboard, LeftOut, LeftOutId, Target};
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::lock;
+use bko_backup::run::place::Places;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::rustic::{Cache, Probe, Repo, Rustic, TagChange};
@@ -143,6 +144,13 @@ struct Test {
     tree: PathBuf,
     running: PathBuf,
     sbin: PathBuf,
+    places: Places,
+    /// The package upgraded whole in the middle of setup, once it checked
+    /// the bundle (`mount_target` is after that).
+    upgrade: bool,
+    /// The same just before that check, its bko-backup too (`others` is
+    /// between setup's first check and it).
+    upgrade_first: bool,
     scheduled: Vec<(Scheduler, PathBuf)>,
     dbs: Vec<bko_backup::hook::db::Db>,
     /// A rescue stick plugged in.
@@ -201,6 +209,13 @@ impl Host for Test {
         _say: &mut dyn FnMut(&str),
     ) -> Result<Option<PathBuf>, Stop> {
         assert!(uuid.eq_ignore_ascii_case(UUID), "{uuid}");
+        if std::mem::take(&mut self.upgrade) {
+            let fails = b"#!/bin/sh\nexit 99\n".to_vec();
+            packaged(
+                &self.places.package,
+                &[RUNNING.to_vec(), fails.clone(), fails],
+            );
+        }
         Ok(Some(self.drive.clone()))
     }
 
@@ -259,6 +274,11 @@ impl Host for Test {
     }
 
     fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
+        if std::mem::take(&mut self.upgrade_first) {
+            let next = b"the next bko-backup".to_vec();
+            let prints = b"#!/bin/sh\n".to_vec();
+            packaged(&self.places.package, &[next, prints.clone(), prints]);
+        }
         Ok(Vec::new())
     }
 
@@ -311,6 +331,10 @@ impl SetupHost for Test {
 
     fn sbin(&self) -> Option<PathBuf> {
         Some(self.sbin.clone())
+    }
+
+    fn places(&self) -> Places {
+        self.places.clone()
     }
 
     fn fs_type(&self, _p: &Path) -> Option<String> {
@@ -477,6 +501,12 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
         tree: tp.join("tree"),
         running: sub.join("bko-backup"),
         sbin: tp.join("sbin"),
+        places: Places {
+            local: tp.join("lib/backotter"),
+            package: tp.join("libexec/backotter"),
+        },
+        upgrade: false,
+        upgrade_first: false,
         scheduled: Vec::new(),
         dbs: vec![bko_backup::hook::db::Db::new(
             bko_backup::hook::db::Kind::PostgreSql,
@@ -495,6 +525,196 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
         &noise(3, 4096),
     );
     t
+}
+
+/// A package's bundle put in DIR (bko-backup, bko-holt and rustic-bko, each
+/// file by a rename), with its flat sums: its bko-backup.
+fn packaged(dir: &Path, files: &[Vec<u8>; 3]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    // Closed to others, whatever the umask.
+    for d in [dir.parent().unwrap(), dir] {
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let put = |name: &str, bytes: &[u8]| {
+        let new = dir.join(".dpkg-new");
+        write(&new, bytes);
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&new, dir.join(name)).unwrap();
+    };
+    let mut sums = String::new();
+    for (name, bytes) in ["bko-backup", "bko-holt", "rustic-bko"].iter().zip(files) {
+        put(name, bytes);
+        let _ = writeln!(sums, "{}  {name}", bko_holt::bytes::sha256_hex(bytes));
+    }
+    put("SHA256SUMS", sums.as_bytes());
+    dir.join("bko-backup")
+}
+
+/// Every file and link under DIRS, with its inode and what it holds.
+fn all_of(dirs: &[&Path]) -> Vec<(PathBuf, u64, Vec<u8>)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out = Vec::new();
+    let mut left: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
+    while let Some(p) = left.pop() {
+        let Ok(m) = p.symlink_metadata() else {
+            continue;
+        };
+        let holds = if m.is_dir() {
+            left.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            Vec::new()
+        } else if m.is_symlink() {
+            let to = std::fs::read_link(&p).unwrap();
+            to.into_os_string().into_encoded_bytes()
+        } else {
+            std::fs::read(&p).unwrap()
+        };
+        out.push((p, m.ino(), holds));
+    }
+    out.sort();
+    out
+}
+
+/// The package's bundle: set up where it is.  One bundle on a machine: two
+/// are refused, and so is adding the second, with nothing written.  With
+/// the tarball's removed, setup from the package goes on with its settings.
+#[test]
+fn the_packages_bundle() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-di1");
+    let tp = tmp.path();
+    let mut t = machine(tp, &rustic_bko, &holt);
+    let (local, package) = (t.places.local.clone(), t.places.package.clone());
+    let whole = || {
+        [
+            RUNNING.to_vec(),
+            std::fs::read(&holt).unwrap(),
+            std::fs::read(&rustic_bko).unwrap(),
+        ]
+    };
+    let from_tarball = t.running.clone();
+    // (Its own repository, still empty at each setup.)
+    let extra = r#", "recovery_key": false, "adopt_empty": true, "excludes": ["/srv/skip"]"#;
+    let a = answers(tp, "answers", extra);
+    let (d, _) = set_up(&mut t, &a, false);
+    d.unwrap();
+    assert_eq!(t.scheduled.last().unwrap().1, local.join("bko-backup"));
+    // A setting only config.json has, which setup keeps.
+    let at = t.paths.state.join("config.json");
+    let text = std::fs::read_to_string(&at).unwrap();
+    assert!(text.contains(r#""daily": 7"#), "{text}");
+    write_secret(
+        &at,
+        text.replace(r#""daily": 7"#, r#""daily": 3"#).as_bytes(),
+    );
+    let (cfg, id) = (config(&t), install_id(&t));
+
+    // The package's beside it.
+    let from_package = packaged(&package, &whole());
+    let state = t.paths.state.clone();
+    let (sbin, drive) = (t.sbin.clone(), t.drive.clone());
+    let places = [&state, &local, &package, &sbin, &drive].map(PathBuf::as_path);
+    let was = all_of(&places);
+    let refused = |t: &mut Test, exe: &Path, a: &Path, exit: Exit, code: &str| {
+        let was = all_of(&places);
+        let n = t.scheduled.len();
+        t.running = exe.to_path_buf();
+        let (d, _) = set_up(t, a, false);
+        let e = d.unwrap_err();
+        assert_eq!((e.exit, e.code), (exit, code), "{e:?}");
+        assert!(all_of(&places) == was, "something was written");
+        assert_eq!(t.scheduled.len(), n);
+        e.text
+    };
+    for exe in [&from_tarball, &local.join("bko-backup"), &from_package] {
+        let why = refused(&mut t, exe, &a, Exit::Refused, "two_bundles");
+        assert!(
+            why.contains(&format!("remove {}", local.display())),
+            "{why}"
+        );
+    }
+    assert!(all_of(&places) == was);
+
+    // The tarball's gone, its link left: no second one is added; the
+    // package's is taken as it is.
+    std::fs::remove_dir_all(&local).unwrap();
+    let why = refused(
+        &mut t,
+        &from_tarball,
+        &a,
+        Exit::Refused,
+        "package_installed",
+    );
+    assert!(
+        why.contains(&format!("`{} setup`", from_package.display())),
+        "{why}"
+    );
+    let other = format!(
+        r#"{extra}, "bundle": "{}""#,
+        tp.join("backotter-backup").display()
+    );
+    let other = answers(tp, "other", &other);
+    refused(&mut t, &from_package, &other, Exit::Usage, "bad_answers");
+    write(&package.join("bko-holt"), b"changed");
+    refused(&mut t, &from_package, &a, Exit::Failed, "bundle");
+    packaged(&package, &whole());
+
+    let was = all_of(&[&package, &sbin]);
+    let (d, rep) = set_up(&mut t, &a, false);
+    let done = d.unwrap();
+    assert_eq!(done.repository_id, cfg.repository_id);
+    assert_eq!(t.scheduled.last().unwrap().1, from_package);
+    assert_eq!((config(&t), install_id(&t)), (cfg, id));
+    assert!(!local.exists());
+    assert!(
+        all_of(&[&package, &sbin]) == was,
+        "the package's own, and the link"
+    );
+    let link = t.sbin.join("bko-backup").display().to_string();
+    assert!(
+        rep.said
+            .iter()
+            .any(|n| n.starts_with(&link) && n.contains("is gone")),
+        "{:?}",
+        rep.said
+    );
+
+    // Upgraded whole meanwhile: the rustic-bko setup checked goes on.
+    std::fs::remove_file(t.sbin.join("bko-backup")).unwrap();
+    t.upgrade = true;
+    let (d, rep) = set_up(&mut t, &a, false);
+    d.unwrap();
+    assert!(!t.upgrade && !rep.said.iter().any(|n| n.contains(&link)));
+    assert_eq!(
+        std::fs::read_dir(&t.sbin).unwrap().count(),
+        0,
+        "no link made"
+    );
+    // Upgraded whole before that check, its bko-backup too: no mix, stopped
+    // before the target is touched.
+    packaged(&package, &whole());
+    t.upgrade_first = true;
+    let kept = [&state, &sbin, &drive].map(PathBuf::as_path);
+    let was = all_of(&kept);
+    let (d, _) = set_up(&mut t, &a, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Deferred, "upgraded"), "{e:?}");
+    assert!(!t.upgrade_first && all_of(&kept) == was);
+    // And a run from the package's folder.
+    packaged(&package, &whole());
+    t.paths.bundle = package;
+    let _turn = turn();
+    let mut rep = Report::default();
+    let done = run::run(&mut t, &Options::default(), &mut rep);
+    assert_eq!(
+        run::decide::exit_of(&done),
+        Exit::Checked,
+        "{done:?} {:?}",
+        rep.said
+    );
 }
 
 /// QA 7: the backup drive is encrypted, unlocked now.  Setup takes it, and

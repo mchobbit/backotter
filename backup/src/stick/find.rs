@@ -731,48 +731,41 @@ pub enum Choice<'a> {
 /// Whether WANT (`--stick`) names S: its `stick_id`, its disk's kernel
 /// name or `/dev` path, or its serial.
 fn names(s: &Stick, want: &str) -> bool {
-    let w = want.trim();
-    s.stick_id
-        .as_deref()
-        .is_some_and(|i| i.eq_ignore_ascii_case(w))
-        || w == s.disk.name
-        || w.strip_prefix("/dev/") == Some(s.disk.name.as_str())
-        || s.disk.serial.as_deref() == Some(w)
+    let want = want.trim();
+    let is_id = |id: &str| id.eq_ignore_ascii_case(want);
+    s.stick_id.as_deref().is_some_and(is_id)
+        || want.strip_prefix("/dev/").unwrap_or(want) == s.disk.name
+        || s.disk.serial.as_deref() == Some(want)
 }
 
 /// Condition 5: the stick F leaves, WANT (`--stick`) choosing among them
 /// all (a refused one named is One, its refusal said by the caller).
 pub fn choose<'a>(f: &'a Finding, want: Option<&str>) -> Choice<'a> {
-    if let Some(w) = want {
-        let named: Vec<&Stick> = f.sticks.iter().filter(|s| names(s, w)).collect();
-        return match named.as_slice() {
-            [] => Choice::Unnamed,
-            [one] => Choice::One(one),
-            _ => Choice::Several(named),
-        };
-    }
-    let ok: Vec<&Stick> = f.sticks.iter().filter(|s| s.refused.is_none()).collect();
-    match ok.as_slice() {
+    // autorewritten
+    let left: Vec<&Stick> = f
+        .sticks
+        .iter()
+        .filter(|s| match want {
+            Some(want) => names(s, want),
+            None => s.refused.is_none(),
+        })
+        .collect();
+    match left.as_slice() {
+        [] if want.is_some() => Choice::Unnamed,
         [] => Choice::None,
         [one] => Choice::One(one),
-        _ => Choice::Several(ok),
+        _ => Choice::Several(left),
     }
 }
 
 /// The list of SEVERAL said when `--stick` must choose (condition 5):
 /// each stick's `stick_id` (or "no stick ID yet"), disk, size and serial.
 pub fn listed(several: &[&Stick]) -> String {
-    several
-        .iter()
-        .map(|s| {
-            format!(
-                "{} [{}]",
-                s.disk.words(),
-                s.stick_id.as_deref().unwrap_or("no stick ID yet")
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("; ")
+    let one = |s: &&Stick| {
+        let id = s.stick_id.as_deref().unwrap_or("no stick ID yet");
+        format!("{} [{id}]", s.disk.words())
+    };
+    several.iter().map(one).collect::<Vec<_>>().join("; ")
 }
 
 #[cfg(test)]

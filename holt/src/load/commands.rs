@@ -7684,9 +7684,12 @@ impl Builder<'_> {
     /// `zpool replace` and `zpool detach` leave the old disk its label.  Said,
     /// and close's check doesn't look for the pool there.
     fn left_labels(&mut self, name: &str, p: &Value, leaves: &[String]) {
-        let Some(guid) = self.pool_labels(p).and_then(|l| guid_text(l.get("pool_guid"))) else {
+        let Some(l) = self.pool_labels(p) else { return };
+        let Some(guid) = guid_text(l.get("pool_guid")) else { return };
+        // (With something else on it now, it is refused.)
+        if label_taken(self.layout, &l).is_some() {
             return;
-        };
+        }
         let mut left: Vec<String> = Vec::new();
         for d in &self.layout.disks {
             for n in std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)) {

@@ -36,7 +36,7 @@ caught at different moments; `bs1-manifest` tells those from real differences.
 | `a100.conf` | Lenovo A100 (F0J6006UFR) | Samsung PM9C1a 512 GB, `S7XMNF0Y787118` | `1c:83:41:e8:f7:38` | `bs1-a100` | yes |
 | `a100-bsd.conf` (FreeBSD lane) | the same | the same | the same | its own, `BS1BSD` (UFS) | yes |
 | `x13.conf` | ThinkPad X13 | Micron 256 GB, `214532A60C34` | `84:a9:38:9f:66:52` | `bs1-x13` | yes |
-| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 16 GB stick, `2F95738A`, since 2026-12-27) | yes |
+| `x13-bsd.conf` (FreeBSD lane, for MidnightBSD) | the same | the same | the same | its own `BS1BSD` (a 125 GB Lexar stick, `5403529639613871`, since 2026-12-28) | yes |
 | `g3.conf` | GMKtec NucBox G3 Pro (`choubox` until 2026-12-13) | TWSC TSC10N512-H6Q10S, `TTSMA259LX00914` | `e0:51:d8:20:b1:d5` | `bs1-g3` | yes (user, 2026-12-13) |
 
 `backshot1 --on x13 STEP` names one (or a conf's path); `BS1_CONF=x13` in the
@@ -2922,7 +2922,7 @@ FreeBSD above:
     export BS1_STATE=~/backotter-work/midnightbsd-x13/state   # not x13.conf's
     bs() { testvm/realworld/backshot1/backshot1 --on x13-bsd "$@"; }   # from the repository's root
     bs find-rescue                         # after the F12 boot of the stick
-    bs format-lane 2F95738A                # shows the drive; with --yes it ERASES it (once, for a new drive)
+    bs format-lane 5403529639613871             # shows the drive; with --yes it ERASES it (once, for a new drive)
     bs stage --rescue TOOLS_DIR            # this machine's bs1.conf, the script, the sets
     B=/mnt/bs1-backup/backshot1 R=$(cat $BS1_STATE/rescue-ip)
     export BS1_HOST=$R                     # the installed system has the same MAC, so mostly the same address

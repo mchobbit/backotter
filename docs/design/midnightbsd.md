@@ -557,7 +557,7 @@ the two files `adopt` leaves (the host key and its `.pub`); it can stay strict.
 | Disk | Serial | What is on it now | When it goes |
 |---|---|---|---|
 | The X13's internal disk, Micron, 256 GB | **214532A60C34** | the user's own FreeBSD 15.2 on ZFS (pool `zroot`, 1.2 GB used): the account `m`, its SSH key pair `/home/m/.ssh/id_ed25519`, `x13-setup.sh`, `x13-local.sh`, the Wi-Fi settings | at the install, and again at the restore |
-| The 16 GB stick, "Generic Flash Disk" | **2F95738A** | the FreeBSD 15.2 installer | at `format-lane --yes` |
+| The Lexar stick, 125 GB | **5403529639613871** | nothing: its Solus installer was erased on Bigfoot, 2026-12-28 | at `format-lane --yes` |
 
 Nothing of either comes back. The rescue stick (PNY, 07188A90D1861099) is
 started from, and isn't erased.
@@ -569,6 +569,10 @@ chat, something that names both disks and what is on the first:
 
 > Yes: erase the X13's disk 214532A60C34, with my own FreeBSD on it, and the
 > stick 2F95738A.
+
+**Given on 2026-12-28**, for both. The same day the user put the Lexar,
+5403529639613871, in the 16 GB stick's place and agreed to erase it. 2F95738A
+stays out of the X13 and isn't erased.
 
 **No program asks for this.** `x13-bsd.conf`, `bs1-lane` and
 `midnightbsd-bootstrap.sh` check which disk it is, by its serial, and that nothing
@@ -585,11 +589,11 @@ it, since its keys don't log in there. From the stick, nothing holds them back.
 2. Shut the X13 down. *You see:* the screen and the power light go off.
 3. Take the PNY stick out of Bigfoot. Put it in one of the X13's **own** USB
    ports, not in the hub. Leave the charger and the USB network adapter, with its
-   cable, plugged in. Leave the 16 GB stick out for now, and any other USB disk.
+   cable, plugged in. Leave the Lexar stick out for now, and any other USB disk.
 4. Switch on, press F12 at once, and choose the PNY stick ("USB 2.0 FD").
    *You see:* lines of white text for a minute or two, then BackOtter's rescue
    menu. Choose nothing there.
-5. Put the 16 GB stick in the X13's **other** own USB port. *You see:* perhaps a
+5. Put the Lexar stick in the X13's **other** own USB port. *You see:* perhaps a
    line or two of text. Nothing else happens yet.
 6. Write "ready" in the chat, and leave the X13 alone, with its lid open. *You
    see:* it restarts by itself four times in about half an hour: twice into a text
@@ -637,15 +641,15 @@ erased yet.
 
 **The gate.** Go on only if (1) the user's yes, in the words above, is in the
 chat; (2) the disks are 214532A60C34, 07188A90D1861099 and, once it is in,
-2F95738A, and no other; (3) the X13's disk holds what the yes names: `efi`,
+5403529639613871, and no other; (3) the X13's disk holds what the yes names: `efi`,
 `freebsd-boot`, `freebsd-swap`, `freebsd-zfs` and one pool, `zroot`. Anything
 else on it: stop and ask. Never `zpool import` with a name: that would write to
 the user's pool.
 
-**C. The 16 GB stick** (person's step 5):
+**C. The Lexar stick** (person's step 5):
 
-    bs format-lane 2F95738A                             # shows it: 16 GB, "Generic Flash Disk"
-    bs format-lane 2F95738A --yes                       # ERASES 2F95738A
+    bs format-lane 5403529639613871                     # shows it: 125 GB, Lexar
+    bs format-lane 5403529639613871 --yes               # ERASES it
     bs stage --rescue $T/tools
 
 **D. The install:**
@@ -674,11 +678,11 @@ the user's pool.
 | When | How to stop | What is left |
 |---|---|---|
 | Before C | do nothing more; the person restarts the X13 without the stick | the user's FreeBSD and the installer stick, as they were |
-| C | let `format-lane` end, then the same | the user's FreeBSD as it was; the 16 GB stick is erased |
+| C | let `format-lane` end, then the same | the user's FreeBSD as it was; the Lexar is erased |
 | D, once the bootstrap has said "started" | don't: let it end (about a minute) | the user's FreeBSD is gone from its first seconds. An install that failed has left no system: run D again from the stick |
 | After D, or between two steps of E | `bs release-drive`, then `s1 root@$R 'shutdown -p now'` | a working MidnightBSD |
 | During `phase1` | let it end (some minutes): stopping the driver doesn't stop it on the X13. Then `bs release-drive` | MidnightBSD as it was |
-| During `cycle` | let the round end. If the driver dies in the restore, the restore goes on by itself: wait until `s1 backotter@$R 'mdo cat /var/run/backotter/restore.exit'` prints a number. 0: `bs reboot`, `bs wait-host`, `bs verify RUN`. Else, or if the X13 was switched off: the stick by F12, `bs find-rescue`, `bs phase2 RUN` | the backup on 2F95738A is whole whatever happens to the disk |
+| During `cycle` | let the round end. If the driver dies in the restore, the restore goes on by itself: wait until `s1 backotter@$R 'mdo cat /var/run/backotter/restore.exit'` prints a number. 0: `bs reboot`, `bs wait-host`, `bs verify RUN`. Else, or if the X13 was switched off: the stick by F12, `bs find-rescue`, `bs phase2 RUN` | the backup on the Lexar is whole whatever happens to the disk |
 
 #### If the network fails after the install
 

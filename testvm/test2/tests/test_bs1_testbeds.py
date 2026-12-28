@@ -252,7 +252,7 @@ class Confs(unittest.TestCase):
         a100, x13 = raw("a100-bsd.conf"), raw("x13-bsd.conf")
         self.assertEqual(a100["NEVER_SERIAL"], x13["NEVER_SERIAL"])
         self.assertNotEqual(a100["LANE_SERIAL"], x13["LANE_SERIAL"])
-        self.assertEqual(x13["LANE_SERIAL"], "2F95738A")
+        self.assertEqual(x13["LANE_SERIAL"], "5403529639613871")
 
 
     def test_every_conf_sweeps_the_shared_adapters(self):

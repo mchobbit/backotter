@@ -2773,7 +2773,7 @@ is that the half that erases disks is also on every machine that's backed
 up, which is why `plan` is the default, nothing is written without
 `--commit`, and disks in use are refused.
 
-It keeps dump's rules: no dependencies, builds with Debian 13's cargo, and
+It keeps dump's rules: no dependencies, builds with cargo alone, and
 the system's own tools for every write.
 
 ## Decisions (2026-11-05)

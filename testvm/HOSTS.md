@@ -701,14 +701,17 @@ other sessions' runs.
      2 GiB. Every host also carries `/etc/sysctl.d/90-bko-memory.conf`
      (swappiness 100, page-cluster 0, watermark_boost 0, watermark_scale
      125, min_free_kbytes 1048576), Choubox since 2026-11-30.
-   - Rust from rustup, with rustfmt and clippy in every toolchain
+   - Rust from rustup: 1.95.0, which the scripts name (`HOLT_RUST_TOOLCHAIN`,
+     `BKO_RUST_TOOLCHAIN`), with rust-src and the targets that `rustup +1.95.0
+     target list --installed` shows on Copland, with rustfmt and clippy in every toolchain
      (`for t in $(rustup toolchain list | cut -d' ' -f1); do rustup
      component add rustfmt clippy --toolchain $t; done`). Only Chopin had
      rustfmt until 2026-11-30, when all five hosts got it.
    - For OtterGrind2 (docs/design/ottergrind2.md §7.3; OG2-1, 2026-12-21,
      on all six grind hosts): `nightly-2026-10-31` with llvm-tools (and
-     miri, rust-src on Chopin and Cinqcent); `cargo +1.94.1 install --locked
-     cargo-fuzz@0.13.2 cargo-mutants@27.1.0`; the fuzz workspace's vendored
+     miri, rust-src on Chopin and Cinqcent); `cargo +1.95.0 install --locked
+     cargo-fuzz@0.13.2 cargo-mutants@27.1.0` (those six built them with
+     1.94.1, the pinned Rust then); the fuzz workspace's vendored
      crates in `/bkoscratch/og2/vendor/fuzz-LOCKSHA` (the dir `testvm/og2/fuzz/og2-fuzz
      vendor-dir` prints: LOCKSHA is over the lock's crates.io packages only) and og2-plant's Go
      modules in `/bkoscratch/og2/cache/gomod`, fetched once on Chopin and

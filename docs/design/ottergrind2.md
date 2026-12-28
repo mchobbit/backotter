@@ -123,7 +123,7 @@ promote, no image rebuild. Fully non-interactive.
 - No work aimed into the forks (decision 3): no fork fuzz targets or
   workspaces, overlays, property targets, sanitizers, Miri, `go test
   -race`, cargo-mutants, regression tests, plants or commits (§12).
-- No new dependency in holt or rescue (holt/Cargo.toml:12-14,
+- No new dependency in holt or rescue (holt/Cargo.toml:13-15,
   rescue/Cargo.toml:10-12); nothing of og2 in their committed `src/`
   (only regression tests, §5.4).
 - No dm table, md array, LVM VG or mount over a failing device on a shared
@@ -141,7 +141,7 @@ promote, no image rebuild. Fully non-interactive.
 
 | # | Fact | Cite |
 |---|---|---|
-| 2.1 | holt and rescue have no crate dependencies on purpose (offline builds with Debian's cargo); rust-version 1.85 | holt/Cargo.toml:5,12-14; rescue/Cargo.toml:5,10-12 |
+| 2.1 | holt and rescue have no crate dependencies on purpose (offline builds with cargo alone); rust-version 1.95 (1.85 until 2026-12-28) | holt/Cargo.toml:5-6,13-15; rescue/Cargo.toml:5,10-12 |
 | 2.2 | RustAudit1's D9 chose a dependency-free test in holt's `cargo test` over cargo-fuzz "in a separate crate outside holt, on Chopin's nightly (stronger, needs nightly and a dependency, never shipped)" | docs/design/rust-audit.md:404-408 |
 | 2.3 | D9: bit flips, 0x00/0xFF stamps, truncation; via MemSource, FileSource, a 2 TiB FileSource; oracle no panic, under 1 s, allocations under 256 MiB, Mem = File. Debug-only overflows listed exactly in `KNOWN`: five `size_bytes = a*b` in probe/{bfs,ext,f2fs,misc,xfs}.rs (H2-03, "changes-output open"). No coverage feedback, no RNG | holt/src/d9.rs:20-56, :92, :253-275 |
 | 2.4 | rescue runs xorshift fuzz-style tests, 100,000 cases each, `BKO_RESCUE_FUZZ=N` | rescue/src/testkit.rs:1-5 |
@@ -158,7 +158,7 @@ promote, no image rebuild. Fully non-interactive.
 | 2.15 | The forks are another team's (user, 2026-12-08). Fork commits happen only on the main machine, on `backotter` (CLAUDE.md:12-13), never from a second controller (:132-133); OtterGrind1 allowed rustic_core/rustic fixes on the main machine (docs/ottergrind1.md:73-76). bko-holt runs rustic-bko by default as its archiver | holt/src/snaplayout.rs:42; luksfetch.rs:39 |
 | 2.16 | ForkAudit1 F2 ran Miri (Chopin) and ASan/LSan/TSan (Cinqcent) once, by hand, on nightly-2026-10-31; "miri (Chopin) and rust-src (Cinqcent) were there from the first run". rust-audit.md:144 said earlier Chopin had no miri. *Today: unverified* | testvm/audit/rust/forkaudit-f2.txt:21-27 |
 | 2.17 | Build hosts chopin, cinqcent (big), copland, cage, czerny, clementi (small); clementi and bigfoot `default: false`; choubox `cache` only, `stic_slots 1, holt_jobs 1, bs2_slots 1`, holds the user's projects; bigfoot arm64, never a test host. Small class: `stic_slots 2, holt_jobs 2, bs2_slots 2`; big: `holt_jobs 4, bs2_slots 5`. Clementi: 16 threads, 23 GiB | testvm/hosts.json:33-34, :130, :144, notes; CLAUDE.md:59-61, 72-76 |
-| 2.18 | Build hosts have rustup 1.94.1 and 1.85.1 with rustfmt and clippy; every host but chopin defaults to 1.85.1; holt-warm pins 1.94.1. Nightly beyond chopin and cinqcent: *unverified*. Bigfoot: rustup with stable only (aarch64). Go: go1.26.10 on all seven x86_64 hosts | testvm/HOSTS.md:585-588; testvm/holt-warm:41; facts versions.rustc, versions.go, machine (2026-12-08); `rustup toolchain list` on Bigfoot, 2026-12-08 |
+| 2.18 | Build hosts have rustup 1.94.1 and 1.85.1 with rustfmt and clippy; every host but chopin defaults to 1.85.1; holt-warm pins 1.94.1. Since 2026-12-28 the pin is 1.95.0, everywhere. Nightly beyond chopin and cinqcent: *unverified*. Bigfoot: rustup with stable only (aarch64). Go: go1.26.10 on all seven x86_64 hosts | testvm/HOSTS.md:585-588; testvm/holt-warm:41; facts versions.rustc, versions.go, machine (2026-12-08); `rustup toolchain list` on Bigfoot, 2026-12-08 |
 | 2.19 | Heavy work in `/mnt/bko-ram` under `cmp-run.sh --reserve D M`, as m, `WEAR_TAG=FAMILY:RUN[:CELL]`; wear budget 2 GB/host/run, 50 GB/host/day | CLAUDE.md:62-64; cmp-run.sh:58; test2/README.md:466-467 |
 | 2.20 | Root jobs use `sudo -n` and refuse without it; janitor rules are `glob kind keep action dest [hosts] [note]`, first match wins | testvm/test2/gate/fork-root.sh:70; testvm/janitor-rules.tsv:1-12 |
 | 2.21 | Fault primitives in use: loop images, `werror=report,rerror=report`, zram targets, QMP quit (bs2-qmp.py); dm-error/dm-flakey only designed | testvm/vm-run:411-423; docs/design/clonezilla-lessons.md:525, :622 |
@@ -196,7 +196,7 @@ New files (dispatcher and host side in Python 3 stdlib, like t2 and bs2):
 | Path | What | Keyed by |
 |---|---|---|
 | `testvm/og2/og2`, `og2-host`, `og2-guest-rt.sh`, `og2-fault-guest`, `og2-loadkill`, `og2lib/*.py`, `og2-plant/` | CLI, dispatcher, host runner, guest runners, findings store, fork-item writer and hand-off prompt (§5.5), shrinkers, oracles; S3's Go planter | nothing (outside every digest) |
-| `testvm/og2/targets/` | `og2-targets`: every target's body, oracle and mutator as `fn(&[u8])`, and a `replay` bin; no dependency; stable 1.94.1; path deps `../../../holt`, `../../../rescue` | nothing |
+| `testvm/og2/targets/` | `og2-targets`: every target's body, oracle and mutator as `fn(&[u8])`, and a `replay` bin; no dependency; stable 1.95.0; path deps `../../../holt`, `../../../rescue` | nothing |
 | `testvm/og2/fuzz/` | cargo-fuzz workspace: crates `holt`, `rescue` of 3-line `fuzz_target!` wrappers over og2-targets (`../targets`); Cargo.lock: libfuzzer-sys and its deps only | nothing |
 | `testvm/og2/overlay/{holt,rescue}/` | `fuzz_api` shims for private parsers, added to copies only (§4.1) | nothing |
 | `testvm/og2/plants/`, `cases/`, `tests/`, `{known,inventory,fault-accept,mutants-skip}.tsv` | planted bugs as patches or tool wrappers (§10); minimized tree, fault and layout cases (BackShot2 style); known SIGs, parser inventory, accepted fault messages, equivalent mutants; og2's unit tests | nothing (tests: decision 4) |
@@ -563,7 +563,7 @@ guest-hours, ≈80 cases).
 | ASan (+LSan) | every fuzz target (cargo-fuzz's default; part of S1's jobs) | nightly hosts | any report |
 | TSan | holt's tests of its pipe-reader threads (load/exec.rs, luksfetch.rs, sys.rs) with `-Zsanitizer=thread -Zbuild-std` | chopin, cinqcent | any report |
 | Miri | holt's recovery.rs tests (its `write_volatile` wipe, recovery.rs:65, is holt's one `unsafe` that is not a syscall: atimesback.rs:277, unflag.rs:270, settle.rs:70, zfsmount.rs:134 are FFI Miri cannot run) and the pure parser modules' tests (json, lzma, parttable, fatfs, bytes); not rescue (decision 7) | chopin, cinqcent (decision 2) | any UB |
-| cargo-mutants | slices below | build hosts, `cargo +1.94.1` | a missed mutant = `weak-test` |
+| cargo-mutants | slices below | build hosts, `cargo +1.95.0` | a missed mutant = `weak-test` |
 
 **Mutation slices.** A slice is one file with its module's test filter
 (*syntax checked in OG2-10*), `--timeout-multiplier 2`, `--jobs 2`,
@@ -941,10 +941,10 @@ cell wait on the big hosts' narrow lane (at most 10 of 52 GiB, criterion
 
 ### 7.2 Toolchains and dependencies
 
-Every og2 Rust build sets `RUSTUP_TOOLCHAIN` (§2.18): 1.94.1 for
+Every og2 Rust build sets `RUSTUP_TOOLCHAIN` (§2.18): 1.95.0 for
 og2-targets (`og2-replay`: seeds, replay, properties), cargo-mutants and
 og2's own holt and rescue builds and tests (og2lib/local.py `stable_env`),
-holt's other builds via holt-warm's pin; a controller without 1.94.1 uses
+holt's other builds via holt-warm's pin; a controller without 1.95.0 uses
 its own stable, a host job without it is HARNESS, as is a fuzz job whose
 seeds do not build or run (it never fuzzes without them);
 `nightly-2026-10-31` (§2.16) for cargo-fuzz, sanitizers and Miri, recorded
@@ -952,7 +952,7 @@ on each finding. Go (go1.26.10 on every build host, §2.18) only
 cross-builds og2-plant on one build host; no cgo, no `-race`. No fork is
 built. holt and rescue keep `[dependencies]` and `[dev-dependencies]` empty
 (a dev-dependency breaks `cargo test --offline`); og2-targets has none
-(edition 2024, rust-version 1.85). The
+(edition 2024, rust-version 1.95). The
 fuzz workspace (libfuzzer-sys only) is never in holt's or rescue's build,
 `stick/` or `make-img.sh`, never shipped; the overlay goes to copies only.
 
@@ -964,7 +964,7 @@ The user approves the list; then one host at a time, no t2 run live on it:
    on copland, cage, czerny, clementi (fuzzing only); `rustup component add
    miri rust-src llvm-tools --toolchain nightly-2026-10-31` on chopin and
    cinqcent where missing (Miri and TSan there only, decision 2).
-2. `cargo +1.94.1 install --locked cargo-fuzz@VER cargo-mutants@VER` into
+2. `cargo +1.95.0 install --locked cargo-fuzz@VER cargo-mutants@VER` into
    `~m/.cargo/bin` on the build hosts (fetches from crates.io).
 3. One fetch on Chopin: `cargo vendor` for og2's `fuzz` workspace into
    `/bkoscratch/og2/vendor/fuzz-LOCKSHA`, `go mod download` for og2-plant
@@ -1294,7 +1294,7 @@ OtterGrind1's grants ("A fork fix (", "Local vm-store publish", "may add
 guests"); `node --check`; a dry run against `og2 dispatch --dry` and a
 fake t2 in which a fork:rustic FAIL goes to `og2 fork-item`, not a
 fixer. og2-targets: `cargo test --offline` with the overlay over the
-seeds, on the controller's stable (§2.18) or 1.94.1 on a build host.
+seeds, on the controller's stable (§2.18) or 1.95.0 on a build host.
 
 ## 16. Build steps
 

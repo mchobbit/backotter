@@ -176,7 +176,7 @@ by name, rather than make a backup that would restore wrong.
    boot-menu.md gets a line saying so.
 2. **Its own crate on bko-holt's library.**  A crate `bko-backup` at the
    repository's top (`backup/`), depending on bko-holt by path
-   (`../holt`) and on nothing else; same edition, MSRV 1.85 and lint
+   (`../holt`) and on nothing else; same edition, MSRV (1.95 since 2026-12-28) and lint
    policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
    planning, recovery and JSON code (made `pub` where they aren't).
    Outside `holt/` so a bko-backup-only commit doesn't make HoltTest2's

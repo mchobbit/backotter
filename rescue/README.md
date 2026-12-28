@@ -40,7 +40,7 @@ restarts nothing.
 ## Rules
 
 - No dependencies at all, no C (but `abi/abi.c`, the header test's).  It
-  builds offline with Rust 1.85, edition 2021.
+  builds offline with Rust 1.95, edition 2021.
 - `src/json.rs` is holt's, `holt/src/json.rs`, included by `#[path]`.
   Build from a repo-shaped tree: `rescue/` and `holt/src/json.rs`.
 - Unsafe code only in `src/term/ffi.rs`, in small safe wrappers, each with
@@ -57,6 +57,7 @@ same, "On the Mac" below):
 rsync -aR --delete --exclude target rescue holt/src/json.rs holt/src/bip39-english.txt \
   testvm/rescue HOST:backotter-work/rescue-build/
 ssh HOST 'cd ~/backotter-work/rescue-build/rescue &&
+  export RUSTUP_TOOLCHAIN=1.95.0 PATH=$HOME/.cargo/bin:$PATH &&
   cargo build --locked --offline && cargo test --locked --offline &&
   sh abi/check.sh target/debug/bko-rescue &&
   python3 ../testvm/rescue/pty-test.py target/debug/bko-rescue &&
@@ -100,8 +101,8 @@ three pty runs and `--demo` run there.  It is never a rescue platform:
 no image, `build-holt.sh`, `img-refresh-rescue.sh` or bincheck names it,
 and what only a rescue system does (mounting the stick, a restore's
 `bko-holt load`) isn't ported.  From `rescue/`, with rustup's cargo (the
-1.85 floor too: `rustup toolchain install 1.85 --profile minimal`, then
-`cargo +1.85 test`), a target directory of your own so `target/` stays
+1.95 floor too: `rustup toolchain install 1.95.0 --profile minimal`, then
+`cargo +1.95.0 test`), a target directory of your own so `target/` stays
 the farm's:
 
 ```sh

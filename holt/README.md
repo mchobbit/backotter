@@ -371,7 +371,7 @@ entries; docs/design/zfsbootmenu.md).  Build it static
 (`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target
 x86_64-unknown-linux-gnu`) to run it on musl systems such as Alpine and Void
 too; on the other systems, build it there
-(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.85).
+(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.95).
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
 from the devices themselves.  As another user `dump` falls back to udev's
 database and says so under `warnings`; `load` won't plan from such a dump.
@@ -1035,21 +1035,24 @@ bko-recovery-words check aban abil able ...   # or the words on standard input
 
 ## Building
 
-No dependencies; builds offline with Debian 13's own cargo (1.85):
+No dependencies; builds offline with Rust 1.95 or later (rustup's: Debian 13's
+own, 1.85, is too old):
 
 ```
 cargo build --release      # target/release/bko-holt (and bko-recovery-words)
 ```
 
 The shipped Linux binary is built on Chopin by
-`testvm/holttest1d/build-holt.sh linux` with rustup's 1.94.1, named in
+`testvm/holttest1d/build-holt.sh linux` with rustup's 1.95.0, named in
 `RUSTUP_TOOLCHAIN` (`HOLT_RUST_TOOLCHAIN` changes it), never the host's
-rustup default: that is the Rust the shipped builds have used, so a host
-whose default changes (Chopin's reinstall reset it) still builds the same.
-Holt itself still builds with 1.85 (`rust-version`).  Without that
-toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
+rustup default: a host whose default changes (Chopin's reinstall reset it)
+still builds the same.  1.95 is also the oldest Rust that bko-holt promises
+to build with (`rust-version`).  Without that
+toolchain it stops and says how to add it (`rustup toolchain install 1.95.0
 --profile minimal`).  The other systems build with their own packaged Rust,
-1.85 or later.
+1.95 or later, but for Haiku, whose newest is 1.94.1: `build-holt.sh haiku`
+passes cargo `--ignore-rust-version` until HaikuPorts has 1.95.  So the code
+must not use anything newer than 1.94.1 yet.
 
 `testvm/list-decisions [NAME]` lists the design decisions marked in the
 source (`DECISION(name)`), of every program here.

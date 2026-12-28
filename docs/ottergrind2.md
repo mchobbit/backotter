@@ -511,7 +511,7 @@ claim. One host at a time, no t2 run live on it.
 
 1. Spec §7.3's installs: nightly-2026-10-31 on the grind hosts; Miri,
    rust-src and llvm-tools on chopin and cinqcent; cargo-fuzz and
-   cargo-mutants (`cargo +1.94.1 install --locked`).
+   cargo-mutants (`cargo +1.95.0 install --locked`).
 2. The fuzz vendor dir: `testvm/og2/fuzz/og2-fuzz vendor-dir` prints it.
    `cargo vendor` into it on Chopin, then rsync it to each grind host.
 3. og2-plant's Go modules, on Chopin: `cd testvm/og2/og2-plant &&
@@ -539,7 +539,7 @@ claim. One host at a time, no t2 run live on it.
    `/bkoscratch/og2/host-check/fault-guest-STAMP/`).
 5. `testvm/og2/host-check [--hosts H,...] [--json]` (default: the six grind
    hosts), read-only: per host a PASS, WARN or FAIL line for the nightly
-   with llvm-tools (Miri and rust-src on chopin and cinqcent), 1.94.1,
+   with llvm-tools (Miri and rust-src on chopin and cinqcent), 1.95.0,
    `cargo fuzz --version`, `cargo mutants --version`, the fuzz vendor dir
    (non-empty), Go go1.26.10, og2-plant's GOMODCACHE (WARN only: S3
    withheld), ports 3600-3619, `sudo -n true`, `/mnt/bko-ram`, the kernel,
@@ -719,7 +719,7 @@ S5 (OG2-9):
     `/bkoscratch/backshot2/sources/*/tools`; then a live `og2 dispatch 1`.
 
 S6 (OG2-10):
-11. `RUSTUP_TOOLCHAIN=1.94.1 testvm/og2/og2 mutants-slices --count --tree
+11. `RUSTUP_TOOLCHAIN=1.95.0 testvm/og2/og2 mutants-slices --count --tree
     ~/backotter-work/og2-wt` on a build host.
 12. Plants: `og2 prove s6-lzma-miri --host chopin`, `og2 prove
     s6-tsan-racy-counter --host cinqcent`, `og2 prove s6-mutants-luksfetch

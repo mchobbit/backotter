@@ -20,8 +20,8 @@ Code references are to main at b9cacea plus the uncommitted tree, read
 ## Summary
 
 - **One crate, `rescue/`,** beside `holt/`, building one file, `bko-rescue`.
-  No dependencies: no crates.io, no C.  It builds offline with Debian 13's
-  cargo (Rust 1.85 is the floor) and the way `build-holt.sh` builds bko-holt.
+  No dependencies: no crates.io, no C.  It builds offline with
+  cargo alone (Rust 1.95 is the floor, 1.85 until 2026-12-28) and the way `build-holt.sh` builds bko-holt.
   It shares one file of holt's source, the JSON reader (`holt/src/json.rs`),
   and links nothing of bko-holt (D2).
 - **Four layers:** the terminal (raw mode, size, keys, output profiles), a
@@ -197,11 +197,11 @@ Three findings that shape the plan:
 name = "bko-rescue"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"      # it includes holt's json.rs
 publish = false
 
-# No dependencies, as holt/'s: offline, with Debian's own cargo.
+# No dependencies, as holt/'s: offline, with cargo alone.
 [dependencies]
 
 [lib]
@@ -226,7 +226,7 @@ strip = true
 - An unsupported `target_os` is a `compile_error!`, not a silent stub.
   macOS builds too, for development only ("Testing", 2026-12-09): never a
   family of the images.
-- Rust features used are all older than 1.85: `offset_of!` (1.77, for the
+- Rust features used are all old: `offset_of!` (1.77, for the
   header test), `IsTerminal` (1.70), `OnceLock` (1.70).
 
 ### Modules
@@ -791,12 +791,9 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   tests (`cargo test`, about two minutes) when the tree also has what they
   read, `holt/src/bip39-english.txt` and `testvm/rescue`; the guests' builds
   say `none`.  Exit 3 when they fail.
-- **Linux amd64:** on a farm host, rustup's 1.94.1 (`HOLT_RUST_TOOLCHAIN`),
-  `+crt-static`, as bko-holt.  Also once per change with
-  `CARGO=/usr/bin/cargo` (Debian 13's 1.85), to hold the floor (*Check*
-  Debian's cargo is on the hosts).  ui.md says bko-rescue builds "with
-  Debian 13's cargo"; in fact the shipped Linux bko-holt is built with
-  rustup's 1.94.1, so 1.85 is a floor that has to be tested, not what ships.
+- **Linux amd64:** on a farm host, rustup's 1.95.0 (`HOLT_RUST_TOOLCHAIN`),
+  `+crt-static`, as bko-holt.  That is the floor too since 2026-12-28 (it was
+  Debian 13's 1.85), so no build with another cargo is needed to hold it.
 - **linux-arm64:** natively on Bigfoot, as `build-holt.sh linux-arm64`
   builds bko-holt (docs/design/arm64.md, A2).
 - **FreeBSD, NetBSD, OpenBSD, DragonFly, illumos, Haiku:** in `freebsd14`,

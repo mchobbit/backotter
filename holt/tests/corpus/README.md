@@ -1445,7 +1445,7 @@ paths: cmp-run.sh changes to ~/backotter-work, and cargo test runs in holt/.
 
 ```
 testvm/test2/h1/collect-dumps.sh --out RAW         # default T2_HOST_ROOT/h1-raw
-~/backotter-work/cmp-run.sh --reserve 2 4 env CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
+~/backotter-work/cmp-run.sh --reserve 2 4 env RUSTUP_TOOLCHAIN=1.95.0 CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
     BKO_HOLT_CORPUS_RAW=RAW BKO_HOLT_CORPUS_OUT=OUT ~/.cargo/bin/cargo test \
     --manifest-path "$PWD/holt/Cargo.toml" --test corpus_build -- --ignored --nocapture
                                                    # twice, into two OUTs: the same sha256s
@@ -1475,7 +1475,7 @@ Both absolute, and run from the copy's root, as above.
 ```
 printf '%s\n' GUEST... > SOURCES
 testvm/test2/h1/collect-dumps.sh --sources SOURCES --out RAW
-~/backotter-work/cmp-run.sh --reserve 2 4 env CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
+~/backotter-work/cmp-run.sh --reserve 2 4 env RUSTUP_TOOLCHAIN=1.95.0 CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
     BKO_HOLT_CORPUS_RAW=RAW BKO_HOLT_CORPUS_OUT=OUT ~/.cargo/bin/cargo test \
     --manifest-path "$PWD/holt/Cargo.toml" --test corpus_build -- --ignored --nocapture
                                                    # twice, into two OUTs: the same sha256s

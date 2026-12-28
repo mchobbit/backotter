@@ -33,6 +33,60 @@ pub(crate) const LOCK: &str = "/run/abroot/operation.lock";
 /// backup tree has them.
 pub(crate) const INIT_AT: &str = "/boot/init";
 pub(crate) const FUTURE_AT: &str = "/part-future";
+
+/// The merged abroot.json, keys as written, the later file's last.
+pub(crate) struct Config {
+    keys: Vec<(String, Value)>,
+    pub files: Vec<&'static str>,
+}
+
+impl Config {
+    /// A key's value: viper matches keys whatever their case, and the last
+    /// one read wins (the installer's /etc copy repeats the image's keys,
+    /// `thinProvisioning: false` first and `true` after).
+    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+        self.keys
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v)
+    }
+
+    /// A string key, None when missing or empty.
+    pub(crate) fn str(&self, key: &str) -> Option<String> {
+        let s = self.get(key)?.as_str()?;
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    /// thinProvisioning, as viper's `GetBool` reads it.
+    pub(crate) fn thin(&self) -> bool {
+        match self.get("thinProvisioning") {
+            Some(Value::Bool(b)) => *b,
+            Some(Value::Str(s)) => matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "t"),
+            _ => false,
+        }
+    }
+}
+
+/// abroot.json on the running root, when there is one: the marker of an
+/// `ABRoot` system (os-release says `vanilla`, but `ABRoot` is what matters).
+pub(crate) fn config(sys: &Sys) -> Option<Config> {
+    // autorewritten
+    let mut keys = Vec::new();
+    let mut files = Vec::new();
+    for f in CONFIGS {
+        let Some(text) = sys.read(f) else { continue };
+        files.push(f);
+        match crate::json::parse(&text) {
+            Ok(Value::Obj(kv)) => keys.extend(kv),
+            _ => sys.warn(format!(
+                "ABRoot: {f} isn't a JSON object; its keys are left out of boot.abroot.config"
+            )),
+        }
+    }
+    (!files.is_empty()).then_some(Config { keys, files })
+}
+
 /// The options of a read-only mount of a filesystem of type TY that
 /// replays no log (`crate::rolog::clean_options`): ext3/ext4 `noload`,
 /// btrfs `rescue=nologreplay`, XFS `norecovery,nouuid`; other types plain
@@ -72,60 +126,6 @@ impl Coded {
     pub(crate) fn codes(&self) -> Vec<&'static str> {
         self.0.borrow().iter().map(|(c, _)| *c).collect()
     }
-}
-
-/// The merged abroot.json, keys as written, the later file's last.
-pub(crate) struct Config {
-    keys: Vec<(String, Value)>,
-    pub files: Vec<&'static str>,
-}
-
-impl Config {
-    /// A key's value: viper matches keys whatever their case, and the last
-    /// one read wins (the installer's /etc copy repeats the image's keys,
-    /// `thinProvisioning: false` first and `true` after).
-    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
-        self.keys
-            .iter()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(key))
-            .map(|(_, v)| v)
-    }
-
-    /// A string key, None when missing or empty.
-    pub(crate) fn str(&self, key: &str) -> Option<String> {
-        self.get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    }
-
-    /// thinProvisioning, as viper's `GetBool` reads it.
-    pub(crate) fn thin(&self) -> bool {
-        match self.get("thinProvisioning") {
-            Some(Value::Bool(b)) => *b,
-            Some(Value::Str(s)) => matches!(s.to_ascii_lowercase().as_str(), "true" | "1" | "t"),
-            _ => false,
-        }
-    }
-}
-
-/// abroot.json on the running root, when there is one: the marker of an
-/// `ABRoot` system (os-release says `vanilla`, but `ABRoot` is what matters).
-pub(crate) fn config(sys: &Sys) -> Option<Config> {
-    let mut keys = Vec::new();
-    let mut files = Vec::new();
-    for f in CONFIGS {
-        let Some(t) = sys.read(f) else { continue };
-        files.push(f);
-        match crate::json::parse(&t) {
-            Ok(Value::Obj(kv)) => keys.extend(kv),
-            _ => sys.warn(format!(
-                "ABRoot: {f} isn't a JSON object; its keys are left out of boot.abroot.config"
-            )),
-        }
-    }
-    (!files.is_empty()).then_some(Config { keys, files })
 }
 
 /// A filesystem the dump found, with its label: `ABRoot`'s way of finding

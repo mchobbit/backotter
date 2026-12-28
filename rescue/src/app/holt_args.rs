@@ -186,8 +186,11 @@ impl Load {
     }
 }
 
+/// A bko-holt command, with what its command line is made of.
 pub enum HoltCmd<'a> {
+    /// Its version and the api features it lists.
     Version,
+    /// The machines the stick knows, and their repositories.
     Stick,
     /// The machine's layout, from its system.json on the stick, to `out`.
     StickCopy {
@@ -220,6 +223,8 @@ pub enum HoltCmd<'a> {
     RecoveryWords {
         out: &'a Path,
     },
+    /// The bug report, to `out`.  `strip` is a file of words to take out of
+    /// it, which `no_redact` leaves no use for.
     ReportBug {
         out: &'a Path,
         no_redact: bool,

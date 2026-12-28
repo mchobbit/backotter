@@ -167,12 +167,16 @@ pub(super) fn of_facts(facts: &Facts) -> Vec<Second> {
 }
 
 impl Second {
-    /// What it is, what becomes of it, and what the user can do: of `Second::at`,
-    /// which isn't named first.
+    /// What it is, what becomes of it, and what the user can do.  This is about
+    /// `Second::at`, which the caller has to name before it.
     pub(crate) fn text(&self) -> String {
-        let (at, own) = (show(self.at.as_bytes()), show(self.own.as_bytes()));
-        // `findmnt /boot` shows nothing of an ESP at /boot/efi.
-        let delete = if below(&self.own.as_bytes()[1..], &self.at).is_some() {
+        // autorewritten
+        let [at, own, device] =
+            [&self.at, &self.own, &self.device].map(|name| show(name.as_bytes()));
+        let own_is_below = below(&self.own.as_bytes()[1..], &self.at).is_some();
+        // `findmnt /boot` shows nothing of an ESP at /boot/efi, so who deletes all of
+        // /boot after it deletes the ESP.
+        let delete = if own_is_below {
             format!(
                 "delete from {at} only what {own} has too.  Keep {at} itself and everything in \
                  {own}: that is the partition itself"
@@ -181,13 +185,12 @@ impl Second {
             format!("delete the files in {at}, but keep the directory")
         };
         format!(
-            "a second copy of the files of the EFI system partition ({}).  While Mondo ran, \
-             that partition was mounted at {own} and also here, so the backup has its files \
+            "a second copy of the files of the EFI system partition ({device}).  While Mondo \
+             ran, that partition was mounted at {own} and also here, so the backup has its files \
              twice.  Here they come back as ordinary files, which updates of the boot loader \
              don't change.  What to do: start the restored system and run `findmnt {at}`.  If \
              that shows nothing and {own} has the same files, {delete}.  If it shows something, \
-             change nothing there",
-            show(self.device.as_bytes())
+             change nothing there"
         )
     }
 }

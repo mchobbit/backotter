@@ -348,7 +348,7 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         with open(os.path.join(lib.dir, "note"), "w") as f:
             f.write(note)
         return (f'ram_line() {{ printf "%s" "{ram}"; }}\nfailed_line() {{ :; }}\nhostname() {{ echo pc; }}\n'
-                f'clear() {{ echo "<clear>"; }}\nNOTE_S={note_s}\n'
+                f'clear() {{ printf "<clear>"; }}\nNOTE_S={note_s}\n'
                 f'ip() {{ echo ip >>"$LOG"; [ ! -e "$T/up" ] || echo "{self.ADDRESS[2:]}"; }}\n'
                 'eval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF" | sed "s|/run/backotter/remote-access|$T/note|g")"\n'
                 'first_notes; echo end')
@@ -393,7 +393,7 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         lib = self.lib()
         open(os.path.join(lib.dir, "up"), "w").close()
         r, log = lib.run(self.notes(lib, self.KEY_NOTE, 8), stdin="\n")
-        self.assertEqual(r.stdout, "<clear>\nBackOtter rescue stick, on pc\n\nNetwork:\n" + self.ADDRESS + "\n\n"
+        self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\nNetwork:\n" + self.ADDRESS + "\n\n"
                          + self.KEY_NOTE + self.PROMPT % 8 + "\nend\n", r.stderr)
         self.assertEqual(log, ["ip"])
         # The status screen's words are the same ones: one function.
@@ -407,21 +407,21 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         lib = self.lib()
         # No remote-access note: no Network part, and no look for an address.
         r, log = lib.run(self.notes(lib, "", 8, ram="Low-RAM mode"), stdin="\n")
-        self.assertEqual(r.stdout, "<clear>\nBackOtter rescue stick, on pc\n\nLow-RAM mode\n" + self.PROMPT % 8 + "\nend\n",
+        self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\nLow-RAM mode\n" + self.PROMPT % 8 + "\nend\n",
                          r.stderr)
         self.assertEqual(log, [])
         # remote-access's own note (menu item 2) has the address in its ssh lines: not twice.
         own = "Remote access is ON.  Connect with:\n  ssh backotter@192.0.2.7\nPassword: x\n"
         open(os.path.join(lib.dir, "up"), "w").close()
         r, log = lib.run(self.notes(lib, own, 8), stdin="\n")
-        self.assertEqual(r.stdout, "<clear>\nBackOtter rescue stick, on pc\n\n" + own + self.PROMPT % 8 + "\nend\n", r.stderr)
+        self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\n" + own + self.PROMPT % 8 + "\nend\n", r.stderr)
         self.assertEqual(log, [])
 
     def test_the_first_notes_are_drawn_again_once_an_address_comes(self):
         lib = self.lib()
         up = os.path.join(lib.dir, "up")
         text, took = self.notes_on_a_tty(lib, 4, [(1.5, lambda fd: open(up, "w").close())])
-        head = "<clear>\nBackOtter rescue stick, on pc\n\nNetwork:\n"
+        head = "<clear>BackOtter rescue stick, on pc\n\nNetwork:\n"
         self.assertEqual(text, head + "  no IPv4 address yet\n\n" + self.KEY_NOTE + self.PROMPT % 4
                          + head + self.ADDRESS + "\n\n" + self.KEY_NOTE + self.PROMPT % 2 + "\nend\n")
         self.assertGreater(took, 3.5)
@@ -478,6 +478,37 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertEqual(text.count("<clear>"), 1, text)
         self.assertTrue(text.endswith("\nend\n"), text)
         self.assertLess(time.monotonic() - began, 15)
+
+    def test_enter_in_the_middle_of_a_redraw_leaves_nothing_to_write(self):
+        # The job starts no program that writes to the terminal: one outlives the job's end, and
+        # an external clear then wiped bko-rescue's first screen (2026-12-28: 26 of 1500).
+        lib = self.lib()
+        up = os.path.join(lib.dir, "up")
+        slow = os.path.join(lib.dir, "bin", "clear")
+        os.mkdir(os.path.dirname(slow))
+        with open(slow, "w") as f:
+            f.write('#!/bin/sh\nsleep 0.8\nprintf "<wipe>"\n')
+        os.chmod(slow, 0o755)
+        notes = self.notes
+        self.notes = lambda *a: (notes(*a).replace('clear() { printf "<clear>"; }', "unset -f clear; PATH=$T/bin:$PATH; hash -r")
+                                 + "; sleep 1.5; echo rescue")
+        # The job looks at 1 s and draws; Enter at 1.4 s.
+        text, _ = self.notes_on_a_tty(lib, 20, [(0.1, lambda fd: open(up, "w").close()),
+                                                (1.4, lambda fd: os.write(fd, b"\n"))])
+        self.assertEqual(text.partition("\nend\n")[2], "rescue\n", text)
+        self.assertEqual(text.count("<wipe>BackOtter rescue stick, on pc\n"), 2, text)
+
+    @unittest.skipUnless(shutil.which("clear"), "no clear here")
+    def test_the_first_notes_clear_the_screen_as_clear_does(self):
+        lib = self.lib()
+        body = self.notes(lib, self.KEY_NOTE, 1).replace('clear() { printf "<clear>"; }', "unset -f clear")
+        for term in ("linux", "vt220", None):
+            env = {k: v for k, v in os.environ.items() if k != "TERM"} | ({"TERM": term} if term else {})
+            want = subprocess.run(["clear"], env=env, capture_output=True, text=True).stdout
+            self.assertEqual(bool(want), term is not None)
+            r, _ = lib.run(("" if term else "unset TERM\n") + body, stdin="\n", env={"TERM": term or ""})
+            self.assertTrue(r.stdout.startswith(want + "BackOtter rescue stick, on pc\n\nNetwork:"), (term, r.stdout))
+            self.assertTrue(r.stdout.endswith("\nend\n"), r.stdout)
 
     def test_the_failed_units_line(self):
         lib = self.lib()

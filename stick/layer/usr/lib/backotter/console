@@ -483,15 +483,14 @@ store_base() {
 }
 
 # notes_screen LEFT: the first notes' screen (first_notes' variables), which
-# stays up for LEFT s more.
+# stays up for LEFT s more.  Bash builtins only: first_notes' job may be ended
+# while it draws, and a program it had started would go on writing.
 notes_screen() {
-    clear 2>/dev/null
-    echo "BackOtter rescue stick, on $(hostname)"
-    [[ -z $ram ]] || printf '\n%s\n' "$ram"
-    [[ -z $net ]] || printf '\n%s\n' "$net"
-    [[ -z $note ]] || printf '\n%s\n' "$note"
-    [[ -z $failed ]] || printf '\n%s\n' "$failed"
-    printf '\n%s ' "Enter: start bko-rescue (or wait $1 s; \"menu\" in its shell shows this again)"
+    local part text="${wipe}BackOtter rescue stick, on $host"$'\n'
+    for part in "$ram" "$net" "$note" "$failed"; do
+        [[ -z $part ]] || text+=$'\n'$part$'\n'
+    done
+    printf '%s\nEnter: start bko-rescue (or wait %s s; "menu" in its shell shows this again) ' "$text" "$1"
 }
 
 # first_notes: what the menu's status screen says that bko-rescue doesn't,
@@ -506,19 +505,21 @@ notes_screen() {
 # whole wait: with a "read -t 1" each second, bash loses an Enter that comes
 # just as a read's time runs out.
 first_notes() {
-    local ram failed note= net= job= left
+    local ram failed note= net= job= left wipe host
     ram=$(ram_line)
     [[ -s /run/backotter/remote-access ]] && note=$(</run/backotter/remote-access)
     failed=$(failed_line)
     [[ -n $ram || -n $note || -n $failed ]] || return 0
     [[ -z $note || $note == *$'\n  ssh '* ]] || net=$(network_part)
+    wipe=$(clear 2>/dev/null)
+    host=$(hostname)
     notes_screen "$NOTE_S"
     if [[ $net == *"$NO_ADDRESS" ]]; then
         for ((left = NOTE_S - 1; left > 0; left--)); do
             sleep 1
             net=$(network_part)
             [[ $net == *"$NO_ADDRESS" ]] || { notes_screen "$left"; break; }
-        done &
+        done 2>/dev/null &
         job=$!
     fi
     read -r -t "$NOTE_S" _

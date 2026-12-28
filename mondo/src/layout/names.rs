@@ -152,65 +152,66 @@ pub(super) const RELEASES: [&str; 7] = [
 /// Whether NAME is a key of an encrypted disk that the system opens by itself,
 /// or the setting of an old initramfs for one.
 pub(super) fn key(name: &str) -> bool {
-    let keys = name.strip_prefix("etc/cryptsetup-keys.d/");
-    let one = [
-        "etc/initramfs-tools/conf.d/cryptroot",
-        "crypto_keyfile.bin",
-        "boot/crypto_keyfile.bin",
-    ];
-    keys.is_some_and(|k| !k.is_empty()) || one.contains(&name)
+    let below = name.strip_prefix("etc/cryptsetup-keys.d/");
+    below.is_some_and(|k| !k.is_empty())
+        || matches!(
+            name,
+            "etc/initramfs-tools/conf.d/cryptroot"
+                | "crypto_keyfile.bin"
+                | "boot/crypto_keyfile.bin"
+        )
 }
 
-/// Of a file that GRUB's scripts run after `/etc/default/grub`, its name in
-/// `/etc/default/grub.d`.
-fn grub_drop_in(name: &str) -> Option<&str> {
-    let file = name.strip_prefix("etc/default/grub.d/")?;
-    file.strip_suffix(".cfg")
-        .is_some_and(|f| !f.contains('/'))
-        .then_some(file)
+/// Whether NAME is one of the files that GRUB's scripts run after
+/// `/etc/default/grub`.
+fn grub_drop_in(name: &str) -> bool {
+    name.strip_prefix("etc/default/grub.d/")
+        .and_then(|file| file.strip_suffix(".cfg"))
+        .is_some_and(|file| !file.contains('/'))
 }
 
 /// Whether the filter keeps NAME.
 pub fn wanted(name: &[u8]) -> bool {
-    let below = |dir: &[u8]| name.strip_prefix(dir).is_some_and(|r| !r.is_empty());
-    let child = |dir: &[u8]| {
-        let rest = name.strip_prefix(dir);
-        rest.is_some_and(|r| !r.is_empty() && !r.contains(&b'/'))
-    };
-    below(b"boot/")
-        || below(b"efi/")
-        || child(b"usr/lib/modules/")
-        || child(b"lib/modules/")
-        || child(b"etc/lvm/backup/")
-        || std::str::from_utf8(name).is_ok_and(|n| grub_drop_in(n).is_some())
-        || std::str::from_utf8(name)
-            .is_ok_and(|n| key(n) || mark(n).is_some() || fscrypt(n).is_some())
-        || THERE
-            .iter()
-            .chain(&SMALL)
-            .chain(&TOP)
-            .chain(&RELEASES)
-            .any(|n| n.as_bytes() == name)
+    // autorewritten
+    let below = |dir: &str| name.strip_prefix(dir.as_bytes()).filter(|r| !r.is_empty());
+    let child = |dir| below(dir).is_some_and(|r| !r.contains(&b'/'));
+    below("boot/").is_some()
+        || below("efi/").is_some()
+        || child("usr/lib/modules/")
+        || child("lib/modules/")
+        || child("etc/lvm/backup/")
+        // The names above can have any bytes, the others have to be UTF-8.
+        || std::str::from_utf8(name).is_ok_and(wanted_text)
+}
+
+/// `wanted`, for the names that have to be UTF-8.
+fn wanted_text(name: &str) -> bool {
+    key(name)
+        || grub_drop_in(name)
+        || mark(name).is_some()
+        || fscrypt(name).is_some()
+        || THERE.contains(&name)
+        || SMALL.contains(&name)
+        || TOP.contains(&name)
+        || RELEASES.contains(&name)
 }
 
 /// The most bytes of NAME that are read, if what is in it matters.
 pub(super) fn small(name: &str) -> Option<u64> {
-    let child = |dir: &str| name.strip_prefix(dir).filter(|r| !r.contains('/'));
+    // autorewritten
     if matches!(name, "boot/grub/grub.cfg" | "boot/grub2/grub.cfg") {
         return Some(4 * MIB);
     }
+    let child = |dir| name.strip_prefix(dir).filter(|r| !r.contains('/'));
     let entry = child("boot/loader/entries/").is_some_and(|n| n.strip_suffix(".conf").is_some());
     let volumes = child("etc/lvm/backup/").is_some();
     let on_esp = esp(name)
         .and_then(|(_, path)| vendor(path))
         .is_some_and(|(_, file)| {
-            ["bootx64.csv", "grub.cfg"]
-                .iter()
-                .any(|n| file.eq_ignore_ascii_case(n))
+            file.eq_ignore_ascii_case("bootx64.csv") || file.eq_ignore_ascii_case("grub.cfg")
         });
-    let grub = grub_drop_in(name).is_some();
-    let own = SMALL.contains(&name) || RELEASES.contains(&name);
-    (entry || volumes || on_esp || grub || own).then_some(MIB)
+    let listed = SMALL.contains(&name) || RELEASES.contains(&name);
+    (entry || volumes || on_esp || listed || grub_drop_in(name)).then_some(MIB)
 }
 
 /// The ESP's mount point that NAME is below the `EFI/` of, and its path from

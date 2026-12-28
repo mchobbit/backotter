@@ -2227,7 +2227,7 @@ impl App {
     /// restore or turns the computer off.  Shell has the focus, so that an
     /// Enter typed while systemd was asked doesn't leave.  At a start
     /// (`earlier_run`) AGAIN: < Look again > first, which asks once more;
-    /// there it is also for one that runs and can't be followed (TITLE).
+    /// there it is also for one that can't be followed (TITLE).
     fn may_be_running(&mut self, ui: &mut dyn Ui, title: &str, text: &str, again: bool) -> Go {
         let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(title), cap::LINE)), Clean::text(text, cap::PROBLEM));
         m.buttons = vec![Button::shell(), Button::other(s::BTN_LEAVE, None, B_LEAVE)];
@@ -2791,8 +2791,13 @@ impl App {
         self.restore = None;
         self.warned = Warned::default();
         if let Err(why) = self.follow_run(&f, unit) {
-            // It runs all the same: the first screens would lead to another.
-            let text = s::cant_follow(&host, Clean::line(&why, cap::PROBLEM).as_str());
+            // It runs, or is open there, all the same: the first screens
+            // would lead to another.
+            let why = Clean::line(&why, cap::PROBLEM);
+            let text = match open.filter(|_| !runs) {
+                Some(p) => s::cant_follow_open(&host, p, why.as_str()),
+                None => s::cant_follow(&host, why.as_str()),
+            };
             return Some(self.may_be_running(ui, s::CANT_FOLLOW_TITLE, &text, true));
         }
         self.first = Step::Restore;

@@ -2190,7 +2190,9 @@ With three warnings, one of them a command's:
 - A restore that runs but can't be followed (its events file can't be
   opened) ends < Follow it > on the same kind of screen, "Problem: the
   restore can't be shown": it goes on by itself, why it can't be shown
-  here, and not to start another until it has ended.
+  here, and not to start another until it has ended.  When no step of it
+  runs and only the other bko-rescue is open, it says instead to go on
+  there or to close that one, by its pid.
 - < Try again > runs `status --json`, then `--only STAGE --commit` per
   stage of its `resume.stages` when it offers Go on, else from `next` to
   `close`.

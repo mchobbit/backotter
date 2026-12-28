@@ -2345,6 +2345,10 @@ pub const CANT_FOLLOW_TITLE: &str = "the restore can't be shown";
 pub fn cant_follow(name: &str, why: &str) -> String {
     format!("The restore of {name} goes on by itself, but it can't be shown here ({why}).\n\nDon't turn the computer off, and don't start another restore until this one has ended.  Look again tries once more to show it, and goes on to the first screen once it has ended.\n\n{BACKUP_SAFE}")
 }
+/// The same while no bko-holt runs, that bko-rescue (pid PID) still open.
+pub fn cant_follow_open(name: &str, pid: u32, why: &str) -> String {
+    format!("The restore of {name} is open in another bko-rescue on this computer (pid {pid}), but it can't be shown here ({why}).  No step of it is running now.\n\nGo on with it there, or close that bko-rescue: Look again then goes on to the first screen.\n\n{BACKUP_SAFE}")
+}
 pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
 /// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
 pub fn may_run_yet(name: &str, unit: &str) -> String {
@@ -2723,6 +2727,7 @@ mod tests {
             may_run_yet("lovelace", "bko-rescue-load-411-1"),
             problem_title(CANT_FOLLOW_TITLE),
             cant_follow("lovelace", "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
+            cant_follow_open("lovelace", 411, "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
             ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),

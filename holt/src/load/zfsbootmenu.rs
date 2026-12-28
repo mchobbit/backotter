@@ -70,15 +70,27 @@ impl Builder<'_> {
     /// source's mounts above PATH is a ZFS dataset (not a keystore on
     /// another filesystem, which `keystores()` fills).
     pub(crate) fn key_file_in_tree(&self, ds: &Value) -> Option<String> {
+        self.key_file_and_dataset(ds).map(|(path, _)| path)
+    }
+
+    /// Where `key_file_in_tree` is, to say with it why load can't take the
+    /// key from there: the file is restored after the datasets are made.
+    pub(crate) fn key_file_kept(&self, ds: &Value) -> Option<String> {
+        let (path, on) = self.key_file_and_dataset(ds)?;
+        let locked = self.dataset(&on).and_then(|d| s(&d, "encryption")).is_none_or(|e| e != "off" && e != "-");
+        Some(if locked { format!("{path}, inside the encrypted datasets") } else { format!("{path}, which is restored after the datasets are made") })
+    }
+
+    fn key_file_and_dataset(&self, ds: &Value) -> Option<(String, String)> {
         let path = s(ds, "keylocation")?.strip_prefix("file://")?.to_string();
         let mount = self
             .layout
             .arr(&["storage", "mounts"])
             .iter()
-            .filter_map(|m| Some((s(m, "target")?, s(m, "fstype")?)))
-            .filter(|(t, _)| t == "/" || path.starts_with(&format!("{}/", t.trim_end_matches('/'))))
-            .max_by_key(|(t, _)| t.len())?;
-        (mount.1 == "zfs").then_some(path)
+            .filter_map(|m| Some((s(m, "target")?, s(m, "fstype")?, s(m, "source").unwrap_or_default())))
+            .filter(|(t, ..)| t == "/" || path.starts_with(&format!("{}/", t.trim_end_matches('/'))))
+            .max_by_key(|(t, ..)| t.len())?;
+        (mount.1 == "zfs").then_some((path, mount.2))
     }
 
     /// The boot stage's check of each encryption root whose key file is in

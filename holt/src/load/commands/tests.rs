@@ -25504,3 +25504,17 @@ fn a_freebsd_mount_with_a_space_is_unmounted_at_the_close() {
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "/mnt/bko-target\n/dev\n/mnt/bko-target/zroot/with space\n/mnt/bko-target/x (1)\n");
 }
+
+/// BSD night Z: a key file on a dataset that isn't encrypted was said to be
+/// "inside the encrypted datasets".
+#[test]
+fn where_the_source_keeps_a_zfs_key_is_said_as_it_is() {
+    let mut v = freebsd_zfs_with(&[], &[("zroot/lock", &[("mountpoint", "/lock")], &[])]);
+    let ds = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot/lock")).unwrap();
+    for (k, x) in [("encryption", "aes-256-gcm"), ("encryptionroot", "zroot/lock"), ("keyformat", "hex"), ("keylocation", "file:///root/hex")] {
+        d.put(k, x);
+    }
+    let said = |v: &Value| freebsd_plan(v).problems.join("\n");
+    assert!(said(&v).contains("(the source keeps its hex key in /root/hex, which is restored after the datasets are made: give that key)"), "{}", said(&v));
+}

@@ -464,61 +464,49 @@ impl Builder<'_> {
     /// The UUIDs load makes filesystems and LUKS containers with: every
     /// content's, and each btrfs's.
     fn kept_uuids(&self) -> Vec<String> {
-        let mut have: Vec<String> = all_devices(&self.layout.v)
-            .filter_map(|x| x.at(&["content", "uuid"]).and_then(Value::as_str))
+        let contents = all_devices(&self.layout.v).filter_map(|d| d.str_at(&["content", "uuid"]));
+        let btrfs = self.layout.arr(&["storage", "btrfs"]).iter();
+        let uuids: BTreeSet<String> = contents
+            .chain(btrfs.filter_map(|fs| fs.get_str("uuid")))
             .map(str::to_ascii_lowercase)
             .collect();
-        have.extend(
-            self.layout
-                .arr(&["storage", "btrfs"])
-                .iter()
-                .filter_map(|f| s(f, "uuid"))
-                .map(|u| u.to_ascii_lowercase()),
-        );
-        have.sort();
-        have.dedup();
-        have
+        uuids.into_iter().collect()
     }
 
     /// The ID the subvolume PATH (from the top level) of the btrfs UUID
     /// gets here: a shared snapshot's (or its child's) planned one, else
     /// the source's, which format keeps.  None when it isn't in the layout.
     fn planned_id(&self, uuid: &str, path: &str) -> Option<u64> {
+        // autorewritten
         let path = path.trim_matches('/');
-        if let Some(n) = self.btrfs.get(uuid).and_then(|p| p.new_id_of_path(path)) {
-            return Some(n);
-        }
-        let fs = self
-            .layout
-            .arr(&["storage", "btrfs"])
-            .iter()
-            .find(|f| s(f, "uuid").as_deref() == Some(uuid))?
-            .clone();
-        fs.get("subvolumes")
-            .and_then(Value::as_array)?
-            .iter()
-            .find(|v| {
-                s(v, "path")
-                    .is_some_and(|p| p.trim_start_matches("<FS_TREE>/").trim_matches('/') == path)
-            })
-            .and_then(|v| v.get("id").and_then(Value::as_u64))
+        let is_it = |subvolume: &&Value| {
+            subvolume
+                .get_str("path")
+                .is_some_and(|p| p.trim_start_matches("<FS_TREE>/").trim_matches('/') == path)
+        };
+        let planned = self.btrfs.get(uuid).and_then(|p| p.new_id_of_path(path));
+        planned.or_else(|| {
+            let mut all = self.layout.arr(&["storage", "btrfs"]).iter();
+            let fs = all.find(|fs| fs.get_str("uuid") == Some(uuid))?;
+            let subvolume = fs.arr_at(&["subvolumes"]).iter().find(is_it)?;
+            subvolume.get_u64("id")
+        })
     }
 
     /// The snapshots of the btrfs UUID that the restore stage may go on without:
     /// a boot entry for one that isn't there starts nothing, and that is all.
     fn old_slots(&self, uuid: &str) -> Vec<String> {
-        let plan = self
-            .btrfs
-            .iter()
-            .find(|(u, _)| u.eq_ignore_ascii_case(uuid));
-        let fs = self.layout.arr(&["storage", "btrfs"]).iter();
-        let fs = { fs }.find(|f| s(f, "uuid").is_some_and(|u| u.eq_ignore_ascii_case(uuid)));
-        let (Some((_, plan)), Some(fs)) = (plan, fs) else {
+        // autorewritten
+        let is_it = |u: &str| u.eq_ignore_ascii_case(uuid);
+        let mut all = self.layout.arr(&["storage", "btrfs"]).iter();
+        let fs = all.find(|fs| fs.get_str("uuid").is_some_and(is_it));
+        let plan = self.btrfs.iter().find(|(u, _)| is_it(u));
+        let (Some(fs), Some((_, plan))) = (fs, plan) else {
             return Vec::new();
         };
         let live = self.live_shared(fs, plan);
-        let all = plan.shared.iter().map(|x| x.path.clone());
-        all.filter(|p| !live.contains(p)).collect()
+        let shared = plan.shared.iter().map(|snapshot| &snapshot.path);
+        shared.filter(|p| !live.contains(*p)).cloned().collect()
     }
 
     /// What load doesn't restore on a transactional system (problems), and

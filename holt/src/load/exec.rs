@@ -2240,52 +2240,6 @@ fn run_core(
                 }
             }
         }
-        // A table load wrote is recorded only once the stage has run: until
-        // then, with --erase, a rerun takes the disk as it finds it.
-        if s == Stage::Partition {
-            for (path, _) in &p.mapping.records {
-                let _ = std::fs::remove_file(sys.p(path));
-            }
-            // The disks are new again: no copy has begun on them, and
-            // under --json no boot stage has run for them either.
-            forget_copy(sys, &p);
-            for m in [
-                status::restore_done_marker(),
-                status::opened_marker(),
-                status::keys_done_marker(),
-                keptwipe::emptied_marker(),
-                status::unfinished_marker(Stage::Assemble),
-                status::unfinished_marker(Stage::Format),
-                status::format_began_marker(),
-            ] {
-                let _ = std::fs::remove_file(sys.p(&m));
-            }
-            // Haiku (RT14): from here the table may be one this boot can't
-            // see; the mark says so before the stage writes anything.
-            if let Some(boot) = ev.boot() {
-                let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
-                if let Err(e) = write_mark(sys, &status::restart_marker(), &text) {
-                    log_line(&mut log, &format!("FAILED: {e}"));
-                    ev.fail(
-                        jsonout::failed_event(
-                            Some(s.name()),
-                            None,
-                            FailureCode::WriteFailed,
-                            None,
-                            &FailFacts::default(),
-                            &e,
-                            log_at,
-                        ),
-                        t0,
-                    );
-                    return fail_with(out, err, &format!("partition: {e}"));
-                }
-            }
-            if opts.json {
-                let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
-                let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
-            }
-        }
         // A partition, assemble or format stage under way isn't done until
         // its end, whatever the disks show after a stop or a failure part
         // way (audit exec-1, exec-3: status::unfinished_marker).  Run again
@@ -2340,6 +2294,54 @@ fn run_core(
                     t0,
                 );
                 return fail_with(out, err, &format!("{}: {text}", s.name()));
+            }
+        }
+        // A table load wrote is recorded only once the stage has run: until
+        // then, with --erase, a rerun takes the disk as it finds it.  (Only
+        // now that partition.unfinished is written: a stage that is refused
+        // for want of it leaves an earlier half-done restore's marks.)
+        if s == Stage::Partition {
+            for (path, _) in &p.mapping.records {
+                let _ = std::fs::remove_file(sys.p(path));
+            }
+            // The disks are new again: no copy has begun on them, and
+            // under --json no boot stage has run for them either.
+            forget_copy(sys, &p);
+            for m in [
+                status::restore_done_marker(),
+                status::opened_marker(),
+                status::keys_done_marker(),
+                keptwipe::emptied_marker(),
+                status::unfinished_marker(Stage::Assemble),
+                status::unfinished_marker(Stage::Format),
+                status::format_began_marker(),
+            ] {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
+            // Haiku (RT14): from here the table may be one this boot can't
+            // see; the mark says so before the stage writes anything.
+            if let Some(boot) = ev.boot() {
+                let text = status::restart_mark_text(layout, &p.mapping, &boot, ev.clock_boot, &[]);
+                if let Err(e) = write_mark(sys, &status::restart_marker(), &text) {
+                    log_line(&mut log, &format!("FAILED: {e}"));
+                    ev.fail(
+                        jsonout::failed_event(
+                            Some(s.name()),
+                            None,
+                            FailureCode::WriteFailed,
+                            None,
+                            &FailFacts::default(),
+                            &e,
+                            log_at,
+                        ),
+                        t0,
+                    );
+                    return fail_with(out, err, &format!("partition: {e}"));
+                }
+            }
+            if opts.json {
+                let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
+                let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
             }
         }
         // A boot stage run again isn't done until its end either: the
@@ -11948,6 +11950,41 @@ mod tests {
                     "{name}: {log}"
                 );
             }
+        }
+    }
+
+    /// Such a refused partition stage leaves what an earlier restore that
+    /// didn't end left: its marks, so that it doesn't read as finished, and
+    /// the record of the disk's table.
+    #[test]
+    fn a_refused_partition_stage_leaves_a_half_done_restore_half_done() {
+        for json in [false, true] {
+            let (t, s, a, _) = two_restores(&format!("load-exec-unmarked-half-{json}"));
+            let stop = |_: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| Err("stopped".into());
+            let (code, out, err) = stage_with(&s, &a, Stage::Restore, &stop);
+            assert_eq!(code, EXIT_FAILED, "{out}{err}");
+            let format = status::unfinished_marker(Stage::Format);
+            t.file(&format, "an earlier format");
+            std::fs::create_dir_all(t.p(&status::unfinished_marker(Stage::Partition)).join("x"))
+                .unwrap();
+            let mut args = vec!["--map", "vda=vdb", "--erase", "/dev/vdb", "--only", "partition"];
+            args.push("--commit");
+            if json {
+                args.push("--json");
+            }
+            let o = opts_of(&args);
+            let restore = || state_of(&a, &o, &s, Stage::Restore).0;
+            assert_eq!(restore(), State::Partly);
+            let records = super::super::target::prepare(&a, &o, &s).mapping.records;
+            assert!(!records.is_empty() && records.iter().all(|(f, _)| t.p(f).exists()));
+
+            let (code, out, err) = run_with(&a, &o, &s, &[Stage::Partition], &stop);
+            assert_eq!(code, EXIT_FAILED, "{out}{err}");
+            assert!(err.contains("partition wasn't started"), "{err}");
+            assert_eq!(restore(), State::Partly, "json {json}");
+            assert!(t.p(&status::restore_started_marker()).exists());
+            assert!(t.p(&format).exists());
+            assert!(records.iter().all(|(f, _)| t.p(f).exists()));
         }
     }
 

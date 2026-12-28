@@ -38,7 +38,7 @@ const UKI_B: &str = "EFI/Linux/gnomeos_51.1-66.efi";
 /// Root hashes no slot has: two, as a UKI in the dump can have several
 /// (`check_a_half_version`).
 const STRAY_HASH: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
-const OTHER_STRAY_HASH: &str = "ababababababababababababababababababababababababababababababababab";
+const OTHER_STRAY_HASH: &str = "abababababababababababababababababababababababababababababababab";
 
 fn slot(version: &str, usr: (&str, &str), verity: (&str, &str), hash: &str) -> Value {
     // autorewritten
@@ -646,7 +646,11 @@ fn check_the_booted_version() {
     r.dumped(&["booted_version"], Value::Null);
     r.finds(&[], &[]);
     r.remove(UKI_A);
-    r.finds(&["the restored ESP has no EFI/Linux/gnomeos_*.efi"], &[]);
+    let no_uki = "the restored ESP has no EFI/Linux/gnomeos_*.efi";
+    r.finds(&[no_uki], &[]);
+    // Told instead of the booted version's UKI missing.
+    r.dumped(&["booted_version"], "51.1-66");
+    r.finds(&[no_uki], &[]);
 }
 
 /// A UKI booting the empty slot fails (sysupdate may overwrite it).
@@ -676,16 +680,19 @@ fn check_an_empty_slot() {
 }
 
 /// shim gone, systemd-boot replaced (`bootctl install`) fail; a loader/ file
-/// gone or of another size is a warning.
+/// gone or of another size is a warning.  The UKIs' errors come first.
 #[test]
 fn check_the_esps_files() {
     // autorewritten
     let r = Restored::new();
+    r.remove(UKI_B);
+    let no_booted_uki = "the booted version 51.1-66 has no UKI on the restored ESP";
     r.remove(SHIM);
     r.file(SYSTEMD_BOOT, [2; 40]);
     r.file("loader/random-seed", [3; 16]);
     r.finds(
         &[
+            no_booted_uki,
             // Once, though it is a listed file too.
             &format!("{SHIM} isn't on the restored ESP"),
             &format!("{SYSTEMD_BOOT} is 40 bytes, the dump's 32"),
@@ -697,6 +704,7 @@ fn check_the_esps_files() {
     r.remove("EFI/BOOT/BOOTX64.EFI");
     r.finds(
         &[
+            no_booted_uki,
             &format!("{SHIM} isn't on the restored ESP"),
             &format!("{SYSTEMD_BOOT} isn't on the restored ESP"),
             "EFI/BOOT/BOOTX64.EFI isn't on the restored ESP",

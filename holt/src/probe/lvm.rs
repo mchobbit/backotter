@@ -18,6 +18,7 @@ const LABEL_ID: &[u8] = b"LABELONE";
 const LVM2_TYPE: &[u8] = b"LVM2 001";
 const MDA_MAGIC: &[u8] = b" LVM2 x[5A%r0N*>";
 const MDA_HEADER_SIZE: u64 = 512;
+/// The longest metadata text read: a damaged size must not ask for more.
 const MAX_METADATA: u64 = 16 << 20;
 
 /// What `metadata_error` says of a PV with nothing wrong: one in no volume
@@ -25,22 +26,20 @@ const MAX_METADATA: u64 = 16 << 20;
 const EMPTY: &str = "metadata area is empty (PV not in a volume group)";
 const IGNORED: &str = "metadata area is ignored";
 
-/// An LVM UUID (32 characters) in LVM's 6-4-4-4-4-4-6 grouping.
+/// An LVM UUID (32 characters) in LVM's 6-4-4-4-4-4-6 grouping; any other
+/// text as it is.
 pub fn format_uuid(raw: &str) -> String {
+    // autorewritten
     if raw.len() != 32 || !raw.is_ascii() {
         return raw.to_string();
     }
-    let g = [6, 4, 4, 4, 4, 4, 6];
-    let mut out = String::new();
-    let mut i = 0;
-    for (n, len) in g.iter().enumerate() {
-        if n > 0 {
-            out.push('-');
-        }
-        out.push_str(&raw[i..i + len]);
-        i += len;
-    }
-    out
+    let mut rest = raw;
+    let groups = [6, 4, 4, 4, 4, 4, 6].map(|len| {
+        let (group, after) = rest.split_at(len);
+        rest = after;
+        group
+    });
+    groups.join("-")
 }
 
 /// What `thin_pool_own` asks of a device-mapper device of an LVM LV: its

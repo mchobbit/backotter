@@ -240,22 +240,26 @@ a simpler rule.
 
 ## 7. HoltTest1 on the guests
 
-Run `minios2` on Copland, 2026-12-28, with `bko-holt` built from `5451f31eb`.
-Both guests gave the same result:
+Run `minios3` on Copland, 2026-12-28, with `bko-holt` built from `5451f31eb`
+(no product code has changed since) and `judge.py` at `688454930`. **Both guests
+PASS**, with 22 checks each:
 
-- **Passed:** every stage of `load`; the refusals of three unsafe targets; the
-  restored disk starts by itself, with the same state as the source (`running`);
-  the two dumps agree, with 0 differences. The restored `minios6` starts with
-  Secure Boot on.
-- **Failed, so the run says FAIL:** one file is missing,
-  `/var/lib/dracut/console-setup-dir/etc/console-setup/null`.
+- every stage of `load`, and the refusals of three unsafe targets;
+- the files agree but for what the boot stage writes: 0 differences;
+- the restored disk starts by itself, in the same state as the source
+  (`running`). The restored `minios6` starts with Secure Boot on (seen in run
+  `minios2`, from the same `bko-holt`);
+- the two dumps agree: 0 differences.
 
-That file is dracut's, not the user's. dracut's `console-setup` module deletes
-and remakes `/var/lib/dracut/console-setup-dir` each time it runs, and `load`
-runs dracut. The source's run was during the install, before the first start had
-made `/etc/console-setup/cached_UTF-8_del.kmap.gz`, so `setupcon` wrote the empty
-file `null`. In the restore the cache is there, and dracut copies the keyboard
-map from it instead. The cache itself came back unchanged.
+Runs `minios1` and `minios2` had said FAIL for one missing file,
+`/var/lib/dracut/console-setup-dir/etc/console-setup/null`. That file is
+dracut's, not the user's. dracut's `console-setup` module deletes and remakes
+`/var/lib/dracut/console-setup-dir` each time it runs, and `load` runs dracut.
+The source's run was during the install, before the first start had made
+`/etc/console-setup/cached_UTF-8_del.kmap.gz`, so `setupcon` wrote the empty file
+`null`. In the restore the cache is there, and dracut copies the keyboard map
+from it instead. The cache itself came back unchanged.
 
-`judge.py` has a rule for another file of that directory (`tmpkbd.XXXXXX`,
-AnduinOS), but none for this one. Whether to add one is the user's decision.
+The user approved a rule for it on 2026-12-28: `judge.py` accepts this one file
+as missing, at this exact path. As with any change to `judge.py`, every HoltTest2
+cell becomes due once the farm uses it.

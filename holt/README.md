@@ -176,7 +176,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md;
   MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md;
   VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md;
-  MiniOS 6 on 13, its native install only (no whole-machine test yet; its stick style, started from modules, is refused), docs/design/minios-native.md),
+  MiniOS 6 on 13, its native install only, restored in HoltTest1 on UEFI with Secure Boot and on BIOS, ext4, no real machine yet (its stick style, started from modules, is refused), docs/design/minios-native.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
   `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,

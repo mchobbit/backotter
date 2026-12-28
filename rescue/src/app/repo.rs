@@ -519,9 +519,9 @@ const RAW_LABEL: &str = "bko-raw";
 
 /// Whether PATH is, or is below, one of `MERGED_IN`.
 fn merged_in(path: &str) -> bool {
-    MERGED_IN.iter().any(|d| {
-        path.strip_prefix(d)
-            .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    MERGED_IN.iter().any(|dir| {
+        path.strip_prefix(dir)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
     })
 }
 
@@ -533,13 +533,13 @@ fn paths(v: &Value) -> Option<Vec<&str>> {
 /// The path the system is at in snapshot V: its one path, or `/` when all
 /// the others are what bko-stick-backup merges in.  None for any other mix.
 fn tree_path(v: &Value) -> Option<String> {
-    let all = paths(v)?;
-    match all.as_slice() {
-        [p] => Some(*p).filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)),
-        _ => Some("/")
-            .filter(|_| all.contains(&"/") && all.iter().all(|p| *p == "/" || merged_in(p))),
-    }
-    .map(str::to_string)
+    let paths = paths(v)?;
+    let system = match paths[..] {
+        [one] if one.starts_with('/') && !one.contains(char::is_control) => one,
+        _ if paths.contains(&"/") && paths.iter().all(|p| *p == "/" || merged_in(p)) => "/",
+        _ => return None,
+    };
+    Some(system.to_string())
 }
 
 /// Whether V is what a stopped backup left of a merge, not a backup: a raw
@@ -549,34 +549,39 @@ fn left_over(v: &Value) -> bool {
         || paths(v).is_some_and(|p| !p.is_empty() && p.iter().all(|p| merged_in(p)))
 }
 
-fn snap(v: &Value) -> Option<Snap> {
-    let id = v.get_str("id")?.to_string();
-    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let (time, offset) = time::parse_rfc3339(v.get_str("time")?)?;
-    let tags = match v.get("tags") {
-        Some(Value::Arr(a)) => a
+/// A snapshot's `tags`: a list, or one string with commas between them.
+fn tags(v: &Value) -> Vec<String> {
+    // autorewritten
+    match v.get("tags") {
+        Some(Value::Arr(list)) => list
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect(),
-        Some(Value::Str(s)) => s
+        Some(Value::Str(joined)) => joined
             .split(',')
             .filter(|t| !t.is_empty())
             .map(str::to_string)
             .collect(),
         _ => Vec::new(),
-    };
+    }
+}
+
+/// One snapshot; None without an ID and a time that can be read.
+fn snap(v: &Value) -> Option<Snap> {
+    // autorewritten
+    let id = v.get_str("id")?;
+    if !(1..=128).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (time, offset) = time::parse_rfc3339(v.get_str("time")?)?;
     Some(Snap {
-        id,
+        id: id.to_string(),
         time,
         offset,
         hostname: v.get_str("hostname").unwrap_or("").to_string(),
-        tags,
-        bytes: v
-            .at(&["summary", "total_bytes_processed"])
-            .and_then(Value::as_u64),
+        tags: tags(v),
+        bytes: v.u64_at(&["summary", "total_bytes_processed"]),
         path: tree_path(v),
         original: v.get_str("original").map(str::to_string),
     })
@@ -587,25 +592,23 @@ fn snap(v: &Value) -> Option<Snap> {
 /// not).  Newest first.  Entries that don't parse are left out and
 /// counted; what a stopped backup left (`left_over`) is left out.
 pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
-    let text = std::str::from_utf8(stdout).map_err(|_| "not UTF-8".to_string())?;
-    let v = json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
-    let top = v.as_array().ok_or("not a list")?;
-    let mut out = Vec::new();
+    // autorewritten
+    let text = std::str::from_utf8(stdout).map_err(|_| "not UTF-8")?;
+    let top = json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
+    let mut snaps = Vec::new();
     let mut bad = 0;
-    for item in top {
-        let list: Vec<&Value> = match item.get_arr("snapshots") {
-            Some(g) => g.iter().collect(),
-            None => vec![item],
-        };
-        for s in list.into_iter().filter(|s| !left_over(s)) {
-            match snap(s) {
-                Some(x) => out.push(x),
+    for item in top.as_array().ok_or("not a list")? {
+        let group = item.get_arr("snapshots").map(Vec::as_slice);
+        let entries = group.unwrap_or(std::slice::from_ref(item));
+        for entry in entries.iter().filter(|e| !left_over(e)) {
+            match snap(entry) {
+                Some(snap) => snaps.push(snap),
                 None => bad += 1,
             }
         }
     }
-    out.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.id.cmp(&b.id)));
-    Ok((out, bad))
+    snaps.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.id.cmp(&b.id)));
+    Ok((snaps, bad))
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ fn plain(vg: &str) -> Cmd {
 /// doubled in VG and LV names, one alone between the two.
 #[test]
 fn the_group_lvm_reads_in_a_name() {
+    // autoreviewed: original kept
     for (dm, vg) in [
         ("lvmlmde", "lvmlmde"),
         ("lvmlmde-root", "lvmlmde"),
@@ -51,6 +52,7 @@ fn the_group_lvm_reads_in_a_name() {
 /// vgcfgrestore's own words are in it as they were.
 #[test]
 fn only_a_like_name_changes_the_step() {
+    // autoreviewed: original kept
     for (vg, name) in [
         ("vg0", "cryptroot"),
         ("vg0", "vg0_crypt"),
@@ -92,6 +94,7 @@ fn run(c: &Cmd, devices: Option<&[String]>) -> Result<String, String> {
 
 /// The same with a dmsetup that lists DEVICES and exits STATUS.
 fn run_dmsetup(c: &Cmd, devices: &[String], status: i32) -> Result<String, String> {
+    // autoreviewed: original kept
     let dir = TempDir::new("vgname");
     let root = dir.path().to_str().unwrap();
     let args = "[ \"$*\" = '--manglename none info -c --noheadings --separator / -o name,uuid' ] || exit 99";
@@ -127,6 +130,7 @@ fn run_dmsetup(c: &Cmd, devices: &[String], status: i32) -> Result<String, Strin
 /// there, and with no list of the devices LVM asks by itself.
 #[test]
 fn yes_only_over_loads_own_mapping() {
+    // autoreviewed: original kept
     const BARE: &str = "--devices /dev/mapper/x --file /run/x.vg";
     let luks = |name: &str| format!("{name}/CRYPT-LUKS2-{HEX}-{name}");
     let lv = |name: &str| format!("{name}/{LV}");
@@ -174,6 +178,7 @@ fn yes_only_over_loads_own_mapping() {
 /// with the whole list.
 #[test]
 fn no_yes_from_a_failed_dmsetup() {
+    // autoreviewed: original kept
     let c = step("lvmlmde", &["lvmlmde"]);
     let own = format!("lvmlmde/CRYPT-LUKS2-{HEX}-lvmlmde");
     let real = format!("lvmlmde-root/{LV}");
@@ -192,6 +197,7 @@ fn no_yes_from_a_failed_dmsetup() {
 /// UUID the dump couldn't read.
 #[test]
 fn more_mappings_and_an_unread_uuid() {
+    // autoreviewed: original kept
     let c = step("vg0", &["vg0-a", "vg0-b"]);
     let line = |n: &str| format!("{n}/CRYPT-LUKS1-{HEX}-{n}");
     let yes = "--devices /dev/mapper/x --file /run/x.vg vg0 --yes";

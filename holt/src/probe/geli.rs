@@ -154,39 +154,45 @@ fn name_in(algos: &[(u16, &'static str)], n: u16) -> Option<&'static str> {
 }
 
 impl Meta {
+    /// The flags by name, then the bits that have none as one hex number.
     pub fn flag_names(&self) -> Vec<String> {
-        let mut out: Vec<String> = FLAGS
-            .iter()
-            .filter(|(bit, _)| self.flags & bit != 0)
-            .map(|(_, n)| n.to_string())
-            .collect();
-        let known: u32 = FLAGS.iter().map(|(b, _)| b).sum();
-        if self.flags & !known != 0 {
-            out.push(format!("0x{:x}", self.flags & !known));
+        // autorewritten
+        let mut names = Vec::new();
+        let mut unnamed = self.flags;
+        for (bit, name) in FLAGS {
+            if self.flags & bit != 0 {
+                names.push(name.to_string());
+                unnamed &= !bit;
+            }
         }
-        out
+        if unnamed != 0 {
+            names.push(format!("{unnamed:#x}"));
+        }
+        names
     }
 
     pub fn auth(&self) -> bool {
         self.flags & FLAG_AUTH != 0
     }
 
-    /// The key slots in use (`md_keys`' bits).
+    /// The key slots in use (`md_keys`' bits): GELI has two.
     pub fn slots(&self) -> Vec<u64> {
         (0..2).filter(|i| self.keys & (1 << i) != 0).collect()
     }
 
     /// The fields as the report has them: each algorithm by geli's name
-    /// (null where it isn't one) and its number.
+    /// (null where it isn't one) and its number.  An aalgo is in use, and so
+    /// named, only with the AUTH flag.
     pub fn details(&self) -> Obj {
-        let aalgo = self.aalgo.filter(|_| self.auth());
+        // autorewritten
+        let aalgo_used = self.aalgo.filter(|_| self.auth());
         Obj::new()
             .set("flags", self.flag_names())
-            .set("flags_raw", format!("0x{:x}", self.flags))
+            .set("flags_raw", format!("{:#x}", self.flags))
             .set("ealgo", ealgo_name(self.ealgo))
             .set("ealgo_id", self.ealgo)
             .set("keylen", self.keylen)
-            .set("aalgo", aalgo.and_then(aalgo_name))
+            .set("aalgo", aalgo_used.and_then(aalgo_name))
             .set("aalgo_id", self.aalgo)
             .set("provsize", self.provsize)
             .set("sectorsize", self.sectorsize)
@@ -196,6 +202,7 @@ impl Meta {
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    // autorewritten
     let m = read(src)?;
     Some(Content {
         kind: "geli".into(),

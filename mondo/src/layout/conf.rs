@@ -407,19 +407,19 @@ fn whole_setting<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) 
 ///
 /// As `mondo`, and bytes that aren't UTF-16.
 pub fn boot_csv(bytes: &[u8]) -> Result<Vec<(String, String)>, NotUnderstood> {
+    // autorewritten
     const WHAT: &str = "BOOTX64.CSV";
-    let no = |n, text: &str| Err(bad(WHAT, n, text));
     let units = bytes
-        .chunks(2)
-        .map(|b| u16::from(b[0]) | u16::from(*b.get(1).unwrap_or(&0)) << 8);
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]));
     let text: Result<String, _> = char::decode_utf16(units).collect();
     let text = match text {
-        Ok(t) if bytes.len() % 2 == 0 => t,
-        _ => return no(0, "it isn't UTF-16"),
+        Ok(text) if bytes.len() % 2 == 0 => text,
+        _ => return Err(bad(WHAT, 0, "it isn't UTF-16")),
     };
-    let mut out = Vec::new();
     // Some end with a NUL, as a C string.
     let text = text.trim_start_matches('\u{feff}').trim_end_matches('\0');
+    let mut out = Vec::new();
     for (n, line) in (1..).zip(text.lines()) {
         if line.trim().is_empty() {
             continue;
@@ -427,9 +427,9 @@ pub fn boot_csv(bytes: &[u8]) -> Result<Vec<(String, String)>, NotUnderstood> {
         let mut fields = line.split(',');
         match (fields.next(), fields.next()) {
             (Some(file), Some(label)) if plain(line) && !file.is_empty() => {
-                out.push((file.into(), label.into()));
+                out.push((file.to_owned(), label.to_owned()));
             }
-            _ => return no(n, line),
+            _ => return Err(bad(WHAT, n, line)),
         }
     }
     Ok(out)

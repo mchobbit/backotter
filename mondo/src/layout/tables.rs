@@ -137,78 +137,61 @@ fn numbered(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
 /// Whether a file system of KIND from SOURCE is a share of another machine's:
 /// by its kind, or by a source like `box:/srv` or `//box/srv`.
 pub(super) fn share(source: &str, kind: &str) -> bool {
+    // autorewritten
+    #[rustfmt::skip]
     const KINDS: [&str; 34] = [
-        "9p",
-        "afp",
-        "afs",
-        "beegfs",
-        "boostfs",
-        "ceph",
-        "ceph-fuse",
-        "cephfs",
-        "cifs",
-        "coda",
-        "curlftpfs",
-        "davfs",
-        "gcsfuse",
-        "glusterfs",
-        "gpfs",
-        "lustre",
-        "mvfs",
-        "ncp",
-        "ncpfs",
-        "nfs",
-        "nfs3",
-        "nfs4",
-        "orangefs",
-        "pvfs2",
-        "rclone",
-        "s3fs",
-        "smb3",
-        "smbfs",
-        "smbnetfs",
-        "sshfs",
-        "vboxsf",
-        "virtiofs",
-        "vmhgfs",
-        "vmhgfs-fuse",
+        "9p", "afp", "afs", "beegfs", "boostfs", "ceph", "ceph-fuse", "cephfs", "cifs", "coda",
+        "curlftpfs", "davfs", "gcsfuse", "glusterfs", "gpfs", "lustre", "mvfs", "ncp", "ncpfs",
+        "nfs", "nfs3", "nfs4", "orangefs", "pvfs2", "rclone", "s3fs", "smb3", "smbfs", "smbnetfs",
+        "sshfs", "vboxsf", "virtiofs", "vmhgfs", "vmhgfs-fuse",
     ];
-    let kind = kind.strip_prefix("fuse.").unwrap_or(kind);
-    let remote = !source.starts_with('/') && source.contains(":/");
-    KINDS.contains(&kind) || remote || source.starts_with("//")
+    let by_kind = KINDS.contains(&kind.strip_prefix("fuse.").unwrap_or(kind));
+    let by_source = if source.starts_with('/') {
+        source.starts_with("//")
+    } else {
+        source.contains(":/")
+    };
+    by_kind || by_source
 }
 
 /// TEXT without the octal escapes of the kernel and fstab (`\040`).  `None`
 /// if what comes out isn't text.
 pub(super) fn unescape(text: &str) -> Option<String> {
+    // autorewritten
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text.as_bytes();
-    while let Some((&b, after)) = rest.split_first() {
-        if let (b'\\', [x @ b'0'..=b'3', y @ b'0'..=b'7', z @ b'0'..=b'7', more @ ..]) = (b, after)
-        {
-            out.push((x - b'0') * 64 + (y - b'0') * 8 + (z - b'0'));
-            rest = more;
-        } else {
-            out.push(b);
-            rest = after;
+    while let [first, after @ ..] = rest {
+        match (first, after) {
+            // `\377` is the last that is a byte.
+            (b'\\', [x @ b'0'..=b'3', y @ b'0'..=b'7', z @ b'0'..=b'7', more @ ..]) => {
+                out.push((x - b'0') * 64 + (y - b'0') * 8 + (z - b'0'));
+                rest = more;
+            }
+            _ => {
+                out.push(*first);
+                rest = after;
+            }
         }
     }
-    String::from_utf8(out).ok().filter(|s| plain(s))
+    String::from_utf8(out).ok().filter(|text| plain(text))
 }
 
 /// A mount point, escaped as in fstab, without a slash at its end or doubled
 /// ones: `/boot/` and `/boot` are one place.  `None` if it isn't absolute or
 /// has a `..`.
 pub(super) fn mount_point(text: &str) -> Option<String> {
+    // autorewritten
     let path = unescape(text)?;
-    let parts = path.strip_prefix('/')?.split('/');
     let mut out = String::new();
-    for p in parts.filter(|p| !matches!(*p, "" | ".")) {
-        if p == ".." {
-            return None;
+    for part in path.strip_prefix('/')?.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            _ => {
+                out.push('/');
+                out.push_str(part);
+            }
         }
-        out.push('/');
-        out.push_str(p);
     }
     if out.is_empty() {
         out.push('/');

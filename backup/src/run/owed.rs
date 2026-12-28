@@ -18,7 +18,9 @@ use std::path::Path;
 /// What the state says is owed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwedState {
+    /// `read-all` is there, whatever it holds.
     pub read_all: bool,
+    /// `read-packs`, as it is.
     pub read_packs: Option<String>,
 }
 
@@ -42,6 +44,19 @@ pub fn clear(dir: &Path) -> Result<(), String> {
     state::remove_file(dir, READ_PACKS)
 }
 
+/// The JSON of the state file NAME; None when there is none, or one for
+/// another repository than `REPOSITORY_ID`: stale (a repository set up
+/// anew).
+fn record_for(dir: &Path, name: &str, repository_id: &str) -> Result<Option<Value>, String> {
+    let Some(text) = state::read_state_file(dir, name)? else {
+        return Ok(None);
+    };
+    let record = bko_holt::json::parse(&text)
+        .map_err(|e| format!("{}: not JSON: {e:?}", dir.join(name).display()))?;
+    let ours = record.get_str("repository_id") == Some(repository_id);
+    Ok(ours.then_some(record))
+}
+
 /// The share of the old packs (1 to 7) the state says a run of
 /// `REPOSITORY_ID` reads next; None when it says none, or one for another
 /// repository.
@@ -50,21 +65,18 @@ pub fn clear(dir: &Path) -> Result<(), String> {
 ///
 /// The file is there but isn't the tool's own, or names no share.
 pub fn next_share(dir: &Path, repository_id: &str) -> Result<Option<u32>, String> {
-    let Some(text) = state::read_state_file(dir, READ_SHARE)? else {
+    // autorewritten
+    let Some(record) = record_for(dir, READ_SHARE, repository_id)? else {
         return Ok(None);
     };
-    let p = dir.join(READ_SHARE);
-    let v =
-        bko_holt::json::parse(&text).map_err(|e| format!("{}: not JSON: {e:?}", p.display()))?;
-    if v.get_str("repository_id") != Some(repository_id) {
-        return Ok(None);
+    let next = record.get("next").and_then(Value::as_i64);
+    match next.map(u32::try_from) {
+        Some(Ok(share @ 1..=7)) => Ok(Some(share)),
+        _ => Err(format!(
+            "{}: \"next\" isn't 1 to 7",
+            dir.join(READ_SHARE).display()
+        )),
     }
-    v.get("next")
-        .and_then(Value::as_i64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| (1..=7).contains(n))
-        .map(Some)
-        .ok_or_else(|| format!("{}: \"next\" isn't 1 to 7", p.display()))
 }
 
 /// State's `read-share` written: the share after SHARE, which a run of
@@ -75,11 +87,11 @@ pub fn next_share(dir: &Path, repository_id: &str) -> Result<Option<u32>, String
 ///
 /// It couldn't be written.
 pub fn share_read(dir: &Path, repository_id: &str, share: u32) -> Result<(), String> {
-    let doc = Obj::new()
+    let record = Obj::new()
         .set("repository_id", repository_id)
         .set("next", i64::from(share % 7 + 1))
         .build();
-    state::write_file(dir, READ_SHARE, doc.pretty().as_bytes())
+    state::write_file(dir, READ_SHARE, record.pretty().as_bytes())
 }
 
 /// The damage the state records for `REPOSITORY_ID`: its packs (whole IDs

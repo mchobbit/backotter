@@ -222,7 +222,7 @@ def repo(v: Vm) -> tuple[str, str]:
     """Partition 4 mounted read-only by the test; the machine's folder."""
     v.ok(f"mkdir -p {AT}; mount -t ufs -o ro /dev/da0s4 {AT}")
     d = v.ok(f"ls -d {AT}/backotter/machines/*").split()
-    v.ok(f"umask 077; echo {PW} >/tmp/pw")
+    v.ok(f"(umask 077; echo {PW} >/tmp/pw)")
     return d[0], " ".join(d)
 
 

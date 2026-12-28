@@ -19,6 +19,7 @@ pub mod haiku;
 pub mod illumos;
 pub mod labelled;
 pub mod load;
+pub(crate) mod loaderconf;
 pub mod offline;
 pub mod rootmeta;
 pub mod softraid;

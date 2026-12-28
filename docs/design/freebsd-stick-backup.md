@@ -872,7 +872,7 @@ One agent each.  Effort is a rough estimate, before review.
 | 2 | `source open` / `close` for UFS and ZFS, with every refusal | large |
 | 3 | Slice 4: find, add, finish, re-find, format, marker; power-cut tests; time it on a real slow stick | medium |
 | 4 | The store and the scan list in Rust; the same-files test against `bko-store` | medium |
-| 5 | `stick-backup`: room, password, confirm, backup, check, results | large |
+| 5 | `stick-backup`: room, password, confirm, backup, check, results; **built, 2026-12-28**: section 7, and the results at the end | large |
 | 6 | bko-rescue lists slice 4's backups; loader entry, console items 5 and 6, image size check, README | medium |
 | 7 | QEMU rehearsals for UFS and ZFS, fidelity, compression levels, a test beside each promise; **first version done** | medium |
 | 8 | GELI: opener, dump, restore through bko-rescue, rehearsals | medium |
@@ -989,3 +989,58 @@ The 256 folders are made once, for a new repository.  With soft updates they
 take under 1 second, because they aren't on the stick yet when it ends.
 
 Not checked: a real stick, its own cache, and pulling it out.
+
+## What step 5 measured, 2026-12-28
+
+On the farm, FreeBSD 15.1-RELEASE-p8 in the same image, the stick a raw file of
+10 GiB on a USB 2 port of QEMU, the PC's disk a private overlay.  The script is
+`testvm/realworld/freebsd-backup-qemu.py`; the names in the first column are
+its cases.  After every run it checks that QEMU counted 0 writes to the PC's
+disks, and that nothing of the PC is left open.
+
+| Case | What is done | Result |
+|---|---|---|
+| `full` | dry run, a backup, the PC used and backed up again, a third backup without `/data`; the image's restic-bko reads it all (`check --read-data`); the second backup restored to a blank disk by the words of README.txt, compared, and booted alone | PASS for the seven systems in the next table |
+| `dry` | dry runs with right and wrong options; a second run at the same time | the stick is the same byte for byte; the second run is refused |
+| `small` | a stick of 4.2 GiB, and one of 8.1 GiB that is too full | the first is refused; the second gets the menu of W13 |
+| `wrong` | a wrong password, also after a new image | the stick is the same byte for byte; then a good backup |
+| `unread` | a file on a bad block | named, PARTIAL |
+| `partial` | another boot environment and a ZFS volume | both named before the `YES`, PARTIAL |
+| `degraded` | a mirror without one of its disks | the warning, the repair, and that load refuses it: PARTIAL |
+| `two` | a UFS PC and a ZFS PC on one stick; an external disk | two stores; the disk is listed and unchanged |
+| `stops` | INT, KILL, TERM and HUP, 8 times at 4 points | the next run is good each time; all 9 finished backups whole |
+| `pull` | the stick pulled out while files are saved | FAIL, and why, is on the screen; both PCs' finished backups whole; the next run is good |
+
+| System (`full`) | Stick starts by | Restored disk boots by |
+|---|---|---|
+| FreeBSD 15.1, UFS | BIOS | BIOS |
+| FreeBSD 15.1, UFS, with an EFI partition | UEFI | UEFI |
+| FreeBSD 15.1, ZFS, with an EFI partition | UEFI | UEFI |
+| GhostBSD 26, UFS | BIOS | BIOS |
+| GhostBSD 26, ZFS | UEFI | BIOS |
+| HardenedBSD 15, UFS | BIOS | BIOS |
+| HardenedBSD 15, ZFS | UEFI | BIOS |
+
+The farm's guests start by BIOS only, so the test gives two of them an EFI
+partition as FreeBSD's installer makes it, in place of a part of the swap.
+HardenedBSD gets a stick of 16 GiB: by W13's estimate its 2 GiB of files may
+not fit on one of 10 GiB.
+
+**What a restore changes.**  By `mtree` (size, mode, owner, links, times,
+flags, SHA-256) and by a list of the ACLs and extended attributes, only this
+differs: UFS's own journal file `.sujournal`; on ZFS `/boot/zfs/zpool.cache`,
+which names the new pool's disk; `/var/log`'s time and load's log in it; and the
+folder that the EFI partition is mounted on (time, and its mode by the umask of
+the shell that load runs in), which the mount hides from the backup.
+
+**A degraded mirror.**  load doesn't make a mirror without its missing disk, on
+Linux either.  Such a backup is whole, but the person must repair the pool and
+back up again to have one that `bko-rescue` restores.
+
+**Other boot environments** are named and not saved (D2).  To save them as
+Linux does takes a `bectl` rule in the dump, `source open` mounting each, a
+second rustic-bko run merged into the snapshot, and load's side for FreeBSD.
+That changes restore output, so the user sees a comparison first.
+
+Not checked: a real stick and a real PC; a disk of more than 16 GiB; a
+source with GELI (step 8).

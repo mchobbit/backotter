@@ -183,72 +183,6 @@ pub fn slice_name(disk: &str, n: u32) -> String {
     format!("{disk}s{}", n.saturating_sub(1))
 }
 
-/// The filesystems a whole-system backup reads where the running system has
-/// them mounted: each zfs row of MOUNTS (mnttab's rows) that is a dataset
-/// of TOOLS, so no snapshot.  A non-booted boot environment's aren't: what
-/// a backup reads of them it mounts itself (`zfs_be::dump_sources_illumos`).
-fn live_sources(
-    mounts: &[(String, String, String, String)],
-    tools: &Value,
-    bes: &[BootEnv],
-) -> Vec<BackupSource> {
-    let is_dataset = |ds: &str| {
-        tools
-            .get("datasets")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|d| d.get("name").and_then(Value::as_str) == Some(ds))
-    };
-    // (One per path: of two mounted at one, the later, on top.)
-    let mut out: BTreeMap<String, BackupSource> = BTreeMap::new();
-    for (ds, at, fstype, _) in mounts {
-        if fstype != "zfs"
-            || !is_dataset(ds)
-            || zfs_be::in_illumos_be_dir(at)
-            || bes.iter().any(|b| b.inactive() && b.holds(ds))
-        {
-            continue;
-        }
-        out.insert(
-            at.clone(),
-            BackupSource {
-                path: at.clone(),
-                from: Some(at.clone()),
-                device: None,
-                fstype: fstype.clone(),
-                source: ds.clone(),
-                subvol: None,
-                mount: None,
-                note: None,
-            },
-        );
-    }
-    let mut out: Vec<BackupSource> = out.into_values().collect();
-    zfs_mounted_twice(&mut out);
-    out
-}
-
-/// Records a non-booted boot environment's datasets as not mounted, wherever
-/// a backup (or beadm) had them while the dump was made: a load that doesn't
-/// know boot environments' sources mounts each dataset that was mounted at
-/// its mountpoint, which for these is the booted one's (`/`, `/var`).
-/// `storage.mounts` has them as they were.
-fn other_bes_not_mounted(tools: &mut Value, bes: &[BootEnv]) {
-    let Some(Value::Arr(datasets)) = tools.get_mut("datasets") else {
-        return;
-    };
-    for d in datasets {
-        let held = d
-            .get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| bes.iter().any(|b| b.inactive() && b.holds(n)));
-        if held && d.get("mounted").and_then(Value::as_str) == Some("yes") {
-            d.put("mounted", "no");
-        }
-    }
-}
-
 /// `storage.backup_sources` of a dump whose `storage.mounts` and
 /// `storage.zfs` are MOUNTS and ZFS, and what goes with them: the warnings,
 /// and ZFS's datasets of the boot environments that aren't booted recorded
@@ -260,6 +194,8 @@ fn backup_sources(
     zfs: &mut Value,
     mnttab: &[(String, String, String, String)],
 ) -> Option<Vec<Value>> {
+    // autorewritten
+    // (ZFS as it is, before `other_bes_not_mounted` changes it.)
     let storage = Obj::new()
         .set("mounts", mounts.to_vec())
         .set("zfs", zfs.clone())
@@ -273,8 +209,68 @@ fn backup_sources(
         other_bes_not_mounted(tools, &bes);
     }
     sources.sort_by(|a, b| a.path.cmp(&b.path));
-    let list: Vec<Value> = sources.iter().map(BackupSource::to_json).collect();
-    (!list.is_empty()).then_some(list)
+    (!sources.is_empty()).then(|| sources.iter().map(BackupSource::to_json).collect())
+}
+
+/// The filesystems a whole-system backup reads where the running system has
+/// them mounted: each zfs row of MOUNTS (mnttab's rows) that is a dataset
+/// of TOOLS, so no snapshot.  A non-booted boot environment's aren't: what
+/// a backup reads of them it mounts itself (`zfs_be::dump_sources_illumos`).
+fn live_sources(
+    mounts: &[(String, String, String, String)],
+    tools: &Value,
+    bes: &[BootEnv],
+) -> Vec<BackupSource> {
+    // autorewritten
+    let datasets = tools.arr_at(&["datasets"]);
+    let is_dataset = |name: &str| datasets.iter().any(|d| d.get_str("name") == Some(name));
+    // (One per path: of two mounted at one, the later, on top.)
+    let mut by_path: BTreeMap<&str, &str> = BTreeMap::new();
+    for (dataset, at, fstype, _) in mounts {
+        if fstype == "zfs"
+            && is_dataset(dataset)
+            && !zfs_be::in_illumos_be_dir(at)
+            && !of_other_be(dataset, bes)
+        {
+            by_path.insert(at, dataset);
+        }
+    }
+    let mut sources: Vec<BackupSource> = by_path
+        .into_iter()
+        .map(|(at, dataset)| BackupSource {
+            path: at.to_string(),
+            from: Some(at.to_string()),
+            device: None,
+            fstype: "zfs".to_string(),
+            source: dataset.to_string(),
+            subvol: None,
+            mount: None,
+            note: None,
+        })
+        .collect();
+    zfs_mounted_twice(&mut sources);
+    sources
+}
+
+/// Records a non-booted boot environment's datasets as not mounted, wherever
+/// a backup (or beadm) had them while the dump was made: a load that doesn't
+/// know boot environments' sources mounts each dataset that was mounted at
+/// its mountpoint, which for these is the booted one's (`/`, `/var`).
+/// `storage.mounts` has them as they were.
+fn other_bes_not_mounted(tools: &mut Value, bes: &[BootEnv]) {
+    let datasets = tools.get_mut("datasets").and_then(Value::as_array_mut);
+    for d in datasets.into_iter().flatten() {
+        if d.get_str("mounted") == Some("yes")
+            && d.get_str("name").is_some_and(|name| of_other_be(name, bes))
+        {
+            d.put("mounted", "no");
+        }
+    }
+}
+
+/// Whether DATASET belongs to one of BES that isn't booted.
+fn of_other_be(dataset: &str, bes: &[BootEnv]) -> bool {
+    bes.iter().any(|be| be.inactive() && be.holds(dataset))
 }
 
 pub fn report(

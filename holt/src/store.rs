@@ -449,69 +449,62 @@ pub(crate) fn guix_packages(sys: &Sys) -> Vec<crate::boot::Package> {
 /// "L")`, or #f.  (kind, value): kind "uuid", "label", "device" (a path)
 /// or "name" (another string: --root='s UUID or label).
 pub(crate) fn device_of(d: &Sx) -> Option<(&'static str, String)> {
-    match d {
-        Sx::Str(s) => Some((
-            if s.starts_with('/') { "device" } else { "name" },
-            s.clone(),
-        )),
-        Sx::List(l) => match l.first().and_then(Sx::sym) {
-            Some("uuid") => {
-                let ty = l.get(1).and_then(Sx::sym).unwrap_or("");
-                let v = l.iter().skip(1).find_map(|x| match x {
-                    Sx::Bytes(b) => Some(uuid_text(b, ty)),
-                    Sx::Str(s) => Some(s.clone()),
-                    _ => None,
-                })?;
-                Some(("uuid", v))
-            }
-            Some("file-system-label") => Some(("label", l.get(1)?.text()?)),
-            _ => None,
-        },
+    // autorewritten
+    if let Sx::Str(s) = d {
+        let kind = if s.starts_with('/') { "device" } else { "name" };
+        return Some((kind, s.clone()));
+    }
+    match d.list()? {
+        [Sx::Sym(head), args @ ..] if head == "uuid" => {
+            let ty = args.first().and_then(Sx::sym).unwrap_or("");
+            let uuid = args.iter().find_map(|arg| match arg {
+                Sx::Bytes(b) => Some(uuid_text(b, ty)),
+                Sx::Str(s) => Some(s.clone()),
+                _ => None,
+            })?;
+            Some(("uuid", uuid))
+        }
+        [Sx::Sym(head), label, ..] if head == "file-system-label" => Some(("label", label.text()?)),
         _ => None,
     }
 }
 
 /// A UUID's bytes as Guix's uuid->string prints them: an iso9660 one (16
 /// ASCII digits, its creation time) as 1970-01-01-19-11-33-83, as the
-/// ISO's fstab has it; other 16 bytes in DCE form (lower case); 4 bytes, FAT's serial, as fat-uuid->string does (two
-/// little-endian halves, high first, upper case: #vu8(171 205 18 52) is
-/// 3412-CDAB); anything else as hex.
+/// ISO's fstab has it; other 16 bytes in DCE form (lower case); 4 bytes,
+/// FAT's serial, as fat-uuid->string does (two little-endian halves, high
+/// first, upper case: #vu8(171 205 18 52) is 3412-CDAB); anything else as
+/// hex.
 fn uuid_text(b: &[u8], ty: &str) -> String {
-    let h = crate::bytes::hex(b);
+    // autorewritten
     match b.len() {
         16 if ty == "iso9660" && b.iter().all(u8::is_ascii_digit) => {
-            let d = String::from_utf8_lossy(b);
-            format!(
-                "{}-{}-{}-{}-{}-{}-{}",
-                &d[..4],
-                &d[4..6],
-                &d[6..8],
-                &d[8..10],
-                &d[10..12],
-                &d[12..14],
-                &d[14..]
-            )
+            let digits = String::from_utf8_lossy(b);
+            let (year, rest) = digits.split_at(4);
+            let pairs = (0..rest.len()).step_by(2).map(|i| &rest[i..i + 2]);
+            let parts: Vec<&str> = std::iter::once(year).chain(pairs).collect();
+            parts.join("-")
         }
-        16 => format!(
-            "{}-{}-{}-{}-{}",
-            &h[..8],
-            &h[8..12],
-            &h[12..16],
-            &h[16..20],
-            &h[20..]
-        ),
+        16 => crate::bytes::uuid(b),
         4 if matches!(ty, "fat" | "fat32" | "fat16" | "vfat" | "") => {
             format!("{:02X}{:02X}-{:02X}{:02X}", b[3], b[2], b[1], b[0])
         }
-        _ => h,
+        _ => crate::bytes::hex(b),
     }
 }
 
-fn device_json(d: Option<&Sx>) -> Value {
-    match d.and_then(device_of) {
-        Some((k, v)) => Obj::new().set("kind", k).set("value", v).build(),
-        None => Value::Null,
-    }
+/// The text of the field `key` in `fields`, or null.
+fn text_json(fields: &Sx, key: &str) -> Value {
+    let text = fields.field(key).and_then(|v| v.first()?.text());
+    text.into()
+}
+
+/// The device in the field `key` of `fields`, or null.
+fn device_json(fields: &Sx, key: &str) -> Value {
+    let device = fields.field(key).and_then(|v| device_of(v.first()?));
+    device
+        .map(|(kind, value)| Obj::new().set("kind", kind).set("value", value))
+        .into()
 }
 
 /// One generation's boot parameters (its `parameters` file):
@@ -525,34 +518,29 @@ fn device_json(d: Option<&Sx>) -> Value {
 /// null; the label is `title` here (redaction takes `label` keys for file
 /// system labels).
 pub(crate) fn parameters_json(text: &str) -> Option<Obj> {
-    let p = parse_sexps(text)
+    // autorewritten
+    let params = parse_sexps(text)
         .into_iter()
-        .find(|d| d.list().and_then(|l| l.first()).and_then(Sx::sym) == Some("boot-parameters"))?;
-    let one = |k: &str| p.field(k).and_then(|v| v.first());
-    let text_of = |k: &str| one(k).and_then(Sx::text);
-    let args: Vec<String> = one("kernel-arguments")
-        .and_then(Sx::list)
-        .map(|l| l.iter().filter_map(Sx::text).collect())
-        .unwrap_or_default();
-    let store = Sx::List(p.field("store").map(<[Sx]>::to_vec).unwrap_or_default());
-    let store_one = |k: &str| store.field(k).and_then(|v| v.first());
+        .find(|d| matches!(d.list(), Some([Sx::Sym(head), ..]) if head == "boot-parameters"))?;
+    let store = Sx::List(params.field("store").unwrap_or_default().to_vec());
+    let kernel_arguments: Vec<String> = match params.field("kernel-arguments") {
+        Some([Sx::List(arguments), ..]) => arguments.iter().filter_map(Sx::text).collect(),
+        _ => Vec::new(),
+    };
     Some(
         Obj::new()
-            .set("version", one("version").and_then(Sx::text))
-            .set("title", text_of("label"))
-            .set("root_device", device_json(one("root-device")))
-            .set("kernel", text_of("kernel"))
-            .set("kernel_arguments", args)
-            .set("initrd", text_of("initrd"))
-            .set("bootloader_name", text_of("bootloader-name"))
-            .set("store_device", device_json(store_one("device")))
-            .set(
-                "store_mount_point",
-                store_one("mount-point").and_then(Sx::text),
-            )
+            .set("version", text_json(&params, "version"))
+            .set("title", text_json(&params, "label"))
+            .set("root_device", device_json(&params, "root-device"))
+            .set("kernel", text_json(&params, "kernel"))
+            .set("kernel_arguments", kernel_arguments)
+            .set("initrd", text_json(&params, "initrd"))
+            .set("bootloader_name", text_json(&params, "bootloader-name"))
+            .set("store_device", device_json(&store, "device"))
+            .set("store_mount_point", text_json(&store, "mount-point"))
             .set(
                 "store_directory_prefix",
-                store_one("directory-prefix").and_then(Sx::text),
+                text_json(&store, "directory-prefix"),
             ),
     )
 }

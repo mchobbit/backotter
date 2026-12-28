@@ -211,6 +211,7 @@ fn checked(run: &Run<'_>) -> String {
 /// A reason with nothing in it that moves the cursor or starts a line, should
 /// it quote something from the backup, and nothing that can't be seen.
 pub(crate) fn plain(text: &str) -> String {
+    // autorewritten
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control() {
@@ -341,23 +342,30 @@ pub fn error(exit: u8, stop: &Stop) -> Value {
         .build()
 }
 
-/// Seconds since 1970 as UTC, by Howard Hinnant's `civil_from_days`.
+/// Seconds since 1970 as UTC, by Howard Hinnant's `civil_from_days`.  Its years start
+/// in March, so that a leap day is the last of its year, and its eras are the 400 years
+/// (146097 days) after which the calendar repeats.
 pub(crate) fn rfc3339(secs: u64) -> String {
-    let (days, rem) = (secs / 86400, secs % 86400);
-    let z = days + 719_468;
-    let (era, doe) = (z / 146_097, z % 146_097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
+    // autorewritten
+    let (days, time) = (secs / 86400, secs % 86400);
+    // From 1 March of the year 0.
+    let days = days + 719_468;
+    let (era, day_of_era) = (days / 146_097, days % 146_097);
+    // Without the leap days of the 4, 100 and 400 years before it, each year has 365.
+    let leap_days = day_of_era / 1460 - day_of_era / 36524 + day_of_era / 146_096;
+    let year_of_era = (day_of_era - leap_days) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    // 0 is March.  The five months from March on have 153 days, and so have those from
+    // August on.
+    let from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * from_march + 2) / 5 + 1;
+    let (month, next_year) = match from_march {
+        0..=9 => (from_march + 3, 0),
+        _ => (from_march - 9, 1),
+    };
+    let year = era * 400 + year_of_era + next_year;
+    let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 #[cfg(test)]

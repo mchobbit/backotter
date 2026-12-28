@@ -645,6 +645,9 @@ BOOT_STAGE = [
     # AnduinOS (a5-1, a5-2): the source's own dracut run left the module's
     # mktemp file behind; the boot stage's run makes the directory afresh.
     (r"^var/lib/dracut/console-setup-dir/etc/console-setup/tmpkbd\.[A-Za-z0-9]+$", {"missing", "extra"}, "dracut's console-setup module leaves its temporary tmpkbd.XXXXXX behind, and its run in the boot stage remakes the directory"),
+    # MiniOS (minios2, docs/design/minios-native.md section 7): the source's
+    # dracut ran in the install, before the first start had cached the map.
+    (r"^var/lib/dracut/console-setup-dir/etc/console-setup/null$", {"missing"}, "dracut's console-setup module leaves an empty `null` when no keyboard map is cached yet, and its run in the boot stage copies the cached map instead"),
     # (The ESPs' loaders: esp_stage, by what the source has there.)
     (r"^boot/efi/EFI/ubuntu/grub(/grub\.cfg)?$", _WRITTEN - {"extra"}, "elementary's update-grub writes distinst's second grub.cfg, on the ESP, again"),
     (r"^etc/kernel/entry-token$", _WRITTEN, "bootctl install writes the entry token (all it writes in /etc/kernel; install.conf it only reads)"),

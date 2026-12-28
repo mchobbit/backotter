@@ -2294,6 +2294,31 @@ class FsAnduinos(unittest.TestCase):
         self.assertIn(f"DIFF missing: 1: {d}/cached_UTF-8_del.kmap", out)
         self.assertNotIn("DIFF extra", out)
 
+    def test_dracuts_console_setup_null(self):
+        """minios2: the source's dracut ran before the first start had made
+        console-setup's cached keyboard map, so setupcon left an empty
+        `null`; the boot stage's dracut copied the map instead.  Only that
+        path, and only missing: other files there still have to come back,
+        and one the restore alone has is not this rule's."""
+        d = "var/lib/dracut/console-setup-dir/etc/console-setup"
+        why = "boot stage (dracut's console-setup module leaves an empty `null` when no keyboard map is cached yet, and its run in the boot stage copies the cached map instead)"
+        src = dict(self.SRC, **{d: meta("dir"), f"{d}/null": meta("file", size=0), f"{d}/null.gz": meta("file"), f"{d}/x/null": meta("file")})
+        a = copy.deepcopy(src)
+        del a[f"{d}/null"]
+        a[f"{d}/cached_UTF-8_del.kmap"] = meta("file")
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"{why}: 1: {d}/null\n", out)
+        del a[f"{d}/null.gz"], a[f"{d}/x/null"]
+        rc, out = self.judge(src, a)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"DIFF missing: 2: {d}/null.gz, {d}/x/null\n", out)
+        # Only in the restore: the rule of all of var/lib/dracut takes it, as before.
+        rc, out = self.judge(dict(self.SRC, **{d: meta("dir")}), dict(self.SRC, **{d: meta("dir"), f"{d}/null": meta("file", size=0)}))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn(why, out)
+        self.assertIn(f"boot stage (dracut's console-setup module, run by the boot stage's initramfs rebuild): 1: {d}/null\n", out)
+
     def test_other_systems_esp_rules_are_unchanged(self):
         """No AnduinOS shim on the source (Ubuntu's EFI/ubuntu, or a lower-case
         anduinos directory): grub-install may rewrite EFI/BOOT as before."""

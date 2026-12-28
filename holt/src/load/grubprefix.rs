@@ -419,84 +419,184 @@ pub fn main(args: &[String]) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File, FileTimes};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    /// A GRUB EFI image as grub-mkimage lays one out: a PE32+ with .text and
-    /// mods, the module info, an ELF module and the prefix (padded to ROOM).
-    pub(super) fn image(prefix: Option<&str>, room: usize, wide: bool) -> Vec<u8> {
-        // autoreviewed: original kept
-        let mut b = vec![0u8; 0x400];
-        b[0..2].copy_from_slice(b"MZ");
-        let pe = 0x80usize;
-        b[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
-        b[pe..pe + 4].copy_from_slice(b"PE\0\0");
-        b[pe + 6..pe + 8].copy_from_slice(&2u16.to_le_bytes());
-        let optsz: u16 = if wide { 240 } else { 224 };
-        b[pe + 20..pe + 22].copy_from_slice(&optsz.to_le_bytes());
-        b[pe + 24..pe + 26].copy_from_slice(&(if wide { 0x20bu16 } else { 0x10b }).to_le_bytes());
-        let table = pe + 24 + optsz as usize;
-        let mut mods = Vec::new();
-        mods.extend_from_slice(&MAGIC.to_le_bytes());
-        let hdr = if wide { 24 } else { 12 };
-        let mut body = Vec::new();
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&24u32.to_le_bytes());
-        body.extend_from_slice(&[0x7f, b'E', b'L', b'F'].repeat(4));
-        if let Some(p) = prefix {
-            body.extend_from_slice(&OBJ_TYPE_PREFIX.to_le_bytes());
-            body.extend_from_slice(&((8 + room) as u32).to_le_bytes());
-            let mut s = p.as_bytes().to_vec();
-            s.resize(room, 0);
-            body.extend_from_slice(&s);
-        }
-        let size = (hdr + body.len()) as u64;
-        if wide {
-            mods.extend_from_slice(&0u32.to_le_bytes());
-            mods.extend_from_slice(&(hdr as u64).to_le_bytes());
-            mods.extend_from_slice(&size.to_le_bytes());
-        } else {
-            mods.extend_from_slice(&(hdr as u32).to_le_bytes());
-            mods.extend_from_slice(&(size as u32).to_le_bytes());
-        }
-        mods.extend_from_slice(&body);
-        let raw = b.len();
-        let sect = |name: &[u8], raw: usize, len: usize| {
-            let mut s = [0u8; 40];
-            s[..name.len()].copy_from_slice(name);
-            s[16..20].copy_from_slice(&(len as u32).to_le_bytes());
-            s[20..24].copy_from_slice(&(raw as u32).to_le_bytes());
-            s
-        };
-        b[table..table + 40].copy_from_slice(&sect(b".text", 0x200, 0x100));
-        b[table + 40..table + 80].copy_from_slice(&sect(b"mods", raw, mods.len()));
-        b.extend_from_slice(&mods);
-        b.extend_from_slice(&[0xcc; 64]);
+    /// Where `image` puts the PE header, and the mods section with the module
+    /// info at its start.
+    const PE: usize = 0x80;
+    const INFO: usize = 0x400;
+
+    fn le32(n: usize) -> [u8; 4] {
+        u32::try_from(n).unwrap().to_le_bytes()
+    }
+
+    /// Overwrites B at AT with BYTES.
+    fn put(b: &mut [u8], at: usize, bytes: &[u8]) {
+        b[at..at + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// B with BYTES at AT.
+    fn with(b: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut b = b.to_vec();
+        put(&mut b, at, bytes);
         b
+    }
+
+    fn module(kind: u8, contents: &[u8]) -> Vec<u8> {
+        [&[kind, 0, 0, 0], &le32(8 + contents.len()), contents].concat()
+    }
+
+    /// Where `image` puts the header of its mods section.
+    fn mods_header(wide: bool) -> usize {
+        PE + 24 + if wide { 240 } else { 224 } + 40
+    }
+
+    /// A GRUB EFI image as grub-mkimage lays one out: a PE file (WIDE: 64-bit)
+    /// with .text and mods, that one the module info and MODULES; 64 bytes of
+    /// something else follow.
+    fn image(wide: bool, modules: &[u8]) -> Vec<u8> {
+        // autorewritten
+        let mut info = b"mimg".to_vec();
+        if wide {
+            info.extend([0; 4]);
+            info.extend(24_u64.to_le_bytes());
+            info.extend((24 + modules.len() as u64).to_le_bytes());
+        } else {
+            info.extend(le32(12));
+            info.extend(le32(12 + modules.len()));
+        }
+        info.extend(modules);
+
+        let mut b = vec![0; INFO];
+        put(&mut b, 0, b"MZ");
+        put(&mut b, 0x3c, &le32(PE));
+        put(&mut b, PE, b"PE\0\0");
+        put(&mut b, PE + 6, &[2, 0]);
+        put(&mut b, PE + 20, &[if wide { 240 } else { 224 }, 0]);
+        put(&mut b, PE + 24, &[0x0b, if wide { 2 } else { 1 }]);
+        let mods = mods_header(wide);
+        for (header, name, start, size) in [
+            (mods - 40, &b".text"[..], 0x200, 0x100),
+            (mods, b"mods", INFO, info.len()),
+        ] {
+            put(&mut b, header, name);
+            put(&mut b, header + 16, &le32(size));
+            put(&mut b, header + 20, &le32(start));
+        }
+        [b, info, vec![0xcc; 64]].concat()
+    }
+
+    /// An image with an ELF module (24 bytes), then PREFIX in ROOM bytes.
+    fn image_with_prefix(wide: bool, prefix: &str, room: usize) -> Vec<u8> {
+        let mut contents = prefix.as_bytes().to_vec();
+        contents.resize(room, 0);
+        let modules = [module(0, &b"\x7fELF".repeat(4)), module(3, &contents)];
+        image(wide, &modules.concat())
+    }
+
+    /// The usual image: Guix's prefix, with room for 6 bytes more.  Its
+    /// string is at `PREFIX_AT`, its mods section 80 bytes long.
+    fn guix_image() -> Vec<u8> {
+        image_with_prefix(true, "(,gpt3)/boot/grub", 24)
+    }
+    const PREFIX_AT: usize = INFO + 24 + 24 + 8;
+
+    /// What a prefix is found as.
+    fn found(at: usize, room: usize, prefix: &str) -> (usize, usize, String) {
+        (at, room, prefix.into())
     }
 
     #[test]
     fn finds_the_prefix() {
-        // autoreviewed: original kept
-        for wide in [true, false] {
-            let b = image(Some("(,gpt3)/boot/grub"), 24, wide);
-            let (at, room, p) = efi_prefix(&b).unwrap().unwrap();
-            assert_eq!((room, p.as_str()), (24, "(,gpt3)/boot/grub"));
-            assert_eq!(&b[at..at + 7], b"(,gpt3)");
-        }
-        assert_eq!(efi_prefix(&image(None, 0, true)).unwrap(), None);
-        assert_eq!(efi_prefix(b"not a PE file at all").unwrap(), None);
-        assert_eq!(efi_prefix(&[]).unwrap(), None);
+        // autorewritten
+        let prefix = "(,gpt3)/boot/grub";
+        assert_eq!(
+            efi_prefix(&guix_image()),
+            Ok(Some(found(PREFIX_AT, 24, prefix)))
+        );
+        assert_eq!(
+            efi_prefix(&image_with_prefix(false, prefix, 18)),
+            Ok(Some(found(INFO + 12 + 24 + 8, 18, prefix)))
+        );
+        assert_eq!(efi_prefix(&image(true, &module(0, b"ELF"))), Ok(None));
+        assert_eq!(efi_prefix(&image(true, b"")), Ok(None));
     }
 
     #[test]
-    fn a_broken_module_list_is_an_error() {
-        let mut b = image(Some("(,gpt3)/boot/grub"), 24, true);
-        let (at, _, _) = efi_prefix(&b).unwrap().unwrap();
-        b[at - 4..at].copy_from_slice(&4000u32.to_le_bytes());
-        assert!(
-            efi_prefix(&b)
-                .unwrap_err()
-                .contains("past the modules' end")
+    fn another_file_has_no_prefix() {
+        // autorewritten
+        assert_eq!(efi_prefix(b"not a PE file at all"), Ok(None));
+        for wide in [true, false] {
+            let b = image_with_prefix(wide, "(,gpt3)/boot/grub", 24);
+            let whole = efi_prefix(&b);
+            assert!(matches!(whole, Ok(Some(_))));
+            let mods = mods_header(wide);
+            let section_end = b.len() - 64;
+            for len in 0..section_end {
+                assert_eq!(efi_prefix(&b[..len]), Ok(None), "cut to {len} bytes");
+            }
+            assert_eq!(efi_prefix(&b[..section_end]), whole);
+            for (why, at, bytes) in [
+                ("no MZ", 0, &b"MY"[..]),
+                ("PE header past the file", 0x3c, &[0xff; 4]),
+                ("no PE", PE, b"PE\0\x01"),
+                ("mods is past the table's sections", PE + 6, &[1, 0]),
+                ("neither PE32+ nor PE32", PE + 24, &[0x07, 0x01]),
+                ("a longer name", mods, b"mods1"),
+                ("the first mods section counts", mods - 40, b"mods\0"),
+                (
+                    "a section past the file",
+                    mods + 16,
+                    &le32(b.len() - INFO + 1),
+                ),
+                ("a section past any file", mods + 16, &[0xff; 4]),
+                ("no module info", INFO, b"mimG"),
+            ] {
+                assert_eq!(efi_prefix(&with(&b, at, bytes)), Ok(None), "{why}");
+            }
+            for (why, at, bytes) in [
+                ("junk after the name's NUL", mods, &b"mods\0xyz"[..]),
+                (
+                    "a section to the file's end",
+                    mods + 16,
+                    &le32(b.len() - INFO),
+                ),
+            ] {
+                assert_eq!(efi_prefix(&with(&b, at, bytes)), whole, "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_module_info_is_an_error() {
+        // autorewritten
+        let b = guix_image();
+        let size = |n: u64| with(&b, INFO + 16, &n.to_le_bytes());
+        let error = |b: &[u8]| efi_prefix(b).unwrap_err();
+        assert_eq!(
+            error(&size(81)),
+            "the modules (81 bytes) run past the mods section (80 bytes)"
         );
+        assert_eq!(error(&size(u64::MAX)), "the modules' size overflows");
+        // Of a bad size and a bad offset, the size is told.
+        let both = with(&size(81), INFO + 8, &[0xff; 8]);
+        assert!(error(&both).contains("run past the mods section"));
+
+        // The info itself may run past its section, but not past the file.
+        for (wide, info_len) in [(true, 24), (false, 12)] {
+            let b = image_with_prefix(wide, "(,gpt3)/boot/grub", 24);
+            let no_size = with(&b, mods_header(wide) + 16, &[0; 4]);
+            for len in 4..info_len {
+                assert_eq!(
+                    error(&no_size[..INFO + len]),
+                    "the module info is cut short"
+                );
+            }
+            assert!(error(&no_size[..INFO + info_len]).contains("the mods section (0 bytes)"));
+        }
     }
 
     /// `RustAudit1` HD1-04: a module-info offset past the modules' end (up to
@@ -505,78 +605,171 @@ mod tests {
     /// the overflow error it was; one at the end is no modules, no prefix.
     #[test]
     fn a_huge_module_offset_is_an_error() {
-        // autoreviewed: original kept
-        let raw = 0x400usize;
-        let mut b = image(Some("(,gpt3)/boot/grub"), 24, true);
-        assert_eq!(u32_at(&b, raw), Some(MAGIC));
-        let size = u64_at(&b, raw + 16).unwrap();
-        for p in [
-            raw + size as usize + 1,
-            usize::MAX - 15,
-            usize::MAX - 7,
-            usize::MAX,
-        ] {
-            let off = (p - raw) as u64;
-            b[raw + 8..raw + 16].copy_from_slice(&off.to_le_bytes());
-            assert_eq!(
-                efi_prefix(&b),
-                Err(format!(
-                    "the modules' offset ({off:#x}) is past their end ({size} bytes from the module info)"
-                )),
-                "{p:#x}"
+        // autorewritten
+        let b = guix_image();
+        let offset = |n: u64| with(&b, INFO + 8, &n.to_le_bytes());
+        let top = u64::MAX - INFO as u64;
+        for n in [81, top - 15, top - 7, top] {
+            let why = format!(
+                "the modules' offset ({n:#x}) is past their end (80 bytes from the module info)"
             );
-            assert!(matches!(plan(&b, "gpt5"), Err(e) if e.contains("is past their end")));
+            assert_eq!(efi_prefix(&offset(n)), Err(why.clone()));
+            assert_eq!(plan(&offset(n), "gpt5"), Err(why));
         }
-        b[raw + 8..raw + 16].copy_from_slice(&size.to_le_bytes());
-        assert_eq!(efi_prefix(&b), Ok(None));
-        b[raw + 8..raw + 16].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
-        assert!(efi_prefix(&b).unwrap_err().contains("offset overflows"));
-        let mut b = image(Some("(,gpt3)/boot/grub"), 24, false);
-        let size = u32_at(&b, raw + 8).unwrap();
-        b[raw + 4..raw + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(efi_prefix(&offset(80)), Ok(None));
+        for n in [top + 1, u64::MAX] {
+            assert_eq!(
+                efi_prefix(&offset(n)),
+                Err("the modules' offset overflows".into())
+            );
+        }
+        let narrow = image_with_prefix(false, "(,gpt3)/boot/grub", 24);
         assert_eq!(
-            efi_prefix(&b),
-            Err(format!(
-                "the modules' offset (0xffffffff) is past their end ({size} bytes from the module info)"
-            ))
+            efi_prefix(&with(&narrow, INFO + 4, &[0xff; 4])),
+            Err("the modules' offset (0xffffffff) is past their end (68 bytes from the module info)".into())
         );
-        assert_eq!(module_prefix(&b, usize::MAX - 3, usize::MAX), Ok(None));
-        assert_eq!(module_prefix(&b, usize::MAX - 15, usize::MAX - 8), Ok(None));
+        for (p, end) in [
+            (usize::MAX - 3, usize::MAX),
+            (usize::MAX - 15, usize::MAX - 8),
+            (9, 8),
+        ] {
+            assert_eq!(module_prefix(&b, p, end), Ok(None));
+        }
+    }
+
+    #[test]
+    fn the_first_prefix_module_counts() {
+        // autorewritten
+        let all = |b: &[u8]| module_prefix(b, 0, b.len());
+        let two = [
+            module(1, b"x"),
+            module(3, b"/one\0\xff\xff"),
+            module(3, b"/two\0"),
+        ]
+        .concat();
+        assert_eq!(all(&two), Ok(Some(found(17, 7, "/one"))));
+        assert_eq!(all(&module(3, b"\0")), Ok(Some(found(8, 1, ""))));
+        // Up to 7 bytes after the last module are no module, and no error.
+        for extra in 0..8 {
+            let b = [module(1, b"x"), vec![0; extra]].concat();
+            assert_eq!(all(&b), Ok(None), "{extra} bytes");
+        }
+    }
+
+    #[test]
+    fn a_broken_module_list_is_an_error() {
+        // autorewritten
+        let error = |b: &[u8]| module_prefix(b, 0, b.len()).unwrap_err();
+        // Whatever the module's type, and seen before a prefix after it.
+        for kind in [0, 3] {
+            for size in [0, 7, 23, usize::try_from(u32::MAX).unwrap()] {
+                let second = with(&module(kind, b"/boot\0"), 4, &le32(size));
+                assert_eq!(
+                    error(&[module(1, b"ELF!"), second].concat()),
+                    format!("a module header at 0xc has size {size}, past the modules' end")
+                );
+            }
+        }
+        for contents in [&b""[..], b"/boot", b"\xff"] {
+            assert_eq!(
+                error(&module(3, contents)),
+                "the prefix has no NUL in its module"
+            );
+        }
+        assert_eq!(error(&module(3, b"/b\xff\0")), "the prefix isn't UTF-8");
+        let b = with(&guix_image(), PREFIX_AT - 4, &le32(33));
+        assert!(
+            efi_prefix(&b)
+                .unwrap_err()
+                .contains("past the modules' end")
+        );
     }
 
     const CORE_GPT3: &[u8] = include_bytes!("../../tests/fixtures/lzma/core-gpt3.img");
     const CORE_ROOT: &[u8] = include_bytes!("../../tests/fixtures/lzma/core-root.img");
 
+    /// The offsets in a core.img of its three sizes.
+    const COMPRESSED: usize = 0x208;
+    const UNCOMPRESSED: usize = 0x20c;
+    const REDUNDANCY: usize = 0x210;
+
+    /// The smallest core.img around STREAM, which decodes to SIZE bytes: the
+    /// compressed part starts right after the header, 5 bytes follow it.
+    fn core(stream: &[u8], size: usize) -> Vec<u8> {
+        let mut b = vec![0; 0x220];
+        put(&mut b, COMPRESSED, &le32(stream.len()));
+        put(&mut b, UNCOMPRESSED, &le32(size));
+        put(&mut b, REDUNDANCY, &le32(5));
+        [&b, stream, b"redun"].concat()
+    }
+
     #[test]
     fn reads_a_core_img_prefix() {
-        // autoreviewed: original kept
+        let prefix = |b: &[u8]| core_prefix(b).unwrap().unwrap();
+        assert_eq!(prefix(CORE_GPT3), "(,gpt3)/@/boot/grub");
+        assert_eq!(prefix(CORE_ROOT), "($root)/boot/grub");
+    }
+
+    /// By Python's `lzma.compress` (raw, lc=3 lp=0 pb=2), 1024 bytes: "m";
+    /// four "mimg" that aren't the module info, each with what would be a
+    /// wrong answer; at offset 87 the info with "(,gpt3)/g"; another with
+    /// "(,gpt4)/g"; NULs.  The four: a module of size 4; "(,gpt7)", its
+    /// modules past the end; "(,gpt8)", its modules' offset 9, inside the
+    /// info; no modules.
+    const DECOYS: &[u8] = b"\x00\x36\x9a\x5d\x04\xce\x0b\xfd\x70\xc8\x4d\xe5\x8c\x6e\x50\xe2\
+        \x1a\x73\x2e\x46\x9e\x18\xeb\x7a\x40\x7d\x34\x6a\xff\x08\xbf\x8f\x2d\xca\x99\x2b\xaf\x3f\
+        \x29\x74\x02\xec\x32\xe5\xc2\xce\x07\x64\xb8\x6c\x9f\x01\xad\x13\xea\xac\xf1\xdf\x33\x14\
+        \x9f\x15\x64\x88\x2d\x39\xdb\xff\xff\xf6\x34\x40\x00";
+
+    #[test]
+    fn a_core_img_is_searched_for_its_module_info() {
         assert_eq!(
-            core_prefix(CORE_GPT3).unwrap().as_deref(),
-            Some("(,gpt3)/@/boot/grub")
+            core_prefix(&core(DECOYS, 1024)),
+            Ok(Some("(,gpt3)/g".into()))
+        );
+        // Decoded only up to that info's magic, or into its fields or modules.
+        for size in [87, 91, 95, 99, 116] {
+            assert_eq!(core_prefix(&core(DECOYS, size)), Ok(None), "{size} bytes");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_no_core_img_is_an_error() {
+        // autorewritten
+        let error = |b: &[u8]| core_prefix(b).unwrap_err();
+        assert_eq!(
+            error(&[0; 531]),
+            "531 bytes: too short for a GRUB i386-pc core.img"
         );
         assert_eq!(
-            core_prefix(CORE_ROOT).unwrap().as_deref(),
-            Some("($root)/boot/grub")
+            error(&[0; 532]),
+            "not a GRUB i386-pc core.img: its header's sizes (compressed 0, uncompressed 0, redundancy 0) don't fit its 532 bytes"
         );
-        // Not the whole file (the compressed part is found from its end), or not a core.img.
+        let good = core(DECOYS, 1024);
+        let mut short = good.clone();
+        short.remove(0x21f);
+        assert!(error(&short).contains("(compressed 73, uncompressed 1024, redundancy 5)"));
+        for (at, size) in [
+            (COMPRESSED, 0),
+            (COMPRESSED, 74),
+            (COMPRESSED, 0xffff_ffff),
+            (UNCOMPRESSED, 0),
+            (UNCOMPRESSED, (16 << 20) + 1),
+            (UNCOMPRESSED, 0xffff_ffff),
+            (REDUNDANCY, 6),
+            (REDUNDANCY, 0xffff_ffff),
+        ] {
+            let b = with(&good, at, &le32(size));
+            assert!(
+                error(&b).contains("don't fit its 622 bytes"),
+                "{at:#x} {size}"
+            );
+        }
+        // 16 MiB is let through, to a stream that doesn't hold them.
+        let b = with(&good, UNCOMPRESSED, &le32(16 << 20));
+        assert!(error(&b).starts_with("its compressed kernel and modules: "));
+        // The compressed part is found from the end: the file must be whole.
         assert!(core_prefix(&CORE_GPT3[..CORE_GPT3.len() - 1]).is_err());
-        assert!(core_prefix(b"short").unwrap_err().contains("too short"));
-        assert!(core_prefix(&[0u8; 4096]).is_err());
-        let mut b = CORE_GPT3.to_vec();
-        b[CORE_DISKBOOT + CORE_UNCOMPRESSED_SIZE..CORE_DISKBOOT + CORE_UNCOMPRESSED_SIZE + 4]
-            .copy_from_slice(&u32::MAX.to_le_bytes());
-        assert!(core_prefix(&b).is_err());
-        assert_eq!(
-            numbered_partition("(,gpt3)/@/boot/grub").as_deref(),
-            Some("gpt3")
-        );
-        assert_eq!(
-            numbered_partition("(hd0,msdos12)/boot/grub").as_deref(),
-            Some("msdos12")
-        );
-        assert_eq!(numbered_partition("($root)/boot/grub"), None);
-        assert_eq!(numbered_partition("(,msdos1,bsd1)/boot/grub"), None);
-        assert_eq!(numbered_partition("/boot/grub"), None);
     }
 
     /// guix15-bios's real core.img (GRUB 2.12 from Guix 1.5.0), not kept in
@@ -584,124 +777,235 @@ mod tests {
     #[test]
     #[ignore = "needs BKO_CORE_IMG"]
     fn real_core_img() {
-        let p = std::env::var("BKO_CORE_IMG").expect("BKO_CORE_IMG");
-        let b = std::fs::read(&p).unwrap();
+        let path = std::env::var("BKO_CORE_IMG").expect("BKO_CORE_IMG");
         let want =
             std::env::var("BKO_CORE_PREFIX").unwrap_or_else(|_| "(,gpt3)/@/boot/grub".into());
-        assert_eq!(core_prefix(&b).unwrap().as_deref(), Some(want.as_str()));
+        assert_eq!(core_prefix(&fs::read(path).unwrap()), Ok(Some(want)));
     }
 
     #[test]
     fn the_partition_is_set() {
-        // autoreviewed: original kept
-        assert_eq!(
-            with_partition("(,gpt3)/boot/grub", "gpt5").as_deref(),
-            Some("(,gpt5)/boot/grub")
-        );
-        assert_eq!(
-            with_partition("(,gpt3)/@/boot/grub", "gpt12").as_deref(),
-            Some("(,gpt12)/@/boot/grub")
-        );
-        assert_eq!(
-            with_partition("(hd0,msdos1)/boot/grub", "msdos2").as_deref(),
-            Some("(hd0,msdos2)/boot/grub")
-        );
-        assert_eq!(with_partition("($root)/boot/grub", "gpt5"), None);
-        assert_eq!(with_partition("/boot/grub", "gpt5"), None);
-        assert_eq!(with_partition("(,msdos1,bsd1)/boot/grub", "gpt5"), None);
-        assert_eq!(with_partition("(lvm/vg-root)/boot/grub", "gpt5"), None);
-        assert_eq!(with_partition("(,gptx)/boot/grub", "gpt5"), None);
-        assert!(valid_part("gpt5") && valid_part("msdos12"));
-        assert!(
-            !valid_part("gpt")
-                && !valid_part("gpt05")
-                && !valid_part("hd0")
-                && !valid_part("gpt5;rm")
-        );
+        // autorewritten
+        for (prefix, old, new, want) in [
+            ("(,gpt3)/boot/grub", "gpt3", "gpt5", "(,gpt5)/boot/grub"),
+            (
+                "(,gpt3)/@/boot/grub",
+                "gpt3",
+                "gpt12",
+                "(,gpt12)/@/boot/grub",
+            ),
+            (
+                "(hd0,msdos12)/boot",
+                "msdos12",
+                "msdos2",
+                "(hd0,msdos2)/boot",
+            ),
+            ("(hd$,gpt1)", "gpt1", "gpt2", "(hd$,gpt2)"),
+            ("(,gpt1)/a)(,b", "gpt1", "gpt2", "(,gpt2)/a)(,b"),
+            // No number that GRUB gives, but by number all the same.
+            ("(,gpt0)/g", "gpt0", "gpt2", "(,gpt2)/g"),
+            ("(,gpt03)/g", "gpt03", "gpt3", "(,gpt3)/g"),
+            (
+                "(,gpt99999999999999999999)/g",
+                "gpt99999999999999999999",
+                "gpt2",
+                "(,gpt2)/g",
+            ),
+        ] {
+            assert_eq!(numbered_partition(prefix).as_deref(), Some(old), "{prefix}");
+            assert_eq!(
+                with_partition(prefix, new).as_deref(),
+                Some(want),
+                "{prefix}"
+            );
+        }
+        for prefix in [
+            "",
+            "/boot/grub",
+            "x(,gpt3)/boot/grub",
+            "(,gpt3/boot/grub",
+            "($root)/boot/grub",
+            "($root,gpt3)/boot/grub",
+            "(lvm/vg-root)/boot/grub",
+            "(,msdos1,bsd1)/boot/grub",
+            "(hd0,msdos1,msdos5)/boot/grub",
+            "(,gpt)/boot/grub",
+            "(,gptx)/boot/grub",
+            "(,gpt3x)/boot/grub",
+            "(,GPT3)/boot/grub",
+            "(,3)/boot/grub",
+        ] {
+            assert_eq!(numbered_partition(prefix), None, "{prefix}");
+            assert_eq!(with_partition(prefix, "gpt5"), None, "{prefix}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_a_table_and_a_number() {
+        for part in ["gpt5", "gpt10", "msdos12"] {
+            assert!(valid_part(part), "{part}");
+        }
+        for part in [
+            "", "gpt", "msdos", "gpt0", "gpt05", "hd0", "5", "gpt5;rm", "gpt 5", "GPT5",
+        ] {
+            assert!(!valid_part(part), "{part}");
+        }
     }
 
     #[test]
     fn plans_each_case() {
-        // autoreviewed: original kept
-        let b = image(Some("(,gpt3)/boot/grub"), 24, true);
-        assert_eq!(
-            plan(&b, "gpt3").unwrap(),
-            Outcome::Same("(,gpt3)/boot/grub".into())
-        );
-        let Outcome::Rewrite {
-            from,
-            to,
-            at,
-            bytes,
-        } = plan(&b, "gpt128").unwrap()
-        else {
-            panic!()
+        // autorewritten
+        let rewrite = |from: &str, to: &str, bytes: &[u8]| {
+            Ok(Outcome::Rewrite {
+                from: from.into(),
+                to: to.into(),
+                at: PREFIX_AT,
+                bytes: bytes.into(),
+            })
         };
+        let from = "(,gpt3)/boot/grub";
+        let b = guix_image();
+        assert_eq!(plan(&b, "gpt3"), Ok(Outcome::Same(from.into())));
         assert_eq!(
-            (from.as_str(), to.as_str(), bytes.len()),
-            ("(,gpt3)/boot/grub", "(,gpt128)/boot/grub", 24)
-        );
-        assert_eq!(&bytes[19..], &[0u8; 5]);
-        assert_eq!(&b[at..at + 3], b"(,g");
-        assert_eq!(
-            plan(&image(Some("($root)/boot/grub"), 24, true), "gpt5").unwrap(),
-            Outcome::NotNumbered("($root)/boot/grub".into())
+            plan(&b, "gpt128"),
+            rewrite(
+                from,
+                "(,gpt128)/boot/grub",
+                b"(,gpt128)/boot/grub\0\0\0\0\0"
+            )
         );
         assert_eq!(
-            plan(&image(None, 0, true), "gpt5").unwrap(),
-            Outcome::NoPrefix
+            plan(&image_with_prefix(true, "($root)/boot/grub", 24), "gpt5"),
+            Ok(Outcome::NotNumbered("($root)/boot/grub".into()))
         );
-        // "(,gpt3)/boot/grub" in exactly its room: a longer number has none.
-        let tight = image(Some("(,gpt3)/boot/grub"), 18, true);
-        assert!(
-            plan(&tight, "gpt12")
-                .unwrap_err()
-                .contains("has room for 17 bytes")
+        assert_eq!(plan(&image(true, b""), "gpt5"), Ok(Outcome::NoPrefix));
+        // Room for as long a prefix, and no more.
+        let tight = image_with_prefix(true, from, 18);
+        assert_eq!(
+            plan(&tight, "gpt7"),
+            rewrite(from, "(,gpt7)/boot/grub", b"(,gpt7)/boot/grub\0")
         );
-        assert!(matches!(
-            plan(&tight, "gpt7").unwrap(),
-            Outcome::Rewrite { .. }
-        ));
+        assert_eq!(
+            plan(&tight, "gpt12"),
+            Err("the prefix (,gpt3)/boot/grub has room for 17 bytes, and (,gpt12)/boot/grub needs 18".into())
+        );
+        // A shorter one leaves nothing of the old, nor of what was behind it.
+        let junk = image_with_prefix(true, "(,gpt03)/g\0junk", 15);
+        assert_eq!(
+            plan(&junk, "gpt3"),
+            rewrite("(,gpt03)/g", "(,gpt3)/g", b"(,gpt3)/g\0\0\0\0\0\0")
+        );
+    }
+
+    /// An empty folder of this process's own for the test NAME.
+    fn folder(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("bko-grub-prefix-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The exit status of `grub-prefix PART FILES`.
+    fn run(part: &str, files: &[&Path]) -> u8 {
+        let mut args = vec![part.to_string()];
+        args.extend(files.iter().map(|f| f.to_str().unwrap().to_string()));
+        main(&args)
+    }
+
+    /// Sets PATH's access and modification time; gives them back.
+    fn age(path: &Path) -> (SystemTime, SystemTime) {
+        let accessed = UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789);
+        let modified = UNIX_EPOCH + Duration::new(1_700_000_000, 987_654_321);
+        let times = FileTimes::new()
+            .set_accessed(accessed)
+            .set_modified(modified);
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_times(times).unwrap();
+        (accessed, modified)
     }
 
     #[test]
     fn rewrites_in_place_and_keeps_the_times() {
-        // autoreviewed: original kept
-        let d = std::env::temp_dir().join(format!("bko-grub-prefix-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let (img, other, gone) = (
-            d.join("grubx64.efi"),
-            d.join("BOOTX64.EFI"),
-            d.join("none.efi"),
-        );
-        let b = image(Some("(,gpt3)/boot/grub"), 24, true);
-        std::fs::write(&img, &b).unwrap();
-        std::fs::write(&other, b"MZ but nothing else").unwrap();
-        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        File::options()
-            .write(true)
-            .open(&img)
-            .unwrap()
-            .set_times(FileTimes::new().set_accessed(t).set_modified(t))
-            .unwrap();
-        let p = |x: &std::path::Path| x.to_string_lossy().into_owned();
-        assert_eq!(main(&["gpt5".into(), p(&img), p(&other), p(&gone)]), 0);
-        let after = std::fs::read(&img).unwrap();
-        assert_eq!(after.len(), b.len());
-        assert_eq!(efi_prefix(&after).unwrap().unwrap().2, "(,gpt5)/boot/grub");
-        let diff: Vec<usize> = (0..b.len()).filter(|&i| b[i] != after[i]).collect();
-        let (at, _, _) = efi_prefix(&b).unwrap().unwrap();
-        assert!(
-            diff.iter().all(|&i| i >= at && i < at + 24),
-            "only the prefix's bytes change: {diff:?}"
-        );
-        assert_eq!(std::fs::metadata(&img).unwrap().modified().unwrap(), t);
-        assert_eq!(std::fs::read(&other).unwrap(), b"MZ but nothing else");
+        // autorewritten
+        let dir = folder("rewrite");
+        let (img, link) = (dir.join("grubx64.efi"), dir.join("link.efi"));
+        let b = guix_image();
+        fs::write(&img, &b).unwrap();
+        fs::hard_link(&img, &link).unwrap();
+        let times = age(&img);
+        let inode = fs::metadata(&img).unwrap().ino();
+
+        assert_eq!(run("gpt5", &[&img]), 0);
+        // The times first: reading the file may set the access time.
+        let meta = fs::metadata(&img).unwrap();
+        assert_eq!((meta.accessed().unwrap(), meta.modified().unwrap()), times);
+        assert_eq!(meta.ino(), inode);
+        let after = with(&b, PREFIX_AT, b"(,gpt5)");
+        assert!(fs::read(&img).unwrap() == after, "only the number changes");
+        assert!(fs::read(&link).unwrap() == after, "the link's file too");
+
         // Again: nothing to do, nothing written.
-        assert_eq!(main(&["gpt5".into(), p(&img)]), 0);
-        assert_eq!(std::fs::read(&img).unwrap(), after);
-        assert_eq!(main(&["gpt05".into(), p(&img)]), 2);
-        assert_eq!(main(&["gpt5".into()]), 2);
-        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(run("gpt5", &[&img]), 0);
+        assert!(fs::read(&img).unwrap() == after);
+        assert_eq!(fs::metadata(&img).unwrap().modified().unwrap(), times.1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_no_grub_image_is_left() {
+        // autorewritten
+        let dir = folder("left");
+        let (other, root) = (dir.join("BOOTX64.EFI"), dir.join("root.efi"));
+        fs::write(&other, b"MZ but nothing else").unwrap();
+        let searched = image_with_prefix(true, "($root)/boot/grub", 24);
+        fs::write(&root, &searched).unwrap();
+        // GRUB images but for their length: 64 MiB is read, a byte more isn't.
+        let (large, larger) = (dir.join("large.efi"), dir.join("larger.efi"));
+        for (path, len) in [(&large, 64 << 20), (&larger, (64 << 20) + 1)] {
+            fs::write(path, guix_image()).unwrap();
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_len(len).unwrap();
+        }
+        let files = [&other, &root, &large, &larger, &dir, &dir.join("none.efi")];
+        assert_eq!(run("gpt5", &files.map(PathBuf::as_path)), 0);
+        assert_eq!(fs::read(&other).unwrap(), b"MZ but nothing else");
+        assert!(fs::read(&root).unwrap() == searched);
+        assert!(!dir.join("none.efi").exists());
+        for (path, prefix) in [(&large, b"(,gpt5)"), (&larger, b"(,gpt3)")] {
+            let mut start = vec![0; PREFIX_AT + 7];
+            File::open(path).unwrap().read_exact(&mut start).unwrap();
+            assert_eq!(&start[PREFIX_AT..], prefix, "{}", path.display());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_file_is_unchanged_and_the_next_ones_are_done() {
+        // autorewritten
+        let dir = folder("failed");
+        let (broken, tight, good) = (dir.join("broken"), dir.join("tight"), dir.join("good"));
+        let broken_image = with(&guix_image(), PREFIX_AT - 4, &[0; 4]);
+        let tight_image = image_with_prefix(true, "(,gpt3)/boot/grub", 18);
+        fs::write(&broken, &broken_image).unwrap();
+        fs::write(&tight, &tight_image).unwrap();
+        // A path through a file is an error, not a file that isn't there.
+        for failing in [&broken, &tight, &broken.join("x")] {
+            fs::write(&good, guix_image()).unwrap();
+            assert_eq!(run("gpt12", &[failing, &good]), 1, "{}", failing.display());
+            let prefix = efi_prefix(&fs::read(&good).unwrap());
+            assert_eq!(prefix, Ok(Some(found(PREFIX_AT, 24, "(,gpt12)/boot/grub"))));
+        }
+        assert!(fs::read(&broken).unwrap() == broken_image);
+        assert!(fs::read(&tight).unwrap() == tight_image);
+
+        assert_eq!(run("gpt12", &[&broken, &tight]), 1);
+
+        // Wrong arguments: not even the good file is touched.
+        fs::write(&good, guix_image()).unwrap();
+        assert_eq!(run("gpt05", &[&good]), 2);
+        assert_eq!(run("gpt5", &[]), 2);
+        assert_eq!(main(&[]), 2);
+        assert!(fs::read(&good).unwrap() == guix_image());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

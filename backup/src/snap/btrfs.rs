@@ -125,8 +125,8 @@ pub struct Facts {
 /// Whether U leaves at least PCT percent of the file system free
 /// (unallocated plus free data space).
 pub fn room_ok(u: &Usage, pct: u64) -> bool {
-    (u128::from(u.unallocated) + u128::from(u.data_free)) * 100
-        >= u128::from(u.size) * u128::from(pct)
+    let free = u128::from(u.unallocated) + u128::from(u.data_free);
+    free * 100 >= u128::from(u.size) * u128::from(pct)
 }
 
 /// One place in the tree a subvolume is bound at.

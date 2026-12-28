@@ -942,7 +942,12 @@ with something else on it now: nothing is ever made there.  A raidz with a
 dead device, and special, dedup and draid vdevs, are refused before anything
 is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
-"local", not "received").
+"local", not "received").  Properties set on a pool's devices (`zpool set
+PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
+
+FreeBSD reads no path of 1,024 bytes or more.  A backup reads the files below
+another directory, and so names one whose path is only just shorter as one it
+couldn't read: it isn't in the backup.
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
 encryption) is made again on its chunk's new partition: `bioctl -c C` with

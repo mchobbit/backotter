@@ -25503,6 +25503,23 @@ fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
     assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 
+/// BSD night Z's w65: `zpool create -o` takes no user property ("property
+/// 'org.x:own' is not a valid pool or vdev property"), after the wipe: set once
+/// the pool is there.
+#[test]
+fn a_pools_user_properties_are_set_once_it_is_made() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let own = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "local_properties"]);
+    own.put("org.x:own", "it's 'one'");
+    own.put("comment", "a pool");
+    let w = words(&freebsd_plan(&v), Stage::Assemble);
+    let create = w.find("zpool create").unwrap();
+    let line = w[create..].lines().next().unwrap();
+    assert!(line.contains("comment=a pool") && !line.contains("org.x:own"), "{line}");
+    let set = w.find("sh org.x:own=it's 'one' zroot").expect("not set");
+    assert!(create < set, "{w}");
+}
+
 /// No mount of the source leads out of the target.
 #[test]
 fn a_freebsd_mount_with_a_dotdot_is_refused() {

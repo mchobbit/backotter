@@ -7761,6 +7761,8 @@ impl Builder<'_> {
             a.extend(["-t".into(), here.clone()]);
         }
         self.truenas_pool_name(&name, &here);
+        // The pool's own user properties: `zpool create -o` takes none.
+        let mut own: Vec<String> = Vec::new();
         for (k, v) in p
             .get("local_properties")
             .and_then(Value::as_object)
@@ -7775,6 +7777,10 @@ impl Builder<'_> {
                 .map(str::to_string)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
             {
+                if k.contains(':') {
+                    own.push(format!("{k}={v}"));
+                    continue;
+                }
                 a.push("-o".into());
                 a.push(format!("{k}={v}"));
             }
@@ -7947,6 +7953,11 @@ impl Builder<'_> {
             None => self.notes.push(format!(
                 "ZFS pool {name}: no pool GUID in the dump, so it gets a new one"
             )),
+        }
+        for p in own {
+            // (A ZFS before 2.2 has none.)
+            let set = r#"zpool set "$1" "$2" || printf '%s\n' "warning: this system's ZFS can't set the source's property $1 on pool $2" >&2"#;
+            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).why("the source pool's user property"));
         }
         // zpool create mounts the pool's own dataset (FreeBSD's zroot, at
         // /zroot) at once; mount mounts it again in its place, after /.

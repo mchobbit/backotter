@@ -84,11 +84,14 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
                 name,
             ],
         ) {
-            for l in out.lines() {
-                let f: Vec<&str> = l.split('\t').collect();
-                if f.len() < 3 {
+            for l in pool_prop_records(&out) {
+                let Some((prop, (value, source))) = l
+                    .split_once('\t')
+                    .and_then(|(p, r)| Some((p, r.rsplit_once('\t')?)))
+                else {
                     continue;
-                }
+                };
+                let f = [prop, value, source];
                 if let Some(i) = ["size", "allocated", "free"].iter().position(|k| *k == f[0]) {
                     space[i] = f[1].parse().ok();
                 }
@@ -128,6 +131,9 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
             let e = tool_error("zpool", &why, "ZFS pools are imported", &lacks);
             error.get_or_insert(e);
         }
+        if let Some(w) = vdev_props_warning(sys, name) {
+            sys.warn(w);
+        }
         pools.push(
             Obj::new()
                 .set("name", name)
@@ -161,6 +167,47 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
         .set("datasets", datasets)
         .set_some("error", error)
         .build()
+}
+
+/// OUT, `zpool get -H -o property,value,source`'s, by property: a user
+/// property's value (`zpool set org.x:y=...`) may have line breaks.
+fn pool_prop_records(out: &str) -> Vec<String> {
+    let whole = |r: &str| {
+        let mut f = r.rsplit('\t');
+        matches!(f.next(), Some("-" | "local" | "default" | "received")) && f.count() >= 2
+    };
+    let mut recs: Vec<String> = Vec::new();
+    let mut open = false;
+    for l in out.lines() {
+        match recs.last_mut().filter(|_| open) {
+            Some(r) => {
+                r.push('\n');
+                r.push_str(l);
+            }
+            None => recs.push(l.to_string()),
+        }
+        let r = recs.last().map_or("", String::as_str);
+        open = r.split('\t').next().is_some_and(|p| p.contains(':')) && !whole(r);
+    }
+    recs
+}
+
+/// Of pool NAME's devices with settings of their own (`zpool set checksum_n=5
+/// POOL DEVICE`, ZFS 2.2 and newer): that load doesn't make those again.
+fn vdev_props_warning(sys: &Sys, name: &str) -> Option<String> {
+    let args = ["get", "-H", "-o", "name,property,value,source", "all", name, "all-vdevs"];
+    let out = sys.run("zpool", &args)?;
+    let set: Vec<String> = out
+        .lines()
+        .filter_map(|l| {
+            let (dev, rest) = l.split_once('\t')?;
+            let (prop, _) = rest.split_once('\t')?;
+            l.ends_with("\tlocal").then(|| format!("{prop} of {dev}"))
+        })
+        .collect();
+    (!set.is_empty()).then(|| {
+        format!("ZFS pool {name}: a restore doesn't set again what was set on its devices: {}; after a restore, set it by hand (`zpool set`)", set.join(", "))
+    })
 }
 
 /// A clone keeps its origin's key, so its encryption root can be neither it
@@ -2485,6 +2532,27 @@ mod tests {
             etc_upper: None,
             ..Default::default()
         })
+    }
+
+    /// BSD night Z's w65: a pool's user properties, whose values may have
+    /// line breaks and tabs, and what is set on its devices.
+    #[test]
+    fn a_pools_user_properties_and_its_devices_settings() {
+        let r = runner(None, false);
+        let get = r.answers["zpool get -H -p -o property,value,source all rpool"].clone();
+        let r = r
+            .with("zpool get -H -p -o property,value,source all rpool", &format!("{get}org.x:own\tval\tlocal\norg.x:two\ta\nb\tc\nd\tlocal\norg.x:e\t\tlocal\ncomment\tlast\tlocal\n"))
+            .with("zpool get -H -o name,property,value,source all rpool all-vdevs", "vda3\tcomment\tone\tlocal\nvda3\tsize\t7\t-\nvda3\torg.x:vd\tv\tlocal\nvdb3\tchecksum_n\t5\tlocal\n");
+        let t = crate::testutil::Tree::new("zfs-pool-props");
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let v = zfs_tools_json(&s, true, &[]);
+        let own = v.at(&["imported_pools", "0", "local_properties"]).unwrap();
+        for (k, want) in [("org.x:own", "val"), ("org.x:two", "a\nb\tc\nd"), ("org.x:e", ""), ("comment", "last")] {
+            assert_eq!(own.get_str(k), Some(want), "{k}: {}", own.compact());
+        }
+        assert_eq!(own.get("b"), None);
+        let w = s.warnings();
+        assert!(w.iter().any(|w| w.contains("ZFS pool rpool: a restore doesn't set again what was set on its devices: comment of vda3, org.x:vd of vda3, checksum_n of vdb3;")), "{w:?}");
     }
 
     /// Tools that fail where load then refuses the dump (its tools error, or

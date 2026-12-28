@@ -27,8 +27,8 @@ with --json beside the text run of the same arguments.
         flag), and a private write's text, which the JSON log gives as its
         size and SHA-256 (checked against the text log's); and the output
         lines that differ between any two runs (VARIES: dd's time and rate,
-        settle's time, the rescuer's own pids and mount namespaces in
-        umount-tree's lines, and what a closer of close's says of a try
+        settle's time, which of the rescuer's own processes umount-tree's
+        lines name, and what a closer of close's says of a try
         that found its device busy, before the one that closed it)
         A text run logs its plan's notes right after its argv line; a --json
         run doesn't, as its plan document has them.  With the stages' plan
@@ -338,9 +338,13 @@ VARIES = [
     (re.compile(r"^(\d+) bytes transferred in [0-9.]+ secs \(\d+ bytes/sec\)$"), r"\1 bytes transferred in TIME (RATE)"),
     # settle's last line after a stage's writes: how long it took.
     (re.compile(r"^# settle: done in \d+\.\d s$"), "# settle: done in TIME"),
-    # umount-tree's: a process of the rescuer's own that held the target in
-    # its mount namespace, by namespace and pid (listed in pid order).
-    (re.compile(r"^unmounting (\S+) in mnt:\[\d+\] \(pid \d+, (.*)\)$"), r"unmounting \1 in mnt:[NS] (pid PID, \2)"),
+    # umount-tree's: a process that held the target in its mount namespace,
+    # by namespace and pid (listed in pid order).  The rescuer's own services
+    # come and go (fwupd, upowerd, xfs_scrub_all): which of
+    # them there were says nothing of the restore.  One of the restore's own
+    # programs there would, so its name stays.
+    (re.compile(r"^unmounting (\S+) in mnt:\[\d+\] \(pid \d+, ((?:bko-|rustic|restic).*)\)$"), r"unmounting \1 in mnt:[NS] (pid PID, \2)"),
+    (re.compile(r"^unmounting (\S+) in mnt:\[\d+\] \(pid \d+, .*\)$"), r"unmounting \1 in mnt:[NS] (the rescuer's own)"),
 ]
 
 # A closer of close's (commands.rs settled_loop) tries up to five times, as the
@@ -422,9 +426,11 @@ def norm(text, is_json):
             if rx.match(l):
                 l, varied = rx.sub(sub, l), True
                 break
-        # (A run of umount-tree's lines in an order of their own: sorted.)
+        # (A run of umount-tree's lines in an order of their own: sorted, and
+        # each path the rescuer's own services had once.)
         if varied and l.startswith("unmounting "):
-            group.append(l)
+            if l not in group or not l.endswith(" (the rescuer's own)"):
+                group.append(l)
             continue
         out.extend(sorted(group))
         group = []

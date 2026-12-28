@@ -25397,12 +25397,14 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     assert!(l.problems.iter().any(|p| p.contains("5990407340329938835")), "{:?}", l.problems);
 
     // A raidz whose dead disk's name another partition has now: never made
-    // on that (vda1, with something else on it), whatever says that it's gone.
-    for say in [r#""not_present": 1"#, r#""state": "OFFLINE""#, r#""state": "REMOVED""#, r#""state": "UNAVAIL""#] {
-        let other = format!(r#""/dev/vda2": {{"name": "/dev/vda2", "vdev_type": "disk", "path": "/dev/vda2", {say}}}"#);
+    // on that (another file system, or nothing that is known), whatever says that it's gone.
+    // vda1 has nothing that the dump knows (a BIOS boot partition).
+    let states = [r#""not_present": 1"#, r#""state": "OFFLINE""#, r#""state": "REMOVED""#, r#""state": "UNAVAIL""#, r#""state": "FAULTED""#];
+    for (say, at) in states.iter().flat_map(|s| [(s, "/dev/vda2"), (s, "/dev/vda1")]) {
+        let other = format!(r#""{at}": {{"name": "{at}", "vdev_type": "disk", "path": "{at}", {say}}}"#);
         let raidz = format!(r#""raidz1-0": {{"name": "raidz1-0", "vdev_type": "raidz", "vdevs": {{{a}, {other}, {b}}}}}"#);
         let l = pool_with_vdevs(&raidz, None);
-        assert!(l.problems.iter().any(|p| p.contains("ZFS vdev /dev/vda2 was gone or empty when the dump was made")), "{say}: {:?}", l.problems);
+        assert!(l.problems.iter().any(|p| p.contains(&format!("ZFS vdev {at} was gone or empty when the dump was made"))), "{say}: {:?}", l.problems);
         // And one of a mirror's is left out.
         let l = pool_with_vdevs(&mirror(&format!("{a}, {other}, {b}")), None);
         assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3", "{say}");
@@ -25425,6 +25427,12 @@ fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
     let l = freebsd_plan(&v);
     assert!(l.problems.is_empty(), "{:?}", l.problems);
     assert!(!words(&l, Stage::Assemble).contains(" cache "), "{}", words(&l, Stage::Assemble));
+    says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
+    // So too one wiped under a pool that still says ONLINE.
+    let mut on = v.clone();
+    at_mut(&mut on, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "l2cache", "/dev/vtbd1"]).put("state", "ONLINE");
+    let l = freebsd_plan(&on);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
     says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
 
     // One that a hot spare stands in for: the spare is made in its place.
@@ -25481,9 +25489,10 @@ fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
     let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot")).unwrap();
     d.put("quotas", crate::json::parse(r#"[{"type": "user", "id": 1500, "bytes": 9}]"#).unwrap());
     d.put("allow", crate::json::parse(r#"[{"scope": "create", "permissions": "destroy"}]"#).unwrap());
+    d.put("default_quotas", crate::json::parse(r#"[{"property": "defaultuserquota", "value": 700}]"#).unwrap());
     let b = freebsd_plan(&v);
     let w = words(&b, Stage::Boot);
-    assert_eq!(w.matches("zfs set userquota@1500=9 zroot\n").count(), 1, "{w}");
+    assert_eq!(w.matches("zfs set userquota@1500=9 defaultuserquota=700 zroot\n").count(), 1, "{w}");
     assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
 }
 
@@ -25501,6 +25510,9 @@ fn a_pools_user_properties_are_set_once_it_is_made() {
     let line = w[create..].lines().next().unwrap();
     assert!(line.contains("comment=a pool") && !line.contains("org.x:own"), "{line}");
     let set = w.find("sh org.x:own=it's 'one' zroot").expect("not set");
+    let b = freebsd_plan(&v);
+    let c = b.stage(Stage::Assemble).iter().find(|c| c.argv.iter().any(|a| a.starts_with("org.x:own"))).unwrap();
+    assert!(c.warns, "its warning isn't shown");
     assert!(create < set, "{w}");
 }
 
@@ -25514,6 +25526,37 @@ fn xattr_on_is_attributes_in_directories() {
         let l = f.lines().find(|l| l.starts_with("zfs create") && l.ends_with(ds)).unwrap_or_else(|| panic!("{ds}: {f}"));
         assert!(l.contains(want), "{l}");
     }
+}
+
+/// BSD night Z's z15: five copies by `cp` share their blocks, the restore wrote
+/// each in full, and the pool was full after the disks were erased.
+#[test]
+fn a_pool_too_small_for_its_shared_files_is_said() {
+    let said = |size: u64, more: &[(&str, &str)], props: &[(&str, &str)]| {
+        let f: Vec<_> = [("referenced", "30000000000"), ("mounted", "yes")].iter().chain(more).copied().collect();
+        let mut v = freebsd_zfs_with(&[("/c", "zroot/c")], &[("zroot/c", &f, props)]);
+        at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("size", size);
+        let b = freebsd_plan(&v);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files share room")).count()
+    };
+    assert_eq!(said(20_000_000_000, &[], &[]), 1);
+    assert_eq!(said(90_000_000_000, &[], &[]), 0);
+    // Comes back empty, or shares again.
+    assert_eq!(said(20_000_000_000, &[("mounted", "no")], &[]), 0);
+    assert_eq!(said(20_000_000_000, &[], &[("dedup", "on")]), 0);
+}
+
+/// A dataset that only a disk left out hid isn't hidden here: no note says
+/// that it comes back empty.
+#[test]
+fn what_a_disk_left_out_hid_is_not_said_to_be_empty() {
+    let mut v = freebsd_zfs_with(&[("/d", "zroot/d")], &[("zroot/d", &[("mountpoint", "/d")], &[])]);
+    let over = crate::json::parse(r#"{"target": "/d", "source": "/dev/vtbd9p1", "device": "vtbd9p1", "fstype": "ufs", "options": "rw"}"#).unwrap();
+    at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap().push(over);
+    let b = freebsd_plan(&v);
+    assert!(!b.notes.iter().any(|n| n.contains("was hidden when")), "{:?}", b.notes);
+    assert!(words(&b, Stage::Mount).contains("zfs mount zroot/d\n"), "{}", words(&b, Stage::Mount));
 }
 
 /// BSD night Z's w70: a disk that a `zpool replace` or `zpool detach` took out

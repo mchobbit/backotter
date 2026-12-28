@@ -3852,22 +3852,20 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     let mut p = p.clone();
     let mut said = Vec::new();
     let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
+    let guid = imported_guid(&p);
     let gone = |n: &str, v: &Value| {
-        let state = v.get_str("state");
-        if v.get("vdevs").is_some() || state == Some("ONLINE") {
+        if v.get("vdevs").is_some() {
             return false;
         }
-        let closed = matches!(state, Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
-        // Its name is of a disk that holds nothing now, or of a device with
-        // something else on it, which another has taken since.
-        let another = |src: String| {
-            let on = names.layout.content(&src).filter(|c| !c.is_null());
-            let others = on.map_or(names.layout.disk(&src).is_some(), |c| {
-                c.get_str("type") != Some("zfs_member") || c.get_str("label").is_some_and(|n| n != pool)
-            });
-            names.layout.disk(&src).is_some_and(|d| !d.used) || (closed && others)
-        };
-        vdev_gone(names, v, n) || names.src_of_path(&path(n, v)).is_some_and(another)
+        let src = names.src_of_path(&path(n, v));
+        let empty = |src: &String| names.layout.disk(src).is_some_and(|d| !d.used);
+        if vdev_gone(names, v, n) || src.as_ref().is_some_and(empty) {
+            return true;
+        }
+        // One that wasn't in use: its name may be another device's since, so
+        // it is the pool's only where the pool's label is on it.
+        let open = matches!(v.get_str("state"), None | Some("ONLINE" | "DEGRADED" | "AVAIL" | "INUSE"));
+        !open && !src.is_some_and(|src| has_label(names.layout, &src, &pool, guid.as_deref()))
     };
     // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
     fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
@@ -3939,9 +3937,24 @@ fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
     (p, said)
 }
 
+/// Whether device SRC of layout L, or what GELI on it holds, has a label of
+/// the pool POOL (GUID, where the dump has it).
+fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
+    let base = l.device(src.strip_suffix(".eli").unwrap_or(src));
+    let inner = base.and_then(|d| d.at(&["geli", "content"]));
+    l.content(src).into_iter().chain(inner).any(|c| {
+        let its = guid_text(c.get("pool_guid"));
+        c.get_str("type") == Some("zfs_member")
+            && match (guid, its) {
+                (Some(g), Some(its)) => g == its,
+                _ => c.get_str("label") == Some(pool),
+            }
+    })
+}
+
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
-const UNKNOWN: &str = " isn't a device the layout knows";
+pub(crate) const UNKNOWN: &str = " isn't a device the layout knows";
 pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that
@@ -7671,9 +7684,12 @@ impl Builder<'_> {
     /// `zpool replace` and `zpool detach` leave the old disk its label.  Said,
     /// and close's check doesn't look for the pool there.
     fn left_labels(&mut self, name: &str, p: &Value, leaves: &[String]) {
-        let Some(guid) = self.pool_labels(p).and_then(|l| guid_text(l.get("pool_guid"))) else {
+        let Some(l) = self.pool_labels(p) else { return };
+        let Some(guid) = guid_text(l.get("pool_guid")) else { return };
+        // (With something else on it now, it is refused.)
+        if label_taken(self.layout, &l).is_some() {
             return;
-        };
+        }
         let mut left: Vec<String> = Vec::new();
         for d in &self.layout.disks {
             for n in std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)) {
@@ -7757,6 +7773,8 @@ impl Builder<'_> {
         }
         self.aside_notes(&name, aside);
         self.left_labels(&name, p, &leaves);
+        let all = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
+        self.notes.extend(super::zfs_be::wont_fit(p, all).map(|w| format!("WARNING: {w}")));
         // zpool refuses a device named twice ("one or more vdevs refer to
         // the same device"), at assemble, after the wipe: a gone device's
         // old name that another device has now, say (audit lead-2).
@@ -7986,7 +8004,7 @@ impl Builder<'_> {
         for p in own {
             // (A ZFS before 2.2 has none.)
             let set = r#"zpool set "$1" "$2" || printf '%s\n' "warning: this system's ZFS can't set the source's property $1 on pool $2" >&2"#;
-            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).why("the source pool's user property"));
+            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).warns().why("the source pool's user property"));
         }
         // zpool create mounts the pool's own dataset (FreeBSD's zroot, at
         // /zroot) at once; mount mounts it again in its place, after /.
@@ -11590,7 +11608,8 @@ impl Builder<'_> {
             // (A UFS or FAT that is made again on a disk has a note of its own:
             // `bsd_unmounted_note`.)
             let noted = |m: &Value| s(m, "device").is_some_and(|d| self.not_restored(&d));
-            let hidden = crate::other::freebsd::hidden_mounts(self.layout.arr(&["storage", "mounts"]));
+            let mounts = self.mounts_here();
+            let hidden = crate::other::freebsd::hidden_mounts(&mounts);
             let said: Vec<String> = hidden.into_iter().filter(|(m, _)| here(m) && !noted(m)).map(crate::other::freebsd::hidden_text).collect();
             self.notes.extend(said);
             return;

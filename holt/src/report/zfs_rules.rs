@@ -182,6 +182,23 @@ pub(crate) fn add(sys: &Sys, zfs: &mut Value) {
             }
         }
     }
+    // ZFS 2.4's quotas for whoever has none of their own (an older one knows
+    // no such property, and answers nothing).
+    const DEFAULTS: &str = "defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota";
+    let defaults = sys.run("zfs", &["get", "-H", "-p", "-t", "filesystem", "-o", "name,property,value", DEFAULTS]);
+    for l in defaults.unwrap_or_default().lines() {
+        let f: Vec<&str> = l.split('\t').collect();
+        let [name, prop, value] = f[..] else { continue };
+        let Some(n) = value.parse::<u64>().ok().filter(|n| *n > 0) else { continue };
+        let d = list.iter_mut().find(|d| d.get_str("name") == Some(name));
+        if let Some(Value::Obj(d)) = d {
+            let one = Obj::new().set("property", prop).set("value", n).build();
+            match d.iter_mut().find(|(k, _)| k == "default_quotas") {
+                Some((_, Value::Arr(a))) => a.push(one),
+                _ => d.push(("default_quotas".into(), vec![one].into())),
+            }
+        }
+    }
     let mut unknown = Vec::new();
     for d in list {
         let Some(mut rules) = d.get_str("name").and_then(|n| of.remove(n)) else {
@@ -265,6 +282,22 @@ mod tests {
     }
 
     /// The whole of it: what goes on which dataset, and what is said.
+    /// BSD night Z's w15: ZFS 2.4's default quotas came back as 0, unsaid.
+    #[test]
+    fn default_quotas_are_recorded() {
+        let t = crate::testutil::Tree::new("zfs-default-quotas");
+        let r = crate::sys::FakeRunner::default().with(
+            "zfs get -H -p -t filesystem -o name,property,value defaultuserquota,defaultgroupquota,defaultprojectquota,defaultuserobjquota,defaultgroupobjquota,defaultprojectobjquota",
+            "t\tdefaultuserquota\t0\nt\tdefaultgroupquota\t-\nt/a\tdefaultuserquota\t700\nt/a\tdefaultuserobjquota\t5\n",
+        );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let mut v = crate::json::parse(r#"{"tools": {"datasets": [{"name": "t", "type": "filesystem"}, {"name": "t/a", "type": "filesystem"}]}}"#).unwrap();
+        add(&s, &mut v);
+        let of = |i: usize| v.arr_at(&["tools", "datasets"])[i].get("default_quotas").map(Value::compact);
+        assert_eq!(of(0), None);
+        assert_eq!(of(1).as_deref(), Some(r#"[{"property":"defaultuserquota","value":700},{"property":"defaultuserobjquota","value":5}]"#));
+    }
+
     #[test]
     fn a_dataset_gets_its_own_rules_with_numbers() {
         let t = crate::testutil::Tree::new("zfs-rules");

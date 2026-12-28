@@ -1020,7 +1020,9 @@ or by `bectl mount`.  Not in the backup, and so:
   warns of each that holds files, by name, and `load`'s plan says it again.
 - Snapshots, clones, holds and bookmarks: what was a clone comes back as a
   dataset of its own, and needs the room of one.  So does a file whose
-  blocks were shared with another's (`cp`, where ZFS shares blocks: the default from 2.3).
+  blocks were shared with another's (`cp`, where ZFS shares blocks: the default
+  from 2.3).  Where that is surely more than the pool has, `dump` warns, and
+  `load`'s plan says it.
 - What another mount hid, mounted later at the same place or on a directory
   above it: it comes back empty.  `dump` warns of it, and `load` says it.
 - What a ZFS volume holds, other than a UFS that the source had mounted, by
@@ -1035,8 +1037,9 @@ An encrypted dataset with a key of its own looks for its key file
 (`keylocation`) where the source's did.  If the key file in the backup isn't
 the key given with `--key-file`, the boot stage warns.
 
-`quota`, `refquota`, the quotas for users, groups and projects, and what `zfs
-allow` permits are set once the files are there.  Files can take more room
+`quota`, `refquota`, the quotas for users, groups and projects (the default
+ones of ZFS 2.4 too), and what `zfs allow` permits are set once the files are
+there.  Files can take more room
 than on the source, where they were written before `compression` or `copies`
 was changed: a quota they are over already isn't set, and `load` says so.
 A cache device, hot spare or part of a mirror that was dead or empty when the
@@ -1047,7 +1050,8 @@ with something else on it now: nothing is ever made there.  A raidz with a
 dead device, and special, dedup and draid vdevs, are refused before anything
 is erased; `dump` warns of that too.  A property whose value came with `zfs
 receive` keeps the value, but as one set on that dataset (`zfs get` then says
-"local", not "received").  Properties set on a pool's devices (`zpool set
+"local", not "received").  A file system of an older ZFS `version` is made at
+the newest.  Properties set on a pool's devices (`zpool set
 PROPERTY=VALUE POOL DEVICE`) aren't set again; `dump` names them.
 
 On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk

@@ -676,7 +676,13 @@ mod tests {
     use crate::layout::gather::fixture;
 
     const VG: &str = "rl_rocky10-lvm";
+    // The ids of `real`, below.
+    const GROUP_ID: &str = "Wfc2aK-2Gx5-e2kH-igAz-2J0l-wglj-3ALCv0";
+    const PV_ID: &str = "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9";
+    const SWAP_ID: &str = "Kz85h6-WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8";
+    const ROOT_ID: &str = "c5h20L-RMof-HjoR-2AVL-cOiQ-6du2-fdr27q";
 
+    /// The volumes `swap` and `root`, in this order, on `pv0`.
     fn real() -> String {
         let files = fixture::load("rlvm").files;
         match &files["etc/lvm/backup/rl_rocky10-lvm"] {
@@ -685,221 +691,531 @@ mod tests {
         }
     }
 
+    /// `real`, each FROM replaced by its TO where it is first.
+    fn real_but(changes: &[(&str, &str)]) -> String {
+        changes.iter().fold(real(), |text, (from, to)| {
+            assert!(text.contains(from), "{from}");
+            text.replacen(from, to, 1)
+        })
+    }
+
+    /// `real` with other volumes: the group is the last thing in it, and they
+    /// are the last thing in the group.
+    fn real_with(volumes: &str) -> String {
+        let text = real();
+        let (before, _) = text.split_once("logical_volumes {").unwrap();
+        format!("{before}logical_volumes {{\n{volumes}}}\n}}\n")
+    }
+
+    /// The Nth of many volumes.  Of an odd one little is checked, so it can
+    /// be short and have MORE.
+    fn odd_volume(n: usize, more: &str) -> String {
+        format!(
+            "lv{n} {{\nsegment1 {{\ntype = \"thin\"\n}}\n\
+             id = \"aaaaaa-aaaa-aaaa-aaaa-aaaa-aaaa-{n:06}\"\n{more}}}\n"
+        )
+    }
+
+    fn keys(count: usize) -> String {
+        let all: Vec<_> = (0..count).map(|i| format!("k{i} = 1\n")).collect();
+        all.concat()
+    }
+
     fn parse(text: &str) -> Result<VgText, NotUnderstood> {
         backup(VG, text.as_bytes())
     }
 
+    /// Why TEXT as a whole is refused.
+    fn refusal(text: &str) -> String {
+        let e = parse(text).map(|vg| vg.odd).unwrap_err();
+        assert_eq!(e.what, "/etc/lvm/backup/rl_rocky10-lvm");
+        assert_eq!(e.line, 0, "{}", e.text);
+        e.text
+    }
+
+    /// The bytes of each volume.
+    fn sizes(vg: &VgText) -> Vec<u64> {
+        let all = vg.group.get_arr("logical_volumes").unwrap().iter();
+        all.map(|lv| lv.get_u64("size_bytes").unwrap()).collect()
+    }
+
     #[test]
     fn the_real_group() {
+        // autorewritten
         let vg = parse(&real()).unwrap();
         assert_eq!(vg.odd, []);
-        let at = |path: &[&str]| {
-            let v = path
-                .iter()
-                .try_fold(&vg.group, |v, k| match k.parse::<usize>() {
-                    Ok(i) => v.as_array()?.get(i),
-                    Err(_) => v.get(k),
-                });
-            v.cloned().unwrap_or_else(|| panic!("{path:?}"))
-        };
-        let text = |path: &[&str]| at(path).as_str().unwrap().to_owned();
-        let number = |path: &[&str]| at(path).as_u64().unwrap();
-        assert_eq!(text(&["id"]), "Wfc2aK-2Gx5-e2kH-igAz-2J0l-wglj-3ALCv0");
-        assert_eq!(
-            (number(&["seqno"]), number(&["extent_size_bytes"])),
-            (3, 4 << 20)
-        );
-        let pv = |k| ["physical_volumes", "0", k];
-        assert_eq!(text(&pv("id")), "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9");
-        assert_eq!(
-            (number(&pv("pe_start_bytes")), number(&pv("pe_count"))),
-            (1 << 20, 3839)
-        );
-        for (i, name, id, extents, first) in [
-            (
-                "0",
-                "swap",
-                "Kz85h6-WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8",
-                410,
-                0,
-            ),
-            (
-                "1",
-                "root",
-                "c5h20L-RMof-HjoR-2AVL-cOiQ-6du2-fdr27q",
-                3429,
-                410,
-            ),
-        ] {
-            let lv = |k| ["logical_volumes", i, k];
-            assert_eq!(
-                (text(&lv("name")), text(&lv("id"))),
-                (name.into(), id.into())
-            );
+        let text = |path: &[&str]| vg.group.str_at(path).unwrap();
+        let number = |path: &[&str]| vg.group.u64_at(path).unwrap();
+        assert_eq!(text(&["id"]), GROUP_ID);
+        assert_eq!(number(&["seqno"]), 3);
+        assert_eq!(number(&["extent_size_bytes"]), 4 << 20);
+        let pv = |key| ["physical_volumes", "0", key];
+        assert_eq!(text(&pv("id")), PV_ID);
+        assert_eq!(number(&pv("pe_start_bytes")), 1 << 20);
+        assert_eq!(number(&pv("pe_count")), 3839);
+        let swap = ("swap", SWAP_ID, 410, 0);
+        let root = ("root", ROOT_ID, 3429, 410);
+        for (i, (name, id, extents, first)) in [("0", swap), ("1", root)] {
+            let lv = |key| ["logical_volumes", i, key];
+            assert_eq!((text(&lv("name")), text(&lv("id"))), (name, id));
             assert_eq!(number(&lv("size_bytes")), extents << 22);
-            let seg = |k| ["logical_volumes", i, "segments", "0", k];
-            assert_eq!(number(&seg("extent_count")), extents);
-            let stripes = ["logical_volumes", i, "segments", "0", "stripes", "1"];
-            assert_eq!(number(&stripes), first);
+            let segment = ["logical_volumes", i, "segments", "0"];
+            assert_eq!(number(&[&segment[..], &["extent_count"]].concat()), extents);
+            assert_eq!(number(&[&segment[..], &["stripes", "1"]].concat()), first);
+        }
+    }
+
+    /// Each change of `real` is refused, and for this reason.
+    fn refused(cases: &[(&str, &str, &str)]) {
+        for (from, to, why) in cases {
+            assert_eq!(refusal(&real_but(&[(from, to)])), *why, "{from} -> {to}");
         }
     }
 
     #[test]
     fn what_vg_summary_would_pass_over_is_refused() {
-        let good = real();
-        for (from, to) in [
-            ("version = 1", "version = 2"),
-            ("contents = \"Text", "contents = \"Next"),
-            ("rl_rocky10-lvm {", "other {"),
-            ("creation_host = \"rocky10-lvm\"", "lock = 1"),
-            ("format = \"lvm2\"", "format = \"lvm1\""),
-            ("\"RESIZEABLE\"", "\"CLUSTERED\""),
-            ("\"ALLOCATABLE\"", "\"MISSING\""),
-            ("\"VISIBLE\"", "\"LOCKED\""),
-            ("flags = []", "flags = [\"NEW\"]"),
-            ("max_lv = 0", "lock_type = \"sanlock\""),
-            ("max_lv = 0", "something = 0"),
-            ("extent_size = 8192", "extent_size = 0"),
-            ("extent_size = 8192", "extent_size = 9223372036854775807"),
-            ("pe_count = 3839", "pe_count = 9007199254740991"),
-            ("dev_size = 31451136", "dev_size = 9223372036854775807"),
-            ("max_lv = 0", "max_lv = 1"),
-            ("Wfc2aK-2Gx5", "Wfc2aK2Gx5"),
-            ("Kz85h6-WNR2", "Kz85h6/WNR2"),
-            ("swap {", "\"../x\" {"),
-            ("segment_count = 1", "segment_count = 2"),
-            ("start_extent = 0", "start_extent = 1"),
-            ("segment1 {", "segment2 {"),
-            ("extent_count = 410", "extent_count = 0"),
-            ("extent_count = 410", "extent_count = 9223372036854775807"),
-            ("stripe_count = 1", "stripe_count = 2"),
-            ("stripe_count = 1", "stripe_count = 0"),
-            ("stripe_count = 1", "stripe_count = 1\nnew = 1"),
-            ("\"pv0\", 0", "\"pv1\", 0"),
-            ("\"pv0\", 0", "\"pv0\", 3430"),
-            ("\"pv0\", 0", "\"pv0\", 18446744073709551615"),
-            ("\"pv0\", 0", "\"pv0\""),
-            ("creation_time = 1793888212", "origin = \"x\""),
-            ("creation_time = 1793888212", ""),
-            ("creation_host = \"localhost.localdomain\"", ""),
-            ("creation_time = 1793957150", ""),
-            ("creation_host = \"rocky10-lvm\"", ""),
-            ("max_lv = 0", ""),
-            ("metadata_copies = 0", "metadata_copies = \"0\""),
-            ("device = \"/dev/vda3\"", ""),
-            // An id there twice, and a name that is a path.
-            (
-                "Kz85h6-WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8",
-                "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9",
-            ),
-            ("pv0 {", "\"../pv0\" {"),
-        ] {
-            assert!(good.contains(from), "{from}");
-            let e = parse(&good.replacen(from, to, 1));
-            let e = e.map(|_| ()).expect_err(to);
-            assert_eq!(e.what, "/etc/lvm/backup/rl_rocky10-lvm");
+        // autorewritten
+        #[rustfmt::skip]
+        refused(&[
+            ("version = 1", "version = 2", "version isn't known"),
+            ("contents = \"Text", "contents = \"Next", "contents isn't known"),
+            ("rl_rocky10-lvm {", "other {", "other isn't known"),
+            ("rl_rocky10-lvm {", "description {", "the group isn't in it"),
+            ("creation_host = \"rocky10-lvm\"", "lock = 1", "the file has no creation_host"),
+            ("creation_host = \"rocky10-lvm\"", "", "the file has no creation_host"),
+            ("creation_time = 1793957150", "", "the file has no creation_time"),
+        ]);
+        let e = backup("other", real().as_bytes()).unwrap_err();
+        assert_eq!(e.what, "/etc/lvm/backup/other");
+        assert_eq!(e.text, "rl_rocky10-lvm isn't known");
+        let more = real() + "more {\nid = \"a\"\nseqno = 1\n}\n";
+        assert_eq!(refusal(&more), "more isn't known");
+    }
+
+    #[test]
+    fn a_group_that_is_not_understood() {
+        // autorewritten
+        #[rustfmt::skip]
+        refused(&[
+            ("max_lv = 0", "something = 0", "rl_rocky10-lvm: something isn't known"),
+            ("status =", "tags =", "rl_rocky10-lvm has no status"),
+            ("flags = []", "flags = 0", "rl_rocky10-lvm: flags isn't a list"),
+            ("flags = []", "flags = [\"NEW\"]", "rl_rocky10-lvm has the flag NEW, which isn't known"),
+            ("flags = []", "flags = [1]", "rl_rocky10-lvm has the flag , which isn't known"),
+            ("\"RESIZEABLE\"", "\"CLUSTERED\"", "rl_rocky10-lvm has the flag CLUSTERED, which isn't known"),
+            ("format = \"lvm2\"", "format = \"lvm1\"", "rl_rocky10-lvm isn't a volume group"),
+            ("format = \"lvm2\"", "", "rl_rocky10-lvm has no format"),
+            ("Wfc2aK-2Gx5", "Wfc2aK2Gx5", "rl_rocky10-lvm's id has the wrong form: Wfc2aK2Gx5-e2kH-igAz-2J0l-wglj-3ALCv0"),
+            ("max_lv = 0", "lock_type = \"sanlock\"", "rl_rocky10-lvm is shared between machines"),
+            ("max_lv = 0", "lock_type = 0", "rl_rocky10-lvm is shared between machines"),
+            ("seqno = 3", "", "rl_rocky10-lvm has no seqno"),
+            ("seqno = 3", "seqno = -3", "rl_rocky10-lvm has no seqno"),
+            ("max_lv = 0", "", "rl_rocky10-lvm has no max_lv"),
+            ("max_pv = 0", "", "rl_rocky10-lvm has no max_pv"),
+            ("max_lv = 0", "max_lv = 1", "rl_rocky10-lvm has more volumes than its limit, 1"),
+            ("metadata_copies = 0", "metadata_copies = \"0\"", "rl_rocky10-lvm has no metadata_copies"),
+            ("extent_size = 8192", "", "rl_rocky10-lvm has no extent_size"),
+            ("extent_size = 8192", "extent_size = 0", "rl_rocky10-lvm has no extent size"),
+            ("extent_size = 8192", "extent_size = 9223372036854775807", "rl_rocky10-lvm has no extent size"),
+            ("physical_volumes {", "physical_volumes = 1 tags {", "physical_volumes isn't a section"),
+            ("physical_volumes {", "tags {", "rl_rocky10-lvm has no physical volume"),
+            ("logical_volumes {", "logical_volumes = 1 tags {", "logical_volumes isn't a section"),
+        ]);
+        let named = real().replace("rl_rocky10-lvm {", "\"../x\" {");
+        let e = backup("../x", named.as_bytes()).unwrap_err();
+        assert_eq!(e.text, "../x isn't a volume group");
+    }
+
+    #[test]
+    fn a_pv_that_is_not_understood() {
+        // autorewritten
+        #[rustfmt::skip]
+        refused(&[
+            ("pv0 {", "\"../pv0\" {", "../pv0 isn't a name for a physical volume"),
+            ("pv0 {", "pv0 {\nnew = 1", "pv0: new isn't known"),
+            ("\"ALLOCATABLE\"", "\"MISSING\"", "pv0 has the flag MISSING, which isn't known"),
+            (PV_ID, GROUP_ID, "pv0's id is there twice"),
+            ("device = \"/dev/vda3\"", "", "pv0 has no device"),
+            ("pe_count = 3839", "", "pv0 has no pe_count"),
+            ("pe_count = 3839", "pe_count = 9007199254740991", "pv0 is too big"),
+            ("pe_start = 2048", "pe_start = 9223372036854775807", "pv0 is too big"),
+            ("pe_start = 2048", "", "pv0 is too big"),
+            ("dev_size = 31451136", "dev_size = 9223372036854775807", "pv0 is too big"),
+            ("dev_size = 31451136", "", "pv0 has no dev_size"),
+        ]);
+    }
+
+    #[test]
+    fn a_volume_that_is_not_understood() {
+        // autorewritten
+        #[rustfmt::skip]
+        refused(&[
+            ("swap {", "\"../x\" {", "../x isn't a name for a volume"),
+            ("swap {", "\"\" {", " isn't a name for a volume"),
+            ("swap {", "\".\" {", ". isn't a name for a volume"),
+            ("swap {", "\"..\" {", ".. isn't a name for a volume"),
+            ("swap {", "-swap {", "-swap isn't a name for a volume"),
+            (SWAP_ID, "", "swap's id has the wrong form: "),
+            (SWAP_ID, "Kz85h6/WNR2", "swap's id has the wrong form: Kz85h6/WNR2"),
+            ("Kz85h6-WNR2", "Kz85h_-WNR2", "swap's id has the wrong form: Kz85h_-WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8"),
+            (SWAP_ID, GROUP_ID, "swap's id is there twice"),
+            (SWAP_ID, PV_ID, "swap's id is there twice"),
+            (ROOT_ID, SWAP_ID, "root's id is there twice"),
+            ("creation_time = 1793888212", "", "swap has no creation_time"),
+            ("creation_time = 1793888212", "origin = \"x\"", "swap has no creation_time"),
+            ("creation_host = \"localhost.localdomain\"", "", "swap has no creation_host"),
+            ("\"VISIBLE\"", "\"LOCKED\"", "swap has the flag LOCKED, which isn't known"),
+            ("segment_count = 1", "segment_count = 1\norigin = \"x\"", "swap: origin isn't known"),
+            ("segment_count = 1", "segment_count = 1\nsegment9 = 1", "swap: segment9 isn't known"),
+            ("segment_count = 1", "segment_count = 2", "swap doesn't have the segments it should"),
+            ("segment_count = 1", "", "swap has no segment_count"),
+        ]);
+        let long = format!("{} {{", "a".repeat(128));
+        let why = refusal(&real_but(&[("swap {", &long)]));
+        assert!(why.ends_with("a isn't a name for a volume"), "{why}");
+        let id = "id = \"aaaaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaaaa\"";
+        let empty =
+            format!("lv {{\n{id}\nstatus = [\"READ\", \"VISIBLE\"]\nsegment_count = 0\n}}\n");
+        assert_eq!(
+            refusal(&real_with(&empty)),
+            "lv doesn't have the segments it should"
+        );
+    }
+
+    #[test]
+    fn a_segment_that_is_not_understood() {
+        // autorewritten
+        let nowhere = "swap's segment1 is on extents of pv0 that the group doesn't have";
+        #[rustfmt::skip]
+        refused(&[
+            ("segment1 {", "segment2 {", "swap's segment2 isn't in its place"),
+            ("segment1 {", "segment01 {", "swap's segment01 isn't in its place"),
+            ("start_extent = 0", "start_extent = 1", "swap's segment1 isn't in its place"),
+            ("start_extent = 0", "", "swap's segment1 has no start_extent"),
+            ("stripe_count = 1", "stripe_count = 1\nnew = 1", "swap's segment1: new isn't known"),
+            ("type = \"striped\"", "", "swap's segment1 has no type"),
+            ("extent_count = 410", "", "swap's segment1 has no extent_count"),
+            ("extent_count = 410", "extent_count = 0", "swap's segment1 doesn't add up"),
+            ("extent_count = 410", "extent_count = 9223372036854775807", nowhere),
+            ("stripe_count = 1", "", "swap's segment1 has no stripe_count"),
+            ("stripe_count = 1", "stripe_count = 0", "swap's segment1 doesn't add up"),
+            ("stripe_count = 1", "stripe_count = 2", "swap's segment1 doesn't add up"),
+            ("stripe_count = 1", "stripe_count = 9223372036854775807", "swap's segment1 doesn't add up"),
+            ("\"pv0\", 0", "\"pv0\"", "swap's segment1 doesn't add up"),
+            ("\"pv0\", 0", "\"pv1\", 0", "swap's segment1 is on extents of pv1 that the group doesn't have"),
+            ("\"pv0\", 0", "0, 0", "swap's segment1 is on extents of  that the group doesn't have"),
+            // The PV has 3839, and `swap` wants 410 of them.
+            ("\"pv0\", 0", "\"pv0\", 3430", nowhere),
+            ("\"pv0\", 0", "\"pv0\", 18446744073709551615", nowhere),
+        ]);
+    }
+
+    /// The first of two faults is told, wherever they are in the text: of the
+    /// group before its PVs, of these before its volumes.
+    #[test]
+    fn which_of_two_faults_is_told() {
+        // autorewritten
+        // In the order they are looked for.
+        #[rustfmt::skip]
+        let faults = [
+            ("creation_time = 1793957150", "", "the file has no creation_time"),
+            ("version = 1", "version = 2", "version isn't known"),
+            ("max_pv = 0", "new = 0", "rl_rocky10-lvm: new isn't known"),
+            ("\"RESIZEABLE\"", "\"NEW\"", "rl_rocky10-lvm has the flag NEW, which isn't known"),
+            (", \"WRITE\"", "", "rl_rocky10-lvm is read-only, which can't be made again"),
+            ("format = \"lvm2\"", "", "rl_rocky10-lvm has no format"),
+            ("Wfc2aK-", "", "rl_rocky10-lvm's id has the wrong form: 2Gx5-e2kH-igAz-2J0l-wglj-3ALCv0"),
+            ("flags = []", "lock_type = 1", "rl_rocky10-lvm is shared between machines"),
+            ("seqno = 3", "", "rl_rocky10-lvm has no seqno"),
+            ("max_lv = 0", "max_lv = 1", "rl_rocky10-lvm has more volumes than its limit, 1"),
+            ("metadata_copies = 0", "metadata_copies = []", "rl_rocky10-lvm has no metadata_copies"),
+            ("extent_size = 8192", "", "rl_rocky10-lvm has no extent_size"),
+            ("device =", "new =", "pv0: new isn't known"),
+            ("\"ALLOCATABLE\"", "\"MISSING\"", "pv0 has the flag MISSING, which isn't known"),
+            ("Opv0gf-", "", "pv0's id has the wrong form: 8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9"),
+            ("\"/dev/vda3\"", "3", "pv0 has no device"),
+            ("pe_count = 3839", "", "pv0 has no pe_count"),
+            ("Kz85h6-", "", "swap's id has the wrong form: WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8"),
+            ("creation_host = \"localhost.localdomain\"", "", "swap has no creation_host"),
+            ("\"WRITE\", \"VISIBLE\"", "\"VISIBLE\", 1", "swap has the flag , which isn't known"),
+            ("start_extent = 0", "", "swap's segment1 has no start_extent"),
+            ("# linear", "\nnew = 1", "swap's segment1: new isn't known"),
+            ("type = \"striped\"", "", "swap's segment1 has no type"),
+            ("extent_count = 410", "extent_count = 0", "swap's segment1 doesn't add up"),
+            ("\"pv0\", 0", "\"pv1\", 0", "swap's segment1 is on extents of pv1 that the group doesn't have"),
+            ("segment_count = 1", "segment_count = 2\nnew = 1", "swap: new isn't known"),
+            ("segment_count = 1", "segment_count = 2", "swap doesn't have the segments it should"),
+            ("c5h20L-", "", "root's id has the wrong form: RMof-HjoR-2AVL-cOiQ-6du2-fdr27q"),
+        ];
+        for (n, first) in faults.iter().enumerate() {
+            let later = faults[n + 1..].iter().filter(|later| later.0 != first.0);
+            for later in later {
+                let text = real_but(&[(first.0, first.1), (later.0, later.1)]);
+                assert_eq!(refusal(&text), first.2, "before {}", later.2);
+            }
         }
-        assert!(backup("other", good.as_bytes()).is_err());
-        let end = good.rfind('}').unwrap();
-        for n in 0..end {
+    }
+
+    #[test]
+    fn only_comments_can_have_any_bytes() {
+        // autorewritten
+        let line_of = |text: &[u8]| {
+            let e = backup(VG, text).unwrap_err();
+            (e.line, e.text)
+        };
+        let not_text = |n| (n, "it isn't text".to_owned());
+        parse(&real_but(&[("#", "# \u{e9}\u{1b}")])).unwrap();
+        // In Latin-1, and with the end of a DOS line.
+        backup(VG, &[b"# \xe9 \"\r\n", real().as_bytes()].concat()).unwrap();
+        assert_eq!(
+            line_of(b"a = 1\n# \xe9\nb = \"\xe9\"\nc = \x1b\n"),
+            not_text(3)
+        );
+        assert_eq!(line_of(b"a = 1\r\n"), not_text(1));
+        assert_eq!(line_of(b"a = \"\\\"#\xe9\"\n"), not_text(1));
+        let host = ("rocky10-lvm\"\t#", "rocky\u{1b}\"\t#");
+        assert_eq!(line_of(real_but(&[host]).as_bytes()), not_text(8));
+
+        // A `#` in a string, also after a quote in it, is no comment.
+        let odd = real_but(&[("\"rocky10-lvm\"", "\"a # \\\" # b\" # c")]);
+        let vg = parse(&odd).unwrap().group;
+        assert_eq!(vg.get_str("creation_host"), Some("a # \" # b"));
+        // This string ends with a backslash.
+        let odd = real_but(&[("\"rocky10-lvm\"", "\"ab\\\\\" # \u{1b}")]);
+        let vg = parse(&odd).unwrap().group;
+        assert_eq!(vg.get_str("creation_host"), Some("ab\\"));
+    }
+
+    #[test]
+    fn a_text_cut_short_is_refused() {
+        let good = real();
+        for n in 0..good.rfind('}').unwrap() {
             assert!(parse(&good[..n]).is_err(), "{n}");
         }
-        assert!(parse(&format!("{good}\nmore {{\nid = \"a\"\nseqno = 1\n}}\n")).is_err());
-        assert!(parse(&good.replacen('#', "# \u{e9}\u{1b}", 1)).is_ok());
-        assert!(parse(&good.replacen("rocky10-lvm\"\t#", "rocky\u{1b}\"\t#", 1)).is_err());
+        assert_eq!(refusal(""), "the file has no creation_time");
+        assert_eq!(refusal("a = \"b"), "unterminated string");
     }
 
+    /// Older and newer LVM than the real one's, and what it seldom writes.
     #[test]
-    fn stripes_newer_keys_and_a_shared_locks_absence() {
-        let text = real()
-            .replace(
-                "device = \"/dev/vda3\"",
-                "device_id_type = \"sys_wwid\"\ndevice_id = \"naa.5\"\ndevice = \"/dev/vda3\"",
-            )
-            .replace(
+    fn what_other_groups_have_is_fine() {
+        // autorewritten
+        let ids = "device_id_type = \"sys_wwid\"\ndevice_id = \"naa.5\"\ndevice =";
+        for changes in [
+            &[("device =", ids)][..],
+            &[(
                 "max_lv = 0",
                 "max_lv = 0\nlock_type = \"none\"\nsystem_id = \"\"",
-            )
-            .replacen("stripe_count = 1", "stripe_count = 2\nstripe_size = 128", 1)
-            .replacen("\"pv0\", 0", "\"pv0\", 0,\n\"pv0\", 205", 1);
-        let vg = parse(&text).unwrap_or_else(|e| panic!("{e:?}"));
-        let lvs = vg
-            .group
-            .get("logical_volumes")
-            .and_then(Value::as_array)
-            .unwrap();
-        assert_eq!(
-            lvs[0].get("size_bytes").and_then(Value::as_u64),
-            Some(410 << 22)
-        );
-        assert!(parse(&text.replace("stripe_size = 128", "")).is_err());
-        assert!(parse(&text.replacen("extent_count = 410", "extent_count = 411", 1)).is_err());
+            )],
+            &[("max_lv = 0", "max_lv = 2")],
+            &[("metadata_copies = 0", "")],
+            &[("flags = []", "")],
+            &[
+                ("creation_time = 1793888212", ""),
+                ("creation_host = \"localhost.localdomain\"", ""),
+            ],
+            // The last that fits.
+            &[("\"pv0\", 0", "\"pv0\", 3429")],
+            &[("Kz85h6-WNR2", "Kz85!#-WNR2")],
+            &[("swap {", "\"a+b_c.d-E9\" {")],
+        ] {
+            let vg = parse(&real_but(changes)).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(sizes(&vg), [410 << 22, 3429 << 22], "{changes:?}");
+            assert_eq!(vg.odd, []);
+        }
+        let name = "a".repeat(127);
+        parse(&real_but(&[("swap {", &format!("{name} {{"))])).unwrap();
+
+        // A group without volumes.
+        assert_eq!(sizes(&parse(&real_with("")).unwrap()), []);
+        let text = real();
+        let (before, _) = text.split_once("logical_volumes {").unwrap();
+        assert_eq!(sizes(&parse(&format!("{before}}}")).unwrap()), []);
     }
 
     #[test]
-    fn what_cannot_be_written_to_is_said_so() {
-        let good = real();
-        // One flag of the group, then of its PV and of a volume.
-        let (group, lv) = good.split_once("logical_volumes").unwrap();
-        for (text, want) in [
-            (group.replacen(", \"WRITE\"", "", 1), "read-only"),
-            (group.replacen("\"READ\", ", "", 1), "read-only"),
-        ] {
-            let e = parse(&format!("{text}logical_volumes{lv}")).unwrap_err();
-            assert!(e.text.contains(want), "{}", e.text);
+    fn segments_follow_each_other() {
+        // autorewritten
+        // `swap` with a second one, put where its section ends.
+        let two = |start: u32, extents: u32| {
+            let second = format!(
+                "segment2 {{\nstart_extent = {start}\nextent_count = {extents}\n\
+                 type = \"striped\"\nstripe_count = 1\nstripes = [\"pv0\", 0]\n}}\n}}\nroot {{"
+            );
+            real_but(&[
+                ("segment_count = 1", "segment_count = 2"),
+                ("}\n\n\t\troot {", &second),
+            ])
+        };
+        assert_eq!(
+            sizes(&parse(&two(410, 90)).unwrap()),
+            [500 << 22, 3429 << 22]
+        );
+        for start in [0, 409, 411] {
+            assert_eq!(
+                refusal(&two(start, 90)),
+                "swap's segment2 isn't in its place"
+            );
         }
-        let e = parse(&good.replacen(", \"VISIBLE\"", "", 1)).unwrap_err();
-        assert!(e.text.contains("swap is hidden"), "{}", e.text);
-        // `pvchange -xn`, `vgchange -xn` and `lvchange -pr`: `load` does it.
-        let lv = lv.replacen("\"WRITE\", ", "", 1);
-        let text = format!("{group}logical_volumes{lv}");
-        let text = text.replacen("\"ALLOCATABLE\"", "", 1);
-        parse(&text.replacen("\"RESIZEABLE\", ", "", 1)).unwrap();
+        assert_eq!(refusal(&two(410, 0)), "swap's segment2 doesn't add up");
     }
 
     #[test]
     fn stripes_have_a_size_that_lvm_takes() {
-        for (size, ok) in [
-            (4, false),
-            (8, true),
-            (100, false),
-            (8192, true),
-            (16384, false),
-        ] {
-            let two = format!("stripe_count = 2\nstripe_size = {size}");
-            let text = real().replacen("stripe_count = 1", &two, 1);
-            let text = text.replacen("\"pv0\", 0", "\"pv0\", 0,\n\"pv0\", 205", 1);
-            assert_eq!(parse(&text).is_ok(), ok, "{size}");
+        // autorewritten
+        let striped = |stripes: &str| {
+            let two = ("\"pv0\", 0", "\"pv0\", 0,\n\"pv0\", 205");
+            real_but(&[("stripe_count = 1", stripes), two])
+        };
+        for size in [8, 128, 8192] {
+            let vg = parse(&striped(&format!("stripe_count = 2\nstripe_size = {size}")));
+            assert_eq!(sizes(&vg.unwrap()), [410 << 22, 3429 << 22]);
         }
+        for size in [0, 4, 100, 16384] {
+            assert_eq!(
+                refusal(&striped(&format!("stripe_count = 2\nstripe_size = {size}"))),
+                format!("swap's segment1 can't have stripes of {size} sectors")
+            );
+        }
+        assert_eq!(
+            refusal(&striped("stripe_count = 2")),
+            "swap's segment1 has no stripe_size"
+        );
+        // 411 extents aren't two halves, and each half has its own place.
+        let good = striped("stripe_count = 2\nstripe_size = 128");
+        let odd = good.replacen("extent_count = 410", "extent_count = 411", 1);
+        assert_eq!(refusal(&odd), "swap's segment1 doesn't add up");
+        parse(&good.replacen("\"pv0\", 205", "\"pv0\", 3634", 1)).unwrap();
+        assert_eq!(
+            refusal(&good.replacen("\"pv0\", 205", "\"pv0\", 3635", 1)),
+            "swap's segment1 is on extents of pv0 that the group doesn't have"
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_written_to_is_said_so() {
+        // autorewritten
+        for flag in [", \"WRITE\"", "\"READ\", "] {
+            assert_eq!(
+                refusal(&real_but(&[(flag, "")])),
+                "rl_rocky10-lvm is read-only, which can't be made again"
+            );
+        }
+        let volume = "[\"READ\", \"WRITE\", \"VISIBLE\"]";
+        for flags in ["[\"READ\", \"WRITE\"]", "[\"WRITE\", \"VISIBLE\"]"] {
+            // Of its segments nothing is said.
+            assert_eq!(
+                refusal(&real_but(&[(volume, flags), ("start_extent = 0", "")])),
+                "swap is hidden: it is a part of another volume"
+            );
+        }
+        // `pvchange -xn`, `vgchange -xn` and `lvchange -pr`: `load` does it.
+        parse(&real_but(&[
+            ("\"RESIZEABLE\", ", ""),
+            ("\"ALLOCATABLE\"", ""),
+            (volume, "[\"READ\", \"VISIBLE\"]"),
+        ]))
+        .unwrap();
+    }
+
+    #[test]
+    fn other_kinds_of_volume_are_named() {
+        // autorewritten
+        let pool = ("\"striped\"", "\"thin-pool\"\nmetadata = \"x\"");
+        let vg = parse(&real_but(&[pool, ("\"VISIBLE\"", "\"SOMETHING\"")])).unwrap();
+        assert_eq!(vg.odd, [("swap".into(), "thin-pool".into())]);
+        // LVM itself writes `striped`, with one stripe.
+        let vg = parse(&real_but(&[("\"striped\"", "\"linear\"")])).unwrap();
+        assert_eq!(vg.odd, [("swap".into(), "linear".into())]);
+
+        // Its parts are hidden, and not what is wrong with the group: neither
+        // before it nor after it, nor do they count for the limit.
+        let part =
+            "part {\nid = \"aaaaaa-aaaa-aaaa-aaaa-aaaa-aaaa-aaaaaa\"\nstatus = [\"READ\"]\n}\n";
+        for both in [
+            part.to_owned() + &odd_volume(1, ""),
+            odd_volume(1, "") + part,
+        ] {
+            let vg = parse(&real_with(&both)).unwrap();
+            assert_eq!(vg.odd, [("lv1".into(), "thin".into())]);
+        }
+        assert_eq!(
+            refusal(&real_with(part)),
+            "part is hidden: it is a part of another volume"
+        );
+        let limited = ("max_lv = 0", "max_lv = 1");
+        parse(&real_but(&[
+            limited,
+            (", \"VISIBLE\"", ""),
+            ("\"striped\"", "\"raid1\""),
+        ]))
+        .unwrap();
+
+        // Its id and its times count like any other's.
+        let again = odd_volume(1, "") + &odd_volume(1, "").replace("lv1", "lv2");
+        assert_eq!(refusal(&real_with(&again)), "lv2's id is there twice");
+        let timed = odd_volume(1, "creation_time = 1\n");
+        assert_eq!(refusal(&real_with(&timed)), "lv1 has no creation_host");
+        // `vg_summary` multiplies the extents of any volume: the first of these
+        // would be a small number again.
+        for count in ["2251799813685249", "9223372036854775807"] {
+            let extents = format!("extent_count = {count}");
+            let text = real_but(&[
+                ("\"striped\"", "\"thin\""),
+                ("extent_count = 410", &extents),
+            ]);
+            assert_eq!(refusal(&text), "swap is too big");
+        }
+        // Their sum would be 0 in 64 bits.
+        let half = "{\nextent_count = 9223372036854775807\n}\n";
+        let sum = format!("segment2 {half}segment3 {half}segment4 {{\nextent_count = 2\n}}\n");
+        assert_eq!(refusal(&real_with(&odd_volume(1, &sum))), "lv1 is too big");
     }
 
     /// Each of these took minutes, or was a panic.
     #[test]
     fn a_crowded_or_endless_file_is_refused() {
-        let key = |i: usize| format!("k{i} = 1\n");
-        let keys = |n| (0..n).map(key).collect::<Vec<_>>().concat();
-        let e = parse(&format!("{}{}", keys(200_000), real())).unwrap_err();
-        assert!(e.text.contains("too many entries"), "{}", e.text);
-        let text = real().replacen("seqno", &format!("{}seqno", keys(200_000)), 1);
-        assert!(parse(&text).unwrap_err().text.contains("too many entries"));
-        // In a text it is no key.
-        let long = format!("description = \"{}\"", "={ \\\" ".repeat(5000));
-        let at = real().find("description").unwrap();
-        let end = at + real()[at..].find('\n').unwrap();
-        parse(&format!("{}{long}{}", &real()[..at], &real()[end..])).unwrap();
+        // autorewritten
+        const CROWDED: &str = "it has too many entries in one section";
+        assert_eq!(refusal(&(keys(200_000) + &real())), CROWDED);
+        let inside = format!("{}seqno", keys(200_000));
+        assert_eq!(refusal(&real_but(&[("seqno", &inside)])), CROWDED);
+        // Sections count too, and a `}` too many starts no new count.
+        let sections = "a {\n}\n".repeat(KEYS_MAX);
+        assert_eq!(refusal(&(sections.clone() + "} b = 1")), CROWDED);
+        assert_eq!(refusal(&(sections + "}")), "unexpected '}'");
+        // `segment1`, `id` and `text` are three of them; what is in `segment1`
+        // isn't one, nor does the `}` in `text` end the section.
+        let volume = |count: usize| {
+            let more = format!("text = \"}}\\\\\"\n{}", keys(count - 3));
+            real_with(&odd_volume(1, &more))
+        };
+        parse(&volume(4200)).unwrap();
+        assert_eq!(refusal(&volume(4201)), CROWDED);
 
-        // `vg_summary` multiplies the extents of any volume.
-        let thin = real().replacen("\"striped\"", "\"thin\"", 1);
-        let text = thin.replacen("extent_count = 410", "extent_count = 9007199254740991", 1);
-        assert!(parse(&text).unwrap_err().text.contains("too big"));
+        // In a text it is no key.
+        let long = format!("description = \"{}\"\n#", "={ \\\" ".repeat(5000));
+        parse(&real_but(&[("description", &long)])).unwrap();
     }
 
     #[test]
-    fn other_kinds_of_volume_are_named() {
-        let text = real().replacen("\"striped\"", "\"thin-pool\"\nmetadata = \"x\"", 1);
-        let text = text.replacen("\"VISIBLE\"", "\"SOMETHING\"", 1);
-        let vg = parse(&text).unwrap();
-        assert_eq!(vg.odd, [("swap".into(), "thin-pool".into())]);
+    fn a_group_has_only_so_many_volumes_and_segments() {
+        // autorewritten
+        let volumes = |count: usize, more: &str| -> String {
+            (0..count).map(|n| odd_volume(n, more)).collect()
+        };
+        let vg = parse(&real_with(&volumes(VOLUMES_MAX, ""))).unwrap();
+        assert_eq!(vg.odd.len(), VOLUMES_MAX);
+        assert_eq!(
+            refusal(&real_with(&volumes(VOLUMES_MAX + 1, ""))),
+            "it has too many volumes"
+        );
+
+        // All that is in a volume counts, not only its segments.
+        let most = volumes(SEGMENTS_MAX / 64, &keys(62));
+        parse(&real_with(&most)).unwrap();
+        let one_more = most.replacen("k0 = 1", "k0 = 1 more = 1", 1);
+        assert_eq!(refusal(&real_with(&one_more)), "it has too many segments");
     }
 
     fn volume(group: &str, name: &str, size: Option<LvmSize>) -> LvmVolume {
@@ -912,11 +1228,13 @@ mod tests {
 
     #[test]
     fn the_real_commands() {
+        // autorewritten
         let all = fixture::load("rlvm").records;
         let Small::Bytes(text) = &all["tmp/i-want-my-lvm"] else {
             panic!("{all:?}");
         };
         let c = commands(text).unwrap();
+        assert_eq!(c.pvs, ["/dev/vda3"]);
         let group = LvmGroup {
             name: VG.into(),
             extent_bytes: Some(4 << 20),
@@ -936,49 +1254,188 @@ mod tests {
 
     #[test]
     fn the_commands_mindi_can_write() {
+        // autorewritten
         let c = commands(
-            b"# lvm vgcreate vg0 -l 0 -p 0 -s 32.00m /dev/sda2 /dev/sdb1 \n\
+            b"# lvm vgchange -an\r\n\
+              # echo y | lvm pvcreate -ff /dev/sda2 /dev/sdb1\n\
+              # lvm vgscan\n\
+              # lvm vgcreate vg0 -l 0 -p 0 -s 32.00m /dev/sda2 /dev/sdb1 \n\
+              # lvm vgcreate vg1\n\
               # echo y | lvm lvcreate -l 89%VG -n root vg0\n\
               # echo y | lvm lvcreate  -i 2 -I 64 -r auto -l 12 -n swap vg0\n\
-              (mkfs -t foo /dev/vg0/root or something like that)\n",
+              (mkfs -t foo /dev/vg0/root or something like that)\n\
+              (mkfs -t foo /dev/vg1/root or something like that)\n",
         )
         .unwrap();
+        let disks = vec!["/dev/sda2".to_owned(), "/dev/sdb1".to_owned()];
+        assert_eq!(c.pvs, disks);
+        let group = |name: &str, extent_bytes, pvs| LvmGroup {
+            name: name.into(),
+            extent_bytes,
+            pvs,
+        };
         assert_eq!(
-            (c.groups[0].extent_bytes, c.groups[0].pvs.len()),
-            (Some(32 << 20), 2)
+            c.groups,
+            [
+                group("vg0", Some(32 << 20), disks),
+                group("vg1", None, vec![])
+            ]
         );
-        let sizes = [Some(LvmSize::Percent(89)), Some(LvmSize::Extents(12))];
         assert_eq!(
             c.volumes,
             [
-                volume("vg0", "root", sizes[0]),
-                volume("vg0", "swap", sizes[1])
+                volume("vg0", "root", Some(LvmSize::Percent(89))),
+                volume("vg0", "swap", Some(LvmSize::Extents(12))),
+                volume("vg1", "root", None),
             ]
         );
+    }
+
+    #[test]
+    fn what_is_no_command_is_talk() {
+        // autorewritten
+        for talk in [
+            "",
+            "#",
+            "#lvm x",
+            "lvm vgremove x",
+            "# echo n | lvm x",
+            "(mkfs -t foo a",
+        ] {
+            let c = commands(talk.as_bytes()).unwrap();
+            assert_eq!(c, LvmCommands::default(), "{talk}");
+        }
+    }
+
+    #[test]
+    fn a_command_not_understood_is_shown() {
+        // autorewritten
         for bad in [
             "# lvm",
+            "# echo y | lvm",
             "# lvm lvconvert x",
             "# echo y | lvm vgremove x",
             "# lvm vgcreate",
             "# lvm vgcreate -s 4.00m",
-            "# lvm vgcreate a -s 4.50m /dev/a",
+            "# lvm vgcreate a -s",
+            "# lvm vgcreate a -l",
             "# lvm vgcreate a -s 4 /dev/a",
-            "# lvm vgcreate a -s 99999999999999999.00t /dev/a",
+            "# lvm vgcreate a -x /dev/a",
             "# lvm vgcreate a b",
-            "# echo y | lvm lvcreate -l 101%VG -n a b",
             "# echo y | lvm lvcreate -l 4 a",
-            "# echo y | lvm lvcreate -l -4 -n a b",
+            "# echo y | lvm lvcreate -n a b",
+            "# echo y | lvm lvcreate -l 4 -n a",
+            "# echo y | lvm lvcreate -l 4 -n a b c",
+            "# echo y | lvm lvcreate -l 4 -n a -x b",
             "# echo y | lvm lvcreate -l 4 -n a/b c",
+            "# echo y | lvm lvcreate -l 4 -n a b/c",
+            // The last one counts, but each has to be a size.
+            "# echo y | lvm lvcreate -l x -l 4 -n a b",
             "(mkfs -t foo /dev/a or something like that)",
+            "(mkfs -t foo /dev/a/b/c or something like that)",
+            "(mkfs -t foo a/b or something like that)",
+            "  # lvm x  ",
             "# lvm vgscan \u{1b}[2J",
         ] {
-            assert_eq!(
-                commands(format!("\n{bad}\n").as_bytes()).unwrap_err().line,
-                2,
-                "{bad}"
-            );
+            let e = commands(format!("\n{bad}\n# lvm worse\n").as_bytes()).unwrap_err();
+            assert_eq!((&*e.what, e.line, &*e.text), ("i-want-my-lvm", 2, bad));
         }
-        let twice = "# echo y | lvm lvcreate -l 4 -n a b\n".repeat(2);
-        assert!(commands(twice.as_bytes()).is_err());
+        // The first bad line is told, be it a command or no text at all.
+        let e = commands(b"# lvm x\n\xff\n").unwrap_err();
+        assert_eq!((e.line, &*e.text), (1, "# lvm x"));
+        assert_eq!(commands(b"\xff\n# lvm x\n").unwrap_err().line, 1);
+    }
+
+    #[test]
+    fn nothing_is_made_twice() {
+        // autorewritten
+        for twice in [
+            "# lvm vgcreate a -s 4.00m\n# lvm vgcreate a",
+            "# lvm lvcreate -l 4 -n a b\n# lvm lvcreate -l 4 -n a b",
+            // Nor after it was only named.
+            "(mkfs -t foo /dev/b/a or\n# lvm lvcreate -l 4 -n a b",
+        ] {
+            assert_eq!(commands(twice.as_bytes()).unwrap_err().line, 2, "{twice}");
+        }
+        // The same name in another group is another volume.
+        let c = commands(b"# lvm lvcreate -l 4 -n a b\n# lvm lvcreate -l 4 -n a c\n").unwrap();
+        assert_eq!(c.volumes.len(), 2);
+        // Of an option given twice the last one counts.
+        let c = commands(
+            b"# lvm vgcreate g -s 4.00m -s 8.00m\n\
+              # lvm lvcreate -l 4 -n a -l 5%VG -n b g\n",
+        )
+        .unwrap();
+        assert_eq!(c.groups[0].extent_bytes, Some(8 << 20));
+        assert_eq!(c.volumes, [volume("g", "b", Some(LvmSize::Percent(5)))]);
+    }
+
+    #[test]
+    fn an_extent_is_whole_units() {
+        // autorewritten
+        for (text, bytes) in [
+            ("128.00k", 128 << 10),
+            ("04.0m", 4 << 20),
+            ("1.00g", 1 << 30),
+            ("16777215.0t", 16_777_215 << 40),
+        ] {
+            let c = commands(format!("# lvm vgcreate a -s {text}").as_bytes()).unwrap();
+            assert_eq!(c.groups[0].extent_bytes, Some(bytes), "{text}");
+        }
+        for text in [
+            "4",
+            "4m",
+            "4.m",
+            ".0m",
+            "4.0",
+            "4.00M",
+            "4.00\u{e9}",
+            "+4.00m",
+            "4.50m",
+            "4.05m",
+            "4.0.0m",
+            "0.00m",
+            "16777217.0t",
+            "99999999999999999999.00m",
+        ] {
+            let line = format!("# lvm vgcreate a -s {text}");
+            assert_eq!(commands(line.as_bytes()).unwrap_err().text, line);
+        }
+    }
+
+    #[test]
+    fn a_volume_has_a_percentage_or_extents() {
+        // autorewritten
+        for (text, size) in [
+            ("0", LvmSize::Extents(0)),
+            ("18446744073709551615", LvmSize::Extents(u64::MAX)),
+            ("0%VG", LvmSize::Percent(0)),
+            ("0100%VG", LvmSize::Percent(100)),
+        ] {
+            let c = commands(format!("# lvm lvcreate -l {text} -n a b").as_bytes()).unwrap();
+            assert_eq!(c.volumes, [volume("b", "a", Some(size))], "{text}");
+        }
+        for text in [
+            "-4",
+            "+5",
+            "18446744073709551616",
+            "%VG",
+            "+5%VG",
+            "101%VG",
+            "256%VG",
+            "5%FREE",
+        ] {
+            let line = format!("# lvm lvcreate -l {text} -n a b");
+            assert_eq!(commands(line.as_bytes()).unwrap_err().text, line);
+        }
+    }
+
+    #[test]
+    fn endless_volumes_are_refused() {
+        let line = |n| format!("(mkfs -t foo /dev/vg0/lv{n} or something like that)\n");
+        let mut text: String = (0..=VOLUMES_MAX).map(line).collect();
+        assert_eq!(commands(text.as_bytes()).unwrap().volumes.len(), 4097);
+        text.push_str(&line(VOLUMES_MAX + 1));
+        assert_eq!(commands(text.as_bytes()).unwrap_err().line, 4098);
     }
 }

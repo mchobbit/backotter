@@ -39,11 +39,6 @@
 use crate::sys::{RoMountWords, Sys, safe_name};
 use crate::xfslog::{self, How, Log};
 
-/// The code of dump's warning (beside the section's `warnings`, in its
-/// `warning_codes`) that a filesystem wasn't read: its log needs a replay,
-/// and no throwaway snapshot to replay it into could be made.
-pub const FS_LOG: &str = "fs_log";
-
 /// A read-only mount of a type that has no log to replay, or keeps it.
 const PLAIN_OPTIONS: &str = "ro,nodev,nosuid,noexec";
 const EXT_CLEAN: &str = "ro,noload,nodev,nosuid,noexec";
@@ -242,56 +237,57 @@ pub fn state(sys: &Sys, ty: &str, dev: &str, kname: &str) -> Log {
     probe(sys, ty, dev, kname).0
 }
 
+/// The code of dump's warning (beside the section's `warnings`, in its
+/// `warning_codes`) that a filesystem wasn't read: its log needs a replay,
+/// and no throwaway snapshot to replay it into could be made.
+pub const FS_LOG: &str = "fs_log";
+
 /// TAG as a part of a device-mapper name.
 fn dm_tag(tag: &str) -> String {
-    tag.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+    let not_allowed = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    tag.replace(not_allowed, "_")
 }
 
 /// How to mount the TY filesystem on DEV (kernel name KNAME) read-only,
 /// with what its log needed; why not, when it needs a replay and no
 /// snapshot can take it.  A type not handled here: plain `ro`.
 pub fn ready(sys: &Sys, ty: &str, dev: &str, kname: &str, tag: &str) -> (Log, Result<How, String>) {
-    if !handled(ty) {
-        return (Log::Clean, Ok((dev.to_string(), clean_options(ty), None)));
-    }
-    let (log, wide) = probe(sys, ty, dev, kname);
-    if log.plain() {
-        return (log, Ok((dev.to_string(), clean_options(ty), None)));
-    }
-    if let Some(w) = wide {
-        return (log, Err(w));
-    }
-    let r = xfslog::snapshot(sys, dev, &dm_tag(tag))
-        .map(|s| (s.dev.clone(), replay_options(ty), Some(s)));
-    (log, r)
+    // autorewritten
+    let (log, no_snapshot) = if handled(ty) {
+        probe(sys, ty, dev, kname)
+    } else {
+        (Log::Clean, None)
+    };
+    let how = if log.plain() {
+        Ok((dev.to_string(), clean_options(ty), None))
+    } else if let Some(why) = no_snapshot {
+        Err(why)
+    } else {
+        xfslog::snapshot(sys, dev, &dm_tag(tag))
+            .map(|snap| (snap.dev.clone(), replay_options(ty), Some(snap)))
+    };
+    (log, how)
 }
 
 /// Why the TY filesystem's LOG needs a replay, for a message.
 pub fn why_replay(ty: &str, log: &Log) -> String {
+    // autorewritten
+    if let Log::Unknown(why) = log {
+        return format!("whether it was cleanly unmounted isn't known ({why})");
+    }
     let what = match ty {
         "ext3" | "ext4" => "its journal (or orphan list) needs recovery",
         "btrfs" => "its log tree needs replaying",
         _ => "its log is dirty",
     };
-    match log {
-        Log::Unknown(why) => format!("whether it was cleanly unmounted isn't known ({why})"),
-        _ => format!("{what} (not cleanly unmounted)"),
-    }
+    format!("{what} (not cleanly unmounted)")
 }
 
 /// Why DEV isn't read: its LOG needs a replay and no snapshot took it (E).
 pub fn unread(ty: &str, dev: &str, log: &Log, e: &str) -> String {
+    let why = why_replay(ty, log);
     format!(
-        "{dev}: {}, and no throwaway snapshot to replay it into could be made here ({e}; device-mapper's snapshot target, dmsetup, losetup and blockdev are needed): it isn't read, as a read without the log would miss its last changes and one with it would write {dev}",
-        why_replay(ty, log)
+        "{dev}: {why}, and no throwaway snapshot to replay it into could be made here ({e}; device-mapper's snapshot target, dmsetup, losetup and blockdev are needed): it isn't read, as a read without the log would miss its last changes and one with it would write {dev}"
     )
 }
 
@@ -314,24 +310,24 @@ pub fn with_ro_mount<R>(
     words: &RoMountWords,
     f: impl FnOnce(&str) -> R,
 ) -> Result<Option<R>, String> {
-    let tag = at.rsplit('/').next().unwrap_or("mount");
+    // autorewritten
+    let tag = at.rsplit_once('/').map_or(at, |(_, last)| last);
     let (log, how) = ready(sys, ty, dev, kname, tag);
     let (from, opts, snap) = how.map_err(|e| unread(ty, dev, &log, &e))?;
-    let r = sys.with_ro_mount(ty, opts, &from, at, words, |b| {
-        // Mounted: the snapshot goes with the mount.
+    let done = sys.with_ro_mount(ty, opts, &from, at, words, |at| {
+        // Before F, so that the snapshot goes with the mount even if F
+        // panics.
         if let Some(s) = &snap {
             if !xfslog::release_when_unmounted(sys, s) {
                 sys.warn(format!("{} (a throwaway snapshot of {dev}) isn't set to go when unmounted: `dmsetup remove {}` after this dump", s.dev, s.name));
             }
         }
-        f(b)
+        f(at)
     });
-    if r.is_none() {
-        if let Some(s) = &snap {
-            xfslog::remove(sys, s);
-        }
+    if let (None, Some(s)) = (&done, &snap) {
+        xfslog::remove(sys, s);
     }
-    Ok(r)
+    Ok(done)
 }
 
 /// Mounts the TY filesystem on DEV at DIR read-only as `ready` says: what

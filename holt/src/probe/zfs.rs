@@ -541,12 +541,18 @@ pub mod pack {
     /// A vdev of `size` bytes whose four labels hold `cfg`.
     pub fn vdev(size: usize, cfg: &Value) -> Vec<u8> {
         let mut img = vec![0u8; size];
-        let p = packed(cfg);
-        for off in super::label_offsets(size as u64) {
-            let o = (off + super::NVLIST_OFFSET) as usize;
-            img[o..o + p.len()].copy_from_slice(&p);
+        for (off, p) in labels(size as u64, cfg) {
+            img[off as usize..][..p.len()].copy_from_slice(&p);
         }
         img
+    }
+
+    /// What such a vdev holds, and at which byte.
+    pub fn labels(size: u64, cfg: &Value) -> Vec<(u64, Vec<u8>)> {
+        let p = packed(cfg);
+        let at = super::label_offsets(size).into_iter();
+        at.map(|off| (off + super::NVLIST_OFFSET, p.clone()))
+            .collect()
     }
 }
 

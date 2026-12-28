@@ -726,7 +726,7 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, way, and seed_of for a btrfs's seed device (with why
+# its words are chosen, way, partitions (an md array's), and seed_of for a btrfs's seed device (with why
 # only where the backup hasn't the files of what is built on it either; of
 # several btrfs, that why may be of one only);
 # zfs_stale_pool's dev,
@@ -791,6 +791,19 @@ for p in problems:
     why = p.get("why", "unmounted")
     if code == "only_copy" and why not in ("unmounted", "own_tree") and not c(p.get("seed_of")):
         less.add(dev)
+    # An md array: its partitions that were mounted nowhere; the backup may
+    # have the others.
+    parts = p.get("partitions") if code == "only_copy" and isinstance(p.get("partitions"), list) else []
+    if parts:
+        less.add(dev)
+        many = len(parts) > 1
+        them = "them" if many else "it"
+        on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
+        its = "partitions %s were" if many else "partition %s was"
+        has = ("%s is an md (software RAID) array.  Its " + its + " mounted nowhere when the backup was made, so the backup has none of the files on %s.") % (dev, ", ".join(c(x) for x in parts), them)
+        where = "It isn'"'"'t known whether %s is still on %s: %s.  This may be" % (dev, on, c(p.get("unread"), 200)) if p.get("unread") else "%s is on %s now, and that is" % (dev, on)
+        said[dev] = "%s  %s their only copy.  The restore makes %s anew without partitions, and may erase what was on %s.  To keep those files, answer no, mount %s, then back up again, or copy off what %s." % (has, where, dev, them, them, "they hold" if many else "it holds")
+        continue
     several = len(c(p.get("seed_of"), 4096).split()) > 1
     built = "%s is a seed device: %s again" % (dev, "several btrfs are built on it, and the restore does not build those" if several else "another btrfs is built on it, and the restore does not build that")
     if p.get("unread"):
@@ -810,7 +823,8 @@ for p in problems:
         said[dev] = built + ".  All the files %s, which must have room for them, and %s comes back EMPTY.  What was changed or deleted since is on %s alone: on the old disk itself, the restore erases it." % ("of each go to the drive that was added for it" if several else "go to the drive that was added", dev, dev)
     elif code == "only_copy" and p.get("undated") is True:
         lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
-        said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s." % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost)
+        keep = "  To keep them, answer no, %s, then back up again, or copy off what it holds." % c(p.get("way"), 256) if why in ("hidden", "hidden_part", "part") and c(p.get("way"), 256) else ""
+        said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s.%s" % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost, keep)
     elif code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
@@ -2147,6 +2161,9 @@ case $hrc in
                 die "it can't be built degraded from this backup: the system starts by BIOS ($BIOSBOOT, and it has no EFI partition), but the backup was made on a stick that had started by UEFI, with the disk its boot loader was on missing, and so says UEFI. Start the stick by BIOS (the firmware's legacy or CSM boot), make the backup again and restore that one; nothing was changed"
             [[ ${ESPLEFT[0]-} != lostesp ]] || die "it can't be built degraded: $(esp_gone), and ${ESPLEFT[4]}; nothing was changed"
             echo "Restored from what the backup has, it is built DEGRADED: as it was when the backup was made."
+            # DECISION(degraded-restore): with too few disks, an array or pool is built degraded
+            # once DEGRADED is typed. Alternative: refuse, or restore the files only.
+            # User, 2026-12-08.
             confirm_word "Type DEGRADED to build it degraded (anything else stops, nothing changed): " DEGRADED
             LAYOUT=$WORK/layout-degraded.json BUILT_DEGRADED=yes
             say "built degraded, from the members the backup has"
@@ -2405,6 +2422,9 @@ if [[ -n $x && $BUILT_DEGRADED == yes ]]; then
     [[ ${#ESPLEFT[@]} -eq 0 ]] || why="$(esp_gone), and $why"
     die "it can't be built degraded: $why; nothing was changed"
 elif [[ -n $x ]]; then
+    # DECISION(boot-loader-without-esp): with no EFI partition for the boot loader, the restore is
+    # refused before the erase. Alternative: restore the files, without a boot loader.
+    # User, 2026-12-16.
     die "it can't be restored: load's plan installs the boot loader at $x, but mounts no EFI partition there (its ESP may be on a disk that isn't restored, or not where fstab mounts one), so its boot stage would fail with the disks erased; nothing was changed"
 fi
 # Built degraded, where an ESP may be missing: refused too when load's boot

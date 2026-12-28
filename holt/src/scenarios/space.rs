@@ -778,6 +778,8 @@ fn the_dump_records_what_each_subvolume_holds() {
     let adds = ["full_bytes", "adds_bytes", "adds_most_bytes"];
     assert_eq!(of(&sub("snap"), &adds), [6144 * k, 4096 * k, 4096 * k]);
     assert_eq!(of(&sub("old"), &adds), [5120 * k, 1024 * k, 5120 * k]);
+    let files = sub("old").at(&["space", "has_files"]).cloned();
+    assert_eq!(files, Some(Value::Bool(true)));
     let seen = |n: &str| sub(n).at(&["space", "seen"]).and_then(Value::as_bool);
     assert_eq!(
         (seen("rootfs"), seen("snap"), seen("old")),

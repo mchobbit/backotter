@@ -7,9 +7,12 @@
 //! Before anything is written: `stick.json` must be the stick's (the
 //! marker's `image_id`, the `stick_id` found); a leftover
 //! `system.json.new` or `stick.json.new` (a write cut off) is removed; a system.json in the machine's folder that names
-//! another machine (`machine.install_id`), or one of the same repository
-//! with a later `sequence`, refuses the stick, in a run and in `bko-backup
-//! stick` alike (decided by the user 2026-12-22); a stick already holding the very bytes, or this
+//! another machine (`machine.install_id`) refuses the stick.  So does a
+//! later one of the same repository (a higher `sequence`), but in practice
+//! for `bko-backup stick` alone (decided by the user 2026-12-22): a run
+//! numbers its backup after a copy whose `.sha256` matches, so it writes
+//! over that one and notes it (`other_machine`; open question 23 in
+//! docs/design/bko-backup.md).  A stick already holding the very bytes, or this
 //! backup without its layout when the whole one doesn't fit, is left as
 //! it is.  Every rename fsyncs the renamed file (vfat writes the new
 //! entry's cluster and size only with the moved inode).  `stick.json`'s `stick_id`, null until
@@ -256,6 +259,9 @@ fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
     let same = there.str_at(&["backup", "repository_id"]).is_some()
         && there.str_at(&["backup", "repository_id"]) == doc.str_at(&["backup", "repository_id"]);
     match (there.get_u64("sequence"), doc.get_u64("sequence")) {
+        // DECISION(later-backup-on-stick): `bko-backup stick` refuses to replace a later copy on
+        // the stick; a run writes over it, and says so. Alternative: a run refuses too (open
+        // question 23). User, 2026-12-22.
         (Some(a), Some(b)) if same && a > b => Err(refused(
             "stick_newer",
             format!(

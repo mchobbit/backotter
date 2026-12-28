@@ -1455,8 +1455,13 @@ impl Builder<'_> {
         let t = self.opts.target.clone();
         let pairs = &self.names.mapping.pairs;
         let disks: Vec<&str> = pairs.iter().map(|(s, _)| s.as_str()).collect();
+        let boot = if freebsd::is_midnightbsd(&self.layout.v) {
+            "mnbsd-boot"
+        } else {
+            "freebsd-boot"
+        };
         let mut out = vec![Cmd::note(format!(
-            "the boot code (MBR, freebsd-boot) was written with the partition table{}",
+            "the boot code (MBR, {boot}) was written with the partition table{}",
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
@@ -1469,13 +1474,26 @@ impl Builder<'_> {
             if !crate::load::commands::safe_target_subpath(&file) {
                 continue;
             }
-            if self
+            let snap_dir = self
                 .layout
                 .device(&src)
                 .and_then(|v| v.get("snap_dir"))
-                .and_then(Value::as_bool)
-                == Some(false)
+                .and_then(Value::as_bool);
+            // (`lines_by_a_disks_other_name`: a mounted UFS the dump gave no
+            // device.  A dump of today says it for each mounted one.)
+            let by_other_name = s(&e, "spec").is_some_and(|x| {
+                let x = x.strip_prefix("/dev/").unwrap_or_default();
+                super::freebsd::own_name(x.strip_suffix(".eli").unwrap_or(x)).as_ref() == Some(&src)
+            });
+            let ufs_on = |m: &Value| s(m, "device").as_ref() == Some(&src) && s(m, "fstype").as_deref() == Some("ufs");
+            if snap_dir.is_none()
+                && by_other_name
+                && self.layout.arr(&["storage", "mounts"]).iter().any(ufs_on)
             {
+                let snap = format!("{}/.snap", file.trim_end_matches('/'));
+                self.notes.push(format!("{file} ({src}): this older dump doesn't say whether the source had {snap}; newfs makes that directory, and it stays (if the source had none, `rmdir {snap}` on the restored system)"));
+            }
+            if snap_dir == Some(false) {
                 let top = format!("{t}{}", if file == "/" { "" } else { file.as_str() });
                 let (snap, top) = (q(&format!("{top}/.snap")), q(&top));
                 let r = format!("{RUN_DIR}/snapref");
@@ -4250,8 +4268,7 @@ mod tests {
                 format!("#!/bin/sh\n[ \"$1\" = sd1 ] || exit 1\nprintf 'bytes/sector: 512\\ntotal sectors: {total}\\nboundstart: 64\\n'\n"),
             )
             .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::testutil::executable(&fake);
             let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
             assert_eq!(c.argv[..2], ["sh", "-c"]);
             let ok = std::process::Command::new("sh")
@@ -4285,6 +4302,7 @@ mod tests {
         assert_eq!(got, src);
         // No count read: it stops, the prototype as it was.
         std::fs::write(format!("{bin}/disklabel"), "#!/bin/sh\nexit 1\n").unwrap();
+        crate::testutil::executable(format!("{bin}/disklabel"));
         let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
         let ok = std::process::Command::new("sh")
             .arg("-c")

@@ -198,7 +198,7 @@ mkfs.fat -F 32 -i BC000003 -S 512 -s 8 -f 2 -R 32 -h 2048 -M 0xf8 /dev/sds1
 mkfs.fat -F 32 -i BC000004 -S 512 -s 8 -f 2 -R 32 -h 2048 -M 0xf8 /dev/sdt1
 # check: /dev/sdt1 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)
 # dm-0: ext4
-mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000012 -b 4096 -I 256 -N 1835008 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000013,stride=128,stripe_width=256,desc_size=64,resize=2155872256 /dev/mapper/ubuntu--vg-ubuntu--lv 29335552k
+mke2fs -F -q -t ext4 -O none,has_journal,ext_attr,resize_inode,dir_index,orphan_file,filetype,extent,64bit,flex_bg,metadata_csum_seed,sparse_super,large_file,huge_file,dir_nlink,extra_isize,metadata_csum -U bc000000-0000-4000-8000-000000000012 -b 4096 -I 256 -N 1835008 -g 32768 -G 16 -E hash_seed=bc000000-0000-4000-8000-000000000013,stride=128,stripe_width=256,desc_size=64,resize=2155872256,orphan_file_size=512 /dev/mapper/ubuntu--vg-ubuntu--lv 29335552k
 tune2fs -r 366694 /dev/mapper/ubuntu--vg-ubuntu--lv
 # check: /dev/mapper/ubuntu--vg-ubuntu--lv is ext4 with the source's features (read back by bko-holt's own probe)
 # dm-1: swap

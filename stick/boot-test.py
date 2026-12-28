@@ -242,6 +242,8 @@ bko.slice): see docs/design/arm64.md.
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
 import json
 import mmap
 import os
@@ -423,17 +425,89 @@ TRANSPORT_ARGS = "systemd.wants=serial-getty@ttyS0.service"
 # 'set bko_test_args="WORDS"' over that comment, padded with spaces (GRUB ignores them), so the
 # menu keeps its length, as default_patches keeps the default field's.
 TEST_ARGS_EXPORT = b"export bko_test_args"
-# The splash's and GRUB theme's colours (plymouth.md, "The look"): the background #1F2937 and
-# the logo's accent #2563EB, which GRUB's theme draws at the top of the screen, the splash a
-# little above the middle (two-step's vertical .40).  A screendump is "grub" or "splash" when
+# The splash's colours, and those of GRUB's theme up to 2026-12 (plymouth.md, "The look"), whose
+# images are still tested: the background #1F2937 and the logo's accent #2563EB, which that
+# theme draws at the top of the screen, the splash a little above the middle (two-step's
+# vertical .40).  GRUB_DESIGNS below has the designs since.  A screendump is "grub" or "splash" when
 # SCREEN_BG_SHARE of it is the background (spec: "mostly #1F2937"); "grub" when LOGO_TOP_SHARE
-# of its top band (TOP_BAND of its height) is the accent.  Else "black" (nothing drawn), "text"
+# of its top band (TOP_BAND of its height) is the accent.  Else "grub" when it shows a design of
+# GRUB_DESIGNS (grub_design).  Else "black" (nothing drawn), "text"
 # (text on black: the console viewer, a text console) or "other" (bko-rescue's blue, a VT).
 THEME_RGB = (0x1F, 0x29, 0x37)
 LOGO_RGB = (0x25, 0x63, 0xEB)
 SCREEN_BG_SHARE = 0.80
 LOGO_TOP_SHARE = 0.005
 TOP_BAND = 0.22
+# GRUB's designs (stick/grub/themes/), each a full-screen picture: points of it with their
+# colours, where neither a menu nor the key line comes.  "size": the picture's; "menu": points in
+# its own pixels (GRUB scales it to fill the screen and cuts what is over, the same on both
+# sides: desktop-image-scale-method "crop"), for the first screen and Other Options...; "text":
+# points in thousandths of the screen, for terminal.jpg, which GRUB stretches to it (the frame
+# after Enter, "c", "e"); "upright", if a design has it: the same, for the picture that the
+# theme stretches over upright screens.  A frame shows the design when DESIGN_SHARE of the points on the
+# screen, and DESIGN_POINTS of them at least, are within DESIGN_NEAR of their colour; and when the
+# lighter half of these is lighter than the darker half on the screen too, by DESIGN_STEP of what it
+# should be.  "text"'s points are all near one dark colour, and a flat screen of it, or the splash with
+# a panel on it, is no design.  (On real frames the step is 0.95 and more.)  An entry
+# is what "stick/art/make-grub-art.py --probes NAME" prints; test_grub_theme.py checks it.
+DESIGN_SHARE = 0.8
+DESIGN_POINTS = 8
+DESIGN_NEAR = 16
+DESIGN_STEP = 0.7
+GRUB_DESIGNS = [
+    {"name": "golden-river", "size": (2520, 1080),
+     "menu": [
+         (571, 7, "F49F52"), (931, 7, "F6A95E"), (1129, 7, "F7AD62"), (1375, 7, "F7AD63"),
+         (1591, 7, "F6AA5E"), (1813, 7, "F5A357"), (655, 73, "F7AB5D"), (1153, 73, "F9B971"),
+         (841, 79, "F7B164"), (1423, 91, "F9BB72"), (1663, 91, "F8B367"), (1927, 91, "F7AB5D"),
+         (1279, 121, "FBC27B"), (943, 133, "FABC71"), (733, 145, "F9B769"), (1537, 175, "FBC47A"),
+         (1699, 187, "F9BE71"), (1021, 199, "FBC981"), (1321, 199, "FCCF8B"), (1951, 199, "F9B969"),
+         (571, 1015, "632E16"), (1903, 1021, "5E2A13"), (619, 1069, "54210E"), (1951, 1069, "53200D")],
+     "text": [
+         (4, 7, "4D271C"), (381, 7, "4F2B1F"), (904, 7, "4D271C"), (654, 148, "543024"),
+         (112, 151, "512C21"), (433, 200, "553328"), (843, 244, "532F23"), (212, 311, "543226"),
+         (483, 385, "5C3B32"), (993, 385, "573327"), (704, 407, "58362C"), (8, 511, "522D24"),
+         (981, 540, "422119"), (379, 570, "5A382C"), (768, 596, "4F2D23"), (585, 622, "59372B"),
+         (256, 629, "4D2B21"), (93, 662, "371A14"), (506, 685, "45211B"), (172, 762, "44231C"),
+         (918, 766, "371B15"), (725, 807, "3D211B"), (306, 833, "5A3932"), (270, 862, "371D17")]},
+    {"name": "hello", "size": (2520, 1080),
+     "menu": [
+         (1333, 145, "FDF3E7"), (1891, 145, "FDF4E8"), (1681, 205, "FDF5E8"), (1921, 277, "F7EDE1"),
+         (1483, 289, "F7EDE1"), (1333, 367, "FAF0E4"), (1543, 511, "130A07"), (1927, 523, "150C08"),
+         (1885, 529, "FAFAFA"), (1525, 535, "FAFAFA"), (1903, 559, "130A07"), (1537, 565, "140B07"),
+         (1633, 637, "35231D"), (1807, 637, "35231D"), (1651, 661, "0D0705"), (1741, 661, "291A16"),
+         (1783, 667, "0C0705"), (1741, 679, "251614"), (1693, 685, "231613"), (1735, 703, "1E1311"),
+         (1927, 991, "FEFDF9"), (1519, 1003, "FDFBF5"), (1747, 1063, "F9F1E4"), (1393, 1069, "F4EBDD")],
+     "upright": [
+         (9, 572, "F7EDE1"), (985, 572, "F7EDE1"), (900, 660, "EFE5D9"), (87, 674, "F0E6DA"),
+         (485, 738, "271815"), (493, 738, "271815"), (501, 738, "271815"), (509, 738, "271815"),
+         (517, 738, "261814"), (485, 743, "251614"), (493, 743, "251714"), (501, 743, "251714"),
+         (509, 743, "241713"), (517, 743, "241613"), (485, 748, "221512"), (509, 748, "221512"),
+         (9, 777, "F2E8DC"), (985, 782, "F1E8DC"), (71, 826, "EAE0D4"), (985, 889, "EAE1D4"),
+         (40, 918, "FDFDF8"), (314, 918, "FDFDF8"), (985, 918, "FDFDF8"), (509, 928, "FDFBF5")],
+     "text": [
+         (5, 9, "1B2433"), (372, 9, "1D2532"), (281, 74, "1C2531"), (195, 134, "1B2433"),
+         (62, 245, "1B2433"), (708, 356, "41322D"), (820, 444, "46332C"), (127, 449, "1C2531"),
+         (940, 518, "41322D"), (36, 550, "1B2333"), (619, 564, "47342D"), (773, 662, "4C362B"),
+         (130, 712, "1D2532"), (895, 717, "46332C"), (669, 740, "49352C"), (5, 777, "1B2433"),
+         (539, 777, "41322C"), (809, 814, "47342D"), (101, 888, "182130"), (611, 888, "3E2F2A"),
+         (861, 893, "3E2F29"), (690, 935, "453631"), (33, 986, "1D2635"), (184, 986, "1F2734")]},
+    {"name": "origami", "size": (1920, 3414),
+     "menu": [
+         (7, 1459, "2C2F39"), (1789, 1459, "2C2F39"), (133, 1537, "2C2F39"), (1909, 1633, "2C2F39"),
+         (31, 1639, "2C2F39"), (1849, 1717, "2B2E38"), (133, 1741, "2C2F39"), (1909, 1747, "282B35"),
+         (1789, 1807, "2C2F39"), (1897, 1807, "A62F77"), (7, 1825, "2C2F39"), (1807, 1831, "FB4CB2"),
+         (85, 1861, "2B2E38"), (1789, 1951, "DB3E9A"), (169, 1975, "6B42BA"), (13, 1981, "2B2E38"),
+         (247, 2047, "FB4CB2"), (1771, 2059, "F7AC2A"), (169, 2089, "BF7A17"), (1663, 2107, "583799"),
+         (325, 2125, "DB3E9A"), (349, 2125, "A62F77"), (7, 2191, "FDBB2D"), (1855, 2221, "CA821A")],
+     "text": [
+         (3, 5, "242D3C"), (168, 5, "192231"), (553, 5, "2A3342"), (984, 5, "262F3E"),
+         (993, 16, "1B2433"), (718, 194, "1B2534"), (25, 283, "17202F"), (537, 288, "1B2433"),
+         (887, 300, "101928"), (331, 311, "2A3342"), (281, 355, "17202F"), (115, 466, "1C2533"),
+         (865, 466, "2A3342"), (690, 488, "1A2332"), (478, 550, "222B39"), (184, 638, "161F2E"),
+         (450, 677, "141D2C"), (800, 705, "151E2D"), (3, 744, "192231"), (59, 761, "333C4B"),
+         (640, 811, "27303F"), (296, 977, "1A2332"), (300, 977, "1D2635"), (993, 988, "303948")]},
+]
 # A screendump every SCREEN_STEP s while the system comes up, every SHUTDOWN_STEP s while it
 # powers off (plymouth's shutdown splash is up for a few seconds), and QEMU given SHUTDOWN_WAIT_S
 # to end.  --esc: ESC_AFTER_S s into the splash QMP's send-key esc, then a screendump
@@ -485,6 +559,8 @@ ENTRY_ID = re.compile(r"""--id(?:=|\s+)(?:"([^"]*)"|'([^']*)'|([^\s{}]+))""")
 # once console= is the serial port), without terminal escapes; its countdown's seconds.
 KERNEL_START = re.compile(rb"EFI stub: |Linux version \d|Decompressing Linux|Booting the kernel")
 ESCAPES = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*[@-~]|[()][0-9A-Za-z]|[=>78DEHMc])")
+# The first screen of BackOtter's menu in FreeBSD's loader (stick/freebsd/loader/backotter.lua).
+LOADER_ROWS = ("[B] Start BackOtter", "[O] Other Options...", "[R] Restart")
 COUNTDOWN = re.compile(rb"executed automatically in (\d+) ?s")
 # --boot-env's first boot, under BIOS and UEFI (NOISE_MODES; amd64): what a COM port with nothing
 # on it may bring while GRUB counts down (a break read as a NUL, a stray space).  Never a key that
@@ -924,7 +1000,7 @@ def default_patches(img: str, tmp: str, path: str, text: bytes | None = None) ->
         new = new.ljust(width)
     else:
         old = NUMBERED_DEFAULT.match(text)
-        ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) \{', text, re.M)
+        ids = re.findall(rb'^ *menuentry "[^"]*" --id (\S+) [^\n]*\{$', text, re.M)
         last = path.rsplit(">", 1)[-1].encode()
         if not old or last not in ids:
             raise RuntimeError(f"{img}: its menu has no default field, nor a numbered default and a "
@@ -1128,6 +1204,38 @@ def serial_stream_check(log: bytes) -> tuple[str, bool, str]:
             f"GRUB's countdown from {n if n is not None else '(none seen)'} s; the kernel's first line "
             + ("not seen" if k is None else repr(k[0].decode(errors="replace")))
             + ("" if m is None or k is None or k.start() < m.start() else ", after the console"))
+
+
+def is_test_copy(img: str, platform: str) -> bool:
+    """Whether IMG ends its loader.conf as the test copy does (boot-tail.test, stick/img_pair.py)."""
+    with open(os.path.join(HERE, platform, "boot-tail.test"), "rb") as f:
+        tail = f.read()
+    with open(img, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+        return m.find(tail) >= 0
+
+
+def loader_test() -> str:
+    """freebsd/loader-test.lua as lines that can be typed: gzip, base64."""
+    with open(os.path.join(HERE, "freebsd", "loader-test.lua"), "rb") as f:
+        text = base64.b64encode(gzip.compress(f.read(), mtime=0)).decode()
+    return "\n".join(text[i:i + 240] for i in range(0, len(text), 240))
+
+
+def loader_menu_check(log: bytes, test_copy: bool) -> tuple[str, bool, str]:
+    """loader-menu (docs/design/freebsd-boot-screen.md): FreeBSD's loader shows BackOtter's menu on the
+    serial line, not its own.  A BIOS boot of a release image writes neither there: the loader's
+    own lines tell.  The TEST_COPY's loader always writes there."""
+    m = KERNEL_START.search(log) or MENU.search(log) or LOGIN.search(log)
+    g = ESCAPES.sub(b"", log[:m.start()] if m else log)
+    if b"Welcome to FreeBSD" in g or b"BackOtter's boot screen" in g:
+        return "loader-menu", False, "FreeBSD's own menu on the serial line, not BackOtter's"
+    if not re.search(rb"Loading /boot/|/boot/kernel/kernel text=", g):
+        if test_copy:
+            return "loader-menu", False, "the test copy's loader wrote nothing on the serial line"
+        return "loader-menu", True, "the loader isn't on the serial line: its menu isn't looked at"
+    missing = [t for t in LOADER_ROWS if t.encode() not in g]
+    return ("loader-menu", not missing, "not on the serial line: " + ", ".join(missing) if missing
+            else "BackOtter's menu on the serial line, in the place of FreeBSD's")
 
 
 def splash_shutdown(con: "Console", proc: subprocess.Popen, screens: "Screens", platform: str) -> tuple[str, bool, str]:
@@ -1487,11 +1595,39 @@ def write_png(path: str, w: int, h: int, px: bytes) -> None:
     os.replace(path + ".part", path)
 
 
+def grub_design(w: int, h: int, px: bytes) -> str:
+    """The name of the design in GRUB_DESIGNS that a screendump shows, "" when it shows none."""
+    def shows(points: list[tuple[int, int, str]], place) -> bool:
+        seen, near = 0, []                          # near: (what the point's colour adds up to, what it should)
+        for x, y, colour in points:
+            sx, sy = place(x, y)
+            if 0 <= sx < w and 0 <= sy < h:
+                at, want = (sy * w + sx) * 3, bytes.fromhex(colour)
+                seen += 1
+                if all(abs(a - b) <= DESIGN_NEAR for a, b in zip(px[at:at + 3], want)):
+                    near.append((sum(px[at:at + 3]), sum(want)))
+        if seen < DESIGN_POINTS or len(near) < DESIGN_SHARE * seen:
+            return False
+        near.sort(key=lambda n: n[1])
+        half = len(near) // 2
+        step, wanted = (sum(n[i] for n in near[-half:]) - sum(n[i] for n in near[:half]) for i in (0, 1))
+        return step >= DESIGN_STEP * wanted
+
+    for d in GRUB_DESIGNS:
+        pw, ph = d["size"]
+        scale = max(w / pw, h / ph)
+        if (shows(d["menu"], lambda x, y: (int((x - pw / 2) * scale + w / 2), int((y - ph / 2) * scale + h / 2)))
+                or any(shows(d.get(k, []), lambda x, y: (x * w // 1000, y * h // 1000)) for k in ("upright", "text"))):
+            return d["name"]
+    return ""
+
+
 def frame_kind(w: int, h: int, px: bytes) -> dict:
     """What a screendump shows (THEME_RGB and LOGO_RGB's comment): {"kind", "bg" (the share of
     THEME_RGB), "black", "logo_top" (the share of LOGO_RGB in the top band), "lit" (the share
     neither THEME_RGB nor black), "lit_end" (the lowest lit point's row as a share of the height,
-    0.0 when none is lit)}, from a grid of about 200 points on the short side."""
+    0.0 when none is lit)}, from a grid of about 200 points on the short side; and "design", the
+    name of GRUB's design it shows (grub_design), "" when it shows none."""
     step = max(1, min(w, h) // 200)
     top_end = int(h * TOP_BAND)
     n = bg = black = top = logo = 0
@@ -1517,7 +1653,10 @@ def frame_kind(w: int, h: int, px: bytes) -> dict:
     share = lambda k, of: k / of if of else 0.0
     out = {"bg": share(bg, n), "black": share(black, n), "logo_top": share(logo, top),
            "lit": share(n - bg - black, n), "lit_end": share(lit_y + 1, h) if lit_y >= 0 else 0.0}
-    if out["bg"] >= SCREEN_BG_SHARE:
+    out["design"] = "" if out["bg"] >= SCREEN_BG_SHARE else grub_design(w, h, px)
+    if out["design"]:
+        out["kind"] = "grub"
+    elif out["bg"] >= SCREEN_BG_SHARE:
         out["kind"] = "grub" if out["logo_top"] >= LOGO_TOP_SHARE else "splash"
     elif out["black"] >= 0.9:
         out["kind"] = "black"
@@ -1690,8 +1829,9 @@ def screen_checks(screens: Screens, screen: str, menu_t: float, grub_t: float | 
                                            f"the splash at {s[0]['t']:.1f} s ({s[0]['png'] or 'no png'})") + at)]
     named = [f for f in g if f["tag"] == "grub"]
     out = [("grub-theme", bool(g),
-            (f"GRUB's theme at {g[0]['t']:.1f} s ({(named or g)[0]['png'] or 'no png'}, its background "
-             f"{(named or g)[0]['bg']:.0%})" if g else "no frame of GRUB's theme")
+            (f"GRUB's theme at {g[0]['t']:.1f} s ({(named or g)[0]['png'] or 'no png'}, "
+             + (f"design {(named or g)[0]['design']})" if (named or g)[0].get("design")
+                else f"its background {(named or g)[0]['bg']:.0%})") if g else "no frame of GRUB's theme")
             + (f"; GRUB's countdown on the serial line at {grub_t:.1f} s" if grub_t is not None
                else "; no countdown on the serial line")),
            ("splash-shown", bool(s),
@@ -2281,6 +2421,8 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
             # live system's.
             if shape:
                 host.append(grub_serial_check(log_contents(log_path)))
+            if platform == "freebsd":
+                host.append(loader_menu_check(log_contents(log_path), is_test_copy(img, platform)))
             if shape and not screen and arch == "amd64":
                 host.append(serial_stream_check(log_contents(log_path)))
             if countdown:
@@ -2544,6 +2686,8 @@ def check_script(platform: str, media: str, arch: str = "amd64", booted_id: str 
             kept.append(line[m.end():] if m else line)
         parts.append("\n".join(kept))
     text = "\n".join(parts).replace("@BOOTED_ID@", booted_id or "").replace("@SCREEN_PX@", screen_px)
+    if "@LOADER_TEST@" in text:
+        text = text.replace("@LOADER_TEST@", loader_test())
     return repo_vars(text) + "\n"
 
 

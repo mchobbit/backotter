@@ -1,0 +1,370 @@
+# BackOtter's GRUB theme "Golden River", the first screen (docs/design/plymouth.md, "GRUB
+# theme").  Installed as /boot/grub/themes/golden-river/ on the ISO tree by make-img.sh;
+# amd64 only.  "Other Options..." has a theme file of its own, options.txt.  The pictures come
+# from stick/art/make-grub-art.py: draw them again there, don't edit them.
+#
+# GRUB scales the desktop picture to the screen, but no font and no size below, so the menu
+# is here six times, at 50, 75, 100 and 175 per cent, and one of them shows.  GRUB has no way
+# to ask for the screen's size.  What it has is arithmetic: a canvas is as high as "height"
+# says, but at least 32 pixels and at most what holds it.  So a canvas of 700%-7620
+# (7 x 1270 - 7620 = 1270) is the whole screen from 1270 lines up and shrinks seven lines for
+# each line below that; the next one inside it makes 49 of the seven, and the fourth more than
+# all.  "width" does the same with columns.  GRUB multiplies in 32 bits, so 7 x 4320 lines is
+# about the most, and 3 x 10240 columns.  A canvas of a fixed size around the others keeps the
+# numbers small, for a larger factor.
+#
+#   lines          columns        menu    key line
+#   up to 622      any            50%     75%
+#   627 to 800     790 and more   75%     100%
+#   805 to 1252    790 and more   100%    100%
+#   1270 and more  1336 and more  175%    175%
+#   627 and more   up to 782      50%     75%
+#   1270 and more  790 to 1314    100%    100%
+#
+# Exactly one menu shows, whole, at every size from 600x480 up.  "Up to" can't be quite sharp,
+# since a canvas that has shrunk a little looks to those inside it like a smaller screen.  So
+# at 623 to 626, 801 to 804 and 1253 to 1269 lines, the rows stand up to 193 lines too high (they
+# may cover the greeting) and the key line up to 442 (it may meet the countdown or Other
+# Options' card); at 783 to 789 columns (from 627 lines) and 1315 to 1335 (from 1270 lines) both
+# stand up to 262 columns too far left.
+# No screen we know of has such a size.  test_grub_theme.py works all this out for each size.
+#
+# A menu that is off still has 32 lines or 32 columns.  In 32 lines a key line has no room and
+# draws nothing, and a pill starts below them; in 32 columns there are only the blank ones that
+# each picture has on that side (grub_pieces.py).  Every canvas starts at 0, 0: GRUB repaints a
+# menu's own bounds, not its canvas's.
+#
+# A menu here draws the pill (one picture, at its right edge; the shadow is in it, hence the
+# negative item_spacing), and on it each entry's own picture with its icon and words: the
+# file icons/CLASS.png of the entry's --class (make-img.sh).  The entry's title, which the
+# serial line and the plain menu show, is moved out of the screen by item_icon_space.  So an
+# entry without a picture would show nothing: make-img.sh refuses such a menu, and the menu
+# takes this theme only when all three pictures are there (options.txt shows titles).
+# That space counts in the least width GRUB gives a menu (list_get_minimal_size), so each
+# menu has a canvas of its own that ends where the pill should, and cuts the menu there.
+#
+# The key line is a menu too, one item high and so with nothing but the selected item's
+# "pill", the picture keys*_w.png: a picture of its own could not be left out by size.
+#
+# The only font is "GNU Unifont Regular 16", from the signed grubx64.efi's memdisk: Secure
+# Boot lets GRUB load no other (PL1a).
+#
+# The terminal window (after Enter, and for "c" and "e") is the whole screen; the menu's
+# head gives it terminal.jpg for a background (background_image, make-img.sh's GFX_CFG).
+# No border: with one, GRUB wants more than 640 pixels for its 80 columns, and on a 640x480
+# screen it makes the window smaller, with this picture around it (view.c,
+# terminal_sanity_check).
+
+title-text: ""
+desktop-image: "river.jpg"
+desktop-image-scale-method: "crop"
+desktop-color: "#F9B765"
+title-font: "GNU Unifont Regular 16"
+message-font: "GNU Unifont Regular 16"
+message-color: "#FFF7E4"
+message-bg-color: "#43200F"
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# The countdown: hidden until GRUB counts down (a release image waits with no timeout).
++ progress_bar {
+    id = "__timeout__"
+    left = 50%-110
+    top = 91%-32
+    width = 220
+    height = 28
+    font = "GNU Unifont Regular 16"
+    text_color = "#FFF7E4"
+    bar_style = "count_*.png"
+    text = "Starting in %d s"
+}
+
+# The menus: one of them shows (written by stick/art/grub_menus.py)
+
+# 400 to 622 lines
++ canvas { left = 0 top = 0 width = 100% height = 627
+    + canvas { left = 0 top = 0 width = 100% height = -5200%+32966
+        + canvas { left = 0 top = 0 width = 100% height = 5200%-20400
+            + canvas { left = 0 top = 0 width = 100% height = 5200%-20400
+                + canvas { left = 0 top = 0 width = 50%+188 height = 100%
+                    + boot_menu {
+                        left = 100%-379
+                        top = 43%-115
+                        width = 379
+                        height = 228
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "pill50_*.png"
+                        item_height = 126
+                        item_spacing = -75
+                        item_padding = 0
+                        icon_width = 280
+                        icon_height = 32
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+                + boot_menu {
+                    left = 50%-252
+                    top = 100%-42
+                    width = 473
+                    height = 42
+                    item_font = "GNU Unifont Regular 16"
+                    selected_item_pixmap_style = "keys75_*.png"
+                    item_height = 33
+                    item_spacing = 0
+                    item_padding = 0
+                    icon_width = 1
+                    icon_height = 1
+                    item_icon_space = 10000
+                    scrollbar = false
+                    scrollbar_left_pad = 0
+                }
+            }
+        }
+    }
+}
+
+# 627 to 800 lines, 790 columns and more
++ canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-1580 height = 805
+                + canvas { left = 0 top = 0 width = 300%-1580 height = -4000%+32800
+                    + canvas { left = 0 top = 0 width = 300%-1580 height = 4000%-24453
+                        + canvas { left = 0 top = 0 width = 300%-1580 height = 4000%-24453
+                            + canvas { left = 0 top = 0 width = 50%+267 height = 100%
+                                + boot_menu {
+                                    left = 100%-553
+                                    top = 43%-155
+                                    width = 553
+                                    height = 309
+                                    item_font = "GNU Unifont Regular 16"
+                                    selected_item_pixmap_style = "pill75_*.png"
+                                    item_height = 157
+                                    item_spacing = -81
+                                    item_padding = 0
+                                    icon_width = 420
+                                    icon_height = 48
+                                    item_icon_space = 10000
+                                    scrollbar = false
+                                    scrollbar_left_pad = 0
+                                }
+                            }
+                            + boot_menu {
+                                left = 50%-326
+                                top = 100%-60
+                                width = 620
+                                height = 60
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys100_*.png"
+                                item_height = 44
+                                item_spacing = 0
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 805 to 1252 lines, 790 columns and more
++ canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-1580 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-1580 height = 1270
+            + canvas { left = 0 top = 0 width = 300%-1580 height = -2500%+32552
+                + canvas { left = 0 top = 0 width = 300%-1580 height = 2500%-19320
+                    + canvas { left = 0 top = 0 width = 300%-1580 height = 2500%-19320
+                        + canvas { left = 0 top = 0 width = 300%-1580 height = 2500%-19320
+                            + canvas { left = 0 top = 0 width = 50%+346 height = 100%
+                                + boot_menu {
+                                    left = 100%-728
+                                    top = 43%-198
+                                    width = 728
+                                    height = 392
+                                    item_font = "GNU Unifont Regular 16"
+                                    selected_item_pixmap_style = "pill100_*.png"
+                                    item_height = 188
+                                    item_spacing = -86
+                                    item_padding = 0
+                                    icon_width = 560
+                                    icon_height = 64
+                                    item_icon_space = 10000
+                                    scrollbar = false
+                                    scrollbar_left_pad = 0
+                                }
+                            }
+                            + boot_menu {
+                                left = 50%-326
+                                top = 100%-60
+                                width = 620
+                                height = 60
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys100_*.png"
+                                item_height = 44
+                                item_spacing = 0
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 1270 lines and more, 1336 columns and more
++ canvas { left = 0 top = 0 width = 300%-2672 height = 100%
+    + canvas { left = 0 top = 0 width = 300%-2672 height = 100%
+        + canvas { left = 0 top = 0 width = 300%-2672 height = 100%
+            + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                    + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                        + canvas { left = 0 top = 0 width = 300%-2672 height = 700%-7620
+                            + canvas { left = 0 top = 0 width = 50%+583 height = 100%
+                                + boot_menu {
+                                    left = 100%-1251
+                                    top = 43%-320
+                                    width = 1251
+                                    height = 637
+                                    item_font = "GNU Unifont Regular 16"
+                                    selected_item_pixmap_style = "pill175_*.png"
+                                    item_height = 281
+                                    item_spacing = -103
+                                    item_padding = 0
+                                    icon_width = 980
+                                    icon_height = 112
+                                    item_icon_space = 10000
+                                    scrollbar = false
+                                    scrollbar_left_pad = 0
+                                }
+                            }
+                            + boot_menu {
+                                left = 50%-546
+                                top = 100%-105
+                                width = 1061
+                                height = 105
+                                item_font = "GNU Unifont Regular 16"
+                                selected_item_pixmap_style = "keys175_*.png"
+                                item_height = 77
+                                item_spacing = 0
+                                item_padding = 0
+                                icon_width = 1
+                                icon_height = 1
+                                item_icon_space = 10000
+                                scrollbar = false
+                                scrollbar_left_pad = 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+# 627 lines and more, 480 to 782 columns
++ canvas { left = 0 top = 0 width = 790 height = 700%-3762
+    + canvas { left = 0 top = 0 width = -4100%+32844 height = 700%-3762
+        + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+            + canvas { left = 0 top = 0 width = 4100%-19200 height = 700%-3762
+                + canvas { left = 0 top = 0 width = 50%+188 height = 100%
+                    + boot_menu {
+                        left = 100%-379
+                        top = 43%-115
+                        width = 379
+                        height = 228
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "pill50_*.png"
+                        item_height = 126
+                        item_spacing = -75
+                        item_padding = 0
+                        icon_width = 280
+                        icon_height = 32
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+                + boot_menu {
+                    left = 50%-252
+                    top = 100%-42
+                    width = 473
+                    height = 42
+                    item_font = "GNU Unifont Regular 16"
+                    selected_item_pixmap_style = "keys75_*.png"
+                    item_height = 33
+                    item_spacing = 0
+                    item_padding = 0
+                    icon_width = 1
+                    icon_height = 1
+                    item_icon_space = 10000
+                    scrollbar = false
+                    scrollbar_left_pad = 0
+                }
+            }
+        }
+    }
+}
+
+# 1270 lines and more, 790 to 1314 columns
++ canvas { left = 0 top = 0 width = 1336 height = 100%
+    + canvas { left = 0 top = 0 width = -2400%+32850 height = 700%-7620
+        + canvas { left = 0 top = 0 width = 2400%-18170 height = 700%-7620
+            + canvas { left = 0 top = 0 width = 2400%-18170 height = 700%-7620
+                + canvas { left = 0 top = 0 width = 2400%-18170 height = 700%-7620
+                    + canvas { left = 0 top = 0 width = 50%+346 height = 100%
+                        + boot_menu {
+                            left = 100%-728
+                            top = 43%-198
+                            width = 728
+                            height = 392
+                            item_font = "GNU Unifont Regular 16"
+                            selected_item_pixmap_style = "pill100_*.png"
+                            item_height = 188
+                            item_spacing = -86
+                            item_padding = 0
+                            icon_width = 560
+                            icon_height = 64
+                            item_icon_space = 10000
+                            scrollbar = false
+                            scrollbar_left_pad = 0
+                        }
+                    }
+                    + boot_menu {
+                        left = 50%-326
+                        top = 100%-60
+                        width = 620
+                        height = 60
+                        item_font = "GNU Unifont Regular 16"
+                        selected_item_pixmap_style = "keys100_*.png"
+                        item_height = 44
+                        item_spacing = 0
+                        item_padding = 0
+                        icon_width = 1
+                        icon_height = 1
+                        item_icon_space = 10000
+                        scrollbar = false
+                        scrollbar_left_pad = 0
+                    }
+                }
+            }
+        }
+    }
+}

@@ -121,6 +121,9 @@ pub fn confirm_by(c: &plan::Disk) -> (String, bool) {
             let v: Vec<char> = x.chars().filter(|c| !c.is_whitespace()).collect();
             (v[v.len().saturating_sub(SERIAL_TAIL)..].iter().collect(), true)
         }
+        // DECISION(no-serial-confirmation): a disk without a serial of its own is confirmed by its
+        // size and kernel name. Alternative: size and model, as rescue-screens.md says, or a plain
+        // yes. Default, not asked.
         None => (format!("{} {}", gb(c.size_bytes), Clean::line(&c.node, NODE_MAX).as_str()), false),
     }
 }
@@ -988,6 +991,8 @@ impl App {
         // A LUKS2 volume whose metadata the backup couldn't read: made with
         // cryptsetup's defaults on a yes, and not asked again.
         let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
+        // DECISION(only-confirmed-disks): a plan that would touch a disk that wasn't chosen stops
+        // until that disk is unplugged. Alternative: offer to go on. User, 2026-12-09.
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             // Its way on is a disk unplugged (or one pulled by mistake):
             // whatever its answer, every confirmation is typed again.
@@ -1031,6 +1036,8 @@ impl App {
                 s::LEFT_OUT_TODO.to_string()
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
+            } else if fs.is_some() && !x.partitions.is_empty() {
+                s::MD_PARTITIONS_TODO.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
@@ -1124,7 +1131,7 @@ impl App {
     fn only_copy_question(&mut self, ui: &mut dyn Ui, x: &plan::Problem, dev: &str) -> Go {
         let (title, text, yes) = self.accept_empty_words(x, dev);
         let g = self.accept_empty(ui, dev.to_string(), title, &text, yes);
-        if !plan::Lack::of(x).empties() && self.accept_empty.iter().any(|d| d == dev) {
+        if (!plan::Lack::of(x).empties() || !x.partitions.is_empty()) && self.accept_empty.iter().any(|d| d == dev) {
             self.accept_empty_part.push(dev.to_string());
         }
         g
@@ -1154,6 +1161,11 @@ impl App {
         if let Some(things) = x.left_out.as_deref().filter(|_| x.code == "only_copy") {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
+        } else if !x.partitions.is_empty() {
+            let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
+            let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref());
+            (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();
             let pool = (x.code == "zfs_stale_pool").then(|| s::old_pool(word(&x.pool).as_deref(), word(&x.guid).as_deref()));

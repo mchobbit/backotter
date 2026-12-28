@@ -1349,6 +1349,140 @@ st "not done       (missing: md0, pool zroot)" "not done       (not made yet: zr
 chk "rescue_status_exported: an array missing beside the pool, its dataset only: a note" rescue_status_exported "$T/st.txt"
 chk "ht1-bsd.sh: the rescue status check calls it for format alone" eval 'grep -qF "if [[ \$st == format ]] && rescue_status_exported \"\$sf\"; then" "$BSD"'
 
+# ---- MidnightBSD, HT_GUEST_DIR, and compare/freebsd/rescue.sh ----------
+# The drivers' own lines, taken out as the functions above are: ht1.sh's dispatch, ht1-bsd.sh's
+# platforms and its HT_GUEST_DIR block, with bash's exec a function that says what it would run.
+
+HT1=$HERE/ht1.sh
+sed -n '/^# Systems other than Linux have their own driver/,/^esac$/p' "$HT1" > "$T/dispatch.sh"
+goes() { G=$1 RUN=r1 bash -c 'f=$1; shift; exec() { echo "${1##*/} ${*:2}"; exit 0; }; . "$f"; echo linux' "$HT1" "$T/dispatch.sh" verify; }
+chk "ht1.sh: both MidnightBSD guests go to ht1-bsd.sh, with their arguments" \
+    eval '[[ $(goes midnightbsd41) == "ht1-bsd.sh midnightbsd41 r1 verify" && $(goes midnightbsd41-zfs) == "ht1-bsd.sh midnightbsd41-zfs r1 verify" ]]'
+chk "ht1.sh: the others go where they went" \
+    eval '[[ $(goes freebsd15) == "ht1-bsd.sh freebsd15 r1 verify" && $(goes haiku6) == "ht1-bsd.sh haiku6 r1 verify" && $(goes debian13) == linux ]]'
+
+sed -n '/^SERVICE_STATE=/,/^esac$/p' "$BSD" > "$T/platforms.sh"
+plat() { G=$1 bash -uc '. "$1"; echo "$PLAT|$RG|$DISK|$RAWSFX|$BOOTSTATE|${ATTR_KINDS[*]}"' - "$T/platforms.sh" 2>&1; }
+chk "ht1-bsd.sh: MidnightBSD is run as FreeBSD is, in freebsd15-ufs" \
+    eval '[[ $(plat midnightbsd41) == "freebsd|freebsd15-ufs|vtbd||"*"|acl user system" && $(plat midnightbsd41) == "$(plat freebsd15)" && $(plat midnightbsd41-zfs) == "$(plat freebsd15)" ]]'
+chk "ht1-bsd.sh: a name of none is still refused" eval '[[ $(plat plan9) == "ht1-bsd: no rescuer for plan9 yet" ]]'
+
+sed -n '/^gdir=\$W/p; /^# t2-only: guest-dir$/,/^# t2-only-end$/p' "$BSD" > "$T/guestdir.sh"
+gd() { # GUEST HT_GUEST_DIR
+    G=$1 HT_GUEST_DIR=$2 W=/w bash -uc 'ht_note() { echo "note: $*"; }; . "$1"; echo "$gdir $gkey"' - "$T/guestdir.sh" 2>&1; }
+mkdir -p "$T/vms/midnightbsd41-zfs" "$T/vms/nokey" "$T/vms/noimg"
+touch "$T"/vms/midnightbsd41-zfs/{midnightbsd41.qcow2,id_ed25519} "$T/vms/nokey/nokey.qcow2" "$T/vms/noimg/id_ed25519"
+chk "HT_GUEST_DIR: unset, the guest is in vms, with no note" eval '[[ $(gd freebsd15 "") == "/w/vms/freebsd15 /w/vms/freebsd15/id_ed25519" ]]'
+chk "HT_GUEST_DIR: a folder named after the guest, its image under another name, a slash at the end" \
+    eval '[[ $(gd midnightbsd41-zfs "$T/vms/midnightbsd41-zfs/" | tail -n 1) == "$T/vms/midnightbsd41-zfs $T/vms/midnightbsd41-zfs/id_ed25519" ]]'
+chk "  and the report's note says so" eval 'grep -qxF "note: set for debugging or tests: HT_GUEST_DIR=$T/vms/midnightbsd41-zfs" <<<"$(gd midnightbsd41-zfs "$T/vms/midnightbsd41-zfs")"'
+gdno() { local o; o=$(gd "$@") && return 1; [[ $o == "ht1-bsd: HT_GUEST_DIR=$2: an absolute path"* ]]; }
+chk "HT_GUEST_DIR: another guest's folder is refused" gdno midnightbsd41 "$T/vms/midnightbsd41-zfs"
+chk "HT_GUEST_DIR: a folder with no key, or no image, is refused" eval 'gdno nokey "$T/vms/nokey" && gdno noimg "$T/vms/noimg"'
+chk "HT_GUEST_DIR: a relative path is refused" eval '(cd "$T/vms" && gdno midnightbsd41-zfs midnightbsd41-zfs)'
+
+# The layouts of the two guests' real dumps (2026-12-27), shortened.
+mk_mnbsd() { # FILE ufs|zfs
+    python3 - "$@" <<'PY'
+import json, sys
+out, kind = sys.argv[1:]
+B, S, Z, U = "85d5e45e-237c-", "85d5e45b-237c-", "85d5e45d-237c-", "0394ef8b-237e-"
+types = [S, B, U] if kind == "ufs" else [B, S, Z]
+root = {"type": "ufs", "usage": "filesystem"} if kind == "ufs" else {"type": "zfs_member", "usage": "filesystem", "pool_name": "zroot"}
+sw = "vtbd0p1" if kind == "ufs" else "vtbd0p2"
+fstab = [{"spec": "/dev/" + sw, "file": "none", "type": "swap", "options": "sw", "resolves_to": sw}]
+zfs = {"pools_from_labels": [], "zpool_cache": None, "tools": None}
+if kind == "ufs":
+    fstab.insert(0, {"spec": "/dev/vtbd0p3", "file": "/", "type": "ufs", "options": "rw", "resolves_to": "vtbd0p3"})
+else:
+    zfs["tools"] = {"imported_pools": [{"name": "zroot", "properties": {"guid": "4141", "bootfs": "zroot/ROOT/default"}, "vdevs": {}}],
+                    "datasets": [{"name": "zroot/ROOT/default", "mountpoint": "/", "mounted": "yes", "canmount": "noauto"}]}
+json.dump({"os": {"family": "freebsd", "id": "midnightbsd"}, "storage": {"zfs": zfs, "fstab": fstab,
+    "disks": [{"name": "vtbd0", "size_bytes": 16 << 30, "partitions": [
+        {"name": "vtbd0p%d" % n, "number": n, "type": t + "11e1-b4b3-e89a8f7fc3a7", "content": root if n == 3 else None}
+        for n, t in enumerate(types, 1)]}],
+    "swaps": [{"device": sw, "size_bytes": 2 << 30}]}}, open(out, "w"))
+PY
+}
+mk_mnbsd "$T/mnu.json" ufs; mk_mnbsd "$T/mnz.json" zfs
+# (The cases above left another system's.)
+# shellcheck disable=SC2034
+PLAT=freebsd RN=(vtbd0 vtbd1 vtbd2)
+mount_script "$T/mnu.json" 1 /mnt/src > "$T/mount-mnu.sh" 2>&1
+mount_script "$T/mnz.json" 1 /mnt/src > "$T/mount-mnz.sh" 2>&1
+chk "mount_script: midnightbsd41's UFS root, read-only, and neither its swap nor its boot partition" \
+    eval 'has "$T/mount-mnu.sh" "; mount -r -t ufs /dev/vtbd1p3 /mnt/src\$" && no "$T/mount-mnu.sh" "vtbd1p[12]|geli attach"'
+chk "mount_script: midnightbsd41-zfs's zroot, read-only by its GUID" \
+    eval 'hasx "$T/mount-mnz.sh" "zpool import -f -N -o readonly=on -R /mnt/src 4141" && no "$T/mount-mnz.sh" "vtbd1p[12]|geli attach"'
+chk "mount_script: both parse" eval 'bash -n "$T/mount-mnu.sh" && bash -n "$T/mount-mnz.sh"'
+
+# compare/freebsd/rescue.sh whole, by sh, its fixed paths moved under a directory of the run's
+# own (RS) and every FreeBSD program a stub that logs its command line.  $RS/layout is what
+# gpart shows, "TYPE-SHOWN RAW-GUID" for each partition (the shape as on the guests).
+mkdir -p "$T/rsbin"
+cat > "$T/rsbin/stub" <<'SH'
+#!/bin/sh
+p=${0##*/}; echo "$p $*" >> "$RS/log"
+raw=; case " $* " in *" -rp "*) raw=1 ;; esac
+case "$p $*" in
+"gpart show vtbd2") exit 1 ;;
+"gpart show"*) echo "=>  40  33554352  vtbd1  GPT  (16G)"; n=0
+    while read -r shown guid; do n=$((n + 1)); [ -z "$raw" ] || shown=$guid
+        echo "  $((n * 4096))  1024  vtbd1p$n  $shown  (512K)"; done < "$RS/layout" ;;
+"gpart backup"*) echo "GPT 128"; n=0; while read -r shown guid; do n=$((n + 1)); echo "$n $shown $((n * 4096)) 1024"; done < "$RS/layout" ;;
+"gpart restore"*) cat > "$RS/restored" ;;
+"dumpfs -m"*) echo "newfs -O 2 -U -s 8192 $2 " ;;
+"tunefs -p"*) echo "tunefs: POSIX.1e ACLs: (-a)  enabled" >&2 ;;
+"zdb -l"*) printf "    name: 'zroot'\n        ashift: 12\n" ;;
+"zpool get -H -o property,value all"*) [ -z "${NOFEAT:-}" ] || { printf 'size\t16G\n'; exit 0; }
+    printf 'size\t16G\nfeature@async_destroy\tenabled\nfeature@lz4_compress\tactive\nfeature@zstd_compress\tenabled\nfeature@raidz_expansion\tdisabled\n' ;;
+"zpool get -H -o value bootfs"*) echo zroot/ROOT/default ;;
+"zpool get -H -o value guid"*) echo 777 ;;
+"zfs list -H"*) printf 'zroot\nzroot/ROOT\n' ;;
+"zfs get"*) printf 'zroot\tmountpoint\t%s/mnt/src/zroot\tlocal\n' "$RS" ;;
+esac
+SH
+chmod +x "$T/rsbin/stub"
+for f in gpart dumpfs tunefs newfs mount umount zdb zpool zfs mtree restic; do ln -s stub "$T/rsbin/$f"; done
+rs_run() { # LAYOUT-LINE...: a new RS; its exit in $RS/rc, the commands in $RS/log
+    RS=$(mktemp -d "$T/rs.XXXXXX") || exit 2
+    mkdir -p "$RS/here" "$RS/mnt/src/boot" "$RS/root" "$RS/tmp"
+    sed -e "s#/mnt/#$RS/mnt/#g" -e "s#/root/#$RS/root/#g" -e "s#=/tmp/#=$RS/tmp/#g" "$HERE/../compare/freebsd/rescue.sh" > "$RS/here/rescue.sh"
+    echo : > "$RS/here/torture.sh"
+    echo 'mkdir -p "$2"; for f in acls extattrs hardlinks births sparse; do : > "$2/$f.txt"; done' > "$RS/here/fsmeta.sh"
+    for f in pmbr gptboot gptzfsboot; do echo "own $f" > "$RS/mnt/src/boot/$f"; done
+    printf '%s\n' "$@" > "$RS/layout"
+    RS=$RS PATH=$T/rsbin:$PATH sh "$RS/here/rescue.sh" "$T/rsbin/restic" > "$RS/out" 2>&1; echo $? > "$RS/rc"
+}
+rsok() { [[ $(cat "$RS/rc") == 0 ]] && grep -qx "== done" "$RS/out"; }
+MB=85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7 MS=85d5e45b-237c-11e1-b4b3-e89a8f7fc3a7
+MZ=85d5e45d-237c-11e1-b4b3-e89a8f7fc3a7 MU=0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7
+FB=83bd6b9d-7f41-11dc-be0b-001560b84f0f FU=516e7cb6-6ecf-11d6-8ff8-00022d09712b FZ=516e7cba-6ecf-11d6-8ff8-00022d09712b
+rs_run "!$MS $MS" "!$MB $MB" "!$MU $MU"
+chk "rescue.sh: midnightbsd41, whose types gpart shows as raw GUIDs, goes through" rsok
+chk "  the target gets those types as gpart backup gave them" eval 'grep -q "^2 !$MB " "$RS/restored" && grep -q "^3 !$MU " "$RS/restored"'
+chk "  and pmbr and gptboot from the source's /boot, in its boot partition" \
+    eval 'hasx "$RS/log" "gpart bootcode -b $RS/tmp/bko-rescue-boot/pmbr -p $RS/tmp/bko-rescue-boot/gptboot -i 2 vtbd2" && [[ $(cat "$RS/tmp/bko-rescue-boot/gptboot") == "own gptboot" ]]'
+chk "  and a UFS with the source's settings" eval 'has "$RS/log" "^newfs -O 2 -U -s 8192 /dev/vtbd2p3" && hasx "$RS/log" "tunefs -a enable /dev/vtbd2p3"'
+rs_run "mnbsd-boot $MB" "mnbsd-swap $MS" "mnbsd-zfs ${MZ^^}"
+chk "rescue.sh: midnightbsd41-zfs, whose types gpart names, goes through (a GUID in either case)" rsok
+chk "  gptzfsboot from the source's /boot, partition 1" \
+    hasx "$RS/log" "gpart bootcode -b $RS/tmp/bko-rescue-boot/pmbr -p $RS/tmp/bko-rescue-boot/gptzfsboot -i 1 vtbd2"
+chk "  and a pool with the source's features alone" \
+    has "$RS/log" "^zpool create -f -d -o feature@async_destroy=enabled -o feature@lz4_compress=enabled -o feature@zstd_compress=enabled -o altroot=.* zroot /dev/vtbd2p3\$"
+NOFEAT=1 rs_run "mnbsd-boot $MB" "mnbsd-swap $MS" "mnbsd-zfs $MZ"
+chk "rescue.sh: a MidnightBSD pool whose features can't be read stops it before the target is touched" \
+    eval '[[ $(cat "$RS/rc") == 1 ]] && has "$RS/out" "lists no feature of zroot in use" && no "$RS/log" "gpart restore|bootcode|zpool create"'
+rs_run "freebsd-boot $FB" "freebsd-swap -" "freebsd-zfs $FZ"
+chk "rescue.sh: a FreeBSD ZFS source as before: this system's boot code, and no feature options" \
+    eval 'rsok && hasx "$RS/log" "gpart bootcode -b /boot/pmbr -p /boot/gptzfsboot -i 1 vtbd2" && has "$RS/log" "^zpool create -f -o altroot=" && no "$RS/log" "feature@|show -rp|property,value all" && [[ ! -e $RS/tmp/bko-rescue-boot ]]'
+rs_run "freebsd-boot $FB" "freebsd-ufs $FU"
+chk "rescue.sh: a FreeBSD UFS source as before" \
+    eval 'rsok && hasx "$RS/log" "gpart bootcode -b /boot/pmbr -p /boot/gptboot -i 1 vtbd2" && no "$RS/log" "show -rp"'
+rs_run "efi -" "freebsd-ufs $FU"
+chk "rescue.sh: a source with neither boot partition is refused, nothing written" \
+    eval '[[ $(cat "$RS/rc") == 1 ]] && has "$RS/out" "no freebsd-boot or mnbsd-boot partition" && no "$RS/log" "restore|newfs|bootcode"'
+
 if ((nfail == 0)); then echo "ht1-bsd-test: all $ncase cases ok"; exit 0; fi
 echo "ht1-bsd-test: $nfail of $ncase cases FAIL"
 exit 1

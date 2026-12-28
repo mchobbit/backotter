@@ -14,7 +14,7 @@ use crate::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-mod btrfs;
+pub(crate) mod btrfs;
 mod sources;
 mod zfs;
 
@@ -2134,6 +2134,9 @@ fn devices(
     // an opened LUKS container) is theirs: load would find nothing to make
     // it on, and refuse the layout.
     let on_out = |b: &BlockDev, out: &[String]| {
+        // DECISION(only-disk-leaves-out-stacks): --only-disk also leaves out the RAID, LUKS and
+        // pools that are on left-out disks alone. Alternative: keep them, and load refuses the
+        // layout. User, 2026-12-25.
         crate::load::release::bases(&all, &b.name)
             .iter()
             .all(|d| out.contains(d))
@@ -4939,6 +4942,9 @@ pub fn build_with(
     idle_pool_warnings(sys, None, &out);
     crate::covered::warn(sys, &mountinfo, &layout_mounts, &own_places, &mut out);
     for w in crate::covered::part_warnings(&out) {
+        sys.warn(w);
+    }
+    for w in crate::covered::subvolume_warnings(&out) {
         sys.warn(w);
     }
     out.put("warnings", sys.warnings());

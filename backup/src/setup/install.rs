@@ -619,6 +619,8 @@ mod tests {
         let src = find(&sub, "amd64").unwrap();
         let sbin = tp.join("sbin");
         std::fs::create_dir_all(&sbin).unwrap();
+        // Not the umask's mode: a folder its group can write is refused before.
+        std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(sbin.join(BACKUP), b"#!/bin/sh\n").unwrap();
         let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
         assert!(e.text.contains("isn't a link"), "{e:?}");

@@ -862,6 +862,41 @@ fn names_shortened(v: &Value, fs: &Value) -> (BTreeMap<usize, String>, Vec<Strin
     (found, unclear)
 }
 
+/// A live dump of FreeBSD 14 or later from before `freebsd::real_spec` gives
+/// no device for a mount or an fstab line by a disk's other name
+/// (/dev/nvd0p2): / was on none, and the plan refused the dump.  It is
+/// nda0p2: the kernel gives that name to the disk of that number alone.
+/// Only where the dump itself shows that this kernel had such a name
+/// mounted, with nda0p2 on its disks and no nvd0p2: a dump made from the
+/// rescue stick (another system's numbers) gives every mount its device, so
+/// a line it gives none has none.
+fn lines_by_a_disks_other_name(v: &mut Value) {
+    if crate::other::Family::of_layout(v) != Some(crate::other::Family::FreeBsd) {
+        return;
+    }
+    let own = |v: &Value, e: &Value, name: &str, dev: &str| {
+        let spec = s(e, name).filter(|_| e.get(dev).is_some_and(Value::is_null))?;
+        let given = spec.strip_prefix("/dev/")?;
+        let given = given.strip_suffix(".eli").unwrap_or(given);
+        crate::other::freebsd::own_name(given)
+            .filter(|own| device_in(v, own).is_some() && device_in(v, given).is_none())
+    };
+    let mut mounts = v.arr_at(&["storage", "mounts"]).iter();
+    if !mounts.any(|m| own(v, m, "source", "device").is_some()) {
+        return;
+    }
+    for (list, name, dev) in [("mounts", "source", "device"), ("fstab", "spec", "resolves_to")] {
+        let lines = v.arr_at(&["storage", list]).iter();
+        let found: Vec<_> = lines.map(|e| own(v, e, name, dev)).collect();
+        let lines = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
+        for (e, own) in lines.into_iter().flatten().zip(found) {
+            if let Some(own) = own {
+                e.put(dev, own);
+            }
+        }
+    }
+}
+
 /// Gives the subvolumes that an older dump lists by names `shortened` those of the
 /// mounts, which mount asks for.
 fn names_of_the_mounts(v: &mut Value) {
@@ -1134,6 +1169,7 @@ impl Layout {
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);
+        lines_by_a_disks_other_name(&mut v);
         dracut_for_an_empty_list(&mut v);
         read_only_by_property(&mut v);
         names_of_the_mounts(&mut v);
@@ -1815,6 +1851,9 @@ impl Layout {
                     }
                 },
             };
+            // DECISION(own-tree-pool-disk-stays): a disk with a ZFS pool's label can't be left out;
+            // a pool under an older GPT, or in LUKS, goes with its disks. Alternative: leave it out
+            // where the whole pool goes. Default, not asked.
             if self.label_keeps(d) {
                 problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
                 continue;
@@ -2631,5 +2670,48 @@ mod tests {
                 spans("btrfs filesystem b-split")
             ]
         );
+    }
+
+    /// An older live dump of a system whose fstab has a disk's other name
+    /// (/dev/nvd0p3 for nda0p3) has no device for those lines: load gives
+    /// them the partition where the dump shows the kernel had such a name
+    /// mounted, and nowhere else.
+    #[test]
+    fn an_older_dumps_nvd_lines_get_their_partitions() {
+        // corpus freebsd15 (UFS or ZFS, as it is) with an NVMe disk; its /
+        // line and mount by SPEC, with no device.
+        let dump = |spec: &str, mounted: bool, disk: &str| {
+            let t = include_str!("../../tests/corpus/freebsd15/src.json").replace("vtbd0", disk);
+            let mut v = crate::json::parse(&t).unwrap();
+            for (list, name, dev) in [("mounts", "source", "device"), ("fstab", "spec", "resolves_to")] {
+                let mut e = crate::json::Obj::new()
+                    .set(name, spec)
+                    .set(if list == "mounts" { "target" } else { "file" }, "/data")
+                    .build();
+                let there = list == "mounts" && !mounted;
+                e.put(dev, if there { Value::from(format!("{disk}p1")) } else { Value::Null });
+                v.at_mut(&["storage", list]).and_then(Value::as_array_mut).unwrap().push(e);
+            }
+            let l = Layout::from_json(v).unwrap();
+            let of = |list: &str, dev: &str| s(l.arr(&["storage", list]).last().unwrap(), dev);
+            (of("mounts", "device"), of("fstab", "resolves_to"))
+        };
+        let on = |n: &str| (Some(n.to_string()), Some(n.to_string()));
+        assert_eq!(dump("/dev/nvd0p1", true, "nda0"), on("nda0p1"));
+        assert_eq!(dump("/dev/nvd0p1.eli", true, "nda0"), on("nda0p1"));
+        // Another disk's number, a partition the dump hasn't, a disk that is
+        // no NVMe one, or another name altogether: no guess.
+        for (spec, disk) in [
+            ("/dev/nvd1p1", "nda0"),
+            ("/dev/nvd0p1", "nda1"),
+            ("/dev/nvd0p9", "nda0"),
+            ("/dev/nvd0p1", "ada0"),
+            ("/dev/gpt/nvd0p1", "nda0"),
+        ] {
+            assert_eq!(dump(spec, true, disk), (None, None), "{spec} on {disk}");
+        }
+        // The mount has its device, so the dump knew the names: its line
+        // without one has none.
+        assert_eq!(dump("/dev/nvd0p1", false, "nda0").1, None);
     }
 }

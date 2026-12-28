@@ -209,6 +209,8 @@ pub(crate) fn flags_refs() -> [String; 3] {
 /// running flag" (BackShot1's bs1-restore and bs1-verify read those in the
 /// restored load.log).
 pub(crate) fn flags_cmd(root: &str, dir: &str, shown: &str) -> String {
+    // DECISION(easyos-running-flags): EasyOS's "running" flags are cleared, so the first boot runs
+    // no file system check. Alternative: restore them as they were. User, 2026-12-12.
     let [dt, xt, _] = flags_refs();
     flags_script(root, dir, shown, &dt, &xt)
 }

@@ -780,7 +780,8 @@ fn sizes_json(
             .set("live", s.live)
             .set("seen", s.seen)
             .set("full_bytes", h.full.data)
-            .set("full_disk_bytes", h.full.disk);
+            .set("full_disk_bytes", h.full.disk)
+            .set("has_files", h.files);
         if !s.live {
             o = o
                 .set("adds_bytes", h.adds.data)

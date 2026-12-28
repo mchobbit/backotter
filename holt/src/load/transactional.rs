@@ -1759,8 +1759,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let f = bin.join("btrfs");
         std::fs::write(&f, "#!/bin/sh\n[ \"$1 $2\" = \"subvolume show\" ] && [ -f \"$3/.subvol\" ] || { echo \"ERROR: Not a Btrfs subvolume: $3\" >&2; exit 1; }\nprintf '@\\n\\tName: \\t\\t\\tx\\n\\tSubvolume ID: \\t\\t%s\\n' \"$(cat \"$3/.subvol\")\"\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::testutil::executable(&f);
         format!(
             "{}:{}",
             bin.display(),
@@ -2025,6 +2024,7 @@ mod tests {
                 let named =
                     "#!/bin/sh\ncase $3 in */1/snapshot) echo 'Subvolume ID: 9'; exit ;; esac\n";
                 t.file("/fakebin/btrfs", fake.replacen("#!/bin/sh\n", named, 1));
+                crate::testutil::executable(t.p("/fakebin/btrfs"));
             }
             for (mode, by) in [
                 ("grub", ".snapshots/1/grub-snapshot.cfg"),

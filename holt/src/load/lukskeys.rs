@@ -377,6 +377,9 @@ impl Builder<'_> {
         let c = self.luks_content(name)?;
         let e = c.get("crypttab_key_file").filter(|e| e.get("key_file").and_then(Value::as_str) == Some(k))?;
         let max = slots_of(c.get("version").and_then(Value::as_str).unwrap_or("2"));
+        // DECISION(key-file-slot-as-source): the keyslot of crypttab's or dmcrypt's key file comes
+        // back with its own number and cost. Alternative: cryptsetup's choice of number, and the
+        // cheapest slot's cost. User, 2026-12-15.
         let slot = e
             .get("slot")
             .and_then(Value::as_u64)
@@ -617,6 +620,8 @@ impl Builder<'_> {
             if back == 0 || had <= back + self.keyslots_said(&m, c) {
                 continue;
             }
+            // DECISION(luks-keyslots-note): keyslots that don't come back are only counted in a
+            // note. Alternative: refuse, or ask for each passphrase. User, 2026-12-27.
             let whose: Vec<String> = m
                 .passphrase
                 .map(str::to_string)

@@ -595,6 +595,22 @@ class Older(Compare):
         header[0]["format_id"] = "a" * 16
         self.differs(src, dst, "storage.crypttab.0.key_file_resolved", "storage.crypttab.0.key_file_regular")
 
+    def test_the_size_of_an_orphan_file(self):
+        """A dump of 2026-12-23 hasn't the size of an ext4's orphan file; one
+        with it is held to it."""
+        src, dst = self.restored("solus49", "2026-12-23T20:00:00Z")
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        src["storage"]["sys_tz_minuteswest"] = -60
+        root = [next(p["content"] for p in disk(d)["partitions"] if "orphan_file" in ((p.get("content") or {}).get("features") or [])) for d in (src, dst)]
+        root[1]["orphan_file_blocks"] = 512
+        said = "content.orphan_file_blocks 512"
+        self.same(src, dst, self.LACKS + said)
+        # Dumped days later by the same old bko-holt; then by one of today's.
+        src["generated"] = "2026-12-30T00:00:00Z"
+        self.same(src, dst, self.LACKS + said)
+        root[0]["orphan_file_blocks"] = 2
+        self.differs(src, dst, "storage.disks.0.partitions.2.content.orphan_file_blocks")
+
     def test_what_a_disk_holds_itself(self):
         """A FAT on the disk itself, an MBR with nothing but its code: a dump of
         2026-12-23 has neither's field, and is told by tool.features."""

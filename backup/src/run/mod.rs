@@ -781,6 +781,8 @@ pub(crate) fn open_repository(
     say(&format!("repository {shown} ({})", cfg.id));
     // Before the reads below: they may need the damaged packs.
     if matches!(opening, Opening::Run { .. }) {
+        // DECISION(damaged-repository-stops-runs): a repository marked damaged takes no backup
+        // until `check --repair`. Alternative: go on, with a warning. User, 2026-12-14.
         if let Some(d) = owed::damage(&st.dir, &cfg.id).map_err(|e| failed("state", e))? {
             return Err(Stop::new(
                 Exit::Damaged,
@@ -987,6 +989,8 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rlog,
         &mut |l| rep.say(l),
     )?;
+    // DECISION(busy-system-defers): while a package manager or updater works, the backup is put
+    // off. Alternative: go on, or hold the package manager. User, 2026-12-14.
     let busy = h.busy();
     if !busy.is_empty() {
         return Err(Stop::new(

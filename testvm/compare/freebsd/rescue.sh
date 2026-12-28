@@ -12,6 +12,16 @@
 # one, which names the old pool's GUID: the restored system would log
 # "cannot import" for it at every boot.
 #
+# MidnightBSD has FreeBSD's layout under partition types of its own, which
+# FreeBSD's gpart may know only as raw GUIDs.  The target gets the same types
+# (gpart backup and restore pass an unknown one as !GUID), and boot code from
+# the source's /boot, as FreeBSD's looks for its own types alone.  That can be
+# newer than what is in the source's boot partition: a MidnightBSD upgraded
+# from source has the new files in /boot, and the old release's code in the
+# partition until gpart bootcode is run.  So the target's boot code isn't a
+# copy of the source's, and this doesn't test that one.  Its older ZFS
+# also gets a pool with the source's features, not all of this system's.
+#
 # Usage: rescue.sh BACKUP [RESTORE]
 # BACKUP and RESTORE are restic or BackOtter's rustic; RESTORE defaults to
 # BACKUP.  Results in /root/results: before/ and after/ (fsmeta.sh),
@@ -53,7 +63,19 @@ if gpart show $DST >/dev/null 2>&1; then
 fi
 part() { gpart show -p $SRC | awk -v t="$1" '$4 == t { print $3; exit }'; }
 bootpart=$(part freebsd-boot) ufspart=$(part freebsd-ufs) zfspart=$(part freebsd-zfs)
-[ -n "$bootpart" ] || { echo "rescue: no freebsd-boot partition on $SRC" >&2; exit 1; }
+# Where the target's boot code comes from; for MidnightBSD, OWNBOOT: a copy of
+# the files in the source's /boot (above).
+bootfrom=/boot OWNBOOT=/tmp/bko-rescue-boot
+if [ -z "$bootpart" ]; then
+    rawpart() { gpart show -rp $SRC | awk -v t="$1" 'tolower($4) == t { print $3; exit }'; }
+    bootpart=$(rawpart 85d5e45e-237c-11e1-b4b3-e89a8f7fc3a7)   # mnbsd-boot
+    ufspart=$(rawpart 0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7)    # mnbsd-ufs
+    zfspart=$(rawpart 85d5e45d-237c-11e1-b4b3-e89a8f7fc3a7)    # mnbsd-zfs
+    bootfrom=$OWNBOOT
+fi
+[ -n "$bootpart" ] || { echo "rescue: no freebsd-boot or mnbsd-boot partition on $SRC" >&2; exit 1; }
+# From a pool's "PROPERTY VALUE" lines, the zpool create options for its features.
+pool_features() { awk '$1 ~ /^feature@/ && $2 != "disabled" { printf "-o %s=enabled ", $1 }'; }
 dstpart() { echo "$1" | sed "s/^$SRC/$DST/"; }
 
 mount_zfs() {  # POOL-OR-GUID ALTROOT [readonly]: import and mount every dataset
@@ -103,6 +125,11 @@ else
 fi
 say "source: $kind on $SRC"
 gpart show $SRC
+if [ $bootfrom = $OWNBOOT ]; then
+    rm -rf $OWNBOOT
+    mkdir $OWNBOOT
+    cp /mnt/src/boot/pmbr /mnt/src/boot/gptboot /mnt/src/boot/gptzfsboot $OWNBOOT/
+fi
 
 say "recording the source's metadata"
 sh "$here/fsmeta.sh" /mnt/src $OUT/before
@@ -125,6 +152,13 @@ else
     bootfs=$(zpool get -H -o value bootfs "$pool")
     # The vdev's, from its label: the pool property is 0 ("automatic").
     ashift=$(zdb -l /dev/$zfspart | awk '$1 == "ashift:" { print $2; exit }')
+    features=""
+    if [ $bootfrom != /boot ]; then
+        features=$(zpool get -H -o property,value all "$pool" | pool_features)
+        # With none, -d would make a pool with every feature off.
+        [ -n "$features" ] || { echo "rescue: zpool get lists no feature of $pool in use" >&2; exit 1; }
+        features="-d $features"
+    fi
     export_pool "$pool" force   # read-only, so forcing loses nothing
 fi
 
@@ -132,7 +166,7 @@ say "target: partitions and boot code"
 gpart backup $SRC | gpart restore -F $DST
 bootidx=${bootpart##*p}
 if [ $kind = ufs ]; then
-    gpart bootcode -b /boot/pmbr -p /boot/gptboot -i "$bootidx" $DST
+    gpart bootcode -b $bootfrom/pmbr -p $bootfrom/gptboot -i "$bootidx" $DST
     dst=$(dstpart "$ufspart")
     say "target: $(echo "$newfs_cmd" | sed "s#/dev/$ufspart#/dev/$dst#")"
     $(echo "$newfs_cmd" | sed "s#/dev/$ufspart#/dev/$dst#") >/dev/null
@@ -140,7 +174,7 @@ if [ $kind = ufs ]; then
     echo "$acls" | grep -q 'NFSv4 ACLs: (-N) *enabled' && tunefs -N enable /dev/$dst
     mount /dev/$dst /mnt/dst
 else
-    gpart bootcode -b /boot/pmbr -p /boot/gptzfsboot -i "$bootidx" $DST
+    gpart bootcode -b $bootfrom/pmbr -p $bootfrom/gptzfsboot -i "$bootidx" $DST
     dst=$(dstpart "$zfspart")
     # Local properties, with the import's altroot taken off mountpoints.
     opts() {  # DATASET: -o/-O property=value for its local properties
@@ -150,7 +184,7 @@ else
     }
     say "target: zpool create $pool on $dst, ashift $ashift"
     # shellcheck disable=SC2046
-    zpool create -f -o altroot=/mnt/dst -o cachefile=none -o ashift="$ashift" \
+    zpool create -f $features -o altroot=/mnt/dst -o cachefile=none -o ashift="$ashift" \
         $(opts "$pool" -O) "$pool" /dev/$dst
     dstguid=$(zpool get -H -o value guid "$pool")   # see mount_zfs
     for ds in $datasets; do

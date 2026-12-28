@@ -803,6 +803,9 @@ impl Snap<'_> {
         } else if is_sub(&temp) && a.stays && !is_sub(&place) {
             self.empty_out(&temp, &mut left);
         } else if is_sub(&temp) && drops {
+            // DECISION(failed-snapshot-kept): a snapshot that failed for want of room is deleted;
+            // one that failed otherwise is kept under its temporary name. Alternative: always
+            // delete it. User, 2026-12-25.
             if let Err(e) = self.delete_all(&temp) {
                 left.wrong.push(format!(
                     "{}, in the top level of the btrfs, is NOT complete and must be deleted ({e})",

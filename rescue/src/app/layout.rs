@@ -352,6 +352,9 @@ impl App {
                 // stick's copy, as before.  Unless it should hold one
                 // (open question 22).
                 sys::wipe_file(&out);
+                // DECISION(snapshot-without-layout): a recent backup that lacks its own layout is a
+                // problem screen; an old one gets the stick's copy. Alternative: always offer the
+                // stick's copy, with a warning. User, 2026-11-26.
                 match self.layout_missing(&snap) {
                     Some(what) => Err(self.layout_missing_problem(ui, what)),
                     None => Ok(Own::NoneThere),

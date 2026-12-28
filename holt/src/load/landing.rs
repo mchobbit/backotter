@@ -720,6 +720,9 @@ impl<'a> Builder<'a> {
         let landing = self.landing(ms, &self.tree_globs(ms));
         let mut all: Vec<_> = all.iter().map(covered::over).collect();
         all.retain(|(_, _, views)| !views.iter().any(|v| landing.is_home(v)));
+        // DECISION(files-under-tmpfs): files that were under a tmpfs or an overlay are only warned
+        // of, with where the backup may have them. Alternative: put them back in their place.
+        // User, 2026-12-25.
         self.notes.extend(all.iter().map(|(at, ty, views)| format!(
             "WARNING: the disk's own files in {at} were under {ty} when the source was dumped. What is restored at {at} is what the backup has at {at}: not those files, unless the backup was made without that mount. If the backup has {}, the disk's own files are in it: if they are missing from {at} after the restore, restore them from there by hand",
             views.join(" or ")

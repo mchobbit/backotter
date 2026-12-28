@@ -100,6 +100,16 @@ bko-holt's dump keeps it as an image, adopt and the preflight say so, and
 each verify checks it came back byte for byte; the boot checks then want
 nda0p1 unmounted and in no fstab line.
 
+MidnightBSD (midnightbsd-zfs, midnightbsd-ufs; docs/design/midnightbsd.md,
+G7; named, not in `all`): installed by midnightbsd-bootstrap.sh from
+MIDNIGHTBSD_MEDIA (testvm/midnightbsd/make-dist.sh's sets), its entry
+"MidnightBSD" on \\efi\\midnightbsd\\loader.efi.  A run with one of them is the
+X13 in small: its conf (x13-bsd.conf), its host name, an Intel network port
+(e1000e, em(4)).  The installed system calls the NVMe disk nvd0, the stick
+nda0.  MidnightBSD can neither build nor run the stick's tool root, so a run
+whose first layout is one of these needs --tool-root, a root with its
+BS1-TOOLS manifest.
+
 Everything is written in WORK_DIR (the stage's temporary copy too).  On any
 amd64 KVM host, under `cmp-run.sh --reserve 14 6` from /mnt/bko-ram with a
 --port of its own: `all` with 3 rounds on Chopin, 2026-12-08, took 43 min
@@ -130,14 +140,17 @@ OVMF = "/usr/share/OVMF"
 # driver's MACS), the installer's label.
 SERIAL, LANE, STICK, NEVER = "BKOBSDNVME01", "BKOBSDLANE01", "BKOBSDSTICK1", "012345678921"
 MAC = "00:e0:4c:68:23:c3"
-LAYOUTS = ("zfs", "ufs", "zfs-geli", "zfs-bootpool-geli", "ghostbsd-zfs")
+LAYOUTS = ("zfs", "ufs", "zfs-geli", "zfs-bootpool-geli", "ghostbsd-zfs", "midnightbsd-zfs", "midnightbsd-ufs")
 ALL = ("zfs", "ufs", "zfs-geli")
 B = "/mnt/bs1-backup/backshot1"
 # freebsd-bootstrap.sh's --release: the releases it knows, and its default.
 RELEASES, DEFAULT_RELEASE = ("15.1", "15.2"), "15.2"
 RESCUE_LABEL, OS_LABEL = "BKO rescue", "FreeBSD"
-# The installs' labels: FreeBSD's and GhostBSD's (ghostbsd-bootstrap.sh).
-OS_LABELS = ("FreeBSD", "GhostBSD")
+# The installs' labels: FreeBSD's, GhostBSD's (ghostbsd-bootstrap.sh) and
+# MidnightBSD's (midnightbsd-bootstrap.sh).
+OS_LABELS = ("FreeBSD", "GhostBSD", "MidnightBSD")
+MIDNIGHT = "midnightbsd-"
+MIDNIGHT_VERSION = "4.1.0"
 # GELIBOOT's loader ("GELI Passphrase for disk0p3:"), loader.lua's for
 # geom_eli_passphrase_prompt ("GELI Passphrase:"), the kernel's ("Enter
 # passphrase for nda0p4:").
@@ -200,11 +213,11 @@ def labelled(nv, label):
 
 def os_label(layout):
     """The boot entry's label LAYOUT's install makes."""
-    return "GhostBSD" if layout.startswith("ghostbsd-") else OS_LABEL
+    return "GhostBSD" if layout.startswith("ghostbsd-") else "MidnightBSD" if layout.startswith(MIDNIGHT) else OS_LABEL
 
 
 def os_entries(nv):
-    """The entries labelled FreeBSD or GhostBSD, sorted."""
+    """The entries labelled as one of the installs' (OS_LABELS), sorted."""
     return sorted(n for label in OS_LABELS for n in labelled(nv, label))
 
 
@@ -215,6 +228,18 @@ def media_for(release):
     release's freebsd/media-RELEASE."""
     media = f"{B}/freebsd/media" if release == "15.1" else f"{B}/freebsd/media-{release}"
     return media, f"--release {release} "
+
+
+def midnight_facts(out):
+    """`midnightbsd-version -ku; ls /etc/ssh/ssh_host_*_key; sysctl -n
+    kern.disks` on a MidnightBSD source: (ok, what it says).  Ok if the
+    kernel and the userland are 4.1.0's, the fixed ed25519 key is the only
+    host key and the NVMe disk is nvd0."""
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    vers, keys = lines[:2], [ln.rsplit("/", 1)[-1] for ln in lines[2:-1]]
+    disks = lines[-1].split() if len(lines) > 2 else []
+    ok = vers == [MIDNIGHT_VERSION] * 2 and keys == ["ssh_host_ed25519_key"] and "nvd0" in disks
+    return ok, f"kernel and userland {' '.join(vers) or '?'}; host keys {' '.join(keys) or 'none'}; disks {' '.join(disks) or '?'}"
 
 
 def release_facts(out, release):
@@ -228,27 +253,31 @@ def release_facts(out, release):
     return ok, f"{ver}; host keys {' '.join(keys) or 'none'}"
 
 
-def bootstrap_for(layout, stock_esp=False, release=None):
+def bootstrap_for(layout, stock_esp=False, release=None, host="a100"):
     """How the stick installs LAYOUT: its command, its exit and output
     files, the line that says it ended well, its NVRAM line, and how long
     to wait (seconds).  STOCK_ESP: GhostBSD's ESP as a stock install has it
     (the bootstrap's --stock-esp).  RELEASE: FreeBSD's (DEFAULT_RELEASE
-    unless named)."""
+    unless named).  HOST: the conf's SOURCE_HOST."""
+    if layout.startswith(MIDNIGHT):
+        return {"cmd": f"mdo sh {B}/midnightbsd/midnightbsd-bootstrap.sh {SERIAL} {layout[len(MIDNIGHT):]} {B}/midnightbsd/media {B}/keys {host}",
+                "run": "/var/run/backotter/midnightbsd-install", "ok": "BKO-MIDNIGHTBSD-INSTALL-OK", "label": "MidnightBSD",
+                "name": "midnightbsd-bootstrap.sh", "limit": 2400}
     if layout.startswith("ghostbsd-"):
-        return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys a100"
+        return {"cmd": f"mdo sh {B}/ghostbsd/ghostbsd-bootstrap.sh {SERIAL} {layout[len('ghostbsd-'):]} {B}/ghostbsd/media {B}/keys {host}"
                        + (" --stock-esp" if stock_esp else ""),
                 "run": "/var/run/backotter/ghostbsd-install", "ok": "BKO-GHOSTBSD-INSTALL-OK", "label": "GhostBSD",
                 "name": "ghostbsd-bootstrap.sh", "limit": 3600}
     media, opt = media_for(release or DEFAULT_RELEASE)
-    return {"cmd": f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {opt}{SERIAL} {layout} {media} {B}/keys a100",
+    return {"cmd": f"mdo sh {B}/freebsd/freebsd-bootstrap.sh {opt}{SERIAL} {layout} {media} {B}/keys {host}",
             "run": "/var/run/backotter/freebsd-install", "ok": "BKO-FREEBSD-INSTALL-OK", "label": "FreeBSD",
             "name": "freebsd-bootstrap.sh", "limit": 2400}
 
 
 def deleted_entries(log):
     """The entries a bootstrap's log says it deleted (the last install's,
-    FreeBSD's or GhostBSD's)."""
-    return re.findall(r"deleting Boot([0-9A-F]{4}), the last install's (?:FreeBSD|GhostBSD) entry on nda0", log)
+    any of OS_LABELS)."""
+    return re.findall(rf"deleting Boot([0-9A-F]{{4}}), the last install's (?:{'|'.join(OS_LABELS)}) entry on nda0", log)
 
 
 # GhostBSD's install, as the boot after it shows it: (what, its pattern in
@@ -420,6 +449,9 @@ class Rehearsal:
     def __init__(self, a):
         self.a = a
         self.ghost = any(x.startswith("ghostbsd-") for x in a.layouts)
+        # As freebsd-bootstrap-qemu.sh's: x13-bsd.conf and an Intel port.
+        self.midnight = any(x.startswith(MIDNIGHT) for x in a.layouts)
+        self.host = "x13" if self.midnight else "a100"
         self.w = os.path.abspath(a.work)
         self.k = os.path.join(self.w, "keys")
         self.pw = os.path.join(self.k, "disk-passphrase")
@@ -502,7 +534,7 @@ class Rehearsal:
                "-device", f"usb-storage,bus=ehci.0,drive=stick,serial={STICK}",
                "-drive", f"if=none,id=lane,format=raw,file={self.w}/lane.raw,discard=unmap",
                "-device", f"usb-storage,bus=ehci.0,drive=lane,serial={LANE},id=lanedev0",
-               "-nic", f"user,model=virtio-net-pci,mac={MAC},hostfwd=tcp:127.0.0.1:{self.a.port}-:22",
+               "-nic", f"user,model={'e1000e' if self.midnight else 'virtio-net-pci'},mac={MAC},hostfwd=tcp:127.0.0.1:{self.a.port}-:22",
                "-serial", "stdio"]
         self.qlog = open(os.path.join(self.w, "qemu-lane.log"), "ab")
         self.vm = subprocess.Popen(["python3", CONSOLE_BOOT, self.log_path, self.pw, "--", *cmd],
@@ -636,7 +668,7 @@ class Rehearsal:
     def bootstrap_from_stick(self, layout):
         """On the stick (to-stick'ed from the last layout's system): install
         LAYOUT over it, then boot it by the bootstrap's BootNext."""
-        bs = bootstrap_for(layout, self.a.stock_esp, self.a.release)
+        bs = bootstrap_for(layout, self.a.stock_esp, self.a.release, self.host)
         label = bs["label"]
         before = self.nv("backotter")
         old = os_entries(before) if before else []
@@ -742,7 +774,12 @@ class Rehearsal:
     def source(self, layout, first):
         """adopt, the tool root, stage, preflight, the stand-in's refusals,
         phase1.  The run's name, or None."""
-        if not layout.startswith("ghostbsd-"):
+        if layout.startswith(MIDNIGHT):
+            rc, out = self.on("root", "midnightbsd-version -ku; ls /etc/ssh/ssh_host_*_key; sysctl -n kern.disks", 60)
+            ok, why = midnight_facts(out)
+            if not check(rc == 0 and ok, f"{layout}: MidnightBSD {MIDNIGHT_VERSION}, the fixed host key the only one, the disk nvd0 ({why})"):
+                return None
+        elif not layout.startswith("ghostbsd-"):
             rc, out = self.on("root", "freebsd-version -u; ls /etc/ssh/ssh_host_*_key", 60)
             ok, why = release_facts(out, self.a.release)
             if not check(rc == 0 and ok, f"{layout}: FreeBSD {self.a.release}, the fixed host key the only one ({why})"):
@@ -785,7 +822,9 @@ class Rehearsal:
         m = re.findall(r"^RUN=(\S+)$", out, re.M)
         if not check(rc == 0 and bool(m), f"{layout}: phase1, {m[-1] if m else 'no RUN='}"):
             return None
-        if not layout.startswith("ghostbsd-"):
+        if layout.startswith(MIDNIGHT):
+            check(m[-1].startswith(f"midnightbsd-{MIDNIGHT_VERSION}-"), f"{layout}: the run is named for MidnightBSD {MIDNIGHT_VERSION} ({m[-1]})")
+        elif not layout.startswith("ghostbsd-"):
             check(m[-1].startswith(f"freebsd-{self.a.release}-"), f"{layout}: the run is named for FreeBSD {self.a.release} ({m[-1]})")
         return m[-1]
 
@@ -968,7 +1007,7 @@ class Rehearsal:
             print(f"== freebsd-bootstrap-qemu.sh {a.layouts[0]}: the stick, the lane drive, the first install", flush=True)
             with open(os.path.join(w, "bootstrap-qemu.log"), "w") as f:
                 # A GhostBSD layout later on: its media and sizes from the start.
-                env = dict(os.environ, **({"WITH_GHOSTBSD": "1"} if self.ghost else {}),
+                env = dict(os.environ, **({"WITH_GHOSTBSD": "1"} if self.ghost else {}), **({"WITH_MIDNIGHTBSD": "1"} if self.midnight else {}),
                            **({"GHOSTBSD_STOCK_ESP": "1"} if a.stock_esp else {}), FREEBSD_RELEASE=a.release)
                 r = subprocess.run(["bash", BOOTSTRAP_QEMU, a.layouts[0], a.img, a.media, w, str(a.port)],
                                    stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, env=env)
@@ -1027,7 +1066,7 @@ def main():
     ap.add_argument("img")
     ap.add_argument("media")
     ap.add_argument("work")
-    ap.add_argument("--layouts", default="all", help="zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs, a comma list, or all (zfs,ufs,zfs-geli)")
+    ap.add_argument("--layouts", default="all", help="zfs, ufs, zfs-geli, zfs-bootpool-geli, ghostbsd-zfs, midnightbsd-zfs, midnightbsd-ufs, a comma list, or all (zfs,ufs,zfs-geli)")
     ap.add_argument("--rounds", type=int, default=3, help="restore rounds per layout; 0: the source's steps alone, through phase 1")
     ap.add_argument("--port", type=int, default=22890)
     ap.add_argument("--tool-root", help="a tool root built before (an earlier run's WORK_DIR/tool-root), sent by `backshot1 tools --from`, "
@@ -1049,6 +1088,9 @@ def main():
     if a.layouts[0].startswith("ghostbsd-") and not a.tool_root:
         sys.exit("bs1-qemu-bsd: GhostBSD has no FreeBSD-ports repository to build the stick's tool root from: "
                  "put a FreeBSD layout first (zfs,ghostbsd-zfs), or give --tool-root (an earlier run's WORK_DIR/tool-root)")
+    if a.layouts[0].startswith(MIDNIGHT) and not a.tool_root:
+        sys.exit("bs1-qemu-bsd: MidnightBSD can't build the stick's tool root: "
+                 "put a FreeBSD layout first (zfs,midnightbsd-zfs), or give --tool-root (an earlier run's WORK_DIR/tool-root)")
     a.img, a.media = os.path.abspath(a.img), os.path.abspath(a.media)
     return Rehearsal(a).main()
 

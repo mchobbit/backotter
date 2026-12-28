@@ -2277,6 +2277,9 @@ impl App {
     /// never a run.  `--erase` only when that Review erased them (not Go
     /// on's).
     fn try_again(&mut self, ui: &mut dyn Ui) -> Go {
+        // DECISION(try-again-starts-again): until the confirmed erase has ended, Try again starts
+        // again from the erase, and asks for the disks anew if they changed. Alternative: go on
+        // with the restore that was there. Default, not asked.
         let redo = self.wipe != Wipe::Past;
         // Review's runs read the backup, with secrets that may be gone.
         if redo && self.secrets_wiped {

@@ -168,6 +168,12 @@ bko-holt load layout.json --map vda=/dev/sdb --fit-largest 5   # onto a smaller 
 bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a bigger disk
 ```
 
+`dump` takes every disk it finds, a backup drive or rescue stick that is
+plugged in too, and `load` then wants a disk for each: it refuses before it
+writes anything.  Name the system's own disks with `--only-disk` (or the others
+with `--exclude-disk`) when you make the dump; once the PC is dead it is too
+late for that.
+
 `dump` refuses to run (exit 3) on a system it doesn't support, and `load`
 refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 `VERSION_ID`, or uname's where there's no os-release) is:

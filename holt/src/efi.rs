@@ -15,8 +15,35 @@ const EFIVARS: &str = "/sys/firmware/efi/efivars";
 
 /// A variable's data (without its 4-byte attributes).
 pub(crate) fn var(sys: &Sys, name: &str, vendor: &str) -> Option<Vec<u8>> {
-    let b = sys.read_bytes(&format!("{EFIVARS}/{name}-{vendor}"))?;
-    (b.len() >= 4).then(|| b[4..].to_vec())
+    let file = sys.read_bytes(&format!("{EFIVARS}/{name}-{vendor}"))?;
+    file.get(4..).map(<[u8]>::to_vec)
+}
+
+/// `LoaderEntrySelected`: the entry systemd-boot booted (`crate::sysupdate`).
+pub(crate) fn loader_entry_selected(sys: &Sys) -> Option<String> {
+    var_utf16(sys, "LoaderEntrySelected", LOADER)
+}
+
+/// UTF-16 string variable (systemd's `LoaderInfo` and friends); None when
+/// it's empty.
+fn var_utf16(sys: &Sys, name: &str, vendor: &str) -> Option<String> {
+    let text = utf16le(&var(sys, name, vendor)?);
+    (!text.is_empty()).then_some(text)
+}
+
+/// The first byte of one of UEFI's own variables.
+fn var_u8(sys: &Sys, name: &str) -> Option<u8> {
+    var(sys, name, GLOBAL)?.first().copied()
+}
+
+/// The PARTUUID of the partition that the running system's boot loader was
+/// started from (`LoaderDevicePartUUID`), in lower case.  None in a source the
+/// stick opened: that is the stick's.
+pub(crate) fn loader_device_partuuid(sys: &Sys) -> Option<String> {
+    if sys.offline_source() {
+        return None;
+    }
+    var_utf16(sys, "LoaderDevicePartUUID", LOADER).map(|id| id.to_lowercase())
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -288,31 +315,6 @@ impl LoadOption {
             .map(|p| p.iter().map(Node::text).collect::<Vec<_>>().join("/"))
             .collect()
     }
-}
-
-/// `LoaderEntrySelected`: the entry systemd-boot booted (`crate::sysupdate`).
-pub(crate) fn loader_entry_selected(sys: &Sys) -> Option<String> {
-    var_utf16(sys, "LoaderEntrySelected", LOADER)
-}
-
-/// UTF-16 string variable (systemd's `LoaderInfo` and friends).
-fn var_utf16(sys: &Sys, name: &str, vendor: &str) -> Option<String> {
-    var(sys, name, vendor)
-        .map(|b| utf16le(&b))
-        .filter(|s| !s.is_empty())
-}
-
-fn var_u8(sys: &Sys, name: &str) -> Option<u8> {
-    var(sys, name, GLOBAL).and_then(|b| b.first().copied())
-}
-
-/// The PARTUUID of the partition that the running system's boot loader was
-/// started from (`LoaderDevicePartUUID`), in lower case.  None in a source the
-/// stick opened: that is the stick's.
-pub(crate) fn loader_device_partuuid(sys: &Sys) -> Option<String> {
-    let of = || var_utf16(sys, "LoaderDevicePartUUID", LOADER);
-    let read = (!sys.offline_source()).then(of).flatten();
-    read.map(|s| s.to_lowercase())
 }
 
 pub(crate) fn is_uefi(sys: &Sys) -> bool {

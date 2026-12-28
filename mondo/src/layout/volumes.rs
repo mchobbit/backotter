@@ -228,12 +228,9 @@ pub(super) struct Lv {
     pub slaves: Vec<String>,
 }
 
-fn stale(group: &str, why: &str) -> Refusal {
-    Refusal::new(
-        "lvm_stale",
-        format!("/etc/lvm/backup/{group} isn't the volume group as it was at the backup: {why}"),
-    )
-}
+/// A PV of a file or a device, the first of a run of its extents, and how
+/// many they are.
+type Run = (String, u64, u64);
 
 /// One LV before it has a `dm-N`.
 struct Volume {
@@ -247,13 +244,9 @@ struct Volume {
 impl Volume {
     /// Its devices, each once.
     fn slaves(&self) -> Vec<String> {
-        let mut all: Vec<String> = Vec::new();
-        for (device, _, _) in &self.runs {
-            if !all.contains(device) {
-                all.push(device.clone());
-            }
-        }
-        all
+        let mut once = BTreeSet::new();
+        let devices = self.runs.iter().map(|(device, _, _)| device);
+        devices.filter(|d| once.insert(*d)).cloned().collect()
     }
 }
 
@@ -261,100 +254,95 @@ impl Volume {
 ///
 /// # Errors
 ///
-/// `lvm_segment`, `lvm_stale`, `whole_disk`, or a file that isn't understood.
+/// `records_disagree`, `disk_unreadable`, `whole_disk`, `lvm_segment`,
+/// `lvm_stale`, or a file that isn't understood.
 pub(super) fn plan(work: &mut Work<'_>, groups: &[Group<'_>]) -> Result<(), Refusal> {
+    // autorewritten
     let mut all = Vec::new();
     let mut owner = BTreeMap::new();
     for g in groups {
-        for p in &g.pvs {
-            if let Some(other) = owner.insert(p, &g.name) {
+        for pv in &g.pvs {
+            if let Some(other) = owner.insert(pv, &g.name) {
                 let text = format!(
                     "/dev/{} is a part of the volume group {other} by one record, but of {} by \
                      another",
-                    show(p.as_bytes()),
+                    show(pv.as_bytes()),
                     g.name
                 );
                 return Err(Refusal::new("records_disagree", text));
             }
         }
-        let here = |p: &String| work.part(p).is_some();
-        let disk = |p: &String| split(p).map_or(p.clone(), |s| s.0.to_string());
-        let skipped = |d: &String| work.skipped.contains(d);
         // All its disks go together.
-        if let Some(d) = g.pvs.iter().map(disk).find(skipped) {
-            let of = work.marks.away.get(&d).copied().flatten();
-            work.marks.away.insert(g.name.clone(), of);
+        let mut disks = g.pvs.iter().map(|pv| split(pv).map_or(&pv[..], |s| s.0));
+        if let Some(disk) = disks.find(|d| work.skipped.contains(*d)) {
+            let said = work.marks.away.get(disk).copied().flatten();
+            work.marks.away.insert(g.name.clone(), said);
             continue;
         }
         if g.pvs.is_empty() {
             no_disk(work, g)?;
             continue;
         }
-        if let Some(p) = g.pvs.iter().find(|p| split(p).is_none()) {
-            return Err(whole_disk(
-                &format!("/dev/{p}"),
-                &format!("the volume group {}", g.name),
-            ));
-        }
-        if let Some(p) = g.pvs.iter().find(|p| !here(p)) {
-            return Err(Refusal::new(
-                "disk_unreadable",
-                format!(
-                    "the records name /dev/{} as a part of the volume group {}, but no \
-                     partition table has it",
-                    show(p.as_bytes()),
-                    g.name
-                ),
-            ));
-        }
-        let (value, lvs) = match g.file {
+        on_partitions(work, g)?;
+        let (value, volumes) = match g.file {
             Found::Here(text) => from_file(work, g, text)?,
             Found::Bad(Bad::NotUnderstood(n)) => return Err(n.clone().into()),
             Found::Absent | Found::Bad(Bad::Unreadable { .. }) => made_up(work, g)?,
         };
         work.volumes.groups.push(value);
-        all.extend(lvs);
+        all.extend(volumes);
     }
     number(work, &all);
-    for l in &work.volumes.lvs {
-        let paths = [
-            l.name.clone(),
-            format!("mapper/{}", l.dm_name),
-            format!("{}/{}", l.vg, l.volume),
-        ];
-        let all = paths.into_iter().map(|p| (p, l.name.clone()));
-        work.lv_names.extend(all);
-    }
-    for (k, lv) in work.volumes.lvs.clone().iter().enumerate() {
+    for (k, lv) in work.volumes.lvs.iter().enumerate() {
+        let by_group = format!("{}/{}", lv.vg, lv.volume);
         let path = format!("/storage/dm_devices/{k}/name");
-        work.marks
-            .value(path, Whence::Derived, &format!("{}/{}", lv.vg, lv.volume));
+        work.marks.value(path, Whence::Derived, &by_group);
+        for name in [lv.name.clone(), format!("mapper/{}", lv.dm_name), by_group] {
+            work.lv_names.insert(name, lv.name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Refuses G if one of its PVs is no partition of a disk that is made.
+fn on_partitions(work: &Work<'_>, g: &Group<'_>) -> Result<(), Refusal> {
+    // autorewritten
+    if let Some(pv) = g.pvs.iter().find(|pv| split(pv).is_none()) {
+        let used = format!("the volume group {}", g.name);
+        return Err(whole_disk(&format!("/dev/{pv}"), &used));
+    }
+    if let Some(pv) = g.pvs.iter().find(|pv| work.part(pv).is_none()) {
+        let text = format!(
+            "the records name /dev/{} as a part of the volume group {}, but no partition table \
+             has it",
+            show(pv.as_bytes()),
+            g.name
+        );
+        return Err(Refusal::new("disk_unreadable", text));
     }
     Ok(())
 }
 
 /// A group that no record has a disk of.
 fn no_disk(work: &mut Work<'_>, g: &Group<'_>) -> Result<(), Refusal> {
-    let listed = |t: &VgText| t.group.arr_at(&["physical_volumes"]).first().cloned();
-    if let Some(p) = &g.file.here().and_then(listed) {
-        return Err(lost_pv(g, p));
+    // autorewritten
+    let in_file = g.file.here().map(|t| t.group.arr_at(&["physical_volumes"]));
+    if let Some(pv) = in_file.and_then(<[_]>::first) {
+        return Err(lost_pv(g, pv));
     }
     let facts = work.facts;
-    let on: Vec<&MountRow> = rows(facts).iter().filter(|r| g.has(&r.device)).collect();
-    let mut mounts = on.iter().map(|r| r.mount.as_str());
-    if let Some(m) = mounts.find(|m| refuse::needed(facts, m)) {
-        return Err(Refusal::new(
-            "disk_unreadable",
-            format!(
-                "the records name the volume group {}, with {}, but none says which disks it is on",
-                g.name,
-                show(m.as_bytes())
-            ),
-        ));
+    let on_it: Vec<&MountRow> = rows(facts).iter().filter(|r| g.has(&r.device)).collect();
+    if let Some(row) = on_it.iter().find(|r| refuse::needed(facts, &r.mount)) {
+        let text = format!(
+            "the records name the volume group {}, with {}, but none says which disks it is on",
+            g.name,
+            show(row.mount.as_bytes())
+        );
+        return Err(Refusal::new("disk_unreadable", text));
     }
     let what = format!("the volume group {} isn't made", g.name);
     let why = "no record says which disks it is on, and nothing on it is in the backup";
-    refs::not_made(work, what, why, &on, None);
+    refs::not_made(work, what, why, &on_it, None);
     work.marks.away(&g.name);
     Ok(())
 }
@@ -362,38 +350,77 @@ fn no_disk(work: &mut Work<'_>, g: &Group<'_>) -> Result<(), Refusal> {
 /// `dm-N` as the source had it, where the size alone says which it is; the
 /// rest get the numbers left, in their order.
 fn number(work: &mut Work<'_>, all: &[Volume]) {
+    // autorewritten
     let rows = work.facts.partitions.here().into_iter().flatten();
     let dm: Vec<(u32, u64)> = rows
         .filter_map(|(n, kib)| Some((n.strip_prefix("dm-")?.parse().ok()?, kib.checked_mul(1024)?)))
         .collect();
-    let mut taken: BTreeMap<u32, usize> = BTreeMap::new();
-    for (i, v) in all.iter().enumerate() {
-        let twins = all.iter().filter(|o| o.bytes == v.bytes).count();
-        let mut fits = dm.iter().filter(|(_, b)| *b == v.bytes);
-        if let (1, Some((n, _)), None) = (twins, fits.next(), fits.next()) {
-            taken.entry(*n).or_insert(i);
+    let mut numbered: BTreeMap<u32, &Volume> = BTreeMap::new();
+    let mut rest = Vec::new();
+    for v in all {
+        let as_big = all.iter().filter(|o| o.bytes == v.bytes).count();
+        let mut fits = dm.iter().filter(|(_, bytes)| *bytes == v.bytes);
+        match (as_big, fits.next(), fits.next()) {
+            (1, Some((n, _)), None) if !numbered.contains_key(n) => {
+                numbered.insert(*n, v);
+            }
+            _ => rest.push(v),
         }
     }
-    let have: BTreeSet<usize> = taken.values().copied().collect();
-    let mut free = 0;
-    for i in (0..all.len()).filter(|i| !have.contains(i)) {
-        while taken.contains_key(&free) {
-            free += 1;
-        }
-        taken.insert(free, i);
-    }
-    let lv = |(n, i): (u32, usize)| {
-        let v = &all[i];
-        Lv {
-            name: format!("dm-{n}"),
-            vg: v.vg.clone(),
-            volume: v.lv.clone(),
-            dm_name: dm_name(&v.vg, &v.lv),
-            bytes: v.bytes,
-            slaves: v.slaves(),
-        }
+    let free = (0..).filter(|n| !numbered.contains_key(n));
+    let free: Vec<u32> = free.take(rest.len()).collect();
+    numbered.extend(free.into_iter().zip(rest));
+    let lv = |(n, v): (u32, &Volume)| Lv {
+        name: format!("dm-{n}"),
+        vg: v.vg.clone(),
+        volume: v.lv.clone(),
+        dm_name: dm_name(&v.vg, &v.lv),
+        bytes: v.bytes,
+        slaves: v.slaves(),
     };
-    work.volumes.lvs = taken.into_iter().map(lv).collect();
+    work.volumes.lvs = numbered.into_iter().map(lv).collect();
+}
+
+pub(super) fn whole_disk(device: &str, used: &str) -> Refusal {
+    let device = show(device.as_bytes());
+    let text = format!("{device} is a whole disk without partitions, used for {used}");
+    Refusal::new("whole_disk", text)
+}
+
+/// LVM's own rule for the size of an extent.
+fn extent_size(bytes: u64) -> bool {
+    bytes >= 1024 && (bytes.is_power_of_two() || bytes % (128 << 10) == 0)
+}
+
+/// VOLUMES and their sizes, exactly, and where each lies.
+fn listing(volumes: &[Volume], extent: u64) -> String {
+    // autorewritten
+    let one = |v: &Volume| {
+        let run = |(device, first, count): &Run| {
+            let place = format!("from extent {first} of {device}");
+            if v.runs.len() == 1 {
+                place
+            } else {
+                format!("{count} {place}")
+            }
+        };
+        let runs: Vec<String> = v.runs.iter().map(run).collect();
+        format!(
+            "{} {}, {} extents, {}",
+            v.lv,
+            size(v.bytes),
+            v.bytes / extent.max(1),
+            runs.join(" and ")
+        )
+    };
+    volumes.iter().map(one).collect::<Vec<_>>().join("; ")
+}
+
+fn stale(group: &str, why: &str) -> Refusal {
+    Refusal::new(
+        "lvm_stale",
+        format!("/etc/lvm/backup/{group} isn't the volume group as it was at the backup: {why}"),
+    )
 }
 
 fn number_of(v: &Value, key: &str, group: &str) -> Result<u64, Refusal> {
@@ -405,10 +432,6 @@ fn number_of(v: &Value, key: &str, group: &str) -> Result<u64, Refusal> {
         )
     })
 }
-
-/// A PV of a file or a device, the first of a run of its extents, and how
-/// many they are.
-type Run = (String, u64, u64);
 
 /// The extents an LV's segments take, and how many in all.
 fn extents(lv: &Value, group: &str) -> Result<(Vec<Run>, u64), Refusal> {
@@ -633,16 +656,6 @@ fn lost_pv(g: &Group<'_>, pv: &Value) -> Refusal {
     )
 }
 
-pub(super) fn whole_disk(device: &str, used: &str) -> Refusal {
-    Refusal::new(
-        "whole_disk",
-        format!(
-            "{} is a whole disk without partitions, used for {used}",
-            show(device.as_bytes())
-        ),
-    )
-}
-
 /// PV with `device` after its hint, as holt has it.
 fn with_device(pv: &Value, device: &str) -> Value {
     let mut o = Obj::new();
@@ -711,11 +724,6 @@ fn check_volumes(
         sure = true;
     }
     Ok(sure || volumes.is_empty())
-}
-
-/// LVM's own rule for the size of an extent.
-fn extent_size(bytes: u64) -> bool {
-    bytes >= 1024 && (bytes.is_power_of_two() || bytes % (128 << 10) == 0)
 }
 
 /// An id in LVM's form for NAME.
@@ -830,30 +838,6 @@ fn made_up(work: &mut Work<'_>, g: &Group<'_>) -> Result<(Value, Vec<Volume>), R
         .collect();
     guesses(work, &g.name, (&volumes, &room.join(", ")), extent, &ids);
     Ok((value, volumes))
-}
-
-/// VOLUMES and their sizes, exactly, and where each lies.
-fn listing(volumes: &[Volume], extent: u64) -> String {
-    let one = |v: &Volume| {
-        let n = v.bytes / extent.max(1);
-        let many = v.runs.len() > 1;
-        let run = |(device, first, count): &Run| {
-            let how = if many {
-                format!("{count} ")
-            } else {
-                String::new()
-            };
-            format!("{how}from extent {first} of {device}")
-        };
-        let runs: Vec<String> = v.runs.iter().map(run).collect();
-        format!(
-            "{} {}, {n} extents, {}",
-            v.lv,
-            size(v.bytes),
-            runs.join(" and ")
-        )
-    };
-    volumes.iter().map(one).collect::<Vec<_>>().join("; ")
 }
 
 /// What of GROUP is a guess: how VOLUMES lie, in extents of EXTENT bytes, for

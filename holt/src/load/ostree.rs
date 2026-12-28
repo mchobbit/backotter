@@ -578,90 +578,87 @@ impl Builder<'_> {
     /// Where the restored system's /var is: fstab's /var; else the
     /// physical root's directory the running /var was bound from
     /// (`running_var_in_physical_root`: openKylin's top-level /var); else
-    /// the stateroot's own var, which ostree binds there at boot.
+    /// the stateroot's own var, which ostree binds there at boot.  None,
+    /// with a plan problem, when the stateroot isn't there or isn't a
+    /// directory's name.
     fn ostree_var(&mut self, o: &Value) -> Option<String> {
-        let t = &self.opts.target;
-        if self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .any(|e| e.get("file").and_then(Value::as_str) == Some("/var"))
-        {
-            return Some(format!("{t}/var"));
+        // autorewritten
+        let target = &self.opts.target;
+        let fstab = self.layout.arr(&["storage", "fstab"]);
+        if fstab.iter().any(|e| e.get_str("file") == Some("/var")) {
+            return Some(format!("{target}/var"));
         }
-        if let Some(rel) = running_var_in_physical_root(self.layout) {
-            return Some(format!("{t}{rel}"));
+        if let Some(path) = running_var_in_physical_root(self.layout) {
+            return Some(format!("{target}{path}"));
         }
-        let Some(stateroot) = o
-            .get("stateroot")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| {
-                let deps = o
-                    .get("deployments")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                deps.iter()
-                    .find(|d| d.get("booted") == Some(&Value::Bool(true)))
-                    .or(deps.first())
-                    .and_then(|d| d.get("stateroot"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-        else {
+        let Some(stateroot) = ostree_stateroot(o) else {
             self.problems.push("ostree: neither fstab's /var nor a stateroot in boot.ostree: nowhere to write the restore's log".into());
             return None;
         };
-        if stateroot.is_empty()
-            || matches!(stateroot.as_str(), "." | "..")
-            || stateroot.contains(['/', '\0'])
-        {
+        if matches!(stateroot, "" | "." | "..") || stateroot.contains(['/', '\0']) {
             self.problems.push(format!(
                 "ostree: invalid stateroot {stateroot:?} in boot.ostree"
             ));
             return None;
         }
-        Some(format!("{t}/ostree/deploy/{stateroot}/var"))
+        Some(format!("{target}/ostree/deploy/{stateroot}/var"))
     }
 
     /// The boot stage on ostree (docs/design/bazzite.md, "load").
     pub(crate) fn ostree_boot(&mut self, o: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.ostree_problems(o);
-        let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored physical root, with the repository and the deployments"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "ostree: /boot, the ESP and /ostree are restored verbatim; no initramfs, no grub2-mkconfig, no grub2-install, no chroot";
-        self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        out.push(
-            Cmd::new(&["sh", "-c", &check_script(&t, o.get("boot_loader").and_then(Value::as_str))])
+        let t = &self.opts.target;
+        let verbatim = "ostree: /boot, the ESP and /ostree are restored verbatim; no initramfs, no grub2-mkconfig, no grub2-install, no chroot";
+        self.notes.push(verbatim.into());
+        let check = check_script(t, o.get_str("boot_loader"));
+        let mut out = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: the restored physical root, with the repository and the deployments"
+            )),
+            self.atimes_cmd(t, "if-missing"),
+            Cmd::note(verbatim),
+            Cmd::new(&["sh", "-c", &check])
                 .why("each loader entry's kernel, initramfs and deployment are in the restored tree, by its boot.N")
                 .warns(),
-        );
+        ];
         if self.layout.uefi() && !self.opts.no_nvram {
             out.extend(self.efi_entries());
         }
         if let Some(var) = self.ostree_var(o) {
             // /var's links followed from its parent: the stateroot (or the
             // target, with fstab's /var).
-            let root = var.strip_suffix("/var").unwrap_or(&t);
-            let log = format!("{var}/log/bko-holt");
+            let root = var.strip_suffix("/var").unwrap_or(t);
+            let var_log = format!("{var}/log");
+            let log = format!("{var_log}/bko-holt");
             out.push(log_copy(root, &log).why("this restore's log, on the restored system"));
-            out.push(Cmd::new(&["python3", "-c", LABEL_PY, "security.selinux", &format!("{var}/log"), &log, root]).why("the log's SELinux label: /var/log's (every other file kept its own from the backup; no relabel)"));
+            out.push(
+                Cmd::new(&["python3", "-c", LABEL_PY, "security.selinux", &var_log, &log, root])
+                    .why("the log's SELinux label: /var/log's (every other file kept its own from the backup; no relabel)"),
+            );
         }
         // openKylin's mount points the physical root lacks: unmounted and
         // removed after the atimes step (`boot_tail`'s first), whose
         // listing still has their files.
-        let mut tail = self.boot_tail(&t);
-        let rest = tail.split_off(1.min(tail.len()));
-        out.extend(tail);
+        let mut tail = self.boot_tail(t).into_iter();
+        out.extend(tail.next());
         out.extend(self.ostree_absent_unmount_cmds());
-        out.extend(rest);
+        out.extend(tail);
         out
     }
+}
+
+/// The stateroot boot.ostree names, else its booted deployment's, or its
+/// first one's where none is booted.
+fn ostree_stateroot(o: &Value) -> Option<&str> {
+    o.get_str("stateroot").or_else(|| {
+        let deployments = o.arr_at(&["deployments"]);
+        deployments
+            .iter()
+            .find(|d| d.get_bool("booted") == Some(true))
+            .or(deployments.first())?
+            .get_str("stateroot")
+    })
 }
 
 #[cfg(test)]

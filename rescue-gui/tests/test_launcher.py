@@ -33,7 +33,10 @@ LAUNCHER = HERE.parent / "bko-rescue-gui-x"
 STUBS = {
     "id": 'echo "${FAKE_UID:-0}"',
     "sysctl": '[ "$*" = "-n machdep.bootmethod" ] && echo "${FAKE_BOOT-BIOS}"',
-    "vidcontrol": 'echo "vidcontrol $*" >>"$T/calls"; [ "$1" = -i ] && echo 3; exit 0',
+    # The console on the screen: 3, or what a test wrote to $T/active.
+    "vidcontrol": '''
+if [ "$1" = -i ]; then cat "$T/active" 2>/dev/null || echo 3; else echo "vidcontrol $*" >>"$T/calls"; fi''',
+    "xrefresh": 'echo "xrefresh DISPLAY=$DISPLAY" >>"$T/calls"',
     "xsetroot": 'echo "xsetroot $* DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY" >>"$T/calls"; exit "${FAKE_XSETROOT:-0}"',
     "Xorg": r'''
 echo "Xorg $*" >>"$T/calls"
@@ -136,12 +139,13 @@ class Launch(unittest.TestCase):
         self.calls_file = self.t / "calls"
 
     def start(self, *args, secs="", **env):
-        # The launcher's own name in its argv, as another_runs looks for it.
+        # The launcher's name as $0, which another_runs looks for in ps:
+        # `shift` takes $1 out of the argv that FreeBSD's ps shows.
         code = ('. "$1"; shift; PATH=$T/bin:$PATH; DIR=$T/run/gui; CONSOLE=/dev/null; X_TTY=${FAKE_TTY:-/dev/null}; here=$T/here; '
                 "X_SECS=5 FRAME_SECS=10 RESCUE_SECS=5 KILL_SECS=2 ORPHAN_SECS=1; %s; main \"$@\"" % (secs or ":"))
         e = {"PATH": os.environ["PATH"], "T": str(self.t), "BKO_GUI_X_LIB": "1", "BKO_GUI_PYTHON": sys.executable}
         e.update({k: str(v) for k, v in env.items()})
-        p = subprocess.Popen(["sh", "-c", "umask 022; " + code, "sh", str(LAUNCHER)] + list(args), env=e,
+        p = subprocess.Popen(["sh", "-c", "umask 022; " + code, "bko-rescue-gui-x", str(LAUNCHER)] + list(args), env=e,
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(lambda: (p.poll() is None and p.kill(), p.stdout.close(), p.stderr.close(), p.wait()))
         return p
@@ -205,7 +209,7 @@ class Launch(unittest.TestCase):
         self.assertEqual(self.run_it("--debug", "--rescue", "/x y", "--", "--dry-run", "a b"), 0)
         calls = self.calls()
         d = self.dir
-        self.assertEqual(calls[1], (
+        self.assertEqual(calls[0], (
             "Xorg -displayfd 3 -config {0}/xorg.conf -configdir {0}/xorg.conf.d -logfile {0}/Xorg.log "
             "-auth {0}/cookie -nolisten tcp -noreset -s 0 -dpms -dpi 96 vt9").format(d))
         self.assertIn("xsetroot -solid #1F2937 -cursor_name left_ptr DISPLAY=:7 XAUTHORITY=%s/cookie" % d, calls)
@@ -246,6 +250,20 @@ class Launch(unittest.TestCase):
         with self.assertRaises(OSError) as e:
             os.close(os.open(tty, os.O_WRONLY | os.O_NONBLOCK))
         self.assertEqual(e.exception.errno, errno.ENXIO, "no reader left")
+
+    def test_repaints_after_a_console_switch(self):
+        """Once each time X's terminal is back on the screen, not before."""
+        p = self.start(FAKE_SKIN="time.sleep(30)")
+        self.until(lambda: any(c.startswith("skin umask") for c in self.calls()), "the skin")
+        active = self.t / "active"
+        for i in (1, 2):
+            for vt, n in ((9, i - 1), (1, i - 1), (9, i)):
+                active.with_suffix(".new").write_text("%d\n" % vt)
+                active.with_suffix(".new").rename(active)
+                time.sleep(2.5)
+                self.assertEqual(self.calls().count("xrefresh DISPLAY=:7"), max(n, 0), (i, vt))
+        p.terminate()
+        self.assertEqual(p.wait(20), 143)
 
     # -- refusals, before anything is started
 
@@ -317,7 +335,7 @@ class Launch(unittest.TestCase):
                     FAKE_BOOT=boot, FAKE_SKIN="os.kill(int(open(T + '/run/gui/xorg.pid').read()), 9); sys.exit(1)"), 1)
                 self.assertIn("Xorg ended with status 137 while the skin was running", self.err)
                 calls = [c.split()[0] + c.split()[1] for c in self.calls() if c.startswith(("Xorg", "vidcontrol"))]
-                self.assertEqual(calls, ["vidcontrol-i"] + ["Xorg-displayfd"] * runs + ["XorgTERM"] * (runs - 1) +
+                self.assertEqual(calls, ["Xorg-displayfd"] * runs + ["XorgTERM"] * (runs - 1) +
                                  ["vidcontrol-s"])
 
     def test_stubborn_x_is_killed(self):

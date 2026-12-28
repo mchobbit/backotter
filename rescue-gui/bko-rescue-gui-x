@@ -215,10 +215,23 @@ sys.exit(main())
     echo "$skin" >"$DIR/skin.pid"
 }
 
+# repaint: when a person comes back to X from another console (Alt+F9).
+# scfb doesn't draw X's screen again by itself: it would stay black but for
+# what changes next.  xrefresh makes every client draw its window anew.
+repaint() {
+    now=$(vidcontrol -i active <"$CONSOLE" 2>/dev/null) || return 0
+    if [ "$now" = "${X_VT#vt}" ] && [ "$now" != "$shown" ]; then
+        xrefresh </dev/null >>"$DIR/Xorg.out" 2>&1 &
+    fi
+    shown=$now
+}
+
 # watch_skin: until the skin ends; its exit status in $status.  A skin that
 # outlives X would leave a screen nobody can use: it gets a moment, then TERM.
 watch_skin() {
+    shown=${X_VT#vt}
     while alive "$skin"; do
+        repaint
         if gone "$xorg"; then
             within "$ORPHAN_SECS" gone "$skin" || kill "$skin" 2>/dev/null
             within "$KILL_SECS" gone "$skin" || break
@@ -280,7 +293,7 @@ finish() {
 # another_runs: whether launcher.pid names a launcher that still runs.
 another_runs() {
     other=$(cat "$DIR/launcher.pid" 2>/dev/null) && [ -n "$other" ] && alive "$other" &&
-        ps -o args= -p "$other" | grep -q bko-rescue-gui-x
+        ps -ww -o args= -p "$other" | grep -q bko-rescue-gui-x
 }
 
 main() {

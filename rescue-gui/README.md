@@ -75,8 +75,8 @@ If the screen is black, Ctrl+Alt+F1 shows the text console and Alt+F9 goes
 back.  `BKO_GUI_PYTHON` names another Python than `python3.12`.
 
 It needs these packages: `xorg-server`, `xf86-video-vesa`,
-`xf86-video-scfb`, `xf86-input-libinput` and, for the root window's colour
-and arrow, `xsetroot`.
+`xf86-video-scfb`, `xf86-input-libinput`, `xsetroot` (the root window's
+colour and arrow) and `xrefresh` (draws the screen again after Alt+F9).
 
 ## Layout
 

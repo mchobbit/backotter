@@ -5,7 +5,8 @@
 #   sh /tmp/bko/rescue-gui/bsd-guest.sh [STEP ...]
 #
 # /tmp/bko is a repo-shaped tree (rescue/, holt/src/json.rs,
-# holt/src/bip39-english.txt, testvm/rescue/, rescue-gui/).  STEPs, in this
+# holt/src/bip39-english.txt, holt/src/load/late.rs and exec.rs,
+# testvm/rescue/, rescue-gui/).  STEPs, in this
 # order by default:
 #   pkgs     pkg install -y Python, PySide6 (the guest is thrown away), and
 #            note the versions and the disk they took (pkgs.txt), and
@@ -25,7 +26,7 @@
 # And for the display tests, only when named (bsd-host.sh's `screen`; they
 # want pkgs and build done before them):
 #   xpkgs    pkg install -y Xorg, its vesa, scfb and libinput drivers,
-#            xsetroot and setxkbmap (for the tests alone: xset, xdotool); and
+#            xsetroot, xrefresh and setxkbmap (for the tests alone: xset, xdotool); and
 #            tests/screen-caller.sh on ttyv0, started by getty
 #   launcher the unit tests of bko-rescue-gui-x (no X)
 #   efidisk  /tmp/bko-efi.img: a small GPT disk with this guest's own
@@ -50,7 +51,7 @@ mkdir -p $OUT
 # without which every glyph is a box and every test still passes.
 PKGS=${BSD_PKGS:-python312 py312-pyside6 noto-basic}
 FONTS="Noto Sans|Noto Sans Mono"
-XPKGS="xorg-server xf86-video-vesa xf86-video-scfb xf86-input-libinput xsetroot setxkbmap xset xdotool"
+XPKGS="xorg-server xf86-video-vesa xf86-video-scfb xf86-input-libinput xsetroot xrefresh setxkbmap xset xdotool"
 
 if ! id $U >/dev/null 2>&1; then
     pw useradd $U -m -s /bin/sh >/dev/null
@@ -104,11 +105,14 @@ for step in "$@"; do
                 env ASSUME_ALWAYS_YES=yes pkg install -y $XPKGS &&
                     pkg query '%n %v %sh' $XPKGS &&
                     # getty runs the caller as root's login program, from
-                    # the next time it starts: now, its pid ended.
+                    # the next time it starts: now, by init's own doing at
+                    # the HUP, or once the old one's pid has ended.
+                    old=$(ps -o pid= -t ttyv0 | tr -d ' ') &&
                     printf 'bkoscreen:al=root:lo=%s:tc=Pc:\n' $T/rescue-gui/tests/screen-caller.sh >>/etc/gettytab &&
                     sed -i '' 's|^ttyv0.*|ttyv0 "/usr/libexec/getty bkoscreen" xterm on secure|' /etc/ttys &&
-                    kill -HUP 1 && sleep 1 &&
-                    kill "$(ps -o pid= -t ttyv0 | tr -d ' ')" || rc=1
+                    kill -HUP 1 || rc=1
+                sleep 2
+                [ -e /tmp/bko-x/drawn ] || kill "$old"
                 n=0
                 until [ -e /tmp/bko-x/drawn ] || [ $n -ge 20 ]; do sleep 1; n=$((n + 1)); done
                 ps -axo pid,tty,args | grep 'ttyv\| v0 '

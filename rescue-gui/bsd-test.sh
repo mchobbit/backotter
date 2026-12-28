@@ -59,7 +59,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 rsync -aR --delete --exclude target --exclude __pycache__ \
-    rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui \
+    rescue holt/src/json.rs holt/src/bip39-english.txt holt/src/load/late.rs holt/src/load/exec.rs \
+    testvm/rescue rescue-gui \
     "$host:$wt/"
 rc=0
 ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve $gib 6 \

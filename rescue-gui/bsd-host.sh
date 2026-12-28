@@ -81,7 +81,7 @@ echo "bsd-host: booting $guest ($disk, ${boot[*]}) on port $port"
 VM_IMAGE=$disk VM_IMAGE_KEY=$key vm_boot "$guest" "$port" "$ram/out" "${boot[@]}" --cpus 4 --memory 4096
 T=60 vm_ssh 'freebsd-version; uname -m'
 tar -C "$tree" --exclude=target --exclude=__pycache__ -czf - \
-    rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui |
+    rescue holt/src/json.rs holt/src/bip39-english.txt holt/src/load/late.rs holt/src/load/exec.rs testvm/rescue rescue-gui |
     T=600 vm_ssh 'rm -rf /tmp/bko /tmp/bko-out && mkdir /tmp/bko && cd /tmp/bko && gzip -dc | tar -xf -'
 rc=0
 if [[ $display == no || ${#steps[@]} -gt 0 ]]; then

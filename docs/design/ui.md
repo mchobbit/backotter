@@ -734,8 +734,9 @@ The cargo tests run first, on the same host, as the rescue tests do.
 
 Status: spec, 2026-12-28, at the user's word ("Start BSD step 3"), on
 branch `bko-rescue-gui`.  Built: the skin's side ("The skin's size" below),
-the launcher and the test tools.  The tools were tried in a BIOS guest while
-they were written; what that showed is marked "measured, BIOS guest".
+the launcher and the test tools.  The tools were tried in a guest while they
+were written, under BIOS and UEFI; what that showed is marked "measured,
+BIOS guest" or "UEFI guest" below.  The full, repeated runs come next.
 Steps 1 and 2 were the second Qt binding and the headless tests on
 FreeBSD (`rescue-gui/bsd-test.sh`).
 
@@ -904,6 +905,10 @@ X server can read every key.
   out if the screen goes black after the first frame, which software can't
   detect.  The Linux plan keeps the same door open.  It gives away nothing:
   the image's other consoles are root shells already.  Alt+F9 goes back.
+- **Coming back, X must draw again.**  Under scfb it doesn't by itself
+  (measured, UEFI guest): the screen stays black but for what the skin
+  changes next.  The launcher looks once a second which console is on the
+  screen, and runs `xrefresh` when it is X's again.
 
 **How it ends.**  The launcher runs no reboot and no text UI.  As the
 skin's contract says, it reports by exit code and its caller acts.
@@ -986,6 +991,16 @@ run by the test beside the running skin and real keys sent after it:
    Xorg's default.  A default there would be a trap for someone typing a
    passphrase.
 
+First answers, from the runs made while the tools were written:
+
+1. Yes, in the focused field, without a restart (both guests).
+2. 0.01 to 0.08 s.
+3. Yes.
+4. **Xorg's default** (UEFI guest): what was typed after the new keyboard
+   came was US English again.  Whether the first keyboard kept German wasn't
+   looked at.  Whatever sets the layout later must set it again for a new
+   keyboard.
+
 ##### Tests
 
 All in a throwaway guest on a farm host, through `bsd-test.sh` as now.
@@ -996,7 +1011,7 @@ for the display steps:
 
 | Step | Runs in | What it does |
 |---|---|---|
-| `xpkgs` | guest (`bsd-guest.sh`) | installs xorg-server, the vesa, scfb and libinput drivers, xsetroot and setxkbmap; for the tests only, xset and xdotool (to read the pointer's place, never to type) |
+| `xpkgs` | guest (`bsd-guest.sh`) | installs xorg-server, the vesa, scfb and libinput drivers, xsetroot, xrefresh and setxkbmap; for the tests only, xset and xdotool (to read the pointer's place, never to type) |
 | `launcher` | guest | unit tests of `bko-rescue-gui-x` (`tests/test_launcher.py`), with a fake Xorg and a fake skin: every row of the exit table, the time limits, the cookie file's bytes and mode, the config per driver |
 | `efidisk` | guest | makes the UEFI boot disk (below) and hands it to the host |
 | `screen-bios`, `screen-uefi` | host (`bsd-host.sh`), then the guest | one boot each, driven by `rescue-gui/bsd-screen.py` |

@@ -211,14 +211,11 @@ pub fn volume_json(v: &Volume, hint: Option<KdfHint>) -> Value {
 /// from hw.disknames.  None for any other node, or a DUID no disk has.
 pub fn duid_path(sys: &Sys, node: &str) -> Option<String> {
     let (duid, letter) = duid_node(node)?;
-    let names = disk_names(
-        Family::OpenBsd,
-        &sys.run("sysctl", &["-n", "hw.disknames"])?,
-    );
-    names
+    let listed = sys.run("sysctl", &["-n", "hw.disknames"])?;
+    disk_names(Family::OpenBsd, &listed)
         .into_iter()
-        .find(|(_, d)| d.as_deref() == Some(duid))
-        .map(|(n, _)| format!("/dev/{n}{letter}"))
+        .find(|(_, its_duid)| its_duid.as_deref() == Some(duid))
+        .map(|(disk, _)| format!("/dev/{disk}{letter}"))
 }
 
 /// close's unmount of $m where the tree is on a softraid volume: umount,
@@ -238,11 +235,9 @@ pub const UMOUNT_BUSY: &str = "umount \"$m\" || { o=$(fstat) && ! printf '%s\\n'
 /// names a softraid volume's partitions so, and nothing else.
 pub(crate) fn duid_node(node: &str) -> Option<(&str, &str)> {
     let (duid, letter) = node.split_once('.')?;
-    (duid.len() == 16
-        && duid.bytes().all(|c| c.is_ascii_hexdigit())
-        && letter.len() == 1
-        && letter.bytes().all(|c| c.is_ascii_lowercase()))
-    .then_some((duid, letter))
+    let is_duid = duid.len() == 16 && duid.bytes().all(|c| c.is_ascii_hexdigit());
+    let is_letter = matches!(letter.as_bytes(), [b'a'..=b'z']);
+    (is_duid && is_letter).then_some((duid, letter))
 }
 
 /// Whether a node load made is a softraid volume's partition, which close

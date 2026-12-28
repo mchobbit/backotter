@@ -64,15 +64,14 @@ fn norm(p: &str) -> String {
         .to_string()
 }
 
-/// A slot as boot.transactional records it: its path, ID and number.
+/// A slot as boot.transactional records it: its path, ID and number.  The
+/// default may be a subvolume that is no slot, which has no number.
 fn slot(path: &str, id: Option<u64>) -> Value {
+    let number = crate::load::shared::snapper_slot(path).map(|(_, n)| n);
     Obj::new()
         .set("path", path)
         .set("id", id)
-        .set(
-            "snapshot",
-            crate::load::shared::snapper_slot(path).map(|(_, n)| n),
-        )
+        .set("snapshot", number)
         .build()
 }
 

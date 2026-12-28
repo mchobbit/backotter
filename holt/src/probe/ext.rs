@@ -152,42 +152,62 @@ pub fn orphan_file_too_big(blocks: u64, block_size: u64, ratio: u64) -> bool {
 /// by its inode's size.  None where that can't be read, or isn't one: a dump
 /// goes on without it.
 fn orphan_file_blocks(src: &dyn ByteSource, b: &[u8], block_size: u64) -> Option<u64> {
-    let ino = le32(b, 0x280).checked_sub(1)?;
-    let group = ino.checked_div(le32(b, 40))?;
-    let index = ino.checked_rem(le32(b, 40))?;
-    let incompat = le32(b, 96);
-    let desc = match le16(b, 254) {
-        n if incompat & 0x0080 != 0 && n >= 64 => n,
-        _ => 32,
-    };
-    // The descriptors are in the blocks after the superblock's; with
-    // meta_bg those past its first metablock group are elsewhere.
-    let per_block = block_size.checked_div(u64::from(desc))?;
-    let gdt_block = u64::from(group).checked_div(per_block)?;
-    if incompat & 0x0010 != 0 && gdt_block >= u64::from(le32(b, 260)).max(1) {
-        return None;
-    }
-    let gdt = (SB / block_size).checked_add(1)?.checked_mul(block_size)?;
-    let at = u64::from(group)
-        .checked_mul(u64::from(desc))?
-        .checked_add(gdt)?;
-    let d = src.read_exact_at(at, usize::from(desc))?;
-    let hi = if desc >= 64 { le32(&d, 0x28) } else { 0 };
-    let table = u64::from(hi) << 32 | u64::from(le32(&d, 8));
+    // autorewritten
+    let ino = le32(b, 0x280).checked_sub(1)?; // the first inode is 1, 0 is none
+    let inodes_per_group = le32(b, 40);
+    let group = ino.checked_div(inodes_per_group)?;
+    let index = ino.checked_rem(inodes_per_group)?;
+
+    let table = inode_table(src, b, block_size, group)?;
     let inode_size = match le16(b, 88) {
         n if le32(b, 76) >= 1 && n >= 128 => n,
-        _ => 128,
+        _ => 128, // revision 0 has no other
     };
     let at = u64::from(index)
         .checked_mul(u64::from(inode_size))?
         .checked_add(table.checked_mul(block_size)?)?;
-    let i = src.read_exact_at(at, 128)?;
-    let size = u64::from(le32(&i, 108)) << 32 | u64::from(le32(&i, 4));
-    let regular = le16(&i, 0) & 0xf000 == 0x8000;
-    let whole = size.checked_rem(block_size) == Some(0);
-    (table != 0 && regular && size > 0 && whole)
-        .then(|| size.checked_div(block_size))
-        .flatten()
+    let inode = src.read_exact_at(at, 128)?;
+
+    let regular = le16(&inode, 0) & 0xf000 == 0x8000;
+    let size = in_halves(&inode, 4, 108);
+    let whole_blocks = size.checked_rem(block_size) == Some(0);
+    if table == 0 || !regular || size == 0 || !whole_blocks {
+        return None;
+    }
+    size.checked_div(block_size)
+}
+
+/// The block where the inode table of block group GROUP starts, by the
+/// group's descriptor.  A damaged one may say 0, where no table can be.
+fn inode_table(src: &dyn ByteSource, b: &[u8], block_size: u64, group: u32) -> Option<u64> {
+    // autorewritten
+    let group = u64::from(group);
+    let incompat = le32(b, 96);
+    let (meta_bg, is_64bit) = (incompat & 0x0010 != 0, incompat & 0x0080 != 0);
+    let desc_size = match le16(b, 254) {
+        n if is_64bit && n >= 64 => n,
+        _ => 32,
+    };
+    // The descriptors are in the blocks after the superblock's; with
+    // meta_bg those past its first metablock group are elsewhere.
+    let descs_per_block = block_size.checked_div(u64::from(desc_size))?;
+    let desc_block = group.checked_div(descs_per_block)?;
+    let first_meta_bg = u64::from(le32(b, 260)).max(1);
+    if meta_bg && desc_block >= first_meta_bg {
+        return None;
+    }
+    let descs = block_size.max(2048); // the superblock ends at 2048
+    let at = group
+        .checked_mul(u64::from(desc_size))?
+        .checked_add(descs)?;
+    let desc = src.read_exact_at(at, usize::from(desc_size))?;
+    // One of 32 bytes ends before the high half, which then reads as 0.
+    Some(in_halves(&desc, 8, 0x28))
+}
+
+/// The 64-bit number whose low half is at LOW in B, its high half at HIGH.
+fn in_halves(b: &[u8], low: usize, high: usize) -> u64 {
+    (u64::from(le32(b, high)) << 32) | u64::from(le32(b, low))
 }
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {

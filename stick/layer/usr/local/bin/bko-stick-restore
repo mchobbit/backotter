@@ -54,7 +54,10 @@
 #                         (only_copy), as when the backup was made it was
 #                         mounted nowhere, or something mounted over it hid
 #                         it, or it isn't one of the system's own partitions
-#                         and a backup of that system has only those; one
+#                         and a backup of that system has only those; a ZFS
+#                         pool with a volume (a virtual machine's disk), or a
+#                         dataset that was mounted nowhere (only_copy): DEV is
+#                         its device or name, or that volume or dataset; one
 #                         bko-holt recognises
 #                         nothing on (fs_unrecognised, never /); an LV that
 #                         wasn't active (lv_unread) and a raw volume that
@@ -811,7 +814,8 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, way, partitions (an md array's), and seed_of for a btrfs's seed device (with why
+# its words are chosen, way, partitions (an md array's), datasets and pool (a
+# ZFS pool's, which DEV may name too), and seed_of for a btrfs's seed device (with why
 # only where the backup hasn't the files of what is built on it either; of
 # several btrfs, that why may be of one only);
 # zfs_stale_pool's dev,
@@ -868,6 +872,22 @@ problems = [q for p in problems for q in (p.get("lvs") if isinstance(p.get("lvs"
 for p in problems:
     code = p.get("code")
     dev = p.get("lv") if code in ("lv_unread", "raw_image_missing") else p.get("dev") if code in ("only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported", "boot_area_missing") else None
+    # A ZFS pool, with its volumes and the datasets that nothing mounted: by its
+    # device, its name, or the name of one, which is also for those below that.
+    if code == "only_copy" and isinstance(p.get("datasets"), list):
+        sets = [c(x.get("name"), 256) for x in p["datasets"] if isinstance(x, dict)]
+        pool = c(p.get("pool"), 256)
+        for w in want:
+            mine = sets if w in (dev, pool) else [x for x in sets if (x + "/").startswith(w + "/")]
+            if not mine or w in said:
+                continue
+            less.add(w)
+            them, their, hold = ("them", "their", "they hold") if len(mine) > 1 else ("it", "its", "it holds")
+            on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
+            where = "It isn'"'"'t known whether the pool is still on %s: %s.  This may be" % (on, c(p.get("unread"), 200)) if p.get("unread") else "The pool is on %s now.  It can'"'"'t be told whether that is the old one, or one that an earlier restore made: this may be" % on if p.get("undated") is True else "The pool is on %s now, and that is" % on
+            has = ("mounted nowhere when the backup was made", "mount %s, then back up again, or copy off what %s" % (them, hold)) if c(p.get("way")) else ("a backup has files, not volumes such as a virtual machine'"'"'s disk, nor a dataset that was mounted nowhere", "copy off what %s" % hold)
+            said[w] = "ZFS pool %s has what the backup lacks: %s (%s).  %s %s only copy.  The restore makes %s anew, EMPTY, and without snapshots: what %s is lost.  To keep it, answer no and %s." % (pool, c(", ".join(mine), 2048), has[0], where, their, them, hold, has[1])
+        continue
     if dev not in want or dev in said:
         continue
     ty, mount = c(p.get("type"), 32), c(p.get("mount"))

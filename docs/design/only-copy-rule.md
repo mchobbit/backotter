@@ -1,15 +1,15 @@
-# One rule for what no backup has (design, 2026-12-28; not built)
+# One rule for what no backup has (built 2026-12-28, but for one list)
 
 Decided by the user on 2026-12-28. Measured on the 118 recorded machines in
 `holt/tests/corpus`. Earlier decisions stay (`testvm/list-decisions`).
 
-**Is the general rule simpler than today's code? The rule is; the code is only partly.**
-One list replaces six places that find candidates, and a second copy in
-`accepts_unbacked`. The texts and the look at the target stay: each case needs its own
-words and proof. Expect more lines, not fewer. The gain is that a device kind nobody
-thought of fails a test. The smaller alternative: only steps 2 and 3, on today's code.
-It closes the same known gaps, without that guard. Take it if step 1 turns out bigger
-than planned.
+**What is built.** The rule holds for every kind of device that bko-holt knows (section
+1), ZFS pools included (`load/zfslost.rs`). The one list of section 2 (step 1) isn't
+built. The places that find candidates are 26 functions, 835 lines in four files, and
+they need seven pieces of the plan's own state. So "it reads only the layout" is wrong,
+and moving them would be bigger and riskier than planned. Steps 2 to 4 are built on the
+code as it was. What is missing is the guard: a new kind of device that nobody thought
+of doesn't fail a test.
 
 ## 1. The rule
 
@@ -22,10 +22,10 @@ its disk out. Onto a blank or other disk, a note.
 | In the backup | `backup_sources`, else the mounts (older dumps); a raw volume or raw partition, and a group or pool wholly in those (`in_raw_volumes`, `pool_in_raw_volumes`) |
 | Left out on purpose | mounted on an ordinary system, yet no source (`not_backed_up`); bko-backup's `left_out` has its own question |
 | Snapshots | LVM and btrfs: as today (`is_snapshot`). ZFS: the dump doesn't list them |
-| A ZFS clone with nothing of its own | `origin` is set and `used` is at most 1 MiB: it is a snapshot in all but name |
+| A ZFS clone with nothing of its own | `origin` is set and `used` is at most 1 MiB: it is a snapshot in all but name. A note names it |
 | Swap | content `swap`, `swaps`, crypttab's `swap`; for a ZFS volume also a swap line of fstab or vfstab that names `/dev/zvol/[dsk/]NAME` |
 | illumos' crash dump volume | illumos and the name `POOL/dump`. The dump has no `dumpadm` record, so the name is all there is |
-| Known to be empty | ZFS dataset: `referenced` at most 1 MiB (today's limit; empty ones here have 96 to 196 KiB). btrfs subvolume: `has_files` false. Never a ZFS volume: see 3 |
+| Known to be empty, or as good as | ZFS dataset: `referenced` at most 256 KiB (empty ones on the recorded machines have 24 to 196 KiB). A note names it, as it may hold a few small files: see 6. btrfs subvolume: `has_files` false. Never a ZFS volume: see 3 |
 | Made again by the restore | ESPs left to the boot stage. Ubuntu's `rpool/keystore`, if the dump had it open: load makes the volume, its LUKS and its ext4 again, and `keystores()` writes the pool's new key into it (checked in the code) |
 | A stale md member | `array_runs` |
 | Nothing recognised on it | `content` null (BIOS boot, FreeBSD's swap): not known to hold anything. Beside an own tree `unrecognised` says more, and it is refused, as today. See the question in 6 |
@@ -35,7 +35,7 @@ its disk out. Onto a blank or other disk, a note.
 `raw_image_missing`, `fs_unrecognised`, `zfs_not_imported`, `disk_not_in_backup`,
 `boot_area_missing`, and the btrfs seed question.
 
-## 2. One list, one look
+## 2. One list, one look (not built)
 
 **The list:** `lost::all(layout) -> Vec<Lost>`, in a new `load/lost.rs`. It reads only
 the layout, so it is the same whatever stages run. It goes once over all disks,
@@ -55,7 +55,7 @@ targets that this run wipes and didn't write itself (`wiped`).
 | Goes | Why |
 |---|---|
 | `accepts_unbacked`, `accepts_beside` | become "is it in a `Lost`'s `names`?"; the pool and seed answers stay beside it |
-| `on_a_tied_lv`; the depth in `unmarked_within` | special cases that cause gaps: the first wants an LV, the second looks one layer down |
+| `on_a_tied_lv` (now `on_a_tied_disk`); the depth in `unmarked_within` | special cases that cause gaps: the first wants an LV, the second looks one layer down |
 | `held_now` | becomes `held_of`'s arm for closed containers |
 | the finding in `closed_problems`, `lost_md_partitions`, `lost_lv`, `unbacked`, `covered_notes`, `apart::all` | moves into the walk |
 
@@ -91,7 +91,9 @@ partitions in the backup is lost.
 without a cut-off. `--accept-empty NAME` covers NAME and all below it, so `rpool`
 answers for all, `rpool/data` for the VM disks, and `rpool/data/vm-100-disk-0` for one.
 A device of the pool (`vda3`) also means all, as for `zfs_stale_pool`. What isn't
-covered yet stays refused, by name.
+covered yet stays refused, by name. If a device or an LV has the same name as a pool,
+dataset or volume, the name answers for the device or LV alone; the pool's device does
+for the pool.
 
 **A volume that looks never written:** proxmox9's has `referenced` 57,344 bytes,
 probably overhead. It stays refused, as approved: a VM's EFI settings or TPM state are
@@ -100,31 +102,34 @@ images today (`qubes::raw_volumes`), never ZFS volumes. If that comes, "in the b
 covers it. **Snapshots of volumes** aren't in the dump, so the text says "with their
 snapshots".
 
-**bko-backup** already says of each such volume and unmounted dataset "not in the
-backup: a restore makes it empty" (`coverage.rs`). Add "a restore onto this disk asks
-first". No new check: it would stop every Proxmox backup, and VM disks are for vzdump or
+**bko-backup's layouts** list what isn't in the backup (`storage.left_out`), and that
+question covers each target that isn't blank (left_out.rs). So the pool's question isn't
+asked there too. bko-backup says of each such volume and unmounted dataset "not in the
+backup: a restore makes it empty, and asks first if the disk isn't blank"
+(`coverage.rs`). No new check: it would stop every Proxmox backup, and VM disks are for vzdump or
 Proxmox Backup Server (proxmox.md, non-goals).
 
 ## 4. Texts and fields
 
 The code stays `only_copy`, and all today's `why` values keep their meaning. Two of the
 gaps get today's words (`own_tree`, `unmounted`), the md one `partitions`. A pool's
-problem has `dev` (its first device), `type` `zfs`, `pool`, `guid`, `target`, `undated`
-or `unread`, and two new things:
+problem has `dev` (its first device), `type` `zfs`, `pool`, `guid`, `target`, `way`
+(null with a volume), `undated` or `unread`, and two new things:
 - `why`: `datasets`. An older bko-rescue or stick has words for a `why` it doesn't know
   ("none of its files, or not all of them"), which are true here. With `unmounted` it
   would say that the whole pool comes back empty.
 - `datasets`: a list of `name`, `kind` (`volume`, `filesystem`), `bytes`.
 
-New bko-rescue and stick: one question for each pool, No the default, with the list (it
-scrolls), and `--accept-empty` with `dev`.
+bko-rescue: one question for each pool, No the default, with the list (it scrolls), and
+`--accept-empty` with `dev`. bko-stick-restore says what each name that it was given
+covers.
 
 **Older dumps:** without `backup_sources` the mounts decide; without what was mounted
 (Sculpt's too), nothing is refused, as today; without `vdev_guid`, `undated`.
 
 ## 5. Steps, each with green tests
 
-1. `lost.rs` with today's answers only, compared with today's candidates on all recorded
+1. **Not built.** `lost.rs` with today's answers only, compared with today's candidates on all recorded
    machines and the `not_in_backup` scenarios. Then the old finding and `accepts_*` go.
    No plan changes.
 2. The layouts that get only a note: a mounted plain or md partition on a tied data disk
@@ -135,11 +140,11 @@ scrolls), and `--accept-empty` with `dev`.
    `DECISION(only-copy-rule)` comment.
 
 Tests:
-- **The table:** plain, LUKS, md, md partition, LV, LUKS on LV, md on LV, LUKS on md on
+- **The table** (not built, as it needs step 1's list): plain, LUKS, md, md partition, LV, LUKS on LV, md on LV, LUKS on md on
   LV, ZFS dataset, ZFS volume; each mounted, unmounted and hidden; each on an ordinary
   system, KDE Linux and SteamOS. Each row says "refused", "exempt: why" or "in the
   backup". A kind without a row fails.
-- **Recorded machines:** the list before and after. New: proxmox9, proxmox9-mirror and
+- **Recorded machines** (`not_in_backup/zfs_sets.rs`): the list before and after. New: proxmox9, proxmox9-mirror and
   omnios58 only.
 - **Ways through,** for each new refusal: accepted by each name; disk left out; blank
   target; other disk; earlier restore's; unreadable; later stages only. The commands of
@@ -151,13 +156,24 @@ Tests:
   content that the walk doesn't know is `Lost`.
 - freebsd14's old boot environment (8 KiB of its own, 551 MiB shared) would be refused
   without the clone exemption, which is this design's addition.
-- A dataset with under 1 MiB of files (keys, say) isn't refused, nor noted today.
-- A volume and an LV can have the same name (`data/vm`, group and pool both `data`).
-  Then that name answers for neither; the pool's device does.
+- **A dataset under the limit may hold files.** An empty one has 24 to 196 KiB, so up to
+  some 230 KiB of files (SSH keys, a password store) can be in one that isn't refused.
+  A note names it, on every plan. On an unusual pool (large sectors, a wide raidz) an
+  empty one may have more than 256 KiB: then the restore asks needlessly.
+  *Proposal, not built:* the dump records whether an unmounted dataset holds files.
+  `zdb -d POOL/SET` prints how many objects a dataset has, without mounting it and, it
+  seems, without its key; an empty one has a few that are always there. That number has
+  to be measured on each platform first, as `zdb` isn't made for scripts. The other way
+  is a read-only mount at a private place, which needs the key. With either, "empty" is
+  known, and the limit goes.
+- In a closed LUKS container on md on an LV nothing is refused: the restore doesn't
+  clear it. A closed LUKS container whose header has no `format_id` in the dump (older
+  dumps) has a note alone, as before.
 - Scripts that restore a Proxmox server in place will stop until they accept it.
 
 **Question for the user.** On an ordinary system, a partition whose content bko-holt
 doesn't recognise (BitLocker, ReiserFS) is erased in place without a refusal: only
 beside an own tree does the dump record that something is on it. Should the rule cover
 it? Suggested: not in this change. It needs a new record in the dump, and no recorded
-machine has such a partition.
+machine has such a partition. There is room for it: `unknown` content by name is one more
+kind for `closed_problems` (unbacked.rs) to refuse, looked for as apart.rs `found` does.

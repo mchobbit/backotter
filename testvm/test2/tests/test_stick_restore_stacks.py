@@ -1663,6 +1663,30 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertEqual(w[2], "the LV vg0/scratch wasn't active when the backup's layout was made, so its content isn't in the backup.  It comes back EMPTY.")
         self.assertIn("--accept-empty: sdb2 (ext4", (self.t / "work" / "run.log").read_text())
 
+    def test_a_pool_in_plain_words(self):
+        """only_copy with datasets (the one rule, 2026-12-28): by the pool's device, its
+        name, or that of a volume or dataset, which is also for those below it."""
+        sets = [{"name": n, "kind": k, "bytes": None} for n, k in (("rpool/data/vm-1", "volume"), ("rpool/data/vm-2", "volume"), ("rpool/old", "filesystem"))]
+        pool = {"code": "only_copy", "text": "x", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": None, "pool": "rpool", "guid": "7", "datasets": sets}
+        self.plan(pool)
+        r = self.run_bash(["vda3", "rpool", "rpool/data", "rpool/old", "rpool/dat"], then="accept_empty_words; accept_empty_screen")
+        nor = "a backup has files, not volumes such as a virtual machine's disk, nor a dataset that was mounted nowhere"
+        many = "The pool is on /dev/sdb now, and that is their only copy.  The restore makes them anew, EMPTY, and without snapshots: what they hold is lost.  To keep it, answer no and copy off what they hold."
+        w = self.words(r)
+        self.assertEqual(w[0], f"ZFS pool rpool has what the backup lacks: rpool/data/vm-1, rpool/data/vm-2, rpool/old ({nor}).  {many}", r.stdout + r.stderr)
+        self.assertEqual(w[1], w[0])
+        self.assertEqual(w[2], f"ZFS pool rpool has what the backup lacks: rpool/data/vm-1, rpool/data/vm-2 ({nor}).  {many}")
+        self.assertIn("lacks: rpool/old (", w[3])
+        self.assertIn("what it holds is lost.", w[3])
+        self.assertTrue(w[4].startswith("rpool/dat comes back without the files"), w[4])
+        self.assertIn("Comes back without the files the backup doesn't have (--accept-empty): ZFS pool rpool", r.stdout)
+        self.plan({**pool, "way": "mount it", "datasets": sets[2:], "undated": True})
+        w = self.words(self.run_bash(["vda3"]))
+        self.assertIn("lacks: rpool/old (mounted nowhere when the backup was made).  The pool is on /dev/sdb now.  It can't be told whether that is the old one, or one that an earlier restore made: this may be its only copy.", w[0])
+        self.assertTrue(w[0].endswith("answer no and mount it, then back up again, or copy off what it holds."), w[0])
+        self.plan({**pool, "unread": "sdb1 can't be read"})
+        self.assertIn("It isn't known whether the pool is still on /dev/sdb: sdb1 can't be read.  This may be their only copy.", self.words(self.run_bash(["rpool"]))[0])
+
     def test_a_seed_device_in_plain_words(self):
         """only_copy with seed_of (QA 66), a btrfs's seed device: the backup
         has the files, as the btrfs built on it shows them."""

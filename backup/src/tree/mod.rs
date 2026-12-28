@@ -1898,16 +1898,30 @@ pub(crate) mod tests {
             ("", "", "dm-9", "", "is in use (with dm-9 on it)"),
         ] {
             let mut l = corpus("chimera-zfs");
-            let q = |x: &str| if x.is_empty() { String::new() } else { format!("{x:?}") };
+            let q = |x: &str| {
+                if x.is_empty() {
+                    String::new()
+                } else {
+                    format!("{x:?}")
+                }
+            };
             let one = part(21, DATA, &content(&q(other)), "")
-                .replace(r#""mounted_at": []"#, &format!(r#""mounted_at": [{}]"#, q(at)))
-                .replace(r#""holders": []"#, &format!(r#""holders": [{}]"#, q(holder)));
+                .replace(
+                    r#""mounted_at": []"#,
+                    &format!(r#""mounted_at": [{}]"#, q(at)),
+                )
+                .replace(
+                    r#""holders": []"#,
+                    &format!(r#""holders": [{}]"#, q(holder)),
+                );
             let two = part(22, DATA, &content(""), "");
             add(&mut l, PARTS, &format!("[{one}, {two}]"));
             let both = label("tank", "77", 0, "vda21").replace(r#""vda21""#, r#""vda21", "vda22""#);
             add(&mut l, zfs, &format!("[{both}]"));
             if !swap.is_empty() {
-                l.at_mut(&["storage"]).unwrap().put("swaps", bko_holt::json::parse(swap).unwrap());
+                l.at_mut(&["storage"])
+                    .unwrap()
+                    .put("swaps", bko_holt::json::parse(swap).unwrap());
             }
             let asks = if now.contains(used) {
                 "don't import that pool, which would destroy what vda21 holds now"
@@ -1918,7 +1932,10 @@ pub(crate) mod tests {
                 "ZFS pool tank has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded; vda21, which has its labels, {now}, so a restore would be refused: {asks}: save what vda21 holds, clear those labels (`zpool labelclear -f /dev/vda21`) and make vda21 anew; setup can't leave it out: what vda21 holds now would go with it"
             );
             let (name, guid) = ("tank".into(), "77".into());
-            let before = [LeftOutId::Pool { name, guid }, LeftOutId::Dataset("tank".into())];
+            let before = [
+                LeftOutId::Pool { name, guid },
+                LeftOutId::Dataset("tank".into()),
+            ];
             for lo in [vec![], left(before)] {
                 let view = Setup {
                     left_out: &lo,
@@ -1947,27 +1964,52 @@ pub(crate) mod tests {
         let name = imported[0].get_str("name").unwrap();
         let spare = r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
         for (label, whose) in [
-            (label(name, "77", 0, "vda21"), "that wasn't imported when the dump was made (the imported"),
+            (
+                label(name, "77", 0, "vda21"),
+                "that wasn't imported when the dump was made (the imported",
+            ),
             // (The dump has one record of each pool.)
-            (String::new(), "which was imported without it when the dump was made"),
-            (spare.to_string(), "spare or cache device, but is none of an imported pool"),
+            (
+                String::new(),
+                "which was imported without it when the dump was made",
+            ),
+            (
+                spare.to_string(),
+                "spare or cache device, but is none of an imported pool",
+            ),
         ] {
             let mut l = corpus("chimera-zfs");
             add(&mut l, PARTS, &format!("[{}]", part(21, DATA, xfs, "")));
             if label.is_empty() {
-                add(&mut l, &[zfs, &["0", "member_devices"]].concat(), r#"["vda21"]"#);
+                add(
+                    &mut l,
+                    &[zfs, &["0", "member_devices"]].concat(),
+                    r#"["vda21"]"#,
+                );
             } else {
                 add(&mut l, zfs, &format!("[{label}]"));
             }
-            let id = LeftOutId::Pool { name: name.into(), guid: "77".into() };
+            let id = LeftOutId::Pool {
+                name: name.into(),
+                guid: "77".into(),
+            };
             for lo in [vec![], left([id])] {
                 let view = Setup {
                     left_out: &lo,
                     target_uuid: None,
                 };
-                for e in [plan(&l, &view).map(|_| whose).unwrap_err().text, plan_restorable(&l, &view).map(|_| whose).unwrap_err().text] {
-                    assert!(e.starts_with("vda21 has the label") && e.contains(whose), "{e}");
-                    assert!(e.contains("has the signature of xfs too, so a restore would be refused: "), "{e}");
+                for e in [
+                    plan(&l, &view).map(|_| whose).unwrap_err().text,
+                    plan_restorable(&l, &view).map(|_| whose).unwrap_err().text,
+                ] {
+                    assert!(
+                        e.starts_with("vda21 has the label") && e.contains(whose),
+                        "{e}"
+                    );
+                    assert!(
+                        e.contains("has the signature of xfs too, so a restore would be refused: "),
+                        "{e}"
+                    );
                     assert_eq!(e.matches("a restore would be refused").count(), 1, "{e}");
                 }
             }
@@ -1976,8 +2018,15 @@ pub(crate) mod tests {
             if label.is_empty() {
                 continue;
             }
-            let taken = sources::labels_taken(&l).into_iter().flatten().next().unwrap();
-            l.put("warnings", vec![Value::from(format!("ZFS: {}, and so on", taken.why))]);
+            let taken = sources::labels_taken(&l)
+                .into_iter()
+                .flatten()
+                .next()
+                .unwrap();
+            l.put(
+                "warnings",
+                vec![Value::from(format!("ZFS: {}, and so on", taken.why))],
+            );
             let partuuid = "bc000000-0000-4000-8000-000000000021".into();
             let holds = "zfs_member 77".into();
             let lo = left([LeftOutId::Held { partuuid, holds }]);
@@ -1987,7 +2036,10 @@ pub(crate) mod tests {
             };
             let refused = plan_restorable(&l, &view).err().map(|e| e.text);
             assert_eq!(refused, None, "{whose}");
-            assert!(stored::stored(&l, &view).arr_at(&["warnings"]).is_empty(), "{whose}");
+            assert!(
+                stored::stored(&l, &view).arr_at(&["warnings"]).is_empty(),
+                "{whose}"
+            );
         }
     }
 
@@ -2341,17 +2393,20 @@ pub(crate) mod tests {
             plan(&base, &NONE).unwrap().entries.len() + 1
         );
         let empty = "so not in the backup: a restore makes";
+        let asks = ", and asks first if the disk isn't blank";
         assert_eq!(
             p.said,
             [
-                format!("ZFS dataset zroot/off (canmount=off) isn't mounted, {empty} it empty"),
                 format!(
-                    "ZFS datasets zroot/a, zroot/b (mountpoint=legacy) aren't mounted, {empty} them empty"
+                    "ZFS dataset zroot/off (canmount=off) isn't mounted, {empty} it empty{asks}"
                 ),
                 format!(
-                    "ZFS dataset zroot/received (mountpoint=none) isn't mounted, {empty} it empty"
+                    "ZFS datasets zroot/a, zroot/b (mountpoint=legacy) aren't mounted, {empty} them empty{asks}"
                 ),
-                format!("ZFS volume zroot/shut has no device, {empty} it empty"),
+                format!(
+                    "ZFS dataset zroot/received (mountpoint=none) isn't mounted, {empty} it empty{asks}"
+                ),
+                format!("ZFS volume zroot/shut has no device, {empty} it empty{asks}"),
             ]
         );
         let kept = stored::stored(&l, &NONE);

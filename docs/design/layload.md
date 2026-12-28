@@ -629,8 +629,9 @@ live on.
   (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), where the backup has the
   image of a raw volume beside it; `--leave-out-disk` is the other way there.
   Where the volume group is on that system's own disk too, that way isn't
-  there, and an LV on the data disk whose files were mounted is refused as
-  well (`on_a_tied_lv`; the user, 2026-12-28).
+  there, and what was mounted on the data disk is refused as well: an LV, and
+  on KDE Linux, Tiny Hat and Ubuntu Core a plain partition or an md array too
+  (`on_a_tied_disk`; the user, 2026-12-28).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its
@@ -1443,7 +1444,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   partition of an md array there that nothing had mounted, is refused
   only in a restore in place, until `--accept-empty` names it or
   `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
-  and bko-stick-restore offer both.  So a disk
+  and bko-stick-restore offer both.  The rule behind these, for every kind of
+  device and for a ZFS pool's volumes and unmounted datasets, is in
+  only-copy-rule.md.  So a disk
   with raw volumes alone may be left out too.  Such a pool whose disk can't be left out, as it is on the system's
   own disk, wholly or with one device, is refused until `--accept-empty`
   names one of its devices.  SRC is the layout's name for it (`sdb`, or

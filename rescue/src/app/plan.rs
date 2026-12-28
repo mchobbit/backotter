@@ -459,6 +459,10 @@ pub struct Problem {
     /// `only_copy`'s of an md array: its partitions that nothing mounted, each
     /// with its type, in words (`md0p2 (ext4)`).  The backup may have the others.
     pub partitions: Vec<String>,
+    /// `only_copy`'s of an imported ZFS pool (`pool`): its volumes, and its
+    /// datasets that nothing mounted, by name.  No backup has them.  With a
+    /// volume there is no `way`.
+    pub datasets: Vec<String>,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -514,6 +518,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         undated: p.get_bool("undated") == Some(true),
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         partitions: strs(p, "partitions"),
+        datasets: p.arr_at(&["datasets"]).iter().filter_map(|d| st(d, "name")).collect(),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),

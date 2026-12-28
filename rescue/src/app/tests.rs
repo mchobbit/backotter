@@ -4038,6 +4038,38 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
     }
 }
 
+/// A ZFS pool with what no backup has (`only_copy` with `datasets`, the one rule,
+/// 2026-12-28): one question that names each, and a yes accepts the pool's device.
+#[test]
+fn a_pools_volumes_and_unmounted_datasets_are_erased_only_on_a_yes() {
+    let vm = r#"{"code": "only_copy", "text": "ZFS pool rpool", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": null, "pool": "rpool", "guid": "7", "datasets": [{"name": "rpool/data/vm-100-disk-0", "kind": "volume", "bytes": 57344}]}"#;
+    let old = r#"{"code": "only_copy", "text": "ZFS pool rpool", "dev": "vda3", "target": "sdb", "type": "zfs", "mount": "", "why": "datasets", "way": "mount them", "pool": "rpool", "guid": "7", "datasets": [{"name": "rpool/ROOT/a", "kind": "filesystem", "bytes": 5900000}, {"name": "rpool/ROOT/b", "kind": "filesystem", "bytes": null}], "undated": true}"#;
+    let unread = old.replace(r#""undated": true"#, r#""unread": "sdb1 can't be read at byte 0""#);
+    for (json, todo, says) in [
+        (vm, s::POOL_VOLUMES_TODO, ["This part of ZFS pool rpool is not in the backup: rpool/data/vm-100-disk-0 (", "right now, and that is its only copy.", "say No and copy off what it holds."]),
+        (old, s::POOL_DATASETS_TODO, ["These parts of ZFS pool rpool are not in the backup: rpool/ROOT/a, rpool/ROOT/b (they were mounted nowhere", "or one that an earlier restore made.", "say No and mount them and back up again,"]),
+        (&unread, s::POOL_DATASETS_TODO, ["rpool/ROOT/a, rpool/ROOT/b (they", "It isn't known whether the pool is still on", "This may be their only copy."]),
+    ] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(20), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let q = one_spaced(&ui.flat("Erase what the backup lacks?", 0));
+            for s in says {
+                assert!(q.contains(s), "{s:?}: {q}");
+            }
+            assert!(q.contains("Enter: No | Esc: no"), "{q}");
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert!(help.contains(&one_spaced(todo)), "{help}");
+            let accepted = if yes { vec!["vda3"] } else { vec![] };
+            assert_eq!(t.app.accept_empty, accepted);
+            assert_eq!(t.app.accept_empty_part, accepted);
+        }
+    }
+}
+
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
 /// the files, so the question doesn't say that it has none, but where they
 /// go, and that the device comes back empty.

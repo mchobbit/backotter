@@ -1069,6 +1069,8 @@ impl App {
                 s::LEFT_OUT_TODO.to_string()
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
+            } else if fs.is_some() && !x.datasets.is_empty() {
+                if x.way.is_some() { s::POOL_DATASETS_TODO } else { s::POOL_VOLUMES_TODO }.to_string()
             } else if fs.is_some() && !x.partitions.is_empty() {
                 if lack == plan::Lack::UnmountedApart { s::MD_PARTITIONS_APART_TODO } else { s::MD_PARTITIONS_TODO }.to_string()
             } else if fs.is_some() && x.unread.is_some() {
@@ -1201,6 +1203,11 @@ impl App {
         if let Some(things) = x.left_out.as_deref().filter(|_| x.code == "only_copy") {
             let things = Clean::line(things, cap::PROBLEM);
             (s::LEFT_OUT_TITLE, s::left_out(things.as_str(), &disk().unwrap_or(dev)), s::BTN_ERASE_IT)
+        } else if !x.datasets.is_empty() {
+            let sets = Clean::line(&x.datasets.join(", "), cap::PROBLEM);
+            let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+            let text = s::pool_data(word(&x.pool).as_deref(), sets.as_str(), x.datasets.len() > 1, x.way.is_none(), disk().as_deref(), why.as_deref(), x.undated);
+            (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if !x.partitions.is_empty() {
             let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());

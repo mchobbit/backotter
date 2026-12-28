@@ -81,25 +81,6 @@ impl Builder<'_> {
         (mount.1 == "zfs").then_some(path)
     }
 
-    /// The plan's words on the key file PATH in the restored tree
-    /// (`key_file_in_tree`), which holds WHAT: inside what it opens, or in a
-    /// dataset that isn't encrypted, where the backup has it as any file.
-    pub(crate) fn kept_key(&self, path: &str, what: &str, short: &str) -> String {
-        let on = self
-            .layout
-            .arr(&["storage", "mounts"])
-            .iter()
-            .filter_map(|m| Some((s(m, "target")?, s(m, "source")?)))
-            .filter(|(t, _)| t == "/" || path.starts_with(&format!("{}/", t.trim_end_matches('/'))))
-            .max_by_key(|(t, _)| t.len())
-            .and_then(|(_, ds)| s(&self.dataset(&ds)?, "encryption"));
-        if on.as_deref() == Some("off") {
-            format!(" (the source keeps its {what} in {path}, which isn't encrypted: restore that file from the backup first, and give it)")
-        } else {
-            format!(" (the source keeps its {what} in {path}, inside the encrypted datasets: give that {short})")
-        }
-    }
-
     /// Each encryption root's keylocation as the source's again: it was made
     /// with the key's place here, in the rescue system, where the restored
     /// one would look for it in vain.

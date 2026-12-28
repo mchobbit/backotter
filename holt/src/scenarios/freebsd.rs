@@ -137,11 +137,4 @@ fn a_zfs_keys_place_is_the_sources_again() {
     assert!(check < set && cmds[check].contains(") || :"), "{cmds:?}");
     let b = build("prompt", &key);
     assert!(b.stage(Stage::Boot).iter().any(|c| c.shell().contains("zfs set keylocation=prompt zroot/secret")));
-    // Without the key: where it is, and that the backup has it.
-    let b = build("file:///root/zfs.key", &[]);
-    assert!(
-        b.problems.iter().any(|p| p == "ZFS encryption root zroot/secret: give its new key with --key-file zroot/secret=FILE (the source keeps its raw key in /root/zfs.key, which isn't encrypted: restore that file from the backup first, and give it)"),
-        "{:?}",
-        b.problems
-    );
 }

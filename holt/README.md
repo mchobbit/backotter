@@ -394,8 +394,8 @@ On FreeBSD and MidnightBSD `load` makes no UEFI boot entry in the PC's
 firmware, as it does on Linux.  A PC without an entry for the restored EFI
 partition starts its `EFI/BOOT/BOOTX64.EFI`, which their installers write; if
 the backup has none, the boot stage warns and gives the `efibootmgr` command.
-`load --erase` there also clears the last MiB of the disk and of each old and
-new partition, where ZFS, GELI and GEOM keep labels: without that, an old pool
+`load --erase` there also clears the last MiB of the disk and of each new
+partition, where ZFS, GELI and GEOM keep labels: without that, an old pool
 or an old request for a passphrase came back with the new system.  A ZFS
 encryption root gets its own `keylocation` again; if the key file in the
 backup isn't the key given with `--key-file`, the boot stage warns.

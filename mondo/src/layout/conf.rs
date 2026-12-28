@@ -349,12 +349,12 @@ pub(super) fn uncommented(text: &str) -> String {
 
 /// WORD without the quotes around it, and without a backslash at the end of a line.
 fn bare_word(word: &str) -> Option<(String, Option<String>)> {
-    let trim = |w: &str| w.trim_matches(['"', '\'', '\\']).to_string();
-    let (k, v) = match word.split_once('=') {
-        Some((k, v)) => (trim(k), Some(trim(v))),
-        None => (trim(word), None),
+    let bare = |w: &str| w.trim_matches(['"', '\'', '\\']).to_owned();
+    let (key, value) = match word.split_once('=') {
+        Some((key, value)) => (bare(key), Some(bare(value))),
+        None => (bare(word), None),
     };
-    (!k.is_empty()).then_some((k, v))
+    (!key.is_empty()).then_some((key, value))
 }
 
 /// The words of TEXT, a `legible` command line.
@@ -365,30 +365,40 @@ pub(super) fn bare_words(text: &str) -> Cmdline {
 /// The words of the kernel's command line in TEXT, a `legible` file of GRUB's
 /// settings, in whatever line and form they are there.
 pub(super) fn grub_words(text: &str) -> Cmdline {
+    // autorewritten
     const KEY: &str = "GRUB_CMDLINE_LINUX";
     let mut all = Cmdline::new();
     let mut lines = text.lines();
-    while let Some(l) = lines.next() {
-        let Some(at) = l.find(KEY) else { continue };
-        let mut value = l[at..].to_string();
-        // It goes on after a backslash, and until its quote ends.
-        let open = |v: &str| {
-            let odd = |q: char| v.matches(q).count() % 2 == 1;
-            v.trim_end().ends_with('\\') || odd('"') || odd('\'')
-        };
-        while open(&value) {
-            let Some(next) = lines.next() else { break };
-            value = format!("{} {next}", value.trim_end().trim_end_matches('\\'));
-        }
-        for w in value.split_whitespace() {
+    while let Some(line) = lines.next() {
+        let Some(at) = line.find(KEY) else { continue };
+        let words = whole_setting(&line[at..], &mut lines);
+        all.extend(words.split_whitespace().filter_map(|word| {
             // `GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX`, `...LINUX+=`.
-            let set = w.contains(KEY).then(|| w.split_once('=')).flatten();
-            all.extend(bare_word(
-                set.map_or(w, |(_, v)| v.trim_matches(['"', '\''])),
-            ));
-        }
+            match word.split_once('=') {
+                Some((_, value)) if word.contains(KEY) => bare_word(value),
+                _ => bare_word(word),
+            }
+        }));
     }
     all
+}
+
+/// FIRST and those of the next LINES that go on with it: after a backslash,
+/// and until its quote ends.
+fn whole_setting<'a>(first: &'a str, lines: &mut impl Iterator<Item = &'a str>) -> String {
+    // autorewritten
+    let mut whole = first.to_owned();
+    // Each line is counted once: a hostile file can be one quote without an end.
+    let odd = |line: &str, quote: u8| line.bytes().filter(|&b| b == quote).count() % 2 == 1;
+    let (mut double, mut single) = (odd(first, b'"'), odd(first, b'\''));
+    while double || single || whole.trim_end().ends_with('\\') {
+        let Some(next) = lines.next() else { break };
+        whole.truncate(whole.trim_end().trim_end_matches('\\').len());
+        whole.extend([" ", next]);
+        double ^= odd(next, b'"');
+        single ^= odd(next, b'\'');
+    }
+    whole
 }
 
 /// `BOOTX64.CSV`: file and label of each line.

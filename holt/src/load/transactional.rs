@@ -512,118 +512,198 @@ impl Builder<'_> {
     /// What load doesn't restore on a transactional system (problems), and
     /// what the plan should say (notes).
     fn transactional_problems(&mut self, x: &Value) {
-        let uuid = s(x, "filesystem").unwrap_or_default();
-        let slot = |k: &str| {
-            x.at(&[k, "path"])
-                .and_then(Value::as_str)
-                .map(str::to_string)
+        // autorewritten
+        let uuid = x.get_str("filesystem").unwrap_or_default();
+        let mode = x.get_str("loader_mode").unwrap_or_default();
+        self.unsupported(x, uuid, mode);
+        self.notes.push("transactional-update: nothing is regenerated in a snapshot (no grub2-mkconfig, grub2-install, shim-install, dracut, sdbootutil, relabel of the root, or chroot): the ESP, every slot's /boot and GRUB's or the BLS entries' files are the restored ones, checked instead".into());
+        self.pending_update_note(x);
+        let health = x.get("health_check_state").filter(|v| !v.is_null());
+        self.health_check_notes(health, uuid, mode);
+        if mode == "bls" {
+            self.bls_problems(x, uuid);
+        }
+        self.fde_notes(x);
+
+        let its_state = match health {
+            Some(_) => format!(
+                "{} (its ID, if it changed) and ",
+                crate::transactional::HC_STATE
+            ),
+            None => String::new(),
         };
-        let num = |k: &str| {
-            x.at(&[k, "snapshot"])
-                .and_then(Value::as_u64)
-                .map_or_else(|| "?".to_string(), |n| n.to_string())
-        };
-        match s(x, "etc").as_deref() {
-            Some("subvolume") => {}
-            Some("overlay") => self.problems.push("transactional-update: /etc is an overlay (a system from before transactional-update 5.0, with /var/lib/overlay): bko-holt load restores only systems whose /etc is a subvolume in each snapshot (docs/design/aeon.md, decision 6)".into()),
-            other => self.problems.push(format!("transactional-update: the booted slot has no /etc subvolume nested in it (/etc: {}), which bko-holt load doesn't know how to restore", other.unwrap_or("unknown"))),
+        self.notes.push(format!("transactional-update: what the boot stage writes into the restored root: {its_state}/var/log/bko-holt (this restore's log), both in @/var; nothing in a snapshot or its /etc, whose fstab is the restored one (the target's layout is the source's)"));
+    }
+
+    /// The problems with the system as a whole, whatever its slots hold: its
+    /// /etc, a --reformat, its filesystem UUID, its loader MODE and the
+    /// filesystems that grub.cfg looks for.
+    fn unsupported(&mut self, x: &Value, uuid: &str, mode: &str) {
+        // autorewritten
+        match x.get_str("etc").unwrap_or("unknown") {
+            "subvolume" => {}
+            "overlay" => self.problems.push("transactional-update: /etc is an overlay (a system from before transactional-update 5.0, with /var/lib/overlay): bko-holt load restores only systems whose /etc is a subvolume in each snapshot (docs/design/aeon.md, decision 6)".into()),
+            other => self.problems.push(format!("transactional-update: the booted slot has no /etc subvolume nested in it (/etc: {other}), which bko-holt load doesn't know how to restore")),
         }
         if !self.opts.reformats.is_empty() {
             self.problems.push("transactional-update: --reformat would rewrite /etc/fstab and the kernel command lines inside read-only snapshots, and drop the snapshots that are the system; not supported".into());
         }
-        if self
-            .layout
-            .arr(&["storage", "btrfs"])
-            .iter()
-            .all(|f| s(f, "uuid").as_deref() != Some(uuid.as_str()))
-        {
+        let layout = self.layout;
+        let mut btrfs = layout.arr(&["storage", "btrfs"]).iter();
+        if !btrfs.any(|fs| fs.get_str("uuid") == Some(uuid)) {
             self.problems.push(format!(
                 "transactional-update: the root filesystem {uuid} isn't one of the layout's btrfs"
             ));
         }
-        let mode = s(x, "loader_mode").unwrap_or_default();
-        if !matches!(mode.as_str(), "grub" | "bls") {
+        if !matches!(mode, "grub" | "bls") {
             self.problems.push(format!(
                 "transactional-update: loader mode {mode:?}, not grub or bls"
             ));
         }
-        // The dump's own GRUB config: its searches name filesystems load
-        // keeps (the boot stage checks the restored files again).
-        let kept = self.kept_uuids();
         if mode == "grub" {
-            for u in self
-                .layout
-                .arr(&["boot", "grub", "grub_cfg", "search_uuids"])
-                .iter()
-                .filter_map(Value::as_str)
-            {
+            // The dump's own GRUB config: its searches name filesystems load
+            // keeps (the boot stage checks the restored files again).
+            let kept = self.kept_uuids();
+            let searched = layout.arr(&["boot", "grub", "grub_cfg", "search_uuids"]);
+            for u in searched.iter().filter_map(Value::as_str) {
                 if !kept.contains(&u.to_ascii_lowercase()) {
                     self.problems.push(format!("transactional-update: grub.cfg searches for the filesystem {u}, which no filesystem in the layout has; nothing is regenerated, so the restored GRUB couldn't find it"));
                 }
             }
         }
-        let what = "transactional-update: nothing is regenerated in a snapshot (no grub2-mkconfig, grub2-install, shim-install, dracut, sdbootutil, relabel of the root, or chroot): the ESP, every slot's /boot and GRUB's or the BLS entries' files are the restored ones, checked instead";
-        self.notes.push(what.into());
-        // A pending update: the default isn't the booted slot.
-        if let (Some(b), Some(d)) = (slot("booted"), slot("default")) {
-            if b != d {
-                self.notes.push(format!(
-                    "transactional-update: an update was pending on the source: its default is snapshot {} ({d}), not the booted {} ({b}); the backup's / is {b}, and the restored machine boots {d}, as the source's next boot would have, and health-checker judges it",
-                    num("default"),
-                    num("booted")
-                ));
-            }
-        }
-        if let Some(hc) = x.get("health_check_state").filter(|v| !v.is_null()) {
-            let path = s(hc, "last_working_snapshot");
-            let old = hc
-                .get("last_working_btrfs_id")
-                .and_then(Value::as_u64)
-                .map_or_else(
-                    || s(hc, "last_working_btrfs_id_raw").unwrap_or_else(|| "none".into()),
-                    |n| n.to_string(),
-                );
-            match path.as_deref().map(|p| (p, self.planned_id(&uuid, p))) {
-                Some((p, Some(new))) if new.to_string() == old => self.notes.push(format!(
-                    "health-checker: {}'s LAST_WORKING_BTRFS_ID={old} names {p} (LAST_WORKING_SNAPSHOT); that subvolume is ID {new} here too, as planned: the boot stage reads it back with btrfs subvolume show and keeps the file as it is unless the ID differs",
-                    crate::transactional::HC_STATE
-                )),
-                Some((p, Some(new))) => self.notes.push(format!(
-                    "health-checker: {}'s LAST_WORKING_BTRFS_ID={old} names {p} (LAST_WORKING_SNAPSHOT), which is ID {new} here, as planned: the boot stage rewrites the ID from the path, read back with btrfs subvolume show ({old} -> {new}), and keeps the rest of the file byte for byte",
-                    crate::transactional::HC_STATE
-                )),
-                Some((p, None)) => self.problems.push(format!(
-                    "health-checker: {}'s LAST_WORKING_SNAPSHOT={p} isn't a subvolume in the layout: its LAST_WORKING_BTRFS_ID={old} can't be made to name it, and its rollback would set a wrong default",
-                    crate::transactional::HC_STATE
-                )),
-                None => self.problems.push(format!("health-checker: {} has no LAST_WORKING_SNAPSHOT to rewrite its LAST_WORKING_BTRFS_ID={old} from", crate::transactional::HC_STATE)),
-            }
-        } else if mode == "grub" {
+    }
+
+    /// A pending update: the default isn't the booted slot.
+    fn pending_update_note(&mut self, x: &Value) {
+        // autorewritten
+        let path = |slot: &str| x.str_at(&[slot, "path"]);
+        let number = |slot: &str| {
+            x.u64_at(&[slot, "snapshot"])
+                .map_or_else(|| "?".to_string(), |n| n.to_string())
+        };
+        let (Some(booted), Some(default)) = (path("booted"), path("default")) else {
+            return;
+        };
+        if booted != default {
             self.notes.push(format!(
-                "health-checker: the source has no {}, so there is no subvolume ID to rewrite",
-                crate::transactional::HC_STATE
-            ));
-        } else if mode == "bls" {
-            self.notes.push(format!(
-                "health-checker: on the BLS path (systemd-boot with sdbootutil) the source has no {} and keeps no subvolume IDs: its verdicts are systemd-bless-boot's boot counters in the entries' names and sdbootutil's default entry, which come back as they were; nothing to rewrite",
-                crate::transactional::HC_STATE
+                "transactional-update: an update was pending on the source: its default is snapshot {} ({default}), not the booted {} ({booted}); the backup's / is {booted}, and the restored machine boots {default}, as the source's next boot would have, and health-checker judges it",
+                number("default"),
+                number("booted")
             ));
         }
-        if mode == "bls" {
-            self.bls_problems(x, &uuid);
+    }
+
+    /// The subvolume ID in health-checker's STATE, which the boot stage sets
+    /// from the path beside it (`hc_script`); without one, why there is nothing
+    /// to set.
+    fn health_check_notes(&mut self, state: Option<&Value>, uuid: &str, mode: &str) {
+        // autorewritten
+        use crate::transactional::HC_STATE;
+        let Some(state) = state else {
+            match mode {
+                "grub" => self.notes.push(format!("health-checker: the source has no {HC_STATE}, so there is no subvolume ID to rewrite")),
+                "bls" => self.notes.push(format!("health-checker: on the BLS path (systemd-boot with sdbootutil) the source has no {HC_STATE} and keeps no subvolume IDs: its verdicts are systemd-bless-boot's boot counters in the entries' names and sdbootutil's default entry, which come back as they were; nothing to rewrite")),
+                _ => {}
+            }
+            return;
+        };
+        let old = match state.get_u64("last_working_btrfs_id") {
+            Some(id) => id.to_string(),
+            None => state
+                .get_str("last_working_btrfs_id_raw")
+                .unwrap_or("none")
+                .to_string(),
+        };
+        let Some(path) = state.get_str("last_working_snapshot") else {
+            self.problems.push(format!("health-checker: {HC_STATE} has no LAST_WORKING_SNAPSHOT to rewrite its LAST_WORKING_BTRFS_ID={old} from"));
+            return;
+        };
+        match self.planned_id(uuid, path) {
+            // As text: the file's own "0269" isn't what the boot stage writes.
+            Some(new) if new.to_string() == old => self.notes.push(format!("health-checker: {HC_STATE}'s LAST_WORKING_BTRFS_ID={old} names {path} (LAST_WORKING_SNAPSHOT); that subvolume is ID {new} here too, as planned: the boot stage reads it back with btrfs subvolume show and keeps the file as it is unless the ID differs")),
+            Some(new) => self.notes.push(format!("health-checker: {HC_STATE}'s LAST_WORKING_BTRFS_ID={old} names {path} (LAST_WORKING_SNAPSHOT), which is ID {new} here, as planned: the boot stage rewrites the ID from the path, read back with btrfs subvolume show ({old} -> {new}), and keeps the rest of the file byte for byte")),
+            None => self.problems.push(format!("health-checker: {HC_STATE}'s LAST_WORKING_SNAPSHOT={path} isn't a subvolume in the layout: its LAST_WORKING_BTRFS_ID={old} can't be made to name it, and its rollback would set a wrong default")),
         }
-        self.fde_notes(x);
-        let mut written = vec!["/var/log/bko-holt (this restore's log)".to_string()];
-        if x.get("health_check_state").is_some_and(|v| !v.is_null()) {
-            written.insert(
-                0,
-                format!("{} (its ID, if it changed)", crate::transactional::HC_STATE),
-            );
+    }
+
+    /// Aeon's LUKS2 (docs/design/aeon.md, Decision 4): a container with
+    /// systemd-cryptenroll's TPM2 or recovery-key token.  What comes back
+    /// depends on whether the dump kept its header (`crate::luksheader`,
+    /// `dump --keep-luks-header DEV`): notes only, nothing written.
+    fn fde_notes(&mut self, x: &Value) {
+        // autorewritten
+        use crate::transactional::FDE_TOOLS;
+        let layout = self.layout;
+        let mut any = false;
+        for device in all_devices(&layout.v) {
+            if device.str_at(&["content", "type"]) != Some("crypto_LUKS") {
+                continue;
+            }
+            let has_token = |kind: &str| {
+                let mut tokens = device.arr_at(&["content", "tokens"]).iter();
+                tokens.any(|token| token.get_str("type") == Some(kind))
+            };
+            let tpm2 = has_token("systemd-tpm2");
+            let (has, lost, enroll) = match (tpm2, has_token("systemd-recovery")) {
+                (true, true) => (
+                    "a systemd-tpm2 token and a systemd-recovery one",
+                    "TPM2 unlocking and the recovery key are",
+                    "`sdbootutil enroll --method=tpm2` (and `--method=recovery-key`) is",
+                ),
+                (true, false) => (
+                    "a systemd-tpm2 token",
+                    "TPM2 unlocking is",
+                    "`sdbootutil enroll --method=tpm2` is",
+                ),
+                (false, true) => (
+                    "a systemd-recovery token",
+                    "the recovery key is",
+                    "`sdbootutil enroll --method=recovery-key` is",
+                ),
+                (false, false) => continue,
+            };
+            any = true;
+
+            let dev = device.get_str("name").unwrap_or_default();
+            let label = match device.str_at(&["content", "label"]) {
+                Some(label) => format!(" ({label})"),
+                None => String::new(),
+            };
+            // What --key-file calls it: the name it was opened as.
+            let open_as = layout
+                .arr(&["storage", "dm_devices"])
+                .iter()
+                .find(|dm| {
+                    let mut slaves = dm.arr_at(&["slaves"]).iter();
+                    slaves.any(|slave| slave.as_str() == Some(dev))
+                })
+                .and_then(|dm| dm.str_at(&["dm", "dm_name"]))
+                .unwrap_or(dev);
+            let note = if crate::luksheader::kept(&layout.v, dev).is_none() {
+                format!(
+                    "LUKS2 on {dev}{label} has {has}, and the dump didn't keep its header (dump's default): load makes a new one (the same UUID, label and cipher), so {lost} not restored, and the passphrase load gives it (--key-file {open_as}=FILE, or typed) is its only key until {enroll} run on the restored system; to keep them, dump with --keep-luks-header {dev}"
+                )
+            } else {
+                let sealed = if tpm2 {
+                    let pcrs = match x.get_str("fde_seal_pcr_list") {
+                        Some(list) => format!("PCRs {list}, FDE_SEAL_PCR_LIST in {FDE_TOOLS}"),
+                        None => format!("the PCRs {FDE_TOOLS} names"),
+                    };
+                    format!(
+                        " The TPM2 token is sealed to the source machine's TPM (systemd-pcrlock; {pcrs}): on a new machine, or after a change in the measured boot chain (PCR 5 measures the partition table), it doesn't unseal, and the restored system asks for the recovery key (or a passphrase slot's) until it is enrolled again: `sdbootutil unenroll --method=tpm2`, then `sdbootutil enroll --method=tpm2`."
+                    )
+                } else {
+                    String::new()
+                };
+                format!(
+                    "LUKS2 on {dev}{label} has {has}, and the dump kept its header: the restored disk has the source's LUKS2 header, its volume key, recovery keyslot and tokens.{sealed} load's --key-file {open_as}=FILE opens it with a key it already has: the recovery key as typed (its dashes too), without a newline"
+                )
+            };
+            self.notes.push(note);
         }
-        self.notes.push(format!(
-            "transactional-update: what the boot stage writes into the restored root: {}, both in @/var; nothing in a snapshot or its /etc, whose fstab is the restored one (the target's layout is the source's)",
-            written.join(" and ")
-        ));
+        if any {
+            self.notes.push(format!("fde-tools and sdbootutil: {FDE_TOOLS} and /etc/kernel/cmdline, entry-token and tries come back as they were, in the slots' /etc, and nothing rewrites them: a re-enrolment takes the source's choices"));
+        }
     }
 
     /// BLS (systemd-boot with sdbootutil's per-snapshot entries, Aeon's),
@@ -770,97 +850,6 @@ impl Builder<'_> {
         self.notes.push(format!(
             "systemd-boot (sdbootutil): its default entry is the EFI variable LoaderEntryDefault ({source}), which `sdbootutil set-default-snapshot` sets and load doesn't restore; the same machine's firmware keeps it, but on a new machine (or any whose NVRAM lacks it; --no-nvram writes none either) {fallback}"
         ));
-    }
-
-    /// Aeon's LUKS2 (docs/design/aeon.md, Decision 4): a container with
-    /// systemd-cryptenroll's TPM2 or recovery-key token.  What comes back
-    /// depends on whether the dump kept its header (`crate::luksheader`,
-    /// `dump --keep-luks-header DEV`): notes only, nothing written.
-    fn fde_notes(&mut self, x: &Value) {
-        let pcrs = match x.get("fde_seal_pcr_list").and_then(Value::as_str) {
-            Some(p) => format!(
-                "PCRs {p}, FDE_SEAL_PCR_LIST in {}",
-                crate::transactional::FDE_TOOLS
-            ),
-            None => format!("the PCRs {} names", crate::transactional::FDE_TOOLS),
-        };
-        let mut any = false;
-        let layout = self.layout;
-        for p in all_devices(&layout.v)
-            .filter(|p| p.at(&["content", "type"]).and_then(Value::as_str) == Some("crypto_LUKS"))
-        {
-            let types: Vec<String> = p
-                .at(&["content", "tokens"])
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|t| s(t, "type"))
-                .collect();
-            let (tpm, rec) = (
-                types.iter().any(|t| t == "systemd-tpm2"),
-                types.iter().any(|t| t == "systemd-recovery"),
-            );
-            if !tpm && !rec {
-                continue;
-            }
-            any = true;
-            let dev = s(p, "name").unwrap_or_default();
-            let label = p
-                .at(&["content", "label"])
-                .and_then(Value::as_str)
-                .map(|l| format!(" ({l})"))
-                .unwrap_or_default();
-            let has = match (tpm, rec) {
-                (true, true) => "a systemd-tpm2 token and a systemd-recovery one",
-                (true, false) => "a systemd-tpm2 token",
-                _ => "a systemd-recovery token",
-            };
-            let open_as = self
-                .layout
-                .arr(&["storage", "dm_devices"])
-                .iter()
-                .find(|m| {
-                    m.get("slaves")
-                        .and_then(Value::as_array)
-                        .is_some_and(|sl| sl.iter().any(|x| x.as_str() == Some(dev.as_str())))
-                })
-                .and_then(|m| m.at(&["dm", "dm_name"]).and_then(Value::as_str))
-                .map_or_else(|| dev.clone(), str::to_string);
-            if crate::luksheader::kept(&self.layout.v, &dev).is_some() {
-                let tpm_part = if tpm {
-                    format!(
-                        " The TPM2 token is sealed to the source machine's TPM (systemd-pcrlock; {pcrs}): on a new machine, or after a change in the measured boot chain (PCR 5 measures the partition table), it doesn't unseal, and the restored system asks for the recovery key (or a passphrase slot's) until it is enrolled again: `sdbootutil unenroll --method=tpm2`, then `sdbootutil enroll --method=tpm2`."
-                    )
-                } else {
-                    String::new()
-                };
-                self.notes.push(format!(
-                    "LUKS2 on {dev}{label} has {has}, and the dump kept its header: the restored disk has the source's LUKS2 header, its volume key, recovery keyslot and tokens.{tpm_part} load's --key-file {open_as}=FILE opens it with a key it already has: the recovery key as typed (its dashes too), without a newline"
-                ));
-            } else {
-                let lost = match (tpm, rec) {
-                    (true, true) => "TPM2 unlocking and the recovery key are",
-                    (true, false) => "TPM2 unlocking is",
-                    _ => "the recovery key is",
-                };
-                let enroll = match (tpm, rec) {
-                    (true, true) => {
-                        "`sdbootutil enroll --method=tpm2` (and `--method=recovery-key`) is"
-                    }
-                    (true, false) => "`sdbootutil enroll --method=tpm2` is",
-                    _ => "`sdbootutil enroll --method=recovery-key` is",
-                };
-                self.notes.push(format!(
-                    "LUKS2 on {dev}{label} has {has}, and the dump didn't keep its header (dump's default): load makes a new one (the same UUID, label and cipher), so {lost} not restored, and the passphrase load gives it (--key-file {open_as}=FILE, or typed) is its only key until {enroll} run on the restored system; to keep them, dump with --keep-luks-header {dev}"
-                ));
-            }
-        }
-        if any {
-            self.notes.push(format!(
-                "fde-tools and sdbootutil: {} and /etc/kernel/cmdline, entry-token and tries come back as they were, in the slots' /etc, and nothing rewrites them: a re-enrolment takes the source's choices",
-                crate::transactional::FDE_TOOLS
-            ));
-        }
     }
 
     /// The boot stage on a transactional-update system (docs/design/aeon.md,

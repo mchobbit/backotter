@@ -368,8 +368,7 @@ impl<I: Io> FullScreen<I> {
     }
 }
 
-// A dialog's secrets are wiped when it drops, whatever the answer: they
-// are taken out of it, never copied.
+// A dialog's secrets are wiped when it drops, whatever the answer.
 impl<I: Io> Ui for FullScreen<I> {
     fn full_screen(&self) -> bool {
         true

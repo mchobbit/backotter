@@ -95,33 +95,40 @@ impl Source for TtySource {
     }
 }
 
+/// The loop, and what it keeps from one event to the next.
 pub struct Events<S: Source> {
     src: S,
-    dec: Decoder,
-    keys: Vec<Key>,
-    queue: VecDeque<Event>,
+    /// The size at the last look, and when to look again.
     size: Size,
-    size_at: u64,
+    size_due: u64,
+    dec: Decoder,
     /// When the last byte of a half-read sequence came.
     pending_at: Option<u64>,
+    /// The number of the last read.
     reads: u32,
+    /// Where the decoder puts its keys; empty between calls.
+    keys: Vec<Key>,
+    /// The keys still to be returned, as events.
+    queue: VecDeque<Event>,
     hung_up: bool,
+    /// How long a lone ESC waits for more; a change counts at once.
     pub esc_ms: u64,
 }
 
 impl<S: Source> Events<S> {
     pub fn new(mut src: S, esc_ms: u64) -> Events<S> {
+        // autorewritten
         let size = src.size();
-        let size_at = src.now_ms();
+        let size_due = src.now_ms().saturating_add(TICK_MS);
         Events {
             src,
-            dec: Decoder::new(),
-            keys: Vec::new(),
-            queue: VecDeque::new(),
             size,
-            size_at,
+            size_due,
+            dec: Decoder::new(),
             pending_at: None,
             reads: 0,
+            keys: Vec::new(),
+            queue: VecDeque::new(),
             hung_up: false,
             esc_ms,
         }
@@ -136,8 +143,8 @@ impl<S: Source> Events<S> {
         self.src.now_ms()
     }
 
-    /// Whether events are waiting already: a caller can leave drawing
-    /// until they are all handled.
+    /// Whether keys are waiting already: a caller can leave drawing until
+    /// they are all handled.
     pub fn queued(&self) -> bool {
         !self.queue.is_empty()
     }
@@ -146,77 +153,84 @@ impl<S: Source> Events<S> {
         &mut self.src
     }
 
-    fn push_keys(&mut self) {
-        let read = self.reads;
-        self.queue
-            .extend(self.keys.drain(..).map(|k| Event::Key(k, read)));
-    }
-
     /// The next event.  `until` is a time (from `now_ms`) at which to
     /// return `Tick` if nothing else came first; None waits for an event.
     pub fn next(&mut self, until: Option<u64>) -> io::Result<Event> {
-        let mut buf = [0u8; 256];
+        // autorewritten
+        let mut buf = [0; 256];
         loop {
             if let Some(sig) = self.src.signal() {
                 return Ok(Event::Signal(sig));
             }
-            if let Some(e) = self.queue.pop_front() {
-                return Ok(e);
+            if let Some(key) = self.queue.pop_front() {
+                return Ok(key);
             }
             if self.hung_up {
                 return Ok(Event::Hangup);
             }
+
             let now = self.src.now_ms();
-            if let Some(t) = self.pending_at {
-                if now >= t.saturating_add(self.esc_ms) {
-                    self.dec.timeout(&mut self.keys);
-                    self.pending_at = None;
-                    self.reads = self.reads.wrapping_add(1);
-                    self.push_keys();
-                    continue;
+            let esc_due = self.pending_at.map(|t| t.saturating_add(self.esc_ms));
+            if esc_due.is_some_and(|t| now >= t) {
+                // A number of its own: Esc didn't come with any other key.
+                self.reads = self.reads.wrapping_add(1);
+                self.end_sequence();
+                continue;
+            }
+            if now >= self.size_due {
+                self.size_due = now.saturating_add(TICK_MS);
+                let size = self.src.size();
+                if size != self.size {
+                    self.size = size;
+                    return Ok(Event::Resize(size));
                 }
             }
-            if now >= self.size_at.saturating_add(TICK_MS) {
-                self.size_at = now;
-                let s = self.src.size();
-                if s != self.size {
-                    self.size = s;
-                    return Ok(Event::Resize(s));
-                }
-            }
-            if until.is_some_and(|u| now >= u) {
+            if until.is_some_and(|t| now >= t) {
                 return Ok(Event::Tick);
             }
-            let mut wait = self.size_at.saturating_add(TICK_MS).saturating_sub(now);
-            if let Some(t) = self.pending_at {
-                wait = wait.min(t.saturating_add(self.esc_ms).saturating_sub(now));
+
+            // Wait for whichever is due first.
+            let mut wait = self.size_due.saturating_sub(now);
+            if let Some(t) = esc_due {
+                wait = wait.min(t.saturating_sub(now));
             }
-            if let Some(u) = until {
-                wait = wait.min(u.saturating_sub(now));
+            if let Some(t) = until {
+                wait = wait.min(t.saturating_sub(now));
             }
             match self.src.read(&mut buf, wait.max(1))? {
-                Got::Bytes(n) => {
-                    self.reads = self.reads.wrapping_add(1);
-                    for &b in &buf[..n.min(buf.len())] {
-                        self.dec.feed(b, &mut self.keys);
-                    }
-                    self.pending_at = if self.dec.pending() {
-                        Some(self.src.now_ms())
-                    } else {
-                        None
-                    };
-                    self.push_keys();
-                }
+                Got::Bytes(n) => self.take_bytes(&buf[..n.min(buf.len())]),
                 // The loop looks at the time, the size and the flag.
                 Got::Timeout | Got::Interrupted => {}
                 Got::Eof => {
                     self.hung_up = true;
                     // A lone ESC that came last is still Esc.
-                    self.dec.timeout(&mut self.keys);
-                    self.push_keys();
+                    self.end_sequence();
                 }
             }
         }
+    }
+
+    /// The bytes of one read, as keys in the queue.
+    fn take_bytes(&mut self, bytes: &[u8]) {
+        self.reads = self.reads.wrapping_add(1);
+        for &b in bytes {
+            self.dec.feed(b, &mut self.keys);
+        }
+        self.pending_at = self.dec.pending().then(|| self.src.now_ms());
+        self.queue_keys();
+    }
+
+    /// Nothing more comes for a half-read sequence: a lone ESC is Esc,
+    /// anything else is dropped.
+    fn end_sequence(&mut self) {
+        self.dec.timeout(&mut self.keys);
+        self.pending_at = None;
+        self.queue_keys();
+    }
+
+    fn queue_keys(&mut self) {
+        let keys = self.keys.drain(..);
+        self.queue.extend(keys.map(|k| Event::Key(k, self.reads)));
     }
 }
 

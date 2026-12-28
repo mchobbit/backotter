@@ -56,25 +56,26 @@ pub struct Ran {
 }
 
 impl Ran {
-    /// `hook pg pre exited 1 (3 s): LAST LINES`.
+    /// `hook pg pre exited 1 (3 s): LAST LINES`, those only when it failed.
     pub fn line(&self) -> String {
-        let tail = if self.end.ok() || self.tail.is_empty() {
-            String::new()
+        // autorewritten
+        let left = if self.pending {
+            " (left by a killed run)"
         } else {
-            format!(": {}", self.tail.join(" / "))
+            ""
         };
-        format!(
-            "hook {} {}{} {} ({} s){tail}",
+        let mut line = format!(
+            "hook {} {}{left} {} ({} s)",
             self.name,
             self.stage.as_str(),
-            if self.pending {
-                " (left by a killed run)"
-            } else {
-                ""
-            },
             self.end,
             self.secs
-        )
+        );
+        if !self.end.ok() && !self.tail.is_empty() {
+            line.push_str(": ");
+            line.push_str(&self.tail.join(" / "));
+        }
+        line
     }
 
     pub fn to_json(&self) -> Value {
@@ -90,14 +91,14 @@ impl Ran {
 }
 
 /// What a run's hooks hold for it: where its `post`s are recorded, those
-/// still owed (in the order their `pre`s started), and what the `pre`s
-/// covered.
+/// still owed, and what the `pre`s covered.
 pub struct Session {
     pub file: PathBuf,
     pub stamp: String,
     stop: Option<&'static AtomicBool>,
     redactor: Arc<Redactor>,
     log: Option<std::fs::File>,
+    /// The `post`s still to run, in the order their `pre`s started.
     pub owed: Vec<Entry>,
     /// The units of the hooks whose `pre` passed (or that have none).
     pub covered: Vec<String>,
@@ -109,12 +110,8 @@ pub struct Session {
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "Session({}, {} owed)",
-            self.file.display(),
-            self.owed.len()
-        )
+        let (file, owed) = (self.file.display(), self.owed.len());
+        write!(f, "Session({file}, {owed} owed)")
     }
 }
 
@@ -142,6 +139,7 @@ impl Session {
         redactor: Arc<Redactor>,
         log: Option<std::fs::File>,
     ) -> Self {
+        // autorewritten
         Session {
             file,
             stamp,
@@ -155,6 +153,9 @@ impl Session {
         }
     }
 
+    /// Runs hook NAME's STAGE command, ARGV, to its end.  Only a `pre` is
+    /// stopped by the stop flag: a `post` runs on the way out of a stopped
+    /// run too.
     fn call(
         &self,
         name: &str,
@@ -164,13 +165,14 @@ impl Session {
         stamp: &str,
         spawned: Option<&dyn Fn(Group)>,
     ) -> exec::Outcome {
+        // autorewritten
         exec::run(&Cmd {
             name,
             stage,
             argv,
             timeout_s,
             stamp,
-            stop: if stage == Stage::Pre { self.stop } else { None },
+            stop: self.stop.filter(|_| stage == Stage::Pre),
             log: self.log.as_ref(),
             redactor: &self.redactor,
             spawned,

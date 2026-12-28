@@ -560,8 +560,9 @@ rescue-gui/
   QByteArray, a QJSValue for a JS object passed as `"QVariant"` and
   dicts or lists returned through `"QVariant"` properties behave the same.
   `--debug` prints the binding and Qt versions first.
-- `main.py`: `bko-rescue-gui [--rescue PATH] [--size WxH] [--debug] [--
-  ARGS]`, ARGS passed to bko-rescue after `--ui=pipe`.  It sets
+- `main.py`: `bko-rescue-gui [--rescue PATH] [--size WxH]
+  [--ready-file PATH] [--debug] [-- ARGS]`, ARGS passed to bko-rescue after
+  `--ui=pipe`.  It sets
   `QT_QUICK_BACKEND=software` when unset, and uses QtQuick.Controls'
   Basic style (Material and Universal draw with effects the software
   backend lacks).  Full-screen unless `--size`.
@@ -732,9 +733,10 @@ The cargo tests run first, on the same host, as the rescue tests do.
 #### FreeBSD on Xorg (BSD step 3)
 
 Status: spec, 2026-12-28, at the user's word ("Start BSD step 3"), on
-branch `bko-rescue-gui`.  Nothing in this section is built yet.  Steps 1
-and 2 were the second Qt binding and the headless tests on FreeBSD
-(`rescue-gui/bsd-test.sh`).
+branch `bko-rescue-gui`.  Built so far: the skin's side ("The skin's
+size" below), with unit tests run offscreen on Linux, not yet on a real X
+server.  Steps 1 and 2 were the second Qt binding and the headless tests on
+FreeBSD (`rescue-gui/bsd-test.sh`).
 
 The skin runs on FreeBSD/amd64 under a bare Xorg on the firmware's
 framebuffer: driver `vesa` under BIOS, `scfb` under UEFI.  Safe graphics
@@ -794,6 +796,8 @@ layout is as today.
 
 A new option, `--ready-file PATH`: the skin creates PATH, empty, once its
 first frame is on the screen (`frameSwapped`).  The launcher uses it (below).
+If the file can't be made, the skin says so and exits 1: the launcher would
+otherwise wait in vain and then stop a session in use.
 Linux's hand-off from the splash needs the same moment later.
 
 ##### The launcher: `rescue-gui/bko-rescue-gui-x`

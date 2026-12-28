@@ -24,16 +24,25 @@ versions first.
 
 ## Run it
 
-    python3 -m bko_rescue_gui [--rescue PATH] [--size WxH] [--debug] [-- ARGS]
+    python3 -m bko_rescue_gui [--rescue PATH] [--size WxH] [--ready-file PATH] [--debug] [-- ARGS]
 
 - `--rescue`: the bko-rescue to start (default: the one on PATH).
 - `--size`: a window of that size instead of full screen (development).
+- `--ready-file`: create PATH, empty, once the first frame is on the
+  screen, so that a launcher knows the skin draws.  If it can't be made,
+  the skin says so and exits 1.
 - `--debug`: every message on stderr, each secret shown as its length.
 - `ARGS` go to bko-rescue after `--ui=pipe`.
 
+Full screen under X (Qt's `xcb` platform) works without a window manager:
+the skin sizes its window to the screen and asks for the keyboard focus
+itself (`screen.py`).  A screen under 800x600 is refused there, unless
+`--size` is given.  Under a Wayland compositor (cage) it only asks for full
+screen.
+
 Exit codes: 20 Reboot and 21 Text console (RT13's launcher acts on them;
 the GUI runs no system command), 1 its own failure (no Qt binding, QML
-that won't load), 0 its window closed.
+that won't load, a screen too small, no ready file), 0 its window closed.
 
 If bko-rescue ends or says something the GUI doesn't understand, the end
 screen says what happened, shows the last 40 lines of its stderr (kept in
@@ -46,7 +55,8 @@ first (Reboot or Cancel, the focus on Cancel, Esc is Cancel).
       protocol.py   framing, the hello, decode and encode, caps, redaction (no Qt)
       child.py      bko-rescue as a QProcess: start, restart, stderr ring, quit
       bridge.py     the one QObject QML sees: the dialog, answer(), press(), moved()
-      main.py       options, environment, the engine
+      main.py       options, environment, the engine, the window shown
+      screen.py     the screen's size under X, where no window manager gives it
       qtcompat.py   the Qt binding, PySide6 or PyQt6: every Qt name comes from here
       qml/          Main.qml, Theme.qml, Frame.qml (every dialog's card), one
                     *Dialog.qml per dialog type, ShellNotice, Working, Fatal

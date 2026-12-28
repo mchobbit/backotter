@@ -1,4 +1,4 @@
-"""bko-rescue-gui [--rescue PATH] [--size WxH] [--debug] [-- ARGS]
+"""bko-rescue-gui [--rescue PATH] [--size WxH] [--ready-file PATH] [--debug] [-- ARGS]
 
 Starts `bko-rescue --ui=pipe ARGS` and draws its dialogs (docs/design/ui.md,
 "bko-rescue-gui: the pipe protocol and the skin").  Exits 20 for Reboot and
@@ -22,6 +22,8 @@ def parse(argv):
     p = argparse.ArgumentParser(prog="bko-rescue-gui", description=__doc__.split("\n\n")[1])
     p.add_argument("--rescue", default=None, help="bko-rescue to run (default: the one on PATH)")
     p.add_argument("--size", default=None, help="a WxH window instead of full screen")
+    p.add_argument("--ready-file", default=None, metavar="PATH",
+                   help="create PATH, empty, once the first frame is on the screen (for a launcher)")
     p.add_argument("--debug", action="store_true", help="every message on stderr, secrets as their length")
     p.add_argument("args", nargs="*", help="after --: passed to bko-rescue after --ui=pipe")
     o = p.parse_args(argv)
@@ -55,13 +57,46 @@ def make_engine(app, bridge):
     return engine, engine.rootObjects()[0]
 
 
-def show(window, size):
+def show(window, size, platform, primary):
+    """Shows the window: `size` if --size gave one, else full screen on
+    `primary`, the primary QScreen.  Returns None, or why it can't."""
     if size:
         window.setWidth(size[0])
         window.setHeight(size[1])
         window.show()
-    else:
+        return None
+    if platform != "xcb":
         window.showFullScreen()
+        return None
+    # X may have no window manager (FreeBSD's launcher runs none): then
+    # nobody grants the full-screen request below, and the geometry set
+    # here is what fills the screen (screen.py).
+    from . import screen
+    g = screen.geometry(primary, window.devicePixelRatio())
+    if g:
+        if g[2] < screen.SMALLEST[0] or g[3] < screen.SMALLEST[1]:
+            return "the screen is %dx%d, smaller than %dx%d" % (g[2:] + screen.SMALLEST)
+        window.setGeometry(*g)
+    window.showFullScreen()
+    # Nor does anyone give the window the keyboard: X's focus follows the
+    # pointer then, and Qt ignores a focus that comes only from that.
+    window.requestActivate()
+    return None
+
+
+def on_first_frame(window, path, failed):
+    """Creates `path` when the window's first frame is on the screen.
+    `failed` is called, after a line on stderr, if it can't be: a launcher
+    would wait for the file in vain, then stop a session in use."""
+    def swapped():
+        window.frameSwapped.disconnect(swapped)
+        try:
+            with open(path, "w", encoding="utf-8"):
+                pass
+        except OSError as e:
+            print("bko-rescue-gui: --ready-file: %s" % e, file=sys.stderr, flush=True)
+            failed()
+    window.frameSwapped.connect(swapped)
 
 
 def main(argv=None):
@@ -72,7 +107,7 @@ def main(argv=None):
     except ImportError as e:
         print("bko-rescue-gui: %s" % e, file=sys.stderr)
         return 1
-    from .qtcompat import QGuiApplication
+    from .qtcompat import QGuiApplication, QTimer
     qtcompat.uniform_exceptions()
     if o.debug:
         print("bko-rescue-gui: " + qtcompat.describe(), file=sys.stderr, flush=True)
@@ -98,7 +133,13 @@ def main(argv=None):
     if window is None:
         print("bko-rescue-gui: the QML didn't load", file=sys.stderr)
         return 1
-    show(window, o.size)
+    if o.ready_file:
+        # Through the event loop: the frame may come before app.exec().
+        on_first_frame(window, o.ready_file, lambda: QTimer.singleShot(0, lambda: app.exit(1)))
+    problem = show(window, o.size, app.platformName(), app.primaryScreen())
+    if problem:
+        print("bko-rescue-gui: " + problem, file=sys.stderr)
+        return 1
     child.start()
     code = app.exec()
     # Not a SIGKILL at once: bko-rescue wipes its session's files on quit.

@@ -276,69 +276,230 @@ impl Unpack for Child {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    use crate::source::Source;
+    use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
     use std::time::{Duration, Instant};
 
-    fn sh(script: &str, input: Vec<u8>, limit: u64) -> Child {
+    /// A medium of 1 MB, more than the pipe holds, that is read by this.
+    struct Medium<F>(F);
+
+    impl<F> Source for Medium<F>
+    where
+        F: Fn(&mut [u8], u64) -> io::Result<usize> + Send + Sync,
+    {
+        fn read_at(&self, buf: &mut [u8], pos: u64) -> io::Result<usize> {
+            self.0(buf, pos)
+        }
+        fn size(&self) -> u64 {
+            1_000_000
+        }
+    }
+
+    fn sh(script: &str, input: impl Source + 'static, limit: u64) -> Child {
         let input = Range::whole(Arc::new(input));
         Child::start(Path::new("/bin/sh"), &["-c", script], input, limit).unwrap()
     }
 
+    /// All that C gives, and its end: every read after the data has to tell
+    /// what `finish` does, and an empty one nothing.
     fn all(mut c: Child) -> (Vec<u8>, Result<Tail, String>) {
+        // autorewritten
         let mut out = Vec::new();
-        let r = c.read_to_end(&mut out);
+        let first = c.read_to_end(&mut out);
+        let second = c.read(&mut [0]);
+        assert_eq!(c.read(&mut []).unwrap(), 0);
         let end = Box::new(c).finish();
-        assert_eq!(r.is_err(), end.is_err());
+        for (read, n) in [(first, out.len()), (second, 0)] {
+            assert_eq!(
+                read.map_err(|e| (e.kind(), e.to_string())),
+                end.clone()
+                    .map(|_| n)
+                    .map_err(|text| (ErrorKind::InvalidData, text))
+            );
+        }
         (out, end)
     }
+
+    /// The end of SCRIPT, whose output doesn't matter.
+    fn end(script: &str, input: impl Source + 'static) -> Result<Tail, String> {
+        all(sh(script, input, 1 << 30)).1
+    }
+
+    /// As `end`, where what follows a stream is fine and seven zeros did.
+    fn end_of_set(script: &str, input: impl Source + 'static) -> Result<Tail, String> {
+        let mut c = sh(script, input, 1 << 30);
+        c.more_is_fine = true;
+        c.tail.zeros = 7;
+        all(c).1
+    }
+
+    fn err<T>(text: &str) -> Result<T, String> {
+        Err(text.into())
+    }
+
+    const SOUND: Result<Tail, String> = Ok(Tail {
+        zeros: 0,
+        other: false,
+    });
 
     #[test]
     fn more_than_the_pipes_hold_goes_through() {
         let data: Vec<u8> = (0..3_000_000u32).map(|i| i.to_le_bytes()[1]).collect();
         let (out, end) = all(sh("exec cat", data.clone(), 1 << 30));
         assert!(out == data);
-        assert_eq!(end, Ok(Tail::default()));
+        assert_eq!(end, SOUND);
+    }
+
+    #[test]
+    fn a_medium_may_give_little_at_a_time_and_be_interrupted() {
+        // autorewritten
+        let interrupted = AtomicBool::new(false);
+        let medium = Medium(move |buf: &mut [u8], pos: u64| {
+            if !interrupted.fetch_xor(true, Ordering::Relaxed) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let n = buf.len().min(9999);
+            buf[..n].fill(pos.to_le_bytes()[0]);
+            Ok(n)
+        });
+        let (out, end) = all(sh("exec cat", medium, 1 << 30));
+        assert_eq!(end, SOUND);
+        assert_eq!(out.len(), 1_000_000);
+        for (i, piece) in out.chunks(9999).enumerate() {
+            let fill = (i * 9999).to_le_bytes()[0];
+            assert!(piece.iter().all(|&b| b == fill), "{i}");
+        }
     }
 
     #[test]
     fn it_gets_no_environment_and_the_root_as_its_directory() {
-        let (out, _) = all(sh("pwd; /usr/bin/env", Vec::new(), 1000));
-        let out = String::from_utf8(out).unwrap();
-        assert!(
-            out.starts_with("/\n") && out.contains("LC_ALL=C\n"),
-            "{out}"
-        );
-        assert!(!out.contains("HOME=") && !out.contains("PATH="), "{out}");
+        let (out, _) = all(sh("pwd", Vec::new(), 99));
+        assert_eq!(out, b"/\n");
+        // Not from the shell, which adds some of its own.
+        let input = Range::whole(Arc::new(Vec::new()));
+        let env = Child::start(Path::new("/usr/bin/env"), &[], input, 1000).unwrap();
+        let out = String::from_utf8(all(env).0).unwrap();
+        assert_eq!(out, "LC_ALL=C\n");
     }
 
     #[test]
     fn a_failure_is_told_with_its_first_words_after_the_data() {
-        let (out, end) = all(sh(
-            "cat; echo >&2; echo 'no \x1b good' >&2; exit 3",
-            b"abc".to_vec(),
-            99,
-        ));
+        let script = "cat; echo >&2; echo 'no \x1b good' >&2; echo more >&2; exit 3";
+        let (out, end) = all(sh(script, b"abc".to_vec(), 99));
         assert_eq!(out, b"abc");
-        let text = end.unwrap_err();
-        assert!(
-            text.contains('3') && text.ends_with("no \\033 good"),
-            "{text}"
+        assert_eq!(end, err("sh failed (exit status: 3): no \\033 good"));
+    }
+
+    #[test]
+    fn its_words_are_trimmed_and_cut() {
+        // autorewritten
+        let end = |script| end(script, Vec::new());
+        assert_eq!(
+            end(r"printf '\n \t\r\n\t bad  \nmore' >&2; exit 3"),
+            err("sh failed (exit status: 3): bad")
+        );
+        assert_eq!(
+            end(r"printf ' \n\t\n' >&2; exit 3"),
+            err("sh failed (exit status: 3)")
+        );
+        // 200 bytes end in the middle of the e with an accent.
+        assert_eq!(
+            end(r"printf '  %0199d\303\251 more' 0 >&2; exit 3"),
+            err(&format!(
+                "sh failed (exit status: 3): {}\\303",
+                "0".repeat(199)
+            ))
         );
     }
 
     #[test]
     fn a_flood_of_messages_neither_blocks_nor_is_kept() {
+        // autorewritten
         let script = "i=0; while [ $i -lt 5000 ]; do echo 0123456789012345678901234567890 >&2; \
                       i=$((i+1)); done; exec cat";
-        assert_eq!(all(sh(script, b"abc".to_vec(), 99)).0, b"abc");
+        let got = all(sh(script, b"abc".to_vec(), 99));
+        assert_eq!(got, (b"abc".to_vec(), SOUND));
+        // `printf` puts blanks before the words.
+        let end = |script| end(script, Vec::new());
+        assert_eq!(STDERR_MAX, 4096);
+        assert_eq!(
+            end("printf %4096s 'trailing garbage' >&2"),
+            err("other data follow what sh unpacked")
+        );
+        assert_eq!(end("printf %4097s 'trailing garbage' >&2"), SOUND);
     }
 
     #[test]
     fn input_left_over_is_no_success() {
-        let end = all(sh("exec head -c 5", vec![b'x'; 1_000_000], 99)).1;
-        assert!(end.unwrap_err().contains("didn't read all"));
-        let end = all(sh("cat; echo 'trailing garbage' >&2", vec![b'x'; 9], 99)).1;
-        assert!(end.unwrap_err().contains("follow"));
+        let left = || vec![b'x'; 1_000_000];
+        let (out, end) = all(sh("exec head -c 5", left(), 99));
+        assert_eq!(out, b"xxxxx");
+        assert_eq!(end, err("sh didn't read all of it"));
+        // Not for a set either: bzip2 has to say that its stream was sound.
+        assert_eq!(end_of_set("exit 0", left()), end);
+    }
+
+    #[test]
+    fn what_follows_a_stream_is_an_error_but_for_a_set() {
+        // autorewritten
+        let garbage = "echo 'sh: trailing garbage ignored' >&2";
+        let follow = err("other data follow what sh unpacked");
+        let set = |other| Ok(Tail { zeros: 7, other });
+        // All of it read, and next to nothing.
+        let whole = format!("cat; {garbage}");
+        for script in [&whole, garbage] {
+            let input = || vec![b'x'; 1_000_000];
+            assert_eq!(end(script, input()), follow, "{script}");
+            assert_eq!(end_of_set(script, input()), set(true), "{script}");
+        }
+        assert_eq!(end_of_set("cat", b"x".to_vec()), set(false));
+        assert_eq!(end("echo 'Trailing garbage' >&2", Vec::new()), SOUND);
+    }
+
+    #[test]
+    fn the_first_cause_is_the_one_told() {
+        // autorewritten
+        // Everything is wrong at once.
+        let bad = "echo 'trailing garbage' >&2; exit 3";
+        let failed = err("sh failed (exit status: 3): trailing garbage");
+        assert_eq!(end(bad, vec![0; 1_000_000]), failed);
+        assert_eq!(end_of_set(bad, vec![0; 1_000_000]), failed);
+
+        let broken = || Medium(|_: &mut [u8], _| Err(io::Error::other("bad sector")));
+        assert_eq!(end(bad, broken()), err("can't be read: bad sector"));
+        assert_eq!(end("cat", broken()), err("can't be read: bad sector"));
+        let panics = Medium(|_: &mut [u8], _| panic!("on purpose"));
+        assert_eq!(end(bad, panics), err("sh couldn't be fed"));
+
+        let (_, end) = all(sh("while :; do echo yes; done", broken(), 9));
+        assert_eq!(end, err("it unpacks to over 9 bytes"));
+    }
+
+    #[test]
+    fn it_may_fail_after_its_output_has_ended() {
+        assert_eq!(
+            end("exec >&-; sleep 0.2; exit 4", Vec::new()),
+            err("sh failed (exit status: 4)")
+        );
+    }
+
+    #[test]
+    fn the_limit_itself_is_allowed_and_one_byte_more_is_not() {
+        // autorewritten
+        let abc = |limit| sh("printf abc", Vec::new(), limit);
+        assert_eq!(all(abc(u64::MAX)), (b"abc".to_vec(), SOUND));
+        assert_eq!(all(abc(3)), (b"abc".to_vec(), SOUND));
+        let over = err("it unpacks to over 2 bytes");
+        assert_eq!(all(abc(2)), (b"ab".to_vec(), over.clone()));
+        // With no room left it is told at once.
+        let mut c = abc(2);
+        c.read_exact(&mut [0; 2]).unwrap();
+        assert_eq!(all(c), (Vec::new(), over));
+        assert_eq!(all(abc(0)).1, err("it unpacks to over 0 bytes"));
+        assert_eq!(all(sh("exit 0", Vec::new(), 0)), (Vec::new(), SOUND));
     }
 
     #[test]
@@ -346,23 +507,64 @@ mod tests {
         let begun = Instant::now();
         let (out, end) = all(sh("while :; do echo yes; done", Vec::new(), 100_000));
         assert_eq!(out.len(), 100_000);
-        assert!(end.unwrap_err().contains("over 100000"));
+        assert_eq!(end, err("it unpacks to over 100000 bytes"));
         drop(sh("exec sleep 60", vec![0; 1_000_000], 9));
-        assert!(
-            Box::new(sh("exec sleep 60", Vec::new(), 9))
-                .finish()
-                .is_err()
-        );
+        let end = Box::new(sh("exec sleep 60", Vec::new(), 9)).finish();
+        assert_eq!(end, err("not read to its end"));
         assert!(begun.elapsed() < Duration::from_secs(20));
     }
 
     #[test]
+    fn nothing_is_left_of_one_that_was_not_read_to_its_end() {
+        // autorewritten
+        // The program, and its place in /proc, which is there until the
+        // program has ended and was waited for.
+        let start = || {
+            let mut c = sh("printf %9d $$; exec sleep 60", Vec::new(), 9);
+            let mut pid = [0; 9];
+            c.read_exact(&mut pid).unwrap();
+            let pid = String::from_utf8(pid.to_vec()).unwrap();
+            let proc = Path::new("/proc").join(pid.trim());
+            assert!(proc.exists());
+            (c, proc)
+        };
+        let (c, proc) = start();
+        drop(c);
+        assert!(!proc.exists());
+        let (c, proc) = start();
+        assert_eq!(Box::new(c).finish(), err("not read to its end"));
+        assert!(!proc.exists());
+        // All was read, but not that it was all.
+        let mut c = sh("printf abc", Vec::new(), 9);
+        c.read_exact(&mut [0; 3]).unwrap();
+        assert_eq!(Box::new(c).finish(), err("not read to its end"));
+    }
+
+    #[test]
+    fn what_a_program_started_and_left_does_not_hold_us_up() {
+        let (done, wait) = mpsc::channel();
+        // In a thread, or a failure would be a test that never ends.
+        thread::spawn(move || {
+            let script = "while :; do echo yes; done & exec sleep 60";
+            let _ = done.send(all(sh(script, Vec::new(), 9)).1);
+        });
+        let end = wait.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert_eq!(end, err("it unpacks to over 9 bytes"));
+    }
+
+    #[test]
     fn what_cannot_be_started_is_named() {
-        let input = Range::whole(Arc::new(Vec::new()));
-        let e = Child::start(Path::new("/no/such"), &[], input, 1)
-            .err()
-            .unwrap();
-        assert_eq!(e.kind(), ErrorKind::NotFound);
-        assert!(e.to_string().starts_with("such can't be started"));
+        // autorewritten
+        let start = |program: &str| {
+            let input = Range::whole(Arc::new(Vec::new()));
+            let e = Child::start(Path::new(program), &[], input, 1);
+            e.err().map(|e| (e.kind(), e.to_string())).unwrap()
+        };
+        let (kind, text) = start("/no/such");
+        assert_eq!(kind, ErrorKind::NotFound);
+        assert!(text.starts_with("such can't be started: No such"), "{text}");
+        let (kind, text) = start("/");
+        assert_eq!(kind, ErrorKind::PermissionDenied);
+        assert!(text.starts_with("/ can't be started: "), "{text}");
     }
 }

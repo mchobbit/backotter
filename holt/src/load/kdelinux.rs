@@ -104,11 +104,13 @@ fn objs(v: Option<&Value>) -> Vec<&Value> {
 /// `kde-linux_V+L.efi` or `kde-linux_V.efi` (the counter as
 /// `transactional::bls_counter` splits it).
 pub fn uki_version(name: &str) -> Option<String> {
-    let base = name.rsplit('/').next().unwrap_or(name);
-    if !base.ends_with(".efi") {
+    // autorewritten
+    let file = name.rsplit('/').next().unwrap_or(name);
+    // bls_counter would take a `.conf` too.
+    if !file.ends_with(".efi") {
         return None;
     }
-    let (id, _) = super::transactional::bls_counter(base);
+    let (id, _) = super::transactional::bls_counter(file);
     id.strip_prefix("kde-linux_")
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -140,59 +142,72 @@ pub struct Want {
 /// `@system/.etc.<epoch>` is a subvolume (its root's inode is 256); the
 /// booted version's `layer@0` is the symlink to the image's factory /etc;
 /// systemd-boot is on the ESP.  A mismatch fails the stage; a half version
-/// the dump had (not the booted one) is a warning.  Sizes and inodes by
-/// `ls`, which reads no 8 GB image.
+/// the dump had (not the booted one) is a warning.
+///
+/// The `CHECK_*` texts are fixed; between them go the dump's values, each a
+/// quoted word: the variables first, then a call of `img`, `ms` or `snap`
+/// for each image, `/etc` layer and snapshot.
 pub fn check_script(t: &str, w: &Want) -> String {
+    // autorewritten
     let q = super::shell_quote;
-    let mut imgs = String::new();
-    for (v, f, size) in &w.images {
-        imgs += &format!(
-            "img {} {} {}\n",
-            q(v),
-            q(f),
-            size.map_or_else(|| "-".to_string(), |n| n.to_string())
-        );
+    let mut script = format!(
+        "t=$(readlink -f {}) || exit 1; booted={}; halves={}; layer0={}; errs=; nbad=0; known=\n",
+        q(t),
+        q(&w.booted),
+        q(&w.halves.join(" ")),
+        q(w.layer0.as_deref().unwrap_or_default()),
+    );
+    script += CHECK_IMAGES;
+    for (version, file, size) in &w.images {
+        let size = size.map_or_else(|| "-".to_string(), |n| n.to_string());
+        script += &format!("img {} {} {size}\n", q(version), q(file));
     }
-    let mut ms = String::new();
-    for (m, rw) in &w.mstacks {
-        ms += &format!("ms {} {}\n", q(m), u8::from(*rw));
+    script += CHECK_UKIS_AND_LAYERS;
+    for (mstack, rw_data) in &w.mstacks {
+        script += &format!("ms {} {}\n", q(mstack), u8::from(*rw_data));
     }
-    let mut snaps = String::new();
-    for e in &w.etc_snapshots {
-        snaps += &format!("snap {}\n", q(e));
+    script += CHECK_SNAPSHOTS;
+    for snapshot in &w.etc_snapshots {
+        script += &format!("snap {}\n", q(snapshot));
     }
-    let halves = w.halves.join(" ");
-    format!(
-        r#"t=$(readlink -f {t}) || exit 1; booted={booted}; halves={halves}; layer0={layer0}; errs=; nbad=0; known=
-sv=256
-err() {{ errs="${{errs}}kdelinux: $*
-"; nbad=$((nbad + 1)); }}
+    script + CHECK_REST
+}
+
+/// The helpers, and `img VERSION FILE SIZE` (`-` for a size the dump hasn't).
+/// Sizes and inodes are by `ls`, which reads no 8 GB image.
+const CHECK_IMAGES: &str = r#"sv=256
+err() { errs="${errs}kdelinux: $*
+"; nbad=$((nbad + 1)); }
 # ls, not stat -c or wc: POSIX, and no 8 GB image is read.
-size() {{ set -- $(ls -ln "$1" 2>/dev/null); echo "${{5:-}}"; }}
-ino() {{ set -- $(ls -di "$1" 2>/dev/null); echo "${{1:-}}"; }}
+size() { set -- $(ls -ln "$1" 2>/dev/null); echo "${5:-}"; }
+ino() { set -- $(ls -di "$1" 2>/dev/null); echo "${1:-}"; }
 esp=$t/@system/boot
-[ -d "$t/etc.mstack.v" ] || {{ echo "kdelinux: etc.mstack.v isn't at the restored btrfs top level" >&2; exit 1; }}
-[ -d "$esp/EFI" ] || {{ echo "kdelinux: the restored ESP (@system/boot) has no EFI directory" >&2; exit 1; }}
+[ -d "$t/etc.mstack.v" ] || { echo "kdelinux: etc.mstack.v isn't at the restored btrfs top level" >&2; exit 1; }
+[ -d "$esp/EFI" ] || { echo "kdelinux: the restored ESP (@system/boot) has no EFI directory" >&2; exit 1; }
 # The dump's image files: there, with their sizes.
-img() {{
+img() {
   known="$known $1 "
   f=$t/$2
   if [ ! -f "$f" ]; then err "$2 (version $1) isn't at the restored top level"; return 0; fi
-  [ "$3" = - ] || {{ n=$(size "$f"); [ "$n" = "$3" ] || err "$2 is ${{n:-?}} bytes, the dump's $3"; }}
-}}
-{imgs}# Each UKI's version has its image file.
+  [ "$3" = - ] || { n=$(size "$f"); [ "$n" = "$3" ] || err "$2 is ${n:-?} bytes, the dump's $3"; }
+}
+"#;
+
+/// Each UKI against the images, and `ms NAME RW`: RW is 1 where the dump
+/// found the layer's `rw/data`.
+const CHECK_UKIS_AND_LAYERS: &str = r#"# Each UKI's version has its image file.
 nuki=0; buki=
 for u in "$esp"/EFI/Linux/kde-linux_*.efi; do
   [ -f "$u" ] || continue
   nuki=$((nuki + 1))
-  n=${{u##*/}}; n=${{n%.efi}}; n=${{n#kde-linux_}}; v=${{n%%+*}}
+  n=${u##*/}; n=${n%.efi}; n=${n#kde-linux_}; v=${n%%+*}
   [ "$v" != "$booted" ] || buki=$u
   if [ -f "$t/kde-linux_$v.erofs" ]; then
-    case $known in *" $v "*) ;; *) err "${{u##*/}}: version $v's image is here, but the dump hadn't it" ;; esac
+    case $known in *" $v "*) ;; *) err "${u##*/}: version $v's image is here, but the dump hadn't it" ;; esac
   else
     case " $halves " in
-      *" $v "*) echo "kdelinux: warning: ${{u##*/}}: version $v has no kde-linux_$v.erofs, as on the source (an interrupted update): it boots nothing" >&2 ;;
-      *) err "${{u##*/}}: kde-linux_$v.erofs isn't at the restored top level: version $v boots nothing" ;;
+      *" $v "*) echo "kdelinux: warning: ${u##*/}: version $v has no kde-linux_$v.erofs, as on the source (an interrupted update): it boots nothing" >&2 ;;
+      *) err "${u##*/}: kde-linux_$v.erofs isn't at the restored top level: version $v boots nothing" ;;
     esac
   fi
 done
@@ -200,32 +215,32 @@ done
 [ -n "$buki" ] || err "the booted version $booted has no UKI on the restored ESP"
 [ -f "$t/kde-linux_$booted.erofs" ] || err "the booted version's kde-linux_$booted.erofs isn't at the restored top level"
 # The /etc layers.
-ms() {{
+ms() {
   d=$t/etc.mstack.v/$1
   if [ ! -d "$d" ]; then err "etc.mstack.v/$1 isn't restored"; return 0; fi
   [ "$2" = 0 ] || [ -d "$d/rw/data" ] || err "etc.mstack.v/$1 has no rw/data (the /etc upper)"
-}}
-{ms}snap() {{
+}
+"#;
+
+/// `snap NAME`, a snapshot of /etc in `@system`.
+const CHECK_SNAPSHOTS: &str = r#"snap() {
   d=$t/@system/$1
-  [ -d "$d" ] || {{ err "@system/$1 isn't restored"; return 0; }}
+  [ -d "$d" ] || { err "@system/$1 isn't restored"; return 0; }
   [ "$(ino "$d")" = "$sv" ] || err "@system/$1 isn't a subvolume (its root's inode isn't $sv)"
-}}
-{snaps}if [ -n "$layer0" ]; then
+}
+"#;
+
+/// The booted version's lower /etc layer, systemd-boot, and the verdict.
+const CHECK_REST: &str = r#"if [ -n "$layer0" ]; then
   l=$(readlink "$t/etc.mstack.v/etc_$booted.mstack/layer@0") || l=
-  [ "$l" = "$layer0" ] || err "etc.mstack.v/etc_$booted.mstack/layer@0 is ${{l:-not a symlink}}, not $layer0"
+  [ "$l" = "$layer0" ] || err "etc.mstack.v/etc_$booted.mstack/layer@0 is ${l:-not a symlink}, not $layer0"
 fi
 for f in EFI/BOOT/BOOTX64.EFI EFI/systemd/systemd-bootx64.efi; do
   [ -f "$esp/$f" ] || err "$f isn't on the restored ESP"
 done
-[ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "kdelinux: $nbad mismatches between the UKIs, the image files and the /etc layers in the restored tree" >&2; exit 1; }}
+[ -z "$errs" ] || { printf %s "$errs" >&2; echo "kdelinux: $nbad mismatches between the UKIs, the image files and the /etc layers in the restored tree" >&2; exit 1; }
 echo "kdelinux: $nuki UKIs, each with its image file; the booted version $booted's UKI, image and /etc layers are there"
-"#,
-        t = q(t),
-        booted = q(&w.booted),
-        halves = q(&halves),
-        layer0 = q(w.layer0.as_deref().unwrap_or("")),
-    )
-}
+"#;
 
 impl Builder<'_> {
     /// The dump's KDE Linux btrfs: the one on the top level's device.

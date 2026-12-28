@@ -8,9 +8,8 @@ use super::fs::Content;
 use super::refuse::{self, Family};
 use super::volumes::{self, Volumes};
 use super::{
-    Answers, Bad, Fault, Found, Level, Need, NotUnderstood, Note, Open, OpenKind, Origin, Stop,
-    Whence, assemble, boot, disks, fs, grade, homes, left, nolog, refs, room, system, unknown,
-    verify,
+    Answers, Bad, Fault, Found, Level, Need, Note, Open, OpenKind, Origin, Stop, Whence, assemble,
+    boot, disks, fs, grade, homes, left, nolog, refs, room, system, unknown, verify,
 };
 use crate::entry::show;
 use crate::json::Value;
@@ -759,82 +758,87 @@ fn faulty(faults: Vec<Fault>, answered: bool) -> Stop {
     }
 }
 
+/// The sources that are there and can't be used.
+#[derive(Default)]
+struct Unread {
+    /// The lines that aren't understood.
+    lines: Vec<String>,
+    /// What can't be read, or where no line is wrong, but the whole.
+    files: Vec<String>,
+}
+
+impl Unread {
+    /// Takes SOURCE, which the user knows as NAME, if it is bad.
+    fn add<T>(&mut self, name: &str, source: &Found<T>) {
+        // autorewritten
+        match source {
+            Found::Here(_) | Found::Absent => {}
+            Found::Bad(Bad::Unreadable { why, .. }) => self.files.push(format!("{name} ({why})")),
+            Found::Bad(Bad::NotUnderstood(n)) => {
+                let text = show(n.text.as_bytes());
+                if n.line == 0 {
+                    self.files.push(format!("{name} ({text})"));
+                } else {
+                    let line = format!("{}, line {}: {text}", n.what, n.line);
+                    self.lines.push(line);
+                }
+            }
+        }
+    }
+}
+
 /// Every source that is there and can't be used, where that isn't refused:
 /// what it would have checked wasn't checked.  A line that isn't understood is
 /// for the user to look at.  A place, a size or a UUID that such a source could
 /// have given is from another one, or has an open point of its own.
 fn unread(work: &mut Work<'_>) {
-    enum Why<'a> {
-        Line(&'a NotUnderstood),
-        File(String),
-    }
-    fn bad<'a, T>(what: &str, f: &'a Found<T>) -> Option<Why<'a>> {
-        let Found::Bad(b) = f else { return None };
-        Some(match b {
-            Bad::NotUnderstood(n) if n.line > 0 => Why::Line(n),
-            // No line of it is wrong, but the whole.
-            Bad::NotUnderstood(n) => Why::File(format!("{what} ({})", show(n.text.as_bytes()))),
-            Bad::Unreadable { why, .. } => Why::File(format!("{what} ({why})")),
-        })
-    }
+    // autorewritten
     let f = work.facts;
-    let mut all = vec![
-        bad("i-want-my-lvm", &f.lvm_commands),
-        bad("Mondo's copy of /etc/fstab", &f.fstab_copy),
-        bad("BOOTLOADER.MBR", &f.mbr),
-        bad("the log's list of partition tables", &f.fdisk),
-        bad("the log's list of mounts", &f.mounts),
-        bad("the log's kernel command line", &f.cmdline),
-        bad("the log's list of swaps", &f.swaps),
-        bad("the log's list of md arrays", &f.mdstat),
-        bad("the log's /proc/partitions", &f.partitions),
-        bad("the log's df", &f.df),
-        bad("the log's df -i", &f.df_inodes),
-        bad("/etc/raidtab", &f.raidtab),
-        bad("mdadm.conf", &f.mdadm),
-        bad("/etc/hostname", &f.hostname),
-        bad("/etc/default/grub", &f.default_grub),
-        bad("grubenv", &f.env_block),
-        bad("/etc/kernel/cmdline", &f.kernel_cmdline),
-        bad("/etc/selinux/config", &f.selinux),
-        bad("/etc/initramfs-tools/conf.d/resume", &f.resume),
-        bad("/etc/mke2fs.conf", &f.mke2fs),
-        bad("/etc/lvm/devices/system.devices", &f.lvm_devices),
-    ];
-    all.extend(
-        f.lvm_backups
-            .iter()
-            .map(|(n, b)| bad(&format!("/etc/lvm/backup/{n}"), b)),
-    );
-    let drop_in = |n: &String| format!("/etc/default/grub.d/{n}");
-    all.extend(f.grub_drop_ins.iter().map(|(n, g)| bad(&drop_in(n), g)));
-    let grub = |n: &String| format!("/{}", refuse::slashless(n));
-    all.extend(f.grub_cfg.iter().map(|(n, g)| bad(&grub(n), g)));
-    let entry = |n: &String| format!("/boot/loader/entries/{n}");
-    all.extend(f.loader_entries.iter().map(|(n, g)| bad(&entry(n), g)));
-    for e in &f.esps {
-        all.extend(
-            e.csv
-                .iter()
-                .map(|(n, c)| bad(&format!("EFI/{n}/BOOTX64.CSV"), c)),
-        );
-        all.extend(
-            e.stubs
-                .iter()
-                .map(|(n, g)| bad(&format!("EFI/{n}/grub.cfg"), g)),
-        );
+    let mut bad = Unread::default();
+    bad.add("i-want-my-lvm", &f.lvm_commands);
+    bad.add("Mondo's copy of /etc/fstab", &f.fstab_copy);
+    bad.add("BOOTLOADER.MBR", &f.mbr);
+    bad.add("the log's list of partition tables", &f.fdisk);
+    bad.add("the log's list of mounts", &f.mounts);
+    bad.add("the log's kernel command line", &f.cmdline);
+    bad.add("the log's list of swaps", &f.swaps);
+    bad.add("the log's list of md arrays", &f.mdstat);
+    bad.add("the log's /proc/partitions", &f.partitions);
+    bad.add("the log's df", &f.df);
+    bad.add("the log's df -i", &f.df_inodes);
+    bad.add("/etc/raidtab", &f.raidtab);
+    bad.add("mdadm.conf", &f.mdadm);
+    bad.add("/etc/hostname", &f.hostname);
+    bad.add("/etc/default/grub", &f.default_grub);
+    bad.add("grubenv", &f.env_block);
+    bad.add("/etc/kernel/cmdline", &f.kernel_cmdline);
+    bad.add("/etc/selinux/config", &f.selinux);
+    bad.add("/etc/initramfs-tools/conf.d/resume", &f.resume);
+    bad.add("/etc/mke2fs.conf", &f.mke2fs);
+    bad.add("/etc/lvm/devices/system.devices", &f.lvm_devices);
+    for (name, text) in &f.lvm_backups {
+        bad.add(&format!("/etc/lvm/backup/{name}"), text);
     }
-    let (mut lines, mut files) = (Vec::new(), Vec::new());
-    for why in all.into_iter().flatten() {
-        match why {
-            Why::Line(n) => {
-                let text = show(n.text.as_bytes());
-                lines.push(format!("{}, line {}: {text}", n.what, n.line));
-            }
-            Why::File(f) => files.push(f),
+    for (name, settings) in &f.grub_drop_ins {
+        bad.add(&format!("/etc/default/grub.d/{name}"), settings);
+    }
+    for (path, grub) in &f.grub_cfg {
+        bad.add(&format!("/{}", refuse::slashless(path)), grub);
+    }
+    for (name, entry) in &f.loader_entries {
+        bad.add(&format!("/boot/loader/entries/{name}"), entry);
+    }
+    for esp in &f.esps {
+        for (dir, csv) in &esp.csv {
+            bad.add(&format!("EFI/{dir}/BOOTX64.CSV"), csv);
+        }
+        for (dir, stub) in &esp.stubs {
+            bad.add(&format!("EFI/{dir}/grub.cfg"), stub);
         }
     }
+    let Unread { lines, mut files } = bad;
     files.extend(f.unread.iter().map(|(what, why)| format!("{what} ({why})")));
+
     if !lines.is_empty() {
         let words = Words {
             what: format!("not understood, and so not used: {}", lines.join("; ")),
@@ -852,10 +856,8 @@ fn unread(work: &mut Work<'_>) {
     }
     if !files.is_empty() {
         let list = files.join(", ");
-        work.marks.note(
-            "not_read",
-            format!("can't be used, so nothing was checked against it: {list}"),
-        );
+        let text = format!("can't be used, so nothing was checked against it: {list}");
+        work.marks.note("not_read", text);
     }
 }
 

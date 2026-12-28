@@ -1065,23 +1065,30 @@ impl Blocks {
         }
     }
 
+    /// The file is at least as long as END.
+    fn reaches(&self, end: u64) {
+        self.end.set(self.end.get().max(end));
+    }
+
     /// Something was written to all of LEN bytes at AT.
     fn wrote(&self, at: u64, len: u64) {
+        // autorewritten
         let end = at.saturating_add(len);
-        self.end.set(self.end.get().max(end));
+        self.reaches(end);
         if len == 0 {
             return;
         }
         let next = self.next.get();
+        // From `next` on each block that it touches is new.
+        let after = end.div_ceil(self.size);
+        let new = after.saturating_sub((at / self.size).max(next));
         // Before `next` it goes on in a block that is counted, or it writes what
         // `FileSink` had passed over.  Then only the whole blocks are new: what is beside
         // it was written.
-        let old = (end / self.size).min(next);
-        let old = old.saturating_sub(at.div_ceil(self.size));
-        let (first, last) = ((at / self.size).max(next), end.div_ceil(self.size));
-        let new = last.saturating_sub(first);
-        self.n.set(self.n.get().saturating_add(old + new));
-        self.next.set(next.max(last));
+        let whole = (end / self.size).min(next);
+        let passed = whole.saturating_sub(at.div_ceil(self.size));
+        self.n.set(self.n.get().saturating_add(passed + new));
+        self.next.set(next.max(after));
     }
 }
 
@@ -1098,7 +1105,7 @@ impl Out for Blocks {
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        self.end.set(self.end.get().max(len));
+        self.reaches(len);
         Ok(())
     }
 

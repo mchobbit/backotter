@@ -1180,12 +1180,6 @@ pub fn report_only(
 pub(super) mod tests {
     use super::*;
 
-    /// What a dump with --exclude-disk or --only-disk can't leave out, as
-    /// the running system sees it: a ZFS root on GELI (bsdinstall's
-    /// encrypted Auto (ZFS): zroot on ada0p4.eli, swap on ada0p2.eli),
-    /// /var on a gmirror over ada2 and ada3, /home by its diskid name on
-    /// ada4.  ada1 holds a pool also named zroot, not imported: it is no
-    /// reason to keep ada1.
     /// FreeBSD 15.1's own listing (2026-12-28): a mirror, a GELI provider and
     /// labels, which hold nothing open.
     #[test]
@@ -1210,6 +1204,12 @@ pub(super) mod tests {
         assert_eq!(geom_holders(t, "vtbd"), []);
     }
 
+    /// What a dump with --exclude-disk or --only-disk can't leave out, as
+    /// the running system sees it: a ZFS root on GELI (bsdinstall's
+    /// encrypted Auto (ZFS): zroot on ada0p4.eli, swap on ada0p2.eli),
+    /// /var on a gmirror over ada2 and ada3, /home by its diskid name on
+    /// ada4.  ada1 holds a pool also named zroot, not imported: it is no
+    /// reason to keep ada1.
     #[test]
     fn needed_through_geom_and_imported_pools() {
         use crate::parttable::build::{GptSpec, write_gpt};

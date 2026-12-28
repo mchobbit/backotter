@@ -2245,7 +2245,6 @@ pub mod sample {
 mod tests {
     use super::*;
 
-    /// A line's type tells whether it mounts a btrfs, or its device does.
     /// The table is made from a partition's start and length, and read back
     /// by its end: a dump where they disagree would be refused only after
     /// the wipe.
@@ -2259,6 +2258,7 @@ mod tests {
         assert!(e.starts_with("vda1: the layout gives start_lba 2048, sectors 100 and end_lba 2148, which don't fit together"), "{e}");
     }
 
+    /// A line's type tells whether it mounts a btrfs, or its device does.
     #[test]
     fn which_lines_of_fstab_mount_a_btrfs() {
         let v = crate::json::parse(&sample::bios_mbr()).unwrap();

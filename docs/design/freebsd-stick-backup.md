@@ -1229,6 +1229,13 @@ each run, by QEMU's count, and that was this program's order: without it
 FreeBSD sent none.  The run that was killed had stored 2.8 GiB; after the next
 one the store held 4.1 GiB, so all of it was used.
 
+After the second review (`9346f90a2`, the same day) `full` on UFS (BIOS) and
+ZFS (UEFI), `gone`, `pull`, `stops` and `fullstick` were run again.  In
+`fullstick` the snapshots were deleted after a PASS: the program stopped, no
+file on partition 4 changed, and its four commands, typed as they stand, made
+way for a new first backup.  Only words on the screen changed after that, and `fullstick` ran once
+more (`a5784c00d`).
+
 Not checked: a real stick and a real PC; a disk of more than 16 GiB; a
 source with GELI (step 8); a stick that can't be told to write out its memory;
 a password that isn't UTF-8 at a real console (unit tests only).

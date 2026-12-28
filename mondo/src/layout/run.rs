@@ -126,6 +126,7 @@ fn go_on(made: &Value, file: &Path, media: &[PathBuf]) -> String {
 /// How to take one of the answers that the page offers: `--accept` takes none,
 /// and a layout is never written over a file.
 fn another(made: &Value, media: &[PathBuf]) -> String {
+    // autoreviewed: original kept
     let mut open = made.arr_at(&["mondo", "open"]).iter();
     if open.all(|o| o.arr_at(&["change"]).is_empty()) {
         return String::new();
@@ -564,6 +565,7 @@ fn next(layout: &Value, file: &Path, media: &[PathBuf]) -> String {
 
 /// The end of the page of a layout that is in no file.
 fn unwritten_yet(layout: &Value, answers: &Answers, media: &[PathBuf]) -> String {
+    // autoreviewed: original kept
     let command = anew_as("FILE", answers.list(), media);
     if accept::wanting(layout) {
         let change = if another(layout, media).is_empty() {
@@ -711,45 +713,75 @@ fn quoted(path: &Path) -> String {
 mod tests {
     use super::super::testing::*;
     use super::*;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    fn dirs<const N: usize>(all: [&str; N]) -> [PathBuf; N] {
+        all.map(Into::into)
+    }
+
+    fn list(all: impl IntoIterator<Item = Value>) -> Value {
+        Value::Arr(all.into_iter().collect())
+    }
+
+    /// V with nothing in it to say yes to.
+    fn settled_one(v: &Value) -> Value {
+        let mut v = v.clone();
+        set(&mut v, "/mondo/open", list([]));
+        set(&mut v, "/format", READY);
+        v
+    }
+
+    /// `rlvm` with a second disk, `vdb`.
+    fn two_disks() -> Value {
+        let mut f = rlvm();
+        data_group(&mut f, "data", &["a"]);
+        made(&f, &["vdb.use=yes"])
+    }
 
     #[test]
     fn a_command_can_be_copied() {
+        // autorewritten
         for (path, want) in [
             ("/root/a.json", "/root/a.json"),
             ("/mnt/my disc", "'/mnt/my disc'"),
             ("a'b$(x)", "'a'\\''b$(x)'"),
+            ("", "''"),
+            ("/mnt/\u{e4}", "'/mnt/\u{e4}'"),
+            // These have no form to copy, and must not look as if they had.
+            ("a\nb c", "a\\012b c"),
+            ("a\u{202e}b", "a\\342\\200\\256b"),
         ] {
             assert_eq!(quoted(Path::new(path)), want);
         }
-        assert!(!quoted(Path::new("a\nb")).contains('\n'));
+        let odd = OsStr::from_bytes(b"/mnt/\xff");
+        assert_eq!(quoted(Path::new(odd)), "/mnt/\\377");
     }
 
     /// `BKO_HOLT_NO_COMMIT` leaves whoever wanted a file without one.
     #[test]
     fn a_file_that_was_not_written_is_nothing_to_load() {
+        // autorewritten
         let draft = made(&deb(), &[]);
-        let mut whole = draft.clone();
-        set(&mut whole, "/mondo/open", Value::Arr(Vec::new()));
-        set(&mut whole, "/format", READY);
+        let whole = settled_one(&draft);
         for (layout, asked, written, want) in [
             (&whole, true, false, (EXIT_INCOMPLETE, false)),
             (&whole, true, true, (EXIT_OK, true)),
             (&whole, false, false, (EXIT_OK, true)),
             (&draft, true, false, (EXIT_INCOMPLETE, false)),
             (&draft, true, true, (EXIT_INCOMPLETE, false)),
+            (&draft, false, false, (EXIT_INCOMPLETE, false)),
         ] {
             assert_eq!(outcome(layout, asked, written), want);
         }
     }
 
     #[test]
-    fn what_comes_next() {
+    fn a_draft_is_to_be_accepted_next() {
+        // autorewritten
         let v = made(&ubuefi(), &[]);
-        let got = next(
-            &v,
-            Path::new("/root/ubuefi.json"),
-            &["/mnt/a".into(), "/mnt/b".into()],
-        );
+        let file = Path::new("/root/ubuefi.json");
         let want = "
 Written to /root/ubuefi.json, as a draft:
 bko-holt doesn't load it until it is accepted.  Before that it only says
@@ -758,15 +790,42 @@ bko-holt doesn't load it until it is accepted.  Before that it only says
 Nothing has been written to a disk.  To go on with these guesses:
     bko-mondo layout --accept /root/ubuefi.json --media /mnt/a --media /mnt/b
 ";
-        assert_eq!(got, want);
+        assert_eq!(next(&v, file, &dirs(["/mnt/a", "/mnt/b"])), want);
         // It is what holt says.
         let holt = include_str!("../../../holt/src/load/layout.rs");
         assert!(holt.contains(r#""not a bko-holt dump (format {format:?}, want {:?})""#));
-        assert!(DRAFT.contains(&format!(
-            "(format {:?}, want {READY:?})",
-            super::super::assemble::DRAFT
-        )));
-        let got = steps(&v, Path::new("/root/ubuefi.json"), &["/mnt/a".into()], true);
+        let draft = super::super::assemble::DRAFT;
+        assert!(DRAFT.contains(&format!("(format {draft:?}, want {READY:?})")));
+        // Several disks change nothing: no word of `load` before the yes.
+        assert!(!next(&two_disks(), Path::new("a"), &[]).contains("bko-holt load"));
+    }
+
+    #[test]
+    fn what_needs_no_yes_goes_on_at_once() {
+        // autorewritten
+        let v = settled_one(&made(&ubuefi(), &[]));
+        let got = next(&v, Path::new("a"), &dirs(["/m"]));
+        let start = "
+Mondo recorded everything that is needed.  There is nothing to accept.
+
+Written to a.  Next, as root, one after the other:
+  bko-mondo layout --check a --media /m
+";
+        assert!(got.starts_with(start), "{got}");
+        let want = "
+Mondo recorded everything that is needed.  There is nothing to accept.
+
+No file was written.  For one:
+    bko-mondo layout --output FILE --media /m
+";
+        assert_eq!(unwritten_yet(&v, &answers(&[]), &dirs(["/m"])), want);
+    }
+
+    #[test]
+    fn the_steps_and_what_each_does() {
+        // autorewritten
+        let v = made(&ubuefi(), &[]);
+        let got = steps(&v, Path::new("/root/ubuefi.json"), &dirs(["/mnt/a"]), true);
         let want = "\
 Next, as root, one after the other:
   bko-mondo layout --check /root/ubuefi.json --media /mnt/a
@@ -789,11 +848,21 @@ disk each one is), or like /dev/sdb if it has no link there.  If a disk isn't
 blank, bko-holt says so and wants --erase with its name too.
 ";
         assert_eq!(got, want);
-        // Where the files may not fit, that is found out before a disk is erased.
+        // After --check it isn't said again.
+        let got = steps(&v, Path::new("a b"), &dirs(["/m"]), false);
+        let start = "Next, as root, one after the other:\n  bko-holt load 'a b' --map ";
+        assert!(got.starts_with(start), "{got}");
+        assert!(got.contains("\n  bko-mondo unpack --layout 'a b' --media /m\n"));
+    }
+
+    /// Where the files may not fit, that is found out before a disk is erased.
+    #[test]
+    fn the_room_is_counted_before_a_disk_is_erased() {
+        // autorewritten
         let mut f = ubuefi();
         f.names.sets = [(vec![String::new()], 5000)].into();
-        let got = steps(&made(&f, &[]), Path::new("a"), &["/m".into()], true);
-        let look = "
+        let got = steps(&made(&f, &[]), Path::new("a"), &dirs(["/m"]), true);
+        let look = "writes nothing
   bko-mondo check --layout a --media /m
       counts how much room the files need; writes nothing.  It reads the whole
       backup, about as long as unpack.  Go on only if its last line says that
@@ -801,70 +870,124 @@ blank, bko-holt says so and wants --erase with its name too.
   bko-holt load a --map vda=TARGET
       shows";
         assert!(got.contains(look), "{got}");
-        // After --check it isn't said again.
-        let got = steps(&v, Path::new("a"), &["/m".into()], false);
-        assert!(got.starts_with("Next, as root, one after the other:\n  bko-holt load a "));
-        // With a BIOS it is the disk itself.
-        let got = steps(&made(&deb(), &[]), Path::new("a"), &["/m".into()], false);
-        let does = "\n      makes the initramfs and GRUB's menu there, and writes GRUB to the start of\n      TARGET\n";
-        assert!(got.contains(does) && !got.contains("firmware"), "{got}");
-        // Nothing to accept: at once.
-        let mut whole = v.clone();
-        set(&mut whole, "/mondo/open", Value::Arr(Vec::new()));
-        let got = next(&whole, Path::new("a"), &["/m".into()]);
-        let start = "
-Mondo recorded everything that is needed.  There is nothing to accept.
+    }
 
-Written to a.  Next, as root, one after the other:
-  bko-mondo layout --check a --media /m
-";
-        assert!(got.starts_with(start), "{got}");
-        // bko-holt takes no serial number there.
-        let mut two = rlvm();
-        data_group(&mut two, "data", &["a"]);
-        let v = made(&two, &["vdb.use=yes"]);
-        assert!(!next(&v, Path::new("a"), &[]).contains("bko-holt load"));
+    /// With a BIOS that is a disk itself, named where there are several.
+    #[test]
+    fn where_grub_is_written_to() {
+        // autorewritten
+        let on = |v: &Value| {
+            let got = steps(v, Path::new("a"), &[], false);
+            assert!(!got.contains("firmware"), "{got}");
+            let (_, on) = got
+                .split_once("and writes GRUB to the start of\n      ")
+                .unwrap();
+            on.lines().next().unwrap().to_string()
+        };
+        assert_eq!(on(&made(&deb(), &[])), "TARGET");
+        let mut v = two_disks();
+        assert_eq!(on(&v), "vda's TARGET");
+        // It isn't the first disk that counts, but the one with the code.
+        let code = at(&v, "/storage/disks/0/boot_code").clone();
+        set(&mut v, "/storage/disks/0/boot_code", Value::Null);
+        assert_eq!(on(&v), "TARGET");
+        if let Some(d) = v.at_mut(&["storage", "disks", "1"]) {
+            d.put("boot_code", code);
+        }
+        assert_eq!(on(&v), "vdb's TARGET");
+        set(&mut v, "/storage/disks/1/name", Value::Null);
+        assert_eq!(on(&v), "TARGET");
+    }
+
+    #[test]
+    fn each_disk_is_named_with_its_size() {
+        // autorewritten
+        let mut v = two_disks();
         let got = steps(&v, Path::new("a"), &[], true);
-        let erase = " --map vda=TARGET --map vdb=TARGET --through mount --commit\n      ERASES each \
-                     TARGET, makes";
-        assert!(got.contains(erase), "{got}");
-        assert!(
-            got.contains(" to the start of\n      vda's TARGET\n"),
-            "{got}"
-        );
-        assert!(got.contains("\nEach TARGET is a disk to erase"));
-        assert!(got.contains("\nName each by its link in /dev/disk/by-id ("));
+        for part in [
+            " --map vda=TARGET --map vdb=TARGET --through mount --commit\n      ERASES each \
+             TARGET, makes",
+            "\nEach TARGET is a disk to erase, of at least the old one's size: vda 16 GiB, vdb 10 \
+             GiB.\nName each by its link in /dev/disk/by-id (",
+        ] {
+            assert!(got.contains(part), "{got}");
+        }
+        // bko-holt takes no serial number there.
         assert!(!got.contains("serial"));
+        // A file may say anything of its disks.
+        set(&mut v, "/storage/disks/0/name", Value::Null);
+        set(&mut v, "/storage/disks/0/size_bytes", Value::Null);
+        set(&mut v, "/storage/disks/1/name", "v\nb");
+        let got = steps(&v, Path::new("a"), &[], true);
+        assert!(got.contains(" --map ?=TARGET --map v?b=TARGET\n"), "{got}");
+        assert!(got.contains(" size: ? 0 bytes, v?b 10 GiB.\n"), "{got}");
+        set(&mut v, "/storage/disks", list([]));
+        let got = steps(&v, Path::new("a"), &[], true);
+        assert!(got.contains("\n  bko-holt load a\n"), "{got}");
+        assert!(got.contains("ERASES each TARGET, "), "{got}");
+        assert!(got.contains(" size: .\nName each by "), "{got}");
     }
 
     /// `--accept` takes no answers, and no file is written over.
     #[test]
     fn how_to_change_a_guess_is_said_once() {
-        let set = answers(&["vda.table=dos"]);
-        let v = make::make(&no_log(deb()), &set).unwrap();
+        // autorewritten
+        let given = answers(&["vda.table=dos"]);
+        let mut v = make::make(&no_log(deb()), &given).unwrap();
         let want = "\
 To change one, make the layout again, in a new file:
     bko-mondo layout --output NEWFILE --media /m --set vda.table=dos --set NAME=VALUE
 ";
-        let got = go_on(&v, Path::new("a"), &["/m".into()]);
+        let got = go_on(&v, Path::new("a"), &dirs(["/m"]));
         assert!(got.ends_with(&format!(" --media /m\n{want}")), "{got}");
-        let got = unwritten_yet(&v, &set, &["/m".into()]);
+        let got = unwritten_yet(&v, &given, &dirs(["/m"]));
         assert!(got.ends_with("\nTo change one, put --set NAME=VALUE behind that.\n"));
+        // An answer stays one word, on one line.
+        let odd = ["b=it's $(x)", "a=1\n2"].map(Value::from);
+        set(
+            &mut v,
+            "/mondo/answers",
+            list(odd.into_iter().chain([Value::Null])),
+        );
+        let want = " --output NEWFILE --media /m --media '/n o' --set 'b=it'\\''s $(x)' --set \
+                    'a=1?2' --set NAME=VALUE\n";
+        let got = another(&v, &dirs(["/m", "/n o"]));
+        assert!(got.ends_with(want), "{got}");
         // Nothing on the page can be changed.
         assert_eq!(another(&made(&deb(), &[]), &[]), "");
     }
 
     #[test]
     fn a_layout_in_no_file_has_nothing_to_accept_yet() {
-        let set = answers(&["vda.use=yes", "boot.entry=ubuntu"]);
-        let v = make::make(&ubuefi(), &set).unwrap();
-        let got = unwritten_yet(&v, &set, &["/mnt/a b".into()]);
+        // autorewritten
+        let given = answers(&["vda.use=yes", "boot.entry=ubuntu"]);
+        let mut v = make::make(&ubuefi(), &given).unwrap();
         let want = "
 Nothing has been written to a disk.  To go on with these guesses, write the
 layout to a file first, and then accept that:
     bko-mondo layout --output FILE --media '/mnt/a b' --set boot.entry=ubuntu --set vda.use=yes
 ";
-        assert_eq!(got, want);
+        assert_eq!(unwritten_yet(&v, &given, &dirs(["/mnt/a b"])), want);
+        // The user's own answers are no guesses, but want a yes too.
+        set(&mut v, "/mondo/open", list([]));
+        let got = unwritten_yet(&v, &given, &[]);
+        assert!(
+            got.contains("To go on with it as it is, write the\n"),
+            "{got}"
+        );
+        let got = go_on(&v, Path::new("a"), &[]);
+        assert!(got.contains("To go on with it as it is:\n"), "{got}");
+    }
+
+    #[test]
+    fn a_yes_is_to_the_answers_and_the_edits_too() {
+        let f = ubuefi();
+        let mut file = made(&f, &["vda.use=yes", "boot.entry=ubuntu"]);
+        let open = file.arr_at(&["mondo", "open"]).len();
+        assert!(open > 0);
+        assert_eq!(points(&accept::judge(&file, &f).unwrap()), open + 2);
+        set(&mut file, "/host/hostname", "other");
+        assert_eq!(points(&accept::judge(&file, &f).unwrap()), open + 3);
     }
 
     #[test]
@@ -875,5 +998,72 @@ layout to a file first, and then accept that:
         lost.mountlist = super::super::Found::Absent;
         let f: Failed = stopped(&lost, &[]).into();
         assert_eq!(f.exit, EXIT_REFUSED);
+    }
+
+    struct Tmp(PathBuf);
+
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Nobody waits for the media to hear that the file is no good.
+    #[test]
+    fn a_wrong_file_is_told_before_a_medium_is_opened() {
+        // autorewritten
+        let dir = format!("bko-mondo-run-{}", std::process::id());
+        let tmp = Tmp(std::env::temp_dir().join(dir));
+        fs::create_dir(&tmp.0).unwrap();
+        let at = |name: &str| tmp.0.join(name);
+        fs::write(at("binary"), b"{\"a\": \"\xff\"}").unwrap();
+        fs::write(at("text"), "{").unwrap();
+        fs::write(at("json"), "{}").unwrap();
+        symlink("json", at("link")).unwrap();
+        symlink("nothing", at("dangling")).unwrap();
+        let tools = Tools::default();
+        let with = With {
+            media: &[],
+            tools: &tools,
+            no_commit: false,
+            json: false,
+        };
+        let stop = |action: &Action| {
+            let f = run(action, with).unwrap_err();
+            assert_eq!(f.exit, EXIT_REFUSED);
+            (f.stop.why.code, f.stop.why.text)
+        };
+        let no_media = render::tests::no_media();
+        for (name, code, text) in [
+            ("missing", "not_a_layout", "missing: "),
+            ("missing/a", "output", "the directory of "),
+            ("link", "output", "link is a symbolic link"),
+            ("dangling", "output", "dangling is a symbolic link"),
+            ("binary", "not_a_layout", "binary isn't UTF-8"),
+            ("text", "not_a_layout", "text isn't JSON: "),
+        ] {
+            let file = at(name);
+            let checked = stop(&Action::Check(file.clone()));
+            assert_eq!(checked.0, code, "{name}");
+            assert!(checked.1.contains(text), "{}", checked.1);
+            // `check --layout` and `unpack --layout` say the same.
+            let s = places(&file, &no_media, &tools).unwrap_err();
+            assert_eq!((s.why.code, s.why.text), checked);
+            let s = usable(&file, &[], &no_media, &tools).unwrap_err();
+            assert_eq!((s.why.code, s.why.text), checked);
+        }
+        // Whether it is of this backup only the media can tell.
+        let checked = stop(&Action::Check(at("json")));
+        assert_eq!(checked.0, "medium_missing");
+
+        let make = |name: &str| Action::Make {
+            answers: answers(&[]),
+            output: Some(at(name)),
+        };
+        for name in ["json", "dangling", "missing/a"] {
+            assert_eq!(stop(&make(name)).0, "output", "{name}");
+        }
+        assert_eq!(stop(&make("new")).0, "medium_missing");
+        assert!(!at("new").exists());
     }
 }

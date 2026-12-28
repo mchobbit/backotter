@@ -5,8 +5,9 @@ use super::tables::{bad, lines};
 use std::collections::{BTreeMap, BTreeSet};
 
 const WHAT: &str = "the log's fdisk section";
-/// More than fdisk ever lists, and partitions on one disk.
+/// Blocks in one log: more than fdisk ever lists.
 const DISKS_MAX: usize = 4096;
+/// Partitions on one disk: more than fdisk ever lists.
 const PARTS_MAX: usize = 256;
 
 /// One block: a disk, an LV, a RAM disk.
@@ -64,8 +65,8 @@ pub enum PartKind {
     Gpt(String),
 }
 
-/// The names that fdisk prints beside the types of an MBR disk that matter here: a row
-/// where the two don't go together is damaged.  Any other name says nothing.
+/// What fdisk calls the types of an MBR disk that matter here.  A row where name and
+/// type don't go together is damaged; any other name says nothing.
 const NAMES: [(&str, u8); 11] = [
     ("Extended", 0x05),
     ("HPFS/NTFS/exFAT", 0x07),

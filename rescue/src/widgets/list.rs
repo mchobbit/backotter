@@ -162,26 +162,27 @@ impl List {
         self.rows.is_empty()
     }
 
-    /// The first row shown: it changes only when the list scrolls.
+    /// The first item shown: it changes only when the list scrolls.
     pub fn top(&self) -> usize {
         self.top
     }
 
     /// Up and Down; true when the focus moved.  With nothing chosen
-    /// either arrow lands on the first row.
+    /// either arrow lands on the first item.
     pub fn key(&mut self, k: Key) -> bool {
-        let n = self.rows.len();
-        if n == 0 {
+        // autorewritten
+        let Some(last) = self.rows.len().checked_sub(1) else {
             return false;
-        }
-        let next = match (self.cur, k) {
-            (None, Key::Up | Key::Down) => 0,
-            (Some(c), Key::Up) => c.saturating_sub(1),
-            (Some(c), Key::Down) => (c + 1).min(n - 1),
+        };
+        let next = match (k, self.cur) {
+            (Key::Up | Key::Down, None) => 0,
+            (Key::Up, Some(cur)) => cur.saturating_sub(1),
+            (Key::Down, Some(cur)) => (cur + 1).min(last),
             _ => return false,
         };
         let moved = self.cur != Some(next);
         self.cur = Some(next);
+        // At either end too: the layout may have changed the window.
         self.top = items_window(&self.heights(), usize::from(self.window), next, self.top).0;
         moved
     }

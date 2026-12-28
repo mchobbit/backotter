@@ -841,7 +841,8 @@ pub(crate) fn directory(e: &Value) -> String {
 /// The mounts of the filesystem on DEV that show only directories of it (of a
 /// btrfs: of a subvolume), binds, where no mount of dump V shows what those are
 /// in: a backup of files has nothing beside them.  None of what another mount
-/// hid (HIDDEN, `groups`'), of an ESP, nor beside an own tree.
+/// hid (HIDDEN, `groups`'), of an ESP, nor beside an own tree.  (An older dump
+/// has no `backup_sources`: what was mounted is taken for one.)
 pub(crate) fn only_parts<'a>(
     v: &'a Value,
     dev: &str,
@@ -852,9 +853,10 @@ pub(crate) fn only_parts<'a>(
     let (whole, mut parts): (Vec<&Value>, Vec<&Value>) = its.partition(|e| directory(e).is_empty());
     let root = |e: &'a Value| e.get_str("root").unwrap_or_default();
     parts.retain(|e| !whole.iter().any(|w| under_dir(root(e), root(w))));
+    let older = v.at(&["storage", "backup_sources"]).is_none();
     let from = v.arr_at(&["storage", "backup_sources"]).iter();
     let from: Vec<&str> = from.filter_map(|b| b.get_str("device")).collect();
-    let read = |e: &Value| devices(v, e).iter().any(|d| from.contains(d));
+    let read = |e: &Value| older || devices(v, e).iter().any(|d| from.contains(d));
     let first = parts.first().copied();
     if tree_of(v).is_some() || first.is_none_or(|e| is_esp(v, e) || !read(e)) {
         parts.clear();

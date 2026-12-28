@@ -2605,8 +2605,9 @@ impl Builder<'_> {
     /// among them, where any of them was: the mount table names only one)
     /// and whether it was.  None where the dump
     /// doesn't record what was mounted (`mounted_at`: Linux's dumps have
-    /// it) or what a backup has (`backup_sources`: Sculpt's has none), nor
-    /// on `SteamOS`, which says it itself.
+    /// it) or what a backup has (`backup_sources`; an older Linux dump without
+    /// it goes by its mounts, but not beside an own tree; Sculpt's has
+    /// neither), nor on `SteamOS`, which says it itself.
     fn unbacked(&self, src: &str, c: &Value) -> Option<(Vec<String>, Vec<String>, bool)> {
         let ty = s(c, "type").unwrap_or_default();
         if !FILLED.contains(&ty.as_str()) || super::steamos::of(&self.layout.v).is_some() {
@@ -2639,10 +2640,15 @@ impl Builder<'_> {
                 })
         };
         let mut at = mounted_at(src)?;
-        self.layout
-            .v
+        let v = &self.layout.v;
+        let recorded = v
             .at(&["storage", "backup_sources"])
-            .and_then(Value::as_array)?;
+            .is_some_and(|b| b.as_array().is_some());
+        let by_mounts =
+            || !v.arr_at(&["storage", "mounts"]).is_empty() && covered::tree_of(v).is_none();
+        if !recorded && !by_mounts() {
+            return None;
+        }
         // Every device of a btrfs of several.
         let uuid = s(c, "uuid");
         let mut devs = vec![src.to_string()];

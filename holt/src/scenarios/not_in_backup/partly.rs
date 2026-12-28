@@ -316,6 +316,46 @@ fn a_part_of_one_in_luks_on_an_lv_is_warned_of() {
     );
 }
 
+/// V as a dump of before 2026-11-11 has it: without `backup_sources`.
+fn older(mut v: Value) -> Value {
+    let Some(Value::Obj(storage)) = v.at_mut(&["storage"]) else {
+        panic!()
+    };
+    storage.retain(|(k, _)| k != "backup_sources" && k != "covered_by_recorded");
+    v
+}
+
+/// An older dump, which has no `backup_sources`, goes by its mounts.
+#[test]
+fn an_older_dump_goes_by_what_was_mounted() {
+    let t = two_disks();
+    let (on, args) = (itself(&t, &DISKS), in_place(&DISKS));
+    let whole = "30 22 8:161 / /srv rw,relatime - ext4 /dev/sdk1 rw\n";
+    for (mounts, why) in [
+        (String::new(), Some("unmounted")),
+        (bind(30, "/sub", "/mnt/y"), Some("part")),
+        (whole.to_string(), None),
+    ] {
+        let mut v = older(hidden_dump(&t, "", &format!("{mounts}{OTHER_DISK}"), &[]));
+        let p = only_copies(&v, &on, &args, &[]);
+        let said: Vec<_> = p
+            .iter()
+            .map(|p| (p.str_field("dev"), why_and_way(p).0))
+            .collect();
+        let want: Vec<_> = why.map(|w| (Some("sdk1"), w)).into_iter().collect();
+        assert_eq!(said, want, "{mounts}");
+        assert_eq!(
+            only_copies(&v, &on, &args, &["--accept-empty", "sdk1"]).len(),
+            0
+        );
+        // One that has no mounts either can't tell.
+        v.at_mut(&["storage"])
+            .unwrap()
+            .put("mounts", Vec::<Value>::new());
+        assert_eq!(only_copies(&v, &on, &args, &[]).len(), 0, "{mounts}");
+    }
+}
+
 /// Which subvolumes the dump V says no mount shows.
 fn unmounted_subvolumes(v: &Value) -> Vec<String> {
     let mut w = warning_texts(v);

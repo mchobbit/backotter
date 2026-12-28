@@ -1249,10 +1249,14 @@ struct Esp {
     dir: crate::testutil::TempDir,
     argv: Vec<String>,
     disks: Vec<(&'static str, &'static str, &'static str, bool)>,
+    /// Other programs than `run`'s: a sysfs or an LVM that says otherwise.
+    more: Vec<(&'static str, &'static str)>,
 }
 
 /// A LUKS container that the other Debian's /boot is in.
 const LUKS: &str = "aaaabbbb-cccc-dddd-eeee-ffff00001111";
+/// A sysfs where every device is active: `cat`'s part of it.
+const SYSFS: &str = "case \"$1\" in */size) echo 2048 ;; */md0/md/array_state) echo active ;; */dm-*/dm/suspended) echo 0 ;; *) exit 1 ;; esac";
 /// More of the fakes: MV and CP replace those programs.
 #[derive(Default)]
 struct With<'a> {
@@ -1278,6 +1282,7 @@ impl Esp {
             dir,
             argv,
             disks: vec![(ROOT, "/dev/vda2", "ext4", false)],
+            more: Vec::new(),
         };
         e.write("debian/grub.cfg", file);
         for f in [
@@ -1330,11 +1335,14 @@ impl Esp {
             .disks
             .iter()
             .filter(|(.., open)| *open)
-            .map(|(_, d, ..)| {
-                format!(
-                    "/sys/class/block/{}/holders|",
-                    d.rsplit('/').next().unwrap()
-                )
+            .map(|(_, d, ty, _)| {
+                let holder = match *ty {
+                    "linux_raid_member" => "md0",
+                    "bcache" => "bcache0",
+                    _ => "dm-0",
+                };
+                let name = d.rsplit('/').next().unwrap();
+                format!("/sys/class/block/{name}/holders) echo {holder} ;; ")
             })
             .collect();
         let blkid = format!(
@@ -1344,9 +1352,14 @@ impl Esp {
             ("blkid", with.blkid.map_or(blkid, String::from)),
             (
                 "ls",
-                format!("case '{open}' in *\"$2|\"*) echo dm-0 ;; esac"),
+                format!("[ \"$1\" = -A ] || exit 2; case \"$2\" in {open}*) exit 2 ;; esac"),
             ),
+            ("cat", SYSFS.into()),
+            ("dd", "exit 0".into()),
+            ("pvs", "echo '  vg0'".into()),
+            ("lvs", "printf '  root active\\n  boot active\\n'".into()),
         ];
+        all.extend(self.more.iter().map(|(p, x)| (*p, (*x).to_string())));
         all.extend(with.mv.map(|x| ("mv", x.to_string())));
         all.extend(with.cp.map(|x| ("cp", x.to_string())));
         let bin = fakes(self.dir.path(), &all);
@@ -1430,9 +1443,23 @@ fn debians_file_is_corrected_only_where_its_debian_is_gone() {
     Esp::new(&(stub(ROOT) + "\n"), &[]).leaves_all(true, "which is on /dev/vda2: left as restored");
     let mut e = Esp::new(&stub(GONE), &[GONE, "/dev/vda3"]);
     e.disks.push((GONE, "/dev/sdb2", "ext4", false));
-    e.leaves_all(true, "which is on /dev/sdb2: left as restored");
-    e.disks.push((GONE, "/dev/vda3", "ext4", false));
-    e.leaves_all(true, "which is on /dev/sdb2: left as restored");
+    let mut other = Esp::new(&stub(GONE), &[LUKS, "/dev/vda4"]);
+    other.disks.clone_from(&e.disks);
+    other.leaves_all(true, "which is on /dev/sdb2: left as restored");
+    // (The source's old disk, still attached: said, with the command, since
+    // that disk may go.)
+    let copy = "run in the ESP's directory: cp EFI/MX/grub.cfg EFI/debian/grub.cfg";
+    for new_too in [false, true] {
+        if new_too {
+            e.disks.push((GONE, "/dev/vda3", "ext4", false));
+        }
+        let (_, _, err) = e.run(&With::default());
+        assert!(err.contains(copy), "{err}");
+        e.leaves_all(
+            false,
+            "which is on /dev/sdb2, and not only in what load made empty",
+        );
+    }
     // So is the container that it is in, locked.
     let mut e = Esp::new(&locked, &[]);
     e.disks.push((LUKS, "/dev/sdb3", "crypto_LUKS", false));
@@ -1446,7 +1473,7 @@ fn debians_file_is_corrected_only_where_its_debian_is_gone() {
     ] {
         let mut e = Esp::new(&stub(GONE), &[]);
         e.disks.push(("a", at, ty, false));
-        e.leaves_all(false, &format!("the array on {at}, which aren't open"));
+        e.leaves_all(false, &format!("the array on {at}, which aren't all open"));
     }
     let half = stub(GONE);
     for file in [
@@ -1465,6 +1492,106 @@ fn debians_file_is_corrected_only_where_its_debian_is_gone() {
     ] {
         Esp::new(file, &[]).leaves_all(false, "isn't as grub-install writes it");
     }
+}
+
+/// An array that is assembled and gives nothing (a degraded RAID1 that isn't
+/// started), and a volume group with a volume that isn't active, have holders
+/// in sysfs all the same: Debian's filesystem may be there, unseen.  Nor is
+/// one enough whose holder can't be read.
+#[test]
+fn an_array_or_volume_that_isnt_active_may_hold_the_debian() {
+    let raid = ("b", "/dev/sdb1", "linux_raid_member", true);
+    let pv = ("a", "/dev/sdb2", "LVM2_member", true);
+    let bcache = ("c", "/dev/sdb3", "bcache", true);
+    let inactive =
+        "case \"$1\" in */size) echo 2048 ;; */array_state) echo inactive ;; *) exit 1 ;; esac";
+    let empty = "case \"$1\" in */size) echo 0 ;; */array_state) echo clean ;; *) exit 1 ;; esac";
+    let suspended = "case \"$1\" in */size) echo 2048 ;; */suspended) echo 1 ;; *) exit 1 ;; esac";
+    for (disk, more) in [
+        (raid, ("cat", inactive)),
+        (raid, ("cat", empty)),
+        (raid, ("cat", "exit 1")),
+        (raid, ("dd", "exit 1")),
+        (bcache, ("cat", empty)),
+        (pv, ("cat", suspended)),
+        (pv, ("dd", "exit 1")),
+        (pv, ("lvs", "printf '  root active\\n  boot \\n'")),
+        (pv, ("lvs", "printf '  root active\\n  boot unknown\\n'")),
+        (pv, ("lvs", "exit 5")),
+        (pv, ("pvs", "exit 5")),
+    ] {
+        let mut e = Esp::new(&stub(GONE), &[]);
+        e.disks.push(disk);
+        e.more.push(more);
+        let says = format!("the array on {}, which aren't all open", disk.1);
+        e.leaves_all(false, &says);
+        // All active and readable, they hide nothing.
+        e.more.clear();
+        e.corrects();
+    }
+}
+
+/// Debian's /boot in a LUKS container that was open when the dump was made and
+/// had it mounted nowhere: load makes the container, open, and the filesystem
+/// in it empty.  The step gets the filesystem's device, and the plan says that
+/// the file is corrected, and what may prevent it.
+#[test]
+fn a_debian_in_an_open_luks_container_is_planned() {
+    let file = in_luks();
+    for os in [Mx, Antix] {
+        let t = machine_on(os, Some(GONE));
+        debians_loaders(&t, "debian", GONE, OTHER);
+        t.file("/boot/efi/EFI/debian/grub.cfg", file.as_str());
+        with_entries(&t, os, &[1, 2], 1);
+        let mut v = dump(&t);
+        let at = ["storage", "disks", "0", "partitions", "2", "content"];
+        let ext4 = v.at(&at).unwrap().clone();
+        let luks = format!(
+            r#"{{"type": "crypto_LUKS", "usage": "crypto", "uuid": "{LUKS}", "label": null, "version": "2", "segments": {{"0": {{"offset": "16777216", "size": "dynamic"}}}}}}"#
+        );
+        *v.at_mut(&at).unwrap() = crate::json::parse(&luks).unwrap();
+        let dm = format!(
+            r#"{{"name": "dm-0", "kind": "dm", "size_bytes": 16777216, "slaves": ["vda3"], "content": {}, "dm": {{"dm_name": "debboot", "mapper_path": "/dev/mapper/debboot", "target": "crypt", "crypt_type": "LUKS2"}}}}"#,
+            ext4.compact()
+        );
+        let dms = Value::Arr(vec![crate::json::parse(&dm).unwrap()]);
+        set_at(&mut v, &["storage", "dm_devices"], dms);
+        let args = stub_args(&v, &[]).unwrap();
+        assert_eq!(args[2..], [GONE, "/dev/mapper/debboot"]);
+        let notes = plan_of(&v, &[]).notes;
+        assert!(
+            notes.iter().any(|n| n
+                .starts_with("EFI/debian/grub.cfg: its menu was on dm-0 (ext4), made empty")
+                && n.contains("such as the source's old disk, still attached")
+                && n.contains("a warning gives the command")),
+            "{notes:?}"
+        );
+    }
+}
+
+/// EFI/debian/grub.cfg for a /boot in the container `LUKS`.
+fn in_luks() -> String {
+    format!("cryptomount -u {}\n{}", LUKS.replace('-', ""), stub(GONE))
+}
+
+/// Of that Debian the step corrects the file: the container is open, so it
+/// hides nothing.  A closed one holds the file back, and beside an empty
+/// filesystem that load made, that is said.
+#[test]
+fn an_open_luks_container_holds_nothing_back() {
+    let mut e = Esp::new(&in_luks(), &[GONE, "/dev/mapper/debboot"]);
+    e.disks.extend([
+        (LUKS, "/dev/vda3", "crypto_LUKS", true),
+        (GONE, "/dev/mapper/debboot", "ext4", false),
+    ]);
+    e.corrects();
+    e.write("debian/grub.cfg", &in_luks());
+    // The source's old disk, its container closed.
+    e.disks.push((LUKS, "/dev/sdb3", "crypto_LUKS", false));
+    e.leaves_all(
+        false,
+        "which is on /dev/sdb3, and not only in what load made empty",
+    );
 }
 
 /// The step where a file isn't what it should be, or a tool isn't there: it

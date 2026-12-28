@@ -69,6 +69,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "mv",
     "nsenter",
     "od",
+    "pvs",
     "readlink",
     "realpath",
     "redoxfs",

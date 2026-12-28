@@ -488,7 +488,9 @@ the machine then, and says what it did.
 |---|---|
 | leads to a filesystem that is on no disk of the machine | replaces the content |
 | leads to one that load made empty, because it wasn't mounted when the dump was made | replaces the content: the usual dual boot on one disk |
-| leads to a filesystem that is restored, or is on another disk, also in a LUKS container that is locked | leaves it byte for byte |
+| leads to a filesystem that is restored, or is on another disk of the machine | leaves it byte for byte |
+| names a LUKS container (`cryptomount -u`) that is on a disk and closed | leaves it byte for byte |
+| leads to a filesystem that load made empty and that is on another disk too: the source's old disk, still attached | leaves it, with a warning that gives the command to run if that disk goes |
 | holds anything but the lines that `grub-install` writes, or names no UUID, or one of a ZFS pool or a FAT | leaves it, with a warning |
 | isn't there | makes nothing |
 | is a symbolic link, or a directory on the way is one | leaves it, with a warning |
@@ -496,8 +498,27 @@ the machine then, and says what it did.
 It also leaves the file, with a warning, if:
 
 - `EFI/MX/grub.cfg` isn't there, or leads to a filesystem that isn't found;
-- a disk has LVM volumes, an array or a bcache that aren't open: the Debian may be in there;
+- a disk is part of an array, a volume group or a bcache that isn't all active and readable:
+  the Debian may be in there. An array can be assembled and not started, and a group can
+  have one volume that isn't active; both count. A thin snapshot that LVM leaves inactive
+  does too, so there the file is never corrected by itself;
 - `blkid` isn't there or fails, or the new file can't be written.
+
+What counts as a file that `grub-install` writes:
+
+- Every line is a `cryptomount -u`, a `search` by UUID, a `set prefix=`, an `insmod`, a
+  `configfile`, a comment or empty.
+- The step doesn't look at the path after `configfile`, nor at what follows
+  `set prefix=...;` on the same line. A file that you changed only there is replaced too,
+  if its filesystem isn't restored.
+
+What the step can't see:
+
+- **A closed LUKS container is recognised only by a `cryptomount` line.** If the file has
+  none, and the filesystem that it names is in a closed container, it is replaced.
+  `grub-install` writes that line whenever `/boot` is encrypted.
+- **Only `EFI/debian` on the ESP that `grub-install` writes to is corrected**, never one on a
+  second ESP.
 
 What load promises:
 
@@ -582,6 +603,12 @@ compared with 3d865ad12:
 - The step's script ran in the unit tests as a real shell script on a scratch folder, with
   a made-up `blkid`: each case in the tables above, and runs killed before, during and after
   the write. It hasn't run on a real ESP yet.
+
+After a second review the step's script got stricter (arrays, volume groups, the source's
+old disk, open LUKS containers), and the plan's note longer. The same plans were compared
+with 63b019f13. The step is in the same plans, with the same arguments. No other command
+differs. The notes differ in 9,962 plans (7,548 of MX, 2,414 of antiX, all beside another
+system), by the longer note. Four unit tests fail with the script and note from before.
 
 ### Known limits
 

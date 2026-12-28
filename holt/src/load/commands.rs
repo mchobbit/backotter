@@ -3125,8 +3125,12 @@ pub(crate) const GRUB_KEEP_FALLBACK: &str = "case \"$(\"$1\" --help 2>&1)\" in *
 /// form, `set prefix`, `configfile`.  It is replaced if none of its UUIDs is on
 /// a disk of the machine now, those that load made empty aside.  Anything else
 /// leaves it byte for byte, with a `warning:` where that is because it can't be
-/// told: another file, a symbolic link, no blkid, or volumes or an array that
-/// aren't open.  EFI/ID/grub.cfg must lead to a filesystem that blkid finds, or
+/// told: another file, a symbolic link, no blkid, or an array or volumes that
+/// aren't all active and readable, by sysfs and by LVM's own word (an array can
+/// be assembled and give nothing).  So too where the filesystem that load made
+/// empty is on another disk as well: the source's old one, still attached.  A
+/// LUKS container holds the file back only while it is closed; in an open one
+/// blkid sees.  EFI/ID/grub.cfg must lead to a filesystem that blkid finds, or
 /// blkid's word is worth nothing.
 ///
 /// The new file is made in EFI/ID and renamed over the old one, so that a run
@@ -3135,7 +3139,7 @@ pub(crate) const GRUB_KEEP_FALLBACK: &str = "case \"$(\"$1\" --help 2>&1)\" in *
 pub(crate) const GRUB_DEBIAN_STUB: &str = r#"e=$1/EFI id=$2; shift 2
 f=$e/debian/grub.cfg own=EFI/$id/grub.cfg mine=$e/$id/grub.cfg; new=$mine.bko-new
 left() {
-  how=; [ ! -f "$mine" ] || how=". If it leads to no system of this machine, copy $own over it, on the ESP"
+  how=; [ ! -f "$mine" ] || how=". If it leads to no system that this machine keeps, run in the ESP's directory: cp $own EFI/debian/grub.cfg"
   echo "warning: EFI/debian/grub.cfg is left as restored: $1$how" >&2
   exit 0
 }
@@ -3153,7 +3157,7 @@ ids() {
     NF == 0 || /^[ \t]*#/ { next }
     $1 == "search.fs_uuid" && $3 == "root" { all = all " " id($2); n++; next }
     $1 == "search" && / --fs-uuid / && / --set=root / { all = all " " id($NF); n++; next }
-    $1 == "cryptomount" && $2 == "-u" && NF == 3 { all = all " " hex($3); next }
+    $1 == "cryptomount" && $2 == "-u" && NF == 3 { all = all " luks:" hex($3); next }
     $1 == "set" && $2 ~ /^prefix=/ || $1 == "insmod" && NF == 2 { next }
     $1 == "configfile" { menu = 1; next }
     { bad = 1 }
@@ -3161,12 +3165,30 @@ ids() {
 }
 at() { blkid -c /dev/null -o device -t "UUID=$1"; }
 made() {
-  u=$1 d=$(readlink -f "$2"); shift 2
+  u=$1 w=$(readlink -f "$2"); shift 2
   while [ $# -ge 2 ]; do
-    [ "$1" != "$u" ] || [ "$(readlink -f "$2")" != "$d" ] || return 0
+    [ "$1" != "$u" ] || [ "$(readlink -f "$2")" != "$w" ] || return 0
     shift 2
   done
   return 1
+}
+live() {
+  b=/sys/class/block/$1
+  size=$(cat "$b/size" 2>/dev/null); [ "${size:-0}" -gt 0 ] || return 1
+  case $1 in
+    md*) state=$(cat "$b/md/array_state" 2>/dev/null)
+      case $state in clean | active | active-idle | readonly | read-auto | write-pending) ;; *) return 1 ;; esac ;;
+  esac
+  [ "$(cat "$b/dm/suspended" 2>/dev/null)" != 1 ] || return 1
+  dd if="/dev/$1" of=/dev/null bs=4096 count=1 2>/dev/null
+}
+opened() {
+  h=$(readlink -f "$1"); h=$(ls -A "/sys/class/block/${h##*/}/holders" 2>/dev/null); [ -n "$h" ] || return 1
+  for n in $h; do live "$n" || return 1; done
+}
+volumes() {
+  g=$(pvs --devicesfile "" --noheadings -o vg_name "$1" 2>/dev/null | tr -d ' '); [ -n "$g" ] || return 1
+  lvs --devicesfile "" --noheadings -o lv_name,lv_active "$g" 2>/dev/null | awk '$2 != "active" { bad = 1 } END { exit bad || !NR }'
 }
 if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo "no EFI/debian/grub.cfg on the ESP, and none is made"; exit 0; fi
 for x in "$e" "$e/debian" "$f" "$e/$id" "$mine"; do
@@ -3177,20 +3199,31 @@ rm -f "$new"
 if cmp -s "$mine" "$f"; then echo "EFI/debian/grub.cfg is the same as $own"; exit 0; fi
 command -v blkid >/dev/null || left "blkid isn't installed here, to look for what it leads to"
 to=$(ids "$f") || left "where it leads can't be told, as it isn't as grub-install writes it"
+all=$to; empty=; to=$(echo "$all" | sed 's/luks://g')
 for x in $to; do
-  on=$(at "$x")
+  case " $* " in *" $x "*) empty=1 ;; esac
+done
+for y in $all; do
+  x=${y#luks:} on=$(at "${y#luks:}")
   case $? in 0 | 2) ;; *) left "blkid can't say whether $x is on a disk here" ;; esac
   for d in $on; do
-    made "$x" "$d" "$@" || { echo "EFI/debian/grub.cfg leads to $x, which is on $d: left as restored"; exit 0; }
+    if made "$x" "$d" "$@"; then continue; fi
+    if [ "$x" != "$y" ] && opened "$d"; then continue; fi
+    [ -z "$empty" ] || left "it leads to $x, which is on $d, and not only in what load made empty (is the source's old disk still attached?)"
+    echo "EFI/debian/grub.cfg leads to $x, which is on $d: left as restored"
+    exit 0
   done
 done
 [ -f "$mine" ] || left "it leads to $to, which isn't restored, but there is no $own to put there"
 for x in $(ids "$mine" || echo none); do
-  [ -n "$(at "$x")" ] || left "blkid doesn't find the filesystem that $own leads to"
+  [ -n "$(at "${x#luks:}")" ] || left "blkid doesn't find the filesystem that $own leads to"
 done
-for d in $(blkid -c /dev/null -s TYPE | sed -n '/"zfs_member"/d; s/^\(.*\): TYPE="[^"]*_member".*/\1/p; s/^\(.*\): TYPE="bcache".*/\1/p'); do
-  n=$(readlink -f "$d")
-  [ -n "$(ls -A "/sys/class/block/${n##*/}/holders" 2>/dev/null)" ] || left "it leads to $to, which may be in the volumes or the array on $d, which aren't open"
+for y in $(blkid -c /dev/null -s TYPE | sed -n '/"zfs_member"/d; s/^\(.*\): TYPE="\([^"]*_member\)".*/\2:\1/p; s/^\(.*\): TYPE="bcache".*/bcache:\1/p'); do
+  d=${y#*:}
+  if opened "$d"; then
+    if [ "${y%%:*}" != LVM2_member ] || volumes "$d"; then continue; fi
+  fi
+  left "it leads to $to, which may be in the volumes or the array on $d, which aren't all open"
 done
 if cp "$mine" "$new" && sync "$new" && cmp -s "$mine" "$new" && mv -f "$new" "$f"; then
   sync -f "$f" || sync
@@ -17319,7 +17352,7 @@ impl Builder<'_> {
             Cmd::script(GRUB_DEBIAN_STUB, &args)
                 .why(format!("EFI/debian/grub.cfg gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, if what it leads to isn't restored and is on no other disk of the machine; else it stays as it is", gazelle_called(self.gazelle().unwrap_or(id))))
                 .warns()
-                .may_lack(&["blkid"]),
+                .may_lack(&["blkid", "pvs", "lvs"]),
         )
     }
 
@@ -17343,7 +17376,7 @@ impl Builder<'_> {
     fn gazelle_stub_note(&self, id: &str) -> Option<String> {
         let why = self.stub_corrected(id)?;
         Some(format!(
-            "EFI/debian/grub.cfg: {why}. After grub-install it gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, so that a GRUB that reads it starts this system; not if another disk of the machine has that filesystem then. Everything else in EFI/debian stays as restored",
+            "EFI/debian/grub.cfg: {why}. After grub-install it gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, so that a GRUB that reads it starts this system; not if another disk of the machine has that filesystem then, such as the source's old disk, still attached: the file then stays as restored, and, where load made that filesystem empty here, a warning gives the command that corrects it. Everything else in EFI/debian stays as restored",
             gazelle_called(self.gazelle()?)
         ))
     }

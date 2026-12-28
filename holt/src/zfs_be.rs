@@ -455,6 +455,134 @@ fn at_or_under(a: &str, b: &str) -> bool {
     a == b || a.strip_prefix(b).is_some_and(|r| r.starts_with('/'))
 }
 
+/// ROOT's pool (ROOT the dataset mounted at `/`, with mountpoint `/`), if
+/// its bootfs is another dataset, not ROOT's ancestor, that RESTORED says
+/// has no files of its own in the backup (no backup source): it would come
+/// back empty, so load makes ROOT the bootfs (audit zfs-1).  Not
+/// `TrueNAS`'s pool, which has its own warning and refusal
+/// (`bootfs_not_booted`).  (pool, bootfs)
+pub(crate) fn bootfs_unbacked(
+    tools: &Value,
+    root: &str,
+    restored: &dyn Fn(&str) -> bool,
+) -> Option<(String, String)> {
+    // autorewritten
+    let named = |list: &str, name: &str| {
+        tools
+            .arr_at(&[list])
+            .iter()
+            .find(|v| v.get_str("name") == Some(name))
+    };
+    let pool = pool_of(root);
+    if pool == TRUENAS_POOL || named("datasets", root)?.get_str("mountpoint") != Some("/") {
+        return None;
+    }
+    let bootfs = named("imported_pools", pool)?.str_at(&["properties", "bootfs"])?;
+    let none_set = matches!(bootfs, "-" | "");
+    if none_set || at_or_under(root, bootfs) || restored(bootfs) {
+        return None;
+    }
+    Some((pool.to_string(), bootfs.to_string()))
+}
+
+/// The dump's warning for `bootfs_unbacked`, SRC the backup sources
+/// (Linux): load restores a BE through its own only, one a backup mounts
+/// under `BE_DIR` (no `from`: `load::zfs_be`'s `find_be_mounts`), not
+/// through a mount the running system has.
+pub(crate) fn bootfs_warning(tools: &Value, root: &str, src: &[BackupSource]) -> Option<String> {
+    // autorewritten
+    let under_be_dir = format!("{BE_DIR}/");
+    let restored = |ds: &str| {
+        src.iter()
+            .any(|b| b.source == ds && b.from.is_none() && b.path.starts_with(&under_be_dir))
+    };
+    let (pool, bootfs) = bootfs_unbacked(tools, root, &restored)?;
+    Some(format!(
+        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key) and dump again to keep it the bootfs"
+    ))
+}
+
+/// Each `TrueNAS` pool whose bootfs BE isn't the one mounted (booted): (the
+/// bootfs's dataset, the mounted one's).  Its bootfs gets no backup source
+/// (it isn't inactive), and load would mount it as `/` with the running
+/// system's files: the dump warns and load refuses it.
+pub(crate) fn bootfs_not_booted(bes: &[BootEnv]) -> Vec<(String, String)> {
+    let truenas = || bes.iter().filter(|b| b.rule == Rule::TrueNas);
+    truenas()
+        .filter(|b| b.bootfs && !b.mounted)
+        .filter_map(|b| {
+            let booted = truenas().find(|m| m.pool == b.pool && m.mounted)?;
+            Some((b.dataset.clone(), booted.dataset.clone()))
+        })
+        .collect()
+}
+
+/// `backup_sources`' warnings that say load refuses the dump: one for each
+/// of `bootfs_not_booted`.
+pub(crate) fn bootfs_refusals(bes: &[BootEnv]) -> Vec<String> {
+    // autorewritten
+    bootfs_not_booted(bes)
+        .into_iter()
+        .map(|(bootfs, booted)| {
+            let pool = pool_of(&bootfs);
+            format!(
+                "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted}: a backup has no source for {bootfs}, and bko-holt load refuses this dump; boot {bootfs} (or `zpool set bootfs={booted} {pool}`) and dump again"
+            )
+        })
+        .collect()
+}
+
+/// An illumos activation awaiting its reboot (`pkg update` leaves one): the
+/// bootfs BE isn't the booted one.  (the bootfs's dataset, the booted one's)
+/// Only the first bootfs that isn't booted is looked at.
+pub(crate) fn pending(bes: &[BootEnv]) -> Option<(String, String)> {
+    let next = bes
+        .iter()
+        .find(|b| b.rule == Rule::Beadm && b.bootfs && !b.mounted)?;
+    let booted = bes.iter().find(|b| b.pool == next.pool && b.mounted)?;
+    Some((next.dataset.clone(), booted.dataset.clone()))
+}
+
+/// What becomes of a pending activation, by whether SRC has its BE.
+fn pending_warning(bes: &[BootEnv], src: &[BackupSource]) -> Option<String> {
+    // autorewritten
+    let (bootfs, booted) = pending(bes)?;
+    let pool = pool_of(&bootfs);
+    let then = if src.iter().any(|b| b.source == bootfs) {
+        format!(
+            "a backup reads {bootfs} from its own source, and bko-holt load makes it the bootfs again once it's restored (else {booted})"
+        )
+    } else {
+        format!("a backup has no source for {bootfs}, and bko-holt load makes {booted} the bootfs")
+    };
+    Some(format!(
+        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted} (activated, not rebooted yet): {then}"
+    ))
+}
+
+/// The zones' BEs of an illumos `tools` that aren't mounted (the dataset,
+/// the name of the global BE it goes with): no backup source reaches them.
+pub(crate) fn zone_bes(tools: &Value, bes: &[BootEnv]) -> Vec<(String, Option<String>)> {
+    // autorewritten
+    let by_name = filesystems(tools);
+    let uuids: Vec<(String, &BootEnv)> = bes
+        .iter()
+        .filter_map(|be| {
+            let (_, d) = by_name.iter().find(|(n, _)| *n == be.dataset)?;
+            Some((own_prop(d, LIBBE_UUID)?, be))
+        })
+        .collect();
+    by_name
+        .iter()
+        .filter(|(_, d)| d.get_str("mounted") != Some("yes"))
+        .filter_map(|(ds, d)| {
+            let parent = own_prop(d, LIBBE_PARENT)?;
+            let global = uuids.iter().find(|(uuid, _)| *uuid == parent);
+            Some((ds.clone(), global.map(|(_, be)| be.name.clone())))
+        })
+        .collect()
+}
+
 /// The options of a backup's read-only mount of a BE's dataset: mount.zfs
 /// wants `zfsutil` for a dataset whose mountpoint isn't `legacy` (the
 /// children's `/usr`, `ZFSBootMenu`'s `/`), and refuses it for a legacy one
@@ -470,129 +598,6 @@ pub(crate) fn ro_options(legacy: bool) -> String {
 /// The note each inactive BE's backup sources carry.
 pub(crate) fn note(name: &str) -> String {
     format!("ZFS boot environment {name} (not booted): a backup mounts it read-only here")
-}
-
-/// ROOT's pool (ROOT the dataset mounted at `/`, with mountpoint `/`), if
-/// its bootfs is another dataset, not ROOT's ancestor, that RESTORED says
-/// has no files of its own in the backup (no backup source): it would come
-/// back empty, so load makes ROOT the bootfs (audit zfs-1).  Not
-/// `TrueNAS`'s pool, which has its own warning and refusal
-/// (`bootfs_not_booted`).  (pool, bootfs)
-pub(crate) fn bootfs_unbacked(
-    tools: &Value,
-    root: &str,
-    restored: &dyn Fn(&str) -> bool,
-) -> Option<(String, String)> {
-    let pool = root.split('/').next().unwrap_or(root);
-    if pool == TRUENAS_POOL {
-        return None;
-    }
-    let root_mp = tools
-        .get("datasets")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|d| s(d, "name").as_deref() == Some(root))
-        .and_then(|d| s(d, "mountpoint"));
-    if root_mp.as_deref() != Some("/") {
-        return None;
-    }
-    let bootfs = tools
-        .get("imported_pools")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|p| s(p, "name").as_deref() == Some(pool))?
-        .at(&["properties", "bootfs"])
-        .and_then(Value::as_str)
-        .filter(|b| !matches!(*b, "-" | ""))?
-        .to_string();
-    if bootfs == root || root.starts_with(&format!("{bootfs}/")) || restored(&bootfs) {
-        return None;
-    }
-    Some((pool.to_string(), bootfs))
-}
-
-/// The dump's warning for `bootfs_unbacked`, SRC the backup sources
-/// (Linux): load restores a BE through its own only, one a backup mounts
-/// under `BE_DIR` (no `from`: `load::zfs_be`'s `find_be_mounts`), not
-/// through a mount the running system has.
-pub(crate) fn bootfs_warning(tools: &Value, root: &str, src: &[BackupSource]) -> Option<String> {
-    let restored = |b: &str| {
-        src.iter()
-            .any(|x| x.source == b && x.from.is_none() && x.path.starts_with(&format!("{BE_DIR}/")))
-    };
-    let (pool, bootfs) = bootfs_unbacked(tools, root, &restored)?;
-    Some(format!(
-        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted root is {root}, and a backup has no source for {bootfs}: bko-holt load makes {root} the bootfs and {bootfs} comes back empty; boot {bootfs} (or load its key) and dump again to keep it the bootfs"
-    ))
-}
-
-/// An illumos activation awaiting its reboot (`pkg update` leaves one): the
-/// bootfs BE isn't the booted one.  (the bootfs's dataset, the booted one's)
-pub(crate) fn pending(bes: &[BootEnv]) -> Option<(String, String)> {
-    let b = bes
-        .iter()
-        .find(|b| b.rule == Rule::Beadm && b.bootfs && !b.mounted)?;
-    let m = bes.iter().find(|m| m.pool == b.pool && m.mounted)?;
-    Some((b.dataset.clone(), m.dataset.clone()))
-}
-
-/// The zones' BEs of an illumos `tools` that aren't mounted (the dataset,
-/// the name of the global BE it goes with): no backup source reaches them.
-pub(crate) fn zone_bes(tools: &Value, bes: &[BootEnv]) -> Vec<(String, Option<String>)> {
-    let by_name = filesystems(tools);
-    let uuid_of = |ds: &str| {
-        by_name
-            .iter()
-            .find(|(n, _)| n == ds)
-            .and_then(|(_, d)| own_prop(d, LIBBE_UUID))
-    };
-    by_name
-        .iter()
-        .filter(|(_, d)| s(d, "mounted").as_deref() != Some("yes"))
-        .filter_map(|(n, d)| {
-            let parent = own_prop(d, LIBBE_PARENT)?;
-            let be = bes
-                .iter()
-                .find(|b| uuid_of(&b.dataset).as_deref() == Some(parent.as_str()));
-            Some((n.clone(), be.map(|b| b.name.clone())))
-        })
-        .collect()
-}
-
-/// Each `TrueNAS` pool whose bootfs BE isn't the one mounted (booted): (the
-/// bootfs's dataset, the mounted one's).  Its bootfs gets no backup source
-/// (it isn't inactive), and load would mount it as `/` with the running
-/// system's files: the dump warns and load refuses it.
-pub(crate) fn bootfs_not_booted(bes: &[BootEnv]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for b in bes
-        .iter()
-        .filter(|b| b.rule == Rule::TrueNas && b.bootfs && !b.mounted)
-    {
-        if let Some(m) = bes
-            .iter()
-            .find(|m| m.rule == Rule::TrueNas && m.pool == b.pool && m.mounted)
-        {
-            out.push((b.dataset.clone(), m.dataset.clone()));
-        }
-    }
-    out
-}
-
-/// `backup_sources`' warnings that say load refuses the dump: one for each
-/// of `bootfs_not_booted`.
-pub(crate) fn bootfs_refusals(bes: &[BootEnv]) -> Vec<String> {
-    bootfs_not_booted(bes)
-        .into_iter()
-        .map(|(bootfs, booted)| {
-            let pool = bootfs.split('/').next().unwrap_or("");
-            format!(
-                "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted}: a backup has no source for {bootfs}, and bko-holt load refuses this dump; boot {bootfs} (or `zpool set bootfs={booted} {pool}`) and dump again"
-            )
-        })
-        .collect()
 }
 
 /// The dump's side, on the system FAM (None: Linux): every BE, the backup
@@ -642,22 +647,6 @@ pub(crate) fn dump_sources_illumos(
         }
     }
     (bes, src, warnings)
-}
-
-/// What becomes of a pending activation, by whether SRC has its BE.
-fn pending_warning(bes: &[BootEnv], src: &[BackupSource]) -> Option<String> {
-    let (bootfs, booted) = pending(bes)?;
-    let pool = bootfs.split('/').next().unwrap_or("");
-    let then = if src.iter().any(|b| b.source == bootfs) {
-        format!(
-            "a backup reads {bootfs} from its own source, and bko-holt load makes it the bootfs again once it's restored (else {booted})"
-        )
-    } else {
-        format!("a backup has no source for {bootfs}, and bko-holt load makes {booted} the bootfs")
-    };
-    Some(format!(
-        "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted} (activated, not rebooted yet): {then}"
-    ))
 }
 
 /// The mount a backup makes of BE's dataset DS at PATH.

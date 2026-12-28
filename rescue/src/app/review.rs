@@ -1069,11 +1069,11 @@ impl App {
             } else if luks.is_some() {
                 s::LUKS_UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.partitions.is_empty() {
-                s::MD_PARTITIONS_TODO.to_string()
+                if lack == plan::Lack::UnmountedApart { s::MD_PARTITIONS_APART_TODO } else { s::MD_PARTITIONS_TODO }.to_string()
             } else if fs.is_some() && x.unread.is_some() {
                 s::UNREAD_TODO.to_string()
             } else if fs.is_some() && !x.lvs.is_empty() {
-                let apart = x.lvs.iter().all(|l| plan::Lack::of(l) == plan::Lack::UnmountedApart);
+                let apart = x.lvs.iter().all(|l| matches!(plan::Lack::of(l), plan::Lack::UnmountedApart | plan::Lack::OwnTree));
                 if apart { s::ONLY_COPY_LVS_APART_TODO } else { s::ONLY_COPY_LVS_TODO }.to_string()
             } else if fs.is_some() && x.seed_of.is_some() {
                 s::only_copy_seed_todo(x.why.is_some(), x.seed_of_several())
@@ -1203,7 +1203,7 @@ impl App {
         } else if !x.partitions.is_empty() {
             let parts = Clean::line(&x.partitions.join(", "), cap::PROBLEM);
             let why = x.unread.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref());
+            let text = s::md_partitions(&dev, parts.as_str(), x.partitions.len() > 1, disk().as_deref(), why.as_deref(), x.undated, lack == plan::Lack::UnmountedApart);
             (s::ONLY_COPY_PART_TITLE, text, s::BTN_ERASE_IT)
         } else if let Some(why) = &x.unread {
             let why = Clean::line(why, cap::LINE).as_str().to_string();

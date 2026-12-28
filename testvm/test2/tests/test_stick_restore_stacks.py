@@ -1890,6 +1890,11 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
              "md0 is an md (software RAID) array.  Its partitions md0p2 (ext4), md0p3 (xfs) were mounted nowhere when the backup was made, so the backup has none of the files on them.  "
              "It isn't known whether md0 is still on /dev/sdb: sdb1 can't be read.  This may be their only copy.  The restore makes md0 anew without partitions, and may erase what was on them.  "
              "To keep those files, answer no, mount them, then back up again, or copy off what they hold."),
+            # On a data disk of a system that is backed up as its own partitions.
+            (["md0p2 (ext4)"], {"why": "unmounted", "way": None, "undated": True},
+             "md0 is an md (software RAID) array.  Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.  "
+             "md0 is on /dev/sdb now.  It can't be told whether that is the old one, or one that an earlier restore made: this may be their only copy.  The restore makes md0 anew without partitions, and may erase what was on it.  "
+             "To keep those files, answer no, copy off what it holds, or back it up another way: a new backup of this system wouldn't have it, mounted or not."),
         ):
             self.plan(dict(md, partitions=parts, **more))
             r = self.run_bash(["md0"], "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")

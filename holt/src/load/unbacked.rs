@@ -54,7 +54,11 @@
 //!     mounted or imported, that disk is made, and what is on another LV there
 //!     (a filesystem mounted nowhere, a closed LUKS container, an md member) is
 //!     `only_copy` as on any system, until `--accept-empty` or
-//!     `--leave-out-disk` (`has_own_rule`; the user, 2026-12-28);
+//!     `--leave-out-disk` (`has_own_rule`; the user, 2026-12-28).  So is what
+//!     an md array has on a partition there (`lost_md_partitions`), and what
+//!     was mounted on an LV whose volume group is on the system's own disk
+//!     too, so that the disk can't be left out (`on_a_tied_lv`; both the user,
+//!     2026-12-28);
 //!   - on an own-tree system, an imported ZFS pool whose disk can't be left
 //!     out, as one on the system's own disk (a partition, an LV or a LUKS
 //!     container there): a plan problem on any target, `disk_not_in_backup`
@@ -198,8 +202,8 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 ///
 /// Disks that can only be left out together (`Layout::tied_disks`) are named
 /// together.  With one of the tree's own among them there is no way out:
-/// `Builder::unbacked_note` says what comes back empty, and `kept_pools` has
-/// the pools.
+/// `Builder::unbacked_note` says what comes back empty, `on_a_tied_lv` has what
+/// was mounted on an LV, and `kept_pools` the pools.
 pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let devs = source_devices(layout);
     let files = tree_devices(layout);
@@ -736,6 +740,32 @@ fn beside_the_tree(layout: &Layout, src: &str) -> bool {
 /// `extra_at` of a system whose plan refuses to erase one where it is.
 fn extra_partition(layout: &Layout, src: &str) -> Option<Vec<String>> {
     extra_at(layout, src).filter(|_| beside_the_tree(layout, src))
+}
+
+/// Where SRC was mounted when the dump was made, if it is an LV of an own-tree
+/// system, or in LUKS or on md on one, that is on a data disk, and no backup has
+/// its files.  Where its volume group is on that disk alone, the disk is to be
+/// left out (`outside`); where it is on the system's disk too, it can't be.
+pub(super) fn on_a_tied_lv(layout: &Layout, src: &str) -> Option<Vec<String>> {
+    // DECISION(mounted-lv-of-a-group-on-both-disks): where the backup is the system's own tree, a
+    // volume group is on the system's disk and on a data disk, and a file system on a logical
+    // volume there was mounted: a restore in place is refused until --accept-empty. Alternative:
+    // only a note. User, 2026-12-28.
+    if !unmarked(layout, src) || !on_a_data_disk(layout, src) {
+        return None;
+    }
+    let mut lost = mounted_outside(layout, false).into_iter();
+    let its = lost.find(|x| x.pool.is_none() && x.on.iter().any(|d| d == src))?;
+    Some(its.at)
+}
+
+/// Whether SRC is on a disk of an own-tree system that has nothing of its tree,
+/// or partly on one.
+fn on_a_data_disk(layout: &Layout, src: &str) -> bool {
+    let tree = tree_devices(layout);
+    let on = under(layout, src);
+    let mut disks = on.iter().filter_map(|x| disk_of(layout, x));
+    own_tree(&layout.v).is_some() && disks.any(|d| holds_no_source(layout, &tree, &d.name))
 }
 
 /// Where SRC was mounted when the dump was made (empty: nowhere), if it is a
@@ -1355,10 +1385,13 @@ fn or_leave_out(
     let its: Vec<String> = its.map(|d| d.name.clone()).collect();
     let (disks, out) = (layout.tied(&its), outside(layout));
     // (Of several LVs, each one's.)
-    let lvs = p.field("lvs").and_then(Value::as_array).into_iter().flatten();
-    let theirs = |t: &str| wiped.iter().any(|(d, on)| on.b.name == t && disks.contains(&d.name));
-    let on_theirs = p.str_field("target").is_some_and(theirs)
-        && lvs.map(|l| l.get_str("target")).all(|t| t.is_some_and(theirs));
+    let lvs = p.field("lvs").and_then(Value::as_array);
+    let mut lvs = lvs.into_iter().flatten().map(|l| l.get_str("target"));
+    let theirs = |t: &str| {
+        let mut on = wiped.iter().filter(|(d, _)| disks.contains(&d.name));
+        on.any(|(_, on)| on.b.name == t)
+    };
+    let on_theirs = p.str_field("target").is_some_and(theirs) && lvs.all(|t| t.is_some_and(theirs));
     if disks.is_empty()
         || !on_theirs
         || disks.iter().any(|d| out.contains(d))
@@ -1461,6 +1494,7 @@ fn container_words(ty: &str) -> &'static str {
     match ty {
         "crypto_LUKS" => "LUKS container",
         "linux_raid_member" => "md array member",
+        "LVM2_member" => "LVM physical volume",
         _ => "container",
     }
 }
@@ -1660,8 +1694,11 @@ impl Unbacked {
         }
     }
 
-    /// SRC of LAYOUT, if it is an `extra_partition`.
+    /// SRC of LAYOUT, if it is an `extra_partition`, or `on_a_tied_lv`.
     pub(super) fn beside(layout: &Layout, src: &str) -> Option<Self> {
+        if let Some(at) = on_a_tied_lv(layout, src) {
+            return Some(Self::extra(layout, src, &at));
+        }
         // DECISION(extra-partition-beside-system): KDE Linux, Tiny Hat, Ubuntu Core: a restore in
         // place that would erase a partition of the user's own is refused until --accept-empty.
         // Alternative: only warn, as on SteamOS. User, 2026-12-24.
@@ -1931,11 +1968,7 @@ struct LostLv<'a> {
 
 /// The problems of LVS: one for all that a target holds, or may hold, alike,
 /// with the first one's fields, and each one's own problem in `lvs`.
-fn as_one(
-    layout: &Layout,
-    wiped: &[(&Disk, &TargetDisk)],
-    lvs: Vec<LostLv<'_>>,
-) -> Vec<Problem> {
+fn as_one(layout: &Layout, wiped: &[(&Disk, &TargetDisk)], lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
     let how = |l: &LostLv<'_>| l.held.clone().map(|(_, is)| is);
     let alone = |l: &LostLv<'_>| or_leave_out(layout, &[&l.x.dev], wiped, l.p.clone());
     let mut groups: Vec<Vec<LostLv<'_>>> = Vec::new();
@@ -2060,13 +2093,15 @@ fn stacked_only_copy(
 /// The partitions of the md array MD that hold something no backup has: nothing
 /// mounted or backed them up. Load makes none there (`md_partitions`, which
 /// refuses a layout that needs one).  Each with its type; not swap, nor one
-/// the dump recognised nothing on.  Beside an own tree load/apart.rs has it.
+/// the dump recognised nothing on.  On the disk of an own tree load/apart.rs has
+/// it, and a data disk of such a system may have to be left out (`has_own_rule`).
 pub(crate) fn lost_md_partitions(layout: &Layout, md: &str) -> Vec<String> {
     let arrays = layout.arr(&["storage", "md_arrays"]).iter();
     let mut arrays = arrays.filter(|a| s(a, "name").as_deref() == Some(md));
-    let array = arrays
-        .next()
-        .filter(|_| covered::tree_of(&layout.v).is_none());
+    let array = arrays.next().filter(|_| {
+        covered::tree_of(&layout.v).is_none()
+            || on_a_data_disk(layout, md) && !has_own_rule(layout, md)
+    });
     let parts = array.map_or(&[][..], |a| a.arr_at(&["partitions"]));
     let on = |list: &str, dev: &str| {
         let mut entries = layout.arr(&["storage", list]).iter();
@@ -2103,6 +2138,7 @@ fn closed_problems(
             continue;
         }
         let parts = lost_md_partitions(layout, src);
+        let own = own_tree(&layout.v).filter(|_| !parts.is_empty());
         let c = layout.content(src).unwrap_or(&Value::Null);
         // (A partition table has no type of its own here.)
         let ty = s(c, "type")
@@ -2111,6 +2147,7 @@ fn closed_problems(
         // On a disk or partition, itself; on an md array its members: with a
         // closed LUKS container there where the stage zeroes the array's
         // start, with a partition table anyway.
+        let mut sure = true;
         let leaves = if is_leaf(layout, src) {
             vec![src.clone()]
         } else {
@@ -2120,7 +2157,11 @@ fn closed_problems(
             {
                 continue;
             }
-            marked_under(layout, src, 0)
+            let marked = marked_under(layout, src, 0);
+            sure = !marked.is_empty() || own.is_none();
+            // (An array on an LV: by what is under that, as `held_of`; an earlier
+            // restore's has the same UUID.)
+            if sure { marked } else { under(layout, src) }
         };
         let Some((leaf, t, place, cty, cuuid)) = held_now(fam, layout, sys, wiped, &leaves, false)
         else {
@@ -2129,9 +2170,23 @@ fn closed_problems(
         let uuid = s(c, "uuid").unwrap_or_default();
         let path = t.path();
         if !parts.is_empty() {
-            let text = md_partitions_text((src, &parts), (&leaf, &cuuid), &path, &place);
-            let p = Problem::new(ProblemCode::OnlyCopy, text).with("partitions", parts);
-            out.push(at_place(p, (src, "", &cty), t, place));
+            let undated = !sure && matches!(place, Place::At(_));
+            let member = (container_words(&cty), leaf.as_str(), cuuid.as_str());
+            let is = if sure { FOUND } else { UNSURE };
+            let text = md_partitions_text((src, &parts), member, &path, (&place, is), own);
+            let way = match parts.len() {
+                1 => "mount it",
+                _ => "mount them",
+            };
+            let mut p = Problem::new(ProblemCode::OnlyCopy, text)
+                .with("partitions", parts)
+                .with("why", Lack::Unmounted.as_str())
+                .with("way", own.is_none().then_some(way));
+            if undated {
+                p = p.with("undated", true);
+            }
+            let p = at_place(p, (src, "", &cty), t, place);
+            out.push(or_leave_out(layout, &[src], wiped, p));
             continue;
         }
         let (what, gone, way) = if ty == "crypto_LUKS" {
@@ -2215,30 +2270,50 @@ fn at_place(
 }
 
 /// What `closed_problems` says of the md array SRC with the `lost_md_partitions`
-/// PARTS, whose member LEAF (its array's UUID) is at PLACE on the disk PATH.
+/// PARTS, whose member, or the PV under it (what LEAF is, its UUID), is at PLACE on
+/// the disk PATH, the dump's or not, as FOUND says.  OWN: the system's name and
+/// tree, if the backup is that alone.
 fn md_partitions_text(
     (src, parts): (&str, &[String]),
-    (leaf, uuid): (&str, &str),
+    (kind, leaf, uuid): (&str, &str, &str),
     path: &str,
-    place: &Place,
+    (place, found): (&Place, Is),
+    own: Option<(&str, &str)>,
 ) -> String {
     // DECISION(md-partition-not-in-backup): a restore in place over an md array with a partition
     // that was mounted nowhere: refuse, unless --accept-empty, also where the restore may leave
-    // the partitions as they are. Alternative: only a note. User, 2026-12-28.
+    // the partitions as they are, and on a data disk of a system whose backup is its own tree.
+    // Alternative: only a note. User, 2026-12-28.
     let (its, was, them) = match parts.len() {
         1 => ("partition", "was", "it"),
         _ => ("partitions", "were", "them"),
     };
+    let and = own.map_or_else(String::new, |(os, tree)| {
+        format!(", and the backup of {os} is its own tree, {tree}")
+    });
     let what = format!(
-        "{src}: its {its} {} {was} mounted nowhere when the dump was made, so no backup of files has what is in {them}",
+        "{src}: its {its} {} {was} mounted nowhere when the dump was made{and}, so no backup of files has what is in {them}",
         parts.join(", ")
     );
-    let member = format!("the md array member {leaf} (UUID {uuid})");
+    let member = format!("the {kind} {leaf} (UUID {uuid})");
     let may = "and the restore may erase it (load makes the array anew, without partitions)";
     match place {
-        Place::At(at) => format!(
-            "{what}; {member} is on {at} right now, as the dump found it: this is its only copy, {may}; mount {them}, then dump and back up again (or copy off what is in {them}) before restoring onto {path}, or give --accept-empty {src} to restore without {them}"
-        ),
+        Place::At(at) => {
+            let is = if found.sure { "is" } else { "may be" };
+            let todo = match own {
+                None => format!(
+                    "mount {them}, then dump and back up again (or copy off what is in {them}) before restoring onto {path}, or give --accept-empty {src} to restore"
+                ),
+                // (A new backup hasn't it either.)
+                Some(_) => format!(
+                    "back {them} up another way (or copy off what is in {them}), then give --accept-empty {src} to restore onto {path}"
+                ),
+            };
+            format!(
+                "{what}; {member} is on {at} right now{}: this {is} its only copy, {may}; {todo} without {them}",
+                found.says
+            )
+        }
         Place::Unread(why) => format!(
             "{what}; {why}, so it isn't known whether {member} is still on {path}: this may be its only copy, {may}; copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore without {them}"
         ),
@@ -2606,7 +2681,7 @@ impl Builder<'_> {
         let made = |n: &str| {
             let ty = self.layout.content(n).and_then(|c| s(c, "type"));
             ty.is_some_and(|t| FILLED.contains(&t.as_str()) || LEFT_EMPTY.contains(&t.as_str()))
-                && extra_partition(self.layout, n).is_some()
+                && Unbacked::beside(self.layout, n).is_some()
         };
         let parts = self.layout.disks.iter().flat_map(|d| &d.parts);
         let over = ["md_arrays", "dm_devices"].into_iter();

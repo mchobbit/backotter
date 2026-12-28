@@ -45,7 +45,7 @@ const KINDS: [(&str, &str, &str); 5] = [
 ];
 
 /// A member of an md array.
-fn member() -> Vec<u8> {
+pub(super) fn member() -> Vec<u8> {
     md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0)
 }
 
@@ -57,7 +57,7 @@ fn on_md() -> Vec<u8> {
 }
 
 /// That P offers to leave sdk out, as `disk_not_in_backup` does.
-fn offers(p: &Problem, os: &str, what: &str) {
+pub(super) fn offers(p: &Problem, os: &str, what: &str) {
     assert!(p.text.ends_with(LEAVE), "{what}: {}", p.text);
     assert_eq!(disks_in(p, "disks"), ["sdk"], "{what}");
     assert_eq!(p.str_field("os"), Some(os), "{what}");
@@ -86,7 +86,7 @@ fn vault(t: &Tree, kind: &str) {
 
 /// A rescue system on the machine whose data disk ADD makes: that is vdd, and
 /// vdc is blank, for the system's own.
-fn in_place_of(add: &dyn Fn(&Tree)) -> Tree {
+pub(super) fn in_place_of(add: &dyn Fn(&Tree)) -> Tree {
     let t = Tree::new("not-in-backup-beside-raw");
     add(&t);
     let it = itself(&t, &[("sdk", "vdd")]);
@@ -94,7 +94,7 @@ fn in_place_of(add: &dyn Fn(&Tree)) -> Tree {
     it
 }
 
-fn texts(p: &[Problem]) -> Vec<String> {
+pub(super) fn texts(p: &[Problem]) -> Vec<String> {
     p.iter().map(|p| p.text.clone()).collect()
 }
 

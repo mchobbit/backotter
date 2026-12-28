@@ -5,7 +5,9 @@
 //! a filesystem of another system (UFS, erofs).  A restore leaves its
 //! partition empty, and no backup of such a system ever has what is on it.  On
 //! an LV or an md array there, which load puts back where it was, what is left
-//! of it isn't cleared; and an md array comes back without its partitions.
+//! of it isn't cleared; and an md array comes back without its partitions.  So
+//! is what was mounted on an LV of a data disk whose volume group is on the
+//! system's disk too (`unbacked::on_a_tied_lv`).
 //! `dump` warns of each, and `load` notes it; where the target of a restore
 //! holds it right now, load refuses the plan (load/unbacked.rs
 //! `only_copy_problems`) unless `--accept-empty` names it, but for `SteamOS`'s
@@ -268,7 +270,7 @@ fn by_type(layout: &Layout) -> Vec<(Apart, bool)> {
         .filter_map(|(n, quiet)| {
             let (holds, seen) = holds(layout, n, quiet)?;
             let dev = n.to_string();
-            let at = unbacked::extra_at(layout, n)?;
+            let at = unbacked::extra_at(layout, n).or_else(|| unbacked::on_a_tied_lv(layout, n))?;
             let it = Apart {
                 dev,
                 holds,

@@ -3931,7 +3931,9 @@ fn an_only_copy_of_several_lvs_beside_an_own_tree_has_a_way_through() {
     let own = |dev: &str, ty: &str| {
         format!(r#"{{"code": "only_copy", "text": "x", "dev": "{dev}", "target": "sdb", "type": "{ty}", "mount": "", "why": "unmounted", "way": null, "undated": true}}"#)
     };
-    let all = [own("nas/vault", "crypto_LUKS"), own("nas/member", "linux_raid_member"), own("nas/data", "ext4")];
+    // (The last one was mounted, on a group that is on the system's disk too.)
+    let data = own("nas/data", "ext4").replace(r#""unmounted""#, r#""own_tree""#);
+    let all = [own("nas/vault", "crypto_LUKS"), own("nas/member", "linux_raid_member"), data];
     let json = all[0].replace(r#""undated""#, &format!(r#""lvs": [{}], "undated""#, all.join(", ")));
     let p = plan::problem(&crate::json::parse(&json).unwrap());
     let mut t = disks_t("app-lovelace", false);
@@ -3943,7 +3945,8 @@ fn an_only_copy_of_several_lvs_beside_an_own_tree_has_a_way_through() {
     for (n, dev) in ["nas/vault", "nas/member", "nas/data"].into_iter().enumerate() {
         let q = one_spaced(&ui.flat("Erase its only copy?", n));
         assert!(q.contains(&format!("Erase {dev} and restore it empty?")) && q.contains("Enter: No | Esc: no"), "{q}");
-        assert!(q.contains("a new backup of this system wouldn't have them, mounted or not") && !q.contains("mount it and"), "{q}");
+        let never = if dev == "nas/data" { "a new backup of this system wouldn't have them either" } else { "a new backup of this system wouldn't have them, mounted or not" };
+        assert!(q.contains(never) && !q.contains("mount it and"), "{dev}: {q}");
     }
     assert_eq!(t.app.accept_empty, ["nas/vault", "nas/member", "nas/data"]);
 }
@@ -4000,10 +4003,16 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
     let lv = r#"{"code": "only_copy", "text": "nas/vault: its LUKS container is on /dev/sdb1", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "", "why": "unmounted", "way": "open it (cryptsetup open) and mount it", "undated": true}"#;
     let part = "Erase what the backup lacks?";
     let its = "Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.";
+    // On a data disk of a system that is backed up as its own partitions.
+    let apart = md.replace(r#""partitions""#, r#""why": "unmounted", "way": null, "partitions""#);
+    let on_lv = apart.replace(r#""partitions""#, r#""undated": true, "partitions""#);
+    let not_in = "a new backup of this system wouldn't have it, mounted or not.";
     for (json, dev, title, says) in [
-        (md, "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
+        (&apart, "md0", part, [its, "right now, and that is its only copy.", not_in]),
+        (&on_lv, "md0", part, ["or one that an earlier restore made.", "This may be its only copy.", not_in]),
+        (&md.to_string(), "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
         (&unread, "md0", part, [its, "It isn't known whether md0 is still on", "Restore md0 without it?"]),
-        (lv, "nas/vault", "Erase its only copy?", ["nas/vault (crypto_LUKS) is on", "or one that an earlier restore made, empty.", "Erase nas/vault and restore it empty?"]),
+        (&lv.to_string(), "nas/vault", "Erase its only copy?", ["nas/vault (crypto_LUKS) is on", "or one that an earlier restore made, empty.", "Erase nas/vault and restore it empty?"]),
     ] {
         let p = plan::problem(&crate::json::parse(json).unwrap());
         for yes in [false, true] {
@@ -4016,6 +4025,9 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
                 assert!(q.contains(s), "{s:?}: {q}");
             }
             assert!(q.contains("Enter: No | Esc: no") && !q.contains("md0 was mounted nowhere"), "{q}");
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert_eq!(q.contains("mount it and back up again"), dev == "md0" && !json.contains("null"), "{q}");
+            assert_eq!(help.contains(&one_spaced(s::MD_PARTITIONS_APART_TODO)), json.contains("null"), "{help}");
             let accepted = if yes { vec![dev] } else { vec![] };
             assert_eq!(t.app.accept_empty, accepted);
             assert_eq!(t.app.accept_empty_part, if dev == "md0" { accepted } else { vec![] });

@@ -2451,7 +2451,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   raw volume on such a system's data disk) there is a second fix, < Leave the
   disk out >, which asks as `disk_not_in_backup`'s does, and the help says that
   the volume's image isn't written then; bko-stick-restore asks the same once
-  the disks are chosen, and names `--accept-empty` for the other way.  With `seed_of`, a btrfs's seed device, it is "Leave the
+  the disks are chosen, and names `--accept-empty` for the other way.  With
+  `partitions`, an md array's, the words say to mount them and back up again
+  only where there is a `way` (2026-12-28).  With `seed_of`, a btrfs's seed device, it is "Leave the
   seed device empty?": the files are in the backup, and go to the drive
   that was added; where it names several btrfs, the words are of all of
   them, and with `why` those of one this doesn't know, as it may be of one

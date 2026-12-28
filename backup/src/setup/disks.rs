@@ -119,9 +119,7 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
                 None if is_internal(&name) => Role::Ask,
                 None => Role::Removable,
             },
-            // Copied, so that a disk's rows lie together in memory: every
-            // answer is compared with each of them.
-            fss: fss.clone(),
+            fss,
             name,
         })
         .collect()

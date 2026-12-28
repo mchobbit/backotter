@@ -965,6 +965,39 @@ impl Builder<'_> {
         out
     }
 
+    /// Restore globs leaving out `.zfs` of each ZFS dataset the source had
+    /// mounted with snapdir=visible (its own, or its nearest parent's): the
+    /// directory is listed there like any other, so a backup of the running
+    /// system has it, with a copy of the files for each snapshot, and a
+    /// restore stopped at it, after the wipe: the target's is ZFS's own, and
+    /// takes no directory.  Nothing else on ZFS can have that name there.
+    pub(crate) fn snapdir_globs(&self) -> Vec<String> {
+        let datasets = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
+        let own = |n: &str| {
+            let d = datasets.iter().find(|d| s(d, "name").as_deref() == Some(n))?;
+            d.at(&["properties", "snapdir", "value"]).and_then(Value::as_str)
+        };
+        let visible = |ds: &str| {
+            let up = std::iter::successors(Some(ds), |d| d.rsplit_once('/').map(|(up, _)| up));
+            up.filter_map(own).next() == Some("visible")
+        };
+        let mut at: Vec<String> = Vec::new();
+        for m in self.layout.arr(&["storage", "mounts"]) {
+            if s(m, "fstype").as_deref() != Some("zfs") {
+                continue;
+            }
+            if let (Some(p), Some(ds)) = (s(m, "target"), s(m, "source")) {
+                if p.starts_with('/') && !at.contains(&p) && visible(&ds) {
+                    at.push(p);
+                }
+            }
+        }
+        at.iter()
+            .map(|p| super::shared::glob_literal(p.trim_end_matches('/')))
+            .flat_map(|p| [format!("!{p}/.zfs/**"), format!("!{p}/.zfs")])
+            .collect()
+    }
+
     /// Restore globs leaving out the backup sources --pools left untouched
     /// (layout.rs `only_pools)`: the pools' datasets and everything else on
     /// their disks, which aren't made, so their files would land in the

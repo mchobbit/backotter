@@ -12862,6 +12862,11 @@ impl Builder<'_> {
             bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
+        // `.zfs` of a dataset with snapdir=visible, which a backup of the
+        // running system goes through (load/zfs_be.rs).
+        let snapdir_globs = self.snapdir_globs();
+        let snapdirs = !snapdir_globs.is_empty();
+        bko_globs.extend(snapdir_globs);
         let be_globs = self.be_globs();
         let bes = !be_globs.is_empty();
         // A filesystem's second mount point (load/unlisted.rs), and what was
@@ -12988,6 +12993,11 @@ impl Builder<'_> {
             if bes {
                 bko_why.push_str(
                     "; and what the backup has of boot environments that aren't mounted here",
+                );
+            }
+            if snapdirs {
+                bko_why.push_str(
+                    "; and ZFS datasets' .zfs, their snapshots as snapdir=visible shows them: no file of theirs, and nothing can be written there",
                 );
             }
             let why = if only_bko {

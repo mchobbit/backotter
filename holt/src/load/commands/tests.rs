@@ -25284,6 +25284,29 @@ fn a_freebsd_dataset_that_was_not_mounted_is_said() {
     assert!(said[1].starts_with("ZFS boot environments that weren't the running one") && said[1].contains(": zroot/ROOT/old (1.5 GiB);"), "{said:?}");
 }
 
+/// BSD night Z: `.zfs` of a dataset with snapdir=visible is in a backup of the
+/// running system, and stopped the restore after the wipe ("Failed to create
+/// the directory `.zfs/snapshot/night`").  Its own, or its parent's; not where
+/// a child hides it again.
+#[test]
+fn a_visible_snapdir_is_left_out_of_the_restore() {
+    let v = freebsd_zfs_with(
+        &[("/zroot/vis", "zroot/vis"), ("/zroot/vis/k[id]", "zroot/vis/kid"), ("/hid", "zroot/vis/hid")],
+        &[
+            ("zroot/vis", &[], &[("snapdir", "visible")]),
+            ("zroot/vis/kid", &[], &[]),
+            ("zroot/vis/hid", &[], &[("snapdir", "hidden")]),
+        ],
+    );
+    let r = words(&freebsd_plan(&v), Stage::Restore);
+    for g in ["--glob !/zroot/vis/.zfs/** --glob !/zroot/vis/.zfs", "/.zfs"] {
+        assert!(r.contains(g), "{g}: {r}");
+    }
+    assert!(!r.contains("/hid/.zfs") && !r.contains("!/.zfs"), "{r}");
+    assert_eq!(r.matches("/.zfs ").count() + usize::from(r.ends_with("/.zfs")), 2, "{r}");
+    assert!(!words(&freebsd_plan(&freebsd_zfs_with(&[], &[])), Stage::Restore).contains(".zfs"));
+}
+
 /// BSD night Z: a dataset the source had mounted by a jail, by `bectl mount`
 /// or by hand is mounted for the restore where the backup has its files, and
 /// one it had unmounted isn't mounted at all: `zfs mount` refuses a jailed

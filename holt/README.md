@@ -280,7 +280,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   (`src/other/freebsd.rs`; MidnightBSD runs FreeBSD's bko-holt; dump
   and restore PASS on 4.1 guests, UFS and ZFS: docs/design/midnightbsd.md),
   NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
-  (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
+  (`dfly.rs`; on MBR and GPT disks: below), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
   OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku
   (`haiku.rs`): built for and run on each system itself.  FreeBSD 14 and
   later call an NVMe disk `nda0`, and an fstab from FreeBSD 13 may still
@@ -386,7 +386,7 @@ boot areas that no file holds byte for byte (the MBR's code, FreeBSD's
 freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  One it can't
 read whole (a bad sector), or an ESP too big to keep, is left out with a
 warning, and `load` refuses unless `--accept-empty` names it (an ESP too big
-only on FreeBSD, Haiku, Redox and Sculpt OS, whose restore puts no loader on
+only on FreeBSD, DragonFly, Haiku, Redox and Sculpt OS, whose restore puts no loader on
 it; elsewhere `plan` has a note).  `load` writes
 the partition table itself (`bko-holt write-table`: GUIDs, names and
 attributes exactly, and those boot areas), then gives each system's tools
@@ -750,6 +750,39 @@ hand, then `--only boot`.
   and bootc's image; on openKylin, the backup sources' mount points the
   physical root lacks (`mount_points_absent`: /data, which the installer
   makes in the deployment only).
+
+### DragonFly on a GPT disk
+
+DragonFly numbers a GPT's slices from 0, by their entries: entry 1 is
+`vbd0s0`, entry 2 `vbd0s1`.  (An MBR's are `s1` to `s4`.)  `dump` and `load`
+use those names; `number` in the dump is the table's, from 1.  On a GPT disk
+bko-holt looks for a disklabel64 on every slice, whatever its type, as the
+kernel does.  A UFS or HAMMER2 with no disklabel64, on the slice itself, is
+restored too.  A disklabel32 isn't read: what is mounted from one is refused.
+
+- **UEFI or BIOS:** `sysctl machdep.efi_map` tells.  Both start from a GPT
+  disk; BIOS needs the hybrid MBR and boot0 that gpt(8) describes, which come
+  back with the table.  `disklabel64 -B` writes boot1 and boot2.
+- **The ESP:** one that wasn't mounted is kept in the dump and written back
+  as it was, its `EFI/BOOT/BOOTX64.EFI` too.  A mounted one is made anew and
+  gets its files from the backup.  Unmount it before you dump and back up:
+  DragonFly 6.4.2 often misreads files on a mounted FAT filesystem (zeros in
+  place of some of their data), so the backup may have damaged ones.  `dump`
+  and the plan warn of a mounted one.
+- **The firmware's boot entries:** `dump` has them (`boot.efibootmgr`) when
+  the kernel module `efirt` is loaded.  `load`'s boot stage makes those for a
+  loader on a restored ESP again, but not for `EFI/BOOT`, which needs none.
+  A rescue system started by BIOS can't: the stage then prints a warning with
+  the command to run later.  `--no-nvram` leaves them out.
+- **Names by serial number** (`/dev/serno/...`) in fstab or loader.conf are
+  restored as they were.  Another disk has another serial number, so the plan
+  warns that they must be changed.
+- **An older dump:** one by a bko-holt from before 2026-12-28 lacks the
+  disklabel64 and has the wrong names.  `load` refuses it: dump and back up
+  again.
+- **Another disk size:** as on an MBR disk, `--fit` and `--fit-largest`
+  change nothing here.  A bigger target keeps the source's sizes; a smaller
+  one is refused.
 
 ## What load does
 

@@ -39,6 +39,7 @@ it needs a guest.
 | V4 | BIOS, whole disk | yes: `grub-pc` | Ordinary Debian: `grub-install --target=i386-pc` |
 | V5 | BIOS, whole disk | no | EXTLINUX in `/boot/extlinux`, its MBR code, no GRUB |
 | V6 | BIOS, beside another system | yes: `grub-pc-bin`, `grub2-common` | The other system's GRUB, through an entry in its `custom.cfg`. MiniOS owns no boot code |
+| V7 | BIOS, a disk partitioned by hand | yes: `grub-pc-bin`, `grub2-common`, `os-prober`, but not `grub-pc` | As V4: `grub-install --target=i386-pc`, so MiniOS's own GRUB |
 
 The small `grub.cfg` is three lines: `search --no-floppy --fs-uuid --set=root
 UUID`, `set prefix=($root)/boot/grub` (or `/grub` with a separate `/boot`), and
@@ -55,13 +56,16 @@ UUID`, `set prefix=($root)/boot/grub` (or `/grub` with a separate `/boot`), and
 
 ## 2. What we support
 
-- **MiniOS 6, amd64, native install, V1 to V4.**
+- **MiniOS 6, amd64, native install, V1 to V4 and V7.**
 - **Refused by `dump`, each with its own text:** the stick style; V5; V6; any
-  major version but 6.
+  major version but 6; a MiniOS without `/etc/minios-release`.
 
 Why V5 and V6 are refused: `load` can't write EXTLINUX, and V6's boot code is
 another system's. The user's rule is to refuse a rare setup and explain it, not
-to guess. V5 has an easy way out that the text names: install `grub-pc`.
+to guess. The text names the way out, every step of it: install `grub-pc`, run
+`grub-install` on the disk, run `update-grub`, restart, dump again. The package
+alone isn't enough: on a system that never had GRUB, its install script runs no
+`grub-install` and makes no `grub.cfg`.
 
 ## 3. The design
 
@@ -82,10 +86,19 @@ same way (`anduinos_signed_grub`).
      or copy the whole device while MiniOS isn't running. bko-holt supports
      MiniOS 6 installed in native (Classic) mode."
    - **Another major version**, or none that can be read.
-   - **V5:** BIOS, `/boot/extlinux/extlinux.conf` there, and `grub-pc` not
-     installed.
-   - **V6:** BIOS, and neither `grub-pc` nor V5's file. The text says that
-     another system's GRUB starts it.
+   - **BIOS without GRUB of its own.** MiniOS has its own where all three hold:
+     an MBR has GRUB's code, `grub2-common` is installed, and
+     `/boot/grub/i386-pc/core.img`, which `grub-install` leaves, is there. The
+     package `grub-pc` says nothing: V7 lacks it, and V5 with only that package
+     added still starts by EXTLINUX. The text is V5's where
+     `/boot/extlinux/extlinux.conf` is there, else V6's, which says that another
+     system's loader starts it.
+   - **A tree that isn't running:** where the last check fails and the tree has no
+     `/proc/self/mountinfo`, or its `fstab` mounts `/boot/efi`, `dump` says that
+     it can't tell how this MiniOS starts, and to use `bko-holt source open`.
+   - **No `/etc/minios-release`, but `minios-native-dracut` is installed:** the
+     text says to put the file back. Otherwise it would pass for a Debian 13 with
+     dracut, and `load` would fail only after it had written the disk.
 
    V5 and V6 need the firmware mode and the package list, so they are checked
    after the report is built, with the other systems' refusals. Where the
@@ -97,9 +110,10 @@ same way (`anduinos_signed_grub`).
    `dracut-core` doesn't, as that would change other systems' dumps.
    With `initramfs-tools` in its place, the system is an ordinary Debian there,
    and nothing special is needed.
-5. **`boot.loader`:** a firmware entry for `\EFI\minios\bootx64.efi` or
-   `bootia32.efi` is shim, which loads GRUB. Only on MiniOS: told by
-   `minios-native-dracut`, which no other system has.
+5. **`boot.loader`:** with GRUB in `EFI/minios`, it is GRUB through shim, whatever
+   menu started MiniOS and whatever comes first in the boot order. Another
+   system on the same ESP may have systemd-boot, rEFInd or Limine. Only on
+   MiniOS: told by `minios-native-dracut`, which no other system has.
 
 ### `load`
 
@@ -121,12 +135,20 @@ same way (`anduinos_signed_grub`).
    (`debian_grub_stub`); for MiniOS only, it records the second too
    (`minios_grub_stub`).
 
-   With the loaders in `EFI/minios` only (V3), `--removable` is a plan problem,
-   as nothing is copied to the fallback path. `--no-nvram` gives a warning that
-   the machine may not start until an entry is made.
-4. **BIOS (V4):** Debian's path. No new code, but a test.
+   Where it hands over, GRUB must be in `EFI/minios`: one in `EFI/BOOT` may be
+   the other system's. An ESP that wasn't mounted for the dump gets a text of its
+   own, as nothing is broken then.
+
+   With GRUB in `EFI/minios` (V3), `--removable` is a plan problem, as nothing is
+   copied to the fallback path. `--no-nvram` gives a warning that the machine may
+   not start until an entry is made, and names the file for it (`bootia32.efi` on
+   32-bit firmware). The same warning comes where the dump's boot order has no
+   entry for MiniOS.
+4. **BIOS (V4, V7):** Debian's path. No new code, but a test.
 5. **Boot entry:** made again only if the source had one (V3). `load` does this
-   already; a test holds it.
+   already; a test holds it. The dump may have none where the rescue system
+   started by BIOS, or where the firmware lost it. `load` makes none then, and
+   the warning above says so.
 
 ### Points settled by reading the code
 
@@ -144,16 +166,22 @@ same way (`anduinos_signed_grub`).
   for `source open` to find. `dump --disk` is for a few other systems, and
   MiniOS isn't one. `dump --sysroot` describes a tree by the tree's own `/proc`
   and `/sys`, and applies the same refusals. A tree without them reads as one
-  that starts by BIOS, so a UEFI MiniOS mounted by hand is refused there as V6:
-  use `source open` for it.
+  that starts by BIOS, so a UEFI MiniOS mounted by hand is refused, and told to
+  use `source open`.
+- **GRUB that the user installed on UEFI** (`grub-efi-amd64`, in `EFI/debian`) in
+  place of MiniOS's is refused by `load`: only the layout that MiniOS's installer
+  makes is supported.
 
 ## 4. Tests
 
-- **Scenario `holt/src/scenarios/minios.rs`:** V1, V2, V3 and V4, each from dump
-  to plan, with the real os-release and the real file names. Each plan is checked
+- **Scenario `holt/src/scenarios/minios.rs`:** V1, V2, V3, V4 and V7, each from
+  dump to plan, with the real os-release and the real file names. Each plan is checked
   for what it must run and must not run.
-- **Refusals:** stick style with overlay and with aufs; V5; V6; version 5; an
-  ESP whose small `grub.cfg` names another file system.
+- **V3 on a shared ESP:** started from another system's menu; another system's
+  GRUB in `EFI/BOOT`; no boot entry; 32-bit firmware.
+- **Refusals:** stick style with overlay and with aufs; V5, also with `grub-pc`
+  added and nothing else done; V6; a tree that isn't running; version 5; no
+  `/etc/minios-release`; an ESP whose small `grub.cfg` names another file system.
 - **No change elsewhere:** a real Debian 13 is still accepted, and every stored
   dump gives the plan it gave before.
 - **Guests, later, after the user's go-ahead:** V1 with Secure Boot on, and V4.

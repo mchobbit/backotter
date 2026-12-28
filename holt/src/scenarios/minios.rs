@@ -9,6 +9,8 @@
 //! - V3, UEFI beside Windows: shim and GRUB in EFI/minios, with an entry.
 //! - V4, BIOS on an MBR disk of its own: grub-pc, as any Debian.
 //!
+//! - V7, V4 on a disk partitioned by hand: GRUB's tools without grub-pc.
+//!
 //! And what dump refuses: a session from the modules, EXTLINUX (V5), another
 //! system's GRUB (V6), another version.
 
@@ -58,6 +60,15 @@ fn small_cfg(uuid: &str) -> String {
     format!(
         "search --no-floppy --fs-uuid --set=root {uuid}\nset prefix=($root)/boot/grub\nconfigfile $prefix/grub.cfg\n"
     )
+}
+
+fn efivar(n: &str) -> String {
+    format!("/sys/firmware/efi/efivars/{n}-{}", crate::efi::GLOBAL)
+}
+
+/// A boot entry for FILE on the ESP.
+fn boot_entry(label: &str, file: &str) -> Vec<u8> {
+    efi_load_option(label, 1, GEOM[0].0, GEOM[0].1, ESP_PARTUUID, file)
 }
 
 fn packages(t: &Tree, own: &[&str]) {
@@ -172,10 +183,6 @@ fn minios(i: Install) -> Tree {
         .symlink("/initrd.img", &format!("boot/initrd.img-{KV}"))
         .symlink("/lib", "usr/lib")
         .dir(&format!("/usr/lib/modules/{KV}/kernel"));
-    let var = |n: &str| format!("/sys/firmware/efi/efivars/{n}-{}", crate::efi::GLOBAL);
-    let entry = |label: &str, file: &str| {
-        efi_load_option(label, 1, GEOM[0].0, GEOM[0].1, ESP_PARTUUID, file)
-    };
     let loaders = |dir: &str| {
         for (n, (f, b)) in [
             ("bootx64", 1u8),
@@ -191,7 +198,7 @@ fn minios(i: Install) -> Tree {
     };
     if i != V4 {
         t.file("/sys/firmware/efi/fw_platform_size", "64\n")
-            .file(&var("SecureBoot"), [6u8, 0, 0, 0, 1]);
+            .file(&efivar("SecureBoot"), [6u8, 0, 0, 0, 1]);
     }
     match i {
         V1 | V2 => {
@@ -215,15 +222,15 @@ fn minios(i: Install) -> Tree {
                 )
                 .file("/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi", vec![8u8; 500])
                 .file(
-                    &var("Boot0000"),
-                    entry(
+                    &efivar("Boot0000"),
+                    boot_entry(
                         "Windows Boot Manager",
                         "\\EFI\\Microsoft\\Boot\\bootmgfw.efi",
                     ),
                 )
-                .file(&var("Boot0001"), entry("MiniOS", ENTRY_FILE))
-                .file(&var("BootOrder"), [7u8, 0, 0, 0, 0, 0, 1, 0])
-                .file(&var("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
+                .file(&efivar("Boot0001"), boot_entry("MiniOS", ENTRY_FILE))
+                .file(&efivar("BootOrder"), [7u8, 0, 0, 0, 0, 0, 1, 0])
+                .file(&efivar("BootCurrent"), [6u8, 0, 0, 0, 1, 0]);
             packages(&t, &["efibootmgr", "grub-common", "os-prober"]);
         }
         V4 => {
@@ -335,7 +342,7 @@ fn minios_dumps() {
     assert_eq!(loader.get("via_shim"), Some(&Value::Bool(true)));
     assert_eq!(
         s(loader, &["evidence", "1"]),
-        "that is MiniOS's shim, which loads GRUB"
+        "an ESP holds MiniOS's own shim and GRUB (EFI/minios/grubx64.efi)"
     );
 }
 
@@ -367,7 +374,7 @@ fn minios_uefi_boot_stage() {
             "update-initramfs",
             "/EFI/BOOT/",
         ] {
-            assert!(!p.contains(&format!("{never} ")), "{i:?} {never}\n{p}");
+            assert!(!p.contains(never), "{i:?} {never}\n{p}");
         }
         assert!(!p.contains("i386-pc"), "{i:?}\n{p}");
         let made = "efibootmgr --quiet --create --disk /dev/sda --part 1 --label ";
@@ -381,9 +388,20 @@ fn minios_uefi_boot_stage() {
     }
 }
 
-/// On BIOS it has grub-pc, and Debian's steps are its own but for dracut.
+/// On BIOS it has grub-pc, or GRUB's tools without that package (V7), and
+/// Debian's steps are its own but for dracut.
 #[test]
 fn minios_bios_boot_stage() {
+    let t = minios(V4);
+    let v4 = boot_stage(&plan_of(&dump(&t), &[]));
+    packages(
+        &t,
+        &["grub-common", "grub-pc-bin", "grub2-common", "os-prober"],
+    );
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let v7 = crate::dump(&sys).unwrap();
+    assert_eq!(s(&v7, &["boot", "loader", "name"]), "grub");
+    assert_eq!(boot_stage(&plan_of(&v7, &[])), v4);
     let b = plan_of(&dump(&minios(V4)), &[]);
     let bt = boot_stage(&b);
     let mut at = 0;
@@ -441,6 +459,54 @@ fn minios_with_an_esp_that_does_not_start_it() {
         &t,
         "its loader on UEFI is GRUB, and the dump found systemd-boot",
     );
+    // Another system's GRUB in EFI/BOOT isn't MiniOS's.
+    let t = minios(V3);
+    t.file("/boot/efi/EFI/BOOT/grubx64.efi", vec![7u8; 100]);
+    std::fs::remove_file(t.p("/boot/efi/EFI/minios/grubx64.efi")).unwrap();
+    problem(&t, "the ESP has no grubx64.efi in EFI/minios.");
+}
+
+/// The ESP wasn't mounted when the dump was made: nothing is broken.
+#[test]
+fn minios_with_its_esp_unmounted() {
+    let t = minios(V1);
+    let m = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", m.lines().next().unwrap());
+    std::fs::remove_dir_all(t.p("/boot/efi/EFI")).unwrap();
+    let b = plan_of(&dump(&t), &[]);
+    assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+    assert!(
+        b.problems[0].contains("Mount /boot/efi on the source"),
+        "{:?}",
+        b.problems
+    );
+}
+
+/// V3 is `MiniOS`'s GRUB whatever menu started it, or comes first in NVRAM:
+/// another system's loader on the same ESP isn't the one to restore.
+#[test]
+fn minios_started_from_another_menu() {
+    for file in [
+        "\\EFI\\refind\\refind_x64.efi",
+        "\\EFI\\systemd\\systemd-bootx64.efi",
+        "\\EFI\\limine\\limine_x64.efi",
+    ] {
+        let t = minios(V3);
+        t.file(
+            &file.replace('\\', "/").replace("/EFI", "/boot/efi/EFI"),
+            "l",
+        )
+        .file(&efivar("Boot0002"), boot_entry("Other", file))
+        .file(&efivar("BootOrder"), [7u8, 0, 0, 0, 2, 0, 1, 0])
+        .file(&efivar("BootCurrent"), [6u8, 0, 0, 0, 2, 0]);
+        let v = dump(&t);
+        assert_eq!(s(&v, &["boot", "loader", "name"]), "grub", "{file}");
+        let bt = boot_stage(&plan_of(&v, &[]));
+        assert!(
+            bt.contains(&format!("MiniOS --loader '{ENTRY_FILE}'")),
+            "{bt}"
+        );
+    }
 }
 
 /// The options that change what starts it: V1, at the fallback path, takes
@@ -483,6 +549,53 @@ fn minios_with_boot_options() {
     );
 }
 
+/// Another system's GRUB at the fallback path changes neither.
+#[test]
+fn minios_beside_a_system_with_grub_in_efi_boot() {
+    let t = minios(V3);
+    t.file("/boot/efi/EFI/BOOT/bootx64.efi", "b")
+        .file("/boot/efi/EFI/BOOT/grubx64.efi", "g");
+    let v = dump(&t);
+    assert_eq!(plan_of(&v, &["--removable"]).problems.len(), 1);
+    assert_eq!(
+        notes(&plan_of(&v, &["--no-nvram"]), "WARNING: --no-nvram"),
+        1
+    );
+}
+
+/// The source's NVRAM may have no entry in its boot order that starts V3:
+/// said, as load then makes none.
+#[test]
+fn minios_without_its_boot_entry() {
+    let t = minios(V3);
+    let warned = "WARNING: the dump has no boot entry for MiniOS";
+    assert_eq!(notes(&plan_of(&dump(&t), &[]), warned), 0);
+    t.file(&efivar("BootOrder"), [7u8, 0, 0, 0, 0, 0]);
+    let b = plan_of(&dump(&t), &[]);
+    assert!(!boot_stage(&b).contains("--label MiniOS"));
+    assert_eq!(notes(&b, warned), 1, "{:?}", b.notes);
+}
+
+/// 32-bit firmware starts the other file.
+#[test]
+fn minios_on_32_bit_firmware() {
+    let t = minios(V3);
+    t.file("/sys/firmware/efi/fw_platform_size", "32\n").file(
+        &efivar("Boot0001"),
+        boot_entry("MiniOS", "\\EFI\\minios\\bootia32.efi"),
+    );
+    let v = dump(&t);
+    assert_eq!(notes(&plan_of(&v, &[]), "WARNING"), 0);
+    let b = plan_of(&v, &["--no-nvram"]);
+    assert!(
+        b.notes
+            .iter()
+            .any(|n| n.contains("an entry for \\EFI\\minios\\bootia32.efi is made")),
+        "{:?}",
+        b.notes
+    );
+}
+
 /// What dump refuses, each with its own way out, and what it takes: every
 /// variant load restores, and a real Debian 13.
 #[test]
@@ -511,24 +624,72 @@ fn minios_refusals() {
         let e = refused(&t);
         assert!(e.contains("bko-holt supports MiniOS 6 only"), "{r}: {e}");
     }
-    // V6: grub-pc's modules without grub-pc; V5: EXTLINUX's file too.
+    // The same machine without MiniOS's file and package is a Debian 13 as
+    // any other.
     let t = minios(V4);
-    packages(&t, &["grub-common", "grub-pc-bin", "grub2-common"]);
-    let e = refused(&t);
-    assert!(e.contains("another system's GRUB starts it"), "{e}");
-    packages(&t, &[]);
-    t.file("/boot/extlinux/extlinux.conf", "DEFAULT minios\n");
-    let e = refused(&t);
-    assert!(e.starts_with("MiniOS started by EXTLINUX"), "{e}");
-    assert!(e.contains("apt-get install grub-pc"), "{e}");
-    // Its way out.
-    packages(&t, &["grub-pc"]);
     let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-    assert!(crate::dump(&sys).is_ok());
-    // The same machine without MiniOS's file is a Debian 13 as any other.
     std::fs::remove_file(t.p("/etc/minios-release")).unwrap();
     t.file("/var/lib/dpkg/status", "Package: grub-pc\nStatus: install ok installed\nArchitecture: amd64\nVersion: 2.12-9\n\nPackage: initramfs-tools\nStatus: install ok installed\nArchitecture: all\nVersion: 0.148.3\n");
     let v = crate::dump(&sys).unwrap();
     assert_eq!(v.at(&["os", "minios"]), None);
     assert!(boot_stage(&plan_of(&v, &[])).contains("update-initramfs -u -k all"));
+}
+
+/// Started by BIOS without GRUB of its own; the way out is every step, not
+/// the package alone.
+#[test]
+fn minios_refused_on_bios() {
+    // V6: GRUB's tools, and GRUB in the MBR, but another system's.
+    let t = minios(V4);
+    let core = t.p("/boot/grub/i386-pc/core.img");
+    std::fs::remove_file(&core).unwrap();
+    packages(&t, &["grub-common", "grub-pc-bin", "grub2-common"]);
+    let e = refused(&t);
+    assert!(e.contains("another system's loader starts it"), "{e}");
+    // V5: EXTLINUX's file, and syslinux's code in the MBR.
+    let mut img = image(V4);
+    img[..440].fill(0);
+    put(&mut img, 0, b"\x33\xc0Missing operating system.\r\n");
+    t.disk("sda", "8:0", &img, 512);
+    t.file("/boot/extlinux/extlinux.conf", "DEFAULT minios\n");
+    packages(&t, &[]);
+    let e = refused(&t);
+    assert!(e.starts_with("MiniOS started by EXTLINUX"), "{e}");
+    for step in [
+        "apt-get install -y grub-pc",
+        "grub-install /dev/DISK",
+        "update-grub",
+    ] {
+        assert!(e.contains(step), "{e}");
+    }
+    // The package alone writes no boot code, nor does core.img alone.
+    packages(&t, &["grub-common", "grub-pc", "grub2-common"]);
+    assert_eq!(refused(&t), e);
+    std::fs::write(&core, "x").unwrap();
+    assert_eq!(refused(&t), e);
+    // All of its way out.
+    t.disk("sda", "8:0", &image(V4), 512);
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    assert!(crate::dump(&sys).is_ok());
+}
+
+/// V1's tree by itself, mounted by hand: nothing says how it starts.
+#[test]
+fn minios_tree_that_is_not_running() {
+    let v1 = minios(V1);
+    std::fs::remove_dir_all(v1.p("/sys/firmware")).unwrap();
+    assert!(refused(&v1).contains("bko-holt source open"));
+    // A stick's, which has no fstab either.
+    std::fs::remove_dir_all(v1.p("/proc/self")).unwrap();
+    std::fs::remove_file(v1.p("/etc/fstab")).unwrap();
+    assert!(refused(&v1).contains("bko-holt source open"));
+}
+
+/// `MiniOS` without its file isn't taken for a Debian 13.
+#[test]
+fn minios_without_its_release_file() {
+    let v1 = minios(V1);
+    std::fs::remove_file(v1.p("/etc/minios-release")).unwrap();
+    let e = refused(&v1);
+    assert!(e.contains("put that file back"), "{e}");
 }

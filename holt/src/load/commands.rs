@@ -18150,7 +18150,7 @@ impl Builder<'_> {
     }
 
     /// The source's `BootOrder`.
-    fn boot_order(&self) -> Vec<String> {
+    pub(crate) fn boot_order(&self) -> Vec<String> {
         self.layout
             .arr(&["boot", "efi", "boot_order"])
             .iter()
@@ -18159,7 +18159,7 @@ impl Builder<'_> {
     }
 
     /// The source's boot entries on the layout's own disks.
-    fn layout_entries(&self) -> Vec<&Value> {
+    pub(crate) fn layout_entries(&self) -> Vec<&Value> {
         let on_layout = |e: &&Value| {
             e.at(&["partition", "device"])
                 .and_then(Value::as_str)

@@ -66,23 +66,46 @@ pub(crate) fn unsupported(sys: &Sys, mounted: &[Mount]) -> Option<String> {
     })
 }
 
-/// Why dump refuses report V of a native `MiniOS`, if it does: started by
-/// BIOS without grub-pc, by EXTLINUX or by another system's GRUB.  Where the
-/// package list couldn't be read, load refuses the dump.
+/// Why dump refuses report V, if it does: a `MiniOS` without the file that
+/// says so, or a native one started by BIOS without GRUB of its own (by
+/// EXTLINUX, or by another system's loader).  Its own GRUB is told by what
+/// grub-install left, not by the package grub-pc: its installer runs
+/// grub-install without that package on a disk partitioned by hand, and
+/// installing the package alone writes no boot code.  Where the package list
+/// couldn't be read, load refuses the dump.
 pub(crate) fn refusal(sys: &Sys, v: &Value) -> Option<String> {
-    v.at(&["os", "minios"])?;
     let packages = v.at(&["boot", "packages"])?.as_object()?;
-    if v.at(&["firmware", "mode"]).and_then(Value::as_str) != Some("bios")
-        || packages.iter().any(|(k, _)| k == "grub-pc")
+    let has = |p: &str| packages.iter().any(|(k, _)| k == p);
+    let text = |path: &[&str]| v.at(path).and_then(Value::as_str);
+    if v.at(&["os", "minios"]).is_none() {
+        return has(DRACUT).then(|| {
+            format!("the package {DRACUT} is installed, so this is MiniOS, but {RELEASE}, which says its version, isn't there: put that file back (the MiniOS stick has it), then dump again")
+        });
+    }
+    if text(&["firmware", "mode"]) != Some("bios")
+        || text(&["boot", "loader", "name"]) == Some("grub")
+            && has("grub2-common")
+            && sys.is_file("/boot/grub/i386-pc/core.img")
     {
         return None;
+    }
+    // Without /sys, a tree that starts by UEFI reads as one that doesn't.
+    let esp = v
+        .at(&["storage", "fstab"])
+        .and_then(Value::as_array)
+        .is_some_and(|a| {
+            a.iter()
+                .any(|e| e.get("file").and_then(Value::as_str) == Some("/boot/efi"))
+        });
+    if esp || !sys.is_file("/proc/self/mountinfo") {
+        return Some("dump can't tell how this MiniOS starts: it isn't running, or its /proc and /sys aren't there.  For MiniOS installed on a disk in native (Classic) mode, open the disk with `bko-holt source open` and dump there; a MiniOS stick isn't supported".into());
     }
     let how = if sys.is_file("/boot/extlinux/extlinux.conf") {
         "MiniOS started by EXTLINUX (its installer's loader for BIOS when it finds no GRUB) isn't supported"
     } else {
-        "this MiniOS starts by BIOS and has no GRUB of its own (the package grub-pc isn't installed): another system's GRUB starts it, which its backup wouldn't hold"
+        "this MiniOS starts by BIOS and has no GRUB of its own (grub-install was never run on it, or another loader took its place): another system's loader starts it, which its backup wouldn't hold"
     };
     Some(format!(
-        "{how}.  Install GRUB on this MiniOS (`apt-get install grub-pc`, and choose the disk the computer starts from), restart to see that it works, then dump again"
+        "{how}.  Install GRUB from this MiniOS: `apt-get install -y grub-pc`, then `grub-install /dev/DISK` (the disk the computer starts from; this replaces the loader there), then `update-grub`.  Restart to see that it works, then dump again"
     ))
 }

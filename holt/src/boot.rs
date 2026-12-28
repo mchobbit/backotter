@@ -1621,17 +1621,6 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
                 shim = true;
                 name = Some("systemd-boot");
                 why.push(format!("that is clr-boot-manager's shim ({CBM_SHIM}), which loads systemd-boot as {CBM_SD_BOOT}"));
-            } else if has(crate::minios::DRACUT)
-                && matches!(
-                    u.as_str(),
-                    "\\EFI\\MINIOS\\BOOTX64.EFI" | "\\EFI\\MINIOS\\BOOTIA32.EFI"
-                )
-            {
-                // MiniOS's installer copies EFI/BOOT whole: shim keeps the
-                // fallback path's name.
-                shim = true;
-                name = Some("grub");
-                why.push("that is MiniOS's shim, which loads GRUB".into());
             } else if u.contains("SHIM") {
                 shim = true;
                 // Shim in another loader's own directory loads that loader
@@ -1700,6 +1689,20 @@ pub(crate) fn detect_loader_on(e: &Evidence<'_>, n: &crate::arch::Names) -> Valu
         if e.shim_variables {
             why.push("shim's MOK variables are set".into());
             shim = true;
+        }
+        let minios_grub = format!("{}/{}", crate::minios::ESP_DIR, n.grub);
+        if has(crate::minios::DRACUT)
+            && e.esp_files
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(&minios_grub))
+        {
+            // Whatever menu started it, or comes first in NVRAM: another
+            // system's on the same ESP (systemd-boot, rEFInd) isn't its own.
+            shim = true;
+            name = Some("grub");
+            why.push(format!(
+                "an ESP holds MiniOS's own shim and GRUB ({minios_grub})"
+            ));
         }
         if name.is_none() {
             let lc: Vec<String> = e.esp_files.iter().map(|f| f.to_ascii_lowercase()).collect();

@@ -35,11 +35,8 @@ pub fn of(layout: &Value) -> Option<&Value> {
 
 /// The slot the source had booted at `/`: what the backup's `/` holds.
 pub fn booted_root(layout: &Value) -> Option<String> {
-    of(layout)?
-        .at(&["booted", "path"])
-        .and_then(Value::as_str)
-        .map(|p| p.trim_matches('/').to_string())
-        .filter(|p| !p.is_empty())
+    let path = of(layout)?.str_at(&["booted", "path"])?.trim_matches('/');
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 /// The subvolumes, from the top level, that the layout V's system may start next
@@ -47,28 +44,181 @@ pub fn booted_root(layout: &Value) -> Option<String> {
 /// one that health-checker found working, and what systemd-boot's default entry
 /// starts.
 pub fn started_slots(v: &Value) -> BTreeSet<String> {
-    let of = |path: &[&str]| v.at(path).and_then(Value::as_str);
-    let its = |k: [&str; 2]| of(&[&["boot", "transactional"][..], &k].concat());
-    let slots = [
-        its(["booted", "path"]),
-        its(["default", "path"]),
-        its(["health_check_state", "last_working_snapshot"]),
-    ];
+    // autorewritten
+    // The default entry is named without regard to boot counters; a name
+    // that is no entry's (loader.conf takes a glob) leaves the first in
+    // systemd-boot's order.
     let entries = v.arr_at(&["boot", "systemd_boot", "entries"]);
-    let id = |e: &Value| bls_counter(&s(e, "file").unwrap_or_default()).0;
-    let named = of(&["boot", "efi", "loader_interface", "loader_entry_default"])
-        .or_else(|| of(&["boot", "systemd_boot", "loader_conf", "default"]))
-        .map(|n| bls_counter(n).0);
+    let id = |file: &str| bls_counter(file).0;
+    let default = v
+        .str_at(&["boot", "efi", "loader_interface", "loader_entry_default"])
+        .or_else(|| v.str_at(&["boot", "systemd_boot", "loader_conf", "default"]))
+        .map(id);
     let entry = entries
         .iter()
-        .find(|e| Some(id(e)) == named)
+        .find(|e| Some(id(e.get_str("file").unwrap_or_default())) == default)
         .or_else(|| bls_sorted(entries).first().copied());
-    let entry = entry.and_then(|e| entry_slot(&s(e, "options").unwrap_or_default()));
-    let slots = slots.into_iter().flatten().map(str::to_string).chain(entry);
-    slots
-        .map(|p| p.trim_matches('/').to_string())
-        .filter(|p| !p.is_empty())
-        .collect()
+    let entrys_slot = entry.and_then(|e| entry_slot(e.get_str("options")?));
+
+    let recorded = |key, field| v.str_at(&["boot", "transactional", key, field]);
+    [
+        recorded("booted", "path"),
+        recorded("default", "path"),
+        recorded("health_check_state", "last_working_snapshot"),
+        entrys_slot.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|path| path.trim_matches('/').to_string())
+    .filter(|path| !path.is_empty())
+    .collect()
+}
+
+/// V's text at the key K.
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get_str(k).map(str::to_string)
+}
+
+/// A BLS entry file's name split as systemd-boot's boot counting has it:
+/// `ID+LEFT-DONE.conf` (or `ID+LEFT.conf`) is the entry `ID` with LEFT
+/// tries left and DONE done; `ID.conf` has no counter.  A Type #2 entry,
+/// a UKI, counts the same way in its name: `ID+LEFT-DONE.efi`
+/// (sysupdate's `kde-linux_V+2-0.efi`, the installer's `kde-linux_V+3.efi`).
+pub fn bls_counter(file: &str) -> (String, Option<(u64, u64)>) {
+    let stem = file
+        .strip_suffix(".conf")
+        .or_else(|| file.strip_suffix(".efi"))
+        .unwrap_or(file);
+    match split_counter(stem) {
+        Some((id, tries)) => (id.to_string(), Some(tries)),
+        None => (stem.to_string(), None),
+    }
+}
+
+/// `ID+LEFT-DONE` or `ID+LEFT` as the ID and (LEFT, DONE).  None when any part
+/// isn't there or isn't a number: then the `+` is a part of the ID.
+fn split_counter(stem: &str) -> Option<(&str, (u64, u64))> {
+    let (id, tries) = stem.rsplit_once('+').filter(|(id, _)| !id.is_empty())?;
+    let (left, done) = tries.split_once('-').unwrap_or((tries, "0"));
+    // Digits only: no `+`, the sign that parse takes, is left in them.
+    Some((id, (left.parse().ok()?, done.parse().ok()?)))
+}
+
+/// The slot a BLS entry's options boot: the last `rootflags=`'s `subvol=`,
+/// as a path from the top level.
+pub fn entry_slot(options: &str) -> Option<String> {
+    options
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("rootflags="))
+        .flat_map(|flags| flags.split(','))
+        .rev()
+        .find_map(|flag| flag.strip_prefix("subvol="))
+        .map(|path| path.trim_matches('/').to_string())
+}
+
+/// Version strings compared as systemd-boot does, nearly
+/// (`strverscmp_improved`): runs of digits as numbers, everything else byte
+/// by byte, `~` before anything.
+pub fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
+    // autorewritten
+    let (mut a, mut b) = (a.as_bytes(), b.as_bytes());
+    loop {
+        let ((part_a, after_a), (part_b, after_b)) = (first_part(a), first_part(b));
+        let order = part_a.cmp(&part_b);
+        if order.is_ne() || part_a == VersionPart::End {
+            return order;
+        }
+        (a, b) = (after_a, after_b);
+    }
+}
+
+/// What `vercmp` compares at a time.  The variants stand in the order they
+/// sort in: `~` even before the end, so `1.0~rc1` is older than `1.0`.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum VersionPart<'a> {
+    Tilde,
+    End,
+    Byte(u8),
+    /// A run of digits without its leading zeros, and before it how many they
+    /// are: so numbers of any length compare by value.
+    Number(usize, &'a [u8]),
+}
+
+/// The part that TEXT starts with, and the rest.
+fn first_part(text: &[u8]) -> (VersionPart<'_>, &[u8]) {
+    // autorewritten
+    match text {
+        [] => (VersionPart::End, text),
+        [b'~', rest @ ..] => (VersionPart::Tilde, rest),
+        [b'0'..=b'9', ..] => {
+            let digits = text.iter().take_while(|b| b.is_ascii_digit()).count();
+            let zeros = text.iter().take_while(|b| **b == b'0').count();
+            let number = VersionPart::Number(digits - zeros, &text[zeros..digits]);
+            (number, &text[digits..])
+        }
+        [byte, rest @ ..] => (VersionPart::Byte(*byte), rest),
+    }
+}
+
+/// BLS entries (`boot.systemd_boot.entries`) in systemd-boot's menu order
+/// (`boot_entry_compare`): no tries left last; those with a sort-key before
+/// those without, by sort-key, machine-id and version, newest first; then
+/// by ID, highest first; then by tries left and done.  Without
+/// `LoaderEntryDefault` or loader.conf's `default`, it boots the first.
+pub fn bls_sorted(entries: &[Value]) -> Vec<&Value> {
+    let mut menu: Vec<(MenuKey<'_>, &Value)> =
+        entries.iter().map(|e| (MenuKey::of(e), e)).collect();
+    menu.sort_by(|(a, _), (b, _)| a.menu_order(b));
+    menu.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// What systemd-boot sorts a BLS entry by.
+struct MenuKey<'a> {
+    id: String,
+    /// Left and done.
+    tries: Option<(u64, u64)>,
+    sort_key: Option<&'a str>,
+    machine_id: &'a str,
+    version: &'a str,
+}
+
+impl<'a> MenuKey<'a> {
+    fn of(entry: &'a Value) -> Self {
+        let (id, tries) = bls_counter(entry.get_str("file").unwrap_or_default());
+        Self {
+            id,
+            tries,
+            sort_key: entry.get_str("sort-key"),
+            machine_id: entry.get_str("machine-id").unwrap_or_default(),
+            version: entry.get_str("version").unwrap_or_default(),
+        }
+    }
+
+    fn menu_order(&self, other: &Self) -> std::cmp::Ordering {
+        // autorewritten
+        let out_of_tries = |key: &Self| key.tries.is_some_and(|(left, _)| left == 0);
+        let by_sort_key = || match (self.sort_key, other.sort_key) {
+            (Some(a), Some(b)) => a
+                .cmp(b)
+                .then_with(|| self.machine_id.cmp(other.machine_id))
+                .then_with(|| vercmp(other.version, self.version)),
+            (a, b) => a.is_none().cmp(&b.is_none()),
+        };
+        let by_tries = || match (self.tries, other.tries) {
+            (Some((left_a, done_a)), Some((left_b, done_b))) => {
+                left_b.cmp(&left_a).then(done_a.cmp(&done_b))
+            }
+            // systemd-boot calls these equal, which orders nothing between two
+            // others that differ (sort_by may panic): one with a counter
+            // first, as a dump lists them.
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        };
+        out_of_tries(self)
+            .cmp(&out_of_tries(other))
+            .then_with(by_sort_key)
+            .then_with(|| vercmp(&other.id, &self.id))
+            .then_with(by_tries)
+    }
 }
 
 /// The shell function both scripts use: whether a path is a btrfs
@@ -288,140 +438,6 @@ for m in mps:
     print(f"transactional: {m} in the booted slot (a mount point load made) labelled {get(src).decode(errors='replace').rstrip(chr(0))}, as {src}")
 print(f"transactional: {n} of the booted slot's mount points labelled")
 "#;
-
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
-/// A BLS entry file's name split as systemd-boot's boot counting has it:
-/// `ID+LEFT-DONE.conf` (or `ID+LEFT.conf`) is the entry `ID` with LEFT
-/// tries left and DONE done; `ID.conf` has no counter.  A Type #2 entry,
-/// a UKI, counts the same way in its name: `ID+LEFT-DONE.efi`
-/// (sysupdate's `kde-linux_V+2-0.efi`, the installer's `kde-linux_V+3.efi`).
-pub fn bls_counter(file: &str) -> (String, Option<(u64, u64)>) {
-    let stem = file
-        .strip_suffix(".conf")
-        .or_else(|| file.strip_suffix(".efi"))
-        .unwrap_or(file);
-    let parsed = stem.rsplit_once('+').and_then(|(id, c)| {
-        let (left, done) = c.split_once('-').unwrap_or((c, "0"));
-        let n = |x: &str| {
-            (!x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| x.parse::<u64>().ok())
-                .flatten()
-        };
-        Some((id.to_string(), (n(left)?, n(done)?)))
-    });
-    match parsed {
-        Some((id, c)) if !id.is_empty() => (id, Some(c)),
-        _ => (stem.to_string(), None),
-    }
-}
-
-/// The slot a BLS entry's options boot: the last `rootflags=`'s `subvol=`,
-/// as a path from the top level.
-pub fn entry_slot(options: &str) -> Option<String> {
-    options
-        .split_whitespace()
-        .filter_map(|w| w.strip_prefix("rootflags="))
-        .filter_map(|r| r.split(',').rev().find_map(|o| o.strip_prefix("subvol=")))
-        .next_back()
-        .map(|v| v.trim_matches('/').to_string())
-}
-
-/// Version strings compared as systemd-boot does, nearly
-/// (`strverscmp_improved)`: runs of digits as numbers, everything else byte
-/// by byte, `~` before anything.
-pub fn vercmp(a: &str, b: &str) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    let (mut i, mut j) = (0, 0);
-    loop {
-        match (a.get(i), b.get(j)) {
-            (None, None) => return Equal,
-            (Some(b'~'), Some(b'~')) => {
-                i += 1;
-                j += 1;
-            }
-            (Some(b'~'), _) => return Less,
-            (_, Some(b'~')) => return Greater,
-            (None, _) => return Less,
-            (_, None) => return Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let run =
-                    |s: &[u8], k: usize| s[k..].iter().take_while(|c| c.is_ascii_digit()).count();
-                let (ni, nj) = (run(a, i), run(b, j));
-                let (da, db) = (&a[i..i + ni], &b[j..j + nj]);
-                let (ta, tb) = (
-                    std::str::from_utf8(da)
-                        .unwrap_or("0")
-                        .trim_start_matches('0'),
-                    std::str::from_utf8(db)
-                        .unwrap_or("0")
-                        .trim_start_matches('0'),
-                );
-                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
-                if o != Equal {
-                    return o;
-                }
-                i += ni;
-                j += nj;
-            }
-            (Some(x), Some(y)) if x.is_ascii_digit() != y.is_ascii_digit() => {
-                return if x.is_ascii_digit() { Greater } else { Less };
-            }
-            (Some(x), Some(y)) => {
-                if x != y {
-                    return x.cmp(y);
-                }
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-}
-
-/// BLS entries (`boot.systemd_boot.entries`) in systemd-boot's menu order
-/// (`boot_entry_compare)`: no tries left last; those with a sort-key before
-/// those without, by sort-key, machine-id and version, newest first; then
-/// by ID, highest first; then by tries left and done.  Without
-/// `LoaderEntryDefault` or loader.conf's `default`, it boots the first.
-pub fn bls_sorted(entries: &[Value]) -> Vec<&Value> {
-    let key = |e: &Value| {
-        let (id, c) = bls_counter(&s(e, "file").unwrap_or_default());
-        (
-            id,
-            c,
-            s(e, "sort-key"),
-            s(e, "machine-id").unwrap_or_default(),
-            s(e, "version").unwrap_or_default(),
-        )
-    };
-    let mut v: Vec<&Value> = entries.iter().collect();
-    v.sort_by(|a, b| {
-        let (ia, ca, sa, ma, va) = key(a);
-        let (ib, cb, sb, mb, vb) = key(b);
-        let bad = |c: &Option<(u64, u64)>| c.is_some_and(|(l, _)| l == 0);
-        let mut o = bad(&ca)
-            .cmp(&bad(&cb))
-            .then_with(|| sa.is_none().cmp(&sb.is_none()));
-        if let (Some(x), Some(y)) = (&sa, &sb) {
-            o = o
-                .then_with(|| x.cmp(y))
-                .then_with(|| ma.cmp(&mb))
-                .then_with(|| vercmp(&vb, &va));
-        }
-        o.then_with(|| vercmp(&ib, &ia))
-            .then_with(|| match (ca, cb) {
-                (Some((la, da)), Some((lb, db))) => lb.cmp(&la).then(da.cmp(&db)),
-                // systemd-boot calls these equal, which orders nothing
-                // between two others that differ (sort_by may panic): one
-                // with a counter first, as a dump lists them.
-                _ => cb.is_some().cmp(&ca.is_some()),
-            })
-    });
-    v
-}
 
 impl Builder<'_> {
     /// The UUIDs load makes filesystems and LUKS containers with: every
@@ -1307,9 +1323,22 @@ mod tests {
         let kept = |uuid: Option<&str>| {
             let mut v = microos();
             if let Some(u) = uuid {
-                let c = j(r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "", "version": "2"}"#);
-                set_at(&mut v, &["storage", "disks", "0", "partitions", "0", "content"], c);
-                let at = ["storage", "disks", "0", "partitions", "0", "content", "uuid"];
+                let c =
+                    j(r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "", "version": "2"}"#);
+                set_at(
+                    &mut v,
+                    &["storage", "disks", "0", "partitions", "0", "content"],
+                    c,
+                );
+                let at = [
+                    "storage",
+                    "disks",
+                    "0",
+                    "partitions",
+                    "0",
+                    "content",
+                    "uuid",
+                ];
                 set_at(&mut v, &at, Value::Str(u.into()));
             }
             let b = plan(&v, &["--repo", "/srv/repo"]);

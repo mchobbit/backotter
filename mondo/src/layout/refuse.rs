@@ -51,7 +51,12 @@ pub(super) fn why_not(id: &str, major: &str) -> &'static str {
     if OTHERS.contains(&id) {
         return NOT_LINUX;
     }
-    let rows: Vec<_> = grade::matrix().filter(|r| r.id == id).collect();
+    // Lilidog's editions in either spelling, as bko-holt takes them (osrel.rs's is_lilidog).
+    let either =
+        |i: &str| ["Lilidog", "Beardog", "waydog"].contains(&i) && i.eq_ignore_ascii_case(id);
+    let rows: Vec<_> = grade::matrix()
+        .filter(|r| r.id == id || either(r.id))
+        .collect();
     let mut of_it = rows.iter().filter(|r| r.major == major || r.major == "*");
     let Some(first) = of_it.next() else {
         // Another release than bko-holt's says nothing about Mondo: it may
@@ -592,6 +597,10 @@ mod tests {
             ("slackware", "15.0"),
             ("opensuse-tumbleweed", ""),
             ("linuxmint", "27"),
+            ("Lilidog", "13"),
+            ("lilidog", "13"),
+            ("beardog", "13"),
+            ("Waydog", "13"),
         ] {
             let text = named(id, version).text;
             let why = "; bko-holt can restore it, but not from a Mondo backup yet.  Supported are ";

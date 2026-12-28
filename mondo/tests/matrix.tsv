@@ -88,6 +88,9 @@ alpine	3	Alpine Linux 3	alpine324-lvm	workaround	lvm	6	os_unsupported	?	-	-
 alpine	3	Alpine Linux 3	alpine324-luks	workaround	luks	6	os_unsupported	?	-	-
 peppermint	-	Peppermint OS (Devuan excalibur)	peppermint	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
 sparky	8	SparkyLinux 8	sparky	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+Lilidog	13	Lilidog 13	-	native	-	6	os_unsupported	?	-	-
+Beardog	13	Beardog 13	-	native	-	6	os_unsupported	?	-	-
+waydog	13	Waydog 13	-	native	-	6	os_unsupported	?	-	-
 cachyos	-	CachyOS	cachyos	native	bios mbr ext4 swap jfs	6	os_unsupported	?	-	-
 cachyos	-	CachyOS	cachyos-zfs	unsettled	uefi gpt vfat zfs	6	os_unsupported	?	-	-
 void	-	Void Linux	void-musl	workaround	bios mbr ext4 swap btrfs	6	os_unsupported	?	-	-

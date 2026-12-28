@@ -184,6 +184,9 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:
   LVM inside LUKS2, ext4 /boot; not LMDE 6; docs/design/lmde.md),
   SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
+  Lilidog 13, Beardog 13 and Waydog 13 (Lilidog's editions, Waydog Noctalia among them: Debian 13 underneath, by Debian's
+  installer, GRUB in EFI/lilidog, EFI/beardog or EFI/waydog; the older ones that say `debian` pass as Debian;
+  docs/design/lilidog.md),
   Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
   EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
   Parrot OS 7 (any 7.x, Debian 13 trixie underneath; its Calamares install, LUKS1 with /boot inside, btrfs @ and @home; docs/design/parrot.md),

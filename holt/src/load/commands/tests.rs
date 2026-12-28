@@ -9729,8 +9729,30 @@ fn grub_passes_over_an_entry_that_is_anothers() {
         ("manjaro", "", "Manjaro", "arch", &["Manjaro", "arch"], "arch"),
         ("garuda", "", "Garuda", "arch", &["Garuda", "arch"], "arch"),
         ("biglinux", "", "BigLinux", "manjaro", &["BigLinux", "manjaro"], "manjaro"),
+        // Lilidog's editions, by their own ID in either spelling: a real
+        // Debian's directory is another system's, though Debian is the
+        // parent; their own, by an entry, is followed.
+        ("Lilidog", debians, lsb, "debian", &["debian", "lilidog"], "lilidog"),
+        ("Lilidog", debians, lsb, "ubuntu", &["debian", "lilidog", "ubuntu"], "lilidog"),
+        ("Lilidog", debians, lsb, "lilidog", &["debian", "lilidog"], "lilidog"),
+        ("Beardog", "", lsb, "debian", &["beardog", "debian"], "beardog"),
+        ("waydog", debians, lsb, "debian", &["debian", "waydog"], "waydog"),
+        // Another edition's is another system's too.
+        ("Lilidog", debians, lsb, "beardog", &["beardog", "lilidog"], "lilidog"),
+        ("Lilidog", debians, lsb, "waydog", &["lilidog", "waydog"], "lilidog"),
+        ("Beardog", debians, lsb, "lilidog", &["beardog", "lilidog"], "beardog"),
+        ("Beardog", debians, lsb, "waydog", &["beardog", "waydog"], "beardog"),
+        ("waydog", debians, lsb, "lilidog", &["lilidog", "waydog"], "waydog"),
+        ("waydog", debians, lsb, "beardog", &["beardog", "waydog"], "waydog"),
+        // An older Lilidog, whose os-release ID is debian: its own, beside
+        // a stale or foreign EFI/debian.
+        ("debian", debians, lsb, "lilidog", &["debian", "lilidog"], "lilidog"),
+        ("debian", debians, lsb, "beardog", &["beardog", "debian"], "beardog"),
+        ("debian", debians, lsb, "waydog", &["debian", "waydog"], "waydog"),
         // No directory of its own with a shim or GRUB: as before.
         ("ubuntu", ubuntus, lsb, "debian", &["debian"], "debian"),
+        ("Lilidog", debians, lsb, "debian", &["debian"], "debian"),
+        ("Lilidog", debians, lsb, "beardog", &["beardog"], "beardog"),
         ("linuxmint", ubuntus, lsb, "debian", &["debian", "mint"], "debian"),
     ];
     for (id, version, distributor, dir, dirs, want) in cases {
@@ -9748,6 +9770,42 @@ fn grub_passes_over_an_entry_that_is_anothers() {
             over && dirs.iter().any(|d| d.eq_ignore_ascii_case(dir)),
             "{what}: {n}"
         );
+    }
+}
+
+/// Lilidog's rows made its directories no installer's: a system that says it
+/// is Debian (a real one, or an older Lilidog) or Ubuntu, with EFI/lilidog,
+/// EFI/beardog or EFI/waydog beside its own, is planned as with any
+/// directory by a name that load doesn't know, word for word, whichever
+/// entry started it and with none.
+#[test]
+fn lilidogs_directory_is_like_any_unknown_one() {
+    for (id, ver, grub) in [("debian", "13", "2.12-9+deb13u4"), ("ubuntu", "24.04", "2.12-1ubuntu7.3")] {
+        for name in ["lilidog", "beardog", "waydog"] {
+            for from in [Some(id), Some(name), None] {
+                // The same dump, with DIR in NAME's place.
+                let plan = |dir: &str, extra: &[&str]| {
+                    let of = |x: &str| if x == name { dir.to_string() } else { x.to_string() };
+                    let files = esp_of(&[id, dir], &format!(r#", "same_as": "EFI/{dir}/shimx64.efi""#));
+                    let mut v = started_from("ubuntu24-uefi", &files, &of(from.unwrap_or(name)));
+                    if from.is_none() {
+                        *at_mut(&mut v, &["boot", "efi", "entries"]) = Value::Arr(vec![]);
+                    }
+                    *at_mut(&mut v, &["os", "id"]) = Value::Str(id.into());
+                    *at_mut(&mut v, &["os", "version_id"]) = Value::Str(ver.into());
+                    let b = built_from(&v.compact().replace("2.12-1ubuntu7.3", grub), extra);
+                    let stages = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Boot];
+                    let does: String = stages.iter().map(|s| text(b.stage(*s))).collect();
+                    (id_written(&b), format!("{does}\n{}\n{:?}", b.notes.join("\n"), b.problems))
+                };
+                for extra in [&[][..], &["--removable"], &["--no-nvram"], &["--reformat", "/=xfs"]] {
+                    let (wrote, said) = plan(name, extra);
+                    let (_, neutral) = plan("unheardof", extra);
+                    assert_eq!(said, neutral.replace("unheardof", name), "{id} {name} {from:?} {extra:?}");
+                    assert_eq!(wrote, from.unwrap_or(id), "{id} {name} {extra:?}");
+                }
+            }
+        }
     }
 }
 

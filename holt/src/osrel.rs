@@ -312,6 +312,19 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Debian sid underneath, ABRoot v2 (crate::abroot): VERSION_ID="3.0",
     // taken by its major.  Not 2 (Orchid) until a guest shows it.
     ("vanilla", "3", "Vanilla OS 3"),
+    // Lilidog (Debian 13 trixie underneath, ID_LIKE=debian, VERSION_ID="13",
+    // by Debian's own installer) boots as Debian 13 does: initramfs-tools,
+    // GRUB 2.12, through shim where the installer put it in, update-grub;
+    // but GRUB is in a directory of its own name, EFI/lilidog
+    // (docs/design/lilidog.md).  Each edition by its ID, spelled as shipped;
+    // is_lilidog takes the other case.  waydog is both Waydogs, Noctalia's
+    // too.  Not a 14 until one is checked; the Debian 12 edition says
+    // ID=debian, and the Debian rows take it.
+    // DECISION(lilidog-editions): every edition of Lilidog is supported, each by its own ID.
+    // Alternative: Lilidog's own ID only. User, 2026-12-28.
+    ("Lilidog", "13", "Lilidog 13"),
+    ("Beardog", "13", "Beardog 13"),
+    ("waydog", "13", "Waydog 13"),
     // Rolling, Arch-based.
     ("cachyos", "", "CachyOS"),
     ("void", "", "Void Linux"),
@@ -630,6 +643,16 @@ pub fn is_lmde(id: &str, version_id: &str) -> bool {
     id == "linuxmint" && major.parse::<u32>().is_ok_and(|m| m < 20)
 }
 
+/// Whether ID is that of one of Lilidog's editions, in any case.  They ship
+/// `ID="Lilidog"`, `ID="Beardog"` and `ID="waydog"`; os-release(5) wants
+/// lower case, so the author may correct the first two.  No other system's
+/// ID is matched without case.
+pub fn is_lilidog(id: &str) -> bool {
+    // DECISION(lilidog-id-case): the IDs of Lilidog's editions are taken in either spelling.
+    // Alternative: only as shipped, with their capitals. Default, not asked.
+    ["lilidog", "beardog", "waydog"].iter().any(|i| i.eq_ignore_ascii_case(id))
+}
+
 /// The releases at which Fedora's ostree editions are supported: any system
 /// with ID=fedora and an `OSTREE_VERSION`, whatever its variant
 /// (docs/design/bazzite.md, decision 2).  Silverblue and Kinoite are the ones
@@ -639,12 +662,14 @@ pub fn is_lmde(id: &str, version_id: &str) -> bool {
 pub const FEDORA_ATOMIC: [&str; 2] = ["44", "45"];
 
 /// Whether ID and `VERSION_ID` name a supported system: the same major version
-/// ("22.3" is Mint 22).  Derivatives don't count by their `ID_LIKE`.
+/// ("22.3" is Mint 22).  Derivatives don't count by their `ID_LIKE`.  The ID
+/// is matched as it is spelled, but for Lilidog's (`is_lilidog`).
 pub fn supported(id: &str, version_id: &str) -> bool {
     let major = version_id.split('.').next().unwrap_or("");
+    let same = |i: &str| i == id || (is_lilidog(id) && i.eq_ignore_ascii_case(id));
     SUPPORTED
         .iter()
-        .any(|(i, v, _)| *i == id && (*v == major || *v == "*"))
+        .any(|(i, v, _)| same(i) && (*v == major || *v == "*"))
 }
 
 /// "Debian 13, Linux Mint 22, ... or Zorin OS 18", for messages.
@@ -891,6 +916,9 @@ pub(crate) mod tests {
         assert!(supported("pop", "24.04"));
         assert!(supported("sparky", "8.4"));
         assert!(supported("vanilla", "3"));
+        assert!(supported("Lilidog", "13"));
+        assert!(supported("Beardog", "13"));
+        assert!(supported("waydog", "13"));
         assert!(supported("cachyos", ""));
         assert!(supported("void", ""));
         assert!(supported("nixos", "26.05"));
@@ -1719,6 +1747,65 @@ IMAGE_VERSION="45.20261222.1"
             ("debian", "13", false),
         ] {
             assert_eq!(is_lmde(id, v), lmde, "{id} {v}");
+        }
+    }
+
+    /// Lilidog's /usr/lib/os-release, as the 26.12.08 image's squashfs has it
+    /// (docs/design/lilidog.md).
+    pub(crate) const LILIDOG: &str = "ANSI_COLOR=\"0;34\"\nPRETTY_NAME=\"Lilidog GNU/Linux (trixie)\"\nNAME=\"Lilidog GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=\"trixie\"\nID=\"Lilidog\"\nID_LIKE=\"debian\"\nHOME_URL=\"https://sourceforge.net/projects/lilidog/\"\nSUPPORT_URL=\"https://sourceforge.net/p/lilidog/discussion/\"\nBUG_REPORT_URL=\"https://sourceforge.net/p/lilidog/discussion/\"\n";
+
+    /// The other editions', from their own 26.12.08 images: the same text but
+    /// for these (ID, `PRETTY_NAME`'s first word, NAME).
+    pub(crate) fn lilidog_edition(id: &str) -> String {
+        let (pretty, name) = match id {
+            "waydog-noctalia" => ("Waydog", "Waydog Noctalia"),
+            "waydog" => ("Waydog", "Waydog"),
+            _ => (id, id),
+        };
+        let id = id.trim_end_matches("-noctalia");
+        LILIDOG
+            .replace("=\"Lilidog GNU/Linux (", &format!("=\"{pretty} GNU/Linux ("))
+            .replace("=\"Lilidog GNU/Linux\"", &format!("=\"{name} GNU/Linux\""))
+            .replace("ID=\"Lilidog\"", &format!("ID=\"{id}\""))
+    }
+
+    /// Every edition of Lilidog by its own row, its ID in either spelling;
+    /// at 13 only, not by its `ID_LIKE`, and no other system's ID without
+    /// case.
+    #[test]
+    fn lilidog() {
+        let o = parse(LILIDOG);
+        assert_eq!((o.get("ID"), o.get("VERSION_ID"), o.get("ID_LIKE")), (Some("Lilidog"), Some("13"), Some("debian")));
+        assert_eq!(lilidog_edition("Lilidog"), LILIDOG);
+        for (edition, label) in [
+            ("Lilidog", "Lilidog 13"),
+            ("Beardog", "Beardog 13"),
+            ("waydog", "Waydog 13"),
+            ("waydog-noctalia", "Waydog 13"),
+        ] {
+            let text = lilidog_edition(edition);
+            let o = parse(&text);
+            let id = o.get("ID").unwrap();
+            assert!(check_supported(Some(&o)).is_ok(), "{text}");
+            assert!(SUPPORTED.contains(&(id, "13", label)), "{id}");
+            let lower = text.replace(&format!("ID=\"{id}\""), &format!("ID={}", id.to_lowercase()));
+            assert!(check_supported(Some(&parse(&lower))).is_ok(), "{lower}");
+            assert!(supported(id, "13.9"));
+            for v in ["12", "14", ""] {
+                let other = text.replace("VERSION_ID=\"13\"", &format!("VERSION_ID=\"{v}\""));
+                let e = check_supported(Some(&parse(&other))).unwrap_err();
+                assert!(e.contains(&format!("(ID={id}, VERSION_ID={v}), and ")), "{e}");
+                assert!(e.contains(label), "{e}");
+            }
+            let other = text.replace(&format!("ID=\"{id}\""), &format!("ID=\"{id}-remix\""));
+            assert!(check_supported(Some(&parse(&other))).is_err());
+        }
+        assert_eq!(
+            ["Lilidog", "lilidog", "Beardog", "beardog", "Waydog", "waydog", "debian", "lilidog2", ""].map(is_lilidog),
+            [true, true, true, true, true, true, false, false, false]
+        );
+        for (id, v) in [("Debian", "13"), ("Sparky", "8"), ("Ubuntu", "24.04"), ("LinuxMint", "7")] {
+            assert!(!supported(id, v), "{id}");
         }
     }
 

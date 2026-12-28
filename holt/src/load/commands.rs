@@ -23,7 +23,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
-/// with Debian's --force-extra-removable).
+/// with Debian's --force-extra-removable), beside those of Lilidog's
+/// editions (`Builder::debian_grub_id`).
 const DEBIAN_GRUB_IDS: [&str; 11] = [
     "debian",
     "ubuntu",
@@ -61,9 +62,10 @@ const UBUNTU_GRUB_IDS: [&str; 7] = [
 const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 
 /// Directories under EFI/ that an installer names after its system, beside
-/// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's
-/// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
-/// os-release says debian, so EFI/MX can be such a "debian"'s own.
+/// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's and
+/// Lilidog's (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
+/// os-release says debian, so EFI/MX can be such a "debian"'s own.  Older
+/// Lilidogs say so too.
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 
 /// The directory under EFI/ that `VitruvianOS`'s installer puts its GRUB in,
@@ -1346,7 +1348,7 @@ fn installers_efi_dir(dir: &str) -> bool {
     VENDOR_EFI_DIRS.iter().any(is)
         || crate::osrel::SUPPORTED
             .iter()
-            .any(|(id, ..)| *id != "aurora" && is(id))
+            .any(|(id, ..)| *id != "aurora" && !crate::osrel::is_lilidog(id) && is(id))
 }
 
 /// What to do when this system, its directory EFI/OWN, doesn't start.
@@ -15956,7 +15958,7 @@ impl Builder<'_> {
             Some(l) if !l.is_empty() => format!("LANG={l}.UTF-8"),
             _ => "LANG=C".to_string(),
         };
-        if matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id)) {
+        if self.debian_grub_id() {
             return Cmd::new(&["chroot", t, "env", &lang, "update-grub"]);
         }
         let cfg = format!("{}/grub.cfg", self.grub_dir());
@@ -16954,7 +16956,13 @@ impl Builder<'_> {
                 .layout
                 .str_at(&["boot", "loader", "package"])
                 .is_some_and(|p| p.starts_with("grub-efi-"))
-            || matches!(self.layout.str_at(&["os", "id"]), Some(id) if DEBIAN_GRUB_IDS.contains(&id))
+            || self.debian_grub_id()
+    }
+
+    /// Whether the source's os-release ID is one whose GRUB is Debian's.
+    fn debian_grub_id(&self) -> bool {
+        let id = self.layout.str_at(&["os", "id"]);
+        id.is_some_and(|id| DEBIAN_GRUB_IDS.contains(&id) || crate::osrel::is_lilidog(id))
     }
 
     /// The version of the package the source's grub-install comes in:
@@ -17180,20 +17188,29 @@ impl Builder<'_> {
     /// EFI/debian on `SparkyLinux` is a copy of Sparky's own).  Nor is
     /// EFI/aurora, though `SUPPORTED` has Aurora: its image has Fedora's
     /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
-    /// directory, and one by that name is a chosen one.  For `VitruvianOS`
+    /// directory, and one by that name is a chosen one.  Nor are
+    /// EFI/lilidog, EFI/beardog and EFI/waydog: an older Lilidog's
+    /// os-release says debian, so its own directory can be the one beside a
+    /// stale EFI/debian (docs/design/lilidog.md).  But for a source whose ID
+    /// says which of Lilidog's editions it is, the other editions'
+    /// directories are other systems', and so is EFI/debian: its GRUB's own
+    /// is NAME's first word (expected of its installer).  For `VitruvianOS`
     /// any but its own counts as one (`vitruvian_efi_dir`, `whose_dir`).
     fn others_vendor_dir(&self, dir: &str) -> bool {
         if let Some(own) = self.vitruvian_efi_dir() {
             return !own.eq_ignore_ascii_case(dir);
         }
+        let lilidog = self.layout.str_at(&["os", "id"]).is_some_and(crate::osrel::is_lilidog);
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
             Some("artix" | "cachyos" | "endeavouros" | "garuda" | "manjaro") => &["arch"],
+            _ if lilidog => &[],
             _ if self.grub_install_is_ubuntus() => &["ubuntu"],
             _ if self.grub_install_is_debians() => &["debian"],
             _ => &[],
         };
-        !parents.iter().any(|n| n.eq_ignore_ascii_case(dir)) && installers_efi_dir(dir)
+        !parents.iter().any(|n| n.eq_ignore_ascii_case(dir))
+            && (installers_efi_dir(dir) || (lilidog && crate::osrel::is_lilidog(dir)))
     }
 
     /// What the plan calls EFI/DIR, a directory for which `others_vendor_dir`

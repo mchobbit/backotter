@@ -69,27 +69,25 @@ pub(crate) struct Opened {
 }
 
 impl Opened {
-    /// How `SCRIPT`'s line for this mapping begins: its name, and the UUID
+    /// How `SCRIPT`'s line for this mapping can begin: its name, and the UUID
     /// cryptsetup gives a mapping, `CRYPT-LUKS2-HEX-NAME` (no `LVM-`), as
-    /// far as it is known.  LUKS1 or LUKS2 isn't told apart: a name has one
+    /// far as it is known.  Both LUKS1 and LUKS2 will do: a name has one
     /// mapping, and HEX is the container's.
     fn lines(&self) -> Vec<String> {
-        let Some(hex) = self.uuid.as_deref().filter(|u| crate::stick::is_uuid(u)) else {
-            return vec![format!("{}/CRYPT-LUKS", self.name)];
+        // autorewritten
+        let name = &self.name;
+        let Some(uuid) = self.uuid.as_deref().filter(|u| crate::stick::is_uuid(u)) else {
+            return vec![format!("{name}/CRYPT-LUKS")];
         };
-        // (luksFormat writes it in lower case, a kept header has the
-        // source's.)
-        let hex = hex.replace('-', "");
-        let mut lines = Vec::new();
-        for h in [hex.to_ascii_lowercase(), hex] {
-            for v in ["1", "2"] {
-                let line = format!("{}/CRYPT-LUKS{v}-{h}-", self.name);
-                if !lines.contains(&line) {
-                    lines.push(line);
-                }
-            }
-        }
-        lines
+        // luksFormat writes the UUID in lower case, a kept header has the
+        // source's: one spelling where the two are the same.
+        let as_given = uuid.replace('-', "");
+        let mut spellings = vec![as_given.to_ascii_lowercase(), as_given];
+        spellings.dedup();
+        spellings
+            .iter()
+            .flat_map(|hex| [1, 2].map(|luks| format!("{name}/CRYPT-LUKS{luks}-{hex}-")))
+            .collect()
     }
 }
 

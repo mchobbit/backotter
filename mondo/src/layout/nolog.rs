@@ -177,7 +177,7 @@ fn rows<'a>(facts: &'a Facts, name: &'a str) -> impl Iterator<Item = (u32, &'a M
     })
 }
 
-/// Whether the table is GPT.
+/// Whether the table is GPT.  LOADER: Mondo's copy of an MBR is this disk's.
 fn table(
     work: &mut Work<'_>,
     d: Option<&fdisk::Disk>,
@@ -185,54 +185,144 @@ fn table(
     path: &str,
     loader: bool,
 ) -> Result<bool, Refusal> {
+    // autorewritten
     let facts = work.facts;
     let path = format!("{path}/partition_table/type");
-    let log = match d.and_then(|d| d.table.as_ref()) {
-        Some(TableKind::Gpt) => Some("gpt"),
-        Some(TableKind::Dos) => Some("dos"),
+    let set = format!("{name}.table");
+    let word = |gpt: bool| if gpt { "gpt" } else { "dos" };
+    let logged = match d.and_then(|d| d.table.as_ref()) {
+        Some(TableKind::Gpt) => Some(true),
+        Some(TableKind::Dos) => Some(false),
         _ => None,
     };
-    let set = format!("{name}.table");
     if let Some(given) = work.asked.get(&set) {
-        work.marks
-            .answered(&set, path, given, log.map(|l| (l, FDISK)));
+        let backup = logged.map(|gpt| (word(gpt), FDISK));
+        work.marks.answered(&set, path, given, backup);
         return Ok(given == "gpt");
     }
-    if let Some(t) = log {
+    if let Some(gpt) = logged {
         work.marks.value(path, Whence::Log, FDISK);
-        return Ok(t == "gpt");
+        return Ok(gpt);
     }
+
     // GRUB's core is right behind an MBR, and in a partition on GPT.
     let core = facts.mbr.here().filter(|m| loader && m.grub);
     let by_core = core.map(|m| m.core_sector != 1);
+    // It tells the table of the disk with `/boot`, so only there must the two
+    // agree.
     let by_grub = disks::grub_says(facts).map(|t| t == "gpt");
-    let gpt = if work.uefi {
-        Some(true)
-    } else {
-        by_core.or(by_grub).or(work.disks.first().map(|d| d.gpt))
+    let has_boot = || disks::boot_name(facts).as_deref() == Some(name);
+    let guess = match (by_core, by_grub) {
+        _ if work.uefi => Some(true),
+        (Some(core), Some(grub)) if core != grub && has_boot() => {
+            return Err(Refusal::new(
+                "records_disagree",
+                format!(
+                    "the partition table of {name} is {} by BOOTLOADER.MBR, but {} by grub.cfg.  \
+                     If one is right, give `--set {set}=...`",
+                    word(core),
+                    word(grub)
+                ),
+            ));
+        }
+        _ => by_core.or(by_grub).or(work.disks.first().map(|d| d.gpt)),
     };
-    let both = by_core.zip(by_grub).filter(|(a, b)| !work.uefi && a != b);
-    let on_this = disks::boot_name(facts).as_deref() == Some(name);
-    if let Some((a, b)) = both.filter(|_| on_this) {
-        let kind = |gpt| if gpt { "gpt" } else { "dos" };
-        return Err(Refusal::new(
-            "records_disagree",
-            format!(
-                "the partition table of {name} is {} by BOOTLOADER.MBR, but {} by grub.cfg.  If \
-                 one is right, give `--set {set}=...`",
-                kind(a),
-                kind(b)
-            ),
-        ));
-    }
-    if gpt.is_some() {
+    if let Some(gpt) = guess {
         work.nolog.add("table", path, name.into());
-    } else {
-        let why = format!("whether the partition table of {name} is GPT or an MBR");
-        work.marks.need(set, why, None);
+        return Ok(gpt);
     }
+    let why = format!("whether the partition table of {name} is GPT or an MBR");
+    work.marks.need(set, why, None);
     // While the answer is missing, the one with fewer limits.
-    Ok(gpt.unwrap_or(true))
+    Ok(true)
+}
+
+/// The bytes of the whole disk.
+fn size(
+    work: &mut Work<'_>,
+    d: Option<&fdisk::Disk>,
+    name: &str,
+    path: &str,
+    (sector, gpt, parts): (u64, bool, &[Part]),
+) -> Result<u64, Refusal> {
+    // autorewritten
+    let path = format!("{path}/size_bytes");
+    let set = format!("{name}.sectors");
+    let by_fdisk = d.map(|d| (d.bytes, FDISK));
+    let by_proc = || Some((disks::kib_of(work.facts, name)?.checked_mul(1024)?, PROC));
+    let logged = by_fdisk.or_else(by_proc);
+    if let Some(n) = work.asked.number(&set) {
+        // The answer is in sectors, so what it goes against is too.
+        let backup = logged.map(|(bytes, source)| ((bytes / sector).to_string(), source));
+        let backup = backup.as_ref().map(|(n, source)| (n.as_str(), *source));
+        work.marks.answered(&set, path, &n.to_string(), backup);
+        return n.checked_mul(sector).ok_or_else(|| {
+            Refusal::new(
+                super::make::USAGE,
+                format!("--set {set}={n}: no disk is that big"),
+            )
+        });
+    }
+    if let Some((bytes, source)) = logged {
+        work.marks.value(path, Whence::Log, source);
+        return Ok(bytes);
+    }
+
+    work.nolog.add("disk_size", path, name.into());
+    let ends = parts.iter().map(|p| p.start.saturating_add(p.sectors));
+    // Not a sector more: `load` refuses a disk that is smaller than this, and
+    // the old one itself must do.  GPT has a second copy at the end, of 128
+    // entries and a header.
+    let copy = if gpt { 128 * 128 / sector + 1 } else { 0 };
+    let sectors = ends.max().unwrap_or(0).checked_add(copy);
+    sectors
+        .and_then(|n| n.checked_mul(sector))
+        .ok_or_else(|| needs_log(&format!("the sizes on {name} are too big for any disk")))
+}
+
+/// The GUID of a GPT, or the signature of an MBR.
+fn id(
+    work: &mut Work<'_>,
+    d: Option<&fdisk::Disk>,
+    name: &str,
+    path: &str,
+    gpt: bool,
+) -> Result<String, Refusal> {
+    // autorewritten
+    let facts = work.facts;
+    let path = disks::id_path(path, gpt);
+    let set = format!("{name}.id");
+
+    let loader = facts.config.here().and_then(|c| c.loader_device.as_deref());
+    let own = loader.and_then(|l| l.strip_prefix("/dev/")) == Some(name);
+    let mbr = facts.mbr.here().filter(|m| own && !gpt && m.signature != 0);
+    let by_mbr = mbr.map(|m| {
+        let id = format!("{:08x}", m.signature);
+        (id, Whence::Record, "BOOTLOADER.MBR")
+    });
+    let by_fdisk = || {
+        let id = d?.id.as_deref()?;
+        let id = if gpt { guid(id) } else { signature(id) };
+        Some((id?, Whence::Log, FDISK))
+    };
+    let known = by_mbr.or_else(by_fdisk);
+
+    if let Some(given) = disks::given_id(work, &set, gpt)? {
+        let backup = known.as_ref().map(|(id, _, source)| (id.as_str(), *source));
+        work.marks.answered(&set, path, &given, backup);
+        return Ok(given);
+    }
+    if let Some((id, from, source)) = known {
+        work.marks.value(path, from, source);
+        return Ok(id);
+    }
+    work.nolog.add("disk_id", path, name.into());
+    if gpt {
+        return Ok(made_guid(facts, name));
+    }
+    let hex = made_hex(facts, name);
+    // 0 would be none.
+    Ok(signature(&hex[..8]).unwrap_or_else(|| "00000001".into()))
 }
 
 /// The partitions some record names, by their numbers.
@@ -389,84 +479,6 @@ fn kind(
         _ => "0x83",
     };
     Ok(if gpt { guid } else { mbr }.into())
-}
-
-fn size(
-    work: &mut Work<'_>,
-    d: Option<&fdisk::Disk>,
-    name: &str,
-    path: &str,
-    (sector, gpt, parts): (u64, bool, &[Part]),
-) -> Result<u64, Refusal> {
-    let path = format!("{path}/size_bytes");
-    let proc = disks::kib_of(work.facts, name).and_then(|k| k.checked_mul(1024));
-    let log = d.map(|d| (d.bytes, FDISK)).or(proc.map(|p| (p, PROC)));
-    let set = format!("{name}.sectors");
-    if let Some(n) = work.asked.number(&set) {
-        let backup = log.map(|(b, s)| ((b / sector).to_string(), s));
-        let backup = backup.as_ref().map(|(b, s)| (b.as_str(), *s));
-        work.marks.answered(&set, path, &n.to_string(), backup);
-        return n.checked_mul(sector).ok_or_else(|| {
-            Refusal::new(
-                super::make::USAGE,
-                format!("--set {set}={n}: no disk is that big"),
-            )
-        });
-    }
-    if let Some((bytes, source)) = log {
-        work.marks.value(path, Whence::Log, source);
-        return Ok(bytes);
-    }
-    work.nolog.add("disk_size", path, name.into());
-    let end = parts
-        .iter()
-        .map(|p| p.start.saturating_add(p.sectors))
-        .max();
-    // Not a sector more: `load` refuses a disk that is smaller than this, and
-    // the old one itself must do.  GPT has a second copy at the end, of 128
-    // entries and a header.
-    let copy = if gpt { 128 * 128 / sector + 1 } else { 0 };
-    let end = end.unwrap_or(0).checked_add(copy);
-    let bytes = end.and_then(|e| e.checked_mul(sector));
-    bytes.ok_or_else(|| needs_log(&format!("the sizes on {name} are too big for any disk")))
-}
-
-fn id(
-    work: &mut Work<'_>,
-    d: Option<&fdisk::Disk>,
-    name: &str,
-    path: &str,
-    gpt: bool,
-) -> Result<String, Refusal> {
-    let facts = work.facts;
-    let path = disks::id_path(path, gpt);
-    let log = d.and_then(|d| d.id.as_deref());
-    let log = log.and_then(|i| if gpt { guid(i) } else { signature(i) });
-    let loader = facts.config.here().and_then(|c| c.loader_device.as_deref());
-    let own = loader.and_then(|l| l.strip_prefix("/dev/")) == Some(name);
-    let mbr = facts.mbr.here().filter(|m| own && !gpt && m.signature != 0);
-    let mbr = mbr.map(|m| format!("{:08x}", m.signature));
-    let known = mbr
-        .map(|m| (m, Whence::Record, "BOOTLOADER.MBR"))
-        .or(log.map(|l| (l, Whence::Log, FDISK)));
-    let set = format!("{name}.id");
-    if let Some(given) = disks::given_id(work, &set, gpt)? {
-        let backup = known.as_ref().map(|(k, _, s)| (k.as_str(), *s));
-        work.marks.answered(&set, path, &given, backup);
-        return Ok(given);
-    }
-    if let Some((id, from, source)) = known {
-        work.marks.value(path, from, source);
-        return Ok(id);
-    }
-    work.nolog.add("disk_id", path, name.into());
-    Ok(if gpt {
-        made_guid(facts, name)
-    } else {
-        // 0 would be none.
-        let hex = made_hex(facts, name);
-        signature(&hex[..8]).unwrap_or_else(|| "00000001".into())
-    })
 }
 
 /// The values at PATHS, the guesses called CODE, as the text names them; and

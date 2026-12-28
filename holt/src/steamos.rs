@@ -273,78 +273,69 @@ pub(crate) struct GrubCfg {
     pub initrd: Vec<String>,
 }
 
-/// `search` words: the kind and the value.
-fn search_of(w: &[&str]) -> Option<(String, String)> {
-    let kind = w.iter().find_map(|x| match *x {
+/// The kind and the value a `search` with the arguments ARGS looks for: its
+/// first flag that names a kind, and its last word that is no flag.
+fn search_of(args: &[&str]) -> Option<(String, String)> {
+    // autorewritten
+    let kind = args.iter().find_map(|arg| match *arg {
         "--fs-uuid" | "-u" => Some("fs-uuid"),
         "--part-uuid" => Some("part-uuid"),
         "--label" | "-l" => Some("label"),
         "--file" | "-f" => Some("file"),
         _ => None,
     })?;
-    let value = w
-        .iter()
-        .skip(1)
-        .rev()
-        .find(|x| !x.starts_with('-'))?
-        .to_string();
-    Some((kind.to_string(), value))
+    let value = args.iter().rfind(|arg| !arg.starts_with('-'))?;
+    Some((kind.to_string(), (*value).to_string()))
 }
 
 pub(crate) fn parse_grub_cfg(text: &str) -> GrubCfg {
-    let mut c = GrubCfg::default();
+    // autorewritten
+    let mut cfg = GrubCfg::default();
     for line in text.lines() {
-        let all: Vec<&str> = line.split_whitespace().collect();
-        if all.first().is_some_and(|w| w.starts_with('#')) {
-            continue;
-        }
-        let w: &[&str] = match all.first() {
-            Some(&"steamenv_boot") => &all[1..],
-            _ => &all,
-        };
-        match w.first() {
-            Some(&"search") if c.search_kind.is_none() => {
-                if let Some((k, v)) = search_of(w) {
-                    c.search_kind = Some(k);
-                    c.search_value = Some(v);
-                }
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let command = words.strip_prefix(&["steamenv_boot"]).unwrap_or(&words);
+        // (A comment's first word, `#` or `#...`, is none of these.)
+        match command {
+            ["search", args @ ..] if cfg.search_kind.is_none() => {
+                (cfg.search_kind, cfg.search_value) = search_of(args).unzip();
             }
-            Some(&"linux") if c.linux.is_none() => {
-                c.linux = w.get(1).map(ToString::to_string);
-                c.cmdline = Some(w.iter().skip(2).copied().collect::<Vec<_>>().join(" "));
+            ["linux", args @ ..] if cfg.linux.is_none() => {
+                cfg.linux = args.first().copied().map(String::from);
+                cfg.cmdline = Some(args.get(1..).unwrap_or_default().join(" "));
             }
-            Some(&"initrd") if c.linux.is_some() && c.initrd.is_empty() => {
-                c.initrd = w.iter().skip(1).map(ToString::to_string).collect();
+            ["initrd", files @ ..] if cfg.linux.is_some() && cfg.initrd.is_empty() => {
+                cfg.initrd = files.iter().copied().map(String::from).collect();
             }
             _ => {}
         }
     }
-    c
+    cfg
 }
 
 /// The `search` GRUB's image has built in (grub-mkimage's early config,
 /// `holo-grub-mkearlyconfig`): an EFI image keeps its embedded config and
 /// memdisk uncompressed, so its text is read straight off the bytes, the
-/// first line that names `search` and one of its kinds.
+/// first line that names `search` and one of its kinds.  A line starts at
+/// any `search`, whatever is before it, and ends at a line end or a NUL.
 pub(crate) fn embedded_search(bytes: &[u8]) -> Option<(String, String)> {
-    let mut at = 0;
-    while let Some(i) = find_bytes(&bytes[at..], b"search") {
-        let start = at + i;
-        let end = bytes[start..]
-            .iter()
-            .position(|b| matches!(b, b'\n' | b'\r' | 0))
-            .map_or(bytes.len(), |e| start + e);
-        if let Ok(line) = std::str::from_utf8(&bytes[start..end]) {
-            let w: Vec<&str> = line.split_whitespace().collect();
-            if w.first() == Some(&"search") {
-                if let Some(s) = search_of(&w) {
-                    return Some(s);
-                }
-            }
+    // autorewritten
+    let mut rest = bytes;
+    while let Some(at) = find_bytes(rest, b"search") {
+        let found = search_line(&rest[at..]);
+        if found.is_some() {
+            return found;
         }
-        at = start + 6;
+        rest = &rest[at + 6..];
     }
     None
+}
+
+/// `search_of` for the line BYTES begins with, when it is text and its
+/// command is `search`.
+fn search_line(bytes: &[u8]) -> Option<(String, String)> {
+    let line = bytes.split(|b| matches!(b, b'\n' | b'\r' | 0)).next()?;
+    let words: Vec<&str> = std::str::from_utf8(line).ok()?.split_whitespace().collect();
+    search_of(words.strip_prefix(&["search"])?)
 }
 
 fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -354,20 +345,30 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 /// A partsets file: its `NAME PARTUUID` lines.
 pub(crate) fn parse_partsets(text: &str) -> Vec<(String, String)> {
     text.lines()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            let (n, u) = (w.next()?, w.next()?);
-            (!n.starts_with('#')).then(|| (n.to_string(), u.to_string()))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            Some((words.next()?, words.next()?))
         })
+        .filter(|(name, _)| !name.starts_with('#'))
+        .map(|(name, partuuid)| (name.to_string(), partuuid.to_string()))
         .collect()
 }
 
 /// `compsize -b -x`'s TOTAL line: (percent, disk, uncompressed, referenced).
 pub(crate) fn parse_compsize(out: &str) -> Option<(u64, u64, u64, u64)> {
-    let l = out.lines().find(|l| l.trim_start().starts_with("TOTAL"))?;
-    let w: Vec<&str> = l.split_whitespace().collect();
-    let n = |i: usize| w.get(i)?.trim_end_matches('%').parse::<u64>().ok();
-    Some((n(1)?, n(2)?, n(3)?, n(4)?))
+    // autorewritten
+    let total = out
+        .lines()
+        .find(|line| line.trim_start().starts_with("TOTAL"))?;
+    let numbers: Vec<u64> = total
+        .split_whitespace()
+        .skip(1)
+        .map_while(|word| word.trim_end_matches('%').parse().ok())
+        .collect();
+    let [percent, disk, uncompressed, referenced, ..] = numbers[..] else {
+        return None;
+    };
+    Some((percent, disk, uncompressed, referenced))
 }
 
 /// boot.steamos and what goes with it in the rest of the dump.

@@ -1397,7 +1397,7 @@ class LeaveOut(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer", "leave_out_ask", "only_copy_offer", "left_out_words"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer", "leave_out_ask", "only_copy_offer", "answers_left_out", "left_out_words"))
         self.layout_name = re.search("(?m)^LAYOUT_NAME=.*$", SCRIPT.read_text())[0]
 
     def plan(self, *problems):
@@ -1408,8 +1408,8 @@ class LeaveOut(unittest.TestCase):
         script = f"""set -uo pipefail
 export LC_ALL=C
 . {LIB}
-BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target
-LEAVE_OUT=() LEFT_IMGS=() RESIZED=() ACCEPT=() FIT=no
+BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target STACKSPY={STACKS}
+LEAVE_OUT=() LEFT_IMGS=() RESIZED=() ACCEPT=() LUKSDEF=() FIT=no
 {self.layout_name}
 DISKS=($'vda\\t64424509440\\tBKOS1D0\\tQEMU HARDDISK' $'sdk\\t4294967296\\t-\\t-' $'sdl\\t8589934592\\t-\\t-')
 say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
@@ -1473,6 +1473,33 @@ echo "NOW ${SRCS[*]} on ${TARGETS[*]}, other ${OTHER[*]}, fit $FIT"
         r = self.run_bash("", "ACCEPT=(nas/vault)\n" + self.CHOSEN)
         self.assertEqual(r.stdout, "NOW vda sdk on sda sdb, other sda A sdb B, fit yes\nLEFT=\n", r.stderr)
         self.assertTrue(self.calls()[-1].endswith(" --accept-empty nas/vault"), self.calls())
+
+    def test_what_was_accepted_on_a_disk_left_out_goes(self):
+        """load refuses an --accept-empty or --accept-luks-defaults that names
+        something on a disk it leaves out.  One on another disk stays, and one
+        the layout doesn't know, which load then names."""
+        part = lambda n, *p: {"name": n, "partitions": [{"name": x} for x in p]}
+        dm = lambda n, on, **k: {"name": n, "slaves": [on], "dm": k}
+        (self.t / "layout.json").write_text(json.dumps({"storage": {
+            "disks": [part("vda", "vda1", "vda2"), part("sdk", "sdk1", "sdk2", "sdk3")],
+            "md_arrays": [{"name": "md0", "partitions": [{"name": "md0p1"}], "md": {"members": [{"device": "sdk2"}]}}],
+            "dm_devices": [dm("dm-1", "sdk1", dm_name="nas-vault", target="lvm", vg="nas", lv="vault"), dm("dm-2", "dm-1", dm_name="mine", target="crypt"),
+                           dm("dm-3", "vda2", dm_name="sys-root", target="lvm", vg="sys", lv="root")],
+            "lvm": {"volume_groups": [{"name": "nas", "physical_volumes": [{"device": "sdk1"}], "logical_volumes": [{"name": "vault"}, {"name": "idle"}]}]}}}))
+        self.plan(self.COPY)
+        given = 'ACCEPT=(nas/vault sys/root mine nas/idle md0p1 sdk3 vda1 typo /dev/sdb /dev/sda) LUKSDEF=(nas/vault vda2)\n'
+        show = 'echo "ACCEPT=${ACCEPT[*]-} LUKSDEF=${LUKSDEF[*]-}"\n'
+        r = self.run_bash("y\n", given + self.CHOSEN + show)
+        self.assertIn("ACCEPT=sys/root vda1 typo /dev/sda LUKSDEF=vda2\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertIn("--accept-empty nas/vault: not needed, as its disk is left out", (self.t / "work" / "run.log").read_text())
+        # Not left out: as given.
+        r = self.run_bash("\n", given + self.CHOSEN + show)
+        self.assertIn("ACCEPT=nas/vault sys/root mine nas/idle md0p1 sdk3 vda1 typo /dev/sdb /dev/sda LUKSDEF=nas/vault vda2\n", r.stdout, r.stdout + r.stderr)
+        # Left out before the disks were chosen, with all that was accepted.
+        self.plan()
+        r = self.run_bash("", "LEAVE_OUT=(sdk) ACCEPT=(nas/vault) LUKSDEF=(sdk3)\n" + self.CHOSEN.replace("(vda sdk)", "(vda)").replace("(sda sdb)", "(sda)") + show)
+        self.assertIn("ACCEPT= LUKSDEF=\n", r.stdout, r.stdout + r.stderr)
 
     def test_only_copies_on_two_disks_are_two_questions(self):
         other = {"code": "only_copy", "text": "x", "dev": "sdl2", "disks": ["sdl"], "os": "KDE Linux", "images": [{"name": "vm/a", "disks": ["sdl"]}]}

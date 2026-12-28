@@ -1338,8 +1338,15 @@ fn has_own_rule(layout: &Layout, src: &str) -> bool {
 /// backup is its own tree: to leave the disks out that they are on, with those
 /// that go with them.  Its text says so, and `disks`, `os` and `images` are as
 /// `disk_not_in_backup`'s, for bko-rescue and the stick to offer it by.  As it
-/// is where load can't, or refuses those disks for more than that (`outside`).
-fn or_leave_out(layout: &Layout, srcs: &[&str], p: Problem) -> Problem {
+/// is where load can't, or refuses those disks for more than that (`outside`),
+/// or where the restore would erase it on the target (of WIPED) of another disk:
+/// that one is wiped all the same.
+fn or_leave_out(
+    layout: &Layout,
+    srcs: &[&str],
+    wiped: &[(&Disk, &TargetDisk)],
+    p: Problem,
+) -> Problem {
     let Some((os, _)) = own_tree(&layout.v) else {
         return p;
     };
@@ -1347,7 +1354,13 @@ fn or_leave_out(layout: &Layout, srcs: &[&str], p: Problem) -> Problem {
     let its = layout.disks.iter().filter(|d| on.iter().any(|x| is_on(d, x)));
     let its: Vec<String> = its.map(|d| d.name.clone()).collect();
     let (disks, out) = (layout.tied(&its), outside(layout));
+    // (Of several LVs, each one's.)
+    let lvs = p.field("lvs").and_then(Value::as_array).into_iter().flatten();
+    let theirs = |t: &str| wiped.iter().any(|(d, on)| on.b.name == t && disks.contains(&d.name));
+    let on_theirs = p.str_field("target").is_some_and(theirs)
+        && lvs.map(|l| l.get_str("target")).all(|t| t.is_some_and(theirs));
     if disks.is_empty()
+        || !on_theirs
         || disks.iter().any(|d| out.contains(d))
         || !layout.leave_out_disks(&disks).problems.is_empty()
     {
@@ -1896,10 +1909,10 @@ pub(crate) fn only_copy_problems(
             let name = format!("{dev} ({kind}{label})");
             lvs.push(LostLv { x, dev, name, on, held, p });
         } else {
-            out.push(or_leave_out(layout, &[src], p));
+            out.push(or_leave_out(layout, &[src], &wiped, p));
         }
     }
-    out.extend(as_one(layout, lvs));
+    out.extend(as_one(layout, &wiped, lvs));
     out
 }
 
@@ -1918,9 +1931,13 @@ struct LostLv<'a> {
 
 /// The problems of LVS: one for all that a target holds, or may hold, alike,
 /// with the first one's fields, and each one's own problem in `lvs`.
-fn as_one(layout: &Layout, lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
+fn as_one(
+    layout: &Layout,
+    wiped: &[(&Disk, &TargetDisk)],
+    lvs: Vec<LostLv<'_>>,
+) -> Vec<Problem> {
     let how = |l: &LostLv<'_>| l.held.clone().map(|(_, is)| is);
-    let alone = |l: &LostLv<'_>| or_leave_out(layout, &[&l.x.dev], l.p.clone());
+    let alone = |l: &LostLv<'_>| or_leave_out(layout, &[&l.x.dev], wiped, l.p.clone());
     let mut groups: Vec<Vec<LostLv<'_>>> = Vec::new();
     for l in lvs {
         match groups.iter_mut().find(|g| how(&g[0]) == how(&l)) {
@@ -1935,7 +1952,7 @@ fn as_one(layout: &Layout, lvs: Vec<LostLv<'_>>) -> Vec<Problem> {
             let on: Vec<&str> = all.iter().map(|l| l.x.dev.as_str()).collect();
             let text = lvs_text(all, own_tree(&layout.v).is_some());
             let p = Problem { text, ..all[0].p.clone() }.with("lvs", Value::Arr(own));
-            or_leave_out(layout, &on, p)
+            or_leave_out(layout, &on, wiped, p)
         }
     };
     groups.into_iter().map(one).collect()
@@ -2037,7 +2054,7 @@ fn stacked_only_copy(
         Place::At(at) => p.with("container_at", at_name(&at)),
         Place::Unread(why) => p.with("unread", why),
     };
-    Some(or_leave_out(layout, &[src], p))
+    Some(or_leave_out(layout, &[src], wiped, p))
 }
 
 /// The partitions of the md array MD that hold something no backup has: nothing
@@ -2172,7 +2189,7 @@ fn closed_problems(
         };
         let p = Problem::new(ProblemCode::OnlyCopy, text);
         let p = at_place(p, (src, &ty, &cty), t, place);
-        out.push(or_leave_out(layout, &[src], p));
+        out.push(or_leave_out(layout, &[src], wiped, p));
     }
     out
 }

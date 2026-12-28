@@ -722,23 +722,45 @@ leave_out_ask() {
 
 # only_copy_offer: leave_out_offer's second question, with the disks chosen
 # (SRCS, TARGETS).  A disk left out then has none: it goes from those, from
-# OTHER, and from what FIT is for.
+# OTHER, and from what FIT is for; and what was accepted on any disk left out
+# goes (answers_left_out).
 only_copy_offer() {
     local i d
-    local -a args=() srcs=() targets=() other=()
+    local -a args=() srcs=() targets=() other=() gone=()
     for i in "${!SRCS[@]}"; do args+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
     for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do args+=(--leave-out-disk "$d"); done
     for d in ${ACCEPT[@]+"${ACCEPT[@]}"}; do args+=(--accept-empty "$d"); done
     leave_out_offer only_copy "${args[@]}"
     FIT=no
     for i in "${!SRCS[@]}"; do
-        [[ " ${LEAVE_OUT[*]-} " != *" ${SRCS[$i]} "* ]] || continue
+        [[ " ${LEAVE_OUT[*]-} " != *" ${SRCS[$i]} "* ]] || { gone+=("/dev/${TARGETS[$i]}"); continue; }
         srcs+=("${SRCS[$i]}") targets+=("${TARGETS[$i]}")
         [[ " ${RESIZED[*]-} " != *" ${SRCS[$i]} "* ]] || FIT=yes
         for d in ${OTHER[@]+"${OTHER[@]}"}; do [[ ${d%% *} != "${TARGETS[$i]}" ]] || other+=("$d"); done
     done
     SRCS=(${srcs[@]+"${srcs[@]}"}) TARGETS=(${targets[@]+"${targets[@]}"}) OTHER=(${other[@]+"${other[@]}"})
     [[ ${#SRCS[@]} -ge 1 ]] || die "every disk of the backup is left out; nothing was changed"
+    answers_left_out ${gone[@]+"${gone[@]}"}
+}
+
+# answers_left_out [/dev/DISK...]: with disks in LEAVE_OUT, ACCEPT and LUKSDEF
+# lose what is on those, and the disks here that were chosen for them: there is
+# nothing to answer then, and load refuses a name that answers nothing.  One
+# whose disk can't be told stays, for load to say so.
+answers_left_out() {
+    [[ ${#LEAVE_OUT[@]} -gt 0 && $((${#ACCEPT[@]} + ${#LUKSDEF[@]})) -gt 0 ]] || return 0
+    local d
+    local -a on=() left=()
+    mapfile -t on < <("$STACKSPY" on-disks "$LAYOUT" "${LEAVE_OUT[*]}" ${ACCEPT[@]+"${ACCEPT[@]}"} ${LUKSDEF[@]+"${LUKSDEF[@]}"} 2>>"$LOG")
+    on+=("$@")
+    for d in ${ACCEPT[@]+"${ACCEPT[@]}"}; do
+        if [[ " ${on[*]-} " == *" $d "* ]]; then say "--accept-empty $d: not needed, as its disk is left out"; else left+=("$d"); fi
+    done
+    ACCEPT=(${left[@]+"${left[@]}"}) left=()
+    for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
+        if [[ " ${on[*]-} " == *" $d "* ]]; then say "--accept-luks-defaults $d: not needed, as its disk is left out"; else left+=("$d"); fi
+    done
+    LUKSDEF=(${left[@]+"${left[@]}"})
 }
 
 # left_out_words: what the confirm screen says of the backup's disk $1, which

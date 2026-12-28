@@ -4644,6 +4644,43 @@ fn a_disk_with_none_of_the_backup_stays_unless_the_user_says_so() {
     ui.golden("Problem: the plan has a problem", 0, "review-leave-out");
 }
 
+/// A disk left out on Review, after the passphrases and the status: the typed
+/// one that was for its volume alone is gone, with its file and Review's line
+/// about it (one that the plan still asks for stays), and the status that Try
+/// again compares with doesn't name the disk's target.
+#[test]
+fn leaving_a_disk_out_on_review_forgets_its_passphrase_and_target() {
+    for kept in [false, true] {
+        let mut t = disks_t("app-lovelace-leave-out", false);
+        t.seen.borrow_mut().review_plan = Some(if kept { |_, p| p } else { |n, p| if n == 0 { p } else { p.replace(&LOVELACE_KEYS.replace(r#""given": false"#, r#""given": true"#), "[]") } });
+        let pass = b"two words".to_vec();
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Reply::No],
+            &[Pick(0), Pick(0), Pick(0), P],
+            &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), B(20), Reply::Yes],
+            // (Planned twice where a passphrase went.)
+            if kept { &[P] } else { &[P, P] },
+            &[Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(t.app.leave_out, ["sdb"]);
+        assert!(ui.flat("Ready to restore", 0).contains(s::CHANGE_PASSPHRASE));
+        assert_eq!(ui.flat("Ready to restore", 1).contains(s::CHANGE_PASSPHRASE), kept);
+        assert_eq!(t.app.keys.len(), usize::from(kept));
+        assert_eq!(only_run(&t).key_files.is_empty(), !kept);
+        // sdb was the source's own disk there.
+        let mut st = t.app.status.clone().unwrap();
+        assert!(st.ours.is_empty(), "{:?}", st.ours);
+        let seen = t.app.seen.clone().unwrap();
+        assert!(seen.holds(&st, super::restore::Wipe::Due));
+        st.ours.push("sdb".into());
+        assert!(!seen.holds(&st, super::restore::Wipe::Due));
+    }
+}
+
 /// A disk left out, its row chosen on Disks: asked again; No takes it back
 /// in (planned again without the flag), and Disks doesn't ask on its own
 /// again.

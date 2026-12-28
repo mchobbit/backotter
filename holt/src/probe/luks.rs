@@ -20,6 +20,7 @@ const MAGIC: &[u8] = b"LUKS\xba\xbe";
 const MAGIC2: &[u8] = b"SKUL\xba\xbe"; // LUKS2 secondary header
 
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
+    // autoreviewed: original kept
     let b = src.read_exact_at(0, 4096)?;
     if sub(&b, 0, 6) != MAGIC {
         return None;
@@ -126,116 +127,93 @@ fn format_id(salt: &[u8]) -> Option<String> {
     Some(id)
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(|x| {
-        x.as_str()
-            .map(str::to_string)
-            .or_else(|| x.as_u64().map(|n| n.to_string()))
-    })
-}
-
 /// Picks the layout-relevant parts of the LUKS2 JSON metadata.
 fn summarize(v: &Value, d: &mut Obj) {
-    let mut segments = Vec::new();
-    if let Some(Value::Obj(segs)) = v.get("segments") {
-        for (id, seg) in segs {
-            segments.push(
-                Obj::new()
-                    .set("id", id.as_str())
-                    .set("type", s(seg, "type"))
-                    .set("offset", s(seg, "offset"))
-                    .set("size", s(seg, "size"))
-                    .set("encryption", s(seg, "encryption"))
-                    .set(
-                        "sector_size",
-                        seg.get("sector_size").and_then(Value::as_u64),
-                    )
-                    .set("integrity", seg.get("integrity").and_then(|i| s(i, "type")))
-                    .set(
-                        "flags",
-                        seg.get("flags").cloned().unwrap_or(Value::Arr(vec![])),
-                    )
-                    .build(),
-            );
-        }
-    }
-    let mut keyslots = Vec::new();
-    if let Some(Value::Obj(ks)) = v.get("keyslots") {
-        for (id, k) in ks {
-            let kdf = k.get("kdf");
-            keyslots.push(
-                Obj::new()
-                    .set("id", id.as_str())
-                    .set("type", s(k, "type"))
-                    .set(
-                        "key_bits",
-                        k.get("key_size")
-                            .and_then(Value::as_u64)
-                            .map(|n| n.saturating_mul(8)),
-                    )
-                    .set("priority", k.get("priority").and_then(Value::as_u64))
-                    .set("cipher", k.get("area").and_then(|a| s(a, "encryption")))
-                    .set("kdf", kdf.and_then(|x| s(x, "type")))
-                    .set("kdf_hash", kdf.and_then(|x| s(x, "hash")))
-                    .set(
-                        "kdf_time",
-                        kdf.and_then(|x| x.get("time")).and_then(Value::as_u64),
-                    )
-                    .set(
-                        "kdf_memory",
-                        kdf.and_then(|x| x.get("memory")).and_then(Value::as_u64),
-                    )
-                    .set(
-                        "kdf_cpus",
-                        kdf.and_then(|x| x.get("cpus")).and_then(Value::as_u64),
-                    )
-                    .set(
-                        "kdf_iterations",
-                        kdf.and_then(|x| x.get("iterations"))
-                            .and_then(Value::as_u64),
-                    )
-                    .build(),
-            );
-        }
-    }
-    let mut tokens = Vec::new();
-    if let Some(Value::Obj(ts)) = v.get("tokens") {
-        for (id, t) in ts {
-            tokens.push(
-                Obj::new()
-                    .set("id", id.as_str())
-                    .set("type", s(t, "type"))
-                    .set(
-                        "keyslots",
-                        t.get("keyslots").cloned().unwrap_or(Value::Arr(vec![])),
-                    )
-                    .build(),
-            );
-        }
-    }
-    let digest_hashes: Vec<String> = match v.get("digests") {
-        Some(Value::Obj(ds)) => ds.iter().filter_map(|(_, dg)| s(dg, "hash")).collect(),
-        _ => vec![],
-    };
-    let cfg = v.get("config");
-    d.put("segments", segments);
-    d.put("keyslots", keyslots);
-    d.put("tokens", tokens);
+    // autorewritten
+    let digest_hashes: Vec<String> = entries(v, "digests")
+        .iter()
+        .filter_map(|(_, digest)| text(digest, "hash"))
+        .collect();
+    let config = part(v, "config");
+    d.put("segments", summaries(v, "segments", segment));
+    d.put("keyslots", summaries(v, "keyslots", keyslot));
+    d.put("tokens", summaries(v, "tokens", token));
     d.put("digest_hashes", digest_hashes);
-    d.put("json_size", cfg.and_then(|c| s(c, "json_size")));
-    d.put("keyslots_size", cfg.and_then(|c| s(c, "keyslots_size")));
-    d.put(
-        "config_flags",
-        cfg.and_then(|c| c.get("flags"))
-            .cloned()
-            .unwrap_or(Value::Arr(vec![])),
-    );
-    d.put(
-        "config_requirements",
-        cfg.and_then(|c| c.get("requirements"))
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
+    d.put("json_size", text(config, "json_size"));
+    d.put("keyslots_size", text(config, "keyslots_size"));
+    d.put("config_flags", list(config, "flags"));
+    d.put("config_requirements", config.get("requirements").cloned());
+}
+
+fn segment(id: &str, segment: &Value) -> Obj {
+    // autorewritten
+    Obj::new()
+        .set("id", id)
+        .set("type", text(segment, "type"))
+        .set("offset", text(segment, "offset"))
+        .set("size", text(segment, "size"))
+        .set("encryption", text(segment, "encryption"))
+        .set("sector_size", segment.get_u64("sector_size"))
+        .set("integrity", text(part(segment, "integrity"), "type"))
+        .set("flags", list(segment, "flags"))
+}
+
+fn keyslot(id: &str, keyslot: &Value) -> Obj {
+    // autorewritten
+    let key_bytes = keyslot.get_u64("key_size");
+    let kdf = part(keyslot, "kdf");
+    Obj::new()
+        .set("id", id)
+        .set("type", text(keyslot, "type"))
+        .set("key_bits", key_bytes.map(|n| n.saturating_mul(8)))
+        .set("priority", keyslot.get_u64("priority"))
+        .set("cipher", text(part(keyslot, "area"), "encryption"))
+        .set("kdf", text(kdf, "type"))
+        .set("kdf_hash", text(kdf, "hash"))
+        .set("kdf_time", kdf.get_u64("time"))
+        .set("kdf_memory", kdf.get_u64("memory"))
+        .set("kdf_cpus", kdf.get_u64("cpus"))
+        .set("kdf_iterations", kdf.get_u64("iterations"))
+}
+
+fn token(id: &str, token: &Value) -> Obj {
+    Obj::new()
+        .set("id", id)
+        .set("type", text(token, "type"))
+        .set("keyslots", list(token, "keyslots"))
+}
+
+/// SUMMARY of each entry of V's object KEY.
+fn summaries(v: &Value, key: &str, summary: fn(&str, &Value) -> Obj) -> Vec<Obj> {
+    entries(v, key)
+        .iter()
+        .map(|(id, entry)| summary(id, entry))
+        .collect()
+}
+
+/// The entries of V's object KEY, by id and in the header's order; none when
+/// it is missing or no object.
+fn entries<'a>(v: &'a Value, key: &str) -> &'a [(String, Value)] {
+    part(v, key).as_object().map_or(&[], Vec::as_slice)
+}
+
+/// V's KEY; null when missing, in which any further key is missing too.
+fn part<'a>(v: &'a Value, key: &str) -> &'a Value {
+    v.get(key).unwrap_or(&Value::Null)
+}
+
+/// V's KEY as text: LUKS2 writes sizes and offsets as strings of digits, and
+/// one written as a plain number reads the same.
+fn text(v: &Value, key: &str) -> Option<String> {
+    match v.get(key)? {
+        Value::Str(s) => Some(s.clone()),
+        other => other.as_u64().map(|n| n.to_string()),
+    }
+}
+
+/// V's KEY, a list in a sound header, as it is; an empty one when missing.
+fn list(v: &Value, key: &str) -> Value {
+    v.get(key).cloned().unwrap_or(Value::Arr(vec![]))
 }
 
 #[cfg(test)]
@@ -266,6 +244,7 @@ pub mod sample {
     /// 2026-12-26): `luks2_plain`, with argon2id keyslots 0 (time 10) and 1
     /// (time 9), no token.
     pub fn luks2_two(uuid: &str) -> Vec<u8> {
+        // autoreviewed: original kept
         let slot = |id: u32, time: u32| {
             format!(
                 r#""{id}":{{"type":"luks2","key_size":64,"af":{{"type":"luks1","stripes":4000,"hash":"sha256"}},"area":{{"type":"raw","offset":"{}","size":"258048","encryption":"aes-xts-plain64","key_size":64}},"kdf":{{"type":"argon2id","time":{time},"memory":1048576,"cpus":4,"salt":"c2FsdA=="}}}}"#,
@@ -285,6 +264,7 @@ pub mod sample {
 
     /// Both binary headers (16 KiB each) with JSON as their metadata.
     pub(super) fn with_json(uuid: &str, label: &str, json: &str) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut img = vec![0u8; 1 << 20];
         for off in [0usize, 16384] {
             let h = &mut img[off..off + 4096];
@@ -327,6 +307,7 @@ mod tests {
 
     #[test]
     fn luks2_summary() {
+        // autoreviewed: original kept
         let c = probe(&MemSource(sample::luks2(U, "cryptroot"))).unwrap();
         assert_eq!(c.kind, "crypto_LUKS");
         assert_eq!(c.usage, "crypto");
@@ -383,6 +364,7 @@ mod tests {
     /// persistent flag, 512-byte sectors.
     #[test]
     fn luks2_plain_summary() {
+        // autoreviewed: original kept
         let d = probe(&MemSource(sample::luks2_plain(U, "")))
             .unwrap()
             .details
@@ -402,6 +384,7 @@ mod tests {
 
     #[test]
     fn luks2_key_size_past_u64_bits() {
+        // autoreviewed: original kept
         let img = sample::with_json(
             "a3a3a3a3-0000-4000-8000-000000000004",
             "",
@@ -416,6 +399,7 @@ mod tests {
 
     #[test]
     fn luks2_bad_json_and_sizes() {
+        // autoreviewed: original kept
         let mut img = sample::luks2(U, "");
         img[4096] = b'x';
         let d = probe(&MemSource(img)).unwrap().details.build();
@@ -457,6 +441,7 @@ mod tests {
     /// salt has none.
     #[test]
     fn format_id_names_the_luksformat_that_made_the_header() {
+        // autoreviewed: original kept
         let id = |img: &[u8]| {
             probe(&MemSource(img.to_vec()))
                 .unwrap()
@@ -492,6 +477,7 @@ mod tests {
 
     #[test]
     fn luks1_header() {
+        // autoreviewed: original kept
         let mut b = vec![0u8; 4096];
         b[0..6].copy_from_slice(MAGIC);
         b[6..8].copy_from_slice(&1u16.to_be_bytes());

@@ -139,6 +139,19 @@ pub(super) fn tunefs_of(sys: &Sys, dev: &str) -> Option<Value> {
     Some(o.build())
 }
 
+/// What a UFS's N snapshots, mounted at PLACE, are to a backup and to a
+/// restore of it: ordinary files, each as big as all that the UFS held.
+pub(super) fn snapshots_said(place: &str, n: u64) -> String {
+    let what = if n == 1 {
+        "a UFS snapshot".to_string()
+    } else {
+        format!("{n} UFS snapshots")
+    };
+    format!(
+        "{place} has {what}. A backup reads each as an ordinary file with all that this file system held when it was made, and a restore writes it back as such a file, not as a snapshot: it takes that much more room, and may not fit. Leave them out of the backup, or delete them before it (`find -x {place} -flags +snapshot` lists them)"
+    )
+}
+
 /// dumpfs -m's newfs command, with the device as DEVICE.
 pub fn newfs_of(dumpfs_m: &str, dev: &str) -> Option<String> {
     let l = dumpfs_m.lines().find(|l| l.starts_with("newfs "))?;
@@ -901,7 +914,7 @@ pub fn report_only(
     let mut boot_blocks = Vec::new();
     // What newfs and tunefs made the UFS on NAME with, a partition or a whole
     // disk.
-    let ufs_facts = |name: &str, extra: &mut Obj| {
+    let ufs_facts = |name: &str, c: &Content, extra: &mut Obj| {
         let dev = format!("/dev/{name}");
         let mount = mount_list
             .iter()
@@ -916,6 +929,10 @@ pub fn report_only(
                     if mp == "/" { "" } else { mp.as_str() }
                 )),
             );
+        }
+        let snapshots = c.details.0.iter().find(|(k, _)| k == "snapshots");
+        if let (Some(n), Some(m)) = (snapshots.and_then(|(_, n)| n.as_u64()), mount) {
+            sys.warn(snapshots_said(&m.file, n));
         }
         let newfs = sys.run("dumpfs", &["-m", &dev]);
         let newfs = newfs.map(|t| newfs_of(&t, &dev));
@@ -970,7 +987,7 @@ pub fn report_only(
                 }
             }
             if f.contents.first().is_some_and(|c| c.kind == "ufs") {
-                ufs_facts(&f.name, &mut extra);
+                ufs_facts(&f.name, &f.contents[0], &mut extra);
             }
             let gl = labels
                 .iter()
@@ -1005,8 +1022,8 @@ pub fn report_only(
         }
         o.put("content", probe::content_json(&whole[i]));
         // (A UFS on a disk without a table: `newfs /dev/da1`.)
-        if whole[i].first().is_some_and(|c| c.kind == "ufs") {
-            ufs_facts(&d.name, &mut o);
+        if let Some(c) = whole[i].first().filter(|c| c.kind == "ufs") {
+            ufs_facts(&d.name, c, &mut o);
         }
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
@@ -1969,6 +1986,25 @@ pub(super) mod tests {
         assert!(b.problems.is_empty(), "{:?}", b.problems);
         let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target";
         assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+    }
+
+    /// Bsd-night U, b02: `mksnap_ffs`'s snapshots came back as files as big as
+    /// the file system's content, and nothing said so.
+    #[test]
+    fn ufs_snapshots_are_said() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let at = 40 * 512 + 65536 + 1116;
+        img[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
+        img[at + 4..at + 8].copy_from_slice(&9u32.to_le_bytes());
+        let line = "/dev/vtbd1p1\t/data\tufs\trw";
+        let (t, r, _) = uefi_ufs("fbsd-snap", "/dev/vtbd0p2", Some((img, line)));
+        let (v, b, _) = dump_and_plan(&t, r);
+        let w: Vec<&str> = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str).collect();
+        assert!(w.iter().any(|w| w.starts_with("/data has 2 UFS snapshots. ")), "{w:?}");
+        assert!(!w.iter().any(|w| w.starts_with("/ has ")), "{w:?}");
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(b.notes.iter().any(|n| n.starts_with("WARNING: /data has 2 UFS snapshots. ")), "{:?}", b.notes);
     }
 
     /// `uefi_ufs` on NVMe disks, nda0 and nda1 (/data), whose fstab and

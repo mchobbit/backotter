@@ -42,7 +42,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         if !(4096..=65536).contains(&bsize) || fsize == 0 || bsize % fsize != 0 {
             continue;
         }
-        let d = Obj::new()
+        let mut d = Obj::new()
             .set("superblock_offset", off)
             .set("block_size", bsize)
             .set("fragment_size", fsize)
@@ -55,6 +55,16 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
             )
             .set("extended_attributes", magic == UFS2EA_MAGIC)
             .set("last_mounted_on", crate::bytes::cstr(sub(&b, 212, 468)));
+        // FreeBSD's snapshots, by their inodes (`fs_snapinum`, 0 after the
+        // last).  NetBSD keeps its own there too.
+        let snapshots = sub(&b, 1116, 80)
+            .chunks_exact(4)
+            .take_while(|n| le32(n, 0) != 0)
+            .count();
+        d.put_some(
+            "snapshots",
+            (version == 2 && snapshots > 0).then_some(snapshots as u64),
+        );
         return Some(Content {
             kind: "ufs".into(),
             usage: "filesystem",

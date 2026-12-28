@@ -398,6 +398,10 @@ FreeBSD, HardenedBSD, GhostBSD and MidnightBSD with UFS (`src/load/ufsid.rs`):
   ways: the partition itself, gpt/, gptid/, ufs/ (UFS2), ufsid/ or label/.  newfs draws a new ID, and no tool of
   FreeBSD's sets one: `bko-holt ufs-id` writes it into the superblock and its
   copies.
+- Snapshots of a UFS (`mksnap_ffs`, `dump -L`) aren't made again.  A backup
+  that has them holds each as an ordinary file with all that the UFS held when
+  it was made, and it comes back as that: `dump` and `plan` warn of them, for
+  the room they take.
 
 bko-holt never copies file data itself.  `load`'s `restore` stage runs
 rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from

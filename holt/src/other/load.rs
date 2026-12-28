@@ -1477,6 +1477,17 @@ impl Builder<'_> {
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
+        for e in self.layout.arr(&["storage", "fstab"]) {
+            let Some(file) = s(e, "file") else {
+                continue;
+            };
+            let snapshots = s(e, "resolves_to")
+                .and_then(|d| self.layout.content(&d)?.get_u64("snapshots"));
+            if let Some(n) = snapshots {
+                let said = freebsd::snapshots_said(&file, n);
+                self.notes.push(format!("WARNING: {said}"));
+            }
+        }
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.
         for e in self.layout.arr(&["storage", "fstab"]).to_vec() {

@@ -102,10 +102,12 @@ fn dm_vg(vg: &str) -> String {
 /// doubled, each doubled one read as one.  All of it when there is none; a
 /// single hyphen at the very end belongs to it.
 fn lvm_reads(dm: &str) -> String {
+    // autorewritten
     let mut vg = String::new();
-    let mut rest = dm.chars().peekable();
+    let mut rest = dm.chars();
     while let Some(c) = rest.next() {
-        if c == '-' && rest.peek().is_some() && rest.next() != Some('-') {
+        // A hyphen is read together with what comes after it.
+        if c == '-' && !matches!(rest.next(), Some('-') | None) {
             break;
         }
         vg.push(c);

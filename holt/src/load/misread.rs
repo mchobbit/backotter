@@ -39,6 +39,7 @@ use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, Cmd};
 use super::layout::all_devices;
 use crate::json::Value;
+use crate::mounts::unescape;
 
 /// The replacement character a lossy decode leaves for bytes that aren't
 /// UTF-8.
@@ -92,17 +93,18 @@ pub(crate) fn kernel_disk_name(spec: &str) -> bool {
             .any(|driver| name.strip_prefix(driver).is_some_and(numbered))
 }
 
+/// The string V has at K.
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
-/// Every string in V, depth first.
-fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+/// Whether FOUND is true of any string in V, at any depth.
+fn any_string(v: &Value, found: &impl Fn(&str) -> bool) -> bool {
     match v {
-        Value::Str(x) => out.push(x),
-        Value::Arr(a) => a.iter().for_each(|x| strings(x, out)),
-        Value::Obj(o) => o.iter().for_each(|(_, x)| strings(x, out)),
-        _ => {}
+        Value::Str(text) => found(text),
+        Value::Arr(a) => a.iter().any(|x| any_string(x, found)),
+        Value::Obj(o) => o.iter().any(|(_, x)| any_string(x, found)),
+        _ => false,
     }
 }
 
@@ -110,51 +112,38 @@ fn strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 /// `root=LABEL=L`), as a whole word: up to the end, white space, a quote,
 /// a comma or a colon (crypttab's `DEV:PATH` key).
 fn names_label(text: &str, l: &str) -> bool {
-    let end = |rest: &str| {
+    // autorewritten
+    let ends = |rest: &str| {
         rest.is_empty()
             || rest.starts_with(|c: char| c.is_whitespace() || matches!(c, '"' | ',' | ':'))
     };
-    for key in ["LABEL=", "LABEL=\"", "by-label/"] {
-        let pat = format!("{key}{l}");
-        let mut from = 0;
-        while let Some(i) = text[from..].find(&pat) {
-            let after = from + i + pat.len();
-            if end(&text[after..]) {
-                return true;
-            }
-            from = from + i + 1;
-        }
-    }
-    false
+    ["LABEL=", "LABEL=\"", "by-label/"].iter().any(|key| {
+        text.match_indices(key).any(|(at, _)| {
+            let named = &text[at + key.len()..];
+            named.strip_prefix(l).is_some_and(ends)
+        })
+    })
 }
 
 impl Builder<'_> {
     /// What names the label L in the restored system: "fstab",
     /// "crypttab" or "the boot entries", or None.
     fn label_named_by(&self, l: &str) -> Option<&'static str> {
-        let in_all = |v: Option<&Value>| {
-            let mut all = Vec::new();
-            if let Some(v) = v {
-                strings(v, &mut all);
-            }
-            all.iter()
-                .any(|t| names_label(t, l) || names_label(&crate::mounts::unescape(t), l))
-        };
-        let fstab = self.layout.arr(&["storage", "fstab"]);
-        if fstab
-            .iter()
-            .filter_map(|e| s(e, "spec"))
-            .any(|t| names_label(t, l) || names_label(&crate::mounts::unescape(t), l))
-        {
-            return Some("fstab");
+        // autorewritten
+        // As the text is, or without fstab's escapes (`\040` for a space).
+        let named = |text: &str| names_label(text, l) || names_label(&unescape(text), l);
+        let any_named = |v: Option<&Value>| v.is_some_and(|v| any_string(v, &named));
+
+        let mut fstab = self.layout.arr(&["storage", "fstab"]).iter();
+        if fstab.any(|line| s(line, "spec").is_some_and(named)) {
+            Some("fstab")
+        } else if any_named(self.layout.v.at(&["storage", "crypttab"])) {
+            Some("crypttab")
+        } else if any_named(self.layout.v.get("boot")) {
+            Some("the boot entries")
+        } else {
+            None
         }
-        if in_all(self.layout.v.at(&["storage", "crypttab"])) {
-            return Some("crypttab");
-        }
-        if in_all(self.layout.v.get("boot")) {
-            return Some("the boot entries");
-        }
-        None
     }
 
     /// A22: fstab's line at FILE, of type TY, from SRC, is mounted by the

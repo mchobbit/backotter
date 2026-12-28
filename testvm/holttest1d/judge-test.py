@@ -4875,6 +4875,119 @@ class Reformat(unittest.TestCase):
         self.assertIn("DIFF boot.cmdline.storage.root", self.bad(src, restored(src), "--reformat", "/=ext4"))
 
 
+class ReformatLabel(unittest.TestCase):
+    """judge.py --reformat MOUNT=TYPE and a label longer than TYPE takes: the
+    one load writes (reformat.rs new_label: whole characters, ext4's 16 bytes,
+    XFS's 12), its by-label links, and what named it by the old one."""
+
+    judge, good, bad = Fit.judge, Fit.good, Fit.bad
+    UUID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    PART = "storage.disks.0.partitions.2"
+
+    @staticmethod
+    def labelled(d, label, link=None):
+        """D with LABEL on vda3, udev's links with it as LINK."""
+        p = d["storage"]["disks"][0]["partitions"][2]
+        p["content"]["label"] = label
+        p["links"] = [f"/dev/disk/by-label/{link or label}", "/dev/disk/by-partlabel/fedora_fedora44-uefi",
+                      f"/dev/disk/by-path/pci-0000:00:03.0-part/by-label/{link or label}", f"/dev/disk/by-uuid/{ReformatLabel.UUID}"]
+        return d
+
+    def pair(self, old, new, to="ext4", oldlink=None, newlink=None):
+        src = self.labelled(btrfs_root_guest(), old, oldlink)
+        return src, self.labelled(reformatted(src, to), new, newlink)
+
+    @staticmethod
+    def named(d, spec):
+        """D with vda3 named SPEC in fstab and as the kernel's root=."""
+        for e in d["storage"]["fstab"]:
+            if e["resolves_to"] == "vda3":
+                e["spec"] = spec
+        d["boot"] = json.loads(json.dumps(d["boot"]).replace(f"UUID={ReformatLabel.UUID}", json.dumps(spec)[1:-1]))
+        return d
+
+    def test_what_load_writes(self):
+        for to, old, new in (("ext4", "fedora_fedora44-", "fedora_fedora44-"),       # 16 bytes stay
+                             ("ext4", "fedora_fedora44-u", "fedora_fedora44-"),      # 17
+                             ("ext4", "fedora_fedora44-uefi", "fedora_fedora44-"),   # 20
+                             ("ext4", "abcdefghijklmn\u00e9", "abcdefghijklmn\u00e9"),            # 14 + 2: fits
+                             ("ext4", "abcdefghijklmno\u00e9", "abcdefghijklmno"),               # 15 + 2: the \u00e9 goes whole
+                             ("ext4", "abcdefghijklmn\u20acxy", "abcdefghijklmn"),               # 14 + 3: nor what follows it
+                             ("ext4", "\U0001f9a6" * 5, "\U0001f9a6" * 4),
+                             ("xfs", "fedora_fedor", "fedora_fedor"),                # 12 stay
+                             ("xfs", "fedora_fedora", "fedora_fedor"),
+                             ("xfs", "abcdefghijk\u00e9", "abcdefghijk"),
+                             ("btrfs", "fedora_fedora44-uefi", "fedora_fedora44-uefi")):
+            with self.subTest(to=to, old=old):
+                out = self.good(*self.pair(old, new, to), "--reformat", f"/={to}")
+                self.assertEqual("'s limit" in out, old != new, out)
+
+    def test_escaped_link(self):
+        """udev's names of the links; a space the cut leaves at the end isn't in the dump."""
+        self.good(*self.pair("my long btrfs label", "my long btrfs la", oldlink=r"my\x20long\x20btrfs\x20label", newlink=r"my\x20long\x20btrfs\x20la"),
+                  "--reformat", "/=ext4")
+        self.good(*self.pair("a label of fedor label", "a label of fedor", oldlink=r"a\x20label\x20of\x20fedor\x20label", newlink=r"a\x20label\x20of\x20fedor"),
+                  "--reformat", "/=ext4")
+        self.good(*self.pair("abcdefghijklmno pq", "abcdefghijklmno", oldlink=r"abcdefghijklmno\x20pq"), "--reformat", "/=ext4")
+
+    def test_a_wrong_label(self):
+        old = "fedora_fedora44-uefi"
+        for to, label, new in (("ext4", old, old), ("ext4", old, "fedora_fedora44"), ("ext4", old, "fedora_fedor"),
+                               ("ext4", old, "fedora_fedora44_"), ("ext4", old, None),
+                               ("ext4", "abcdefghijklmno\u00e9", "abcdefghijklmno\ufffd"),
+                               ("ext4", "fedora_fedora44-", "fedora_fedor"), ("ext4", "fedora", "fedor"),
+                               ("xfs", old, "fedora_fedora44-"), ("xfs", old, old), ("btrfs", old, "fedora_fedora44-")):
+            with self.subTest(to=to, label=label, new=new):
+                self.assertIn(f"DIFF {self.PART}.content.label", self.bad(*self.pair(label, new, to), "--reformat", f"/={to}"))
+
+    def test_only_with_the_flag(self):
+        src = self.labelled(btrfs_root_guest(), "fedora_fedora44-uefi")
+        dst = self.labelled(copy.deepcopy(src), "fedora_fedora44-")
+        self.assertIn(f"DIFF {self.PART}.content.label", self.bad(src, dst))
+        # Nor by another filesystem's --reformat.
+        dst["storage"]["disks"][0]["partitions"][0]["content"] = xfs(1 * GIB, "77777777-7777-4777-8777-777777777777")
+        dst["storage"]["fstab"][1].update(type="xfs", passno=0)
+        dst["storage"]["mounts"][1]["fstype"] = dst["storage"]["backup_sources"][1]["fstype"] = "xfs"
+        out = self.bad(src, dst, "--reformat", "/boot=xfs")
+        self.assertIn(f"DIFF {self.PART}.content.label", out)
+        self.assertIn("3 differences", out)
+
+    def test_a_link_left(self):
+        src, dst = self.pair("fedora_fedora44-uefi", "fedora_fedora44-")
+        dst["storage"]["disks"][0]["partitions"][2]["links"][0] = "/dev/disk/by-label/fedora_fedora44-uefi"
+        out = self.bad(src, dst, "--reformat", "/=ext4")
+        self.assertIn(f"DIFF {self.PART}.links.0", out)
+        self.assertIn("1 differences", out)
+
+    def test_named_by_the_label(self):
+        """fstab's LABEL= or by-label link and root=: the UUID where the label is cut, else as they were."""
+        old = "fedora_fedora44-uefi"
+        for to, new in (("ext4", "fedora_fedora44-"), ("xfs", "fedora_fedor")):
+            for spec in (f"LABEL={old}", f'LABEL="{old}"', f"/dev/disk/by-label/{old}"):
+                with self.subTest(to=to, spec=spec):
+                    src, dst = self.pair(old, new, to)
+                    self.named(src, spec)
+                    self.assertIn("root=UUID=", self.good(src, dst, "--reformat", f"/={to}"))
+                    for wrong in (spec, f"LABEL={new}"):
+                        out = self.bad(src, self.named(copy.deepcopy(dst), wrong), "--reformat", f"/={to}")
+                        for f in ("storage.fstab.0.spec", "boot.cmdline.raw", "boot.cmdline.storage.root", "boot.cmdline.words.1",
+                                  "boot.kernel_cmdline_file", "boot.grub.grub_cfg.default_linux", "boot.systemd_boot.entries.0.options"):
+                            self.assertIn(f"DIFF {f}", out)
+        # A label that fits, and the partition's name, stay.
+        for label, spec in (("fedora", "LABEL=fedora"), (old, f"PARTLABEL={old}")):
+            with self.subTest(spec=spec):
+                src, dst = self.pair(label, label[:16])
+                self.good(self.named(src, spec), self.named(dst, spec), "--reformat", "/=ext4")
+                self.assertIn("DIFF storage.fstab.0.spec", self.bad(src, self.named(dst, f"UUID={self.UUID}"), "--reformat", "/=ext4"))
+
+    def test_one_of_two_with_the_label(self):
+        """fstab's note that another filesystem has the label too goes with the label."""
+        old = "fedora_fedora44-uefi"
+        src, dst = self.pair(old, "fedora_fedora44-")
+        src["storage"]["fstab"][0].update(spec=f"LABEL={old}", ambiguous={"devices": ["vda3", "vdb1"], "picked_by": "mounted", "link": f"/dev/disk/by-label/{old}"})
+        self.good(src, dst, "--reformat", "/=ext4")
+
+
 DEB_ID = "boot/efi/EFI/debian"
 
 

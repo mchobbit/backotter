@@ -628,66 +628,35 @@ fn check_written(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rustic::{Cache, Repo};
+    use bko_holt::testutil::TempDir;
+    use std::path::PathBuf;
+    use std::sync::atomic::AtomicBool;
 
-    #[test]
-    fn state_files() {
-        let t = bko_holt::testutil::TempDir::new("bkob-owed");
+    /// How a call of `driver`'s fails, after `rustic-bko WHAT`.
+    const NOT_STARTED: &str =
+        ": /nonexistent/rustic-bko couldn't be started: No such file or directory (os error 2)";
+
+    /// A stop (or halt) flag already set.
+    static STOP: AtomicBool = AtomicBool::new(true);
+
+    /// An empty state folder in T.
+    fn state_folder(t: &TempDir) -> PathBuf {
         let d = t.path().join("st");
         state::ensure_dir(&d).unwrap();
-        assert_eq!(load(&d).unwrap(), OwedState::default());
-        state::write_file(&d, READ_ALL, b"").unwrap();
-        state::write_file(&d, READ_PACKS, b"x\n").unwrap();
-        let s = load(&d).unwrap();
-        assert!(s.read_all);
-        assert_eq!(s.read_packs.as_deref(), Some("x\n"));
-        clear(&d).unwrap();
-        assert_eq!(load(&d).unwrap(), OwedState::default());
-        clear(&d).unwrap();
+        d
     }
 
-    #[test]
-    fn shares_of_the_old_packs() {
-        let t = bko_holt::testutil::TempDir::new("bkob-owed");
-        let d = t.path().join("st");
-        state::ensure_dir(&d).unwrap();
-        assert_eq!(next_share(&d, "r1").unwrap(), None);
-        let mut read = Vec::new();
-        let mut n = 6;
-        for _ in 0..7 {
-            read.push(n);
-            share_read(&d, "r1", n).unwrap();
-            assert_eq!(next_share(&d, "r2").unwrap(), None, "another's");
-            n = next_share(&d, "r1").unwrap().unwrap();
-        }
-        assert_eq!(read, [6, 7, 1, 2, 3, 4, 5]);
-        for bad in ["", "0", "8", "\"2\"", "-1", "4294967297"] {
-            let text = format!(r#"{{"repository_id": "r1", "next": {bad}}}"#);
-            state::write_file(&d, READ_SHARE, text.as_bytes()).unwrap();
-            assert!(next_share(&d, "r1").is_err(), "{bad:?}");
-        }
-        state::write_file(&d, READ_SHARE, br#"{"repository_id": "r1"}"#).unwrap();
-        assert!(next_share(&d, "r1").is_err());
+    /// A driver whose rustic-bko isn't there: every call fails, none runs.
+    fn driver(t: &TempDir) -> Rustic {
+        let work = t.path().join("run");
+        let repo = Repo::rest("rest:http://nas/r").unwrap();
+        Rustic::new("/nonexistent/rustic-bko", &work, "/pw", repo, Cache::None).unwrap()
     }
 
-    #[test]
-    fn damage_marks() {
-        let t = bko_holt::testutil::TempDir::new("bkob-owed");
-        let d = t.path().join("st");
-        state::ensure_dir(&d).unwrap();
-        assert_eq!(damage(&d, "r1").unwrap(), None);
-        let doc = r#"{"repository_id": "r1", "packs": ["p1"], "found": "2026-12-16T00:00:00Z"}"#;
-        state::write_file(&d, DAMAGED, doc.as_bytes()).unwrap();
-        assert_eq!(damage(&d, "r1").unwrap().unwrap().packs, ["p1"]);
-        assert_eq!(damage(&d, "r2").unwrap(), None, "another repository's");
-        state::write_file(&d, DAMAGED, b"nope").unwrap();
-        assert!(damage(&d, "r1").is_err());
-        clear_damage(&d).unwrap();
-        assert_eq!(damage(&d, "r1").unwrap(), None);
-    }
-
-    #[test]
-    fn whole_reads_leave_damaged_snapshots_out() {
-        let s = |id: &str, tags: &[&str]| Snapshot {
+    fn snapshot(id: &str, tags: &[&str]) -> Snapshot {
+        // autorewritten
+        Snapshot {
             id: id.into(),
             original: None,
             tree: String::new(),
@@ -698,11 +667,264 @@ mod tests {
             paths: vec![],
             tags: tags.iter().map(|t| (*t).to_string()).collect(),
             error_count: 0,
+        }
+    }
+
+    /// `read-all` and `read-packs` as a run that owes a read may leave them.
+    fn owe(d: &Path) -> OwedState {
+        state::write_file(d, READ_ALL, b"").unwrap();
+        state::write_file(d, READ_PACKS, b"x\n").unwrap();
+        load(d).unwrap()
+    }
+
+    /// A folder in the place of D's NAME: it can't be read, nor written
+    /// over or removed as a file.
+    fn folder_instead(d: &Path, name: &str) {
+        state::remove_file(d, name).unwrap();
+        std::fs::create_dir(d.join(name)).unwrap();
+    }
+
+    /// The error for D's NAME holding TEXT, which isn't JSON.
+    fn not_json(d: &Path, name: &str, text: &str) -> String {
+        let e = bko_holt::json::parse(text).unwrap_err();
+        format!("{}: not JSON: {e:?}", d.join(name).display())
+    }
+
+    fn text_of(d: &Path, name: &str) -> String {
+        std::fs::read_to_string(d.join(name)).unwrap()
+    }
+
+    #[test]
+    fn state_files() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        assert_eq!(load(&d).unwrap(), OwedState::default());
+        state::write_file(&d, READ_ALL, b"").unwrap();
+        state::write_file(&d, READ_PACKS, b" x\n").unwrap();
+        let both = OwedState {
+            read_all: true,
+            read_packs: Some(" x\n".into()),
         };
+        assert_eq!(load(&d).unwrap(), both, "read-packs as it is");
+        clear(&d).unwrap();
+        assert_eq!(load(&d).unwrap(), OwedState::default());
+        clear(&d).unwrap();
+        state::write_file(&d, READ_PACKS, b"").unwrap();
+        assert_eq!(load(&d).unwrap().read_packs.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn loads_and_clears_read_all_first() {
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        folder_instead(&d, READ_ALL);
+        state::write_file(&d, READ_PACKS, b"x\n").unwrap();
+        assert!(clear(&d).unwrap_err().contains("/read-all: "));
+        assert!(d.join(READ_PACKS).exists(), "stopped at the first");
+        folder_instead(&d, READ_PACKS);
+        assert!(load(&d).unwrap_err().contains("/read-all"));
+    }
+
+    #[test]
+    fn shares_of_the_old_packs() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        assert_eq!(next_share(&d, "r1").unwrap(), None);
+        let mut read = Vec::new();
+        let mut n = 6;
+        for _ in 0..7 {
+            read.push(n);
+            share_read(&d, "r1", n).unwrap();
+            assert_eq!(next_share(&d, "r2").unwrap(), None, "another's");
+            n = next_share(&d, "r1").unwrap().unwrap();
+        }
+        assert_eq!(read, [6, 7, 1, 2, 3, 4, 5]);
+        share_read(&d, "r1", u32::MAX).unwrap();
+        let text = "{\n  \"repository_id\": \"r1\",\n  \"next\": 4\n}\n";
+        assert_eq!(text_of(&d, READ_SHARE), text);
+    }
+
+    #[test]
+    fn bad_shares() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        let share = |text: &str| {
+            state::write_file(&d, READ_SHARE, text.as_bytes()).unwrap();
+            next_share(&d, "r1")
+        };
+        let no_share = format!("{}: \"next\" isn't 1 to 7", d.join(READ_SHARE).display());
+        for bad in ["0", "8", "\"2\"", "2.0", "null", "-1", "4294967297"] {
+            let text = format!(r#"{{"repository_id": "r1", "next": {bad}}}"#);
+            assert_eq!(share(&text).unwrap_err(), no_share, "{bad}");
+        }
+        assert_eq!(share(r#"{"repository_id": "r1"}"#).unwrap_err(), no_share);
+        let cut = r#"{"repository_id": "r1", "next": }"#;
+        assert_eq!(share(cut).unwrap_err(), not_json(&d, READ_SHARE, cut));
+        // Whose it is comes first: a bad share of another's is no error.
+        for others in [r#"{"repository_id": "r2", "next": 8}"#, r#"{"next": 8}"#] {
+            assert_eq!(share(others).unwrap(), None, "{others}");
+        }
+        assert_eq!(share("[]").unwrap(), None);
+    }
+
+    #[test]
+    fn damage_marks() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        assert_eq!(damage(&d, "r1").unwrap(), None);
+        let mark = |text: &str| state::write_file(&d, DAMAGED, text.as_bytes()).unwrap();
+        let of = |packs: &[&str], found: &str| {
+            Some(Damage {
+                packs: packs.iter().map(|p| (*p).to_string()).collect(),
+                found: found.into(),
+            })
+        };
+        mark(r#"{"repository_id": "r1", "packs": ["p1", 2, "p3"], "found": "then"}"#);
+        assert_eq!(damage(&d, "r1").unwrap(), of(&["p1", "p3"], "then"));
+        assert_eq!(damage(&d, "r2").unwrap(), None, "another repository's");
+        mark(r#"{"repository_id": "r1"}"#);
+        assert_eq!(damage(&d, "r1").unwrap(), of(&[], "?"), "still a mark");
+        mark("nope");
+        let e = damage(&d, "r1").unwrap_err();
+        assert_eq!(e, not_json(&d, DAMAGED, "nope"));
+        clear_damage(&d).unwrap();
+        assert_eq!(damage(&d, "r1").unwrap(), None);
+    }
+
+    #[test]
+    fn damage_is_recorded_as_named_when_the_packs_cant_be_listed() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        let r = driver(&t);
+        let short = ["p1".to_string(), "p2".to_string()];
+        let mut said = Vec::new();
+        let stop = mark_damaged(&r, &d, "r1", &short, "the check", &mut |l| {
+            assert!(!d.join(DAMAGED).exists(), "said before it is written");
+            said.push(l.to_string());
+        });
+        let text = "repository damaged: the check found pack(s) p1, p2 failing their read; later runs refuse until `bko-backup check --repair`";
+        assert_eq!(stop, Stop::new(Exit::Damaged, "damaged", text));
+        assert_eq!(
+            said,
+            [format!(
+                "rustic-bko couldn't list the packs (rustic-bko list packs{NOT_STARTED}): the damaged packs are recorded as the check named them"
+            )]
+        );
+        let mark = damage(&d, "r1").unwrap().unwrap();
+        assert_eq!(mark.packs, short);
+        assert!(state::is_time(&mark.found), "{}", mark.found);
+        let file = format!(
+            r#"{{
+  "repository_id": "r1",
+  "packs": ["p1", "p2"],
+  "found": "{}",
+  "found_by": "the check"
+}}
+"#,
+            mark.found
+        );
+        assert_eq!(text_of(&d, DAMAGED), file);
+
+        // A mark that can't be written: still exit 6, and said.
+        folder_instead(&d, DAMAGED);
+        let (packs, written) = record_damage(&r, &d, "r1", &short, "the check", &mut |_| ());
+        assert_eq!(packs, short);
+        let why = written.unwrap_err();
+        let stop = mark_damaged(&r, &d, "r1", &short, "the check", &mut |_| ());
+        let text = format!("{text} (and the mark couldn't be written: {why})");
+        assert_eq!(stop, Stop::new(Exit::Damaged, "damaged", text));
+    }
+
+    #[test]
+    fn settling_ends_at_a_tag_that_stays() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        let mut r = driver(&t);
+        let owed = owe(&d);
+        let ids = ["a".repeat(64)];
+        let failed = |code, text: String| Err(Stop::new(Exit::Failed, code, text));
+
+        let e = format!("removing bko-read-owed: rustic-bko snapshots{NOT_STARTED}");
+        assert_eq!(settled(&r, &d, &ids), failed("read_failed", e));
+        // The watch of the snapshots isn't a signal; the stop flag is.
+        r.halt_on(Some(&STOP));
+        assert_eq!(settled(&r, &d, &ids).unwrap_err().code, "read_failed");
+        r.halt_on(None);
+        r.stop_on(&STOP);
+        let e = "stopped by a signal: removing bko-read-owed: rustic-bko snapshots was stopped (bko-backup is stopping)";
+        assert_eq!(settled(&r, &d, &ids), failed("interrupted", e.into()));
+        assert_eq!(load(&d).unwrap(), owed, "the read stays owed");
+
+        settled(&r, &d, &[]).unwrap();
+        assert_eq!(load(&d).unwrap(), OwedState::default());
+    }
+
+    #[test]
+    fn nothing_owed_calls_nothing() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        let r = driver(&t);
+        let snaps = [snapshot("a", &["bko-unchecked"])];
+        let none = &mut |l: &str| panic!("said: {l}");
+        assert_eq!(pay(&r, &d, "r1", &snaps, none), Ok(Paid::Packs));
+
+        for name in [READ_ALL, READ_PACKS] {
+            state::write_file(&d, name, b"").unwrap();
+            let mut said = Vec::new();
+            let paid = pay(&r, &d, "r1", &snaps, &mut |l| {
+                assert!(d.join(name).exists(), "said before {name} is removed");
+                said.push(l.to_string());
+            });
+            assert_eq!(paid, Ok(Paid::Packs));
+            assert_eq!(
+                said,
+                [
+                    "the state's read-all or read-packs is stale (no snapshot carries bko-read-owed): removed"
+                ]
+            );
+            assert_eq!(load(&d).unwrap(), OwedState::default());
+        }
+    }
+
+    #[test]
+    fn an_owed_read_that_cant_be_made_stays_owed() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        let mut r = driver(&t);
+        let owed = owe(&d);
+        let snaps = [snapshot("a", &[]), snapshot("b", &[READ_OWED])];
+        let none = &mut |l: &str| panic!("said: {l}");
+
+        let e = format!("the owed read: rustic-bko list packs{NOT_STARTED}");
+        let stop = Stop::new(Exit::Failed, "read_failed", e);
+        assert_eq!(pay(&r, &d, "r1", &snaps, none), Err(stop));
+        r.stop_on(&STOP);
+        let stop = pay(&r, &d, "r1", &snaps, none).unwrap_err();
+        assert_eq!((stop.exit, stop.code), (Exit::Failed, "interrupted"));
+        assert_eq!(load(&d).unwrap(), owed);
+
+        // A bad state file is refused before any call.
+        folder_instead(&d, READ_ALL);
+        let e = format!("the state: {}", load(&d).unwrap_err());
+        let stop = Stop::new(Exit::Failed, "read_failed", e);
+        assert_eq!(pay(&r, &d, "r1", &snaps, none), Err(stop));
+    }
+
+    #[test]
+    fn whole_reads_leave_damaged_snapshots_out() {
+        // autorewritten
         let snaps = [
-            s("a", &[]),
-            s("b", &[DAMAGED_TAG, "bko-unchecked"]),
-            s("c", &["bko-unchecked"]),
+            snapshot("a", &[]),
+            snapshot("b", &[DAMAGED_TAG, "bko-unchecked"]),
+            snapshot("c", &["bko-unchecked"]),
         ];
         assert_eq!(whole_read_ids(&snaps), ["a", "c"]);
         // The copies a cut tag change left: a backup once, and nothing of
@@ -710,7 +932,7 @@ mod tests {
         let copy = |id: &str, first: &str, tags: &[&str]| Snapshot {
             original: Some(first.into()),
             tree: first.into(),
-            ..s(id, tags)
+            ..snapshot(id, tags)
         };
         let snaps = [
             copy("a", "1", &["bko-unchecked"]),
@@ -719,5 +941,49 @@ mod tests {
             copy("d", "2", &[DAMAGED_TAG, "bko-unchecked"]),
         ];
         assert_eq!(whole_read_ids(&snaps), ["b"]);
+    }
+
+    #[test]
+    fn a_whole_read_names_those_ids() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let r = driver(&t);
+        // An ID that isn't whole is refused before the call, so the
+        // error tells whether the snapshot was named.
+        let said = |snaps: &[Snapshot]| whole_read(&r, snaps).unwrap_err().to_string();
+        let started = format!("rustic-bko check{NOT_STARTED}");
+        assert_eq!(said(&[snapshot("short", &[DAMAGED_TAG])]), started);
+        assert_eq!(said(&[]), started, "every snapshot");
+        assert_ne!(said(&[snapshot("short", &[])]), started);
+    }
+
+    #[test]
+    fn points_in_the_order_a_run_reaches_them() {
+        assert_eq!(
+            format!("{:?}", Point::ALL),
+            "[Listed, ReadAll, Tagged, Acted, ListedAgain, ReadPacks, ReadAllRemoved, Untagged]"
+        );
+    }
+
+    #[test]
+    fn no_action_without_the_list_before_it() {
+        // autorewritten
+        let t = TempDir::new("bkob-owed");
+        let d = state_folder(&t);
+        let mut track = Tracked::default();
+        let done = around_pack_writes(
+            &driver(&t),
+            &d,
+            "r1",
+            "h",
+            &mut track,
+            &mut || panic!("the action ran"),
+            &mut |p| panic!("{p:?} asked"),
+            &mut |l| panic!("said: {l}"),
+        );
+        let e = format!("list packs (before): rustic-bko list packs{NOT_STARTED}");
+        assert_eq!(done, Err(Stop::new(Exit::Failed, "read_failed", e)));
+        assert_eq!(load(&d).unwrap(), OwedState::default());
+        assert_eq!(track, Tracked::default());
     }
 }

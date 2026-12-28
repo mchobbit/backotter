@@ -586,11 +586,10 @@ fn answers(v: &Value) -> Vec<Option<String>> {
 const LEAVE: &str = "--leave-out-disk";
 const EMPTY: &str = "--accept-empty";
 
-/// One on a volume of another pool, or on a partition of an array, is on that
-/// one's disks: on a data disk it is left out with it and has no refusal of its
+/// One on a volume of another pool is on that one's disks: on a data disk it is left out with it and has no refusal of its
 /// own; a volume's on the system's disk has.
 #[test]
-fn a_pool_on_a_volume_or_an_arrays_partition_is_on_the_disks_under_it() {
+fn a_pool_on_a_volume_is_on_the_disks_under_it() {
     let inner = zfs::pack::vdev(64 * MIB, &pool("inner", 999, 0, "zd0"));
     // (ZFS makes partitions on a volume that it is given whole.)
     for (own, part) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -638,15 +637,79 @@ fn a_pool_on_a_volume_or_an_arrays_partition_is_on_the_disks_under_it() {
             assert_eq!(made.count(), 2, "{text}");
         }
     }
-    let img = whole(&label(777, 0, "md0p1"));
-    let t = kdelinux::kdelinux_tree(true);
-    data_disk(&t, "sdk", (8, 160), &mbr_disk(&[0u8; 512]));
-    data_disk(&t, "sdl", (8, 176), &mbr_disk(&[0u8; 512]));
-    array(&t, "1.2", &["sdk1", "sdl1"], &img);
-    t.partition("md0", "md0p1", "259:0", 1, 2048, 131_072, &img);
-    let v = run(&t, true, kde_and(imported("tank", 777, "md0p1")));
-    assert_eq!(answers(&v), [Some(LEAVE.to_string())], "{:?}", refusals(&v));
-    assert_eq!(refused_disks(&planned_on(&v, "nvme0n1")).len(), 1);
+}
+
+/// What is on a partition of an array is on the array's disks: a pool, a LUKS
+/// container or a volume group there goes with both, and with one alone it is
+/// refused.  One with a volume that the backup has the image of too, as load
+/// makes no partition of an array.
+#[test]
+fn what_is_on_an_arrays_partition_is_left_out_with_its_disks() {
+    let id = uuid(0x4c);
+    let luks = crate::probe::luks::sample::luks2(&id, "");
+    let dm = format!("CRYPT-LUKS2-{}-secret", id.replace('-', ""));
+    let pv = |lv: Option<&[u8]>| {
+        let t = kdelinux::kdelinux_tree(true);
+        lvm_disk(&t, &[]);
+        let sdk = std::fs::read(t.p("/dev/sdk")).unwrap();
+        let blob = std::fs::read(t.p("/dev/dm-20")).unwrap();
+        (sdk[MIB..65 * MIB].to_vec(), lv.map_or(blob, <[u8]>::to_vec))
+    };
+    let vm = pv(None);
+    let share = pv(Some(&ext4(0x44, "share")));
+    let lv = "LVM-Nasvggaaaabbbbccccddddeeeeffffffblobxxaaaabbbbccccddddeeeeffffff";
+    let ext = ext4(0x45, "x");
+    for (what, on, upper) in [
+        ("pool", &label(777, 0, "md0p1"), None),
+        ("ext4", &ext, None),
+        ("luks", &luks, Some((["secret", dm.as_str()], &ext))),
+        ("lvm", &share.0, Some((["nas-blob", lv], &share.1))),
+        ("raw volume", &vm.0, Some((["nas-blob", lv], &vm.1))),
+    ] {
+        let t = kdelinux::kdelinux_tree(true);
+        let img = whole(on);
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&[0u8; 512]));
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&[0u8; 512]));
+        array(&t, "1.2", &["sdk1", "sdl1"], &img);
+        t.partition("md0", "md0p1", "259:0", 1, 2048, 131_072, &img);
+        if let Some(([name, uuid], img)) = upper {
+            let dev = "dm-30";
+            t.disk(dev, "251:30", img, 512)
+                .file("/sys/block/dm-30/dm/name", format!("{name}\n"))
+                .file("/sys/block/dm-30/dm/uuid", format!("{uuid}\n"))
+                .symlink(&format!("/dev/mapper/{name}"), "../dm-30")
+                .file("/sys/block/dm-30/slaves/md0p1", "")
+                .file("/sys/block/md0/md0p1/holders/dm-30", "");
+        }
+        let r = if what == "pool" {
+            imported("tank", 777, "md0p1")
+        } else {
+            FakeRunner::default()
+        };
+        let v = run(&t, true, kde_and(r));
+        let marks = answers(&v);
+        assert!(marks.contains(&Some(LEAVE.into())), "{what}: {:?}", refusals(&v));
+        let p = refused_disks(&planned_on(&v, "nvme0n1"));
+        assert_eq!(p.len(), 1, "{what}: {p:?}");
+        assert_eq!(disks_in(&p[0], "disks"), ["sdk", "sdl"], "{what}");
+        assert_eq!(images_in(&p[0]).len(), usize::from(what == "raw volume"), "{what}");
+        for (one, other) in [("sdk", "sdl"), ("sdl", "sdk")] {
+            let no = against(&v, &[one]);
+            let way = format!("; give --leave-out-disk {other} too");
+            assert!(!no.is_empty() && no.iter().all(|n| n.ends_with(&way)), "{what}: {no:?}");
+        }
+        let (ok, text) = takes(&v, &t, &[SYS], &[LEAVE, "sdk", LEAVE, "sdl"]);
+        assert!(ok, "{what}: {text}");
+        let v = v.clone();
+        let both = ["sdk", "sdl"].map(String::from);
+        let left = Layout::from_json(v).unwrap().leave_out_disks(&both).layout;
+        for list in [&["dm_devices"][..], &["md_arrays"], &["lvm", "volume_groups"]] {
+            let path = [&["storage"][..], list].concat();
+            assert_eq!(left.arr(&path).len(), 0, "{what} {list:?}");
+        }
+        let without = run(&kdelinux::kdelinux_tree(true), true, kde_and(FakeRunner::default()));
+        as_without(what, &left, &without, "nvme0n1");
+    }
 }
 
 /// One on the system's disk that load can't make, whatever it is told, isn't

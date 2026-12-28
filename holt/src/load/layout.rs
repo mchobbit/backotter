@@ -1488,7 +1488,7 @@ pub struct LeftOut {
 impl Layout {
     /// Whether DEV is on one of DISKS: a disk of them, a partition of one
     /// (its BSD disklabel's too), or what sits on one (md, device-mapper: its
-    /// slaves).
+    /// slaves, and those of the one that it is a partition of).
     pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
         let mut label = disks
             .iter()
@@ -1508,6 +1508,7 @@ impl Layout {
             && self
                 .slaves(dev)
                 .iter()
+                .chain(&super::unbacked::array_of_partition(self, dev))
                 .any(|s| self.on_disks(s, disks, depth + 1))
     }
 

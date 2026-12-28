@@ -182,7 +182,8 @@ pub(crate) fn holds_no_source(layout: &Layout, devs: &[String], disk: &str) -> b
 ///   - those whose only sources are raw volumes (a virtual machine's disk on
 ///     LVM), where a filesystem beside them was mounted, or a ZFS pool
 ///     imported: it would come back empty.  With neither there, what a
-///     backup of that disk can have is in this one, and it is made.
+///     backup of that disk can have is in this one, and it is made; or where
+///     such a volume is on a partition of an array, which load doesn't make.
 ///
 /// Disks that can only be left out together (`Layout::tied_disks`) are named
 /// together.  With one of the tree's own among them there is no way out:
@@ -195,8 +196,10 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
     let lost = mounted_outside(layout, false);
     let empty = |d: &str| {
         let d = [d.to_string()];
+        let unmade = |x: &String| on_arrays_part(layout, x, 0) && layout.on_disks(x, &d, 0);
         holds_no_source(layout, &devs, &d[0])
             || lost.iter().any(|x| layout.on_disks(&x.on[0], &d, 0))
+            || devs.iter().any(unmade)
     };
     let used: Vec<&str> = layout
         .disks
@@ -217,6 +220,13 @@ pub(crate) fn outside(layout: &Layout) -> Vec<String> {
         .filter(|d| holds_no_source(layout, &devs, d) || refused(d))
         .map(str::to_string)
         .collect()
+}
+
+/// Whether DEV is on a partition of an md array (or of a mapped device),
+/// however many layers up.
+fn on_arrays_part(layout: &Layout, dev: &str, depth: usize) -> bool {
+    let up = |x: &String| on_arrays_part(layout, x, depth + 1);
+    array_of_partition(layout, dev).is_some() || (depth < 8 && layout.slaves(dev).iter().any(up))
 }
 
 /// The used disks of an own-tree system that a restore isn't to make
@@ -487,8 +497,8 @@ pub(crate) fn cant_leave_out(l: &Layout, names: &[String], system: &[String]) ->
 }
 
 /// Adds to OUT the disks and partitions that DEVS, a pool's devices, are on,
-/// through a volume of another pool and a partition of an array too (which
-/// `Layout::on_disks` doesn't follow).  Whether load makes all that is between:
+/// through a volume of another pool too (which `Layout::on_disks` doesn't
+/// follow).  Whether load makes all that is between:
 /// no partition of an array or of a volume, and no mapping but an LV and a LUKS
 /// container (commands.rs `items`).
 fn pool_is_on(layout: &Layout, devs: &[String], depth: usize, out: &mut Vec<String>) -> bool {
@@ -2197,7 +2207,7 @@ fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
 
 /// The md array or device-mapper device whose partition DEV is (md9p1:
 /// ZFS partitions an md device it is given whole).
-fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
+pub(crate) fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
     ["md_arrays", "dm_devices"].iter().find_map(|sect| {
         layout
             .v

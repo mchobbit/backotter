@@ -1,0 +1,343 @@
+#!/bin/sh
+# bko-rescue-gui on FreeBSD: starts a bare Xorg on the firmware's
+# framebuffer and the skin on it, and handles how they end
+# (docs/design/ui.md, "FreeBSD on Xorg (BSD step 3)").
+#
+#   bko-rescue-gui-x [--driver vesa|scfb] [SKIN OPTIONS] [-- BKO-RESCUE ARGS]
+#
+# Safe graphics only: Xorg's vesa driver under BIOS, scfb under UEFI
+# (sysctl machdep.bootmethod); --driver, first, names one.  No DRM, no
+# window manager.  Every other argument goes to the skin.  Run it as root,
+# on the console.  BKO_GUI_PYTHON names the Python (default: python3.12,
+# else python3).
+#
+# It never reboots and never starts the text UI: its caller does, by the
+# exit code.  20: reboot.  Anything else: the text UI (21: Text console was
+# chosen; 0: the window was closed; 1: X or the skin failed, said on stderr
+# once the console is back; 2: a usage error; 128+N: signal N ended it).
+#
+# Its files are in /var/run/backotter/gui (0700, in RAM on the stick):
+# xorg.conf, Xorg.log, Xorg.out and skin.log stay for a look afterwards;
+# the X cookie is deleted at the end.  launcher.pid, xorg.pid and skin.pid
+# name its processes (skin.pid is also the process group of the skin and
+# its bko-rescue).
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
+export PATH
+here=$(cd "$(dirname "$0")" && pwd)
+DIR=/var/run/backotter/gui
+CONSOLE=/dev/ttyv0      # any vt(4) terminal: which one is on the screen is asked of it
+X_VT=vt9                # X's own terminal, the usual one: it has no getty
+X_TTY=/dev/ttyv8        # the same
+X_SECS=30               # for Xorg to give its display's number
+ROOT_SECS=10            # for xsetroot
+FRAME_SECS=120          # for the skin's first frame
+ORPHAN_SECS=10          # for the skin to end by itself once X has gone
+RESCUE_SECS=70          # for bko-rescue's cleanup, longer than the skin's own limits (10 + 50 s)
+KILL_SECS=10            # for Xorg to end after TERM
+ROOT_COLOUR='#1F2937'   # the skin's top bar (Theme.qml) and the Linux splash
+
+say() { echo "bko-rescue-gui-x: $*" >&2; }
+
+usage() { echo "usage: bko-rescue-gui-x [--driver vesa|scfb] [SKIN OPTIONS] [-- BKO-RESCUE ARGS]"; }
+
+# driver_for BOOTMETHOD: the X driver for the firmware's framebuffer.
+driver_for() {
+    case $1 in
+        BIOS) echo vesa ;;
+        UEFI) echo scfb ;;
+        *) return 1 ;;
+    esac
+}
+
+# xorg_conf DRIVER.  One named driver keeps Xorg from trying modesetting and
+# DRM; without glx the image needs no Mesa.
+xorg_conf() {
+    cat <<END
+Section "ServerFlags"
+    Option "AutoAddGPU" "false"
+    Option "DontZap" "true"
+    Option "DontVTSwitch" "false"
+EndSection
+Section "Module"
+    Disable "glx"
+EndSection
+Section "Device"
+    Identifier "firmware"
+    Driver "$1"
+EndSection
+Section "Screen"
+    Identifier "screen"
+    Device "firmware"
+    DefaultDepth 24
+EndSection
+END
+}
+
+# make_cookie FILE: an Xauthority file with one random cookie, for any host
+# and display (family 65535, two empty strings), without xauth.  The cookie
+# is never in an argument or a variable.  Fails unless the file is whole:
+# Xorg lets every local user in when it finds no cookie.
+make_cookie() {
+    (
+        umask 077
+        {
+            printf '\377\377\000\000\000\000\000\022MIT-MAGIC-COOKIE-1\000\020'
+            dd if=/dev/random bs=16 count=1 2>/dev/null
+        } >"$1"
+    ) && [ "$(wc -c <"$1")" -eq 44 ]
+}
+
+find_python() {
+    if [ -n "${BKO_GUI_PYTHON:-}" ]; then
+        echo "$BKO_GUI_PYTHON"
+    else
+        command -v python3.12 || command -v python3
+    fi
+}
+
+# alive PID: whether that process runs.  A child of this shell that has
+# ended counts as running until the shell has waited for another command,
+# so every loop here sleeps between two looks.
+alive() { kill -0 "$1" 2>/dev/null; }
+group_alive() { kill -0 "-$1" 2>/dev/null; }
+
+# within SECS COMMAND...: tries COMMAND five times a second until it
+# succeeds; 1 when it hasn't after SECS.
+within() {
+    tries=$(($1 * 5))
+    shift
+    until "$@"; do
+        [ $tries -gt 0 ] || return 1
+        tries=$((tries - 1))
+        sleep 0.2
+    done
+}
+gone() { ! alive "$1"; }
+group_gone() { ! group_alive "$1"; }
+x_settled() { [ "$(wc -l <"$DIR/display")" -gt 0 ] || gone "$xorg"; }
+skin_settled() { [ -e "$DIR/ready" ] || gone "$skin"; }
+
+# run_x LOG: Xorg in the background, its pid in $xorg, until it gives its
+# display's number or ends.  Fails with the reason in $x_why.
+run_x() {
+    : >"$DIR/display"
+    # -noreset: or Xorg would forget the root window's looks when xsetroot,
+    # its first client, leaves.  -s 0 -dpms: a restore runs for hours with
+    # nobody touching a key.
+    Xorg -displayfd 3 -config "$DIR/xorg.conf" -configdir "$DIR/xorg.conf.d" \
+        -logfile "$1" -auth "$DIR/cookie" -nolisten tcp -noreset \
+        -s 0 -dpms -dpi 96 "$X_VT" </dev/null >"${1%.log}.out" 2>&1 3>"$DIR/display" &
+    xorg=$!
+    echo "$xorg" >"$DIR/xorg.pid"
+    if ! within "$X_SECS" x_settled; then
+        x_why="gave no display within $X_SECS s"
+        return 1
+    fi
+    if gone "$xorg"; then
+        x_why="didn't start"
+        return 1
+    fi
+}
+
+# stop_x: TERM to Xorg, then KILL.
+stop_x() {
+    alive "$xorg" || return 0
+    kill "$xorg" 2>/dev/null
+    within "$KILL_SECS" gone "$xorg" || { kill -KILL "$xorg" 2>/dev/null; within 2 gone "$xorg"; }
+}
+
+# start_x: Xorg for the skin, its display in $display.  Fails with the
+# reason in $why.
+start_x() {
+    xorg_conf "$driver" >"$DIR/xorg.conf"
+    run_x "$DIR/Xorg.log" || { why="Xorg ($driver) $x_why"; return 1; }
+    display=:$(head -n 1 "$DIR/display")
+    DISPLAY=$display XAUTHORITY=$DIR/cookie
+    export DISPLAY XAUTHORITY
+    # The kernel hands every key to X's terminal too, where Xorg leaves them
+    # unread: a typed secret would wait there until X ends.
+    cat "$X_TTY" >/dev/null 2>&1 &
+    drain=$!
+}
+
+# x_status: the exit status of an Xorg that has ended, in $x_status (the
+# shell tells it only once).
+x_status() {
+    [ -z "$x_status" ] || return 0
+    wait "$xorg"
+    x_status=$?
+}
+
+# mend_screen: after an Xorg that was killed (the kernel out of memory, or
+# stop_x).  Under vesa the monitor then stays in X's mode, on X's last
+# picture, and the console's text is drawn where nobody can see it.  An Xorg
+# that starts and ends in good order puts the console's mode back, but only
+# before the console is switched to: after that it brings back text mode
+# with a broken font.  One that crashes (SEGV) does this by itself.
+mend_screen() {
+    gone "$xorg" || return 0
+    x_status
+    [ "$x_status" -eq 137 ] && [ "$driver" = vesa ] || return 0
+    run_x "$DIR/Xorg-mend.log"
+    stop_x
+}
+
+# The root window: a dark screen that isn't dead black, and an arrow (a bare
+# root may have no pointer).  Its looks only, so a failure is let go.
+dress_root() {
+    xsetroot -solid "$ROOT_COLOUR" -cursor_name left_ptr </dev/null >>"$DIR/Xorg.out" 2>&1 &
+    root=$!
+    within "$ROOT_SECS" gone "$root" || kill "$root" 2>/dev/null
+}
+
+# start_skin ARGS...: the skin in a session of its own, so that $skin is
+# also the group its bko-rescue is in; FreeBSD has no setsid command.  The
+# shell starts a background command with INT and QUIT ignored, and
+# bko-rescue's own children would inherit that: back to the default.
+# D-Bus "disabled:": Qt would start a session bus of its own, whose
+# dbus-launch stays in this group until X ends, and finish would wait for it.
+start_skin() {
+    rm -f "$DIR/ready"
+    QT_QPA_PLATFORM=xcb QT_QUICK_BACKEND=software QT_ENABLE_HIGHDPI_SCALING=0 LANG=C.UTF-8 \
+        DBUS_SESSION_BUS_ADDRESS=disabled: \
+        "$python" -B -c '
+import os, signal, sys
+os.setsid()
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGQUIT, signal.SIG_DFL)
+sys.path[0] = sys.argv[1]
+sys.argv = ["bko-rescue-gui"] + sys.argv[2:]
+from bko_rescue_gui.main import main
+sys.exit(main())
+' "$here" --ready-file "$DIR/ready" "$@" </dev/null >"$DIR/skin.log" 2>&1 &
+    skin=$!
+    echo "$skin" >"$DIR/skin.pid"
+}
+
+# watch_skin: until the skin ends; its exit status in $status.  A skin that
+# outlives X would leave a screen nobody can use: it gets a moment, then TERM.
+watch_skin() {
+    while alive "$skin"; do
+        if gone "$xorg"; then
+            within "$ORPHAN_SECS" gone "$skin" || kill "$skin" 2>/dev/null
+            within "$KILL_SECS" gone "$skin" || break
+        fi
+        sleep 1
+    done
+    status=1
+    gone "$skin" || return 0
+    wait "$skin"
+    status=$?
+}
+
+# Lines for the console: no control characters (a terminal obeys them).
+printable() { LC_ALL=C tr -cd '\11\12\40-\176'; }
+
+# explain: on stderr, what failed, a few lines of the log that knows more,
+# and where the logs are.
+explain() {
+    say "$why"
+    lines=
+    case $why in
+        # The legend at the log's top has (EE) too, beside (WW); and Xorg
+        # calls our empty -configdir an error.
+        Xorg*)
+            lines=$(grep '(EE)' "$DIR/Xorg.log" 2>/dev/null | grep -v -e '(WW)' -e '(EE) *$' -e 'config directory' | head -n 5)
+            # xkbcomp's warnings are there every time.
+            [ -n "$lines" ] || lines=$(grep -v -e '^>' -e xkbcomp "$DIR/Xorg.out" 2>/dev/null | tail -n 5) ;;
+        *) lines=$(tail -n 5 "$DIR/skin.log" 2>/dev/null) ;;
+    esac
+    [ -z "$lines" ] || printf '%s\n' "$lines" | printable | sed 's/^/  /' >&2
+    say "the logs are in $DIR"
+}
+
+# finish CODE: the way out, whatever happened: the skin, then bko-rescue
+# (never killed: it may be unmounting a disk), then Xorg, then the console
+# this began on.  $why says what failed, if anything did.
+finish() {
+    # Not '' (ignored): mend_screen's Xorg would inherit that.
+    trap : HUP INT TERM
+    if [ -n "$skin" ]; then
+        alive "$skin" && kill "$skin" 2>/dev/null
+        # The group is there only once the skin has made its session.
+        within "$KILL_SECS" gone "$skin"
+        within "$RESCUE_SECS" group_gone "$skin" ||
+            say "still running after $RESCUE_SECS s, and left alone: $(pgrep -g "$skin" | tr '\n' ' ')"
+    fi
+    [ -z "$drain" ] || kill "$drain" 2>/dev/null
+    if [ -n "$xorg" ]; then
+        stop_x
+        mend_screen
+    fi
+    # Xorg goes back by itself when it ends in good order, not when killed.
+    [ -z "$console" ] || vidcontrol -s "$console" <"$CONSOLE" 2>/dev/null
+    rm -f "$DIR/cookie" "$DIR/launcher.pid" "$DIR/xorg.pid" "$DIR/skin.pid"
+    [ -z "$why" ] || explain
+    exit "$1"
+}
+
+# another_runs: whether launcher.pid names a launcher that still runs.
+another_runs() {
+    other=$(cat "$DIR/launcher.pid" 2>/dev/null) && [ -n "$other" ] && alive "$other" &&
+        ps -o args= -p "$other" | grep -q bko-rescue-gui-x
+}
+
+main() {
+    driver=
+    case ${1:-} in
+        -h | --help) usage; exit 0 ;;
+        --driver)
+            case ${2:-} in
+                vesa | scfb) driver=$2; shift 2 ;;
+                *) say "--driver: vesa or scfb"; usage >&2; exit 2 ;;
+            esac ;;
+    esac
+    [ "$(id -u)" = 0 ] || { say "must run as root"; exit 1; }
+    if [ -z "$driver" ]; then
+        method=$(sysctl -n machdep.bootmethod 2>/dev/null)
+        driver=$(driver_for "$method") ||
+            { say "no X driver for this boot method: machdep.bootmethod is \"$method\""; exit 1; }
+    fi
+    python=$(find_python) || { say "no python3.12 or python3"; exit 1; }
+    command -v Xorg >/dev/null || { say "no Xorg"; exit 1; }
+    if another_runs; then
+        say "already running (pid $other)"
+        exit 1
+    fi
+    # The mask in a subshell: bko-rescue and what it restores with must not
+    # inherit it.
+    if ! (umask 077 && mkdir -p "${DIR%/*}" && rm -rf "$DIR" && mkdir "$DIR" "$DIR/xorg.conf.d") ||
+        ! make_cookie "$DIR/cookie"; then
+        say "can't write to $DIR"
+        exit 1
+    fi
+    echo $$ >"$DIR/launcher.pid"
+    xorg='' skin='' drain='' x_status='' why='' display=''
+    console=$(vidcontrol -i active <"$CONSOLE" 2>/dev/null) || console=
+    trap 'finish 129' HUP
+    trap 'finish 130' INT
+    trap 'finish 143' TERM
+
+    start_x || finish 1
+    dress_root
+    start_skin "$@"
+    if ! within "$FRAME_SECS" skin_settled; then
+        why="the skin drew nothing within $FRAME_SECS s"
+        finish 1
+    fi
+    watch_skin
+    case $status in
+        0 | 20 | 21) finish "$status" ;;
+    esac
+    if gone "$xorg"; then
+        x_status
+        why="Xorg ended with status $x_status while the skin was running"
+    else
+        why="the skin ended with status $status"
+    fi
+    finish 1
+}
+
+# BKO_GUI_X_LIB=1: only the functions (the tests).
+[ -n "${BKO_GUI_X_LIB:-}" ] || main "$@"

@@ -733,9 +733,10 @@ The cargo tests run first, on the same host, as the rescue tests do.
 #### FreeBSD on Xorg (BSD step 3)
 
 Status: spec, 2026-12-28, at the user's word ("Start BSD step 3"), on
-branch `bko-rescue-gui`.  Built so far: the skin's side ("The skin's
-size" below), with unit tests run offscreen on Linux, not yet on a real X
-server.  Steps 1 and 2 were the second Qt binding and the headless tests on
+branch `bko-rescue-gui`.  Built: the skin's side ("The skin's size" below),
+the launcher and the test tools.  The tools were tried in a BIOS guest while
+they were written; what that showed is marked "measured, BIOS guest".
+Steps 1 and 2 were the second Qt binding and the headless tests on
 FreeBSD (`rescue-gui/bsd-test.sh`).
 
 The skin runs on FreeBSD/amd64 under a bare Xorg on the firmware's
@@ -875,6 +876,10 @@ fills the screen from one that doesn't.
 - **`vt9`** is `/dev/ttyv8`, FreeBSD's usual place for X.  The rescue image
   logs in on ttyv0 to ttyv7, so nothing reads the terminal behind X.  That
   matters: a console that got the keys too could hold a typed secret.
+  X's own terminal does get them (measured, BIOS guest): every key typed
+  under X also waits in ttyv8's input, as scan codes, until X ends.
+  `stty -cread` doesn't stop it.  So the launcher runs `cat` on ttyv8 into
+  `/dev/null` for as long as X runs.
 - **`-noreset`**: otherwise Xorg resets when `xsetroot`, its first client,
   leaves, and the colour and pointer are lost.
 
@@ -916,8 +921,9 @@ skin's contract says, it reports by exit code and its caller acts.
 
 So the caller's rule is short: 20 reboots, anything else is the text UI.
 
-- **It never retries.**  A crash would probably come again, and the text UI
-  is the safe place.  (OpenBSD's X needs a second try; that is its port's.)
+- **It never retries the skin.**  A crash would probably come again, and the
+  text UI is the safe place.  (OpenBSD's X needs a second try; that is its
+  port's.)
 - **On a failure** it prints, after the console is back, one line saying
   what failed, the first few `(EE)` lines of Xorg's log or the last lines of
   the skin's stderr, and where the logs are.
@@ -936,8 +942,16 @@ So the caller's rule is short: 20 reboots, anything else is the text UI.
 - **Back to the console.**  Xorg, ending in good order, puts the console in
   text mode and returns to the one it came from (source).  The launcher asks
   for it again with `vidcontrol -s N`, because an Xorg that was killed
-  can't.  vt(4) then lets the switch through (source); whether the picture
-  comes back too, after vesa had set its own mode, is measured below.
+  can't.  vt(4) then lets the switch through (source).
+- **After an Xorg that was killed** (by the kernel out of memory, or by the
+  launcher's own KILL), the switch isn't enough under vesa (measured, BIOS
+  guest): the monitor stays in X's mode, on X's last picture, and the
+  console's text goes where nobody can see it.  Another Xorg, started and
+  ended in good order *before* the switch, brings the console back whole.
+  Started after the switch, it brings back text mode with a broken font.  So
+  the launcher does the first, for vesa only.  An Xorg that crashes (SEGV)
+  puts the mode back by itself.  That guest's console is VGA text mode; a
+  console in a graphics mode may behave differently.
 
 ##### What the skin may count on under bare X
 
@@ -950,7 +964,11 @@ So the caller's rule is short: 20 reboots, anything else is the text UI.
 | Font size | the skin sets every size in pixels, so DPI doesn't matter; `-dpi 96` and `QT_ENABLE_HIGHDPI_SCALING=0` keep Qt from scaling on top of Theme's own `height / 768` |
 
 The launcher also sets `QT_QPA_PLATFORM=xcb`, `QT_QUICK_BACKEND=software`,
-`LANG=C.UTF-8`, `DISPLAY` and `XAUTHORITY`.
+`LANG=C.UTF-8`, `DISPLAY` and `XAUTHORITY`, and
+`DBUS_SESSION_BUS_ADDRESS=disabled:`.  Without the last one, Qt starts a
+D-Bus session bus where `dbus-launch` is installed.  That program stays in
+the skin's process group until X ends, so the launcher waited its whole 70 s
+for it at every exit (measured, BIOS guest).
 
 ##### The keyboard layout: measured only
 

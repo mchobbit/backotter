@@ -10,14 +10,19 @@
 #
 #   rescue-gui/bsd-test.sh [HOST] [STEP ...]
 #
+# `rescue-gui/bsd-test.sh HOST pkgs build screen` runs the display tests: the
+# skin under the launcher bko-rescue-gui-x on a real Xorg, under BIOS and
+# UEFI, with keys and a mouse from QEMU (bsd-host.sh, bsd-screen.py).
+#
 # HOST: an ssh name (default: testvm/pick-host --reserve 8 6 --guest
-# freebsd15).  STEPs: bsd-guest.sh's (default: all).  TAG is the run's
+# freebsd15; 12 6 with a display step, whose disk is a file in RAM).
+# STEPs: bsd-guest.sh's (default: all but the display ones).  TAG is the run's
 # (its time and this script's pid), so two runs on one host, from any
 # sessions, never share a dir.  The tree goes to
 # ~/backotter-work/rescue-gui-bsd-wt-$TAG on the host (never
 # sync-hosts.sh); the overlay and the output to
-# /mnt/bko-ram/rescue-gui-bsd-$TAG under cmp-run.sh --reserve 8 6 as the
-# host's user; both are deleted at the end.  The logs, pkgs.txt (versions,
+# /mnt/bko-ram/rescue-gui-bsd-$TAG under cmp-run.sh --reserve as the host's
+# user; both are deleted at the end.  The logs, pkgs.txt (versions,
 # sizes) and the screenshots land in
 # ~/backotter-work/rescue-gui-shots/freebsd-$TAG/ here.
 # BSD_GUEST=freebsd14 runs on 14's build image; BSD_HOLD=1 keeps the
@@ -28,7 +33,9 @@ top=$(cd "$(dirname "$0")/.." && pwd)
 cd "$top"
 host=${1:-}
 [ $# -gt 0 ] && shift
-[ -n "$host" ] || host=$(testvm/pick-host --reserve 8 6 --guest "${BSD_GUEST:-freebsd15}" --field ssh)
+gib=8
+case " $* " in *" screen"* | *" xpkgs "* | *" launcher "* | *" efidisk "*) gib=12 ;; esac
+[ -n "$host" ] || host=$(testvm/pick-host --reserve $gib 6 --guest "${BSD_GUEST:-freebsd15}" --field ssh)
 tag=$(date +%Y%m%d-%H%M%S)-$$
 ram=/mnt/bko-ram/rescue-gui-bsd-$tag
 wt=backotter-work/rescue-gui-bsd-wt-$tag    # (under the host's home)
@@ -55,7 +62,7 @@ rsync -aR --delete --exclude target --exclude __pycache__ \
     rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui \
     "$host:$wt/"
 rc=0
-ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve 8 6 \
+ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve $gib 6 \
     env ${BSD_GUEST:+BSD_GUEST=$BSD_GUEST} ${BSD_HOLD:+BSD_HOLD=$BSD_HOLD} bash ~/$wt/rescue-gui/bsd-host.sh $ram $*" || rc=$?
 mkdir -p "$out"
 rsync -a "$host:$ram/out/" "$out/" || true

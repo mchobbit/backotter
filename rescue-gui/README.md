@@ -1,7 +1,9 @@
 # bko-rescue-gui
 
-A graphical skin over `bko-rescue --ui=pipe`, for the Linux stick only
-(docs/design/ui.md, "bko-rescue-gui: the pipe protocol and the skin").
+A graphical skin over `bko-rescue --ui=pipe`, for the Linux stick, and
+for FreeBSD's under Xorg (docs/design/ui.md, "bko-rescue-gui: the pipe
+protocol and the skin" and "FreeBSD on Xorg (BSD step 3)").  No image has
+it yet.
 The terminal UI stays the default; this is an optional face chosen from
 its own boot entry once RT13 lands.
 
@@ -49,8 +51,36 @@ screen says what happened, shows the last 40 lines of its stderr (kept in
 memory only) and offers Restart, Reboot or Text console.  Reboot asks
 first (Reboot or Cancel, the focus on Cancel, Esc is Cancel).
 
+## On FreeBSD: `bko-rescue-gui-x`
+
+    bko-rescue-gui-x [--driver vesa|scfb] [SKIN OPTIONS] [-- BKO-RESCUE ARGS]
+
+Run as root on the console, it starts a bare Xorg on the firmware's
+framebuffer (driver `vesa` under BIOS, `scfb` under UEFI), then the skin,
+and brings the console back when they end.  It reboots nothing and starts
+no text UI: its caller does, by the exit code.
+
+| Exit code | What happened | The caller |
+|---|---|---|
+| 20 | Reboot | reboots |
+| 21 | Text console | starts the text UI |
+| 0 | the skin's window was closed | starts the text UI |
+| 1 | X or the skin failed: the reason is on the console | starts the text UI |
+| 2 | a usage error | starts the text UI |
+| 128 + N | signal N ended the launcher | starts the text UI |
+
+Its files are in `/var/run/backotter/gui`: `Xorg.log`, `Xorg.out`,
+`xorg.conf` and `skin.log` stay there after the end, until the next start.
+If the screen is black, Ctrl+Alt+F1 shows the text console and Alt+F9 goes
+back.  `BKO_GUI_PYTHON` names another Python than `python3.12`.
+
+It needs these packages: `xorg-server`, `xf86-video-vesa`,
+`xf86-video-scfb`, `xf86-input-libinput` and, for the root window's colour
+and arrow, `xsetroot`.
+
 ## Layout
 
+    bko-rescue-gui-x  FreeBSD's launcher: Xorg, the skin, and how they end (sh)
     bko_rescue_gui/
       protocol.py   framing, the hello, decode and encode, caps, redaction (no Qt)
       child.py      bko-rescue as a QProcess: start, restart, stderr ring, quit
@@ -73,9 +103,15 @@ first (Reboot or Cancel, the focus on Cancel, Esc is Cancel).
                          --dry-run on testvm/rescue's fakes (app-rec-dry), driven
                          from Machine to Done and out, by protocol.py alone and
                          by the offscreen GUI's keys, a screenshot of each screen
+      test_launcher.py   bko-rescue-gui-x with a fake Xorg and a fake skin: exit codes,
+                         time limits, signals, the cookie (no Qt, no X; runs on the Mac too)
+      screen-caller.sh   the display tests' caller on the guest's console
+      screen_guest.py    the display tests' helper in the guest (the fakes, the checks)
     flow-test.sh         from the Mac: bko-rescue built on a farm host, check.sh real there
     bsd-test.sh          from the Mac: all of it again in a throwaway FreeBSD guest
                          (bsd-host.sh on the farm host, bsd-guest.sh in the guest)
+    bsd-screen.py        on the farm host: the display tests, real keys, mouse and
+                         pictures of the guest's screen through QEMU
 
 `test_protocol.py` also decodes the shared golden
 `rescue/tests/pipe-samples.jsonl`, the one pipe.rs's cargo tests write, so
@@ -142,6 +178,19 @@ python3.12, offscreen, from its own copy of the tree on HOST,
 `pkgs.txt` (versions and disk used) and the screenshots land in
 `~/backotter-work/rescue-gui-shots/freebsd-TAG/`.
 bsd-guest.sh's header lists the steps.
+
+The display tests: `rescue-gui/bsd-test.sh HOST pkgs build screen` runs the
+skin under `bko-rescue-gui-x` on a real Xorg in the same kind of guest, once
+under BIOS and once under UEFI.  `bsd-screen.py` (its header lists the
+cases) presses the keys, moves the mouse and looks at the screen through
+QEMU.  Each check's result is in `screen-bios/results.txt` and
+`screen-uefi/results.txt`, beside a PNG of every picture taken; `MEASURED`
+lines have no right answer.  To work on one case by hand, start it with
+`BSD_HOLD=1` and run `bsd-screen.py ... --only CASE` on HOST.
+
+The launcher's own unit tests need no guest:
+
+    cd rescue-gui && python3 -B -m unittest -v tests.test_launcher
 
 The venvs' rows in testvm/janitor-rules.tsv are
 `{HOME}/backotter-work/rescue-gui-venv` and `rescue-gui-venv-pyqt6`.

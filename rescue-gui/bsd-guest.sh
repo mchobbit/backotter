@@ -22,6 +22,14 @@
 #            rescue-gui/check.sh's steps, with pkg's python3.12 and PySide6,
 #            offscreen, the software renderer (dialogs fails without the
 #            skin's fonts: test_dialogs.Fonts)
+# And for the display tests, only when named (bsd-host.sh's `screen`; they
+# want pkgs and build done before them):
+#   xpkgs    pkg install -y Xorg, its vesa, scfb and libinput drivers,
+#            xsetroot and setxkbmap (for the tests alone: xset, xdotool); and
+#            tests/screen-caller.sh on ttyv0, started by getty
+#   launcher the unit tests of bko-rescue-gui-x (no X)
+#   efidisk  /tmp/bko-efi.img: a small GPT disk with this guest's own
+#            loader.efi, which boots this BIOS-installed guest under UEFI
 # Each step's verdict goes to /tmp/bko-out/summary.txt (PASS or FAIL NAME),
 # its output to /tmp/bko-out/STEP.log, the screenshots to
 # /tmp/bko-out/shots and /tmp/bko-out/flow-shots.  A failed step doesn't
@@ -42,6 +50,7 @@ mkdir -p $OUT
 # without which every glyph is a box and every test still passes.
 PKGS=${BSD_PKGS:-python312 py312-pyside6 noto-basic}
 FONTS="Noto Sans|Noto Sans Mono"
+XPKGS="xorg-server xf86-video-vesa xf86-video-scfb xf86-input-libinput xsetroot setxkbmap xset xdotool"
 
 if ! id $U >/dev/null 2>&1; then
     pw useradd $U -m -s /bin/sh >/dev/null
@@ -90,6 +99,34 @@ for step in "$@"; do
         dialogs) as_user "cd $T/rescue-gui && env $QT $PY -B -m unittest -v tests.test_dialogs 2>&1" >$log 2>&1 || rc=$? ;;
         shots) as_user "cd $T/rescue-gui && env $QT $PY -B tests/shots.py --out $OUT/shots 2>&1" >$log 2>&1 || rc=$? ;;
         real) as_user "cd $T/rescue-gui && env $QT BKO_RESCUE=$B BKO_RESCUE_GUI_SHOTS=$OUT/flow-shots $PY -B -m unittest -v tests.test_real_rescue 2>&1" >$log 2>&1 || rc=$? ;;
+        xpkgs)
+            {
+                env ASSUME_ALWAYS_YES=yes pkg install -y $XPKGS &&
+                    pkg query '%n %v %sh' $XPKGS &&
+                    # getty runs the caller as root's login program, from
+                    # the next time it starts: now, its pid ended.
+                    printf 'bkoscreen:al=root:lo=%s:tc=Pc:\n' $T/rescue-gui/tests/screen-caller.sh >>/etc/gettytab &&
+                    sed -i '' 's|^ttyv0.*|ttyv0 "/usr/libexec/getty bkoscreen" xterm on secure|' /etc/ttys &&
+                    kill -HUP 1 && sleep 1 &&
+                    kill "$(ps -o pid= -t ttyv0 | tr -d ' ')" || rc=1
+                n=0
+                until [ -e /tmp/bko-x/drawn ] || [ $n -ge 20 ]; do sleep 1; n=$((n + 1)); done
+                ps -axo pid,tty,args | grep 'ttyv\| v0 '
+                [ -e /tmp/bko-x/drawn ] || { echo "no caller on ttyv0"; rc=1; }
+            } >"$log" 2>&1 ;;
+        launcher) as_user "cd $T/rescue-gui && $PY -B -m unittest -v tests.test_launcher 2>&1" >"$log" 2>&1 || rc=$? ;;
+        efidisk)
+            {
+                e=/tmp/bko-esp
+                rm -rf $e $e.img /tmp/bko-efi.img
+                mkdir -p $e/EFI/BOOT $e/EFI/freebsd &&
+                    cp /boot/loader.efi $e/EFI/BOOT/BOOTX64.EFI &&
+                    echo "rootdev=$(kenv vfs.root.mountfrom):" >$e/EFI/freebsd/loader.env &&
+                    cat $e/EFI/freebsd/loader.env &&
+                    makefs -t msdos -s 64m -o fat_type=16 $e.img $e &&
+                    mkimg -s gpt -p efi:=$e.img -o /tmp/bko-efi.img &&
+                    ls -l /tmp/bko-efi.img
+            } >"$log" 2>&1 || rc=$? ;;
         *) echo "bsd-guest: no step $step" >&2; rc=2 ;;
     esac
     if [ $rc -eq 0 ]; then v=PASS; else v="FAIL ($rc)"; fail=1; fi

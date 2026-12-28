@@ -369,28 +369,30 @@ fn add_optional(d: &mut Obj, src: &dyn ByteSource, b: &[u8], blocks: u64, block_
 
 #[cfg(test)]
 pub mod sample {
-    /// A minimal ext superblock at 1024 in a 64 KiB buffer.
+    /// A minimal ext superblock at 1024 in a 64 KiB buffer: 16384 blocks of
+    /// 4 KiB, revision 1, clean, last mounted on `/`.
     pub fn image(compat: u32, incompat: u32, ro: u32, label: &str) -> Vec<u8> {
+        // autorewritten
+        const UUID: u128 = 0x1011_1213_1415_1617_1819_1a1b_1c1d_1e1f;
         let mut img = vec![0u8; 65536];
-        let s = &mut img[1024..2048];
-        s[0..4].copy_from_slice(&8192u32.to_le_bytes()); // inodes
-        s[4..8].copy_from_slice(&16384u32.to_le_bytes()); // blocks lo
-        s[24..28].copy_from_slice(&2u32.to_le_bytes()); // 4 KiB blocks
-        s[32..36].copy_from_slice(&32768u32.to_le_bytes());
-        s[40..44].copy_from_slice(&8192u32.to_le_bytes());
-        s[56..58].copy_from_slice(&0xef53u16.to_le_bytes());
-        s[58..60].copy_from_slice(&1u16.to_le_bytes());
-        s[60..62].copy_from_slice(&1u16.to_le_bytes());
-        s[76..80].copy_from_slice(&1u32.to_le_bytes());
-        s[88..90].copy_from_slice(&256u16.to_le_bytes());
-        s[92..96].copy_from_slice(&compat.to_le_bytes());
-        s[96..100].copy_from_slice(&incompat.to_le_bytes());
-        s[100..104].copy_from_slice(&ro.to_le_bytes());
-        for (i, b) in s[104..120].iter_mut().enumerate() {
-            *b = 0x10 + i as u8;
-        }
-        s[120..120 + label.len()].copy_from_slice(label.as_bytes());
-        s[136..137].copy_from_slice(b"/");
+        let sb = &mut img[1024..2048];
+        let mut put = |at: usize, bytes: &[u8]| sb[at..][..bytes.len()].copy_from_slice(bytes);
+        put(0, &8192u32.to_le_bytes()); // inodes
+        put(4, &16384u32.to_le_bytes()); // blocks, low half
+        put(24, &2u32.to_le_bytes()); // 4 KiB blocks
+        put(32, &32768u32.to_le_bytes()); // blocks a group
+        put(40, &8192u32.to_le_bytes()); // inodes a group
+        put(56, &0xef53u16.to_le_bytes()); // magic
+        put(58, &1u16.to_le_bytes()); // clean
+        put(60, &1u16.to_le_bytes()); // on errors: continue
+        put(76, &1u32.to_le_bytes()); // revision
+        put(88, &256u16.to_le_bytes()); // inode size
+        put(92, &compat.to_le_bytes());
+        put(96, &incompat.to_le_bytes());
+        put(100, &ro.to_le_bytes());
+        put(104, &UUID.to_be_bytes());
+        put(120, label.as_bytes());
+        put(136, b"/"); // last mounted on
         img
     }
 }
@@ -398,18 +400,91 @@ pub mod sample {
 #[cfg(test)]
 mod tests {
     use super::sample::image;
-    use super::*;
-    use crate::bytes::MemSource;
-    use crate::json::Value;
+    use super::{Content, feature_names, orphan_file_too_big, probe};
+    use crate::bytes::{ByteSource, MemSource};
+    use crate::json::{Value, parse};
+    use std::cell::RefCell;
 
     // What Debian 13's mke2fs.conf gives ext4.
     const T_COMPAT: u32 = 0x0004 | 0x0008 | 0x0010 | 0x0020 | 0x1000;
     const T_INCOMPAT: u32 = 0x0002 | 0x0040 | 0x0080 | 0x0200 | 0x2000;
     const T_RO: u32 = 0x0001 | 0x0002 | 0x0008 | 0x0020 | 0x0040 | 0x0400;
 
+    /// An image to change and probe.  `sb`, `sb16` and `sb32` write at an
+    /// offset in the superblock, `put` at one in the image.
+    #[derive(Clone)]
+    struct Disk(Vec<u8>);
+
+    impl Disk {
+        fn new(compat: u32, incompat: u32, ro: u32) -> Self {
+            Self(image(compat, incompat, ro, ""))
+        }
+        fn put(mut self, at: usize, bytes: &[u8]) -> Self {
+            self.0[at..][..bytes.len()].copy_from_slice(bytes);
+            self
+        }
+        fn sb(self, at: usize, bytes: &[u8]) -> Self {
+            self.put(1024 + at, bytes)
+        }
+        fn sb16(self, at: usize, n: u16) -> Self {
+            self.sb(at, &n.to_le_bytes())
+        }
+        fn sb32(self, at: usize, n: u32) -> Self {
+            self.sb(at, &n.to_le_bytes())
+        }
+        fn cut(mut self, len: usize) -> Self {
+            self.0.truncate(len);
+            self
+        }
+        fn probe(self) -> Option<Content> {
+            probe(&MemSource(self.0))
+        }
+        fn details(self) -> Value {
+            self.probe().unwrap().details.build()
+        }
+        /// The detail KEY, which must be there.
+        fn get(self, key: &str) -> Value {
+            self.details().get(key).unwrap().clone()
+        }
+        /// Every read of a probe, as (offset, length).
+        fn reads(self) -> Vec<(u64, usize)> {
+            let src = Recorder {
+                disk: MemSource(self.0),
+                reads: RefCell::default(),
+            };
+            probe(&src).unwrap();
+            src.reads.into_inner()
+        }
+    }
+
+    struct Recorder {
+        disk: MemSource,
+        reads: RefCell<Vec<(u64, usize)>>,
+    }
+
+    impl ByteSource for Recorder {
+        fn size(&self) -> u64 {
+            panic!("the size isn't needed")
+        }
+        fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+            self.reads.borrow_mut().push((offset, len));
+            self.disk.read_at(offset, len)
+        }
+    }
+
+    /// The same keys in the same order, with the same values, of the same
+    /// type (`==` takes a signed number for an unsigned one).
+    fn assert_details(disk: Disk, json: &str) {
+        let (got, want) = (disk.details(), parse(json).unwrap());
+        assert_eq!(got.pretty(), want.pretty());
+        assert_eq!(format!("{got:?}"), format!("{want:?}"));
+    }
+
     #[test]
     fn trixie_ext4() {
-        let c = probe(&MemSource(image(T_COMPAT, T_INCOMPAT, T_RO, "root"))).unwrap();
+        // autorewritten
+        let disk = Disk(image(T_COMPAT, T_INCOMPAT, T_RO, "root"));
+        let c = disk.clone().probe().unwrap();
         assert_eq!(c.kind, "ext4");
         assert_eq!(c.usage, "filesystem");
         assert_eq!(c.label.as_deref(), Some("root"));
@@ -418,153 +493,314 @@ mod tests {
             Some("10111213-1415-1617-1819-1a1b1c1d1e1f")
         );
         assert_eq!(c.version.as_deref(), Some("1.0"));
-        let d = c.details.build();
-        assert_eq!(
-            d.get("features"),
-            Some(&Value::from(vec![
-                "has_journal",
-                "ext_attr",
-                "resize_inode",
-                "dir_index",
-                "orphan_file",
-                "filetype",
-                "extent",
-                "64bit",
-                "flex_bg",
-                "metadata_csum_seed",
-                "sparse_super",
-                "large_file",
-                "huge_file",
-                "dir_nlink",
-                "extra_isize",
-                "metadata_csum"
-            ]))
+        assert!(c.extra.is_none());
+        assert_details(
+            disk,
+            r#"{
+                "block_size": 4096, "blocks": 16384, "size_bytes": 67108864,
+                "free_blocks": 0, "reserved_blocks": 0,
+                "inodes": 8192, "free_inodes": 0, "inode_size": 256,
+                "inodes_per_group": 8192, "blocks_per_group": 32768,
+                "first_data_block": 0, "revision": 1,
+                "features": [
+                    "has_journal", "ext_attr", "resize_inode", "dir_index", "orphan_file",
+                    "filetype", "extent", "64bit", "flex_bg", "metadata_csum_seed",
+                    "sparse_super", "large_file", "huge_file", "dir_nlink", "extra_isize",
+                    "metadata_csum"
+                ],
+                "state": "clean", "has_errors": false, "errors_behavior": "continue",
+                "creator_os": "Linux", "reserved_gdt_blocks": 0, "default_hash": "legacy",
+                "hash_seed": "00000000-0000-0000-0000-000000000000",
+                "mkfs_time": 0, "last_mounted_on": "/",
+                "flex_bg_size": 1, "descriptor_size": 0,
+                "min_extra_isize": 0, "want_extra_isize": 0, "journal_inode": 0
+            }"#,
         );
-        assert_eq!(d.get("block_size").and_then(Value::as_u64), Some(4096));
+    }
+
+    /// Every key there is, each field with a value of its own.
+    #[test]
+    fn every_field() {
+        // autorewritten
+        let disk = with_orphan_file(1_000_000, 12, 249_856)
+            .sb32(0, 101)
+            .sb32(8, 102)
+            .sb32(12, 103)
+            .sb32(16, 104)
+            .sb32(20, 105)
+            .sb32(28, 4) // clusters of 16 KiB
+            .sb32(32, 106)
+            .sb16(58, 2) // errors seen, not clean
+            .sb16(60, 2)
+            .sb16(62, 7)
+            .sb32(72, 3)
+            .sb32(92, 0x1004)
+            .sb32(96, 0x20280)
+            .sb32(100, 0x0240)
+            .sb(136, b"/srv")
+            .sb16(206, 107)
+            .sb(208, &[0xaa; 16])
+            .sb32(224, 8)
+            .sb32(228, 0x123c5)
+            .sb(236, &[0xbb; 16])
+            .sb(252, &[1])
+            .sb32(264, 108)
+            .sb16(348, 28)
+            .sb16(350, 32)
+            .sb16(0x164, 109)
+            .sb32(0x170, 110)
+            .sb(372, &[4])
+            .sb16(0x27c, 1);
         assert_eq!(
-            d.get("size_bytes").and_then(Value::as_u64),
-            Some(16384 * 4096)
+            disk.clone().probe().unwrap().version.as_deref(),
+            Some("1.7")
         );
-        assert_eq!(d.get("inode_size").and_then(Value::as_u64), Some(256));
-        assert_eq!(d.get("state").and_then(Value::as_str), Some("clean"));
-        assert_eq!(
-            d.get("errors_behavior").and_then(Value::as_str),
-            Some("continue")
+        assert_details(
+            disk,
+            r#"{
+                "block_size": 1024, "blocks": 1000000, "size_bytes": 1024000000,
+                "free_blocks": 103, "reserved_blocks": 102,
+                "inodes": 101, "free_inodes": 104, "inode_size": 256,
+                "inodes_per_group": 2048, "blocks_per_group": 106,
+                "first_data_block": 105, "revision": 1,
+                "features": [
+                    "has_journal", "orphan_file", "64bit", "flex_bg", "casefold",
+                    "extra_isize", "bigalloc"
+                ],
+                "state": "not clean", "has_errors": true, "errors_behavior": "remount-ro",
+                "creator_os": "FreeBSD", "reserved_gdt_blocks": 107,
+                "default_hash": "half_md4",
+                "hash_seed": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "mkfs_time": 108, "last_mounted_on": "/srv",
+                "flex_bg_size": 16, "descriptor_size": 64,
+                "raid_stride": 109, "raid_stripe_width": 110,
+                "cluster_size": 16384, "orphan_file_blocks": 244,
+                "min_extra_isize": 28, "want_extra_isize": 32, "encoding": "utf8",
+                "journal_uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "journal_inode": 8, "journal_device": "291:197"
+            }"#,
         );
-        assert_eq!(d.get("last_mounted_on").and_then(Value::as_str), Some("/"));
-        assert!(d.get("descriptor_size").is_some());
-        assert!(d.get("flex_bg_size").is_some());
-        assert!(d.get("journal_inode").is_some());
-        assert!(d.get("journal_uuid").is_none());
-        assert!(d.get("raid_stride").is_none());
-        assert!(d.get("raid_stripe_width").is_none());
     }
 
     #[test]
-    fn raid_hints() {
-        let mut img = image(0x0004, 0x0002, 0, "");
-        img[1024 + 0x164..1024 + 0x166].copy_from_slice(&16u16.to_le_bytes());
-        img[1024 + 0x170..1024 + 0x174].copy_from_slice(&32u32.to_le_bytes());
-        let d = probe(&MemSource(img)).unwrap().details.build();
-        assert_eq!(d.get("raid_stride").and_then(Value::as_u64), Some(16));
-        assert_eq!(d.get("raid_stripe_width").and_then(Value::as_u64), Some(32));
-    }
-
-    #[test]
-    fn versions() {
-        assert_eq!(
-            probe(&MemSource(image(0x0004, 0x0002, 0x0001, "")))
-                .unwrap()
-                .kind,
-            "ext3"
-        );
-        assert_eq!(
-            probe(&MemSource(image(0, 0x0002, 0x0003, "")))
-                .unwrap()
-                .kind,
-            "ext2"
-        );
-        // ext3 features plus one ext4-only one makes ext4.
-        assert_eq!(
-            probe(&MemSource(image(0x0004, 0x0002 | 0x0040, 0, "")))
-                .unwrap()
-                .kind,
-            "ext4"
-        );
-        assert_eq!(
-            probe(&MemSource(image(0x0004, 0x0002, 0x0008, "")))
-                .unwrap()
-                .kind,
-            "ext4"
-        );
-        let j = probe(&MemSource(image(0, 0x0008, 0, ""))).unwrap();
-        assert_eq!(j.kind, "jbd");
-        assert_eq!(j.usage, "other");
-        assert_eq!(j.label, None);
-    }
-
-    #[test]
-    fn unknown_feature_bits_named_like_e2fsprogs() {
-        let v = feature_names(1 << 13, 1 << 5, 1 << 20);
-        assert_eq!(v, vec!["FEATURE_C13", "FEATURE_I5", "FEATURE_R20"]);
-        // Every table entry is a single bit.
-        for t in [COMPAT, INCOMPAT, RO_COMPAT] {
-            for (b, _) in t {
-                assert_eq!(b.count_ones(), 1);
-            }
+    fn fields_only_there_when_they_mean_something() {
+        // autorewritten
+        // Without its feature, a field isn't reported, whatever it holds.
+        let plain = Disk::new(0, 0x0002, 0)
+            .sb32(28, 4)
+            .sb32(224, 8)
+            .sb16(254, 64)
+            .sb16(348, 28)
+            .sb16(350, 32)
+            .sb(372, &[4])
+            .sb16(0x27c, 1);
+        let last = |disk: Disk| disk.details().as_object().unwrap().last().unwrap().clone();
+        assert_eq!(last(plain.clone()).0, "last_mounted_on");
+        // These need no feature, only a value.
+        for (disk, key, want) in [
+            (plain.clone().sb16(0x164, 16), "raid_stride", 16.into()),
+            (
+                plain.clone().sb32(0x170, 32),
+                "raid_stripe_width",
+                32.into(),
+            ),
+            (
+                plain.clone().sb32(228, 0x0811),
+                "journal_device",
+                "8:17".into(),
+            ),
+            (
+                plain.clone().sb(208 + 15, &[1]),
+                "journal_uuid",
+                "00000000-0000-0000-0000-000000000001".into(),
+            ),
+        ] {
+            assert_eq!(last(disk.clone()).0, key);
+            assert_eq!(disk.get(key), want);
+        }
+        for (n, want) in [
+            (0, "unknown"),
+            (1, "utf8"),
+            (2, "unknown"),
+            (0x101, "unknown"),
+        ] {
+            let disk = Disk::new(0, 0x20000, 0).sb16(0x27c, n);
+            assert_eq!(disk.get("encoding"), want.into(), "{n}");
         }
     }
 
     #[test]
-    fn optional_fields() {
-        let mut img = image(0x0004, 0x0002 | 0x20000, 0x0200 | 0x0040, "x");
-        img[1024 + 0x27c] = 1; // utf8
-        img[1024 + 28] = 4; // cluster 16 KiB
-        img[1024 + 208] = 0xaa; // external journal uuid
-        img[1024 + 228..1024 + 232].copy_from_slice(&0x0811u32.to_le_bytes());
-        img[1024 + 58] = 0; // not clean
-        img[1024 + 60] = 2;
-        let d = probe(&MemSource(img)).unwrap().details.build();
-        assert_eq!(d.get("encoding").and_then(Value::as_str), Some("utf8"));
-        assert_eq!(d.get("cluster_size").and_then(Value::as_u64), Some(16384));
-        assert!(
-            d.get("journal_uuid")
-                .unwrap()
-                .as_str()
-                .unwrap()
-                .starts_with("aa00")
-        );
-        assert_eq!(
-            d.get("journal_device").and_then(Value::as_str),
-            Some("8:17")
-        );
-        assert_eq!(d.get("state").and_then(Value::as_str), Some("not clean"));
-        assert_eq!(
-            d.get("errors_behavior").and_then(Value::as_str),
-            Some("remount-ro")
-        );
-        assert!(d.get("min_extra_isize").is_some());
-        assert!(d.get("descriptor_size").is_none());
+    fn versions() {
+        // autorewritten
+        let kind = |compat, incompat, ro| Disk::new(compat, incompat, ro).probe().unwrap().kind;
+        assert_eq!(kind(0x0004, 0x0002, 0x0001), "ext3");
+        assert_eq!(kind(0, 0x0002, 0x0003), "ext2");
+        // All that ext3 knows, and one more.
+        assert_eq!(kind(0x0004, 0x0016, 0x0007), "ext3");
+        assert_eq!(kind(0x0004, 0x0002 | 0x0040, 0), "ext4");
+        assert_eq!(kind(0x0004, 0x0002, 0x0008), "ext4");
+        // Each bit by itself; no compat one makes an ext4.
+        for bit in (0..32).map(|n| 1u32 << n) {
+            let compat = if bit == 0x0004 { "ext3" } else { "ext2" };
+            let incompat = match bit {
+                0x0008 => "jbd",
+                0x0002 | 0x0004 | 0x0010 => "ext2",
+                _ => "ext4",
+            };
+            let ro = if bit <= 0x0004 { "ext2" } else { "ext4" };
+            assert_eq!(kind(bit, 0, 0), compat, "compat {bit:#x}");
+            assert_eq!(kind(0, bit, 0), incompat, "incompat {bit:#x}");
+            assert_eq!(kind(0, 0, bit), ro, "ro_compat {bit:#x}");
+        }
+        // An external journal is one whatever else is set.
+        for disk in [Disk::new(0, 0x0008, 0), Disk::new(0x0004, 0x0048, 0x0008)] {
+            let c = disk.probe().unwrap();
+            assert_eq!(c.kind, "jbd");
+            assert_eq!(c.usage, "other");
+            assert_eq!(c.label, None);
+        }
+    }
+
+    #[test]
+    fn features_named_like_e2fsprogs() {
+        // autorewritten
+        let all = "dir_prealloc imagic_inodes has_journal ext_attr resize_inode dir_index \
+            lazy_bg FEATURE_C7 snapshot_bitmap sparse_super2 fast_commit stable_inodes \
+            orphan_file FEATURE_C13 FEATURE_C14 FEATURE_C15 FEATURE_C16 FEATURE_C17 \
+            FEATURE_C18 FEATURE_C19 FEATURE_C20 FEATURE_C21 FEATURE_C22 FEATURE_C23 \
+            FEATURE_C24 FEATURE_C25 FEATURE_C26 FEATURE_C27 FEATURE_C28 FEATURE_C29 \
+            FEATURE_C30 FEATURE_C31 \
+            compression filetype needs_recovery journal_dev meta_bg FEATURE_I5 extent 64bit \
+            mmp flex_bg ea_inode FEATURE_I11 dirdata metadata_csum_seed large_dir \
+            inline_data encrypt casefold FEATURE_I18 FEATURE_I19 FEATURE_I20 FEATURE_I21 \
+            FEATURE_I22 FEATURE_I23 FEATURE_I24 FEATURE_I25 FEATURE_I26 FEATURE_I27 \
+            FEATURE_I28 FEATURE_I29 FEATURE_I30 FEATURE_I31 \
+            sparse_super large_file FEATURE_R2 huge_file uninit_bg dir_nlink extra_isize \
+            snapshot quota bigalloc metadata_csum replica read-only project shared_blocks \
+            verity orphan_present FEATURE_R17 FEATURE_R18 FEATURE_R19 FEATURE_R20 \
+            FEATURE_R21 FEATURE_R22 FEATURE_R23 FEATURE_R24 FEATURE_R25 FEATURE_R26 \
+            FEATURE_R27 FEATURE_R28 FEATURE_R29 FEATURE_R30 FEATURE_R31";
+        let all: Vec<&str> = all.split_whitespace().collect();
+        assert_eq!(feature_names(u32::MAX, u32::MAX, u32::MAX), all);
+        // Each bit gives its own name and no other.
+        for n in 0..32 {
+            assert_eq!(feature_names(1 << n, 0, 0), [all[n]]);
+            assert_eq!(feature_names(0, 1 << n, 0), [all[32 + n]]);
+            assert_eq!(feature_names(0, 0, 1 << n), [all[64 + n]]);
+        }
+        assert!(feature_names(0, 0, 0).is_empty());
+    }
+
+    #[test]
+    fn numbers_with_names() {
+        // autorewritten
+        let named = |at, n, key| Disk::new(0, 0, 0).sb16(at, n).get(key);
+        for (n, state, errors) in [
+            (0, "not clean", false),
+            (1, "clean", false),
+            (2, "not clean", true),
+            (3, "clean", true),
+            (4, "not clean", false),
+        ] {
+            assert_eq!(named(58, n, "state"), state.into(), "{n}");
+            assert_eq!(named(58, n, "has_errors"), errors.into(), "{n}");
+        }
+        let errors = ["unknown", "continue", "remount-ro", "panic", "unknown"];
+        for (n, want) in (0..).zip(errors) {
+            assert_eq!(named(60, n, "errors_behavior"), want.into(), "{n}");
+        }
+        let creators = ["Linux", "Hurd", "Masix", "FreeBSD", "Lites", "unknown"];
+        for (n, want) in (0..).zip(creators) {
+            assert_eq!(named(72, n, "creator_os"), want.into(), "{n}");
+        }
+        let hashes = [
+            "legacy",
+            "half_md4",
+            "tea",
+            "legacy_unsigned",
+            "half_md4_unsigned",
+            "tea_unsigned",
+            "siphash",
+            "unknown",
+        ];
+        for (n, want) in (0..).zip(hashes) {
+            assert_eq!(named(252, n, "default_hash"), want.into(), "{n}");
+        }
+    }
+
+    #[test]
+    fn revision_0() {
+        let old = Disk::new(0, 0, 0).sb32(76, 0).sb16(62, 5).sb16(88, 0);
+        assert_eq!(old.clone().probe().unwrap().version, None);
+        // As it stands on the disk, not the 128 it means.
+        assert_eq!(old.get("inode_size"), 0u32.into());
+    }
+
+    #[test]
+    fn labels() {
+        // autorewritten
+        for (bytes, want) in [
+            (b"sixteen bytes 16", Some("sixteen bytes 16")),
+            (b"  a b  \0\0\0\0\0\0\0\0\0", Some("  a b")),
+            (b"to the\0first nul", Some("to the")),
+            (b"\xffbad utf-8\0\0\0\0\0\0", Some("\u{fffd}bad utf-8")),
+            (b"                ", None),
+            (b"\0after a nul....", None),
+        ] {
+            // Bytes after the field, so that one read too far shows.
+            let label = Disk::new(0, 0, 0).sb(120, bytes);
+            assert_eq!(label.probe().unwrap().label.as_deref(), want);
+        }
+        let mounted = |path: &[u8]| Disk::new(0, 0, 0).sb(136, path).get("last_mounted_on");
+        assert_eq!(mounted(&[b'm'; 70]), "m".repeat(64).into());
+        assert_eq!(mounted(b"/a \0"), "/a".into());
+        // Never left out.
+        assert_eq!(mounted(b"\0"), Value::Null);
     }
 
     #[test]
     fn sixty_four_bit_counts() {
-        let mut img = image(0, 0x0080, 0, "");
-        img[1024 + 336..1024 + 340].copy_from_slice(&1u32.to_le_bytes());
-        let d = probe(&MemSource(img)).unwrap().details.build();
+        // autorewritten
+        let counts = |incompat| {
+            let d = Disk::new(0, incompat, 0)
+                .sb32(8, 11)
+                .sb32(12, 12)
+                .sb32(336, 1)
+                .sb32(340, 2)
+                .sb32(344, 3)
+                .details();
+            ["blocks", "reserved_blocks", "free_blocks"].map(|key| d.get_u64(key).unwrap())
+        };
         assert_eq!(
-            d.get("blocks").and_then(Value::as_u64),
-            Some((1u64 << 32) + 16384)
+            counts(0x0080),
+            [(1 << 32) + 16384, (2 << 32) + 11, (3 << 32) + 12]
         );
-        // Without 64bit the high word is ignored.
-        let mut img = image(0, 0, 0, "");
-        img[1024 + 336..1024 + 340].copy_from_slice(&1u32.to_le_bytes());
-        let d = probe(&MemSource(img)).unwrap().details.build();
-        assert_eq!(d.get("blocks").and_then(Value::as_u64), Some(16384));
+        // Without 64bit the high words are ignored.
+        assert_eq!(counts(0), [16384, 11, 12]);
+    }
+
+    #[test]
+    fn sizes_kept_as_powers_of_two() {
+        // autorewritten
+        for log in 0..=6 {
+            let d = Disk::new(0, 0, 0).sb32(24, log).details();
+            assert_eq!(d.get_u64("block_size"), Some(1024 << log));
+            assert_eq!(d.get_u64("size_bytes"), Some(16384 * (1024 << log)));
+        }
+        // An absurd one is held to the last that fits.
+        for (log, held) in [(0, 0), (30, 30), (31, 31), (32, 31), (255, 31)] {
+            let disk = Disk::new(0, 0x0200, 0).sb(372, &[log]);
+            assert_eq!(disk.get("flex_bg_size"), (1u64 << held).into(), "{log}");
+        }
+        for (log, held) in [(0, 0), (29, 29), (30, 30), (31, 30), (u32::MAX, 30)] {
+            let disk = Disk::new(0, 0, 0x0200).sb32(28, log);
+            assert_eq!(disk.get("cluster_size"), (1024u64 << held).into(), "{log}");
+        }
     }
 
     #[test]
     fn where_mke2fs_makes_too_big_an_orphan_file() {
+        // autorewritten
         // Each tried with mke2fs 1.47.4 on Linux 7.3 (2026-12-27).
         for (bs, ratio, n, big) in [
             (1024, 1, 131_071, false),
@@ -598,90 +834,198 @@ mod tests {
             (32768, 1, 2_293_760, false),
             (65536, 1, 655_360, false),
             (65536, 1, 2_129_920, false),
+            // By the rule alone, with clusters no mke2fs makes: 32 rounds up
+            // to 300, 300 stays, 301 and 390 go to 600, 512 to 513.
+            (1024, 300, 131_071, false),
+            (65536, 300, 1_228_800, false),
+            (65536, 300, 1_232_896, true),
+            (1024, 300, 400_000, true),
+            (4096, 3, 2_097_152, true),
+            (4096, 512, 0, false),
+            (4096, 513, 0, true),
+            // A damaged superblock's.
+            (0, 1, 131_071, false),
+            (0, 1, 131_072, true),
+            (1024, 0, 1_024_000, false),
+            (0, 0, u64::MAX, false),
+            (u64::MAX, u64::MAX, u64::MAX, true),
         ] {
             assert_eq!(orphan_file_too_big(n, bs, ratio), big, "{bs} {ratio} {n}");
         }
-        assert!(!orphan_file_too_big(u64::MAX, 0, 0));
     }
+
+    /// Where `with_orphan_file` has its inode table.
+    const TABLE: usize = 40 * 1024;
 
     /// An ext4 of BLOCKS blocks of 1024 bytes with an orphan file of SIZE
     /// bytes at inode INO, whose group's inode table is at block 40.
-    fn with_orphan_file(blocks: u32, ino: u32, size: u64) -> Vec<u8> {
-        let mut img = image(T_COMPAT, T_INCOMPAT, T_RO, "boot");
-        let mut put = |at: usize, b: &[u8]| img[at..at + b.len()].copy_from_slice(b);
-        put(1024 + 4, &blocks.to_le_bytes());
-        put(1024 + 24, &0u32.to_le_bytes());
-        put(1024 + 40, &2048u32.to_le_bytes()); // inodes a group
-        put(1024 + 254, &64u16.to_le_bytes());
-        put(1024 + 0x280, &ino.to_le_bytes());
-        let (group, index) = ((ino.max(1) - 1) / 2048, (ino.max(1) - 1) % 2048);
-        put(2048 + 64 * group as usize + 8, &40u32.to_le_bytes());
-        let i = 40 * 1024 + 256 * index as usize;
-        put(i, &0x8180u16.to_le_bytes());
-        put(i + 4, &(size as u32).to_le_bytes());
-        put(i + 108, &((size >> 32) as u32).to_le_bytes());
-        img
+    fn with_orphan_file(blocks: u32, ino: u32, size: u64) -> Disk {
+        // autorewritten
+        let before = ino.saturating_sub(1) as usize;
+        let (group, index) = (before / 2048, before % 2048);
+        let inode = TABLE + 256 * index;
+        let size = size.to_le_bytes();
+        Disk(image(T_COMPAT, T_INCOMPAT, T_RO, "boot"))
+            .sb32(4, blocks)
+            .sb32(24, 0)
+            .sb32(40, 2048) // inodes a group
+            .sb16(254, 64)
+            .sb32(0x280, ino)
+            .put(2048 + 64 * group + 8, &40u32.to_le_bytes())
+            .put(inode, &0x8180u16.to_le_bytes())
+            .put(inode + 4, &size[..4])
+            .put(inode + 108, &size[4..])
+    }
+
+    fn orphan_blocks(disk: Disk) -> Option<u64> {
+        disk.details().get_u64("orphan_file_blocks")
     }
 
     #[test]
     fn orphan_file_size() {
-        let of = |img: Vec<u8>| {
-            probe(&MemSource(img))
-                .unwrap()
-                .details
-                .build()
-                .get("orphan_file_blocks")
-                .and_then(Value::as_u64)
-        };
-        assert_eq!(of(with_orphan_file(999_424, 12, 249_856)), Some(244));
+        // autorewritten
+        let of = |blocks, ino, size| orphan_blocks(with_orphan_file(blocks, ino, size));
+        assert_eq!(of(999_424, 12, 249_856), Some(244));
+        assert_eq!(of(999_424, 12, 1024), Some(1));
         // In the second group, as tune2fs may put it, and past 4 GiB.
-        assert_eq!(of(with_orphan_file(999_424, 2048 + 12, 249_856)), Some(244));
-        assert_eq!(of(with_orphan_file(999_424, 12, 5 << 30)), Some(5 << 20));
+        assert_eq!(of(999_424, 2048 + 12, 249_856), Some(244));
+        assert_eq!(of(999_424, 12, 5 << 30), Some(5 << 20));
         // Only where mke2fs's own size may be too big.
-        assert_eq!(of(with_orphan_file(525_311, 12, 131_072)), None);
-        assert_eq!(of(with_orphan_file(525_312, 12, 131_072)), Some(128));
-        assert_eq!(of(with_orphan_file(2_097_152, 12, 524_288)), None);
+        assert_eq!(of(525_311, 12, 131_072), None);
+        assert_eq!(of(525_312, 12, 131_072), Some(128));
+        assert_eq!(of(2_097_152, 12, 524_288), None);
         // Nothing to go by, and no harm: no inode, an empty file, a part of a
-        // block, a directory, no inode table, one past the device's end, no
-        // inodes a group.
-        assert_eq!(of(with_orphan_file(999_424, 0, 249_856)), None);
-        assert_eq!(of(with_orphan_file(999_424, 12, 0)), None);
-        assert_eq!(of(with_orphan_file(999_424, 12, 249_857)), None);
-        let changed = |at: usize, b: &[u8]| {
-            let mut img = with_orphan_file(999_424, 12, 249_856);
-            img[at..at + b.len()].copy_from_slice(b);
-            of(img)
+        // block.
+        assert_eq!(of(999_424, 0, 249_856), None);
+        assert_eq!(of(999_424, 12, 0), None);
+        assert_eq!(of(999_424, 12, 249_857), None);
+    }
+
+    #[test]
+    fn orphan_file_not_found() {
+        // autorewritten
+        let disk = || with_orphan_file(999_424, 12, 249_856);
+        for (why, disk) in [
+            (
+                "a directory",
+                disk().put(TABLE + 256 * 11, &0x41c0u16.to_le_bytes()),
+            ),
+            (
+                "a socket",
+                disk().put(TABLE + 256 * 11, &0xc180u16.to_le_bytes()),
+            ),
+            ("no inode table", disk().put(2048 + 8, &[0; 4])),
+            ("a table past the end", disk().put(2048 + 8, &[0xff; 4])),
+            ("a table past 2^64", disk().put(2048 + 0x28, &[0xff; 4])),
+            ("no inodes a group", disk().sb32(40, 0)),
+            ("an inode in no group", disk().sb32(0x280, u32::MAX)),
+            ("no such feature", disk().sb32(92, T_COMPAT & !0x1000)),
+            ("an inode cut short", disk().cut(TABLE + 256 * 11 + 127)),
+        ] {
+            // The rest is reported all the same.
+            let d = disk.details();
+            assert_eq!(d.get("orphan_file_blocks"), None, "{why}");
+            assert_eq!(d.get_u64("min_extra_isize"), Some(0), "{why}");
+        }
+        let whole = disk().cut(TABLE + 256 * 11 + 128);
+        assert_eq!(orphan_blocks(whole), Some(244));
+        // Table block 0 is none, even where a file would be found by it.
+        let mut at_0 = disk().put(2048 + 8, &[0; 4]);
+        at_0.0
+            .copy_within(TABLE + 256 * 11..TABLE + 256 * 12, 256 * 11);
+        assert_eq!(orphan_blocks(at_0.put(2048 + 64, &[0; 64])), None);
+    }
+
+    #[test]
+    fn orphan_file_with_meta_bg() {
+        // autorewritten
+        // The first metablock group's descriptors are where the others' would
+        // be, and those past it aren't looked for.  A block has 16.
+        let in_group = |group: u32, first_meta_bg| {
+            let disk = with_orphan_file(999_424, group * 2048 + 12, 249_856);
+            assert_eq!(orphan_blocks(disk.clone()), Some(244));
+            let disk = disk.sb32(96, T_INCOMPAT | 0x0010).sb32(260, first_meta_bg);
+            let found = orphan_blocks(disk.clone());
+            // Not looked for: only the superblock is read.
+            assert_eq!(disk.reads().len(), if found.is_some() { 3 } else { 1 });
+            found
         };
-        assert_eq!(
-            changed(40 * 1024 + 256 * 11, &0x41c0u16.to_le_bytes()),
-            None
-        );
-        assert_eq!(changed(2048 + 8, &0u32.to_le_bytes()), None);
-        assert_eq!(changed(2048 + 8, &u32::MAX.to_le_bytes()), None);
-        assert_eq!(changed(2048 + 0x28, &u32::MAX.to_le_bytes()), None);
-        assert_eq!(changed(1024 + 40, &0u32.to_le_bytes()), None);
-        assert_eq!(changed(1024 + 0x280, &u32::MAX.to_le_bytes()), None);
-        // Without the feature, nothing is looked for.
-        assert_eq!(
-            changed(1024 + 92, &(T_COMPAT & !0x1000).to_le_bytes()),
-            None
-        );
-        // meta_bg: the first metablock group's descriptors are where the
-        // others' would be, and those past it aren't looked for.
-        let incompat = (T_INCOMPAT | 0x0010).to_le_bytes();
-        assert_eq!(changed(1024 + 96, &incompat), Some(244));
-        let mut img = with_orphan_file(999_424, 16 * 2048 + 12, 249_856);
-        assert_eq!(of(img.clone()), Some(244));
-        img[1024 + 96..1024 + 100].copy_from_slice(&incompat);
-        assert_eq!(of(img), None);
+        assert_eq!(in_group(0, 0), Some(244));
+        assert_eq!(in_group(15, 0), Some(244)); // 0 counts as 1
+        assert_eq!(in_group(16, 0), None);
+        assert_eq!(in_group(15, 1), Some(244));
+        assert_eq!(in_group(16, 1), None);
+        assert_eq!(in_group(31, 2), Some(244));
+        assert_eq!(in_group(32, 2), None);
+    }
+
+    /// What is read, in order: `FileSource::read_error` tells the first that
+    /// failed.
+    #[test]
+    fn reads() {
+        // autorewritten
+        const SUPERBLOCK: (u64, usize) = (1024, 1024);
+        const INODE: (u64, usize) = (40 * 1024 + 256 * 11, 128);
+        // In the second group, to see how far apart the descriptors are.
+        let disk = || with_orphan_file(999_424, 2048 + 12, 249_856);
+        assert_eq!(disk().reads(), [SUPERBLOCK, (2048 + 64, 64), INODE]);
+        assert_eq!(disk().sb32(4, 16384).reads(), [SUPERBLOCK]);
+        assert_eq!(disk().sb32(0x280, 0).reads(), [SUPERBLOCK]);
+        assert_eq!(disk().sb32(40, 0).reads(), [SUPERBLOCK]);
+
+        // Descriptors: 32 bytes, or with 64bit what it says from 64 up.
+        let desc = |disk: Disk| disk.reads().get(1).copied();
+        assert_eq!(desc(disk().sb16(254, 0)), Some((2048 + 32, 32)));
+        assert_eq!(desc(disk().sb16(254, 63)), Some((2048 + 32, 32)));
+        assert_eq!(desc(disk().sb16(254, 65)), Some((2048 + 65, 65)));
+        assert_eq!(desc(disk().sb16(254, 1024)), Some((2048 + 1024, 1024)));
+        assert_eq!(desc(disk().sb16(254, 1025)), None); // larger than a block
+        let no_64bit = T_INCOMPAT & !0x0080;
+        assert_eq!(desc(disk().sb32(96, no_64bit)), Some((2048 + 32, 32)));
+        // They start a block after the superblock's.  (Clusters of 4 MiB, so
+        // that the file is looked for with any block size.)
+        for (log, at) in [(0, 2048), (1, 2048), (2, 4096), (6, 65536)] {
+            let disk = disk().sb32(100, T_RO | 0x0200).sb32(28, 16).sb32(24, log);
+            assert_eq!(desc(disk), Some((at + 64, 64)), "{log}");
+        }
+
+        // The table's block has a high half in a descriptor of 64 bytes; at
+        // the same place after one of 32 is the next group's.
+        let high = |disk: Disk| disk.put(2048 + 64 + 0x28, &[1]).reads()[2];
+        assert_eq!(high(disk()), ((1 << 42) + INODE.0, 128));
+        let small = disk()
+            .sb16(254, 32)
+            .put(2048 + 32 + 8, &40u32.to_le_bytes())
+            .put(2048 + 32 + 0x28, &[1]);
+        assert_eq!(small.reads()[2], INODE);
+        // Past 2^64 there is nothing to read.
+        let past = disk().put(2048 + 64 + 0x28, &[0xff; 4]);
+        assert_eq!(past.reads(), [SUPERBLOCK, (2048 + 64, 64)]);
+        // A table at block 0 is only refused once the inode was read.
+        let none = disk().put(2048 + 64 + 8, &[0; 4]);
+        assert_eq!(none.reads()[2], (256 * 11, 128));
+
+        // Inodes: 128 bytes apart, or from revision 1 what it says above that.
+        let inode = |disk: Disk| disk.reads()[2];
+        for (size, apart) in [(0, 128), (127, 128), (128, 128), (129, 129), (1024, 1024)] {
+            let at = 40 * 1024 + apart * 11;
+            assert_eq!(inode(disk().sb16(88, size)), (at, 128), "{size}");
+        }
+        assert_eq!(inode(disk().sb32(76, 0)), (40 * 1024 + 128 * 11, 128));
     }
 
     #[test]
     fn rejects() {
+        // autorewritten
         assert!(probe(&MemSource(vec![0u8; 65536])).is_none());
         assert!(probe(&MemSource(vec![0u8; 1500])).is_none());
-        let mut img = image(0, 0, 0, "");
-        img[1024 + 24] = 9; // absurd block size
-        assert!(probe(&MemSource(img)).is_none());
+        let disk = || Disk::new(0, 0, 0);
+        assert!(disk().cut(2048).probe().is_some());
+        assert!(disk().cut(2047).probe().is_none());
+        assert!(disk().sb16(56, 0xef52).probe().is_none());
+        // Blocks past 64 KiB.
+        for log in [7, 9, u32::MAX] {
+            assert!(disk().sb32(24, log).probe().is_none(), "{log}");
+        }
     }
 }

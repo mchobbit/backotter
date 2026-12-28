@@ -189,11 +189,13 @@ fn avlinux(dir: &str) -> Tree {
         .file(&efi(&format!("{dir}/mmx64.efi")), &mm)
         .file(&efi(&format!("{dir}/fbx64.efi")), &fb)
         .file(&efi(&format!("{dir}/grub.cfg")), &stub)
+        .file(&efi(&format!("{dir}/BOOTX64.CSV")), "shimx64.efi,MX Linux,,This is the boot entry for MX Linux\n")
         .file(&efi("BOOT/BOOTX64.EFI"), &shim)
         .file(&efi("BOOT/grubx64.efi"), &grub)
+        .file(&efi("BOOT/mmx64.efi"), &mm)
         .file(&efi("BOOT/fbx64.efi"), &fb)
         .file(&efi("debian/grub.cfg"), &stub);
-    // The image has grub-pc, and of the UEFI packages only these.
+    // The image has grub-pc and not grub-efi-amd64; a part of its packages.
     let status: String = [
         ("grub-pc", "2.12-9+deb13u4"),
         ("grub-efi-amd64-bin", "2.12-9+deb13u4"),
@@ -361,8 +363,8 @@ fn avlinux_is_planned_as_debian_13() {
 }
 
 /// A Debian 13 whose loader is in a directory by a name nobody knows (an MX
-/// respin with its own installer.conf) keeps it: by its boot entry, and with
-/// no entry by the ESP, where EFI/debian has no loader.
+/// respin with its own installer.conf) keeps it, with its boot entry and
+/// without: it is the one directory with a loader (EFI/debian has none).
 #[test]
 fn a_debian_13_keeps_a_made_up_efi_directory() {
     let t = avlinux("Studio");

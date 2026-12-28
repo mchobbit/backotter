@@ -11,7 +11,7 @@
 
 use crate::screen::{Canvas, DIALOG};
 use crate::term::keys::Key;
-use crate::text::{self, CUT, Clean};
+use crate::text::{self, Clean};
 
 use super::{TEXT_COL, TEXT_W};
 
@@ -134,54 +134,46 @@ impl View {
         self.at() != before
     }
 
+    /// What shows of a line: from column `left` on, with `<` over the
+    /// first character left and `>` over the last that fits.
+    fn visible(&self, line: &Clean) -> Clean {
+        let mut rest = line.chars().skip(self.left);
+        let mut s = String::new();
+        if self.left > 0 && rest.next().is_some() {
+            s.push('<');
+        }
+        s.extend(rest);
+        // Characters of a Clean, still clean: this only cuts at the right.
+        Clean::line(&s, usize::from(TEXT_W))
+    }
+
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
-        let (rows, above, below) = self.shown(self.top);
-        let w = usize::from(TEXT_W);
+        // autorewritten
+        let (count, above, below) = self.shown(self.top);
         // Text shares the box, so a marker shows its focus: the way on,
         // else the way back.
-        let marker = |here: bool| {
-            if self.text && focused && here {
-                DIALOG.focus()
-            } else {
-                DIALOG
-            }
+        let focus = if self.text && focused {
+            DIALOG.focus()
+        } else {
+            DIALOG
         };
+        let mut put = |r, t: &Clean, attr| c.text_in(r, TEXT_COL, TEXT_W, t, attr);
         let mut r = row;
         if above {
-            c.text_in(
-                r,
-                TEXT_COL,
-                TEXT_W,
-                &Clean::ours("^ more above"),
-                marker(!below),
-            );
+            let attr = if below { DIALOG } else { focus };
+            put(r, &Clean::ours("^ more above"), attr);
             r += 1;
         }
-        for l in self.lines.iter().skip(self.top).take(rows) {
-            let rest: String = l.chars().skip(self.left).collect();
-            let mut s: String = if self.left > 0 && l.width() > self.left {
-                std::iter::once('<').chain(rest.chars().skip(1)).collect()
-            } else {
-                rest
-            };
-            if s.chars().count() > w {
-                s = s.chars().take(w - 1).chain(std::iter::once(CUT)).collect();
-            }
-            // Characters of a Clean, cut: still clean.
-            c.text_in(r, TEXT_COL, TEXT_W, &Clean::line(&s, w), DIALOG);
+        for line in self.lines.iter().skip(self.top).take(count) {
+            put(r, &self.visible(line), DIALOG);
             r += 1;
         }
         if below {
-            c.text_in(
-                r,
-                TEXT_COL,
-                TEXT_W,
-                &Clean::ours("v more below"),
-                marker(true),
-            );
+            put(r, &Clean::ours("v more below"), focus);
         }
         if focused {
-            c.cursor = Some((if self.text && below { r } else { row }, TEXT_COL));
+            let at = if self.text && below { r } else { row };
+            c.cursor = Some((at, TEXT_COL));
         }
     }
 }

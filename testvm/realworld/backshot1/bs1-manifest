@@ -1515,6 +1515,27 @@ def parrot_greeter_ok(label, rel, old, new, users):
             and parent is not None and stat.S_ISDIR(int(parent[0], 8)))
 
 
+# MiniOS 6's native mode (a baseline with etc/minios-release).  dracut's
+# console-setup module deletes and makes var/lib/dracut/console-setup-dir each
+# time dracut runs, from what /etc/console-setup has then.  The installer runs
+# dracut before any boot has cached the keyboard map there, and leaves the empty
+# file "null"; the restore runs it on a system that has booted, and it copies
+# the cached map in its place (docs/design/minios-native.md, section 7; judge.py
+# has the same rule, approved by the user on 2026-12-28).  So that one file,
+# empty in the baseline, may be gone, while its directory is still there.
+# Nothing else of dracut's may.
+MINIOS_SOURCE = "etc/minios-release"
+MINIOS_NULL = "var/lib/dracut/console-setup-dir/etc/console-setup/null"
+
+
+def minios_null_ok(old, new):
+    """Whether MINIOS_NULL, missing from NEW, is what dracut's run there does."""
+    a, parent = old.get(MINIOS_NULL), new.get(os.path.dirname(MINIOS_NULL))
+    return (MINIOS_SOURCE in old and a is not None and MINIOS_NULL not in new
+            and stat.S_ISREG(int(a[0], 8)) and a[3] == "0"
+            and parent is not None and stat.S_ISDIR(int(parent[0], 8)))
+
+
 def kept(rel, extra=()):
     return any(fnmatch.fnmatch(rel, pat) for pat in (*KEPT, *extra))
 
@@ -4374,6 +4395,9 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     if greeter:
         print(f"Parrot: {PARROT_GREETER}, empty in the baseline, which LightDM makes anew for each greeter, is gone: expected "
               "(whether the greeter hangs isn't checked)")
+    minios = not kept(MINIOS_NULL, held) and minios_null_ok(old, new)
+    if minios:
+        print(f"MiniOS: {MINIOS_NULL}, empty in the baseline, is gone: dracut ran again, with the keyboard map cached: expected")
     # A line of a manifest from before the escapes that read couldn't tell
     # a row in: whatever file it was isn't compared.
     bad = [f"unreadable: {path} line {n}: {line!r}" for path, lines in unread for n, line in lines]
@@ -4427,6 +4451,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not (alc and alc_ok(label, p, old, new))
                        and not (label == "added" and p in media)
                        and not (label == "missing" and greeter and p == PARROT_GREETER)
+                       and not (label == "missing" and minios and p == MINIOS_NULL)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")

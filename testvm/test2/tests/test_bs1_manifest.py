@@ -2009,6 +2009,92 @@ class ParrotGreeter(unittest.TestCase):
         self.assertFalse(ok(d, "changed"))
 
 
+class MiniosNull(unittest.TestCase):
+    """dracut's empty console-setup file gone after a restore: expected on
+    MiniOS only, only if it was an empty file, and only that one."""
+
+    DIR = "var/lib/dracut/console-setup-dir/etc/console-setup"
+    NULL = f"{DIR}/null"
+    KMAP = f"{DIR}/cached_UTF-8_del.kmap.gz"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+        self.root = self.t / "root"
+        put(self.root, "etc/minios-release", 'NAME="MiniOS Linux"\n')
+        put(self.root, self.NULL, "")
+
+    def compare(self, change):
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            change()
+            M.write(str(self.root), str(b))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = M.compare(str(a), str(b))
+        return rc, buf.getvalue()
+
+    def restored(self):
+        """What dracut's second run leaves."""
+        (self.root / self.NULL).unlink()
+        put(self.root, self.KMAP, "map")
+
+    def refused(self, change, line):
+        rc, out = self.compare(change)
+        self.assertEqual(rc, 1, out)
+        self.assertIn(f"missing: {line}\n", out)
+        return out
+
+    def test_after_a_restore(self):
+        rc, out = self.compare(self.restored)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("missing: 1, of which unexpected: 0", out)
+        self.assertIn(f"MiniOS: {self.NULL}, empty in the baseline, is gone", out)
+
+    def test_still_there(self):
+        rc, out = self.compare(lambda: None)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("MiniOS:", out)
+
+    def test_another_system(self):
+        (self.root / "etc/minios-release").unlink()
+        self.assertNotIn("MiniOS:", self.refused(self.restored, self.NULL))
+
+    def test_the_release_only_in_the_restored_system(self):
+        (self.root / "etc/minios-release").unlink()
+
+        def change():
+            self.restored()
+            put(self.root, "etc/minios-release", "x")
+        self.refused(change, self.NULL)
+
+    def test_not_empty(self):
+        put(self.root, self.NULL, "x")
+        self.refused(self.restored, self.NULL)
+
+    def test_a_link(self):
+        (self.root / self.NULL).unlink()
+        os.symlink("cached", self.root / self.NULL)
+        self.refused((self.root / self.NULL).unlink, self.NULL)
+
+    def test_its_directory_gone_too(self):
+        self.refused(lambda: shutil.rmtree(self.root / self.DIR), self.NULL)
+
+    def test_another_file(self):
+        put(self.root, f"{self.DIR}/other", "")
+
+        def change():
+            self.restored()
+            (self.root / self.DIR / "other").unlink()
+        out = self.refused(change, f"{self.DIR}/other")
+        self.assertNotIn(f"missing: {self.NULL}\n", out)
+
+    def test_held(self):
+        with mock.patch.object(M, "KEPT", [*M.KEPT, "var/lib/dracut/*"]):
+            self.assertNotIn("MiniOS:", self.refused(self.restored, self.NULL))
+
+
 class SnapperFilelist(unittest.TestCase):
     """snapper's comparison of a snapshot pair, kept in the later snapshot's
     directory beside its info.xml: written whenever snapper compares the

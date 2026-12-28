@@ -267,3 +267,62 @@ cell becomes due once the farm uses it.
 **The user approved this restore output on 2026-12-28** (run `minios3`, both
 guests). Still to do before the merge: a BackShot1 run on a real machine, only
 after the user says so, and the row in `docs/design/bs1-all.md`.
+
+## 8. BackShot1
+
+`testvm/realworld/minios-bootstrap.sh SERIAL ISO KEYS_DIR HOSTNAME` installs
+MiniOS 6.0.5 in native mode on a test laptop, from the rescue stick. It is
+written, and **its QEMU rehearsal has not run yet** (2026-12-28).
+
+**How it installs.** It runs MiniOS's own `minios-deploy`, unchanged, with the
+command line of the test guest `minios6` (V1). The installer must believe that it
+runs in a MiniOS live session, so the script makes the session's tree in memory:
+the ISO's six modules under a writable layer, and
+`/run/initramfs/memory/{data,bundles,changes}`. The installer refuses a medium on
+a loop device, so the script puts a read-only device-mapper device over the
+ISO's loop device. The installer copies the modules, not the tree that runs, so
+none of this reaches the disk.
+
+**What can fail comes before the erase.** The script checks the ISO's SHA-256,
+the disk, the network and the installer's own plan. It also downloads the
+packages with the installer's own function. An apt hook in the live tree then
+gives them to the installer, which asks for them only after the erase. If the
+installer still falls back to V2, the script fails.
+
+**What differs from a person's install:**
+
+- the disk is taken apart and wiped first;
+- the live system never started, and the running kernel is the rescue's;
+- for BackShot1 only: root's SSH key, a file in `sshd_config.d` that lets root in
+  by key, the fixed host key, and a random password for `tester`, kept in
+  `/root/tester-password`.
+
+**BackShot1's own scripts.** One change was needed: `bs1-manifest` now has the
+rule that `judge.py` got for dracut's empty file `null` (section 7), for a
+baseline with `/etc/minios-release` only. We read the other scripts: they already
+handle a system with dracut, without `update-grub`, without LUKS, and with its
+loader only at `EFI/boot`. `bko-holt` must be built from this branch until it is
+merged.
+
+**Tried on Copland on 2026-12-28, without a disk:** the part before the erase
+(but for the disk's checks and the installer's plan). The live tree starts, the
+installer's functions accept the medium, and 30 packages are downloaded. With no
+network, the installer's function then takes all 30 from the hook.
+
+**The rehearsal,** on Copland, under a reservation, with a copy of this branch in
+`~/backotter-work/minios-wt`:
+
+```
+cd /mnt/bko-ram && WEAR_TAG=minios:rehearse DISK_DIR=/bkoscratch/minios-wt \
+  ~/backotter-work/cmp-run.sh --reserve 6 12 ~/backotter-work/minios-wt/testvm/realworld/minios-bootstrap-qemu.sh \
+  ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261228.a155ae9-amd64.img \
+  ~/backotter-work/minios-wt/iso/minios-trixie-xfce-standard-amd64-6.0.5.iso /mnt/bko-ram/minios-wt
+```
+
+It must print `PASS`. Its three boots: the stick (three runs that must refuse,
+then the install); the installed disk with Secure Boot on, with `bs1-adopt` twice;
+the stick again. It doesn't rehearse the backup and the restore.
+
+**Still to do:** the rehearsal; then, only after the user says so, the run on a
+laptop; then its row in `docs/design/bs1-all.md` and
+`backshot1/bs1-all/rows.json`.

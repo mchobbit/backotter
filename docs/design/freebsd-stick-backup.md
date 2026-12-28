@@ -381,7 +381,9 @@ Settled or corrected while building it:
     that isn't one of those known to choose nothing (`set`, `autoboot`, `load`,
     `echo` and the like), in `exec=`, or in `NAME_before`, `NAME_after` or
     `NAME_error` of a module that is loaded; a `/boot.config` that names a
-    loader or a disk; `.ask` in `/.mount.conf`; `uefi_rootdev`; and two files
+    loader or a disk; `.ask` in `/.mount.conf`; `uefi_rootdev`; a line
+    for any of these with more than two quotes, which the loaders up to
+    FreeBSD 14.3 and MidnightBSD's read otherwise than 15's; and two files
     of one directory that disagree (they are read in no fixed order).
   - **Not read**: the loader's own programs (`/boot/lua`, `/boot/loader.rc`).
     `/boot/lua/local.lua`, which is the user's, is named in a note.  Nor the

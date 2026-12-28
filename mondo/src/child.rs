@@ -1,13 +1,13 @@
 //! A decompressor program: its input fed from a thread, its output read
-//! here, its exit status checked.  It gets an absolute path, an empty
-//! environment, `/` as its directory and nothing but its three streams.
+//! here, its exit status checked.  It gets an absolute path, no environment
+//! but `LC_ALL=C`, `/` as its directory and nothing but its three streams.
 
 use crate::codec::{Tail, Unpack};
 use crate::entry::show;
 use crate::source::Range;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
-use std::process::{self, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{self, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 
 /// The most of a program's stderr that is kept, for the message.
@@ -15,6 +15,7 @@ pub const STDERR_MAX: usize = 4096;
 
 pub struct Child {
     name: String,
+    /// The most bytes to give, and how many were given so far.
     limit: u64,
     given: u64,
     /// `None` once it has ended and was waited for.
@@ -32,6 +33,7 @@ struct Running {
     out: ChildStdout,
     /// False: the program ended before it had read everything.
     feeder: JoinHandle<io::Result<bool>>,
+    /// The first of its stderr.
     errors: JoinHandle<Vec<u8>>,
 }
 
@@ -43,6 +45,7 @@ impl Child {
     ///
     /// It can't be started.
     pub fn start(program: &Path, args: &[&str], input: Range, limit: u64) -> io::Result<Self> {
+        // autorewritten
         let name = program
             .file_name()
             .unwrap_or(program.as_os_str())
@@ -50,9 +53,11 @@ impl Child {
             .into_owned();
         let explain =
             |e: io::Error| io::Error::new(e.kind(), format!("{name} can't be started: {e}"));
+
         let mut process = Command::new(program)
             .args(args)
             .env_clear()
+            // What it says is matched in English.
             .env("LC_ALL", "C")
             .current_dir("/")
             .stdin(Stdio::piped())
@@ -68,16 +73,18 @@ impl Child {
             end(&mut process);
             return Err(io::Error::other(format!("{name} has no streams")));
         };
-        let threads = thread::Builder::new()
-            .spawn(move || feed(input, to))
-            .and_then(|f| Ok((f, thread::Builder::new().spawn(move || first(err))?)));
-        let (feeder, errors) = match threads {
-            Ok(t) => t,
-            Err(e) => {
-                end(&mut process);
-                return Err(explain(e));
-            }
-        };
+
+        // `thread::spawn` would panic where there's no room for a thread.
+        let feeder = thread::Builder::new().spawn(move || feed(input, to));
+        let threads = feeder.and_then(|feeder| {
+            let errors = thread::Builder::new().spawn(move || first(err))?;
+            Ok((feeder, errors))
+        });
+        let (feeder, errors) = threads.map_err(|e| {
+            end(&mut process);
+            explain(e)
+        })?;
+
         Ok(Self {
             name,
             limit,
@@ -94,36 +101,56 @@ impl Child {
         })
     }
 
-    /// Its output has ended: how did it end itself?
+    /// Its output has ended: waits for the program itself, which may still
+    /// have a failure to tell, and judges it.  Done once; after that the
+    /// verdict stands.
     fn conclude(&mut self) {
-        let Some(r) = self.running.take() else { return };
-        let Running {
-            mut process,
-            out,
-            feeder,
-            errors,
-        } = r;
-        drop(out);
-        let status = process.wait();
-        let fed = feeder.join();
-        let said = errors.join().unwrap_or_default();
-        let name = &self.name;
-        self.failed = match (fed, status) {
-            // The medium's own error explains the program's.
-            (Ok(Err(e)), _) => Some(format!("can't be read: {e}")),
-            (Err(_), _) => Some(format!("{name} couldn't be fed")),
-            (_, Err(e)) => Some(format!("{name}'s end isn't known: {e}")),
-            (_, Ok(s)) if !s.success() => Some(format!("{name} failed ({s}){}", quote(&said))),
-            // bzip2 is content with anything at all after its stream, and
-            // says this only when the stream itself was sound.
-            _ if self.more_is_fine && is_garbage(&said) => {
-                self.tail.other = true;
-                None
-            }
-            _ if is_garbage(&said) => Some(format!("other data follow what {name} unpacked")),
-            (Ok(Ok(false)), _) => Some(format!("{name} didn't read all of it")),
-            _ => None,
+        // autorewritten
+        let Some(mut r) = self.running.take() else {
+            return;
         };
+        // First of all, for the sake of programs this one started: one that
+        // writes on ends only when the pipe is closed, and holds stderr open
+        // until then.
+        drop(r.out);
+        let status = r.process.wait();
+        let fed = r.feeder.join();
+        let said = r.errors.join().unwrap_or_default();
+        self.failed = self.judge(fed, status, &said).err();
+    }
+
+    /// Whether its output is to be trusted, and if not, why: the first cause
+    /// found is the one told.
+    fn judge(
+        &mut self,
+        fed: thread::Result<io::Result<bool>>,
+        status: io::Result<ExitStatus>,
+        said: &[u8],
+    ) -> Result<(), String> {
+        // autorewritten
+        let name = &self.name;
+        // The medium's own error explains the program's.
+        let read_all = fed
+            .map_err(|_| format!("{name} couldn't be fed"))?
+            .map_err(|e| format!("can't be read: {e}"))?;
+        let status = status.map_err(|e| format!("{name}'s end isn't known: {e}"))?;
+        if !status.success() {
+            return Err(format!("{name} failed ({status}){}", quote(said)));
+        }
+        // bzip2 is content with anything at all after its stream, and says
+        // this only when the stream itself was sound.  It needn't have read
+        // all of what follows.
+        if is_garbage(said) {
+            if !self.more_is_fine {
+                return Err(format!("other data follow what {name} unpacked"));
+            }
+            self.tail.other = true;
+            return Ok(());
+        }
+        if !read_all {
+            return Err(format!("{name} didn't read all of it"));
+        }
+        Ok(())
     }
 
     /// Ends the program and waits, so that neither it nor a thread is left.
@@ -136,13 +163,20 @@ impl Child {
     }
 }
 
-fn is_garbage(said: &[u8]) -> bool {
-    said.windows(16).any(|w| w == b"trailing garbage")
+/// Ends a program that was started in vain.
+fn end(process: &mut process::Child) {
+    let _ = process.kill();
+    let _ = process.wait();
 }
 
-fn end(p: &mut process::Child) {
-    let _ = p.kill();
-    let _ = p.wait();
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn is_garbage(said: &[u8]) -> bool {
+    said.windows(16).any(|w| w == b"trailing garbage")
 }
 
 fn feed(mut from: Range, mut to: ChildStdin) -> io::Result<bool> {
@@ -232,12 +266,6 @@ impl Unpack for Child {
             Some(text) => Err(text),
             None => Ok(self.tail),
         }
-    }
-}
-
-impl Drop for Child {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 

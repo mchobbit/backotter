@@ -1,0 +1,329 @@
+# AV Linux: should BackOtter support it? (study)
+
+2026-12-28. A study only: no code was changed, no image was downloaded and
+nothing was run. The user hasn't decided whether to support AV Linux.
+
+**Recommendation: rely on the Debian 13 row, as MX Linux and antiX do, and
+check that this is right. Don't add a row, a farm guest or a laptop run.**
+bko-holt very probably accepts AV Linux today, because AV Linux is MX Linux
+with other programs and another kernel, and MX's os-release is Debian 13's.
+Nobody has looked at an AV Linux image to prove it. The check costs one
+download of 4.8 GiB, which needs the user's OK. After it, one HoltTest with a
+throwaway guest is worth its price, since it also covers the encrypted layout
+that MX's installer makes by default, which we have never tested.
+
+How sure each fact is:
+
+- **Read:** read at the source on 2026-12-28.
+- **Search:** seen only in a search engine's extract. The page itself refuses
+  automated reading (MX's forum, DistroWatch).
+- **Inferred:** follows from MX's code or image, not seen on AV Linux.
+- **Not confirmed:** we don't know.
+
+## 1. Facts
+
+### The project
+
+| What | Finding | How sure, source |
+|---|---|---|
+| Base | MX Linux 25 on Debian 13 "trixie" | Read: [A] |
+| Maker | One person, Glen MacArthur ("GMaq"), who calls it "a spare time project", kept up since 2008. Members of the MX team help | Read: [A], [R25] |
+| Editions | One image, 64-bit only. A sister system, **MX Moksha**, has the same maker, base, kernel and tools, and a smaller set of programs. The XLibre builds of 25.2 were stopped | Read: [A], [R253] |
+| Releases | 25 on 2025-11-27, 25.1 on 2026-03-01, 25.2 on 2026-05-30, 25.3 on 2026-11-16. The image was replaced by 25.3.1 on 2026-12-04, with no announcement on the home page | Read: [R25], [R251], [R252], [R253], [D] |
+| Release model | Fixed, on Debian stable. Packages update through apt. 25.3's new desktop needs a full reinstall. 25 to 25.2 can add the new "Main" repository | Read: [R253] |
+| Older versions | 23 gets no further work from the maker | Read: [R25] |
+| Desktop | Since 25.3 Xfce starts by default and Enlightenment 0.28.0 is a choice at login (LightDM) | Read: [R253] |
+| Packages | apt and dpkg, from Debian, MX (with its "ahs" repository for new hardware) and, since 25.3, AV Linux's own repository. Also AppImages | Read: [A], [R253] |
+| Kernel | Liquorix 7.3.4 in 25.3: a low-latency kernel with `threadirqs`. It isn't Debian's, and isn't described as a PREEMPT_RT kernel | Read: [R253], [A] |
+| Network | ConnMan, not NetworkManager. The maker warns against installing NetworkManager | Read: [R253] |
+| Size | The Register measured about 11 GB installed for version 25, without the swap file. The image has grown since, from 4.12 GB to 5.17 GB | Read: [Reg], [D] |
+
+### How it identifies itself
+
+**Not confirmed: no source shows AV Linux's own os-release.** This is what
+points to Debian's text, unchanged:
+
+1. MX 25.4's image has Debian's own os-release: `ID=debian`,
+   `VERSION_ID="13"` (docs/design/mx.md, read from the image).
+2. AV Linux is made with MX's own tool, MX-Snapshot, or something like it
+   (inferred: its page advertises the tool for making your own version). For the
+   name of a system, that tool writes `/etc/lsb-release` and
+   `/etc/mx-version`. Its source has a step for each of them and none for
+   os-release [Snap].
+3. A user's system report from version 25 RC1 gives the system as
+   `AVL_MXe-25_RC1_x64` and its base as "Debian GNU/Linux 13 (trixie)"
+   (Search: MX's forum).
+
+| File | Expected content | How sure |
+|---|---|---|
+| `/etc/os-release` | Debian 13's, unchanged | Inferred |
+| `/etc/lsb-release` | A name of AV Linux's own, perhaps `DISTRIB_ID=AVL_MXe`, as in the image's name | Inferred |
+| `/etc/mx-version` | Begins with `AVL_MXe-25` | Inferred from the report |
+
+`/etc/lsb-release` can't be trusted for the release number. When MX's package
+`mx-system` is updated it rewrites any `DISTRIB_RELEASE=25...` to MX's own
+number, now 25.4 [Sys]. If AV Linux installs that package (likely, not
+confirmed), its number would change to MX's.
+
+### The installer and what it makes
+
+AV Linux uses MX's installer (Read: [Reg], [R252]), which is minstall, from
+gazelle-installer. docs/design/mx.md describes it step by step. The layouts
+below come from its source, read at its newest commit of 2026-12-27 [Inst], and
+from mx.md. Which version is on AV Linux's image, and with which settings, is
+not confirmed.
+
+| Choice | Layout |
+|---|---|
+| Whole disk, UEFI (default) | GPT, a 256 MiB ESP, ext4 `/` with `/home` in it |
+| The same with "Encrypt" | The ESP, plain ext4 `/boot`, one LUKS2 volume with ext4 `/`. A second LUKS2 volume for `/home` only if the user moves the slider |
+| Custom | The user picks partitions: ext2, ext3, ext4, f2fs, jfs, xfs or btrfs |
+| btrfs | Only in a custom layout. The user adds each subvolume by hand, and the suggested names start with `@`. No snapshot tool is set up by the installer |
+| LVM | The installer has no way to make it |
+| Swap | A file, `/swap/swap`, and zram, or a swap partition in a custom layout |
+| Older PCs | GRUB for BIOS too |
+
+### Booting
+
+| What | Finding | How sure |
+|---|---|---|
+| Boot loader | Debian's GRUB, installed by minstall | Inferred |
+| EFI directory | **Not confirmed.** minstall names it after `ShortName` in its settings file, and the firmware's entry after `Name` [Inst]. MX's file has `MX` and `MX Linux` [Data]. A system based on MX is told to put its own copy in `/etc/gazelle-installer-data/`. So the directory is `EFI/MX` if AV Linux kept that value, else a name of its own | Not confirmed |
+| `EFI/debian` | minstall also copies `grub.cfg` there, with no loader beside it | Inferred |
+| Secure Boot | Must be off, very probably. MX's own editions with Liquorix don't support it, since that kernel isn't signed (Search: Linux Journal, MX's forum). AV Linux's pages don't mention it | Inferred |
+| Initramfs | initramfs-tools, as MX | Inferred |
+| Init | **systemd** by default, "on the live session and subsequent installs" (the maker's words for version 25, quoted by The Register) | Read: [Reg] |
+| sysvinit as a second choice | MX offers both on one image again since 25.1. Whether AV Linux 25.3.1 does is not confirmed | Not confirmed |
+
+### The image, if the user approves the download
+
+| | |
+|---|---|
+| Name | `AVL_MXe-25.3.1-E-XFCE4_x64.iso` |
+| Size | 5,166,333,952 bytes (4.8 GiB) |
+| Official source | https://downloads.bandshed.net/AVL_MXe_25/ |
+| sha256, as published beside it | `d53ee20c9b38c270080823f3463b8cd12043baa0745fd2ac82e1dd25aae30498` |
+| Signature | A `.sig` file beside it. Key `5DBC090C710C87B3`, from keyserver.ubuntu.com, as the project's page says |
+
+Neither the checksum nor the signature was checked, as there is no file to
+check. The key's number and the image come from the same person's servers, so the
+signature shows that the maker's key signed it, not who the maker is.
+
+## 2. What bko-holt does with it today
+
+**If its os-release is Debian 13's, bko-holt accepts it as "Debian 13".**
+`check_supported()` in `holt/src/osrel.rs` looks at `ID` and the first number
+of `VERSION_ID`, and `SUPPORTED` has `("debian", "13", "Debian 13")`. It doesn't
+read `/etc/lsb-release` or `/etc/mx-version`. A comment on that row already says
+that antiX 26 and VitruvianOS come in the same way.
+
+If its os-release says anything else, bko-holt refuses it at the dump, before
+anything is backed up or erased. That is safe, and a row would then be needed.
+
+**The code doesn't tell MX apart either.** There is no "is this MX" test. The
+names `MX` and `antiX` appear in `holt/src/load/commands.rs` in two places:
+
+- a comment on `VENDOR_EFI_DIRS`, saying why `EFI/MX` isn't in that list of
+  other systems' directories;
+- the list in `maybe_vitruvian`, which stops a warning about VitruvianOS. It
+  looks only at a `GRUB_DISTRIBUTOR` written out as plain text. MX computes
+  that value from `/etc/lsb-release`, so the list has no effect on MX, nor on
+  AV Linux if it kept MX's file.
+
+So AV Linux loses nothing by not carrying MX's names.
+
+### Is accepting it correct?
+
+Reading the code says yes, for an ordinary install:
+
+| Part | What load does | Risk for AV Linux |
+|---|---|---|
+| EFI directory | Uses the one in the firmware's boot entry, else the one on the ESP that holds a loader. Any name works | Low. A test already has a made-up name (`mine`) for Ubuntu, and `MX` for Debian. None has a made-up name for Debian |
+| `EFI/debian` with only `grub.cfg` | Not counted as a loader directory | Low: MX has the same and passed |
+| Initramfs | `update-initramfs -u -k all` in the restored system | Low, but never run with a Liquorix kernel |
+| Init | Debian's path. Debian's own guests have systemd | Low |
+| ext4, LUKS2, `/swap/swap`, zram | As on MX | Low |
+| Secure Boot | Restores shim and GRUB. It doesn't sign a kernel | None new: AV Linux doesn't start with Secure Boot on, before or after |
+| Messages | Call the system "Debian 13" | Could confuse a user. Nothing breaks |
+
+### What is tested, and what isn't
+
+Tested on MX, all PASS or accepted by the user:
+
+- The farm guest `mx25`: MX 25.3 on a BIOS disk, sysvinit, no encryption.
+- BackShot1 with MX 25.3 (2026-11-21) and 25.4 (2026-12-25): UEFI, sysvinit,
+  **two** LUKS volumes.
+- HoltTest1 of the private guest `mx254luks`, with the same layout.
+
+Not tested, on MX or AV Linux:
+
+- A Liquorix kernel. Nothing in the repository mentions one.
+- An MX system with systemd as its init.
+- The installer's own encrypted default, with **one** LUKS volume. mx.md says so.
+
+### Two weak points on a disk shared with another system
+
+Found by reading the code, not by a test. **Both concern MX as much as AV
+Linux.** They come from one cause: the only name load knows for these systems is
+`debian`.
+
+1. **Started from another system's boot menu.** Say Ubuntu's boot entry
+   started the computer and its menu listed AV Linux. `own_efi_dirs` finds no
+   directory called `debian` with a loader, so it takes the entry's directory
+   as this system's own. load would then write AV Linux's GRUB into
+   `EFI/ubuntu`.
+2. **No boot entry, and a real Debian on the same ESP.** `esp_bootloader_id`
+   then picks `EFI/debian`, which is the other system's.
+
+Both need two Linux systems on one ESP. With only Windows beside it, the entry
+that started AV Linux is its own, and it is used. This is work of its own, not
+part of supporting AV Linux.
+
+## 3. Benefits and drawbacks
+
+**Benefits**
+
+- People who make music and video have large, costly-to-rebuild systems: many
+  plugins, settings and projects. They gain from a whole-machine backup.
+- It is on the user's list from DistroWatch's top 100. Its exact place is
+  not confirmed: extracts of its page from 2026-05-31 give figures that
+  disagree. DistroWatch counts visits to its own pages, not users.
+- The check also tells us about **MX's** AHS edition, which has a Liquorix
+  kernel as well, and about MX with systemd and MX's encrypted default. MX has
+  many more users than AV Linux. MX Moksha comes along for nothing.
+
+**Drawbacks**
+
+- **One maintainer, in spare time.** He writes that 25.3 was delayed by events in
+  his family. If he stops, there is no AV Linux.
+- **Deep changes in small releases.** 25.3 changed the default desktop, renamed
+  dozens of packages and added a repository. Little of that touches booting.
+- **Trust.** The image, its checksum and the repository are on one person's
+  server, and some packages are built by him. The image includes a demo of a
+  commercial program (Reaper). Nothing suspicious was found. Treat the image as
+  any third party's: test guests only, and don't publish copies of it.
+- **It teaches little that is new.** Beyond the three gaps above, a restore of AV
+  Linux is a restore of MX with more files.
+
+## 4. Costs
+
+What similar systems took, from their documents and the repository's history:
+
+| System | What it took |
+|---|---|
+| MX 25.4 | 2 days (24 and 25 December). About 4,800 added lines in the files named after it: scripts, tests and document. `holt/src` needed no change to accept it. One later change, to three file modes, helps every system |
+| antiX 26 | A comment on the Debian 13 row, one scenario (`scenarios/antix.rs`), a bootstrap and a document of 558 lines |
+| LMDE 7 | 2 days (26 and 27 December): a row, a bootstrap of 1,003 lines, its rehearsal, a guest and a laptop run |
+| Peppermint, Sparky | A row, a registered guest, a bootstrap of about 1,150 lines each, and a laptop run |
+
+Estimates for AV Linux. MX's numbers are scaled up, because AV Linux takes
+about 11 GB or more where the MX guest's disk is 8.2 GiB:
+
+| | Check the image | + one private HoltTest | + a farm guest | + a laptop run (BackShot1) |
+|---|---|---|---|---|
+| Code in `holt/src` | A comment | The same, and a small scenario | The same | The same |
+| Scripts and tests | None | 200 to 500 lines, by making MX's scripts take a second image | 100 to 300 more | 200 to 600 more, mostly rules for files that change at each login |
+| Farm disk | 5 GiB for the image | 13 to 18 GiB more, deleted afterwards | 13 to 18 GiB for good, on each host that has it | None |
+| Farm time | Minutes | About 1 hour in all, reruns included. One HoltTest is 10 to 15 minutes | About 30 guest-minutes in each full run (MX: 19) | About 1 hour on a testbed |
+| RAM disk | None | 18 to 26 GiB at the peak. MX's took 15.8, LMDE's 11.6. Too much for a small host, perhaps | The same | None |
+| Working time (a Claude session, waits included) | Under an hour | About half a day | 1 day | 1 to 2 days, and someone at the machine |
+| Upkeep a year | Almost none: read the image again at each new Debian base | The same | 4 image updates or so, and failures to look into | The same, and a rerun now and then |
+
+**When Debian 14 is stable**, AV Linux will move to it, by its own time. MX's
+and AV Linux's os-release will then say 14. bko-holt has no row for
+`VERSION_ID` 14 yet: it takes Debian 14 only while it is in testing. So this
+work comes with Debian's and MX's, and costs AV Linux nothing extra.
+
+## 5. Approaches
+
+| | For | Against |
+|---|---|---|
+| **A. Say nothing** | Free | bko-holt accepts a system that nobody has looked at. That is today's state |
+| **B. Refuse it** (by its name in lsb-release) | Honest if we never test it | Needs new code to refuse something that very probably works. antiX and MX are accepted on the same terms |
+| **C. Rely on Debian 13's row, check the image, write it down** | Turns "very probably" into a fact, for one download | Proves nothing about a restore |
+| **D. C, then one private HoltTest** (recommended) | Proves a restore boots, with the three things never tested on MX | About half a day. The user must approve the restore's comparison |
+| **E. D, and a registered guest** | Finds later faults | About 30 guest-minutes in each full run, for little that `mx25` doesn't show |
+| **F. Full support, with BackShot1** | The full gate of docs/os-branches.md | 1 to 2 days and a testbed, for a system whose parent passed twice |
+
+"A row only" isn't a choice of its own. bko-holt looks at `ID` and
+`VERSION_ID`, and Debian 13's row already has AV Linux's. A row would be needed
+only if the image shows another os-release.
+
+### Recommendation: D, stopping after C if the user prefers
+
+- It answers the question that matters: is what bko-holt already does right?
+- The parent has passed two laptop runs, so another adds little.
+- The test isn't spent on AV Linux alone. It covers MX's encrypted default.
+- "Accepted as Debian 13, one restore tested" is then what we may claim. "Supported"
+  in the sense of docs/os-branches.md also needs the laptop run.
+
+### Steps, in order
+
+1. The user approves the download. Fetch the image, and check its size, sha256
+   and signature.
+2. Read it without starting it, as was done for MX: `os-release`, `lsb-release`,
+   `mx-version`, minstall's version and settings (`ShortName` above all), the
+   init, the kernel and its initramfs, `/etc/default/grub`, and shim. Write the
+   results in this document.
+3. **Decide by the os-release.** Debian 13's: go on, no row. Anything else: stop
+   and ask, since a row makes it a new system with the full gate.
+4. Add AV Linux to the comment on the Debian 13 row. Add a small unit test: a
+   `debian` whose loader is in AV Linux's directory gets GRUB there.
+5. Build a private guest from the image: UEFI, systemd, Liquorix, "Encrypt"
+   ticked and nothing else changed. Don't register it.
+6. Run HoltTest1 on it. Show the user the comparison.
+7. Record the result here, and delete the guest and the image.
+
+If step 6 finds a fault in load, it is probably MX's fault too, and is fixed
+there.
+
+### Decisions for the user
+
+1. **May we download the image** (4.8 GiB, details above)? Without it, stop here:
+   the document stands and nothing changes.
+2. **How far: C or D?** D is recommended.
+3. **What do we call it in public?** Proposed: "AV Linux 25 works as Debian 13",
+   and not in the list of supported systems, unless it passes BackShot1.
+4. **Fix the two weak points on a shared ESP?** They concern MX, which we do
+   support. A fix changes what a restore writes, so it needs the user's approval
+   and a comparison. The first step would be a test that shows them.
+
+## Not confirmed
+
+1. AV Linux's os-release, lsb-release and `/etc/mx-version`.
+2. The name of its directory under `EFI/`, and of its boot entry.
+3. Whether sysvinit is on the image as a second choice.
+4. Whether shim and the signed GRUB are on it, and how it behaves with Secure
+   Boot on.
+5. minstall's version and AV Linux's settings for it, encryption included.
+6. The installed size of 25.3.1.
+7. Its place on DistroWatch, and how many people use it.
+
+## Sources
+
+All read on 2026-12-28.
+
+- [A] AV Linux's page: https://www.bandshed.net/avlinux/
+- [D] The download directory, its `.sha256` file and the image's size as the
+  server gives it: https://downloads.bandshed.net/AVL_MXe_25/
+- [R25], [R251], [R252], [R253] The release announcements:
+  https://www.bandshed.net/2025/11/27/av-linux-and-mx-moksha-25-released/,
+  https://www.bandshed.net/2026/03/01/av-linux-and-mx-moksha-25-1-released/,
+  https://www.bandshed.net/2026/05/30/av-linux-and-mx-moksha-25-2-released/,
+  https://www.bandshed.net/2026/11/16/av-linux-and-mx-moksha-25-3-released/
+- [Reg] The Register's review of version 25, 2025-12-02:
+  https://www.theregister.com/2025/12/02/av_linux_25/
+- [Inst] The installer's source, `bootman.cpp`, `partman.cpp`, `autopart.cpp`
+  and `minstall.cpp`, at commit `6f5ed8cd7891` (2026-12-27):
+  https://github.com/gazelle-installer/gazelle-installer
+- [Data] MX's settings for it, `installer.conf`, 26.12.01mx25 (2026-12-07):
+  https://github.com/MX-Linux/gazelle-installer-data-mx
+- [Snap] MX-Snapshot's source, `settings.cpp` and `work.cpp`:
+  https://github.com/MX-Linux/mx-snapshot
+- [Sys] `debian/postinst` of mx-system: https://github.com/MX-Linux/mx-system
+- Search extracts only: MX's forum (threads 85942 and 84634), DistroWatch's
+  page for AV Linux, Linux Journal on MX 25
+  (https://www.linuxjournal.com/content/mx-linux-25-infinity-arrives-debian-13-trixie-base-modern-tools-fresh-installer).
+- In this repository: docs/design/mx.md, antix.md, lmde.md, peppermint.md,
+  sparky.md, docs/os-branches.md, `holt/src/osrel.rs`,
+  `holt/src/load/commands.rs` and its tests, `testvm/test2/estimates.tsv`.

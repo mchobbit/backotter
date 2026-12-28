@@ -403,21 +403,13 @@ impl Reader {
     /// The next word as it is written, its quotes with it; the commands of
     /// its `$(...)`s are read.
     fn word(&mut self) -> String {
+        // autorewritten
         let from = self.at;
         while self.at < self.text.len() {
             match self.peek(0) {
                 ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => break,
                 '\'' => self.single(),
-                '"' => {
-                    self.at += 1;
-                    while self.at < self.text.len() && self.peek(0) != '"' {
-                        if self.on("$'") {
-                            self.at += 1;
-                        }
-                        self.expansion();
-                    }
-                    self.at += 1;
-                }
+                '"' => self.double(),
                 _ => self.expansion(),
             }
         }
@@ -425,56 +417,66 @@ impl Reader {
         if self.at == from {
             self.at += 1;
         }
-        self.text[from.min(self.text.len())..self.at.min(self.text.len())]
-            .iter()
-            .collect()
+        self.text.iter().take(self.at).skip(from).collect()
     }
 
     /// Past a '...'.
     fn single(&mut self) {
         self.at += 1;
-        while self.at < self.text.len() && self.peek(0) != '\'' {
+        while self.before("'") {
             self.at += 1;
         }
         self.at += 1;
     }
 
-    /// Past one character, an escaped one, or a whole `$(...)`, `$((...))`,
-    /// `${...}` or `$'...'`.
+    /// Past a "...", where a `'` is a character like any other.
+    fn double(&mut self) {
+        self.at += 1;
+        while self.before("\"") {
+            self.expansion();
+        }
+        self.at += 1;
+    }
+
+    /// Past one character, an escaped one, or a whole `$(...)`, `$((...))` or
+    /// `${...}`.  (A `$'...'` is a `$` with a '...' behind it.)
     fn expansion(&mut self) {
-        if self.on("\\") {
-            self.at += 2;
-        } else if self.on("$((") {
-            let mut depth = 0;
-            self.at += 1;
-            while self.at < self.text.len() {
-                match self.peek(0) {
-                    '(' => depth += 1,
-                    ')' => depth -= 1,
-                    _ => {}
+        // autorewritten
+        match (self.peek(0), self.peek(1)) {
+            ('\\', _) => self.at += 2,
+            ('$', '(') if self.peek(2) == '(' => {
+                self.at += 3;
+                self.arithmetic();
+            }
+            ('$', '(') => {
+                self.at += 2;
+                self.list();
+            }
+            ('$', '{') => {
+                self.at += 2;
+                while self.before("}") {
+                    // A `"` is a character like any other here.
+                    match self.peek(0) {
+                        '\'' => self.single(),
+                        _ => self.expansion(),
+                    }
                 }
                 self.at += 1;
-                if depth == 0 {
-                    break;
-                }
             }
-        } else if self.on("$(") {
-            self.at += 2;
-            self.list();
-        } else if self.on("${") {
-            self.at += 2;
-            while self.at < self.text.len() && self.peek(0) != '}' {
-                match self.peek(0) {
-                    '"' => self.at += 1,
-                    '\'' => self.single(),
-                    _ => self.expansion(),
-                }
+            _ => self.at += 1,
+        }
+    }
+
+    /// Past the rest of a `$((...))`: its brackets are counted, no more.
+    fn arithmetic(&mut self) {
+        // autorewritten
+        let mut open = 2;
+        while open > 0 && self.at < self.text.len() {
+            match self.peek(0) {
+                '(' => open += 1,
+                ')' => open -= 1,
+                _ => {}
             }
-            self.at += 1;
-        } else if self.on("$'") {
-            self.at += 1;
-            self.single();
-        } else {
             self.at += 1;
         }
     }
@@ -482,25 +484,27 @@ impl Reader {
 
 /// Whether W is `NAME=...`.
 fn assignment(w: &str) -> bool {
-    w.split_once('=').is_some_and(|(n, _)| {
-        !n.is_empty()
-            && !n.starts_with(|c: char| c.is_ascii_digit())
-            && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    w.split_once('=').is_some_and(|(name, _)| {
+        !name.starts_with(|c: char| c.is_ascii_digit())
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     })
 }
 
 /// The word W as the shell passes it on, its quotes gone; None when that
 /// depends on a variable or a command.
 fn literal(w: &str) -> Option<String> {
+    // autorewritten
     let mut out = String::new();
-    let (mut single, mut double, mut cs) = (false, false, w.chars());
-    while let Some(c) = cs.next() {
+    let (mut single, mut double) = (false, false);
+    let mut chars = w.chars();
+    while let Some(c) = chars.next() {
         match c {
             '\'' if !double => single = !single,
             _ if single => out.push(c),
-            '$' | '`' => return None,
             '"' => double = !double,
-            '\\' => out.extend(cs.next()),
+            '$' | '`' => return None,
+            '\\' => out.extend(chars.next()),
             _ => out.push(c),
         }
     }

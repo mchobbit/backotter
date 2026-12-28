@@ -86,6 +86,7 @@ const NAMES: [(&str, u8); 11] = [
 /// There is text and not one block in it.  What is wrong in a block is that
 /// disk's `fault`.
 pub fn parse(text: &[u8]) -> Result<Vec<Disk>, NotUnderstood> {
+    // autoreviewed: original kept
     let mut blocks: Vec<Block> = Vec::new();
     let mut stray = None;
     for l in lines(WHAT, text) {
@@ -132,6 +133,7 @@ pub fn parse(text: &[u8]) -> Result<Vec<Disk>, NotUnderstood> {
 /// What fdisk remarks on, or can't open, without harm to what it lists.
 /// Some of it comes before the block it is about.
 fn harmless(line: &str) -> bool {
+    // autoreviewed: original kept
     let between = |a: &str, b: &str| line.starts_with(a) && line.trim_end_matches('.').ends_with(b);
     line.trim().is_empty()
         || between("Partition ", " does not start on physical sector boundary")
@@ -480,56 +482,60 @@ impl Disk {
     }
 }
 
+/// Fills SLOT; `None` if it was full, and then it stays as it is.
 fn set<T>(slot: &mut Option<T>, value: T) -> Option<()> {
     slot.is_none().then(|| *slot = Some(value))
 }
 
+/// Marks as SEEN; `None` if it was already.
 fn first(seen: &mut bool) -> Option<()> {
     (!std::mem::replace(seen, true)).then_some(())
 }
 
 /// Takes the next word off REST.
 fn word<'a>(rest: &mut &'a str) -> Option<&'a str> {
-    let line = rest.trim_start();
-    let end = line.find(char::is_whitespace).unwrap_or(line.len());
-    let (w, more) = line.split_at(end);
-    *rest = more;
-    (!w.is_empty()).then_some(w)
+    let word = rest.split_whitespace().next()?;
+    *rest = &rest.trim_start()[word.len()..];
+    Some(word)
 }
 
 /// Digits alone: `parse` would take a `+`.
 fn number(text: &str) -> Option<u64> {
-    let digits = text.bytes().all(|b| b.is_ascii_digit());
-    digits.then(|| text.parse().ok()).flatten()
+    text.parse().ok().filter(|_| !text.starts_with('+'))
 }
 
 /// The number of DEVICE on DISK: `/dev/vda1`, `/dev/nvme0n1p1`, or
 /// `/dev/mapper/mpatha-part1`.
 fn part_number(disk: &str, device: &str) -> Option<u32> {
+    // autorewritten
     let rest = device.strip_prefix(disk)?;
-    let digits = match rest
+    let marked = rest
         .strip_prefix("-part")
-        .or_else(|| rest.strip_prefix('p'))
-    {
-        Some(d) => d,
+        .or_else(|| rest.strip_prefix('p'));
+    let digits = match marked {
+        Some(digits) => digits,
+        // `/dev/loop12` is a disk, not the second on `/dev/loop1`.
         None if disk.ends_with(|c: char| c.is_ascii_digit()) => return None,
         None => rest,
     };
-    let n = u32::try_from(number(digits)?).ok()?;
-    (n > 0 && !digits.starts_with('0')).then_some(n)
+    if digits.starts_with('0') {
+        return None;
+    }
+    number(digits)?.try_into().ok()
 }
 
+/// `C5BE81EF-8E9D-438C-9181-C1B34BC9FE16`, in lower case.
 fn guid(text: &str) -> Option<String> {
     let groups = text.split('-').map(str::len);
-    let hex = |b: u8| b.is_ascii_hexdigit() || b == b'-';
-    (groups.eq([8, 4, 4, 4, 12]) && text.bytes().all(hex)).then(|| text.to_ascii_lowercase())
+    let hex = text.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    (hex && groups.eq([8, 4, 4, 4, 12])).then(|| text.to_ascii_lowercase())
 }
 
-/// `0x6fbfc5db`, always with all its digits.
+/// `0x6fbfc5db`, always with all its digits: these alone, in lower case.
 fn signature(text: &str) -> Option<String> {
-    let hex = text.strip_prefix("0x")?;
-    let whole = hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit());
-    whole.then(|| hex.to_ascii_lowercase())
+    let digits = text.strip_prefix("0x")?;
+    let hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
+    (hex && digits.len() == 8).then(|| digits.to_ascii_lowercase())
 }
 
 #[cfg(test)]

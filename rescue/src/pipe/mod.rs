@@ -32,7 +32,7 @@ use crate::json::Obj;
 use crate::secret::Secret;
 use crate::term::keys::Key;
 use crate::text::Clean;
-use crate::ui::{self, Act, Answer, Button, Chosen, Tick, Ui, INPUT_MAX};
+use crate::ui::{self, Act, Answer, Button, Chosen, INPUT_MAX, Tick, Ui};
 
 use flat::{Flat, Item, Val};
 use wire::{Got, Line, LineBuf, Wire};
@@ -81,6 +81,19 @@ pub enum Said {
     Button(usize),
 }
 
+impl Said {
+    /// Back, Shell and a button, as they are; an OK is what the dialog's
+    /// own `ok` makes of its payload.
+    fn step<T>(self, ok: impl FnOnce() -> Step<T>) -> Step<T> {
+        match self {
+            Said::Ok => ok(),
+            Said::Back => Step::Answer(Answer::Back),
+            Said::Shell => Step::Answer(Answer::Shell),
+            Said::Button(n) => Step::Answer(Answer::Button(n)),
+        }
+    }
+}
+
 /// What a dialog makes of an answer.
 pub enum Step<T> {
     Answer(Answer<T>),
@@ -90,33 +103,25 @@ pub enum Step<T> {
     Bad(&'static str),
 }
 
-impl<T> Step<T> {
-    /// Back, Shell and a button, as they are; `Ok` is the dialog's own.
-    fn other(s: Said) -> Step<T> {
-        Step::Answer(match s {
-            Said::Back => Answer::Back,
-            Said::Shell => Answer::Shell,
-            Said::Button(n) => Answer::Button(n),
-            // Never called for Ok.
-            Said::Ok => Answer::Quit,
-        })
-    }
-}
-
 /// The answers a dialog takes, from its buttons.
 #[derive(Clone, Debug, Default)]
 struct Rules {
     ok: bool,
     back: bool,
     shell: bool,
+    /// The numbers of its other buttons.
     others: Vec<usize>,
     /// A live radio's rows: `moved` takes 0 to this - 1.
     moved: usize,
 }
 
 impl Rules {
+    /// OK with or without a button for it: Enter on the body is an OK too.
     fn of(buttons: &[Button]) -> Rules {
-        let mut r = Rules { ok: true, ..Rules::default() };
+        let mut r = Rules {
+            ok: true,
+            ..Rules::default()
+        };
         r.add(buttons);
         r
     }
@@ -136,10 +141,67 @@ impl Rules {
 /// What the line buffer had next.
 enum Ev {
     Line(Flat),
+    /// A line that is no answer at all, and why.
     Fault(String),
     Timeout,
     Eof,
     Signal,
+}
+
+/// What a line means for the dialog that is up.
+enum Meaning {
+    /// The GUI is going away.
+    Quit,
+    /// For this earlier dialog, which has ended.
+    Stale(u64),
+    /// A live radio's focus is on this row.
+    Moved(usize),
+    Said(Said),
+}
+
+impl Meaning {
+    /// Of `fl` for dialog `id`, or the fault in it.
+    fn of(fl: &Flat, id: u64, r: &Rules) -> Result<Meaning, &'static str> {
+        // autorewritten
+        let answer = match fl.get("answer") {
+            None => None,
+            Some(Val::Str(s)) => Some(s.as_str()),
+            Some(_) => return Err("bad field answer"),
+        };
+        // Taken whatever its id.
+        if answer == Some("quit") {
+            return Ok(Meaning::Quit);
+        }
+        let Some(got) = fl.int("id").and_then(|n| u64::try_from(n).ok()) else {
+            return Err("bad field id");
+        };
+        if got < id {
+            return Ok(Meaning::Stale(got));
+        }
+        if got > id {
+            return Err("wrong id");
+        }
+        let Some(answer) = answer else {
+            return match pick(fl.get("moved"), r.moved) {
+                Some(Some(row)) => Ok(Meaning::Moved(row)),
+                _ if fl.has("moved") => Err("bad field moved"),
+                _ => Err("bad field answer"),
+            };
+        };
+        let said = match answer {
+            "ok" if r.ok => Said::Ok,
+            "back" if r.back => Said::Back,
+            "shell" if r.shell => Said::Shell,
+            // This dialog has no button for it.
+            "ok" | "back" | "shell" => return Err("bad field answer"),
+            "button" => match fl.int("n").and_then(|n| usize::try_from(n).ok()) {
+                Some(n) if r.others.contains(&n) => Said::Button(n),
+                _ => return Err("bad field n"),
+            },
+            _ => return Err("unknown answer"),
+        };
+        Ok(Meaning::Said(said))
+    }
 }
 
 pub struct Pipe<W: Wire> {
@@ -147,47 +209,20 @@ pub struct Pipe<W: Wire> {
     buf: LineBuf,
     /// The last id given.
     id: u64,
+    /// Faults since the last good answer.
     faults: u32,
     end: Option<End>,
 }
 
-/// Without controls, as the full screen's field drops them.
-fn no_controls(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
-}
-
-/// A list of strings (`typed`), each without controls and at most
-/// INPUT_MAX characters, `n` of them.
-fn strings(v: Option<&Val>, n: usize) -> Option<Vec<String>> {
-    let Some(Val::Arr(items)) = v else { return None };
-    if items.len() != n {
-        return None;
-    }
-    let mut out = Vec::with_capacity(n);
-    for i in items {
-        let Item::Str(s) = i else { return None };
-        let s = no_controls(s);
-        if s.chars().count() > INPUT_MAX {
-            return None;
-        }
-        out.push(s);
-    }
-    Some(out)
-}
-
-/// A row of `n`: Some(Some(row)), Some(None) for null, None for anything
-/// else.
-fn pick(v: Option<&Val>, n: usize) -> Option<Option<usize>> {
-    match v {
-        Some(Val::Null) => Some(None),
-        Some(Val::Int(i)) => usize::try_from(*i).ok().filter(|&i| i < n).map(Some),
-        _ => None,
-    }
-}
-
 impl<W: Wire> Pipe<W> {
     pub fn new(wire: W) -> Pipe<W> {
-        Pipe { wire, buf: LineBuf::new(), id: 0, faults: 0, end: None }
+        Pipe {
+            wire,
+            buf: LineBuf::new(),
+            id: 0,
+            faults: 0,
+            end: None,
+        }
     }
 
     pub fn end(&self) -> Option<End> {
@@ -205,47 +240,33 @@ impl<W: Wire> Pipe<W> {
     }
 
     /// Write one message; false (and the pipe ended) when it can't be.
+    /// Only a failed write stops the next one: a bye still goes out after
+    /// a quit, an EOF or a signal.
     pub fn send(&mut self, o: Obj) -> bool {
         if self.end == Some(End::Epipe) {
             return false;
         }
-        let l = enc::line(o);
-        match self.wire.write_line(l.as_bytes()) {
-            Ok(()) => true,
-            Err(_) => {
-                self.end = Some(End::Epipe);
-                false
-            }
+        let sent = self.wire.write_line(enc::line(o).as_bytes()).is_ok();
+        if !sent {
+            self.end = Some(End::Epipe);
         }
+        sent
     }
 
     /// The next answer line, waiting at most `wait_ms` (None: until one
-    /// comes).
+    /// comes).  The wait is for the whole line, however slowly its bytes
+    /// come; a line already in the buffer is taken with no time left too.
     fn event(&mut self, wait_ms: Option<u64>) -> Ev {
+        // autorewritten
         let until = wait_ms.map(|w| self.wire.now_ms().saturating_add(w));
         loop {
-            match self.buf.line() {
-                Some(Line::TooLong) => return Ev::Fault("too long".to_string()),
-                Some(Line::Whole(n)) => {
-                    let r = flat::parse(self.buf.bytes(n));
-                    self.buf.consume(n + 1);
-                    return match r {
-                        Ok(f) => Ev::Line(f),
-                        Err(b) => Ev::Fault(b.why()),
-                    };
-                }
-                None => {}
+            if let Some(ev) = self.buffered() {
+                return ev;
             }
-            let left = match until {
-                None => None,
-                Some(u) => {
-                    let now = self.wire.now_ms();
-                    if now >= u {
-                        return Ev::Timeout;
-                    }
-                    Some(u - now)
-                }
-            };
+            let left = until.map(|u| u.saturating_sub(self.wire.now_ms()));
+            if left == Some(0) {
+                return Ev::Timeout;
+            }
             match self.buf.fill(&mut self.wire, left) {
                 Got::Data(_) | Got::Timeout => {}
                 Got::Eof => return Ev::Eof,
@@ -254,85 +275,84 @@ impl<W: Wire> Pipe<W> {
         }
     }
 
-    /// An `error` for dialog `id`; true when that was the last fault
-    /// allowed (`bye` sent, the pipe ended).
-    fn fault(&mut self, id: Option<u64>, why: &str) -> bool {
+    /// The whole line waiting in the buffer, if one is; wiped from there,
+    /// good or bad, before anything is made of it.
+    fn buffered(&mut self) -> Option<Ev> {
+        // autorewritten
+        let n = match self.buf.line()? {
+            Line::Whole(n) => n,
+            Line::TooLong => return Some(Ev::Fault("too long".to_string())),
+        };
+        let parsed = flat::parse(self.buf.bytes(n));
+        self.buf.consume(n + 1);
+        Some(match parsed {
+            Ok(fl) => Ev::Line(fl),
+            Err(bad) => Ev::Fault(bad.why()),
+        })
+    }
+
+    /// An `error` for dialog `id`, which waits on (None); or Quit, when
+    /// that was the last fault allowed (`bye` sent, the pipe ended) or the
+    /// GUI is gone.
+    fn fault<T>(&mut self, id: u64, why: &str) -> Option<Answer<T>> {
+        // autorewritten
         self.faults += 1;
-        self.wire.note(&format!("bko-rescue: --ui=pipe: an answer to dialog {} not taken: {why}", id.map_or("-".to_string(), |i| i.to_string())));
-        if !self.send(enc::error(id, why)) {
-            return true;
+        self.wire.note(&format!(
+            "bko-rescue: --ui=pipe: an answer to dialog {id} not taken: {why}"
+        ));
+        if !self.send(enc::error(Some(id), why)) {
+            return Some(Answer::Quit);
         }
-        if self.faults >= FAULTS_MAX {
-            self.send(enc::bye("faults", 3));
-            self.end = Some(End::Faults);
-            return true;
+        if self.faults < FAULTS_MAX {
+            return None;
         }
-        false
+        self.send(enc::bye("faults", 3));
+        Some(self.ended(End::Faults))
     }
 
-    fn bad<T>(&mut self, id: u64, why: &str) -> Option<Answer<T>> {
-        self.fault(Some(id), why).then_some(Answer::Quit)
-    }
-
-    /// EOF or a signal ends this dialog and the pipe.
+    /// The pipe ends, and this dialog with it.
     fn ended<T>(&mut self, e: End) -> Answer<T> {
-        if self.end.is_none() {
-            self.end = Some(e);
-        }
+        self.end = Some(e);
         Answer::Quit
     }
 
-    /// What an answer line means for dialog `id`: Some(answer) ends it,
-    /// None waits on.
+    /// What an event means for dialog `id`: Some(answer) ends it, None
+    /// waits on.  `f` is the dialog's own say on an answer it has a button
+    /// for.  Anything a person could have done resets the faults, a
+    /// refused answer too; a stale line leaves them as they are.
     fn route<T>(
         &mut self,
         id: u64,
-        mut fl: Flat,
+        ev: Ev,
         r: &Rules,
         moved: &mut Option<&mut dyn FnMut(usize)>,
         f: &mut dyn FnMut(Said, &mut Flat) -> Step<T>,
     ) -> Option<Answer<T>> {
-        let answer = match fl.get("answer") {
-            None => None,
-            Some(Val::Str(s)) => Some(s.clone()),
-            Some(_) => return self.bad(id, "bad field answer"),
+        // autorewritten
+        let mut fl = match ev {
+            Ev::Line(fl) => fl,
+            Ev::Fault(why) => return self.fault(id, &why),
+            Ev::Timeout => return None,
+            Ev::Eof => return Some(self.ended(End::Eof)),
+            Ev::Signal => return Some(self.ended(End::Signal)),
         };
-        if answer.as_deref() == Some("quit") {
-            self.end = Some(End::Quit);
-            return Some(Answer::Quit);
-        }
-        let got = match fl.int("id").and_then(|n| u64::try_from(n).ok()) {
-            Some(n) => n,
-            None => return self.bad(id, "bad field id"),
-        };
-        if got < id {
-            self.wire.note(&format!("bko-rescue: --ui=pipe: an answer to dialog {got}, which has ended, dropped"));
-            return None;
-        }
-        if got > id {
-            return self.bad(id, "wrong id");
-        }
-        let said = match answer.as_deref() {
-            None => {
-                return match (fl.get("moved"), moved.as_mut()) {
-                    (Some(Val::Int(n)), Some(m)) if usize::try_from(*n).is_ok_and(|n| n < r.moved) => {
-                        self.faults = 0;
-                        m(*n as usize);
-                        None
-                    }
-                    (Some(_), _) => self.bad(id, "bad field moved"),
-                    (None, _) => self.bad(id, "bad field answer"),
-                };
+        let said = match Meaning::of(&fl, id, r) {
+            Ok(Meaning::Said(said)) => said,
+            Ok(Meaning::Quit) => return Some(self.ended(End::Quit)),
+            Ok(Meaning::Stale(got)) => {
+                self.wire.note(&format!(
+                    "bko-rescue: --ui=pipe: an answer to dialog {got}, which has ended, dropped"
+                ));
+                return None;
             }
-            Some("ok") if r.ok => Said::Ok,
-            Some("back") if r.back => Said::Back,
-            Some("shell") if r.shell => Said::Shell,
-            Some("button") => match fl.int("n").and_then(|n| usize::try_from(n).ok()) {
-                Some(n) if r.others.contains(&n) => Said::Button(n),
-                _ => return self.bad(id, "bad field n"),
-            },
-            Some("ok" | "back" | "shell") => return self.bad(id, "bad field answer"),
-            Some(_) => return self.bad(id, "unknown answer"),
+            Ok(Meaning::Moved(row)) => {
+                self.faults = 0;
+                if let Some(moved) = moved {
+                    moved(row);
+                }
+                return None;
+            }
+            Err(why) => return self.fault(id, why),
         };
         match f(said, &mut fl) {
             Step::Answer(a) => {
@@ -341,13 +361,10 @@ impl<W: Wire> Pipe<W> {
             }
             Step::Refuse(notice) => {
                 self.faults = 0;
-                if self.send(enc::refused(id, &notice)) {
-                    None
-                } else {
-                    Some(Answer::Quit)
-                }
+                let sent = self.send(enc::refused(id, &notice));
+                (!sent).then_some(Answer::Quit)
             }
-            Step::Bad(field) => self.bad(id, &format!("bad field {field}")),
+            Step::Bad(field) => self.fault(id, &format!("bad field {field}")),
         }
     }
 
@@ -369,51 +386,43 @@ impl<W: Wire> Pipe<W> {
         mut moved: Option<&mut dyn FnMut(usize)>,
         f: &mut dyn FnMut(Said, &mut Flat) -> Step<T>,
     ) -> Answer<T> {
-        let Some(id) = self.open(make) else { return Answer::Quit };
+        // autorewritten
+        let Some(id) = self.open(make) else {
+            return Answer::Quit;
+        };
         loop {
-            match self.event(None) {
-                Ev::Line(fl) => {
-                    if let Some(a) = self.route(id, fl, &r, &mut moved, f) {
-                        return a;
-                    }
-                }
-                Ev::Fault(why) => {
-                    if self.fault(Some(id), &why) {
-                        return Answer::Quit;
-                    }
-                }
-                Ev::Timeout => {}
-                Ev::Eof => return self.ended(End::Eof),
-                Ev::Signal => return self.ended(End::Signal),
+            let ev = self.event(None);
+            if let Some(a) = self.route(id, ev, &r, &mut moved, f) {
+                return a;
             }
         }
     }
 
     /// The handshake: our hello, then the GUI's within HELLO_MS.
     pub fn hello(&mut self, dry_run: bool, version: &str, os: &str) -> Hello {
+        // autorewritten
         if !self.send(enc::hello(dry_run, version, os)) {
             return Hello::Failed;
         }
         // `event` waits for a whole line, or until HELLO_MS is up.
         let why = match self.event(Some(HELLO_MS)) {
+            Ev::Line(fl) if fl.str("type") != Some("hello") => "the GUI's first line isn't a hello",
+            Ev::Line(fl) if fl.int("bko_rescue_ui") != Some(enc::VERSION as i64) => {
+                "the GUI speaks another version"
+            }
+            Ev::Line(_) => return Hello::Ok,
+            Ev::Fault(_) => "the GUI's first line isn't a hello",
             Ev::Timeout => "no hello from the GUI in 10 s",
             Ev::Eof => "the GUI went before its hello",
             Ev::Signal => {
                 self.end = Some(End::Signal);
                 return Hello::Signal;
             }
-            Ev::Fault(_) => "the GUI's first line isn't a hello",
-            Ev::Line(fl) => {
-                if fl.str("type") != Some("hello") {
-                    "the GUI's first line isn't a hello"
-                } else if fl.int("bko_rescue_ui") != Some(enc::VERSION as i64) {
-                    "the GUI speaks another version"
-                } else {
-                    return Hello::Ok;
-                }
-            }
         };
-        self.wire.note(&format!("bko-rescue: --ui=pipe: {why}; this bko-rescue speaks version {}", enc::VERSION));
+        self.wire.note(&format!(
+            "bko-rescue: --ui=pipe: {why}; this bko-rescue speaks version {}",
+            enc::VERSION
+        ));
         self.send(enc::bye("version", 3));
         self.end = Some(End::Version);
         Hello::Failed
@@ -422,9 +431,14 @@ impl<W: Wire> Pipe<W> {
     /// The app asked for a shell: the GUI says there is none here and
     /// answers when the app may go on.  False: the pipe ended.
     pub fn shell(&mut self) -> bool {
-        let r = Rules { ok: true, back: true, shell: true, ..Rules::default() };
-        let a: Answer<()> = self.ask(enc::shell, r, None, &mut |_, _| Step::Answer(Answer::Ok(())));
-        a != Answer::Quit
+        let any = Rules {
+            ok: true,
+            back: true,
+            shell: true,
+            ..Rules::default()
+        };
+        let go_on = &mut |_: Said, _: &mut Flat| Step::Answer(Answer::Ok(()));
+        self.ask(enc::shell, any, None, go_on) != Answer::Quit
     }
 
     /// The last message.
@@ -433,36 +447,85 @@ impl<W: Wire> Pipe<W> {
     }
 }
 
+/// Without controls, as the full screen's field drops them.
+fn no_controls(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// A field's text without controls; None when that is still more than `max`
+/// characters.
+fn typed_text(s: &str, max: usize) -> Option<String> {
+    let text = no_controls(s);
+    (text.chars().count() <= max).then_some(text)
+}
+
+/// A list of strings (`typed`), each without controls and at most
+/// INPUT_MAX characters, `n` of them.
+fn strings(v: Option<&Val>, n: usize) -> Option<Vec<String>> {
+    // autorewritten
+    match v {
+        Some(Val::Arr(items)) if items.len() == n => items
+            .iter()
+            .map(|item| match item {
+                Item::Str(s) => typed_text(s, INPUT_MAX),
+                Item::Int(_) => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// A row of `n`: Some(Some(row)), Some(None) for null, None for anything
+/// else.
+fn pick(v: Option<&Val>, n: usize) -> Option<Option<usize>> {
+    match v {
+        Some(Val::Null) => Some(None),
+        Some(Val::Int(i)) => usize::try_from(*i).ok().filter(|&i| i < n).map(Some),
+        _ => None,
+    }
+}
+
 /// The twelve words typed into a `Words` widget, a word at a time, so its
 /// rules (completion, the list, what each refusal says) are the full
 /// screen's; but a refusal never names the letters typed (a recovery
 /// key's) or the words they could start.
 fn take_words(secrets: &[Secret]) -> Step<Secret> {
-    let mut w = crate::widgets::words::Words::new();
-    for (i, s) in secrets.iter().enumerate() {
-        if !s.expose().iter().all(u8::is_ascii_alphabetic) {
+    // autorewritten
+    use crate::bip39::{Typed, typed};
+
+    let mut words = crate::widgets::words::Words::new();
+    for (i, secret) in secrets.iter().enumerate() {
+        let letters = secret.expose();
+        if !letters.iter().all(u8::is_ascii_alphabetic) {
             return Step::Bad("secrets");
         }
-        if s.len() > WORD_MAX {
-            return Step::Refuse(Clean::ours(&format!("Word {} isn't one of the recovery words.", i + 1)));
+        // The widget would drop the letters past its longest word, and
+        // could then take what is left.
+        if letters.len() > WORD_MAX {
+            return Step::Refuse(Clean::ours(&format!(
+                "Word {} isn't one of the recovery words.",
+                i + 1
+            )));
         }
-        w.cur = i;
-        for &b in s.expose() {
-            w.key(Key::Char(char::from(b)));
+        words.cur = i;
+        for &b in letters {
+            words.key(Key::Char(char::from(b)));
         }
     }
     // Words::take names a part-typed word's letters and its completions;
     // under the pipe they would travel back in `refused`, so that refusal
     // is said here without them.  The first fault in word order, as take's.
     for i in 0..COUNT {
-        match crate::bip39::typed(w.word(i)) {
-            crate::bip39::Typed::Partial => return Step::Refuse(Clean::ours(&format!("Word {}: type more of it.", i + 1))),
-            crate::bip39::Typed::Empty | crate::bip39::Typed::Unknown => break,
-            _ => {}
+        match typed(words.word(i)) {
+            Typed::Whole(_) | Typed::Completes(_) => {}
+            Typed::Partial => {
+                return Step::Refuse(Clean::ours(&format!("Word {}: type more of it.", i + 1)));
+            }
+            Typed::Empty | Typed::Unknown => break,
         }
     }
-    match w.take() {
-        Ok(s) => Step::Answer(Answer::Ok(s)),
+    match words.take() {
+        Ok(key) => Step::Answer(Answer::Ok(key)),
         Err(why) => Step::Refuse(why),
     }
 }
@@ -470,9 +533,13 @@ fn take_words(secrets: &[Secret]) -> Step<Secret> {
 /// A secret past `secret::CAP`: refused, as the full screen's field stops
 /// taking characters there.
 fn over_cap() -> Clean {
-    Clean::ours(&format!("That is too long: at most {} bytes.", crate::secret::CAP))
+    Clean::ours(&format!(
+        "That is too long: at most {} bytes.",
+        crate::secret::CAP
+    ))
 }
 
+/// The answer's `secrets`, when there are `n` of them.
 fn secrets_of(fl: &mut Flat, n: usize) -> Option<Vec<Secret>> {
     match fl.take("secrets") {
         Some(Val::Secrets(v)) if v.len() == n => Some(v),
@@ -483,16 +550,17 @@ fn secrets_of(fl: &mut Flat, n: usize) -> Option<Vec<Secret>> {
 
 impl<W: Wire> Ui for Pipe<W> {
     fn menu(&mut self, d: &ui::Menu) -> Answer<usize> {
-        let n = d.items.len();
-        self.ask(|id| enc::menu(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match pick(fl.get("pick"), n) {
-                Some(Some(i)) => Step::Answer(Answer::Ok(i)),
+        // autorewritten
+        self.ask_ok(
+            |id| enc::menu(id, d),
+            Rules::of(&d.buttons),
+            |fl| match pick(fl.get("pick"), d.items.len()) {
+                Some(Some(row)) => taken(row),
                 // The full screen's OK with no row: Back.
                 Some(None) => Step::Answer(Answer::Back),
                 None => Step::Bad("pick"),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn radio(&mut self, d: &ui::Radio) -> Answer<usize> {
@@ -504,145 +572,125 @@ impl<W: Wire> Ui for Pipe<W> {
     }
 
     fn choose(&mut self, d: &ui::Choose) -> Answer<Chosen> {
-        let n = d.items.len();
-        self.ask(|id| enc::choose(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => {
-                if let Some(v) = fl.get("typed") {
-                    let Val::Str(t) = v else { return Step::Bad("typed") };
-                    let t = no_controls(t);
-                    if t.chars().count() > INPUT_MAX {
-                        return Step::Bad("typed");
-                    }
-                    if !t.trim().is_empty() {
-                        return Step::Answer(Answer::Ok(Chosen::Typed(t)));
+        // autorewritten
+        self.ask_ok(
+            |id| enc::choose(id, d),
+            Rules::of(&d.buttons),
+            |fl| {
+                // Typed text goes before the row, unless it is blank.
+                if let Some(typed) = fl.get("typed") {
+                    let text = match typed {
+                        Val::Str(s) => typed_text(s, INPUT_MAX),
+                        _ => None,
+                    };
+                    match text {
+                        None => return Step::Bad("typed"),
+                        Some(t) if !t.trim().is_empty() => return taken(Chosen::Typed(t)),
+                        Some(_) if !fl.has("pick") => return Step::Refuse(d.none.clone()),
+                        Some(_) => {}
                     }
                 }
-                match fl.get("pick") {
-                    None if fl.has("typed") => Step::Refuse(d.none.clone()),
-                    p => match pick(p, n) {
-                        Some(Some(i)) => Step::Answer(Answer::Ok(Chosen::Row(i))),
-                        Some(None) => Step::Refuse(d.none.clone()),
-                        None => Step::Bad("pick"),
-                    },
+                match pick(fl.get("pick"), d.items.len()) {
+                    Some(Some(row)) => taken(Chosen::Row(row)),
+                    Some(None) => Step::Refuse(d.none.clone()),
+                    None => Step::Bad("pick"),
                 }
-            }
-            s => Step::other(s),
-        })
+            },
+        )
     }
 
     fn input(&mut self, d: &ui::Input) -> Answer<String> {
+        // autorewritten
         let max = d.max.min(INPUT_MAX);
-        self.ask(|id| enc::input(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match fl.str("text").map(no_controls) {
-                Some(t) if t.chars().count() <= max => Step::Answer(Answer::Ok(t)),
-                _ => Step::Bad("text"),
+        self.ask_ok(
+            |id| enc::input(id, d),
+            Rules::of(&d.buttons),
+            |fl| match fl.str("text").and_then(|s| typed_text(s, max)) {
+                Some(text) => taken(text),
+                None => Step::Bad("text"),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn password(&mut self, d: &ui::Password) -> Answer<Secret> {
-        self.ask(|id| enc::password(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match fl.take("secret") {
-                Some(Val::Secret(s)) => Step::Answer(Answer::Ok(s)),
+        // autorewritten
+        self.ask_ok(
+            |id| enc::password(id, d),
+            Rules::of(&d.buttons),
+            |fl| match fl.take("secret") {
+                Some(Val::Secret(s)) => taken(s),
                 Some(Val::Over) => Step::Refuse(over_cap()),
                 _ => Step::Bad("secret"),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn yes_no(&mut self, d: &ui::Question) -> Answer<bool> {
-        self.ask(|id| enc::question(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match fl.bool("yes") {
-                Some(y) => Step::Answer(Answer::Ok(y)),
+        self.ask_ok(
+            |id| enc::question(id, d),
+            Rules::of(&d.buttons),
+            |fl| match fl.bool("yes") {
+                Some(yes) => taken(yes),
                 None => Step::Bad("yes"),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn message(&mut self, d: &ui::Message) -> Answer<()> {
-        let mut r = Rules::of(&d.buttons);
-        r.back |= d.esc_back;
-        self.ask(|id| enc::message(id, d), r, None, &mut |said, _| match said {
-            Said::Ok => Step::Answer(Answer::Ok(())),
-            s => Step::other(s),
-        })
+        let mut rules = Rules::of(&d.buttons);
+        rules.back |= d.esc_back;
+        self.ask_ok(|id| enc::message(id, d), rules, |_| taken(()))
     }
 
     fn view(&mut self, d: &ui::TextView) -> Answer<()> {
-        self.ask(|id| enc::view(id, d), Rules::of(&d.buttons), None, &mut |said, _| match said {
-            Said::Ok => Step::Answer(Answer::Ok(())),
-            s => Step::other(s),
-        })
+        self.ask_ok(|id| enc::view(id, d), Rules::of(&d.buttons), |_| taken(()))
     }
 
     fn progress(&mut self, d: &ui::Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
-        let mut r = Rules::default();
-        r.add(&d.buttons);
-        r.add(&d.hidden);
-        let Some(id) = self.open(|id| enc::progress(id, d)) else { return Answer::Quit };
-        let mut shown = d.text.clone();
-        let mut last: Option<(Option<u8>, Clean)> = None;
-        let mut f = |said: Said, _: &mut Flat| match said {
-            Said::Ok => Step::Answer(Answer::Ok(())),
-            s => Step::other(s),
+        // autorewritten
+        // Not Rules::of: only a button gives `ok` here.
+        let mut rules = Rules::default();
+        rules.add(&d.buttons);
+        rules.add(&d.hidden);
+        let Some(id) = self.open(|id| enc::progress(id, d)) else {
+            return Answer::Quit;
         };
+        // What the GUI shows: a tick is sent only when it changes that.
+        let mut shown_text = d.text.clone();
+        let mut shown_bar: Option<(Option<u8>, Clean)> = None;
         loop {
-            let next_ms = match tick() {
+            let (text, bar, next_ms) = match tick() {
+                Tick::At {
+                    text,
+                    pct,
+                    line,
+                    next_ms,
+                } => (text, (pct, line), next_ms),
                 Tick::Done => {
-                    return if self.send(enc::tick_done(id)) { Answer::Ok(()) } else { Answer::Quit };
-                }
-                Tick::At { text, pct, line, next_ms } => {
-                    let text = text.filter(|t| *t != shown);
-                    let same = last.as_ref().is_some_and(|(p, l)| *p == pct && *l == line);
-                    if text.is_some() || !same {
-                        if !self.send(enc::tick(id, text.as_ref(), pct, &line)) {
-                            return Answer::Quit;
-                        }
-                        if let Some(t) = text {
-                            shown = t;
-                        }
-                        last = Some((pct, line));
-                    }
-                    next_ms.max(TICK_MIN_MS)
+                    let sent = self.send(enc::tick_done(id));
+                    return if sent { Answer::Ok(()) } else { Answer::Quit };
                 }
             };
-            let until = self.wire.now_ms().saturating_add(next_ms);
-            loop {
-                let now = self.wire.now_ms();
-                if now >= until {
-                    break;
+            let text = text.filter(|t| *t != shown_text);
+            if text.is_some() || shown_bar.as_ref() != Some(&bar) {
+                if !self.send(enc::tick(id, text.as_ref(), bar.0, &bar.1)) {
+                    return Answer::Quit;
                 }
-                match self.event(Some(until - now)) {
-                    Ev::Timeout => break,
-                    Ev::Line(fl) => {
-                        if let Some(a) = self.route(id, fl, &r, &mut None, &mut f) {
-                            return a;
-                        }
-                    }
-                    Ev::Fault(why) => {
-                        if self.fault(Some(id), &why) {
-                            return Answer::Quit;
-                        }
-                    }
-                    Ev::Eof => return self.ended(End::Eof),
-                    Ev::Signal => return self.ended(End::Signal),
-                }
+                shown_text = text.unwrap_or(shown_text);
+                shown_bar = Some(bar);
+            }
+            if let Some(answer) = self.listen(id, &rules, next_ms.max(TICK_MIN_MS)) {
+                return answer;
             }
         }
     }
 
     fn words(&mut self, d: &ui::Words) -> Answer<Secret> {
-        self.ask(|id| enc::words(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => Step::Refuse(over_cap()),
-            Said::Ok => match secrets_of(fl, COUNT) {
-                Some(v) => take_words(&v),
-                None => Step::Bad("secrets"),
-            },
-            s => Step::other(s),
-        })
+        self.ask_ok(
+            |id| enc::words(id, d),
+            Rules::of(&d.buttons),
+            |fl| with_secrets(fl, COUNT, |words| take_words(&words)),
+        )
     }
 
     fn full_screen(&self) -> bool {
@@ -650,77 +698,144 @@ impl<W: Wire> Ui for Pipe<W> {
     }
 
     fn passphrase(&mut self, d: &ui::Passphrase) -> Answer<Vec<Secret>> {
-        let n = d.labels.len();
-        self.ask(|id| enc::passphrase(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => Step::Refuse(over_cap()),
-            Said::Ok => match secrets_of(fl, n) {
-                Some(v) => Step::Answer(Answer::Ok(v)),
-                None => Step::Bad("secrets"),
-            },
-            s => Step::other(s),
-        })
+        self.ask_ok(
+            |id| enc::passphrase(id, d),
+            Rules::of(&d.buttons),
+            |fl| with_secrets(fl, d.labels.len(), taken),
+        )
     }
 
     fn review(&mut self, d: &ui::Review, typed: &mut Vec<String>) -> Answer<()> {
-        let n = d.rows.len();
-        let start = typed.clone();
-        self.ask(|id| enc::review(id, d, &start), Rules::of(&d.buttons), None, &mut |said, fl| {
-            let Some(v) = strings(fl.get("typed"), n) else { return Step::Bad("typed") };
-            *typed = v;
-            match said {
-                Said::Ok => {
-                    if let Some(why) = &d.blocked {
-                        Step::Refuse(why.clone())
-                    } else if let Some(row) = d.rows.iter().enumerate().find(|(i, x)| !ui::matches(&typed[*i], &x.expect)) {
-                        Step::Refuse(row.1.wrong.clone())
-                    } else {
-                        Step::Answer(Answer::Ok(()))
-                    }
+        // autorewritten
+        let before = typed.clone();
+        self.ask(
+            |id| enc::review(id, d, &before),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| {
+                // Whatever the answer, so Commands, Back and a refusal
+                // keep what was typed.
+                match strings(fl.get("typed"), d.rows.len()) {
+                    Some(rows) => *typed = rows,
+                    None => return Step::Bad("typed"),
                 }
-                s => Step::other(s),
-            }
-        })
+                said.step(|| {
+                    if let Some(why) = &d.blocked {
+                        return Step::Refuse(why.clone());
+                    }
+                    let mut rows = d.rows.iter().zip(typed.iter());
+                    match rows.find(|(row, typed)| !ui::matches(typed, &row.expect)) {
+                        Some((row, _)) => Step::Refuse(row.wrong.clone()),
+                        None => taken(()),
+                    }
+                })
+            },
+        )
     }
 
     fn cycle(&mut self, d: &ui::Cycle) -> Answer<Vec<usize>> {
-        self.ask(|id| enc::cycle(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => {
-                let Some(Val::Arr(v)) = fl.get("choices") else { return Step::Bad("choices") };
-                if v.len() != d.rows.len() {
-                    return Step::Bad("choices");
+        // autorewritten
+        self.ask_ok(
+            |id| enc::cycle(id, d),
+            Rules::of(&d.buttons),
+            |fl| {
+                let choices: Option<Vec<usize>> = match fl.get("choices") {
+                    Some(Val::Arr(items)) if items.len() == d.rows.len() => items
+                        .iter()
+                        .zip(&d.rows)
+                        .map(|(item, row)| match item {
+                            Item::Int(c) => {
+                                usize::try_from(*c).ok().filter(|&c| c < row.choices.len())
+                            }
+                            Item::Str(_) => None,
+                        })
+                        .collect(),
+                    _ => None,
+                };
+                match choices {
+                    Some(choices) => taken(choices),
+                    None => Step::Bad("choices"),
                 }
-                let mut out = Vec::with_capacity(v.len());
-                for (item, row) in v.iter().zip(&d.rows) {
-                    match item {
-                        Item::Int(c) if usize::try_from(*c).is_ok_and(|c| c < row.choices.len()) => out.push(*c as usize),
-                        _ => return Step::Bad("choices"),
-                    }
-                }
-                Step::Answer(Answer::Ok(out))
-            }
-            s => Step::other(s),
-        })
+            },
+        )
     }
 }
 
 impl<W: Wire> Pipe<W> {
+    /// `ask` for a dialog of which only `ok` has a payload: `ok` reads it,
+    /// and the other answers are as they are.
+    fn ask_ok<T>(
+        &mut self,
+        make: impl FnOnce(u64) -> Obj,
+        rules: Rules,
+        mut ok: impl FnMut(&mut Flat) -> Step<T>,
+    ) -> Answer<T> {
+        self.ask(make, rules, None, &mut |said, fl| said.step(|| ok(fl)))
+    }
+
     fn radio_of(&mut self, d: &ui::Radio, moved: Option<&mut dyn FnMut(usize)>) -> Answer<usize> {
-        let n = d.items.len();
+        // autorewritten
         let live = moved.is_some();
-        let mut r = Rules::of(&d.buttons);
+        let mut rules = Rules::of(&d.buttons);
         if live {
-            r.moved = n;
+            rules.moved = d.items.len();
         }
-        self.ask(|id| enc::radio(id, d, live), r, moved, &mut |said, fl| match said {
-            Said::Ok => match pick(fl.get("pick"), n) {
-                Some(Some(i)) => match d.blocked.iter().find(|(b, _)| *b == i) {
-                    Some((_, why)) => Step::Refuse(why.clone()),
-                    None => Step::Answer(Answer::Ok(i)),
-                },
-                Some(None) => Step::Refuse(d.none.clone()),
-                None => Step::Bad("pick"),
+        self.ask(
+            |id| enc::radio(id, d, live),
+            rules,
+            moved,
+            &mut |said, fl| {
+                said.step(|| match pick(fl.get("pick"), d.items.len()) {
+                    Some(Some(row)) => match d.blocked.iter().find(|(b, _)| *b == row) {
+                        Some((_, why)) => Step::Refuse(why.clone()),
+                        None => taken(row),
+                    },
+                    Some(None) => Step::Refuse(d.none.clone()),
+                    None => Step::Bad("pick"),
+                })
             },
-            s => Step::other(s),
-        })
+        )
+    }
+
+    /// Progress dialog `id`'s answers for `wait_ms`: Some(answer) ends it,
+    /// None is time for the next tick.  The time is looked at before each
+    /// line, so a due tick goes before a line that waits.
+    fn listen(&mut self, id: u64, rules: &Rules, wait_ms: u64) -> Option<Answer<()>> {
+        // autorewritten
+        let until = self.wire.now_ms().saturating_add(wait_ms);
+        loop {
+            let now = self.wire.now_ms();
+            if now >= until {
+                return None;
+            }
+            let ev = self.event(Some(until - now));
+            if matches!(ev, Ev::Timeout) {
+                return None;
+            }
+            let answer = self.route(id, ev, rules, &mut None, &mut |said, _| {
+                said.step(|| taken(()))
+            });
+            if answer.is_some() {
+                return answer;
+            }
+        }
+    }
+}
+
+/// The dialog's own `Ok`.
+fn taken<T>(t: T) -> Step<T> {
+    Step::Answer(Answer::Ok(t))
+}
+
+/// What `take` makes of the answer's `n` secrets.  One past the cap comes
+/// before their count: a person can paste it, and no person can send a
+/// wrong count.
+fn with_secrets<T>(fl: &mut Flat, n: usize, take: impl FnOnce(Vec<Secret>) -> Step<T>) -> Step<T> {
+    if matches!(fl.get("secrets"), Some(Val::Over)) {
+        return Step::Refuse(over_cap());
+    }
+    match secrets_of(fl, n) {
+        Some(secrets) => take(secrets),
+        None => Step::Bad("secrets"),
     }
 }

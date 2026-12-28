@@ -219,7 +219,7 @@ fn n13_a_damaged_superblock_is_never_no_backups() {
     let e = lab.scan("ttyv0").unwrap_err();
     let last = e.lines().last().unwrap();
     assert!(
-        last.contains("partition 4 can't be read; it may hold backups"),
+        last.contains("it may hold backups: if this stick had backups, don't type YES"),
         "{e}"
     );
     assert!(last.len() <= 120, "bko-rescue cuts it there");

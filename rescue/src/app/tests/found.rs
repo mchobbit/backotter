@@ -1149,7 +1149,7 @@ fn n13_a_damaged_partition_4_is_said_and_not_taken_for_no_backups() {
 fn n13_a_failed_or_partial_look_never_stands_beside_none_has_been_backed_up() {
     // A stick that knows no machine: its settings are there and good.
     let doc = String::from_utf8(fixture("scenarios/stick-missing/02-stick/stdout")).unwrap().replace(r#""state":"missing""#, r#""state":"ok""#);
-    let failed = "exit 1: bko-holt store: partition 4 can't be read; it may hold backups, so let no backup format it\n".to_string();
+    let failed = "exit 1: bko-holt store: partition 4 can't be read; it may hold backups: if this stick had backups, don't type YES\n".to_string();
     let skipped = r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[{"device":"/dev/da0s4","why":"mount: Input/output error"}]}"#.to_string();
     for (found, says) in [(failed, "it may hold backups"), (skipped, "da0s4")] {
         let mut t = scanning_on(BSD, "stick-missing", "shared", Some(doc.clone()), vec![found], lovelace_only());
@@ -1173,6 +1173,15 @@ fn w23_a_stick_that_knows_machines_shows_its_own_backups_on_the_first_screen() {
     // Back again: the same row is chosen.
     assert!(ui.text(s::MACHINE_TITLE, 1).contains("(*) On this stick: "), "{}", ui.text(s::MACHINE_TITLE, 1));
     ui.golden(s::MACHINE_TITLE, 0, "machine-freebsd-stick");
+    // A look that a running backup kept out: Look again, there, finds them.
+    let busy = "exit 1: bko-holt store: a backup to this stick, or another look for backups, is running on another console: look again when it has ended\n";
+    let mut t = scanning_on(BSD, "stick-three", "lovelace", None, vec![busy.into(), slice4_doc()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, B(B_TRY), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let (first, then) = (ui.text(s::MACHINE_TITLE, 0), ui.text(s::MACHINE_TITLE, 1));
+    assert!(first.contains("< Look again >") && !first.contains("On this stick: "), "{first}");
+    assert!(then.contains("On this stick: ") && !then.contains("Look again"), "{then}");
     // A look that failed is said there too; and a shell gets partition 4.
     let mut t = scanning_on(BSD, "stick-three", "lovelace", None, vec!["exit 1: bko-holt store: it can't be read\n".into()], lovelace_only());
     let mut ui = Shots::new(script(&[&start(), &[P, Reply::Shell]]));

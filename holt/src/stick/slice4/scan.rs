@@ -37,7 +37,7 @@ const LIMIT: Duration = Duration::from_secs(120);
 pub(super) const BUSY: &str = "a backup to this stick, or another look for backups, is running on another console: look again when it has ended";
 /// Partition 4 is in the table, and nothing in it can be recognised: a run
 /// that was stopped before it made the file system, or damaged backups.
-const UNREADABLE: &str = "bko-holt can't tell what is on partition 4 of this stick\npartition 4 can't be read; it may hold backups, so let no backup format it";
+const UNREADABLE: &str = "bko-holt can't tell what is on partition 4 of this stick\npartition 4 can't be read; it may hold backups: if this stick had backups, don't type YES";
 
 /// The stick, for `backupstore::scan`.
 pub struct StickHost {

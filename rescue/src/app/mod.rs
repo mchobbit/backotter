@@ -885,8 +885,9 @@ impl App {
             Some(h) => o(&s::machine_here(names[h].as_str(), &self.machine_when(&ms[h]))),
             None => o(s::MACHINE_NONE_HERE),
         };
-        if let Some(u) = self.unsure_of_stick(&stores) {
-            text = text.join("\n\n", &Clean::text(&u, cap::PROBLEM));
+        let unsure = self.unsure_of_stick(&stores);
+        if let Some(u) = &unsure {
+            text = text.join("\n\n", &Clean::text(u, cap::PROBLEM));
         }
         let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::MACHINE_TITLE).first(), text, items, chosen);
         r.none = o(s::MACHINE_PICK_FIRST);
@@ -897,6 +898,9 @@ impl App {
         }
         r.after = after;
         r.buttons = vec![Button::ok(), Button::other(s::BTN_TYPE_LOCATION, None, B_LOCATION)];
+        if unsure.is_some() {
+            r.buttons.push(Button::other(s::BTN_LOOK_AGAIN, None, B_TRY));
+        }
         if self.keyboard.can_change {
             r.buttons.push(Button::other(s::BTN_KEYBOARD, Some('k'), B_KEYBOARD));
         }
@@ -922,6 +926,11 @@ impl App {
             Answer::Button(B_LOCATION) => {
                 self.location_why = None;
                 Go::To(Step::Location)
+            }
+            Answer::Button(B_TRY) => {
+                // What a scan cut short left mounted goes first.
+                self.release_stores();
+                Go::Stay
             }
             Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             // No Back: this is the first screen.

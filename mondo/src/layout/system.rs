@@ -24,9 +24,18 @@ pub struct Set {
     pub why: String,
 }
 
+// Each `of_...` gives the systems of `SYSTEMS` that a name can mean.  `None`: it says
+// nothing.  An empty list: it is another release, one that isn't taken.
+
 /// Ubuntu and those with its kernels, and for most with its directory on the ESP.
-const TUXEDO: &str = "tuxedo";
-const UBUNTU: [&str; 6] = ["ubuntu", "linuxmint", "zorin", "neon", "elementary", TUXEDO];
+const UBUNTU: [&str; 6] = [
+    "ubuntu",
+    "linuxmint",
+    "zorin",
+    "neon",
+    "elementary",
+    "tuxedo",
+];
 /// Those with Fedora's kernels, `.fc44`, and with Red Hat's, `.el10`.
 const FEDORA: [&str; 3] = ["fedora", "nobara", "ultramarine"];
 const RED_HAT: [&str; 3] = ["rocky", "almalinux", "centos"];
@@ -35,12 +44,12 @@ const RED_HAT: [&str; 3] = ["rocky", "almalinux", "centos"];
 /// `/etc/redhat-release`, and whether the number that comes after it is the release's.
 const NAMES: [(&str, &str, bool); 16] = [
     ("Debian GNU/Linux", "debian", true),
-    ("Ubuntu", UBUNTU[0], true),
+    ("Ubuntu", "ubuntu", true),
     ("Linux Mint", "linuxmint", true),
     ("Zorin OS", "zorin", true),
     ("KDE neon", "neon", false),
     ("elementary OS", "elementary", true),
-    ("TUXEDO OS", TUXEDO, false),
+    ("TUXEDO OS", "tuxedo", false),
     ("Devuan GNU/Linux", "devuan", true),
     ("Kali GNU/Linux", "kali", false),
     // In its lsb-release, with a number of its own.
@@ -48,71 +57,104 @@ const NAMES: [(&str, &str, bool); 16] = [
     ("Rocky Linux", "rocky", true),
     ("AlmaLinux", "almalinux", true),
     ("CentOS Stream", "centos", true),
-    ("Fedora", FEDORA[0], true),
-    ("Nobara", FEDORA[1], true),
-    ("Ultramarine", FEDORA[2], true),
+    ("Fedora", "fedora", true),
+    ("Nobara", "nobara", true),
+    ("Ultramarine", "ultramarine", true),
 ];
 
-/// The systems of `SYSTEMS` that TEXT, a name like `Debian GNU/Linux 11 (bullseye)`,
-/// can be, if it is one of `NAMES`.  None of them where it is another release.
-/// OWN: it is from os-release.  In the other files those that are made from Ubuntu
-/// and Fedora can have the name of these.
+/// Those of `SYSTEMS` whose ID and release IS takes.
+fn systems(is: impl Fn(&str, &str) -> bool) -> Vec<&'static System> {
+    SYSTEMS.iter().filter(|s| is(s.0, s.1)).collect()
+}
+
+/// Debian N, and the Devuan that is made from it and has its kernels: 6 from 13.
+fn debian(n: u32) -> Vec<&'static System> {
+    systems(|id, release| match id {
+        "debian" => release.parse() == Ok(n),
+        "devuan" => release.parse().is_ok_and(|r: u32| r + 7 == n),
+        _ => false,
+    })
+}
+
+/// What TEXT, a name like `Debian GNU/Linux 11 (bullseye)`, says, if it is one of
+/// `NAMES`.  OWN: it is from os-release.  In the other files those that are made from
+/// Ubuntu and Fedora can have the name of these.
 fn of_name(text: &str, own: bool) -> Option<Vec<&'static System>> {
-    let of = |name: &str| {
+    // autorewritten
+    let (id, rest, numbered) = NAMES.iter().find_map(|(name, id, numbered)| {
         let rest = text.strip_prefix(name)?;
-        (rest.is_empty() || rest.starts_with(' ')).then_some(rest)
-    };
-    let (id, rest) = NAMES
-        .iter()
-        .find_map(|(name, id, number)| Some((*id, of(name)?, *number)))
-        .map(|(id, rest, number)| (id, rest.split(' ').filter(move |_| number)))?;
-    let digit = |w: &&str| w.starts_with(|c: char| c.is_ascii_digit());
-    let release = rest.into_iter().find(digit).map(major);
-    let like: &[&str] = match id {
-        "ubuntu" if !own => &[UBUNTU[0], TUXEDO],
+        let whole = rest.is_empty() || rest.starts_with(' ');
+        whole.then_some((*id, rest, *numbered))
+    })?;
+    let ids: &[&str] = match id {
+        "ubuntu" if !own => &["ubuntu", "tuxedo"],
         "fedora" if !own => &FEDORA,
-        _ => &[],
+        _ => &[id],
     };
-    let is = |s: &&System| {
-        let same = s.0 == id || like.contains(&s.0);
-        same && release.is_none_or(|r| s.1 == "*" || s.1 == r)
-    };
-    Some(SYSTEMS.iter().filter(is).collect())
+    let mut words = rest.split(' ');
+    let number = words.find(|w| w.starts_with(|c: char| c.is_ascii_digit()));
+    let named = number.filter(|_| numbered).map(major);
+    Some(systems(|id, release| {
+        ids.contains(&id) && named.is_none_or(|n| n == release)
+    }))
 }
 
 /// The same of TEXT in `/etc/debian_version`: `13.8`, or in what is made from Debian
 /// before its next release `trixie/sid`.
 fn of_debian(text: &str) -> Option<Vec<&'static System>> {
-    let which = |is: &dyn Fn(&str, &str) -> bool| {
-        let all = SYSTEMS.iter().filter(|s| is(s.0, s.1));
-        Some(all.collect())
-    };
-    if text == "kali-rolling" {
-        return which(&|id, _| id == "kali");
-    }
-    let ubuntu = |v: &'static str| {
-        move |id: &str, own: &str| match id {
-            "ubuntu" | TUXEDO => own == v,
-            _ => UBUNTU.contains(&id) && v == "24",
-        }
-    };
-    match text.strip_suffix("/sid") {
-        Some("trixie") => return which(&ubuntu("24")),
-        Some("forky") => {
-            let ubuntu = ubuntu("26");
-            return which(&|id, v| ubuntu(id, v) || (id, v) == ("debian", "14"));
-        }
+    // autorewritten
+    Some(match text {
+        "kali-rolling" => systems(|id, _| id == "kali"),
+        // Ubuntu 24.04, and all that are made from it.
+        "trixie/sid" => systems(|id, release| UBUNTU.contains(&id) && release != "26"),
+        "forky/sid" => systems(|id, release| match id {
+            "debian" => release == "14",
+            _ => UBUNTU.contains(&id) && release == "26",
+        }),
         // Of one that isn't taken.
-        Some("bookworm" | "bullseye" | "buster") => return Some(Vec::new()),
-        Some(_) => return None,
-        None => {}
-    }
-    let n: u32 = major(text).parse().ok()?;
-    which(&|id, v| match id {
-        "debian" => v.parse() == Ok(n),
-        "devuan" => v.parse().ok().map(|v: u32| v + 7) == Some(n),
-        _ => false,
+        "bookworm/sid" | "bullseye/sid" | "buster/sid" => Vec::new(),
+        _ if text.ends_with("/sid") => return None,
+        _ => debian(major(text).parse().ok()?),
     })
+}
+
+/// Whose kernel is called RELEASE, if a name says that: the family, and which of its
+/// systems.
+fn of_kernel(release: &str) -> Option<(Family, Vec<&'static System>)> {
+    // autorewritten
+    // Of `6.12.0-55.12.1.el10_0.x86_64` and `6.12.107+deb13-amd64`.
+    let number = |tag: &str| -> Option<u32> {
+        let (_, rest) = release.split_once(tag)?;
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        rest[..end.unwrap_or(rest.len())].parse().ok()
+    };
+    for (tag, ids) in [(".el", RED_HAT), (".fc", FEDORA)] {
+        if let Some(n) = number(tag) {
+            let all = systems(|id, release| ids.contains(&id) && release.parse() == Ok(n));
+            return Some((Family::RedHat, all));
+        }
+    }
+    let all = if let Some(n) = number("+deb") {
+        debian(n)
+    } else if release.ends_with("+kali-amd64") {
+        systems(|id, _| id == "kali")
+    } else if release.ends_with("-tuxedo") {
+        systems(|id, _| id == "tuxedo")
+    } else {
+        // The first releases here of Ubuntu, and of Debian, have a 6.
+        let old = major(release).parse::<u32>().ok()? < 6;
+        if release.ends_with("-generic") {
+            systems(|id, _| UBUNTU.contains(&id) && !old)
+        } else {
+            // Without `+deb` up to 12: `6.1.0-58-amd64`.  Not `6.12.8-1-liquorix-amd64`.
+            let (_, build) = release.strip_suffix("-amd64")?.split_once('-')?;
+            if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            debian(if old { 11 } else { 12 })
+        }
+    };
+    Some((Family::Debian, all))
 }
 
 /// The name in an os-release that has no ID.
@@ -183,57 +225,6 @@ pub(super) fn form(value: &str) -> Result<String, String> {
     }
     let why = why_not(id, major(version));
     Err(format!("{why}.  It takes {}", offers(&SYSTEMS)))
-}
-
-/// Whose kernel is called RELEASE, if a name says that: the family, and which of
-/// `SYSTEMS`.  None of them where it is another release's.
-fn of_kernel(release: &str) -> Option<(Family, Vec<&'static System>)> {
-    // Of `6.12.0-55.12.1.el10_0.x86_64` and `6.12.107+deb13-amd64`.
-    let number = |tag: &str| {
-        let (_, rest) = release.split_once(tag)?;
-        let end = rest.find(|c: char| !c.is_ascii_digit());
-        rest[..end.unwrap_or(rest.len())].parse::<u32>().ok()
-    };
-    let which = |family, is: &dyn Fn(&str, Option<u32>) -> bool| {
-        let all = SYSTEMS.iter().filter(|s| is(s.0, s.1.parse().ok()));
-        Some((family, all.collect()))
-    };
-    if let Some(n) = number(".el") {
-        return which(Family::RedHat, &|id, v| {
-            RED_HAT.contains(&id) && v == Some(n)
-        });
-    }
-    if let Some(n) = number(".fc") {
-        return which(Family::RedHat, &|id, v| {
-            FEDORA.contains(&id) && v == Some(n)
-        });
-    }
-    let debian = |n: u32| {
-        // Devuan 6 is made from Debian 13, and has its kernels.
-        which(Family::Debian, &|id, v| match id {
-            "debian" => v == Some(n),
-            "devuan" => v.map(|v| v + 7) == Some(n),
-            _ => false,
-        })
-    };
-    if let Some(n) = number("+deb") {
-        return debian(n);
-    }
-    if release.ends_with("+kali-amd64") {
-        return which(Family::Debian, &|id, _| id == "kali");
-    }
-    if release.ends_with("-tuxedo") {
-        return which(Family::Debian, &|id, _| id == "tuxedo");
-    }
-    // The first releases here of Ubuntu, and of Debian, have a 6.
-    let old = release.split('.').next()?.parse::<u32>().ok()? < 6;
-    if release.ends_with("-generic") {
-        return which(Family::Debian, &|id, _| UBUNTU.contains(&id) && !old);
-    }
-    // Without `+deb` up to 12: `6.1.0-58-amd64`.  Not `6.12.8-1-liquorix-amd64`.
-    let (_, build) = release.strip_suffix("-amd64")?.split_once('-')?;
-    let own = !build.is_empty() && build.bytes().all(|b| b.is_ascii_digit());
-    own.then(|| debian(if old { 11 } else { 12 }))?
 }
 
 /// What the systems of FAMILY have, and none of the other has, as far as the backup

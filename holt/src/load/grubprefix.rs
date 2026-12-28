@@ -237,42 +237,46 @@ fn prefix_from_info(decoded: &[u8], info: usize) -> Option<String> {
     Some(prefix)
 }
 
-/// The partition PREFIX names by number ("gpt3" of "(,gpt3)/@/boot/grub"),
-/// as `with_partition` reads it; None for "($root)/...", nested partitions
-/// and the like.
+/// PREFIX cut at its drive's partition: "hd0", "msdos1" and "/boot/grub" of
+/// "(hd0,msdos1)/boot/grub"; the disk may be empty ("(,gpt3)").  None unless
+/// the drive names one partition by number: "($root)", no drive, nested
+/// partitions ("(,msdos1,bsd1)").
+fn split_at_partition(prefix: &str) -> Option<(&str, &str, &str)> {
+    let (drive, path) = prefix.strip_prefix('(')?.split_once(')')?;
+    let (disk, part) = drive.split_once(',')?;
+    // A disk "$root" is a variable: what it stands for isn't known here.
+    (!disk.starts_with('$') && number_of(part).is_some()).then_some((disk, part, path))
+}
+
+/// The digits of PART, "gpt" or "msdos" and a number; None when it is
+/// anything else.
+fn number_of(part: &str) -> Option<&str> {
+    let number = part
+        .strip_prefix("gpt")
+        .or_else(|| part.strip_prefix("msdos"))?;
+    (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then_some(number)
+}
+
+/// The partition PREFIX names by number ("gpt3" of "(,gpt3)/@/boot/grub");
+/// None for "($root)/...", nested partitions and the like, as
+/// `with_partition`.
 pub fn numbered_partition(prefix: &str) -> Option<String> {
-    let inner = prefix.strip_prefix('(')?;
-    let drive = &inner[..inner.find(')')?];
-    let (_, p) = drive.split_once(',')?;
-    with_partition(prefix, "gpt1").map(|_| p.to_string())
+    let (_, part, _) = split_at_partition(prefix)?;
+    Some(part.to_string())
 }
 
 /// PREFIX with its drive's partition set to PART ("gpt5"): Some when its
 /// drive names one partition by number ("(,gpt3)", "(hd0,msdos1)"), else
 /// None ("($root)", no drive, nested partitions).
 pub fn with_partition(prefix: &str, part: &str) -> Option<String> {
-    let inner = prefix.strip_prefix('(')?;
-    let close = inner.find(')')?;
-    let (drive, rest) = (&inner[..close], &inner[close + 1..]);
-    let (disk, p) = drive.split_once(',')?;
-    if disk.starts_with('$') || p.contains(',') {
-        return None;
-    }
-    let num = p.strip_prefix("gpt").or_else(|| p.strip_prefix("msdos"))?;
-    if num.is_empty() || !num.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    Some(format!("({disk},{part}){rest}"))
+    let (disk, _, path) = split_at_partition(prefix)?;
+    Some(format!("({disk},{part}){path}"))
 }
 
-/// A valid PART: "gpt" or "msdos", then a partition number.
+/// A valid PART: "gpt" or "msdos", then a partition number (from 1, no
+/// leading 0).
 pub fn valid_part(part: &str) -> bool {
-    let num = part
-        .strip_prefix("gpt")
-        .or_else(|| part.strip_prefix("msdos"));
-    num.is_some_and(|n| {
-        !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit())
-    })
+    number_of(part).is_some_and(|number| !number.starts_with('0'))
 }
 
 #[derive(Debug, PartialEq)]

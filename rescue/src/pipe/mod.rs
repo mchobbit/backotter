@@ -32,7 +32,7 @@ use crate::json::Obj;
 use crate::secret::Secret;
 use crate::term::keys::Key;
 use crate::text::Clean;
-use crate::ui::{self, Act, Answer, Button, Chosen, Tick, Ui, INPUT_MAX};
+use crate::ui::{self, Act, Answer, Button, Chosen, INPUT_MAX, Tick, Ui};
 
 use flat::{Flat, Item, Val};
 use wire::{Got, Line, LineBuf, Wire};
@@ -109,14 +109,19 @@ struct Rules {
     ok: bool,
     back: bool,
     shell: bool,
+    /// The numbers of its other buttons.
     others: Vec<usize>,
     /// A live radio's rows: `moved` takes 0 to this - 1.
     moved: usize,
 }
 
 impl Rules {
+    /// OK with or without a button for it: Enter on the body is an OK too.
     fn of(buttons: &[Button]) -> Rules {
-        let mut r = Rules { ok: true, ..Rules::default() };
+        let mut r = Rules {
+            ok: true,
+            ..Rules::default()
+        };
         r.add(buttons);
         r
     }
@@ -136,6 +141,7 @@ impl Rules {
 /// What the line buffer had next.
 enum Ev {
     Line(Flat),
+    /// A line that is no answer at all, and why.
     Fault(String),
     Timeout,
     Eof,
@@ -159,7 +165,9 @@ fn no_controls(s: &str) -> String {
 /// A list of strings (`typed`), each without controls and at most
 /// INPUT_MAX characters, `n` of them.
 fn strings(v: Option<&Val>, n: usize) -> Option<Vec<String>> {
-    let Some(Val::Arr(items)) = v else { return None };
+    let Some(Val::Arr(items)) = v else {
+        return None;
+    };
     if items.len() != n {
         return None;
     }
@@ -187,7 +195,13 @@ fn pick(v: Option<&Val>, n: usize) -> Option<Option<usize>> {
 
 impl<W: Wire> Pipe<W> {
     pub fn new(wire: W) -> Pipe<W> {
-        Pipe { wire, buf: LineBuf::new(), id: 0, faults: 0, end: None }
+        Pipe {
+            wire,
+            buf: LineBuf::new(),
+            id: 0,
+            faults: 0,
+            end: None,
+        }
     }
 
     pub fn end(&self) -> Option<End> {
@@ -258,7 +272,10 @@ impl<W: Wire> Pipe<W> {
     /// allowed (`bye` sent, the pipe ended).
     fn fault(&mut self, id: Option<u64>, why: &str) -> bool {
         self.faults += 1;
-        self.wire.note(&format!("bko-rescue: --ui=pipe: an answer to dialog {} not taken: {why}", id.map_or("-".to_string(), |i| i.to_string())));
+        self.wire.note(&format!(
+            "bko-rescue: --ui=pipe: an answer to dialog {} not taken: {why}",
+            id.map_or("-".to_string(), |i| i.to_string())
+        ));
         if !self.send(enc::error(id, why)) {
             return true;
         }
@@ -306,7 +323,9 @@ impl<W: Wire> Pipe<W> {
             None => return self.bad(id, "bad field id"),
         };
         if got < id {
-            self.wire.note(&format!("bko-rescue: --ui=pipe: an answer to dialog {got}, which has ended, dropped"));
+            self.wire.note(&format!(
+                "bko-rescue: --ui=pipe: an answer to dialog {got}, which has ended, dropped"
+            ));
             return None;
         }
         if got > id {
@@ -315,7 +334,9 @@ impl<W: Wire> Pipe<W> {
         let said = match answer.as_deref() {
             None => {
                 return match (fl.get("moved"), moved.as_mut()) {
-                    (Some(Val::Int(n)), Some(m)) if usize::try_from(*n).is_ok_and(|n| n < r.moved) => {
+                    (Some(Val::Int(n)), Some(m))
+                        if usize::try_from(*n).is_ok_and(|n| n < r.moved) =>
+                    {
                         self.faults = 0;
                         m(*n as usize);
                         None
@@ -369,7 +390,9 @@ impl<W: Wire> Pipe<W> {
         mut moved: Option<&mut dyn FnMut(usize)>,
         f: &mut dyn FnMut(Said, &mut Flat) -> Step<T>,
     ) -> Answer<T> {
-        let Some(id) = self.open(make) else { return Answer::Quit };
+        let Some(id) = self.open(make) else {
+            return Answer::Quit;
+        };
         loop {
             match self.event(None) {
                 Ev::Line(fl) => {
@@ -413,7 +436,10 @@ impl<W: Wire> Pipe<W> {
                 }
             }
         };
-        self.wire.note(&format!("bko-rescue: --ui=pipe: {why}; this bko-rescue speaks version {}", enc::VERSION));
+        self.wire.note(&format!(
+            "bko-rescue: --ui=pipe: {why}; this bko-rescue speaks version {}",
+            enc::VERSION
+        ));
         self.send(enc::bye("version", 3));
         self.end = Some(End::Version);
         Hello::Failed
@@ -422,8 +448,15 @@ impl<W: Wire> Pipe<W> {
     /// The app asked for a shell: the GUI says there is none here and
     /// answers when the app may go on.  False: the pipe ended.
     pub fn shell(&mut self) -> bool {
-        let r = Rules { ok: true, back: true, shell: true, ..Rules::default() };
-        let a: Answer<()> = self.ask(enc::shell, r, None, &mut |_, _| Step::Answer(Answer::Ok(())));
+        let r = Rules {
+            ok: true,
+            back: true,
+            shell: true,
+            ..Rules::default()
+        };
+        let a: Answer<()> = self.ask(enc::shell, r, None, &mut |_, _| {
+            Step::Answer(Answer::Ok(()))
+        });
         a != Answer::Quit
     }
 
@@ -444,7 +477,10 @@ fn take_words(secrets: &[Secret]) -> Step<Secret> {
             return Step::Bad("secrets");
         }
         if s.len() > WORD_MAX {
-            return Step::Refuse(Clean::ours(&format!("Word {} isn't one of the recovery words.", i + 1)));
+            return Step::Refuse(Clean::ours(&format!(
+                "Word {} isn't one of the recovery words.",
+                i + 1
+            )));
         }
         w.cur = i;
         for &b in s.expose() {
@@ -456,7 +492,9 @@ fn take_words(secrets: &[Secret]) -> Step<Secret> {
     // is said here without them.  The first fault in word order, as take's.
     for i in 0..COUNT {
         match crate::bip39::typed(w.word(i)) {
-            crate::bip39::Typed::Partial => return Step::Refuse(Clean::ours(&format!("Word {}: type more of it.", i + 1))),
+            crate::bip39::Typed::Partial => {
+                return Step::Refuse(Clean::ours(&format!("Word {}: type more of it.", i + 1)));
+            }
             crate::bip39::Typed::Empty | crate::bip39::Typed::Unknown => break,
             _ => {}
         }
@@ -470,7 +508,10 @@ fn take_words(secrets: &[Secret]) -> Step<Secret> {
 /// A secret past `secret::CAP`: refused, as the full screen's field stops
 /// taking characters there.
 fn over_cap() -> Clean {
-    Clean::ours(&format!("That is too long: at most {} bytes.", crate::secret::CAP))
+    Clean::ours(&format!(
+        "That is too long: at most {} bytes.",
+        crate::secret::CAP
+    ))
 }
 
 fn secrets_of(fl: &mut Flat, n: usize) -> Option<Vec<Secret>> {
@@ -484,15 +525,20 @@ fn secrets_of(fl: &mut Flat, n: usize) -> Option<Vec<Secret>> {
 impl<W: Wire> Ui for Pipe<W> {
     fn menu(&mut self, d: &ui::Menu) -> Answer<usize> {
         let n = d.items.len();
-        self.ask(|id| enc::menu(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match pick(fl.get("pick"), n) {
-                Some(Some(i)) => Step::Answer(Answer::Ok(i)),
-                // The full screen's OK with no row: Back.
-                Some(None) => Step::Answer(Answer::Back),
-                None => Step::Bad("pick"),
+        self.ask(
+            |id| enc::menu(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok => match pick(fl.get("pick"), n) {
+                    Some(Some(i)) => Step::Answer(Answer::Ok(i)),
+                    // The full screen's OK with no row: Back.
+                    Some(None) => Step::Answer(Answer::Back),
+                    None => Step::Bad("pick"),
+                },
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn radio(&mut self, d: &ui::Radio) -> Answer<usize> {
@@ -505,84 +551,118 @@ impl<W: Wire> Ui for Pipe<W> {
 
     fn choose(&mut self, d: &ui::Choose) -> Answer<Chosen> {
         let n = d.items.len();
-        self.ask(|id| enc::choose(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => {
-                if let Some(v) = fl.get("typed") {
-                    let Val::Str(t) = v else { return Step::Bad("typed") };
-                    let t = no_controls(t);
-                    if t.chars().count() > INPUT_MAX {
-                        return Step::Bad("typed");
+        self.ask(
+            |id| enc::choose(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok => {
+                    if let Some(v) = fl.get("typed") {
+                        let Val::Str(t) = v else {
+                            return Step::Bad("typed");
+                        };
+                        let t = no_controls(t);
+                        if t.chars().count() > INPUT_MAX {
+                            return Step::Bad("typed");
+                        }
+                        if !t.trim().is_empty() {
+                            return Step::Answer(Answer::Ok(Chosen::Typed(t)));
+                        }
                     }
-                    if !t.trim().is_empty() {
-                        return Step::Answer(Answer::Ok(Chosen::Typed(t)));
+                    match fl.get("pick") {
+                        None if fl.has("typed") => Step::Refuse(d.none.clone()),
+                        p => match pick(p, n) {
+                            Some(Some(i)) => Step::Answer(Answer::Ok(Chosen::Row(i))),
+                            Some(None) => Step::Refuse(d.none.clone()),
+                            None => Step::Bad("pick"),
+                        },
                     }
                 }
-                match fl.get("pick") {
-                    None if fl.has("typed") => Step::Refuse(d.none.clone()),
-                    p => match pick(p, n) {
-                        Some(Some(i)) => Step::Answer(Answer::Ok(Chosen::Row(i))),
-                        Some(None) => Step::Refuse(d.none.clone()),
-                        None => Step::Bad("pick"),
-                    },
-                }
-            }
-            s => Step::other(s),
-        })
+                s => Step::other(s),
+            },
+        )
     }
 
     fn input(&mut self, d: &ui::Input) -> Answer<String> {
         let max = d.max.min(INPUT_MAX);
-        self.ask(|id| enc::input(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match fl.str("text").map(no_controls) {
-                Some(t) if t.chars().count() <= max => Step::Answer(Answer::Ok(t)),
-                _ => Step::Bad("text"),
+        self.ask(
+            |id| enc::input(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok => match fl.str("text").map(no_controls) {
+                    Some(t) if t.chars().count() <= max => Step::Answer(Answer::Ok(t)),
+                    _ => Step::Bad("text"),
+                },
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn password(&mut self, d: &ui::Password) -> Answer<Secret> {
-        self.ask(|id| enc::password(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match fl.take("secret") {
-                Some(Val::Secret(s)) => Step::Answer(Answer::Ok(s)),
-                Some(Val::Over) => Step::Refuse(over_cap()),
-                _ => Step::Bad("secret"),
+        self.ask(
+            |id| enc::password(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok => match fl.take("secret") {
+                    Some(Val::Secret(s)) => Step::Answer(Answer::Ok(s)),
+                    Some(Val::Over) => Step::Refuse(over_cap()),
+                    _ => Step::Bad("secret"),
+                },
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn yes_no(&mut self, d: &ui::Question) -> Answer<bool> {
-        self.ask(|id| enc::question(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => match fl.bool("yes") {
-                Some(y) => Step::Answer(Answer::Ok(y)),
-                None => Step::Bad("yes"),
+        self.ask(
+            |id| enc::question(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok => match fl.bool("yes") {
+                    Some(y) => Step::Answer(Answer::Ok(y)),
+                    None => Step::Bad("yes"),
+                },
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn message(&mut self, d: &ui::Message) -> Answer<()> {
         let mut r = Rules::of(&d.buttons);
         r.back |= d.esc_back;
-        self.ask(|id| enc::message(id, d), r, None, &mut |said, _| match said {
-            Said::Ok => Step::Answer(Answer::Ok(())),
-            s => Step::other(s),
-        })
+        self.ask(
+            |id| enc::message(id, d),
+            r,
+            None,
+            &mut |said, _| match said {
+                Said::Ok => Step::Answer(Answer::Ok(())),
+                s => Step::other(s),
+            },
+        )
     }
 
     fn view(&mut self, d: &ui::TextView) -> Answer<()> {
-        self.ask(|id| enc::view(id, d), Rules::of(&d.buttons), None, &mut |said, _| match said {
-            Said::Ok => Step::Answer(Answer::Ok(())),
-            s => Step::other(s),
-        })
+        self.ask(
+            |id| enc::view(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, _| match said {
+                Said::Ok => Step::Answer(Answer::Ok(())),
+                s => Step::other(s),
+            },
+        )
     }
 
     fn progress(&mut self, d: &ui::Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
         let mut r = Rules::default();
         r.add(&d.buttons);
         r.add(&d.hidden);
-        let Some(id) = self.open(|id| enc::progress(id, d)) else { return Answer::Quit };
+        let Some(id) = self.open(|id| enc::progress(id, d)) else {
+            return Answer::Quit;
+        };
         let mut shown = d.text.clone();
         let mut last: Option<(Option<u8>, Clean)> = None;
         let mut f = |said: Said, _: &mut Flat| match said {
@@ -592,9 +672,18 @@ impl<W: Wire> Ui for Pipe<W> {
         loop {
             let next_ms = match tick() {
                 Tick::Done => {
-                    return if self.send(enc::tick_done(id)) { Answer::Ok(()) } else { Answer::Quit };
+                    return if self.send(enc::tick_done(id)) {
+                        Answer::Ok(())
+                    } else {
+                        Answer::Quit
+                    };
                 }
-                Tick::At { text, pct, line, next_ms } => {
+                Tick::At {
+                    text,
+                    pct,
+                    line,
+                    next_ms,
+                } => {
                     let text = text.filter(|t| *t != shown);
                     let same = last.as_ref().is_some_and(|(p, l)| *p == pct && *l == line);
                     if text.is_some() || !same {
@@ -635,14 +724,21 @@ impl<W: Wire> Ui for Pipe<W> {
     }
 
     fn words(&mut self, d: &ui::Words) -> Answer<Secret> {
-        self.ask(|id| enc::words(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => Step::Refuse(over_cap()),
-            Said::Ok => match secrets_of(fl, COUNT) {
-                Some(v) => take_words(&v),
-                None => Step::Bad("secrets"),
+        self.ask(
+            |id| enc::words(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => {
+                    Step::Refuse(over_cap())
+                }
+                Said::Ok => match secrets_of(fl, COUNT) {
+                    Some(v) => take_words(&v),
+                    None => Step::Bad("secrets"),
+                },
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn full_screen(&self) -> bool {
@@ -651,55 +747,85 @@ impl<W: Wire> Ui for Pipe<W> {
 
     fn passphrase(&mut self, d: &ui::Passphrase) -> Answer<Vec<Secret>> {
         let n = d.labels.len();
-        self.ask(|id| enc::passphrase(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => Step::Refuse(over_cap()),
-            Said::Ok => match secrets_of(fl, n) {
-                Some(v) => Step::Answer(Answer::Ok(v)),
-                None => Step::Bad("secrets"),
+        self.ask(
+            |id| enc::passphrase(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok if matches!(fl.get("secrets"), Some(Val::Over)) => {
+                    Step::Refuse(over_cap())
+                }
+                Said::Ok => match secrets_of(fl, n) {
+                    Some(v) => Step::Answer(Answer::Ok(v)),
+                    None => Step::Bad("secrets"),
+                },
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 
     fn review(&mut self, d: &ui::Review, typed: &mut Vec<String>) -> Answer<()> {
         let n = d.rows.len();
         let start = typed.clone();
-        self.ask(|id| enc::review(id, d, &start), Rules::of(&d.buttons), None, &mut |said, fl| {
-            let Some(v) = strings(fl.get("typed"), n) else { return Step::Bad("typed") };
-            *typed = v;
-            match said {
-                Said::Ok => {
-                    if let Some(why) = &d.blocked {
-                        Step::Refuse(why.clone())
-                    } else if let Some(row) = d.rows.iter().enumerate().find(|(i, x)| !ui::matches(&typed[*i], &x.expect)) {
-                        Step::Refuse(row.1.wrong.clone())
-                    } else {
-                        Step::Answer(Answer::Ok(()))
+        self.ask(
+            |id| enc::review(id, d, &start),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| {
+                let Some(v) = strings(fl.get("typed"), n) else {
+                    return Step::Bad("typed");
+                };
+                *typed = v;
+                match said {
+                    Said::Ok => {
+                        if let Some(why) = &d.blocked {
+                            Step::Refuse(why.clone())
+                        } else if let Some(row) = d
+                            .rows
+                            .iter()
+                            .enumerate()
+                            .find(|(i, x)| !ui::matches(&typed[*i], &x.expect))
+                        {
+                            Step::Refuse(row.1.wrong.clone())
+                        } else {
+                            Step::Answer(Answer::Ok(()))
+                        }
                     }
+                    s => Step::other(s),
                 }
-                s => Step::other(s),
-            }
-        })
+            },
+        )
     }
 
     fn cycle(&mut self, d: &ui::Cycle) -> Answer<Vec<usize>> {
-        self.ask(|id| enc::cycle(id, d), Rules::of(&d.buttons), None, &mut |said, fl| match said {
-            Said::Ok => {
-                let Some(Val::Arr(v)) = fl.get("choices") else { return Step::Bad("choices") };
-                if v.len() != d.rows.len() {
-                    return Step::Bad("choices");
-                }
-                let mut out = Vec::with_capacity(v.len());
-                for (item, row) in v.iter().zip(&d.rows) {
-                    match item {
-                        Item::Int(c) if usize::try_from(*c).is_ok_and(|c| c < row.choices.len()) => out.push(*c as usize),
-                        _ => return Step::Bad("choices"),
+        self.ask(
+            |id| enc::cycle(id, d),
+            Rules::of(&d.buttons),
+            None,
+            &mut |said, fl| match said {
+                Said::Ok => {
+                    let Some(Val::Arr(v)) = fl.get("choices") else {
+                        return Step::Bad("choices");
+                    };
+                    if v.len() != d.rows.len() {
+                        return Step::Bad("choices");
                     }
+                    let mut out = Vec::with_capacity(v.len());
+                    for (item, row) in v.iter().zip(&d.rows) {
+                        match item {
+                            Item::Int(c)
+                                if usize::try_from(*c).is_ok_and(|c| c < row.choices.len()) =>
+                            {
+                                out.push(*c as usize)
+                            }
+                            _ => return Step::Bad("choices"),
+                        }
+                    }
+                    Step::Answer(Answer::Ok(out))
                 }
-                Step::Answer(Answer::Ok(out))
-            }
-            s => Step::other(s),
-        })
+                s => Step::other(s),
+            },
+        )
     }
 }
 
@@ -711,16 +837,21 @@ impl<W: Wire> Pipe<W> {
         if live {
             r.moved = n;
         }
-        self.ask(|id| enc::radio(id, d, live), r, moved, &mut |said, fl| match said {
-            Said::Ok => match pick(fl.get("pick"), n) {
-                Some(Some(i)) => match d.blocked.iter().find(|(b, _)| *b == i) {
-                    Some((_, why)) => Step::Refuse(why.clone()),
-                    None => Step::Answer(Answer::Ok(i)),
+        self.ask(
+            |id| enc::radio(id, d, live),
+            r,
+            moved,
+            &mut |said, fl| match said {
+                Said::Ok => match pick(fl.get("pick"), n) {
+                    Some(Some(i)) => match d.blocked.iter().find(|(b, _)| *b == i) {
+                        Some((_, why)) => Step::Refuse(why.clone()),
+                        None => Step::Answer(Answer::Ok(i)),
+                    },
+                    Some(None) => Step::Refuse(d.none.clone()),
+                    None => Step::Bad("pick"),
                 },
-                Some(None) => Step::Refuse(d.none.clone()),
-                None => Step::Bad("pick"),
+                s => Step::other(s),
             },
-            s => Step::other(s),
-        })
+        )
     }
 }

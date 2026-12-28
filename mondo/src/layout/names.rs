@@ -220,28 +220,27 @@ pub(super) fn esp(name: &str) -> Option<(&'static str, &str)> {
     ["boot/efi", "efi", "boot"].into_iter().find_map(|mount| {
         let path = name.strip_prefix(mount)?.strip_prefix('/')?;
         let (top, rest) = path.split_once('/')?;
+        let in_efi = top.eq_ignore_ascii_case("efi") && !rest.is_empty();
         // `/boot/efi` is a mount point, and not the `EFI/` of an ESP at `/boot`.
-        let taken = mount == "boot" && top == "efi";
-        (top.eq_ignore_ascii_case("efi") && !taken && !rest.is_empty()).then_some((mount, path))
+        let other_mount = mount == "boot" && top == "efi";
+        (in_efi && !other_mount).then_some((mount, path))
     })
 }
 
 /// Of `EFI/ubuntu/grub.cfg`: `ubuntu` and `grub.cfg`.
 pub(super) fn vendor(path: &str) -> Option<(&str, &str)> {
-    let (dir, file) = path.split_once('/')?.1.split_once('/')?;
-    (!file.contains('/')).then_some((dir, file))
+    let (_efi, rest) = path.split_once('/')?;
+    rest.split_once('/').filter(|(_, file)| !file.contains('/'))
 }
 
 /// Whether PATH on an ESP is one of the loaders that are compared.
 pub(super) fn is_loader(path: &str) -> bool {
-    let file = path
-        .rsplit('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let program = file.strip_suffix(".efi").is_some();
-    program && (file.starts_with("shim") || file.starts_with("grub"))
-        || matches!(&file[..], "bootx64.efi" | "bootmgfw.efi")
+    let file = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    file.strip_suffix(".efi").is_some_and(|program| {
+        program.starts_with("shim")
+            || program.starts_with("grub")
+            || matches!(program, "bootx64" | "bootmgfw")
+    })
 }
 
 /// What is counted for one directory.

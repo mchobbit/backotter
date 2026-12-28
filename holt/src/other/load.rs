@@ -1531,6 +1531,7 @@ impl Builder<'_> {
             crate::load::bootarea::but_unread_code(&self.layout.v, &disks)
         ))];
         out.extend(self.geli_boot());
+        out.extend(self.key_locations());
         // newfs -U makes /.snap (for UFS snapshots); a source without it
         // gets none.
         for e in self.layout.arr(&["storage", "fstab"]).to_vec() {

@@ -25531,6 +25531,30 @@ fn where_the_source_keeps_a_zfs_key_is_said_as_it_is() {
     assert!(said(&v).contains("(the source keeps its hex key in /root/hex, which is restored after the datasets are made: give that key)"), "{}", said(&v));
 }
 
+/// BSD night Z: a dataset made with --key-file's key kept that file as its
+/// keylocation on FreeBSD and illumos, where the source asked for its
+/// passphrase or had the key in a file of its own.
+#[test]
+fn a_freebsd_zfs_key_is_looked_for_where_the_source_had_it() {
+    for loc in ["prompt", "file:///root/pp"] {
+        let mut v = freebsd_zfs_with(&[], &[("zroot/lock", &[("mountpoint", "/lock")], &[])]);
+        let ds = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+        let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot/lock")).unwrap();
+        for (k, x) in [("encryption", "aes-256-gcm"), ("encryptionroot", "zroot/lock"), ("keyformat", "passphrase"), ("keylocation", loc)] {
+            d.put(k, x);
+        }
+        let a = ["l.json", "--repo", "/r", "--password-file", "/p", "--key-file", "zroot/lock=/tmp/k"].map(str::to_string);
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&a) else {
+            unreachable!()
+        };
+        let m = Mapping { pairs: vec![("vtbd0".into(), "vtbd4".into())], ..Mapping::default() };
+        let b = build(&Layout::from_json(v).unwrap(), &o, &m);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(words(&b, Stage::Format).contains("keylocation=file:///tmp/k"), "{}", words(&b, Stage::Format));
+        assert!(words(&b, Stage::Boot).contains(&format!("zfs set keylocation={loc} zroot/lock")), "{}", words(&b, Stage::Boot));
+    }
+}
+
 /// BSD night Z: a pool on a disk with a glabel, no table on it.
 #[test]
 fn a_glabel_on_a_whole_disk_is_that_disk() {

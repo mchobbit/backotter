@@ -31,10 +31,6 @@ pub fn of(layout: &Value) -> Option<&Value> {
         .filter(|v| v.as_object().is_some())
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
 fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
@@ -50,20 +46,6 @@ pub fn part<'a>(sc: &'a Value, r: &str) -> Option<&'a Value> {
         .and_then(Value::as_array)?
         .iter()
         .find(|p| p.get("role").and_then(Value::as_str) == Some(r))
-}
-
-/// "would be NOW bytes (HOW MUCH smaller or bigger)": exact, so that a change
-/// of a few sectors never reads "750 MiB instead of the gadget's 750 MiB".
-fn size_change(now: Option<u64>, was: u64) -> String {
-    match now {
-        None => "would have no size the layout says".into(),
-        Some(n) => format!(
-            "would be {n} bytes ({}, {} {})",
-            crate::report::human(n),
-            crate::report::human(n.abs_diff(was)),
-            if n < was { "smaller" } else { "bigger" }
-        ),
-    }
 }
 
 /// The recovery system --new-machine boots recover mode of, and why.
@@ -152,140 +134,139 @@ echo "snapcore: run mode boots $rk; recovery systems $rs"
     )
 }
 
+/// "would be NOW bytes (HOW MUCH smaller or bigger)": exact, so that a change
+/// of a few sectors never reads "750 MiB instead of the gadget's 750 MiB".
+fn size_change(now: Option<u64>, was: u64) -> String {
+    // autorewritten
+    use crate::report::human;
+    let Some(now) = now else {
+        return "would have no size the layout says".into();
+    };
+    let which = if now < was { "smaller" } else { "bigger" };
+    format!(
+        "would be {now} bytes ({}, {} {which})",
+        human(now),
+        human(now.abs_diff(was))
+    )
+}
+
+fn no_partition(r: &crate::snapcore::Role) -> String {
+    format!("Ubuntu Core: the dump has no {} partition", r.partlabel)
+}
+
 impl Builder<'_> {
     /// The four partitions at snap-bootstrap's mount points: the restored
     /// system's tree, which no fstab line mounts.
     pub(crate) fn snapcore_mounts(&mut self, sc: &Value) -> Vec<(String, Cmd)> {
-        let t = self.opts.target.clone();
-        let mut out = Vec::new();
-        for r in ROLES {
-            let Some(p) = part(sc, r.name) else {
-                self.problems.push(format!(
-                    "Ubuntu Core: the dump has no {} partition",
-                    r.partlabel
-                ));
-                continue;
-            };
-            let src = if p.get("encrypted") == Some(&Value::Bool(true)) {
-                p.at(&["luks", "dm_device"])
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            } else {
-                s(p, "device")
-            };
-            let (Some(src), Some(ty)) = (src, s(p, "fstype").filter(|x| !x.is_empty())) else {
-                self.problems.push(format!(
-                    "Ubuntu Core: the dump doesn't say which filesystem {} holds",
-                    r.partlabel
-                ));
-                continue;
-            };
-            let Some(node) = self.names.dev(&src) else {
-                self.problems.push(format!(
-                    "Ubuntu Core: {} is on {src}, which isn't restored",
-                    r.partlabel
-                ));
-                continue;
-            };
-            out.push((
-                r.at.to_string(),
-                Cmd::new(&[
-                    "mount",
-                    "-t",
-                    &ty,
-                    "-o",
-                    "defaults",
-                    &node,
-                    &format!("{t}{}", r.at),
-                ])
-                .why(format!(
-                    "Ubuntu Core: {}, at snap-bootstrap's mount point",
-                    r.partlabel
-                )),
-            ));
+        let mut mounts = Vec::new();
+        for r in &ROLES {
+            match self.snapcore_mount(sc, r) {
+                Ok(mount) => mounts.push((r.at.to_string(), mount)),
+                Err(problem) => self.problems.push(problem),
+            }
         }
-        out
+        mounts
+    }
+
+    /// The mount of R's partition, or why there is none.
+    fn snapcore_mount(&self, sc: &Value, r: &crate::snapcore::Role) -> Result<Cmd, String> {
+        // autorewritten
+        let name = r.partlabel;
+        let p = part(sc, r.name).ok_or_else(|| no_partition(r))?;
+        // An encrypted one's filesystem is on the opened LUKS2 volume.
+        let source = if p.get_bool("encrypted") == Some(true) {
+            p.str_at(&["luks", "dm_device"])
+        } else {
+            p.get_str("device")
+        };
+        let fstype = p.get_str("fstype").filter(|t| !t.is_empty());
+        let (Some(source), Some(fstype)) = (source, fstype) else {
+            return Err(format!(
+                "Ubuntu Core: the dump doesn't say which filesystem {name} holds"
+            ));
+        };
+        let node = self
+            .names
+            .dev(source)
+            .ok_or_else(|| format!("Ubuntu Core: {name} is on {source}, which isn't restored"))?;
+        let at = format!("{}{}", self.opts.target, r.at);
+        let mount = Cmd::new(&["mount", "-t", fstype, "-o", "defaults", &node, &at]);
+        Ok(mount.why(format!(
+            "Ubuntu Core: {name}, at snap-bootstrap's mount point"
+        )))
     }
 
     /// What version 1 doesn't restore on Ubuntu Core (plan problems), and
     /// what the plan should say (notes).
     fn snapcore_problems(&mut self, sc: &Value) {
-        for r in strs(sc.get("refusals")) {
+        // autorewritten
+        for refusal in strs(sc.get("refusals")) {
             self.problems
-                .push(format!("the dump refused this system: {r}"));
+                .push(format!("the dump refused this system: {refusal}"));
         }
         if self.opts.new_uuids {
             self.problems.push("Ubuntu Core with --new-uuids isn't restored: snap-bootstrap finds the partitions by label and name, the sealed-key objects and the kept LUKS2 headers name their volumes".into());
         }
-        let m = |k: &str| {
-            sc.at(&["model", k])
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        };
-        if m("gadget").as_deref() != Some("pc")
-            || m("architecture").as_deref() != Some("amd64")
-            || m("base").as_deref() != Some("core24")
-        {
+        let model =
+            ["gadget", "architecture", "base"].map(|k| sc.str_at(&["model", k]).unwrap_or("?"));
+        if model != ["pc", "amd64", "core24"] {
+            let [gadget, architecture, base] = model;
             self.problems.push(format!(
-                "Ubuntu Core: version 1 restores Ubuntu Core 24 on the amd64 pc gadget only; this model has gadget {}, architecture {}, base {}",
-                m("gadget").unwrap_or("?".into()),
-                m("architecture").unwrap_or("?".into()),
-                m("base").unwrap_or("?".into())
+                "Ubuntu Core: version 1 restores Ubuntu Core 24 on the amd64 pc gadget only; this model has gadget {gadget}, architecture {architecture}, base {base}"
             ));
         }
-        if sc.at(&["modeenv", "mode"]).and_then(Value::as_str) != Some("run") {
+        let mode = sc.str_at(&["modeenv", "mode"]).unwrap_or("an unknown");
+        if mode != "run" {
             self.problems.push(format!(
-                "Ubuntu Core: the dump was made in {} mode, not run mode",
-                sc.at(&["modeenv", "mode"])
-                    .and_then(Value::as_str)
-                    .unwrap_or("an unknown")
+                "Ubuntu Core: the dump was made in {mode} mode, not run mode"
             ));
         }
-        if let Some(k) = sc
-            .at(&["boot", "kernel_status"])
-            .and_then(Value::as_str)
-            .filter(|k| matches!(*k, "try" | "trying"))
-        {
-            self.problems.push(format!("Ubuntu Core: a kernel refresh was being tried when the dump was made (kernel_status={k}): dump and back up again once it has finished"));
+        if let Some(status @ ("try" | "trying")) = sc.str_at(&["boot", "kernel_status"]) {
+            self.problems.push(format!("Ubuntu Core: a kernel refresh was being tried when the dump was made (kernel_status={status}): dump and back up again once it has finished"));
         }
+        for r in &ROLES {
+            match part(sc, r.name) {
+                Some(p) => self.snapcore_part_problems(r, p),
+                None => self.problems.push(no_partition(r)),
+            }
+        }
+        self.snapcore_unlocking(sc);
+        if sc.u64_at(&["boot_areas", "bios_boot", "image_bytes"]) == Some(0) {
+            self.notes.push("Ubuntu Core: the gadget's BIOS Boot partition is empty (the pc gadget of UC24 boots by UEFI only; its MBR code says \"Please boot in EFI mode\"), so the restored disk boots by UEFI only, as the source did".into());
+        }
+        if self.opts.no_nvram || self.opts.removable {
+            self.notes.push("Ubuntu Core: --no-nvram and --removable change nothing: load makes no UEFI entry (shim's fallback on the restored seed makes it at the first boot), and the seed's EFI/boot/bootx64.efi is the removable path already".into());
+        }
+        self.notes.push("Ubuntu Core finds its partitions by label: boot the restored disk with the source's disk (or any other Ubuntu Core disk) detached".into());
+    }
+
+    /// The problems of P, R's partition: its size and its LUKS2 header.
+    fn snapcore_part_problems(&mut self, r: &crate::snapcore::Role, p: &Value) {
+        // autorewritten
+        let name = r.partlabel;
+        let dev = p.get_str("device").unwrap_or_default();
         // The gadget's geometry: only ubuntu-data may change size (the fit).
-        for r in ROLES {
-            let Some(p) = part(sc, r.name) else {
-                self.problems.push(format!(
-                    "Ubuntu Core: the dump has no {} partition",
-                    r.partlabel
-                ));
-                continue;
-            };
-            let dev = s(p, "device").unwrap_or_default();
-            let was = p.get("size_bytes").and_then(Value::as_u64);
-            let now = self
-                .layout
-                .device(&dev)
-                .and_then(|v| v.get("size_bytes"))
-                .and_then(Value::as_u64);
-            if let (true, Some(was)) = (r.name != "data", was) {
-                if now != Some(was) {
-                    self.problems.push(format!("Ubuntu Core: {} ({dev}) {} instead of the gadget's {was} bytes: only ubuntu-data may change size (--fit-largest or --fit)", r.partlabel, size_change(now, was)));
-                }
-            }
-            if p.get("encrypted") == Some(&Value::Bool(true))
-                && crate::luksheader::kept(&self.layout.v, &dev).is_none()
-            {
-                self.problems.push(format!(
-                    "Ubuntu Core: the dump kept no LUKS2 header of {} ({dev}): a new one would have a new volume key, which neither the TPM-sealed keys nor the recovery key open; dump again as root with cryptsetup at hand",
-                    r.partlabel
-                ));
+        if let Some(was) = p.get_u64("size_bytes").filter(|_| r.name != "data") {
+            let there = self.layout.device(dev);
+            let now = there.and_then(|d| d.get_u64("size_bytes"));
+            if now != Some(was) {
+                self.problems.push(format!("Ubuntu Core: {name} ({dev}) {} instead of the gadget's {was} bytes: only ubuntu-data may change size (--fit-largest or --fit)", size_change(now, was)));
             }
         }
-        let encrypted = sc.get("encrypted") == Some(&Value::Bool(true));
-        // (A kept header nothing can read isn't written back: `luks_unread`.)
-        let unread = super::luksunread::kept_unread(&self.layout.v);
+        if p.get_bool("encrypted") == Some(true)
+            && crate::luksheader::kept(&self.layout.v, dev).is_none()
+        {
+            self.problems.push(format!("Ubuntu Core: the dump kept no LUKS2 header of {name} ({dev}): a new one would have a new volume key, which neither the TPM-sealed keys nor the recovery key open; dump again as root with cryptsetup at hand"));
+        }
+    }
+
+    /// How the restored system's first boot gets at its data: sealed keys,
+    /// --new-machine's recover mode, or nothing to unlock.
+    fn snapcore_unlocking(&mut self, sc: &Value) {
+        // autorewritten
+        let encrypted = sc.get_bool("encrypted") == Some(true);
         if encrypted {
             self.notes.push("Ubuntu Core: the LUKS2 header files the dump kept (by default in /run/bko-holt/luks-headers, RAM) must be kept with the dump: load reads them beside the layout, or in --luks-header-dir".into());
-        }
-        if self.opts.new_machine && !encrypted {
-            self.problems.push("--new-machine is for an encrypted Ubuntu Core: this one isn't, and boots on any machine as it is".into());
         }
         // DECISION(ubuntu-core-new-machine): an encrypted Ubuntu Core starts in recover mode only
         // with --new-machine. Alternative: do so by itself where the PC differs. User, 2026-11-14.
@@ -297,66 +278,82 @@ impl Builder<'_> {
                 Err(e) => self.problems.push(e),
             }
         } else if encrypted {
-            if !unread {
+            // (A kept header nothing can read isn't written back: `luks_unread`.)
+            if !super::luksunread::kept_unread(&self.layout.v) {
                 self.notes.push("Ubuntu Core with TPM-sealed FDE: both LUKS2 headers come back byte for byte. On the same machine (the same TPM and Secure Boot variables, dbx included) it boots unattended only if nothing was resealed since the backup: a kernel, gadget or snapd refresh or a new recovery system after it reseals the keys and advances the TPM's policy counter, which revokes the restored sealed keys. On another TPM, after a firmware or dbx reset, or after such a reseal, run mode can't unlock and reboots in a loop: load with --new-machine, whose first boot is recover mode".into());
             }
         } else {
+            if self.opts.new_machine {
+                self.problems.push("--new-machine is for an encrypted Ubuntu Core: this one isn't, and boots on any machine as it is".into());
+            }
             self.notes.push("Ubuntu Core (unencrypted): restored file for file; it boots unattended on any machine by UEFI".into());
         }
-        if sc
-            .at(&["boot_areas", "bios_boot", "image_bytes"])
-            .and_then(Value::as_u64)
-            == Some(0)
-        {
-            self.notes.push("Ubuntu Core: the gadget's BIOS Boot partition is empty (the pc gadget of UC24 boots by UEFI only; its MBR code says \"Please boot in EFI mode\"), so the restored disk boots by UEFI only, as the source did".into());
-        }
-        if self.opts.no_nvram || self.opts.removable {
-            self.notes.push("Ubuntu Core: --no-nvram and --removable change nothing: load makes no UEFI entry (shim's fallback on the restored seed makes it at the first boot), and the seed's EFI/boot/bootx64.efi is the removable path already".into());
-        }
-        self.notes.push("Ubuntu Core finds its partitions by label: boot the restored disk with the source's disk (or any other Ubuntu Core disk) detached".into());
     }
 
     /// The boot stage on Ubuntu Core (docs/design/ubuntu-core.md, "load").
     pub(crate) fn snapcore_boot(&mut self, sc: &Value) -> Vec<Cmd> {
+        // autorewritten
         self.snapcore_problems(sc);
-        let t = self.opts.target.clone();
-        let mut out = vec![Cmd::note(format!(
-            "refuses to start unless {t}/{MARKER} is there: the restored ubuntu-data"
-        ))];
-        out.push(self.atimes_cmd(&t, "if-missing"));
-        let what = "Ubuntu Core: ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data are restored as they were; no grub-install, no update-grub, no initramfs, no chroot, and no UEFI entry (shim's fallback on the restored seed makes it at the first boot)";
-        self.notes.push(what.into());
-        out.push(Cmd::note(what));
-        let wk = strs(sc.at(&["modeenv", "current_kernels"])).join(" ");
-        let ws = strs(sc.at(&["modeenv", "current_recovery_systems"])).join(" ");
-        out.push(Cmd::new(&["sh", "-c", &check_script(&t, &wk, &ws)]).why("modeenv's kernels and recovery systems are on the restored ubuntu-boot and ubuntu-seed, and the run-mode kernel is one of them").warns());
-        // The gadget's MBR code and BIOS Boot core.img, byte for byte.
-        if let Some(a) = sc.get("boot_areas").filter(|a| !a.is_null()) {
-            let disk = s(a, "disk").unwrap_or_default();
-            match self.names.mapping.target_of(&disk) {
-                Some(tgt) => {
-                    let exe = std::env::current_exe().map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-                    out.push(Cmd::new(&["sh", "-c", &boot_areas_script(&exe, &self.opts.layout, &disk, &format!("/dev/{tgt}"))]).why(format!(
-                        "{disk} -> /dev/{tgt}: the gadget's MBR code, and BIOS Boot's core.img when it has one, byte for byte (UEFI boots shim from the seed)"
-                    )));
-                }
-                None => self.problems.push(format!("Ubuntu Core: {disk}, the disk with the gadget's partitions, isn't mapped to a target")),
-            }
-        // (Couldn't be read: load/bootarea.rs says it.)
-        } else if sc.get("boot_areas_error").is_none() {
-            self.notes.push("Ubuntu Core: the dump has neither the MBR's boot code nor BIOS Boot's core.img, so the restored disk boots by UEFI only".into());
-        }
-        if self.opts.new_machine && sc.get("encrypted") == Some(&Value::Bool(true)) {
+        let t = self.opts.target.as_str();
+        let mut steps = vec![
+            Cmd::note(format!(
+                "refuses to start unless {t}/{MARKER} is there: the restored ubuntu-data"
+            )),
+            self.atimes_cmd(t, "if-missing"),
+        ];
+        let as_it_was = "Ubuntu Core: ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data are restored as they were; no grub-install, no update-grub, no initramfs, no chroot, and no UEFI entry (shim's fallback on the restored seed makes it at the first boot)";
+        self.notes.push(as_it_was.into());
+        steps.push(Cmd::note(as_it_was));
+        let kernels = strs(sc.at(&["modeenv", "current_kernels"])).join(" ");
+        let systems = strs(sc.at(&["modeenv", "current_recovery_systems"])).join(" ");
+        steps.push(
+            Cmd::new(&["sh", "-c", &check_script(t, &kernels, &systems)])
+                .why("modeenv's kernels and recovery systems are on the restored ubuntu-boot and ubuntu-seed, and the run-mode kernel is one of them")
+                .warns(),
+        );
+        steps.extend(self.snapcore_boot_areas(sc));
+        if self.opts.new_machine && sc.get_bool("encrypted") == Some(true) {
+            // (No good recovery system: snapcore_unlocking says it.)
             if let Ok((label, _)) = recover_system(sc) {
-                out.push(
-                    Cmd::new(&["grub-editenv", &format!("{t}/run/mnt/ubuntu-seed/EFI/ubuntu/grubenv"), "set", "snapd_recovery_mode=recover", &format!("snapd_recovery_system={label}")])
+                let grubenv = format!("{t}/run/mnt/ubuntu-seed/EFI/ubuntu/grubenv");
+                let system = format!("snapd_recovery_system={label}");
+                steps.push(
+                    Cmd::new(&["grub-editenv", &grubenv, "set", "snapd_recovery_mode=recover", &system])
                         .why(format!("--new-machine: the first boot is recover mode of {label}, which asks for the recovery key (what `snap reboot --recover {label}` writes)")),
                 );
             }
         }
-        out.push(log_copy(&format!("{t}/run/mnt/data/system-data"), &format!("{t}/{LOG}")).why("this restore's log, on the restored system (/var/log is ubuntu-data's system-data/var/log)"));
-        out.extend(self.boot_tail(&t));
-        out
+        steps.push(
+            log_copy(&format!("{t}/run/mnt/data/system-data"), &format!("{t}/{LOG}"))
+                .why("this restore's log, on the restored system (/var/log is ubuntu-data's system-data/var/log)"),
+        );
+        steps.extend(self.boot_tail(t));
+        steps
+    }
+
+    /// The step that writes the gadget's MBR code and BIOS Boot core.img
+    /// back, byte for byte.
+    fn snapcore_boot_areas(&mut self, sc: &Value) -> Option<Cmd> {
+        // autorewritten
+        let Some(areas) = sc.get("boot_areas").filter(|a| !a.is_null()) else {
+            // (Couldn't be read: load/bootarea.rs says it.)
+            if sc.get("boot_areas_error").is_none() {
+                self.notes.push("Ubuntu Core: the dump has neither the MBR's boot code nor BIOS Boot's core.img, so the restored disk boots by UEFI only".into());
+            }
+            return None;
+        };
+        let disk = areas.get_str("disk").unwrap_or_default();
+        let Some(target) = self.names.mapping.target_of(disk) else {
+            self.problems.push(format!("Ubuntu Core: {disk}, the disk with the gadget's partitions, isn't mapped to a target"));
+            return None;
+        };
+        let dev = format!("/dev/{target}");
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        let script = boot_areas_script(&exe, &self.opts.layout, disk, &dev);
+        Some(Cmd::new(&["sh", "-c", &script]).why(format!(
+            "{disk} -> {dev}: the gadget's MBR code, and BIOS Boot's core.img when it has one, byte for byte (UEFI boots shim from the seed)"
+        )))
     }
 }
 

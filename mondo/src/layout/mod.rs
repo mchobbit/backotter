@@ -239,27 +239,13 @@ pub struct Open {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answers(pub BTreeMap<String, String>);
 
-/// A value only the user can give.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Need {
-    /// For `--set`.
-    pub name: String,
-    pub why: String,
-    pub offer: Option<String>,
-}
-
-/// What is wrong with a layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fault {
-    pub path: String,
-    pub text: String,
-}
-
 /// A value that isn't as the backup gives it.  `None`: not there.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edit {
     pub path: String,
+    /// In the layout made from the backup.
     pub made: Option<Value>,
+    /// In the user's file.
     pub file: Option<Value>,
 }
 
@@ -281,6 +267,22 @@ impl From<Refusal> for Stop {
             faults: Vec::new(),
         }
     }
+}
+
+/// A value only the user can give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Need {
+    /// For `--set`.
+    pub name: String,
+    pub why: String,
+    pub offer: Option<String>,
+}
+
+/// What is wrong with a layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fault {
+    pub path: String,
+    pub text: String,
 }
 
 impl From<NotUnderstood> for Refusal {

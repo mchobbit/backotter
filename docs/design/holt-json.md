@@ -2438,7 +2438,7 @@ fit's own (one rule, fit's, so the stick never does its own sums):
 | `fill` | true for a smaller disk only `--fit SRC=fill` takes (past 99 %, the data fitting; `fit_pct` null), else false |
 | `fit_pct` | the smallest whole percentage `--fit-largest` (or `--fit SRC=PCT`) that makes the fit succeed, for a smaller disk; for a bigger one, the percentage that would use the whole extra; null where none does |
 | `change_pct` | how much the largest partition changes, as a percentage of its size (one decimal): the figure the screens show ("/ by 4.3 %") and compare with 10 % |
-| `partition`, `mount` | the largest partition and what's mounted on it (or on the file system inside it) |
+| `partition`, `mount` | the largest partition and what's mounted on it (or on the file system inside it): the shortest mount point, a second view of a directory (`alias_of`) only where there is no other |
 | `old_bytes`, `new_bytes` | its size now and with `fit_pct` |
 | `used_bytes` | the space used at the backup, from the dump (null where the dump has none, and, since 2026-12-24, where another mount hid each of its own: the size there is the other's) |
 | `margin_bytes` | the room fit wants beside the data (today max(1 GiB, 5 % of the space used): `SPARE_BYTES`, `SPARE_PCT`) |

@@ -50,7 +50,7 @@
           "partition": "vda3",
           "size_bytes": 7821328384,
           "holds": "xfs",
-          "mount": "/home",
+          "mount": "/persist",
           "used_bytes": 204443648
         }
       },
@@ -105,7 +105,7 @@
           "fill": false,
           "change_pct": null,
           "partition": "vda3",
-          "mount": "/home",
+          "mount": "/persist",
           "old_bytes": 7821328384,
           "new_bytes": null,
           "used_bytes": 204443648,

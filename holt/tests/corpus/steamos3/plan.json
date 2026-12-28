@@ -50,7 +50,7 @@
           "partition": "nvme0n1p8",
           "size_bytes": 57041465344,
           "holds": "ext4",
-          "mount": "/nix",
+          "mount": "/home",
           "used_bytes": 1156288512
         }
       },
@@ -105,7 +105,7 @@
           "fill": false,
           "change_pct": null,
           "partition": "nvme0n1p8",
-          "mount": "/nix",
+          "mount": "/home",
           "old_bytes": 57041465344,
           "new_bytes": null,
           "used_bytes": 1156288512,

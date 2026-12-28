@@ -919,7 +919,9 @@ fn mounts(v: &Value) -> impl Iterator<Item = (&Value, bool)> {
 /// The dump's mount of what's on source device DEV (vda3), or else of what
 /// sits on it (a LUKS mapping, an LV, an array), nearest first and the
 /// shortest mount point of those, one that was hidden last, and whether it was:
-/// None where nothing on it was mounted.
+/// None where nothing on it was mounted.  A second view of a directory
+/// (`alias_of`: `SteamOS`'s /nix is one of /home) comes after the mounts
+/// themselves, as its name says little of what is there.
 fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<(&'a Value, bool)> {
     let mounts: Vec<(&Value, bool)> = mounts(v).collect();
     let mut level = vec![dev.to_string()];
@@ -927,7 +929,10 @@ fn mount_entry<'a>(v: &'a Value, dev: &str) -> Option<(&'a Value, bool)> {
         let here = mounts
             .iter()
             .filter(|(m, _)| s(m, "device").is_some_and(|d| level.contains(&d)))
-            .min_by_key(|(m, hidden)| (*hidden, s(m, "target").map_or(usize::MAX, |t| t.len())));
+            .min_by_key(|(m, hidden)| {
+                let len = s(m, "target").map_or(usize::MAX, |t| t.len());
+                (*hidden, m.get("alias_of").is_some(), len)
+            });
         if let Some(m) = here {
             return Some(*m);
         }
@@ -8412,6 +8417,19 @@ mod tests {
         let at = env!("CARGO_MANIFEST_DIR");
         let p = format!("{at}/tests/corpus/{name}/src.json");
         crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    /// A partition is named by where it was mounted, not by a shorter second view
+    /// of one of its directories, unless there is nothing else.
+    #[test]
+    fn a_second_view_doesnt_name_the_partition() {
+        let mut v = corpus("steamos3");
+        assert_eq!(mount_of(&v, "nvme0n1p8").as_deref(), Some("/home"));
+        assert_eq!(mount_of(&corpus("tinyhat64"), "vda3").as_deref(), Some("/persist"));
+        assert_eq!(mount_of(&corpus("uc24"), "vda5").as_deref(), Some("/writable"));
+        let mounts = v.at_mut(&["storage", "mounts"]).and_then(Value::as_array_mut);
+        mounts.unwrap().retain(|m| m.get("alias_of").is_some());
+        assert_eq!(mount_of(&v, "nvme0n1p8").as_deref(), Some("/nix"));
     }
 
     /// load takes no --fit for `SteamOS` and KDE Linux, so the size verdicts offer

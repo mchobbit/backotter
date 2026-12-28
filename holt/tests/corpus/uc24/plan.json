@@ -50,7 +50,7 @@
           "partition": "vda5",
           "size_bytes": 6509542912,
           "holds": "ext4",
-          "mount": "/snap",
+          "mount": "/writable",
           "used_bytes": 1117347840
         }
       },
@@ -105,7 +105,7 @@
           "fill": false,
           "change_pct": null,
           "partition": "vda5",
-          "mount": "/snap",
+          "mount": "/writable",
           "old_bytes": 6509542912,
           "new_bytes": null,
           "used_bytes": 1117347840,

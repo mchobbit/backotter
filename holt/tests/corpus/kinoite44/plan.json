@@ -50,7 +50,7 @@
           "partition": "vda3",
           "size_bytes": 31581011968,
           "holds": "btrfs",
-          "mount": "/etc",
+          "mount": "/var",
           "used_bytes": 5424492544
         }
       },
@@ -105,7 +105,7 @@
           "fill": false,
           "change_pct": null,
           "partition": "vda3",
-          "mount": "/etc",
+          "mount": "/var",
           "old_bytes": 31581011968,
           "new_bytes": null,
           "used_bytes": 5424492544,

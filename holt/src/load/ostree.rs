@@ -115,37 +115,26 @@ for d, _, files in os.walk(top):
 /// otherwise (fstab's /var, a btrfs subvolume of its own: Kinoite's), or
 /// when the path has a `.` or `..` component.
 fn running_var_in_physical_root(layout: &Layout) -> Option<String> {
-    let phys = layout.str_at(&["storage", "physical_root"])?;
-    let mounts = layout.arr(&["storage", "mounts"]);
-    let target = |t: &str| {
-        mounts
-            .iter()
-            .find(|m| m.get("target").and_then(Value::as_str) == Some(t))
+    // autorewritten
+    let physical_root = layout.str_at(&["storage", "physical_root"])?;
+    let mounted_at = |target: &str| {
+        let mounts = layout.arr(&["storage", "mounts"]);
+        mounts.iter().find(|m| m.get_str("target") == Some(target))
     };
-    let pm = target(phys)?;
-    let vm = target("/var")?;
-    if vm.get("alias_of").and_then(Value::as_str) != Some(phys)
-        || vm.get("devno").is_none()
-        || vm.get("devno") != pm.get("devno")
-    {
+    let root = mounted_at(physical_root)?;
+    let var = mounted_at("/var")?;
+    let same_device = var.get("devno").is_some() && var.get("devno") == root.get("devno");
+    if var.get_str("alias_of") != Some(physical_root) || !same_device {
         return None;
     }
-    let (pr, vr) = (
-        pm.get("root").and_then(Value::as_str)?,
-        vm.get("root").and_then(Value::as_str)?,
-    );
-    let rel = if pr == "/" {
-        vr
-    } else {
-        vr.strip_prefix(pr.trim_end_matches('/'))?
-    };
-    (rel.starts_with('/')
-        && rel.len() > 1
-        && rel
-            .split('/')
-            .skip(1)
-            .all(|c| !c.is_empty() && c != "." && c != ".."))
-    .then(|| rel.to_string())
+    // A mount's own `root`: the directory of its filesystem it shows.
+    let root_dir = root.get_str("root")?.trim_end_matches('/');
+    let below = var.get_str("root")?.strip_prefix(root_dir)?;
+    below
+        .strip_prefix('/')?
+        .split('/')
+        .all(|c| !matches!(c, "" | "." | ".."))
+        .then(|| below.to_string())
 }
 
 /// os-release's ID of the one ostree system whose LUKS and LVM load restores
@@ -161,44 +150,45 @@ const OPENKYLIN: &str = "openkylin";
 /// VG's and LV's names).  Not a kernel name (`/dev/nvme0n1p3`) nor a link
 /// that names hardware (`/dev/disk/by-id/`, `by-path/`).
 fn crypttab_spec_kept(spec: &str, lvs: &[String]) -> bool {
-    ["UUID=", "PARTUUID=", "PARTLABEL=", "LABEL="]
-        .iter()
-        .chain(&[
-            "/dev/disk/by-uuid/",
-            "/dev/disk/by-partuuid/",
-            "/dev/disk/by-partlabel/",
-            "/dev/disk/by-label/",
-        ])
-        .any(|p| spec.strip_prefix(p).is_some_and(|r| !r.is_empty()))
-        || lvs.iter().any(|l| l == spec)
+    // autorewritten
+    [
+        "UUID=",
+        "PARTUUID=",
+        "PARTLABEL=",
+        "LABEL=",
+        "/dev/disk/by-uuid/",
+        "/dev/disk/by-partuuid/",
+        "/dev/disk/by-partlabel/",
+        "/dev/disk/by-label/",
+    ]
+    .iter()
+    .any(|by| spec.strip_prefix(by).is_some_and(|name| !name.is_empty()))
+        || lvs.iter().any(|lv| lv == spec)
 }
 
 /// The paths of the layout's logical volumes: /dev/VG/LV and
 /// /dev/mapper/VG-LV (each `-` in a name doubled, as device-mapper's).
 fn lv_paths(layout: &Layout) -> Vec<String> {
-    let mut out = Vec::new();
-    for vg in layout.arr(&["storage", "lvm", "volume_groups"]) {
-        let Some(v) = vg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) else {
-            continue;
-        };
-        for lv in vg
-            .get("logical_volumes")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let Some(l) = lv.get("name").and_then(Value::as_str).filter(|l| !l.is_empty()) else {
-                continue;
-            };
-            out.push(format!("/dev/{v}/{l}"));
-            out.push(format!(
-                "/dev/mapper/{}-{}",
-                v.replace('-', "--"),
-                l.replace('-', "--")
-            ));
+    // autorewritten
+    fn name(v: &Value) -> Option<&str> {
+        v.get_str("name").filter(|n| !n.is_empty())
+    }
+    let mapped = |name: &str| name.replace('-', "--");
+    let mut paths = Vec::new();
+    for group in layout.arr(&["storage", "lvm", "volume_groups"]) {
+        let Some(vg) = name(group) else { continue };
+        for lv in group.arr_at(&["logical_volumes"]).iter().filter_map(name) {
+            paths.push(format!("/dev/{vg}/{lv}"));
+            paths.push(format!("/dev/mapper/{}-{}", mapped(vg), mapped(lv)));
         }
     }
-    out
+    paths
+}
+
+/// Whether any device of the layout holds a signature of type TY
+/// (`crypto_LUKS`).
+fn any_content(layout: &Layout, ty: &str) -> bool {
+    all_devices(&layout.v).any(|d| d.str_at(&["content", "type"]) == Some(ty))
 }
 
 /// openKylin's mount points its physical root lacks
@@ -237,11 +227,6 @@ pub(crate) fn absent_mount_points(layout: &Layout) -> Vec<String> {
     v
 }
 
-/// Whether any device of the layout holds a `CONTENT_TYPE` signature.
-fn any_content(layout: &Layout, ty: &str) -> bool {
-    all_devices(&layout.v).any(|x| x.at(&["content", "type"]).and_then(Value::as_str) == Some(ty))
-}
-
 impl Builder<'_> {
     /// The mount stage's steps on openKylin for DIR, the target's P, one
     /// of `absent_mount_points`, which C mounts: the directory made, its
@@ -265,9 +250,7 @@ impl Builder<'_> {
         );
         let d = super::shell_quote(dir);
         let up = super::shell_quote(dir.rsplit_once('/').map_or("/", |(a, _)| a));
-        let msg = super::shell_quote(&format!(
-            "{dir}: its parent isn't there to make it in"
-        ));
+        let msg = super::shell_quote(&format!("{dir}: its parent isn't there to make it in"));
         let mkdir = Cmd::new(&[
             "sh",
             "-c",
@@ -314,10 +297,8 @@ impl Builder<'_> {
         }
         for p in &paths {
             let d = super::shell_quote(&format!("{t}{p}"));
-            let up = super::shell_quote(&format!(
-                "{t}{}",
-                p.rsplit_once('/').map_or("", |(a, _)| a)
-            ));
+            let up =
+                super::shell_quote(&format!("{t}{}", p.rsplit_once('/').map_or("", |(a, _)| a)));
             out.push(Cmd::new(&[
                 "sh",
                 "-c",

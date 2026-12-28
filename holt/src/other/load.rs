@@ -1088,7 +1088,8 @@ impl Builder<'_> {
             // The words the sh -c scripts below take, quoted (a word with
             // nothing to quote stays bare).
             let (qtgt, qdev) = (q(&tgt), q(&dev));
-            let erased = self.opts.erase.iter().any(|e| e == &dev || e == &tgt);
+            let erased = self.names.mapping.erased.contains(&tgt)
+                || self.opts.erase.iter().any(|e| e == &dev || e == &tgt);
             if d.table.is_none() {
                 // Its file system or GELI provider goes over the start only:
                 // an old pool's labels or a GPT's backup would stay at the end.

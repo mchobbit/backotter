@@ -39,6 +39,7 @@ pub mod gentoo_bls;
 pub mod gnomeos;
 pub mod grubmeta;
 pub mod grubprefix;
+pub(crate) mod inbackup;
 pub mod jsonout;
 pub mod kdelinux;
 pub mod kernelfs;

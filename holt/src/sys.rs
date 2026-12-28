@@ -854,6 +854,19 @@ impl Runner for FakeRunner {
         !self.missing.iter().any(|m| m == prog)
     }
 
+    /// The backup is there and holds the system (load/inbackup.rs), unless
+    /// an answer or an exit status is given for the question.
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        let said = self.run_archiver(path, args, env, false);
+        let ls = args.contains(&"ls") && !self.exits.contains_key(&fake_key(path, args));
+        said.or_else(|e| if ls { Ok(args[args.len() - 1].into()) } else { Err(e) })
+    }
+
     /// Only for a command `exits` names.
     fn no_answer_fails(&self, prog: &str, args: &[&str]) -> bool {
         let key = std::iter::once(prog)

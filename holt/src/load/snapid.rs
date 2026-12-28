@@ -20,7 +20,7 @@ use std::rc::Rc;
 pub(crate) type Asked = Rc<OnceCell<Result<String, String>>>;
 
 /// The environment's variables, by name.
-type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+pub(crate) type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// Whether the copy on the disks is of the snapshot a run restores.
 #[derive(Debug, PartialEq, Eq)]
@@ -113,7 +113,11 @@ fn ask(word: &str, opts: &Options, sys: &Sys, var: Var<'_>) -> Result<String, St
 /// again: a regular file, or a value or a command in a variable of its own
 /// (VAR).  Else why not: it would ask for it, or it's a pipe
 /// (`--password-file <(...)`), whose one reading is the copy's.
-fn password_again(opts: &Options, sys: &Sys, var: Var<'_>) -> Result<(), String> {
+pub(crate) fn password_again(
+    opts: &Options,
+    sys: &Sys,
+    var: Var<'_>,
+) -> Result<(), String> {
     let own = if super::rawvol::is_restic(&opts.archiver) {
         "RESTIC_PASSWORD"
     } else {

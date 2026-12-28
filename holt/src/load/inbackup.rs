@@ -1,0 +1,208 @@
+//! Whether the backup can be restored from at all, asked before the disks are
+//! erased: a repository that isn't there, a wrong password, a snapshot that
+//! doesn't exist, or one with the system somewhere else than at its top (a
+//! disk that was mounted at /mnt/old for the backup, another machine's home
+//! directory).  Without it each of these showed only once the restore stage
+//! began, with the disks erased already.
+//!
+//! One question to the archiver: `ls` of the file that the restore stage's
+//! read-back looks for in the restored tree (`other::restored_marker`:
+//! /etc/fstab on most systems; of the snapshot's top directory for an
+//! image-based one, which has another).  Not asked:
+//!
+//! - in a run that erases nothing (a stage of its own on disks partitioned
+//!   already), or that restores nothing;
+//! - where the archiver would ask for the password on the terminal, or reads
+//!   it from a pipe, which the restore stage needs whole
+//!   (`snapid::password_again`);
+//! - under --json: bko-rescue has read the dump out of that snapshot before.
+//!
+//! An answer that doesn't come within `Runner::ask_archiver`'s limit says
+//! nothing of the backup: a note, and the run goes on.
+
+use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
+use super::layout::Layout;
+use super::{Options, Stage, rawlist, rawvol, snapid};
+use crate::sys::Sys;
+
+/// What is wrong with OPTS's backup, or why that isn't known.  EXE is the
+/// archiver's path, once the checks have found it to be `BackOtter`'s.
+pub(crate) fn check(
+    sys: &Sys,
+    layout: &Layout,
+    opts: &Options,
+    exe: Option<&str>,
+    problems: &mut Problems,
+    notes: &mut Vec<Note>,
+) {
+    let (Some(repo), Some(exe)) = (opts.repo.as_deref(), exe) else {
+        return;
+    };
+    let restores = |s: &Stage| matches!(s, Stage::Plan | Stage::Restore);
+    if opts.json || !opts.stages().iter().any(restores) || rawlist::hidden(opts, repo).is_some() {
+        return;
+    }
+    if snapid::password_again(opts, sys, &|v| std::env::var_os(v)).is_err() {
+        return;
+    }
+    let marker = match crate::other::restored_marker(&layout.v) {
+        m @ ("etc/fstab" | "etc/vfstab" | "etc/hostname" | "system" | "boot") => format!("/{m}"),
+        // An image-based system's: only whether the snapshot can be read.
+        _ => "/".into(),
+    };
+    let mut a = rawlist::repo_args(opts, repo);
+    // (rustic-bko's own: `plan::archiver_problem` lets no other run.)
+    let at = rawvol::snapshot_path(&opts.snapshot, &marker);
+    a.extend(["--no-progress".into(), "ls".into(), at]);
+    let args: Vec<&str> = a.iter().map(String::as_str).collect();
+    let said = sys.ask_archiver(exe, &args, &rawlist::repo_env(opts, repo));
+    let snap = &opts.snapshot;
+    match said {
+        Ok(_) => {}
+        Err(e) if !not_in_tree(&e) => {
+            let e = super::plan::text_repo_redacted(&e).into_owned();
+            if ran_out(&e) {
+                notes.push(Note::new(
+                    NoteCode::Other,
+                    format!("whether the backup can be read wasn't checked: {e}"),
+                ));
+                return;
+            }
+            problems.push(
+                Problem::new(
+                    ProblemCode::BackupUnusable,
+                    format!(
+                        "snapshot {snap} of the backup can't be read, so nothing is erased: {e}"
+                    ),
+                )
+                .with("why", "unread")
+                .with("snapshot", snap.as_str()),
+            );
+        }
+        Err(_) => problems.push(
+            Problem::new(
+                ProblemCode::BackupUnusable,
+                format!(
+                    "snapshot {snap} of the backup has no {marker}, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR"
+                ),
+            )
+            .with("why", "no_system")
+            .with("snapshot", snap.as_str()),
+        ),
+    }
+}
+
+/// Whether E is rustic's word for a path that the snapshot doesn't have.
+fn not_in_tree(e: &str) -> bool {
+    e.contains("not found in tree") || e.contains("is not a directory")
+}
+
+/// Whether E says that the archiver was stopped at the time limit.
+fn ran_out(e: &str) -> bool {
+    e.contains(" gave no answer in ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::{Parsed, parse_args};
+    use crate::sys::Runner;
+    use crate::testutil::Tree;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// The archiver's answer, and what it was asked.
+    struct Says(Result<String, String>, Rc<RefCell<Vec<String>>>);
+
+    impl Runner for Says {
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+
+        fn run_archiver(
+            &self,
+            path: &str,
+            args: &[&str],
+            _: &[(String, String)],
+            asks: bool,
+        ) -> Result<String, String> {
+            assert!(!asks);
+            self.1.borrow_mut().push(format!("{path} {}", args.join(" ")));
+            self.0.clone()
+        }
+    }
+
+    /// What the archiver is asked for a run with A, and the problems and notes
+    /// of its ANSWER.
+    fn asked(a: &[&str], answer: Result<&str, &str>) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let t = Tree::new("load-inbackup");
+        let exe = "/usr/sbin/rustic-bko";
+        t.file(exe, "").file("/k/pw", "pw");
+        let log = Rc::default();
+        let says = Says(answer.map(str::to_string).map_err(str::to_string), Rc::clone(&log));
+        let sys = Sys::new(t.root(), Box::new(says), true);
+        let v: Vec<String> = [&["l.json", "--repo", "/srv/r"], a]
+            .concat()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let Parsed::Run(o) = parse_args(&v).unwrap() else {
+            unreachable!()
+        };
+        let dump = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/corpus/freebsd15/src.json");
+        let v = crate::json::parse(&std::fs::read_to_string(dump).unwrap()).unwrap();
+        let lay = Layout::from_json(v).unwrap();
+        let (mut problems, mut notes) = (Problems::default(), Vec::new());
+        check(&sys, &lay, &o, Some(exe), &mut problems, &mut notes);
+        drop(sys);
+        (
+            Rc::into_inner(log).unwrap().into_inner(),
+            problems.texts(),
+            notes.iter().map(ToString::to_string).collect(),
+        )
+    }
+
+    const PW: &[&str] = &["--password-file", "/k/pw"];
+
+    #[test]
+    fn a_backup_with_the_system_at_its_top_is_no_problem() {
+        fn with<'a>(a: &[&'a str]) -> Vec<&'a str> {
+            [PW, a].concat()
+        }
+        let (q, p, n) = asked(&with(&[]), Ok("fstab\n"));
+        assert_eq!(
+            q,
+            ["/usr/sbin/rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/r --password-file /k/pw --no-progress ls latest:/etc/fstab"]
+        );
+        assert!(p.is_empty() && n.is_empty(), "{p:?} {n:?}");
+        let (q, p, _) = asked(&with(&["--snapshot", "1e2a93c1:/tmp/src"]), Ok("fstab\n"));
+        assert!(q[0].ends_with(" ls 1e2a93c1:/tmp/src/etc/fstab"), "{q:?}");
+        assert!(p.is_empty(), "{p:?}");
+    }
+
+    /// Each would have shown only after the disks were erased.
+    #[test]
+    fn a_backup_that_cannot_be_restored_is_a_problem() {
+        let none = "snapshot latest of the backup has no /etc/fstab, so it isn't one of this system from its top directory: choose another with --snapshot ID, or, if the system was mounted at /DIR when it was backed up, give --snapshot ID:/DIR";
+        for answer in ["Node `etc` not found in tree.", "Node `etc` is not a directory."] {
+            assert_eq!(asked(PW, Err(answer)).1, [none], "{answer}");
+        }
+        let wrong = "The password that has been entered, seems to be incorrect.";
+        assert_eq!(
+            asked(PW, Err(wrong)).1,
+            [format!("snapshot latest of the backup can't be read, so nothing is erased: {wrong}")]
+        );
+    }
+
+    /// No answer in time says nothing of the backup; and where the question
+    /// would ask for the password, or nothing is restored, none is put.
+    #[test]
+    fn when_nothing_is_known_the_run_goes_on() {
+        let (_, p, n) = asked(PW, Err("/usr/sbin/rustic-bko gave no answer in 20 seconds"));
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(n, ["whether the backup can be read wasn't checked: /usr/sbin/rustic-bko gave no answer in 20 seconds"]);
+        for a in [&[][..], &["--password-file", "/k/pw", "--through", "format"][..]] {
+            assert!(asked(a, Err("no")).0.is_empty(), "{a:?}");
+        }
+    }
+}

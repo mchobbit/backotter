@@ -1176,6 +1176,17 @@ fn check_listed(
         _ => Stage::WRITING.to_vec(),
     };
     problems.extend(missing_tools(sys, &built, &scripts));
+    // The backup itself, while the disks still hold what they held.
+    if wipes {
+        super::inbackup::check(
+            sys,
+            layout,
+            opts,
+            exe.as_deref(),
+            &mut problems,
+            &mut raw_notes.0,
+        );
+    }
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
     let only = super::unbacked::only_copy_problems(

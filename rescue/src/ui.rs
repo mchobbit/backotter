@@ -331,6 +331,7 @@ pub struct Input {
 
 impl Input {
     pub fn new(chrome: Chrome, text: Clean) -> Input {
+        // autorewritten
         Input {
             chrome,
             text,
@@ -456,16 +457,17 @@ pub struct Review {
     pub buttons: Vec<Button>,
 }
 
-/// Whether `typed` confirms `expect`: case and spaces aside.
+/// Whether `typed` confirms `expect`: case and spaces aside.  A blank
+/// `expect` can't be confirmed, not even by typing nothing.
 pub fn matches(typed: &str, expect: &str) -> bool {
-    let norm = |s: &str| -> String {
-        s.chars()
-            .filter(|c| !c.is_whitespace())
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    let e = norm(expect);
-    !e.is_empty() && norm(typed) == e
+    !expect.trim().is_empty() && bare(typed).eq(bare(expect))
+}
+
+/// The characters `matches` compares.
+fn bare(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
 }
 
 /// Yes or no.  `buttons` are any more after the two (a Back, a Shell).

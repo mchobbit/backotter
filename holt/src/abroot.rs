@@ -360,227 +360,140 @@ pub(crate) struct Dump {
 
 /// The note for the `/` entry of `backup_sources`.
 const ROOT_NOTE: &str = "ABRoot's present root: its /etc is an overlay (upper /var/lib/abroot/etc/LABEL), so read / through a non-recursive bind mount (mount --bind / DIR) to back up the raw lower /etc, the tree load restores";
+/// The note for the entries of `init` and the future root.
 const HINT_NOTE: &str = "not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for an XFS, ext3, ext4 or btrfs: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
 
+/// One root's directory in `init`.
+struct InitDir {
+    label: String,
+    kernels: Vec<Kernel>,
+    json: Value,
+}
+
+/// A `vmlinuz-VERSION` in a root's directory in `init`.
+struct Kernel {
+    version: String,
+    vmlinuz_bytes: Option<u64>,
+    initrd_bytes: Option<u64>,
+    /// Whether its `config-VERSION` is there.
+    config: bool,
+}
+
 /// What `init/LABEL/` holds, read at BASE (init's mount): its files, the
-/// kernel versions, abroot.cfg.
-fn init_dir(
-    sys: &Sys,
-    base: &str,
-    label: &str,
-) -> (Value, Vec<(String, Option<u64>, Option<u64>, bool)>) {
+/// kernels, abroot.cfg.
+fn init_dir(sys: &Sys, base: &str, label: &str) -> InitDir {
+    // autorewritten
     let dir = format!("{base}/{label}");
     let files = sys.list(&dir);
-    let mut kernels = Vec::new();
-    for f in &files {
-        if let Some(k) = f.strip_prefix("vmlinuz-") {
-            kernels.push((
-                k.to_string(),
-                sys.file_size(&format!("{dir}/{f}")),
-                sys.file_size(&format!("{dir}/initrd.img-{k}")),
-                sys.is_file(&format!("{dir}/config-{k}")),
-            ));
-        }
-    }
-    let cfg = sys.read(&format!("{dir}/abroot.cfg")).map(|t| {
-        let c = parse_abroot_cfg(&t, label);
-        Obj::new()
-            .set("linux", c.linux)
-            .set("kernel", c.kernel)
-            .set("initrd", c.initrd)
-            .set("root", c.root)
-            .set("search_uuid", c.search_uuid)
-            .build()
-    });
-    let v = Obj::new()
-        .set("exists", sys.is_dir(&dir))
-        .set("files", files.clone())
-        .set(
-            "kernels",
-            kernels.iter().map(|k| k.0.clone()).collect::<Vec<_>>(),
-        )
-        .set("abroot_cfg", cfg)
-        .build();
-    (v, kernels)
-}
-
-/// A root's /abimage.abr (`ABRoot`'s record of the image extracted into
-/// it), and whether the root is empty (no usr/: a fresh install's other
-/// root), read at BASE.
-fn root_state(sys: &Sys, base: &str) -> (Value, bool) {
-    let base = base.trim_end_matches('/');
-    let abimage = sys
-        .read(&format!("{base}/abimage.abr"))
-        .map(|t| match crate::json::parse(&t) {
-            Ok(v) => {
-                let g = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-                Obj::new()
-                    .set("digest", g("digest"))
-                    .set("timestamp", g("timestamp"))
-                    .set("image", g("image"))
-                    .build()
-            }
-            Err(_) => Obj::new().set("unparsed", true).build(),
-        });
-    (
-        abimage.unwrap_or(Value::Null),
-        !sys.exists(&format!("{base}/usr")),
-    )
-}
-
-/// boot.abroot for a running `ABRoot` system.  FSS are the filesystems the
-/// dump found, with their labels and mounts.
-pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
-    let by_label =
-        |l: &Option<String>| l.as_deref().and_then(|l| fss.iter().find(|f| f.label == l));
-    let (la, lb) = (cfg.str("partLabelA"), cfg.str("partLabelB"));
-    let labels: Vec<String> = [la.clone(), lb.clone()].into_iter().flatten().collect();
-    let init_label = cfg.str("thinInitVolume");
-    let init = by_label(&init_label);
-    let var = by_label(&cfg.str("partLabelVar"));
-    let present = labels
+    let kernels: Vec<Kernel> = files
         .iter()
-        .find(|l| {
-            by_label(&Some(l.to_string())).is_some_and(|f| f.mounted_at.as_deref() == Some("/"))
+        .filter_map(|file| file.strip_prefix("vmlinuz-"))
+        .map(|version| Kernel {
+            version: version.to_string(),
+            vmlinuz_bytes: sys.file_size(&format!("{dir}/vmlinuz-{version}")),
+            initrd_bytes: sys.file_size(&format!("{dir}/initrd.img-{version}")),
+            config: sys.is_file(&format!("{dir}/config-{version}")),
         })
-        .cloned();
-    let future = present
-        .as_ref()
-        .and_then(|p| labels.iter().find(|l| *l != p).cloned());
-    let running = sys.read_trim("/proc/sys/kernel/osrelease");
-    // An upgrade running (its lock, looked at before any mount): dump makes
-    // no mounts of its own, so that `abroot upgrade` doesn't find the init
-    // LV or the other root busy; the plan refuses such a dump anyway.
-    let locked = sys.exists(LOCK);
-    if locked {
-        sys.warn_refused(format!("ABRoot: {LOCK} is there (an abroot upgrade or pkg is running): the init LV and the other root weren't mounted to read them, and load refuses this dump; dump again once it has finished"), None);
-    }
-
-    // The master grub.cfg.
-    let grub = sys.read(GRUB_CFG).map(|t| {
-        let (default, entries) = parse_master(&t);
-        let default_label = default
-            .as_deref()
-            .and_then(|d| d.parse::<usize>().ok())
-            .and_then(|i| entries.get(i))
-            .and_then(Entry::label);
-        let ev: Vec<Value> = entries
-            .iter()
-            .map(|e| {
-                Obj::new()
-                    .set("title", e.title.as_str())
-                    .set("class", e.class.clone())
-                    .set("root", e.root.clone())
-                    .set("configfile", e.configfile.clone())
-                    .set("label", e.label())
-                    .build()
-            })
-            .collect();
+        .collect();
+    let versions: Vec<&str> = kernels.iter().map(|k| k.version.as_str()).collect();
+    let abroot_cfg = sys.read(&format!("{dir}/abroot.cfg")).map(|text| {
+        let cfg = parse_abroot_cfg(&text, label);
         Obj::new()
-            .set("file", GRUB_CFG)
-            .set("default", default)
-            .set("default_label", default_label)
-            .set("entries", ev)
-            .set("future_cfg", sys.is_file(&format!("{GRUB_CFG}.future")))
-            .build()
+            .set("linux", cfg.linux)
+            .set("kernel", cfg.kernel)
+            .set("initrd", cfg.initrd)
+            .set("root", cfg.root)
+            .set("search_uuid", cfg.search_uuid)
     });
-
-    // init: both roots' directories, from one read.
-    let mut init_dirs: Vec<(String, Value, Vec<(String, Option<u64>, Option<u64>, bool)>)> =
-        Vec::new();
-    let said = Coded::default();
-    let init_read = init.and_then(|f| {
-        with_mounted(sys, f, !locked, &said, |base| {
-            for l in &labels {
-                let (v, k) = init_dir(sys, base, l);
-                init_dirs.push((l.clone(), v, k));
-            }
-        })
-    });
-
-    // Each root: its state, read where it's mounted (`/`) or by dump.
-    let mut roots = Vec::new();
-    let mut kernels = Vec::new();
-    let mut btrfs_profiles = Vec::new();
-    for l in &labels {
-        let fs = by_label(&Some(l.clone()));
-        // (A btrfs root mounted by dump itself: its allocation profiles too,
-        // read from sysfs while the mount is there.)
-        let state = fs.and_then(|f| {
-            with_mounted(sys, f, !locked, &said, |base| {
-                let alloc = if f.mounted_at.is_none() && f.fstype.as_deref() == Some("btrfs") {
-                    f.uuid.as_deref().and_then(|u| {
-                        crate::report::btrfs_allocation(sys, u).map(|value| crate::report::Record {
-                            uuid: u.to_string(),
-                            dev: f.dev.clone(),
-                            value,
-                        })
-                    })
-                } else {
-                    None
-                };
-                (root_state(sys, base), base == "/", alloc)
-            })
-        });
-        if let Some((_, _, Some(p))) = &state {
-            btrfs_profiles.push(p.clone());
-        }
-        let modules = |base: &str, k: &str| {
-            sys.is_dir(&format!(
-                "{}/usr/lib/modules/{k}",
-                base.trim_end_matches('/')
-            )) || sys.is_dir(&format!("{}/lib/modules/{k}", base.trim_end_matches('/')))
-        };
-        let is_present = present.as_deref() == Some(l.as_str());
-        let dir = init_dirs.iter().find(|(x, _, _)| x == l);
-        // A kernel's modules are in its own root: `/` for the present one,
-        // the read-only mount (gone by now) for the other; read again only
-        // for the present root, else left null.
-        for (k, vb, ib, config) in dir.map(|d| d.2.clone()).unwrap_or_default() {
-            let modules_installed = if is_present {
-                Value::Bool(modules("/", &k))
-            } else {
-                Value::Null
-            };
-            kernels.push(
-                Obj::new()
-                    .set("version", k.as_str())
-                    .set("dir", format!("{INIT_AT}/{l}"))
-                    .set("root_label", l.as_str())
-                    .set("vmlinuz_bytes", vb)
-                    .set("initrd_bytes", ib)
-                    .set("config", config)
-                    .set(
-                        "running",
-                        is_present && running.as_deref() == Some(k.as_str()),
-                    )
-                    .set("modules_installed", modules_installed)
-                    .build(),
-            );
-        }
-        let mut o = fs.map_or_else(
-            || {
-                Obj::new()
-                    .set("label", l.as_str())
-                    .set("device", Value::Null)
-            },
-            Fs::json,
-        );
-        o.put("present", is_present);
-        o.put("read", state.is_some());
-        o.put(
-            "abimage",
-            state
-                .as_ref()
-                .map_or(Value::Null, |((a, _), _, _)| a.clone()),
-        );
-        o.put("empty", state.as_ref().map(|((_, e), _, _)| *e));
-        o.put("init", dir.map_or(Value::Null, |d| d.1.clone()));
-        roots.push(o.build());
+    let json = Obj::new()
+        .set("exists", sys.is_dir(&dir))
+        .set("files", files)
+        .set("kernels", versions)
+        .set("abroot_cfg", abroot_cfg)
+        .build();
+    InitDir {
+        label: label.to_string(),
+        kernels,
+        json,
     }
+}
 
-    let mut config = Obj::new();
-    for k in [
+/// What a root's own filesystem says of it.
+struct RootState {
+    /// /abimage.abr, `ABRoot`'s record of the image extracted into it.
+    abimage: Value,
+    /// No usr/: a fresh install's other root.
+    empty: bool,
+}
+
+/// The state of the root mounted at BASE.
+fn root_state(sys: &Sys, base: &str) -> RootState {
+    // autorewritten
+    let base = base.trim_end_matches('/');
+    let abimage = sys.read(&format!("{base}/abimage.abr")).map(|text| {
+        let Ok(image) = crate::json::parse(&text) else {
+            return Obj::new().set("unparsed", true);
+        };
+        Obj::new()
+            .set("digest", image.get_str("digest"))
+            .set("timestamp", image.get_str("timestamp"))
+            .set("image", image.get_str("image"))
+    });
+    RootState {
+        abimage: abimage.into(),
+        empty: !sys.exists(&format!("{base}/usr")),
+    }
+}
+
+/// The allocation profiles of FS, a btrfs root mounted by dump itself, from
+/// sysfs: to be read while the mount is there.
+fn profiles_of_own_mount(sys: &Sys, fs: &Fs) -> Option<crate::report::Record> {
+    // autorewritten
+    if fs.mounted_at.is_some() || fs.fstype.as_deref() != Some("btrfs") {
+        return None;
+    }
+    let uuid = fs.uuid.as_deref()?;
+    Some(crate::report::Record {
+        uuid: uuid.to_string(),
+        dev: fs.dev.clone(),
+        value: crate::report::btrfs_allocation(sys, uuid)?,
+    })
+}
+
+/// boot.kernels.installed's entry for KERNEL of the root LABEL.  RUNNING is
+/// the running kernel's version.
+fn kernel_json(
+    sys: &Sys,
+    kernel: &Kernel,
+    label: &str,
+    is_present: bool,
+    running: Option<&str>,
+) -> Value {
+    // autorewritten
+    let version = kernel.version.as_str();
+    // A kernel's modules are in its own root: `/` for the present one, the
+    // read-only mount (gone by now) for the other, where this is null.
+    let modules_installed = is_present.then(|| {
+        sys.is_dir(&format!("/usr/lib/modules/{version}"))
+            || sys.is_dir(&format!("/lib/modules/{version}"))
+    });
+    Obj::new()
+        .set("version", version)
+        .set("dir", format!("{INIT_AT}/{label}"))
+        .set("root_label", label)
+        .set("vmlinuz_bytes", kernel.vmlinuz_bytes)
+        .set("initrd_bytes", kernel.initrd_bytes)
+        .set("config", kernel.config)
+        .set("running", is_present && running == Some(version))
+        .set("modules_installed", modules_installed)
+        .build()
+}
+
+/// boot.abroot.config: abroot.json's keys that matter to a restore.
+fn config_json(cfg: &Config) -> Obj {
+    // autorewritten
+    let mut json = Obj::new();
+    for key in [
         "partLabelA",
         "partLabelB",
         "partLabelVar",
@@ -589,31 +502,149 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
         "PartCryptVar",
         "thinInitVolume",
     ] {
-        config.put(k, cfg.str(k));
+        json.put(key, cfg.str(key));
     }
-    config.put("thinProvisioning", cfg.thin());
-    config.put("files", cfg.files.clone());
-    let thin_two_roots = cfg.thin()
-        && init.is_some()
-        && labels.len() == 2
-        && labels.iter().all(|l| by_label(&Some(l.clone())).is_some())
-        && la != lb;
+    json.set("thinProvisioning", cfg.thin())
+        .set("files", cfg.files.clone())
+}
+
+/// boot.abroot.grub: the master grub.cfg, whose text is TEXT.
+fn grub_json(sys: &Sys, text: &str) -> Obj {
+    // autorewritten
+    let (default, entries) = parse_master(text);
+    let default_label = default
+        .as_deref()
+        .and_then(|number| entries.get(number.parse::<usize>().ok()?))
+        .and_then(Entry::label);
+    let entries: Vec<Obj> = entries
+        .into_iter()
+        .map(|entry| {
+            let label = entry.label();
+            Obj::new()
+                .set("title", entry.title)
+                .set("class", entry.class)
+                .set("root", entry.root)
+                .set("configfile", entry.configfile)
+                .set("label", label)
+        })
+        .collect();
+    Obj::new()
+        .set("file", GRUB_CFG)
+        .set("default", default)
+        .set("default_label", default_label)
+        .set("entries", entries)
+        .set("future_cfg", sys.is_file(&format!("{GRUB_CFG}.future")))
+}
+
+/// The `backup_sources` entry of FS at PATH, where `ABRoot` mounts it, with
+/// the read-only mount a backup makes there.  None when the running system
+/// mounts FS already.
+fn unmounted_source(path: &str, fs: &Fs) -> Option<BackupSource> {
+    // autorewritten
+    if fs.mounted_at.is_some() {
+        return None;
+    }
+    let fstype = fs.fstype.clone().unwrap_or_default();
+    let node = fs.node();
+    Some(BackupSource {
+        path: path.to_string(),
+        from: None,
+        device: Some(fs.dev.clone()),
+        fstype: fstype.clone(),
+        source: node.clone(),
+        subvol: None,
+        mount: Some(MountHint {
+            options: ro_options(&fstype),
+            command: crate::rolog::hint_command(&fstype, &node, path),
+            device: node,
+            fstype,
+        }),
+        note: Some(HINT_NOTE.to_string()),
+    })
+}
+
+/// boot.abroot for a running `ABRoot` system.  FSS are the filesystems the
+/// dump found, with their labels and mounts.
+pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
+    // autorewritten
+    let labelled = |label: &str| fss.iter().find(|fs| fs.label == label);
+    let init = cfg.str("thinInitVolume").and_then(|l| labelled(&l));
+    let var = cfg.str("partLabelVar").and_then(|l| labelled(&l));
+    let labels: Vec<String> = ["partLabelA", "partLabelB"]
+        .iter()
+        .filter_map(|key| cfg.str(key))
+        .collect();
+    let present = labels
+        .iter()
+        .find(|l| labelled(l).is_some_and(|fs| fs.mounted_at.as_deref() == Some("/")));
+    let future = present.and_then(|present| labels.iter().find(|l| *l != present));
+
+    let osrelease = sys.read_trim("/proc/sys/kernel/osrelease");
+    let running = osrelease.as_deref();
+    // An upgrade running (its lock, looked at before any mount): dump makes
+    // no mounts of its own, so that `abroot upgrade` doesn't find the init
+    // LV or the other root busy; the plan refuses such a dump anyway.
+    let locked = sys.exists(LOCK);
+    if locked {
+        sys.warn_refused(format!("ABRoot: {LOCK} is there (an abroot upgrade or pkg is running): the init LV and the other root weren't mounted to read them, and load refuses this dump; dump again once it has finished"), None);
+    }
+    let grub = sys.read(GRUB_CFG).map(|text| grub_json(sys, &text));
+
+    // Both roots' directories in init, from one mount.
+    let said = Coded::default();
+    let init_dirs: Option<Vec<InitDir>> = init.and_then(|fs| {
+        with_mounted(sys, fs, !locked, &said, |base| {
+            labels.iter().map(|l| init_dir(sys, base, l)).collect()
+        })
+    });
+
+    // Each root's own state, read where it's mounted (`/`) or by dump.
+    let mut roots = Vec::new();
+    let mut kernels = Vec::new();
+    let mut btrfs_profiles = Vec::new();
+    for label in &labels {
+        let fs = labelled(label);
+        let is_present = present == Some(label);
+        let state = fs.and_then(|fs| {
+            with_mounted(sys, fs, !locked, &said, |base| {
+                btrfs_profiles.extend(profiles_of_own_mount(sys, fs));
+                root_state(sys, base)
+            })
+        });
+        let dir = init_dirs.iter().flatten().find(|dir| dir.label == *label);
+        for kernel in dir.iter().flat_map(|dir| &dir.kernels) {
+            kernels.push(kernel_json(sys, kernel, label, is_present, running));
+        }
+        let not_found = || Obj::new().set("label", label).set("device", Value::Null);
+        roots.push(
+            fs.map_or_else(not_found, Fs::json)
+                .set("present", is_present)
+                .set("read", state.is_some())
+                .set("abimage", state.as_ref().map(|s| s.abimage.clone()))
+                .set("empty", state.as_ref().map(|s| s.empty))
+                .set("init", dir.map(|dir| dir.json.clone())),
+        );
+    }
+
+    let two_roots = matches!(&labels[..], [a, b]
+        if a != b && labelled(a).is_some() && labelled(b).is_some());
+    let thin_two_roots = cfg.thin() && init.is_some() && two_roots;
     let v1_system = sys.is_dir("/.system");
     if !thin_two_roots || v1_system {
         sys.warn_refused("ABRoot: this isn't the layout bko-holt load restores (ABRoot v2 with thinProvisioning, its init volume, and two roots by the labels in abroot.json): load refuses this dump", None);
     }
     let json = Obj::new()
-        .set("config", config)
+        .set("config", config_json(cfg))
         .set("thin_two_roots", thin_two_roots)
         .set("v1_system", v1_system)
-        .set("present", present.clone())
-        .set("future", future.clone())
+        .set("present", present)
+        .set("future", future)
         .set("grub", grub)
         .set(
             "init",
-            init.map(|f| f.json().set("read", init_read.is_some()).build()),
+            init.map(|fs| fs.json().set("read", init_dirs.is_some())),
         )
-        .set("var", var.map(|f| f.json().build()))
+        .set("var", var.map(Fs::json))
         .set("roots", roots)
         .set("kargs", sys.read_trim(KARGS))
         .set("operation_lock", locked)
@@ -623,30 +654,11 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
         .set("warning_codes", said.codes())
         .build();
 
-    // backup_sources: init and the future root where ABRoot mounts them,
-    // with the read-only mount a backup makes there.
-    let mut sources = Vec::new();
-    let hinted = |path: &str, f: &Fs| BackupSource {
-        path: path.to_string(),
-        from: None,
-        device: Some(f.dev.clone()),
-        fstype: f.fstype.clone().unwrap_or_default(),
-        source: f.node(),
-        subvol: None,
-        mount: Some(MountHint {
-            device: f.node(),
-            fstype: f.fstype.clone().unwrap_or_default(),
-            options: ro_options(f.fstype.as_deref().unwrap_or("")),
-            command: crate::rolog::hint_command(f.fstype.as_deref().unwrap_or(""), &f.node(), path),
-        }),
-        note: Some(HINT_NOTE.to_string()),
-    };
-    if let Some(f) = init.filter(|f| f.mounted_at.is_none()) {
-        sources.push(hinted(INIT_AT, f));
-    }
-    if let Some(f) = by_label(&future).filter(|f| f.mounted_at.is_none()) {
-        sources.push(hinted(FUTURE_AT, f));
-    }
+    let future = future.and_then(|l| labelled(l));
+    let sources = [(INIT_AT, init), (FUTURE_AT, future)]
+        .into_iter()
+        .filter_map(|(path, fs)| unmounted_source(path, fs?))
+        .collect();
     Dump {
         json,
         sources,
@@ -659,16 +671,15 @@ pub(crate) fn read(sys: &Sys, cfg: &Config, fss: &[Fs]) -> Dump {
 /// BOOT (the dump's boot section) with boot.abroot in it and the init
 /// LV's kernels in boot.kernels.installed.
 pub(crate) fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
-    let Some(d) = d else { return boot };
-    if let Some(a) = boot
-        .at_mut(&["kernels", "installed"])
-        .and_then(Value::as_array_mut)
-    {
-        a.extend(d.kernels.iter().cloned());
+    // autorewritten
+    let Some(dump) = d else { return boot };
+    let installed = boot.at_mut(&["kernels", "installed"]);
+    if let Some(installed) = installed.and_then(Value::as_array_mut) {
+        installed.extend_from_slice(&dump.kernels);
     }
     // boot has no abroot of its own (dump adds it here, once), so it goes
     // at the end.
-    boot.put("abroot", d.json.clone());
+    boot.put("abroot", dump.json.clone());
     boot
 }
 

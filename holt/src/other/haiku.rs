@@ -59,35 +59,36 @@ fn probe_size_by(reads: impl Fn(u64) -> std::io::Result<bool>) -> Option<u64> {
 /// and disk images registered as devices (KFileDiskDevice.cpp's
 /// kFileDevicesDir, "/dev/disk/virtual/files").  The rest of
 /// /dev/disk/virtual is disks: virtio-blk's, at
-/// /`dev/disk/virtual/virtio_block/N/raw` (`virtio_block.cpp`), and the
+/// `/dev/disk/virtual/virtio_block/N/raw` (`virtio_block.cpp`), and the
 /// network disks' (nbd, `remote_disk`), as Linux lists its nbd devices.
 const NOT_DISKS: [&str; 2] = ["/dev/disk/virtual/ram", "/dev/disk/virtual/files"];
 
 /// The components of /dev/disk paths with an underscore in them, which
-/// `name_of`'s underscores don't take apart again: virtio-blk's and
-/// `remote_disk`'s directories.
+/// `dir_of` must not take apart: virtio-blk's and `remote_disk`'s directories.
 const UNDERSCORED: [&str; 2] = ["virtio_block", "remote_disk"];
 
 /// Every whole disk: /dev/disk/BUS/.../raw, but RAM disks and disk images
 /// (`NOT_DISKS`).
 pub fn disks(sys: &Sys) -> Vec<RawDisk> {
-    fn walk(sys: &Sys, dir: &str, depth: usize, out: &mut Vec<String>) {
+    // autorewritten
+    fn walk(sys: &Sys, dir: &str, depth: usize, found: &mut Vec<String>) {
+        // autorewritten
         if depth > 6 {
             return;
         }
-        for e in sys.list(dir) {
-            let p = format!("{dir}/{e}");
-            if e == "raw" {
-                out.push(dir.to_string());
-            } else if sys.is_dir(&p) && !NOT_DISKS.contains(&p.as_str()) {
-                walk(sys, &p, depth + 1, out);
+        for entry in sys.list(dir) {
+            let path = format!("{dir}/{entry}");
+            if entry == "raw" {
+                found.push(dir.to_string());
+            } else if sys.is_dir(&path) && !NOT_DISKS.contains(&path.as_str()) {
+                walk(sys, &path, depth + 1, found);
             }
         }
     }
     let mut dirs = Vec::new();
     walk(sys, "/dev/disk", 0, &mut dirs);
     dirs.sort_by(|a, b| crate::sys::natural_cmp(a, b));
-    dirs.into_iter()
+    dirs.iter()
         .filter_map(|dir| {
             let path = format!("{dir}/raw");
             let Some(size) = probe_size(&sys.p(&path)) else {
@@ -95,7 +96,7 @@ pub fn disks(sys: &Sys) -> Vec<RawDisk> {
                 return None;
             };
             Some(RawDisk {
-                name: name_of(&dir),
+                name: name_of(dir),
                 path,
                 size,
                 sector: 512,
@@ -112,12 +113,12 @@ pub fn name_of(dir: &str) -> String {
 }
 
 /// /dev/disk/scsi/2/0/0 for "`scsi_2_0_0`", and
-/// /`dev/disk/virtual/virtio_block/0` for "`virtual_virtio_block_0`" (the
+/// `/dev/disk/virtual/virtio_block/0` for "`virtual_virtio_block_0`" (the
 /// UNDERSCORED components kept whole).
 pub fn dir_of(name: &str) -> String {
     let mut path = name.replace('_', "/");
-    for c in UNDERSCORED {
-        path = path.replace(&c.replace('_', "/"), c);
+    for whole in UNDERSCORED {
+        path = path.replace(&whole.replace('_', "/"), whole);
     }
     format!("/dev/disk/{path}")
 }
@@ -132,17 +133,10 @@ pub fn dir_of(name: &str) -> String {
 /// /dev/disk, for /dev/disk itself, and for one with an empty, `.` or `..`
 /// component.
 pub fn dev_name(spec: &str) -> Option<String> {
-    let rest = spec.strip_prefix("/dev/disk/")?.trim_end_matches('/');
-    let rest = rest.strip_suffix("/raw").unwrap_or(rest);
-    if rest.is_empty()
-        || rest == "raw"
-        || rest
-            .split('/')
-            .any(|c| c.is_empty() || c == "." || c == "..")
-    {
-        return None;
-    }
-    Some(name_of(&format!("/dev/disk/{rest}")))
+    let node = spec.strip_prefix("/dev/disk/")?.trim_end_matches('/');
+    let node = node.strip_suffix("/raw").unwrap_or(node);
+    let odd = node == "raw" || node.split('/').any(|c| matches!(c, "" | "." | ".."));
+    (!odd).then(|| name_of(node))
 }
 
 /// An entry of a partition table, as `leaf` numbers it.

@@ -25518,3 +25518,13 @@ fn where_the_source_keeps_a_zfs_key_is_said_as_it_is() {
     let said = |v: &Value| freebsd_plan(v).problems.join("\n");
     assert!(said(&v).contains("(the source keeps its hex key in /root/hex, which is restored after the datasets are made: give that key)"), "{}", said(&v));
 }
+
+/// BSD night Z: a pool on a disk with a glabel, no table on it.
+#[test]
+fn a_glabel_on_a_whole_disk_is_that_disk() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let of = |v: &Value| crate::other::freebsd::layout_dev(&Layout::from_json(v.clone()).unwrap(), "label/tank0");
+    assert_eq!(of(&v), None);
+    at_mut(&mut v, &["storage", "disks", "0"]).put("glabel", "tank0");
+    assert_eq!(of(&v).as_deref(), Some("vtbd0"));
+}

@@ -417,7 +417,7 @@ pub(crate) fn layout_dev(layout: &crate::load::layout::Layout, dev: &str) -> Opt
         }
     } else {
         let (class, _) = dev.split_once('/')?;
-        for p in disks.iter().flat_map(|d| d.arr_at(&["partitions"])) {
+        for p in disks.iter().flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"]))) {
             let node = match class {
                 "gpt" => p.get_str("partlabel").and_then(gpt_node),
                 "gptid" => p.get_str("uuid").map(|u| format!("gptid/{}", u.to_ascii_lowercase())),

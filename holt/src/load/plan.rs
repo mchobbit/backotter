@@ -819,6 +819,22 @@ fn json_problems(layout: &Layout, opts: &Options, sys: &Sys, built: &Built) -> V
     out
 }
 
+/// The first line of the file at PATH, as far as 64 KiB, without its end.
+fn first_line(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    std::fs::File::open(path)?.take(1 << 16).read_to_end(&mut b)?;
+    b.truncate(b.iter().position(|c| *c == b'\n').unwrap_or(b.len()));
+    Ok(b)
+}
+
+/// Whether PATH leads to /dev/null.
+fn is_null(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &std::path::Path| std::fs::metadata(p).ok().map(|m| m.rdev());
+    dev(path).is_some_and(|d| d != 0 && Some(d) == dev(std::path::Path::new("/dev/null")))
+}
+
 /// Text mode's own checks of the new keys, before the disks are erased:
 /// a --key-file that can't be read, or is empty (geli takes an empty one,
 /// and the disk is encrypted with no passphrase at all), and a passphrase
@@ -832,17 +848,29 @@ fn text_key_problems(
 ) -> Vec<Problem> {
     let mut out = Vec::new();
     for (name, path) in &opts.key_files {
+    // GELI's and softraid's passphrases, of which the tool reads one line.
+    let typed = |name: &String| {
+        built.keys.iter().any(|k| {
+            ["geli", "softraid"].contains(&k.kind)
+                && matches!(k.unlock, "passphrase" | "old_passphrase")
+                && k.names.contains(name)
+        })
+    };
         let real = sys.p(path);
         let (check, why) = match std::fs::metadata(&real) {
             Err(e) => ("missing", format!("can't be read: {e}")),
             Ok(m) if m.is_dir() => ("regular", "is a directory".into()),
             Ok(m) if m.is_file() && m.len() == 0 => ("empty", "is empty".into()),
-            Ok(m) if m.is_file() => match std::fs::File::open(&real) {
+            Ok(m) if m.is_file() => match first_line(&real) {
                 Err(e) => ("missing", format!("can't be read: {e}")),
                 Ok(_) => continue,
             },
+                Ok(l) if l.is_empty() && typed(name) => {
+                    ("empty", "has nothing on its first line, which is all that is taken as the passphrase".into())
+                }
             Ok(_) => continue,
         };
+            Ok(_) if typed(name) && is_null(&real) => ("empty", "is /dev/null, so the passphrase would be empty".into()),
         out.push(
             Problem::new(
                 ProblemCode::KeyFileUnsafe,
@@ -854,10 +882,14 @@ fn text_key_problems(
         );
     }
     let asked = |k: &&super::commands::KeyAsk| {
-        k.kind == "geli" && !k.given && matches!(k.unlock, "passphrase" | "old_passphrase")
+        k.kind == "geli"
+            && !k.given
+            && matches!(k.unlock, "passphrase" | "old_passphrase")
+            // (Key slot 1 is never asked for: it has a problem of its own.)
+            && !k.names.first().is_some_and(|n| n.ends_with(":1"))
     };
     let mut asks = built.keys.iter().filter(asked).peekable();
-    if asks.peek().is_some() && !tty() {
+    if opts.commit && asks.peek().is_some() && !tty() {
         out.extend(asks.map(|k| {
             let name = k.names.first().map_or("", String::as_str);
             Problem::new(
@@ -3984,7 +4016,9 @@ Options:
         let found = |args: &[&str], tty: bool| -> Vec<String> {
             let o = opts(args);
             let mut built = commands::build(&l, &o, &Mapping::default());
-            built.keys = vec![ask(!args.is_empty())];
+            let mut slot1 = ask(false);
+            slot1.names = vec!["vtbd0p3:1".into(), "gpt/zfs0:1".into()];
+            built.keys = vec![ask(args.contains(&"--key-file")), slot1];
             text_key_problems(&o, &s, &built, &|| tty)
                 .into_iter()
                 .map(|p| p.text)
@@ -4001,8 +4035,17 @@ Options:
         one("empty", "the file is empty");
         one("nope", "the file can't be read: ");
         one("dir", "the file is a directory");
-        assert!(found(&[], true).is_empty());
-        let p = found(&[], false);
+        t.file("/k/line", "\n").file("/k/second", "\notter\n").file("/k/first", "otter\n\n");
+        one("line", "nothing on its first line");
+        one("second", "nothing on its first line");
+        assert!(found(&["--key-file", "vtbd0p3=/k/first"], true).is_empty());
+        std::os::unix::fs::symlink("/dev/null", t.p("/k/null")).unwrap();
+        one("null", "is /dev/null");
+        // A plan says nothing of a terminal: the same with one and without.
+        assert!(found(&[], true).is_empty() && found(&[], false).is_empty());
+        let run = ["--repo", "/srv/r", "--through", "close", "--commit"];
+        assert!(found(&run, true).is_empty());
+        let p = found(&run, false);
         assert!(p.len() == 1 && p[0].ends_with("give it with --key-file vtbd0p3=FILE"), "{p:?}");
         // A name nothing has: said, not refused.
         let o = opts(&["--key-file", "vtbd0p9=/k/good", "--key-file", "gpt/zfs0=/k/good"]);

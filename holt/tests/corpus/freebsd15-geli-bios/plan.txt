@@ -4,9 +4,6 @@
 # Disks:
 #   vtbd0 (16 GiB) -> /dev/sdq
 #
-# Problems (1): nothing can be written until they're fixed
-#   - vtbd0p3: there is no terminal to ask for its new passphrase on: give it with --key-file vtbd0p3=FILE
-#
 # Notes:
 #   - GELI on vtbd0p3: --key-file takes vtbd0p3, gpt/zfs0
 
@@ -95,7 +92,7 @@ sh -c 'zpool list -H -o name zroot >/dev/null 2>&1 || { echo '\''zroot: not impo
 sh -c 'test -c /dev/sdqp3.eli >/dev/null 2>&1 || { echo '\''/dev/sdqp3.eli: not attached, nothing to detach'\''; exit 0; }; geli detach /dev/sdqp3.eli'
 rm -f /run/bko-holt/keys/vtbd0p3.pass
 
-# Nothing was written.
+# Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status made vtbd0p3.eli /dev/sdqp3.eli
 # golden_plans.rs: status pool zroot
 # golden_plans.rs: status dataset zroot/ROOT
@@ -122,5 +119,4 @@ rm -f /run/bko-holt/keys/vtbd0p3.pass
 # golden_plans.rs: status mount /mnt/bko-target/var/log
 # golden_plans.rs: status mount /mnt/bko-target/var/mail
 # golden_plans.rs: status mount /mnt/bko-target/var/tmp
-# golden_plans.rs: exit 4; stderr:
-#   bko-holt load: plan found 1 problem(s); see above
+# golden_plans.rs: exit 0, nothing on stderr

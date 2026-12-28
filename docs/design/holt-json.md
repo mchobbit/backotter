@@ -186,6 +186,9 @@ Read from the code, so the protocol is built on what's there.
 - **GELI** without a key file: `geli.rs`'s `prompt` runs `sh -c` reading
   `/dev/tty` with echo off, into `RUN_DIR/keys/SRC.pass` (asked once).
   It reads `/dev/tty` itself, so a null stdin doesn't stop it.
+  With no terminal, a text-mode `--commit` run is refused before the
+  disks are erased (`key_needed`, 2026-12-28); a plan says nothing of it,
+  so that it is the same with a terminal and without.
 - **softraid** without `--key-file`: `bioctl` asks for the new passphrase,
   twice.
 - **ZFS** `keyformat=passphrase` without `--key-file`: already a plan
@@ -2260,7 +2263,7 @@ lists every one.
 | `kept_header_requirement` | commands.rs `kept_requirements`: a kept LUKS2 header with a requirement (`config.requirements`) no cryptsetup restores (`opal`, `offline-reencrypt`): luksHeaderRestore would refuse it after the wipe | `dev`, `requirements` | report |
 | `key_file_unrestorable` | commands.rs `needs_key_file`, `needs_key_file_link` | `name`, `key_file` | Passphrases (a key must be given) |
 | `key_name_unusable` | commands.rs (temp key name) | `name` | report |
-| `key_file_unsafe` | among the plan's checks (in text mode `check` is `missing`, `regular` or `empty`) | `name`, `path`, `check` | internal (bko-rescue's files) |
+| `key_file_unsafe` | among the plan's checks (in text mode `check` is `missing`, `regular` or `empty`, and `empty` stands for a GELI or softraid passphrase whose first line is empty, or /dev/null, too: the tool reads one line.  A pipe, as `<(...)`, can be read only once, so nothing of it is checked: an empty one makes an empty passphrase) | `name`, `path`, `check` | internal (bko-rescue's files) |
 | `password_needed` | new, `--json` only (`--repo` without `--password-file`) | | Repository |
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank (one with a read error, `unread`, never is), not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8); and one with a record, where `partition` would run and a restore may be on it (layload.md, "The marks"; QA 3) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |

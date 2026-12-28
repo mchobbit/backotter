@@ -172,7 +172,7 @@ class TestInGuest(unittest.TestCase):
     def test_blocks_carry_their_package_manager(self):
         s = self.sections()
         for name, needle in (("Linux.apt", "snapshot.ubuntu.com"), ("Linux.apt", "Devuan's"), ("Linux.apt", "nilfs2"),
-                             ("Linux.common", "zfs-list.cache"), ("Linux.common", "has apt-get && has dpkg"),
+                             ("Linux.common", "zfs-list.cache"), ("Linux.common", "if has apt-get && has dpkg-query; then"),
                              ("Linux.pacman", "geo.mirror.pkgbuild.com"), ("Linux.pacman", "Artix's mirrors"),
                              ("Linux.common", "@factory"), ("Linux.common", "elif has pacman"),
                              ("Linux.common", "fedora-updates.repo"), ("Linux.dnf", "vault"), ("Linux.common", "has dnf"),
@@ -3362,6 +3362,14 @@ class TestPkgset(TempDir):
 
     def test_pacman(self):
         self.check(self.run_script("Linux", {"pacman": "echo 'linux 7.2.arch1-1'"}), ["base pm pacman", "pkg linux 7.2.arch1-1"])
+
+    def test_pacman_with_a_dpkg_but_no_dpkg_query(self):
+        """BigLinux since December 2026: apt-get and dnf only exec pamac, and there is a dpkg
+        without dpkg-query.  in-guest.sh asks the same question (TestInGuest)."""
+        out = self.run_script("Linux", {
+            "apt-get": "exec pamac", "dnf": "exec pamac", "dpkg": "true", "rpm": "true",
+            "grep": f'exec {shutil.which("grep")} "$@"', "pacman": "echo 'linux 7.2.arch1-1'"})
+        self.check(out, ["base pm pacman", "pkg linux 7.2.arch1-1"])
 
     def test_xbps(self):
         out = self.run_script("Linux", {"xbps-install": "true", "xbps-query": "echo 'ii xbps-triggers-0.128_1 Triggers'"})

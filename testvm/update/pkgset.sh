@@ -277,9 +277,10 @@ listing() {
         elif [ -f /usr/share/abroot/abroot.json ] || has abroot; then
             echo "base pm abroot"
             pkg_abroot
-        elif has apt-get && has dpkg; then
+        elif has apt-get && has dpkg-query; then
             # (BigLinux's apt-get and dnf are scripts that only exec pamac;
-            # its rpm is real, with an empty database.)
+            # its rpm is real, with an empty database; its dpkg has no
+            # dpkg-query beside it.)
             echo "base pm dpkg"
             x=$(dpkg-query -W -f '${db:Status-Abbrev} ${Package} ${Version} ${Architecture}\n') || fail "dpkg-query failed"
             lines "$x" | awk '$1 ~ /^.i/ { print "pkg", $2, $3, $4 }'

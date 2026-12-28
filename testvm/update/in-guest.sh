@@ -1026,9 +1026,10 @@ fi
 case $(uname) in
 Linux)
     # t2-section: Linux.apt
-    # With dpkg: BigLinux's apt-get (and apt) only point the user at pamac.
+    # With dpkg-query: BigLinux's apt-get (and apt) only point the user at
+    # pamac, and it has a dpkg too, but no dpkg-query.
     # t2-section: Linux.common
-    if has apt-get && has dpkg; then
+    if has apt-get && has dpkg-query; then
         # t2-section: Linux.apt
         export DEBIAN_FRONTEND=noninteractive
         # The guest's own apt jobs (apt-daily, unattended-upgrades, PackageKit)

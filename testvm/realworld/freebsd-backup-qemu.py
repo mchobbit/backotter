@@ -493,7 +493,9 @@ def case_gone(b: Bench) -> None:
 
 def case_fullstick(b: Bench) -> None:
     """A stick that really fills up in the first run; then with the big folder
-    left out.  And a run that had room, was killed, and has it again."""
+    left out.  And a run that had room, was killed, and has it again.  Then
+    the store loses its snapshots: nothing of it is touched, and the commands
+    that the program names set it aside."""
     pc, s = b.planted("freebsd15-ufs", "fullstick"), b.stick("fullstick", 8.1)
     edit(b, pc, "sh /tmp/t/big.sh vtbd0 3800")
     with b.vm(s, [pc]) as v:
@@ -527,9 +529,29 @@ def case_fullstick(b: Bench) -> None:
         check(rc != 0, f"killed, and {rc}")
         rc, out = backup(v)
         print(rc, tail(out, 3500), flush=True)
-        check(rc == 0 and "may not fit" not in out and "is used again" in out, f"the run after it: {rc}: {tail(out)}")
+        check(rc == 0 and "may not fit" not in out and "is used again" in out and "that an earlier run stored" in out, f"the run after it: {rc}: {tail(out)}")
         closed(v)
         restic_reads(v)
+        v.run(f"umount {AT}")
+        look = f"mount -t ufs -o ro /dev/da0s4 {AT} && find {AT} -type f -exec ls -lT {{}} + | sort | sha256; ls -d {AT}/backotter/machines/*/cut-off 2>/dev/null; umount {AT}"
+        v.ok(f"mount -t ufs /dev/da0s4 {AT} && rm {AT}/backotter/machines/*/repo/snapshots/*; umount {AT}")
+        was = v.ok(look)
+        check("cut-off" not in was, f"cut-off is still there: {was}")
+        t2 = Talk(v, "--try-anyway --exclude /data")
+        t2.answer(ASK, PW)
+        rc, out = t2.end()
+        print(rc, tail(out, 2500), flush=True)
+        check(rc == 1 and "there was one" in out and "Nothing was written" in out, f"without its snapshots: {rc}: {tail(out)}")
+        closed(v)
+        check(v.ok(look) == was, "the damaged store was touched")
+        cmds = re.findall(r"^  ((?:mount|mv|umount) /\S.*?)\s*$", out, re.M)
+        check(len(cmds) == 4, f"the commands: {cmds}")
+        for c in cmds:
+            v.ok(c)
+        rc, out = backup(v, "--try-anyway --exclude /data")
+        print(rc, tail(out, 1500), flush=True)
+        check(rc == 3 and "first backup on this stick" in out, f"after the commands: {rc}: {tail(out)}")
+        closed(v)
         v.poweroff()
 
 

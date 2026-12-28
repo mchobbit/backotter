@@ -356,6 +356,7 @@ fn the_same_system_json_as_bko_store() {
         repo_id: Some("abcdef0123"),
         sequence: 3,
         used: None,
+        left_out: Vec::new(),
         layouts_since: Some("2026-12-01T01:00:00+01:00"),
         written: NOW,
         written_by: "bko-stick-backup (dev)",

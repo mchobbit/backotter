@@ -735,10 +735,11 @@ by default; free space is counted without it.  If it doesn't fit, the person
 can leave folders out, as on Linux, or use a larger stick.  "Growth" compares
 like with like: each backup notes what its files took on the PC's disks
 (`backup.used_bytes` in system.json), as rustic-bko's own count of a snapshot
-is uncompressed and ZFS's isn't.
+is uncompressed and ZFS's isn't.  It compares the same folders, too: one that
+the last backup left out and this one doesn't is new, all of it.
 
 What a run that was cut off stored stays, and is used again (D22): it is taken
-off the estimate, and `rustic-bko repair index` lists it before the backup.
+off the estimate, if this run saves all that that one did, and `rustic-bko repair index` lists it before the backup.
 
 **Time.**  The user's stick wrote 4.4 MB/s on 2026-12-27.  At that speed
 10 GB takes about 40 minutes and 100 GB over 6 hours.  So:
@@ -1023,7 +1024,9 @@ each is the choice that protects the data best.
 - **D18.** If bko-holt is killed, its rustic-bko ends with it.
 - **D19.** When the PC's disks can't be closed after a good backup, that is a
   warning.  When the stick can't be unmounted, it is a FAIL.  When the stick
-  doesn't answer to the order to write out its own memory, it is a warning.
+  gives an error when it is told to write out its own memory, after it was
+  unmounted cleanly, the log has the error, and the screen says in one line, not
+  as a warning, to leave it in for 10 more seconds.
 - **D20.** The stick's speed is measured with a 64 MiB file, right after the
   `YES`; the first write to partition 4 but for making it.
 - **D21.** Left out, and still a PASS: `/.bko-holt` (a restore makes its own),
@@ -1031,16 +1034,36 @@ each is the choice that protects the data best.
   before the `YES`: the folder by name, the snapshots, and how many such
   datasets there are; the log names them.
 - **D22.** What a run that was cut off stored stays on the stick, and the next
-  one uses it.  A pack that isn't whole is moved to `cut-off/` beside `repo/`.
+  one uses it.  A pack that isn't whole is moved to `cut-off/` beside `repo/`;
+  after the next PASS those are deleted that don't match their names.
   When the stick is full, the run removes the packs that it was just writing
-  and couldn't finish, as nothing can use them.  One case goes further: this
-  PC has no backup on the stick yet, folders are left out now, and there is
-  little room.  Then the store without a backup is made anew, which the screen
-  says before the `YES`.  Otherwise nothing is ever taken away: after a full
-  stick, what no later backup uses stays until the stick is made anew (N10).
-- **D23.** `repo/` that holds anything but no `config` stops the run, and
-  nothing is written over it: backups may be in it.  A new store is made
-  beside it and renamed, so that a first run that is cut off can't leave one.
+  and couldn't finish, as nothing can use them.  One case goes further: with
+  little room, the store is made anew, which the screen says before the `YES`.
+  All of this must hold:
+  - the repository holds no snapshot;
+  - nothing else says that there was a backup: no `backups.txt`, `README.txt`
+    or `excluded.txt`, no entry for this PC in `restorable.json`, no log of a
+    read-back check, and no word of one in `last-run.json`;
+  - `last-run.json` says that the run that was cut off saved a folder that is
+    left out now, or that it ended because the stick was full.  In the second
+    case with no other folder left out, the backup must also fit then.
+
+  Each run writes `last-run.json` in the PC's folder before it stores anything:
+  the folders left out, the newest snapshot, how much runs with another choice
+  had stored, whether there was a backup, and later whether the stick was full.
+  Without it nothing is deleted.  The estimate takes off what a cut-off run
+  stored only while this run saves all that that one did.  After a full stick
+  with older backups on it, what no later backup uses stays until the stick is
+  made anew (N10).
+- **D23.** `repo/` that holds anything but no `config` stops the run before the
+  `YES`, and nothing is written over it: backups may be in it.  So does a
+  repository without any snapshot, or that is gone, while something else says
+  that there was a backup (the list in D22), and one that lacks a snapshot
+  that `backups.txt` names.  The program says that the backups' files are
+  damaged, and touches nothing (N13).  It gives the commands, for the stick's
+  own shell, that move the PC's folder to `backotter/ID.set-aside`, so that a
+  new run starts anew.  A new store is made beside `repo/` and renamed, so that
+  a first run that is cut off can't leave one without its `config`.
 
 - **D1.** Partition 4 will be FreeBSD's own file system, UFS, so a Linux or
   Windows PC can't be relied on to open it.  Is that all right?
@@ -1161,7 +1184,7 @@ disks, and that nothing of the PC is left open.
 | `wrong` | a wrong password, also after a new image | the stick is the same byte for byte; then a good backup |
 | `unread` | a file on a bad block | named, PARTIAL |
 | `gone` | a folder with a name whose file isn't there | named, PARTIAL, though rustic-bko ends with 0 |
-| `fullstick` | a first run fills the stick; then `/data` is left out.  A run that had room by the estimate is killed after 45 s, and run again | FAIL, and why; then a good backup (PARTIAL).  The killed run's stored files are used, and it isn't called too large |
+| `fullstick` | a first run fills the stick; then `/data` is left out.  A run that had room by the estimate is killed after 45 s, and run again; then its snapshots are deleted | FAIL, and why; then a good backup (PARTIAL).  The killed run's stored files are used, and it isn't called too large.  The store without snapshots is left as it is; the commands on the screen set it aside, and the next run is good |
 | `partial` | another boot environment and a ZFS volume | both named before the `YES`, PARTIAL |
 | `degraded` | a mirror without one of its disks | the warning, the repair, and that load refuses it: PARTIAL |
 | `two` | a UFS PC and a ZFS PC on one stick; an external disk | two stores; the disk is listed and unchanged |
@@ -1205,6 +1228,13 @@ the same day), and `pull`, `gone` and one `full` again after its last change
 each run, by QEMU's count, and that was this program's order: without it
 FreeBSD sent none.  The run that was killed had stored 2.8 GiB; after the next
 one the store held 4.1 GiB, so all of it was used.
+
+After the second review (`9346f90a2`, the same day) `full` on UFS (BIOS) and
+ZFS (UEFI), `gone`, `pull`, `stops` and `fullstick` were run again.  In
+`fullstick` the snapshots were deleted after a PASS: the program stopped, no
+file on partition 4 changed, and its four commands, typed as they stand, made
+way for a new first backup.  Only words on the screen changed after that, and `fullstick` ran once
+more (`a5784c00d`).
 
 Not checked: a real stick and a real PC; a disk of more than 16 GiB; a
 source with GELI (step 8); a stick that can't be told to write out its memory;

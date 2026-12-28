@@ -227,15 +227,21 @@ pub(super) fn far(l: &str, all: Option<u64>) -> Option<Far> {
             left: v.get_u64("seconds_remaining"),
         });
     }
-    let of = all.filter(|n| *n >= done && *n > 0);
-    let secs = v.get_u64("seconds_elapsed").filter(|n| *n > 0 && done > 0);
-    let left = secs.zip(of).and_then(|(s, of)| {
-        u64::try_from(u128::from(s) * u128::from(of - done) / u128::from(done)).ok()
-    });
-    Some(Far { done, of, left })
+    let secs = v.get_u64("seconds_elapsed").unwrap_or(0);
+    Some(Far::at(done, all, secs))
 }
 
 impl Far {
+    /// DONE of ALL, SECS after it began.
+    pub(super) fn at(done: u64, all: Option<u64>, secs: u64) -> Self {
+        let of = all.filter(|n| *n >= done && *n > 0);
+        let secs = Some(secs).filter(|n| *n > 0 && done > 0);
+        let left = secs.zip(of).and_then(|(s, of)| {
+            u64::try_from(u128::from(s) * u128::from(of - done) / u128::from(done)).ok()
+        });
+        Self { done, of, left }
+    }
+
     /// For the screen.
     pub(super) fn says(&self) -> String {
         let done = super::size(self.done);

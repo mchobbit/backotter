@@ -40,6 +40,8 @@ struct Real {
     disk: Option<String>,
     /// The source may be open.
     source: bool,
+    /// When `progress` last said something.
+    told: Option<Instant>,
 }
 
 pub(super) fn main(o: &Opts) -> u8 {
@@ -294,6 +296,7 @@ impl Real {
             store: None,
             disk: None,
             source: false,
+            told: None,
         }
     }
 
@@ -342,6 +345,27 @@ impl Pc for Real {
     fn say(&mut self, l: &str) {
         println!("{l}");
         self.log(l);
+    }
+
+    fn progress(&mut self, far: Option<archive::Far>) {
+        let tty = std::io::stdout().is_terminal();
+        let Some(f) = far else {
+            if self.told.take().is_some() && tty {
+                println!();
+            }
+            return;
+        };
+        let every = Duration::from_secs(if tty { 4 } else { 60 });
+        if self.told.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        self.told = Some(Instant::now());
+        if tty {
+            print!("\r{:<74}", f.says());
+            let _ = std::io::stdout().flush();
+        } else {
+            println!("{}", f.says());
+        }
     }
 
     fn log(&mut self, l: &str) {
@@ -549,12 +573,12 @@ impl Pc for Real {
     fn flush(&mut self) -> R<()> {
         let Some(d) = &self.disk else { return Ok(()) };
         let done = flush(&format!("/dev/{d}s4"));
-        self.log(&match &done {
-            Ok(true) => "the stick has written out its own memory".into(),
-            Ok(false) => "the stick can't be told to write out its own memory".into(),
-            Err(e) => format!("the stick's own memory: {e}"),
-        });
-        done.map(|_| ()).map_err(|e| format!("the stick didn't answer when it was told to write out what it has in its own memory ({e}).  Leave it in for a minute, and make another backup if you can"))
+        match &done {
+            Ok(true) => self.log("the stick has written out its own memory"),
+            Ok(false) => self.log("the stick can't be told to write out its own memory"),
+            Err(_) => {}
+        }
+        done.map(|_| ()).map_err(|e| e.to_string())
     }
 
     fn stick_gone(&self) -> bool {
@@ -706,9 +730,8 @@ impl Real {
             Ok(c) => c,
             Err(e) => {
                 return Ran {
-                    code: None,
-                    out: String::new(),
                     err: format!("it can't be run: {e}"),
+                    ..Ran::default()
                 };
             }
         };
@@ -730,14 +753,13 @@ impl Real {
         let (o, e) = (child.stdout.take(), child.stderr.take());
         let out = std::thread::spawn(move || {
             let of = || Some(all.load(Ordering::Relaxed)).filter(|n| *n > 0);
-            lines(o, |l| match archive::far(l, of()) {
+            lines(o, MOST, |l| match archive::far(l, of()) {
                 Some(f) => tx.send(f).is_err(),
                 None => true,
             })
         });
-        let err = std::thread::spawn(move || lines(e, |_| true));
-        let tty = std::io::stdout().is_terminal();
-        let (mut told, mut last, mut shown) = (false, None::<Instant>, false);
+        let err = std::thread::spawn(move || lines(e, MOST, |_| true));
+        let mut told = false;
         let code = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break s.code(),
@@ -754,49 +776,45 @@ impl Real {
                 .last()
                 .filter(|_| matches!(show, Show::Yes | Show::Tree(_)) && !told)
             {
-                let every = Duration::from_secs(if tty { 4 } else { 60 });
-                if last.is_none_or(|t| t.elapsed() >= every) {
-                    last = Some(Instant::now());
-                    if tty {
-                        print!("\r{:<74}", f.says());
-                        let _ = std::io::stdout().flush();
-                        shown = true;
-                    } else {
-                        println!("{}", f.says());
-                    }
-                }
+                self.progress(Some(f));
             }
             std::thread::sleep(Duration::from_millis(50));
         };
-        if shown {
-            println!();
-        }
+        self.progress(None);
         stop.store(true, Ordering::Relaxed);
         if let Some(c) = count {
             let _ = c.join();
         }
+        // (A reader that failed kept nothing: as much as cut.)
+        let (err, cut) = err.join().unwrap_or((String::new(), true));
         Ran {
             code,
-            out: out.join().unwrap_or_default(),
-            err: err.join().unwrap_or_default(),
+            out: out.join().unwrap_or_default().0,
+            err,
+            cut,
         }
     }
 }
 
-/// What F gives, the lines that KEEP takes, at most `MOST` bytes of them.
-fn lines(f: Option<impl Read>, keep: impl Fn(&str) -> bool) -> String {
-    let mut out = String::new();
-    let Some(f) = f else { return out };
+/// What F gives, the lines that KEEP takes, at most MOST bytes of them; and
+/// whether there was more.
+fn lines(f: Option<impl Read>, most: usize, keep: impl Fn(&str) -> bool) -> (String, bool) {
+    let (mut out, mut cut) = (String::new(), false);
+    let Some(f) = f else { return (out, true) };
     let mut f = std::io::BufReader::new(f);
     let mut b = Vec::new();
     loop {
         b.clear();
         match f.read_until(b'\n', &mut b) {
-            Ok(0) | Err(_) => return out,
+            Ok(0) => return (out, cut),
+            Err(_) => return (out, true),
             Ok(_) => {
                 let l = String::from_utf8_lossy(&b);
-                if keep(l.trim_end()) && out.len() + l.len() <= MOST {
+                if !keep(l.trim_end()) {
+                } else if !cut && out.len() + l.len() <= most {
                     out.push_str(&l);
+                } else {
+                    cut = true;
                 }
             }
         }
@@ -850,6 +868,18 @@ mod tests {
         assert!(l.starts_with("-rw-------"), "{l}");
         r.forget();
         assert!(!p("/work").exists());
+    }
+
+    #[test]
+    fn w3_a_log_that_is_cut_short_says_so() {
+        let text = "one\ntwo\nlonger\nx\n";
+        let of = |most, keep: &dyn Fn(&str) -> bool| lines(Some(text.as_bytes()), most, keep);
+        assert_eq!(of(99, &|_| true), (text.into(), false));
+        assert_eq!(of(17, &|_| true), (text.into(), false));
+        // (No line after the first that was dropped.)
+        assert_eq!(of(10, &|_| true), ("one\ntwo\n".into(), true));
+        assert_eq!(of(8, &|l| l.len() == 3), ("one\ntwo\n".into(), false));
+        assert!(lines(None::<&[u8]>, 9, |_| true).1);
     }
 
     /// Changed, it would be another password, which nobody knows.

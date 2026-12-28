@@ -17,12 +17,13 @@ mod tests;
 
 use super::slice4::{Free, WIPE_FLAG};
 use crate::backupstore::snaps::Snapshot;
-use crate::backupstore::{self as store, Excluded, Machine, snaps, system};
+use crate::backupstore::{self as store, Excluded, LastRun, Machine, snaps, system};
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
 use archive::Unread;
 use room::{Adds, Folder};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub const USAGE: &str = "Usage: bko-stick-backup [--dry-run] [--exclude FOLDER]...
                         [--leave-empty PARTITION]... [--leave-out VOLUME]...
@@ -127,6 +128,8 @@ struct Ran {
     code: Option<i32>,
     out: String,
     err: String,
+    /// It said more on its standard error than is kept in ERR.
+    cut: bool,
 }
 
 impl Ran {
@@ -170,6 +173,8 @@ trait Pc {
     // The person.
     /// L on the screen and in the log.
     fn say(&mut self, l: &str);
+    /// How far a long step is, now and then on the screen; None: it is done.
+    fn progress(&mut self, far: Option<archive::Far>);
     /// L in the log only.
     fn log(&mut self, l: &str);
     fn log_text(&self) -> String;
@@ -218,7 +223,8 @@ trait Pc {
     fn reopen(&mut self) -> Result<(), String>;
     fn free(&mut self) -> Option<Free>;
     fn close_stick(&mut self) -> Result<(), String>;
-    /// After it: what the stick has still in its own memory, written.
+    /// After it: what the stick has still in its own memory, written.  An
+    /// error is no fault of the backup: some sticks can't do it.
     fn flush(&mut self) -> Result<(), String>;
     /// Whether the stick was pulled out.
     fn stick_gone(&self) -> bool;
@@ -328,11 +334,17 @@ struct Found {
     again: bool,
     /// `snapshots --json` before this run.
     before: String,
-    /// What the newest backup's files took.
+    /// What the newest backup's files took, and the folders it left out, with
+    /// what they take now.
     last: Option<u64>,
-    /// What a run that was cut off stored.
-    stored: u64,
-    /// It was this PC's first: there is no backup yet.
+    last_out: Vec<Excluded>,
+    /// What runs that were cut off stored: the bytes, and the packs.
+    stored: Free,
+    /// What the last run noted of itself.
+    noted: Option<LastRun>,
+    /// The newest snapshot's ID.
+    newest: Option<String>,
+    /// There is no backup yet, nor any trace of one.
     none_yet: bool,
     /// So all of it goes, to make room.
     anew: bool,
@@ -362,7 +374,13 @@ impl Default for Found {
             again: false,
             before: String::new(),
             last: None,
-            stored: 0,
+            last_out: Vec::new(),
+            stored: Free {
+                bytes: 0,
+                inodes: 0,
+            },
+            noted: None,
+            newest: None,
             none_yet: false,
             anew: false,
             since: None,
@@ -391,6 +409,8 @@ struct Run<'a> {
     wrote: bool,
     /// The files are being stored.
     storing: bool,
+    /// The stick was full.
+    full: bool,
     /// The backup is read back, and marked as checked.
     marked: bool,
     /// This run's folder on the stick.
@@ -399,6 +419,8 @@ struct Run<'a> {
     missing: Vec<String>,
     /// What to say at the end though the backup is good.
     warnings: Vec<String>,
+    /// The same, when it is nothing to worry about.
+    notes: Vec<String>,
 }
 
 /// The whole run on PC: everything is closed when it returns.
@@ -409,10 +431,12 @@ fn run(pc: &mut dyn Pc, o: &Opts) -> End {
         f: Found::default(),
         wrote: false,
         storing: false,
+        full: false,
         marked: false,
         logs: None,
         missing: Vec::new(),
         warnings: Vec::new(),
+        notes: Vec::new(),
     };
     let end = r
         .before()
@@ -473,17 +497,7 @@ impl Run<'_> {
         self.look_at_store()?;
         self.go_on()?;
         self.leave_out()?;
-        // What the first run stored may be just what is left out now: with
-        // little room it goes, as nothing else ever takes it away.
-        let all = Adds {
-            stored: 0,
-            ..self.adds()
-        };
-        let f = &mut self.f;
-        f.anew = f.none_yet
-            && f.stored > 0
-            && !f.exclude.is_empty()
-            && f.free.is_some_and(|n| room::short(n, all).is_some());
+        self.f.anew = self.goes_anew();
         // (After it: a stick that is too small says so first.)
         if !self.f.again && !self.o.dry {
             self.new_password()?;
@@ -644,7 +658,9 @@ impl Run<'_> {
         let m = store::Store::look(&self.pc.top(), &self.f.id)?;
         let Some(m) = m else { return Ok(()) };
         if !m.repo_or_room()? {
-            return Ok(());
+            // (A repository that is gone altogether, beside what names its
+            // backups.)
+            return m.none_lost(&[]);
         }
         self.f.again = true;
         self.f.exclude = m.excluded().unwrap_or_default();
@@ -674,8 +690,15 @@ impl Run<'_> {
             });
         }
         let list = snaps::parse(&ran.out)?;
+        m.none_lost(&list)?;
         self.f.before = ran.out;
-        self.f.stored = room::cut_off(&repo).iter().map(|(_, n)| n).sum();
+        let left = room::cut_off(&repo);
+        self.f.stored = Free {
+            bytes: left.iter().map(|(_, n)| n).sum(),
+            inodes: left.len() as u64,
+        };
+        self.f.noted = m.last_run();
+        self.f.newest = list.last().map(|s| s.id.clone());
         self.f.none_yet = list.is_empty() && m.no_backup_yet()?;
         if let Some(s) = snaps::newest_checked(&list) {
             let doc = self.system_of(&repo, &s.id);
@@ -687,6 +710,18 @@ impl Run<'_> {
         if let Some(s) = list.last() {
             let doc = self.system_of(&repo, &s.id);
             self.f.last = doc.as_ref().and_then(system::used);
+            let out = doc.as_ref().map(system::left_out).unwrap_or_default();
+            if self.f.last.is_some() && !out.is_empty() {
+                self.pc
+                    .say("Measuring the folders that the last backup left out");
+                let tree = self.pc.tree();
+                let now = out.iter().filter_map(|p| {
+                    let at = tree.p(p);
+                    let n = if at.is_dir() { room::holds(&at) } else { 0 };
+                    Excluded::new(p, n).ok()
+                });
+                self.f.last_out = room::joined(&now.collect::<Vec<_>>(), &[]);
+            }
         }
         Ok(())
     }
@@ -798,7 +833,7 @@ impl Run<'_> {
         let Some(free) = self.f.free else {
             return Err("how much room the stick has can't be told".into());
         };
-        while let Some(why) = room::short(free, self.adds()) {
+        while let Some(why) = self.short(free, &self.f.exclude) {
             self.pc.say(&format!("It may not fit: {why}."));
             self.pc
                 .say("(What compression saves isn't counted, so it may fit all the same.)");
@@ -807,9 +842,10 @@ impl Run<'_> {
                 break;
             }
             let all = list(self);
-            let without = |f: &Folder| Adds {
-                used: self.saves().saturating_sub(f.bytes),
-                ..self.adds()
+            let fits = |f: &Folder| {
+                let more = Excluded::new(&f.path, f.bytes).ok();
+                let out: Vec<Excluded> = self.f.exclude.iter().cloned().chain(more).collect();
+                self.short(free, &out).is_none()
             };
             let taken = |f: &Folder| {
                 (self.f.exclude.iter())
@@ -818,7 +854,7 @@ impl Run<'_> {
             let fits: Vec<Folder> = all
                 .iter()
                 .filter(|f| !taken(f))
-                .filter(|f| room::short(free, without(f)).is_none())
+                .filter(|f| fits(f))
                 .cloned()
                 .collect();
             let names: Vec<String> = fits
@@ -927,13 +963,15 @@ impl Run<'_> {
         if f.anew {
             about.push(format!(
                 "This PC's first backup was cut off, so there is none yet.  The {} that it stored is removed, to make room.",
-                size(f.stored)
+                size(f.stored.bytes)
             ));
-        } else if f.stored > 0 {
-            about.push(format!(
-                "An earlier backup was cut off.  The {} that it stored is used again.",
-                size(f.stored)
-            ));
+        } else if f.stored.bytes > 0 {
+            let n = size(f.stored.bytes);
+            about.push(if self.adds().stored > 0 {
+                format!("An earlier backup was cut off.  The {n} that it stored is used again.")
+            } else {
+                format!("An earlier backup was cut off.  Of the {n} that it stored, what this one saves too is used again.")
+            });
         }
         about.push(
             "How long it takes depends on the stick: that is measured first, and said.".into(),
@@ -1021,6 +1059,7 @@ impl Run<'_> {
         self.logs = Some(m.new_log(&stamp)?);
         self.keep("layout.json", &self.f.layout.pretty());
         self.keep("source.json", &self.f.source.pretty());
+        self.note_start(&m)?;
         self.how_long()?;
         let repo = m.repo_path();
         // (Partition 4 may have been made anew, or taken over, since.)
@@ -1037,13 +1076,68 @@ impl Run<'_> {
             m.keep_new_repo()?;
         }
         let json = self.system_json(&m, now)?;
-        let first = self.save(&repo, &json)?;
+        let first = match self.save(&repo, &json) {
+            Ok(id) => {
+                self.note(&m, |r| r.backup = true);
+                id
+            }
+            Err(e) => {
+                if self.full {
+                    self.note(&m, |r| r.full = true);
+                }
+                return Err(e);
+            }
+        };
         let list = self.list(&repo, Show::No)?;
         m.record_unchecked(&list, &first, self.f.host.as_deref())?;
         self.keep_log();
         self.check(&repo, &first, &json)?;
         let end = self.finish(&m, &repo, &first, &stamp)?;
+        if end == End::Pass {
+            match m.drop_cut_off() {
+                Ok(0) => {}
+                Ok(n) => self.pc.log(&format!(
+                    "{}: {n} packs that weren't whole, removed",
+                    store::CUT_OFF
+                )),
+                Err(e) => self.pc.log(&e),
+            }
+        }
         Ok(end)
+    }
+
+    /// What this run is to save, noted before it stores anything.
+    fn note_start(&mut self, m: &Machine) -> R<()> {
+        let f = &mut self.f;
+        let (newest, out) = (f.newest.clone(), &f.exclude);
+        let now = LastRun {
+            left_out: out.iter().map(|e| e.path().to_string()).collect(),
+            other: match f.noted_since() {
+                _ if f.anew || !f.again => 0,
+                Some(r) if !room::leaves_more(out, &r.left_out) => r.other,
+                _ => f.stored.bytes,
+            },
+            backup: newest.is_some(),
+            after: newest,
+            full: false,
+        };
+        // (Without it, the old one would be taken for this run's.  Nothing is
+        // stored yet, so that one still holds.)
+        m.note_run(&now)
+            .map_err(|e| format!("the stick can't be written to: {e}"))?;
+        self.f.noted = Some(now);
+        Ok(())
+    }
+
+    /// CHANGE made in what this run noted.  Should it fail, the next one takes
+    /// less for granted.
+    fn note(&mut self, m: &Machine, change: impl Fn(&mut LastRun)) {
+        if let Some(r) = &mut self.f.noted {
+            change(r);
+            if let Err(e) = m.note_run(r) {
+                self.pc.log(&e);
+            }
+        }
     }
 
     /// What a run that was cut off stored, made fit for use: rustic-bko lists
@@ -1053,16 +1147,27 @@ impl Run<'_> {
         if left.is_empty() {
             return Ok(());
         }
-        let n = size(left.iter().map(|(_, n)| n).sum());
-        self.pc.say(&format!("An earlier backup was cut off: looking through the {n} that it stored, to use them again"));
-        for (p, _) in &left {
-            self.go_on()?;
+        let all: u64 = left.iter().map(|(_, n)| n).sum();
+        self.pc.say(&format!("An earlier backup was cut off: looking through the {} that it stored, to use them again", size(all)));
+        let start = Instant::now();
+        let mut done = 0;
+        for (p, n) in &left {
+            if let Err(e) = self.go_on() {
+                self.pc.progress(None);
+                return Err(e);
+            }
+            self.pc.progress(Some(archive::Far::at(
+                done,
+                Some(all),
+                start.elapsed().as_secs(),
+            )));
+            done += n;
             if room::whole(p) {
                 continue;
             }
             // Not finished: out of the way, where nothing takes it for good.
             let name = p.file_name().unwrap_or_default();
-            let aside = repo.with_file_name("cut-off");
+            let aside = repo.with_file_name(store::CUT_OFF);
             let r =
                 std::fs::create_dir_all(&aside).and_then(|()| std::fs::rename(p, aside.join(name)));
             let what = format!("{} isn't whole", p.display());
@@ -1073,6 +1178,7 @@ impl Run<'_> {
                 Err(e) => return Err(format!("{what}, and can't be moved away: {e}")),
             }
         }
+        self.pc.progress(None);
         // (It only adds them to the list.  Should it fail, they are stored
         // again, as without it.)
         self.pc.rustic(repo, &words("repair index"), Show::No);
@@ -1085,11 +1191,21 @@ impl Run<'_> {
         let speed = self.pc.speed()?.max(1);
         self.go_on()?;
         let new = self.adds().bytes();
+        // (Reading takes no longer than writing.)
+        let old = if self.f.anew { 0 } else { self.f.stored.bytes };
+        let first = if old > 0 {
+            format!(
+                "looking through the {} that an earlier run stored, and ",
+                size(old)
+            )
+        } else {
+            String::new()
+        };
         self.pc.say(&format!(
-            "The stick writes {} a second: saving up to {} takes about {}.  Then all of it is read back, which takes more time.",
+            "The stick writes {} a second: {first}saving up to {} takes about {}.  Then all of it is read back, which takes more time.",
             size(speed),
             size(new),
-            archive::time(new / speed)
+            archive::time(new.saturating_add(old) / speed)
         ));
         if speed < 10_000_000 {
             self.pc.say("This stick is slow.  A USB 3 stick or drive, in a USB 3 port, would be much faster.");
@@ -1097,18 +1213,31 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The bytes of the files this backup reads.
-    fn saves(&self) -> u64 {
-        let out: u64 = self.f.exclude.iter().map(Excluded::bytes).sum();
-        self.f.used.saturating_sub(out)
+    fn adds(&self) -> Adds {
+        let mut a = self.f.adds_without(&self.f.exclude);
+        if self.f.anew {
+            a.stored = 0;
+        }
+        a
     }
 
-    fn adds(&self) -> Adds {
-        Adds {
-            used: self.saves(),
-            last: self.f.last,
-            stored: if self.f.anew { 0 } else { self.f.stored },
-        }
+    /// Why a backup that leaves out OUT may not fit in FREE.
+    fn short(&self, free: Free, out: &[Excluded]) -> Option<String> {
+        let f = &self.f;
+        let why = room::short(free, f.adds_without(out))?;
+        (!f.may_go(out) || f.short_anew(free, out).is_some()).then_some(why)
+    }
+
+    /// Whether the store without a backup is made anew (D22): with little
+    /// room, what a first run stored that was cut off goes, when it may be
+    /// just what is left out now, or when that makes the backup fit.
+    fn goes_anew(&self) -> bool {
+        let f = &self.f;
+        let Some(free) = f.free else { return false };
+        let other = (f.noted.as_ref()).is_some_and(|r| room::leaves_more(&f.exclude, &r.left_out));
+        f.may_go(&f.exclude)
+            && room::short(free, f.adds_without(&f.exclude)).is_some()
+            && (other || f.short_anew(free, &f.exclude).is_none())
     }
 
     fn system_json(&mut self, m: &Machine, now: u64) -> R<String> {
@@ -1142,7 +1271,8 @@ impl Run<'_> {
                 repo_url: &url,
                 repo_id: conf.get_str("id"),
                 sequence: count + 1,
-                used: Some(self.saves()),
+                used: Some(self.adds().used),
+                left_out: (f.exclude.iter()).map(|e| e.path().to_string()).collect(),
                 layouts_since: f.since.as_deref(),
                 written: now,
                 written_by: &by,
@@ -1239,6 +1369,10 @@ impl Run<'_> {
         if ran.code == Some(3) || !unread.is_empty() {
             self.unread(repo, &id, &unread);
         }
+        if ran.cut {
+            // (What wasn't kept may name a file that is missing.)
+            self.missing.push("rustic-bko had more to say than could be kept: more files may be missing than are named here (rustic-backup.log, in this run's log folder on the stick, has the first of it)".into());
+        }
         Ok(id)
     }
 
@@ -1251,6 +1385,7 @@ impl Run<'_> {
             .is_some_and(|f| f.bytes < 64 << 20 || f.inodes < 16)
             || ran.err.contains("No space left on device");
         if full {
+            self.full = true;
             // The packs this run couldn't finish: of no use to any backup, and
             // the next run needs some room to begin at all.
             let new = room::cut_off(repo);
@@ -1303,7 +1438,7 @@ impl Run<'_> {
         self.go_on()?;
         let a = words("--json-progress --progress-interval 5s check --read-data");
         let ran = self.pc.rustic(repo, &a, Show::Yes);
-        self.keep("rustic-check.log", &ran.err);
+        self.keep(store::CHECK_LOG, &ran.err);
         self.go_on()?;
         if ran.code != Some(0) {
             return Err(format!(
@@ -1388,7 +1523,7 @@ impl Run<'_> {
             doc.put("degraded", d);
         }
         let text = doc.build().pretty();
-        store::write_file(&self.pc.top().join("restorable.json"), text.as_bytes())?;
+        store::write_file(&self.pc.top().join(store::RESTORABLE), text.as_bytes())?;
         Ok(if partial { End::Partial } else { End::Pass })
     }
 
@@ -1481,7 +1616,9 @@ impl Run<'_> {
             (Ok(()), end) => {
                 // (One that was pulled out is told of already.)
                 if !self.pc.stick_gone() {
-                    self.warnings.extend(self.pc.flush().err());
+                    if let Err(e) = self.pc.flush() {
+                        self.unconfirmed(&e);
+                    }
                 }
                 end
             }
@@ -1492,7 +1629,25 @@ impl Run<'_> {
         }
     }
 
+    /// The stick is unmounted, and gave the error E when it was told to write
+    /// out its own memory.
+    fn unconfirmed(&mut self, e: &str) {
+        self.pc.log(&format!("the stick's own memory: {e}"));
+        if self.pc.stick_gone() {
+            self.warnings.push("the stick was taken out before it said that it has written everything out of its own memory.  Put it back, and run this again".into());
+        } else {
+            self.notes.push("This stick doesn't say when it has written everything out of its own memory.  Leave it in for 10 more seconds.".into());
+        }
+    }
+
     fn result_lines(&self, end: &End) -> Vec<String> {
+        // (Commands to type are lines of their own, as they are.)
+        let said = |w: &str, how: &dyn Fn(&str) -> String| -> Vec<String> {
+            let mut l = w.lines();
+            let mut t = vec![how(bare(l.next().unwrap_or_default())).replace(":.", ":")];
+            t.extend(l.map(str::to_string));
+            t
+        };
         let mut t = vec![String::new()];
         match end {
             End::Pass => t.push("RESULT: PASS.  The backup is complete, and all of it was read back from the stick.".into()),
@@ -1507,7 +1662,7 @@ impl Run<'_> {
             }
             End::Dry => t.push("DRY RUN: every check is made.  Nothing was written, to the stick or to this PC's disks.".into()),
             End::Refused(w) => {
-                t.push(format!("STOPPED: {}.", bare(w)));
+                t.extend(said(w, &|w| format!("STOPPED: {w}.")));
                 t.push("Nothing was written: the stick and this PC's disks are as they were.".into());
             }
             End::Fail(w) if self.marked => {
@@ -1515,7 +1670,9 @@ impl Run<'_> {
                 t.push("Nothing was written to this PC's disks.".into());
             }
             End::Fail(w) => {
-                t.push(format!("RESULT: FAIL.  Don't rely on this backup: {}.", bare(w)));
+                t.extend(said(w, &|w| {
+                    format!("RESULT: FAIL.  Don't rely on this backup: {w}.")
+                }));
                 if self.storing {
                     t.push("What it stored so far stays on the stick.  The next backup of this PC uses what it can of it, and so may need less room and time.".into());
                 }
@@ -1537,6 +1694,7 @@ impl Run<'_> {
         }
         t.extend(self.warnings.iter().map(|w| format!("WARNING: {w}.")));
         if matches!(end, End::Pass | End::Partial) {
+            t.extend(self.notes.iter().cloned());
             t.push("You can turn this PC off now, and then take the stick out.".into());
         }
         t
@@ -1550,6 +1708,57 @@ impl Run<'_> {
 }
 
 impl Found {
+    /// What the last run noted, if it is of what was stored since the newest
+    /// backup.
+    fn noted_since(&self) -> Option<&LastRun> {
+        self.noted.as_ref().filter(|r| r.after == self.newest)
+    }
+
+    /// What a backup that leaves out OUT may add to the stick.
+    fn adds_without(&self, out: &[Excluded]) -> Adds {
+        let bytes = |l: &[Excluded]| l.iter().map(Excluded::bytes).sum::<u64>();
+        // What the last backup left out and this one doesn't is new; what it
+        // is the other way round doesn't count as saved by then.
+        let either = bytes(&room::joined(out, &self.last_out));
+        let now = bytes(out);
+        let then = either.saturating_sub(bytes(&self.last_out));
+        let stored = match self.noted_since() {
+            Some(r) if !room::leaves_more(out, &r.left_out) => {
+                self.stored.bytes.saturating_sub(r.other)
+            }
+            _ => 0,
+        };
+        Adds {
+            used: self.used.saturating_sub(now),
+            fresh: either.saturating_sub(now),
+            last: self.last.map(|l| l.saturating_sub(then)),
+            stored,
+        }
+    }
+
+    /// Whether what was stored may be deleted, if this run leaves out OUT:
+    /// there is no backup and no trace of one, and the run that stored it is
+    /// known to have saved more, or to have filled the stick.
+    fn may_go(&self, out: &[Excluded]) -> bool {
+        let r = self.noted_since();
+        self.none_yet
+            && self.stored.bytes > 0
+            && r.is_some_and(|r| r.full || room::leaves_more(out, &r.left_out))
+    }
+
+    /// `room::short` once what was stored is deleted.
+    fn short_anew(&self, free: Free, out: &[Excluded]) -> Option<String> {
+        let free = Free {
+            bytes: free.bytes.saturating_add(self.stored.bytes),
+            inodes: free.inodes.saturating_add(self.stored.inodes),
+        };
+        let adds = Adds {
+            stored: 0,
+            ..self.adds_without(out)
+        };
+        room::short(free, adds)
+    }
+
     /// The disks' kernel names.
     fn disks_named(&self) -> Vec<String> {
         let d = self.source.arr_at(&["disks"]).iter();

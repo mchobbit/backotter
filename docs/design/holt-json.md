@@ -801,7 +801,7 @@ same checks as `plan::check`, in one document.
  "disks": [
    {"source": {"name": "sda", "size_bytes": 500107862016, "model": "Samsung SSD 870 EVO 500GB",
                "serial": "S6PNNX0T123456A", "wwid": "eui.…", "sector": 512, "table": "gpt",
-               "mounts": ["/", "/boot/efi"],
+               "mounts": ["/", "/boot/efi"], "system": true,
                "largest": {"partition": "sda3", "size_bytes": 499000000000, "holds": "LUKS2, ext4",
                            "mount": "/", "used_bytes": 41700000000}},
     "target": {"node": "nvme0n1", "path": "/dev/nvme0n1",
@@ -899,7 +899,16 @@ Field by field:
   are writable here (Failure's "Install without an entry" text, and the
   BIOS-mode advice).  *Check* the non-Linux readings at RT10c.
 - `disks`: one per used source disk, in the dump's order.  `source.mounts`
-  lists the mount points on it; `largest` is the partition `--fit-largest`
+  lists the mount points on it: fstab's first, then (since 2026-12-28, as
+  many systems have no fstab line for their root) what else was mounted from
+  it when the dump was made, without the second views of a directory
+  (`alias_of`), then the mount points of a ZFS pool's datasets that weren't
+  mounted, but none at `/` or where something else was.  A disk with a member
+  of a mirror, a RAID, a volume group, a pool or a btrfs has all of its mount
+  points.  `source.system` (since 2026-12-28; no such field: go by `/` in
+  `mounts`) is true for a disk that held the system: `/`, or, where the backup
+  is the system's own tree (Tiny Hat, Ubuntu Core, ZimaOS and others), any
+  part of that tree.  `largest` is the partition `--fit-largest`
   would change (fit.rs's choice), with what it holds and the space used,
   or null where fit can't choose one.  `target` is null when the disk has
   none.  `matched_by` is `map`, `wwid` or `serial` (how map_disks found

@@ -338,6 +338,7 @@ fn schema(v: &Value) -> Vec<String> {
                     ("sector", T::U64),
                     ("table", T::OptStr),
                     ("mounts", T::Arr),
+                    ("system", T::Bool),
                     ("largest", T::OptObj),
                 ],
                 &mut e,

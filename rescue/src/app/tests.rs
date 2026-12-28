@@ -4759,6 +4759,23 @@ fn own_system_disk(_: usize, doc: String) -> String {
     v.compact()
 }
 
+/// A disk is called the system by bko-holt's word for it, also where nothing on
+/// it was mounted at `/` (Ubuntu Core, Tiny Hat), and by `/` alone from an older
+/// bko-holt.
+#[test]
+fn a_disk_of_the_systems_backup_is_the_system() {
+    let role = |mounts: &[&str], system: Option<bool>| {
+        let system = system.map_or(String::new(), |x| format!(r#", "system": {x}"#));
+        let doc = format!(r#"{{"schema": 1, "plan_sha256": "{:064}", "disks": [{{"source": {{"name": "sda", "mounts": {mounts:?}{system}}}}}]}}"#, 0);
+        let v = crate::json::parse(&doc).unwrap();
+        super::disks::role(&plan::read_plan(&v).unwrap().disks[0])
+    };
+    assert_eq!(role(&["/run/mnt/data", "/writable"], Some(true)), s::ROLE_SYSTEM);
+    assert_eq!(role(&["/"], None), s::ROLE_SYSTEM);
+    assert_eq!(role(&["/media/photos"], Some(false)), "/media/photos");
+    assert_eq!(role(&[], Some(false)), s::ROLE_NOTHING);
+}
+
 /// An own disk that held `/` is its machine's "own system disk", on Disks
 /// and on Review.
 #[test]

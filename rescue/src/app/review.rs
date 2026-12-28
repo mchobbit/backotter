@@ -190,16 +190,24 @@ pub fn review_row(word: &str, size: &str, name: &str, tail: &str, width: u16) ->
 
 /// The disks key K's containers are on, here: `the system disk
 /// (CT1000P3PSSD8)`, found by the mount points they held among each old
-/// disk's; empty when any can't be.
+/// disk's; empty when any can't be.  A disk is named once, by the first of them,
+/// and of a ZFS mirror each disk is.
 fn key_disks(p: &Plan, k: &Key) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
+    let (mut v, mut named) = (Vec::new(), Vec::new());
+    let most = if k.kind == "zfs" { p.disks.len() } else { 1 };
     for h in k.holds.iter().take(6) {
-        let Some(pair) = p.disks.iter().find(|d| d.source.mounts.iter().any(|m| m == h)) else { return Vec::new() };
-        let Some(c) = pair.target.as_ref().and_then(|t| p.candidate(&t.node)) else { return Vec::new() };
-        let role = if h == "/" { s::ROLE_SYSTEM_SHORT.to_string() } else { Clean::line(h, 64).as_str().to_string() };
-        let d = s::role_disk(&role, &disk_name(c.model.as_deref(), &c.node));
-        if !v.contains(&d) {
-            v.push(d);
+        let on: Vec<_> = p.disks.iter().filter(|d| d.source.mounts.iter().any(|m| m == h)).take(most).collect();
+        if on.is_empty() {
+            return Vec::new();
+        }
+        for pair in on {
+            let Some(c) = pair.target.as_ref().and_then(|t| p.candidate(&t.node)) else { return Vec::new() };
+            if named.contains(&&c.node) {
+                continue;
+            }
+            named.push(&c.node);
+            let role = if h == "/" { s::ROLE_SYSTEM_SHORT.to_string() } else { Clean::line(h, 64).as_str().to_string() };
+            v.push(s::role_disk(&role, &disk_name(c.model.as_deref(), &c.node)));
         }
     }
     v
@@ -1470,6 +1478,21 @@ pub fn commands_text(p: &Plan, opens: bool) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A key names each disk it opens once, whatever was mounted from it, and both
+    /// disks of a ZFS mirror.
+    #[test]
+    fn a_key_names_each_disk_once() {
+        let pair = |src: &str, node: &str| plan::Pair {
+            source: plan::Source { name: src.into(), mounts: vec!["/".into(), "/home".into()], ..Default::default() },
+            target: Some(plan::Target { node: node.into(), ..Default::default() }),
+        };
+        let disk = |node: &str, model: &str| plan::Disk { node: node.into(), model: Some(model.into()), ..Default::default() };
+        let p = Plan { disks: vec![pair("vda", "sda"), pair("vdb", "sdb")], candidates: vec![disk("sda", "One"), disk("sdb", "Two")], ..Default::default() };
+        let key = |kind: &str| Key { kind: kind.into(), holds: vec!["/".into(), "/home".into()], ..Default::default() };
+        assert_eq!(key_disks(&p, &key("zfs")), ["the system disk (One)", "the system disk (Two)"]);
+        assert_eq!(key_disks(&p, &key("luks")), ["the system disk (One)"]);
+    }
 
     /// Commands (holt-json.md's open question 38): open's commands first
     /// on a Go on that opens, under their own heading; one line where the

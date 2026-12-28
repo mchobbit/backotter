@@ -45,7 +45,8 @@
         "wwid": null,
         "sector": 512,
         "table": "dos",
-        "mounts": [],
+        "mounts": ["/persist", "/media/vda1"],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 7821328384,

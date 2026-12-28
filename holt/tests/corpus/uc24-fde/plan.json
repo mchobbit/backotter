@@ -59,7 +59,17 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": [
+          "/run/mnt/ubuntu-boot",
+          "/run/mnt/ubuntu-seed",
+          "/run/mnt/data",
+          "/run/mnt/ubuntu-save",
+          "/writable",
+          "/boot/efi",
+          "/var/lib/snapd/save",
+          "/var/lib/snapd/seed"
+        ],
+        "system": true,
         "largest": {
           "partition": "vda5",
           "size_bytes": 6509542912,

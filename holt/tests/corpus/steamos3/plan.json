@@ -45,7 +45,8 @@
         "wwid": "serial-2",
         "sector": 512,
         "table": "gpt",
-        "mounts": ["/efi", "/esp", "/home"],
+        "mounts": ["/efi", "/esp", "/home", "/", "/var"],
+        "system": true,
         "largest": {
           "partition": "nvme0n1p8",
           "size_bytes": 57041465344,

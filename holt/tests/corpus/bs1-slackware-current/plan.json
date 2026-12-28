@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/boot/efi"],
+        "system": true,
         "largest": {
           "partition": "nvme0n1p2",
           "size_bytes": 511571918848,

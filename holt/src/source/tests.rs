@@ -1367,6 +1367,35 @@ fn a_second_open_is_refused_and_leaves_the_first_alone() {
     assert!(!f.called("blockdev"));
 }
 
+/// LUKS1 whose one keyslot luksmeta gives to clevis: refused, with the way
+/// to remove an outdated entry; with another keyslot, opened.
+#[test]
+fn luks1_that_clevis_alone_opens_says_how_to_remove_an_outdated_entry() {
+    let mut head = vec![0u8; 12288];
+    head[8192..8200].copy_from_slice(b"LUKSMETA");
+    head[8240..8256].copy_from_slice(&crate::source::parse::CLEVIS_UUID);
+    for (zero, refused) in [("DISABLED", true), ("ENABLED", false)] {
+        let mut f = luks_lvm()
+            .exact(
+                "cryptsetup luksDump --dump-json-metadata /dev/vda3",
+                Out::fail(1, "Dump operation is not supported for this device type."),
+            )
+            .text(
+                &["cryptsetup", "luksDump", "/dev/vda3"],
+                &format!("LUKS header information for /dev/vda3\n\nVersion:       \t1\nPayload offset:\t4096\n\nKey Slot 0: {zero}\nKey Slot 1: ENABLED\n"),
+            );
+        f.dev_bytes.insert("/dev/vda3".into(), head.clone());
+        let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+        if refused {
+            let (code, text) = refusal(&v);
+            assert_eq!((c, code.as_str()), (1, "luks_machine_only"));
+            assert!(text.contains("clevis holds: 1") && text.contains("luksmeta wipe -d /dev/vda3 -s N"), "{text}");
+        } else {
+            ok_or_show(c, &v, &f);
+        }
+    }
+}
+
 #[test]
 fn luks_without_a_typable_keyslot_stops_d5() {
     let f = luks_lvm().text(

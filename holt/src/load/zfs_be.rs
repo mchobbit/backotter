@@ -148,6 +148,36 @@ pub(crate) fn quota_cmd(prop: &str, n: &str, here: &str) -> Cmd {
 
 const QUOTA: &str = r#"zfs set "$1" "$2" || printf '%s\n' "warning: $2 has no $3 now: the source's, $4, is less than its files take here, as they were written anew with its settings of today. To set one, choose a bigger size: zfs set $3=SIZE '$2'" >&2"#;
 
+/// What dump and load say of an imported pool P whose file systems, those of
+/// DATASETS that a backup has, take more room than it has: their files share
+/// it (`cp` on ZFS 2.2 and newer, `zfs clone`), and a restore writes each in
+/// full.  None where dedup, which stays on, may make them share again.  (Of a
+/// raidz, the size has the parity's room too: only what surely can't fit.)
+pub(crate) fn wont_fit(p: &Value, datasets: &[Value]) -> Option<String> {
+    let name = p.get_str("name")?;
+    let size = p.get_u64("size")?;
+    // (ZFS keeps a 32nd for itself.)
+    let room = size - size / 32;
+    let of_it = |d: &&Value| {
+        let n = d.get_str("name").unwrap_or_default();
+        n.strip_prefix(name).is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    let all: Vec<&Value> = datasets.iter().filter(of_it).collect();
+    let dedup = |d: &&Value| d.at(&["properties", "dedup", "value"]).is_some_and(|v| v.as_str() != Some("off"));
+    if all.iter().any(dedup) {
+        return None;
+    }
+    let there = |d: &&&Value| d.get_str("type") == Some("filesystem") && d.get_str("mounted") == Some("yes");
+    let need = all.iter().filter(there).filter_map(|d| d.get_u64("referenced")).fold(0, u64::saturating_add);
+    (need > room).then(|| {
+        format!(
+            "ZFS pool {name}: its files share room (copies made by `cp` on ZFS 2.2 or newer, or `zfs clone`), and a restore writes each in full: they need about {}, and the pool has {}. On disks of the same size the restore runs out of room, after the disks are erased. Restore to bigger disks, or delete copies, then dump and back up again",
+            human(need),
+            human(room)
+        )
+    })
+}
+
 /// The commands that give the dataset HERE what the dump has of DS's quotas
 /// for users, groups and projects and of its `zfs allow` permissions
 /// (report/zfs_rules.rs).  By number: the system this runs on has other names.

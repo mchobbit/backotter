@@ -25544,6 +25544,25 @@ fn xattr_on_is_attributes_in_directories() {
     }
 }
 
+/// BSD night Z's z15: five copies by `cp` share their blocks, the restore wrote
+/// each in full, and the pool was full after the disks were erased.
+#[test]
+fn a_pool_too_small_for_its_shared_files_is_said() {
+    let said = |size: u64, more: &[(&str, &str)], props: &[(&str, &str)]| {
+        let f: Vec<_> = [("referenced", "30000000000"), ("mounted", "yes")].iter().chain(more).copied().collect();
+        let mut v = freebsd_zfs_with(&[("/c", "zroot/c")], &[("zroot/c", &f, props)]);
+        at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("size", size);
+        let b = freebsd_plan(&v);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files share room")).count()
+    };
+    assert_eq!(said(20_000_000_000, &[], &[]), 1);
+    assert_eq!(said(90_000_000_000, &[], &[]), 0);
+    // Comes back empty, or shares again.
+    assert_eq!(said(20_000_000_000, &[("mounted", "no")], &[]), 0);
+    assert_eq!(said(20_000_000_000, &[], &[("dedup", "on")]), 0);
+}
+
 /// A dataset that only a disk left out hid isn't hidden here: no note says
 /// that it comes back empty.
 #[test]

@@ -162,6 +162,9 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
         unmounted_bes(&mut datasets, &src.tree_bes);
     }
     clone_key_warnings(sys, &datasets);
+    for w in pools.iter().filter_map(|p| crate::load::zfs_be::wont_fit(p, &datasets)) {
+        sys.warn(w);
+    }
     Obj::new()
         .set("imported_pools", pools)
         .set("datasets", datasets)

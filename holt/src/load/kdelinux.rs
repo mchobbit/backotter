@@ -11,11 +11,9 @@
 //! The boot stage regenerates nothing: the ESP, the UKIs, `loader.conf`,
 //! the image files and the `/etc` layers come back as they were; no
 //! initramfs, no `bootctl install`, no chroot (the restored `@system/usr` is
-//! an empty mount point).  It checks that every UKI has its image file
-//! with the dump's size, that the booted version's UKI and image are both
-//! there, that the `/etc` layers and snapshots the dump had are back, and
-//! that systemd-boot is on the ESP; makes the UEFI entries; writes its log;
-//! and ends as every Linux boot stage does.
+//! an empty mount point).  It checks the restored tree (`check_script`),
+//! makes the UEFI entries, writes its log, and ends as every Linux boot
+//! stage does.
 
 use super::commands::{Builder, Cmd, log_copy};
 use super::shared::{Mount, Sub};
@@ -24,9 +22,9 @@ use crate::json::Value;
 /// What a restored KDE Linux tree has once the restore is done
 /// (`checks::RESTORED_MARKER`): a regular file only the restore writes.
 /// Not `etc.mstack.v`, which format makes (`mkdir -p` before the
-/// `etc_V.mstack` subvolumes it creates), so it was there before any
-/// restore.  `restored_marker` returns a `&'static str`, so it can't name
-/// the booted version's image file; the boot stage's check tests that.
+/// `etc_V.mstack` subvolumes it creates), so it is there before any
+/// restore.  Nor the booted version's image file: `restored_marker` returns
+/// a `&'static str`, which can't name it; the boot stage's check tests that.
 /// Dump records whether the source has it (`restored_marker_present`);
 /// a source without it is a plan problem.
 pub const MARKER: &str = checks::RESTORED_MARKER;
@@ -42,13 +40,13 @@ pub const LAYER0: &str = "/sysusr/usr/share/factory/etc";
 /// The choices that rest on facts K1 hasn't settled yet (the spec's
 /// *check*s), in one place.
 pub mod checks {
-    /// The restore gate's file (`super::MARKER`): `@system/etc/machine-id`,
-    /// the installer's /etc subvolume's machine ID (Calamares' `machineid`
-    /// module, install.sh's `systemd-machine-id-setup --root`), kept after
-    /// etc-mstack's first migration.  A regular file, never made by format,
-    /// which makes only subvolumes and their parent directories.  Whether
-    /// every install has it there is *check* (K1); dump records its
-    /// presence, so a source without it is refused at plan time.
+    /// The restore gate's file (`super::MARKER`): the machine ID in the
+    /// installer's /etc subvolume (Calamares' `machineid` module, install.sh's
+    /// `systemd-machine-id-setup --root`), kept after etc-mstack's first
+    /// migration.  Format never makes it: it makes only subvolumes and their
+    /// parent directories.  Whether every install has it there is *check*
+    /// (K1); dump records its presence, so a source without it is refused at
+    /// plan time.
     pub const RESTORED_MARKER: &str = "@system/etc/machine-id";
     /// gpt-auto opens the root's LUKS volume as `root`
     /// (`systemd-gpt-auto-generator`), and nothing else names it: no
@@ -72,7 +70,7 @@ pub mod checks {
 pub fn of(layout: &Value) -> Option<&Value> {
     layout
         .at(&["boot", "sysupdate", "kdelinux"])
-        .filter(|v| v.as_object().is_some())
+        .filter(|k| k.as_object().is_some())
 }
 
 /// Why load doesn't take FLAG, which fits the largest partition to its disk.
@@ -82,10 +80,12 @@ pub(crate) fn not_fitted(flag: &str) -> String {
     )
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+/// The text at KEY; an empty one is a value too.
+fn s(v: &Value, key: &str) -> Option<String> {
+    v.get_str(key).map(str::to_string)
 }
 
+/// The strings of the array V.
 fn strs(v: Option<&Value>) -> Vec<String> {
     v.and_then(Value::as_array)
         .into_iter()
@@ -95,6 +95,7 @@ fn strs(v: Option<&Value>) -> Vec<String> {
         .collect()
 }
 
+/// An array's elements, whatever they are.
 fn objs(v: Option<&Value>) -> Vec<&Value> {
     v.and_then(Value::as_array).into_iter().flatten().collect()
 }

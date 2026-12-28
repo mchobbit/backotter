@@ -721,40 +721,32 @@ pub struct ExampleEnv<'a> {
 }
 
 /// PostgreSQL's port and socket folder, from its `postmaster.pid` TEXT
-/// (its 4th and 5th lines; the folder only when it is a plain path).
+/// (its 4th and 5th lines; the folder only when it is a plain path: it goes
+/// unquoted into the example's `sh -c`).
 pub fn pg_target(text: &str) -> Option<(u16, Option<String>)> {
-    let l: Vec<&str> = text.lines().collect();
-    let port = l.get(3)?.trim().parse::<u16>().ok().filter(|p| *p > 0)?;
-    let dir = l
-        .get(4)
-        .map(|d| d.trim())
-        .filter(|d| {
-            d.starts_with('/')
-                && d.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
-        })
-        .map(str::to_string);
-    Some((port, dir))
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._-".contains(&b);
+    let mut lines = text.lines().skip(3).map(str::trim);
+    let port = lines.next()?.parse().ok().filter(|port| *port > 0)?;
+    let dir = lines
+        .next()
+        .filter(|dir| dir.starts_with('/') && dir.bytes().all(plain));
+    Some((port, dir.map(str::to_string)))
 }
 
-/// Which servers share a client's default (MySQL and MariaDB do).
-fn family(k: db::Kind) -> u8 {
-    match k {
-        db::Kind::PostgreSql => 0,
-        db::Kind::MySql | db::Kind::MariaDb => 1,
-        db::Kind::Sqlite => 2,
-    }
+/// Whether a client's default server may be of kind A as well as B (MySQL
+/// and MariaDB share theirs).
+fn same_family(a: db::Kind, b: db::Kind) -> bool {
+    let mysql = |kind| matches!(kind, db::Kind::MySql | db::Kind::MariaDb);
+    a == b || (mysql(a) && mysql(b))
 }
 
 /// Setup's example hook for D, a server it found (PostgreSQL's
 /// `pg_dumpall`, MySQL's and MariaDB's dump), into `DUMP_DIR`, a file named
 /// after its unit: written to a new file, then renamed over the last, so a
-/// failed dump never leaves a torn one in place.  ALONE: no other server of
-/// its family runs here (else a PostgreSQL's is aimed at its own port, as
-/// its `postmaster.pid` says, and a MySQL's or MariaDB's isn't offered:
-/// each would dump the default server).  None: SQLite (one `.backup` per
-/// database file, or the service stopped: the person's call), a server in
-/// a container.
+/// failed dump never leaves a torn one in place.  Its name is one not among
+/// TAKEN.  ALONE: no other server of its family runs here.  None: SQLite
+/// (one `.backup` per database file, or the service stopped: the person's
+/// call), a server in a container.
 ///
 /// # Errors
 ///
@@ -766,68 +758,14 @@ pub fn example(
     env: &ExampleEnv<'_>,
     alone: bool,
 ) -> Result<Option<Hook>, String> {
-    if d.contained || d.kind == db::Kind::Sqlite {
+    // autorewritten
+    if d.contained {
         return Ok(None);
     }
-    let missing = |t: &str| format!("{t} isn't in the hooks' PATH ({})", exec::PATH);
     let (base, dump) = match d.kind {
-        db::Kind::PostgreSql => {
-            if !(env.have)("pg_dumpall") {
-                return Err(missing("pg_dumpall"));
-            }
-            let args = match (
-                (env.postmaster_pid)(&d.path).as_deref().and_then(pg_target),
-                alone,
-            ) {
-                (Some((port, dir)), _) => format!(
-                    " -p {port}{}",
-                    dir.map(|d| format!(" -h {d}")).unwrap_or_default()
-                ),
-                (None, true) => String::new(),
-                (None, false) => {
-                    return Err(
-                        "more than one PostgreSQL runs here and its port isn't known (no postmaster.pid in its data folder): it needs a hook of its own (pg_dumpall -p PORT)".into(),
-                    );
-                }
-            };
-            let pg = format!("pg_dumpall --clean --if-exists{args}");
-            let dump = if (env.have)("runuser") {
-                format!("runuser -u postgres -- {pg}")
-            } else if (env.have)("su") {
-                format!("su -s /bin/sh postgres -c '{pg}'")
-            } else {
-                return Err(missing("runuser (or su)"));
-            };
-            ("postgresql", dump)
-        }
-        db::Kind::MySql | db::Kind::MariaDb => {
-            if !alone {
-                return Err(
-                    "more than one MySQL or MariaDB server runs here: each needs a hook of its own, naming its socket (--socket) and its unit".into(),
-                );
-            }
-            let tool = if d.kind == db::Kind::MariaDb && (env.have)("mariadb-dump") {
-                "mariadb-dump"
-            } else if (env.have)("mysqldump") {
-                "mysqldump"
-            } else {
-                return Err(missing(if d.kind == db::Kind::MariaDb {
-                    "mariadb-dump (or mysqldump)"
-                } else {
-                    "mysqldump"
-                }));
-            };
-            (
-                if d.kind == db::Kind::MariaDb {
-                    "mariadb"
-                } else {
-                    "mysql"
-                },
-                format!(
-                    "{tool} --all-databases --single-transaction --routines --events --triggers"
-                ),
-            )
-        }
+        db::Kind::PostgreSql => ("postgresql", postgres_dump(d, env, alone)?),
+        db::Kind::MySql => ("mysql", mysql_dump(d, env, alone)?),
+        db::Kind::MariaDb => ("mariadb", mysql_dump(d, env, alone)?),
         db::Kind::Sqlite => return Ok(None),
     };
     let mut name = base.to_string();
@@ -854,6 +792,60 @@ pub fn example(
     }))
 }
 
+/// The shell command that dumps D, a PostgreSQL server, as its user
+/// `postgres`: aimed at its own port, as its `postmaster.pid` says; with
+/// none known, at the default server, which is D only when it is ALONE.
+fn postgres_dump(d: &db::Db, env: &ExampleEnv<'_>, alone: bool) -> Result<String, String> {
+    // autorewritten
+    if !(env.have)("pg_dumpall") {
+        return Err(not_in_path("pg_dumpall"));
+    }
+    let pid_file = (env.postmaster_pid)(&d.path);
+    let target = match pid_file.as_deref().and_then(pg_target) {
+        Some((port, Some(dir))) => format!(" -p {port} -h {dir}"),
+        Some((port, None)) => format!(" -p {port}"),
+        None if alone => String::new(),
+        None => {
+            return Err("more than one PostgreSQL runs here and its port isn't known (no postmaster.pid in its data folder): it needs a hook of its own (pg_dumpall -p PORT)".into());
+        }
+    };
+    let dump = format!("pg_dumpall --clean --if-exists{target}");
+    if (env.have)("runuser") {
+        Ok(format!("runuser -u postgres -- {dump}"))
+    } else if (env.have)("su") {
+        Ok(format!("su -s /bin/sh postgres -c '{dump}'"))
+    } else {
+        Err(not_in_path("runuser (or su)"))
+    }
+}
+
+/// The shell command that dumps D, a MySQL or MariaDB server: always the
+/// default server, so only when D is ALONE.
+fn mysql_dump(d: &db::Db, env: &ExampleEnv<'_>, alone: bool) -> Result<String, String> {
+    // autorewritten
+    if !alone {
+        return Err("more than one MySQL or MariaDB server runs here: each needs a hook of its own, naming its socket (--socket) and its unit".into());
+    }
+    let mariadb = d.kind == db::Kind::MariaDb;
+    let tool = if mariadb && (env.have)("mariadb-dump") {
+        "mariadb-dump"
+    } else if (env.have)("mysqldump") {
+        "mysqldump"
+    } else if mariadb {
+        return Err(not_in_path("mariadb-dump (or mysqldump)"));
+    } else {
+        return Err(not_in_path("mysqldump"));
+    };
+    Ok(format!(
+        "{tool} --all-databases --single-transaction --routines --events --triggers"
+    ))
+}
+
+/// Why there is no example without TOOL.
+fn not_in_path(tool: &str) -> String {
+    format!("{tool} isn't in the hooks' PATH ({})", exec::PATH)
+}
+
 /// One example setup offers: the database and its hook.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
@@ -865,28 +857,24 @@ pub struct Offer {
 /// each server of DBS that none of HOOKS covers, one per unit; and why a
 /// server gets none (to be said).
 pub fn offers(dbs: &[db::Db], hooks: &[Hook], env: &ExampleEnv<'_>) -> (Vec<Offer>, Vec<String>) {
+    // autorewritten
     let mut out: Vec<Offer> = Vec::new();
     let mut notes = Vec::new();
     let mut taken: Vec<String> = hooks.iter().map(|h| h.name.clone()).collect();
     for d in dbs {
-        if hooks.iter().any(|h| covered(&h.covers, &d.unit))
-            || out.iter().any(|o| o.db.unit == d.unit)
-        {
+        let hooked = hooks.iter().any(|h| covered(&h.covers, &d.unit));
+        if hooked || out.iter().any(|o| o.db.unit == d.unit) {
             continue;
         }
-        let mut kin: Vec<&str> = dbs
+        let alone = !dbs
             .iter()
-            .filter(|x| !x.contained && family(x.kind) == family(d.kind))
-            .map(|x| x.unit.as_str())
-            .collect();
-        kin.sort_unstable();
-        kin.dedup();
-        match example(d, &taken, env, kin.len() <= 1) {
-            Ok(Some(h)) => {
-                taken.push(h.name.clone());
+            .any(|x| !x.contained && x.unit != d.unit && same_family(x.kind, d.kind));
+        match example(d, &taken, env, alone) {
+            Ok(Some(hook)) => {
+                taken.push(hook.name.clone());
                 out.push(Offer {
                     db: d.clone(),
-                    hook: h,
+                    hook,
                 });
             }
             Ok(None) => {}

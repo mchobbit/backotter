@@ -1,30 +1,31 @@
 //! The parts of a FAT12/16/32 volume that hold anything, as byte spans of
 //! its partition: its metadata (the reserved sectors with the boot sector,
-//! `FSInfo` and backup boot sector; every FAT; FAT12/16's root directory)
-//! and its allocated clusters (a FAT entry that is neither free nor bad, in
+//! `FSInfo` and backup boot sector; every FAT; FAT12/16's root directory),
+//! its allocated clusters (a FAT entry that is neither free nor bad, in
 //! any FAT copy), and whatever lies past the last whole cluster.  What
 //! `other::esp_image` keeps of an ESP that isn't mounted: a free cluster's
 //! old bytes (an earlier install's files) are nothing the file system
 //! holds, and load writes zeros there.
 //!
-//! Read-only, nothing on the disk trusted, every read bounded: a boot
-//! sector that isn't a sane FAT (exFAT and NTFS included), a FAT that
-//! can't be read whole or is bigger than `FAT_READ_MAX`, and a chain in the
-//! active FAT that loops, is cross-linked, runs into a free or bad cluster
-//! or leaves the volume, are errors.  The caller then keeps the whole
-//! partition instead: it never guesses which clusters hold data.
+//! Read-only, nothing on the disk trusted, every read bounded.  These are
+//! errors: a boot sector that isn't a sane FAT's (exFAT and NTFS included),
+//! a FAT that can't be read whole or is bigger than `FAT_READ_MAX`, and a
+//! chain in the active FAT that loops, is cross-linked, runs into a free or
+//! bad cluster or leaves the volume.  The caller then keeps the whole
+//! partition instead: this never guesses which clusters hold data.
 
 use super::{Kind, Volume};
 use crate::bytes::{ByteSource, le16, sub, u8_at};
 
-/// The most bytes of one FAT copy this reads (an imaged ESP is at most
-/// 4 GiB: with 512-byte clusters its FAT32 is 32 MiB).  Read one copy at
-/// a time, in `STEP` reads.
+/// The most bytes of one FAT copy this reads: an imaged ESP is at most
+/// 4 GiB, and with 512-byte clusters its FAT32 is 32 MiB.  Only one copy is
+/// in memory at a time.
 pub const FAT_READ_MAX: u64 = 32 << 20;
 
+/// The most bytes of a FAT read at once.
 const STEP: u64 = 1 << 20;
 
-/// A volume's used spans (`used`).
+/// What of a volume is in use (`used`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Used {
     pub kind: Kind,
@@ -33,7 +34,8 @@ pub struct Used {
     pub clusters: u32,
     /// Clusters some FAT copy says are in use (neither free nor bad).
     pub allocated: u32,
-    /// Clusters the active FAT marks bad (not kept).
+    /// Clusters the active FAT marks bad (not kept, unless another copy has
+    /// them in use).
     pub bad: u32,
     /// (offset, length) in the partition: sorted, apart, none empty.
     pub spans: Vec<(u64, u64)>,

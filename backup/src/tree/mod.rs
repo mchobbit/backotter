@@ -480,12 +480,10 @@ fn drop_left_out(
 /// Whether P is a plain absolute path: `/`, or `/` and components that
 /// are neither empty, `.` nor `..`, with no NUL and no `/` at its end.
 pub fn path_ok(p: &str) -> bool {
+    let plain = |c: &str| !matches!(c, "" | "." | "..");
     p == "/"
-        || (p.starts_with('/')
-            && !p.contains('\0')
-            && p[1..]
-                .split('/')
-                .all(|c| !c.is_empty() && c != "." && c != ".."))
+        || p.strip_prefix('/')
+            .is_some_and(|rest| !rest.contains('\0') && rest.split('/').all(plain))
 }
 
 /// Whether P, a path from the mount table, fstab or the dump, is the one on

@@ -559,8 +559,9 @@ impl Dialog {
     /// frames are fixed.  Each list and the view keep their least rows (3,
     /// or fewer when shorter); text takes what is left, in order, and text
     /// past that is cut.  Then the lists and the view share the rest.  So
-    /// the parts take more than MAX_BODY rows only where the fixed ones
-    /// alone do, and a list's focused row is never under the buttons.
+    /// unless the fixed rows and these least rows together take more than
+    /// MAX_BODY, the parts fit in it, and a list's focused row is never
+    /// under the buttons.
     /// A list whose items take several rows keeps enough to show any one
     /// of them whole, as long as the text above it stays whole and the
     /// text under it has two.  Text that scrolls takes its rows as text
@@ -609,7 +610,8 @@ impl Dialog {
                     (n, 0)
                 }
                 // More than its least only in a share that holds any least:
-                // the windows never take more than the text left them.
+                // the windows take more than the text left them only where
+                // their least rows do.
                 Rows::Window { lines, around } => (lines.min(share).max(least(lines)), around),
             };
             // Both fit: a window is of MAX_BODY, a gap was a u16.

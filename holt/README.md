@@ -414,7 +414,9 @@ hand, then `--only boot`.
   and no table (`src/wholedisk.rs`; docs/design/holt-json.md, "What a disk
   holds itself").
 - `content` is parsed from the superblocks: ext2/3/4 (feature names as
-  dumpe2fs prints them, and the RAID stride and stripe width), XFS (as
+  dumpe2fs prints them, the RAID stride and stripe width, and the size of the
+  orphan file; what `load` does with that: docs/design/layload.md, "The size
+  of ext4's orphan file"), XFS (as
   mkfs.xfs/xfs_db name them, when it was made, and external log devices),
   btrfs, FAT, exFAT, NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
   size, KDF, data offset; never salts or digests), LVM PVs, md 0.90/1.x

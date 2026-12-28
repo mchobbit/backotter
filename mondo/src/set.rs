@@ -266,6 +266,7 @@ impl DataSink for NullSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::testing::assert_linear;
     use crate::target::testing::rel;
 
     fn marks(sec: i64) -> Marks {
@@ -324,15 +325,15 @@ mod tests {
     /// Links to a path the set has over and over took a search each.
     #[test]
     fn a_path_with_very_many_files_costs_no_more_than_many_paths() {
-        let mut n = NamesByPath::default();
-        for i in 0..100_000 {
-            n.member(rel("x"), marks(i));
-        }
-        let start = std::time::Instant::now();
-        for i in 0..100_000 {
-            n.link(rel("l"), &rel("x"), marks(i)).unwrap();
-        }
-        let took = start.elapsed();
-        assert!(took.as_secs() < 10, "{took:?}");
+        assert_linear(50_000, 500, &|files| {
+            let files = i64::try_from(files).unwrap();
+            let mut n = NamesByPath::default();
+            for i in 0..files {
+                n.member(rel("x"), marks(i));
+            }
+            for i in 0..files {
+                n.link(rel("l"), &rel("x"), marks(i)).unwrap();
+            }
+        });
     }
 }

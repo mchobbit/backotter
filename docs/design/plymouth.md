@@ -1625,5 +1625,6 @@ adversarial review is needed.
   small things to it.
 - A `bko-holt stick` option that writes `bko_menu` (OQ16).
 - A Wi-Fi or network status on the splash (the images are wired only).
-- Other platforms' loaders and consoles.
+- Other platforms' loaders and consoles.  FreeBSD's boot screen:
+  freebsd-boot-screen.md.
 - Real artwork beyond the placeholder (OQ1).

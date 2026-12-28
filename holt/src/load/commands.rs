@@ -8366,45 +8366,80 @@ fn ext_errors(c: &Value) -> Option<String> {
 }
 
 /// The blocks load has mke2fs make the ext content C's `orphan_file` of (-E
-/// `orphan_file_size=`), where mke2fs's own size may be one the kernel here
-/// refuses to mount (`orphan_file_too_big`: mke2fs 1.47.4 with blocks of 1024
-/// or 2048 bytes): the source's own, or where the dump hasn't it, or it is
-/// more than every kernel mounts, the most that every one does.  None
-/// anywhere else, and that command is as it always was.  Every mke2fs that
-/// has the feature has the option (e2fsprogs 1.47.0 brought both).
+/// `orphan_file_size=`): the source's own, however few, but no more than every
+/// kernel mounts (`ORPHAN_BLOCKS_MOST`, `ORPHAN_BYTES_MOST`).  Like
+/// resize2fs, --fit leaves it at that: it goes by neither the blocks nor the
+/// block size of C.
+///
+/// Where the dump doesn't say (an older one, or Mondo's layout), that most,
+/// but only where mke2fs's own may be one that the kernel here refuses to
+/// mount (`orphan_file_too_big`), or is 2 blocks by a mistake of 1.47.4's,
+/// where every other version makes 512 (`ORPHAN_FULL_FROM`).  None anywhere
+/// else, and that command is as it always was.  Every mke2fs that has the
+/// feature has the option (e2fsprogs 1.47.0 brought both).
 pub(crate) fn ext_orphan_blocks(c: &Value) -> Option<u64> {
-    use crate::probe::ext::{ORPHAN_BLOCKS_MOST, ORPHAN_BYTES_MOST, orphan_file_too_big};
+    use crate::probe::ext::{ORPHAN_FULL_FROM, orphan_file_too_big, orphan_most};
     let has = c
         .get("features")
         .and_then(Value::as_array)
         .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("orphan_file")));
-    let bs = num(c, "block_size").filter(|&b| b > 0)?;
-    // No size: kernelfs.rs's trial image, of fewer blocks than any limit.
-    let n = num(c, "blocks").unwrap_or(0);
-    if !has || !orphan_file_too_big(n, bs, ext_cluster_ratio(c)) {
+    // No block size: --reformat's, which mke2fs gives its own.
+    let bs = num(c, "block_size").unwrap_or(MKE2FS_BLOCK);
+    if !has || bs == 0 {
         return None;
     }
-    let most = ORPHAN_BLOCKS_MOST.min(ORPHAN_BYTES_MOST / bs).max(1);
-    let own = num(c, "orphan_file_blocks").filter(|&n| n > 0);
-    Some(own.map_or(most, |n| n.min(most)))
+    // No size: --reformat's again, or kernelfs.rs's trial image, of fewer
+    // blocks than any limit.
+    let n = num(c, "blocks").unwrap_or(0);
+    let most = orphan_most(bs);
+    match num(c, "orphan_file_blocks").filter(|&n| n > 0) {
+        Some(own) => Some(own.min(most)),
+        None => (n >= ORPHAN_FULL_FROM || orphan_file_too_big(n, bs, ext_cluster_ratio(c)))
+            .then_some(most),
+    }
 }
 
-/// The plan's note where `ext_orphan_blocks` isn't the size the source's ext
-/// content C had, or the dump doesn't say what that was.
+/// The blocks mke2fs makes by itself on a device of 512 MiB and more
+/// (mke2fs.conf's blocksize, in every distribution's).
+const MKE2FS_BLOCK: u64 = 4096;
+
+/// The `orphan_file_blocks` of the ext4 that --reformat makes on a device of
+/// BYTES, whose size and block size are mke2fs's to choose: what every mke2fs
+/// but 1.47.4 makes from `ORPHAN_FULL_FROM` blocks on.  None for a smaller
+/// one, where they agree.
+pub(crate) fn new_ext_orphan_blocks(bytes: u64) -> Option<u64> {
+    use crate::probe::ext::{ORPHAN_FULL_FROM, orphan_most};
+    (bytes / MKE2FS_BLOCK >= ORPHAN_FULL_FROM).then(|| orphan_most(MKE2FS_BLOCK))
+}
+
+/// The plan's note where `ext_orphan_blocks` is less than the source's ext
+/// content C had, or the dump doesn't say what that was and the source's may
+/// well have been bigger: mke2fs's own might not mount, or is the 512 blocks
+/// of `ORPHAN_FULL_FROM` and more, which with blocks over 16 KiB are past
+/// 8 MiB, so fewer are made.  None where it doesn't say and those 512 are
+/// made: they are what every mke2fs but 1.47.4 makes of that size, most likely
+/// the source's own number, and nothing for the user to look into.
 fn ext_orphan_note(c: &Value) -> Option<String> {
+    use crate::probe::ext::{ORPHAN_BLOCKS_MOST, orphan_file_too_big};
     let made = ext_orphan_blocks(c)?;
+    let bs = num(c, "block_size").unwrap_or(MKE2FS_BLOCK);
     let blocks = |n: u64| {
-        let size = crate::report::human(n.saturating_mul(num(c, "block_size").unwrap_or(0)));
+        let size = crate::report::human(n.saturating_mul(bs));
         format!("{n} blocks ({size})")
     };
     let ty = s(c, "type").unwrap_or_default();
-    match num(c, "orphan_file_blocks") {
+    match num(c, "orphan_file_blocks").filter(|&n| n > 0) {
         Some(n) if n == made => None,
         Some(n) => Some(format!(
             "its {ty}'s orphan file (the feature orphan_file) is {}, more than many kernels mount: it is made {}, the most that every kernel mounts (none of your files are in it)",
             blocks(n),
             blocks(made)
         )),
+        None if made == ORPHAN_BLOCKS_MOST
+            && !orphan_file_too_big(num(c, "blocks").unwrap_or(0), bs, ext_cluster_ratio(c)) =>
+        {
+            None
+        }
         None => Some(format!(
             "the layout doesn't say how big its {ty}'s orphan file (the feature orphan_file) is: it is made {}, the most that every kernel mounts (none of your files are in it)",
             blocks(made)

@@ -94,17 +94,19 @@ pub struct ExtSuper {
 
 /// `dumpe2fs -h`'s output: None without a `Filesystem features:` line.
 pub fn parse_dumpe2fs(out: &str) -> Option<ExtSuper> {
+    // autorewritten
+    // The first line `NAME: VALUE`.
     let field = |name: &str| {
         out.lines()
-            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':').map(str::trim))
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))
+            .map(str::trim)
     };
-    let features = field("Filesystem features")?;
-    let orphan = field("First orphan inode").is_some_and(|v| v != "0");
+    let to_replay = field("Filesystem features")?
+        .split_whitespace()
+        .any(|feature| matches!(feature, "needs_recovery" | "orphan_present"));
+    let orphans = field("First orphan inode").is_some_and(|inode| inode != "0");
     Some(ExtSuper {
-        dirty: orphan
-            || features
-                .split_whitespace()
-                .any(|f| matches!(f, "needs_recovery" | "orphan_present")),
+        dirty: to_replay || orphans,
         external_journal: field("Journal device").is_some(),
     })
 }
@@ -121,18 +123,22 @@ pub struct BtrfsSuper {
 /// `btrfs inspect-internal dump-super`'s output: None when it has no
 /// `fsid`, `log_root` or `num_devices`, or its magic doesn't match.
 pub fn parse_dump_super(out: &str) -> Option<BtrfsSuper> {
-    let field = |name: &str| {
-        out.lines().find_map(|l| {
-            let mut w = l.split_whitespace();
-            (w.next() == Some(name)).then(|| w.next()).flatten()
-        })
-    };
-    if out
+    // autorewritten
+    let mut magics = out
         .lines()
-        .any(|l| l.split_whitespace().next() == Some("magic") && !l.contains("[match]"))
-    {
+        .filter(|line| line.split_whitespace().next() == Some("magic"));
+    if !magics.all(|line| line.contains("[match]")) {
         return None;
     }
+    // The first line `NAME VALUE`, by whole words: `log_root_level` isn't
+    // `log_root`.
+    let field = |name: &str| {
+        out.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            words.next().filter(|word| *word == name)?;
+            words.next()
+        })
+    };
     Some(BtrfsSuper {
         fsid: field("fsid")?.to_string(),
         log_root: field("log_root")?.parse().ok()?,

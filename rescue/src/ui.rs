@@ -1,8 +1,10 @@
 //! The dialog API the app talks to (docs/design/rescue-tui.md, "Modules"):
-//! the `Ui` trait, what each dialog shows, and what comes back.  Three
-//! implementations: `widgets::FullScreen` and `plain::Plain` for people,
-//! `Scripted` (a queue of replies, a record of what was asked) for the
-//! app's tests.  The app never touches the terminal.
+//! the `Ui` trait, what each dialog shows, and what comes back.  The app
+//! never touches the terminal.
+//!
+//! `widgets::FullScreen` and `plain::Plain` implement it for people,
+//! `pipe::Pipe` for the graphical skin, and `Scripted` (a queue of
+//! replies, a record of what was asked) for the app's tests.
 //!
 //! Every string a dialog shows is a `Clean`, so nothing unsanitised can
 //! reach the screen or plain mode's lines.
@@ -31,9 +33,10 @@ pub enum Answer<T> {
 }
 
 impl<T> Answer<T> {
+    /// `Ok`'s value through `f`; any other answer stays as it is.
     pub fn map<U>(self, f: impl FnOnce(T) -> U) -> Answer<U> {
         match self {
-            Answer::Ok(t) => Answer::Ok(f(t)),
+            Answer::Ok(value) => Answer::Ok(f(value)),
             Answer::Back => Answer::Back,
             Answer::Shell => Answer::Shell,
             Answer::Button(n) => Answer::Button(n),
@@ -49,21 +52,26 @@ pub enum Act {
     Ok,
     Back,
     Shell,
+    /// Answers `Answer::Button` with this number.
     Other(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Button {
     pub label: Clean,
-    /// Its letter, pressed when the focus isn't in a text field; either
-    /// case works.  Shown on the key line.
+    /// Its letter, lower case, pressed when the focus isn't in a text
+    /// field; either case works.  Shown on the key line.
     pub key: Option<char>,
     pub act: Act,
 }
 
 impl Button {
     pub fn new(label: &str, key: Option<char>, act: Act) -> Button {
-        Button { label: Clean::ours(label), key: key.map(|c| c.to_ascii_lowercase()), act }
+        Button {
+            label: Clean::ours(label),
+            key: key.map(|c| c.to_ascii_lowercase()),
+            act,
+        }
     }
 
     pub fn ok() -> Button {
@@ -104,7 +112,13 @@ pub struct Chrome {
 
 impl Chrome {
     pub fn new(screen: Clean, title: Clean) -> Chrome {
-        Chrome { screen, title, keys: None, first: false, banner: Clean::default() }
+        Chrome {
+            screen,
+            title,
+            keys: None,
+            first: false,
+            banner: Clean::default(),
+        }
     }
 
     /// From our own strings.
@@ -301,7 +315,12 @@ pub struct Password {
 
 impl Password {
     pub fn new(chrome: Chrome, text: Clean) -> Password {
-        Password { chrome, text, after: Clean::default(), buttons: vec![Button::ok(), Button::back()] }
+        Password {
+            chrome,
+            text,
+            after: Clean::default(),
+            buttons: vec![Button::ok(), Button::back()],
+        }
     }
 }
 
@@ -321,7 +340,13 @@ pub struct Words {
 
 impl Words {
     pub fn new(chrome: Chrome, text: Clean, plain: Clean) -> Words {
-        Words { chrome, text, plain, after: Clean::default(), buttons: vec![Button::ok(), Button::back()] }
+        Words {
+            chrome,
+            text,
+            plain,
+            after: Clean::default(),
+            buttons: vec![Button::ok(), Button::back()],
+        }
     }
 }
 
@@ -343,7 +368,14 @@ pub struct Passphrase {
 
 impl Passphrase {
     pub fn new(chrome: Chrome, text: Clean, labels: Vec<Clean>) -> Passphrase {
-        Passphrase { chrome, text, labels, after: Clean::default(), notice: None, buttons: vec![Button::ok(), Button::back()] }
+        Passphrase {
+            chrome,
+            text,
+            labels,
+            after: Clean::default(),
+            notice: None,
+            buttons: vec![Button::ok(), Button::back()],
+        }
     }
 }
 
@@ -386,7 +418,12 @@ pub struct Review {
 
 /// Whether `typed` confirms `expect`: case and spaces aside.
 pub fn matches(typed: &str, expect: &str) -> bool {
-    let norm = |s: &str| -> String { s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect() };
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
     let e = norm(expect);
     !e.is_empty() && norm(typed) == e
 }
@@ -433,7 +470,15 @@ pub struct Question {
 
 impl Question {
     pub fn new(chrome: Chrome, text: Clean) -> Question {
-        Question { chrome, text, yes: Clean::ours("Yes"), no: Clean::ours("No"), no_first: false, esc_no: false, buttons: Vec::new() }
+        Question {
+            chrome,
+            text,
+            yes: Clean::ours("Yes"),
+            no: Clean::ours("No"),
+            no_first: false,
+            esc_no: false,
+            buttons: Vec::new(),
+        }
     }
 }
 
@@ -453,7 +498,13 @@ pub struct Message {
 
 impl Message {
     pub fn new(chrome: Chrome, text: Clean) -> Message {
-        Message { chrome, text, buttons: vec![Button::ok()], focus: 0, esc_back: false }
+        Message {
+            chrome,
+            text,
+            buttons: vec![Button::ok()],
+            focus: 0,
+            esc_back: false,
+        }
     }
 }
 
@@ -468,7 +519,11 @@ pub struct TextView {
 
 impl TextView {
     pub fn new(chrome: Chrome, lines: Vec<Clean>) -> TextView {
-        TextView { chrome, lines, buttons: vec![Button::new("Close", None, Act::Ok)] }
+        TextView {
+            chrome,
+            lines,
+            buttons: vec![Button::new("Close", None, Act::Ok)],
+        }
     }
 }
 
@@ -490,7 +545,13 @@ pub struct Progress {
 
 impl Progress {
     pub fn new(chrome: Chrome, text: Clean) -> Progress {
-        Progress { chrome, text, after: Clean::default(), hidden: Vec::new(), buttons: Vec::new() }
+        Progress {
+            chrome,
+            text,
+            after: Clean::default(),
+            hidden: Vec::new(),
+            buttons: Vec::new(),
+        }
     }
 }
 
@@ -596,7 +657,13 @@ impl std::fmt::Debug for Reply {
             Reply::Pick(i) => write!(f, "Pick({i})"),
             Reply::Text(s) => write!(f, "Text({s:?})"),
             Reply::Secret(b) => write!(f, "Secret(<{} bytes>)", b.len()),
-            Reply::Secrets(v) => write!(f, "Secrets({:?})", v.iter().map(|b| format!("<{} bytes>", b.len())).collect::<Vec<_>>()),
+            Reply::Secrets(v) => write!(
+                f,
+                "Secrets({:?})",
+                v.iter()
+                    .map(|b| format!("<{} bytes>", b.len()))
+                    .collect::<Vec<_>>()
+            ),
             Reply::Serials(v) => write!(f, "Serials({v:?})"),
             Reply::Choices(v) => write!(f, "Choices({v:?})"),
             Reply::Yes => f.write_str("Yes"),
@@ -625,14 +692,25 @@ pub struct Scripted {
 
 impl Scripted {
     pub fn new(replies: impl IntoIterator<Item = Reply>) -> Scripted {
-        Scripted { replies: replies.into_iter().collect(), ..Scripted::default() }
+        Scripted {
+            replies: replies.into_iter().collect(),
+            ..Scripted::default()
+        }
     }
 
-    fn next<T>(&mut self, kind: &'static str, c: &Chrome, ok: impl FnOnce(Reply) -> Option<T>) -> Answer<T> {
+    fn next<T>(
+        &mut self,
+        kind: &'static str,
+        c: &Chrome,
+        ok: impl FnOnce(Reply) -> Option<T>,
+    ) -> Answer<T> {
         self.asked.push((kind, c.title.as_str().to_string()));
         let r = match self.replies.pop_front() {
             Some(r) => r,
-            None => panic!("scripted Ui: no reply left for {kind} {:?}", c.title.as_str()),
+            None => panic!(
+                "scripted Ui: no reply left for {kind} {:?}",
+                c.title.as_str()
+            ),
         };
         match r {
             Reply::Back => Answer::Back,
@@ -644,7 +722,10 @@ impl Scripted {
                 let what = format!("{other:?}");
                 match ok(other) {
                     Some(t) => Answer::Ok(t),
-                    None => panic!("scripted Ui: {what} isn't a reply to {kind} {:?}", c.title.as_str()),
+                    None => panic!(
+                        "scripted Ui: {what} isn't a reply to {kind} {:?}",
+                        c.title.as_str()
+                    ),
                 }
             }
         }
@@ -782,17 +863,33 @@ mod tests {
 
     #[test]
     fn scripted_replies_in_order_and_records_what_was_asked() {
-        let mut ui = Scripted::new([Reply::Pick(1), Reply::Back, Reply::Text("x".into()), Reply::Secret(b"pw".to_vec()), Reply::No]);
+        let mut ui = Scripted::new([
+            Reply::Pick(1),
+            Reply::Back,
+            Reply::Text("x".into()),
+            Reply::Secret(b"pw".to_vec()),
+            Reply::No,
+        ]);
         let c = Chrome::ours("Machine", "Which machine?");
-        let m = Menu::new(c.clone(), Clean::ours(""), vec![(Clean::ours("a"), Clean::ours("")); 2]);
+        let m = Menu::new(
+            c.clone(),
+            Clean::ours(""),
+            vec![(Clean::ours("a"), Clean::ours("")); 2],
+        );
         assert_eq!(ui.menu(&m), Answer::Ok(1));
         assert_eq!(ui.menu(&m), Answer::Back);
-        assert_eq!(ui.input(&Input::new(c.clone(), Clean::ours(""))), Answer::Ok("x".to_string()));
+        assert_eq!(
+            ui.input(&Input::new(c.clone(), Clean::ours(""))),
+            Answer::Ok("x".to_string())
+        );
         match ui.password(&Password::new(c.clone(), Clean::ours(""))) {
             Answer::Ok(s) => assert_eq!(s.expose(), b"pw"),
             _ => panic!("not a secret"),
         }
-        assert_eq!(ui.yes_no(&Question::new(c, Clean::ours(""))), Answer::Ok(false));
+        assert_eq!(
+            ui.yes_no(&Question::new(c, Clean::ours(""))),
+            Answer::Ok(false)
+        );
         assert_eq!(ui.asked.len(), 5);
         assert_eq!(ui.asked[0], ("menu", "Which machine?".to_string()));
         assert_eq!(ui.asked[3].0, "password");
@@ -808,7 +905,12 @@ mod tests {
             if n == 5 {
                 Tick::Done
             } else {
-                Tick::At { text: None, pct: Some(n * 10), line: Clean::ours(""), next_ms: 500 }
+                Tick::At {
+                    text: None,
+                    pct: Some(n * 10),
+                    line: Clean::ours(""),
+                    next_ms: 500,
+                }
             }
         };
         assert_eq!(ui.progress(&p, &mut t), Answer::Ok(()));
@@ -837,8 +939,15 @@ mod tests {
         let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ui.yes_no(&Question::new(Chrome::ours("a", "b"), Clean::ours("")));
         }));
-        let msg = got.err().and_then(|e| e.downcast::<String>().ok()).map(|s| *s).unwrap_or_default();
-        assert!(msg.contains("isn't a reply to") && !msg.contains("hunter2"), "{msg}");
+        let msg = got
+            .err()
+            .and_then(|e| e.downcast::<String>().ok())
+            .map(|s| *s)
+            .unwrap_or_default();
+        assert!(
+            msg.contains("isn't a reply to") && !msg.contains("hunter2"),
+            "{msg}"
+        );
     }
 
     #[test]

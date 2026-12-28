@@ -394,9 +394,6 @@ const AUTOMOUNT_NOTE: &str = "SteamOS: an automount that unmounts after a minute
 const HINT_NOTE: &str = "SteamOS's other slot, not mounted on the running system: a backup mounts it read-only here as `mount` says (its `command`, `bko-holt ro-mount`, for the btrfs and ext4: the options alone read stale files if it wasn't cleanly unmounted), reads it, and unmounts it";
 const PLAIN_NOTE: &str = "SteamOS: one of the eight partitions, at its path in the backup tree; mount it read-only here as `mount` says where nothing mounts it";
 
-/// A boot record's lines, by slot.
-type Confs = Vec<(&'static str, Vec<(String, String)>)>;
-
 /// What dump reads of one slot.
 struct SlotRead {
     json: Obj,
@@ -448,6 +445,9 @@ pub(crate) fn find(disks: &[Value]) -> Option<(String, Vec<Role>, Vec<String>)> 
     None
 }
 
+/// A boot record's lines, by slot.
+type Confs = Vec<(&'static str, Vec<(String, String)>)>;
+
 /// F(BASE) with ROLE readable at BASE: where the running system mounts it,
 /// else a read-only mount of dump's own (unless `MAY_MOUNT` is false: an
 /// update is running), removed after, which reads its current state and
@@ -460,34 +460,31 @@ fn with_mounted<R>(
     said: &Coded,
     f: impl FnOnce(&str) -> R,
 ) -> Option<R> {
-    if let Some(m) = &r.mounted_at {
-        return Some(f(m));
+    // autorewritten
+    if let Some(at) = &r.mounted_at {
+        return Some(f(at));
     }
-    let ty = r.fstype.clone()?;
-    if !may_mount || !sys.privileged || !safe_name(&r.partlabel, b"-") {
+    let fstype = r.fstype.as_deref()?;
+    let Role { partlabel, dev, .. } = r;
+    if !may_mount || !sys.privileged || !safe_name(partlabel, b"-") {
         return None;
     }
-    let at = format!("{RUN_DIR}/steamos-{}", r.partlabel);
+    let node = r.node();
+    let at = format!("{RUN_DIR}/steamos-{partlabel}");
     let words = RoMountWords {
-        cant_make: format!(
-            "SteamOS: can't make {at} to read {} ({})",
-            r.partlabel, r.dev
-        ),
+        cant_make: format!("SteamOS: can't make {at} to read {partlabel} ({dev})"),
         mount_failed: format!(
-            "SteamOS: a read-only mount of {} ({}) at {at} failed, so boot.steamos doesn't say what it holds",
-            r.partlabel,
-            r.node()
+            "SteamOS: a read-only mount of {partlabel} ({node}) at {at} failed, so boot.steamos doesn't say what it holds"
         ),
         still_mounted: format!(
-            "SteamOS: {} is still mounted read-only at {at}; `umount {at}` when this dump is done",
-            r.partlabel
+            "SteamOS: {partlabel} is still mounted read-only at {at}; `umount {at}` when this dump is done"
         ),
     };
-    crate::rolog::with_ro_mount(sys, &ty, &r.node(), &r.dev, &at, &words, f).unwrap_or_else(|e| {
+    crate::rolog::with_ro_mount(sys, fstype, &node, dev, &at, &words, f).unwrap_or_else(|e| {
         said.warn(
             sys,
             crate::rolog::FS_LOG,
-            format!("SteamOS: {} ({}): {e}", r.partlabel, r.dev),
+            format!("SteamOS: {partlabel} ({dev}): {e}"),
         );
         None
     })
@@ -499,149 +496,138 @@ fn join(base: &str, rel: &str) -> String {
 
 /// The ESP's part of boot.steamos, read at BASE.
 fn esp_json(sys: &Sys, base: &str) -> (Obj, Confs) {
+    // autorewritten
+    let at = |rel: &str| join(base, rel);
+
     let mut flags = Obj::new();
-    for f in FLAGS {
-        flags.put(f, sys.exists(&join(base, &format!("efi/steamos/{f}"))));
+    for flag in FLAGS {
+        flags.put(flag, sys.exists(&at(&format!("efi/steamos/{flag}"))));
     }
-    let resets: Vec<String> = sys
-        .list(&join(base, FACTORY_RESET))
-        .into_iter()
-        .filter(|f| f.to_ascii_lowercase().ends_with(".cfg"))
-        .collect();
-    let mut confs = Vec::new();
-    let mut cj = Obj::new();
-    for s in SLOTS {
-        match sys.read(&join(base, &format!("{CONF_DIR}/{s}.conf"))) {
-            Some(t) => {
-                let c = parse_conf(&t);
-                let mut o = Obj::new();
-                for (k, v) in &c {
-                    o.put(k, v.as_str());
-                }
-                cj.put(s, o);
-                confs.push((s, c));
-            }
-            None => cj.put(s, Value::Null),
-        }
+    let mut resets = sys.list(&at(FACTORY_RESET));
+    resets.retain(|file| file.to_ascii_lowercase().ends_with(".cfg"));
+
+    let mut confs = Confs::new();
+    let mut confs_json = Obj::new();
+    for slot in SLOTS {
+        let conf = sys
+            .read(&at(&format!("{CONF_DIR}/{slot}.conf")))
+            .map(|text| parse_conf(&text));
+        confs_json.put(slot, conf.as_deref().map(conf_json));
+        confs.extend(conf.map(|c| (slot, c)));
     }
-    let o = Obj::new()
-        .set("steamcl", sys.is_file(&join(base, STEAMCL)))
-        .set("bootx64", sys.is_file(&join(base, BOOTX64)))
+
+    let json = Obj::new()
+        .set("steamcl", sys.is_file(&at(STEAMCL)))
+        .set("bootx64", sys.is_file(&at(BOOTX64)))
         .set(
             "steamcl_version",
-            sys.read(&join(base, STEAMCL_VERSION))
-                .and_then(|t| t.lines().next().map(|l| l.trim().to_string())),
+            sys.read(&at(STEAMCL_VERSION))
+                .and_then(|text| Some(text.lines().next()?.trim().to_string())),
         )
         .set("flags", flags)
         .set("factory_reset", !resets.is_empty())
         .set("factory_reset_files", resets)
-        .set("confs", cj);
-    (o, confs)
+        .set("confs", confs_json);
+    (json, confs)
 }
 
-/// One slot's efi partition, read at BASE.
+/// A boot record as an object (of a key that is there twice, the last value:
+/// `conf_get`'s).
+fn conf_json(conf: &[(String, String)]) -> Obj {
+    let mut o = Obj::new();
+    for (key, value) in conf {
+        o.put(key, value.as_str());
+    }
+    o
+}
+
+/// One slot's efi partition, read at BASE; LOADER is the one its boot record
+/// names (`conf_loader`).
 fn efi_json(sys: &Sys, base: &str, loader: Option<&str>, o: &mut Obj) {
-    let cfg = sys.read(&join(base, GRUB_CFG)).map(|t| {
-        let c = parse_grub_cfg(&t);
+    // autorewritten
+    let at = |rel: &str| join(base, rel);
+
+    let grub_cfg = sys.read(&at(GRUB_CFG)).map(|text| {
+        let cfg = parse_grub_cfg(&text);
         Obj::new()
-            .set("search_kind", c.search_kind)
-            .set("search_value", c.search_value)
-            .set("linux", c.linux)
-            .set("cmdline", c.cmdline)
-            .set("initrd", c.initrd)
-            .build()
+            .set("search_kind", cfg.search_kind)
+            .set("search_value", cfg.search_value)
+            .set("linux", cfg.linux)
+            .set("cmdline", cfg.cmdline)
+            .set("initrd", cfg.initrd)
     });
-    let grub = sys.read_bytes(&join(base, GRUBX64)).map(|b| {
-        let e = embedded_search(&b);
+    o.put("grub_cfg", grub_cfg);
+
+    let grubx64 = sys.read_bytes(&at(GRUBX64)).map(|image| {
+        let (kind, value) = embedded_search(&image).unzip();
         Obj::new()
-            .set("bytes", b.len() as u64)
-            .set("sha256", crate::bytes::sha256_hex(&b))
-            .set("efi_program", efi_program(&b))
-            .set("embedded_search_kind", e.as_ref().map(|x| x.0.clone()))
-            .set("embedded_search_value", e.map(|x| x.1))
-            .build()
+            .set("bytes", image.len() as u64)
+            .set("sha256", crate::bytes::sha256_hex(&image))
+            .set("efi_program", efi_program(&image))
+            .set("embedded_search_kind", kind)
+            .set("embedded_search_value", value)
     });
+    o.put("grubx64_efi", grubx64);
+
     let mut partsets = Obj::new();
-    for f in PARTSET_FILES {
-        if let Some(t) = sys.read(&join(base, &format!("{PARTSETS}/{f}"))) {
-            let lines: Vec<Value> = parse_partsets(&t)
+    for file in PARTSET_FILES {
+        if let Some(text) = sys.read(&at(&format!("{PARTSETS}/{file}"))) {
+            let lines: Vec<Obj> = parse_partsets(&text)
                 .into_iter()
-                .map(|(n, u)| Obj::new().set("name", n).set("partuuid", u).build())
+                .map(|(name, partuuid)| Obj::new().set("name", name).set("partuuid", partuuid))
                 .collect();
-            partsets.put(f, lines);
+            partsets.put(file, lines);
         }
     }
-    o.put("grub_cfg", cfg);
-    o.put("grubx64_efi", grub);
-    o.put(
-        "loader",
-        loader.map(|v| {
-            let p = loader_path(v);
-            let ok = p
-                .as_ref()
-                .and_then(|p| sys.read_bytes(&join(base, p)))
-                .is_some_and(|b| efi_program(&b));
-            Obj::new()
-                .set("value", v)
-                .set("path", p)
-                .set("efi_program", ok)
-                .build()
-        }),
-    );
+
+    let loader = loader.map(|value| {
+        let path = loader_path(value);
+        let program = path.as_ref().and_then(|p| sys.read_bytes(&at(p)));
+        Obj::new()
+            .set("value", value)
+            .set("path", path)
+            .set("efi_program", program.is_some_and(|b| efi_program(&b)))
+    });
+    o.put("loader", loader);
     o.put("partsets", partsets);
-    o.put("roothash", sys.exists(&join(base, ROOTHASH)));
+    o.put("roothash", sys.exists(&at(ROOTHASH)));
 }
 
 /// One slot's rootfs, read at BASE; its kernels (`slot` S, the tree's DIR).
 fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec<Value> {
-    let manifest = sys
-        .read(&join(base, MANIFEST))
-        .map(|t| match crate::json::parse(&t) {
-            Ok(Value::Obj(kv)) => {
-                let mut m = Obj::new();
-                for (k, v) in kv {
-                    if matches!(
-                        v,
-                        Value::Str(_) | Value::UInt(_) | Value::Int(_) | Value::Bool(_)
-                    ) {
-                        m.put(&k, v);
-                    }
-                }
-                m.build()
-            }
-            _ => Obj::new().set("unparsed", true).build(),
-        });
+    // autorewritten
+    let at = |rel: &str| join(base, rel);
+
+    o.put(
+        "manifest",
+        sys.read(&at(MANIFEST)).map(|text| manifest_json(&text)),
+    );
     let ro = sys
         .run("btrfs", &["property", "get", "-ts", base, "ro"])
-        .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.trim().strip_prefix("ro=").map(|v| v == "true"))
+        .and_then(|out| {
+            let mut values = out.lines().filter_map(|l| l.trim().strip_prefix("ro="));
+            values.next().map(|v| v == "true")
         });
-    let boot = join(base, "boot");
+    o.put("ro", ro);
+
+    let boot = at("boot");
     let files = sys.list(&boot);
-    let vmlinuz: Vec<String> = files
-        .iter()
-        .filter(|f| f.starts_with("vmlinuz-"))
-        .cloned()
-        .collect();
-    let initramfs: Vec<String> = files
-        .iter()
-        .filter(|f| f.starts_with("initramfs-"))
-        .cloned()
-        .collect();
+    let named = |prefix: &str| -> Vec<&str> {
+        let names = files.iter().map(String::as_str);
+        names.filter(|f| f.starts_with(prefix)).collect()
+    };
+    let vmlinuz = named("vmlinuz-");
+    let size = |file: &str| sys.file_size(&format!("{boot}/{file}"));
     let kernels = vmlinuz
         .iter()
-        .map(|f| {
-            let v = f.trim_start_matches("vmlinuz-");
+        .map(|file| {
+            let version = file.trim_start_matches("vmlinuz-");
             Obj::new()
-                .set("version", v)
+                .set("version", version)
                 .set("dir", dir)
                 .set("slot", slot)
-                .set("vmlinuz_bytes", sys.file_size(&format!("{boot}/{f}")))
-                .set(
-                    "initrd_bytes",
-                    sys.file_size(&format!("{boot}/initramfs-{v}.img")),
-                )
+                .set("vmlinuz_bytes", size(file))
+                .set("initrd_bytes", size(&format!("initramfs-{version}.img")))
                 .set("config", false)
                 .set("running", false)
                 .set("modules_installed", Value::Null)
@@ -650,18 +636,16 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
         .collect();
     let compsize = sys
         .run("compsize", &["-b", "-x", base])
-        .and_then(|t| parse_compsize(&t))
-        .map(|(p, d, u, r)| {
+        .and_then(|out| parse_compsize(&out))
+        .map(|(percent, disk, uncompressed, referenced)| {
             Obj::new()
-                .set("percent", p)
-                .set("disk_bytes", d)
-                .set("uncompressed_bytes", u)
-                .set("referenced_bytes", r)
-                .build()
+                .set("percent", percent)
+                .set("disk_bytes", disk)
+                .set("uncompressed_bytes", uncompressed)
+                .set("referenced_bytes", referenced)
         });
-    o.put("manifest", manifest);
-    o.put("ro", ro);
-    o.put("rootfs_rw_marker", sys.exists(&join(base, RW_MARKER)));
+
+    o.put("rootfs_rw_marker", sys.exists(&at(RW_MARKER)));
     // The rootfs's own /etc's file handle (`TYPE:HEX`), not the overlay's
     // over it on the booted slot: what the slot's var's /etc upper root's
     // trusted.overlay.origin names, which load rewrites to the restored
@@ -669,9 +653,24 @@ fn rootfs_json(sys: &Sys, base: &str, slot: &str, dir: &str, o: &mut Obj) -> Vec
     // warning, when privileged).
     o.put_some("etc_handle", sys.tree_handle(base, "etc").map(|h| h.text()));
     o.put("vmlinuz", vmlinuz);
-    o.put("initramfs", initramfs);
+    o.put("initramfs", named("initramfs-"));
     o.put("compsize", compsize);
     kernels
+}
+
+/// The image's identity: the manifest's strings, integers and booleans.
+fn manifest_json(text: &str) -> Obj {
+    // autorewritten
+    let Ok(Value::Obj(fields)) = crate::json::parse(text) else {
+        return Obj::new().set("unparsed", true);
+    };
+    let mut o = Obj::new();
+    for (key, value) in fields {
+        if let Value::Str(_) | Value::UInt(_) | Value::Int(_) | Value::Bool(_) = value {
+            o.put(&key, value);
+        }
+    }
+    o
 }
 
 /// One slot's var, read at BASE.

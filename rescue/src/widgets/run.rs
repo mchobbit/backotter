@@ -22,6 +22,7 @@ use crate::term::event::{Event, Term};
 use crate::term::keys::Key;
 use crate::term::profile::Profile;
 use crate::term::tty::{self, Size};
+use crate::text::Clean;
 use crate::ui::{self, Act, Answer, Tick, Ui};
 
 use super::small::too_small;
@@ -321,134 +322,78 @@ impl<I: Io> FullScreen<I> {
     }
 }
 
+/// The row of the dialog's list that is chosen.
+fn row(d: &Dialog) -> Option<usize> {
+    d.list()?.cur
+}
+
+/// What is in the dialog's text field.
+fn typed_text(d: &Dialog) -> String {
+    d.field().map(|f| f.value_text()).unwrap_or_default()
+}
+
+impl<I: Io> FullScreen<I> {
+    /// Runs `d` until it is answered.  OK is never greyed out: `ok` gives
+    /// its answer, or says why not, each time it is pressed, and the
+    /// dialog goes on with that as its notice.
+    fn ask<T>(
+        &mut self,
+        d: &mut Dialog,
+        ok: impl FnMut(&mut Dialog) -> Result<T, Clean>,
+    ) -> Answer<T> {
+        self.ask_watched(d, &mut |_| {}, ok)
+    }
+
+    /// `ask`, telling `watch` of the dialog after each key that changed
+    /// it.
+    fn ask_watched<T>(
+        &mut self,
+        d: &mut Dialog,
+        watch: &mut dyn FnMut(&Dialog),
+        mut ok: impl FnMut(&mut Dialog) -> Result<T, Clean>,
+    ) -> Answer<T> {
+        // autorewritten
+        let mut fresh = true;
+        loop {
+            match self.run_watched(d, None, fresh, Some(&mut *watch)) {
+                Ran::Act(Act::Ok) => match ok(d) {
+                    Ok(t) => return Answer::Ok(t),
+                    Err(why) => d.notice = Some(why),
+                },
+                ran => return ran.answer(),
+            }
+            // A notice is a small change, not a new dialog.
+            fresh = false;
+        }
+    }
+}
+
+// A dialog's secrets are wiped when it drops, whatever the answer: they
+// are taken out of it, never copied.
 impl<I: Io> Ui for FullScreen<I> {
+    fn full_screen(&self) -> bool {
+        true
+    }
+
     fn menu(&mut self, m: &ui::Menu) -> Answer<usize> {
         let mut d = Dialog::menu(m);
         match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => match d.list().and_then(|l| l.cur) {
-                Some(i) => Answer::Ok(i),
-                None => Answer::Back,
-            },
-            r => r.answer(),
+            // With no rows there is nothing to pick.
+            Ran::Act(Act::Ok) => row(&d).map_or(Answer::Back, Answer::Ok),
+            ran => ran.answer(),
         }
     }
 
     fn radio(&mut self, r: &ui::Radio) -> Answer<usize> {
-        let mut d = Dialog::radio(r);
-        let mut fresh = true;
-        loop {
-            match self.run(&mut d, None, fresh) {
-                Ran::Act(Act::Ok) => match d.list().and_then(|l| l.cur) {
-                    Some(i) => match r.blocked.iter().find(|(b, _)| *b == i) {
-                        Some((_, why)) => d.notice = Some(why.clone()),
-                        None => return Answer::Ok(i),
-                    },
-                    // Not greyed out: it says why, and again each time.
-                    None => d.notice = Some(r.none.clone()),
-                },
-                x => return x.answer(),
-            }
-            fresh = false;
-        }
-    }
-
-    fn choose(&mut self, c: &ui::Choose) -> Answer<ui::Chosen> {
-        let mut d = Dialog::choose(c);
-        let mut fresh = true;
-        loop {
-            match self.run(&mut d, None, fresh) {
-                Ran::Act(Act::Ok) => {
-                    let typed = d.field().map(|f| f.value_text()).unwrap_or_default();
-                    if !d.on_list() && !typed.trim().is_empty() {
-                        return Answer::Ok(ui::Chosen::Typed(typed));
-                    }
-                    match d.list().and_then(|l| l.cur) {
-                        Some(i) => return Answer::Ok(ui::Chosen::Row(i)),
-                        None => d.notice = Some(c.none.clone()),
-                    }
-                }
-                x => return x.answer(),
-            }
-            fresh = false;
-        }
-    }
-
-    fn input(&mut self, i: &ui::Input) -> Answer<String> {
-        let mut d = Dialog::input(i);
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(d.field().map(|f| f.value_text()).unwrap_or_default()),
-            r => r.answer(),
-        }
-    }
-
-    fn password(&mut self, p: &ui::Password) -> Answer<Secret> {
-        let mut d = Dialog::password(p);
-        // The dialog's own Secret is wiped when `d` drops, whatever the
-        // answer.
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => {
-                Answer::Ok(d.field_mut().map(|f| f.take_secret()).unwrap_or_default())
-            }
-            r => r.answer(),
-        }
-    }
-
-    fn yes_no(&mut self, q: &ui::Question) -> Answer<bool> {
-        let mut d = Dialog::question(q);
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(true),
-            Ran::Act(Act::Other(NO)) => Answer::Ok(false),
-            r => r.answer(),
-        }
-    }
-
-    fn message(&mut self, m: &ui::Message) -> Answer<()> {
-        let mut d = Dialog::message(m);
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(()),
-            r => r.answer(),
-        }
-    }
-
-    fn view(&mut self, v: &ui::TextView) -> Answer<()> {
-        let mut d = Dialog::view(v);
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(()),
-            r => r.answer(),
-        }
-    }
-
-    fn progress(&mut self, p: &ui::Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
-        let mut d = Dialog::progress(p);
-        match self.run(&mut d, Some(tick), true) {
-            Ran::Done | Ran::Act(Act::Ok) => Answer::Ok(()),
-            r => r.answer(),
-        }
-    }
-
-    fn words(&mut self, w: &ui::Words) -> Answer<Secret> {
-        let mut d = Dialog::words(w);
-        let mut fresh = true;
-        loop {
-            match self.run(&mut d, None, fresh) {
-                Ran::Act(Act::Ok) => match d.words_part().map(|p| p.take()) {
-                    Some(Ok(s)) => return Answer::Ok(s),
-                    // Says why, each time it is pressed.
-                    Some(Err(why)) => d.notice = Some(why),
-                    None => return Answer::Back,
-                },
-                x => return x.answer(),
-            }
-            fresh = false;
-        }
+        self.radio_live(r, &mut |_| {})
     }
 
     fn radio_live(&mut self, r: &ui::Radio, moved: &mut dyn FnMut(usize)) -> Answer<usize> {
+        // autorewritten
         let mut d = Dialog::radio(r);
-        let mut fresh = true;
-        let mut at = d.list().and_then(|l| l.cur);
+        let mut at = row(&d);
         let mut watch = |d: &Dialog| {
-            let now = d.list().and_then(|l| l.cur);
+            let now = row(d);
             if now != at {
                 at = now;
                 if let Some(i) = now {
@@ -456,74 +401,99 @@ impl<I: Io> Ui for FullScreen<I> {
                 }
             }
         };
-        loop {
-            match self.run_watched(&mut d, None, fresh, Some(&mut watch)) {
-                Ran::Act(Act::Ok) => match d.list().and_then(|l| l.cur) {
-                    Some(i) => match r.blocked.iter().find(|(b, _)| *b == i) {
-                        Some((_, why)) => d.notice = Some(why.clone()),
-                        None => return Answer::Ok(i),
-                    },
-                    None => d.notice = Some(r.none.clone()),
-                },
-                x => return x.answer(),
+        self.ask_watched(&mut d, &mut watch, |d| {
+            let i = row(d).ok_or_else(|| r.none.clone())?;
+            match r.blocked.iter().find(|(blocked, _)| *blocked == i) {
+                Some((_, why)) => Err(why.clone()),
+                None => Ok(i),
             }
-            fresh = false;
-        }
+        })
     }
 
-    fn full_screen(&self) -> bool {
-        true
+    fn choose(&mut self, c: &ui::Choose) -> Answer<ui::Chosen> {
+        self.ask(&mut Dialog::choose(c), |d| {
+            let typed = typed_text(d);
+            if !d.on_list() && !typed.trim().is_empty() {
+                return Ok(ui::Chosen::Typed(typed));
+            }
+            row(d).map(ui::Chosen::Row).ok_or_else(|| c.none.clone())
+        })
+    }
+
+    fn input(&mut self, i: &ui::Input) -> Answer<String> {
+        self.ask(&mut Dialog::input(i), |d| Ok(typed_text(d)))
+    }
+
+    fn password(&mut self, p: &ui::Password) -> Answer<Secret> {
+        self.ask(&mut Dialog::password(p), |d| {
+            Ok(d.field_mut().map(|f| f.take_secret()).unwrap_or_default())
+        })
     }
 
     fn passphrase(&mut self, p: &ui::Passphrase) -> Answer<Vec<Secret>> {
-        let mut d = Dialog::passphrase(p);
-        // The fields' Secrets are wiped when `d` drops, whatever the
-        // answer.
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => Answer::Ok(d.take_secrets()),
-            r => r.answer(),
+        self.ask(&mut Dialog::passphrase(p), |d| Ok(d.take_secrets()))
+    }
+
+    fn words(&mut self, w: &ui::Words) -> Answer<Secret> {
+        self.ask(&mut Dialog::words(w), |d| match d.words_part() {
+            Some(words) => words.take(),
+            // Never: `Dialog::words` always has them.
+            None => Err(Clean::default()),
+        })
+    }
+
+    fn yes_no(&mut self, q: &ui::Question) -> Answer<bool> {
+        match self.ask(&mut Dialog::question(q), |_| Ok(true)) {
+            Answer::Button(NO) => Answer::Ok(false),
+            answer => answer,
+        }
+    }
+
+    fn message(&mut self, m: &ui::Message) -> Answer<()> {
+        self.ask(&mut Dialog::message(m), |_| Ok(()))
+    }
+
+    fn view(&mut self, v: &ui::TextView) -> Answer<()> {
+        self.ask(&mut Dialog::view(v), |_| Ok(()))
+    }
+
+    fn progress(&mut self, p: &ui::Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
+        match self.run(&mut Dialog::progress(p), Some(tick), true) {
+            Ran::Done | Ran::Act(Act::Ok) => Answer::Ok(()),
+            ran => ran.answer(),
         }
     }
 
     fn review(&mut self, r: &ui::Review, typed: &mut Vec<String>) -> Answer<()> {
+        // autorewritten
         // The fields start as typed before for each row's same disk (the
         // app drops a value whose disk changed); a row is confirmed only
         // by what its own field holds.
         let mut d = Dialog::review(r, typed);
-        let mut fresh = true;
-        loop {
-            let ran = self.run(&mut d, None, fresh);
-            if let Some(x) = d.serials() {
-                *typed = x.values.clone();
+        let answer = self.ask(&mut d, |d| {
+            if let Some(why) = &r.blocked {
+                return Err(why.clone());
             }
-            match ran {
-                Ran::Act(Act::Ok) => {
-                    // Not greyed out: it says why, each time.
-                    if let Some(why) = &r.blocked {
-                        d.notice = Some(why.clone());
-                    } else if let Some(i) = r.rows.iter().enumerate().position(|(i, x)| {
-                        !ui::matches(typed.get(i).map_or("", String::as_str), &x.expect)
-                    }) {
-                        d.notice = Some(r.rows[i].wrong.clone());
-                        d.focus_serial(i);
-                    } else {
-                        return Answer::Ok(());
-                    }
+            for (i, row) in r.rows.iter().enumerate() {
+                let value = d.serials().and_then(|s| s.values.get(i));
+                if !ui::matches(value.map_or("", String::as_str), &row.expect) {
+                    d.focus_serial(i);
+                    return Err(row.wrong.clone());
                 }
-                x => return x.answer(),
             }
-            fresh = false;
+            Ok(())
+        });
+        // Back and Quit keep what was typed too.
+        if let Some(s) = d.serials() {
+            typed.clone_from(&s.values);
         }
+        answer
     }
 
     fn cycle(&mut self, c: &ui::Cycle) -> Answer<Vec<usize>> {
-        let mut d = Dialog::cycle(c);
-        match self.run(&mut d, None, true) {
-            Ran::Act(Act::Ok) => {
-                Answer::Ok(d.cycle_part().map(|x| x.choice.clone()).unwrap_or_default())
-            }
-            r => r.answer(),
-        }
+        self.ask(&mut Dialog::cycle(c), |d| {
+            Ok(d.cycle_part().map(|c| c.choice.clone()).unwrap_or_default())
+        })
     }
 }
 

@@ -25,6 +25,8 @@ const POOLS: &[&str] = &["storage", "zfs", "tools", "imported_pools"];
 const DATASETS: &[&str] = &["storage", "zfs", "tools", "datasets"];
 const BTRFS: &[&str] = &["storage", "btrfs"];
 const HEADERS: &[&str] = &["storage", "luks_headers"];
+
+/// The lists of `storage` whose entries are devices.
 const DEVICES: [&str; 5] = [
     "disks",
     "md_arrays",
@@ -32,6 +34,7 @@ const DEVICES: [&str; 5] = [
     "loop_devices",
     "other_devices",
 ];
+
 /// What has other things in it: load would make it again, or look for them.
 const CONTAINERS: &[&str] = &[
     "crypto_LUKS",
@@ -39,6 +42,19 @@ const CONTAINERS: &[&str] = &[
     "LVM2_member",
     "zfs_member",
 ];
+
+/// Takes the entries that are OUT from V's list AT.
+fn drop_from(v: &mut Value, at: &[&str], out: &dyn Fn(&Value) -> bool) {
+    if let Some(list) = v.at_mut(at).and_then(Value::as_array_mut) {
+        list.retain(|x| !out(x));
+    }
+}
+
+/// The entries of V's list AT, none where it has no such list.
+fn each<'a>(v: &'a mut Value, at: &[&str]) -> std::slice::IterMut<'a, Value> {
+    let list = v.at_mut(at).and_then(Value::as_array_mut);
+    list.map(|l| l.iter_mut()).unwrap_or_default()
+}
 
 /// LAYOUT, a dump, as a backup made under SETUP keeps it (without the list
 /// `blank::marked` gave it).
@@ -329,21 +345,6 @@ fn hide(d: &mut Value) {
         d.put("left_out", held);
         d.put("content", Value::Null);
     }
-}
-
-/// Takes the entries that are OUT from V's list AT.
-fn drop_from(v: &mut Value, at: &[&str], out: &dyn Fn(&Value) -> bool) {
-    if let Some(a) = v.at_mut(at).and_then(Value::as_array_mut) {
-        a.retain(|x| !out(x));
-    }
-}
-
-/// The entries of V's list AT.
-fn each<'a>(v: &'a mut Value, at: &[&str]) -> std::slice::IterMut<'a, Value> {
-    v.at_mut(at)
-        .and_then(Value::as_array_mut)
-        .map(|a| a.iter_mut())
-        .unwrap_or_default()
 }
 
 /// F, a btrfs of `storage.btrfs`, as the dump has one nothing mounts.

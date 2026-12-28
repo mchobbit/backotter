@@ -546,7 +546,14 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     load can't make (UFS) is left empty, on any target.  Or
                     the seed device a btrfs is built on: it comes back empty,
                     and all the files go to the btrfs's own device.  Or
-                    a device of an exported ZFS pool with an
+                    a ZFS pool (rpool), one of its devices, or a volume or
+                    dataset of it with all below it (rpool/data), which no
+                    backup has, as a volume is no file, or the dataset was
+                    mounted nowhere or hidden by another mount: the pool is
+                    made anew with those empty.  Or a partition, array or
+                    container, mounted nowhere, whose content bko-holt knows
+                    by its name alone (BitLocker, ReiserFS): erased, and
+                    nothing is made there.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem.  Or a

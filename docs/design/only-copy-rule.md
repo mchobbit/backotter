@@ -8,11 +8,18 @@ Decided by the user on 2026-12-28. Measured on the 118 recorded machines in
 built. The places that find candidates are 26 functions, 835 lines in four files, and
 they need seven pieces of the plan's own state. So "it reads only the layout" is wrong,
 and moving them would be bigger and riskier than planned. Steps 2 to 5 are built on the
-code as it was. The guard is a table of tests (`not_in_backup/every_kind.rs`): each type
-of content that a prober has, each device-mapper target and each list of devices in a dump
-has a row that says "refused", "stopped by another problem", "exempt: why" or "known gap".
-A kind without a row fails. It covers one place for each kind (a partition of a data disk
-on an ordinary system), not each combination.
+code as it was. The guard is a table of tests (`not_in_backup/every_kind.rs`), with a row
+for each kind that says "refused", "stopped by another problem", "exempt: why" or "known
+gap". It fails for a kind without a row, as far as it can see one:
+- a type of content: each that is written as a word in a prober (`kind: "..."`) and ext's
+  four;
+- a device-mapper target: each that `report.rs` writes as a word;
+- a list in the dump's `storage`: each that one sample dump or a recorded machine has, or
+  that `report.rs` and the other systems' files give `storage` by a literal name.
+
+A kind or list that is written in another way isn't seen. For a list, the row only says
+what it is for: it proves nothing of a restore. And there is one place for each kind (a
+partition of a data disk on an ordinary system), not each combination.
 
 **Known gaps** (also in the table): an unmounted NTFS or exFAT on an ordinary system (the
 question at the end), and an unmounted RedoxFS, where the rescue system has `redoxfs-mkfs`.
@@ -83,6 +90,8 @@ the backup lacks goes at once. A pool counts when a target that is wiped holds o
 its devices (`zfs_member` with the dump's pool GUID; a pool on LUKS, md or LVM by what
 is under it). load gives the new pool the source's pool GUID (`zpool reguid -g`), but
 can't keep the devices' GUIDs. So:
+- only devices that hold the pool's data count: a cache, a spare or a log that is still
+  there beside new data disks has none of it;
 - one device with the dump's `vdev_guid`: it is the source's pool;
 - none the same, or a dump without them: `undated`; so too in a LUKS container or md array
   that was made at another time, and in GELI, which has no ID (its size and cipher tell).
@@ -94,6 +103,11 @@ can't keep the devices' GUIDs. So:
 that is `mounted` "no" and no source, or that another mount hid, less the exemptions. Boot environments that the
 backup reads (`zfs_be.rs`) are sources. A volume counts whole: one with only some of its
 partitions in the backup is lost.
+
+**Hidden on FreeBSD and illumos.** Their dumps don't record what covers what, but list the
+mounts in the order that they were made. So a dataset is hidden if a later mount, of
+something else, is at its place or above it (not a FreeBSD `unionfs`, which shows what is
+under it). Not seen: a `lofs` mount on illumos, which the dump leaves out.
 
 **Where it is on.** illumos names the whole disk, and the pool's label is on a slice: that
 is looked at. If the dump doesn't say how to find a device of the pool, a pool that would
@@ -118,9 +132,12 @@ covers it. **Snapshots of volumes** aren't in the dump, so the text says "with t
 snapshots".
 
 **Who made the layout.** The rescue stick and bko-backup both write `snapshot_root`. Only
-the stick has its pools under an `altroot` (`/mnt/bko-src`), so that tells them apart.
+the stick has pools under an `altroot` (`/mnt/bko-src`), and it makes no layout of a system
+with ZFS without one. So one such pool makes the whole layout the stick's.
 - **The stick** reads what the system mounts itself. All else is asked about, another boot
-  environment's own datasets too.
+  environment's own datasets too. A pool that was imported there already, and so isn't
+  under that root, isn't in its backup, mounted or not, but for what is one of the backup's
+  sources. The problem has `beside` for such a pool, and the way is to export it first.
 - **bko-backup** also reads an unmounted dataset with `canmount=on`, a path and its key. It
   makes no backup if it can't, unless that dataset is left out. Such a dataset has no entry
   in `backup_sources`, so it goes by these properties.
@@ -145,12 +162,17 @@ problem has `dev` (its first device), `type` `zfs`, `pool`, `guid`, `target`, `w
   ("none of its files, or not all of them"), which are true here. With `unmounted` it
   would say that the whole pool comes back empty.
 - `datasets`: a list of `name`, `kind` (`volume`, `filesystem`), `bytes`, and `hidden`
-  where another mount hid it. And `names`: the device names that answer for the pool.
+  where another mount hid it. And `names`: the device names that answer for the pool. And
+  `beside` (true) for a pool that the stick didn't open.
 
 bko-rescue: one question for each pool, No the default, with the list after the warning
 and the question, so that hundreds of names cut nothing off (it scrolls), and
 `--accept-empty` with `dev`. bko-stick-restore says what each name that it was given
-covers.
+covers. It has no pager, so there the names come first, and the warning and what to do
+last.
+
+`load --only plan` reports the same `only_copy` problems, and fails by them, as it says
+what a run would do.
 
 **What only udev has a name for** (step 5; user, 2026-12-28, "Refuse those too"). No
 probe of bko-holt knows BitLocker, ReiserFS, HFS+, APFS and the like, but udev has a name

@@ -68,6 +68,37 @@ fn in_source(at: &str, start: &str) -> Vec<String> {
     words
 }
 
+/// The lists that the source files at AT put in a dump's `storage`: each `.set("X"` and
+/// `.set_some("X"` of a `let storage = ...;`, and each `storage.put("X"`.
+fn storage_lists(at: &str) -> Vec<String> {
+    let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join(at);
+    let text = std::fs::read_to_string(&at).unwrap();
+    let text: String = text.split_whitespace().collect();
+    let word = |from: &str| from.split('"').next().unwrap().to_string();
+    let puts = text.split("storage.put(\"").skip(1);
+    let mut all: Vec<String> = puts.map(word).collect();
+    let text = text.replace("letmutstorage=", "letstorage=");
+    for w in text.split("letstorage=").skip(1) {
+        let mut depth = 0;
+        for (i, c) in w.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth -= 1,
+                ';' if depth == 0 => break,
+                '.' if depth == 0 => {
+                    let of = |start| w[i..].strip_prefix(start);
+                    let of = of(".set(\"").or_else(|| of(".set_some(\""));
+                    all.extend(of.map(word));
+                }
+                _ => (),
+            }
+        }
+    }
+    all
+}
+
 /// Each of KINDS has a row in ROWS.
 fn all_there(kinds: &[String], rows: &[&str]) {
     for k in kinds {
@@ -227,10 +258,30 @@ fn each_kind_of_device_has_a_row() {
     all_there(&in_source("report.rs", "o.put(\"target\", \""), &dm);
 
     // Where the dump lists devices, or what is on them. One that is new may have a kind
-    // that isn't above.
+    // that isn't above.  Many are there only sometimes: so those of a dump made here, of
+    // each recorded machine, and what the source has.
     let v = run(&new(), true, FakeRunner::default());
-    let storage = v.get("storage").and_then(Value::as_object).unwrap();
-    let lists: Vec<String> = storage.iter().map(|(k, _)| k.clone()).collect();
+    let dumps = recorded()
+        .into_iter()
+        .map(|n| super::super::corpus_dump(&n));
+    let mut lists: Vec<String> = Vec::new();
+    for v in std::iter::once(v).chain(dumps) {
+        let storage = v.get("storage").and_then(Value::as_object).unwrap();
+        lists.extend(storage.iter().map(|(k, _)| k.clone()));
+    }
+    for (at, one) in [
+        ("report.rs", "dmcrypt"),
+        ("other/dfly.rs", "disks"),
+        ("other/freebsd.rs", "glabels"),
+        ("other/haiku.rs", "disks"),
+        ("other/illumos.rs", "vfstab"),
+        ("other/labelled.rs", "softraid_volumes"),
+        ("other/offline.rs", "disks"),
+    ] {
+        let its = storage_lists(at);
+        assert!(its.iter().any(|k| k == one), "{at}: {its:?}");
+        lists.extend(its);
+    }
     let known = [
         // Above.
         "disks",
@@ -255,6 +306,16 @@ fn each_kind_of_device_has_a_row() {
         "crypttab",
         "mdadm_conf",
         "covered_by_recorded",
+        "vfstab",
+        "dmcrypt",
+        // Names of what is in `disks`, and headers of the LUKS containers above.
+        "glabels",
+        "luks_headers",
+        // Which LVs are Qubes' own, of those in `lvm`; and the kernel's time zone.
+        "qubes",
+        "sys_tz_minuteswest",
+        // OpenBSD's own RAID and encrypted volumes, which aren't tried here.
+        "softraid_volumes",
     ];
     all_there(&lists, &known);
 }

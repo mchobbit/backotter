@@ -1394,8 +1394,14 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   than being a problem; `plan` says as what (see `assemble`).  Not a raw
   volume that load makes something on (a LUKS container, LVM, md, ZFS, a
   btrfs over other devices too): that is refused with it or without, and the
-  source must be dumped and backed up again (qubes.md).  One LV each
-  time; a name that isn't such an LV is a problem.  Also a boot area the
+  source must be dumped and backed up again (qubes.md).  One name each
+  time; one that answers for nothing is a problem.  Also what no backup has
+  and a target holds now (`only_copy`; only-copy-rule.md): `DEV`, a partition,
+  disk, array or LV by its name in the layout (`sda3`); a ZFS pool, one of its
+  devices, or a volume or dataset of it (with all below it); a partition,
+  array or container with content that only udev has a name for, which is
+  erased, with nothing made there; and a target that isn't blank (`/dev/vdb`),
+  for what bko-backup left out.  Also a boot area the
   dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
   a partition, or the whole source disk for boot code in none; the restore
   goes on without it, and `plan` says what is left to do.  A disk that

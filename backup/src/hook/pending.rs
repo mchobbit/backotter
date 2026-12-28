@@ -156,11 +156,12 @@ fn group(v: &Value) -> Result<Group, String> {
     }
 }
 
+/// FILE's folder and its name there, as state.rs takes them.
 fn split(file: &Path) -> Result<(&Path, &str), String> {
-    match (file.parent(), file.file_name().and_then(|n| n.to_str())) {
-        (Some(d), Some(n)) => Ok((d, n)),
-        _ => Err(format!("{}: not a file's path", file.display())),
-    }
+    let name = file.file_name().and_then(|n| n.to_str());
+    file.parent()
+        .zip(name)
+        .ok_or_else(|| format!("{}: not a file's path", file.display()))
 }
 
 /// FILE's entries; None when it isn't there.
@@ -170,6 +171,7 @@ fn split(file: &Path) -> Result<(&Path, &str), String> {
 /// It is there and isn't the run's user's own 0600 plain file, in a folder
 /// only that user can write, or doesn't parse.
 pub fn read(file: &Path) -> Result<Option<Vec<Entry>>, String> {
+    // autorewritten
     let (dir, name) = split(file)?;
     if !state::check_dir(dir)? {
         return Ok(None);
@@ -177,25 +179,29 @@ pub fn read(file: &Path) -> Result<Option<Vec<Entry>>, String> {
     let Some(text) = state::read_own(dir, name, MAX)? else {
         return Ok(None);
     };
-    parse(&text)
-        .map(Some)
-        .map_err(|e| format!("{}: {e}", file.display()))
+    match parse(&text) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(why) => Err(format!("{}: {why}", file.display())),
+    }
 }
 
 /// FILE holding ENTRIES, written atomically; none: removed.
 ///
 /// # Errors
 ///
-/// Why it couldn't be (FILE is then as it was).
+/// Why it couldn't be.  FILE is then as it was, unless it was only the
+/// folder's sync that failed.
 pub fn write(file: &Path, entries: &[Entry]) -> Result<(), String> {
+    // autorewritten
     let (dir, name) = split(file)?;
-    if entries.is_empty() {
-        if !state::check_dir(dir)? {
-            return Ok(());
-        }
-        return state::remove_file(dir, name);
+    if !entries.is_empty() {
+        return state::write_file(dir, name, render(entries).as_bytes());
     }
-    state::write_file(dir, name, render(entries).as_bytes())
+    // remove_file doesn't look at the folder itself, as write_file does.
+    if state::check_dir(dir)? {
+        state::remove_file(dir, name)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

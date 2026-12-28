@@ -81,11 +81,11 @@ pub struct Mbr {
 pub(super) fn bad(what: &str, n: u32, line: impl AsRef<[u8]>) -> NotUnderstood {
     // Enough to find it by; a hostile line can have megabytes.
     let line = line.as_ref();
-    let text = String::from_utf8_lossy(&line[..line.len().min(200)]).into_owned();
+    let start = &line[..line.len().min(200)];
     NotUnderstood {
         what: what.into(),
         line: n,
-        text,
+        text: String::from_utf8_lossy(start).into_owned(),
     }
 }
 
@@ -100,25 +100,38 @@ pub(super) fn lines<'a>(
     what: &'a str,
     text: &'a [u8],
 ) -> impl Iterator<Item = Result<(u32, &'a str), NotUnderstood>> {
-    numbered(text).map(move |(n, l)| match std::str::from_utf8(l) {
-        Ok(s) if plain(s) => Ok((n, s)),
-        _ => Err(bad(what, n, l)),
-    })
+    numbered(text).map(move |(n, line)| Ok((n, checked(what, n, line)?)))
 }
 
-/// As `lines`, without blank ones and comments.  A comment can have any
-/// bytes: people write their names there.
+/// As `lines`, but trimmed, and without blank ones and comments.  A comment
+/// can have any bytes: people write their names there.
 pub(super) fn rows<'a>(
     what: &'a str,
     text: &'a [u8],
 ) -> impl Iterator<Item = Result<(u32, &'a str), NotUnderstood>> {
-    let of_use = |l: &[u8]| !matches!(l.trim_ascii_start().first(), None | Some(b'#'));
+    let of_use = |line: &[u8]| !matches!(line.trim_ascii_start().first(), None | Some(b'#'));
     numbered(text)
-        .filter(move |(_, l)| of_use(l))
-        .map(move |(n, l)| match std::str::from_utf8(l) {
-            Ok(s) if plain(s) => Ok((n, s.trim_ascii())),
-            _ => Err(bad(what, n, l)),
-        })
+        .filter(move |(_, line)| of_use(line))
+        .map(move |(n, line)| Ok((n, checked(what, n, line)?.trim_ascii())))
+}
+
+/// Line N of WHAT as text, if it is `plain`.
+// Every line of every table goes through it.
+#[inline]
+fn checked<'a>(what: &str, n: u32, line: &'a [u8]) -> Result<&'a str, NotUnderstood> {
+    match std::str::from_utf8(line) {
+        Ok(text) if plain(text) => Ok(text),
+        _ => Err(bad(what, n, line)),
+    }
+}
+
+/// The lines of TEXT as they are, without their ends (`\n` or `\r\n`).
+fn numbered(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    // `split` would find a line in an empty text too.
+    let text = Some(text).filter(|t| !t.is_empty());
+    let lines = text.into_iter().flat_map(|t| t.split(|&b| b == b'\n'));
+    (1..).zip(lines.map(|l| l.strip_suffix(b"\r").unwrap_or(l)))
 }
 
 /// Whether a file system of KIND from SOURCE is a share of another machine's:
@@ -163,13 +176,6 @@ pub(super) fn share(source: &str, kind: &str) -> bool {
     let kind = kind.strip_prefix("fuse.").unwrap_or(kind);
     let remote = !source.starts_with('/') && source.contains(":/");
     KINDS.contains(&kind) || remote || source.starts_with("//")
-}
-
-fn numbered(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
-    let text = text.strip_suffix(b"\n").unwrap_or(text);
-    let some = (!text.is_empty()).then(|| text.split(|&b| b == b'\n'));
-    let lines = some.into_iter().flatten();
-    (1..).zip(lines.map(|l| l.strip_suffix(b"\r").unwrap_or(l)))
 }
 
 /// TEXT without the octal escapes of the kernel and fstab (`\040`).  `None`

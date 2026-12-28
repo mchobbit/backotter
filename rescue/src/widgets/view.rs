@@ -104,28 +104,34 @@ impl View {
         n - (rows - 1).max(1)
     }
 
-    fn widest(&self) -> usize {
-        self.lines.iter().map(Clean::width).max().unwrap_or(0)
+    /// The last `left`: the first whole step that shows the widest line's
+    /// end.  `<` is counted as a column of its own, so a line that just
+    /// fits scrolls too.
+    fn max_left(&self) -> usize {
+        let widest = self.lines.iter().map(Clean::width).max().unwrap_or(0);
+        (widest + 1)
+            .saturating_sub(usize::from(TEXT_W))
+            .next_multiple_of(SIDEWAYS)
     }
 
     /// True when the view moved.
     pub fn key(&mut self, k: Key) -> bool {
-        let (top, left) = (self.top, self.left);
+        // autorewritten
+        let before = self.at();
+        // One line of the old page stays in sight, where it has two.
         let page = self.shown(self.top).0.saturating_sub(1).max(1);
         match k {
             Key::Up => self.top = self.top.saturating_sub(1),
             Key::Down => self.top = (self.top + 1).min(self.max_top()),
-            Key::Space => self.top = (self.top + page).min(self.max_top()),
             Key::Backspace => self.top = self.top.saturating_sub(page),
+            Key::Space => self.top = (self.top + page).min(self.max_top()),
+            // Wrapped: nothing stands past the edge.
             Key::Left | Key::Right if self.text => {}
             Key::Left => self.left = self.left.saturating_sub(SIDEWAYS),
-            Key::Right => {
-                let most = self.widest().saturating_sub(usize::from(TEXT_W) - 1);
-                self.left = (self.left + SIDEWAYS).min(most.next_multiple_of(SIDEWAYS));
-            }
+            Key::Right => self.left = (self.left + SIDEWAYS).min(self.max_left()),
             _ => {}
         }
-        (top, left) != (self.top, self.left)
+        self.at() != before
     }
 
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {

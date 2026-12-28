@@ -436,7 +436,7 @@ An install by Calamares can't be settled with the 2027.01 image (decision 4).
 ## 10. Decisions for the user
 
 1. **If one loader fails its test and the others pass, may the branch merge with
-   that loader refused by name?** Recommended: yes. Dump would say so in time.
+   that loader refused by name?** Yes (user, 2026-12-28). Dump says so in time.
 2. **Limine with Secure Boot hashes: refuse, or restore it with the old image?**
    Recommended: refuse. The old image might start only on similar hardware.
 3. **Later, when the image exists:** which testbed, and which loader for

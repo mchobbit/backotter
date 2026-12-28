@@ -1,29 +1,33 @@
 //! What's mounted and how the system means to mount it: /proc/self/mountinfo,
-//! /proc/swaps, /etc/fstab, /etc/crypttab and /etc/mdadm/mdadm.conf.
+//! /proc/swaps, /etc/fstab, /etc/crypttab, /etc/conf.d/dmcrypt and
+//! /etc/mdadm/mdadm.conf.
 
 use crate::json::{Obj, Value};
 
-/// Undoes the kernel's and fstab's octal escapes (\040 for a space).
+/// Undoes the kernel's and fstab's octal escapes (\040 for a space).  What
+/// isn't a whole one, or is more than a byte (\400), stays as it is.
 pub fn unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\'
-            && i + 4 <= b.len()
-            && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
-        {
-            let v = u32::from(b[i + 1] - b'0') * 64
-                + u32::from(b[i + 2] - b'0') * 8
-                + u32::from(b[i + 3] - b'0');
-            if v <= 0xff {
-                out.push(v as u8);
-                i += 4;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
+    // autorewritten
+    // Hardly any path has one.
+    if !s.contains('\\') {
+        return s.to_string();
+    }
+    let mut out = Vec::with_capacity(s.len());
+    let mut rest = s.as_bytes();
+    loop {
+        let (byte, after) = match rest {
+            [
+                b'\\',
+                a @ b'0'..=b'3',
+                b @ b'0'..=b'7',
+                c @ b'0'..=b'7',
+                after @ ..,
+            ] => ((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'), after),
+            [byte, after @ ..] => (*byte, after),
+            [] => break,
+        };
+        out.push(byte);
+        rest = after;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -33,11 +37,11 @@ pub fn unescape(s: &str) -> String {
 /// with all that is after it: to mount it is none.
 pub(crate) fn split_options(opts: &str) -> (Vec<&str>, Option<&str>) {
     let mut quoted = false;
-    let ends = |c: char| {
+    let ends_option = |c: char| {
         quoted ^= c == '"';
         c == ',' && !quoted
     };
-    let mut all: Vec<&str> = opts.split(ends).collect();
+    let mut all: Vec<&str> = opts.split(ends_option).collect();
     let open = if quoted { all.pop() } else { None };
     (all, open)
 }
@@ -46,19 +50,17 @@ pub(crate) fn split_options(opts: &str) -> (Vec<&str>, Option<&str>) {
 /// the last one's, without the quotes that it may be in.
 pub(crate) fn last_value<'a>(opts: &'a str, k: &str) -> Option<&'a str> {
     let (all, _) = split_options(opts);
-    let last = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
-    let bare = last.strip_prefix('"').and_then(|x| x.strip_suffix('"'));
-    Some(bare.unwrap_or(last))
+    let value = all.iter().rev().find_map(|o| o.strip_prefix(k))?;
+    let unquoted = value.strip_prefix('"').and_then(|v| v.strip_suffix('"'));
+    Some(unquoted.unwrap_or(value))
 }
 
 /// The subvolume in OPTS, a btrfs mount's options as the kernel has them, with
 /// its escapes: that is the last of them, and older kernels escape no comma in
-/// it.
+/// it, so it is all the rest.
 pub(crate) fn kernel_subvol(opts: &str) -> Option<&str> {
-    match opts.strip_prefix("subvol=") {
-        None => opts.split_once(",subvol=").map(|(_, sv)| sv),
-        only => only,
-    }
+    opts.strip_prefix("subvol=")
+        .or_else(|| opts.split_once(",subvol=").map(|(_, subvol)| subvol))
 }
 
 /// A subvolume as the kernel writes it, and with it `storage.mounts`,
@@ -66,6 +68,29 @@ pub(crate) fn kernel_subvol(opts: &str) -> Option<&str> {
 /// its slashes and escapes.
 pub(crate) fn bare(subvol: &str) -> String {
     unescape(subvol).trim_matches('/').to_string()
+}
+
+/// A mount point as the kernel names it (mountinfo): what is mounted at
+/// `/home/`, `//home` or `/./home` is at /home.  What isn't a path (`none`)
+/// stays, and so does a `..`.
+pub fn mount_point(path: &str) -> String {
+    if !path.starts_with('/') {
+        return path.to_string();
+    }
+    let names: Vec<&str> = path
+        .split('/')
+        .filter(|name| !matches!(*name, "" | "."))
+        .collect();
+    format!("/{}", names.join("/"))
+}
+
+/// Whether PATH is strictly below the directory DIR, as they are written: an
+/// end slash isn't taken off.
+pub(crate) fn below(dir: &str, path: &str) -> bool {
+    (dir == "/" && path != "/")
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -224,14 +249,6 @@ pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
         }
     }
     false
-}
-
-/// Whether PATH is strictly below the directory DIR.
-pub(crate) fn below(dir: &str, path: &str) -> bool {
-    (dir == "/" && path != "/")
-        || path
-            .strip_prefix(dir)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Virtual filesystems that say nothing about the disk layout.
@@ -426,20 +443,6 @@ pub struct FstabEntry {
     pub options: String,
     pub freq: u32,
     pub passno: u32,
-}
-
-/// A mount point as the kernel names it (mountinfo): what is mounted at
-/// `/home/`, `//home` or `/./home` is at /home.  What isn't a path (`none`)
-/// stays, and so does a `..`.
-pub fn mount_point(path: &str) -> String {
-    if !path.starts_with('/') {
-        return path.to_string();
-    }
-    let names: Vec<&str> = path
-        .split('/')
-        .filter(|c| !matches!(*c, "" | "."))
-        .collect();
-    format!("/{}", names.join("/"))
 }
 
 /// fstab(5): six white-space-separated fields, the last two optional.
@@ -647,7 +650,9 @@ pub fn parse_dmcrypt(text: &str) -> (Vec<DmcryptEntry>, Vec<String>) {
         }
         let parsed = l
             .split_once('=')
-            .filter(|(k, _)| !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'))
+            .filter(|(k, _)| {
+                !k.is_empty() && k.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            })
             .and_then(|(k, v)| shell_value(v).map(|v| (k, v)));
         let Some((k, v)) = parsed else {
             other.push(l.to_string());
@@ -1202,7 +1207,11 @@ short line
         let c = parse_crypttab("data\u{a0}2 UUID=abcd none luks\r\n");
         assert_eq!(c.len(), 1);
         assert_eq!(
-            (c[0].name.as_str(), c[0].device.as_str(), c[0].options.as_str()),
+            (
+                c[0].name.as_str(),
+                c[0].device.as_str(),
+                c[0].options.as_str()
+            ),
             ("data\u{a0}2", "UUID=abcd", "luks")
         );
     }
@@ -1261,22 +1270,36 @@ short line
         assert_eq!(e[3].remdev.as_deref(), Some("LABEL=KEYS"));
         assert!(e[3].key_mode_known());
         let j = e[3].to_json(None, None);
-        assert_eq!(j.get("key_file").and_then(Value::as_str), Some("/keys/usb.key:LABEL=KEYS"));
-        assert_eq!(j.get("key_path").and_then(Value::as_str), Some("/keys/usb.key"));
+        assert_eq!(
+            j.get("key_file").and_then(Value::as_str),
+            Some("/keys/usb.key:LABEL=KEYS")
+        );
+        assert_eq!(
+            j.get("key_path").and_then(Value::as_str),
+            Some("/keys/usb.key")
+        );
         assert_eq!(j.get("key_mode").and_then(Value::as_str), Some("reg"));
         // `:remdev` is a mode dmcrypt refuses; `:reg` is the plain path.
         assert_eq!(e[4].key_path_mode(), Some(("/keys/usb.key", "remdev")));
         assert!(!e[4].key_mode_known());
         assert_eq!(
-            e[4].to_json(None, None).get("key_file").and_then(Value::as_str),
+            e[4].to_json(None, None)
+                .get("key_file")
+                .and_then(Value::as_str),
             Some("/keys/usb.key:remdev")
         );
         assert_eq!(
-            e[5].to_json(None, None).get("key_file").and_then(Value::as_str),
+            e[5].to_json(None, None)
+                .get("key_file")
+                .and_then(Value::as_str),
             Some("/k")
         );
         assert!(e[6].swap && e[6].key.is_none() && e[6].key_mode_known());
-        assert!(e[6].to_json(None, None).get("key_file").is_some_and(Value::is_null));
+        assert!(
+            e[6].to_json(None, None)
+                .get("key_file")
+                .is_some_and(Value::is_null)
+        );
         // A source= before any target=, shell, a $ value, an unknown name.
         assert_eq!(
             other,
@@ -1288,8 +1311,14 @@ short line
             ]
         );
         let j = e[0].to_json(Some("vda2"), Some(true));
-        assert_eq!(j.get("device").and_then(Value::as_str), Some("UUID=1111-2222"));
-        assert_eq!(j.get("key_file").and_then(Value::as_str), Some("/etc/keys/home.key"));
+        assert_eq!(
+            j.get("device").and_then(Value::as_str),
+            Some("UUID=1111-2222")
+        );
+        assert_eq!(
+            j.get("key_file").and_then(Value::as_str),
+            Some("/etc/keys/home.key")
+        );
         assert_eq!(j.get("options"), Some(&Value::Arr(vec![])));
         assert_eq!(j.get("key_present").and_then(Value::as_bool), Some(true));
         let j = e[2].to_json(None, None);

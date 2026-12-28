@@ -34,6 +34,7 @@ use crate::exit::{Exit, Stop};
 use bko_holt::bytes::ByteSource;
 use bko_holt::fatfs::Volume;
 use bko_holt::json::Value;
+use bko_holt::mounts::{Mount, parse_mountinfo};
 use bko_holt::stick::Marker;
 use bko_holt::sys::Sys;
 
@@ -151,25 +152,18 @@ pub struct Finding {
 /// KEY in udev's record of the block device DEVNO (`/run/udev/data/bM:N`,
 /// its `E:KEY=VALUE` lines, as lsblk reads them).
 fn udev(sys: &Sys, devno: &str, key: &str) -> Option<String> {
-    let t = sys.read(&format!("/run/udev/data/b{devno}"))?;
-    let want = format!("E:{key}=");
-    t.lines()
-        .find_map(|l| l.strip_prefix(&want))
-        .map(str::to_string)
-        .filter(|v| !v.is_empty())
-}
-
-fn trimmed(s: Option<String>) -> Option<String> {
-    s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    let record = sys.read(&format!("/run/udev/data/b{devno}"))?;
+    let start = format!("E:{key}=");
+    let value = record.lines().find_map(|line| line.strip_prefix(&start))?;
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 /// The tool's own mounts (`Media`'s, the run's target): under its
 /// namespace's folder.
 fn own_mount(target: &str) -> bool {
-    target == crate::ns::RUN_DIR
-        || target
-            .strip_prefix(crate::ns::RUN_DIR)
-            .is_some_and(|r| r.starts_with('/'))
+    target
+        .strip_prefix(crate::ns::RUN_DIR)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Every whole disk with hardware behind it (`/sys/block/NAME/device`),
@@ -181,112 +175,145 @@ fn own_mount(target: &str) -> bool {
 /// `/proc/1/mountinfo`): the namespace is private from the run's start, so
 /// a stick plugged in and mounted by the desktop later shows only there.
 pub fn disks(sys: &Sys, also: Option<&str>) -> Vec<Disk> {
-    let mounts = mount_tables(sys);
-    let swaps: Vec<String> = sys
-        .read("/proc/swaps")
+    // autorewritten
+    let mounts = mounts_that_count(sys);
+    let swaps = swap_devices(sys);
+    let mut names = sys.list("/sys/block");
+    names.sort();
+    names
+        .into_iter()
+        .filter(|name| {
+            sys.exists(&format!("/sys/block/{name}/device")) || also == Some(name.as_str())
+        })
+        .filter_map(|name| disk(sys, name, &mounts, &swaps))
+        .collect()
+}
+
+/// The mounts that put a disk in use: the tool's namespace's but its own,
+/// and all of the system's when that is another namespace.
+fn mounts_that_count(sys: &Sys) -> Vec<Mount> {
+    // autorewritten
+    let table = |path| parse_mountinfo(&sys.read(path).unwrap_or_default());
+    let mut mounts = table("/proc/self/mountinfo");
+    mounts.retain(|m| !own_mount(&m.target));
+    let ours = sys.readlink("/proc/self/ns/mnt");
+    // Not known to be the same: the system's table is read too.
+    if ours.is_none() || ours != sys.readlink("/proc/1/ns/mnt") {
+        mounts.extend(table("/proc/1/mountinfo"));
+    }
+    mounts
+}
+
+/// The devices swapped to, as `/proc/swaps` names them below its header.
+fn swap_devices(sys: &Sys) -> Vec<String> {
+    sys.read("/proc/swaps")
         .unwrap_or_default()
         .lines()
         .skip(1)
-        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
-        .collect();
-    let mut out = Vec::new();
-    let mut names = sys.list("/sys/block");
-    names.sort();
-    for name in names {
-        let base = format!("/sys/block/{name}");
-        if !sys.exists(&format!("{base}/device")) && also != Some(name.as_str()) {
-            continue;
-        }
-        let Some(devno) = sys.read_trim(&format!("{base}/dev")) else {
-            continue;
-        };
-        let mut parts: Vec<Part> = sys
-            .list(&base)
-            .into_iter()
-            .filter_map(|c| {
-                let p = format!("{base}/{c}");
-                let number = u32::try_from(sys.read_u64(&format!("{p}/partition"))?).ok()?;
-                Some(Part {
-                    number,
-                    devno: sys.read_trim(&format!("{p}/dev"))?,
-                    bytes: sys.read_u64(&format!("{p}/size"))? * 512,
-                    name: c,
-                })
-            })
-            .collect();
-        parts.sort_by_key(|p| p.number);
-        let mut in_use = Vec::new();
-        let devs: Vec<(String, String)> = std::iter::once((name.clone(), devno.clone()))
-            .chain(parts.iter().map(|p| (p.name.clone(), p.devno.clone())))
-            .collect();
-        for (m, in_ours) in &mounts {
-            if *in_ours && own_mount(&m.target) {
-                continue;
-            }
-            if let Some((n, _)) = devs
-                .iter()
-                .find(|(n, d)| m.devno == *d || m.source == format!("/dev/{n}"))
-            {
-                let why = format!("/dev/{n} is mounted at {}", m.target);
-                if !in_use.contains(&why) {
-                    in_use.push(why);
-                }
-            }
-        }
-        for (n, _) in &devs {
-            let holders = if *n == name {
-                format!("{base}/holders")
-            } else {
-                format!("{base}/{n}/holders")
-            };
-            for h in sys.list(&holders) {
-                in_use.push(format!("/dev/{n} is held by {h}"));
-            }
-            if swaps.iter().any(|s| *s == format!("/dev/{n}")) {
-                in_use.push(format!("/dev/{n} is swap in use"));
-            }
-        }
-        for (n, d) in &devs {
-            if udev(sys, d, "ID_FS_TYPE").as_deref() == Some("zfs_member") {
-                in_use.push(format!("/dev/{n} is part of a ZFS pool"));
-            }
-        }
-        in_use.dedup();
-        let usb = sys.readlink(&base).is_some_and(|t| t.contains("/usb"))
-            || udev(sys, &devno, "ID_BUS").as_deref() == Some("usb");
-        out.push(Disk {
-            bytes: sys.read_u64(&format!("{base}/size")).unwrap_or(0) * 512,
-            model: trimmed(sys.read(&format!("{base}/device/model")))
-                .or_else(|| trimmed(udev(sys, &devno, "ID_MODEL"))),
-            serial: trimmed(udev(sys, &devno, "ID_SERIAL_SHORT"))
-                .or_else(|| trimmed(sys.read(&format!("{base}/device/serial")))),
-            removable: sys.read_u64(&format!("{base}/removable")) == Some(1),
-            usb,
-            parts,
-            in_use,
-            devno,
-            name,
-        });
-    }
-    out
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
 }
 
-/// Every mount of the tool's namespace (true) and of the system's (false,
-/// when the namespace isn't init's).
-fn mount_tables(sys: &Sys) -> Vec<(bko_holt::mounts::Mount, bool)> {
-    let read = |p: &str| bko_holt::mounts::parse_mountinfo(&sys.read(p).unwrap_or_default());
-    let same_ns = matches!(
-        (sys.readlink("/proc/self/ns/mnt"), sys.readlink("/proc/1/ns/mnt")),
-        (Some(a), Some(b)) if a == b
-    );
-    let mut out: Vec<_> = read("/proc/self/mountinfo")
-        .into_iter()
-        .map(|m| (m, true))
-        .collect();
-    if !same_ns {
-        out.extend(read("/proc/1/mountinfo").into_iter().map(|m| (m, false)));
+/// The disk NAME; None when sysfs has no device number for it.
+fn disk(sys: &Sys, name: String, mounts: &[Mount], swaps: &[String]) -> Option<Disk> {
+    // autorewritten
+    let base = format!("/sys/block/{name}");
+    let devno = sys.read_trim(&format!("{base}/dev"))?;
+    let parts = partitions(sys, &base);
+    let mut nodes = vec![Node {
+        dev: format!("/dev/{name}"),
+        devno: &devno,
+        sysfs: base.clone(),
+    }];
+    nodes.extend(parts.iter().map(|p| Node {
+        dev: format!("/dev/{}", p.name),
+        devno: &p.devno,
+        sysfs: format!("{base}/{}", p.name),
+    }));
+    let in_use = uses(sys, &nodes, mounts, swaps);
+    let udev_trimmed = |key| {
+        udev(sys, &devno, key)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    let usb = sys.readlink(&base).is_some_and(|to| to.contains("/usb"))
+        || udev(sys, &devno, "ID_BUS").as_deref() == Some("usb");
+    Some(Disk {
+        // In 512-byte units, whatever the disk's sectors are.
+        bytes: sys.read_u64(&format!("{base}/size")).unwrap_or(0) * 512,
+        model: sys
+            .read_trim(&format!("{base}/device/model"))
+            .or_else(|| udev_trimmed("ID_MODEL")),
+        serial: udev_trimmed("ID_SERIAL_SHORT")
+            .or_else(|| sys.read_trim(&format!("{base}/device/serial"))),
+        removable: sys.read_u64(&format!("{base}/removable")) == Some(1),
+        usb,
+        parts,
+        in_use,
+        devno,
+        name,
+    })
+}
+
+/// The partitions of the disk at BASE in sysfs, by number.
+fn partitions(sys: &Sys, base: &str) -> Vec<Part> {
+    // autorewritten
+    // Most of what a disk's folder holds is no partition: no `partition`.
+    let part = |name: String| {
+        let at = format!("{base}/{name}");
+        Some(Part {
+            number: u32::try_from(sys.read_u64(&format!("{at}/partition"))?).ok()?,
+            devno: sys.read_trim(&format!("{at}/dev"))?,
+            bytes: sys.read_u64(&format!("{at}/size"))? * 512,
+            name,
+        })
+    };
+    let mut parts: Vec<Part> = sys.list(base).into_iter().filter_map(part).collect();
+    parts.sort_by_key(|p| p.number);
+    parts
+}
+
+/// A disk or one of its partitions, by all the names its users know it by.
+struct Node<'a> {
+    /// `/dev/sdc3`.
+    dev: String,
+    devno: &'a str,
+    /// Its folder in sysfs.
+    sysfs: String,
+}
+
+/// Why the disk of NODES (itself, then its partitions) is in use, one
+/// phrase each (condition 3).
+fn uses(sys: &Sys, nodes: &[Node<'_>], mounts: &[Mount], swaps: &[String]) -> Vec<String> {
+    // autorewritten
+    let mut why = Vec::new();
+    for m in mounts {
+        // By its source too: a btrfs mount has a device number of its own.
+        let mounted = nodes
+            .iter()
+            .find(|n| m.devno == n.devno || m.source == n.dev);
+        if let Some(Node { dev, .. }) = mounted {
+            let phrase = format!("{dev} is mounted at {}", m.target);
+            // A mount older than the tool's namespace is in both tables.
+            if !why.contains(&phrase) {
+                why.push(phrase);
+            }
+        }
     }
-    out
+    for Node { dev, sysfs, .. } in nodes {
+        let holders = sys.list(&format!("{sysfs}/holders"));
+        why.extend(holders.iter().map(|h| format!("{dev} is held by {h}")));
+        if swaps.contains(dev) {
+            why.push(format!("{dev} is swap in use"));
+        }
+    }
+    for Node { dev, devno, .. } in nodes {
+        if udev(sys, devno, "ID_FS_TYPE").as_deref() == Some("zfs_member") {
+            why.push(format!("{dev} is part of a ZFS pool"));
+        }
+    }
+    why
 }
 
 /// The ISO 9660 primary volume descriptor's signature, 32769 bytes in.

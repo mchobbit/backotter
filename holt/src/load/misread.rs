@@ -192,103 +192,122 @@ impl Builder<'_> {
     }
 
     /// records-1 and records-7's labels, open-5's `/`, and the notes for
-    /// the lossy text nothing names; after the stages are built (FORMAT
-    /// with the stages before it, MOUNT the mount stage).
+    /// the lossy text nothing names; after the stages are built (MADE:
+    /// format with the stages before it, MOUNT the mount stage).
     pub(crate) fn misread_problems(&mut self, made: &[&[Cmd]], mount: &[Cmd]) {
-        let used = |text: &str| {
-            made.iter().flat_map(|st| st.iter()).any(|c| {
-                c.argv
-                    .iter()
-                    .chain(c.stdin.iter())
-                    .any(|a| a.contains(text))
-            })
-        };
-        let mut labels: Vec<(String, String, String)> = Vec::new();
-        for d in all_devices(&self.layout.v) {
-            let (Some(name), Some(c)) = (s(d, "name"), d.get("content")) else {
+        // autorewritten
+        let layout = self.layout;
+        for d in all_devices(&layout.v) {
+            let content = |k| d.get("content").and_then(|c| s(c, k));
+            let (Some(dev), Some(ty), Some(label)) =
+                (s(d, "name"), content("type"), content("label"))
+            else {
                 continue;
             };
-            if let (Some(ty), Some(l)) = (s(c, "type"), s(c, "label")) {
-                labels.push((name.to_string(), ty.to_string(), l.to_string()));
-            }
-        }
-        for (dev, ty, l) in labels {
-            // records-1: mkfs.fat takes only ASCII under LC_ALL=C.  The
-            // format stage makes an `msdos` with mkfs.fat as it does a
+            // The format stage makes an `msdos` with mkfs.fat as it does a
             // `vfat` (commands.rs).
-            if matches!(ty.as_str(), "vfat" | "msdos") {
-                let fat = made.iter().flat_map(|st| st.iter()).any(|c| {
-                    c.argv.first().is_some_and(|p| p == "mkfs.fat")
-                        && c.argv.windows(2).any(|w| w[0] == "-n" && w[1] == l)
-                });
-                if fat && !l.is_ascii() {
-                    self.problem_once_coded(
-                        Problem::new(
-                            ProblemCode::DumpMisread,
-                            format!(
-                                "{dev}: the FAT's label {l:?} isn't ASCII: a FAT label is in the DOS code page, which the dump doesn't record ({}), and mkfs.fat refuses it, after the disks are written; give the source's FAT an ASCII label (fatlabel) and back up again",
-                                if l.contains(LOST) {
-                                    "it read the bytes as UTF-8, U+FFFD for those it couldn't"
-                                } else {
-                                    "it read the bytes as UTF-8"
-                                }
-                            ),
-                        )
-                        .with("what", "fat_label")
-                        .with("dev", dev.as_str())
-                        .with("label", l.as_str()),
-                    );
-                }
-                continue;
-            }
-            // records-7.
-            if !l.contains(LOST) || !used(&l) {
-                continue;
-            }
-            if let Some(by) = self.label_named_by(&l) {
-                self.problem_once_coded(
-                    Problem::new(
-                        ProblemCode::DumpMisread,
-                        format!(
-                            "{dev}: the {ty}'s label isn't UTF-8: the dump read it as {l:?}, U+FFFD for the bytes it couldn't, so the restore would make it with other bytes than the source's, and {by} names it by that label, which would then name nothing; give the source's {ty} a UTF-8 label (and {by} with it) and back up again"
-                        ),
-                    )
-                    .with("what", "label")
-                    .with("dev", dev.as_str())
-                    .with("type", ty.as_str())
-                    .with("label", l.as_str())
-                    .with("named_by", by),
-                );
+            if matches!(ty, "vfat" | "msdos") {
+                self.fat_label_problem(dev, label, made);
             } else {
-                self.notes.push(format!(
-                    "{dev}: the {ty}'s label isn't UTF-8: the dump read it as {l:?}, U+FFFD for the bytes it couldn't, and it is made with that text, other bytes than the source's (nothing in fstab, crypttab or the boot entries names it)"
-                ));
+                self.lost_label_problem(dev, ty, label, made);
             }
         }
-        // records-7: a mount point that isn't fstab's (fstab's are refused
-        // in the mount stage, `mount_point_problem`).
-        let fstab_files: Vec<&str> = self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .filter_map(|e| s(e, "file"))
-            .collect();
-        let target = self.opts.target.clone();
-        let mut odd: Vec<String> = mount
+        self.lost_mount_point_notes(mount);
+        self.root_line_problem();
+    }
+
+    /// records-1: mkfs.fat takes only ASCII under `LC_ALL=C`, and MADE gives
+    /// it the LABEL of the FAT on DEV.
+    fn fat_label_problem(&mut self, dev: &str, label: &str, made: &[&[Cmd]]) {
+        // autorewritten
+        let given_to_mkfs = |c: &Cmd| {
+            c.argv.first().is_some_and(|tool| tool == "mkfs.fat")
+                && c.argv.windows(2).any(|w| w == ["-n", label])
+        };
+        if label.is_ascii() || !made.iter().copied().flatten().any(given_to_mkfs) {
+            return;
+        }
+        let lost = if label.contains(LOST) {
+            ", U+FFFD for those it couldn't"
+        } else {
+            ""
+        };
+        let text = format!(
+            "{dev}: the FAT's label {label:?} isn't ASCII: a FAT label is in the DOS code \
+             page, which the dump doesn't record (it read the bytes as UTF-8{lost}), and \
+             mkfs.fat refuses it, after the disks are written; give the source's FAT an \
+             ASCII label (fatlabel) and back up again"
+        );
+        self.problem_once_coded(
+            Problem::new(ProblemCode::DumpMisread, text)
+                .with("what", "fat_label")
+                .with("dev", dev)
+                .with("label", label),
+        );
+    }
+
+    /// records-7: the LABEL of the TY on DEV wasn't UTF-8, and MADE gives
+    /// the new one what the dump read: refused where the restored system
+    /// looks for that label, a note where nothing does.
+    fn lost_label_problem(&mut self, dev: &str, ty: &str, label: &str, made: &[&[Cmd]]) {
+        // autorewritten
+        let given = |c: &Cmd| c.argv.iter().chain(&c.stdin).any(|a| a.contains(label));
+        if !label.contains(LOST) || !made.iter().copied().flatten().any(given) {
+            return;
+        }
+        let misread = format!(
+            "{dev}: the {ty}'s label isn't UTF-8: the dump read it as {label:?}, U+FFFD for \
+             the bytes it couldn't"
+        );
+        let Some(by) = self.label_named_by(label) else {
+            self.notes.push(format!(
+                "{misread}, and it is made with that text, other bytes than the source's \
+                 (nothing in fstab, crypttab or the boot entries names it)"
+            ));
+            return;
+        };
+        let text = format!(
+            "{misread}, so the restore would make it with other bytes than the source's, and \
+             {by} names it by that label, which would then name nothing; give the source's \
+             {ty} a UTF-8 label (and {by} with it) and back up again"
+        );
+        self.problem_once_coded(
+            Problem::new(ProblemCode::DumpMisread, text)
+                .with("what", "label")
+                .with("dev", dev)
+                .with("type", ty)
+                .with("label", label)
+                .with("named_by", by),
+        );
+    }
+
+    /// records-7: the mount points of MOUNT that aren't UTF-8 and aren't
+    /// fstab's (fstab's are refused in the mount stage,
+    /// `mount_point_problem`).
+    fn lost_mount_point_notes(&mut self, mount: &[Cmd]) {
+        // autorewritten
+        let (layout, opts) = (self.layout, self.opts);
+        let in_fstab = |dir: &str| {
+            let mut fstab = layout.arr(&["storage", "fstab"]).iter();
+            fstab.any(|line| s(line, "file") == Some(dir))
+        };
+        let mut dirs: Vec<&str> = mount
             .iter()
             .filter_map(|c| c.argv.last())
-            .filter(|d| d.contains(LOST))
-            .filter_map(|d| d.strip_prefix(&target))
-            .filter(|f| !fstab_files.contains(f))
-            .map(str::to_string)
+            .filter(|dir| dir.contains(LOST))
+            .filter_map(|dir| dir.strip_prefix(&opts.target))
+            .filter(|dir| !in_fstab(dir))
             .collect();
-        odd.dedup();
-        for f in odd {
+        // The mkdir and the mount after it end in the same directory.
+        dirs.dedup();
+        for dir in dirs {
             self.notes.push(format!(
-                "{f:?} isn't UTF-8: the dump read the mount point with U+FFFD for the bytes it couldn't, so the restore mounts the filesystem at that path, and the backup's files under the source's path go onto the filesystem below (fstab doesn't name it)"
+                "{dir:?} isn't UTF-8: the dump read the mount point with U+FFFD for the bytes \
+                 it couldn't, so the restore mounts the filesystem at that path, and the \
+                 backup's files under the source's path go onto the filesystem below (fstab \
+                 doesn't name it)"
             ));
         }
-        self.root_line_problem();
     }
 
     /// open-5: fstab's `/` line is a kernel name that resolves to another

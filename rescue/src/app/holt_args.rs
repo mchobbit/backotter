@@ -133,7 +133,8 @@ pub struct Load {
     /// agreed may be made with cryptsetup's defaults.
     pub accept_luks_defaults: Vec<String>,
     /// `--leave-out-disk SRC`: the old disks that hold none of the backup
-    /// (`disk_not_in_backup`) the user agreed to leave out: no target,
+    /// (`disk_not_in_backup`), or something no backup has (`only_copy`), and that
+    /// the user agreed to leave out: no target,
     /// nothing erased or written for them, on every plan and run after the
     /// yes (bko-holt needs it on each stage).
     pub leave_out_disk: Vec<String>,

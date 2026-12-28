@@ -3923,6 +3923,75 @@ fn an_only_copy_of_several_lvs_asks_about_each() {
     }
 }
 
+/// Those beside a system that is backed up as its own partitions (2026-12-28, on
+/// KDE Linux): mounted they are in no backup either, so nothing says to mount
+/// them.  Each has its way through.
+#[test]
+fn an_only_copy_of_several_lvs_beside_an_own_tree_has_a_way_through() {
+    let own = |dev: &str, ty: &str| {
+        format!(r#"{{"code": "only_copy", "text": "x", "dev": "{dev}", "target": "sdb", "type": "{ty}", "mount": "", "why": "unmounted", "way": null, "undated": true}}"#)
+    };
+    // (The last one was mounted, on a group that is on the system's disk too.)
+    let data = own("nas/data", "ext4").replace(r#""unmounted""#, r#""own_tree""#);
+    let all = [own("nas/vault", "crypto_LUKS"), own("nas/member", "linux_raid_member"), data];
+    let json = all[0].replace(r#""undated""#, &format!(r#""lvs": [{}], "undated""#, all.join(", ")));
+    let p = plan::problem(&crate::json::parse(&json).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes, Reply::Yes, Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+    assert!(help.contains(&one_spaced(s::ONLY_COPY_LVS_APART_TODO)) && !help.contains("mount them"), "{help}");
+    for (n, dev) in ["nas/vault", "nas/member", "nas/data"].into_iter().enumerate() {
+        let q = one_spaced(&ui.flat("Erase its only copy?", n));
+        assert!(q.contains(&format!("Erase {dev} and restore it empty?")) && q.contains("Enter: No | Esc: no"), "{q}");
+        let never = if dev == "nas/data" { "a new backup of this system wouldn't have them either" } else { "a new backup of this system wouldn't have them, mounted or not" };
+        assert!(q.contains(never) && !q.contains("mount it and"), "{dev}: {q}");
+    }
+    assert_eq!(t.app.accept_empty, ["nas/vault", "nas/member", "nas/data"]);
+}
+
+/// One whose old disk may be left out instead (`disks`, 2026-12-28): a second fix
+/// asks that, saying that the raw volume's image isn't written then, and a yes
+/// goes on every load.  Without `disks` there is no such fix.
+#[test]
+fn an_only_copys_disk_may_be_left_out_instead() {
+    let one = r#"{"code": "only_copy", "text": "nas/vault: its LUKS container is on /dev/sdb1; or give --leave-out-disk sdb", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "", "why": "unmounted", "way": null, "disks": ["sdb"], "os": "KDE Linux", "images": [{"name": "nas/blob", "disks": ["sdb"]}]}"#;
+    let own = r#"{"code": "only_copy", "text": "x", "dev": "nas/vault", "target": "sdb", "why": "unmounted", "way": null, "disks": ["sdb"]}"#;
+    let several = one.replace(r#""way": null"#, &format!(r#""way": null, "lvs": [{own}, {}]"#, own.replace("vault", "data")));
+    let title = "Problem: the plan has a problem";
+    for json in [one, &several] {
+        let p = plan::problem(&crate::json::parse(json).unwrap());
+        for yes in [false, true] {
+            let mut t = disks_t("app-lovelace", false);
+            let mut ui = Shots::new(script(&[&[B(21), if yes { Reply::Yes } else { Reply::No }]]));
+            assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+            ui.done();
+            let help = one_spaced(&ui.whole(title, 0));
+            let buttons = ui.flat(title, 0);
+            assert!(buttons.contains("< It may be erased >") && buttons.contains("< Leave the disk out >"), "{buttons}");
+            assert!(help.contains(&one_spaced(s::OR_LEAVE_OUT_TODO)), "{help}");
+            let q = one_spaced(&ui.flat("Leave a disk out?", 0));
+            assert!(q.contains("The backup of this KDE Linux system") && q.contains("only the image of the volume nas/blob"), "{q}");
+            assert!(q.contains("so not that image either, which stays in the backup.") && q.contains("Enter: No | Esc: no"), "{q}");
+            assert_eq!(t.app.leave_out, if yes { vec!["sdb"] } else { vec![] });
+            assert!(t.app.accept_empty.is_empty());
+        }
+        // The first fix is as it was.
+        let mut t = disks_t("app-lovelace", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::No]]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+        ui.done();
+        assert!(ui.titles().iter().any(|x| x == "Erase its only copy?"), "{:?}", ui.titles());
+    }
+    let p = plan::problem(&crate::json::parse(&one.replace(r#""disks": ["sdb"], "os""#, r#""os""#)).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::No]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    let help = one_spaced(&ui.whole(title, 0));
+    assert!(!ui.flat(title, 0).contains("Leave the disk out") && !help.contains("Or leave the old disk out"), "{help}");
+}
+
 /// An md array with a partition that nothing mounted (`partitions`), and a closed
 /// container on an LV (2026-12-28): each is asked about by its name, and a yes
 /// accepts it.  The array's question names the partition and not that the array
@@ -3934,10 +4003,19 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
     let lv = r#"{"code": "only_copy", "text": "nas/vault: its LUKS container is on /dev/sdb1", "dev": "nas/vault", "target": "sdb", "type": "crypto_LUKS", "mount": "", "why": "unmounted", "way": "open it (cryptsetup open) and mount it", "undated": true}"#;
     let part = "Erase what the backup lacks?";
     let its = "Its partition md0p2 (ext4) was mounted nowhere when the backup was made, so the backup has none of the files on it.";
+    // On a data disk of a system that is backed up as its own partitions.
+    let apart = md.replace(r#""partitions""#, r#""why": "unmounted", "way": null, "partitions""#);
+    let on_lv = apart.replace(r#""partitions""#, r#""undated": true, "partitions""#);
+    let not_in = "a new backup of this system wouldn't have it, mounted or not.";
+    let not_its = "Its partition md0p2 (ext4) isn't the system's own, and the backup holds only what is, so the backup has none of the files on it.";
+    let several = apart.replace(r#"["md0p2 (ext4)"]"#, r#"["md0p2 (ext4)", "md0p1 (ext4, mounted at /srv)"]"#);
     for (json, dev, title, says) in [
-        (md, "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
+        (&apart, "md0", part, [not_its, "right now, and that is its only copy.", not_in]),
+        (&several, "md0", part, ["Its partitions md0p2 (ext4), md0p1 (ext4, mounted at /srv) aren't the system's own, and the backup holds only what is,", "that is their only copy.", "wouldn't have them, mounted or not."]),
+        (&on_lv, "md0", part, ["or one that an earlier restore made.", "This may be its only copy.", not_in]),
+        (&md.to_string(), "md0", part, [its, "right now, and that is its only copy.", "Restore md0 without it?"]),
         (&unread, "md0", part, [its, "It isn't known whether md0 is still on", "Restore md0 without it?"]),
-        (lv, "nas/vault", "Erase its only copy?", ["nas/vault (crypto_LUKS) is on", "or one that an earlier restore made, empty.", "Erase nas/vault and restore it empty?"]),
+        (&lv.to_string(), "nas/vault", "Erase its only copy?", ["nas/vault (crypto_LUKS) is on", "or one that an earlier restore made, empty.", "Erase nas/vault and restore it empty?"]),
     ] {
         let p = plan::problem(&crate::json::parse(json).unwrap());
         for yes in [false, true] {
@@ -3950,6 +4028,9 @@ fn an_md_arrays_partition_and_a_closed_container_on_an_lv_have_a_way_through() {
                 assert!(q.contains(s), "{s:?}: {q}");
             }
             assert!(q.contains("Enter: No | Esc: no") && !q.contains("md0 was mounted nowhere"), "{q}");
+            let help = one_spaced(&ui.whole("Problem: the plan has a problem", 0));
+            assert_eq!(q.contains("mount it and back up again"), dev == "md0" && !json.contains("null"), "{q}");
+            assert_eq!(help.contains(&one_spaced(s::MD_PARTITIONS_APART_TODO)), json.contains("null"), "{help}");
             let accepted = if yes { vec![dev] } else { vec![] };
             assert_eq!(t.app.accept_empty, accepted);
             assert_eq!(t.app.accept_empty_part, if dev == "md0" { accepted } else { vec![] });
@@ -4576,6 +4657,66 @@ fn a_disk_with_none_of_the_backup_stays_unless_the_user_says_so() {
     assert!(!last.contains("--map sdb=") && !last.contains("--only-disk /dev/disk/by-id/ata-WDC"), "{last}");
     assert_eq!(only_run(&t).leave_out_disk, ["sdb"]);
     ui.golden("Problem: the plan has a problem", 0, "review-leave-out");
+}
+
+/// A disk left out on Review, after the passphrases and the status: the typed
+/// one that was for its volume alone is gone, with its file and Review's line
+/// about it (one that the plan still asks for stays), and the status that Try
+/// again compares with doesn't name the disk's target.
+#[test]
+fn leaving_a_disk_out_on_review_forgets_its_passphrase_and_target() {
+    for kept in [false, true] {
+        let mut t = disks_t("app-lovelace-leave-out", false);
+        t.seen.borrow_mut().review_plan = Some(if kept { |_, p| p } else { |n, p| if n == 0 { p } else { p.replace(&LOVELACE_KEYS.replace(r#""given": false"#, r#""given": true"#), "[]") } });
+        let pass = b"two words".to_vec();
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[Reply::No],
+            &[Pick(0), Pick(0), Pick(0), P],
+            &[B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+            &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), B(20), Reply::Yes],
+            // (Planned twice where a passphrase went.)
+            if kept { &[P] } else { &[P, P] },
+            &[Serials(vec!["F3A9C1".into()]), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(t.app.leave_out, ["sdb"]);
+        assert!(ui.flat("Ready to restore", 0).contains(s::CHANGE_PASSPHRASE));
+        assert_eq!(ui.flat("Ready to restore", 1).contains(s::CHANGE_PASSPHRASE), kept);
+        assert_eq!(t.app.keys.len(), usize::from(kept));
+        assert_eq!(only_run(&t).key_files.is_empty(), !kept);
+        // sdb was the source's own disk there.
+        let mut st = t.app.status.clone().unwrap();
+        assert!(st.ours.is_empty(), "{:?}", st.ours);
+        let seen = t.app.seen.clone().unwrap();
+        assert!(seen.holds(&st, super::restore::Wipe::Due));
+        st.ours.push("sdb".into());
+        assert!(!seen.holds(&st, super::restore::Wipe::Due));
+    }
+}
+
+/// The same where Review's plan has a problem, and so names no keys: that says
+/// nothing of the passphrase, which stays.
+#[test]
+fn a_problem_on_review_forgets_no_passphrase_with_a_disk_left_out() {
+    let mut t = disks_t("app-lovelace-leave-out", false);
+    t.seen.borrow_mut().review_plan = Some(|_, p| {
+        let given = LOVELACE_KEYS.replace(r#""given": false"#, r#""given": true"#);
+        let mut p = crate::json::parse(&p.replace(&given, "[]")).unwrap();
+        p.put("problems", crate::json::parse(r#"[{"code": "no_such_disk", "text": "there is no disk nvme0n1 here", "dev": "nvme0n1"}]"#).unwrap());
+        p.compact()
+    });
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Reply::Yes, P, Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P],
+        &[Secrets(vec![pass.clone(), pass.clone()]), P, P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(t.app.leave_out, ["sdb"]);
+    assert_eq!(t.app.keys.len(), 1, "{:?}", ui.titles());
 }
 
 /// A disk left out, its row chosen on Disks: asked again; No takes it back

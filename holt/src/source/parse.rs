@@ -270,22 +270,26 @@ pub fn luks1_dump(text: &str) -> (Vec<String>, Option<u64>) {
 }
 
 /// Clevis' UUID in a luksmeta slot (luksmeta(8), clevis-luks-bind).
-const CLEVIS_UUID: [u8; 16] = [
+pub(crate) const CLEVIS_UUID: [u8; 16] = [
     0xcb, 0x6e, 0x89, 0x04, 0x81, 0xff, 0x40, 0xda, 0xa8, 0x4a, 0x07, 0xab, 0x9a, 0xb5, 0x71, 0x5e,
 ];
+
+/// The bytes of one slot in luksmeta's header.
+const LUKSMETA_SLOT: usize = 32;
 
 /// The LUKS1 keyslots clevis holds, from luksmeta's area in the header
 /// gap (BYTES, the device's start up to the payload): None without
 /// luksmeta's magic; Some(empty) when it holds none of clevis'.  luksmeta's
 /// header: "LUKSMETA", version and CRC (big-endian u32 each), then eight
-/// slots of a 16-byte UUID, offset, length and CRC; at a 4 KiB boundary.
+/// slots of a 16-byte UUID, offset, length, CRC and four reserved bytes
+/// (`LUKSMETA_SLOT`); at a 4 KiB boundary.
 pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
     let mut at = 4096;
-    while at + 16 + 8 * 28 <= bytes.len() {
+    while at + 16 + 8 * LUKSMETA_SLOT <= bytes.len() {
         if bytes.get(at..at + 8) == Some(b"LUKSMETA".as_slice()) {
             let mut slots = Vec::new();
             for i in 0..8 {
-                let s = at + 16 + i * 28;
+                let s = at + 16 + i * LUKSMETA_SLOT;
                 if bytes.get(s..s + 16) == Some(CLEVIS_UUID.as_slice()) {
                     slots.push(i.to_string());
                 }
@@ -1300,7 +1304,7 @@ mod tests {
         assert_eq!(luksmeta_clevis(&b), None);
         b[8192..8200].copy_from_slice(b"LUKSMETA");
         assert_eq!(luksmeta_clevis(&b), Some(vec![]));
-        let s = 8192 + 16 + 2 * 28;
+        let s = 8192 + 16 + 2 * 32;
         b[s..s + 16].copy_from_slice(&CLEVIS_UUID);
         assert_eq!(luksmeta_clevis(&b), Some(vec!["2".to_string()]));
     }

@@ -27,7 +27,8 @@
 #               uncommitted edits, and the file is a commit's); WHY goes into
 #               info.txt
 #   --check     resolve and check the toolchains as a run would (the refusals
-#               below), print them and each step's command, run nothing
+#               below), print them, the build's settings and each step's command,
+#               run nothing
 #
 # Toolchains: every cargo step runs on one pinned rustup toolchain, the same
 # on every host whatever its rustup default (cargo +TOOLCHAIN, with
@@ -39,6 +40,16 @@
 #                        major.minor must be holt/Cargo.toml's rust-version
 #                        (and holt/clippy.toml's msrv): a bump of one without
 #                        the other refuses
+#
+# The build: the dev profile, at opt-level 1 and with line tables as its only debug
+# information (CARGO_PROFILE_DEV_*, exported here for every cargo step: they share
+# one target directory).  Nearly all of the layer's time was unoptimised test code
+# running: 3,594 s on Cinqcent in the night to 2026-12-28, 1,185 s of it one test of
+# tests/odd_numbers.rs.  Optimised, the layer took 809 s on a busy Czerny that day
+# (the build 202 s, the library's tests 463 s, odd_numbers 93 s), and 843 s
+# on Cage, against 1,711 s there an hour before.  Debug assertions and overflow checks
+# stay on, as odd_numbers needs (it looks for the panic of a sum that wrapped): the
+# dev profile has them at any opt-level.
 #
 # Steps, each with its exit and seconds in steps.tsv (STEP RC SECS NOTE):
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
@@ -130,6 +141,7 @@ msrv_mm=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
 [[ $msrv_mm == "$rv_mm" ]] ||
     die "the MSRV toolchain $msrv_tc is Rust $msrv_mm, holt/Cargo.toml's rust-version is $rv: move HOLT_MSRV_TOOLCHAIN's default here (and holt/clippy.toml's msrv) with the rust-version"
 
+export CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_PROFILE_DEV_DEBUG=line-tables-only     # (the header says why)
 C=("$cargo" "+$tc" test --locked --offline)
 left_out=(--skip golden_)     # of cargo-test
 [[ -z $no_spec ]] || left_out+=(--skip the_spec_lists_every_code)
@@ -137,6 +149,7 @@ M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
 if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
+        "CARGO_PROFILE_DEV_OPT_LEVEL=$CARGO_PROFILE_DEV_OPT_LEVEL" "CARGO_PROFILE_DEV_DEBUG=$CARGO_PROFILE_DEV_DEBUG" \
         "msrv: ${M[*]}" "cargo-test: ${C[*]} --no-fail-fast -- ${left_out[*]}" \
         "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
@@ -156,6 +169,61 @@ chmod 700 "$out/private"
 rm -f "$out/steps.tsv" "$out/info.txt" "$out/audit-ledger.md"
 cp "$holt/../docs/audit-ledger.md" "$out/" 2>/dev/null     # (none: the judge says so)
 mkdir -p "$ram/target" "$ram/tmp" "$ram/plans" || die "can't make $ram"
+# What a RAM directory holds, in KiB, as du -sk counts it: allocated blocks, which is
+# what tmpfs spends (sparse images count only their data), each inode once.  Not du:
+# it reads the directories, a read sets a directory's atime on a relatime mount, and
+# a test that had just set one then found "now" in it.  O_NOATIME leaves it as it is.
+# TOP alone: print it.  TOP PEAK: put the highest so far into PEAK, every 0.2 s, for
+# as long as this script lives.  What goes away or can't be opened isn't counted.
+walk='
+import os, sys, time
+FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_NOATIME", 0)   # (macOS has none: the unit tests)
+
+def kib(top):
+    blocks, seen, todo = os.lstat(top).st_blocks, set(), [top]
+    while todo:
+        path = todo.pop()
+        try:
+            fd = os.open(path, FLAGS)
+        except OSError:
+            continue
+        try:
+            with os.scandir(fd) as entries:
+                for e in entries:
+                    try:
+                        st = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append(path + "/" + e.name)
+                    elif st.st_nlink > 1:
+                        if st.st_ino in seen:
+                            continue
+                        seen.add(st.st_ino)
+                    blocks += st.st_blocks
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return blocks // 2
+
+if len(sys.argv) == 2:
+    print(kib(sys.argv[1]))
+    sys.exit()
+top, out = sys.argv[1:]
+peak, parent = 0, os.getppid()
+while os.getppid() == parent:
+    k = kib(top)
+    if k > peak:
+        try:
+            with open(out + ".new", "w") as f:
+                print(k, file=f)
+            os.replace(out + ".new", out)
+            peak = k
+        except OSError:
+            pass
+    time.sleep(0.2)
+'
 sampler=""
 cleanup() {
     trap '' INT TERM HUP     # the stop's second signal must not cut this short
@@ -163,7 +231,7 @@ cleanup() {
     [[ -z $sampler ]] || kill "$sampler" 2>/dev/null
     wait 2>/dev/null
     # One sample more at the end: a run shorter than the interval has had only its first.
-    k=$(du -sk "$ram" 2>/dev/null | cut -f1) p=$(cat "$ram/.peak" 2>/dev/null)
+    k=$(python3 -ISc "$walk" "$ram" 2>/dev/null) p=$(cat "$ram/.peak" 2>/dev/null)
     [[ ${k:-0} -gt ${p:-0} ]] && p=$k
     echo "ram_peak_kib=${p:-0}" >>"$out/info.txt"
     rm -rf "$ram"
@@ -172,13 +240,7 @@ trap cleanup EXIT
 trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
 # The RAM directory's peak, every 0.2 s: the tests' temporary trees come and
 # go within seconds, and a 10 s sampler read 3.3 and 8.7 GiB of a 19 GiB peak.
-# du -sk counts allocated blocks, which is what tmpfs spends (sparse images
-# count only their data).
-( peak=0; while :; do
-      k=$(du -sk "$ram" 2>/dev/null | cut -f1)
-      [[ ${k:-0} -gt $peak ]] && { peak=$k; echo "$peak" >"$ram/.peak.new" && mv -f "$ram/.peak.new" "$ram/.peak"; }
-      sleep 0.2
-  done ) &
+python3 -ISc "$walk" "$ram" "$ram/.peak" 2>/dev/null &
 sampler=$!
 
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0

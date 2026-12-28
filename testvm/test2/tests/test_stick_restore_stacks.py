@@ -1397,25 +1397,25 @@ class LeaveOut(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer", "left_out_words"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer", "leave_out_ask", "only_copy_offer", "answers_left_out", "left_out_words"))
         self.layout_name = re.search("(?m)^LAYOUT_NAME=.*$", SCRIPT.read_text())[0]
 
     def plan(self, *problems):
         (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
 
-    def run_bash(self, stdin):
+    def run_bash(self, stdin, then="leave_out_offer disk_not_in_backup"):
         t = self.t
         script = f"""set -uo pipefail
 export LC_ALL=C
 . {LIB}
-BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target
-LEAVE_OUT=() LEFT_IMGS=()
+BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target STACKSPY={STACKS}
+LEAVE_OUT=() LEFT_IMGS=() RESIZED=() ACCEPT=() LUKSDEF=() FIT=no
 {self.layout_name}
 DISKS=($'vda\\t64424509440\\tBKOS1D0\\tQEMU HARDDISK' $'sdk\\t4294967296\\t-\\t-' $'sdl\\t8589934592\\t-\\t-')
 say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
 die() {{ echo "DIED: $*"; exit 1; }}
 {self.funcs}
-leave_out_offer
+{then}
 echo "LEFT=${{LEAVE_OUT[*]-}}"
 for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
 """
@@ -1443,6 +1443,75 @@ for d in ${{LEAVE_OUT[@]+"${{LEAVE_OUT[@]}}"}}; do left_out_words "$d"; done
         self.assertIn("LEFT=sdk\n", r.stdout, r.stdout + r.stderr)
         self.plan(pool)
         self.assertEqual(self.run_bash("").stdout, "LEFT=\n")
+
+    # On a disk chosen: two LVs beside the raw volume nas/blob (2026-12-28).
+    LVS = [{"code": "only_copy", "text": "x", "dev": d, "disks": ["sdk"]} for d in ("nas/vault", "nas/data")]
+    COPY = dict(LVS[0], target="sdb", type="crypto_LUKS", os="KDE Linux", images=[{"name": "nas/blob", "disks": ["sdk"]}], lvs=LVS)
+    CHOSEN = """SRCS=(vda sdk) TARGETS=(sda sdb) RESIZED=(sdk) OTHER=("sda A" "sdb B")
+only_copy_offer
+echo "NOW ${SRCS[*]} on ${TARGETS[*]}, other ${OTHER[*]}, fit $FIT"
+"""
+
+    def test_an_only_copys_disk_may_be_left_out_once_the_disks_are_chosen(self):
+        self.plan({"code": "key_needed", "text": "x"}, self.COPY, dict(self.LVS[0], dev="sdk2"))
+        r = self.run_bash("y\n", self.CHOSEN)
+        self.assertIn("NOW vda on sda, other sda A, fit no\nLEFT=sdk\n", r.stdout, r.stdout + r.stderr)
+        self.assertIn("A disk chosen here holds, or may hold, what no backup has: nas/vault, nas/data, sdk2.  The restore would erase it.\n", r.stdout)
+        self.assertIn("it has only the image of the volume nas/blob, and none of its files", r.stdout)
+        self.assertIn("so not that image either, which stays in the backup", r.stdout)
+        self.assertIn("Not left out, bko-holt refuses the restore, unless it is started again with --accept-empty for each of these, which erases them: nas/vault, nas/data, sdk2.\n", r.stdout)
+        self.assertIn("so that image isn't written either (it stays in the backup)", r.stdout)
+        self.assertEqual(self.calls()[-1], f"load {self.t}/layout.json --target /mnt/bko-target --json --map vda=/dev/sda --erase /dev/sda --map sdk=/dev/sdb --erase /dev/sdb")
+        # Enter is no, and nothing changes.
+        r = self.run_bash("\n", self.CHOSEN)
+        self.assertIn("NOW vda sdk on sda sdb, other sda A sdb B, fit yes\nLEFT=\n", r.stdout, r.stdout + r.stderr)
+
+    def test_an_only_copy_that_is_accepted_or_has_no_disks_asks_nothing(self):
+        """What --accept-empty names load doesn't refuse; and an only copy that
+        only that answers has no `disks`, as one from an older bko-holt."""
+        self.plan({"code": "only_copy", "text": "x", "dev": "sdb2", "target": "sdb"}, self.PROBLEM)
+        r = self.run_bash("", "ACCEPT=(nas/vault)\n" + self.CHOSEN)
+        self.assertEqual(r.stdout, "NOW vda sdk on sda sdb, other sda A sdb B, fit yes\nLEFT=\n", r.stderr)
+        self.assertTrue(self.calls()[-1].endswith(" --accept-empty nas/vault"), self.calls())
+
+    def test_what_was_accepted_on_a_disk_left_out_goes(self):
+        """load refuses an --accept-empty or --accept-luks-defaults that names
+        something on a disk it leaves out.  One on another disk stays, and one
+        the layout doesn't know, which load then names."""
+        part = lambda n, *p: {"name": n, "partitions": [{"name": x} for x in p]}
+        dm = lambda n, on, **k: {"name": n, "slaves": [on], "dm": k}
+        (self.t / "layout.json").write_text(json.dumps({"storage": {
+            "disks": [part("vda", "vda1", "vda2"), part("sdk", "sdk1", "sdk2", "sdk3")],
+            "md_arrays": [{"name": "md0", "partitions": [{"name": "md0p1"}, {"name": "md0p2"}], "md": {"members": [{"device": "sdk2"}]}}],
+            "dm_devices": [dm("dm-1", "sdk1", dm_name="nas-vault", target="lvm", vg="nas", lv="vault"), dm("dm-2", "dm-1", dm_name="mine", target="crypt"),
+                           dm("dm-4", "md0p1", dm_name="onmd", target="crypt"), dm("dm-5", "md0p2", dm_name="arr-data", target="lvm", vg="arr", lv="data"),
+                           dm("dm-3", "vda2", dm_name="sys-root", target="lvm", vg="sys", lv="root")],
+            "lvm": {"volume_groups": [{"name": "nas", "physical_volumes": [{"device": "sdk1"}], "logical_volumes": [{"name": "vault"}, {"name": "idle"}]},
+                                          {"name": "arr", "physical_volumes": [{"device": "md0p2"}], "logical_volumes": [{"name": "data"}, {"name": "shut"}]}]}}}))
+        self.plan(self.COPY)
+        given = 'ACCEPT=(nas/vault sys/root mine nas/idle md0p1 onmd dm-4 arr/data arr/shut sdk3 vda1 typo /dev/sdb /dev/sda) LUKSDEF=(nas/vault vda2)\n'
+        show = 'echo "ACCEPT=${ACCEPT[*]-} LUKSDEF=${LUKSDEF[*]-}"\n'
+        r = self.run_bash("y\n", given + self.CHOSEN + show)
+        self.assertIn("ACCEPT=sys/root vda1 typo /dev/sda LUKSDEF=vda2\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertIn("--accept-empty nas/vault: not needed, as its disk is left out", (self.t / "work" / "run.log").read_text())
+        # Not left out: as given.
+        r = self.run_bash("\n", given + self.CHOSEN + show)
+        self.assertIn("ACCEPT=nas/vault sys/root mine nas/idle md0p1 onmd dm-4 arr/data arr/shut sdk3 vda1 typo /dev/sdb /dev/sda LUKSDEF=nas/vault vda2\n", r.stdout, r.stdout + r.stderr)
+        # Left out before the disks were chosen, with all that was accepted.
+        self.plan()
+        r = self.run_bash("", "LEAVE_OUT=(sdk) ACCEPT=(nas/vault) LUKSDEF=(sdk3)\n" + self.CHOSEN.replace("(vda sdk)", "(vda)").replace("(sda sdb)", "(sda)") + show)
+        self.assertIn("ACCEPT= LUKSDEF=\n", r.stdout, r.stdout + r.stderr)
+
+    def test_only_copies_on_two_disks_are_two_questions(self):
+        other = {"code": "only_copy", "text": "x", "dev": "sdl2", "disks": ["sdl"], "os": "KDE Linux", "images": [{"name": "vm/a", "disks": ["sdl"]}]}
+        self.plan(self.COPY, other, dict(other, dev="nas/both", disks=["sdl", "sdk"]))
+        chosen = self.CHOSEN.replace("(vda sdk)", "(vda sdk sdl)").replace("(sda sdb)", "(sda sdb sdc)")
+        r = self.run_bash("n\ny\nn\n", chosen)
+        self.assertIn("NOW vda sdk on sda sdb, ", r.stdout, r.stdout + r.stderr)
+        self.assertIn("LEFT=sdl\n", r.stdout)
+        r = self.run_bash("y\ny\n", chosen)
+        self.assertIn("LEFT=sdk sdl\n", r.stdout, "the third has nothing left to ask: " + r.stdout + r.stderr)
 
     def test_no_is_the_default(self):
         self.plan(self.PROBLEM)
@@ -1823,6 +1892,16 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
              "md0 is an md (software RAID) array.  Its partitions md0p2 (ext4), md0p3 (xfs) were mounted nowhere when the backup was made, so the backup has none of the files on them.  "
              "It isn't known whether md0 is still on /dev/sdb: sdb1 can't be read.  This may be their only copy.  The restore makes md0 anew without partitions, and may erase what was on them.  "
              "To keep those files, answer no, mount them, then back up again, or copy off what they hold."),
+            # On a data disk of a system that is backed up as its own partitions.
+            (["md0p2 (ext4)"], {"why": "unmounted", "way": None, "undated": True},
+             "md0 is an md (software RAID) array.  Its partition md0p2 (ext4) isn't the system's own, and the backup holds only what is, so the backup has none of the files on it.  "
+             "md0 is on /dev/sdb now.  It can't be told whether that is the old one, or one that an earlier restore made: this may be their only copy.  The restore makes md0 anew without partitions, and may erase what was on it.  "
+             "To keep those files, answer no, copy off what it holds, or back it up another way: a new backup of this system wouldn't have it, mounted or not."),
+            # One of them was mounted.
+            (["md0p2 (ext4)", "md0p1 (ext4, mounted at /srv)"], {"why": "unmounted", "way": None, "container_at": "sdb1"},
+             "md0 is an md (software RAID) array.  Its partitions md0p2 (ext4), md0p1 (ext4, mounted at /srv) aren't the system's own, and the backup holds only what is, so the backup has none of the files on them.  "
+             "md0 is on /dev/sdb now, and that is their only copy.  The restore makes md0 anew without partitions, and may erase what was on them.  "
+             "To keep those files, answer no, copy off what they hold, or back them up another way: a new backup of this system wouldn't have them, mounted or not."),
         ):
             self.plan(dict(md, partitions=parts, **more))
             r = self.run_bash(["md0"], "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")
@@ -1840,6 +1919,22 @@ for x in ${{ACC_WORDS[@]+"${{ACC_WORDS[@]}}"}}; do echo "WORDS=$x"; done
         self.assertTrue(w.startswith("nas/vault (crypto_LUKS) is on /dev/sdb now.  It can't be told whether that is the old one"), w)
         self.assertIn("It was mounted nowhere when the backup was made, so the backup has none of its files", w)
         self.assertIn("--accept-empty nas/vault\n", r.stdout)
+
+    def test_only_copy_of_lvs_beside_an_own_tree(self):
+        """On KDE Linux and its like (2026-12-28), beside a virtual machine's
+        volume: a LUKS container, an md member and an ext4, in one problem."""
+        lv = {"code": "only_copy", "text": "x", "target": "sdb", "mount": "", "why": "unmounted", "way": None, "undated": True}
+        lvs = [dict(lv, dev="nas/vault", type="crypto_LUKS"), dict(lv, dev="nas/member", type="linux_raid_member"),
+               dict(lv, dev="nas/data", type="ext4")]
+        self.plan(dict(lvs[0], lvs=lvs))
+        names = [x["dev"] for x in lvs]
+        r = self.run_bash(names, "y\n", then="accept_empty_words; accept_empty_screen; accept_empty_confirm")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for x, w in zip(lvs, self.words(r), strict=True):
+            self.assertTrue(w.startswith(f"{x['dev']} ({x['type']}) is on /dev/sdb now."), w)
+            self.assertIn("It was mounted nowhere when the backup was made, so the backup has none of its files", w)
+            self.assertNotIn("then back up again", w)
+        self.assertIn("--accept-empty nas/vault --accept-empty nas/member --accept-empty nas/data\n", r.stdout)
 
     def test_only_copy_of_an_older_bko_holt_says_what_was_said(self):
         w, screen, _ = self.only_copy()
@@ -1942,10 +2037,14 @@ class Script(unittest.TestCase):
         self.assertIn('LOAD+=(--luks-header-dir "$HDRS")', t)
         # A disk that holds none of the backup: asked before any disk is
         # chosen, and left out of every load (audit 2026-12-14 A6).
-        offer = t.index("\nleave_out_offer\n")
+        offer = t.index("\nleave_out_offer disk_not_in_backup\n")
         self.assertLess(mapping, offer)
         self.assertLess(offer, t.index("for line in \"${DISKS[@]}\"; do\n    IFS=$'\\t' read -r name bytes serial model <<<\"$line\"\n    if [[ -n ${OPT_MAP[$name]+x} ]]; then\n        TAKEN"))
         self.assertIn('for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do LOAD+=(--leave-out-disk "$d"); done', t)
+        # An only copy's disk: once the disks are chosen, before LOAD names them.
+        chosen = t.index("\nonly_copy_offer\n")
+        self.assertLess(t.index('SRCS+=("$name") TARGETS+=("$t")'), chosen)
+        self.assertLess(chosen, t.index('\nLOAD=("$BIN/bko-holt" load "$LAYOUT"'))
         self.assertIn('confirm_word "Type DEGRADED to build it degraded', t)
         # --accept-empty: the plan's words once LOAD is whole but for the
         # keys asked, and y asked after the confirm screen, before ERASE.

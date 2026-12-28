@@ -101,7 +101,9 @@
 # files (a system whose backup is its own tree only: KDE Linux, Tiny Hat,
 # Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS; bko-holt refuses it otherwise),
 # whether it has nothing of it or only the image of a volume; for
-# each disk of the backup that isn't here, which disk takes it; each encrypted
+# each disk of the backup that isn't here, which disk takes it; the same y
+# for a disk with the image of a volume, where a disk chosen for it holds
+# something beside that that no backup has (or --accept-empty); each encrypted
 # volume's passphrase; with --accept-empty, y to restore without its files; for
 # LVM volumes that aren't in the backup, y to restore with them empty; with
 # --accept-luks-defaults, y to use cryptsetup's defaults; ERASE.
@@ -180,7 +182,7 @@ ESPCOPY=() ESPLEFT=() NOENTRY=no NOLOADER='' BIOSBOOT='' ESPENTRY=() ENTRYTGT=''
 declare -A NEWDISK=()               # a disk the healed layout adds -> what it takes
 MID= MDIR= MREL= NEWLAYOUT=no SNAPARG= REPO= HOST= OS= SNAP_ID= SNAP_PATH= SNAP_WHEN= SNAP_BYTES= SNAP_TAGS= LAYOUT=
 FIT=no ONLY_DISK=no
-SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() ACCEPT=() MISSING=() ACC_WORDS=() ACC_HOW=() LUKSDEF=()
+SRCS=() TARGETS=() OTHER=() LOAD=() REDO=no LEAVE_OUT=() LEFT_IMGS=() RESIZED=() ACCEPT=() MISSING=() ACC_WORDS=() ACC_HOW=() LUKSDEF=()
 declare -A OPT_MAP=()
 
 usage() { echo "usage: bko-stick-restore [--any-disk] [--password-file FILE] [--machine ID] [--snapshot ID] [--map SRC=DEV]... [--key-file NAME=FILE]... [--passphrase-file FILE]... [--accept-empty DEV]... [--accept-luks-defaults DEV]... [--dry-run]" >&2; exit 1; }
@@ -596,29 +598,39 @@ mkinitfs_words() {
             awk '/\/etc\/mkinitfs\/mkinitfs\.conf/ && /the disk restored onto needs/ && !seen[$0]++'
 }
 
-# leave_out_offer: on a system whose backup is its own tree only (KDE Linux,
-# Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS), a disk of the layout
-# that holds none of that tree makes bko-holt refuse the restore
-# (disk_not_in_backup, holt-json.md; audit 2026-12-14 A6): it would erase the
-# disk it goes to and leave it empty.  load's JSON plan, with nothing mapped
-# yet (it only reads), names those disks; asked once, before any disk is
-# chosen, No the default.  y puts them in LEAVE_OUT, which load gets as
-# --leave-out-disk on every run: no target, nothing erased or written for
-# them.  The backup may have the image of a raw volume on one (its images):
-# that isn't written then either, which the question says, and the confirm
-# screen by LEFT_IMGS ("DISK<tab>the image of ...").  A bko-holt without --leave-out-disk, or a plan that can't be read,
-# asks nothing: the plan below says what it refuses.
+# leave_out_offer CODE [ARG...]: on a system whose backup is its own tree only
+# (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core, ZimaOS, SteamOS), bko-holt
+# refuses the restore for a disk of the layout that can be left out of it.
+# load's JSON plan with ARGs (it only reads) names those disks in the problems
+# with CODE (holt-json.md):
+#   disk_not_in_backup  the disk holds none of that tree (audit 2026-12-14 A6):
+#                       a restore would erase the disk it goes to and leave it
+#                       empty.  Asked before any disk is chosen
+#   only_copy           beside a raw volume it holds what no backup has, and a
+#                       disk chosen for it holds that right now (the user,
+#                       2026-12-28).  Asked once the disks are chosen, for what
+#                       no --accept-empty names
+# Asked once for each, No the default.  y puts the disks in LEAVE_OUT, which
+# load gets as --leave-out-disk on every run: no target, nothing erased or
+# written for them.  The backup may have the image of a raw volume on one (its
+# images): that isn't written then either, which the question says, and the
+# confirm screen by LEFT_IMGS ("DISK<tab>the image of ...").  A bko-holt without
+# --leave-out-disk, or a plan that can't be read, asks nothing: the plan below
+# says what it refuses.
 leave_out_offer() {
-    local doc=$WORK/plan-leave-out.json rc line os names image words="" n a
-    local of=disk it=it gets="it gets" its=its goes="the disk it goes to" that="that image" stay=stays
+    local code=$1 doc=$WORK/plan-leave-out.json rc line yes=no
+    local -a lines=()
+    shift
     [[ $("$BIN/bko-holt" load --help 2>&1) == *"--leave-out-disk"* ]] || return 0
-    "$BIN/bko-holt" load "$LAYOUT" --target "$TGT" --json >"$doc" 2>>"$LOG"
+    "$BIN/bko-holt" load "$LAYOUT" --target "$TGT" --json "$@" >"$doc" 2>>"$LOG"
     rc=$?
     if [[ ! ($rc -eq 0 || $rc -eq 4) || ! -s $doc ]]; then
-        say "can't read which of the backup's disks hold none of it (bko-holt load --json, exit $rc); the plan below says what it refuses"
+        say "can't read which of the backup's disks can be left out (bko-holt load --json, exit $rc); the plan below says what it refuses"
         return 0
     fi
-    line=$(python3 -c 'import json, re, sys
+    # "?", the system, the disks, what --accept-empty takes instead (- for
+    # none) and the images, of each question; "=", a disk and its images.
+    mapfile -t lines < <(python3 -c 'import json, re, sys
 def named(l):
     l = ["".join(c for c in x if c.isprintable() and c != "\t")[:64] for x in l if isinstance(x, str)]
     l = [x for x in l if x]
@@ -626,28 +638,54 @@ def named(l):
         return "images of volumes"
     return "the image of the volume " + l[0] if len(l) == 1 else "the images of the volumes %s and %s" % (", ".join(l[:-1]), l[-1])
 d = json.load(open(sys.argv[1]))
+code = sys.argv[3]
+asked = {}
 for p in d.get("problems") or []:
-    if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
+    if not isinstance(p, dict) or p.get("code") != code:
         continue
     ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(sys.argv[2], x) and not x.startswith("/dev/")]
+    # Without disks, one that leaving a disk out does not answer (a ZFS pool to
+    # accept empty): the next may name some.
+    if not ds or code != "only_copy" and asked:
+        continue
+    # Several only copies on the same disks are one question.
+    q = asked.setdefault(" ".join(sorted(ds)), (ds, p, []))
+    if code == "only_copy":
+        own = p.get("lvs") if isinstance(p.get("lvs"), list) and p.get("lvs") else [p]
+        q[2].extend(x["dev"] for x in own if isinstance(x, dict) and isinstance(x.get("dev"), str))
+for ds, p, devs in asked.values():
     os = p.get("os") if isinstance(p.get("os"), str) else ""
     os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
+    devs = ["".join(c for c in x if c.isprintable() and c != "\t")[:128] for x in devs]
     # What the backup has an image of; one that doesn'"'"'t say on which of the
     # disks is on any of them.
     images = [i for i in p.get("images") or [] if isinstance(i, dict)]
     on = lambda i: i.get("disks") if isinstance(i.get("disks"), list) and i.get("disks") else ds
-    # Without disks, one that leaving a disk out does not answer (a ZFS pool to
-    # accept empty): the next may name some.
-    if ds:
-        print((os or "system") + "\t" + " ".join(ds) + ("\t" + named([i.get("name") for i in images]) if images else ""))
-        for x in ds:
-            if any(x in on(i) for i in images):
-                print(x + "\t" + named([i.get("name") for i in images if x in on(i)]))
-        break' "$doc" "$LAYOUT_NAME" 2>>"$LOG") || return 0
-    [[ -n $line ]] || return 0
-    IFS=$'\t' read -r os names image <<<"${line%%$'\n'*}"
+    print("\t".join(["?", os or "system", " ".join(ds), ", ".join(devs) or "-"] + ([named([i.get("name") for i in images])] if images else [])))
+    for x in ds:
+        if any(x in on(i) for i in images):
+            print("=\t" + x + "\t" + named([i.get("name") for i in images if x in on(i)]))' "$doc" "$LAYOUT_NAME" "$code" 2>>"$LOG")
+    for line in ${lines[@]+"${lines[@]}"}; do
+        if [[ $line == "="* ]]; then
+            [[ $yes == no ]] || LEFT_IMGS+=("${line#*$'\t'}")
+        elif leave_out_ask "${line#*$'\t'}"; then
+            yes=yes
+        else
+            yes=no
+        fi
+    done
+}
+
+# leave_out_ask LINE: leave_out_offer's question for LINE; whether the answer
+# is y, and then the disks are in LEAVE_OUT.
+leave_out_ask() {
+    local os names devs image words="" n a="" x name bytes serial model refuses="bko-holt refuses the restore"
+    local of=disk it=it gets="it gets" its=its goes="the disk it goes to" that="that image" stay=stays
+    IFS=$'\t' read -r os names devs image <<<"$1"
+    # (Of several questions an earlier one may have had them all.)
+    for n in $names; do [[ " ${LEAVE_OUT[*]-} " == *" $n "* ]] || a=new; done
+    [[ $a == new ]] || return 0
     for n in $names; do
-        local name bytes serial model x
         for x in "${DISKS[@]}"; do
             IFS=$'\t' read -r name bytes serial model <<<"$x"
             [[ $name == "$n" ]] && words+="${words:+, }$(src_words "$name" "$bytes" "$serial" "$model")"
@@ -656,26 +694,73 @@ for p in d.get("problems") or []:
     [[ -n $words ]] || words=$names
     [[ $names != *" "* || -z $image ]] || { of=disks it=them gets="they get" its=their goes="the disks they go to"; }
     [[ -z $image || $image == "the image of "* ]] || { that="those images" stay=stay; }
+    [[ $devs == - ]] || refuses+=", unless it is started again with --accept-empty for each of these, which erases them: $devs"
     {
         echo
+        [[ $devs == - ]] || echo "A disk chosen here holds, or may hold, what no backup has: $devs.  The restore would erase it."
         if [[ -n $image ]]; then
             echo "The backup of this $os holds what is on the system's own partitions.  Of the backup's $of $words it has only $image, and none of $its files, so restoring $it would erase $goes and write nothing back but $that."
-            echo "Left out, $gets no disk here: nothing is erased or written for $it, so not $that either, which $stay in the backup, and the restored system comes back without $its files.  Not left out, bko-holt refuses the restore."
+            echo "Left out, $gets no disk here: nothing is erased or written for $it, so not $that either, which $stay in the backup, and the restored system comes back without $its files.  Not left out, $refuses."
         else
             echo "The backup of this ${os:-system} holds only what is on the system's own partitions.  The backup's disk $words holds none of them: nothing on it is in the backup, so restoring it would erase the disk it goes to and leave it empty."
-            echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, bko-holt refuses the restore."
+            echo "Left out, it gets no disk here: nothing is erased or written for it, and the restored system comes back without its files.  Not left out, $refuses."
         fi
     } | tee -p -a "$LOG"
     read -r -p "Leave $it out of the restore?  y: leave $it out   Enter: no " a || die "no answer"
     say "answer: $a"
     case $a in
         y | Y | yes | YES)
-            for n in $names; do LEAVE_OUT+=("$n"); done
-            while IFS= read -r n; do [[ -z $n ]] || LEFT_IMGS+=("$n"); done <<<"$(tail -n +2 <<<"$line")"
+            for n in $names; do [[ " ${LEAVE_OUT[*]-} " == *" $n "* ]] || LEAVE_OUT+=("$n"); done
             say "left out (--leave-out-disk): $names"
             ;;
-        *) say "not left out: $names" ;;
+        *)
+            say "not left out: $names"
+            return 1
+            ;;
     esac
+}
+
+# only_copy_offer: leave_out_offer's second question, with the disks chosen
+# (SRCS, TARGETS).  A disk left out then has none: it goes from those, from
+# OTHER, and from what FIT is for; and what was accepted on any disk left out
+# goes (answers_left_out).
+only_copy_offer() {
+    local i d
+    local -a args=() srcs=() targets=() other=() gone=()
+    for i in "${!SRCS[@]}"; do args+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done
+    for d in ${LEAVE_OUT[@]+"${LEAVE_OUT[@]}"}; do args+=(--leave-out-disk "$d"); done
+    for d in ${ACCEPT[@]+"${ACCEPT[@]}"}; do args+=(--accept-empty "$d"); done
+    leave_out_offer only_copy "${args[@]}"
+    FIT=no
+    for i in "${!SRCS[@]}"; do
+        [[ " ${LEAVE_OUT[*]-} " != *" ${SRCS[$i]} "* ]] || { gone+=("/dev/${TARGETS[$i]}"); continue; }
+        srcs+=("${SRCS[$i]}") targets+=("${TARGETS[$i]}")
+        [[ " ${RESIZED[*]-} " != *" ${SRCS[$i]} "* ]] || FIT=yes
+        for d in ${OTHER[@]+"${OTHER[@]}"}; do [[ ${d%% *} != "${TARGETS[$i]}" ]] || other+=("$d"); done
+    done
+    SRCS=(${srcs[@]+"${srcs[@]}"}) TARGETS=(${targets[@]+"${targets[@]}"}) OTHER=(${other[@]+"${other[@]}"})
+    [[ ${#SRCS[@]} -ge 1 ]] || die "every disk of the backup is left out; nothing was changed"
+    answers_left_out ${gone[@]+"${gone[@]}"}
+}
+
+# answers_left_out [/dev/DISK...]: with disks in LEAVE_OUT, ACCEPT and LUKSDEF
+# lose what is on those, and the disks here that were chosen for them: there is
+# nothing to answer then, and load refuses a name that answers nothing.  One
+# whose disk can't be told stays, for load to say so.
+answers_left_out() {
+    [[ ${#LEAVE_OUT[@]} -gt 0 && $((${#ACCEPT[@]} + ${#LUKSDEF[@]})) -gt 0 ]] || return 0
+    local d
+    local -a on=() left=()
+    mapfile -t on < <("$STACKSPY" on-disks "$LAYOUT" "${LEAVE_OUT[*]}" ${ACCEPT[@]+"${ACCEPT[@]}"} ${LUKSDEF[@]+"${LUKSDEF[@]}"} 2>>"$LOG")
+    on+=("$@")
+    for d in ${ACCEPT[@]+"${ACCEPT[@]}"}; do
+        if [[ " ${on[*]-} " == *" $d "* ]]; then say "--accept-empty $d: not needed, as its disk is left out"; else left+=("$d"); fi
+    done
+    ACCEPT=(${left[@]+"${left[@]}"}) left=()
+    for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
+        if [[ " ${on[*]-} " == *" $d "* ]]; then say "--accept-luks-defaults $d: not needed, as its disk is left out"; else left+=("$d"); fi
+    done
+    LUKSDEF=(${left[@]+"${left[@]}"})
 }
 
 # left_out_words: what the confirm screen says of the backup's disk $1, which
@@ -799,10 +884,16 @@ for p in problems:
         many = len(parts) > 1
         them = "them" if many else "it"
         on = "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases"
-        its = "partitions %s were" if many else "partition %s was"
-        has = ("%s is an md (software RAID) array.  Its " + its + " mounted nowhere when the backup was made, so the backup has none of the files on %s.") % (dev, ", ".join(c(x) for x in parts), them)
-        where = "It isn'"'"'t known whether %s is still on %s: %s.  This may be" % (dev, on, c(p.get("unread"), 200)) if p.get("unread") else "%s is on %s now, and that is" % (dev, on)
-        said[dev] = "%s  %s their only copy.  The restore makes %s anew without partitions, and may erase what was on %s.  To keep those files, answer no, mount %s, then back up again, or copy off what %s." % (has, where, dev, them, them, "they hold" if many else "it holds")
+        # (A backup of the system'"'"'s own partitions only never has them,
+        # and some may have been mounted.)
+        apart = "way" in p and p["way"] is None
+        its = "partitions %s " if many else "partition %s "
+        its += ("aren" if many else "isn") + "'"'"'t the system'"'"'s own, and the backup holds only what is" if apart else ("were" if many else "was") + " mounted nowhere when the backup was made"
+        has = ("%s is an md (software RAID) array.  Its " + its + ", so the backup has none of the files on %s.") % (dev, ", ".join(c(x) for x in parts), them)
+        where = "It isn'"'"'t known whether %s is still on %s: %s.  This may be" % (dev, on, c(p.get("unread"), 200)) if p.get("unread") else "%s is on %s now.  It can'"'"'t be told whether that is the old one, or one that an earlier restore made: this may be" % (dev, on) if p.get("undated") is True else "%s is on %s now, and that is" % (dev, on)
+        hold = "they hold" if many else "it holds"
+        keep = "copy off what %s, or back %s up another way: a new backup of this system wouldn'"'"'t have %s, mounted or not" % (hold, them, them) if apart else "mount %s, then back up again, or copy off what %s" % (them, hold)
+        said[dev] = "%s  %s their only copy.  The restore makes %s anew without partitions, and may erase what was on %s.  To keep those files, answer no, %s." % (has, where, dev, them, keep)
         continue
     several = len(c(p.get("seed_of"), 4096).split()) > 1
     built = "%s is a seed device: %s again" % (dev, "several btrfs are built on it, and the restore does not build those" if several else "another btrfs is built on it, and the restore does not build that")
@@ -2203,7 +2294,7 @@ mapfile -t DISKS < <(layout_info "$LAYOUT" | tail -n +2)
 [[ ${#DISKS[@]} -ge 1 ]] || die "the backup's layout names no disk"
 # A disk that holds none of the backup: asked first, and a disk left out
 # gets no disk here (load's --leave-out-disk).
-leave_out_offer
+leave_out_offer disk_not_in_backup
 if [[ ${#LEAVE_OUT[@]} -gt 0 ]]; then
     kept=()
     for line in "${DISKS[@]}"; do
@@ -2278,9 +2369,13 @@ for line in "${DISKS[@]}"; do
             OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
         fi
     fi
-    [[ $tbytes -eq $bytes ]] || FIT=yes
+    [[ $tbytes -eq $bytes ]] || RESIZED+=("$name")
     say "the backup's $(printable "$name") ($bytes bytes, serial $(printable "$serial")) -> /dev/$t ($tbytes bytes)"
 done
+
+# What no backup has, on a disk chosen above, where its disk can be left out;
+# and FIT, for the disks that are left.
+only_copy_offer
 
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")
 for i in "${!SRCS[@]}"; do LOAD+=(--map "${SRCS[$i]}=/dev/${TARGETS[$i]}" --erase "/dev/${TARGETS[$i]}"); done

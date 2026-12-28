@@ -57,35 +57,37 @@ pub enum Stage {
     Plan,
     /// `--only status`.
     Status,
+    /// `--through STAGE`: every stage up to this one.
     Through(String),
+    /// `--only STAGE`: this one alone.
     Only(String),
 }
 
-/// How one old disk is fitted to the disk chosen for it: `--fit SRC=PCT`
-/// (a shrink or grow the user agreed to on Disks), `--fit SRC=fill`
-/// (grown to fill a much bigger disk), or `--fit SRC=fill-lv` (that, and
-/// the LV of `/` in the LVM it holds with it: holt-json.md's open
-/// question 37).  Per disk, so no other disk's
-/// partitions change (holt-json.md's J16).
+/// How one old disk is fitted to the disk chosen for it.  Per disk, so no
+/// other disk's partitions change (holt-json.md's J16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
+    /// `--fit SRC=PCT`: a shrink or grow the user agreed to on Disks.
     Pct(u64),
+    /// `--fit SRC=fill`: grown to fill a much bigger disk.
     Fill,
+    /// `--fit SRC=fill-lv`: that, and the LV of `/` in the LVM it holds
+    /// with it (holt-json.md's open question 37).
     FillLv,
 }
 
+/// The value after `SRC=`.
 impl std::fmt::Display for Fit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Fit::Pct(p) => write!(f, "{p}"),
+            Fit::Pct(percent) => write!(f, "{percent}"),
             Fit::Fill => f.write_str("fill"),
             Fit::FillLv => f.write_str("fill-lv"),
         }
     }
 }
 
-/// A load run's arguments.  `commit` is what the caller asks for; in a
-/// dry run it is never passed.
+/// A load run's arguments.
 #[derive(Clone, Debug)]
 pub struct Load {
     pub layout: PathBuf,
@@ -93,17 +95,20 @@ pub struct Load {
     pub repo: Option<String>,
     /// `--repo-file FILE`, in `--repo`'s place: the session's file with the
     /// rest-server's address and its login's password (restlogin.rs).
+    /// Passed only when `repo` is set too.
     pub repo_file: Option<PathBuf>,
     pub password_file: Option<PathBuf>,
     /// `--ssh-key FILE`: the session's copy of the key that logs in to an
     /// sftp repository's server (`App::ssh_key`).
     pub ssh_key: Option<PathBuf>,
+    /// `--key-file NAME=FILE`.
     pub key_files: Vec<(String, PathBuf)>,
     /// `--wipe-secret FILE`, a committing run's only: the session's secret
     /// files (`sys::secret_files`), which bko-holt's boot stage zeroes and
     /// removes with its own keys, before anything runs from the restored
     /// system (holt-json.md's open question 25).
     pub wipe_secrets: Vec<PathBuf>,
+    /// `--map SRC=DISK`: the disk chosen for each old one.
     pub map: Vec<(String, String)>,
     pub erase: Vec<String>,
     /// `--only-disk DISK`: from Review's plan on, each disk confirmed
@@ -114,8 +119,9 @@ pub struct Load {
     /// `--luks-header-dir DIR`: the LUKS2 headers the dump kept, fetched
     /// from the backup into the session's directory (layout.rs).
     pub luks_header_dir: Option<PathBuf>,
+    /// `--expect-plan SHA256`: the reviewed plan's hash (`run_of`).
     pub expect_plan: Option<String>,
-    /// `--fit SRC=PCT|fill`: each old disk's shrink or grow agreed on Disks.
+    /// `--fit SRC=FIT`: each old disk's shrink or grow agreed on Disks.
     pub fit: Vec<(String, Fit)>,
     /// `--reformat MOUNT=TYPE`, from Advanced.
     pub reformat: Vec<(String, String)>,
@@ -133,11 +139,14 @@ pub struct Load {
     pub leave_out_disk: Vec<String>,
     /// `--removable --no-nvram` (Failure's "install without an entry").
     pub removable: bool,
+    /// What the caller asks for: in a dry run it is never passed.
     pub commit: bool,
 }
 
 impl Load {
+    /// Only the layout and the stage: every other argument is left out.
     pub fn new(layout: &Path, stage: Stage) -> Load {
+        // autorewritten
         Load {
             layout: layout.to_path_buf(),
             stage,
@@ -168,11 +177,12 @@ impl Load {
     /// the reviewed plan's hash, so bko-holt refuses it if anything moved
     /// since (J20).  In a dry run `argv` still never passes `--commit`.
     pub fn run_of(&self, stage: Stage, plan_sha256: &str) -> Load {
-        let mut l = self.clone();
-        l.stage = stage;
-        l.expect_plan = Some(plan_sha256.to_string());
-        l.commit = true;
-        l
+        Load {
+            stage,
+            expect_plan: Some(plan_sha256.to_string()),
+            commit: true,
+            ..self.clone()
+        }
     }
 }
 

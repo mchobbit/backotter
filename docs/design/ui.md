@@ -602,7 +602,9 @@ Every pair passes WCAG AA for its text size.
   lines hold a run of three spaces after a character, or two after one
   that doesn't end a sentence (`.` `?` `!` `:`), so prose's two spaces
   between sentences stay sans (the Done screen's
-  rows).  Everything else in the sans.
+  rows); and the restore's stages (two lines or more that begin with a
+  mark such as `[ ]`), which have nothing to line up before the first one
+  has run.  Everything else in the sans.
 - **Spacing** on an 8 px grid; the card at most 960 px wide, centred.
   Buttons right-aligned in the struct's order, the `ok` one filled with
   the accent, the others outlined.

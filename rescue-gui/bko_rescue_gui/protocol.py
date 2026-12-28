@@ -7,6 +7,7 @@ dialogs and a few other messages; the GUI answers each dialog once.
 """
 
 import json
+import re
 
 VERSION = 1
 PROGRAM = "bko-rescue-gui"
@@ -293,8 +294,13 @@ def scrub(text):
 def is_mono(paragraph):
     """Whether a paragraph is lined up with spaces (open question 2): a
     run of three spaces after a character, or two after one that doesn't
-    end a sentence.  Two after `.` `?` `!` `:` is prose."""
-    for line in paragraph.split("\n"):
+    end a sentence.  Two after `.` `?` `!` `:` is prose.  The restore's
+    stages are too, from the start: `[ ] Make partitions` has nothing after
+    it before that stage runs."""
+    lines = paragraph.split("\n")
+    if sum(re.match(r" *\[[ >x~!-]\] ", line) is not None for line in lines) > 1:
+        return True
+    for line in lines:
         s = line.lstrip(" ")
         i = s.find("  ")
         while i > 0:

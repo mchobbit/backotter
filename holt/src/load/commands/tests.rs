@@ -25557,13 +25557,16 @@ fn a_pool_too_small_for_its_shared_files_is_said() {
         at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("size", size);
         let b = freebsd_plan(&v);
         assert!(b.problems.is_empty(), "{:?}", b.problems);
-        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files share room")).count()
+        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files may share room")).count()
     };
     assert_eq!(said(20_000_000_000, &[], &[]), 1);
     assert_eq!(said(90_000_000_000, &[], &[]), 0);
     // Comes back empty, or shares again.
     assert_eq!(said(20_000_000_000, &[("mounted", "no")], &[]), 0);
     assert_eq!(said(20_000_000_000, &[], &[("dedup", "on")]), 0);
+    // A start environment that `bectl mount` has mounted.
+    assert_eq!(said(20_000_000_000, &[("canmount", "noauto"), ("mountpoint", "/")], &[]), 0);
+    assert_eq!(said(20_000_000_000, &[("canmount", "noauto"), ("mountpoint", "/c")], &[]), 1);
 }
 
 /// A dataset that only a disk left out hid isn't hidden here: no note says

@@ -7791,8 +7791,7 @@ impl Builder<'_> {
         }
         self.aside_notes(&name, aside);
         self.left_labels(&name, p, &leaves);
-        let all = self.layout.arr(&["storage", "zfs", "tools", "datasets"]);
-        self.notes.extend(super::zfs_be::wont_fit(p, all).map(|w| format!("WARNING: {w}")));
+        self.notes.extend(super::zfs_be::wont_fit(p, &self.layout.v).map(|w| format!("WARNING: {w}")));
         // zpool refuses a device named twice ("one or more vdevs refer to
         // the same device"), at assemble, after the wipe: a gone device's
         // old name that another device has now, say (audit lead-2).

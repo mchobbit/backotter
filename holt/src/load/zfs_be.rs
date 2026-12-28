@@ -150,12 +150,24 @@ const DEFAULTS: &str = r#"d=$1; shift; zfs set "$@" "$d" || printf '%s\n' "warni
 
 const QUOTA: &str = r#"zfs set "$1" "$2" || printf '%s\n' "warning: $2 has no $3 now: the source's, $4, is less than its files take here, as they were written anew with its settings of today. To set one, choose a bigger size: zfs set $3=SIZE '$2'" >&2"#;
 
-/// What dump and load say of an imported pool P whose file systems, those of
-/// DATASETS that a backup has, take more room than it has: their files share
-/// it (`cp` on ZFS 2.2 and newer, `zfs clone`), and a restore writes each in
-/// full.  None where dedup, which stays on, may make them share again.  (Of a
-/// raidz, the size has the parity's room too: only what surely can't fit.)
-pub(crate) fn wont_fit(p: &Value, datasets: &[Value]) -> Option<String> {
+/// What dump and load say of an imported pool P of the dump V whose file
+/// systems, those that a backup has, take more room than it has: their files
+/// share it (`cp` on ZFS 2.2 and newer, `zfs clone`), and a restore writes
+/// each in full.  None where dedup, which stays on, may make them share
+/// again.  Not counted: what another mount hid, and a start environment
+/// mounted elsewhere (`bectl mount`).  Only that it may not fit: compression
+/// set since the files were written makes them smaller.  (Of a raidz, the size
+/// has the parity's room too.)
+pub(crate) fn wont_fit(p: &Value, v: &Value) -> Option<String> {
+    let datasets = v.arr_at(&["storage", "zfs", "tools", "datasets"]);
+    let mounts = v.arr_at(&["storage", "mounts"]);
+    let hidden = crate::other::freebsd::hidden_mounts(mounts);
+    let hidden = |n: &str| hidden.iter().any(|(m, _)| m.get_str("source") == Some(n));
+    let elsewhere = |d: &Value, n: &str| {
+        let own = d.get_str("mountpoint").filter(|m| m.starts_with('/'));
+        let at = |m: &Value| m.get_str("source") == Some(n) && m.get_str("target") == own;
+        d.get_str("canmount") == Some("noauto") && own.is_some() && !mounts.iter().any(at)
+    };
     let name = p.get_str("name")?;
     let size = p.get_u64("size")?;
     // (ZFS keeps a 32nd for itself.)
@@ -169,11 +181,14 @@ pub(crate) fn wont_fit(p: &Value, datasets: &[Value]) -> Option<String> {
     if all.iter().any(dedup) {
         return None;
     }
-    let there = |d: &&&Value| d.get_str("type") == Some("filesystem") && d.get_str("mounted") == Some("yes");
+    let there = |d: &&&Value| {
+        let n = d.get_str("name").unwrap_or_default();
+        d.get_str("type") == Some("filesystem") && d.get_str("mounted") == Some("yes") && !hidden(n) && !elsewhere(d, n)
+    };
     let need = all.iter().filter(there).filter_map(|d| d.get_u64("referenced")).fold(0, u64::saturating_add);
     (need > room).then(|| {
         format!(
-            "ZFS pool {name}: its files share room (copies made by `cp` on ZFS 2.2 or newer, or `zfs clone`), and a restore writes each in full: they need about {}, and the pool has {}. On disks of the same size the restore runs out of room, after the disks are erased. Restore to bigger disks, or delete copies, then dump and back up again",
+            "ZFS pool {name}: its files may share room (copies made by `cp` on ZFS 2.2 or newer, or `zfs clone`), and a restore writes each in full: they may need about {}, and the pool has {}. On disks of the same size the restore may run out of room, after the disks are erased. Restore to bigger disks, or delete copies, then dump and back up again",
             human(need),
             human(room)
         )

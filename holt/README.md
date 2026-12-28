@@ -920,7 +920,7 @@ or by `bectl mount`.  Not in the backup, and so:
 - Snapshots, clones, holds and bookmarks: what was a clone comes back as a
   dataset of its own, and needs the room of one.  So does a file whose
   blocks were shared with another's (`cp` on ZFS 2.2 and newer).  Where that
-  is surely more than the pool has, `dump` warns, and `load`'s plan says it.
+  may be more than the pool has, `dump` warns, and `load`'s plan says it.
 - What another mount hid, mounted later at the same place or on a directory
   above it: it comes back empty.  `dump` warns of it, and `load` says it.
 - What a ZFS volume holds, other than a UFS that the source had mounted, by

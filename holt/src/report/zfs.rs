@@ -162,9 +162,6 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool, left_out: &[String]) -> Valu
         unmounted_bes(&mut datasets, &src.tree_bes);
     }
     clone_key_warnings(sys, &datasets);
-    for w in pools.iter().filter_map(|p| crate::load::zfs_be::wont_fit(p, &datasets)) {
-        sys.warn(w);
-    }
     Obj::new()
         .set("imported_pools", pools)
         .set("datasets", datasets)
@@ -1175,6 +1172,9 @@ pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
     use crate::load::commands::{imported_guid, label_pool, LabelPool};
     let zfs = v.at(&["storage", "zfs"]).unwrap_or(&Value::Null);
     let pools = zfs.arr_at(&["tools", "imported_pools"]);
+    for w in pools.iter().filter_map(|p| crate::load::zfs_be::wont_fit(p, v)) {
+        sys.warn(w);
+    }
     // (FreeBSD's says more: `freebsd::warn_split_pools`.)
     if fam != Some(Family::FreeBsd) {
         dead_vdev_warnings(sys, v, pools);

@@ -1448,6 +1448,47 @@ impl Builder<'_> {
         out
     }
 
+    /// The GEOM labels (glabel) of what a pool or GELI is on, before those are
+    /// made, on the label's own device (/dev/label/NAME), as the source has
+    /// them: with a pool or GELI on it, the partition can't be written to, and
+    /// a pool on the partition itself would take the label's sector.
+    pub(crate) fn glabels_below(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for (src, tgt) in self.names.mapping.pairs.clone() {
+            let Some(d) = self.layout.disk(&src).cloned() else {
+                continue;
+            };
+            let parts = d.parts.iter().map(|p| (&p.name, part_node(Family::FreeBsd, &d, &tgt, p.number)));
+            for (name, node) in std::iter::once((&d.name, format!("/dev/{tgt}"))).chain(parts) {
+                let Some(v) = self.layout.device(name) else {
+                    continue;
+                };
+                let below = v.at(&["content", "type"]).and_then(Value::as_str).is_some_and(|t| t == "zfs_member" || t == "geli")
+                    || v.get("geli").is_some_and(|g| !g.is_null());
+                let Some((l, at)) = s(v, "glabel").filter(|_| below).and_then(|l| {
+                    let at = super::freebsd::glabel_node("label/", l.as_bytes())?;
+                    Some((l, format!("/dev/{at}")))
+                }) else {
+                    continue;
+                };
+                out.push(
+                    Cmd::new(&["glabel", "label", &l, &node])
+                        .why(format!("{name}: GEOM label {l}, as the source's, and on it what the source had there"))
+                        .made_on(vec![src.clone()]),
+                );
+                out.push(
+                    Cmd::script(
+                        r#"i=0; while [ ! -c "$1" ]; do i=$((i+1)); [ $i -le 100 ] || { echo "$1 didn't appear" >&2; exit 1; }; sleep 0.1; done"#,
+                        &[at.as_str()],
+                    )
+                    .made_on(vec![src.clone()]),
+                );
+                self.names.made.insert(name.clone(), at);
+            }
+        }
+        out
+    }
+
     /// GEOM labels (glabel) on the partitions the source had them on,
     /// after their filesystems: a label takes the last sector.
     pub(crate) fn other_glabels(&mut self) -> Vec<Cmd> {
@@ -1457,6 +1498,10 @@ impl Builder<'_> {
                 continue;
             };
             for p in &d.parts {
+                // (Made already: `glabels_below`.)
+                if self.names.made.get(&p.name).is_some_and(|n| n.starts_with("/dev/label/")) {
+                    continue;
+                }
                 if let Some(l) = self.layout.device(&p.name).and_then(|v| s(v, "glabel")) {
                     let node = part_node(Family::FreeBsd, &d, &tgt, p.number);
                     out.push(

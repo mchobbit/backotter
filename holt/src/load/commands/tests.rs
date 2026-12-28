@@ -25540,3 +25540,33 @@ fn a_glabel_on_a_whole_disk_is_that_disk() {
     at_mut(&mut v, &["storage", "disks", "0"]).put("glabel", "tank0");
     assert_eq!(of(&v).as_deref(), Some("vtbd0"));
 }
+
+/// BSD night Z: a pool on a glabel. `glabel label` on its partition once the
+/// pool had it was refused, after the wipe ("Can't store metadata on
+/// /dev/vtbd4p1: Operation not permitted"): the label is made first, and the
+/// pool on it.
+#[test]
+fn a_pool_on_a_glabel_is_made_on_the_label() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let parts = at_mut(&mut v, &["storage", "disks", "0", "partitions"]).as_array_mut().unwrap();
+    let (mut nodes, mut other) = (String::new(), 0);
+    for p in parts.iter_mut() {
+        if p.at(&["content", "type"]).and_then(Value::as_str) == Some("zfs_member") {
+            p.put("glabel", "tank 0");
+            nodes = p.get_str("name").unwrap().replace("vtbd0", "/dev/vtbd4");
+        } else if p.at(&["content", "type"]).and_then(Value::as_str).is_none() {
+            p.put("glabel", "plain");
+            other += 1;
+        }
+    }
+    let b = freebsd_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let m = words(&b, Stage::Assemble);
+    let label = m.find(&format!("glabel label tank 0 {nodes}")).expect("no label");
+    let create = m.find("zpool create").unwrap();
+    assert!(label < create, "{m}");
+    assert!(m[create..].contains("/dev/label/tank%200") && !m[create..].contains(&nodes), "{m}");
+    let f = words(&b, Stage::Format);
+    assert!(!f.contains("glabel label tank 0"), "{f}");
+    assert_eq!(f.matches("glabel label plain").count(), other, "{f}");
+}

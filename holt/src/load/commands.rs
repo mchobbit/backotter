@@ -5520,8 +5520,9 @@ impl Builder<'_> {
             }
         }
         let mut left: Vec<_> = items.into_iter().collect();
+        let mut out = if self.fam == Some(crate::other::Family::FreeBsd) { self.glabels_below() } else { vec![] };
         // GELI providers first: what sits on them is made on their .eli nodes.
-        let mut out = self.geli_assemble(&mut have);
+        out.extend(self.geli_assemble(&mut have));
         // So too OpenBSD's softraid volumes, on their DUIDs.
         out.extend(self.softraid_assemble());
         while let Some(i) = self.next_ready(&left, &have) {

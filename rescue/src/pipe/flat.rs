@@ -184,6 +184,7 @@ enum Sink<'s> {
 
 impl Sink<'_> {
     fn push(&mut self, c: char) {
+        // autoreviewed: original kept
         match self {
             Sink::Str(s) => s.push(c),
             Sink::Secret(s, over) => {
@@ -232,6 +233,7 @@ impl P<'_> {
     }
 
     fn object(&mut self) -> Result<Flat, Bad> {
+        // autoreviewed: original kept
         self.ws();
         if !self.eat(b'{') {
             return Err(Bad::NotJson);
@@ -276,6 +278,7 @@ impl P<'_> {
 
     /// A key: one of KEYS, or None for any other.
     fn key(&mut self) -> Result<Option<&'static str>, Bad> {
+        // autoreviewed: original kept
         let mut k = KeyBuf {
             b: [0; KEY_MAX],
             len: 0,
@@ -289,6 +292,7 @@ impl P<'_> {
     }
 
     fn value(&mut self, k: &'static str) -> Result<Val, Bad> {
+        // autoreviewed: original kept
         let secret = k == "secret";
         let secrets = k == "secrets";
         match self.peek() {
@@ -321,6 +325,7 @@ impl P<'_> {
     }
 
     fn array(&mut self, k: &'static str, secrets: bool) -> Result<Val, Bad> {
+        // autoreviewed: original kept
         self.i += 1;
         let mut items: Vec<Item> = Vec::new();
         let mut keep: Vec<Secret> = Vec::new();
@@ -383,6 +388,7 @@ impl P<'_> {
 
     /// An integer: JSON's grammar, no fraction or exponent, within i64.
     fn int(&mut self, k: &'static str) -> Result<i64, Bad> {
+        // autoreviewed: original kept
         let neg = self.eat(b'-');
         let start = self.i;
         let mut n: i64 = 0;
@@ -413,6 +419,7 @@ impl P<'_> {
 
     /// true, false (Some) or null (None).
     fn literal(&mut self) -> Result<Option<bool>, Bad> {
+        // autoreviewed: original kept
         for (word, v) in [
             (&b"true"[..], Some(true)),
             (b"false", Some(false)),
@@ -428,6 +435,7 @@ impl P<'_> {
 
     /// Any JSON number, for a field that isn't kept.
     fn skip_number(&mut self) -> Result<(), Bad> {
+        // autoreviewed: original kept
         self.eat(b'-');
         let start = self.i;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -472,6 +480,7 @@ impl P<'_> {
 
     /// An unknown field's value: a scalar or an array of scalars.
     fn skip_value(&mut self) -> Result<(), Bad> {
+        // autoreviewed: original kept
         if !self.eat(b'[') {
             return self.skip_scalar();
         }
@@ -494,6 +503,7 @@ impl P<'_> {
     }
 
     fn hex4(&mut self) -> Result<u32, Bad> {
+        // autoreviewed: original kept
         let mut v = 0u32;
         for _ in 0..4 {
             let d = match self.peek() {
@@ -512,6 +522,7 @@ impl P<'_> {
     /// The line is UTF-8 (`parse` checked), so a lead byte's character is
     /// whole.
     fn string(&mut self, sink: &mut Sink<'_>) -> Result<(), Bad> {
+        // autoreviewed: original kept
         if !self.eat(b'"') {
             return Err(Bad::NotJson);
         }
@@ -585,146 +596,527 @@ impl P<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secret::CAP;
 
-    fn p(s: &str) -> Result<Flat, Bad> {
-        parse(s.as_bytes())
+    fn p(line: &str) -> Result<Flat, Bad> {
+        parse(line.as_bytes())
+    }
+
+    /// The line parses; its fields as Debug shows them, in their order.
+    fn reads(line: &str, fields: &str) {
+        let shown = format!("{:?}", p(line));
+        assert_eq!(
+            shown,
+            format!("Ok(Flat {{ fields: [{fields}] }})"),
+            "{line:?}"
+        );
+    }
+
+    fn not_json(lines: &[&str]) {
+        for line in lines {
+            assert_eq!(p(line).unwrap_err(), Bad::NotJson, "{line:?}");
+        }
+    }
+
+    fn bad_field(cases: &[(&str, &'static str)]) {
+        for &(line, key) in cases {
+            assert_eq!(p(line).unwrap_err(), Bad::Field(key), "{line:?}");
+        }
+    }
+
+    /// What `{"secret":"CONTENT"}` keeps, or None if it is `Over`.
+    fn secret(content: &str) -> Option<Vec<u8>> {
+        match p(&format!(r#"{{"secret":"{content}"}}"#))
+            .unwrap()
+            .take("secret")
+        {
+            Some(Val::Secret(s)) => Some(s.expose().to_vec()),
+            Some(Val::Over) => None,
+            v => panic!("{v:?}"),
+        }
     }
 
     #[test]
     fn a_flat_answer_reads() {
+        // autorewritten
         let f = p(r#" {"id":3, "answer":"ok", "pick":null, "yes":true, "typed":["a","b\n"], "choices":[0,2,-1]} "#).unwrap();
         assert_eq!(f.int("id"), Some(3));
         assert_eq!(f.str("answer"), Some("ok"));
         assert!(matches!(f.get("pick"), Some(Val::Null)));
         assert_eq!(f.bool("yes"), Some(true));
-        assert!(
-            matches!(f.get("typed"), Some(Val::Arr(v)) if v == &[Item::Str("a".into()), Item::Str("b\n".into())])
+        let strings = [Item::Str("a".into()), Item::Str("b\n".into())];
+        assert!(matches!(f.get("typed"), Some(Val::Arr(v)) if *v == strings));
+        let integers = [Item::Int(0), Item::Int(2), Item::Int(-1)];
+        assert!(matches!(f.get("choices"), Some(Val::Arr(v)) if *v == integers));
+
+        reads("{}", "");
+        reads(r#"{"typed":[]}"#, r#"("typed", Arr([]))"#);
+        reads(r#"{"secrets":[]}"#, r#"("secrets", Secrets([]))"#);
+        // Only the two secret keys ask for a kind.
+        reads(
+            r#"{"id":"x","typed":null,"yes":[1]}"#,
+            r#"("id", Str("x")), ("typed", Null), ("yes", Arr([Int(1)]))"#,
         );
-        assert!(
-            matches!(f.get("choices"), Some(Val::Arr(v)) if v == &[Item::Int(0), Item::Int(2), Item::Int(-1)])
+    }
+
+    #[test]
+    fn every_known_key_is_kept() {
+        // autorewritten
+        assert_eq!(
+            KEYS.join(" "),
+            "bko_rescue_ui type program version id answer n pick typed text secret secrets yes choices moved"
         );
-        assert!(
-            matches!(p(r#"{"typed":[]}"#).unwrap().get("typed"), Some(Val::Arr(v)) if v.is_empty())
+        for &key in KEYS {
+            let value = match key {
+                "secret" => r#""""#,
+                "secrets" => "[]",
+                _ => "false",
+            };
+            assert!(
+                p(&format!(r#"{{"{key}":{value}}}"#)).unwrap().has(key),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_field_is_got_by_its_kind_and_taken_once() {
+        // autorewritten
+        let mut f = p(r#"{"n":1,"text":"t","yes":false,"id":4}"#).unwrap();
+        assert!(f.has("text") && !f.has("pick") && !f.has("nosuch"));
+        assert_eq!((f.str("n"), f.int("text"), f.bool("n")), (None, None, None));
+        assert_eq!(
+            (f.str("pick"), f.int("pick"), f.bool("pick")),
+            (None, None, None)
         );
-        assert!(p("{}").unwrap().get("id").is_none());
+        assert_eq!(f.bool("yes"), Some(false));
+
+        assert!(matches!(f.take("n"), Some(Val::Int(1))));
+        assert!(f.take("n").is_none() && f.get("n").is_none() && !f.has("n"));
+        // The others keep their order.
+        assert_eq!(
+            format!("{f:?}"),
+            r#"Flat { fields: [("text", Str("t")), ("yes", Bool(false)), ("id", Int(4))] }"#
+        );
     }
 
     #[test]
     fn unknown_fields_are_read_and_dropped() {
-        let f =
-            p(r#"{"later":[1.5e3,"x",true,null],"id":1,"also":-0.25,"x\u0041":"\ud83d\ude00"}"#)
-                .unwrap();
-        assert_eq!(f.int("id"), Some(1));
-        assert_eq!(f.fields.len(), 1);
-        // A key longer than any known one is unknown, not cut to one.
-        assert_eq!(
-            p(r#"{"answerxxxxxxxxxxxxxxxxxxx":"ok"}"#)
-                .unwrap()
-                .fields
-                .len(),
-            0
+        // autorewritten
+        reads(
+            r#"{"later":[1.5e3,"x",true,null],"id":1,"also":-0.25,"x\u0041":"\ud83d\ude00"}"#,
+            r#"("id", Int(1))"#,
         );
+        // Unlike a known key, one may come twice.
+        reads(r#"{"x":1,"x":[],"x":[ false , 1 ]}"#, "");
+        for number in [
+            "0",
+            "-0.0",
+            "1e+5",
+            "1E-5",
+            "1e5",
+            "10.01E09",
+            "99999999999999999999",
+        ] {
+            reads(&format!(r#"{{"x":{number}}}"#), "");
+            reads(&format!(r#"{{"x":[{number}]}}"#), "");
+        }
+        for number in [
+            "-", "01", "-01", "00.5", "1.", "1.e5", ".5", "-.5", "+1", "1e", "1e+", "1e+-5", "1eE5",
+        ] {
+            not_json(&[
+                &format!(r#"{{"x":{number}}}"#),
+                &format!(r#"{{"x":{number}"#),
+            ]);
+        }
+        not_json(&[
+            r#"{"x":{}}"#,
+            r#"{"x":[[1]]}"#,
+            r#"{"x":[{}]}"#,
+            r#"{"x":tru}"#,
+            r#"{"x":}"#,
+            r#"{"x":[1,]}"#,
+            r#"{"x":[,1]}"#,
+            r#"{"x":[1 2]}"#,
+            r#"{"x":[1"#,
+            r#"{"x":["#,
+            r#"{"x":"\x"}"#,
+            "{\"x\":\"\u{1}\"}",
+            r#"{"x":"\ud800"}"#,
+        ]);
+    }
+
+    #[test]
+    fn a_key_is_compared_whole_and_unescaped() {
+        // autorewritten
+        reads(r#"{"\u0069d":1}"#, r#"("id", Int(1))"#);
+        bad_field(&[(r#"{"id":1,"\u0069\u0064":2}"#, "id")]);
+        // Another case, padding, or a known key cut short or run on.
+        for key in [
+            "",
+            "ID",
+            "i",
+            "idd",
+            r"id\u0000",
+            " id",
+            "sixteen_bytes_xx",
+            "seventeen_bytes_x",
+        ] {
+            reads(&format!(r#"{{"{key}":1}}"#), "");
+        }
+        // One longer than any known key is unknown, not cut to one.
+        reads(r#"{"answerxxxxxxxxxxxxxxxxxxx":"ok"}"#, "");
+        // Here all that fits is a known key: the last character is too much.
+        reads(r#"{"bko_rescue_ui😀":1}"#, "");
+        not_json(&["{\"id\u{1}\":1}", r#"{"i\d":1}"#]);
     }
 
     #[test]
     fn escapes_and_utf8_are_undone() {
-        let f = p(r#"{"text":"a\"b\\c\/\t\u00e9\ud83d\ude00é"}"#).unwrap();
-        assert_eq!(f.str("text"), Some("a\"b\\c/\t\u{e9}\u{1f600}\u{e9}"));
+        // autorewritten
+        let text = |json: &str| {
+            p(&format!(r#"{{"text":"{json}"}}"#)).map(|f| f.str("text").unwrap().to_string())
+        };
+        for (json, plain) in [
+            (
+                r#"a\"b\\c\/\t\u00e9\ud83d\ude00é"#,
+                "a\"b\\c/\t\u{e9}\u{1f600}\u{e9}",
+            ),
+            (r"\b\f\n\r\t", "\u{8}\u{c}\n\r\t"),
+            (r"\u00Ab\uABcd", "\u{ab}\u{abcd}"),
+            (r"\ud800\udc00\udbff\udfff", "\u{10000}\u{10ffff}"),
+            (r"\ud7ff\ue000\uffff", "\u{d7ff}\u{e000}\u{ffff}"),
+            // The first and last character of each length.
+            (
+                "\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}",
+                "\u{80}\u{7ff}\u{800}\u{ffff}\u{10000}\u{10ffff}",
+            ),
+            // Controls stay in what is no secret.
+            ("\u{7f}\u{85}\\u0000\\u0007", "\u{7f}\u{85}\0\u{7}"),
+        ] {
+            assert_eq!(text(json).as_deref(), Ok(plain), "{json:?}");
+        }
+        for json in [
+            r"\x",
+            r"\U0041",
+            r"\u12",
+            r"\u+123",
+            r"\u12g4",
+            r"\udc00",
+            r"\udfff",
+            r"\ud800",
+            r"\ud800x",
+            r"\ud800\n",
+            r"\ud800\u0041",
+            r"\ud800\ud800",
+            r"\ud800\ue000",
+            r"\ud800\udbff",
+            "\u{1}",
+            "\u{1f}",
+            "\n",
+        ] {
+            assert_eq!(text(json), Err(Bad::NotJson), "{json:?}");
+        }
     }
 
     #[test]
     fn secrets_go_into_secret_controls_dropped() {
-        let mut f = p(r#"{"secret":"hun\u0007ter\"2é","secrets":["a","",  "b c"]}"#).unwrap();
-        match f.take("secret") {
-            Some(Val::Secret(s)) => assert_eq!(s.expose(), "hunter\"2é".as_bytes()),
-            v => panic!("{v:?}"),
-        }
-        match f.take("secrets") {
-            Some(Val::Secrets(v)) => assert_eq!(
-                v.iter().map(|s| s.expose().to_vec()).collect::<Vec<_>>(),
-                [b"a".to_vec(), vec![], b"b c".to_vec()]
-            ),
-            v => panic!("{v:?}"),
-        }
-        let big = format!(r#"{{"secret":"{}"}}"#, "x".repeat(crate::secret::CAP + 1));
-        assert!(matches!(p(&big).unwrap().take("secret"), Some(Val::Over)));
-        let big = format!(
-            r#"{{"secrets":["a","{}","b"],"id":4}}"#,
-            "x".repeat(crate::secret::CAP + 1)
+        // autorewritten
+        assert_eq!(
+            secret(r#"hun\u0007ter\"2é"#).unwrap(),
+            "hunter\"2é".as_bytes()
         );
-        let mut f = p(&big).unwrap();
-        assert!(matches!(f.take("secrets"), Some(Val::Over)));
-        assert_eq!(f.int("id"), Some(4));
-        let fits = format!(r#"{{"secret":"{}"}}"#, "x".repeat(crate::secret::CAP));
-        assert!(p(&fits).is_ok());
+        assert_eq!(
+            secret("a\u{7f}b\u{85}c\\u009f\\n\\u0000d\u{a0}").unwrap(),
+            "abcd\u{a0}".as_bytes()
+        );
+        assert_eq!(secret(r"\ud83d\ude00€").unwrap(), "\u{1f600}€".as_bytes());
+
+        let mut f = p(r#"{"secrets":["a","",  "b\t c"]}"#).unwrap();
+        match f.take("secrets") {
+            Some(Val::Secrets(v)) => {
+                let all: Vec<&[u8]> = v.iter().map(Secret::expose).collect();
+                assert_eq!(all, [&b"a"[..], b"", b"b c"]);
+            }
+            v => panic!("{v:?}"),
+        }
     }
 
     #[test]
-    fn a_secrets_debug_shows_its_length_only() {
-        let f = p(r#"{"secret":"hunter2","secrets":["hunter2"]}"#).unwrap();
-        let d = format!("{f:?}");
-        assert!(!d.contains("hunter2") && d.contains("<7 bytes>"), "{d}");
+    fn a_secret_past_the_cap_is_over() {
+        // autorewritten
+        let full = "x".repeat(CAP);
+        let but_one = "x".repeat(CAP - 1);
+        assert_eq!(secret(&full).unwrap(), full.as_bytes());
+        assert_eq!(secret(&format!("{full}x")), None);
+        // Bytes count, not characters, and only of what is kept.
+        assert_eq!(secret(&"é".repeat(CAP / 2)).unwrap().len(), CAP);
+        assert_eq!(
+            secret(&format!("{full}\\n\u{7f}\u{85}")).unwrap(),
+            full.as_bytes()
+        );
+        // A character that doesn't fit whole ends it, though a later one would.
+        assert_eq!(secret(&format!("{but_one}é")), None);
+        assert_eq!(secret(&format!("{but_one}éx")), None);
+        assert_eq!(secret(&format!("{but_one}é\\n")), None);
+
+        // The rest of the line is still read.
+        reads(
+            &format!(r#"{{"secret":"{full}x","id":4}}"#),
+            r#"("secret", Over), ("id", Int(4))"#,
+        );
+        for secrets in [
+            format!(r#""a","{full}x","b""#),
+            format!(r#""{full}x""#),
+            format!(r#""{full}x","{full}x""#),
+        ] {
+            reads(
+                &format!(r#"{{"secrets":[{secrets}],"id":4}}"#),
+                r#"("secrets", Over), ("id", Int(4))"#,
+            );
+        }
+        reads(
+            &format!(r#"{{"secrets":["{full}","{full}"]}}"#),
+            r#"("secrets", Secrets(["<1024 bytes>", "<1024 bytes>"]))"#,
+        );
+        // And its faults win.
+        bad_field(&[
+            (&format!(r#"{{"secrets":["{full}x",1]}}"#), "secrets"),
+            (&format!(r#"{{"secret":"{full}x","secret":""}}"#), "secret"),
+        ]);
+        not_json(&[
+            &format!(r#"{{"secret":"{full}x"#),
+            &format!(r#"{{"secret":"{full}x\x"}}"#),
+            &format!(r#"{{"secret":"{full}x"}}x"#),
+            &format!(r#"{{"secrets":["{full}x",]}}"#),
+            &format!(r#"{{"secrets":["{full}x""#),
+        ]);
+    }
+
+    #[test]
+    fn debug_shows_a_secrets_length_only() {
+        // autorewritten
+        reads(
+            r#"{"id":3,"pick":null,"yes":true,"text":"a\"b","typed":["a"],"choices":[1,2],"secret":"hunter2","secrets":["hunter2","é"]}"#,
+            r#"("id", Int(3)), ("pick", Null), ("yes", Bool(true)), ("text", Str("a\"b")), ("typed", Arr([Str("a")])), ("choices", Arr([Int(1), Int(2)])), ("secret", Secret(<7 bytes>)), ("secrets", Secrets(["<7 bytes>", "<2 bytes>"]))"#,
+        );
+        // A value stays on its line in the long form too.
+        let f = p(r#"{"choices":[1,2],"secrets":["a"]}"#).unwrap();
+        let long = format!("{f:#?}");
+        assert!(long.contains(" Arr([Int(1), Int(2)]),\n"), "{long}");
+        assert!(long.contains(" Secrets([\"<1 bytes>\"]),\n"), "{long}");
+    }
+
+    #[test]
+    fn integers_are_i64s() {
+        // autorewritten
+        for n in [
+            "0",
+            "7",
+            "10",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ] {
+            assert_eq!(
+                p(&format!(r#"{{"id":{n}}}"#)).unwrap().int("id"),
+                n.parse().ok(),
+                "{n}"
+            );
+        }
+        assert_eq!(p(r#"{"id":-0}"#).unwrap().int("id"), Some(0));
+        // Told without looking further, so a cut line says the same.
+        for n in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "99999999999999999999",
+            "92233720368547758080",
+            "1.5",
+            "1e3",
+            "1E3",
+            "1.",
+            "1e",
+            "-0.0",
+            "99999999999999999999.5",
+        ] {
+            bad_field(&[
+                (&format!(r#"{{"id":{n}}}"#), "id"),
+                (&format!(r#"{{"id":{n}"#), "id"),
+                (&format!(r#"{{"id":[{n}]}}"#), "id"),
+            ]);
+        }
+        // Bad digits beat the fraction and the size.
+        for n in [
+            "-",
+            "- 1",
+            "+1",
+            "01",
+            "00",
+            "-01",
+            "01.5",
+            "-.5",
+            "0999999999999999999999",
+            "12x",
+        ] {
+            not_json(&[
+                &format!(r#"{{"id":{n}}}"#),
+                &format!(r#"{{"id":{n}"#),
+                &format!(r#"{{"id":[{n}]}}"#),
+            ]);
+        }
     }
 
     #[test]
     fn wrong_kinds_name_the_field() {
-        for (line, k) in [
-            (r#"{"id":1,"id":2}"#, "id"),
+        // autorewritten
+        bad_field(&[
             (r#"{"pick":[[1]]}"#, "pick"),
             (r#"{"pick":{}}"#, "pick"),
-            (r#"{"pick":1.5}"#, "pick"),
-            (r#"{"pick":1e3}"#, "pick"),
-            (r#"{"pick":99999999999999999999}"#, "pick"),
             (r#"{"choices":[1,"a"]}"#, "choices"),
             (r#"{"typed":["a",1]}"#, "typed"),
             (r#"{"typed":[true]}"#, "typed"),
+            (r#"{"typed":["a",null]}"#, "typed"),
             (r#"{"secret":1}"#, "secret"),
             (r#"{"secret":["a"]}"#, "secret"),
             (r#"{"secret":null}"#, "secret"),
             (r#"{"secrets":"a"}"#, "secrets"),
+            (r#"{"secrets":1}"#, "secrets"),
             (r#"{"secrets":[1]}"#, "secrets"),
-        ] {
-            assert_eq!(p(line).unwrap_err(), Bad::Field(k), "{line}");
+            (r#"{"secrets":["a",["b"]]}"#, "secrets"),
+        ]);
+        // The first byte tells; what follows isn't read.
+        let cases: [(&str, &str, &[&str]); 5] = [
+            ("pick", "", &["{"]),
+            ("typed", "[", &["{", "[", "tr", "f", "n"]),
+            ("secret", "", &["{", "[", "tru", "f", "n", "-", "01"]),
+            ("secrets", "", &["{", "\"", "tru", "f", "n", "-", "01"]),
+            ("secrets", "[", &["{", "[", "tru", "f", "n", "-", "01"]),
+        ];
+        for (key, open, wrong) in cases {
+            let start = format!(r#"{{"{key}":{open}"#);
+            for value in wrong {
+                bad_field(&[(&format!("{start}{value}"), key)]);
+            }
+            for value in ["", "+1", "True", "x", "}", ",", ":", "'"] {
+                not_json(&[&format!("{start}{value}")]);
+            }
         }
-        assert_eq!(
-            p("{\"id\":-9223372036854775808}").unwrap().int("id"),
-            Some(i64::MIN)
-        );
+        // The first item decides an array's kind.
+        bad_field(&[
+            (r#"{"choices":[1,"a"#, "choices"),
+            (r#"{"typed":["a",01"#, "typed"),
+            (r#"{"typed":["a",-"#, "typed"),
+        ]);
+    }
+
+    #[test]
+    fn a_known_key_comes_once() {
+        // autorewritten
+        bad_field(&[
+            (r#"{"id":1,"id":2}"#, "id"),
+            (r#"{"id":1,"n":2,"id":1}"#, "id"),
+            // Told before its value is looked at.
+            (r#"{"id":1,"id":"#, "id"),
+            (r#"{"id":1,"id" : }"#, "id"),
+            (r#"{"secret":"a","secret":1"#, "secret"),
+        ]);
+        not_json(&[r#"{"id":1,"id"}"#, r#"{"id":1,"id""#, r#"{"id":1,"id"#]);
+    }
+
+    #[test]
+    fn the_first_fault_wins() {
+        bad_field(&[
+            (r#"{"pick":{},"id":01}"#, "pick"),
+            (r#"{"n":1.5,"pick":{}"#, "n"),
+        ]);
+        not_json(&[r#"{"id":01,"pick":{}}"#, r#"{"x":{},"pick":{}}"#]);
+        // But the whole line's UTF-8 comes before all.
+        assert_eq!(parse(b"{\"id\":1.5}\xff").unwrap_err(), Bad::NotUtf8);
+        assert_eq!(parse(b"nonsense\xc3").unwrap_err(), Bad::NotUtf8);
     }
 
     #[test]
     fn what_isnt_this_json() {
-        for line in [
+        // autorewritten
+        not_json(&[
             "",
             " ",
             "[]",
             "null",
+            "\"id\"",
             "{",
+            "{ ",
             "}",
-            "{\"id\"}",
-            "{\"id\":}",
-            "{\"id\":1,}",
             "{,}",
-            "{\"id\":1}x",
-            "{\"id\":01}",
-            "{\"id\":-}",
-            "{\"text\":\"a}",
-            "{\"text\":\"\\x\"}",
-            "{\"text\":\"\\u12\"}",
-            "{\"text\":\"\\udc00\"}",
-            "{\"text\":\"\\ud800x\"}",
-            "{\"text\":\"\u{1}\"}",
-            "{\"x\":{}}",
-            "{\"x\":[[1]]}",
-            "{\"x\":1.}",
-            "{\"x\":tru}",
+            "{,\"id\":1}",
             "{'id':1}",
+            "{id:1}",
+            "{1:1}",
+            "{}{}",
+            "{},",
+            "{\"id\":1}x",
+            "{\"id\"}",
+            "{\"id\" 1}",
+            "{\"id\":}",
+            "{\"id\":",
+            "{\"id\":1",
+            "{\"id\":1,",
+            "{\"id\":1,}",
+            "{\"id\":1,,\"n\":2}",
             "{\"id\":1 \"n\":2}",
-        ] {
-            assert_eq!(p(line).unwrap_err(), Bad::NotJson, "{line:?}");
-        }
+            "{\"id\":1]",
+            "{\"id\":tru}",
+            "{\"id\":nul",
+            "{\"id\":nullx}",
+            "{\"id\":truefalse}",
+            "{\"id\":True}",
+            "{\"text\":\"a}",
+            "{\"text\":\"",
+            "{\"text\":\"\\",
+            "{\"text\":\"\\u",
+            "{\"text\":\"\\u004",
+            "{\"text\":\"\\ud800",
+            "{\"text\":\"\\ud800\\",
+            "{\"text\":\"\\ud800\\udc0",
+            "{\"typed\":[",
+            "{\"typed\":[}",
+            "{\"typed\":[,1]}",
+            "{\"typed\":[1,]}",
+            "{\"typed\":[1,",
+            "{\"typed\":[1 2]}",
+            "{\"typed\":[1}",
+            "{\"typed\":[\"a\"",
+            "{\"secrets\":[\"a\",]}",
+            "{\"secrets\":[\"a\" \"b\"]}",
+            "{\"secrets\":[\"a\"",
+        ]);
         assert_eq!(parse(b"{\"text\":\"\xff\"}").unwrap_err(), Bad::NotUtf8);
         assert_eq!(parse(b"{\"text\":\"\xc3\"}").unwrap_err(), Bad::NotUtf8);
+    }
+
+    #[test]
+    fn jsons_four_spaces_go_between_any_two_tokens() {
+        // autorewritten
+        let line = r#" { "id" : 1 , "typed" : [ "a" , "b" ] , "x" : [ 1 , 2 ] } "#;
+        for s in ["", " ", "\t", "\r", "\n", " \t\r\n "] {
+            reads(
+                &line.replace(' ', s),
+                r#"("id", Int(1)), ("typed", Arr([Str("a"), Str("b")]))"#,
+            );
+            reads(&format!("{s}{{{s}}}{s}"), "");
+            reads(
+                &format!(r#"{{"typed":[{s}],"x":[{s}]}}"#),
+                r#"("typed", Arr([]))"#,
+            );
+        }
+        // Form feed, vertical tab, NUL, a no-break space, a byte order mark.
+        for s in ["\u{c}", "\u{b}", "\0", "\u{a0}", "\u{feff}"] {
+            not_json(&[
+                &line.replace(' ', s),
+                &format!("{s}{{}}"),
+                &format!("{{{s}}}"),
+                &format!("{{}}{s}"),
+            ]);
+        }
     }
 
     #[test]

@@ -898,6 +898,18 @@ if [[ ${#REFORMAT[@]} -gt 0 && -s $HOLT_RUN/restore.globs ]]; then
         say "$left removed under what --reformat left out of the restore (restore.globs: btrfs snapshots and aliases), not differences"
     fi
 fi
+# A UFS's soft-updates journal: load leaves the backup's out of the restore and
+# newfs made a new one (holt's journal_paths), so the diff lists it as changed.
+# Only at the root of a UFS mounted there.
+if [[ -n $FREEBSD ]]; then
+    while IFS= read -r at; do
+        at=$(sed 's/\\040/ /g' <<<"${at#/mnt/bko-target}")
+        if grep -qxF -e "M    \"${at:+${at#/}/}.sujournal\"" "$ATTEMPT/diff.txt"; then
+            changes=$((changes - 1))
+            say "/${at:+${at#/}/}.sujournal is the new file system's own journal, not a difference"
+        fi
+    done < <(bsd_mounts | awk '$3 == "ufs" && ($2 == "/mnt/bko-target" || index($2, "/mnt/bko-target/") == 1) { print $2 }')
+fi
 # bko-holt load's mount points for a second ZFS boot environment
 # (/run/bko-be/NAME or POOL/NAME, holt's zfs_be BE_DIR), made on the restored
 # root, with the BE still mounted there until the close stage; the diff

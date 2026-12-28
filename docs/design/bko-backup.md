@@ -632,15 +632,20 @@ root).*  Where this section left it open:
   the words go off the screen (scroll-back too) before two are typed
   back, three tries, and the words typed back go off it after.
 - Hooks (step 10): built in BB9 (see "Hooks", Built (BB9)).
-- Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`
-  (a package's: `/usr/libexec/backotter/bko-backup run`),
+- Step 11: the service runs
+  `/usr/bin/env /usr/local/lib/backotter/bko-backup run`
+  (a package's: `/usr/bin/env /usr/libexec/backotter/bko-backup run`),
   the file `bundle::verify` checks, never the `/usr/local/sbin` link
   (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
   exit 4 counted a success: the timer tries again; `KillMode=mixed`,
   `TimeoutStopSec` from the hooks, since BB9's review: see "Hooks"), the
   timer daily,
   `Persistent=true`, spread over an hour; it must be active and listed
-  after `enable --now`.  Without systemd, `/etc/cron.d/bko-backup` at a
+  after `enable --now`.  Env is there because SELinux would otherwise keep
+  a run from `/usr/local/lib` in systemd's own domain and refuse it the
+  disks (distribution.md, "Built (DI1)"); `SyslogIdentifier=bko-backup`
+  keeps that name on the journal's lines.  Without systemd,
+  `/etc/cron.d/bko-backup` at a
   random minute and hour, the job's output to `logger -t bko-backup`
   where there is one; dcron (told by its program: "dillon's cron daemon",
   `cron.update`) reads that folder's lines without a user field and

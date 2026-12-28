@@ -316,8 +316,9 @@ fn outcome(layout: &Value, asked: bool, written: bool) -> (u8, bool) {
     (exit(lacking || accept::wanting(layout)), ready && !lacking)
 }
 
-/// The exit status of a run that came to its end.  OPEN: there is nothing for
-/// `load` yet, and whoever goes by the status must not go on.
+/// The exit status of a run that came to its end.  OPEN: the user's yes or the
+/// file is wanting, and whoever goes by the status must not go on, even where
+/// `load` would take the file.
 fn exit(open: bool) -> u8 {
     if open { EXIT_INCOMPLETE } else { EXIT_OK }
 }
@@ -879,10 +880,9 @@ blank, bko-holt says so and wants --erase with its name too.
         let on = |v: &Value| {
             let got = steps(v, Path::new("a"), &[], false);
             assert!(!got.contains("firmware"), "{got}");
-            let (_, on) = got
-                .split_once("and writes GRUB to the start of\n      ")
-                .unwrap();
-            on.lines().next().unwrap().to_string()
+            let does = "\n      makes the initramfs and GRUB's menu there, and writes GRUB to the start of\n      ";
+            let (_, on) = got.split_once(does).expect(&got);
+            on.split_once('\n').unwrap().0.to_string()
         };
         assert_eq!(on(&made(&deb(), &[])), "TARGET");
         let mut v = two_disks();

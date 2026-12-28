@@ -26,8 +26,8 @@ pub enum Abi {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Slice0 {
     pub abi: Abi,
-    /// Absolute, and otherwise as it stands there: one below `/dev` is an
-    /// image's.
+    /// As it stands there, up to its first NUL.  It is absolute; nothing else
+    /// about it is checked here.  One below `/dev` is an image's.
     pub name: Vec<u8>,
     /// `None`: Mondo has none (an NTFS image, or `md5sum` failed).
     pub md5: Option<[u8; 16]>,

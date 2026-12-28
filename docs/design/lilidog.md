@@ -1,9 +1,61 @@
-# Lilidog Linux: should BackOtter support it?
+# Lilidog Linux in bko-holt
 
-Study of 2026-12-28. No code was written, no image was downloaded, and nothing
-was run. The user hasn't decided to support Lilidog.
+**The user decided on 2026-12-28 to support Lilidog, all four editions**, each
+by its own ID, on branch `os/lilidog` cut from `origin/main`
+(docs/os-branches.md). The user also approved the download of the four images.
+"Status" says how far the work is. The sections after it are the study of the
+same day that led to the decision; it recommended Lilidog alone.
 
-## In short
+## Status
+
+| Gate step | State |
+|---|---|
+| Design document | This file |
+| Images | Four, release 26.12.08, on Cinqcent in `/bkoscratch/rebuild-inputs/lilidog-26.12.08`. See "The images" |
+| `bko-holt`'s rows, tests and scenario; review | In work |
+| Private guests (the rehearsal), HoltTest1, restore comparison | Not started. The user asked for a pause before this step |
+| BackShot1 on a laptop | Not started. Needs the user's word and a named laptop |
+| Row in bs1-all.md, memory note | Not started |
+
+### The images
+
+They come from https://sourceforge.net/projects/lilidog/files/Releases/. There
+is no signature. The MD5 sums are the ones in SourceForge's RSS feed for that
+folder: they show that a download is intact, not who made the image.
+
+| Image | Bytes | MD5 |
+|---|---|---|
+| `Lilidog-Trixie-26.12.08-amd64.hybrid.iso` | 2174648320 | `5f1e9677d8aa8dba03d1b07ff143b544` |
+| `Beardog-Trixie-26.12.08-amd64.hybrid.iso` | 1884717056 | `1f6cc6ff574426cf8db83f22d521bc60` |
+| `Waydog-Trixie-26.12.08-amd64.hybrid.iso` | 1942355968 | `4c4934ac6565d72dc3582e3b3a3b80bb` |
+| `Waydog-Trixie-Noctalia-26.12.08-amd64.hybrid.iso` | 1962934272 | `06e5e53177ff43cc2fcd9ae5b748b0ab` |
+
+Read from the images' own files, without starting them (2026-12-28):
+
+- **os-release** is `/usr/lib/os-release`, with Debian's moved aside to
+  `/usr/lib/os-release.debian` by `dpkg-divert`. So the build hook works,
+  despite its wrong first line.
+
+  | Edition | `ID` | `NAME` | `VERSION_ID` |
+  |---|---|---|---|
+  | Lilidog | `Lilidog` | `Lilidog GNU/Linux` | 13 |
+  | Beardog | `Beardog` | `Beardog GNU/Linux` | 13 |
+  | Waydog | `waydog` | `Waydog GNU/Linux` | 13 |
+  | Waydog Noctalia | `waydog` | `Waydog Noctalia GNU/Linux` | 13 |
+
+  All four say `ID_LIKE="debian"`. The two Waydogs can't be told apart by ID,
+  so one row takes both.
+- **Packages** (Lilidog): kernel 6.12.121-1, systemd 257.13-1~deb13u1,
+  initramfs-tools 0.148.4, cryptsetup 2:2.7.5-2 with `cryptsetup-initramfs`,
+  grub-common 2.12-9+deb13u4. Plymouth isn't there.
+- **The installer** is Debian's: `/install/vmlinuz` and `/install/initrd.gz`,
+  with live-installer 58, grub-installer 1.212, partman-auto-lvm 103 and
+  partman-auto-crypto 38.
+- **The image's own package pool** has what the installer adds: grub-efi-amd64
+  and its signed GRUB, shim-signed 16.1, lvm2, cryptsetup and mdadm. It has no
+  openssh-server.
+
+## The study in short
 
 - **What it is:** Debian 13 (trixie) with an Openbox desktop. One person makes
   it. Debian's own installer installs it.
@@ -25,8 +77,9 @@ source, https://github.com/sleekmason/Lilidog-Trixie at commit `b3c4fffa6`
 (2026-12-27). Paths are in that repository. `SKEL` stands for
 `config/includes.chroot_after_packages`.
 
-What the build source says was not checked against a published image. Facts
-that only an image or an install can show are under "Not confirmed".
+What the build source says was not checked against a published image, except
+where "The images" says so. Facts that only an install can show are under "Not
+confirmed".
 
 ### The project
 
@@ -133,21 +186,21 @@ What that means for the disk:
   Cryptsetup and related packages?"). Someone with an encrypted disk who says
   yes breaks their own boot. A restore can't fix that.
 - **The os-release hook's first line is wrong:** `/#!/bin/sh`. The shell most
-  likely ignores it and carries on. If not, a new image still says `debian`.
-  Only an image can show which.
+  ignores it and carries on: the 26.12.08 images have the new os-release.
 - **`lilidog.org` is no longer the project's site.** It is a dog-care blog now.
   The Debian 12 edition's os-release and an older README still link to it.
 
 ### Not confirmed
 
-1. The os-release of the 26.12.08 image and of an installed system.
+1. The os-release of an installed system. (The four images' own is confirmed:
+   see "The images".)
 2. The ESP directory, and whether shim is really installed.
 3. The installer's default partition sizes in trixie, and whether it makes a
    separate `/boot`. Its development version now does.
 4. Whether `base-files` updates really renamed older installs.
 5. The DistroWatch rank. The site refused our request (HTTP 403).
-6. The image's checksum. SourceForge shows one, but it wasn't in the text we
-   got. The project publishes no checksum file and no signature in its files.
+6. Who made the image. SourceForge gives an MD5 sum (see "The images"), but
+   the project publishes no checksum file and no signature.
 7. The size of an installed system. The review says 10 GB of disk at least.
 
 ## 2. What `bko-holt` does with it today
@@ -298,6 +351,10 @@ avoid.
    "ready to merge".
 
 ## 6. Decisions for the user
+
+Answered on 2026-12-28: 1 yes; 2 yes; 3 yes for the farm, as an answer to 2 that
+named the missing signature, and not asked yet for a laptop; 4 all of them. Open:
+5 and 6.
 
 1. **Support Lilidog or not?** Recommended: yes, by approach C, at low
    priority.

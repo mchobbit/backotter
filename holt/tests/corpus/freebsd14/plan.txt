@@ -5,6 +5,13 @@
 #   vtbd0 (16 GiB) -> /dev/sdq
 
 # ---- partition ----
+# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)
+# vtbd0p2: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=2048 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=4194304 count=2048 conv=fsync
+# vtbd0p3: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=4196352 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=33550336 count=2048 conv=fsync
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
 sh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'
 gpart show sdq
@@ -68,7 +75,7 @@ bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # ---- close ----
 # everything under the target, deepest first
 sh -c 'mount -p | awk '\''{ print $2 }'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
-zpool export zroot
+sh -c 'zpool list -H -o name zroot >/dev/null 2>&1 || { echo '\''zroot: not imported, nothing to export'\''; exit 0; }; zpool export zroot'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status pool zroot

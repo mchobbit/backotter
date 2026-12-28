@@ -334,6 +334,15 @@
   "[vfat] metadata of the directories above the backed-up path": "both tools' snapshots, 4 directions: up1, up1/up2 and /mnt/src restored exactly (owner 1234:5678, 0710/1755, label, xattrs, ACL, times); FAT's root directory (.) has no times (0): restored as a dir...",
   "[vfat] security.selinux (the mount's label) on a FAT restore target": "not settable on FAT: warnings, exit 0, as documented: restic->restic 1 warnings (exit 0), rustic->rustic 1 warnings (exit 0), restic->rustic 1 warnings (exit 0), rustic->restic 1 warnings (exit 0)"
  },
+ "kinoite45": {
+  "[btrfs] birth times (statx btime on btrfs)": "carried from kinoite44, not run yet: Linux can't set a birth time on btrfs, so neither tool keeps one (restic BACKOTTER.md, unix.birthtime)",
+  "[btrfs] ostree hardlinked symlink objects (repository + both deployments)": "carried from kinoite44, not run yet: both tools relink regular files only, so each of ostree's hardlinked symlink objects comes back as its own symlink with the same target, mode, owner, times and label; accepted (docs/design/bazzite.md). HoltTest1 p3k2 set the same symlinks aside on Kinoite 45 (docs/design/bazzite45-aurora.md, What P3 found)",
+  "[btrfs] project IDs (and P inheritance)": "carried from kinoite44, not run yet: btrfs has no project IDs (chattr -p is refused); not applicable",
+  "[btrfs] restore onto fstab's compress=zstd:1 (as bko-holt load mounts /)": "carried from kinoite44, not run yet: btrfs itself marks some files FS_NOCOMP_FL (0x400) when they are written under compress=; not a tool's doing, and harmless. Which files depends on the kernel, so Kinoite 45's may mark none",
+  "[vfat] birth times (statx btime on vfat)": "carried from kinoite44, not run yet: Linux can't set a birth time on FAT, so neither tool keeps one (restic BACKOTTER.md, unix.birthtime); FAT's creation time is Linux's ctime, which no one sets",
+  "[vfat] metadata of the directories above the backed-up path": "carried from kinoite44, not run yet: FAT's root directory has no times (0), so restored as a directory on FAT it gets FAT's earliest; the directories above are otherwise restored exactly",
+  "[vfat] security.selinux (the mount's label) on a FAT restore target": "carried from kinoite44, not run yet: a FAT file system takes no label of its own, so each restore warns for it and exits 0"
+ },
  "leap16": {
   "[btrfs] project IDs (and P inheritance)": "btrfs takes no project ID (chattr -p fails: btrfs has none): fixture: skipped: chattr -p 42 /mnt/btrfs-src/up1/up2/tree/projid-file",
   "[btrfs] an inode without security.selinux (a new btrfs subvolume's root": "btrfs labels none): ['up1/up2/tree/subvol']: every restore labels it (the kernel labels each new inode under SELinux; removing security.selinux is refused, EACCES); judged under 'exit 0 without war...",

@@ -85,6 +85,12 @@ fn unmade(stack: &[Provider<'_>]) -> Option<String> {
                 let on = stack.get(i + 1).map_or("the disk", |x| x.name);
                 return Some(format!("a partition of the BSD disklabel on {on}"));
             }
+            // (Tables that load doesn't write: APPLE, BSD64.)
+            "PART" if !matches!(p.scheme, Some("GPT" | "MBR" | "EBR") | None) => {
+                let on = stack.get(i + 1).map_or("the disk", |x| x.name);
+                let table = p.scheme.unwrap_or_default();
+                return Some(format!("a partition of the {table} partition table on {on}"));
+            }
             _ => return None,
         };
         Some(if i == 0 {
@@ -634,6 +640,9 @@ mod tests {
             "{w:?}"
         );
         assert!(w[1].starts_with("/old is mounted from /dev/vtbd3a, a partition of the BSD disklabel on vtbd3: bko-holt load doesn't make that again; "), "{w:?}");
+        let apm = "0 DISK vtbd1 314572800 512 hd 16 sc 63\n1 PART vtbd1s2 314563584 512 i 1 o 9216 ty freebsd-ufs xs APPLE xt FreeBSD-UFS\n";
+        let (w, _) = warned("/dev/vtbd1s2 /a ufs rw 2 2\n", Some(apm));
+        assert!(w[0].starts_with("/a is mounted from /dev/vtbd1s2, a partition of the APPLE partition table on vtbd1: "), "{w:?}");
     }
 
     /// Bsd-night U, j18: a UFS on a ZFS volume isn't refused here; one on a

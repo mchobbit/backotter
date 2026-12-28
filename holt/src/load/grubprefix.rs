@@ -166,71 +166,75 @@ fn module_prefix(
     Ok(None)
 }
 
-// GRUB's i386-pc core.img (include/grub/offsets.h): diskboot.img's sector,
-// then lzma_decompress.img, whose header has these fields; the kernel and
-// modules after it, LZMA-compressed; then the Reed-Solomon redundancy.
+// GRUB's i386-pc core.img (include/grub/offsets.h): diskboot.img's sector;
+// lzma_decompress.img, whose header has the three fields below; the kernel
+// and modules, LZMA-compressed; then the Reed-Solomon redundancy.
 const CORE_DISKBOOT: usize = 512;
 const CORE_COMPRESSED_SIZE: usize = 0x08;
 const CORE_UNCOMPRESSED_SIZE: usize = 0x0c;
 const CORE_RS_REDUNDANCY: usize = 0x10;
+/// The least there is of `lzma_decompress.img`: its header.
+const CORE_HEADER: usize = 0x20;
+/// The most a core.img may decode to: the decoder reserves what the header
+/// says before it has seen a byte.
 const MAX_CORE: usize = 16 << 20;
 
 /// The prefix of GRUB's i386-pc core.img B (what grub-install wrote to
-/// /boot/grub/i386-pc/core.img and the BIOS boot partition): its kernel and
-/// modules are LZMA-compressed (lc=3 lp=0 pb=2, grub-mkimage's), so they
-/// are decoded (lzma.rs) and the module info sought in them ("mimg" with
-/// the 32-bit layout, ending within them: the kernel's code holds the magic
-/// too).  The compressed part starts at the file's end less its size and
-/// the redundancy, so B must be the whole file.  Ok(None): decoded, and no
-/// prefix module.  Err: B isn't such a core.img.
+/// /boot/grub/i386-pc/core.img and the BIOS boot partition).  Its kernel and
+/// modules are LZMA-compressed (lc=3 lp=0 pb=2, grub-mkimage's), so they are
+/// decoded (lzma.rs) and the module info is sought in them.  The compressed
+/// part is found from the file's end, less the redundancy and its own size,
+/// so B must be the whole file.  Ok(None): decoded, and no prefix module.
+/// Err: B isn't such a core.img.
 pub fn core_prefix(b: &[u8]) -> Result<Option<String>, String> {
-    let h = CORE_DISKBOOT;
-    let (Some(comp), Some(unc), Some(red)) = (
-        u32_at(b, h + CORE_COMPRESSED_SIZE),
-        u32_at(b, h + CORE_UNCOMPRESSED_SIZE),
-        u32_at(b, h + CORE_RS_REDUNDANCY),
+    // autorewritten
+    let field = |at| u32_at(b, CORE_DISKBOOT + at).map(|x| x as usize);
+    let (Some(compressed), Some(uncompressed), Some(redundancy)) = (
+        field(CORE_COMPRESSED_SIZE),
+        field(CORE_UNCOMPRESSED_SIZE),
+        field(CORE_RS_REDUNDANCY),
     ) else {
         return Err(format!(
             "{} bytes: too short for a GRUB i386-pc core.img",
             b.len()
         ));
     };
-    let (comp, unc, red) = (comp as usize, unc as usize, red as usize);
     let start = b
         .len()
-        .checked_sub(comp)
-        .and_then(|x| x.checked_sub(red))
-        .filter(|s| *s >= h + 0x20 && comp > 0 && unc > 0 && unc <= MAX_CORE);
+        .checked_sub(redundancy)
+        .and_then(|end| end.checked_sub(compressed))
+        .filter(|start| *start >= CORE_DISKBOOT + CORE_HEADER)
+        .filter(|_| compressed > 0 && (1..=MAX_CORE).contains(&uncompressed));
     let Some(start) = start else {
         return Err(format!(
-            "not a GRUB i386-pc core.img: its header's sizes (compressed {comp}, uncompressed {unc}, redundancy {red}) don't fit its {} bytes",
+            "not a GRUB i386-pc core.img: its header's sizes (compressed {compressed}, uncompressed {uncompressed}, redundancy {redundancy}) don't fit its {} bytes",
             b.len()
         ));
     };
-    let out = crate::lzma::decode(&b[start..start + comp], 3, 0, 2, unc)
+    let decoded = crate::lzma::decode(&b[start..start + compressed], 3, 0, 2, uncompressed)
         .map_err(|e| format!("its compressed kernel and modules: {e}"))?;
-    let mut i = 0;
-    while let Some(k) = out
-        .get(i..)
-        .and_then(|r| r.windows(4).position(|w| w == MAGIC.to_le_bytes()))
-    {
-        let at = i + k;
-        i = at + 1;
-        let (Some(off), Some(size)) = (u32_at(&out, at + 4), u32_at(&out, at + 8)) else {
-            continue;
-        };
-        let (off, size) = (off as usize, size as usize);
-        let Some(end) = at
-            .checked_add(size)
-            .filter(|e| *e <= out.len() && off >= 12 && off <= size)
-        else {
-            continue;
-        };
-        if let Ok(Some((_, _, p))) = module_prefix(&out, at + off, end) {
-            return Ok(Some(p));
-        }
+    // The kernel's code holds the magic too: the first that leads to a
+    // prefix is the module info's.
+    Ok(decoded
+        .windows(4)
+        .enumerate()
+        .filter(|(_, four)| *four == MAGIC.to_le_bytes())
+        .find_map(|(at, _)| prefix_from_info(&decoded, at)))
+}
+
+/// The prefix that the module info whose magic is at INFO in DECODED leads
+/// to (the 32-bit form, as in every i386-pc GRUB).  None when it is no module
+/// info (its modules start after its own 12 bytes and end within DECODED),
+/// or its modules are broken or have no prefix.
+fn prefix_from_info(decoded: &[u8], info: usize) -> Option<String> {
+    let offset = u32_at(decoded, info + 4)? as usize;
+    let size = u32_at(decoded, info + 8)? as usize;
+    let end = info.checked_add(size).filter(|end| *end <= decoded.len())?;
+    if !(12..=size).contains(&offset) {
+        return None;
     }
-    Ok(None)
+    let (_, _, prefix) = module_prefix(decoded, info + offset, end).ok()??;
+    Some(prefix)
 }
 
 /// The partition PREFIX names by number ("gpt3" of "(,gpt3)/@/boot/grub"),

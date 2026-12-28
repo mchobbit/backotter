@@ -25504,6 +25504,31 @@ fn a_pools_user_properties_are_set_once_it_is_made() {
     assert!(create < set, "{w}");
 }
 
+/// BSD night Z's n68: MidnightBSD's OpenZFS 2.1 calls xattr=dir "on", and the
+/// rescue system's 2.4 takes "on" for `sa`: the dataset came back so.
+#[test]
+fn xattr_on_is_attributes_in_directories() {
+    let v = freebsd_zfs_with(&[], &[("zroot/on", &[], &[("xattr", "on")]), ("zroot/sa", &[], &[("xattr", "sa")]), ("zroot/off", &[], &[("xattr", "off")])]);
+    let f = words(&freebsd_plan(&v), Stage::Format);
+    for (ds, want) in [("zroot/on", "xattr=dir"), ("zroot/sa", "xattr=sa"), ("zroot/off", "xattr=off")] {
+        let l = f.lines().find(|l| l.starts_with("zfs create") && l.ends_with(ds)).unwrap_or_else(|| panic!("{ds}: {f}"));
+        assert!(l.contains(want), "{l}");
+    }
+}
+
+/// BSD night Z's w70: a disk that a `zpool replace` or `zpool detach` took out
+/// of a pool keeps its label, and close looked for the pool there: "the disks
+/// don't show it done: not done (not made: /dev/vtbd3)", with all restored.
+#[test]
+fn a_disk_that_left_its_pool_is_not_looked_for() {
+    let b = pool_with_vdevs(&leaf3("vda"), None);
+    assert_eq!(b.zfs_set_aside, ["vdb3"]);
+    assert!(b.notes.iter().any(|n| n.starts_with("ZFS pool rpool: vdb3 still had its label, but was no longer in it")), "{:?}", b.notes);
+    let both = format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}"#, leaf3("vda"), leaf3("vdb"));
+    let b = pool_with_vdevs(&both, None);
+    assert!(b.zfs_set_aside.is_empty() && !b.notes.iter().any(|n| n.contains("still had its label")), "{:?}", b.notes);
+}
+
 /// No mount of the source leads out of the target.
 #[test]
 fn a_freebsd_mount_with_a_dotdot_is_refused() {

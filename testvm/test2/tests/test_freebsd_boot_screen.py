@@ -89,11 +89,25 @@ class Art(unittest.TestCase):
                 self.assertIn(words, r.stderr)
 
     def test_without_hello_it_says_what_it_needs(self):
+        # A copy of the script: the real one has Hello beside it, and would draw into this checkout.
         with tempfile.TemporaryDirectory() as t:
-            r = subprocess.run([sys.executable, str(ART), "--hello", t], capture_output=True, text=True)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("--hello DIR", r.stderr)
-            self.assertNotIn("Traceback", r.stderr)
+            art, empty = Path(t, "stick", "art"), Path(t, "empty")
+            art.mkdir(parents=True)
+            empty.mkdir()
+            shutil.copy(ART, art)
+
+            def refuses(where, *args):
+                r = subprocess.run([sys.executable, str(art / ART.name), *args], capture_output=True, text=True)
+                self.assertNotEqual(r.returncode, 0)
+                self.assertIn(f"there is no hello.py in {where}.", r.stderr)
+                self.assertIn("--hello DIR", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertFalse(Path(t, "stick", "freebsd").exists())
+            refuses(os.path.abspath(art))
+            refuses(empty, "--hello", str(empty))
+            # The hello.py beside the script doesn't stand in for the one that DIR lacks.
+            (art / "hello.py").write_text("")
+            refuses(empty, "--hello", str(empty))
         self.assertEqual(MAKE.check(), [])
 
     def test_pictures_are_what_the_loader_can_draw(self):

@@ -41,19 +41,27 @@ pub(crate) const NO_SNAP: &str = concat!(
     r#" t=$(cd -P "$3" && pwd -P) || exit 1; u=$(cd -P "$1" 2>/dev/null && pwd -P) || exit 0; { [ -d "$u"/.snap ] && [ ! -L "$u"/.snap ]; } || exit 0; case $u/ in "$t"/*) ;; *) echo "warning: ${1#"$3"} leads out of the restored system while load runs (to $u): its .snap is left as it is" >&2; exit 0 ;; esac; [ -z "$(ls -A "$u"/.snap)" ] || { echo "warning: $(seen "$u"/.snap) has something in it, so it stays as the backup has it, though the source had no .snap when its layout was dumped. If you don't need it, delete it on the restored system" >&2; exit 0; }; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; trap '' HUP INT QUIT TERM; unheld "$u" gone "$u" "$2""#
 );
 
-/// `geli::backup_script`'s part that writes: in the folder `$b`, from the directory `$d`.
+/// `geli::backup_script`'s functions: in the folder `$b`, from the directory `$d`.
 ///
-/// `wr I NEW` writes backup I to NEW, `same OCTAL NEW` gives that an old backup's flags,
-/// `del OLD` deletes a backup that has another name now, and `kept COMMAND...` keeps the times of `$b` where its flags had to go
-/// for COMMAND (`unheld "$b" kept ...`): then all of it is as on the source.  `left OLD`
-/// says what to do about one that is still there.
+/// `mark` writes the record in RAM (`$c`), and `keep` the one in the folder, of `$salt` and
+/// what `had` prints; `back` gives the folder its times and flags as `$c` has them, and ends that.
+/// `both OCTAL FILE` is OCTAL with FILE's flags too, `same OCTAL FILE` gives FILE those,
+/// and `bare FILE` takes off what stops a write.
+///
+/// `take I OCTAL NEW TMP OLD...`: one of OLD has backup I written in it and is TMP then,
+/// or stays where it is NEW already; the others are deleted.  `put I OCTAL NEW TMP MOVED`:
+/// that gets its name NEW and its flags, or, not MOVED, is written in place.
+///
+/// `del OLD` deletes a backup, `left OLD` says what to do about one that is still there, and
+/// `rest I NOW OLD` that the old metadata has another name, before `del` (NOW: where the
+/// new is).
 ///
 /// `inside FILE`: whether FILE is no link, or one that leads to something in the target
 /// `$t`; `ours FILE` also that it is a file.  Nothing else is written, deleted or given
 /// flags: an absolute link leads into the rescue system here.  `away` and `stay` say it.
 pub(crate) const GELI_WRITE: &str = concat!(
     unheld!(),
-    r#" kept() { [ -z "$held" ] || touch -r "$b" "$d"/times; "${@}"; r=$?; [ -z "$held" ] || touch -r "$d"/times "$b" || echo "warning: $(seen "$b"): its times aren't the source's" >&2; return $r; }; put() { cat "$d/$1" > "$2"; }; wr() { if [ -e "$2" ]; then unheld "$2" put "$1" "$2"; else unheld "$b" kept put "$1" "$2"; fi; }; octal() { stat -L -f %Of "$1" 2>/dev/null; }; same() { [ -z "$1" ] || [ $(((0$1 ^ 0$(octal "$2")) & ~0x800)) = 0 ] || chflags "$1" "$2" || echo "warning: $(seen "$2") couldn't be given the flags of the source's GELI metadata backup, which had another name. On the restored system, run: chflags $1 $(seen "$2")" >&2; }; rmold() { rm -f "$1" 2>"$d"/why; }; inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; }; ours() { [ -f "$1" ] && inside "$1"; }; away() { inside "$1" || echo "warning: $(seen "$1") is a link that leads out of the restored system while load runs, or to nothing: it is left as it is. If it is a GELI metadata backup, it is an old provider's: never give it to geli restore, or the new provider would be lost. On the restored system, delete it, or write it again: geli backup PROVIDER $(seen "$1") (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)" >&2; }; stay() { echo "warning: the new GELI metadata backup of $1 couldn't be written in $(seen "$b"), as its name there is such a link. Any other backup of it there is the old provider's: never give it to geli restore" >&2; }; gone() { stops=0x160016; if [ -L "$1" ]; then rm -f "$1" 2>"$d"/why; else unheld "$1" rmold "$1"; fi; }; there() { { [ -f "$1" ] || [ -L "$1" ]; } && inside "$1"; }; del() { ! there "$1" || { unheld "$b" kept gone "$1"; ! there "$1" || left "$1" >&2; }; }; left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); c="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { c="chflags $off $n && $c"; w=1; }; ! has "$b" $stops || { c="chflags $off $(seen "$b") && $c; chflags $(stat -L -f %Sf "$b") $(seen "$b")"; w=1; }; [ -z "$w" ] || c="$c (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $c"; };"#
+    r#" octal() { stat -L -f %Of "$1" 2>/dev/null; }; both() { printf %o $((0$1 | 0$(octal "$2"))); }; same() { [ -z "$1" ] || [ $(((0$1 ^ 0$(octal "$2")) & ~0x800)) = 0 ] || chflags "$1" "$2" || echo "warning: $(seen "$2") couldn't be given its flags from the source. On the restored system, run: chflags $1 $(seen "$2")" >&2; }; bare() { ! has "$1" $stops || chflags $off "$1" 2>/dev/null || unheld "$1" true; }; mark() { echo "$k $id" > "$c".new && touch -r "${a:-$b}" "$c".new && mv -f "$c".new "$c"; }; keep() { h="$b"/.bko-had; rm -f "$h".new && { echo "$salt"; had; } > "$h".new && { [ -z "$k" ] || touch -r "$c" "$h".new; } && mv -f "$h".new "$h" && sync; }; back() { has "$b" $stops || touch -r "$c" "$b" || echo "warning: $(seen "$b"): its times aren't the source's" >&2; same "$k" "$b"; rm -f "$c"; }; inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; }; ours() { [ -f "$1" ] && inside "$1"; }; away() { inside "$1" || echo "warning: $(seen "$1") is a link that leads out of the restored system while load runs, or to nothing: it is left as it is. If it is a GELI metadata backup, it is an old provider's: never give it to geli restore, or the new provider would be lost. On the restored system, delete it, or write it again: geli backup PROVIDER $(seen "$1") (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)" >&2; }; stay() { echo "warning: the new GELI metadata backup of $1 couldn't be written in $(seen "$b"), as its name there is such a link. Any other backup of it there is the old provider's: never give it to geli restore" >&2; }; is() { [ -e "$1" ] || [ -L "$1" ]; }; wr() { ! is "$2" || bare "$2"; cat "$d/$1" > "$2"; }; rmold() { rm -f "$1" 2>"$d"/why; }; gone() ( stops=0x160016; if [ -L "$1" ]; then rmold "$1"; else unheld "$1" rmold "$1"; fi ); del() { gone "$1"; ! is "$1" || left "$1" >&2; }; rest() { if [ ! -e "$3" ]; then :; elif [ -L "$3" ]; then x=$(realpath "$3"); cmp -s "$d/$1" "$x" || echo "warning: $(seen "$3") was a link to $(seen "$x"), which still is an old provider's GELI metadata backup. Never give that to geli restore: the new provider would be lost" >&2; elif [ ! "$3" -ef "$2" ] && [ "$(stat -f %l "$3")" -gt 1 ]; then echo "warning: $(seen "$3"), an old provider's GELI metadata backup, has another name too (inode $(stat -f %i "$3"), flags $(octal "$3")), which stays, without those flags. Never give that to geli restore: the new provider would be lost" >&2; fi; }; take() { i=$1; w=$2; new=$3; tmp=$4; shift 4; y=; if is "$tmp"; then y=$tmp; else n=; for z; do [ "$z" != "$new" ] || n=$new; done; for z in "$n" "${@}"; do [ -n "$y" ] || [ -L "$z" ] || [ ! -f "$z" ] || y=$z; done; for z in "$n" "${@}"; do [ -n "$y" ] || [ ! -f "$z" ] || y=$z; done; [ -z "$y" ] || [ "$y" = "$new" ] || { (stops=0x160016; [ -L "$y" ] || bare "$y"; mv -f "$y" "$tmp" 2>"$d"/why) && y=$tmp || y=; }; fi; [ -n "$y" ] && [ "$y" = "$new" ] || { y=$tmp; wr "$i" "$y" || { same "$w" "$y"; return 1; }; }; for z; do [ "$z" = "$y" ] || ! is "$z" || { rest "$i" "$y" "$z"; del "$z"; }; done; [ ! -L "$y" ] || [ -e "$y" ] || { rm -f "$y" && wr "$i" "$y"; }; }; put() { if is "$4"; then [ -L "$3" ] || ! is "$3" || (stops=0x160016; bare "$3"); mv -f "$4" "$3" || return 1; fi; y=0; { [ -n "$5" ] && cmp -s "$d/$1" "$3"; } || wr "$1" "$3" || y=1; ! is "$3" || same "$2" "$3"; return $y; }; left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); x="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { x="chflags $off $n && $x"; w=1; }; [ $((0$k & $stops)) = 0 ] || { x="chflags $off $(seen "$b") && $x; chflags $k $(seen "$b")"; w=1; }; [ -z "$w" ] || x="$x (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $x"; };"#
 );
 
 #[cfg(test)]
@@ -69,18 +77,21 @@ pub(crate) mod tests {
         pub(crate) root: PathBuf,
     }
 
-    /// `n PATH` is the file with PATH's flags (octal), `on PATH MASK` whether it has one
+    /// `n PATH` is the file with PATH's flags (octal), which go with the file and not with
+    /// its name (its inode, and when that was made), `on PATH MASK` whether it has one
     /// of MASK's, and `no PATH` what a tool then says.
-    const COMMON: &str = r#"n() { echo "$FLAGS/$(echo "$1" | tr / _)"; }
-of() { x=$(n "$1"); [ -f "$x" ] && sed '' "$x" || echo 0; }
+    const COMMON: &str = r#"n() { echo "$FLAGS/$(/usr/bin/stat -L -c %i_%.9W "$1" 2>/dev/null)"; }
+end() { [ -L "$1" ] || [ ! -f "$1" ] || [ "$(/usr/bin/stat -c %h "$1")" != 1 ] || /bin/rm -f "$(n "$1")"; }
+of() { x=$(n "$1"); y=0; [ ! -f "$x" ] || read -r y <"$x"; echo "$y"; }
 on() { [ $((0$(of "$1") & $2)) != 0 ]; }
 no() { echo "${0##*/}: $1: Operation not permitted" >&2; exit 1; }
 "#;
     // (A write that a flag stops, the mode stops here.)
-    const FAKES: [(&str, &str); 8] = [
+    const FAKES: [(&str, &str); 9] = [
         (
             "stat",
-            r#"[ "$1 $2" = "-L -f" ] && [ -e "$4" ] || exit 1
+            r#"case "$1 $2" in "-f %l") exec /usr/bin/stat -c %h "$3" ;; "-f %i") exec /usr/bin/stat -c %i "$3" ;; esac
+[ "$1 $2" = "-L -f" ] && [ -e "$4" ] || exit 1
 case $3 in %Of) of "$4" ;; %Sf) s=; for x in 0x20000:schg 2:uchg 0x40000:sappnd 4:uappnd 0x100000:sunlnk 0x10:uunlnk 0x800:uarch; do ! on "$4" ${x%:*} || s=$s,${x#*:}; done; echo "${s#,}" ;; esac
 "#,
         ),
@@ -92,11 +103,18 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
 "#,
         ),
         ("touch", "for f; do :; done; ! on \"$f\" 0x60006 || no \"$f\"; exec /usr/bin/touch \"$@\"\n"),
-        ("rm", "for f; do case $f in -*) ;; *) [ -L \"$f\" ] || ! on \"$f\" 0x160016 || no \"$f\"; ! on \"${f%/*}\" 0x60006 || no \"$f\" ;; esac; done; eval \"$RM\"; exec /bin/rm \"$@\"\n"),
+        ("rm", "for f; do case $f in -*) ;; *) [ -L \"$f\" ] || ! on \"$f\" 0x160016 || no \"$f\"; ! on \"${f%/*}\" 0x60006 || no \"$f\" ;; esac; done; eval \"$RM\"; for f; do case $f in -*) ;; *) end \"$f\" ;; esac; done; exec /bin/rm \"$@\"\n"),
+        (
+            "mv",
+            r#"[ $# = 3 ] || exit 2; [ -L "$2" ] || ! on "$2" 0x160016 || no "$2"; ! on "${2%/*}" 0x60006 || no "$2"; ! on "${3%/*}" 0x60006 || no "$3"
+[ ! -f "$3" ] || [ -L "$3" ] || { ! on "$3" 0x160016 || no "$3"; }; eval "$MV"; end "$3"; exec /bin/mv "$@"
+"#,
+        ),
         ("rmdir", "! on \"$1\" 0x160016 || no \"$1\"; ! on \"${1%/*}\" 0x60006 || no \"$1\"; eval \"$RM\"; exec /bin/rmdir \"$1\"\n"),
         ("cat", "eval \"$CAT\"; exec /bin/cat \"$@\"\n"),
         ("sysctl", "[ \"$*\" = \"-n kern.securelevel\" ] && echo \"${LEVEL:--1}\"\n"),
-        ("geli", "echo \"$2\" >\"$3\"\n"),
+        // (dump's lines are indented so, by geli 15.1.)
+        ("geli", "[ \"$1\" != dump ] || { printf 'Metadata on %s:\\n     magic: GEOM::ELI\\n      Salt: 0123ab\\n' \"$2\"; exit; }; echo \"$2\" >\"$3\"\n"),
     ];
 
     impl Rig {
@@ -115,7 +133,8 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         }
 
         fn at(&self, path: &Path) -> PathBuf {
-            self.root.join("flags").join(path.display().to_string().replace('/', "_"))
+            let o = Command::new("/usr/bin/stat").args(["-L", "-c", "%i_%.9W"]).arg(path).output().unwrap();
+            self.root.join("flags").join(String::from_utf8_lossy(&o.stdout).trim())
         }
 
         /// The fake chflags, with OCTAL.

@@ -64,33 +64,6 @@ pub const APPEND: u32 = 0x20;
 /// rewriting an entry.
 pub const RESTRICTING: u32 = IMMUTABLE | APPEND;
 
-/// An open file's inode flags, read and set.
-pub trait Flags {
-    /// Its flags; None where its file system keeps none.
-    fn get(&mut self, f: &File) -> io::Result<Option<u32>>;
-    /// Sets them to FLAGS.
-    fn set(&mut self, f: &File, flags: u32) -> io::Result<()>;
-    /// Whether M is what btrfs shows in a snapshot where a subvolume is
-    /// nested in what it was taken of: a directory with the inode number 2
-    /// (`BTRFS_EMPTY_SUBVOL_DIR_OBJECTID`), which no other has there.
-    fn is_stub(&self, m: &Metadata) -> bool {
-        m.is_dir() && m.ino() == 2
-    }
-}
-
-/// What a walk did: the entries it looked at, those it cleared (each's
-/// path from DIR, empty for DIR, and the restricting flags it had), the
-/// directories whose sticky bit it took off, btrfs's empty directories it
-/// removed, and what failed.
-#[derive(Debug, Default)]
-pub struct Walked {
-    pub seen: u64,
-    pub cleared: Vec<(Vec<u8>, u32)>,
-    pub unstuck: Vec<Vec<u8>>,
-    pub removed: Vec<Vec<u8>>,
-    pub errors: Vec<String>,
-}
-
 /// PATH (from DIR) as printed: printable ASCII as it is but for `\`, the
 /// rest as \xNN; DIR itself is ".".
 pub fn show(rel: &[u8]) -> String {
@@ -118,6 +91,34 @@ pub fn letters(flags: u32) -> String {
         v.push("a");
     }
     v.join(" ")
+}
+
+/// What a walk did: the entries it looked at, those it cleared (each's
+/// path from DIR, empty for DIR, and the restricting flags it had), the
+/// directories whose sticky bit it took off, btrfs's empty directories it
+/// removed, and what failed.
+#[derive(Debug, Default)]
+pub struct Walked {
+    pub seen: u64,
+    pub cleared: Vec<(Vec<u8>, u32)>,
+    pub unstuck: Vec<Vec<u8>>,
+    pub removed: Vec<Vec<u8>>,
+    pub errors: Vec<String>,
+}
+
+impl Walked {
+    /// What it changed, a line for each entry, for the log.
+    pub fn report(&self) -> Vec<String> {
+        let cleared = self.cleared.iter();
+        let cleared =
+            cleared.map(|(p, f)| format!("{}: its flags taken off: {}", show(p), letters(*f)));
+        let unstuck = self.unstuck.iter();
+        let unstuck = unstuck.map(|p| format!("{}: its sticky bit taken off", show(p)));
+        let removed = self.removed.iter().map(|p| {
+            format!("{}: removed, the empty directory btrfs has in a snapshot where a subvolume is nested", show(p))
+        });
+        cleared.chain(unstuck).chain(removed).collect()
+    }
 }
 
 /// Takes the restricting flags off each regular file and directory in
@@ -233,6 +234,20 @@ fn walk(dir: &File, rel: &mut Vec<u8>, ops: &mut impl Flags, w: &mut Walked) {
             Err(e) => w.errors.push(format!("{}: not opened: {e}", show(rel))),
         }
         rel.truncate(len);
+    }
+}
+
+/// An open file's inode flags, read and set.
+pub trait Flags {
+    /// Its flags; None where its file system keeps none.
+    fn get(&mut self, f: &File) -> io::Result<Option<u32>>;
+    /// Sets them to FLAGS.
+    fn set(&mut self, f: &File, flags: u32) -> io::Result<()>;
+    /// Whether M is what btrfs shows in a snapshot where a subvolume is
+    /// nested in what it was taken of: a directory with the inode number 2
+    /// (`BTRFS_EMPTY_SUBVOL_DIR_OBJECTID`), which no other has there.
+    fn is_stub(&self, m: &Metadata) -> bool {
+        m.is_dir() && m.ino() == 2
     }
 }
 
@@ -369,21 +384,6 @@ impl Flags for Kernel {
 
     fn set(&mut self, _f: &File, _flags: u32) -> io::Result<()> {
         Err(io::Error::other("inode flags are set only on Linux"))
-    }
-}
-
-impl Walked {
-    /// What it changed, a line for each entry, for the log.
-    pub fn report(&self) -> Vec<String> {
-        let cleared = self.cleared.iter();
-        let cleared =
-            cleared.map(|(p, f)| format!("{}: its flags taken off: {}", show(p), letters(*f)));
-        let unstuck = self.unstuck.iter();
-        let unstuck = unstuck.map(|p| format!("{}: its sticky bit taken off", show(p)));
-        let removed = self.removed.iter().map(|p| {
-            format!("{}: removed, the empty directory btrfs has in a snapshot where a subvolume is nested", show(p))
-        });
-        cleared.chain(unstuck).chain(removed).collect()
     }
 }
 

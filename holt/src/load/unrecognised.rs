@@ -1812,6 +1812,11 @@ mod tests {
             }
         }
 
+        // In a partition's own fields a GPT is no reason.
+        let mut v = dump(&sda1(&format!("{GPT_ALONE}, {NONE}")), r#""fstab": []"#);
+        line(&mut v, "sda1", "/x", "btrfs", "rw");
+        assert_eq!(named(&v), []);
+
         // Off Linux, not with partitions in the table; on GNOME OS, neither.
         let count =
             |system: &str, fields: &str| named(&with(x0("disk", fields, "rw"), system)).len();
@@ -2266,6 +2271,13 @@ mod tests {
         let mut v = corpus("rocky10-lvm");
         let base = plan(&v, &[]).problems;
         dev(&mut v, "vda2").put("content", Value::Null);
+        // While its line is there, the plan mounts it unless it is accepted.
+        let mounts_boot = |v: &Value, args: &[&str]| {
+            let all = mounts(&plan(v, args));
+            all.iter().any(|c| c.contains("/boot"))
+        };
+        assert!(mounts_boot(&v, &[]));
+        assert!(!mounts_boot(&v, &["--accept-empty", "vda2"]));
         unlist(&mut v, "vda2", &["fstab"]);
         backed_up(&mut v, "vda2", "/boot/x", "reiserfs");
         assert_eq!(refusal_of(&v), text("/boot, /boot/x (xfs) was mounted"));
@@ -2275,9 +2287,7 @@ mod tests {
             accepted_note_of(&v, "vda2"),
             accepted_text("vda2", "/boot, /boot/x", None)
         );
-        let b = plan(&v, &["--accept-empty", "vda2"]);
-        assert_eq!(b.problems, base);
-        assert!(!mounts(&b).iter().any(|c| c.ends_with("/boot")));
+        assert_eq!(plan(&v, &["--accept-empty", "vda2"]).problems, base);
 
         unlist(&mut v, "vda2", &["mounts"]);
         assert_eq!(refusal_of(&v), text("the backup reads /boot/x (reiserfs)"));
@@ -2357,7 +2367,13 @@ mod tests {
         // It isn't called a wrong name, nor accepted.
         assert_eq!(flag_problems(&b), [""; 0]);
         assert_eq!(notes(&b, "--accept-empty"), [""; 0]);
-        assert!(mounts(&b).iter().any(|c| c.starts_with("mount ")));
+        // Its mount stays.
+        let m = mounts(&b);
+        assert!(
+            m.iter()
+                .any(|c| c.ends_with(" /mnt/bko-target\n") && c.starts_with("mount ")),
+            "{m:?}"
+        );
     }
 
     #[test]
@@ -2443,10 +2459,12 @@ mod tests {
                 refusal_of(&v),
                 refusal_text("vdz", NOTHING, how, would, &move_files("vdz"))
             );
+            // Accepted, its line isn't said to be on a disk left out.
+            let left_out = "fstab's /data is on vdz, which isn't restored";
+            assert_eq!(notes(&plan(&v, &[]), left_out), [left_out]);
             let b = plan(&v, &["--accept-empty", "vdz"]);
             assert_eq!(b.problems, base);
-            assert!(!b.notes.iter().any(|n| n.contains("which isn't restored")));
-            assert!(!mounts(&b).iter().any(|c| c.contains("/data")));
+            assert_eq!(notes(&b, left_out), [""; 0]);
         }
         // A noauto line alone (a card reader): not mounted at boot.
         let mut v = with_vdz("null", "");

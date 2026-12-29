@@ -483,50 +483,59 @@ pub(super) fn is_uefi(boot_type: Option<&str>) -> bool {
 pub(super) const GRUB_LINES: [&str; 2] = ["GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"];
 
 /// Every command line the backup has, and where from.
-pub(super) fn command_lines<'a>(facts: &'a Facts) -> Vec<(String, Cow<'a, Cmdline>)> {
+pub(super) fn command_lines(facts: &Facts) -> Vec<(String, Cow<'_, Cmdline>)> {
+    // autorewritten
     let mut all = Vec::new();
-    let mut add = |what: String, c: Option<Cow<'a, Cmdline>>| {
-        all.extend(c.filter(|c| !c.is_empty()).map(|c| (what, c)));
-    };
-    let of = |c| Found::here(c).map(Cow::Borrowed);
-    add("the kernel command line".into(), of(&facts.cmdline));
-    add("/etc/kernel/cmdline".into(), of(&facts.kernel_cmdline));
-    for (path, g) in &facts.grub_cfg {
-        add(
-            format!("/{}", slashless(path)),
-            g.here().map(|g| Cow::Borrowed(&g.cmdline)),
-        );
-    }
-    for (name, g) in &facts.loader_entries {
-        let what = format!("/boot/loader/entries/{name}");
-        add(what, g.here().map(|g| Cow::Borrowed(&g.cmdline)));
-    }
-    for (file, set) in facts.grub_settings() {
-        for key in GRUB_LINES {
-            let value = set.get(key).map(|v| Cow::Owned(words(v)));
-            add(format!("{key} in {file}"), value);
+    for (from, line) in [
+        ("the kernel command line", &facts.cmdline),
+        ("/etc/kernel/cmdline", &facts.kernel_cmdline),
+    ] {
+        if let Found::Here(line) = line {
+            all.push((from.into(), Cow::Borrowed(line)));
         }
     }
+    for (path, grub) in &facts.grub_cfg {
+        if let Found::Here(grub) = grub {
+            let from = format!("/{}", slashless(path));
+            all.push((from, Cow::Borrowed(&grub.cmdline)));
+        }
+    }
+    for (name, entry) in &facts.loader_entries {
+        if let Found::Here(entry) = entry {
+            let from = format!("/boot/loader/entries/{name}");
+            all.push((from, Cow::Borrowed(&entry.cmdline)));
+        }
+    }
+    for (file, settings) in facts.grub_settings() {
+        for key in GRUB_LINES {
+            if let Some(value) = settings.get(key) {
+                all.push((format!("{key} in {file}"), Cow::Owned(words(value))));
+            }
+        }
+    }
+    all.retain(|(_, line)| !line.is_empty());
     all
-}
-
-pub(super) fn slashless(path: &str) -> &str {
-    path.trim_start_matches('/')
 }
 
 /// The words of a value in `/etc/default/grub`.
 pub(super) fn words(value: &str) -> Cmdline {
+    // Quotes are taken off a value only, not off a whole word.
     let word = |w: &str| match w.split_once('=') {
-        Some((k, v)) => (k.to_string(), Some(v.trim_matches('"').to_string())),
-        None => (w.to_string(), None),
+        Some((key, value)) => (key.into(), Some(value.trim_matches('"').into())),
+        None => (w.into(), None),
     };
     value.split_whitespace().map(word).collect()
 }
 
+/// PATH as the backup's names are written: `boot/efi`.
+pub(super) fn slashless(path: &str) -> &str {
+    path.trim_start_matches('/')
+}
+
 /// How many files the backup has below MOUNT.
 pub(super) fn files_at(facts: &Facts, mount: &str) -> u64 {
-    let key = slashless(mount);
-    facts.names.below.get(key).copied().unwrap_or(0)
+    let below = &facts.names.below;
+    below.get(slashless(mount)).copied().unwrap_or(0)
 }
 
 /// Whether the system can't do without what is at MOUNT.

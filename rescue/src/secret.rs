@@ -3,10 +3,10 @@
 //!
 //! - `Secret` is a buffer of fixed capacity (`CAP`, 1 KiB), allocated once
 //!   and never grown, so no copy is left behind in freed memory.  It is
-//!   zeroed with volatile writes and a compiler fence when dropped, and
-//!   when a character is taken off it.
+//!   zeroed with volatile writes and a compiler fence when dropped or
+//!   cleared, and so is each character taken off it.
 //! - It has no `Debug`, `Display` or `Clone`: it can't be printed or
-//!   copied by accident.  A test checks there is no `Debug`.
+//!   copied by accident.  A test checks that.
 //! - It is written only to a 0600 file made with `O_EXCL`, in a 0700
 //!   directory in RAM, with no trailing newline (`write_file`).  Never to
 //!   argv, the environment or a log.  The one exception is a rest-server's
@@ -24,21 +24,23 @@ pub const CAP: usize = 1024;
 
 /// Zero `buf` so the compiler can't leave the writes out.
 pub(crate) fn wipe(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
+    for b in buf {
         // SAFETY: `b` is a unique reference to one initialised byte of
         // `buf`, so the pointer is valid, aligned and writable.
-        unsafe { std::ptr::write_volatile(b as *mut u8, 0) };
+        unsafe { std::ptr::write_volatile(b, 0) };
     }
     compiler_fence(Ordering::SeqCst);
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Whether the last Secret dropped on this thread was all zero after
-    /// its wipe, and how many bytes it held.
+    /// How many bytes the last Secret dropped on this thread held, and
+    /// whether its buffer was all zero after the wipe.
     static LAST_DROP: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
 }
 
+/// A password or passphrase, as bytes: UTF-8 when typed as characters,
+/// anything in plain mode.  The buffer past `len` is always zero.
 pub struct Secret {
     buf: Box<[u8; CAP]>,
     len: usize,
@@ -52,17 +54,22 @@ impl Default for Secret {
 
 impl Secret {
     pub fn new() -> Secret {
-        Secret { buf: Box::new([0u8; CAP]), len: 0 }
+        Secret { buf: Box::new([0; CAP]), len: 0 }
     }
 
-    /// A secret from bytes, for tests and the scripted Ui.  The caller's
-    /// copy is its own to wipe.
+    /// A secret from bytes, for tests and the scripted Ui; what is past
+    /// `CAP` is left out.  The caller's copy is its own to wipe.
     pub fn from_bytes(b: &[u8]) -> Secret {
         let mut s = Secret::new();
-        for &x in b.iter().take(CAP) {
-            s.push_byte(x);
-        }
+        s.len = b.len().min(CAP);
+        s.buf[..s.len].copy_from_slice(&b[..s.len]);
         s
+    }
+
+    /// Empty it, the whole buffer zeroed.
+    pub fn clear(&mut self) {
+        wipe(&mut self.buf[..]);
+        self.len = 0;
     }
 
     /// One more byte; false (and nothing kept) when it is full.
@@ -121,12 +128,6 @@ impl Secret {
         true
     }
 
-    /// Empty it, zeroed.
-    pub fn clear(&mut self) {
-        wipe(&mut self.buf[..]);
-        self.len = 0;
-    }
-
     /// Its length in bytes.
     pub fn len(&self) -> usize {
         self.len
@@ -177,6 +178,7 @@ impl Secret {
         Ok(path)
     }
 
+    /// The whole buffer, the unused part too.
     #[cfg(test)]
     fn raw(&self) -> &[u8; CAP] {
         &self.buf
@@ -185,14 +187,11 @@ impl Secret {
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        let len = self.len;
+        #[cfg(test)]
+        let held = self.len;
         self.clear();
         #[cfg(test)]
-        {
-            let zero = self.buf.iter().all(|&b| b == 0);
-            LAST_DROP.with(|d| d.set(Some((len, zero))));
-        }
-        let _ = len;
+        LAST_DROP.set(Some((held, self.buf.iter().all(|&b| b == 0))));
     }
 }
 

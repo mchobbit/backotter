@@ -547,9 +547,6 @@ pub fn refused_for(text: &str, damaged: &[(&Snapshot, String)]) -> Option<String
     ))
 }
 
-/// Snapshot IDs per `forget` call.
-pub(super) const FORGET_CHUNK: usize = 50;
-
 /// The last prune's time (seconds) the state records for `REPOSITORY_ID`;
 /// None when it records none, or one for another repository.
 ///
@@ -557,20 +554,20 @@ pub(super) const FORGET_CHUNK: usize = 50;
 ///
 /// The file is there but isn't the tool's own, or doesn't parse.
 pub fn last_prune(dir: &Path, repository_id: &str) -> Result<Option<i64>, String> {
+    // autorewritten
     let Some(text) = state::read_state_file(dir, PRUNED)? else {
         return Ok(None);
     };
-    let p = dir.join(PRUNED);
-    let v =
-        bko_holt::json::parse(&text).map_err(|e| format!("{}: not JSON: {e:?}", p.display()))?;
-    if v.get_str("repository_id") != Some(repository_id) {
+    let path = dir.join(PRUNED);
+    let doc =
+        bko_holt::json::parse(&text).map_err(|e| format!("{}: not JSON: {e:?}", path.display()))?;
+    if doc.get_str("repository_id") != Some(repository_id) {
         return Ok(None);
     }
-    let at = v
-        .get("at")
-        .and_then(bko_holt::json::Value::as_i64)
-        .ok_or_else(|| format!("{}: no \"at\"", p.display()))?;
-    Ok(Some(at))
+    match doc.get("at").and_then(bko_holt::json::Value::as_i64) {
+        Some(at) => Ok(Some(at)),
+        None => Err(format!("{}: no \"at\"", path.display())),
+    }
 }
 
 /// State's `pruned` written: `REPOSITORY_ID` pruned (or tried) at AT.
@@ -582,22 +579,34 @@ pub fn record_prune(dir: &Path, repository_id: &str, at: i64) -> Result<(), Stri
     let doc = Obj::new()
         .set("repository_id", repository_id)
         .set("at", at)
-        .set(
-            "time",
-            bko_holt::report::rfc3339(u64::try_from(at).unwrap_or(0)),
-        )
+        .set("time", rfc(at))
         .build();
     state::write_file(dir, PRUNED, doc.pretty().as_bytes())
+}
+
+/// DAYS in seconds, as many as an i64 holds.
+fn seconds(days: u64) -> i64 {
+    i64::try_from(days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(86_400)
 }
 
 /// Whether a prune is due at NOW, the last at LAST, every DAYS days.  A
 /// last prune in the future (a clock set back) makes one due: better a
 /// prune early than none until the clock catches up.
 pub fn prune_due(last: i64, now: i64, days: u64) -> bool {
-    let every = i64::try_from(days)
-        .unwrap_or(i64::MAX)
-        .saturating_mul(86_400);
-    now < last || now - last >= every
+    now < last || now - last >= seconds(days)
+}
+
+/// The prune's next due time after LAST.
+fn next_due(last: i64, days: u64) -> i64 {
+    last.saturating_add(seconds(days))
+}
+
+/// T (seconds since 1970) as state files and messages write it; a time
+/// before 1970 as 1970's first second.
+fn rfc(t: i64) -> String {
+    bko_holt::report::rfc3339(u64::try_from(t).unwrap_or(0))
 }
 
 /// Why no prune runs this time, given what step 11 left (SNAPS, the
@@ -608,6 +617,7 @@ pub fn prune_blocked(
     owed: &owed::OwedState,
     host: &str,
 ) -> Option<&'static str> {
+    // autorewritten
     if snaps.iter().any(|s| s.has_tag(READ_OWED)) {
         Some("a snapshot carries bko-read-owed: the read owed comes first")
     } else if owed.read_all || owed.read_packs.is_some() {
@@ -618,6 +628,9 @@ pub fn prune_blocked(
         None
     }
 }
+
+/// Snapshot IDs per `forget` call.
+pub(super) const FORGET_CHUNK: usize = 50;
 
 /// What step 14 did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -646,19 +659,6 @@ pub(super) fn interrupted(what: &str, e: &crate::rustic::Failed) -> Stop {
         "interrupted",
         format!("stopped by a signal: {what}: {e}"),
     )
-}
-
-/// The prune's next due time after LAST.
-fn next_due(last: i64, days: u64) -> i64 {
-    last.saturating_add(
-        i64::try_from(days)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(86_400),
-    )
-}
-
-fn rfc(t: i64) -> String {
-    bko_holt::report::rfc3339(u64::try_from(t).unwrap_or(0))
 }
 
 /// Why a `bko-damaged` snapshot still missing blobs or trees goes (open

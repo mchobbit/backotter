@@ -157,37 +157,36 @@ fn moved(p: &Path, to: &Path) -> std::io::Result<()> {
 /// `stick_changed` (3): it isn't S's (another stick took its place);
 /// `stick_write_failed` (1): it can't be read.
 fn stick_json(at: &Path, s: &Stick) -> Result<(Value, Option<String>), Stop> {
-    let p = at.join(STICK_JSON);
-    let text = fs::read_to_string(&p).map_err(|e| {
+    // autorewritten
+    let text = fs::read_to_string(at.join(STICK_JSON)).map_err(|e| {
         failed(
             "stick_write_failed",
             format!("{}: {STICK_JSON}: {e}", s.words()),
         )
     })?;
-    let v = bko_holt::json::parse(&text)
+    let image = s.marker.image_id.as_str();
+    bko_holt::json::parse(&text)
         .ok()
-        .filter(|v| v.get_str("format") == Some("backotter-stick"));
-    let id = v.as_ref().and_then(|v| {
-        v.get_str("stick_id")
-            .filter(|i| crate::installid::is_uuid(i))
-            .map(str::to_ascii_lowercase)
-    });
-    match v {
-        Some(v)
-            if v.get_str("image_id") == Some(s.marker.image_id.as_str()) && id == s.stick_id =>
-        {
-            Ok((v, id))
-        }
-        _ => Err(refused(
-            "stick_changed",
-            format!(
-                "{}: the partition mounted holds a {STICK_JSON} that isn't this stick's (image {}, stick {}): another disk took its place; nothing was written",
-                s.words(),
-                s.marker.image_id,
-                s.stick_id.as_deref().unwrap_or("with no ID yet")
-            ),
-        )),
-    }
+        .filter(|v| {
+            v.get_str("format") == Some("backotter-stick") && v.get_str("image_id") == Some(image)
+        })
+        .and_then(|v| {
+            let id = v
+                .get_str("stick_id")
+                .filter(|id| crate::installid::is_uuid(id))
+                .map(str::to_ascii_lowercase);
+            (id == s.stick_id).then_some((v, id))
+        })
+        .ok_or_else(|| {
+            refused(
+                "stick_changed",
+                format!(
+                    "{}: the partition mounted holds a {STICK_JSON} that isn't this stick's (image {image}, stick {}): another disk took its place; nothing was written",
+                    s.words(),
+                    s.stick_id.as_deref().unwrap_or("with no ID yet")
+                ),
+            )
+        })
 }
 
 /// The stick's `stick_id`: HAVE (`stick.json` V's at AT), or, none there
@@ -202,6 +201,7 @@ fn stick_id(
     mut v: Value,
     have: Option<String>,
 ) -> Result<String, String> {
+    // autorewritten
     if let Some(id) = have {
         return Ok(id);
     }
@@ -215,21 +215,28 @@ fn stick_id(
 /// `stick.json` at AT made V, so that a power cut leaves the old one or the
 /// new one, never half of one: `stick.json.new` written and fsynced (one a
 /// cut-off write left goes first), renamed over it, the renamed file and
-/// the folder fsynced.
+/// the folder fsynced.  M is told before each step.
+///
+/// # Errors
+///
+/// A step failed; `stick.json.new` is removed again, if it can be.
 pub(super) fn put_stick_json(m: &mut dyn Media, at: &Path, v: &Value) -> std::io::Result<()> {
-    let p = at.join(STICK_JSON);
+    // autorewritten
     let new = at.join(STICK_NEW);
     gone(&new)?;
-    m.stick_json_step(StickJsonStep::New)
-        .and_then(|()| put(&new, v.pretty().as_bytes()))
-        .and_then(|()| m.stick_json_step(StickJsonStep::Rename))
-        .and_then(|()| moved(&new, &p))
-        .and_then(|()| m.stick_json_step(StickJsonStep::SyncDir))
-        .and_then(|()| sync_dir(p.parent().unwrap_or(at)))
-        .inspect_err(|_| {
-            // No room, say: nothing of it left behind.
-            let _ = gone(&new);
-        })
+    let mut replace = || {
+        m.stick_json_step(StickJsonStep::New)?;
+        put(&new, v.pretty().as_bytes())?;
+        m.stick_json_step(StickJsonStep::Rename)?;
+        moved(&new, &at.join(STICK_JSON))?;
+        m.stick_json_step(StickJsonStep::SyncDir)?;
+        sync_dir(&at.join(super::DIR))
+    };
+    replace().inspect_err(|_| {
+        // No room, say: nothing of it is left behind.  An error of this
+        // removal isn't told; the write's own is.
+        let _ = gone(&new);
+    })
 }
 
 /// Why the system.json now in the machine's folder D refuses this write of

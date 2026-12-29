@@ -44,9 +44,11 @@ use super::{App, Go};
 /// How often, at most, the stick is looked for (seconds).
 pub const CHECK_EVERY_S: i64 = 5;
 
-/// The most files that wait, and the deepest folder they wait in: more
-/// are left where they are (none are made by bko-rescue).
+/// The most files that wait: more are left where they are (none are made
+/// by bko-rescue).
 pub const WAITING_MAX: usize = 64;
+
+/// The deepest folder they wait in, `backotter/` being the first.
 const DEPTH_MAX: usize = 8;
 
 /// The most `-N` suffixes tried for a name already on the stick.
@@ -66,6 +68,7 @@ pub struct FatId {
 }
 
 impl FatId {
+    /// One of its labels is LABEL (case aside).
     pub fn has_label(&self, label: &str) -> bool {
         self.labels.iter().any(|l| l.eq_ignore_ascii_case(label.trim()))
     }
@@ -84,12 +87,12 @@ fn le32(b: &[u8], at: usize) -> u64 {
     u64::from(u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]))
 }
 
-/// An 11-byte FAT label: printable ASCII, its trailing spaces gone; none
-/// when blank or FAT's `NO NAME`.
+/// An 11-byte FAT label: printable ASCII (any other byte is `?`), its
+/// trailing spaces gone; none when blank or FAT's `NO NAME`.
 fn label_of(b: &[u8]) -> Option<String> {
-    let t: String = b.iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '?' }).collect();
-    let t = t.trim_end().to_string();
-    (!t.is_empty() && t != "NO NAME").then_some(t)
+    let text: String = b.iter().map(|&c| if matches!(c, b' '..=b'~') { char::from(c) } else { '?' }).collect();
+    let label = text.trim_end();
+    (!label.is_empty() && label != "NO NAME").then(|| label.to_string())
 }
 
 /// A FAT boot sector B (its first 512 bytes): its serial and boot-sector
@@ -97,107 +100,122 @@ fn label_of(b: &[u8]) -> Option<String> {
 /// and length, at most ROOT_DIR_MAX).  None when it isn't a FAT boot
 /// sector with an extended signature (the serial's).
 pub fn boot_sector(b: &[u8]) -> Option<(FatId, u64, u64)> {
-    if b.len() < 512 || b[510] != 0x55 || b[511] != 0xAA {
+    if b.len() < 512 || b[510..512] != [0x55, 0xAA] {
         return None;
     }
-    let bps = le16(b, 11);
-    let spc = u64::from(b[13]);
+    let (extended_at, root_at, root_len) = fat_layout(b)?;
+    let id = extended_id(&b[extended_at..])?;
+    Some((id, root_at, root_len.min(ROOT_DIR_MAX)))
+}
+
+/// Where the boot sector B says its extended fields are, and its root
+/// directory (byte offset and length; FAT32: the first cluster's).  None
+/// when its numbers can't be a FAT's.
+fn fat_layout(b: &[u8]) -> Option<(usize, u64, u64)> {
+    // autorewritten
+    let sector_size = le16(b, 11);
+    let cluster_sectors = u64::from(b[13]);
     let reserved = le16(b, 14);
     let fats = u64::from(b[16]);
-    let root_entries = le16(b, 17);
-    let fat16 = le16(b, 22);
-    if !matches!(bps, 512 | 1024 | 2048 | 4096) || spc == 0 || !spc.is_power_of_two() || reserved == 0 || fats == 0 {
+    // (0 is no power of two.)
+    if !matches!(sector_size, 512 | 1024 | 2048 | 4096) || !cluster_sectors.is_power_of_two() || reserved == 0 || fats == 0 {
         return None;
     }
-    // FAT32 when the 16-bit FAT size is 0: its extended fields move.
-    let (sig, serial_at, label_at, root) = if fat16 == 0 {
-        let fat32 = le32(b, 36);
-        let root_cluster = le32(b, 44);
-        if fat32 == 0 || root_cluster < 2 {
-            return None;
-        }
-        let first = reserved + fats * fat32 + (root_cluster - 2) * spc;
-        (b[66], 67, 71, (first * bps, spc * bps))
-    } else {
-        (b[38], 39, 43, ((reserved + fats * fat16) * bps, root_entries * 32))
+    let fat_sectors = le16(b, 22);
+    if fat_sectors != 0 {
+        let root_entries = le16(b, 17);
+        return Some((38, (reserved + fats * fat_sectors) * sector_size, root_entries * 32));
+    }
+    // FAT32 when the 16-bit FAT size is 0: its extended fields move, and
+    // its root directory is in a cluster (the first is number 2).
+    let fat_sectors = le32(b, 36);
+    let root_cluster = le32(b, 44);
+    if fat_sectors == 0 || root_cluster < 2 {
+        return None;
+    }
+    let root_sector = reserved + fats * fat_sectors + (root_cluster - 2) * cluster_sectors;
+    Some((66, root_sector * sector_size, cluster_sectors * sector_size))
+}
+
+/// The identity in a boot sector's extended fields B: the signature, the
+/// serial, the label.
+fn extended_id(b: &[u8]) -> Option<FatId> {
+    let label = match b[0] {
+        0x29 => label_of(&b[5..16]),
+        // 0x28 has a serial but no label.
+        0x28 => None,
+        _ => return None,
     };
-    if sig != 0x29 && sig != 0x28 {
-        return None;
-    }
-    let n = le32(b, serial_at);
-    let serial = format!("{:04X}-{:04X}", n >> 16, n & 0xFFFF);
-    // 0x28 has a serial but no label.
-    let labels = if sig == 0x29 { label_of(&b[label_at..label_at + 11]).into_iter().collect() } else { Vec::new() };
-    Some((FatId { serial, labels }, root.0, root.1.min(ROOT_DIR_MAX)))
+    let n = le32(b, 1);
+    Some(FatId { serial: format!("{:04X}-{:04X}", n >> 16, n & 0xFFFF), labels: label.into_iter().collect() })
 }
 
 /// The volume label in root directory entries B: the first entry with the
 /// volume-label attribute that isn't a long name's or deleted, before the
 /// end mark.
 pub fn dir_label(b: &[u8]) -> Option<String> {
-    for e in b.chunks_exact(32) {
-        match e[0] {
-            0x00 => return None,
-            0xE5 => continue,
-            _ => {}
-        }
-        let attr = e[11];
-        if attr == 0x0F || attr & 0x08 == 0 || attr & 0x10 != 0 {
-            continue;
-        }
-        let mut name = [0u8; 11];
-        name.copy_from_slice(&e[..11]);
-        if name[0] == 0x05 {
-            name[0] = 0xE5;
-        }
-        return label_of(&name);
-    }
-    None
+    const END: u8 = 0x00;
+    const DELETED: u8 = 0xE5;
+    const LONG_NAME: u8 = 0x0F;
+    let is_label = |attr: u8| attr != LONG_NAME && attr & 0x08 != 0 && attr & 0x10 == 0;
+    // A first byte 0x05 stands for 0xE5: `?` in the label either way.
+    b.chunks_exact(32).take_while(|e| e[0] != END).find(|e| e[0] != DELETED && is_label(e[11])).and_then(|e| label_of(&e[..11]))
 }
 
 /// DEV's FAT identity, read off the device (no mount): its boot sector,
-/// then its root directory's first entries for the label there.
+/// then its root directory's first entries for the label there.  A root
+/// directory that can't be read adds none.
 pub fn read_fat_id(dev: &Path) -> Option<FatId> {
-    use std::io::{Seek as _, SeekFrom};
+    // autorewritten
     let mut f = fs::File::open(dev).ok()?;
     let mut b = [0u8; 512];
     f.read_exact(&mut b).ok()?;
-    let (mut id, at, len) = boot_sector(&b)?;
-    if len > 0 && f.seek(SeekFrom::Start(at)).is_ok() {
-        let mut d = Vec::new();
-        if f.take(len).read_to_end(&mut d).is_ok() {
-            if let Some(l) = dir_label(&d) {
-                if !id.labels.iter().any(|x| x.eq_ignore_ascii_case(&l)) {
-                    id.labels.push(l);
-                }
-            }
+    let (mut id, root_at, root_len) = boot_sector(&b)?;
+    // Compared whole, not by `has_label`, which trims what it looks for.
+    if let Some(label) = root_label(f, root_at, root_len) {
+        if !id.labels.iter().any(|l| l.eq_ignore_ascii_case(&label)) {
+            id.labels.push(label);
         }
     }
     Some(id)
 }
 
+/// The volume label in the root directory entries at AT in F, LEN bytes of
+/// them; none when they can't be read.
+fn root_label(mut f: fs::File, at: u64, len: u64) -> Option<String> {
+    use std::io::{Seek as _, SeekFrom};
+    if len == 0 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(at)).ok()?;
+    let mut entries = Vec::new();
+    f.take(len).read_to_end(&mut entries).ok()?;
+    dir_label(&entries)
+}
+
 /// A kernel's name for a partition, as a device path takes it.
 fn plain_part(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 64 && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')) && !n.starts_with('.')
+    !n.is_empty() && n.len() <= 64 && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
 /// The partitions SYS_BLOCK (`/sys/block`) lists, as `/dev/NAME`: each
 /// disk's entries that have a `partition` file.  Sorted, at most 256.
 pub fn partitions_in(sys_block: &Path) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    let Ok(disks) = fs::read_dir(sys_block) else { return v };
-    for d in disks.flatten() {
-        let Ok(parts) = fs::read_dir(d.path()) else { continue };
-        for p in parts.flatten() {
-            let Some(n) = p.file_name().to_str().map(str::to_string) else { continue };
-            if plain_part(&n) && p.path().join("partition").is_file() {
-                v.push(PathBuf::from("/dev").join(n));
+    // autorewritten
+    let mut devs = Vec::new();
+    let Ok(disks) = fs::read_dir(sys_block) else { return devs };
+    for disk in disks.flatten() {
+        let Ok(entries) = fs::read_dir(disk.path()) else { continue };
+        for e in entries.flatten() {
+            let Ok(name) = e.file_name().into_string() else { continue };
+            if plain_part(&name) && e.path().join("partition").is_file() {
+                devs.push(Path::new("/dev").join(name));
             }
         }
     }
-    v.sort();
-    v.truncate(256);
-    v
+    devs.sort();
+    devs.truncate(256);
+    devs
 }
 
 /// A file that waits for the stick: its path on the config partition

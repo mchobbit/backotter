@@ -17,13 +17,13 @@
 //!   at the backup" where it is given (holt-json.md's open question 36).
 //! - Nothing here writes: a plan never does.
 
-use crate::text::{cap, Clean};
+use crate::text::{Clean, cap};
 use crate::ui::{Answer, Button, Chrome, Menu, Message, Radio, Ui};
 
 use super::holt_args::{Fit, HoltCmd, Load, Stage};
-use super::plan::{self, fits, gb, pct, Disk, Fits, Pair, Plan, Size};
+use super::plan::{self, Disk, Fits, Pair, Plan, Size, fits, gb, pct};
 use super::strings as s;
-use super::{document, same_version, App, Go, B_RAW};
+use super::{App, B_RAW, Go, document, same_version};
 
 /// How long a plan may take: it probes every disk.
 pub const PLAN_MS: u64 = 300_000;
@@ -36,85 +36,114 @@ pub(crate) const B_ANOTHER: usize = 33;
 /// A radio row's cells after its `(*) `.
 const RADIO_ROW: usize = crate::widgets::list::ROW_W as usize - 4;
 
+/// Words of our own, or cleaned already: a debug build checks that they are.
 fn o(s: &str) -> Clean {
     Clean::ours(s)
 }
 
+/// Words that came from bko-holt or a disk, cleaned: one line, at most MAX
+/// characters.
+fn line(words: &str, max: usize) -> String {
+    Clean::line(words, max).as_str().to_string()
+}
+
 /// A disk's name on screen: its model, else its kernel name.
 pub fn disk_name(model: Option<&str>, node: &str) -> String {
-    Clean::line(model.filter(|m| !m.trim().is_empty()).unwrap_or(node), cap::MODEL).as_str().to_string()
+    let model = model.filter(|m| !m.trim().is_empty());
+    line(model.unwrap_or(node), cap::MODEL)
 }
 
 pub fn serial_of(serial: Option<&str>) -> Option<String> {
-    serial.map(|x| Clean::line(x, cap::SERIAL).as_str().to_string())
+    serial.map(|x| line(x, cap::SERIAL))
 }
 
-/// What an old disk held: the system, or its mount points.
+/// What an old disk held: the system, or its mount points (the first three).
 pub fn role(p: &Pair) -> String {
-    if p.source.system || p.source.mounts.iter().any(|m| m == "/") {
+    // autorewritten
+    let mounts = &p.source.mounts;
+    if p.source.system || mounts.iter().any(|m| m == "/") {
         return s::ROLE_SYSTEM.to_string();
     }
-    match p.source.mounts.first() {
-        Some(_) => p.source.mounts.iter().take(3).map(|m| Clean::line(m, 64).as_str().to_string()).collect::<Vec<_>>().join(", "),
-        None => s::ROLE_NOTHING.to_string(),
+    if mounts.is_empty() {
+        return s::ROLE_NOTHING.to_string();
     }
+    let first: Vec<String> = mounts.iter().take(3).map(|m| line(m, 64)).collect();
+    first.join(", ")
 }
 
 /// `Old disk 1: Samsung SSD 870 EVO 500GB, 500 GB, the system`.
 pub fn old_disk(i: usize, p: &Pair) -> String {
-    s::old_disk(i + 1, &disk_name(p.source.model.as_deref(), &p.source.name), &gb(p.source.size_bytes), &role(p))
+    let old = &p.source;
+    s::old_disk(
+        i + 1,
+        &disk_name(old.model.as_deref(), &old.name),
+        &gb(old.size_bytes),
+        &role(p),
+    )
 }
 
-/// What is on a disk now, in words.  Never "blank" for one with a read
-/// error: it may be the failing disk with the only copy of the files.
+/// What is on a disk now, in words: its first two contents.  Never "blank"
+/// for one with a read error: it may be the failing disk with the only copy
+/// of the files.
 pub fn contents(d: &Disk) -> String {
+    // autorewritten
+    let unread = d.unread.is_some();
     if d.blank || d.contents.is_empty() {
-        return if d.unread.is_some() { s::UNREAD } else { s::BLANK }.to_string();
+        let what = if unread { s::UNREAD } else { s::BLANK };
+        return what.to_string();
     }
-    let parts: Vec<String> = d
-        .contents
-        .iter()
-        .take(2)
-        .map(|c| {
-            let mut x = Clean::line(c.kind.as_deref().unwrap_or("unknown"), 16).as_str().to_string();
-            if let Some(l) = c.label.as_deref().filter(|l| !l.is_empty()) {
-                x.push_str(&format!(" \"{}\"", Clean::line(l, 32).as_str()));
-            }
-            if let Some(u) = c.used_bytes {
-                x.push_str(&format!(", {} used", gb(u)));
-            }
-            x
-        })
-        .collect();
-    let n = d.contents.iter().filter(|c| c.dev != d.node).count();
-    let mut t = parts.join("; ");
+    let mut parts: Vec<String> = d.contents.iter().take(2).map(content).collect();
     if d.contents.len() > 2 {
-        t.push_str("; ...");
+        parts.push("...".to_string());
     }
-    if d.unread.is_some() {
-        t.push_str(&format!("; {}", s::UNREAD));
+    if unread {
+        parts.push(s::UNREAD.to_string());
     }
-    s::has_data(n, &t)
+    // What is on the whole disk, with no partition table, is no partition.
+    let partitions = d.contents.iter().filter(|c| c.dev != d.node).count();
+    s::has_data(partitions, &parts.join("; "))
+}
+
+/// `ext4 "photos", 312 GB used`.
+fn content(c: &plan::Content) -> String {
+    let mut words = line(c.kind.as_deref().unwrap_or("unknown"), 16);
+    if let Some(label) = c.label.as_deref().filter(|l| !l.is_empty()) {
+        words.push_str(&format!(" \"{}\"", line(label, 32)));
+    }
+    if let Some(used) = c.used_bytes {
+        words.push_str(&format!(", {} used", gb(used)));
+    }
+    words
 }
 
 /// A refused disk's reason, in words; bko-holt's text for a code this
 /// doesn't know.
 pub fn refusal(code: &str, text: &str) -> String {
-    match code {
-        "boot_disk" => s::REFUSED_STICK.to_string(),
-        "backup_drive" => s::REFUSED_BACKUP.to_string(),
-        "running_root" => s::REFUSED_ROOT.to_string(),
-        "in_use" => s::REFUSED_IN_USE.to_string(),
-        "use_unknown" => s::REFUSED_UNKNOWN.to_string(),
-        "read_only" => s::REFUSED_READ_ONLY.to_string(),
-        "sector_size" => s::REFUSED_SECTOR.to_string(),
-        _ => Clean::line(text, cap::LINE).as_str().to_string(),
-    }
+    // autorewritten
+    let ours = match code {
+        "boot_disk" => s::REFUSED_STICK,
+        "backup_drive" => s::REFUSED_BACKUP,
+        "running_root" => s::REFUSED_ROOT,
+        "in_use" => s::REFUSED_IN_USE,
+        "use_unknown" => s::REFUSED_UNKNOWN,
+        "read_only" => s::REFUSED_READ_ONLY,
+        "sector_size" => s::REFUSED_SECTOR,
+        _ => return line(text, cap::LINE),
+    };
+    ours.to_string()
 }
 
 /// The partition a size verdict changes, as the screens name it.
 fn mount_of(sz: &Size) -> String {
-    Clean::line(sz.mount.as_deref().or(sz.partition.as_deref()).unwrap_or("the largest partition"), 64).as_str().to_string()
+    Clean::line(
+        sz.mount
+            .as_deref()
+            .or(sz.partition.as_deref())
+            .unwrap_or("the largest partition"),
+        64,
+    )
+    .as_str()
+    .to_string()
 }
 
 /// What a grow changes, as the screens name it: the mount (`mount_of`),
@@ -125,9 +154,23 @@ fn mount_of(sz: &Size) -> String {
 fn grow_of(z: &Size) -> (String, Option<String>) {
     match &z.grow_stays {
         Some(why) => {
-            let part = Clean::line(z.partition.as_deref().unwrap_or("the largest partition"), 64).as_str().to_string();
-            let keeps = z.mount.as_deref().map(|m| Clean::line(m, 64).as_str().to_string());
-            (part, Some(s::stays(keeps.as_deref(), Clean::line(why, cap::LINE).as_str())))
+            let part = Clean::line(
+                z.partition.as_deref().unwrap_or("the largest partition"),
+                64,
+            )
+            .as_str()
+            .to_string();
+            let keeps = z
+                .mount
+                .as_deref()
+                .map(|m| Clean::line(m, 64).as_str().to_string());
+            (
+                part,
+                Some(s::stays(
+                    keeps.as_deref(),
+                    Clean::line(why, cap::LINE).as_str(),
+                )),
+            )
         }
         None => (mount_of(z), None),
     }
@@ -139,14 +182,21 @@ fn grow_of(z: &Size) -> (String, Option<String>) {
 fn lv_grows(z: &Size) -> Option<(String, String, u64)> {
     let l = z.grow_lv.as_ref().filter(|l| l.possible)?;
     let name = Clean::line(l.name.as_deref()?, 64).as_str().to_string();
-    let m = l.mount.as_deref().map_or_else(|| name.clone(), |m| Clean::line(m, 64).as_str().to_string());
+    let m = l
+        .mount
+        .as_deref()
+        .map_or_else(|| name.clone(), |m| Clean::line(m, 64).as_str().to_string());
     Some((m, name, l.to_bytes?))
 }
 
 /// bko-holt's reason for a refused fit, put short: its leading `--fit
 /// SRC=fill-lv: ` goes (the screen names the disk itself).
 fn why_short(w: &str) -> String {
-    let w = w.strip_prefix("--fit ").and_then(|r| r.split_once(": ")).filter(|(a, _)| !a.contains(' ')).map_or(w, |(_, b)| b);
+    let w = w
+        .strip_prefix("--fit ")
+        .and_then(|r| r.split_once(": "))
+        .filter(|(a, _)| !a.contains(' '))
+        .map_or(w, |(_, b)| b);
     Clean::line(w, cap::LINE).as_str().to_string()
 }
 
@@ -162,14 +212,27 @@ fn size_line(src: &Pair, c: &Disk, fit: bool, fill_lv: bool) -> (Option<String>,
     let diff = gb(c.size_bytes.abs_diff(src.source.size_bytes));
     let Some(z) = sz else { return (None, None) };
     let m = mount_of(z);
-    let (old, new) = (z.old_bytes.map(gb).unwrap_or_default(), z.new_bytes.map(gb).unwrap_or_default());
+    let (old, new) = (
+        z.old_bytes.map(gb).unwrap_or_default(),
+        z.new_bytes.map(gb).unwrap_or_default(),
+    );
     let no_fit = (!fit).then(|| s::NO_FIT_SMALLER.to_string());
     let g = grow_of(z).0;
     match fits(sz) {
         Fits::Same => (None, None),
-        Fits::LittleSmaller(_) if z.verdict == "smaller_slack" => (Some(s::row_slack(&diff)), no_fit),
+        Fits::LittleSmaller(_) if z.verdict == "smaller_slack" => {
+            (Some(s::row_slack(&diff)), no_fit)
+        }
         Fits::LittleSmaller(_) => (Some(s::row_smaller(&diff, &m, &old, &new)), no_fit),
-        Fits::MuchSmaller(_) | Fits::BeyondLimit => (Some(s::row_much_smaller(&m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)))), no_fit),
+        Fits::MuchSmaller(_) | Fits::BeyondLimit => (
+            Some(s::row_much_smaller(
+                &m,
+                &old,
+                &new,
+                &pct(z.change_pct.unwrap_or(0.0)),
+            )),
+            no_fit,
+        ),
         Fits::LittleBigger(_) if !fit => (Some(s::row_much_bigger(&diff)), None),
         Fits::LittleBigger(_) => (Some(s::row_bigger(&diff, &g, &old, &new)), None),
         Fits::MuchBigger if fit && z.grow_to.is_some() => {
@@ -179,13 +242,27 @@ fn size_line(src: &Pair, c: &Disk, fit: bool, fill_lv: bool) -> (Option<String>,
         Fits::MuchBigger => (Some(s::row_much_bigger(&diff)), None),
         Fits::Refused => match z.verdict.as_str() {
             "data_wont_fit" => {
-                let (used, most, need) = (z.used_bytes.map(gb).unwrap_or_default(), z.most_bytes.map(gb).unwrap_or_default(), z.needed_bytes.map(gb).unwrap_or_default());
-                (Some(s::row_wont_fit(&m, &used, &most)), Some(s::wont_fit(&m, &used, &most, &need)))
+                let (used, most, need) = (
+                    z.used_bytes.map(gb).unwrap_or_default(),
+                    z.most_bytes.map(gb).unwrap_or_default(),
+                    z.needed_bytes.map(gb).unwrap_or_default(),
+                );
+                (
+                    Some(s::row_wont_fit(&m, &used, &most)),
+                    Some(s::wont_fit(&m, &used, &most, &need)),
+                )
             }
             "cant_resize" => {
-                let why = z.why.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string()).unwrap_or_else(|| s::CANT_RESIZE_WHY.to_string());
+                let why = z
+                    .why
+                    .as_deref()
+                    .map(|w| Clean::line(w, cap::LINE).as_str().to_string())
+                    .unwrap_or_else(|| s::CANT_RESIZE_WHY.to_string());
                 let used = z.used_bytes.map(gb);
-                (Some(s::row_cant_resize(&m, used.as_deref())), Some(s::cant_resize(&why, &m, used.as_deref())))
+                (
+                    Some(s::row_cant_resize(&m, used.as_deref())),
+                    Some(s::cant_resize(&why, &m, used.as_deref())),
+                )
             }
             v => {
                 let v = Clean::line(v, 32).as_str().to_string();
@@ -201,11 +278,20 @@ const LV_BODY_ROOM: usize = 11;
 
 /// Whether TEXT, wrapped as a dialog wraps it, fits `LV_BODY_ROOM`.
 fn lv_body_fits(text: &str) -> bool {
-    crate::text::wrap(&Clean::text(text, cap::PROBLEM), usize::from(crate::widgets::TEXT_W)).len() <= LV_BODY_ROOM
+    crate::text::wrap(
+        &Clean::text(text, cap::PROBLEM),
+        usize::from(crate::widgets::TEXT_W),
+    )
+    .len()
+        <= LV_BODY_ROOM
 }
 
 #[cfg(test)]
-pub(crate) fn size_line_for_test(src: &Pair, c: &Disk, fit: bool) -> (Option<String>, Option<String>) {
+pub(crate) fn size_line_for_test(
+    src: &Pair,
+    c: &Disk,
+    fit: bool,
+) -> (Option<String>, Option<String>) {
     size_line(src, c, fit, false)
 }
 
@@ -234,7 +320,11 @@ impl App {
         // after the wipe too): a committing run hands them to bko-holt's
         // boot stage to wipe (holt_args, `--wipe-secret`).
         l.wipe_secrets = super::sys::secret_files(&self.session.dir);
-        l.luks_header_dir = self.headers.as_ref().filter(|(_, from)| *from == self.snap).map(|(d, _)| d.clone());
+        l.luks_header_dir = self
+            .headers
+            .as_ref()
+            .filter(|(_, from)| *from == self.snap)
+            .map(|(d, _)| d.clone());
         // Each NAME once: bko-holt refuses a NAME given again with another
         // file (ext-audit 013).  A name in two groups takes the first
         // group's file, as bko-holt itself did before it refused.
@@ -245,7 +335,11 @@ impl App {
                 }
             }
         }
-        for (src, _, arg) in self.map.iter().filter(|(src, _, _)| !self.leave_out.contains(src)) {
+        for (src, _, arg) in self
+            .map
+            .iter()
+            .filter(|(src, _, _)| !self.leave_out.contains(src))
+        {
             l.map.push((src.clone(), arg.clone()));
             if erase {
                 l.erase.push(arg.clone());
@@ -278,13 +372,26 @@ impl App {
 
     /// Run a load that writes one document (a plan, a status): its
     /// document, read; else where to go, its problem screen shown.
-    pub(crate) fn holt_doc(&mut self, ui: &mut dyn Ui, l: &Load, format: &str, title: &str, text: &str) -> Result<crate::json::Value, Go> {
+    pub(crate) fn holt_doc(
+        &mut self,
+        ui: &mut dyn Ui,
+        l: &Load,
+        format: &str,
+        title: &str,
+        text: &str,
+    ) -> Result<crate::json::Value, Go> {
         if let Some(f) = self.holt_lack(&HoltCmd::Load(l)) {
             return Err(self.problem(ui, super::Problem::holt_lacks(s::SCR_DISKS, f)));
         }
-        let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(l)) else { return Err(Go::Back) };
+        let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(l)) else {
+            return Err(Go::Back);
+        };
         // A status is small; a plan carries the stages and the text.
-        cmd.stdout_max = if l.stage == Stage::Status { plan::STATUS_MAX } else { plan::PLAN_MAX };
+        cmd.stdout_max = if l.stage == Stage::Status {
+            plan::STATUS_MAX
+        } else {
+            plan::PLAN_MAX
+        };
         cmd.timeout_ms = PLAN_MS;
         let out = self.run_job(ui, s::SCR_DISKS, title, o(text), cmd)?;
         let version = self.version.clone();
@@ -332,18 +439,32 @@ impl App {
         // advice for that reason alone.  Not said (an older bko-holt): the
         // words that offer room only if bko-holt's say so.
         // Too big for any stick: the first words never offer another.
-        let advice = self.chosen().and_then(super::stick::Machine::no_layout).map(|(_, a)| a);
-        let too_big = self.chosen().is_some_and(super::stick::Machine::layout_too_big);
+        let advice = self
+            .chosen()
+            .and_then(super::stick::Machine::no_layout)
+            .map(|(_, a)| a);
+        let too_big = self
+            .chosen()
+            .is_some_and(super::stick::Machine::layout_too_big);
         let (in_backup, on_stick) = if too_big {
-            (s::NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, s::NO_LAYOUT_ON_STICK_FIRST_TOO_BIG)
+            (
+                s::NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG,
+                s::NO_LAYOUT_ON_STICK_FIRST_TOO_BIG,
+            )
         } else {
             (s::NO_LAYOUT_IN_BACKUP_FIRST, s::NO_LAYOUT_ON_STICK_FIRST)
         };
         let (why, todo) = match (n.none_on_stick, n.none_in_backup, advice) {
             (true, true, Some(a)) => (s::NO_LAYOUT_IN_BACKUP_WHY, s::no_layout_todo(in_backup, a)),
-            (true, true, None) => (s::NO_LAYOUT_IN_BACKUP_WHY, s::NO_LAYOUT_IN_BACKUP_TODO.to_string()),
+            (true, true, None) => (
+                s::NO_LAYOUT_IN_BACKUP_WHY,
+                s::NO_LAYOUT_IN_BACKUP_TODO.to_string(),
+            ),
             (true, false, Some(a)) => (s::NO_LAYOUT_ON_STICK_WHY, s::no_layout_todo(on_stick, a)),
-            (true, false, None) => (s::NO_LAYOUT_ON_STICK_WHY, s::NO_LAYOUT_ON_STICK_TODO.to_string()),
+            (true, false, None) => (
+                s::NO_LAYOUT_ON_STICK_WHY,
+                s::NO_LAYOUT_ON_STICK_TODO.to_string(),
+            ),
             _ => (s::NO_LAYOUT_WHY, s::NO_LAYOUT_TODO.to_string()),
         };
         let p = super::Problem {
@@ -366,7 +487,11 @@ impl App {
             Some(m) => self.zone_of(m),
             None => super::time::Zone::Offset,
         };
-        match self.snaps.iter().find(|x| Some(&x.id) == self.snap.as_ref()) {
+        match self
+            .snaps
+            .iter()
+            .find(|x| Some(&x.id) == self.snap.as_ref())
+        {
             Some(x) => {
                 let full = zone.show(x.time, x.offset);
                 let date: String = full.chars().take(11).collect();
@@ -379,7 +504,10 @@ impl App {
     pub(crate) fn host_name(&self) -> String {
         match self.chosen() {
             Some(m) => m.name().as_str().to_string(),
-            None => self.host.as_deref().map_or_else(|| "this machine".to_string(), |h| Clean::line(h, cap::HOSTNAME).as_str().to_string()),
+            None => self.host.as_deref().map_or_else(
+                || "this machine".to_string(),
+                |h| Clean::line(h, cap::HOSTNAME).as_str().to_string(),
+            ),
         }
     }
 
@@ -390,7 +518,8 @@ impl App {
         // on another one, Review asks again.
         if !self.map.iter().any(|(s, n, _)| s == src && *n == c.node) {
             let boot = std::mem::take(&mut self.accept_empty_boot);
-            self.accept_empty.retain(|d| !boot.iter().any(|b| b.0 == *d));
+            self.accept_empty
+                .retain(|d| !boot.iter().any(|b| b.0 == *d));
         }
         self.map.retain(|(s, n, _)| s != src && *n != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
@@ -423,7 +552,9 @@ impl App {
         if let Err(g) = self.header_dir(ui) {
             return g;
         }
-        let Some(l) = self.full_load(Stage::Plan, true) else { return Go::Back };
+        let Some(l) = self.full_load(Stage::Plan, true) else {
+            return Go::Back;
+        };
         let p = match self.plan_run(ui, &l, s::PLANNING) {
             Ok(p) => p,
             Err(g) => return g,
@@ -432,11 +563,21 @@ impl App {
         // An old disk that holds none of the backup (audit 2026-12-14 A6):
         // asked once, before a disk is chosen for it, No the default.
         if let Some(x) = p.not_in_backup() {
-            let ask: Vec<String> = x.disks.iter().filter(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d)).cloned().collect();
+            let ask: Vec<String> = x
+                .disks
+                .iter()
+                .filter(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d))
+                .cloned()
+                .collect();
             if !ask.is_empty() {
                 self.know_images(x);
                 self.leave_out_asked.extend(ask.iter().cloned());
-                match self.leave_out_question(ui, s::SCR_DISKS, x.os.as_deref().or(p.os_name.as_deref()), &ask) {
+                match self.leave_out_question(
+                    ui,
+                    s::SCR_DISKS,
+                    x.os.as_deref().or(p.os_name.as_deref()),
+                    &ask,
+                ) {
                     // Planned again without it.
                     Ok(true) => return Go::Stay,
                     Ok(false) => {}
@@ -454,24 +595,45 @@ impl App {
             let head = old_disk(i, pair);
             let mut rows = vec![head.clone()];
             plain.push_str(&format!("{head}.\n"));
-            match (&pair.target, pair.target.as_ref().and_then(|t| p.candidate(&t.node))) {
+            match (
+                &pair.target,
+                pair.target.as_ref().and_then(|t| p.candidate(&t.node)),
+            ) {
                 (Some(t), Some(c)) => {
                     let name = disk_name(c.model.as_deref(), &c.node);
                     let same = t.same_identity && t.matched_by != "map";
                     let goes = if same {
-                        let by = if t.matched_by == "wwid" { s::BY_WWID.to_string() } else { serial_of(c.serial.as_deref()).map(|x| s::by_serial(&x)).unwrap_or_else(|| s::BY_IDENTITY.to_string()) };
+                        let by = if t.matched_by == "wwid" {
+                            s::BY_WWID.to_string()
+                        } else {
+                            serial_of(c.serial.as_deref())
+                                .map(|x| s::by_serial(&x))
+                                .unwrap_or_else(|| s::BY_IDENTITY.to_string())
+                        };
                         s::same_disk(&by)
                     } else {
-                        s::goes_to(&name, &gb(c.size_bytes), serial_of(c.serial.as_deref()).as_deref())
+                        s::goes_to(
+                            &name,
+                            &gb(c.size_bytes),
+                            serial_of(c.serial.as_deref()).as_deref(),
+                        )
                     };
                     rows.push(format!("  -> {goes}"));
                     if c.unread.is_some() {
                         rows.push(format!("     {}", s::UNREAD));
                         plain.push_str(&format!("  {}.\n", s::it(s::UNREAD)));
                     }
-                    let chosen = if t.matched_by == "map" { s::CHOSEN_BY_YOU } else { "" };
+                    let chosen = if t.matched_by == "map" {
+                        s::CHOSEN_BY_YOU
+                    } else {
+                        ""
+                    };
                     let erased = format!("     {}", s::WILL_BE_ERASED);
-                    rows.push(format!("{erased}{:>w$}", chosen, w = 66usize.saturating_sub(erased.len())));
+                    rows.push(format!(
+                        "{erased}{:>w$}",
+                        chosen,
+                        w = 66usize.saturating_sub(erased.len())
+                    ));
                     plain.push_str(&format!("  {}\n", s::plain_goes(&goes, !chosen.is_empty())));
                     if same {
                         own.push(s::own_disk(i + 1, &host, &role(pair), &date));
@@ -498,34 +660,72 @@ impl App {
             let name = disk_name(c.model.as_deref(), &c.node);
             match &c.refused {
                 None => {
-                    let serial = serial_of(c.serial.as_deref()).map(|x| format!(", serial {x}")).unwrap_or_default();
-                    after.push(format!("{:<14}{name}, {}{serial}\n{:<14}{}", s::NOT_USED, gb(c.size_bytes), "", contents(c)));
-                    plain_after.push(format!("{} {name}, {}{serial}.\n  {}.", s::NOT_USED, gb(c.size_bytes), s::it(&contents(c))));
+                    let serial = serial_of(c.serial.as_deref())
+                        .map(|x| format!(", serial {x}"))
+                        .unwrap_or_default();
+                    after.push(format!(
+                        "{:<14}{name}, {}{serial}\n{:<14}{}",
+                        s::NOT_USED,
+                        gb(c.size_bytes),
+                        "",
+                        contents(c)
+                    ));
+                    plain_after.push(format!(
+                        "{} {name}, {}{serial}.\n  {}.",
+                        s::NOT_USED,
+                        gb(c.size_bytes),
+                        s::it(&contents(c))
+                    ));
                 }
                 Some((code, text)) => {
                     let why = refusal(code, text);
-                    after.push(format!("{:<14}{name}, {}: {why}", s::NOT_OFFERED, gb(c.size_bytes)));
-                    plain_after.push(format!("{} {name}, {}: {why}.", s::NOT_OFFERED, gb(c.size_bytes)));
+                    after.push(format!(
+                        "{:<14}{name}, {}: {why}",
+                        s::NOT_OFFERED,
+                        gb(c.size_bytes)
+                    ));
+                    plain_after.push(format!(
+                        "{} {name}, {}: {why}.",
+                        s::NOT_OFFERED,
+                        gb(c.size_bytes)
+                    ));
                 }
             }
         }
-        let mut m = Menu::new(Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE), o(&s::had_disks_choose(&host, p.disks.len())), items);
+        let mut m = Menu::new(
+            Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE),
+            o(&s::had_disks_choose(&host, p.disks.len())),
+            items,
+        );
         // Room for every disk's words, however many there are.
         m.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         m.chrome.keys = Some(o(s::DISKS_KEYS));
-        m.notice = self.disks_notice.take().map(|n| Clean::text(&n, cap::PROBLEM));
+        m.notice = self
+            .disks_notice
+            .take()
+            .map(|n| Clean::text(&n, cap::PROBLEM));
         // On the first old disk with nowhere to go, else on OK.
-        match p.disks.iter().position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name)) {
+        match p
+            .disks
+            .iter()
+            .position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name))
+        {
             Some(i) => m.start = i,
             None => m.focus_button = Some(0),
         }
         if full {
             m.buttons = vec![Button::other(s::BTN_OK, None, B_DONE), Button::back()];
         } else {
-            m.buttons = vec![Button::other(s::BTN_THESE_ARE_RIGHT, Some('o'), B_DONE), Button::back(), Button::shell()];
+            m.buttons = vec![
+                Button::other(s::BTN_THESE_ARE_RIGHT, Some('o'), B_DONE),
+                Button::back(),
+                Button::shell(),
+            ];
             plain.push_str(&plain_after.join("\n"));
             m.plain_text = Some(Clean::text(&plain, cap::PROBLEM * (4 + p.candidates.len())));
-            m.plain_items = (0..p.disks.len()).map(|i| o(&s::change_where(i + 1))).collect();
+            m.plain_items = (0..p.disks.len())
+                .map(|i| o(&s::change_where(i + 1)))
+                .collect();
         }
         // Inside Disks (a disk's list, its size screens, OK's plans and
         // what follows them), Back and a problem's Back come back to this
@@ -533,9 +733,16 @@ impl App {
         let here = |g: Go| if g == Go::Back { Go::Stay } else { g };
         match ui.menu(&m) {
             // A disk left out: asked again; No takes it back in.
-            Answer::Ok(i) if i < p.disks.len() && self.leave_out.contains(&p.disks[i].source.name) => {
+            Answer::Ok(i)
+                if i < p.disks.len() && self.leave_out.contains(&p.disks[i].source.name) =>
+            {
                 let d = p.disks[i].source.name.clone();
-                match self.leave_out_question(ui, s::SCR_DISKS, p.os_name.as_deref(), std::slice::from_ref(&d)) {
+                match self.leave_out_question(
+                    ui,
+                    s::SCR_DISKS,
+                    p.os_name.as_deref(),
+                    std::slice::from_ref(&d),
+                ) {
                     Ok(true) => Go::Stay,
                     Ok(false) => {
                         self.leave_out.retain(|x| *x != d);
@@ -557,27 +764,43 @@ impl App {
     /// OK on the overview: every old disk has somewhere to go, the plan
     /// with all of them named has no problem of the disks', and on.
     fn disks_done(&mut self, ui: &mut dyn Ui, p: &Plan) -> Go {
-        if let Some(i) = p.disks.iter().position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name)) {
+        if let Some(i) = p
+            .disks
+            .iter()
+            .position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name))
+        {
             self.disks_notice = Some(s::missing_target(i + 1));
             return Go::Stay;
         }
         // Each mapping named, so the plan reviewed can't move with the
         // disks found.
         for d in &p.disks {
-            let Some(c) = p.target_of(&d.source.name) else { continue };
-            if !self.map.iter().any(|(s, n, _)| *s == d.source.name && *n == c.node) {
+            let Some(c) = p.target_of(&d.source.name) else {
+                continue;
+            };
+            if !self
+                .map
+                .iter()
+                .any(|(s, n, _)| *s == d.source.name && *n == c.node)
+            {
                 let src = d.source.name.clone();
-                let keep: Vec<(String, Fit, bool)> = self.fit.iter().filter(|f| f.0 == src).cloned().collect();
+                let keep: Vec<(String, Fit, bool)> =
+                    self.fit.iter().filter(|f| f.0 == src).cloned().collect();
                 let c = c.clone();
                 self.map_to(&src, &c, keep.first().map(|f| (f.1, f.2)));
             }
         }
-        let Some(l) = self.full_load(Stage::Plan, true) else { return Go::Back };
+        let Some(l) = self.full_load(Stage::Plan, true) else {
+            return Go::Back;
+        };
         let p = match self.plan_run(ui, &l, s::PLANNING) {
             Ok(p) => p,
             Err(g) => return g,
         };
-        let first = p.problems_in(plan::DISK_CODES).next().map(|x| x.text.clone());
+        let first = p
+            .problems_in(plan::DISK_CODES)
+            .next()
+            .map(|x| x.text.clone());
         if let Some(t) = first {
             self.disks_notice = Some(s::disk_problem(Clean::line(&t, cap::PROBLEM).as_str()));
             self.plan = Some(p);
@@ -588,7 +811,9 @@ impl App {
         self.resume = None;
         // What bko-holt finds on these disks already: a resume's
         // passphrase is the one given then.
-        let Some(l) = self.full_load(Stage::Status, false) else { return Go::Back };
+        let Some(l) = self.full_load(Stage::Status, false) else {
+            return Go::Back;
+        };
         match self.status_run(ui, &l) {
             Ok(st) => self.status = Some(st),
             Err(g) => return g,
@@ -611,7 +836,12 @@ impl App {
     fn one_disk(&mut self, ui: &mut dyn Ui, p: &Plan, i: usize) -> Option<Go> {
         let pair = p.disks.get(i)?.clone();
         let src = pair.source.name.clone();
-        let offered: Vec<Disk> = p.candidates.iter().filter(|c| c.refused.is_none() && c.target_of.as_deref().is_none_or(|t| t == src)).cloned().collect();
+        let offered: Vec<Disk> = p
+            .candidates
+            .iter()
+            .filter(|c| c.refused.is_none() && c.target_of.as_deref().is_none_or(|t| t == src))
+            .cloned()
+            .collect();
         let host = self.host_name();
         let mut text = format!("{}\n  {}", s::from_backup_of(&host), old_disk(i, &pair));
         if let Some(x) = serial_of(pair.source.serial.as_deref()) {
@@ -621,23 +851,56 @@ impl App {
         text.push_str(s::PUT_IT_ON);
         let (items, plain_items, blocked) = self.one_disk_rows(&pair, &offered);
         let mut after = Vec::new();
-        for c in p.candidates.iter().filter(|c| c.refused.is_none() && c.target_of.as_deref().is_some_and(|t| t != src)) {
-            let n = p.disks.iter().position(|d| Some(d.source.name.as_str()) == c.target_of.as_deref()).map_or(0, |k| k + 1);
-            after.push(format!("{:<15}{}, {}", s::ALREADY_USED, disk_name(c.model.as_deref(), &c.node), s::for_old_disk(n)));
+        for c in p
+            .candidates
+            .iter()
+            .filter(|c| c.refused.is_none() && c.target_of.as_deref().is_some_and(|t| t != src))
+        {
+            let n = p
+                .disks
+                .iter()
+                .position(|d| Some(d.source.name.as_str()) == c.target_of.as_deref())
+                .map_or(0, |k| k + 1);
+            after.push(format!(
+                "{:<15}{}, {}",
+                s::ALREADY_USED,
+                disk_name(c.model.as_deref(), &c.node),
+                s::for_old_disk(n)
+            ));
         }
         for c in p.candidates.iter().filter(|c| c.refused.is_some()) {
             let (code, t) = c.refused.clone().unwrap_or_default();
-            after.push(format!("{:<15}{}, {}: {}", s::NOT_OFFERED, disk_name(c.model.as_deref(), &c.node), gb(c.size_bytes), refusal(&code, &t)));
+            after.push(format!(
+                "{:<15}{}, {}: {}",
+                s::NOT_OFFERED,
+                disk_name(c.model.as_deref(), &c.node),
+                gb(c.size_bytes),
+                refusal(&code, &t)
+            ));
         }
         if offered.is_empty() {
-            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM * (1 + p.candidates.len())));
+            let m = Message::new(
+                Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())),
+                Clean::text(
+                    &format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")),
+                    cap::PROBLEM * (1 + p.candidates.len()),
+                ),
+            );
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back => None,
                 a => Some(Go::of(a)),
             };
         }
-        let current = pair.target.as_ref().and_then(|t| offered.iter().position(|c| c.node == t.node));
-        let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&text, cap::PROBLEM), items, Some(current.unwrap_or(0)));
+        let current = pair
+            .target
+            .as_ref()
+            .and_then(|t| offered.iter().position(|c| c.node == t.node));
+        let mut r = Radio::new(
+            Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())),
+            Clean::text(&text, cap::PROBLEM),
+            items,
+            Some(current.unwrap_or(0)),
+        );
         r.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         r.blocked = blocked;
         r.plain_items = plain_items;
@@ -652,7 +915,8 @@ impl App {
                         Ok(true) => return None,
                         // A third row refused: its row says so now.
                         Ok(false) if self.lv_refused.len() != refused => {
-                            (r.items, r.plain_items, r.blocked) = self.one_disk_rows(&pair, &offered);
+                            (r.items, r.plain_items, r.blocked) =
+                                self.one_disk_rows(&pair, &offered);
                         }
                         Ok(false) => continue,
                         Err(g) => return Some(g),
@@ -668,20 +932,37 @@ impl App {
     /// name, size and serial, what is on it and its size line, the plain
     /// mode's row, and why a row can't be taken.  Built again when the
     /// much bigger screen's third row was refused (`lv_refused`).
-    fn one_disk_rows(&self, pair: &Pair, offered: &[Disk]) -> (Vec<Clean>, Vec<Clean>, Vec<(usize, Clean)>) {
+    fn one_disk_rows(
+        &self,
+        pair: &Pair,
+        offered: &[Disk],
+    ) -> (Vec<Clean>, Vec<Clean>, Vec<(usize, Clean)>) {
         let src = &pair.source.name;
         let mut items = Vec::new();
         let mut plain_items = Vec::new();
         let mut blocked = Vec::new();
         for (j, c) in offered.iter().enumerate() {
             let name = disk_name(c.model.as_deref(), &c.node);
-            let serial = serial_of(c.serial.as_deref()).map(|x| format!("serial {x}")).unwrap_or_else(|| s::NO_SERIAL.to_string());
-            let lv_ok = self.fit_fill_lv && !self.lv_refused.iter().any(|(a, b)| *a == pair.source.name && *b == c.node);
+            let serial = serial_of(c.serial.as_deref())
+                .map(|x| format!("serial {x}"))
+                .unwrap_or_else(|| s::NO_SERIAL.to_string());
+            let lv_ok = self.fit_fill_lv
+                && !self
+                    .lv_refused
+                    .iter()
+                    .any(|(a, b)| *a == pair.source.name && *b == c.node);
             let (line, why) = size_line(pair, c, self.fit_per_disk, lv_ok);
             // The serial on a row of its own when it doesn't fit beside
             // the name: never cut.
             let first = format!("{name:<24}{:>7}  {serial}", gb(c.size_bytes));
-            let mut rows = if first.chars().count() <= RADIO_ROW { vec![first] } else { vec![format!("{name:<24}{:>7}", gb(c.size_bytes)), format!("  {serial}")] };
+            let mut rows = if first.chars().count() <= RADIO_ROW {
+                vec![first]
+            } else {
+                vec![
+                    format!("{name:<24}{:>7}", gb(c.size_bytes)),
+                    format!("  {serial}"),
+                ]
+            };
             // The rest indented, wrapped at the row's end, never cut.
             for l in std::iter::once(contents(c)).chain(line.clone()) {
                 for w in crate::text::wrap(&Clean::text(&l, cap::PROBLEM), RADIO_ROW - 2) {
@@ -717,9 +998,17 @@ impl App {
             Fits::MuchBigger => self.much_bigger(ui, p, pair, c, s::MUCH_BIGGER_TITLE),
             // No --fit on this stick (`fit_per_disk`): a bigger disk keeps
             // the old sizes, and the list doesn't take a smaller one.
-            Fits::LittleBigger(_) if !self.fit_per_disk => self.much_bigger(ui, p, pair, c, s::LITTLE_BIGGER_TITLE),
-            Fits::LittleSmaller(_) | Fits::MuchSmaller(_) | Fits::BeyondLimit if !self.fit_per_disk => Ok(false),
-            Fits::LittleSmaller(pc) | Fits::LittleBigger(pc) => self.size_offer(ui, p, pair, c, &z, pc),
+            Fits::LittleBigger(_) if !self.fit_per_disk => {
+                self.much_bigger(ui, p, pair, c, s::LITTLE_BIGGER_TITLE)
+            }
+            Fits::LittleSmaller(_) | Fits::MuchSmaller(_) | Fits::BeyondLimit
+                if !self.fit_per_disk =>
+            {
+                Ok(false)
+            }
+            Fits::LittleSmaller(pc) | Fits::LittleBigger(pc) => {
+                self.size_offer(ui, p, pair, c, &z, pc)
+            }
             Fits::MuchSmaller(f) => self.decide(ui, p, pair, c, &z, Some(f)),
             Fits::BeyondLimit => self.decide(ui, p, pair, c, &z, None),
             // The list doesn't take a refused row; this is the same.
@@ -744,12 +1033,23 @@ impl App {
     /// bko-holt's refusal of SRC's fit in the second plan FP, if any: its
     /// text.
     fn fit_refusal(fp: &Plan, src: &str) -> Option<String> {
-        fp.problems.iter().find(|x| x.disk.as_deref() == Some(src) && plan::DISK_CODES.contains(&x.code.as_str())).map(|x| x.text.clone())
+        fp.problems
+            .iter()
+            .find(|x| x.disk.as_deref() == Some(src) && plan::DISK_CODES.contains(&x.code.as_str()))
+            .map(|x| x.text.clone())
     }
 
     /// The offer: a disk up to 10 % smaller (or only free space lost),
     /// or up to 10 % bigger.
-    fn size_offer(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, z: &Size, pc: u64) -> Result<bool, Go> {
+    fn size_offer(
+        &mut self,
+        ui: &mut dyn Ui,
+        p: &Plan,
+        pair: &Pair,
+        c: &Disk,
+        z: &Size,
+        pc: u64,
+    ) -> Result<bool, Go> {
         let src = pair.source.name.clone();
         let fp = match self.fit_plan(ui, &src, c, Fit::Pct(pc)) {
             Ok(x) => x,
@@ -757,15 +1057,35 @@ impl App {
             Err(g) => return Err(g),
         };
         let smaller = c.size_bytes < pair.source.size_bytes;
-        let (old_name, new_name) = (disk_name(pair.source.model.as_deref(), &src), disk_name(c.model.as_deref(), &c.node));
-        let n = p.disks.iter().position(|d| d.source.name == src).map_or(1, |k| k + 1);
+        let (old_name, new_name) = (
+            disk_name(pair.source.model.as_deref(), &src),
+            disk_name(c.model.as_deref(), &c.node),
+        );
+        let n = p
+            .disks
+            .iter()
+            .position(|d| d.source.name == src)
+            .map_or(1, |k| k + 1);
         let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
-        let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, smaller);
+        let mut text = s::was_is(
+            n,
+            &old_name,
+            &gb(pair.source.size_bytes),
+            &new_name,
+            &gb(c.size_bytes),
+            &diff,
+            smaller,
+        );
         // bko-holt's second plan has the last word: a refusal of this
         // pair there is shown, and nothing can be taken.
-        let refused = fp.problems.iter().find(|x| x.disk.as_deref() == Some(src.as_str()) && plan::DISK_CODES.contains(&x.code.as_str()));
+        let refused = fp.problems.iter().find(|x| {
+            x.disk.as_deref() == Some(src.as_str()) && plan::DISK_CODES.contains(&x.code.as_str())
+        });
         let m = mount_of(z);
-        let (old, new) = (z.old_bytes.map(gb).unwrap_or_default(), z.new_bytes.map(gb).unwrap_or_default());
+        let (old, new) = (
+            z.old_bytes.map(gb).unwrap_or_default(),
+            z.new_bytes.map(gb).unwrap_or_default(),
+        );
         let system = z.mount.as_deref() == Some("/");
         if let Some(x) = refused {
             text.push_str("\n\n");
@@ -775,13 +1095,28 @@ impl App {
             text.push_str(s::SLACK_TEXT);
         } else if smaller {
             text.push_str("\n\n");
-            text.push_str(&s::shrink_text(system, &m, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), z.used_bytes.map(gb).as_deref(), z.is_roomy()));
+            text.push_str(&s::shrink_text(
+                system,
+                &m,
+                &old,
+                &new,
+                &pct(z.change_pct.unwrap_or(0.0)),
+                z.used_bytes.map(gb).as_deref(),
+                z.is_roomy(),
+            ));
         } else {
             // What grows: the mount, or the partition alone where what is
             // mounted keeps its size (bko-holt's `grow.mount_stays`).
             let (g, stays) = grow_of(z);
             text.push_str("\n\n");
-            text.push_str(&s::grow_text(system && stays.is_none(), &g, &old, &new, &pct(z.change_pct.unwrap_or(0.0)), &diff));
+            text.push_str(&s::grow_text(
+                system && stays.is_none(),
+                &g,
+                &old,
+                &new,
+                &pct(z.change_pct.unwrap_or(0.0)),
+                &diff,
+            ));
             if let Some(x) = stays {
                 text.push('\n');
                 text.push_str(&x);
@@ -791,21 +1126,35 @@ impl App {
             text.push_str("\n\n");
             text.push_str(s::OR_ANOTHER);
         }
-        let title = if smaller { s::LITTLE_SMALLER_TITLE } else { s::LITTLE_BIGGER_TITLE };
-        let mut msg = Message::new(Chrome::ours(s::SCR_DISKS, title), Clean::text(&text, cap::PROBLEM));
+        let title = if smaller {
+            s::LITTLE_SMALLER_TITLE
+        } else {
+            s::LITTLE_BIGGER_TITLE
+        };
+        let mut msg = Message::new(
+            Chrome::ours(s::SCR_DISKS, title),
+            Clean::text(&text, cap::PROBLEM),
+        );
         msg.buttons = Vec::new();
         if refused.is_none() {
-            msg.buttons.push(Button::other(if smaller { s::BTN_SHRINK } else { s::BTN_GROW }, None, B_SHRINK));
+            msg.buttons.push(Button::other(
+                if smaller { s::BTN_SHRINK } else { s::BTN_GROW },
+                None,
+                B_SHRINK,
+            ));
             if !smaller {
-                msg.buttons.push(Button::other(s::BTN_KEEP_SIZES, None, B_KEEP));
+                msg.buttons
+                    .push(Button::other(s::BTN_KEEP_SIZES, None, B_KEEP));
             }
         }
         // A bigger disk's offer has Keep in its place (four buttons don't
         // fit the box); Esc and Back are the disk list either way.
         if smaller || refused.is_some() {
-            msg.buttons.push(Button::other(s::BTN_ANOTHER_DISK, None, B_ANOTHER));
+            msg.buttons
+                .push(Button::other(s::BTN_ANOTHER_DISK, None, B_ANOTHER));
         }
-        msg.buttons.push(Button::other(s::BTN_RAW, Some('o'), B_RAW));
+        msg.buttons
+            .push(Button::other(s::BTN_RAW, Some('o'), B_RAW));
         // A fix is never the default: another disk, or keeping the sizes.
         msg.focus = if refused.is_some() { 0 } else { 1 };
         msg.chrome.keys = Some(o(s::OFFER_KEYS));
@@ -834,7 +1183,15 @@ impl App {
     /// nothing is chosen at first.  PC the fit (`--fit SRC=PCT` up to 99 %,
     /// `--fit SRC=fill` past it); None: an older bko-holt's `beyond_limit`,
     /// and only another disk is offered.
-    fn decide(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, z: &Size, pc: Option<Fit>) -> Result<bool, Go> {
+    fn decide(
+        &mut self,
+        ui: &mut dyn Ui,
+        p: &Plan,
+        pair: &Pair,
+        c: &Disk,
+        z: &Size,
+        pc: Option<Fit>,
+    ) -> Result<bool, Go> {
         let src = pair.source.name.clone();
         let mut refused: Option<String> = None;
         if let Some(pc) = pc {
@@ -846,15 +1203,41 @@ impl App {
                 Err(g) => return Err(g),
             }
         }
-        let (old_name, new_name) = (disk_name(pair.source.model.as_deref(), &src), disk_name(c.model.as_deref(), &c.node));
-        let n = p.disks.iter().position(|d| d.source.name == src).map_or(1, |k| k + 1);
+        let (old_name, new_name) = (
+            disk_name(pair.source.model.as_deref(), &src),
+            disk_name(c.model.as_deref(), &c.node),
+        );
+        let n = p
+            .disks
+            .iter()
+            .position(|d| d.source.name == src)
+            .map_or(1, |k| k + 1);
         let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
         let m = mount_of(z);
-        let (old, new) = (z.old_bytes.map(gb).unwrap_or_default(), z.new_bytes.map(gb).unwrap_or_default());
+        let (old, new) = (
+            z.old_bytes.map(gb).unwrap_or_default(),
+            z.new_bytes.map(gb).unwrap_or_default(),
+        );
         let used = z.used_bytes.map(gb).unwrap_or_default();
-        let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, true);
+        let mut text = s::was_is(
+            n,
+            &old_name,
+            &gb(pair.source.size_bytes),
+            &new_name,
+            &gb(c.size_bytes),
+            &diff,
+            true,
+        );
         text.push_str("\n\n");
-        text.push_str(&s::decide_sizes(&m, &pct(z.change_pct.unwrap_or(0.0)), &old, &new, &used, pc.is_some(), z.is_roomy()));
+        text.push_str(&s::decide_sizes(
+            &m,
+            &pct(z.change_pct.unwrap_or(0.0)),
+            &old,
+            &new,
+            &used,
+            pc.is_some(),
+            z.is_roomy(),
+        ));
         let mut rows = Vec::new();
         match (&refused, pc) {
             (Some(why), _) => {
@@ -873,10 +1256,19 @@ impl App {
         }
         rows.push(o(s::CHOOSE_ANOTHER));
         let shrink_row = rows.len() == 2;
-        let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, s::MUCH_SMALLER_TITLE), Clean::text(&text, cap::PROBLEM), rows.clone(), None);
+        let mut r = Radio::new(
+            Chrome::ours(s::SCR_DISKS, s::MUCH_SMALLER_TITLE),
+            Clean::text(&text, cap::PROBLEM),
+            rows.clone(),
+            None,
+        );
         r.none = o(s::CHOOSE_ONE_FIRST);
         r.plain_items = rows;
-        r.buttons = vec![Button::ok(), Button::other(s::BTN_RAW, Some('o'), B_RAW), Button::back()];
+        r.buttons = vec![
+            Button::ok(),
+            Button::other(s::BTN_RAW, Some('o'), B_RAW),
+            Button::back(),
+        ];
         r.chrome.keys = Some(o(s::DECIDE_KEYS));
         loop {
             match ui.radio(&r) {
@@ -910,16 +1302,33 @@ impl App {
     /// third row grows both (`--fit SRC=fill-lv`), its second plan having
     /// the last word as Grow's does; where it can't, the text gives
     /// bko-holt's reason.
-    fn much_bigger(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk, title: &str) -> Result<bool, Go> {
+    fn much_bigger(
+        &mut self,
+        ui: &mut dyn Ui,
+        p: &Plan,
+        pair: &Pair,
+        c: &Disk,
+        title: &str,
+    ) -> Result<bool, Go> {
         let src = pair.source.name.clone();
         let z = c.size_for(&src).cloned().unwrap_or_default();
-        let (old_name, new_name) = (disk_name(pair.source.model.as_deref(), &src), disk_name(c.model.as_deref(), &c.node));
-        let n = p.disks.iter().position(|d| d.source.name == src).map_or(1, |k| k + 1);
+        let (old_name, new_name) = (
+            disk_name(pair.source.model.as_deref(), &src),
+            disk_name(c.model.as_deref(), &c.node),
+        );
+        let n = p
+            .disks
+            .iter()
+            .position(|d| d.source.name == src)
+            .map_or(1, |k| k + 1);
         let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
         let (m, stays) = grow_of(&z);
         let old = z.old_bytes.map(gb).unwrap_or_default();
         let unused = (z.grow_unused > 0).then(|| gb(z.grow_unused));
-        let mut why_not = z.grow_why.as_deref().map(|w| Clean::line(w, cap::LINE).as_str().to_string());
+        let mut why_not = z
+            .grow_why
+            .as_deref()
+            .map(|w| Clean::line(w, cap::LINE).as_str().to_string());
         let mut new = z.grow_to.map(gb);
         if !self.fit_per_disk {
             new = None;
@@ -929,28 +1338,72 @@ impl App {
         // bko-holt takes it.
         let lv_on = self.fit_fill_lv && stays.is_some();
         let lv_luks = z.grow_lv.as_ref().is_some_and(|l| l.luks);
-        let lv_old = z.grow_lv.as_ref().and_then(|l| l.old_bytes).map(gb).unwrap_or_default();
+        let lv_old = z
+            .grow_lv
+            .as_ref()
+            .and_then(|l| l.old_bytes)
+            .map(gb)
+            .unwrap_or_default();
         let mut lv = lv_grows(&z).filter(|_| lv_on);
-        let mut lv_why = z.grow_lv.as_ref().filter(|l| lv_on && !l.possible).and_then(|l| l.why.as_deref()).map(why_short);
-        let lv_mount = z.grow_lv.as_ref().and_then(|l| l.mount.clone()).or(z.mount.clone()).map(|m| Clean::line(&m, 64).as_str().to_string());
+        let mut lv_why = z
+            .grow_lv
+            .as_ref()
+            .filter(|l| lv_on && !l.possible)
+            .and_then(|l| l.why.as_deref())
+            .map(why_short);
+        let lv_mount = z
+            .grow_lv
+            .as_ref()
+            .and_then(|l| l.mount.clone())
+            .or(z.mount.clone())
+            .map(|m| Clean::line(&m, 64).as_str().to_string());
         loop {
-            let mut text = s::was_is(n, &old_name, &gb(pair.source.size_bytes), &new_name, &gb(c.size_bytes), &diff, false);
+            let mut text = s::was_is(
+                n,
+                &old_name,
+                &gb(pair.source.size_bytes),
+                &new_name,
+                &gb(c.size_bytes),
+                &diff,
+                false,
+            );
             text.push_str("\n\n");
             match (&lv, &new) {
                 (Some((lm, name, to)), Some(nw)) => {
-                    let x = s::GrowLvText { part: &m, mount: lm, lv: name, luks: lv_luks };
+                    let x = s::GrowLvText {
+                        part: &m,
+                        mount: lm,
+                        lv: name,
+                        luks: lv_luks,
+                    };
                     // Whole where it fits the screen beside the three
                     // rows; else its last sentences go, never the figures.
                     let head = std::mem::take(&mut text);
                     for drop in 0..=2 {
-                        text = format!("{head}{}", s::much_bigger_lv_text_short(&diff, &x, (&old, nw), (&lv_old, &gb(*to)), unused.as_deref(), drop));
+                        text = format!(
+                            "{head}{}",
+                            s::much_bigger_lv_text_short(
+                                &diff,
+                                &x,
+                                (&old, nw),
+                                (&lv_old, &gb(*to)),
+                                unused.as_deref(),
+                                drop
+                            )
+                        );
                         if lv_body_fits(&text) {
                             break;
                         }
                     }
                 }
                 _ => {
-                    text.push_str(&s::much_bigger_text(&diff, &m, new.as_deref().map(|nw| (old.as_str(), nw)), why_not.as_deref(), unused.as_deref()));
+                    text.push_str(&s::much_bigger_text(
+                        &diff,
+                        &m,
+                        new.as_deref().map(|nw| (old.as_str(), nw)),
+                        why_not.as_deref(),
+                        unused.as_deref(),
+                    ));
                     // Where the LV can't grow with it, bko-holt's reason
                     // is why what is mounted keeps its size.
                     if let (Some(x), Some(_)) = (&stays, &new) {
@@ -971,10 +1424,19 @@ impl App {
             }
             // DECISION(bigger-disk-keeps-sizes): on a much bigger disk, keeping the old sizes is
             // chosen at first. Alternative: Grow is. User, 2026-11-24.
-            let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, title), Clean::text(&text, cap::PROBLEM), rows.clone(), Some(0));
+            let mut r = Radio::new(
+                Chrome::ours(s::SCR_DISKS, title),
+                Clean::text(&text, cap::PROBLEM),
+                rows.clone(),
+                Some(0),
+            );
             r.plain_items = rows;
             r.empty_takes = true;
-            r.buttons = vec![Button::ok(), Button::other(s::BTN_RAW, Some('o'), B_RAW), Button::back()];
+            r.buttons = vec![
+                Button::ok(),
+                Button::other(s::BTN_RAW, Some('o'), B_RAW),
+                Button::back(),
+            ];
             r.chrome.keys = Some(o(s::MUCH_BIGGER_KEYS));
             loop {
                 match ui.radio(&r) {
@@ -1039,30 +1501,82 @@ mod tests {
         let body = |old: &str, new: &str, x: &s::GrowLvText, unused: Option<&str>, drop: usize| {
             let mut t = s::was_is(1, old, "500 GB", new, "2.50 TB", "2.00 TB", false);
             t.push_str("\n\n");
-            t + &s::much_bigger_lv_text_short("2.00 TB", x, ("465 GB", "2.20 TB"), ("448 GB", "2.10 TB"), unused, drop)
+            t + &s::much_bigger_lv_text_short(
+                "2.00 TB",
+                x,
+                ("465 GB", "2.20 TB"),
+                ("448 GB", "2.10 TB"),
+                unused,
+                drop,
+            )
         };
-        let x = s::GrowLvText { part: "sda3", mount: "/", lv: "vg/root", luks: true };
-        assert!(lv_body_fits(&body("Samsung SSD 870 EVO 500GB", "CT1000P3PSSD8", &x, None, 0)));
-        let x = s::GrowLvText { part: "nvme0n1p3", mount: "/", lv: "ubuntu-vg/ubuntu-lv", luks: true };
-        let (old, new) = ("Samsung SSD 990 PRO with Heatsink 2TB", "WD_BLACK SN850X HS 4000GB with Heatsink");
+        let x = s::GrowLvText {
+            part: "sda3",
+            mount: "/",
+            lv: "vg/root",
+            luks: true,
+        };
+        assert!(lv_body_fits(&body(
+            "Samsung SSD 870 EVO 500GB",
+            "CT1000P3PSSD8",
+            &x,
+            None,
+            0
+        )));
+        let x = s::GrowLvText {
+            part: "nvme0n1p3",
+            mount: "/",
+            lv: "ubuntu-vg/ubuntu-lv",
+            luks: true,
+        };
+        let (old, new) = (
+            "Samsung SSD 990 PRO with Heatsink 2TB",
+            "WD_BLACK SN850X HS 4000GB with Heatsink",
+        );
         assert!(!lv_body_fits(&body(old, new, &x, Some("80.0 GB"), 0)));
         assert!((0..=2).any(|d| lv_body_fits(&body(old, new, &x, Some("80.0 GB"), d))));
     }
 
     #[test]
     fn contents_and_refusals_in_words() {
-        let mut d = Disk { node: "sdb".into(), blank: true, ..Disk::default() };
+        let mut d = Disk {
+            node: "sdb".into(),
+            blank: true,
+            ..Disk::default()
+        };
         assert_eq!(contents(&d), s::BLANK);
         d.blank = false;
-        d.contents = vec![plan::Content { dev: "sdb1".into(), kind: Some("ext4".into()), label: Some("photos".into()), size_bytes: None, used_bytes: Some(312_000_000_000) }];
-        assert_eq!(contents(&d), "has data: 1 partition, ext4 \"photos\", 312 GB used");
+        d.contents = vec![plan::Content {
+            dev: "sdb1".into(),
+            kind: Some("ext4".into()),
+            label: Some("photos".into()),
+            size_bytes: None,
+            used_bytes: Some(312_000_000_000),
+        }];
+        assert_eq!(
+            contents(&d),
+            "has data: 1 partition, ext4 \"photos\", 312 GB used"
+        );
         // A read error: never "blank", and said of what was found too.
         d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());
-        assert_eq!(contents(&d), format!("has data: 1 partition, ext4 \"photos\", 312 GB used; {}", s::UNREAD));
+        assert_eq!(
+            contents(&d),
+            format!(
+                "has data: 1 partition, ext4 \"photos\", 312 GB used; {}",
+                s::UNREAD
+            )
+        );
         d.contents.clear();
         assert_eq!(contents(&d), s::UNREAD);
-        assert_eq!(s::it(&contents(&d)), "It can't all be read, and may be failing");
+        assert_eq!(
+            s::it(&contents(&d)),
+            "It can't all be read, and may be failing"
+        );
         assert_eq!(refusal("boot_disk", "x"), s::REFUSED_STICK);
-        assert_eq!(refusal("frobbed", "sdq is frobbed\u{1b}[2J"), "sdq is frobbed?[2J", "an unknown code: bko-holt's text, cleaned");
+        assert_eq!(
+            refusal("frobbed", "sdq is frobbed\u{1b}[2J"),
+            "sdq is frobbed?[2J",
+            "an unknown code: bko-holt's text, cleaned"
+        );
     }
 }

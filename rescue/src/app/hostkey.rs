@@ -10,7 +10,8 @@
 //! The key the user accepts is appended to root's known_hosts on the live
 //! system (in RAM), and taken out again when the session ends: only the
 //! bytes bko-rescue added, the file's other lines, mode and modification
-//! time as they were; a file (or `~/.ssh`) it made is removed.  A record
+//! time as they were; a file (or `~/.ssh`) it made is removed.  (A newline
+//! it had to put before its line stays if another line now follows.)  A record
 //! of each addition is a file in the session's directory, so a later
 //! bko-rescue that wipes a session a detached restore kept also takes
 //! its keys out (`undo_all`).
@@ -447,13 +448,7 @@ fn undo_file(a: &Added) {
     let Some(file) = plain_file(&a.path) else {
         return;
     };
-    let line_alone = format!("{}\n", a.line);
-    let cut = cut_last(&file, &a.bytes())
-        // The newline before it may be gone with an edit.
-        .or_else(|| cut_last(&file, line_alone.as_bytes()))
-        .unwrap_or_else(|| file.clone());
-    // This takes the line itself too, if ssh rewrote it.
-    let rest = strip(&cut, &a.blobs(), &a.had);
+    let rest = without_added(a, &file);
     if rest == file {
         return;
     }
@@ -467,6 +462,27 @@ fn undo_file(a: &Added) {
     if let Some(t) = a.mtime.and_then(time) {
         let _ = written.set_times(FileTimes::new().set_modified(t));
     }
+}
+
+/// FILE without the line added and the server's keys ssh added since, whole
+/// lines only.  The newline put before the line goes too, unless another
+/// line now follows it.
+fn without_added(a: &Added, file: &[u8]) -> Vec<u8> {
+    // This takes the line itself too, if ssh rewrote it.
+    let strip = |part: &[u8]| strip(part, &a.blobs(), &a.had);
+
+    let line = format!("{}\n", a.line);
+    let Some(at) = last_line(file, line.as_bytes()) else {
+        return strip(file);
+    };
+    let before = &file[..at];
+    let after = &file[at + line.len()..];
+    let mut rest = strip(&[before, after].concat());
+    let nothing_follows = rest == strip(before);
+    if a.lead && nothing_follows {
+        rest.pop();
+    }
+    rest
 }
 
 /// ssh's copy from a rewrite this session caused: gone if it wasn't there
@@ -499,10 +515,17 @@ fn plain_file(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
 }
 
-/// FILE without the last PART in it (never empty); None if it has none.
-fn cut_last(file: &[u8], part: &[u8]) -> Option<Vec<u8>> {
-    let at = file.windows(part.len()).rposition(|w| w == part)?;
-    Some([&file[..at], &file[at + part.len()..]].concat())
+/// Where the last of FILE's lines that is LINE (its newline included)
+/// starts; None if none is.
+fn last_line(file: &[u8], line: &[u8]) -> Option<usize> {
+    let mut at = file.len();
+    for l in file.split_inclusive(|b| *b == b'\n').rev() {
+        at -= l.len();
+        if l == line {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// FILE without each line holding one of BLOBS that HAD doesn't list (each
@@ -891,6 +914,61 @@ mod tests {
         fs::write(&h.kh, format!("{LINE}\n")).unwrap();
         h.undo();
         assert_eq!(text(&h.kh), "");
+    }
+
+    #[test]
+    fn undo_never_joins_two_lines() {
+        // The file didn't end in a newline, so one went before our line.
+        let before = "old.example ssh-ed25519 AAAA1\nother ssh-rsa AAAA2";
+        let learned = "nas.local ssh-rsa RRRR1\n";
+        let theirs = "theirs ssh-rsa AAAA9\n";
+        for (since, after) in [
+            (String::new(), before.to_string()),
+            (theirs.to_string(), format!("{before}\n{theirs}")),
+            ("no newline".to_string(), format!("{before}\nno newline")),
+            ("\n".to_string(), format!("{before}\n\n")),
+            // What ssh learned goes, and then nothing needs the newline.
+            (learned.to_string(), before.to_string()),
+            (format!("{learned}{theirs}"), format!("{before}\n{theirs}")),
+        ] {
+            let h = Home::knowing("joins", before);
+            h.add(0, LINE, &offered());
+            append(&h.kh, &since);
+            h.undo();
+            assert_eq!(text(&h.kh), after, "since: {since:?}");
+        }
+        // Two additions, and a line between them.
+        let h = Home::knowing("joins", before);
+        h.add(0, LINE, &[]);
+        append(&h.kh, theirs);
+        h.add(1, "[nas.local]:2222 ssh-ed25519 AAAA4", &[]);
+        h.undo();
+        assert_eq!(text(&h.kh), format!("{before}\n{theirs}"));
+        // A record from before old= and the server's other keys were kept.
+        let h = Home::knowing("joins", format!("{before}\n{LINE}\n{theirs}"));
+        let path = h.kh.display();
+        let early = format!("file=0\ndir=0\nlead=1\nmtime=\npath={path}\nline={LINE}\n");
+        fs::write(h.record(0), early).unwrap();
+        h.undo();
+        assert_eq!(text(&h.kh), format!("{before}\n{theirs}"));
+    }
+
+    #[test]
+    fn undo_takes_only_whole_lines() {
+        // Our line is also the end of one the file had before, and of a
+        // comment written since.
+        let before = format!("backup.{LINE}\n");
+        let h = Home::knowing("whole", &before);
+        h.add(0, LINE, &[]);
+        append(&h.kh, &format!("# {LINE}\n"));
+        h.undo();
+        assert_eq!(text(&h.kh), format!("{before}# {LINE}\n"));
+        // Ours taken out by hand: the other one stays whole.
+        fs::write(&h.kh, &before).unwrap();
+        h.add(0, LINE, &[]);
+        fs::write(&h.kh, &before).unwrap();
+        h.undo();
+        assert_eq!(text(&h.kh), before);
     }
 
     #[test]

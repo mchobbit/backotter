@@ -7,13 +7,23 @@ pub(super) fn is_alnum(c: u8) -> bool {
 }
 
 fn hex_val(c: u8) -> u8 {
-    (c as char).to_digit(16).unwrap_or(0) as u8
+    match c {
+        b'0'..=b'9' => c - b'0',
+        b'a'..=b'f' => c - b'a' + 10,
+        b'A'..=b'F' => c - b'A' + 10,
+        _ => 0,
+    }
 }
 
+/// The bytes that `h` spells in hex.  It never fails: what is no hex digit
+/// counts as 0, and so does the low half that an odd last digit lacks.
 pub(super) fn hex_bytes(h: &str) -> Vec<u8> {
     h.as_bytes()
         .chunks(2)
-        .map(|p| (hex_val(p[0]) << 4) | hex_val(*p.get(1).unwrap_or(&b'0')))
+        .map(|pair| {
+            let low = pair.get(1).map_or(0, |&c| hex_val(c));
+            (hex_val(pair[0]) << 4) | low
+        })
         .collect()
 }
 

@@ -206,23 +206,26 @@ fn plain_name(n: &str) -> bool {
         && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// A directory only we can read: a real directory (not a symlink), with
-/// no group or other bits.
+/// Check that `dir` is a real directory (not a symlink) with no group or
+/// other bits, so only its owner can read it.  Who owns it isn't checked.
 fn check_dir(dir: &Path) -> io::Result<()> {
-    let m = fs::symlink_metadata(dir)?;
-    if !m.is_dir() {
+    // autorewritten
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() {
         return Err(io::Error::other(format!("{} is not a directory", dir.display())));
     }
-    if m.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::other(format!("{} can be read by others (mode {:o})", dir.display(), m.permissions().mode() & 0o777)));
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::other(format!("{} can be read by others (mode {mode:o})", dir.display())));
     }
     Ok(())
 }
 
 /// The directory in RAM for key files: made 0700 if it isn't there; if
-/// it is, it must be a directory with no group or other bits.
+/// it is, it is left as it is, and must pass `check_dir`.
 pub fn ram_dir(dir: &Path) -> io::Result<()> {
     match fs::DirBuilder::new().mode(0o700).create(dir) {
+        // Exactly 0700, whatever the umask took away.
         Ok(()) => fs::set_permissions(dir, Permissions::from_mode(0o700))?,
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),

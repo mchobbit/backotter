@@ -572,86 +572,88 @@ fn report_room(files: Option<&[(String, u64)]>, remove: &[String], len: u64, fre
     Ok(())
 }
 
-/// The files in DIR, each name and size; None when DIR isn't there.  An
-/// entry that can't be read (a damaged FAT entry) is left out: it isn't
-/// counted, and it isn't removed.
+/// What is in DIR, each name and size (a folder's: 0); None when DIR isn't
+/// there.  An entry that can't be read (a damaged FAT entry) is left out:
+/// it isn't counted, and it isn't removed.
 fn list_files(dir: &Path) -> std::io::Result<Option<Vec<(String, u64)>>> {
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
+    // autorewritten
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut v = Vec::new();
-    for e in rd.flatten() {
-        let Ok(m) = e.metadata() else { continue };
-        if let Some(n) = e.file_name().to_str() {
-            v.push((n.to_string(), if m.is_dir() { 0 } else { m.len() }));
-        }
-    }
-    Ok(Some(v))
+    let name_and_size = |e: fs::DirEntry| {
+        let m = e.metadata().ok()?;
+        let name = e.file_name().into_string().ok()?;
+        Some((name, if m.is_dir() { 0 } else { m.len() }))
+    };
+    Ok(Some(entries.flatten().filter_map(name_and_size).collect()))
 }
 
 /// Save the report FILE as NAME in DIR (the partition's
 /// `backotter/reports`, mounted), with ROOM the partition's (free, cluster)
 /// as statvfs gives it: refused when its room is short, then copied, then
 /// the older reports removed and DIR synced.  What went: how many older
-/// reports (pairs), or none when the stamps say a clock is wrong
-/// (reports_to_remove).  When the room can't be read, the copy goes ahead, as it
-/// did before the check (a default taken: refusing would keep every
-/// report off the stick where statvfs fails); a copy the partition can't
-/// take still fails.  So does a folder that can't be listed: the copy
-/// goes ahead unchecked, and nothing is removed.
+/// pairs, or none when the stamps say a clock is wrong (reports_to_remove).
+///
+/// When the room can't be read, the copy goes ahead unchecked (a default
+/// taken: refusing would keep every report off the stick where statvfs
+/// fails); a copy the partition can't take still fails.  When DIR can't be
+/// listed, too, the copy goes ahead unchecked, and nothing is removed.
 fn save_report(file: &Path, dir: &Path, name: &str, room: Option<(u64, u64)>) -> Result<Pruned, String> {
+    // autorewritten
     let len = fs::metadata(file).map_err(|e| e.to_string())?.len();
-    let (room, files) = match list_files(dir) {
-        Ok(files) => (room, files),
-        Err(_) => (None, Some(Vec::new())),
+    let (files, room) = match list_files(dir) {
+        Ok(files) => (files, room),
+        Err(_) => (Some(Vec::new()), None),
     };
-    // Under a wrong clock nothing goes, so the floor counts nothing freed.
-    let (remove, latest) = reports_to_remove(files.as_deref().unwrap_or(&[]), name);
+    let there = files.as_deref().unwrap_or_default();
+    let new = report_stamp(name);
+    // Under a wrong clock nothing goes, so the room counts nothing freed.
+    let (remove, latest) = reports_to_remove(there, name);
     if let Some((free, cluster)) = room {
-        let new = report_stamp(name);
-        let others = files.as_deref().unwrap_or(&[]).iter().filter_map(|(n, _)| report_stamp(n)).any(|st| Some(st) != new);
+        let others = there.iter().filter_map(|(n, _)| report_stamp(n)).any(|st| Some(st) != new);
         report_room(files.as_deref(), &remove, len, free, cluster, others)?;
     }
     copy_in(file, dir, name).map_err(|e| e.to_string())?;
-    let mut pairs: Vec<&str> = remove.iter().filter_map(|n| report_stamp(n)).collect();
-    pairs.sort_unstable();
-    pairs.dedup();
     for n in &remove {
         let _ = fs::remove_file(dir.join(n));
     }
     if !remove.is_empty() {
-        if let Ok(d) = fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        sync_dir(dir);
     }
-    let clock = latest.map(|l| (report_stamp(name).unwrap_or_default().to_string(), l));
+    let pairs: std::collections::BTreeSet<&str> = remove.iter().filter_map(|n| report_stamp(n)).collect();
+    let clock = latest.map(|st| (new.unwrap_or_default().to_string(), st));
     Ok(Pruned { removed: pairs.len(), clock })
 }
 
-/// Copy a report into `dir` (made if missing) as a new file, synced, the
-/// directory synced too.  One over REPORT_MAX isn't copied: the words
-/// give its size as the file system says it (only REPORT_MAX + 1 bytes are
-/// read).
+/// Copy SRC into DIR (made if missing) as the new file NAME, 0600, it and
+/// DIR synced.  One over REPORT_MAX isn't copied: the words give its size
+/// as the file system says it (only REPORT_MAX + 1 bytes are read).
 fn copy_in(src: &Path, dir: &Path, name: &str) -> std::io::Result<()> {
-    let mut b = Vec::new();
-    let f = fs::File::open(src)?;
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    f.take(REPORT_MAX + 1).read_to_end(&mut b)?;
-    if b.len() as u64 > REPORT_MAX {
-        let size = len.max(b.len() as u64);
-        return Err(std::io::Error::other(s::report_too_big(&mib(size.into(), true), &mib(REPORT_MAX.into(), false))));
+    // autorewritten
+    let from = fs::File::open(src)?;
+    let size = from.metadata().map_or(0, |m| m.len());
+    let mut bytes = Vec::new();
+    from.take(REPORT_MAX + 1).read_to_end(&mut bytes)?;
+    let read = bytes.len() as u64;
+    if read > REPORT_MAX {
+        return Err(std::io::Error::other(s::report_too_big(&mib(size.max(read).into(), true), &mib(REPORT_MAX.into(), false))));
     }
     fs::create_dir_all(dir)?;
-    let dest = dir.join(name);
-    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&dest)?;
-    f.write_all(&b)?;
-    f.sync_all()?;
+    let mut to = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(name))?;
+    to.write_all(&bytes)?;
+    to.sync_all()?;
+    sync_dir(dir);
+    Ok(())
+}
+
+/// DIR's entries put on the disk, where its file system can: a failure is
+/// passed over, as the files in it are synced.
+fn sync_dir(dir: &Path) {
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
-    Ok(())
 }
 
 #[cfg(test)]

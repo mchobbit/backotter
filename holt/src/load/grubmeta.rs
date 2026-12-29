@@ -430,23 +430,29 @@ fn merged(old: Vec<Kept>, found: Vec<Kept>) -> Vec<Kept> {
     files
 }
 
-/// The list an earlier run left at LIST, None when there is none; Err: why
-/// the one that is there doesn't count.  With no OWNER (`kept.for`) the
-/// stage's commands are run by hand, and nothing says whose an old list is:
-/// it counts where the files themselves tell, all with a birth time.
+/// The list an earlier run left at LIST, None when there is none (any more);
+/// Err: why the one that is there doesn't count.  With no OWNER (`kept.for`)
+/// the stage's commands are run by hand, and nothing says whose an old list
+/// is: it counts where the files themselves tell, all with a birth time.
 fn earlier_list(list: &Path, owner: &Path) -> Result<Option<Vec<Kept>>, String> {
     // autorewritten
-    let bytes = match std::fs::read(list) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+    let files = match std::fs::read(list) {
+        Ok(bytes) => {
+            let files = parse_list(&bytes).ok_or("not a whole list of this bko-holt's")?;
+            if !owner.exists() && files.iter().any(|k| k.file.born.is_none()) {
+                return Err(
+                    "whose it is can't be told, on a file system without birth times".to_string(),
+                );
+            }
+            files
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.to_string()),
     };
-    let files = parse_list(&bytes).ok_or("not a whole list of this bko-holt's")?;
-    if owner.exists() || files.iter().all(|k| k.file.born.is_some()) {
-        Ok(Some(files))
-    } else {
-        Err("whose it is can't be told, on a file system without birth times".to_string())
-    }
+    // A second look.  A list that came since the read is an old one with no
+    // file in it: what GRUB's programs may have made anew isn't listed.  One
+    // that went since doesn't count: each file is listed as found.
+    Ok(list.exists().then_some(files))
 }
 
 /// BYTES written to LIST, mode 0600: they are whole under its name, or not
@@ -1723,6 +1729,41 @@ mod tests {
         let want = Ok((said, vec![mx.discarded(&why)]));
         assert_eq!(mx.keep_by(&mut Fake::default()), want);
         assert_eq!(mx.listed(), []);
+    }
+
+    /// One that goes while it is read doesn't count, and nothing is said of
+    /// it.  Here it is a FIFO, whose writer removes it before it writes.
+    #[test]
+    fn a_list_that_goes_while_it_is_read_doesnt_count() {
+        // autorewritten
+        use std::io::Write as _;
+        let mx = Mx::bare("gone-list");
+        put(&mx.at("f"), "", 0o644);
+        let mut sys = fake_in(&mx.grub, stat(0o644, 0, 0), Vec::new());
+        let made = std::process::Command::new("mkfifo")
+            .arg(&mx.list)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        // Each open of a FIFO waits for the other end's.  So both are in
+        // threads that nothing joins: if one never comes, the test fails.
+        let list = mx.list.clone();
+        std::thread::spawn(move || {
+            let mut fifo = fs::File::options().write(true).open(&list).unwrap();
+            fs::remove_file(&list).unwrap();
+            fifo.write_all(&list_bytes(&[kept("f", 0o600)])).unwrap();
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = mx.keep_by(&mut sys);
+            let _ = tx.send((mx, r));
+        });
+        let (mx, r) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("`keep` waited for the FIFO's writer");
+        let said = "the metadata of 1 files in /boot/grub kept".to_string();
+        assert_eq!(r, Ok((said, vec![])));
+        assert_eq!(mx.listed_mode("f"), 0o644);
     }
 
     #[test]

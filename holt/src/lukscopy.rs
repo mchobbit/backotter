@@ -596,49 +596,57 @@ fn anonymous() -> std::io::Result<File> {
 }
 
 /// Whether D is a dm device cryptsetup puts between a LUKS2 mapping and the
-/// container: dm-integrity's NAME_dif (`luksFormat --integrity`), or one of
+/// container: dm-integrity's `NAME_dif` (`luksFormat --integrity`), or one of
 /// an online reencryption's.  Not one that is the container itself, an
 /// `integritysetup` device's.
 fn between(d: &Value) -> bool {
-    d.str_at(&["content", "type"]) != Some("crypto_LUKS")
-        && (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
-            || (dm_integrity(d) && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif"))))
-}
-
-/// The mapping's name and the header of E, an entry of the dump's
-/// `storage.crypttab` or `storage.dmcrypt`, that keeps it elsewhere
-/// (`header=`).
-pub(crate) fn header_elsewhere(e: &Value) -> Option<(String, String)> {
-    let options = e.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-    let header = e.get_str("header").or_else(|| options.filter_map(|o| o.strip_prefix("header=")).next())?;
-    Some((e.get_str("name")?.to_string(), header.to_string()))
+    let container = d.str_at(&["content", "type"]) == Some("crypto_LUKS");
+    !container && (made_as(d, "SUBDEV") || (dm_integrity(d) && is_named_dif(d)))
 }
 
 /// Whether D is a dm-integrity device, `integritysetup`'s or the one under a
 /// LUKS2 container with integrity.
 pub(crate) fn dm_integrity(d: &Value) -> bool {
     d.str_at(&["dm", "target"]) == Some("integrity")
-        || d.str_at(&["dm", "crypt_type"]) == Some("INTEGRITY")
-        || (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
-            && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif")))
+        || made_as(d, "INTEGRITY")
+        || (made_as(d, "SUBDEV") && is_named_dif(d))
+}
+
+/// Whether cryptsetup made the dm device D as a KIND (its dm UUID says):
+/// a SUBDEV is one for a mapping of its own.
+fn made_as(d: &Value, kind: &str) -> bool {
+    d.str_at(&["dm", "crypt_type"]) == Some(kind)
+}
+
+/// Whether D has the name cryptsetup gives the dm-integrity device under a
+/// mapping, `NAME_dif`; an `integritysetup` device may have it too.
+fn is_named_dif(d: &Value) -> bool {
+    d.str_at(&["dm", "dm_name"]).is_some_and(|name| name.ends_with("_dif"))
+}
+
+/// The mapping's name and the header of E, an entry of the dump's
+/// `storage.crypttab` or `storage.dmcrypt`, that keeps it elsewhere
+/// (`header=`).
+pub(crate) fn header_elsewhere(e: &Value) -> Option<(String, String)> {
+    let in_options = || entry_options(e).find_map(|o| o.strip_prefix("header="));
+    let header = e.get_str("header").or_else(in_options)?;
+    Some((e.get_str("name")?.to_string(), header.to_string()))
 }
 
 /// Whether E, an entry of the dump's `storage.crypttab`, opens its device
 /// otherwise than as LUKS: plain (a random key at every boot, say) or
 /// another format.
 pub(crate) fn opens_otherwise(e: &Value) -> bool {
-    let has = |w: &[&str]| {
-        e.get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|o| w.contains(&o.split('=').next().unwrap_or(o)))
-    };
-    !has(&["luks"])
-        && (has(&["plain", "swap", "tmp", "bitlk", "fvault2"])
-            || has(&["tcrypt", "tcrypt-system", "tcrypt-hidden", "tcrypt-veracrypt"])
-            || matches!(e.get_str("key_file"), Some("/dev/urandom" | "/dev/random")))
+    const OTHERWISE: [&str; 9] =
+        ["plain", "swap", "tmp", "bitlk", "fvault2", "tcrypt", "tcrypt-system", "tcrypt-hidden", "tcrypt-veracrypt"];
+    let says = |names: &[&str]| entry_options(e).any(|o| names.contains(&o.split('=').next().unwrap_or(o)));
+    let random_key = matches!(e.get_str("key_file"), Some("/dev/urandom" | "/dev/random"));
+    !says(&["luks"]) && (says(&OTHERWISE) || random_key)
+}
+
+/// The options of E, an entry of `storage.crypttab` or `storage.dmcrypt`.
+fn entry_options(e: &Value) -> impl Iterator<Item = &str> {
+    e.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
 }
 
 /// What the header at NODE is like for a warning: what `Header::new` found

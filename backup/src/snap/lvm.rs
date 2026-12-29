@@ -237,19 +237,22 @@ pub fn parse_autoextend(out: &str) -> Option<u64> {
     })
 }
 
-/// Why VG's thin pool may grow into the free extents a classic snapshot
+/// Why a thin pool of VG may grow into the free extents a classic snapshot
 /// would take (autoextend: lvm.conf's threshold under 100, unknown, or a
 /// profile on the pool), or None: it has none that may.
 fn autoextend_blocks(vg: &str, facts: &Facts) -> Option<String> {
-    let prefix = format!("{vg}/");
-    let (at, p) = facts
-        .lvs
-        .iter()
-        .filter(|(k, l)| k.starts_with(&prefix) && l.segtype == "thin-pool")
-        .find(|(_, l)| !l.profile.is_empty() || facts.thin_autoextend.is_none_or(|t| t < 100))?;
-    let how = if !p.profile.is_empty() {
-        format!("its profile {} may turn its autoextend on", p.profile)
-    } else if let Some(t) = facts.thin_autoextend {
+    // autorewritten
+    let threshold = facts.thin_autoextend;
+    let all_may_grow = threshold.is_none_or(|t| t < 100);
+    let in_vg = format!("{vg}/");
+    let (at, pool) = facts.lvs.iter().find(|(at, lv)| {
+        at.starts_with(&in_vg)
+            && lv.segtype == "thin-pool"
+            && (all_may_grow || !lv.profile.is_empty())
+    })?;
+    let how = if !pool.profile.is_empty() {
+        format!("its profile {} may turn its autoextend on", pool.profile)
+    } else if let Some(t) = threshold {
         format!("it autoextends at {t}% (lvm.conf)")
     } else {
         "whether it autoextends couldn't be read (lvmconfig)".to_string()
@@ -263,11 +266,29 @@ fn autoextend_blocks(vg: &str, facts: &Facts) -> Option<String> {
 /// EXTENT bytes: PCT percent of its extents, rounded up, at least one.
 pub fn cow_extents(size: u64, extent: u64, pct: u64) -> u64 {
     let extents = size.div_ceil(extent.max(1));
-    (u128::from(extents) * u128::from(pct))
-        .div_ceil(100)
-        .try_into()
-        .unwrap_or(u64::MAX)
-        .max(1)
+    // In u128: the product may not fit a u64.
+    let cow = (u128::from(extents) * u128::from(pct)).div_ceil(100);
+    u64::try_from(cow).unwrap_or(u64::MAX).max(1)
+}
+
+/// Why an LV in VG's thin pool POOL isn't snapshotted (the pool isn't under
+/// `START_PCT`, or its room is unknown), or None.
+fn thin_blocked(vg: &str, pool: &str, facts: &Facts, start_pct: u64) -> Option<String> {
+    // autorewritten
+    let at = key(vg, pool);
+    let room = facts.lvs.get(&at).and_then(|lv| lv.data.zip(lv.meta));
+    let Some((data, meta)) = room else {
+        return Some(format!("the room of its thin pool {at} couldn't be read"));
+    };
+    let start = u32::try_from(start_pct.saturating_mul(100)).unwrap_or(u32::MAX);
+    if data < start && meta < start {
+        return None;
+    }
+    Some(format!(
+        "its thin pool {at} is {} full (data) and {} (metadata): a thin snapshot is made only when both are under {start_pct}%",
+        shown_pct(data),
+        shown_pct(meta)
+    ))
 }
 
 /// A tree entry on an LV: the entry, its VG and LV.
@@ -297,25 +318,6 @@ pub struct Planned {
     /// Per tree path.
     pub reads: BTreeMap<String, Decision>,
     pub said: Vec<String>,
-}
-
-/// Why the thin LV C, in pool POOL, isn't snapshotted, or None.
-fn thin_blocked(vg: &str, pool: &str, facts: &Facts, start_pct: u64) -> Option<String> {
-    let at = key(vg, pool);
-    let Some(p) = facts.lvs.get(&at) else {
-        return Some(format!("the room of its thin pool {at} couldn't be read"));
-    };
-    let (Some(d), Some(m)) = (p.data, p.meta) else {
-        return Some(format!("the room of its thin pool {at} couldn't be read"));
-    };
-    let start = u32::try_from(start_pct.saturating_mul(100)).unwrap_or(u32::MAX);
-    (d >= start || m >= start).then(|| {
-        format!(
-            "its thin pool {at} is {} full (data) and {} (metadata): a thin snapshot is made only when both are under {start_pct}%",
-            shown_pct(d),
-            shown_pct(m)
-        )
-    })
 }
 
 /// The LVM reading of CANDS (the tree's entries on an LV that the system

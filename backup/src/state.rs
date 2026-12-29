@@ -317,63 +317,101 @@ pub fn without_password(url: &str) -> String {
 
 /// Whether T is a time as system.json writes them: `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn is_time(t: &str) -> bool {
-    let b = t.as_bytes();
-    b.len() == 20
-        && b.iter().enumerate().all(|(i, c)| match i {
-            4 | 7 => *c == b'-',
-            10 => *c == b'T',
-            13 | 16 => *c == b':',
-            19 => *c == b'Z',
-            _ => c.is_ascii_digit(),
+    // A 0 stands for any digit.
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00Z";
+    t.len() == SHAPE.len()
+        && t.bytes().zip(SHAPE).all(|(c, &shape)| match shape {
+            b'0' => c.is_ascii_digit(),
+            _ => c == shape,
         })
+}
+
+fn parse_json(text: &str) -> Result<Value, String> {
+    bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e}"))
+}
+
+/// The list KEY of TEXT, a file of FORMAT, schema 1 (as `write_list` writes
+/// it), each item as ITEM reads it; no two may have the same ID.  An error
+/// names the item.
+fn parse_list<T>(
+    text: &str,
+    format: &str,
+    key: &str,
+    item: impl Fn(&Value) -> Result<T, &'static str>,
+    id: impl Fn(&T) -> &str,
+) -> Result<Vec<T>, String> {
+    // autorewritten
+    let v = parse_json(text)?;
+    if v.get_str("format") != Some(format) || v.get_u64("schema") != Some(1) {
+        return Err(format!("not a {format} schema 1 file"));
+    }
+    let list = v.get_arr(key).ok_or_else(|| format!("no {key} list"))?;
+    let mut out: Vec<T> = Vec::new();
+    for (i, value) in list.iter().enumerate() {
+        let new = item(value).map_err(|e| format!("{key}[{i}]: {e}"))?;
+        if out.iter().any(|o| id(o) == id(&new)) {
+            return Err(format!("{key}[{i}]: {} twice", id(&new)));
+        }
+        out.push(new);
+    }
+    Ok(out)
+}
+
+/// Writes NAME in DIR, a file of FORMAT, schema 1, with ITEMS as its list
+/// KEY (as `parse_list` reads it).
+fn write_list(
+    dir: &Path,
+    name: &str,
+    format: &str,
+    key: &str,
+    items: Vec<Obj>,
+) -> Result<(), String> {
+    // autorewritten
+    let v = Obj::new()
+        .set("format", format)
+        .set("schema", 1u64)
+        .set(key, items)
+        .build();
+    write_file(dir, name, v.pretty().as_bytes())
 }
 
 /// `layouts-since`'s time when it is for `REPOSITORY_ID`, else None (a
 /// repository set up anew starts its own).
 fn parse_layouts_since(text: &str, repository_id: &str) -> Result<Option<String>, String> {
-    let v = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
-    let (Some(repo), Some(t)) = (v.get_str("repository_id"), v.get_str("layouts_since")) else {
+    // autorewritten
+    let v = parse_json(text)?;
+    let (Some(repo), Some(time)) = (v.get_str("repository_id"), v.get_str("layouts_since")) else {
         return Err("no repository_id or layouts_since".into());
     };
     if v.as_object().is_some_and(|o| o.len() != 2) {
         return Err("keys other than repository_id and layouts_since".into());
     }
-    if !is_time(t) {
-        return Err(format!("{t:?} isn't a time"));
+    if !is_time(time) {
+        return Err(format!("{time:?} isn't a time"));
     }
-    Ok((repo == repository_id).then(|| t.to_string()))
+    Ok((repo == repository_id).then(|| time.to_string()))
 }
 
 fn parse_sticks(text: &str) -> Result<Vec<StickWrite>, String> {
-    let v = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
-    if v.get_str("format") != Some(STICKS_FORMAT) || v.get_u64("schema") != Some(1) {
-        return Err(format!("not a {STICKS_FORMAT} schema 1 file"));
-    }
-    let Some(list) = v.get_arr("sticks") else {
-        return Err("no sticks list".into());
-    };
-    let mut out: Vec<StickWrite> = Vec::new();
-    for (i, s) in list.iter().enumerate() {
-        let (Some(id), Some(written), Some(sequence)) = (
-            s.get_str("stick_id"),
-            s.get_str("written"),
-            s.get_u64("sequence"),
+    // autorewritten
+    let read_stick = |v: &Value| {
+        let (Some(stick_id), Some(written), Some(sequence)) = (
+            v.get_str("stick_id"),
+            v.get_str("written"),
+            v.get_u64("sequence"),
         ) else {
-            return Err(format!("sticks[{i}]: stick_id, written and sequence"));
+            return Err("stick_id, written and sequence");
         };
-        if !crate::installid::is_uuid(id) || !is_time(written) {
-            return Err(format!("sticks[{i}]: stick_id a UUID, written a time"));
+        if !crate::installid::is_uuid(stick_id) || !is_time(written) {
+            return Err("stick_id a UUID, written a time");
         }
-        if out.iter().any(|o| o.stick_id == id) {
-            return Err(format!("sticks[{i}]: {id} twice"));
-        }
-        out.push(StickWrite {
-            stick_id: id.to_string(),
-            written: written.to_string(),
+        Ok(StickWrite {
+            stick_id: stick_id.into(),
+            written: written.into(),
             sequence,
-        });
-    }
-    Ok(out)
+        })
+    };
+    parse_list(text, STICKS_FORMAT, "sticks", read_stick, |s| &s.stick_id)
 }
 
 /// `lvm-live`'s TEXT.
@@ -382,40 +420,29 @@ fn parse_sticks(text: &str) -> Result<Vec<StickWrite>, String> {
 ///
 /// It isn't such a file.
 pub fn parse_lvm_live(text: &str) -> Result<Vec<HeldLv>, String> {
-    let v = bko_holt::json::parse(text).map_err(|e| format!("not JSON: {e}"))?;
-    if v.get_str("format") != Some(LVM_LIVE_FORMAT) || v.get_u64("schema") != Some(1) {
-        return Err(format!("not a {LVM_LIVE_FORMAT} schema 1 file"));
-    }
-    let Some(list) = v.get_arr("lvs") else {
-        return Err("no lvs list".into());
+    // autorewritten
+    let vg_name = |s: &str| {
+        s.split_once('/')
+            .is_some_and(|(vg, name)| !vg.is_empty() && !name.is_empty() && !name.contains('/'))
     };
-    let mut out: Vec<HeldLv> = Vec::new();
-    for (i, l) in list.iter().enumerate() {
-        let f = |k: &str| l.get_str(k).map(str::to_string);
-        let (Some(lv), Some(path), Some(pool), Some(run), Some(why)) =
-            (f("lv"), f("path"), f("pool"), f("run"), f("why"))
+    let read_lv = |v: &Value| {
+        let [Some(lv), Some(path), Some(pool), Some(run), Some(why)] =
+            ["lv", "path", "pool", "run", "why"].map(|key| v.get_str(key))
         else {
-            return Err(format!("lvs[{i}]: lv, path, pool, run and why"));
+            return Err("lv, path, pool, run and why");
         };
-        let vg_lv = |s: &str| {
-            s.split_once('/')
-                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('/'))
-        };
-        if !vg_lv(&lv) || !vg_lv(&pool) || !crate::store::is_log_name(&run) {
-            return Err(format!("lvs[{i}]: lv and pool VG/NAME, run a run's stamp"));
+        if !vg_name(lv) || !vg_name(pool) || !crate::store::is_log_name(run) {
+            return Err("lv and pool VG/NAME, run a run's stamp");
         }
-        if out.iter().any(|o| o.lv == lv) {
-            return Err(format!("lvs[{i}]: {lv} twice"));
-        }
-        out.push(HeldLv {
-            lv,
-            path,
-            pool,
-            run,
-            why,
-        });
-    }
-    Ok(out)
+        Ok(HeldLv {
+            lv: lv.into(),
+            path: path.into(),
+            pool: pool.into(),
+            run: run.into(),
+            why: why.into(),
+        })
+    };
+    parse_list(text, LVM_LIVE_FORMAT, "lvs", read_lv, |l| &l.lv)
 }
 
 /// `lvm-live` with LVS (none: removed).
@@ -424,27 +451,19 @@ pub fn parse_lvm_live(text: &str) -> Result<Vec<HeldLv>, String> {
 ///
 /// As `write_file`, `remove_file`.
 pub fn write_lvm_live(dir: &Path, lvs: &[HeldLv]) -> Result<(), String> {
+    // autorewritten
     if lvs.is_empty() {
         return remove_file(dir, LVM_LIVE);
     }
-    let list: Vec<Value> = lvs
-        .iter()
-        .map(|l| {
-            Obj::new()
-                .set("lv", l.lv.as_str())
-                .set("path", l.path.as_str())
-                .set("pool", l.pool.as_str())
-                .set("run", l.run.as_str())
-                .set("why", l.why.as_str())
-                .build()
-        })
-        .collect();
-    let v = Obj::new()
-        .set("format", LVM_LIVE_FORMAT)
-        .set("schema", 1u64)
-        .set("lvs", list)
-        .build();
-    write_file(dir, LVM_LIVE, v.pretty().as_bytes())
+    let list = lvs.iter().map(|l| {
+        Obj::new()
+            .set("lv", &l.lv)
+            .set("path", &l.path)
+            .set("pool", &l.pool)
+            .set("run", &l.run)
+            .set("why", &l.why)
+    });
+    write_list(dir, LVM_LIVE, LVM_LIVE_FORMAT, "lvs", list.collect())
 }
 
 /// # Errors
@@ -486,22 +505,13 @@ pub fn write_layouts_since(dir: &Path, repository_id: &str, time: &str) -> Resul
 ///
 /// As `write_file`.
 pub fn write_sticks(dir: &Path, sticks: &[StickWrite]) -> Result<(), String> {
-    let list: Vec<Value> = sticks
-        .iter()
-        .map(|s| {
-            Obj::new()
-                .set("stick_id", s.stick_id.as_str())
-                .set("written", s.written.as_str())
-                .set("sequence", s.sequence)
-                .build()
-        })
-        .collect();
-    let v = Obj::new()
-        .set("format", STICKS_FORMAT)
-        .set("schema", 1u64)
-        .set("sticks", list)
-        .build();
-    write_file(dir, STICKS, v.pretty().as_bytes())
+    let list = sticks.iter().map(|s| {
+        Obj::new()
+            .set("stick_id", &s.stick_id)
+            .set("written", &s.written)
+            .set("sequence", s.sequence)
+    });
+    write_list(dir, STICKS, STICKS_FORMAT, "sticks", list.collect())
 }
 
 // ---- the directory and its files ----

@@ -460,63 +460,19 @@ pub(crate) fn refusal(v: &Value) -> Option<String> {
 mod tests {
     use super::*;
     use crate::mounts::parse_mountinfo;
+    use crate::sys::{FakeRunner, SourceChroot};
+    use crate::testutil::Tree;
 
-    const OVL: &str = "rw,lowerdir=/media/root-ro,upperdir=/media/root-rw//overlay,workdir=/media/root-rw/overlay-workdir/_,uuid=on";
+    /// Run 7's `/` and the XFS below it, as /proc/self/mountinfo has them.
+    const OVERLAY: &str = "22 1 0:27 / / rw,relatime - overlay overlayroot rw,lowerdir=/media/root-ro,upperdir=/media/root-rw//overlay,workdir=/media/root-rw/overlay-workdir/_,uuid=on\n";
+    const REAL_ROOT: &str =
+        "27 22 254:0 / /media/root-ro ro,relatime - xfs /dev/mapper/luks-x ro\n";
+    /// The same XFS booted with overlayroot=disabled.
+    const PLAIN_ROOT: &str = "27 1 254:0 / / rw,relatime - xfs /dev/mapper/luks-x rw\n";
 
-    #[test]
-    fn overlayroot_on_the_kernel_line() {
-        assert_eq!(
-            overlayroot_arg(
-                "BOOT_IMAGE=/boot/vmlinuz root=UUID=x overlayroot=tmpfs:swap=1,recurse=0 quiet"
-            ),
-            Some("tmpfs:swap=1,recurse=0")
-        );
-        assert_eq!(
-            overlayroot_arg("overlayroot=tmpfs overlayroot=disabled"),
-            Some("disabled")
-        );
-        assert_eq!(overlayroot_arg("root=/dev/sda1 nx_rescue=1"), None);
-        assert_eq!(overlayroot_arg("xoverlayroot=tmpfs"), None);
-    }
-
-    /// Run 7's `/`, with or without its lower mounted; another overlay's;
-    /// the XFS at `/` (overlayroot=disabled).
-    #[test]
-    fn which_root() {
-        let lower = "27 22 254:0 / /media/root-ro ro,relatime - xfs /dev/mapper/luks-x ro\n";
-        let ovl = format!("22 1 0:27 / / rw,relatime - overlay overlayroot {OVL}\n");
-        let m = parse_mountinfo(&format!("{ovl}{lower}"));
-        assert!(overlayroot_mounted(&m));
-        let os = crate::osrel::parse("ID=nitrux\nVERSION_ID=\"7.0.0\"\n");
-        assert_eq!(
-            real_path(Some(&os), &m, "/etc/fstab"),
-            "/media/root-ro/etc/fstab"
-        );
-        // Not Nitrux: its own /etc/fstab, whatever the mounts.
-        let deb = crate::osrel::parse("ID=debian\nVERSION_ID=13\n");
-        assert_eq!(real_path(Some(&deb), &m, "/etc/fstab"), "/etc/fstab");
-        // A trailing slash, as overlayroot's fstab line has it.
-        let m = parse_mountinfo(&format!("{}{lower}", ovl.replace("root-ro,", "root-ro/,")));
-        assert!(overlayroot_mounted(&m));
-        // The lower not mounted at its place.
-        assert!(!overlayroot_mounted(&parse_mountinfo(&ovl)));
-        // Another overlay (two lowers, another place).
-        for o in [
-            OVL.replace("lowerdir=/media/root-ro", "lowerdir=/media/root-ro:/x"),
-            OVL.replace("lowerdir=/media/root-ro", "lowerdir=/sysroot"),
-        ] {
-            let m = parse_mountinfo(&format!(
-                "22 1 0:27 / / rw - overlay overlayroot {o}\n{lower}"
-            ));
-            assert!(!overlayroot_mounted(&m), "{o}");
-        }
-        // overlayroot=disabled: the XFS itself at /.
-        let m = parse_mountinfo("27 1 254:0 / / rw,relatime - xfs /dev/mapper/luks-x rw\n");
-        assert!(!overlayroot_mounted(&m));
-        assert_eq!(real_path(Some(&os), &m, "/etc/crypttab"), "/etc/crypttab");
-    }
-
+    /// A source read where it's mounted.
     fn src(path: &str, dev: &str) -> BackupSource {
+        // autorewritten
         BackupSource {
             path: path.into(),
             from: Some(path.into()),
@@ -529,56 +485,606 @@ mod tests {
         }
     }
 
+    fn paths(sources: &[BackupSource]) -> Vec<&str> {
+        sources.iter().map(|s| s.path.as_str()).collect()
+    }
+
+    /// A system for `read`: Nitrux under NX Overlayroot as it should be,
+    /// until a test changes a part.
+    struct Machine {
+        id: &'static str,
+        mounts: String,
+        sources: Vec<BackupSource>,
+        files: Vec<(&'static str, &'static str)>,
+        offline: bool,
+    }
+
+    /// What `read` makes of a `Machine`.
+    struct Seen {
+        json: Option<Value>,
+        sources: Vec<BackupSource>,
+        warnings: Vec<String>,
+    }
+
+    impl Machine {
+        fn overlayroot() -> Self {
+            // autorewritten
+            Self {
+                id: "nitrux",
+                mounts: format!("{OVERLAY}{REAL_ROOT}"),
+                sources: vec![
+                    src("/boot/efi", "sda1"),
+                    src("/home", "dm-1"),
+                    src("/media/root-ro", "dm-0"),
+                    src("/var/lib", "dm-2"),
+                ],
+                files: vec![("/proc/cmdline", "quiet overlayroot=tmpfs:swap=1\n")],
+                offline: false,
+            }
+        }
+
+        fn plain() -> Self {
+            let mut m = Self::overlayroot();
+            m.mounts = PLAIN_ROOT.into();
+            m.sources[2] = src("/", "dm-0");
+            m.files = vec![("/proc/cmdline", "overlayroot=disabled\n")];
+            m
+        }
+
+        fn read(mut self) -> Seen {
+            // autorewritten
+            let tree = Tree::new("nitrux");
+            for (path, text) in &self.files {
+                tree.file(path, text);
+            }
+            let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), true)
+                .with_source(self.offline.then(SourceChroot::default));
+            let os = crate::osrel::parse(&format!("ID={}\n", self.id));
+            let mounts = parse_mountinfo(&self.mounts);
+            let dump = read(&sys, Some(&os), &mounts, &mut self.sources, &|dev| Fs {
+                uuid: Some(format!("{dev}-uuid")),
+                label: Some(format!("{dev}-label")),
+                fstype: Some(if dev == "dm-0" { "xfs" } else { "f2fs" }.into()),
+                luks: Some(format!("{dev}-luks")),
+            });
+            Seen {
+                json: dump.map(|d| d.json),
+                sources: self.sources,
+                warnings: sys.warnings(),
+            }
+        }
+    }
+
+    impl Seen {
+        fn get(&self, key: &str) -> &Value {
+            self.json.as_ref().unwrap().get(key).unwrap()
+        }
+
+        fn strings(&self, key: &str) -> Vec<&str> {
+            let list = self.get(key).as_array().unwrap();
+            list.iter().map(|v| v.as_str().unwrap()).collect()
+        }
+    }
+
+    /// Asserts that TEXTS has as many entries as WANTS, each with its want
+    /// in it, in this order.
+    #[track_caller]
+    fn assert_each_has<T: AsRef<str> + std::fmt::Debug>(texts: &[T], wants: &[&str]) {
+        assert_eq!(texts.len(), wants.len(), "{texts:#?} for {wants:#?}");
+        for (text, want) in texts.iter().zip(wants) {
+            assert!(text.as_ref().contains(want), "{want}: {text:?}");
+        }
+    }
+
+    #[test]
+    fn overlayroot_on_the_kernel_line() {
+        // autorewritten
+        for (cmdline, want) in [
+            (
+                "BOOT_IMAGE=/boot/vmlinuz root=UUID=x overlayroot=tmpfs:swap=1,recurse=0 quiet",
+                Some("tmpfs:swap=1,recurse=0"),
+            ),
+            ("overlayroot=tmpfs overlayroot=disabled", Some("disabled")),
+            ("overlayroot=tmpfs\toverlayroot=\n", Some("")),
+            ("root=/dev/sda1 nx_rescue=1", None),
+            ("xoverlayroot=tmpfs", None),
+            ("overlayroot", None),
+        ] {
+            assert_eq!(overlayroot_arg(cmdline), want, "{cmdline}");
+        }
+    }
+
+    /// Which `/` is NX Overlayroot's, and where the installer's own /etc
+    /// is then read.
+    #[test]
+    fn which_root() {
+        // autorewritten
+        let is_overlayroot = |mountinfo: &str| overlayroot_mounted(&parse_mountinfo(mountinfo));
+        let lower_is = |dir: &str| {
+            let overlay = OVERLAY.replace("lowerdir=/media/root-ro", &format!("lowerdir={dir}"));
+            format!("{overlay}{REAL_ROOT}")
+        };
+        let run7 = format!("{OVERLAY}{REAL_ROOT}");
+        assert!(is_overlayroot(&run7));
+        // As overlayroot's fstab line has it.
+        assert!(is_overlayroot(&lower_is("/media/root-ro/")));
+        // The first of two.
+        assert!(is_overlayroot(&lower_is("/media/root-ro,lowerdir=/x")));
+        // Other overlays.
+        for dir in ["/media/root-ro:/x", "/sysroot", "/", "/media/root-ro/x"] {
+            assert!(!is_overlayroot(&lower_is(dir)), "{dir}");
+        }
+        // The lower not mounted at its place.
+        assert!(!is_overlayroot(OVERLAY));
+        // overlayroot=disabled: the XFS itself at /.
+        assert!(!is_overlayroot(PLAIN_ROOT));
+        // An overlay, but not at /.
+        let elsewhere = run7.replace(" / / rw", " / /mnt rw");
+        assert!(!is_overlayroot(&elsewhere));
+        // Of two overlays at / the last counts.
+        let other = lower_is("/sysroot");
+        assert!(!is_overlayroot(&format!("{run7}{other}")));
+        assert!(is_overlayroot(&format!("{other}{run7}")));
+
+        let nitrux = crate::osrel::parse("ID=nitrux\nVERSION_ID=\"7.0.0\"\n");
+        let debian = crate::osrel::parse("ID=debian\nVERSION_ID=13\n");
+        let run7 = parse_mountinfo(&run7);
+        let plain = parse_mountinfo(PLAIN_ROOT);
+        for (os, mounts, want) in [
+            (Some(&nitrux), &run7, "/media/root-ro/etc/fstab"),
+            (Some(&nitrux), &plain, "/etc/fstab"),
+            // Not Nitrux: its own /etc/fstab, whatever the mounts.
+            (Some(&debian), &run7, "/etc/fstab"),
+            (None, &run7, "/etc/fstab"),
+        ] {
+            assert_eq!(real_path(os, mounts, "/etc/fstab"), want, "{os:?}");
+        }
+        assert_eq!(
+            real_path(Some(&nitrux), &plain, "/etc/crypttab"),
+            "/etc/crypttab"
+        );
+    }
+
+    /// What `drop_binds` leaves of SOURCES, and what it refuses.
+    fn without_binds(
+        mut sources: Vec<BackupSource>,
+        overlay: bool,
+    ) -> (Vec<BackupSource>, Vec<String>) {
+        let mut refusals = Vec::new();
+        drop_binds(&mut sources, &mut refusals, overlay);
+        (sources, refusals)
+    }
+
     /// /Users and /System/* are binds of the tree's filesystems: left out;
-    /// one of another filesystem is refused.
+    /// one of another filesystem is refused, and left out too.
     #[test]
     fn binds_left_out() {
-        let mut s = vec![
-            src("/", "dm-0"),
-            src("/Users", "dm-1"),
-            src("/boot/efi", "nvme0n1p1"),
-            src("/home", "dm-1"),
-            src("/var/lib", "dm-2"),
-        ];
-        let mut r = Vec::new();
-        drop_binds(&mut s, &mut r, true);
-        assert!(r.is_empty(), "{r:?}");
+        // autorewritten
+        let (kept, refusals) = without_binds(
+            vec![
+                src("/", "dm-0"),
+                src("/System", "dm-0"),
+                src("/System/Boot", "dm-0"),
+                src("/Users", "dm-1"),
+                src("/boot/efi", "nvme0n1p1"),
+                src("/home", "dm-1"),
+                src("/var/lib", "dm-2"),
+            ],
+            true,
+        );
+        assert_eq!(paths(&kept), ["/", "/boot/efi", "/home", "/var/lib"]);
+        assert!(refusals.is_empty(), "{refusals:?}");
+
+        // One whose device isn't known goes by its source's name.
+        let mut unknown = src("/System/Data", "sdc1");
+        unknown.device = None;
+        let (kept, refusals) = without_binds(
+            vec![
+                src("/", "dm-0"),
+                src("/home", "dm-1"),
+                src("/Users", "sdb1"),
+                src("/System/Boot", "dm-0"),
+                unknown,
+            ],
+            true,
+        );
+        assert_eq!(paths(&kept), ["/", "/home"]);
         assert_eq!(
-            s.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
-            ["/", "/boot/efi", "/home", "/var/lib"]
+            refusals,
+            ["/Users (sdb1)", "/System/Data (/dev/sdc1)"].map(|bind| format!(
+                "Nitrux: {bind} is mounted where mountbinds binds the system's own directories, but isn't one of the backup's filesystems (/, /home, /var/lib, /boot/efi): bko-holt doesn't know what it is"
+            ))
         );
-        let mut s = vec![
-            src("/", "dm-0"),
-            src("/home", "dm-1"),
-            src("/Users", "sdb1"),
-            src("/System/Boot", "dm-0"),
-        ];
-        drop_binds(&mut s, &mut r, true);
-        assert_eq!(r.len(), 1, "{r:?}");
-        assert!(r[0].contains("/Users (sdb1)"), "{r:?}");
-        assert_eq!(s.len(), 2);
-        // Inside the real root: NUTS's agent's mounts, dropped; another
-        // filesystem, refused; without overlayroot, an ordinary mount.
-        let mut r = Vec::new();
-        let mut s = vec![
-            src("/", "dm-0"),
-            src("/home", "dm-1"),
-            src("/var/lib", "dm-2"),
-            src("/media/root-ro/home", "dm-1"),
-            src("/media/root-ro/var/lib", "dm-2"),
-        ];
-        drop_binds(&mut s, &mut r, true);
-        assert!(r.is_empty(), "{r:?}");
-        assert_eq!(s.len(), 3);
-        let mut s = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
-        drop_binds(&mut s, &mut r, true);
-        assert!(
-            r[0].contains("/media/root-ro/mnt (sdb1) is mounted inside the real root"),
-            "{r:?}"
+
+        // Names that only begin alike are an admin's own mounts.
+        let own = vec![src("/Systemd", "sdb1"), src("/Users/x", "sdb2")];
+        let (kept, refusals) = without_binds(own, true);
+        assert_eq!(paths(&kept), ["/Systemd", "/Users/x"]);
+        assert!(refusals.is_empty(), "{refusals:?}");
+    }
+
+    /// Inside the real root: the mounts NUTS's agent leaves are dropped,
+    /// another filesystem is refused; without overlayroot it's an ordinary
+    /// mount.
+    #[test]
+    fn binds_inside_the_real_root() {
+        // autorewritten
+        // One known only by where it's read from, one only by its path.
+        let mut moved = src("/srv", "dm-1");
+        moved.from = Some("/media/root-ro/srv".into());
+        let mut unmounted = src("/media/root-ro/opt", "dm-1");
+        unmounted.from = None;
+        let (kept, refusals) = without_binds(
+            vec![
+                src("/", "dm-0"),
+                src("/home", "dm-1"),
+                src("/var/lib", "dm-2"),
+                src("/media/root-ro/home", "dm-1"),
+                src("/media/root-ro/var/lib", "dm-2"),
+                moved,
+                unmounted,
+                src("/media/root-ro", "dm-0"),
+                src("/media/root-rot", "sdb1"),
+            ],
+            true,
         );
-        let mut r = Vec::new();
-        let mut s = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
-        drop_binds(&mut s, &mut r, false);
-        assert!(r.is_empty() && s.len() == 2, "{r:?}");
+        assert_eq!(
+            paths(&kept),
+            [
+                "/",
+                "/home",
+                "/var/lib",
+                "/media/root-ro",
+                "/media/root-rot"
+            ]
+        );
+        assert!(refusals.is_empty(), "{refusals:?}");
+
+        let foreign = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
+        let (kept, refusals) = without_binds(foreign.clone(), true);
+        assert_eq!(paths(&kept), ["/"]);
+        assert_each_has(
+            &refusals,
+            &["/media/root-ro/mnt (sdb1) is mounted inside the real root"],
+        );
+        let (kept, refusals) = without_binds(foreign.clone(), false);
+        assert_eq!(kept, foreign);
+        assert!(refusals.is_empty(), "{refusals:?}");
+    }
+
+    /// Under NX Overlayroot: the real root read at /media/root-ro as `/`,
+    /// nothing of the tmpfs upper, and all of `boot.nitrux`.
+    #[test]
+    fn dump_under_overlayroot() {
+        // autorewritten
+        let mut m = Machine::overlayroot();
+        // A source that has `/` already stays, behind the real root.
+        let mut second = src("/", "sdc1");
+        second.from = Some(UPPER.into());
+        m.sources.push(second);
+        m.sources.push(src("/media/root-ro/home", "dm-1"));
+        m.sources.push(src("/media/root-rw", "tmpfs"));
+        m.sources.push(src("/media/root-rw/overlay", "tmpfs"));
+        m.sources.push(src("/media/root-rwx", "sdb1"));
+        m.files.push(("/boot/efi/EFI/Nitrux/grubx64.efi", ""));
+        let seen = m.read();
+        assert_eq!(
+            seen.json.as_ref().unwrap().compact(),
+            concat!(
+                r#"{"mode":"overlayroot","overlayroot":"tmpfs:swap=1","lower":"/media/root-ro","#,
+                r#""root_uuid":"dm-0-uuid","root_label":"dm-0-label","root_luks_uuid":"dm-0-luks","#,
+                r#""home_uuid":"dm-1-uuid","var_lib_uuid":"dm-2-uuid","#,
+                r#""home_label":"dm-1-label","var_lib_label":"dm-2-label","#,
+                r#""esp_uuid":"sda1-uuid","grub_efi":true,"nuts":[],"refusals":[]}"#
+            )
+        );
+        assert_eq!(
+            paths(&seen.sources),
+            [
+                "/",
+                "/",
+                "/boot/efi",
+                "/home",
+                "/media/root-rwx",
+                "/var/lib"
+            ]
+        );
+        let root = &seen.sources[0];
+        assert_eq!(root.from.as_deref(), Some(LOWER));
+        assert_eq!(root.note.as_deref(), Some(ROOT_NOTE));
+        assert!(seen.warnings.is_empty(), "{:?}", seen.warnings);
+    }
+
+    /// Without the overlay the sources are only rid of the binds.
+    #[test]
+    fn dump_without_overlayroot() {
+        // autorewritten
+        let mut m = Machine::plain();
+        m.sources.push(src("/media/root-rw", "sdb1"));
+        m.sources.push(src("/media/root-ro/home", "sdb2"));
+        m.sources.push(src("/Users", "dm-1"));
+        let want = m.sources[..6].to_vec();
+        let seen = m.read();
+        assert_eq!(seen.get("mode").as_str(), Some("plain"));
+        assert_eq!(seen.get("overlayroot").as_str(), Some("disabled"));
+        assert!(seen.get("lower").is_null());
+        assert_eq!(seen.get("grub_efi").as_bool(), Some(false));
+        assert!(seen.strings("refusals").is_empty());
+        assert_eq!(seen.sources, want);
+    }
+
+    /// In an opened source the overlay, the kernel line and the processes
+    /// are the rescue system's; the ESP is still the machine's.
+    #[test]
+    fn dump_of_an_opened_source() {
+        // autorewritten
+        let mut m = Machine::plain();
+        m.offline = true;
+        m.mounts = OVERLAY.into();
+        m.files = vec![
+            ("/proc/cmdline", "overlayroot=tmpfs"),
+            ("/proc/7/cmdline", "nuts-agent\0"),
+            (NUTS_LOCK, ""),
+            (NUTS_PENDING, ""),
+            ("/boot/efi/EFI/Nitrux/grubx64.efi", ""),
+        ];
+        let seen = m.read();
+        assert_eq!(seen.get("mode").as_str(), Some("offline"));
+        assert!(seen.get("overlayroot").is_null());
+        assert!(seen.get("lower").is_null());
+        assert_eq!(seen.get("grub_efi").as_bool(), Some(true));
+        assert!(seen.strings("nuts").is_empty());
+        assert!(seen.strings("refusals").is_empty());
+        assert!(seen.warnings.is_empty(), "{:?}", seen.warnings);
+    }
+
+    #[test]
+    fn another_system_is_left_alone() {
+        let mut m = Machine::overlayroot();
+        m.id = "debian";
+        m.sources.push(src("/Users", "dm-1"));
+        let want = m.sources.clone();
+        let seen = m.read();
+        assert!(seen.json.is_none());
+        assert_eq!(seen.sources, want);
+    }
+
+    /// The overlay has to be overlayroot's, and the kernel line has to say
+    /// tmpfs.
+    #[test]
+    fn another_overlay_is_refused() {
+        // autorewritten
+        let refusals = |mounts: String, cmdline: &'static str| {
+            let mut m = Machine::overlayroot();
+            m.mounts = mounts;
+            m.files = vec![("/proc/cmdline", cmdline)];
+            let seen = m.read();
+            assert_eq!(seen.get("mode").as_str(), Some("overlayroot"));
+            assert_eq!(seen.get("lower").as_str(), Some(LOWER));
+            seen.strings("refusals").join("; ")
+        };
+        let run7 = format!("{OVERLAY}{REAL_ROOT}");
+        assert_eq!(refusals(run7.clone(), "overlayroot=tmpfs"), "");
+        for (mounts, cmdline, want) in [
+            (
+                run7.clone(),
+                "quiet",
+                "(lowerdir /media/root-ro, overlayroot=(none) on",
+            ),
+            (
+                run7.clone(),
+                "overlayroot=tmpfsx",
+                "(lowerdir /media/root-ro, overlayroot=tmpfsx on",
+            ),
+            (
+                OVERLAY.into(),
+                "overlayroot=tmpfs",
+                "(lowerdir /media/root-ro, overlayroot=tmpfs on",
+            ),
+            (
+                run7.replace("lowerdir=/media/root-ro", "lowerdir=//"),
+                "overlayroot=tmpfs",
+                "(lowerdir /, overlayroot=tmpfs on",
+            ),
+            (
+                run7.replace("lowerdir=", "x="),
+                "overlayroot=",
+                "(lowerdir (none), overlayroot= on",
+            ),
+        ] {
+            let got = refusals(mounts, cmdline);
+            assert!(got.contains(want), "{want}: {got}");
+            assert!(!got.contains("; Nitrux:"), "one refusal: {got}");
+        }
+    }
+
+    /// The refusals of a system with nearly everything wrong, in their order.
+    #[test]
+    fn refusals_in_order() {
+        // autorewritten
+        let mut m = Machine::overlayroot();
+        m.files = vec![("/proc/7/cmdline", "/usr/sbin/nuts-agent\0params\0")];
+        m.sources = vec![src("/Users", "sdb1")];
+        assert_each_has(
+            &m.read().strings("refusals"),
+            &[
+                "isn't NX Overlayroot's tmpfs root",
+                "nothing mounted at /media/root-ro is among the backup's sources",
+                "/Users (sdb1)",
+                "nothing is mounted at /, ",
+                "nothing is mounted at /boot/efi, ",
+                "nothing is mounted at /home, ",
+                "nothing is mounted at /var/lib, ",
+                "nuts-agent is running (pid 7)",
+            ],
+        );
+
+        // A place whose device isn't known counts as empty; a root that
+        // isn't XFS.
+        let mut m = Machine::plain();
+        m.sources[1].device = None;
+        m.sources[2] = src("/", "sdb2");
+        let seen = m.read();
+        assert_each_has(
+            &seen.strings("refusals"),
+            &["nothing is mounted at /home, ", "/ is f2fs, not the XFS"],
+        );
+        assert!(seen.get("home_uuid").is_null());
+        assert_eq!(seen.get("root_uuid").as_str(), Some("sdb2-uuid"));
+    }
+
+    /// `boot.nitrux.nuts`, the refusals and the warnings with FILES there.
+    #[track_caller]
+    fn assert_nuts(
+        files: &[(&'static str, &'static str)],
+        nuts: &[&str],
+        refusals: &[&str],
+        warnings: &[&str],
+    ) {
+        // autorewritten
+        let mut m = Machine::overlayroot();
+        m.files.extend(files);
+        let seen = m.read();
+        assert_eq!(seen.strings("nuts"), nuts);
+        assert_each_has(&seen.strings("refusals"), refusals);
+        assert_each_has(&seen.warnings, warnings);
+    }
+
+    #[test]
+    fn nuts_at_work_or_not() {
+        // autorewritten
+        const HELPER: (&str, &str) = ("/proc/90/cmdline", "/usr/libexec/nuts-helper\0");
+        const CHROOT: (&str, &str) = (
+            "/proc/91/cmdline",
+            "/bin/sh\0/usr/sbin/overlayroot-chroot\0/usr/sbin/nuts-agent\0",
+        );
+        const AGENT: (&str, &str) = ("/proc/92/cmdline", "/usr/sbin/nuts-agent\0params\0");
+        const LOCK: (&str, &str) = (NUTS_LOCK, "");
+        const VAR_LOCK: (&str, &str) = ("/var/run/nuts-cpp.lock", "");
+
+        // The service idle.
+        assert_nuts(&[HELPER], &[], &[], &[]);
+        // An update under way.
+        assert_nuts(
+            &[LOCK, VAR_LOCK, HELPER, CHROOT],
+            &["lock"],
+            &[
+                "Nitrux: /run/nuts-cpp.lock is there and nuts-helper (pid 90), overlayroot-chroot (pid 91) is running",
+            ],
+            &[],
+        );
+        // The agent's refusal stands for the lock's.
+        assert_nuts(
+            &[LOCK, HELPER, CHROOT, AGENT],
+            &["lock", "agent"],
+            &["nuts-agent is running (pid 92)"],
+            &[],
+        );
+        assert_nuts(
+            &[CHROOT, AGENT],
+            &["agent"],
+            &["nuts-agent is running (pid 92)"],
+            &[],
+        );
+        // A lock that a dead update left.
+        assert_nuts(
+            &[VAR_LOCK],
+            &["lock"],
+            &[],
+            &["/var/run/nuts-cpp.lock is there, but no NUTS process is running"],
+        );
+        // All that is only warned of.
+        assert_nuts(
+            &[
+                CHROOT,
+                ("/proc/93/cmdline", "xfsdump\0-l\0"),
+                (NUTS_PENDING, ""),
+            ],
+            &["chroot", "xfsdump", "pending_reboot"],
+            &[],
+            &[
+                "overlayroot-chroot is running (pid 91)",
+                "xfsdump is running (pid 93)",
+                "hasn't started yet (/run/nuts-cpp-pending-reboot)",
+            ],
+        );
+    }
+
+    /// Which processes are a program's: by argv[0], or by a shell's script.
+    #[test]
+    fn processes_of_a_program() {
+        // autorewritten
+        assert_nuts(
+            &[
+                ("/proc/1000/cmdline", "nuts-agent\0"),
+                ("/proc/20/cmdline", "bash\0/usr/sbin/nuts-agent\0"),
+                ("/proc/3/cmdline", "/bin/dash\0nuts-agent\0"),
+            ],
+            &["agent"],
+            &["nuts-agent is running (pid 3, 20, 1000)"],
+            &[],
+        );
+        // None of these: a kernel thread, no process, another program (also
+        // one with the name as an argument), a shell with an option before the
+        // script or with no script.
+        assert_nuts(
+            &[
+                ("/proc/2/cmdline", ""),
+                ("/proc/4x/cmdline", "nuts-agent\0"),
+                ("/proc/5/cmdline", "/usr/sbin/nuts-agent2\0"),
+                ("/proc/6/cmdline", "/opt/nuts-agent/x\0"),
+                ("/proc/7/cmdline", "less\0nuts-agent\0"),
+                ("/proc/8/cmdline", "bash\0-e\0nuts-agent\0"),
+                ("/proc/9/cmdline", "/bin/sh"),
+            ],
+            &[],
+            &[],
+            &[],
+        );
+    }
+
+    /// One warning for all containers whose header isn't kept.
+    #[test]
+    fn headers_not_kept() {
+        // autorewritten
+        let warnings = |luks: &[&str], kept: &[&str]| {
+            let strings =
+                |names: &[&str]| names.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let tree = Tree::new("nitrux-headers");
+            let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
+            header_note(&sys, &strings(luks), &strings(kept));
+            sys.warnings()
+        };
+        assert!(warnings(&[], &[]).is_empty());
+        assert!(warnings(&["sda2", "sda3"], &["sda3", "sda2"]).is_empty());
+        let w = warnings(&["sda3", "sda4", "sda2"], &["sda4"]);
+        assert_each_has(&w, &["the LUKS2 header of sda3, sda2 isn't kept: "]);
+        assert_each_has(
+            &w,
+            &["`bko-holt dump --keep-luks-header sda3 --keep-luks-header sda2` keeps"],
+        );
+    }
+
+    #[test]
+    fn boot_section_and_refusal() {
+        // autorewritten
+        let boot = || Obj::new().set("nitrux", "old").set("x", "y").build();
+        let refused = |refusals: Vec<Value>| {
+            let json = Obj::new().set("refusals", refusals).build();
+            let boot = add_to_boot(boot(), Some(&Dump { json }));
+            Obj::new().set("boot", boot).build()
+        };
+        assert_eq!(add_to_boot(boot(), None), boot());
+        let two = refused(vec!["a".into(), true.into(), "b".into()]);
+        assert_eq!(
+            two.compact(),
+            r#"{"boot":{"nitrux":{"refusals":["a",true,"b"]},"x":"y"}}"#
+        );
+        assert_eq!(refusal(&two).as_deref(), Some("a; b"));
+        assert_eq!(refusal(&refused(vec!["a".into()])).as_deref(), Some("a"));
+        assert_eq!(refusal(&refused(vec![true.into()])), None);
+        assert_eq!(refusal(&refused(Vec::new())), None);
+        // Another system's dump.
+        assert_eq!(refusal(&Obj::new().build()), None);
     }
 }

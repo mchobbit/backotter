@@ -291,12 +291,434 @@ fn xen_check(t: &str, cfg: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::testutil::Tree;
+    use super::{ENTRY, LOADER, os_prober_off, supported_version, xen_check};
+    use crate::load::commands::{Built, Cmd, build};
+    use crate::load::layout::Layout;
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, Stage, parse_args};
+    use crate::testutil::{Tree, executable};
+
+    /// Where load mounts the target unless --target says otherwise.
+    const TARGET: &str = "/mnt/bko-target";
+
+    /// The plan for corpus qubes43 with CHANGES made in it, each a path (its
+    /// steps between dots) and the JSON to put there.  They are made after
+    /// `from_json`, which wouldn't take a dump without a version.  Disk vdb
+    /// goes on sdq.
+    fn plan(changes: &[(&str, &str)]) -> Built {
+        plan_onto(&[("vdb", "sdq")], changes)
+    }
+
+    fn plan_onto(disks: &[(&str, &str)], changes: &[(&str, &str)]) -> Built {
+        // autorewritten
+        let dump = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/qubes43/src.json"
+        ));
+        let mut layout = Layout::from_json(crate::json::parse(dump).unwrap()).unwrap();
+        for (path, json) in changes {
+            let steps: Vec<&str> = path.split('.').collect();
+            *layout.v.at_mut(&steps).expect(path) = crate::json::parse(json).expect(json);
+        }
+        let args = ["l.json", "--repo", "/srv/bko-repo"].map(String::from);
+        let Ok(Parsed::Run(opts)) = parse_args(&args) else {
+            unreachable!()
+        };
+        let mapping = Mapping {
+            pairs: disks
+                .iter()
+                .map(|(from, to)| ((*from).into(), (*to).into()))
+                .collect(),
+            ..Mapping::default()
+        };
+        build(&layout, &opts, &mapping)
+    }
+
+    /// Those of TEXTS that are this file's: the rest of load speaks too.
+    fn ours(texts: &[String]) -> Vec<&str> {
+        texts
+            .iter()
+            .map(String::as_str)
+            .filter(|text| text.starts_with("Qubes OS"))
+            .collect()
+    }
+
+    /// The boot stage's commands from os-prober off to the Xen check, four
+    /// or none.
+    fn grub_cmds(plan: &Built) -> &[Cmd] {
+        // autorewritten
+        let boot = plan.stage(Stage::Boot);
+        boot.iter()
+            .position(|c| c.why.as_deref().is_some_and(|w| w.starts_with("os-prober")))
+            .map_or(&[], |first| {
+                let cmds = &boot[first..first + 4];
+                let last = cmds[3].why.as_deref();
+                assert_eq!(last, Some("Qubes OS: the remade menu boots Xen"));
+                cmds
+            })
+    }
+
+    /// The words of the entry's efi-dedupe (after bko-holt's own path) and of
+    /// its efibootmgr.
+    fn entry_cmds(plan: &Built) -> Option<[Vec<String>; 2]> {
+        let boot = plan.stage(Stage::Boot);
+        let made = boot.iter().position(|c| {
+            c.why.as_deref() == Some("Qubes OS: the boot entry its installer makes (the dump's NVRAM had none for it)")
+        })?;
+        Some([boot[made - 1].argv[1..].to_vec(), boot[made].argv.clone()])
+    }
+
+    fn entry_on(disk: &str, part: u32) -> [Vec<String>; 2] {
+        let part = &part.to_string();
+        let loader = r"\EFI\qubes\grubx64.efi";
+        let dedupe = ["efi-dedupe", disk, part, loader];
+        let mut create = vec!["efibootmgr", "--quiet", "--create"];
+        create.extend(["--disk", disk, "--part", part]);
+        create.extend(["--label", "Qubes OS", "--loader", loader]);
+        [dedupe.to_vec(), create].map(|words| words.into_iter().map(String::from).collect())
+    }
+
+    #[test]
+    fn versions() {
+        for good in ["4.3", "4.3.2", "5.0", "4.10", "4.3.x", "5", "5.x"] {
+            assert!(supported_version(good), "{good}");
+        }
+        for bad in ["4.2", "", "4", "3.9", "4.3-rc1", "v4.3", " 4.3", "4..3"] {
+            assert!(!supported_version(bad), "{bad}");
+        }
+        // One past u64 is no number either.
+        assert!(!supported_version("4.18446744073709551616"));
+    }
+
+    /// All that load refuses whatever the stage, together and in order.
+    #[test]
+    fn every_problem_is_said() {
+        // autorewritten
+        let wrong = [
+            ("os.version_id", r#""4.2""#),
+            ("boot.loader.firmware", r#""bios""#),
+            ("firmware.mode", r#""bios""#),
+            ("storage.fstab.0.type", r#""btrfs""#),
+            (
+                "storage.qubes.pools",
+                r#"[{"name": "a", "driver": "lvm_thin", "volume_group": "vg", "thin_pool": "tp"},
+                    {"name": "b", "driver": "file-reflink"},
+                    {"driver": "lvm_thin"}]"#,
+            ),
+        ];
+        assert_eq!(
+            ours(&plan(&wrong).problems),
+            [
+                "Qubes OS 4.2: bko-holt load restores Qubes OS 4.3 and later only",
+                "Qubes OS booting by BIOS: bko-holt load restores only a Qubes OS that boots by UEFI (GRUB 2, without shim); nothing here would make this one boot",
+                "Qubes OS on btrfs (the installer's btrfs layout, a file-reflink pool) isn't supported by bko-holt load; only its default LVM thin layout is",
+                "Qubes OS: qubes.xml's pool a is the thin pool vg/tp, which isn't in the dump",
+                "Qubes OS: qubes.xml's pool  is the thin pool /, which isn't in the dump",
+            ]
+        );
+        let mut other_os = wrong.to_vec();
+        other_os.push(("os.id", r#""fedora""#));
+        assert!(ours(&plan(&other_os).problems).is_empty());
+
+        assert!(ours(&plan(&[]).problems).is_empty());
+        assert_eq!(
+            ours(&plan(&[("os.version_id", "null")]).problems),
+            ["Qubes OS : bko-holt load restores Qubes OS 4.3 and later only"]
+        );
+        // Either word for UEFI will do.
+        for one in ["boot.loader.firmware", "firmware.mode"] {
+            assert!(ours(&plan(&[(one, r#""bios""#)]).problems).is_empty());
+        }
+    }
+
+    #[test]
+    fn btrfs_is_refused_for_the_root_or_a_pool() {
+        // autorewritten
+        let refused = |path: &str, json: &str| {
+            let plan = plan(&[(path, json)]);
+            let problems = ours(&plan.problems);
+            assert!(problems.iter().all(|p| p.starts_with("Qubes OS on btrfs")));
+            problems.len() == 1
+        };
+        assert!(refused(
+            "storage.qubes.pools",
+            r#"[{"name": "x", "driver": "file"}, {"name": "y", "driver": "file-reflink"}]"#
+        ));
+        // Any of fstab's lines for /, but only those.
+        assert!(refused(
+            "storage.fstab",
+            r#"[{"file": "/", "type": "ext4"}, {"file": "/", "type": "btrfs"}]"#
+        ));
+        assert!(!refused(
+            "storage.fstab",
+            r#"[{"file": "/", "type": "ext4"}, {"file": "/home", "type": "btrfs"}]"#
+        ));
+    }
+
+    /// A pool is found in any group of its name, in any LV of its name, by
+    /// the type of the LV's first segment; each one that isn't is a problem.
+    /// A group or an LV without a name is no pool's.
+    #[test]
+    fn pools_the_lvm_lacks() {
+        // autorewritten
+        let plan = plan(&[
+            (
+                "storage.lvm.volume_groups",
+                r#"[{"name": "vg", "logical_volumes": []},
+                    {"name": "vg", "logical_volumes": [
+                        {"name": "tp", "segments": [{"type": "linear"}]},
+                        {"name": "tp", "segments": [{"type": "thin-pool"}]},
+                        {"name": "second", "segments": [{"type": "thin"}, {"type": "thin-pool"}]}]},
+                    {"name": "other", "logical_volumes": []},
+                    {"logical_volumes": [{"name": "", "segments": [{"type": "thin-pool"}]}]},
+                    {"name": "", "logical_volumes": [{"segments": [{"type": "thin-pool"}]}]}]"#,
+            ),
+            (
+                "storage.qubes.pools",
+                r#"[{"name": "there", "driver": "lvm_thin", "volume_group": "vg", "thin_pool": "tp"},
+                    {"name": "2nd", "driver": "lvm_thin", "volume_group": "vg", "thin_pool": "second"},
+                    {"name": "group", "driver": "lvm_thin", "volume_group": "other", "thin_pool": "tp"},
+                    {"name": "group", "driver": "lvm_thin", "volume_group": "other", "thin_pool": "tp"},
+                    {"name": "file", "driver": "file", "volume_group": "no", "thin_pool": "no"},
+                    {"name": "nameless", "driver": "lvm_thin"}]"#,
+            ),
+        ]);
+        assert_eq!(
+            ours(&plan.problems),
+            [
+                "Qubes OS: qubes.xml's pool 2nd is the thin pool vg/second, which isn't in the dump",
+                "Qubes OS: qubes.xml's pool group is the thin pool other/tp, which isn't in the dump",
+                "Qubes OS: qubes.xml's pool group is the thin pool other/tp, which isn't in the dump",
+                "Qubes OS: qubes.xml's pool nameless is the thin pool /, which isn't in the dump",
+            ]
+        );
+    }
+
+    /// Shim is told by the names of all ESPs' files, whatever `via_shim`
+    /// says, which counts only where none is listed.  With shim there are no
+    /// GRUB commands and no note.
+    #[test]
+    fn shim_by_its_files() {
+        // autorewritten
+        let with = |path: &str, via_shim: &str| {
+            let esps = format!(
+                r#"[{{"device": "vdb1", "contents": {{"files": [{{"path": "{LOADER}"}}]}}}},
+                    {{"device": "vdb2", "contents": {{"files": [{{"path": "{path}"}}]}}}}]"#
+            );
+            plan(&[("boot.esps", &esps), ("boot.loader.via_shim", via_shim)])
+        };
+        for shim in [
+            "EFI/BOOT/shimx64.efi",
+            "SHIM.EFI",
+            "EFI/qubes/MokManager.efi",
+            "EFI/qubes/mmx64.efi",
+            "EFI/qubes/mmia32.efi",
+            "EFI/qubes/mmaa64.efi",
+            "EFI/BOOT/fbx64.efi",
+            "EFI/BOOT/fbia32.efi",
+            "EFI/BOOT/fbaa64.efi",
+        ] {
+            let plan = with(shim, "false");
+            assert_eq!(
+                ours(&plan.problems),
+                [
+                    "Qubes OS through shim (Secure Boot): Qubes boots GRUB without shim, with Secure Boot off; bko-holt load doesn't support another setup"
+                ],
+                "{shim}"
+            );
+            assert!(ours(&plan.notes).is_empty() && grub_cmds(&plan).is_empty());
+        }
+        for other in [
+            "EFI/BOOT/shimx64.efi.signed",
+            "EFI/BOOT/notshim.efi",
+            "EFI/shim/grub.efi",
+            "EFI/BOOT/mm.efi",
+            "EFI/BOOT/mmx64-old.efi",
+        ] {
+            let plan = with(other, "true");
+            assert!(ours(&plan.problems).is_empty(), "{other}");
+            assert_eq!(grub_cmds(&plan).len(), 4, "{other}");
+        }
+        for (via_shim, cmds) in [("true", 0), ("false", 4)] {
+            let plan = plan(&[
+                ("boot.esps.0.contents.files", "[]"),
+                ("boot.loader.via_shim", via_shim),
+            ]);
+            assert_eq!(grub_cmds(&plan).len(), cmds);
+        }
+    }
+
+    #[test]
+    fn boot_commands() {
+        // autorewritten
+        let argvs = |plan: &Built| -> Vec<Vec<String>> {
+            grub_cmds(plan).iter().map(|c| c.argv.clone()).collect()
+        };
+        let sh = |script: String| vec!["sh".to_string(), "-c".to_string(), script];
+        let want = |lang: &str, cfg: &str| {
+            let (off, on) = os_prober_off(TARGET, false);
+            let mkconfig = ["chroot", TARGET, "env", lang, "grub2-mkconfig", "-o", cfg];
+            vec![
+                sh(off),
+                mkconfig.map(String::from).to_vec(),
+                sh(on),
+                sh(xen_check(TARGET, cfg)),
+            ]
+        };
+
+        // A boot.xen that says nothing: the defaults.
+        let bare = plan(&[("boot.xen", "{}")]);
+        assert_eq!(argvs(&bare), want("LANG=C", "/boot/grub2/grub.cfg"));
+        let whys: Vec<_> = grub_cmds(&bare).iter().map(|c| c.why.as_deref()).collect();
+        assert_eq!(
+            whys,
+            [
+                Some("os-prober off: it would list the rescue system's disks"),
+                None,
+                None,
+                Some("Qubes OS: the remade menu boots Xen"),
+            ]
+        );
+        assert!(ours(&bare.problems).is_empty());
+        assert_eq!(
+            ours(&bare.notes),
+            [
+                "Qubes OS: GRUB 2 without shim (Secure Boot off): EFI/qubes/grubx64.efi and EFI/BOOT/BOOTX64.EFI are the restored ESP's; only /boot/grub2/grub.cfg is remade, by grub2-mkconfig with 20_linux_xen (Xen ?); GRUB_CMDLINE_XEN_DEFAULT and GRUB_CMDLINE_LINUX stay as restored (rd.luks.uuid= names the LUKS UUID, which load keeps)"
+            ]
+        );
+
+        let own = plan(&[
+            ("boot.xen.grub_cfg", r#""/boot/my.cfg""#),
+            ("boot.xen.version", r#""4.20""#),
+            ("boot.grub.grub_cfg.lang", r#""fr_FR""#),
+        ]);
+        assert_eq!(argvs(&own), want("LANG=fr_FR.UTF-8", "/boot/my.cfg"));
+        assert!(ours(&own.notes)[0].contains("only /boot/my.cfg is remade"));
+        assert!(ours(&own.notes)[0].contains("(Xen 4.20)"));
+        let empty = plan(&[("boot.grub.grub_cfg.lang", r#""""#)]);
+        assert_eq!(argvs(&empty), want("LANG=C", "/boot/grub2/grub.cfg"));
+    }
+
+    /// Without Xen there are no GRUB commands and no note; the other problems
+    /// leave both in the plan.
+    #[test]
+    fn boot_problems() {
+        // autorewritten
+        let no_xen = plan(&[("boot.xen", "null")]);
+        assert_eq!(
+            ours(&no_xen.problems),
+            [
+                "Qubes OS: the dump has no boot.xen (no /boot/xen-*.gz was found), so there is no hypervisor for GRUB to boot"
+            ]
+        );
+        assert!(ours(&no_xen.notes).is_empty() && grub_cmds(&no_xen).is_empty());
+
+        // The first two are the dump's own container: case doesn't matter.
+        let rest = plan(&[
+            (
+                "storage.dm_devices.0.dm.luks_uuid",
+                r#""BC000000-0000-4000-8000-00000000000a""#,
+            ),
+            ("boot.xen.grub_d_20_linux_xen", "false"),
+            (
+                "boot.xen.cmdline_linux",
+                r#""rd.luks.uuid=luks-luks-BC000000-0000-4000-8000-00000000000A rd.luks.uuid=bc000000-0000-4000-8000-00000000000a rd.luks.uuid=luks-Bad\trd.luks.uuid=LUKS-bad\u2003rd.luks.uuid= quiet rd.luks.uuid=bad RD.LUKS.UUID=no""#,
+            ),
+        ]);
+        let unknown = |uuid: &str| {
+            format!(
+                "Qubes OS: GRUB_CMDLINE_LINUX's rd.luks.uuid={uuid} names no LUKS container of the layout, so dom0's initramfs wouldn't unlock its disk"
+            )
+        };
+        assert_eq!(
+            ours(&rest.problems),
+            [
+                "Qubes OS: /etc/grub.d/20_linux_xen isn't installed, so grub2-mkconfig would make a menu without Xen",
+                &unknown("bad"),
+                &unknown("luks-bad"),
+                &unknown(""),
+                &unknown("bad"),
+            ]
+        );
+        assert_eq!(ours(&rest.notes).len(), 1);
+        assert_eq!(grub_cmds(&rest).len(), 4);
+    }
+
+    /// An entry is the source's own only if it is in the boot order, starts
+    /// the loader and is on the layout's disks, all three.
+    #[test]
+    fn entry_unless_the_source_has_it() {
+        // autorewritten
+        assert_eq!(ENTRY, "Qubes OS");
+        let entry = |number: &str, file: &str, device: &str| {
+            format!(
+                r#"{{"number": "{number}", "file": "{file}", "partition": {{"device": "{device}"}}}}"#
+            )
+        };
+        let made = |entries: &[String]| {
+            let entries = format!("[{}]", entries.join(","));
+            entry_cmds(&plan(&[
+                ("boot.efi.boot_order", r#"["0001", "0002"]"#),
+                ("boot.efi.entries", &entries),
+            ]))
+        };
+        let qubes = r"\\EFI\\qubes\\grubx64.efi";
+        assert_eq!(
+            made(&[
+                entry("0003", qubes, "vdb1"),
+                entry("0001", r"\\EFI\\fedora\\grubx64.efi", "vdb1"),
+                entry("0002", qubes, "sdz1"),
+            ]),
+            Some(entry_on("/dev/sdq", 1))
+        );
+        for spelled in [qubes, r"/\\efi/QUBES\\GrubX64.EFI", LOADER] {
+            assert_eq!(made(&[entry("0002", spelled, "vdb1")]), None, "{spelled}");
+        }
+    }
+
+    #[test]
+    fn entry_on_the_esp_with_the_loader() {
+        // autorewritten
+        let other =
+            r#"{"device": "vdb1", "contents": {"files": [{"path": "EFI/BOOT/BOOTX64.EFI"}]}}"#;
+        let holds = r#"{"device": "vdb2", "contents": {"files": [{"path": "x"}, {"path": "efi/QUBES/grubx64.EFI"}]}}"#;
+        let made = |esps: &str| entry_cmds(&plan(&[("boot.esps", esps)]));
+        assert_eq!(
+            made(&format!("[{other}, {holds}]")),
+            Some(entry_on("/dev/sdq", 2))
+        );
+        // None has it: the first.
+        assert_eq!(
+            made(&format!("[{other}, {}]", holds.replace("QUBES", "no"))),
+            Some(entry_on("/dev/sdq", 1))
+        );
+
+        // Nowhere to make it.
+        let unnamed = plan(&[("boot.esps.0.device", "null")]);
+        assert_eq!(entry_cmds(&unnamed), None);
+        assert_eq!(
+            ours(&unnamed.problems),
+            ["Qubes OS: the dump has no ESP, so there's nowhere for EFI/qubes/grubx64.efi"]
+        );
+        let elsewhere = plan(&[("boot.esps.0.device", r#""sdz1""#)]);
+        assert_eq!(entry_cmds(&elsewhere), None);
+        assert!(ours(&elsewhere.problems).is_empty());
+        assert_eq!(
+            ours(&elsewhere.notes)[1..],
+            ["Qubes OS: its ESP sdz1 isn't on the layout's disks; no boot entry made"]
+        );
+        // The disk has no target: this file says nothing of it.
+        let no_target = plan_onto(&[], &[]);
+        assert_eq!(entry_cmds(&no_target), None);
+        assert!(ours(&no_target.problems).is_empty());
+        assert_eq!(ours(&no_target.notes).len(), 1);
+    }
 
     /// The scripts' text for the usual target, as before they were quoted.
     #[test]
     fn scripts_for_a_plain_target() {
-        let (off, on) = super::os_prober_off("/mnt/bko-target", false);
+        // autorewritten
+        let (off, on) = os_prober_off(TARGET, false);
         assert_eq!(
             off,
             "[ ! -e /mnt/bko-target/usr/bin/os-prober ] || mount --bind /mnt/bko-target/usr/bin/true /mnt/bko-target/usr/bin/os-prober"
@@ -306,7 +728,14 @@ mod tests {
             "! grep -q ' /mnt/bko-target/usr/bin/os-prober ' /proc/self/mountinfo || umount /mnt/bko-target/usr/bin/os-prober"
         );
         assert_eq!(
-            super::xen_check("/mnt/bko-target", "/boot/grub2/grub.cfg"),
+            os_prober_off(TARGET, true),
+            (
+                "[ ! -e /mnt/bko-target/usr/bin/os-prober ] || { f=/mnt/bko-target/usr/bin/true; [ -e \"$f\" ] || f=/mnt/bko-target/bin/true; mount --bind \"$f\" /mnt/bko-target/usr/bin/os-prober; }".to_string(),
+                on
+            )
+        );
+        assert_eq!(
+            xen_check(TARGET, "/boot/grub2/grub.cfg"),
             "grep -q '^[[:space:]]*multiboot2[[:space:]].*/xen' /mnt/bko-target/boot/grub2/grub.cfg || { echo '/boot/grub2/grub.cfg: grub2-mkconfig made no Xen entry (20_linux_xen found no /boot/xen-*.gz?)' >&2; exit 1; }"
         );
     }
@@ -315,86 +744,75 @@ mod tests {
     /// and a newline reaches mount, grep and umount as one word each.
     #[test]
     fn scripts_quote_a_hostile_target() {
+        // autorewritten
         let tree = Tree::new("qubes-quote");
-        let t = format!("{}/a b'c\"d$HOME`id`\ne", tree.root().display());
-        let p = format!("{t}/usr/bin/os-prober");
-        for f in [
-            "/usr/bin/os-prober",
-            "/usr/bin/true",
-            "/boot/grub2/grub.cfg",
-        ] {
-            let path = format!("{t}{f}");
-            std::fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
-            std::fs::write(&path, "menuentry 'Qubes' {\n\tmultiboot2 /xen-4.19.gz\n}\n").unwrap();
-        }
+        let hostile = "/a b'c\"d$HOME`id`\ne";
+        let t = format!("{}{hostile}", tree.root().display());
+        let prober = format!("{t}/usr/bin/os-prober");
+        let usr_true = format!("{t}/usr/bin/true");
+        let cfg = "/boot/grub2/grub.cfg";
+        tree.file(&format!("{hostile}/usr/bin/os-prober"), "")
+            .file(&format!("{hostile}/usr/bin/true"), "")
+            .file(
+                &format!("{hostile}{cfg}"),
+                "menuentry 'Qubes' {\n\tmultiboot2 /xen-4.19.gz\n}\n",
+            );
+
         // mount, umount and grep that print their arguments, a line each.
         let log = tree.p("/log");
-        for c in ["mount", "umount", "grep"] {
-            tree.file(&format!("/bin/{c}"), format!("#!/bin/sh\nfor a in \"$@\"; do printf '%s|' \"$a\"; done >> '{}'\necho >> '{}'\n", log.display(), log.display()));
-            crate::testutil::executable(tree.p(&format!("/bin/{c}")));
-        }
-        let path = format!(
-            "{}:{}",
-            tree.p("/bin").display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
-        let run = |script: &str, fake: bool| {
-            let mut c = std::process::Command::new("sh");
-            c.arg("-c").arg(script);
-            if fake {
-                c.env("PATH", &path);
-            }
-            c.output().unwrap()
-        };
-        let (off, on) = super::os_prober_off(&t, false);
-        assert!(run(&off, true).status.success());
-        assert!(run(&on, true).status.success());
-        assert_eq!(
-            std::fs::read_to_string(&log).unwrap(),
-            format!("--bind|{t}/usr/bin/true|{p}|\n-q| {p} |/proc/self/mountinfo|\n{p}|\n")
-        );
-        // PCLinuxOS's form: /usr/bin/true where there is one, else /bin/true.
-        let usr_true = format!("{t}/usr/bin/true");
-        let (off, _) = super::os_prober_off(&t, true);
-        std::fs::create_dir_all(format!("{t}/bin")).unwrap();
-        std::fs::write(format!("{t}/bin/true"), "").unwrap();
-        for keep in [true, false] {
-            std::fs::remove_file(&log).unwrap();
-            if !keep {
-                std::fs::remove_file(&usr_true).unwrap();
-            }
-            assert!(run(&off, true).status.success());
-            let from = if keep {
-                usr_true.clone()
-            } else {
-                format!("{t}/bin/true")
-            };
-            assert_eq!(
-                std::fs::read_to_string(&log).unwrap(),
-                format!("--bind|{from}|{p}|\n")
+        for tool in ["mount", "umount", "grep"] {
+            let tool = format!("/bin/{tool}");
+            tree.file(
+                &tool,
+                format!(
+                    "#!/bin/sh\n{{ for a in \"$@\"; do printf '%s|' \"$a\"; done; echo; }} >> '{}'\n",
+                    log.display()
+                ),
             );
+            executable(tree.p(&tool));
         }
-        // The real grep: a menu with Xen passes; one without fails, saying so.
-        assert!(
-            run(&super::xen_check(&t, "/boot/grub2/grub.cfg"), false)
-                .status
-                .success()
+        let run = |script: &str, path: &str| {
+            std::process::Command::new("sh")
+                .args(["-c", script])
+                .env("PATH", path)
+                .output()
+                .unwrap()
+        };
+        let real = std::env::var("PATH").unwrap_or_default();
+        let fakes = format!("{}:{real}", tree.p("/bin").display());
+        // What the fakes were given by SCRIPTS, which succeed.
+        let logged = |scripts: &[&str]| {
+            let _ = std::fs::remove_file(&log);
+            for script in scripts {
+                assert!(run(script, &fakes).status.success(), "{script}");
+            }
+            std::fs::read_to_string(&log).unwrap()
+        };
+
+        let (off, on) = os_prober_off(&t, false);
+        assert_eq!(
+            logged(&[&off, &on]),
+            format!(
+                "--bind|{usr_true}|{prober}|\n-q| {prober} |/proc/self/mountinfo|\n{prober}|\n"
+            )
         );
-        std::fs::write(format!("{t}/boot/grub2/grub.cfg"), "menuentry 'Linux' {}\n").unwrap();
-        let o = run(&super::xen_check(&t, "/boot/grub2/grub.cfg"), false);
+        // PCLinuxOS's form: /usr/bin/true where there is one when the script
+        // runs, else /bin/true.
+        let (off, _) = os_prober_off(&t, true);
+        tree.file(&format!("{hostile}/bin/true"), "");
+        assert_eq!(logged(&[&off]), format!("--bind|{usr_true}|{prober}|\n"));
+        std::fs::remove_file(&usr_true).unwrap();
+        assert_eq!(logged(&[&off]), format!("--bind|{t}/bin/true|{prober}|\n"));
+
+        // The real grep: a menu with Xen passes; one without fails, saying so.
+        let check = xen_check(&t, cfg);
+        assert!(run(&check, &real).status.success());
+        tree.file(&format!("{hostile}{cfg}"), "menuentry 'Linux' {}\n");
+        let o = run(&check, &real);
         assert_eq!(o.status.code(), Some(1));
         assert_eq!(
             String::from_utf8_lossy(&o.stderr),
             "/boot/grub2/grub.cfg: grub2-mkconfig made no Xen entry (20_linux_xen found no /boot/xen-*.gz?)\n"
         );
-    }
-
-    #[test]
-    fn versions() {
-        assert!(super::supported_version("4.3"));
-        assert!(super::supported_version("4.3.2"));
-        assert!(super::supported_version("5.0"));
-        assert!(!super::supported_version("4.2"));
-        assert!(!super::supported_version(""));
     }
 }

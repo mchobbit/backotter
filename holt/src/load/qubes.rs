@@ -96,100 +96,84 @@ impl Builder<'_> {
     /// Whether the source boots through shim.  `via_shim` may be the dumping
     /// machine's word (a dump made offline, in a rescue system whose own
     /// firmware has MOK variables), so the files of the ESPs decide, as the
-    /// dump lists them; without a list, VIA_SHIM does.
+    /// dump lists them; without a list, `via_shim` does.
     fn qubes_shim(&self, via_shim: bool) -> bool {
-        let files: Vec<String> = self
+        // autorewritten
+        let files: Vec<&str> = self
             .layout
             .arr(&["boot", "esps"])
             .iter()
-            .filter_map(|e| e.at(&["contents", "files"]).and_then(Value::as_array))
-            .flatten()
-            .filter_map(|f| s(f, "path"))
+            .flat_map(|esp| esp.arr_at(&["contents", "files"]))
+            .filter_map(|f| f.get_str("path"))
             .collect();
         if files.is_empty() {
             return via_shim;
         }
-        files.iter().any(|p| {
-            let n = p.rsplit('/').next().unwrap_or(p).to_ascii_lowercase();
+        files.iter().any(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+            let Some(name) = name.strip_suffix(".efi") else {
+                return false;
+            };
             // shim, MokManager and the fallback that comes with them.
-            n.strip_suffix(".efi").is_some_and(|n| {
-                n.starts_with("shim")
-                    || n == "mokmanager"
-                    || ["mm", "fb"].iter().any(|x| {
-                        n.strip_prefix(x)
-                            .is_some_and(|a| matches!(a, "x64" | "ia32" | "aa64"))
-                    })
-            })
+            name.starts_with("shim")
+                || matches!(name, "mokmanager" | "mmx64" | "mmia32" | "mmaa64")
+                || matches!(name, "fbx64" | "fbia32" | "fbaa64")
         })
     }
 
     /// The boot stage's Qubes arm (UEFI GRUB 2, no shim): grub.cfg remade
     /// with `20_linux_xen` and checked for its Xen entries.
     pub(crate) fn qubes_boot_cmds(&mut self, t: &str, via_shim: bool) -> Vec<Cmd> {
-        let mut out = Vec::new();
+        // autorewritten
         if self.qubes_shim(via_shim) {
             self.problems.push("Qubes OS through shim (Secure Boot): Qubes boots GRUB without shim, with Secure Boot off; bko-holt load doesn't support another setup".into());
-            return out;
+            return Vec::new();
         }
-        let xen = self.layout.v.at(&["boot", "xen"]);
-        let Some(xen) = xen.filter(|x| !x.is_null()).cloned() else {
+        let layout = self.layout;
+        let Some(xen) = layout.v.at(&["boot", "xen"]).filter(|x| !x.is_null()) else {
             self.problems.push("Qubes OS: the dump has no boot.xen (no /boot/xen-*.gz was found), so there is no hypervisor for GRUB to boot".into());
-            return out;
+            return Vec::new();
         };
-        if xen.get("grub_d_20_linux_xen").and_then(Value::as_bool) == Some(false) {
+        if xen.get_bool("grub_d_20_linux_xen") == Some(false) {
             self.problems.push("Qubes OS: /etc/grub.d/20_linux_xen isn't installed, so grub2-mkconfig would make a menu without Xen".into());
         }
+
         // rd.luks.uuid= names a LUKS container load makes with its UUID
         // kept; one that names none here would stop dom0's boot.
-        let luks: Vec<String> = self
-            .layout
-            .arr(&["storage", "dm_devices"])
-            .iter()
-            .filter_map(|d| {
-                d.at(&["dm", "luks_uuid"])
-                    .and_then(Value::as_str)
-                    .map(str::to_ascii_lowercase)
-            })
-            .collect();
-        for w in s(&xen, "cmdline_linux")
-            .unwrap_or_default()
-            .split_whitespace()
-        {
-            if let Some(u) = w.strip_prefix("rd.luks.uuid=") {
-                let u = u.trim_start_matches("luks-").to_ascii_lowercase();
-                if !luks.contains(&u) {
-                    self.problems.push(format!("Qubes OS: GRUB_CMDLINE_LINUX's rd.luks.uuid={u} names no LUKS container of the layout, so dom0's initramfs wouldn't unlock its disk"));
-                }
+        let dm_devices = layout.arr(&["storage", "dm_devices"]);
+        let cmdline = xen.get_str("cmdline_linux").unwrap_or_default();
+        for word in cmdline.split_whitespace() {
+            let Some(uuid) = word.strip_prefix("rd.luks.uuid=") else {
+                continue;
+            };
+            let uuid = uuid.trim_start_matches("luks-").to_ascii_lowercase();
+            let in_layout = dm_devices
+                .iter()
+                .filter_map(|d| d.str_at(&["dm", "luks_uuid"]))
+                .any(|u| u.eq_ignore_ascii_case(&uuid));
+            if !in_layout {
+                self.problems.push(format!("Qubes OS: GRUB_CMDLINE_LINUX's rd.luks.uuid={uuid} names no LUKS container of the layout, so dom0's initramfs wouldn't unlock its disk"));
             }
         }
-        let cfg = s(&xen, "grub_cfg").unwrap_or_else(|| "/boot/grub2/grub.cfg".into());
+
+        let cfg = xen.get_str("grub_cfg").unwrap_or("/boot/grub2/grub.cfg");
+        let version = xen.get_str("version").unwrap_or("?");
         self.notes.push(format!(
-            "Qubes OS: GRUB 2 without shim (Secure Boot off): {LOADER} and EFI/BOOT/BOOTX64.EFI are the restored ESP's; only {cfg} is remade, by grub2-mkconfig with 20_linux_xen (Xen {}); GRUB_CMDLINE_XEN_DEFAULT and GRUB_CMDLINE_LINUX stay as restored (rd.luks.uuid= names the LUKS UUID, which load keeps)",
-            s(&xen, "version").unwrap_or_else(|| "?".into())
+            "Qubes OS: GRUB 2 without shim (Secure Boot off): {LOADER} and EFI/BOOT/BOOTX64.EFI are the restored ESP's; only {cfg} is remade, by grub2-mkconfig with 20_linux_xen (Xen {version}); GRUB_CMDLINE_XEN_DEFAULT and GRUB_CMDLINE_LINUX stay as restored (rd.luks.uuid= names the LUKS UUID, which load keeps)"
         ));
-        let (off, on) = os_prober_off(t, false);
-        let lang = match self.layout.str_at(&["boot", "grub", "grub_cfg", "lang"]) {
+
+        let lang = match layout.str_at(&["boot", "grub", "grub_cfg", "lang"]) {
             Some(l) if !l.is_empty() => format!("LANG={l}.UTF-8"),
-            _ => "LANG=C".to_string(),
+            _ => "LANG=C".into(),
         };
-        out.push(
+        let (off, on) = os_prober_off(t, false);
+        vec![
             Cmd::new(&["sh", "-c", &off])
                 .why("os-prober off: it would list the rescue system's disks"),
-        );
-        out.push(Cmd::new(&[
-            "chroot",
-            t,
-            "env",
-            &lang,
-            "grub2-mkconfig",
-            "-o",
-            &cfg,
-        ]));
-        out.push(Cmd::new(&["sh", "-c", &on]));
-        out.push(
-            Cmd::new(&["sh", "-c", &xen_check(t, &cfg)]).why("Qubes OS: the remade menu boots Xen"),
-        );
-        out
+            Cmd::new(&["chroot", t, "env", &lang, "grub2-mkconfig", "-o", cfg]),
+            Cmd::new(&["sh", "-c", &on]),
+            Cmd::new(&["sh", "-c", &xen_check(t, cfg)]).why("Qubes OS: the remade menu boots Xen"),
+        ]
     }
 
     /// The "Qubes OS" boot entry for \EFI\qubes\grubx64.efi, when the

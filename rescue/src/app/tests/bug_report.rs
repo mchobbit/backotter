@@ -459,6 +459,21 @@ fn no_strip_file_no_report() {
 }
 
 #[test]
+fn with_no_bko_holt_nothing_runs_and_no_secret_is_left() {
+    let mut b = bench();
+    b.t.app.holt = None;
+    let (go, ui) = b.report(&[]);
+    assert_eq!((go, ui.titles.len()), (None, 0), "back to the screen that asked");
+    assert!(b.log.borrow().started.is_empty());
+    assert!(fs::read_dir(b.base("reports")).unwrap().next().is_none());
+    b.assert_no_secret_left(&ui);
+    // A strip file that can't be written is told of all the same.
+    fs::create_dir(b.t.app.session.path("strip")).unwrap();
+    let (go, ui) = b.report(&[Press("OK")]);
+    assert_eq!((go, ui.text(FAILED).starts_with(s::REPORT_NO_STRIP)), (None, true));
+}
+
+#[test]
 fn leaving_any_screen_leads_there_with_nothing_left_behind() {
     // autorewritten
     let fails = |b: &Bench| b.fails("bko-holt", "report-bug: no\n");

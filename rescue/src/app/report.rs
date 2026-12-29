@@ -333,13 +333,16 @@ impl App {
         const B_RAW: usize = 9;
         let strip = if no_redact { None } else { self.strip_file(ui)? };
         let cmd = self.holt_cmd(&HoltCmd::ReportBug { out: path, no_redact, strip: strip.as_deref(), attach: &self.attach });
-        let Some(mut cmd) = cmd else { return Err(Go::Stay) };
-        cmd.timeout_ms = REPORT_MS;
-        let ran = self.run_job(ui, s::SCR_REPORT, s::MAKING_REPORT_TITLE, Clean::ours(s::MAKING_REPORT), cmd);
-        // However the run ended, before anything else.
+        let ran = cmd.map(|mut cmd| {
+            cmd.timeout_ms = REPORT_MS;
+            self.run_job(ui, s::SCR_REPORT, s::MAKING_REPORT_TITLE, Clean::ours(s::MAKING_REPORT), cmd)
+        });
+        // However the run ended, or with none, before anything else.
         if let Some(p) = &strip {
             sys::wipe_file(p);
         }
+        // No bko-holt to run.
+        let Some(ran) = ran else { return Err(Go::Stay) };
         if ran?.code == Some(0) && path.is_file() {
             return Ok(());
         }

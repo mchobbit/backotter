@@ -544,159 +544,127 @@ impl App {
     // ---- The overview ----
 
     pub(crate) fn disks(&mut self, ui: &mut dyn Ui) -> Go {
-        // The stores the scan mounted, but the chosen one's, unmounted
-        // first: one on a target disk would make its partition in use.
-        self.release_stores();
-        match self.layout_file(ui) {
-            Ok(_) => {}
-            Err(super::layout::LayoutErr::None(n)) => return self.no_layout(ui, &n),
-            Err(super::layout::LayoutErr::Go(g)) => return g,
-        }
-        // The LUKS2 headers the layout kept, from the backup, before the
-        // first plan (holt-json.md's open question 12).
-        if let Err(g) = self.header_dir(ui) {
-            return g;
-        }
-        let Some(l) = self.full_load(Stage::Plan, true) else {
-            return Go::Back;
-        };
-        let p = match self.plan_run(ui, &l, s::PLANNING) {
+        // autorewritten
+        let p = match self.overview_plan(ui) {
             Ok(p) => p,
             Err(g) => return g,
         };
-        self.plan = Some(p.clone());
-        // An old disk that holds none of the backup (audit 2026-12-14 A6):
-        // asked once, before a disk is chosen for it, No the default.
-        if let Some(x) = p.not_in_backup() {
-            let ask: Vec<String> = x
-                .disks
-                .iter()
-                .filter(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d))
-                .cloned()
-                .collect();
-            if !ask.is_empty() {
-                self.know_images(x);
-                self.leave_out_asked.extend(ask.iter().cloned());
-                match self.leave_out_question(
-                    ui,
-                    s::SCR_DISKS,
-                    x.os.as_deref().or(p.os_name.as_deref()),
-                    &ask,
-                ) {
-                    // Planned again without it.
-                    Ok(true) => return Go::Stay,
-                    Ok(false) => {}
-                    Err(g) => return g,
+        let m = self.overview(&p, ui.full_screen());
+        let g = match ui.menu(&m) {
+            Answer::Ok(i) if i < p.disks.len() => {
+                if self.leave_out.contains(&p.disks[i].source.name) {
+                    self.left_out_again(ui, &p, i)
+                } else {
+                    self.one_disk(ui, &p, i).unwrap_or(Go::Stay)
                 }
             }
+            Answer::Button(B_DONE) => self.disks_done(ui, &p),
+            // Its own Back goes to Snapshot.
+            a => return Go::of(a),
+        };
+        // Inside Disks (a disk's list, its size screens, OK's plans and
+        // what follows them), Back and a problem's Back come back to this
+        // overview.
+        if g == Go::Back { Go::Stay } else { g }
+    }
+
+    /// The plan the overview shows, for the choices made so far, with all
+    /// that comes before it; else where to go.
+    fn overview_plan(&mut self, ui: &mut dyn Ui) -> Result<Plan, Go> {
+        // autorewritten
+        // The stores the scan mounted, but the chosen one's, unmounted
+        // first: one on a target disk would make its partition in use.
+        self.release_stores();
+        if let Err(e) = self.layout_file(ui) {
+            return Err(match e {
+                super::layout::LayoutErr::None(n) => self.no_layout(ui, &n),
+                super::layout::LayoutErr::Go(g) => g,
+            });
         }
+        // The LUKS2 headers the layout kept, from the backup, before the
+        // first plan (holt-json.md's open question 12).
+        self.header_dir(ui)?;
+        let l = self.full_load(Stage::Plan, true).ok_or(Go::Back)?;
+        let p = self.plan_run(ui, &l, s::PLANNING)?;
+        // The question names the old disks from it.
+        self.plan = Some(p.clone());
+        if self.leaves_out_more(ui, &p)? {
+            // Planned again without them.
+            return Err(Go::Stay);
+        }
+        Ok(p)
+    }
+
+    /// The old disks that hold none of the backup (audit 2026-12-14 A6):
+    /// asked about once, before a disk is chosen for them, No the default.
+    /// True: they are left out, so plan P is out of date.
+    fn leaves_out_more(&mut self, ui: &mut dyn Ui, p: &Plan) -> Result<bool, Go> {
+        // autorewritten
+        let Some(x) = p.not_in_backup() else {
+            return Ok(false);
+        };
+        let mut ask = x.disks.clone();
+        ask.retain(|d| !self.leave_out.contains(d) && !self.leave_out_asked.contains(d));
+        if ask.is_empty() {
+            return Ok(false);
+        }
+        self.know_images(x);
+        self.leave_out_asked.extend(ask.iter().cloned());
+        let os = x.os.as_deref().or(p.os_name.as_deref());
+        self.leave_out_question(ui, s::SCR_DISKS, os, &ask)
+    }
+
+    /// Old disk I, left out, was picked: asked again.  No takes it back in.
+    fn left_out_again(&mut self, ui: &mut dyn Ui, p: &Plan, i: usize) -> Go {
+        // autorewritten
+        let src = &p.disks[i].source.name;
+        let os = p.os_name.as_deref();
+        match self.leave_out_question(ui, s::SCR_DISKS, os, std::slice::from_ref(src)) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.leave_out.retain(|x| x != src);
+                self.serials.clear();
+            }
+            Err(g) => return g,
+        }
+        Go::Stay
+    }
+
+    /// The first old disk with nowhere to go.
+    fn without_target(&self, p: &Plan) -> Option<usize> {
+        p.disks
+            .iter()
+            .position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name))
+    }
+
+    /// The overview of plan P.  `disks_notice` is said on it once.
+    fn overview(&mut self, p: &Plan, full_screen: bool) -> Menu {
+        // autorewritten
         let host = self.host_name();
         let (_, date, _) = self.snap_when();
-        let full = ui.full_screen();
         let mut items = Vec::new();
         let mut plain = format!("{}\n", s::had_disks(&host, p.disks.len()));
-        let mut own = Vec::new();
-        for (i, pair) in p.disks.iter().enumerate() {
-            let head = old_disk(i, pair);
-            let mut rows = vec![head.clone()];
-            plain.push_str(&format!("{head}.\n"));
-            match (
-                &pair.target,
-                pair.target.as_ref().and_then(|t| p.candidate(&t.node)),
-            ) {
-                (Some(t), Some(c)) => {
-                    let name = disk_name(c.model.as_deref(), &c.node);
-                    let same = t.same_identity && t.matched_by != "map";
-                    let goes = if same {
-                        let by = if t.matched_by == "wwid" {
-                            s::BY_WWID.to_string()
-                        } else {
-                            serial_of(c.serial.as_deref())
-                                .map(|x| s::by_serial(&x))
-                                .unwrap_or_else(|| s::BY_IDENTITY.to_string())
-                        };
-                        s::same_disk(&by)
-                    } else {
-                        s::goes_to(
-                            &name,
-                            &gb(c.size_bytes),
-                            serial_of(c.serial.as_deref()).as_deref(),
-                        )
-                    };
-                    rows.push(format!("  -> {goes}"));
-                    if c.unread.is_some() {
-                        rows.push(format!("     {}", s::UNREAD));
-                        plain.push_str(&format!("  {}.\n", s::it(s::UNREAD)));
-                    }
-                    let chosen = if t.matched_by == "map" {
-                        s::CHOSEN_BY_YOU
-                    } else {
-                        ""
-                    };
-                    let erased = format!("     {}", s::WILL_BE_ERASED);
-                    rows.push(format!(
-                        "{erased}{:>w$}",
-                        chosen,
-                        w = 66usize.saturating_sub(erased.len())
-                    ));
-                    plain.push_str(&format!("  {}\n", s::plain_goes(&goes, !chosen.is_empty())));
-                    if same {
-                        own.push(s::own_disk(i + 1, &host, &role(pair), &date));
-                        plain.push_str(&format!("  {}\n", s::plain_own(&date)));
-                    } else {
-                        plain.push_str(&format!("  {}\n", s::PLAIN_ERASED));
-                    }
-                }
-                _ if self.leave_out.contains(&pair.source.name) => {
-                    rows.push(format!("  -> {}", s::LEFT_OUT_ROW));
-                    plain.push_str(&format!("  {}\n", s::PLAIN_LEFT_OUT));
-                }
-                _ => {
-                    rows.push(format!("  -> {}", s::NO_TARGET));
-                    plain.push_str(&format!("  {}\n", s::PLAIN_NO_TARGET));
-                }
-            }
-            items.push((o(&rows.join("\n")), Clean::default()));
-        }
         // Where the layout came from, first (layout.rs's `layout_note`).
-        let mut after: Vec<String> = self.layout_note.iter().cloned().chain(own).collect();
-        let mut plain_after: Vec<String> = self.layout_note.iter().cloned().collect();
-        for c in p.candidates.iter().filter(|c| c.target_of.is_none()) {
-            let name = disk_name(c.model.as_deref(), &c.node);
-            match &c.refused {
-                None => {
-                    let serial = serial_of(c.serial.as_deref())
-                        .map(|x| format!(", serial {x}"))
-                        .unwrap_or_default();
-                    after.push(format!(
-                        "{:<14}{name}, {}{serial}\n{:<14}{}",
-                        s::NOT_USED,
-                        gb(c.size_bytes),
-                        "",
-                        contents(c)
-                    ));
-                    plain_after.push(format!(
-                        "{} {name}, {}{serial}.\n  {}.",
-                        s::NOT_USED,
-                        gb(c.size_bytes),
-                        s::it(&contents(c))
-                    ));
-                }
-                Some((code, text)) => {
-                    let why = refusal(code, text);
-                    after.push(format!(
-                        "{:<14}{name}, {}: {why}",
-                        s::NOT_OFFERED,
-                        gb(c.size_bytes)
-                    ));
-                    plain_after.push(format!(
-                        "{} {name}, {}: {why}.",
-                        s::NOT_OFFERED,
-                        gb(c.size_bytes)
-                    ));
-                }
+        let mut after: Vec<String> = self.layout_note.iter().cloned().collect();
+        let mut plain_after = after.clone();
+        for (i, pair) in p.disks.iter().enumerate() {
+            let (rows, lines, own) = self.where_it_goes(p, pair, &date);
+            let head = old_disk(i, pair);
+            items.push((o(&format!("{head}\n{}", rows.join("\n"))), Clean::default()));
+            plain.push_str(&format!("{head}.\n"));
+            for l in lines {
+                plain.push_str(&format!("  {l}\n"));
+            }
+            if own {
+                after.push(s::own_disk(i + 1, &host, &role(pair), &date));
             }
         }
+        for c in p.candidates.iter().filter(|c| c.target_of.is_none()) {
+            let (row, line) = unused_disk(c);
+            after.push(row);
+            plain_after.push(line);
+        }
+
         let mut m = Menu::new(
             Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE),
             o(&s::had_disks_choose(&host, p.disks.len())),
@@ -705,20 +673,14 @@ impl App {
         // Room for every disk's words, however many there are.
         m.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         m.chrome.keys = Some(o(s::DISKS_KEYS));
-        m.notice = self
-            .disks_notice
-            .take()
-            .map(|n| Clean::text(&n, cap::PROBLEM));
+        let notice = self.disks_notice.take();
+        m.notice = notice.map(|n| Clean::text(&n, cap::PROBLEM));
         // On the first old disk with nowhere to go, else on OK.
-        match p
-            .disks
-            .iter()
-            .position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name))
-        {
+        match self.without_target(p) {
             Some(i) => m.start = i,
             None => m.focus_button = Some(0),
         }
-        if full {
+        if full_screen {
             m.buttons = vec![Button::other(s::BTN_OK, None, B_DONE), Button::back()];
         } else {
             m.buttons = vec![
@@ -728,104 +690,155 @@ impl App {
             ];
             plain.push_str(&plain_after.join("\n"));
             m.plain_text = Some(Clean::text(&plain, cap::PROBLEM * (4 + p.candidates.len())));
-            m.plain_items = (0..p.disks.len())
-                .map(|i| o(&s::change_where(i + 1)))
+            m.plain_items = (1..=p.disks.len())
+                .map(|n| o(&s::change_where(n)))
                 .collect();
         }
-        // Inside Disks (a disk's list, its size screens, OK's plans and
-        // what follows them), Back and a problem's Back come back to this
-        // overview; only its own Back goes to Snapshot.
-        let here = |g: Go| if g == Go::Back { Go::Stay } else { g };
-        match ui.menu(&m) {
-            // A disk left out: asked again; No takes it back in.
-            Answer::Ok(i)
-                if i < p.disks.len() && self.leave_out.contains(&p.disks[i].source.name) =>
-            {
-                let d = p.disks[i].source.name.clone();
-                match self.leave_out_question(
-                    ui,
-                    s::SCR_DISKS,
-                    p.os_name.as_deref(),
-                    std::slice::from_ref(&d),
-                ) {
-                    Ok(true) => Go::Stay,
-                    Ok(false) => {
-                        self.leave_out.retain(|x| *x != d);
-                        self.serials.clear();
-                        Go::Stay
-                    }
-                    Err(g) => here(g),
-                }
-            }
-            Answer::Ok(i) if i < p.disks.len() => match self.one_disk(ui, &p, i) {
-                Some(g) => here(g),
-                None => Go::Stay,
-            },
-            Answer::Button(B_DONE) => here(self.disks_done(ui, &p)),
-            a => Go::of(a),
+        m
+    }
+
+    /// Where PAIR's old disk goes: its rows on the overview, its lines in
+    /// plain mode, and whether that is the very same disk, which may have
+    /// newer files than the backup of DATE.
+    fn where_it_goes(&self, p: &Plan, pair: &Pair, date: &str) -> (Vec<String>, Vec<String>, bool) {
+        // autorewritten
+        let target = pair.target.as_ref();
+        let Some((t, c)) = target.and_then(|t| Some((t, p.candidate(&t.node)?))) else {
+            let (row, line) = if self.leave_out.contains(&pair.source.name) {
+                (s::LEFT_OUT_ROW, s::PLAIN_LEFT_OUT)
+            } else {
+                (s::NO_TARGET, s::PLAIN_NO_TARGET)
+            };
+            return (vec![format!("  -> {row}")], vec![line.to_string()], false);
+        };
+        let by_you = t.matched_by == "map";
+        let same = t.same_identity && !by_you;
+        let serial = serial_of(c.serial.as_deref());
+        let goes = if same {
+            let by = match serial {
+                _ if t.matched_by == "wwid" => s::BY_WWID.to_string(),
+                Some(serial) => s::by_serial(&serial),
+                None => s::BY_IDENTITY.to_string(),
+            };
+            s::same_disk(&by)
+        } else {
+            let name = disk_name(c.model.as_deref(), &c.node);
+            s::goes_to(&name, &gb(c.size_bytes), serial.as_deref())
+        };
+
+        let mut rows = vec![format!("  -> {goes}")];
+        let mut lines = Vec::new();
+        if c.unread.is_some() {
+            rows.push(format!("     {}", s::UNREAD));
+            lines.push(format!("{}.", s::it(s::UNREAD)));
         }
+        // "chosen by you" at the row's right end.
+        let erased = format!("     {}", s::WILL_BE_ERASED);
+        let room = 66usize.saturating_sub(erased.len());
+        let chosen = if by_you { s::CHOSEN_BY_YOU } else { "" };
+        rows.push(format!("{erased}{chosen:>room$}"));
+        lines.push(s::plain_goes(&goes, by_you));
+        lines.push(if same {
+            s::plain_own(date)
+        } else {
+            s::PLAIN_ERASED.to_string()
+        });
+        (rows, lines, same)
     }
 
     /// OK on the overview: every old disk has somewhere to go, the plan
     /// with all of them named has no problem of the disks', and on.
     fn disks_done(&mut self, ui: &mut dyn Ui, p: &Plan) -> Go {
-        if let Some(i) = p
-            .disks
-            .iter()
-            .position(|d| d.target.is_none() && !self.leave_out.contains(&d.source.name))
-        {
+        // autorewritten
+        if let Some(i) = self.without_target(p) {
             self.disks_notice = Some(s::missing_target(i + 1));
             return Go::Stay;
         }
-        // Each mapping named, so the plan reviewed can't move with the
-        // disks found.
+        self.name_targets(p);
+        match self.check_targets(ui) {
+            Ok(true) => self.after_disks(ui),
+            Ok(false) => Go::Stay,
+            Err(g) => g,
+        }
+    }
+
+    /// Each mapping of plan P named, so the plan reviewed can't move with
+    /// the disks found.  One named so already isn't named again: `map_to`
+    /// forgets answers given for the disks chosen.
+    fn name_targets(&mut self, p: &Plan) {
+        // autorewritten
         for d in &p.disks {
-            let Some(c) = p.target_of(&d.source.name) else {
+            let src = &d.source.name;
+            let Some(c) = p.target_of(src) else {
                 continue;
             };
-            if !self
-                .map
-                .iter()
-                .any(|(s, n, _)| *s == d.source.name && *n == c.node)
-            {
-                let src = d.source.name.clone();
-                let keep: Vec<(String, Fit, bool)> =
-                    self.fit.iter().filter(|f| f.0 == src).cloned().collect();
-                let c = c.clone();
-                self.map_to(&src, &c, keep.first().map(|f| (f.1, f.2)));
+            let named = |(old, node, _): &(String, String, String)| old == src && *node == c.node;
+            if !self.map.iter().any(named) {
+                let fit = self.fit.iter().find(|(old, _, _)| old == src);
+                let fit = fit.map(|(_, fit, decided)| (*fit, *decided));
+                self.map_to(src, c, fit);
             }
         }
-        let Some(l) = self.full_load(Stage::Plan, true) else {
-            return Go::Back;
-        };
-        let p = match self.plan_run(ui, &l, s::PLANNING) {
-            Ok(p) => p,
-            Err(g) => return g,
-        };
-        let first = p
+    }
+
+    /// The plan with every target named, then what is on them already.
+    /// False: that plan has a problem of the disks', for the notice.
+    fn check_targets(&mut self, ui: &mut dyn Ui) -> Result<bool, Go> {
+        // autorewritten
+        let l = self.full_load(Stage::Plan, true).ok_or(Go::Back)?;
+        let p = self.plan_run(ui, &l, s::PLANNING)?;
+        let problem = p
             .problems_in(plan::DISK_CODES)
             .next()
-            .map(|x| x.text.clone());
-        if let Some(t) = first {
-            self.disks_notice = Some(s::disk_problem(Clean::line(&t, cap::PROBLEM).as_str()));
-            self.plan = Some(p);
-            return Go::Stay;
-        }
+            .map(|x| s::disk_problem(&line(&x.text, cap::PROBLEM)));
         self.plan = Some(p);
+        if problem.is_some() {
+            self.disks_notice = problem;
+            return Ok(false);
+        }
         self.status = None;
         self.resume = None;
         // What bko-holt finds on these disks already: a resume's
         // passphrase is the one given then.
-        let Some(l) = self.full_load(Stage::Status, false) else {
-            return Go::Back;
-        };
-        match self.status_run(ui, &l) {
-            Ok(st) => self.status = Some(st),
-            Err(g) => return g,
-        }
-        self.after_disks(ui)
+        let l = self.full_load(Stage::Status, false).ok_or(Go::Back)?;
+        self.status = Some(self.status_run(ui, &l)?);
+        Ok(true)
     }
+}
 
+/// A disk no old one goes on, below the overview's list, and in plain mode:
+/// what is on it, or why it isn't offered.
+fn unused_disk(c: &Disk) -> (String, String) {
+    // autorewritten
+    let name = disk_name(c.model.as_deref(), &c.node);
+    let size = gb(c.size_bytes);
+    if let Some((code, text)) = &c.refused {
+        let why = refusal(code, text);
+        return (
+            format!("{:<14}{name}, {size}: {why}", s::NOT_OFFERED),
+            format!("{} {name}, {size}: {why}.", s::NOT_OFFERED),
+        );
+    }
+    let serial = match serial_of(c.serial.as_deref()) {
+        Some(serial) => format!(", serial {serial}"),
+        None => String::new(),
+    };
+    let holds = contents(c);
+    (
+        format!(
+            "{:<14}{name}, {size}{serial}\n{:<14}{holds}",
+            s::NOT_USED,
+            ""
+        ),
+        format!(
+            "{} {name}, {size}{serial}.\n  {}.",
+            s::NOT_USED,
+            s::it(&holds)
+        ),
+    )
+}
+
+impl App {
     // ---- One old disk ----
 
     /// The list for old disk I: None to go back to the overview (which

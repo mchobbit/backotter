@@ -401,140 +401,143 @@ fn create(path: &Path) -> io::Result<fs::File> {
         .open(path)
 }
 
-/// Every addition recorded in DIR taken out, newest first; the records
-/// stay for the directory's wipe.  What can't be found (the line taken
-/// out by hand) is left as it is.
+/// Every addition recorded in DIR taken out, newest first, and its record
+/// removed.  What can't be found (the line taken out by hand) is left as
+/// it is.
 pub fn undo_all(dir: &Path) {
-    let mut recs: Vec<(usize, PathBuf)> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
+    // autorewritten
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut records: Vec<(usize, PathBuf)> = entries
         .flatten()
         .filter_map(|e| {
-            let n: usize = e.file_name().to_str()?.strip_prefix(RECORD)?.parse().ok()?;
+            let n = e.file_name().to_str()?.strip_prefix(RECORD)?.parse().ok()?;
             Some((n, e.path()))
         })
         .collect();
-    recs.sort();
-    for (_, p) in recs.into_iter().rev() {
-        if let Some(a) = fs::read_to_string(&p)
-            .ok()
-            .as_deref()
-            .and_then(Added::parse)
-        {
-            undo(&a);
+    records.sort();
+    for (_, record) in records.iter().rev() {
+        let text = fs::read_to_string(record).unwrap_or_default();
+        if let Some(added) = Added::parse(&text) {
+            undo(&added);
         }
-        // Done once: a second wipe finds nothing to undo.
-        let _ = fs::remove_file(&p);
+        // Done once, a record that can't be read too: a second wipe finds
+        // nothing to undo.
+        let _ = fs::remove_file(record);
     }
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
-        return None;
-    }
-    (0..=hay.len() - needle.len())
-        .rev()
-        .find(|&i| &hay[i..i + needle.len()] == needle)
-}
-
-/// B without each line holding one of BLOBS that HAD doesn't list (each
-/// of HAD's keeps one line).
-fn strip(b: &[u8], blobs: &[String], had: &[String]) -> Vec<u8> {
-    let mut had: Vec<&str> = had.iter().map(String::as_str).collect();
-    let mut out = Vec::with_capacity(b.len());
-    for l in b.split_inclusive(|c| *c == b'\n') {
-        let text = String::from_utf8_lossy(l);
-        let text = text.trim_end_matches('\n');
-        if blob(text).is_some_and(|x| blobs.contains(&x)) {
-            match had.iter().position(|h| *h == text) {
-                Some(i) => {
-                    had.remove(i);
-                }
-                None => continue,
-            }
-        }
-        out.extend_from_slice(l);
-    }
-    out
 }
 
 fn undo(a: &Added) {
     undo_file(a);
-    // ssh's copy from a rewrite this session caused: gone if it wasn't
-    // there before and holds the key; else cleaned as the file was.
-    let bak = backup(&a.path);
-    if fs::symlink_metadata(&bak).is_ok_and(|m| m.file_type().is_file()) {
-        if let Ok(b) = fs::read(&bak) {
-            let ours: Vec<String> = blob(&a.line).into_iter().collect();
-            if !a.old {
-                if strip(&b, &ours, &[]) != b {
-                    let _ = fs::remove_file(&bak);
-                }
-            } else {
-                let rest = strip(&b, &a.blobs(), &a.had);
-                if rest != b {
-                    if let Ok(mut f) = OpenOptions::new().write(true).open(&bak) {
-                        let _ = f
-                            .write_all(&rest)
-                            .and_then(|()| f.set_len(rest.len() as u64));
-                    }
-                }
-            }
-        }
-    }
+    undo_backup(a);
     if a.new_dir {
-        // Only when empty: anything else put there stays.
-        if let Some(d) = a.path.parent() {
-            let _ = fs::remove_dir(d);
+        if let Some(parent) = a.path.parent() {
+            // Only when empty: anything else put there stays.
+            let _ = fs::remove_dir(parent);
         }
     }
 }
 
+/// The line taken out of the file, and the server's keys ssh added to it
+/// since (UpdateHostKeys).
 fn undo_file(a: &Added) {
-    match fs::symlink_metadata(&a.path) {
-        Ok(m) if m.file_type().is_file() => {}
-        _ => return,
-    }
-    let Ok(b) = fs::read(&a.path) else { return };
-    let mut want = a.bytes();
-    if a.new_file && b == want {
-        let _ = fs::remove_file(&a.path);
+    // autorewritten
+    let Some(file) = plain_file(&a.path) else {
         return;
-    }
-    let at = find(&b, &want).or_else(|| {
-        // The newline before it may be gone with an edit: the line alone.
-        want = format!("{}\n", a.line).into_bytes();
-        find(&b, &want)
-    });
-    let mut rest = b.clone();
-    if let Some(at) = at {
-        rest = b[..at].to_vec();
-        rest.extend_from_slice(&b[at + want.len()..]);
-    }
-    // The server's keys ssh added since (UpdateHostKeys), and the line
-    // itself if ssh rewrote it.
-    let rest = strip(&rest, &a.blobs(), &a.had);
-    if rest == b {
+    };
+    let line_alone = format!("{}\n", a.line);
+    let cut = cut_last(&file, &a.bytes())
+        // The newline before it may be gone with an edit.
+        .or_else(|| cut_last(&file, line_alone.as_bytes()))
+        .unwrap_or_else(|| file.clone());
+    // This takes the line itself too, if ssh rewrote it.
+    let rest = strip(&cut, &a.blobs(), &a.had);
+    if rest == file {
         return;
     }
     if a.new_file && rest.is_empty() {
         let _ = fs::remove_file(&a.path);
         return;
     }
-    // In place: the same file, its mode and owner as they are.
-    let Ok(mut f) = OpenOptions::new().write(true).open(&a.path) else {
+    let Ok(written) = overwrite(&a.path, &rest) else {
         return;
     };
-    if f.write_all(&rest).is_err() || f.set_len(rest.len() as u64).is_err() {
+    if let Some(t) = a.mtime.and_then(time) {
+        let _ = written.set_times(FileTimes::new().set_modified(t));
+    }
+}
+
+/// ssh's copy from a rewrite this session caused: gone if it wasn't there
+/// before and holds the accepted key; one that was is cleaned as the file
+/// was.
+fn undo_backup(a: &Added) {
+    // autorewritten
+    let path = backup(&a.path);
+    let Some(file) = plain_file(&path) else {
         return;
+    };
+    if a.old {
+        let rest = strip(&file, &a.blobs(), &a.had);
+        if rest != file {
+            let _ = overwrite(&path, &rest);
+        }
+    } else if let Some(accepted) = blob(&a.line) {
+        if strip(&file, &[accepted], &[]) != file {
+            let _ = fs::remove_file(&path);
+        }
     }
-    if let Some(t) = a.mtime.and_then(|t| {
-        u64::try_from(t / 1_000_000_000)
-            .ok()
-            .map(|s| UNIX_EPOCH + Duration::new(s, (t % 1_000_000_000) as u32))
-    }) {
-        let _ = f.set_times(FileTimes::new().set_modified(t));
+}
+
+/// What the plain file PATH holds; None for a link or anything else.
+fn plain_file(path: &Path) -> Option<Vec<u8>> {
+    let there = fs::symlink_metadata(path).ok()?;
+    if !there.is_file() {
+        return None;
     }
+    fs::read(path).ok()
+}
+
+/// FILE without the last PART in it (never empty); None if it has none.
+fn cut_last(file: &[u8], part: &[u8]) -> Option<Vec<u8>> {
+    let at = file.windows(part.len()).rposition(|w| w == part)?;
+    Some([&file[..at], &file[at + part.len()..]].concat())
+}
+
+/// FILE without each line holding one of BLOBS that HAD doesn't list (each
+/// of HAD's keeps one line).
+fn strip(file: &[u8], blobs: &[String], had: &[String]) -> Vec<u8> {
+    // autorewritten
+    let mut had: Vec<&str> = had.iter().map(String::as_str).collect();
+    let mut rest = Vec::with_capacity(file.len());
+    for bytes in file.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(bytes);
+        let line = text.trim_end_matches('\n');
+        if blob(line).is_some_and(|key| blobs.contains(&key)) {
+            let Some(i) = had.iter().position(|h| *h == line) else {
+                continue;
+            };
+            had.remove(i);
+        }
+        rest.extend_from_slice(bytes);
+    }
+    rest
+}
+
+/// BYTES written over PATH in place: the same file, its mode and owner as
+/// they are.
+fn overwrite(path: &Path, bytes: &[u8]) -> io::Result<fs::File> {
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    file.write_all(bytes)?;
+    file.set_len(bytes.len() as u64)?;
+    Ok(file)
+}
+
+/// The time NANOS after 1970 (`nanos` the other way); None if its seconds
+/// are over a u64.
+fn time(nanos: u128) -> Option<SystemTime> {
+    let secs = u64::try_from(nanos / 1_000_000_000).ok()?;
+    Some(UNIX_EPOCH + Duration::new(secs, (nanos % 1_000_000_000) as u32))
 }
 
 #[cfg(test)]

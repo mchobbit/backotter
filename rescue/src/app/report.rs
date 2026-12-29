@@ -664,31 +664,116 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+    const NEW: &str = "bko-report-20261123-142630.txt";
+    const NEW_TWIN: &str = "bko-report-20261123-142630-UNREDACTED.txt";
 
-    fn files(v: &[(&str, u64)]) -> Vec<(String, u64)> {
-        v.iter().map(|(n, l)| (n.to_string(), *l)).collect()
+    /// The report of 9:00 on November DAY, and its twin.
+    fn old(day: u32) -> String {
+        format!("bko-report-202611{day:02}-090000.txt")
+    }
+    fn old_twin(day: u32) -> String {
+        format!("bko-report-202611{day:02}-090000-UNREDACTED.txt")
+    }
+
+    /// A folder of the test's own, removed when it ends: `new.txt`, the
+    /// report to save, and `reports`, with these files in it.
+    struct Folder {
+        top: PathBuf,
+        src: PathBuf,
+        reports: PathBuf,
+    }
+
+    impl Folder {
+        fn new(test: &str, files: &[String]) -> Folder {
+            let top = std::env::temp_dir().join(format!("bko-rescue-{test}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&top);
+            let f = Folder { src: top.join("new.txt"), reports: top.join("reports"), top };
+            fs::create_dir_all(&f.reports).unwrap();
+            fs::write(&f.src, b"new\n").unwrap();
+            files.iter().for_each(|n| f.add(n));
+            f
+        }
+        fn add(&self, name: &str) {
+            fs::write(self.reports.join(name), b"old\n").unwrap();
+        }
+        fn save(&self, name: &str, room: Option<(u64, u64)>) -> Result<Pruned, String> {
+            save_report(&self.src, &self.reports, name, room)
+        }
+        fn names(&self) -> Vec<String> {
+            let mut v: Vec<String> = fs::read_dir(&self.reports).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.top);
+        }
     }
 
     #[test]
-    fn report_names() {
-        assert_eq!(report_stamp("bko-report-20261123-142630.txt"), Some("20261123-142630"));
-        assert_eq!(report_stamp("bko-report-20261123-142630-UNREDACTED.txt"), Some("20261123-142630"));
-        for n in ["bko-report-20261123-142630.txt.gz", "bko-report-2026112-142630.txt", "bko-report-20261123T142630.txt", "notes.txt", "bko-report-.txt", "bko-report-2026112é-142630.txt"] {
-            assert_eq!(report_stamp(n), None, "{n}");
+    fn each_platforms_mount_and_unmount() {
+        // autorewritten
+        for (os, mount, umount) in [
+            (Os::Linux, "mount -t vfat -o rw,nosuid,nodev,noexec DEV DIR", "umount DIR"),
+            (Os::FreeBsd, "mount_msdosfs DEV DIR", "umount DIR"),
+            (Os::DragonFly, "mount_msdosfs DEV DIR", "umount DIR"),
+            (Os::NetBsd, "mount_msdos DEV DIR", "umount DIR"),
+            (Os::OpenBsd, "mount_msdos DEV DIR", "umount DIR"),
+            (Os::Illumos, "mount -F pcfs DEV DIR", "umount DIR"),
+            (Os::Haiku, "mount -t fat DEV DIR", "unmount DIR"),
+            (Os::MacOs, "mount -t msdos DEV DIR", "umount DIR"),
+        ] {
+            let argv = |line: &str| line.split(' ').map(|w| w.replace("DEV", "/dev/sdc3").replace("DIR", "/run/s 1/mnt")).collect::<Vec<_>>();
+            assert_eq!(mount_argv(os, "/dev/sdc3", Path::new("/run/s 1/mnt")), (argv(mount), argv(umount)), "{os:?}");
         }
-        assert_eq!(REPORT_ROOM_MIN, 22 * MIB, "bko-holt's LOG_MAX x (LOGS_KEPT + 1)");
-        assert_eq!((mib(22 * MIB as u128 - 1, false), mib(22 * MIB as u128 + 1, true)), ("21.9 MiB".to_string(), "22.1 MiB".to_string()));
+    }
+
+    #[test]
+    fn only_a_plain_device_path_is_mounted() {
+        for d in ["/dev/sdc3", "/dev/dsk/c2t0d0s3", "/dev/disk/usb/0/0/2", "/dev/mapper/a_b-c.d,e"] {
+            assert!(plain_dev(d), "{d}");
+        }
+        for d in ["", "sdc3", "/etc/x", "/dev/../etc/x", "/dev/sd c", "/dev/sdc3\n", "/dev/sd$(x)", "/dev/sdé", "LABEL=X", " /dev/sdc3"] {
+            assert!(!plain_dev(d), "{d}");
+        }
+    }
+
+    /// The text of bko-holt's source file REL; None, and it says so, where
+    /// this crate is built without it.
+    fn holt_source(rel: &str) -> Option<String> {
+        let path = format!("{}/../holt/src/{rel}", env!("CARGO_MANIFEST_DIR"));
+        let text = fs::read_to_string(&path);
+        if let Err(e) = &text {
+            eprintln!("{path}: {e}: its numbers aren't compared (build from a repo-shaped tree with holt/src to)");
+        }
+        text.ok()
+    }
+
+    #[test]
+    fn bko_holt_has_the_same_numbers() {
+        // autorewritten
+        assert_eq!(REPORT_ROOM_MIN, 22 * MIB);
+        let Some(text) = holt_source("stick.rs") else { return };
+        // `pub const NAME: u64 = N;` or `= N << BITS;`.
+        let holt = |name: &str| {
+            let (_, rest) = text.split_once(&format!("pub const {name}: u64 = ")).unwrap_or_else(|| panic!("no {name} in holt's stick.rs"));
+            let value = rest.split_once(';').unwrap().0;
+            let (n, bits) = value.split_once(" << ").unwrap_or((value, "0"));
+            n.parse::<u64>().unwrap() << bits.parse::<u32>().unwrap()
+        };
+        assert_eq!(REPORTS_KEPT as u64, holt("REPORTS_KEPT"));
+        assert_eq!(REPORT_MAX, holt("REPORT_MAX"));
+        assert_eq!(REPORT_ROOM_MIN, holt("LOG_MAX") * (holt("LOGS_KEPT") + 1));
     }
 
     /// report-bug's dump isn't killed while a zfs that hangs, or is slow, is
     /// still within its own limits (review of 47a9a72b5, Z2).
     #[test]
     fn a_report_outlives_the_dumps_zfs_walks() {
-        let holt = concat!(env!("CARGO_MANIFEST_DIR"), "/../holt/src/report/zfs.rs");
-        let text = match fs::read_to_string(holt) {
-            Ok(t) => t,
-            Err(e) => return eprintln!("{holt}: {e}: the limits aren't compared (build from a repo-shaped tree with holt/src to)"),
-        };
+        // autorewritten
+        let Some(text) = holt_source("report/zfs.rs") else { return };
         let limit = text
             .split_once("const WALK_LIMIT: Duration = Duration::from_secs(")
             .and_then(|(_, r)| r.split_once(')')?.0.parse::<u64>().ok())
@@ -696,233 +781,318 @@ mod tests {
         // Named where it is made and by the three walks: get (run twice),
         // list (twice at most) and the columns' (once).
         let code = text.lines().filter(|l| !l.trim_start().starts_with("//"));
-        assert_eq!(code.filter(|l| l.contains("WALK_LIMIT")).count(), 4, "{holt}: count ZFS_WALKS again");
+        assert_eq!(code.filter(|l| l.contains("WALK_LIMIT")).count(), 4, "holt's report/zfs.rs: count ZFS_WALKS again");
         assert!(REPORT_MS >= (ZFS_WALKS * limit + 600) * 1000, "{REPORT_MS} ms, {ZFS_WALKS} walks of {limit} s");
     }
 
     #[test]
-    fn the_five_newest_pairs_stay() {
-        let pair = |d: u32| [format!("bko-report-202611{d:02}-090000.txt"), format!("bko-report-202611{d:02}-090000-UNREDACTED.txt")];
-        let mut v: Vec<(String, u64)> = (1..=5).flat_map(pair).map(|n| (n, 10)).collect();
-        v.push(("README.txt".into(), 10));
-        let gone = |v: &[(String, u64)], name: &str| {
-            let (r, clock) = reports_to_remove(v, name);
-            assert_eq!(clock, None, "{name}");
-            r
-        };
-        // Five pairs and a sixth: the oldest pair goes, both of its files.
-        assert_eq!(gone(&v, "bko-report-20261123-142630.txt"), pair(1));
-        // The sixth's twin joins its pair: the same go.
-        assert_eq!(gone(&v, "bko-report-20261123-142630-UNREDACTED.txt"), pair(1));
-        // Fewer than five: none go; many: all but the four newest.
-        assert!(gone(&v[..6], "bko-report-20261123-142630.txt").is_empty());
-        let many: Vec<(String, u64)> = (1..=9).flat_map(pair).map(|n| (n, 10)).collect();
-        assert_eq!(gone(&many, "bko-report-20261123-142630.txt").len(), 10);
+    fn a_reports_name_has_its_stamp() {
+        // autorewritten
+        assert_eq!((report_stamp(NEW), report_stamp(NEW_TWIN)), (Some("20261123-142630"), Some("20261123-142630")));
+        for n in [
+            "",
+            "notes.txt",
+            "bko-report-.txt",
+            "bko-report-20261123-142630",
+            "bko-report-20261123-142630.txt.gz",
+            "bko-report-20261123-142630-1.txt",
+            "bko-report-20261123-142630-unredacted.txt",
+            "bko-report-2026112-142630.txt",
+            "bko-report-2026112-1426300.txt",
+            "bko-report-202611231-42630.txt",
+            "bko-report-20261123T142630.txt",
+            "bko-report-2026x123-142630.txt",
+            "bko-report-20261123-14263x.txt",
+            "bko-report-20261123-1-2630.txt",
+            "bko-report-2026112é-142630.txt",
+            "bko-report-20261123-14263é.txt",
+            "old-bko-report-20261123-142630.txt",
+        ] {
+            assert_eq!(report_stamp(n), None, "{n}");
+        }
     }
 
     #[test]
-    fn a_wrong_clock_removes_nothing() {
-        let pair = |d: u32| [format!("bko-report-202611{d:02}-090000.txt"), format!("bko-report-202611{d:02}-090000-UNREDACTED.txt")];
-        let v: Vec<(String, u64)> = (1..=5).flat_map(pair).map(|n| (n, 10)).collect();
-        let latest = Some("20261105-090000".to_string());
-        // A dead clock makes the new one the oldest: nothing goes.
-        assert_eq!(reports_to_remove(&v, "bko-report-20000101-000000.txt"), (vec![], latest.clone()));
-        // One between the others: nothing goes either.
-        assert_eq!(reports_to_remove(&v, "bko-report-20261103-120000.txt"), (vec![], latest.clone()));
-        // A twin of one there (its own pair isn't counted), with the
-        // others later: nothing goes.
-        assert_eq!(reports_to_remove(&v, "bko-report-20261101-090000-UNREDACTED.txt"), (vec![], latest.clone()));
-        // ...and with fewer than five pairs, the clock is still said.
-        assert_eq!(reports_to_remove(&v[..2], "bko-report-20000101-000000.txt"), (vec![], Some("20261101-090000".to_string())));
-        // A pair from the future stops the removal for every later save...
-        let mut fut = v.clone();
-        fut.extend(pair(1).map(|n| (n.replace("202611", "209901"), 10)));
-        assert_eq!(reports_to_remove(&fut, "bko-report-20261123-142630.txt"), (vec![], Some("20990101-090000".to_string())));
-        // ...until it is copied off: then the oldest go again.
-        assert_eq!(reports_to_remove(&v, "bko-report-20261123-142630.txt"), (pair(1).to_vec(), None));
-        // Newer than all, by a second: the plain rule.
-        assert_eq!(reports_to_remove(&v, "bko-report-20261105-090001.txt"), (pair(1).to_vec(), None));
+    fn stamps_as_words() {
         assert_eq!(stamp_words("20990101-090000"), "2099-01-01 09:00:00");
+        assert_eq!(stamp_words("20261110T120000Z"), "2026-11-10 12:00:00");
+        for odd in ["", "2026", "20261110-1200", "202é1110-120000"] {
+            assert_eq!(stamp_words(odd), odd);
+        }
+    }
+
+    #[test]
+    fn mib_rounds_room_down_and_need_up() {
+        // autorewritten
+        const DOWN: bool = false;
+        const UP: bool = true;
+        let at = u128::from(22 * MIB);
+        for (n, up, words) in [
+            (at - 1, DOWN, "21.9 MiB"),
+            (at, DOWN, "22.0 MiB"),
+            (at, UP, "22.0 MiB"),
+            (at + 1, UP, "22.1 MiB"),
+            (0, UP, "0.0 MiB"),
+            (1, DOWN, "0.0 MiB"),
+            (1, UP, "0.1 MiB"),
+        ] {
+            assert_eq!(mib(n, up), words, "{n} up: {up}");
+        }
+    }
+
+    /// `reports_to_remove` of these names.
+    fn removed(names: &[String], new: &str) -> (Vec<String>, Option<String>) {
+        reports_to_remove(&names.iter().map(|n| (n.clone(), 10)).collect::<Vec<_>>(), new)
+    }
+
+    fn pairs(days: std::ops::RangeInclusive<u32>) -> Vec<String> {
+        days.flat_map(|d| [old(d), old_twin(d)]).collect()
+    }
+
+    #[test]
+    fn the_five_newest_pairs_stay() {
+        // autorewritten
+        for new in [NEW, NEW_TWIN] {
+            // The new one and four others are five: none go.  Beyond them
+            // the oldest go, each with its twin.
+            assert_eq!(removed(&[], new), (vec![], None));
+            assert_eq!(removed(&pairs(1..=4), new), (vec![], None));
+            assert_eq!(removed(&pairs(1..=5), new), (pairs(1..=1), None));
+            assert_eq!(removed(&pairs(1..=9), new), (pairs(1..=5), None));
+        }
+        // Its own pair, there already, is one of the five and stays; so do
+        // files that aren't reports, whatever their names sort as.
+        let mut there = pairs(1..=5);
+        there.extend([NEW, "bko-report-20000101-000000.txt.bak", "README.txt"].map(String::from));
+        assert_eq!(removed(&there, NEW_TWIN), (pairs(1..=1), None));
+        // A pair counts once, a lone twin or first as much, in any order.
+        let lone = [old(4), old_twin(1), old(5), old(3), old_twin(2), old(2)];
+        assert_eq!(removed(&lone, NEW), (vec![old_twin(1)], None));
+        // Not a report's name: it is none of the five.
+        assert_eq!(removed(&pairs(1..=5), "notes.txt"), (vec![], None));
+        assert_eq!(removed(&pairs(1..=6), "notes.txt"), (pairs(1..=1), None));
+    }
+
+    #[test]
+    fn under_a_wrong_clock_none_go() {
+        // autorewritten
+        let latest = |st: &str| (Vec::new(), Some(st.to_string()));
+        let v = pairs(1..=6);
+        // The new one the oldest (a dead clock), between the others, a
+        // second older than the latest, or the twin of an old one.
+        for new in ["bko-report-20000101-000000.txt", "bko-report-20261103-120000.txt", "bko-report-20261106-085959.txt", &old_twin(1)] {
+            assert_eq!(removed(&v, new), latest("20261106-090000"), "{new}");
+        }
+        // Said however few there are.
+        assert_eq!(removed(&v[..1], "bko-report-20000101-000000.txt"), latest("20261101-090000"));
+        // The latest's own twin, and a second later: the plain rule.
+        assert_eq!(removed(&v, &old_twin(6)), (pairs(1..=1), None));
+        assert_eq!(removed(&v, "bko-report-20261106-090001.txt"), (pairs(1..=2), None));
+        // One pair from the future stops every later save's removal.
+        let future = [v, vec!["bko-report-20990101-000000.txt".into()]].concat();
+        assert_eq!(removed(&future, NEW), latest("20990101-000000"));
     }
 
     #[test]
     fn the_room_a_save_leaves() {
+        // autorewritten
+        const K4: u64 = 4096;
         let min = REPORT_ROOM_MIN;
-        let none: Option<&[(String, u64)]> = None;
-        let here = files(&[("bko-report-20261101-090000.txt", 3 * MIB), ("bko-report-20261101-090000-UNREDACTED.txt", 4096 + 1)]);
-        // A new folder and the file, each in whole clusters.
-        assert!(report_room(none, &[], 4097, min + 3 * 4096, 4096, true).is_ok());
-        assert!(report_room(none, &[], 4097, min + 3 * 4096 - 1, 4096, true).is_err());
-        assert!(report_room(Some(&here), &[], 4096, min + 4096, 4096, true).is_ok());
-        assert_eq!(report_room(Some(&here), &[], 4096, min + 4095, 4096, true).unwrap_err(), s::report_short("21.9 MiB", "22.0 MiB", true));
-        // What it removes after counts: the old pair's 3 MiB and two clusters.
-        let gone: Vec<String> = here.iter().map(|(n, _)| n.clone()).collect();
-        assert!(report_room(Some(&here), &gone, MIB, min - 2 * MIB - 2 * 4096, 4096, true).is_ok());
-        assert!(report_room(Some(&here), &gone, MIB, min - 2 * MIB - 2 * 4096 - 1, 4096, true).is_err());
-        // ...but it must fit beside them first.
-        assert_eq!(report_room(Some(&here), &gone, MIB, MIB - 1, 4096, true).unwrap_err(), s::report_no_room("1.0 MiB", "0.9 MiB", true));
-        // Over the cap, whatever the room; a 0 cluster counts bytes.
-        assert_eq!(report_room(Some(&here), &[], REPORT_MAX + 1, u64::MAX, 4096, true).unwrap_err(), s::report_too_big("64.1 MiB", "64.0 MiB"));
-        assert!(report_room(Some(&here), &[], REPORT_MAX, u64::MAX, 4096, true).is_ok());
-        assert!(report_room(Some(&here), &[], 10, min + 10, 0, true).is_ok());
-        assert!(report_room(Some(&here), &[], 10, min + 9, 0, true).is_err());
+        let there = [(old(1), 3 * MIB), (old_twin(1), K4 + 1)];
+        let gone = there.clone().map(|(n, _)| n);
+        // (There, removed, length, cluster; the least room that will do.)
+        type Case<'a> = (Option<&'a [(String, u64)]>, &'a [String], u64, u64, u64);
+        let cases: [Case; 7] = [
+            // Whole clusters, and one for the folder it makes.
+            (None, &[], K4 + 1, K4, min + 3 * K4),
+            (Some(&[]), &[], K4 + 1, K4, min + 2 * K4),
+            (Some(&there), &[], K4, K4, min + K4),
+            (Some(&there), &[], 0, K4, min),
+            // What goes after it counts, in clusters too.
+            (Some(&there), &gone, MIB, K4, min - 2 * MIB - 2 * K4),
+            (Some(&there), &gone[..1], MIB, K4, min - 2 * MIB),
+            // No cluster size told: bytes.
+            (Some(&there), &[], 10, 0, min + 10),
+        ];
+        for (files, remove, len, cluster, least) in cases {
+            assert_eq!(report_room(files, remove, len, least, cluster, true), Ok(()), "{len} {least}");
+            assert_eq!(report_room(files, remove, len, least - 1, cluster, true), Err(s::report_short("21.9 MiB", "22.0 MiB", true)), "{len} {least}");
+        }
+        // It must fit beside those first, however much they free.
+        let big = [(old(1), 40 * MIB)];
+        assert_eq!(report_room(Some(&big), &[old(1)], MIB, MIB, K4, true), Ok(()));
+        for others in [true, false] {
+            assert_eq!(report_room(Some(&big), &[old(1)], MIB, MIB - 1, K4, others), Err(s::report_no_room("1.0 MiB", "0.9 MiB", others)));
+            assert_eq!(report_room(Some(&[]), &[], K4, min, K4, others), Err(s::report_short("21.9 MiB", "22.0 MiB", others)));
+        }
+        // The cap, whatever the room.
+        assert_eq!(report_room(Some(&[]), &[], REPORT_MAX, u64::MAX, K4, true), Ok(()));
+        assert_eq!(report_room(Some(&[]), &[], REPORT_MAX + 1, u64::MAX, K4, true), Err(s::report_too_big("64.1 MiB", "64.0 MiB")));
     }
 
     #[test]
-    fn a_report_is_saved_then_the_oldest_go() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-report-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let dir = d.join("reports");
-        fs::create_dir_all(&dir).unwrap();
-        for day in 1..=5 {
-            fs::write(dir.join(format!("bko-report-202611{day:02}-090000.txt")), b"old\n").unwrap();
-        }
-        let src = d.join("new.txt");
-        fs::write(&src, b"new\n").unwrap();
-        let went = |n| Ok(Pruned { removed: n, clock: None });
-        // Refused: nothing written, nothing removed.
-        assert!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN - 1, 4096))).is_err());
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
-        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN + 4096, 4096))), went(1));
-        assert!(!dir.join("bko-report-20261101-090000.txt").exists() && dir.join("bko-report-20261123-142630.txt").is_file());
-        // Its twin: nothing more goes; a room unread doesn't stop it.
-        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", None), went(0));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
-        // A first report makes the folder.
-        let fresh = d.join("fresh/reports");
-        fs::create_dir_all(d.join("fresh")).unwrap();
-        assert_eq!(save_report(&src, &fresh, "bko-report-20261123-142630.txt", Some((u64::MAX, 4096))), went(0));
-        assert!(fresh.join("bko-report-20261123-142630.txt").is_file());
-        fs::remove_dir_all(&d).unwrap();
+    fn a_report_is_saved_then_the_oldest_pairs_go() {
+        // autorewritten
+        let there: Vec<String> = pairs(1..=6).into_iter().chain(["notes.txt".into()]).collect();
+        let f = Folder::new("report-prune", &there);
+        // Refused: nothing written, nothing removed.  The room counts what
+        // would go: four files of a cluster each.
+        let least = REPORT_ROOM_MIN - 3 * 4096;
+        assert!(f.save(NEW, Some((least - 1, 4096))).is_err());
+        assert_eq!(f.names().len(), 13);
+        // Two pairs are two, not four.
+        assert_eq!(f.save(NEW, Some((least, 4096))), Ok(Pruned { removed: 2, clock: None }));
+        let mut left = [pairs(3..=6), vec![NEW.into(), "notes.txt".into()]].concat();
+        left.sort();
+        assert_eq!(f.names(), left);
+        assert_eq!(fs::read(f.reports.join(NEW)).unwrap(), b"new\n");
+        // Its twin joins its pair: nothing more goes.  With no room to be
+        // read, it is copied all the same.
+        assert_eq!(f.save(NEW_TWIN, None), Ok(Pruned::default()));
+        // A name that is taken: refused, and nothing goes.
+        f.add(&old(1));
+        assert!(f.save(NEW, None).is_err());
+        assert!(f.reports.join(old(1)).exists());
     }
 
     #[test]
     fn a_wrong_clock_keeps_every_report_and_the_floor() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-report-clock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let dir = d.join("reports");
-        fs::create_dir_all(&dir).unwrap();
-        for day in 1..=5 {
-            fs::write(dir.join(format!("bko-report-202611{day:02}-090000.txt")), b"old\n").unwrap();
-        }
-        fs::write(dir.join("bko-report-20990101-000000.txt"), b"future\n").unwrap();
-        let src = d.join("new.txt");
-        fs::write(&src, b"new\n").unwrap();
-        let clock = |new: &str| Ok(Pruned { removed: 0, clock: Some((new.to_string(), "20990101-000000".to_string())) });
-        // A cluster short of the copy and the floor: enough under a right
-        // clock (two pairs would be freed), not under this one (none is).
-        let tight = Some((REPORT_ROOM_MIN + 4096 - 1, 4096));
-        let e = save_report(&src, &dir, "bko-report-20261123-142630.txt", tight).unwrap_err();
-        assert!(e.contains("the restore logs need 22.0 MiB there") && e.contains("copy the other reports in backotter/reports off the stick"), "{e}");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
-        // With room: saved, and nothing removed, the future pair too.
-        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((REPORT_ROOM_MIN + 4096, 4096))), clock("20261123-142630"));
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 7);
-        // Its twin: the same.
-        assert_eq!(save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", None), clock("20261123-142630"));
-        // The future pair copied off: the next save removes the oldest
-        // pairs again, down to five (the 1st, 2nd and 3rd).
-        fs::remove_file(dir.join("bko-report-20990101-000000.txt")).unwrap();
-        assert_eq!(save_report(&src, &dir, "bko-report-20261124-080000.txt", None), Ok(Pruned { removed: 2, clock: None }));
-        assert!(!dir.join("bko-report-20261102-090000.txt").exists() && dir.join("bko-report-20261103-090000.txt").exists());
-        fs::remove_dir_all(&d).unwrap();
+        // autorewritten
+        let future = "bko-report-20990101-000000.txt";
+        let f = Folder::new("report-clock", &(1..=5).map(old).chain([future.into()]).collect::<Vec<_>>());
+        let clock = Ok(Pruned { removed: 0, clock: Some(("20261123-142630".into(), "20990101-000000".into())) });
+        // Nothing goes, so nothing is counted as freed.
+        assert!(f.save(NEW, Some((REPORT_ROOM_MIN + 4095, 4096))).is_err());
+        assert_eq!(f.save(NEW, Some((REPORT_ROOM_MIN + 4096, 4096))), clock);
+        assert_eq!(f.save(NEW_TWIN, None), clock);
+        assert_eq!(f.names().len(), 8);
+        // The future one copied off: the oldest go again.
+        fs::remove_file(f.reports.join(future)).unwrap();
+        assert_eq!(f.save("bko-report-20261124-080000.txt", None), Ok(Pruned { removed: 2, clock: None }));
+        assert!(!f.reports.join(old(2)).exists());
+        assert!(f.reports.join(old(3)).exists());
     }
 
     #[test]
-    fn the_room_words_name_old_reports_only_when_there_are_some() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-report-words-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let dir = d.join("reports");
-        fs::create_dir_all(&dir).unwrap();
-        let src = d.join("new.txt");
-        fs::write(&src, b"new\n").unwrap();
-        let short = Some((REPORT_ROOM_MIN - 1, 4096));
-        // No reports there, only notes: the words name other files.
-        fs::write(dir.join("notes.txt"), b"x").unwrap();
-        let e = save_report(&src, &dir, "bko-report-20261123-142630.txt", short).unwrap_err();
-        assert!(e.contains("copy files you don't need off the stick's BACKOTTER partition") && !e.contains("other reports"), "{e}");
-        assert!(e.contains("and the restore logs need 22.0 MiB there."), "{e}");
-        // Its own twin is no older report.
-        fs::write(dir.join("bko-report-20261123-142630.txt"), b"x").unwrap();
-        let e = save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", short).unwrap_err();
-        assert!(!e.contains("other reports"), "{e}");
-        // An older one: named.
-        fs::write(dir.join("bko-report-20261101-090000.txt"), b"x").unwrap();
-        let e = save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", short).unwrap_err();
-        assert!(e.contains("copy the other reports in backotter/reports off the stick"), "{e}");
-        let e = save_report(&src, &dir, "bko-report-20261123-142630-UNREDACTED.txt", Some((1, 4096))).unwrap_err();
-        assert!(e.starts_with("it needs 0.1 MiB") && e.contains("other reports"), "{e}");
-        fs::remove_dir_all(&d).unwrap();
+    fn a_folder_with_a_reports_name_doesnt_stop_the_save() {
+        // autorewritten
+        let f = Folder::new("report-folder", &(2..=6).map(old).collect::<Vec<_>>());
+        let folder = f.reports.join(old(1));
+        fs::create_dir(&folder).unwrap();
+        // Two are too old, but the folder frees nothing: the other's
+        // cluster is what the new one takes.
+        assert!(f.save(NEW, Some((REPORT_ROOM_MIN - 1, 4096))).is_err());
+        assert_eq!(f.save(NEW, Some((REPORT_ROOM_MIN, 4096))), Ok(Pruned { removed: 2, clock: None }));
+        assert!(folder.is_dir(), "no report: it isn't removed");
+        assert!(!f.reports.join(old(2)).exists());
+        assert!(f.reports.join(NEW).is_file());
+    }
+
+    #[test]
+    fn the_first_report_makes_the_folder() {
+        let f = Folder::new("report-first", &[]);
+        fs::remove_dir(&f.reports).unwrap();
+        // The folder takes a cluster too.
+        let least = REPORT_ROOM_MIN + 2 * 4096;
+        assert!(f.save(NEW, Some((least - 1, 4096))).is_err());
+        assert!(!f.reports.exists());
+        assert_eq!(f.save(NEW, Some((least, 4096))), Ok(Pruned::default()));
+        assert_eq!(f.names(), [NEW]);
+    }
+
+    #[test]
+    fn the_room_words_name_other_reports_only_when_there_are_some() {
+        let f = Folder::new("report-words", &["notes.txt".into(), NEW.into()]);
+        let short = |others| Err(s::report_short("21.9 MiB", "22.0 MiB", others));
+        // Notes, and the report's own twin, are no other reports.
+        assert_eq!(f.save(NEW_TWIN, Some((REPORT_ROOM_MIN, 4096))), short(false));
+        f.add(&old(1));
+        assert_eq!(f.save(NEW_TWIN, Some((REPORT_ROOM_MIN, 4096))), short(true));
+        assert_eq!(f.save(NEW_TWIN, Some((1, 4096))), Err(s::report_no_room("0.1 MiB", "0.0 MiB", true)));
     }
 
     #[test]
     fn a_folder_that_cant_be_listed_doesnt_stop_the_save() {
+        // autorewritten
         use std::os::unix::fs::PermissionsExt as _;
-        let d = std::env::temp_dir().join(format!("bko-rescue-report-unlisted-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let dir = d.join("reports");
-        fs::create_dir_all(&dir).unwrap();
-        for day in 1..=6 {
-            fs::write(dir.join(format!("bko-report-202611{day:02}-090000.txt")), b"old\n").unwrap();
-        }
-        let src = d.join("new.txt");
-        fs::write(&src, b"new\n").unwrap();
+        let f = Folder::new("report-unlisted", &(1..=6).map(old).collect::<Vec<_>>());
         // Written and searched, not read: as a folder whose listing fails.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
-        let unlisted = fs::read_dir(&dir).is_err();
-        // Too little room, but it can't be checked: the copy goes ahead,
-        // and nothing is removed.
-        let r = save_report(&src, &dir, "bko-report-20261123-142630.txt", Some((1, 4096)));
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&f.reports, fs::Permissions::from_mode(0o300)).unwrap();
+        let unlisted = fs::read_dir(&f.reports).is_err();
+        // Too little room, but what is there isn't known: the copy goes
+        // ahead, and nothing is removed.
+        let r = f.save(NEW, Some((1, 4096)));
+        fs::set_permissions(&f.reports, fs::Permissions::from_mode(0o700)).unwrap();
+        // Root lists it all the same.
         if unlisted {
             assert_eq!(r, Ok(Pruned::default()));
-            assert_eq!(fs::read_dir(&dir).unwrap().count(), 7);
+            assert_eq!(f.names().len(), 7);
         }
-        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_copy_is_a_new_private_file() {
+        // autorewritten
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = Folder::new("report-copy", &[]);
+        let dir = f.top.join("a/b");
+        copy_in(&f.src, &dir, "x.txt").unwrap();
+        assert_eq!(fs::read(dir.join("x.txt")).unwrap(), b"new\n");
+        assert_eq!(fs::metadata(dir.join("x.txt")).unwrap().permissions().mode() & 0o777, 0o600);
+        // Never over another.
+        fs::write(&f.src, b"newer\n").unwrap();
+        assert_eq!(copy_in(&f.src, &dir, "x.txt").unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dir.join("x.txt")).unwrap(), b"new\n");
+        // None to copy: no folder is made for it.
+        assert!(copy_in(&f.top.join("none"), &f.top.join("c"), "x.txt").is_err());
+        assert!(save_report(&f.top.join("none"), &f.top.join("c"), NEW, None).is_err());
+        assert!(!f.top.join("c").exists());
     }
 
     #[test]
     fn a_file_over_the_cap_is_refused_with_its_size() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-report-big-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        let src = d.join("big.txt");
-        // Sparse: 70 MiB on paper.
-        fs::File::create(&src).unwrap().set_len(70 << 20).unwrap();
-        let e = copy_in(&src, &d.join("out"), "big.txt").unwrap_err().to_string();
-        assert_eq!(e, s::report_too_big("70.0 MiB", "64.0 MiB"));
-        assert!(!d.join("out/big.txt").exists());
-        fs::remove_dir_all(&d).unwrap();
+        // autorewritten
+        let f = Folder::new("report-big", &[]);
+        for (len, size) in [(REPORT_MAX + 1, "64.1 MiB"), (70 * MIB, "70.0 MiB")] {
+            // Sparse.
+            fs::File::create(&f.src).unwrap().set_len(len).unwrap();
+            let why = s::report_too_big(size, "64.0 MiB");
+            assert_eq!(copy_in(&f.src, &f.top.join("out"), "big.txt").unwrap_err().to_string(), why);
+            assert_eq!(f.save(NEW, None), Err(why.clone()));
+            assert_eq!(f.save(NEW, Some((u64::MAX, 4096))), Err(why));
+        }
+        assert!(!f.top.join("out").exists());
+        assert!(f.names().is_empty());
     }
 
     #[test]
-    fn both_reasons_show_when_both_saves_fail() {
-        let p = Path::new("/run/bko-rescue/reports/bko-report-20261123-142630.txt");
-        let p2 = Path::new("/run/bko-rescue/reports/bko-report-20261123-142630-UNREDACTED.txt");
-        let (room, big): (Result<String, String>, Result<String, String>) = (Err("no room".into()), Err("too big".into()));
+    fn report_saved_in_words() {
+        // autorewritten
+        let ram = Path::new("/run/bko-rescue/reports");
+        let (p, p2) = (ram.join(NEW), ram.join(NEW_TWIN));
+        let (on, on2) = (format!("{REPORTS}/{NEW}"), format!("{REPORTS}/{NEW_TWIN}"));
+        let (in_ram, in_ram2) = (p.display().to_string(), p2.display().to_string());
+        let ok = |on: &str| Ok::<String, String>(on.to_string());
+        let no = |why: &str| Err::<String, String>(why.to_string());
         let none = Pruned::default();
-        let t = saved_text(p, &room, Some((p2, &big)), &none);
-        assert!(t.contains(&s::report_why_ram_each("no room", "too big")), "{t}");
-        let t = saved_text(p, &room, Some((p2, &room)), &none);
-        assert!(t.contains(&s::report_why_ram("no room")) && !t.contains("UNREDACTED one couldn't"), "{t}");
-        let ok: Result<String, String> = Ok("backotter/reports/x.txt".into());
-        assert!(saved_text(p, &ok, Some((p2, &big)), &none).contains(&s::report_why_ram("too big")));
-        assert!(saved_text(p, &room, Some((p2, &ok)), &none).contains(&s::report_why_ram("no room")));
-        // The clock's words, once for both, with the stamps as times.
-        let clock = Pruned { removed: 0, clock: Some(("20000101-001000".into(), "20261123-142630".into())) };
-        let t = saved_text(p, &ok, Some((p2, &ok)), &clock);
-        assert_eq!(t.matches("a clock looks wrong").count(), 1, "{t}");
-        assert!(t.contains(&s::reports_clock("2000-01-01 00:10:00", "2026-11-23 14:26:30")) && !t.contains("were removed"), "{t}");
-    }
-
-    #[test]
-    fn mounts_per_platform() {
-        let d = Path::new("/run/bko-rescue/s-1-0/mnt");
-        let (m, u) = mount_argv(Os::Linux, "/dev/sdc3", d);
-        assert_eq!(m.join(" "), "mount -t vfat -o rw,nosuid,nodev,noexec /dev/sdc3 /run/bko-rescue/s-1-0/mnt");
-        assert_eq!(u.join(" "), "umount /run/bko-rescue/s-1-0/mnt");
-        assert_eq!(mount_argv(Os::Illumos, "/dev/dsk/c2t0d0s3", d).0[..3], ["mount", "-F", "pcfs"]);
-        assert!(plain_dev("/dev/sdc3") && plain_dev("/dev/dsk/c2t0d0s3") && plain_dev("/dev/disk/usb/0/0/2"));
-        assert!(!plain_dev("/dev/../etc/x") && !plain_dev("sdc3") && !plain_dev("/dev/sd c"));
+        // One report.
+        let public = format!("{}\n\n{}", s::REPORT_GITHUB, s::REPORT_REDACTED);
+        assert_eq!(saved_text(&p, &ok(&on), None, &none), format!("{}\n\n{public}", s::report_on_stick(&on)));
+        assert_eq!(saved_text(&p, &no("no room"), None, &none), format!("{}\n{}\n\n{public}", s::report_in_ram(&in_ram), s::report_why_ram("no room")));
+        // Both: each where it is, then why, once when it is one reason.
+        let both = |a: Result<String, String>, b: Result<String, String>| saved_text(&p, &a, Some((&p2, &b)), &none);
+        let dir = s::report_in_ram("/run/bko-rescue/reports");
+        let private = s::REPORT_PRIVATE;
+        assert_eq!(both(ok(&on), ok(&on2)), format!("{}\n\n{private}", s::report_both(&on, &on2)));
+        assert_eq!(both(ok(&on), no("too big")), format!("{}\n{dir}\n{}\n\n{private}", s::report_both(&on, &in_ram2), s::report_why_ram("too big")));
+        assert_eq!(both(no("no room"), ok(&on2)), format!("{}\n{dir}\n{}\n\n{private}", s::report_both(&in_ram, &on2), s::report_why_ram("no room")));
+        assert_eq!(both(no("no room"), no("no room")), format!("{}\n{dir}\n{}\n\n{private}", s::report_both(&in_ram, &in_ram2), s::report_why_ram("no room")));
+        assert_eq!(both(no("no room"), no("too big")), format!("{}\n{dir}\n{}\n\n{private}", s::report_both(&in_ram, &in_ram2), s::report_why_ram_each("no room", "too big")));
+        // What the saves did to the others: a clock's stamps as times, and
+        // how many went.
+        let pruned = Pruned { removed: 2, clock: Some(("20000101-001000".into(), "20261123-142630".into())) };
+        let did = format!("{}\n{}", s::reports_clock("2000-01-01 00:10:00", "2026-11-23 14:26:30"), s::reports_removed(2));
+        assert_eq!(saved_text(&p, &ok(&on), None, &pruned), format!("{}\n{did}\n\n{public}", s::report_on_stick(&on)));
+        assert_eq!(saved_text(&p, &ok(&on), Some((&p2, &ok(&on2))), &pruned), format!("{}\n{did}\n\n{private}", s::report_both(&on, &on2)));
     }
 }

@@ -591,58 +591,41 @@ fn bootcode_again(v: &Value, dev: &str, files: &BootFiles) -> String {
     )
 }
 
+/// Where the user mounts a restored `MidnightBSD`'s root for its boot files:
+/// under /tmp, like the ESP, since a rescue system's /mnt can hold load's
+/// target.
+const OWN_ROOT_AT: &str = "/tmp/root";
+
+/// How the user mounts the restored root, read-only, once load is done.
+struct OwnRoot {
+    /// The commands that mount it, each with its " && " after it.
+    mount: String,
+    /// Those that unmount it, each with its " && " before it.
+    unmount: String,
+    /// The device nodes it is on.
+    nodes: Vec<String>,
+}
+
 impl Builder<'_> {
     /// The plan's problem for each of `unkept` on a disk being restored, or
     /// with --accept-empty the note of what is left to do; and a note for
     /// each of `old_signs`.  Before `unrecognised_problems`, which calls the
     /// names in `accepted` answered.
     pub(crate) fn boot_area_problems(&mut self) {
+        // autorewritten
         let layout = self.layout;
         for a in unkept(&layout.v) {
-            let given = self.opts.accept_empty.contains(&a.dev);
-            if given {
+            let accepted = self.opts.accept_empty.contains(&a.dev);
+            if accepted {
                 self.accepted.insert(a.dev.clone());
             }
             if self.names.mapping.target_of(&a.disk).is_none() {
                 continue;
             }
-            if !a.refused {
-                // illumos' format stage says it of an ESP it makes a FAT on.
-                if self.fam != Some(Family::Illumos) || a.no_fs {
-                    self.notes.push(format!("{}; {}", a.head(), a.comes_back()));
-                }
-            } else if given {
-                let again = self
-                    .boot_area_again(&a)
-                    .map_or_else(String::new, |x| format!("; {x}"));
-                self.notes.push(format!(
-                    "--accept-empty: {}; {}{again}",
-                    a.head(),
-                    a.comes_back()
-                ));
-            } else {
-                // DECISION(boot-area-missing): a boot area that the backup hasn't is refused until
-                // --accept-empty, where the system may not start without it. Alternative: always
-                // only a note. User, 2026-12-22.
-                let again = self.boot_area_again(&a);
-                self.coded(
-                    Problem::new(
-                        ProblemCode::BootAreaMissing,
-                        format!(
-                            "{}; {}; {}, or give --accept-empty {} to restore without it",
-                            a.head(),
-                            a.comes_back(),
-                            a.fix(self.fam),
-                            a.dev
-                        ),
-                    )
-                    .with("dev", a.dev.as_str())
-                    .with("what", a.what.as_str())
-                    .with("why", if a.unread { "unread" } else { "too_big" })
-                    .with("boots", a.boots.as_str())
-                    .with("loader", a.loader)
-                    .with("again", again),
-                );
+            match (a.refused, accepted) {
+                (false, _) => self.note_harmless_boot_area(&a),
+                (true, true) => self.note_accepted_boot_area(&a),
+                (true, false) => self.refuse_boot_area(&a),
             }
         }
         for (disk, text) in old_signs(&layout.v, &self.boot_files()) {
@@ -652,69 +635,81 @@ impl Builder<'_> {
         }
     }
 
+    fn note_harmless_boot_area(&mut self, a: &Area) {
+        // illumos' format stage says it of an ESP it makes a FAT on.
+        if self.fam == Some(Family::Illumos) && !a.no_fs {
+            return;
+        }
+        self.notes.push(format!("{}; {}", a.head(), a.comes_back()));
+    }
+
+    fn note_accepted_boot_area(&mut self, a: &Area) {
+        let again = self.boot_area_again(a);
+        let again = again.map_or_else(String::new, |x| format!("; {x}"));
+        self.notes.push(format!(
+            "--accept-empty: {}; {}{again}",
+            a.head(),
+            a.comes_back()
+        ));
+    }
+
+    fn refuse_boot_area(&mut self, a: &Area) {
+        // autorewritten
+        // DECISION(boot-area-missing): a boot area that the backup hasn't is refused until
+        // --accept-empty, where the system may not start without it. Alternative: always
+        // only a note. User, 2026-12-22.
+        let text = format!(
+            "{}; {}; {}, or give --accept-empty {} to restore without it",
+            a.head(),
+            a.comes_back(),
+            a.fix(self.fam),
+            a.dev
+        );
+        let again = self.boot_area_again(a);
+        self.coded(
+            Problem::new(ProblemCode::BootAreaMissing, text)
+                .with("dev", a.dev.as_str())
+                .with("what", a.what.as_str())
+                .with("why", if a.unread { "unread" } else { "too_big" })
+                .with("boots", a.boots.as_str())
+                .with("loader", a.loader)
+                .with("again", again),
+        );
+    }
+
     /// Where the boot files are that start the restored system.  FreeBSD's
     /// are the rescue system's.  `MidnightBSD`'s are its own, in what was
     /// restored: FreeBSD's know none of its partition types.  The user reads
-    /// this once close has unmounted that, exported its pool (so its import
-    /// needs no -f) and detached GELI's providers.  They mount it read-only,
-    /// under /tmp: a rescue system's /mnt can hold load's target.
+    /// this once close has unmounted that, exported its pool and detached
+    /// GELI's providers: the commands bring it all back, and take it down
+    /// after.
     fn boot_files(&self) -> BootFiles {
+        // autorewritten
         let v = &self.layout.v;
         if !is_midnightbsd(v) {
             return BootFiles::rescue();
         }
-        const ROOT: &str = "/tmp/root";
-        let mut on: Vec<String> = Vec::new();
-        let (open, close) = if let Some(ds) = v.get("storage").and_then(mounted_root) {
-            let pool = ds.split('/').next().unwrap_or_default();
-            on.extend(
-                arr(v, &["storage", "zfs", "pools_from_labels"])
-                    .iter()
-                    .filter(|p| s(p, "name") == Some(pool))
-                    .flat_map(|p| arr(p, &["member_devices"]))
-                    .filter_map(|d| self.names.dev(d.as_str()?)),
-            );
-            // Under a name of its own where a pool here has its name, as load
-            // had it (`Mapping::pool_names`).
-            let here = self.zname(pool);
-            let import = if here == pool {
-                shell_quote(pool)
-            } else {
-                format!("-t {} {}", shell_quote(pool), shell_quote(&here))
-            };
-            (
-                format!(
-                    "zpool import -N -o readonly=on -R {ROOT} {import} && zfs mount {} && ",
-                    shell_quote(&self.zname(&ds))
-                ),
-                format!(" && zpool export {}", shell_quote(&here)),
-            )
-        } else {
-            let root = arr(v, &["storage", "fstab"])
-                .iter()
-                .find(|e| s(e, "file") == Some("/"))
-                .and_then(|e| Some(fstab_src(self.layout, e, s(e, "resolves_to")?.to_string())))
-                .and_then(|d| self.names.dev(&d));
-            let node = root.clone().unwrap_or_else(|| "NODE".into());
-            on.extend(root);
-            (
-                format!("mkdir -p {ROOT} && mount -t ufs -o ro {node} {ROOT} && "),
-                format!(" && umount {ROOT}"),
-            )
+        let root = match v.get("storage").and_then(mounted_root) {
+            Some(dataset) => self.own_zfs_root(&dataset),
+            None => self.own_ufs_root(),
         };
-        let geli: Vec<&str> = on.iter().filter_map(|d| d.strip_suffix(".eli")).collect();
+        let geli: Vec<&str> = root
+            .nodes
+            .iter()
+            .filter_map(|n| n.strip_suffix(".eli"))
+            .collect();
         BootFiles {
             from: "from the restored system's own /boot, not this rescue system's, which doesn't know MidnightBSD's partition types",
             open: geli
                 .iter()
                 .map(|d| format!("geli attach {d} && "))
-                .chain([open])
+                .chain([root.mount])
                 .collect(),
-            close: [close]
+            close: [root.unmount]
                 .into_iter()
                 .chain(geli.iter().map(|d| format!(" && geli detach {d}.eli")))
                 .collect(),
-            root: ROOT,
+            root: OWN_ROOT_AT,
             esp: "/tmp/esp",
             make_esp: "mkdir -p /tmp/esp && ",
             know: if geli.is_empty() {
@@ -725,13 +720,91 @@ impl Builder<'_> {
         }
     }
 
+    /// The restored root on ZFS, DATASET at the source.  Its pool was
+    /// exported by close, so the import needs no -f.
+    fn own_zfs_root(&self, dataset: &str) -> OwnRoot {
+        // autorewritten
+        let pool = dataset.split('/').next().unwrap_or_default();
+        // Under a name of its own where a pool here has its name, as load
+        // had it (`Mapping::pool_names`).
+        let name_here = self.zname(pool);
+        let import = if name_here == pool {
+            shell_quote(pool)
+        } else {
+            format!("-t {} {}", shell_quote(pool), shell_quote(&name_here))
+        };
+        let nodes = arr(&self.layout.v, &["storage", "zfs", "pools_from_labels"])
+            .iter()
+            .filter(|p| s(p, "name") == Some(pool))
+            .flat_map(|p| arr(p, &["member_devices"]))
+            .filter_map(|d| self.names.dev(d.as_str()?))
+            .collect();
+        OwnRoot {
+            mount: format!(
+                "zpool import -N -o readonly=on -R {OWN_ROOT_AT} {import} && zfs mount {} && ",
+                shell_quote(&self.zname(dataset))
+            ),
+            unmount: format!(" && zpool export {}", shell_quote(&name_here)),
+            nodes,
+        }
+    }
+
+    /// The restored root on UFS, by fstab's line for it; NODE where that
+    /// gives no device.
+    fn own_ufs_root(&self) -> OwnRoot {
+        // autorewritten
+        let node = arr(&self.layout.v, &["storage", "fstab"])
+            .iter()
+            .find(|e| s(e, "file") == Some("/"))
+            .and_then(|e| {
+                let src = s(e, "resolves_to")?.to_string();
+                self.names.dev(&fstab_src(self.layout, e, src))
+            });
+        OwnRoot {
+            mount: format!(
+                "mkdir -p {OWN_ROOT_AT} && mount -t ufs -o ro {} {OWN_ROOT_AT} && ",
+                node.as_deref().unwrap_or("NODE")
+            ),
+            unmount: format!(" && umount {OWN_ROOT_AT}"),
+            nodes: node.into_iter().collect(),
+        }
+    }
+
     /// What the user does about area A, accepted, once this restore is done.
     fn boot_area_again(&self, a: &Area) -> Option<String> {
+        // autorewritten
         if a.boots == Boots::Yes {
             return None;
         }
-        let file = self.boot_names().fallback_file;
-        let files = self.boot_files();
+        let freebsd = self.fam == Some(Family::FreeBsd);
+        Some(match a.what {
+            What::Esp if freebsd => self.freebsd_loader_again(a),
+            What::Esp => {
+                let make_fs = if a.no_fs {
+                    "make a FAT file system on it and "
+                } else {
+                    ""
+                };
+                let file = self.boot_names().fallback_file;
+                format!(
+                    "before the first start by UEFI, {make_fs}put its boot loader (EFI/BOOT/{file}) there"
+                )
+            }
+            What::BootCode if freebsd => format!(
+                "if it doesn't start, {}",
+                bootcode_again(&self.layout.v, &a.dev, &self.boot_files())
+            ),
+            What::Mbr if freebsd => self.freebsd_pmbr_again(),
+            _ if a.boots == Boots::No => "put its boot code back from the system's own image or installer: it won't start before that"
+                .into(),
+            _ => "if it doesn't start by BIOS, put its boot code back from the system's own image or installer"
+                .into(),
+        })
+    }
+
+    /// The commands that put FreeBSD's loader on the restored ESP A.
+    fn freebsd_loader_again(&self, a: &Area) -> String {
+        // autorewritten
         let BootFiles {
             from,
             open,
@@ -740,39 +813,34 @@ impl Builder<'_> {
             esp,
             make_esp,
             know,
-        } = &files;
-        Some(match (self.fam, a.what) {
-            (Some(Family::FreeBsd), What::Esp) => {
-                let node = self.names.dev(&a.dev).unwrap_or_else(|| "NODE".into());
-                let fs = if a.no_fs {
-                    format!("newfs_msdos {node} && ")
-                } else {
-                    String::new()
-                };
-                format!(
-                    "before the first start by UEFI, put its boot loader there {from}: {open}{fs}{make_esp}mount -t msdosfs {node} {esp} && mkdir -p {esp}/EFI/BOOT && cp {root}/boot/loader.efi {esp}/EFI/BOOT/{file} && umount {esp}{close} ({know}as root)"
-                )
-            }
-            (Some(Family::FreeBsd), What::BootCode) => {
-                format!(
-                    "if it doesn't start, {}",
-                    bootcode_again(&self.layout.v, &a.dev, &files)
-                )
-            }
-            (Some(Family::FreeBsd), What::Mbr) => format!("if it doesn't start by BIOS, write it again {from}: {open}gpart bootcode -b {root}/boot/pmbr DISK{close} ({know}DISK: the new disk)"),
-            (_, What::Esp) => {
-                let fs = if a.no_fs {
-                    "make a FAT file system on it and "
-                } else {
-                    ""
-                };
-                format!(
-                    "before the first start by UEFI, {fs}put its boot loader (EFI/BOOT/{file}) there"
-                )
-            }
-            _ if a.boots == Boots::No => "put its boot code back from the system's own image or installer: it won't start before that".into(),
-            _ => "if it doesn't start by BIOS, put its boot code back from the system's own image or installer".into(),
-        })
+        } = self.boot_files();
+        let file = self.boot_names().fallback_file;
+        let node = self.names.dev(&a.dev).unwrap_or_else(|| "NODE".into());
+        let newfs = if a.no_fs {
+            format!("newfs_msdos {node} && ")
+        } else {
+            String::new()
+        };
+        format!(
+            "before the first start by UEFI, put its boot loader there {from}: {open}{newfs}{make_esp}mount -t msdosfs {node} {esp} && mkdir -p {esp}/EFI/BOOT && cp {root}/boot/loader.efi {esp}/EFI/BOOT/{file} && umount {esp}{close} ({know}as root)"
+        )
+    }
+
+    /// The command that writes FreeBSD's boot code for a GPT disk's first
+    /// sector (/boot/pmbr) on the restored disk.
+    fn freebsd_pmbr_again(&self) -> String {
+        // autorewritten
+        let BootFiles {
+            from,
+            open,
+            close,
+            root,
+            know,
+            ..
+        } = self.boot_files();
+        format!(
+            "if it doesn't start by BIOS, write it again {from}: {open}gpart bootcode -b {root}/boot/pmbr DISK{close} ({know}DISK: the new disk)"
+        )
     }
 }
 

@@ -439,7 +439,7 @@ antiX by `DISTRIB_ID=antiX`, which `dump` now records as `os.distrib_id`, or, in
 older dump, by GRUB's menu ("antiX-26.1 ...") and a `GRUB_DISTRIBUTOR` that reads
 `/etc/lsb-release`. If `EFI/debian/grub.cfg` leads to a Debian that isn't restored, it
 gets the content of `EFI/antiX/grub.cfg`, as antiX's installer gives it (user,
-2026-12-28). **The restore output awaits the user's approval.** The rules, the
+2026-12-28). The comparison passed on 2026-12-29. The rules, the
 WARNINGs and the limits are MX's: docs/design/mx.md, "An ESP shared with a real
 Debian".
 

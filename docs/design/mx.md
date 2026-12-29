@@ -369,8 +369,8 @@ holt changes for this run (2026-12-24).
 
 ## An ESP shared with a real Debian
 
-2026-12-28, at the user's request, for MX and for antiX. **The restore output
-awaits the user's approval**, with the comparison below.
+2026-12-28, at the user's request, for MX and for antiX. The user approved the
+merge once the comparison below passes. It passed on 2026-12-29.
 
 **The fault:** MX and antiX say `ID=debian` in os-release, as Debian does. With a
 real Debian on the same ESP, load could run `grub-install --bootloader-id=debian`.
@@ -570,12 +570,52 @@ needs none: the place of its menu is built in.
 
 ### The comparison (HoltTest1)
 
-The runs with commit 511af7aba, before load corrected `EFI/debian/grub.cfg`, for MX and for
-antiX: `grub-install --bootloader-id=MX` (`antiX`), every file in `EFI/debian` unchanged, and
-the files in `EFI/MX` (`EFI/antiX`) written again with the same bytes.
+Runs of 2026-12-27 to 2026-12-29 on Chopin, with the guests mx254luks and an antiX 26.1 on
+UEFI. "Before" is 9164fc804. "After" is 49c754716, the final code, for every setup below.
+Debian on the ESP was its real loader files, not a whole Debian.
 
-**Still to run:** the same with the correction. Only `EFI/debian/grub.cfg` should differ, and
-only where its Debian isn't restored.
+In every run "after", the system's own directory (`EFI/MX` or `EFI/antiX`) was written again
+with the same bytes, `EFI/BOOT` was unchanged and no temporary file was left. Outside the ESP
+only the initrds (dates, random names) and load's log differed in content.
+
+**A: the system's own fallback, no boot entry (MX and antiX). B: Debian's entry first, Debian's
+fallback (MX and antiX).** The same result in both:
+
+| | Before | After |
+|---|---|---|
+| Debian's shim, GRUB, MokManager, `fbx64.efi` | overwritten | unchanged |
+| `EFI/debian/BOOTX64.CSV` | MX: overwritten; antiX: written again, same bytes | unchanged |
+| `EFI/debian/grub.cfg` | written again, same bytes | unchanged |
+| Own entry and fallback (in B, Debian's entry too) | start | start |
+
+**C: `EFI/debian/grub.cfg` names a filesystem that isn't there (MX and antiX). E: it names a
+Debian's filesystem on the same disk, not mounted at the dump, which load makes again empty
+(MX only).** The same result in both:
+
+| | Before | After |
+|---|---|---|
+| `EFI/debian/grub.cfg` | unchanged, leads to nothing that starts | has the content of the system's own `grub.cfg`; load warns |
+| The rest of `EFI/debian` | unchanged | unchanged |
+| Own entry | starts | starts |
+| Fallback | stops at `grub>` | starts |
+
+**D: it names a system on another disk that stays in the machine (MX only).** Before and after:
+all of `EFI/debian` unchanged, the own entry starts MX, the fallback starts the other disk's
+system.
+
+**Services on antiX:** after some restores avahi-daemon, bluetooth or connman was down. The
+fix isn't the cause. runit starts all services at once, and these three give up until the
+next boot if dbus isn't up yet (`sv start dbus && sv check dbus || exit 170`). Starts with one
+of them down: the source 10 of 114, restored before the fix 15 of 142, after it 20 of 151.
+
+- For bluetooth the console showed the error. For the other two the cause is inferred from
+  the same line in their scripts: their messages go to a log that HoltTest1 doesn't keep.
+- HoltTest1's own readings had it on 5 of 8 disks "after", 1 of 5 "before" and 0 of 13
+  sources. The counted starts never came near that rate, and that isn't explained.
+
+**Not run:** D and E on antiX, a closed LUKS container beside MX or antiX, Secure Boot on, a
+real PC, and a whole Debian starting afterwards. The full records of the first "before" runs
+were deleted on 2026-12-28; their logs, hashes and start results were kept for this table.
 
 ### Checked without a machine
 
@@ -629,7 +669,7 @@ compared with 3d865ad12:
 - 1,198 plans lose a WARNING, because load now corrects the file. None gets a new one.
 - The step's script ran in the unit tests as a real shell script on a scratch folder, with
   a made-up `blkid`: each case in the tables above, and runs killed before, during and after
-  the write. It hasn't run on a real ESP yet.
+  the write. Since then it has run in guests (the comparison above).
 
 After a second review the step's script got stricter (arrays, volume groups, the source's
 old disk, open LUKS containers), and the plan's note longer. The same plans were compared
@@ -673,8 +713,8 @@ compared with the merged branch:
   before, and `EFI/debian/grub.cfg` stays as the backup has it.
 - If the ESP wasn't mounted when the dump was made, the dump has no list of its files,
   and load does what it did before.
-- No antiX has been installed on UEFI here. Its rules are from its installer's source
-  and the unit tests.
+- antiX on UEFI has run here only in a guest that a script installed, not antiX's own
+  installer. Its rules are from the installer's source, the unit tests and that guest.
 
 ## Rehearsal
 

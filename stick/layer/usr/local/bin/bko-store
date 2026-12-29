@@ -135,6 +135,7 @@ the read-only mounts of `scan`, with --mondo or without):
 import calendar
 import errno
 import fcntl
+import functools
 import gzip
 import hashlib
 import itertools
@@ -1458,11 +1459,10 @@ def mondo_medium(top):
     if not re.fullmatch(rb"[0-9]+", b) or not 0 < int(b) < 1 << 32:
         return None
     try:
-        fd, records = open_beneath(top, "images/all.tar.gz"), True
-    except OSError:
-        fd = None
-    else:
+        fd = open_beneath(top, "images/all.tar.gz")
         records = fd is not None
+    except OSError:     # there, or it may be: bko-mondo says it if it isn't
+        fd, records = None, True
     return {"number": int(b), "last": not os.path.lexists(os.path.join(top, "archives", "NOT-THE-LAST")),
             "serial": text("archives/SERIAL-STRING"), "hostname": text("HOSTNAME", line=True),
             "made": None if fd is None else mondo_made(fd), "records": records}
@@ -1471,9 +1471,11 @@ def mondo_medium(top):
 def mondo_look(top, mounts):
     """What the file system at TOP has, the higher folders first, each folder's
     in the order of their names: ("medium", folder, what it says), ("iso",
-    path, its lstat), ("bad", path, why).  Paths are from TOP: "" is TOP
-    itself, then "/a/b".  No symbolic link is followed, and no folder of
-    MOUNTS (another file system's) is entered; a btrfs subvolume is."""
+    path, its lstat), ("bad", path, why), and at the end ("deeper", path, None)
+    if there are folders that are too far down, PATH being the first of them.
+    Paths are from TOP: "" is TOP itself, then "/a/b".  No symbolic link is
+    followed, and no folder of MOUNTS (another file system's) is entered; a
+    btrfs subvolume is."""
     level = [""]
     for _ in range(ISO_DEPTH + 1):
         below = []
@@ -1506,6 +1508,8 @@ def mondo_look(top, mounts):
                     if err.errno != errno.ENOENT:
                         yield "bad", path, err.strerror
         level = below
+    if level:
+        yield "deeper", level[0], None
 
 
 class Tree:
@@ -1554,15 +1558,51 @@ class Tree:
         return next((k for k, n in self.nodes.items() if name in (k, n.get("name"))), None)
 
 
-def not_opened(n, tree, k):
+def lvm_groups():
+    """({physical volume, by its real node: its group}, {group: the nodes that its
+    volumes have when they are active}), as LVM's own records say.  A pool isn't
+    among the volumes: what is in it is shown by the volumes that it is for.
+    (--readonly: they take no lock, and don't ask which are active.)"""
+    def rows(*argv):
+        # They end with an error, too, where one group lacks a disk, and still
+        # say what they know.
+        try:
+            r = subprocess.run([argv[0], "--readonly", "--noheadings", "--separator", "\t", "-o", argv[1]],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors="replace",
+                               env=dict(os.environ, LC_ALL="C"))
+        except OSError:
+            return []
+        return [[x.strip() for x in line.split("\t")] for line in r.stdout.splitlines()]
+    volumes = {}
+    for row in rows("lvs", "vg_uuid,lv_dm_path,lv_layout"):
+        if len(row) == 3 and row[0] and "pool" not in row[2].split(","):
+            volumes.setdefault(row[0], set()).add(row[1])
+    return {os.path.realpath(x[0]): x[1] for x in rows("pvs", "pv_name,vg_uuid") if len(x) == 2 and x[1]}, volumes
+
+
+def lvm_unseen(n, tree, groups):
+    """Why volumes on the physical volume N, of which one or more are active,
+    can be out of sight all the same; "" if all of its group are active."""
+    of, volumes = groups
+    here = {x for m in tree.nodes.values() for x in (m.get("name"), m.get("kname"))}
+    want = volumes.get(of.get(os.path.realpath(n.get("name") or n.get("kname"))))
+    if not want:
+        return "part of an LVM group of which it can't be told whether all volumes are active"
+    if want - here:
+        return "some volumes of its LVM group aren't active, not looked at"
+    return ""
+
+
+def not_opened(n, tree, k, groups):
     """(code, why) of a device whose content no mount can show as it is, or
-    None: a container that nothing has opened, a file system not known here.
-    An opened one gives ("", "")."""
+    None: a container that nothing has opened, or not all of it, a file system
+    not known here.  An opened one gives ("", "").  GROUPS gives lvm_groups()."""
     fs, opened = n["fstype"], k in tree.used
     if fs in ("crypto_LUKS", "BitLocker"):
         return ("", "") if opened else ("encrypted", "encrypted, not looked at")
     if fs in ("LVM2_member", "LVM1_member"):
-        return ("", "") if opened else ("lvm", "part of an LVM group that isn't active, not looked at")
+        why = lvm_unseen(n, tree, groups()) if opened else "part of an LVM group that isn't active, not looked at"
+        return ("lvm", why) if why else ("", "")
     if fs.endswith("_raid_member"):
         return ("", "") if opened else ("raid", "part of a RAID array that isn't active, not looked at")
     if fs == "zfs_member":
@@ -1672,6 +1712,7 @@ def search_mondo(base, exclude):
     order = sorted((k for k, n in tree.nodes.items() if n.get("fstype") and not left_out(k)),
                    key=lambda k: tree.nodes[k]["fstype"] == "btrfs" and seeding(k))
     btrfs, seeds, subs = {}, set(), {}
+    groups = functools.cache(lvm_groups)        # asked for only where there is a physical volume
 
     def sub(k):
         if k not in subs:
@@ -1682,7 +1723,7 @@ def search_mondo(base, exclude):
         fs, u, same = n["fstype"], n.get("uuid") or None, {k}
         if fs in ("swap", "swsuspend"):
             continue
-        no = not_opened(n, tree, k)
+        no = not_opened(n, tree, k, groups)
         if no is not None:
             if no[0]:
                 pass_over(k, tree.disks(k), *no)
@@ -1743,6 +1784,9 @@ def search_mondo(base, exclude):
                 if not any((p["device"], p["code"]) == (k, "read_failed") for p in passed):
                     pass_over(k, disks, "read_failed", "%s can't be read: %s" % (clean(path, 200), more))
                 continue
+            if what == "deeper":
+                limits.append({"device": k, "what": "folders", "max": ISO_DEPTH})
+                continue
             m = {"kind": "folder", "device": k, "fstype": fs, "label": n.get("label") or None, "disks": disks,
                  "folder": None, "name": None, "size_bytes": None, "mtime_ns": None,
                  "mounted_at": mnt + path, "fs_mounted_at": mnt, "loop": None}
@@ -1753,7 +1797,7 @@ def search_mondo(base, exclude):
                 m["kind"] = "disc" if n.get("type") == "rom" else "written"
             if what == "iso":
                 if isos == ISO_FILES_MAX:
-                    if not any(x["device"] == k for x in limits):
+                    if not any((x["device"], x["what"]) == (k, "iso_files") for x in limits):
                         limits.append({"device": k, "what": "iso_files", "max": ISO_FILES_MAX})
                     continue
                 isos += 1

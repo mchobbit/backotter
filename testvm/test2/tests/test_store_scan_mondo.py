@@ -2,12 +2,13 @@
 backups (docs/design/mondo-guided.md, section 2; mondo-guided-interfaces.md,
 section 2, has the document).
 
-No disk, no root: World stands in for lsblk, blkid, mount and umount.  It has
-a folder for the content of each file system and ISO file, copies it to where
-it is "mounted", keeps a mountinfo of its own, and, as the kernel does, lets
-go of no file system while an ISO file on it is mounted."""
+No disk, no root: World stands in for lsblk, blkid, pvs, lvs, mount and
+umount.  It has a folder for the content of each file system and ISO file,
+copies it to where it is "mounted", keeps a mountinfo of its own, and, as the
+kernel does, lets go of no file system while an ISO file on it is mounted."""
 
 import contextlib
+import errno
 import gzip
 import importlib.machinery
 import importlib.util
@@ -16,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -81,6 +83,8 @@ class World:
         self.fail = {}      # device or path: what mount says
         self.stays_rw = False   # a remount that says yes and does nothing
         self.held = set()   # mount points that umount finds in use
+        self.pvs, self.lvs = [], []     # LVM's records, a line each
+        self.no_lvm = False             # the programs aren't there
         (t / "sys").mkdir()
         (t / "btrfs").mkdir()
         self.write_mounts()
@@ -144,12 +148,28 @@ class World:
             out = json.dumps({"blockdevices": self.tops})
         elif argv[0] == "blkid":
             out = self.subs.get(argv[-1], "")
+        elif argv[0] in ("pvs", "lvs"):
+            assert argv[1:-1] == ["--readonly", "--noheadings", "--separator", "\t", "-o"], argv
+            if self.no_lvm:
+                raise FileNotFoundError(2, "No such file or directory", argv[0])
+            want = {"pvs": "pv_name,vg_uuid", "lvs": "vg_uuid,lv_dm_path,lv_layout"}[argv[0]]
+            assert argv[-1] == want, argv
+            # As the real ones: an indent, and a failure where a disk of a group is gone.
+            out, rc = "".join("  %s\n" % x for x in getattr(self, argv[0])), 5
         else:
             raise AssertionError("the search ran %s" % argv)
         return subprocess.CompletedProcess(argv, rc, out, out)
 
     def show(self, src, at):
-        shutil.copytree(src, at, symlinks=True, dirs_exist_ok=True)
+        fifos = []      # copytree doesn't take them
+
+        def ignore(d, names):
+            here = [n for n in names if stat.S_ISFIFO(os.lstat(os.path.join(d, n)).st_mode)]
+            fifos.extend(os.path.relpath(os.path.join(d, n), src) for n in here)
+            return here
+        shutil.copytree(src, at, symlinks=True, dirs_exist_ok=True, ignore=ignore)
+        for f in fifos:
+            os.mkfifo(os.path.join(at, f))
 
     def mount(self, a):
         at = a[-1]
@@ -277,6 +297,26 @@ class Media(Base):
                   "m/n/o/p/archives/THIS-CD-NUMBER": b"2", "m/n/o/q/r/archives/THIS-CD-NUMBER": b"3"})
         doc = self.scan()
         self.assertEqual(self.names(doc), [("/", "top.iso"), ("/a/b/c/d", "x.iso"), ("/m/n/o", "p")], "the higher ones first")
+        self.assertEqual(doc["limits"], [{"device": "/dev/sdb1", "what": "folders", "max": 4}])
+
+    def test_folders_that_are_too_far_down_are_told(self):
+        """It won't pass over a backup that is too far down as if there were nothing."""
+        self.one({"home/ann/old/pc/mondo/2019/x.iso": medium()})
+        doc = self.scan()
+        self.assertEqual((doc["media"], doc["limits"]), ([], [{"device": "/dev/sdb1", "what": "folders", "max": 4}]))
+
+    def test_nothing_further_down_is_no_limit(self):
+        """Files in the last folder, a medium's own folders, a link and another file system aren't folders to look into."""
+        top = self.one({"a/b/c/d/x.txt": b"", "a/b/c/m/archives/THIS-CD-NUMBER": b"1", "a/b/c/m/deep/er/x": b"", "a/b/c/d/l": ("link", "/")})
+        self.assertEqual(self.scan()["limits"], [])
+        (top / "a/b/c/d/other").mkdir()
+        self.assertEqual(len(self.scan()["limits"]), 1)
+        for mounts, deeper in (((), True), ((str(top / "a/b/c/d/other"),), False)):
+            self.assertEqual("deeper" in [x[0] for x in store.mondo_look(str(top), set(mounts))], deeper)
+
+    def test_both_limits(self):
+        self.one({**{"%03d.iso" % i: {"x": b""} for i in range(201)}, "a/b/c/d/e/x": b""})
+        self.assertEqual([x["what"] for x in self.scan()["limits"]], ["iso_files", "folders"])
 
     def test_the_name_doesnt_matter_but_its_end(self):
         self.one({"holiday photos.ISO": medium(1, False), "Копия.iso": medium(2), "disc.img": medium(), "notiso": medium()})
@@ -319,7 +359,12 @@ class Media(Base):
                "b7": "\u0661".encode(), "b8": ("link", "../../g1/archives/THIS-CD-NUMBER")}
         self.one({**{"%s/archives/THIS-CD-NUMBER" % k: v for k, v in {**good, **bad}.items()},
                   "b9/archives/THIS-CD-NUMBER/x": b"1", "c0/archives": ("link", "../g1/archives")})
-        self.assertEqual([(m["name"], m["number"]) for m in self.scan()["media"]], [("g1", 1), ("g2", 12), ("g3", 4294967295)])
+        os.mkdir(self.w.fs["/dev/sdb1"] / "c1")
+        os.mkdir(self.w.fs["/dev/sdb1"] / "c1/archives")
+        os.mkfifo(self.w.fs["/dev/sdb1"] / "c1/archives/THIS-CD-NUMBER")
+        doc = self.scan()
+        self.assertEqual([(m["name"], m["number"]) for m in doc["media"]], [("g1", 1), ("g2", 12), ("g3", 4294967295)])
+        self.assertEqual(doc["not_looked_at"], [], "what is no medium is no fault either")
 
     def test_no_symbolic_link_is_followed(self):
         outside = self.t / "outside"
@@ -431,6 +476,27 @@ class Media(Base):
         with mock.patch.object(store, "MONDO_RECORDS_MAX", 1 << 20):
             self.assertIsNone(made(before=2 << 20))
             self.assertEqual(made(before=1 << 19), MADE)
+
+    def test_what_is_unpacked_has_a_limit(self):
+        """However it is asked for: a small file can unpack to more than the memory."""
+        def of(n, left):
+            return store.Capped(io.BytesIO(bytes(n)), left)
+        self.assertEqual((len(of(10, 10).read()), len(of(10, 10).read(99))), (10, 10))
+        for sizes in ((), (99,), (6, 6), (6, -1)):
+            f = of(100, 10)
+            with self.assertRaises(ValueError, msg=sizes):
+                for n in sizes or (-1,):
+                    f.read(n)
+            self.assertLessEqual(f.f.tell(), 11, "no more than that was read")
+        self.one({"m.iso": medium()})
+        with mock.patch.object(store, "MONDO_RECORDS_MAX", 600):
+            m = self.scan()["media"][0]
+        self.assertEqual((m["records"], m["made"]), (True, None))
+
+    def test_records_that_are_no_file(self):
+        top = self.one({"archives/THIS-CD-NUMBER": b"1", "images/x": b""})
+        os.mkdir(top / "images/all.tar.gz")
+        self.assertEqual((lambda m: (m["records"], m["made"]))(self.scan()["media"][0]), (False, None))
 
     def test_damaged_records_cost_the_date_alone(self):
         self.one({"m.iso": medium(**{"images/all.tar.gz": b"junk", "HOSTNAME": b"h" * 300 + b"\nsecond\n"})})
@@ -577,6 +643,29 @@ class Disks(Base):
         self.w.put("/dev/dm-0", {"m.iso": medium()})
         self.w.slaves("dm-0", *(d + "1" for d in disks))
 
+        self.w.pvs = ["/dev/%s1\tid-1" % d for d in disks]
+        self.w.lvs = ["id-1\t/dev/mapper/vg-lv\tlinear"]
+
+    def test_a_group_of_which_a_volume_isnt_active(self):
+        """It won't count a group as searched because one of its volumes is active."""
+        some = "some volumes of its LVM group aren't active, not looked at"
+        unknown = "part of an LVM group of which it can't be told whether all volumes are active"
+        self.lvm("sdb", "sdc")
+        self.assertEqual(self.scan()["not_looked_at"], [])
+        good, pvs = self.w.lvs, self.w.pvs
+        for lvs, why in ((good + ["id-1\t/dev/mapper/vg-old\tlinear"], some), (good + ["id-1\t/dev/mapper/vg-t1\tthin,sparse"], some),
+                         (good + ["id-1\t/dev/mapper/vg-pool\tthin,pool", "id-2\t/dev/mapper/other-x\tlinear"], None),
+                         ([], unknown), (["id-2\t/dev/mapper/other-x\tlinear"], unknown)):
+            self.w.lvs = lvs
+            doc = self.scan()
+            self.assertEqual([(x["device"], x["disks"], x["code"], x["why"]) for x in doc["not_looked_at"]],
+                             [("/dev/%s1" % d, ["/dev/" + d], "lvm", why) for d in ("sdb", "sdc") if why], lvs)
+            self.assertEqual(len(doc["media"]), 1, "the active one is searched all the same")
+        self.w.lvs, self.w.pvs = good, pvs[:1]
+        self.assertEqual([(x["device"], x["why"]) for x in self.scan()["not_looked_at"]], [("/dev/sdc1", unknown)])
+        self.w.pvs, self.w.no_lvm = pvs, True
+        self.assertEqual([x["why"] for x in self.scan()["not_looked_at"]], [unknown] * 2)
+
     def test_the_stick_isnt_looked_at(self):
         for i, name in enumerate(("sdb", "/dev/sdb", "/dev/sdb1")):
             if not i:
@@ -694,6 +783,43 @@ class Disks(Base):
         self.assertEqual([(x["device"], x["code"], x["why"]) for x in doc["not_looked_at"]],
                          [("/dev/sdb1", "read_failed", "/bad can't be read: Input/output error")])
         self.assertEqual((self.names(doc), doc["looked_at"][0]["media"]), ([("/good", "y.iso")], 1))
+
+    @contextlib.contextmanager
+    def opens_that_fail(self, which, number, text):
+        """Only the search's own opens beneath a folder: WHICH(the folder, the name)."""
+        beneath, real, top = store.open_beneath, os.open, []
+
+        def opened(path, *a, **kw):
+            if top and kw.get("dir_fd") is not None and which(top[-1], path):
+                raise OSError(number, text)
+            return real(path, *a, **kw)
+
+        def within(at, rel):
+            top.append(at)
+            try:
+                return beneath(at, rel)
+            finally:
+                top.pop()
+        with mock.patch.object(store.os, "open", opened), mock.patch.object(store, "open_beneath", within):
+            yield
+
+    def test_a_medium_that_cant_be_opened(self):
+        """An open that fails is no "there is nothing": a folder is named as one that can't be read, and an ISO file as a bad one."""
+        self.one({"disc/archives/THIS-CD-NUMBER": b"1", "m.iso": medium(), "good/archives/THIS-CD-NUMBER": b"2"})
+        for number, text in ((errno.EIO, "Input/output error"), (errno.EACCES, "Permission denied")):
+            for part_ in ("archives", "THIS-CD-NUMBER"):
+                with self.opens_that_fail(lambda top, name: name == part_ and (top.endswith("/disc") or "/iso/" in top), number, text):
+                    doc = self.scan()
+                self.assertEqual([(x["code"], x["why"]) for x in doc["not_looked_at"]], [("read_failed", "/disc can't be read: " + text)])
+                self.assertEqual([(x["path"], x["why"]) for x in doc["bad_isos"]], [("/m.iso", "archives/THIS-CD-NUMBER can't be read: " + text)])
+                self.assertEqual([m["name"] for m in doc["media"]], ["good"])
+
+    def test_records_that_cant_be_opened(self):
+        """The medium counts all the same: no disk with it may be erased."""
+        self.one({"archives/THIS-CD-NUMBER": b"1", "images/all.tar.gz": records()})
+        with self.opens_that_fail(lambda top, name: name == "all.tar.gz", errno.EIO, "Input/output error"):
+            (m,) = self.scan()["media"]
+        self.assertEqual((m["number"], m["records"], m["made"]), (1, True, None))
 
     def test_an_iso_file_whose_number_cant_be_read(self):
         self.one({"m.iso": medium()})

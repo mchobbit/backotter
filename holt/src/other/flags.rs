@@ -10,9 +10,14 @@
 /// sunlnk, uunlnk).  Tried on UFS and ZFS, 2026-12-29.
 ///
 /// While COMMAND runs, `$held` is PATH's flags by name, and empty where none was
-/// cleared.  It can be another `unheld`.  Where they can't be cleared
-/// (kern.securelevel above 0), COMMAND runs all the same and says what it can't do.
-/// Where they can't be set again, a warning has the command for it: the step `warns`.
+/// cleared.  It can be another `unheld`.  Where they can't be cleared, COMMAND runs all
+/// the same and says what it can't do; `stuck` says when kern.securelevel is why, and
+/// the way out.  Where they can't be set again, a warning has the command for it: the
+/// step `warns`.
+///
+/// The caller sets `$t`, the target.  A warning is read once load has unmounted that, so
+/// its commands are for the restored system, with a path as that system has it (`seen`).
+/// What a step says that fails is for this system: the target is still there then.
 ///
 /// (`"${@}"`: `"$@"` is the script's own command to load/shtools.rs.)
 ///
@@ -21,26 +26,27 @@
 /// would end the step in between.  A power cut leaves PATH without those flags.
 macro_rules! unheld {
     () => {
-        r#"stops=0x60006; unheld() ( p=$1; shift; held=; o=$(stat -L -f %Of "$p" 2>/dev/null); [ $((0$o & $stops)) != 0 ] || { "${@}"; exit; }; held=$(stat -L -f %Sf "$p"); chflags noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk "$p" || { held=; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$o" "$p" || echo "warning: $p had the flags $held, as on the source. This step cleared them for a moment, and couldn't set them again. Set them now: chflags $held $p" >&2; exit $r );"#
+        r#"stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; seen() { p=${1#"$t"}; p=${p:-/}; case $p in *[!A-Za-z0-9/._-]*) p="'$p'" ;; esac; printf %s "$p"; }; has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: this rescue system's kern.securelevel is above 0, and can't be lowered while it runs. Start the rescue system again, and go on with load --only open, then --only mount, restore, boot and close" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
     };
 }
 pub(crate) use unheld;
 
 /// A UFS whose source had no .snap, and to which newfs gave one: $1 its top folder,
-/// whose times stay, by way of the file $2.
+/// whose times stay, by way of the file $2, and $3 the target.
 pub(crate) const NO_SNAP: &str = concat!(
     unheld!(),
-    r#" gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; [ ! -d "$1"/.snap ] || { trap '' HUP INT QUIT TERM; unheld "$1" gone "$1" "$2"; }"#
+    r#" t=$3; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; [ ! -d "$1"/.snap ] || { trap '' HUP INT QUIT TERM; unheld "$1" gone "$1" "$2"; }"#
 );
 
 /// `geli::backup_script`'s part that writes: in the folder `$b`, from the directory `$d`.
 ///
 /// `wr I NEW` writes backup I to NEW, `del OLD NEW` deletes a backup that has another
 /// name now, and `kept COMMAND...` keeps the times of `$b` where its flags had to go
-/// for COMMAND (`unheld "$b" kept ...`): then all of it is as on the source.
+/// for COMMAND (`unheld "$b" kept ...`): then all of it is as on the source.  `left OLD`
+/// says what to do about one that is still there.
 pub(crate) const GELI_WRITE: &str = concat!(
     unheld!(),
-    r#" kept() { [ -z "$held" ] || touch -r "$b" "$d"/times; "${@}"; r=$?; [ -z "$held" ] || touch -r "$d"/times "$b" || echo "warning: $b: its times aren't the source's" >&2; return $r; }; put() { cat "$d/$1" > "$2"; }; wr() { if [ -e "$2" ]; then unheld "$2" put "$1" "$2"; else unheld "$b" kept put "$1" "$2"; fi; }; rmold() { rm -f "$1" || return; [ -z "$held" ] || echo "warning: $1, the old provider's GELI metadata backup, had the flags $held, as on the source. It is deleted; the new one has another name. To give that the flags: chflags $held $2" >&2; }; gone() { stops=0x160016; if [ -L "$1" ]; then rm -f "$1"; else unheld "$1" rmold "${@}"; fi; }; there() { [ -f "$1" ] || [ -L "$1" ]; }; del() { ! there "$1" || { unheld "$b" kept gone "${@}"; ! there "$1" || echo "warning: $1 is the old provider's GELI metadata backup, and couldn't be deleted. Never give it to geli restore: the new provider would be lost. Delete it: rm -f $1" >&2; }; };"#
+    r#" kept() { [ -z "$held" ] || touch -r "$b" "$d"/times; "${@}"; r=$?; [ -z "$held" ] || touch -r "$d"/times "$b" || echo "warning: $(seen "$b"): its times aren't the source's" >&2; return $r; }; put() { cat "$d/$1" > "$2"; }; wr() { if [ -e "$2" ]; then unheld "$2" put "$1" "$2"; else unheld "$b" kept put "$1" "$2"; fi; }; rmold() { rm -f "$1" 2>"$d"/why || return; [ -z "$held" ] || echo "warning: $(seen "$1"), the old provider's GELI metadata backup, had the flags $held on the source. It is deleted; the new one has another name. To give that the flags, run on the restored system: chflags $held $(seen "$2")" >&2; }; gone() { stops=0x160016; if [ -L "$1" ]; then rm -f "$1" 2>"$d"/why; else unheld "$1" rmold "${@}"; fi; }; there() { [ -f "$1" ] || [ -L "$1" ]; }; del() { ! there "$1" || { unheld "$b" kept gone "${@}"; ! there "$1" || left "$1" >&2; }; }; left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); c="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { c="chflags $off $n && $c"; w=1; }; ! has "$b" $stops || { c="chflags $off $(seen "$b") && $c; chflags $(stat -L -f %Sf "$b") $(seen "$b")"; w=1; }; [ -z "$w" ] || c="$c (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $c"; };"#
 );
 
 #[cfg(test)]
@@ -64,7 +70,7 @@ on() { [ $((0$(of "$1") & $2)) != 0 ]; }
 no() { echo "${0##*/}: $1: Operation not permitted" >&2; exit 1; }
 "#;
     // (A write that a flag stops, the mode stops here.)
-    const FAKES: [(&str, &str); 7] = [
+    const FAKES: [(&str, &str); 8] = [
         (
             "stat",
             r#"[ "$1 $2" = "-L -f" ] && [ -e "$4" ] || exit 1
@@ -82,6 +88,7 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         ("rm", "for f; do case $f in -*) ;; *) [ -L \"$f\" ] || ! on \"$f\" 0x160016 || no \"$f\"; ! on \"${f%/*}\" 0x60006 || no \"$f\" ;; esac; done; eval \"$RM\"; exec /bin/rm \"$@\"\n"),
         ("rmdir", "! on \"$1\" 0x160016 || no \"$1\"; ! on \"${1%/*}\" 0x60006 || no \"$1\"; eval \"$RM\"; exec /bin/rmdir \"$1\"\n"),
         ("cat", "eval \"$CAT\"; exec /bin/cat \"$@\"\n"),
+        ("sysctl", "[ \"$*\" = \"-n kern.securelevel\" ] && echo \"${LEVEL:--1}\"\n"),
         ("geli", "echo \"$2\" >\"$3\"\n"),
     ];
 
@@ -163,7 +170,7 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
             r.calls();
             mtime(&top)
         };
-        let go = |env: &[(&str, &str)]| r.run(NO_SNAP, &[&top.display().to_string(), &by.display().to_string()], env);
+        let go = |env: &[(&str, &str)]| r.run(NO_SNAP, &[&top.display().to_string(), &by.display().to_string(), &r.root.display().to_string()], env);
         let good = (true, String::new());
         for of_top in STOPS.iter().chain(&["0", "4000"]) {
             for of_snap in ["0", "400000", "4000000", "20"] {
@@ -191,14 +198,21 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         // The flags can't be set again: said, with what to run.
         new("404000", "0");
         let (ok, said) = go(&[("REFUSE", "set")]);
-        let t = top.display();
-        assert!(ok && said.contains(&format!("warning: {t} had the flags schg,uarch, as on the source.")), "{said}");
-        assert!(said.ends_with(&format!("Set them now: chflags schg,uarch {t}\n")), "{said}");
+        assert!(ok && said.contains("warning: /t had the flags schg,uarch on the source."), "{said}");
+        assert!(said.ends_with("On the restored system, run: chflags schg,uarch /t\n"), "{said}");
         // They can't be cleared (kern.securelevel): nobody says that they were.
         new("400000", "0");
         let (ok, said) = go(&[("REFUSE", "clear")]);
         assert!(!ok && said.contains("Operation not permitted") && !said.contains("cleared"), "{said}");
-        assert!(snap.exists() && r.flags(&top) == "400000");
+        assert!(snap.exists() && r.flags(&top) == "400000" && !said.contains("kern.securelevel"));
+        let (ok, said) = go(&[("REFUSE", "clear"), ("LEVEL", "1")]);
+        assert!(!ok && said.contains("No flag of /t can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
+        // The restored system's own top folder is /, and an odd name is quoted.
+        let seen = |t: &str, p: &str| {
+            let s = format!("{} t=$1; echo \"$(seen \"$2\")\" >&2", unheld!());
+            r.run(&s, &[t, p], &[]).1
+        };
+        assert_eq!((seen("/m", "/m"), seen("/m", "/m/a b"), seen("/m", "/m/v/x.eli")), ("/\n".into(), "'/a b'\n".into(), "/v/x.eli\n".into()));
         let _ = r.run("chmod -R u+w \"$1\"", &[&top.display().to_string()], &[]);
     }
 }

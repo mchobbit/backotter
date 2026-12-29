@@ -1298,7 +1298,7 @@ impl Builder<'_> {
             let one = backs.len() == 1;
             let meta = format!("{RUN_DIR}/geli-meta");
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b={}; {}", q(&format!("{t}/var/backups")), backup_script(&backs, &meta))])
+                Cmd::new(&["sh", "-c", &format!("t={}; b=\"$t\"/var/backups; {}", q(&t), backup_script(&backs, &meta))])
                     .why(if one {
                         format!("{srcs}: /var/backups' GELI metadata backup, written again for the new provider (the restored one is the old provider's)")
                     } else {
@@ -1313,7 +1313,7 @@ impl Builder<'_> {
             // stays in the target; never one outside it (the rescuer's).
             let qt = q(&t);
             out.push(
-                Cmd::new(&["sh", "-c", &format!("b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs, &meta), bt = q(&format!("{t}/boot")))])
+                Cmd::new(&["sh", "-c", &format!("t={qt}; b=$(realpath {bt} 2>/dev/null) || exit 0; case $b in {qt}/*) ;; *) echo \"/boot leads outside the target ($b): its GELI metadata backups are left as they are\" >&2; exit 0 ;; esac; {}", backup_script(&backs, &meta), bt = q(&format!("{t}/boot")))])
                     .why(if one {
                         format!("{srcs}: /boot's GELI metadata backup (geli init -B, the boot-pool layout's), written again for the new provider (the restored one is the old provider's)")
                     } else {
@@ -3725,7 +3725,7 @@ pub(crate) mod tests {
         let bt = stage(&b, Stage::Boot);
         let bk = bt.iter().find(|x| x.contains("geli backup")).unwrap();
         for want in [
-            "b=/mnt/bko-target/var/backups; ",
+            "t=/mnt/bko-target; b=\"$t\"/var/backups; ",
             "f0=; [ ! -f \"$b\"/vtbd0p3.eli ] || f0=1; ",
             "[ -z \"$f0\" ] || m 0 /dev/vtbd1p3; ",
             // Its new name the source backup's GPT name, else the device's.
@@ -4629,7 +4629,7 @@ pub(crate) mod tests {
             for fail in fails {
                 let o = std::process::Command::new("sh")
                     .arg("-c")
-                    .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                    .arg(format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(bs, &meta)))
                     .env("PATH", &path)
                     .env("FAIL", fail)
                     .output()
@@ -4760,7 +4760,7 @@ pub(crate) mod tests {
         let before = std::fs::metadata(&d).unwrap().modified().unwrap();
         let o = std::process::Command::new("sh")
             .arg("-c")
-            .arg(format!("b={}; {}", d.display(), backup_script(&same, &meta)))
+            .arg(format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(&same, &meta)))
             .env("PATH", &path)
             .output()
             .unwrap();
@@ -4777,6 +4777,7 @@ pub(crate) mod tests {
         use crate::other::flags::tests::{Rig, SIGNALS, STOPS, mtime};
         let r = Rig::new("geli-backup-flags");
         let (d, meta) = (r.root.join("b"), r.root.join("meta").display().to_string());
+        let root = r.root.to_str().unwrap();
         let bk = |src: &str, dev: &str| Backup {
             src: src.into(),
             dev: format!("/dev/{dev}"),
@@ -4799,7 +4800,7 @@ pub(crate) mod tests {
             r.calls();
             mtime(&d)
         };
-        let go = |bs: &[Backup], env: &[(&str, &str)]| r.run(&format!("b={}; {}", d.display(), backup_script(bs, &meta)), &[], env);
+        let go = |bs: &[Backup], env: &[(&str, &str)]| r.run(&format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(bs, &meta)), &[], env);
         // Each backup's contents and flags.
         let now = || {
             let mut all: Vec<_> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).collect();
@@ -4826,8 +4827,9 @@ pub(crate) mod tests {
             // The old one has it: it goes, and a warning says what to run.
             new("0", &[("ada0p4", of)]);
             let (ok, said) = go(&moved, &[]);
-            assert!(ok && said.starts_with(&format!("warning: {}, the old provider's GELI metadata backup, had the flags ", at("ada0p4").display())), "{said}");
-            assert!(said.ends_with(&format!(" {}\n", at("ada1p4").display())) && said.lines().count() == 1, "{said}");
+            // (With the restored system's paths: load has unmounted the target by then.)
+            assert!(ok && said.starts_with("warning: /b/ada0p4.eli, the old provider's GELI metadata backup, had the flags ") && !said.contains(root), "{said}");
+            assert!(said.contains(" run on the restored system: chflags ") && said.ends_with(" /b/ada1p4.eli\n") && said.lines().count() == 1, "{said}");
             assert_eq!((now(), go(&moved, &[])), (vec!["ada1p4.eli /dev/ada1p4 0".to_string()], good.clone()));
         }
         // Names shared by two (`.bko-had`), all of it immutable.
@@ -4853,13 +4855,27 @@ pub(crate) mod tests {
         // An old one that can't be deleted is named (before: exit 0, without a word).
         new("0", &[("ada0p4", "400000")]);
         let (ok, said) = go(&moved, &[("REFUSE", "clear")]);
-        let old = at("ada0p4").display().to_string();
-        assert!(ok && said.contains(&format!("warning: {old} is the old provider's GELI metadata backup, and couldn't be deleted.")), "{said}");
-        assert!(said.ends_with(&format!("Delete it: rm -f {old}\n")) && !said.contains("cleared"), "{said}");
+        assert!(ok && said.contains("warning: /b/ada0p4.eli is the old provider's GELI metadata backup, and couldn't be deleted (Operation not permitted)."), "{said}");
+        // (rm alone would fail there too.)
+        let off = "chflags noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk";
+        assert!(said.contains(&format!("on the restored system: {off} /b/ada0p4.eli && rm -f /b/ada0p4.eli (in single-user mode, if")), "{said}");
+        assert!(!said.contains("cleared") && !said.contains(&format!("rm -f {root}")), "{said}");
+        // The folder's flag stops it: that goes for the moment, and comes back.
+        new("400000", &[("ada0p4", "0"), ("ada1p4", "0")]);
+        let (ok, said) = go(&moved, &[("REFUSE", "clear")]);
+        assert!(ok && said.contains(&format!(": {off} /b && rm -f /b/ada0p4.eli; chflags schg /b (in single")), "{said}");
+        // By another reason, rm alone will do.
+        new("0", &[("ada0p4", "0")]);
+        let (ok, said) = go(&moved, &[("RM", "case $* in *ada0p4*) echo 'rm: x: Input/output error' >&2; exit 1 ;; esac")]);
+        assert!(ok && said.ends_with("(Input/output error). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: rm -f /b/ada0p4.eli\n"), "{said}");
+        // kern.securelevel is why no flag goes: that is said, and the way out.
+        new("0", &[("ada0p4", "400000")]);
+        let (ok, said) = go(&same, &[("REFUSE", "clear"), ("LEVEL", "1")]);
+        assert!(!ok && said.contains("No flag of /b/ada0p4.eli can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
         // Flags that can't be set again are named.
         new("0", &[("ada0p4", "400000")]);
         let (ok, said) = go(&same, &[("REFUSE", "set")]);
-        assert!(ok && said.contains(&format!("warning: {old} had the flags schg, as on the source.")) && said.contains(&format!("chflags schg {old}\n")), "{said}");
+        assert!(ok && said.contains("warning: /b/ada0p4.eli had the flags schg on the source.") && said.ends_with("On the restored system, run: chflags schg /b/ada0p4.eli\n"), "{said}");
         let _ = r.run("chmod -R u+w \"$1\"", &[&d.display().to_string()], &[]);
     }
 
@@ -4894,7 +4910,7 @@ pub(crate) mod tests {
         for fail in fails {
             let o = std::process::Command::new("sh")
                 .arg("-c")
-                .arg(format!("b={}; {}", d.display(), backup_script(bs, &meta)))
+                .arg(format!("t={}; b={}; {}", d.parent().unwrap().display(), d.display(), backup_script(bs, &meta)))
                 .env("PATH", path)
                 .env("FAIL", fail)
                 .output()
@@ -5441,6 +5457,7 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
             ("zpool", "[ \"$1\" = get ] && { echo 11; exit; }; echo new >\"${2#cachefile=}\"\n"),
             ("fsync", ""),
             ("zdb", ""),
+            ("sysctl", "echo \"${LEVEL:--1}\"\n"),
             ("cat", "eval \"$CAT\"; sed '' \"$1\"\n"),
             ("stat", r#"o=$(sed '' "$FLAGS/$(echo "$4" | tr / _)")
 case $3 in %Of) echo $o ;; %Sf) case $o in 400000) echo schg ;; 2) echo uchg ;; 1000000) echo sappnd ;; 4) echo uappnd ;; 404000) echo schg,uarch ;; esac ;; esac
@@ -5514,7 +5531,9 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
         new("400000");
         let (ok, said) = run(&[("REFUSE", "400000")]);
         let f = files[0].display();
-        let x = format!("warning: {f} had the flags schg, as on the source. This step cleared them for a moment, and couldn't set them again. Set them now: chflags schg {f}\n");
+        let f = f.to_string();
+        let f = f.strip_prefix(&t.display().to_string()).unwrap();
+        let x = format!("warning: {f} had the flags schg on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags schg {f}\n");
         assert!(ok && said.contains(&x), "{said}");
         // The power goes in between: run again, it is written, without the flag (as the
         // README says).
@@ -5532,9 +5551,13 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
         new("400000");
         let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk")]);
         if now()[0].starts_with("old") {
-            assert!(!ok && said.contains("Operation not permitted") && said.contains("sysctl kern.securelevel"), "{said}");
+            assert!(!ok && said.contains("Operation not permitted") && said.contains("then run this step again"), "{said}");
             // (Nothing was cleared, so nothing is said to have been.)
-            assert!(!said.contains("This step cleared"), "{said}");
+            assert!(!said.contains("This step cleared") && !said.contains("kern.securelevel"), "{said}");
+            // kern.securelevel is why: running the step again must fail, so that isn't said.
+            let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk"), ("LEVEL", "1")]);
+            assert!(!ok && said.contains("No flag of /etc/zfs/zpool.cache can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
+            assert!(said.contains("Do as said above, or start the restored system: it stops") && !said.contains("run this step again"), "{said}");
             assert_eq!(now(), ["old\n400000\n", "old\n400000\n"]);
         }
     }

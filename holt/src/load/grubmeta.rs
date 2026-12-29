@@ -287,90 +287,110 @@ fn walk(
 }
 
 /// The list's bytes: records ended by NUL, the first `HEAD` and how many
-/// files follow, then for each `MODE UID GID INO BORN WRITTEN[
-/// NAME=VALUE]...[ ?]`, the mode octal, the times `SECONDS.NANOSECONDS` (`-`:
-/// none), each attribute's name and value hex and `?` for `unread`, a tab and
-/// its path.
+/// files follow, then one for each file (`record`).
 fn list_bytes(files: &[Kept]) -> Vec<u8> {
-    let time = |(s, n): Time| format!("{s}.{n}");
-    let mut b = format!("{HEAD} {}\0", files.len()).into_bytes();
+    let mut bytes = format!("{HEAD} {}\0", files.len()).into_bytes();
     for k in files {
-        let born = k.file.born.map_or_else(|| "-".to_string(), time);
-        b.extend(
-            format!(
-                "{:04o} {} {} {} {born} {}",
-                k.mode,
-                k.uid,
-                k.gid,
-                k.file.ino,
-                time(k.file.written)
-            )
-            .bytes(),
-        );
-        for (n, v) in &k.xattrs {
-            b.extend(format!(" {}={}", hex_encode(n.as_bytes()), hex_encode(v)).bytes());
-        }
-        if k.unread {
-            b.extend(b" ?");
-        }
-        b.push(b'\t');
-        b.extend(k.path.as_os_str().as_bytes());
-        b.push(0);
+        bytes.extend(record(k));
+        bytes.push(0);
     }
-    b
+    bytes
 }
 
-/// One record of the list; None when it isn't one, or its path isn't a
-/// plain one below DIR.
-fn parse_record(r: &[u8]) -> Option<Kept> {
-    let tab = r.iter().position(|&b| b == b'\t')?;
-    let path = PathBuf::from(OsStr::from_bytes(&r[tab + 1..]));
-    let plain = |c| matches!(c, std::path::Component::Normal(_));
-    if path.as_os_str().is_empty() || !path.components().all(plain) {
-        return None;
+/// K's record: `MODE UID GID INO BORN WRITTEN[ NAME=VALUE]...[ ?]`, a tab and
+/// its path.  The mode is octal, the times are `SECONDS.NANOSECONDS` (`-`:
+/// none), each attribute's name and value are hex, and `?` is for `unread`.
+/// The path is last and as it is: it may hold anything but a NUL.
+fn record(k: &Kept) -> Vec<u8> {
+    // autorewritten
+    let time = |(secs, nanos): Time| format!("{secs}.{nanos}");
+    let mut words = vec![
+        format!("{:04o}", k.mode),
+        k.uid.to_string(),
+        k.gid.to_string(),
+        k.file.ino.to_string(),
+        k.file.born.map_or_else(|| "-".to_string(), time),
+        time(k.file.written),
+    ];
+    let hex = |(name, value): &(String, Vec<u8>)| {
+        format!("{}={}", hex_encode(name.as_bytes()), hex_encode(value))
+    };
+    words.extend(k.xattrs.iter().map(hex));
+    if k.unread {
+        words.push("?".to_string());
     }
-    let words = std::str::from_utf8(&r[..tab]).ok()?;
-    let whole = words.strip_suffix(" ?");
-    let mut words = whole.unwrap_or(words).split(' ');
-    let mode = u32::from_str_radix(words.next()?, 8).ok()?;
-    let uid = words.next()?.parse().ok()?;
-    let gid = words.next()?.parse().ok()?;
-    let time = |w: &str| {
-        let (s, n) = w.split_once('.')?;
-        Some((s.parse().ok()?, n.parse().ok()?))
-    };
-    let file = File {
-        ino: words.next()?.parse().ok()?,
-        born: match words.next()? {
-            "-" => None,
-            w => Some(time(w)?),
-        },
-        written: time(words.next()?)?,
-    };
-    let xattrs = words
-        .map(|w| {
-            let (n, v) = w.split_once('=')?;
-            Some((String::from_utf8(hex_decode(n)?).ok()?, hex_decode(v)?))
-        })
-        .collect::<Option<Xattrs>>()?;
-    (mode <= 0o7777).then_some(Kept {
-        path,
-        mode,
-        uid,
-        gid,
-        xattrs,
-        unread: whole.is_some(),
-        file,
-    })
+    let mut record = words.join(" ").into_bytes();
+    record.push(b'\t');
+    record.extend(k.path.as_os_str().as_bytes());
+    record
 }
 
 /// `list_bytes` read back; None when it isn't a whole one.
 fn parse_list(b: &[u8]) -> Option<Vec<Kept>> {
     let mut records = b.strip_suffix(b"\0")?.split(|&c| c == 0);
     let head = std::str::from_utf8(records.next()?).ok()?;
-    let n: usize = head.strip_prefix(HEAD)?.strip_prefix(' ')?.parse().ok()?;
-    let files = records.map(parse_record).collect::<Option<Vec<_>>>()?;
-    (files.len() == n).then_some(files)
+    let count: usize = head.strip_prefix(HEAD)?.strip_prefix(' ')?.parse().ok()?;
+    let files: Vec<Kept> = records.map(parse_record).collect::<Option<_>>()?;
+    (files.len() == count).then_some(files)
+}
+
+/// One record of the list; None when it isn't one, or its path isn't a
+/// plain one below DIR.
+fn parse_record(r: &[u8]) -> Option<Kept> {
+    // autorewritten
+    // The first tab: the path may hold others.
+    let tab = r.iter().position(|&b| b == b'\t')?;
+    let path = plain_path(&r[tab + 1..])?;
+    let words: Vec<&str> = std::str::from_utf8(&r[..tab]).ok()?.split(' ').collect();
+    let (words, unread) = match words.as_slice() {
+        [words @ .., "?"] => (words, true),
+        words => (words, false),
+    };
+    let [mode, uid, gid, ino, born, written, xattrs @ ..] = words else {
+        return None;
+    };
+    Some(Kept {
+        path,
+        mode: u32::from_str_radix(mode, 8)
+            .ok()
+            .filter(|mode| *mode <= 0o7777)?,
+        uid: uid.parse().ok()?,
+        gid: gid.parse().ok()?,
+        xattrs: xattrs
+            .iter()
+            .map(|word| parse_xattr(word))
+            .collect::<Option<_>>()?,
+        unread,
+        file: File {
+            ino: ino.parse().ok()?,
+            born: match *born {
+                "-" => None,
+                time => Some(parse_time(time)?),
+            },
+            written: parse_time(written)?,
+        },
+    })
+}
+
+/// A record's path, where it is one that stays below the directory it is
+/// joined to: not empty nor absolute, and without `..`.
+fn plain_path(b: &[u8]) -> Option<PathBuf> {
+    let path = Path::new(OsStr::from_bytes(b));
+    let plain = |c| matches!(c, std::path::Component::Normal(_));
+    (!b.is_empty() && path.components().all(plain)).then(|| path.to_path_buf())
+}
+
+/// `SECONDS.NANOSECONDS`; the `-` of no time is the caller's to know.
+fn parse_time(word: &str) -> Option<Time> {
+    let (secs, nanos) = word.split_once('.')?;
+    Some((secs.parse().ok()?, nanos.parse().ok()?))
+}
+
+/// `NAME=VALUE`, both hex.
+fn parse_xattr(word: &str) -> Option<(String, Vec<u8>)> {
+    let (name, value) = word.split_once('=')?;
+    let name = String::from_utf8(hex_decode(name)?).ok()?;
+    Some((name, hex_decode(value)?))
 }
 
 /// TARGET's DIR as a chroot at TARGET finds it; None when no directory is

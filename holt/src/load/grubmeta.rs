@@ -13,15 +13,24 @@
 //! attributes.  MX Linux's installer runs under umask 0002: its core.efi,
 //! grub.efi and load.cfg are 0664, and came back 0644 (docs/design/mx.md).
 //!
-//! `keep`, before anything of the stage runs in the chroot, writes the
+//! # Symbolic links
+//!
+//! Those on the way to DIR, and DIR itself where it is one, are followed as
+//! a chroot at TARGET would (`rewrite::resolve_in_target`); below it none is.
+//!
+//! # `keep`
+//!
+//! It runs before anything of the stage does in the chroot, and writes the
 //! mode, owner, group and extended attributes of each regular file in
 //! TARGET's DIR to `RUN_DIR/grub-meta`.  With no DIR in the tree the list is
-//! empty, and written all the same.  `back` removes the list once it has put
-//! all of it back.  So one that is there is of a run of this boot stage that
-//! stopped between the two, or whose `back` couldn't do it all, and the tree
-//! may have grub-install's files.  It is this restore's: load removes any
-//! other's before the stage's first step (load/kept.rs), and each one once
-//! its tree has gone.
+//! empty, and written all the same.
+//!
+//! `back` removes the list once it has put all of it back.  So a list that
+//! is there already is of a run of this boot stage that stopped between the
+//! two, or whose `back` couldn't do it all, and the tree may have
+//! grub-install's files.  It is this restore's: load removes any other's
+//! before the stage's first step (load/kept.rs), and each one once its tree
+//! has gone.
 //!
 //! The same layout's tree may also have been restored anew by hand, which no
 //! mark tells.  So `keep` takes from the old list only what GRUB's programs
@@ -31,27 +40,38 @@
 //! before it was made, which a file's writer never leaves.  No clock of an
 //! earlier run is asked, which may have been set since.
 //!
-//! `back`, after the stage's last write in the tree and before the atimes
-//! are put back, gives each file of the list that is still a regular file
+//! # `back`
+//!
+//! It runs after the stage's last write in the tree and before the atimes
+//! are put back.  Each file of the list that is still a regular file gets
 //! what differs from the list: owner and group, then the extended
 //! attributes, then the mode (chown takes setuid off, and an ACL's mask is
 //! the mode's group bits).  A file that has it all isn't touched; one that
 //! isn't in the list keeps what grub-install gave it; contents and times
-//! stay.  `security.selinux` is the setfiles step's, which gives /boot the
-//! policy's labels before this: a label that is there stays, and the kept
-//! one goes only on a file without any.  Not in the list: directories and
-//! symbolic links (grub-install makes neither anew), inode flags, and
-//! `security.ima` and `security.evm`, which sign or hash the old contents.
+//! stay.
 //!
-//! DIR's own symbolic links are followed as a chroot at TARGET would
-//! (`rewrite::resolve_in_target`); below it none is.
+//! `security.selinux` is the setfiles step's, which gives /boot the policy's
+//! labels before this: a label that is there stays, and the kept one goes
+//! only on a file without any.
 //!
-//! `keep` fails (exit status 1) when it can't write its list; a file it
-//! can't read is a warning, and one with an extended attribute it can't read
-//! is listed with the rest.  `back` never fails the stage: the system is
-//! bootable by then, and the atimes and the read-only flags still have to
-//! be put back.  What it couldn't put back is a `warning:` line each, which
-//! load shows and logs, and exit status 0.  2 for bad arguments.
+//! # What neither touches
+//!
+//! Not in the list: directories and symbolic links (grub-install makes
+//! neither anew), inode flags, and `security.ima` and `security.evm`, which
+//! sign or hash the old contents.
+//!
+//! # Failures
+//!
+//! `keep` fails (exit status 1) when DIR is refused (a loop of links, say)
+//! or it can't write its list; a file it can't read is a warning, and one
+//! with an extended attribute it can't read is listed with the rest.
+//!
+//! `back` never fails the stage: the system is bootable by then, and the
+//! atimes and the read-only flags still have to be put back.  What it
+//! couldn't put back is a `warning:` line each, which load shows and logs,
+//! and exit status 0.
+//!
+//! Bad arguments are exit status 2.
 
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
@@ -63,7 +83,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-/// The list's first record.
+/// The list's first record begins with it.
 const HEAD: &str = "bko-holt grub-meta 3";
 
 /// The setfiles step's attribute (see above).
@@ -72,23 +92,31 @@ const LABEL: &str = "security.selinux";
 /// ENODATA: no such extended attribute.
 const ENODATA: i32 = 61;
 
+/// EOPNOTSUPP: the file system has no extended attributes.
+const EOPNOTSUPP: i32 = 95;
+
 /// How much earlier than it was made a file may be dated by its file system,
 /// in seconds: FAT keeps an mtime to two.
 const COARSE: i64 = 2;
 
+/// `st_mode`'s bits for the kind of file, and two of the kinds.
+const S_IFMT: u32 = 0o170_000;
+const S_IFREG: u32 = 0o100_000;
+const S_IFDIR: u32 = 0o040_000;
+
+/// Extended attributes, each a name and its value.
 type Xattrs = Vec<(String, Vec<u8>)>;
 
-/// Where `keep` writes its list.
-pub fn list_path() -> String {
-    format!("{RUN_DIR}/grub-meta")
-}
+/// A time: seconds since 1970, and nanoseconds.
+type Time = (i64, i64);
 
-/// Whether the list has the extended attribute NAME: those a restore writes
-/// (`rootmeta::managed`) and btrfs's properties, but not a signature or
-/// hash of the contents, which grub-install changed.
-fn listed(name: &str) -> bool {
-    (managed(name) || name.starts_with("btrfs."))
-        && !matches!(name, "security.ima" | "security.evm")
+/// Which file it is: its inode, when that was made (None: its file system or
+/// this system doesn't say), and when its contents were last written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct File {
+    ino: u64,
+    born: Option<Time>,
+    written: Time,
 }
 
 /// One file of the list: its path below DIR, and its metadata.
@@ -106,18 +134,6 @@ struct Kept {
     file: File,
 }
 
-/// A time: seconds since 1970, and nanoseconds.
-type Time = (i64, i64);
-
-/// Which file it is: its inode, when that was made (None: its file system or
-/// this system doesn't say), and when its contents were last written.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct File {
-    ino: u64,
-    born: Option<Time>,
-    written: Time,
-}
-
 /// The calls on one path, never following it.
 trait Sys {
     fn lstat(&mut self, p: &Path) -> io::Result<Stat>;
@@ -127,13 +143,9 @@ trait Sys {
     fn set_xattr(&mut self, p: &Path, name: &str, value: &[u8]) -> io::Result<()>;
     fn remove_xattr(&mut self, p: &Path, name: &str) -> io::Result<()>;
     fn chown(&mut self, p: &Path, uid: u32, gid: u32) -> io::Result<()>;
-    /// The regular file P's mode.
+    /// Sets the mode of P, a regular file.
     fn chmod(&mut self, p: &Path, mode: u32) -> io::Result<()>;
 }
-
-const S_IFMT: u32 = 0o170_000;
-const S_IFREG: u32 = 0o100_000;
-const S_IFDIR: u32 = 0o040_000;
 
 /// The kernel's calls.
 struct Real;
@@ -144,9 +156,9 @@ impl Sys for Real {
     }
     fn xattr_names(&mut self, p: &Path) -> io::Result<Vec<String>> {
         let mut names = match rootmeta::Real.xattr_names(p) {
-            // EOPNOTSUPP: a file system without any.
-            Err(e) if e.raw_os_error() == Some(95) => Vec::new(),
-            r => r?,
+            Ok(names) => names,
+            Err(e) if e.raw_os_error() == Some(EOPNOTSUPP) => Vec::new(),
+            Err(e) => return Err(e),
         };
         names.retain(|n| listed(n));
         Ok(names)
@@ -168,50 +180,75 @@ impl Sys for Real {
     }
 }
 
+/// Whether the list has the extended attribute NAME: those a restore writes
+/// (`rootmeta::managed`) and btrfs's properties, but not a signature or
+/// hash of the contents, which grub-install changed.
+fn listed(name: &str) -> bool {
+    let of_contents = matches!(name, "security.ima" | "security.evm");
+    !of_contents && (managed(name) || name.starts_with("btrfs."))
+}
+
 /// P's extended attributes that the list has, and whether some couldn't be
 /// read, each of which is a line of WARNED.
 fn xattrs_of(p: &Path, sys: &mut impl Sys, warned: &mut Vec<String>) -> (Xattrs, bool) {
+    // autorewritten
+    let warned_before = warned.len();
     let mut unread = |what: &str, e: &io::Error| {
         warned.push(format!(
             "{}: {what} can't be read: {e}: not put back if this stage changes it",
             p.display()
         ));
     };
-    let names = match sys.xattr_names(p) {
-        Ok(n) => n,
-        Err(e) => {
-            unread("its extended attributes", &e);
-            return (Vec::new(), true);
-        }
-    };
-    let (mut xattrs, mut some) = (Vec::new(), false);
-    for n in names {
-        match sys.xattr(p, &n) {
-            Ok(v) => xattrs.push((n, v)),
-            Err(e) => {
-                unread(&n, &e);
-                some = true;
-            }
+    let names = sys.xattr_names(p).unwrap_or_else(|e| {
+        unread("its extended attributes", &e);
+        Vec::new()
+    });
+    let mut xattrs = Xattrs::new();
+    for name in names {
+        match sys.xattr(p, &name) {
+            Ok(value) => xattrs.push((name, value)),
+            Err(e) => unread(&name, &e),
         }
     }
-    (xattrs, some)
+    // Each that couldn't be read is a line.
+    (xattrs, warned.len() > warned_before)
 }
 
 /// Which file P is; what can't be told is as if it were another.
 fn file_of(p: &Path) -> File {
-    let Ok(m) = std::fs::symlink_metadata(p) else {
-        return File::default();
-    };
-    File {
-        ino: m.ino(),
-        born: rootmeta::born(p),
-        written: (m.mtime(), m.mtime_nsec()),
+    std::fs::symlink_metadata(p)
+        .map(|m| File {
+            ino: m.ino(),
+            born: rootmeta::born(p),
+            written: (m.mtime(), m.mtime_nsec()),
+        })
+        .unwrap_or_default()
+}
+
+/// The paths of what is in the directory DIR, sorted; what can't be read
+/// into WARNED.
+fn entries(dir: &Path, warned: &mut Vec<String>) -> Vec<PathBuf> {
+    // autorewritten
+    let mut paths = Vec::new();
+    let mut unread = |e: io::Error| warned.push(format!("{}: {e}", dir.display()));
+    match std::fs::read_dir(dir) {
+        Ok(found) => {
+            for entry in found {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => unread(e),
+                }
+            }
+        }
+        Err(e) => unread(e),
     }
+    paths.sort();
+    paths
 }
 
 /// The regular files below DIR, through its directories (mounts too) but no
-/// symbolic link, into OUT, each as its path below BASE; what can't be read
-/// into WARNED.
+/// symbolic link, into OUT, each directory's in the order of their names and
+/// each as its path below BASE; what can't be read into WARNED.
 fn walk(
     base: &Path,
     dir: &Path,
@@ -219,21 +256,8 @@ fn walk(
     out: &mut Vec<Kept>,
     warned: &mut Vec<String>,
 ) {
-    let mut names = Vec::new();
-    match std::fs::read_dir(dir) {
-        Ok(d) => {
-            for e in d {
-                match e {
-                    Ok(e) => names.push(e.file_name()),
-                    Err(e) => warned.push(format!("{}: {e}", dir.display())),
-                }
-            }
-        }
-        Err(e) => warned.push(format!("{}: {e}", dir.display())),
-    }
-    names.sort();
-    for n in names {
-        let p = dir.join(n);
+    // autorewritten
+    for p in entries(dir, warned) {
         let st = match sys.lstat(&p) {
             Ok(st) => st,
             Err(e) => {
@@ -246,6 +270,8 @@ fn walk(
             S_IFREG => {
                 let (xattrs, unread) = xattrs_of(&p, sys, warned);
                 out.push(Kept {
+                    // Never the whole P, which no list may hold: the walk
+                    // begins at BASE and stays below it.
                     path: p.strip_prefix(base).unwrap_or(&p).to_path_buf(),
                     mode: st.mode & 0o7777,
                     uid: st.uid,
@@ -577,6 +603,11 @@ fn back(list: &Path, target: &str, dir: &str, sys: &mut impl Sys) -> Report {
         }
     }
     r
+}
+
+/// Where `keep` writes its list.
+pub fn list_path() -> String {
+    format!("{RUN_DIR}/grub-meta")
 }
 
 /// `bko-holt grub-meta keep|back TARGET DIR`.

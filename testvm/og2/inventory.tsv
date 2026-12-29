@@ -227,6 +227,7 @@ holt/src/zimaos.rs	read_gpt_main	waiver	the zimaos-read-gpt subcommand's main ov
 rescue/src/app/hostkey.rs	parse	waiver	Added::parse reads bko-rescue's own record files (record() writes them, mode 0600, in its own dir); not outside input
 rescue/src/app/hostkey.rs	scan_cmd	waiver	builds ssh-keyscan's command; reads nothing
 rescue/src/app/pending.rs	read_fat_id	plan_stick	a stick's FAT boot sector and root directory, from a file (arm 3)
+rescue/src/app/pending.rs	read_to_put	waiver	a bounded file reader; its bytes are copied to the stick as they are
 rescue/src/app/plan.rs	read_plan	plan_stick	
 rescue/src/app/plan.rs	read_status	plan_stick	
 rescue/src/app/restlogin.rs	decode	repo_restore	a login's password in a rest-server's address, under Address::scrub (arm 4)

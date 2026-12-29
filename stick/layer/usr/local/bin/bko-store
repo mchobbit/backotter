@@ -18,7 +18,7 @@ snapshot is checked unless it is tagged bko-unchecked.
 
 Commands (each reads and writes only what it names; none writes a disk but
 `store-init`'s, `backups-txt`'s, `raw-stored`'s and `system-json`'s files, and
-`scan`'s read-only mounts):
+the read-only mounts of `scan`, with --mondo or without):
 
   system-json --dump F --install-id ID --out F [--hostname H] [--os-release F]
               [--kernel K] [--boot-mode M] [--repo-url U] [--repo-id ID]
@@ -117,17 +117,34 @@ Commands (each reads and writes only what it names; none writes a disk but
       unmount what scan left mounted under DIR (/run/bko-store), but the
       one holding PATH (the repository chosen); one line each, "released",
       "kept" or "busy" and the mount point; exit 1 if one stays mounted
+  scan --mondo [--base DIR] [--exclude-disk DISK]... [--json]
+      every Mondo Rescue medium on this computer's disks and in its drives (an
+      ISO file up to 4 folders down, a folder with a disc's content, a disc, an
+      ISO file written to a disk), as JSON (docs/design/
+      mondo-guided-interfaces.md, section 2), for bko-stick-mondo.  Each file
+      system that has one stays mounted, read-only, below DIR
+      (/run/bko-store/mondo), and each ISO file too; the others are let go.
+      What isn't looked at is named, with the reason.  DISK (the stick) is
+      left out, with all that is on it
+  release --mondo [--base DIR] [--keep PATH]...
+      unmount what scan --mondo left below DIR, the ISO files before the file
+      systems they are on, but each medium at PATH and the file system it is
+      on; its lines and exit status are release's
 """
 
 import calendar
+import errno
 import fcntl
+import gzip
 import hashlib
+import itertools
 import json
 import os
 import re
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 import uuid
 
@@ -1018,10 +1035,9 @@ def lsblk():
 SYS_BLOCK = "/sys/block"
 
 
-def loop_mounts(nodes):
-    """{device: mount points} of the devices a loop device shows whole, as
-    RO_OPTS mounts them: lsblk has those mounts at the loop device alone."""
-    at = {}
+def whole_loops(nodes):
+    """(node, the device or file) of each loop device that shows one whole, as
+    RO_OPTS mounts them."""
     for n in nodes:
         if n.get("type") != "loop":
             continue
@@ -1034,7 +1050,15 @@ def loop_mounts(nodes):
         except OSError:
             continue
         if whole:
-            at.setdefault(back, []).extend(n.get("mountpoints") or [])
+            yield n, back
+
+
+def loop_mounts(nodes):
+    """{device: mount points} of the devices a loop device shows whole: lsblk
+    has those mounts at the loop device alone."""
+    at = {}
+    for n, back in whole_loops(nodes):
+        at.setdefault(back, []).extend(n.get("mountpoints") or [])
     return at
 
 
@@ -1076,21 +1100,34 @@ def uuid_sub(n):
     return v if v and not any(c.isspace() for c in v) else None
 
 
-def mountinfo():
-    """/proc/self/mountinfo's mounts: (target, the mount's options, its
-    filesystem's options), the target's escapes undone."""
+MOUNTINFO = "/proc/self/mountinfo"
+
+
+def mount_table():
+    """Each mount of this process, as MOUNTINFO has them, a later one at the
+    same place after an earlier one: the target, the part of its filesystem
+    that it shows (root), major:minor, the source, the mount's options and its
+    filesystem's.  The kernel's escapes are undone."""
+    def plain(s):
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
     out = []
-    with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+    with open(MOUNTINFO, encoding="utf-8", errors="surrogateescape") as f:
         for line in f:
             w = line.split()
             if len(w) <= 4:
                 continue
-            target = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), w[4])
-            opts = w[5].split(",") if len(w) > 5 else []
-            sep = w.index("-", 6) if "-" in w[6:] else None
-            sopts = w[sep + 3].split(",") if sep is not None and len(w) > sep + 3 else []
-            out.append((target, opts, sopts))
+            sep = w.index("-", 6) if "-" in w[6:] else len(w)
+            out.append({"target": plain(w[4]), "root": plain(w[3]), "majmin": w[2],
+                        "source": plain(w[sep + 2]) if len(w) > sep + 2 else "",
+                        "opts": w[5].split(",") if len(w) > 5 else [],
+                        "fs_opts": w[sep + 3].split(",") if len(w) > sep + 3 else []})
     return out
+
+
+def mountinfo():
+    """mount_table's mounts: (target, the mount's options, its filesystem's
+    options)."""
+    return [(m["target"], m["opts"], m["fs_opts"]) for m in mount_table()]
 
 
 def mount_ro(mnt):
@@ -1277,7 +1314,543 @@ def release(base, keep=None):
     return done
 
 
+# ---- Mondo Rescue media: scan --mondo, release --mondo ----------------------------------
+#
+# docs/design/mondo-guided.md, "Finding the backup"; the document:
+# docs/design/mondo-guided-interfaces.md, section 2.  It finds media and judges
+# none: which of them make a backup is bko-mondo-guide's to say.
+
+FORMAT_MONDO = "bko-store-mondo"
+# Below SCAN_ROOT, so that another scan takes these mounts for foreign ones, and
+# in a folder more (fs/, iso/) than its release looks into.
+MONDO_ROOT = SCAN_ROOT + "/mondo"
+MONDO_KINDS = KINDS | {"rom"}
+MONDO_OPTS = dict(
+    RO_OPTS,
+    iso9660="ro", udf="ro",
+    # DECISION(mondo-fat-utf8): the search for Mondo backups mounts FAT with utf8, so that names in
+    # any script can be opened. Alternative: the kernel's default, which shows them as question
+    # marks. Default, not asked.
+    vfat="ro,utf8",
+    # DECISION(mondo-ntfs-loop): the search for Mondo backups mounts NTFS through a read-only loop
+    # device, so that no driver can repair or replay anything on it. Alternative: ro alone, as scan
+    # does. Default, not asked.
+    ntfs="ro,loop", ntfs3="ro,loop")
+SAFE = ",nodev,nosuid,noexec"
+DISC_FS = ("iso9660", "udf")
+ISO_DEPTH = 4                # folders below the top one
+ISO_FILES_MAX = 200          # a file system
+MONDO_SMALL_MAX = 4096       # as bko-mondo has it (media.rs SMALL_MAX)
+MONDO_CFG_MAX = 1 << 20
+MONDO_RECORDS_MAX = 256 << 20
+CANT_READ = "BackOtter can't read this kind of file system"
+
+
+def told(argv):
+    """(exit status, what it said) of ARGV, in English."""
+    try:
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                           env=dict(os.environ, LC_ALL="C"))
+    except OSError as e:
+        return 127, "%s: %s" % (argv[0], e.strerror)
+    return r.returncode, r.stdout
+
+
+def mount_said(text, mnt):
+    """mount's own reason, one line, without the places that it names."""
+    line = next((l for l in (text or "").splitlines() if l.strip()), "")
+    line = line.removeprefix("mount: ").removeprefix(mnt + ": ")
+    return clean(re.split(r" (?:on|for) /", line)[0].rstrip("."), 200) or "mount failed"
+
+
+def let_go(mnt):
+    """Unmount MNT and take its folder away; None, or why it is still there."""
+    rc, text = told(["umount", mnt])
+    if rc != 0:
+        return clean(text, 200) or "umount failed"
+    try:
+        os.rmdir(mnt)
+    except OSError:
+        pass
+    return None
+
+
+def open_beneath(top, rel):
+    """A descriptor of the regular file TOP/REL, through no symbolic link below
+    TOP; None where there is no such file."""
+    fd = os.open(top, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    *dirs, name = rel.split("/")
+    try:
+        for part in [(d, os.O_DIRECTORY) for d in dirs] + [(name, os.O_NONBLOCK)]:
+            up, fd = fd, os.open(part[0], os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | part[1], dir_fd=fd)
+            os.close(up)
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENXIO):
+            return None
+        raise
+    if stat.S_ISREG(os.fstat(fd).st_mode):
+        return fd
+    os.close(fd)
+    return None
+
+
+def small_file(top, rel, most):
+    """The bytes of TOP/REL (open_beneath); None without one, or with one
+    longer than MOST."""
+    fd = open_beneath(top, rel)
+    if fd is None:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        b = f.read(most + 1)
+    return b if len(b) <= most else None
+
+
+class Capped:
+    """F, which ends with an error after LEFT bytes: what a packed file may
+    unpack to."""
+
+    def __init__(self, f, left):
+        self.f, self.left = f, left
+
+    def read(self, n=-1):
+        b = self.f.read(min(n, self.left + 1) if n >= 0 else self.left + 1)
+        self.left -= len(b)
+        if self.left < 0:
+            raise ValueError("it unpacks to too much")
+        return b
+
+
+def mondo_made(fd):
+    """mondorestore.cfg's datestamp, in the images/all.tar.gz that FD is; None
+    with any fault: it is only shown."""
+    try:
+        with os.fdopen(fd, "rb") as raw, gzip.GzipFile(fileobj=raw) as gz, \
+                tarfile.open(fileobj=Capped(gz, MONDO_RECORDS_MAX), mode="r|") as tar:
+            for m in tar:
+                tar.members = []    # it keeps each one otherwise
+                if os.path.normpath(m.name) != "tmp/mondorestore.cfg" or not m.isreg():
+                    continue
+                for line in tar.extractfile(m).read(MONDO_CFG_MAX).splitlines():
+                    if line.startswith(b"datestamp "):
+                        return line[len(b"datestamp "):].strip().decode("utf-8", "surrogateescape") or None
+                return None
+    except Exception:  # noqa: BLE001  (tarfile's, zlib's, a disk's: all one here)
+        pass
+    return None
+
+
+def mondo_medium(top):
+    """What the Mondo medium at TOP says of itself; None when it is none.  An
+    OSError: archives/THIS-CD-NUMBER is there, or may be, and can't be read."""
+    def text(rel, line=False):
+        try:
+            b = small_file(top, rel, MONDO_SMALL_MAX) or b""
+        except OSError:
+            return None
+        b = (b.splitlines() or [b""])[0][:255] if line else b
+        return b.strip().decode("utf-8", "surrogateescape") or None
+    # As bko-mondo reads it (media.rs discs, parse): digits alone, within white space.
+    b = (small_file(top, "archives/THIS-CD-NUMBER", MONDO_SMALL_MAX) or b"").strip(b" \t\n\r\x0c")
+    if not re.fullmatch(rb"[0-9]+", b) or not 0 < int(b) < 1 << 32:
+        return None
+    try:
+        fd, records = open_beneath(top, "images/all.tar.gz"), True
+    except OSError:
+        fd = None
+    else:
+        records = fd is not None
+    return {"number": int(b), "last": not os.path.lexists(os.path.join(top, "archives", "NOT-THE-LAST")),
+            "serial": text("archives/SERIAL-STRING"), "hostname": text("HOSTNAME", line=True),
+            "made": None if fd is None else mondo_made(fd), "records": records}
+
+
+def mondo_look(top, mounts):
+    """What the file system at TOP has, the higher folders first, each folder's
+    in the order of their names: ("medium", folder, what it says), ("iso",
+    path, its lstat), ("bad", path, why).  Paths are from TOP: "" is TOP
+    itself, then "/a/b".  No symbolic link is followed, and no folder of
+    MOUNTS (another file system's) is entered; a btrfs subvolume is."""
+    level = [""]
+    for _ in range(ISO_DEPTH + 1):
+        below = []
+        for rel in level:
+            try:
+                m = mondo_medium(top + rel)
+            except OSError as e:
+                m = None
+                if e.errno != errno.ENOENT:
+                    yield "bad", rel or "/", e.strerror
+            if m:
+                yield "medium", rel, m
+                continue
+            try:
+                with os.scandir(top + rel) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except OSError as e:
+                if e.errno != errno.ENOENT:
+                    yield "bad", rel or "/", e.strerror
+                continue
+            for e in entries:
+                path = rel + "/" + e.name
+                try:
+                    if e.is_dir(follow_symlinks=False):
+                        if top + path not in mounts:
+                            below.append(path)
+                    elif e.name.lower().endswith(".iso") and e.is_file(follow_symlinks=False):
+                        yield "iso", path, os.lstat(top + path)
+                except OSError as err:
+                    if err.errno != errno.ENOENT:
+                        yield "bad", path, err.strerror
+        level = below
+
+
+class Tree:
+    """lsblk's devices, each once, by the kernel's name, with what each is on."""
+
+    def __init__(self, tops):
+        self.nodes, self.up = {}, {}
+
+        def walk(nodes, above):
+            for n in nodes:
+                k = n.get("kname") or n.get("name")
+                if not k:
+                    continue
+                self.nodes.setdefault(k, n)
+                self.up.setdefault(k, set()).update({above} - {None})
+                walk(n.get("children") or [], k)
+        walk(tops, None)
+        # What lsblk shows under one of its devices only, sysfs has under each.
+        for k in self.nodes:
+            try:
+                names = os.listdir(os.path.join(SYS_BLOCK, os.path.basename(k), "slaves"))
+            except OSError:
+                continue
+            self.up[k] |= {"/dev/" + x for x in names} & set(self.nodes)
+        self.used = set().union(*self.up.values())
+
+    def under(self, k):
+        """K and every device below it, down to the disks."""
+        got, todo = set(), [k]
+        while todo:
+            x = todo.pop()
+            if x not in got:
+                got.add(x)
+                todo += self.up.get(x, ())
+        return got
+
+    def disks(self, *ks):
+        """The disks that KS are on, in lsblk's order."""
+        on = set().union(*map(self.under, ks))
+        return [k for k in self.nodes if k in on and not self.up[k]]
+
+    def find(self, name):
+        """The device that NAME (sdb, /dev/sdb, a link to it) means; None
+        without one."""
+        name = os.path.realpath(name if name.startswith("/") else "/dev/" + name)
+        return next((k for k, n in self.nodes.items() if name in (k, n.get("name"))), None)
+
+
+def not_opened(n, tree, k):
+    """(code, why) of a device whose content no mount can show as it is, or
+    None: a container that nothing has opened, a file system not known here.
+    An opened one gives ("", "")."""
+    fs, opened = n["fstype"], k in tree.used
+    if fs in ("crypto_LUKS", "BitLocker"):
+        return ("", "") if opened else ("encrypted", "encrypted, not looked at")
+    if fs in ("LVM2_member", "LVM1_member"):
+        return ("", "") if opened else ("lvm", "part of an LVM group that isn't active, not looked at")
+    if fs.endswith("_raid_member"):
+        return ("", "") if opened else ("raid", "part of a RAID array that isn't active, not looked at")
+    if fs == "zfs_member":
+        return "zfs", "part of a ZFS pool, not looked at"
+    if n.get("type") not in MONDO_KINDS:
+        return "type", "on a device of a kind that isn't looked at (%s)" % clean(n.get("type"), 40)
+    if fs not in MONDO_OPTS:
+        return "type", CANT_READ
+    return None
+
+
+def bound(names, mnt, base):
+    """Show at MNT, read-only, a mount that someone has of one of the devices
+    NAMES.  None: there is no such mount; else "" or why it couldn't be."""
+    table = mount_table()
+    at = [m for m in table if os.path.realpath(m["source"]) in names
+          and not (m["target"] + "/").startswith((SCAN_ROOT + "/", base + "/"))]
+    # One of the whole file system before one of a part of it (a btrfs
+    # subvolume, a bind of a folder).
+    at.sort(key=lambda m: (m["root"] != "/", len(m["root"])))
+    why = None
+    for m in at:
+        rc, text = told(["mount", "--bind", m["target"], mnt])
+        if rc != 0:
+            why = mount_said(text, mnt)
+            continue
+        rc, text = told(["mount", "-o", "remount,bind,ro" + SAFE, mnt])
+        now = [x for x in mount_table() if x["target"] == mnt][-1:]
+        if rc != 0:
+            why = mount_said(text, mnt)
+        # Another file system may be mounted over that place, or over one above it.
+        elif not now or (now[0]["majmin"], now[0]["root"]) != (m["majmin"], m["root"]):
+            why = "it is mounted, but another mount hides it"
+        elif "ro" not in now[0]["opts"]:
+            why = "its mount couldn't be shown read-only"
+        else:
+            return ""
+        told(["umount", mnt])
+    return why
+
+
+def new_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def scan_mondo(base, exclude=()):
+    """The media on every file system that can be looked at, as a document.
+    What holds one stays mounted (fs/NAME, iso/N, below BASE)."""
+    base = os.path.realpath(base)
+    for what, top, why in release_mondo(base):
+        if what == "busy":
+            die("%s, which an earlier search mounted, is still in use: %s" % (top, why))
+    try:
+        # scan's own folder first, as private as scan makes it.
+        for d in [SCAN_ROOT] * base.startswith(SCAN_ROOT + "/") + [base]:
+            new_dir(d)
+        return search_mondo(base, exclude)
+    except BaseException:
+        release_mondo(base)
+        raise
+
+
+def search_mondo(base, exclude):
+    tops = lsblk()
+    tree = Tree(tops)
+    looked, passed, limits, bad, media = [], [], [], [], []
+    out = set()
+    for x in exclude:
+        k = tree.find(x)
+        if k is None:
+            sys.stderr.write("bko-store: --exclude-disk %s: there is no such disk now\n" % x)
+        else:
+            out |= {k, *tree.disks(k)}
+    drives = {k for k, n in tree.nodes.items() if n.get("type") == "rom"}
+    if os.path.isdir(SYS_BLOCK):
+        drives |= {"/dev/" + x for x in os.listdir(SYS_BLOCK) if re.fullmatch(r"sr\d+", x)}
+    for k in tree.disks(*tree.nodes):
+        # Loop devices show what is looked at anyway.  The others that aren't
+        # real are made in memory, or by a program (bko-stick-lib real_disk).
+        if tree.nodes[k].get("type") == "loop" or not os.path.exists(os.path.join(SYS_BLOCK, os.path.basename(k), "device")):
+            out.add(k)
+
+    def left_out(k):
+        return bool(tree.under(k) & out)
+    loops = {}
+    for n, back in whole_loops(tree.nodes.values()):
+        loops.setdefault(os.path.realpath(back), set()).add(n.get("name"))
+
+    def entry(k, disks):
+        n = tree.nodes[k]
+        return {"device": k, "fstype": n["fstype"], "label": n.get("label") or None,
+                "size_bytes": None if n.get("size") is None else int(n["size"]), "disks": disks}
+
+    def pass_over(k, disks, code, why):
+        passed.append(dict(entry(k, disks), code=code, why=why))
+    # A seed after the btrfs built on it, as in scan.
+    order = sorted((k for k, n in tree.nodes.items() if n.get("fstype") and not left_out(k)),
+                   key=lambda k: tree.nodes[k]["fstype"] == "btrfs" and seeding(k))
+    btrfs, seeds, subs = {}, set(), {}
+
+    def sub(k):
+        if k not in subs:
+            subs[k] = uuid_sub(tree.nodes[k])
+        return subs[k]
+    for k in order:
+        n = tree.nodes[k]
+        fs, u, same = n["fstype"], n.get("uuid") or None, {k}
+        if fs in ("swap", "swsuspend"):
+            continue
+        no = not_opened(n, tree, k)
+        if no is not None:
+            if no[0]:
+                pass_over(k, tree.disks(k), *no)
+            continue
+        if u and fs in DISC_FS:
+            # An ISO file written to a disk has a partition table in it, whose
+            # first partition can start where the disk does.
+            twins = {x for x in tree.nodes if tree.nodes[x].get("uuid") == u and tree.nodes[x].get("fstype") == fs}
+            if (tree.under(k) - {k}) & twins:
+                continue
+            same |= {x for x in twins if k in tree.under(x)}
+        if u and fs == "btrfs":
+            if u in seeds:
+                continue
+            if u in btrfs:
+                a, b = sub(btrfs[u]), sub(k)
+                if a and a == b:
+                    pass_over(k, tree.disks(k), "copy", "a copy of the file system on %s" % btrfs[u])
+                continue
+            # Its copies' disks too: they hold the same media.
+            same |= {x for x, m in tree.nodes.items() if m.get("fstype") == "btrfs" and m.get("uuid") == u}
+            hidden = sorted(x for x in same if left_out(x))
+            if hidden:
+                pass_over(k, tree.disks(k), "copy", "the same file system as on %s, which isn't looked at" % hidden[0])
+                continue
+            btrfs[u] = k
+        sys.stderr.write("bko-store: looking at %s\n" % k)
+        sys.stderr.flush()
+        mnt = new_dir(os.path.join(new_dir(os.path.join(base, "fs")), os.path.basename(k)))
+        names = {x for y in same for x in (y, os.path.realpath(y), os.path.realpath(tree.nodes[y].get("name") or y))}
+        names |= set().union(*(loops.get(x, set()) for x in names))
+        why, how = bound(names, mnt, base), "bind"
+        if why is None:
+            how = "mount"
+            rc, text = told(["mount", "-t", fs, "-o", MONDO_OPTS[fs] + SAFE, k, mnt])
+            why = mount_said(text, mnt) if rc != 0 else ""
+        if why:
+            os.rmdir(mnt)
+            no_driver = "unknown filesystem type" in why
+            pass_over(k, tree.disks(*same), "no_driver" if no_driver else "mount_failed", CANT_READ if no_driver else why)
+            continue
+        if fs == "btrfs" and u:
+            # The disks it has by the kernel's own list, a seed's among them.
+            d = os.path.join(SYS_BTRFS, u, "devices")
+            same |= {"/dev/" + x for x in (os.listdir(d) if os.path.isdir(d) else [])} & set(tree.nodes)
+        disks = tree.disks(*same)
+        found, isos = [], 0
+        for what, path, more in mondo_look(mnt, set(mountinfo_targets())):
+            if what == "bad":
+                if not any(p["device"] == k for p in passed):
+                    pass_over(k, disks, "read_failed", "%s can't be read: %s" % (clean(path, 200), more))
+                continue
+            m = {"kind": "folder", "device": k, "fstype": fs, "label": n.get("label") or None, "disks": disks,
+                 "folder": None, "name": None, "size_bytes": None, "mtime_ns": None,
+                 "mounted_at": mnt + path, "fs_mounted_at": mnt, "loop": None}
+            if path:
+                up, m["name"] = os.path.split(path)
+                m["folder"] = up
+            elif fs in DISC_FS:
+                m["kind"] = "disc" if n.get("type") == "rom" else "written"
+            if what == "iso":
+                if isos == ISO_FILES_MAX:
+                    if not any(x["device"] == k for x in limits):
+                        limits.append({"device": k, "what": "iso_files", "max": ISO_FILES_MAX})
+                    continue
+                isos += 1
+                # The first number that nothing is mounted at.
+                there = set(mountinfo_targets())
+                at = next(a for a in (os.path.join(base, "iso", str(i)) for i in itertools.count()) if a not in there)
+                says, why = open_iso(mnt + path, at)
+                if why:
+                    bad.append({"device": k, "path": path, "why": why})
+                if not says:
+                    continue
+                loop = [x["source"] for x in mount_table() if x["target"] == at][-1:]
+                m.update(kind="iso_file", size_bytes=more.st_size, mtime_ns=more.st_mtime_ns, mounted_at=at,
+                         loop=loop[0] if loop and loop[0].startswith("/dev/loop") else None)
+                more = says
+            found.append(dict(m, **more))
+        if fs == "btrfs" and u and (found or how == "bind"):
+            seeds |= seeds_of(u, tree.nodes.values())
+        media += found
+        looked.append({**entry(k, disks), "uuid": u, "how": how, "iso_files": isos, "media": len(found)})
+        if not found:
+            why = let_go(mnt)
+            if why:
+                sys.stderr.write("bko-store: %s stays mounted: %s\n" % (mnt, why))
+    named = {d for x in looked + passed for d in x["disks"]}
+    return {"format": FORMAT_MONDO, "schema": SCHEMA, "base": base, "drives": len(drives),
+            "disks": [{"name": k, "type": n.get("type"), "model": n.get("model"), "serial": n.get("serial"),
+                       "size_bytes": None if n.get("size") is None else int(n["size"]), "tran": n.get("tran")}
+                      for k, n in tree.nodes.items() if k in named],
+            "looked_at": looked, "not_looked_at": passed, "limits": limits, "bad_isos": bad,
+            "media": [dict(id=i, **m) for i, m in enumerate(media)]}
+
+
+def open_iso(path, at):
+    """Mount the ISO file PATH at AT.  (What the medium in it says, or None
+    where it has none and isn't mounted any more; why it couldn't be looked
+    into, or None)."""
+    new_dir(os.path.dirname(at))
+    new_dir(at)
+    first = None
+    for t in DISC_FS:
+        rc, text = told(["mount", "-t", t, "-o", "ro,loop" + SAFE, path, at])
+        if rc == 0:
+            break
+        first = first or mount_said(text, at)
+    else:
+        os.rmdir(at)
+        return None, first
+    try:
+        says, why = mondo_medium(at), None
+    except OSError as e:
+        says, why = None, "archives/THIS-CD-NUMBER can't be read: %s" % e.strerror
+    if not says:
+        busy = let_go(at)
+        if busy:
+            sys.stderr.write("bko-store: %s stays mounted: %s\n" % (at, busy))
+    return says, why
+
+
+def release_mondo(base, keep=()):
+    """Unmount what scan_mondo left below BASE: the ISO files first, then the
+    file systems they are on.  A mount that holds one of KEEP stays, and the
+    file system of an ISO file that stays.  [(what, top, why)]."""
+    base = os.path.realpath(base)
+    keep = [os.path.realpath(k) for k in keep]
+    done = []
+    for sub in ("iso", "fs"):
+        d = os.path.join(base, sub)
+        for m in reversed([m for m in mount_table() if os.path.dirname(m["target"]) == d]):
+            top = m["target"]
+            if any((k + "/").startswith(top + "/") for k in keep):
+                done.append(("kept", top, ""))
+                back = read_text(os.path.join(SYS_BLOCK, os.path.basename(m["source"]), "loop", "backing_file"))
+                if sub == "iso" and back:
+                    keep.append(back.rstrip("\n"))
+                continue
+            why = let_go(top)
+            done.append(("busy", top, why) if why else ("released", top, ""))
+        # Folders that a stopped search left empty.
+        for x in [os.path.join(d, n) for n in (os.listdir(d) if os.path.isdir(d) else [])] + [d]:
+            try:
+                os.rmdir(x)
+            except OSError:
+                pass
+    try:
+        os.rmdir(base)
+    except OSError:
+        pass
+    return done
+
+
 # ---- the command line ---------------------------------------------------------------------
+
+def main_mondo(cmd, rest):
+    import argparse
+    ap = argparse.ArgumentParser(prog="bko-store %s --mondo" % cmd, allow_abbrev=False)
+    ap.add_argument("--mondo", action="store_true", required=True)
+    ap.add_argument("--base", default=MONDO_ROOT)
+    if cmd == "release":
+        ap.add_argument("--keep", action="append", default=[])
+        a = ap.parse_args(rest)
+        res = release_mondo(a.base, a.keep)
+        for what, top, why in res:
+            print("%s %s%s" % (what, top, ": " + why if why else ""))
+        return 1 if any(w == "busy" for w, _, _ in res) else 0
+    ap.add_argument("--exclude-disk", action="append", default=[])
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args(rest)
+    if not all(a.exclude_disk):
+        die("--exclude-disk: it is empty", 2)
+    try:
+        doc = scan_mondo(a.base, a.exclude_disk)
+    except (OSError, ValueError) as e:
+        die(str(e))
+    print(json.dumps(doc, indent=1))
+    return 0
+
 
 def main(argv):
     import argparse
@@ -1379,6 +1952,8 @@ def main(argv):
         layout_of(*rest)
     elif cmd == "machine-info" and len(rest) in (1, 2):
         print(json.dumps(machine_info(*rest)))
+    elif cmd in ("scan", "release") and "--mondo" in rest:
+        return main_mondo(cmd, rest)
     elif cmd == "scan":
         ap = argparse.ArgumentParser(prog="bko-store scan")
         ap.add_argument("--base", default="/run/bko-store")

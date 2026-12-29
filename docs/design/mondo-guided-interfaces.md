@@ -62,7 +62,7 @@ bko-store release --mondo [--base DIR] [--keep PATH]...
 | Option | Meaning |
 |---|---|
 | `--base DIR` | where it mounts.  Without it `/run/bko-store/mondo` |
-| `--exclude-disk DISK` | a disk that isn't looked at, by its node or name: the BackOtter stick.  May be given more than once |
+| `--exclude-disk DISK` | a disk that isn't looked at, by its node or name: the BackOtter stick.  May be given more than once.  A partition's name means its disk.  A name that no disk has now (the stick was pulled) is told on standard error, and is no fault |
 | `--keep PATH` | a medium's `mounted_at`: it stays mounted, and so does the file system it is on |
 | `--json` | taken and changes nothing, as for `scan` |
 
@@ -85,24 +85,29 @@ On standard error it writes one line for each file system as it starts on it,
 
 1. Everything an earlier search left below its base is released, as by `release --mondo`.
 2. `lsblk` as `scan` calls it, and the same walk.  Kinds: those of `KINDS`, and `rom`.
-3. **Excluded** are `--exclude-disk`'s disks with all that is on them, and what isn't a real disk
-   (`zram`, `ram`, `nbd`: no `/sys/block/NAME/device`), but for `loop` devices, which are passed
-   over too.
-4. Each file system once: a btrfs by its UUID, and a copy of one as `scan` does it.  A disk that has
-   an ISO 9660 itself and also a partition with the same UUID is looked at once, as the disk.
+3. **Excluded** are `--exclude-disk`'s disks, what isn't a real disk (`zram`, `ram`, `nbd`: no
+   `/sys/block/NAME/device`), and loop devices, each with all that is on them.  That includes a
+   volume that is only partly on such a disk.  They aren't in the document, with one exception: a
+   btrfs that is also on an excluded disk is in `not_looked_at`, as `copy`.
+4. Each file system once: a btrfs by its UUID, and a copy of one as `scan` does it.  A btrfs seed
+   counts as part of the btrfs built on it, if that one has a medium or was mounted already.  A
+   disk that has an ISO 9660 or UDF itself and also a partition with the same UUID is looked at
+   once, as the disk.
 5. Each is mounted at `BASE/fs/NAME` (`NAME`: the last part of the node), with the options below.  A
    file system that is mounted already, but not below `/run/bko-store`, is bound there:
    `mount --bind`, then `mount -o remount,bind,ro,nodev,nosuid,noexec`.  The search sees what that
-   mount shows.
+   mount shows.  With several such mounts it takes one of the whole file system before one of a part
+   of it.  If another mount hides it, that is `mount_failed`.
 6. It looks for media: the top folder, and folders up to 4 levels below it.  `/a/b/c/d/x.iso` is
    found, `/a/b/c/d/e/x.iso` isn't.  Folders in the order of their names, the higher ones first.  No
-   symbolic link is followed, and no other mount is entered.
+   symbolic link is followed, and no other mount is entered (a btrfs subvolume is).
    - a folder with a readable `archives/THIS-CD-NUMBER` is a medium.  What is below it isn't looked
      at;
    - each regular file whose name ends in `.iso`, in upper or lower case, is mounted at `BASE/iso/N`
      (N from 0) with `ro,loop,nodev,nosuid,noexec`, as `iso9660`, and if that fails as `udf`.
      Without `archives/THIS-CD-NUMBER` it is unmounted at once, and N is used again;
-   - after 200 such files on one file system it stops there, and says so in `limits`.
+   - after 200 such files on one file system it opens no more of them there, and says so in `limits`.
+     It still looks for folders that are media, which costs no mount.
 7. A file system without a medium is unmounted.
 
 | File system | Options, with `nodev,nosuid,noexec` |
@@ -117,8 +122,8 @@ On standard error it writes one line for each file system as it starts on it,
 
 `scan` without `--mondo` keeps `RO_OPTS` as it is.
 
-`archives/THIS-CD-NUMBER` is read as `bko-mondo` does: at most 64 KiB, not through a symbolic link,
-a whole number above 0 with white space around it taken off.  Otherwise it is no medium.
+`archives/THIS-CD-NUMBER` is read as `bko-mondo` does: at most 4 KiB, not through a symbolic link,
+a whole number from 1 to 4294967295 with white space around it taken off.  Otherwise it is no medium.
 
 ### The document
 
@@ -156,13 +161,13 @@ a whole number above 0 with white space around it taken off.  Otherwise it is no
 |---|---|
 | `drives` | how many optical drives the computer has, with or without a disc |
 | `disks` | each disk that is named anywhere in this document, once, as `lsblk` has it.  `type` is `disk` or `rom` |
-| `*.disks` | the nodes of **all** disks a file system is on: below LVM and RAID, and every member of a btrfs, as `bk_disks` in `bko-stick-restore` finds them |
+| `*.disks` | the nodes of **all** disks a file system is on: below LVM and RAID, and every member, seed and copy of a btrfs, as `bk_disks` in `bko-stick-restore` finds them |
 | `looked_at[].how` | `mount`, or `bind` for one that was mounted already |
 | `looked_at[].iso_files` | how many `.iso` files it opened |
-| `not_looked_at[].code` | `encrypted` (LUKS, BitLocker), `lvm` (a physical volume with no active volume), `raid` (a RAID member that isn't in an active array), `zfs`, `no_driver` (the kernel can't mount this type), `type` (a file system the search doesn't know), `copy` (a copy of a btrfs), `mount_failed`, `read_failed`.  Swap and what `lsblk` finds nothing on aren't listed |
+| `not_looked_at[].code` | `encrypted` (LUKS, BitLocker), `lvm` (a physical volume with no active volume), `raid` (a RAID member that isn't in an active array), `zfs`, `no_driver` (the kernel can't mount this type), `type` (a file system the search doesn't know), `copy` (a copy of a btrfs), `mount_failed`, `read_failed`.  Swap, what `lsblk` finds nothing on, and an opened container (its content is looked at) aren't listed.  With `read_failed` the file system is in `looked_at` too: a part of it couldn't be read, and the rest was looked at |
 | `not_looked_at[].why` | one line for the screen |
 | `limits[].what` | `iso_files` |
-| `bad_isos` | an `.iso` file that couldn't be mounted.  One that isn't Mondo's isn't listed |
+| `bad_isos` | an `.iso` file that couldn't be mounted, or whose `archives/THIS-CD-NUMBER` couldn't be read.  One that isn't Mondo's isn't listed |
 
 Each of `media`:
 
@@ -178,7 +183,7 @@ Each of `media`:
 | `loop` | the loop device of the ISO file, else null |
 | `number` | of `archives/THIS-CD-NUMBER` |
 | `last` | true if there is no `archives/NOT-THE-LAST` |
-| `serial` | `archives/SERIAL-STRING` without white space at its ends (at most 4 KiB), null without one |
+| `serial` | `archives/SERIAL-STRING` without white space at its ends (at most 4 KiB), null without one.  This and the next two can have surrogates, as `name` |
 | `hostname` | the first line of `HOSTNAME` at the medium's top, at most 255 bytes, else null.  Mondo puts it on every medium |
 | `made` | `datestamp` in `tmp/mondorestore.cfg` of `images/all.tar.gz`, as it is written there, else null.  Only the first 256 MiB of what is packed in it are read.  Any fault gives null |
 | `records` | true if `images/all.tar.gz` is there |
@@ -793,12 +798,15 @@ proven by the unit tests.
 | | Test |
 |---|---|
 | It will find an ISO file up to 4 folders down, whatever its name, and a folder or disc with a medium's content | S |
+| It will name every medium it finds, with its disks, also one of a backup that isn't complete | S |
 | It won't find one deeper down, or behind a symbolic link | S |
 | It will say which file systems it didn't look at, and why | S |
 | It will stop after 200 ISO files on one file system, and say so | S |
 | It won't use a mount option other than those in section 2, and each has `ro` | S |
+| It won't leave a mount open that can be written through, also not one of a file system that someone else has mounted for writing | S |
+| It won't leave anything mounted if it stops with an error | S |
 | It won't change a byte on any disk | I |
-| It won't look at the disk that `--exclude-disk` names | S |
+| It won't look at the disk that `--exclude-disk` names, or at a volume that is partly on it | S |
 | It will name all disks under a medium, for LVM, RAID and a btrfs of several disks too | S |
 | It won't unmount what someone else mounted | S |
 | `release --mondo` will unmount the ISO files before the file systems, and keep the chosen ones | S |

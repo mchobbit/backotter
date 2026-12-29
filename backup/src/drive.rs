@@ -220,59 +220,117 @@ mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
 
-    struct Root(PathBuf);
+    /// The sysfs folders of the USB disk sdb and its partition sdb1.
+    const SDB: &str = "sys/devices/pci0000:00/usb2/2-1/host6/target6:0:0/6:0:0:0/block/sdb";
+    const SDB1: &str = "sys/devices/pci0000:00/usb2/2-1/host6/target6:0:0/6:0:0:0/block/sdb/sdb1";
 
-    impl Drop for Root {
+    /// A LUKS container's UUID, as a device-mapper UUID has it and dashed.
+    const HEX: &str = "5a5a5a5a000040008000000000000005";
+    const LUKS: &str = "5a5a5a5a-0000-4000-8000-000000000005";
+
+    /// A machine's `/`: a folder with ordinary files and links in it,
+    /// removed at the end.
+    struct Machine(PathBuf);
+
+    impl Drop for Machine {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn root(n: &str) -> Root {
-        let d = std::env::temp_dir().join(format!("bko-backup-drive-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        Root(d)
-    }
+    impl Machine {
+        /// An empty one; TEST is a name no other test uses.
+        fn new(test: &str) -> Self {
+            let name = format!("bko-backup-drive-{}-{test}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            Machine(root)
+        }
 
-    fn put(r: &Path, rel: &str, text: &str) {
-        let p = r.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, text).unwrap();
-    }
+        /// One with sdb (8:16), whose serial in sysfs is SYSFS, and its
+        /// partition sdb1 (8:17); udev has no record of them yet.
+        fn with_usb_disk(test: &str) -> Self {
+            let m = Machine::new(test);
+            m.device("sdb", SDB, "8:16");
+            m.put(&format!("{SDB}/device/serial"), "SYSFS\n");
+            m.device("sdb1", SDB1, "8:17");
+            m.put(&format!("{SDB1}/partition"), "1\n");
+            m
+        }
 
-    /// A USB disk sdb (serial WX12 by udev) with a partition sdb1 holding
-    /// the file system U, as sysfs and udev show them.
-    fn usb_disk(r: &Path, part_udev: &str, disk_udev: &str) {
-        let blk = "sys/devices/pci0000:00/usb2/2-1/host6/target6:0:0/6:0:0:0/block/sdb";
-        put(r, &format!("{blk}/dev"), "8:16\n");
-        put(r, &format!("{blk}/device/serial"), "SYSFS-SERIAL\n");
-        put(r, &format!("{blk}/sdb1/dev"), "8:17\n");
-        put(r, &format!("{blk}/sdb1/partition"), "1\n");
-        std::fs::create_dir_all(r.join("sys/class/block")).unwrap();
-        symlink(r.join(blk), r.join("sys/class/block/sdb")).unwrap();
-        symlink(
-            r.join(format!("{blk}/sdb1")),
-            r.join("sys/class/block/sdb1"),
-        )
-        .unwrap();
-        put(r, "dev/sdb1", "");
-        std::fs::create_dir_all(r.join("dev/disk/by-uuid")).unwrap();
-        symlink("../../sdb1", r.join("dev/disk/by-uuid/U")).unwrap();
-        put(r, "run/udev/data/b8:17", part_udev);
-        put(r, "run/udev/data/b8:16", disk_udev);
+        fn put(&self, rel: &str, text: impl AsRef<[u8]>) {
+            let file = self.0.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+
+        fn remove(&self, rel: &str) {
+            std::fs::remove_file(self.0.join(rel)).unwrap();
+        }
+
+        /// A link at REL to TO, also a path under the root.
+        fn link(&self, rel: &str, to: &str) {
+            let link = self.0.join(rel);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(self.0.join(to), link).unwrap();
+        }
+
+        /// The block device NAME, number DEVNO, its sysfs folder at FOLDER,
+        /// with a file system on it whose UUID is `on-NAME`.
+        fn device(&self, name: &str, folder: &str, devno: &str) {
+            self.put(&format!("{folder}/dev"), format!("{devno}\n"));
+            self.link(&format!("sys/class/block/{name}"), folder);
+            self.put(&format!("dev/{name}"), "");
+            self.link(
+                &format!("dev/disk/by-uuid/on-{name}"),
+                &format!("dev/{name}"),
+            );
+        }
+
+        /// The mapped device or md array NAME on the devices BELOW;
+        /// `DM_UUID` is its `dm/uuid` ("": none).
+        fn stacked(&self, name: &str, dm_uuid: &str, below: &[&str]) {
+            // autorewritten
+            let folder = format!("sys/devices/virtual/block/{name}");
+            self.device(name, &folder, "253:9");
+            if !dm_uuid.is_empty() {
+                self.put(&format!("{folder}/dm/uuid"), format!("{dm_uuid}\n"));
+            }
+            for b in below {
+                self.link(
+                    &format!("{folder}/slaves/{b}"),
+                    &format!("sys/class/block/{b}"),
+                );
+            }
+        }
+
+        /// udev's record of the device DEVNO.
+        fn udev(&self, devno: &str, record: impl AsRef<[u8]>) {
+            self.put(&format!("run/udev/data/b{devno}"), record);
+        }
+
+        /// The facts of the file system on the device NAME.
+        fn facts(&self, name: &str) -> DriveFacts {
+            facts(&self.0, &format!("on-{name}"))
+        }
+
+        fn luks(&self, name: &str) -> Option<String> {
+            self.facts(name).luks_uuid
+        }
     }
 
     #[test]
     fn a_partition_on_a_usb_disk() {
-        let r = root("usb");
-        usb_disk(
-            &r.0,
+        // autorewritten
+        let m = Machine::with_usb_disk("usb");
+        m.udev(
+            "8:17",
             "S:disk/by-uuid/U\nE:ID_FS_LABEL=BKO_BACKUP\nE:ID_FS_LABEL_ENC=BKO\\x20BACKUP\nE:ID_FS_TYPE=ext4\nE:ID_SERIAL_SHORT=PART\n",
-            "E:ID_SERIAL_SHORT=WX12\nE:ID_BUS=usb\n",
         );
+        m.udev("8:16", "E:ID_SERIAL_SHORT=WX12\nE:ID_BUS=usb\n");
         assert_eq!(
-            facts(&r.0, "U"),
+            m.facts("sdb1"),
             DriveFacts {
                 label: Some("BKO BACKUP".into()),
                 serial: Some("WX12".into()),
@@ -280,194 +338,372 @@ mod tests {
                 luks_uuid: None,
             }
         );
-        // Not plugged in, or not a UUID: nothing.
-        assert_eq!(facts(&r.0, "V"), DriveFacts::default());
-        assert_eq!(facts(&r.0, "../sdb1"), DriveFacts::default());
-        assert_eq!(facts(&r.0, ""), DriveFacts::default());
     }
 
     #[test]
-    fn what_udev_doesnt_say_falls_back() {
-        // No ID_FS_LABEL_ENC: ID_FS_LABEL; no serial of the disk's in
-        // udev: the partition's, then sysfs's.
-        let r = root("fallback");
-        usb_disk(&r.0, "E:ID_FS_LABEL=backup\nE:ID_SERIAL_SHORT=PART\n", "");
-        let f = facts(&r.0, "U");
-        assert_eq!(
-            (f.label.as_deref(), f.serial.as_deref(), f.fstype),
-            (Some("backup"), Some("PART"), None)
-        );
-        let r = root("sysfs");
-        usb_disk(&r.0, "E:ID_FS_LABEL_ENC=caf\\xc3\\xa9\n", "");
-        let f = facts(&r.0, "U");
-        assert_eq!(
-            (f.label.as_deref(), f.serial.as_deref()),
-            (Some("caf\u{e9}"), Some("SYSFS-SERIAL"))
-        );
-        // No udev records at all, and no serial in sysfs: label and type
-        // null, the serial null.
-        let r = root("bare");
-        usb_disk(&r.0, "", "");
-        std::fs::remove_file(r.0.join("run/udev/data/b8:17")).unwrap();
-        let blk = "sys/devices/pci0000:00/usb2/2-1/host6/target6:0:0/6:0:0:0/block/sdb";
-        std::fs::remove_file(r.0.join(format!("{blk}/device/serial"))).unwrap();
-        assert_eq!(facts(&r.0, "U"), DriveFacts::default());
+    fn a_uuid_that_gives_no_facts() {
+        // autorewritten
+        let m = Machine::with_usb_disk("no-facts");
+        m.udev("8:17", "E:ID_FS_TYPE=ext4\n");
+        // Not plugged in; a link left behind, though sysfs still has its
+        // device; a device sysfs doesn't have.
+        m.device("sdc", "sys/devices/sdc", "8:17");
+        m.remove("dev/sdc");
+        m.put("dev/sdz", "");
+        m.link("dev/disk/by-uuid/unknown", "dev/sdz");
+        // No UUIDs, though each leads to a device: "" to the folder by-uuid
+        // itself, so there is one of that name.
+        m.link("dev/disk/by-uuid/.hidden", "dev/sdb1");
+        m.link("dev/disk/by-uuid/sub/U", "dev/sdb1");
+        m.device("by-uuid", "sys/devices/by-uuid", "8:17");
+        let absolute = m.0.join("dev/sdb1");
+        for uuid in [
+            "V",
+            "on-sdc",
+            "unknown",
+            "",
+            ".hidden",
+            "sub/U",
+            "../../sdb1",
+            absolute.to_str().unwrap(),
+        ] {
+            assert_eq!(facts(&m.0, uuid), DriveFacts::default(), "{uuid:?}");
+        }
+        // Devices without a number, though sysfs has the serial of one and
+        // the container of the other.
+        m.stacked("dm-0", &format!("CRYPT-LUKS2-{HEX}-usb"), &[]);
+        for (name, folder) in [("sdb1", SDB1), ("dm-0", "sys/class/block/dm-0")] {
+            m.remove(&format!("{folder}/dev"));
+            assert_eq!(m.facts(name), DriveFacts::default(), "{name}");
+        }
     }
 
     #[test]
-    fn a_whole_disk_or_a_mapped_device() {
-        // A file system on the whole disk: its own serial.  On dm-0 (no
-        // partition, no serial anywhere): none.
-        let r = root("whole");
-        put(&r.0, "sys/devices/virtual/block/dm-0/dev", "253:0\n");
-        put(&r.0, "sys/devices/pci/block/sdc/dev", "8:32\n");
-        std::fs::create_dir_all(r.0.join("sys/class/block")).unwrap();
-        symlink(
-            r.0.join("sys/devices/virtual/block/dm-0"),
-            r.0.join("sys/class/block/dm-0"),
-        )
-        .unwrap();
-        symlink(
-            r.0.join("sys/devices/pci/block/sdc"),
-            r.0.join("sys/class/block/sdc"),
-        )
-        .unwrap();
-        put(&r.0, "dev/dm-0", "");
-        put(&r.0, "dev/sdc", "");
-        std::fs::create_dir_all(r.0.join("dev/disk/by-uuid")).unwrap();
-        symlink("../../dm-0", r.0.join("dev/disk/by-uuid/D")).unwrap();
-        symlink("../../sdc", r.0.join("dev/disk/by-uuid/W")).unwrap();
-        put(
-            &r.0,
-            "run/udev/data/b253:0",
-            "E:ID_FS_TYPE=xfs\nE:ID_FS_LABEL=crypt\n",
-        );
-        put(
-            &r.0,
-            "run/udev/data/b8:32",
-            "E:ID_FS_TYPE=exfat\nE:ID_SERIAL_SHORT=SC\n",
-        );
-        let f = facts(&r.0, "D");
-        assert_eq!(
-            (f.label.as_deref(), f.serial, f.fstype.as_deref()),
-            (Some("crypt"), None, Some("xfs"))
-        );
-        let f = facts(&r.0, "W");
-        assert_eq!(
-            (f.serial.as_deref(), f.fstype.as_deref()),
-            (Some("SC"), Some("exfat"))
-        );
-    }
-
-    /// The mapped device or md array NAME on the devices BELOW, as sysfs
-    /// and udev's link `on-NAME` show it; DM is its `dm/uuid` ("": none).
-    fn stacked(r: &Path, name: &str, dm: &str, below: &[&str]) {
-        let dev = r.join("sys/devices/virtual/block").join(name);
-        put(&dev, "dev", "253:9\n");
-        if !dm.is_empty() {
-            put(&dev, "dm/uuid", &format!("{dm}\n"));
+    fn the_label_is_the_unescaped_one_if_it_can_be() {
+        // autorewritten
+        let m = Machine::with_usb_disk("label");
+        for (record, label) in [
+            (
+                "E:ID_FS_LABEL=a_b\nE:ID_FS_LABEL_ENC=a\\x20b\n",
+                Some("a b"),
+            ),
+            ("E:ID_FS_LABEL_ENC=caf\\xc3\\xa9\n", Some("caf\u{e9}")),
+            // Kept as it is, the spaces at its ends too.
+            ("E:ID_FS_LABEL_ENC=\\x20a\\x20\\x20b\\x20\n", Some(" a  b ")),
+            ("E:ID_FS_LABEL=backup\n", Some("backup")),
+            ("E:ID_FS_LABEL=a\\x20b\n", Some("a\\x20b")),
+            // One that can't be a label.
+            ("E:ID_FS_LABEL=a_\nE:ID_FS_LABEL_ENC=a\\xff\n", Some("a_")),
+            ("E:ID_FS_LABEL=a_\nE:ID_FS_LABEL_ENC=a\\x0a\n", Some("a_")),
+            ("E:ID_FS_LABEL=_\nE:ID_FS_LABEL_ENC=\\x20\n", Some("_")),
+            ("E:ID_FS_LABEL=_\nE:ID_FS_LABEL_ENC=\n", Some("_")),
+            ("E:ID_FS_TYPE=ext4\n", None),
+        ] {
+            m.udev("8:17", record);
+            assert_eq!(m.facts("sdb1").label.as_deref(), label, "{record:?}");
         }
-        std::fs::create_dir_all(dev.join("slaves")).unwrap();
-        for b in below {
-            symlink(
-                r.join("sys/class/block").join(b),
-                dev.join("slaves").join(b),
-            )
-            .unwrap();
-        }
-        symlink(&dev, r.join("sys/class/block").join(name)).unwrap();
-        put(r, &format!("dev/{name}"), "");
-        symlink(
-            format!("../../{name}"),
-            r.join(format!("dev/disk/by-uuid/on-{name}")),
-        )
-        .unwrap();
     }
 
     #[test]
-    fn the_luks_container_it_is_in() {
-        // QA 7: an encrypted drive, unlocked now, names the container a
-        // locked one shows, whatever is between it and the file system.
-        const HEX: &str = "5a5a5a5a000040008000000000000005";
-        const LUKS: &str = "5a5a5a5a-0000-4000-8000-000000000005";
-        let r = root("luks");
-        usb_disk(&r.0, "", "");
-        let of = |name: &str| facts(&r.0, &format!("on-{name}")).luks_uuid;
-        // LUKS2 on the partition, an LV inside it, a thin LV's stack.
-        stacked(
-            &r.0,
-            "dm-0",
-            &format!("CRYPT-LUKS2-{HEX}-luks-backup"),
-            &["sdb1"],
-        );
-        stacked(&r.0, "dm-1", "LVM-abcdef", &["dm-0"]);
-        stacked(&r.0, "dm-2", "LVM-abcdef-tpool", &["dm-1"]);
-        for name in ["dm-0", "dm-1", "dm-2"] {
-            assert_eq!(of(name).as_deref(), Some(LUKS), "{name}");
+    fn a_value_in_a_udev_record() {
+        // autorewritten
+        let m = Machine::with_usb_disk("record");
+        let fstype = || m.facts("sdb1").fstype;
+        assert_eq!(fstype(), None, "no record");
+        for (record, value) in [
+            ("E:ID_FS_TYPE=ext4", Some("ext4")),
+            ("E:ID_FS_TYPE=\t ext4 \r\nE:X=1\r\n", Some("ext4")),
+            ("E:ID_FS_TYPE=a=b c\n", Some("a=b c")),
+            // Of two, the first, whatever it holds.
+            ("E:ID_FS_TYPE=xfs\nE:ID_FS_TYPE=ext4\n", Some("xfs")),
+            ("E:ID_FS_TYPE= \nE:ID_FS_TYPE=ext4\n", None),
+            ("E:ID_FS_TYPE=a\tb\n", None),
+            ("E:ID_FS_TYPE=a\u{85}b\n", None),
+            ("", None),
+        ] {
+            m.udev("8:17", record);
+            assert_eq!(fstype().as_deref(), value, "{record:?}");
         }
-        // LUKS1 on the whole disk; LUKS2 the disk encrypts itself (OPAL).
-        stacked(&r.0, "dm-3", &format!("CRYPT-LUKS1-{HEX}-usb"), &["sdb"]);
-        assert_eq!(of("dm-3").as_deref(), Some(LUKS));
-        let opal = format!("CRYPT-LUKS2-OPAL-{HEX}-usb");
-        stacked(&r.0, "dm-7", &opal, &["sdb1"]);
-        assert_eq!(of("dm-7").as_deref(), Some(LUKS));
-        // A partition of an md array on one.
-        stacked(&r.0, "md0", "", &["dm-0"]);
-        put(&r.0, "sys/devices/virtual/block/md0/md0p1/partition", "1\n");
-        put(&r.0, "sys/devices/virtual/block/md0/md0p1/dev", "259:0\n");
-        symlink(
-            r.0.join("sys/devices/virtual/block/md0/md0p1"),
-            r.0.join("sys/class/block/md0p1"),
-        )
-        .unwrap();
-        put(&r.0, "dev/md0p1", "");
-        symlink("../../md0p1", r.0.join("dev/disk/by-uuid/on-md0p1")).unwrap();
-        assert_eq!(of("md0p1").as_deref(), Some(LUKS));
-        // One container in another: the one next to the disk, which is
-        // there before any is unlocked.
-        stacked(
-            &r.0,
-            "dm-4",
-            "CRYPT-LUKS2-00000000000040008000000000000006-inner",
-            &["dm-1"],
-        );
-        assert_eq!(of("dm-4").as_deref(), Some(LUKS));
-        // None: a plain partition, LVM alone, dm-crypt with no header.
-        assert_eq!(facts(&r.0, "U").luks_uuid, None);
-        stacked(&r.0, "dm-5", "LVM-abcdef", &["sdb1"]);
-        stacked(&r.0, "dm-6", "CRYPT-PLAIN-x", &["sdb1"]);
-        for name in ["dm-5", "dm-6"] {
-            assert_eq!(of(name), None, "{name}");
+        // Only a line of type E with the whole key counts.
+        for other in [
+            "S:ID_FS_TYPE=ext4\n",
+            "ID_FS_TYPE=ext4\n",
+            " E:ID_FS_TYPE=ext4\n",
+            "E:ID_FS_TYPE_X=ext4\n",
+            "E:MY_ID_FS_TYPE=ext4\n",
+            "E:ID_FS_TYPE\n",
+        ] {
+            m.udev("8:17", other);
+            assert_eq!(fstype(), None, "{other:?}");
+            m.udev("8:17", format!("{other}E:ID_FS_TYPE=xfs\n"));
+            assert_eq!(fstype().as_deref(), Some("xfs"), "after {other:?}");
         }
+        m.udev("8:17", b"E:ID_FS_TYPE=ext4\nE:X=\xff\n");
+        assert_eq!(fstype(), None, "not UTF-8");
+        // At most 1024 bytes, whatever is trimmed off.
+        let longest = "\u{e9}".repeat(512);
+        m.udev("8:17", format!("E:ID_FS_TYPE= {longest} \n"));
+        assert_eq!(fstype(), Some(longest.clone()));
+        m.udev("8:17", format!("E:ID_FS_TYPE={longest}x\n"));
+        assert_eq!(fstype(), None, "too long");
     }
 
     #[test]
     fn the_serial_lsblk_shows() {
-        // A USB bridge: SCSI's serial first, as lsblk's SERIAL; else the
-        // short one, else the long.
-        let r = root("scsi");
-        usb_disk(
-            &r.0,
-            "E:ID_FS_TYPE=ext4\n",
-            "E:ID_SERIAL=WD_Elements_25A3_575831\nE:ID_SERIAL_SHORT=575831\nE:ID_SCSI_SERIAL=WX12\n",
-        );
-        assert_eq!(facts(&r.0, "U").serial.as_deref(), Some("WX12"));
-        let r = root("long");
-        usb_disk(&r.0, "", "E:ID_SERIAL=WD_Elements_25A3_575831\n");
+        // autorewritten
+        const ALL: &str = "E:ID_SERIAL=long\nE:ID_SERIAL_SHORT=short\nE:ID_SCSI_SERIAL=scsi\n";
+        const PART: &str =
+            "E:ID_SERIAL=part-long\nE:ID_SERIAL_SHORT=part-short\nE:ID_SCSI_SERIAL=part-scsi\n";
+        let m = Machine::with_usb_disk("serial");
+        // Never looked at: a serial in the partition's own folder.
+        m.put(&format!("{SDB1}/device/serial"), "WRONG\n");
+        for (disk, part, serial) in [
+            // A USB bridge: SCSI's serial first, else the short one, else
+            // the long.
+            (ALL, PART, "scsi"),
+            ("E:ID_SERIAL=long\nE:ID_SERIAL_SHORT=short\n", PART, "short"),
+            ("E:ID_SERIAL=long\n", PART, "long"),
+            ("E:ID_SCSI_SERIAL=\nE:ID_SERIAL=long\n", PART, "long"),
+            ("E:ID_SCSI_SERIAL=a\tb\nE:ID_SERIAL=long\n", PART, "long"),
+            // None of the disk's in udev: the partition's, then sysfs's.
+            ("E:ID_BUS=usb\n", PART, "part-scsi"),
+            ("", "E:ID_SERIAL=part-long\n", "part-long"),
+            ("", "", "SYSFS"),
+        ] {
+            m.udev("8:16", disk);
+            m.udev("8:17", part);
+            let found = m.facts("sdb1").serial;
+            assert_eq!(found.as_deref(), Some(serial), "{disk:?} {part:?}");
+        }
+        // The file system on the whole disk: its own.
+        m.udev("8:16", ALL);
+        m.udev("8:17", PART);
+        assert_eq!(m.facts("sdb").serial.as_deref(), Some("scsi"));
+        // A disk with no number: the partition's record is still there.
+        m.remove(&format!("{SDB}/dev"));
+        assert_eq!(m.facts("sdb1").serial.as_deref(), Some("part-scsi"));
+    }
+
+    #[test]
+    fn a_serial_only_sysfs_has() {
+        // autorewritten
+        let m = Machine::with_usb_disk("sysfs");
+        let file = format!("{SDB}/device/serial");
+        for (text, serial) in [("  WD 12 \n", Some("WD 12")), (" \n", None), ("", None)] {
+            m.put(&file, text);
+            for name in ["sdb1", "sdb"] {
+                let found = m.facts(name).serial;
+                assert_eq!(found.as_deref(), serial, "{name} {text:?}");
+            }
+        }
+        m.put(&file, "WD\u{1}12\n");
+        assert_eq!(m.facts("sdb1").serial, None, "a control character");
+        // For a file system on the whole disk that isn't checked.
+        assert_eq!(m.facts("sdb").serial.as_deref(), Some("WD\u{1}12"));
+        // Of a whole disk, at most 1024 bytes; for a partition, any number.
+        let longest = "9".repeat(1024);
+        m.put(&file, format!("{longest}\n"));
+        assert_eq!(m.facts("sdb").serial, Some(longest.clone()));
+        m.put(&file, format!("{longest}9\n"));
+        assert_eq!(m.facts("sdb").serial, None, "too long");
+        assert_eq!(m.facts("sdb1").serial, Some(format!("{longest}9")));
+        // An eMMC's boot area is in the disk's folder, but no partition.
+        m.device("mmcblk0", "sys/devices/mmcblk0", "179:0");
+        m.put("sys/devices/mmcblk0/device/serial", "0x1234\n");
+        m.device("mmcblk0boot0", "sys/devices/mmcblk0/mmcblk0boot0", "179:8");
+        assert_eq!(m.facts("mmcblk0").serial.as_deref(), Some("0x1234"));
+        assert_eq!(m.facts("mmcblk0boot0").serial, None);
+        // No udev record and no serial in sysfs: nothing at all.
+        m.remove(&file);
+        assert_eq!(m.facts("sdb1"), DriveFacts::default());
+        assert_eq!(m.facts("sdb"), DriveFacts::default());
+    }
+
+    #[test]
+    fn a_mapped_device_names_no_disks_serial() {
+        // autorewritten
+        let m = Machine::with_usb_disk("mapped");
+        m.udev("8:16", "E:ID_SERIAL_SHORT=WX12\n");
+        m.udev("253:9", "E:ID_FS_TYPE=xfs\nE:ID_FS_LABEL=crypt\n");
+        m.stacked("dm-0", "LVM-abcdef", &["sdb1"]);
         assert_eq!(
-            facts(&r.0, "U").serial.as_deref(),
-            Some("WD_Elements_25A3_575831")
+            m.facts("dm-0"),
+            DriveFacts {
+                label: Some("crypt".into()),
+                fstype: Some("xfs".into()),
+                ..DriveFacts::default()
+            }
         );
-        assert_eq!(lsblk_type("ntfs3"), "ntfs");
-        assert_eq!(lsblk_type("msdos"), "vfat");
-        assert_eq!(lsblk_type("ext4"), "ext4");
+    }
+
+    #[test]
+    fn the_luks_container_it_is_in() {
+        // autorewritten
+        // QA 7: an encrypted drive, unlocked now, names the container a
+        // locked one shows, whatever is between it and the file system.
+        let m = Machine::with_usb_disk("luks");
+        // LUKS2 on the partition, an LV inside it, a thin LV's stack.
+        m.stacked("dm-0", &format!("CRYPT-LUKS2-{HEX}-luks-backup"), &["sdb1"]);
+        m.stacked("dm-1", "LVM-abcdef", &["dm-0"]);
+        m.stacked("dm-2", "LVM-abcdef-tpool", &["dm-1"]);
+        // LUKS1 on the whole disk.
+        m.stacked("dm-3", &format!("CRYPT-LUKS1-{HEX}-usb"), &["sdb"]);
+        // One container in another: the one next to the disk, which is
+        // there before any is unlocked.
+        let inner = "CRYPT-LUKS2-00000000000040008000000000000006-inner";
+        m.stacked("dm-4", inner, &["dm-1"]);
+        // A partition of an md array on one.
+        let md0p1 = "sys/devices/virtual/block/md0/md0p1";
+        m.stacked("md0", "", &["dm-0"]);
+        m.device("md0p1", md0p1, "259:0");
+        m.put(&format!("{md0p1}/partition"), "1\n");
+        // An array of which only the second disk is encrypted.
+        m.stacked("md1", "", &["sdb", "zz"]);
+        m.stacked("zz", &format!("CRYPT-LUKS2-{HEX}-zz"), &[]);
+        for name in ["dm-0", "dm-1", "dm-2", "dm-3", "dm-4", "md0p1", "md1"] {
+            assert_eq!(m.luks(name).as_deref(), Some(LUKS), "{name}");
+        }
+        // None: a plain partition, its disk, LVM alone, a device that is
+        // in the array's folder but no partition of it.
+        m.stacked("dm-5", "LVM-abcdef", &["sdb1"]);
+        m.device(
+            "md0boot0",
+            "sys/devices/virtual/block/md0/md0boot0",
+            "259:1",
+        );
+        for name in ["sdb1", "sdb", "dm-5", "md0boot0"] {
+            assert_eq!(m.luks(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_uuid_in_a_mappings_dm_uuid() {
+        // autorewritten
+        let m = Machine::new("dm-uuid");
+        m.stacked("dm-0", "", &[]);
+        let other = "0".repeat(32);
+        for (dm_uuid, luks) in [
+            (format!("CRYPT-LUKS2-{HEX}-usb"), Some(LUKS)),
+            (format!("CRYPT-LUKS2-{HEX}"), Some(LUKS)),
+            // A disk that encrypts itself.
+            (format!("CRYPT-LUKS2-OPAL-{HEX}-usb"), Some(LUKS)),
+            // A mapping whose own name looks like one.
+            (format!("CRYPT-LUKS2-{HEX}-{other}"), Some(LUKS)),
+            // As it is written.
+            (
+                format!("CRYPT-LUKS2-{}-usb", HEX.to_uppercase()),
+                Some("5A5A5A5A-0000-4000-8000-000000000005"),
+            ),
+            // dm-crypt with no header, and what isn't dm-crypt.
+            ("CRYPT-PLAIN-usb".into(), None),
+            (format!("CRYPT-PLAIN-{HEX}"), None),
+            (format!("LVM-{HEX}"), None),
+            (format!("part1-CRYPT-LUKS2-{HEX}-usb"), None),
+            // No UUID: a digit short, one too many, not hex.
+            (format!("CRYPT-LUKS2-{}-usb", &HEX[1..]), None),
+            (format!("CRYPT-LUKS2-{HEX}0-usb"), None),
+            (format!("CRYPT-LUKS2-{}g-usb", &HEX[1..]), None),
+        ] {
+            m.put("sys/class/block/dm-0/dm/uuid", format!("{dm_uuid}\n"));
+            assert_eq!(m.luks("dm-0").as_deref(), luks, "{dm_uuid}");
+        }
+    }
+
+    #[test]
+    fn of_two_containers_side_by_side_the_first_by_name() {
+        // autorewritten
+        // The folder may list them in any order; as text, dm-10 is before
+        // dm-2.
+        let m = Machine::new("side-by-side");
+        let names = ["dm-4", "dm-2", "dm-10", "dm-3", "dm-5"];
+        for (n, name) in names.iter().enumerate() {
+            m.stacked(name, &format!("CRYPT-LUKS2-{n:032}-{name}"), &[]);
+        }
+        m.stacked("md0", "", &names);
+        m.stacked("md1", "", &["dm-4", "dm-2", "dm-3", "dm-5"]);
+        let uuid = |n: usize| Some(format!("00000000-0000-0000-0000-{n:012}"));
+        assert_eq!(m.luks("md0"), uuid(2));
+        assert_eq!(m.luks("md1"), uuid(1));
+    }
+
+    #[test]
+    fn layers_without_end() {
+        // autorewritten
+        let m = Machine::new("layers");
+        // l0 on l1 on l2 ... on the container l17: 16 layers under a
+        // device are looked at.
+        for n in 0..17 {
+            m.stacked(&format!("l{n}"), "", &[&format!("l{}", n + 1)]);
+        }
+        m.stacked("l17", &format!("CRYPT-LUKS2-{HEX}-deep"), &[]);
+        assert_eq!(m.luks("l1").as_deref(), Some(LUKS));
+        assert_eq!(m.luks("l0"), None);
+        // Two on each other.
+        m.stacked("a", "", &["b"]);
+        m.stacked("b", "LVM-abcdef", &["a"]);
+        assert_eq!(m.luks("a"), None);
+        m.stacked("c", "", &["d"]);
+        m.stacked("d", &format!("CRYPT-LUKS2-{HEX}-loop"), &["c"]);
+        assert_eq!(m.luks("c").as_deref(), Some(LUKS));
+    }
+
+    #[test]
+    fn types_by_lsblks_names() {
+        // autorewritten
+        for (t, name) in [
+            ("ntfs3", "ntfs"),
+            ("msdos", "vfat"),
+            ("ntfs", "ntfs"),
+            ("vfat", "vfat"),
+            ("ext4", "ext4"),
+            // Odd ones stay as they are.
+            ("NTFS3", "NTFS3"),
+            ("ntfs-3g", "ntfs-3g"),
+            ("", ""),
+        ] {
+            assert_eq!(lsblk_type(t), name);
+        }
+        // `facts` gives udev's type as it is, not by that name.
+        let m = Machine::with_usb_disk("type");
+        m.udev("8:17", "E:ID_FS_TYPE=ntfs3\n");
+        assert_eq!(m.facts("sdb1").fstype.as_deref(), Some("ntfs3"));
     }
 
     #[test]
     fn escapes() {
-        assert_eq!(unescape("a\\x20b").as_deref(), Some("a b"));
-        assert_eq!(unescape("a\\x0ab"), None, "a control character");
-        assert_eq!(unescape("\\xff"), None, "not UTF-8");
-        assert_eq!(unescape("a\\xzz").as_deref(), Some("a\\xzz"));
+        // autorewritten
+        for (s, label) in [
+            ("backup", "backup"),
+            ("a\\x20b", "a b"),
+            ("\\x41", "A"),
+            ("\\x2f\\x2F", "//"),
+            ("caf\\xc3\\xa9 \u{e9}", "caf\u{e9} \u{e9}"),
+            // An escaped `\` starts no other escape.
+            ("\\x5cx20", "\\x20"),
+            ("\\\\x41", "\\A"),
+            // No escapes.
+            ("a\\xzz", "a\\xzz"),
+            ("a\\x2", "a\\x2"),
+            ("a\\x", "a\\x"),
+            ("a\\", "a\\"),
+            ("a\\n\\X41", "a\\n\\X41"),
+            ("\\x\u{e9}", "\\x\u{e9}"),
+            ("\\x\\x41", "\\xA"),
+        ] {
+            assert_eq!(unescape(s).as_deref(), Some(label), "{s:?}");
+        }
+        for (s, why) in [
+            ("", "empty"),
+            ("\\x20 ", "blank"),
+            ("a\\x0ab", "a control character"),
+            ("a\\x7f", "a control character"),
+            ("a\\xc2\\x85", "a control character of two bytes"),
+            ("a\tb", "a control character, not escaped"),
+            ("\\x+5", "taken for the control character 5"),
+            ("\\xff", "not UTF-8"),
+            ("a\\xc3", "half a character"),
+        ] {
+            assert_eq!(unescape(s), None, "{why}");
+        }
     }
 }

@@ -1014,124 +1014,157 @@ fn lost_names(work: &Work<'_>) -> BTreeSet<String> {
 /// file system it goes into.  A snap binds a few dictionaries.
 const MANY: u64 = 1000;
 
-/// What it leads to where they don't.
-const HALFWAY: &str = "if they don't fit there, the restore stops halfway";
+/// What was mounted, and where.
+type Pair<'a> = (&'a str, &'a str);
 
-/// What was mounted and `load` doesn't mount, each with its mount point.
+/// What was mounted and `load` doesn't mount, where the backup has files from there.
 #[derive(Default)]
 struct Unmounted<'a> {
     /// Disks and volumes that fstab doesn't have.
-    by_hand: BTreeSet<(&'a str, &'a str)>,
+    by_hand: BTreeSet<Pair<'a>>,
     /// What has another place in the layout, or is bound by fstab.
-    again: BTreeSet<(&'a str, &'a str)>,
-    shares: BTreeSet<(&'a str, &'a str)>,
+    again: BTreeSet<Pair<'a>>,
+    shares: BTreeSet<Pair<'a>>,
 }
 
 impl<'a> Unmounted<'a> {
     /// All that no line of FSTAB, the layout's, brings back.
     fn of(work: &Work<'a>, fstab: &[Value]) -> Self {
-        const NOT: [&str; 3] = ["loop", "sr", "fuse"];
-        // With one more `/` it is a volume: `/dev/srv/home`.
-        let disk = |d: &str| {
-            let name = d.strip_prefix("/dev/");
-            name.is_some_and(|n| n.contains('/') || !NOT.iter().any(|x| n.starts_with(x)))
-        };
+        // autorewritten
         let facts = work.facts;
-        let lines = || facts.fstab.here().into_iter().flatten();
-        let bound = lines().filter(|l| option(l, "bind") || option(l, "rbind"));
-        let resolved = fstab.iter().filter(|l| l.get_str("resolves_to").is_some());
-        let mut listed: BTreeSet<&str> = resolved.filter_map(|l| l.get_str("file")).collect();
-        listed.extend(bound.clone().map(|l| l.file.as_str()));
-        for t in &work.trees {
-            let own = t.by_hand.iter().chain(t.through.keys());
-            listed.extend(own.map(|at| &at[..]));
-        }
-
+        let has_files = |at: &str| at.starts_with('/') && refuse::files_at(facts, at) > 0;
+        let settled = settled_places(work, fstab);
         let rows = facts.mountlist.here().into_iter().flatten();
-        let rows = rows.map(|r| (r.device.as_str(), r.mount.as_str(), r.format.as_str()));
+        let rows = rows.map(|r| (&*r.device, &*r.mount, &*r.format));
         let mounts = || facts.mounts.here().into_iter().flatten();
-        let all = mounts().map(|m| (m.source.as_str(), m.target.as_str(), m.fstype.as_str()));
+        let logged = mounts().map(|m| (&*m.source, &*m.target, &*m.fstype));
         let df = facts.df.here().into_iter().flatten();
-        let all = all.chain(df.map(|d| (d.device.as_str(), d.target.as_str(), d.kind.as_str())));
-        let seen: BTreeSet<_> = all.clone().map(|(d, at, _)| (d, at)).collect();
-        // One that was hidden has no files, and one that has all that there is of a subvolume
-        // is told of with that.
-        let told = |d: &str, at: &str| {
-            let name = work.device(d);
-            let tree = work.trees.iter().find(|t| Some(&t.device) == name.as_ref());
-            let hidden = |t: &btrfs::Tree| t.hidden.iter().any(|(h, _)| h == at);
-            tree.is_some_and(|t| {
-                t.only.contains(btrfs::trim(at)) || (hidden(t) && !t.shown.contains_key(at))
-            })
-        };
-        // At the place it has in the layout too: `mount --bind`, as snaps do it.
-        let twice = |d: &str, at: &str| {
-            let Some(name) = work.device(d) else {
-                return false;
-            };
-            // Another place of a btrfs can have other files.
-            if let Some(t) = work.trees.iter().find(|t| t.device == name) {
-                return t.twice.contains_key(btrfs::trim(at));
-            }
-            let own = work.contents.get(&name).and_then(|c| c.mount.as_deref());
-            own.is_some_and(|m| m != at && seen.contains(&(d, m)))
-        };
+        let logged = logged.chain(df.map(|d| (&*d.device, &*d.target, &*d.kind)));
+        let seen: BTreeSet<Pair<'_>> = logged.clone().map(|(d, at, _)| (d, at)).collect();
+
         let mut out = Self::default();
-        for (d, at, kind) in rows.chain(all).filter(|m| !listed.contains(m.1)) {
+        for (d, at, kind) in rows.chain(logged) {
+            if settled.contains(at) || !has_files(at) {
+                continue;
+            }
             let to = if share(d, kind) {
                 &mut out.shares
-            } else if !disk(d) || told(d, at) {
+            } else if !disk_or_volume(d) || btrfs_tells(work, d, at) {
                 continue;
-            } else if twice(d, at) {
+            } else if has_other_place(work, &seen, d, at) {
                 &mut out.again
             } else {
                 &mut out.by_hand
             };
             to.insert((d, at));
         }
+
+        let pair = |l: &'a FstabLine| (&*l.spec, &*l.file);
         // `df` has no bind mounts: only the other list says that one wasn't
         // there.
         let known = facts.mounts.here().is_some();
         let there = |at: &str| !known || mounts().any(|m| m.target == at);
-        let pair = |l: &'a FstabLine| (l.spec.as_str(), l.file.as_str());
-        out.again.extend(bound.filter(|l| there(&l.file)).map(pair));
+        let bound = bind_lines(facts).filter(|l| has_files(&l.file) && there(&l.file));
+        out.again.extend(bound.map(pair));
+        // With neither list only fstab can say that there was a share.
         if !known && facts.df.here().is_none() {
-            let shares = lines().filter(|l| share(&l.spec, &l.fstype));
+            let lines = facts.fstab.here().into_iter().flatten();
+            let shares = lines.filter(|l| share(&l.spec, &l.fstype) && has_files(&l.file));
             out.shares.extend(shares.map(pair));
-        }
-        for all in [&mut out.by_hand, &mut out.again, &mut out.shares] {
-            all.retain(|(_, at)| at.starts_with('/') && refuse::files_at(facts, at) > 0);
         }
         out
     }
 }
 
+/// The lines of fstab that bind a directory to a second place.
+fn bind_lines(facts: &Facts) -> impl Iterator<Item = &FstabLine> {
+    let lines = facts.fstab.here().into_iter().flatten();
+    lines.filter(|l| option(l, "bind") || option(l, "rbind"))
+}
+
+/// The places that need no word here: those that a line of FSTAB, the layout's, or `btrfs`
+/// brings back, and those of fstab's bind mounts, which have words of their own.
+fn settled_places<'b>(work: &'b Work<'_>, fstab: &'b [Value]) -> BTreeSet<&'b str> {
+    let lines = fstab.iter().filter(|l| l.get_str("resolves_to").is_some());
+    let mut all: BTreeSet<&str> = lines.filter_map(|l| l.get_str("file")).collect();
+    all.extend(bind_lines(work.facts).map(|l| l.file.as_str()));
+    for t in &work.trees {
+        all.extend(t.by_hand.iter().chain(t.through.keys()).map(String::as_str));
+    }
+    all
+}
+
+/// Whether DEVICE is a disk's or a volume's, and not made of a file or a program.
+fn disk_or_volume(device: &str) -> bool {
+    const NOT: [&str; 3] = ["loop", "sr", "fuse"];
+    // With one more `/` it is a volume: `/dev/srv/home`.
+    let name = device.strip_prefix("/dev/");
+    name.is_some_and(|n| n.contains('/') || !NOT.iter().any(|x| n.starts_with(x)))
+}
+
+/// Whether `btrfs` has what there is to say of D at AT: one that was hidden has no
+/// files, and one that has all that there is of a subvolume is told of with that.
+fn btrfs_tells(work: &Work<'_>, d: &str, at: &str) -> bool {
+    let name = work.device(d);
+    let tree = work.trees.iter().find(|t| Some(&t.device) == name.as_ref());
+    tree.is_some_and(|t| {
+        let hidden = t.hidden.iter().any(|(h, _)| h == at) && !t.shown.contains_key(at);
+        hidden || t.only.contains(btrfs::trim(at))
+    })
+}
+
+/// Whether D, mounted at AT, was at the place it has in the layout too, by SEEN, the
+/// log's: `mount --bind`, as snaps do it.
+fn has_other_place(work: &Work<'_>, seen: &BTreeSet<Pair<'_>>, d: &str, at: &str) -> bool {
+    // autorewritten
+    let Some(name) = work.device(d) else {
+        return false;
+    };
+    // Another place of a btrfs can have other files.
+    if let Some(t) = work.trees.iter().find(|t| t.device == name) {
+        return t.twice.contains_key(btrfs::trim(at));
+    }
+    let own = work.contents.get(&name).and_then(|c| c.mount.as_deref());
+    own.is_some_and(|m| m != at && seen.contains(&(d, m)))
+}
+
+/// An open point for files that go into another file system than they were in: WHAT and WHY,
+/// and as RISK where they go.
+fn not_mounted(work: &mut Work<'_>, from: (Whence, &str), what: String, why: &str, risk: &str) {
+    let words = Words {
+        what,
+        why: why.into(),
+        risk: format!("{risk}; if they don't fit there, the restore stops halfway"),
+        ..Words::default()
+    };
+    work.marks.left_out("not_mounted", Vec::new(), from, words);
+}
+
 /// The files of what was mounted and `load` doesn't mount go into the file
 /// system above, where there may be no room for them.
 fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
+    // autorewritten
     let facts = work.facts;
     let Unmounted {
         by_hand,
         again,
         shares,
     } = Unmounted::of(work, fstab);
-    let many = |at: &str| {
-        let bigs = facts.names.bigs.get(refuse::slashless(at));
-        refuse::files_at(facts, at) >= MANY || bigs.is_some()
+    let is_much = |at: &str| {
+        let big = facts.names.bigs.contains_key(refuse::slashless(at));
+        big || refuse::files_at(facts, at) >= MANY
     };
-    let (many, mut few): (BTreeSet<_>, BTreeSet<_>) =
-        again.into_iter().partition(|(_, at)| many(at));
+    let (much, mut few): (BTreeSet<_>, BTreeSet<_>) =
+        again.into_iter().partition(|(_, at)| is_much(at));
     for s in twice::of_facts(facts) {
         few.retain(|(_, at)| *at != s.at);
         let text = format!("{}: {}", show(s.at.as_bytes()), s.text());
         work.marks.note("esp_twice", text);
     }
-    let list = |all: BTreeSet<(&str, &str)>| {
-        let one = |(d, at): (&str, &str)| {
-            let (d, at) = (show(d.as_bytes()), show(at.as_bytes()));
-            format!("{d} at {at}")
-        };
-        all.into_iter().map(one).collect::<Vec<_>>().join(", ")
+    let list = |all: BTreeSet<Pair<'_>>| {
+        let all = all.into_iter();
+        let all = all.map(|(d, at)| format!("{} at {}", show(d.as_bytes()), show(at.as_bytes())));
+        all.collect::<Vec<_>>().join(", ")
     };
     if !few.is_empty() {
         let text = format!(
@@ -1141,173 +1174,169 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
         );
         work.marks.note("mounted_twice", text);
     }
-    let mut open = |from, what: String, why: &str, risk: String| {
-        let words = Words {
-            what,
-            why: why.into(),
-            risk,
-            ..Words::default()
-        };
-        let from = (Whence::Record, from);
-        work.marks.left_out("not_mounted", Vec::new(), from, words);
-    };
-    let from = "mountlist.txt and Mondo's log";
-    if !by_hand.is_empty() {
-        open(
-            from,
-            format!("mounted, but not by /etc/fstab: {}", list(by_hand)),
+    let from = (Whence::Record, "mountlist.txt and Mondo's log");
+    for (all, what, why, risk) in [
+        (
+            by_hand,
+            "mounted, but not by /etc/fstab",
             "/etc/fstab has no line for it, but the backup has files of it",
-            format!("its files go into the file system above it; {HALFWAY}"),
-        );
-    }
-    if !many.is_empty() {
-        open(
-            from,
-            format!("mounted in a second place too: {}", list(many)),
+            "its files go into the file system above it",
+        ),
+        (
+            much,
+            "mounted in a second place too",
             "`load` doesn't mount it there, but the backup has many or big files from there",
-            format!("those files go into the file system above it once more; {HALFWAY}"),
-        );
-    }
-    if !shares.is_empty() {
-        open(
-            from,
-            format!("a share that was mounted: {}", list(shares)),
+            "those files go into the file system above it once more",
+        ),
+        (
+            shares,
+            "a share that was mounted",
             "`load` doesn't mount it, but the backup has files of it",
-            format!(
-                "its files go into the file system above it, and are hidden there when it is \
-                 mounted again; {HALFWAY}"
-            ),
-        );
+            "its files go into the file system above it, and are hidden there when it is mounted \
+             again",
+        ),
+    ] {
+        if !all.is_empty() {
+            let what = format!("{what}: {}", list(all));
+            not_mounted(work, from, what, why, risk);
+        }
     }
     if facts.mounts.here().is_none() && facts.df.here().is_none() {
-        let listed = facts.fdisk.here().is_some() || facts.partitions.here().is_some();
-        let disks = if listed {
-            ""
-        } else {
-            "whether the machine had more disks, and "
-        };
-        open(
-            NO_RECORD,
-            format!(
-                "not known: {disks}whether something was mounted that /etc/fstab doesn't have, by \
-                 hand, from a ZFS pool or from an encrypted disk"
-            ),
-            "Mondo's log, which has it, is missing or can't be used",
-            format!(
-                "its files go into the file system above it, and aren't encrypted there; {HALFWAY}"
-            ),
-        );
+        unlogged(work);
     }
+}
+
+/// With neither list of the log's nobody can say what else was mounted.
+fn unlogged(work: &mut Work<'_>) {
+    // autorewritten
+    let facts = work.facts;
+    let disks = if facts.fdisk.here().is_some() || facts.partitions.here().is_some() {
+        ""
+    } else {
+        "whether the machine had more disks, and "
+    };
+    not_mounted(
+        work,
+        (Whence::Record, NO_RECORD),
+        format!(
+            "not known: {disks}whether something was mounted that /etc/fstab doesn't have, by \
+             hand, from a ZFS pool or from an encrypted disk"
+        ),
+        "Mondo's log, which has it, is missing or can't be used",
+        "its files go into the file system above it, and aren't encrypted there",
+    );
 }
 
 /// Where a line of FSTAB, the layout's, has a file system and the files that the backup has
 /// from there were in something else, mounted on top of it or above.  They go into that file
-/// system, and its own aren't in the backup.  `btrfs` has said it of its own.
+/// system, and its own aren't in the backup.
 fn covered(work: &mut Work<'_>, fstab: &[Value]) {
-    let facts = work.facts;
-    let lines = || facts.fstab.here().into_iter().flatten();
-    // `load` leaves these out, so that nothing goes into them.
-    let idle = |at: &str| {
-        btrfs::some_by_hand(work) && lines().any(|l| l.file == at && btrfs::idle(work, l))
-    };
-    let mut all = Vec::new();
+    // autorewritten
     for l in fstab {
         let (Some(at), Some(name)) = (l.get_str("file"), l.get_str("resolves_to")) else {
             continue;
         };
-        let kind = work.contents.get(name).map_or("", |c| &c.kind);
-        if !at.starts_with('/') || ["", btrfs::KIND].contains(&kind) || idle(at) {
-            continue;
+        if let Some((what, risk)) = cover(work, name, at) {
+            let from = (Whence::Log, "Mondo's log");
+            let why = "Mondo saves what is on top, and `load` mounts what /etc/fstab says";
+            not_mounted(work, from, what, why, &risk);
         }
-        let some = refuse::files_at(facts, at) > 0;
-        // `mounts` tells of two records that contradict each other.
-        let mut own = facts.mounts.here().into_iter().flatten();
-        let odd = own.any(|m| m.target == at && work.device(&m.source).is_some());
-        if !some || odd && elsewhere(work, at).is_some() {
-            continue;
-        }
-        let Some(top) = flow::on_top(work, name, at) else {
-            continue;
-        };
-        let (shown, own) = (
-            show(at.as_bytes()),
-            format!("the {kind} on {}", work.called(name)),
-        );
-        let has = if top.over {
-            format!("on top of {own} that /etc/fstab has at {shown}")
-        } else {
-            format!("and /etc/fstab has {own} at {shown}")
-        };
-        let what = format!(
-            "{shown} was {}, {has}: the files that the backup has from there go into that {kind}",
-            top.shown(at)
-        );
-        let also = flow::also_seen(work, name, at);
-        let also: Vec<String> = also.iter().map(|a| show(a.as_bytes())).collect();
-        let gone = if also.is_empty() {
-            format!("what was in {own} itself isn't in this backup: it must come from another one")
-        } else {
-            let also = also.join(" and ");
-            format!("of {own} itself this backup has only what was to be seen at {also}")
-        };
-        let risk = format!("{gone}.  The files from {shown} go into it instead; {HALFWAY}");
-        all.push((what, risk));
     }
-    for (what, risk) in all {
-        let words = Words {
-            what,
-            why: "Mondo saves what is on top, and `load` mounts what /etc/fstab says".into(),
-            risk,
-            ..Words::default()
-        };
-        let from = (Whence::Log, "Mondo's log");
-        work.marks.left_out("not_mounted", Vec::new(), from, words);
+}
+
+/// What the files from AT were in instead of the file system on NAME, and the risk of that.
+/// `None` too where another point tells of it.
+fn cover(work: &Work<'_>, name: &str, at: &str) -> Option<(String, String)> {
+    // autorewritten
+    let kind = &work.contents.get(name)?.kind;
+    // `btrfs` has said it of its own.
+    if kind.is_empty() || kind == btrfs::KIND || !at.starts_with('/') {
+        return None;
     }
+    if refuse::files_at(work.facts, at) == 0 || is_left(work, at) || contradicted(work, at) {
+        return None;
+    }
+    let top = flow::on_top(work, name, at)?;
+    let own = format!("the {kind} on {}", work.called(name));
+    let shown = show(at.as_bytes());
+    let has = if top.over {
+        format!("on top of {own} that /etc/fstab has at {shown}")
+    } else {
+        format!("and /etc/fstab has {own} at {shown}")
+    };
+    let what = format!(
+        "{shown} was {}, {has}: the files that the backup has from there go into that {kind}",
+        top.shown(at)
+    );
+    let also = flow::also_seen(work, name, at).into_iter();
+    let also: Vec<String> = also.map(|a| show(a.as_bytes())).collect();
+    let lost = if also.is_empty() {
+        format!("what was in {own} itself isn't in this backup: it must come from another one")
+    } else {
+        let also = also.join(" and ");
+        format!("of {own} itself this backup has only what was to be seen at {also}")
+    };
+    Some((
+        what,
+        format!("{lost}.  The files from {shown} go into it instead"),
+    ))
+}
+
+/// Whether `load` leaves out what fstab has at AT, so that nothing goes into it.
+fn is_left(work: &Work<'_>, at: &str) -> bool {
+    let mut lines = work.facts.fstab.here().into_iter().flatten();
+    btrfs::some_by_hand(work) && lines.any(|l| l.file == at && btrfs::idle(work, l))
+}
+
+/// Whether `mounts` tells of two records that contradict each other about AT.
+fn contradicted(work: &Work<'_>, at: &str) -> bool {
+    let mut own = work.facts.mounts.here().into_iter().flatten();
+    own.any(|m| m.target == at && work.device(&m.source).is_some()) && elsewhere(work, at).is_some()
 }
 
 /// The swaps that no line of FSTAB, the layout's, turns on.
 fn unused(work: &mut Work<'_>, fstab: &[Value]) {
-    let used: BTreeSet<&str> = fstab
-        .iter()
-        .filter_map(|l| l.get_str("resolves_to"))
-        .collect();
+    // autorewritten
+    let used = fstab.iter().filter_map(|l| l.get_str("resolves_to"));
+    let used: BTreeSet<&str> = used.collect();
     let swaps = work.contents.iter().filter(|(_, c)| c.kind == "swap");
-    let idle: Vec<&str> = swaps
-        .map(|(name, _)| name.as_str())
-        .filter(|n| !used.contains(n))
-        .collect();
+    let names = swaps.map(|(name, _)| name.as_str());
+    let idle: Vec<&str> = names.filter(|n| !used.contains(n)).collect();
     if !idle.is_empty() {
-        let text = format!(
-            "made, but not used by /etc/fstab: the swap on {}",
-            idle.join(", ")
-        );
+        let idle = idle.join(", ");
+        let text = format!("made, but not used by /etc/fstab: the swap on {idle}");
         work.marks.note("swap_unused", text);
     }
 }
 
 /// The device that is at TARGET by `df` in the log, or by the mountlist, if none of
-/// `mount`'s lines for TARGET has that one.
+/// `mount`'s lines for TARGET has that one.  With it, which of the two says so.
 fn elsewhere(work: &Work<'_>, target: &str) -> Option<(&'static str, String)> {
+    // autorewritten
     let facts = work.facts;
     let df = facts.df.here().into_iter().flatten();
-    let df = df.map(|d| ("`df` in Mondo's log", &d.device, &d.target));
+    let df = df.filter(|d| d.target == target);
+    let df = df.map(|d| ("`df` in Mondo's log", &d.device));
+    // The row of a btrfs has the place of its line in fstab, mounted or not.
+    let by_fstab = |r: &MountRow| {
+        let mut lines = facts.fstab.here().into_iter().flatten();
+        fs::format_of(facts, r) == btrfs::KIND
+            && lines.any(|l| l.file == r.mount && fs::names(l, r))
+    };
     let rows = facts.mountlist.here().into_iter().flatten();
-    // That of a btrfs is the place of its line in fstab, mounted or not.
-    let lines = || facts.fstab.here().into_iter().flatten();
-    let rows = rows.filter(|r| {
-        fs::format_of(facts, r) != btrfs::KIND
-            || !lines().any(|l| l.file == r.mount && fs::names(l, r))
-    });
-    let rows = rows.map(|r| ("mountlist.txt", &r.device, &r.mount));
-    let other = df.chain(rows).find(|(_, _, at)| *at == target);
-    let (by, name) = other.and_then(|(by, d, _)| Some((by, work.device(d)?)))?;
+    let rows = rows.filter(|r| r.mount == target && !by_fstab(r));
+    let rows = rows.map(|r| ("mountlist.txt", &r.device));
+    let (by, device) = df.chain(rows).next()?;
+    let name = work.device(device)?;
     let mut mounts = facts.mounts.here().into_iter().flatten();
     let same = mounts.any(|m| m.target == target && work.device(&m.source).as_ref() == Some(&name));
     (!same).then_some((by, name))
 }
 
-/// `mount`'s lines for the devices of the layout.
+/// `mount`'s lines for the devices of the layout, and what `load` needs beside them.
 fn mounts(work: &mut Work<'_>) -> Vec<Value> {
+    // autorewritten
+    const LOG: &str = "mount in Mondo's log";
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     for m in work.facts.mounts.here().into_iter().flatten() {
@@ -1315,55 +1344,57 @@ fn mounts(work: &mut Work<'_>) -> Vec<Value> {
             continue;
         };
         if let Some((by, other)) = elsewhere(work, &m.target) {
+            let at = show(m.target.as_bytes());
             let words = Words {
-                what: format!(
-                    "not known: what was mounted at {}",
-                    show(m.target.as_bytes())
-                ),
+                what: format!("not known: what was mounted at {at}"),
                 why: format!("`mount` in Mondo's log has {name}, but {by} has {other}"),
                 risk: "one of these records is damaged.  The layout goes by mountlist.txt and \
                        /etc/fstab, so compare what is above with what you know of the system"
                     .into(),
                 ..Words::default()
             };
-            let from = (Whence::Record, "mount in Mondo's log");
+            let from = (Whence::Record, LOG);
             work.marks.left_out("not_known", Vec::new(), from, words);
             continue;
         }
         // Mounted twice at one place it is there twice, and once is enough.
-        if !seen.insert((&m.source, &m.target, &m.options)) {
-            continue;
+        if seen.insert((&m.source, &m.target, &m.options)) {
+            add_mount(work, &mut out, m, &name, (Whence::Log, LOG));
         }
-        let path = format!("/storage/mounts/{}", out.len());
-        work.marks.value(path, Whence::Log, "mount in Mondo's log");
-        let root = btrfs::root_at(work, &name, &m.target);
-        let mut o = Obj::new()
-            .set("source", m.source.as_str())
-            .set("device", name)
-            .set("target", m.target.as_str())
-            .set("fstype", m.fstype.as_str())
-            .set("options", m.options.as_str());
-        o.put_some("root", root);
-        out.push(o.build());
     }
-    for (name, at, options) in btrfs::not_shown(work, &out) {
-        let path = format!("/storage/mounts/{}", out.len());
-        work.marks.value(path, Whence::File, "/etc/fstab");
+    for (name, target, options) in btrfs::not_shown(work, &out) {
         let lv = work.volumes.lvs.iter().find(|l| l.name == name);
-        let source = lv.map_or_else(
-            || format!("/dev/{name}"),
-            |l| format!("/dev/mapper/{}", l.dm_name),
-        );
-        let mut o = Obj::new()
-            .set("source", source)
-            .set("device", name.as_str())
-            .set("target", at.as_str())
-            .set("fstype", work.contents[&name].kind.as_str())
-            .set("options", options);
-        o.put_some("root", btrfs::root_at(work, &name, &at));
-        out.push(o.build());
+        let path = lv.map_or_else(|| name.clone(), |l| format!("mapper/{}", l.dm_name));
+        let m = Mounted {
+            source: format!("/dev/{path}"),
+            target,
+            fstype: work.contents[&name].kind.clone(),
+            options,
+        };
+        add_mount(work, &mut out, &m, &name, (Whence::File, "/etc/fstab"));
     }
     out
+}
+
+/// M, a mount of the device NAME, as the next of MOUNTS, the layout's.
+fn add_mount(
+    work: &mut Work<'_>,
+    mounts: &mut Vec<Value>,
+    m: &Mounted,
+    name: &str,
+    (from, source): (Whence, &str),
+) {
+    // autorewritten
+    let path = format!("/storage/mounts/{}", mounts.len());
+    work.marks.value(path, from, source);
+    let mount = Obj::new()
+        .set("source", m.source.as_str())
+        .set("device", name)
+        .set("target", m.target.as_str())
+        .set("fstype", m.fstype.as_str())
+        .set("options", m.options.as_str())
+        .set_some("root", btrfs::root_at(work, name, &m.target));
+    mounts.push(mount.build());
 }
 
 #[cfg(test)]

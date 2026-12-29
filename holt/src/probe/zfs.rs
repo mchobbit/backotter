@@ -483,77 +483,65 @@ fn unpack_native(b: &[u8]) -> Result<Value, String> {
 pub mod pack {
     use crate::json::Value;
 
-    fn s(out: &mut Vec<u8>, t: &str) {
-        out.extend((t.len() as u32).to_be_bytes());
-        out.extend(t.as_bytes());
-        while out.len() % 4 != 0 {
-            out.push(0);
-        }
-    }
-
     pub fn nvlist(v: &Value, out: &mut Vec<u8>) {
-        out.extend(0i32.to_be_bytes());
-        out.extend(1u32.to_be_bytes());
-        for (k, val) in v.as_object().unwrap() {
-            let mut p = Vec::new();
-            s(&mut p, k);
-            match val {
-                Value::Str(t) => {
-                    p.extend(9i32.to_be_bytes());
-                    p.extend(1u32.to_be_bytes());
-                    s(&mut p, t);
-                }
-                Value::UInt(n) => {
-                    p.extend(8i32.to_be_bytes());
-                    p.extend(1u32.to_be_bytes());
-                    p.extend(n.to_be_bytes());
-                }
-                Value::Bool(true) => {
-                    p.extend(1i32.to_be_bytes());
-                    p.extend(0u32.to_be_bytes());
-                }
-                Value::Obj(_) => {
-                    p.extend(19i32.to_be_bytes());
-                    p.extend(1u32.to_be_bytes());
-                    nvlist(val, &mut p);
-                }
-                Value::Arr(a) => {
-                    p.extend(20i32.to_be_bytes());
-                    p.extend((a.len() as u32).to_be_bytes());
-                    for e in a {
-                        nvlist(e, &mut p);
-                    }
-                }
-                _ => panic!("can't pack {val:?}"),
-            }
-            let size = p.len() as u32 + 8;
-            out.extend(size.to_be_bytes());
-            out.extend(size.to_be_bytes());
-            out.extend(p);
+        // autorewritten
+        out.extend(word(0)); // version
+        out.extend(word(1)); // flags: no name twice
+        for (name, value) in v.as_object().unwrap() {
+            // The type codes as numbers: the decoder's constants would hide a wrong one.
+            let (data_type, nelem, data) = match value {
+                Value::Bool(true) => (1, 0, vec![]),
+                Value::UInt(n) => (8, 1, n.to_be_bytes().to_vec()),
+                Value::Str(text) => (9, 1, string(text)),
+                Value::Obj(_) => (19, 1, list(value)),
+                Value::Arr(lists) => (20, lists.len(), lists.iter().flat_map(list).collect()),
+                _ => panic!("can't pack {value:?}"),
+            };
+            let pair = [&string(name)[..], &word(data_type), &word(nelem), &data].concat();
+            let size = word(4 + 4 + pair.len());
+            // The second is the size in memory, which nothing here reads: the
+            // first does for it.
+            out.extend([size, size].concat());
+            out.extend(pair);
         }
-        out.extend([0u8; 8]);
+        out.extend([0; 8]);
     }
 
-    pub fn packed(v: &Value) -> Vec<u8> {
-        let mut out = vec![1u8, 1, 0, 0];
+    fn string(text: &str) -> Vec<u8> {
+        let mut out = [&word(text.len()), text.as_bytes()].concat();
+        out.resize(out.len().next_multiple_of(4), 0);
+        out
+    }
+
+    fn word(n: usize) -> [u8; 4] {
+        (n as u32).to_be_bytes()
+    }
+
+    fn list(v: &Value) -> Vec<u8> {
+        let mut out = Vec::new();
         nvlist(v, &mut out);
         out
     }
 
+    pub fn packed(v: &Value) -> Vec<u8> {
+        [vec![1, 1, 0, 0], list(v)].concat()
+    }
+
     /// A vdev of `size` bytes whose four labels hold `cfg`.
     pub fn vdev(size: usize, cfg: &Value) -> Vec<u8> {
-        let mut img = vec![0u8; size];
-        for (off, p) in labels(size as u64, cfg) {
-            img[off as usize..][..p.len()].copy_from_slice(&p);
+        let mut img = vec![0; size];
+        for (at, label) in labels(size as u64, cfg) {
+            img[at as usize..][..label.len()].copy_from_slice(&label);
         }
         img
     }
 
     /// What such a vdev holds, and at which byte.
     pub fn labels(size: u64, cfg: &Value) -> Vec<(u64, Vec<u8>)> {
-        let p = packed(cfg);
-        let at = super::label_offsets(size).into_iter();
-        at.map(|off| (off + super::NVLIST_OFFSET, p.clone()))
+        let packed = packed(cfg);
+        let offsets = super::label_offsets(size).into_iter();
+        offsets
+            .map(|offset| (offset + super::NVLIST_OFFSET, packed.clone()))
             .collect()
     }
 }

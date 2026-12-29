@@ -12,7 +12,9 @@
 #   BIN_DIR: restic-bko and rustic-bko for Linux (roundN/bin/linux)
 # Prints "PASS|FAIL|LIMIT need: detail", writes results.json beside the
 # logs (~/backotter-work/stictest1/fedora44/logs/PREFIX-*), exits 0 if
-# nothing FAILs.  Takes a guest slot and a cmp-run.sh reservation itself.
+# nothing FAILs.  NEED_FILTER keeps the lines that match it, and every "FAIL
+# harness" line: a need that wasn't judged can't pass.  Takes a guest slot and
+# a cmp-run.sh reservation itself.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 WORK=$HOME/backotter-work
@@ -43,8 +45,15 @@ for f in "$BIN/restic-bko" "$BIN/rustic-bko" "${BKO_TESTVM:-$WORK/testvm}/compar
     vm_put "$f" "/root/bk/$(basename "$f")" || { echo "FAIL harness: copying $f"; exit 2; }
 done
 T=780 vm_ssh "bash /root/bk/inner.sh" >"$LOGS/check.out" 2>&1
-echo "inner exit $?" >>"$LOGS/check.out"
+rc=$?
+echo "inner exit $rc" >>"$LOGS/check.out"
 T=300 vm_ssh "cat /root/bk/logs.tar" 2>"$LOGS/tar.err" | tar xf - -C "$LOGS" 2>>"$LOGS/tar.err"
+# A file system that no line speaks of wasn't judged (inner.sh's own words for a judge that
+# crashed count): a FAIL.  Before the non-root run's line, which says [btrfs] too.
+for FS in btrfs ext4; do
+    grep -qE "^((PASS|FAIL|LIMIT) |FAIL harness: )\[$FS\] " "$LOGS/check.out" ||
+        echo "FAIL harness: [$FS] no result from its judge (inner exit $rc)" >>"$LOGS/check.out"
+done
 # The non-root run, judged as run-all.sh judges nonroot-rt.sh's log.
 nr=$(python3 "${BKO_TESTVM:-$WORK/testvm}/compare/verdict.py" judge nonroot "$LOGS/nonroot.log" --full "$LOGS/nonroot.log" 2>&1)
 echo "$nr" >"$LOGS/nonroot.verdict"
@@ -60,7 +69,7 @@ if not rows: print("FAIL [btrfs] non-root backup and restore (uid 4321): no verd
 elif bad: print("FAIL [btrfs] non-root backup and restore (uid 4321): " + json.dumps(bad)[:900])
 else: print(f"PASS [btrfs] non-root backup and restore (uid 4321): {len(rows)} rows pass (verdict.py judge nonroot)")
 PY
-grep -E '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" | { [[ -n $FILTER ]] && grep -E -- "$FILTER" || cat; } | tee "$LOGS/lines.txt"
+grep -E '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" | { [[ -n $FILTER ]] && grep -E -e "$FILTER" -e '^FAIL harness: ' || cat; } | tee "$LOGS/lines.txt"
 python3 - "$LOGS" >"$LOGS/results.json" <<'PY'
 import json, sys, os, re
 L = sys.argv[1]

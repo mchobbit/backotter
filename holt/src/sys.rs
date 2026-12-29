@@ -155,8 +155,10 @@ pub trait Runner {
     }
 }
 
-/// The wait before `Sys::ask` asks a tool again.
-const ASK_AGAIN: Duration = if cfg!(test) {
+/// The wait before `Sys::ask` asks a tool again.  Short in every debug build
+/// too: holt/tests uses this library built without `cfg(test)`, and off Linux
+/// asks there again and again.  A release build, so what we ship, waits the second.
+const ASK_AGAIN: Duration = if cfg!(any(test, debug_assertions)) {
     Duration::from_millis(1)
 } else {
     Duration::from_secs(1)

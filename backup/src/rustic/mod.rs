@@ -72,7 +72,7 @@ impl Drop for Secret {
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", crate::state::without_password(&self.0))
+        f.write_str(&crate::state::without_password(&self.0))
     }
 }
 
@@ -92,18 +92,20 @@ pub enum Repo {
 impl Repo {
     /// # Errors
     ///
-    /// PATH isn't absolute and UTF-8.
+    /// PATH isn't absolute and UTF-8, or holds a control character.
     pub fn local(path: impl Into<PathBuf>) -> Result<Self, String> {
+        // autorewritten
         let path = path.into();
-        match path.to_str() {
-            Some(s) if s.starts_with('/') && !s.chars().any(char::is_control) => {
-                Ok(Repo::Local(path))
-            }
-            _ => Err(format!(
+        let usable = path
+            .to_str()
+            .is_some_and(|p| p.starts_with('/') && !p.chars().any(char::is_control));
+        if !usable {
+            return Err(format!(
                 "the repository {}: not an absolute path",
                 path.display()
-            )),
+            ));
         }
+        Ok(Repo::Local(path))
     }
 
     /// # Errors
@@ -122,8 +124,10 @@ impl Repo {
     /// URL isn't a rest-server URL with a login, or holds a password.
     pub fn rest_with_password(url: &str, pw: &str) -> Result<Self, String> {
         crate::config::rest_url_ok(url, false)?;
-        let full = crate::state::with_password(url, pw).ok_or("no login's user name in it")?;
-        let full = Secret(full);
+        // A `Secret` before it is checked, so a refused one is wiped too.
+        let full = crate::state::with_password(url, pw)
+            .map(Secret)
+            .ok_or("no login's user name in it")?;
         crate::config::rest_url_ok(&full.0, true)?;
         Ok(Repo::RestLogin(full))
     }
@@ -132,16 +136,16 @@ impl Repo {
     #[must_use]
     pub fn again(&self) -> Self {
         match self {
-            Repo::Local(p) => Repo::Local(p.clone()),
-            Repo::Rest(u) => Repo::Rest(u.clone()),
-            Repo::RestLogin(s) => Repo::RestLogin(Secret(s.0.clone())),
+            Repo::Local(path) => Repo::Local(path.clone()),
+            Repo::Rest(url) => Repo::Rest(url.clone()),
+            Repo::RestLogin(url) => Repo::RestLogin(Secret(url.0.clone())),
         }
     }
 
     /// The bytes of the state's `rest-url` file, for a REST login.
     pub fn rest_url_bytes(&self) -> Option<Vec<u8>> {
         match self {
-            Repo::RestLogin(s) => Some(format!("{}\n", s.0).into_bytes()),
+            Repo::RestLogin(url) => Some(format!("{}\n", url.0).into_bytes()),
             Repo::Local(_) | Repo::Rest(_) => None,
         }
     }
@@ -152,36 +156,38 @@ impl Repo {
     ///
     /// FILE isn't such a file, or doesn't hold a rest-server URL.
     pub fn rest_login(file: &Path) -> Result<Self, String> {
-        let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str()))
-        else {
-            return Err(format!("{}: not a file's path", file.display()));
+        // autorewritten
+        let shown = file.display();
+        let name = file.file_name().and_then(|name| name.to_str());
+        let Some((dir, name)) = file.parent().zip(name) else {
+            return Err(format!("{shown}: not a file's path"));
         };
         let mut text = crate::state::read_own(dir, name, 4096)?
-            .ok_or_else(|| format!("{} isn't there", file.display()))?;
+            .ok_or_else(|| format!("{shown} isn't there"))?;
         let url = Secret(text.trim_end_matches('\n').to_string());
         bko_holt::recovery::zeroize_string(&mut text);
-        crate::config::rest_url_ok(&url.0, true).map_err(|e| format!("{}: {e}", file.display()))?;
+        crate::config::rest_url_ok(&url.0, true).map_err(|e| format!("{shown}: {e}"))?;
         Ok(Repo::RestLogin(url))
     }
 
     /// As it may be shown (no password).
     pub fn shown(&self) -> String {
         match self {
-            Repo::Local(p) => p.display().to_string(),
-            Repo::Rest(u) => u.clone(),
-            Repo::RestLogin(s) => format!("{s:?}"),
+            Repo::Local(path) => path.display().to_string(),
+            Repo::Rest(url) => url.clone(),
+            Repo::RestLogin(url) => format!("{url:?}"),
         }
     }
 
-    /// `RUSTIC_REPOSITORY`'s value.  A directory goes as `local:PATH`:
-    /// rustic takes what comes before a location's first ':' as its
-    /// backend, so a path with a ':' in it (a drive label's) would
-    /// otherwise name no backend.
+    /// `RUSTIC_REPOSITORY`'s value, a login's password included.  A
+    /// directory goes as `local:PATH`: rustic takes what comes before a
+    /// location's first ':' as its backend, so a path with a ':' in it (a
+    /// drive label's) would otherwise name no backend.
     fn value(&self) -> String {
         match self {
-            Repo::Local(p) => format!("local:{}", p.to_string_lossy()),
-            Repo::Rest(u) => u.clone(),
-            Repo::RestLogin(s) => s.0.clone(),
+            Repo::Local(path) => format!("local:{}", path.to_string_lossy()),
+            Repo::Rest(url) => url.clone(),
+            Repo::RestLogin(url) => url.0.clone(),
         }
     }
 }

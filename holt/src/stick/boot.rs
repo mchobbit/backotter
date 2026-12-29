@@ -170,6 +170,88 @@ fn seconds(t: &str) -> Option<u32> {
 /// The file, on the config partition.
 pub const BOOT_ENV: &str = "backotter/boot.env";
 
+/// GRUB's environment block: its size and first line (grub-editenv's).
+pub const ENV_BLOCK_BYTES: usize = 1024;
+pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
+
+/// The file for ID and TIMEOUT: GRUB's environment block, its header,
+/// `bko_default=ID` and `bko_timeout=TIMEOUT` lines, padded with `#` to
+/// exactly `ENV_BLOCK_BYTES`.  No value needs GRUB's escapes (`\` and a
+/// newline): an id of `BOOT_DEFAULTS`, `BOOT_ALIASES` or `LR3_PATHS`, and digits.
+pub fn env_block(id: &str, timeout: u32) -> Vec<u8> {
+    let mut block = format!("{ENV_HEADER}bko_default={id}\nbko_timeout={timeout}\n").into_bytes();
+    debug_assert!(block.len() <= ENV_BLOCK_BYTES && !id.contains(['\\', '\n']));
+    block.resize(ENV_BLOCK_BYTES, b'#');
+    block
+}
+
+/// What `write_at` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Done {
+    Written,
+    Removed,
+    NotThere,
+}
+
+/// CHOICE carried out in the partition mounted at the real directory AT:
+/// what was done, and whether a boot.env was there before.
+fn write_at(at: &std::path::Path, choice: &BootChoice) -> Result<(Done, bool), String> {
+    // autorewritten
+    let dir = at.join(DIR);
+    if !dir.is_dir() {
+        return Err(format!("{DIR}/ isn't on the mounted partition"));
+    }
+    let path = at.join(BOOT_ENV);
+    let tmp = dir.join("boot.env.new");
+    // Not `exists`, which follows a link: one that leads nowhere is there too.
+    let was_there = std::fs::symlink_metadata(&path).is_ok();
+    // A .new left by a write that stopped part way is never taken.
+    let _ = std::fs::remove_file(&tmp);
+    let done = match choice {
+        BootChoice::Default { id, timeout } => {
+            crate::recoverycmd::write_new(&tmp, &env_block(id, *timeout))
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("{BOOT_ENV} can't be written: {e}")
+                })?;
+            Done::Written
+        }
+        BootChoice::None => match std::fs::remove_file(&path) {
+            Ok(()) => Done::Removed,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Done::NotThere,
+            Err(e) => return Err(format!("{BOOT_ENV} can't be removed: {e}")),
+        },
+    };
+    std::fs::File::open(&dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("{DIR}/ can't be synced: {e}"))?;
+    Ok((done, was_there))
+}
+
+/// Whether the partition mounted at AT holds what CHOICE wrote: the same
+/// bytes, or no file for `none`.
+fn read_back(at: &std::path::Path, choice: &BootChoice) -> Result<(), String> {
+    // autorewritten
+    let found = std::fs::read(at.join(BOOT_ENV));
+    match choice {
+        BootChoice::Default { id, timeout } => match found {
+            Ok(b) if b == env_block(id, *timeout) => Ok(()),
+            Ok(_) => Err(format!(
+                "{BOOT_ENV} read back isn't what was written: the stick may be failing"
+            )),
+            Err(e) => Err(format!("{BOOT_ENV} can't be read back: {e}")),
+        },
+        // Only "not found" says it is gone: a file that can't be read is there.
+        BootChoice::None => match found {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(format!(
+                "{BOOT_ENV} is still there after it was removed: the stick may be failing"
+            )),
+        },
+    }
+}
+
 /// The start of make-img.sh's `regexp` of the harmless ids, in the newest
 /// menu: a menu with it takes `BOOT_DEFAULTS`' paths (and the older ones).
 pub const NEW_PATHS_REGEXP: &str = "if regexp '^other>(bko-rescue|";
@@ -186,21 +268,6 @@ pub const BOOT_FEATURE: &str = "stick_boot_default";
 /// the one GRUB shows under BIOS and, through the EFI partition's grub.cfg
 /// that sources it, under UEFI (make-img.sh).
 pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
-
-/// GRUB's environment block: its size and first line (grub-editenv's).
-pub const ENV_BLOCK_BYTES: usize = 1024;
-pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
-
-/// The file for ID and TIMEOUT: GRUB's environment block, its header,
-/// `bko_default=ID` and `bko_timeout=TIMEOUT` lines, padded with `#` to
-/// exactly `ENV_BLOCK_BYTES`.  No value needs GRUB's escapes (`\` and a
-/// newline): an id of `BOOT_DEFAULTS`, `BOOT_ALIASES` or `LR3_PATHS`, and digits.
-pub fn env_block(id: &str, timeout: u32) -> Vec<u8> {
-    let mut b = format!("{ENV_HEADER}bko_default={id}\nbko_timeout={timeout}\n").into_bytes();
-    debug_assert!(b.len() <= ENV_BLOCK_BYTES && !id.contains(['\\', '\n']));
-    b.resize(ENV_BLOCK_BYTES, b'#');
-    b
-}
 
 /// A refusal: its code, exit status and line.
 pub type Refusal = (ErrorCode, u8, String);
@@ -336,65 +403,6 @@ fn image_reads_boot_env(sys: &Sys, m: &Marker, id: &str) -> Result<(), String> {
         )),
         None => Err(format!(
             "this stick's image is from before images named their bko-holt's features (its marker names none), and so from before its boot menu read {BOOT_ENV}: the stick would still wait for a key; {newer}"
-        )),
-    }
-}
-
-/// What `write_at` did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Done {
-    Written,
-    Removed,
-    NotThere,
-}
-
-/// CHOICE carried out in the partition mounted at the real directory AT:
-/// what was done, and whether a boot.env was there before.
-fn write_at(at: &std::path::Path, choice: &BootChoice) -> Result<(Done, bool), String> {
-    let dir = at.join(DIR);
-    if !dir.is_dir() {
-        return Err(format!("{DIR}/ isn't on the mounted partition"));
-    }
-    let path = dir.join("boot.env");
-    let tmp = dir.join("boot.env.new");
-    let was = std::fs::symlink_metadata(&path).is_ok();
-    // A .new left by a write that stopped part way is never taken.
-    let _ = std::fs::remove_file(&tmp);
-    let done = match choice {
-        BootChoice::Default { id, timeout } => {
-            crate::recoverycmd::write_new(&tmp, &env_block(id, *timeout))
-                .and_then(|()| std::fs::rename(&tmp, &path))
-                .map_err(|e| {
-                    let _ = std::fs::remove_file(&tmp);
-                    format!("{BOOT_ENV} can't be written: {e}")
-                })?;
-            Done::Written
-        }
-        BootChoice::None => match std::fs::remove_file(&path) {
-            Ok(()) => Done::Removed,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Done::NotThere,
-            Err(e) => return Err(format!("{BOOT_ENV} can't be removed: {e}")),
-        },
-    };
-    std::fs::File::open(&dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| format!("{DIR}/ can't be synced: {e}"))?;
-    Ok((done, was))
-}
-
-/// Whether the partition mounted at AT holds what CHOICE wrote: the same
-/// bytes, or no file for `none`.
-fn read_back(at: &std::path::Path, choice: &BootChoice) -> Result<(), String> {
-    let path = at.join(BOOT_ENV);
-    match (choice, std::fs::read(&path)) {
-        (BootChoice::Default { id, timeout }, Ok(b)) if b == env_block(id, *timeout) => Ok(()),
-        (BootChoice::Default { .. }, Ok(_)) => Err(format!(
-            "{BOOT_ENV} read back isn't what was written: the stick may be failing"
-        )),
-        (BootChoice::Default { .. }, Err(e)) => Err(format!("{BOOT_ENV} can't be read back: {e}")),
-        (BootChoice::None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        (BootChoice::None, _) => Err(format!(
-            "{BOOT_ENV} is still there after it was removed: the stick may be failing"
         )),
     }
 }

@@ -319,16 +319,6 @@ pub fn make_dir(dir: &File, name: &[u8]) -> io::Result<()> {
     done(unsafe { mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) })
 }
 
-/// The C library's form of a device number.  `None` for one the kernel
-/// can't hold (12 and 20 bits): it would be cut to another device's.
-fn device(major: u32, minor: u32) -> Option<u64> {
-    if major >= 1 << 12 || minor >= 1 << 20 {
-        return None;
-    }
-    let (major, minor) = (u64::from(major), u64::from(minor));
-    Some((major << 8) | (minor & 0xff) | ((minor & !0xff) << 12))
-}
-
 /// A new device, FIFO or socket: MODE has the type and the permission bits.
 ///
 /// # Errors
@@ -342,6 +332,28 @@ pub fn make_node(dir: &File, name: &[u8], mode: u32, major: u32, minor: u32) -> 
     done(unsafe { mknodat(dir.as_raw_fd(), name.as_ptr(), mode, dev) })
 }
 
+/// The C library's form of a device number.  `None` for one the kernel
+/// can't hold (12 and 20 bits): it would be cut to another device's.
+fn device(major: u32, minor: u32) -> Option<u64> {
+    if major > 0xfff || minor > 0xf_ffff {
+        return None;
+    }
+    let (major, minor) = (u64::from(major), u64::from(minor));
+    Some((major << 8) | (minor & 0xff) | ((minor & 0xf_ff00) << 12))
+}
+
+/// The major and minor number in RDEV, as `stat` gives it: `device`'s other
+/// way.
+pub fn device_numbers(rdev: u64) -> (u32, u32) {
+    let major = (rdev >> 8) & 0xfff;
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0xf_ff00);
+    // Never the MAX: they are 12 and 20 bits.
+    let short = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+    (short(major), short(minor))
+}
+
+/// A new symbolic link to TARGET, which needn't be there.
+///
 /// # Errors
 ///
 /// As `create_file`.
@@ -349,6 +361,17 @@ pub fn make_symlink(dir: &File, name: &[u8], target: &[u8]) -> io::Result<()> {
     let (name, target) = (component(name)?, c(target)?);
     // SAFETY: both end in a NUL and outlive the call.
     done(unsafe { symlinkat(target.as_ptr(), dir.as_raw_fd(), name.as_ptr()) })
+}
+
+/// The target of the symbolic link NAME in DIR.
+///
+/// # Errors
+///
+/// It isn't one, or what the file system gives.
+pub fn read_symlink(dir: &File, name: &[u8]) -> io::Result<Vec<u8>> {
+    let path = by_number(dir, name)?;
+    let target = std::fs::read_link(OsStr::from_bytes(path.as_bytes()))?;
+    Ok(target.into_os_string().into_vec())
 }
 
 #[cfg(test)]
@@ -365,10 +388,11 @@ thread_local! {
 ///
 /// As `create_file`.
 pub fn make_link(to_dir: &File, to: &[u8], dir: &File, name: &[u8]) -> io::Result<()> {
+    // autorewritten
     #[cfg(test)]
     if let Some((most, e)) = LINKS_MAX.get() {
-        let m = open_path(to_dir, to)?.metadata()?;
-        if std::os::unix::fs::MetadataExt::nlink(&m) >= most {
+        use std::os::unix::fs::MetadataExt as _;
+        if open_path(to_dir, to)?.metadata()?.nlink() >= most {
             return Err(io::Error::from_raw_os_error(e));
         }
     }
@@ -402,20 +426,16 @@ pub fn rename(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
     done(unsafe { renameat(dir, name.as_ptr(), dir, to.as_ptr()) })
 }
 
-/// Drops what was typed on standard input and not read yet.
-pub fn forget_input() {
-    // Not a terminal: then nothing was typed.
-    let _ = tcflush(0, TCIFLUSH);
-}
-
 /// As `rename`, and it is an error if something has the name TO.
 ///
 /// # Errors
 ///
 /// `AlreadyExists`, or what the file system gives.
 pub fn rename_new(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
+    // autorewritten
     match rename_noreplace(dir, name, to) {
-        // The kernel or the file system doesn't have it.
+        // The kernel or the file system doesn't have it.  A link isn't made
+        // over another name either.
         Err(e) if matches!(e.raw_os_error(), Some(ENOSYS | EPERM | EINVAL)) => {
             make_link(dir, name, dir, to)?;
             // Under its name it is there; the other one is only untidy.
@@ -427,9 +447,11 @@ pub fn rename_new(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
 }
 
 fn rename_noreplace(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
+    // autorewritten
     let (name, to) = (component(name)?, component(to)?);
     let dir = c_long::from(dir.as_raw_fd());
-    // SAFETY: both names end in a NUL and outlive the call.
+    // SAFETY: both names end in a NUL and outlive the call.  Every argument
+    // is 64 bits wide, as `syscall` takes them.
     let r = unsafe {
         syscall(
             NR_RENAMEAT2,
@@ -443,25 +465,10 @@ fn rename_noreplace(dir: &File, name: &[u8], to: &[u8]) -> io::Result<()> {
     done(c_int::try_from(r).map_err(|_| invalid())?)
 }
 
-/// The target of the symbolic link NAME in DIR.
-///
-/// # Errors
-///
-/// It isn't one, or what the file system gives.
-pub fn read_symlink(dir: &File, name: &[u8]) -> io::Result<Vec<u8>> {
-    let path = by_number(dir, name)?;
-    let to = std::fs::read_link(OsStr::from_bytes(path.as_bytes()))?;
-    Ok(to.into_os_string().into_vec())
-}
-
-/// The major and minor number in RDEV, as `stat` gives it: `device`'s other
-/// way.
-pub fn device_numbers(rdev: u64) -> (u32, u32) {
-    let part = |v: u64| u32::try_from(v).unwrap_or(u32::MAX);
-    (
-        part(rdev >> 8 & 0xfff),
-        part(rdev & 0xff | rdev >> 12 & 0xf_ff00),
-    )
+/// Drops what was typed on standard input and not read yet.
+pub fn forget_input() {
+    // Not a terminal: then nothing was typed.
+    let _ = tcflush(0, TCIFLUSH);
 }
 
 /// The owner of NAME itself.  An empty NAME is DIR (as in the calls below).

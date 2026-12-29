@@ -86,6 +86,7 @@ table, `SYSTEMS`:
 bko-mondo layout --media DIR [--media DIR]... [--set NAME=VALUE]... [--output FILE] [--json]
 bko-mondo layout --check FILE --media DIR [--media DIR]... [--json]
 bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json]
+bko-mondo systems [--json]
 ```
 
 - The first form makes a layout.  Without `--output` nothing is written: the
@@ -104,6 +105,12 @@ bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json
 - All three take every medium, in any order, as `unpack` does.  All of
   `unpack`'s refusals about media hold here too: a backup that can't be
   unpacked shouldn't cost anyone a disk.
+
+- `systems` lists every system that `layout` takes, one a line, with what `--set os=` takes for it.  It
+  needs no backup, and refuses every other option.  With `--json` it prints one document,
+  `bko-mondo-systems`, with the common fields of mondo-unpack.md, "The report", and `systems`: a list
+  of `{"name": "Debian 12", "os": "debian:12"}`.  Kali has no releases, so its `os` is `kali`.  The
+  list is made from `SYSTEMS`, the table above, so it can't differ from what `layout` takes.
 
 | Exit | Meaning |
 |---|---|
@@ -1428,7 +1435,9 @@ it.  It counts for itself before it writes, with a margin.
   that fstab mounts at two places is one, "/ and /srv/x", with its room once.  If they don't
   fit, or may not, it ends with 7, which nothing else means; 4 is a fault in the backup.  On top of a
   plain `check` the count costs nothing that can be measured (9.4 s and 9.4 s, 24.2 s
-  and 24.6 s).  `layout` itself doesn't read the sets, and takes a second or two;
+  and 24.6 s).  `layout` itself doesn't read the sets, and takes a second or two.  With `--json`
+  `larger_by_bytes` has how much larger than the old one the disk has to be (mondo-unpack.md,
+  "The report");
 - the words for bko-holt's `--fit` that give the new room of a larger disk to that file
   system.  They have to be in **each** `load` command.
 
@@ -2044,6 +2053,10 @@ only since `/srv/byhand` was mounted by hand, `backup_sources` and `root` in `mo
 
 A refusal while making it again is exit 3, whatever the file says.
 
+With `--json` a check also has `room`: what the layout alone says of each of its file systems.  So
+a program can ask which one gets a larger disk's new room before the whole backup is read.  What the
+files need is in `check --layout FILE --json` only.
+
 Making it again takes 0.2 s for `deb`, 0.4 s for `ubuefi` and 2 s for `rlvm`,
 whose sets are bzip2, so there is no reason to keep a second, weaker check.
 
@@ -2297,6 +2310,7 @@ fields of mondo-unpack.md, "The report", and:
 | `accepted` | true or false |
 | `loadable` | whether the file's own format is `bko-holt`, so that `load` would take it as it is.  True while the exit status is 4 is the warning of "The gate".  False if `--output` wrote nothing |
 | `edits` | `[{"path", "made", "file", "in_made", "in_file"}]`; empty for `make`.  The last two tell a value of null from none |
+| `room` | for `check`, for each file system of the layout: `mounted_at`, `also_mounted_at`, `on`, `holds_bytes`, `holds_inodes` and `fit`, with the values that `bko-mondo check --layout` has for them (mondo-unpack.md, "The report").  null for `make` and `accept` |
 
 `bko-mondo-error` gets a field `needs`, null or a list of `{"name", "why",
 "offer"}`, for `needs_answer`; and `faults`, null or a list of `{"path",

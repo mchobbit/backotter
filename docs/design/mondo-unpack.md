@@ -1359,7 +1359,12 @@ The first two formats also have:
 | `counts` | as `report::Counts`; `no_checksum` and `no_checksum_bytes` are the files whose data have none; null for a dry run |
 | `incomplete`, `notes` | each `{"items": [...], "unlisted": N}` |
 | `check_now` | the points above, as in the layout's `mondo.open`; null without `--layout`, in a dry run and in one that stopped |
-| `room` | `check --layout`: for each file system of the layout `mounted_at`, `also_mounted_at` (a list, nearly always empty), `on` (`ext4 on data/root`), `needs_bytes`, `needs_at_least_bytes`, `needs_at_most_bytes`, `holds_bytes`, `needs_inodes`, `holds_inodes` (null where there is no limit), `fits` (`yes`, `no`, `unsure`), `fit` (the words for `--fit`, or null) and `remedy` (null where they fit).  Else null |
+| `room` | `check --layout`: for each file system of the layout `mounted_at`, `also_mounted_at` (a list, nearly always empty), `on` (`ext4 on data/root`), `needs_bytes`, `needs_at_least_bytes`, `needs_at_most_bytes`, `holds_bytes`, `needs_inodes`, `holds_inodes` (null where there is no limit), `fits` (`yes`, `no`, `unsure`), `fit` (the words for `--fit`, or null), `larger_by_bytes` and `remedy` (both null where they fit).  Else null |
+
+`larger_by_bytes` is how much larger than the old one the disk has to be, the number that `remedy` has
+in words, so that a program needn't read it out of the text.  It counts only together with `fit`: the
+new room has to go to that file system.  It is null where the files don't fit, too, if a larger disk
+alone doesn't help: `fit` is null, or the file system lacks inodes ("Room").
 
 An item is `{"code", "path", "path_hex", "set", "text"}`.  `path` is absolute,
 as on the source; where it isn't UTF-8 the bad bytes are U+FFFD and `path_hex`
@@ -1367,6 +1372,13 @@ has the exact bytes in hex, otherwise null.  Something unknown is null, never
 left out.  The codes are `report::Code`'s names; one keeps its meaning.
 
 `bko-mondo-error` has `code` and `text` and is what exits 2 and 3 give.
+
+`check` and `unpack` give the same damage the same `code`, `path`, `path_hex` and `set`; the `text` can
+differ.  `check` can also name damage that `unpack` doesn't meet: in a partition image, and in a second
+copy of a big file with several names (mondo/README.md, "For programs").
+
+`layout` and `systems` have formats of their own, with the common fields above: mondo-layout.md,
+"Command line" and "What the user sees".
 
 ## Modules
 

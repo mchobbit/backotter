@@ -610,7 +610,9 @@ them.  It is the first thing to check when this is built.  If one is missing, th
 (A FAT32 disk can't hold a file of 4 GiB or more; DVD-sized ISO files can be larger.)
 
 Encrypted disks (LUKS), LVM groups that aren't active and RAID members aren't opened.  They
-are named on the screen as "not looked at", and where their disk is offered (screen 5).
+are named on the screen as "not looked at", and where their disk is offered (screen 5).  The same goes for
+a group of which only some volumes are active.  A file system with folders more than 4 levels down has "none
+up to 4 folders down", and its disk a sentence that says so.
 
 ### Always read-only
 
@@ -880,6 +882,8 @@ Notes:
   the disk already erased.  So the command makes a new plan after the erase, as bko-rescue does.
   What the person agreed to stays bound: the options are the same, the guide checks that the plan is for
   the chosen disks and no other, and that these are still the ones of the ERASE screen (step 11a).
+  It also has to say that `bko-holt` won't erase a disk again: `will_erase` is false for a disk with the
+  partitions that step 11 made.
   (An earlier version of this paper had one hash for both.)
 - **Step 9 begins with a look at the chosen disks.**  Hours can have passed since the choice.  A disk
   without a serial number or a link could have been taken for another one, which was never searched for a
@@ -1138,7 +1142,8 @@ Each run has a folder `/run/backotter/stick-mondo/<UTC time>/`, readable by root
 `/run` is RAM: **all of this is gone when the computer is switched off.**  Every end of the
 command says so.  To keep it, the person types `l`.  The last screen and screen F offer it.  A run that ended by
 itself before ERASE, or after a failed restore, asks "Enter: end   l: save the logs".  After `q` or Ctrl-C
-before ERASE nothing went wrong, and it isn't asked.
+before ERASE nothing went wrong, and it isn't asked.  After the answer the disks are looked at again: if the
+place isn't on the disk that was shown any more, nothing is written, and it asks again.
 
 ```
 Save the logs to:
@@ -1276,7 +1281,7 @@ In `testvm/test2/tests/`, in the way of `test_stick_restore_anydisk.py` (fake `l
 | `test_mondo_guide.py` | each decision in `bko-mondo-guide`, from saved JSON of real runs |
 | `test_store_scan_mondo.py` | the search: names, depth, renamed files, an ISO that isn't Mondo's, two backups in one folder, one backup on two disks, two copies, a medium twice, one missing, no last one, a disc, a file system mounted for writing by someone else |
 | `test_stick_mondo.py` | the whole command with **fake** `bko-mondo` and `bko-holt` on a terminal (a pty) |
-| `test_console_launcher.py` | the menu's item; refused in a dry run |
+| `test_console_launcher.py` | the menu's item; refused in a dry run (the command itself is, too: `test_stick_mondo.py`) |
 
 The fakes write each call into a list, and end with the exit code the test gives them.  The
 tests that matter most:

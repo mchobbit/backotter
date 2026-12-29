@@ -48,7 +48,8 @@ path by the kernel's name, such as `/dev/sdb`.
    with two texts.  The user's, all of 2026-12-29: `mondo-two-words` (D2), `mondo-read-before-erase`
    (D3), `mondo-no-smaller-disk` (D5), `mondo-no-usb-target` (D6), `mondo-damaged-word` (D7), in the
    guide; `mondo-menu-item` (D1) in the console.  "Default, not asked.": `mondo-new-room-from-1-gib`
-   and `mondo-no-entry` in the guide, `mondo-fat-utf8` and `mondo-ntfs-loop` in `bko-store`.
+   and `mondo-no-entry` in the guide, `mondo-fat-utf8` and `mondo-ntfs-loop` in `bko-store`,
+   `mondo-dry-run` in the command.
 
 ---
 
@@ -103,7 +104,8 @@ On standard error it writes one line for each file system as it starts on it,
    another file system, the part is searched, and it is in `not_looked_at` as `partial`.
 6. It looks for media: the top folder, and folders up to 4 levels below it.  `/a/b/c/d/x.iso` is
    found, `/a/b/c/d/e/x.iso` isn't.  Folders in the order of their names, the higher ones first.  No
-   symbolic link is followed, and no other mount is entered (a btrfs subvolume is).
+   symbolic link is followed, and no other mount is entered (a btrfs subvolume is).  If there are
+   folders further down, `limits` says so: nobody looked into them.
    - a folder with a readable `archives/THIS-CD-NUMBER` is a medium.  What is below it isn't looked
      at;
    - each regular file whose name ends in `.iso`, in upper or lower case, is mounted at `BASE/iso/N`
@@ -168,9 +170,9 @@ a whole number from 1 to 4294967295 with white space around it taken off.  Other
 | `*.disks` | the nodes of **all** disks a file system is on: below LVM and RAID, and every member, seed and copy of a btrfs, as `bk_disks` in `bko-stick-restore` finds them |
 | `looked_at[].how` | `mount`, or `bind` for one that was mounted already |
 | `looked_at[].iso_files` | how many `.iso` files it opened |
-| `not_looked_at[].code` | `encrypted` (LUKS, BitLocker), `lvm` (a physical volume with no active volume), `raid` (a RAID member that isn't in an active array), `zfs`, `no_driver` (the kernel can't mount this type), `type` (a file system the search doesn't know), `copy` (a copy of a btrfs), `mount_failed`, `read_failed`.  Swap, what `lsblk` finds nothing on, and an opened container (its content is looked at) aren't listed.  With `read_failed` the file system is in `looked_at` too: a part of it couldn't be read, and the rest was looked at.  `partial` is the same for a file system of which only the mounted part was seen |
+| `not_looked_at[].code` | `encrypted` (LUKS, BitLocker), `lvm` (a physical volume with no active volume; or with some, if others of its group aren't active, or LVM can't tell), `raid` (a RAID member that isn't in an active array), `zfs`, `no_driver` (the kernel can't mount this type), `type` (a file system the search doesn't know), `copy` (a copy of a btrfs), `mount_failed`, `read_failed`.  Swap, what `lsblk` finds nothing on, and an opened container (its content is looked at) aren't listed.  With `read_failed` the file system is in `looked_at` too: a part of it couldn't be read, and the rest was looked at.  `partial` is the same for a file system of which only the mounted part was seen |
 | `not_looked_at[].why` | one line for the screen |
-| `limits[].what` | `iso_files` |
+| `limits[].what` | `iso_files`: more than `max` files.  `folders`: there are folders more than `max` levels down |
 | `bad_isos` | an `.iso` file that couldn't be mounted, or whose `archives/THIS-CD-NUMBER` couldn't be read, with its size.  One that isn't Mondo's isn't listed |
 
 Each of `media`:
@@ -190,7 +192,13 @@ Each of `media`:
 | `serial` | `archives/SERIAL-STRING` without white space at its ends (at most 4 KiB), null without one.  This and the next two can have surrogates, as `name` |
 | `hostname` | the first line of `HOSTNAME` at the medium's top, at most 255 bytes, else null.  Mondo puts it on every medium |
 | `made` | `datestamp` in `tmp/mondorestore.cfg` of `images/all.tar.gz`, as it is written there, else null.  Only the first 256 MiB of what is packed in it are read.  Any fault gives null |
-| `records` | true if `images/all.tar.gz` is there |
+| `records` | true if `images/all.tar.gz` is there, also if it can't be read |
+
+**An LVM group of which only some volumes are active.**  `lvs --readonly` gives each volume of the
+group with the node that it has when it is active (`lv_dm_path`), and `lsblk` the nodes that are there.
+A pool isn't counted: its volumes show what is in it.  `pvs --readonly` says which group a physical
+volume is of.  If either doesn't name the group, it is `lvm` as well.  The active volumes are searched
+all the same.
 
 The search doesn't put media together and judges none.  That is the guide's part (`group`).
 
@@ -339,7 +347,7 @@ fields:
 | `disks` | the disks of this backup's media |
 | `held_disks` | the disks of **every** medium in the document, also of incomplete and single ones |
 | `chosen` | the backup that `next` is about, for `one`; else null |
-| `doubts` | what on each disk the search couldn't see: `not_looked_at`, `limits`, and `bad_isos` that aren't empty files.  It stands with the disk on screens 5 and 7 and in `places`: "It can hold a Mondo backup that wasn't seen: ...".  The last search that saw the disk counts.  A disk that no search saw has "It wasn't searched for a Mondo backup." |
+| `doubts` | what on each disk the search couldn't see: `not_looked_at`, `limits`, and `bad_isos` that aren't empty files.  It stands with the disk on screens 5 and 7 and in `places`: "It can hold a Mondo backup that wasn't seen: ...".  Of a limit `folders` the entry also has `folders`, the number, and the text is a sentence of its own: "It was searched for a Mondo backup only up to 4 folders down."  Nearly every system disk has that.  The last search that saw the disk counts.  A disk that no search saw has "It wasn't searched for a Mondo backup." |
 
 Which media belong together:
 
@@ -485,7 +493,7 @@ letters.  Not a partition table's ID.
 
 `--restored` names the disks that this run of the command has restored onto: only the words change.
 
-### `plan PLAN --exit N --choice C --facts F` : steps 6 and 8
+### `plan PLAN --exit N --choice C --facts F [--after-erase]` : steps 6, 8 and 11a
 
 `PLAN` is the output of `LOAD --json`.
 
@@ -497,7 +505,7 @@ letters.  Not a partition table's ID.
 | `in_use` | 4: `in_use`, `held_unreleasable` | shows it; `do` `look` (the plan again), `back` or `stop` |
 | `same_ids` | 4: `duplicate_vg` | the text of `other_disk`; `do` `back` or `stop` |
 | `close` | 4: only `ours_busy` | `LOAD --only close --commit --json`, then the plan again.  A second `close` in a row is `stop` |
-| `stop` | any other code, 2, 3, or a plan whose disks aren't the chosen ones | shows it and ends |
+| `stop` | any other code, 2, 3, or a plan whose disks aren't the chosen ones; with `--after-erase` also one that would erase a disk again | shows it and ends |
 
 With several problems the lowest row of this table wins, but for `close`, which needs to be alone.
 `reason` is one line, for a plan after the erase that isn't `ok`: the restore has failed then.
@@ -506,6 +514,12 @@ With several problems the lowest row of this table wins, but for `close`, which 
 `source.name`, `target.path` (the node), `target.size_bytes`, `target.serial` (without white space
 at its ends; null and "" are the same); each pick is there once; and `erase` has just the names
 after `--erase` in `load_options`.
+
+**`--after-erase`** is for the plan of step 11a.  `bko-holt` leaves a disk's partitions as they are if they
+are the ones that it made in step 11, and its plan says so: `target.will_erase` is false.  If that isn't
+so for one of the disks, step 12 would erase it, and `ERASE` was typed for what was on it before.  A disk
+without a serial number can be another one by then, and `still-chosen --after-erase` doesn't compare what
+is on it.  A missing `will_erase` counts as true.
 
 The command itself then runs `bko-stick-stacks esp-unmounted W/plan.txt /mnt/bko-target` for a UEFI
 layout.  A line of output means `stop`.
@@ -605,14 +619,20 @@ chosen to go on with what could be read.
 
 `losses` has the lines of screen 9 for what isn't as it was.
 
-### `finished`, `failure`, `cannot`, `places`
+### `finished`, `failure`, `cannot`, `places`, `same-place`
 
 | Word | Makes | `do` |
 |---|---|---|
 | `finished --checked D --choice C --facts F --found G --copied V --booted B --ram yes\|no --run W [--no-entry] [--warnings FILE]` | screen 9.  `--ram`: the stick can be taken out now.  `--warnings`: those of the boot step, one a line | `start`, `logs`, `poweroff`, `menu` |
 | `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same reason twice; for `step` and `other` the same step with the same words) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
 | `cannot --reason TEXT [--found G]` | screen U, with a `--media` for each of the backup's folders, a line each with `\` at its end | `stop` |
-| `places --facts F [--found G]... [--choice C] [--stick DISK]` | the question where the logs go.  The stick is there if it has a BACKOTTER partition (FAT).  Others: a file system that is mounted nowhere, is ext4, FAT, exFAT, btrfs or XFS, and is on a USB disk that isn't held and isn't a target | `save` (`value` the device), `stop` |
+| `places --facts F [--found G]... [--choice C] [--stick DISK]` | the question where the logs go.  The stick is there if it has a BACKOTTER partition (FAT).  Others: a file system that is mounted nowhere, is ext4, FAT, exFAT, btrfs or XFS, and is on a USB disk that isn't held and isn't a target.  `places` lists the devices, and `shown` has each with its file system and its disk, without what is on the disk's other partitions | `save` (`value` the device), `stop` |
+
+`same-place --shown P --device NODE --facts F [--found G]... [--choice C] [--stick DISK]` comes after the
+answer, with facts from after it, and P is the document of `places`.  `next` is `same`, with the file
+system in `fstype` for `mount`, or `changed`, with a text: the place isn't offered any more, or its disk or
+its file system is another one.  The question can stay open for hours, and the backup's disk can have that
+name by then.  After `changed` the command asks again.
 
 ### `limits`, `systems FILE`
 
@@ -655,6 +675,7 @@ one is `NAME-2.EXT`, and so on.  The newest is the one in use.
 | `partition.events`, `make.events`, `boot.events`, `close.events` | steps 11, 12, 14, 15 | |
 | `unpack.json`, `copied.json` | step 13 | |
 | `bko-holt-log/` | a copy of `/run/bko-holt/log/` | |
+| `places.json`, `same-place.json` | `places`, `same-place` | |
 | `RESULT` | the command | below |
 
 What the programs write to standard error goes to `run.log`, but for lines with a percent.
@@ -679,8 +700,8 @@ The first line is one of:
 
 If step 11 ends with `untouched`, the word is `STOPPED`: ERASE was typed, but nothing was erased.
 
-These are the exit codes that `bko-stick-restore` has for the same things.  A usage error, and
-"another run is going", end with 1 and make no run folder.  The last line of `RESULT` has the
+These are the exit codes that `bko-stick-restore` has for the same things.  A usage error, a dry run,
+and "another run is going", end with 1 and make no run folder.  The last line of `RESULT` has the
 targets with a space between them, or is empty.
 
 The logs are saved as one file, `bko-mondo-logs-YYYYMMDD-HHMMSS.tar.gz`, with the folder
@@ -696,7 +717,7 @@ The logs are saved as one file, `bko-mondo-logs-YYYYMMDD-HHMMSS.tar.gz`, with th
 
 | Step | Commands |
 |---|---|
-| start | root?  `stick_lock bko-stick-mondo 1`.  The run folder.  Screen 0.  `bko-store release --base "${BKO_STORE_BASE:-/run/bko-store}"`: what bko-rescue's search left on this console.  If `/run/bko-holt` has marks and a layout of an earlier run is known: "Closing what an earlier run left", below |
+| start | root?  With `bko.dry-run` on the kernel's command line it says so and ends, exit 1.  `stick_lock bko-stick-mondo 1`.  The run folder.  Screen 0.  `bko-store release --base "${BKO_STORE_BASE:-/run/bko-store}"`: what bko-rescue's search left on this console.  If `/run/bko-holt` has marks and a layout of an earlier run is known: "Closing what an earlier run left", below |
 | 1 | `bko-store scan --mondo --exclude-disk STICK`; `group`; `release --mondo --keep ...` |
 | 2 | `bko-mondo layout MEDIA [--set ...]... --output W/layout.json --json`; `layout-said` |
 | 3 | `bko-mondo layout --check W/layout.json MEDIA --json`, and once without `--json`; `describe`; `guesses` |
@@ -708,11 +729,12 @@ The logs are saved as one file, `bko-mondo-logs-YYYYMMDD-HHMMSS.tar.gz`, with th
 | 9 | `facts --systems`; `still-chosen` (before step 8's plan); `confirm` |
 | 10 | `facts`; `same-disks`; `there` |
 | 11 | `LOAD --only partition --commit --json --expect-plan HASH`; `events --stage partition` |
-| 11a | `facts`; `still-chosen --after-erase`; `LOAD --json`; `plan`: the new `HASH` |
+| 11a | `facts`; `still-chosen --after-erase`; `LOAD --json`; `plan --after-erase`: the new `HASH` |
 | 12 | `LOAD --through mount --commit --json --expect-plan HASH`; `events --stage format --stage mount` |
 | 13 | `bko-mondo unpack --layout W/layout.json MEDIA --json`; `there`; `copied` |
 | 14 | `LOAD --only boot --commit --json`; `events --stage boot` |
 | 15 | `LOAD --only close --commit --json`; `events --stage close` |
+| the logs, if asked for | `facts`; `places`; the question; `facts`; `same-place`; `mount -t FSTYPE -o rw,nodev,nosuid,noexec`; `umount`.  From the start again after `changed` |
 
 - `HASH` of step 11 is `hash` of `W/disks-shown.json`, the document of the ERASE screen, and of nothing
   else.  That of step 12 is of the plan of step 11a.
@@ -843,7 +865,8 @@ proven by the unit tests.
 |---|---|
 | It will find an ISO file up to 4 folders down, whatever its name, and a folder or disc with a medium's content | S |
 | It will name every medium it finds, with its disks, also one of a backup that isn't complete | S |
-| It won't find one deeper down, or behind a symbolic link | S |
+| It won't find one deeper down, or behind a symbolic link.  It will say that there are folders further down | S |
+| It will say so if not every volume of an LVM group is active, or it can't be told | S |
 | It will say which file systems it didn't look at, and why | S |
 | It will stop after 200 ISO files on one file system, and say so | S |
 | It won't use a mount option other than those in section 2, and each has `ro` | S |
@@ -870,6 +893,8 @@ proven by the unit tests.
 | It will show damage and lack of room together | G |
 | It will take "doesn't fit" for good only if the picked disk is large enough and its new room goes there | G |
 | It will say `changed` if any field of a target or held disk differs | G |
+| It won't take a plan after the erase that would erase a disk again | G |
+| It will say `changed` if the place for the logs isn't on the disk that was shown | G |
 | It won't let a control character through, or a line over 80 columns | G |
 | It will take a problem or refusal that it doesn't know for `stop` | G |
 | It will say of each disk that it offers or erases what the search couldn't see on it | G |
@@ -892,7 +917,9 @@ proven by the unit tests.
 | It will go on if the terminal goes away after ERASE, and keep the log whole | M |
 | It won't run while another of the stick's tools does | M, L |
 | It won't change a restored file | I |
-| It will save the logs only after the person chose where | M |
+| It will save the logs only after the person chose where, and only on the disk that was shown | M |
+| It won't write any more after the erase if the plan would erase a disk again | M |
+| It won't start in a dry run | M |
 
 **The way in**
 
@@ -900,7 +927,7 @@ proven by the unit tests.
 |---|---|
 | The first notes and the menu's item `m` will name the Mondo restore | C |
 | The menu will still ask `Choose [1-6]: ` | C |
-| The item won't start in a dry run | C |
+| The item won't start in a dry run, and the first notes don't name the command there | C |
 
 The console starts `/usr/local/bin/bko-stick-mondo` on its terminal and shows no result screen of
 its own: the command has one.  `do` `menu` ends the command.  The console then shows its menu after a whole

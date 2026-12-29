@@ -1181,7 +1181,11 @@ cell is the image.  Its header has the options and the results.  Three things ar
   (mondo-guided.md).  `guided.py` sits at the image's console, waits for the words of each
   screen, and types the answers.  All else is as without it, and two things are looked at
   besides: nothing is written to a disk before the word ERASE, and the calls that write are
-  those of the page.  Written on 2026-12-29; it hasn't run in an image yet.
+  those of the page.  The command has `unpack`'s report as JSON; `guided.py watch` makes the page
+  of it that `judge.py` reads, with the time of the command's own file, by which `judge.py` tells
+  what came after `unpack`.  It ends before anything is judged, and if it failed that is
+  HARNESS.  Written on 2026-12-29; it hasn't run in an image yet.  Three saved reports of
+  2026-12-27 (`bz`, `rlvm`, `ubuefi`), turned into JSON and back by it, are judged as the originals.
 - **The comparison** is `stick-judge.py`'s, on `judge.py`'s rules, for the backups of
   2026-12-22, of whose sources only the files were recorded, and of two what `blkid`,
   `sfdisk`, `tune2fs`, `xfs_info`, `pvs`, `lvs` and `efibootmgr` said: the same tools are

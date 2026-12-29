@@ -94,6 +94,7 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 | It will show what `bko-holt`, which makes the disk, warns of | G `test_the_plans_warnings` |
 | It will show the model, serial number, size and content of the disk that it erases | G `Confirm` |
 | It won't choose a disk for you | M `TheDisks` |
+| It won't start in a dry run (`bko.dry-run`), since it erases disks.  Only `--help` and `--systems` work there | M `test_not_in_a_dry_run` |
 
 **Which disks it uses**
 
@@ -104,6 +105,8 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 | It will say for each disk why it isn't offered | G `Disks` |
 | It will say of a disk that it offers if something on it couldn't be searched for a Mondo backup | G `test_what_wasnt_searched`, M `test_what_wasnt_searched_is_on_the_erase_screen` |
 | It won't refuse such a disk: you decide | G `test_what_wasnt_searched` |
+| It will say of a disk that it searched only up to 4 folders down, if there are more folders | S `test_folders_that_are_too_far_down_are_told`, G `test_folders_that_are_too_far_down`, `test_what_wasnt_searched` |
+| It will say so if some volumes of an LVM group aren't active, for it can't search them | S `test_a_group_of_which_a_volume_isnt_active` |
 | It will say if other disks may lose data too, because they share an LVM group with it | G `test_a_group_that_pvs_couldnt_name`, `test_a_group_and_what_cant_be_read` |
 | It won't erase anything if a disk changed, or the backup went away, while it waited for `ERASE` | M `WhileTheQuestionWasOpen` |
 | It won't erase a disk that was changed for another one since you chose it.  It searches again | M `test_it_was_changed_during_the_read`, G `test_still_chosen` |
@@ -127,6 +130,7 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 |---|---|
 | It will go on after `ERASE` if you press Ctrl-C or if the terminal goes away | M `SignalsAfterTheWord` |
 | It will look at the disk again after the erase, and won't write to another one | M `test_the_plan_after_the_erase` |
+| It won't erase a disk a second time without asking.  If the disk doesn't have the partitions that it just made, it stops | M `test_the_plan_after_the_erase_would_erase_again`, G `test_a_plan_after_the_erase_may_not_erase_again` |
 | It won't say "RESTORED" if the backup couldn't be read any more, or a step failed | M `AfterTheWord` |
 | It won't make a half-copied system start, unless you type `g` | M `test_the_backup_couldnt_be_read_any_more`, `test_go_on_with_what_was_copied` |
 | It will list what couldn't be restored | M `test_not_everything_was_restored` |
@@ -145,6 +149,7 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 |---|---|
 | It will let go of the backup before it tells you to unplug it | M `test_the_backup_is_let_go_of_before_the_last_screen` |
 | It will save the logs only if you ask for it, and only where you say | M `SavingTheLogs` |
+| It won't write them to another disk that has taken the name of the one you chose.  It asks again | M `test_the_disk_was_changed_while_the_question_was_open`, G `test_same_place` |
 | It will offer to save them if it ended by itself before `ERASE`, and in a second try also after `q` | M `test_after_an_end_before_the_erase` |
 | It won't say that they are saved if the disk for them gave an error | M `test_the_disk_for_the_logs_gives_errors` |
 | It won't send anything over a network | M `test_nothing_else_writes_to_a_disk` |
@@ -154,7 +159,7 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 | | Tests |
 |---|---|
 | The text menu has the item `m`, and the first screen after the start names the command | C `test_the_menus_mondo_item`, `test_the_first_notes_name_bko_stick_mondo` |
-| Item `m` won't start in a dry run | C `test_a_dry_runs_menu_refuses_m` |
+| Item `m` won't start in a dry run, and the first screen doesn't name the command then | C `test_a_dry_runs_menu_refuses_m`, `test_the_first_notes_name_bko_stick_mondo` |
 | It will offer a shell below the last screen, unless the restore went well | C `test_a_shell_below_its_last_screen` |
 
 ## What it can't restore

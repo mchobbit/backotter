@@ -72,7 +72,7 @@ esac
 
 W='' LOG=/dev/null PROBE=$RUNS/probe SAVE=$RUNS/save
 STEP="start" RESULT='' REASON='' AFTER=''
-ERASED=no       # no, maybe, yes: whether a disk was erased by this run of the command
+declare -A ERASED=()    # each disk that this run of the command erased (yes), or may have erased (maybe)
 WRITING=no      # yes from the word ERASE to the end of the restore: no key stops it
 OPEN=no         # yes: bko-holt may have something of the target open
 CLOSED=no       # yes: what an earlier run left open was closed
@@ -82,12 +82,11 @@ KEEP_MEDIA=no   # yes: the backup stays mounted when the command ends (screen U)
 WRAPPED=no CHILD='' INPUT=yes INPLACE=no LINE=no
 OFFER_LOGS=no   # yes: it ended for a reason that someone may have to look into
 GO=find KEY='' THEN=describe
-FOUND='' FOUNDS=() MEDIA=() SEEN_DISKS=''
-NEW_SEARCH=no   # yes: a disk here may be one that no search has seen
-MADE_DISKS=''   # the disks right after the erase, from disks_here
-OTHER_DISK=no   # yes: a target isn't the disk that was erased any more, or may not be
+FOUND='' FOUNDS=() MEDIA=()
+SEEN_DISKS=''   # the disks that count as searched for a backup, as they were then: lines of disks_here
+MADE_DISKS=''   # the disks that this run made, as they were right after the erase: lines of disks_here
 ANSWERS=() SYSTEMS='' LAYOUT='' LAYOUT_TEXT='' CHECKED='' TOKEN='' BOOTED=bios
-FACTS='' CHOSEN='' PICKS=() CHOICE='' OPTIONS='' LOAD=() TARGETS=() RESTORED=() WERE_ERASED=() MODE='' NO_ENTRY=() AGAIN=()
+FACTS='' CHOSEN='' PICKS=() CHOICE='' OPTIONS='' LOAD=() TARGETS=() OURS=() MODE='' NO_ENTRY=() AGAIN=()
 IDS='' PLAN='' PLAN_RC='' SHOWN='' HASH='' EVENTS='' ENDED='' WHY='' CAUSE='' WARNINGS=''
 CHECK='' CHECK_RC='' CHECK_SAID='' IS_THERE='' DMESG='' SINCE=0 NEED_READ=yes GO_ON=() FITS_ASKED=()
 READ_THERE='' READ_DMESG='' READ_SINCE=0
@@ -113,7 +112,7 @@ run() {
 }
 die() { REASON=$* OFFER_LOGS=yes; exit 1; }
 # In a second try the disk is erased already.
-nothing() { if [[ $ERASED == no ]]; then echo "Nothing was erased."; else echo "Nothing more was erased."; fi; }
+nothing() { if [[ ${#ERASED[@]} -eq 0 ]]; then echo "Nothing was erased."; else echo "Nothing more was erased."; fi; }
 
 # A line that is rewritten in place, on a terminal that isn't a serial console.
 live() {
@@ -483,8 +482,9 @@ look_for_stick() {
 STICK_ARGS=()
 # disks_here: a line for each disk and partition, with all that tells it from another one: a disk without a serial
 # number that takes the place of one of the same model and size differs only in what is on it.  Not the partitions of
-# a RAID or the like: they come and go when it is opened and closed.
+# a RAID or the like: they come and go when it is opened and closed.  What udev is still looking at isn't told yet.
 disks_here() {
+    udevadm settle --timeout=10 >/dev/null 2>&1
     lsblk -bnrpo NAME,TYPE,SIZE,MODEL,SERIAL,WWN,PTUUID,FSTYPE,UUID 2>/dev/null |
         awk '$2 == "disk" { d = $1; print } $2 == "part" && index($1, d) == 1 { print }'
 }
@@ -492,16 +492,38 @@ disks_here() {
 #   others   those of all other disks
 #   all      those of DISK
 #   table    those of DISK, without its file systems
-#   disk     that of DISK, without what is on it
 lines_of() {
     # Empty columns stay columns.  The partitions come after their disk.
     awk -F'[ ]' -v OFS=' ' -v what="$1" -v names=" ${*:2} " '
+        !NF { next }
         $2 == "disk" { one = index(names, " " $1 " ") > 0 }
         what == "others" { if (!one) print; next }
-        !one || what == "disk" && $2 != "disk" { next }
-        what != "all" { $8 = $9 = "" }
-        what == "disk" { $7 = "" }
+        !one { next }
+        what == "table" { $8 = $9 = "" }
         { print }'
+}
+# made DISK HERE: whether DISK is one that this run made.  bko-holt gave it its partition table; the file systems in it
+# came later.
+made() {
+    local now
+    now=$(lines_of table "$1" <<<"$2")
+    [[ -n $now && $now == "$(lines_of table "$1" <<<"$MADE_DISKS")" ]]
+}
+# nothing_new DISK HERE: whether DISK is as it was searched, or with less on it.
+nothing_new() {
+    awk -F'[ ]' '
+        FILENAME == ARGV[1] { was[$1] = $0; next }
+        { if (!split(was[$1], w, /[ ]/)) new = 1
+          for (i = 1; i <= 9; i++) if ($i != w[i] && (i < 7 || $i != "")) new = 1 }
+        END { exit new }' <(lines_of all "$1" <<<"$SEEN_DISKS") <(lines_of all "$1" <<<"$2")
+}
+# set_ours: in OURS, the guide's options for the disks that have an earlier restore of this run on them.
+set_ours() {
+    local x here
+    OURS=() here=$(disks_here)
+    while read -r x; do
+        ! made "$x" "$here" || OURS+=(--restored "$x")
+    done < <(awk '$2 == "disk" { print $1 }' <<<"$MADE_DISKS")
 }
 
 # get_facts [systems]: what the disks are now, in FACTS; with "systems" also
@@ -546,19 +568,14 @@ there() {
 
 # find_backup: until one is chosen.  With KEY it looks for that one again.
 find_backup() {
-    local scan dir x here
-    local -a stick=() keep=() same=()
+    local scan dir
+    local -a stick=() keep=()
     STEP="looking for the backup"
     # What was read before was read from other mounts, if not from another disk.
     NEED_READ=yes
     look_for_stick
     show "" "Looking for Mondo backups.  Nothing is written."
-    here=$(disks_here)
-    # A disk that is another one now isn't an earlier restore of this backup.
-    for x in "${RESTORED[@]}"; do
-        [[ $(lines_of all "$x" <<<"$here") != "$(lines_of all "$x" <<<"$SEEN_DISKS")" ]] || same+=("$x")
-    done
-    RESTORED=("${same[@]}") SEEN_DISKS=$here NEW_SEARCH=no
+    SEEN_DISKS=$(disks_here)
     fresh scan scan .json
     [[ -z $STICK ]] || stick=(--exclude-disk "/dev/$STICK")
     tool quiet "$scan" "$STORE" scan --mondo "${stick[@]}"
@@ -754,8 +771,9 @@ choose_disks() {
     STEP="choosing the disk"
     FITS_ASKED=() NO_ENTRY=()
     # A disk that was connected or exchanged since the search may have a Mondo backup on it too.
-    if [[ $NEW_SEARCH == yes || $(disks_here) != "$SEEN_DISKS" ]]; then
-        say "the disks aren't those of the search any more"
+    if [[ $(disks_here | sort) != "$(sort <<<"$SEEN_DISKS")" ]]; then
+        show "" "A disk may have changed since the last search, so the disks are searched again."
+        [[ $NEED_READ == yes ]] || show "The whole backup is read again after that."
         GO=find THEN=choose
         return
     fi
@@ -847,9 +865,8 @@ make_plan() {
 # look_ahead: the IDs and bko-holt's plan.  Fails if it has to go on elsewhere (GO).
 look_ahead() {
     local said x closed=no
-    local -a ours=()
-    for x in "${RESTORED[@]}"; do ours+=(--restored "$x"); done
-    doc IDS ids ids "$CHECKED" --facts "$FACTS" --choice "$CHOICE" --found "$FOUND" "${ours[@]}"
+    set_ours
+    doc IDS ids ids "$CHECKED" --facts "$FACTS" --choice "$CHOICE" --found "$FOUND" "${OURS[@]}"
     case $NEXT in
         ok) ;;
         other_disk | backup_disk)
@@ -901,7 +918,7 @@ read_backup() {
     local x
     STEP="reading the whole backup"
     x="Nothing is erased yet."
-    [[ $ERASED == no ]] || x="Nothing more is erased until you type $ERASE."
+    [[ ${#ERASED[@]} -eq 0 ]] || x="Nothing more is erased until you type $ERASE."
     show "" "Reading the whole backup, to look for damage and to see that the files fit." \
         "$x" "This takes about as long as the restore itself." \
         "You can leave the computer alone: it asks you once more before it erases." ""
@@ -951,8 +968,7 @@ judge_check() {
 # ---- steps 9 and 10: the last question ---------------------------------------------------------------------------------
 
 confirm() {
-    local x facts said
-    local -a ours=()
+    local facts said
     STEP="asking before the erase"
     get_facts systems
     # Hours can have passed since the choice.  A disk that is another one now has
@@ -963,9 +979,9 @@ confirm() {
         return
     fi
     look_ahead || return
-    for x in "${RESTORED[@]}"; do ours+=(--restored "$x"); done
+    set_ours
     doc SHOWN disks-shown confirm --plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$FACTS" "${FOUNDS[@]}" \
-        --checked "$CHECKED" --check "$CHECK_SAID" --ids "$IDS" "${ours[@]}" "${STICK_ARGS[@]}" "${AGAIN[@]}"
+        --checked "$CHECKED" --check "$CHECK_SAID" --ids "$IDS" "${OURS[@]}" "${STICK_ARGS[@]}" "${AGAIN[@]}"
     [[ $NEXT != stop ]] || refused_by "$SHOWN"
     [[ $NEXT == ask ]] || unknown "$NEXT"
     ask "$SHOWN"
@@ -1029,8 +1045,9 @@ cause_of() { CAUSE=$1; ! target_fails || CAUSE=target; }
 
 restore() {
     local x
+    local -a new=()
     [[ $TYPED == "$ERASE" && -n $HASH ]] || die "a fault in BackOtter: nothing was confirmed"
-    WARNINGS='' MADE_DISKS='' OTHER_DISK=no
+    WARNINGS=''
     no_stop
     show "" "Restoring.  Leave the computer on, and leave the backup connected." ""
 
@@ -1038,30 +1055,26 @@ restore() {
     [[ ${#TARGETS[@]} -eq 1 ]] || LABEL="erase the disks"
     SINCE=$(now)
     # Until its events say something else.
-    [[ $ERASED == yes ]] || ERASED=maybe
+    for x in "${TARGETS[@]}"; do
+        [[ -n ${ERASED[$x]-} ]] || { ERASED[$x]=maybe; new+=("$x"); }
+    done
     AGAIN=(--erased yes)
     writing partition step --only partition --expect-plan "$HASH"
     ended partition
     case $NEXT in
         ok)
-            [[ $ERASED == yes ]] || WERE_ERASED=()
-            ERASED=yes
-            for x in "${TARGETS[@]}"; do
-                [[ " ${RESTORED[*]} " == *" $x "* ]] || RESTORED+=("$x")
-                [[ " ${WERE_ERASED[*]} " == *" $x "* ]] || WERE_ERASED+=("$x")
-            done
+            for x in "${TARGETS[@]}"; do ERASED[$x]=yes; done
             done_line "$TOOK"
             ;;
         untouched)
             stop_line
-            [[ $ERASED == yes ]] || ERASED=no AGAIN=()
+            for x in "${new[@]}"; do unset "ERASED[$x]"; done
             may_stop
             screen "$ENDED"
             die "$WHY"
             ;;
         *)
             stop_line
-            [[ $ERASED == yes ]] || WERE_ERASED=("${TARGETS[@]}")
             cause_of other
             failed "$CAUSE" "$WHY" maybe
             return
@@ -1070,7 +1083,7 @@ restore() {
 
     STEP="make partitions and file systems" LABEL=$STEP
     SINCE=$(now)
-    plan_again || { stop_line; cause_of other; failed "$CAUSE" "$WHY" yes; return; }
+    plan_again || { stop_line; cause_of "$CAUSE"; failed "$CAUSE" "$WHY" yes; return; }
     OPEN=yes
     writing make step --through mount --expect-plan "$HASH"
     ended format mount
@@ -1087,27 +1100,25 @@ restore() {
 # plan_again: the plan for the steps after the erase, in HASH.  bko-holt's plan
 # also has what it finds on the disk, and closes what holds it: so the one of the
 # ERASE screen needn't be right any more.  It has to be for the same disks, and it
-# may not erase them again: nobody said ERASE to that.
+# may not erase them again: nobody said ERASE to that.  If it fails: CAUSE, WHY.
 plan_again() {
     local facts=$FACTS now
+    CAUSE=other
     get_facts
     now=$FACTS FACTS=$facts
     if ! same_choice "$facts" "$now" --after-erase; then
-        OTHER_DISK=yes
-        WHY=$(field "$SAID" changed) || broken
-        WHY="the disk isn't the one that was erased any more: ${WHY//$'\n'/; }"
+        WHY=$(field "$SAID" changed) && CAUSE=$(field "$SAID" cause) || broken
+        WHY="it can't go on after the erase: ${WHY//$'\n'/; }"
         return 1
     fi
     make_plan "$now" --after-erase
     if [[ $NEXT != ok ]]; then
-        # A plan without a problem that isn't good is for another disk, or would erase it again; and what bko-holt
-        # can't restore onto isn't the disk that it has just erased.
-        [[ $NEXT != choose && ( $NEXT != stop || $PLAN_RC -ne 0 ) ]] || OTHER_DISK=yes
         WHY=$(field "$SAID" reason) || broken
         WHY="bko-holt can't go on after the erase: $WHY"
         return 1
     fi
-    MADE_DISKS=$(disks_here)
+    # Only now is it known that the partitions on them are those that were just made.
+    MADE_DISKS=$(lines_of others "${TARGETS[@]}" <<<"$MADE_DISKS"; disks_here | lines_of table "${TARGETS[@]}")
     HASH=$(field "$SAID" hash) && [[ $HASH =~ ^[0-9a-f]{64}$ ]] || die "the plan has no hash"
 }
 
@@ -1189,33 +1200,33 @@ last_step() {
     done
 }
 
-# look_at_targets: after a failure, whether the targets are still the disks that were erased (OTHER_DISK), and whether
-# a disk here is one that no search has seen (NEW_SEARCH).  What this run wrote itself is no reason for a search.
+# look_at_targets yes|maybe: the targets after a failure; the argument is whether the erase was done.  A target still counts
+# as searched if it is what this run made, or, where the erase failed, if nothing is on it that wasn't there before.  Else
+# it can be another disk, and it is left out of SEEN_DISKS: then choose_disks searches again.
+# It returns 0 if all of them count, 2 if one doesn't, else 1: one is gone.
 look_at_targets() {
-    local here x now was
-    run udevadm settle --timeout=10
+    local here x rc=0
     here=$(disks_here)
-    [[ $OTHER_DISK == no ]] || NEW_SEARCH=yes
-    [[ $(lines_of others "${TARGETS[@]}" <<<"$here") == "$(lines_of others "${TARGETS[@]}" <<<"$SEEN_DISKS")" ]] || NEW_SEARCH=yes
     for x in "${TARGETS[@]}"; do
-        now=$(lines_of disk "$x" <<<"$here") was=$(lines_of disk "$x" <<<"$SEEN_DISKS")
-        if [[ -n $now && -n $MADE_DISKS ]]; then
-            now=$(lines_of table "$x" <<<"$here") was=$(lines_of table "$x" <<<"$MADE_DISKS")
+        if [[ -z $(lines_of all "$x" <<<"$here") ]]; then
+            say "$x isn't there"
+            ((rc)) || rc=1
+        elif made "$x" "$here" || { [[ $1 == maybe ]] && nothing_new "$x" "$here"; }; then
+            SEEN_DISKS=$(lines_of others "$x" <<<"$SEEN_DISKS"; lines_of all "$x" <<<"$here")
+            continue
+        else
+            say "$x may be another disk now"
+            rc=2
         fi
-        [[ $now != "$was" ]] || continue
-        NEW_SEARCH=yes
-        # One that is gone was erased all the same.
-        [[ -z $now ]] || OTHER_DISK=yes
+        SEEN_DISKS=$(lines_of others "$x" <<<"$SEEN_DISKS")
     done
-    # From here on nothing is written, so any difference is another disk.
-    SEEN_DISKS=$here
-    [[ $OTHER_DISK == no ]] || { say "a target may be another disk now"; RESTORED=(); }
+    return "$rc"
 }
 
 # failed CAUSE WHY ERASED [ended]: screen F.  It returns with GO: choose (or
 # find) to run it again, boot to go on with what was copied.
 failed() {
-    local said why erased=$3
+    local said why
     local -a more=()
     say "failed: $STEP: $1: $2"
     # The same reason is the same disk or the same lack of room; else the same words at the same step.
@@ -1225,11 +1236,10 @@ failed() {
     # With the files copied they stay mounted until it's known what comes next.
     if [[ -n ${4:-} ]]; then more=(--copy-ended); else close_disks; fi
     RESULT=FAILED REASON=$2
-    look_at_targets
-    # What was copied isn't on another disk, so there is nothing to go on with.
-    [[ $OTHER_DISK == no ]] || more=()
-    [[ $OTHER_DISK == no || $erased != yes ]] || erased=other
-    doc said failure failure --cause "$1" --step "$STEP" --reason "$2" --choice "$CHOICE" --found "$FOUND" --erased "$erased" \
+    look_at_targets "$3"
+    # What was copied is only on the disk that was erased: without it there is nothing to go on with.
+    case $? in 0) ;; 1) more=() ;; *) more=(--in-doubt) ;; esac
+    doc said failure failure --cause "$1" --step "$STEP" --reason "$2" --choice "$CHOICE" --found "$FOUND" --erased "$3" \
         --count "$COUNT" "${more[@]}"
     while :; do
         ask "$said"
@@ -1351,6 +1361,13 @@ save_logs() {
     fi
 }
 
+# show_erased yes|maybe HEAD: the disks of which ERASED says so, below the line HEAD.
+show_erased() {
+    local x
+    x=$(for x in "${!ERASED[@]}"; do [[ ${ERASED[$x]} != "$1" ]] || echo "  $x"; done | sort)
+    [[ -z $x ]] || show "$2" "$x"
+}
+
 # shellcheck disable=SC2329  # the trap's
 finish() {
     trap - EXIT
@@ -1365,7 +1382,7 @@ finish() {
     # the backup's disk can be out by now.
     if [[ $WRAPPED == no || $RESULT != RESTORED && $RESULT != PARTLY ]]; then
         [[ $KEEP_MEDIA == yes ]] || run "$STORE" release --mondo
-        [[ $RESULT == RESTORED || $RESULT == PARTLY ]] || { RESULT=STOPPED; [[ $ERASED == no ]] || RESULT=FAILED; }
+        [[ $RESULT == RESTORED || $RESULT == PARTLY ]] || { RESULT=STOPPED; [[ ${#ERASED[@]} -eq 0 ]] || RESULT=FAILED; }
         wrap_up
     fi
     if [[ $TOLD == no && -n $REASON ]]; then
@@ -1385,13 +1402,8 @@ finish() {
             if [[ $TOLD == no ]]; then
                 show "" "THE RESTORE DIDN'T FINISH."
                 # Another disk can have the name by now.
-                [[ ${#WERE_ERASED[@]} -gt 0 ]] || WERE_ERASED=("${TARGETS[@]}")
-                if [[ $ERASED == yes ]]; then
-                    show "This was erased, and won't start as it is.  As it was named then:"
-                else
-                    show "This may have been erased.  As it was named then:"
-                fi
-                show "${WERE_ERASED[@]/#/  }"
+                show_erased yes "This was erased, and won't start as it is.  As it was named then:"
+                show_erased maybe "This may have been erased.  As it was named then:"
                 show "Your backup wasn't changed.  You can run the command again: it starts from the" "beginning."
             fi
             ;;

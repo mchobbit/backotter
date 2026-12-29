@@ -1646,7 +1646,11 @@ class Confirm(Base):
             self.assertEqual(self.still(other(**over), "--after-erase", before=before)["next"], want)
         gone = other()
         del gone["disks"][1]
-        self.assertIn("isn't there any more", self.flat(self.still(gone, before=before)))
+        d = self.still(gone, before=before)
+        self.assertIn("isn't there any more", self.flat(d))
+        # Whose fault it is: a disk that is gone or takes no writes is failing.
+        self.assertEqual([x["cause"] for x in (d, self.still(before, before=before), self.still(other(model="other"), before=before),
+                                               self.still(other(read_only=True), before=before))], ["target", None, "other", "target"])
 
     def test_still_chosen_looks_at_the_rules_again(self):
         """It won't go on with a disk that couldn't be chosen now."""
@@ -2009,10 +2013,12 @@ Enter: start it   l: save the logs   p: power off   m: menu""")
         self.assertEqual(self.do(self.failure("backup"), "g"), 3)
         self.assertIn("/dev/nvme0n1 may have been erased.", self.flat(self.failure("other", erased="maybe")))
         # The disk there now can be another one: nothing says that it was erased.
-        d = self.flat(self.failure("other", erased="other"))
-        self.assertIn("/dev/nvme0n1 may be another disk now. The disk that was erased won't start as it is.", d)
-        self.assertIn("If you connected another disk, run it again.", d)
-        self.assertNotRegex(d, "nvme0n1 (was|may have been) erased")
+        for erased, words in (("yes", "The disk was erased and won't start as it is."), ("maybe", "The disk may have been erased.")):
+            d = self.flat(self.failure("target", "--in-doubt", erased=erased))
+            self.assertIn(words + " Your backup wasn't changed.", d)
+            self.assertIn("If you run it again, it searches the disks for backups first, in case /dev/nvme0n1 is another disk now.", d)
+            self.assertIn(advice["target"], d)
+            self.assertNotRegex(d, "nvme0n1 (was|may have been) erased")
         d = self.failure("target", "--count", 2)
         self.assertEqual((self.do(d, ""), self.do(d, "r")), (3, ["again", ""]))
         self.assertIn("This has happened 2 times now", self.flat(d))

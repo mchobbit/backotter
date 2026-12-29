@@ -470,10 +470,11 @@ stage, `--commit`, `--json` and `--expect-plan`.  A disk without a `by_id` stand
 
 ### `still-chosen --checked D --choice C --before F0 --facts F --found G... [--stick DISK] [--after-erase] [--erased yes]` : steps 9 and 11a
 
-Whether the chosen disks are still those that they were in `F0`: before step 9 the facts of the
-choice, in step 11a those of the ERASE screen.  `next` is `same` or `changed`, with `changed` (one line
-each).  Compared are all fields of each chosen disk, and what is on the disk and its partitions, but not
-the volumes in them, nor what is mounted.  Then the rules of the table above are asked again.  With
+Whether the chosen disks are still those that they were in `F0`: before step 9 the facts of the choice,
+in step 11a those of the ERASE screen.  `next` is `same` or `changed`, with `changed` (one line each)
+and `cause`: `target` if each of the changes is a disk that is gone or read-only now, else `other`.
+Compared are all fields of each chosen disk, and what is on the disk and its partitions, but not the
+volumes in them, nor what is mounted.  Then the rules of the table above are asked again.  With
 `--after-erase` its table, its content and its link in `/dev/disk/by-id` don't count.
 
 `--erased yes`, here and at `check`, `confirm` and `same-disks`: this run has erased a disk before.  The
@@ -624,7 +625,7 @@ chosen to go on with what could be read.
 | Word | Makes | `do` |
 |---|---|---|
 | `finished --checked D --choice C --facts F --found G --copied V --booted B --ram yes\|no --run W [--no-entry] [--warnings FILE]` | screen 9.  `--ram`: the stick can be taken out now.  `--warnings`: those of the boot step, one a line | `start`, `logs`, `poweroff`, `menu` |
-| `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe\|other [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--erased other`: a disk was erased, and a target may be another disk now.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same reason twice; for `step` and `other` the same step with the same words) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
+| `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe [--in-doubt] [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--in-doubt`: a target can be another disk now, so it isn't named as the erased one.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same reason twice; for `step` and `other` the same step with the same words) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
 | `cannot --reason TEXT [--found G]` | screen U, with a `--media` for each of the backup's folders, a line each with `\` at its end | `stop` |
 | `places --facts F [--found G]... [--choice C] [--stick DISK]` | the question where the logs go.  The stick is there if it has a BACKOTTER partition (FAT).  Others: a file system that is mounted nowhere, is ext4, FAT, exFAT, btrfs or XFS, and is on a USB disk that isn't held and isn't a target.  `places` lists the devices, and `shown` has each with its file system and its disk, without what is on the disk's other partitions | `save` (`value` the device), `stop` |
 

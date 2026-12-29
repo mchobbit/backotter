@@ -44,8 +44,9 @@ What it doesn't understand is an error or a "stop", never a guess.
            --ram yes|no --run W [--no-entry] [--warnings FILE]
       the end (screen 9)
   failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G
-          --erased yes|maybe|other [--copy-ended] [--count N]
-      it failed after ERASE (screen F).  CAUSE: backup, target, full, step, other
+          --erased yes|maybe [--in-doubt] [--copy-ended] [--count N]
+      it failed after ERASE (screen F).  CAUSE: backup, target, full, step, other.  --in-doubt:
+      a target can be another disk now
   cannot --reason TEXT [--found G]
       a system that can't be restored whole (screen U)
   places --facts F [--found G]... [--choice C] [--stick DISK]
@@ -1441,10 +1442,11 @@ def still_chosen(a):
         """What is on the disk itself.  The volumes in it come and go when an earlier run's are closed."""
         return [{k: v for k, v in x.items() if k in ("device", "fstype", "uuid", "label", "size_bytes")} for x in d["contents"]
                 if x.get("type") in ("disk", "part")]
-    changed = []
+    changed, failing = [], 0
     for p in c["picks"]:
         t = p["disk"]
         if t not in disks:
+            failing += 1
             changed.append("%s isn't there any more" % name(t))
             continue
         was, now = before[t], disks[t]
@@ -1457,13 +1459,16 @@ def still_chosen(a):
             continue
         why = refusal(now, old_by[p["old"]], disks, stick, [], all_found, {})
         if why:
+            failing += why[0] == "read_only"
             changed.append("%s: %s" % (name(t), why[1]))
     page = Page()
     if changed:
         page.text("The disk isn't the one that you chose any more.  %s" % nothing(a)).gap()
         for line in changed:
             page.text(line, "  ", "      ")
-    return answer_doc("still-chosen", "changed" if changed else "same", page, changed=changed)
+    # A disk that is gone or can't be written to any more is failing; any other change isn't the disk's fault.
+    cause = ("target" if failing == len(changed) else "other") if changed else None
+    return answer_doc("still-chosen", "changed" if changed else "same", page, changed=changed, cause=cause)
 
 
 def nothing(a):
@@ -2299,19 +2304,18 @@ def failure(a):
     page = Page().raw("THE RESTORE DIDN'T FINISH.", "")
     page.text("It stopped at: " + a.step).text("Why: " + a.reason, "", "     ").gap()
     them = listed(map(name, targets))
-    if a.erased == "other":
-        page.text("%s may be another disk now.  The disk that was erased won't start as it is.  Your backup wasn't changed." % (
-            them if len(targets) == 1 else "One of %s" % them))
-    elif a.erased == "yes":
+    one = len(targets) == 1
+    # In doubt the disk that has the name now needn't be the one that was erased, so no name stands there.
+    who = ("The disk" if one else "The disks") if a.in_doubt else them
+    if a.erased == "yes":
         page.text("%s %s erased and won't start as %s.  Your backup wasn't changed." % (
-            (them, "was", "it is") if len(targets) == 1 else (them, "were", "they are")))
+            (who, "was", "it is") if one else (who, "were", "they are")))
     else:
-        page.text("%s may have been erased.  Your backup wasn't changed." % them)
-    page.gap().raw("What you can do:")
-    if a.erased == "other":
-        page.text("If you connected another disk, run it again.  It looks for backups on the disks first, and you choose the disk "
-                  "anew.", "  ")
-    page.text(ADVICE[a.cause], "  ")
+        page.text("%s may have been erased.  Your backup wasn't changed." % who)
+    page.gap().raw("What you can do:").text(ADVICE[a.cause], "  ")
+    if a.in_doubt:
+        page.text("If you run it again, it searches the disks for backups first, in case %s is another disk now." % (
+            them if one else "one of " + them), "  ")
     page.gap()
     go_on = a.copy_ended and a.cause == "backup"
     twice = a.count >= 2
@@ -2516,7 +2520,7 @@ OPTIONS = {
     "ids": (path_text, "one"), "shown": (path_text, "one"), "stage": (path_text, "many"), "copied": (path_text, "one"),
     "ram": (one_of("yes", "no"), "one"), "run": (path_text, "one"),
     "cause": (one_of("backup", "target", "full", "step", "other"), "one"), "step": (str, "one"), "reason": (str, "one"),
-    "erased": (one_of("yes", "maybe", "other"), "one"), "copy-ended": (None, "one"), "count": (number, "one"),
+    "erased": (one_of("yes", "maybe"), "one"), "in-doubt": (None, "one"), "copy-ended": (None, "one"), "count": (number, "one"),
     "disk": (path_text, "many"), "before": (path_text, "one"), "no-entry": (None, "one"), "warnings": (path_text, "one"),
     "after-erase": (None, "one"), "device": (path_text, "one")}
 
@@ -2538,7 +2542,7 @@ WORDS = {
     "events": (events, 1, 1, "exit stage", ""),
     "copied": (copied, 1, 1, "exit check choice found there dmesg since", "go-on"),
     "finished": (finished, 0, 0, "checked choice facts found copied booted ram run", "no-entry warnings"),
-    "failure": (failure, 0, 0, "cause step reason choice found erased", "copy-ended count"),
+    "failure": (failure, 0, 0, "cause step reason choice found erased", "in-doubt copy-ended count"),
     "cannot": (cannot, 0, 0, "reason", "found"),
     "places": (places, 0, 0, "facts", "found choice stick"),
     "same-place": (same_place, 0, 0, "shown device facts", "found choice stick"),

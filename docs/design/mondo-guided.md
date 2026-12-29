@@ -521,7 +521,7 @@ The words after "Why" and "What you can do" depend on the cause:
 | Cause | How the command knows | What it advises |
 |---|---|---|
 | the backup can't be read | the copy found damage that the check didn't (section 4) | another cable or port; if it happens again, copy the ISO files to another disk |
-| the target can't be written | `unpack` ends with 1 and names the target; or `bko-holt` failed, and the kernel's log has a write error for that disk | "This disk seems to be failing.  Choose another." |
+| the target can't be written | `unpack` ends with 1 and names the target; or `bko-holt` failed, and the kernel's log has a write error for that disk; or the target is gone or read-only in step 11a | "This disk seems to be failing.  Choose another." |
 | the target is full | `unpack` ends with 1, "No space left" | a larger disk, with the new room for that file system |
 | the boot step or the closing failed | the step | "Try that step again" (section 5) |
 | anything else | | "Save the logs, and ask for help with them." |
@@ -529,9 +529,10 @@ The words after "Why" and "What you can do" depend on the cause:
 After the same reason twice, Enter no longer runs it again: the person has to choose.  For the first
 three rows the cause is the reason.  For the others it is the same step with the same words.
 
-If the target may be another disk now (step 11a, or a look at the disks right after the failure), the screen
-doesn't say that it was erased, but "/dev/nvme0n1 may be another disk now.  The disk that was erased won't
-start as it is."
+Right after a failure the command looks at the targets.  If one can be another disk now ("Running again"
+below has the rule), no name stands before "was erased": "The disk was erased and won't start as it is."  And
+below the advice: "If you run it again, it searches the disks for backups first, in case /dev/nvme0n1 is
+another disk now."  A target that is gone isn't another disk.
 
 In a second try the disk has been erased already.  So no screen of it says "Nothing was erased", but
 "Nothing more was erased".
@@ -960,6 +961,9 @@ its own, the answer is simple:
 - step 11 gave that event, or its events can't be read: "may have been erased" (0: "was erased");
 - any later step: it was erased.
 
+This is kept for each disk of each try.  The last screen has a list of those that were erased, and one of those
+that may have been.
+
 ### When layout refuses (step 2)
 
 `bko-mondo`'s JSON has a code, a text and a list `needs` (`name`, `why`, `offer`).
@@ -1069,10 +1073,16 @@ right: half-written files can't be told from whole ones.  So a new run starts at
 1. **Close what is open.**  If `/run/bko-holt` has the marks of a run, `LOAD --only close --commit`.
    Without this the next plan says `ours_busy`.
 2. **"Enter: run it again" on screen F** goes to screen 5, with the same backup and the guesses that
-   were accepted.  The disks are chosen again, and ERASE is typed again.  But if a target may be another disk
-   now, or any other disk was connected or exchanged, there is a new search before screen 5.  The same goes
-   for every other way back to screen 5.  The command knows a disk by its size, model, serial number, WWN,
-   partition table ID and file systems.  What the restore itself wrote to a target doesn't count.
+   were accepted.  The disks are chosen again, and ERASE is typed again.  But if a disk isn't
+   as it was at the last search, there is a new search before screen 5, and the screen says so.  The same
+   goes for every other way back to screen 5.  The command knows a disk by its size, model, serial number,
+   WWN, partition table ID, partitions and file systems.  After a failure, a target counts as searched only
+   if its size, model, serial number and WWN are the same, and nothing is on it that wasn't there at the search
+   and that this run didn't make:
+   - It has the partition table that this run made: the one that was there when the plan of step 11a was good.
+     The file systems in it were made later, and aren't compared.
+   - Or the erase failed, and there is only what was there before, or less.
+   In doubt it searches again.  A target that is gone needs no search until it comes back.
 3. **The backup is read again**, except in one case: the command didn't end in between, there was no new
    search, the media stayed mounted, and there was no read error.  The same size and time of a file don't prove that it can
    still be read.

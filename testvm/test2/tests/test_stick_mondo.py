@@ -379,6 +379,9 @@ GOOD = (*LAYOUT, *DISK)
 ERASE = ("Type ERASE to go on:", "ERASE")
 ALL = ["partition", "mount", "unpack", "boot", "close"]
 LOST = "/etc/shadow"
+AGAIN = "A disk may have changed since the last search, so the disks are searched again."
+READ_AGAIN = "The whole backup is read again after that."
+IN_CASE = "it searches the disks for backups first, in case /dev/nvme0n1 is another disk now."
 
 
 class Base(unittest.TestCase):
@@ -852,9 +855,21 @@ class TheDisks(Base):
         r = self.run_of(*LAYOUT[:4], "Type accept", None)
         r.disks.append(mg.disk("sdg", "NEW", "N1", 600 * GB, "sata"))
         r.world()
-        r.send("accept").go("goes onto: 1-3", "q")
+        r.send("accept").go(AGAIN, None, "goes onto: 1-3", "q")
         self.stopped(r)
+        # The backup wasn't read yet.
+        self.assertNotIn(READ_AGAIN, r.out)
         self.assertEqual(len(r.calls("bko-store", "scan")), 2)
+
+    def test_partitions_that_udev_hasnt_told_of_yet(self):
+        """The backup's disk was plugged in just before Enter.  That is no reason to search twice."""
+        def setup(r):
+            every, r.disks = r.disks, [dict(d, children=[]) if d["name"] == "/dev/sde" else d for d in r.disks]
+            r.set("late", every)
+            r.says("scan", dict(out=r.scan, then={"disks": every}))
+        r = self.run_of(*LAYOUT, "goes onto", "q", setup=setup)
+        self.stopped(r)
+        self.assertEqual(len(r.calls("bko-store", "scan")), 1)
 
     def test_the_stick_isnt_offered_also_if_it_isnt_on_usb(self):
         def setup(r):
@@ -1218,7 +1233,7 @@ class AfterTheWord(Base):
         busy = dict(exit=4, out={"problems": [{"code": "in_use", "text": "it is mounted", "disks": ["sda"]}]})
         for setup, why in ((lambda r: r.says("plan", {}, {}, busy), "bko-holt can't go on after the erase: it is mounted"),
                            (lambda r: r.says("partition", dict(then={"disks": r.disks[:1] + [dict(r.disks[1], model="other")] + r.disks[2:]})),
-                            "the disk isn't the one that was erased any more")):
+                            "it can't go on after the erase: /dev/nvme0n1: its model changed")):
             r = self.run_of(*GOOD, *ERASE, self.FAILED, None, "It stopped at: make partitions and file systems", None, why, "m", setup=setup)
             self.ends(r, ["partition"])
 
@@ -1253,8 +1268,8 @@ class AfterTheWord(Base):
             both["disks"][-1]["model"] = then["disks"][1]["model"]
             r.says("partition", dict(then=then))
             r.says("scan", r.scan, both)
-            r.start().go(*GOOD, *ERASE, self.FAILED, None, why, None, "/dev/nvme0n1 may be another disk now.", None,
-                         "Enter: run it again", "", "Not offered:", None, "it holds a Mondo backup too", None, "goes onto: 1", "q")
+            r.start().go(*GOOD, *ERASE, self.FAILED, None, why, None, "The disk was erased and won't start as it is.",
+                         None, IN_CASE, None, "Enter: run it again", "", AGAIN, None, READ_AGAIN, None, "Not offered:", None, "it holds a Mondo backup too", None, "goes onto: 1", "q")
             r.expect("As it was named then: /dev/nvme0n1")
             self.ends(r, ["partition"])
             self.assertEqual(self.searches(r), 2)
@@ -1264,13 +1279,13 @@ class AfterTheWord(Base):
         """During the next steps, or while the screen of the failure was open."""
         r = Run(self)
         r.says("mount", dict(exit=1, out=events(code=1, failed="format"), then={"disks": self.exchanged(r)}))
-        r.start().go(*GOOD, *ERASE, self.FAILED, None, "/dev/nvme0n1 may be another disk now.", None, "Enter: run it again", "", "goes onto", "q")
+        r.start().go(*GOOD, *ERASE, self.FAILED, None, IN_CASE, None, "Enter: run it again", "", "goes onto", "q")
         self.ends(r, ["partition", "mount", "close"])
         self.assertEqual(self.searches(r), 2)
         # What was copied isn't on that disk, so g isn't offered.
         r = Run(self)
         r.says("unpack", dict(exit=4, out=report("unpack", 4, [item("set_damaged")]), then={"disks": self.exchanged(r)}))
-        r.start().go(*GOOD, *ERASE, self.FAILED, None, "/dev/nvme0n1 may be another disk now.", None, "Enter: run it again", "m")
+        r.start().go(*GOOD, *ERASE, self.FAILED, None, IN_CASE, None, "Enter: run it again", "m")
         self.ends(r, ["partition", "mount", "unpack", "close"])
         self.assertNotIn("g: go on", r.out)
         r = Run(self)
@@ -1282,6 +1297,50 @@ class AfterTheWord(Base):
         self.ends(r.send("").go("goes onto", "q"), ["partition", "mount", "close"])
         self.assertEqual(self.searches(r), 2)
 
+    def test_the_disk_was_exchanged_at_the_erase(self):
+        """Also where the erase failed, or nobody could look yet at what it made."""
+        busy = dict(exit=4, out={"problems": [{"code": "in_use", "text": "it is mounted", "disks": ["sda"]}]})
+        for plans, answer, word in (((), dict(exit=1, out=events(code=1, failed="partition")), "may have been erased"),
+                                    (({}, {}, busy), {}, "was erased")):
+            r = Run(self)
+            r.says("partition", dict(answer, then={"disks": self.exchanged(r)}))
+            r.said.update({"plan": list(plans)} if plans else {})
+            r.start().go(*GOOD, *ERASE, self.FAILED, None, "The disk " + word, None, IN_CASE, None, "Enter: run it again", "", AGAIN, None,
+                         "goes onto", "q", word, None, "As it was named then: /dev/nvme0n1", None)
+            self.ends(r, ["partition"])
+            self.assertEqual(self.searches(r), 2)
+            self.assertNotRegex(r.out, r"nvme0n1\s+(was|may\s+have\s+been)\s+erased")
+
+    def test_a_failed_erase_is_a_reason_for_a_search_only_if_something_is_new(self):
+        """A disk that is as it was, or has less on it, was searched.  Partitions that nobody knows can be another disk's."""
+        old = [mg.part("/dev/nvme0n1p1", GB, "ext4", "OLD", "old"), mg.part("/dev/nvme0n1p2", GB, "swap", None, "s")]
+        blank = [mg.part("/dev/nvme0n1p1", GB), old[1]]
+        for over, searches in (({}, 1), (dict(children=blank), 1), (dict(ptuuid=None, children=[]), 1), (dict(ptuuid="new"), 2),
+                               (dict(children=old + [mg.part("/dev/nvme0n1p3", GB)]), 2), (dict(children=[dict(old[0], uuid="new")]), 2),
+                               (dict(children=[dict(old[0], size=2 * GB)]), 2)):
+            r = Run(self)
+            r.disks[1].update(children=old)
+            r.says("partition", dict(exit=1, out=events(code=1, failed="partition"),
+                                     then={"disks": r.disks[:1] + [dict(r.disks[1], **over)] + r.disks[2:]}))
+            r.start().go(*GOOD, *ERASE, self.FAILED, None, "may have been erased.", None, "Enter: run it again", "", "goes onto", "q")
+            self.ends(r, ["partition"])
+            self.assertEqual(self.searches(r), searches, over)
+            for text in (AGAIN, " ".join(IN_CASE.split()[-6:])):
+                self.assertEqual(text in " ".join(r.out.split()), searches == 2, over)
+
+    def test_the_disk_drops_out_right_after_the_erase(self):
+        """A disk that is gone, or takes no more writes, is failing.  That isn't another disk."""
+        for gone, why in ((True, "/dev/nvme0n1 isn't there any more"), (False, "/dev/nvme0n1: it can't be written to")):
+            r = Run(self)
+            r.says("partition", dict(then={"disks": r.disks[:1] + ([] if gone else [dict(r.disks[1], ro=True)]) + r.disks[2:]}))
+            r.start().go(*GOOD, *ERASE, self.FAILED, None, "Why: it can't go on after the erase: " + why, None,
+                         "/dev/nvme0n1 was erased" if gone else "The disk was erased", None, "and won't start as it is.", None,
+                         mg.g.ADVICE["target"][:40], None, "Enter: run it again", "", "goes onto: 1", "q")
+            self.ends(r, ["partition"])
+            # Of a disk that can't be written to nobody knows what is on it.
+            self.assertEqual((self.searches(r), IN_CASE in " ".join(r.out.split())), (1, False) if gone else (2, True))
+            self.assertNotIn("isn't the one", r.out)
+
     def test_the_erased_disk_is_gone(self):
         """Then it isn't another one; but the one that comes back can be."""
         r = Run(self)
@@ -1289,7 +1348,51 @@ class AfterTheWord(Base):
         r.start().go(*GOOD, *ERASE, self.FAILED, None, "/dev/nvme0n1 was erased and won't start as it is.", None, "Enter: run it again", "",
                      "goes onto: 1", "q")
         self.ends(r, ["partition", "mount", "close"])
-        self.assertEqual(self.searches(r), 2)
+        self.assertEqual(self.searches(r), 1)
+        # What was copied went with it, so g isn't offered.
+        r = Run(self)
+        r.says("unpack", dict(exit=4, out=report("unpack", 4, [item("set_damaged")]), then={"disks": r.disks[:1] + r.disks[2:]}))
+        r.start().go(*GOOD, *ERASE, self.FAILED, None, "Enter: run it again", "m")
+        self.ends(r, ["partition", "mount", "unpack", "close"])
+        self.assertNotIn("g: go on", r.out)
+
+    def test_the_erased_disk_comes_back(self):
+        """It is searched, as it can be another one.  With the partitions that were made here it is called an earlier restore."""
+        for table, words in (("id-of-nvme0n1", "an earlier restore of this backup is on it"),
+                             ("another", "it looks like the old computer's own disk")):
+            r = Run(self)
+            made = [dict(r.disks[1], children=[mg.part("/dev/nvme0n1p1", GB)])]
+            r.says("partition", dict(then={"disks": r.disks[:1] + made + r.disks[2:]}))
+            r.says("mount", dict(exit=1, out=events(code=1, failed="format"), then={"disks": r.disks[:1] + r.disks[2:]}))
+            r.start().go(*GOOD, *ERASE, self.FAILED, None, "/dev/nvme0n1 was erased", None, "Enter: run it again", None)
+            r.disks[1].update(ptuuid=table, children=[mg.part("/dev/nvme0n1p1", GB, "ext4", None, mg.OLD_ID)])
+            r.world()
+            r.send("").go(AGAIN, None, "goes onto: 1-2", "1", "Choose 1-2:", "1", words, "b", "goes onto", "q")
+            self.ends(r, ["partition", "mount", "close"])
+            self.assertEqual(self.searches(r), 2)
+
+    def test_the_last_screen_names_every_disk(self):
+        """Each one that was erased, and each one that may have been, in whichever try."""
+        bad, other = (lambda stage: dict(exit=1, out=events(code=1, failed=stage))), ("goes onto: 1-2", "1", "Choose 1-2:", "1")
+        was, may = ("This %s. As it was named then: %s" % x for x in (("was erased, and won't start as it is", "%s"),
+                                                                       ("may have been erased", "%s")))
+        untouched = dict(exit=5, out=events(code=5))
+        for said, steps, last in (
+                (dict(mount=[bad("format")], partition=[{}, bad("partition")]), ("/dev/sda may have been erased.", None, "Enter: run it again", "",
+                                                                                 "goes onto", "q"), (was % NVME, may % SDA)),
+                (dict(partition=[bad("partition"), {}], mount=[bad("format")]), ("/dev/sda was erased", None, "Enter: run it again", "",
+                                                                                 "goes onto", "q"), (was % SDA, may % NVME)),
+                # The second try didn't begin: the first one's disk may have been erased all the same.
+                (dict(partition=[bad("partition"), untouched]), (), (may % NVME,)),
+                (dict(partition=[{}, untouched], mount=[bad("format")]), (), (was % NVME,))):
+            r = Run(self)
+            for stage, answers in said.items():
+                r.says(stage, *answers)
+            r.start().go(*GOOD, *ERASE, self.FAILED, None, "Enter: run it again", "", *other, *ERASE, *steps)
+            self.assertEqual(r.wait(), 2)
+            self.assertEqual(r.result()[0], "FAILED")
+            end = " ".join(r.out[r.out.rindex(self.FAILED):].split())
+            self.assertIn(" ".join(last) + " Your backup", end)
 
     def test_a_disk_that_was_connected_during_the_restore_is_searched(self):
         r = Run(self)

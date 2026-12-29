@@ -150,6 +150,10 @@ def small():
         p = os.path.join(T, "calls")
         write("syncs", "%d\n" % (len(open(p).readlines()) if os.path.exists(p) else 0), "a")
         end(1 if state("no-sync") and "-f" in args else 0)
+    if name == "udevadm" and "settle" in args and state("late"):
+        # What udev was still looking at is there now.
+        write("state/disks", json.dumps(state("late")))
+        write("state/late", "null")
     if name in ("pvs", "udevadm"):
         end(0)
     # systemctl: nothing may ever get here.

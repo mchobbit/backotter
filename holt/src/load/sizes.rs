@@ -299,90 +299,138 @@ fn past_all_disks(counts: &str) -> String {
 }
 
 /// The partitions of LAYOUT that end past where the table sfdisk makes on
-/// their target lets them (PAIRS: source disk, its target's path and bytes,
-/// and where its table ends when that moves, `Mapping::new_end`): sfdisk
-/// refuses such a table, after the disk was wiped.  On MBR that is the
-/// disk's end; on GPT the last usable LBA the table gets there, the
-/// script's last-lba line (`commands::gpt_last_lba`) or else sfdisk's own,
-/// before the backup's entries and header, and a line past sfdisk's own is
-/// refused as that.  One the dump has past its own disk's end (a disk image
-/// cut short, a disk that shows less than it did) can still be made on a
-/// target that holds it.  A target smaller than its source is refused, or
-/// fitted, elsewhere; the other systems' tables are written as they were
-/// (write-table).
+/// their target lets them (`table_end`): sfdisk refuses such a table, after
+/// the disk was wiped.  PAIRS: a source disk, its target's path and bytes, and
+/// where its table ends when that moves (`Mapping::new_end`).
+///
+/// A partition the dump has past its own disk's end (a disk image cut short, a
+/// disk that shows less than it did) can still be made on a target that holds
+/// it.  A target smaller than its source is refused, or fitted, elsewhere; the
+/// other systems' tables are written as they were (write-table).
 pub(crate) fn past_target(
     layout: &super::layout::Layout,
     pairs: &[(String, String, u64, Option<u64>)],
 ) -> Vec<Problem> {
-    use super::commands::{gpt_entry_sectors, gpt_last_lba, sfdisk_last_usable};
+    // autorewritten
     let mut out = Vec::new();
     if crate::other::Family::of_layout(&layout.v).is_some() {
         return out;
     }
     for (src, path, bytes, new_end) in pairs {
-        let Some(d) = layout.disk(src).filter(|d| d.size_bytes <= *bytes) else {
+        let Some(disk) = layout.disk(src).filter(|d| d.size_bytes <= *bytes) else {
             continue;
         };
-        let (here, ss) = (bytes / d.sector_size, d.sector_size);
-        // Where a partition's sectors may end (a sector past its last), and
-        // on GPT what puts that there.
-        let (end, gpt) = match d.table.as_ref().filter(|t| t.kind == super::layout::TableKind::Gpt) {
-            None => (here, None),
-            Some(t) => {
-                let entries = gpt_entry_sectors(t.entry_count, ss);
-                let own = sfdisk_last_usable(here, entries);
-                let tail = format!(
-                    "{here} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries"
-                );
-                match gpt_last_lba(d, t, *new_end) {
-                    Some(l) if l > own => {
-                        out.push(
-                            Problem::new(
-                                ProblemCode::LayoutInconsistent,
-                                format!(
-                                    "{src} -> {path}: the dump's GPT ends its usable sectors at {l}, past {own}, the last sfdisk gives a GPT of {} entries here ({tail}): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
-                                    t.entry_count.unwrap_or(128)
-                                ),
-                            )
-                            .with("disk", src.as_str())
-                            .with("last_usable_lba", l),
-                        );
-                        continue;
-                    }
-                    Some(l) if new_end.is_none() => (
-                        l + 1,
-                        Some(format!("sector {l}, the dump's last usable LBA, which a target of the source's size keeps")),
-                    ),
-                    Some(l) => (l + 1, Some(format!("sector {l}, the last usable LBA its table keeps here"))),
-                    None => (own + 1, Some(format!("sector {own}: {tail}"))),
-                }
+        match table_end(disk, path, *bytes, *new_end) {
+            Err(no_table) => out.push(no_table),
+            Ok(end) => {
+                let after_last = end.after_last();
+                // (from_json holds each number to 64 PiB: no sum wraps.)
+                let past = disk.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > after_last);
+                out.extend(past.map(|p| partition_past_end(disk, path, p, &end)));
             }
-        };
-        // (from_json holds each to 64 PiB: no sum wraps.)
-        for p in d.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > end) {
-            let what = if p.name.is_empty() { format!("number {}", p.number) } else { p.name.clone() };
-            let text = match &gpt {
-                None => format!(
-                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the end of the disk ({} sectors of {ss} bytes on the source, {here} here): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
-                    p.sectors,
-                    p.start_lba,
-                    d.size_bytes / ss
-                ),
-                Some(last) => format!(
-                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the last its GPT can use here ({last}): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
-                    p.sectors, p.start_lba
-                ),
-            };
-            let problem = Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", src.as_str());
-            // A partition with no name: its number, as the text gives it.
-            out.push(if p.name.is_empty() {
-                problem.with("number", p.number)
-            } else {
-                problem.with("dev", &p.name)
-            });
         }
     }
     out
+}
+
+/// Where the partitions of a target's table must end.  Numbers alone, as most
+/// disks need no more: `said` words them once a partition is past them.
+enum TableEnd {
+    /// MBR, or a disk with no table: the end of the disk, of SECTORS.
+    Disk { sectors: u64 },
+    /// GPT with a last-lba line in its script (`commands::gpt_last_lba`): the
+    /// dump's last usable LBA, or where it is MOVED to with the table's end.
+    Script { last: u64, moved: bool },
+    /// GPT with none: the last usable LBA sfdisk gives it on a disk of
+    /// SECTORS, before the backup's entries and header.
+    Sfdisk { last: u64, sectors: u64, entry_sectors: u64 },
+}
+
+impl TableEnd {
+    /// The sector after the last one a partition may have.
+    fn after_last(&self) -> u64 {
+        match self {
+            Self::Disk { sectors } => *sectors,
+            Self::Script { last, .. } | Self::Sfdisk { last, .. } => last + 1,
+        }
+    }
+
+    /// What this end of DISK's table is, as said to the user.
+    fn said(&self, disk: &super::layout::Disk) -> String {
+        // autorewritten
+        let sector_size = disk.sector_size;
+        let (last, why) = match *self {
+            Self::Disk { sectors } => {
+                let on_source = disk.size_bytes / sector_size;
+                return format!("the end of the disk ({on_source} sectors of {sector_size} bytes on the source, {sectors} here)");
+            }
+            Self::Script { last, moved: false } => {
+                (last, ", the dump's last usable LBA, which a target of the source's size keeps".to_string())
+            }
+            // (`gpt_last_lba` keeps the dump's own partitions inside this one.)
+            Self::Script { last, moved: true } => (last, ", the last usable LBA its table keeps here".to_string()),
+            Self::Sfdisk { last, sectors, entry_sectors } => {
+                (last, format!(": {}", less_the_backup(sectors, sector_size, entry_sectors)))
+            }
+        };
+        format!("the last its GPT can use here (sector {last}{why})")
+    }
+}
+
+/// What sfdisk's own last usable LBA of a GPT is reckoned from.  Both messages
+/// give it in brackets: that a partition is past that LBA (`TableEnd::said`),
+/// and that the dump's last usable LBA is (`table_end`).
+fn less_the_backup(sectors: u64, sector_size: u64, entry_sectors: u64) -> String {
+    format!("{sectors} sectors of {sector_size} bytes, less the backup GPT's header and its {entry_sectors} sectors of entries")
+}
+
+/// Where the table of DISK ends on its target PATH, of BYTES.  sfdisk takes no
+/// last-lba line past its own last usable LBA: Err, that no such table can be
+/// made.
+fn table_end(disk: &super::layout::Disk, path: &str, bytes: u64, new_end: Option<u64>) -> Result<TableEnd, Problem> {
+    // autorewritten
+    use super::commands::{gpt_entry_sectors, gpt_last_lba, sfdisk_last_usable};
+    let sectors = bytes / disk.sector_size;
+    let Some(gpt) = disk.table.as_ref().filter(|t| t.kind == super::layout::TableKind::Gpt) else {
+        return Ok(TableEnd::Disk { sectors });
+    };
+    let entry_sectors = gpt_entry_sectors(gpt.entry_count, disk.sector_size);
+    let own = sfdisk_last_usable(sectors, entry_sectors);
+    let Some(last) = gpt_last_lba(disk, gpt, new_end) else {
+        return Ok(TableEnd::Sfdisk { last: own, sectors, entry_sectors });
+    };
+    if last <= own {
+        return Ok(TableEnd::Script { last, moved: new_end.is_some() });
+    }
+    let text = format!(
+        "{} -> {path}: the dump's GPT ends its usable sectors at {last}, past {own}, the last sfdisk gives a GPT of {} entries here ({}): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
+        disk.name,
+        gpt.entry_count.unwrap_or(128),
+        less_the_backup(sectors, disk.sector_size, entry_sectors)
+    );
+    Err(Problem::new(ProblemCode::LayoutInconsistent, text)
+        .with("disk", disk.name.as_str())
+        .with("last_usable_lba", last))
+}
+
+/// That the partition P of DISK ends past END, its table's on the target PATH.
+/// P is given by its name; one with none, by its number, in the text and the
+/// fields alike.
+fn partition_past_end(disk: &super::layout::Disk, path: &str, p: &super::layout::Part, end: &TableEnd) -> Problem {
+    // autorewritten
+    let (called, key, id) = if p.name.is_empty() {
+        (format!("number {}", p.number), "number", Value::from(p.number))
+    } else {
+        (p.name.clone(), "dev", Value::from(p.name.as_str()))
+    };
+    let text = format!(
+        "{} -> {path}: the dump's partition {called} has {} sectors from sector {}, which end past {}: the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
+        disk.name,
+        p.sectors,
+        p.start_lba,
+        end.said(disk)
+    );
+    Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", disk.name.as_str()).with(key, id)
 }
 
 /// Every device of the dump holding a filesystem (or swap, a LUKS container

@@ -1,32 +1,36 @@
 //! `bko-holt stick --boot-default ID [--boot-timeout N]` and `bko-holt
 //! stick --boot-default none` (docs/design/boot-menu.md, "Headless boxes"
 //! item 2, step B4): the stick's own boot default, for a box reached only
-//! over the network.  The Linux image's GRUB menu waits for a key; before
-//! it, GRUB loads `bko_default` and `bko_timeout` (and nothing else) from
-//! `backotter/boot.env` on the config partition, and takes the default only
-//! when it is one of the harmless entries (`BOOT_DEFAULTS`, the same list
-//! as make-img.sh's `regexp`), or one of their paths in the older menus
-//! (`BOOT_ALIASES`, the menu before Other Options, boot-menu.md's "Other
-//! Options and the low-RAM entries"; `LR3_PATHS`, the one with Advanced
-//! inside Other Options, "Automatic low-RAM mode"), which the menu takes as
-//! the same entries.  This writes that file, as GRUB's 1024-byte
-//! environment block, or removes it.
+//! over the network.
+//!
+//! The Linux image's GRUB menu waits for a key; before it, GRUB loads
+//! `bko_default` and `bko_timeout` from `backotter/boot.env` on the config
+//! partition, and takes the default only when it is one of the harmless
+//! entries (`BOOT_DEFAULTS`, the same list as make-img.sh's `regexp`), or
+//! one of their paths in the older menus, which the menu takes as the same
+//! entries: `BOOT_ALIASES`, the menu before Other Options (boot-menu.md's
+//! "Other Options and the low-RAM entries"), and `LR3_PATHS`, the one with
+//! Advanced inside Other Options ("Automatic low-RAM mode").
+//!
+//! This writes that file, as GRUB's 1024-byte environment block, or removes
+//! it.  Only those two names ever go in the file, and only an id of the
+//! lists (`parse_choice` sees to it), so the file can make a stick boot
+//! nothing that writes a disk.  What else it held, a `bko_menu` set by hand
+//! (boot-menu.md), is lost.
 //!
 //! The partition is found as `stick --json` finds it (the disk this system
 //! was started from, held to the two-stick guard) and checked to be the
 //! image's own (its size, FAT serial and label, and `backotter/` on it)
 //! off its device before it is mounted.  The copy in RAM never stands in:
-//! a stick that isn't there can't be written.  It is mounted as the backup
-//! tool mounts it to write system.json (stick-config.md, "How it writes":
-//! `flush,nosuid,nodev,noexec`) under `RUN_DIR`; the file is written as
-//! `boot.env.new`, synced, renamed into place and the directory synced;
-//! then the partition is unmounted, mounted again read-only, and the file
-//! read back (gone, for `none`).  Only those two names ever go in the
-//! file, and only an id of the list, so the file can make a stick boot
-//! nothing that writes a disk.  Linux only: the other platforms' images
-//! have their own loaders and menus.
+//! a stick that isn't there can't be written.
 //!
-//! A default is written only to a stick whose image reads the file
+//! It is mounted as the backup tool mounts it to write system.json
+//! (stick-config.md, "How it writes": `flush,nosuid,nodev,noexec`) under
+//! `RUN_DIR`; the file is written as `boot.env.new`, synced, renamed into
+//! place and the directory synced; then the partition is unmounted,
+//! mounted again read-only, and the file read back (gone, for `none`).
+//!
+//! A default is refused on a stick whose image doesn't read the file
 //! (`image_reads_boot_env`): an image from before the boot menu has a menu
 //! that never looks at it, and the stick would wait for a key after this
 //! said it boots by itself.  The id is written as given: a `BOOT_ALIASES`
@@ -34,7 +38,10 @@
 //! menu from Other Options on, a `BOOT_DEFAULTS` one only on the newest;
 //! so a path is refused on a stick whose menu, on /cdrom, is older than it
 //! (the refusal names the `BOOT_ALIASES` path to give instead).  `none` is
-//! never refused: removing a file no menu reads harms nothing.
+//! never refused for its menu: removing a file no menu reads harms nothing.
+//!
+//! Linux only: the other platforms' images have their own loaders and
+//! menus.
 
 use super::{DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker};
 use crate::bytes::OffsetSource;
@@ -42,9 +49,6 @@ use crate::fatfs::Volume;
 use crate::json::{Obj, Value};
 use crate::load::jsonout::{self, ErrorCode};
 use crate::sys::{RUN_DIR, RoMountWords, Sys};
-
-/// The file, on the config partition.
-pub const BOOT_ENV: &str = "backotter/boot.env";
 
 /// The entries a stick may boot by itself, by their GRUB id paths
 /// (boot-menu.md, "Headless boxes" item 2, and "Automatic low-RAM mode"):
@@ -90,20 +94,10 @@ pub const LR3_PATHS: &[&str] = &[
 /// `LR3_PATHS` (the one every menu that reads the file takes), or None
 /// for an id that isn't one of them.
 pub fn alias_of(id: &str) -> Option<&'static str> {
-    let i = BOOT_DEFAULTS
-        .iter()
-        .position(|d| *d == id)
-        .or_else(|| LR3_PATHS.iter().position(|d| *d == id))?;
+    let place_in = |paths: &[&str]| paths.iter().position(|p| *p == id);
+    let i = place_in(BOOT_DEFAULTS).or_else(|| place_in(LR3_PATHS))?;
     BOOT_ALIASES.get(i).copied()
 }
-
-/// The start of make-img.sh's `regexp` of the harmless ids, in the newest
-/// menu: a menu with it takes `BOOT_DEFAULTS`' paths (and the older ones).
-pub const NEW_PATHS_REGEXP: &str = "if regexp '^other>(bko-rescue|";
-
-/// The same in a menu from Other Options (LR3) to the automatic low-RAM
-/// mode: a menu with it takes `LR3_PATHS` (and `BOOT_ALIASES`).
-pub const LR3_PATHS_REGEXP: &str = "if regexp '^other>advanced>(";
 
 /// `--boot-default`'s word for "remove the file".
 pub const NONE: &str = "none";
@@ -116,19 +110,6 @@ pub const TIMEOUT_DEFAULT: u32 = 10;
 /// The longest wait taken, in seconds (an hour).  The shortest is 1: the
 /// menu always shows, so a person at the screen can still pick another.
 pub const TIMEOUT_MAX: u32 = 3600;
-
-/// The api feature an image's marker lists in `holt_features` when its
-/// bko-holt has `stick --boot-default` (boot-menu.md's B4).
-pub const BOOT_FEATURE: &str = "stick_boot_default";
-
-/// The stick's own GRUB menu, on the ISO 9660 casper mounted at /cdrom:
-/// the one GRUB shows under BIOS and, through the EFI partition's grub.cfg
-/// that sources it, under UEFI (make-img.sh).
-pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
-
-/// GRUB's environment block: its size and first line (grub-editenv's).
-pub const ENV_BLOCK_BYTES: usize = 1024;
-pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
 
 /// What to do with `BOOT_ENV`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,13 +128,17 @@ pub enum BootChoice {
 /// `LR3_PATHS` (nor `none`), a timeout that isn't a whole number from 1 to
 /// `TIMEOUT_MAX`, or a timeout with `none`.
 pub fn parse_choice(id: &str, timeout: Option<&str>) -> Result<BootChoice, String> {
+    // autorewritten
     if id == NONE {
-        return match timeout {
-            Some(_) => Err("bko-holt stick: --boot-timeout goes with an entry to boot, not with --boot-default none".into()),
-            None => Ok(BootChoice::None),
-        };
+        if timeout.is_some() {
+            return Err("bko-holt stick: --boot-timeout goes with an entry to boot, not with --boot-default none".into());
+        }
+        return Ok(BootChoice::None);
     }
-    if !BOOT_DEFAULTS.contains(&id) && !BOOT_ALIASES.contains(&id) && !LR3_PATHS.contains(&id) {
+    let known = [BOOT_DEFAULTS, BOOT_ALIASES, LR3_PATHS]
+        .iter()
+        .any(|paths| paths.contains(&id));
+    if !known {
         return Err(format!(
             "bko-holt stick: --boot-default {id:?} isn't an entry a stick may boot by itself: one of {} (or their paths in the older menus, {}, or {}), or none",
             BOOT_DEFAULTS.join(", "),
@@ -163,19 +148,48 @@ pub fn parse_choice(id: &str, timeout: Option<&str>) -> Result<BootChoice, Strin
     }
     let timeout = match timeout {
         None => TIMEOUT_DEFAULT,
-        Some(t) => t
-            .parse::<u32>()
-            .ok()
-            .filter(|n| (1..=TIMEOUT_MAX).contains(n) && t.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or_else(|| {
-                format!("bko-holt stick: --boot-timeout {t:?} isn't a whole number of seconds from 1 to {TIMEOUT_MAX}")
-            })?,
+        Some(t) => seconds(t).ok_or_else(|| {
+            format!("bko-holt stick: --boot-timeout {t:?} isn't a whole number of seconds from 1 to {TIMEOUT_MAX}")
+        })?,
     };
     Ok(BootChoice::Default {
         id: id.to_string(),
         timeout,
     })
 }
+
+/// T as a wait the menu may have: digits only (`str::parse` would take
+/// "+5" too), from 1 to `TIMEOUT_MAX`.
+fn seconds(t: &str) -> Option<u32> {
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse().ok().filter(|n| (1..=TIMEOUT_MAX).contains(n))
+}
+
+/// The file, on the config partition.
+pub const BOOT_ENV: &str = "backotter/boot.env";
+
+/// The start of make-img.sh's `regexp` of the harmless ids, in the newest
+/// menu: a menu with it takes `BOOT_DEFAULTS`' paths (and the older ones).
+pub const NEW_PATHS_REGEXP: &str = "if regexp '^other>(bko-rescue|";
+
+/// The same in a menu from Other Options (LR3) to the automatic low-RAM
+/// mode: a menu with it takes `LR3_PATHS` (and `BOOT_ALIASES`).
+pub const LR3_PATHS_REGEXP: &str = "if regexp '^other>advanced>(";
+
+/// The api feature an image's marker lists in `holt_features` when its
+/// bko-holt has `stick --boot-default` (boot-menu.md's B4).
+pub const BOOT_FEATURE: &str = "stick_boot_default";
+
+/// The stick's own GRUB menu, on the ISO 9660 casper mounted at /cdrom:
+/// the one GRUB shows under BIOS and, through the EFI partition's grub.cfg
+/// that sources it, under UEFI (make-img.sh).
+pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
+
+/// GRUB's environment block: its size and first line (grub-editenv's).
+pub const ENV_BLOCK_BYTES: usize = 1024;
+pub const ENV_HEADER: &str = "# GRUB Environment Block\n";
 
 /// The file for ID and TIMEOUT: GRUB's environment block, its header,
 /// `bko_default=ID` and `bko_timeout=TIMEOUT` lines, padded with `#` to

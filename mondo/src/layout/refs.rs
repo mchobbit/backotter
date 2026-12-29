@@ -1,6 +1,7 @@
 //! fstab, mounts, swaps, and every other name of a device: each must be found
 //! in the layout.
 
+use super::disks::{Disk, Part};
 use super::facts::Facts;
 use super::make::{NO_RECORD, Words, Work, guid};
 use super::mountlist::MountRow;
@@ -24,43 +25,48 @@ pub(super) struct Refs {
 /// its place.
 pub(super) fn hardware(spec: &str) -> bool {
     let links = ["/dev/disk/by-id/", "/dev/disk/by-path/"];
+    // Those by a mapped device's name are there too: that is the volume's.
     links.iter().any(|l| spec.starts_with(l)) && !spec.starts_with(volumes::BY_NAME)
 }
 
 /// The value of SPEC if it has the tag TAG (`UUID`), or is udev's link for
 /// it.
 pub(super) fn tag(spec: &str, tag: &str) -> Option<String> {
-    if let Some((by, v)) = spec
-        .strip_prefix("/dev/disk/by-")
-        .and_then(|s| s.split_once('/'))
-    {
-        return by.eq(&tag.to_ascii_lowercase()).then(|| unhex(v));
+    if let Some(link) = spec.strip_prefix("/dev/disk/by-") {
+        let (by, name) = link.split_once('/')?;
+        return (by == tag.to_ascii_lowercase()).then(|| unhex(name));
     }
-    let v = spec.strip_prefix(tag)?.strip_prefix('=')?;
-    let quoted = |q: char| v.strip_prefix(q)?.strip_suffix(q);
-    let v = quoted('"').or_else(|| quoted('\'')).unwrap_or(v);
-    (!v.is_empty()).then(|| v.into())
+    let value = spec.strip_prefix(tag)?.strip_prefix('=')?;
+    let within = |quote: char| value.strip_prefix(quote)?.strip_suffix(quote);
+    let value = within('"').or_else(|| within('\'')).unwrap_or(value);
+    (!value.is_empty()).then(|| value.into())
 }
 
-/// udev writes what a link's name can't have as `\x20`.
+/// The name that udev's link NAME stands for: what a link's name can't have is
+/// written as `\x20` there.
 pub(super) fn unhex(name: &str) -> String {
     let (mut out, mut rest) = (Vec::new(), name.as_bytes());
-    while let Some((b, after)) = rest.split_first() {
-        let hex = rest.strip_prefix(b"\\x").and_then(|h| h.get(..2));
-        let hex = hex.and_then(|h| std::str::from_utf8(h).ok());
-        if let Some(n) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
-            out.push(n);
-            rest = &rest[4..];
-        } else {
-            out.push(*b);
-            rest = after;
-        }
+    while let Some((byte, after)) = unhex_first(rest) {
+        out.push(byte);
+        rest = after;
     }
     String::from_utf8(out).unwrap_or_else(|_| name.into())
 }
 
-/// Whether SPEC names a device of the layout; KNOWN has what was asked before.
+/// The first byte that TEXT stands for, and the text after it.
+fn unhex_first(text: &[u8]) -> Option<(u8, &[u8])> {
+    let escaped = || {
+        let (hex, after) = text.strip_prefix(b"\\x")?.split_first_chunk::<2>()?;
+        let hex = std::str::from_utf8(hex).ok()?;
+        Some((u8::from_str_radix(hex, 16).ok()?, after))
+    };
+    escaped().or_else(|| text.split_first().map(|(byte, after)| (*byte, after)))
+}
+
+/// Whether SPEC names a device of the layout.  KNOWN has what was asked before: a menu names
+/// the same few in each of its entries, and each costs a search.
 fn there(work: &Work<'_>, spec: &str, known: &mut BTreeMap<String, bool>) -> bool {
+    // Not by `entry`, which needs a copy of SPEC for one that is known too.
     if let Some(is) = known.get(spec) {
         return *is;
     }
@@ -74,60 +80,57 @@ fn roots(facts: &Facts) -> Vec<(String, String)> {
     words(facts, "root")
 }
 
+/// The values of KEY in all the command lines, and where each is.
 fn words(facts: &Facts, key: &str) -> Vec<(String, String)> {
+    // autorewritten
     let mut all = Vec::new();
-    for (what, c) in refuse::command_lines(facts) {
-        for (k, v) in c.iter() {
-            // `$` is GRUB's or the shell's to fill in.
-            let value = v
-                .as_ref()
-                .filter(|v| k == key && !v.is_empty() && !v.contains('$'));
-            all.extend(value.map(|v| (what.clone(), v.clone())));
-        }
+    for (what, line) in refuse::command_lines(facts) {
+        let values = line.iter().filter(|(k, _)| k == key);
+        let values = values.filter_map(|(_, value)| value.as_ref());
+        // `$` is GRUB's or the shell's to fill in.
+        let known = values.filter(|v| !v.is_empty() && !v.contains('$'));
+        all.extend(known.map(|v| (what.clone(), v.clone())));
     }
     all
 }
 
-/// The first `root=` with the tag TAG.
+/// The value of the first `root=` with the tag NAME.
 pub(super) fn root(facts: &Facts, name: &str) -> Option<String> {
-    roots(facts).iter().find_map(|(_, r)| tag(r, name))
+    roots(facts).iter().find_map(|(_, spec)| tag(spec, name))
 }
 
-/// The UUIDs GRUB's own files look for.
+/// The UUIDs GRUB's own files look for, and which file each is in.
 pub(super) fn grub_uuids(facts: &Facts) -> Vec<(String, String)> {
+    // autorewritten
+    let menus = facts.grub_cfg.iter();
+    let menus = menus.map(|(path, grub)| (format!("/{}", refuse::slashless(path)), grub));
+    let stubs = facts.esps.iter().flat_map(|e| &e.stubs);
+    let stubs = stubs.map(|(dir, grub)| (format!("EFI/{dir}/grub.cfg"), grub));
     let mut all = Vec::new();
-    for (path, g) in &facts.grub_cfg {
-        let ids = g.here().into_iter().flat_map(|g| &g.fs_uuids);
-        all.extend(ids.map(|u| (format!("/{}", refuse::slashless(path)), u.clone())));
-    }
-    for e in &facts.esps {
-        for (dir, g) in &e.stubs {
-            let ids = g.here().into_iter().flat_map(|g| &g.fs_uuids);
-            all.extend(ids.map(|u| (format!("EFI/{dir}/grub.cfg"), u.clone())));
-        }
+    for (file, grub) in menus.chain(stubs) {
+        let uuids = grub.here().into_iter().flat_map(|g| &g.fs_uuids);
+        all.extend(uuids.map(|u| (file.clone(), u.clone())));
     }
     all
 }
 
 /// Every file system's UUID that something names, and what.
 pub(super) fn uuids(facts: &Facts) -> Vec<(String, String)> {
-    let mut all = Vec::new();
-    for l in facts.fstab.here().into_iter().flatten() {
-        all.extend(tag(&l.spec, "UUID").map(|u| ("/etc/fstab".to_string(), u)));
-    }
-    for key in ["root", "resume"] {
-        for (what, v) in words(facts, key) {
-            all.extend(tag(&v, "UUID").map(|u| (what, u)));
-        }
-    }
-    all.extend(grub_uuids(facts));
+    // autorewritten
+    let uuid = |(what, spec): (String, String)| Some((what, tag(&spec, "UUID")?));
+    let lines = facts.fstab.here().into_iter().flatten();
+    let lines = lines.map(|l| ("/etc/fstab".to_string(), l.spec.clone()));
+    let kernel = ["root", "resume"].into_iter().flat_map(|k| words(facts, k));
     let resume = facts.resume.here().and_then(|r| r.get("RESUME"));
-    let resume = resume.and_then(|r| tag(r, "UUID"));
-    all.extend(resume.map(|u| ("RESUME= in initramfs-tools".to_string(), u)));
-    all
+    let resume = resume.map(|r| ("RESUME= in initramfs-tools".to_string(), r.clone()));
+    let named = lines.chain(kernel).filter_map(uuid);
+    named
+        .chain(grub_uuids(facts))
+        .chain(resume.and_then(uuid))
+        .collect()
 }
 
-/// What a line of fstab or the like names.
+/// What kind of name a line of fstab or the like has for its device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum How {
     /// Something that is the same on any disk.
@@ -138,54 +141,53 @@ enum How {
     Hardware,
 }
 
-/// The device SPEC names, and how.  AT is the mount point it is for.
+/// The device SPEC names, and how.  AT is the mount point it is for: only that
+/// tells which device a name of the hardware meant, since no record has these.
 fn resolve(work: &Work<'_>, spec: &str, at: Option<&str>) -> Option<(String, How)> {
-    let content = |f: &dyn Fn(&fs::Content) -> bool| {
-        let mut all = work.contents.iter().filter(|(_, c)| f(c));
-        all.next().map(|(n, _)| (n.clone(), How::Safe))
+    // autorewritten
+    let content = |is: &dyn Fn(&fs::Content) -> bool| {
+        let (name, _) = work.contents.iter().find(|(_, c)| is(c))?;
+        Some((name.clone(), How::Safe))
     };
-    if let Some(u) = tag(spec, "UUID") {
-        return content(&|c| {
-            let fat = c.kind == "vfat" && c.uuid.eq_ignore_ascii_case(&u);
-            c.kind != "LVM2_member" && (c.uuid == u || fat)
+    let part = |is: &dyn Fn(&Disk, &Part) -> bool| {
+        let disks = work.disks.iter();
+        let mut all = disks.flat_map(|d| d.parts.iter().map(move |p| (d, p)));
+        let (_, p) = all.find(|(d, p)| is(d, p))?;
+        Some((p.name.clone(), How::Safe))
+    };
+    if let Some(uuid) = tag(spec, "UUID") {
+        return content(&|c| match c.kind.as_str() {
+            // A physical volume's is for LVM: nothing is mounted by it.
+            "LVM2_member" => false,
+            // Its number is written in either case.
+            "vfat" => c.uuid.eq_ignore_ascii_case(&uuid),
+            _ => c.uuid == uuid,
         });
     }
-    if let Some(l) = tag(spec, "LABEL") {
-        return content(&|c| c.label.as_ref() == Some(&l));
+    if let Some(label) = tag(spec, "LABEL") {
+        return content(&|c| c.label.as_ref() == Some(&label));
     }
-    let part = |f: &dyn Fn(&super::disks::Disk, &super::disks::Part) -> bool| {
-        let mut all = work
-            .disks
-            .iter()
-            .flat_map(|d| d.parts.iter().map(move |p| (d, p)));
-        all.find(|(d, p)| f(d, p))
-            .map(|(_, p)| (p.name.clone(), How::Safe))
-    };
-    if let Some(u) = tag(spec, "PARTUUID") {
-        let u = u.to_ascii_lowercase();
+    if let Some(uuid) = tag(spec, "PARTUUID") {
+        let uuid = uuid.to_ascii_lowercase();
         return part(&|d, p| {
-            let mbr = || format!("{}-{:02x}", d.id, p.number) == u;
             if d.gpt {
-                p.uuid.as_ref() == Some(&u)
+                p.uuid.as_ref() == Some(&uuid)
             } else {
-                mbr()
+                // An MBR has none: the kernel makes it from the disk's signature.
+                format!("{}-{:02x}", d.id, p.number) == uuid
             }
         });
     }
-    if let Some(l) = tag(spec, "PARTLABEL") {
-        return part(&|_, p| p.label.as_ref() == Some(&l));
+    if let Some(label) = tag(spec, "PARTLABEL") {
+        return part(&|_, p| p.label.as_ref() == Some(&label));
     }
     if hardware(spec) {
-        let name = at.and_then(|m| work.at(m))?;
-        return Some((name.into(), How::Hardware));
+        return Some((work.at(at?)?.into(), How::Hardware));
     }
     let name = work.device(spec)?;
-    let how = if work.part(&name).is_some() {
-        How::Kernel
-    } else {
-        How::Safe
-    };
-    Some((name, how))
+    // The other ones are volumes, whose names go with them.
+    let is_part = work.part(&name).is_some();
+    Some((name, if is_part { How::Kernel } else { How::Safe }))
 }
 
 /// Whether SPEC names the device NAME, which has a file system.

@@ -28,7 +28,11 @@
 #             on every OS but Windows, AUDIT-R6 N4).  Leaves out content and
 #             subtree (each repository chunks on its own) and device_id
 #             (rustic stores it only with --set-devid).  With RT_CONTENT
-#             set, content is kept too: content=["ID",...].
+#             set, content is kept too: content=["ID",...].  Status 1 if a
+#             tree can't be read or decoded (one cut short, say); a listing
+#             begun by then ends in a line that no node can have,
+#             "\"unread\"<TAB>tree=ID<TAB>repo=REPO", so that a caller that
+#             doesn't look at the status can't take it for a whole one
 #   rt_nodes RESTIC REPO PATH PRUNE
 #             the same, but not descending into the directories whose path
 #             (relative to PATH, with a trailing /) matches the ERE PRUNE:
@@ -37,12 +41,14 @@
 #             the own node of each directory on the way to PATH and of PATH
 #             itself (not the snapshot's root), as rt_nodes prints them but
 #             each named by its absolute path ("/mnt", "/mnt/src", ...):
-#             one tree read per level, not a walk of what is below
+#             one tree read per level, not a walk of what is below.  Status
+#             1 and the last line as rt_nodes'
 #   rt_node_diff A B
 #             what differs between two rt_nodes listings, one line per name
 #             and key ("  NAME: key a != b"); keys starting with ~ apart,
 #             in lines starting "  (not a check)".  Status 1 if a compared
-#             key differs.
+#             key differs, or if a listing is empty or isn't whole (both the
+#             same way too)
 #   rt_snapshots BACKUP RESTORE REPO PATH...
 #             when BACKUP and RESTORE are the two tools (restic and rustic,
 #             either way round), the snapshot comparison (AUDIT-R4 F4): back
@@ -150,6 +156,11 @@ rt_awk=awk
 rt_tmp=${RT_TMP:-/tmp}
 for a in gawk nawk; do command -v $a >/dev/null 2>&1 && { rt_awk=$a; break; }; done
 
+# Every awk here that reads names runs with LC_ALL=C: names, link targets and
+# xattr values are bytes, and in a UTF-8 locale gawk's regular expressions
+# match no string whose bytes aren't UTF-8 (and gawk needs time in the square
+# of a long string's size there).  It is set for awk alone, not the caller.
+
 rt_is_rustic() { case $(basename "$1") in *rustic*) true ;; *) false ;; esac; }
 
 rt_restic() {  # BIN...
@@ -189,6 +200,19 @@ cat >$rt_decoder <<'AWK'
 # matched again with more of the tree while it reaches the window's end (a
 # string's closing quote not in it yet), so the tokens, and every line
 # printed, are the same.
+#
+# A tree cut short, or one with a token that can't be matched or is in the
+# wrong place (need), ends in stuck(): a message, nothing left to read, and "failed", for which every
+# caller of tokn stops; then exit status 1.  (Not an "exit" in stuck itself:
+# the BSDs' and illumos' awk loses one inside "v = val(k)".)  So the decoder
+# always ends: each turn of its loops cuts off a token or is the last.
+function stuck(why) {
+    if (!failed) {
+        print "rt_nodes: the decoder stops" (walk ? " in tree " id : "") ": " why | "cat 1>&2"
+        close("cat 1>&2")
+    }
+    failed = 1; tok = s = ""; rt_nx = rt_nc + 1
+}
 function load(t) { rt_nc = 0; rt_nx = 1; s = ""; cut(t) }
 function cut(t,   h) {
     h = length(t)
@@ -209,12 +233,17 @@ function peekc() {
 }
 function tokn(   c, n) {
     c = peekc()
-    if (c == "") { tok = ""; return }
+    if (c == "") { stuck("the tree ends too soon"); return }
     n = 1
     if (c == "\"") { while (!match(s, /^"([^"\\]|\\.)*"/) && more(n)) n *= 2 }
     else if (index("{}[],:", c)) RLENGTH = 1
     else { while (match(s, /^[^],:{}[ \t\r\n]+/) && RLENGTH == length(s) && more(n)) n *= 2 }
+    if (RLENGTH < 1) { stuck("no whole token in the last " length(s) " bytes"); return }
     tok = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+}
+function need(t) {   # the next token, which must be T
+    tokn()
+    if (tok != t && !failed) stuck("no " t " where one should be")
 }
 function civil(y, m, d,   era, yoe, doy) {   # days since 1970-01-01
     if (m <= 2) y--
@@ -249,7 +278,7 @@ function val(key,   t, c, k, v, cnt, i, keys, vals, out) {
             tokn()
             if (tok == "}" || tok == "") break
             if (tok == ",") continue
-            k = tok; tokn()                       # the ':'
+            k = tok; need(":")
             v = val(k)
             if (v == "null") continue
             keys[++cnt] = k; vals[k] = v
@@ -289,24 +318,24 @@ function emit(name, subtree, rest) {
     if (subtree != "-" && (prune == "" || (pre name "/") !~ prune)) print subtree "\t" pre name "/" >queue
     print pre name (rest == "" ? "\t" : rest)
 }
-# The tree in s: 0 if it has no "nodes".
+# The tree in s, its nodes printed: "failed" if it isn't whole.
 function tree(   c, j, rest) {
     i = index(s, "\"nodes\"")
-    if (!i) return 0
-    load(substr(s, i + 7)); tokn()                # the ':'
-    if (peekc() != "[") return 1                   # "nodes": null
+    if (!i) { stuck("no \"nodes\" in it"); return }
+    load(substr(s, i + 7)); need(":")
     tokn()
-    for (;;) {
+    if (tok != "null" && tok != "[") stuck("\"nodes\" is no list")
+    while (tok != "null" && !failed) {
         c = peekc()
-        if (c == "]" || c == "") break
+        if (c == "]") { tokn(); break }
         if (c == ",") { tokn(); continue }
-        tokn()                                     # the node's '{'
+        need("{")                                  # a node
         cnt = 0; name = "?"; subtree = "-"; xnames = ""; split("", nk); split("", nv)
         for (;;) {
             tokn()
             if (tok == "}" || tok == "") break
             if (tok == ",") continue
-            k = tok; tokn()
+            k = tok; need(":")
             v = val(k)
             if (k == "\"name\"") name = substr(v, 2, length(v) - 2)
             if (k == "\"subtree\"") subtree = substr(v, 2, length(v) - 2)
@@ -315,26 +344,30 @@ function tree(   c, j, rest) {
             if (k == "\"mode\"" && v == "0") continue    # rustic writes 0, restic leaves it out
             nk[++cnt] = substr(k, 2, length(k) - 2); nv[nk[cnt]] = v
         }
+        if (failed) break
         sortarr(nk, cnt)
         rest = ""
         for (j = 1; j <= cnt; j++) rest = rest "\t" nk[j] "=" nv[nk[j]]
         if (xnames != "") rest = rest "\txattr_names=" xnames
         emit(name, subtree, rest)
     }
-    return 1
+    need("}")
+    if (peekc() != "") stuck("more after its end")
 }
-function bad() { print id >badfile; failed = 1; exit 1 }
+function bad() { print id >badfile; exit 1 }
 # Walking, each tree comes after a line "\001ID<TAB>PRE".
 walk && substr($0, 1, 1) == "\001" {
-    if (started && !tree()) bad()
+    if (started) tree()
+    if (failed) bad()
     t = substr($0, 2); id = substr(t, 1, index(t, "\t") - 1); pre = substr(t, index(t, "\t") + 1)
     s = ""; started = 1; next
 }
 { s = s $0 "\n" }
 END {
     if (failed) exit 1
-    if (!walk) { if (!tree()) exit 1; exit 0 }
-    if (started && !tree()) bad()
+    if (!walk || started) tree()
+    if (failed && walk) bad()
+    exit failed + 0
 }
 AWK
 
@@ -405,7 +438,29 @@ rt_blob() {  # RESTIC REPO ID: tree blob ID's bytes (the view's when REPO's is o
 }
 
 rt_tree() {  # RESTIC REPO ID: the decoder's lines for one tree
-    rt_blob $1 $2 $3 | $rt_awk -v keepcontent="${RT_CONTENT:-}" -f $rt_decoder
+    rt_blob $1 $2 $3 | LC_ALL=C $rt_awk -v keepcontent="${RT_CONTENT:-}" -f $rt_decoder
+}
+
+# The own line of NAME in tree ID.  The tree goes through a file, so that one
+# that can't be decoded is an error (status 1, a message) though NAME's node
+# comes before the fault.
+rt_child() {  # RESTIC REPO ID NAME WHO
+    if ! rt_tree $1 $2 $3 >$rt_tmp/bko-rt-nodes.tree; then
+        rm -f $rt_tmp/bko-rt-nodes.tree
+        echo "$5: can't read tree $3" >&2; return 1
+    fi
+    LC_ALL=C $rt_awk -F '\t' -v n="$4" '$1 == n { print; f = 1 } END { exit !f }' $rt_tmp/bko-rt-nodes.tree
+    rt_c_s=$?
+    rm -f $rt_tmp/bko-rt-nodes.tree
+    [ $rt_c_s = 0 ] || echo "$5: no $4 in $2's tree" >&2
+    return $rt_c_s
+}
+
+# The last line of a listing that isn't whole.  Its name has bare quotes, as
+# no node's has (in a name they are \"), and REPO is in it so that two
+# tools' listings differ in it.
+rt_unread() {  # REPO ID
+    printf '"unread"\ttree=%s\trepo=%s\n' "$2" "$1"
 }
 
 # A lane of a level: for each ID<TAB>PREFIX on stdin, "\001ID<TAB>PREFIX"
@@ -434,11 +489,10 @@ rt_walk() {  # RESTIC REPO PATH [PRUNE], rt_id the snapshot's tree: rt_nodes' li
     while [ -n "$rt_rest" ]; do
         rt_comp=${rt_rest%%/*}
         case $rt_rest in */*) rt_rest=${rt_rest#*/} ;; *) rt_rest="" ;; esac
-        rt_self=$(rt_tree $1 $2 $rt_id | $rt_awk -F '\t' -v n="$rt_comp" '$1 == n')
-        [ -n "$rt_self" ] || { echo "rt_nodes: no $rt_comp in $2's tree" >&2; return 1; }
+        rt_self=$(rt_child $1 $2 $rt_id "$rt_comp" rt_nodes) || return 1
         rt_id=$(printf '%s\n' "$rt_self" | cut -f 2)
     done
-    printf '%s\n' "$rt_self" | $rt_awk -F '\t' 'BEGIN { OFS = "\t" } { $1 = "."; $2 = ""; sub(/\t\t/, "\t"); print }'
+    printf '%s\n' "$rt_self" | LC_ALL=C $rt_awk -F '\t' 'BEGIN { OFS = "\t" } { $1 = "."; $2 = ""; sub(/\t\t/, "\t"); print }'
     # Breadth first, a level at a time: the level's trees (ID<TAB>PREFIX)
     # in .level, read in RT_JOBS lanes of consecutive lines, each lane's
     # trees decoded by an awk of its own into its own .out file and its own
@@ -455,7 +509,7 @@ rt_walk() {  # RESTIC REPO PATH [PRUNE], rt_id the snapshot's tree: rt_nodes' li
         rt_w_c=$(( (rt_w_n + rt_w_jobs - 1) / rt_w_jobs )) rt_w_j=0 rt_w_pids=""
         while [ $((rt_w_j * rt_w_c)) -lt "$rt_w_n" ]; do
             sed -n "$((rt_w_j * rt_w_c + 1)),$(((rt_w_j + 1) * rt_w_c))p" $rt_tmp/bko-rt-nodes.level |
-                rt_lane $1 $2 | $rt_awk -v keepcontent="${RT_CONTENT:-}" -v walk=1 -v prune="${4:-}" \
+                rt_lane $1 $2 | LC_ALL=C $rt_awk -v keepcontent="${RT_CONTENT:-}" -v walk=1 -v prune="${4:-}" \
                     -v queue=$rt_tmp/bko-rt-nodes.queue.$rt_w_j -v badfile=$rt_tmp/bko-rt-nodes.bad.$rt_w_j \
                     -f $rt_decoder >$rt_tmp/bko-rt-nodes.out.$rt_w_j &
             rt_w_pids="$rt_w_pids $!" rt_w_j=$((rt_w_j + 1))
@@ -472,7 +526,9 @@ rt_walk() {  # RESTIC REPO PATH [PRUNE], rt_id the snapshot's tree: rt_nodes' li
             rt_w_k=$((rt_w_k + 1))
         done
         if [ -s $rt_tmp/bko-rt-nodes.unread ] || [ $rt_w_s != 0 ]; then
-            echo "rt_nodes: can't read tree $(head -n 1 $rt_tmp/bko-rt-nodes.unread 2>/dev/null)" >&2
+            rt_w_u=$(head -n 1 $rt_tmp/bko-rt-nodes.unread 2>/dev/null)
+            rt_unread $2 $rt_w_u
+            echo "rt_nodes: can't read tree $rt_w_u" >&2
             rm -f $rt_tmp/bko-rt-nodes.queue $rt_tmp/bko-rt-nodes.level $rt_tmp/bko-rt-nodes.unread
             return 1
         fi
@@ -500,19 +556,23 @@ rt_path_nodes() {  # RESTIC REPO PATH
         rt_comp=${rt_rest%%/*}
         case $rt_rest in */*) rt_rest=${rt_rest#*/} ;; *) rt_rest="" ;; esac
         rt_at=$rt_at/$rt_comp
-        rt_self=$(rt_tree $1 $2 $rt_id | $rt_awk -F '\t' -v n="$rt_comp" '$1 == n')
-        [ -n "$rt_self" ] || { echo "rt_path_nodes: no $rt_comp in $2's tree" >&2; return 1; }
+        rt_self=$(rt_child $1 $2 $rt_id "$rt_comp" rt_path_nodes) ||
+            { [ "$rt_at" = "/$rt_comp" ] || rt_unread $2 $rt_id; return 1; }
         rt_id=$(printf '%s\n' "$rt_self" | cut -f 2)
-        printf '%s\n' "$rt_self" | $rt_awk -F '\t' -v p="$rt_at" 'BEGIN { OFS = "\t" } { $1 = p; $2 = ""; sub(/\t\t/, "\t"); print }'
+        printf '%s\n' "$rt_self" | LC_ALL=C $rt_awk -F '\t' -v p="$rt_at" 'BEGIN { OFS = "\t" } { $1 = p; $2 = ""; sub(/\t\t/, "\t"); print }'
     done
 }
 
 rt_node_diff() {  # A B
-    $rt_awk -F '\t' '
+    for rt_f in "$1" "$2"; do
+        [ -s "$rt_f" ] || { echo "  $rt_f: no nodes listed"; return 1; }
+    done
+    LC_ALL=C $rt_awk -F '\t' '
         function load(line, arr,   i, nf, f, k) {
             nf = split(line, f, "\t")
             for (i = 2; i <= nf; i++) { k = substr(f[i], 1, index(f[i], "=") - 1); arr[k] = substr(f[i], index(f[i], "=") + 1) }
         }
+        $1 == "\"unread\"" { print "  " FILENAME ": not a whole listing, a tree was not read: " $2; next }
         NR == FNR { a[$1] = $0; next }
         { seen[$1] = 1
           if (!($1 in a)) { print "  " $1 ": only in the second"; bad = 1; next }
@@ -528,7 +588,8 @@ rt_node_diff() {  # A B
         END { for (p in a) if (!(p in seen)) { print "  " p ": only in the first"; bad = 1 }
               exit bad }' "$1" "$2" | sort
     # (sort hides awk's status: compared again)
-    $rt_awk -F '\t' 'function strip(l) { gsub(/\t~[^\t]*/, "", l); return l }
+    LC_ALL=C $rt_awk -F '\t' 'function strip(l) { gsub(/\t~[^\t]*/, "", l); return l }
+        $1 == "\"unread\"" { bad = 1; next }
         NR == FNR { a[$1] = strip($0); next }
         { seen[$1] = 1; if (!($1 in a) || a[$1] != strip($0)) bad = 1 }
         END { for (p in a) if (!(p in seen)) bad = 1; exit bad }' "$1" "$2"
@@ -670,7 +731,7 @@ rt_dot_check() {  # BEFORE AFTER [forward|forward-mtime]
 }
 
 rt_nodot() {
-    $rt_awk '
+    LC_ALL=C $rt_awk '
         /^# file: / { facl = ($0 == "# file: .") }
         /^$/ || /^getfacl:/ { facl = 0 }
         dot && /^[ \t]/ { next }

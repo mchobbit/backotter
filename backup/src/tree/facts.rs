@@ -273,134 +273,146 @@ const BY: &[(&str, &str)] = &[
 ///
 /// # Errors
 ///
-/// The mount table or fstab can't be read, or ZFS is mounted and `zpool
+/// The mount table or fstab can't be read, or the pools are needed and `zpool
 /// list` fails.
 pub fn gather() -> Result<Facts, String> {
-    let info = crate::ns::read_lossy("/proc/thread-self/mountinfo")
-        .map_err(|e| format!("/proc/thread-self/mountinfo: {e}"))?;
-    let mounts = bko_holt::mounts::parse_mountinfo(&info);
+    // autorewritten
+    let mountinfo = "/proc/thread-self/mountinfo";
+    let text = crate::ns::read_lossy(mountinfo).map_err(|e| format!("{mountinfo}: {e}"))?;
     let mut f = Facts {
-        mounts,
+        mounts: bko_holt::mounts::parse_mountinfo(&text),
         fstab: fstab(Path::new("/etc/fstab"))?,
         ..Facts::default()
     };
-    for (tag, dir) in BY {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(k) = kname(&e.path()) else {
-                continue;
-            };
-            let name = udev_unescape(&name);
-            if *tag == "UUID" {
-                f.uuid_of.insert(k.clone(), name.clone());
-                f.resolve
-                    .insert(format!("UUID={}", name.to_lowercase()), k.clone());
-                f.resolve
-                    .insert(format!("UUID={}", name.to_uppercase()), k.clone());
-            }
-            f.resolve.insert(format!("{tag}={name}"), k);
-        }
-    }
-    let mut sources: Vec<String> = f
-        .mounts
-        .iter()
-        .filter(|m| m.source.starts_with("/dev/"))
-        .map(|m| m.source.clone())
-        .collect();
-    sources.extend(
-        f.fstab
-            .iter()
-            .filter(|e| e.spec.starts_with("/dev/"))
-            .map(|e| e.spec.clone()),
-    );
-    for s in sources {
-        if let Some(k) = kname(Path::new(first_device(&s))) {
-            f.resolve.insert(s, k);
-        }
-    }
-    let devnos: BTreeSet<String> = f
-        .mounts
-        .iter()
-        .map(|m| m.devno.clone())
-        .filter(|d| !d.starts_with("0:"))
-        .collect();
-    for d in devnos {
-        if let Some(k) = kname(&Path::new("/sys/dev/block").join(&d)) {
-            f.resolve.insert(d, k);
-        }
-    }
-    for devs in members(Path::new("/sys/fs")) {
-        for d in &devs {
-            f.members.insert(d.clone(), devs.clone());
+    gather_links(&mut f);
+    gather_named(&mut f);
+    for devices in members(Path::new("/sys/fs")) {
+        for device in &devices {
+            f.members.insert(device.clone(), devices.clone());
         }
     }
     let volumes = volumes(Path::new("/dev/zvol"));
-    let zfs = |ty: &str, source: &str, devno: Option<&str>| {
-        let on = f.devices(ty, source, devno);
-        ty == "zfs"
-            || on
-                .iter()
-                .flat_map(|d| under(Path::new("/sys"), d))
-                .any(|d| volumes.contains_key(&d))
-    };
-    if f.mounts
-        .iter()
-        .any(|m| zfs(&m.fstype, &m.source, Some(&m.devno)))
-        || f.fstab
-            .iter()
-            .any(|e| e.vfstype != "zfs" && zfs(&e.vfstype, &e.spec, None))
-    {
-        let out = tool::system("zpool", &["list", "-vHP"], Duration::from_secs(60))?;
-        if !out.ok() {
-            return Err(out.why("zpool list -vHP"));
-        }
-        for (pool, vdevs) in parse_zpool_list(&out.stdout) {
-            let ks: Vec<String> = vdevs.iter().filter_map(|v| kname(Path::new(v))).collect();
-            f.pools.insert(pool, ks);
-        }
-        let ask = ["list", "-H", "-o", "name,guid"];
-        let out = tool::system("zpool", &ask, Duration::from_secs(60))?;
-        if !out.ok() {
-            return Err(out.why("zpool list -H -o name,guid"));
-        }
-        f.pool_guids = parse_guids(&out.stdout);
+    if needs_pools(&f, &volumes) {
+        gather_pools(&mut f)?;
     }
     place(&mut f, &Sys::host(), &volumes);
     Ok(f)
 }
 
+/// The devices udev's links name (`UUID=...`), and their file systems' UUIDs.
+fn gather_links(f: &mut Facts) {
+    // autorewritten
+    for (tag, dir) in BY {
+        for link in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Some(device) = kname(&link.path()) else {
+                continue;
+            };
+            let name = udev_unescape(&link.file_name().to_string_lossy());
+            if *tag == "UUID" {
+                // fstab may write it in either case.
+                for uuid in [name.to_lowercase(), name.to_uppercase()] {
+                    f.resolve.insert(format!("UUID={uuid}"), device.clone());
+                }
+                f.uuid_of.insert(device.clone(), name.clone());
+            }
+            f.resolve.insert(format!("{tag}={name}"), device);
+        }
+    }
+}
+
+/// The device of each `/dev/` path that is mounted or in fstab, and of each
+/// mount's device number.
+fn gather_named(f: &mut Facts) {
+    // autorewritten
+    let sources = f.mounts.iter().map(|m| &m.source);
+    let specs = f.fstab.iter().map(|e| &e.spec);
+    for path in sources.chain(specs).filter(|s| s.starts_with("/dev/")) {
+        if let Some(device) = kname(Path::new(first_device(path))) {
+            f.resolve.insert(path.clone(), device);
+        }
+    }
+    let devnos: BTreeSet<&String> = f.mounts.iter().map(|m| &m.devno).collect();
+    // Major number 0 is no block device's.
+    for devno in devnos.into_iter().filter(|d| !d.starts_with("0:")) {
+        if let Some(device) = kname(&Path::new("/sys/dev/block").join(devno)) {
+            f.resolve.insert(devno.clone(), device);
+        }
+    }
+}
+
+/// Whether ZFS is mounted (in fstab alone it doesn't count), or a file system
+/// that is mounted or in fstab is on one of VOLUMES.
+fn needs_pools(f: &Facts, volumes: &BTreeMap<String, String>) -> bool {
+    // autorewritten
+    let on_volume = |fstype: &str, source: &str, devno: Option<&str>| {
+        f.devices(fstype, source, devno)
+            .iter()
+            .flat_map(|device| under(Path::new("/sys"), device))
+            .any(|d| volumes.contains_key(&d))
+    };
+    f.mounts
+        .iter()
+        .any(|m| m.fstype == "zfs" || on_volume(&m.fstype, &m.source, Some(&m.devno)))
+        || f.fstab
+            .iter()
+            .any(|e| e.vfstype != "zfs" && on_volume(&e.vfstype, &e.spec, None))
+}
+
+/// The imported pools' vdevs and GUIDs.
+fn gather_pools(f: &mut Facts) -> Result<(), String> {
+    for (pool, vdevs) in parse_zpool_list(&zpool(&["list", "-vHP"])?) {
+        let devices = vdevs.iter().filter_map(|v| kname(Path::new(v))).collect();
+        f.pools.insert(pool, devices);
+    }
+    f.pool_guids = parse_guids(&zpool(&["list", "-H", "-o", "name,guid"])?);
+    Ok(())
+}
+
+/// What `zpool ARGS` prints.
+fn zpool(args: &[&str]) -> Result<String, String> {
+    let out = tool::system("zpool", args, Duration::from_secs(60))?;
+    if out.ok() {
+        Ok(out.stdout)
+    } else {
+        Err(out.why(&tool::shown("zpool", args)))
+    }
+}
+
 /// The disks under each device F names, and what every disk is, from SYS's
 /// sysfs; those of a ZFS volume (VOLUMES) are its pool's.
 fn place(f: &mut Facts, sys: &Sys, volumes: &BTreeMap<String, String>) {
+    // autorewritten
     let sysfs = sys.p("/sys");
-    let devs: BTreeSet<String> = f
+    let class = sysfs.join("class/block");
+    let devices: BTreeSet<String> = f
         .resolve
         .values()
+        .chain(f.pools.values().flatten())
+        .chain(f.members.keys())
         .cloned()
-        .chain(f.pools.values().flatten().cloned())
-        .chain(f.members.keys().cloned())
         .collect();
-    for k in devs {
+    for device in devices {
         let mut on = BTreeSet::new();
-        for d in under(&sysfs, &k) {
-            match volumes.get(&d).and_then(|p| f.pools.get_key_value(p)) {
-                Some((pool, vdevs)) if !vdevs.is_empty() => {
-                    on.extend(vdevs.iter().flat_map(|v| under(&sysfs, v)));
-                    let pools = f.volume_pools.entry(k.clone()).or_default();
-                    pools.insert(pool.clone());
-                }
-                _ => {
-                    on.insert(d);
-                }
+        for d in under(&sysfs, &device) {
+            if let Some(pool) = volumes.get(&d)
+                && let Some(vdevs) = f.pools.get(pool)
+                && !vdevs.is_empty()
+            {
+                on.extend(vdevs.iter().flat_map(|v| under(&sysfs, v)));
+                let pools = f.volume_pools.entry(device.clone()).or_default();
+                pools.insert(pool.clone());
+            } else {
+                on.insert(d);
             }
         }
-        let (ds, other): (Vec<String>, Vec<String>) = on
+        // Only a disk of this machine has a `device`.
+        let (here, elsewhere): (Vec<String>, Vec<String>) = on
             .into_iter()
-            .partition(|d| sysfs.join("class/block").join(d).join("device").exists());
-        if ds.is_empty() && !other.is_empty() {
-            f.elsewhere.insert(k.clone());
+            .partition(|d| class.join(d).join("device").exists());
+        if here.is_empty() && !elsewhere.is_empty() {
+            f.elsewhere.insert(device.clone());
         }
-        f.disks_of.insert(k, ds);
+        f.disks_of.insert(device, here);
     }
     let used = f.disks_of.values().flatten().cloned().collect();
     f.disks = disks(sys, used);

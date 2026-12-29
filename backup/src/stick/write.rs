@@ -1,24 +1,32 @@
 //! Writing one machine's system.json to a mounted config partition
-//! (stick-config.md, "How it writes", "Room on the partition"): `Room`
-//! filled from the folder, bko-holt's `stick_write` asked, and its
-//! `write_steps` carried out in order; then (`check`) what was written read
-//! back once the partition is mounted again read-only.
+//! (stick-config.md, "How it writes", "Room on the partition"): `write`
+//! measures the partition's `Room`, asks bko-holt's `stick_write` what fits
+//! and carries out its `write_steps` in order; `check` reads back what was
+//! written, once the partition is mounted again read-only.
 //!
-//! Before anything is written: `stick.json` must be the stick's (the
-//! marker's `image_id`, the `stick_id` found); a leftover
-//! `system.json.new` or `stick.json.new` (a write cut off) is removed; a system.json in the machine's folder that names
-//! another machine (`machine.install_id`) refuses the stick.  So does a
-//! later one of the same repository (a higher `sequence`), but in practice
-//! for `bko-backup stick` alone (decided by the user 2026-12-22): a run
-//! numbers its backup after a copy whose `.sha256` matches, so it writes
-//! over that one and notes it (`other_machine`; open question 23 in
-//! docs/design/bko-backup.md).  A stick already holding the very bytes, or this
-//! backup without its layout when the whole one doesn't fit, is left as
-//! it is.  Every rename fsyncs the renamed file (vfat writes the new
-//! entry's cluster and size only with the moved inode).  `stick.json`'s `stick_id`, null until
-//! then, is set first (`.new`, fsynced, renamed).  `settings.json`,
-//! `README.txt`, `bin/`, the reports and every other machine's folder are
-//! never written; the machine's `restore-logs/` are never touched.
+//! What `write` does before the steps, in this order:
+//!
+//! - `stick.json` must be the stick's own (the marker's `image_id`, the
+//!   `stick_id` found), or the stick is refused.
+//! - A system.json in the machine's folder that names another machine
+//!   (`machine.install_id`) refuses the stick.  So does a later one of the
+//!   same repository (a higher `sequence`), but in practice for `bko-backup
+//!   stick` alone (decided by the user 2026-12-22): a run numbers its backup
+//!   after a copy whose `.sha256` matches, so it writes over that one and
+//!   notes it (`other_machine`; open question 23 in
+//!   docs/design/bko-backup.md).
+//! - A leftover `system.json.new` or `stick.json.new` (a write cut off) is
+//!   removed.
+//! - `stick.json`'s `stick_id`, null until the first write, is set (`.new`,
+//!   fsynced, renamed).
+//!
+//! A stick that already holds the very bytes, or this backup without its
+//! layout when the whole one doesn't fit, is left as it is.  Every rename
+//! fsyncs the renamed file (`moved` says why vfat needs it).
+//!
+//! `settings.json`, `README.txt`, `bin/`, the reports and every other
+//! machine's folder are never written; the machine's `restore-logs/` are
+//! never touched.
 
 use super::find::Stick;
 use super::{
@@ -32,13 +40,21 @@ use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+// A machine's files, in its folder under `MACHINES`.
+
+/// Its newest backup's system.json.
 pub const SYSTEM: &str = "system.json";
+/// `sha256sum`'s line for `SYSTEM`.
 pub const SUM: &str = "system.json.sha256";
+/// The system.json before that one.
 pub const PREV: &str = "system.prev.json";
+/// `sha256sum`'s line for `PREV`.
 pub const PREV_SUM: &str = "system.prev.json.sha256";
+/// system.json's new copy until it is whole and renamed.
 pub const NEW: &str = "system.json.new";
 /// `stick.json`'s new copy while its `stick_id` is written.
 pub const STICK_NEW: &str = "backotter/stick.json.new";
+/// The folder of bko-rescue's restore logs, in the machine's.
 pub const LOGS: &str = "restore-logs";
 
 /// What the stick should hold once written: this file, or no system.json.
@@ -48,60 +64,43 @@ pub enum Expect {
     Gone,
 }
 
+/// The size of the file P; None for anything else there (a folder, a
+/// symlink) or nothing.
 fn size(p: &Path) -> Option<u64> {
-    fs::symlink_metadata(p)
-        .ok()
-        .filter(fs::Metadata::is_file)
-        .map(|m| m.len())
+    let meta = fs::symlink_metadata(p).ok()?;
+    meta.is_file().then_some(meta.len())
 }
 
 /// Whether NAME is one of bko-rescue's bug reports: `bko-report-`, a
 /// `YYYYMMDD-HHMMSS` stamp, then `.txt` or `-UNREDACTED.txt` (its
 /// `report_stamp` rule).
 pub fn is_report(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("bko-report-") else {
-        return false;
+    // autorewritten
+    let is_stamp = |s: &str| {
+        s.bytes().enumerate().all(|(i, c)| match i {
+            8 => c == b'-',
+            _ => c.is_ascii_digit(),
+        })
     };
-    let Some((stamp, tail)) = rest.split_at_checked(15) else {
-        return false;
-    };
-    stamp.bytes().enumerate().all(|(i, c)| {
-        if i == 8 {
-            c == b'-'
-        } else {
-            c.is_ascii_digit()
-        }
-    }) && (tail == ".txt" || tail == "-UNREDACTED.txt")
+    name.strip_prefix("bko-report-")
+        .and_then(|rest| rest.split_at_checked("YYYYMMDD-HHMMSS".len()))
+        .is_some_and(|(stamp, tail)| is_stamp(stamp) && matches!(tail, ".txt" | "-UNREDACTED.txt"))
+}
+
+/// What the folder P holds: nothing when it can't be read.
+fn listed(p: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(p).into_iter().flatten().flatten()
 }
 
 /// The partition mounted at AT's `Room` for FOLDER, its statvfs FREE
 /// bytes and CLUSTER.
 pub fn room(at: &Path, folder: &str, free: u64, cluster: u64) -> Room {
+    // autorewritten
     let machines = at.join(MACHINES);
     let dir = machines.join(folder);
     let logs = dir.join(LOGS);
-    let logs = logs.is_dir().then(|| {
-        fs::read_dir(&logs)
-            .map(|r| {
-                r.flatten()
-                    .filter_map(|e| size(&e.path()))
-                    .collect::<Vec<u64>>()
-            })
-            .unwrap_or_default()
-    });
-    let others = fs::read_dir(&machines).is_ok_and(|r| {
-        r.flatten().any(|e| {
-            e.path().is_dir() && !e.file_name().to_string_lossy().eq_ignore_ascii_case(folder)
-        })
-    });
-    let reports = fs::read_dir(at.join(REPORTS))
-        .map(|r| {
-            r.flatten()
-                .filter(|e| is_report(&e.file_name().to_string_lossy()))
-                .filter_map(|e| size(&e.path()))
-                .collect()
-        })
-        .unwrap_or_default();
+    // vfat takes a name in any case: FOLDER in another one is still ours.
+    let is_ours = |e: &fs::DirEntry| e.file_name().to_string_lossy().eq_ignore_ascii_case(folder);
     Room {
         free,
         cluster,
@@ -109,9 +108,14 @@ pub fn room(at: &Path, folder: &str, free: u64, cluster: u64) -> Room {
         current: size(&dir.join(SYSTEM)),
         prev: size(&dir.join(PREV)),
         prev_sum: dir.join(PREV_SUM).exists(),
-        logs,
-        others,
-        reports,
+        logs: logs
+            .is_dir()
+            .then(|| listed(&logs).filter_map(|e| size(&e.path())).collect()),
+        others: listed(&machines).any(|e| e.path().is_dir() && !is_ours(&e)),
+        reports: listed(&at.join(REPORTS))
+            .filter(|e| is_report(&e.file_name().to_string_lossy()))
+            .filter_map(|e| size(&e.path()))
+            .collect(),
     }
 }
 

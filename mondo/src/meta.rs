@@ -596,78 +596,88 @@ pub fn finish(
     names: &mut Names,
     report: &mut Report,
 ) -> Result<(), Stopped> {
-    for (acls, mut others) in later.links.waiting() {
-        let Some(path) = others.next() else {
+    // autorewritten
+    for (acls, mut paths) in later.links.waiting() {
+        let Some(path) = paths.next() else {
             continue;
         };
-        let before = report.incomplete_list().items().len();
         let Some(at) = find(target, path, later, false, report)? else {
             continue;
         };
-        for (attr, value) in &acls.values {
-            if has_acl(&at, attr) {
-                continue;
-            }
-            if acl::XFS.contains(&attr.as_slice()) {
-                // The mode is as the source had it with this ACL.
-                set_attr(target, path, &at, attr, value, report)?;
-            } else {
-                set_acl(target, path, &at, attr, value, report)?;
-            }
+        let before = report.incomplete_list().items().len();
+        stars_acls(target, path, &at, acls, names, report)?;
+        let codes = report.codes_since(before);
+        if !codes.is_empty() {
+            other_names(target, path, paths, &at, &codes, report);
         }
-        if !acls.access.is_empty() || !acls.default.is_empty() {
-            let ids = names.get(target, report);
-            let (access, default) = (&acls.access, &acls.default);
-            named_acls(
-                target,
-                ids,
-                path,
-                &at,
-                access,
-                default,
-                &mut Said::new(),
-                report,
-            )?;
-        }
-        other_names(target, path, others, &at, before, report);
     }
     for path in &later.made {
         let text = "not in the backup, made for what is in it, with root as its owner";
         report.note(Item::about(Code::ParentMade, path.bytes(), text));
     }
     // A directory sorts before what is in it, and the root before all.
-    for (path, (atime, mtime)) in later.dirs.iter().rev() {
-        dir_times(target, path, *atime, *mtime, report)?;
+    for (path, &(atime, mtime)) in later.dirs.iter().rev() {
+        dir_times(target, path, atime, mtime, report)?;
     }
     Ok(())
 }
 
-/// What has just been said of PATH, for each of OTHERS, its file's other
-/// names.
+/// What star had of PATH's ACLs, as attributes and by name.  One from Mondo's
+/// lists is there already, and wins.
+fn stars_acls(
+    target: &mut Target,
+    path: &RelPath,
+    at: &Found<'_>,
+    acls: &Acls,
+    names: &mut Names,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    // autorewritten
+    for (attr, value) in &acls.values {
+        if has_acl(at, attr) {
+            continue;
+        }
+        if acl::XFS.contains(&attr.as_slice()) {
+            // The mode is as the source had it with this ACL.
+            set_attr(target, path, at, attr, value, report)?;
+        } else {
+            set_acl(target, path, at, attr, value, report)?;
+        }
+    }
+    let (access, default) = (&acls.access, &acls.default);
+    if access.is_empty() && default.is_empty() {
+        return Ok(()); // the restored system's names aren't needed for it
+    }
+    let ids = names.get(target, report);
+    // Each object comes once here, with all its names.
+    let mut said = Said::new();
+    named_acls(target, ids, path, at, access, default, &mut said, report)
+}
+
+/// CODES have just been reported of PATH.  The same goes for each of OTHERS,
+/// the file's other names, that still is one.
 fn other_names<'p>(
     target: &mut Target,
     path: &RelPath,
     others: impl Iterator<Item = &'p RelPath>,
     at: &Found<'_>,
-    before: usize,
+    codes: &[Code],
     report: &mut Report,
 ) {
-    let codes = report.codes_since(before);
-    if codes.is_empty() {
-        return;
-    }
-    for name in others {
+    // autorewritten
+    for other in others {
         let is = target
-            .parent(name)
+            .parent(other)
             .and_then(|(dir, name)| sys::open_path(&dir, name)?.metadata());
         if is.is_ok_and(|m| (m.dev(), m.ino()) == (at.is.dev(), at.is.ino())) {
-            for &code in &codes {
-                report.incomplete(Item::same_file(code, name, path));
+            for &code in codes {
+                report.incomplete(Item::same_file(code, other, path));
             }
         }
     }
 }
 
+/// PATH's times, if it's still a directory.
 fn dir_times(
     target: &mut Target,
     path: &RelPath,
@@ -675,13 +685,14 @@ fn dir_times(
     mtime: Time,
     report: &mut Report,
 ) -> Result<(), Stopped> {
+    // autoreviewed: original kept
     let done = target.parent(path).and_then(|(dir, name)| {
-        let before = sys::open_path(&dir, name)?;
-        if !before.metadata()?.is_dir() {
+        let itself = sys::open_path(&dir, name)?;
+        if !itself.metadata()?.is_dir() {
             return Err(io::Error::from_raw_os_error(sys::ENOTDIR));
         }
         sys::set_times(&dir, name, atime, mtime)?;
-        before.metadata()
+        itself.metadata()
     });
     match done {
         Ok(got) => times_kept(target, path, mtime, &got, report),

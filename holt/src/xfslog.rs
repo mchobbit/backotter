@@ -116,11 +116,11 @@ pub struct Snapshot {
 /// Why none could be made (a tool missing, no dm-snapshot), with what was
 /// made undone.
 pub fn snapshot(sys: &Sys, dev: &str, tag: &str) -> Result<Snapshot, String> {
-    if let Some(p) = ["blockdev", "losetup", "dmsetup"]
-        .into_iter()
-        .find(|p| !sys.installed(p))
-    {
-        return Err(format!("no {p}"));
+    // autorewritten
+    for tool in ["blockdev", "losetup", "dmsetup"] {
+        if !sys.installed(tool) {
+            return Err(format!("no {tool}"));
+        }
     }
     let sectors: u64 = sys
         .run("blockdev", &["--getsz", dev])
@@ -133,31 +133,10 @@ pub fn snapshot(sys: &Sys, dev: &str, tag: &str) -> Result<Snapshot, String> {
     }
     let cow = format!("{RUN_DIR}/{name}.cow");
     make_cow(sys, &cow, sectors * 512).map_err(|e| format!("{cow}: {e}"))?;
-    let gone = |why: String| {
-        let _ = std::fs::remove_file(sys.p(&cow));
-        Err(why)
-    };
-    let Some(lo) = sys
-        .run("losetup", &["--find", "--show", &cow])
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with("/dev/"))
-    else {
-        return gone(format!("`losetup --find --show {cow}` failed"));
-    };
-    let table = format!("0 {sectors} snapshot {dev} {lo} N 8");
-    if sys
-        .run("dmsetup", &["create", &name, "--table", &table])
-        .is_none()
-    {
-        let _ = sys.run("losetup", &["-d", &lo]);
-        return gone(format!(
-            "`dmsetup create {name} --table '{table}'` failed (no dm-snapshot?)"
-        ));
-    }
-    // device-mapper has it open: the kernel detaches it once that lets go
-    // (autoclear), and the file's pages go with it.
-    let _ = sys.run("losetup", &["-d", &lo]);
+    let created = map_snapshot(sys, &name, dev, sectors, &cow);
+    // Made or not, the file's name goes; its pages go with the loop device.
     let _ = std::fs::remove_file(sys.p(&cow));
+    created?;
     Ok(Snapshot {
         dev: format!("/dev/mapper/{name}"),
         name,
@@ -166,6 +145,7 @@ pub fn snapshot(sys: &Sys, dev: &str, tag: &str) -> Result<Snapshot, String> {
 
 /// The copy-on-write file at COW: new, private, sparse, LEN bytes.
 fn make_cow(sys: &Sys, cow: &str, len: u64) -> std::io::Result<()> {
+    // autoreviewed: original kept
     use std::os::unix::fs::OpenOptionsExt;
     // Where no command runs (dump's --sysroot) no snapshot can be made,
     // and nothing is made in the tree the dump describes.
@@ -181,10 +161,28 @@ fn make_cow(sys: &Sys, cow: &str, len: u64) -> std::io::Result<()> {
         .set_len(len)
 }
 
+/// Creates the device-mapper device NAME: DEV's SECTORS, with what is
+/// written to them kept in the file COW, through a loop device.
+fn map_snapshot(sys: &Sys, name: &str, dev: &str, sectors: u64, cow: &str) -> Result<(), String> {
+    // autorewritten
+    let lo = sys
+        .run("losetup", &["--find", "--show", cow])
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with("/dev/"))
+        .ok_or_else(|| format!("`losetup --find --show {cow}` failed"))?;
+    let table = format!("0 {sectors} snapshot {dev} {lo} N 8");
+    let created = sys.run("dmsetup", &["create", name, "--table", &table]);
+    // Detached at once, created or not: a device-mapper device has it open,
+    // and the kernel detaches it once that lets go (autoclear).
+    let _ = sys.run("losetup", &["-d", &lo]);
+    created.map(drop).ok_or_else(|| {
+        format!("`dmsetup create {name} --table '{table}'` failed (no dm-snapshot?)")
+    })
+}
+
 /// S, now mounted, goes away by itself once unmounted.
 pub fn release_when_unmounted(sys: &Sys, s: &Snapshot) -> bool {
-    sys.run("dmsetup", &["remove", "--deferred", &s.name])
-        .is_some()
+    sys.run("dmsetup", &["remove", "--deferred", &s.name]).is_some()
 }
 
 /// S, not mounted, removed now.

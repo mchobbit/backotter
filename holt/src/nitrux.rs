@@ -87,23 +87,24 @@ pub(crate) fn is_nitrux(os: Option<&OsRelease>) -> bool {
 pub(crate) fn overlayroot_arg(cmdline: &str) -> Option<&str> {
     cmdline
         .split_whitespace()
-        .filter_map(|w| w.strip_prefix("overlayroot="))
-        .next_back()
+        .rev()
+        .find_map(|word| word.strip_prefix("overlayroot="))
 }
 
 /// An overlay mount's lowerdir, its trailing slashes off (overlayroot
 /// writes `/media/root-ro`, its fstab `/media/root-ro/`).
 fn lowerdir(m: &Mount) -> Option<String> {
-    m.super_options
+    let dir = m
+        .super_options
         .split(',')
-        .find_map(|o| o.strip_prefix("lowerdir="))
-        .map(|l| {
-            let t = l.trim_end_matches('/');
-            if t.is_empty() { "/".into() } else { t.into() }
-        })
+        .find_map(|option| option.strip_prefix("lowerdir="))?;
+    match dir.trim_end_matches('/') {
+        "" => Some("/".into()),
+        trimmed => Some(trimmed.into()),
+    }
 }
 
-/// The overlay mounted at `/`, if `/` is one.
+/// The overlay mounted at `/`, if there is one (the last, if several).
 fn root_overlay(mounts: &[Mount]) -> Option<&Mount> {
     mounts
         .iter()
@@ -186,8 +187,7 @@ fn drop_binds(sources: &mut Vec<BackupSource>, refusals: &mut Vec<String>, overl
         p == USERS
             || p == SYSTEM
             || under(p, SYSTEM)
-            || (overlay
-                && (under(p, LOWER) || s.from.as_deref().is_some_and(|f| under(f, LOWER))))
+            || (overlay && (under(p, LOWER) || s.from.as_deref().is_some_and(|f| under(f, LOWER))))
     };
     for s in sources.iter().filter(|s| bind(s)) {
         if !s.device.as_ref().is_some_and(|d| tree_devs.contains(d)) {
@@ -227,7 +227,10 @@ pub(crate) fn read(
     } else {
         sys.read("/proc/cmdline")
     };
-    let arg = cmdline.as_deref().and_then(overlayroot_arg).map(str::to_string);
+    let arg = cmdline
+        .as_deref()
+        .and_then(overlayroot_arg)
+        .map(str::to_string);
     let overlay = root_overlay(mounts);
     let mode = match (offline, overlay) {
         (true, _) => "offline",
@@ -299,7 +302,9 @@ pub(crate) fn read(
         let agent = running(sys, NUTS_AGENT);
         let helper = running(sys, NUTS_HELPER);
         let chroot = running(sys, OVERLAYROOT_CHROOT);
-        let lock = [NUTS_LOCK, NUTS_LOCK_VAR].into_iter().find(|f| sys.exists(f));
+        let lock = [NUTS_LOCK, NUTS_LOCK_VAR]
+            .into_iter()
+            .find(|f| sys.exists(f));
         if let Some(f) = lock {
             nuts.push("lock".into());
             let alive: Vec<String> = [(NUTS_HELPER, &helper), (OVERLAYROOT_CHROOT, &chroot)]
@@ -422,7 +427,9 @@ mod tests {
     #[test]
     fn overlayroot_on_the_kernel_line() {
         assert_eq!(
-            overlayroot_arg("BOOT_IMAGE=/boot/vmlinuz root=UUID=x overlayroot=tmpfs:swap=1,recurse=0 quiet"),
+            overlayroot_arg(
+                "BOOT_IMAGE=/boot/vmlinuz root=UUID=x overlayroot=tmpfs:swap=1,recurse=0 quiet"
+            ),
             Some("tmpfs:swap=1,recurse=0")
         );
         assert_eq!(
@@ -442,7 +449,10 @@ mod tests {
         let m = parse_mountinfo(&format!("{ovl}{lower}"));
         assert!(overlayroot_mounted(&m));
         let os = crate::osrel::parse("ID=nitrux\nVERSION_ID=\"7.0.0\"\n");
-        assert_eq!(real_path(Some(&os), &m, "/etc/fstab"), "/media/root-ro/etc/fstab");
+        assert_eq!(
+            real_path(Some(&os), &m, "/etc/fstab"),
+            "/media/root-ro/etc/fstab"
+        );
         // Not Nitrux: its own /etc/fstab, whatever the mounts.
         let deb = crate::osrel::parse("ID=debian\nVERSION_ID=13\n");
         assert_eq!(real_path(Some(&deb), &m, "/etc/fstab"), "/etc/fstab");
@@ -456,7 +466,9 @@ mod tests {
             OVL.replace("lowerdir=/media/root-ro", "lowerdir=/media/root-ro:/x"),
             OVL.replace("lowerdir=/media/root-ro", "lowerdir=/sysroot"),
         ] {
-            let m = parse_mountinfo(&format!("22 1 0:27 / / rw - overlay overlayroot {o}\n{lower}"));
+            let m = parse_mountinfo(&format!(
+                "22 1 0:27 / / rw - overlay overlayroot {o}\n{lower}"
+            ));
             assert!(!overlayroot_mounted(&m), "{o}");
         }
         // overlayroot=disabled: the XFS itself at /.
@@ -496,7 +508,12 @@ mod tests {
             s.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
             ["/", "/boot/efi", "/home", "/var/lib"]
         );
-        let mut s = vec![src("/", "dm-0"), src("/home", "dm-1"), src("/Users", "sdb1"), src("/System/Boot", "dm-0")];
+        let mut s = vec![
+            src("/", "dm-0"),
+            src("/home", "dm-1"),
+            src("/Users", "sdb1"),
+            src("/System/Boot", "dm-0"),
+        ];
         drop_binds(&mut s, &mut r, true);
         assert_eq!(r.len(), 1, "{r:?}");
         assert!(r[0].contains("/Users (sdb1)"), "{r:?}");
@@ -504,13 +521,22 @@ mod tests {
         // Inside the real root: NUTS's agent's mounts, dropped; another
         // filesystem, refused; without overlayroot, an ordinary mount.
         let mut r = Vec::new();
-        let mut s = vec![src("/", "dm-0"), src("/home", "dm-1"), src("/var/lib", "dm-2"), src("/media/root-ro/home", "dm-1"), src("/media/root-ro/var/lib", "dm-2")];
+        let mut s = vec![
+            src("/", "dm-0"),
+            src("/home", "dm-1"),
+            src("/var/lib", "dm-2"),
+            src("/media/root-ro/home", "dm-1"),
+            src("/media/root-ro/var/lib", "dm-2"),
+        ];
         drop_binds(&mut s, &mut r, true);
         assert!(r.is_empty(), "{r:?}");
         assert_eq!(s.len(), 3);
         let mut s = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
         drop_binds(&mut s, &mut r, true);
-        assert!(r[0].contains("/media/root-ro/mnt (sdb1) is mounted inside the real root"), "{r:?}");
+        assert!(
+            r[0].contains("/media/root-ro/mnt (sdb1) is mounted inside the real root"),
+            "{r:?}"
+        );
         let mut r = Vec::new();
         let mut s = vec![src("/", "dm-0"), src("/media/root-ro/mnt", "sdb1")];
         drop_binds(&mut s, &mut r, false);

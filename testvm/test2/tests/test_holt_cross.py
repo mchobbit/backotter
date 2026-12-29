@@ -743,7 +743,7 @@ for n in a b; do echo x >"$TMPDIR/e2-target/$n"; printf 'lib-%s\\t1\\t%s\\n' $n 
                 _, log = self.e2(plat)
                 mem = int(re.search(r"^boot .* --memory (\d+)$", log, re.M)[1])
                 self.assertEqual(mem, 8192)
-                self.assertRegex(res, rf"^cmp-run --reserve \d+ {mem // 1024 + 2} env TMPDIR=/dev/shm/t2e-")
+                self.assertRegex(res, rf"^cmp-run --reserve {'8.5' if plat == 'dragonfly' else '8'} {mem // 1024 + 2} env TMPDIR=/dev/shm/t2e-")
 
     def test_both_builds_are_small_and_the_native_one_is_bounded(self):
         for plat in ("freebsd", "openbsd"):
@@ -756,13 +756,6 @@ for n in a b; do echo x >"$TMPDIR/e2-target/$n"; printf 'lib-%s\\t1\\t%s\\n' $n 
             # (OpenBSD's 4 GiB data limit a process, which the lib test's rustc passes)
             self.assertEqual("ulimit -d unlimited;" in build, plat == "openbsd")
             self.assertRegex(self.step2(), rf"^E2 step 2 {plat}: PASS, 1 tests")
-            self.assertNotIn("bulkfree", log)
-
-    def test_dragonfly_frees_blocks_between_the_halves(self):
-        _, log = self.e2("dragonfly")
-        what = [w for ln in log.splitlines() for w in ("--test-threads", "bulkfree", "cargo test") if w in ln]
-        self.assertEqual(what, ["--test-threads"] * 2 + ["bulkfree", "cargo test", "--test-threads"])
-        self.assertEqual(log.count("hammer2 bulkfree /"), 2, "HAMMER2 frees at the second pass")
 
     def test_dragonfly_s_lib_tests_get_longer(self):
         with open(os.path.join(self.d, "testvm/holttest1d/holt-cross.sh"), "a") as f:

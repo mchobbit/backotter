@@ -6,7 +6,7 @@
 #   holt-e2.sh PLATFORM VM_BIN CROSS_BIN OUT          (TMPDIR: a directory in the RAM disk)
 #   holt-e2.sh --reserved NAME PLATFORM VM_BIN CROSS_BIN OUT
 #             the same under cmp-run.sh --reserve HOLT_RESERVE M (HOLT_RESERVE default 8,
-#             M the guest's MEM in GiB and 2; why those: "Room" below), TMPDIR
+#             dragonfly 8.5; M the guest's MEM in GiB and 2; why those: "Room" below), TMPDIR
 #             /mnt/bko-ram/t2e-NAME-PLATFORM, made before and removed after
 #
 #   step 0  holt_e2.py elf: the two ELF files' shapes (and the sysroot's symbol versions)  OUT/step0.txt
@@ -42,12 +42,15 @@
 #   the lib, which cargo compiles beside it, 2.3.  A 4 GiB freebsd guest swapped for 36 minutes and
 #   then killed it.  8 GiB with cargo's 4 jobs still lost 2 of 3 freebsd builds; with 2 jobs it
 #   lost none, on any of the five systems, and no BSD swapped.
-# Runs then wrote 2.0 to 4.8 GiB to the RAM disk (illumos the most), but dragonfly's 4.9 by the end
-# of the cross-built tests and 7.5 before the last native ones: HAMMER2 doesn't use a deleted
-# file's blocks again until bulkfree has run twice, which the script has it do between the two
-# halves (40 s; the file then stopped growing).  So D is 8.  The scope's memory limit is D + M
-# and counts the RAM disk's pages, so D has to cover them: at
-# 3 + 6, ref-20261218-bsd5's guests were throttled until they stopped answering ssh.
+# Runs then wrote 2.0 to 4.8 GiB to the RAM disk (illumos the most; but for freebsd's, 2.2, with the
+# lib's tests cut to 5 minutes a side), so D is 8.  dragonfly's is 8.5:
+# 8.0 GiB with a quarter of the native lib tests to go, so about 8.7 in all, and cmp-run.sh keeps
+# 1 GiB of the disk free beside D.  HAMMER2 writes each short-lived tree of the tests to new blocks.
+# Tried there, and no help: hammer2 bulkfree between the tests (as much written), a tmpfs on /tmp
+# (reading a directory gives another error, so a test fails that passes on HAMMER2), and higher
+# limits of dirty data (the guest hung).  The scope's memory limit is D + M and counts the RAM
+# disk's pages, so D has to cover them: at 3 + 6, ref-20261218-bsd5's guests were throttled until
+# they stopped answering ssh.
 set -uo pipefail
 
 WORK=${BKO_WORK:-/home/m/backotter-work}
@@ -65,11 +68,12 @@ if [[ ${1:-} == --reserved ]]; then
     mountpoint -q "$r" || die "no RAM disk at $r"
     # (Absolute paths: the reservation's command doesn't run in this directory.)
     set -- "$1" "$(realpath -m -- "$2")" "$(realpath -m -- "$3")" "$(realpath -m -- "$4")"
-    tmp=$r/t2e-$name-$1 rc=0
+    tmp=$r/t2e-$name-$1 rc=0 disk=8
+    [[ $1 != dragonfly ]] || disk=8.5
     finish() { rm -rf --one-file-system "$tmp"; exit "$1"; }
     trap 'finish 143' TERM; trap 'finish 130' INT; trap 'finish 129' HUP
     rm -rf --one-file-system "$tmp"; mkdir -p "$tmp" || finish 2
-    WEAR_TAG=e2:$name:$1 "${HOLT_CMP_RUN:-$WORK/cmp-run.sh}" --reserve "${HOLT_RESERVE:-8}" $((MEM / 1024 + 2)) \
+    WEAR_TAG=e2:$name:$1 "${HOLT_CMP_RUN:-$WORK/cmp-run.sh}" --reserve "${HOLT_RESERVE:-$disk}" $((MEM / 1024 + 2)) \
         env TMPDIR="$tmp" "$HERE/holt-e2.sh" "$@" || rc=$?
     finish "$rc"
 fi
@@ -77,7 +81,6 @@ fi
 [[ $# -eq 4 ]] || die "usage: holt-e2.sh [--reserved NAME] PLATFORM VM_BIN CROSS_BIN OUT"
 PLATFORM=$1 VMB=$(realpath -- "$2") XB=$(realpath -- "$3") OUT=$4
 LIMITS=""   # sh for the native build's shell, ending in ;
-RECLAIM=""  # sh that makes the guest use deleted files' blocks again ("Room")
 LIB_T=3600   # seconds for the lib's tests; any other test binary gets 3600
 GUEST_PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/opt/ooce/bin:/usr/gnu/bin
 case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
@@ -87,7 +90,7 @@ case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
     # (OpenBSD's login class gives root's ssh a data limit of 4 GiB a process: "Room".)
     openbsd) VM=openbsd8 RUST='pkg_add -I rust' LIMITS='ulimit -d unlimited;' ;;
     # (3278 of its 3752 lib tests in 3600 s, 2026-12-29)
-    dragonfly) VM=dragonfly6 LIB_T=7200 RECLAIM='hammer2 bulkfree / && hammer2 bulkfree /' RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
+    dragonfly) VM=dragonfly6 LIB_T=7200 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
     *) die "PLATFORM: freebsd, netbsd, illumos, openbsd or dragonfly" ;;
 esac
 [[ -f $VMB && -f $XB ]] || die "no $VMB or $XB"
@@ -220,7 +223,6 @@ else
     if [[ -n $GONE ]]; then
         echo "no native build: $GONE" >"$OUT/native/failed"
     else
-        [[ -z $RECLAIM ]] || T=600 vm_ssh "$env; $RECLAIM" </dev/null >"$OUT/reclaim.log" 2>&1 || true
         # The same tests built natively in this guest, from the same tree.
         nrc=0
         # (CARGO_INCREMENTAL=0: a throwaway build has no use for incremental's caches, nor, with

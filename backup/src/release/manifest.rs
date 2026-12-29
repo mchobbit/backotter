@@ -147,6 +147,7 @@ fn field(v: &Value, key: &str, good: impl Fn(&str) -> bool) -> Result<String, Wr
     }
 }
 
+/// V's number KEY, which is never 0.
 fn number(v: &Value, key: &str) -> Result<u64, Wrong> {
     match v.get_u64(key) {
         Some(n) if n > 0 => Ok(n),
@@ -187,6 +188,7 @@ fn is_plain(t: &str, marks: &str) -> bool {
 
 /// No object of V, at any depth, has a key twice.
 fn no_key_twice(v: &Value) -> Result<(), Wrong> {
+    // autoreviewed: original kept
     match v {
         Value::Obj(members) => {
             let mut seen = BTreeSet::new();

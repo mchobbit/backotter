@@ -9,8 +9,8 @@
 //! - Every figure is bko-holt's (`sizes`, `fit`, the refusals); the 10 %
 //!   line is `plan::OFFER_PCT`.  Each fit is one old disk's own (`--fit
 //!   SRC=PCT`, RT10n), so no other disk changes; a shrink goes as far as
-//!   the data lets it (99 % at most), and a much bigger disk can be grown
-//!   to fill (`--fit SRC=fill`) where `sizes[].grow` says it can.  The
+//!   the data lets it (past 99 % with `--fit SRC=fill`), and a much bigger
+//!   disk can be grown to fill (the same) where `sizes[].grow` says it can.  The
 //!   BSDs', illumos's and Haiku's layouts (and any pool)
 //!   are bko-holt's `cant_resize` for a smaller disk; since RT10m their
 //!   `used_bytes` is in the plan, and its row and text say "N GB in use
@@ -273,20 +273,6 @@ pub(crate) fn size_line_for_test(
     fit: bool,
 ) -> (Option<String>, Option<String>) {
     size_line(src, c, fit, false)
-}
-
-/// The body rows an 80x24 screen has above a three-row list, OK and its
-/// buttons (tests/screens/app-much-bigger-lv.txt fills them all).
-const LV_BODY_ROOM: usize = 11;
-
-/// Whether TEXT, wrapped as a dialog wraps it, fits `LV_BODY_ROOM`.
-fn lv_body_fits(text: &str) -> bool {
-    crate::text::wrap(
-        &Clean::text(text, cap::PROBLEM),
-        usize::from(crate::widgets::TEXT_W),
-    )
-    .len()
-        <= LV_BODY_ROOM
 }
 
 impl App {
@@ -1025,28 +1011,85 @@ impl App {
             Fits::Refused => Ok(false),
         }
     }
+}
 
-    /// A second plan with the fit asked for SRC alone (`--fit SRC=...`),
-    /// the pair mapped: its plan, or where to go.  Its run's output is Raw
-    /// output's.
-    fn fit_plan(&mut self, ui: &mut dyn Ui, src: &str, c: &Disk, fit: Fit) -> Result<Plan, Go> {
+/// The body rows an 80x24 screen has above a three-row list, OK and its
+/// buttons (tests/screens/app-much-bigger-lv.txt fills them all).
+const LV_BODY_ROOM: usize = 11;
+
+/// Whether TEXT, wrapped as a dialog wraps it, fits `LV_BODY_ROOM`.
+fn lv_body_fits(text: &str) -> bool {
+    let width = usize::from(crate::widgets::TEXT_W);
+    crate::text::wrap(&Clean::text(text, cap::PROBLEM), width).len() <= LV_BODY_ROOM
+}
+
+/// How each size screen begins: old disk PAIR, C chosen for it, and by how
+/// much that is smaller or bigger.
+fn was_is(p: &Plan, pair: &Pair, c: &Disk, smaller: bool) -> String {
+    // autorewritten
+    let old = &pair.source;
+    let i = p.disks.iter().position(|d| d.source.name == old.name);
+    s::was_is(
+        i.map_or(1, |i| i + 1),
+        &disk_name(old.model.as_deref(), &old.name),
+        &gb(old.size_bytes),
+        &disk_name(c.model.as_deref(), &c.node),
+        &gb(c.size_bytes),
+        &gb(c.size_bytes.abs_diff(old.size_bytes)),
+        smaller,
+    )
+}
+
+/// Where a second plan that wasn't made leads: Try again is the list, to
+/// choose again.
+fn no_second_plan(g: Go) -> Result<bool, Go> {
+    if g == Go::Stay { Ok(false) } else { Err(g) }
+}
+
+fn raw_button() -> Button {
+    Button::other(s::BTN_RAW, Some('o'), B_RAW)
+}
+
+impl App {
+    /// A second plan with FIT asked for SRC alone (`--fit SRC=...`), the
+    /// pair mapped: bko-holt's reason where it refuses that, which is the
+    /// last word on it.  Err: no plan, and where to go.  The run's output
+    /// is Raw output's.
+    fn fit_refusal(
+        &mut self,
+        ui: &mut dyn Ui,
+        src: &str,
+        c: &Disk,
+        fit: Fit,
+    ) -> Result<Option<String>, Go> {
+        // autorewritten
         let mut l = self.full_load(Stage::Plan, true).ok_or(Go::Back)?;
-        l.map.retain(|(s, _)| s != src);
-        l.erase.retain(|e| *e != c.arg());
+        l.map.retain(|(old, _)| old != src);
         l.map.push((src.to_string(), c.arg()));
+        l.erase.retain(|e| *e != c.arg());
         l.erase.push(c.arg());
-        l.fit.retain(|(s, _)| s != src);
+        l.fit.retain(|(old, _)| old != src);
         l.fit.push((src.to_string(), fit));
-        self.plan_run(ui, &l, s::PLANNING_FIT)
+        let p = self.plan_run(ui, &l, s::PLANNING_FIT)?;
+        let refused = p
+            .problems_in(plan::DISK_CODES)
+            .find(|x| x.disk.as_deref() == Some(src));
+        Ok(refused.map(|x| x.text.clone()))
     }
 
-    /// bko-holt's refusal of SRC's fit in the second plan FP, if any: its
-    /// text.
-    fn fit_refusal(fp: &Plan, src: &str) -> Option<String> {
-        fp.problems
-            .iter()
-            .find(|x| x.disk.as_deref() == Some(src) && plan::DISK_CODES.contains(&x.code.as_str()))
-            .map(|x| x.text.clone())
+    /// R's answer, Raw output shown as often as it is asked for.
+    fn radio_or_raw(&mut self, ui: &mut dyn Ui, r: &Radio) -> Result<Answer<usize>, Go> {
+        // autorewritten
+        loop {
+            match ui.radio(r) {
+                Answer::Button(B_RAW) => {
+                    if let Some(g) = self.raw_view(ui) {
+                        return Err(g);
+                    }
+                }
+                a => return Ok(a),
+            }
+        }
     }
 
     /// The offer: a disk up to 10 % smaller (or only free space lost),
@@ -1060,138 +1103,68 @@ impl App {
         z: &Size,
         pc: u64,
     ) -> Result<bool, Go> {
-        let src = pair.source.name.clone();
-        let fp = match self.fit_plan(ui, &src, c, Fit::Pct(pc)) {
-            Ok(x) => x,
-            Err(Go::Stay) => return Ok(false),
-            Err(g) => return Err(g),
+        // autorewritten
+        let src = &pair.source.name;
+        let refused = match self.fit_refusal(ui, src, c, Fit::Pct(pc)) {
+            Ok(refused) => refused,
+            Err(g) => return no_second_plan(g),
         };
         let smaller = c.size_bytes < pair.source.size_bytes;
-        let (old_name, new_name) = (
-            disk_name(pair.source.model.as_deref(), &src),
-            disk_name(c.model.as_deref(), &c.node),
-        );
-        let n = p
-            .disks
-            .iter()
-            .position(|d| d.source.name == src)
-            .map_or(1, |k| k + 1);
-        let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
-        let mut text = s::was_is(
-            n,
-            &old_name,
-            &gb(pair.source.size_bytes),
-            &new_name,
-            &gb(c.size_bytes),
-            &diff,
-            smaller,
-        );
+        let mut text = was_is(p, pair, c, smaller);
+        text.push_str("\n\n");
         // bko-holt's second plan has the last word: a refusal of this
         // pair there is shown, and nothing can be taken.
-        let refused = fp.problems.iter().find(|x| {
-            x.disk.as_deref() == Some(src.as_str()) && plan::DISK_CODES.contains(&x.code.as_str())
+        text.push_str(&match &refused {
+            Some(why) => s::fit_refused(&line(why, cap::PROBLEM)),
+            None if smaller => format!("{}\n\n{}", shrink_words(z), s::OR_ANOTHER),
+            None => grow_words(z, &gb(c.size_bytes.abs_diff(pair.source.size_bytes))),
         });
-        let m = mount_of(z);
-        let (old, new) = (
-            z.old_bytes.map(gb).unwrap_or_default(),
-            z.new_bytes.map(gb).unwrap_or_default(),
-        );
-        let system = z.mount.as_deref() == Some("/");
-        if let Some(x) = refused {
-            text.push_str("\n\n");
-            text.push_str(&s::fit_refused(Clean::line(&x.text, cap::PROBLEM).as_str()));
-        } else if smaller && z.verdict == "smaller_slack" {
-            text.push_str("\n\n");
-            text.push_str(s::SLACK_TEXT);
-        } else if smaller {
-            text.push_str("\n\n");
-            text.push_str(&s::shrink_text(
-                system,
-                &m,
-                &old,
-                &new,
-                &pct(z.change_pct.unwrap_or(0.0)),
-                z.used_bytes.map(gb).as_deref(),
-                z.is_roomy(),
-            ));
-        } else {
-            // What grows: the mount, or the partition alone where what is
-            // mounted keeps its size (bko-holt's `grow.mount_stays`).
-            let (g, stays) = grow_of(z);
-            text.push_str("\n\n");
-            text.push_str(&s::grow_text(
-                system && stays.is_none(),
-                &g,
-                &old,
-                &new,
-                &pct(z.change_pct.unwrap_or(0.0)),
-                &diff,
-            ));
-            if let Some(x) = stays {
-                text.push('\n');
-                text.push_str(&x);
-            }
-        }
-        if smaller && refused.is_none() {
-            text.push_str("\n\n");
-            text.push_str(s::OR_ANOTHER);
-        }
         let title = if smaller {
             s::LITTLE_SMALLER_TITLE
         } else {
             s::LITTLE_BIGGER_TITLE
         };
-        let mut msg = Message::new(
+        let mut m = Message::new(
             Chrome::ours(s::SCR_DISKS, title),
             Clean::text(&text, cap::PROBLEM),
         );
-        msg.buttons = Vec::new();
-        if refused.is_none() {
-            msg.buttons.push(Button::other(
-                if smaller { s::BTN_SHRINK } else { s::BTN_GROW },
-                None,
-                B_SHRINK,
-            ));
-            if !smaller {
-                msg.buttons
-                    .push(Button::other(s::BTN_KEEP_SIZES, None, B_KEEP));
-            }
-        }
-        // A bigger disk's offer has Keep in its place (four buttons don't
-        // fit the box); Esc and Back are the disk list either way.
-        if smaller || refused.is_some() {
-            msg.buttons
-                .push(Button::other(s::BTN_ANOTHER_DISK, None, B_ANOTHER));
-        }
-        msg.buttons
-            .push(Button::other(s::BTN_RAW, Some('o'), B_RAW));
+        let another = Button::other(s::BTN_ANOTHER_DISK, None, B_ANOTHER);
+        m.buttons = if refused.is_some() {
+            vec![another, raw_button()]
+        } else if smaller {
+            let shrink = Button::other(s::BTN_SHRINK, None, B_SHRINK);
+            vec![shrink, another, raw_button()]
+        } else {
+            // Keep in Another's place (four buttons don't fit the box);
+            // Esc and Back are the disk list either way.
+            let grow = Button::other(s::BTN_GROW, None, B_SHRINK);
+            let keep = Button::other(s::BTN_KEEP_SIZES, None, B_KEEP);
+            vec![grow, keep, raw_button()]
+        };
         // A fix is never the default: another disk, or keeping the sizes.
-        msg.focus = if refused.is_some() { 0 } else { 1 };
-        msg.chrome.keys = Some(o(s::OFFER_KEYS));
+        m.focus = if refused.is_some() { 0 } else { 1 };
+        m.chrome.keys = Some(o(s::OFFER_KEYS));
         loop {
-            match ui.message(&msg) {
-                Answer::Button(B_SHRINK) => {
-                    self.map_to(&src, c, Some((Fit::Pct(pc), false)));
-                    return Ok(true);
-                }
-                Answer::Button(B_KEEP) => {
-                    self.map_to(&src, c, None);
-                    return Ok(true);
-                }
+            let fit = match ui.message(&m) {
+                Answer::Button(B_SHRINK) => Some((Fit::Pct(pc), false)),
+                Answer::Button(B_KEEP) => None,
                 Answer::Button(B_RAW) => {
                     if let Some(g) = self.raw_view(ui) {
                         return Err(g);
                     }
+                    continue;
                 }
                 Answer::Button(_) | Answer::Ok(()) | Answer::Back => return Ok(false),
                 a => return Err(Go::of(a)),
-            }
+            };
+            self.map_to(src, c, fit);
+            return Ok(true);
         }
     }
 
     /// More than 10 % smaller, the data fitting: the user decides, and
-    /// nothing is chosen at first.  PC the fit (`--fit SRC=PCT` up to 99 %,
-    /// `--fit SRC=fill` past it); None: an older bko-holt's `beyond_limit`,
+    /// nothing is chosen at first.  FIT is `--fit SRC=PCT` up to 99 %,
+    /// `--fit SRC=fill` past it; None: an older bko-holt's `beyond_limit`,
     /// and only another disk is offered.
     fn decide(
         &mut self,
@@ -1200,72 +1173,37 @@ impl App {
         pair: &Pair,
         c: &Disk,
         z: &Size,
-        pc: Option<Fit>,
+        fit: Option<Fit>,
     ) -> Result<bool, Go> {
-        let src = pair.source.name.clone();
-        let mut refused: Option<String> = None;
-        if let Some(pc) = pc {
-            match self.fit_plan(ui, &src, c, pc) {
-                Ok(fp) => {
-                    refused = Self::fit_refusal(&fp, &src);
-                }
-                Err(Go::Stay) => return Ok(false),
-                Err(g) => return Err(g),
-            }
-        }
-        let (old_name, new_name) = (
-            disk_name(pair.source.model.as_deref(), &src),
-            disk_name(c.model.as_deref(), &c.node),
-        );
-        let n = p
-            .disks
-            .iter()
-            .position(|d| d.source.name == src)
-            .map_or(1, |k| k + 1);
-        let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
-        let m = mount_of(z);
-        let (old, new) = (
-            z.old_bytes.map(gb).unwrap_or_default(),
-            z.new_bytes.map(gb).unwrap_or_default(),
-        );
-        let used = z.used_bytes.map(gb).unwrap_or_default();
-        let mut text = s::was_is(
-            n,
-            &old_name,
-            &gb(pair.source.size_bytes),
-            &new_name,
-            &gb(c.size_bytes),
-            &diff,
-            true,
-        );
-        text.push_str("\n\n");
-        text.push_str(&s::decide_sizes(
-            &m,
-            &pct(z.change_pct.unwrap_or(0.0)),
-            &old,
+        // autorewritten
+        let src = &pair.source.name;
+        let refused = match fit.map(|fit| self.fit_refusal(ui, src, c, fit)) {
+            None => None,
+            Some(Ok(refused)) => refused,
+            Some(Err(g)) => return no_second_plan(g),
+        };
+        let (part, new) = (mount_of(z), gb_given(z.new_bytes));
+        let sizes = s::decide_sizes(
+            &part,
+            &change_of(z),
+            &gb_given(z.old_bytes),
             &new,
-            &used,
-            pc.is_some(),
+            &gb_given(z.used_bytes),
+            fit.is_some(),
             z.is_roomy(),
-        ));
-        let mut rows = Vec::new();
-        match (&refused, pc) {
-            (Some(why), _) => {
-                text.push_str("\n\n");
-                text.push_str(&s::fit_refused(Clean::line(why, cap::PROBLEM).as_str()));
-            }
-            (None, Some(_)) => {
-                text.push_str("\n\n");
-                text.push_str(s::DECIDE_WHY);
-                rows.push(o(&s::shrink_row(&m, &new, &new_name)));
-            }
-            (None, None) => {
-                text.push_str("\n\n");
-                text.push_str(s::BEYOND_LIMIT);
-            }
+        );
+        // The fit that can be taken, if any, and what there is to say of it.
+        let (shrink, say) = match (refused, fit) {
+            (Some(why), _) => (None, s::fit_refused(&line(&why, cap::PROBLEM))),
+            (None, Some(fit)) => (Some(fit), s::DECIDE_WHY.to_string()),
+            (None, None) => (None, s::BEYOND_LIMIT.to_string()),
+        };
+        let text = format!("{}\n\n{sizes}\n\n{say}", was_is(p, pair, c, true));
+        let mut rows = vec![o(s::CHOOSE_ANOTHER)];
+        if shrink.is_some() {
+            let name = disk_name(c.model.as_deref(), &c.node);
+            rows.insert(0, o(&s::shrink_row(&part, &new, &name)));
         }
-        rows.push(o(s::CHOOSE_ANOTHER));
-        let shrink_row = rows.len() == 2;
         let mut r = Radio::new(
             Chrome::ours(s::SCR_DISKS, s::MUCH_SMALLER_TITLE),
             Clean::text(&text, cap::PROBLEM),
@@ -1274,26 +1212,15 @@ impl App {
         );
         r.none = o(s::CHOOSE_ONE_FIRST);
         r.plain_items = rows;
-        r.buttons = vec![
-            Button::ok(),
-            Button::other(s::BTN_RAW, Some('o'), B_RAW),
-            Button::back(),
-        ];
+        r.buttons = vec![Button::ok(), raw_button(), Button::back()];
         r.chrome.keys = Some(o(s::DECIDE_KEYS));
-        loop {
-            match ui.radio(&r) {
-                Answer::Ok(0) if shrink_row => {
-                    self.map_to(&src, c, pc.map(|x| (x, true)));
-                    return Ok(true);
-                }
-                Answer::Button(B_RAW) => {
-                    if let Some(g) = self.raw_view(ui) {
-                        return Err(g);
-                    }
-                }
-                Answer::Ok(_) | Answer::Back | Answer::Button(_) => return Ok(false),
-                a => return Err(Go::of(a)),
+        match (self.radio_or_raw(ui, &r)?, shrink) {
+            (Answer::Ok(0), Some(fit)) => {
+                self.map_to(src, c, Some((fit, true)));
+                Ok(true)
             }
+            (Answer::Ok(_) | Answer::Back | Answer::Button(_), _) => Ok(false),
+            (a, _) => Err(Go::of(a)),
         }
     }
 
@@ -1320,181 +1247,224 @@ impl App {
         c: &Disk,
         title: &str,
     ) -> Result<bool, Go> {
-        let src = pair.source.name.clone();
-        let z = c.size_for(&src).cloned().unwrap_or_default();
-        let (old_name, new_name) = (
-            disk_name(pair.source.model.as_deref(), &src),
-            disk_name(c.model.as_deref(), &c.node),
-        );
-        let n = p
-            .disks
-            .iter()
-            .position(|d| d.source.name == src)
-            .map_or(1, |k| k + 1);
+        // autorewritten
+        let src = &pair.source.name;
+        let z = c.size_for(src).cloned().unwrap_or_default();
         let diff = gb(c.size_bytes.abs_diff(pair.source.size_bytes));
-        let (m, stays) = grow_of(&z);
-        let old = z.old_bytes.map(gb).unwrap_or_default();
-        let unused = (z.grow_unused > 0).then(|| gb(z.grow_unused));
-        let mut why_not = z
-            .grow_why
-            .as_deref()
-            .map(|w| Clean::line(w, cap::LINE).as_str().to_string());
-        let mut new = z.grow_to.map(gb);
+        let head = was_is(p, pair, c, false);
+        let mut room = Room::new(&z, diff, self.fit_fill_lv);
         if !self.fit_per_disk {
-            new = None;
-            why_not = Some(s::NO_FIT_ON_STICK.to_string());
+            room.no_grow(s::NO_FIT_ON_STICK.to_string());
         }
-        // The third row: the LV with the partition, where the stick's
-        // bko-holt takes it.
-        let lv_on = self.fit_fill_lv && stays.is_some();
-        let lv_luks = z.grow_lv.as_ref().is_some_and(|l| l.luks);
-        let lv_old = z
-            .grow_lv
-            .as_ref()
-            .and_then(|l| l.old_bytes)
-            .map(gb)
-            .unwrap_or_default();
-        let mut lv = lv_grows(&z).filter(|_| lv_on);
-        let mut lv_why = z
-            .grow_lv
-            .as_ref()
-            .filter(|l| lv_on && !l.possible)
-            .and_then(|l| l.why.as_deref())
-            .map(why_short);
-        let lv_mount = z
-            .grow_lv
-            .as_ref()
-            .and_then(|l| l.mount.clone())
-            .or(z.mount.clone())
-            .map(|m| Clean::line(&m, 64).as_str().to_string());
+        // Round again only after a refusal, with what was refused gone.
         loop {
-            let mut text = s::was_is(
-                n,
-                &old_name,
-                &gb(pair.source.size_bytes),
-                &new_name,
-                &gb(c.size_bytes),
-                &diff,
-                false,
-            );
-            text.push_str("\n\n");
-            match (&lv, &new) {
-                (Some((lm, name, to)), Some(nw)) => {
-                    let x = s::GrowLvText {
-                        part: &m,
-                        mount: lm,
-                        lv: name,
-                        luks: lv_luks,
-                    };
-                    // Whole where it fits the screen beside the three
-                    // rows; else its last sentences go, never the figures.
-                    let head = std::mem::take(&mut text);
-                    for drop in 0..=2 {
-                        text = format!(
-                            "{head}{}",
-                            s::much_bigger_lv_text_short(
-                                &diff,
-                                &x,
-                                (&old, nw),
-                                (&lv_old, &gb(*to)),
-                                unused.as_deref(),
-                                drop
-                            )
-                        );
-                        if lv_body_fits(&text) {
-                            break;
-                        }
-                    }
-                }
-                _ => {
-                    text.push_str(&s::much_bigger_text(
-                        &diff,
-                        &m,
-                        new.as_deref().map(|nw| (old.as_str(), nw)),
-                        why_not.as_deref(),
-                        unused.as_deref(),
-                    ));
-                    // Where the LV can't grow with it, bko-holt's reason
-                    // is why what is mounted keeps its size.
-                    if let (Some(x), Some(_)) = (&stays, &new) {
-                        text.push('\n');
-                        match &lv_why {
-                            Some(w) => text.push_str(&s::stays(lv_mount.as_deref(), w)),
-                            None => text.push_str(x),
-                        }
-                    }
-                }
-            }
-            let mut rows = vec![o(&s::keep_row(&diff))];
-            if let Some(nw) = &new {
-                rows.push(o(&s::grow_row(&m, nw, unused.is_some())));
-                if let Some((lm, name, to)) = &lv {
-                    rows.push(o(&s::grow_lv_row(&m, lm, name, &gb(*to), unused.is_some())));
-                }
-            }
+            let rows = room.rows();
             // DECISION(bigger-disk-keeps-sizes): on a much bigger disk, keeping the old sizes is
             // chosen at first. Alternative: Grow is. User, 2026-11-24.
             let mut r = Radio::new(
                 Chrome::ours(s::SCR_DISKS, title),
-                Clean::text(&text, cap::PROBLEM),
+                Clean::text(&room.text(&head), cap::PROBLEM),
                 rows.clone(),
                 Some(0),
             );
             r.plain_items = rows;
             r.empty_takes = true;
-            r.buttons = vec![
-                Button::ok(),
-                Button::other(s::BTN_RAW, Some('o'), B_RAW),
-                Button::back(),
-            ];
+            r.buttons = vec![Button::ok(), raw_button(), Button::back()];
             r.chrome.keys = Some(o(s::MUCH_BIGGER_KEYS));
-            loop {
-                match ui.radio(&r) {
-                    Answer::Ok(1) if new.is_some() => {
-                        let fp = match self.fit_plan(ui, &src, c, Fit::Fill) {
-                            Ok(x) => x,
-                            Err(Go::Stay) => return Ok(false),
-                            Err(g) => return Err(g),
-                        };
-                        if let Some(why) = Self::fit_refusal(&fp, &src) {
-                            new = None;
-                            why_not = Some(Clean::line(&why, cap::LINE).as_str().to_string());
-                            break;
-                        }
-                        self.map_to(&src, c, Some((Fit::Fill, true)));
-                        return Ok(true);
-                    }
-                    // The third row: refused by its second plan, the row
-                    // goes and the text says why.
-                    Answer::Ok(2) if new.is_some() && lv.is_some() => {
-                        let fp = match self.fit_plan(ui, &src, c, Fit::FillLv) {
-                            Ok(x) => x,
-                            Err(Go::Stay) => return Ok(false),
-                            Err(g) => return Err(g),
-                        };
-                        if let Some(why) = Self::fit_refusal(&fp, &src) {
-                            lv = None;
-                            lv_why = Some(why_short(&why));
-                            self.lv_refused.push((src.clone(), c.node.clone()));
-                            break;
-                        }
-                        self.map_to(&src, c, Some((Fit::FillLv, true)));
-                        return Ok(true);
-                    }
-                    Answer::Ok(_) => {
-                        self.map_to(&src, c, None);
-                        return Ok(true);
-                    }
-                    Answer::Button(B_RAW) => {
-                        if let Some(g) = self.raw_view(ui) {
-                            return Err(g);
-                        }
-                    }
-                    Answer::Back | Answer::Button(_) => return Ok(false),
-                    a => return Err(Go::of(a)),
+            let fit = match self.radio_or_raw(ui, &r)? {
+                Answer::Ok(1) if room.grown.is_some() => Fit::Fill,
+                Answer::Ok(2) if room.grown.is_some() && room.lv.is_some() => Fit::FillLv,
+                Answer::Ok(_) => {
+                    self.map_to(src, c, None);
+                    return Ok(true);
                 }
+                Answer::Back | Answer::Button(_) => return Ok(false),
+                a => return Err(Go::of(a)),
+            };
+            match self.fit_refusal(ui, src, c, fit) {
+                Ok(None) => {
+                    self.map_to(src, c, Some((fit, true)));
+                    return Ok(true);
+                }
+                Ok(Some(why)) if fit == Fit::FillLv => {
+                    room.no_lv(&why);
+                    self.lv_refused.push((src.clone(), c.node.clone()));
+                }
+                Ok(Some(why)) => room.no_grow(line(&why, cap::LINE)),
+                Err(g) => return no_second_plan(g),
             }
         }
+    }
+}
+
+/// The offer's words on a shrink that bko-holt takes.
+fn shrink_words(z: &Size) -> String {
+    // autorewritten
+    if z.verdict == "smaller_slack" {
+        return s::SLACK_TEXT.to_string();
+    }
+    s::shrink_text(
+        z.mount.as_deref() == Some("/"),
+        &mount_of(z),
+        &gb_given(z.old_bytes),
+        &gb_given(z.new_bytes),
+        &change_of(z),
+        z.used_bytes.map(gb).as_deref(),
+        z.is_roomy(),
+    )
+}
+
+/// The offer's words on a grow that bko-holt takes, the disk DIFF bigger.
+/// What grows is the mount, or the partition alone where what is mounted
+/// keeps its size (bko-holt's `grow.mount_stays`).
+fn grow_words(z: &Size, diff: &str) -> String {
+    let (part, stays) = grow_of(z);
+    let system = z.mount.as_deref() == Some("/") && stays.is_none();
+    let (old, new) = (gb_given(z.old_bytes), gb_given(z.new_bytes));
+    let grow = s::grow_text(system, &part, &old, &new, &change_of(z), diff);
+    match stays {
+        Some(stays) => format!("{grow}\n{stays}"),
+        None => grow,
+    }
+}
+
+/// What the much bigger screen says and offers of the new room.
+struct Room<'a> {
+    z: &'a Size,
+    /// How much of it there is.
+    diff: String,
+    /// What Grow grows, and what is said of the mount that doesn't
+    /// (`grow_of`).
+    part: String,
+    stays: Option<String>,
+    /// The size Grow makes it.  None: no Grow, nor the third row; `why_not`
+    /// says why, where that is known.
+    grown: Option<String>,
+    why_not: Option<String>,
+    /// The third row's LV (`lv_grows`).  None: no such row; `lv_why` says
+    /// why, where bko-holt does.
+    lv: Option<(String, String, u64)>,
+    lv_why: Option<String>,
+}
+
+impl Room<'_> {
+    /// As Z gives it.  FILL_LV: the stick's bko-holt takes `--fit
+    /// SRC=fill-lv` (`fit_fill_lv`).
+    fn new(z: &Size, diff: String, fill_lv: bool) -> Room<'_> {
+        // autorewritten
+        let (part, stays) = grow_of(z);
+        // Only where Grow leaves the mount its size is there more to grow.
+        let lv_on = fill_lv && stays.is_some();
+        let stuck = z.grow_lv.as_ref().filter(|lv| lv_on && !lv.possible);
+        Room {
+            z,
+            diff,
+            part,
+            stays,
+            grown: z.grow_to.map(gb),
+            why_not: z.grow_why.as_deref().map(|why| line(why, cap::LINE)),
+            lv: lv_grows(z).filter(|_| lv_on),
+            lv_why: stuck.and_then(|lv| lv.why.as_deref()).map(why_short),
+        }
+    }
+
+    fn no_grow(&mut self, why: String) {
+        self.grown = None;
+        self.why_not = Some(why);
+    }
+
+    /// The third row was refused, WHY in bko-holt's words.
+    fn no_lv(&mut self, why: &str) {
+        self.lv = None;
+        self.lv_why = Some(why_short(why));
+    }
+
+    /// What Grow leaves unused all the same (an MBR entry's reach).
+    fn unused(&self) -> Option<String> {
+        (self.z.grow_unused > 0).then(|| gb(self.z.grow_unused))
+    }
+
+    /// Keep, Grow, and Grow with the LV: those there are.
+    fn rows(&self) -> Vec<Clean> {
+        // autorewritten
+        let mut rows = vec![o(&s::keep_row(&self.diff))];
+        if let Some(grown) = &self.grown {
+            let short = self.z.grow_unused > 0;
+            rows.push(o(&s::grow_row(&self.part, grown, short)));
+            if let Some((mount, name, to)) = &self.lv {
+                let row = s::grow_lv_row(&self.part, mount, name, &gb(*to), short);
+                rows.push(o(&row));
+            }
+        }
+        rows
+    }
+
+    /// The screen's text, HEAD first.
+    fn text(&self, head: &str) -> String {
+        // autorewritten
+        if let (Some(grown), Some(lv)) = (&self.grown, &self.lv) {
+            return self.lv_text(head, grown, lv);
+        }
+        let old = gb_given(self.z.old_bytes);
+        let mut text = s::much_bigger_text(
+            &self.diff,
+            &self.part,
+            self.grown.as_deref().map(|grown| (old.as_str(), grown)),
+            self.why_not.as_deref(),
+            self.unused().as_deref(),
+        );
+        if let (Some(stays), Some(_)) = (&self.stays, &self.grown) {
+            text.push('\n');
+            // Where the LV can't grow with it, bko-holt's reason is why
+            // what is mounted keeps its size.
+            match &self.lv_why {
+                Some(why) => text.push_str(&s::stays(self.lv_mount().as_deref(), why)),
+                None => text.push_str(stays),
+            }
+        }
+        format!("{head}\n\n{text}")
+    }
+
+    /// The text with the third row: whole where it fits the screen beside
+    /// the three rows; else its last sentences go, never the figures.
+    fn lv_text(&self, head: &str, grown: &str, lv: &(String, String, u64)) -> String {
+        // autorewritten
+        let (mount, name, to) = lv;
+        let was = self.z.grow_lv.as_ref();
+        let x = s::GrowLvText {
+            part: &self.part,
+            mount,
+            lv: name,
+            luks: was.is_some_and(|lv| lv.luks),
+        };
+        let (old, lv_old) = (
+            gb_given(self.z.old_bytes),
+            gb_given(was.and_then(|lv| lv.old_bytes)),
+        );
+        let (lv_new, unused) = (gb(*to), self.unused());
+        let without = |sentences: usize| {
+            let text = s::much_bigger_lv_text_short(
+                &self.diff,
+                &x,
+                (&old, grown),
+                (&lv_old, &lv_new),
+                unused.as_deref(),
+                sentences,
+            );
+            format!("{head}\n\n{text}")
+        };
+        // Two may go; without both it stands, fitting or not.
+        (0..2)
+            .map(without)
+            .find(|text| lv_body_fits(text))
+            .unwrap_or_else(|| without(2))
+    }
+
+    /// The mount that keeps its size: the LV's, else the partition's.
+    fn lv_mount(&self) -> Option<String> {
+        let lv = self.z.grow_lv.as_ref();
+        let mount = lv.and_then(|lv| lv.mount.as_ref());
+        mount.or(self.z.mount.as_ref()).map(|m| line(m, 64))
     }
 }
 

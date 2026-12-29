@@ -25,21 +25,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Listing(BTreeMap<String, Option<u64>>);
 
-/// An image the restore stage will ask for: its path in the snapshot, the
-/// exact size it must have, what it is the image of, for a message, and a
-/// raw volume's `VG/LV`, as --accept-empty names it.
-struct Image {
-    path: String,
-    bytes: Option<u64>,
-    of: String,
-    lv: Option<String>,
-    /// Whether load makes something on that raw volume: a missing image is
-    /// `raw_stack_problems`' to refuse then, as --accept-empty is no answer.
-    under_made: bool,
-    /// Where fstab mounts a raw volume, which --accept-empty leaves in it.
-    mount: Option<String>,
-}
-
 /// The sidecar of IMAGE, if whoever made the image made one: its SHA-256 as
 /// sha256sum prints it.
 pub(crate) fn sidecar(image: &str) -> String {
@@ -150,45 +135,69 @@ fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     argv
 }
 
-/// Every image LAYOUT's restore stage will ask for.
+/// An image the restore stage will ask for.
+struct Image {
+    /// Its path in the snapshot.
+    path: String,
+    /// The exact size it must have.
+    bytes: Option<u64>,
+    /// What it is the image of, for a message.
+    of: String,
+    /// A raw volume's `VG/LV`, as --accept-empty names it.
+    lv: Option<String>,
+    /// Whether load makes something on that raw volume: a missing image is
+    /// `raw_stack_problems`' to refuse then, as --accept-empty is no answer.
+    under_made: bool,
+    /// Where fstab mounts a raw volume, which --accept-empty leaves in it.
+    mount: Option<String>,
+}
+
+/// Every image LAYOUT's restore stage will ask for: the raw volumes', then
+/// the raw partitions'.
 fn images(layout: &Layout) -> Vec<Image> {
-    let get = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-    let mut out: Vec<Image> = layout
+    // autorewritten
+    let volumes = layout
         .arr(&["storage", "dm_devices"])
         .iter()
-        .filter_map(|d| {
-            let r = d.get("raw_volume").filter(|r| !r.is_null())?;
-            let lv = super::rawvol::raw_lv(d);
-            let made = lv.is_some() && get(d, "name").is_some_and(|n| layout.under_made(&n));
-            Some(Image {
-                path: get(r, "image").unwrap_or_default(),
-                bytes: d.get("size_bytes").and_then(Value::as_u64),
-                of: format!("raw volume {}", lv.as_deref().unwrap_or("?/?")),
-                lv,
-                under_made: made,
-                mount: layout
-                    .arr(&["storage", "fstab"])
-                    .iter()
-                    .find(|e| get(e, "resolves_to").is_some_and(|n| get(d, "name") == Some(n)))
-                    .and_then(|e| get(e, "file"))
-                    .filter(|f| f.starts_with('/')),
-            })
-        })
-        .collect();
-    for (name, _, r) in crate::rawpart::of_layout(&layout.v) {
-        if r.get("empty").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        out.push(Image {
-            path: get(&r, "image").unwrap_or_default(),
-            bytes: r.get("size_bytes").and_then(Value::as_u64),
+        .filter_map(|dm| volume_image(layout, dm));
+    let partitions = crate::rawpart::of_layout(&layout.v)
+        .into_iter()
+        // (An empty one has no image.)
+        .filter(|(_, _, raw)| raw.get_bool("empty") != Some(true))
+        .map(|(name, _, raw)| Image {
+            path: raw.get_str("image").unwrap_or_default().to_string(),
+            bytes: raw.get_u64("size_bytes"),
             of: format!("raw partition {name}"),
             lv: None,
             under_made: false,
             mount: None,
         });
-    }
-    out
+    volumes.chain(partitions).collect()
+}
+
+/// The image of DM, one of LAYOUT's device-mapper devices, when it is a raw
+/// volume.
+fn volume_image(layout: &Layout, dm: &Value) -> Option<Image> {
+    // autorewritten
+    let raw = dm.get("raw_volume").filter(|raw| !raw.is_null())?;
+    let name = dm.get_str("name");
+    let lv = super::rawvol::raw_lv(dm);
+    // The first fstab entry of the device decides, and swap's names no
+    // directory.
+    let mount = layout
+        .arr(&["storage", "fstab"])
+        .iter()
+        .find(|entry| name.is_some() && entry.get_str("resolves_to") == name)
+        .and_then(|entry| entry.get_str("file"))
+        .filter(|file| file.starts_with('/'));
+    Some(Image {
+        path: raw.get_str("image").unwrap_or_default().to_string(),
+        bytes: dm.get_u64("size_bytes"),
+        of: format!("raw volume {}", lv.as_deref().unwrap_or("?/?")),
+        under_made: lv.is_some() && name.is_some_and(|name| layout.under_made(name)),
+        lv,
+        mount: mount.map(str::to_string),
+    })
 }
 
 /// Whether this run, or the run this plan is for, reads the images yet: not

@@ -156,85 +156,103 @@ fn state(s: Option<&Seen>) -> Copies {
     s.map_or(Copies::Unknown, |s| s.copies)
 }
 
-/// The start of the container SRC as far as its header's copies are in it:
-/// LUKS1's header; the first copy by the size it says, and the second after
-/// it, or without a whole first one each at a legal offset that says it is
-/// one.  The rest, zeros, isn't read: a bad sector there costs nothing.  And
-/// where what was asked for couldn't be read (`Reads`).
+/// The start of the container SRC as far as its header's copies are in it,
+/// and where what was asked for couldn't be read (`Reads`).  Only the copies
+/// are read, the rest is zeros: a bad sector there costs nothing.
 fn start(src: &dyn ByteSource) -> (Vec<u8>, Vec<usize>) {
-    let mut r = Reads { src, b: Vec::new(), small: false, bad: Vec::new() };
-    r.read(0, 4096);
-    if version(&r.b) == Some(1) {
-        return (r.b, r.bad);
+    let mut r = Reads { src, bytes: Vec::new(), by_block: false, bad: Vec::new() };
+    r.fetch(0, Reads::BLOCK);
+    if version(&r.bytes) != Some(1) {
+        fetch_luks2_copies(&mut r);
     }
-    let size = |b: &[u8], at: usize| usize::try_from(be64(b, at.saturating_add(8))).unwrap_or(0);
-    let first = size(&r.b, 0);
-    if version(&r.b) == Some(2) && (16 << 10..=4 << 20).contains(&first) {
-        r.read(4096, first);
+    (r.bytes, r.bad)
+}
+
+/// The rest of a LUKS2 header's copies, R having the first block: the first
+/// copy by the size it says, and the second after it, or without a whole
+/// first one each at a legal offset that says it is one.  Also for a device
+/// whose start has no LUKS magic: the second copy may still be there.
+fn fetch_luks2_copies(r: &mut Reads<'_>) {
+    // autorewritten
+    let first_size = r.size_said(0);
+    if version(&r.bytes) == Some(2) && Reads::COPY_SIZES.contains(&first_size) {
+        r.fetch(Reads::BLOCK, first_size);
     }
-    let at: Vec<usize> = whole(&r.b, 0).map_or_else(|| legal_offsets().collect(), |(n, _)| vec![n]);
-    for at in at {
-        let head = at.saturating_add(4096);
-        r.read(at, head);
-        if sub(&r.b, at, 6) == b"SKUL\xba\xbe" && size(&r.b, at) == at {
-            r.read(head, at.saturating_mul(2));
+    let second_at = match whole(&r.bytes, 0) {
+        Some((size, _)) => vec![size],
+        None => legal_offsets().collect(),
+    };
+    for at in second_at {
+        let body = at.saturating_add(Reads::BLOCK);
+        r.fetch(at, body);
+        // (It is as far in as it is long.)
+        if sub(&r.bytes, at, 6) == b"SKUL\xba\xbe" && r.size_said(at) == at {
+            r.fetch(body, at.saturating_mul(2));
         }
     }
-    (r.b, r.bad)
 }
 
 /// Reads parts of a device that may have bad sectors, each of which can take
 /// a disk seconds to give up on, and past the page cache fails the whole
-/// read it is in.  So after the first read that fails, 4 KiB at a time, and
-/// after `BAD_BLOCKS` of those that fail, none.
+/// read it is in.  So after the first read that fails, a block at a time, and
+/// after `MOST_BAD` blocks that fail, none.
 struct Reads<'a> {
     src: &'a dyn ByteSource,
-    /// What was read, at its offset.  A block that couldn't be is 0xff
-    /// bytes, which no block of a whole copy is (zeros, the end of its JSON
-    /// area may be): it damages the copy it is in, and hides no other.
-    b: Vec<u8>,
-    small: bool,
+    /// What was read, at its offset; zeros where nothing was asked for.
+    bytes: Vec<u8>,
+    /// A read failed: only single blocks from now on.
+    by_block: bool,
     /// Where the blocks that couldn't be read are: not tried again.
     bad: Vec<usize>,
 }
 
 impl Reads<'_> {
-    const BAD_BLOCKS: usize = 16;
+    const BLOCK: usize = 4096;
+    const MOST_BAD: usize = 16;
+    /// The legal sizes of a copy.
+    const COPY_SIZES: std::ops::RangeInclusive<usize> = 16 << 10..=4 << 20;
+    /// What a block that couldn't be read is filled with.  No block of a
+    /// whole copy is all 0xff (all zeros, the end of its JSON area may be):
+    /// it damages the copy it is in, and hides no other.
+    const UNREAD: u8 = 0xff;
 
-    /// The bytes from FROM to TO, or to the device's end.
-    fn read(&mut self, from: usize, to: usize) {
+    /// Reads the bytes from FROM to TO, or to the device's end.
+    fn fetch(&mut self, from: usize, to: usize) {
+        // autorewritten
         let to = to.min(usize::try_from(self.src.size()).unwrap_or(usize::MAX));
         if to <= from {
             return;
         }
-        if self.b.len() < to {
-            self.b.resize(to, 0);
+        if self.bytes.len() < to {
+            self.bytes.resize(to, 0);
         }
-        let Some(into) = self.b.get_mut(from..to) else {
+        let Some(into) = self.bytes.get_mut(from..to) else {
             return;
         };
-        if !self.small && into.len() > 4096 {
-            let got = self.src.read_at(from as u64, into.len());
-            if got.len() == into.len() {
+        if !self.by_block && into.len() > Self::BLOCK {
+            if let Some(got) = self.src.read_exact_at(from as u64, into.len()) {
                 into.copy_from_slice(&got);
                 return;
             }
-            self.small = true;
+            self.by_block = true;
         }
-        for (i, block) in into.chunks_mut(4096).enumerate() {
-            let at = from.saturating_add(i.saturating_mul(4096));
-            block.fill(0xff);
-            if self.bad.len() >= Self::BAD_BLOCKS || self.bad.contains(&at) {
+        for (block, at) in into.chunks_mut(Self::BLOCK).zip((from..).step_by(Self::BLOCK)) {
+            block.fill(Self::UNREAD);
+            if self.bad.len() >= Self::MOST_BAD || self.bad.contains(&at) {
                 continue;
             }
-            let got = self.src.read_at(at as u64, block.len());
-            if got.len() == block.len() {
+            if let Some(got) = self.src.read_exact_at(at as u64, block.len()) {
                 block.copy_from_slice(&got);
             } else {
                 self.bad.push(at);
-                self.small = true;
+                self.by_block = true;
             }
         }
+    }
+
+    /// The size that the copy at AT says it has.
+    fn size_said(&self, at: usize) -> usize {
+        usize::try_from(be64(&self.bytes, at.saturating_add(8))).unwrap_or(0)
     }
 }
 

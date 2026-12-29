@@ -303,126 +303,132 @@ fn has_option(e: &Value, any: &[&str]) -> bool {
 
 /// What messages call device D, of source name DEV: an LV's `VG/LV`.
 pub(crate) fn called(d: &Value, dev: &str) -> String {
-    match (
-        d.at(&["dm", "vg"]).and_then(Value::as_str),
-        d.at(&["dm", "lv"]).and_then(Value::as_str),
-    ) {
+    match (d.str_at(&["dm", "vg"]), d.str_at(&["dm", "lv"])) {
         (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
         _ => dev.to_string(),
     }
 }
 
-/// Whether DEV is an md array of V.
-fn is_array(v: &Value, dev: &str) -> bool {
-    let arrays = arr(v, &["storage", "md_arrays"]);
-    arrays.iter().any(|a| s(a, "name") == Some(dev))
-}
-
 /// Every device of dump or layout V with nothing recognised on it that
 /// fstab, the mounts or the backup sources name.
 pub(crate) fn named(v: &Value) -> Vec<Named> {
+    // autorewritten
     let mut out: Vec<Named> = Vec::new();
     if own_tree(v) {
         return out;
     }
-    let linux = crate::other::Family::of_layout(v).is_none();
-    // (GNOME OS's fstab lines aren't mounted for the restore.)
-    let gnome = super::gnomeos::of(v).is_some();
-    let mut add = |e: &Value, src: Option<&str>, by: By, at: Option<&str>, ty: Option<&str>| {
-        let (Some(src), Some(at), Some(ty)) = (src, at, ty) else {
-            return;
+    for new in entries(v).filter_map(|e| named_by(v, &e)) {
+        let Some(known) = out.iter_mut().find(|n| n.dev == new.dev) else {
+            out.push(new);
+            continue;
         };
-        if !at.starts_with('/') || !needs_fs(ty) {
-            return;
-        }
-        let dev = provider(v, e, src);
-        let whole = arr(v, &["storage", "disks"])
-            .iter()
-            .any(|x| s(x, "name") == Some(dev));
-        let array = is_array(v, dev);
-        // DECISION(gpt-over-array-in-use): an md array that is used as a whole under a GPT is
-        // refused before the erase, until --accept-empty. Alternative: go on, and stop at the
-        // mount. User, 2026-12-24.
-        let gpt =
-            (whole || array) && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
-        let untold = device_in(v, dev).is_some_and(|d| untold_geli(d, e));
-        // (One that wasn't mounted is left empty: `beside_freebsd`.)
-        let mounted = |x: &Value| s(x, "device") == Some(dev);
-        let mounted = arr(v, &["storage", "mounts"]).iter().any(mounted);
-        let foreign = device_in(v, dev).filter(|_| mounted);
-        let foreign = foreign.and_then(|d| crate::other::geom::foreign_on(v, d));
-        let known = |d: &&Value| gpt || untold || foreign.is_some() || blank(d, whole);
-        let Some(d) = device_in(v, dev).filter(known) else {
-            return;
-        };
-        // A noauto line on a whole disk with nothing on it (a card reader,
-        // a removable drive): not mounted at boot and no target made.  A
-        // nofail one likewise: boot goes on without it.  Mounted or backed
-        // up all the same, it is named for that.
-        // (One with a table gets a target, and its nofail line a mount.)
-        let skipped = if gpt {
-            has_option(e, &["noauto"]) && !mounted_anyway(e)
-        } else {
-            has_option(e, &["noauto", "nofail"])
-        };
-        if (whole || gpt) && by == By::Fstab && skipped {
-            return;
-        }
-        if let Some(n) = out.iter_mut().find(|n| n.dev == dev) {
-            if !n.mounts.iter().any(|m| m == at) {
-                n.mounts.push(at.to_string());
+        known.unmounted &= new.unmounted;
+        for at in new.mounts {
+            if !known.mounts.contains(&at) {
+                known.mounts.push(at);
             }
-            n.unmounted &= by == By::Fstab;
-            return;
-        }
-        out.push(Named {
-            dev: dev.to_string(),
-            name: called(d, dev),
-            by,
-            mounts: vec![at.to_string()],
-            fstype: ty.to_string(),
-            whole,
-            gpt,
-            parts: gpt
-                && ["partitions", "label_partitions"]
-                    .iter()
-                    .any(|k| !arr(d, &[k]).is_empty()),
-            unmounted: by == By::Fstab,
-            detached: d.get("attached").and_then(Value::as_bool) == Some(false),
-            untold,
-            foreign: foreign.map(str::to_string),
-            array: gpt && array,
-        });
-    };
-    for e in arr(v, &["storage", "fstab"]) {
-        if !has_option(e, &["bind", "rbind", "move"]) {
-            add(
-                e,
-                s(e, "resolves_to"),
-                By::Fstab,
-                s(e, "file"),
-                s(e, "type"),
-            );
-        }
-    }
-    for m in arr(v, &["storage", "mounts"]) {
-        // An alias's files are in the mount it is a directory of.
-        if m.get("alias_of").is_none() {
-            add(
-                m,
-                s(m, "device"),
-                By::Mounted,
-                s(m, "target"),
-                s(m, "fstype"),
-            );
-        }
-    }
-    for b in arr(v, &["storage", "backup_sources"]) {
-        if s(b, "fstype") != Some("raw") {
-            add(b, s(b, "device"), By::Backup, s(b, "path"), s(b, "fstype"));
         }
     }
     out
+}
+
+/// An entry of fstab, the mounts or the backup sources that needs a
+/// filesystem on its device.
+struct Entry<'a> {
+    json: &'a Value,
+    by: By,
+    dev: &'a str,
+    at: &'a str,
+    fstype: &'a str,
+}
+
+/// Those of V, in the order of `By`.
+fn entries(v: &Value) -> impl Iterator<Item = Entry<'_>> {
+    // autorewritten
+    let list = |name| arr(v, &["storage", name]).iter();
+    let fstab = list("fstab")
+        .filter(|e| !has_option(e, &["bind", "rbind", "move"]))
+        .filter_map(|e| entry(v, e, By::Fstab, ["resolves_to", "file", "type"]));
+    // An alias's files are in the mount it is a directory of.
+    let mounts = list("mounts")
+        .filter(|m| m.get("alias_of").is_none())
+        .filter_map(|m| entry(v, m, By::Mounted, ["device", "target", "fstype"]));
+    let backup = list("backup_sources")
+        .filter(|b| s(b, "fstype") != Some("raw"))
+        .filter_map(|b| entry(v, b, By::Backup, ["device", "path", "fstype"]));
+    fstab.chain(mounts).chain(backup)
+}
+
+/// JSON, whose keys for the device, the mount point and the type are KEYS,
+/// as an `Entry`.
+fn entry<'a>(v: &'a Value, json: &'a Value, by: By, keys: [&str; 3]) -> Option<Entry<'a>> {
+    // autorewritten
+    let [src, at, fstype] = keys.map(|k| s(json, k));
+    let (src, at, fstype) = (src?, at?, fstype?);
+    (at.starts_with('/') && needs_fs(fstype)).then(|| Entry {
+        json,
+        by,
+        dev: provider(v, json, src),
+        at,
+        fstype,
+    })
+}
+
+/// The device of entry E, if load can't make what E needs on it.
+fn named_by(v: &Value, e: &Entry<'_>) -> Option<Named> {
+    // autorewritten
+    let d = device_in(v, e.dev)?;
+    let listed = |list, key| {
+        let mut all = arr(v, &["storage", list]).iter();
+        all.any(|x| s(x, key) == Some(e.dev))
+    };
+    let whole = listed("disks", "name");
+    let array = listed("md_arrays", "name");
+    let linux = crate::other::Family::of_layout(v).is_none();
+    // (GNOME OS's fstab lines aren't mounted for the restore.)
+    let gnome = super::gnomeos::of(v).is_some();
+    // DECISION(gpt-over-array-in-use): an md array that is used as a whole under a GPT is
+    // refused before the erase, until --accept-empty. Alternative: go on, and stop at the
+    // mount. User, 2026-12-24.
+    let gpt = (whole || array) && !gnome && under_gpt(d, linux);
+    let untold = untold_geli(d, e.json);
+    // (One that wasn't mounted is left empty: `beside_freebsd`.)
+    let foreign = crate::other::geom::foreign_on(v, d).filter(|_| listed("mounts", "device"));
+    if !gpt && !untold && foreign.is_none() && !blank(d, whole) {
+        return None;
+    }
+    if e.by == By::Fstab && (whole || gpt) && boot_skips(e.json, gpt) {
+        return None;
+    }
+    Some(Named {
+        dev: e.dev.to_string(),
+        name: called(d, e.dev),
+        by: e.by,
+        mounts: vec![e.at.to_string()],
+        fstype: e.fstype.to_string(),
+        whole,
+        gpt,
+        parts: gpt && has_partitions(d),
+        unmounted: e.by == By::Fstab,
+        detached: d.get_bool("attached") == Some(false),
+        untold,
+        foreign: foreign.map(str::to_string),
+        array: gpt && array,
+    })
+}
+
+/// Whether the boot does without fstab's LINE for a whole disk, or for an md
+/// array with a GPT, so that it asks nothing of the restore.  (Mounted or
+/// backed up all the same, the device is named for that.)
+fn boot_skips(line: &Value, gpt: bool) -> bool {
+    if gpt {
+        // It gets a target, and its nofail line a mount.
+        has_option(line, &["noauto"]) && !mounted_anyway(line)
+    } else {
+        // A card reader, a removable drive: noauto, it isn't mounted at boot,
+        // and nofail, boot goes on without it.  No target is made for it.
+        has_option(line, &["noauto", "nofail"])
+    }
 }
 
 /// GPT and MBR types, and BSD disklabel types, of partitions that are there

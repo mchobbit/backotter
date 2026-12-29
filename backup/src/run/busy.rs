@@ -162,6 +162,7 @@ mod linux {
         BUSY_COMMS, LOCKS, PACMAN_LOCK, PORTAGE, UPDATERS, ZYPP_PID, active_updaters, flock_held,
         flock_pid, mount_devno, proc_locks, status_root, zypp_busy,
     };
+    use std::fs::{File, Metadata};
     use std::os::fd::AsRawFd;
     use std::os::raw::{c_int, c_short};
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -180,6 +181,8 @@ mod linux {
     const F_GETLK: c_int = 5;
     const F_RDLCK: c_short = 0;
     const F_UNLCK: c_short = 2;
+
+    /// These architectures have an `O_NOFOLLOW` of their own.
     const ARM_FLAGS: bool = cfg!(any(
         target_arch = "aarch64",
         target_arch = "arm",
@@ -196,35 +199,65 @@ mod linux {
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     }
 
-    /// Who holds an fcntl write lock on FILE: its pid (0 when another
-    /// namespace's, -1 for an OFD lock); None when no one does.  Asked as a read lock would
-    /// be, so only a write lock answers (a read lock, which anyone who
-    /// can read the file can take, never does); a write lock needs the
-    /// file open for writing.
-    fn fcntl_holder(f: &std::fs::File) -> Option<i32> {
-        let mut l = Flock {
+    /// Who holds an fcntl write lock on any part of F: its pid (0 when it is
+    /// out of this PID namespace, -1 for an OFD lock); None when no one
+    /// does.  Asked as a read lock would be, so only a write lock answers: a
+    /// read lock, which anyone who can read the file can take, never does; a
+    /// write lock needs the file open for writing.
+    fn fcntl_holder(f: &File) -> Option<i64> {
+        // autorewritten
+        // From the start (whence and start 0) to the end, however far (len 0).
+        let mut lock = Flock {
             l_type: F_RDLCK,
             l_whence: 0,
             l_start: 0,
             l_len: 0,
             l_pid: 0,
         };
-        // SAFETY: F_GETLK reads and fills L, a valid struct flock that
+        // SAFETY: F_GETLK reads and fills LOCK, a valid struct flock that
         // lives across the call; the descriptor is open.
-        let rc = unsafe { fcntl(f.as_raw_fd(), F_GETLK, std::ptr::addr_of_mut!(l)) };
-        (rc == 0 && l.l_type != F_UNLCK).then_some(l.l_pid)
+        let rc = unsafe { fcntl(f.as_raw_fd(), F_GETLK, &raw mut lock) };
+        (rc == 0 && lock.l_type != F_UNLCK).then_some(i64::from(lock.l_pid))
     }
 
-    fn major(dev: u64) -> u32 {
-        u32::try_from(((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff)).unwrap_or(u32::MAX)
+    /// FILE opened only to be asked about: a symlink there isn't followed,
+    /// and a FIFO isn't waited on.
+    fn open(file: &Path) -> Option<(File, Metadata)> {
+        let f = File::options()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(file)
+            .ok()?;
+        let meta = f.metadata().ok()?;
+        Some((f, meta))
     }
 
-    fn minor(dev: u64) -> u32 {
-        u32::try_from(((dev >> 12) & 0xffff_ff00) | (dev & 0xff)).unwrap_or(u32::MAX)
+    /// The (major, minor) of DEV, a `stat` device number, which has each in
+    /// two pieces (makedev(3)).
+    fn devno(dev: u64) -> (u32, u32) {
+        let major = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
+        let minor = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
+        // Masked to 32 bits, each always fits.
+        let fits = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+        (fits(major), fits(minor))
     }
 
-    fn alive(pid: u32) -> bool {
-        Path::new(&format!("/proc/{pid}")).exists()
+    /// The device of the mount the open file F is on (its `mnt_id` in
+    /// /proc/self/fdinfo, found in this thread's mountinfo).
+    fn mount_of(f: &File) -> Option<(u32, u32)> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).ok()?;
+        let id = info.lines().find_map(|l| l.strip_prefix("mnt_id:"))?;
+        let id = id.trim().parse().ok()?;
+        let mounts = crate::ns::read_lossy("/proc/thread-self/mountinfo").ok()?;
+        mount_devno(&mounts, id)
+    }
+
+    /// The devices /proc/locks may give for the open file F (META its
+    /// metadata): see `flock_held`.
+    fn devices(f: &File, meta: &Metadata) -> Vec<(u32, u32)> {
+        let mut devs = vec![devno(meta.dev())];
+        devs.extend(mount_of(f));
+        devs
     }
 
     /// Whether process PID runs as root (effective user ID 0).
@@ -232,25 +265,12 @@ mod linux {
         root_under(Path::new("/proc"), pid)
     }
 
-    /// `pid_root`, with PROC for `/proc`.
+    /// `pid_root`, with PROC for `/proc`.  The status is read whatever its
+    /// bytes: the kernel can cut a process's name inside a letter.
     pub(super) fn root_under(proc: &Path, pid: i64) -> bool {
         pid > 0
             && crate::ns::read_lossy(proc.join(format!("{pid}/status")))
                 .is_ok_and(|t| status_root(&t))
-    }
-
-    /// The device of the mount the open file F is on (its `mnt_id` in
-    /// /proc/self/fdinfo, found in this thread's mountinfo).
-    fn mount_of(f: &std::fs::File) -> Option<(u32, u32)> {
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).ok()?;
-        let id: u32 = info
-            .lines()
-            .find_map(|l| l.strip_prefix("mnt_id:"))?
-            .trim()
-            .parse()
-            .ok()?;
-        let mi = crate::ns::read_lossy("/proc/thread-self/mountinfo").ok()?;
-        mount_devno(&mi, id)
     }
 
     /// The locks of LIST (manager, file) root holds for writing, each
@@ -258,55 +278,40 @@ mod linux {
     /// /proc/locks by the file's device and inode.  ROOT says whether a
     /// pid is root's (`pid_root`).
     pub fn locks_held_by(list: &[(&str, &str)], root: &dyn Fn(i64) -> bool) -> Vec<String> {
-        let mut out = Vec::new();
-        let locks = std::fs::read_to_string("/proc/locks").unwrap_or_default();
-        let held = proc_locks(&locks);
-        for (who, file) in list {
-            let Ok(f) = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-                .open(file)
-            else {
-                continue;
-            };
-            let Ok(m) = f.metadata() else { continue };
-            if !m.is_file() {
-                continue;
+        // autorewritten
+        let locks = proc_locks(&std::fs::read_to_string("/proc/locks").unwrap_or_default());
+        let said = |&(who, file): &(&str, &str)| {
+            let (f, meta) = open(Path::new(file)).filter(|(_, m)| m.is_file())?;
+            // Whose a lock is can't be asked for a pid out of this namespace
+            // (0) or an OFD lock's (-1).  It counts: its holder could open
+            // the file for writing.
+            let by_fcntl = fcntl_holder(&f).filter(|&pid| pid <= 0 || root(pid));
+            let by_flock = flock_held(&locks, meta.ino(), &devices(&f, &meta), root);
+            match by_fcntl {
+                Some(pid) => Some(format!("{who} holds its lock {file} (pid {pid})")),
+                None => by_flock.then(|| format!("{who} holds its lock {file}")),
             }
-            // A pid out of this namespace (0), or an OFD lock's (-1),
-            // can't be asked about; a write lock needed the file open for
-            // writing all the same.
-            let pid = fcntl_holder(&f).filter(|p| *p <= 0 || root(i64::from(*p)));
-            let mut devs = vec![(major(m.dev()), minor(m.dev()))];
-            devs.extend(mount_of(&f));
-            let flocked = flock_held(&held, m.ino(), &devs, root);
-            if let Some(p) = pid {
-                out.push(format!("{who} holds its lock {file} (pid {p})"));
-            } else if flocked {
-                out.push(format!("{who} holds its lock {file}"));
-            }
-        }
-        out
+        };
+        list.iter().filter_map(said).collect()
     }
 
-    /// The process that holds a write flock on FILE (its pid), asked as
-    /// `locks_held_by` asks; None: none does, or FILE isn't there.
+    /// The process that holds a write flock on FILE (its pid), whoever runs
+    /// it, asked as `locks_held_by` asks; FILE may be a directory too.
+    /// None: none does, FILE isn't there, or /proc/locks can't be read.
     pub fn flock_holder(file: &Path) -> Option<i64> {
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-            .open(file)
-            .ok()?;
-        let m = f.metadata().ok()?;
-        let mut devs = vec![(major(m.dev()), minor(m.dev()))];
-        devs.extend(mount_of(&f));
+        let (f, meta) = open(file)?;
+        let devs = devices(&f, &meta);
         let locks = std::fs::read_to_string("/proc/locks").ok()?;
-        flock_pid(&proc_locks(&locks), m.ino(), &devs)
+        flock_pid(&proc_locks(&locks), meta.ino(), &devs)
     }
 
     /// `locks_held_by` root.
     pub fn locks_held(list: &[(&str, &str)]) -> Vec<String> {
         locks_held_by(list, &pid_root)
+    }
+
+    fn alive(pid: u32) -> bool {
+        Path::new(&format!("/proc/{pid}")).exists()
     }
 
     /// Why the system is busy: one line per manager or updater at work.

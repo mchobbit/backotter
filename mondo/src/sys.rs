@@ -23,21 +23,16 @@ use std::ptr::{from_mut, from_ref, null_mut};
 )))]
 compile_error!("bko-mondo is for 64-bit Linux on x86-64 or arm64: see sys.rs");
 
-// The two that differ.
-#[cfg(target_arch = "aarch64")]
-const O_DIRECTORY: c_int = 0o40_000;
-#[cfg(target_arch = "aarch64")]
-const O_NOFOLLOW: c_int = 0o100_000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_DIRECTORY: c_int = 0o200_000;
-#[cfg(not(target_arch = "aarch64"))]
-const O_NOFOLLOW: c_int = 0o400_000;
+/// Else it's x86-64.  Three of the numbers below differ between the two.
+const ARM64: bool = cfg!(target_arch = "aarch64");
 
 const O_WRONLY: c_int = 0o1;
 const O_CREAT: c_int = 0o100;
 const O_EXCL: c_int = 0o200;
 const O_NOCTTY: c_int = 0o400;
 const O_NONBLOCK: c_int = 0o4_000;
+const O_DIRECTORY: c_int = if ARM64 { 0o40_000 } else { 0o200_000 };
+const O_NOFOLLOW: c_int = if ARM64 { 0o100_000 } else { 0o400_000 };
 const O_NOATIME: c_int = 0o1_000_000;
 const O_CLOEXEC: c_int = 0o2_000_000;
 const O_PATH: c_int = 0o10_000_000;
@@ -48,10 +43,7 @@ const AT_REMOVEDIR: c_int = 0x200;
 /// The same number on every machine, as each call since 5.1.
 const NR_OPENAT2: c_long = 437;
 /// Older than that rule.
-#[cfg(target_arch = "aarch64")]
-const NR_RENAMEAT2: c_long = 276;
-#[cfg(not(target_arch = "aarch64"))]
-const NR_RENAMEAT2: c_long = 316;
+const NR_RENAMEAT2: c_long = if ARM64 { 276 } else { 316 };
 const RENAME_NOREPLACE: c_long = 1;
 const TCIFLUSH: c_int = 0;
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
@@ -111,6 +103,7 @@ const _: () = assert!(size_of::<OpenHow>() == 24);
 const _: () = assert!(size_of::<Timespec>() == 16);
 const _: () = assert!(size_of::<Statfs>() == 120);
 
+// `safe` are the calls that take numbers alone: they reach none of our memory.
 unsafe extern "C" {
     fn syscall(number: c_long, ...) -> c_long;
     fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
@@ -161,14 +154,13 @@ fn c(bytes: &[u8]) -> io::Result<CString> {
 /// Anything that could name something outside the directory is refused
 /// here too, whatever the caller has checked.
 fn component(name: &[u8]) -> io::Result<CString> {
-    match name {
-        b"" => c(b"."),
-        b".." => Err(invalid()),
-        n if n.contains(&b'/') => Err(invalid()),
-        n => c(n),
+    if name == b".." || name.contains(&b'/') {
+        return Err(invalid());
     }
+    c(if name.is_empty() { b"." } else { name })
 }
 
+/// What a call that returns 0 or -1 has done.
 fn done(r: c_int) -> io::Result<()> {
     if r == 0 {
         Ok(())
@@ -177,15 +169,17 @@ fn done(r: c_int) -> io::Result<()> {
     }
 }
 
-/// The descriptor a call has just given.
+/// The descriptor a call has just given, or its error.
 fn own(fd: c_int) -> io::Result<File> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: FD is open, just made, and nothing else has it.
+    // SAFETY: FD is open: every caller passes what an open has just returned,
+    // and keeps no copy, so nothing else closes it.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
+/// NAME in DIR.  MODE is a new file's.
 fn open_at(dir: &File, name: &[u8], flags: c_int, mode: u32) -> io::Result<File> {
     let name = component(name)?;
     // SAFETY: NAME ends in a NUL and outlives the call; the mode is there

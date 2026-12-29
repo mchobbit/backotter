@@ -218,7 +218,7 @@ pub(super) fn mounted_lines(v: &mut Value) {
 fn seeds(fs: &Value) -> Vec<(String, String)> {
     fs.arr_at(&["seeds"])
         .iter()
-        .filter_map(|x| Some((uuid(x), s(x, "device")?)))
+        .filter_map(|seed| Some((uuid(seed), s(seed, "device")?)))
         .collect()
 }
 
@@ -226,17 +226,21 @@ fn seeds(fs: &Value) -> Vec<(String, String)> {
 /// raw volume, whose bytes come back from its image.
 fn emptied(v: &Value) -> Vec<String> {
     let raw = raw_device_names(v);
-    let all = v.arr_at(&["storage", "btrfs"]).iter().flat_map(seeds);
-    all.map(|x| x.1).filter(|d| !raw.contains(d)).collect()
+    v.arr_at(&["storage", "btrfs"])
+        .iter()
+        .flat_map(seeds)
+        .map(|(_, dev)| dev)
+        .filter(|dev| !raw.contains(dev))
+        .collect()
 }
 
 /// Those without the label that what is built on them has too.
 pub(super) fn without_label(v: &mut Value) {
-    let devs = emptied(v);
+    let emptied = emptied(v);
     for_each_device_mut(v, |d| {
-        if s(d, "name").is_some_and(|n| devs.contains(&n)) {
-            if let Some(c) = d.get_mut("content") {
-                c.put("label", Value::Null);
+        if s(d, "name").is_some_and(|name| emptied.contains(&name)) {
+            if let Some(content) = d.get_mut("content") {
+                content.put("label", Value::Null);
             }
         }
     });
@@ -247,36 +251,46 @@ pub(super) fn is_seed(v: &Value, dev: &str) -> bool {
     emptied(v).iter().any(|d| d == dev)
 }
 
+/// Whether TEXT has NAME somewhere without an ASCII letter, a digit, `-` or
+/// `_` right after it: /dev/vdc isn't in /dev/vdc1.  (Another character ends
+/// the name, so /dev/mapper/vg-a counts as in /dev/mapper/vg-a.old.)
+fn has_name(text: &str, name: &str) -> bool {
+    let goes_on = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    let mut after = text.split(name).skip(1);
+    after.any(|rest| !rest.starts_with(goes_on))
+}
+
 /// What of the source needs the btrfs SEED on the seed device DEV with its
 /// files on it, so that it can't come back empty.
 fn needed(v: &Value, seed: &str, dev: &str) -> Option<String> {
-    let mut all = v.arr_at(&["storage", "btrfs"]).iter();
-    if all.any(|f| uuid(f) == seed && f.get("mounted").and_then(Value::as_bool) == Some(true)) {
+    // autorewritten
+    let mut btrfs = v.arr_at(&["storage", "btrfs"]).iter();
+    if btrfs.any(|fs| uuid(fs) == seed && fs.get_bool("mounted") == Some(true)) {
         return Some("the source had it mounted by itself".into());
     }
-    let d = find_device(v, dev);
-    let dm = d.and_then(|d| s(d.get("dm")?, "dm_name"));
+
     let mut names = vec![seed.to_string(), format!("/dev/{dev}")];
-    names.extend(dm.map(|m| format!("/dev/mapper/{m}")));
-    names.extend(d.and_then(|d| s(d, "uuid"))); // (a partition's)
-    let named = |x: &Value| {
+    if let Some(d) = find_device(v, dev) {
+        let dm_name = d.str_at(&["dm", "dm_name"]);
+        names.extend(dm_name.map(|name| format!("/dev/mapper/{name}")));
+        names.extend(s(d, "uuid")); // (a partition's)
+    }
+    for name in &mut names {
+        name.make_ascii_lowercase();
+    }
+    let names_it = |x: &Value| {
         let text = x.compact().to_ascii_lowercase();
-        names.iter().any(|n| {
-            // (Not /dev/vdc in /dev/vdc1.)
-            let more = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-            text.split(&n.to_ascii_lowercase())
-                .skip(1)
-                .any(|then| !then.starts_with(more))
-        })
+        names.iter().any(|name| has_name(&text, name))
     };
-    let mut lines = v.arr_at(&["storage", "fstab"]).iter();
-    lines
-        .find(|e| s(e, "resolves_to").as_deref() == Some(dev) || named(e))
-        .map(|e| {
-            let at = s(e, "file").unwrap_or_default();
-            format!("fstab's line for {at} names it")
-        })
-        .or_else(|| named(v.get("boot")?).then(|| "the boot configuration names it".into()))
+
+    let mut fstab = v.arr_at(&["storage", "fstab"]).iter();
+    if let Some(line) =
+        fstab.find(|line| line.get_str("resolves_to") == Some(dev) || names_it(line))
+    {
+        let file = line.get_str("file").unwrap_or_default();
+        return Some(format!("fstab's line for {file} names it"));
+    }
+    names_it(v.get("boot")?).then(|| "the boot configuration names it".into())
 }
 
 /// The fewest devices mkfs.btrfs makes PROFILE on (7.3; raid0 on one since

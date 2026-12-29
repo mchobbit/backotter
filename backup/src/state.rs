@@ -269,45 +269,48 @@ fn rest_url_matches(text: &str, target: &Target) -> Result<(), String> {
     }
 }
 
-/// Whether URL names a login (`USER@` before the host).
+/// Whether URL names a login (`USER@` before the host), with a scheme or
+/// without one.
 pub fn has_login(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split_once('/').map_or(rest, |(a, _)| a);
-    authority.contains('@')
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split('/').next();
+    authority.is_some_and(|a| a.contains('@'))
+}
+
+/// URL cut around its login: up to and with `://`, the login (`USER` or
+/// `USER:PASS`), and the rest from its `@` on.  None without a scheme or a
+/// login.
+fn around_login(url: &str) -> Option<(&str, &str, &str)> {
+    let (before, rest) = url.split_at(url.find("://")? + "://".len());
+    let at = rest.split('/').next()?.rfind('@')?;
+    let (login, after) = rest.split_at(at);
+    Some((before, login, after))
 }
 
 /// URL (a login's, without its password: `USER@`) with the password PW,
-/// percent-encoded, as the `rest-url` file holds it.  None without a login,
-/// or with a password in it already.
+/// percent-encoded, as the `rest-url` file holds it.  None without a
+/// scheme or a login, for a login with no user or with a password in it
+/// already, and for an empty PW.
 pub fn with_password(url: &str, pw: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let (user, host) = authority.rsplit_once('@')?;
+    // autorewritten
+    let (before, user, after) = around_login(url)?;
     if user.is_empty() || user.contains(':') || pw.is_empty() {
         return None;
     }
     let mut enc = bko_holt::repofile::percent_encode(pw.as_bytes());
-    let out = format!("{scheme}://{user}:{enc}@{host}{path}");
+    // concat allocates this string once: it leaves no shorter copy of it.
+    let out = [before, user, ":", &enc, after].concat();
     bko_holt::recovery::zeroize_string(&mut enc);
     Some(out)
 }
 
 /// URL with the password of its login taken out (`USER:PASS@` to `USER@`).
 pub fn without_password(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
+    let Some((before, login, after)) = around_login(url) else {
         return url.to_string();
     };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => rest.split_at(i),
-        None => (rest, ""),
-    };
-    match authority.rsplit_once('@') {
-        Some((user, host)) => {
-            let user = user.split_once(':').map_or(user, |(u, _)| u);
-            format!("{scheme}://{user}@{host}{path}")
-        }
-        None => url.to_string(),
-    }
+    let user = login.split_once(':').map_or(login, |(user, _)| user);
+    [before, user, after].concat()
 }
 
 // ---- the small files' text ----

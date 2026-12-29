@@ -286,6 +286,143 @@ fn strs<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a str> {
     v.get_arr(k).into_iter().flatten().filter_map(Value::as_str)
 }
 
+/// `mark_with` by RULE.
+pub fn mark(sys: &Sys, disks: &mut [Value], mounts: &[Mount], rule: &Rule) -> Vec<Value> {
+    mark_with(sys, disks, mounts, &|p, u| rule.decide(p, u))
+}
+
+/// Marks each GPT partition of DISKS that DECIDE picks (its dump JSON, and
+/// how it's in use) with `raw_partition`, and gives the backup sources of
+/// those that aren't empty slots; none on a RAM disk or a ZFS volume, which
+/// load makes no table on.  Each image's size is the GPT entry's, exact, and
+/// its SHA-256 is read off the partition device here (None, with a warning,
+/// when dump can't read it: load then refuses the plan).
+pub fn mark_with(
+    sys: &Sys,
+    disks: &mut [Value],
+    mounts: &[Mount],
+    decide: &dyn Fn(&Value, Use) -> Option<Pick>,
+) -> Vec<Value> {
+    // autorewritten
+    let is_gpt = |d: &Value| d.str_at(&["partition_table", "type"]) == Some("gpt");
+    let parts = disks
+        .iter_mut()
+        .filter(|d| !unmapped_kind(d) && is_gpt(d))
+        .filter_map(|d| d.get_mut("partitions")?.as_array_mut())
+        .flatten();
+    let mut sources = Vec::new();
+    for p in parts {
+        if let Some(pick) = decide(p, Use::of(sys, p, mounts)) {
+            sources.extend(mark_part(sys, p, &pick));
+        }
+    }
+    sources
+}
+
+/// Gives partition P its `raw_partition`, as PICK says, and returns its
+/// backup source (an empty slot has none).  Without a PARTUUID, which names
+/// its image, it is left as it is.
+fn mark_part(sys: &Sys, p: &mut Value, pick: &Pick) -> Option<Value> {
+    // autorewritten
+    let name = p.get_str("name").unwrap_or_default().to_string();
+    let Some(uuid) = p.get_str("uuid").map(str::to_ascii_lowercase) else {
+        sys.warn(format!(
+            "{name} would be a raw partition, but its GPT entry has no PARTUUID: left as it is"
+        ));
+        return None;
+    };
+    let size = p.get_u64("size_bytes").unwrap_or(0);
+    let (why, image, sha256) = match pick {
+        Pick::Image(why) => (
+            why,
+            Some(image_path(&uuid)),
+            part_sha256(sys, p, &name, size),
+        ),
+        Pick::Empty(why) => (why, None, None),
+    };
+    p.put(
+        "raw_partition",
+        Obj::new()
+            .set("image", image.clone())
+            .set("why", why)
+            .set("empty", image.is_none())
+            .set("size_bytes", size)
+            .set("sha256", sha256),
+    );
+    // An empty slot has nothing to back up.
+    let image = image?;
+    let source = Obj::new()
+        .set("path", image)
+        .set("from", Value::Null)
+        .set("device", name)
+        .set("fstype", "raw")
+        .set("source", format!("/dev/disk/by-partuuid/{uuid}"))
+        .set("subvol", Value::Null)
+        .set("note", format!(
+            "a raw partition ({why}): its {size} bytes as a sparse image file at this path of the backup's tree, not a mount (`bko-holt rawpart-stage LAYOUT DIR`, DIR bind-mounted at TREE{RAWPART_DIR}); load writes it back to the partition, exact"
+        ));
+    Some(source.build())
+}
+
+/// SHA-256 of the first SIZE bytes of partition P, called NAME, read off its
+/// device; None, with a warning, when they can't be read.
+fn part_sha256(sys: &Sys, p: &Value, name: &str, size: u64) -> Option<String> {
+    // autorewritten
+    use crate::bytes::ByteSource;
+    let path = p
+        .get_str("path")
+        .map_or_else(|| format!("/dev/{name}"), str::to_string);
+    let Some(dev) = sys.open_dev(&path) else {
+        sys.warn_refused(format!("{name}: a raw partition, but dump couldn't open {path} for its SHA-256 (not root?): load refuses a plan without it"), None);
+        return None;
+    };
+    if dev.size() != size {
+        sys.warn(format!("{name}: the device is {} bytes, its GPT entry {size}: the raw partition's image is the entry's", dev.size()));
+    }
+    let sha256 = sha256_of(&dev, size);
+    if sha256.is_none() {
+        sys.warn_refused(format!("{name}: a raw partition, but its {size} bytes couldn't all be read for its SHA-256: load refuses a plan without it"), None);
+    }
+    sha256
+}
+
+/// SHA-256 of the first SIZE bytes of SRC, as `sha256sum` prints it, read a
+/// MiB at a time; None when they can't all be read.
+fn sha256_of(src: &dyn crate::bytes::ByteSource, size: u64) -> Option<String> {
+    let mut sha256 = crate::bytes::Sha256::new();
+    for at in (0..size).step_by(1 << 20) {
+        let len = (size - at).min(1 << 20) as usize;
+        sha256.update(&src.read_exact_at(at, len)?);
+    }
+    Some(sha256.hex())
+}
+
+/// The raw partitions of a dump LAYOUT: (partition name, its PARTUUID,
+/// its `raw_partition`).  Those on a RAM disk or a ZFS volume (a dump from
+/// before they were left out) aren't: load makes no table there.
+pub fn of_layout(layout: &Value) -> Vec<(String, String, Value)> {
+    // autorewritten
+    let text = |p: &Value, key: &str| p.get_str(key).unwrap_or_default().to_string();
+    layout
+        .arr_at(&["storage", "disks"])
+        .iter()
+        .filter(|d| !unmapped_kind(d))
+        .flat_map(|d| d.arr_at(&["partitions"]))
+        .filter_map(|p| {
+            let raw = p.get("raw_partition").filter(|r| !r.is_null())?;
+            let uuid = text(p, "uuid").to_ascii_lowercase();
+            Some((text(p, "name"), uuid, raw.clone()))
+        })
+        .collect()
+}
+
+/// Whether disk D of a dump (its JSON) is one load neither maps nor makes a
+/// table on: a RAM disk, or a ZFS volume (made inside its pool).  Its
+/// partitions are never raw.
+pub(crate) fn unmapped_kind(d: &Value) -> bool {
+    d.get_str("kind") == Some("ram") || strs(d, "links").any(|l| l.starts_with("/dev/zvol/"))
+}
+
 /// The image path of the partition PARTUUID in the backup's tree.
 pub fn image_path(partuuid: &str) -> String {
     format!("{RAWPART_DIR}/{}.img", partuuid.to_ascii_lowercase())
@@ -295,171 +432,6 @@ pub fn image_path(partuuid: &str) -> String {
 /// case (`raw-write --sha256` takes no other).
 pub(crate) fn is_sha256(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// Whether disk D of a dump (its JSON) is one load neither maps nor makes a
-/// table on: a RAM disk, or a ZFS volume (made inside its pool).  Its
-/// partitions are never raw.
-pub(crate) fn unmapped_kind(d: &Value) -> bool {
-    d.get("kind").and_then(Value::as_str) == Some("ram")
-        || strs(d, "links").any(|l| l.starts_with("/dev/zvol/"))
-}
-
-/// SHA-256 of SIZE bytes of SRC from its start, as `sha256sum` prints it,
-/// or None when they can't all be read.
-fn sha256_of(src: &dyn crate::bytes::ByteSource, size: u64) -> Option<String> {
-    let mut h = crate::bytes::Sha256::new();
-    let mut at = 0u64;
-    while at < size {
-        let n = (size - at).min(1 << 20) as usize;
-        let b = src.read_exact_at(at, n)?;
-        h.update(&b);
-        at += n as u64;
-    }
-    Some(h.hex())
-}
-
-/// `mark_with` by RULE.
-pub fn mark(sys: &Sys, disks: &mut [Value], mounts: &[Mount], rule: &Rule) -> Vec<Value> {
-    mark_with(sys, disks, mounts, &|p, u| rule.decide(p, u))
-}
-
-/// Marks each GPT partition of DISKS that DECIDE picks (its dump JSON, and
-/// how it's in use) with `raw_partition`, and gives the backup sources of
-/// those that aren't empty slots; none on a RAM disk or a ZFS volume, which
-/// load makes no table on.  Each image's size is
-/// the GPT entry's, exact, and its SHA-256 is read off the partition
-/// device here (None, with a warning, when dump can't read it: load then
-/// refuses the plan).
-pub fn mark_with(
-    sys: &Sys,
-    disks: &mut [Value],
-    mounts: &[Mount],
-    decide: &dyn Fn(&Value, Use) -> Option<Pick>,
-) -> Vec<Value> {
-    let mut sources = Vec::new();
-    for d in disks.iter_mut() {
-        if unmapped_kind(d) {
-            continue;
-        }
-        if d.at(&["partition_table", "type"]).and_then(Value::as_str) != Some("gpt") {
-            continue;
-        }
-        let Some(Value::Arr(parts)) = d.get_mut("partitions") else {
-            continue;
-        };
-        for p in parts.iter_mut() {
-            let Some(pick) = decide(p, Use::of(sys, p, mounts)) else {
-                continue;
-            };
-            let name = p
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let Some(uuid) = p
-                .get("uuid")
-                .and_then(Value::as_str)
-                .map(str::to_ascii_lowercase)
-            else {
-                sys.warn(format!(
-                    "{name} would be a raw partition, but its GPT entry has no PARTUUID: left as it is"
-                ));
-                continue;
-            };
-            let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-            let (why, empty) = match &pick {
-                Pick::Image(w) => (w.clone(), false),
-                Pick::Empty(w) => (w.clone(), true),
-            };
-            let image = (!empty).then(|| image_path(&uuid));
-            let sha = if empty {
-                None
-            } else {
-                let path = p
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| format!("/dev/{name}"), str::to_string);
-                match sys.open_dev(&path) {
-                    Some(src) => {
-                        use crate::bytes::ByteSource;
-                        if src.size() != size {
-                            sys.warn(format!("{name}: the device is {} bytes, its GPT entry {size}: the raw partition's image is the entry's", src.size()));
-                        }
-                        let h = sha256_of(&src, size);
-                        if h.is_none() {
-                            sys.warn_refused(format!("{name}: a raw partition, but its {size} bytes couldn't all be read for its SHA-256: load refuses a plan without it"), None);
-                        }
-                        h
-                    }
-                    None => {
-                        sys.warn_refused(format!("{name}: a raw partition, but dump couldn't open {path} for its SHA-256 (not root?): load refuses a plan without it"), None);
-                        None
-                    }
-                }
-            };
-            let r = Obj::new()
-                .set("image", image.clone())
-                .set("why", why.as_str())
-                .set("empty", empty)
-                .set("size_bytes", size)
-                .set("sha256", sha)
-                .build();
-            p.put("raw_partition", r);
-            let Some(image) = image else { continue };
-            let source = format!("/dev/disk/by-partuuid/{uuid}");
-            sources.push(
-                Obj::new()
-                    .set("path", image.as_str())
-                    .set("from", Value::Null)
-                    .set("device", name.as_str())
-                    .set("fstype", "raw")
-                    .set("source", source.as_str())
-                    .set("subvol", Value::Null)
-                    .set("note", format!(
-                        "a raw partition ({why}): its {size} bytes as a sparse image file at this path of the backup's tree, not a mount (`bko-holt rawpart-stage LAYOUT DIR`, DIR bind-mounted at TREE{RAWPART_DIR}); load writes it back to the partition, exact"
-                    ))
-                    .build(),
-            );
-        }
-    }
-    sources
-}
-
-/// The raw partitions of a dump LAYOUT: (partition name, its PARTUUID,
-/// its `raw_partition`).  Those on a RAM disk or a ZFS volume (a dump from
-/// before they were left out) aren't: load makes no table there.
-pub fn of_layout(layout: &Value) -> Vec<(String, String, Value)> {
-    let mut out = Vec::new();
-    for d in layout
-        .at(&["storage", "disks"])
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|d| !unmapped_kind(d))
-    {
-        for p in d
-            .get("partitions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if let Some(r) = p.get("raw_partition").filter(|r| !r.is_null()) {
-                out.push((
-                    p.get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string(),
-                    p.get("uuid")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_ascii_lowercase(),
-                    r.clone(),
-                ));
-            }
-        }
-    }
-    out
 }
 
 // ---- staging: bko-holt rawpart-stage ---------------------------------------

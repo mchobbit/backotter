@@ -5398,7 +5398,8 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
                 assert!(said.contains(&x), "{x}: {said}");
             }
         }
-        assert!(said.contains("then run this step again. If it fails again, start the restored system") && !said.contains("warning"), "{said}");
+        let next = "then run this step again. If it fails again, start the restored system: it stops at its start (single-user mode), or starts without the files of a pool. In both cases, run there: mount -u / && zpool import -f POOL,";
+        assert!(said.contains(next) && !said.contains("warning"), "{said}");
         assert_eq!(run(&[]), good);
         assert_eq!(now(), ["new\n404000\n", "new\n404000\n"]);
         // The flags can't be set again: a warning with what to run.

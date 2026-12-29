@@ -1072,7 +1072,10 @@ On FreeBSD and MidnightBSD, `load` writes the restored system's `zpool.cache`
 anew, as a start needs it for a pool that `/` isn't on.  FreeBSD can delete that
 file on a UFS and report no error, so ZFS writes it in the rescue system first,
 `load` checks that it names each new pool, and then copies it.  If it isn't right
-`load` tries once more, and then fails (exit 1) and says what to do.  If there is
+`load` tries once more, and then fails (exit 1) and says what to do: run the
+step again, or start the restored system and import the pool there.  Without the
+file, that system stops at its start (single-user mode) if a line of fstab needs
+the pool, and otherwise starts without the pool's files.  If there is
 no such file that it can write, though the source had one (it isn't in the
 backup, or it is a link, or its folder leads outside the restored system), `load`
 warns.  If the file has a flag that stops a write (`schg`, `uchg`, `sappnd` or

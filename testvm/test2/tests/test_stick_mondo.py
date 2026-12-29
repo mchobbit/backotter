@@ -2,16 +2,21 @@
 pty), with fake bko-mondo, bko-holt and bko-store, and fakes of lsblk, mount and the like.
 
 The guide is the real bko-mondo-guide, but for its word `there`, which reads disks and has its own
-tests.  The script is a copy in which only the lines with the places of things are changed, and the
-check for root; in its library hard_reboot and hard_poweroff are replaced, since they would restart
-this machine, and so is what looks for the stick.  Each call of a fake is written down.  What must
-hold for any run is looked at after each one of them (Run.audit): nothing is written without the
-word ERASE, the hash is the shown plan's, no disk with a backup and not the stick is named, no line
-is wider than 80 columns."""
+tests.  One Python process (fixtures/stick-mondo/resident.py) runs the guide and the fakes: a run of the
+command calls them about 190 times, and a start of Python for each call was nearly all the time that these
+tests took.  Run(real=True) starts each program by itself.
 
+The script is a copy in which only the lines with the places of things are changed, and the check for
+root; in its library hard_reboot and hard_poweroff are replaced, since they would restart this machine,
+and so is what looks for the stick.  Each call of a fake is written down.  What must hold for any run is
+looked at after each one of them (Run.audit): nothing is written without the word ERASE, the hash is the
+shown plan's, no disk with a backup and not the stick is named, no line is wider than 80 columns."""
+
+import atexit
 import copy
 import errno
 import fcntl
+import functools
 import json
 import os
 import py_compile
@@ -26,6 +31,7 @@ import sys
 import tarfile
 import tempfile
 import termios
+import threading
 import time
 import types
 import unittest
@@ -40,6 +46,7 @@ import test_stick_backup_stacks as stacks  # noqa: E402
 GB, BASH, LIB, exe, function = mg.GB, stacks.BASH, stacks.LIB, stacks.exe, stacks.function
 SCRIPT = LIB.parent / "bko-stick-mondo"
 FAKES = Path(__file__).resolve().parent / "fixtures/stick-mondo/fakes.py"
+RESIDENT = FAKES.with_name("resident.py")
 NVME, SDA = "/dev/nvme0n1", "/dev/sda"
 HELD = ("/dev/sdb", "/dev/sdc", "/dev/sdd")      # the backup's, another backup's, the stick
 LINUX = sys.platform.startswith("linux")
@@ -81,10 +88,73 @@ def events(*stages, code=0, failed=None, text="it broke", problems=None, begin=(
     return "".join(json.dumps(x) + "\n" for x in out)
 
 
-class Run:
-    """One run of the command, in a folder of its own."""
+# The start of a program that the resident process runs; for sh, whose start is quicker than bash's.  9 is a pipe for the
+# answer, which can be opened for writing too since it comes from a here-document (in a shell that makes a file for one, the
+# program starts by itself).  7 and 8 are the program's input and output: 0 and 1 are something else while sh writes the
+# line and reads the answer.  The line says who asks, which program it is, and the test's folder.
+CLIENT = """exec 7<&0 8>&1 9<<end
+-
+end
+if [ -p /dev/fd/9 ]; then
+    exec 9<>/dev/fd/9
+    read -r rc <&9
+    printf '%%s\\n' "$$ %s %s" >'%s'
+    read -r rc <&9
+    [ "$rc" = real ] || exit "$rc"
+fi
+exec 7<&- 8>&- 9<&-
+"""
 
-    def __init__(self, test, rows=300, guide=(), numbers=(), prefix="bsm-"):
+
+class Resident:
+    """The process that runs the guide and the fakes, and the programs that it has: each compiled once."""
+
+    lock = threading.Lock()
+    home = None
+
+    @classmethod
+    def has(cls, name, text):
+        """The name and the bytecode of a program: "fake", or "guide-N" for each text of the guide."""
+        with cls.lock:
+            if cls.home is None:
+                cls.home = Path(tempfile.mkdtemp(prefix="bsm-resident-"))
+                cls.known = {}
+                os.mkfifo(cls.home / "fifo", 0o600)
+                cls.p = subprocess.Popen([sys.executable, "-I", str(RESIDENT), str(cls.home)], stdin=subprocess.PIPE,
+                                         env={"LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"})
+                atexit.register(cls.end)
+            if text not in cls.known:
+                kind = name if name == "fake" else "%s-%d" % (name, len(cls.known))
+                (cls.home / (kind + ".py")).write_text(text)
+                py_compile.compile(str(cls.home / (kind + ".py")), str(cls.home / (kind + ".new")), doraise=True)
+                os.rename(cls.home / (kind + ".new"), cls.home / (kind + ".pyc"))
+                cls.known[text] = kind, (cls.home / (kind + ".pyc")).read_bytes()
+            return cls.known[text]
+
+    @classmethod
+    def end(cls):
+        cls.p.stdin.close()
+        cls.p.wait()
+        shutil.rmtree(cls.home, True)
+
+
+@functools.lru_cache(None)
+def the_guide(changes):
+    """The guide's text, with the places of things in the folder that it is in, and CHANGES."""
+    guide = mg.GUIDE.read_text()
+    for name, value in (("SYS_BLOCK", "sys"), ("DEV_DISK", "by-id"), ("UDEV_DATA", "udev"), ("MOUNTINFO", "mountinfo")):
+        guide, n = re.subn(r'(?m)^%s = "[^"]*"$' % name, '%s = os.path.join(os.path.dirname(__file__), "%s")' % (name, value), guide)
+        assert n == 1, name
+    for a, b in changes:
+        assert guide.count(a) == 1, a
+        guide = guide.replace(a, b)
+    return guide
+
+
+class Run:
+    """One run of the command, in a folder of its own.  REAL: each program is started by itself, without the resident process."""
+
+    def __init__(self, test, rows=300, guide=(), numbers=(), prefix="bsm-", real=False):
         self.test, self.rows = test, rows
         self.t = t = Path(tempfile.mkdtemp(prefix=prefix))
         test.addCleanup(shutil.rmtree, t, True)
@@ -105,11 +175,17 @@ class Run:
             os.symlink("../fake", t / "bin" / name)
         for name in ("bko-mondo", "bko-holt", "bko-store", "bko-stick-stacks"):
             os.symlink("../../../fake", t / "usr/local/bin" / name)
-        exe(t / "fake", "#!/bin/sh\nexec %s -I -S %s/fakes.pyc %s \"$0\" \"$@\"\n" % (sys.executable, t, t))
-        py_compile.compile(str(FAKES), str(t / "fakes.pyc"), doraise=True)
-        self.copy_programs(guide, dict({"TICK": 1, "SLOW": 0}, **dict(numbers)))
+        self.program(t / "fake", "fake", FAKES.read_text(), 'exec %s -I -S %s/fake.pyc %s "$0" "$@"\n' % (sys.executable, t, t), real)
+        self.copy_programs(tuple(guide), dict({"TICK": 1, "SLOW": 0}, **dict(numbers)), real)
 
-    def copy_programs(self, changes, numbers):
+    def program(self, path, name, text, start, real, first=""):
+        """A Python program at PATH.  START: the line of sh that starts it by itself.  FIRST: what is looked at before."""
+        kind, code = Resident.has(name, text)
+        (self.t / (name + ".pyc")).write_bytes(code)
+        client = CLIENT % (kind, self.t, Resident.home / "fifo")
+        exe(path, "#!/bin/sh\n" + first + ("" if real else client) + start)
+
+    def copy_programs(self, changes, numbers, real):
         t, at = self.t, self.t / "usr/local/bin"
         places = {"HOLT": at / "bko-holt", "MONDO": at / "bko-mondo", "STORE": at / "bko-store", "GUIDE": at / "bko-mondo-guide",
                   "STACKSPY": at / "bko-stick-stacks", "RUN": t / "run", "RUNS": t / "run/stick-mondo", "TGT": t / "target",
@@ -134,17 +210,8 @@ class Run:
         (t / "cmdline").write_text("BOOT_IMAGE=/casper/vmlinuz quiet\n")
         assert "sysrq-trigger\n" not in re.sub(r"(?m)^#.*\n", "", lib)
         (at / "bko-stick-lib").write_text(lib)
-        guide = mg.GUIDE.read_text()
-        for name, value in (("SYS_BLOCK", "sys"), ("DEV_DISK", "by-id"), ("UDEV_DATA", "udev"), ("MOUNTINFO", "mountinfo")):
-            guide, n = re.subn(r'(?m)^%s = "[^"]*"$' % name, '%s = "%s"' % (name, t / value), guide)
-            assert n == 1, name
-        for a, b in changes:
-            assert guide.count(a) == 1, a
-            guide = guide.replace(a, b)
-        (t / "guide.py").write_text(guide)
-        py_compile.compile(str(t / "guide.py"), str(t / "guide.pyc"), doraise=True)
-        exe(at / "bko-mondo-guide", '#!/bin/bash\n[[ $1 != there ]] || exec "%s/fake" "$@"\nexec %s -I %s/guide.pyc "$@"\n' % (
-            t, sys.executable, t))
+        self.program(at / "bko-mondo-guide", "guide", the_guide(changes), 'exec %s -I %s/guide.pyc "$@"\n' % (sys.executable, t), real,
+                     first='[ "$1" != there ] || exec "%s/fake" "$@"\n' % t)
 
     # ---- the state that the fakes read
 
@@ -415,7 +482,7 @@ class TheWholeWay(Base):
 
     def test_a_usual_run(self):
         """One question after the other, and then the programs in their order."""
-        r = self.restored(self.run_of(*GOOD, *ERASE, "Enter: start it", ""))
+        r = self.restored(self.run_of(*GOOD, *ERASE, "Enter: start it", "", real=True))
         self.assertEqual(r.ended(), ["reboot"])
         steps = ["Looking for Mondo backups", "Backup of alder", "Mondo didn't write down everything", "goes onto",
                  "Reading the whole backup", "No damage was found", "THIS DISK WILL BE ERASED", "Restoring.", "RESTORED: alder"]
@@ -2150,8 +2217,16 @@ class Guided(Base):
             self.assertIn(say, out)
 
 
-class Together(unittest.TestSuite):
-    """The tests eight at a time: they wait for each other's programs, and one after the other they take minutes."""
+class Together:
+    """The tests twelve at a time: more than half of a test's time is waiting, and one after the other they take minutes.
+
+    It is one test for whoever runs it, and no TestSuite: t2 self-test takes suites apart, and then runs the tests in them
+    one after the other."""
+
+    # The longest ones start first, so that none of them runs alone at the end.  A name that is gone costs time only.
+    FIRST = ("test_the_plans_problems", "test_ctrl_c_doesnt_reach_the_programs",
+             "test_a_failed_erase_is_a_reason_for_a_search_only_if_something_is_new", "test_the_last_screen_names_every_disk",
+             "test_a_usual_run")
 
     class Notes(unittest.TestResult):
         def __init__(self):
@@ -2163,14 +2238,24 @@ class Together(unittest.TestSuite):
         setattr(Notes, _n, (lambda n: lambda self, *a: self.notes.append((n, a)))(_n))
     del _n
 
-    def run(self, result, debug=False):
+    def __init__(self, tests):
+        self.tests = list(tests)
+
+    def id(self):
+        return __name__
+
+    def countTestCases(self):
+        return len(self.tests)
+
+    def __call__(self, result):
         def one(test):
             notes = self.Notes()
             test.run(notes)
             return notes.notes
-        with ThreadPoolExecutor(8) as pool:
-            for notes in pool.map(one, list(self)):
-                for name, args in notes:
+        with ThreadPoolExecutor(12) as pool:
+            jobs = {test: pool.submit(one, test) for test in sorted(self.tests, key=lambda t: t.id().split(".")[-1] not in self.FIRST)}
+            for test in self.tests:
+                for name, args in jobs[test].result():
                     getattr(result, name, lambda *a: None)(*args)
         return result
 

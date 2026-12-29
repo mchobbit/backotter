@@ -406,22 +406,22 @@ fn backup_failed(node: &str) -> String {
     )
 }
 
-/// DIR (--luks-header-dir, absolute) made, or there already, as the
-/// header files' directory: its last part a directory's name, the
-/// directories on the way to it safe (`safe_ancestors`) before anything
-/// is made under them and again once it is, and DIR itself
-/// `own_private_dir`'s.
+/// DIR (--luks-header-dir, absolute) made, or there already, as the header
+/// files' directory: its last part a directory's name, the directories on
+/// the way to it safe (`safe_ancestors`) before anything is made under them
+/// and again once it is, and DIR itself `own_private_dir`'s.
 fn make_header_dir(sys: &Sys, dir: &str) -> std::io::Result<()> {
+    // autorewritten
     use std::os::unix::fs::DirBuilderExt;
     // Without its trailing '/': "DIR/" would have the lstat follow a link
     // at DIR.
-    let d = dir.trim_end_matches('/');
-    let p = sys.p(d);
-    if matches!(d.rsplit('/').next(), Some("" | "." | "..") | None) {
+    let dir = dir.trim_end_matches('/');
+    if matches!(dir.rsplit('/').next(), None | Some("" | "." | "..")) {
         return Err(std::io::Error::other(
             "its last part isn't a directory's name (/, . or ..)",
         ));
     }
+    let p = sys.p(dir);
     let stop = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
     safe_ancestors(&p, &stop)?;
     std::fs::DirBuilder::new()
@@ -432,122 +432,121 @@ fn make_header_dir(sys: &Sys, dir: &str) -> std::io::Result<()> {
     safe_ancestors(&p, &stop)
 }
 
-/// P, made or there already, as the header files' directory: a real
-/// directory (not a link) of bko-holt's effective user, made 0700 through
-/// its own descriptor, which must be the lstat's (dev, ino): nothing is
-/// chmodded through a link, and no header lands where another user can
-/// read it (ext-audit 004).
+/// Makes the directory P 0700, so that no header lands where another user
+/// can read it (ext-audit 004).  It must be a real directory (not a link)
+/// of bko-holt's effective user.
 fn own_private_dir(p: &std::path::Path) -> std::io::Result<()> {
+    // autorewritten
+    use std::io::Error;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let l = std::fs::symlink_metadata(p)?;
-    if !l.file_type().is_dir() {
-        return Err(std::io::Error::other(
-            "not a directory (a symbolic link is refused)",
-        ));
+    let seen = std::fs::symlink_metadata(p)?;
+    if !seen.is_dir() {
+        return Err(Error::other("not a directory (a symbolic link is refused)"));
     }
-    let me = crate::sys::euid();
-    if l.uid() != me {
-        return Err(std::io::Error::other(format!(
-            "owned by uid {}, not bko-holt's {me}",
-            l.uid()
+    let (uid, me) = (seen.uid(), crate::sys::euid());
+    if uid != me {
+        return Err(Error::other(format!(
+            "owned by uid {uid}, not bko-holt's {me}"
         )));
     }
-    let f = std::fs::File::open(p)?;
-    let m = f.metadata()?;
-    if (m.dev(), m.ino()) != (l.dev(), l.ino()) {
-        return Err(std::io::Error::other("it changed while being checked"));
+    // Its mode is set through a descriptor that must be the lstat's
+    // directory: nothing is chmodded through a link.
+    let dir = std::fs::File::open(p)?;
+    let opened = dir.metadata()?;
+    if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+        return Err(Error::other("it changed while being checked"));
     }
-    f.set_permissions(std::fs::Permissions::from_mode(0o700))
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))
 }
 
 /// Whether the directories above P (the header files' directory, itself
 /// `own_private_dir`'s) are safe to keep key material under, as sshd's
-/// `StrictModes` asks of a key file's (the user's decision, 2026-12-06):
-/// every directory a lookup of P passes through, walked a part at a time
-/// as the kernel does (a link's own directory, then its target's; `..`
-/// from where a link led), down to STOP (Sys's root, canonical: / on a
-/// running system; with --sysroot DIR, DIR, whose own parents aren't
-/// asked) and STOP included, is owned by root or bko-holt's effective
-/// user, writable by neither its group nor others, and not sticky (even
-/// /tmp: anyone may make a name there, or a link that a later lookup of
-/// P follows).  A P not made yet is judged up to the first part that
-/// isn't there, which bko-holt makes.  The error names the first
-/// directory that isn't.
+/// `StrictModes` asks of a key file's (the user's decision, 2026-12-06).
+///
+/// Every directory a lookup of P passes through is checked, a part at a time
+/// as the kernel does: a link's own directory, then its target's; `..` from
+/// where a link led.  Those above STOP aren't: it is Sys's root, canonical
+/// (/ on a running system; with --sysroot DIR, DIR), and is checked itself.
+/// A P not made yet is judged up to the first part that isn't there, which
+/// bko-holt makes.  The error names the first directory that isn't safe
+/// (`ancestor_fault`).
 fn safe_ancestors(p: &std::path::Path, stop: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
+    // autorewritten
+    use std::io::{Error, ErrorKind};
     use std::path::{Component, PathBuf};
-    enum Step {
-        Root,
-        Up,
-        Name(std::ffi::OsString),
-    }
-    fn steps(p: &std::path::Path) -> Vec<Step> {
-        p.components()
-            .filter_map(|c| match c {
-                Component::RootDir => Some(Step::Root),
-                Component::ParentDir => Some(Step::Up),
-                Component::Normal(n) => Some(Step::Name(n.to_owned())),
-                Component::CurDir | Component::Prefix(_) => None,
-            })
-            .collect()
-    }
-    let me = crate::sys::euid();
-    let mut todo: std::collections::VecDeque<Step> = steps(p).into();
-    // Where the walk is: always a real directory reached without a link,
-    // so canonical, as STOP is.
+    // Where the walk is: always a real directory reached without a link, so
+    // canonical, as STOP is.
     let mut cur = PathBuf::from("/");
+    let mut todo = p.to_path_buf();
     // As the kernel's limit on links in one lookup (Linux's 40).
     let mut links_left = 40_u8;
-    while let Some(s) = todo.pop_front() {
-        let n = match s {
-            Step::Root => {
-                cur = PathBuf::from("/");
-                continue;
-            }
-            Step::Up => {
-                cur.pop();
-                continue;
-            }
-            Step::Name(n) => n,
-        };
-        // N is looked up in CUR: anyone who may change CUR may swap N.
-        if !(stop.starts_with(&cur) && cur != stop) {
-            let m = std::fs::symlink_metadata(&cur)?;
-            if let Some(why) = ancestor_fault(m.uid(), m.mode(), me) {
-                return Err(std::io::Error::other(format!(
-                    "a directory above it, {}, is {why}: the headers go only under directories no other user can change (/run or /root, say)",
-                    cur.display()
-                )));
-            }
-        }
-        let next = cur.join(&n);
-        let m = match std::fs::symlink_metadata(&next) {
-            Ok(m) => m,
-            // The rest is made by bko-holt, under CUR.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        if m.file_type().is_symlink() {
-            links_left = links_left
-                .checked_sub(1)
-                .ok_or_else(|| std::io::Error::other("too many symbolic links on its way"))?;
-            // A relative target goes on from CUR, an absolute one from /.
-            for s in steps(&std::fs::read_link(&next)?).into_iter().rev() {
-                todo.push_front(s);
-            }
-        } else if m.is_dir() {
-            cur = next;
-        } else {
-            // Not a directory: making it, or under it, fails.
+    loop {
+        let mut parts = todo.components();
+        let Some(part) = parts.next() else {
             return Ok(());
+        };
+        let rest = parts.as_path().to_path_buf();
+        match part {
+            Component::RootDir => cur = PathBuf::from("/"),
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::CurDir | Component::Prefix(_) => {}
+            Component::Normal(name) => {
+                // Anyone who may change CUR may swap NAME in it.
+                let above_stop = cur != stop && stop.starts_with(&cur);
+                if !above_stop {
+                    check_ancestor(&cur)?;
+                }
+                let next = cur.join(name);
+                let kind = match std::fs::symlink_metadata(&next) {
+                    Ok(m) => m.file_type(),
+                    // The rest is made by bko-holt, under CUR.
+                    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                    Err(e) => return Err(e),
+                };
+                if kind.is_symlink() {
+                    links_left = links_left
+                        .checked_sub(1)
+                        .ok_or_else(|| Error::other("too many symbolic links on its way"))?;
+                    // A relative target goes on from CUR, an absolute one
+                    // from /.
+                    todo = std::fs::read_link(&next)?.join(rest);
+                    continue;
+                }
+                if !kind.is_dir() {
+                    // Making it, or anything under it, fails.
+                    return Ok(());
+                }
+                cur = next;
+            }
         }
+        todo = rest;
     }
-    Ok(())
+}
+
+/// An error that names DIR when it isn't safe (`ancestor_fault`).
+fn check_ancestor(dir: &std::path::Path) -> std::io::Result<()> {
+    // autorewritten
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(dir)?;
+    match ancestor_fault(m.uid(), m.mode(), crate::sys::euid()) {
+        None => Ok(()),
+        Some(why) => Err(std::io::Error::other(format!(
+            "a directory above it, {}, is {why}: the headers go only under directories \
+             no other user can change (/run or /root, say)",
+            dir.display()
+        ))),
+    }
 }
 
 /// Why a directory above the header files' (owned by UID, its MODE) isn't
-/// safe for them, bko-holt's effective user being ME: None when it is.
+/// safe for them, bko-holt's effective user being ME: None when it is root's
+/// or ME's, writable by neither its group nor others, and not sticky.  Even
+/// /tmp is refused: anyone may make a name there, or a link that a later
+/// lookup follows.
 fn ancestor_fault(uid: u32, mode: u32, me: u32) -> Option<String> {
+    // autoreviewed: original kept
     let perm = mode & 0o7777;
     if perm & 0o1000 != 0 {
         Some(format!(

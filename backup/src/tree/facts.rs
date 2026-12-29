@@ -423,226 +423,344 @@ mod tests {
     use super::*;
     use crate::config::{LeftOut, LeftOutId};
     use crate::setup::disks::{record_id, survey};
+    use crate::tree::{Setup, others};
+    use bko_holt::report::{choose_disks, needed_by_system};
     use bko_holt::sys::FakeRunner;
     use bko_holt::testutil::Tree;
 
-    fn v(a: &[&str]) -> Vec<String> {
-        a.iter().map(ToString::to_string).collect()
+    /// NAMES as the collection of strings that is wanted.
+    fn strings<T: FromIterator<String>>(names: &[&str]) -> T {
+        names.iter().map(ToString::to_string).collect()
     }
 
-    #[test]
-    fn zpool_list() {
-        let out = "rpool\t15G\t2G\t13G\t-\t-\t1%\t13%\t1.00x\tONLINE\t-\n\
-                   \t/dev/vda2\t15G\t2G\t13G\t-\t-\t1%\t13%\t-\tONLINE\n\
-                   tank\t1T\t1G\t1T\t-\t-\t0%\t0%\t1.00x\tONLINE\t-\n\
-                   \tmirror-0\t1T\t1G\t1T\t-\t-\t0%\t0%\t-\tONLINE\n\
-                   \t/dev/sdb1\t-\t-\t-\t-\t-\t-\t-\t-\tONLINE\n\
-                   \t/dev/sdc1\t-\t-\t-\t-\t-\t-\t-\t-\tONLINE\n\
-                   logs\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
-                   \t/dev/sdd1\t-\t-\t-\t-\t-\t-\t-\t-\tONLINE\n";
-        let p = parse_zpool_list(out);
-        assert_eq!(p["rpool"], ["/dev/vda2"]);
-        assert_eq!(p["tank"], ["/dev/sdb1", "/dev/sdc1", "/dev/sdd1"]);
-        assert_eq!(p.len(), 2);
-        let g = parse_guids("rpool\t9874510984736574123\ntank\t77\n");
-        assert_eq!(
-            (g["rpool"].as_str(), g["tank"].as_str()),
-            ("9874510984736574123", "77")
-        );
+    /// The machine whose root folder is T.
+    fn machine(t: &Tree) -> Sys {
+        Sys::new(t.root(), Box::new(FakeRunner::default()), true)
     }
 
-    #[test]
-    fn fstabs() {
-        let t = bko_holt::testutil::TempDir::new("bkob-fstab");
-        let p = t.path().join("fstab");
-        assert!(fstab(&p).unwrap().is_empty());
-        // A comment and a mount point in Latin-1.
-        std::fs::write(
-            &p,
-            b"# Datentr\xe4ger\nUUID=a /data ext4 defaults 0 2\nUUID=b /mnt/caf\xe9 ext4 nofail 0 2\n",
-        )
-        .unwrap();
-        let files: Vec<String> = fstab(&p).unwrap().into_iter().map(|e| e.file).collect();
-        assert_eq!(files, ["/data", "/mnt/caf\u{fffd}"]);
-        // There, and not to be read.
-        let e = fstab(t.path()).unwrap_err();
-        assert!(e.starts_with(&t.path().display().to_string()), "{e}");
-    }
+    // ---- names ----
 
+    /// Only the node's name counts, so an empty file will do for a node.
     #[test]
-    fn members_in_sysfs() {
-        let t = bko_holt::testutil::TempDir::new("bkob-members");
-        let dir = |p: &str| std::fs::create_dir_all(t.path().join(p)).unwrap();
-        dir("btrfs/features");
-        for d in ["sdc1", "sdb1", "dm-3"] {
-            dir(&format!("btrfs/f1/devices/{d}"));
+    fn kernel_name_of_a_node() {
+        // autorewritten
+        let t = Tree::new("bkob-kname");
+        t.file("/dev/no-device", "")
+            .symlink("/dev/to-no-device", "no-device")
+            .symlink("/dev/to-nothing", "gone");
+        for p in ["/dev/no-device", "/dev/to-no-device", "/dev/to-nothing"] {
+            assert_eq!(kname(&t.p(p)), None, "{p}");
         }
-        dir("btrfs/f2/devices/sda2");
-        dir("bcachefs/b1/internal");
-        for (n, d) in [("dev-0", "sde1"), ("dev-1", "sdd1")] {
-            dir(&format!("bcachefs/b1/{n}"));
-            std::os::unix::fs::symlink(
-                format!("../../../../block/{}/{d}", &d[..3]),
-                t.path().join(format!("bcachefs/b1/{n}/block")),
-            )
-            .unwrap();
-        }
-        assert_eq!(
-            members(t.path()),
-            [vec!["dm-3", "sdb1", "sdc1"], vec!["sdd1", "sde1"]]
-        );
-        assert_eq!(members(&t.path().join("none")), Vec::<Vec<String>>::new());
-    }
-
-    /// QA 43: a file system on a device sysfs has no disk under is judged
-    /// too: on a ZFS volume as one on its pool's disk, on a network block
-    /// device said.  One in a file or in memory isn't.
-    #[test]
-    #[allow(clippy::too_many_lines, reason = "each kind of device in turn")]
-    fn on_no_disk_of_sysfs() {
-        let t = bko_holt::testutil::TempDir::new("bkob-disks");
-        let dir = |p: &str| std::fs::create_dir_all(t.path().join(p)).unwrap();
-        let link = |to: &str, p: &str| std::os::unix::fs::symlink(to, t.path().join(p)).unwrap();
-        dir("sys/class/block");
-        dir("sys/block");
-        for d in [
-            "pci/vda/vda1",
-            "pci/vdb/vdb1",
-            "virtual/zd0",
-            "virtual/zd16/zd16p1",
-            "virtual/nbd0",
-            "virtual/loop0",
-            "virtual/zram0",
-            "virtual/dm-0",
-            "virtual/dm-1",
-        ] {
-            dir(&format!("sys/devices/{d}"));
-            let mut at = String::new();
-            for (n, k) in d.split('/').enumerate() {
-                at = format!("{at}/{k}");
-                if n > 0 {
-                    let class = format!("sys/class/block/{k}");
-                    link(&format!("../../devices{at}"), &class);
-                }
-                if n == 1 {
-                    link(&format!("../devices{at}"), &format!("sys/block/{k}"));
-                }
-                if n == 2 {
-                    dir(&format!("sys/devices{at}/partition"));
-                }
+        assert_eq!(kname(Path::new("/")), None);
+        // A device this machine has, if it shows any.
+        let devices = std::fs::read_dir("/sys/class/block").into_iter().flatten();
+        let names = devices.map(|e| e.unwrap().file_name().into_string().unwrap());
+        if let Some(name) = names.max() {
+            t.file(&format!("/dev/{name}"), "")
+                .symlink("/dev/disk/by-label/data", &format!("../../{name}"));
+            for p in [format!("/dev/{name}"), "/dev/disk/by-label/data".into()] {
+                assert_eq!(kname(&t.p(&p)).as_ref(), Some(&name), "{p}");
             }
-        }
-        for d in [
-            "pci/vda/device",
-            "pci/vdb/device",
-            "virtual/dm-0/slaves/zd0",
-            "virtual/dm-1/slaves/loop0",
-        ] {
-            dir(&format!("sys/devices/{d}"));
-        }
-        let info = "30 1 254:1 / / rw - ext4 /dev/vda1 rw\n\
-                    31 30 230:0 / /srv rw - ext4 /dev/zvol/my+tank/vol rw\n\
-                    32 30 230:17 / /vm rw - ext4 /dev/zd16p1 rw\n\
-                    33 30 253:0 / /private rw - ext4 /dev/mapper/private rw\n\
-                    34 30 43:0 / /far rw - xfs /dev/nbd0 rw\n\
-                    35 30 7:0 / /img rw - ext4 /dev/loop0 rw\n\
-                    36 30 253:1 / /img2 rw - ext4 /dev/mapper/img2 rw\n\
-                    37 30 252:0 / /fast rw - ext4 /dev/zram0 rw\n";
-        let mut f = Facts {
-            mounts: bko_holt::mounts::parse_mountinfo(info),
-            ..Facts::default()
-        };
-        for (devno, k) in [
-            ("254:1", "vda1"),
-            ("230:0", "zd0"),
-            ("230:17", "zd16p1"),
-            ("253:0", "dm-0"),
-            ("43:0", "nbd0"),
-            ("7:0", "loop0"),
-            ("253:1", "dm-1"),
-            ("252:0", "zram0"),
-        ] {
-            f.resolve.insert(devno.into(), k.into());
-        }
-        f.pools.insert("my tank".into(), vec!["vdb1".into()]);
-        dir("dev/zvol/my+tank/a");
-        for d in ["zd0", "zd16", "zd16p1"] {
-            std::fs::write(t.path().join("dev").join(d), "").unwrap();
-        }
-        link("../../zd0", "dev/zvol/my+tank/vol");
-        link("../../../zd16", "dev/zvol/my+tank/a/vm");
-        link("../../../zd16p1", "dev/zvol/my+tank/a/vm-part1");
-        let sys = Sys::new(t.path(), Box::new(FakeRunner::default()), true);
-        place(&mut f, &sys, &volumes(&t.path().join("dev/zvol")));
-        let setup = crate::tree::Setup {
-            left_out: &[],
-            target_uuid: None,
-        };
-        let on = |d: &[&str]| d.iter().map(|d| (*d).to_string()).collect();
-        let (said, refused) = crate::tree::others::check(&on(&["vda"]), &setup, &f);
-        let why = "is on vdb, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out";
-        assert_eq!(
-            refused,
-            [
-                format!("/srv (ext4 /dev/zvol/my+tank/vol) {why}"),
-                format!("/vm (ext4 /dev/zd16p1) {why}"),
-                format!("/private (ext4 /dev/mapper/private) {why}"),
-            ]
-        );
-        assert_eq!(
-            said,
-            ["/far (xfs /dev/nbd0) is on no disk of this machine: not in the backup"]
-        );
-        // What is on the volumes of a pool that setup left out (one from
-        // before it knew of volumes too) is left out with it.
-        f.pool_guids.insert("my tank".into(), "77".into());
-        for id in [
-            LeftOutId::Dataset("my tank".into()),
-            LeftOutId::Pool {
-                name: "my tank".into(),
-                guid: "77".into(),
-            },
-        ] {
-            let left_out = [LeftOut { id, path: None }];
-            let setup = crate::tree::Setup {
-                left_out: &left_out,
-                target_uuid: None,
-            };
-            let (said, refused) = crate::tree::others::check(&on(&["vda"]), &setup, &f);
-            assert_eq!(refused, Vec::<String>::new());
-            for at in ["/srv", "/vm", "/private"] {
-                assert!(
-                    said.iter()
-                        .any(|l| l.starts_with(at) && l.contains(" on vdb: left out by setup")),
-                    "{at}: {said:?}"
-                );
-            }
-        }
-        // With the pool's disk recorded, what is on its volumes is the
-        // coverage check's.
-        let (_, refused) = crate::tree::others::check(&on(&["vda", "vdb"]), &setup, &f);
-        assert_eq!(refused, Vec::<String>::new());
-    }
-
-    #[test]
-    fn first_of_several() {
-        for (source, first) in [
-            ("/dev/sda2:/dev/sdb2:/dev/sdc", "/dev/sda2"),
-            (
-                "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
-                "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
-            ),
-        ] {
-            assert_eq!(first_device(source), first);
         }
     }
 
     #[test]
     fn unescaped() {
-        assert_eq!(udev_unescape("my\\x20disk"), "my disk");
-        assert_eq!(udev_unescape("a\\x2"), "a\\x2");
-        assert_eq!(udev_unescape("a\\x2é"), "a\\x2é");
-        assert_eq!(udev_unescape("plain"), "plain");
+        // autorewritten
+        for (escaped, name) in [
+            ("", ""),
+            ("plain", "plain"),
+            ("my\\x20disk", "my disk"),
+            ("\\x41\\x2F\\x2f", "A//"),
+            // A character's bytes, and one that is no character's.
+            ("caf\\xc3\\xa9", "café"),
+            ("caf\\xe9!", "caf\u{fffd}!"),
+            // An escaped backslash starts no other escape.
+            ("\\x5cx20", "\\x20"),
+            ("\\\\x20", "\\ "),
+            // No escapes.
+            ("a\\x", "a\\x"),
+            ("a\\x2", "a\\x2"),
+            ("a\\x2é", "a\\x2é"),
+            ("\\xzz\\x20", "\\xzz "),
+            ("\\x\\x20", "\\x "),
+            ("\\n\\040x20", "\\n\\040x20"),
+        ] {
+            assert_eq!(udev_unescape(escaped), name, "{escaped}");
+        }
+    }
+
+    #[test]
+    fn first_of_several() {
+        // autorewritten
+        let by_path = "/dev/disk/by-path/pci-0000:00:1f.2-ata-1";
+        for (source, first) in [
+            ("/dev/sda2:/dev/sdb2:/dev/sdc", "/dev/sda2"),
+            ("/dev/sda2:/dev/", "/dev/sda2"),
+            ("/dev/sda2", "/dev/sda2"),
+            (by_path, by_path),
+            ("server:/export", "server:/export"),
+            ("", ""),
+        ] {
+            assert_eq!(first_device(source), first);
+        }
+    }
+
+    // ---- sysfs ----
+
+    /// Adds a block device to T's sysfs: its folder PATH in /sys/devices, and
+    /// the link by its name.  In sysfs a partition's folder is in its disk's.
+    fn device(t: &Tree, path: &str) {
+        let (_, name) = path.rsplit_once('/').unwrap();
+        t.dir(&format!("/sys/devices/{path}")).symlink(
+            &format!("/sys/class/block/{name}"),
+            &format!("../../devices/{path}"),
+        );
+    }
+
+    /// `device`, for a disk of the machine.
+    fn real_disk(t: &Tree, path: &str) {
+        device(t, path);
+        t.dir(&format!("/sys/devices/{path}/device"));
+    }
+
+    /// `device`, for a partition.
+    fn partition(t: &Tree, path: &str) {
+        device(t, path);
+        t.file(&format!("/sys/devices/{path}/partition"), "1\n");
+    }
+
+    /// `device`, for virtual device NAME, stacked on SLAVES.
+    fn stacked(t: &Tree, name: &str, slaves: &[&str]) {
+        device(t, &format!("virtual/{name}"));
+        for slave in slaves {
+            t.dir(&format!("/sys/devices/virtual/{name}/slaves/{slave}"));
+        }
+    }
+
+    #[test]
+    fn volumes_by_udevs_links() {
+        // autorewritten
+        let t = Tree::new("bkob-volumes");
+        assert_eq!(volumes(&t.p("/dev/zvol")), BTreeMap::new());
+        for node in ["zd0", "zd16", "zd32"] {
+            t.file(&format!("/dev/{node}"), "");
+        }
+        t.symlink("/dev/zvol/my+big+tank/vol", "../../zd0")
+            .symlink("/dev/zvol/my+big+tank/a/b/vm+1", "../../../../zd16")
+            .symlink("/dev/zvol/rpool/swap", "../../zd32")
+            // None of these is a volume's.
+            .symlink("/dev/zvol/rpool/gone", "../../zd48")
+            .file("/dev/zvol/rpool/file", "")
+            .file("/dev/zvol/zd64", "");
+        let pools = [
+            ("zd0", "my big tank"),
+            ("zd16", "my big tank"),
+            ("zd32", "rpool"),
+        ];
+        let pools = pools.map(|(volume, pool)| (volume.to_string(), pool.to_string()));
+        assert_eq!(volumes(&t.p("/dev/zvol")), pools.into());
+    }
+
+    #[test]
+    fn under_each_kind_of_device() {
+        // autorewritten
+        let t = Tree::new("bkob-under");
+        for disk in ["sda", "sdb", "cciss!c0d0"] {
+            device(&t, &format!("pci/{disk}"));
+        }
+        for path in [
+            "pci/sda/sda1",
+            "pci/sdb/sdb1",
+            "virtual/md0/md0p1",
+            "virtual/loop0/loop0p1",
+        ] {
+            partition(&t, path);
+        }
+        stacked(&t, "md0", &["sda1", "sdb1"]);
+        stacked(&t, "dm-0", &["md0p1"]);
+        stacked(&t, "dm-1", &["dm-0", "cciss!c0d0"]);
+        for alone in ["zd0", "nbd0", "loop0", "ram0", "zram0"] {
+            stacked(&t, alone, &[]);
+        }
+        stacked(&t, "dm-2", &["loop0", "gone"]);
+        // Damage: two that rest on each other, one of them on a disk too.
+        stacked(&t, "dm-3", &["dm-4"]);
+        stacked(&t, "dm-4", &["dm-3", "sda"]);
+        for (k, on) in [
+            ("sda", &["sda"][..]),
+            ("sda1", &["sda"]),
+            ("cciss!c0d0", &["cciss!c0d0"]),
+            ("md0", &["sda", "sdb"]),
+            ("dm-0", &["sda", "sdb"]),
+            ("dm-1", &["cciss!c0d0", "sda", "sdb"]),
+            ("zd0", &["zd0"]),
+            ("nbd0", &["nbd0"]),
+            ("loop0", &[]),
+            ("loop0p1", &[]),
+            ("ram0", &[]),
+            ("zram0", &[]),
+            ("dm-2", &[]),
+            ("dm-3", &["sda"]),
+            ("gone", &[]),
+            // A path, though it leads to a partition: no kernel name.
+            ("sda/sda1", &[]),
+        ] {
+            assert_eq!(under(&t.p("/sys"), k), strings(on), "{k}");
+        }
+    }
+
+    /// A stack is followed 16 steps down, no further.
+    #[test]
+    fn under_a_deep_stack() {
+        let t = Tree::new("bkob-deep");
+        for n in 0..17 {
+            stacked(&t, &format!("dm-{n}"), &[&format!("dm-{}", n + 1)]);
+        }
+        stacked(&t, "dm-17", &[]);
+        assert_eq!(under(&t.p("/sys"), "dm-1"), strings(&["dm-17"]));
+        assert_eq!(under(&t.p("/sys"), "dm-0"), BTreeSet::new());
+    }
+
+    #[test]
+    fn members_in_sysfs() {
+        // autorewritten
+        let t = Tree::new("bkob-members");
+        assert_eq!(members(&t.p("/sys/fs")), Vec::<Vec<String>>::new());
+        t.dir("/sys/fs/btrfs/features");
+        // Neither this order nor its reverse, in which a folder may list them,
+        // is the sorted one.
+        for (id, dev) in [
+            ("f2", "sdf"),
+            ("f2", "sdg"),
+            ("f3", "sdj"),
+            ("f3", "sdi"),
+            ("f1", "sdb1"),
+            ("f1", "sdc1"),
+            ("f1", "dm-3"),
+        ] {
+            t.dir(&format!("/sys/fs/btrfs/{id}/devices/{dev}"));
+        }
+        // On one device.
+        t.dir("/sys/fs/btrfs/f4/devices/sda2")
+            .symlink("/sys/fs/bcachefs/b2/dev-0/block", "../../../../block/sdh");
+        for (folder, dev) in [("dev-0", "sde1"), ("dev-1", "sdd1"), ("internal", "sdx1")] {
+            t.symlink(
+                &format!("/sys/fs/bcachefs/b1/{folder}/block"),
+                &format!("../../../../block/{}/{dev}", &dev[..3]),
+            );
+        }
+        // A device that is away has no `block`.
+        t.dir("/sys/fs/bcachefs/b1/dev-2");
+        assert_eq!(
+            members(&t.p("/sys/fs")),
+            [
+                vec!["dm-3", "sdb1", "sdc1"],
+                vec!["sdf", "sdg"],
+                vec!["sdi", "sdj"],
+                vec!["sdd1", "sde1"],
+            ]
+        );
+    }
+
+    // ---- disks ----
+
+    /// Adds whole disk NAME, with a `device`, to T: 4096 bytes, all zero.
+    fn whole_disk(t: &Tree, name: &str, devno: &str) {
+        t.disk(name, devno, &[0u8; 4096], 512)
+            .dir(&format!("/sys/block/{name}/device"));
+    }
+
+    /// `whole_disk`, whose driver gives it SERIAL.
+    fn disk_with_serial(t: &Tree, name: &str, devno: &str, serial: &str) {
+        whole_disk(t, name, devno);
+        t.file(
+            &format!("/sys/block/{name}/device/serial"),
+            format!("{serial}\n"),
+        );
+    }
+
+    /// What setup records for each of the disks NEEDED, of those that SYS has.
+    fn recorded(sys: &Sys, needed: &[&str]) -> Vec<String> {
+        let needed: Vec<(String, String)> = needed
+            .iter()
+            .map(|d| (d.to_string(), "/ is on it".to_string()))
+            .collect();
+        recorded_of(disks(sys, BTreeSet::new()), &needed)
+    }
+
+    /// What setup records for the disks NEEDED (with why), of DISKS.
+    fn recorded_of(disks: BTreeMap<String, Disk>, needed: &[(String, String)]) -> Vec<String> {
+        let facts = Facts {
+            disks,
+            ..Facts::default()
+        };
+        let surveyed = survey(&facts, needed, None);
+        surveyed.iter().map(|d| record_id(d).0).collect()
+    }
+
+    /// The disks bko-holt takes for `--only-disk` with each of IDS.
+    fn taken(sys: &Sys, ids: &[String]) -> Result<Vec<String>, String> {
+        choose_disks(sys, ids, &[]).map(|chosen| chosen.0)
+    }
+
+    #[test]
+    fn what_a_disk_is() {
+        // autorewritten
+        let t = Tree::new("bkob-marks");
+        for (i, name) in ["sda", "mmcblk0", "mmcblk1"].iter().enumerate() {
+            whole_disk(&t, name, &format!("8:{i}"));
+            // Only an mmcblk's says that it is an SD card.
+            t.file(&format!("/sys/block/{name}/device/type"), "SD\n");
+        }
+        t.file("/sys/block/sda/removable", "1\n")
+            .file("/sys/block/sda/device/model", "  My Disk 2  \n")
+            .file("/sys/block/mmcblk1/device/type", "MMC\n")
+            .file("/sys/block/mmcblk1/device/model", " \n")
+            // More bytes than a u64 holds.  In a folder of its own, where
+            // bko-holt, whose multiplication would overflow, doesn't look.
+            .file("/sys/block/odd/sdc/size", format!("{}\n", u64::MAX))
+            // On USB, as its folder's path says.
+            .file("/sys/devices/pci/usb1/1-1/sdb/size", "no number\n")
+            .symlink("/sys/block/sdb", "../devices/pci/usb1/1-1/sdb");
+        let disks = disks(&machine(&t), strings(&["sdb", "gone", "odd/sdc"]));
+        let shown: Vec<_> = disks
+            .iter()
+            .map(|(name, d)| {
+                let model = d.model.as_deref();
+                (&**name, d.removable, d.usb, d.sd, model, d.size_bytes)
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                // Name, removable, USB, SD, model, bytes.
+                ("gone", false, false, false, None, 0),
+                ("mmcblk0", false, false, true, None, 4096),
+                ("mmcblk1", false, false, false, None, 4096),
+                ("odd/sdc", false, false, false, None, u64::MAX),
+                ("sda", true, false, false, Some("My Disk 2"), 4096),
+                ("sdb", false, true, false, None, 0),
+            ]
+        );
+    }
+
+    /// A whole disk without a `device` (a RAM disk, an nbd) is there only
+    /// when it is used.
+    #[test]
+    fn disks_used_and_others() {
+        // autorewritten
+        let t = Tree::new("bkob-used");
+        whole_disk(&t, "sda", "8:0");
+        for (name, devno) in [("nbd0", "43:0"), ("nbd1", "43:1")] {
+            t.disk(name, devno, &[0u8; 4096], 512);
+        }
+        let names = |used: &[&str]| -> Vec<String> {
+            let disks = disks(&machine(&t), strings(used));
+            disks.into_keys().collect()
+        };
+        assert_eq!(names(&[]), ["sda"]);
+        assert_eq!(names(&["nbd1", "sda"]), ["nbd1", "sda"]);
     }
 
     /// Each serial bko-holt reads: a virtio disk's own, udev's for a SATA
@@ -650,49 +768,42 @@ mod tests {
     /// after the driver's when it gives one.
     #[test]
     fn serials_as_only_disk_takes_them() {
+        // autorewritten
         let t = Tree::new("bkob-serials");
-        let udev = |n: &str| format!("/run/udev/data/b{n}");
-        for (d, devno) in [
-            ("vda", "254:0"),
-            ("sda", "8:0"),
-            ("sdb", "8:16"),
-            ("sdc", "8:32"),
-        ] {
-            t.disk(d, devno, &[0u8; 4096], 512)
-                .dir(&format!("/sys/block/{d}/device"));
-        }
+        whole_disk(&t, "vda", "254:0");
+        whole_disk(&t, "sda", "8:0");
+        disk_with_serial(&t, "sdb", "8:16", " Z1Z0ABCD ");
+        whole_disk(&t, "sdc", "8:32");
         t.file("/sys/block/vda/serial", "BKO-SYS\n")
-            .file(&udev("254:0"), "E:ID_SERIAL=BKO-SYS\n")
+            .file("/run/udev/data/b254:0", "E:ID_SERIAL=BKO-SYS\n")
             .file(
-                &udev("8:0"),
+                "/run/udev/data/b8:0",
                 "E:ID_SERIAL=WDC_WD10_WD-1234\nE:ID_SERIAL_SHORT=WD-1234\n",
             )
-            .file("/sys/block/sdb/device/serial", " Z1Z0ABCD \n")
             .file(
-                &udev("8:16"),
+                "/run/udev/data/b8:16",
                 "E:ID_SERIAL=35000c500a1b2c3d4\nE:ID_SERIAL_SHORT=5000c500a1b2c3d4\n",
             );
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let used = ["vda", "sda", "sdb", "sdc"].map(str::to_string).into();
-        let d = disks(&sys, used);
-        let of = |n: &str| (d[n].serial.clone().unwrap_or_default(), d[n].serials());
-        assert_eq!(of("vda"), ("BKO-SYS".into(), v(&["BKO-SYS"])));
-        assert_eq!(
-            of("sda"),
-            ("WD-1234".into(), v(&["WD-1234", "WDC_WD10_WD-1234"]))
-        );
-        assert_eq!(
-            of("sdb"),
+        let sys = machine(&t);
+        let disks = disks(&sys, strings(&["vda", "sda", "sdb", "sdc"]));
+        for (name, serials) in [
+            ("vda", &["BKO-SYS"][..]),
+            ("sda", &["WD-1234", "WDC_WD10_WD-1234"]),
             (
-                "Z1Z0ABCD".into(),
-                v(&["Z1Z0ABCD", "5000c500a1b2c3d4", "35000c500a1b2c3d4"])
-            )
-        );
-        assert_eq!(of("sdc"), (String::new(), v(&[])));
-        for (name, x) in &d {
-            for s in x.serials().chunks(1) {
-                let taken = bko_holt::report::choose_disks(&sys, s, &[]);
-                assert_eq!(taken.unwrap().0, [name.as_str()], "{s:?}");
+                "sdb",
+                &["Z1Z0ABCD", "5000c500a1b2c3d4", "35000c500a1b2c3d4"],
+            ),
+            ("sdc", &[]),
+        ] {
+            let disk = &disks[name];
+            assert_eq!(disk.serial.as_deref(), serials.first().copied(), "{name}");
+            assert_eq!(disk.serials(), serials, "{name}");
+            for serial in serials {
+                assert_eq!(
+                    taken(&sys, &[serial.to_string()]),
+                    Ok(strings(&[name])),
+                    "{name}: {serial}"
+                );
             }
         }
     }
@@ -704,8 +815,9 @@ mod tests {
     /// partition are no other disk.
     #[test]
     fn serials_two_disks_have() {
+        // autorewritten
         let t = Tree::new("bkob-twins");
-        for (i, (d, serial)) in [
+        for (i, (name, serial)) in [
             ("nvme0n1", "NV0"),
             ("nvme0n2", "NV0"),
             ("nvme1n1", "NV1"),
@@ -718,39 +830,15 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            t.disk(d, &format!("259:{i}"), &[0u8; 4096], 512).file(
-                &format!("/sys/block/{d}/device/serial"),
-                format!("{serial}\n"),
-            );
+            disk_with_serial(&t, name, &format!("259:{i}"), serial);
         }
         t.file("/sys/block/nvme1c1n1/hidden", "1\n");
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let f = Facts {
-            disks: disks(&sys, BTreeSet::new()),
-            ..Facts::default()
-        };
-        let needed: Vec<(String, String)> =
-            ["mmcblk0", "nvme0n1", "nvme0n2", "nvme1n1", "sda", "sdb"]
-                .map(|d| (d.to_string(), "/ is on it".to_string()))
-                .into();
-        let ids: Vec<String> = survey(&f, &needed, None)
-            .iter()
-            .map(|d| record_id(d).0)
-            .collect();
-        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]).map(|c| c.0);
-        assert_eq!(
-            taken,
-            Ok(v(&[
-                "mmcblk0",
-                "nvme0n1",
-                "nvme0n2",
-                "nvme1n1",
-                "sda",
-                "sdb",
-                "mmcblk0boot0"
-            ]))
-        );
+        let sys = machine(&t);
+        let mut names = vec!["mmcblk0", "nvme0n1", "nvme0n2", "nvme1n1", "sda", "sdb"];
+        let ids = recorded(&sys, &names);
         assert_eq!(ids, ["0x1234", "nvme0n1", "nvme0n2", "NV1", "sda", "sdb"]);
+        names.push("mmcblk0boot0");
+        assert_eq!(taken(&sys, &ids), Ok(strings(&names)));
     }
 
     /// An `NVMe` drive's namespaces share its serial, but udev 257 gives
@@ -758,80 +846,56 @@ mod tests {
     /// finds each namespace by it when the drives have changed names.
     #[test]
     fn namespaces_by_a_serial_of_their_own() {
-        let machine = |first: &str, second: &str| {
+        // autorewritten
+        let drives = |first: &str, second: &str| {
             let t = Tree::new("bkob-namespaces");
-            for (i, (d, drive, ns)) in [
-                (format!("{first}n1"), "NV0", 1),
-                (format!("{first}n2"), "NV0", 2),
-                (format!("{second}n1"), "NV1", 1),
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, (controller, drive, namespace)) in
+                [(first, "NV0", 1), (first, "NV0", 2), (second, "NV1", 1)]
+                    .into_iter()
+                    .enumerate()
             {
-                t.disk(&d, &format!("259:{i}"), &[0u8; 4096], 512)
-                    .file(
-                        &format!("/sys/block/{d}/device/serial"),
-                        format!("{drive}\n"),
-                    )
-                    .file(
-                        &format!("/run/udev/data/b259:{i}"),
-                        format!("E:ID_SERIAL_SHORT={drive}\nE:ID_SERIAL=Disk_{drive}_{ns}\n"),
-                    );
+                let devno = format!("259:{i}");
+                disk_with_serial(&t, &format!("{controller}n{namespace}"), &devno, drive);
+                t.file(
+                    &format!("/run/udev/data/b{devno}"),
+                    format!("E:ID_SERIAL_SHORT={drive}\nE:ID_SERIAL=Disk_{drive}_{namespace}\n"),
+                );
             }
-            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-            (t, sys)
+            t
         };
-        let (_before, sys) = machine("nvme0", "nvme1");
-        let f = Facts {
-            disks: disks(&sys, BTreeSet::new()),
-            ..Facts::default()
-        };
-        let needed: Vec<(String, String)> = ["nvme0n1", "nvme0n2"]
-            .map(|d| (d.to_string(), "/ is on it".to_string()))
-            .into();
-        let ids: Vec<String> = survey(&f, &needed, None)
-            .iter()
-            .map(|d| record_id(d).0)
-            .collect();
+        let before = drives("nvme0", "nvme1");
+        let ids = recorded(&machine(&before), &["nvme0n1", "nvme0n2"]);
         assert_eq!(ids, ["Disk_NV0_1", "Disk_NV0_2"]);
-        let (_after, sys) = machine("nvme1", "nvme0");
-        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]).map(|c| c.0);
-        assert_eq!(taken, Ok(v(&["nvme1n1", "nvme1n2"])));
+        let after = drives("nvme1", "nvme0");
+        assert_eq!(
+            taken(&machine(&after), &ids),
+            Ok(strings(&["nvme1n1", "nvme1n2"]))
+        );
     }
 
     /// A serial with a space in it (a virtual disk's, given by hand), a ','
     /// or a '/' is recorded too: `--only-disk` takes it.
     #[test]
     fn serials_with_a_space() {
+        // autorewritten
         let t = Tree::new("bkob-space");
-        for (d, devno, serial) in [("vda", "254:0", "MY DISK 1"), ("vdb", "254:16", "A/1,2")] {
-            t.disk(d, devno, &[0u8; 4096], 512)
-                .dir(&format!("/sys/block/{d}/device"))
-                .file(&format!("/sys/block/{d}/serial"), format!("{serial}\n"));
+        for (name, devno, serial) in [("vda", "254:0", "MY DISK 1"), ("vdb", "254:16", "A/1,2")] {
+            whole_disk(&t, name, devno);
+            t.file(&format!("/sys/block/{name}/serial"), format!("{serial}\n"));
         }
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        let f = Facts {
-            disks: disks(&sys, BTreeSet::new()),
-            ..Facts::default()
-        };
-        let needed: Vec<(String, String)> = ["vda", "vdb"]
-            .map(|d| (d.to_string(), "/ is on it".to_string()))
-            .into();
-        let ids: Vec<String> = survey(&f, &needed, None)
-            .iter()
-            .map(|d| record_id(d).0)
-            .collect();
+        let sys = machine(&t);
+        let ids = recorded(&sys, &["vda", "vdb"]);
         assert_eq!(ids, ["MY DISK 1", "A/1,2"]);
-        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]).map(|c| c.0);
-        assert_eq!(taken, Ok(v(&["vda", "vdb"])));
+        assert_eq!(taken(&sys, &ids), Ok(strings(&["vda", "vdb"])));
     }
 
     /// A whole disk that is a PV of volume group vg0: its label, and the
     /// group's metadata in one area at 4096.
     fn pv() -> Vec<u8> {
+        // autorewritten
         let vg = b"vg0 {\nid = \"Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv\"\nseqno = 2\n}\n";
-        let mut b = vec![0u8; 1 << 20];
-        let mut put = |at: usize, d: &[u8]| b[at..at + d.len()].copy_from_slice(d);
+        let mut image = vec![0u8; 1 << 20];
+        let mut put = |at: usize, d: &[u8]| image[at..at + d.len()].copy_from_slice(d);
         put(512, b"LABELONE");
         put(512 + 20, &32u32.to_le_bytes());
         put(512 + 24, b"LVM2 001Hc7n2maaaabbbbccccddddeeeeffffff");
@@ -842,7 +906,7 @@ mod tests {
         put(4096 + 40, &512u64.to_le_bytes());
         put(4096 + 48, &(vg.len() as u64).to_le_bytes());
         put(4096 + 512, vg);
-        b
+        image
     }
 
     /// A whole disk just added to the system's volume group (`vgextend vg0
@@ -851,15 +915,16 @@ mod tests {
     /// records it; a plain empty disk (sdc) it doesn't.
     #[test]
     fn a_disk_nothing_leads_to() {
+        // autorewritten
         let t = Tree::new("bkob-vgextend");
-        for (d, devno, image) in [
+        for (name, devno, image) in [
             ("sda", "8:0", pv()),
             ("sdb", "8:16", pv()),
             ("sdc", "8:32", vec![0u8; 4096]),
         ] {
-            t.disk(d, devno, &image, 512).file(
-                &format!("/sys/block/{d}/device/serial"),
-                format!("SN-{d}\n"),
+            t.disk(name, devno, &image, 512).file(
+                &format!("/sys/block/{name}/device/serial"),
+                format!("SN-{name}\n"),
             );
         }
         t.disk("dm-0", "253:0", &[0u8; 4096], 512)
@@ -872,34 +937,312 @@ mod tests {
                 "/proc/self/mountinfo",
                 "26 1 253:0 / / rw - ext4 /dev/mapper/vg0-root rw\n",
             );
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let sys = machine(&t);
         // The mount leads to sda alone.
-        let f = Facts {
-            disks: disks(&sys, ["sda".to_string()].into()),
-            ..Facts::default()
-        };
-        let all: Vec<String> = f.disks.keys().cloned().collect();
-        let needed = bko_holt::report::needed_by_system(&sys, &all, true);
-        let ids: Vec<String> = survey(&f, &needed, None)
-            .iter()
-            .map(|d| record_id(d).0)
-            .collect();
+        let disks = disks(&sys, strings(&["sda"]));
+        let all: Vec<String> = disks.keys().cloned().collect();
+        let ids = recorded_of(disks, &needed_by_system(&sys, &all, true));
         assert_eq!(ids, ["SN-sda", "SN-sdb"]);
-        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]);
-        assert_eq!(taken.unwrap().0, ["sda", "sdb"]);
-        let short = bko_holt::report::choose_disks(&sys, &ids[..1], &[]);
-        assert!(short.unwrap_err().contains("--only-disk leaves out sdb"));
+        assert_eq!(taken(&sys, &ids), Ok(strings(&["sda", "sdb"])));
+        let refused = taken(&sys, &ids[..1]).unwrap_err();
+        assert!(refused.contains("--only-disk leaves out sdb"), "{refused}");
     }
 
-    /// On this machine: every disk under its root device is a whole disk.
+    // ---- tables ----
+
+    /// The pools of OUT, a line each: `NAME: VDEV VDEV`.
+    fn pools_of(out: &str) -> Vec<String> {
+        parse_zpool_list(out)
+            .iter()
+            .map(|(pool, vdevs)| format!("{pool}: {}", vdevs.join(" ")))
+            .collect()
+    }
+
+    #[test]
+    fn zpool_list() {
+        // autorewritten
+        let out = "rpool\t15G\t2G\t13G\t-\t-\t1%\t13%\t1.00x\tONLINE\t-\n\
+                   \t/dev/vda2\t15G\t2G\t13G\t-\t-\t1%\t13%\t-\tONLINE\n\
+                   tank\t1T\t1G\t1T\t-\t-\t0%\t0%\t1.00x\tONLINE\t-\n\
+                   \tmirror-0\t1T\t1G\t1T\t-\t-\t0%\t0%\t-\tONLINE\n\
+                   \t/dev/sdb1\t-\t-\t-\t-\t-\t-\t-\t-\tONLINE\n\
+                   \t/dev/sdc1\t-\t-\t-\t-\t-\t-\t-\t-\tONLINE\n\
+                   logs\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+                   \t/dev/sdd1\t-\t-\t-\t-\t-\t-\t-\t-\tONLINE\n";
+        assert_eq!(
+            pools_of(out),
+            ["rpool: /dev/vda2", "tank: /dev/sdb1 /dev/sdc1 /dev/sdd1"]
+        );
+    }
+
+    #[test]
+    fn zpool_list_line_by_line() {
+        // autorewritten
+        for class in ["logs", "cache", "spares", "special", "dedup"] {
+            let of_a_pool = format!("tank\n\t/dev/sda\n{class}\t-\n\t/dev/sdb\n");
+            assert_eq!(pools_of(&of_a_pool), ["tank: /dev/sda /dev/sdb"]);
+            // The first line is always a pool's, whatever its name.
+            let pool = format!("{class}\t1T\n\t/dev/sda\n");
+            assert_eq!(pools_of(&pool), [format!("{class}: /dev/sda")]);
+        }
+        for (out, pools) in [
+            ("", &[][..]),
+            ("tank\t1T\n", &["tank: "]),
+            ("tank\n\n\t\t\n\t\t/dev/sda\t-\n", &["tank: /dev/sda"]),
+            ("tank\r\n\t/dev/sda\r\n", &["tank: /dev/sda"]),
+            (
+                "tank\n\t/dev/sda\ntank\n\t/dev/sdb\n",
+                &["tank: /dev/sda /dev/sdb"],
+            ),
+            // Names that are no device's, and lines of no pool.
+            ("tank\n\t/var/disk.img\n\tsdb\n  mirror-0\n", &["tank: "]),
+            ("\tlogs\n\t/dev/sda\ntank\n", &["tank: "]),
+            (
+                "b pool\n\t/dev/sdb\na\n\t/dev/sda\n",
+                &["a: /dev/sda", "b pool: /dev/sdb"],
+            ),
+        ] {
+            assert_eq!(pools_of(out), pools, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn guids() {
+        let out = "rpool\t9874510984736574123\nmy tank\t 77 \r\nno guid\n";
+        let guids = [("my tank", "77"), ("rpool", "9874510984736574123")];
+        let guids = guids.map(|(pool, guid)| (pool.to_string(), guid.to_string()));
+        assert_eq!(parse_guids(out), guids.into());
+    }
+
+    #[test]
+    fn fstabs() {
+        // autorewritten
+        let t = Tree::new("bkob-fstab");
+        let p = t.p("/etc/fstab");
+        assert_eq!(fstab(&p).unwrap().len(), 0);
+        // A comment and a mount point in Latin-1.
+        t.file(
+            "/etc/fstab",
+            b"# Datentr\xe4ger\nUUID=a /data ext4 defaults 0 2\nUUID=b /mnt/caf\xe9 ext4 nofail 0 2\n",
+        );
+        let entries = fstab(&p).unwrap();
+        let shown: Vec<_> = entries.iter().map(|e| (&*e.spec, &*e.file)).collect();
+        assert_eq!(shown, [("UUID=a", "/data"), ("UUID=b", "/mnt/caf\u{fffd}")]);
+        // There, and not to be read: a folder.
+        let why = std::fs::read(t.root()).unwrap_err();
+        assert_eq!(
+            fstab(t.root()).unwrap_err(),
+            format!("{}: {why}", t.root().display())
+        );
+    }
+
+    // ---- gather ----
+
+    /// QA 43's machine, placed: file systems on devices that sysfs has no
+    /// disk under.  `my tank` is on vdb1, and three of them on its volumes.
+    fn placed() -> Facts {
+        // autorewritten
+        let t = Tree::new("bkob-placed");
+        for disk in ["vda", "vdb", "vdc"] {
+            real_disk(&t, &format!("pci/{disk}"));
+            partition(&t, &format!("pci/{disk}/{disk}1"));
+        }
+        for alone in ["zd0", "zd16", "zd32", "zd48", "nbd0", "loop0", "zram0"] {
+            stacked(&t, alone, &[]);
+        }
+        partition(&t, "virtual/zd16/zd16p1");
+        stacked(&t, "dm-0", &["zd0"]);
+        stacked(&t, "dm-1", &["loop0"]);
+        stacked(&t, "md0", &["nbd0", "vda1", "vdc1"]);
+        for (link, node) in [
+            ("my+tank/vol", "zd0"),
+            ("my+tank/a/vm", "zd16"),
+            ("my+tank/a/vm-part1", "zd16p1"),
+            ("no+vdevs/vol", "zd32"),
+            ("not+listed/vol", "zd48"),
+        ] {
+            let node = format!("/dev/{node}");
+            t.file(&node, "")
+                .symlink(&format!("/dev/zvol/{link}"), t.p(&node).to_str().unwrap());
+        }
+        let info = "30 1 254:1 / / rw - ext4 /dev/vda1 rw\n\
+                    31 30 230:0 / /srv rw - ext4 /dev/zvol/my+tank/vol rw\n\
+                    32 30 230:17 / /vm rw - ext4 /dev/zd16p1 rw\n\
+                    33 30 253:0 / /private rw - ext4 /dev/mapper/private rw\n\
+                    34 30 43:0 / /far rw - xfs /dev/nbd0 rw\n\
+                    35 30 7:0 / /img rw - ext4 /dev/loop0 rw\n\
+                    36 30 253:1 / /img2 rw - ext4 /dev/mapper/img2 rw\n\
+                    37 30 252:0 / /fast rw - ext4 /dev/zram0 rw\n";
+        let resolve = [
+            ("254:1", "vda1"),
+            ("230:0", "zd0"),
+            ("230:17", "zd16p1"),
+            ("253:0", "dm-0"),
+            ("43:0", "nbd0"),
+            ("7:0", "loop0"),
+            ("253:1", "dm-1"),
+            ("252:0", "zram0"),
+            ("LABEL=half-far", "md0"),
+            ("LABEL=no-vdevs", "zd32"),
+            ("LABEL=not-listed", "zd48"),
+        ];
+        let mut f = Facts {
+            mounts: bko_holt::mounts::parse_mountinfo(info),
+            resolve: resolve.map(|(name, k)| (name.into(), k.into())).into(),
+            pools: [
+                ("my tank".into(), strings(&["vdb1"])),
+                ("no vdevs".into(), Vec::new()),
+            ]
+            .into(),
+            pool_guids: [("my tank".into(), "77".into())].into(),
+            members: [("vdc1".into(), strings(&["vdc1", "vdz1"]))].into(),
+            ..Facts::default()
+        };
+        place(&mut f, &machine(&t), &volumes(&t.p("/dev/zvol")));
+        f
+    }
+
+    /// What `others::check` says and refuses of F: setup recorded the disks
+    /// RECORDED, and left out LEFT.
+    fn check(f: &Facts, recorded: &[&str], left: &[LeftOut]) -> (Vec<String>, Vec<String>) {
+        let setup = Setup {
+            left_out: left,
+            target_uuid: None,
+        };
+        others::check(&strings(recorded), &setup, f)
+    }
+
+    #[test]
+    fn disks_under_each_device() {
+        // autorewritten
+        let f = placed();
+        let disks_of = [
+            ("dm-0", &["vdb"][..]),
+            ("dm-1", &[]),
+            ("loop0", &[]),
+            ("md0", &["vda", "vdc"]),
+            ("nbd0", &[]),
+            ("vda1", &["vda"]),
+            ("vdb1", &["vdb"]),
+            ("vdc1", &["vdc"]),
+            ("zd0", &["vdb"]),
+            ("zd16p1", &["vdb"]),
+            ("zd32", &[]),
+            ("zd48", &[]),
+            ("zram0", &[]),
+        ];
+        let disks_of = disks_of.map(|(k, on)| (k.to_string(), strings(on)));
+        assert_eq!(f.disks_of, disks_of.into());
+        // A volume of a pool whose vdevs aren't known is on no disk either.
+        assert_eq!(f.elsewhere, strings(&["nbd0", "zd32", "zd48"]));
+        let on_volumes = ["dm-0", "zd0", "zd16p1"];
+        let volume_pools = on_volumes.map(|k| (k.to_string(), strings(&["my tank"])));
+        assert_eq!(f.volume_pools, volume_pools.into());
+        let disks: Vec<&String> = f.disks.keys().collect();
+        assert_eq!(disks, ["vda", "vdb", "vdc"]);
+    }
+
+    /// A file system on a ZFS volume is judged as one on its pool's disk; one
+    /// on a network block device is said.  One in a file or in memory is
+    /// neither.
+    #[test]
+    fn on_no_disk_of_sysfs() {
+        // autorewritten
+        let f = placed();
+        let (said, refused) = check(&f, &["vda"], &[]);
+        let why = "is on vdb, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out";
+        assert_eq!(
+            refused,
+            [
+                format!("/srv (ext4 /dev/zvol/my+tank/vol) {why}"),
+                format!("/vm (ext4 /dev/zd16p1) {why}"),
+                format!("/private (ext4 /dev/mapper/private) {why}"),
+            ]
+        );
+        let far = "/far (xfs /dev/nbd0) is on no disk of this machine: not in the backup";
+        assert_eq!(said, [far]);
+        // With the pool's disk recorded, what is on its volumes is the
+        // coverage check's.
+        let (said, refused) = check(&f, &["vda", "vdb"], &[]);
+        assert_eq!(refused, Vec::<String>::new());
+        assert_eq!(said, [far]);
+    }
+
+    /// What is on the volumes of a pool that setup left out (one from before
+    /// it knew of volumes too) is left out with it.
+    #[test]
+    fn on_a_left_out_pool() {
+        // autorewritten
+        let f = placed();
+        for id in [
+            LeftOutId::Dataset("my tank".into()),
+            LeftOutId::Pool {
+                name: "my tank".into(),
+                guid: "77".into(),
+            },
+        ] {
+            let (said, refused) = check(&f, &["vda"], &[LeftOut { id, path: None }]);
+            assert_eq!(refused, Vec::<String>::new());
+            for at in ["/srv", "/vm", "/private"] {
+                let left_out =
+                    |l: &String| l.starts_with(at) && l.contains(" on vdb: left out by setup");
+                assert!(said.iter().any(left_out), "{at}: {said:?}");
+            }
+        }
+    }
+
+    /// On this machine, if its facts can be gathered: each device is placed on
+    /// whole disks that are described, and the root file system's is known by
+    /// all its names.  Only the root's is looked up again: others may come and
+    /// go meanwhile.
     #[test]
     fn this_machine() {
-        let Ok(f) = gather() else {
+        // autorewritten
+        let f = match gather() {
+            Ok(f) => f,
+            Err(e) => {
+                // As a user, `zpool` may be refused, and fstab too.
+                assert!(e.contains("zpool") || e.contains("/etc/fstab"), "{e}");
+                return;
+            }
+        };
+        let named = f.resolve.values().chain(f.pools.values().flatten());
+        for k in named.chain(f.members.keys()) {
+            assert!(f.disks_of.contains_key(k), "{k}");
+        }
+        for (k, disks) in &f.disks_of {
+            for d in disks {
+                assert!(Path::new("/sys/block").join(d).exists(), "{k}: {d}");
+                assert!(f.disks.contains_key(d), "{k}: {d}");
+            }
+        }
+        for uuid in f.uuid_of.values() {
+            for uuid in [uuid, &uuid.to_lowercase(), &uuid.to_uppercase()] {
+                assert!(f.resolve.contains_key(&format!("UUID={uuid}")), "{uuid}");
+            }
+        }
+        let Some(root) = f.mounts.iter().find(|m| m.target == "/") else {
             return;
         };
-        for (k, ds) in &f.disks_of {
-            for d in ds {
-                assert!(Path::new("/sys/block").join(d).exists(), "{k}: {d}");
+        let number = Path::new("/sys/dev/block").join(&root.devno);
+        assert_eq!(f.resolve.get(&root.devno), kname(&number).as_ref());
+        let device = kname(Path::new(first_device(&root.source)));
+        assert_eq!(f.resolve.get(&root.source), device.as_ref());
+        for (tag, folder) in [
+            ("UUID", "/dev/disk/by-uuid"),
+            ("LABEL", "/dev/disk/by-label"),
+            ("PARTUUID", "/dev/disk/by-partuuid"),
+            ("PARTLABEL", "/dev/disk/by-partlabel"),
+        ] {
+            for link in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                if device.is_some() && kname(&link.path()) == device {
+                    let name = udev_unescape(link.file_name().to_str().unwrap());
+                    let spec = format!("{tag}={name}");
+                    assert_eq!(f.resolve.get(&spec), device.as_ref(), "{spec}");
+                    if tag == "UUID" {
+                        assert_eq!(f.uuid_of.get(&f.resolve[&spec]), Some(&name));
+                    }
+                }
             }
         }
     }

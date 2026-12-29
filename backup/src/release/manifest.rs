@@ -5,7 +5,7 @@
 //! this program must be able to read the list that offers its successor.  A
 //! key given twice is one: two readers could each take another.
 
-use bko_holt::json::Value;
+use bko_holt::json::{self, Value};
 use std::collections::BTreeSet;
 
 /// What the list says it is: a file signed for another purpose is refused.
@@ -55,56 +55,61 @@ fn bad<T>(text: impl Into<String>) -> Result<T, Wrong> {
 ///
 /// It has another form, or breaks a rule.
 pub fn parse(bytes: &[u8]) -> Result<Manifest, Wrong> {
+    // autorewritten
     let Ok(text) = std::str::from_utf8(bytes) else {
         return bad("not text");
     };
-    let v = bko_holt::json::parse(text).map_err(|e| Wrong::Bad(format!("not JSON: {e}")))?;
+    let v = json::parse(text).map_err(|e| Wrong::Bad(format!("not JSON: {e}")))?;
     no_key_twice(&v)?;
     if v.get_str("format") != Some(FORMAT) {
         return bad(format!("its \"format\" isn't {FORMAT:?}"));
     }
+    // (Before all that follows, which another schema may well have changed.)
     match v.get_u64("schema") {
         Some(SCHEMA) => {}
         Some(n) => return Err(Wrong::Newer(n)),
         None => return bad("no \"schema\" number"),
     }
-    let list = |key: &str| match v.get_arr(key) {
-        Some(l) => Ok(l),
-        None => bad(format!("no {key:?} list")),
-    };
-    let entries = list("files")?;
-    if entries.is_empty() || entries.len() > FILES_MAX {
-        return bad(format!("{} files, not 1 to {FILES_MAX}", entries.len()));
-    }
-    let mut files: Vec<Entry> = Vec::new();
-    for e in entries {
-        let f = entry(e)?;
-        if files.iter().any(|o| o.name == f.name) {
-            return bad(format!("{} is there twice", f.name));
-        }
-        let what = |e: &Entry| [e.kind.clone(), e.platform.clone(), e.arch.clone()];
-        if files.iter().any(|o| what(o) == what(&f)) {
-            return bad(format!("two files are {}", what(&f).join(" ")));
-        }
-        files.push(f);
-    }
-    let mut no_image = Vec::new();
-    for a in list("no_image")? {
-        match a.as_str() {
-            Some(a) if is_word(a) => no_image.push(a.to_string()),
-            _ => return bad("\"no_image\" holds what isn't an architecture"),
-        }
-    }
+    // (Read in the order written here: of several faults, the first is the one told.)
     Ok(Manifest {
+        files: files(list(&v, "files")?)?,
+        no_image: no_image(list(&v, "no_image")?)?,
         number: number(&v, "number")?,
         version: field(&v, "version", |t| version(t).is_some())?,
         date: field(&v, "date", crate::state::is_time)?,
-        files,
-        no_image,
     })
 }
 
+/// V's list KEY.
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], Wrong> {
+    match v.get_arr(key) {
+        Some(items) => Ok(items),
+        None => bad(format!("no {key:?} list")),
+    }
+}
+
+/// The files in ITEMS: no two have the same name, or the same kind, platform and architecture.
+fn files(items: &[Value]) -> Result<Vec<Entry>, Wrong> {
+    // autorewritten
+    if !(1..=FILES_MAX).contains(&items.len()) {
+        return bad(format!("{} files, not 1 to {FILES_MAX}", items.len()));
+    }
+    let mut files: Vec<Entry> = Vec::with_capacity(items.len());
+    for item in items {
+        let new = entry(item)?;
+        if files.iter().any(|f| f.name == new.name) {
+            return bad(format!("{} is there twice", new.name));
+        }
+        if files.iter().any(|f| f.what() == new.what()) {
+            return bad(format!("two files are {}", new.what().join(" ")));
+        }
+        files.push(new);
+    }
+    Ok(files)
+}
+
 fn entry(v: &Value) -> Result<Entry, Wrong> {
+    // autoreviewed: original kept
     Ok(Entry {
         kind: field(v, "kind", is_word)?,
         platform: field(v, "platform", is_word)?,
@@ -115,6 +120,22 @@ fn entry(v: &Value) -> Result<Entry, Wrong> {
         sha256: field(v, "sha256", crate::rustic::parse::is_id)?,
         url: field(v, "url", is_url)?,
     })
+}
+
+impl Entry {
+    /// What the file is, and for which machines: one release has one such file.
+    fn what(&self) -> [&str; 3] {
+        [&self.kind, &self.platform, &self.arch]
+    }
+}
+
+/// The architectures in ITEMS.
+fn no_image(items: &[Value]) -> Result<Vec<String>, Wrong> {
+    let arch = |item: &Value| match item.as_str() {
+        Some(t) if is_word(t) => Ok(t.to_string()),
+        _ => bad("\"no_image\" holds what isn't an architecture"),
+    };
+    items.iter().map(arch).collect()
 }
 
 /// V's text KEY, when it is GOOD.

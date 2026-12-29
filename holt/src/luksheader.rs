@@ -625,29 +625,32 @@ fn regular_file_sha256(path: &str) -> std::io::Result<String> {
     crate::bytes::sha256_read(&mut f.take(HEADER_MAX))
 }
 
-/// Whether the file at P starts with LUKS's magic (`LUKS\xba\xbe`, either
-/// version's).
+/// What a LUKS header starts with, either version's.
+const FIRST_MAGIC: &[u8] = b"LUKS\xba\xbe";
+/// What the second copy of a LUKS2 header starts with.
+const SECOND_MAGIC: &[u8] = b"SKUL\xba\xbe";
+
+/// Whether the file at P starts with LUKS's magic (either version's).
 fn luks_magic(p: &std::path::Path) -> bool {
     use std::io::Read;
-    let mut magic = [0u8; 6];
+    let mut start = [0u8; 6];
     std::fs::File::open(p)
-        .and_then(|mut f| f.read_exact(&mut magic))
+        .and_then(|mut f| f.read_exact(&mut start))
         .is_ok()
-        && magic == *b"LUKS\xba\xbe"
+        && start == FIRST_MAGIC
 }
 
 /// The content (as the dump's, probe/luks.rs) of the LUKS2 header in the
 /// backup file at PATH, for a dump that couldn't read the device's own: of
-/// the copy luksHeaderRestore takes (libcryptsetup's `LUKS2_disk_hdr_read`,
-/// tried on 2.7.5 case by case, 2026-12-22).  That is the newer of the two
-/// that are whole and have every section; on a tie the first.  A second
-/// copy is looked for only where a whole first one ends, else at each size
-/// a header can have, the first found.  Should two such copies put the data
-/// elsewhere, neither is taken: what is cleared before the header goes on
-/// depends on it.  UUID is the one the dump has.  Err: why it can't be
-/// read.  PATH is `check_file`'s, already found to be the header the dump
-/// kept.
+/// the copy luksHeaderRestore takes (`copy_taken`).  UUID is the one the
+/// dump has.  PATH is `check_file`'s, already found to be the header the
+/// dump kept.
+///
+/// # Errors
+///
+/// Why it can't be read.
 pub(crate) fn read_kept(path: &str, uuid: Option<&str>) -> Result<Value, String> {
+    // autorewritten
     use std::io::Read;
     let mut b = Vec::new();
     // Both copies, of 4 MiB at most each.
@@ -655,94 +658,104 @@ pub(crate) fn read_kept(path: &str, uuid: Option<&str>) -> Result<Value, String>
         .and_then(|f| f.take(8 << 20).read_to_end(&mut b))
         .map_err(|e| format!("{path}: {e}"))?;
     // Without the first copy's magic it is no backup file to cryptsetup.
-    if !b.starts_with(b"LUKS\xba\xbe") {
+    if !b.starts_with(FIRST_MAGIC) {
         return Err("its file doesn't start as a LUKS header does".into());
     }
-    let first = header_copy(&b, 0);
-    let second = match first {
-        Some(c) => header_copy(&b, c.len()),
-        None => (14..=22).find_map(|n| header_copy(&b, 1_usize << n)),
-    };
-    let offsets = |c: &Value| -> Vec<Option<String>> {
-        c.get("segments")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|g| g.get_str("offset").map(str::to_string))
-            .collect()
-    };
-    let c = match (first.and_then(copy_content), second.and_then(copy_content)) {
-        (Some(x), Some(y)) => {
-            if offsets(&x) != offsets(&y) {
-                return Err("the two copies of the header in its file put its data at different places".into());
-            }
-            let seq = |c: &Value| c.get("sequence_id").and_then(Value::as_u64);
-            if seq(&y) > seq(&x) { y } else { x }
-        }
-        (Some(c), None) | (None, Some(c)) => c,
-        (None, None) => {
-            return Err("neither copy of the header in its file can be read".into());
-        }
-    };
-    if uuid.is_none() || c.get_str("uuid") != uuid {
+    let content = copy_taken(&b)?;
+    if uuid.is_none() || content.get_str("uuid") != uuid {
         return Err("the header in its file has another UUID".into());
     }
     // Where every segment starts is what this is read for.
-    let known = |o: &Option<String>| {
-        o.as_ref()
+    let whole_sectors = |offset: Option<&str>| {
+        offset
             .and_then(|o| o.parse::<u64>().ok())
             .is_some_and(|o| o % 512 == 0)
     };
-    if !offsets(&c).iter().all(known) {
+    if !data_offsets(&content).into_iter().all(whole_sectors) {
         return Err("the header in its file doesn't say where its data starts".into());
     }
-    Ok(c)
+    Ok(content)
+}
+
+/// The content of the copy luksHeaderRestore takes of the two in B, a header
+/// backup (libcryptsetup's `LUKS2_disk_hdr_read`, tried on 2.7.5 case by
+/// case, 2026-12-22): the newer of those that are whole and have every
+/// section; on a tie the first.
+fn copy_taken(b: &[u8]) -> Result<Value, String> {
+    // autorewritten
+    let first = header_copy(b, 0);
+    // The second is looked for only where a whole first one ends, else at
+    // each size a header can have (16 KiB to 4 MiB), the first found.
+    let second = match first {
+        Some(copy) => header_copy(b, copy.len()),
+        None => (14..=22).find_map(|n| header_copy(b, 1_usize << n)),
+    };
+    let sequence = |c: &Value| c.get_u64("sequence_id");
+    match (first.and_then(copy_content), second.and_then(copy_content)) {
+        // cryptsetup would take one, load neither: what is cleared before
+        // the header goes on depends on where its data is.
+        (Some(x), Some(y)) if data_offsets(&x) != data_offsets(&y) => {
+            Err("the two copies of the header in its file put its data at different places".into())
+        }
+        (Some(x), Some(y)) => Ok(if sequence(&y) > sequence(&x) { y } else { x }),
+        (Some(c), None) | (None, Some(c)) => Ok(c),
+        (None, None) => Err("neither copy of the header in its file can be read".into()),
+    }
+}
+
+/// Where each segment of a header's content C starts, as it says.
+fn data_offsets(c: &Value) -> Vec<Option<&str>> {
+    c.arr_at(&["segments"])
+        .iter()
+        .map(|segment| segment.get_str("offset"))
+        .collect()
 }
 
 /// The content of the whole COPY of a header (`header_copy`), None when
 /// cryptsetup wouldn't take its metadata: not JSON, or a section missing (or
 /// no segment, or no digest).
 pub(crate) fn copy_content(copy: &[u8]) -> Option<Value> {
+    // autorewritten
     let json = crate::json::parse(&crate::bytes::cstr(copy.get(4096..)?)).ok()?;
-    let entries = |k: &str| match json.get(k) {
-        Some(Value::Obj(kv)) => Some(kv.len()),
-        _ => None,
-    };
-    for k in ["keyslots", "tokens", "config"] {
-        entries(k)?;
+    let entries = |section: &str| json.get(section)?.as_object().map(Vec::len);
+    for section in ["keyslots", "tokens", "config"] {
+        entries(section)?;
     }
     if entries("segments")? == 0 || entries("digests")? == 0 {
         return None;
     }
-    let mut img = b"LUKS\xba\xbe".to_vec();
-    img.extend_from_slice(copy.get(6..)?);
-    img.extend_from_slice(b"SKUL\xba\xbe");
-    let c = crate::probe::luks::probe(&crate::bytes::MemSource(img))?.to_json();
-    c.get("json_error").is_none().then_some(c)
+    // The probe reads a first copy, and looks for a second one's magic after
+    // it: COPY, whichever it is, is shown as such.
+    let shown = [FIRST_MAGIC, copy.get(6..)?, SECOND_MAGIC].concat();
+    let content = crate::probe::luks::probe(&crate::bytes::MemSource(shown))?.to_json();
+    content.get("json_error").is_none().then_some(content)
 }
 
 /// The copy of a LUKS2 header at AT of B, its binary header and JSON area,
 /// when it is whole: its magic, version, size and own offset, and its
 /// SHA-256 (cryptsetup's only choice unless told another) right.
 pub(crate) fn header_copy(b: &[u8], at: usize) -> Option<&[u8]> {
-    use crate::bytes::{be16, be64, sub};
+    // autorewritten
+    use crate::bytes::{be16, be64, cstr, sha256, sub};
     let h = b.get(at..)?;
-    let magic: &[u8] = if at == 0 { b"LUKS\xba\xbe" } else { b"SKUL\xba\xbe" };
+    let magic = if at == 0 { FIRST_MAGIC } else { SECOND_MAGIC };
     let size = usize::try_from(be64(h, 8)).ok()?;
-    if sub(h, 0, 6) != magic
-        || be16(h, 6) != 2
-        || !(16 << 10..=4 << 20).contains(&size)
-        || (at != 0 && size != at)
-        || usize::try_from(be64(h, 256)).ok()? != at
-        || crate::bytes::cstr(sub(h, 72, 32)) != "sha256"
-    {
+    let own_offset = usize::try_from(be64(h, 256)).ok()?;
+    let plausible = sub(h, 0, 6) == magic
+        && be16(h, 6) == 2
+        && (16 << 10..=4 << 20).contains(&size)
+        // The second copy is as far in as the first is long.
+        && (at == 0 || size == at)
+        && own_offset == at
+        && cstr(sub(h, 72, 32)) == "sha256";
+    if !plausible {
         return None;
     }
     let copy = h.get(..size)?;
     // The checksum is of the copy with its own field zero.
-    let mut sum = copy.to_vec();
-    sum.get_mut(448..512)?.fill(0);
-    (crate::bytes::sha256(&sum).as_slice() == sub(copy, 448, 32)).then_some(copy)
+    let mut summed = copy.to_vec();
+    summed.get_mut(448..512)?.fill(0);
+    (sha256(&summed).as_slice() == sub(copy, 448, 32)).then_some(copy)
 }
 
 #[cfg(test)]

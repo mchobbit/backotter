@@ -3,19 +3,25 @@
 //! disk's partition table onto DEVICE exactly, GUIDs, names and attributes
 //! included, the way parttable.rs reads it back: a GPT (protective MBR,
 //! primary and backup headers and entries) or an MBR with up to four
-//! primary partitions.  The source's MBR boot code (`boot_code.code_b64`)
-//! and the boot areas its partitions held (`boot_code.image_b64`: FreeBSD's
-//! freebsd-boot, MidnightBSD's mnbsd-boot) go back too, and so does each ESP
-//! the dump kept as its bytes (`esp_image`): its whole span is zeroed first (`zero_spans`), as
-//! the image holds only the source's non-zero runs (of a FAT, only in its
-//! metadata and allocated clusters: free ones come back zeros).  SIZE is DEVICE's size
-//! in bytes: a BSD's raw disk device doesn't seek to its end.
+//! primary partitions.  With it go back:
+//!   - the source's MBR boot code (`boot_code.code_b64`) and GRUB's
+//!     core.img in an MBR disk's gap (`boot_code.gap_b64`);
+//!   - the boot areas its partitions held (their `boot_code.image_b64`:
+//!     FreeBSD's freebsd-boot, MidnightBSD's mnbsd-boot);
+//!   - each ESP the dump kept as its bytes (`esp_image`).  Its whole span is
+//!     zeroed first (`zero_spans`), as the image holds only the source's
+//!     non-zero runs (of a FAT, only in its metadata and allocated clusters:
+//!     free ones come back zeros).
+//!
+//! SIZE is DEVICE's size in bytes: a BSD's raw disk device doesn't seek to
+//! its end.  Such a device also takes only whole sectors (EINVAL
+//! otherwise), so every write here is padded to them.
 
 use crate::bytes::{crc32, unbase64};
 use crate::json::Value;
 
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
 /// A dump's number in any spelling dump writes (a number, decimal text,
@@ -24,21 +30,26 @@ fn u(v: &Value, k: &str) -> Option<u64> {
     v.get_u64_lenient(k)
 }
 
-/// "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" to GPT's on-disk bytes (the first
-/// three fields little-endian).  None for anything but 32 hex digits and
-/// dashes: the digits are checked before the string is cut in pairs, so a
-/// multibyte character (32 bytes, fewer chars) or a '+' (which
-/// `from_str_radix` takes as a sign) is no GUID rather than a panic or a
-/// wrong byte.
-pub fn guid_bytes(g: &str) -> Option<[u8; 16]> {
-    let h: String = g.chars().filter(|c| *c != '-').collect();
-    if h.len() != 32 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// The N bytes that H, exactly 2 * N hex digits, spells.  The digits are
+/// checked before the string is cut in pairs, so a multibyte character or a
+/// '+' (which `from_str_radix` takes as a sign) is None rather than a panic
+/// or a wrong byte.
+fn hex_bytes<const N: usize>(h: &str) -> Option<[u8; N]> {
+    if h.len() != 2 * N || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let mut b = [0u8; 16];
-    for (i, x) in b.iter_mut().enumerate() {
-        *x = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
     }
+    Some(out)
+}
+
+/// "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" to GPT's on-disk bytes (the first
+/// three fields little-endian).  None for anything but 32 hex digits and
+/// dashes.
+pub fn guid_bytes(g: &str) -> Option<[u8; 16]> {
+    let mut b: [u8; 16] = hex_bytes(&g.replace('-', ""))?;
     b[0..4].reverse();
     b[4..6].reverse();
     b[6..8].reverse();
@@ -48,39 +59,36 @@ pub fn guid_bytes(g: &str) -> Option<[u8; 16]> {
 /// CHS for an MBR entry (255 heads, 63 sectors; 1023/254/63 past the end
 /// of CHS), as fdisk and sfdisk write it.
 fn chs(lba: u64) -> [u8; 3] {
-    let (c, h, s) = if lba >= 1024 * 255 * 63 {
+    let (c, h, s) = if lba >= CHS_REACH {
         (1023, 254, 63)
     } else {
-        (lba / (255 * 63), (lba / 63) % 255, lba % 63 + 1)
+        (lba / (255 * 63), lba / 63 % 255, lba % 63 + 1)
     };
-    [
-        h as u8,
-        ((s as u8) & 0x3f) | (((c >> 8) as u8 & 3) << 6),
-        c as u8,
-    ]
+    // The cylinder's top two bits sit above the sector's six.
+    [h as u8, (s as u8) | (((c >> 8) as u8) << 6), c as u8]
 }
 
+/// Fills E, an MBR's 16-byte entry.  What 32 bits can't hold is written as
+/// their maximum.
 fn mbr_entry(e: &mut [u8], boot: bool, ptype: u8, start: u64, sectors: u64) {
+    let last = start.saturating_add(sectors.saturating_sub(1));
+    let le32 = |n: u64| u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes();
     e[0] = if boot { 0x80 } else { 0 };
     e[1..4].copy_from_slice(&chs(start));
     e[4] = ptype;
-    e[5..8].copy_from_slice(&chs(start.saturating_add(sectors.saturating_sub(1))));
-    e[8..12].copy_from_slice(&(start.min(u64::from(u32::MAX)) as u32).to_le_bytes());
-    e[12..16].copy_from_slice(&(sectors.min(u64::from(u32::MAX)) as u32).to_le_bytes());
+    e[5..8].copy_from_slice(&chs(last));
+    e[8..12].copy_from_slice(&le32(start));
+    e[12..16].copy_from_slice(&le32(sectors));
 }
 
+/// A dump's MBR partition type, hex with or without 0x, as its byte.
 fn mbr_type(t: &str) -> Option<u8> {
     u8::from_str_radix(t.trim_start_matches("0x"), 16).ok()
 }
 
 /// Six hex digits (dump's `chs_start`, `chs_end`) as the 3 CHS bytes.
 pub(crate) fn chs_bytes(v: &Value, k: &str) -> Option<[u8; 3]> {
-    let h = s(v, k)?;
-    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let b = |i: usize| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok();
-    Some([b(0)?, b(1)?, b(2)?])
+    hex_bytes(v.get_str(k)?)
 }
 
 /// The first LBA CHS can't address (1024 cylinders of 255 heads and 63
@@ -742,9 +750,6 @@ fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Ve
 /// none bigger (`other::esp_image`).
 pub const ESP_ZERO_MAX: u64 = 4 << 30;
 
-/// The zeros go on in writes of this many bytes, from one buffer.
-const ZERO_STEP: usize = 1 << 20;
-
 /// The spans, as (byte offset, length), write-table zeroes before its
 /// writes: each partition the dump kept as its bytes (`esp_image`), whole.
 /// The image holds only the source's non-zero 512-byte runs, so between
@@ -794,6 +799,9 @@ pub fn zero_spans(disk: &Value, size: u64) -> Result<Vec<(u64, u64)>, String> {
     }
     Ok(out)
 }
+
+/// The zeros go on in writes of this many bytes, from one buffer.
+const ZERO_STEP: usize = 1 << 20;
 
 /// Where `write_to` writes: the device, or a test's recorder.
 trait WriteAt {

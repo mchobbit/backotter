@@ -27,23 +27,21 @@ use std::path::{Path, PathBuf};
 /// The trees the restore doesn't bring back: boot fills them at run time.
 const UNRESTORED: [&str; 4] = ["/dev", "/proc", "/sys", "/run"];
 
-/// The most symbolic links followed for one path (Linux's own limit), so a
-/// loop ends: as load's `rewrite::resolve_in_target`.
+/// The most symbolic links followed for one path, so a loop ends: Linux's
+/// own limit, as load's `rewrite::resolve_in_target` has it.
 const MAX_LINKS: u32 = 40;
 
-/// Whether the absolute path P is /dev, /proc, /sys or /run, or under one.
+/// Whether the absolute path P is /dev, /proc, /sys or /run, or below one.
 pub(crate) fn under_unrestored(p: &str) -> bool {
-    UNRESTORED
-        .iter()
-        .any(|d| p == *d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+    UNRESTORED.contains(&p) || strictly_under_unrestored(p)
 }
 
-/// Whether the absolute path P is below /dev, /proc, /sys or /run (not one
-/// of them: a link's `..` may climb out of /dev, which boot has too).
+/// Whether the absolute path P is below /dev, /proc, /sys or /run.  Not one
+/// of them itself: a link's `..` may climb out of /dev, which boot has too.
 fn strictly_under_unrestored(p: &str) -> bool {
     UNRESTORED
         .iter()
-        .any(|d| p.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+        .any(|d| p.strip_prefix(d).is_some_and(|rest| rest.starts_with('/')))
 }
 
 /// What the dump found of a key file with a link on its path.
@@ -69,84 +67,81 @@ pub const REGULAR: &str = "key_file_regular";
 enum End {
     /// The path it names, every link on the way followed.
     At(String),
-    /// A link led below /dev, /proc, /sys or /run: the path there, the
-    /// rest of the path after it as it was (`..` included), unfollowed.
+    /// A link led below /dev, /proc, /sys or /run: the path there, then the
+    /// rest of the path as it was (`..` included), unfollowed.
     Through(String),
-    /// Not there, or a part on the way isn't a directory: that part's
-    /// path, the rest after it as it was (`..` included).
+    /// A part isn't there, or more path or a trailing `/` follows one that
+    /// isn't a directory: that part's path, then the rest as it was (`..`
+    /// included).
     Missing(String),
     /// More than `MAX_LINKS` links.
     Loop,
 }
 
-/// K's path (absolute, no `..`: `restorable_key_file`) followed as a
-/// chroot at the root follows it: an absolute link from the root, a
-/// relative one from its directory, `..` at the root staying there.  Each
-/// absolute path on the way is asked of the tree in turn: READLINK (a
-/// link's target, None for anything else), EXISTS and IS_DIR (of a path
-/// that isn't a link).  A link that leads below /dev, /proc, /sys or /run,
-/// even one that ends elsewhere, stops the walk there: the restore doesn't
-/// bring back what is below them (boot mounts its own), so the restored
-/// boot finds nothing there, whatever the tree asked has.  A trailing `/`
-/// (or `/.`), on K or on a link's target, names a directory, as the
-/// kernel's open() takes it: the part before it must be one, so a key
-/// file written `/etc/k/` is missing, not `/etc/k`.  The dump's side
-/// (`of`) and the boot stage's (`resolve`) walk alike.  The links
-/// followed, and where it ends.
+/// The parts of the path P, without the empty ones and `.`.
+fn parts(p: &str) -> impl DoubleEndedIterator<Item = &str> {
+    p.split('/').filter(|part| !matches!(*part, "" | "."))
+}
+
+/// Whether P is written as a directory's path, as the kernel's `open()`
+/// takes a trailing `/` (or `/.`).
+fn names_dir(p: &str) -> bool {
+    p.ends_with('/') || p.ends_with("/.")
+}
+
+/// Follows K (a key file's absolute path without `..`, `in_restored_tree`)
+/// as a chroot at the tree's root does: an absolute link from the root, a
+/// relative one from its directory, `..` at the root staying there.
+/// Returns how many links it followed, and where it ended.
+///
+/// The tree is asked about one absolute path at a time, in the path's
+/// order: READLINK (a link's target, None for anything else), then, of a
+/// path that isn't a link, EXISTS, and `IS_DIR` when more path follows or a
+/// trailing `/` does.  The dump (`of`) and the boot stage (`resolve`) walk
+/// alike.
+///
+/// A link that leads below /dev, /proc, /sys or /run stops the walk there,
+/// even if the path would end elsewhere: boot mounts its own over them, so
+/// the restored boot finds nothing there, whatever the tree asked has.
+///
+/// A trailing `/`, on K or on the target of a link that ends the path, asks
+/// for a directory: a key file written `/etc/k/` is missing, not `/etc/k`.
 fn walk(
     k: &str,
     readlink: impl Fn(&str) -> Option<String>,
     exists: impl Fn(&str) -> bool,
     is_dir: impl Fn(&str) -> bool,
 ) -> (u32, End) {
-    // The parts of P, last first; a trailing `/` kept as an empty last
-    // part, so the part before it is asked to be a directory (it isn't
-    // the last) and the path is written with it.
-    let parts = |p: &str| -> Vec<String> {
-        let mut v: Vec<String> = p
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .map(str::to_string)
-            .collect();
-        if !v.is_empty() && (p.ends_with('/') || p.ends_with("/.")) {
-            v.push(String::new());
-        }
-        v.reverse();
-        v
-    };
-    let mut todo = parts(k);
-    let mut cur: Vec<String> = Vec::new();
+    // autorewritten
+    // The parts still to follow, the next one last.
+    let mut todo: Vec<String> = parts(k).rev().map(str::to_string).collect();
+    let mut wants_dir = names_dir(k);
+    // The directory reached; the root is "".
+    let mut cur = String::new();
     let mut links = 0;
-    let at = |cur: &[String]| format!("/{}", cur.join("/"));
-    // NEXT, then what is still to walk as it is (`..` kept: unfollowed, it
-    // names no other path than the one the link wrote).
-    // A link's trailing `/` with more path after it is only a separator
-    // there: an empty part is written only last (the path's own trailing
-    // `/`), so `/etc/k -> /a/` with K `/etc/k/x` is `/a/x`, not `/a//x`.
-    let rest = |mut next: Vec<String>, todo: Vec<String>| {
-        let slash = todo.first().is_some_and(String::is_empty);
-        next.extend(todo.into_iter().rev().filter(|c| !c.is_empty()));
-        if slash {
-            next.push(String::new());
-        }
-        at(&next)
-    };
-    while let Some(c) = todo.pop() {
-        // A trailing `/`: the part before it was a directory.
-        if c.is_empty() {
+    while let Some(part) = todo.pop() {
+        if part == ".." {
+            cur.truncate(cur.rfind('/').unwrap_or(0));
             continue;
         }
-        if c == ".." {
-            cur.pop();
-            continue;
-        }
-        let mut next = cur.clone();
-        next.push(c);
-        let here = at(&next);
-        // Never read on the tree asked, whose /run (the dump's live one,
-        // say) has what the restored boot's won't.
+        let here = format!("{cur}/{part}");
+        // HERE and what is still to follow, its `..` kept: resolved unseen,
+        // they could name another path than the one the link wrote.
+        let unfollowed = || {
+            let mut path = here.clone();
+            for part in todo.iter().rev() {
+                path.push('/');
+                path.push_str(part);
+            }
+            if wants_dir {
+                path.push('/');
+            }
+            path
+        };
+        // Before the tree is asked: its /run (the dump's live one, say) has
+        // what the restored boot's won't.
         if links > 0 && strictly_under_unrestored(&here) {
-            return (links, End::Through(rest(next, todo)));
+            return (links, End::Through(unfollowed()));
         }
         if let Some(to) = readlink(&here) {
             links += 1;
@@ -156,15 +151,22 @@ fn walk(
             if to.starts_with('/') {
                 cur.clear();
             }
-            todo.extend(parts(&to));
+            // With more path after the link, its target's trailing `/` is
+            // only a separator.
+            wants_dir |= todo.is_empty() && names_dir(&to);
+            todo.extend(parts(&to).rev().map(str::to_string));
             continue;
         }
-        if !exists(&here) || (!todo.is_empty() && !is_dir(&here)) {
-            return (links, End::Missing(rest(next, todo)));
+        let more = wants_dir || !todo.is_empty();
+        if !exists(&here) || (more && !is_dir(&here)) {
+            return (links, End::Missing(unfollowed()));
         }
-        cur = next;
+        cur = here;
     }
-    (links, End::At(at(&cur)))
+    if cur.is_empty() {
+        cur.push('/');
+    }
+    (links, End::At(cur))
 }
 
 /// K's link, in SYS's tree (the running system's, or --sysroot's, /etc

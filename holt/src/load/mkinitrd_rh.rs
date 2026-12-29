@@ -222,24 +222,17 @@ impl Builder<'_> {
 
     /// The boot stage's mkinitrd, one command per kernel.
     pub(crate) fn mkinitrd_rh_initramfs(&mut self, t: &str) -> Vec<Cmd> {
+        // autorewritten
         if let Some(what) = self.root_on_a_stack() {
             self.problems.push(format!("PCLinuxOS's root is on {what}; bko-holt has no tested way to rebuild a mkinitrd (nash) image that opens it, so it won't restore this machine"));
             return Vec::new();
         }
-        let (made, kept) = kernels(&self.layout.v);
-        for (k, why) in kept {
-            self.notes.push(format!(
-                "mkinitrd: kernel {k} {why}; its restored image stays"
-            ));
-        }
-        if made.is_empty() {
-            self.problems.push("mkinitrd: no kernel in /boot has an initrd-K.img that Red Hat's mkinitrd made and modules to make it again from".into());
-        }
-        let old: Vec<String> = self
+        let made = self.kernels_or_problem("mkinitrd", "Red Hat's mkinitrd");
+        let old: Vec<&str> = self
             .layout
             .arr(&["boot", "kernels", "old_copies"])
             .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
+            .filter_map(Value::as_str)
             .collect();
         if !old.is_empty() {
             self.notes.push(format!("mkinitrd: bootloader-config's .old copies in /boot ({}) came back as they were; this stage doesn't remake them", old.join(", ")));
@@ -267,15 +260,7 @@ impl Builder<'_> {
     /// as GRUB's entries name `initrd-K.img` (`PCLinuxOS`'s `10_linux` takes it
     /// before `initramfs-K.img`, dracut's own name for a kernel's image).
     pub(crate) fn dracut_initrd_images(&mut self, t: &str) -> Vec<Cmd> {
-        let (made, kept) = kernels(&self.layout.v);
-        for (k, why) in kept {
-            self.notes.push(format!(
-                "dracut: kernel {k} {why}; its restored image stays"
-            ));
-        }
-        if made.is_empty() {
-            self.problems.push("dracut: no kernel in /boot has an initrd-K.img that dracut made and modules to make it again from".into());
-        }
+        let made = self.kernels_or_problem("dracut", "dracut");
         made.iter()
             .map(|k| {
                 let image = format!("/boot/initrd-{k}.img");
@@ -283,6 +268,23 @@ impl Builder<'_> {
                     .why(format!("kernel {k}'s initramfs, under the name GRUB boots it by, with the restored image's modules and resume"))
             })
             .collect()
+    }
+
+    /// The kernels whose image is made again (`kernels`), with a note for
+    /// each one left as restored, and a problem when there is none to make.
+    /// TOOL starts these lines; MAKER is what the problem calls it.
+    fn kernels_or_problem(&mut self, tool: &str, maker: &str) -> Vec<String> {
+        // autorewritten
+        let (made, kept) = kernels(&self.layout.v);
+        for (k, why) in kept {
+            self.notes.push(format!(
+                "{tool}: kernel {k} {why}; its restored image stays"
+            ));
+        }
+        if made.is_empty() {
+            self.problems.push(format!("{tool}: no kernel in /boot has an initrd-K.img that {maker} made and modules to make it again from"));
+        }
+        made
     }
 
     /// What / is on that a nash image has to open or assemble first (LUKS,

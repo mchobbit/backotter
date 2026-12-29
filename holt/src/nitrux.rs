@@ -421,21 +421,20 @@ fn runs(cmdline: &str, name: &str) -> bool {
 /// those whose header this dump kept): without the header, load makes a
 /// new one.
 pub(crate) fn header_note(sys: &Sys, luks: &[String], kept: &[String]) {
+    // autorewritten
     let without: Vec<&str> = luks
         .iter()
         .filter(|d| !kept.contains(d))
         .map(String::as_str)
         .collect();
-    if !without.is_empty() {
-        sys.warn(format!(
-            "Nitrux: the LUKS2 header of {} isn't kept: load would make each container anew (its UUID kept, a new volume key, the passphrase given to load and a keyslot for /crypto_keyfile.bin, the source's key derivation costs). `bko-holt dump{}` keeps the source's keyslots as they are",
-            without.join(", "),
-            without
-                .iter()
-                .map(|d| format!(" --keep-luks-header {d}"))
-                .collect::<String>()
-        ));
+    if without.is_empty() {
+        return;
     }
+    sys.warn(format!(
+        "Nitrux: the LUKS2 header of {} isn't kept: load would make each container anew (its UUID kept, a new volume key, the passphrase given to load and a keyslot for /crypto_keyfile.bin, the source's key derivation costs). `bko-holt dump --keep-luks-header {}` keeps the source's keyslots as they are",
+        without.join(", "),
+        without.join(" --keep-luks-header ")
+    ));
 }
 
 /// BOOT (the dump's boot section) with `boot.nitrux` in it.
@@ -448,13 +447,13 @@ pub(crate) fn add_to_boot(mut boot: Value, d: Option<&Dump>) -> Value {
 
 /// Why a dump can't be used, when it's Nitrux's and refused.
 pub(crate) fn refusal(v: &Value) -> Option<String> {
-    let r: Vec<&str> = v
-        .at(&["boot", "nitrux", "refusals"])
-        .and_then(Value::as_array)?
+    let reasons: Vec<&str> = v
+        .at(&["boot", "nitrux", "refusals"])?
+        .as_array()?
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    (!r.is_empty()).then(|| r.join("; "))
+    (!reasons.is_empty()).then(|| reasons.join("; "))
 }
 
 #[cfg(test)]

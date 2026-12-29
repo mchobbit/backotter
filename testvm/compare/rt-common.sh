@@ -516,17 +516,20 @@ rt_walk() {  # RESTIC REPO PATH [PRUNE], rt_id the snapshot's tree: rt_nodes' li
         done
         rt_w_s=0
         for rt_w_p in $rt_w_pids; do wait $rt_w_p || rt_w_s=1; done
-        rt_w_k=0
+        # The tree to name is the decoder's (.bad): when the decoder ends at
+        # a bad tree, its lane may still be writing the next one, fails at
+        # that, and has put that good tree's ID in .unread.
+        rt_w_k=0 rt_w_u=""
         : >$rt_tmp/bko-rt-nodes.queue
         while [ $rt_w_k -lt $rt_w_j ]; do
             cat $rt_tmp/bko-rt-nodes.out.$rt_w_k
             [ ! -f $rt_tmp/bko-rt-nodes.queue.$rt_w_k ] || cat $rt_tmp/bko-rt-nodes.queue.$rt_w_k >>$rt_tmp/bko-rt-nodes.queue
-            [ ! -f $rt_tmp/bko-rt-nodes.bad.$rt_w_k ] || cat $rt_tmp/bko-rt-nodes.bad.$rt_w_k >>$rt_tmp/bko-rt-nodes.unread
+            [ -n "$rt_w_u" ] || [ ! -f $rt_tmp/bko-rt-nodes.bad.$rt_w_k ] || rt_w_u=$(head -n 1 $rt_tmp/bko-rt-nodes.bad.$rt_w_k)
             rm -f $rt_tmp/bko-rt-nodes.out.$rt_w_k $rt_tmp/bko-rt-nodes.queue.$rt_w_k $rt_tmp/bko-rt-nodes.bad.$rt_w_k
             rt_w_k=$((rt_w_k + 1))
         done
-        if [ -s $rt_tmp/bko-rt-nodes.unread ] || [ $rt_w_s != 0 ]; then
-            rt_w_u=$(head -n 1 $rt_tmp/bko-rt-nodes.unread 2>/dev/null)
+        if [ -n "$rt_w_u" ] || [ -s $rt_tmp/bko-rt-nodes.unread ] || [ $rt_w_s != 0 ]; then
+            [ -n "$rt_w_u" ] || rt_w_u=$(head -n 1 $rt_tmp/bko-rt-nodes.unread 2>/dev/null)
             rt_unread $2 $rt_w_u
             echo "rt_nodes: can't read tree $rt_w_u" >&2
             rm -f $rt_tmp/bko-rt-nodes.queue $rt_tmp/bko-rt-nodes.level $rt_tmp/bko-rt-nodes.unread

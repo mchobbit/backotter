@@ -47,7 +47,9 @@ sed 's/h <= 1024/h <= 16/' "$T/dec.awk" >"$T/c16.awk"
 # runs and line breaks between tokens, nodes: null, an empty tree.
 # And repositories, REPO/ID a tree's bytes: "good", a root with "src" on it and
 # trees like those above; "low", with the last tree below src cut in a string;
-# "top", with the root cut between two tokens, after src's own node.
+# "top", with the root cut between two tokens, after src's own node; "mid",
+# nine trees below src, the second cut and the third larger than a pipe holds,
+# so that its writer fails too, after the decoder has ended at the second.
 python3 -I - "$T" <<'PY'
 import json, os, random, sys
 T = sys.argv[1]
@@ -108,6 +110,14 @@ for repo, cut, off in (("good", None, 0), ("low", last, 5), ("top", "a" * 64, 9)
     os.mkdir(os.path.join(T, repo))
     for i, b in trees.items():
         put(os.path.join(repo, i), b[:-off] if i == cut else b)
+
+os.mkdir(os.path.join(T, "mid"))
+ids = ["%064x" % n for n in range(0xc1, 0xca)]
+put("mid/" + "a" * 64, root)
+put("mid/" + "b" * 64, b'{"nodes":[%s]}' % b",".join(b'{"name":"d%d","type":"dir","subtree":"%s"}' % (n, i.encode())
+                                                     for n, i in enumerate(ids)))
+for n, i in enumerate(ids):
+    put("mid/" + i, ONLY[:-5] if n == 1 else b'{"nodes":[%s]}' % b",".join([ONLY[10:-2]] * 20000) if n == 2 else ONLY)
 PY
 [ -s "$T/top/$(printf '%064d' 0 | tr 0 a)" ] || { echo "rt-decoder-test: python3 made no trees" >&2; exit 2; }
 cat >"$T/restic" <<'SH'
@@ -131,12 +141,12 @@ lim() { head -c $max; }
 tree() { rt_blob() { cat "$3"; }; rt_tree - - "$T/$1.in"; echo "rc=$?"; }
 for m in one oneraw bytes; do (tree $m) 2>>$o.err; done | lim >$o.trees
 st() { n=$1; shift; { "$@"; echo $? >$o.$n.rc; } 2>$o.$n.err | lim >$o.$n; }
-for r in good low top; do
+for r in good low mid top; do
     st $r rt_nodes $T/restic $T/$r /src
     st $r-path rt_path_nodes $T/restic $T/$r /src/last
 done
 # Each cut listing against itself: two tools' listings cut at the same place.
-for r in good low top good-path top-path; do st $r-diff rt_node_diff $o.$r $o.$r; done
+for r in good low mid top good-path top-path; do st $r-diff rt_node_diff $o.$r $o.$r; done
 printf 'x\t~k=\377\376\n' >$o.t1; printf 'x\t~k=\377\375\n' >$o.t2
 st tilde rt_node_diff $o.t1 $o.t2
 SH
@@ -223,6 +233,11 @@ for a in "${awks[@]}"; do
             [ "$(tail -n 1 "$T/l.low")" = "$(printf '"unread"\ttree=%s\trepo=%s' "$(printf '%064d' 0 | tr 0 f)" "$T/low")" ] &&
             grep -q 'not a whole listing' "$T/l.low-diff" && ok=1
         say "$ok" "LC_ALL=$loc a cut tree below PATH fails (rt_nodes $(rc low), rt_node_diff $(rc low-diff))"
+        # "mid": the cut tree is named, not the good one after it.
+        ok=""; c2=$(printf '%062dc2' 0)
+        [ "$(rc mid) $(rc mid-diff)" = "1 1" ] && grep -q "can't read tree $c2" "$T/l.mid.err" &&
+            [ "$(tail -n 1 "$T/l.mid")" = "$(printf '"unread"\ttree=%s\trepo=%s' "$c2" "$T/mid")" ] && ok=1
+        say "$ok" "LC_ALL=$loc a cut tree with a large one after it is the one named (rt_nodes $(rc mid))"
         # "top": nothing listed, though the cut comes after src's node.
         ok=""; [ "$(rc top) $(rc top-path) $(rc top-diff) $(rc top-path-diff)" = "1 1 1 1" ] && [ ! -s "$T/l.top" ] &&
             grep -q "can't read tree aaaa" "$T/l.top.err" && ok=1

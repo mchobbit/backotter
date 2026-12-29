@@ -417,40 +417,51 @@ fn set_acl(
     value: &[u8],
     report: &mut Report,
 ) -> Result<bool, Stopped> {
+    // autorewritten
     if let Err(e) = sys::set_xattr(&at.dir, at.name, attr, value) {
         let e = unless_full(target, path, "setting its ACL", e)?;
         let text = format!("{}: {e}", show(attr));
         report.incomplete(Item::about(Code::Acl, path.bytes(), text));
         return Ok(false);
     }
-    let mode = |m: &Metadata| m.mode() & 0o7777;
-    let was = mode(&at.is);
-    let kept = sys::open_path(&at.dir, at.name)
-        .and_then(|f| f.metadata())
-        .and_then(|now| {
-            if mode(&now) != was && !now.is_symlink() {
-                sys::chmod(&at.dir, at.name, was)?;
-            }
-            Ok(mode(&now))
-        });
-    match kept {
-        // Setuid and the like aren't the ACL's.
-        Ok(now) if (now ^ was) & 0o777 != 0 => {
-            let text = format!(
-                "the listed ACL gives it the mode {now:04o}, and the archive has {was:04o}: the \
-                 mode was kept, and the ACL changed to match it"
-            );
-            report.incomplete(Item::about(Code::Acl, path.bytes(), text));
-            return Ok(true);
-        }
-        Ok(_) => report.counts.acls += 1,
+    let by_acl = match put_mode_back(at) {
+        Ok(mode) => mode,
         Err(e) => {
             let e = unless_fatal(target, path, "setting its mode", e)?;
             let text = format!("changed by its ACL and can't be put back: {e}");
             report.incomplete(Item::about(Code::Mode, path.bytes(), text));
+            return Ok(false);
         }
+    };
+    let archived = mode_of(&at.is);
+    // Setuid and the like aren't the ACL's.
+    let changed = (by_acl ^ archived) & 0o777 != 0;
+    if changed {
+        let text = format!(
+            "the listed ACL gives it the mode {by_acl:04o}, and the archive has {archived:04o}: \
+             the mode was kept, and the ACL changed to match it"
+        );
+        report.incomplete(Item::about(Code::Acl, path.bytes(), text));
+    } else {
+        report.counts.acls += 1;
     }
-    Ok(false)
+    Ok(changed)
+}
+
+/// Gives AT the mode again that it was found with, and returns the one its
+/// new ACL had given it.
+fn put_mode_back(at: &Found<'_>) -> io::Result<u32> {
+    let now = sys::open_path(&at.dir, at.name)?.metadata()?;
+    let (by_acl, archived) = (mode_of(&now), mode_of(&at.is));
+    // chmod would follow a link.
+    if by_acl != archived && !now.is_symlink() {
+        sys::chmod(&at.dir, at.name, archived)?;
+    }
+    Ok(by_acl)
+}
+
+fn mode_of(m: &Metadata) -> u32 {
+    m.mode() & 0o7777
 }
 
 /// Where an ACL of the list at hand couldn't be set as it is, by device,
@@ -458,6 +469,7 @@ fn set_acl(
 /// find an ACL there already.
 type Said = HashMap<(u64, u64, &'static [u8]), RelPath>;
 
+/// The ACLs a list has for one path, and a look at the owners it names.
 fn acl_block(
     target: &mut Target,
     ids: &Ids,
@@ -466,6 +478,7 @@ fn acl_block(
     said: &mut Said,
     report: &mut Report,
 ) -> Result<(), Stopped> {
+    // autorewritten
     let Some(path) = clean(&b.path, report) else {
         return Ok(());
     };
@@ -478,6 +491,13 @@ fn acl_block(
     let Some(at) = find(target, &path, later, nothing, report)? else {
         return Ok(());
     };
+    compare_owners(ids, b, &path, &at, report);
+    named_acls(target, ids, &path, &at, &b.access, &b.default, said, report)
+}
+
+/// Notes the owner and the group that have another number here than PATH's.
+fn compare_owners(ids: &Ids, b: &AclBlock, path: &RelPath, at: &Found<'_>, report: &mut Report) {
+    // autorewritten
     for (what, name, listed, is) in [
         ("owner", &b.owner, ids.user(&b.owner), at.is.uid()),
         ("group", &b.group, ids.group(&b.group), at.is.gid()),
@@ -491,7 +511,6 @@ fn acl_block(
             report.note(Item::about(Code::OwnerNameDiffers, path.bytes(), text));
         }
     }
-    named_acls(target, ids, &path, &at, &b.access, &b.default, said, report)
 }
 
 /// ACLs by name, each only where the xattr list hasn't given one: that has
@@ -507,6 +526,7 @@ fn named_acls(
     said: &mut Said,
     report: &mut Report,
 ) -> Result<(), Stopped> {
+    // autorewritten
     for (attr, entries, nothing) in [
         (acl::ACCESS, access, acl::is_minimal(access)),
         (acl::DEFAULT, default, default.is_empty()),
@@ -521,39 +541,48 @@ fn named_acls(
             }
             continue;
         }
-        match acl::to_kernel(entries, ids) {
-            Ok(value) => {
-                for (name, id) in acl::hinted(entries, ids) {
-                    let text = format!(
-                        "the restored system has no {}, which its ACL names; star's number for it, {id}, was used",
-                        show(name)
-                    );
-                    report.note(Item::about(Code::UnknownName, path.bytes(), text));
-                }
-                let changed = set_acl(target, path, at, attr, &value, report)?;
-                // Past the report's limit the other names aren't listed
-                // either, so it needn't grow.
-                if changed && at.is.nlink() > 1 && report.incomplete_list().unlisted() == 0 {
-                    said.insert(object, path.clone());
-                }
+        let value = match acl::to_kernel(entries, ids) {
+            Ok(value) => value,
+            Err(e) => {
+                report.incomplete(acl_not_set(path, e, ids));
+                continue;
             }
-            Err(AclError::Unknown(names)) => {
-                let some: Vec<String> = names.iter().take(8).map(|n| show(n)).collect();
-                let more = if names.len() > 8 { " and others" } else { "" };
-                let names = format!("{}{more}", some.join(", "));
-                let text = match &ids.unread {
-                    Some(e) => format!("its ACL wasn't set: no number for {names} ({e})"),
-                    None => format!("its ACL wasn't set: the restored system has no {names}"),
-                };
-                report.incomplete(Item::about(Code::UnknownName, path.bytes(), text));
-            }
-            Err(AclError::Invalid(text)) => {
-                let text = format!("its ACL wasn't set: {text}");
-                report.incomplete(Item::about(Code::Acl, path.bytes(), text));
-            }
+        };
+        for (name, id) in acl::hinted(entries, ids) {
+            let text = format!(
+                "the restored system has no {}, which its ACL names; star's number for it, \
+                 {id}, was used",
+                show(name)
+            );
+            report.note(Item::about(Code::UnknownName, path.bytes(), text));
+        }
+        let changed = set_acl(target, path, at, attr, &value, report)?;
+        // Past the report's limit the other names aren't listed
+        // either, so it needn't grow.
+        if changed && at.is.nlink() > 1 && report.incomplete_list().unlisted() == 0 {
+            said.insert(object, path.clone());
         }
     }
     Ok(())
+}
+
+/// Why PATH's ACL wasn't set: E is what `to_kernel` gave with IDS.
+fn acl_not_set(path: &RelPath, e: AclError, ids: &Ids) -> Item {
+    // autorewritten
+    let (code, why) = match e {
+        AclError::Invalid(text) => (Code::Acl, text),
+        AclError::Unknown(names) => {
+            let some: Vec<String> = names.iter().take(8).map(|n| show(n)).collect();
+            let more = if names.len() > 8 { " and others" } else { "" };
+            let names = format!("{}{more}", some.join(", "));
+            let why = match &ids.unread {
+                Some(e) => format!("no number for {names} ({e})"),
+                None => format!("the restored system has no {names}"),
+            };
+            (Code::UnknownName, why)
+        }
+    };
+    Item::about(code, path.bytes(), format!("its ACL wasn't set: {why}"))
 }
 
 /// star's ACLs, then every directory's times, the deepest first.

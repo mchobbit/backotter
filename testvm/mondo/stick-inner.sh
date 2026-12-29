@@ -17,6 +17,11 @@
 #   stick-inner.sh watch        until out/stop is there: the memory, each second, in
 #                               out/memory.tsv; and in out/ran each program seen running,
 #                               in out/ran-in.tsv with the number of steps that had ended then
+#   stick-inner.sh guided before
+#                               for stick.sh --guided: the image has bko-stick-mondo; what
+#                               `media` mounted is unmounted, for that command mounts the
+#                               backup itself; and guided.py writes down its steps from now on
+#   stick-inner.sh guided after  a copy of its run folder in out/guided-run, and `media` again
 #   stick-inner.sh disks WHEN   WHEN, disk, serial number, writes and sectors written so far
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE" && mkdir -p out || exit 1
@@ -133,6 +138,23 @@ watch() {
     done
 }
 
+guided() {
+    local d run
+    case ${1:-} in
+    before)
+        [ -x /usr/local/bin/bko-stick-mondo ] || { echo "the image has no bko-stick-mondo"; return 1; }
+        for d in $M/* /mnt/work; do umount "$d" || return 1; done
+        ! findmnt -rn -o TARGET | grep -E '^/mnt/' || { echo "still mounted"; return 1; }
+        nohup setsid python3 -I -B "$HERE/guided.py" watch /run/backotter/stick-mondo out > out/guided-watch.log 2>&1 < /dev/null & ;;
+    after)
+        run=$(ls -d /run/backotter/stick-mondo/[0-9]* | tail -n 1) && [ -s "$run/run.log" ] || { echo "it left no run folder"; return 1; }
+        mkdir -p out/guided-run && cp -r "$run/." out/guided-run/ || return 1
+        sleep 2                 # guided.py looks once a second
+        media > /dev/null ;;    # `tools` looks into it once more
+    *) return 2 ;;
+    esac
+}
+
 disks() {
     local d
     udevadm settle
@@ -142,6 +164,6 @@ disks() {
 }
 
 case ${1:-} in
-facts | given | media | tools | watch | disks) "$@" ;;
+facts | given | media | tools | watch | guided | disks) "$@" ;;
 *) sed -n '2,/^set /s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
 esac

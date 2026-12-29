@@ -18,6 +18,13 @@
 #                   and that another one was handed in then ends the run as TOOLS
 #   --uefi          UEFI with Secure Boot, for a backup of such a machine.  Else BIOS
 #   --toram         the menu's entry that runs from RAM
+#   --guided        the restore is bko-stick-mondo's: guided.py sits at the machine's console
+#                   and types the answers.  Only with IMAGE_ONLY=1, since that command runs the
+#                   image's own programs.  All before and after it is the same.  Besides: nothing
+#                   is written to any disk before the word ERASE, and the calls that write
+#                   are those of the page that rescuer.sh follows
+#   --new-room TEXT with --guided: a larger disk's new room goes to the entry with TEXT, else it
+#                   stays unused
 #   --size GIB      the blank disk's size (16).  One disk, the layout's vda
 #   --memory MIB    of the machine with the image (4096)
 #   --port N        for SSH (3895)
@@ -55,17 +62,19 @@ set -u
 usage() { sed -n '2,/^# shellcheck/s/^# \{0,1\}//p' "$0" | grep -v '^shellcheck' >&2; exit 2; }
 N=${1:-}; [[ $N =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || usage; shift
 HERE=$(cd "$(dirname "$0")" && pwd) T=$(cd "$(dirname "$0")/.." && pwd) W=$HOME/backotter-work
-img="" iso="" bin="" out="" src="" volumes="" changed="" truth="" gkey="" fw=() boot=stick size=16 mem=4096 packs=() ownholt="" resc=/bkoscratch/holttest1d/rescuer
+img="" iso="" bin="" guided="" room="" out="" src="" volumes="" changed="" truth="" gkey="" fw=() boot=stick size=16 mem=4096 packs=() ownholt="" resc=/bkoscratch/holttest1d/rescuer
 export SSH_PORT=3895 LC_ALL=C.UTF-8
 while (($#)); do
     case $1 in
     --image-holt) ownholt=yes; shift; continue ;;
     --uefi) fw=(--uefi); shift; continue ;;
     --toram) boot=toram; shift; continue ;;
+    --guided) guided=yes; shift; continue ;;
     esac
     [[ $# -ge 2 ]] || usage
     case $1 in
     --image) img=$2 ;; --iso) iso=$2 ;; --bin) bin=$2 ;; --out) out=$2 ;; --pack) packs+=("$2") ;;
+    --new-room) room=$2 ;;
     --size) size=$2 ;; --memory) mem=$2 ;; --port) SSH_PORT=$2 ;;
     --src) src=$2 ;; --volumes) volumes=$2 ;; --changed) changed=$2 ;; --truth) truth=$2 ;; --key) gkey=$2 ;; --rescuer) resc=$2 ;;
     *) usage ;;
@@ -85,6 +94,8 @@ if [[ ${IMAGE_ONLY:-} == 1 ]]; then
 else
     [[ -x $bin/bko-mondo && ( -n $ownholt || -x $bin/bko-holt ) ]] || bad "--bin DIR has to have bko-mondo and bko-holt"
 fi
+[[ -z $guided || ${IMAGE_ONLY:-} == 1 ]] || bad "--guided needs IMAGE_ONLY=1"
+[[ -z $room || -n $guided ]] || bad "--new-room goes with --guided"
 [[ ! -e $O ]] || bad "$O is there already"
 mkdir "$R" || exit 1
 mkdir -p "$O" || { rmdir "$R"; exit 1; }
@@ -156,7 +167,7 @@ finish() {
     fi
     # By name: if something is left, rmdir says so and it stays to be looked at.
     rm -rf "${R:?}/hand"
-    rm -f "${R:?}"/{dst,stick,resc,scratch}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin,wanted.json}
+    rm -f "${R:?}"/{dst,stick,resc,scratch}.qcow2 "${R:?}"/{backup,bystander}.img "${R:?}"/{vars.fd,key,key.pub,nonic,grub.cfg,sectors.bin,wanted.json,console}
     rmdir "$R"
     echo "$N $result${error:+: $error}${unchecked:+, but not checked: $unchecked}"
     echo "records: $O/report.txt"
@@ -236,19 +247,21 @@ if [[ ${IMAGE_ONLY:-} != 1 ]]; then
     (cd "$R/hand" && for f in bko-* pack/*; do [[ ! -f $f ]] || echo "$(sum "$f")  ${f##*/}"; done) > "$R/hand/given"
     cp "$R/hand/given" "$O/given"
 fi
-cp "$HERE"/{stick-inner,rescuer}.sh "$HERE"/{volumes,repack}.py "$T/compare/fsmeta.py" "$R/hand/" || fail HARNESS "copying the scripts"
+cp "$HERE"/{stick-inner,rescuer}.sh "$HERE"/{volumes,repack,guided}.py "$T/compare/fsmeta.py" "$R/hand/" || fail HARNESS "copying the scripts"
 
 # The image, started and answered at its console by img-boot.py.  It has no network but
 # the ssh that is forwarded to it.
 echo "-nic none" > "$R/nonic"
 stage=IMAGE key=$R/key
 ssh-keygen -q -t ed25519 -N '' -C mondo-stick -f "$key" || fail HARNESS "ssh-keygen"
+[[ -z $guided ]] || export IMG_BOOT_RELAY=$R/console      # where guided.py gets the console
 vars=(); [[ ${#fw[@]} == 0 ]] || vars=(--uefi-vars "$R/vars.fd")
 start image python3 -B "$T/holttest1d/img-boot.py" "$O/image-console.log" linux "$key.pub" -- \
     "$T/vm-run" "${fw[@]}" "${vars[@]}" --discard --cpus 4 --memory "$mem" --qemu-options "$R/nonic" \
     --disk-serials "$serials" --disk "$R/dst.qcow2" --disk "$R/backup.img" --disk "$R/bystander.img" "${scratch[@]}" "$R/stick.qcow2" -- \
     -nic "user,ipv6=off,restrict=on,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22"
 sums=yes
+unset IMG_BOOT_RELAY
 answers image IMAGE
 say "the image is up"
 stage=HARNESS
@@ -279,10 +292,30 @@ TMO=900 r accept || { fetch; fail LAYOUT "$(step_error)"; }
 on 'cat /root/cell/layout.json' > "$O/layout.json" || fail HARNESS "copying the layout"
 trees=$(python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["storage"].get("btrfs") or []))' "$O/layout.json") || fail HARNESS "reading the layout"
 [[ $trees == 0 || -n $volumes ]] || fail HARNESS "the layout has a btrfs: without --volumes nothing would tell what became of its subvolumes"
-stage=ROOM; TMO=5400 r room || { fetch; fail ROOM "$(step_error)"; }
+[[ -n $guided ]] || { stage=ROOM; TMO=5400 r room; } || { fetch; fail ROOM "$(step_error)"; }
 inner disks before-load >> "$O/writes.tsv"
 stage=LOAD
-TMO=10800 r steps; rc=$?; fetch
+if [[ -n $guided ]]; then
+    # The same layout is made once more by the command itself, on its own mounts of the backup.
+    # Its last words are guided.py's; a disk's writes are counted at the question about the erase.
+    says() { tail -n 1 "$O/guided.log" | sed 's/^guided: //' | cut -c1-300; }
+    inner guided before > "$O/guided-before" 2>&1 || fail HARNESS "$(tail -n 1 "$O/guided-before")"
+    back python3 -I -B "$HERE/guided.py" drive "$R/console" --serial mondo-vda ${room:+--new-room "$room"} > "$O/guided.log" 2>&1; rc=$?
+    if ((rc == 0)); then
+        inner disks before-erase >> "$O/writes.tsv" || fail HARNESS "the disks' counters"
+        # (But for the stick, which the running system may use.)
+        so_far() { awk -F'\t' -v w="$1" '$1 == w && $3 != "bkostick" {print $2, $3, $4, $5}' "$O/writes.tsv"; }
+        [[ $(so_far before-load) == "$(so_far before-erase)" ]] ||
+            fail DISKS "something was written to a disk before the word ERASE: see writes.tsv"
+        back python3 -I -B "$HERE/guided.py" erase "$R/console" >> "$O/guided.log" 2>&1; rc=$?
+    fi
+    inner guided after >> "$O/guided-before" 2>&1; fetch
+    ((rc != 0)) || cp "$O/restore/guided-run/layout.json" "$O/layout.json" || fail HARNESS "the command's run folder didn't come back"
+    ((rc != 0)) || python3 -I -B "$HERE/guided.py" calls "$O/restore/guided-run/run.log" "$O/restore/accept.out" >> "$O/guided.log" 2>&1 || fail COMPARE "$(says)"
+    step_error() { says; }
+else
+    TMO=10800 r steps; rc=$?; fetch
+fi
 if ((rc != 0)); then
     case $(tail -n 1 "$O/restore/steps.tsv") in unpack*) stage=UNPACK ;; room*) stage=ROOM ;; esac
     fail "$stage" "$(step_error)"

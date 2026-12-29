@@ -1177,6 +1177,11 @@ cell is the image.  Its header has the options and the results.  Three things ar
 - **No other disk may change.**  The backup's disk and one that has nothing to do with it
   can be written to, and their ext4 says that its journal needs a replay.  A plain
   `mount -o ro` changes such a disk (tried); both must have the same SHA-256 afterwards.
+- **With `--guided`** the restore is `bko-stick-mondo`'s, the command that a person uses
+  (mondo-guided.md).  `guided.py` sits at the image's console, waits for the words of each
+  screen, and types the answers.  All else is as without it, and two things are looked at
+  besides: nothing is written to a disk before the word ERASE, and the calls that write are
+  those of the page.  Written on 2026-12-29; it hasn't run in an image yet.
 - **The comparison** is `stick-judge.py`'s, on `judge.py`'s rules, for the backups of
   2026-12-22, of whose sources only the files were recorded, and of two what `blkid`,
   `sfdisk`, `tune2fs`, `xfs_info`, `pvs`, `lvs` and `efibootmgr` said: the same tools are

@@ -19,6 +19,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -90,7 +91,7 @@ class Run:
         for d in ("bin", "usr/local/bin", "sys", "by-id", "udev", "run", "holt", "state"):
             (t / d).mkdir(parents=True)
         os.chmod(t / "run", 0o700)
-        self.out, self.at, self.erased, self.status = "", 0, [], None
+        self.raw, self.out, self.at, self.erased, self.status = b"", "", 0, [], None
         self.said, self.erases = {}, []
         self.stick = "sdd"
         self.disks = mg.world()
@@ -177,7 +178,7 @@ class Run:
 
     # ---- the terminal
 
-    def start(self, *args):
+    def start(self, *args, shell=False):
         self.world()
         self.set("scan", self.scan)
         self.set("layout", self.layout)
@@ -190,7 +191,8 @@ class Run:
         self.fd, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", self.rows, 80, 0, 0))
         # setsid -c makes the pty the terminal that Ctrl-C comes from.
-        self.p = subprocess.Popen(["setsid", "-c", str(self.t / "usr/local/bin/bko-stick-mondo"), *args], stdin=slave, stdout=slave,
+        program = [BASH, "--norc", "--noprofile"] if shell else [str(self.t / "usr/local/bin/bko-stick-mondo"), *args]
+        self.p = subprocess.Popen(["setsid", "-c", *program], stdin=slave, stdout=slave,
                                   stderr=slave, env=env, cwd=self.t)
         os.close(slave)
         return self
@@ -204,6 +206,7 @@ class Run:
             if e.errno != errno.EIO:
                 raise
             b = b""
+        self.raw += b
         self.out += b.decode("utf-8", "replace")
         if not b:
             os.close(self.fd)
@@ -1265,6 +1268,20 @@ class TheStart(Base):
         self.stopped(r)
         self.assertNotIn("US layout", r.out)
 
+    def test_the_users_guide_names_real_tests(self):
+        """Each "will" and "won't" of docs/bko-stick-mondo.md names a test, and each one that it names is there."""
+        here = Path(__file__).resolve().parent
+        text = (here.parents[2] / "docs/bko-stick-mondo.md").read_text()
+        tests = {n: (here / ("test_%s.py" % n)).read_text() for n in ("stick_mondo", "mondo_guide", "console_launcher")}
+        part = text[text.index("## What it will do"):text.index("## What it can't restore")]
+        rows = [x for x in part.splitlines() if x.startswith("| ") and x != "| | Tests |"]
+        self.assertGreater(len(rows), 30)
+        for row in rows:
+            what, named = row.strip("|").rsplit("|", 1)
+            self.assertRegex(named, r"^ ([MGCS]\b)", row)
+            for n in re.findall(r"`(\w+)`", named):
+                self.assertTrue(any(re.search(r"(def|class) %s\(" % n, x) for x in tests.values()), n)
+
     def test_no_variable_changes_what_runs(self):
         """The programs' places are fixed, and no variable or option names another one."""
         text = SCRIPT.read_text()
@@ -1272,6 +1289,154 @@ class TheStart(Base):
             self.assertEqual(len(re.findall(r"(?m)^%s=/usr/local/bin/bko-[a-z-]+$" % x, text)), 1)
         self.assertNotIn("copy_tools", text)
         self.assertNotRegex(text, r"\$\{(HOLT|MONDO|STORE|GUIDE|STACKSPY|RUNS|TGT)[:-]")
+
+
+class Guided(Base):
+    """testvm/mondo/guided.py, which drives this command in the rescue image (stick.sh --guided), against the fakes: the console
+    is a pty here, handed to it as img-boot.py hands it the machine's."""
+
+    GUIDED = Path(__file__).resolve().parents[2] / "mondo/guided.py"
+
+    def guided(self, r, *args):
+        """guided.py with ARGS; (exit status, what it said).  The console is passed on as img-boot.py's relay() does."""
+        path = str(r.t / "console")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.bind(path)
+            s.listen(1)
+            p = subprocess.Popen([sys.executable, "-I", "-B", str(self.GUIDED), args[0], path, *args[1:]], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(p.stdout.close)
+            client, _ = s.accept()
+        os.unlink(path)
+        end = time.monotonic() + 90
+        with client:
+            while time.monotonic() < end:
+                ready = select.select([client, r.fd], [], [], 1)[0]
+                if r.fd in ready:
+                    n = len(r.raw)
+                    r.read(0)
+                    try:
+                        client.sendall(r.raw[n:])
+                    except OSError:
+                        break
+                if client in ready:
+                    b = client.recv(65536)
+                    if not b:
+                        break
+                    os.write(r.fd, b)
+            else:
+                p.kill()
+        out = p.stdout.read()
+        return p.wait(), out
+
+    def shell(self, setup=None, rows=24):
+        r = Run(self, rows=rows)
+        if setup:
+            setup(r)
+        r.start(shell=True)
+        r.type("export TERM=dumb PS1='# '; stty -echo\n")
+        r.expect("# ")
+        return r
+
+    def drive(self, r, *more):
+        return self.guided(r, "drive", "--serial", "50026B", "--command", str(r.t / "usr/local/bin/bko-stick-mondo"), *more)
+
+    def finish(self, r, code=0):
+        r.type("exit\n")
+        self.assertEqual(r.wait(), code)
+
+    def test_a_whole_run(self):
+        """It answers each screen, a page at a time on a terminal of 24 lines, and stops before the word ERASE."""
+        r = self.shell()
+        code, out = self.drive(r, "--new-room", "ext4 on vda3")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((r.writes(), out.splitlines()[-1]), ([], "/dev/nvme0n1 is asked for, with the word ERASE"))
+        r.erased.append(len(r.calls()))
+        code, out = self.guided(r, "erase")
+        self.assertEqual((code, out), (0, "RESTORED: alder, onto /dev/nvme0n1.\n"))
+        self.assertEqual((r.writes(), r.ended(), r.result()[0]), (ALL, [], "RESTORED"))
+        self.assertIn("vda=fill", r.calls("bko-holt", "partition")[0])
+        self.finish(r)
+        self.its_calls(r)
+        self.its_steps(r)
+
+    PAGE = """What to do:
+  bko-mondo layout --check /root/cell/layout.json --media /mnt/media/1 --media /mnt/media/2 --media /mnt/media/3
+  bko-holt load /root/cell/layout.json --map vda=TARGET
+  bko-holt load /root/cell/layout.json --map vda=TARGET --through mount --commit
+  bko-mondo unpack --layout /root/cell/layout.json --media /mnt/media/1 --media /mnt/media/2 --media /mnt/media/3
+  bko-holt load /root/cell/layout.json --map vda=TARGET --only boot --commit
+  bko-holt load /root/cell/layout.json --map vda=TARGET --only close --commit
+"""
+
+    def run_calls(self, log, page):
+        p = subprocess.run([sys.executable, "-I", "-B", str(self.GUIDED), "calls", str(log), str(page)], capture_output=True, text=True)
+        self.assertEqual(p.stderr, "")
+        return p.returncode, p.stdout
+
+    def its_calls(self, r):
+        """The calls that write are those of bko-mondo's own page, with the erase before them; and each fault is seen."""
+        page, bad = r.t / "page", r.t / "bad.log"
+        page.write_text(self.PAGE)
+        self.assertEqual(self.run_calls(r.w / "run.log", page), (0, "5 calls that wrote, as the page has them\n"))
+        lines = r.log().splitlines(True)
+        at = {w: next(i for i, x in enumerate(lines) if re.match(r"\d\d:\d\d:\d\d \$ ", x) and w in x and "bko-mondo-guide" not in x)
+              for w in ("'partition'", "'boot'", "'unpack'")}
+        for change in (lambda x: x.pop(at["'partition'"]), lambda x: x.insert(at["'boot'"], x[at["'boot'"]]),
+                       lambda x: x.pop(at["'unpack'"]),
+                       lambda x: x.__setitem__(at["'boot'"], x[at["'boot'"]].replace("vda=fill", "vda3=fill")),
+                       lambda x: x.__setitem__(at["'partition'"], x[at["'partition'"]].replace("'--expect-plan'", "'--erase'"))):
+            changed = list(lines)
+            change(changed)
+            bad.write_text("".join(changed))
+            code, out = self.run_calls(bad, page)
+            self.assertEqual((code, out[:8]), (1, "guided: "), out)
+
+    def its_steps(self, r):
+        """What stick-judge.py reads of the steps, made from the run folder."""
+        out = r.t / "out"
+        out.mkdir()
+        (out / "steps.tsv").write_text("accept\t0\t1\n")
+        (out / "stop").write_text("")
+        p = subprocess.run([sys.executable, "-I", "-B", str(self.GUIDED), "watch", str(r.t / "run/stick-mondo"), str(out)], capture_output=True, text=True)
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
+        rows = [x.split("\t") for x in (out / "steps.tsv").read_text().splitlines()]
+        self.assertEqual([x[0] for x in rows], ["accept", "search", "layout", "draft-check", "draft-check", "accept", "plan", "room", "plan",
+                                                "partition", "mount", "unpack", "boot", "close"])
+        self.assertTrue(all(len(x) == 3 and x[2].isdigit() for x in rows))
+        self.assertEqual((out / "plan.out").read_text().strip(), "# the plan")
+        self.assertIn("stage_done", (out / "boot.out").read_text())
+        self.assertIn("looking at /dev/sdb1", (out / "search.err").read_text())
+
+    def test_the_new_room_stays_unused_and_a_failure_is_told(self):
+        r = self.shell(lambda r: r.says("unpack", (1, report("unpack", 1, stopped="Input/output error"))))
+        self.assertEqual(self.drive(r)[0], 0)
+        r.erased.append(len(r.calls()))
+        code, out = self.guided(r, "erase")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"\Aguided: THE RESTORE DIDN'T FINISH\. It stopped at: copy the files Why: Input/output error")
+        self.assertNotIn("--fit", r.calls("bko-holt", "partition")[0])
+        self.assertEqual(r.writes(), ["partition", "mount", "unpack", "close"])
+        self.finish(r)
+
+    def test_a_boot_step_that_fails(self):
+        r = self.shell(lambda r: r.says("boot", dict(exit=1, out=events(code=1, failed="boot"))))
+        self.assertEqual(self.drive(r)[0], 0)
+        r.erased.append(len(r.calls()))
+        self.assertEqual(self.guided(r, "erase")[0], 1)
+        self.assertEqual(r.writes(), ALL)
+        self.finish(r)
+
+    def test_any_other_screen_stops_it(self):
+        """Damage, a disk that isn't offered, a refusal: nothing is answered, and so nothing is erased."""
+        for setup, say in ((lambda r: r.says("check", report("check", 4, [item("set_damaged")])), "isn't a usual restore's"),
+                           (lambda r: r.disks[1].update(serial="other"), "isn't offered once"),
+                           (lambda r: r.says("layout", mg.fix("refused-os.json")), "BackOtter can't make this computer again"),
+                           (lambda r: r.says("layout", (1, "")), "it ended before the question")):
+            r = self.shell(setup)
+            code, out = self.drive(r)
+            self.assertEqual((code, r.writes()), (1, []), out)
+            self.assertIn(say, out)
 
 
 class Together(unittest.TestSuite):

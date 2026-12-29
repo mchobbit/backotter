@@ -1806,7 +1806,8 @@ impl Builder<'_> {
         let t = &self.opts.target;
         let qt = q(t);
         let ps = pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
-        let find = format!("set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && [ ! -L {qt}$c ] || continue; r=$(cd -P {qt}${{c%/*}} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in {qt}/*) ;; *) echo \"$c leads outside the target ($r): left as it is\" >&2; continue ;; esac; for o; do [ \"$o\" != \"$r\" ] || continue 2; done; set -- \"$@\" \"$r\"; done;");
+        let warn = if self.fam == Some(Family::FreeBsd) { "warning: " } else { "" };
+        let find = format!("set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && [ ! -L {qt}$c ] || continue; r=$(cd -P {qt}${{c%/*}} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in {qt}/*) ;; *) echo \"{warn}$c leads outside the target ($r): left as it is\" >&2; continue ;; esac; for o; do [ \"$o\" != \"$r\" ] || continue 2; done; set -- \"$@\" \"$r\"; done;");
         let (set, lacks): (String, &[&str]) = if self.fam == Some(Family::FreeBsd) {
             (format!("t={qt}; f={RUN_DIR}/zpool.cache; {FREEBSD_CACHE} set_cache {ps} || exit 1; bad=0; for c; do put \"$c\" || bad=1; done; exit $bad"), &["zdb"])
         } else {

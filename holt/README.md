@@ -1089,11 +1089,15 @@ folder of a UFS that had no `.snap`.  If it can't set a flag again, a warning
 names the file and gives the command.  If the power goes or the step is killed in
 that moment, the flag is lost: running `load` again can't know it, as the dump
 doesn't have it.  Then set it by hand on the restored system, for instance
-`chflags schg /etc/zfs/zpool.cache`.  Two things differ:
+`chflags schg /etc/zfs/zpool.cache`.  Three things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
   name, `load` deletes the old backup, flags and all; the new one has none, and a
   warning gives the command.  If the old one can't be deleted, a warning says so.
+- A link that leads out of the restored system while `load` runs is left as it is,
+  and a warning says so: an absolute link does, as it leads into the rescue
+  system then.  That holds for a GELI backup, `/var/backups`, `/boot`, `.snap` and
+  `zpool.cache`.  A link that stays in the restored system is followed.
 - `load` clears no flag for the copy of its own log in `/var/log/bko-holt`.  If a
   flag or anything else stops that copy, `load` warns and goes on.
 

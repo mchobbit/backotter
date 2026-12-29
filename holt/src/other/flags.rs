@@ -32,10 +32,11 @@ macro_rules! unheld {
 pub(crate) use unheld;
 
 /// A UFS whose source had no .snap, and to which newfs gave one: $1 its top folder,
-/// whose times stay, by way of the file $2, and $3 the target.
+/// whose times stay, by way of the file $2, and $3 the target.  Not where a link on the way
+/// (that no file system of the target is mounted on) leads out of that.
 pub(crate) const NO_SNAP: &str = concat!(
     unheld!(),
-    r#" t=$3; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; [ ! -d "$1"/.snap ] || { trap '' HUP INT QUIT TERM; unheld "$1" gone "$1" "$2"; }"#
+    r#" t=$(cd -P "$3" && pwd -P) || exit 1; u=$(cd -P "$1" 2>/dev/null && pwd -P) || exit 0; { [ -d "$u"/.snap ] && [ ! -L "$u"/.snap ]; } || exit 0; case $u/ in "$t"/*) ;; *) echo "warning: ${1#"$3"} leads out of the restored system while load runs (to $u): its .snap is left as it is" >&2; exit 0 ;; esac; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; trap '' HUP INT QUIT TERM; unheld "$u" gone "$u" "$2""#
 );
 
 /// `geli::backup_script`'s part that writes: in the folder `$b`, from the directory `$d`.
@@ -44,9 +45,13 @@ pub(crate) const NO_SNAP: &str = concat!(
 /// name now, and `kept COMMAND...` keeps the times of `$b` where its flags had to go
 /// for COMMAND (`unheld "$b" kept ...`): then all of it is as on the source.  `left OLD`
 /// says what to do about one that is still there.
+///
+/// `inside FILE`: whether FILE is no link, or one that leads to something in the target
+/// `$t`; `ours FILE` also that it is a file.  Nothing else is written, deleted or given
+/// flags: an absolute link leads into the rescue system here.  `away` and `stay` say it.
 pub(crate) const GELI_WRITE: &str = concat!(
     unheld!(),
-    r#" kept() { [ -z "$held" ] || touch -r "$b" "$d"/times; "${@}"; r=$?; [ -z "$held" ] || touch -r "$d"/times "$b" || echo "warning: $(seen "$b"): its times aren't the source's" >&2; return $r; }; put() { cat "$d/$1" > "$2"; }; wr() { if [ -e "$2" ]; then unheld "$2" put "$1" "$2"; else unheld "$b" kept put "$1" "$2"; fi; }; rmold() { rm -f "$1" 2>"$d"/why || return; [ -z "$held" ] || echo "warning: $(seen "$1"), the old provider's GELI metadata backup, had the flags $held on the source. It is deleted; the new one has another name. To give that the flags, run on the restored system: chflags $held $(seen "$2")" >&2; }; gone() { stops=0x160016; if [ -L "$1" ]; then rm -f "$1" 2>"$d"/why; else unheld "$1" rmold "${@}"; fi; }; there() { [ -f "$1" ] || [ -L "$1" ]; }; del() { ! there "$1" || { unheld "$b" kept gone "${@}"; ! there "$1" || left "$1" >&2; }; }; left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); c="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { c="chflags $off $n && $c"; w=1; }; ! has "$b" $stops || { c="chflags $off $(seen "$b") && $c; chflags $(stat -L -f %Sf "$b") $(seen "$b")"; w=1; }; [ -z "$w" ] || c="$c (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $c"; };"#
+    r#" kept() { [ -z "$held" ] || touch -r "$b" "$d"/times; "${@}"; r=$?; [ -z "$held" ] || touch -r "$d"/times "$b" || echo "warning: $(seen "$b"): its times aren't the source's" >&2; return $r; }; put() { cat "$d/$1" > "$2"; }; wr() { if [ -e "$2" ]; then unheld "$2" put "$1" "$2"; else unheld "$b" kept put "$1" "$2"; fi; }; rmold() { rm -f "$1" 2>"$d"/why || return; [ -z "$held" ] || echo "warning: $(seen "$1"), the old provider's GELI metadata backup, had the flags $held on the source. It is deleted; the new one has another name. To give that the flags, run on the restored system: chflags $held $(seen "$2")" >&2; }; inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; }; ours() { [ -f "$1" ] && inside "$1"; }; away() { inside "$1" || echo "warning: $(seen "$1") is a link that leads out of the restored system while load runs, or to nothing: it is left as it is. If it is a GELI metadata backup, it is an old provider's: never give it to geli restore, or the new provider would be lost. On the restored system, delete it, or write it again: geli backup PROVIDER $(seen "$1")" >&2; }; stay() { echo "warning: the new GELI metadata backup of $1 couldn't be written in $(seen "$b"), as its name there is such a link. Any other backup of it there is the old provider's: never give it to geli restore" >&2; }; gone() { stops=0x160016; if [ -L "$1" ]; then rm -f "$1" 2>"$d"/why; else unheld "$1" rmold "${@}"; fi; }; there() { { [ -f "$1" ] || [ -L "$1" ]; } && inside "$1"; }; del() { ! there "$1" || { unheld "$b" kept gone "${@}"; ! there "$1" || left "$1" >&2; }; }; left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); c="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { c="chflags $off $n && $c"; w=1; }; ! has "$b" $stops || { c="chflags $off $(seen "$b") && $c; chflags $(stat -L -f %Sf "$b") $(seen "$b")"; w=1; }; [ -z "$w" ] || c="$c (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $c"; };"#
 );
 
 #[cfg(test)]
@@ -207,6 +212,19 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         assert!(snap.exists() && r.flags(&top) == "400000" && !said.contains("kern.securelevel"));
         let (ok, said) = go(&[("REFUSE", "clear"), ("LEVEL", "1")]);
         assert!(!ok && said.contains("No flag of /t can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
+        // Review, 2026-12-29: a link on the way to it out of the target leads to the rescue
+        // system's own .snap; and one that is .snap itself isn't newfs's.
+        let far = r.root.join("far");
+        std::fs::create_dir_all(far.join("m/.snap")).unwrap();
+        let t = r.root.join("target");
+        std::fs::create_dir(&t).unwrap();
+        std::os::unix::fs::symlink(&far, t.join("d")).unwrap();
+        let at = |top: &str| r.run(NO_SNAP, &[&format!("{}{top}", t.display()), &by.display().to_string(), &t.display().to_string()], &[]);
+        let (ok, said) = at("/d/m");
+        assert!(ok && far.join("m/.snap").exists() && said.starts_with("warning: /d/m leads out of the restored system while load runs (to "), "{said}");
+        std::os::unix::fs::symlink(&far, t.join(".snap")).unwrap();
+        assert_eq!(at(""), good);
+        assert!(t.join(".snap").exists());
         // The restored system's own top folder is /, and an odd name is quoted.
         let seen = |t: &str, p: &str| {
             let s = format!("{} t=$1; echo \"$(seen \"$2\")\" >&2", unheld!());

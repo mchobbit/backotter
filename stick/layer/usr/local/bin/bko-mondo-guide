@@ -23,8 +23,8 @@ What it doesn't understand is an error or a "stop", never a guess.
                [--after-erase] [--erased yes]
       whether the chosen disks are still those that they were in BEFORE.  --after-erase: what
       is on them doesn't count.  --erased yes, here and below: an earlier try erased them
-  plan PLAN --exit N --choice C --facts F
-      bko-holt's plan
+  plan PLAN --exit N --choice C --facts F [--after-erase]
+      bko-holt's plan.  --after-erase: the disk was erased by now, and may not be a second time
   there --found G
       whether the backup is still there
   check CHECK --exit N --checked D --choice C --found G --there T --dmesg FILE
@@ -50,6 +50,8 @@ What it doesn't understand is an error or a "stop", never a guess.
       a system that can't be restored whole (screen U)
   places --facts F [--found G]... [--choice C] [--stick DISK]
       where the logs can go
+  same-place --shown P --device NODE --facts F [--found G]... [--choice C] [--stick DISK]
+      whether the place NODE, of what `places` made, is still what it was, and still offered
   kernel-errors --dmesg FILE --since SECONDS --disk NODE...
       the lines of the kernel's log with an error of one of these disks
   limits, systems FILE
@@ -407,15 +409,23 @@ def found(path):
 
 
 def doubts_of(scan):
-    """What the search couldn't look into: [{the disk that it is on, what it is, in words}]."""
+    """What the search couldn't look into: [{the disk that it is on, what it is, in words}].  With `folders` it is only that
+    there are folders further down than so many, which is so on nearly every disk with a system."""
     on = {need(x, "device", "text"): texts(x, "disks") for x in objects(scan, "looked_at") + objects(scan, "not_looked_at")}
     rows = [(x["device"], "%s (%s)" % (bare(x["device"]), name(x.get("why"), 200) or "not looked at")) for x in scan["not_looked_at"]]
     rows += [(x.get("device"), "%s (only its first %s ISO files were looked into)" % (bare(x.get("device") or ""), name(x.get("max"))))
-             for x in objects(scan, "limits")]
+             for x in objects(scan, "limits") if x.get("what") != "folders"]
     # An empty file has nothing in it.
     rows += [(x.get("device"), "%s on %s (it can't be opened)" % (name(x.get("path"), 200), bare(x.get("device") or "")))
              for x in objects(scan, "bad_isos") if x.get("size_bytes") != 0]
-    return [{"disk": disk, "what": what} for device, what in rows for disk in on.get(device, ())]
+    out = [{"disk": disk, "what": what} for device, what in rows for disk in on.get(device, ())]
+    return out + [{"disk": disk, "what": "%s (only up to %d folders down)" % (bare(device), n), "folders": n}
+                  for device, n in not_deeper(scan).items() for disk in on.get(device, ())]
+
+
+def not_deeper(scan):
+    """{file system: how many folders down it was searched} where there are folders further down."""
+    return {need(x, "device", "text"): need(x, "max", "number") for x in objects(scan, "limits") if x.get("what") == "folders"}
 
 
 def chosen(f, path="the search"):
@@ -555,11 +565,12 @@ def looked_page(scan):
     media = {}
     for m in scan["media"]:
         media[m["device"]] = media.get(m["device"], 0) + 1
-    rows = []
+    rows, down = [], not_deeper(scan)
     for x in objects(scan, "looked_at"):
         label = ", labelled " + name(x.get("label"), 24) if name(x.get("label")) else ""
         rows.append(("%s  (%s%s)" % (name(x.get("device")), name(x.get("fstype"), 16), label),
-                     "a Mondo backup" if media.get(x.get("device")) else "none"))
+                     "a Mondo backup" if media.get(x.get("device")) else
+                     "none up to %d folders down" % down[x.get("device")] if x.get("device") in down else "none"))
     for x in objects(scan, "not_looked_at"):
         kind = {"crypto_LUKS": "LUKS", "LVM2_member": "LVM", "linux_raid_member": "RAID"}.get(x.get("fstype"), x.get("fstype"))
         rows.append(("%s  (%s)" % (name(x.get("device")), name(kind, 16) or "not known"),
@@ -567,7 +578,7 @@ def looked_page(scan):
     room = min(max((width(left) for left, _ in rows), default=0), 40)
     for left, right in rows:
         page.text("%s%s  ... %s" % (left, " " * (room - width(left)), right), "  ", " " * 6)
-    for x in objects(scan, "limits"):
+    for x in (x for x in objects(scan, "limits") if x.get("what") != "folders"):
         page.text("%s: the search stopped after %s ISO files on it." % (name(x.get("device")), name(x.get("max"))), "  ", "      ")
     for x in objects(scan, "bad_isos"):
         page.text("%s on %s can't be opened: %s" % (clean(x.get("path")), name(x.get("device")), name(x.get("why"), 200)),
@@ -1153,9 +1164,14 @@ def doubt(d, all_found):
     for f in reversed(all_found):
         nodes = [x["name"] for x in objects(f["scan"], "disks") if alike(x, d)]
         if nodes:
-            what = list(dict.fromkeys(x["what"] for x in objects(f, "doubts") if x["disk"] in nodes))
+            rows = [x for x in objects(f, "doubts") if x["disk"] in nodes]
+            what = list(dict.fromkeys(x["what"] for x in rows if "folders" not in x))
             more = ["and %d more" % (len(what) - 4)] if len(what) > 4 else []
-            return "It can hold a Mondo backup that wasn't seen: %s." % "; ".join(what[:4] + more) if what else None
+            out = ["It can hold a Mondo backup that wasn't seen: %s." % "; ".join(what[:4] + more)] if what else []
+            # A sentence of its own: it stands with most disks, and must not wear the other one out.
+            down = [need(x, "folders", "number") for x in rows if "folders" in x]
+            out += ["It was searched for a Mondo backup only up to %d folders down." % min(down)] if down else []
+            return "  ".join(out) or None
     if any(c.get("fstype") and not NO_FILES.fullmatch(c["fstype"]) for c in d["contents"]):
         return "It wasn't searched for a Mondo backup."
     return None
@@ -1569,6 +1585,12 @@ def judged(path, code, c, disks):
 def plan(a):
     disks = known_disks(a.facts)
     then, page, asked, d = judged(a.args[0], a.exit, choice(a.choice, disks), disks)
+    # bko-holt erases by itself, in any later step, where it doesn't find its own partitions.
+    again = [x["target"]["path"] for x in d["disks"] if x.get("target") and x["target"].get("will_erase") is not False] \
+        if a.after_erase and then == "ok" else []
+    if again:
+        then, page = "stop", Page().text("%s have the partitions that were just made, so bko-holt would erase %s again." % (
+            listed(map(name, again)) + (" doesn't" if len(again) == 1 else " don't"), "it" if len(again) == 1 else "them"))
     problems = [p for p in (d or {}).get("problems") or [] if isinstance(p, dict)]
     return answer_doc("plan", then, page, asked, hash=d["plan_sha256"] if then == "ok" else None,
                       codes=[clean(p.get("code")) for p in problems],
@@ -2298,36 +2320,60 @@ def failure(a):
 SAVE_ON = ("ext4", "vfat", "exfat", "btrfs", "xfs")
 
 
-def places(a):
+def offers(a):
+    """The places for the logs: [{the device, the words for it, and what tells it from another one}]."""
     disks, all_found = known_disks(a.facts), [found(p) for p in a.found]
     targets = choice(a.choice)["targets"] if a.choice else []
     stick = node_of(a.stick)
     out = []
+
+    def place(d, c, words):
+        return dict({k: d.get(k) for k in ("model", "serial", "lsblk_serial", "wwid", "sector", "tran")}, disk=d["name"],
+                    disk_bytes=d["size_bytes"], device=c["device"], words=words,
+                    **{k: c.get(k) for k in ("fstype", "uuid", "partuuid", "label", "size_bytes")})
     for d in disks.values():
         for c in d["contents"]:
             if d["name"] == stick:
                 if c.get("label") == "BACKOTTER" and c.get("fstype") == "vfat":
-                    out.insert(0, (c["device"], "the BackOtter stick (its BACKOTTER partition)"))
+                    out.insert(0, place(d, c, "the BackOtter stick (its BACKOTTER partition)"))
                 continue
             near = [d["name"]] + c["also_on"]
             unsure = [doubt(disks[n], all_found) for n in near if n in disks]
             if d["real"] and d["usb"] and not d["read_only"] and c.get("fstype") in SAVE_ON and c.get("mounted") is False \
                     and not any(n in targets or n == stick or n not in disks or held_as(disks[n], all_found) for n in near) \
-                    and not (c["fstype"] == "btrfs" and c.get("uuid") in [x[2] for x in out if len(x) > 2]):
-                out.append((c["device"], "%s, %s on %s%s" % (
-                    bare(c["device"]), content_words(c), disk_words(d), "".join(".  " + x for x in unsure if x)), c.get("uuid")))
+                    and not (c["fstype"] == "btrfs" and c.get("uuid") in [x["uuid"] for x in out]):
+                out.append(place(d, c, "%s, %s on %s%s" % (
+                    bare(c["device"]), content_words(c), disk_words(d), "".join(".  " + x for x in unsure if x))))
+    return out
+
+
+def places(a):
+    out = offers(a)
     if not out:
         page = Page().text("There is no place for the logs.  Connect a USB disk or stick that has no Mondo backup on it, and "
                            "press l again.")
-        return answer_doc("places", "none", page.gap().raw("Press Enter to go back."), (ENDS, "Press Enter to go back:"), places=[])
+        return answer_doc("places", "none", page.gap().raw("Press Enter to go back."), (ENDS, "Press Enter to go back:"), places=[], shown=[])
     page = Page().raw("Save the logs to:")
     for i, x in enumerate(out, 1):
-        page.text("%d. %s" % (i, x[1]), "  ", "     ")
+        page.text("%d. %s" % (i, x["words"]), "  ", "     ")
     n = len(out) + 1
     page.raw("  %d. don't save" % n, "", "The logs have the names of files from your backup, and no contents of files.", "",
              "Choose %s:" % span(n))
-    return answer_doc("places", "ask", page, ([key(str(i), "save", x[0]) for i, x in enumerate(out, 1)] + [key(str(n), "stop")] + STOP,
-                                              "Type %s:" % span(n)), places=[x[0] for x in out])
+    return answer_doc("places", "ask", page, ([key(str(i), "save", x["device"]) for i, x in enumerate(out, 1)] + [key(str(n), "stop")] + STOP,
+                                              "Type %s:" % span(n)), places=[x["device"] for x in out],
+                      shown=[{k: v for k, v in x.items() if k != "words"} for x in out])
+
+
+def same_place(a):
+    """The logs are the one thing that is written to a disk that isn't erased: the name alone doesn't say which disk that is."""
+    was = [x for x in objects(load(a.shown, FORMAT, "places"), "shown") if x.get("device") == a.device]
+    if len(was) != 1:
+        raise Bad("%s has no place %s" % (a.shown, a.device))
+    now = [{k: v for k, v in x.items() if k != "words"} for x in offers(a)]
+    if was[0] in now:
+        return answer_doc("same-place", "same", fstype=need(was[0], "fstype", "text"))
+    return answer_doc("same-place", "changed", Page().text(
+        "The disks changed while the question was open: %s isn't what it was.  Nothing was written to it." % name(a.device)), fstype=None)
 
 
 # ---- for the shell ----------------------------------------------------------------------
@@ -2465,7 +2511,7 @@ OPTIONS = {
     "cause": (one_of("backup", "target", "full", "step", "other"), "one"), "step": (str, "one"), "reason": (str, "one"),
     "erased": (one_of("yes", "maybe"), "one"), "copy-ended": (None, "one"), "count": (number, "one"),
     "disk": (path_text, "many"), "before": (path_text, "one"), "no-entry": (None, "one"), "warnings": (path_text, "one"),
-    "after-erase": (None, "one")}
+    "after-erase": (None, "one"), "device": (path_text, "one")}
 
 # Each word: what it calls, how many arguments (from, to), the options that it needs, and those that it takes.
 WORDS = {
@@ -2477,7 +2523,7 @@ WORDS = {
     "disks": (disks_word, 1, 1, "facts found", "stick pick no-entry"),
     "still-chosen": (still_chosen, 0, 0, "checked choice before facts found", "stick erased after-erase"),
     "ids": (ids_word, 1, 1, "facts choice found", "restored"),
-    "plan": (plan, 1, 1, "exit choice facts", ""),
+    "plan": (plan, 1, 1, "exit choice facts", "after-erase"),
     "there": (there, 0, 0, "found", ""),
     "check": (check, 1, 1, "exit checked choice found there dmesg since", "go-on fits-asked erased"),
     "confirm": (confirm, 0, 0, "plan exit choice facts found checked check ids", "restored stick erased"),
@@ -2488,6 +2534,7 @@ WORDS = {
     "failure": (failure, 0, 0, "cause step reason choice found erased", "copy-ended count"),
     "cannot": (cannot, 0, 0, "reason", "found"),
     "places": (places, 0, 0, "facts", "found choice stick"),
+    "same-place": (same_place, 0, 0, "shown device facts", "found choice stick"),
     "kernel-errors": (kernel_errors, 0, 0, "dmesg since disk", ""),
     "limits": (limits, 0, 0, "", ""),
     "systems": (systems, 1, 1, "", ""),

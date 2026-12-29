@@ -27,9 +27,11 @@ import tarfile
 import tempfile
 import termios
 import time
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_mondo_guide as mg  # noqa: E402
@@ -127,6 +129,9 @@ class Run:
         for name, body in (("hard_reboot", 'echo reboot >>"%s/ended"' % t), ("hard_poweroff", 'echo poweroff >>"%s/ended"' % t),
                            ("live_medium", 'cat "%s/state/stick" 2>/dev/null' % t)):
             lib = lib.replace(function(lib, name, "bko-stick-lib"), "%s() { %s; }\n" % (name, body))
+        assert "read -r -a words 2>/dev/null </proc/cmdline " in lib
+        lib = lib.replace("/proc/cmdline", str(t / "cmdline"))
+        (t / "cmdline").write_text("BOOT_IMAGE=/casper/vmlinuz quiet\n")
         assert "sysrq-trigger\n" not in re.sub(r"(?m)^#.*\n", "", lib)
         (at / "bko-stick-lib").write_text(lib)
         guide = mg.GUIDE.read_text()
@@ -1193,6 +1198,17 @@ class AfterTheWord(Base):
             r = self.run_of(*GOOD, *ERASE, self.FAILED, None, "It stopped at: make partitions and file systems", None, why, "m", setup=setup)
             self.ends(r, ["partition"])
 
+    def test_the_plan_after_the_erase_would_erase_again(self):
+        """It won't erase a disk after the erase that ERASE was typed for.  A disk that has no serial number is another one by
+        what is on it, and nobody was asked about that."""
+        r = Run(self)
+        r.disks[1].update(serial=None)
+        other = dict(r.disks[1], ptuuid="another", children=[mg.part("/dev/nvme0n1p1", GB, "ext4", "PHOTOS", "new")])
+        r.says("partition", dict(then={"disks": r.disks[:1] + [other] + r.disks[2:]}))
+        r.start().go(*GOOD, *ERASE, self.FAILED, None, "It stopped at: make partitions and file systems", None,
+                     "/dev/nvme0n1 doesn't have the partitions that were just made, so bko-holt would erase it again", "m")
+        self.ends(r, ["partition"])
+
     def test_run_it_again_then_stop(self):
         """A disk was erased by then, so this is no "nothing was changed"."""
         r = self.failed("mount", dict(exit=1, out=events(code=1, failed="format")), "Enter: run it again", "", "goes onto", "q")
@@ -1500,6 +1516,19 @@ class SavingTheLogs(Base):
             if fault == "no-sync":
                 self.assertEqual(list((r.t / "run/stick-mondo/save").iterdir()), [])
 
+    def test_the_disk_was_changed_while_the_question_was_open(self):
+        """It won't write the logs to another disk that has the chosen one's name by now, such as the backup's."""
+        r = self.run_of(*GOOD, *ERASE, "Enter: start it", "l", "Save the logs to:", None)
+        b, e = r.disks[2], r.disks[5]
+        self.assertEqual((b["name"], e["name"]), ("/dev/sdb", "/dev/sde"))
+        r.disks[2] = dict(e, name="/dev/sdb", kname="/dev/sdb", children=[dict(e["children"][0], name="/dev/sdb1", kname="/dev/sdb1")])
+        r.disks[5] = dict(b, name="/dev/sde", kname="/dev/sde", children=[dict(b["children"][0], name="/dev/sde1", kname="/dev/sde1")])
+        r.world()
+        r.send("3").expect("/dev/sde1 isn't what it was. Nothing was written to it.")
+        r.go("Save the logs to:", "1", "You can take it out now.", "m")
+        self.restored(r)
+        self.assertEqual([c[-2] for c in r.calls("mount") if "ro" not in c[c.index("-o") + 1].split(",")], ["/dev/sdd3"])
+
     def test_it_cant_be_saved(self):
         r = self.run_of(*GOOD, *ERASE, "Enter: start it", "l", "Save the logs to:", "4", "Enter: start it", None)
         r.set("no-mount", True)
@@ -1520,6 +1549,18 @@ class TheStart(Base):
             self.assertEqual(r.wait(), code)
             self.assertIn(say, r.out)
             self.assertFalse((r.t / "run/stick-mondo").exists())
+
+    def test_not_in_a_dry_run(self):
+        """It won't start in a dry run's boot: it would erase a disk all the same.  Only its help and its list are there."""
+        for args, code, say in ((["--help"], 0, "This version can't restore:"), (["--systems"], 0, "Debian 12"),
+                                ([], 1, "A dry run (bko.dry-run): bko-stick-mondo isn't started, since it erases disks.")):
+            r = Run(self)
+            (r.t / "cmdline").write_text("BOOT_IMAGE=/casper/vmlinuz bko.dry-run quiet\n")
+            r.start(*args)
+            self.assertEqual(r.wait(), code)
+            self.assertIn(say, r.out)
+            self.assertFalse((r.t / "run/stick-mondo").exists())
+            self.assertEqual([c for c in r.calls() if c[:2] != ["bko-mondo", "systems"]], [])
 
     def test_without_a_terminal(self):
         r = Run(self)
@@ -1690,7 +1731,7 @@ class Guided(Base):
         out = r.t / "out"
         out.mkdir()
         (out / "steps.tsv").write_text("accept\t0\t1\n")
-        (out / "stop").write_text("")
+        (r.t / "guided-stop").write_text("")
         p = subprocess.run([sys.executable, "-I", "-B", str(self.GUIDED), "watch", str(r.t / "run/stick-mondo"), str(out)], capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
         rows = [x.split("\t") for x in (out / "steps.tsv").read_text().splitlines()]
@@ -1700,6 +1741,146 @@ class Guided(Base):
         self.assertEqual((out / "plan.out").read_text().strip(), "# the plan")
         self.assertIn("stage_done", (out / "boot.out").read_text())
         self.assertIn("looking at /dev/sdb1", (out / "search.err").read_text())
+        self.assertRegex((out / "unpack.out").read_text(), r"\AMondo backup: \d+ medi\w+, [\s\S]*\nRestored: \d+ sets?, ")
+        self.assertEqual((out / "unpack.out").stat().st_mtime_ns, (r.w / "unpack.json").stat().st_mtime_ns)
+
+    @classmethod
+    def modules(cls):
+        """guided.py, and the judge.py that reads what it writes down: this test's own copies, no bytecode left."""
+        out = []
+        for n in "guided", "judge":
+            path = cls.GUIDED.parent / (n + ".py")
+            out.append(types.ModuleType("mondo_" + n))
+            out[-1].__file__ = str(path)
+            exec(compile(path.read_text(), str(path), "exec"), vars(out[-1]))
+        return out
+
+    def a_run(self, *steps, **files):
+        """A run folder and an out/ in a folder of their own, as the image has them."""
+        t = Path(tempfile.mkdtemp(prefix="bsm-guided-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        run = t / "runs/20261229-120000"
+        run.mkdir(parents=True)
+        (t / "out").mkdir()
+        for name, text in files.items():
+            (run / name.replace("_", ".")).write_text(text)
+        (run / "run.log").write_text("".join("12:00:00 $ %s\n12:00:01   exit 0 after 1 s\n" % x for x in steps))
+        return t, run, t / "out"
+
+    def test_the_report_that_the_judge_reads(self):
+        """The command has bko-mondo's report as JSON; judge.py reads the page that bko-mondo prints without --json."""
+        g, judge = self.modules()
+        odd = b"/srv/a\xff\\b\n\xe2\x80\xae"
+        points = [{"code": "x", "what": "the entry of ubuntu in the firmware", "risk": "it isn't found"}]
+        for items, notes, code, end in (
+                ([], [], 0, "Everything in the backup was restored."),
+                ([dict(item("not_in_set", None, 3, "it is listed, and isn't in the set"), path_hex=odd.hex())],
+                 [item("records", None, None, "odd: x")], 4, "Finished, but the restore is incomplete: not everything is as in the backup, see above.")):
+            d = report("unpack", code, items, check_now=points)
+            d["notes"] = {"items": notes, "unlisted": 0}
+            t, run, out = self.a_run("/usr/local/bin/bko-mondo unpack --layout /l --media /m --json", unpack_json=json.dumps(d))
+            self.assertEqual(g.told(str(run), str(out), ""), (["unpack"], []))
+            text = (out / "unpack.out").read_text()
+            self.assertEqual(text.rstrip("\n").rpartition("\n")[2], end)
+            os.rename(out, t / "restore")
+            (t / "medium/archives").mkdir(parents=True)
+            for i in range(d["media"]["sets"]):
+                (t / "medium/archives" / ("filelist.%d" % i)).write_text("")
+            said = []
+            f = types.SimpleNamespace(a={}, b={}, star=False, sockets=(), big=["x"] * d["media"]["big_files"])
+            judge.unpacked(str(t), f, {"mondo": {"open": points}}, said)
+            self.assertNotIn("HARNESS", [x[0] for x in said], said)
+            # Only the made-up items themselves can lack a name for them.
+            self.assertEqual([x for x in said if x[0] != "named" and x[2:3] != (1,) or "its " in x[3]], [], said)
+            self.assertIn("Check these now: open points of the layout, judged as such", [x[3] for x in said])
+            if items:
+                self.assertIn("\n  /srv/a\\377\\\\b\\012\\342\\200\\256: it is listed, and isn't in the set (set 3)\n", text)
+                self.assertIn("\n  odd: x\n", text)
+        d = report("unpack", 4, [item("x")], 5)
+        self.assertIn("Not as in the backup (6):\n  /home/ann/film.mkv: its data are damaged (set 7)\n  and 5 more, too many to list\n", g.page_of(d))
+        self.assertIn("\nStopped: Input/output error.  The rest", g.page_of(dict(d, stopped="Input/output error", exit=1)))
+        self.assertEqual(g.page_of(error("usage", "a \x1b reason")), "bko-mondo: a ? reason\n")
+
+    def test_the_reports_words_are_bko_mondos(self):
+        """A copy of them that differs would have the judge judge something else."""
+        g = self.modules()[0]
+        src = re.sub(r"\\\n\s*", "", (self.GUIDED.parents[2] / "mondo/src/render.rs").read_text())
+        for _, one, many in g.COUNTS + (("", "medium", "media"), ("", "file set", "file sets")):
+            self.assertIn('"%s", "%s")' % (one, many), src)
+        for x in ("Mondo backup: {}, {}, {}", ", made {}", "Target: {}", "Not as in the backup", '"Notes"', "\\n{title} ({n}):", " (set {n})",
+                  "  and {} more, too many to list", '"Restored"', "\\n{what}: {}", "\\nCheck these now:", "Everything in the backup was restored.",
+                  "Finished, but the restore is incomplete: not everything is as in the backup, see above.",
+                  "Stopped: {}.  The rest wasn't tried, and the target can't be used as it is: make its file systems again."):
+            self.assertIn(x, src)
+        entry = (self.GUIDED.parents[2] / "mondo/src/entry.rs").read_text()
+        part = entry[entry.index("fn unseen"):entry.index("fn show(name")]
+        codes = [(int(a, 16), int(b or a, 16)) for a, b in re.findall(r"'\\u\{(\w+)\}'(?:\.\.='\\u\{(\w+)\}')?", part)]
+        self.assertGreater(len(codes), 15)
+        want = {c for a, b in codes for c in range(a, b + 1)}
+        self.assertEqual({c for c in range(0x110000) if g.UNSEEN.match(chr(c))}, want)
+
+    def test_what_is_written_down_stays(self):
+        """judge.py goes by the time of unpack's report, and out/ is copied while the watcher runs: a file is written once, with
+        the time of the command's own, and none is made there under another name first."""
+        g = self.modules()[0]
+        t, run, out = self.a_run("/usr/local/bin/bko-mondo unpack --json", "/usr/local/bin/bko-mondo check --json",
+                                 unpack_json=json.dumps(report("unpack")), check_txt="good\n")
+        for f in run.iterdir():
+            os.utime(f, (1000000000, 1000000000))
+        seen, real = [], os.replace
+
+        def replace(a, b):
+            seen.append((os.path.dirname(a), sorted(os.listdir(out))))
+            real(a, b)
+        # (Its own `os`: the other tests run at the same time.)
+        with mock.patch.object(g, "os", types.SimpleNamespace(**dict(vars(os), replace=replace))):
+            g.told(str(run), str(out), "")
+            first = {f.name: f.stat() for f in out.iterdir()}
+            n = len(seen)
+            for _ in range(3):
+                g.told(str(run), str(out), "")
+        self.assertEqual({f.name: f.stat() for f in out.iterdir()}, first)
+        self.assertEqual((sorted(first), len(seen)), (["room.err", "room.out", "steps.tsv", "unpack.err", "unpack.out"], n))
+        self.assertEqual({first[x].st_mtime for x in ("unpack.out", "room.out")}, {1000000000})
+        for where, names in seen:
+            self.assertEqual(where, str(t))
+            self.assertLessEqual(set(names), set(first))
+
+    def test_the_watcher_ends_before_out_is_read(self):
+        """stick-inner.sh guided: after `after` nothing writes to out/ any more; and a watcher that failed is told, not left out."""
+        inner = (self.GUIDED.parent / "stick-inner.sh").read_text()
+        for bad in (False, True):
+            t, run, out = self.a_run("/usr/local/bin/bko-mondo check --json", check_txt="good\n")
+            text = inner
+            for a, b, n in (("/usr/local/bin/bko-stick-mondo", "/bin/true", 1), ("/run/backotter/stick-mondo", str(t / "runs"), 2),
+                            ("media > /dev/null", "true", 1), ("umount \"$d\"", "true", 1), ("! findmnt -rn -o TARGET", "! true", 1)):
+                self.assertEqual(text.count(a), n, a)
+                text = text.replace(a, b)
+            (t / "stick-inner.sh").write_text(text)
+            (t / "guided.py").write_text("raise ValueError('a fault in it')\n" if bad else self.GUIDED.read_text())
+
+            def inner_(word):
+                return subprocess.run([BASH, str(t / "stick-inner.sh"), "guided", word], capture_output=True, text=True, timeout=90)
+            self.assertEqual(inner_("before").returncode, 0)
+            p = inner_("after")
+            if bad:
+                self.assertEqual((p.returncode, p.stdout), (1, "guided.py watch: ValueError: a fault in it\n"))
+                continue
+            self.assertEqual((p.returncode, p.stdout), (0, ""), p.stderr)
+            self.assertEqual(((out / "steps.tsv").read_text(), (out / "room.out").read_text()), ("room\t0\t1\n", "good\n"))
+            (out / "steps.tsv").write_text("the next step's\n")
+            time.sleep(1.5)
+            self.assertEqual((out / "steps.tsv").read_text(), "the next step's\n")
+
+    def test_no_judging_without_the_steps(self):
+        """stick.sh: a restore that worked, whose steps weren't written down whole, is a fault of the test; any other says so itself."""
+        text = (self.GUIDED.parent / "stick.sh").read_text()
+        part = text[text.index("    inner guided after"):text.index("    ((rc != 0)) || cp ")]
+        stubs = 'O=$1 rc=$2; inner() { echo "the reason"; return "$3"; }; fetch() { echo fetched; }; fail() { echo "$*"; exit 9; }\n'
+        with tempfile.TemporaryDirectory(prefix="bsm-") as t:
+            for rc, after, want in ((0, 0, (0, "fetched\ngoes on\n")), (0, 1, (9, "fetched\nHARNESS the reason\n")), (1, 1, (0, "fetched\ngoes on\n"))):
+                p = subprocess.run([BASH, "-c", stubs.replace('"$3"', str(after)) + part + "echo goes on\n", "x", t, str(rc)], capture_output=True, text=True)
+                self.assertEqual((p.returncode, p.stdout), want, p.stderr)
 
     def test_the_new_room_stays_unused_and_a_failure_is_told(self):
         r = self.shell(lambda r: r.says("unpack", (1, report("unpack", 1, stopped="Input/output error"))))

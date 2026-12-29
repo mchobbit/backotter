@@ -309,7 +309,9 @@ if [[ -n $guided ]]; then
             fail DISKS "something was written to a disk before the word ERASE: see writes.tsv"
         back python3 -I -B "$HERE/guided.py" erase "$R/console" >> "$O/guided.log" 2>&1; rc=$?
     fi
-    inner guided after >> "$O/guided-before" 2>&1; fetch
+    inner guided after > "$O/guided-after" 2>&1; after=$?; fetch
+    # Without its steps nothing below can be judged.  (A restore that failed says so itself.)
+    ((rc != 0 || after == 0)) || fail HARNESS "$(tail -n 1 "$O/guided-after")"
     ((rc != 0)) || cp "$O/restore/guided-run/layout.json" "$O/layout.json" || fail HARNESS "the command's run folder didn't come back"
     ((rc != 0)) || python3 -I -B "$HERE/guided.py" calls "$O/restore/guided-run/run.log" "$O/restore/accept.out" >> "$O/guided.log" 2>&1 || fail COMPARE "$(says)"
     step_error() { says; }

@@ -13,8 +13,9 @@ docs/design/mondo-guided.md, "In the private image").
         restored.  Then it types m, so that the machine goes on
   guided.py watch RUNS OUT
         in the image, beside the command: what rescuer.sh leaves of its steps, made from the
-        newest run folder in RUNS until OUT/stop is there: OUT/steps.tsv, NAME.out and NAME.err of each
-        step, `mounted` and `df-unpack`
+        newest run folder in RUNS: OUT/steps.tsv, NAME.out and NAME.err of each step, `mounted` and
+        `df-unpack`.  What bko-mondo unpack said in JSON becomes the page that it prints without
+        --json, which judge.py reads.  It ends when guided-stop is there, beside OUT
   guided.py calls RUN.LOG PAGE
         whether the calls that wrote are those that bko-mondo's own page PAGE prints, in that order,
         with the erase before them.  Exit 1, and what differs, if not
@@ -22,15 +23,16 @@ docs/design/mondo-guided.md, "In the private image").
 Only the standard library, and nothing of the image's own but what is on the screen."""
 
 import argparse
+import json
 import os
 import re
 import select
 import shlex
-import shutil
 import socket
 import subprocess
 import sys
 import time
+import unicodedata
 
 DONE = re.compile(r"BKO-GUIDED-(\d+)\n")      # (as it was typed it has "$?" there)
 PAGE = "-- Enter: the rest"
@@ -229,7 +231,7 @@ def step_of(argv):
     if (program, word) == ("bko-mondo", "check"):
         return "room", "check.txt"
     if (program, word) == ("bko-mondo", "unpack"):
-        return "unpack", "unpack.txt"
+        return "unpack", "unpack.json"
     if (program, word) != ("bko-holt", "load"):
         return None
     if "--commit" not in argv:
@@ -238,23 +240,102 @@ def step_of(argv):
     return stage, {"mount": "make.events"}.get(stage, stage + ".events")
 
 
-def put(path, text):
-    with open(path + ".new", "w", encoding="utf-8", errors="surrogateescape") as f:
+# entry.rs, unseen: characters that nobody sees, or that change the order of what is around them.
+UNSEEN = re.compile("[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028-\u202e\u2060-\u206f\u3164"
+                    "\ufe00-\ufe0f\ufeff\uffa0\ufff0-\ufffb\U000e0000-\U000e0fff]")
+
+
+def shown(name):
+    """The bytes NAME as bko-mondo prints a name (entry.rs, show)."""
+    return "".join(
+        "\\\\" if c == "\\" else
+        "".join("\\%03o" % b for b in c.encode("utf-8", "surrogateescape"))
+        if 0xdc80 <= ord(c) <= 0xdcff or unicodedata.category(c) == "Cc" or UNSEEN.match(c) else c
+        for c in name.decode("utf-8", "surrogateescape"))
+
+
+def bare_text(text):
+    """A reason as bko-mondo prints it (render.rs, plain)."""
+    return UNSEEN.sub(lambda m: "\\u{%x}" % ord(m[0]), "".join("?" if unicodedata.category(c) == "Cc" else c for c in text))
+
+
+def numbered(n, one, many):
+    return "%d %s" % (n, one if n == 1 else many)
+
+
+COUNTS = (("sets", "set", "sets"), ("files", "file", "files"), ("big_files", "big file", "big files"), ("dirs", "directory", "directories"),
+          ("symlinks", "symbolic link", "symbolic links"), ("hard_links", "hard link", "hard links"), ("devices", "device", "devices"),
+          ("specials", "FIFO or socket", "FIFOs and sockets"), ("xattrs", "extended attribute", "extended attributes"),
+          ("acls", "ACL", "ACLs"), ("bytes", "byte", "bytes"))
+
+
+def page_of(d):
+    """What `bko-mondo unpack` prints without --json, made from its document D (render.rs, text): judge.py
+    reads that page.  Only where its lines are broken can differ."""
+    if d.get("format") != "bko-mondo-unpack":
+        return "bko-mondo: %s\n" % bare_text(str(d.get("text")))
+    m = d["media"]
+    out = ["Mondo backup: %s, %s, %s%s" % (numbered(m["count"], "medium", "media"), numbered(m["sets"], "file set", "file sets"),
+                                           numbered(m["big_files"], "big file", "big files"),
+                                           ", made " + bare_text(m["made"]) if m.get("made") else "")]
+    if d.get("target"):
+        out.append("Target: " + shown(d["target"].encode("utf-8", "surrogateescape")))
+    for key, title in ("incomplete", "Not as in the backup"), ("notes", "Notes"):
+        items, more = d[key]["items"], d[key]["unlisted"]
+        if items or more:
+            out += ["", "%s (%d):" % (title, len(items) + more)]
+        for i in items:
+            path = bytes.fromhex(i["path_hex"]) if i.get("path_hex") else (i.get("path") or "").encode("utf-8", "surrogateescape")
+            out.append("  %s%s%s" % (shown(path) + ": " if path else "", bare_text(i["text"]),
+                                     " (set %d)" % i["set"] if i.get("set") is not None else ""))
+        if more:
+            out.append("  and %d more, too many to list" % more)
+    if d.get("counts"):
+        out += ["", "Restored: " + ", ".join(numbered(d["counts"][k], one, many) for k, one, many in COUNTS)]
+    if d.get("check_now"):
+        out += ["", "Check these now:"]
+        for o in d["check_now"]:
+            out += ["  " + bare_text(o["what"]), "      if wrong:  " + bare_text(o["risk"])]
+    if d.get("stopped"):
+        last = "Stopped: %s.  The rest wasn't tried, and the target can't be used as it is: make its file systems again." % bare_text(d["stopped"])
+    elif d["exit"] == 4:
+        last = "Finished, but the restore is incomplete: not everything is as in the backup, see above."
+    else:
+        last = "Everything in the backup was restored."
+    return "\n".join([*out, "", last, ""])
+
+
+def read(path):
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        return f.read()
+
+
+def put(path, text, like=None):
+    """Writes the file PATH if it has another text, with the time of the file LIKE: judge.py goes by it
+    (Files.unpack_end).  It is made outside of the folder, which is copied while this runs."""
+    if os.path.exists(path) and read(path) == text:
+        return
+    new = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(path))), "guided.new")
+    with open(new, "w", encoding="utf-8", errors="surrogateescape") as f:
         f.write(text)
-    os.replace(path + ".new", path)
+    if like:
+        s = os.stat(like)
+        os.utime(new, ns=(s.st_atime_ns, s.st_mtime_ns))
+    os.replace(new, path)
 
 
 def told(run, out, before):
     """Writes what the run folder RUN says so far, after the steps BEFORE it; the steps that ended."""
-    with open(os.path.join(run, "run.log"), encoding="utf-8", errors="surrogateescape") as f:
-        rows = [(step_of(c[0]), c) for c in commands(f.read()) if c[0]]
+    rows = [(step_of(c[0]), c) for c in commands(read(os.path.join(run, "run.log"))) if c[0]]
     rows = [(s, c) for s, c in rows if s]
     for (name, text), (_, code, _, errors) in rows:
         if code is None:
             continue
         put(os.path.join(out, name + ".err"), "".join(x + "\n" for x in errors))
-        if text and os.path.exists(os.path.join(run, text)):
-            shutil.copyfile(os.path.join(run, text), os.path.join(out, name + ".out"))
+        source = os.path.join(run, text) if text else ""
+        if text and os.path.exists(source):
+            said_ = read(source)
+            put(os.path.join(out, name + ".out"), page_of(json.loads(said_)) if text.endswith(".json") else said_, source)
     put(os.path.join(out, "steps.tsv"), before + "".join("%s\t%d\t%d\n" % (s[0], c[1], c[2]) for s, c in rows if c[1] is not None))
     return [s[0] for s, c in rows if c[1] is not None], [s[0] for s, c in rows if c[1] is None]
 
@@ -267,9 +348,10 @@ def newest(runs):
 
 def watch(runs, out, target="/mnt/bko-target"):
     steps = os.path.join(out, "steps.tsv")
-    before = open(steps, encoding="utf-8").read() if os.path.exists(steps) else ""
+    stop = os.path.join(os.path.dirname(os.path.abspath(out)), "guided-stop")
+    before = read(steps) if os.path.exists(steps) else ""
     while True:
-        last = os.path.exists(os.path.join(out, "stop"))
+        last = os.path.exists(stop)
         run = newest(runs)
         if run and os.path.exists(os.path.join(run, "run.log")):
             ended, now = told(run, out, before)

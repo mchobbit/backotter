@@ -597,6 +597,15 @@ Enter: look again   q: stop""", self.text(d))
         self.assertEqual(self.group(scan(disc(0, 1, False), drives=2))["next"], "incomplete")
         self.assertEqual(self.group(scan(disc(0, 1, True)))["next"], "one")
 
+    def test_folders_that_are_too_far_down(self):
+        """It won't say "none" of a file system of which it searched only the first folders."""
+        s = scan(*three(), limits=[{"device": "/dev/sdc1", "what": "folders", "max": 4}, {"device": "/dev/sdb1", "what": "folders", "max": 4}])
+        d = self.group(s)
+        self.assertEqual(d["screen"][:2], ["  /dev/sdb1  (ext4, labelled backups)  ... a Mondo backup",
+                                           "  /dev/sdc1  (exfat, labelled old)     ... none up to 4 folders down"])
+        self.assertNotIn("the search stopped", self.text(d))
+        self.assertIn({"disk": "/dev/sdc", "what": "sdc1 (only up to 4 folders down)", "folders": 4}, d["doubts"])
+
     def test_none(self):
         d = self.group(scan())
         self.assertEqual(d["next"], "none")
@@ -834,6 +843,30 @@ Old disk vda (16 GiB, starts the machine) goes onto:  1-2, or q to stop""")
         # And if it isn't found at all, nothing is offered.
         self.fails(1, *self.pick(facts=self.facts(disks[:-1])))
 
+    def test_a_disk_is_known_again_by_its_size_and_model_too(self):
+        """Without a serial number these are all that there is.  Another disk isn't held for the lack of one."""
+        s = scan(*three(), medium(3, 2, False, device="/dev/sdz1", disks=["/dev/sdz"], serial="another"))
+        s["disks"].append({"name": "/dev/sdz", "type": "disk", "model": "M", "serial": None, "size_bytes": 32 * GB, "tran": "sata"})
+        found = self.group(s, "--backup", self.group(s)["backups"][0]["key"])
+        for model, size, code in (("M", 32 * GB, "medium"), ("N", 32 * GB, None), ("M", 33 * GB, None)):
+            shutil.rmtree(self.t / "sys_block")
+            f = self.facts(world() + [disk("sdg", model, None, size, "sata")])
+            d, codes = self.refused(f, found=[found])
+            self.assertEqual((codes.get("/dev/sdg"), "/dev/sdg" in d["offered"]), (code, code is None), (model, size))
+
+    def test_what_is_only_a_container_has_no_doubt(self):
+        """A disk that was connected after the search: what is on it could have been searched, or not."""
+        for fstype, doubt in (("ext4", True), ("vfat", True), ("swap", False), ("LVM2_member", False), ("crypto_LUKS", False),
+                              ("linux_raid_member", False), ("zfs_member", False)):
+            shutil.rmtree(self.t / "sys_block")
+            f = self.facts(world() + [disk("sdg", "M", "9", 32 * GB, "sata", part("/dev/sdg1", GB, fstype, None, "g1"))])
+            self.assertEqual("It wasn't searched for a Mondo backup." in self.flat(self.refused(f)[0]), doubt, fstype)
+
+    def test_a_backup_on_a_disc(self):
+        """An optical drive is no disk that could be missing."""
+        d = self.word(*self.pick(found=[self.group(scan(disc(0, 1, True)))]))
+        self.assertEqual((d["next"], d["offered"]), ("disk", ["/dev/sda", "/dev/nvme0n1"]))
+
     def test_each_reason(self):
         """It won't offer a USB disk, an SD card, a read-only disk, a smaller one, one with other sectors, or one that can't be
         told from another."""
@@ -856,6 +889,11 @@ Old disk vda (16 GiB, starts the machine) goes onto:  1-2, or q to stop""")
             disks = world() + [disk("sdg", "M", serials[0], 32 * GB, "sata"), disk("sdh", "M ", serials[1], 32 * GB, "sata")]
             got = self.refused(self.facts(disks))[1]
             self.assertEqual((got.get("/dev/sdg"), got.get("/dev/sdh")), (codes, codes))
+        # Of another size, or another model, they can be told apart.
+        for other in (disk("sdh", "M", None, 33 * GB, "sata"), disk("sdh", "N", None, 32 * GB, "sata")):
+            shutil.rmtree(self.t / "sys_block")
+            got = self.refused(self.facts(world() + [disk("sdg", "M", None, 32 * GB, "sata"), other]))[1]
+            self.assertEqual((got.get("/dev/sdg"), got.get("/dev/sdh")), (None, None))
         # A twin that isn't offered itself counts as well.
         disks = world() + [disk("sdg", "M", None, 32 * GB, "sata"), disk("sdh", "M", None, 32 * GB, "usb")]
         shutil.rmtree(self.t / "sys_block")
@@ -1102,6 +1140,36 @@ class Plan(Base):
                         (dict(good, exit=0, problems=[{"code": "in_use"}]), 0), (dict(good, schema=2), 0)):
             self.assertEqual(self.judge(d, code)["next"], "stop")
 
+    def test_the_plans_own_exit_status_has_to_be_the_programs(self):
+        """Each of these would be a usual answer if the two agreed."""
+        good, bad = self.plan(self.c, self.f), self.plan(self.c, self.f, [{"code": "in_use", "text": "x"}])
+        for d, agrees, want in ((good, 0, "ok"), (bad, 4, "in_use")):
+            self.assertEqual(self.judge(d, agrees)["next"], want)
+            for exit in (0, 1, 4, None):
+                if exit != agrees:
+                    self.assertEqual(self.judge(dict(d, exit=exit), agrees)["next"], "stop", (want, exit))
+
+    def test_a_plan_after_the_erase_may_not_erase_again(self):
+        """It won't take a plan that erases a disk after the question about the erase is over."""
+        argv = ["--exit", 0, "--choice", self.put(self.c), "--facts", self.put(self.f)]
+        for will, want in ((True, "stop"), (None, "stop"), ("no", "stop"), (False, "ok")):
+            p = self.plan(self.c, self.f)
+            p["disks"][0]["target"]["will_erase"] = will
+            d = self.word("plan", self.put(p), *argv, "--after-erase")
+            self.assertEqual((d["next"], d["hash"]), (want, HASH if want == "ok" else None), will)
+            if want == "stop":
+                self.assertEqual(d["reason"], "/dev/nvme0n1 doesn't have the partitions that were just made, so bko-holt would erase it again.")
+            # Before the erase that is as it should be.
+            self.assertEqual(self.word("plan", self.put(p), *argv)["next"], "ok")
+        # Of two disks one is enough.
+        lay = Disks.two(self)
+        c = self.choice("vda=/dev/sda,vda=fill", "vdb=/dev/nvme0n1", layout=lay, facts=self.f)
+        p = self.plan(c, self.f)
+        for row, will in zip(p["disks"], (False, True)):
+            row["target"]["will_erase"] = will
+        d = self.word("plan", self.put(p), "--exit", 0, "--choice", self.put(c), "--facts", self.put(self.f), "--after-erase")
+        self.assertEqual((d["next"], d["reason"][:12]), ("stop", "/dev/nvme0n1"))
+
     def test_an_odd_end_keeps_the_problems_text(self):
         """Both are shown: that the end is odd, and what bko-holt said."""
         d = self.judge(self.plan(self.c, self.f, [{"code": "in_use", "text": "the disk is held"}], exit=1), 1)
@@ -1117,10 +1185,11 @@ class Plan(Base):
 class There(Base):
 
     def world(self):
-        """Two ISO files on a disk, as the mounts and /sys show them."""
+        """Two ISO files on a disk, as the mounts and /sys show them: bko-store mounts an ext4 through a loop device."""
         top = self.t / "fs/sdb1"
         (top / "my backups").mkdir(parents=True)
-        self.lines, media = ["40 1 8:17 / %s ro - ext4 /dev/sdb1 ro" % top], []
+        self.lines, media = ["40 1 7:7 / %s ro - ext4 /dev/loop7 ro" % top], []
+        self.backing("loop7", "/dev/sdb1")
         for n in (1, 2):
             f = top / "my backups" / ("mondorescue-%d.iso" % n)
             f.write_bytes(b"x" * n)
@@ -1132,6 +1201,11 @@ class There(Base):
         self.top = top
         return self.group(scan(*media))
 
+    def backing(self, loop, to):
+        d = self.t / "sys_block" / loop / "loop"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "backing_file").write_text(to + "\n")
+
     def there(self, found, lines=None, read=lambda *a: None):
         (self.t / "mountinfo").write_text("\n".join(self.lines if lines is None else lines) + "\n")
         with mock.patch.object(g, "blocks_read", read):
@@ -1141,7 +1215,8 @@ class There(Base):
         f, asked = self.world(), []
         self.assertEqual(self.there(f, read=lambda *a: asked.append(a))["next"], "yes")
         self.assertEqual(asked, [("/dev/sdb", "disk", 2000398934016)])
-        for lines in (self.lines[1:], self.lines[:-1], [self.lines[0].replace("sdb1", "sdx1", 2).replace("fs/sdx1", "fs/sdb1")] + self.lines[1:],
+        for lines in (self.lines[1:], self.lines[:-1], [self.lines[0].replace("/dev/loop7", "/dev/loop8")] + self.lines[1:],
+                      [self.lines[0].replace("/dev/loop7", "/dev/sdx1")] + self.lines[1:],
                       [x.replace("/dev/loop1", "/dev/loop9") for x in self.lines],
                       self.lines + ["50 1 0:9 / %s ro - tmpfs tmpfs ro" % self.top]):
             d = self.there(f, lines)
@@ -1157,6 +1232,36 @@ class There(Base):
         self.assertEqual(self.there(f)["next"], "gone")
         iso.unlink()
         self.assertEqual(self.there(f)["next"], "gone")
+
+    def test_what_the_mount_shows(self):
+        """The disk's file system through a loop device, as bko-store mounts ext4, XFS, F2FS and NTFS, or by itself as the others;
+        and a btrfs that names another one of its devices.  Not another file system, though it is on the same disk."""
+        f = self.world()
+        for d in ("sdb/sdb1", "sdb/sdb2", "sdc/sdc1", "sdx/sdx1", "dm-4/slaves/sdc1", "dm-5/slaves/sdx1"):
+            (self.t / "sys_block" / d).mkdir(parents=True)
+
+        def next_of(source, fstype="ext4", disks=None):
+            found = copy.deepcopy(f)
+            for m in found["scan"]["media"] if disks else ():
+                m["disks"] = disks
+            line = self.lines[0].replace("- ext4 /dev/loop7", "- %s %s" % (fstype, source))
+            return self.there(found, [line] + self.lines[1:])["next"]
+        self.assertEqual((next_of("/dev/loop7"), next_of("/dev/sdb1", "exfat")), ("yes", "yes"))
+        for to in ("/dev/sdx1", "/dev/sdb2"):
+            self.backing("loop7", to)
+            self.assertEqual((next_of("/dev/loop7"), next_of(to)), ("gone", "gone"), to)
+        two = ["/dev/sdb", "/dev/sdc"]
+        for source, want in (("/dev/sdb1", "yes"), ("/dev/sdc1", "yes"), ("/dev/sdc", "yes"), ("/dev/dm-4", "yes"), ("/dev/sdx1", "gone"),
+                             ("/dev/dm-5", "gone")):
+            self.assertEqual(next_of(source, "btrfs", two), want, source)
+        self.assertEqual(next_of("/dev/sdc1", "ext4", two), "gone")
+
+    def test_an_iso_file_without_a_loop_device(self):
+        """The search couldn't tell which one it is, so nothing says that it is still there."""
+        f = self.world()
+        f["scan"]["media"][0]["loop"] = None
+        self.assertEqual(self.there(f)["next"], "gone")
+        self.assertEqual(self.there(f, self.lines[:1] + self.lines[2:])["next"], "gone")
 
     def test_blocks(self):
         """The reads themselves, on a file: it takes the first, a middle and the last block."""
@@ -1437,7 +1542,16 @@ class Confirm(Base):
         s["bad_isos"], s["limits"] = [], [{"device": "/dev/nvme0n1p1", "what": "iso_files", "max": 200}]
         self.assertIn("wasn't seen: nvme0n1p1 (only its first 200 ISO files were looked into).",
                       self.flat(self.word(*self.make(facts=f, found=[self.group(s)]))))
-        s["limits"] = []
+        # What is so with nearly every system disk has a sentence of its own.
+        s["limits"] = [{"device": "/dev/nvme0n1p1", "what": "folders", "max": 4}]
+        deep = "It was searched for a Mondo backup only up to 4 folders down."
+        for page in self.make(facts=f, found=[self.group(s)]), self.pick(facts=f, found=[self.group(s)]):
+            flat = self.flat(self.word(*page))
+            self.assertIn(deep, flat)
+            self.assertNotIn("wasn't seen: nvme0n1p1", flat)
+        s["bad_isos"] = [{"device": "/dev/nvme0n1p1", "path": "/m.iso", "why": "x", "size_bytes": 5}]
+        self.assertIn("wasn't seen: /m.iso on nvme0n1p1 (it can't be opened). " + deep, self.flat(self.word(*self.make(facts=f, found=[self.group(s)]))))
+        s["bad_isos"], s["limits"] = [], []
         for n in range(1, 7):
             s["not_looked_at"].append({"device": "/dev/nvme0n1p%d" % (n + 1), "fstype": "x", "label": None, "size_bytes": 1,
                                        "disks": ["/dev/nvme0n1"], "code": "partial", "why": "why %d" % n})
@@ -1668,6 +1782,22 @@ class Events(Base):
             self.assertEqual(self.judge(e, 0, stage, "mount")["next"], "failed")
             cut = "".join(json.dumps(x) + "\n" for x in e)[:-20]
             self.assertEqual(self.judge(cut, 0, stage)["next"], "failed")
+
+    def test_a_stream_that_isnt_whole(self):
+        """It ended with 0, and all that was asked for is done; but its end, or a step that began, is missing."""
+        e = self.real("app-rec-start-again/31-partition")
+        end = e.pop()
+        self.assertEqual((end["event"], end["exit"], self.judge(e + [end], 0, "partition")["next"]), ("end", 0, "ok"))
+        self.assertEqual(self.judge(e, 0, "partition")["next"], "failed")
+        self.assertEqual(self.judge(e + [{"event": "cmd_done", "exit": 0}], 0, "partition")["next"], "failed")
+        d = self.judge(e + [{"event": "stage", "stage": "format", "commands": 1}, end], 0, "partition")
+        self.assertEqual((d["next"], d["step"]), ("failed", "format"))
+
+    def test_a_command_without_a_stage_is_something_begun(self):
+        start, end = self.real("app-rec-start-again/31-partition")[0], {"event": "end", "exit": 1, "stopped": False}
+        self.assertEqual(self.judge([start, end], 1, "partition")["next"], "untouched")
+        for event in ("cmd", "cmd_done", "progress", "stage_done"):
+            self.assertEqual(self.judge([start, {"event": event}, end], 1, "partition")["next"], "failed", event)
 
     def test_nothing_was_begun(self):
         start, end = self.real("app-rec-start-again/31-partition")[0], {"event": "end", "exit": 4, "stopped": False}
@@ -1920,9 +2050,48 @@ Enter: start it   l: save the logs   p: power off   m: menu""")
         d = self.word("places", "--facts", self.put(self.f), "--found", both)
         # Without --stick it is one more USB disk; sdb and sdc hold media.
         self.assertEqual(d["places"], ["/dev/sdd3", "/dev/sde1"])
+        # Not on a disk that can't be written to, and on the stick only on its own partition for that.
+        disks = world()
+        disks[3]["ro"] = True
+        disks[4]["children"].append(part("/dev/sdd4", GB, "vfat", "MORE", "dd-4"))
+        disks[5]["children"] = [part("/dev/sde1", GB, "btrfs", "pool", "p")]
+        disks[4]["children"].append(part("/dev/sdd5", GB, "btrfs", "pool", "p"))
+        disks.append(disk("sdg", "M", "g", 32 * GB, "usb", part("/dev/sdg1", GB, "vfat", "BACKOTTER", "g1")))
+        d = self.word("places", "--facts", self.put(self.facts(disks)), "--found", self.put(self.found), "--stick", "/dev/sdd")
+        self.assertEqual(d["places"], ["/dev/sdd3", "/dev/sdg1"])
+        self.assertIn("2. sdg1, vfat", self.flat(d))
         disks = [d for d in world() if d["name"] in ("/dev/sda", "/dev/nvme0n1", "/dev/sdb")]
         d = self.word("places", "--facts", self.put(self.facts(disks)), "--found", self.put(self.found))
         self.assertEqual((d["next"], d["places"], self.do(d, "")), ("none", [], ["stop", ""]))
+
+    def test_same_place(self):
+        """It won't take another disk for the place that was chosen for the logs, though it has its name."""
+        more = ["--found", self.put(self.found), "--choice", self.put(self.c), "--stick", "/dev/sdd"]
+        shown = self.put(self.word("places", "--facts", self.put(self.f), *more))
+
+        def now(device, change=lambda disks: None):
+            disks = world()
+            change({d["name"]: d for d in disks})
+            shutil.rmtree(self.t / "sys_block")
+            d = self.word("same-place", "--shown", shown, "--device", device, "--facts", self.put(self.facts(disks)), *more)
+            self.assertEqual(d["next"] == "changed", bool(d["screen"]))
+            return d["next"], d["fstype"]
+        self.assertEqual((now("/dev/sde1"), now("/dev/sdc1"), now("/dev/sdd3")), (("same", "vfat"), ("same", "exfat"), ("same", "vfat")))
+        # What another disk is now doesn't matter.
+        self.assertEqual(now("/dev/sde1", lambda d: d["/dev/sdc"].update(serial="other")), ("same", "vfat"))
+        for change in (dict(model="other"), dict(serial="other"), dict(size=1), dict(children=[]), dict(tran="sata"), {"log-sec": 4096}):
+            for disk_, part_ in (("/dev/sde", "/dev/sde1"), ("/dev/sdd", "/dev/sdd3")):
+                self.assertEqual(now(part_, lambda d: d[disk_].update(change)), ("changed", None), (disk_, change))
+        self.assertEqual(now("/dev/sde1", lambda d: d["/dev/sde"].update(ro=True)), ("changed", None))
+        for change in (dict(uuid="other"), dict(fstype="ext4"), dict(label="other"), dict(size=5), dict(partuuid="x"), dict(mountpoints=["/x"])):
+            self.assertEqual(now("/dev/sde1", lambda d: d["/dev/sde"]["children"][0].update(change)), ("changed", None), change)
+        # The backup's disk got that name.
+        def swap(d):
+            old = dict(d["/dev/sde"])
+            d["/dev/sde"].update(d["/dev/sdb"], name="/dev/sde", kname="/dev/sde", children=[part("/dev/sde1", 2000397795328, "ext4", "backups", "bb-1")])
+            d["/dev/sdb"].update(old, name="/dev/sdb", kname="/dev/sdb", children=[part("/dev/sdb1", 15 * GB, "vfat", "NOTES", "ee-1")])
+        self.assertEqual(now("/dev/sde1", swap), ("changed", None))
+        self.fails(1, "same-place", "--shown", shown, "--device", "/dev/sda1", "--facts", self.put(self.f), *more)
 
 
 if __name__ == "__main__":

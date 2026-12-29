@@ -806,13 +806,13 @@ SAID=''
 
 # ---- steps 6 and 8: what would stop the restore --------------------------------------------------------------
 
-# make_plan FACTS: bko-holt's plan in PLAN, and what the guide makes of it in SAID and NEXT.
+# make_plan FACTS [OPTION]: bko-holt's plan in PLAN, and what the guide makes of it in SAID and NEXT.
 make_plan() {
     fresh PLAN plan .json
     tool quiet "$PLAN" "$HOLT" load "$LAYOUT" "${LOAD[@]}" --json
     PLAN_RC=$RC
     json_get "$PLAN" text >"${PLAN%.json}.txt" 2>>"$LOG"
-    doc SAID plan-said plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$1"
+    doc SAID plan-said plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$1" "${@:2}"
 }
 
 # look_ahead: the IDs and bko-holt's plan.  Fails if it has to go on elsewhere (GO).
@@ -1052,7 +1052,8 @@ restore() {
 
 # plan_again: the plan for the steps after the erase, in HASH.  bko-holt's plan
 # also has what it finds on the disk, and closes what holds it: so the one of the
-# ERASE screen needn't be right any more.  It has to be for the same disks.
+# ERASE screen needn't be right any more.  It has to be for the same disks, and it
+# may not erase them again: nobody said ERASE to that.
 plan_again() {
     local facts=$FACTS now
     get_facts
@@ -1062,7 +1063,7 @@ plan_again() {
         WHY="the disk isn't the one that was erased any more: ${WHY//$'\n'/; }"
         return 1
     fi
-    make_plan "$now"
+    make_plan "$now" --after-erase
     if [[ $NEXT != ok ]]; then
         WHY=$(field "$SAID" reason) || broken
         WHY="bko-holt can't go on after the erase: $WHY"
@@ -1241,14 +1242,26 @@ save_logs() {
     local said keep facts=$FACTS fs name n=1 why
     keep=$STEP
     [[ $INPUT == yes ]] || return 0
-    get_facts
-    doc said places places --facts "$FACTS" "${FOUNDS[@]}" ${CHOICE:+--choice "$CHOICE"} "${STICK_ARGS[@]}"
-    FACTS=$facts
-    ask "$said"
-    [[ $DO == save ]] || return 0
-    wrap_up
+    while :; do
+        get_facts
+        doc said places places --facts "$FACTS" "${FOUNDS[@]}" ${CHOICE:+--choice "$CHOICE"} "${STICK_ARGS[@]}"
+        FACTS=$facts
+        ask "$said"
+        [[ $DO == save ]] || return 0
+        wrap_up
+        # Another disk can have that name by now, the backup's too.
+        get_facts
+        doc said same-place same-place --shown "$said" --device "$VALUE" --facts "$FACTS" "${FOUNDS[@]}" \
+            ${CHOICE:+--choice "$CHOICE"} "${STICK_ARGS[@]}"
+        FACTS=$facts
+        case $NEXT in
+            same) break ;;
+            changed) screen "$said" ;;
+            *) unknown "$NEXT" ;;
+        esac
+    done
     STEP=$keep
-    fs=$(blkid -p -s TYPE -o value "$VALUE" 2>/dev/null)
+    fs=$(field "$said" fstype) || broken
     mkdir -p "$SAVE"
     if [[ -z $fs ]] || ! why=$(mount -t "$fs" -o rw,nodev,nosuid,noexec "$VALUE" "$SAVE" 2>&1); then
         show "" "The logs weren't saved: $VALUE can't be mounted."
@@ -1342,6 +1355,13 @@ finish() {
 for x in "$HOLT" "$MONDO" "$STORE" "$GUIDE" "$STACKSPY"; do
     [[ -x $x ]] || { echo "bko-stick-mondo: this image lacks $x" >&2; exit 1; }
 done
+# DECISION(mondo-dry-run): in a dry run's boot the command doesn't start at all.  Alternative: every step but the erase.
+# Default, not asked.
+if cmdline_has bko.dry-run; then
+    echo "A dry run (bko.dry-run): bko-stick-mondo isn't started, since it erases disks." >&2
+    echo "Restart the computer without the dry run to use it." >&2
+    exit 1
+fi
 stick_lock bko-stick-mondo 1
 mkdir -p "$RUNS" "$PROBE" || exit 1
 stamp=$(date -u +%Y%m%d-%H%M%S)

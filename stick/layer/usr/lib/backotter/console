@@ -508,7 +508,8 @@ notes_screen() {
     done
     # DECISION(mondo-menu-item): the first notes and the text menu name bko-stick-mondo; bko-rescue doesn't.
     # Alternative: a line on bko-rescue's own "no backups" screen.  User, 2026-12-29.
-    [[ ! -x $MONDO ]] || text+=$'\nAn old Mondo Rescue backup?  Choose Shell, then type: bko-stick-mondo\n'
+    # In a dry run it doesn't start.
+    [[ ! -x $MONDO ]] || cmdline_has "$DRY_ARG" || text+=$'\nAn old Mondo Rescue backup?  Choose Shell, then type: bko-stick-mondo\n'
     printf '%s\nEnter: start bko-rescue (or wait %s s; "menu" in its shell shows this again) ' "$text" "$1"
 }
 

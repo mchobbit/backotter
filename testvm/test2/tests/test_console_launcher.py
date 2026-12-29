@@ -342,6 +342,12 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertNotIn("Mondo", r.stdout)
         r, _ = lib.run(self.mondo(lib) + notes + 'ram_line() { :; }\nfirst_notes; echo end', stdin="\n")
         self.assertEqual(r.stdout, "end\n")
+        # Not in a dry run, in which the command doesn't start.
+        with open(lib.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz bko.dry-run quiet\n")
+        r, _ = lib.run(self.mondo(lib) + notes + 'ram_line() { echo "from RAM"; }\nfirst_notes', stdin="\n")
+        self.assertIn("\nfrom RAM\n", r.stdout, r.stderr)
+        self.assertNotIn("Mondo", r.stdout)
 
     def test_a_boot_run_whose_console_died_keeps_no_other_console_waiting(self):
         # RT14 review: the boot's run on the primary console ends with "ended" in its mark; one

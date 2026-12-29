@@ -213,7 +213,8 @@ def mondo():
 def holt():
     """Like the real one, which the command must not take for simpler than it is: under --json it ends at a Ctrl-C, also
     when it was started where SIGINT is ignored; its plan, and so the hash, has what holds a disk in it; and the boot stage
-    of a UEFI system fails where the firmware can't be written to."""
+    of a UEFI system fails where the firmware can't be written to.  And its plan erases a disk, but for one that has the
+    partitions that this session made."""
     n = call()
     efi = os.path.isdir(os.path.join(T, "efi"))
     if args[0] == "--version":
@@ -243,6 +244,8 @@ def holt():
                     os.unlink(os.path.join(T, "holt", f))
         elif stage != "boot":
             write("holt/partition.unfinished", "")
+        if stage in ("partition", "close"):
+            write("state/made", json.dumps({d["name"]: d["ptuuid"] for d in state("disks") if stage == "partition"}))
         os.makedirs(os.path.join(T, "holt/log"), exist_ok=True)
         write("holt/log/load.log", stage + "\n", "a")
         stages = ["format", "mount"] if stage == "mount" else [stage]
@@ -250,7 +253,10 @@ def holt():
         for s in stages:
             lines += [{"event": "stage", "stage": s}, {"event": "stage_done", "stage": s}]
         lines.append({"event": "end", "exit": 0, "stopped": False})
-        end(*said(stage, (0, "".join(json.dumps(x) + "\n" for x in lines))))
+        code, out = said(stage, (0, "".join(json.dumps(x) + "\n" for x in lines)))
+        if stage == "partition" and code:
+            write("state/made", "{}")
+        end(code, out)
     doc = state("plan")
     row, layout, disks = doc["disks"][0], state("layout"), {d["name"]: d for d in state("disks")}
     doc["disks"], doc["erase"] = [], every("--erase")
@@ -262,7 +268,8 @@ def holt():
         d = disks[node]
         r = json.loads(json.dumps(row))
         r["source"].update(name=old, size_bytes=next(x["size_bytes"] for x in layout["layout"]["storage"]["disks"] if x["name"] == old))
-        r["target"].update(node=node[5:], path=node, by_id=link, size_bytes=d["size"], serial=d["serial"], unread=None)
+        made = state("made", {})
+        r["target"].update(will_erase=not (node in made and made[node] == d["ptuuid"]), node=node[5:], path=node, by_id=link, size_bytes=d["size"], serial=d["serial"], unread=None)
         doc["disks"].append(r)
     # Each plan has another hash, so that it shows which one is used.
     doc.update(ok=True, exit=0, problems=[], plan_sha256="%064x" % (n + 1), text="# the plan\n")

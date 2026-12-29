@@ -22,6 +22,7 @@
 #                               `media` mounted is unmounted, for that command mounts the
 #                               backup itself; and guided.py writes down its steps from now on
 #   stick-inner.sh guided after  a copy of its run folder in out/guided-run, and `media` again
+#                               once guided.py has ended.  Fails if that had a fault
 #   stick-inner.sh disks WHEN   WHEN, disk, serial number, writes and sectors written so far
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE" && mkdir -p out || exit 1
@@ -145,11 +146,18 @@ guided() {
         [ -x /usr/local/bin/bko-stick-mondo ] || { echo "the image has no bko-stick-mondo"; return 1; }
         for d in $M/* /mnt/work; do umount "$d" || return 1; done
         ! findmnt -rn -o TARGET | grep -E '^/mnt/' || { echo "still mounted"; return 1; }
-        nohup setsid python3 -I -B "$HERE/guided.py" watch /run/backotter/stick-mondo out > out/guided-watch.log 2>&1 < /dev/null & ;;
+        # (guided-ended also when it fails, so that `after` doesn't wait for nothing.)
+        rm -f guided-stop guided-ended
+        nohup setsid bash -c 'python3 -I -B guided.py watch "$1" out > out/guided-watch.log 2>&1; echo "$?" > guided-ended' \
+            guided /run/backotter/stick-mondo > /dev/null 2>&1 < /dev/null & ;;
     after)
         run=$(ls -d /run/backotter/stick-mondo/[0-9]* | tail -n 1) && [ -s "$run/run.log" ] || { echo "it left no run folder"; return 1; }
-        mkdir -p out/guided-run && cp -r "$run/." out/guided-run/ || return 1
-        sleep 2                 # guided.py looks once a second
+        mkdir -p out/guided-run && cp -r "$run/." out/guided-run/ || { echo "its run folder couldn't be copied"; return 1; }
+        # It looks once a second, and once more when it is told to stop.  From then on it writes nothing.
+        touch guided-stop
+        for _ in {1..60}; do [ ! -s guided-ended ] || break; sleep 1; done
+        [ "$(cat guided-ended 2> /dev/null)" = 0 ] && [ ! -s out/guided-watch.log ] ||
+            { echo "guided.py watch: $(tail -n 1 out/guided-watch.log 2> /dev/null | grep . || echo "it didn't end")"; return 1; }
         media > /dev/null ;;    # `tools` looks into it once more
     *) return 2 ;;
     esac

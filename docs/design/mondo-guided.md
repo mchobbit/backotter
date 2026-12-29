@@ -3,12 +3,13 @@
 Status: version 1 is built, 2026-12-29, with the recommended choice for each decision in section 10
 (user, 2026-12-29; D1: (b), so bko-rescue is as it was).  What the parts pass to each other, and where
 the code differs from this paper, is in mondo-guided-interfaces.md; the user's guide is
-docs/bko-stick-mondo.md.  What three reviews of the first draft changed is in section 11.
+docs/bko-stick-mondo.md.  What three reviews of the first draft changed is in section 11, and so is what
+three reviews of the program changed.
 
 Tested: each part, and the whole command on a terminal, with stand-ins for the disks, `bko-mondo` and
 `bko-holt` (section 8, "Unit tests").  **Not tested yet**: anything in the image.  `stick.sh
 --guided` is written, and hasn't run; so the six first runs, the planted faults, and a real
-computer are all still to come.  Step 5 of "Order of work" too: a review of its own, before that.
+computer are all still to come.  Step 5 of "Order of work", the review, is done (2026-12-29).
 Not built: the second piece, and what section 9 leaves out.
 
 This is about someone who has an old Mondo Rescue backup and wants the computer back.  The backup
@@ -61,7 +62,7 @@ Words used here:
 9. Copy the files, make the system start, close the disks.
 10. Say what was restored, what wasn't, and what to do if the computer doesn't start.
 
-A usual run asks for: Enter, `y`, `accept`, the disk, the new room, `ERASE`, Enter.
+A usual run asks for: Enter, `y`, `accept`, the disk, the new room, Enter (after the long read), `ERASE`, Enter.
 
 ---
 
@@ -73,6 +74,11 @@ characters.  A screen that is longer than the terminal is shown a page at a time
 
 A wrong answer never ends the command: it says what was typed and asks again.  `q` stops, and
 so does the end of the input.
+
+What was typed before a question was on the screen is no answer to it, at any question.  After a long
+text that is no question (the details, the list of what can't be restored), and after the result of
+the long read, the command waits for Enter: on a console of 24 lines the next screen would push the
+text away.
 
 ### Screen 0: start
 
@@ -239,6 +245,17 @@ Old disk vda (16 GiB, starts the machine) goes onto:  1-2, or q to stop
 A disk that looks like the old computer's own (section 3) has one more line in this list:
 `looks like the old computer's own disk`.
 
+The search can't see everything (section 2): an encrypted partition, an ISO file that can't be
+opened, a file system with too many ISO files.  A disk with something of that kind is still offered,
+with a line here, on screen 7, and in the question where the logs go:
+
+```
+       It can hold a Mondo backup that wasn't seen: /old/m-1.iso on nvme0n1p1
+       (it can't be opened).
+```
+
+A disk that wasn't there in the search has "It wasn't searched for a Mondo backup."
+
 For a larger disk:
 
 ```
@@ -271,6 +288,9 @@ No damage was found.  The files fit:
   /boot  (ext4 on vda1)   the files take about 107.6 MiB, and it holds 926.3 MiB
 
 Mondo saved 21,344 files without a checksum.  Damage in those can't be seen.
+
+Press Enter to go on, or type q to stop.
+>
 ```
 
 "No damage was found" and not "the backup is good": about half of the files can have no checksum
@@ -391,6 +411,10 @@ A disk's block gets these lines where they are true:
 | it has file system IDs of the backup | the paragraph above ("the old computer's own disk"), with "or an earlier restore of this backup" if this session made one there |
 | it is part of an LVM group, a RAID, or a btrfs or ZFS that is also on a disk that isn't erased | `Part of a group with /dev/sdg.  What the group holds is lost on both.` |
 | `bko-holt` couldn't read all of it (`unread` in the plan) | `Couldn't be read everywhere: there may be more on it than is shown.  The disk may be failing.` |
+| `pvs` couldn't say which disks an LVM group is on | `Part of an LVM group that couldn't be read.  Data on other disks may be lost too.` |
+| the search couldn't see all of it | the line of screen 5 about a backup that wasn't seen |
+| the plan has notes with "WARNING" | `bko-holt, which makes the disk, warns of this:`, and each of them |
+| no start entry can be made in the firmware (section 4, "BIOS and UEFI") | `This computer's firmware can't be written to now, so no start entry is made in it.` and what is done instead |
 | several disks are erased | `No Mondo backup of a computer with several disks has been restored by us yet.` (until a test has) |
 
 Anything but the word:
@@ -463,6 +487,10 @@ The system was made to start.  Not as in the old computer:
   The whole list: /run/backotter/stick-mondo/20261227-191500/unpack.txt
 ```
 
+If the boot step gave warnings, they are here as well (`The step that makes the system start gave 2
+warnings:`).  The first line stays `RESTORED`: `bko-holt` calls the step done.  If no start entry was
+made in the firmware, the screen says so, and how to start the disk from the firmware's menu.
+
 What an expert can check in the restored system (`check_now` in the JSON) goes to the log, with one
 line here: "What to check in the restored system: l saves it with the logs."
 
@@ -498,7 +526,11 @@ The words after "Why" and "What you can do" depend on the cause:
 | the boot step or the closing failed | the step | "Try that step again" (section 5) |
 | anything else | | "Save the logs, and ask for help with them." |
 
-After the same cause twice, Enter no longer runs it again: the person has to choose.
+After the same reason twice, Enter no longer runs it again: the person has to choose.  For the first
+three rows the cause is the reason.  For the others it is the same step with the same words.
+
+In a second try the disk has been erased already.  So no screen of it says "Nothing was erased", but
+"Nothing more was erased".
 
 ### Screen U: a system that can't be restored whole
 
@@ -578,7 +610,7 @@ them.  It is the first thing to check when this is built.  If one is missing, th
 (A FAT32 disk can't hold a file of 4 GiB or more; DVD-sized ISO files can be larger.)
 
 Encrypted disks (LUKS), LVM groups that aren't active and RAID members aren't opened.  They
-are named on the screen as "not looked at".
+are named on the screen as "not looked at", and where their disk is offered (screen 5).
 
 ### Always read-only
 
@@ -589,7 +621,7 @@ The mounts are the ones `bko-store scan` and `stick.sh` use now:
 | ext3, ext4 | `ro,noload,loop` |
 | ext2 | `ro,loop` |
 | XFS | `ro,norecovery,loop` |
-| btrfs | `ro,rescue=nologreplay` |
+| btrfs | `ro,rescue=nologreplay,subvolid=5`: the whole of it, whatever its usual subvolume is |
 | F2FS | `ro,norecovery,loop` |
 | FAT, exFAT, NTFS | `ro` |
 | an ISO file or a disc | `ro` (an ISO file through `loop`) |
@@ -601,7 +633,8 @@ error (the comment at `RO_OPTS` in `bko-store`).  The loop device is itself read
   They look for a mount by the partition's name, and a mount through a loop device has another
   name: `ro_release` would make a partition writable that is still in use.
 - A file system that the person has mounted already is read through a read-only bind of that mount, as
-  `choose_backup` in `bko-stick-restore` does.
+  `choose_backup` in `bko-stick-restore` does.  A btrfs of which only a subvolume is mounted is mounted
+  once more, whole and read-only.  Where only a part of a file system can be seen, the screen says so.
 - The proof is a test: after the search, each kind of file system has the SHA-256 it had.
 
 **Order of closing**: first the ISO files, then the file systems they are on.
@@ -822,9 +855,10 @@ Copy the ISO files to another disk, unplug /dev/sda, and run this command again.
 | 6 | look ahead | compare the IDs (section 3); `LOAD --json` | 0.  4: the plan has problems, see below.  3: the layout can't be loaded |
 | 7 | check | `bko-mondo check --layout W/layout.json MEDIA --json` | 0: no damage, fits.  4: sort by code, below.  7: doesn't fit, or can't be said (**wins over 4**: look at the JSON for damage too).  3: refused |
 | 8 | plan | `LOAD --json` again: `HASH` | as step 6 |
-| 9 | ask | none | the word ERASE |
+| 9 | ask | are the chosen disks still those of step 5? (below) | the word ERASE.  Else a new search, then screen 5 |
 | 10 | look again | same disks, backup still there (below) | any difference: nothing is erased, back to screen 5 |
 | 11 | erase | `LOAD --only partition --commit --json --expect-plan HASH` | below, "Was the disk erased?" |
+| 11a | plan | are they still the same disks?  `LOAD --json` again: a new `HASH` | anything but a good plan for the same disks: failed, the disk is erased |
 | 12 | make | `LOAD --through mount --commit --json --expect-plan HASH` | 0.  Else: failed, the disk is erased |
 | 13 | copy | `bko-mondo unpack --layout W/layout.json MEDIA --json` | 0: all of it.  4: sort by code, below.  3: refused, nothing copied, **but the disk is already erased**.  1: stopped halfway |
 | 14 | boot | `LOAD --only boot --commit --json` | 0.  Else: failed; ask **before** step 15 (section 5) |
@@ -839,10 +873,19 @@ Notes:
 - **The erase is one command of its own**, step 11, in a first run as in a later one.  `--only
   partition` always wipes; `--through` skips that stage if its records say it was done, and would
   keep old file systems with half the files in them.  With one way for both cases, the way that
-  matters after a failure is the one that is tested every time.  bko-rescue's "Start again" gives
-  the same hash to both commands.
-- **One hash for steps 11 and 12**, the one that belongs to the ERASE screen.  A new plan before
-  step 12 would tie the command to something that nobody was shown.
+  matters after a failure is the one that is tested every time.
+- **A hash for each of steps 11 and 12.**  Step 11 has the one that belongs to the ERASE screen.  The plan
+  also says what holds the disk (a mount, LVM, a RAID).  Step 11 lets go of that, so the plan after
+  it is another one, and `bko-holt` would refuse step 12 with the first hash: `plan_changed`, with
+  the disk already erased.  So the command makes a new plan after the erase, as bko-rescue does.
+  What the person agreed to stays bound: the options are the same, the guide checks that the plan is for
+  the chosen disks and no other, and that these are still the ones of the ERASE screen (step 11a).
+  (An earlier version of this paper had one hash for both.)
+- **Step 9 begins with a look at the chosen disks.**  Hours can have passed since the choice.  A disk
+  without a serial number or a link could have been taken for another one, which was never searched for a
+  backup.  So all fields of the choice are compared, and the rules of section 3 are asked again.
+- **From step 11 on each program runs in a session of its own** (`setsid`).  `bko-holt` ends at a Ctrl-C of
+  its terminal, also if the command that started it ignores the key.
 - **The token** (steps 3 and 4) ties the acceptance to exactly the guesses that were shown.  If
   the file or the backup changed since, `--accept` refuses (`hash`).  `--hash` must not have a
   terminal on its standard input, hence `</dev/null`.
@@ -955,10 +998,20 @@ The layout has `firmware.mode`.  `/sys/firmware/efi` says how this computer was 
 | UEFI | UEFI | normal; `load` makes the firmware's boot entry |
 | BIOS | BIOS | normal |
 | BIOS | UEFI | warning on screen 3 |
-| UEFI | BIOS | warning on screen 3, with "choose UEFI start"; `load` can't make the boot entry then |
+| UEFI | BIOS | warning on screen 3, with "choose UEFI start".  If the person goes on, each `load` gets `--no-nvram --removable` |
 
 It is a warning and not a refusal, since the person may want to move the disk to another
 computer.
+
+`load` can't make the firmware's entry where the firmware can't be written to, and its boot step fails then,
+after the erase.  So the command leaves the entry out from the start: `--no-nvram`, and `--removable`,
+which also puts the start program into `EFI/BOOT` on the disk, where firmware looks by itself.
+bko-rescue does the same for "Install without an entry".  The ERASE screen and the last screen say it.
+It goes by the plan (`here.efivars`), so it also holds for a computer that was started with UEFI and
+whose firmware can't be written to.
+
+If only the boot step finds out that the entry can't be made, the question after it has a fourth
+choice: "Do it without a start entry in this computer's firmware".
 
 ---
 
@@ -993,6 +1046,8 @@ All files are copied.  This step failed: make the system start
 
 Choose 1-3:
 ```
+
+(And 4, if it is the start entry that failed: section 4, "BIOS and UEFI".)
 
 The first version doesn't open a closed restore again.  An expert can, with `--only open` (LVM),
 `--only mount`, `--only boot`, `--only close`; the log has the options.
@@ -1081,7 +1136,9 @@ Each run has a folder `/run/backotter/stick-mondo/<UTC time>/`, readable by root
 | `RESULT` | one word, the reason, the step, the targets |
 
 `/run` is RAM: **all of this is gone when the computer is switched off.**  Every end of the
-command says so.  To keep it, the person presses `l`:
+command says so.  To keep it, the person types `l`.  The last screen and screen F offer it.  A run that ended by
+itself before ERASE, or after a failed restore, asks "Enter: end   l: save the logs".  After `q` or Ctrl-C
+before ERASE nothing went wrong, and it isn't asked.
 
 ```
 Save the logs to:
@@ -1094,7 +1151,8 @@ The logs have the names of files from your backup, and no contents of files.
 
 - The BACKOTTER partition is FAT, so Windows and macOS can read it.  It is mounted for writing
   only for this, and only after the person chose it.
-- "Another USB disk" lists only file systems on disks that hold no Mondo backup and aren't a target.
+- "Another USB disk" lists only file systems on disks on which no Mondo backup was found and which aren't a
+  target.  One that couldn't be searched, or not all of it, is in the list, and the list says so.
 - It writes one file, `bko-mondo-logs-<time>.tar.gz`, and says "Saved.  You can take it out
   now." after `sync` and unmount.
 
@@ -1186,6 +1244,9 @@ Mondo.  Someone who sees no backup there may think that theirs is lost.  Two pla
   Shell, then type: bko-stick-mondo";
 - the text menu, with an item `m) Restore from a Mondo Rescue backup`.
 
+The menu clears the screen.  So after an end that isn't a whole restore, item `m` first asks: Enter for the
+menu, or `s` for a shell below the text.  Screen U has commands to type.
+
 A line on bko-rescue's own "no backups" screen is decision D1.
 
 ### What this re-keys in the image
@@ -1223,11 +1284,11 @@ tests that matter most:
 1. **Without the word ERASE no fake is ever called with `--commit`.**  For every answer that isn't
    `ERASE`: Enter, `erase`, `yes`, end of input, Ctrl-C.  For every screen.  (Closing what an earlier
    run left open is the one exception, and has a test of its own.)
-2. **No `--commit` with `--only partition` or `--through mount` without `--expect-plan`**, and with the
-   hash of the last plan before the ERASE screen.
+2. **No `--commit` with `--only partition` or `--through mount` without `--expect-plan`**: the first with the
+   hash of the last plan before the ERASE screen, the second with that of the plan made after the erase.
 3. The disks with any Mondo medium, used or not, and the stick are never in `--map`, `--erase` or
    `--only-disk`.
-4. Every `load` call of a run has the same options.
+4. Every `load` call of a run has the same options, but for a start entry that failed and was given up.
 5. Each row of the tables in section 4: code in, screen out.  A code that nobody knows is damage.
 6. Damage that only `unpack` has: "didn't finish", and no boot step without `g`.  The real `bko-mondo`
    gives the same damage for `check` and `unpack`, for each kind of damage.
@@ -1432,7 +1493,7 @@ point was looked up in the code.  Nearly all were right.
 
 | Proposal | Why |
 |---|---|
-| a new plan and hash before each erasing command | the second one would be tied to something that nobody saw.  One hash for both, as bko-rescue does |
+| a new plan and hash before each erasing command | not taken then.  It was wrong: bko-rescue makes a new plan, and the first hash fails if something held the disk.  Taken after the reviews of the program (section 4, "Notes") |
 | a hash of the first and last MiB of each target | disks that look alike are refused instead, and the IDs and partitions are compared after ERASE.  What is left is a swap between two disks that differ in their numbers, and the plan's hash sees that |
 | `big_file_missing` counts as damage | the code is for a big file that is in Mondo's list and not on the media at all: it was gone when Mondo came to it (`mondo/src/check.rs`).  A file with a missing or damaged slice gives `data_damaged`, or a refusal (`slice0`).  It is shown, without a typed word |
 | read `THIS-CD-NUMBER` afresh to see whether the backup is there | it would come from memory.  Blocks of the disk are read directly instead |
@@ -1441,6 +1502,24 @@ point was looked up in the code.  Nearly all were right.
 | copy the discs on this computer, in the first version | D4: it writes to one more disk.  The screens now say plainly what the first version takes |
 | open a closed restore again for the boot step | the question comes before the closing, so it is rarely needed; the log has the commands |
 | "may be missing" notes repeated on the ERASE screen | they are on screen 6, minutes before; screen 7 has one line about the check's result |
+
+### What the reviews of the program changed
+
+Three more reviews, on 2026-12-29, looked at the program after it was written.  All 26 points were right.
+These changed the design:
+
+- a new plan after the erase; a session of its own for each program after ERASE (section 4, "Notes");
+- the disks are compared with the choice before the ERASE screen, and after the erase;
+- no start entry where the firmware can't be written to, and a fourth choice where it failed;
+- what the search couldn't see is said of each disk that is offered.  Such a disk isn't refused: one
+  encrypted partition would be enough to rule a disk out;
+- the plan's warnings are on the ERASE screen, and those of the boot step on the last one;
+- Enter after the result of the long read, and after a long text;
+- the logs can be saved after an end before ERASE;
+- for lack of inodes the way out is an ext4 made with enough of them, `mkfs.ext4 -N`.
+
+Still as it was, and to be decided if it matters in use: a restore whose boot step gave warnings is
+called "RESTORED"; "look again" at a disk that is in use makes a new plan and no new search.
 
 ## What was checked, and what wasn't
 
@@ -1452,8 +1531,9 @@ times and the memory.
 Not checked, and to be settled in the image (the drivers for exFAT and NTFS are there:
 mondo-guided-interfaces.md, section 7):
 
-- `--only partition` and then `--through mount` with one hash, on a Mondo layout with `--fit`: bko-rescue
+- `--only partition`, a new plan, and then `--through mount`, on a Mondo layout with `--fit`: bko-rescue
   does this with BackOtter's own backups;
+- a UEFI system restored without a start entry: whether a computer starts it by itself;
 - the boot step run a second time after a copy by `bko-mondo`;
 - whether `check` and `unpack` name the same damage in the same way;
 - how the kernel's log names a read error through a loop device;

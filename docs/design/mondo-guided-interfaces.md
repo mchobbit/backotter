@@ -48,7 +48,7 @@ path by the kernel's name, such as `/dev/sdb`.
    with two texts.  The user's, all of 2026-12-29: `mondo-two-words` (D2), `mondo-read-before-erase`
    (D3), `mondo-no-smaller-disk` (D5), `mondo-no-usb-target` (D6), `mondo-damaged-word` (D7), in the
    guide; `mondo-menu-item` (D1) in the console.  "Default, not asked.": `mondo-new-room-from-1-gib`
-   in the guide, `mondo-fat-utf8` and `mondo-ntfs-loop` in `bko-store`.
+   and `mondo-no-entry` in the guide, `mondo-fat-utf8` and `mondo-ntfs-loop` in `bko-store`.
 
 ---
 
@@ -97,7 +97,10 @@ On standard error it writes one line for each file system as it starts on it,
    file system that is mounted already, but not below `/run/bko-store`, is bound there:
    `mount --bind`, then `mount -o remount,bind,ro,nodev,nosuid,noexec`.  The search sees what that
    mount shows.  With several such mounts it takes one of the whole file system before one of a part
-   of it.  If another mount hides it, that is `mount_failed`.
+   of it.  If another mount hides it, that is `mount_failed`.  A btrfs of which only a subvolume is
+   mounted is mounted at `BASE/fs/NAME` once more, whole, with `ro,subvolid=5,nodev,nosuid,noexec` (the
+   kernel takes no other `rescue=` for a btrfs that is mounted).  If that fails, or for a part of
+   another file system, the part is searched, and it is in `not_looked_at` as `partial`.
 6. It looks for media: the top folder, and folders up to 4 levels below it.  `/a/b/c/d/x.iso` is
    found, `/a/b/c/d/e/x.iso` isn't.  Folders in the order of their names, the higher ones first.  No
    symbolic link is followed, and no other mount is entered (a btrfs subvolume is).
@@ -115,7 +118,7 @@ On standard error it writes one line for each file system as it starts on it,
 | ext2 | `ro,loop` |
 | ext3, ext4 | `ro,noload,loop` |
 | XFS, F2FS | `ro,norecovery,loop` |
-| btrfs | `ro,rescue=nologreplay` |
+| btrfs | `ro,rescue=nologreplay,subvolid=5` |
 | exFAT, ISO 9660, UDF | `ro` |
 | FAT | `ro,utf8` |
 | NTFS | `ro,loop` |
@@ -144,7 +147,8 @@ a whole number from 1 to 4294967295 with white space around it taken off.  Other
  "limits": [
   {"device": "/dev/sdc1", "what": "iso_files", "max": 200}],
  "bad_isos": [
-  {"device": "/dev/sdb1", "path": "/old/half.iso", "why": "wrong fs type, bad option, bad superblock"}],
+  {"device": "/dev/sdb1", "path": "/old/half.iso", "why": "wrong fs type, bad option, bad superblock",
+   "size_bytes": 441061376}],
  "media": [
   {"id": 0, "kind": "iso_file", "device": "/dev/sdb1", "fstype": "ext4", "label": "backups",
    "disks": ["/dev/sdb"],
@@ -164,10 +168,10 @@ a whole number from 1 to 4294967295 with white space around it taken off.  Other
 | `*.disks` | the nodes of **all** disks a file system is on: below LVM and RAID, and every member, seed and copy of a btrfs, as `bk_disks` in `bko-stick-restore` finds them |
 | `looked_at[].how` | `mount`, or `bind` for one that was mounted already |
 | `looked_at[].iso_files` | how many `.iso` files it opened |
-| `not_looked_at[].code` | `encrypted` (LUKS, BitLocker), `lvm` (a physical volume with no active volume), `raid` (a RAID member that isn't in an active array), `zfs`, `no_driver` (the kernel can't mount this type), `type` (a file system the search doesn't know), `copy` (a copy of a btrfs), `mount_failed`, `read_failed`.  Swap, what `lsblk` finds nothing on, and an opened container (its content is looked at) aren't listed.  With `read_failed` the file system is in `looked_at` too: a part of it couldn't be read, and the rest was looked at |
+| `not_looked_at[].code` | `encrypted` (LUKS, BitLocker), `lvm` (a physical volume with no active volume), `raid` (a RAID member that isn't in an active array), `zfs`, `no_driver` (the kernel can't mount this type), `type` (a file system the search doesn't know), `copy` (a copy of a btrfs), `mount_failed`, `read_failed`.  Swap, what `lsblk` finds nothing on, and an opened container (its content is looked at) aren't listed.  With `read_failed` the file system is in `looked_at` too: a part of it couldn't be read, and the rest was looked at.  `partial` is the same for a file system of which only the mounted part was seen |
 | `not_looked_at[].why` | one line for the screen |
 | `limits[].what` | `iso_files` |
-| `bad_isos` | an `.iso` file that couldn't be mounted, or whose `archives/THIS-CD-NUMBER` couldn't be read.  One that isn't Mondo's isn't listed |
+| `bad_isos` | an `.iso` file that couldn't be mounted, or whose `archives/THIS-CD-NUMBER` couldn't be read, with its size.  One that isn't Mondo's isn't listed |
 
 Each of `media`:
 
@@ -299,7 +303,8 @@ What the disks are now.  It starts `lsblk` and `pvs --readonly`, and reads `/dev
 disks is made in two calls: `facts`, `os_of` for each of `probe`, `facts --systems`.  The command
 leaves out devices of the disks that hold media (they are mounted) and of the stick.
 
-If `pvs` isn't there or fails, groups are told by `lsblk`'s tree alone.
+If `pvs` isn't there or fails, groups are told by `lsblk`'s tree alone.  Then `group_unknown` is true
+for each physical volume whose disks it didn't name, and the ERASE screen says so.
 
 ### `group SCAN [--backup KEY]` : screens 1 and 2
 
@@ -319,7 +324,8 @@ fields:
                   "/run/bko-store/mondo/iso/2"],
    "disks": ["/dev/sdb"]}],
  "chosen": null,
- "held_disks": ["/dev/sdb", "/dev/sdc"]}
+ "held_disks": ["/dev/sdb", "/dev/sdc"],
+ "doubts": [{"disk": "/dev/sda", "what": "sda3 (encrypted, not looked at)"}]}
 ```
 
 | Field | What |
@@ -333,6 +339,7 @@ fields:
 | `disks` | the disks of this backup's media |
 | `held_disks` | the disks of **every** medium in the document, also of incomplete and single ones |
 | `chosen` | the backup that `next` is about, for `one`; else null |
+| `doubts` | what on each disk the search couldn't see: `not_looked_at`, `limits`, and `bad_isos` that aren't empty files.  It stands with the disk on screens 5 and 7 and in `places`: "It can hold a Mondo backup that wasn't seen: ...".  The last search that saw the disk counts.  A disk that no search saw has "It wasn't searched for a Mondo backup." |
 
 Which media belong together:
 
@@ -398,7 +405,7 @@ first of `boot.esps`.  If neither is there, no disk is said to.
 the number of points.  Every point of `open` is on the screen: with a plain line if its code has
 one, else with its `what`.  A level that isn't known stands under `stop`'s heading.
 
-### `disks CHECKED --facts F --found G... --stick DISK [--pick OLD=NODE[,FIT]]...` : screen 5
+### `disks CHECKED --facts F --found G... --stick DISK [--pick OLD=NODE[,FIT]]... [--no-entry]` : screen 5
 
 It asks for one thing at a time.  The command calls it again with what was chosen so far.  `--found`
 is given for **each** search of this run (`found.json`, `found-2.json`), so a disk that once showed
@@ -445,9 +452,24 @@ With `done`:
                   "--fit", "vda=fill"]}
 ```
 
+`firmware` is the layout's (`uefi` or `bios`).  With `--no-entry`, `no_entry` is true and `load_options`
+ends with `--no-nvram`, `--removable`: no start entry is made in the firmware.  The command
+gives it only for a layout with UEFI.
+
 `load_options` is the **only** place where these options are made.  The command writes it to
 `W/options`, one argument a line, reads that file before each `load`, and adds nothing but the
 stage, `--commit`, `--json` and `--expect-plan`.  A disk without a `by_id` stands there by its node.
+
+### `still-chosen --checked D --choice C --before F0 --facts F --found G... [--stick DISK] [--after-erase] [--erased yes]` : steps 9 and 11a
+
+Whether the chosen disks are still those that they were in `F0`: before step 9 the facts of the
+choice, in step 11a those of the ERASE screen.  `next` is `same` or `changed`, with `changed` (one line
+each).  Compared are all fields of each chosen disk, and what is on the disk and its partitions, but not
+the volumes in them, nor what is mounted.  Then the rules of the table above are asked again.  With
+`--after-erase` its table, its content and its link in `/dev/disk/by-id` don't count.
+
+`--erased yes`, here and at `check`, `confirm` and `same-disks`: this run has erased a disk before.  The
+texts then say "Nothing more was erased."
 
 ### `ids CHECKED --facts F --choice C --found G [--restored NODE]...` : step 6
 
@@ -470,6 +492,7 @@ letters.  Not a partition table's ID.
 | `next` | When | What the command does |
 |---|---|---|
 | `ok` | 0, `ok` is true, no problem, and the plan's disks are the chosen ones | on; `hash` is `plan_sha256` |
+| `no_entry` | as `ok`, the layout has UEFI, the choice has no `no_entry`, and the plan says that the firmware can't be written to (`here.efivars` is false) | says so, calls `disks` again with `--no-entry`, and makes the plan again |
 | `choose` | 4: `target_too_small`, `sector_size`, `read_only`, `boot_disk`, `running_root`, `no_such_disk` | shows it; `do` `back` or `stop` |
 | `in_use` | 4: `in_use`, `held_unreleasable` | shows it; `do` `look` (the plan again), `back` or `stop` |
 | `same_ids` | 4: `duplicate_vg` | the text of `other_disk`; `do` `back` or `stop` |
@@ -477,6 +500,7 @@ letters.  Not a partition table's ID.
 | `stop` | any other code, 2, 3, or a plan whose disks aren't the chosen ones | shows it and ends |
 
 With several problems the lowest row of this table wins, but for `close`, which needs to be alone.
+`reason` is one line, for a plan after the erase that isn't `ok`: the restore has failed then.
 
 **The plan's disks are the chosen ones** if each `disks[]` with a `target` is one of `picks`:
 `source.name`, `target.path` (the node), `target.size_bytes`, `target.serial` (without white space
@@ -494,7 +518,7 @@ and `mtime_ns`; and three blocks of 4 KiB (the first, one in the middle, the las
 drive can be read past the kernel's memory (`O_DIRECT`).  The command gives it 60 seconds
 (`timeout`); no answer is `gone`.  It is the only word that opens a disk, for reading only.
 
-### `check CHECK --exit N --checked D --choice C --found G --there T --dmesg FILE --since SECONDS [--go-on] [--fits-asked]` : screen 6
+### `check CHECK --exit N --checked D --choice C --found G --there T --dmesg FILE --since SECONDS [--go-on] [--fits-asked] [--erased yes]` : screen 6
 
 `CHECK` is the output of `bko-mondo check --layout ... --json`.  `FILE` is `dmesg`'s output with its
 times, `SECONDS` what `/proc/uptime` said when the step began.
@@ -503,11 +527,11 @@ times, `SECONDS` what `/proc/uptime` said when the step began.
 |---|---|---|
 | `stop` | 1, 2, 3, or not such a document | shows the text and ends |
 | `cable` | there is damage, and `there` says `gone`, or the kernel's log has a new read error for this backup; not with `--go-on` | asks; `do` `again` (step 7), `go_on` (`check` again with `--go-on`; only if the backup is there), `stop` |
-| `inodes` | a file system doesn't fit, and `larger_by_bytes` is null | shows `remedy` and the end of screen U; only `stop` |
+| `inodes` | a file system doesn't fit, and `larger_by_bytes` is null | says what is short (room or inodes) and shows the end of screen U, with `mkfs.ext4 -N` and a number if it is inodes; only `stop` |
 | `bigger` | one has `fits` `no`, and the picked disk doesn't make up for it | asks; `do` `back` or `stop` |
 | `unsure` | one has `fits` `unsure`, and the picked disk doesn't make up for it | asks; `do` `back`, `go_on` (the command goes on; with damage it calls `check` again with `--fits-asked`), `stop` |
 | `damage` | there is damage | asks; `do` `damaged`, `other` (only if another complete copy was found; `value` its key), `stop` |
-| `ok` | else | shows it and goes on |
+| `ok` | else | asks; `do` `go_on` (Enter) or `stop` |
 
 - **The disk makes up for it** if `room[].fit` is the `fit` of a pick, and that pick's
   `larger_by_bytes` is at least `room[].larger_by_bytes`.
@@ -521,14 +545,17 @@ times, `SECONDS` what `/proc/uptime` said when the step began.
   backup.
 - `--fits-asked` takes `unsure` for answered.
 
-### `confirm --plan P --exit N --choice C --facts F --found G --checked D --check K --ids I [--restored NODE]... [--stick DISK]` : screen 7
+### `confirm --plan P --exit N --choice C --facts F --found G... --checked D --check K --ids I [--restored NODE]... [--stick DISK] [--erased yes]` : screen 7
 
 `next` is `ask`, or `stop` where `plan` would not say `ok`.  `do` is `erase`, `back` or `stop`;
 `value` of `erase` is null.  The answer is kept as `W/disks-shown.json`.  It has `hash` (the
 plan's), `targets`, and `shown`: from `facts`, each target and each held disk with all its fields
 but `system`.
 
-### `same-disks --shown S --facts F` : step 10
+The screen also has the plan's notes with "WARNING", what the search couldn't see of a target, and that
+no start entry is made, where that is so.
+
+### `same-disks --shown S --facts F [--erased yes]` : step 10
 
 `next` is `same`, or `changed` with `changed` (one line each).  Compared are the disks of `shown`,
 field by field: a difference in any one, a disk that isn't there, or a new disk that is a twin of a
@@ -550,13 +577,18 @@ line (`failed.text`, else the first problem's `text`, else "bko-holt ended witho
 `code` is `failed.code` or the first problem's.  So after step 11 `untouched` means "nothing was
 erased", and `failed` "may have been erased".
 
-### `copied UNPACK --exit N --check K --choice C --found G --there T --dmesg FILE --since SECONDS` : step 13
+`warnings` has the text of each `warning` event, once.  The command writes them to the log, and those of
+the boot step to `W/warnings.txt`.  `entry_failed` is true if the boot stage failed at the
+firmware's start entry (`efi_vars`, or `cmd_failed` of `efibootmgr`): only then is "Do it without a
+start entry" offered.
+
+### `copied UNPACK --exit N --check K --choice C --found G --there T --dmesg FILE --since SECONDS [--go-on]` : step 13
 
 `UNPACK` is the output of `bko-mondo unpack ... --json`.
 
 | `next` | When, in this order | `cause` |
 |---|---|---|
-| `failed` | 1, 2, 3, or not such a document | `full` (`stopped` has "No space left"), `target` (another 1), `other` |
+| `failed` | 1, 2, 3, or not such a document | `full` (`stopped` has "No space left"); `target` (another 1); `backup` (3 with a code of the media, or `there` says `gone`, or the backup had a new read error); `other` |
 | `unread` | damage that `check` didn't have | `backup` |
 | `not_all` | something in `incomplete` | null |
 | `ok` | else | null |
@@ -566,16 +598,21 @@ aren't those of an item of `check`.  The `text` isn't compared: it can differ.  
 0 in one of the two, the lists can't be compared; then it is `unread` if `there` says `gone`, if
 there is a new read error, or if there are more damaged items (with `unlisted`) than `check` had.
 
+Two items can be the same in those four (a set that is damaged at two places).  So each item of `check`
+stands for one item of `unpack` only.  And if there is damage at all, `unread` is also the answer if
+`there` says `gone` or there is a new read error.  With `--go-on` read errors don't count: the person has
+chosen to go on with what could be read.
+
 `losses` has the lines of screen 9 for what isn't as it was.
 
 ### `finished`, `failure`, `cannot`, `places`
 
 | Word | Makes | `do` |
 |---|---|---|
-| `finished --checked D --choice C --facts F --found G --copied V --booted B --ram yes\|no --run W` | screen 9.  `--ram`: the stick can be taken out now | `start`, `logs`, `poweroff`, `menu` |
-| `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same cause twice) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
+| `finished --checked D --choice C --facts F --found G --copied V --booted B --ram yes\|no --run W [--no-entry] [--warnings FILE]` | screen 9.  `--ram`: the stick can be taken out now.  `--warnings`: those of the boot step, one a line | `start`, `logs`, `poweroff`, `menu` |
+| `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same reason twice; for `step` and `other` the same step with the same words) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
 | `cannot --reason TEXT [--found G]` | screen U, with a `--media` for each of the backup's folders, a line each with `\` at its end | `stop` |
-| `places --facts F --found G... [--choice C] [--stick DISK]` | the question where the logs go.  The stick is there if it has a BACKOTTER partition (FAT).  Others: a file system that is mounted nowhere, is ext4, FAT, exFAT, btrfs or XFS, and is on a USB disk that isn't held and isn't a target | `save` (`value` the device), `stop` |
+| `places --facts F [--found G]... [--choice C] [--stick DISK]` | the question where the logs go.  The stick is there if it has a BACKOTTER partition (FAT).  Others: a file system that is mounted nowhere, is ext4, FAT, exFAT, btrfs or XFS, and is on a USB disk that isn't held and isn't a target | `save` (`value` the device), `stop` |
 
 ### `limits`, `systems FILE`
 
@@ -612,6 +649,8 @@ one is `NAME-2.EXT`, and so on.  The newest is the one in use.
 | `there.json`, `dmesg.txt` | | `dmesg.txt` is made anew after each long step |
 | `check.json`, `check-said.json` | step 7 | |
 | `check.txt`, `unpack.txt` | `bko-mondo-guide list FILE` | everything in `incomplete` and `notes`, in lines |
+| `still-chosen.json` | steps 9 and 11a | |
+| `warnings.txt` | step 14 | what `bko-holt` warned of in the boot step, if anything |
 | `disks-shown.json` | `confirm` | what the ERASE screen was made of |
 | `partition.events`, `make.events`, `boot.events`, `close.events` | steps 11, 12, 14, 15 | |
 | `unpack.json`, `copied.json` | step 13 | |
@@ -666,15 +705,18 @@ The logs are saved as one file, `bko-mondo-logs-YYYYMMDD-HHMMSS.tar.gz`, with th
 | 6 | `ids`; `LOAD --json`; `plan` |
 | 7 | `bko-mondo check --layout W/layout.json MEDIA --json`; `there`; `check` |
 | 8 | `LOAD --json`; `plan` |
-| 9 | `facts --systems`; `confirm` |
+| 9 | `facts --systems`; `still-chosen` (before step 8's plan); `confirm` |
 | 10 | `facts`; `same-disks`; `there` |
 | 11 | `LOAD --only partition --commit --json --expect-plan HASH`; `events --stage partition` |
+| 11a | `facts`; `still-chosen --after-erase`; `LOAD --json`; `plan`: the new `HASH` |
 | 12 | `LOAD --through mount --commit --json --expect-plan HASH`; `events --stage format --stage mount` |
 | 13 | `bko-mondo unpack --layout W/layout.json MEDIA --json`; `there`; `copied` |
 | 14 | `LOAD --only boot --commit --json`; `events --stage boot` |
 | 15 | `LOAD --only close --commit --json`; `events --stage close` |
 
-- `HASH` is `hash` of `W/disks-shown.json`, the document of the ERASE screen, and of nothing else.
+- `HASH` of step 11 is `hash` of `W/disks-shown.json`, the document of the ERASE screen, and of nothing
+  else.  That of step 12 is of the plan of step 11a.
+- After ERASE each program is started with `setsid --wait`, so that the terminal's Ctrl-C doesn't reach it.
 - `--commit` stands in the program in one function only, which refuses to run before the typed word
   is ERASE.  Its one exception is `--only close`.
 - Before ERASE, Ctrl-C, a hang-up and `TERM` stop the command.  After it Ctrl-C and a hang-up are
@@ -691,7 +733,8 @@ options.
 
 These texts are in `bko-stick-mondo`: screen 0; the first two lines of screen 1; the progress of
 screens 6 and 8, and "No progress for 5 minutes"; the question after a failed boot step; "You typed:
-..."; the messages of Ctrl-C, of the lock and of saving the logs.  All others come from the guide.
+..."; "-- Enter: back --" after the details and the limits; the messages of Ctrl-C, of the lock and of
+saving the logs; "Enter: end   l: save the logs".  All others come from the guide.
 
 **Progress.** `bko-mondo` writes to standard error `bko-mondo check: 37%, file set 43` and
 `bko-mondo unpack: 37%, WHAT`.  A line `bko-mondo unpack: counting: 12%, WHAT` belongs to "count the
@@ -829,14 +872,19 @@ proven by the unit tests.
 | It will say `changed` if any field of a target or held disk differs | G |
 | It won't let a control character through, or a line over 80 columns | G |
 | It will take a problem or refusal that it doesn't know for `stop` | G |
+| It will say of each disk that it offers or erases what the search couldn't see on it | G |
+| It will say `changed` if a chosen disk isn't the same any more, or couldn't be chosen now | G |
+| It will show the plan's warnings before ERASE | G |
 
 **The command**
 
 | | Test |
 |---|---|
 | It won't call `bko-holt` with `--commit` before ERASE is typed, but for `--only close` | M |
-| It won't erase or make a file system without `--expect-plan` and the hash behind the ERASE screen | M |
-| It will give every `load` of a run the same options | M |
+| It won't erase without `--expect-plan` and the hash behind the ERASE screen, or make a file system without that of a plan made after the erase, for the same disks | M |
+| It will give every `load` of a run the same options, but for a start entry that failed and was given up | M |
+| It won't take what was typed before a question was on the screen | M |
+| It won't let Ctrl-C reach `bko-holt` after ERASE | M |
 | It won't erase if the disks or the backup changed while the question was open | M |
 | It won't call a copy finished that met damage the check didn't | M |
 | It won't make the system start after such a copy, unless the person types `g` | M |
@@ -855,8 +903,9 @@ proven by the unit tests.
 | The item won't start in a dry run | C |
 
 The console starts `/usr/local/bin/bko-stick-mondo` on its terminal and shows no result screen of
-its own: the command has one.  `do` `menu` ends the command; the console then shows its menu, and a
-shell its prompt.
+its own: the command has one.  `do` `menu` ends the command.  The console then shows its menu after a whole
+restore (exit 0), else first asks "Press Enter for the menu, or type s for a shell here": the menu
+clears the screen, and the last text can have commands to type.  A shell shows its prompt.
 
 ---
 
@@ -883,4 +932,7 @@ shell its prompt.
 | `find_stick` finds the stick | the command looks itself, each time | `find_stick` ends the command if the stick is out or has no BACKOTTER partition |
 | the logs of a run are in RAM: every end says so | not after Enter or `p` on the last screen, which has said it | the computer restarts at once |
 | `dmesg.txt` is one file | one more after each step that needs it | nothing is written over |
+| (design corrected) one hash for the erase and the format step | a hash for each | the first one fails if something held the disk before the erase |
+| the logs may go to disks "that hold no Mondo backup" (design corrected) | also to one that couldn't be searched whole, with a line that says so | an encrypted partition next to a FAT one would rule out most sticks |
+| a UEFI system on a computer started with BIOS: "`load` can't make the boot entry then" (design corrected) | `--no-nvram --removable` | the boot step would fail each time, after the erase |
 | `rescuer.sh`'s steps, so `--guided` could take any program that is handed in | `--guided` needs `IMAGE_ONLY=1` | the command runs only the image's own programs |

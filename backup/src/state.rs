@@ -256,6 +256,8 @@ pub fn load(dir: &Path) -> Result<State, Stop> {
     })
 }
 
+// ---- the REST URL's login ----
+
 /// The `rest-url` file's URL: a rest-server URL (its password allowed) for
 /// the config's REST target, the same URL once its password is taken out.
 fn rest_url_matches(text: &str, target: &Target) -> Result<(), String> {
@@ -308,6 +310,8 @@ pub fn without_password(url: &str) -> String {
         None => url.to_string(),
     }
 }
+
+// ---- the small files' text ----
 
 /// Whether T is a time as system.json writes them: `YYYY-MM-DDTHH:MM:SSZ`.
 pub fn is_time(t: &str) -> bool {
@@ -441,7 +445,64 @@ pub fn write_lvm_live(dir: &Path, lvs: &[HeldLv]) -> Result<(), String> {
     write_file(dir, LVM_LIVE, v.pretty().as_bytes())
 }
 
-// ---- the directory and its files ------------------------------------------
+/// # Errors
+///
+/// As `write_file`.
+pub fn write_config(dir: &Path, c: &Config) -> Result<(), String> {
+    write_file(dir, CONFIG, c.to_json().pretty().as_bytes())
+}
+
+/// # Errors
+///
+/// As `write_file`.
+pub fn write_install_id(dir: &Path, id: &InstallId) -> Result<(), String> {
+    write_file(dir, INSTALL_ID, format!("{id}\n").as_bytes())
+}
+
+/// # Errors
+///
+/// As `write_file`.
+pub fn write_sequence(dir: &Path, n: u64) -> Result<(), String> {
+    write_file(dir, SEQUENCE, format!("{n}\n").as_bytes())
+}
+
+/// # Errors
+///
+/// TIME isn't one, or the file couldn't be written.
+pub fn write_layouts_since(dir: &Path, repository_id: &str, time: &str) -> Result<(), String> {
+    if !is_time(time) {
+        return Err(format!("layouts_since {time:?} isn't a time"));
+    }
+    let v = Obj::new()
+        .set("repository_id", repository_id)
+        .set("layouts_since", time)
+        .build();
+    write_file(dir, LAYOUTS_SINCE, v.pretty().as_bytes())
+}
+
+/// # Errors
+///
+/// As `write_file`.
+pub fn write_sticks(dir: &Path, sticks: &[StickWrite]) -> Result<(), String> {
+    let list: Vec<Value> = sticks
+        .iter()
+        .map(|s| {
+            Obj::new()
+                .set("stick_id", s.stick_id.as_str())
+                .set("written", s.written.as_str())
+                .set("sequence", s.sequence)
+                .build()
+        })
+        .collect();
+    let v = Obj::new()
+        .set("format", STICKS_FORMAT)
+        .set("schema", 1u64)
+        .set("sticks", list)
+        .build();
+    write_file(dir, STICKS, v.pretty().as_bytes())
+}
+
+// ---- the directory and its files ----
 
 /// Whether DIR is there.  It must be a directory (not a link to one), the
 /// tool's user's, closed to others.
@@ -520,6 +581,16 @@ pub(crate) fn read_own(dir: &Path, name: &str, max: u64) -> Result<Option<String
     Ok(Some(text))
 }
 
+/// NAME in DIR, a file of the tool's own (as `read_own` reads it), as
+/// text; None when it isn't there.
+///
+/// # Errors
+///
+/// It is there but isn't such a file, or is over 64 MiB.
+pub fn read_state_file(dir: &Path, name: &str) -> Result<Option<String>, String> {
+    read_own(dir, name, 64 << 20)
+}
+
 /// Makes DIR (mode 0700) when it isn't there; its parent must be.
 ///
 /// # Errors
@@ -573,72 +644,23 @@ pub fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Removes NAME from DIR, then syncs DIR; nothing when it isn't there.
+///
 /// # Errors
 ///
-/// As `write_file`.
-pub fn write_config(dir: &Path, c: &Config) -> Result<(), String> {
-    write_file(dir, CONFIG, c.to_json().pretty().as_bytes())
-}
-
-/// # Errors
-///
-/// As `write_file`.
-pub fn write_install_id(dir: &Path, id: &InstallId) -> Result<(), String> {
-    write_file(dir, INSTALL_ID, format!("{id}\n").as_bytes())
-}
-
-/// # Errors
-///
-/// As `write_file`.
-pub fn write_sequence(dir: &Path, n: u64) -> Result<(), String> {
-    write_file(dir, SEQUENCE, format!("{n}\n").as_bytes())
-}
-
-/// # Errors
-///
-/// TIME isn't one, or the file couldn't be written.
-pub fn write_layouts_since(dir: &Path, repository_id: &str, time: &str) -> Result<(), String> {
-    if !is_time(time) {
-        return Err(format!("layouts_since {time:?} isn't a time"));
+/// It is there and couldn't be removed.
+pub fn remove_file(dir: &Path, name: &str) -> Result<(), String> {
+    let p = dir.join(name);
+    match std::fs::remove_file(&p) {
+        Ok(()) => std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| format!("{}: {e}", dir.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("can't remove {}: {e}", p.display())),
     }
-    let v = Obj::new()
-        .set("repository_id", repository_id)
-        .set("layouts_since", time)
-        .build();
-    write_file(dir, LAYOUTS_SINCE, v.pretty().as_bytes())
 }
 
-/// # Errors
-///
-/// As `write_file`.
-pub fn write_sticks(dir: &Path, sticks: &[StickWrite]) -> Result<(), String> {
-    let list: Vec<Value> = sticks
-        .iter()
-        .map(|s| {
-            Obj::new()
-                .set("stick_id", s.stick_id.as_str())
-                .set("written", s.written.as_str())
-                .set("sequence", s.sequence)
-                .build()
-        })
-        .collect();
-    let v = Obj::new()
-        .set("format", STICKS_FORMAT)
-        .set("schema", 1u64)
-        .set("sticks", list)
-        .build();
-    write_file(dir, STICKS, v.pretty().as_bytes())
-}
-
-/// NAME in DIR, a file of the tool's own (as `read_own` reads it), as
-/// text; None when it isn't there.
-///
-/// # Errors
-///
-/// It is there but isn't such a file, or is over 64 MiB.
-pub fn read_state_file(dir: &Path, name: &str) -> Result<Option<String>, String> {
-    read_own(dir, name, 64 << 20)
-}
+// ---- several files changed as one ----
 
 /// One change of `replace_all`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -833,22 +855,6 @@ fn replace_all_by(
         let _ = drop_file(&staged(dir, name).1, secret(name));
     }
     sync().map_err(|e| format!("{}: {e}", dir.display()))
-}
-
-/// Removes NAME from DIR, then syncs DIR; nothing when it isn't there.
-///
-/// # Errors
-///
-/// It is there and couldn't be removed.
-pub fn remove_file(dir: &Path, name: &str) -> Result<(), String> {
-    let p = dir.join(name);
-    match std::fs::remove_file(&p) {
-        Ok(()) => std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("{}: {e}", dir.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("can't remove {}: {e}", p.display())),
-    }
 }
 
 #[cfg(test)]

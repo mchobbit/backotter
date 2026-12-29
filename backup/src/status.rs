@@ -1,15 +1,21 @@
 //! `bko-backup status [--json]` (docs/design/bko-backup.md, "CLI", build
-//! step BB7): the last runs' results, what runs now, the newest checked
-//! backup (and the newest complete one when that lacks files), how many
-//! `bko-unchecked` snapshots are kept and why, what setup is to be run
-//! again for, whether the repository is
-//! marked damaged, the stick last written against the newest checked
-//! backup, and the next timer.  It takes no lock (a run going on is no
-//! reason not to tell), only asks who holds it, and writes nothing: the
-//! repository is opened as a dry run opens it (the drive mounted
-//! read-only in its own namespace, no cache).  A repository it can't
-//! open is said, its code with it, and status still tells the rest: its
-//! exit is 0 whenever it could tell, 2 when this machine isn't set up.
+//! step BB7).  It tells:
+//!
+//! - the last runs' results, and what runs now;
+//! - the newest checked backup, and the newest complete one when that one
+//!   lacks files;
+//! - how many `bko-unchecked` snapshots are kept, and why;
+//! - whether the repository is marked damaged;
+//! - what setup is to be run again for;
+//! - each stick written, against the newest checked backup;
+//! - the next timer.
+//!
+//! It takes no lock (a run going on is no reason not to tell), only asks
+//! who holds it, and writes nothing: the repository is opened as a dry run
+//! opens it (the drive mounted read-only in its own namespace, no cache).
+//! A repository it can't open is said, its code with it, and status still
+//! tells the rest: its exit is 0 whenever it could tell, 2 when this
+//! machine isn't set up.
 
 use crate::api;
 use crate::cli::{self, Command};
@@ -19,7 +25,7 @@ use crate::rustic::{Dumped, Snapshot};
 use crate::setup::SetupHost;
 use crate::state::{self, State};
 use crate::store;
-use bko_holt::json::{Obj, Value};
+use bko_holt::json::{self, Obj, Value};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -44,53 +50,54 @@ pub struct RunResult {
 
 /// RUNS (`Logs::runs`), the newest `RUNS_SHOWN`, newest first.
 pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
-    runs.iter()
-        .rev()
-        .take(RUNS_SHOWN)
-        .map(|(name, doc)| {
-            let none = |code: &str, text: String| RunResult {
-                name: name.clone(),
-                exit: None,
-                code: code.into(),
-                text,
-                dry_run: false,
-                snapshot: None,
-                capture_line: None,
-            };
-            let bytes = match doc {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    return none(
-                        "no_result",
-                        "no result.json: the run was stopped before its end, or couldn't write its result".into(),
-                    );
-                }
-                Err(e) => return none("result_unread", format!("its result can't be read: {e}")),
-            };
-            let v = std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|t| bko_holt::json::parse(t).ok())
-                .filter(|v| v.get_str("format") == Some("bko-backup-run"));
-            match v {
-                Some(v) => RunResult {
-                    name: name.clone(),
-                    exit: v.get_u64("exit"),
-                    code: v.get_str("code").unwrap_or("").to_string(),
-                    text: v.get_str("text").unwrap_or("").to_string(),
-                    dry_run: v.get("dry_run") == Some(&Value::Bool(true)),
-                    snapshot: v.get_str("snapshot").map(str::to_string),
-                    capture_line: v
-                        .get_str("capture_line")
-                        .filter(|l| !l.is_empty() && !l.starts_with("0 of 0 "))
-                        .map(str::to_string),
-                },
-                None => none(
-                    "result_unread",
-                    "its result can't be read: result.json is damaged or cut short".into(),
-                ),
-            }
-        })
-        .collect()
+    runs.iter().rev().take(RUNS_SHOWN).map(run_result).collect()
+}
+
+/// What the result.json of one run's folder says, or why it says nothing.
+fn run_result((name, file): &store::RunFolder) -> RunResult {
+    // autorewritten
+    let without = |code: &str, text: String| RunResult {
+        name: name.clone(),
+        exit: None,
+        code: code.into(),
+        text,
+        dry_run: false,
+        snapshot: None,
+        capture_line: None,
+    };
+    let unread = |why: &str| without("result_unread", format!("its result can't be read: {why}"));
+    let bytes = match file {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return without(
+                "no_result",
+                "no result.json: the run was stopped before its end, or couldn't write its result"
+                    .into(),
+            );
+        }
+        Err(e) => return unread(e),
+    };
+    let Some(doc) = result_doc(bytes) else {
+        return unread("result.json is damaged or cut short");
+    };
+    let string = |key: &str| doc.get_str(key).map(str::to_string);
+    RunResult {
+        name: name.clone(),
+        exit: doc.get_u64("exit"),
+        code: string("code").unwrap_or_default(),
+        text: string("text").unwrap_or_default(),
+        dry_run: doc.get_bool("dry_run") == Some(true),
+        snapshot: string("snapshot"),
+        // "0 of 0 file systems ...": the run stopped before it read any.
+        capture_line: string("capture_line")
+            .filter(|line| !line.is_empty() && !line.starts_with("0 of 0 ")),
+    }
+}
+
+/// BYTES as a run's result; None: they aren't one, or not a whole one.
+fn result_doc(bytes: &[u8]) -> Option<Value> {
+    let doc = json::parse(std::str::from_utf8(bytes).ok()?).ok()?;
+    (doc.get_str("format") == Some("bko-backup-run")).then_some(doc)
 }
 
 /// The code of a run that is going on.

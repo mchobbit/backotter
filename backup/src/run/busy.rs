@@ -124,39 +124,35 @@ fn is_write_flock(lock: &ProcLock, ino: u64, devs: &[(u32, u32)]) -> bool {
 
 /// The device (major, minor) of mount `mnt_id` in mountinfo's TEXT.
 pub fn mount_devno(text: &str, mnt_id: u32) -> Option<(u32, u32)> {
-    bko_holt::mounts::parse_mountinfo(text)
-        .into_iter()
-        .find(|m| m.id == mnt_id)
-        .and_then(|m| {
-            let (a, b) = m.devno.split_once(':')?;
-            Some((a.parse().ok()?, b.parse().ok()?))
-        })
+    let mounts = bko_holt::mounts::parse_mountinfo(text);
+    let mount = mounts.iter().find(|m| m.id == mnt_id)?;
+    let (major, minor) = mount.devno.split_once(':')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
-/// Whether /proc/PID/status's TEXT gives effective user ID 0.
+/// Whether /proc/PID/status's TEXT gives effective user ID 0 (`Uid:`, then
+/// the real, effective, saved and file system IDs).
 pub fn status_root(text: &str) -> bool {
     text.lines()
         .find_map(|l| l.strip_prefix("Uid:"))
-        .and_then(|r| r.split_whitespace().nth(1))
+        .and_then(|ids| ids.split_whitespace().nth(1))
         == Some("0")
 }
 
-/// Whether zypp's pid file TEXT names a live process (ALIVE).
+/// The process zypp's pid file TEXT names, if it is live (ALIVE).
 pub fn zypp_busy(text: &str, alive: &dyn Fn(u32) -> bool) -> Option<u32> {
-    text.trim()
-        .parse::<u32>()
-        .ok()
-        .filter(|p| *p > 0 && alive(*p))
+    let pid = text.trim().parse().ok()?;
+    (pid > 0 && alive(pid)).then_some(pid)
 }
 
-/// The updaters `systemctl is-active U...` (OUT, one state a line, in
-/// UPDATERS' order) says are active or activating.
+/// The updaters at work by `systemctl is-active U...` (OUT, one state a
+/// line, in UPDATERS' order): active, activating or reloading.
 pub fn active_updaters(out: &str) -> Vec<&'static str> {
     UPDATERS
         .iter()
         .zip(out.lines())
-        .filter(|(_, s)| matches!(s.trim(), "active" | "activating" | "reloading"))
-        .map(|(u, _)| *u)
+        .filter(|(_, state)| matches!(state.trim(), "active" | "activating" | "reloading"))
+        .map(|(unit, _)| *unit)
         .collect()
 }
 

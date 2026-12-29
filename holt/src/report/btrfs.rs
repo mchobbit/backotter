@@ -349,19 +349,6 @@ pub(super) fn thin_pool_own(ctx: &Ctx<'_>, d: &Dev) -> bool {
     crate::probe::lvm::thin_pool_own(&d.b.name, &lv)
 }
 
-/// The btrfs mounts of DEVS.
-fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
-    ctx.mounts
-        .iter()
-        .filter(|m| {
-            m.fstype == "btrfs"
-                && devs
-                    .iter()
-                    .any(|d| ctx.resolve(sys, &m.source).as_deref() == Some(d.b.name.as_str()))
-        })
-        .collect()
-}
-
 /// What dump read of a btrfs through a mount of its own: its fsid, the
 /// kernel name of the device it mounted, and the value.
 #[derive(Debug, Clone)]
@@ -974,75 +961,76 @@ impl<'a> Restore<'a> {
     }
 }
 
+/// The btrfs mounts of DEVS.
+fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
+    let is_on = |m: &Mount, d: &Dev| ctx.resolve(sys, &m.source).as_ref() == Some(&d.b.name);
+    let mounts = ctx.mounts.iter().filter(|m| m.fstype == "btrfs");
+    mounts
+        .filter(|m| devs.iter().any(|d| is_on(m, d)))
+        .collect()
+}
+
 /// Where a subvolume (its path from the top level, as `btrfs subvolume list
 /// -a` prints it) can be reached through one of the filesystem's mounts.
 /// Only a mount of a subvolume's own root counts: a bind of a directory
 /// inside one has the subvolume's subvol= but not its contents at its top.
 pub fn btrfs_reachable_path(mounts: &[&Mount], path: &str) -> Option<String> {
-    let path = path
-        .strip_prefix("<FS_TREE>/")
-        .unwrap_or(path)
-        .trim_matches('/');
-    for m in mounts.iter().filter(|m| m.is_subvolume_root()) {
-        let sub = crate::covered::bare(&m.btrfs_subvol().unwrap_or_default());
-        let sub = &sub[..];
-        let rest = if sub.is_empty() {
-            Some(path)
-        } else if path == sub {
-            Some("")
-        } else {
-            path.strip_prefix(sub).and_then(|r| r.strip_prefix('/'))
-        };
-        if let Some(r) = rest {
-            let t = m.target.trim_end_matches('/');
-            return Some(if r.is_empty() {
-                m.target.clone()
-            } else {
-                format!("{t}/{r}")
-            });
+    // autorewritten
+    let path = path.strip_prefix("<FS_TREE>/").unwrap_or(path);
+    let path = path.trim_matches('/');
+    let mut roots = mounts.iter().filter(|m| m.is_subvolume_root());
+    roots.find_map(|m| {
+        let subvol = crate::covered::bare(&m.btrfs_subvol().unwrap_or_default());
+        if path == subvol {
+            return Some(m.target.clone());
         }
-    }
-    None
+        let below = if subvol.is_empty() {
+            path
+        } else {
+            path.strip_prefix(&subvol)?.strip_prefix('/')?
+        };
+        Some(format!("{}/{below}", m.target.trim_end_matches('/')))
+    })
 }
 
 /// `btrfs_reachable_path` through a mount where the subvolume is what's
 /// there: not where another of ALL covers it (a tmpfs on /tmp, a subvolume),
 /// whose own properties, or none, would be read for it.
 fn uncovered_path(all: &[Mount], mounts: &[&Mount], path: &str) -> Option<String> {
-    mounts.iter().find_map(|m| {
-        btrfs_reachable_path(&[*m], path)
-            .filter(|p| !crate::mounts::hidden(all, m) && shows(all, m, p))
+    mounts.iter().find_map(|&m| {
+        let place = btrfs_reachable_path(&[m], path)?;
+        (!crate::mounts::hidden(all, m) && shows(all, m, &place)).then_some(place)
     })
 }
 
 /// Whether PATH, at or below M's mount point, shows M's own files, whatever
 /// is mounted on the way to it.  A directory bound onto itself (systemd's
-/// ReadWritePaths=) shows the same ones.
+/// `ReadWritePaths=`) shows the same ones.
 fn shows(all: &[Mount], m: &Mount, path: &str) -> bool {
-    let below = |dir: &str, p: &str| {
-        p.strip_prefix(dir.trim_end_matches('/'))
-            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
-            .map(str::to_string)
-    };
+    // autorewritten
+    /// What of PATH follows the directory DIR, where it is that or below it.
+    fn below<'a>(dir: &str, path: &'a str) -> Option<&'a str> {
+        let rest = path.strip_prefix(dir.trim_end_matches('/'))?;
+        (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+    }
     let mut m = m;
+    // (More steps than mounts: their IDs run in a loop.)
     for _ in 0..=all.len() {
         // The first mount point the way to PATH meets on M.
-        let Some(n) = all
+        let on_the_way = all
             .iter()
-            .filter(|n| n.parent == m.id && n.id != m.id && below(&n.target, path).is_some())
-            .min_by_key(|n| n.target.len())
-        else {
+            .filter(|n| n.parent == m.id && n.id != m.id && below(&n.target, path).is_some());
+        let Some(next) = on_the_way.min_by_key(|n| n.target.len()) else {
             return true;
         };
-        let same = below(&m.target, &n.target).is_some_and(|rest| {
-            n.devno == m.devno
-                && n.root.trim_end_matches('/')
-                    == format!("{}{rest}", m.root.trim_end_matches('/')).trim_end_matches('/')
+        let shows_the_same = below(&m.target, &next.target).is_some_and(|rest| {
+            let there = format!("{}{rest}", m.root.trim_end_matches('/'));
+            next.devno == m.devno && next.root.trim_end_matches('/') == there.trim_end_matches('/')
         });
-        if !same {
+        if !shows_the_same {
             return false;
         }
-        m = n;
+        m = next;
     }
     false
 }

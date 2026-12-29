@@ -232,73 +232,65 @@ struct Added {
 }
 
 impl Added {
+    /// What was appended to the file.
     fn bytes(&self) -> Vec<u8> {
-        let mut b = Vec::new();
-        if self.lead {
-            b.push(b'\n');
-        }
-        b.extend_from_slice(self.line.as_bytes());
-        b.push(b'\n');
-        b
+        let lead = if self.lead { "\n" } else { "" };
+        format!("{lead}{}\n", self.line).into_bytes()
     }
 
+    /// The record file's text, which `parse` reads.
     fn text(&self) -> String {
-        let yes = |b: bool| if b { "1" } else { "0" };
-        let mtime = self.mtime.map_or_else(String::new, |t| t.to_string());
-        let mut t = format!(
-            "file={}\ndir={}\nlead={}\nold={}\nmtime={mtime}\npath={}\nline={}\n",
-            yes(self.new_file),
-            yes(self.new_dir),
-            yes(self.lead),
-            yes(self.old),
+        // autorewritten
+        let mut text = format!(
+            "file={}\ndir={}\nlead={}\nold={}\nmtime={}\npath={}\nline={}\n",
+            u8::from(self.new_file),
+            u8::from(self.new_dir),
+            u8::from(self.lead),
+            u8::from(self.old),
+            self.mtime.map(|t| t.to_string()).unwrap_or_default(),
             self.path.display(),
-            self.line
+            self.line,
         );
-        for k in &self.also {
-            t.push_str(&format!("also={k}\n"));
+        for key in &self.also {
+            text.push_str(&format!("also={key}\n"));
         }
-        for l in &self.had {
-            t.push_str(&format!("had={l}\n"));
+        for line in &self.had {
+            text.push_str(&format!("had={line}\n"));
         }
-        t
+        text
     }
 
     /// The server's keys: the one accepted and the others.
     fn blobs(&self) -> Vec<String> {
-        let mut v: Vec<String> = blob(&self.line).into_iter().collect();
-        v.extend(self.also.iter().cloned());
-        v
+        let accepted = blob(&self.line);
+        accepted
+            .into_iter()
+            .chain(self.also.iter().cloned())
+            .collect()
     }
 
-    fn parse(t: &str) -> Option<Added> {
-        let get = |k: &str| {
-            t.lines()
-                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
-        };
-        let path = PathBuf::from(get("path")?);
-        let line = get("line")?.to_string();
+    /// The record in TEXT, if it is one.
+    fn parse(text: &str) -> Option<Added> {
+        // autorewritten
+        let all = |name: &'static str| text.lines().filter_map(move |l| l.strip_prefix(name));
+        let first = |name| all(name).next();
+
+        let path = PathBuf::from(first("path=")?);
+        let line = first("line=")?.to_string();
         if !path.is_absolute() || line.is_empty() {
             return None;
         }
         Some(Added {
             path,
-            new_file: get("file")? == "1",
-            new_dir: get("dir")? == "1",
-            lead: get("lead")? == "1",
+            new_file: first("file=")? == "1",
+            new_dir: first("dir=")? == "1",
+            lead: first("lead=")? == "1",
             line,
-            mtime: get("mtime").and_then(|m| m.parse().ok()),
-            also: t
-                .lines()
-                .filter_map(|l| l.strip_prefix("also="))
-                .map(str::to_string)
-                .collect(),
-            had: t
-                .lines()
-                .filter_map(|l| l.strip_prefix("had="))
-                .map(str::to_string)
-                .collect(),
+            mtime: first("mtime=").and_then(|t| t.parse().ok()),
+            also: all("also=").map(str::to_string).collect(),
+            had: all("had=").map(str::to_string).collect(),
             // A record from before it was kept: ssh's copy is left alone.
-            old: get("old") != Some("0"),
+            old: first("old=") != Some("0"),
         })
     }
 }
@@ -309,16 +301,16 @@ fn nanos(t: SystemTime) -> Option<u128> {
 
 /// A known_hosts line's key, `TYPE BASE64` (after a `@marker`, if any).
 fn blob(line: &str) -> Option<String> {
-    let mut f = line.split_whitespace().skip_while(|w| w.starts_with('@'));
-    let (_, kind, key) = (f.next()?, f.next()?, f.next()?);
+    let mut words = line.split_whitespace().skip_while(|w| w.starts_with('@'));
+    let (_names, kind, key) = (words.next()?, words.next()?, words.next()?);
     Some(format!("{kind} {key}"))
 }
 
 /// ssh's copy of the known_hosts file PATH when it rewrites it.
 fn backup(path: &Path) -> PathBuf {
-    let mut p = path.as_os_str().to_owned();
-    p.push(".old");
-    PathBuf::from(p)
+    let mut name = path.as_os_str().to_owned();
+    name.push(".old");
+    PathBuf::from(name)
 }
 
 /// LINE appended to the known_hosts file PATH, recorded first in a new

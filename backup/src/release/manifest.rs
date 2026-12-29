@@ -164,25 +164,25 @@ pub(crate) fn version(t: &str) -> Option<[u32; 3]> {
     parts?.try_into().ok()
 }
 
+/// A short word, as a kind, a platform or an architecture is: `amd64`.
 fn is_word(t: &str) -> bool {
-    (1..=20).contains(&t.len())
-        && t.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    matches!(t.len(), 1..=20) && t.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
 }
 
 /// A plain file name: no folder, no `-` or `.` at its start.
 fn is_name(t: &str) -> bool {
-    t.len() <= 200
-        && t.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    t.len() <= 200 && t.starts_with(|c: char| c.is_ascii_alphanumeric()) && is_plain(t, "._+-")
 }
 
+/// An address on the web, `https` only, with no query and nothing to quote.
 fn is_url(t: &str) -> bool {
-    t.len() <= 500
-        && t.starts_with("https://")
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._~:/+%-".contains(&b))
+    t.len() <= 500 && t.starts_with("https://") && is_plain(t, "._~:/+%-")
+}
+
+/// Whether T is of ASCII letters, digits and MARKS alone.
+fn is_plain(t: &str, marks: &str) -> bool {
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || marks.contains(c))
 }
 
 /// No object of V, at any depth, has a key twice.

@@ -33,20 +33,72 @@ pub(super) fn uuid_spans(s: &str) -> Vec<(usize, usize)> {
     pattern_spans(s, &[8, 4, 4, 4, 12], b'-', is_hex)
 }
 
+/// The LVM UUIDs in `s`. Hyphenated words and hex numbers can have that shape
+/// too, so one needs a digit and a letter past f.
 pub(super) fn lvm_spans(s: &str) -> Vec<(usize, usize)> {
-    pattern_spans(s, &[6, 4, 4, 4, 4, 4, 6], b'-', is_alnum)
-        .into_iter()
-        .filter(|&(a, b)| {
-            let t = &s.as_bytes()[a..b];
-            t.iter().any(u8::is_ascii_digit)
-                && t.iter().any(u8::is_ascii_alphabetic)
-                && !t.iter().all(|&c| is_hex(c) || c == b'-')
-        })
-        .collect()
+    let mut spans = pattern_spans(s, &[6, 4, 4, 4, 4, 4, 6], b'-', is_alnum);
+    spans.retain(|&(start, end)| {
+        let id = &s.as_bytes()[start..end];
+        id.iter().any(u8::is_ascii_digit) && id.iter().any(|&c| c != b'-' && !is_hex(c))
+    });
+    spans
 }
 
+/// The UUIDs in `s` as mdadm writes them: four times 8 hex digits, with ':'.
 pub(super) fn md_spans(s: &str) -> Vec<(usize, usize)> {
     pattern_spans(s, &[8, 8, 8, 8], b':', is_hex)
+}
+
+/// Where `s` has groups of `ok` bytes, as long as `groups` says and with
+/// `sep` between them: from the left, never overlapping.
+pub(super) fn pattern_spans(
+    s: &str,
+    groups: &[usize],
+    sep: u8,
+    ok: fn(u8) -> bool,
+) -> Vec<(usize, usize)> {
+    // autorewritten
+    let text = s.as_bytes();
+    let len = groups.iter().sum::<usize>() + groups.len() - 1;
+    // With such a neighbour it's a part of something longer. A '-' may stand
+    // beside it: names are glued together with those.
+    let continues = |c: u8| is_alnum(c) || (sep == b':' && c == b':');
+    let mut spans = Vec::new();
+    let mut start = 0;
+    while start + len <= text.len() {
+        let end = start + len;
+        // The neighbours first: this runs at every byte of a dump, and they
+        // rule out most places at once.
+        let alone = (start == 0 || !continues(text[start - 1]))
+            && text.get(end).is_none_or(|&c| !continues(c));
+        if alone && fits(&text[start..end], groups, sep, ok) {
+            spans.push((start, end));
+            start = end;
+        } else {
+            start += 1;
+        }
+    }
+    spans
+}
+
+/// Whether `t` starts with `groups` of `ok` bytes, `sep` between them. It
+/// must be at least that long.
+fn fits(t: &[u8], groups: &[usize], sep: u8, ok: fn(u8) -> bool) -> bool {
+    // autorewritten
+    let mut at = 0;
+    for (n, len) in groups.iter().enumerate() {
+        if n > 0 {
+            if t[at] != sep {
+                return false;
+            }
+            at += 1;
+        }
+        if !t[at..at + len].iter().all(|&c| ok(c)) {
+            return false;
+        }
+        at += len;
+    }
+    true
 }
 
 pub(super) fn mac_spans(s: &str) -> Vec<(usize, usize)> {
@@ -173,48 +225,6 @@ pub(super) fn load_option_macs(h: &str) -> Vec<String> {
         i += len;
     }
     out
-}
-
-pub(super) fn pattern_spans(
-    s: &str,
-    groups: &[usize],
-    sep: u8,
-    ok: fn(u8) -> bool,
-) -> Vec<(usize, usize)> {
-    let b = s.as_bytes();
-    let len: usize = groups.iter().sum::<usize>() + groups.len() - 1;
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + len <= b.len() {
-        let before_ok = i == 0 || !(is_alnum(b[i - 1]) || (sep == b':' && b[i - 1] == b':'));
-        let after_ok = b
-            .get(i + len)
-            .is_none_or(|&c| !(is_alnum(c) || (sep == b':' && c == b':')));
-        if before_ok && after_ok && fits(&b[i..i + len], groups, sep, ok) {
-            out.push((i, i + len));
-            i += len;
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-fn fits(t: &[u8], groups: &[usize], sep: u8, ok: fn(u8) -> bool) -> bool {
-    let mut p = 0;
-    for (n, g) in groups.iter().enumerate() {
-        if n > 0 {
-            if t[p] != sep {
-                return false;
-            }
-            p += 1;
-        }
-        if !t[p..p + g].iter().all(|&c| ok(c)) {
-            return false;
-        }
-        p += g;
-    }
-    true
 }
 
 /// A user name as /etc/passwd allows it.

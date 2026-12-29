@@ -129,72 +129,6 @@ pub(crate) fn run_argv(app: &mut App, argv: &[String]) -> Result<(), String> {
 }
 
 impl App {
-    /// The reports' directory in RAM, outside the session's (which is
-    /// wiped): a report that couldn't go to the stick stays there.
-    fn reports_dir(&self) -> Result<PathBuf, String> {
-        let d = self.sys.run_base().join("reports");
-        sys::own_dir(&d, None).map_err(|e| e.to_string())?;
-        Ok(d)
-    }
-
-    /// Make one report: redacted, or not.  Its path.
-    fn make_report(&mut self, ui: &mut dyn crate::ui::Ui, path: &Path, no_redact: bool) -> Result<(), Go> {
-        let mut strip_lines: Vec<String> = Vec::new();
-        if let Some(h) = self.chosen().and_then(|m| m.hint.clone()) {
-            strip_lines.push(h);
-        }
-        if !self.typed.is_empty() {
-            strip_lines.push(self.typed.clone());
-        }
-        // The key file's path the user typed on Log in (never its bytes).
-        if !self.ssh_key_typed.is_empty() {
-            strip_lines.push(self.ssh_key_typed.clone());
-        }
-        // Without its strip file a redacted report would keep the hint and
-        // the typed address: none is made then.
-        let strip = if strip_lines.is_empty() || no_redact {
-            None
-        } else {
-            match self.session.strip_file(&strip_lines) {
-                Ok(p) => Some(p),
-                Err(e) => {
-                    let text = format!("{}  {}", s::REPORT_NO_STRIP, Clean::line(&e.to_string(), cap::LOG_LINE).as_str());
-                    let m = Message::new(Chrome::ours(s::SCR_REPORT, s::REPORT_FAILED_TITLE), Clean::text(&text, cap::PROBLEM));
-                    return Err(match ui.message(&m) {
-                        Answer::Ok(()) | Answer::Back => Go::Stay,
-                        a => Go::of(a),
-                    });
-                }
-            }
-        };
-        let attach = self.attach.clone();
-        let Some(mut cmd) = self.holt_cmd(&HoltCmd::ReportBug { out: path, no_redact, strip: strip.as_deref(), attach: &attach }) else {
-            return Err(Go::Stay);
-        };
-        cmd.timeout_ms = REPORT_MS;
-        let r = self.run_job(ui, s::SCR_REPORT, s::MAKING_REPORT_TITLE, Clean::ours(s::MAKING_REPORT), cmd);
-        if let Some(p) = &strip {
-            sys::wipe_file(p);
-        }
-        let out = r?;
-        if out.code != Some(0) || !path.is_file() {
-            let mut m = Message::new(Chrome::ours(s::SCR_REPORT, s::REPORT_FAILED_TITLE), Clean::ours(s::REPORT_FAILED));
-            m.buttons.push(Button::other(s::BTN_RAW, Some('o'), 9));
-            loop {
-                match ui.message(&m) {
-                    Answer::Button(_) => {
-                        if let Some(g) = self.raw_view(ui) {
-                            return Err(g);
-                        }
-                    }
-                    Answer::Ok(()) | Answer::Back => return Err(Go::Stay),
-                    a => return Err(Go::of(a)),
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Copy the report `file` into `backotter/reports` on the config
     /// partition, if the room it leaves allows, then the reports beyond
     /// the newest REPORTS_KEPT removed: its path there and what went, or
@@ -308,6 +242,83 @@ impl App {
             Err(_) => s::STICK_GONE.to_string(),
         }
     }
+}
+
+/// What a save does after its copy.
+enum After {
+    /// A restore log: the logs beyond the newest N removed.
+    Logs(Option<usize>),
+    /// A bug report: the room checked first, then the reports beyond the
+    /// newest REPORTS_KEPT removed.
+    Reports,
+}
+
+impl App {
+    /// The reports' directory in RAM, outside the session's (which is
+    /// wiped): a report that couldn't go to the stick stays there.
+    fn reports_dir(&self) -> Result<PathBuf, String> {
+        let d = self.sys.run_base().join("reports");
+        sys::own_dir(&d, None).map_err(|e| e.to_string())?;
+        Ok(d)
+    }
+
+    /// Make one report: redacted, or not.  Its path.
+    fn make_report(&mut self, ui: &mut dyn crate::ui::Ui, path: &Path, no_redact: bool) -> Result<(), Go> {
+        let mut strip_lines: Vec<String> = Vec::new();
+        if let Some(h) = self.chosen().and_then(|m| m.hint.clone()) {
+            strip_lines.push(h);
+        }
+        if !self.typed.is_empty() {
+            strip_lines.push(self.typed.clone());
+        }
+        // The key file's path the user typed on Log in (never its bytes).
+        if !self.ssh_key_typed.is_empty() {
+            strip_lines.push(self.ssh_key_typed.clone());
+        }
+        // Without its strip file a redacted report would keep the hint and
+        // the typed address: none is made then.
+        let strip = if strip_lines.is_empty() || no_redact {
+            None
+        } else {
+            match self.session.strip_file(&strip_lines) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    let text = format!("{}  {}", s::REPORT_NO_STRIP, Clean::line(&e.to_string(), cap::LOG_LINE).as_str());
+                    let m = Message::new(Chrome::ours(s::SCR_REPORT, s::REPORT_FAILED_TITLE), Clean::text(&text, cap::PROBLEM));
+                    return Err(match ui.message(&m) {
+                        Answer::Ok(()) | Answer::Back => Go::Stay,
+                        a => Go::of(a),
+                    });
+                }
+            }
+        };
+        let attach = self.attach.clone();
+        let Some(mut cmd) = self.holt_cmd(&HoltCmd::ReportBug { out: path, no_redact, strip: strip.as_deref(), attach: &attach }) else {
+            return Err(Go::Stay);
+        };
+        cmd.timeout_ms = REPORT_MS;
+        let r = self.run_job(ui, s::SCR_REPORT, s::MAKING_REPORT_TITLE, Clean::ours(s::MAKING_REPORT), cmd);
+        if let Some(p) = &strip {
+            sys::wipe_file(p);
+        }
+        let out = r?;
+        if out.code != Some(0) || !path.is_file() {
+            let mut m = Message::new(Chrome::ours(s::SCR_REPORT, s::REPORT_FAILED_TITLE), Clean::ours(s::REPORT_FAILED));
+            m.buttons.push(Button::other(s::BTN_RAW, Some('o'), 9));
+            loop {
+                match ui.message(&m) {
+                    Answer::Button(_) => {
+                        if let Some(g) = self.raw_view(ui) {
+                            return Err(g);
+                        }
+                    }
+                    Answer::Ok(()) | Answer::Back => return Err(Go::Stay),
+                    a => return Err(Go::of(a)),
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// `r` or < Report >: make it, save it, say where.  None to go back to
     /// the screen that asked, else where to.
@@ -416,6 +427,58 @@ fn split(r: Result<(String, Pruned), String>) -> (Result<String, String>, Pruned
     }
 }
 
+/// "Report saved"'s text: where each is, and what to do with it; PRUNED
+/// says how many older reports went to make way, or that none did as a
+/// clock looks wrong.
+fn saved_text(path: &Path, first: &Result<String, String>, second: Option<(&Path, &Result<String, String>)>, pruned: &Pruned) -> String {
+    let where_ = |p: &Path, r: &Result<String, String>| match r {
+        Ok(on) => on.clone(),
+        Err(_) => p.display().to_string(),
+    };
+    let mut t = match second {
+        None => match first {
+            Ok(on) => s::report_on_stick(on),
+            Err(why) => format!("{}\n{}", s::report_in_ram(&path.display().to_string()), s::report_why_ram(why)),
+        },
+        Some((p2, r2)) => {
+            let mut t = s::report_both(&where_(path, first), &where_(p2, r2));
+            if first.is_err() || r2.is_err() {
+                t.push('\n');
+                t.push_str(&s::report_in_ram(&path.parent().unwrap_or(path).display().to_string()));
+                // Why: the room words say what to copy off.  Both, when the
+                // two failed for different reasons.
+                let why = match (first, r2) {
+                    (Err(a), Err(b)) if a != b => Some(s::report_why_ram_each(a, b)),
+                    (Err(w), _) | (_, Err(w)) => Some(s::report_why_ram(w)),
+                    _ => None,
+                };
+                if let Some(why) = why {
+                    t.push('\n');
+                    t.push_str(&why);
+                }
+            }
+            t
+        }
+    };
+    if let Some((new, latest)) = &pruned.clock {
+        t.push('\n');
+        t.push_str(&s::reports_clock(&stamp_words(new), &stamp_words(latest)));
+    }
+    if pruned.removed > 0 {
+        t.push('\n');
+        t.push_str(&s::reports_removed(pruned.removed));
+    }
+    t.push_str("\n\n");
+    if second.is_some() {
+        t.push_str(s::REPORT_PRIVATE);
+    } else {
+        t.push_str(s::REPORT_GITHUB);
+        t.push_str("\n\n");
+        t.push_str(s::REPORT_REDACTED);
+    }
+    t
+}
+
 /// What a report's or a restore log's save did after its copy.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Pruned {
@@ -425,15 +488,6 @@ pub(crate) struct Pruned {
     /// (holt-json.md's open question 20) or log's (open question 26): the
     /// new stamp and the latest other, and nothing went.
     pub clock: Option<(String, String)>,
-}
-
-/// What a save does after its copy.
-enum After {
-    /// A restore log: the logs beyond the newest N removed.
-    Logs(Option<usize>),
-    /// A bug report: the room checked first, then the reports beyond the
-    /// newest REPORTS_KEPT removed.
-    Reports,
 }
 
 /// A report's stamp (`YYYYMMDD-HHMMSS`) from its name, when it is one of
@@ -576,58 +630,6 @@ fn save_report(file: &Path, dir: &Path, name: &str, room: Option<(u64, u64)>) ->
     }
     let clock = latest.map(|l| (report_stamp(name).unwrap_or_default().to_string(), l));
     Ok(Pruned { removed: pairs.len(), clock })
-}
-
-/// "Report saved"'s text: where each is, and what to do with it; PRUNED
-/// says how many older reports went to make way, or that none did as a
-/// clock looks wrong.
-fn saved_text(path: &Path, first: &Result<String, String>, second: Option<(&Path, &Result<String, String>)>, pruned: &Pruned) -> String {
-    let where_ = |p: &Path, r: &Result<String, String>| match r {
-        Ok(on) => on.clone(),
-        Err(_) => p.display().to_string(),
-    };
-    let mut t = match second {
-        None => match first {
-            Ok(on) => s::report_on_stick(on),
-            Err(why) => format!("{}\n{}", s::report_in_ram(&path.display().to_string()), s::report_why_ram(why)),
-        },
-        Some((p2, r2)) => {
-            let mut t = s::report_both(&where_(path, first), &where_(p2, r2));
-            if first.is_err() || r2.is_err() {
-                t.push('\n');
-                t.push_str(&s::report_in_ram(&path.parent().unwrap_or(path).display().to_string()));
-                // Why: the room words say what to copy off.  Both, when the
-                // two failed for different reasons.
-                let why = match (first, r2) {
-                    (Err(a), Err(b)) if a != b => Some(s::report_why_ram_each(a, b)),
-                    (Err(w), _) | (_, Err(w)) => Some(s::report_why_ram(w)),
-                    _ => None,
-                };
-                if let Some(why) = why {
-                    t.push('\n');
-                    t.push_str(&why);
-                }
-            }
-            t
-        }
-    };
-    if let Some((new, latest)) = &pruned.clock {
-        t.push('\n');
-        t.push_str(&s::reports_clock(&stamp_words(new), &stamp_words(latest)));
-    }
-    if pruned.removed > 0 {
-        t.push('\n');
-        t.push_str(&s::reports_removed(pruned.removed));
-    }
-    t.push_str("\n\n");
-    if second.is_some() {
-        t.push_str(s::REPORT_PRIVATE);
-    } else {
-        t.push_str(s::REPORT_GITHUB);
-        t.push_str("\n\n");
-        t.push_str(s::REPORT_REDACTED);
-    }
-    t
 }
 
 /// Copy a report into `dir` (made if missing) as a new file, synced, the

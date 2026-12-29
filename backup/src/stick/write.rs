@@ -119,32 +119,30 @@ pub fn room(at: &Path, folder: &str, free: u64, cluster: u64) -> Room {
     }
 }
 
-/// A file's bytes written at P and fsynced.
+/// The file P made to hold B, and fsynced.
 fn put(p: &Path, b: &[u8]) -> std::io::Result<()> {
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(p)?;
+    let mut f = fs::File::create(p)?;
     f.write_all(b)?;
     f.sync_all()
 }
 
+/// The folder P fsynced: the names made, renamed and removed in it.
 fn sync_dir(p: &Path) -> std::io::Result<()> {
     fs::File::open(p)?.sync_all()
 }
 
+/// The file P removed, if it is there.
 fn gone(p: &Path) -> std::io::Result<()> {
     match fs::remove_file(p) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
     }
 }
 
 /// P renamed to TO, and TO's own directory entry made durable: on Linux's
 /// vfat a rename gives the new entry its start cluster and size only when
-/// the moved file's inode is written back, which fsyncing the directory
-/// doesn't do; fsyncing the moved file does.
+/// the moved file's inode is written back.  Fsyncing the directory doesn't
+/// do that; fsyncing the moved file does.
 fn moved(p: &Path, to: &Path) -> std::io::Result<()> {
     fs::rename(p, to)?;
     fs::File::open(to)?.sync_all()

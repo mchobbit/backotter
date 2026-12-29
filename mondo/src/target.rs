@@ -297,56 +297,70 @@ struct Row {
 /// `/proc/self/mountinfo`, in its order: of two mounts at one place the
 /// later one is on top.
 fn parse_mounts(table: &[u8]) -> Vec<Row> {
-    table
-        .split(|&b| b == b'\n')
-        .filter_map(|line| {
-            let mut f = line.split(|&b| b == b' ');
-            let id = std::str::from_utf8(f.next()?).ok()?.parse().ok()?;
-            let dev = f.nth(1)?.to_vec();
-            let root = unescape(f.next()?);
-            let at = unescape(f.next()?);
-            let options = f.next()?;
-            f.by_ref().find(|&x| x == b"-")?;
-            let fstype = String::from_utf8_lossy(f.next()?).into_owned();
-            let super_options = f.nth(1).unwrap_or_default();
-            let ro = |o: &[u8]| o.split(|&b| b == b',').any(|x| x == b"ro");
-            Some(Row {
-                id,
-                dev,
-                root,
-                at,
-                read_only: ro(options) || ro(super_options),
-                fstype,
-            })
-        })
-        .collect()
+    table.split(|&b| b == b'\n').filter_map(parse_row).collect()
+}
+
+/// `ID PARENT DEV ROOT AT OPTIONS [TAG...] - FSTYPE SOURCE SUPER_OPTIONS`;
+/// `None` for a line that isn't so.
+fn parse_row(line: &[u8]) -> Option<Row> {
+    // autorewritten
+    let mut fields = line.split(|&b| b == b' ');
+    let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let _parent = fields.next()?;
+    let dev = fields.next()?.to_vec();
+    let root = unescape(fields.next()?);
+    let at = unescape(fields.next()?);
+    let options = fields.next()?;
+    fields.find(|&f| f == b"-")?;
+    let fstype = String::from_utf8_lossy(fields.next()?).into_owned();
+    let _source = fields.next();
+    let super_options = fields.next().unwrap_or_default();
+
+    // The mount can be read-only, or the whole file system.
+    let has_ro = |options: &[u8]| options.split(|&b| b == b',').any(|o| o == b"ro");
+    Some(Row {
+        id,
+        dev,
+        root,
+        at,
+        read_only: has_ro(options) || has_ro(super_options),
+        fstype,
+    })
 }
 
 /// The kernel writes a blank, tab, newline or backslash as `\ooo`.
 fn unescape(s: &[u8]) -> Vec<u8> {
+    // autorewritten
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s;
-    while let Some((&b, tail)) = rest.split_first() {
-        if let (b'\\', Some(&[x @ b'0'..=b'3', y @ b'0'..=b'7', z @ b'0'..=b'7'])) =
-            (b, tail.get(..3))
-        {
-            out.push((x - b'0') * 64 + (y - b'0') * 8 + (z - b'0'));
-            rest = &tail[3..];
-        } else {
-            out.push(b);
-            rest = tail;
-        }
+    loop {
+        let (byte, tail) = match rest {
+            [] => return out,
+            [
+                b'\\',
+                x @ b'0'..=b'3',
+                y @ b'0'..=b'7',
+                z @ b'0'..=b'7',
+                tail @ ..,
+            ] => ((x - b'0') * 64 + (y - b'0') * 8 + (z - b'0'), tail),
+            [byte, tail @ ..] => (*byte, tail),
+        };
+        out.push(byte);
+        rest = tail;
     }
-    out
 }
 
+/// Whether TABLE has a mount at TOP, and at and below it only file systems
+/// that are the target's own and can be written to.
 fn check_mounts(table: &[Row], top: &[u8]) -> Result<(), String> {
+    // autorewritten
     if !table.iter().any(|r| r.at == top) {
         return Err(format!(
             "nothing is mounted at {}: `bko-holt load --through mount` makes the target",
             show(top)
         ));
     }
+    let outside = |r: &Row| below(top, &r.at).is_none();
     // Also a mount another one hides: none of them belongs there.
     for r in table {
         let Some(rel) = below(top, &r.at) else {
@@ -363,13 +377,15 @@ fn check_mounts(table: &[Row], top: &[u8]) -> Result<(), String> {
             return Err(format!("{at} is mounted read-only"));
         }
         // What the running system has mounted is its own, and so is a
-        // medium: what is written here would be written there.
-        let same = |o: &&Row| o.dev == r.dev && below(top, &o.at).is_none();
-        if let (false, Some(o)) = (rel.is_empty(), table.iter().find(same)) {
+        // medium: what is written here would be written there.  Only the
+        // target itself may be mounted elsewhere too.
+        if !rel.is_empty()
+            && let Some(other) = table.iter().find(|o| o.dev == r.dev && outside(o))
+        {
             return Err(format!(
                 "the file system mounted at {at}, inside the target, is also mounted at {}, \
                  outside it",
-                show(&o.at)
+                show(&other.at)
             ));
         }
     }

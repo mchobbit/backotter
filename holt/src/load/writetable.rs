@@ -690,82 +690,31 @@ fn boot_area_write(job: &Job<'_>, p: &Value) -> Result<Option<(u64, Vec<u8>)>, S
     Ok(Some((start, img)))
 }
 
-/// The writes that put back partition P's `esp_image` (IMG): the dump's
-/// chunks are the source's non-zero 512-byte runs (`other::esp_image`), and
-/// they go on in whole `ss`-byte sectors, as a BSD's raw disk device takes
-/// only those (EINVAL otherwise): the chunks are merged per sector, two
-/// runs sharing one 4096-byte sector included, with zeros between them, as
-/// the source had there; whole sectors with no chunk are left to
-/// `zero_spans`.  A chunk that can't be written as the source's (no
-/// offset, no or bad base64, bytes a bug report left out, an image that
-/// isn't a list) is refused: the span is zeroed first, so skipping one
-/// would leave the ESP empty or torn.  A dump since 2026-12-18 says what
-/// the image is (`esp_image_format`: `other::ESP_IMAGE_VERSION`, kind
-/// `fat` for a FAT's metadata and allocated clusters, `raw` for all of
-/// it) and gives its checksum (`other::esp_crc_update`): another version,
-/// or bytes that don't match it (damaged, or a redacted copy's), are
-/// refused.  One without (an older dump's whole-partition image) loads as
-/// it always has.
+/// The writes that put back partition P's `esp_image` (IMG) on a device of
+/// SIZE bytes: the dump's chunks are the source's non-zero 512-byte runs
+/// (`other::esp_image`), and they go on in whole SS-byte sectors: merged per
+/// sector, two runs sharing one 4096-byte sector included, with zeros
+/// between them, as the source had there.  Whole sectors with no chunk are
+/// left to `zero_spans`.
+///
+/// A chunk that can't be written as the source's (no offset, no or bad
+/// base64, bytes a bug report left out, an image that isn't a list) is
+/// refused: the span is zeroed first, so skipping one would leave the ESP
+/// empty or torn.  So is an image that isn't what the dump says it is
+/// (`esp_checksum`).
 fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    // autorewritten
     let n = u(p, "number").unwrap_or(0);
-    let bad = |why: String| format!("partition {n}'s esp_image: {why}");
+    let bad = |why: String| esp_error(p, &why);
     let chunks = img
         .as_array()
-        .ok_or_else(|| bad("isn't a list of chunks".into()))?;
-    // (crc32, stored_bytes) the image must have, when it says.
-    let want = match p.get("esp_image_format") {
-        None => None,
-        Some(f) => {
-            let v = u(f, "version")
-                .ok_or_else(|| bad("its esp_image_format has no version".into()))?;
-            if v != crate::other::ESP_IMAGE_VERSION {
-                return Err(bad(format!(
-                    "its format is version {v}, and this bko-holt reads version {}",
-                    crate::other::ESP_IMAGE_VERSION
-                )));
-            }
-            match f.get("kind").and_then(Value::as_str) {
-                Some("fat" | "raw") => {}
-                k => return Err(bad(format!("its format's kind ({k:?}) isn't fat or raw"))),
-            }
-            let crc = u(f, "crc32")
-                .and_then(|c| u32::try_from(c).ok())
-                .ok_or_else(|| bad("its esp_image_format has no crc32".into()))?;
-            Some((crc, u(f, "stored_bytes")))
-        }
-    };
-    let start = u(p, "start_lba")
-        .unwrap_or(0)
-        .checked_mul(ss)
-        .ok_or("ESP start_lba overflows byte offset")?;
-    let plen = u(p, "size_bytes")
-        .or_else(|| u(p, "sectors").and_then(|x| x.checked_mul(ss)))
-        .ok_or_else(|| bad("the partition has no size".into()))?;
-    if plen % ss != 0 {
-        return Err(bad(format!(
-            "the partition ({plen} bytes) isn't whole {ss}-byte sectors"
-        )));
-    }
-    // Every chunk's offset and base64 text, checked before any is decoded.
-    let mut list: Vec<(u64, &str)> = Vec::with_capacity(chunks.len());
-    for (i, c) in chunks.iter().enumerate() {
-        if c.get("b64_omitted").is_some() {
-            return Err(bad(format!(
-                "chunk {i}'s bytes were left out (a bug report's layout), so the ESP can't be written back"
-            )));
-        }
-        let off = u(c, "offset").ok_or_else(|| bad(format!("chunk {i} has no offset")))?;
-        let b64 = c
-            .get("b64")
-            .and_then(Value::as_str)
-            .ok_or_else(|| bad(format!("chunk {i} has no b64")))?;
-        list.push((off, b64));
-    }
-    list.sort_by_key(|&(off, _)| off);
+        .ok_or_else(|| esp_error(p, "isn't a list of chunks"))?;
+    let want = esp_checksum(p).map_err(bad)?;
+    let (start, plen) = esp_span(p, ss)?;
     let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut prev_end = 0u64;
     let (mut crc, mut stored) = (0u32, 0u64);
-    for (off, b64) in list {
+    for (off, b64) in esp_chunks(chunks).map_err(bad)? {
         let b = unbase64(b64).ok_or_else(|| bad(format!("the chunk at {off} isn't base64")))?;
         if b.is_empty() {
             continue;
@@ -779,34 +728,34 @@ fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Ve
             return Err(format!("partition {n}'s esp_image exceeds partition size"));
         }
         if off < prev_end {
-            return Err(bad(format!("the chunk at {off} overlaps the one before it")));
+            return Err(bad(format!(
+                "the chunk at {off} overlaps the one before it"
+            )));
         }
         prev_end = end;
-        let abs = start.checked_add(off).ok_or("ESP image offset overflows")?;
-        let abs_end = start
-            .checked_add(end)
-            .ok_or("ESP image offset overflows")?;
+        let abs_end = start.checked_add(end).ok_or("ESP image offset overflows")?;
         if abs_end > size {
             return Err(format!("partition {n}'s esp_image exceeds device size"));
         }
-        // The chunk's sectors; the partition is whole sectors from a
-        // sector, so they stay inside it (and the device).
+        // No overflow: OFF is no more than END.
+        let abs = start + off;
+        // The chunk's sectors.  The partition is whole sectors from a sector,
+        // so they stay inside it, and it is on the device or `zero_spans`
+        // refuses it.
         let lo = abs / ss * ss;
         let hi = abs_end.div_ceil(ss) * ss;
-        match out.last_mut() {
-            // Sorted and apart, so this chunk starts in or right after the
-            // write before: that one grows.
-            Some((at, buf)) if lo <= *at + buf.len() as u64 => buf.resize((hi - *at) as usize, 0),
-            _ => out.push((lo, vec![0u8; (hi - lo) as usize])),
-        }
-        let Some((at, buf)) = out.last_mut() else {
-            unreachable!("a write was just pushed or grown")
-        };
-        let i = (abs - *at) as usize;
+        // The chunks are sorted and apart, so one that starts in or right
+        // after the write before makes that one longer.
+        let (at, mut buf) = out
+            .pop_if(|(at, buf)| lo <= *at + buf.len() as u64)
+            .unwrap_or((lo, Vec::new()));
+        buf.resize((hi - at) as usize, 0);
+        let i = (abs - at) as usize;
         buf[i..i + b.len()].copy_from_slice(&b);
+        out.push((at, buf));
     }
     if let Some((want_crc, want_len)) = want {
-        if want_len.is_some_and(|l| l != stored) || crc != want_crc {
+        if crc != want_crc || want_len.is_some_and(|l| l != stored) {
             return Err(bad(format!(
                 "its {stored} bytes' CRC-32 is {crc:#010x}, and the dump's is {want_crc:#010x} ({} bytes): the image is damaged (or a redacted copy), so the ESP can't be written back",
                 want_len.map_or("?".to_string(), |l| l.to_string())
@@ -814,6 +763,75 @@ fn esp_writes(p: &Value, img: &Value, ss: u64, size: u64) -> Result<Vec<(u64, Ve
         }
     }
     Ok(out)
+}
+
+/// What is wrong with partition P's `esp_image`, said to the user.
+fn esp_error(p: &Value, why: &str) -> String {
+    format!(
+        "partition {}'s esp_image: {why}",
+        u(p, "number").unwrap_or(0)
+    )
+}
+
+/// Partition P's (byte offset, length), whole SS-byte sectors.
+fn esp_span(p: &Value, ss: u64) -> Result<(u64, u64), String> {
+    let start = part_start(p, ss).ok_or("ESP start_lba overflows byte offset")?;
+    let len = part_len(p, ss).ok_or_else(|| esp_error(p, "the partition has no size"))?;
+    if len % ss != 0 {
+        let why = format!("the partition ({len} bytes) isn't whole {ss}-byte sectors");
+        return Err(esp_error(p, &why));
+    }
+    Ok((start, len))
+}
+
+/// What partition P's `esp_image_format` says of its image: the CRC-32
+/// (`other::esp_crc_update`) and, where given, the number of stored bytes.
+/// A dump since 2026-12-18 has it, with a version (another than
+/// `other::ESP_IMAGE_VERSION` is refused) and a kind (`fat` for a FAT's
+/// metadata and allocated clusters, `raw` for all of the partition; another
+/// is refused).  None for an older dump's whole-partition image, which
+/// loads unchecked.
+fn esp_checksum(p: &Value) -> Result<Option<(u32, Option<u64>)>, String> {
+    // autorewritten
+    let Some(f) = p.get("esp_image_format") else {
+        return Ok(None);
+    };
+    let version = u(f, "version").ok_or("its esp_image_format has no version")?;
+    if version != crate::other::ESP_IMAGE_VERSION {
+        return Err(format!(
+            "its format is version {version}, and this bko-holt reads version {}",
+            crate::other::ESP_IMAGE_VERSION
+        ));
+    }
+    let kind = f.get_str("kind");
+    if !matches!(kind, Some("fat" | "raw")) {
+        return Err(format!("its format's kind ({kind:?}) isn't fat or raw"));
+    }
+    let crc = u(f, "crc32")
+        .and_then(|c| u32::try_from(c).ok())
+        .ok_or("its esp_image_format has no crc32")?;
+    Ok(Some((crc, u(f, "stored_bytes"))))
+}
+
+/// Every chunk's offset and base64 text, in offset order, all checked
+/// before any is decoded.
+fn esp_chunks(chunks: &[Value]) -> Result<Vec<(u64, &str)>, String> {
+    // autorewritten
+    let mut list = Vec::with_capacity(chunks.len());
+    for (i, c) in chunks.iter().enumerate() {
+        if c.get("b64_omitted").is_some() {
+            return Err(format!(
+                "chunk {i}'s bytes were left out (a bug report's layout), so the ESP can't be written back"
+            ));
+        }
+        let off = u(c, "offset").ok_or_else(|| format!("chunk {i} has no offset"))?;
+        let b64 = c
+            .get_str("b64")
+            .ok_or_else(|| format!("chunk {i} has no b64"))?;
+        list.push((off, b64));
+    }
+    list.sort_by_key(|&(off, _)| off);
+    Ok(list)
 }
 
 /// The most bytes write-table zeroes for one imaged ESP: the dump images
@@ -827,43 +845,25 @@ pub const ESP_ZERO_MAX: u64 = 4 << 30;
 /// stay there (stale FAT and directory sectors: lost clusters, fsck errors,
 /// an ESP that isn't the source's).
 pub fn zero_spans(disk: &Value, size: u64) -> Result<Vec<(u64, u64)>, String> {
-    let ss = disk
-        .get("partition_table")
-        .and_then(|t| u(t, "sector_size"))
-        .unwrap_or(512);
-    if !(512..=65536).contains(&ss) || !ss.is_power_of_two() {
-        return Err(format!("sector size {ss} isn't a power of two in 512..=65536"));
-    }
+    // autorewritten
+    let ss = checked_sector_size(disk)?;
     let mut out = Vec::new();
-    for p in disk
-        .get("partitions")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|p| p.get("esp_image").is_some())
-    {
-        let n = u(p, "number").unwrap_or(0);
-        let start = u(p, "start_lba")
-            .unwrap_or(0)
-            .checked_mul(ss)
-            .ok_or("ESP start_lba overflows byte offset")?;
-        let len = u(p, "size_bytes")
-            .or_else(|| u(p, "sectors").and_then(|x| x.checked_mul(ss)))
-            .ok_or(format!("partition {n}'s esp_image: the partition has no size"))?;
-        if len % ss != 0 {
-            return Err(format!(
-                "partition {n}'s esp_image: the partition ({len} bytes) isn't whole {ss}-byte sectors"
-            ));
+    for p in disk.arr_at(&["partitions"]) {
+        if p.get("esp_image").is_none() {
+            continue;
         }
+        let (start, len) = esp_span(p, ss)?;
         if len > ESP_ZERO_MAX {
-            return Err(format!(
-                "partition {n}'s esp_image: the partition ({len} bytes) is bigger than an imaged ESP can be ({ESP_ZERO_MAX})"
-            ));
+            let why = format!(
+                "the partition ({len} bytes) is bigger than an imaged ESP can be ({ESP_ZERO_MAX})"
+            );
+            return Err(esp_error(p, &why));
         }
         if start == 0 || start.checked_add(len).is_none_or(|end| end > size) {
-            return Err(format!(
-                "partition {n}'s esp_image: the partition ({start}+{len} bytes) overlaps the table or exceeds device size"
-            ));
+            let why = format!(
+                "the partition ({start}+{len} bytes) overlaps the table or exceeds device size"
+            );
+            return Err(esp_error(p, &why));
         }
         out.push((start, len));
     }

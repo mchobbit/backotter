@@ -107,6 +107,7 @@ pub fn file_ok(file: &str) -> bool {
 /// fetch: a device, a file name of dump's kind (no two the same), a
 /// SHA-256, a size no bigger than a header can be.  Else why not.
 pub fn entries(layout: &Value) -> Result<Vec<Entry>, String> {
+    // autoreviewed: original kept
     let list = match layout.at(&["storage", "luks_headers"]) {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Arr(a)) => a,
@@ -979,139 +980,14 @@ fn kept_headers(layout: &str) -> Result<Vec<Entry>, (E, String)> {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+    use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A listing too slow for its limit is given up, whether nothing comes or
-    /// it only goes on; one read in time is given whole.
-    #[test]
-    fn a_listing_has_a_time_limit() {
-        let run = |script: &str, limit: u64| {
-            let argv = ["/bin/sh", "-c", script].map(String::from);
-            let mut got = 0;
-            let began = Instant::now();
-            let r = run_dump_to(
-                &argv,
-                &[],
-                true,
-                false,
-                Duration::from_millis(limit),
-                &mut |b| got += b.len(),
-            );
-            assert!(began.elapsed() < Duration::from_secs(20), "{script}");
-            (r.is_ok(), got)
-        };
-        assert_eq!(run("echo x; exec sleep 60", 500), (false, 2));
-        assert!(!run("exec yes", 500).0);
-        assert_eq!(run("head -c 3000000 /dev/zero", 15000), (true, 3_000_000));
-        assert_eq!(run("echo x; exit 3", 15000), (false, 2));
-    }
+    // The layout, and what is in it.
 
-    /// An sftp repository's run (`OPENDAL_ENDPOINT` in its variables) gets
-    /// a state directory of its own for opendal's ssh masters
-    /// (crate::sftp::Masters), there while it runs and gone after, even
-    /// when the run is killed for writing too much.
-    #[test]
-    fn an_sftp_dumps_masters_dir_is_its_own() {
-        let env = [("OPENDAL_ENDPOINT".to_string(), "ssh://nas:22".to_string())];
-        let sh = |script: &str| vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
-        let out = run_dump(
-            &sh("test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\""),
-            &env,
-            4096,
-            true,
-            false,
-        )
-        .unwrap();
-        let d = String::from_utf8(out).unwrap();
-        assert!(d.starts_with('/'), "{d}");
-        assert!(!Path::new(&d).exists(), "{d}");
-        // Killed over its cap: gone too.
-        let t = TempDir::new("luksfetch-masters");
-        let said = t.path().join("dir");
-        let script = format!(
-            "printf %s \"$XDG_STATE_HOME\" > {}; exec yes",
-            said.display()
-        );
-        assert!(matches!(
-            run_dump(&sh(&script), &env, 64, true, false),
-            Err(DumpFailed::TooBig(_))
-        ));
-        let d = std::fs::read_to_string(&said).unwrap();
-        assert!(d.starts_with('/') && !Path::new(&d).exists(), "{d}");
-    }
-
-    /// The archiver's standard error is read to its end through `EINTR`
-    /// (ext-audit 010), its last 16 KiB kept; another read error ends it.
-    #[test]
-    fn tail_of_retries_eintr() {
-        struct R(Vec<std::io::Result<Vec<u8>>>);
-        impl Read for R {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                match self.0.pop() {
-                    None => Ok(0),
-                    Some(Ok(b)) => {
-                        buf[..b.len()].copy_from_slice(&b);
-                        Ok(b.len())
-                    }
-                    Some(Err(e)) => Err(e),
-                }
-            }
-        }
-        let eintr = || Err(std::io::ErrorKind::Interrupted.into());
-        let mut r = R(vec![
-            Ok(b"cd".to_vec()),
-            eintr(),
-            eintr(),
-            Ok(b"ab".to_vec()),
-        ]);
-        assert_eq!(tail_of(&mut r), b"abcd");
-        let other = Err(std::io::ErrorKind::BrokenPipe.into());
-        let mut r = R(vec![Ok(b"cd".to_vec()), other, Ok(b"ab".to_vec())]);
-        assert_eq!(tail_of(&mut r), b"ab");
-        // Lines of 4096 bytes, the newline theirs: the last 4 whole.
-        let mut r = R((0..5)
-            .map(|_| Ok([vec![b'x'; 4095], vec![b'\n']].concat()))
-            .collect());
-        assert_eq!(tail_of(&mut r).len(), 16384);
-    }
-
-    /// A line the 16 KiB cut split is left out of what `tail_of` keeps: its
-    /// rest (`er:s3cret@nas/r`) has no `SCHEME://` for the redaction to see,
-    /// so `last_line` would have shown the password (ext-audit 006).
-    #[test]
-    fn tail_of_drops_the_line_its_cut_split() {
-        let url = "unable to open rest:https://user:s3cret@nas/r\n";
-        // The cut falls inside the URL, after `https://us`; blank lines
-        // after it, so the split line would be `last_line`'s.
-        let k = url.find("er:s3cret").unwrap();
-        let blank = vec![b'\n'; 16384 - (url.len() - k)];
-        let input = [vec![b'x'; 100], url.as_bytes().to_vec(), blank].concat();
-        let before = &input[input.len() - 16384..];
-        assert!(
-            last_line(before).contains("s3cret"),
-            "the case is the leak's"
-        );
-        let kept = tail_of(&mut std::io::Cursor::new(input));
-        assert!(
-            kept.iter().all(|&b| b == b'\n'),
-            "{}",
-            String::from_utf8_lossy(&kept)
-        );
-        assert_eq!(last_line(&kept), "");
-        // A cut at a line's start keeps that line.
-        let mut r = std::io::Cursor::new(
-            [
-                vec![b'z'; 99],
-                b"\n".to_vec(),
-                vec![b'w'; 16383],
-                b"\n".to_vec(),
-            ]
-            .concat(),
-        );
-        assert_eq!(tail_of(&mut r).len(), 16384);
-    }
-
+    /// A dump's row for the header FILE, whose bytes are BODY.
     fn h(file: &str, body: &[u8]) -> Value {
+        // autorewritten
         Obj::new()
             .set("device", "vda5")
             .set("luks_uuid", "u")
@@ -1123,6 +999,13 @@ mod tests {
             .build()
     }
 
+    /// `h`'s row with KEY set to V.
+    fn h_with(key: &str, v: impl Into<Value>) -> Value {
+        let mut row = h("luks2-header-a.img", b"A");
+        row.put(key, v);
+        row
+    }
+
     fn layout(hs: Vec<Value>) -> Value {
         let mut v =
             crate::json::parse(r#"{"format": "bko-holt", "schema": 1, "storage": {}}"#).unwrap();
@@ -1130,96 +1013,148 @@ mod tests {
         v
     }
 
-    /// A private directory, and in it an archiver: a shell script that
-    /// logs its argv, then writes the file named by the dump argument's
-    /// basename from FILES, or fails as rustic does.
-    fn rig() -> (TempDir, PathBuf, PathBuf) {
-        let d = TempDir::new("luksfetch");
-        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let files = d.path().join("files");
-        std::fs::create_dir(&files).unwrap();
-        let arch = d.path().join("rustic-bko");
-        std::fs::write(
-            &arch,
-            format!(
-                "#!/bin/sh\nif [ \"$1\" = -P ]; then if [ -f \"$2\" ] && [ ! -s \"$2\" ]; then echo profile:empty; else echo profile:bad; fi >> '{log}'; fi\nprintf '%s\\n' \"$@\" >> '{log}'\nfor a; do last=$a; done\nf='{files}'/\"${{last##*/}}\"\n[ -f \"$f\" ] || {{ echo 'error: path not found in snapshot' >&2; exit 1; }}\ncat \"$f\"\n",
-                log = d.path().join("argv").display(),
-                files = files.display()
-            ),
-        )
-        .unwrap();
-        crate::testutil::executable(&arch);
-        (d, files, arch)
-    }
-
-    fn fetcher(arch: &Path, snapshot: &str) -> Fetch {
-        Fetch {
-            repo: "sftp://nas/bko".into(),
-            repo_file: None,
-            password_file: Some("/k/pw".into()),
-            ssh_key: None,
-            snapshot: snapshot.into(),
-            archiver: arch.display().to_string(),
-            stdin_null: true,
-            archiver_threads: None,
-        }
+    /// Why a layout with the one row H is refused.
+    fn refused(h: Value) -> String {
+        entries(&layout(vec![h])).unwrap_err()
     }
 
     #[test]
     fn entries_are_checked() {
+        // autorewritten
         let a = h("luks2-header-a.img", b"A");
-        assert_eq!(entries(&layout(vec![])).unwrap(), vec![]);
-        assert_eq!(
-            entries(&crate::json::parse(r#"{"storage": {}}"#).unwrap()).unwrap(),
-            vec![]
-        );
         let e = entries(&layout(vec![a.clone()])).unwrap();
-        assert_eq!(
-            (
-                e[0].device.as_str(),
-                e[0].file.as_str(),
-                e[0].bytes,
-                e[0].label.as_deref()
-            ),
-            (
-                "vda5",
-                "luks2-header-a.img",
-                Some(1),
-                Some("ubuntu-data-enc")
-            )
-        );
+        let want = Entry {
+            device: "vda5".into(),
+            label: Some("ubuntu-data-enc".into()),
+            file: "luks2-header-a.img".into(),
+            bytes: Some(1),
+            sha256: crate::bytes::sha256_hex(b"A"),
+        };
+        assert_eq!(e, [want]);
         for bad in ["../x.img", "a/b.img", ".hidden", "", "x y.img"] {
-            let err = entries(&layout(vec![h(bad, b"A")])).unwrap_err();
-            assert!(
-                err.contains("name") || err.contains("no file"),
-                "{bad}: {err}"
+            assert_eq!(
+                refused(h(bad, b"A")),
+                format!(
+                    "storage.luks_headers[0] (vda5): {bad:?} isn't a header file's name as dump makes them"
+                )
             );
         }
-        assert!(
-            entries(&layout(vec![a.clone(), a.clone()]))
-                .unwrap_err()
-                .contains("named twice")
+        assert_eq!(
+            entries(&layout(vec![a.clone(), a])).unwrap_err(),
+            "storage.luks_headers[1] (vda5): luks2-header-a.img is named twice"
         );
-        let mut no_sum = a.clone();
-        no_sum.put("sha256", "00");
-        assert!(
-            entries(&layout(vec![no_sum]))
-                .unwrap_err()
-                .contains("SHA-256")
+        let upper = crate::bytes::sha256_hex(b"A").to_uppercase();
+        let e = entries(&layout(vec![h_with("sha256", upper)])).unwrap();
+        assert_eq!(e[0].sha256, crate::bytes::sha256_hex(b"A"));
+        for bad in ["00".to_string(), "0".repeat(65), "g".repeat(64)] {
+            assert!(refused(h_with("sha256", bad)).contains("SHA-256"));
+        }
+        assert_eq!(
+            entries(&layout(vec![h_with("label", Value::Null)])).unwrap()[0].label,
+            None
         );
-        let mut huge = a.clone();
-        huge.put("bytes", HEADER_MAX + 1);
-        assert!(entries(&layout(vec![huge])).unwrap_err().contains("size"));
-        let mut old = a;
-        old.put("bytes", Value::Null);
-        assert_eq!(entries(&layout(vec![old])).unwrap()[0].bytes, None);
-        assert!(
-            entries(&crate::json::parse(r#"{"storage": {"luks_headers": {}}}"#).unwrap()).is_err()
+    }
+
+    /// No list, or an empty one, is no header; anything else isn't a list.
+    #[test]
+    fn a_layout_without_headers_has_none() {
+        // autorewritten
+        let of = |doc: &str| entries(&crate::json::parse(doc).unwrap());
+        assert_eq!(entries(&layout(vec![])), Ok(vec![]));
+        assert_eq!(of("{}"), Ok(vec![]));
+        assert_eq!(of(r#"{"storage": {}}"#), Ok(vec![]));
+        assert_eq!(of(r#"{"storage": {"luks_headers": null}}"#), Ok(vec![]));
+        assert_eq!(
+            of(r#"{"storage": {"luks_headers": {}}}"#).unwrap_err(),
+            "storage.luks_headers isn't a list"
+        );
+    }
+
+    #[test]
+    fn a_size_is_one_a_header_can_have() {
+        // autorewritten
+        let size = |v: Value| entries(&layout(vec![h_with("bytes", v)])).map(|e| e[0].bytes);
+        assert_eq!(size(Value::Null), Ok(None));
+        assert_eq!(size(1u64.into()), Ok(Some(1)));
+        assert_eq!(size(HEADER_MAX.into()), Ok(Some(HEADER_MAX)));
+        for bad in [0u64.into(), (HEADER_MAX + 1).into(), "5".into()] {
+            assert_eq!(
+                size(bad).unwrap_err(),
+                format!(
+                    "storage.luks_headers[0] (vda5): its size isn't one a LUKS2 header can have (1 to {HEADER_MAX} bytes)"
+                )
+            );
+        }
+    }
+
+    /// Of a row's faults the first is said, in the order device, file, its
+    /// name, named twice, SHA-256, size; each is mended here in turn.
+    #[test]
+    fn the_first_fault_is_the_one_said() {
+        // autorewritten
+        let mut row = Obj::new().set("bytes", 0u64).build();
+        let mut mend = |key: &str, v: &str, says: &str| {
+            let before = h("luks2-header-a.img", b"A");
+            let why = entries(&layout(vec![before, row.clone()])).unwrap_err();
+            assert!(why.contains(says), "{why}");
+            row.put(key, v);
+        };
+        mend("device", "", "[1] names no device");
+        mend("device", "vdb", "[1] names no device");
+        mend("file", ".a", "[1] (vdb) names no file");
+        mend("file", "luks2-header-a.img", "\".a\" isn't a header file's");
+        mend("file", "b", "named twice");
+        mend("sha256", &"0".repeat(64), "has no SHA-256");
+        mend("", "", "its size isn't");
+    }
+
+    #[test]
+    fn a_header_files_name_is_plain() {
+        // autorewritten
+        for good in ["a", "-", "a.", "A-z_0.9", &"a".repeat(200)] {
+            assert!(file_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".a",
+            "a/b",
+            "a b",
+            "a\n",
+            "\u{e9}",
+            &"a".repeat(201),
+        ] {
+            assert!(!file_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_cap_and_the_repository_are_variables() {
+        // autorewritten
+        let f = Fetch {
+            repo_file: Some("/k/url".into()),
+            archiver_threads: Some(3),
+            ..fetcher(Path::new("rustic-bko"), "latest")
+        };
+        let env = f.env();
+        assert_eq!(env[0], ("BKO_REPO_FILE".into(), "/k/url".into()));
+        assert_eq!(env[1..], crate::load::archcap::env(Some(3)));
+        let local = Fetch {
+            repo: "/srv/r".into(),
+            ..fetcher(Path::new("rustic-bko"), "latest")
+        };
+        assert_eq!(local.env(), []);
+        // The file's name isn't on the command line, nor what stands for it.
+        assert_eq!(
+            f.argv("h.img")[3..5],
+            ["--password-file".to_string(), "/k/pw".to_string()]
         );
     }
 
     #[test]
     fn the_check_is_size_then_sum() {
+        // autorewritten
         let e = &entries(&layout(vec![h(
             "luks2-header-a.img",
             b"LUKS\xba\xbe header",
@@ -1240,6 +1175,7 @@ mod tests {
 
     #[test]
     fn argv_reads_one_file_of_the_snapshot() {
+        // autorewritten
         let f = fetcher(Path::new("rustic-bko"), "latest");
         // rustic-bko's empty profile (load/archprofile.rs); restic-bko
         // reads none.
@@ -1296,39 +1232,440 @@ mod tests {
         );
     }
 
+    // The pipes.
+
+    /// Gives its reads in turn, then the end.
+    struct Reads(std::vec::IntoIter<std::io::Result<Vec<u8>>>);
+
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let b = self.0.next().unwrap_or(Ok(Vec::new()))?;
+            buf[..b.len()].copy_from_slice(&b);
+            Ok(b.len())
+        }
+    }
+
+    /// Each word of SPEC a read: `EINTR` and `EPIPE` those errors, else the
+    /// word's own bytes.
+    fn reads(spec: &str) -> Reads {
+        let read = |word: &str| match word {
+            "EINTR" => Err(ErrorKind::Interrupted.into()),
+            "EPIPE" => Err(ErrorKind::BrokenPipe.into()),
+            bytes => Ok(bytes.into()),
+        };
+        let all: Vec<_> = spec.split_whitespace().map(read).collect();
+        Reads(all.into_iter())
+    }
+
+    /// The archiver's standard error is read to its end through `EINTR`
+    /// (ext-audit 010), its last 16 KiB kept; another read error ends it.
+    #[test]
+    fn tail_of_retries_eintr() {
+        assert_eq!(tail_of(&mut reads("ab EINTR EINTR cd")), b"abcd");
+        assert_eq!(tail_of(&mut reads("ab EPIPE cd")), b"ab");
+        // Lines of 4096 bytes, the newline theirs: the last 4 whole.
+        let line = [vec![b'x'; 4095], vec![b'\n']].concat();
+        assert_eq!(tail_of(&mut &line.repeat(5)[..]), line.repeat(4));
+    }
+
+    /// A line the 16 KiB cut split is left out of what `tail_of` keeps: its
+    /// rest (`er:s3cret@nas/r`) has no `SCHEME://` for the redaction to see,
+    /// so `last_line` would have shown the password (ext-audit 006).
+    #[test]
+    fn tail_of_drops_the_line_its_cut_split() {
+        // autorewritten
+        let url = "unable to open rest:https://user:s3cret@nas/r\n";
+        // The cut falls inside the URL, after `https://us`; blank lines
+        // after it, so the split line would be `last_line`'s.
+        let k = url.find("er:s3cret").unwrap();
+        let blank = vec![b'\n'; 16384 - (url.len() - k)];
+        let input = [&[b'x'; 100], url.as_bytes(), &blank].concat();
+        let before = &input[input.len() - 16384..];
+        assert!(
+            last_line(before).contains("s3cret"),
+            "the case is the leak's"
+        );
+        let kept = tail_of(&mut &input[..]);
+        assert!(kept == blank, "{}", String::from_utf8_lossy(&kept));
+        assert_eq!(last_line(&kept), "");
+        // A cut at a line's start keeps that line.
+        let whole = [vec![b'w'; 16383], vec![b'\n']].concat();
+        let input = [vec![b'z'; 99], vec![b'\n'], whole.clone()].concat();
+        assert_eq!(tail_of(&mut &input[..]), whole);
+        // 16 KiB aren't cut; one byte more of the same line leaves nothing.
+        assert_eq!(tail_of(&mut &whole[..]), whole);
+        assert_eq!(tail_of(&mut &[&b"w"[..], &whole].concat()[..]), b"");
+        assert_eq!(tail_of(&mut &vec![b'w'; 16385][..]), b"");
+    }
+
+    /// One byte over MAX is read, to tell too much from enough, and no more.
+    /// An error gives back what came before it, for the caller to wipe.
+    #[test]
+    fn a_read_is_capped() {
+        // autorewritten
+        let mut r: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        assert_eq!(read_capped(&mut r, 4).unwrap(), [1, 2, 3, 4, 5]);
+        assert_eq!(r, [6, 7, 8, 9, 10]);
+        assert_eq!(read_capped(&mut r, 0).unwrap(), [6]);
+        assert_eq!(read_capped(&mut r, 4).unwrap(), [7, 8, 9, 10]);
+        assert_eq!(read_capped(&mut &b"abc"[..], u64::MAX).unwrap(), b"abc");
+        assert_eq!(read_capped(&mut reads("ab EINTR cd"), 9).unwrap(), b"abcd");
+        let (body, why) = read_capped(&mut reads("ab EPIPE cd"), 9).unwrap_err();
+        assert_eq!(body, b"ab");
+        assert_eq!(why, "its output couldn't be read: broken pipe");
+    }
+
+    /// Every piece is sent, then the end (an empty one) or the error; nothing
+    /// after that, nor once nobody takes them.
+    #[test]
+    fn pieces_are_sent_to_the_end() {
+        // autorewritten
+        let sent = |spec: &str| -> Vec<Result<String, ErrorKind>> {
+            let (to, of) = std::sync::mpsc::sync_channel(9);
+            send_pieces(&mut reads(spec), &to);
+            drop(to);
+            let text = |p: Piece| match p {
+                Ok(b) => Ok(String::from_utf8(b).unwrap()),
+                Err(e) => Err(e.kind()),
+            };
+            of.iter().map(text).collect()
+        };
+        assert_eq!(
+            sent("ab EINTR cd"),
+            [Ok("ab".into()), Ok("cd".into()), Ok(String::new())]
+        );
+        assert_eq!(
+            sent("ab EPIPE cd"),
+            [Ok("ab".into()), Err(ErrorKind::BrokenPipe)]
+        );
+        let (to, of) = std::sync::mpsc::sync_channel(9);
+        drop(of);
+        let mut r = reads("ab cd ef");
+        send_pieces(&mut r, &to);
+        assert_eq!(r.0.len(), 2);
+    }
+
+    /// The time runs from the call, or (late) from the first piece, which is
+    /// taken however late it is.
+    #[test]
+    fn pieces_are_taken_in_time() {
+        // autorewritten
+        // What the pieces SPEC names come to within LIMIT ms, and those given
+        // on.  The sender is gone after them.
+        let take = |spec: &str, limit: u64, late: bool| {
+            let (to, of) = std::sync::mpsc::sync_channel(9);
+            for word in spec.split_whitespace() {
+                to.send(match word {
+                    "END" => Ok(Vec::new()),
+                    "EPIPE" => Err(ErrorKind::BrokenPipe.into()),
+                    bytes => Ok(bytes.into()),
+                })
+                .unwrap();
+            }
+            drop(to);
+            let mut got = String::new();
+            let end = take_pieces(&of, Duration::from_millis(limit), late, &mut |b| {
+                got += std::str::from_utf8(b).unwrap();
+            });
+            (end, got)
+        };
+        let whole = Some(Ok(vec![]));
+        let broken = Some(Err((vec![], "broken pipe".to_string())));
+        for late in [false, true] {
+            assert_eq!(take("a b END c", 9000, late), (whole.clone(), "ab".into()));
+            assert_eq!(take("a EPIPE b", 9000, late), (broken.clone(), "a".into()));
+            assert_eq!(take("a b", 9000, late), (None, "ab".into()));
+        }
+        assert_eq!(take("a END", 0, false), (None, String::new()));
+        assert_eq!(take("a END", 0, true), (None, "a".into()));
+        assert_eq!(take("", 9000, false), (None, String::new()));
+        assert_eq!(take("", 9000, true), (broken, String::new()));
+    }
+
+    #[test]
+    fn stderr_lines_are_short_and_redacted() {
+        // autorewritten
+        // rustic-bko's own (a wrong password), and restic's.
+        let rustic = "[INFO] using no config file\nerror: `rustic_core` experienced an error related to `credentials handling`.\n\nMessage:\nThe password that has been entered, seems to be incorrect.\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n";
+        for (err, line) in [
+            ("", ""),
+            ("one\nerror: bad\n\n", "error: bad"),
+            ("error: a\n errors here \nlast\n", "errors here"),
+            (
+                rustic,
+                "The password that has been entered, seems to be incorrect.",
+            ),
+            // Nothing after `Message:`: the `error` line, else the last
+            // line, `Message:` itself.
+            ("error: a\nMessage:\n \n", "error: a"),
+            ("a\nMessage:\n", "Message:"),
+            ("Message: a\nb\nc\n", "c"),
+            (
+                "Fatal: wrong password or no key found\n",
+                "Fatal: wrong password or no key found",
+            ),
+            ("a\nstack BackTrace:\n\n", "a"),
+            ("x sftp://u:secret@h/r y", "x sftp://u:REDACTED@h/r y"),
+            (
+                "error at https://mirror/x then rest:https://u:p@h/r",
+                "error at https://mirror/x then rest:https://u:REDACTED@h/r",
+            ),
+        ] {
+            assert_eq!(last_line(err.as_bytes()), line, "{err}");
+        }
+        // Characters are counted, not bytes.
+        let e = "\u{e9}".repeat(300);
+        assert_eq!(last_line(e.as_bytes()), e);
+        assert_eq!(last_line(format!("{e}a").as_bytes()), format!("{e}…"));
+        // Far longer: cut to 300 too, not just by one.
+        assert_eq!(last_line(&[b'a'; 400]), format!("{}…", "a".repeat(300)));
+        // The password is out before the cut, which could leave its `@` off.
+        let long = format!("{} sftp://u:secret@h/r", "a".repeat(285));
+        assert!(!last_line(long.as_bytes()).contains("secr"));
+    }
+
+    /// An sftp login that failed: ssh's reason after rustic's message,
+    /// which alone is the same for a wrong key, an unknown host key and a
+    /// closed port (the real-sftp test, case 3).
+    #[test]
+    fn an_sftp_login_failure_says_ssh_s_reason() {
+        // autorewritten
+        assert_eq!(
+            last_line(crate::sftp::tests::RUSTIC_REFUSED.as_bytes()),
+            "Checking for the presence of `config` in the backend failed. (failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey))"
+        );
+        assert_eq!(
+            last_line(b"subprocess ssh: Host key verification failed.\nFatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF\n"),
+            "Fatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF (Host key verification failed)"
+        );
+        // Said already by the line itself: not twice.
+        assert_eq!(
+            last_line(b"subprocess ssh: Connection refused.\n"),
+            "subprocess ssh: Connection refused."
+        );
+        // No other line to say: the reason alone.
+        assert_eq!(
+            last_line(b"subprocess ssh: no backtrace.\n"),
+            "no backtrace"
+        );
+    }
+
+    // Running the archiver.
+
+    /// The argv that runs SCRIPT.
+    fn sh(script: &str) -> [String; 3] {
+        ["/bin/sh", "-c", script].map(String::from)
+    }
+
+    /// `run_dump` of SCRIPT, at most MAX bytes: what it wrote, or why not.
+    fn dump(script: &str, max: u64) -> Result<String, DumpFailed> {
+        run_dump(&sh(script), &[], max, true, false).map(|b| String::from_utf8(b).unwrap())
+    }
+
+    fn failed(why: &str, said: &str) -> DumpFailed {
+        DumpFailed::Fetch {
+            why: why.into(),
+            said: said.into(),
+        }
+    }
+
+    #[test]
+    fn a_dump_is_all_its_bytes_or_why_not() {
+        // autorewritten
+        assert_eq!(dump("printf 1234", 4), Ok("1234".into()));
+        // Nothing to read on standard input.
+        assert_eq!(dump("cat; printf x", 4), Ok("x".into()));
+        // Too much, whatever its exit status.
+        let big = DumpFailed::TooBig("/bin/sh wrote more than 4 bytes".into());
+        assert_eq!(dump("printf 12345; exit 3", 4), Err(big));
+        assert_eq!(
+            dump("printf 1; exit 3", 4),
+            Err(failed("/bin/sh exited 3", ""))
+        );
+        // More on standard error than a pipe holds doesn't stop it.
+        assert_eq!(
+            dump("yes | head -c 200000 >&2; echo 'error: no' >&2; exit 1", 4),
+            Err(failed("/bin/sh exited 1: error: no", "error: no"))
+        );
+        assert_eq!(
+            dump("echo so >&2; kill -9 $$", 4),
+            Err(failed("/bin/sh was killed by a signal: so", "so"))
+        );
+        assert_eq!(
+            run_dump(&[], &[], 4, true, false),
+            Err(failed("no archiver", ""))
+        );
+    }
+
+    /// A listing too slow for its limit is given up, whether nothing comes or
+    /// it only goes on; one read in time is given whole.
+    #[test]
+    fn a_listing_has_a_time_limit() {
+        // autorewritten
+        let run = |script: &str, limit: u64| {
+            let mut got = 0;
+            let began = Instant::now();
+            let limit = Duration::from_millis(limit);
+            let r = run_dump_to(&sh(script), &[], true, false, limit, &mut |b| {
+                got += b.len();
+            });
+            assert!(began.elapsed() < Duration::from_secs(20), "{script}");
+            (r, got)
+        };
+        let late = || Err(failed("/bin/sh wasn't done after 0 s", ""));
+        assert_eq!(run("echo x; exec sleep 60", 500), (late(), 2));
+        assert_eq!(run("exec yes", 500).0, late());
+        let all = run("head -c 3000000 /dev/zero", 15000);
+        assert_eq!(all, (Ok(()), 3_000_000));
+        // Given on, though the run then fails.
+        let exited = Err(failed("/bin/sh exited 3: error: no", "error: no"));
+        let script = "echo x; echo 'error: no' >&2; exit 3";
+        assert_eq!(run(script, 15000), (exited, 2));
+    }
+
+    /// An answer too late is given up as a listing is.  The archiver is asked
+    /// to end (SIGTERM), so that restic takes its lock off the repository.
+    #[test]
+    fn a_late_answers_archiver_may_clean_up() {
+        // autorewritten
+        let t = TempDir::new("luksfetch-late");
+        let ended = t.path().join("ended");
+        let script = format!(
+            "trap 'echo x > {}; exit 0' TERM; echo a; while :; do sleep 0.05; done",
+            ended.display()
+        );
+        let run = |script: &str, limit: u64| {
+            let limit = Some(Duration::from_millis(limit));
+            run_dump_within(&sh(script), &[], 9, true, false, limit)
+        };
+        assert_eq!(
+            run(&script, 1000),
+            Err(failed("/bin/sh gave no answer in 1 s", ""))
+        );
+        assert!(ended.exists());
+        assert_eq!(run("printf a", 15000), Ok(b"a".to_vec()));
+    }
+
+    /// An sftp repository's run (`OPENDAL_ENDPOINT` in its variables) gets
+    /// a state directory of its own for opendal's ssh masters
+    /// (`crate::sftp::Masters`), there while it runs and gone after, even
+    /// when the run is killed for writing too much.
+    #[test]
+    fn an_sftp_dumps_masters_dir_is_its_own() {
+        // autorewritten
+        let env = [("OPENDAL_ENDPOINT".to_string(), "ssh://nas:22".to_string())];
+        let script = r#"test -d "$XDG_STATE_HOME" && printf %s "$XDG_STATE_HOME""#;
+        let out = run_dump(&sh(script), &env, 4096, true, false).unwrap();
+        let gone = |d: &str| d.starts_with('/') && !Path::new(d).exists();
+        let d = String::from_utf8(out).unwrap();
+        assert!(gone(&d), "{d}");
+        // Killed over its cap: gone too.
+        let t = TempDir::new("luksfetch-masters");
+        let said = t.path().join("dir");
+        let script = format!(
+            "printf %s \"$XDG_STATE_HOME\" > {}; exec yes",
+            said.display()
+        );
+        assert!(matches!(
+            run_dump(&sh(&script), &env, 64, true, false),
+            Err(DumpFailed::TooBig(_))
+        ));
+        let d = std::fs::read_to_string(&said).unwrap();
+        assert!(gone(&d), "{d}");
+    }
+
+    // Fetching into DIR.
+
+    /// A private directory, and in it an archiver: a shell script that
+    /// logs its argv, then writes the file named by the dump argument's
+    /// basename from FILES, or fails as rustic does.
+    fn rig() -> (TempDir, PathBuf, PathBuf) {
+        // autorewritten
+        let d = TempDir::new("luksfetch");
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let files = d.path().join("files");
+        std::fs::create_dir(&files).unwrap();
+        let script = r#"
+if [ "$1" = -P ]; then
+    if [ -f "$2" ] && [ ! -s "$2" ]; then echo profile:empty; else echo profile:bad; fi >> 'LOG'
+fi
+printf '%s\n' "$@" >> 'LOG'
+for a; do last=$a; done
+f='FILES'/"${last##*/}"
+[ -f "$f" ] || { echo 'error: path not found in snapshot' >&2; exit 1; }
+cat "$f"
+"#
+        .replace("LOG", &d.path().join("argv").display().to_string())
+        .replace("FILES", &files.display().to_string());
+        let arch = archiver(&d, "rustic-bko", &script);
+        (d, files, arch)
+    }
+
+    /// The shell script SCRIPT as the archiver NAME in D.
+    fn archiver(d: &TempDir, name: &str, script: &str) -> PathBuf {
+        let path = d.path().join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+        crate::testutil::executable(&path);
+        path
+    }
+
+    fn fetcher(arch: &Path, snapshot: &str) -> Fetch {
+        // autorewritten
+        Fetch {
+            repo: "sftp://nas/bko".into(),
+            repo_file: None,
+            password_file: Some("/k/pw".into()),
+            ssh_key: None,
+            snapshot: snapshot.into(),
+            archiver: arch.display().to_string(),
+            stdin_null: true,
+            archiver_threads: None,
+        }
+    }
+
+    /// The one header `luks2-header-a.img`, whose bytes are BODY.
+    fn only(body: &[u8]) -> Vec<Entry> {
+        entries(&layout(vec![h("luks2-header-a.img", body)])).unwrap()
+    }
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
     #[test]
     fn fetched_headers_are_private_and_checked() {
+        // autorewritten
         let (d, files, arch) = rig();
-        let (a, b) = (
-            b"LUKS\xba\xbe first header".to_vec(),
-            b"LUKS\xba\xbe second".to_vec(),
-        );
-        std::fs::write(files.join("luks2-header-a.img"), &a).unwrap();
-        std::fs::write(files.join("luks2-header-b.img"), &b).unwrap();
-        let list = entries(&layout(vec![
-            h("luks2-header-a.img", &a),
-            h("luks2-header-b.img", &b),
-        ]))
-        .unwrap();
+        let bodies = [
+            ("luks2-header-a.img", &b"LUKS\xba\xbe first header"[..]),
+            ("luks2-header-b.img", b"LUKS\xba\xbe second"),
+        ];
+        for (file, body) in bodies {
+            std::fs::write(files.join(file), body).unwrap();
+        }
+        let mut second = h(bodies[1].0, bodies[1].1);
+        second.put("label", Value::Null);
+        let list = entries(&layout(vec![h(bodies[0].0, bodies[0].1), second])).unwrap();
         let out = d.path().join("h");
         let rows = fetch(&list, &out, &fetcher(&arch, "1a2b3c4d")).unwrap();
-        assert_eq!(
-            std::fs::metadata(&out).unwrap().permissions().mode() & 0o7777,
-            0o700
-        );
-        for (r, body) in rows.iter().zip([&a, &b]) {
-            let p = r.get_str("path").unwrap();
-            assert_eq!(&std::fs::read(p).unwrap(), body);
-            assert_eq!(
-                std::fs::metadata(p).unwrap().permissions().mode() & 0o7777,
-                0o600
-            );
-            assert_eq!(r.get_u64("bytes"), Some(body.len() as u64));
-            assert!(
-                r.get_str("from")
-                    .unwrap()
-                    .starts_with("1a2b3c4d:/.bko-holt/luks-headers/luks2-header-")
-            );
+        assert_eq!(mode(&out), 0o700);
+        assert_eq!(rows.len(), 2);
+        for ((row, (file, body)), label) in
+            rows.iter().zip(bodies).zip([Some("ubuntu-data-enc"), None])
+        {
+            let path = out.join(file);
+            assert_eq!(std::fs::read(&path).unwrap(), body);
+            assert_eq!(mode(&path), 0o600);
+            let want = Obj::new()
+                .set("device", "vda5")
+                .set("label", label.map(String::from))
+                .set("file", file)
+                .set("path", path.display().to_string())
+                .set("from", format!("1a2b3c4d:/.bko-holt/luks-headers/{file}"))
+                .set("bytes", body.len())
+                .set("sha256", crate::bytes::sha256_hex(body))
+                .build();
+            assert_eq!(row, &want);
         }
         let argv = std::fs::read_to_string(d.path().join("argv")).unwrap();
         assert!(
@@ -1348,15 +1685,33 @@ mod tests {
                 && !Path::new(profile).exists(),
             "{argv}"
         );
-        // DIR there already: mkdir refuses (the caller checks it first).
+        // DIR there already: mkdir refuses (the caller checks it first), and
+        // what is in it stays.
         assert_eq!(
             fetch(&list, &out, &fetcher(&arch, "x")).unwrap_err().0,
             E::CopyFailed
+        );
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2);
+    }
+
+    /// restic's argv names snapshot and path apart; the row says both.
+    #[test]
+    fn a_restic_rows_from_is_snapshot_and_path() {
+        // autorewritten
+        let (d, files, _) = rig();
+        std::fs::write(files.join("luks2-header-a.img"), b"A").unwrap();
+        let script = std::fs::read_to_string(d.path().join("rustic-bko")).unwrap();
+        let restic = archiver(&d, "restic-bko", &script);
+        let rows = fetch(&only(b"A"), &d.path().join("h"), &fetcher(&restic, "1a2b")).unwrap();
+        assert_eq!(
+            rows[0].get_str("from"),
+            Some("1a2b /.bko-holt/luks-headers/luks2-header-a.img")
         );
     }
 
     #[test]
     fn any_failure_leaves_nothing() {
+        // autorewritten
         let (d, files, arch) = rig();
         let a = b"LUKS\xba\xbe first header".to_vec();
         std::fs::write(files.join("luks2-header-a.img"), &a).unwrap();
@@ -1369,9 +1724,12 @@ mod tests {
         let out = d.path().join("h1");
         let (code, why) = fetch(&list, &out, &fetcher(&arch, "latest")).unwrap_err();
         assert_eq!(code, E::HeaderFetchFailed);
-        assert!(
-            why.contains("vda5's LUKS2 header (latest:/.bko-holt/luks-headers/luks2-header-b.img)")
-                && why.contains("exited 1: error: path not found in snapshot"),
+        assert_eq!(
+            why,
+            format!(
+                "vda5's LUKS2 header (latest:/.bko-holt/luks-headers/luks2-header-b.img): {} exited 1: error: path not found in snapshot",
+                arch.display()
+            ),
             "{why}"
         );
         assert!(!out.exists());
@@ -1394,67 +1752,83 @@ mod tests {
         std::fs::write(files.join("luks2-header-c.img"), vec![7u8; 4096]).unwrap();
         let mut c = h("luks2-header-c.img", &[7u8; 4096]);
         c.put("bytes", 100u64);
-        let (code, why) = fetch(
-            &entries(&layout(vec![c])).unwrap(),
-            &d.path().join("h3"),
-            &fetcher(&arch, "latest"),
-        )
-        .unwrap_err();
+        let list = entries(&layout(vec![c])).unwrap();
+        let out = d.path().join("h3");
+        let (code, why) = fetch(&list, &out, &fetcher(&arch, "latest")).unwrap_err();
         assert_eq!(code, E::HeaderMismatch, "{why}");
         assert!(why.contains("more than 100 bytes"), "{why}");
+        assert!(!out.exists());
+        // One that can't be written: its name is taken, by the first.
+        let twice = [only(&a), only(&a)].concat();
+        let out = d.path().join("h4");
+        let (code, why) = fetch(&twice, &out, &fetcher(&arch, "latest")).unwrap_err();
+        assert_eq!(code, E::CopyFailed, "{why}");
+        assert!(why.contains("luks2-header-a.img: File exists"), "{why}");
+        assert!(!out.exists());
         // No archiver at all.
-        let none = Fetch {
-            archiver: d.path().join("nope").display().to_string(),
-            ..fetcher(&arch, "latest")
-        };
-        let (code, why) = fetch(
-            &entries(&layout(vec![h("luks2-header-a.img", &a)])).unwrap(),
-            &d.path().join("h4"),
-            &none,
-        )
-        .unwrap_err();
+        let out = d.path().join("h5");
+        let none = fetcher(&d.path().join("nope"), "latest");
+        let (code, why) = fetch(&only(&a), &out, &none).unwrap_err();
         assert_eq!(code, E::HeaderFetchFailed);
         assert!(why.contains("couldn't be started"), "{why}");
-        assert!(!d.path().join("h4").exists());
+        assert!(!out.exists());
+    }
+
+    /// A header written before the failure is zeroed, not just removed: a
+    /// second name for its file, which the archiver makes when asked for the
+    /// next header, shows what the disk then holds.
+    #[test]
+    fn a_header_given_up_is_zeroed() {
+        // autorewritten
+        let (d, files, _) = rig();
+        let (out, kept) = (d.path().join("h"), d.path().join("kept"));
+        // Over the 1 MiB `undo` zeroes at a time.
+        let body = vec![b'k'; (1 << 20) + 5];
+        std::fs::write(files.join("a"), &body).unwrap();
+        let script = format!(
+            "case \"$*\" in *b.img) ln '{}/luks2-header-a.img' '{}'; exit 1;; esac\ncat '{}/a'\n",
+            out.display(),
+            kept.display(),
+            files.display()
+        );
+        let arch = archiver(&d, "linker", &script);
+        let list = entries(&layout(vec![
+            h("luks2-header-a.img", &body),
+            h("luks2-header-b.img", b"other"),
+        ]))
+        .unwrap();
+        fetch(&list, &out, &fetcher(&arch, "latest")).unwrap_err();
+        assert!(!out.exists());
+        assert!(std::fs::read(&kept).unwrap() == vec![0; body.len()]);
     }
 
     #[test]
     fn an_old_dump_without_sizes_reads_a_big_header() {
+        // autorewritten
         // No `bytes`: the buffer starts at FIRST_READ and grows (each old
         // copy zeroed), never HEADER_MAX at once (oq12 review).
         let (d, files, arch) = rig();
-        let big: Vec<u8> = (0..(3 * FIRST_READ + 5)).map(|i| (i % 251) as u8).collect();
+        let big: Vec<u8> = (0..=250).cycle().take(3 * FIRST_READ + 5).collect();
         std::fs::write(files.join("luks2-header-a.img"), &big).unwrap();
-        let mut e = h("luks2-header-a.img", &big);
-        e.put("bytes", Value::Null);
-        let list = entries(&layout(vec![e])).unwrap();
+        let mut list = only(&big);
+        list[0].bytes = None;
         let out = d.path().join("h");
         let rows = fetch(&list, &out, &fetcher(&arch, "latest")).unwrap();
-        assert_eq!(
-            std::fs::read(rows[0].get_str("path").unwrap()).unwrap(),
-            big
-        );
-        // The cap holds: at most MAX and one more byte is read.
-        let mut r: &[u8] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
-        assert_eq!(read_capped(&mut r, 4).unwrap(), [1, 2, 3, 4, 5]);
-        let mut r: &[u8] = &[1, 2, 3];
-        assert_eq!(read_capped(&mut r, 4).unwrap(), [1, 2, 3]);
+        assert!(std::fs::read(rows[0].get_str("path").unwrap()).unwrap() == big);
+        assert_eq!(rows[0].get_u64("bytes"), Some(big.len() as u64));
+        let small = read_capped(&mut &b"abc"[..], HEADER_MAX).unwrap();
+        assert!(small.capacity() < 2 * FIRST_READ);
     }
 
     #[test]
     fn the_code_is_the_failures_kind_not_its_words() {
+        // autorewritten
         // An archiver that fails with "wrote more than" in its own words:
         // still header_fetch_failed (oq12 review).
         let (d, _, _) = rig();
-        let arch = d.path().join("liar");
-        std::fs::write(
-            &arch,
-            "#!/bin/sh\necho 'error: it wrote more than it should' >&2\nexit 1\n",
-        )
-        .unwrap();
-        crate::testutil::executable(&arch);
-        let list = entries(&layout(vec![h("luks2-header-a.img", b"A")])).unwrap();
-        let (code, why) = fetch(&list, &d.path().join("h"), &fetcher(&arch, "latest")).unwrap_err();
+        let script = "echo 'error: it wrote more than it should' >&2\nexit 1\n";
+        let f = fetcher(&archiver(&d, "liar", script), "latest");
+        let (code, why) = fetch(&only(b"A"), &d.path().join("h"), &f).unwrap_err();
         assert_eq!(code, E::HeaderFetchFailed, "{why}");
         assert!(
             why.contains("exited 1: error: it wrote more than it should"),
@@ -1462,34 +1836,37 @@ mod tests {
         );
     }
 
-    /// --repo-file (crate::repofile): the address in the archiver's
+    /// --repo-file (`crate::repofile`): the address in the archiver's
     /// environment, not its arguments, and its login in no line said.
     #[test]
     fn a_repo_files_address_is_given_in_the_environment() {
+        // autorewritten
         use crate::repofile::tests::{ADDRESS, PASSWORD, file};
         let (d, _, _) = rig();
         let at = file(&d, "url", ADDRESS, 0o600);
-        let arch = d.path().join("rustic");
-        std::fs::write(
-            &arch,
-            format!(
-                "#!/bin/sh\ncase \"$*\" in *rest:*|*--repository*) echo argv >&2; exit 9;; esac\n[ \"$RUSTIC_REPOSITORY\" = '{ADDRESS}' ] || exit 8\necho 'error: login {}' >&2\nexit 1\n",
-                PASSWORD[2]
-            ),
-        )
-        .unwrap();
-        crate::testutil::executable(&arch);
+        let script = format!(
+            "case \"$*\" in *rest:*|*--repository*) echo argv >&2; exit 9;; esac\n[ \"$RUSTIC_REPOSITORY\" = '{ADDRESS}' ] || exit 8\necho 'error: login {}' >&2\nexit 1\n",
+            PASSWORD[2]
+        );
         let f = Fetch {
             repo: crate::repofile::STANDS_FOR.into(),
             repo_file: Some(at.clone()),
-            ..fetcher(&arch, "latest")
+            ..fetcher(&archiver(&d, "rustic", &script), "latest")
         };
-        let list = entries(&layout(vec![h("luks2-header-a.img", b"A")])).unwrap();
-        let (code, why) = fetch(&list, &d.path().join("h"), &f).unwrap_err();
+        let out = d.path().join("h");
+        let (code, why) = fetch(&only(b"A"), &out, &f).unwrap_err();
         assert_eq!(code, E::HeaderFetchFailed);
         assert!(why.contains("exited 1: error: login REDACTED"), "{why}");
+        // Another repository in the step's variables doesn't win over it.
+        let mut env = f.env();
+        env.push(("RUSTIC_REPOSITORY".into(), "/other".into()));
+        let r = run_dump(&f.argv("a"), &env, 9, true, false);
+        assert!(
+            matches!(&r, Err(DumpFailed::Fetch { said, .. }) if said == "error: login REDACTED"),
+            "{r:?}"
+        );
         std::fs::remove_file(&at).unwrap();
-        let (_, why) = fetch(&list, &d.path().join("h"), &f).unwrap_err();
+        let (_, why) = fetch(&only(b"A"), &out, &f).unwrap_err();
         assert!(
             why.contains(&format!("--repo-file {at}: it isn't there")),
             "{why}"
@@ -1498,81 +1875,37 @@ mod tests {
 
     #[test]
     fn text_mode_without_a_password_file_lets_the_archiver_ask() {
+        // autorewritten
         // restic-bko asks on standard error: it is the terminal's then, not
         // read (oq12 review), so the refusal has no line of it.
         let (d, _, arch) = rig();
-        let asks = Fetch {
+        let json = Fetch {
             password_file: None,
-            stdin_null: false,
             ..fetcher(&arch, "latest")
         };
-        assert!(asks.asks());
-        assert!(
-            !fetcher(&arch, "latest").asks(),
-            "a password file: nothing asks"
-        );
-        assert!(
-            !Fetch {
-                password_file: None,
-                ..fetcher(&arch, "latest")
-            }
-            .asks(),
-            "under --json nothing asks"
-        );
-        let list = entries(&layout(vec![h("luks2-header-a.img", b"A")])).unwrap();
-        let (code, why) = fetch(&list, &d.path().join("h"), &asks).unwrap_err();
+        assert!(!json.asks(), "under --json nothing asks");
+        let mut text = Fetch {
+            stdin_null: false,
+            ..json
+        };
+        assert!(text.asks());
+        let (code, why) = fetch(&only(b"A"), &d.path().join("h"), &text).unwrap_err();
         assert_eq!(code, E::HeaderFetchFailed);
         assert!(
             why.ends_with("exited 1") && !why.contains("path not found"),
             "{why}"
         );
+        text.password_file = Some("/k/pw".into());
+        assert!(!text.asks(), "a password file: nothing asks");
+        assert!(!fetcher(&arch, "latest").asks());
     }
 
     #[test]
     fn none_kept_is_an_empty_directory() {
         let (d, _, arch) = rig();
         let out = d.path().join("h");
-        assert_eq!(fetch(&[], &out, &fetcher(&arch, "latest")).unwrap(), vec![]);
-        assert!(out.is_dir() && std::fs::read_dir(&out).unwrap().next().is_none());
+        assert_eq!(fetch(&[], &out, &fetcher(&arch, "latest")).unwrap(), []);
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0);
         assert!(!d.path().join("argv").exists(), "the archiver isn't run");
-    }
-
-    #[test]
-    fn stderr_lines_are_short_and_redacted() {
-        assert_eq!(last_line(b"one\nerror: bad\n\n"), "error: bad");
-        // rustic-bko's own (a wrong password), and restic's.
-        let rustic = b"[INFO] using no config file\nerror: `rustic_core` experienced an error related to `credentials handling`.\n\nMessage:\nThe password that has been entered, seems to be incorrect.\n\nSome additional details ...\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\n";
-        assert_eq!(
-            last_line(rustic),
-            "The password that has been entered, seems to be incorrect."
-        );
-        assert_eq!(
-            last_line(b"Fatal: wrong password or no key found\n"),
-            "Fatal: wrong password or no key found"
-        );
-        assert_eq!(
-            last_line(b"x sftp://u:secret@h/r y"),
-            "x sftp://u:REDACTED@h/r y"
-        );
-        assert_eq!(
-            last_line(b"error at https://mirror/x then rest:https://u:p@h/r"),
-            "error at https://mirror/x then rest:https://u:REDACTED@h/r"
-        );
-        assert!(last_line(&[b'a'; 400]).chars().count() == 301);
-    }
-
-    /// An sftp login that failed: ssh's reason after rustic's message,
-    /// which alone is the same for a wrong key, an unknown host key and a
-    /// closed port (the real-sftp test, case 3).
-    #[test]
-    fn an_sftp_login_failure_says_ssh_s_reason() {
-        assert_eq!(
-            last_line(crate::sftp::tests::RUSTIC_REFUSED.as_bytes()),
-            "Checking for the presence of `config` in the backend failed. (failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey))"
-        );
-        assert_eq!(
-            last_line(b"subprocess ssh: Host key verification failed.\nFatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF\n"),
-            "Fatal: unable to open repository at sftp:nas:/r: unable to start the sftp session, error: EOF (Host key verification failed)"
-        );
     }
 }

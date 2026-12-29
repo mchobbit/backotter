@@ -486,17 +486,6 @@ impl<'v> Landing<'v> {
     }
 }
 
-/// How a note says that a filesystem gets nothing back, and that it gets others'
-/// files.
-const EMPTY: &str = "is made anew, EMPTY";
-const WITHOUT: &str = "is made anew without the files it had";
-
-/// Such a place of one that isn't back, and what of it is.
-struct Astray<'d, 'l> {
-    view: &'d View<'l>,
-    but: Vec<String>,
-}
-
 /// A place below a second mount that may have files which the restore takes from
 /// nowhere else.
 pub(super) struct Only {
@@ -507,10 +496,6 @@ pub(super) struct Only {
     pub is_said: bool,
 }
 
-/// Where every system has a memory filesystem, which no dump lists: what a disk has
-/// there is stale, and nothing is said of it.
-const RUN: &str = "/run";
-
 impl Landing<'_> {
     /// What the backup has at AT, one of SECONDS, and may have at none of its other
     /// places that the restore reads.  All of SECONDS may be left out, each but for
@@ -519,13 +504,13 @@ impl Landing<'_> {
     /// Where a mount is no source, a backup has the directory that it is on, or what
     /// it shows: this holds of both.
     pub(super) fn only_at(&self, at: &str, seconds: &BTreeSet<String>) -> Vec<Only> {
-        let dir = |x: &Option<Place<'_>>| x.as_ref().map(|x| x.dir.clone());
-        let mut read: Shown = self
-            .places
-            .iter()
-            .map(|(p, x)| (p.clone(), dir(x)))
-            .collect();
-        read.retain(|p, _| !self.unread.contains_key(p));
+        // autorewritten
+        let mut read = Shown::new();
+        for (p, place) in &self.places {
+            if !self.unread.contains_key(p) {
+                read.insert(p.clone(), place.as_ref().map(|x| x.dir.clone()));
+            }
+        }
         let mut all = read.clone();
         all.extend(self.unread.clone());
         let source = |p: &str| nearest(&read, p).map(|(at, _)| at);
@@ -535,84 +520,107 @@ impl Landing<'_> {
         };
         let mut out: BTreeMap<String, Only> = BTreeMap::new();
         for shown in [&read, &all] {
-            for d in self.dirs_in(shown) {
-                let views = views_in(shown, &d);
+            for dir in self.dirs_in(shown) {
+                let views = views_in(shown, &dir);
                 let others: Vec<&String> = views.iter().filter(is_read).collect();
-                let place = |p: &str| nearest(shown, p).map(|(at, _)| at);
-                for x in views.iter().filter(|p| source(p) == Some(at)) {
-                    // Whether nothing is missed, by those of `over` that COUNT.
-                    let is_known = |count: fn(&Over) -> bool| {
-                        let its = self.over.iter().filter(|o| count(o) && o.is_seen_at(x));
-                        let its: Vec<&Over> = its.collect();
-                        let is_hidden = |p: &str| its.iter().any(|o| under_dir(p, &o.at));
-                        its.is_empty() && d.is_in(&self.empty)
-                            || others.iter().any(|p| !is_hidden(p))
-                    };
-                    if is_known(|_| true) {
+                for p in views.iter().filter(|p| source(p) == Some(at)) {
+                    let Some(only) = self.only_in(shown, p, &dir, &others) else {
                         continue;
-                    }
-                    let only = out.entry(x.clone()).or_insert_with(|| Only {
-                        at: x.clone(),
-                        is_stale: true,
-                        is_said: true,
-                    });
-                    // (Also where the first has another mount in /run, say, on a
-                    // directory that is no disk's.)
-                    let is_in_stale = |o: &Over| {
-                        let mut seen_at = o.seen_at.iter();
-                        o.is_stale && seen_at.any(|v| under_dir(x, v) && place(x) == place(v))
                     };
-                    only.is_stale &= self.over.iter().any(is_in_stale) || is_known(|o| !o.is_stale);
-                    only.is_said &= is_known(|o| !o.is_said);
+                    // (Both looks may find it: then it is what both say of it.)
+                    out.entry(p.clone())
+                        .and_modify(|one| {
+                            one.is_stale &= only.is_stale;
+                            one.is_said &= only.is_said;
+                        })
+                        .or_insert(only);
                 }
             }
         }
         out.into_values().collect()
     }
 
+    /// What P may have of DIR, which SHOWN has there, that none of OTHERS has, the
+    /// paths of DIR that the restore reads; None: nothing.
+    fn only_in(&self, shown: &Shown, p: &str, dir: &Dir, others: &[&String]) -> Option<Only> {
+        // autorewritten
+        // Whether nothing is missed, by those of `over` that COUNT.
+        let is_known = |count: fn(&Over) -> bool| {
+            let its = self.over.iter().filter(|o| count(o) && o.is_seen_at(p));
+            let its: Vec<&Over> = its.collect();
+            let is_hidden = |other: &str| its.iter().any(|o| under_dir(other, &o.at));
+            (its.is_empty() && dir.is_in(&self.empty)) || others.iter().any(|x| !is_hidden(x))
+        };
+        if is_known(|_| true) {
+            return None;
+        }
+        // (Also where the first has another mount in /run, say, on a directory that
+        // is no disk's.)
+        let place = |p: &str| nearest(shown, p).map(|(at, _)| at);
+        let is_in = |view: &String| under_dir(p, view) && place(p) == place(view);
+        let mut stale = self.over.iter().filter(|o| o.is_stale);
+        Some(Only {
+            at: p.to_string(),
+            is_stale: stale.any(|o| o.seen_at.iter().any(is_in)) || is_known(|o| !o.is_stale),
+            is_said: is_known(|o| !o.is_said),
+        })
+    }
+
     /// The directories that SHOWN has at a path where something is mounted, or
     /// anything else is: as the places at and above it show them, hidden or not.
     fn dirs_in(&self, shown: &Shown) -> BTreeSet<Dir> {
-        let over = self
-            .over
-            .iter()
-            .flat_map(|o| o.seen_at.iter().chain([&o.at]));
-        let points: BTreeSet<&String> = self.paths().into_iter().chain(over).collect();
-        let dirs = points.into_iter().flat_map(|p| {
-            let place = move |d| Some(shown.get(d)?.as_ref()?.at(from(p, d)));
-            upwards(p).filter_map(place)
-        });
-        dirs.collect()
+        // autorewritten
+        let mut points = self.paths();
+        for o in &self.over {
+            points.insert(&o.at);
+            points.extend(&o.seen_at);
+        }
+        let mut dirs = BTreeSet::new();
+        for p in points {
+            for d in upwards(p) {
+                if let Some(Some(dir)) = shown.get(d) {
+                    dirs.insert(dir.at(from(p, d)));
+                }
+            }
+        }
+        dirs
     }
 
     /// All the paths where the dump or the plan has something else than above it.
     fn paths(&self) -> BTreeSet<&String> {
-        let mounts = self.places.keys().chain(self.mounts.keys());
-        mounts
-            .chain(self.apart.keys())
-            .chain(self.globs.keys())
-            .collect()
+        let mut paths = BTreeSet::new();
+        paths.extend(self.places.keys());
+        paths.extend(self.mounts.keys());
+        paths.extend(self.apart.keys());
+        paths.extend(self.globs.keys());
+        paths
     }
 
     /// The filesystems that get files which aren't theirs, or weren't there: they
     /// don't come back empty.
     fn filled(&self) -> HashSet<String> {
-        let onto = |p: &String| {
-            let (at, place) = nearest(&self.places, p)?;
-            let dir = place.as_ref()?.dir.at(from(p, at));
+        // autorewritten
+        let mut filled = HashSet::new();
+        for p in self.paths() {
+            let Some((at, Some(place))) = nearest(&self.places, p) else {
+                continue;
+            };
+            let dir = place.dir.at(from(p, at));
             let goes = self.goes(p);
-            let is_theirs = self.is_back(&dir, &goes) || self.is_bare(&dir);
-            match goes {
-                Goes::On(_, Some(to)) if !is_theirs => Some(to.fs),
-                _ => None,
+            if self.is_back(&dir, &goes) || self.is_bare(&dir) {
+                continue;
             }
-        };
-        self.paths().into_iter().filter_map(onto).collect()
+            if let Goes::On(_, Some(to)) = goes {
+                filled.insert(to.fs);
+            }
+        }
+        filled
     }
 
     /// The directories to look at, with where each was seen: those of `paths`.
     /// Below one that isn't there what holds of that holds as well.
     fn dirs(&self) -> Dirs<'_> {
+        // autorewritten
         let mut dirs = BTreeSet::new();
         for p in self.paths() {
             // (By every place above it: a directory that is hidden there may be
@@ -631,6 +639,21 @@ impl Landing<'_> {
         dirs.into_iter().map(views).collect()
     }
 }
+
+/// How a note says that a filesystem gets nothing back, and that it gets others'
+/// files.
+const EMPTY: &str = "is made anew, EMPTY";
+const WITHOUT: &str = "is made anew without the files it had";
+
+/// Such a place of one that isn't back, and what of it is.
+struct Astray<'d, 'l> {
+    view: &'d View<'l>,
+    but: Vec<String>,
+}
+
+/// Where every system has a memory filesystem, which no dump lists: what a disk has
+/// there is stale, and nothing is said of it.
+const RUN: &str = "/run";
 
 /// The directories below X, by their paths there, that are back all the same, as
 /// they are at another place of the backup too: of DIRS, LANDING's.

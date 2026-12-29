@@ -23,7 +23,10 @@
 #                               backup itself; and guided.py writes down its steps from now on
 #   stick-inner.sh guided after  a copy of its run folder in out/guided-run, and `media` again
 #                               once guided.py has ended.  Fails if that had a fault
-#   stick-inner.sh disks WHEN   WHEN, disk, serial number, writes and sectors written so far
+#   stick-inner.sh disks WHEN   WHEN, disk, serial number, and so far: write requests, sectors
+#                               written, sectors discarded, flushes.  A request to empty the
+#                               disk's cache (fsync on a disk does it, and setting up a loop
+#                               device) counts as a write request, of 0 sectors
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); cd "$HERE" && mkdir -p out || exit 1
 export PATH=$HERE:$PATH LC_ALL=C.UTF-8     # as rescuer.sh has it
@@ -167,7 +170,7 @@ disks() {
     local d
     udevadm settle
     for d in /sys/block/vd*; do
-        printf '%s\t%s\t%s\t%s\n' "$1" "${d##*/}" "$(cat "$d/serial")" "$(awk '{print $5 "\t" $7}' "$d/stat")"
+        printf '%s\t%s\t%s\t%s\n' "$1" "${d##*/}" "$(cat "$d/serial")" "$(awk '{print $5 "\t" $7 "\t" $14 "\t" $16}' "$d/stat")"
     done
 }
 

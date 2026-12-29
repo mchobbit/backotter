@@ -303,10 +303,8 @@ if [[ -n $guided ]]; then
     back python3 -I -B "$HERE/guided.py" drive "$R/console" --serial mondo-vda ${room:+--new-room "$room"} > "$O/guided.log" 2>&1; rc=$?
     if ((rc == 0)); then
         inner disks before-erase >> "$O/writes.tsv" || fail HARNESS "the disks' counters"
-        # (But for the stick, which the running system may use.)
-        so_far() { awk -F'\t' -v w="$1" '$1 == w && $3 != "bkostick" {print $2, $3, $4, $5}' "$O/writes.tsv"; }
-        [[ $(so_far before-load) == "$(so_far before-erase)" ]] ||
-            fail DISKS "something was written to a disk before the word ERASE: see writes.tsv"
+        python3 -I -B "$HERE/guided.py" unwritten "$O/writes.tsv" mondo-vda mondo-work mondo-other ${volumes:+mondo-scratch} >> "$O/guided.log" 2>&1 ||
+            fail DISKS "$(says)"
         back python3 -I -B "$HERE/guided.py" erase "$R/console" >> "$O/guided.log" 2>&1; rc=$?
     fi
     inner guided after > "$O/guided-after" 2>&1; after=$?; fetch

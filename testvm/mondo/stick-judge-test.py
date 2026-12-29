@@ -190,8 +190,8 @@ def by_log(change):
 
 
 def written(name):
-    """The counters of the restored disk, of when NAME, are other ones."""
-    return text("writes.tsv", lambda t: re.sub(rf"(?m)^({name}\t\w+\tmondo-vda\t)(\d+)", r"\g<1>1\2", t))
+    """The restored disk had more sectors written to it when NAME."""
+    return text("writes.tsv", lambda t: re.sub(rf"(?m)^({name}\t\w+\tmondo-vda\t\d+\t)(\d+)", r"\g<1>1\2", t))
 
 
 def logged(line):
@@ -319,6 +319,7 @@ PLANTS = [
     ("the list of free space is kept in another way", restore(lambda x: x.replace("space_cache=v2", "nospace_cache"), both=False), PASS, None),
     ("holes are kept in another way", flags("0x171", "0x371"), "COMPARE", PACKED % (ALL, NOT + "made in another way")),
     ("the restored disk was written to meanwhile", written("after-proof"), "HARNESS", "the restored disk was written to"),
+    ("its cache was only emptied", text("writes.tsv", lambda t: re.sub(r"(?m)^(after-proof\t\w+\tmondo-vda\t)(\d+)", r"\g<1>1\2", t)), PASS, None),
     ("nothing says that it wasn't", text("writes.tsv", lambda t: re.sub(r"(?m)^\w+-proof\t.*\n", "", t)), "HARNESS", "or nothing says that it wasn't"),
     ("the small ones have btrfs's mark", marked, "named", r"files: compression lost 49\d\d of 38242 .*btrfs's own mark"),
     # How it is mounted.

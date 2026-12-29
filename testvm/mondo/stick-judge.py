@@ -370,7 +370,8 @@ def judged(d, j, f, uefi):
     f.strict = True             # stick.sh always makes the proof, so nothing goes without one
     f.unshown()
     if f.proof is not None:
-        said = {x[0]: x[3:] for x in table(f"{d}/writes.tsv") if x[2:3] == ["mondo-vda"]}
+        # Sectors written, and discarded.  (A request that has none is a flush: stick-inner.sh.)
+        said = {x[0]: x[4:6] for x in table(f"{d}/writes.tsv") if x[2:3] == ["mondo-vda"]}
         if not said.get("before-proof") or said["before-proof"] != said.get("after-proof"):
             out.append(("HARNESS", "files", 1, "the restored disk was written to while files were written anew elsewhere (repack.py), or nothing says that it wasn't", ""))
     j.unpacked(d, f, layout, out)
@@ -469,8 +470,9 @@ def report(d, name, word, stage, error, host):
     print("\nOther disks, by SHA-256 before and after: " + (", ".join(f"{k} {v}" for k, v in r["other_disks"].items()) or "not compared"))
     print("Writes to each disk (its counters in the image):")
     for x in table(f"{d}/writes.tsv"):
-        if len(x) == 5:
-            print(f"  {x[0]:12} {x[1]} {x[2]:10} {x[3]} writes, {x[4]} sectors")
+        if len(x) >= 5:
+            more = f", {x[5]} discarded; {x[6]} flushes" if len(x) == 7 else ""
+            print(f"  {x[0]:12} {x[1]} {x[2]:10} {x[3]} writes, {x[4]} sectors{more}")
     print("\nThe image and the test rescuer, where they aren't the same:" if facts[1] else "\nThe image (no test rescuer was asked):")
     for k in list(dict.fromkeys([*facts[0], *facts[1]])):
         a, b = (x.get(k, "?") for x in facts)

@@ -11,6 +11,11 @@ docs/design/mondo-guided.md, "In the private image").
   guided.py erase SOCKET [--seconds N]
         types ERASE there, and waits for the last screen: exit 0 if it says that the system is
         restored.  Then it types m, so that the machine goes on
+  guided.py unwritten TABLE SERIAL...
+        whether nothing was written to the disks with these serial numbers: TABLE has the counters
+        that stick-inner.sh disks wrote as `started`, and as `before-erase`.  The sectors count,
+        written or discarded.  A request without any is no write: the kernel counts a request to
+        empty the disk's cache as one.  Exit 1, and the disk, if anything was
   guided.py watch RUNS OUT
         in the image, beside the command: what rescuer.sh leaves of its steps, made from the
         newest run folder in RUNS: OUT/steps.tsv, NAME.out and NAME.err of each step, `mounted` and
@@ -188,6 +193,22 @@ def erase(a):
     if not result or not end or end[1] not in ("0", "5"):
         raise Stop(why)
     print(result[0])
+    return 0
+
+
+def unwritten(table, serials):
+    with open(table, encoding="utf-8") as f:
+        rows = [x.split("\t") for x in f.read().splitlines()]
+    for serial in serials:
+        when = {w: [x for x in rows if x[0] == w and x[2:3] == [serial]] for w in ("started", "before-erase")}
+        for w, had in when.items():
+            if len(had) != 1 or len(had[0]) != 7 or not all(x.isdigit() for x in had[0][3:]):
+                raise Stop("no one row with the counters of %s, %s, in %s" % (serial, w, table))
+        a, b = (when[w][0] for w in ("started", "before-erase"))
+        if a[1] != b[1] or a[4:6] != b[4:6]:
+            raise Stop("something was written to the disk %s before the word ERASE: %s sectors written and %s discarded, "
+                       "before it %s and %s: see writes.tsv" % (serial, *b[4:6], *a[4:6]))
+    print("no sector was written to %s, and none discarded" % ", ".join(serials))
     return 0
 
 
@@ -442,16 +463,20 @@ def main(argv):
             q.add_argument("--serial", required=True)
             q.add_argument("--new-room")
             q.add_argument("--command", default="/usr/local/bin/bko-stick-mondo")
-    for w, names in (("watch", ("runs", "out")), ("calls", ("log", "page"))):
+    for w, names in (("watch", ("runs", "out")), ("calls", ("log", "page")), ("unwritten", ("table",))):
         q = words.add_parser(w)
         for n in names:
             q.add_argument(n)
+        if w == "unwritten":
+            q.add_argument("serials", nargs="+")
     a = p.parse_args(argv)
     try:
         if a.word == "drive":
             return drive(a)
         if a.word == "erase":
             return erase(a)
+        if a.word == "unwritten":
+            return unwritten(a.table, a.serials)
         return watch(a.runs, a.out) if a.word == "watch" else calls(a.log, a.page)
     except (Stop, OSError) as e:
         print("guided: %s" % e)

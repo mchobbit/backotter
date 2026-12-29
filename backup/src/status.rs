@@ -417,129 +417,146 @@ pub fn on_this_machine() -> Result<Status, Stop> {
 }
 
 /// S as lines for a person.
-#[allow(clippy::too_many_lines, reason = "the text, line by line")]
 pub fn human(s: &Status) -> String {
-    let mut o = Vec::new();
-    o.push(format!(
+    // autorewritten
+    let mut lines = vec![format!(
         "machine {}, repository {}",
         s.install_id, s.repository_id
-    ));
-    if let Some(n) = &s.running {
-        if !s
-            .runs
-            .iter()
-            .flatten()
-            .any(|r| n.run.as_ref() == Some(&r.name))
-        {
-            o.push(match n.command {
-                Some(c) => format!("running now: `bko-backup {c}`"),
-                None => "running now: another program, which holds the run lock".into(),
-            });
-        }
-    }
-    match &s.runs {
-        Err(e) => o.push(format!("the last runs' results can't be read: {e}")),
-        Ok(runs) if runs.is_empty() => o.push("no run yet".into()),
-        Ok(_) => o.push("last runs, newest first:".into()),
-    }
+    )];
+    lines.extend(holder_line(s));
+    lines.push(match &s.runs {
+        Err(e) => format!("the last runs' results can't be read: {e}"),
+        Ok(runs) if runs.is_empty() => "no run yet".into(),
+        Ok(_) => "last runs, newest first:".into(),
+    });
     for r in s.runs.iter().flatten() {
-        let what = match r.exit {
-            Some(0) => "checked".to_string(),
-            Some(e) => format!("exit {e}, {}", r.code),
-            None if r.code == RUNNING => "running now".into(),
-            None => r.code.clone(),
-        };
-        let mut l = format!(
-            "  {}{}: {what}",
-            r.name,
-            if r.dry_run { " (dry run)" } else { "" }
-        );
-        if let Some(id) = &r.snapshot {
-            let _ = write!(l, ", snapshot {id}");
-        }
-        if !r.text.is_empty() && r.exit != Some(0) {
-            let _ = write!(l, ": {}", r.text.lines().next().unwrap_or(""));
-        }
-        o.push(l);
-        if let Some(c) = &r.capture_line {
-            o.push(format!("    {c}"));
-        }
+        lines.push(run_line(r));
+        lines.extend(r.capture_line.iter().map(|c| format!("    {c}")));
     }
     match &s.backups {
-        Ok(b) => {
-            o.push(format!("{} snapshot(s) in {}", b.snapshots, b.repository));
-            match &b.checked {
-                Some((id, t, _)) if b.missing > 0 => {
-                    o.push(format!(
-                        "newest checked backup: {id} ({t}), partial: {} file{} missing",
-                        b.missing,
-                        if b.missing == 1 { "" } else { "s" }
-                    ));
-                    o.push(match &b.complete {
-                        Some((id, t)) => format!("newest complete backup: {id} ({t})"),
-                        None => "no complete backup yet".into(),
-                    });
-                }
-                Some((id, t, _)) => o.push(format!("newest checked backup: {id} ({t})")),
-                None => o.push("no checked backup yet".into()),
-            }
-            if !b.unchecked.is_empty() {
-                o.push(format!(
-                    "{} bko-unchecked snapshot(s) kept (a read-back failed or didn't finish; bko-rescue offers them last), newest {} ({})",
-                    b.unchecked.len(),
-                    b.unchecked[0].0,
-                    b.unchecked[0].1
-                ));
-            }
-            if b.damaged_tagged > 0 {
-                o.push(format!(
-                    "{} snapshot(s) tagged bko-damaged by `check --repair` (each can't be restored whole while its blobs are missing, its other files can; a later backup may write them again; the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them; while one missing blobs is kept a prune refuses)",
-                    b.damaged_tagged
-                ));
-            }
-        }
-        // Not the repository's fault: nothing asked it.
-        Err(e) if matches!(e.code, "bundle" | "upgraded" | "two_bundles") => o.push(format!(
-            "the repository wasn't read, as BackOtter's own programs can't be used now ({}): {}",
-            e.code, e.text
-        )),
-        Err(e) => o.push(format!(
-            "the repository can't be read now ({}): {}",
-            e.code, e.text
-        )),
+        Ok(b) => lines.extend(backups_lines(b)),
+        Err(e) => lines.push(unopened_line(e)),
     }
     if s.damaged_mark {
-        o.push(
+        lines.push(
             "the repository is marked damaged: runs stop until `bko-backup check --repair`".into(),
         );
     }
-    for l in &s.lvm_live {
-        o.push(format!(
+    lines.extend(s.lvm_live.iter().map(|l| {
+        format!(
             "LVM {} ({}) is read live since run {} stopped at its thin pool {}'s ceiling ({}): `bko-backup setup` again once the pool has room",
             l.lv, l.path, l.run, l.pool, l.why
-        ));
-    }
+        )
+    }));
     if s.sticks.is_empty() {
-        o.push("no stick written yet: a run writes a plugged-in rescue stick after each pass, `bko-backup stick` at any time".into());
+        lines.push("no stick written yet: a run writes a plugged-in rescue stick after each pass, `bko-backup stick` at any time".into());
     }
-    for (w, behind) in &s.sticks {
-        o.push(format!(
-            "stick {}: written {} (sequence {}){}",
-            w.stick_id,
-            w.written,
-            w.sequence,
-            if *behind {
-                ", behind the newest checked backup: `bko-backup stick`"
-            } else {
-                ""
-            }
-        ));
-    }
-    o.push(match &s.next_run {
+    lines.extend(s.sticks.iter().map(|(w, behind)| {
+        let behind = if *behind {
+            ", behind the newest checked backup: `bko-backup stick`"
+        } else {
+            ""
+        };
+        format!(
+            "stick {}: written {} (sequence {}){behind}",
+            w.stick_id, w.written, w.sequence
+        )
+    }));
+    lines.push(match &s.next_run {
         Some(n) => format!("next run: {n}"),
         None => "next run: not known (no timer or cron file seen: run `bko-backup setup`)".into(),
     });
-    o.join("\n") + "\n"
+    lines.join("\n") + "\n"
+}
+
+/// What holds the run lock; None: nothing, or a run whose own line says it.
+fn holder_line(s: &Status) -> Option<String> {
+    // autorewritten
+    let now = s.running.as_ref()?;
+    let mut listed = s.runs.iter().flatten().map(|r| &r.name);
+    if listed.any(|name| now.run.as_ref() == Some(name)) {
+        return None;
+    }
+    Some(match now.command {
+        Some(c) => format!("running now: `bko-backup {c}`"),
+        None => "running now: another program, which holds the run lock".into(),
+    })
+}
+
+/// One of the last runs, with the first line of its text when it didn't pass.
+fn run_line(r: &RunResult) -> String {
+    // autorewritten
+    let dry = if r.dry_run { " (dry run)" } else { "" };
+    let how = match r.exit {
+        Some(0) => "checked".to_string(),
+        Some(e) => format!("exit {e}, {}", r.code),
+        None if r.code == RUNNING => "running now".into(),
+        None => r.code.clone(),
+    };
+    let mut line = format!("  {}{dry}: {how}", r.name);
+    if let Some(id) = &r.snapshot {
+        let _ = write!(line, ", snapshot {id}");
+    }
+    if r.exit != Some(0)
+        && let Some(why) = r.text.lines().next()
+    {
+        let _ = write!(line, ": {why}");
+    }
+    line
+}
+
+/// B as lines: how many backups there are and where; the newest checked one
+/// and, when that lacks files, the newest complete one; then the unchecked
+/// and the damaged ones, if there are any.
+fn backups_lines(b: &Backups) -> Vec<String> {
+    // autorewritten
+    let mut lines = vec![format!("{} snapshot(s) in {}", b.snapshots, b.repository)];
+    match &b.checked {
+        None => lines.push("no checked backup yet".into()),
+        Some((id, time, _)) if b.missing == 0 => {
+            lines.push(format!("newest checked backup: {id} ({time})"));
+        }
+        Some((id, time, _)) => {
+            let files = if b.missing == 1 { "file" } else { "files" };
+            lines.push(format!(
+                "newest checked backup: {id} ({time}), partial: {} {files} missing",
+                b.missing
+            ));
+            lines.push(match &b.complete {
+                Some((id, time)) => format!("newest complete backup: {id} ({time})"),
+                None => "no complete backup yet".into(),
+            });
+        }
+    }
+    if let Some((id, time)) = b.unchecked.first() {
+        lines.push(format!(
+            "{} bko-unchecked snapshot(s) kept (a read-back failed or didn't finish; bko-rescue offers them last), newest {id} ({time})",
+            b.unchecked.len()
+        ));
+    }
+    if b.damaged_tagged > 0 {
+        lines.push(format!(
+            "{} snapshot(s) tagged bko-damaged by `check --repair` (\
+             each can't be restored whole while its blobs are missing, its other files can; \
+             a later backup may write them again; \
+             the first due prune after a checked backup forgets this tool's of this host still missing blobs, their other files with them; \
+             while one missing blobs is kept a prune refuses)",
+            b.damaged_tagged
+        ));
+    }
+    lines
+}
+
+/// Why the repository couldn't be opened.
+fn unopened_line(e: &Stop) -> String {
+    let what = match e.code {
+        // Not the repository's fault: nothing asked it.
+        "bundle" | "upgraded" | "two_bundles" => {
+            "the repository wasn't read, as BackOtter's own programs can't be used now"
+        }
+        _ => "the repository can't be read now",
+    };
+    format!("{what} ({}): {}", e.code, e.text)
 }
 
 /// S as `bko-backup-status`.

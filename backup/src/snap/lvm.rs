@@ -111,16 +111,18 @@ pub struct LvFacts {
 }
 
 impl LvFacts {
-    /// A classic snapshot that overflowed (invalid: `lv_attr`'s state
-    /// `I`, its type `S`, or its store full).
+    /// A classic snapshot that overflowed: `lv_attr`'s state (its fifth
+    /// character) is `I`, invalid, or its store is full.  The type `S` (its
+    /// first), a snapshot being merged, counts as overflowed too.
     pub fn overflowed(&self) -> bool {
-        let a: Vec<char> = self.attr.chars().collect();
-        a.first() == Some(&'S') || a.get(4) == Some(&'I') || self.data.is_some_and(|d| d >= 10_000)
+        self.attr.starts_with('S')
+            || self.attr.chars().nth(4) == Some('I')
+            || self.data.is_some_and(|data| data >= 10_000)
     }
 
     /// An LV that is itself a classic snapshot.
     pub fn is_snapshot(&self) -> bool {
-        matches!(self.attr.chars().next(), Some('s' | 'S'))
+        self.attr.starts_with(['s', 'S'])
     }
 }
 
@@ -149,7 +151,8 @@ pub fn key(vg: &str, lv: &str) -> String {
 /// `lvs`' fields for `parse_lvs`, in its order.
 pub const LVS_FIELDS: &str = "vg_name,lv_name,lv_size,segtype,pool_lv,lv_attr,data_percent,metadata_percent,vg_extent_size,vg_free_count,lv_profile";
 
-/// `lvs`' arguments before the VG names: one line an LV, sizes in bytes.
+/// `lvs`' arguments before the VG names: sizes in bytes, one line for each
+/// segment of an LV (`segtype` is a segment's).
 pub const LVS_ARGS: &[&str] = &[
     "--noheadings",
     "--nosuffix",
@@ -161,63 +164,63 @@ pub const LVS_ARGS: &[&str] = &[
     LVS_FIELDS,
 ];
 
-/// A percentage `lvs` gives (`8.31`, `100.00`) in hundredths; empty: None.
+/// A percentage `lvs` gives (`8.31`, `100.00`) in hundredths; None: empty,
+/// or no such number.
 pub fn pct(s: &str) -> Option<u32> {
+    // autorewritten
     let s = s.trim();
     let (whole, frac) = s.split_once('.').unwrap_or((s, ""));
-    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || frac.len() > 2 {
+    // `parse` alone would let a sign through.
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || frac.len() > 2 || !digits(whole) || !digits(frac) {
         return None;
     }
-    if !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let w: u32 = whole.parse().ok()?;
-    let f: u32 = format!("{frac:0<2}").parse().ok()?;
-    w.checked_mul(100)?.checked_add(f)
+    let whole: u32 = whole.parse().ok()?;
+    let hundredths: u32 = format!("{frac:0<2}").parse().ok()?;
+    whole.checked_mul(100)?.checked_add(hundredths)
 }
 
-/// Hundredths of a percent as `lvs` says them (`8.31`).
+/// Hundredths of a percent as `lvs` says them, and a `%` (`8.31%`).
 pub fn shown_pct(h: u32) -> String {
     format!("{}.{:02}%", h / 100, h % 100)
 }
 
-/// `lvs LVS_ARGS`'s OUT: each VG's extents and each LV's facts.
+/// `lvs LVS_ARGS`'s OUT: each VG's extents and each LV's facts, from the
+/// last line that gives them.
 pub fn parse_lvs(out: &str) -> (BTreeMap<String, VgFacts>, BTreeMap<String, LvFacts>) {
+    // autorewritten
     let mut vgs = BTreeMap::new();
     let mut lvs = BTreeMap::new();
-    for l in out.lines() {
-        let f: Vec<&str> = l.trim().split('|').map(str::trim).collect();
+    for line in out.lines() {
+        let fields: Vec<&str> = line.split('|').map(str::trim).collect();
         // `lv_profile` last (an older line without it: none).
-        let (f, profile) = match f.as_slice() {
-            [rest @ .., p] if rest.len() == 10 => (rest, *p),
+        let (fields, profile) = match fields.as_slice() {
+            [rest @ .., profile] if rest.len() == 10 => (rest, *profile),
             all => (all, ""),
         };
-        let [vg, lv, size, segtype, pool, attr, data, meta, extent, free] = f else {
+        let &[vg, lv, size, segtype, pool, attr, data, meta, extent, free] = fields else {
             continue;
         };
         if vg.is_empty() || lv.is_empty() {
             continue;
         }
-        if let (Ok(extent), Ok(free)) = (extent.parse::<u64>(), free.parse::<u64>()) {
+        if let (Ok(extent), Ok(free)) = (extent.parse(), free.parse()) {
             if extent > 0 {
-                vgs.insert((*vg).to_string(), VgFacts { extent, free });
+                vgs.insert(vg.to_string(), VgFacts { extent, free });
             }
         }
-        let Ok(size) = size.parse::<u64>() else {
-            continue;
-        };
-        lvs.insert(
-            key(vg, lv),
-            LvFacts {
+        if let Ok(size) = size.parse() {
+            let facts = LvFacts {
                 size,
-                segtype: (*segtype).to_string(),
-                pool: (*pool).to_string(),
-                attr: (*attr).to_string(),
+                segtype: segtype.to_string(),
+                pool: pool.to_string(),
+                attr: attr.to_string(),
                 data: pct(data),
                 meta: pct(meta),
                 profile: profile.to_string(),
-            },
-        );
+            };
+            lvs.insert(key(vg, lv), facts);
+        }
     }
     (vgs, lvs)
 }
@@ -225,11 +228,12 @@ pub fn parse_lvs(out: &str) -> (BTreeMap<String, VgFacts>, BTreeMap<String, LvFa
 /// `lvmconfig --typeconfig full activation/thin_pool_autoextend_threshold`'s
 /// OUT (`thin_pool_autoextend_threshold=100`): the threshold.
 pub fn parse_autoextend(out: &str) -> Option<u64> {
-    out.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        (k.trim() == "thin_pool_autoextend_threshold")
-            .then(|| v.trim().parse().ok())
-            .flatten()
+    out.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        if name.trim() != "thin_pool_autoextend_threshold" {
+            return None;
+        }
+        value.trim().parse().ok()
     })
 }
 

@@ -1083,6 +1083,18 @@ no such file that it can write, though the source had one (it isn't in the
 backup, or it is a link, or its folder leads outside the restored system), `load`
 warns.
 
+On FreeBSD and MidnightBSD, `load` refuses (exit 4, `securelevel`) before it changes
+anything if the rescue system's `kern.securelevel` is above 0; a plan says it too.
+The kernel then loads no modules (GELI's, for instance) and clears no `schg`,
+`sappnd` or `sunlnk` flag, so the restore could stop with the disks erased.  Start
+a rescue system that doesn't raise the level, and run `load` again.  This holds for
+every layout, also one that might not need any of that.  A run of later stages only
+(`mount`, `restore`, `boot`, `close`) isn't refused.  If the level is raised during
+the restore and a step can't clear a flag, the step says how to go on: start a
+rescue system that doesn't raise it, and go on from `--only open`; or, where a key
+file unlocks a disk, volume or dataset, run the whole `load` again, as its temporary
+key was only in memory (unless you gave that key with `--key-file`).
+
 A file or folder of the source can have a flag that stops a write or a deletion
 (`schg`, `uchg`, `sappnd` or `uappnd`), or a deletion alone (`sunlnk` or
 `uunlnk`); `ls -lo` shows it.  On FreeBSD and MidnightBSD `load` clears it for a
@@ -1093,9 +1105,7 @@ Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
 command for the restored system.  If the power goes or the step is killed while
 a flag is cleared, the flag is lost: running `load` again can't know it, as the
 dump doesn't have it.  Then set it by hand on the restored system, for instance
-`chflags schg /etc/zfs/zpool.cache`.  If the rescue system's `kern.securelevel`
-is above 0, `schg`, `sappnd` and `sunlnk` can't be cleared: the step says so,
-and that the rescue system must be started again first.  Four things differ:
+`chflags schg /etc/zfs/zpool.cache`.  Four things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
   name, `load` writes a new file, gives it the old one's flags and deletes the old

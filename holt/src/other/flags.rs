@@ -27,7 +27,7 @@
 /// would end the step in between.  A power cut leaves PATH without those flags.
 macro_rules! unheld {
     () => {
-        r#"stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; quoted() { p=$1; q=; case $p in *[!A-Za-z0-9/._-]*) while case $p in *\'*) ;; *) false ;; esac; do q=$q${p%%\'*}"'\\''"; p=${p#*\'}; done; p="'$q$p'" ;; esac; printf %s "$p"; }; seen() { p=${1#"$t"}; quoted "${p:-/}"; }; has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: this rescue system's kern.securelevel is above 0, and can't be lowered while it runs. Start the rescue system again, and go on with load --only open, then --only mount, restore, boot and close" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
+        r#"stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; quoted() { p=$1; q=; case $p in *[!A-Za-z0-9/._-]*) while case $p in *\'*) ;; *) false ;; esac; do q=$q${p%%\'*}"'\\''"; p=${p#*\'}; done; p="'$q$p'" ;; esac; printf %s "$p"; }; seen() { p=${1#"$t"}; quoted "${p:-/}"; }; has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began, and can't be lowered while it runs. Start a rescue system that doesn't raise it. If no disk, volume or dataset of this restore is unlocked by a key file, go on there with load --only open, then --only mount, restore, boot and close. If one is, a restart loses its temporary key: run the whole load again, unless you gave load that key with --key-file" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
     };
 }
 pub(crate) use unheld;
@@ -225,7 +225,9 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         assert!(!ok && said.contains("Operation not permitted") && !said.contains("cleared"), "{said}");
         assert!(snap.exists() && r.flags(&top) == "400000" && !said.contains("kern.securelevel"));
         let (ok, said) = go(&[("REFUSE", "clear"), ("LEVEL", "1")]);
-        assert!(!ok && said.contains("No flag of /t can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
+        assert!(!ok && said.contains("No flag of /t can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began, "), "{said}");
+        // A temporary key is lost then, so --only open isn't the way on for a key file.
+        assert!(said.contains("If one is, a restart loses its temporary key: run the whole load again, unless you gave load that key with --key-file\n"), "{said}");
         // Review, 2026-12-29: a link on the way to it out of the target leads to the rescue
         // system's own .snap; and one that is .snap itself isn't newfs's.
         let far = r.root.join("far");

@@ -4941,7 +4941,7 @@ pub(crate) mod tests {
         // kern.securelevel is why no flag goes: that is said, and the way out.
         new("0", &[("ada0p4", "400000")]);
         let (ok, said) = go(&same, &[("REFUSE", "clear"), ("LEVEL", "1")]);
-        assert!(!ok && said.contains("No flag of /b/ada0p4.eli can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
+        assert!(!ok && said.contains("No flag of /b/ada0p4.eli can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began"), "{said}");
         // Flags that can't be set again are named.
         new("0", &[("ada0p4", "400000")]);
         let (ok, said) = go(&same, &[("REFUSE", "set")]);
@@ -5699,7 +5699,7 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
             assert!(!said.contains("This step cleared") && !said.contains("kern.securelevel"), "{said}");
             // kern.securelevel is why: running the step again must fail, so that isn't said.
             let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk"), ("LEVEL", "1")]);
-            assert!(!ok && said.contains("No flag of /etc/zfs/zpool.cache can be cleared: this rescue system's kern.securelevel is above 0"), "{said}");
+            assert!(!ok && said.contains("No flag of /etc/zfs/zpool.cache can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began"), "{said}");
             assert!(said.contains("Do as said above, or start the restored system: it stops") && !said.contains("run this step again"), "{said}");
             assert_eq!(now(), ["old\n400000\n", "old\n400000\n"]);
         }

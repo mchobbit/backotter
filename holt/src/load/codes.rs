@@ -103,6 +103,7 @@ codes! {
         ArchiverNotBko => "archiver_not_bko",
         ToolMissing => "tool_missing",
         ToolFailed => "tool_failed",
+        Securelevel => "securelevel",
         LvmTooOld => "lvm_too_old",
         ThinUnsupported => "thin_unsupported",
         ZfsFeatureUnknown => "zfs_feature_unknown",

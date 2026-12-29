@@ -459,50 +459,49 @@ pub(crate) fn call(t: &str, k: &str, expect: bool, why: Why) -> String {
 /// for the cryptsetup words after it.
 pub(crate) const VAR: &str = "\"$k\"";
 
-/// What still opens the container when a key step refuses its key file,
-/// and how to go on (`or_fail`'s text).
+/// What still opens the container when a key step refuses its key file, and
+/// so how to go on (`refused_text`).  Each kind has the keyslot that
+/// crypttab's `key-slot=N` names, if any: the only one the restored boot
+/// tries.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Kept<'a> {
-    /// Made with a temporary key, which only the step after this one
-    /// removes.  The keyslot crypttab's `key-slot=N` names, if any (as
-    /// with `Given`).
+    /// The temporary key it was made with, which only the step after this
+    /// one removes.
     Temp(Option<u64>),
-    /// Made with a temporary key and, beside it, the passphrase named
-    /// (the new one asked for, or GRUB's): this step removes the temporary
-    /// key after adding the key file's keyslot, and a run of it again may
-    /// find the temporary key gone already (a reboot cleared `RUN_DIR`).
-    /// The keyslot crypttab's `key-slot=N` names, if any (as with
-    /// `Given`).
+    /// The temporary key it was made with and, beside it, the passphrase
+    /// named here (the new one asked for, or GRUB's).  This step removes the
+    /// temporary key after adding the key file's keyslot, so a second run of
+    /// it may find that key gone, as it may after a reboot, which clears
+    /// `RUN_DIR`.
     TempOr(&'a str, Option<u64>),
-    /// --key-file was given to this stage (the file, shell-quoted): the
-    /// container may have been made with it, or (at the format stage,
-    /// without it) with a temporary key, which nothing removes after a
-    /// failed step, and with GRUB's cryptodisk or mkinitcpio's encrypt hook
-    /// the new passphrase beside it.  A key file refused with a symbolic
-    /// link on its path (`REFUSED_LINK`) gets no keyslot, and the step a
-    /// warning, once --key-file's key is shown to open the container: as
-    /// the plan does for such a link the dump found (luks's note), the link
-    /// left as restored.  The keyslot crypttab's `key-slot=N` names, if
-    /// any: then --key-file's key must open that keyslot, the only one the
-    /// restored boot tries (the format stage, which saw no link, left it
-    /// free for the key file and put --key-file's key in another).  Last,
-    /// the temporary key's file (`RUN_DIR/keys/NAME`; None when OPEN_AS
-    /// can't name one, so no format stage made one): once --key-file's
-    /// key is shown to open the container there, the temporary key's
-    /// keyslot is removed while the run has it
+    /// This stage was given --key-file (first field, shell-quoted).  The
+    /// container may have been made with that key, or with another key of
+    /// the format stage: its own --key-file or, without one, a temporary
+    /// key, which nothing removes after a failed step (beside it, with
+    /// GRUB's cryptodisk or mkinitcpio's encrypt hook, the new passphrase).
+    ///
+    /// A key file refused with a symbolic link on its path (`REFUSED_LINK`)
+    /// gets a warning and no keyslot, once --key-file's key is shown to open
+    /// the container: as the plan does for such a link the dump found
+    /// (luks's note), the link left as restored.  With `key-slot=N` the key
+    /// must open keyslot N: the format stage, which saw no link, left N free
+    /// for the key file and put its own key in another.
+    ///
+    /// The last field is the temporary key's file (`RUN_DIR/keys/NAME`; None
+    /// when `OPEN_AS` can't name one, so no format stage made one).  Once
+    /// --key-file's key is shown to open the container, that key's keyslot
+    /// is removed while the run has the file
     /// (`commands::given_temp_key_removal`), as the step's body does after
-    /// the key file's keyslot.
+    /// adding the key file's keyslot.
     Given(&'a str, Option<u64>, Option<&'a str>),
 }
 
-/// The text of `or_fail`'s refusal for OPEN_AS's key file K on UNDER;
-/// LINKED: refused with a symbolic link on its path (`REFUSED_LINK`; with
-/// `Kept::Given`, --key-file's key opening nothing either, or not the
-/// keyslot crypttab's `key-slot=` names).
+/// `or_fail`'s text when `key-path` refuses `OPEN_AS`'s key file K on UNDER.
+/// LINKED: with a symbolic link on its path (`REFUSED_LINK`); with
+/// `Kept::Given`, --key-file's key then didn't open UNDER either, or not the
+/// keyslot crypttab's `key-slot=` names.
 fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: bool) -> String {
-    let start = format!(
-        "{open_as}: no keyslot of the restored key file {k}: bko-holt key-path refused it (above)."
-    );
+    // autorewritten
     let also =
         "beside the passphrase asked for with GRUB's cryptodisk or mkinitcpio's encrypt hook";
     let opens = match kept {
@@ -510,79 +509,75 @@ fn refused_text(k: &str, open_as: &str, under: &str, kept: Kept<'_>, linked: boo
         Kept::TempOr(beside, _) => format!(
             "No keyslot was changed: {under} still opens with the temporary key while this run has it, else with {beside}."
         ),
-        Kept::Given(_, Some(n), _) if linked => format!(
-            "Nor does --key-file's key open keyslot {n} of {under}, the only keyslot the restored boot tries (crypttab's key-slot={n}): the format stage left it free for {k} and made {under} with another key in another keyslot, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
-        ),
-        Kept::Given(_, None, _) if linked => format!(
-            "Nor does --key-file's key open {under}: the format stage made it with another key, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
-        ),
-        Kept::Given(..) => format!(
+        Kept::Given(..) if !linked => format!(
             "No keyslot was changed: {under} opens as it did, with --key-file's key if the format stage was given it, else with the temporary key (kept, {also})."
         ),
-    };
-    // With crypttab's key-slot=N, the key the restored boot opens UNDER
-    // with must be in keyslot N, and a format stage that sees no link
-    // leaves N free for K again (`file_added`), whatever its --key-file:
-    // starting again from there can't help, so the key goes in N by hand,
-    // with a key that opens UNDER now (OLD).
-    let pin = match kept {
-        Kept::Temp(p) | Kept::TempOr(_, p) | Kept::Given(_, p, _) => p,
-    };
-    let go_on = match pin {
-        Some(n) if linked => {
-            let old = match kept {
-                Kept::Given(..) => {
-                    "the format stage's --key-file, else the temporary key".to_string()
-                }
-                Kept::Temp(_) => "the temporary key".to_string(),
-                Kept::TempOr(beside, _) => format!(
-                    "the temporary key while this run has it, else leave --key-file=OLD out and type {beside}"
-                ),
-            };
-            // The format stage's key is in the first other keyslot M
-            // (luks's `format_slot`, `other_keyslots`; the plan-level test
-            // `a_key_slot_refusal_names_the_format_stage_keyslot` ties the
-            // two).  That boot stage, with --key-file, removes a
-            // temporary key there once FILE's key is shown to open keyslot
-            // N, but only while the run still has the key's file
-            // (`Kept::Given`'s last field: a reboot clears it).  Else the
-            // key stays, and is removed by number with FILE's key, which
-            // luksKillSlot asks for and the boot stage has just shown
-            // opens keyslot N, so M is never the last keyslot that opens
-            // UNDER.  A format stage's own --key-file in M stays, as it
-            // does after any boot stage: the stages are run apart, and a
-            // boot stage without --key-file (`Kept::Temp`, `Kept::TempOr`)
-            // may follow a format stage with one, whose key M then holds.
-            // So the advice holds for each kind alike only if the format
-            // stage had no --key-file.
-            let m = crate::load::commands::other_keyslots(n).next().unwrap_or_default();
-            let left = format!(
-                "; if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot {m} while this run still has the key, else (a reboot since) the key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {under} {m})"
-            );
-            format!(
-                "To go on, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; else put a key you have in keyslot {n} (cryptsetup luksAddKey --key-slot={n} --key-file=OLD {under} FILE, OLD: {old}; starting again from the format stage leaves keyslot {n} free for {k} again) and run the boot stage again with --key-file {open_as}=FILE: it then adds no keyslot of {k}, which stays as restored, and the restored boot opens {under} with FILE's key in keyslot {n}{left}"
-            )
-        }
-        None if linked => {
-            let again = match kept {
-                Kept::Given(..) => {
-                    "run the boot stage again with the format stage's --key-file, if it had one; else "
-                }
-                _ => "",
-            };
-            format!(
-                "To go on, {again}start again from the format stage with --key-file {open_as}=FILE, and the same at the boot stage (FILE: the key the source read at boot, or a passphrase): that boot stage adds no keyslot of {k}, which stays as restored, and {open_as} opens with FILE's key; or, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again"
-            )
-        }
-        _ => format!(
-            "To go on, put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
+        Kept::Given(_, Some(n), _) => format!(
+            "Nor does --key-file's key open keyslot {n} of {under}, the only keyslot the restored boot tries (crypttab's key-slot={n}): the format stage left it free for {k} and made {under} with another key in another keyslot, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
+        ),
+        Kept::Given(_, None, _) => format!(
+            "Nor does --key-file's key open {under}: the format stage made it with another key, its own --key-file's, else a temporary key (kept, {also}). No keyslot was changed."
         ),
     };
-    format!("{start} {opens} {go_on}")
+    let (Kept::Temp(pin) | Kept::TempOr(_, pin) | Kept::Given(_, pin, _)) = kept;
+    let go_on = match pin {
+        _ if !linked => format!(
+            "put {k} back in the restored tree as the source had it (the backup may not hold it), and run the boot stage again"
+        ),
+        Some(n) => key_in_keyslot(n, k, open_as, under, kept),
+        None => {
+            let again = if matches!(kept, Kept::Given(..)) {
+                "run the boot stage again with the format stage's --key-file, if it had one; else "
+            } else {
+                ""
+            };
+            format!(
+                "{again}start again from the format stage with --key-file {open_as}=FILE, and the same at the boot stage (FILE: the key the source read at boot, or a passphrase): that boot stage adds no keyslot of {k}, which stays as restored, and {open_as} opens with FILE's key; or, if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again"
+            )
+        }
+    };
+    format!(
+        "{open_as}: no keyslot of the restored key file {k}: bko-holt key-path refused it (above). {opens} To go on, {go_on}"
+    )
 }
 
-/// The text a key step prints when its `key-path` call fails other than by
-/// refusing (exit status after it): no bko-holt found, most likely.
+/// How to go on after a link's refusal when crypttab's `key-slot=` names
+/// keyslot N: the key the restored boot opens UNDER with must be in N, and a
+/// format stage, which sees no link, leaves N free for K again
+/// (`file_added`) whatever its --key-file.  Starting again from there can't
+/// help, so the key goes in N by hand, with a key that opens UNDER now (OLD).
+fn key_in_keyslot(n: u64, k: &str, open_as: &str, under: &str, kept: Kept<'_>) -> String {
+    // autorewritten
+    let old = match kept {
+        Kept::Given(..) => "the format stage's --key-file, else the temporary key".to_string(),
+        Kept::Temp(_) => "the temporary key".to_string(),
+        Kept::TempOr(beside, _) => format!(
+            "the temporary key while this run has it, else leave --key-file=OLD out and type {beside}"
+        ),
+    };
+    // The format stage's key is in the first other keyslot M (luks's
+    // `format_slot`, `other_keyslots`; the plan-level test
+    // `a_key_slot_refusal_names_the_format_stage_keyslot` ties the two).
+    // If that is a temporary key, the boot stage with --key-file removes it
+    // once FILE's key is shown to open keyslot N, but only while the run
+    // still has the key's file (`Kept::Given`'s last field), which a reboot
+    // clears.  After one it is removed by number: luksKillSlot asks for
+    // another key, FILE's, which the boot stage has just shown opens N, so M
+    // is never the last keyslot that opens UNDER.
+    // If it is the format stage's own --key-file, it stays, as after any
+    // boot stage.  The stages are run apart, so a boot stage without
+    // --key-file (`Kept::Temp`, `Kept::TempOr`) may follow such a format
+    // stage too: hence the "if", whatever is KEPT.
+    let m = crate::load::commands::other_keyslots(n)
+        .next()
+        .unwrap_or_default();
+    format!(
+        "if the backup lacks the file the link leads to (on a filesystem the restore brings back), put that file back in the restored tree as the source had it and run the boot stage again; else put a key you have in keyslot {n} (cryptsetup luksAddKey --key-slot={n} --key-file=OLD {under} FILE, OLD: {old}; starting again from the format stage leaves keyslot {n} free for {k} again) and run the boot stage again with --key-file {open_as}=FILE: it then adds no keyslot of {k}, which stays as restored, and the restored boot opens {under} with FILE's key in keyslot {n}; if the format stage had no --key-file, that boot stage also removes its temporary key from keyslot {m} while this run still has the key, else (a reboot since) the key stays in keyslot {m}: remove it then (cryptsetup luksKillSlot --key-file=FILE {under} {m})"
+    )
+}
+
+/// The text a key step prints, its exit status after it, when its `key-path`
+/// call fails other than by refusing: no bko-holt found, most likely.
 fn call_failed(open_as: &str) -> String {
     format!(
         "{open_as}: bko-holt key-path (BKO_HOLT, else the bko-holt on PATH) could not be run, so no keyslot was changed; exit status"

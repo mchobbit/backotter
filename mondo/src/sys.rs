@@ -500,12 +500,14 @@ pub fn chmod(dir: &File, name: &[u8], mode: u32) -> io::Result<()> {
 ///
 /// What the file system gives.
 pub fn set_times(dir: &File, name: &[u8], atime: Time, mtime: Time) -> io::Result<()> {
+    // autorewritten
     let name = component(name)?;
+    let times = [atime, mtime];
     // Two numbers past the last nanosecond mean "now" and "leave it".
-    if atime.nsec >= 1_000_000_000 || mtime.nsec >= 1_000_000_000 {
+    if times.iter().any(|t| t.nsec >= 1_000_000_000) {
         return Err(invalid());
     }
-    let times = [atime, mtime].map(|t| Timespec {
+    let times = times.map(|t| Timespec {
         sec: t.sec,
         nsec: t.nsec.into(),
     });
@@ -518,11 +520,13 @@ pub fn set_times(dir: &File, name: &[u8], atime: Time, mtime: Time) -> io::Resul
 /// NAME in DIR for the calls that take only a path: DIR by its number, so
 /// nothing on the way is looked up again.
 fn by_number(dir: &File, name: &[u8]) -> io::Result<CString> {
-    let mut path = format!("/proc/self/fd/{}/", dir.as_raw_fd()).into_bytes();
-    path.extend_from_slice(component(name)?.as_bytes());
-    c(&path)
+    let dir = format!("/proc/self/fd/{}/", dir.as_raw_fd());
+    let name = component(name)?;
+    c(&[dir.as_bytes(), name.as_bytes()].concat())
 }
 
+/// NAME's attribute ATTR gets this value, whether or not it had one.
+///
 /// # Errors
 ///
 /// What the file system gives.
@@ -534,15 +538,20 @@ pub fn set_xattr(dir: &File, name: &[u8], attr: &[u8], value: &[u8]) -> io::Resu
     done(unsafe { lsetxattr(path.as_ptr(), attr.as_ptr(), data, len, 0) })
 }
 
+/// The value of NAME's attribute ATTR; `None` where it isn't there, or the
+/// file system has no room for any.
+///
 /// # Errors
 ///
-/// `None` is an attribute that isn't there, or that the file system has no
-/// room for at all.
+/// What the file system gives.
 pub fn get_xattr(dir: &File, name: &[u8], attr: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let (path, attr) = (by_number(dir, name)?, c(attr)?);
-    // SAFETY: both strings end in a NUL and outlive the call; `whole` gives
-    // it a buffer of that length.
-    whole(&|out, len| unsafe { lgetxattr(path.as_ptr(), attr.as_ptr(), out, len) })
+    read_whole(|buf| {
+        let (out, len) = room_in(buf);
+        // SAFETY: both strings end in a NUL, OUT has room for LEN bytes, and
+        // all of them outlive the call.
+        unsafe { lgetxattr(path.as_ptr(), attr.as_ptr(), out, len) }
+    })
 }
 
 /// The names of an object's attributes; none where the file system has no
@@ -552,50 +561,61 @@ pub fn get_xattr(dir: &File, name: &[u8], attr: &[u8]) -> io::Result<Option<Vec<
 ///
 /// What the file system gives.
 pub fn list_xattrs(dir: &File, name: &[u8]) -> io::Result<Vec<Vec<u8>>> {
+    // autorewritten
     let path = by_number(dir, name)?;
-    // SAFETY: PATH ends in a NUL and outlives the call; `whole` gives it a
-    // buffer of that length.
-    let list = whole(&|out, len| unsafe { llistxattr(path.as_ptr(), out.cast(), len) })?;
+    let list = read_whole(|buf| {
+        let (out, len) = room_in(buf);
+        // SAFETY: PATH ends in a NUL, OUT has room for LEN bytes, and both
+        // outlive the call.
+        unsafe { llistxattr(path.as_ptr(), out.cast(), len) }
+    })?;
     let list = list.unwrap_or_default();
     let names = list.split(|&b| b == 0).filter(|n| !n.is_empty());
     Ok(names.map(<[u8]>::to_vec).collect())
 }
 
-/// All that CALL has to give.  It's handed a buffer and its length, no
-/// buffer with 0, and returns how much there is or -1.
-fn whole(call: &dyn Fn(*mut c_void, usize) -> isize) -> io::Result<Option<Vec<u8>>> {
-    let mut buf: Vec<u8> = Vec::new();
+/// BUF as the two calls above take it: null for an empty one, which asks for
+/// the length alone.
+fn room_in(buf: &mut [u8]) -> (*mut c_void, usize) {
+    if buf.is_empty() {
+        (null_mut(), 0)
+    } else {
+        (buf.as_mut_ptr().cast(), buf.len())
+    }
+}
+
+/// All that CALL has to give; `None` where there's nothing to ask for.  CALL
+/// writes into the buffer it's handed, and returns how much there is, or -1.
+fn read_whole(call: impl Fn(&mut [u8]) -> isize) -> io::Result<Option<Vec<u8>>> {
+    // autorewritten
+    let mut buf = Vec::new();
     // The length first, then the value: longer by then only if something
     // else writes it, so a few tries do.
     for _ in 0..8 {
-        let out = if buf.is_empty() {
-            null_mut()
-        } else {
-            buf.as_mut_ptr().cast()
-        };
-        let Ok(n) = usize::try_from(call(out, buf.len())) else {
-            let e = io::Error::last_os_error();
-            match e.raw_os_error() {
-                Some(ENODATA | EOPNOTSUPP) => return Ok(None),
-                Some(ERANGE) => {
-                    buf.clear();
-                    continue;
-                }
-                _ => return Err(e),
+        match usize::try_from(call(&mut buf)) {
+            Ok(n) if n <= buf.len() => {
+                buf.truncate(n);
+                return Ok(Some(buf));
             }
-        };
-        if n <= buf.len() {
-            buf.truncate(n);
-            return Ok(Some(buf));
+            Ok(n) => buf = vec![0; n], // the kernel's own limit is 64 KiB
+            Err(_) => {
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(ENODATA | EOPNOTSUPP) => return Ok(None),
+                    Some(ERANGE) => buf.clear(), // longer now: its length again
+                    _ => return Err(e),
+                }
+            }
         }
-        buf = vec![0; n]; // the kernel's own limit is 64 KiB
     }
     Err(io::Error::from_raw_os_error(ERANGE))
 }
 
+/// Takes the attribute ATTR from NAME.
+///
 /// # Errors
 ///
-/// What the file system gives.
+/// What the file system gives; `ENODATA` if it isn't there.
 pub fn remove_xattr(dir: &File, name: &[u8], attr: &[u8]) -> io::Result<()> {
     let (path, attr) = (by_number(dir, name)?, c(attr)?);
     // SAFETY: both strings end in a NUL and outlive the call.

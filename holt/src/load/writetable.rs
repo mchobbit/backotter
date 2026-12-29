@@ -105,14 +105,7 @@ pub(crate) fn chs_still(old: u64, new: u64) -> bool {
 
 /// A GPT's protective MBR's four entries, bytes 446..510 of sector 0, as
 /// the dump's `protective_mbr.entries` record them (a hybrid MBR's too:
-/// audit cmds-4, fit-1).  Each entry goes in its own slot (`number`, 1-4;
-/// one without a number takes the first free slot, in the dump's order),
-/// with its type, active flag, start, length and CHS bytes (`chs_start`,
-/// `chs_end`; where the dump has none, an older dump's or an entry
-/// `--fit-largest` moved, computed as fdisk does).  On a device of another
-/// size than the source's (`total` sectors, not `src_total`), an 0xEE entry
-/// that reached the source's end reaches the device's (as sfdisk makes it,
-/// up to 2^32 - 1 sectors), its CHS end along with it.
+/// audit cmds-4, fit-1).
 pub(crate) struct PmbrArea {
     pub bytes: [u8; 64],
     /// The entries left out, as said to the user: a logical or extended
@@ -121,78 +114,79 @@ pub(crate) struct PmbrArea {
     pub left_out: Vec<String>,
 }
 
+/// The area for a device of TOTAL sectors, from the ENTRIES of a source of
+/// SRC_TOTAL.  Those with a number (1-4) go first, each in its own slot, so
+/// that one without doesn't take a slot another names; then the rest take
+/// the slots left free, in the dump's order.
 pub(crate) fn pmbr_area(entries: &[Value], src_total: u64, total: u64) -> PmbrArea {
-    let mut bytes = [0u8; 64];
-    let mut used = [false; 4];
+    // autorewritten
+    let mut slots: [Option<&Value>; 4] = [None; 4];
     let mut left_out = Vec::new();
-    let mut placed: Vec<(usize, &Value)> = Vec::new();
-    // Numbered entries first, so one without a number takes a slot none of
-    // them names.
-    for e in entries.iter().filter(|e| u(e, "number").is_some()) {
-        let n = u(e, "number").unwrap_or(0);
-        let ty = s(e, "type").unwrap_or_else(|| "?".into());
-        let logical = e.get("logical").and_then(Value::as_bool) == Some(true);
-        let extended = e.get("extended").and_then(Value::as_bool) == Some(true)
-            || mbr_type(&ty).is_some_and(crate::parttable::is_extended);
-        if logical || extended {
-            left_out.push(format!(
-                "entry {n} (type {ty}, {})",
-                if logical { "a logical partition" } else { "an extended partition" }
-            ));
+    let type_of = |e: &Value| s(e, "type").unwrap_or_else(|| "?".into());
+    for e in entries {
+        let Some(n) = u(e, "number") else { continue };
+        let ty = type_of(e);
+        if e.get_bool("logical") == Some(true) {
+            left_out.push(format!("entry {n} (type {ty}, a logical partition)"));
             continue;
         }
-        match usize::try_from(n).ok().filter(|n| (1..=4).contains(n)) {
-            Some(i) if !used[i - 1] => {
-                used[i - 1] = true;
-                placed.push((i - 1, e));
-            }
+        if e.get_bool("extended") == Some(true)
+            || mbr_type(&ty).is_some_and(crate::parttable::is_extended)
+        {
+            left_out.push(format!("entry {n} (type {ty}, an extended partition)"));
+            continue;
+        }
+        match (1..).zip(&mut slots).find(|(number, _)| *number == n) {
+            Some((_, slot)) if slot.is_none() => *slot = Some(e),
             Some(_) => left_out.push(format!("a second entry {n} (type {ty})")),
             None => left_out.push(format!("entry {n} (type {ty}), past the MBR's four")),
         }
     }
     for e in entries.iter().filter(|e| u(e, "number").is_none()) {
-        match used.iter().position(|x| !x) {
-            Some(i) => {
-                used[i] = true;
-                placed.push((i, e));
-            }
-            None => left_out.push(format!(
-                "an entry of type {} with no room left",
-                s(e, "type").unwrap_or_else(|| "?".into())
-            )),
+        match slots.iter_mut().find(|slot| slot.is_none()) {
+            Some(slot) => *slot = Some(e),
+            None => left_out.push(format!("an entry of type {} with no room left", type_of(e))),
         }
     }
-    for (i, e) in placed {
-        let ty = s(e, "type").and_then(|t| mbr_type(&t)).unwrap_or(0xee);
-        let start = u(e, "start_lba").unwrap_or(1);
-        let mut len = u(e, "sectors").unwrap_or(total.saturating_sub(1));
-        let mut chs_end = chs_bytes(e, "chs_end");
-        if ty == 0xee && total != src_total && start.saturating_add(len) >= src_total.min(1 << 32)
-        {
-            let last = |n: u64| start.saturating_add(n.saturating_sub(1));
-            let old_end = last(len);
-            len = total.saturating_sub(start).min(u64::from(u32::MAX));
-            // Past CHS's reach on both disks: the source's own bytes for it.
-            if !chs_still(old_end, last(len)) {
-                chs_end = None;
-            }
-        }
-        let slot = &mut bytes[16 * i..16 * i + 16];
-        mbr_entry(
-            slot,
-            e.get("bootable").and_then(Value::as_bool) == Some(true),
-            ty,
-            start,
-            len,
-        );
-        if let Some(c) = chs_bytes(e, "chs_start") {
-            slot[1..4].copy_from_slice(&c);
-        }
-        if let Some(c) = chs_end {
-            slot[5..8].copy_from_slice(&c);
+    let mut bytes = [0u8; 64];
+    for (out, slot) in bytes.chunks_exact_mut(16).zip(slots) {
+        if let Some(e) = slot {
+            pmbr_entry(out, e, src_total, total);
         }
     }
     PmbrArea { bytes, left_out }
+}
+
+/// Entry E's 16 bytes: its type, active flag, start, length and CHS bytes
+/// (`chs_start`, `chs_end`; where the dump has none, an older dump's or an
+/// entry `--fit-largest` moved, computed as fdisk does).  On a device of
+/// another size than the source's, an 0xEE entry that reached the source's
+/// end reaches the device's (as sfdisk makes it, up to 2^32 - 1 sectors),
+/// its CHS end along with it.
+fn pmbr_entry(out: &mut [u8], e: &Value, src_total: u64, total: u64) {
+    // autorewritten
+    let ty = s(e, "type").and_then(|t| mbr_type(&t)).unwrap_or(0xee);
+    let start = u(e, "start_lba").unwrap_or(1);
+    let mut len = u(e, "sectors").unwrap_or(total.saturating_sub(1));
+    let mut chs_end = chs_bytes(e, "chs_end");
+    let reached_end = start.saturating_add(len) >= src_total.min(1 << 32);
+    if ty == 0xee && total != src_total && reached_end {
+        let last = |len: u64| start.saturating_add(len.saturating_sub(1));
+        let old_last = last(len);
+        len = total.saturating_sub(start).min(u64::from(u32::MAX));
+        // Past CHS's reach on both disks: the source's own bytes for it.
+        if !chs_still(old_last, last(len)) {
+            chs_end = None;
+        }
+    }
+    let boot = e.get_bool("bootable") == Some(true);
+    mbr_entry(out, boot, ty, start, len);
+    if let Some(c) = chs_bytes(e, "chs_start") {
+        out[1..4].copy_from_slice(&c);
+    }
+    if let Some(c) = chs_end {
+        out[5..8].copy_from_slice(&c);
+    }
 }
 
 /// A GPT's last usable LBA on a target of TOTAL sectors bigger than the

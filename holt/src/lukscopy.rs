@@ -649,27 +649,310 @@ fn entry_options(e: &Value) -> impl Iterator<Item = &str> {
     e.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
 }
 
-/// What the header at NODE is like for a warning: what `Header::new` found
-/// already, or as the disk has it, or, where that can't be read whole and
-/// shows no copy, as the page cache does.  None: it can't be opened.  Kept,
-/// for the next warning.
-fn look(sys: &Sys, node: &str) -> Option<Seen> {
-    if let Some(l) = sys.luks_looks.borrow().get(node) {
-        return l.shown.clone();
+/// A warning for each LUKS2 container of SECTIONS (the dump's disks, md and
+/// dm devices) with one copy of its header damaged or out of date: nothing
+/// else says so while cryptsetup reads the other, and the next damage may
+/// be to that one.  And for each device that may be such a container, though
+/// the dump doesn't know it for one (`Suspect::unrecognised`).
+///
+/// `in_use`: the kernel names of what is mounted, swapped on, or fstab's or
+/// crypttab's for something else.  `elsewhere`: the mappings whose header is
+/// kept elsewhere, with it (`header_elsewhere`).
+pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str], elsewhere: &[(String, String)]) {
+    // autorewritten
+    if !sys.privileged {
+        return;
     }
-    let p = sys.p(node);
-    let disk = FileSource::open_direct(&p).ok().map(|s| read(&s));
-    let bad = disk.as_ref().and_then(|s| s.bad.first()).map(|&at| at as u64);
-    let shown = either(disk, || {
-        let cached = || Plain::open(&p);
-        if bad.is_some_and(|at| !has(&cached, at)) {
+    let devices = || sections.iter().copied().flatten();
+    let dm = devices().filter(|d| d.get("dm").is_some()).collect();
+    let dump = Dump { dm, in_use, elsewhere };
+    for d in devices().flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"]))) {
+        match dump.suspect(sys, d).and_then(|s| s.warning()) {
+            Some(Warning::Plain(text)) => sys.warn(text),
+            Some(Warning::Refused(text)) => sys.warn_refused(text, None),
+            None => {}
+        }
+    }
+}
+
+enum Warning {
+    Plain(String),
+    /// Load refuses the dump for it (`Sys::warn_refused`).
+    Refused(String),
+}
+
+/// What the warnings need of the whole dump (`warn_bad_copies`).
+struct Dump<'a> {
+    dm: Vec<&'a Value>,
+    in_use: &'a [&'a str],
+    elsewhere: &'a [(String, String)],
+}
+
+impl<'a> Dump<'a> {
+    /// The device D, its header read from the disk here, if it wasn't before
+    /// (`look`); None for one that is no container as far as can be told, and
+    /// isn't read.
+    ///
+    /// A device nothing is recognised on is looked at too: a first copy
+    /// without its magic is a LUKS container only by the second.  But not
+    /// when something holds the device or uses it, unless that is an open
+    /// LUKS mapping.
+    fn suspect(&self, sys: &Sys, d: &'a Value) -> Option<Suspect<'a>> {
+        // autorewritten
+        let name = d.get_str("name").unwrap_or_default();
+        let content = d.str_at(&["content", "type"]);
+        let recognised = content == Some("crypto_LUKS");
+        let table = d.get("partition_table").is_some_and(|t| !t.is_null());
+        let other = content.or(table.then_some("a partition table")).filter(|_| !recognised);
+        let held = holders_of(d).next().is_some();
+        let open = self.open_on(d);
+        if !recognised && open.mappings.is_empty() && (other.is_some() || held || self.in_use.contains(&name)) {
             return None;
         }
-        cached().ok().map(|s| read(&s))
-    });
-    let l = Looked { shown: shown.clone(), copies: state(shown.as_ref()), no_copy: None, cached_only: false };
-    sys.luks_looks.borrow_mut().insert(node.to_string(), l);
-    shown
+        let node = d.get_str("path").map_or_else(|| format!("/dev/{name}"), str::to_string);
+        Some(Suspect {
+            called: crate::load::unrecognised::called(d, name),
+            seen: look(sys, &node),
+            node,
+            recognised,
+            other,
+            held,
+            kept: open.mappings.iter().find_map(|m| self.header_kept(m)),
+            open,
+            json_error: d.at(&["content", "json_error"]).is_some(),
+        })
+    }
+
+    /// What is open on D, through what cryptsetup puts between.
+    fn open_on(&self, d: &'a Value) -> OpenOn<'a> {
+        // autorewritten
+        let mut open = OpenOn { mappings: Vec::new(), integrity: false };
+        let mut under = if between(d) { Vec::new() } else { vec![d] };
+        // (At most so many layers, were the dump's holders to go round.)
+        for _ in 0..4 {
+            let on: Vec<&Value> = under.iter().flat_map(|d| holders_of(d)).filter_map(|n| self.dm_device(n)).collect();
+            open.mappings.extend(on.iter().filter(|m| mapping_type(m).is_some_and(|c| c.starts_with("LUKS"))));
+            under = on.into_iter().filter(|d| between(d)).collect();
+            open.integrity |= under.iter().any(|d| dm_integrity(d));
+        }
+        open
+    }
+
+    fn dm_device(&self, name: &str) -> Option<&'a Value> {
+        self.dm.iter().copied().find(|d| d.get_str("name") == Some(name))
+    }
+
+    /// The name and header of MAPPING, when that is kept elsewhere.
+    fn header_kept(&self, mapping: &Value) -> Option<&'a (String, String)> {
+        let dm_name = mapping.str_at(&["dm", "dm_name"])?;
+        self.elsewhere.iter().find(|(n, _)| n == dm_name || crate::sys::dm_escaped(n) == dm_name)
+    }
+}
+
+/// The kernel names of what is on D.
+fn holders_of(d: &Value) -> impl Iterator<Item = &str> {
+    d.arr_at(&["holders"]).iter().filter_map(Value::as_str)
+}
+
+fn mapping_type(d: &Value) -> Option<&str> {
+    d.str_at(&["dm", "crypt_type"])
+}
+
+/// What is open on a device.
+struct OpenOn<'a> {
+    /// The LUKS mappings.
+    mappings: Vec<&'a Value>,
+    /// One is on a dm-integrity device that cryptsetup put between.
+    integrity: bool,
+}
+
+/// A device that is a LUKS container, or may be one.
+struct Suspect<'a> {
+    /// What messages call it.
+    called: String,
+    node: String,
+    /// The dump knows it for a LUKS container.
+    recognised: bool,
+    /// What else its start is taken for.
+    other: Option<&'a str>,
+    /// Something is on it, whatever that is.
+    held: bool,
+    open: OpenOn<'a>,
+    /// The mapping on it whose header is kept elsewhere, and that header.
+    kept: Option<&'a (String, String)>,
+    /// None: it can't be opened.
+    seen: Option<Seen>,
+    /// The dump says that the header's metadata can't be read.
+    json_error: bool,
+}
+
+/// What may have happened to a copy that the disk can read.
+const FAILING_OR_WRITTEN: &str = "the disk may be failing, or something wrote there";
+
+impl Suspect<'_> {
+    fn warning(&self) -> Option<Warning> {
+        if self.recognised { self.known_container().map(Warning::Plain) } else { self.unrecognised() }
+    }
+
+    /// The first byte the disk couldn't read.
+    fn first_bad_byte(&self) -> Option<usize> {
+        self.seen.as_ref()?.bad.first().copied()
+    }
+
+    /// The first byte the disk couldn't read, when a read error is what is
+    /// wrong with one of the copies.
+    fn unreadable_at(&self) -> Option<usize> {
+        match state(self.seen.as_ref()) {
+            Copies::Bad(_, "unreadable") => self.first_bad_byte(),
+            _ => None,
+        }
+    }
+
+    /// The warning for a container the dump knows.
+    fn known_container(&self) -> Option<String> {
+        // autorewritten
+        let n = &self.called;
+        match self.seen.as_ref()?.copies {
+            Copies::Whole => None,
+            Copies::Unknown => self.neither_whole(),
+            Copies::Bad(which, what) => Some(match self.unreadable_at() {
+                Some(at) => {
+                    let error = read_error(&self.node, at, !self.open.mappings.is_empty());
+                    format!("{n}: the {which} copy of its LUKS2 header can't be read: {error}")
+                }
+                None => self.one_damaged(which, what),
+            }),
+        }
+    }
+
+    fn one_damaged(&self, which: &str, what: &str) -> String {
+        // autorewritten
+        let (n, node) = (&self.called, &self.node);
+        let then = if which == "first" {
+            ", and dump and back up again after that, as this dump's record of the container is from the first copy"
+        } else {
+            ""
+        };
+        format!(
+            "{n}: the {which} copy of its LUKS2 header is {what} (cryptsetup uses the other one): {FAILING_OR_WRITTEN}. bko-holt leaves it as it is. First be sure that {node} is still that container and not something else now: its open mapping proves it (`lsblk {node}` shows it). Then a cryptsetup command that reads the header as root, such as `cryptsetup luksDump {node}`, writes that copy anew from the other one{then}"
+        )
+    }
+
+    fn neither_whole(&self) -> Option<String> {
+        // autorewritten
+        let (n, node) = (&self.called, &self.node);
+        let why = self.first_bad_byte().map_or_else(
+            || FAILING_OR_WRITTEN.to_string(),
+            |at| format!("the disk has a read error there, at byte {at}, and is failing"),
+        );
+        let neither = format!("{n}: neither copy of its LUKS2 header is whole: {why}");
+        if !self.open.mappings.is_empty() && self.kept.is_none() {
+            return Some(format!(
+                "{neither}. Its mapping is open: keep it open and don't reboot, as it won't open again without a backup of its header. Copy its data to another disk first, then what can still be read of the header (the start of {node}), before anything is tried on it"
+            ));
+        }
+        // (Metadata that can't be read has its own warning, which says it.)
+        (!self.held && !self.json_error).then(|| format!(
+            "{neither}. It isn't open, and may not open again without a backup of its header: copy what can still be read of it (the start of {node}) to another disk before anything is tried on it"
+        ))
+    }
+
+    /// The warning for a device the dump doesn't know for a container.  An
+    /// open LUKS mapping on it is always said: load can't make what that sits
+    /// on, and refuses the dump.
+    fn unrecognised(&self) -> Option<Warning> {
+        match (self.kept, self.open.mappings.first(), state(self.seen.as_ref())) {
+            (Some((mapping, header)), ..) => Some(Warning::Refused(self.kept_elsewhere(mapping, header))),
+            (None, _, Copies::Bad("first", _)) if self.proven() => Some(Warning::Refused(self.first_copy_gone())),
+            (None, Some(mapping), _) => Some(Warning::Refused(self.not_the_mappings(mapping))),
+            (None, None, Copies::Bad(..)) => Some(Warning::Plain(self.perhaps_a_leftover())),
+            (None, None, _) => None,
+        }
+    }
+
+    /// Whether the header found is that of the container open on the device:
+    /// only an open LUKS2 mapping with that copy's UUID proves it, whatever
+    /// the device's start is taken for now.
+    fn proven(&self) -> bool {
+        let Some(uuid) = self.seen.as_ref().and_then(|s| s.uuid.as_deref()) else {
+            return false;
+        };
+        self.open.mappings.iter().any(|m| {
+            mapping_type(m) == Some("LUKS2")
+                && m.str_at(&["dm", "luks_uuid"]).is_some_and(|u| u.eq_ignore_ascii_case(uuid))
+        })
+    }
+
+    /// What the dump takes the device for.
+    fn taken(&self) -> String {
+        let n = &self.called;
+        match self.other {
+            Some(other) => format!("takes {n} for something else ({other}, by what is at its start now)"),
+            None => format!("doesn't know {n} for a LUKS container"),
+        }
+    }
+
+    fn kept_elsewhere(&self, mapping: &str, header: &str) -> String {
+        let (n, taken) = (&self.called, self.taken());
+        format!(
+            "{n}: the container on it ({mapping}, open) has its LUKS header elsewhere (header={header}), and this dump {taken}: bko-holt load doesn't make such a container, so it can't restore this dump. The files mounted from it are backed up as usual"
+        )
+    }
+
+    fn first_copy_gone(&self) -> String {
+        // autorewritten
+        let (n, node) = (&self.called, &self.node);
+        let is = format!("its mapping is open, with the second copy's UUID, so {node} is that container");
+        let lost = format!("This dump {}, so bko-holt load can't restore it", self.taken());
+        if let Some(at) = self.unreadable_at() {
+            let error = read_error(node, at, true);
+            return format!("{n}: the first copy of its LUKS2 header can't be read ({is}): {error}. {lost}");
+        }
+        // luksDump refuses a start with another signature, repair doesn't.
+        let how = if self.other.is_some() { "repair" } else { "luksDump" };
+        let never = if self.open.integrity {
+            " (load refuses that one too: the container has dm-integrity, `cryptsetup luksFormat --integrity`, which load doesn't make.)"
+        } else {
+            ""
+        };
+        format!(
+            "{n}: the first copy of its LUKS2 header is gone (cryptsetup uses the second one; {is}): {FAILING_OR_WRITTEN}. {lost}: repair the header (`cryptsetup {how} {node}` as root writes the first copy anew from the second), then dump and back up again.{never} But don't repair it if you open it with a header kept elsewhere (cryptsetup's --header): the copy on {node} is then an old one, and a repair would write over the start of the device"
+        )
+    }
+
+    /// MAPPING is open on the device, and nothing there is known as its header.
+    fn not_the_mappings(&self, mapping: &Value) -> String {
+        // autorewritten
+        let (n, node, taken) = (&self.called, &self.node, self.taken());
+        let by = mapping.get_str("name").unwrap_or_default();
+        let kind = mapping_type(mapping).unwrap_or("LUKS");
+        let why = match (&self.seen, self.first_bad_byte()) {
+            (None, _) => format!("{node} couldn't be opened to look for its header"),
+            (_, Some(at)) => format!("the disk has a read error at its start, at byte {at}, and no whole header of that mapping's could be read"),
+            _ => "no whole header of that mapping's is at its start: it is damaged or written over, both copies of a LUKS2 one, or it is kept elsewhere (cryptsetup's --header)".to_string(),
+        };
+        format!(
+            "{n}: a {kind} mapping ({by}) is open on it, but this dump {taken}, so bko-holt load can't restore this dump: {why}. Keep the mapping open, as it may not open again: copy its data elsewhere first, then what can still be read of the header (the start of {node}), before anything is tried on it"
+        )
+    }
+
+    /// Nothing is open on the device, and nothing recognised.  A second copy
+    /// there is as likely a leftover, of a container the device held before,
+    /// and what is on it now (plain dm-crypt, say) lost under the first copy a
+    /// cryptsetup command writes there: so no word of a repair.
+    fn perhaps_a_leftover(&self) -> String {
+        // autorewritten
+        let (n, node) = (&self.called, &self.node);
+        match self.unreadable_at() {
+            Some(at) => format!(
+                "{n}: the disk has a read error at its start, at byte {at}: it is failing, replace it. Nothing is recognised on {n}, but the second copy of a LUKS2 header is there: it may be a container whose first copy can't be read, or that copy a leftover of one the device held before. As a container: {}. Don't run cryptsetup commands on {node} without that --header: they can overwrite its start",
+                by_header_copy(node)
+            ),
+            None => format!(
+                "{n}: nothing is recognised on it, but an old LUKS2 header copy (the second of a header's two) is there: it may be a leftover of a container the device held before, or the device may be a LUKS2 container whose first copy is gone. Don't run cryptsetup commands on it to find out, luksDump included: they can overwrite the start of the device"
+            ),
+        }
+    }
 }
 
 /// What a read error at AT, in one copy of the header of the container on
@@ -702,175 +985,34 @@ fn by_header_copy(node: &str) -> String {
 pub(crate) fn hands_off(sys: &Sys, node: &str) -> Option<(String, bool)> {
     let s = look(sys, node)?;
     let neither = s.copies == Copies::Unknown;
-    let none = if neither { "neither copy of that header is whole" } else { "" };
-    match s.bad.first() {
-        Some(at) => Some((format!("the disk has a read error in that header, at byte {at}{}{none}", if neither { ", and " } else { "" }), neither)),
-        None => neither.then(|| (none.to_string(), true)),
-    }
+    let error = s.bad.first().map(|at| format!("the disk has a read error in that header, at byte {at}"));
+    let none = neither.then(|| "neither copy of that header is whole".to_string());
+    let why: Vec<String> = error.into_iter().chain(none).collect();
+    (!why.is_empty()).then(|| (why.join(", and "), neither))
 }
 
-/// A warning for each LUKS2 container of SECTIONS (the dump's disks, md and
-/// dm devices) with one copy of its header damaged or out of date: nothing
-/// else says so while cryptsetup reads the other, and the next damage may
-/// be to that one.
-///
-/// A device nothing is recognised on is looked at too: a first copy without
-/// its magic is a LUKS container only by the second.  But there a second
-/// copy is as likely a leftover, of a container the device held before, and
-/// what is on it now (plain dm-crypt, say) lost under the first copy a
-/// cryptsetup command writes there: so no word of a repair, and none at all
-/// when something holds the device or it is one of IN_USE (kernel names:
-/// mounted, swapped on, or fstab's or crypttab's for something else).  Only
-/// an open LUKS2 mapping on it with that copy's UUID proves the container,
-/// whatever its start is taken for now.  Any other open LUKS mapping on a
-/// device not known for a container is said too: load can't make what it
-/// sits on, and refuses the dump (`Sys::warn_refused`).  ELSEWHERE: the
-/// mappings whose header is kept elsewhere, with it (`header_elsewhere`).
-pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str], elsewhere: &[(String, String)]) {
-    if !sys.privileged {
-        return;
+/// What the header at NODE is like for a warning: what `Header::new` found
+/// already, or as the disk has it, or, where that can't be read whole and
+/// shows no copy, as the page cache does.  None: it can't be opened.  Kept,
+/// for the next warning.
+fn look(sys: &Sys, node: &str) -> Option<Seen> {
+    // autorewritten
+    if let Some(l) = sys.luks_looks.borrow().get(node) {
+        return l.shown.clone();
     }
-    let holders = |d: &Value| -> Vec<String> {
-        let list = d.get("holders").and_then(Value::as_array);
-        list.into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
-    };
-    let dm: Vec<&Value> = sections.iter().copied().flatten().filter(|d| d.get("dm").is_some()).collect();
-    let named = |n: &str| dm.iter().copied().find(|d| d.get_str("name") == Some(n));
-    let one = |d: &Value| {
-        let name = d.get_str("name").unwrap_or_default();
-        let kind = d.str_at(&["content", "type"]);
-        let known = kind == Some("crypto_LUKS");
-        let table = d.get("partition_table").is_some_and(|t| !t.is_null());
-        // Its start as something else: for a proven container only.
-        let other = kind.or(table.then_some("a partition table")).filter(|_| !known);
-        let on = holders(d);
-        // The open LUKS mappings on it, through what cryptsetup puts
-        // between.
-        let mut mapped: Vec<&Value> = Vec::new();
-        let mut integrity = false;
-        let mut next = if between(d) { Vec::new() } else { on.clone() };
-        for _ in 0..4 {
-            let held: Vec<&Value> = next.iter().filter_map(|n| named(n)).collect();
-            mapped.extend(held.iter().filter(|h| h.str_at(&["dm", "crypt_type"]).is_some_and(|c| c.starts_with("LUKS"))));
-            integrity |= held.iter().any(|h| between(h) && dm_integrity(h));
-            next = held.iter().filter(|h| between(h)).flat_map(|h| holders(h)).collect();
+    let p = sys.p(node);
+    let disk = FileSource::open_direct(&p).ok().map(|src| read(&src));
+    let bad = disk.as_ref().and_then(|s| s.bad.first()).map(|&at| at as u64);
+    let shown = either(disk, || {
+        let cached = || Plain::open(&p);
+        if bad.is_some_and(|at| !has(&cached, at)) {
+            return None;
         }
-        if !known && mapped.is_empty() && (other.is_some() || !on.is_empty() || in_use.contains(&name)) {
-            return;
-        }
-        let node = d.get_str("path").map_or_else(|| format!("/dev/{name}"), str::to_string);
-        let s = look(sys, &node);
-        let n = crate::load::unrecognised::called(d, name);
-        let copy = match state(s.as_ref()) {
-            Copies::Bad(which, what) => Some((which, what)),
-            _ => None,
-        };
-        let bad = s.as_ref().and_then(|s| s.bad.first());
-        let kept = mapped.iter().find_map(|m| {
-            let dm_name = m.str_at(&["dm", "dm_name"])?;
-            elsewhere
-                .iter()
-                .find(|(n, _)| n == dm_name || crate::sys::dm_escaped(n) == dm_name)
-        });
-        if !known {
-            let uuid = s.as_ref().and_then(|s| s.uuid.as_deref());
-            let proven = uuid.is_some_and(|u| {
-                mapped.iter().any(|m| {
-                    m.str_at(&["dm", "crypt_type"]) == Some("LUKS2")
-                        && m.str_at(&["dm", "luks_uuid"]).is_some_and(|m| m.eq_ignore_ascii_case(u))
-                })
-            });
-            let taken = other.map_or_else(
-                || format!("doesn't know {n} for a LUKS container"),
-                |o| format!("takes {n} for something else ({o}, by what is at its start now)"),
-            );
-            if let Some((mapping, header)) = kept {
-                sys.warn_refused(format!(
-                    "{n}: the container on it ({mapping}, open) has its LUKS header elsewhere (header={header}), and this dump {taken}: bko-holt load doesn't make such a container, so it can't restore this dump. The files mounted from it are backed up as usual"
-                ), None);
-            } else if let (true, Some(("first", what))) = (proven, copy) {
-                // (luksDump refuses a start with another signature, repair
-                // doesn't.)
-                let is = format!("its mapping is open, with the second copy's UUID, so {node} is that container");
-                let lost = format!("This dump {taken}, so bko-holt load can't restore it");
-                if let (Some(&at), "unreadable") = (bad, what) {
-                    let error = read_error(&node, at, true);
-                    sys.warn_refused(format!("{n}: the first copy of its LUKS2 header can't be read ({is}): {error}. {lost}"), None);
-                    return;
-                }
-                let how = if other.is_some() { "repair" } else { "luksDump" };
-                let never = if integrity {
-                    " (load refuses that one too: the container has dm-integrity, `cryptsetup luksFormat --integrity`, which load doesn't make.)"
-                } else {
-                    ""
-                };
-                sys.warn_refused(format!(
-                    "{n}: the first copy of its LUKS2 header is gone (cryptsetup uses the second one; {is}): the disk may be failing, or something wrote there. {lost}: repair the header (`cryptsetup {how} {node}` as root writes the first copy anew from the second), then dump and back up again.{never} But don't repair it if you open it with a header kept elsewhere (cryptsetup's --header): the copy on {node} is then an old one, and a repair would write over the start of the device"
-                ), None);
-            } else if let Some(m) = mapped.first() {
-                let by = m.get_str("name").unwrap_or_default();
-                let kind = m.str_at(&["dm", "crypt_type"]).unwrap_or("LUKS");
-                let why = match (&s, bad) {
-                    (None, _) => format!("{node} couldn't be opened to look for its header"),
-                    (_, Some(at)) => format!("the disk has a read error at its start, at byte {at}, and no whole header of that mapping's could be read"),
-                    _ => "no whole header of that mapping's is at its start: it is damaged or written over, both copies of a LUKS2 one, or it is kept elsewhere (cryptsetup's --header)".to_string(),
-                };
-                sys.warn_refused(format!(
-                    "{n}: a {kind} mapping ({by}) is open on it, but this dump {taken}, so bko-holt load can't restore this dump: {why}. Keep the mapping open, as it may not open again: copy its data elsewhere first, then what can still be read of the header (the start of {node}), before anything is tried on it"
-                ), None);
-            } else if let (Some(&at), Some((_, "unreadable")), true) = (bad, copy, on.is_empty() && other.is_none()) {
-                sys.warn(format!(
-                    "{n}: the disk has a read error at its start, at byte {at}: it is failing, replace it. Nothing is recognised on {n}, but the second copy of a LUKS2 header is there: it may be a container whose first copy can't be read, or that copy a leftover of one the device held before. As a container: {}. Don't run cryptsetup commands on {node} without that --header: they can overwrite its start",
-                    by_header_copy(&node)
-                ));
-            } else if on.is_empty() && other.is_none() && copy.is_some() {
-                sys.warn(format!(
-                    "{n}: nothing is recognised on it, but an old LUKS2 header copy (the second of a header's two) is there: it may be a leftover of a container the device held before, or the device may be a LUKS2 container whose first copy is gone. Don't run cryptsetup commands on it to find out, luksDump included: they can overwrite the start of the device"
-                ));
-            }
-            return;
-        }
-        let Some((which, what)) = copy else {
-            let why = || {
-                bad.map_or_else(
-                    || "the disk may be failing, or something wrote there".to_string(),
-                    |at| format!("the disk has a read error there, at byte {at}, and is failing"),
-                )
-            };
-            if let (Some(Seen { copies: Copies::Unknown, .. }), false, None) = (&s, mapped.is_empty(), kept) {
-                sys.warn(format!(
-                    "{n}: neither copy of its LUKS2 header is whole: {}. Its mapping is open: keep it open and don't reboot, as it won't open again without a backup of its header. Copy its data to another disk first, then what can still be read of the header (the start of {node}), before anything is tried on it",
-                    why()
-                ));
-            } else if let (Some(Seen { copies: Copies::Unknown, .. }), true, None) = (&s, on.is_empty(), d.at(&["content", "json_error"])) {
-                // (Metadata that can't be read has its own, which says it.)
-                sys.warn(format!(
-                    "{n}: neither copy of its LUKS2 header is whole: {}. It isn't open, and may not open again without a backup of its header: copy what can still be read of it (the start of {node}) to another disk before anything is tried on it",
-                    why()
-                ));
-            }
-            return;
-        };
-        if let (Some(&at), "unreadable") = (bad, what) {
-            let error = read_error(&node, at, !mapped.is_empty());
-            sys.warn(format!("{n}: the {which} copy of its LUKS2 header can't be read: {error}"));
-            return;
-        }
-        let then = if which == "first" {
-            ", and dump and back up again after that, as this dump's record of the container is from the first copy"
-        } else {
-            ""
-        };
-        sys.warn(format!(
-            "{n}: the {which} copy of its LUKS2 header is {what} (cryptsetup uses the other one): the disk may be failing, or something wrote there. bko-holt leaves it as it is. First be sure that {node} is still that container and not something else now: its open mapping proves it (`lsblk {node}` shows it). Then a cryptsetup command that reads the header as root, such as `cryptsetup luksDump {node}`, writes that copy anew from the other one{then}"
-        ));
-    };
-    for d in sections.iter().copied().flatten() {
-        one(d);
-        for p in d.get("partitions").and_then(Value::as_array).into_iter().flatten() {
-            one(p);
-        }
-    }
+        Some(read(&cached().ok()?))
+    });
+    let looked = Looked { shown: shown.clone(), copies: state(shown.as_ref()), no_copy: None, cached_only: false };
+    sys.luks_looks.borrow_mut().insert(node.to_string(), looked);
+    shown
 }
 
 /// A device file for a test whose cryptsetup is a `FakeRunner`: a LUKS1

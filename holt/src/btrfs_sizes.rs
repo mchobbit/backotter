@@ -425,16 +425,21 @@ impl<'a> Walk<'a> {
     }
 }
 
+/// The N bytes of B from AT on; None where it ends before.
+fn bytes_at<const N: usize>(b: &[u8], at: usize) -> Option<[u8; N]> {
+    b.get(at..at + N)?.try_into().ok()
+}
+
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+    bytes_at(b, at).map(u16::from_le_bytes)
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+    bytes_at(b, at).map(u32::from_le_bytes)
 }
 
 fn u64_at(b: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+    bytes_at(b, at).map(u64::from_le_bytes)
 }
 
 /// Of a `btrfs_inode_item`.
@@ -459,85 +464,105 @@ fn inode(b: &[u8]) -> Option<Inode> {
 
 /// A `btrfs_dir_item`'s name and inode; None for a subvolume.
 fn dir_entry(b: &[u8]) -> Option<(Vec<u8>, u64)> {
-    let name = usize::from(u16_at(b, 27)?);
-    (*b.get(8)? != ROOT_ITEM).then_some(())?;
-    Some((b.get(30..30 + name)?.to_vec(), u64_at(b, 0)?))
+    if *b.get(8)? == ROOT_ITEM {
+        return None;
+    }
+    let len = usize::from(u16_at(b, 27)?);
+    let name = b.get(30..30 + len)?;
+    Some((name.to_vec(), u64_at(b, 0)?))
+}
+
+/// Of a `btrfs_file_extent_item`: where its data is on the disk, and what of it the
+/// file uses.
+struct Extent {
+    /// Reserved and never written: it reads as zeros.
+    zeros: bool,
+    packed: bool,
+    /// All of it: its address, its size there, and unpacked.
+    start: u64,
+    on_disk: u64,
+    ram: u64,
+    /// The file's part of it, unpacked.
+    skip: u64,
+    len: u64,
+}
+
+impl Extent {
+    /// None for one without blocks of its own: inline, a hole (address 0), or damaged.
+    fn read(b: &[u8]) -> Option<Extent> {
+        // autorewritten
+        const INLINE: u8 = 0;
+        const PREALLOC: u8 = 2;
+        let kind = *b.get(20)?;
+        let start = u64_at(b, 21)?;
+        if kind == INLINE || start == 0 {
+            return None;
+        }
+        Some(Extent {
+            zeros: kind == PREALLOC,
+            packed: *b.get(16)? != 0,
+            start,
+            on_disk: u64_at(b, 29)?,
+            ram: u64_at(b, 8)?,
+            skip: u64_at(b, 37)?,
+            len: u64_at(b, 45)?,
+        })
+    }
+
+    /// What BLOCKS of its blocks hold, and their share of it on the disk.
+    fn bytes(&self, blocks: u64) -> Bytes {
+        // autorewritten
+        let data = blocks * BLOCK;
+        let disk = if self.zeros {
+            // Written as zeros: one block for the 128 KiB of a compressed extent.
+            data / COMPRESSED_BLOCKS
+        } else if self.packed && self.ram > 0 {
+            // (A u128: no product of the two fits a u64 for certain.)
+            let share = u128::from(self.on_disk) * u128::from(data) / u128::from(self.ram);
+            u64::try_from(share).unwrap_or(data).min(data)
+        } else {
+            data
+        };
+        Bytes { data, disk }
+    }
 }
 
 /// The `btrfs_file_extent_item` ITEM of F, at the file's offset AT: into SEEN, what
 /// BEFORE hasn't.
 fn extent(f: &mut File, at: u64, item: &[u8], before: &Seen, seen: &mut Seen) {
-    const INLINE: u8 = 0;
-    const PREALLOC: u8 = 2;
-    let fields = || {
-        Some((
-            u64_at(item, 21)?,
-            u64_at(item, 29)?,
-            u64_at(item, 37)?,
-            u64_at(item, 45)?,
-        ))
-    };
-    let kind = item.get(20).copied().unwrap_or(INLINE);
-    let packed = item.get(16).is_some_and(|&c| c != 0);
-    let ram = u64_at(item, 8).unwrap_or(0);
-    if kind == INLINE {
-        f.solid = false;
-        return;
-    }
-    let Some((start, on_disk, skip, len)) = fields() else {
+    // autorewritten
+    let Some(x) = Extent::read(item) else {
         f.solid = false;
         return;
     };
-    // (Address 0 is a hole.)
-    if start == 0 {
-        f.solid = false;
-        return;
-    }
-    let zeros = kind == PREALLOC;
-    if zeros || at > f.whole_to {
-        f.solid = false;
-    }
-    f.whole_to = f.whole_to.max(at.saturating_add(len));
+    f.solid &= !x.zeros && at <= f.whole_to;
+    f.whole_to = f.whole_to.max(at.saturating_add(x.len));
     // Up to the file's size: what is past it is no data of it.
-    let len = len.min(f.size.saturating_sub(at));
+    let len = x.len.min(f.size.saturating_sub(at));
     if len == 0 {
         return;
     }
-    (at, start, skip, len, packed).hash(&mut f.list);
+    (at, x.start, x.skip, len, x.packed).hash(&mut f.list);
     let blocks = len.div_ceil(BLOCK);
-    let bytes = |blocks: u64| {
-        let data = blocks * BLOCK;
-        let disk = if zeros {
-            // One block for the 128 KiB of a compressed extent.
-            data / COMPRESSED_BLOCKS
-        } else if packed && ram > 0 {
-            // (A u128: no product of the two fits a u64 for certain.)
-            let d = u128::from(on_disk) * u128::from(data) / u128::from(ram);
-            u64::try_from(d).unwrap_or(data).min(data)
-        } else {
-            data
-        };
-        Bytes { data, disk }
-    };
-    f.full.add(bytes(blocks));
-    let new = if packed {
+    f.full.add(x.bytes(blocks));
+    let new = if x.packed {
         // Seen as a whole: which part of one is on which block of the disk
         // nobody can say.
-        let new = seen.mark(start / BLOCK, on_disk.div_ceil(BLOCK), before);
+        let new = seen.mark(x.start / BLOCK, x.on_disk.div_ceil(BLOCK), before);
         if new > 0 { blocks } else { 0 }
     } else {
-        seen.mark((start.saturating_add(skip)) / BLOCK, blocks, before)
+        seen.mark(x.start.saturating_add(x.skip) / BLOCK, blocks, before)
     };
-    f.adds.add(bytes(new));
+    f.adds.add(x.bytes(new));
 }
 
 /// The end of a file of S: what it adds to HELD; and to FILES, if S is a source
 /// there, walked at AT.
 fn end(f: Option<File>, s: &Subject, at: Option<u32>, files: &mut Files, held: &mut Held) {
-    let Some(f) = f else { return };
-    if f.full.data == 0 {
+    // autorewritten
+    let Some(f) = f.filter(|f| f.full.data > 0) else {
         return;
-    }
+    };
     held.full.add(f.full);
     held.adds.add(f.adds);
     let list = f.list.finish();
@@ -547,7 +572,8 @@ fn end(f: Option<File>, s: &Subject, at: Option<u32>, files: &mut Files, held: &
     if let Some(at) = at {
         files.add(s, at, f.inode, list);
     }
-    if s.live && f.solid && f.whole_to >= f.size && f.size > SURE_FROM {
+    let whole = f.solid && f.whole_to >= f.size;
+    if s.live && whole && f.size > SURE_FROM {
         // The last block isn't whole.
         let over = f.size.next_multiple_of(BLOCK) - f.size;
         held.sure += f.full.data.saturating_sub(over);

@@ -231,15 +231,12 @@ fn ends_in_digit(disk: &str) -> bool {
 ///
 /// A disk that is needed and can't be made as it was.
 pub(super) fn plan(work: &mut Work<'_>, groups: &[Group<'_>]) -> Result<(), Refusal> {
-    let facts = work.facts;
-    let (list, fault) = match &facts.fdisk {
-        Found::Here(d) => (&d[..], None),
-        Found::Absent | Found::Bad(Bad::Unreadable { .. }) => (&[][..], None),
-        Found::Bad(Bad::NotUnderstood(n)) => (&[][..], Some(n)),
+    // autorewritten
+    let list: &[fdisk::Disk] = match &work.facts.fdisk {
+        Found::Here(list) => list,
+        Found::Bad(Bad::NotUnderstood(n)) => return Err(n.clone().into()),
+        Found::Absent | Found::Bad(Bad::Unreadable { .. }) => &[],
     };
-    if let Some(n) = fault {
-        return Err(n.clone().into());
-    }
     let boot = starts(work, groups, list);
     let used = which(work, groups, list, boot.name.as_deref())?;
     if used.is_empty() {
@@ -275,66 +272,71 @@ pub(super) struct Starts {
 }
 
 fn starts(work: &Work<'_>, groups: &[Group<'_>], list: &[fdisk::Disk]) -> Starts {
-    let facts = work.facts;
-    let mut out = Starts {
-        recorded: recorded_boot_disk(facts, list),
-        ..Starts::default()
-    };
-    if work.uefi {
-        return out;
-    }
-    out.name.clone_from(&out.recorded);
-    if let Some(given) = work.asked.get("boot.disk") {
+    // autorewritten
+    let recorded = recorded_boot_disk(work.facts, list);
+    let (name, other) = if work.uefi {
+        (None, None)
+    } else if let Some(given) = work.asked.get("boot.disk") {
         // One without a table can't be made.
         let table = block(list, given).is_none_or(|d| d.table.is_some());
-        out.name = table.then(|| given.into());
-        return out;
-    }
-    // Mondo takes the first disk with GRUB in its MBR, which may be left over
-    // from another system.
-    let holds = boot_disks(facts, groups);
-    let Some(r) = out.recorded.clone().filter(|r| !holds.contains(r)) else {
-        return out;
+        (table.then(|| given.into()), None)
+    } else {
+        // Mondo takes the first disk with GRUB in its MBR, which may be left
+        // over from another system: then it isn't one with `/boot`.
+        let holds = boot_disks(work.facts, groups);
+        let fits = holds.iter().find(|n| room(list, n));
+        match (&recorded, fits) {
+            (None, _) => (None, None),
+            (Some(r), _) if holds.contains(r) => (recorded.clone(), None),
+            (Some(_), Some(fits)) => (Some(fits.clone()), recorded.clone()),
+            (Some(_), None) => (recorded.clone(), holds.first().cloned()),
+        }
     };
-    let fits = holds.iter().find(|n| room(list, n));
-    out.other = fits.or(holds.first()).cloned();
-    if fits.is_some() {
-        out.name = out.other.replace(r);
+    Starts {
+        recorded,
+        name,
+        other,
     }
-    out
 }
 
 /// The disks that the files of `/boot` are on.
 fn boot_disks(facts: &Facts, groups: &[Group<'_>]) -> Vec<String> {
+    // autorewritten
     let rows = facts.mountlist.here().map_or(&[][..], |r| r);
-    let row = |m: &str| rows.iter().find(|r| r.mount == m);
+    let row = |mount: &str| rows.iter().find(|r| r.mount == mount);
     let Some(row) = row("/boot").or_else(|| row("/")) else {
         return Vec::new();
     };
-    let disk = |p: &str| split(p).map(|s| s.0.to_string());
-    match groups.iter().find(|g| g.has(&row.device)) {
-        Some(g) => g.pvs.iter().filter_map(|p| disk(p)).collect(),
-        None => disk(row.device.trim_start_matches("/dev/"))
-            .into_iter()
-            .collect(),
+    if let Some(group) = groups.iter().find(|g| g.has(&row.device)) {
+        // These are without `/dev/`.
+        let disks = group.pvs.iter().filter_map(|pv| split(pv));
+        return disks.map(|(disk, _)| disk.into()).collect();
     }
+    let disk = disk_of_partition(&row.device);
+    disk.map(Into::into).into_iter().collect()
+}
+
+/// The disk of the partition DEVICE, with or without its `/dev/`.
+fn disk_of_partition(device: &str) -> Option<&str> {
+    let (disk, _) = split(device.trim_start_matches("/dev/"))?;
+    Some(disk)
 }
 
 /// Whether GRUB's core has a place on the disk NAME, as far as fdisk tells.
 fn room(list: &[fdisk::Disk], name: &str) -> bool {
+    // autorewritten
     let Some(d) = block(list, name).filter(|d| d.form == Form::Exact) else {
         return true;
     };
-    let sector = u64::from(d.sector_size.unwrap_or(512));
     match &d.table {
         Some(TableKind::Gpt) => {
-            let bios =
-                |p: &&fdisk::Part| matches!(&p.kind, PartKind::Gpt(n) if type_named(n, BIOS_BOOT));
-            let first = d.parts.iter().filter(bios).min_by_key(|p| p.number);
-            first.is_some_and(|p| p.sectors.saturating_mul(sector) >= CORE)
+            let sector = u64::from(d.sector_size.unwrap_or(512));
+            let all = d.parts.iter().filter(|p| may_be_bios_boot(p));
+            all.min_by_key(|p| p.number)
+                .is_some_and(|p| p.sectors.saturating_mul(sector) >= CORE)
         }
         Some(TableKind::Dos) => d.parts.iter().all(|p| p.start >= 63),
-        _ => false,
+        Some(TableKind::Other(_)) | None => false,
     }
 }
 
@@ -347,36 +349,48 @@ fn block<'a>(list: &'a [fdisk::Disk], name: &str) -> Option<&'a fdisk::Disk> {
 /// this disk's.  Mondo takes the first disk with GRUB in its MBR, which may
 /// be an old one.
 fn recorded_boot_disk(facts: &Facts, list: &[fdisk::Disk]) -> Option<String> {
+    // autorewritten
     let config = facts.config.here()?;
     if refuse::is_uefi(config.boot_type.as_deref()) {
         return None;
     }
     let name = config.loader_device.as_deref()?.strip_prefix("/dev/")?;
     let mbr = facts.mbr.here().filter(|m| m.grub)?;
-    let Some(d) = block(list, name) else {
+    let its_own = if let Some(d) = block(list, name) {
+        core_fits(d, mbr.core_sector)
+    } else {
         // Without a log a mountlist row must do.
-        let rows = facts.mountlist.here()?;
-        let on =
-            |r: &MountRow| split(r.device.trim_start_matches("/dev/")).map(|s| s.0) == Some(name);
-        return (list.is_empty() && rows.iter().any(on)).then(|| name.into());
+        let mut rows = facts.mountlist.here().into_iter().flatten();
+        list.is_empty() && rows.any(|r| disk_of_partition(&r.device) == Some(name))
     };
-    let right = match (&d.table, d.form) {
-        (Some(TableKind::Dos), _) => mbr.core_sector == 1,
-        // Where GRUB's core starts.
-        (Some(TableKind::Gpt), Form::Exact) => d.parts.iter().any(|p| {
-            let bios = matches!(&p.kind, PartKind::Gpt(n) if type_named(n, BIOS_BOOT));
-            bios && p.start == mbr.core_sector
-        }),
-        (Some(TableKind::Other(_)), _) | (None, Form::NoTable) => false,
-        _ => true,
-    };
-    right.then(|| name.into())
+    its_own.then(|| name.into())
 }
 
-fn type_named(name: &str, guid: &str) -> bool {
+/// Whether GRUB's core can start at the sector START of the disk D: right
+/// behind an MBR, or on GPT where a BIOS boot partition does.
+fn core_fits(d: &fdisk::Disk, start: u64) -> bool {
+    // autorewritten
+    match (&d.table, d.form) {
+        (Some(TableKind::Dos), _) => start == 1,
+        (Some(TableKind::Gpt), Form::Exact) => {
+            let mut parts = d.parts.iter();
+            parts.any(|p| may_be_bios_boot(p) && p.start == start)
+        }
+        (Some(TableKind::Other(_)), _) | (None, Form::NoTable) => false,
+        // Where its partitions start isn't known.
+        _ => true,
+    }
+}
+
+/// Whether fdisk's name for the type of P can mean BIOS boot, where GRUB's core
+/// is on GPT.
+fn may_be_bios_boot(p: &fdisk::Part) -> bool {
+    let PartKind::Gpt(name) = &p.kind else {
+        return false;
+    };
     match parttypes::gpt(name) {
-        TypeGuess::One(g) => g == guid,
-        TypeGuess::Several(all) => all.contains(&guid),
+        TypeGuess::One(guid) => guid == BIOS_BOOT,
+        TypeGuess::Several(all) => all.contains(&BIOS_BOOT),
         TypeGuess::Unknown => false,
     }
 }

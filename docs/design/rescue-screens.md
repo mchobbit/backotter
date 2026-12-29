@@ -718,7 +718,8 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   link there is refused.  At the session's end only the bytes bko-rescue
   added are taken out: the file's other lines, its mode and its
   modification time as they were, and a file or `~/.ssh` it made is
-  removed.  ssh's UpdateHostKeys (on by default) lets rustic-bko's ssh
+  removed.  (A newline it had to put before its line stays if another line
+  now follows.)  ssh's UpdateHostKeys (on by default) lets rustic-bko's ssh
   add the server's other keys once it logs in, rewriting the file and
   keeping the one before as `known_hosts.old`: so the record also names
   the server's other keys (ssh-keyscan's) and the lines that held any of

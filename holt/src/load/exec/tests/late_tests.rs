@@ -1349,3 +1349,49 @@ fn timeshifts_record_stays_for_the_other_one() {
         assert_eq!(err.contains("info.json"), !stays, "{bad}: {err}");
     }
 }
+
+/// A subvolume nested in a snapshot that is in its place, where a symlink is on the way
+/// to it now: it comes back as a directory.  The user is told, not the log alone, in the
+/// text and in the events, once.  With a folder there nothing is said.
+#[test]
+fn a_nested_one_that_comes_back_as_a_directory_is_said() {
+    let snapshot = "@s/.snapshots/7/snapshot";
+    let nested = format!("{snapshot}/w/d");
+    let v = layout(
+        &[
+            (257, "@home", 0, false),
+            (258, snapshot, 257, true),
+            (259, &nested, 0, false),
+        ],
+        &[("/home", "@home"), ("/mnt/top", "")],
+        &[("/home", "subvol=@home")],
+    );
+    let said = format!(
+        "warning: {nested}: comes back as a directory, not as a subvolume, as {snapshot}/w is a symlink now"
+    );
+    for is_link in [true, false] {
+        for how in [&["--only", "restore"][..], &["--only", "restore", "--json"]] {
+            let r = Restore::new("nested-link", v.clone());
+            // As after a restart: there, with files, and not known to be whole.
+            r.b.subvolume(snapshot);
+            let real = r.b.top(snapshot).join("real");
+            std::fs::create_dir(&real).unwrap();
+            let w = r.b.top(snapshot).join("w");
+            if is_link {
+                std::os::unix::fs::symlink("real", &w).unwrap();
+            } else {
+                std::fs::create_dir(&w).unwrap();
+            }
+            let (code, evs, err) = r.load(how);
+            assert_eq!(code, EXIT_OK, "{err}");
+            assert_eq!(r.b.id(&nested).is_none(), is_link, "{err}");
+            assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0, "{err}");
+            let times = usize::from(is_link);
+            let line = format!("bko-holt load: restore: {said}\n");
+            assert_eq!(err.matches(&line).count(), times, "{how:?}: {err}");
+            let warnings = of_kind(&evs, "warning");
+            let its = warnings.iter().filter(|e| e.get_str("text") == Some(&said));
+            assert_eq!(its.count(), times, "{how:?}: {evs:?}");
+        }
+    }
+}

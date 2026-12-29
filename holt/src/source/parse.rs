@@ -7,8 +7,7 @@ use crate::json::Value;
 use std::collections::BTreeMap;
 
 /// The columns of every lsblk run (`lsblk -J -b -p -o COLUMNS`).
-pub const LSBLK_COLUMNS: &str =
-    "NAME,KNAME,TYPE,FSTYPE,FSVER,UUID,LABEL,PARTUUID,PARTLABEL,PARTTYPE,SERIAL,RO,MAJ:MIN,MOUNTPOINTS";
+pub const LSBLK_COLUMNS: &str = "NAME,KNAME,TYPE,FSTYPE,FSVER,UUID,LABEL,PARTUUID,PARTLABEL,PARTTYPE,SERIAL,RO,MAJ:MIN,MOUNTPOINTS";
 
 /// One block device as lsblk shows it.  Strings lsblk gives as null are
 /// empty.
@@ -35,42 +34,53 @@ pub struct Dev {
     pub children: Vec<String>,
 }
 
-fn field(v: &Value, k: &str) -> String {
-    match v.get(k) {
-        Some(Value::Str(s)) => s.clone(),
-        Some(Value::UInt(n)) => n.to_string(),
-        Some(Value::Int(n)) => n.to_string(),
-        Some(Value::Bool(b)) => if *b { "1" } else { "0" }.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// lsblk's JSON (a tree) as a list, parents before their holders, each
 /// device once (an md array under each of its members' disks is one).
 pub fn lsblk(text: &str) -> Option<Vec<Dev>> {
-    let v = crate::json::parse(text).ok()?;
-    let mut out: Vec<Dev> = Vec::new();
-    for d in v.get_arr("blockdevices")? {
-        walk(d, &mut out);
+    let tree = crate::json::parse(text).ok()?;
+    let mut devs = Vec::new();
+    for v in tree.get_arr("blockdevices")? {
+        walk(v, &mut devs);
     }
-    Some(out)
+    Some(devs)
 }
 
-fn walk(v: &Value, out: &mut Vec<Dev>) {
-    let kids = v.get_arr("children").map(Vec::as_slice).unwrap_or_default();
+/// Adds the device V to DEVS, then all that is on it.
+fn walk(v: &Value, devs: &mut Vec<Dev>) {
+    // autorewritten
+    let holders = v.get_arr("children").map_or(&[][..], Vec::as_slice);
+    let dev = one_dev(v, holders);
+    match devs.iter_mut().find(|d| d.name == dev.name) {
+        // Met before, under another parent: only its new holders are news.
+        Some(known) => {
+            for child in dev.children {
+                if !known.children.contains(&child) {
+                    known.children.push(child);
+                }
+            }
+        }
+        None => devs.push(dev),
+    }
+    for holder in holders {
+        walk(holder, devs);
+    }
+}
+
+/// The device V of lsblk's tree by itself, its HOLDERS by name only.
+fn one_dev(v: &Value, holders: &[Value]) -> Dev {
+    // autorewritten
+    // The column MOUNTPOINT (before util-linux 2.37 the only one) is no list.
     let mountpoints = match v.get("mountpoints").or_else(|| v.get("mountpoint")) {
-        Some(Value::Arr(a)) => a
+        Some(Value::Arr(all)) => all
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect(),
-        Some(Value::Str(s)) => vec![s.clone()],
+        Some(Value::Str(one)) => vec![one.clone()],
         _ => Vec::new(),
     };
-    let d = Dev {
+    Dev {
         name: field(v, "name"),
-        // `lsblk -p` prints KNAME as a path too (/dev/sda, /dev/dm-0);
-        // the kernel name is the bare word sysfs uses.
         kname: bare_kname(&field(v, "kname")),
         ty: field(v, "type"),
         fstype: field(v, "fstype"),
@@ -84,21 +94,25 @@ fn walk(v: &Value, out: &mut Vec<Dev>) {
         ro: matches!(field(v, "ro").as_str(), "1" | "true"),
         majmin: field(v, "maj:min"),
         mountpoints,
-        children: kids.iter().map(|k| field(k, "name")).collect(),
-    };
-    match out.iter_mut().find(|o| o.name == d.name) {
-        Some(o) => {
-            for c in d.children {
-                if !o.children.contains(&c) {
-                    o.children.push(c);
-                }
-            }
-        }
-        None => out.push(d),
+        children: holders.iter().map(|h| field(h, "name")).collect(),
     }
-    for k in kids {
-        walk(k, out);
+}
+
+/// One column of a device as text: a bool as `1` or `0`, null as nothing.
+fn field(v: &Value, column: &str) -> String {
+    match v.get(column) {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::UInt(n)) => n.to_string(),
+        Some(Value::Int(n)) => n.to_string(),
+        Some(Value::Bool(b)) => u8::from(*b).to_string(),
+        _ => String::new(),
     }
+}
+
+/// `lsblk -p` prints KNAME as a path too (/dev/sda, /dev/dm-0); the kernel
+/// name is the bare word sysfs uses.
+fn bare_kname(kname: &str) -> String {
+    kname.strip_prefix("/dev/").unwrap_or(kname).to_string()
 }
 
 impl Dev {
@@ -111,23 +125,37 @@ impl Dev {
     }
 }
 
-/// A kernel name without lsblk -p's `/dev/` in front.
-fn bare_kname(k: &str) -> String {
-    k.strip_prefix("/dev/").unwrap_or(k).to_string()
-}
-
 /// The kernel names of the whole disks under a device, from `lsblk -J -s`'s
 /// inverse tree (its leaves are the disks).
 pub fn disks_under(text: &str) -> Option<Vec<String>> {
-    let devs = lsblk(text)?;
-    let mut v: Vec<String> = devs
-        .iter()
+    let mut disks: Vec<String> = lsblk(text)?
+        .into_iter()
         .filter(|d| d.ty == "disk")
-        .map(|d| d.kname.clone())
+        .map(|d| d.kname)
         .collect();
-    v.sort();
-    v.dedup();
-    Some(v)
+    disks.sort();
+    disks.dedup();
+    Some(disks)
+}
+
+/// The partition's number in a name the kernel gives (`sda2`, `nvme0n1p2`,
+/// `md0p1`); none in a whole device's (`sda`, `nvme0n1`, `md0`, `dm-0`).
+pub fn partition_number(kname: &str) -> Option<u32> {
+    // autorewritten
+    let stem = kname.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &kname[stem.len()..];
+    // A disk whose own name ends in a digit has a `p` before the number.
+    let is_partition = stem
+        .strip_suffix('p')
+        .is_some_and(|disk| disk.ends_with(|c: char| c.is_ascii_digit()))
+        || ["sd", "vd", "hd", "xvd"]
+            .iter()
+            .any(|disk| stem.starts_with(disk));
+    if is_partition {
+        number.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// `mdadm --examine --export`'s KEY=VALUE lines.
@@ -140,14 +168,10 @@ pub fn export(text: &str) -> BTreeMap<String, String> {
 
 /// `mdadm --examine`'s "Events : N" (0.90's "Events : 0.N" too).
 pub fn examine_events(text: &str) -> Option<u64> {
-    text.lines().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        if k.trim() != "Events" {
-            return None;
-        }
-        let v = v.trim();
-        v.rsplit('.').next()?.parse().ok()
-    })
+    text.lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim() == "Events")
+        .find_map(|(_, v)| v.trim().rsplit('.').next()?.parse().ok())
 }
 
 /// A UUID as one lower-case word, without `:` or `-`, so mdadm's
@@ -156,6 +180,41 @@ pub fn norm_uuid(u: &str) -> String {
     u.chars()
         .filter(|c| *c != ':' && *c != '-')
         .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// mdadm.conf's ARRAY lines: (device, UUID), continuation lines joined.
+pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
+    // autorewritten
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or_default();
+        let words = line.trim();
+        if words.is_empty() {
+            continue;
+        }
+        match lines.last_mut() {
+            // A blank in front continues the line before.
+            Some(last) if line.starts_with([' ', '\t']) => {
+                last.push(' ');
+                last.push_str(words);
+            }
+            _ => lines.push(words.to_string()),
+        }
+    }
+    lines
+        .iter()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next()? != "ARRAY" {
+                return None;
+            }
+            // Not `<ignore>`, nor a bare name.
+            let dev = words.next().filter(|d| d.starts_with("/dev/"))?;
+            let uuid =
+                words.find_map(|w| w.strip_prefix("UUID=").or_else(|| w.strip_prefix("uuid=")))?;
+            Some((dev.to_string(), uuid.to_string()))
+        })
         .collect()
 }
 
@@ -178,6 +237,7 @@ pub struct Keyslots {
 /// repairs that segment first, which writes, `--readonly` or not.  One that
 /// was paused has no such segment, and opens.
 pub fn luks2_reencrypt_crashed(text: &str) -> bool {
+    // autoreviewed: original kept
     let Ok(v) = crate::json::parse(text) else {
         return false;
     };
@@ -202,6 +262,7 @@ pub fn luks2_reencrypt_crashed(text: &str) -> bool {
 /// with integrity (dm-integrity under the crypt: S1 never opened one, and
 /// its journal is replayed when it loads).
 pub fn luks2_integrity(text: &str) -> bool {
+    // autoreviewed: original kept
     let Ok(v) = crate::json::parse(text) else {
         return false;
     };
@@ -216,6 +277,7 @@ pub fn luks2_integrity(text: &str) -> bool {
 
 /// The keyslots of LUKS2's `cryptsetup luksDump --dump-json-metadata`.
 pub fn luks2_keyslots(text: &str) -> Option<Keyslots> {
+    // autoreviewed: original kept
     let v = crate::json::parse(text).ok()?;
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
     if let Some(Value::Obj(ts)) = v.get("tokens") {
@@ -253,6 +315,7 @@ pub fn luks2_keyslots(text: &str) -> Option<Keyslots> {
 /// LUKS1's `cryptsetup luksDump` text: the enabled keyslots and the
 /// payload offset (sectors).
 pub fn luks1_dump(text: &str) -> (Vec<String>, Option<u64>) {
+    // autoreviewed: original kept
     let mut slots = Vec::new();
     let mut payload = None;
     for l in text.lines() {
@@ -284,6 +347,7 @@ const LUKSMETA_SLOT: usize = 32;
 /// slots of a 16-byte UUID, offset, length, CRC and four reserved bytes
 /// (`LUKSMETA_SLOT`); at a 4 KiB boundary.
 pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
+    // autoreviewed: original kept
     let mut at = 4096;
     while at + 16 + 8 * LUKSMETA_SLOT <= bytes.len() {
         if bytes.get(at..at + 8) == Some(b"LUKSMETA".as_slice()) {
@@ -311,34 +375,98 @@ pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
 ///
 /// Why it can't be read.
 pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let v = crate::json::parse(text)
+    // autorewritten
+    let json = crate::json::parse(text)
         .or_else(|_| crate::json::parse(&text.replace(r"\x", r"\\x")))
         .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut found = false;
-    for r in v.get_arr("report").into_iter().flatten() {
-        for row in r
-            .get_arr(kind)
-            .inspect(|_| found = true)
-            .into_iter()
-            .flatten()
-        {
+    let mut rows = Vec::new();
+    let mut listed = false;
+    for list in json
+        .arr_at(&["report"])
+        .iter()
+        .filter_map(|r| r.get_arr(kind))
+    {
+        listed = true;
+        for row in list {
             let Value::Obj(fields) = row else {
                 return Err(format!("a {kind:?} row that is no object"));
             };
-            out.push(
-                fields
-                    .iter()
-                    .map(|(k, x)| (k.clone(), field_of(x)))
-                    .collect(),
-            );
+            let fields = fields.iter().map(|(name, v)| (name.clone(), field_of(v)));
+            rows.push(fields.collect());
         }
     }
-    if found {
-        Ok(out)
+    if listed {
+        Ok(rows)
     } else {
         Err(format!("no {kind:?} list in it"))
     }
+}
+
+/// A field of an LVM row as text: null is empty.
+fn field_of(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.trim().to_string(),
+        Value::Null => String::new(),
+        other => other.compact(),
+    }
+}
+
+/// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
+pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
+    r.get("vg_attr")
+        .is_some_and(|attr| attr.chars().nth(2) == Some('x'))
+}
+
+/// Whether `pvs --foreign --shared` with the system ID and lock type
+/// failed, saying ERR, as this lvm2 knows no such option (glibc's words,
+/// musl's) or field: it passes over no VG for them.
+pub fn lvm_too_old(err: &str) -> bool {
+    // autorewritten
+    let ends = [
+        "Unrecognised field: vg_systemid",
+        "Unrecognised field: vg_lock_type",
+        "unrecognized option '--foreign'",
+        "unrecognized option '--shared'",
+        "unrecognized option: foreign",
+        "unrecognized option: shared",
+    ];
+    err.lines()
+        .map(str::trim_end)
+        .any(|l| ends.iter().any(|end| l.ends_with(end)))
+}
+
+/// The regular expression of exactly PATH, for an LVM filter.  LVM's
+/// configuration takes one of two backslashes away inside a string, so one
+/// of PATH's own (`dm_escaped`'s `\xNN`) is four.
+pub fn regex_exact(path: &str) -> String {
+    // autorewritten
+    let mut regex = String::from("^");
+    for c in path.chars() {
+        if c == '\\' {
+            regex.push_str(r"\\\\");
+        } else {
+            if ".^$|?*+()[]{}".contains(c) {
+                regex.push('\\');
+            }
+            regex.push(c);
+        }
+    }
+    regex.push('$');
+    regex
+}
+
+/// A thin pool's metadata superblock (its first block): whether the
+/// kernel's `needs_check` flag is set; None when it isn't one (the magic,
+/// 27022010, at byte 32; the flags, bit 0 `needs_check`, at byte 4).
+pub fn thin_needs_check(sb: &[u8]) -> Option<bool> {
+    let magic = u64::from_le_bytes(sb.get(32..40)?.try_into().ok()?);
+    let flags = u32::from_le_bytes(sb.get(4..8)?.try_into().ok()?);
+    (magic == 27_022_010).then_some(flags & 1 != 0)
+}
+
+/// LVM's device-mapper name of VG/LV (each `-` doubled).
+pub fn dm_name(vg: &str, lv: &str) -> String {
+    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
 }
 
 /// The device's own ID in `btrfs inspect-internal dump-super`'s output.
@@ -373,6 +501,7 @@ pub fn btrfs_chunk_root(out: &str) -> Option<&str> {
 /// its chunk tree: each one's ID and the UUID of the btrfs it is of, for a
 /// seed device another than the rest's.
 pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
+    // autoreviewed: original kept
     let mut devs = Vec::new();
     let mut id = None;
     for l in out.lines() {
@@ -384,35 +513,6 @@ pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
         }
     }
     devs
-}
-
-/// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
-pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
-    r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')
-}
-
-/// Whether `pvs --foreign --shared` with the system ID and lock type
-/// failed, saying ERR, as this lvm2 knows no such option (glibc's words,
-/// musl's) or field: it passes over no VG for them.
-pub fn lvm_too_old(err: &str) -> bool {
-    let ends = [
-        "Unrecognised field: vg_systemid",
-        "Unrecognised field: vg_lock_type",
-        "unrecognized option '--foreign'",
-        "unrecognized option '--shared'",
-        "unrecognized option: foreign",
-        "unrecognized option: shared",
-    ];
-    err.lines()
-        .any(|l| ends.iter().any(|e| l.trim_end().ends_with(e)))
-}
-
-fn field_of(x: &Value) -> String {
-    match x {
-        Value::Str(s) => s.trim().to_string(),
-        Value::Null => String::new(),
-        other => other.compact(),
-    }
 }
 
 /// A pool `zpool import -d ...` finds: its name, numeric ID and state.
@@ -430,6 +530,7 @@ pub struct ScanPool {
 /// and free text (a pool's comment) further down.  A name may end in a
 /// blank, which is kept.
 pub fn import_scan(text: &str) -> Vec<ScanPool> {
+    // autoreviewed: original kept
     let mut out: Vec<ScanPool> = Vec::new();
     for l in text.lines() {
         let Some((k, v)) = l.trim_start().split_once(':') else {
@@ -472,6 +573,7 @@ pub fn import_scan(text: &str) -> Vec<ScanPool> {
 /// (UNAVAIL, REMOVED, FAULTED, OFFLINE, DEGRADED groups): name and state;
 /// the pool's own row aside.
 pub fn status_not_online(text: &str, pool: &str) -> Vec<(String, String)> {
+    // autoreviewed: original kept
     let mut out = Vec::new();
     let mut inside = false;
     for l in text.lines() {
@@ -506,6 +608,7 @@ pub fn status_not_online(text: &str, pool: &str) -> Vec<(String, String)> {
 /// `zfs get -H -p -o name,property,value P1,P2 ...` as each dataset's
 /// properties, in its order.
 pub fn zfs_get(text: &str) -> Vec<(String, BTreeMap<String, String>)> {
+    // autoreviewed: original kept
     let mut out: Vec<(String, BTreeMap<String, String>)> = Vec::new();
     for l in text.lines() {
         let f: Vec<&str> = l.split('\t').collect();
@@ -545,6 +648,7 @@ pub struct Subvol {
 /// `btrfs subvolume list -q TOP`, lines like
 /// `ID 256 gen 12 top level 5 parent_uuid - path @`.
 pub fn subvol_list(text: &str) -> Vec<Subvol> {
+    // autoreviewed: original kept
     text.lines()
         .filter_map(|l| {
             let (head, path) = l.split_once(" path ")?;
@@ -580,6 +684,7 @@ pub fn get_default(text: &str) -> Option<u64> {
 /// or only matter read-write, plus `ro,rescue=nologreplay` (S1: the bare
 /// `nologreplay` is gone from the stick's kernel).
 pub fn btrfs_options(fstab: &str) -> String {
+    // autoreviewed: original kept
     let mut out: Vec<&str> = fstab
         .split(',')
         .filter(|o| !o.is_empty())
@@ -644,6 +749,7 @@ const KEEP_ANY: &[&str] = &[
 /// log and realtime devices) or show in the superblock's options as the
 /// running system has them (`errors=`).
 fn keep_for(fstype: &str) -> &'static [&'static str] {
+    // autoreviewed: original kept
     match fstype {
         "vfat" => &[
             "uid",
@@ -698,6 +804,7 @@ pub struct FatDefaults {
 /// /usr/lib/modules/VERSION/config) FAT defaults; None when it builds no
 /// vfat (no CONFIG_VFAT_FS) or isn't a kernel config.
 pub fn fat_defaults(text: &str) -> Option<FatDefaults> {
+    // autoreviewed: original kept
     let mut vfat = false;
     let mut utf8 = false;
     let mut iocharset = None;
@@ -733,6 +840,7 @@ pub fn fat_defaults(text: &str) -> Option<FatDefaults> {
 /// kernels default to it, the stick's doesn't).  Without them a name
 /// outside ASCII would read in the stick's way, not the running system's.
 pub fn fs_options_fat(fstype: &str, fstab: &str, fat: Option<&FatDefaults>) -> String {
+    // autoreviewed: original kept
     if fstype == "btrfs" {
         return btrfs_options(fstab);
     }
@@ -772,6 +880,7 @@ pub fn fs_options_fat(fstype: &str, fstab: &str, fat: Option<&FatDefaults>) -> S
 /// the `utf8` OPTS asked for, so names outside ASCII still read as on the
 /// running system (a codepage the stick lacks is what's dropped).
 pub fn fallback_options(fstype: &str, opts: &str) -> String {
+    // autoreviewed: original kept
     let clean = clean_options(fstype);
     let utf8 = fstype == "vfat"
         && opts.split(',').map(str::trim).any(|o| {
@@ -796,46 +905,13 @@ pub fn clean_options(fstype: &str) -> &'static str {
     }
 }
 
-/// mdadm.conf's ARRAY lines: (device, UUID), continuation lines joined.
-pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in text.lines() {
-        let l = raw.split('#').next().unwrap_or("");
-        if l.trim().is_empty() {
-            continue;
-        }
-        if l.starts_with([' ', '\t']) {
-            if let Some(last) = lines.last_mut() {
-                last.push(' ');
-                last.push_str(l.trim());
-                continue;
-            }
-        }
-        lines.push(l.trim().to_string());
-    }
-    lines
-        .iter()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            if w.next()? != "ARRAY" {
-                return None;
-            }
-            let dev = w.next()?;
-            let uuid = l
-                .split_whitespace()
-                .find_map(|x| x.strip_prefix("UUID=").or_else(|| x.strip_prefix("uuid=")))?;
-            dev.starts_with("/dev/")
-                .then(|| (dev.to_string(), uuid.to_string()))
-        })
-        .collect()
-}
-
 /// The name the kernel command line TEXT (a file of them: grub's
 /// defaults, /etc/kernel/cmdline, a loader entry, grub.cfg) gives the LUKS
 /// volume UUID: `rd.luks.name=UUID=NAME`, `luks.name=UUID=NAME`,
 /// `cryptdevice=UUID=UUID:NAME`, or `cryptdm=NAME` beside
 /// `cryptroot=UUID=UUID`.
 pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
+    // autoreviewed: original kept
     let words: Vec<&str> = text
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .filter(|w| !w.is_empty())
@@ -874,6 +950,7 @@ pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
 /// TEXT, a file of kernel command lines, without its comments: from a `#`
 /// that starts a word to the line's end.
 pub fn uncommented(text: &str) -> String {
+    // autoreviewed: original kept
     let mut out = String::new();
     for l in text.lines() {
         let mut last = ' ';
@@ -894,6 +971,7 @@ pub fn uncommented(text: &str) -> String {
 /// line (Alpine's initramfs) in the kernel command lines TEXT: what the LUKS
 /// volume `/` is on is opened as.
 pub fn cmdline_crypt_root(text: &str) -> Vec<(String, String)> {
+    // autoreviewed: original kept
     let text = text.replace("\\\n", " ");
     let mut out = Vec::new();
     for l in text.lines() {
@@ -928,17 +1006,6 @@ pub fn cmdline_root(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The partition's number in a name the kernel gives (`sda2`, `nvme0n1p2`,
-/// `md0p1`); none in a whole device's (`sda`, `nvme0n1`, `md0`, `dm-0`).
-pub fn partition_number(kname: &str) -> Option<u32> {
-    let of = kname.trim_end_matches(|c: char| c.is_ascii_digit());
-    let part = of
-        .strip_suffix('p')
-        .is_some_and(|d| d.ends_with(|c: char| c.is_ascii_digit()))
-        || ["sd", "vd", "hd", "xvd"].iter().any(|d| of.starts_with(d));
-    kname[of.len()..].parse().ok().filter(|_| part)
-}
-
 /// A btrfs subvolume a kernel command line boots as `/`:
 /// `rootflags=subvol=PATH` (PATH from the top level, without its leading
 /// `/`) or `rootflags=subvolid=ID`, with the line's `root=` when it has
@@ -954,6 +1021,7 @@ pub struct BootSubvol {
 /// grub's defaults) whose `rootflags=` names a subvolume.  A line with
 /// `subvolid=` is taken by its ID, as the kernel does.
 pub fn cmdline_root_subvols(text: &str) -> Vec<BootSubvol> {
+    // autoreviewed: original kept
     let mut out = Vec::new();
     for l in text.lines() {
         let words: Vec<&str> = l
@@ -994,6 +1062,7 @@ pub fn cmdline_root_subvols(text: &str) -> Vec<BootSubvol> {
 /// `grub.cfg` on `vos-boot`: `set default=N`, then the Nth `menuentry`'s
 /// `configfile` line.
 pub fn abroot_present(grub_cfg: &str) -> Option<String> {
+    // autoreviewed: original kept
     let def: usize = grub_cfg
         .lines()
         .find_map(|l| l.trim().strip_prefix("set default="))
@@ -1020,45 +1089,10 @@ pub fn abroot_present(grub_cfg: &str) -> Option<String> {
     None
 }
 
-/// The regular expression of exactly PATH, for an LVM filter.  LVM's
-/// configuration takes one of two backslashes away inside a string, so one
-/// of PATH's own (`dm_escaped`'s `\xNN`) is four.
-pub fn regex_exact(path: &str) -> String {
-    let mut s = String::from("^");
-    for c in path.chars() {
-        if c == '\\' {
-            s.push_str(r"\\\\");
-            continue;
-        }
-        if ".^$|?*+()[]{}".contains(c) {
-            s.push('\\');
-        }
-        s.push(c);
-    }
-    s.push('$');
-    s
-}
-
-/// A thin pool's metadata superblock (its first block): whether the
-/// kernel's `needs_check` flag is set; None when it isn't one (the magic,
-/// 27022010, at byte 32; the flags, bit 0 `needs_check`, at byte 4).
-pub fn thin_needs_check(sb: &[u8]) -> Option<bool> {
-    let magic = u64::from_le_bytes(sb.get(32..40)?.try_into().ok()?);
-    if magic != 27_022_010 {
-        return None;
-    }
-    let flags = u32::from_le_bytes(sb.get(4..8)?.try_into().ok()?);
-    Some(flags & 1 != 0)
-}
-
-/// LVM's device-mapper name of VG/LV (each `-` doubled).
-pub fn dm_name(vg: &str, lv: &str) -> String {
-    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
-}
-
 /// A /dev/disk/by-* link's name decoded: udev writes each byte outside its
 /// safe set as `\xNN` (a space `\x20`, a quote `\x22`, a slash `\x2f`).
 pub fn unhex_udev(name: &str) -> String {
+    // autoreviewed: original kept
     let b = name.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -1094,6 +1128,7 @@ pub fn names_device(spec: &str) -> bool {
 /// pattern without its mode, and the directory that is to be there, for a
 /// pattern the one its matches are under.
 pub fn mergerfs_branches(spec: &str) -> Vec<(&str, &str)> {
+    // autoreviewed: original kept
     let mode = |m: &str| ["RW", "RO", "NC"].iter().any(|x| m.starts_with(x));
     spec.split(':')
         .map(|b| match b.rsplit_once('=') {
@@ -1111,6 +1146,7 @@ pub fn mergerfs_branches(spec: &str) -> Vec<(&str, &str)> {
 /// UUID=X or UUID="X" (LABEL, PARTUUID and PARTLABEL likewise), any other
 /// SPEC as it is.
 pub fn udev_link(spec: &str) -> String {
+    // autoreviewed: original kept
     for (key, dir) in [
         ("UUID=", "by-uuid"),
         ("LABEL=", "by-label"),
@@ -1132,80 +1168,88 @@ pub fn udev_link(spec: &str) -> String {
 mod tests {
     use super::*;
 
-    #[test]
-    fn mergerfs_branches_of_a_line() {
-        for (spec, pooled) in [
-            ("/d1", &[("/d1", "/d1")][..]),
-            (
-                "/d1=RW:/d2=NC,10G:/a=b",
-                &[("/d1", "/d1"), ("/d2", "/d2"), ("/a=b", "/a=b")],
-            ),
-            (
-                "/mnt/disk*:/mnt/[ab]/x=RO:/*",
-                &[
-                    ("/mnt/disk*", "/mnt/"),
-                    ("/mnt/[ab]/x", "/mnt/"),
-                    ("/*", "/"),
-                ],
-            ),
-        ] {
-            assert_eq!(mergerfs_branches(spec), pooled, "{spec}");
-        }
+    fn pairs(of: &[(&str, &str)]) -> Vec<(String, String)> {
+        of.iter()
+            .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+            .collect()
     }
 
-    #[test]
-    fn udev_link_of_a_tag() {
-        for (spec, link) in [
-            ("UUID=AB12-CD34", "/dev/disk/by-uuid/AB12-CD34"),
-            ("LABEL=my data", "/dev/disk/by-label/my\\x20data"),
-            ("PARTUUID=\"0a-01\"", "/dev/disk/by-partuuid/0a-01"),
-            ("PARTLABEL=a/b", "/dev/disk/by-partlabel/a\\x2fb"),
-            ("/dev/zvol/rpool/vm", "/dev/zvol/rpool/vm"),
-        ] {
-            assert_eq!(udev_link(spec), link);
-        }
+    fn map(of: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs(of).into_iter().collect()
     }
 
-    #[test]
-    fn udev_link_names_decode() {
-        assert_eq!(unhex_udev("data,\\x20\\x22x\\x22"), "data, \"x\"");
-        assert_eq!(unhex_udev("a\\x2fb"), "a/b");
-        assert_eq!(unhex_udev("plain-name_1"), "plain-name_1");
-        assert_eq!(unhex_udev("odd\\xZZ\\"), "odd\\xZZ\\");
-    }
+    // Block devices and mdadm.
 
     #[test]
     fn lsblk_tree_flattens_once_each() {
-        let t = r#"{"blockdevices":[
+        // autorewritten
+        let tree = r#"{"blockdevices":[
  {"name":"/dev/vda","kname":"vda","type":"disk","fstype":null,"ro":false,"maj:min":"252:0","mountpoints":[null],"serial":"S1 ",
   "children":[{"name":"/dev/vda1","kname":"vda1","type":"part","fstype":"linux_raid_member","ro":"0","maj:min":"252:1","mountpoints":[null],
-     "children":[{"name":"/dev/md127","kname":"md127","type":"raid1","fstype":"ext4","uuid":"u","ro":true,"mountpoints":["/mnt/x"]}]}]},
- {"name":"/dev/vdb","kname":"vdb","type":"disk","children":[{"name":"/dev/vdb1","kname":"vdb1","type":"part","fstype":"linux_raid_member",
-     "children":[{"name":"/dev/md127","kname":"md127","type":"raid1","fstype":"ext4"}]}]}]}"#;
-        let d = lsblk(t).unwrap();
-        let names: Vec<&str> = d.iter().map(|x| x.name.as_str()).collect();
+     "children":[{"name":"/dev/md127","kname":"md127","type":"raid1","fstype":"ext4","uuid":"u","ro":true,"mountpoints":["/mnt/x"],
+        "children":[{"name":"/dev/md127p1"}]}]}]},
+ {"name":"/dev/vdb","kname":"vdb","type":"disk","ro":"true","children":[{"name":"/dev/vdb1","kname":"vdb1","type":"part","fstype":"linux_raid_member",
+     "children":[{"name":"/dev/md127","kname":"md127","type":"raid1","fstype":"ext4",
+        "children":[{"name":"/dev/md127p1"},{"name":"/dev/md127p2"}]}]}]}]}"#;
+        let devs = lsblk(tree).unwrap();
+        let names: Vec<&str> = devs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
             [
                 "/dev/vda",
                 "/dev/vda1",
                 "/dev/md127",
+                "/dev/md127p1",
                 "/dev/vdb",
-                "/dev/vdb1"
+                "/dev/vdb1",
+                "/dev/md127p2",
             ]
         );
-        assert_eq!(d[0].serial, "S1");
-        assert!(!d[0].ro && !d[1].ro && d[2].ro);
-        assert_eq!(d[2].mountpoints, ["/mnt/x"]);
-        assert_eq!(d[0].mountpoints, Vec::<String>::new());
-        assert_eq!(d[1].children, ["/dev/md127"]);
+        assert_eq!(devs[0].serial, "S1");
+        assert!(!devs[0].ro && !devs[1].ro && devs[2].ro && devs[4].ro);
+        assert_eq!(devs[0].mountpoints, Vec::<String>::new());
+        assert_eq!(devs[1].children, ["/dev/md127"]);
+        // The array keeps what its first sight said, and has the holders of both.
+        assert_eq!(devs[2].uuid, "u");
+        assert_eq!(devs[2].mountpoints, ["/mnt/x"]);
+        assert_eq!(devs[2].children, ["/dev/md127p1", "/dev/md127p2"]);
+    }
+
+    #[test]
+    fn lsblk_fields_go_where_they_belong() {
+        // autorewritten
+        let tree = r#"{"blockdevices":[{"name":"/dev/a","kname":"b","type":"part","fstype":"vfat",
+            "fsver":"FAT32","uuid":"U-1","label":"L","partuuid":"P-1","partlabel":"PL","parttype":"0xEF",
+            "serial":7,"ro":1,"maj:min":"8:1","mountpoint":"/old"}]}"#;
+        let esp = Dev {
+            name: "/dev/a".into(),
+            kname: "b".into(),
+            ty: "part".into(),
+            fstype: "vfat".into(),
+            fsver: "FAT32".into(),
+            uuid: "U-1".into(),
+            label: "L".into(),
+            partuuid: "P-1".into(),
+            partlabel: "PL".into(),
+            parttype: "0xef".into(),
+            serial: "7".into(),
+            ro: true,
+            majmin: "8:1".into(),
+            mountpoints: vec!["/old".into()],
+            children: vec![],
+        };
+        assert_eq!(lsblk(tree).unwrap(), [esp]);
+        assert_eq!(lsblk(r#"{"blockdevices":[]}"#), Some(vec![]));
+        assert_eq!(lsblk("{}"), None);
+        assert_eq!(lsblk("lsblk: not a block device"), None);
     }
 
     /// Real `lsblk -J -p -o NAME,KNAME,TYPE` (util-linux 2.41): KNAME is a
     /// path too, and the kernel name is kept bare.
     #[test]
     fn lsblk_p_knames_are_bare() {
-        let t = r#"{
+        // autorewritten
+        let tree = r#"{
    "blockdevices": [
       {
          "name": "/dev/sda",
@@ -1232,164 +1276,56 @@ mod tests {
       }
    ]
 }"#;
-        let d = lsblk(t).unwrap();
-        let k: Vec<&str> = d.iter().map(|x| x.kname.as_str()).collect();
-        assert_eq!(k, ["sda", "sda3", "dm-0", "nvme0n1"]);
-        assert_eq!(d[2].name, "/dev/mapper/luks-x");
-        // lsblk -s's inverse tree: the disks by kernel name.
-        let s = r#"{"blockdevices":[{"name":"/dev/mapper/vg0-root","kname":"/dev/dm-1","type":"lvm",
-          "children":[{"name":"/dev/sda3","kname":"/dev/sda3","type":"part",
-          "children":[{"name":"/dev/sda","kname":"/dev/sda","type":"disk"}]}]}]}"#;
-        assert_eq!(disks_under(s).unwrap(), ["sda"]);
+        let devs = lsblk(tree).unwrap();
+        let knames: Vec<&str> = devs.iter().map(|d| d.kname.as_str()).collect();
+        assert_eq!(knames, ["sda", "sda3", "dm-0", "nvme0n1"]);
+        assert_eq!(devs[2].name, "/dev/mapper/luks-x");
     }
 
     #[test]
-    fn luks2_reencryption() {
-        let json = |req: &str, flags: &str| {
-            format!(
-                r#"{{"segments":{{"0":{{"type":"crypt"}},"1":{{"type":"crypt","flags":[{flags}]}},"2":{{"type":"crypt","flags":["backup-final"]}}}},"config":{{"requirements":{{"mandatory":[{req}]}}}}}}"#
-            )
+    fn disks_under_a_device() {
+        // autorewritten
+        // An LV over two disks, as lsblk -s's inverse tree: the disks by
+        // kernel name, sorted, each once.
+        let tree = r#"{"blockdevices":[{"name":"/dev/mapper/vg0-root","kname":"/dev/dm-1","type":"lvm","children":[
+            {"name":"/dev/sdb1","kname":"/dev/sdb1","type":"part",
+             "children":[{"name":"/dev/sdb","kname":"/dev/sdb","type":"disk"}]},
+            {"name":"/dev/sda3","kname":"/dev/sda3","type":"part",
+             "children":[{"name":"/dev/sda","kname":"/dev/sda","type":"disk"},
+                         {"name":"/dev/again","kname":"/dev/sda","type":"disk"}]}]}]}"#;
+        assert_eq!(disks_under(tree).unwrap(), ["sda", "sdb"]);
+        assert_eq!(disks_under(""), None);
+    }
+
+    #[test]
+    fn esp_is_a_vfat_partition_of_its_type() {
+        // autorewritten
+        let esp = |ty: &str, fstype: &str, parttype: &str| {
+            let dev = Dev {
+                ty: ty.into(),
+                fstype: fstype.into(),
+                parttype: parttype.into(),
+                ..Dev::default()
+            };
+            dev.is_esp()
         };
-        let v2 = r#""online-reencrypt-v2""#;
-        assert!(luks2_reencrypt_crashed(&json(v2, r#""in-reencryption""#)));
-        // Paused, and one with no requirement (cryptsetup sees none then).
-        assert!(!luks2_reencrypt_crashed(&json(v2, "")));
-        assert!(!luks2_reencrypt_crashed(&json("", r#""in-reencryption""#)));
-        assert!(!luks2_reencrypt_crashed(r#"{"segments":{}}"#));
-    }
-
-    #[test]
-    fn luks2_integrity_segments() {
-        assert!(!luks2_integrity(
-            r#"{"segments":{"0":{"type":"crypt","encryption":"aes-xts-plain64"}}}"#
-        ));
-        assert!(luks2_integrity(
-            r#"{"segments":{"0":{"type":"crypt","integrity":{"type":"hmac(sha256)","journal_encryption":"none"}}}}"#
-        ));
-    }
-
-    #[test]
-    fn thin_superblock_flags() {
-        let mut sb = vec![0u8; 4096];
-        assert_eq!(thin_needs_check(&sb), None);
-        sb[32..40].copy_from_slice(&27_022_010u64.to_le_bytes());
-        assert_eq!(thin_needs_check(&sb), Some(false));
-        sb[4] = 1;
-        assert_eq!(thin_needs_check(&sb), Some(true));
-        assert_eq!(thin_needs_check(&sb[..20]), None);
-    }
-
-    #[test]
-    fn luks2_tokens_tell_machine_slots() {
-        let j = r#"{"keyslots":{"0":{},"1":{},"10":{}},"tokens":{"0":{"type":"systemd-tpm2","keyslots":["1"]},"1":{"type":"systemd-recovery","keyslots":["10"]}}}"#;
-        let k = luks2_keyslots(j).unwrap();
-        assert_eq!(k.all, ["0", "1", "10"]);
-        assert_eq!(k.typable, ["0", "10"]);
-        assert_eq!(
-            k.machine,
-            [("1".to_string(), vec!["systemd-tpm2".to_string()])]
-        );
-        let only = r#"{"keyslots":{"1":{}},"tokens":{"0":{"type":"clevis","keyslots":["1"]}}}"#;
-        assert_eq!(luks2_keyslots(only).unwrap().typable.len(), 0);
-    }
-
-    #[test]
-    fn luks1_and_luksmeta() {
-        let dump = "LUKS header information for /dev/vda5\n\nVersion:       \t1\nPayload offset:\t4096\nKey Slot 0: ENABLED\n\tIterations: 1\nKey Slot 1: DISABLED\nKey Slot 2: ENABLED\n";
-        assert_eq!(
-            luks1_dump(dump),
-            (vec!["0".to_string(), "2".to_string()], Some(4096))
-        );
-        let mut b = vec![0u8; 8192 + 4096];
-        assert_eq!(luksmeta_clevis(&b), None);
-        b[8192..8200].copy_from_slice(b"LUKSMETA");
-        assert_eq!(luksmeta_clevis(&b), Some(vec![]));
-        let s = 8192 + 16 + 2 * 32;
-        b[s..s + 16].copy_from_slice(&CLEVIS_UUID);
-        assert_eq!(luksmeta_clevis(&b), Some(vec!["2".to_string()]));
-    }
-
-    #[test]
-    fn zpool_outputs() {
-        let scan = "   pool: rpool\n     id: 123\n  state: DEGRADED\n status: One or more devices are missing.\n action: The pool can be imported despite missing devices.\n config:\n\n\trpool  DEGRADED\n\t  mirror-0  DEGRADED\n";
-        let p = import_scan(scan);
-        assert_eq!(p.len(), 1);
-        assert_eq!((p[0].name.as_str(), p[0].id.as_str()), ("rpool", "123"));
-        assert_eq!(p[0].state, "DEGRADED");
-        assert!(p[0].said.starts_with("One or more"));
-        let p = import_scan("   pool: my pool \n     id: 7\n  state: ONLINE\n");
-        assert_eq!((p[0].name.as_str(), p[0].id.as_str()), ("my pool ", "7"));
-        let st = "  pool: rpool\n state: DEGRADED\nconfig:\n\n\tNAME          STATE     READ WRITE CKSUM\n\trpool         DEGRADED     0     0     0\n\t  mirror-0    DEGRADED     0     0     0\n\t    /dev/vda3 ONLINE       0     0     0\n\t    1234567   UNAVAIL      0     0     0  was /dev/vdb3\n\nerrors: No known data errors\n";
-        assert_eq!(
-            status_not_online(st, "rpool"),
-            [
-                ("mirror-0".to_string(), "DEGRADED".to_string()),
-                ("1234567".to_string(), "UNAVAIL".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn btrfs_outputs_and_options() {
-        let l = "ID 256 gen 30 top level 5 parent_uuid - path @\nID 257 gen 31 top level 5 parent_uuid - path @home\nID 300 gen 40 top level 256 parent_uuid 1a2b path @/.snapshots/1/snapshot\n";
-        let s = subvol_list(l);
-        assert_eq!(s.len(), 3);
-        assert_eq!((s[2].id, s[2].parent_uuid.as_str()), (300, "1a2b"));
-        assert_eq!(s[2].path, "@/.snapshots/1/snapshot");
-        assert_eq!(get_default("ID 5 (FS_TREE)\n"), Some(5));
-        assert_eq!(get_default("ID 256 gen 9 top level 5 path @\n"), Some(256));
-        assert_eq!(
-            btrfs_options(
-                "defaults,noatime,subvol=@,compress=zstd:1,space_cache=v2,x-systemd.device-timeout=0,discard=async"
-            ),
-            "noatime,subvol=@,compress=zstd:1,ro,rescue=nologreplay"
-        );
-    }
-
-    #[test]
-    fn installed_names() {
-        let conf = "# mdadm.conf\nARRAY /dev/md/root metadata=1.2 name=h:root\n   UUID=aa:bb:cc:dd\nARRAY /dev/md0 UUID=11:22:33:44\nARRAY <ignore> UUID=x\n";
-        assert_eq!(
-            mdadm_conf_arrays(conf),
-            [
-                ("/dev/md/root".to_string(), "aa:bb:cc:dd".to_string()),
-                ("/dev/md0".to_string(), "11:22:33:44".to_string())
-            ]
-        );
-        let u = "0a1b2c3d-0000-4000-8000-000000000001";
-        let grub = format!("GRUB_CMDLINE_LINUX=\"quiet rd.luks.name={u}=root\"\n");
-        assert_eq!(cmdline_luks_name(&grub, u).as_deref(), Some("root"));
-        let arch = format!(
-            "options cryptdevice=UUID={u}:cryptroot:allow-discards root=/dev/mapper/cryptroot"
-        );
-        assert_eq!(cmdline_luks_name(&arch, u).as_deref(), Some("cryptroot"));
-        let alpine = format!("default_kernel_opts=\"cryptroot=UUID={u} cryptdm=lukscrypt\"");
-        assert_eq!(cmdline_luks_name(&alpine, u).as_deref(), Some("lukscrypt"));
-        assert_eq!(cmdline_luks_name(&alpine, "ffff"), None);
-        let text = format!(
-            "# {arch}\nroot=/dev/sda2 # {alpine}\nid=a#b cryptdevice=/dev/sda2:a:discard cryptdevice=LABEL=x\ncryptroot=PARTUUID=p-1 cryptdm=b\ncryptroot=/dev/sda3\ncryptdm=c cryptdevice=:d cryptdevice=/dev/sda4:\n"
-        );
-        let said = uncommented(&text);
-        assert_eq!(cmdline_luks_name(&said, u), None);
-        assert!(said.contains("root=/dev/sda2 \nid=a#b crypt"), "{said}");
-        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(
-            cmdline_crypt_root(&said),
-            [pair("/dev/sda2", "a"), pair("PARTUUID=p-1", "b")]
-        );
-        assert_eq!(
-            cmdline_crypt_root("X='cryptroot=/dev/sda2 \\\n cryptdm=a'"),
-            [pair("/dev/sda2", "a")]
-        );
-        let root = cmdline_root("root=/dev/sda2 cryptroot=x \"root=UUID=F\" ro");
-        assert_eq!(root.as_deref(), Some("UUID=F"));
+        let gpt = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+        assert!(esp("part", "vfat", gpt));
+        assert!(esp("part", "vfat", "0xef"));
+        assert!(!esp("disk", "vfat", gpt));
+        assert!(!esp("part", "ext4", gpt));
+        assert!(!esp("part", "vfat", "0xc"));
     }
 
     #[test]
     fn partition_numbers() {
-        for (kname, n) in [
+        // autorewritten
+        for (kname, number) in [
             ("sda2", Some(2)),
             ("sdp11", Some(11)),
+            ("vda1", Some(1)),
+            ("hdc3", Some(3)),
+            ("xvda4", Some(4)),
             ("nvme0n1p3", Some(3)),
             ("mmcblk0p1", Some(1)),
             ("md0p2", Some(2)),
@@ -1398,71 +1334,712 @@ mod tests {
             ("mmcblk0", None),
             ("md127", None),
             ("dm-0", None),
+            ("loop0p", None),
+            ("p1", None),
+            ("sda4294967296", None),
         ] {
-            assert_eq!(partition_number(kname), n, "{kname}");
+            assert_eq!(partition_number(kname), number, "{kname}");
+        }
+    }
+
+    #[test]
+    fn mdadm_outputs() {
+        // autorewritten
+        assert_eq!(
+            export("MD_LEVEL=raid1\nno pair\n MD_NAME = h:a=b \n"),
+            map(&[("MD_LEVEL", "raid1"), ("MD_NAME", "h:a=b")])
+        );
+        for (said, events) in [
+            ("  Magic : 7\n   Events : 1234\n", Some(1234)),
+            ("         Events : 0.42\n", Some(42)),
+            ("Events : ?\nEvents : 5\n", Some(5)),
+            ("Old Events : 3\n", None),
+        ] {
+            assert_eq!(examine_events(said), events, "{said}");
+        }
+        assert_eq!(norm_uuid("0A:1b-2C"), "0a1b2c");
+    }
+
+    #[test]
+    fn mdadm_conf_array_lines() {
+        // autorewritten
+        let conf = "# mdadm.conf
+ARRAY /dev/md/root metadata=1.2 name=h:root
+# between, and a blank line
+
+   UUID=aa:bb:cc:dd
+ARRAY /dev/md0 UUID=11:22:33:44 # the UUID=0 of old
+ARRAY <ignore> UUID=x
+ARRAY /dev/md1 name=h:1
+MAILADDR /dev/x UUID=y
+ARRAY /dev/md2
+\tuuid=5
+";
+        assert_eq!(
+            mdadm_conf_arrays(conf),
+            pairs(&[
+                ("/dev/md/root", "aa:bb:cc:dd"),
+                ("/dev/md0", "11:22:33:44"),
+                ("/dev/md2", "5"),
+            ])
+        );
+        // Nothing before it to go on with.
+        assert_eq!(
+            mdadm_conf_arrays(" ARRAY /dev/md0 UUID=1"),
+            pairs(&[("/dev/md0", "1")])
+        );
+    }
+
+    // LUKS.
+
+    #[test]
+    fn luks2_reencryption() {
+        // autorewritten
+        let json = |requirement: &str, flags: &str| {
+            format!(
+                r#"{{"segments":{{"0":{{"type":"crypt"}},"1":{{"type":"crypt","flags":[{flags}]}},"2":{{"type":"crypt","flags":["backup-final"]}}}},"config":{{"requirements":{{"mandatory":[{requirement}]}}}}}}"#
+            )
+        };
+        let online = r#""online-reencrypt-v2""#;
+        let halfway = r#""in-reencryption""#;
+        assert!(luks2_reencrypt_crashed(&json(online, halfway)));
+        // Paused, and one with no requirement (cryptsetup sees none then).
+        assert!(!luks2_reencrypt_crashed(&json(online, "")));
+        assert!(!luks2_reencrypt_crashed(&json("", halfway)));
+        assert!(!luks2_reencrypt_crashed(&json(r#""other""#, halfway)));
+        assert!(!luks2_reencrypt_crashed(r#"{"segments":{}}"#));
+        assert!(!luks2_reencrypt_crashed("no JSON"));
+    }
+
+    #[test]
+    fn luks2_integrity_segments() {
+        // autorewritten
+        for (segment, integrity) in [
+            (r#"{"type":"crypt","encryption":"aes-xts-plain64"}"#, false),
+            (r#"{"type":"crypt","integrity":null}"#, false),
+            (
+                r#"{"type":"crypt","integrity":{"type":"hmac(sha256)","journal_encryption":"none"}}"#,
+                true,
+            ),
+        ] {
+            let json = format!(r#"{{"segments":{{"0":{{}},"1":{segment}}}}}"#);
+            assert_eq!(luks2_integrity(&json), integrity, "{json}");
+        }
+        assert!(!luks2_integrity("no JSON"));
+    }
+
+    #[test]
+    fn luks2_tokens_tell_machine_slots() {
+        // autorewritten
+        let slots = luks2_keyslots(
+            r#"{"keyslots":{"0":{},"10":{},"1":{},"2":{}},"tokens":{
+                "0":{"type":"systemd-tpm2","keyslots":["1",2]},
+                "1":{"type":"systemd-recovery","keyslots":["10","2","7"]},
+                "2":{"keyslots":["2"]}}}"#,
+        );
+        let slots = slots.unwrap();
+        assert_eq!(slots.all, ["0", "1", "2", "10"]);
+        assert_eq!(slots.typable, ["0", "10"]);
+        let types = |of: &[&str]| -> Vec<String> { of.iter().map(ToString::to_string).collect() };
+        assert_eq!(
+            slots.machine,
+            [
+                ("1".to_string(), types(&["systemd-tpm2"])),
+                (
+                    "2".to_string(),
+                    types(&["systemd-tpm2", "systemd-recovery", "?"])
+                ),
+            ]
+        );
+        for ty in ["systemd-tpm2", "systemd-fido2", "systemd-pkcs11", "clevis"] {
+            let json = format!(
+                r#"{{"keyslots":{{"1":{{}}}},"tokens":{{"0":{{"type":"{ty}","keyslots":["1"]}}}}}}"#
+            );
+            let slots = luks2_keyslots(&json).unwrap();
+            assert_eq!(slots.typable, Vec::<String>::new(), "{ty}");
+            assert_eq!(slots.machine, [("1".to_string(), types(&[ty]))]);
+        }
+        assert_eq!(luks2_keyslots("{}"), Some(Keyslots::default()));
+        assert_eq!(luks2_keyslots("no JSON"), None);
+    }
+
+    #[test]
+    fn luks1_dump_text() {
+        let dump = "LUKS header information for /dev/vda5\n\nVersion:       \t1\nPayload offset:\t4096\nKey Slot 0: ENABLED\n\tIterations: 1\nKey Slot 1: DISABLED\nKey Slot 2: ENABLED\n";
+        assert_eq!(
+            luks1_dump(dump),
+            (vec!["0".to_string(), "2".to_string()], Some(4096))
+        );
+        assert_eq!(luks1_dump(""), (vec![], None));
+    }
+
+    #[test]
+    fn luksmeta_slots_of_clevis() {
+        // autorewritten
+        const HEADER: usize = 16 + 8 * 32;
+        let mut gap = vec![0u8; 8192 + HEADER];
+        assert_eq!(luksmeta_clevis(&gap), None);
+        gap[8192..8200].copy_from_slice(b"LUKSMETA");
+        assert_eq!(luksmeta_clevis(&gap), Some(vec![]));
+        for slot in [2, 7] {
+            let at = 8192 + 16 + slot * 32;
+            gap[at..at + 16].copy_from_slice(&CLEVIS_UUID);
+        }
+        assert_eq!(
+            luksmeta_clevis(&gap),
+            Some(vec!["2".to_string(), "7".to_string()])
+        );
+        // 4 KiB in is the first place it can be at.
+        assert_eq!(luksmeta_clevis(&gap[4096..]), luksmeta_clevis(&gap));
+        // Cut short, not at a 4 KiB boundary, and where LUKS1's header is.
+        assert_eq!(luksmeta_clevis(&gap[..8192 + HEADER - 1]), None);
+        assert_eq!(luksmeta_clevis(&gap[512..]), None);
+        assert_eq!(luksmeta_clevis(&gap[8192..]), None);
+    }
+
+    // LVM.
+
+    #[test]
+    fn lvm_reports() {
+        // autorewritten
+        let lvs = r#"{"report":[{"lv":[{"vg_name":" vg ","lv_name":"[pool_tmeta]","thin_id":null}]},{"lv":[{"vg_name":"vg","lv_name":"root","thin_id":1}]}],"log":[]}"#;
+        assert_eq!(
+            lvm_report(lvs, "lv").unwrap(),
+            [
+                map(&[
+                    ("vg_name", "vg"),
+                    ("lv_name", "[pool_tmeta]"),
+                    ("thin_id", "")
+                ]),
+                map(&[("vg_name", "vg"), ("lv_name", "root"), ("thin_id", "1")]),
+            ]
+        );
+        let empty = lvm_report(r#"{"report":[{"lv":[]}]}"#, "lv");
+        assert_eq!(empty, Ok(vec![]));
+        for (text, why) in [
+            (lvs, r#"no "vg" list in it"#),
+            (
+                r#"{"report":[{"vg":["x"]}]}"#,
+                r#"a "vg" row that is no object"#,
+            ),
+            ("", "unexpected end at byte 0"),
+        ] {
+            assert_eq!(lvm_report(text, "vg"), Err(why.to_string()));
+        }
+        // A PV on a mapping whose name device-mapper escapes, as LVM
+        // 2.03.31 prints it, and as LVM does since 2.03.33.
+        let pvs = r#"{"report":[{"pv":[{"pv_name":"/dev/mapper/donn\xc3\xa9es", "vg_name":""}]}],"log":[]}"#;
+        for text in [pvs, &pvs.replace('\\', r"\\")] {
+            let rows = lvm_report(text, "pv").unwrap();
+            assert_eq!(rows[0]["pv_name"], r"/dev/mapper/donn\xc3\xa9es");
+        }
+    }
+
+    #[test]
+    fn lvm_names() {
+        assert_eq!(dm_name("my-vg", "thin-pool"), "my--vg-thin--pool");
+        for (path, regex) in [
+            ("/dev/mapper/a.b", r"^/dev/mapper/a\.b$"),
+            (r"/dev/mapper/a\x20b", r"^/dev/mapper/a\\\\x20b$"),
+            (".^$|?*+()[]{}", r"^\.\^\$\|\?\*\+\(\)\[\]\{\}$"),
+        ] {
+            assert_eq!(regex_exact(path), regex);
+        }
+    }
+
+    #[test]
+    fn lvm_exported_and_too_old() {
+        // autorewritten
+        for (attr, exported) in [("wzx-n-", true), ("wz--n-", false), ("xx", false)] {
+            assert_eq!(vg_exported(&map(&[("vg_attr", attr)])), exported, "{attr}");
+        }
+        assert!(!vg_exported(&map(&[])));
+
+        for end in [
+            "Unrecognised field: vg_systemid",
+            "Unrecognised field: vg_lock_type",
+            "unrecognized option '--foreign'",
+            "unrecognized option '--shared'",
+            "unrecognized option: foreign",
+            "unrecognized option: shared",
+        ] {
+            assert!(
+                lvm_too_old(&format!("a warning\n  pvs: {end} \nmore")),
+                "{end}"
+            );
+            assert!(!lvm_too_old(&format!("{end}, or not")), "{end}");
+        }
+    }
+
+    #[test]
+    fn thin_superblock_flags() {
+        // autorewritten
+        let mut sb = vec![0u8; 4096];
+        assert_eq!(thin_needs_check(&sb), None);
+        sb[32..40].copy_from_slice(&27_022_010u64.to_le_bytes());
+        assert_eq!(thin_needs_check(&sb), Some(false));
+        sb[4] = 2;
+        assert_eq!(thin_needs_check(&sb), Some(false));
+        sb[4] = 1;
+        assert_eq!(thin_needs_check(&sb), Some(true));
+        assert_eq!(thin_needs_check(&sb[..40]), Some(true));
+        assert_eq!(thin_needs_check(&sb[..39]), None);
+    }
+
+    // ZFS and btrfs.
+
+    #[test]
+    fn zpool_import_listing() {
+        // autorewritten
+        let pool = |name: &str, id: &str, state: &str, said: &str| ScanPool {
+            name: name.into(),
+            id: id.into(),
+            state: state.into(),
+            said: said.into(),
+        };
+        let scan = "   pool: rpool\n     id: 123\n  state: DEGRADED\n status: One or more devices are missing.\n action: The pool can be imported: it lacks a device.\n config:\n\n\trpool  DEGRADED\n\t  mirror-0  DEGRADED\ncomment: x\n  state: of the art\n     id: 9\n   pool: my pool \n     id: 7\n  state: ONLINE\n";
+        assert_eq!(
+            import_scan(scan),
+            [
+                pool(
+                    "rpool",
+                    "123",
+                    "DEGRADED",
+                    "One or more devices are missing. The pool can be imported: it lacks a device."
+                ),
+                pool("my pool ", "7", "ONLINE", ""),
+            ]
+        );
+        assert_eq!(import_scan("no pools available to import\n"), []);
+        // Nothing before the first pool is its own.
+        assert_eq!(import_scan("id: 1\npool: p\n"), [pool("p", "", "", "")]);
+    }
+
+    #[test]
+    fn zpool_status_vdevs() {
+        // autorewritten
+        let status = "  pool: rpool\n state: DEGRADED\nstatus: x DEGRADED\n  scan: resilvered OFFLINE\nconfig:\n\n\tNAME          STATE     READ WRITE CKSUM\n\trpool         DEGRADED     0     0     0\n\t  mirror-0    DEGRADED     0     0     0\n\t    /dev/vda3 ONLINE       0     0     0\n\t    1234567   UNAVAIL      0     0     0  was /dev/vdb3\n\t    a REMOVED\n\t    b FAULTED\n\t    c OFFLINE\n\nerrors: No known data errors\nd UNAVAIL\n";
+        assert_eq!(
+            status_not_online(status, "rpool"),
+            pairs(&[
+                ("mirror-0", "DEGRADED"),
+                ("1234567", "UNAVAIL"),
+                ("a", "REMOVED"),
+                ("b", "FAULTED"),
+                ("c", "OFFLINE"),
+            ])
+        );
+        assert_eq!(status_not_online("scan: x\na UNAVAIL\n", "rpool"), []);
+    }
+
+    #[test]
+    fn zfs_rows() {
+        // autorewritten
+        let got = "z\tmounted\tyes\na b\tmounted\tno\nz\tcanmount\ton\nwarning: x\nz\tmounted\t -\nz\ta\tb\tc\n";
+        assert_eq!(
+            zfs_get(got),
+            [
+                (
+                    "z".to_string(),
+                    map(&[("mounted", " -"), ("canmount", "on")])
+                ),
+                ("a b".to_string(), map(&[("mounted", "no")])),
+            ]
+        );
+        assert_eq!(
+            tab_rows("a\t\tb c\n\n \n"),
+            [vec!["a", "", "b c"], vec![" "]]
+        );
+    }
+
+    #[test]
+    fn btrfs_superblock_dumps() {
+        let dump = "chunk_root_level\t0\nchunk_root\t\t22020096\nflags\t\t\t0x100000001\n\t\t\t( WRITTEN |\n\t\t\t  SEEDING )\ndev_item.uuid\t\tu\ndev_item.devid\t\t3\n";
+        assert_eq!(btrfs_devid(dump), Some(3));
+        assert_eq!(btrfs_chunk_root(dump), Some("22020096"));
+        assert!(btrfs_seeding(dump));
+        assert!(!btrfs_seeding("flags\t0x1\n"));
+        assert!(!btrfs_seeding("incompat_flags\t0x100000000\n"));
+        assert_eq!(btrfs_devid("devid 3\n"), None);
+        assert_eq!(btrfs_chunk_root("chunk_root_level 0\n"), None);
+    }
+
+    #[test]
+    fn btrfs_chunk_tree_devices() {
+        let dump = "\tdevid 1 total_bytes 10\n\t\tuuid x\n\t\tfsid aa\n\tdevid 2 total_bytes 10\n\t\tfsid bb\n\t\tfsid cc\n";
+        assert_eq!(
+            btrfs_chunk_devs(dump),
+            [(1, "aa".to_string()), (2, "bb".to_string())]
+        );
+    }
+
+    #[test]
+    fn btrfs_subvolumes() {
+        // autorewritten
+        let subvol = |id: u64, parent_uuid: &str, path: &str| Subvol {
+            id,
+            parent_uuid: parent_uuid.into(),
+            path: path.into(),
+        };
+        let list = "ID 256 gen 30 top level 5 parent_uuid - path @\nID 257 gen 31 top level 5 path a path b \nno subvolume\nID 300 gen 40 top level 256 parent_uuid 1a2b path @/.snapshots/1/snapshot\n";
+        assert_eq!(
+            subvol_list(list),
+            [
+                subvol(256, "-", "@"),
+                subvol(257, "-", "a path b "),
+                subvol(300, "1a2b", "@/.snapshots/1/snapshot"),
+            ]
+        );
+        assert_eq!(get_default("ID 5 (FS_TREE)\n"), Some(5));
+        assert_eq!(get_default("ID 256 gen 9 top level 5 path @\n"), Some(256));
+        assert_eq!(get_default("ERROR: x\nID 5 (FS_TREE)\n"), None);
+    }
+
+    // Mount options.
+
+    #[test]
+    fn btrfs_mount_options() {
+        // autorewritten
+        let clean = "ro,rescue=nologreplay";
+        assert_eq!(
+            btrfs_options(
+                "defaults,noatime,subvol=@,compress=zstd:1,space_cache=v2,x-systemd.device-timeout=0,discard=async"
+            ),
+            format!("noatime,subvol=@,compress=zstd:1,{clean}")
+        );
+        for gone in "rw ro defaults auto noauto nofail user users nouser owner group _netdev \
+            comment clear_cache rescan_uuid_tree space_cache nospace_cache autodefrag \
+            noautodefrag commit flushoncommit noflushoncommit skip_balance discard nodiscard \
+            usebackuproot recovery rescue nologreplay degraded enospc_debug fatal_errors \
+            ssd_spread x-a check_int check_int_data"
+            .split_whitespace()
+        {
+            assert_eq!(
+                btrfs_options(&format!("{gone},,{gone}=1=2")),
+                clean,
+                "{gone}"
+            );
+        }
+        assert_eq!(
+            btrfs_options("ssd,subvolid=5,X-a"),
+            format!("ssd,subvolid=5,X-a,{clean}")
+        );
+    }
+
+    #[test]
+    fn fstab_options_kept_and_left_out() {
+        // autorewritten
+        for (fstype, fstab, options) in [
+            (
+                "ext4",
+                "defaults, noatime ,errors=remount-ro,,data=journal,noatime",
+                "ro,noload,noatime,errors=remount-ro",
+            ),
+            ("ext4", "errors=panic,noacl,nouser_xattr", "ro,noload"),
+            ("ext2", "errors=continue", "ro,errors=continue"),
+            ("ext3", "acl,user_xattr,uid=1", "ro,noload,acl,user_xattr"),
+            (
+                "xfs",
+                "logdev=/dev/a,rtdev=/dev/b,nouuid,noatime=1,acl",
+                "ro,norecovery,logdev=/dev/a,rtdev=/dev/b,nouuid",
+            ),
+            (
+                "f2fs",
+                "rw,noatime,relatime,strictatime,nodiratime,nodev,nosuid,noexec,errors=x",
+                "ro,noatime,relatime,strictatime,nodiratime,nodev,nosuid,noexec",
+            ),
+            ("vfat", "uid=1,uid=2,flush", "ro,uid=1,uid=2,utf8"),
+            ("vfat", "uni_xlate", "ro,uni_xlate"),
+            ("btrfs", "noatime,rw", "noatime,ro,rescue=nologreplay"),
+        ] {
+            assert_eq!(fs_options(fstype, fstab), options, "{fstype} {fstab}");
+        }
+        for kept in "uid gid umask fmask dmask allow_utime codepage iocharset utf8 uni_xlate \
+            shortname nonumtail tz time_offset showexec quiet sys_immutable rodir dotsOK check \
+            errors"
+            .split_whitespace()
+        {
+            let fstab = format!("{kept}=1,utf8=0");
+            assert!(
+                fs_options("vfat", &fstab).starts_with(&format!("ro,{kept}=1")),
+                "{kept}"
+            );
+        }
+    }
+
+    #[test]
+    fn installed_kernels_fat_defaults() {
+        // autorewritten
+        let defaults = |utf8: bool, iocharset: Option<&str>| FatDefaults {
+            utf8,
+            iocharset: iocharset.map(str::to_string),
+        };
+        for (config, fat) in [
+            (
+                "CONFIG_VFAT_FS=m\nCONFIG_FAT_DEFAULT_IOCHARSET=\"iso8859-1\"\nCONFIG_FAT_DEFAULT_UTF8=y\n",
+                Some(defaults(true, Some("iso8859-1"))),
+            ),
+            (
+                " CONFIG_VFAT_FS=y\n# CONFIG_FAT_DEFAULT_UTF8 is not set\nCONFIG_FAT_DEFAULT_IOCHARSET=\"a_b\"\nCONFIG_FAT_DEFAULT_IOCHARSET=\"\"\n",
+                Some(defaults(false, Some("a_b"))),
+            ),
+            (
+                "CONFIG_VFAT_FS=y\nCONFIG_FAT_DEFAULT_IOCHARSET=\"x,y\"\n",
+                Some(defaults(false, None)),
+            ),
+            ("CONFIG_VFAT_FS=n\nCONFIG_FAT_DEFAULT_UTF8=y\n", None),
+            ("# CONFIG_VFAT_FS is not set\n", None),
+        ] {
+            assert_eq!(fat_defaults(config), fat, "{config}");
+        }
+
+        let (alpine, ubuntu) = (defaults(true, Some("ascii")), defaults(false, None));
+        for (fstab, fat, options) in [
+            ("", Some(&alpine), "ro,utf8,iocharset=ascii"),
+            ("", Some(&ubuntu), "ro"),
+            ("", None, "ro,utf8"),
+            ("utf8", Some(&ubuntu), "ro,utf8"),
+            (
+                "utf8=0,iocharset=koi8-r",
+                Some(&alpine),
+                "ro,utf8=0,iocharset=koi8-r",
+            ),
+            (
+                "uni_xlate=1",
+                Some(&alpine),
+                "ro,uni_xlate=1,iocharset=ascii",
+            ),
+        ] {
+            assert_eq!(fs_options_fat("vfat", fstab, fat), options, "{fstab}");
+        }
+        assert_eq!(fs_options_fat("ext2", "", Some(&alpine)), "ro");
+    }
+
+    #[test]
+    fn options_when_the_kernel_refuses_fstabs() {
+        // autorewritten
+        for (fstype, clean) in [
+            ("ext2", "ro"),
+            ("ext3", "ro,noload"),
+            ("ext4", "ro,noload"),
+            ("xfs", "ro,norecovery"),
+            ("btrfs", "ro,rescue=nologreplay"),
+            ("vfat", "ro"),
+        ] {
+            assert_eq!(clean_options(fstype), clean);
+            assert_eq!(fallback_options(fstype, "ro,codepage=850"), clean);
+        }
+        assert_eq!(fallback_options("xfs", "utf8"), "ro,norecovery");
+        for (opts, fallback) in [
+            ("ro, utf8 ", "ro,utf8"),
+            ("ro,utf8=1", "ro,utf8"),
+            ("ro,utf8=0", "ro"),
+            ("ro,utf8=no", "ro"),
+            ("ro,utf8=false", "ro"),
+            ("ro,utf8x", "ro"),
+        ] {
+            assert_eq!(fallback_options("vfat", opts), fallback, "{opts}");
+        }
+    }
+
+    // Command lines and fstab specs.
+
+    const LUKS: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+
+    #[test]
+    fn luks_name_on_a_command_line() {
+        // autorewritten
+        for (line, name) in [
+            (
+                "GRUB_CMDLINE_LINUX=\"quiet rd.luks.name=@=root\"\n",
+                Some("root"),
+            ),
+            ("'luks.name=@=a=b'", Some("a=b")),
+            (
+                "options cryptdevice=UUID=@:cryptroot:allow-discards root=/dev/mapper/cryptroot",
+                Some("cryptroot"),
+            ),
+            (
+                "default_kernel_opts=\"cryptroot=UUID=@ cryptdm=lukscrypt\"",
+                Some("lukscrypt"),
+            ),
+            // The first word that gives a name; cryptroot's only if none does.
+            (
+                "cryptroot=UUID=@ cryptdm=a luks.name=@= cryptdevice=UUID=@:b rd.luks.name=@=c",
+                Some("b"),
+            ),
+            ("cryptroot=UUID=@", None),
+            ("cryptroot=UUID=@ cryptdm= cryptdm=x", None),
+            ("cryptdm=x cryptroot=/dev/sda2", None),
+            ("cryptdevice=/dev/sda2:x", None),
+        ] {
+            let line = line.replace('@', LUKS);
+            assert_eq!(cmdline_luks_name(&line, LUKS).as_deref(), name, "{line}");
+            assert_eq!(cmdline_luks_name(&line, "ffff"), None, "{line}");
+            // Written another way, it is the same volume.
+            let bare = LUKS.replace('-', "").to_uppercase();
+            assert_eq!(cmdline_luks_name(&line, &bare).as_deref(), name, "{line}");
+        }
+    }
+
+    #[test]
+    fn comments_go_from_a_file_of_command_lines() {
+        // autorewritten
+        for (text, said) in [
+            ("# all\nid=a#b c # d # e\n", "\nid=a#b c \n"),
+            ("a\t#b\r\n'#c'", "a\t\n'#c'\n"),
+            ("", ""),
+        ] {
+            assert_eq!(uncommented(text), said);
+        }
+        let text = format!("# rd.luks.name={LUKS}=a\nroot=x # luks.name={LUKS}=b\n");
+        assert_eq!(cmdline_luks_name(&uncommented(&text), LUKS), None);
+    }
+
+    #[test]
+    fn crypt_root_devices() {
+        // autorewritten
+        for (text, opened) in [
+            (
+                "cryptdevice=/dev/sda2:a:discard cryptdevice=LABEL=x\ncryptroot=PARTUUID=p-1 cryptdm=b\n",
+                &[("/dev/sda2", "a"), ("PARTUUID=p-1", "b")][..],
+            ),
+            // Each half on a line of its own.
+            ("cryptroot=/dev/sda3\ncryptdm=c", &[]),
+            ("cryptdevice=:d cryptdevice=/dev/sda4:", &[]),
+            // Joined by a backslash.
+            (
+                "X='cryptroot=/dev/sda2 \\\n cryptdm=a'",
+                &[("/dev/sda2", "a")],
+            ),
+            // The first of each, after the line's cryptdevices.
+            (
+                "cryptdm=a cryptroot=x cryptroot=y cryptdm=b cryptdevice=z:c",
+                &[("z", "c"), ("x", "a")],
+            ),
+        ] {
+            assert_eq!(cmdline_crypt_root(text), pairs(opened), "{text}");
+        }
+    }
+
+    #[test]
+    fn root_on_a_command_line() {
+        // autorewritten
+        for (line, root) in [
+            (
+                "root=/dev/sda2 cryptroot=x \"root=UUID=F\" ro",
+                Some("UUID=F"),
+            ),
+            ("root=a root=", Some("")),
+            ("cryptroot=x", None),
+        ] {
+            assert_eq!(cmdline_root(line).as_deref(), root, "{line}");
         }
     }
 
     #[test]
     fn rootflags_subvolumes() {
-        let cfg = "menuentry 'Ubuntu' {\n\tlinux\t/@/boot/vmlinuz root=UUID=F ro rootflags=subvol=@  quiet splash\n}\n\tlinux /vmlinuz root=/dev/sda2 rootflags=compress=zstd,subvolid=259\nGRUB_CMDLINE_LINUX=\"rootflags=subvol=/@snapshots/1/snapshot\"\nlinux /vmlinuz root=UUID=F ro quiet\n";
+        // autorewritten
+        let boot = |root: Option<&str>, subvol: Option<&str>, subvolid| BootSubvol {
+            root: root.map(str::to_string),
+            subvol: subvol.map(str::to_string),
+            subvolid,
+        };
+        let cfg = "menuentry 'Ubuntu' {\n\tlinux\t/@/boot/vmlinuz root=UUID=F ro rootflags=subvol=@  quiet splash\n}\n\tlinux /vmlinuz root=/dev/sda2 rootflags=compress=zstd,subvolid=259\nGRUB_CMDLINE_LINUX=\"rootflags=subvol=/@snapshots/1/snapshot\"\nlinux /vmlinuz root=UUID=F ro quiet\nroot=a rootflags=subvol=x root=b rootflags=subvol=//y,subvolid=7\nrootflags=noatime\nrootflags=subvol=/\nrootflags=subvolid=x\n";
         assert_eq!(
             cmdline_root_subvols(cfg),
             [
-                BootSubvol {
-                    root: Some("UUID=F".into()),
-                    subvol: Some("@".into()),
-                    subvolid: None
-                },
-                BootSubvol {
-                    root: Some("/dev/sda2".into()),
-                    subvol: None,
-                    subvolid: Some(259)
-                },
-                BootSubvol {
-                    root: None,
-                    subvol: Some("@snapshots/1/snapshot".into()),
-                    subvolid: None
-                },
+                boot(Some("UUID=F"), Some("@"), None),
+                boot(Some("/dev/sda2"), None, Some(259)),
+                boot(None, Some("@snapshots/1/snapshot"), None),
+                boot(Some("b"), Some("y"), Some(7)),
+                boot(None, Some(""), None),
             ]
         );
     }
 
     #[test]
     fn abroot_default_entry() {
-        let cfg = "set default=1\nmenuentry 'A' {\n  configfile \"(vos-a)/grub.cfg\"\n}\nmenuentry 'B' {\n  configfile \"(vos-b)/grub.cfg\"\n}\n";
-        assert_eq!(abroot_present(cfg).as_deref(), Some("vos-b"));
-        assert_eq!(
-            abroot_present(&cfg.replace("default=1", "default=\"0\"")).as_deref(),
-            Some("vos-a")
-        );
+        // autorewritten
+        let menu = "configfile vos-b\nmenuentry 'A' {\n  search vos-b\n  configfile \"(hd0)/x\"\n  configfile \"(vos-a)/grub.cfg\"\n}\n menuentry\t'B' {\n  configfile \"(vos-b)/grub.cfg\"\n}\n";
+        for (default, label) in [
+            ("set default=1\n", Some("vos-b")),
+            (" set default=\"0\"\nset default=1\n", Some("vos-a")),
+            ("set default='1'\n", Some("vos-b")),
+            ("set default=${saved_entry}\n", Some("vos-a")),
+            ("", Some("vos-a")),
+            ("set default=2\n", None),
+        ] {
+            let cfg = format!("{default}{menu}");
+            assert_eq!(abroot_present(&cfg).as_deref(), label, "{default}");
+        }
     }
 
     #[test]
-    fn lvm_names() {
-        assert_eq!(dm_name("my-vg", "thin-pool"), "my--vg-thin--pool");
-        assert_eq!(regex_exact("/dev/mapper/a.b"), "^/dev/mapper/a\\.b$");
-        assert_eq!(
-            regex_exact(r"/dev/mapper/a\x20b"),
-            r"^/dev/mapper/a\\\\x20b$"
-        );
-        let r = r#"{"report":[{"lv":[{"vg_name":"vg","lv_name":"[pool_tmeta]","thin_id":""},{"vg_name":"vg","lv_name":"root","thin_id":"1"}]}],"log":[]}"#;
-        assert!(lvm_report(r, "vg").is_err());
-        assert!(lvm_report(r#"{"report":[{"lv":["x"]}]}"#, "lv").is_err());
-        assert!(
-            lvm_report(r#"{"report":[{"lv":[]}]}"#, "lv")
-                .unwrap()
-                .is_empty()
-        );
-        let rows = lvm_report(r, "lv").unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1]["thin_id"], "1");
-        // A PV on a mapping whose name device-mapper escapes, as LVM
-        // 2.03.31 prints it, and as LVM does since 2.03.33.
-        let r = r#"{"report":[{"pv":[{"pv_name":"/dev/mapper/donn\xc3\xa9es", "vg_name":""}]}],"log":[]}"#;
-        for r in [r, &r.replace('\\', r"\\")] {
-            let rows = lvm_report(r, "pv").unwrap();
-            assert_eq!(rows[0]["pv_name"], r"/dev/mapper/donn\xc3\xa9es");
+    fn udev_link_names_decode() {
+        // autorewritten
+        for (link, name) in [
+            ("data,\\x20\\x22x\\x22", "data, \"x\""),
+            ("a\\x2fb", "a/b"),
+            ("a\\x2Fb", "a/b"),
+            ("\\xc3\\xa9", "é"),
+            ("plain-name_1", "plain-name_1"),
+            ("odd\\xZZ\\", "odd\\xZZ\\"),
+            ("\\x\\x2", "\\x\\x2"),
+        ] {
+            assert_eq!(unhex_udev(link), name, "{link}");
+        }
+    }
+
+    #[test]
+    fn specs_that_name_a_device() {
+        for spec in ["/dev/sda1", "UUID=X", "PARTLABEL=a b=c", "ID="] {
+            assert!(names_device(spec), "{spec}");
+        }
+        for spec in ["none", "/img", "/dev", "host:/path", "=x", "uuid=x", "A1=x"] {
+            assert!(!names_device(spec), "{spec}");
+        }
+    }
+
+    #[test]
+    fn mergerfs_branches_of_a_line() {
+        // autorewritten
+        for (spec, pooled) in [
+            ("/d1", &[("/d1", "/d1")][..]),
+            (
+                "/d1=RW:/d2=NC,10G:/a=b",
+                &[("/d1", "/d1"), ("/d2", "/d2"), ("/a=b", "/a=b")],
+            ),
+            (
+                "/mnt/disk*:/mnt/[ab]/x=RO:/*",
+                &[
+                    ("/mnt/disk*", "/mnt/"),
+                    ("/mnt/[ab]/x", "/mnt/"),
+                    ("/*", "/"),
+                ],
+            ),
+            (
+                "/a/b?c/d*:d*:/a=b=RO",
+                &[("/a/b?c/d*", "/a/"), ("d*", ""), ("/a=b", "/a=b")],
+            ),
+        ] {
+            assert_eq!(mergerfs_branches(spec), pooled, "{spec}");
+        }
+    }
+
+    #[test]
+    fn udev_link_of_a_tag() {
+        // autorewritten
+        for (spec, link) in [
+            ("UUID=AB12-CD34", "/dev/disk/by-uuid/AB12-CD34"),
+            ("LABEL=my data", "/dev/disk/by-label/my\\x20data"),
+            ("PARTUUID=\"0a-01\"", "/dev/disk/by-partuuid/0a-01"),
+            ("PARTLABEL=a/b", "/dev/disk/by-partlabel/a\\x2fb"),
+            ("LABEL=\"a", "/dev/disk/by-label/\\x22a"),
+            ("/dev/zvol/rpool/vm", "/dev/zvol/rpool/vm"),
+            ("ID=x y", "ID=x y"),
+        ] {
+            assert_eq!(udev_link(spec), link);
         }
     }
 }

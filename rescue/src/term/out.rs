@@ -64,13 +64,25 @@ pub struct LineSet {
 }
 
 impl LineSet {
-    pub const ALL: LineSet = LineSet { utf8: true, dec: true };
+    pub const ALL: LineSet = LineSet {
+        utf8: true,
+        dec: true,
+    };
     /// The Linux VT and illumos's tem: no DEC (ESC ( 0 is ignored or printed).
-    pub const NO_DEC: LineSet = LineSet { utf8: true, dec: false };
+    pub const NO_DEC: LineSet = LineSet {
+        utf8: true,
+        dec: false,
+    };
     /// wscons: no UTF-8 (each byte is a glyph).
-    pub const NO_UTF8: LineSet = LineSet { utf8: false, dec: true };
+    pub const NO_UTF8: LineSet = LineSet {
+        utf8: false,
+        dec: true,
+    };
     /// syscons, and wscons on a framebuffer: ASCII only.
-    pub const ASCII: LineSet = LineSet { utf8: false, dec: false };
+    pub const ASCII: LineSet = LineSet {
+        utf8: false,
+        dec: false,
+    };
 
     pub fn has(self, l: Lines) -> bool {
         match l {
@@ -103,10 +115,20 @@ pub struct Caps {
 }
 
 impl Caps {
-    pub const ALL: Caps = Caps { joined_sgr: true, hide_cursor: true, clear: true };
-    pub const NONE: Caps = Caps { joined_sgr: false, hide_cursor: false, clear: false };
+    pub const ALL: Caps = Caps {
+        joined_sgr: true,
+        hide_cursor: true,
+        clear: true,
+    };
+    pub const NONE: Caps = Caps {
+        joined_sgr: false,
+        hide_cursor: false,
+        clear: false,
+    };
 }
 
+/// The eight colours by their SGR number, which goes on top of 30 for the
+/// foreground and 40 for the background.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Colour {
     Black = 0,
@@ -119,6 +141,7 @@ pub enum Colour {
     White,
 }
 
+/// How a character looks.  A colour of None is the console's own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Attr {
     pub fg: Option<Colour>,
@@ -128,19 +151,35 @@ pub struct Attr {
 }
 
 impl Attr {
-    pub const PLAIN: Attr = Attr { fg: None, bg: None, bold: false, reverse: false };
+    pub const PLAIN: Attr = Attr {
+        fg: None,
+        bg: None,
+        bold: false,
+        reverse: false,
+    };
 
     pub const fn colours(fg: Colour, bg: Colour) -> Attr {
-        Attr { fg: Some(fg), bg: Some(bg), bold: false, reverse: false }
+        Attr {
+            fg: Some(fg),
+            bg: Some(bg),
+            ..Attr::PLAIN
+        }
     }
 
     /// Focus: reverse and bold, in colour and in mono.
     pub const fn focus(self) -> Attr {
-        Attr { fg: self.fg, bg: self.bg, bold: true, reverse: true }
+        Attr {
+            bold: true,
+            reverse: true,
+            ..self
+        }
     }
 
     pub const fn reverse(self) -> Attr {
-        Attr { fg: self.fg, bg: self.bg, bold: self.bold, reverse: true }
+        Attr {
+            reverse: true,
+            ..self
+        }
     }
 }
 
@@ -160,57 +199,64 @@ pub enum Glyph {
 }
 
 impl Glyph {
-    pub fn utf8(self) -> char {
+    /// The glyph in every line style: UTF-8, DEC's line set, ASCII.
+    fn forms(self) -> (char, u8, u8) {
+        // autorewritten
         match self {
-            Glyph::Horiz => '\u{2500}',
-            Glyph::Vert => '\u{2502}',
-            Glyph::TopLeft => '\u{250c}',
-            Glyph::TopRight => '\u{2510}',
-            Glyph::BottomLeft => '\u{2514}',
-            Glyph::BottomRight => '\u{2518}',
-            Glyph::TeeLeft => '\u{251c}',
-            Glyph::TeeRight => '\u{2524}',
-            Glyph::TeeTop => '\u{252c}',
-            Glyph::TeeBottom => '\u{2534}',
+            Glyph::Horiz => ('─', b'q', b'-'),
+            Glyph::Vert => ('│', b'x', b'|'),
+            Glyph::TopLeft => ('┌', b'l', b'+'),
+            Glyph::TopRight => ('┐', b'k', b'+'),
+            Glyph::BottomLeft => ('└', b'm', b'+'),
+            Glyph::BottomRight => ('┘', b'j', b'+'),
+            Glyph::TeeLeft => ('├', b't', b'+'),
+            Glyph::TeeRight => ('┤', b'u', b'+'),
+            Glyph::TeeTop => ('┬', b'w', b'+'),
+            Glyph::TeeBottom => ('┴', b'v', b'+'),
         }
     }
 
+    pub fn utf8(self) -> char {
+        self.forms().0
+    }
+
+    /// The letter that draws it once DEC line drawing is on.
     pub fn dec(self) -> u8 {
-        match self {
-            Glyph::Horiz => b'q',
-            Glyph::Vert => b'x',
-            Glyph::TopLeft => b'l',
-            Glyph::TopRight => b'k',
-            Glyph::BottomLeft => b'm',
-            Glyph::BottomRight => b'j',
-            Glyph::TeeLeft => b't',
-            Glyph::TeeRight => b'u',
-            Glyph::TeeTop => b'w',
-            Glyph::TeeBottom => b'v',
-        }
+        self.forms().1
     }
 
     pub fn ascii(self) -> u8 {
-        match self {
-            Glyph::Horiz => b'-',
-            Glyph::Vert => b'|',
-            _ => b'+',
-        }
+        self.forms().2
     }
 }
 
+/// DEC line drawing: from `ESC ( 0` to `ESC ( B`, letters print as line
+/// glyphs.
+const DEC_ON: &str = "\x1b(0";
+const DEC_OFF: &str = "\x1b(B";
+
+/// One frame's bytes, and what the terminal is set to once it has them.
 pub struct Out {
     pub buf: Vec<u8>,
     pub lines: Lines,
     pub colour: bool,
     pub caps: Caps,
+    /// The attributes the terminal has; None when that isn't known.
     cur: Option<Attr>,
+    /// DEC line drawing is on.
     dec_on: bool,
 }
 
 impl Out {
     pub fn new(lines: Lines, colour: bool, caps: Caps) -> Out {
-        Out { buf: Vec::with_capacity(8192), lines, colour, caps, cur: None, dec_on: false }
+        Out {
+            buf: Vec::with_capacity(8192),
+            lines,
+            colour,
+            caps,
+            cur: None,
+            dec_on: false,
+        }
     }
 
     /// The frame so far, leaving the Out empty (its state kept).
@@ -225,10 +271,10 @@ impl Out {
     /// bko-rescue, another program) would show letters as line glyphs.
     pub fn forget(&mut self) {
         self.cur = None;
-        if self.lines == Lines::Dec {
-            self.buf.extend_from_slice(b"\x1b(B");
-        }
         self.dec_on = false;
+        if self.lines == Lines::Dec {
+            self.send(DEC_OFF);
+        }
     }
 
     /// The attributes the terminal has now, as far as this Out knows.
@@ -237,22 +283,25 @@ impl Out {
     }
 
     /// `a` as this profile sends it: without colours in mono.
-    pub fn effective(&self, a: Attr) -> Attr {
-        if self.colour {
-            a
-        } else {
-            Attr { fg: None, bg: None, ..a }
+    pub fn effective(&self, mut a: Attr) -> Attr {
+        if !self.colour {
+            a.fg = None;
+            a.bg = None;
         }
+        a
     }
 
-    fn csi(&mut self) {
-        self.buf.extend_from_slice(b"\x1b[");
+    fn send(&mut self, s: &str) {
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn repeat(&mut self, byte: u8, n: usize) {
+        self.buf.resize(self.buf.len() + n, byte);
     }
 
     /// Move to `row`, `col`, both from 1.
     pub fn move_to(&mut self, row: u16, col: u16) {
-        self.csi();
-        self.buf.extend_from_slice(format!("{row};{col}H").as_bytes());
+        self.send(&format!("\x1b[{row};{col}H"));
     }
 
     /// `ESC [ 2 J` where the console takes it; false when it doesn't, and
@@ -262,19 +311,19 @@ impl Out {
             return false;
         }
         self.attr(Attr::PLAIN);
-        self.buf.extend_from_slice(b"\x1b[2J");
+        self.send("\x1b[2J");
         true
     }
 
     pub fn hide_cursor(&mut self) {
         if self.caps.hide_cursor {
-            self.buf.extend_from_slice(b"\x1b[?25l");
+            self.send("\x1b[?25l");
         }
     }
 
     pub fn show_cursor(&mut self) {
         if self.caps.hide_cursor {
-            self.buf.extend_from_slice(b"\x1b[?25h");
+            self.send("\x1b[?25h");
         }
     }
 
@@ -283,65 +332,52 @@ impl Out {
     /// a colour away needs `0` and everything again (22, 27, 39 and 49
     /// aren't in the set every console takes).
     pub fn attr(&mut self, a: Attr) {
+        // autorewritten
         let a = self.effective(a);
         if self.cur == Some(a) {
             return;
         }
+        let takes_away = |c: Attr| {
+            (c.bold && !a.bold)
+                || (c.reverse && !a.reverse)
+                || (c.fg.is_some() && a.fg.is_none())
+                || (c.bg.is_some() && a.bg.is_none())
+        };
         let mut params: Vec<u8> = Vec::with_capacity(5);
-        match self.cur {
-            Some(c)
-                if (a.bold || !c.bold)
-                    && (a.reverse || !c.reverse)
-                    && (a.fg.is_some() || c.fg.is_none())
-                    && (a.bg.is_some() || c.bg.is_none()) =>
-            {
-                if a.bold && !c.bold {
-                    params.push(1);
-                }
-                if a.reverse && !c.reverse {
-                    params.push(7);
-                }
-                if let Some(f) = a.fg.filter(|_| a.fg != c.fg) {
-                    params.push(30 + f as u8);
-                }
-                if let Some(b) = a.bg.filter(|_| a.bg != c.bg) {
-                    params.push(40 + b as u8);
-                }
-            }
+        // What is set already, and so isn't sent: nothing after a `0`.
+        let from = match self.cur {
+            Some(c) if !takes_away(c) => c,
             _ => {
                 params.push(0);
-                if a.bold {
-                    params.push(1);
-                }
-                if a.reverse {
-                    params.push(7);
-                }
-                if let Some(f) = a.fg {
-                    params.push(30 + f as u8);
-                }
-                if let Some(b) = a.bg {
-                    params.push(40 + b as u8);
-                }
+                Attr::PLAIN
             }
+        };
+        if a.bold && !from.bold {
+            params.push(1);
         }
-        if self.caps.joined_sgr {
-            self.csi();
-            let joined: Vec<String> = params.iter().map(u8::to_string).collect();
-            self.buf.extend_from_slice(joined.join(";").as_bytes());
-            self.buf.push(b'm');
-        } else {
-            for p in params {
-                self.csi();
-                self.buf.extend_from_slice(p.to_string().as_bytes());
-                self.buf.push(b'm');
-            }
+        if a.reverse && !from.reverse {
+            params.push(7);
         }
+        if a.fg != from.fg {
+            params.extend(a.fg.map(|fg| 30 + fg as u8));
+        }
+        if a.bg != from.bg {
+            params.extend(a.bg.map(|bg| 40 + bg as u8));
+        }
+        // All in one sequence, or each in a sequence of its own.
+        let between = if self.caps.joined_sgr { ";" } else { "m\x1b[" };
+        for (i, p) in params.iter().enumerate() {
+            self.send(if i == 0 { "\x1b[" } else { between });
+            self.send(&p.to_string());
+        }
+        self.send("m");
         self.cur = Some(a);
     }
 
+    /// DEC line drawing on or off, sent only when that is a change.
     fn dec(&mut self, on: bool) {
         if self.dec_on != on {
-            self.buf.extend_from_slice(if on { b"\x1b(0" } else { b"\x1b(B" });
+            self.send(if on { DEC_ON } else { DEC_OFF });
             self.dec_on = on;
         }
     }
@@ -362,30 +398,31 @@ impl Out {
             return;
         }
         self.dec(false);
-        let mut tmp = [0u8; 4];
-        let c = shown(c, self.lines);
-        self.buf.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+        self.send(shown(c, self.lines).encode_utf8(&mut [0; 4]));
     }
 
     /// Spaces: they leave DEC as it is, as `char` does.
     pub fn spaces(&mut self, n: usize) {
-        self.buf.resize(self.buf.len() + n, b' ');
+        self.repeat(b' ', n);
     }
 
+    /// `g`, `n` times.  DEC stays on after it, for the next glyph.
     pub fn glyphs(&mut self, g: Glyph, n: usize) {
+        // autorewritten
         match self.lines {
             Lines::Utf8 => {
-                let mut tmp = [0u8; 4];
-                let s = g.utf8().encode_utf8(&mut tmp);
+                // Encoded once, not again for every repeat.
+                let mut bytes = [0; 4];
+                let glyph = g.utf8().encode_utf8(&mut bytes);
                 for _ in 0..n {
-                    self.buf.extend_from_slice(s.as_bytes());
+                    self.send(glyph);
                 }
             }
             Lines::Dec => {
                 self.dec(true);
-                self.buf.resize(self.buf.len() + n, g.dec());
+                self.repeat(g.dec(), n);
             }
-            Lines::Ascii => self.buf.resize(self.buf.len() + n, g.ascii()),
+            Lines::Ascii => self.repeat(g.ascii(), n),
         }
     }
 
@@ -404,177 +441,466 @@ impl Out {
     /// used, spaces over every row of a `rows` x `cols` screen, the last
     /// row one cell short so nothing scrolls.
     pub fn reset_bytes(lines: Lines, caps: Caps, rows: u16, cols: u16) -> Vec<u8> {
-        let mut v = b"\x1b[0m".to_vec();
+        // autorewritten
+        let mut o = Out::new(lines, false, caps);
+        o.attr(Attr::PLAIN);
         if lines == Lines::Dec {
-            v.extend_from_slice(b"\x1b(B");
+            o.send(DEC_OFF);
         }
-        if caps.hide_cursor {
-            v.extend_from_slice(b"\x1b[?25h");
-        }
-        if caps.clear {
-            v.extend_from_slice(b"\x1b[2J");
-        } else {
+        o.show_cursor();
+        if !o.clear() {
             for row in 1..=rows {
-                v.extend_from_slice(format!("\x1b[{row};1H").as_bytes());
-                let n = if row == rows { cols.saturating_sub(1) } else { cols };
-                v.resize(v.len() + usize::from(n), b' ');
+                let short = u16::from(row == rows);
+                o.move_to(row, 1);
+                o.spaces(cols.saturating_sub(short).into());
             }
         }
-        v.extend_from_slice(b"\x1b[H");
-        v
+        o.send("\x1b[H");
+        o.buf
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Lines::{Ascii, Dec, Utf8};
 
     const BG: Attr = Attr::colours(Colour::White, Colour::Blue);
     const DLG: Attr = Attr::colours(Colour::Black, Colour::White);
 
-    fn out(lines: Lines, colour: bool, caps: Caps) -> Out {
-        Out::new(lines, colour, caps)
+    const COLOURS: [Colour; 8] = [
+        Colour::Black,
+        Colour::Red,
+        Colour::Green,
+        Colour::Yellow,
+        Colour::Blue,
+        Colour::Magenta,
+        Colour::Cyan,
+        Colour::White,
+    ];
+
+    /// An Out in colour, for a console that takes every sequence.
+    fn out(lines: Lines) -> Out {
+        Out::new(lines, true, Caps::ALL)
+    }
+
+    /// What was sent since the last call.  A String, so a failure prints
+    /// the escapes readably.
+    fn sent(o: &mut Out) -> String {
+        String::from_utf8(o.take()).unwrap()
+    }
+
+    fn reset(lines: Lines, caps: Caps, rows: u16, cols: u16) -> String {
+        String::from_utf8(Out::reset_bytes(lines, caps, rows, cols)).unwrap()
+    }
+
+    #[test]
+    fn styles_by_name() {
+        // autorewritten
+        for (name, want) in [
+            ("utf8", Some(Utf8)),
+            ("utf-8", Some(Utf8)),
+            ("UTF-8", Some(Utf8)),
+            ("Dec", Some(Dec)),
+            ("ASCII", Some(Ascii)),
+            ("", None),
+            (" dec", None),
+            ("dec ", None),
+            ("utf_8", None),
+        ] {
+            assert_eq!(Lines::parse(name), want, "{name:?}");
+        }
+        for lines in [Utf8, Dec, Ascii] {
+            assert_eq!(Lines::parse(lines.name()), Some(lines));
+        }
+        assert_eq!(
+            [Utf8, Dec, Ascii].map(Lines::name),
+            ["utf8", "dec", "ascii"]
+        );
     }
 
     #[test]
     fn l_cycles_only_what_the_console_draws() {
-        use Lines::*;
-        assert_eq!([Utf8.next_in(LineSet::ALL), Dec.next_in(LineSet::ALL), Ascii.next_in(LineSet::ALL)], [Dec, Ascii, Utf8]);
-        assert_eq!([Utf8.next_in(LineSet::NO_DEC), Ascii.next_in(LineSet::NO_DEC)], [Ascii, Utf8]);
-        assert_eq!([Dec.next_in(LineSet::NO_UTF8), Ascii.next_in(LineSet::NO_UTF8)], [Ascii, Dec]);
-        // A forced style the console doesn't draw still leaves to one it does.
-        assert_eq!([Utf8.next_in(LineSet::ASCII), Dec.next_in(LineSet::ASCII), Ascii.next_in(LineSet::ASCII)], [Ascii; 3]);
-        assert_eq!(Dec.next_in(LineSet::NO_DEC), Ascii);
-        assert_eq!(LineSet::NO_DEC.names(), "utf8 ascii");
-        assert_eq!(LineSet::ASCII.names(), "ascii");
+        // autorewritten
+        assert_eq!([Utf8, Dec, Ascii].map(Lines::next), [Dec, Ascii, Utf8]);
+        // The style after Utf8, Dec and Ascii in each set.  A forced style
+        // the console doesn't draw still leaves to one it does.
+        for (set, names, after) in [
+            (LineSet::ALL, "utf8 dec ascii", [Dec, Ascii, Utf8]),
+            (LineSet::NO_DEC, "utf8 ascii", [Ascii, Ascii, Utf8]),
+            (LineSet::NO_UTF8, "dec ascii", [Dec, Ascii, Dec]),
+            (LineSet::ASCII, "ascii", [Ascii; 3]),
+        ] {
+            assert_eq!(set.names(), names);
+            assert_eq!([Utf8, Dec, Ascii].map(|l| l.next_in(set)), after, "{names}");
+        }
+    }
+
+    #[test]
+    fn focus_and_reverse_keep_the_rest() {
+        // autorewritten
+        let bold = Attr { bold: true, ..BG };
+        let reversed = Attr {
+            reverse: true,
+            ..BG
+        };
+        let both = Attr {
+            reverse: true,
+            ..bold
+        };
+        assert_eq!([BG, bold, reversed].map(Attr::focus), [both; 3]);
+        assert_eq!([BG, bold].map(Attr::reverse), [reversed, both]);
+        assert_eq!(Attr::default(), Attr::PLAIN);
     }
 
     #[test]
     fn attributes_joined_and_one_by_one() {
-        let mut o = out(Lines::Utf8, true, Caps::ALL);
+        let mut o = out(Utf8);
         o.attr(BG);
         o.attr(BG);
         o.attr(DLG.focus());
-        assert_eq!(o.take(), b"\x1b[0;37;44m\x1b[1;7;30;47m");
-        let mut o = out(Lines::Utf8, true, Caps::NONE);
+        assert_eq!(sent(&mut o), "\x1b[0;37;44m\x1b[1;7;30;47m");
+        let mut o = Out::new(Utf8, true, Caps::NONE);
         o.attr(DLG);
-        assert_eq!(o.take(), b"\x1b[0m\x1b[30m\x1b[47m");
+        assert_eq!(sent(&mut o), "\x1b[0m\x1b[30m\x1b[47m");
     }
 
     #[test]
-    fn adding_reverse_sends_only_seven() {
-        let mut o = out(Lines::Utf8, true, Caps::ALL);
+    fn plain_is_sent_until_the_terminal_is_known_to_be() {
+        let mut o = out(Utf8);
+        assert_eq!(o.current(), None);
+        o.attr(Attr::PLAIN);
+        o.attr(Attr::PLAIN);
+        assert_eq!(sent(&mut o), "\x1b[0m");
+        assert_eq!(o.current(), Some(Attr::PLAIN));
+    }
+
+    #[test]
+    fn adding_sends_only_what_is_new() {
+        // autorewritten
+        let mut o = out(Utf8);
         o.attr(DLG);
         o.take();
         o.attr(DLG.reverse());
-        o.attr(DLG);
-        assert_eq!(o.take(), b"\x1b[7m\x1b[0;30;47m");
+        assert_eq!(sent(&mut o), "\x1b[7m");
+        o.attr(DLG.focus());
+        assert_eq!(sent(&mut o), "\x1b[1m");
+        // One colour changed, the other left alone.
+        o.attr(Attr::colours(Colour::Red, Colour::White).focus());
+        assert_eq!(sent(&mut o), "\x1b[31m");
+        o.attr(Attr::colours(Colour::Red, Colour::Cyan).focus());
+        assert_eq!(sent(&mut o), "\x1b[46m");
     }
 
     #[test]
     fn taking_away_resets_and_adding_doesnt() {
-        let mut o = out(Lines::Utf8, true, Caps::NONE);
+        // autorewritten
+        let mut o = out(Utf8);
+        let bold = Attr { bold: true, ..DLG };
+        for (from, to, want) in [
+            (DLG.reverse(), DLG, "\x1b[0;30;47m"),
+            (bold, DLG, "\x1b[0;30;47m"),
+            (DLG, Attr { fg: None, ..DLG }, "\x1b[0;47m"),
+            (DLG, Attr { bg: None, ..DLG }, "\x1b[0;30m"),
+            // Bold goes, so the reverse that comes isn't sent alone.
+            (bold, DLG.reverse(), "\x1b[0;7;30;47m"),
+        ] {
+            o.attr(from);
+            o.take();
+            o.attr(to);
+            assert_eq!(sent(&mut o), want, "{from:?} to {to:?}");
+        }
+
+        let mut o = Out::new(Utf8, true, Caps::NONE);
         o.attr(BG);
         o.take();
         o.attr(DLG);
+        assert_eq!(sent(&mut o), "\x1b[30m\x1b[47m");
         o.attr(Attr::PLAIN);
+        assert_eq!(sent(&mut o), "\x1b[0m");
         o.attr(BG.focus());
+        assert_eq!(sent(&mut o), "\x1b[1m\x1b[7m\x1b[37m\x1b[44m");
         o.attr(BG);
-        assert_eq!(o.take(), b"\x1b[30m\x1b[47m\x1b[0m\x1b[1m\x1b[7m\x1b[37m\x1b[44m\x1b[0m\x1b[37m\x1b[44m");
+        assert_eq!(sent(&mut o), "\x1b[0m\x1b[37m\x1b[44m");
+    }
+
+    /// What a terminal set to `a` is set to after `bytes`, which may hold
+    /// only the SGR parameters every console takes.
+    fn after(mut a: Attr, bytes: &str) -> Attr {
+        // autorewritten
+        for sequence in bytes.split_terminator('m') {
+            for p in sequence.strip_prefix("\x1b[").unwrap().split(';') {
+                match p.parse::<usize>().unwrap() {
+                    0 => a = Attr::PLAIN,
+                    1 => a.bold = true,
+                    7 => a.reverse = true,
+                    n @ 30..=37 => a.fg = Some(COLOURS[n - 30]),
+                    n @ 40..=47 => a.bg = Some(COLOURS[n - 40]),
+                    n => panic!("SGR {n} in {bytes:?}"),
+                }
+            }
+        }
+        a
+    }
+
+    #[test]
+    fn every_change_ends_in_what_was_asked() {
+        // autorewritten
+        let mut attrs = Vec::new();
+        for fg in [None, Some(Colour::Black), Some(Colour::Cyan)] {
+            for bg in [None, Some(Colour::Black), Some(Colour::Red)] {
+                for (bold, reverse) in [(false, false), (false, true), (true, false), (true, true)]
+                {
+                    attrs.push(Attr {
+                        fg,
+                        bg,
+                        bold,
+                        reverse,
+                    });
+                }
+            }
+        }
+        for caps in [Caps::ALL, Caps::NONE] {
+            let mut o = Out::new(Utf8, true, caps);
+            for &from in &attrs {
+                for &to in &attrs {
+                    o.attr(from);
+                    o.take();
+                    o.attr(to);
+                    let bytes = sent(&mut o);
+                    assert_eq!(after(from, &bytes), to, "{from:?}: {bytes:?}");
+                    assert_eq!(o.current(), Some(to));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn never_256_colours_or_bright() {
+        // autorewritten
+        for (n, c) in COLOURS.into_iter().enumerate() {
+            let mut o = out(Dec);
+            o.attr(Attr::colours(c, c).focus());
+            o.attr(Attr::colours(c, c));
+            assert_eq!(
+                sent(&mut o),
+                format!("\x1b[0;1;7;3{n};4{n}m\x1b[0;3{n};4{n}m")
+            );
+        }
     }
 
     #[test]
     fn mono_drops_colours_only() {
-        let mut o = out(Lines::Ascii, false, Caps::ALL);
+        let mut o = Out::new(Ascii, false, Caps::ALL);
         o.attr(BG);
         o.attr(DLG);
         o.attr(DLG.focus());
-        assert_eq!(o.take(), b"\x1b[0m\x1b[1;7m");
+        assert_eq!(sent(&mut o), "\x1b[0m\x1b[1;7m");
+        assert_eq!(o.effective(BG.focus()), Attr::PLAIN.focus());
+        assert_eq!(o.current(), Some(Attr::PLAIN.focus()));
+        assert_eq!(out(Ascii).effective(BG.focus()), BG.focus());
+    }
+
+    #[test]
+    fn glyphs_in_every_style() {
+        // autorewritten
+        for (g, utf8, dec, ascii) in [
+            (Glyph::Horiz, '─', b'q', b'-'),
+            (Glyph::Vert, '│', b'x', b'|'),
+            (Glyph::TopLeft, '┌', b'l', b'+'),
+            (Glyph::TopRight, '┐', b'k', b'+'),
+            (Glyph::BottomLeft, '└', b'm', b'+'),
+            (Glyph::BottomRight, '┘', b'j', b'+'),
+            (Glyph::TeeLeft, '├', b't', b'+'),
+            (Glyph::TeeRight, '┤', b'u', b'+'),
+            (Glyph::TeeTop, '┬', b'w', b'+'),
+            (Glyph::TeeBottom, '┴', b'v', b'+'),
+        ] {
+            assert_eq!((g.utf8(), g.dec(), g.ascii()), (utf8, dec, ascii), "{g:?}");
+        }
     }
 
     #[test]
     fn line_styles() {
+        // autorewritten
         for (lines, want) in [
-            (Lines::Utf8, "┌─x│".as_bytes().to_vec()),
-            (Lines::Dec, b"\x1b(0lq\x1b(Bx\x1b(0x\x1b(B".to_vec()),
-            (Lines::Ascii, b"+-x|".to_vec()),
+            (Utf8, "┌──x│"),
+            (Dec, "\x1b(0lqq\x1b(Bx\x1b(0x\x1b(B"),
+            (Ascii, "+--x|"),
         ] {
-            let mut o = out(lines, true, Caps::ALL);
+            let mut o = out(lines);
             o.glyph(Glyph::TopLeft);
-            o.glyph(Glyph::Horiz);
+            o.glyphs(Glyph::Horiz, 2);
             o.text("x");
             o.glyph(Glyph::Vert);
             o.end();
-            assert_eq!(o.take(), want, "{lines:?}");
+            o.end();
+            assert_eq!(sent(&mut o), want, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_run_of_no_glyphs_draws_nothing() {
+        for (lines, want) in [(Utf8, ""), (Dec, "\x1b(0"), (Ascii, "")] {
+            let mut o = out(lines);
+            o.glyphs(Glyph::Horiz, 0);
+            assert_eq!(sent(&mut o), want, "{lines:?}");
         }
     }
 
     #[test]
     fn text_is_sanitised() {
-        let mut o = out(Lines::Utf8, true, Caps::ALL);
+        // autorewritten
+        let mut o = out(Utf8);
         o.text("a\x1b[31mb\u{9b}c\u{202e}é\u{4e00}\u{1f600}\u{301}");
-        assert_eq!(String::from_utf8(o.take()).unwrap(), "a?[31mb?c?é???");
-        let mut o = out(Lines::Ascii, true, Caps::ALL);
-        o.text("é\n");
-        assert_eq!(o.take(), b"??");
+        assert_eq!(sent(&mut o), "a?[31mb?c?é???");
+        for lines in [Dec, Ascii] {
+            let mut o = out(lines);
+            o.text("é\n\t");
+            o.char('\x1b');
+            assert_eq!(sent(&mut o), "????", "{lines:?}");
+        }
     }
 
     #[test]
     fn spaces_keep_dec_on() {
-        let mut o = out(Lines::Dec, true, Caps::ALL);
+        let mut o = out(Dec);
         o.glyph(Glyph::Vert);
         o.spaces(2);
         o.char(' ');
         o.glyph(Glyph::Vert);
         o.char('a');
         o.end();
-        assert_eq!(o.take(), b"\x1b(0x   x\x1b(Ba");
+        assert_eq!(sent(&mut o), "\x1b(0x   x\x1b(Ba");
+    }
+
+    #[test]
+    fn state_outlives_a_frame() {
+        let mut o = out(Dec);
+        o.attr(BG);
+        o.glyph(Glyph::Horiz);
+        o.take();
+        o.attr(BG);
+        o.glyph(Glyph::Horiz);
+        assert_eq!(sent(&mut o), "q");
+    }
+
+    #[test]
+    fn dec_goes_off_after_a_change_of_style() {
+        // autorewritten
+        let mut o = out(Dec);
+        o.glyph(Glyph::Horiz);
+        o.lines = Ascii;
+        o.end();
+        assert_eq!(sent(&mut o), "\x1b(0q\x1b(B");
+
+        let mut o = out(Dec);
+        o.glyph(Glyph::Horiz);
+        o.lines = Ascii;
+        o.char('a');
+        assert_eq!(sent(&mut o), "\x1b(0q\x1b(Ba");
     }
 
     #[test]
     fn forget_sends_everything_again() {
-        let mut o = out(Lines::Dec, true, Caps::ALL);
+        // autorewritten
+        let mut o = out(Dec);
         o.attr(BG);
         o.glyph(Glyph::Horiz);
         o.forget();
+        assert_eq!(o.current(), None);
         o.attr(BG);
         o.glyph(Glyph::Horiz);
         o.end();
-        assert_eq!(o.take(), b"\x1b[0;37;44m\x1b(0q\x1b(B\x1b[0;37;44m\x1b(0q\x1b(B");
+        assert_eq!(
+            sent(&mut o),
+            "\x1b[0;37;44m\x1b(0q\x1b(B\x1b[0;37;44m\x1b(0q\x1b(B"
+        );
         assert_eq!(o.current(), Some(BG));
         // DEC off is sent even when this Out thinks it is off already.
-        let mut o = out(Lines::Dec, true, Caps::ALL);
+        let mut o = out(Dec);
         o.forget();
         o.text("a");
-        assert_eq!(o.take(), b"\x1b(Ba");
-        let mut o = out(Lines::Utf8, true, Caps::ALL);
-        o.forget();
-        assert!(o.take().is_empty(), "no ESC ( B outside DEC");
-        assert_eq!(out(Lines::Utf8, false, Caps::ALL).effective(BG.focus()), Attr::PLAIN.focus());
+        assert_eq!(sent(&mut o), "\x1b(Ba");
+        for lines in [Utf8, Ascii] {
+            let mut o = out(lines);
+            o.forget();
+            assert_eq!(sent(&mut o), "", "no ESC ( B outside DEC");
+        }
     }
 
     #[test]
-    fn never_256_colours_or_bright() {
-        let mut o = out(Lines::Dec, true, Caps::ALL);
-        for fg in [Colour::Black, Colour::White, Colour::Cyan] {
-            for bg in [Colour::Blue, Colour::Red] {
-                o.attr(Attr::colours(fg, bg).focus());
-                o.attr(Attr::colours(fg, bg));
-            }
+    fn moves_count_from_one() {
+        let mut o = out(Utf8);
+        o.move_to(1, 1);
+        o.move_to(24, 80);
+        assert_eq!(sent(&mut o), "\x1b[1;1H\x1b[24;80H");
+    }
+
+    #[test]
+    fn clears_in_plain_or_not_at_all() {
+        // autorewritten
+        let mut o = out(Utf8);
+        o.attr(BG);
+        o.take();
+        assert!(o.clear());
+        assert!(o.clear());
+        assert_eq!(sent(&mut o), "\x1b[0m\x1b[2J\x1b[2J");
+
+        o.caps = Caps {
+            clear: false,
+            ..Caps::ALL
+        };
+        o.attr(BG);
+        o.take();
+        assert!(!o.clear());
+        assert_eq!(sent(&mut o), "");
+        assert_eq!(o.current(), Some(BG));
+    }
+
+    #[test]
+    fn the_cursor_hides_only_where_it_can() {
+        // autorewritten
+        for (hide_cursor, want) in [(true, "\x1b[?25l\x1b[?25h"), (false, "")] {
+            let caps = Caps {
+                hide_cursor,
+                ..Caps::ALL
+            };
+            let mut o = Out::new(Utf8, true, caps);
+            o.hide_cursor();
+            o.show_cursor();
+            assert_eq!(sent(&mut o), want);
         }
-        let s = String::from_utf8(o.take()).unwrap();
-        assert!(!s.contains("38;") && !s.contains("48;") && !s.contains("[9"));
     }
 
     #[test]
     fn reset_bytes_per_profile() {
-        assert_eq!(Out::reset_bytes(Lines::Dec, Caps::ALL, 24, 80), b"\x1b[0m\x1b(B\x1b[?25h\x1b[2J\x1b[H");
+        // autorewritten
+        assert_eq!(
+            reset(Dec, Caps::ALL, 24, 80),
+            "\x1b[0m\x1b(B\x1b[?25h\x1b[2J\x1b[H"
+        );
+        assert_eq!(
+            reset(Utf8, Caps::ALL, 24, 80),
+            "\x1b[0m\x1b[?25h\x1b[2J\x1b[H"
+        );
         // The fallback blanks with spaces, the last cell left alone.
         assert_eq!(
-            Out::reset_bytes(Lines::Ascii, Caps::NONE, 3, 4),
-            b"\x1b[0m\x1b[1;1H    \x1b[2;1H    \x1b[3;1H   \x1b[H"
+            reset(Ascii, Caps::NONE, 3, 4),
+            "\x1b[0m\x1b[1;1H    \x1b[2;1H    \x1b[3;1H   \x1b[H"
         );
-        let v = Out::reset_bytes(Lines::Utf8, Caps::NONE, 24, 80);
-        assert_eq!(v.iter().filter(|&&b| b == b' ').count(), 24 * 80 - 1);
+        let blanks = reset(Utf8, Caps::NONE, 24, 80).matches(' ').count();
+        assert_eq!(blanks, 24 * 80 - 1);
+    }
+
+    #[test]
+    fn reset_bytes_of_any_size() {
+        assert_eq!(reset(Utf8, Caps::NONE, 0, 80), "\x1b[0m\x1b[H");
+        assert_eq!(
+            reset(Utf8, Caps::NONE, 2, 0),
+            "\x1b[0m\x1b[1;1H\x1b[2;1H\x1b[H"
+        );
+        let tallest = reset(Utf8, Caps::NONE, u16::MAX, 1);
+        assert!(tallest.ends_with("\x1b[65534;1H \x1b[65535;1H\x1b[H"));
     }
 }

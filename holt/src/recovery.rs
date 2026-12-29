@@ -43,6 +43,7 @@ const MAX_SUGGESTIONS: usize = 4;
 
 /// The 2048 words, in the list's (alphabetical) order.
 fn list() -> &'static [&'static str] {
+    // autoreviewed: original kept
     static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
     LIST.get_or_init(|| {
         let v: Vec<&'static str> = LIST_TEXT.lines().collect();
@@ -146,6 +147,7 @@ pub struct Unknown {
 
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // autoreviewed: original kept
         match self {
             Self::Unknown { words, count } => {
                 for (n, u) in words.iter().enumerate() {
@@ -184,6 +186,7 @@ impl fmt::Display for Problem {
 /// Without the words: their positions and how many suggestions.
 impl fmt::Debug for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // autoreviewed: original kept
         match self {
             Self::Unknown { words, count } => f
                 .debug_struct("Unknown")
@@ -198,6 +201,7 @@ impl fmt::Debug for Problem {
 
 impl Drop for Unknown {
     fn drop(&mut self) {
+        // autoreviewed: original kept
         let n = self.typed.len();
         zeroize_string(&mut self.typed);
         #[cfg(test)]
@@ -258,6 +262,7 @@ pub(crate) const RANDOM_DEVICE: &str = "/dev/urandom";
 /// chroot's /dev, say) is refused, and so are 16 equal bytes: a broken source
 /// such as /dev/zero in its place, not chance (one in 2^120).
 pub(crate) fn random_bytes(path: &str) -> Result<[u8; 16], String> {
+    // autoreviewed: original kept
     use std::io::Read;
     let mut f = std::fs::File::open(path)
         .map_err(|e| format!("can't open {path}, the system's random source: {e}"))?;
@@ -284,6 +289,7 @@ pub(crate) fn random_bytes(path: &str) -> Result<[u8; 16], String> {
 /// The words for ENTROPY, as BIP39 makes a 12-word mnemonic: its 128 bits,
 /// then the first 4 bits of its SHA-256, read 11 bits a word.
 pub fn from_entropy(entropy: &[u8; 16]) -> Words {
+    // autoreviewed: original kept
     let mut bits = [0u8; 17];
     bits[..16].copy_from_slice(entropy);
     bits[16] = checksum(entropy) << 4;
@@ -302,6 +308,7 @@ pub fn from_entropy(entropy: &[u8; 16]) -> Words {
 /// The 128 bits twelve word numbers hold, and whether the checksum they
 /// carry (the last word's last 4 bits) is the right one.
 fn decode(w: &[u16; COUNT]) -> ([u8; 16], bool) {
+    // autoreviewed: original kept
     let mut bits = [0u8; 17];
     for (i, &x) in w.iter().enumerate() {
         for b in 0..11 {
@@ -338,6 +345,7 @@ fn checksum(entropy: &[u8; 16]) -> u8 {
 /// is act, not action).  Numbers typed before the words, as the paper they
 /// were written on has them ("1.", "2)", "3:", "4"), are left out.
 pub fn check(text: &str) -> Result<Words, Problem> {
+    // autoreviewed: original kept
     let mut found: Vec<u16> = Vec::new();
     let mut unknown: Vec<Unknown> = Vec::new();
     for t in typed(text) {
@@ -424,6 +432,7 @@ fn is_number(t: &str) -> bool {
 /// begins when it's 4 letters or more (BIP39's words differ in their first
 /// 4 letters, so 4 are always enough to tell them apart).
 fn lookup(t: &str) -> Option<u16> {
+    // autoreviewed: original kept
     let l = list();
     match l.binary_search(&t) {
         Ok(i) => Some(i as u16),
@@ -449,6 +458,7 @@ fn near(t: &str) -> Vec<&'static str> {
 
 /// `near`'s work, T's letters TC given.
 fn near_letters(t: &str, tc: &[char]) -> Vec<&'static str> {
+    // autoreviewed: original kept
     fn add(out: &mut Vec<&'static str>, w: &'static str) {
         if !out.contains(&w) {
             out.push(w);
@@ -498,6 +508,7 @@ fn near_letters(t: &str, tc: &[char]) -> Vec<&'static str> {
 /// Whether A and B are a letter apart: one changed, missing or extra, or
 /// two neighbours swapped.
 fn ed1<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    // autoreviewed: original kept
     if a == b {
         return false;
     }
@@ -520,11 +531,13 @@ fn ed1<T: PartialEq>(a: &[T], b: &[T]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::collections::{BTreeSet, HashMap, HashSet};
 
     thread_local! {
         /// How many bytes the last `Unknown` dropped on this thread had
         /// typed, and whether they were all zero after its Drop.
-        pub(super) static LAST_UNKNOWN_DROP: std::cell::Cell<Option<(usize, bool)>> = const { std::cell::Cell::new(None) };
+        pub(super) static LAST_UNKNOWN_DROP: Cell<Option<(usize, bool)>> = const { Cell::new(None) };
     }
 
     /// BIP39's test vectors with 128 bits of entropy: every "english" entry
@@ -568,15 +581,12 @@ mod tests {
     ];
 
     fn hex16(h: &str) -> [u8; 16] {
-        let mut e = [0u8; 16];
-        for (i, x) in e.iter_mut().enumerate() {
-            *x = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
-        }
-        e
+        std::array::from_fn(|i| u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap())
     }
 
     /// Fixed "random" entropies (splitmix64 from SEED), the same every run.
     fn entropies(seed: u64, n: usize) -> Vec<[u8; 16]> {
+        // autorewritten
         let mut s = seed;
         let mut next = || {
             s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -595,11 +605,53 @@ mod tests {
             .collect()
     }
 
-    fn unknown(r: Result<Words, Problem>) -> (Vec<Unknown>, usize) {
-        match r {
-            Err(Problem::Unknown { words, count }) => (words, count),
-            other => panic!("not Unknown: {other:?}"),
+    /// The unknown words in TEXT, and how many words it has in all.
+    fn unknown(text: &str) -> (Vec<Unknown>, usize) {
+        match check(text) {
+            Err(Problem::Unknown { words, count }) => {
+                assert_eq!(typed_count(text), count, "{text:?}");
+                (words, count)
+            }
+            other => panic!("{text:?} is not Unknown: {other:?}"),
         }
+    }
+
+    /// What the person who typed TEXT is told is wrong with it.
+    fn message(text: &str) -> String {
+        check(text).unwrap_err().to_string()
+    }
+
+    /// The first 4 letters of W, or all of a shorter one.
+    fn first4(w: &str) -> &str {
+        &w[..4.min(w.len())]
+    }
+
+    /// Every one-letter typo of W: a letter (a to z) changed, dropped or
+    /// added, or two neighbours swapped.
+    fn typos(w: &str) -> BTreeSet<String> {
+        // autorewritten
+        let mut out = BTreeSet::new();
+        let mut add = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut v = w.as_bytes().to_vec();
+            edit(&mut v);
+            out.insert(String::from_utf8(v).unwrap());
+        };
+        for i in 0..=w.len() {
+            for c in b'a'..=b'z' {
+                add(&|v| v.insert(i, c));
+                if i < w.len() {
+                    add(&|v| v[i] = c);
+                }
+            }
+            if i < w.len() {
+                add(&|v| _ = v.remove(i));
+            }
+            if i + 1 < w.len() {
+                add(&|v| v.swap(i, i + 1));
+            }
+        }
+        out.remove(w);
+        out
     }
 
     /// The list is bitcoin/bips' bip-0039/english.txt as it is
@@ -607,6 +659,7 @@ mod tests {
     /// fetched 2026-11-19), and has what `check()` counts on.
     #[test]
     fn the_list_is_bip39s() {
+        // autorewritten
         assert_eq!(
             crate::bytes::sha256_hex(LIST_TEXT.as_bytes()),
             "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda"
@@ -614,15 +667,17 @@ mod tests {
         assert!(LIST_TEXT.ends_with('\n') && !LIST_TEXT.contains('\r'));
         let l = list();
         assert_eq!(l.len(), 2048);
-        assert!(l.windows(2).all(|p| p[0] < p[1]), "sorted, no word twice");
-        assert!(
-            l.iter()
-                .all(|w| (3..=8).contains(&w.len()) && w.bytes().all(|b| b.is_ascii_lowercase()))
+        assert!(l.is_sorted_by(|a, b| a < b), "sorted, no word twice");
+        for w in l {
+            assert!((3..=8).contains(&w.len()), "{w}");
+            assert!(w.bytes().all(|b| b.is_ascii_lowercase()), "{w}");
+        }
+        let firsts: HashSet<&str> = l.iter().map(|w| first4(w)).collect();
+        assert_eq!(
+            firsts.len(),
+            2048,
+            "no two words with the same first 4 letters"
         );
-        let mut p4: Vec<&str> = l.iter().map(|w| &w[..4.min(w.len())]).collect();
-        p4.sort();
-        p4.dedup();
-        assert_eq!(p4.len(), 2048, "no two words with the same first 4 letters");
         // The 3-letter words that begin longer ones: act (action...), can
         // (canal...): "act" must be act.
         let begin: Vec<&str> = l
@@ -641,6 +696,7 @@ mod tests {
             assert_eq!(password(&w), mnemonic, "{hex}");
             assert_eq!(w.words().join(" "), mnemonic);
             assert_eq!(w.entropy(), hex16(hex));
+            assert_eq!(typed_count(mnemonic), 12);
             assert_eq!(check(mnemonic), Ok(w));
         }
     }
@@ -649,6 +705,7 @@ mod tests {
     /// of the same words abbreviated, shouted and spread out.
     #[test]
     fn round_trips() {
+        // autorewritten
         let mut all = entropies(1, 2000);
         all.push([0; 16]);
         all.push([0xff; 16]);
@@ -658,33 +715,18 @@ mod tests {
             all.push(e);
             all.push(e.map(|b| !b));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         for e in &all {
             let w = from_entropy(e);
             assert_eq!(w.entropy(), *e);
-            let pw = password(&w);
-            assert_eq!(pw.split(' ').count(), 12);
-            assert_eq!(check(&pw).as_ref(), Ok(&w));
-            let short: Vec<String> = w
-                .words()
-                .iter()
-                .map(|x| x[..4.min(x.len())].to_string())
-                .collect();
-            assert_eq!(
-                check(&short.join(" ")).as_ref(),
-                Ok(&w),
-                "{}",
-                short.join(" ")
-            );
-            assert_eq!(
-                check(&format!(
-                    "\n  {}\t\n",
-                    pw.to_uppercase().replace(' ', " \r\n ")
-                ))
-                .as_ref(),
-                Ok(&w)
-            );
-            seen.insert(pw);
+            let full = password(&w);
+            assert_eq!(full.split(' ').count(), 12);
+            let short = w.words().map(first4).join(" ");
+            let shouted = full.to_uppercase().replace(' ', " \r\n ");
+            for text in [&full, &short, &format!("\n  {shouted}\t\n")] {
+                assert_eq!(check(text).as_ref(), Ok(&w), "{text:?}");
+            }
+            seen.insert(full);
         }
         assert_eq!(
             seen.len(),
@@ -693,42 +735,72 @@ mod tests {
         );
     }
 
+    /// `decode` on numbers no `Words` holds: a wrong checksum is told, with
+    /// the bits as they are; what is above a number's 11 bits is left out.
+    #[test]
+    fn any_numbers_can_be_decoded() {
+        let e = hex16(VECTORS[4].0);
+        let good = from_entropy(&e).0;
+        assert_eq!(decode(&good), (e, true));
+        assert_eq!(decode(&good.map(|n| n | 0xf800)), (e, true));
+        let mut wrong = good;
+        wrong[11] ^= 1;
+        assert_eq!(decode(&wrong), (e, false));
+        assert_eq!(decode(&[u16::MAX; COUNT]), ([0xff; 16], false));
+    }
+
     #[test]
     fn abbreviations() {
-        let w = from_entropy(&[0; 16]);
-        assert_eq!(
-            check("aban aban aban aban aban aban aban aban aban aban aban abou"),
-            Ok(w.clone())
-        );
-        assert_eq!(
-            check("aband abando abandon aban abandon aban abandon aban abandon aban abandon about"),
-            Ok(w)
-        );
-        assert_eq!(
-            password(
-                &check("lega winn than year wave saus wort usef lega winn than yell").unwrap()
+        // autorewritten
+        for (text, vector) in [
+            (
+                "aban aban aban aban aban aban aban aban aban aban aban abou",
+                0,
             ),
-            VECTORS[1].1
-        );
+            (
+                "aband abando abandon aban abandon aban abandon aban abandon aban abandon about",
+                0,
+            ),
+            (
+                "lega winn than year wave saus wort usef lega winn than yell",
+                1,
+            ),
+            (
+                "cat swin flag econ stad alon chur spee uniq patc repo trai",
+                6,
+            ),
+        ] {
+            assert_eq!(password(&check(text).unwrap()), VECTORS[vector].1);
+        }
+        let word = |t: &str| lookup(t).map(|i| list()[usize::from(i)]);
         // A 3-letter word is itself, though longer words begin with it;
         // their first 4 letters are theirs.
-        assert_eq!(lookup("act").map(|i| list()[i as usize]), Some("act"));
-        assert_eq!(lookup("acti").map(|i| list()[i as usize]), Some("action"));
-        assert_eq!(lookup("acto").map(|i| list()[i as usize]), Some("actor"));
-        assert_eq!(lookup("actr").map(|i| list()[i as usize]), Some("actress"));
-        assert_eq!(lookup("cat").map(|i| list()[i as usize]), Some("cat"));
-        assert_eq!(
-            password(&check("cat swin flag econ stad alon chur spee uniq patc repo trai").unwrap()),
-            VECTORS[6].1
-        );
+        assert_eq!(word("act"), Some("act"));
+        assert_eq!(word("acti"), Some("action"));
+        assert_eq!(word("acto"), Some("actor"));
+        assert_eq!(word("actr"), Some("actress"));
+        assert_eq!(word("cat"), Some("cat"));
         // Fewer than 4 letters of a longer word, or more than the word: no.
-        for t in ["", "a", "ab", "aba", "abandons", "abandonx", "actx", "zoos"] {
+        for t in [
+            "", "a", "ab", "aba", "abandons", "abandonx", "actx", "zoos", "zzzz", "é", "abané",
+        ] {
             assert_eq!(lookup(t), None, "{t:?}");
+        }
+        // The same of every beginning of every word.
+        let number: HashMap<&str, u16> = list().iter().copied().zip(0..).collect();
+        for (w, n) in &number {
+            for k in 0..=w.len() {
+                let t = &w[..k];
+                let want = if k >= 4 { Some(n) } else { number.get(t) };
+                assert_eq!(lookup(t).as_ref(), want, "{t:?}");
+            }
+            assert_eq!(lookup(&format!("{w}q")), None, "{w}q");
         }
     }
 
     #[test]
     fn case_spacing_and_numbers() {
+        // autorewritten
         let w = from_entropy(&hex16(VECTORS[5].0));
         for text in [
             "SCHEME SPOT PHOTO CARD BABY MOUNTAIN DEVICE KICK CRADLE PACT JOIN BORROW",
@@ -738,109 +810,100 @@ mod tests {
             "scheme\u{a0}spot\u{2003}photo card baby mountain device kick cradle pact join borrow",
             "1. scheme 2. spot 3. photo 4. card 5. baby 6. mountain 7. device 8. kick 9. cradle 10. pact 11. join 12. borrow",
             "1 scheme 2 spot 3 photo 4 card\n5) baby 6) mountain 7: device 8: kick\n9 cradle 10 pact 11 join 12 borrow",
+            "scheme spot photo card baby mountain 7 8 device kick cradle pact join borrow 99999999999999999999999.",
             "sche spot phot card baby moun devi kick crad pact join borr",
         ] {
             assert_eq!(check(text).as_ref(), Ok(&w), "{text:?}");
+            assert_eq!(typed_count(text), 12, "{text:?}");
         }
+        // Lower case as Unicode has it: the Kelvin sign is a k.
+        let kelvin = VECTORS[1].1.replace("thank", "THAN\u{212a}");
+        assert_eq!(password(&check(&kelvin).unwrap()), VECTORS[1].1);
         assert_eq!(typed_count("1. aban, 2. xq\n3) zoo 4"), 3);
         assert_eq!(typed_count(" \n"), 0);
-        assert!(is_number("12") && is_number("1.") && is_number("3)") && is_number("4:"));
-        assert!(
-            !is_number(".")
-                && !is_number("1.2")
-                && !is_number("x1")
-                && !is_number("1..")
-                && !is_number("")
-        );
+        for t in ["12", "1.", "3)", "4:", "0", "99999999999999999999999"] {
+            assert!(is_number(t), "{t:?}");
+        }
+        for t in [
+            "", ".", ")", "1.2", "x1", "1x", "1..", "1.)", ".1", "1;", "-1", "٣",
+        ] {
+            assert!(!is_number(t), "{t:?}");
+        }
+        // Nothing but white space and commas comes between two words.
+        for t in ["zoo;zoo", "1.zoo", "zoo.", "zoo\u{200b}zoo", "zoo-zoo", "٣"] {
+            let (u, count) = unknown(t);
+            assert_eq!((u[0].typed.as_str(), u.len(), count), (t, 1, 1));
+        }
     }
 
     #[test]
     fn wrong_count() {
-        assert_eq!(check(""), Err(Problem::Count(0)));
-        assert_eq!(check(" \n\t, "), Err(Problem::Count(0)));
-        assert_eq!(check("1. 2. 3."), Err(Problem::Count(0)));
-        assert_eq!(check("zoo"), Err(Problem::Count(1)));
-        let v: Vec<&str> = VECTORS[1].1.split(' ').collect();
-        assert_eq!(check(&v[..11].join(" ")), Err(Problem::Count(11)));
-        assert_eq!(
-            check(&format!("{} zoo", VECTORS[1].1)),
-            Err(Problem::Count(13))
-        );
-        assert_eq!(
-            check(&format!("{} {}", VECTORS[1].1, VECTORS[2].1)),
-            Err(Problem::Count(24))
-        );
-        assert_eq!(
-            Problem::Count(0).to_string(),
-            "no words: a recovery key has 12"
-        );
-        assert_eq!(
-            Problem::Count(1).to_string(),
-            "1 word: a recovery key has 12"
-        );
-        assert_eq!(
-            Problem::Count(11).to_string(),
-            "11 words: a recovery key has 12"
-        );
+        // autorewritten
+        let [_, (_, twelve), (_, other), ..] = VECTORS;
+        let (eleven, _) = twelve.rsplit_once(' ').unwrap();
+        for (text, n) in [
+            ("", 0),
+            (" \n\t, ", 0),
+            ("1. 2. 3.", 0),
+            ("zoo", 1),
+            (eleven, 11),
+            (&format!("{twelve} zoo"), 13),
+            (&format!("{twelve} {other}"), 24),
+        ] {
+            assert_eq!(check(text), Err(Problem::Count(n)), "{text:?}");
+            assert_eq!(typed_count(text), n, "{text:?}");
+        }
+        for (n, said) in [
+            (0, "no words: a recovery key has 12"),
+            (1, "1 word: a recovery key has 12"),
+            (2, "2 words: a recovery key has 12"),
+            (11, "11 words: a recovery key has 12"),
+        ] {
+            assert_eq!(Problem::Count(n).to_string(), said);
+        }
     }
 
     #[test]
     fn unknown_words_by_position() {
+        // autorewritten
         // Words 3 and 7 wrong, counted after the numbers are left out.
-        let (u, count) = unknown(check(
-            "1. ozone 2. drill 3. grabb 4. fiber curtain grace xq thank cruise elder eight picnic",
-        ));
-        assert_eq!(count, 12);
-        assert_eq!(u.len(), 2);
+        let text =
+            "1. ozone 2. drill 3. grabb 4. fiber curtain grace xq thank cruise elder eight picnic";
+        let want = [
+            Unknown {
+                position: 3,
+                typed: "grabb".into(),
+                short: false,
+                suggestions: vec!["grab", "rabbit"],
+            },
+            Unknown {
+                position: 7,
+                typed: "xq".into(),
+                short: false,
+                suggestions: vec![],
+            },
+        ];
+        assert_eq!(unknown(text), (want.to_vec(), 12));
         assert_eq!(
-            (
-                u[0].position,
-                u[0].typed.as_str(),
-                u[0].short,
-                u[0].suggestions.clone()
-            ),
-            (3, "grabb", false, vec!["grab", "rabbit"])
-        );
-        assert_eq!(
-            (
-                u[1].position,
-                u[1].typed.as_str(),
-                u[1].short,
-                u[1].suggestions.len()
-            ),
-            (7, "xq", false, 0)
-        );
-        assert_eq!(
-            Problem::Unknown { words: u, count }.to_string(),
-            "word 3, \"grabb\", isn't one of the recovery key's words (did you mean grab or rabbit?)\nword 7, \"xq\", isn't one of the recovery key's words"
+            message(text),
+            "word 3, \"grabb\", isn't one of the recovery key's words (did you mean grab or rabbit?)\n\
+             word 7, \"xq\", isn't one of the recovery key's words"
         );
         // As typed in the message, but read in any case.
-        let (u, count) = unknown(check(
-            "Ozone DRILL ABNDON fiber curtain grace pudding thank cruise elder eight",
-        ));
+        let text = "Ozone DRILL ABNDON fiber curtain grace pudding thank cruise elder eight";
+        let (u, count) = unknown(text);
         assert_eq!(
             (u.len(), u[0].position, u[0].typed.as_str(), count),
             (1, 3, "ABNDON", 11)
         );
         assert_eq!(
-            Problem::Unknown { words: u, count }.to_string(),
-            "word 3, \"ABNDON\", isn't one of the recovery key's words (did you mean abandon?)\nand there are 11 words: a recovery key has 12"
-        );
-        // Something else pasted: suggestions for the first 12 only.
-        let (u, count) = unknown(check(&"abndon ".repeat(20)));
-        assert_eq!(
-            (
-                u.len(),
-                count,
-                u[11].suggestions.len(),
-                u[12].suggestions.len()
-            ),
-            (20, 20, 1, 0)
+            message(text),
+            "word 3, \"ABNDON\", isn't one of the recovery key's words (did you mean abandon?)\n\
+             and there are 11 words: a recovery key has 12"
         );
         // Too short to tell which word.
-        let (u, _) = unknown(check(
-            "ab aba ozone drill grab fiber curtain grace pudding thank cruise elder",
-        ));
+        let text = "ab aba ozone drill grab fiber curtain grace pudding thank cruise elder";
+        let (u, _) = unknown(text);
         assert_eq!(
             (u[0].position, u[0].short, u[0].suggestions.len()),
             (1, true, 0)
@@ -850,21 +913,35 @@ mod tests {
             (2, true, vec!["abandon"])
         );
         assert_eq!(
-            Problem::Unknown {
-                words: u,
-                count: 12
-            }
-            .to_string(),
+            message(text),
             "word 1, \"ab\", is too short: type at least the first 4 letters of each word, or all of a shorter one\n\
              word 2, \"aba\", is too short: type at least the first 4 letters of each word, or all of a shorter one (did you mean abandon?)"
         );
+        assert_eq!(
+            message("xq"),
+            "word 1, \"xq\", isn't one of the recovery key's words\n\
+             and there are 1 words: a recovery key has 12"
+        );
+    }
+
+    /// Something else pasted: suggestions for its first 12 unknown words
+    /// only, wherever they are; whether a word is too short is told of all.
+    #[test]
+    fn suggestions_stop_after_twelve_unknown_words() {
+        let (u, count) = unknown(&("zoo ".repeat(12) + &"aba ".repeat(20)));
+        assert_eq!((u.len(), count), (20, 32));
+        for (n, u) in u.iter().enumerate() {
+            assert_eq!((u.position, u.short), (13 + n, true));
+            assert_eq!(u.suggestions.len(), usize::from(n < 12), "{n}");
+        }
     }
 
     /// The suggestions, as an independent reimplementation of `near()`'s
     /// rules (in Python, over the same list) gave them.
     #[test]
     fn suggestions() {
-        let cases: [(&str, &[&str]); 17] = [
+        // autorewritten
+        let cases: [(&str, &[&str]); 28] = [
             ("acts", &["act", "action", "actor", "actress"]),
             ("cst", &["cat", "cost"]),
             ("abndon", &["abandon"]),
@@ -882,62 +959,117 @@ mod tests {
             ("woz", &[]),
             ("ébandon", &["abandon"]),
             ("abandön", &["abandon"]),
+            ("acc", &["access", "accident", "account", "accuse"]),
+            // More than 4 words begin so: none of them, nor one a letter away.
+            ("sta", &[]),
+            ("sho", &[]),
+            // Letters away in full come before those away in their first ones.
+            ("stax", &["stay", "stable", "stadium", "staff"]),
+            ("thea", &["then", "they", "ahead", "cheap"]),
+            ("carx", &["car", "card", "cart", "carbon"]),
+            ("care", &["cage", "cake", "car", "card"]),
+            ("cstl", &["castle"]),
+            // The one with the same first 4 letters comes before any.
+            ("eitht", &["either", "eight"]),
+            ("abandn", &["abandon"]),
+            ("i\u{307}ce", &["ice"]),
         ];
         for (t, want) in cases {
             assert_eq!(near(t), want, "{t}");
         }
-        let (words, count) = unknown(check(
-            "acts drill grab fiber curtain grace pudding thank cruise elder eight picnic",
-        ));
         assert!(
-            Problem::Unknown { words, count }
-                .to_string()
+            message("acts drill grab fiber curtain grace pudding thank cruise elder eight picnic")
                 .ends_with("(did you mean act, action, actor or actress?)")
-        );
-        assert!(
-            ed1(b"ab", b"ba")
-                && ed1(b"abc", b"ab")
-                && ed1(b"ab", b"abc")
-                && ed1(b"abc", b"axc")
-                && ed1(b"abc", b"xbc")
-                && ed1(b"abc", b"abx")
-        );
-        assert!(
-            ed1(b"abcd", b"bacd")
-                && ed1(b"abcd", b"abdc")
-                && ed1(b"a", b"")
-                && ed1(b"abc", b"bc")
-                && ed1(b"abc", b"xabc")
-        );
-        assert!(
-            !ed1(b"abc", b"abc")
-                && !ed1(b"abc", b"cba")
-                && !ed1(b"abc", b"a")
-                && !ed1(b"abcd", b"badc")
-                && !ed1(b"abcd", b"axcx")
         );
     }
 
     #[test]
+    fn a_letter_apart() {
+        // autorewritten
+        for (a, b) in [
+            ("ab", "ba"),
+            ("abc", "ab"),
+            ("ab", "abc"),
+            ("abc", "axc"),
+            ("abc", "xbc"),
+            ("abc", "abx"),
+            ("abcd", "bacd"),
+            ("abcd", "abdc"),
+            ("a", ""),
+            ("abc", "bc"),
+            ("abc", "xabc"),
+        ] {
+            assert!(ed1(a.as_bytes(), b.as_bytes()), "{a} {b}");
+        }
+        for (a, b) in [
+            ("abc", "abc"),
+            ("abc", "cba"),
+            ("abc", "a"),
+            ("abcd", "badc"),
+            ("abcd", "axcx"),
+        ] {
+            assert!(!ed1(a.as_bytes(), b.as_bytes()), "{a} {b}");
+        }
+        // It's what a typo does, in every pair of up to 4 letters of a to c.
+        let mut words = vec![String::new()];
+        for n in 0..1 + 3 + 9 + 27 {
+            for c in ['a', 'b', 'c'] {
+                words.push(format!("{}{c}", words[n]));
+            }
+        }
+        for a in &words {
+            let typos = typos(a);
+            for b in &words {
+                let want = typos.contains(b);
+                assert_eq!(ed1(a.as_bytes(), b.as_bytes()), want, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
     fn checksum_mismatch() {
+        // autorewritten
         // Twelve words of the list whose checksum is wrong (all zeros need
         // "about" last).
         assert_eq!(check(&["abandon"; 12].join(" ")), Err(Problem::Checksum));
         assert_eq!(check(&["zoo"; 12].join(" ")), Err(Problem::Checksum));
-        // Two words swapped: caught here...
-        let mut v: Vec<&str> = VECTORS[4].1.split(' ').collect();
-        v.swap(0, 1);
-        assert_eq!(check(&v.join(" ")), Err(Problem::Checksum));
-        assert!(
-            Problem::Checksum
-                .to_string()
-                .ends_with("one of the words is wrong or the order is swapped")
+        assert_eq!(
+            Problem::Checksum.to_string(),
+            "the 12 words are all on the list, but they don't belong together (their checksum is wrong): one of the words is wrong or the order is swapped"
         );
+        let swapped = |a: usize, b: usize| {
+            let mut v: Vec<&str> = VECTORS[4].1.split(' ').collect();
+            v.swap(a, b);
+            check(&v.join(" "))
+        };
+        // Two words swapped: caught here...
+        assert_eq!(swapped(0, 1), Err(Problem::Checksum));
         // ... but the checksum is 4 bits: one swap in 16 or so gets past
         // (words 5 and 11 of this one, other words that also fit).
-        let mut v: Vec<&str> = VECTORS[4].1.split(' ').collect();
-        v.swap(4, 10);
-        assert!(check(&v.join(" ")).is_ok());
+        assert!(swapped(4, 10).is_ok());
+    }
+
+    /// Puts OTHERS(the word there) in each place of the words of ENTROPIES,
+    /// one at a time: how many phrases that makes, and how many of them the
+    /// checksum lets past.
+    fn past_the_checksum(
+        entropies: &[[u8; 16]],
+        others: impl Fn(u16) -> Vec<u16>,
+    ) -> (usize, usize) {
+        // autorewritten
+        let (mut tried, mut past) = (0, 0);
+        for e in entropies {
+            let right = from_entropy(e).0;
+            for place in 0..COUNT {
+                for other in others(right[place]) {
+                    let mut wrong = right;
+                    wrong[place] = other;
+                    tried += 1;
+                    past += usize::from(decode(&wrong).1);
+                }
+            }
+        }
+        (tried, past)
     }
 
     /// What can be promised about a mistake in one word.
@@ -955,143 +1087,92 @@ mod tests {
     /// 3. Any other word in its place: the checksum catches about 15 in 16.
     #[test]
     fn one_wrong_word() {
-        let l = list();
+        // autorewritten
         // 1.: the last word's 15 neighbours.
         let mut phrases: Vec<[u8; 16]> = VECTORS.iter().map(|(h, _)| hex16(h)).collect();
         phrases.extend(entropies(2, 200));
         for e in &phrases {
-            let w = from_entropy(e);
-            for c in 0..16u16 {
-                let mut x = w.0;
-                x[11] = (x[11] & !0xf) | c;
-                if x != w.0 {
-                    assert!(!decode(&x).1);
-                    assert_eq!(
-                        check(&x.map(|i| l[usize::from(i)]).join(" ")),
-                        Err(Problem::Checksum)
-                    );
-                }
+            let right = from_entropy(e).0;
+            for flip in 1..16 {
+                let mut wrong = right;
+                wrong[11] ^= flip;
+                assert!(!decode(&wrong).1);
+                let text = wrong.map(|i| list()[usize::from(i)]).join(" ");
+                assert_eq!(check(&text), Err(Problem::Checksum), "{text}");
             }
         }
         // 2.: every typo of every word, and where it leads.
-        let typos = |w: &str| -> std::collections::BTreeSet<String> {
-            let b = w.as_bytes();
-            let mut out = std::collections::BTreeSet::new();
-            for i in 0..=b.len() {
-                for c in b'a'..=b'z' {
-                    let mut v = b.to_vec();
-                    v.insert(i, c);
-                    out.insert(String::from_utf8(v).unwrap());
-                    if i < b.len() && c != b[i] {
-                        let mut v = b.to_vec();
-                        v[i] = c;
-                        out.insert(String::from_utf8(v).unwrap());
-                    }
-                }
-                if i < b.len() {
-                    let mut v = b.to_vec();
-                    v.remove(i);
-                    out.insert(String::from_utf8(v).unwrap());
-                }
-                if i + 1 < b.len() && b[i] != b[i + 1] {
-                    let mut v = b.to_vec();
-                    v.swap(i, i + 1);
-                    out.insert(String::from_utf8(v).unwrap());
-                }
-            }
-            out.remove(w);
-            out
-        };
-        let (mut total, mut same, mut other) = (0usize, 0usize, 0usize);
+        let (mut total, mut same) = (0, 0);
         // For each word, the other words its typos make.
         let mut to_other: Vec<Vec<u16>> = Vec::new();
-        for (n, w) in l.iter().enumerate() {
-            let mut o = Vec::new();
-            for t in typos(w) {
-                total += 1;
-                match lookup(&t) {
-                    None => {}
-                    Some(i) if usize::from(i) == n => same += 1,
-                    Some(i) => {
-                        other += 1;
-                        o.push(i);
-                    }
-                }
-            }
-            to_other.push(o);
+        for (w, n) in list().iter().zip(0..) {
+            let typos = typos(w);
+            total += typos.len();
+            let mut made: Vec<u16> = typos.iter().filter_map(|t| lookup(t)).collect();
+            let all = made.len();
+            made.retain(|&i| i != n);
+            same += all - made.len();
+            to_other.push(made);
         }
+        let other: usize = to_other.iter().map(Vec::len).sum();
         assert_eq!((total, same, other), (626_118, 1503, 3449));
         // ... and in whole phrases, what the checksum lets past.
-        let (mut tried, mut past) = (0usize, 0usize);
-        for e in entropies(3, 100) {
-            let w = from_entropy(&e);
-            for p in 0..COUNT {
-                for &i in &to_other[usize::from(w.0[p])] {
-                    let mut x = w.0;
-                    x[p] = i;
-                    tried += 1;
-                    if decode(&x).1 {
-                        past += 1;
-                    }
-                }
-            }
-        }
-        println!(
-            "one-letter typos making another word, in 100 phrases: {tried}, {past} of them past the checksum"
-        );
+        let (tried, past) = past_the_checksum(&entropies(3, 100), |right| {
+            to_other[usize::from(right)].clone()
+        });
         assert!(tried > 1000, "{tried}");
-        assert!(
-            past * 10 < tried,
-            "the checksum let {past} of {tried} typos past"
-        );
+        assert!(past * 10 < tried, "{past} of {tried} typos got past");
         // 3.: every other word in each place.
-        let (mut tried, mut past) = (0usize, 0usize);
-        for e in entropies(4, 3) {
-            let w = from_entropy(&e);
-            for p in 0..COUNT {
-                for i in 0..2048u16 {
-                    if i != w.0[p] {
-                        let mut x = w.0;
-                        x[p] = i;
-                        tried += 1;
-                        if decode(&x).1 {
-                            past += 1;
-                        }
-                    }
-                }
-            }
-        }
-        println!(
-            "any other word in one place, in 3 phrases: {tried}, {past} of them past the checksum"
-        );
+        let (tried, past) = past_the_checksum(&entropies(4, 3), |right| {
+            (0..2048).filter(|&i| i != right).collect()
+        });
+        assert_eq!(tried, 3 * COUNT * 2047);
         assert!(past * 10 < tried && past * 32 > tried, "{past} of {tried}");
     }
 
     #[test]
     fn password_is_the_canonical_form() {
-        let w = check("  ZOO zoo Zoo zoo zoo zoo zoo zoo zoo zoo zoo WRON \n").unwrap();
-        assert_eq!(
-            password(&w),
-            "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo wrong"
-        );
-        let w = check("lega winn than year wave saus wort usef lega winn than yell").unwrap();
-        let pw = password(&w);
-        assert_eq!(pw, VECTORS[1].1);
-        assert_eq!(pw.trim(), pw);
-        assert!(pw.bytes().all(|b| b.is_ascii_lowercase() || b == b' ') && !pw.contains("  "));
+        // autorewritten
+        for (text, want) in [
+            (
+                "  ZOO zoo Zoo zoo zoo zoo zoo zoo zoo zoo zoo WRON \n",
+                VECTORS[3].1,
+            ),
+            (
+                "lega winn than year wave saus wort usef lega winn than yell",
+                VECTORS[1].1,
+            ),
+        ] {
+            let pw = password(&check(text).unwrap());
+            assert_eq!(pw, want);
+            assert_eq!(pw.trim(), pw);
+            assert!(pw.bytes().all(|b| b.is_ascii_lowercase() || b == b' '));
+            assert!(!pw.contains("  "));
+        }
     }
 
     #[test]
     fn secrets_stay_out_of_debug() {
+        // autorewritten
         let w = from_entropy(&[0; 16]);
         assert_eq!(format!("{w:?}"), "Words(12, not shown)");
+        assert_eq!(format!("{w:#?}"), "Words(12, not shown)");
         let p = check("abandon abandon abndon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap_err();
-        let d = format!("{p:?}");
-        assert!(!d.contains("aband") && !d.contains("abnd"), "{d}");
+        let one_line = format!("{p:?}");
+        let spread = format!("{p:#?}");
+        for d in [&one_line, &spread] {
+            assert!(!d.contains("aband") && !d.contains("abnd"), "{d}");
+        }
         assert_eq!(
-            d,
+            one_line,
             "Unknown { words: [Unknown { position: 3, short: false, suggestions: 1 }], count: 12 }"
         );
+        assert_eq!(
+            spread,
+            "Unknown {\n    words: [\n        Unknown { position: 3, short: false, suggestions: 1 },\n    ],\n    count: 12,\n}"
+        );
+        assert_eq!(format!("{:?}", Problem::Count(3)), "Count(3)");
+        assert_eq!(format!("{:?}", Problem::Checksum), "Checksum");
     }
 
     #[test]
@@ -1108,60 +1189,88 @@ mod tests {
 
     #[test]
     fn random_source_refusals() {
-        assert!(
-            random_bytes("/no/such/random")
-                .unwrap_err()
-                .contains("can't open /no/such/random")
+        // autorewritten
+        let refused = |path: &str| random_bytes(path).unwrap_err();
+        let gone = std::fs::File::open("/no/such/random").unwrap_err();
+        assert_eq!(
+            refused("/no/such/random"),
+            format!("can't open /no/such/random, the system's random source: {gone}")
         );
         // /dev/zero: a device, but not a random one.
-        assert!(
-            random_bytes("/dev/zero")
-                .unwrap_err()
-                .contains("16 equal bytes")
+        assert_eq!(
+            refused("/dev/zero"),
+            "/dev/zero gave 16 equal bytes: it isn't a working random source"
         );
+        assert_eq!(
+            refused("/dev/null"),
+            "can't read 16 bytes from /dev/null, the system's random source: failed to fill whole buffer"
+        );
+        // A plain file, whether or not it holds 16 bytes.
         let t = crate::testutil::Tree::new("recovery-random");
-        t.file("/urandom", "0123456789abcdefghij");
-        let p = t.root().join("urandom");
-        assert!(
-            random_bytes(p.to_str().unwrap())
-                .unwrap_err()
-                .contains("is a plain file")
-        );
+        for data in ["0123456789abcdefghij", ""] {
+            t.file("/urandom", data);
+            let p = t.root().join("urandom");
+            let p = p.to_str().unwrap();
+            assert_eq!(
+                refused(p),
+                format!("{p} is a plain file, not the system's random source")
+            );
+        }
+        assert_eq!(random_bytes(RANDOM_DEVICE).unwrap().len(), 16);
         // An empty /dev (a directory read as a file) fails too.
         assert!(random_bytes(t.root().to_str().unwrap()).is_err());
-        assert_eq!(random_bytes(RANDOM_DEVICE).unwrap().len(), 16);
     }
 
     #[test]
     fn wipe_zeroes_every_width() {
-        let mut b = [0x5au8; 17];
-        let mut h = [0xffffu16; 12];
-        let mut w = [u32::MAX; 64];
-        let mut c = vec!['é'; 9];
-        wipe(&mut b);
-        wipe(&mut h);
-        wipe(&mut w);
-        wipe(&mut c);
-        assert!(
-            b.iter().all(|&x| x == 0) && h.iter().all(|&x| x == 0) && w.iter().all(|&x| x == 0)
-        );
-        assert_eq!(c, vec!['\0'; 9]);
+        // autorewritten
+        let mut bytes = [0x5au8; 17];
+        wipe(&mut bytes);
+        assert_eq!(bytes, [0; 17]);
+        let mut numbers = [0xffffu16; 12];
+        wipe(&mut numbers);
+        assert_eq!(numbers, [0; 12]);
+        let mut schedule = [u32::MAX; 64];
+        wipe(&mut schedule);
+        assert_eq!(schedule, [0; 64]);
+        let mut letters = vec!['é'; 9];
+        wipe(&mut letters);
+        assert_eq!(letters, ['\0'; 9]);
+        let mut key = [0x5au8; 17];
+        zeroize_bytes(&mut key);
+        assert_eq!(key, [0; 17]);
+
         let mut s = String::from("abandon");
         zeroize_string(&mut s);
         assert!(s.is_empty());
+        // The buffer it still has: emptied is not wiped.
+        let mut left = s.into_bytes();
+        assert!(left.capacity() >= 7);
+        // SAFETY: the first 7 bytes were initialised (they were "abandon")
+        // and clear() neither frees nor moves them.
+        unsafe { left.set_len(7) };
+        assert_eq!(left, [0; 7]);
+    }
+
+    /// The word numbers are wiped when their `Words` goes.
+    #[test]
+    fn dropping_words_wipes_them() {
+        let mut w = std::mem::ManuallyDrop::new(from_entropy(&[0xff; 16]));
+        assert_ne!(w.0, [0; COUNT]);
+        // SAFETY: dropped once, here; its array of numbers has no Drop of its
+        // own and stays readable where it is.
+        unsafe { std::mem::ManuallyDrop::drop(&mut w) };
+        assert_eq!(w.0, [0; COUNT]);
     }
 
     /// What was typed is wiped when its `Unknown` goes, so a caller that
     /// only prints or drops the `Problem` (bko-recovery-words) leaves none.
     #[test]
     fn dropping_an_unknown_wipes_what_was_typed() {
-        LAST_UNKNOWN_DROP.with(|d| d.set(None));
-        let (u, _) = unknown(check("abandon abandon grabbé"));
+        LAST_UNKNOWN_DROP.set(None);
+        let (u, _) = unknown("abandon abandon grabbé");
         assert_eq!(u[0].typed, "grabbé");
         drop(u);
-        assert_eq!(
-            LAST_UNKNOWN_DROP.with(std::cell::Cell::take),
-            Some(("grabbé".len(), true))
-        );
+        assert_eq!(LAST_UNKNOWN_DROP.take(), Some(("grabbé".len(), true)));
     }
 }

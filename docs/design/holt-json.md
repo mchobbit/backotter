@@ -8496,7 +8496,8 @@ Built 2026-12-07 (RT10N_FIX).
     scenario's api document doesn't list them, and so does the Rust
     tests' fake (a panic); every scenario's api document bko-rescue
     accepts lists the three (make-disk-fixtures.py `flag_features`).
-    Tests: holt_args' `needs_names_each_later_flag`, the app tests
+    Tests: holt_args' `a_load_needs_a_feature_for_each_later_flag`,
+    the app tests
     `a_bko_holt_without_a_flag_every_restore_passes_stops_at_the_start`
     and `a_bko_holt_without_ssh_key_stops_an_sftp_address_at_repository`
     (goldens `app-holt-lacks-only-disk`, `app-holt-no-sftp`), app-test.py's

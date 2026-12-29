@@ -1340,9 +1340,13 @@ the planner didn't keep
 `pclinuxos-bios` off a host with no rescuer-uefi.qcow2 (since fixed:
 `Planner.holt_files`, and ht1-queue.sh's `cant_why`); the graphical boot
 splash isn't remade; and a killed mkinitrd can leave `delete.map.bko-holt`
-(with `.delete.map.bko-holt`, the directory's mtime: the boot stage run
-again puts both back, audit mut-9b), or the tmpfs until `close`'s
-recursive umount.
+(with `.delete.map.bko-holt.owner`, or `.none` where the owner has no
+`delete.map`, or `/tmp/.delete.map.bko-holt`: the directory's mtime; the boot
+stage run again puts all back, audit mut-9b), or the tmpfs until `close`'s
+recursive umount. After an older bko-holt's kill (its mark is
+`.delete.map.bko-holt`) with nothing aside, the run again can only compare
+`delete.map` with what `delete.map.gz` unpacks to: an owner's file that is the
+same is lost, and one mkinitrd had only begun to write stays.
 
 **Left on the hosts, to delete by hand:** `/bkoscratch/pclos-pc3/aside`
 (Cinqcent); `/bkoscratch/holttest1d/pc6a/pclinuxos.1` (Chopin), and

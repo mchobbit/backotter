@@ -102,7 +102,6 @@ The test lays a Linux machine's disks out in a tree (/sys/block, /proc) and plan
 - lib-bko_holt load::asmade::tests::a_finished_netbsd_restore_is_known
 - lib-bko_holt load::asmade::tests::a_finished_openbsd_restore_is_known
 - lib-bko_holt load::asmade::tests::a_format_stage_that_failed_is_not_finished
-- lib-bko_holt load::asmade::tests::a_stage_that_failed_is_not_finished
 - lib-bko_holt load::asmade::tests::an_unfinished_restore_says_which_stage_is_next
 - lib-bko_holt load::asmade::tests::another_table_or_dump_is_not_finished
 - lib-bko_holt load::asmade::tests::going_on_with_erase_keeps_what_is_done
@@ -707,13 +706,15 @@ The test makes an overlay's whiteout (a 0:0 character device), which can't be op
 load's check of a restored SteamOS is a script for Linux's sh, which illumos's (ksh93) doesn't parse.
 
 - lib-bko_holt load::steamos::tests::check_boot_records
-- lib-bko_holt load::steamos::tests::check_grub_and_fsids
+- lib-bko_holt load::steamos::tests::check_grub_kernel_and_initramfs
+- lib-bko_holt load::steamos::tests::check_grub_search_and_fsids
 - lib-bko_holt load::steamos::tests::check_ignores_dev_conf
 - lib-bko_holt load::steamos::tests::check_own_loader
 - lib-bko_holt load::steamos::tests::check_partsets_and_gpt
 - lib-bko_holt load::steamos::tests::check_passes
 - lib-bko_holt load::steamos::tests::check_slot_with_part_of_grub
 - lib-bko_holt load::steamos::tests::check_slot_without_grub
+- lib-bko_holt load::steamos::tests::check_the_esp
 - lib-bko_holt load::steamos::tests::efi_programs
 
 ## illumos-tools: illumos

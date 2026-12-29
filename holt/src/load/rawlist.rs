@@ -54,37 +54,41 @@ impl Listing {
     /// The archiver's `ls` output (`ls_argv`): rustic's one JSON array, of
     /// objects (--long: `path`, relative to the directory listed, `type`,
     /// `size`) or of bare paths; restic's JSON lines, with absolute paths,
-    /// the first the snapshot's.
+    /// the first the snapshot's.  None when any of it can't be read.
     fn parse(out: &str) -> Option<Self> {
-        let full = |p: &str| {
-            if p.starts_with('/') {
-                p.to_string()
+        // autorewritten
+        let nodes: Vec<Value> = if out.trim_start().starts_with('[') {
+            crate::json::parse(out).ok()?.as_array()?.clone()
+        } else {
+            out.lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| crate::json::parse(line).ok())
+                .collect::<Option<_>>()?
+        };
+        let mut files = BTreeMap::new();
+        for (path, size) in nodes.iter().filter_map(listed_file) {
+            let full = if path.starts_with('/') {
+                path.to_string()
             } else {
-                format!("{}/{p}", crate::luksfetch::BKO_DIR)
-            }
-        };
-        let nodes: Vec<Value> = match out.trim_start().starts_with('[') {
-            true => crate::json::parse(out).ok()?.as_array()?.clone(),
-            false => out
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .map(|l| crate::json::parse(l).ok())
-                .collect::<Option<_>>()?,
-        };
-        let mut m = BTreeMap::new();
-        for n in &nodes {
-            if let Some(p) = n.as_str() {
-                m.insert(full(p), None);
-                continue;
-            }
-            // (restic's snapshot line has no path.)
-            let file = n.get("type").and_then(Value::as_str) == Some("file");
-            if let Some(p) = n.get("path").and_then(Value::as_str).filter(|_| file) {
-                m.insert(full(p), n.get("size").and_then(Value::as_u64));
-            }
+                format!("{}/{path}", crate::luksfetch::BKO_DIR)
+            };
+            files.insert(full, size);
         }
-        Some(Self(m))
+        Some(Self(files))
     }
+}
+
+/// The path and the size of NODE, one entry of the archiver's listing, when
+/// it is a file.  A bare path doesn't say what it is of: it counts as one.
+fn listed_file(node: &Value) -> Option<(&str, Option<u64>)> {
+    if let Some(bare) = node.as_str() {
+        return Some((bare, None));
+    }
+    // (restic's snapshot line has no path.)
+    if node.get_str("type") != Some("file") {
+        return None;
+    }
+    Some((node.get_str("path")?, node.get_u64("size")))
 }
 
 /// What names REPO to OPTS's archiver, and the variables that go with it

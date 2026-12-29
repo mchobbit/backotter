@@ -39,10 +39,6 @@ use crate::luksheader::{copy_content, header_copy};
 use crate::sys::Sys;
 use std::fs::File;
 
-/// The most a LUKS2 header has: two metadata copies of 4 MiB and a keyslots
-/// area of 128 MiB (cryptsetup's own limits).
-const AREA_MAX: u64 = 136 << 20;
-
 /// The two copies of a LUKS2 header's metadata, the better state first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Copies {
@@ -131,6 +127,26 @@ fn version(b: &[u8]) -> Option<u16> {
     (b.get(..6)? == b"LUKS\xba\xbe").then(|| be16(b, 6))
 }
 
+/// How far the LUKS1 header B goes: the end of the last of its eight
+/// keyslots' key material, each at its offset (in sectors), the volume key's
+/// bytes times its stripes.
+fn luks1_area(b: &[u8]) -> u64 {
+    let key = u64::from(be32(b, 108));
+    (0..8_usize)
+        .map(|i| {
+            let at = i.saturating_mul(48).saturating_add(208);
+            let n = |o: usize| u64::from(be32(b, at.saturating_add(o)));
+            n(40).saturating_mul(512).saturating_add(n(44).saturating_mul(key))
+        })
+        .max()
+        .unwrap_or(0)
+        .max(4096)
+}
+
+fn state(s: Option<&Seen>) -> Copies {
+    s.map_or(Copies::Unknown, |s| s.copies)
+}
+
 /// The start of the container SRC as far as its header's copies are in it:
 /// LUKS1's header; the first copy by the size it says, and the second after
 /// it, or without a whole first one each at a legal offset that says it is
@@ -211,22 +227,6 @@ impl Reads<'_> {
             }
         }
     }
-}
-
-/// How far the LUKS1 header B goes: the end of the last of its eight
-/// keyslots' key material, each at its offset (in sectors), the volume key's
-/// bytes times its stripes.
-fn luks1_area(b: &[u8]) -> u64 {
-    let key = u64::from(be32(b, 108));
-    (0..8_usize)
-        .map(|i| {
-            let at = i.saturating_mul(48).saturating_add(208);
-            let n = |o: usize| u64::from(be32(b, at.saturating_add(o)));
-            n(40).saturating_mul(512).saturating_add(n(44).saturating_mul(key))
-        })
-        .max()
-        .unwrap_or(0)
-        .max(4096)
 }
 
 /// What `Header::new` found of a container, kept in `Sys` for the rest of
@@ -338,9 +338,9 @@ impl<'a> Header<'a> {
     }
 }
 
-fn state(s: Option<&Seen>) -> Copies {
-    s.map_or(Copies::Unknown, |s| s.copies)
-}
+/// The most a LUKS2 header has: two metadata copies of 4 MiB and a keyslots
+/// area of 128 MiB (cryptsetup's own limits).
+const AREA_MAX: u64 = 136 << 20;
 
 /// `take` as cryptsetup reads, past the page cache (DIRECT), or through it
 /// (CACHED) where that fails or finds neither copy whole.  The cache may
@@ -552,6 +552,52 @@ fn anonymous() -> std::io::Result<File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Whether D is a dm device cryptsetup puts between a LUKS2 mapping and the
+/// container: dm-integrity's NAME_dif (`luksFormat --integrity`), or one of
+/// an online reencryption's.  Not one that is the container itself, an
+/// `integritysetup` device's.
+fn between(d: &Value) -> bool {
+    d.str_at(&["content", "type"]) != Some("crypto_LUKS")
+        && (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
+            || (dm_integrity(d) && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif"))))
+}
+
+/// The mapping's name and the header of E, an entry of the dump's
+/// `storage.crypttab` or `storage.dmcrypt`, that keeps it elsewhere
+/// (`header=`).
+pub(crate) fn header_elsewhere(e: &Value) -> Option<(String, String)> {
+    let options = e.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    let header = e.get_str("header").or_else(|| options.filter_map(|o| o.strip_prefix("header=")).next())?;
+    Some((e.get_str("name")?.to_string(), header.to_string()))
+}
+
+/// Whether D is a dm-integrity device, `integritysetup`'s or the one under a
+/// LUKS2 container with integrity.
+pub(crate) fn dm_integrity(d: &Value) -> bool {
+    d.str_at(&["dm", "target"]) == Some("integrity")
+        || d.str_at(&["dm", "crypt_type"]) == Some("INTEGRITY")
+        || (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
+            && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif")))
+}
+
+/// Whether E, an entry of the dump's `storage.crypttab`, opens its device
+/// otherwise than as LUKS: plain (a random key at every boot, say) or
+/// another format.
+pub(crate) fn opens_otherwise(e: &Value) -> bool {
+    let has = |w: &[&str]| {
+        e.get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|o| w.contains(&o.split('=').next().unwrap_or(o)))
+    };
+    !has(&["luks"])
+        && (has(&["plain", "swap", "tmp", "bitlk", "fvault2"])
+            || has(&["tcrypt", "tcrypt-system", "tcrypt-hidden", "tcrypt-veracrypt"])
+            || matches!(e.get_str("key_file"), Some("/dev/urandom" | "/dev/random")))
+}
+
 /// What the header at NODE is like for a warning: what `Header::new` found
 /// already, or as the disk has it, or, where that can't be read whole and
 /// shows no copy, as the page cache does.  None: it can't be opened.  Kept,
@@ -573,25 +619,6 @@ fn look(sys: &Sys, node: &str) -> Option<Seen> {
     let l = Looked { shown: shown.clone(), copies: state(shown.as_ref()), no_copy: None, cached_only: false };
     sys.luks_looks.borrow_mut().insert(node.to_string(), l);
     shown
-}
-
-/// Whether D is a dm device cryptsetup puts between a LUKS2 mapping and the
-/// container: dm-integrity's NAME_dif (`luksFormat --integrity`), or one of
-/// an online reencryption's.  Not one that is the container itself, an
-/// `integritysetup` device's.
-fn between(d: &Value) -> bool {
-    d.str_at(&["content", "type"]) != Some("crypto_LUKS")
-        && (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
-            || (dm_integrity(d) && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif"))))
-}
-
-/// The mapping's name and the header of E, an entry of the dump's
-/// `storage.crypttab` or `storage.dmcrypt`, that keeps it elsewhere
-/// (`header=`).
-pub(crate) fn header_elsewhere(e: &Value) -> Option<(String, String)> {
-    let options = e.get("options").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-    let header = e.get_str("header").or_else(|| options.filter_map(|o| o.strip_prefix("header=")).next())?;
-    Some((e.get_str("name")?.to_string(), header.to_string()))
 }
 
 /// What a read error at AT, in one copy of the header of the container on
@@ -629,33 +656,6 @@ pub(crate) fn hands_off(sys: &Sys, node: &str) -> Option<(String, bool)> {
         Some(at) => Some((format!("the disk has a read error in that header, at byte {at}{}{none}", if neither { ", and " } else { "" }), neither)),
         None => neither.then(|| (none.to_string(), true)),
     }
-}
-
-/// Whether D is a dm-integrity device, `integritysetup`'s or the one under a
-/// LUKS2 container with integrity.
-pub(crate) fn dm_integrity(d: &Value) -> bool {
-    d.str_at(&["dm", "target"]) == Some("integrity")
-        || d.str_at(&["dm", "crypt_type"]) == Some("INTEGRITY")
-        || (d.str_at(&["dm", "crypt_type"]) == Some("SUBDEV")
-            && d.str_at(&["dm", "dm_name"]).is_some_and(|n| n.ends_with("_dif")))
-}
-
-/// Whether E, an entry of the dump's `storage.crypttab`, opens its device
-/// otherwise than as LUKS: plain (a random key at every boot, say) or
-/// another format.
-pub(crate) fn opens_otherwise(e: &Value) -> bool {
-    let has = |w: &[&str]| {
-        e.get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|o| w.contains(&o.split('=').next().unwrap_or(o)))
-    };
-    !has(&["luks"])
-        && (has(&["plain", "swap", "tmp", "bitlk", "fvault2"])
-            || has(&["tcrypt", "tcrypt-system", "tcrypt-hidden", "tcrypt-veracrypt"])
-            || matches!(e.get_str("key_file"), Some("/dev/urandom" | "/dev/random")))
 }
 
 /// A warning for each LUKS2 container of SECTIONS (the dump's disks, md and

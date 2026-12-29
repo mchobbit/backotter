@@ -92,7 +92,8 @@ class PackageCase(BB.SetCase):
     def licence(self, data):
         t = data.decode()
         for x in ("GPL-3.0-or-later", "Apache-2.0 or MIT", "Copyright (c) 2022 Alexander Weiss",
-                  "Permission is hereby granted, free of charge", "bko-backup and bko-holt", "aren't listed here yet"):
+                  "Permission is hereby granted, free of charge", "bko-backup and bko-holt", "aren't listed here yet",
+                  "Copyright (c) 2019-2026 Frank Denis", "Copyright (c) 2006-2009 Graydon Hoare", "2009-2013 Mozilla Foundation"):
             self.assertIn(x, t)
         self.assertTrue(data.endswith(rd(GPL3, "rb")))
 

@@ -69,7 +69,7 @@ fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String
     let me = bko_holt::sys::euid();
     if m.uid() != 0 && m.uid() != me {
         return Err(format!(
-            "{} belongs to user {}: only root may own what bko-backup runs",
+            "{} belongs to user {}: only root may own what BackOtter uses as root",
             p.display(),
             m.uid()
         ));
@@ -77,7 +77,7 @@ fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String
     let sticky = m.mode() & 0o1000 != 0 && m.uid() == 0;
     if m.mode() & 0o022 != 0 && !(sticky_ok && sticky) {
         return Err(format!(
-            "{} can be written by other users (mode {:04o}): one could replace what bko-backup runs as root",
+            "{} can be written by other users (mode {:04o}): one could replace what BackOtter uses as root",
             p.display(),
             m.mode() & 0o7777
         ));
@@ -85,9 +85,11 @@ fn closed(p: &Path, m: &std::fs::Metadata, sticky_ok: bool) -> Result<(), String
     Ok(())
 }
 
-/// The bundle's folder DIR and every folder above it (links resolved,
-/// each folder they lead through checked): `closed`.
-pub(crate) fn closed_dir(dir: &Path) -> Result<(), String> {
+/// DIR and every folder above it: `closed`.  Its real path, whose folders
+/// were checked: those that hold a link on the way to it weren't.  The
+/// callers here name fixed folders; where DIR is the user's word, it must be
+/// that real path (release/mod.rs).
+pub(crate) fn closed_dir(dir: &Path) -> Result<PathBuf, String> {
     let real = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut p = Some(real.as_path());
     let mut first = true;
@@ -100,15 +102,14 @@ pub(crate) fn closed_dir(dir: &Path) -> Result<(), String> {
         first = false;
         p = d.parent();
     }
-    Ok(())
+    Ok(real)
 }
 
-/// The plain file NAME in DIR (never through a link), `closed`, read.
-fn read_closed(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
+/// The plain file NAME in DIR (never through a link), `closed`, opened.
+pub(crate) fn open_closed(dir: &Path, name: &str) -> Result<std::fs::File, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let p = dir.join(name);
-    let mut f = std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&p)
@@ -118,9 +119,16 @@ fn read_closed(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
         return Err(format!("{} isn't a plain file", p.display()));
     }
     closed(&p, &m, false)?;
+    Ok(f)
+}
+
+/// `open_closed`'s file, read.
+fn read_closed(dir: &Path, name: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let mut b = Vec::new();
-    f.read_to_end(&mut b)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
+    open_closed(dir, name)?
+        .read_to_end(&mut b)
+        .map_err(|e| format!("{}: {e}", dir.join(name).display()))?;
     Ok(b)
 }
 

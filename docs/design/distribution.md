@@ -5,8 +5,9 @@ agreed the direction on 2026-12-27: the website hosts packages, tarballs and
 rescue images, and one script downloads, installs, upgrades and caches them.
 DI1 is built, and its QEMU proof passed on debian13 and fedora44. DI2 (the
 `.deb`, the `.rpm` and their removal) is built, and its proof passed on six
-guests, two of them arm64. No package is released or signed. Nothing else is
-built.
+guests, two of them arm64. DI3 (the manifest, `verify-release` and the keys'
+procedure) is built and tested, but no real key exists yet. No package is
+released or signed. Nothing else is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -40,8 +41,10 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
   0.99 GB as `.xz` when measured (img-speed.md). The bundle isn't on the image.
 - **Packages.** Since DI2 the same script also makes a `.deb` and an `.rpm`
   (below, "Built (DI2)"). None is released.
-- **Missing.** No signatures, no upgrade or uninstall command for the tarball's
-  copy, no download site. `https://kotter.dev/` answered 404 on 2026-12-27.
+- **Signatures.** Since DI3 `bko-backup verify-release` checks a release's
+  signed list of files (below, "Built (DI3)"). It has no keys yet.
+- **Missing.** No upgrade or uninstall command for the tarball's copy, no
+  download site. `https://kotter.dev/` answered 404 on 2026-12-27.
 - arm64: the scripts can make its bundle, but bko-backup.md (BB13) records none
   assembled or tested yet, and img-publish's set of images has no arm64 one.
   DI2 tested arm64 packages.
@@ -51,7 +54,9 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
 ```
 https://kotter.dev/sh                      the script
 https://kotter.dev/release/latest.json     the manifest, and latest.json.minisig
-https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS
+https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS, and
+                                           this version's own latest.json and
+                                           latest.json.minisig
 https://kotter.dev/deb/                    the APT repository
 https://kotter.dev/rpm/                    the DNF and Zypper repository
 https://kotter.dev/key/                    the public keys
@@ -68,7 +73,8 @@ limit on those; each file must be under 2 GiB, so the Linux image fits. A
 mirror can't change a file unnoticed, because the signed manifest has its
 SHA-256.
 
-A published file never changes. A new build gets a new version. Old versions
+A published file never changes, except the manifest and its signature: a corrected
+list or a change of keys replaces them. A new build gets a new version. Old versions
 stay available, because an old backup may be easiest to restore with the
 image of its time.
 
@@ -246,9 +252,11 @@ user's say-so:
    img-publish's checks.
 2. Makes the tarballs, packages, repositories, manifest and the script with
    its SHA-256 values.
-3. Stops. The user signs on their own machine.
+3. Stops. The user signs `latest.json` on a PC that is offline, started from a
+   Debian live stick (docs/release-keys.md). It checks the signature.
 4. Uploads to a staging address, and installs from there in the test guests
-   below.
+   below. A fault found here means a new number, and a new version for each
+   file that is built again.
 5. On the user's yes: uploads the files first, and the manifest and script
    last, so nobody is pointed at a file that isn't there yet.
 
@@ -261,7 +269,9 @@ These need an answer from someone qualified; this spec only names them.
 - **Source code.** Publishing the images means passing on GPL programs (Linux,
   GRUB and many more), which brings a duty to offer their source.
 - **Libraries' licences.** The Rust libraries built into the three programs have
-  licences of their own. The packages say so, but don't hold their texts yet.
+  licences of their own. The packages hold the text of one (minisign-verify),
+  and say that the others' are missing. The tarballs hold no licence text at
+  all, which both the MIT licence and the GPL ask for: do that in DI6.
 - **Ubuntu's name.** The Linux image is a changed Ubuntu. Canonical's rules on
   passing on changed versions, and on its trademarks, must be read.
 - **ZFS and firmware** on the images: the terms for passing them on.
@@ -272,7 +282,7 @@ These need an answer from someone qualified; this spec only names them.
 |---|---|---|
 | DI1 (built) | bko-backup runs from either folder; programs started from what was checked | unit tests; a QEMU run with the bundle swapped halfway |
 | DI2 (built) | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
-| DI3 | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
+| DI3 (built) | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
 | DI4 | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
 | DI5 | `bko-backup stick write` | QEMU USB disks: a blank one, one with settings, one with partition 4, the system's own disk |
 | DI6 | release.sh, repositories, staging site | a full release to staging, installed from there |
@@ -451,6 +461,83 @@ changed them: no removal during a backup; logs and cache stay; 0.2.0; the
 needrestart file; the settings rule; and "BackOtter" as maintainer, until the real
 name before DI8. Told on 2026-12-29: a package's removal leaves the tarball's copy,
 and the licence text names "BackOtter" as copyright holder.
+
+## Built (DI3)
+
+Code: stick/release_manifest.py writes the manifest, backup/src/release/ checks it
+(DI5 needs only its `Here::this_machine`, `checked` and `check_file`. The last gives the
+file's entry: DI5 must refuse any but kind `image`, platform `linux` and the right `arch`).
+Tests: test_release_manifest.py, the unit tests and backup/tests/release_whole.rs,
+with keys made for tests only. The user's part: docs/release-keys.md.
+
+**The manifest,** `latest.json`, and its signature `latest.json.minisig`:
+- `number` goes up by one at every signing, published or not.
+- `keys` names the two public keys, for the user to compare at a signing. No program
+  reads it. It shows a key that was changed in the repository, but is no help if the
+  computer that builds releases is itself broken into.
+- A key given twice is an error, and one that a program doesn't know is ignored, so
+  a later release can add some. A change of meaning needs `schema` 2.
+- The tool refuses a release that isn't whole, a file whose name is in one of the
+  `--previous` manifests with other bytes, and packages that don't hold the tarball's
+  programs.
+
+**The public keys** come from backup/release-keys when bko-backup is built. No option,
+setting or environment variable adds or skips one. **Now there are none,** so
+`verify-release` refuses every release. Later the user's two lines go there, `main KEY`
+and `spare KEY`. Without them no release can be made: the tool writes no manifest
+unless both are there, each in a form that bko-backup can read, and each bko-backup
+holds this very file. A test release (DI4, DI6) is made in a clone, from a commit that
+is never pushed and has two throwaway keys.
+
+**`bko-backup verify-release [--older] [--list] MANIFEST [FILE...]`,** as root. The
+first check that fails ends it:
+
+| Check | Exit, code |
+|---|---|
+| it has keys; Linux; root; no other one at work | 3 `no_release_keys`, `not_linux`, `not_root`; 4 `busy` |
+| the number kept can be read | 2 `bad_state` |
+| only root can change the files and folders, and no folder is reached by a link | 3 `not_closed` |
+| the signature, before anything is read as JSON; then the form | 1 `bad_signature`, `bad_manifest`; 3 `newer_manifest` |
+| no lower number than the highest seen, and no lower version than its own (`--older` skips this) | 3 `older_release` |
+| each FILE: its name is listed, its size, its SHA-256 | 1 `bad_file` |
+| the answer could be written, whole | 1 `stdout` |
+
+The highest number seen is in `/var/lib/backotter/release-seen`. **Known limit:** a
+site that hides a new release looks like one with nothing new; the date is shown.
+
+**For DI4, the script:**
+- *BackOtter is installed:* download as the user. As root, make a new folder, `cd -P`
+  into it and `cp` the manifest and signature there, never `mv`. Run the *installed*
+  `bko-backup verify-release --list latest.json`: a line for each file, `file KIND
+  PLATFORM ARCH VERSION SIZE SHA256 NAME URL` (skip lines with another first word).
+  `cp` the files beside it, check them by name, and use only these copies.
+- *`--version V`:* `release/V/latest.json` with `--older`; compare the version printed.
+- *Not installed* (first install, "try it", the image alone): only the sums written in
+  the script, so release.sh writes the images' sums there too.
+- *A kept image* keeps its manifest and signature, checked with `--older`. If the
+  signature is bad, fetch that version's again once: a change of keys renews it.
+
+**For DI6, release.sh:**
+- It keeps every signed manifest, once `minisign -V` with a key of backup/release-keys has
+  taken it, and gives each as `--previous`. Never the site's. It checks the last one again
+  before each release. After a change of keys the user signs that one again first.
+- It runs bko-backup's unit tests on the released commit: they refuse the tests' own keys.
+- It refuses a set whose COMMIT isn't on `origin/main`.
+- Staging: the manifest has the final URLs. A test setting of the script gives another
+  base address, and it fetches `BASE/NAME`; the signed sizes and sums still hold.
+- To choose: GPG-sign each `.rpm` before the manifest (two trips to the offline PC; a
+  new line in SHA256SUMS), or only the repository's data (one trip). Recommended: one,
+  if Fedora (45 too), RHEL and openSUSE take it in a test.
+- Images need X.Y.Z in their names, and img-publish must keep the raw Linux one (D6).
+
+**Defaults the user may change:** Ed25519 minisign keys; a GPG key of RSA 4096 with no
+end date and no mail address; images in mchobbit/backotter's GitHub releases, tag
+`vX.Y.Z` (fixed at the first release); `--older` exists; no number kept counts as the
+first check; keys are used only on a PC from a Debian live stick, offline; sticks A and
+A2 (main, GPG), B (spare, GPG) and two papers with the passwords.
+
+**Not proved:** a real release, a real live stick (the key commands were tried on Debian
+13 with throwaway keys), and minisign 2, whose keys need `-E` for Debian's minisign.
 
 ## For users of the packages (for the site, later)
 

@@ -121,10 +121,12 @@ pub trait Runner {
         self.run(prog, args)
     }
 
-    /// `run_code`, for no longer than LIMIT.
-    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, i32)> {
+    /// `run_code`, for no longer than LIMIT, with the standard error between the two: for
+    /// a tool whose status is the same for each failure.  A runner that doesn't keep
+    /// standard error says there was none.
+    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, String, i32)> {
         let _ = limit;
-        self.run_code(prog, args)
+        self.run_code(prog, args).map(|(out, code)| (out, String::new(), code))
     }
 
     /// Whether PROG is installed where `run` looks for it: `run` says None
@@ -316,8 +318,16 @@ impl Runner for RealRunner {
         Self { timeout: limit }.run(prog, args)
     }
 
-    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, i32)> {
-        Self { timeout: limit }.run_code(prog, args)
+    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, String, i32)> {
+        if prog.contains('/') {
+            return None;
+        }
+        let exe = SYSTEM_PATH
+            .split(':')
+            .map(|d| Path::new(d).join(prog))
+            .find(|p| p.is_file())?;
+        let (out, err, st) = Self { timeout: limit }.exec_streams(&exe, args, &[], true)?;
+        st.code().map(|c| (out, err, c))
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -853,6 +863,11 @@ impl Runner for FakeRunner {
             Some(o) => Some((o, 0)),
             None => self.exits.get(&key).map(|&c| (String::new(), c)),
         }
+    }
+
+    fn run_code_within(&self, prog: &str, args: &[&str], _: Duration) -> Option<(String, String, i32)> {
+        let err = self.errs.get(&fake_key(prog, args)).cloned().unwrap_or_default();
+        self.run_code(prog, args).map(|(out, code)| (out, err, code))
     }
 
     fn run_both(&self, prog: &str, args: &[&str]) -> Option<(String, String)> {
@@ -1724,7 +1739,7 @@ impl Sys {
 
     /// `run_code`, for no longer than LIMIT nor than any other command, and whether no
     /// answer means that the tool failed (`Runner::no_answer_fails`).
-    pub fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Result<(String, i32), bool> {
+    pub fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Result<(String, String, i32), bool> {
         let limit = limit.min(self.runner.time_limit());
         let said = self.runner.run_code_within(prog, args, limit);
         said.ok_or_else(|| self.runner.no_answer_fails(prog, args))

@@ -563,7 +563,8 @@ hand, then `--only boot`.
   groups and projects and its `allow` (what `zfs allow` lets others do),
   which `zfs get all` doesn't list, by number, and one that isn't mounted
   its `objects`, how many files and directories it holds
-  (`src/report/zfs_rules.rs`).  On Linux and illumos the quotas and `allow`
+  (`src/report/zfs_rules.rs`).  `dump` warns and names the datasets it couldn't
+  ask: one whose key isn't loaded, and one on which `zfs` failed.  On Linux and illumos the quotas and `allow`
   aren't recorded and don't come back: set them by hand after a restore.  On
   Linux `dump` warns where there are any, and names what it couldn't check: a
   dataset whose key isn't loaded, one on which `zfs` failed, and what isn't

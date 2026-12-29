@@ -523,47 +523,136 @@ pub(crate) fn args_refused(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::testutil::{TempDir, executable};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
-    fn ok(url: &str) -> Sftp {
-        parse(url).unwrap().unwrap()
-    }
+    const RUSTIC: &str = "rustic-bko";
+    const RESTIC: &str = "/opt/restic-bko";
 
     #[test]
     fn addresses_taken_apart() {
-        assert_eq!(
-            ok("sftp://bko@nas.local:2222/srv/bko/lovelace"),
-            Sftp {
-                user: "bko".into(),
-                host: "nas.local".into(),
-                port: 2222,
-                root: "/srv/bko/lovelace".into()
+        // autorewritten
+        let user64 = "u".repeat(64);
+        let longest = "x".repeat(4096 - "nas/".len());
+        #[rustfmt::skip]
+        let cases = [
+            ("bko@nas.local:2222/srv/bko", "bko", "nas.local", 2222, "/srv/bko"),
+            // No login name: root.  No port: 22.
+            ("nas/bko", "root", "nas", 22, "/bko"),
+            // The path from /, one / or several before it; the rest as it is.
+            ("nas///srv//x/", "root", "nas", 22, "/srv//x/"),
+            ("nas/a@b:c/[é]%20?x#y", "root", "nas", 22, "/a@b:c/[é]%20?x#y"),
+            ("bko@[fd00::5]/x", "bko", "fd00::5", 22, "/x"),
+            ("[fd00::5]:23/x", "root", "fd00::5", 23, "/x"),
+            // With no [], the port is what follows the last colon.
+            ("fd00::5/x", "root", "fd00:", 5, "/x"),
+            // Every character a name may have, and the ports' ends.
+            (".a_Z-9@_a.Z-9:1/x", ".a_Z-9", "_a.Z-9", 1, "/x"),
+            ("9u@nas./x", "9u", "nas.", 22, "/x"),
+            ("nas:65535/x", "root", "nas", 65535, "/x"),
+            // Rust reads a number with a + too.
+            ("nas:+23/x", "root", "nas", 23, "/x"),
+            (&format!("{user64}@nas/x"), &user64, "nas", 22, "/x"),
+            (&format!("nas/{longest}"), "root", "nas", 22, &format!("/{longest}")),
+        ];
+        for (url, user, host, port, root) in cases {
+            let want = Sftp {
+                user: user.into(),
+                host: host.into(),
+                port,
+                root: root.into(),
+            };
+            assert_eq!(parse_rest(url), Ok(want.clone()), "{url}");
+            assert_eq!(parse(&format!("sftp://{url}")), Some(Ok(want)), "{url}");
+        }
+    }
+
+    /// Each address refused, with its whole reason.  One with two faults
+    /// tells which check comes first.
+    #[test]
+    fn addresses_refused() {
+        // autorewritten
+        const SPACES: &str = ", with no spaces or control characters";
+        const PATH: &str = ": it names no path";
+        const PASSWORD: &str =
+            ": a password goes in no address (bko-holt logs in with a key: --ssh-key FILE)";
+        const LOGIN: &str = ": the login name is letters, digits, '.', '_' and '-' (not first)";
+        const BRACKET: &str = ": an IPv6 address's ] is missing";
+        const PORT: &str = ": its port isn't a number from 1 to 65535";
+        const HOST: &str =
+            ": the host is letters, digits, '.', '-', ':' and '_' (not starting with '-')";
+        // The length is in bytes: these are 4097 and 4098, the second's
+        // characters far fewer.
+        let too_long = format!("nas/{}", "x".repeat(4093));
+        let too_long_in_bytes = format!("nas/{}", "é".repeat(2047));
+        #[rustfmt::skip]
+        let cases: [(&str, &[&str]); 7] = [
+            (
+                SPACES,
+                &[
+                    "nas/a b", "nas/x ", " nas/x", "nas/\t", "nas/x\n", "nas/\x1b", "nas/\x7f",
+                    "nas/\u{90}", "nas/\u{a0}", "nas/\u{3000}", "a b", "u:p w@nas/x",
+                    &too_long, &too_long_in_bytes,
+                ],
+            ),
+            (PATH, &["", "nas", "nas/", "nas///", "u:pw@nas", "-u@nas/"]),
+            (PASSWORD, &["u:pw@nas/x", "u:@nas/x", ":@nas/x", "-u$:p@w@nas:0/x"]),
+            (
+                LOGIN,
+                &[
+                    "-u@nas/x", "u$x@nas/x", "u+x@nas/x", "u%x@nas/x", "é@nas/x", "@nas/x",
+                    "a@b@nas/x", "-u@[fd00::5/x", "-u@nas:0/x",
+                    &format!("{}@nas/x", "u".repeat(65)),
+                ],
+            ),
+            (BRACKET, &["[fd00::5/x", "[/x", "[-h:0/x"]),
+            (
+                PORT,
+                &[
+                    "nas:0/x", "nas:65536/x", "nas:x/x", "nas:-1/x", "nas:/x", "-h:0/x", "-h:x/x",
+                    "[fd00::5]x/x", "[fd00::5]22/x", "[fd00::5]:/x", "[fd00::5]:0/x", "[-h]:0/x",
+                    "[fd00::5]]/x",
+                ],
+            ),
+            (
+                HOST,
+                &[
+                    "-oProxyCommand/y", "n;as/x", "n+s/x", "näs/x", "nas]/x", "[fe80::1%eth0]/x",
+                    "/x", ":22/x", "[]/x", "[-h]/x", "u@/x",
+                ],
+            ),
+        ];
+        for (why, urls) in cases {
+            for url in urls {
+                let want = format!(
+                    "an sftp address is sftp://[USER@]HOST[:PORT]/PATH, its path from /{why}"
+                );
+                assert_eq!(parse(&format!("sftp://{url}")), Some(Err(want)), "{url:?}");
             }
-        );
-        // No login name: root.  The path from /, a doubled / or not.
-        let s = ok("sftp://nas/bko");
-        assert_eq!((s.user.as_str(), s.port, s.root.as_str()), ("root", 22, "/bko"));
-        assert_eq!(ok("sftp://nas//srv/x").root, "/srv/x");
-        let v6 = ok("sftp://bko@[fd00::5]/x");
-        assert_eq!((v6.host.as_str(), v6.port), ("fd00::5", 22));
-        assert_eq!(ok("sftp://[fd00::5]:23/x").port, 23);
-        assert!(parse("rest:https://nas/x").is_none());
-        assert!(parse("/srv/r").is_none());
-        for bad in [
-            "sftp://nas",
-            "sftp://nas/",
-            "sftp://u:pw@nas/x",
-            "sftp://-oProxyCommand=x/y",
-            "sftp://-u@nas/x",
-            "sftp://u$x@nas/x",
-            "sftp://nas:0/x",
-            "sftp://nas:99999/x",
-            "sftp://nas:x/x",
-            "sftp://[fd00::5/x",
-            "sftp://[fd00::5]x/x",
-            "sftp://nas/a b",
-            "sftp://n;as/x",
+        }
+    }
+
+    /// `is_sftp` passes over white space before the address, `parse` doesn't.
+    #[test]
+    fn which_addresses_are_sftp() {
+        // autorewritten
+        for (url, is, parsed) in [
+            ("sftp://nas/x", true, true),
+            ("sftp://", true, true),
+            (" \t\nsftp://nas/x", true, false),
+            ("sftp:/nas/x", false, false),
+            ("SFTP://nas/x", false, false),
+            ("sftp:u@nas:/x", false, false),
+            ("rest:sftp://nas/x", false, false),
+            ("/srv/r", false, false),
+            ("", false, false),
         ] {
-            assert!(parse(bad).unwrap().is_err(), "{bad}");
+            assert_eq!(
+                (is_sftp(url), parse(url).is_some()),
+                (is, parsed),
+                "{url:?}"
+            );
         }
     }
 
@@ -571,92 +660,441 @@ pub(crate) mod tests {
     /// test `sftp_through_opendal`), the login name always.
     #[test]
     fn the_variables_as_bko_rescues() {
-        let (repo, env) = archiver_repo(
-            "rustic-bko",
-            "sftp://bko@[fd00::5]/x",
-            Some("/run/k/ssh-key"),
-        );
-        assert_eq!(repo, "opendal:sftp");
-        let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        // autorewritten
+        let given = |archiver: &str, repo: &str, key: Option<&str>| {
+            let (repo, env) = archiver_repo(archiver, repo, key);
+            let mut said = vec![repo];
+            said.extend(env.iter().map(|(name, value)| format!("{name}={value}")));
+            said.join(" ")
+        };
         assert_eq!(
-            env,
-            [
-                "OPENDAL_ENDPOINT=ssh://fd00::5:22",
-                "OPENDAL_ROOT=/x",
-                "OPENDAL_KNOWN_HOSTS_STRATEGY=strict",
-                "OPENDAL_USER=bko",
-                "OPENDAL_KEY=/run/k/ssh-key"
-            ]
+            given(RUSTIC, "sftp://bko@[fd00::5]/x", Some("/run/k/ssh-key")),
+            "opendal:sftp OPENDAL_ENDPOINT=ssh://fd00::5:22 OPENDAL_ROOT=/x \
+             OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=bko OPENDAL_KEY=/run/k/ssh-key"
         );
-        let (_, env) = archiver_repo("/usr/local/bin/rustic-bko", "sftp://nas/bko", None);
-        assert_eq!(env[3], ("OPENDAL_USER".into(), "root".into()));
-        assert_eq!(env.len(), 4);
-        // Any other address, or restic-bko: as it is.
-        assert_eq!(archiver_repo("rustic-bko", "/srv/r", None), ("/srv/r".into(), vec![]));
-        assert_eq!(
-            archiver_repo("restic-bko", "sftp://nas/bko", None),
-            ("sftp://nas/bko".into(), vec![])
-        );
+        // The key's path as it is, even one `check` refuses.
+        let no_key = "opendal:sftp OPENDAL_ENDPOINT=ssh://nas:23 OPENDAL_ROOT=/bko \
+                      OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=root";
+        for (key, more) in [
+            (None, ""),
+            (Some(""), " OPENDAL_KEY="),
+            (Some(" /k "), " OPENDAL_KEY= /k "),
+        ] {
+            assert_eq!(
+                given("/usr/local/bin/rustic-bko", "sftp://nas:23/bko", key),
+                format!("{no_key}{more}")
+            );
+        }
+        // Any other address, one `parse` refuses, or restic-bko: as it is.
+        for (archiver, repo) in [
+            (RUSTIC, "/srv/r"),
+            (RUSTIC, " /srv/r "),
+            (RUSTIC, "sftp://nas"),
+            (RESTIC, "sftp://nas/bko"),
+            ("restic-bko", "sftp://nas/bko"),
+        ] {
+            assert_eq!(given(archiver, repo, Some("/k")), repo, "{archiver}");
+        }
     }
 
-    /// An sftp run's own state directory: made 0700 for an sftp
-    /// repository's variables only; each master's socket in it, a nested
-    /// bko-holt's too, gets `ssh -S SOCKET -O exit`; the directory goes
-    /// when it drops.
+    /// A new directory with a short path, as a socket's must be (`TempDir`'s
+    /// may be long); gone when it drops.
+    struct ShortDir(PathBuf);
+
+    impl ShortDir {
+        fn new() -> ShortDir {
+            // A name that is there already is somebody else's.
+            let dir = (0..100)
+                .map(|n| PathBuf::from(format!("/tmp/bkoh-{}-{n}", std::process::id())))
+                .find(|dir| std::fs::create_dir(dir).is_ok());
+            ShortDir(dir.expect("a new directory in /tmp"))
+        }
+    }
+
+    impl Drop for ShortDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A socket at PATH, and the directories it is in.  It stays when its
+    /// listener is closed.
+    fn socket(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(path).unwrap());
+    }
+
+    /// An `ssh` in DIR that runs SCRIPT.
+    fn fake_ssh(dir: &Path, script: &str) -> PathBuf {
+        let ssh = dir.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\n{script}\n")).unwrap();
+        executable(&ssh);
+        ssh
+    }
+
+    /// Set in a child of `run_alone`, to what its test should find.
+    const WANT: &str = "BKO_SFTP_TEST_WANT";
+
+    /// Runs the test NAME by itself, in a child process, with ENV (None:
+    /// unset), WANT, the working directory DIR and a line to read on its
+    /// standard input.  Gives what it printed.
+    /// So a test gets an environment, and a count of directories, of its own.
+    fn run_alone(
+        name: &str,
+        dir: &Path,
+        env: &[(&str, Option<&std::ffi::OsStr>)],
+        want: &Path,
+    ) -> String {
+        // autorewritten
+        let (_crate, module) = module_path!().split_once("::").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap());
+        child.args([&format!("{module}::{name}"), "--exact", "--nocapture"]);
+        let input = dir.join("input");
+        std::fs::write(&input, "NOISE\n").unwrap();
+        child.stdin(std::fs::File::open(input).unwrap());
+        child.current_dir(dir).env(WANT, want);
+        for (var, value) in env {
+            match value {
+                Some(v) => child.env(var, v),
+                None => child.env_remove(var),
+            };
+        }
+        let out = child.output().unwrap();
+        let said = [out.stdout, out.stderr].concat();
+        let said = String::from_utf8_lossy(&said).into_owned();
+        assert!(
+            out.status.success() && said.contains(" 1 passed"),
+            "{env:?}: {said}"
+        );
+        said
+    }
+
+    fn wanted() -> Option<PathBuf> {
+        std::env::var_os(WANT).map(PathBuf::from)
+    }
+
+    /// Variables for `Masters::for_env`.  Only their names count.
+    fn vars(names: &[&str]) -> Vec<(String, String)> {
+        names.iter().map(|n| ((*n).into(), String::new())).collect()
+    }
+
+    /// Only an sftp repository's variables get a directory: in an absolute
+    /// `XDG_STATE_HOME`, else in `RUN_DIR` (root) or the temporary directory.
+    #[test]
+    fn where_a_runs_directory_is_made() {
+        // autorewritten
+        if let Some(want) = wanted() {
+            let m = Masters::for_env(&vars(&["OPENDAL_ROOT", "OPENDAL_ENDPOINT"]));
+            let dir = m.dir().unwrap().to_path_buf();
+            assert_eq!(dir.parent(), Some(want.as_path()));
+            drop(m);
+            assert!(!dir.exists() && want.exists());
+            return;
+        }
+        for names in [
+            &[][..],
+            &["OPENDAL_ROOT", "OPENDAL_ENDPOINTS", "opendal_endpoint"],
+        ] {
+            let m = Masters::for_env(&vars(names));
+            assert_eq!(m.dir(), None);
+            let mut command = Command::new("x");
+            m.set(&mut command);
+            assert_eq!(command.get_envs().count(), 0);
+        }
+        let t = TempDir::new("sftp-base");
+        let given = t.path().join("not/there");
+        let tmp = t.path().join("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let run_dir = Path::new(crate::load::RUN_DIR);
+        let had_run_dir = run_dir.exists();
+        let fallback = if crate::sys::euid() == 0 {
+            run_dir
+        } else {
+            &tmp
+        };
+        for (state, want) in [
+            (Some(given.as_os_str()), given.as_path()),
+            (Some("relative".as_ref()), fallback),
+            (Some("".as_ref()), fallback),
+            (None, fallback),
+        ] {
+            // Its end needs no ssh: there may be none, not on PATH anyway.
+            let env = [
+                ("TMPDIR", Some(tmp.as_os_str())),
+                ("XDG_STATE_HOME", state),
+                ("PATH", None),
+            ];
+            run_alone("where_a_runs_directory_is_made", t.path(), &env, want);
+        }
+        if !had_run_dir {
+            // Root's children made it.  It goes only when it is empty.
+            let _ = std::fs::remove_dir(run_dir);
+        }
+    }
+
+    /// The directory and a missing base are private, one that is there stays
+    /// as it is; the run is given it; none where none can be made.
+    #[test]
+    fn a_runs_directory_is_private_and_goes() {
+        // autorewritten
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new("sftp-dir");
+        let base = t.path().join("a/state");
+        let m = Masters::in_base(&base);
+        let dir = m.dir().unwrap().to_path_buf();
+        assert_eq!(dir.parent(), Some(base.as_path()));
+        let there = Masters::in_base(t.path());
+        for (path, want) in [
+            (t.path(), 0o755),
+            (&t.path().join("a"), 0o700),
+            (&base, 0o700),
+            (&dir, 0o700),
+            (there.dir().unwrap(), 0o700),
+        ] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o7777, want, "{}", path.display());
+        }
+        let mut command = Command::new("x");
+        command.env("OTHER", "kept");
+        m.set(&mut command);
+        let set: Vec<_> = command.get_envs().collect();
+        assert_eq!(
+            set,
+            [
+                ("OTHER".as_ref(), Some("kept".as_ref())),
+                ("XDG_STATE_HOME".as_ref(), Some(dir.as_os_str())),
+            ]
+        );
+
+        std::fs::create_dir(dir.join("left")).unwrap();
+        std::fs::write(dir.join("left/file"), "").unwrap();
+        drop(m);
+        assert!(!dir.exists() && base.exists());
+
+        let file = t.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for base in [&file, &file.join("below")] {
+            assert_eq!(Masters::in_base(base).dir(), None, "{}", base.display());
+        }
+    }
+
+    /// Names already there are passed over, 99 of them but not 100.  Alone:
+    /// the numbers are the process's.
+    #[test]
+    fn a_runs_directory_has_a_new_name() {
+        // autorewritten
+        let Some(base) = wanted() else {
+            let t = TempDir::new("sftp-names");
+            run_alone("a_runs_directory_has_a_new_name", t.path(), &[], t.path());
+            return;
+        };
+        let name = |n: u32| base.join(format!("h{}.{n}", std::process::id()));
+        let take = |numbers: std::ops::RangeInclusive<u32>| {
+            for n in numbers {
+                std::fs::create_dir(name(n)).unwrap();
+            }
+        };
+        let first = Masters::in_base(&base);
+        assert_eq!(first.dir(), Some(name(0).as_path()));
+        take(1..=99);
+        assert_eq!(Masters::in_base(&base).dir(), Some(name(100).as_path()));
+        take(101..=200);
+        assert_eq!(Masters::in_base(&base).dir(), None);
+        assert!(name(1).exists() && name(200).exists());
+    }
+
+    /// The first `ssh` that is a file, in PATH's absolute directories, then
+    /// in `SYSTEM_PATH`'s.
+    #[test]
+    fn the_ssh_the_archiver_ran() {
+        // autorewritten
+        use std::os::unix::ffi::OsStrExt;
+        if let Some(want) = wanted() {
+            assert_eq!(ssh_program().unwrap_or_default(), want);
+            return;
+        }
+        let t = TempDir::new("sftp-path");
+        let at = |p: &str| t.path().join(p);
+        for dir in ["relative", "none", "dir/ssh", "file", "link"] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        // Whether it can be run isn't asked.
+        for ssh in ["ssh", "relative/ssh", "file/ssh"] {
+            std::fs::write(at(ssh), "").unwrap();
+        }
+        std::os::unix::fs::symlink("../file/ssh", at("link/ssh")).unwrap();
+        let system = crate::sys::SYSTEM_PATH.split(':');
+        let system = system
+            .map(|d| Path::new(d).join("ssh"))
+            .find(|p| p.is_file());
+        let system = system.unwrap_or_default();
+        let top = t.path().display();
+        #[rustfmt::skip]
+        let cases = [
+            (
+                Some(format!("relative:./relative::{top}/none:{top}/dir:{top}/file:{top}/link")),
+                at("file/ssh"),
+            ),
+            (Some(format!("{top}/link:{top}/file")), at("link/ssh")),
+            (Some(format!("relative::{top}/none")), system.clone()),
+            (Some(String::new()), system.clone()),
+            (None, system.clone()),
+        ];
+        for (path, want) in cases {
+            let env = [("PATH", path.as_ref().map(AsRef::as_ref))];
+            run_alone("the_ssh_the_archiver_ran", t.path(), &env, &want);
+        }
+        // A PATH that isn't UTF-8 counts as none.
+        let path = [at("file").as_os_str().as_bytes(), b":/\xff"].concat();
+        let env = [("PATH", Some(std::ffi::OsStr::from_bytes(&path)))];
+        run_alone("the_ssh_the_archiver_ran", t.path(), &env, &system);
+    }
+
+    #[test]
+    fn which_sockets_are_masters() {
+        // autorewritten
+        use std::os::unix::fs::symlink;
+        let short = ShortDir::new();
+        let at = |p: &str| short.0.join(p);
+        let masters = [
+            ".ssh-connection/master",
+            ".ssh-connectionAb12Cd/master",
+            ".ssh-connectionZ/master",
+            "h9.0/.ssh-connectionB/master",
+            "h9.0/h8.0/.ssh-connectionC/master",
+        ];
+        // Made in an order that is not the sorted one, nor its reverse: a
+        // directory may list its entries as they came, or the last first.
+        for i in [1, 0, 2, 3, 4] {
+            socket(&at(masters[i]));
+        }
+        for not_one in [
+            "master",
+            "h9.0/master",
+            "h9.0/h8.0/h7.0/.ssh-connectionD/master",
+            ".ssh-connectio/master",
+            "x.ssh-connection/master",
+            ".ssh-connectionE/other",
+            ".ssh-connectionE/.ssh-connectionF/master",
+            ".ssh-connectionZ/.ssh-connectionF/master",
+        ] {
+            socket(&at(not_one));
+        }
+        for dir in [
+            ".ssh-connectionFile",
+            ".ssh-connectionLink",
+            ".ssh-connectionDir/master",
+        ] {
+            std::fs::create_dir_all(at(dir)).unwrap();
+        }
+        std::fs::write(at(".ssh-connectionFile/master"), "").unwrap();
+        std::fs::write(at(".ssh-connectionG"), "").unwrap();
+        symlink(at(masters[0]), at(".ssh-connectionLink/master")).unwrap();
+        symlink(at(".ssh-connection"), at(".ssh-connectionToDir")).unwrap();
+        symlink(at("h9.0"), at("linked")).unwrap();
+        assert_eq!(master_sockets(&short.0), masters.map(at));
+        assert!(master_sockets(&at("not-there")).is_empty());
+    }
+
+    /// Each master's socket gets `ssh -S SOCKET -O exit`, one after the
+    /// other, each waited for, but not much longer than it takes.
     #[test]
     fn an_sftp_runs_masters_are_ended() {
-        use std::os::unix::fs::PermissionsExt;
-        assert!(Masters::for_env(&[]).dir().is_none());
-        assert!(Masters::for_env(&[("OPENDAL_ROOT".into(), "/x".into())]).dir().is_none());
-        let t = crate::testutil::TempDir::new("sftp-masters");
-        // Short, as a socket's path must be (the test directory may not).
-        let short = std::path::PathBuf::from(format!("/tmp/bkoh-sm-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&short);
-        let base = short.join("state");
-        let m = Masters::in_base(&base);
-        let d = m.dir().unwrap().to_path_buf();
-        assert!(d.starts_with(&base));
-        assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700);
-        let mut cmd = std::process::Command::new("/bin/sh");
-        m.set(&mut cmd);
-        let out = cmd.args(["-c", "printf %s \"$XDG_STATE_HOME\""]).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), d.display().to_string());
-        // A master's socket, one of a nested run's, and a plain file of
-        // that name (no socket: not one).
-        let sock = |p: std::path::PathBuf| {
-            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::os::unix::net::UnixListener::bind(&p).unwrap()
-        };
-        let _a = sock(d.join(".ssh-connectionAb12Cd/master"));
-        let _b = sock(d.join("h9.0/.ssh-connectionEf34Gh/master"));
-        std::fs::create_dir_all(d.join(".ssh-connectionX")).unwrap();
-        std::fs::write(d.join(".ssh-connectionX/master"), "").unwrap();
-        let found = master_sockets(&d);
+        // autorewritten
+        let t = TempDir::new("sftp-masters");
+        let short = ShortDir::new();
+        let sockets =
+            [".ssh-connectionA", "h9.0/.ssh-connectionB"].map(|d| short.0.join(d).join("master"));
+        for s in &sockets {
+            socket(s);
+        }
+        let ssh = fake_ssh(t.path(), "sleep 0.1; echo \"$#\" \"$@\" >> \"$0.said\"");
+        let started = std::time::Instant::now();
+        end_masters(&short.0, &ssh);
+        let took = started.elapsed();
+        assert!(took.as_secs() < 4, "{took:?}");
+        let want = sockets.map(|s| format!("5 -S {} -O exit bko-master\n", s.display()));
         assert_eq!(
-            found,
-            [d.join(".ssh-connectionAb12Cd/master"), d.join("h9.0/.ssh-connectionEf34Gh/master")]
+            std::fs::read_to_string(t.path().join("ssh.said")).unwrap(),
+            want.concat()
         );
-        let said = t.path().join("said");
-        let ssh = t.path().join("ssh");
-        std::fs::write(&ssh, format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
-        crate::testutil::executable(&ssh);
-        end_masters(&d, &ssh);
-        let said = std::fs::read_to_string(&said).unwrap();
-        let want: Vec<String> = found
-            .iter()
-            .map(|s| format!("-S {} -O exit bko-master", s.display()))
-            .collect();
-        assert_eq!(said.lines().collect::<Vec<_>>(), want);
-        // Two at once: two directories.
-        let m2 = Masters::in_base(&base);
-        assert_ne!(m2.dir(), m.dir());
-        drop((_a, _b));
-        std::fs::remove_file(d.join(".ssh-connectionAb12Cd/master")).unwrap();
-        std::fs::remove_file(d.join("h9.0/.ssh-connectionEf34Gh/master")).unwrap();
-        drop(m);
-        assert!(!d.exists());
-        drop(m2);
-        let _ = std::fs::remove_dir_all(&short);
+        // An ssh that can't be run is passed over.
+        end_masters(&short.0, &t.path().join("not-there"));
+    }
+
+    /// An ssh that hangs is killed after `EXIT_WAIT`, and the next one still
+    /// has that long for its own socket.  Takes those 5 seconds.
+    #[test]
+    fn a_hanging_ssh_is_killed() {
+        // autorewritten
+        assert_eq!(EXIT_WAIT.as_millis(), 5000);
+        let t = TempDir::new("sftp-hang");
+        let short = ShortDir::new();
+        for dir in [".ssh-connectionA", ".ssh-connectionB"] {
+            socket(&short.0.join(dir).join("master"));
+        }
+        let ssh = fake_ssh(
+            t.path(),
+            "echo $$ >> \"$0.pids\"\n\
+             case $2 in *A/master) exec sleep 60;; esac\n\
+             sleep 0.3; echo \"$2\" >> \"$0.done\"",
+        );
+        let started = std::time::Instant::now();
+        end_masters(&short.0, &ssh);
+        let took = started.elapsed();
+        assert!(took >= EXIT_WAIT && took < 3 * EXIT_WAIT, "{took:?}");
+        let done = std::fs::read_to_string(t.path().join("ssh.done")).unwrap();
+        assert!(
+            done.ends_with("B/master\n") && done.lines().count() == 1,
+            "{done}"
+        );
+        let pids = std::fs::read_to_string(t.path().join("ssh.pids")).unwrap();
+        assert_eq!(pids.lines().count(), 2);
+        for pid in pids.lines() {
+            // Not there, not even as a zombie.
+            let there = Command::new("/bin/sh")
+                .args(["-c", "kill -0 \"$1\"", "sh", pid])
+                .output();
+            assert!(!there.unwrap().status.success(), "{pid}");
+        }
+    }
+
+    /// From `for_env` to the drop: PATH's ssh is asked for the run's master
+    /// and a nested bko-holt's while their sockets are still there, then the
+    /// directory goes.  ssh has nothing to read, and nothing it prints is
+    /// seen.
+    #[test]
+    fn a_drop_ends_the_masters_then_the_directory() {
+        // autorewritten
+        if let Some(said) = wanted() {
+            let m = Masters::for_env(&vars(&["OPENDAL_ENDPOINT"]));
+            let dir = m.dir().unwrap().to_path_buf();
+            let masters = [".ssh-connectionA", "h9.0/.ssh-connectionB"]
+                .map(|connection| dir.join(connection).join("master"));
+            for master in &masters {
+                socket(master);
+            }
+            drop(m);
+            let want = masters.map(|m| format!("-S {} -O exit bko-master\n", m.display()));
+            assert_eq!(std::fs::read_to_string(said).unwrap(), want.concat());
+            assert!(!dir.exists() && dir.parent().unwrap().exists());
+            return;
+        }
+        let t = TempDir::new("sftp-drop");
+        let short = ShortDir::new();
+        fake_ssh(
+            t.path(),
+            "echo NOISE; echo NOISE >&2\n\
+             read -r line && echo \"$line\" >> \"$0.said\"\n\
+             test -S \"$2\" && echo \"$@\" >> \"$0.said\"",
+        );
+        let env = [
+            ("PATH", Some(t.path().as_os_str())),
+            (STATE_VAR, Some(short.0.as_os_str())),
+        ];
+        let name = "a_drop_ends_the_masters_then_the_directory";
+        let printed = run_alone(name, t.path(), &env, &t.path().join("ssh.said"));
+        assert!(!printed.contains("NOISE"), "{printed}");
     }
 
     /// rustic-bko's standard error for a refused key, as the real-sftp test
@@ -692,41 +1130,9 @@ Backtrace:
 disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
 ";
 
-    #[test]
-    fn the_cause_is_ssh_s_reason() {
-        assert_eq!(
-            archiver_cause(RUSTIC_REFUSED).as_deref(),
-            Some("failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey)")
-        );
-        // An unknown host key: ssh's two lines (\r\n, as ssh writes them),
-        // the last of several retries' blocks.
-        let unknown = "Source:\n   failed to connect to the remote host: old\n\n[ERROR] x\n\nSource:\n   failed to connect to the remote host: No ED25519 host key is known for [otterhost-unknown]:2299 and you have requested strict checking.\r\nHost key verification failed.\r\n\nBacktrace:\nx\n";
-        assert_eq!(
-            archiver_cause(unknown).as_deref(),
-            Some("failed to connect to the remote host: No ED25519 host key is known for [otterhost-unknown]:2299 and you have requested strict checking. Host key verification failed")
-        );
-        // restic-bko's sftp: ssh's lines, passed on.
-        let restic = "subprocess ssh: u@nas: Permission denied (publickey).\nFatal: unable to open repository at sftp:u@nas:/r: unable to start the sftp session, error: EOF\n";
-        assert_eq!(archiver_cause(restic).as_deref(), Some("u@nas: Permission denied (publickey)"));
-        // Nothing of either: none (a wrong password, a missing path).
-        assert_eq!(archiver_cause("Fatal: wrong password or no key found\n"), None);
-        assert_eq!(archiver_cause("Message:\nx\n\nSource:\n\n"), None);
-        // At most the last 3 lines, at most CAUSE_MAX characters.
-        let long = format!("Source:\n a\n b\n c\n d\n {}\n", "x".repeat(500));
-        let c = archiver_cause(&long).unwrap();
-        assert!(c.starts_with("c d xxx"), "{c}");
-        assert_eq!(c.chars().count(), CAUSE_MAX + 1);
-        // A URL's password redacted before the cut, even one the cut
-        // would split.
-        let pad = "y".repeat(CAUSE_MAX - 20);
-        let c = archiver_cause(&format!("Source:\n {pad} https://me:s3cretpassword@nas/r\n")).unwrap();
-        assert!(!c.contains("s3cr"), "{c}");
-        assert!(c.starts_with(&format!("{pad} https://me:RE")), "{c}");
-    }
-
     /// rustic-bko's standard error for an sftp repository path that does
     /// not exist, as the real-sftp test (case 3) saw it: opendal's logged
-    /// NotFound with no `Source:` block, then rustic's own error, whose
+    /// `NotFound` with no `Source:` block, then rustic's own error, whose
     /// `Message:` says so above its last 5 lines.
     pub(crate) const RUSTIC_NO_CONFIG: &str = "\
 [INFO] using no config file
@@ -743,44 +1149,225 @@ Backtrace:
 disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
 ";
 
-    #[test]
-    fn the_message_is_rustic_s_summary() {
-        assert_eq!(archiver_cause(RUSTIC_NO_CONFIG), None);
-        assert_eq!(
-            archiver_message(RUSTIC_NO_CONFIG).as_deref(),
-            Some("No repository config file found for opendal:sftp:. Please check the repository.")
-        );
-        assert_eq!(
-            archiver_message(RUSTIC_REFUSED).as_deref(),
-            Some("Checking for the presence of `config` in the backend failed.")
-        );
-        // None: no `Message:`, or nothing after it.
-        assert_eq!(archiver_message("Fatal: wrong password or no key found\n"), None);
-        assert_eq!(archiver_message("Message:\n\n\n"), None);
-        // The last `Message:`; at most 3 lines of its paragraph; at most
-        // CAUSE_MAX characters; a URL's password redacted.
-        assert_eq!(
-            archiver_message("Message:\nold\n\nMessage:\n a\n b\n c\n d\n\ne\n").as_deref(),
-            Some("a b c")
-        );
-        let c = archiver_message(&format!("Message:\n{}\n", "x".repeat(500))).unwrap();
-        assert_eq!(c.chars().count(), CAUSE_MAX + 1);
-        let c = archiver_message("Message:\nno config at https://me:s3cretpassword@nas/r\n").unwrap();
-        assert!(!c.contains("s3cr"), "{c}");
+    /// SAID, `archiver_cause` or `archiver_message`, gives WANT for each ERR.
+    fn assert_said(said: fn(&str) -> Option<String>, cases: &[(&str, Option<&str>)]) {
+        for (err, want) in cases {
+            assert_eq!(said(err).as_deref(), *want, "{err:?}");
+        }
     }
 
     #[test]
+    fn the_cause_is_ssh_s_reason() {
+        // autorewritten
+        #[rustfmt::skip]
+        let cases = [
+            (
+                RUSTIC_REFUSED,
+                Some("failed to connect to the remote host: bkosftpusr@otterhost-sftp: Permission denied (publickey)"),
+            ),
+            (RUSTIC_NO_CONFIG, None),
+            ("Fatal: wrong password or no key found\n", None),
+            ("", None),
+            // An unknown host key: ssh's two lines (\r\n, as ssh writes
+            // them), the last of several retries' blocks.
+            (
+                "Source:\n   failed: old\n\n[ERROR] x\n\nSource:\n   failed: No ED25519 host key is known.\r\nHost key verification failed.\r\n\nBacktrace:\nx\n",
+                Some("failed: No ED25519 host key is known. Host key verification failed"),
+            ),
+            // Where a block starts and ends.
+            ("  Source: a\n b\n\nc", Some("a b")),
+            ("Source:\na\nBacktrace:\nb", Some("a")),
+            ("Source:\na\n Context: \nb", Some("a")),
+            ("Source:\na\nBacktrace: x\nContext\nMessage:", Some("Backtrace: x Context Message:")),
+            ("The Source: a\nsource: b\nSource c", None),
+            ("Source: a\nerror: b\nc", Some("a error: b c")),
+            // The last block counts, even an empty one.
+            ("Source:\na\n\nSource:\n\nb\nsubprocess ssh: c", None),
+            // restic-bko's lines, wherever they are, when no block is there.
+            (
+                "subprocess ssh: u@nas: Permission denied (publickey).\nFatal: unable to open repository at sftp:u@nas:/r: EOF\n",
+                Some("u@nas: Permission denied (publickey)"),
+            ),
+            (
+                "subprocess ssh:a\nsubprocess ssh: \nx\n\n subprocess ssh:  b \nno subprocess ssh: c",
+                Some("a b"),
+            ),
+            ("subprocess ssh: a\nsubprocess ssh:\nsubprocess ssh: a", Some("a")),
+            (
+                "subprocess ssh: a\nsubprocess ssh: b\nsubprocess ssh: c\nsubprocess ssh: d",
+                Some("b c d"),
+            ),
+            ("subprocess ssh: a\nSource: b", Some("b")),
+            // The last 3 lines, those repeated in a row counted once.
+            ("Source: a\nb\nc", Some("a b c")),
+            ("Source: a\nb\nc\nd", Some("b c d")),
+            ("Source: a\nb\nc\nc", Some("a b c")),
+            ("Source: a\nb\na", Some("a b a")),
+            // The periods at the very end go, and the space before them.
+            ("Source: a.\nb ...", Some("a. b")),
+            ("Source: a. .", Some("a.")),
+            ("Source: ..a.", Some("..a")),
+            ("Source: ...", None),
+        ];
+        assert_said(archiver_cause, &cases);
+    }
+
+    #[test]
+    fn the_message_is_rustic_s_summary() {
+        // autorewritten
+        #[rustfmt::skip]
+        let cases = [
+            (
+                RUSTIC_NO_CONFIG,
+                Some("No repository config file found for opendal:sftp:. Please check the repository."),
+            ),
+            (RUSTIC_REFUSED, Some("Checking for the presence of `config` in the backend failed.")),
+            ("Fatal: wrong password or no key found\n", None),
+            ("", None),
+            // The heading is a line of its own, the last one counts.
+            ("Message: a\nThe Message:\nb", None),
+            ("Message:\nold\n\n Message: \r\n\r\n \n a \r\nb\n\nc", Some("a b")),
+            ("Message:\nold\n\nMessage:\n\n\n", None),
+            // The first 3 lines, as they are.
+            ("Message:\na\na\nb.", Some("a a b.")),
+            ("Message:\na\nb\nc\nd\n\ne", Some("a b c")),
+        ];
+        assert_said(archiver_message, &cases);
+    }
+
+    /// Both are cut after 400 characters (not bytes), once the final period
+    /// is off the cause and a URL's password is redacted: the cut would
+    /// split it (ext-audit 006).
+    #[test]
+    fn what_was_said_is_cut_last() {
+        // autorewritten
+        assert_eq!(CAUSE_MAX, 400);
+        let e = |n: usize| "é".repeat(n);
+        for (text, cause, message) in [
+            (e(400), e(400), e(400)),
+            (e(401), e(400) + "…", e(400) + "…"),
+            (e(400) + ".", e(400), e(400) + "…"),
+            (e(399) + " x", e(399) + " …", e(399) + " …"),
+            (
+                e(380) + " https://me:s3cretpassword@nas/r",
+                e(380) + " https://me:REDACTED…",
+                e(380) + " https://me:REDACTED…",
+            ),
+            (
+                "https://me:s3cret@nas/r or https://u:s3cret@h/ then".into(),
+                "https://me:REDACTED@nas/r or https://u:REDACTED@h/ then".into(),
+                "https://me:REDACTED@nas/r or https://u:REDACTED@h/ then".into(),
+            ),
+        ] {
+            assert_eq!(
+                archiver_cause(&format!("Source:\n{text}\n")),
+                Some(cause),
+                "{text}"
+            );
+            assert_eq!(
+                archiver_message(&format!("Message:\n{text}\n")),
+                Some(message),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_files_not_restored() {
+        // autorewritten
+        let err = "\
+[INFO] restore /no: contents not restored: x
+[ERROR] restore /b c: contents not restored: read error
+[ERROR] restore /no: owner not restored
+[ERROR] restore /no: contents not restore: x
+[ERROR] restore/no: contents not restored: x
+  [ERROR] restore  /a : contents not restored\r
+[ERROR] restore /d: contents not restored: e: contents not restored: x
+[ERROR] restore /b c: contents not restored: again
+[ERROR] restore : contents not restored: x
+x [ERROR] restore /no: contents not restored: x
+";
+        assert_eq!(archiver_lost_files(err), ["/b c", "/a", "/d"]);
+        assert!(archiver_lost_files(RUSTIC_REFUSED).is_empty());
+    }
+
+    /// What `check` says; of two faults, the first checked.  `args_refused`
+    /// starts with the same.
+    #[test]
     fn the_key_goes_with_an_sftp_repository() {
-        let r = Some("sftp://nas/bko");
-        assert_eq!(check("rustic-bko", r, Some("/k")), None);
-        assert_eq!(check("rustic-bko", r, None), None);
-        assert_eq!(check("rustic-bko", Some("/srv/r"), None), None);
-        assert!(check("rustic-bko", r, Some("k")).unwrap().contains("absolute"));
-        assert!(check("rustic-bko", None, Some("/k")).unwrap().contains("--repo"));
-        assert!(check("rustic-bko", Some("/srv/r"), Some("/k")).unwrap().contains("sftp"));
-        assert!(check("restic-bko", r, Some("/k")).unwrap().contains("restic-bko"));
-        // An sftp address rustic-bko can't be given; restic-bko's own.
-        assert!(check("rustic-bko", Some("sftp://nas"), None).unwrap().starts_with("--repo: "));
-        assert_eq!(check("restic-bko", Some("sftp://nas"), None), None);
+        // autorewritten
+        const NO_PATH: &str = "--repo: an sftp address is sftp://[USER@]HOST[:PORT]/PATH, its path from /: it names no path";
+        const RELATIVE: &str = "--ssh-key k: not an absolute path";
+        const NO_REPO: &str = "--ssh-key is for an sftp repository: give --repo sftp://... too";
+        const NOT_SFTP: &str = "--ssh-key is for an sftp repository (--repo sftp://...)";
+        const RESTICS: &str =
+            "--ssh-key is for rustic-bko's sftp; /opt/restic-bko logs in with ssh's own keys";
+        #[rustfmt::skip]
+        let cases = [
+            (RUSTIC, Some("sftp://nas/bko"), Some("/k"), None),
+            (RUSTIC, Some("sftp://nas/bko"), None, None),
+            (RUSTIC, Some("/srv/r"), None, None),
+            (RUSTIC, None, None, None),
+            (RUSTIC, Some("sftp://nas"), None, Some(NO_PATH)),
+            (RUSTIC, Some("sftp://nas"), Some("k"), Some(NO_PATH)),
+            (RUSTIC, Some("sftp://nas/bko"), Some("k"), Some(RELATIVE)),
+            (RUSTIC, Some("/srv/r"), Some("k"), Some(RELATIVE)),
+            (RUSTIC, None, Some("k"), Some(RELATIVE)),
+            (RUSTIC, None, Some("/k"), Some(NO_REPO)),
+            (RUSTIC, Some("/srv/r"), Some("/k"), Some(NOT_SFTP)),
+            // Not looked into, for the space before it.
+            (RUSTIC, Some(" sftp://nas"), Some("/k"), None),
+            // restic-bko's own sftp addresses are its business.
+            (RESTIC, Some("sftp://nas"), None, None),
+            (RESTIC, Some("sftp://nas"), Some("/k"), Some(RESTICS)),
+            (RESTIC, Some("sftp://nas/bko"), Some("k"), Some(RELATIVE)),
+            (RESTIC, None, Some("/k"), Some(NO_REPO)),
+            (RESTIC, Some("/srv/r"), Some("/k"), Some(NOT_SFTP)),
+        ];
+        for (archiver, repo, key, want) in cases {
+            let said = check(archiver, repo, key);
+            assert_eq!(said.as_deref(), want, "{archiver} {repo:?} {key:?}");
+            assert_eq!(args_refused(archiver, repo, key, false), said);
+            if want.is_some() || key.is_none() {
+                assert_eq!(args_refused(archiver, repo, key, true), said);
+            }
+        }
+        for key in ["", "~/k", "k/x"] {
+            let want = format!("--ssh-key {key}: not an absolute path");
+            assert_eq!(check(RUSTIC, None, Some(key)), Some(want));
+        }
+    }
+
+    /// The key file itself is looked at under --json only, after `check`.
+    #[test]
+    fn a_key_file_must_be_private_under_json() {
+        // autorewritten
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new("sftp-key");
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(t.path(), 0o700);
+        // Its last newline is no fault: a key isn't typed.
+        for (name, mode) in [("private", 0o600), ("open", 0o644)] {
+            std::fs::write(t.path().join(name), "a made-up key\n").unwrap();
+            set_mode(&t.path().join(name), mode);
+        }
+        let key = |name: &str| t.path().join(name).display().to_string();
+        let sftp = Some("sftp://nas/x");
+        let refused = |name: &str, json: bool| args_refused(RUSTIC, sftp, Some(&key(name)), json);
+        let because = |name: &str, why: &str| {
+            let key = key(name);
+            Some(format!(
+                "--ssh-key {key}: {why}; under --json it must be a private file of bko-holt's own user"
+            ))
+        };
+        assert_eq!(refused("private", true), None);
+        assert_eq!(refused("open", false), None);
+        assert_eq!(
+            refused("open", true),
+            because("open", "has mode 644: group or others may read it")
+        );
+        assert_eq!(refused("missing", true), because("missing", "isn't there"));
     }
 }

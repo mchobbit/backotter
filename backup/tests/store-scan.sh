@@ -17,6 +17,8 @@
 set -euo pipefail
 work=$1 rustic=$2 rescue=$3
 here=$(cd "$(dirname "$0")" && pwd)
+# The hosts' default Rust may be older than backup/'s rust-version: the pinned one.
+export RUSTUP_TOOLCHAIN=${HOLT_RUST_TOOLCHAIN:-1.95.0} RUSTUP_AUTO_INSTALL=0
 exe=$(cd "$here/.." && cargo test --offline --no-run --test store_scan --message-format=json 2>/dev/null |
     python3 -c 'import sys, json
 for l in sys.stdin:

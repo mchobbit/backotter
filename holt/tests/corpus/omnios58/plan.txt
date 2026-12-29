@@ -8,6 +8,8 @@
 #   - ZFS pool rpool: illumos can't set a pool's GUID; it gets a new one
 #   - c3t0d0s0: the ESP, written as the source's with the partition table
 #   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols
+#   - ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: rpool/ROOT/omnios-r151058 (943 MiB); they are made empty (mount them, or load their keys, and dump and back up again to have them)
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): rpool/ROOT (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - boot environment omnios-r151058 (rpool/ROOT/omnios-r151058) isn't the booted one: it comes back as an empty plain dataset (only the booted BE is restored)
 
 # ---- partition ----

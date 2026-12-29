@@ -144,7 +144,7 @@ class Checks(unittest.TestCase):
 
 
 GUESTS = ("leap16", "tumbleweed", "fedora44", "fedora44-raid", "fedora44-uefi", "rocky10", "rocky10-lvm", "rocky10-raid5",
-          "rocky10-thinlvm", "alma", "centos", "ultramarine45", "kinoite44")
+          "rocky10-thinlvm", "alma", "centos", "ultramarine45", "kinoite44", "kinoite45")
 
 if __name__ == "__main__":
     unittest.main()

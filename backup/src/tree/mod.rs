@@ -49,8 +49,6 @@ pub const TREE_DIR: &str = "/run/bko-backup/tree";
 /// Where hint mounts and datasets nothing mounts are mounted before they
 /// are bound into the tree (`HINT_DIR/N`).
 pub const HINT_DIR: &str = "/run/bko-backup/hint";
-/// The bundle's bko-holt, which runs a hint's command (decision 4).
-pub const BUNDLE_HOLT: &str = "/usr/local/lib/backotter/bko-holt";
 
 /// A dump's mount hint: `mount -t FSTYPE -o OPTIONS DEVICE DIR`, or
 /// `COMMAND` with its last word DIR.
@@ -2031,6 +2029,14 @@ pub(crate) mod tests {
         assert_eq!(p.said, [said("vda21"), said("vda22")]);
     }
 
+    /// L with the empty list that says that nothing is missing of it.
+    fn none_left_out(l: &Value) -> Value {
+        let mut l = l.clone();
+        let storage = l.at_mut(&["storage"]).unwrap();
+        storage.put("left_out", Value::Arr(Vec::new()));
+        l
+    }
+
     /// QA 10: a volume or a whole disk with nothing recognised on it has no
     /// name setup leaves it out by, so it is said.  QA 22: the restore asks
     /// before it erases such a volume (it leaves such a disk alone), unless
@@ -2133,13 +2139,13 @@ pub(crate) mod tests {
             let table = device(&kept, name).get("partition_table");
             assert_eq!(table, Some(&Value::Null), "{dev}");
             let zeros = blank::marked(l.clone(), &mut |_| true);
-            assert_eq!(stored::stored(&zeros, &NONE), l);
+            assert_eq!(stored::stored(&zeros, &NONE), none_left_out(&l));
         }
         // A disk with no partitions yet, whose GPT load makes.
         let mut l = corpus("debian13-4kn");
         add(&mut l, DISKS, &table(&disk, grub).replace("dos", "gpt"));
         assert_eq!(plan(&l, &NONE).unwrap().said, Vec::<String>::new());
-        assert_eq!(stored::stored(&l, &NONE), l);
+        assert_eq!(stored::stored(&l, &NONE), none_left_out(&l));
         // An LV (this one's swap taken off it), and what isn't one: a thin
         // pool with no thin LV yet.
         let mut l = corpus("elementary8");
@@ -2651,6 +2657,7 @@ pub(crate) mod tests {
             set("parent", "none", "on", 200),
             set("received", "none", "on", 5000),
             set("shut", "-", "-", 60),
+            set("some", "/some", "off", 300),
             set("swap", "-", "-", 60),
             set("vm", "-", "-", 60).replace("zroot/", "tank/"),
         ];
@@ -2667,16 +2674,19 @@ pub(crate) mod tests {
         assert_eq!(p.entries.iter().filter(of_be).count(), 1);
         assert_eq!(p.entries.len(), tree("void-zbm-enc").len() + 1);
         let empty = "so not in the backup: a restore makes";
-        let shut = format!("ZFS volume zroot/shut has no device, {empty} it empty");
+        let asks = ", and asks first if the disk isn't blank";
+        let shut = format!("ZFS volume zroot/shut has no device, {empty} it empty{asks}");
         assert_eq!(
             p.said,
             [
-                format!("ZFS dataset zroot/off (canmount=off) isn't mounted, {empty} it empty"),
                 format!(
-                    "ZFS datasets zroot/a, zroot/b (mountpoint=legacy) aren't mounted, {empty} them empty"
+                    "ZFS datasets zroot/off, zroot/some (canmount=off) aren't mounted, {empty} them empty{asks}"
                 ),
                 format!(
-                    "ZFS dataset zroot/received (mountpoint=none) isn't mounted, {empty} it empty"
+                    "ZFS datasets zroot/a, zroot/b (mountpoint=legacy) aren't mounted, {empty} them empty{asks}"
+                ),
+                format!(
+                    "ZFS dataset zroot/received (mountpoint=none) isn't mounted, {empty} it empty{asks}"
                 ),
                 shut.clone(),
             ]
@@ -2689,8 +2699,12 @@ pub(crate) mod tests {
         let list = kept.arr_at(&["storage", "left_out"]).iter();
         assert_eq!(
             list.filter_map(Value::as_str).collect::<Vec<_>>(),
-            ["a", "b", "off", "received", "shut"].map(|d| format!("ZFS dataset zroot/{d}"))
+            ["a", "b", "off", "received", "shut", "some"].map(|d| format!("ZFS dataset zroot/{d}"))
         );
+        // An empty list says that nothing is missing (load/zfslost.rs).
+        let none = stored::stored(&corpus("void-zbm-enc"), &NONE);
+        let none = none.at(&["storage", "left_out"]);
+        assert_eq!(none, Some(&Value::Arr(Vec::new())));
         // (Where udev says of no device which volume it is.)
         let links = l.at_mut(&["storage", "disks", "1"]).unwrap();
         links.put("links", Value::Arr(Vec::new()));

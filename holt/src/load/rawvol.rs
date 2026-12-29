@@ -1096,7 +1096,8 @@ impl Builder<'_> {
     /// (load/unrecognised.rs: their names NAMED and source names DEVS), an
     /// unbacked filesystem's (`only_copy`'s), a stale same-named ZFS pool's
     /// (`zfs_stale_pool`'s) or that of one that wasn't imported
-    /// (`zfs_not_imported`'s, load/unbacked.rs), nor a target (left_out.rs).
+    /// (`zfs_not_imported`'s, load/unbacked.rs), nor a pool with something that no
+    /// backup has, nor that (load/zfslost.rs), nor a target (left_out.rs).
     pub(crate) fn accept_empty_unknown(&mut self, named: &[&str], devs: &[&str]) {
         let found = self.unread();
         // (Format and mount leave a raw volume alone: a resume may run one

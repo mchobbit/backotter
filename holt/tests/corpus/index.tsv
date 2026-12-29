@@ -57,6 +57,7 @@ hardenedbsd15-zfs	chopin	hz1	dump	-	2026-11-15T02:42:48Z	0.2.6	-	same	7	ok:7:66	
 kali	cinqcent	k3	dump	-	2026-11-14T05:45:51Z	0.2.6	-	same	14	ok:14:107	0	0	0	same	ok:14	-
 kdelinux	cinqcent	k7f	PASS	2026-12-12T19:38:36Z	2026-12-12T19:29:53Z	0.2.6	-	same	26	ok:26:214	0	0	0	same	ok:26	-
 kinoite44	chopin	bzb6a	PASS	2026-11-11T14:15:47Z	2026-11-11T14:06:13Z	0.2.4	-	same	20	ok:20:129	0	0	0	same	ok:20	-
+kinoite45	clementi	p3k2	PASS	2026-12-28T14:22:43Z	2026-12-28T14:00:48Z	0.2.6	-	same	20	ok:20:162	0	0	0	same	ok:20	-
 leap16	chopin	l3	dump	-	2026-11-14T17:21:35Z	0.2.6	-	same	25	ok:25:164	0	0	0	same	ok:25	-
 mageia10	chopin	f17	dump	-	2026-12-03T10:02:40Z	0.2.6	1f1cec0145d91fe68e42af8b41056432aa9e461b02fad06d85480e5ca80633dc	same	15	ok:15:133	0	0	0	same	ok:15	-
 mageia10-luks	chopin	t2h-20261226T1836-23a7	PASS	2026-12-26T19:29:47Z	2026-12-26T19:26:35Z	0.2.6	-	same	19	ok:19:157	0	0	0	same	ok:19	-

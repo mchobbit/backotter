@@ -33,7 +33,7 @@
 use super::decide::{self, DAMAGED_TAG, READ_OWED, Verdict};
 use super::owed;
 use super::report::Report;
-use super::{Host, Opening, Start, bundle, open_repository};
+use super::{Host, Opening, Start, open_repository};
 use crate::exit::{Exit, Stop};
 use crate::rustic::{ReadData, TagChange, UNCHECKED};
 use crate::state;
@@ -58,9 +58,10 @@ pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Re
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    bundle::verify(&paths.bundle)?;
+    let programs = h.open_bundle(&mut |l| rep.say(l))?;
     let mut machine = None;
-    let o = open_repository(h, &st, Opening::Check, &mut machine, None, &mut |l| {
+    let opening = Opening::Check;
+    let o = open_repository(h, &st, &programs, opening, &mut machine, None, &mut |l| {
         rep.say(l);
     })?;
     if repair {

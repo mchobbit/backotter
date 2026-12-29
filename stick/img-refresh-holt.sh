@@ -43,7 +43,10 @@
 # with is taken only when this checkout's git shows bko-holt's code (holt/
 # less tests/ and *.md, what CODE covers) the same at SHORT and COMMIT (a
 # build made at an earlier commit, reused by a later run), said so; else
-# refused.  Each copy is
+# refused.  Each build's record (its BUILD-INFO line, or its .build) must name
+# the flag against Rust issue 164297 (docs/rust-fault-164297.md):
+# BKO_ALLOW_NO_UNROLL_FIX=1 takes one without it, with a WARNING, the user's
+# call alone.  Each copy is
 # checked against its sum again before it is renamed into place.  Refused while a
 # build of the platform holds images/.lock-PLATFORM, which this script then
 # holds until it ends, and when T2_HOST_ROOT isn't the default and
@@ -108,6 +111,14 @@ if [[ -d $I ]]; then   # (C10: a round's lock, shared and held to the end of thi
 fi
 rel() { if [[ $1 == linux ]]; then echo bko-holt; else echo "$1/bko-holt"; fi; }
 has_mondo() { [[ $1 == linux || $1 == linux-arm64 ]]; }
+# flagged FILE RUST: FILE's build record names the flag against Rust issue 164297, or this refuses.
+flagged() {
+    [[ $2 != *-unroll-runtime=false* ]] || return 0
+    [[ ${BKO_ALLOW_NO_UNROLL_FIX:-} == 1 ]] ||
+        die "$1's record names no -unroll-runtime=false (its Rust: '${2:0:80}'): Rust issue 164297 can make it wrong" \
+            "(docs/rust-fault-164297.md): build it again (BKO_ALLOW_NO_UNROLL_FIX=1 takes it as it is: the user's call)"
+    echo "img-refresh-holt: WARNING: $1 is without the flag against Rust issue 164297: taken anyway (BKO_ALLOW_NO_UNROLL_FIX=1)" >&2
+}
 declare -A msum=()   # each bko-mondo's, as checked
 # note FILE.build KEY: its value.
 note() { awk -v k="$2" '$1 == k { print $2; exit }' "$1"; }
@@ -119,6 +130,7 @@ check_mondo() {  # P
     got=$(sha256sum "$f" | cut -d' ' -f1)
     [[ $got == "$want" ]] || die "$f is ${got:0:12}, bko-mondo.build says ${want:0:12}"
     [[ $c == "$COMMIT" ]] || die "$f was built from commit ${c:-none}, not ${COMMIT:0:12} (bko-mondo.build): build it again from COMMIT"
+    flagged "$f" "$(grep -m 1 '^rust ' "$f.build")"
     msum[$1]=$got
 }
 for p; do
@@ -131,6 +143,7 @@ for p; do
         got=$(sha256sum "$f" | cut -d' ' -f1)
         [[ $got == "$want" ]] || die "$f is ${got:0:12}, bko-holt.build says ${want:0:12}"
         [[ $c == "$COMMIT" ]] || die "$f was built from commit ${c:-none}, not ${COMMIT:0:12} (bko-holt.build)"
+        flagged "$f" "$(grep -m 1 '^rust ' "$f.build")"
     else
     # The commit this platform's build was made from: its BUILD-INFO line's
     # (holt.py's build_info_text: "sha256 HEX REL ... commit SHORT[.dirty]").
@@ -151,6 +164,7 @@ for p; do
     [[ $want =~ ^[0-9a-f]{64}$ ]] || die "$SRC/SHA256SUMS has no line for $(rel "$p"): nothing to check $f against"
     got=$(sha256sum "$f" | cut -d' ' -f1)
     [[ $got == "$want" ]] || die "$f is ${got:0:12}, its SHA256SUMS says ${want:0:12}"
+    flagged "$f" "$(awk -v f="$(rel "$p")" '$1 == "sha256" && $3 == f { sub(/^.* rustc /, "rustc "); print; exit }' "$SRC/BUILD-INFO")"
     fi
     sum[$p]=$want
     ! has_mondo "$p" || check_mondo "$p"

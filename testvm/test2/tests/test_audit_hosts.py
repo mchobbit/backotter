@@ -42,17 +42,14 @@ NIGHTLY_T = ["x86_64-unknown-openbsd", "x86_64-unknown-dragonfly", "x86_64-unkno
 ALL = STD + NIGHTLY_T
 
 
-def probe(tc_targets=STD, tc_comps=("clippy", "rustfmt"), floor=True, nightly=("clippy", "rust-src"),
+def probe(tc_targets=STD, tc_comps=("clippy", "rustfmt"), nightly=("clippy", "rust-src"),
           go=True, tools=("flock", "time", "cc"), machine="x86_64", end=True):
-    """A probe's output: TOOLCHAIN with TC_TARGETS and TC_COMPS (None: no toolchain), the
-    FLOOR toolchain, NIGHTLY's components (None: no nightly)."""
+    """A probe's output: TOOLCHAIN with TC_TARGETS and TC_COMPS (None: no toolchain), NIGHTLY's components (None: no nightly)."""
     lines = []
     if tc_targets is not None:
-        lines.append("tc 1.94.1")
-        lines += [f"target 1.94.1 {t}" for t in tc_targets]
-        lines += [f"comp 1.94.1 {c}" for c in tc_comps]
-    if floor:
-        lines += ["tc 1.85.1", "target 1.85.1 x86_64-unknown-linux-gnu"]
+        lines.append("tc 1.95.0")
+        lines += [f"target 1.95.0 {t}" for t in tc_targets]
+        lines += [f"comp 1.95.0 {c}" for c in tc_comps]
     if nightly is not None:
         lines += ["tc nightly-2026-10-31", "target nightly-2026-10-31 x86_64-unknown-linux-gnu"]
         lines += [f"comp nightly-2026-10-31 {c}" for c in nightly]
@@ -84,8 +81,8 @@ class Parse(unittest.TestCase):
     def test_probe_lines(self):
         p = A.parse(CINQCENT)
         self.assertTrue(p["complete"])
-        self.assertEqual(p["tcs"]["1.94.1"]["comps"], {"clippy"})
-        self.assertIn("x86_64-unknown-netbsd", p["tcs"]["1.94.1"]["targets"])
+        self.assertEqual(p["tcs"]["1.95.0"]["comps"], {"clippy"})
+        self.assertIn("x86_64-unknown-netbsd", p["tcs"]["1.95.0"]["targets"])
         self.assertEqual(p["tcs"]["nightly-2026-10-31"]["comps"], {"rust-src"})
         self.assertEqual(p["tools"], {"flock", "time", "cc"})
         self.assertEqual(p["go"], "/home/m/sdk/go1.26.10/bin/go")
@@ -114,7 +111,7 @@ class LintPlan(unittest.TestCase):
         self.assertEqual(sorted(dealt["chopin"] + dealt["cinqcent"]), sorted(ALL), "every target once")
         self.assertEqual(dealt["chopin"][0], "x86_64-unknown-linux-gnu")
         self.assertFalse(set(NIGHTLY_T) & set(dealt["cinqcent"]))
-        self.assertIn("copland: not used: no clippy in 1.94.1 (there: rustup +1.94.1 component add clippy)", err)
+        self.assertIn("copland: not used: no clippy in 1.95.0 (there: rustup +1.95.0 component add clippy)", err)
 
     def test_the_best_host_that_can_be_primary(self):
         """pick-host's order goes first, but a host without rustfmt can't be the primary:
@@ -123,7 +120,7 @@ class LintPlan(unittest.TestCase):
         self.assertEqual(p[0][:2], ("chopin", "primary"))
         self.assertEqual(p[1][:2], ("cinqcent", "clippy"))
         self.assertIn("cinqcent: not the primary", err)
-        self.assertIn("rustup +1.94.1 component add rustfmt", err)
+        self.assertIn("rustup +1.95.0 component add rustfmt", err)
 
     def test_a_small_host_alone(self):
         """A small host with the toolchain's parts is a primary like Chopin (the proof's
@@ -212,7 +209,7 @@ class StockNeed(unittest.TestCase):
         self.assertEqual(A.stock_need(A.parse(FULL), "rustic"), [])
         self.assertTrue(A.stock_need(A.parse(probe(go=False)), "restic"))
         self.assertEqual(A.stock_need(A.parse(probe(tc_targets=None)), "rustic_core")[0][1],
-                         "rustup toolchain install 1.94.1 --profile minimal")
+                         "rustup toolchain install 1.95.0 --profile minimal")
         self.assertTrue(A.stock_need(A.parse(""), "restic"))
         with self.assertRaises(ValueError):
             A.stock_need(A.parse(FULL), "nosuch")

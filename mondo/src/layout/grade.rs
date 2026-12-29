@@ -569,7 +569,13 @@ mod tests {
             let taken = refuse::family(id, version, None).is_some();
             assert_eq!(taken, grade != "-", "{l:?}");
             // These call themselves Fedora or Debian, and are known by a file.
-            let names = ["kinoite44", "truenas25", "proxmox9", "proxmox9-mirror"];
+            let names = [
+                "kinoite44",
+                "kinoite45",
+                "truenas25",
+                "proxmox9",
+                "proxmox9-mirror",
+            ];
             let other = names.contains(&guest) || [BACKUP_SERVER, MAIL_GATEWAY].contains(&system);
             assert_eq!(!taken || other, expect == "os_unsupported", "{l:?}");
         }

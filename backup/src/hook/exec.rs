@@ -1,28 +1,35 @@
-//! One hook command (docs/design/bko-backup.md, "Hooks"): run as root (the
-//! run's own user), no shell (`sh -c` only when the hook says so), in the
-//! run's mount namespace, its environment only `PATH`, `HOME`,
-//! `BKO_BACKUP_STAGE` and `BKO_BACKUP_STAMP`, its folder `/`, umask 022,
-//! standard input empty, no other descriptor (every one above 2 is closed
-//! at its exec, those bko-backup was started with too), the parent-death
-//! signal rustic-bko's calls get (decision 6), and a session of its own (no
-//! controlling terminal: a command that asks at `/dev/tty` fails at once,
-//! as under the timer, never waits stopped): a timeout, or the run's stop
-//! flag for a `pre`, stops its whole process group (SIGTERM, then SIGKILL
-//! `GRACE` later), and what the group left is killed after it.  A `pre`
-//! that ends badly while the stop flag is set was stopped with the run
-//! (systemd's stop may signal it along with bko-backup).
+//! One hook command (docs/design/bko-backup.md, "Hooks"), run as root (the
+//! run's own user) in the run's mount namespace, with no shell (`sh -c`
+//! only when the hook says so).  It starts with:
 //!
-//! Its standard output and error go to the run's log, a line at a time
-//! (one write each), each through the run's `Redactor` (the repository's
-//! password, a REST login's, bko-holt's scrubs: no secret reaches a log
-//! through a hook) before a long line is cut into `LINE_MAX` pieces (at a
-//! character's edge), `LOG_LINES` of them at most, the last `TAIL` kept for
-//! the result.  A lock-style hook may leave a process holding its lock, and
-//! that process its output: the call ends when the hook's own process
-//! does, waits `OUTPUT_GRACE` for its output to close, then leaves the
-//! reading to threads of its own (what it writes later still goes to the
-//! log), never closing the pipes on it (a holder that writes would die of
-//! SIGPIPE).
+//! - an environment of `PATH`, `HOME`, `BKO_BACKUP_STAGE` and
+//!   `BKO_BACKUP_STAMP` only, its folder `/`, umask 022;
+//! - standard input empty, and no other descriptor: every one above 2 is
+//!   closed at its exec, those bko-backup was started with too;
+//! - a session of its own, with no controlling terminal: a command that
+//!   asks at `/dev/tty` fails at once, as under the timer, never waits
+//!   stopped;
+//! - the parent-death signal rustic-bko's calls get (decision 6).
+//!
+//! A timeout, or the run's stop flag for a `pre`, stops its whole process
+//! group: SIGTERM, then SIGKILL `GRACE` later.  What the group left is
+//! killed once the hook's own process has ended.  A `pre` that ends badly
+//! while the stop flag is set was stopped with the run (systemd's stop may
+//! signal it along with bko-backup).
+//!
+//! Its standard output and error go to the run's log, a line at a time (one
+//! write each).  A line goes through the run's `Redactor` first (the
+//! repository's password, a REST login's, bko-holt's scrubs: no secret
+//! reaches a log through a hook); only then is a long one cut into pieces of
+//! `LINE_MAX` (at a character's edge).  The log gets `LOG_LINES` of them at
+//! most, the result the last `TAIL`.
+//!
+//! A lock-style hook may leave a process holding its lock, and that process
+//! its output.  So the call ends when the hook's own process does: it waits
+//! `OUTPUT_GRACE` for the output to close, then leaves the reading to
+//! threads of its own.  What is written later still goes to the log, and
+//! the pipes are never closed on the holder (its next write would kill it
+//! by SIGPIPE).
 //!
 //! `end_group` ends what a killed run's `pre` left running (its group, as
 //! `hooks-pending` recorded it), before the next run's pending `post`s.
@@ -41,19 +48,21 @@ pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 /// Root's home: what `psql`, `mysqldump` and the like read their own
 /// files from (`~/.pgpass`, `~/.my.cnf`).
 pub const HOME: &str = "/root";
+/// The umask a hook starts with (systemd's default for services).
+pub const UMASK: u32 = 0o022;
+
 /// Between the group's SIGTERM and its SIGKILL.
 pub const GRACE: Duration = Duration::from_secs(10);
 /// How long the output may stay open once the hook's process ended.
 pub const OUTPUT_GRACE: Duration = Duration::from_secs(2);
-/// The most lines one call writes to the log.
-pub const LOG_LINES: usize = 10_000;
-/// The longest line written (a longer one goes on in the next).
-pub const LINE_MAX: usize = 4096;
+
 /// The longest line filtered whole (a longer one is filtered in pieces of
 /// this size: a secret across their edge isn't caught).
 pub const READ_MAX: usize = 64 * 1024;
-/// The umask a hook starts with (systemd's default for services).
-pub const UMASK: u32 = 0o022;
+/// The longest line written (a longer one goes on in the next).
+pub const LINE_MAX: usize = 4096;
+/// The most lines one call writes to the log.
+pub const LOG_LINES: usize = 10_000;
 /// The last lines kept for the result.
 pub const TAIL: usize = 3;
 
@@ -78,7 +87,7 @@ impl Stage {
 pub enum End {
     Exit(i32),
     Signal(i32),
-    /// `timeout_s` ran out: the group was stopped.
+    /// `timeout_s` (this many seconds) ran out: the group was stopped.
     TimedOut(u64),
     /// The run's stop flag (a `pre` only): the group was stopped, or the
     /// command not started.
@@ -96,9 +105,9 @@ impl End {
 impl std::fmt::Display for End {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            End::Exit(c) => write!(f, "exited {c}"),
-            End::Signal(s) => write!(f, "was killed by signal {s}"),
-            End::TimedOut(t) => write!(f, "ran past its timeout ({t} s) and was stopped"),
+            End::Exit(code) => write!(f, "exited {code}"),
+            End::Signal(sig) => write!(f, "was killed by signal {sig}"),
+            End::TimedOut(s) => write!(f, "ran past its timeout ({s} s) and was stopped"),
             End::Stopped => write!(f, "was stopped (bko-backup is stopping)"),
             End::NotStarted(why) => write!(f, "couldn't be started ({why})"),
         }
@@ -138,6 +147,8 @@ pub struct Group {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub end: End,
+    /// How long it took, its output's `OUTPUT_GRACE` included (0 when it
+    /// wasn't started).
     pub secs: u64,
     /// Its last lines of output, filtered.
     pub tail: Vec<String>,

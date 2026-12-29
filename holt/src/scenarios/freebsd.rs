@@ -96,6 +96,48 @@ fn freebsd_pools_glob_file() {
     assert!(w < r, "{}", rs.iter().map(Cmd::shell).collect::<String>());
 }
 
+/// A dataset with ZFS's own encryption, its raw key in a file on the root's
+/// dataset (the X13, 2026-12-28): made with the key where the rescue system
+/// has it, it stays locked on the restored system if the file there is another.
+#[test]
+fn a_zfs_key_file_that_differs_is_said() {
+    use crate::load::{Stage, commands::Cmd};
+    let build = |loc: &str, extra: &[&str]| {
+        let mut v = corpus_dump("freebsd14");
+        let tools = member(member(member(&mut v, "storage"), "zfs"), "tools");
+        let Value::Arr(ds) = member(tools, "datasets") else {
+            unreachable!()
+        };
+        for d in ds.iter_mut() {
+            d.put("encryption", "off");
+        }
+        ds.push(crate::json::parse(&format!(r#"{{"name": "zroot/secret", "type": "filesystem", "mountpoint": "/secret", "canmount": "on", "mounted": "yes", "encryption": "aes-256-gcm", "encryptionroot": "zroot/secret", "keyformat": "raw", "keylocation": "{loc}", "keystatus": "available", "properties": {{}}}}"#)).unwrap());
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let mut args = vec!["l.json".to_string()];
+        args.extend(extra.iter().map(ToString::to_string));
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        crate::load::commands::build(
+            &l,
+            &o,
+            &crate::load::target::Mapping {
+                pairs: vec![("vtbd0".into(), "vtbd0".into())],
+                ..Default::default()
+            },
+        )
+    };
+    let key = ["--key-file", "zroot/secret=/tmp/k"];
+    let b = build("file:///root/zfs.key", &key);
+    let cmds: Vec<String> = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
+    // Said, not a stop.
+    let what = "warning: ZFS encryption root zroot/secret: the restored /root/zfs.key";
+    let check = cmds.iter().find(|c| c.contains(what)).expect("checked");
+    assert!(check.contains(") || :"), "{check}");
+    let b = build("prompt", &key);
+    assert!(b.stage(Stage::Boot).iter().all(|c| !c.shell().contains("the restored /")));
+}
+
 /// A UFS's own journal isn't restored over the new one's (the X13,
 /// 2026-12-28: 343 of 120,000 files with wrong contents where the source's
 /// was the smaller).  One without a journal keeps its file of that name.

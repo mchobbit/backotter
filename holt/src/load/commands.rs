@@ -235,7 +235,7 @@ pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
         ),
     ])
     // As in settled_unless_gone.
-    .may_lack(&["mdadm", "lvs", "lvchange"])
+    .may_lack(&["mdadm", "lvs", "lvchange", "zpool"])
 }
 
 /// Takes the physical volume's label off DEV, where one is there (`Undo`).
@@ -1431,7 +1431,7 @@ fn calamares_efi_label(name: &str) -> String {
 /// K's number in V as load reads a dump's numbers: `Value::get_u64_lenient`
 /// (a number, decimal text as LUKS2 keeps its offsets and sizes, or "0x"
 /// and hex digits; `RustAudit1` H7-09).
-fn num(v: &Value, k: &str) -> Option<u64> {
+pub(super) fn num(v: &Value, k: &str) -> Option<u64> {
     v.get_u64_lenient(k)
 }
 
@@ -1538,6 +1538,9 @@ impl Names<'_> {
                     }
                 }
             }
+        }
+        if crate::other::Family::of_layout(&self.layout.v) == Some(crate::other::Family::FreeBsd) {
+            return crate::other::freebsd::layout_dev(self.layout, tail);
         }
         None
     }
@@ -1658,6 +1661,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -1864,6 +1869,12 @@ pub(crate) struct Builder<'a> {
     /// The datasets (names here) whose readonly=on `ds_props` held back: set
     /// at the end of the boot stage (`load/zfs_be.rs`).
     pub(crate) readonly_later: Vec<String>,
+    /// Quotas and delegations of the datasets made (`zfs_be::rule_cmds`), set
+    /// at the end of the boot stage: a quota set earlier would count what the
+    /// restore writes.
+    pub(crate) rules_later: Vec<Cmd>,
+    /// What the source had mounted of ZFS, and where (`Builder::mounted`).
+    pub(crate) zfs_mounted: std::cell::OnceCell<super::zfs_be::Mounted>,
     /// The inactive ZFS boot environments' datasets the dump has backup
     /// sources for, and those BEs (`load/zfs_be.rs`), worked out once.
     pub(crate) be_mounts: Vec<super::zfs_be::BeMount>,
@@ -3416,7 +3427,7 @@ pub(super) fn lv_ends(vg: &Value, pv: &Value, head: u64) -> Vec<(String, u64, u6
 /// old partitions' content is all still there; wipefs saw only the disk's).
 /// A partition inside the disk's first 4 MiB is zeroed already; the
 /// extended partition holds only the EBRs sfdisk writes.
-fn zero_parts(d: &Disk, dev: &str) -> Vec<Cmd> {
+pub(crate) fn zero_parts(d: &Disk, dev: &str) -> Vec<Cmd> {
     let ss = d.sector_size;
     let (head, tail) = (ZERO_HEAD / ss, ZERO_TAIL / ss);
     let mut parts: Vec<&Part> = d
@@ -3989,6 +4000,10 @@ fn leaf(
 ) {
     let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
     match names.src_of_path(path) {
+        // (The device of that name now is another, or empty: never made.)
+        Some(_) if vdev_gone(names, v, name) => problems.push(format!(
+            "{VDEV}{path} {GONE}, and the pool can't be made without it"
+        )),
         Some(src) => {
             leaves.push(src.clone());
             words.push(names.node(&src));
@@ -3997,9 +4012,147 @@ fn leaf(
     }
 }
 
+/// The imported pool P without the devices that were gone when the dump was
+/// made (`vdev_gone`), or that hold nothing now (wiped since: their disk needs
+/// no target), where the pool is whole without them, and what to say of each:
+/// a cache device or hot spare, which holds nothing another device doesn't,
+/// and all but one of a mirror's.  A disk that died is the usual reason for a
+/// restore, and none to refuse it.  Not a raidz's, which `zpool create` makes
+/// only with all of its devices.
+fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
+    let pool = s(p, "name").unwrap_or_default();
+    let mut p = p.clone();
+    let mut said = Vec::new();
+    let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
+    let guid = imported_guid(&p);
+    let gone = |n: &str, v: &Value| {
+        if v.get("vdevs").is_some() {
+            return false;
+        }
+        let src = names.src_of_path(&path(n, v));
+        let empty = |src: &String| names.layout.disk(src).is_some_and(|d| !d.used);
+        if vdev_gone(names, v, n) || src.as_ref().is_some_and(empty) {
+            return true;
+        }
+        // One that wasn't in use: its name may be another device's since, so
+        // it is the pool's only where the pool's label is on it.
+        let open = matches!(v.get_str("state"), None | Some("ONLINE" | "DEGRADED" | "AVAIL" | "INUSE"));
+        !open && !src.is_some_and(|src| has_label(names.layout, &src, &pool, guid.as_deref()))
+    };
+    // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
+    fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
+        if let Some(Value::Obj(kids)) = v.get_mut("vdevs") {
+            for (n, k) in kids {
+                if gone(n, k) {
+                    k.put("not_present", 1u64);
+                }
+                mark(k, gone);
+            }
+        }
+    }
+    if let Some(v) = p.get_mut("vdevs") {
+        mark(v, &gone);
+        if let Some(Value::Obj(logs)) = v.get_mut("logs") {
+            for (n, k) in logs {
+                if gone(n, k) {
+                    k.put("not_present", 1u64);
+                }
+                mark(k, &gone);
+            }
+        }
+    }
+    for (k, word, class) in [("l2cache", "cache device", "cache"), ("spares", "hot spare", "spare")] {
+        if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
+            // (A label of such a device may have no pool's name.)
+            let unproven = |n: &str, v: &Value| {
+                let src = names.src_of_path(&path(n, v)).filter(|_| !vdev_gone(names, v, n));
+                src.and_then(|d| names.layout.content(&d)).is_some_and(|c| c.get_str("type") == Some("zfs_member"))
+            };
+            let mut left = [Vec::new(), Vec::new()];
+            kids.retain(|(n, v)| {
+                let g = gone(n, v);
+                if g {
+                    left[usize::from(unproven(n, v))].push(path(n, v));
+                }
+                !g
+            });
+            for (left, was) in left.iter().zip([GONE, "was not in use when the dump was made and is not proven to be this pool's"]) {
+                if !left.is_empty() {
+                    said.push(format!("ZFS pool {pool}: its {word} {} {was}, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+                }
+            }
+        }
+    }
+    let mut mirrors = |tops: &mut Vec<(String, Value)>| {
+        for (n, v) in tops {
+            if v.get_str("vdev_type") != Some("mirror") {
+                continue;
+            }
+            let Some(Value::Obj(kids)) = v.get_mut("vdevs") else {
+                continue;
+            };
+            let left: Vec<String> = kids.iter().filter(|(n, v)| gone(n, v)).map(|(n, v)| path(n, v)).collect();
+            if left.is_empty() || left.len() == kids.len() {
+                continue;
+            }
+            kids.retain(|(n, v)| !gone(n, v));
+            let (first, one) = kids[0].clone();
+            let now = if kids.len() == 1 { "one disk, not a mirror" } else { "a mirror of those left" };
+            let loud = if kids.len() == 1 { "WARNING: " } else { "" };
+            said.push(format!("{loud}ZFS pool {pool}: {} of its {n} was gone or empty when the dump was made: a restore makes {n} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", left.join(", "), path(&first, &one)));
+            if kids.len() == 1 {
+                (*n, *v) = (first, one);
+            }
+        }
+    };
+    if let Some(Value::Obj(root)) = p.at_mut(&["vdevs", "vdevs"]) {
+        if let Some(Value::Obj(tops)) = root.first_mut().and_then(|(_, r)| r.get_mut("vdevs")) {
+            mirrors(tops);
+        }
+    }
+    if let Some(Value::Obj(tops)) = p.at_mut(&["vdevs", "logs"]) {
+        mirrors(tops);
+    }
+    (p, said)
+}
+
+/// Whether PROBLEM is `leaf`'s with a device of pool P that has vanished: that
+/// the layout doesn't know, and that the pool didn't use (by its state, or it
+/// is named by its GUID alone).  One in use that the dump left out has other
+/// words (`unbacked`, `rawvol`).
+pub(crate) fn vanished(p: &Value, problem: &str) -> bool {
+    fn any(v: &Value, name: &str, of: &dyn Fn(&str) -> bool) -> bool {
+        let path = v.get_str("path").unwrap_or(name);
+        let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+        let closed = matches!(v.get_str("state"), Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
+        let here = (guid_only || closed || v.get("not_present").is_some()) && of(path);
+        let kids = v.get("vdevs").and_then(Value::as_object);
+        here || kids.into_iter().flatten().any(|(n, k)| any(k, n, of))
+    }
+    let of = |path: &str| problem.contains(&format!("{VDEV}{path}{UNKNOWN}"));
+    let trees = ["vdevs", "logs", "l2cache", "spares"].map(|k| p.at(&["vdevs", k]).and_then(Value::as_object));
+    trees.into_iter().flatten().flatten().any(|(n, v)| any(v, n, &of))
+}
+
+/// Whether device SRC of layout L, or what GELI on it holds, has a label of
+/// the pool POOL (GUID, where the dump has it).
+fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
+    let base = l.device(src.strip_suffix(".eli").unwrap_or(src));
+    let inner = base.and_then(|d| d.at(&["geli", "content"]));
+    l.content(src).into_iter().chain(inner).any(|c| {
+        let its = guid_text(c.get("pool_guid"));
+        c.get_str("type") == Some("zfs_member")
+            && match (guid, its) {
+                (Some(g), Some(its)) => g == its,
+                _ => c.get_str("label") == Some(pool),
+            }
+    })
+}
+
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
 const UNKNOWN: &str = " isn't a device the layout knows";
+pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that
 /// version 1 doesn't make.
@@ -4022,6 +4175,7 @@ pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
         nowhere: RefCell::default(),
     };
     let mut probs = vec![];
+    let (p, _) = &without_gone(&names, p);
     let root = p.at(&["vdevs", "vdevs"]).and_then(Value::as_object);
     let root = root.and_then(|o| o.first()).and_then(|(_, r)| r.get("vdevs"));
     let more = ["logs", "l2cache", "spares", "special", "dedup"].map(|k| p.at(&["vdevs", k]));
@@ -4030,6 +4184,19 @@ pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
     }
     probs.extend(unmade_classes(&s(p, "name").unwrap_or_default(), p));
     probs
+}
+
+/// What a restore of LAYOUT makes the imported pool P without (`without_gone`).
+pub(crate) fn made_without(layout: &Layout, p: &Value) -> Vec<String> {
+    let mapping = Mapping::default();
+    let names = Names {
+        layout,
+        mapping: &mapping,
+        made: BTreeMap::new(),
+        nowhere: RefCell::default(),
+    };
+    let said = without_gone(&names, p).1;
+    said.into_iter().map(|t| t.trim_start_matches("WARNING: ").to_string()).collect()
 }
 
 /// The paths of those that LAYOUT has no device for.  The dump says so, of
@@ -4322,7 +4489,7 @@ pub(crate) fn zvols_of(layout: &Layout, pool: &str) -> Vec<(String, String)> {
 }
 
 /// Dataset properties `zfs create -o` can't take.
-const DS_PROPS_SKIP: [&str; 7] = [
+const DS_PROPS_SKIP: [&str; 9] = [
     "pbkdf2salt",
     "objsetid",
     "guid",
@@ -4330,6 +4497,12 @@ const DS_PROPS_SKIP: [&str; 7] = [
     "keystatus",
     "encryptionroot",
     "mounted",
+    // How many file systems and snapshots there are, which zfs keeps on every
+    // dataset once a `filesystem_limit` or `snapshot_limit` is set anywhere
+    // above it, and lists as its own (source `local`): zfs refuses a create
+    // that names them.
+    "filesystem_count",
+    "snapshot_count",
 ];
 
 /// An LVM metadata value in its text format.
@@ -5546,6 +5719,8 @@ impl Builder<'_> {
             }
         }
         for p in pools {
+            let (p, said) = without_gone(&self.names, &p);
+            self.notes.extend(said);
             let mut words = vec![];
             let mut leaves = vec![];
             let mut probs = vec![];
@@ -5582,8 +5757,9 @@ impl Builder<'_> {
             }
         }
         let mut left: Vec<_> = items.into_iter().collect();
+        let mut out = if self.fam == Some(crate::other::Family::FreeBsd) { self.glabels_below() } else { vec![] };
         // GELI providers first: what sits on them is made on their .eli nodes.
-        let mut out = self.geli_assemble(&mut have);
+        out.extend(self.geli_assemble(&mut have));
         // So too OpenBSD's softraid volumes, on their DUIDs.
         out.extend(self.softraid_assemble());
         while let Some(i) = self.next_ready(&left, &have) {
@@ -7729,6 +7905,37 @@ impl Builder<'_> {
         }
     }
 
+    /// The devices with a label of pool NAME (P) that aren't among its LEAVES:
+    /// `zpool replace` and `zpool detach` leave the old disk its label.  Said,
+    /// and close's check doesn't look for the pool there.
+    fn left_labels(&mut self, name: &str, p: &Value, leaves: &[String]) {
+        let Some(l) = self.pool_labels(p) else { return };
+        let Some(guid) = guid_text(l.get("pool_guid")) else { return };
+        // (With something else on it now, it is refused.)
+        if label_taken(self.layout, &l).is_some() {
+            return;
+        }
+        let mut left: Vec<String> = Vec::new();
+        for d in &self.layout.disks {
+            for n in std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)) {
+                let c = self.layout.content(n).filter(|c| c.get_str("type") == Some("zfs_member"));
+                let its = c.and_then(|c| guid_text(c.get("pool_guid"))).as_ref() == Some(&guid);
+                // (A whole disk of Linux's ZFS has it on its partition.)
+                let member = leaves.contains(n) || leaves.contains(&d.name);
+                if its && !member && !self.zfs_set_aside.contains(n) {
+                    left.push(n.clone());
+                }
+            }
+        }
+        if !left.is_empty() {
+            self.notes.push(format!(
+                "ZFS pool {name}: {} still had its label, but was no longer in it when the dump was made (after `zpool replace` or `zpool detach`, say): nothing is made there",
+                left.join(", ")
+            ));
+            self.zfs_set_aside.extend(left);
+        }
+    }
+
     /// The hostid in the source's labels of pool NAME (the dump's
     /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
     /// hostid, `under_hostid`): what the restored pool is made and imported
@@ -7790,6 +7997,8 @@ impl Builder<'_> {
             }
         }
         self.aside_notes(&name, aside);
+        self.left_labels(&name, p, &leaves);
+        self.notes.extend(super::zfs_be::wont_fit(p, &self.layout.v).map(|w| format!("WARNING: {w}")));
         // zpool refuses a device named twice ("one or more vdevs refer to
         // the same device"), at assemble, after the wipe: a gone device's
         // old name that another device has now, say (audit lead-2).
@@ -7823,6 +8032,8 @@ impl Builder<'_> {
             a.extend(["-t".into(), here.clone()]);
         }
         self.truenas_pool_name(&name, &here);
+        // The pool's own user properties: `zpool create -o` takes none.
+        let mut own: Vec<String> = Vec::new();
         for (k, v) in p
             .get("local_properties")
             .and_then(Value::as_object)
@@ -7837,6 +8048,10 @@ impl Builder<'_> {
                 .map(str::to_string)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
             {
+                if k.contains(':') {
+                    own.push(format!("{k}={v}"));
+                    continue;
+                }
                 a.push("-o".into());
                 a.push(format!("{k}={v}"));
             }
@@ -7892,6 +8107,7 @@ impl Builder<'_> {
         }
         if let Some(ds) = self.dataset(&name) {
             self.new_key(&ds, out);
+            self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             for (k, v) in self.ds_props(&ds, true) {
                 a.push("-O".into());
                 a.push(format!("{k}={v}"));
@@ -8009,6 +8225,11 @@ impl Builder<'_> {
                 "ZFS pool {name}: no pool GUID in the dump, so it gets a new one"
             )),
         }
+        for p in own {
+            // (A ZFS before 2.2 has none.)
+            let set = r#"zpool set "$1" "$2" || printf '%s\n' "warning: this system's ZFS can't set the source's property $1 on pool $2" >&2"#;
+            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).warns().why("the source pool's user property"));
+        }
         // zpool create mounts the pool's own dataset (FreeBSD's zroot, at
         // /zroot) at once; mount mounts it again in its place, after /.
         let qhere = shell_quote(&here);
@@ -8054,15 +8275,13 @@ impl Builder<'_> {
         // (On Linux, udev and its workers' mount namespaces can keep the
         // pool busy for a moment after the last unmount.)
         let export = ["zpool", "export", here.as_str()];
+        let listed = ["zpool", "list", "-H", "-o", "name", here.as_str()];
+        let gone = format!("{here}: not imported, nothing to export");
         self.closers.push(
             if self.fam.map_or(true, super::super::other::Family::on_linux) {
-                settled_unless_gone(
-                    &["zpool", "list", "-H", "-o", "name", &here],
-                    &format!("{here}: not imported, nothing to export"),
-                    &export,
-                )
+                settled_unless_gone(&listed, &gone, &export)
             } else {
-                Cmd::new(&export)
+                unless_gone(&listed, &gone, &export)
             },
         );
         // Under another name here, the pool's own dataset would mount at
@@ -8216,7 +8435,7 @@ impl Builder<'_> {
         out.push(Cmd::new(&["sh", "-c", &format!("umask 077; {make_key}")]).why(format!("ZFS encryption root {name}: a new {fmt} key (the data is all rewritten by the restore)")));
     }
 
-    fn dataset(&self, name: &str) -> Option<Value> {
+    pub(super) fn dataset(&self, name: &str) -> Option<Value> {
         self.layout
             .v
             .at(&["storage", "zfs", "tools", "datasets"])
@@ -8284,6 +8503,19 @@ impl Builder<'_> {
                 }
                 continue;
             }
+            // What a quota counts can be more here than on the source (its
+            // files were written before `compression` or `copies` was changed,
+            // or shared blocks): the restore would stop at it.  Set at the end
+            // of the boot stage.
+            if matches!(k.as_str(), "quota" | "refquota") && val.parse().is_ok_and(|n: u64| n > 0) {
+                let c = super::zfs_be::quota_cmd(k, &val, &self.zname(&name));
+                if !self.rules_later.iter().any(|x| x.argv == c.argv) {
+                    self.rules_later.push(c);
+                }
+                continue;
+            }
+            let openzfs = self.fam.is_none_or(crate::other::Family::on_linux) || self.fam == Some(crate::other::Family::FreeBsd);
+            let val = if k == "xattr" && val == "on" && openzfs && self.xattr_on_was_dir(&name) { "dir".into() } else { val };
             out.push((k.clone(), val));
         }
         // Properties set only when a dataset is made, which `zfs get -s
@@ -8350,7 +8582,7 @@ impl Builder<'_> {
                         // A passphrase kept in a file inside the encrypted
                         // datasets (ZFSBootMenu's /etc/zfs/zroot.key) can't
                         // be read before they exist.
-                        let kept = self.key_file_in_tree(ds).map(|p| format!(" (the source keeps its passphrase in {p}, inside the encrypted datasets: give that passphrase)")).unwrap_or_default();
+                        let kept = self.key_file_kept(ds).map(|p| format!(" (the source keeps its passphrase in {p}: give that passphrase)")).unwrap_or_default();
                         self.coded(Problem::new(ProblemCode::KeyNeeded, format!("ZFS encryption root {name}: give its new key with --key-file {name}=FILE{kept}")).with("name", &name).with("group", &name).with("kind", "zfs"));
                     }
                     format!("{RUN_DIR}/keys/{}", name.replace('/', "_"))
@@ -9688,9 +9920,13 @@ pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
 /// Whether `format` makes nothing of a content for its kind alone, on a
 /// system of the family FAM (none: Linux): NTFS and exFAT, whose device it
 /// leaves empty; swap on a system other than Linux, which needs no format;
+/// what another system has beside `FreeBSD` (`beside_freebsd`);
 /// and a FAT whose bytes the partition stage has written (IMAGED: its
 /// partition's `esp_image`).
 pub(super) fn passed_over(c: &Value, fam: Option<crate::other::Family>, imaged: bool) -> bool {
+    if crate::other::geom::is_foreign(fam, c) {
+        return true;
+    }
     match maker("", c, fam) {
         Ok(Maker::LeftEmpty) => true,
         Ok(Maker::Swap) => fam.is_some_and(|f| !f.on_linux()),
@@ -9980,6 +10216,9 @@ impl Builder<'_> {
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
+            if self.beside_freebsd(&src, &ty) {
+                continue;
+            }
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
                 // (One beside an own tree is among `apart_notes`' already.)
                 let said = self.unbacked.iter().any(|x| x.dev == src);
@@ -10452,7 +10691,7 @@ impl Builder<'_> {
                 self.opts.key_file(&name).is_none() && matches!(fmt.as_str(), "raw" | "hex");
             let refuse = |this: &mut Self| {
                 if need_random {
-                    let kept = this.key_file_in_tree(&ds).map(|p| format!(" (the source keeps its {fmt} key in {p}, inside the encrypted datasets: give that key)")).unwrap_or_default();
+                    let kept = this.key_file_kept(&ds).map(|p| format!(" (the source keeps its {fmt} key in {p}: give that key)")).unwrap_or_default();
                     this.problem_once_coded(Problem::new(ProblemCode::KeyNeeded, format!("ZFS encryption root {name}: give its new key with --key-file {name}=FILE{kept}")).with("name", &name).with("group", &name).with("kind", "zfs"));
                 }
             };
@@ -11662,9 +11901,11 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
-                self.notes.push(format!(
-                    "ZFS volume {name}: made empty; archivers back up files, not zvols{pve}"
-                ));
+                self.notes.push(if ds.get("ufs").is_some_and(|u| !u.is_null()) {
+                    self.zvol_ufs_said(&ds, &name)
+                } else {
+                    format!("ZFS volume {name}: made empty; archivers back up files, not zvols{pve}")
+                });
             } else if self.fam != Some(crate::other::Family::Illumos) {
                 a.push("-u".into());
             }
@@ -11697,6 +11938,9 @@ impl Builder<'_> {
                 let qhere = shell_quote(&here);
                 out.push(Cmd::new(&["sh", "-c", &format!("[ \"$(zfs get -H -o value mounted {qhere})\" != yes ] || zfs unmount {qhere}")]));
             }
+            let newfs = self.zvol_newfs(&ds, &here);
+            out.extend(newfs);
+            self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             self.datasets.push(here);
         }
     }
@@ -11945,7 +12189,7 @@ impl Builder<'_> {
     /// makes the link (and fail there), and the ESP's files would go
     /// nowhere the restored system has them.  Only the one mount of E's
     /// spec, of its type, a safe path that ends in FILE's last component.
-    fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
+    pub(crate) fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
         if self.fam != Some(crate::other::Family::FreeBsd) {
             return None;
         }
@@ -12282,6 +12526,15 @@ impl Builder<'_> {
                 self.skipped_line_problems(fstab, e, &file, &ty);
                 continue;
             }
+            if self.was_hidden(&s(e, "spec").unwrap_or_default(), &file) {
+                // (Said: `hidden_disks_note`, `bsd_unmounted_note`; and what becomes of
+                // the line, where another disk's is mounted at its place.)
+                if let Some(src) = s(e, "resolves_to") {
+                    let src = crate::other::geli::fstab_src(self.layout, e, src);
+                    self.bsd_line_unmounted(e, &file, &src);
+                }
+                continue;
+            }
             // FreeBSD: mounted where the source had it, below a link's
             // target (fstab_real_mount_point).
             let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
@@ -12318,6 +12571,16 @@ impl Builder<'_> {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
                     ));
+                } else if self.zvol_ufs(&s(e, "spec").unwrap_or_default()).is_some() {
+                    // (`zvol_mounts` has it, if the source had it mounted.)
+                } else if ty == "zfs" && !legacy_source && self.fam == Some(crate::other::Family::FreeBsd) {
+                    // (`legacy_mounts` has those the source had mounted.)
+                    let ds = s(e, "spec").unwrap_or_default();
+                    if !self.legacy_sources().iter().any(|(p, d)| *p == file && *d == ds) {
+                        self.notes.push(format!(
+                            "fstab's {file} is the ZFS dataset {ds}, which wasn't mounted there when the dump was made; not mounted for the restore"
+                        ));
+                    }
                 } else if !legacy_source {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) isn't on the layout's disks; not mounted"
@@ -12395,7 +12658,10 @@ impl Builder<'_> {
             // A line whose btrfs subvolume was gone, or at whose place nothing
             // was mounted when the source was dumped: the backup has the files
             // of what is below (load/unlisted.rs).
-            if self.gone_line(e, &file, &src) || self.line_unmounted(e, &file, &src) {
+            if self.gone_line(e, &file, &src)
+                || self.line_unmounted(e, &file, &src)
+                || self.bsd_line_unmounted(e, &file, &src)
+            {
                 // (Whether it is mounted or not, a line that the dump misread
                 // is refused.)
                 let has = |o: &str| super::unlisted::has_option(e, o);
@@ -12508,6 +12774,9 @@ impl Builder<'_> {
                     format!("{opts},errors=remount-ro")
                 };
             }
+            if opts == "defaults" {
+                opts = crate::other::Family::no_mount_options(self.fam).into();
+            }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
                 file.clone(),
@@ -12600,6 +12869,20 @@ impl Builder<'_> {
             {
                 continue;
             }
+            // FreeBSD: mounted where the source had it, and not at all where
+            // it had it unmounted (load/zfs_be.rs).
+            if self.fam == Some(crate::other::Family::FreeBsd) && mp != "legacy" {
+                if s(&ds, "mounted").as_deref() == Some("no") || self.was_hidden(&name, &mp) {
+                    continue;
+                }
+                if let Some(at) = self.mounted_elsewhere(&ds, &mp) {
+                    let dir = format!("{target}{at}");
+                    let c = Cmd::new(&["mount", "-t", "zfs", &self.zname(&name), &dir]);
+                    ms.push((at.clone(), c.why(format!("where the source had it mounted when the dump was made, and so where the backup has its files; the restored system mounts it by its own settings (mountpoint={mp})"))));
+                    out_mkdir.push(dir);
+                    continue;
+                }
+            }
             if let Some(top) = not_root
                 .iter()
                 .find(|n| **n == name || name.starts_with(&format!("{n}/")))
@@ -12667,6 +12950,8 @@ impl Builder<'_> {
         // their sources' paths (load/zfs_be.rs).
         let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
         let extra = self.legacy_mounts(&have);
+        ms.extend(extra);
+        let extra = self.zvol_mounts();
         ms.extend(extra);
         let extra = self.be_mount_cmds();
         // (illumos' aren't `mount`s: zfs-mount makes no directory.)
@@ -12757,6 +13042,7 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        self.by_hand_mounts(&mut ms);
         self.mount_hidden_esps(&mut ms);
         // The NTFS and exFAT lines not mounted: what the backup has under
         // them left out of the restore, unless a mount point of the tree is
@@ -12787,8 +13073,15 @@ impl Builder<'_> {
             && super::zimaos::of(&self.layout.v).is_none()
             && easyos.is_none()
         {
-            self.problems
-                .push("nothing in fstab or the ZFS datasets mounts /".into());
+            // A target mistyped: no fault of the backup's.
+            let mapping = self.names.mapping;
+            let untargeted = !mapping.problems.is_empty()
+                && self.layout.disks.iter().any(|d| mapping.target_of(&d.name).is_none());
+            self.problems.push(if untargeted {
+                "/ can't be restored while a disk of the source has no target".into()
+            } else {
+                "nothing in fstab or the ZFS datasets mounts /".into()
+            });
         }
         self.last.mounts.clone_from(&ms);
         // openKylin's mount points the physical root lacks (load/ostree.rs).
@@ -13013,6 +13306,11 @@ impl Builder<'_> {
             bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
+        // `.zfs` of a dataset with snapdir=visible, which a backup of the
+        // running system goes through (load/zfs_be.rs).
+        let snapdir_globs = self.snapdir_globs();
+        let snapdirs = !snapdir_globs.is_empty();
+        bko_globs.extend(snapdir_globs);
         // FreeBSD's UFS journals, each its new file system's own.
         let journals = crate::other::freebsd::journal_paths(&self.layout.v);
         let journals_any = !journals.is_empty();
@@ -13147,6 +13445,11 @@ impl Builder<'_> {
             if bes {
                 bko_why.push_str(
                     "; and what the backup has of boot environments that aren't mounted here",
+                );
+            }
+            if snapdirs {
+                bko_why.push_str(
+                    "; and ZFS datasets' .zfs, their snapshots as snapdir=visible shows them: no file of theirs, and nothing can be written there",
                 );
             }
             let why = if only_bko {
@@ -13325,6 +13628,7 @@ impl Builder<'_> {
                 let f = s(e, "file")?;
                 Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))
             })
+            .chain(self.by_hand_fats())
             .filter(|f| f.starts_with('/') && f != "/")
             .map(|f| f.trim_matches('/').to_string())
             .collect();
@@ -14302,7 +14606,42 @@ impl Builder<'_> {
         first.extend(self.tree_esp_unmount_cmds());
         first.extend(self.tree_esp_boot_efi_mount());
         out.splice(at..at, first);
+        out.append(&mut self.rules_later);
         out.extend(self.readonly_sets());
+        out
+    }
+
+    /// Where the restored system finds each ZFS encryption root's key, as the
+    /// source did: they were made with --key-file's files, which only this
+    /// system has.
+    pub(crate) fn key_locations(&self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for ds in self
+            .layout
+            .v
+            .at(&["storage", "zfs", "tools", "datasets"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = s(&ds, "name").unwrap_or_default();
+            let pool = name.split('/').next().unwrap_or("");
+            if s(&ds, "encryptionroot").as_deref() != Some(name.as_str())
+                || !self.pools.contains(&self.zname(pool))
+            {
+                continue;
+            }
+            let loc = s(&ds, "keylocation").unwrap_or("prompt".into());
+            out.push(
+                Cmd::new(&[
+                    "zfs",
+                    "set",
+                    &format!("keylocation={loc}"),
+                    &self.zname(&name),
+                ])
+                .why(format!("{name}: unlocks as the source did")),
+            );
+        }
         out
     }
 
@@ -14359,32 +14698,7 @@ impl Builder<'_> {
         // Translate dataset pool prefixes through self.zname() so a renamed
         // target pool (when the rescue host already has a pool of the same
         // name) never touches the host pool's keylocation or cachefile.
-        for ds in self
-            .layout
-            .v
-            .at(&["storage", "zfs", "tools", "datasets"])
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let name = s(&ds, "name").unwrap_or_default();
-            let pool = name.split('/').next().unwrap_or("");
-            if s(&ds, "encryptionroot").as_deref() != Some(name.as_str())
-                || !self.pools.contains(&self.zname(pool))
-            {
-                continue;
-            }
-            let loc = s(&ds, "keylocation").unwrap_or("prompt".into());
-            out.push(
-                Cmd::new(&[
-                    "zfs",
-                    "set",
-                    &format!("keylocation={loc}"),
-                    &self.zname(&name),
-                ])
-                .why(format!("{name}: unlocks as the source did")),
-            );
-        }
+        out.extend(self.key_locations());
         for p in self
             .layout
             .v

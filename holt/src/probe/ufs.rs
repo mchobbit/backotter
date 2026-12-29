@@ -42,7 +42,7 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         if !(4096..=65536).contains(&bsize) || fsize == 0 || bsize % fsize != 0 {
             continue;
         }
-        let d = Obj::new()
+        let mut d = Obj::new()
             .set("superblock_offset", off)
             .set("block_size", bsize)
             .set("fragment_size", fsize)
@@ -55,16 +55,24 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
             )
             .set("extended_attributes", magic == UFS2EA_MAGIC)
             .set("last_mounted_on", crate::bytes::cstr(sub(&b, 212, 468)));
+        // FreeBSD's snapshots, by their inodes (`fs_snapinum`, 0 after the
+        // last).  NetBSD keeps its own there too.
+        let snapshots = sub(&b, 1116, 80)
+            .chunks_exact(4)
+            .take_while(|n| le32(n, 0) != 0)
+            .count();
+        d.put_some(
+            "snapshots",
+            (version == 2 && snapshots > 0).then_some(snapshots as u64),
+        );
         return Some(Content {
             kind: "ufs".into(),
             usage: "filesystem",
             // blkid's UUID for UFS: fs_id, as two 32-bit words in hex.
             uuid: Some(format!("{:08x}{:08x}", le32(&b, 144), le32(&b, 148))),
-            label: if version == 2 {
-                label(sub(&b, 680, 32))
-            } else {
-                None
-            },
+            // (UFS1's too: FreeBSD's newfs and tunefs -L write it there, and
+            // GEOM makes /dev/ufs/LABEL of it.)
+            label: label(sub(&b, 680, 32)),
             version: Some(if version == 2 { "2" } else { "1" }.into()),
             details: d,
             extra: None,
@@ -116,5 +124,15 @@ mod tests {
                 .is_none()
         );
         assert!(probe(&MemSource(vec![0u8; 131_072])).is_none());
+        // A UFS1's label, its superblock at 8 KiB.
+        let mut v1 = vec![0u8; 131_072];
+        let sb = sample::image("oldhome")[65536..65536 + 1536].to_vec();
+        v1[8192..8192 + 1536].copy_from_slice(&sb);
+        v1[8192 + MAGIC_AT..8192 + MAGIC_AT + 4].copy_from_slice(&UFS1_MAGIC.to_le_bytes());
+        let c = probe(&MemSource(v1)).unwrap();
+        assert_eq!(
+            (c.version.as_deref(), c.label.as_deref()),
+            (Some("1"), Some("oldhome"))
+        );
     }
 }

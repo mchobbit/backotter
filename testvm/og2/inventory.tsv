@@ -78,6 +78,7 @@ holt/src/load/status.rs	read_as	waiver	status's rows from the system through Sys
 holt/src/load/status.rs	read_path	waiver	a device path through Sys (sysfs); no parsing
 holt/src/load/target.rs	parse_zpool_status	text	
 holt/src/load/target.rs	read_dev	waiver	opens a target's device through Sys; its bytes go to parttable and probe
+holt/src/load/ufsid.rs	parse_id	text	
 holt/src/load/unlisted.rs	read_only	waiver	a predicate on a mount's options (parsed by parse_mountinfo, text); reads nothing
 holt/src/load/zfsmount.rs	parse_args	waiver	a command line's arguments
 holt/src/lukscopy.rs	read_at	waiver	the private header copy's ByteSource read_at, over read_back; no parsing
@@ -91,6 +92,7 @@ holt/src/mounts.rs	parse_crypttab	text
 holt/src/mounts.rs	parse_dmcrypt	text	
 holt/src/mounts.rs	parse_fstab	text	
 holt/src/mounts.rs	parse_mdadm_conf	text	
+holt/src/mounts.rs	parse_mount_p	text	
 holt/src/mounts.rs	parse_mountinfo	text	
 holt/src/mounts.rs	parse_swaps	text	
 holt/src/osrel.rs	parse	text	

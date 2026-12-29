@@ -1664,6 +1664,9 @@ pub enum Lack {
     /// It isn't of the system's own tree, which is all that a backup of that
     /// system ever has.
     OwnTree,
+    /// Something was mounted by FUSE on `FreeBSD`, and it isn't known from which
+    /// device: it may be this, and the backup has its files then.
+    Fuse,
 }
 
 impl Lack {
@@ -1674,6 +1677,7 @@ impl Lack {
             Self::HiddenPart => "hidden_part",
             Self::Part => "part",
             Self::OwnTree => "own_tree",
+            Self::Fuse => "fuse",
         }
     }
 }
@@ -2165,7 +2169,10 @@ pub(crate) fn only_copy_problems(
     built: &Built,
 ) -> Vec<Problem> {
     let (mut out, mut lvs) = (Vec::new(), Vec::new());
-    if built.unbacked.is_empty() && built.closed.is_empty() {
+    let beside = crate::other::geom::lost(&layout.v);
+    let unknown = crate::other::geom::unknown(&layout.v);
+    let none = built.unbacked.is_empty() && built.closed.is_empty();
+    if none && beside.is_empty() && unknown.is_empty() {
         return out;
     }
     let wipes = super::target::partition_runs(layout, opts, system, sys, mapping);
@@ -2175,6 +2182,17 @@ pub(crate) fn only_copy_problems(
     let wiped = wiped(layout, sys, system, mapping);
     if wipes {
         out.extend(closed_problems(fam, layout, opts, sys, &wiped, built));
+    }
+    for (x, is, foreign) in &beside {
+        let said = built.closed.contains(&x.dev) || opts.accept_empty.contains(&x.dev);
+        if !said && !super::left_out::is(layout, &x.dev) {
+            out.extend(freebsd_lost(fam, layout, sys, &wiped, wipes, (x, is, *foreign)));
+        }
+    }
+    for (x, is, seen) in unknown.iter().filter(|_| wipes) {
+        if !opts.accept_empty.contains(&x.dev) && !super::left_out::is(layout, &x.dev) {
+            out.extend(freebsd_unknown(layout, sys, &wiped, (x, is, *seen)));
+        }
     }
     let apart = apart::all(layout);
     for x in &built.unbacked {
@@ -2253,6 +2271,154 @@ pub(crate) fn only_copy_problems(
     }
     out.extend(as_one(layout, sys, &wiped, lvs));
     out
+}
+
+/// Where SRC, source disk D or a partition of it, was, on each target of WIPED
+/// that may be D itself: D's own target, unless that is known to be another
+/// disk, and any that is known to be D (two disks that `--map` swaps).
+fn own_places<'a>(
+    (d, src): (&Disk, &str),
+    wiped: &[(&'a Disk, &'a TargetDisk)],
+) -> Vec<(&'a TargetDisk, &'a BlockDev)> {
+    use super::target::{known_same, other_disk};
+    let part = d.parts.iter().find(|p| p.name == src);
+    let begins = part.map(|p| p.start_lba.saturating_mul(d.sector_size / 512));
+    wiped
+        .iter()
+        .filter(|(o, t)| known_same(d, &t.b) || o.name == d.name && !other_disk(d, &t.b))
+        .filter_map(|(_, t)| {
+            let at = match begins {
+                None => Some(&t.b),
+                Some(_) => t.parts.iter().find(|p| p.start_sectors == begins),
+            };
+            Some((*t, at?))
+        })
+        .collect()
+}
+
+/// `only_copy_problems`' problem for X, a partition of a `FreeBSD` dump that
+/// holds IS (`geom::unknown`), where its place on its own disk (`own_places`)
+/// isn't blank, or can't be read.  SEEN: the dump saw something there; else it
+/// was blank then (an older dump doesn't say), and what is there is newer.
+fn freebsd_unknown(
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    (x, is, seen): (&Unbacked, &str, bool),
+) -> Option<Problem> {
+    let (dev, accepted) = (&x.dev, x.accepted);
+    own_places((disk_of(layout, dev)?, dev), wiped).into_iter().find_map(|(t, b)| {
+        let (blank, why) = super::target::read_dev(sys, b, |f| apart::blank(f));
+        let on = t.path();
+        let (text, why) = if blank == Some(false) {
+            let now = if seen {
+                format!("it held {is}, and /dev/{}, its place, isn't blank right now, but", b.name)
+            } else {
+                format!("the dump names nothing on it, but something is on /dev/{}, its place, now;", b.name)
+            };
+            let text = format!(
+                "{dev}: {now} {}; {}",
+                x.reason(false),
+                x.todo(dev, &on, false)
+            );
+            (text, None)
+        } else {
+            let why = why?;
+            let what = if seen {
+                format!("what it held ({is}) is still")
+            } else {
+                "something is there now,".to_string()
+            };
+            let text = format!(
+                "{dev}: {why}, so it isn't known whether {what} on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+                x.reason(false)
+            );
+            (text, Some(why))
+        };
+        let p = x.problem(text, dev, t, "");
+        let p = p.with("unrecognised", true);
+        Some(match why {
+            Some(why) => p.with("unread", why.as_str()),
+            None => p.with("undated", true),
+        })
+    })
+}
+
+/// `only_copy_problems`' problem for X of a `FreeBSD` dump (`geom::lost`: what
+/// it IS, whether it is FOREIGN), where a target of WIPED holds it right now,
+/// or its place there can't be read.  By its type and UUID; what has none (a
+/// GELI provider, BitLocker) by its place on its own disk, unless that is known
+/// to be another.  Load makes nothing that is FOREIGN, so that is what the dump
+/// found; a UFS or a GELI provider may be an earlier restore's.  Where it isn't
+/// known whether the backup has it (`Lack::Fuse`), `undated` too.  WIPES: the
+/// partition stage runs, else format alone.
+fn freebsd_lost(
+    fam: Option<Family>,
+    layout: &Layout,
+    sys: &Sys,
+    wiped: &[(&Disk, &TargetDisk)],
+    wipes: bool,
+    (x, is, foreign): (&Unbacked, &str, bool),
+) -> Option<Problem> {
+    let src = &x.dev;
+    let c = layout.content(src)?;
+    let (ty, uuid) = (s(c, "type")?, s(c, "uuid"));
+    if !(wipes || matches!(ty.as_str(), "ufs" | "vfat" | "msdos")) {
+        return None;
+    }
+    let d = disk_of(layout, src)?;
+    let same_id = |here: &str| uuid.as_ref().is_none_or(|u| u.eq_ignore_ascii_case(here));
+    let twin = |o: &Disk| uuid.is_none() || had(layout, o, c);
+    let known = std::cell::Cell::new(false);
+    let (held, unread) = look_everywhere(fam, sys, (d, src), wiped, twin, |here, f| {
+        if here.kind != ty || !same_id(here.uuid.as_deref().unwrap_or_default()) {
+            return None;
+        }
+        known.set(true);
+        if foreign {
+            return Some(FOUND);
+        }
+        as_dumped(&ty, x.lack, false, c, &here.to_json(), f)
+    });
+    let held = held.into_iter().next().filter(|_| uuid.is_some());
+    // (What has no UUID: at its own place.)
+    let held = held.or_else(|| {
+        let mut own = own_places((d, src), wiped).into_iter().filter(|_| uuid.is_none());
+        own.find_map(|(t, b)| {
+            let (there, _) = super::target::read_dev(sys, b, |f| {
+                crate::probe::probe_all(f).iter().any(|c| c.kind == ty)
+            });
+            let is = if foreign { FOUND } else { UNSURE };
+            (there == Some(true)).then(|| (t, b.name.clone(), is))
+        })
+    });
+    let held = held.or_else(|| {
+        let id = uuid.as_ref().filter(|_| !known.get())?;
+        let mut all = wiped.iter().filter(|(o, _)| o.name == d.name || !twin(o));
+        let (t, n) = all.find_map(|(_, t)| Some((*t, scanned(t, &ty, id)?)))?;
+        Some((t, n, if foreign { FOUND } else { UNSURE }))
+    });
+    let (dev, accepted) = (src, x.accepted);
+    Some(if let Some((t, n, found)) = held {
+        let on = t.path();
+        let sure = found.sure && x.lack != Lack::Fuse;
+        let text = format!(
+            "{dev}: its {is} is on /dev/{n} right now{}, but {}; {}",
+            found.says,
+            x.reason(sure),
+            x.todo(dev, &on, sure)
+        );
+        let p = marked(x.problem(text, dev, t, &ty), None, &ty);
+        if sure { p } else { p.with("undated", true) }
+    } else {
+        let (t, why) = unread.filter(|_| !known.get())?;
+        let on = t.path();
+        let text = format!(
+            "{dev}: {why}, so it isn't known whether its {is} is still on {on}; {}; copy off what can still be read of {on}, or restore onto another disk, or give --accept-empty {dev} to restore {accepted}",
+            x.reason(false)
+        );
+        marked(x.problem(text, dev, t, &ty), None, &ty).with("unread", why.as_str())
+    })
 }
 
 /// P, of a filesystem of type TY, with `unrecognised` where it HOLDS what no probe
@@ -2602,7 +2768,11 @@ fn closed_problems(
             )
         };
         // (Opened, no backup of such a system has it either.)
+        let foreign = layout.device(src).and_then(|x| crate::other::geom::foreign_on(&layout.v, x));
         let way = match crate::covered::tree_of(&layout.v) {
+            _ if foreign.is_some() => format!(
+                "it is another system's: back up what it holds from there (or copy it off) before restoring onto {path}, or restore onto another disk, or"
+            ),
             None => format!(
                 "{way} and mount what it holds, then dump and back up again (or copy off what it holds) before restoring onto {path}, or"
             ),
@@ -3067,6 +3237,8 @@ impl Builder<'_> {
                 .iter()
                 .any(|x| x.made && x.names.iter().any(|n| n == dev))
             || super::seeds::is_seed(&self.layout.v, dev)
+            || crate::other::geom::lost(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
+            || crate::other::geom::unknown(&self.layout.v).iter().any(|(x, ..)| x.dev == dev)
             || super::zfslost::accepts(self.layout, dev)
     }
 
@@ -3469,11 +3641,22 @@ impl Builder<'_> {
         })
     }
 
+    /// Whether a `not_restored` note is of SRC already.
+    pub(crate) fn not_restored(&self, src: &str) -> bool {
+        self.note_codes
+            .iter()
+            .any(|n| n.code == NoteCode::NotRestored && n.str_field("device") == Some(src))
+    }
+
     /// A WARNING note, `not_restored`, for SRC (content C) when `unbacked`
     /// finds no backup source has it.  Format comes here for each device of
     /// a btrfs of several: a mounted one with an LV among them is said once,
     /// the others named.  Of an NTFS or exFAT format says it itself.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
+        if self.fam == Some(Family::FreeBsd) {
+            self.bsd_unmounted_note(src);
+            return;
+        }
         self.unbacked.extend(self.partly_mounted(src));
         if s(c, "type").is_some_and(|t| LEFT_EMPTY.contains(&t.as_str())) {
             let idle = || idle_left_empty(self.layout, src);

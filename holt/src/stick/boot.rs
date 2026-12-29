@@ -269,6 +269,136 @@ pub const BOOT_FEATURE: &str = "stick_boot_default";
 /// that sources it, under UEFI (make-img.sh).
 pub const GRUB_CFG: &str = "/cdrom/boot/grub/grub.cfg";
 
+/// The Linux stick's partition LOC is the image's config partition: the
+/// marker M's size, FAT serial and label, and `backotter/` on it, read off
+/// its device as `stick --json` reads it.
+fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
+    // autorewritten
+    let (src, start) = loc.open(sys, None).ok_or_else(|| {
+        not_ok(
+            "unreadable",
+            format!("{} can't be opened for reading", loc.disk.path),
+        )
+    })?;
+    let damaged = |why: String| not_ok("damaged", why);
+    let name = format!("partition {} of {}", m.number, loc.node);
+
+    let want = m.sectors.saturating_mul(512);
+    if loc.size != want {
+        return Err(damaged(format!(
+            "{name} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
+            loc.size
+        )));
+    }
+    let part = OffsetSource {
+        inner: &src,
+        start,
+        len: loc.size,
+    };
+    let vol = Volume::open(&part).map_err(|e| {
+        damaged(format!(
+            "{name} isn't a FAT file system this can read ({e}): reformatted, or damaged"
+        ))
+    })?;
+    check_identity(&vol, m).map_err(|e| {
+        damaged(format!(
+            "{name}: {e}: it was reformatted after the stick was written"
+        ))
+    })?;
+    match vol.find(DIR) {
+        Ok(Some(e)) if e.dir => Ok(()),
+        Ok(_) => Err(damaged(format!("{name} has no {DIR}/"))),
+        Err(e) => Err(damaged(format!("{DIR}/ can't be read: {e}"))),
+    }
+}
+
+/// Whether the image of the stick whose marker is M has a boot menu that
+/// reads `BOOT_ENV` and takes ID there, or why not (the refusal's words).
+///
+/// The menu itself says, when /cdrom has it (`menu_takes`).  This is the
+/// proof: it is what GRUB runs, whatever bko-holt the image carries; the
+/// marker only says which bko-holt that is, so it is the second-best word
+/// (`marker_says_menu_reads`), for when /cdrom has no menu: run from RAM
+/// (toram), casper's copy in RAM holds only `casper/*.squashfs` and
+/// `.disk/` (rescue-ram.md, R3b), and bko-holt has no ISO 9660 reader to
+/// look on the stick itself.
+///
+/// The marker doesn't say which menu the image has, so run from RAM a path
+/// of `BOOT_DEFAULTS` or `LR3_PATHS` is taken on the feature alone: on an
+/// image whose menu is older than the path, it would be ignored at boot
+/// (its `BOOT_ALIASES` path would not).
+fn image_reads_boot_env(sys: &Sys, m: &Marker, id: &str) -> Result<(), String> {
+    match sys.read(GRUB_CFG) {
+        Some(menu) => menu_takes(&menu, id),
+        None => marker_says_menu_reads(m),
+    }
+}
+
+/// What to do about each refusal below.
+const NEWER_IMAGE: &str = "write a newer image to the stick (docs/design/boot-menu.md)";
+
+/// Whether MENU, the text of `GRUB_CFG`, reads `BOOT_ENV` and takes ID.
+///
+/// It reads the file when a line runs `load_env` on `backotter/boot.env`
+/// (make-img.sh's `BOOT_ENV_CFG`, since f8bba166).  It takes a
+/// `BOOT_ALIASES` path whenever it reads the file, an `LR3_PATHS` one only
+/// with a regexp naming them or the newest (`LR3_PATHS_REGEXP`,
+/// `NEW_PATHS_REGEXP`), and a path of `BOOT_DEFAULTS` only with the newest;
+/// for an older menu the refusal names the `BOOT_ALIASES` path to give
+/// instead.
+fn menu_takes(menu: &str, id: &str) -> Result<(), String> {
+    // autorewritten
+    let mut lines = menu.lines().map(str::trim_start);
+    if !lines.any(|l| l.starts_with("load_env ") && l.contains("/backotter/boot.env")) {
+        return Err(format!(
+            "this stick's boot menu ({GRUB_CFG}) doesn't read {BOOT_ENV}: its image is from before the boot menu could start an entry by itself, so the stick would still wait for a key; {NEWER_IMAGE}"
+        ));
+    }
+    // None: ID is a `BOOT_ALIASES` path itself (`parse_choice` lets no other
+    // id in), which every menu that reads the file takes.
+    let Some(alias) = alias_of(id) else {
+        return Ok(());
+    };
+    let has_line = |start: &str| menu.lines().any(|l| l.trim_start().starts_with(start));
+    if has_line(NEW_PATHS_REGEXP) {
+        return Ok(());
+    }
+    if !has_line(LR3_PATHS_REGEXP) {
+        return Err(format!(
+            "this stick's boot menu ({GRUB_CFG}) is from before Other Options and doesn't know {id}, so the stick would still wait for a key; give its path in that menu, {alias}, or {NEWER_IMAGE}"
+        ));
+    }
+    if LR3_PATHS.contains(&id) {
+        return Ok(());
+    }
+    Err(format!(
+        "this stick's boot menu ({GRUB_CFG}) has Advanced inside Other Options and doesn't know {id}, so the stick would still wait for a key; give {alias}, which every menu that reads {BOOT_ENV} takes, or {NEWER_IMAGE}"
+    ))
+}
+
+/// Whether M, the image's marker (which `.disk/` keeps in RAM too), says
+/// that its boot menu reads `BOOT_ENV`: `holt_features` lists
+/// `BOOT_FEATURE`.
+///
+/// The marker and the menu come from the same image build, and the feature
+/// landed (b02dd483) minutes after the menu began to read the file, so an
+/// image whose bko-holt lists it has a menu that reads it.  A marker that
+/// names no features is from before both.  Neither the image's version nor
+/// its build date says it as well: a version or date says when, not what
+/// the menu holds.
+fn marker_says_menu_reads(m: &Marker) -> Result<(), String> {
+    // autorewritten
+    match &m.holt_features {
+        Some(features) if features.iter().any(|f| f == BOOT_FEATURE) => Ok(()),
+        Some(_) => Err(format!(
+            "this stick's image doesn't list {BOOT_FEATURE} among its bko-holt's features (its marker), so its boot menu is from before it read {BOOT_ENV} and the stick would still wait for a key; {NEWER_IMAGE}"
+        )),
+        None => Err(format!(
+            "this stick's image is from before images named their bko-holt's features (its marker names none), and so from before its boot menu read {BOOT_ENV}: the stick would still wait for a key; {NEWER_IMAGE}"
+        )),
+    }
+}
+
 /// A refusal: its code, exit status and line.
 pub type Refusal = (ErrorCode, u8, String);
 
@@ -289,122 +419,6 @@ fn failed(line: String) -> Refusal {
         1,
         format!("bko-holt stick --boot-default: {line}"),
     )
-}
-
-/// The Linux stick's partition LOC is the image's config partition: the
-/// marker M's size, FAT serial and label, and `backotter/` on it, read off
-/// its device as `stick --json` reads it.
-fn check_partition(sys: &Sys, m: &Marker, loc: &Located) -> Result<(), NotOk> {
-    let (src, start) = loc.open(sys, None).ok_or_else(|| {
-        not_ok(
-            "unreadable",
-            format!("{} can't be opened for reading", loc.disk.path),
-        )
-    })?;
-    let part = OffsetSource {
-        inner: &src,
-        start,
-        len: loc.size,
-    };
-    let want = m.sectors.saturating_mul(512);
-    if loc.size != want {
-        return Err(not_ok(
-            "damaged",
-            format!(
-                "partition {} of {} is {} bytes, and the image made it {want}: the stick was repartitioned after it was written",
-                m.number, loc.node, loc.size
-            ),
-        ));
-    }
-    let vol = Volume::open(&part).map_err(|e| not_ok("damaged", format!("partition {} of {} isn't a FAT file system this can read ({e}): reformatted, or damaged", m.number, loc.node)))?;
-    check_identity(&vol, m).map_err(|e| {
-        not_ok(
-            "damaged",
-            format!(
-                "partition {} of {}: {e}: it was reformatted after the stick was written",
-                m.number, loc.node
-            ),
-        )
-    })?;
-    match vol.find(DIR) {
-        Ok(Some(e)) if e.dir => Ok(()),
-        Ok(_) => Err(not_ok(
-            "damaged",
-            format!("partition {} of {} has no {DIR}/", m.number, loc.node),
-        )),
-        Err(e) => Err(not_ok("damaged", format!("{DIR}/ can't be read: {e}"))),
-    }
-}
-
-/// Whether the image of the stick whose marker is M has a boot menu that
-/// reads `BOOT_ENV` and takes ID there, or why not (the refusal's words).
-///
-/// The signal, in this order:
-///   1. The menu itself, `GRUB_CFG`, when /cdrom has it: it reads the file
-///      when a line runs `load_env` on `backotter/boot.env` (make-img.sh's
-///      `BOOT_ENV_CFG`, since f8bba166).  This is the proof: it is what
-///      GRUB runs, whatever bko-holt the image carries; the marker only
-///      says which bko-holt that is, so it is the second-best word.  It
-///      takes a `BOOT_ALIASES` path whenever it reads the file, an
-///      `LR3_PATHS` one only with a regexp naming them or the newest
-///      (`LR3_PATHS_REGEXP`, `NEW_PATHS_REGEXP`), and a path of
-///      `BOOT_DEFAULTS` only with the newest; for an older menu the
-///      refusal names the `BOOT_ALIASES` path to give instead.
-///   2. When /cdrom has no menu: run from RAM (toram), casper's copy in RAM
-///      holds only `casper/*.squashfs` and `.disk/` (rescue-ram.md, R3b),
-///      and bko-holt has no ISO 9660 reader to look on the stick itself.
-///      Then the marker, which `.disk/` keeps: its `holt_features` must
-///      list `BOOT_FEATURE`.  The marker and the menu come from the same
-///      image build, and the feature landed (b02dd483) minutes after the
-///      menu began to read the file, so an image whose bko-holt lists it
-///      has a menu that reads it.  A marker that names no features is from
-///      before both.  Neither the image's version nor its build date says
-///      it as well: a version or date says when, not what the menu holds.
-///      No marker says which menu the image has either, so run from RAM a
-///      path of `BOOT_DEFAULTS` or `LR3_PATHS` is taken on the feature
-///      alone: on an image whose menu is older than the path, it would be
-///      ignored at boot (its `BOOT_ALIASES` path would not).
-fn image_reads_boot_env(sys: &Sys, m: &Marker, id: &str) -> Result<(), String> {
-    let newer = "write a newer image to the stick (docs/design/boot-menu.md)";
-    if let Some(cfg) = sys.read(GRUB_CFG) {
-        let reads = cfg.lines().any(|l| {
-            let l = l.trim_start();
-            l.starts_with("load_env ") && l.contains("/backotter/boot.env")
-        });
-        if !reads {
-            return Err(format!(
-                "this stick's boot menu ({GRUB_CFG}) doesn't read {BOOT_ENV}: its image is from before the boot menu could start an entry by itself, so the stick would still wait for a key; {newer}"
-            ));
-        }
-        let has = |p: &str| cfg.lines().any(|l| l.trim_start().starts_with(p));
-        let takes_new = has(NEW_PATHS_REGEXP);
-        let takes_lr3 = takes_new || has(LR3_PATHS_REGEXP);
-        let taken = if BOOT_DEFAULTS.contains(&id) {
-            takes_new
-        } else if LR3_PATHS.contains(&id) {
-            takes_lr3
-        } else {
-            true
-        };
-        return match alias_of(id) {
-            Some(old) if !taken && !takes_lr3 => Err(format!(
-                "this stick's boot menu ({GRUB_CFG}) is from before Other Options and doesn't know {id}, so the stick would still wait for a key; give its path in that menu, {old}, or {newer}"
-            )),
-            Some(old) if !taken => Err(format!(
-                "this stick's boot menu ({GRUB_CFG}) has Advanced inside Other Options and doesn't know {id}, so the stick would still wait for a key; give {old}, which every menu that reads {BOOT_ENV} takes, or {newer}"
-            )),
-            _ => Ok(()),
-        };
-    }
-    match &m.holt_features {
-        Some(f) if f.iter().any(|x| x == BOOT_FEATURE) => Ok(()),
-        Some(_) => Err(format!(
-            "this stick's image doesn't list {BOOT_FEATURE} among its bko-holt's features (its marker), so its boot menu is from before it read {BOOT_ENV} and the stick would still wait for a key; {newer}"
-        )),
-        None => Err(format!(
-            "this stick's image is from before images named their bko-holt's features (its marker names none), and so from before its boot menu read {BOOT_ENV}: the stick would still wait for a key; {newer}"
-        )),
-    }
 }
 
 /// The directory the partition is mounted at, under `RUN_DIR`.

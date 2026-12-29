@@ -183,22 +183,28 @@ pub fn archiver_repo(
     (repo.to_string(), Vec::new())
 }
 
-/// The ssh masters of one archiver run.  opendal's sftp service logs in
-/// through the `openssh` crate, which starts `ssh -M -f -N -o
-/// ControlPersist=yes` with its control socket in
-/// `$XDG_STATE_HOME/.ssh-connectionXXXXXX/master` (else
-/// `~/.local/state`): the master daemonizes, out of the archiver's process
-/// group, and only the session's drop (`ssh -O exit`) ends it.  An archiver
-/// that is killed (a dump over its cap, a stop, a panic's SIGKILL) or that
-/// exits without that drop leaves it logged in to the server for good.
+/// The ssh masters of one archiver run, in a directory of their own.
+///
+/// opendal's sftp service logs in through the `openssh` crate, which starts
+/// `ssh -M -f -N -o ControlPersist=yes` with its control socket in
+/// `$XDG_STATE_HOME/.ssh-connectionXXXXXX/master` (else in
+/// `~/.local/state`).  That master makes itself a daemon, out of the
+/// archiver's process group, and only the end of the session in the
+/// archiver (its drop: `ssh -O exit`) ends it.  An archiver that is killed
+/// (a dump over its cap, a stop, a panic's SIGKILL), or that exits without
+/// that drop, leaves it logged in to the server for good.
 ///
 /// So each run with an sftp repository's variables gets a new private
-/// directory as its `XDG_STATE_HOME` (under the one bko-holt was given,
-/// so bko-rescue's sweep finds it when bko-holt itself is killed; else
-/// `RUN_DIR` as root, the temporary directory otherwise), and when it is
-/// done, however it ended, each master's socket in it gets `ssh -O exit`
-/// and the directory goes.  The variable is set on the process only, not
-/// in the step's `env`: a path new each run would change the plan.
+/// directory as its `XDG_STATE_HOME`.  When the run is done, however it
+/// ended, each master's socket in there gets `ssh -O exit`, and the
+/// directory goes.
+///
+/// The directory is made under the `XDG_STATE_HOME` bko-holt was given, so
+/// that bko-rescue's sweep finds it when bko-holt itself is killed; without
+/// one, in `RUN_DIR` as root, else in the temporary directory.
+///
+/// The variable is set on the process only, not in the step's `env`: a path
+/// new each run would change the plan.
 pub struct Masters {
     dir: Option<std::path::PathBuf>,
 }
@@ -211,41 +217,47 @@ const EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Masters {
     /// For a run with ENV: a directory when ENV is an sftp repository's
-    /// (`OPENDAL_ENDPOINT` in it), else none.
+    /// (`OPENDAL_ENDPOINT` is in it), else none.  A relative
+    /// `XDG_STATE_HOME` counts as none given.
     pub fn for_env(env: &[(String, String)]) -> Masters {
-        if !env.iter().any(|(k, _)| k == "OPENDAL_ENDPOINT") {
+        // autorewritten
+        if !env.iter().any(|(name, _)| name == "OPENDAL_ENDPOINT") {
             return Masters { dir: None };
         }
-        let base = std::env::var_os(STATE_VAR)
-            .map(std::path::PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| {
-                if crate::sys::euid() == 0 {
-                    std::path::PathBuf::from(crate::load::RUN_DIR)
-                } else {
-                    std::env::temp_dir()
-                }
-            });
+        let given = std::env::var_os(STATE_VAR).map(std::path::PathBuf::from);
+        let base = match given {
+            Some(dir) if dir.is_absolute() => dir,
+            _ if crate::sys::euid() == 0 => crate::load::RUN_DIR.into(),
+            _ => std::env::temp_dir(),
+        };
         Masters::in_base(&base)
     }
 
-    /// A new directory 0700 in BASE (made too, 0700, when missing); none
-    /// when it can't be made (the run goes on as before).
+    /// With a new directory, mode 0700, in BASE (which is made too, 0700,
+    /// when missing).  Without one when it can't be made: the run goes on.
     fn in_base(base: &std::path::Path) -> Masters {
+        // autorewritten
         use std::os::unix::fs::DirBuilderExt;
         use std::sync::atomic::{AtomicU32, Ordering};
-        static N: AtomicU32 = AtomicU32::new(0);
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        const TRIES: u32 = 100;
+
+        let mut private = std::fs::DirBuilder::new();
+        private.mode(0o700).recursive(true);
         if !base.is_dir() {
-            let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(base);
+            // A failure shows below, where the directory in it fails too.
+            let _ = private.create(base);
         }
-        let pid = std::process::id();
-        for _ in 0..100 {
-            let n = N.fetch_add(1, Ordering::Relaxed);
-            // Short: the socket's path, with ssh's own suffix while it
-            // binds, must fit in a sockaddr_un's 108 bytes.
-            let d = base.join(format!("h{pid}.{n}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&d) {
-                Ok(()) => return Masters { dir: Some(d) },
+        // From here a directory that is there already is an error.
+        private.recursive(false);
+        // A name may be taken: left by a killed bko-holt that had this pid.
+        for _ in 0..TRIES {
+            // Short: the socket's path, with the suffix ssh itself adds
+            // while it binds, must fit in a sockaddr_un's 108 bytes.
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("h{}.{n}", std::process::id()));
+            match private.create(&dir) {
+                Ok(()) => return Masters { dir: Some(dir) },
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => break,
             }
@@ -258,83 +270,93 @@ impl Masters {
         self.dir.as_deref()
     }
 
-    /// COMMAND given the directory as `STATE_VAR`, if there is one.
+    /// Gives COMMAND the directory as `STATE_VAR`, if there is one.
     pub fn set(&self, command: &mut std::process::Command) {
-        if let Some(d) = &self.dir {
-            command.env(STATE_VAR, d);
+        if let Some(dir) = &self.dir {
+            command.env(STATE_VAR, dir);
         }
     }
 }
 
 impl Drop for Masters {
     fn drop(&mut self) {
-        if let Some(d) = self.dir.take() {
-            if let Some(ssh) = ssh_program() {
-                end_masters(&d, &ssh);
-            }
-            let _ = std::fs::remove_dir_all(&d);
+        let Some(dir) = &self.dir else { return };
+        if let Some(ssh) = ssh_program() {
+            end_masters(dir, &ssh);
         }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
 /// The ssh the archiver ran: the first on PATH, else in `SYSTEM_PATH`.
+/// Only absolute directories count.
 fn ssh_program() -> Option<std::path::PathBuf> {
     let path = std::env::var("PATH").unwrap_or_default();
     path.split(':')
         .chain(crate::sys::SYSTEM_PATH.split(':'))
-        .filter(|d| d.starts_with('/'))
-        .map(|d| std::path::Path::new(d).join("ssh"))
-        .find(|p| p.is_file())
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| std::path::Path::new(dir).join("ssh"))
+        .find(|ssh| ssh.is_file())
 }
 
-/// The masters' sockets in DIR: each `master` socket in a
-/// `.ssh-connection*` directory, at most three levels down, links never
-/// followed.
+/// The masters' sockets in DIR, sorted: each socket named `master` in a
+/// `.ssh-connection*` directory.  Those directories are looked for at most
+/// three levels down (a nested bko-holt has its own directory in DIR), and
+/// not inside one another.  Links are never followed.
 pub fn master_sockets(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    // autorewritten
     use std::os::unix::fs::FileTypeExt;
-    fn walk(d: &std::path::Path, depth: u32, out: &mut Vec<std::path::PathBuf>) {
-        let Ok(rd) = std::fs::read_dir(d) else { return };
-        for e in rd.flatten() {
-            let Ok(t) = e.file_type() else { continue };
-            if !t.is_dir() {
+    const LEVELS: usize = 3;
+
+    let mut sockets = Vec::new();
+    let mut level = vec![dir.to_path_buf()];
+    for _ in 0..LEVELS {
+        let mut next_level = Vec::new();
+        for dir in level {
+            let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
-            }
-            let p = e.path();
-            if e.file_name().to_string_lossy().starts_with(".ssh-connection") {
-                let m = p.join("master");
-                if std::fs::symlink_metadata(&m).is_ok_and(|x| x.file_type().is_socket()) {
-                    out.push(m);
+            };
+            for entry in entries.flatten() {
+                // The entry's own type: a link to a directory isn't one.
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
                 }
-            } else if depth > 1 {
-                walk(&p, depth - 1, out);
+                let name = entry.file_name();
+                if !name.to_string_lossy().starts_with(".ssh-connection") {
+                    next_level.push(entry.path());
+                    continue;
+                }
+                let master = entry.path().join("master");
+                if std::fs::symlink_metadata(&master).is_ok_and(|m| m.file_type().is_socket()) {
+                    sockets.push(master);
+                }
             }
         }
+        level = next_level;
     }
-    let mut out = Vec::new();
-    walk(dir, 3, &mut out);
-    out.sort();
-    out
+    sockets.sort();
+    sockets
 }
 
-/// `SSH -S SOCKET -O exit` for each master's socket in DIR, each given
-/// `EXIT_WAIT`.
+/// Runs `SSH -S SOCKET -O exit` for each master's socket in DIR, one after
+/// the other; one that takes `EXIT_WAIT` is killed.
 pub fn end_masters(dir: &std::path::Path, ssh: &std::path::Path) {
+    // autorewritten
     use std::process::{Command, Stdio};
-    for s in master_sockets(dir) {
-        let Ok(mut child) = Command::new(ssh)
+    for socket in master_sockets(dir) {
+        let spawned = Command::new(ssh)
             .arg("-S")
-            .arg(&s)
+            .arg(&socket)
+            // ssh wants a host name; with -S it isn't used.
             .args(["-O", "exit", "bko-master"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-        else {
-            continue;
-        };
-        let t0 = std::time::Instant::now();
+            .spawn();
+        let Ok(mut child) = spawned else { continue };
+        let started = std::time::Instant::now();
         while matches!(child.try_wait(), Ok(None)) {
-            if t0.elapsed() >= EXIT_WAIT {
+            if started.elapsed() >= EXIT_WAIT {
                 let _ = child.kill();
                 let _ = child.wait();
                 break;

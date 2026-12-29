@@ -165,47 +165,49 @@ fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
     std::fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
-fn read_trim(p: &Path) -> Option<String> {
-    std::fs::read_to_string(p)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-fn disk(sys: &Sys, name: &str, serials: Vec<String>) -> Disk {
-    let b = sys.p(&format!("/sys/block/{name}"));
-    let dev = b.join("device");
-    let mut serials = serials.into_iter();
-    Disk {
-        removable: read_trim(&b.join("removable")).as_deref() == Some("1"),
-        usb: std::fs::canonicalize(&b).is_ok_and(|p| p.to_string_lossy().contains("/usb")),
-        sd: name.starts_with("mmcblk") && read_trim(&dev.join("type")).as_deref() == Some("SD"),
-        model: read_trim(&dev.join("model")),
-        serial: serials.next(),
-        other_serials: serials.collect(),
-        size_bytes: read_trim(&b.join("size"))
-            .and_then(|s| s.parse::<u64>().ok())
-            .map_or(0, |s| s.saturating_mul(512)),
-    }
-}
-
 /// The disks USED, and every other whole disk with a `device` (one that no
 /// link or mount leads to may still be one the system needs: a PV of its
 /// volume group), with the serials bko-holt's `--only-disk` takes each by.
 fn disks(sys: &Sys, mut used: BTreeSet<String>) -> BTreeMap<String, Disk> {
+    // autorewritten
     let mut serials: BTreeMap<_, _> = bko_holt::report::whole_disks(sys).into_iter().collect();
-    used.extend(
-        serials
-            .keys()
-            .filter(|d| sys.exists(&format!("/sys/block/{d}/device")))
-            .cloned(),
-    );
+    let real = |d: &&String| sys.exists(&format!("/sys/block/{d}/device"));
+    used.extend(serials.keys().filter(real).cloned());
     used.into_iter()
-        .map(|d| {
-            let x = disk(sys, &d, serials.remove(&d).unwrap_or_default());
-            (d, x)
+        .map(|name| {
+            let disk = disk(sys, &name, serials.remove(&name).unwrap_or_default());
+            (name, disk)
         })
         .collect()
+}
+
+/// Whole disk NAME, as sysfs describes it.  The first of SERIALS is the one
+/// shown.
+fn disk(sys: &Sys, name: &str, serials: Vec<String>) -> Disk {
+    // autorewritten
+    let dir = sys.p(&format!("/sys/block/{name}"));
+    let attr = |file: &str| read_trim(&dir.join(file));
+    let sectors = attr("size").and_then(|s| s.parse::<u64>().ok());
+    let mut serials = serials.into_iter();
+    Disk {
+        removable: attr("removable").as_deref() == Some("1"),
+        // The real folder's path goes through the USB port's.
+        usb: std::fs::canonicalize(&dir).is_ok_and(|p| p.to_string_lossy().contains("/usb")),
+        // An eMMC is an mmcblk too, of type MMC.
+        sd: name.starts_with("mmcblk") && attr("device/type").as_deref() == Some("SD"),
+        model: attr("device/model"),
+        serial: serials.next(),
+        other_serials: serials.collect(),
+        // sysfs counts in 512 bytes, whatever the disk's own sectors are.
+        size_bytes: sectors.unwrap_or(0).saturating_mul(512),
+    }
+}
+
+/// File P's text, trimmed; None when nothing is left or it can't be read.
+fn read_trim(p: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(p).ok()?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// `zpool list -vHP`'s vdev paths by pool.

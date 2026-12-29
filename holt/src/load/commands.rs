@@ -3118,8 +3118,11 @@ pub(crate) const GRUB_KEEP_FALLBACK: &str = "case \"$(\"$1\" --help 2>&1)\" in *
 /// which grub-install just wrote for MX or antiX, where the menu that it leads
 /// to isn't restored (`Builder::gazelle_stub`; docs/design/mx.md).  Run as
 /// `sh -c GRUB_DEBIAN_STUB sh ESP ID [UUID DEVICE]...`: the ESP here, their
-/// directory, and each filesystem or closed LUKS container that load made with
-/// nothing in it, by its UUID and its device here.
+/// directory, and each filesystem that load made with nothing in it, by its
+/// UUID and its device here; so too each LUKS container that was closed when the
+/// dump was made, but with `-` for its device: load makes nothing in it, so one
+/// that has its header still is the old one, maybe with all that was in it (on
+/// an LV, which comes back at the same extents on the source's own disk).
 ///
 /// It goes by the restored file.  Only one with nothing but what grub-install
 /// writes is understood: `cryptomount -u`, `search` by a UUID in the usual
@@ -3210,7 +3213,7 @@ for y in $all; do
   for d in $on; do
     if made "$x" "$d" "$@"; then continue; fi
     if [ "$x" != "$y" ] && opened "$d"; then continue; fi
-    [ -z "$empty" ] || left "it leads to $x, which is on $d, and not only in what load made empty (is the source's old disk still attached?)"
+    [ -z "$empty" ] || left "it leads to $x, which is on $d, and not only in what load made empty (is the source's old disk still attached, or is it an old container that the restore didn't clear?)"
     echo "EFI/debian/grub.cfg leads to $x, which is on $d: left as restored"
     exit 0
   done
@@ -17380,21 +17383,14 @@ impl Builder<'_> {
         let mut args = vec![format!("{t}{esp}"), id.to_string()];
         for (n, c) in self.leaves() {
             let ty = s(&c, "type").unwrap_or_default();
-            let filled = match ty.as_str() {
-                "crypto_LUKS" => self
-                    .layout
-                    .arr(&["storage", "dm_devices"])
-                    .iter()
-                    .filter_map(|d| s(d, "name"))
-                    .any(|d| self.sits_on(&d, &n, 0)),
-                ty => MADE_BY_ASSEMBLE.contains(&ty) || self.has_files(&n, &c),
-            };
-            if filled || self.is_raw_volume(&n) {
+            let closed = self.is_closed_luks(&n, &c);
+            let filled = MADE_BY_ASSEMBLE.contains(&ty.as_str()) || self.has_files(&n, &c);
+            if filled && !closed || self.is_raw_volume(&n) {
                 continue;
             }
             let uuid = s(&c, "uuid").map(|u| u.to_ascii_lowercase());
             if let (Some(u), Some(dev)) = (uuid.filter(|u| is_plain_uuid(u)), self.names.dev(&n)) {
-                args.extend([u, dev]);
+                args.extend([u, if closed { "-".into() } else { dev }]);
             }
         }
         // DECISION(mx-debian-grub-cfg): on an ESP that MX or antiX shares, EFI/debian/grub.cfg is made
@@ -17406,6 +17402,28 @@ impl Builder<'_> {
                 .warns()
                 .may_lack(&["blkid", "pvs", "lvs"]),
         )
+    }
+
+    /// Whether C on the source device N is a LUKS container that nothing was
+    /// open on when the dump was made: load makes nothing in it.
+    fn is_closed_luks(&self, n: &str, c: &Value) -> bool {
+        let dms = self.layout.arr(&["storage", "dm_devices"]).iter();
+        s(c, "type").as_deref() == Some("crypto_LUKS")
+            && !dms
+                .filter_map(|d| s(d, "name"))
+                .any(|d| self.sits_on(&d, n, 0))
+    }
+
+    /// Whether the source had an `is_closed_luks` on a volume or an array, whose
+    /// start the partition stage doesn't zero as a partition's: on the source's
+    /// own disk it may be there whole after the restore.
+    fn closed_luks_may_stay(&self) -> bool {
+        self.leaves().iter().any(|(n, c)| {
+            let on_disk = |d: &Disk| d.name == *n || d.parts.iter().any(|p| p.name == *n);
+            self.is_closed_luks(n, c)
+                && !self.is_raw_volume(n)
+                && !self.layout.disks.iter().any(on_disk)
+        })
     }
 
     /// Whether `gazelle_stub`'s step for ID corrects EFI/debian/grub.cfg by
@@ -17427,8 +17445,13 @@ impl Builder<'_> {
     /// The note for `stub_corrected`.
     fn gazelle_stub_note(&self, id: &str) -> Option<String> {
         let why = self.stub_corrected(id)?;
+        let kept = if self.closed_luks_may_stay() {
+            ". It also stays, with that warning, if it leads into a LUKS container that was closed when the dump was made and that is still on its volume or array here"
+        } else {
+            ""
+        };
         Some(format!(
-            "EFI/debian/grub.cfg: {why}. After grub-install it gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, so that a GRUB that reads it starts this system; not if another disk of the machine has that filesystem then, such as the source's old disk, still attached: the file then stays as restored, and, where load made that filesystem empty here, a warning gives the command that corrects it. Everything else in EFI/debian stays as restored",
+            "EFI/debian/grub.cfg: {why}. After grub-install it gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, so that a GRUB that reads it starts this system; not if another disk of the machine has that filesystem then, such as the source's old disk, still attached: the file then stays as restored, and, where load made that filesystem empty here, a warning gives the command that corrects it{kept}. Everything else in EFI/debian stays as restored",
             gazelle_called(self.gazelle()?)
         ))
     }

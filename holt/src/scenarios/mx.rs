@@ -1421,14 +1421,13 @@ fn debians_file_is_corrected_only_where_its_debian_is_gone() {
     ] {
         Esp::new(&file, &[]).corrects();
     }
-    // Load made it, or the container that it is in, with nothing in it.
-    let mut e = Esp::new(&stub(GONE), &[LUKS, "/dev/vda4", GONE, "/dev/vda3"]);
+    // Load made it with nothing in it.
+    let mut e = Esp::new(&stub(GONE), &[LUKS, "-", GONE, "/dev/vda3"]);
     e.disks.push((GONE, "/dev/vda3", "ext4", false));
     e.corrects();
+    // A container that was closed is gone with its partition's start.
     let locked = format!("cryptomount -u {luks}\n{}", stub(GONE));
-    let mut e = Esp::new(&locked, &[LUKS, "/dev/vda4"]);
-    e.disks.push((LUKS, "/dev/vda4", "crypto_LUKS", false));
-    e.corrects();
+    Esp::new(&locked, &[LUKS, "-"]).corrects();
     // Volumes and arrays that are open hide nothing.
     let mut e = Esp::new(&stub(GONE), &[]);
     e.disks.extend([
@@ -1443,7 +1442,7 @@ fn debians_file_is_corrected_only_where_its_debian_is_gone() {
     Esp::new(&(stub(ROOT) + "\n"), &[]).leaves_all(true, "which is on /dev/vda2: left as restored");
     let mut e = Esp::new(&stub(GONE), &[GONE, "/dev/vda3"]);
     e.disks.push((GONE, "/dev/sdb2", "ext4", false));
-    let mut other = Esp::new(&stub(GONE), &[LUKS, "/dev/vda4"]);
+    let mut other = Esp::new(&stub(GONE), &[LUKS, "-"]);
     other.disks.clone_from(&e.disks);
     other.leaves_all(true, "which is on /dev/sdb2: left as restored");
     // (The source's old disk, still attached: said, with the command, since
@@ -1592,6 +1591,58 @@ fn an_open_luks_container_holds_nothing_back() {
         false,
         "which is on /dev/sdb3, and not only in what load made empty",
     );
+}
+
+/// Debian's /boot in a container that was closed: load makes nothing in it, so
+/// the step isn't told that it is empty.  On a partition the restore erases its
+/// header, and the file is corrected.  On an array, as on an LVM volume, a
+/// restore onto the source's own disk can leave it whole, with that Debian: the
+/// file stays then, and the plan says so.
+#[test]
+fn a_debian_in_a_closed_luks_container_may_still_be_there() {
+    let luks = format!(
+        r#"{{"type": "crypto_LUKS", "usage": "crypto", "uuid": "{LUKS}", "label": null, "version": "2", "segments": {{"0": {{"offset": "16777216", "size": "dynamic"}}}}}}"#
+    );
+    let json = |x: &str| crate::json::parse(x).unwrap();
+    for os in [Mx, Antix] {
+        let t = machine_on(os, Some(GONE));
+        debians_loaders(&t, "debian", GONE, OTHER);
+        t.file("/boot/efi/EFI/debian/grub.cfg", in_luks());
+        with_entries(&t, os, &[1, 2], 1);
+        let mut v = dump(&t);
+        let at = ["storage", "disks", "0", "partitions", "2", "content"];
+        for on_array in [false, true] {
+            if on_array {
+                *v.at_mut(&at).unwrap() = json(
+                    r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "bc000000-0000-4000-8000-000000000003", "label": "mx:0", "version": "1.2", "metadata": "1.2", "level": "raid1", "raid_disks": 1, "device_number": 0}"#,
+                );
+                let md = format!(
+                    r#"[{{"name": "md0", "kind": "md", "size_bytes": 15728640, "slaves": ["vda3"], "partitions": [], "content": {luks}, "md": {{"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "chunk_size": 0, "layout": "0", "uuid": "bc000000:00004000:80000000:00000003", "name": "mx:0", "devname": "0", "members": [{{"device": "vda3", "slot": "0", "state": "in_sync"}}]}}}}]"#
+                );
+                set_at(&mut v, &["storage", "md_arrays"], json(&md));
+            } else {
+                *v.at_mut(&at).unwrap() = json(&luks);
+            }
+            assert_eq!(stub_args(&v, &[]).unwrap()[2..], [LUKS, "-"], "{on_array}");
+            let notes = plan_of(&v, &[]).notes;
+            let note = notes
+                .iter()
+                .find(|n| n.starts_with("EFI/debian/grub.cfg: "));
+            let says = "still on its volume or array here";
+            assert_eq!(note.unwrap().contains(says), on_array, "{notes:?}");
+        }
+    }
+    let mut e = Esp::new(&in_luks(), &[LUKS, "-"]);
+    e.corrects();
+    for at in ["/dev/md0", "/dev/dm-1", "/dev/vda3"] {
+        let mut e = Esp::new(&in_luks(), &[LUKS, "-"]);
+        e.disks.push((LUKS, at, "crypto_LUKS", false));
+        e.leaves_all(false, "an old container that the restore didn't clear?");
+    }
+    // Open, it hides nothing.
+    e.write("debian/grub.cfg", &in_luks());
+    e.disks.push((LUKS, "/dev/md0", "crypto_LUKS", true));
+    e.corrects();
 }
 
 /// The step where a file isn't what it should be, or a tool isn't there: it

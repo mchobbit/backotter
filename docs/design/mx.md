@@ -489,8 +489,8 @@ the machine then, and says what it did.
 | leads to a filesystem that is on no disk of the machine | replaces the content |
 | leads to one that load made empty, because it wasn't mounted when the dump was made | replaces the content: the usual dual boot on one disk |
 | leads to a filesystem that is restored, or is on another disk of the machine | leaves it byte for byte |
-| names a closed LUKS container (`cryptomount -u`) that load made empty | replaces the content |
-| names any other closed LUKS container that is on a disk | leaves it byte for byte |
+| names a LUKS container (`cryptomount -u`) that was closed when the dump was made, and whose header the restore erased: any on a partition or a disk | replaces the content |
+| names a closed LUKS container that is on a disk of the machine. That can be the old one: on an LVM volume or an array, a restore onto the source's own disk can leave it whole | leaves it byte for byte; with a warning if the dump has it |
 | leads to a filesystem that load made empty and that is on another disk too: the source's old disk, still attached | leaves it, with a warning that gives the command to run if that disk goes |
 | holds anything but the lines that `grub-install` writes, or names no UUID, or one of a ZFS pool or a FAT | leaves it, with a warning |
 | isn't there | makes nothing |
@@ -521,8 +521,25 @@ What the step can't see:
 - **A closed LUKS container is recognised only by a `cryptomount` line.** If the file has
   none, and the filesystem that it names is in a closed container, it is replaced.
   `grub-install` writes that line whenever `/boot` is encrypted.
+- **"Restored" is said of a filesystem, not of the Debian in it.** The file stays, although
+  the menu is lost, if the Debian's filesystem was mounted when the dump was made but its
+  files aren't in the backup: another mount hid it, `bko-backup` left it out, or the
+  Debian is in a btrfs subvolume that was mounted nowhere, beside one that was. The plan
+  names those losses in notes or questions of their own.
+- **What you do by hand before the boot stage.** The step takes a filesystem that was mounted
+  nowhere at the dump for an empty one. If you put that Debian back into it yourself, or
+  kept it because you didn't let load make that filesystem, the file is replaced all the
+  same. Copy it back from the backup, or run that Debian's `grub-install`.
 - **Only `EFI/debian` on the ESP that `grub-install` writes to is corrected**, never one on a
   second ESP.
+
+How it goes with the question about an only copy (`only_copy`, only-copy-rule.md):
+
+- In a restore onto the source's own disk, load refuses the whole plan before it erases
+  a Debian that no backup has. It never keeps or skips that filesystem alone. With
+  `--accept-empty` it makes it empty, and then the step corrects the file.
+- On a disk left out with `--leave-out-disk`, where load takes that, the Debian stays, and so
+  does the file.
 
 What load promises:
 
@@ -614,6 +631,24 @@ with 63b019f13. The step is in the same plans, with the same arguments. No other
 differs. The notes differ in 9,962 plans (7,548 of MX, 2,414 of antiX, all beside another
 system), by the longer note. Four unit tests fail with the script and note from before.
 
+Then `main` was merged (11989e42c, with the refusals for an only copy), and `main` was
+compared with the merged branch:
+
+| Plans | Number | With the step | Commands differ |
+|---|---|---|---|
+| MX beside another system | 58,266 | 22,644 | 22,724 |
+| antiX beside another system | 28,665 | 7,242 | 7,268 |
+| A lone MX or antiX | 4,329 | 0 | 0 |
+| VitruvianOS, Debian and five other systems | 243,360 | 0 | 0 |
+
+- The step is in as many plans as before the merge. The last two rows' notes don't differ
+  either.
+- Of the plans that the unit tests make, 16,338 could be paired. None differs. The
+  new MX tests' own plans have no pair in `main`.
+- One rule of the step changed: a LUKS container that was closed when the dump was made, and
+  that is still there after the restore, now holds the file back. Before, the step took it
+  for an empty one. No made-up ESP has such a container; a unit test does.
+
 ### Known limits
 
 - MX's own GRUB in `EFI/debian` (above) isn't renewed. With `--reformat` the restored
@@ -630,8 +665,6 @@ system), by the longer note. Four unit tests fail with the script and note from 
   isn't shared, as before.
 - If a boot entry names `EFI/MX` but the dump lists no loader there, GRUB goes there, as
   before, and `EFI/debian/grub.cfg` stays as the backup has it.
-- If you restore the other Debian by hand between two runs of the boot stage, onto the empty
-  filesystem that load made, the second run still counts it as not restored.
 - If the ESP wasn't mounted when the dump was made, the dump has no list of its files,
   and load does what it did before.
 - No antiX has been installed on UEFI here. Its rules are from its installer's source

@@ -130,24 +130,36 @@ pub(crate) fn run_argv(app: &mut App, argv: &[String]) -> Result<(), String> {
 }
 
 impl App {
-    /// Copy the report `file` into `backotter/reports` on the config
-    /// partition, if the room it leaves allows, then the reports beyond
-    /// the newest REPORTS_KEPT removed: its path there and what went, or
-    /// why not.
+    /// Copy the report FILE into `backotter/reports` on the config
+    /// partition, if the room it leaves allows, then remove the reports
+    /// beyond the newest REPORTS_KEPT (`save_report`): its path there and
+    /// what went, or why it isn't there.
     pub(crate) fn save_to_stick(&mut self, file: &Path) -> Result<(String, Pruned), String> {
-        self.save_in(file, REPORTS, After::Reports)
+        self.save_with(file, REPORTS, |sys, mnt, name| save_report(file, &mnt.join(REPORTS), name, sys.room(mnt)))
     }
 
-    /// Copy `file` into `rel` on the config partition, mounted read-write
-    /// for this only; with `keep`, the restore logs there beyond the newest
-    /// `keep` removed (stick-config.md, "Restore logs"), unless a clock
-    /// looks wrong (holt-json.md's open question 26).  Its path there and
-    /// what went, or why not.
+    /// Copy FILE into REL on the config partition; with KEEP, then remove
+    /// the restore logs there beyond the newest KEEP (stick-config.md,
+    /// "Restore logs"), unless a clock looks wrong (holt-json.md's open
+    /// question 26).  Its path there and what went, or why it isn't there.
     pub(crate) fn save_to_stick_dir(&mut self, file: &Path, rel: &str, keep: Option<usize>) -> Result<(String, Pruned), String> {
-        self.save_in(file, rel, After::Logs(keep))
+        self.save_with(file, rel, |_, mnt, name| {
+            let dir = mnt.join(rel);
+            copy_in(file, &dir, name).map_err(|e| e.to_string())?;
+            Ok(keep.map(|k| super::restore::prune(&dir, k, name)).unwrap_or_default())
+        })
     }
 
-    fn save_in(&mut self, file: &Path, rel: &str, after: After) -> Result<(String, Pruned), String> {
+    /// Run WRITE, which puts FILE into REL, with the config partition
+    /// mounted read-write for this only: it is given the mount point and
+    /// FILE's name.  FILE's path on the partition and what WRITE removed,
+    /// or why it isn't there.  A dry run mounts nothing; nor does a save
+    /// with the stick gone, whose copy waits in RAM (`keep_pending`).
+    fn save_with<W>(&mut self, file: &Path, rel: &str, write: W) -> Result<(String, Pruned), String>
+    where
+        W: FnOnce(&dyn sys::Sys, &Path, &str) -> Result<Pruned, String>,
+    {
+        // autorewritten
         if self.opts.dry_run && !DRY_RUN_TO_STICK {
             return Err(s::REPORT_DRY_RUN.to_string());
         }
@@ -155,103 +167,88 @@ impl App {
             return Err(self.keep_pending(file, rel));
         }
         let dev = self.stick.as_ref().and_then(|st| st.dev.clone()).filter(|d| plain_dev(d)).ok_or("this stick has no BACKOTTER partition here")?;
-        let name = file.file_name().and_then(|n| n.to_str()).ok_or("no name")?.to_string();
+        let name = file.file_name().and_then(|n| n.to_str()).ok_or("no name")?;
         let mnt = self.session.path("mnt");
         sys::own_dir(&mnt, None).map_err(|e| e.to_string())?;
         let (mount, umount) = mount_argv(self.wh.os, &dev, &mnt);
-        let run = run_argv;
-        run(self, &mount)?;
-        let dir = mnt.join(rel);
-        let copied = match after {
-            After::Logs(keep) => copy_in(file, &dir, &name).map_err(|e| e.to_string()).map(|()| match keep {
-                Some(k) => super::restore::prune(&dir, k, &name),
-                None => Pruned::default(),
-            }),
-            After::Reports => {
-                let room = self.sys.room(&mnt);
-                save_report(file, &dir, &name, room)
-            }
-        };
-        let un = run(self, &umount);
+        run_argv(self, &mount)?;
+        // Unmounted however the write went; the write's failure is the one
+        // to tell when both fail.
+        let written = write(&*self.sys, &mnt, name);
+        let unmounted = run_argv(self, &umount);
         let _ = fs::remove_dir(&mnt);
-        let pruned = copied?;
-        un?;
+        let pruned = written?;
+        unmounted?;
         Ok((format!("{rel}/{name}"), pruned))
     }
 
     /// Whether the stick this system was started from is gone, so nothing
-    /// can be saved to it (docs/design/rescue-ram.md, R5c): its config was
-    /// read from the copy made at boot, or, read from the stick when
-    /// bko-rescue started (it starts at boot, the stick in), the stick's
-    /// partition is gone since, on the Linux image that made that copy
-    /// (run from RAM, the stick pulled).  Or, on Linux, the partition now
-    /// at `dev` hasn't the FAT serial and label read off it at start (L4):
-    /// the stick was pulled and another disk took its name, which is
-    /// never written, copy made at boot or not.
+    /// can be saved to it (docs/design/rescue-ram.md, R5c).  Any of:
+    ///
+    /// - Its config was read from the copy made at boot.
+    /// - It was read from the stick when bko-rescue started (it starts at
+    ///   boot, the stick in), and the stick's partition is gone since, on
+    ///   the Linux image that made that copy: run from RAM, the stick
+    ///   pulled.
+    /// - On Linux, copy or not, the partition now at its device isn't the
+    ///   one read at start (L4): the stick was pulled and another disk took
+    ///   its name, which is never written.
     fn stick_gone(&self) -> bool {
-        self.stick.as_ref().is_some_and(|st| {
-            st.from_ram_copy
-                || (self.wh.os == Os::Linux
-                    && st.dev.as_deref().is_some_and(|d| !self.sys.exists(Path::new(d)))
-                    && self.sys.exists(Path::new(sys::RAM_COPY_SOURCE)))
-                || (self.wh.os == Os::Linux && self.stale_dev(st))
-        })
-    }
-
-    /// The partition at ST's `dev` isn't the one read at start: its FAT
-    /// serial or label differ now, or can't be read (`Stick::fat_id`; none
-    /// recorded, nothing to check).  A partition read at start with no
-    /// label is checked by its serial alone.
-    fn stale_dev(&self, st: &super::stick::Stick) -> bool {
-        let (Some(want), Some(d)) = (st.fat_id.as_ref(), st.dev.as_deref()) else { return false };
-        if !self.sys.exists(Path::new(d)) {
-            return false;
+        // autorewritten
+        let Some(st) = &self.stick else { return false };
+        if st.from_ram_copy {
+            return true;
         }
-        !self.sys.fat_id(Path::new(d)).is_some_and(|now| {
-            now.serial.eq_ignore_ascii_case(&want.serial) && (want.labels.is_empty() || want.labels.iter().any(|l| now.has_label(l)))
+        let Some(dev) = st.dev.as_deref().map(Path::new).filter(|_| self.wh.os == Os::Linux) else { return false };
+        if !self.sys.exists(dev) {
+            return self.sys.exists(Path::new(sys::RAM_COPY_SOURCE));
+        }
+        // With no identity read at start (`Stick::fat_id`), nothing to check.
+        st.fat_id.as_ref().is_some_and(|at_start| !self.is_still(dev, at_start))
+    }
+
+    /// Whether the partition at DEV has the FAT serial and a label of
+    /// AT_START, or its serial alone where that has no label.  False when
+    /// it can't be read now.
+    fn is_still(&self, dev: &Path, at_start: &super::pending::FatId) -> bool {
+        self.sys.fat_id(dev).is_some_and(|now| {
+            now.serial.eq_ignore_ascii_case(&at_start.serial) && (at_start.labels.is_empty() || at_start.labels.iter().any(|l| now.has_label(l)))
         })
     }
 
-    /// The stick is gone (`stick_gone`, docs/design/rescue-ram.md, R5c):
-    /// a copy of FILE waits under `pending_base` at REL, as on the
-    /// partition, until the stick is back and the user saves it there
-    /// (pending.rs, L2), or copies it.  Why it isn't on the stick, and
-    /// where it is.
+    /// The stick is gone (`stick_gone`): a copy of FILE waits in RAM until
+    /// the stick is back and the user saves it there (pending.rs, L2), or
+    /// copies it.  Why FILE isn't on the stick, and where the copy is.
     fn keep_pending(&mut self, file: &Path, rel: &str) -> String {
-        let base = self.sys.pending_base();
         // The stick is looked for again before the next screen (pending.rs).
         self.watch.last = None;
-        let kept = (|| -> std::io::Result<PathBuf> {
-            let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| std::io::Error::other("no name"))?;
-            sys::own_dir(&base, None)?;
-            let mut dir = base.clone();
-            for part in rel.split('/') {
-                if part.is_empty() || part == "." || part == ".." {
-                    return Err(std::io::Error::other("not a plain path"));
-                }
-                dir.push(part);
-                sys::own_dir(&dir, None)?;
-            }
-            // One of that name already waiting is kept: this one gets a -N
-            // name beside it (rescue-ram.md, L2), as on the stick.
-            let name = super::pending::free_name(&dir, name).ok_or_else(|| std::io::Error::other("every free name is taken"))?;
-            copy_in(file, &dir, &name)?;
-            Ok(dir.join(name))
-        })();
-        match kept {
-            Ok(p) => s::stick_gone_pending(&p.display().to_string()),
+        match copy_to_pending(file, &self.sys.pending_base(), rel) {
+            Ok(copy) => s::stick_gone_pending(&copy.display().to_string()),
             Err(_) => s::STICK_GONE.to_string(),
         }
     }
 }
 
-/// What a save does after its copy.
-enum After {
-    /// A restore log: the logs beyond the newest N removed.
-    Logs(Option<usize>),
-    /// A bug report: the room checked first, then the reports beyond the
-    /// newest REPORTS_KEPT removed.
-    Reports,
+/// Copy FILE under BASE (`pending_base`) at REL, its folder on the
+/// partition, each folder made ours: the copy's path.
+fn copy_to_pending(file: &Path, base: &Path, rel: &str) -> std::io::Result<PathBuf> {
+    // autorewritten
+    use std::io::Error;
+    let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::other("no name"))?;
+    sys::own_dir(base, None)?;
+    let mut dir = base.to_path_buf();
+    for part in rel.split('/') {
+        if matches!(part, "" | "." | "..") {
+            return Err(Error::other("not a plain path"));
+        }
+        dir.push(part);
+        sys::own_dir(&dir, None)?;
+    }
+    // One of that name already waiting is kept: this one gets a -N name
+    // beside it (rescue-ram.md, L2), as on the stick.
+    let name = super::pending::free_name(&dir, name).ok_or_else(|| Error::other("every free name is taken"))?;
+    copy_in(file, &dir, &name)?;
+    Ok(dir.join(name))
 }
 
 impl App {

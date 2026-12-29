@@ -258,23 +258,30 @@ pub enum RamStep {
     /// Nothing is mounted there: mount a RAM file system (`ramfs_argv`).
     Mount,
     /// Something else is mounted there, or it can't be told: no secret
-    /// goes there (fail closed).
+    /// goes there (fail closed).  Holds the reason.
     Refuse(String),
 }
 
-/// The step for DIR from its device and its parent's (a mount point's
-/// differ from its parent's) and whether bko-rescue's mark is at its root
-/// (a regular file, the directory's owner's).
+/// The step for `dir` from its device and its parent's (a mount point's
+/// differ from its parent's; None when it can't be read) and whether
+/// bko-rescue's mark is at its root (a regular file, the directory's
+/// owner's).
 pub fn ram_step(dir: &Path, dev: Option<u64>, parent_dev: Option<u64>, marked: bool) -> RamStep {
-    match (dev, parent_dev) {
-        (Some(d), Some(p)) if d == p => RamStep::Mount,
-        (Some(_), Some(_)) if marked => RamStep::Ours,
-        (Some(_), Some(_)) => RamStep::Refuse(format!("another file system is mounted on {}, not bko-rescue's own RAM file system", dir.display())),
-        _ => RamStep::Refuse(format!("{} or the directory it is in can't be read", dir.display())),
+    // autorewritten
+    let (Some(dev), Some(parent_dev)) = (dev, parent_dev) else {
+        return RamStep::Refuse(format!("{} or the directory it is in can't be read", dir.display()));
+    };
+    if dev == parent_dev {
+        // Not a mount point, so a mark there says nothing.
+        RamStep::Mount
+    } else if marked {
+        RamStep::Ours
+    } else {
+        RamStep::Refuse(format!("another file system is mounted on {}, not bko-rescue's own RAM file system", dir.display()))
     }
 }
 
-/// `mount`'s arguments for Haiku's RAM file system on DIR.
+/// `mount`'s arguments for Haiku's RAM file system on `dir`.
 pub fn ramfs_argv(dir: &Path) -> Vec<String> {
     vec!["-t".to_string(), "ramfs".to_string(), dir.display().to_string()]
 }

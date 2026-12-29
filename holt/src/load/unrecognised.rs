@@ -286,6 +286,23 @@ fn has_option(e: &Value, any: &[&str]) -> bool {
     s(e, "options").is_some_and(|o| o.split(',').any(|o| any.contains(&o)))
 }
 
+/// What messages call device D, of source name DEV: an LV's `VG/LV`.
+pub(crate) fn called(d: &Value, dev: &str) -> String {
+    match (
+        d.at(&["dm", "vg"]).and_then(Value::as_str),
+        d.at(&["dm", "lv"]).and_then(Value::as_str),
+    ) {
+        (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
+        _ => dev.to_string(),
+    }
+}
+
+/// Whether DEV is an md array of V.
+fn is_array(v: &Value, dev: &str) -> bool {
+    let arrays = arr(v, &["storage", "md_arrays"]);
+    arrays.iter().any(|a| s(a, "name") == Some(dev))
+}
+
 /// Every device of dump or layout V with nothing recognised on it that
 /// fstab, the mounts or the backup sources name.
 pub(crate) fn named(v: &Value) -> Vec<Named> {
@@ -409,18 +426,8 @@ const DATA_TYPES: [&str; 9] = [
     "0x83",
     "0x07",
 ];
-const DATA_LABEL_TYPES: [&str; 3] = ["4.2BSD", "HAMMER2", "ext2fs"];
 
-/// What messages call device D, of source name DEV: an LV's `VG/LV`.
-pub(crate) fn called(d: &Value, dev: &str) -> String {
-    match (
-        d.at(&["dm", "vg"]).and_then(Value::as_str),
-        d.at(&["dm", "lv"]).and_then(Value::as_str),
-    ) {
-        (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
-        _ => dev.to_string(),
-    }
-}
+const DATA_LABEL_TYPES: [&str; 3] = ["4.2BSD", "HAMMER2", "ext2fs"];
 
 /// A partition, LV or md array with nothing recognised on it that nothing
 /// names at all.
@@ -526,12 +533,6 @@ pub(crate) fn unused(v: &Value) -> Vec<Unused> {
         }
     }
     out
-}
-
-/// Whether DEV is an md array of V.
-fn is_array(v: &Value, dev: &str) -> bool {
-    let arrays = arr(v, &["storage", "md_arrays"]);
-    arrays.iter().any(|a| s(a, "name") == Some(dev))
 }
 
 /// Whether DEV is a partition of an md array, which load never makes: its

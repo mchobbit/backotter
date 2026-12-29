@@ -208,11 +208,6 @@ pub(crate) struct Last {
     pub twice: Vec<Twice>,
 }
 
-/// How a note says that a filesystem gets nothing back, and that it gets others'
-/// files.
-const EMPTY: &str = "is made anew, EMPTY";
-const WITHOUT: &str = "is made anew without the files it had";
-
 impl Goes<'_> {
     /// Whether files that go to OTHER go to the same filesystem, or as these to
     /// none.
@@ -228,7 +223,7 @@ impl There {
     /// Where files that the backup has at AT are, if they go to GOES.
     pub(super) fn of(at: &str, goes: &Goes<'_>) -> Self {
         match goes {
-            Goes::On(q, _) if *q == at => Self::On,
+            Goes::On(place, _) if *place == at => Self::On,
             Goes::On(..) => Self::Below,
             Goes::Out | Goes::Nowhere => Self::Out,
         }
@@ -259,12 +254,6 @@ struct View<'l> {
 
 /// Directories, and where each was seen.
 type Dirs<'l> = BTreeMap<Dir, Vec<View<'l>>>;
-
-/// Such a place of one that isn't back, and what of it is.
-struct Astray<'d, 'l> {
-    view: &'d View<'l>,
-    but: Vec<String>,
-}
 
 /// Where the files of a backup go (the module doc).
 pub(super) struct Landing<'v> {
@@ -314,57 +303,55 @@ impl Over {
     }
 }
 
-/// A place below a second mount that may have files which the restore takes from
-/// nowhere else.
-pub(super) struct Only {
-    pub at: String,
-    /// They are stale by nature (`covered::is_stale`).
-    pub is_stale: bool,
-    /// `over_notes` tells of them.
-    pub is_said: bool,
-}
-
-/// Where every system has a memory filesystem, which no dump lists: what a disk has
-/// there is stale, and nothing is said of it.
-const RUN: &str = "/run";
-
 impl<'v> Landing<'v> {
     /// The place that the backup has P from; None: the dump doesn't tell whose
     /// files those are.
     fn place(&self, p: &str) -> Option<(&str, &Place<'v>)> {
-        let (at, place) = nearest(&self.places, p)?;
-        Some((at, place.as_ref().filter(|x| !x.in_doubt)?))
+        match nearest(&self.places, p)? {
+            (at, Some(place)) if !place.in_doubt => Some((at, place)),
+            _ => None,
+        }
     }
 
     /// Whether an older dump leaves open what was seen at P.
     pub(super) fn is_in_doubt(&self, p: &str) -> bool {
-        let place = nearest(&self.places, p).and_then(|(_, x)| x.as_ref());
-        place.is_some_and(|x| x.in_doubt)
+        matches!(nearest(&self.places, p), Some((_, Some(place))) if place.in_doubt)
+    }
+
+    /// The places that show something of the filesystem FS, in doubt or not.
+    fn places_of(&self, fs: &str) -> impl Iterator<Item = (&String, &Place<'v>)> {
+        let its = self.of.get(fs).into_iter().flatten();
+        its.filter_map(|at| Some((at, self.places.get(at)?.as_ref()?)))
     }
 
     /// What was mounted at P, one of `View`'s places.
     fn mount_at(&self, p: &str) -> &Value {
-        let place = self.places.get(p).and_then(Option::as_ref);
-        place.map_or(&Value::Null, |x| &*x.mount)
+        match self.places.get(p) {
+            Some(Some(place)) => &place.mount,
+            _ => &Value::Null,
+        }
     }
 
     /// What the restore mounts at P, one of `Goes`' places.
     pub(super) fn made_at(&self, p: &str) -> &Value {
-        let own = self.apart.get(p);
-        let place = own.or_else(|| self.mounts.get(p)?.as_ref());
-        place.map_or(&Value::Null, |x| &*x.mount)
+        match (self.apart.get(p), self.mounts.get(p)) {
+            (Some(place), _) | (None, Some(Some(place))) => &place.mount,
+            _ => &Value::Null,
+        }
     }
 
     /// Where the restore puts what the backup has in P.
     pub(super) fn goes(&self, p: &str) -> Goes<'_> {
+        // autorewritten
         if let Some((at, own)) = nearest(&self.apart, p) {
             return Goes::On(at, Some(own.dir.at(from(p, at))));
         }
-        let last = upwards(p).filter_map(|d| self.globs.get(d)).max();
-        if last.is_some_and(|(_, is_out)| *is_out) {
-            return Goes::Out;
+        // The last glob decides, not the deepest.
+        let last = upwards(p).filter_map(|dir| self.globs.get(dir)).max();
+        match last {
+            Some((_, true)) => Goes::Out,
+            _ => self.onto(p),
         }
-        self.onto(p)
     }
 
     /// Where what it restores to P goes.
@@ -398,38 +385,44 @@ impl<'v> Landing<'v> {
     /// Whether TOLD says of X's files where they go, naming the filesystem that
     /// they are of (WHOSE), or the one that gets them.
     fn tells(&self, told: &Told, whose: Whose, x: &View<'_>) -> bool {
+        // autorewritten
         let at = &told.at[..];
-        let is_same = |to: &Dir| {
-            let there = self.mounts.get(at).and_then(Option::as_ref);
-            there.is_some_and(|there| there.dir.fs == to.fs)
-        };
-        let (goes, to) = match (told.there, &x.goes) {
-            (There::Out, Goes::Out) => (true, None),
+        if !under_dir(&x.at, at) {
+            return false;
+        }
+        let is_on_that =
+            |to: &Dir| matches!(self.mounts.get(at), Some(Some(on)) if on.dir.fs == to.fs);
+        let to = match (told.there, &x.goes) {
+            (There::Out, Goes::Out) => None,
             // (Or onto a subvolume of that, mounted below.)
-            (There::On, Goes::On(q, to)) => {
-                (*q == at || to.as_ref().is_some_and(is_same), to.as_ref())
+            (There::On, Goes::On(place, to))
+                if *place == at || to.as_ref().is_some_and(is_on_that) =>
+            {
+                to.as_ref()
             }
-            (There::Below, Goes::On(q, to)) => (*q != at && under_dir(at, q), to.as_ref()),
-            _ => (false, None),
+            (There::Below, Goes::On(place, to)) if *place != at && under_dir(at, place) => {
+                to.as_ref()
+            }
+            _ => return false,
         };
-        goes && under_dir(&x.at, at)
-            && match whose {
-                Whose::Own => told.of.as_ref() == Some(&x.dir.fs),
-                // (That of the directory there needs no name.  But it says nothing
-                // of what another mount below had.)
-                Whose::Others if told.there == There::Below => {
-                    x.place == at || !under_dir(x.place, at)
-                }
-                Whose::Others => told.onto.is_some() && told.onto.as_ref() == to.map(|to| &to.fs),
-            }
+        match whose {
+            Whose::Own => told.of.as_ref() == Some(&x.dir.fs),
+            // (That of the directory there needs no name.  But it says nothing
+            // of what another mount below had.)
+            Whose::Others if told.there == There::Below => x.place == at || !under_dir(x.place, at),
+            Whose::Others => to.is_some_and(|to| told.onto.as_ref() == Some(&to.fs)),
+        }
     }
 
     /// Whether TO, where the files of X go, is the directory that X was mounted
     /// on, or is on the root: a share's files, say, go there in any restore.
     fn is_beneath(&self, x: &View<'_>, to: &Dir) -> bool {
-        let above = upwards(x.place).skip(1);
-        let mut above = above.filter_map(|d| Some((d, self.places.get(d)?.as_ref()?)));
-        above.any(|(d, on)| on.dir.at(from(&x.at, d)) == *to || d == "/" && on.dir.fs == to.fs)
+        upwards(x.place).skip(1).any(|above| {
+            let Some(Some(on)) = self.places.get(above) else {
+                return false;
+            };
+            on.dir.at(from(&x.at, above)) == *to || above == "/" && on.dir.fs == to.fs
+        })
     }
 
     /// Whether the restore has DIR at P.
@@ -439,25 +432,22 @@ impl<'v> Landing<'v> {
 
     /// Whether what the backup has in P goes back where it was.
     pub(super) fn is_home(&self, p: &str) -> bool {
-        let view = self.view(p);
-        view.is_some_and(|x| self.is_back(&x.dir, &x.goes))
+        self.view(p).is_some_and(|x| self.is_back(&x.dir, &x.goes))
     }
 
     /// The paths where the backup would have DIR if it were seen there, each with
     /// the place that it is by.
     fn paths_of(&self, dir: &Dir) -> impl Iterator<Item = (&String, String)> {
-        let places = self.of.get(&dir.fs).into_iter().flatten();
-        places.filter_map(|place| {
-            let shown = &self.places.get(place)?.as_ref()?.dir.path;
-            let is_in = under_dir(&dir.path, shown);
-            is_in.then(|| (place, join(place, from(&dir.path, shown))))
-        })
+        let its = self.places_of(&dir.fs);
+        let its = its.filter(|(_, place)| under_dir(&dir.path, &place.dir.path));
+        its.map(|(at, place)| (at, join(at, from(&dir.path, &place.dir.path))))
     }
 
     /// The places where DIR was seen.
     fn views(&self, dir: &Dir) -> Vec<View<'_>> {
-        let view = |(place, at): (&String, String)| self.view(&at).filter(|x| x.place == place);
-        self.paths_of(dir).filter_map(view).collect()
+        self.paths_of(dir)
+            .filter_map(|(place, at)| self.view(&at).filter(|x| x.place == place))
+            .collect()
     }
 
     /// Whether the dump doesn't tell of one of them if DIR was seen there.
@@ -466,8 +456,8 @@ impl<'v> Landing<'v> {
             let place = nearest(&self.places, p);
             place.is_some_and(|(at, _)| self.unread.contains_key(at))
         };
-        let mut all = self.paths_of(dir);
-        all.any(|(_, at)| self.place(&at).is_none() && !is_unread(&at))
+        self.paths_of(dir)
+            .any(|(_, at)| self.place(&at).is_none() && !is_unread(&at))
     }
 
     /// Where the backup has the files of DIR that the restore puts back into it.
@@ -478,24 +468,50 @@ impl<'v> Landing<'v> {
 
     /// Whether the backup has files of DIR, or of a directory below it.
     pub(super) fn has_part_of(&self, dir: &Dir) -> bool {
-        let places = self.of.get(&dir.fs).into_iter().flatten();
-        let mut shown = places.filter_map(|p| self.places.get(p)?.as_ref());
-        shown.any(|place| under_dir(&place.dir.path, &dir.path)) || !self.views(dir).is_empty()
+        self.places_of(&dir.fs)
+            .any(|(_, place)| under_dir(&place.dir.path, &dir.path))
+            || !self.views(dir).is_empty()
     }
 
     /// Whether X's directory was there: a mount showed it.  (One below may not
     /// be, or have no files.)
     fn has_any(&self, x: &View<'_>) -> bool {
-        let places = self.of.get(&x.dir.fs).into_iter().flatten();
-        let mut shown = places.filter_map(|p| self.places.get(p)?.as_ref());
-        shown.any(|place| place.dir == x.dir)
+        self.places_of(&x.dir.fs)
+            .any(|(_, place)| place.dir == x.dir)
     }
 
     /// Whether DIR is one of `bare` or `empty`, or below one.
     fn is_bare(&self, dir: &Dir) -> bool {
         dir.is_in(&self.bare) || dir.is_in(&self.empty)
     }
+}
 
+/// How a note says that a filesystem gets nothing back, and that it gets others'
+/// files.
+const EMPTY: &str = "is made anew, EMPTY";
+const WITHOUT: &str = "is made anew without the files it had";
+
+/// Such a place of one that isn't back, and what of it is.
+struct Astray<'d, 'l> {
+    view: &'d View<'l>,
+    but: Vec<String>,
+}
+
+/// A place below a second mount that may have files which the restore takes from
+/// nowhere else.
+pub(super) struct Only {
+    pub at: String,
+    /// They are stale by nature (`covered::is_stale`).
+    pub is_stale: bool,
+    /// `over_notes` tells of them.
+    pub is_said: bool,
+}
+
+/// Where every system has a memory filesystem, which no dump lists: what a disk has
+/// there is stale, and nothing is said of it.
+const RUN: &str = "/run";
+
+impl Landing<'_> {
     /// What the backup has at AT, one of SECONDS, and may have at none of its other
     /// places that the restore reads.  All of SECONDS may be left out, each but for
     /// what was mounted below it.

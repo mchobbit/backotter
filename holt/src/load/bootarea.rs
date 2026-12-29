@@ -1,21 +1,24 @@
-//! Boot areas the dump holds no copy of, though it should: an EFI system
-//! partition nothing mounts, a boot partition's code, the code in a GPT
-//! disk's MBR and in the gap after an MBR, and the boot areas of Tiny Hat, EasyOS and Ubuntu Core.
-//! The dump couldn't read them whole (a bad sector: `esp_image_error`,
-//! `boot_code.error`, `boot_code.gap_error`, `boot_areas_error`), or the ESP
-//! was too big to keep (`esp_image_too_big`).  No file of the backup has
-//! what was in them, and load would leave them empty without a word.
-//! `dump` warns of each, and `load` refuses the plan unless `--accept-empty`
-//! names it, or only notes it where the restored system starts all the same.
+//! Boot areas the dump should hold a copy of and doesn't: an EFI system
+//! partition nothing mounts, a boot partition's code, the code in a disk's
+//! first sector and in the gap after an MBR, and the boot areas of Tiny Hat,
+//! EasyOS and Ubuntu Core.  Either the dump couldn't read them whole (a bad
+//! sector: `esp_image_error`, `boot_code.error`, `boot_code.gap_error`,
+//! `boot_areas_error`), or the ESP was too big to keep
+//! (`esp_image_too_big`).  No file of the backup has what was in them, and
+//! load would leave them empty without a word.
 //!
-//! A dump without these marks is judged as it always was: a damaged copy
-//! that an older bko-holt kept can't be told from a good one, but for the
-//! two signs `old_signs` knows, which are notes.
+//! So `dump` warns of each.  `load` refuses the plan until `--accept-empty`
+//! names it, or only notes it (`Area::refused` says which).
+//!
+//! A dump without these marks is taken at its word: a damaged copy that an
+//! older bko-holt kept can't be told from a good one, but for the two signs
+//! `old_signs` knows, which are notes.
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::device_in;
 use super::shell_quote;
+use super::unrecognised;
 use crate::json::Value;
 use crate::other::Family;
 use crate::other::freebsd::{FREEBSD_BOOT, MIDNIGHTBSD_BOOT, boot_type, is_midnightbsd};
@@ -73,6 +76,7 @@ impl Boots {
     }
 }
 
+/// A boot area with no copy in the dump.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Area {
     /// What messages call it and `--accept-empty` takes: the partition, or
@@ -88,20 +92,21 @@ pub(crate) struct Area {
     pub boots: Boots,
     /// Load puts this system's own loader on the new ESP.
     pub loader: bool,
-    /// Load asks; else it only says so.
+    /// Load asks; else it only says so.  It asks about every area the dump
+    /// couldn't read, but for an image's where the system starts without
+    /// them (`Boots::Yes`), and about an ESP too big to keep on the systems
+    /// that `esp_area` lists in `comes_back_empty`.
     pub refused: bool,
     /// The dump knows no file system of this ESP: load makes none.
     pub no_fs: bool,
 }
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
+    v.get_str(k)
 }
 
 fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
-    v.at(path)
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    v.arr_at(path)
 }
 
 /// `Layout::uefi`, of a dump's report too.
@@ -126,132 +131,166 @@ const IMAGES: [(&str, &str); 3] = [
 
 /// Every boot area of dump or layout V that has no copy and says why.
 pub(crate) fn unkept(v: &Value) -> Vec<Area> {
-    let mut out = Vec::new();
-    let uefi = uefi(v);
-    for (key, who) in IMAGES {
-        let Some(b) = v.at(&["boot", key]) else {
-            continue;
-        };
-        let (Some(e), Some(disk)) = (s(b, "boot_areas_error"), s(b, "disk")) else {
-            continue;
-        };
-        // Tiny Hat's 32-bit image: its kernel has no EFI.
-        let bios_only = b.str_at(&["boot", "arch_cfg", "arch"]) == Some("i686");
-        out.push(Area {
-            dev: disk.to_string(),
-            disk: disk.to_string(),
-            what: What::Image(who),
-            why: format!("couldn't be read whole ({e})"),
-            unread: true,
-            boots: match (bios_only, uefi) {
-                (true, _) => Boots::No,
-                (false, true) => Boots::Yes,
-                (false, false) => Boots::Unsure,
-            },
-            loader: false,
-            refused: bios_only || !uefi,
-            no_fs: false,
-        });
-    }
+    // autorewritten
+    let mut areas: Vec<Area> = IMAGES
+        .into_iter()
+        .filter_map(|(key, who)| image_area(v, key, who))
+        .collect();
     // The rest is what write-table puts back: only these systems' tables go
     // on with it.
     let Some(fam) = Family::of_layout(v) else {
-        return out;
+        return areas;
     };
-    // A device fstab or a mount names, with nothing recognised on it, is
-    // `fs_unrecognised`'s: the same flag, and the mount left out too.
-    let named = super::unrecognised::named(v);
+    let named = unrecognised::named(v);
     for d in arr(v, &["storage", "disks"]) {
-        let Some(disk) = s(d, "name") else {
+        areas.extend(disk_areas(v, fam, &named, d));
+    }
+    areas
+}
+
+/// The boot areas of WHO, whose section of `boot` is KEY.
+fn image_area(v: &Value, key: &str, who: &'static str) -> Option<Area> {
+    // autorewritten
+    let image = v.at(&["boot", key])?;
+    let error = s(image, "boot_areas_error")?;
+    let disk = s(image, "disk")?;
+    // Tiny Hat's 32-bit image: its kernel has no EFI.
+    let bios_only = image.str_at(&["boot", "arch_cfg", "arch"]) == Some("i686");
+    let boots = match (bios_only, uefi(v)) {
+        (true, _) => Boots::No,
+        (false, true) => Boots::Yes,
+        (false, false) => Boots::Unsure,
+    };
+    Some(Area {
+        refused: boots != Boots::Yes,
+        ..unread_code_area(disk, disk, What::Image(who), error, boots)
+    })
+}
+
+/// The areas of disk D of a FAM: its own code first, then each partition's.
+/// NAMED: `unrecognised::named`.
+fn disk_areas(v: &Value, fam: Family, named: &[unrecognised::Named], d: &Value) -> Vec<Area> {
+    // autorewritten
+    let mut areas = Vec::new();
+    let Some(disk) = s(d, "name") else {
+        return areas;
+    };
+    // FreeBSD alone says for sure which firmware started it.
+    let boots = if fam == Family::FreeBsd && uefi(v) {
+        Boots::Yes
+    } else {
+        Boots::Unsure
+    };
+    let unread_code = |holder: &Value, key: &str, dev: &str, what: What| {
+        let error = holder.str_at(&["boot_code", key])?;
+        Some(unread_code_area(disk, dev, what, error, boots))
+    };
+    // illumos' first sector isn't missed: installboot writes a GPT disk's
+    // (other/load.rs `illumos_boot`), or the source started by UEFI, without
+    // it.
+    if fam != Family::Illumos {
+        areas.extend(unread_code(d, "error", disk, What::Mbr));
+    }
+    areas.extend(unread_code(d, "gap_error", disk, What::Gap));
+    for p in arr(d, &["partitions"]) {
+        let Some(dev) = s(p, "name") else {
             continue;
         };
-        let code = |dev: &str, what: What, e: &str| Area {
-            dev: dev.to_string(),
-            disk: disk.to_string(),
-            what,
-            why: format!("couldn't be read whole ({e})"),
-            unread: true,
-            // FreeBSD alone says for sure which firmware started it.
-            boots: if fam == Family::FreeBsd && uefi {
-                Boots::Yes
-            } else {
-                Boots::Unsure
-            },
-            loader: false,
-            refused: true,
-            no_fs: false,
-        };
-        // (illumos: installboot writes a GPT disk's, other/load.rs
-        // illumos_boot, or the source started by UEFI, without it.)
-        if let Some(e) = d
-            .str_at(&["boot_code", "error"])
-            .filter(|_| fam != Family::Illumos)
-        {
-            out.push(code(disk, What::Mbr, e));
-        }
-        if let Some(e) = d.str_at(&["boot_code", "gap_error"]) {
-            out.push(code(disk, What::Gap, e));
-        }
-        for p in arr(d, &["partitions"]) {
-            let Some(dev) = s(p, "name") else {
-                continue;
-            };
-            if let Some(e) = p.str_at(&["boot_code", "error"]) {
-                out.push(code(dev, What::BootCode, e));
-            }
-            let error = s(p, "esp_image_error");
-            let big = p.get("esp_image_too_big").and_then(Value::as_bool) == Some(true);
-            if p.get("esp_image").is_some()
-                || !(error.is_some() || big)
-                || named.iter().any(|n| n.dev == dev)
-            {
-                continue;
-            }
-            let no_fs = p.get("content").is_none_or(Value::is_null);
-            let gpt = s(p, "type").is_some_and(|t| t.eq_ignore_ascii_case(crate::parttable::ESP));
-            // other/load.rs: illumos_boot's installboot, labelled_boot's
-            // esp_loader (a GPT's ESP only), both on UEFI.
-            let loader = uefi
-                && !no_fs
-                && match fam {
-                    Family::Illumos => true,
-                    Family::NetBsd | Family::OpenBsd => gpt,
-                    _ => false,
-                };
-            let bios = bios(v)
-                && matches!(
-                    fam,
-                    Family::FreeBsd | Family::NetBsd | Family::OpenBsd | Family::Illumos
-                );
-            let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-            out.push(Area {
-                dev: dev.to_string(),
-                disk: disk.to_string(),
-                what: What::Esp,
-                why: match error {
-                    Some(e) => format!("couldn't be read whole ({e})"),
-                    None if size > crate::other::ESP_SIZE_MAX => {
-                        "is over 4 GiB, more than a dump keeps".into()
-                    }
-                    None => "holds over 64 MiB, more than a dump keeps".into(),
-                },
-                unread: error.is_some(),
-                boots: if loader || bios {
-                    Boots::Yes
-                } else {
-                    Boots::Unsure
-                },
-                loader,
-                refused: error.is_some()
-                    || matches!(
-                        fam,
-                        Family::FreeBsd | Family::Haiku | Family::Redox | Family::Genode
-                    ),
-                no_fs,
-            });
+        areas.extend(unread_code(p, "error", dev, What::BootCode));
+        // An ESP that fstab or a mount names, with nothing recognised on it,
+        // is `fs_unrecognised`'s: the same flag, and the mount left out too.
+        if !named.iter().any(|n| n.dev == dev) {
+            areas.extend(esp_area(v, fam, disk, dev, p));
         }
     }
-    out
+    areas
+}
+
+/// DEV on DISK, boot code the dump couldn't read for ERROR.
+fn unread_code_area(disk: &str, dev: &str, what: What, error: &str, boots: Boots) -> Area {
+    // autorewritten
+    Area {
+        dev: dev.to_string(),
+        disk: disk.to_string(),
+        what,
+        why: unread_words(error),
+        unread: true,
+        boots,
+        loader: false,
+        refused: true,
+        no_fs: false,
+    }
+}
+
+fn unread_words(error: &str) -> String {
+    format!("couldn't be read whole ({error})")
+}
+
+/// DEV on DISK, partition P of a FAM, where it is an ESP without its image.
+fn esp_area(v: &Value, fam: Family, disk: &str, dev: &str, p: &Value) -> Option<Area> {
+    // autorewritten
+    if p.get("esp_image").is_some() {
+        return None;
+    }
+    let error = s(p, "esp_image_error");
+    let why = match error {
+        Some(e) => unread_words(e),
+        None if p.get_bool("esp_image_too_big") == Some(true) => too_big_words(p).to_string(),
+        None => return None,
+    };
+    let no_fs = p.get("content").is_none_or(Value::is_null);
+    let loader = !no_fs && uefi(v) && load_has_loader(fam, p);
+    // Only these systems' dumps ask the running system which firmware started
+    // it.  Haiku's and DragonFly's always say "bios"; Redox's and Sculpt's go
+    // by what the disks can boot with.
+    let started_without = bios(v)
+        && matches!(
+            fam,
+            Family::FreeBsd | Family::NetBsd | Family::OpenBsd | Family::Illumos
+        );
+    // Load makes these systems' anew with no loader on it, so it asks.
+    let comes_back_empty = matches!(
+        fam,
+        Family::FreeBsd | Family::Haiku | Family::Redox | Family::Genode
+    );
+    Some(Area {
+        dev: dev.to_string(),
+        disk: disk.to_string(),
+        what: What::Esp,
+        why,
+        unread: error.is_some(),
+        boots: if loader || started_without {
+            Boots::Yes
+        } else {
+            Boots::Unsure
+        },
+        loader,
+        refused: error.is_some() || comes_back_empty,
+        no_fs,
+    })
+}
+
+/// Whether load puts FAM's own loader on ESP P, on UEFI: other/load.rs'
+/// `illumos_boot` (installboot), and `labelled_boot` (`esp_loader`), which
+/// does it on a GPT's ESP only.
+fn load_has_loader(fam: Family, p: &Value) -> bool {
+    match fam {
+        Family::Illumos => true,
+        Family::NetBsd | Family::OpenBsd => {
+            s(p, "type").is_some_and(|t| t.eq_ignore_ascii_case(crate::parttable::ESP))
+        }
+        _ => false,
+    }
+}
+
+/// Which of a dump's two limits ESP P is over: its own size, or what is in
+/// it.
+fn too_big_words(p: &Value) -> &'static str {
+    if p.get_u64("size_bytes").unwrap_or(0) > crate::other::ESP_SIZE_MAX {
+        "is over 4 GiB, more than a dump keeps"
+    } else {
+        "holds over 64 MiB, more than a dump keeps"
+    }
 }
 
 /// What a system's boot areas are, and what starts it without them.

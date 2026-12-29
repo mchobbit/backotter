@@ -165,13 +165,14 @@ pub fn cron_time(seed: u32) -> (u32, u32) {
 
 /// The cron daemon that reads `/etc/cron.d`, among PROCS (each process's
 /// name, `comm`, and the file it runs, `/proc/PID/exe`): Debian's and
-/// Vixie's `cron`, cronie's and dcron's `crond`; busybox's crond reads only
-/// its crontabs folder, so not it.  How it is shown, and its program.
+/// Vixie's `cron`, cronie's and dcron's `crond`, which Void names
+/// `cronie-crond` and `dcrond`; busybox's crond reads only its crontabs
+/// folder, so not it.  How it is shown, and its program.
 pub fn cron_reader(procs: &[(String, String)]) -> Option<(String, String)> {
     procs
         .iter()
         .find(|(comm, exe)| {
-            matches!(comm.as_str(), "cron" | "crond")
+            matches!(comm.as_str(), "cron" | "crond" | "cronie-crond" | "dcrond")
                 && !exe.rsplit('/').next().unwrap_or("").starts_with("busybox")
         })
         .map(|(comm, exe)| (format!("{comm} ({exe})"), exe.clone()))
@@ -276,6 +277,12 @@ mod tests {
             cron_reader(&[p("cron", "/usr/sbin/cron")]).map(|c| c.0),
             Some("cron (/usr/sbin/cron)".into())
         );
+        for void in ["cronie-crond", "dcrond"] {
+            assert_eq!(
+                cron_reader(&[p(void, &format!("/usr/bin/{void}"))]).map(|c| c.0),
+                Some(format!("{void} (/usr/bin/{void})"))
+            );
+        }
         assert_eq!(cron_reader(&[p("crond", "/bin/busybox")]), None);
         assert_eq!(cron_reader(&[p("crond", "/bin/busybox.static")]), None);
         assert_eq!(cron_reader(&[]), None);

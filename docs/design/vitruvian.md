@@ -515,8 +515,8 @@ are kept, not that a whole Debian starts afterwards. Making a new entry for V\OS
   one at `/boot/efi`. The old one is left as restored. If the source has an entry for
   the old one, and Debian's menu is known to be gone, load makes that entry first, not
   a new one. With `--reformat` the plan then has a WARNING.
-- MX and antiX have `ID=debian` too, and the same fault beside a real Debian if
-  no boot entry of their own comes first. That isn't fixed.
+- MX and antiX have `ID=debian` too, and had the same fault. Their fix is of
+  2026-12-28 (docs/design/mx.md, "An ESP shared with a real Debian").
 - Some notes and WARNINGs can be missing or wrong; the commands aren't affected. There
   is no WARNING if the first entry starts a loader on another disk's ESP that wasn't
   mounted at the dump. Under `--reformat` the WARNING can give V\OS's old GRUB as the

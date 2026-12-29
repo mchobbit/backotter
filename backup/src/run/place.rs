@@ -12,11 +12,12 @@
 //! hold one, it is refused, since neither is the plain answer.  `setup`
 //! takes the package's bundle where it is, or puts its own in
 //! `/usr/local/lib/backotter`; it refuses to work with both, or to add the
-//! second.
+//! second.  `install` puts a tarball's there and nothing else, beside the
+//! package's only with `--switch`: backotter-get removes that one next.
 
 use super::bundle::{HOLT, RUSTIC, SUMS};
 use crate::exit::{Exit, Stop};
-use crate::setup::install::BACKUP;
+use crate::setup::install::{BACKUP, GET};
 use std::path::{Path, PathBuf};
 
 /// Where setup installs the tarball's bundle (decision 4, open question 2).
@@ -26,6 +27,13 @@ pub const PACKAGE: &str = "/usr/libexec/backotter";
 /// Where setup links the tarball's bko-backup, for people to type (the
 /// package has a link of its own, `/usr/sbin/bko-backup`).
 pub const SBIN: &str = "/usr/local/sbin";
+/// Where the tarball's backotter-get is linked.  Not `SBIN`: a normal user
+/// starts it, and Debian's PATH for them has no sbin.  (The package's link
+/// is `/usr/bin/backotter-get`.)
+// DECISION(backotter-get-in-bin): backotter-get is linked in /usr/local/bin, and in /usr/bin by
+// the packages, so that a normal user can type its name.
+// Alternative: in the sbin folders, beside bko-backup. Default, not asked.
+pub const BIN: &str = "/usr/local/bin";
 
 /// Whose bundle a folder holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +166,7 @@ impl Places {
                 "two_bundles",
                 format!(
                     "BackOtter is installed twice: a tarball's in {local}, a package's in {package}. Keep one. \
-                     The package's: remove {local} and the link {SBIN}/{BACKUP}, then run `{package}/{BACKUP} setup`. \
+                     The package's: remove {local} and the links {SBIN}/{BACKUP} and {BIN}/{GET}, then run `{package}/{BACKUP} setup`. \
                      The tarball's: remove the package with the system's package manager, then run setup again. \
                      Setup keeps the settings, and has the daily runs start the one kept"
                 ),
@@ -168,12 +176,36 @@ impl Places {
             return Err(refused(
                 "package_installed",
                 format!(
-                    "BackOtter's package is installed, in {package}: this setup would add a second one in {local}. \
+                    "BackOtter's package is installed, in {package}: this would add a second one in {local}. \
                      Run `{package}/{BACKUP} setup`, or remove the package first"
                 ),
             ));
         }
         Ok(kind)
+    }
+
+    /// Whether `install`, run as EXE, may put its bundle in the tarball's
+    /// folder, and whether that is the first one there.  SWITCH: the
+    /// package's bundle may be there too.
+    ///
+    /// # Errors
+    ///
+    /// Exit 3: EXE is the package's own; or, without SWITCH, as
+    /// `for_setup`.
+    pub fn for_install(&self, exe: &Path, switch: bool) -> Result<bool, Stop> {
+        if self.kind_of(exe) == Some(Kind::Package) {
+            return Err(refused(
+                "package_installed",
+                format!(
+                    "{} is the package's: the system's package manager puts it in its place",
+                    exe.display()
+                ),
+            ));
+        }
+        if !switch {
+            self.for_setup(exe)?;
+        }
+        Ok(!there(&self.local))
     }
 }
 
@@ -227,12 +259,14 @@ mod tests {
         let local = || (p.local.clone(), false);
         assert_eq!(p.for_command(&elsewhere).unwrap(), local());
         assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
+        assert!(p.for_install(&elsewhere, false).unwrap());
         // The tarball's alone.
         put(&p.local, SUMS);
         assert_eq!(p.for_command(&elsewhere).unwrap(), local());
         assert_eq!(p.for_command(&real).unwrap(), (p.local.clone(), true));
         assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
         assert_eq!(p.for_setup(&real).unwrap(), Kind::Local);
+        assert!(!p.for_install(&elsewhere, false).unwrap());
         // An empty folder a package left is none.
         std::fs::create_dir_all(&p.package).unwrap();
         assert_eq!(p.for_setup(&elsewhere).unwrap(), Kind::Local);
@@ -251,6 +285,15 @@ mod tests {
         // An installed one's own runs go on with its own.
         assert_eq!(p.for_command(&real).unwrap(), (p.local.clone(), true));
         assert_eq!(p.for_command(&theirs).unwrap(), (p.package.clone(), true));
+        // `install`: from either tarball's program, once a switch is asked for.
+        for exe in [&elsewhere, &real] {
+            assert_eq!(p.for_install(exe, false).unwrap_err().code, "two_bundles");
+            assert!(!p.for_install(exe, true).unwrap());
+        }
+        for switch in [false, true] {
+            let e = p.for_install(&theirs, switch).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Refused, "package_installed"));
+        }
         // The package's alone.
         std::fs::remove_file(p.local.join(SUMS)).unwrap();
         assert_eq!(p.for_setup(&theirs).unwrap(), Kind::Package);
@@ -261,6 +304,11 @@ mod tests {
             assert_eq!((e.exit, e.code), (Exit::Refused, "package_installed"));
             let run = format!("`{} setup`", theirs.display());
             assert!(e.text.contains(&run), "{e:?}");
+            assert_eq!(
+                p.for_install(exe, false).unwrap_err().code,
+                "package_installed"
+            );
+            assert!(p.for_install(exe, true).unwrap(), "the first one there");
         }
     }
 }

@@ -148,7 +148,8 @@ fn rc_flags_var(provider: &str) -> Option<String> {
 
 /// The key files that unlock a provider known by any of `names`, in order:
 /// loader.conf's `geli_X_keyfileN_name` (N's order, for a boot provider), then
-/// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`); and
+/// rc.conf's `geli_X_flags`' -k (rc.d/geli, for one in `geli_devices`, or in
+/// fstab: `Source::read`); and
 /// whether rc.d/geli attaches it with -p (no passphrase).
 pub fn keyfiles(
     names: &[String],
@@ -247,6 +248,20 @@ impl Source {
                 rc.push((k, v));
             }
         }
+        // rc.subr's geli_make_list: the providers fstab mounts at each start,
+        // then geli_devices.  (Not the root's, which the loader opens.)
+        let fstab = crate::mounts::parse_fstab(&sys.read("/etc/fstab").unwrap_or_default());
+        let mut devices: Vec<String> = fstab
+            .iter()
+            .filter(|e| e.spec.ends_with(".eli") && e.vfstype != "swap" && e.file != "/")
+            .filter(|e| e.options != "sw" && !e.options.contains("noauto"))
+            .map(|e| e.spec.clone())
+            .collect();
+        if !devices.is_empty() {
+            let set = rc.iter().position(|(k, _)| k == "geli_devices");
+            devices.extend(set.map(|i| rc.remove(i).1));
+            rc.push(("geli_devices".into(), devices.join(" ")));
+        }
         Self {
             attached: parse_list(&sys.ask("geli", &["list"]).unwrap_or_default()),
             loader: parse_conf(&sys.read("/boot/loader.conf").unwrap_or_default()),
@@ -340,13 +355,16 @@ pub fn dump_partition(
             if let Some(mp) = mounts
                 .iter()
                 .find(|e| {
-                    e.spec == dev
-                        || (e.spec.ends_with(".eli")
-                            && freebsd::resolve(&freebsd::real_spec(sys, &e.spec), seen).as_deref()
-                                == Some(f.name.as_str()))
+                    let on = freebsd::real_spec(sys, &e.spec);
+                    on == dev
+                        || (on.ends_with(".eli")
+                            && freebsd::resolve(&on, seen).as_deref() == Some(f.name.as_str()))
                 })
                 .map(|e| e.file.clone())
             {
+                if let Some(w) = freebsd::snapshots_warning(&inner[0], &mp) {
+                    sys.warn(w);
+                }
                 part_extra.put(
                     "snap_dir",
                     sys.is_dir(&format!(
@@ -821,9 +839,7 @@ impl Builder<'_> {
             }
             self.notes
                 .push(format!("GELI on {}: --key-file takes {names}", p.src));
-            if p.rec.get("attached").and_then(Value::as_bool) == Some(false) {
-                self.notes.push(format!("{}: its GELI provider wasn't attached when the dump was made, so what's in it isn't known; it is made empty", p.src));
-            }
+            self.bsd_unmounted_note(&p.src);
             let lost: Vec<String> = m
                 .flag_names()
                 .into_iter()
@@ -1029,10 +1045,15 @@ impl Builder<'_> {
             let detach = Cmd::new(&["geli", "detach", &eli]);
             self.undo.push(Undo {
                 nodes: vec![eli.clone()],
-                close: detach.clone(),
+                close: detach,
                 wipe: Vec::new(),
             });
-            self.closers.push(detach);
+            // (Not attached: close run again, or after a restart.)
+            self.closers.push(crate::load::commands::unless_gone(
+                &["test", "-c", &eli],
+                &format!("{eli}: not attached, nothing to detach"),
+                &["geli", "detach", &eli],
+            ));
             self.open_geli(&p.src, &dev, &eli, &open_key);
             if m.auth() {
                 let ss = m.sectorsize.max(512);
@@ -1697,6 +1718,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// BSD night Z's a50: GELI on a glabel (`geli init label/NAME`) has its
+    /// metadata in the label's last sector, the partition's last but one,
+    /// where the dump didn't look: a pool on it was "isn't a device the
+    /// layout knows", and a UFS on it wasn't restored.
+    #[test]
+    fn geli_on_a_glabel_is_dumped_and_made_on_the_label() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut img = std::fs::read(t.root().join("dev/vtbd0")).unwrap();
+        // The metadata one sector down, and the label where it was.
+        let last = 8150 * 512;
+        let geli = probe::geli::sample::sector(7, 0x282, 22, 256, 0, 6102 * 512, 4096, 1, 3_031_038, 0);
+        img[last - 512..last].copy_from_slice(&geli);
+        let label = &mut img[last..last + 512];
+        label.fill(0);
+        label[..12].copy_from_slice(b"GEOM::LABEL\0");
+        label[16] = 2;
+        label[20..23].copy_from_slice(b"glr");
+        label[36..44].copy_from_slice(&(6103 * 512u64).to_le_bytes());
+        t.file("/dev/vtbd0", &img);
+        t.file("/etc/fstab", "/dev/label/glr.eli\t/\tufs\trw\t1\t1\n");
+        let r = r.with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\n");
+        let (v, b, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let p = v.at(&["storage", "disks", "0", "partitions", "2"]).unwrap();
+        assert_eq!(p.get_str("glabel"), Some("glr"));
+        assert_eq!(p.at(&["content", "type"]).and_then(Value::as_str), Some("geli"));
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let at = |w: &str| lines.iter().position(|l| l.starts_with(w)).unwrap_or_else(|| panic!("{w:?} not in {lines:#?}"));
+        let label = at("Assemble: glabel label glr /dev/vtbd4p3");
+        let init = lines.iter().position(|l| l.starts_with("Assemble: geli init ") && l.contains("-B none /dev/label/glr  #")).unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(label < init, "{lines:#?}");
+        assert!(lines.iter().any(|l| l.starts_with("Format: newfs ") && l.contains("/dev/label/glr.eli")), "{lines:#?}");
+    }
+
     /// cnames-3: a GEOM label's name (glabel label) and a GPT name GEOM
     /// makes no node of, as `names_of` gives them.
     #[test]
@@ -1838,6 +1892,7 @@ pub(crate) mod tests {
             .with("diskinfo -v vtbd1", &disk("vtbd1"))
             .with("diskinfo -v da0", &disk("da0"))
             .with_stderr("tunefs -p /dev/vtbd1p1", "tunefs: volume label: (-L)                                 BS1LANE\n")
+            .with("dumpfs -m /dev/vtbd1p1", "newfs -O 2 -U /dev/vtbd1p1 \n")
             .with(
                 "mount -p",
                 concat!(
@@ -2151,6 +2206,38 @@ pub(crate) mod tests {
         assert_eq!(dump(&[eli, p1], &[], true, &["vtbd0", "vtbd1"]), none);
         assert_eq!(dump(&[eli], &[], true, &["vtbd0"]), none);
         assert_eq!(dump(&[eli], &[], false, &["vtbd1"]), none);
+    }
+
+    /// BSD night Z, 2026-12-28: a pool with a device missing or a kind of
+    /// device load doesn't make is said by the dump, while something can be
+    /// done about it: refused (raidz, special), or made without (a mirror).
+    #[test]
+    fn a_pool_load_refuses_or_makes_smaller_is_said_by_the_dump() {
+        let dump = |vdevs: &str, special: &str| {
+            let (t, r) = two_zroots();
+            let json = format!(r#"{{"pools": {{"zroot": {{"vdevs": {{"zroot": {{"vdevs": {{{vdevs}}}}}}}{special}}}}}}}"#);
+            let r = r
+                .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
+                .with("zpool status -j --json-int -P zroot", &json);
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
+            let v = freebsd::report_only(&sys, super::super::Family::FreeBsd, Some(&os), "x", &[]);
+            let refused: Vec<String> = v.arr_at(&["restore_refused"]).iter().filter_map(|m| m.get_str("text")).filter(|m| m.contains("for its pool zroot")).map(str::to_string).collect();
+            let without = sys.warnings().into_iter().filter(|w| w.contains("a restore makes")).collect::<Vec<_>>();
+            (refused, without)
+        };
+        let here = r#""/dev/vtbd1p1": {"name": "/dev/vtbd1p1", "vdev_type": "disk", "path": "/dev/vtbd1p1"}"#;
+        let gone = r#""5990407340329938835": {"name": "5990407340329938835", "vdev_type": "disk", "path": "5990407340329938835"}"#;
+        let group = |ty: &str| format!(r#""{ty}-0": {{"name": "{ty}-0", "vdev_type": "{ty}", "vdevs": {{{here}, {gone}}}}}"#);
+        assert_eq!(dump(here, ""), (vec![], vec![]));
+        let (refused, without) = dump(&group("mirror"), "");
+        assert_eq!(refused, Vec::<String>::new());
+        assert!(without.len() == 1 && without[0].contains("5990407340329938835 of its mirror-0 was gone or empty"), "{without:?}");
+        let (refused, without) = dump(&group("raidz"), "");
+        assert_eq!(without, Vec::<String>::new());
+        assert!(refused.len() == 1 && refused[0].starts_with("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool zroot: ZFS vdev 5990407340329938835 isn't"), "{refused:?}");
+        let (refused, _) = dump(here, r#", "special": {"/dev/vtbd0p3.eli": {"name": "/dev/vtbd0p3.eli", "vdev_type": "disk", "path": "/dev/vtbd0p3.eli"}}"#);
+        assert!(refused.len() == 1 && refused[0].contains("ZFS pool zroot has special vdevs"), "{refused:?}");
     }
 
     /// The pool of a disk left out has no say in whether load refuses the
@@ -3128,7 +3215,6 @@ pub(crate) mod tests {
     /// provider only fstab names is attached with its `geli_X_flags`' -k
     /// too: the dump records that key file, and load sets it.
     #[test]
-    #[ignore = "other-3: a provider-only GELI key file is not set back"]
     fn key_files_of_a_provider_only_fstab_lists() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file("/etc/rc.conf", "geli_vtbd1p1_flags=\"-k /root/data.key\"\n");
@@ -3163,7 +3249,6 @@ pub(crate) mod tests {
     /// load makes the file system inside it, mounts that and sets the key
     /// file back.
     #[test]
-    #[ignore = "other-5: GELI on a whole disk is not recorded or remade"]
     fn geli_on_a_whole_disk_is_recorded_and_remade() {
         let (t, r) = freebsd_ufs_on_geli();
         t.file(
@@ -3212,6 +3297,65 @@ pub(crate) mod tests {
             "GELI on the whole of vtbd1 lacks {missing:?}; plan problems {:?}, notes {:?}, commands on the new disk {on_disk:#?}",
             b.problems,
             b.notes
+        );
+    }
+
+    /// A dump by a bko-holt from before that, of the same system: what comes
+    /// back empty is said before the wipe.
+    #[test]
+    fn an_older_dump_of_geli_on_a_whole_disk() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let (mut v, _, _) = freebsd::tests::dump_and_plan(&t, r);
+        let Some(Value::Obj(d)) = v.at_mut(&["storage", "disks", "1"]) else {
+            unreachable!()
+        };
+        d.retain(|(k, _)| k != "geli");
+        let (b, _) = freebsd::tests::plan_of(&v, &[]);
+        assert_eq!(b.problems.len(), 1, "{:#?}", b.problems);
+        let said = &b.problems[0];
+        assert!(said.starts_with("vtbd1: the dump is by an older bko-holt, which didn't tell what is in GELI on a whole disk, but"), "{said}");
+        // Left out when asked: nothing is mounted at /data.
+        let (b, lines) = freebsd::tests::plan_of(&v, &["--accept-empty", "vtbd1"]);
+        assert!(b.problems.is_empty(), "{:#?}", b.problems);
+        let on = |l: &&String| l.starts_with("Mount: ") && l.contains("/data");
+        assert_eq!(lines.iter().filter(on).count(), 0, "{lines:#?}");
+        assert!(b.notes.iter().any(|n| n.starts_with("--accept-empty: vtbd1 gets no filesystem")), "{:#?}", b.notes);
+    }
+
+    /// Bsd-night U, e02: fstab names the UFS inside GELI by its label
+    /// (/dev/ufs/private): load mounted the provider's disk, not the
+    /// provider, after the wipe.
+    #[test]
+    fn a_ufs_inside_geli_by_its_label() {
+        let (t, r) = freebsd_ufs_on_geli();
+        let mut disk = vec![0u8; 8192 * 512];
+        disk[8191 * 512..].copy_from_slice(&data_metadata(8192 * 512));
+        let r = with_geli_data(&t, r, disk, "vtbd1");
+        let by_label = |s: &str| s.replace("/dev/vtbd1.eli\t/data", "/dev/ufs/private\t/data");
+        let fstab = by_label(&std::fs::read_to_string(t.p("/etc/fstab")).unwrap());
+        t.file("/etc/fstab", fstab);
+        let mount = by_label(&r.answers["mount -p"]);
+        let tree = concat!(
+            "0 DISK vtbd1 4194304 512 hd 16 sc 63\n",
+            "1 ELI vtbd1.eli 4190208 4096\n",
+            "2 LABEL ufs/private 4190208 4096 i 0 o 0\n",
+        );
+        let r = r
+            .with("mount -p", &mount)
+            .with("sysctl -n kern.geom.conftxt", tree);
+        let (v, _, lines) = freebsd::tests::dump_and_plan(&t, r);
+        let want = "/dev/vtbd5.eli /mnt/bko-target/data";
+        assert!(
+            lines.iter().any(|l| l.contains("mount -t ufs") && l.contains(want)),
+            "{lines:#?}"
+        );
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "geli", "content", "type"])
+                .and_then(Value::as_str),
+            Some("ufs")
         );
     }
 
@@ -3558,9 +3702,12 @@ pub(crate) mod tests {
         // Close: the pool's export, then the provider's detach.
         let c = stage(&b, Stage::Close);
         let (e, d) = (
-            c.iter().position(|x| x == "zpool export zroot").unwrap(),
+            // (Each asks first whether it's there: close after a restart.)
             c.iter()
-                .position(|x| x == "geli detach /dev/vtbd1p3.eli")
+                .position(|x| x.contains("zpool list -H -o name zroot ") && x.ends_with("; zpool export zroot'"))
+                .unwrap(),
+            c.iter()
+                .position(|x| x.contains("test -c /dev/vtbd1p3.eli ") && x.ends_with("; geli detach /dev/vtbd1p3.eli'"))
                 .unwrap(),
         );
         assert!(e < d, "{c:?}");
@@ -3750,7 +3897,11 @@ pub(crate) mod tests {
                 put(r, "sectorsize", Value::from(512u64));
             });
             let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+            let end = p3.get_u64("start_lba").unwrap() + sectors - 1;
             put(p3, "sectors", Value::from(sectors));
+            if sectors <= 1 << 40 {
+                put(p3, "end_lba", Value::from(end));
+            }
             Layout::from_json(v)
         };
         let why = sized(1 << 55).err().unwrap();
@@ -4913,8 +5064,8 @@ pub(crate) mod tests {
         assert!(m.contains(&"mkdir -p /mnt/bko-target/boot/efi".to_string()), "{m:?}");
     }
 
-    /// The restored zpool.cache files: every pool's cachefile set to the
-    /// first (/etc/zfs's), the others given its contents, each where it
+    /// The restored zpool.cache files: every pool's cachefile set to one in
+    /// load's own directory, and each given its contents, where it
     /// really is (/boot a relative link into bootpool); one leading outside
     /// the target is left; two paths to one file are one.
     #[test]
@@ -4933,7 +5084,7 @@ pub(crate) mod tests {
             .find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile")))
             .map(|c| c.argv[2].clone())
             .unwrap_or_else(|| panic!("{:?}", stage(&b, Stage::Boot)));
-        assert!(script.contains("for p in zroot; do"), "{script}");
+        assert!(script.contains("set_cache zroot || exit 1; "), "{script}");
         let tmp = crate::testutil::TempDir::new("zpool-cache");
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let bin = root.join("bin");
@@ -4948,12 +5099,19 @@ pub(crate) mod tests {
         )
         .unwrap();
         crate::testutil::executable(bin.join("zpool"));
+        for (name, text) in [("fsync", ""), ("stat", "echo 0\n")] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{text}")).unwrap();
+            crate::testutil::executable(bin.join(name));
+        }
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let own = root.join("run").display().to_string();
+        std::fs::create_dir_all(&own).unwrap();
+        let set = format!("set cachefile={own}/zpool.cache zroot\n");
         let run = |t: &std::path::Path| {
             let _ = std::fs::remove_file(&log);
             let o = std::process::Command::new("sh")
                 .arg("-c")
-                .arg(script.replace("/mnt/bko-target", &t.display().to_string()))
+                .arg(script.replace("/mnt/bko-target", &t.display().to_string()).replace(crate::load::RUN_DIR, &own))
                 .env("PATH", &path)
                 .output()
                 .unwrap();
@@ -4976,7 +5134,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (l, _) = run(&t);
-        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t.display()));
+        assert_eq!(l, set);
         assert_eq!(std::fs::read_to_string(t.join("etc/zfs/zpool.cache")).unwrap(), "zroot\n");
         assert_eq!(
             std::fs::read_to_string(t.join("bootpool/boot/zfs/zpool.cache")).unwrap(),
@@ -4989,7 +5147,8 @@ pub(crate) mod tests {
         std::fs::create_dir_all(t2.join("boot/zfs")).unwrap();
         std::fs::write(t2.join("boot/zfs/zpool.cache"), "old").unwrap();
         let (l, _) = run(&t2);
-        assert_eq!(l, format!("set cachefile={}/boot/zfs/zpool.cache zroot\n", t2.display()));
+        assert_eq!(l, set);
+        assert_eq!(std::fs::read_to_string(t2.join("boot/zfs/zpool.cache")).unwrap(), "zroot\n");
         assert!(!t2.join("etc/zfs/zpool.cache").exists());
         // /boot leading outside the target: left as it is.
         let t3 = root.join("t3");
@@ -5000,7 +5159,8 @@ pub(crate) mod tests {
         std::fs::write(t3.join("etc/zfs/zpool.cache"), "old").unwrap();
         std::os::unix::fs::symlink(&outside, t3.join("boot")).unwrap();
         let (l, e) = run(&t3);
-        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t3.display()));
+        assert_eq!(l, set);
+        assert_eq!(std::fs::read_to_string(t3.join("etc/zfs/zpool.cache")).unwrap(), "zroot\n");
         assert_eq!(std::fs::read_to_string(outside.join("zfs/zpool.cache")).unwrap(), "theirs");
         assert!(e.contains("/boot/zfs/zpool.cache leads outside the target"), "{e}");
         // Two paths to one file: one.
@@ -5010,11 +5170,262 @@ pub(crate) mod tests {
         std::fs::write(t4.join("etc/zfs/zpool.cache"), "old").unwrap();
         std::os::unix::fs::symlink("../etc/zfs", t4.join("boot/zfs")).unwrap();
         let (l, _) = run(&t4);
-        assert_eq!(l, format!("set cachefile={}/etc/zfs/zpool.cache zroot\n", t4.display()));
+        assert_eq!(l, set);
+        assert_eq!(std::fs::read_to_string(t4.join("etc/zfs/zpool.cache")).unwrap(), "zroot\n");
         // None: nothing set.
         let t5 = root.join("t5");
         std::fs::create_dir_all(&t5).unwrap();
-        assert_eq!(run(&t5).0, "");
+        let (l, e) = run(&t5);
+        let none = "warning: the restored system has no zpool.cache that this step can write, though the source had one (it isn't in the backup, or it is a link, or its folder leads outside the restored system)";
+        assert!(l.is_empty() && e.starts_with(none), "{l} {e}");
+        // One that is there, but a link, or in a folder outside: the same words, and it
+        // is left as it is.
+        let t6 = root.join("t6");
+        std::fs::create_dir_all(t6.join("etc/zfs")).unwrap();
+        std::os::unix::fs::symlink(outside.join("zfs/zpool.cache"), t6.join("etc/zfs/zpool.cache")).unwrap();
+        std::os::unix::fs::symlink(&outside, t6.join("boot")).unwrap();
+        let (l, e) = run(&t6);
+        assert!(l.is_empty() && e.contains(none) && e.contains("/boot/zfs/zpool.cache leads outside the target"), "{l} {e}");
+        assert_eq!(std::fs::read_to_string(outside.join("zfs/zpool.cache")).unwrap(), "theirs");
+    }
+
+    /// Tester U, 2026-12-29: `zpool set cachefile` onto a UFS deleted the file, and
+    /// ended well; a second pool wasn't imported at the start.  So ZFS writes one of
+    /// load's own, which is looked at after each pool, and is set once more, or the step
+    /// fails and says so.  The restored files are only ever written, so that the step,
+    /// run again after a failure or a cut, finds them.  illumos has the old command.
+    #[test]
+    fn a_zpool_cache_that_zfs_deletes_is_seen() {
+        use crate::load::Stage;
+        let corpus = |f: &str| {
+            let f = format!("{}/tests/corpus/{f}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(f).unwrap()
+        };
+        let old = corpus("omnios58/plan.txt");
+        let old = old.lines().find(|l| l.contains("zpool set cachefile")).unwrap();
+        assert!(old.contains("[ $# -gt 0 ] || exit 0; for p in rpool; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done; f=$1; shift; "), "{old}");
+        assert!(!old.contains("fsync") && !old.contains("zdb"), "{old}");
+
+        let b = plan(j(&corpus("freebsd15-geli/src.json")), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let mut all = b.stage(Stage::Boot).iter();
+        let script = all.find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile"))).unwrap().argv[2].clone();
+        let script = script.replace("set_cache zroot ||", "set_cache zroot data ||");
+        let tmp = crate::testutil::TempDir::new("zpool-cache-gone");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (bin, t, own) = (root.join("bin"), root.join("t"), root.join("run"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        // zpool: `set` writes the pools set so far, by GUID, but the first $BAD times
+        // it deletes the file ($STALE: it leaves it as it was) and ends well all the same,
+        // or fails, or the machine stops there ($THEN).
+        let zpool = r#"#!/bin/sh
+g() { case $1 in zroot) echo 11 ;; data) echo 22 ;; esac; }
+[ "$1" = get ] && { g "$6"; exit; }
+f=${2#cachefile=}; echo "set $3" >>"$LOG"; echo "$3" >>"$LOG.pools"
+[ "$(grep -c ^set "$LOG")" -gt "$BAD" ] || { [ -n "$STALE" ] || rm "$f"; eval "${THEN:-exit 0}"; }
+sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done | sort >"$f"
+"#;
+        let fakes = [
+            ("zpool", zpool),
+            ("fsync", "#!/bin/sh\necho \"fsync $(for f; do echo \"${f##*/}\"; done | xargs)\" >>\"$LOG\"\n"),
+            ("zdb", "#!/bin/sh\n[ \"$1 $2\" = '-C -U' ] && [ -z \"$NO_ZDB\" ] && cat \"$3\"\n"),
+            ("stat", "#!/bin/sh\necho 0\n"),
+        ];
+        for (name, text) in fakes {
+            std::fs::write(bin.join(name), text).unwrap();
+            crate::testutil::executable(bin.join(name));
+        }
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let (cache, log) = (t.join("etc/zfs/zpool.cache"), root.join("log"));
+        let run = |bad: u32, more: &[(&str, &str)]| {
+            for f in ["log", "log.pools"] {
+                let _ = std::fs::remove_file(root.join(f));
+            }
+            let mut c = std::process::Command::new("sh");
+            let script = script.replace("/mnt/bko-target", &t.display().to_string());
+            c.arg("-c").arg(script.replace(crate::load::RUN_DIR, &own.display().to_string()));
+            c.env("PATH", &path).env("LOG", &log).env("BAD", bad.to_string()).envs(more.iter().copied());
+            let o = c.output().unwrap();
+            let said = String::from_utf8_lossy(&o.stderr).to_string();
+            (o.status.success(), said, std::fs::read_to_string(&log).unwrap_or_default())
+        };
+        let new = || {
+            let _ = std::fs::remove_dir_all(&t);
+            for d in ["etc/zfs", "boot/zfs"] {
+                std::fs::create_dir_all(t.join(d)).unwrap();
+                std::fs::write(t.join(d).join("zpool.cache"), "    pool_guid: 1\n").unwrap();
+            }
+        };
+        let both = "    pool_guid: 11\n    pool_guid: 22\n";
+        let holds = |what: &str| {
+            for d in ["etc/zfs", "boot/zfs"] {
+                let all = std::fs::read_dir(t.join(d)).unwrap().map(|e| e.unwrap().file_name());
+                assert_eq!(all.collect::<Vec<_>>(), ["zpool.cache"], "{what}: nothing beside it");
+                assert_eq!(std::fs::read_to_string(t.join(d).join("zpool.cache")).unwrap(), both, "{what}: {d}");
+            }
+        };
+        let one = "fsync zpool.cache run\nset zroot\n";
+        let two = "fsync zpool.cache run\nset data\nfsync zpool.cache\nfsync zpool.cache\n";
+
+        // As it should go; and run again.
+        new();
+        for _ in 0..2 {
+            assert_eq!(run(0, &[]), (true, String::new(), format!("{one}{two}")));
+            holds("good");
+        }
+        // Deleted once: set again, for either pool.
+        new();
+        assert_eq!(run(1, &[]), (true, String::new(), format!("{one}{one}{two}")));
+        holds("deleted once");
+        // Each time: it fails and says what to do.
+        for more in [&[][..], &[("STALE", "1")][..], &[("NO_ZDB", "1")][..]] {
+            new();
+            let (ok, said, sets) = run(99, more);
+            assert!(!ok && sets.matches("set zroot").count() == 2 && !sets.contains("set data"), "{more:?}: {sets}");
+            for x in ["ZFS didn't write its cache file (", "though zpool set reported no error", "at its start: zroot data. To put it right, run this step again.", "mount -u / && zpool import -f POOL"] {
+                assert!(said.contains(x), "{more:?}: {x:?}: {said}");
+            }
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), "    pool_guid: 1\n", "{more:?}");
+            assert_eq!(run(0, &[]).1, "", "{more:?}");
+            holds("run again");
+        }
+        // `zpool set` fails with the file gone, or the machine stops there: the restored
+        // files are there still, and the step, run again, writes them, not a warning.
+        for then in ["exit 1", "kill -9 $PPID; exit 0"] {
+            new();
+            let (ok, _, sets) = run(1, &[("THEN", then)]);
+            assert!(!ok && sets == one && !own.join("zpool.cache").exists(), "{then}: {sets}");
+            assert_eq!(std::fs::read_to_string(&cache).unwrap(), "    pool_guid: 1\n", "{then}");
+            assert_eq!(run(0, &[]), (true, String::new(), format!("{one}{two}")), "{then}");
+            holds(then);
+        }
+        // No zdb that can read it: a file that isn't empty will do.
+        new();
+        assert!(run(0, &[("NO_ZDB", "1")]).0);
+        holds("no zdb");
+        // No place for ZFS's own file: said, and nothing written.
+        new();
+        std::fs::remove_dir_all(&own).unwrap();
+        let (ok, said, _) = run(0, &[]);
+        assert!(!ok && said.contains("ZFS couldn't write its cache file (") && said.contains("start: zroot data. Put that right"), "{said}");
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "    pool_guid: 1\n");
+    }
+
+    /// Tester U, 2026-12-29: a zpool.cache that the source has immutable (schg) comes
+    /// back so, and the step couldn't write it, however often it ran.  Each flag that
+    /// stops a write is cleared for it and set again, after a failure too.
+    #[test]
+    fn a_zpool_cache_that_a_flag_protects_is_written_and_keeps_it() {
+        use crate::load::Stage;
+        let f = format!("{}/tests/corpus/freebsd15-geli/src.json", env!("CARGO_MANIFEST_DIR"));
+        let b = plan(j(&std::fs::read_to_string(f).unwrap()), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let mut all = b.stage(Stage::Boot).iter();
+        let script = all.find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile"))).unwrap().argv[2].clone();
+        let tmp = crate::testutil::TempDir::new("zpool-cache-flags");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (bin, t, own, flags) = (root.join("bin"), root.join("t"), root.join("run"), root.join("flags"));
+        for d in [&bin, &own, &flags] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // A file's flags are in $FLAGS (octal), and its mode has the write that they stop.
+        // cat stops at $CAT, the second file's alone where $ONLY says so.
+        let fakes = [
+            ("zpool", "[ \"$1\" = get ] && { echo 11; exit; }; echo new >\"${2#cachefile=}\"\n"),
+            ("fsync", ""),
+            ("zdb", ""),
+            ("cat", "eval \"$CAT\"; sed '' \"$1\"\n"),
+            ("stat", r#"o=$(sed '' "$FLAGS/$(echo "$3" | tr / _)")
+case $2 in %Of) echo $o ;; %Sf) case $o in 400000) echo schg ;; 2) echo uchg ;; 1000000) echo sappnd ;; 4) echo uappnd ;; 404000) echo schg,uarch ;; esac ;; esac
+"#),
+            ("chflags", r#"n=$FLAGS/$(echo "$2" | tr / _); echo "$1" >>"$FLAGS.log"
+[ "$1" != "$REFUSE" ] || { echo "chflags: $2: Operation not permitted" >&2; exit 1; }
+case $1 in noschg,nouchg,nosappnd,nouappnd) printf '%o\n' $((0$(sed '' "$n") & ~0x60006)) >"$n.new" ;; *) echo "$1" >"$n.new" ;; esac
+mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || chmod 444 "$2"
+"#),
+        ];
+        for (name, text) in fakes {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{text}")).unwrap();
+            crate::testutil::executable(bin.join(name));
+        }
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let script = script.replace("/mnt/bko-target", &t.display().to_string());
+        let script = script.replace(crate::load::RUN_DIR, &own.display().to_string());
+        let files = [t.join("etc/zfs/zpool.cache"), t.join("boot/zfs/zpool.cache")];
+        let kept = |f: &std::path::Path| flags.join(f.display().to_string().replace('/', "_"));
+        let calls = root.join("flags.log");
+        // Both files, with flags O; then the step, with MORE set.
+        let new = |o: &str| {
+            let _ = std::fs::remove_dir_all(&t);
+            for f in &files {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, "old\n").unwrap();
+                std::fs::write(kept(f), format!("{o}\n")).unwrap();
+                if o != "0" && o != "4000" {
+                    std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+                }
+            }
+        };
+        let run = |more: &[(&str, &str)]| {
+            let _ = std::fs::remove_file(&calls);
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(&script).env("PATH", &path).env("FLAGS", &flags).envs(more.iter().copied());
+            let o = c.output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+        };
+        // Each file's contents and flags.
+        let now = || files.each_ref().map(|f| std::fs::read_to_string(f).unwrap() + &std::fs::read_to_string(kept(f)).unwrap());
+        let good = (true, String::new());
+        for o in ["400000", "2", "1000000", "4", "404000"] {
+            new(o);
+            for _ in 0..2 {
+                assert_eq!(run(&[]), good, "{o}");
+                assert_eq!(now(), [format!("new\n{o}\n"), format!("new\n{o}\n")], "{o}");
+            }
+        }
+        // None that stops it: none is touched.
+        for o in ["0", "4000"] {
+            new(o);
+            assert_eq!(run(&[]), good, "{o}");
+            assert!(!calls.exists() && now()[0] == format!("new\n{o}\n"), "{o}");
+        }
+        // No room: said, each flag there again, and the other file still tried; run again.
+        new("404000");
+        let (ok, said) = run(&[("CAT", "echo 'cat: stdout: No space left on device' >&2; exit 1")]);
+        assert!(!ok && now() == ["404000\n", "404000\n"], "{said}: {:?}", now());
+        for f in &files {
+            for x in ["The restored system's zpool.cache (@) couldn't be written, for the reason above", "is there room? df @; does a flag stop it? ls -lo @"] {
+                let x = x.replace('@', &f.display().to_string());
+                assert!(said.contains(&x), "{x}: {said}");
+            }
+        }
+        assert!(said.contains("then run this step again. If it fails again, start the restored system") && !said.contains("warning"), "{said}");
+        assert_eq!(run(&[]), good);
+        assert_eq!(now(), ["new\n404000\n", "new\n404000\n"]);
+        // The flags can't be set again: a warning with what to run.
+        new("400000");
+        let (ok, said) = run(&[("REFUSE", "400000")]);
+        let f = files[0].display();
+        let x = format!("warning: {f} had the flags schg, as on the source. This step cleared them to write the file, and couldn't set them again. Set them now: chflags schg {f}\n");
+        assert!(ok && said.contains(&x), "{said}");
+        // The power goes in between: run again, it is written, without the flag (as the
+        // README says).
+        new("400000");
+        assert!(!run(&[("CAT", "kill -9 $PPID; exit 1")]).0);
+        assert_eq!(now(), ["0\n", "old\n400000\n"]);
+        assert_eq!(run(&[]), good);
+        assert_eq!(now(), ["new\n0\n", "new\n400000\n"]);
+        // Ctrl-C there doesn't stop it.
+        new("400000");
+        assert_eq!(run(&[("CAT", "kill -INT $PPID; kill -TERM $PPID")]), good);
+        assert_eq!(now(), ["new\n400000\n", "new\n400000\n"]);
+        // The flags can't be cleared (root can write a file whose mode says no, so the
+        // fake holds for others alone).
+        new("400000");
+        let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd")]);
+        if now()[0].starts_with("old") {
+            assert!(!ok && said.contains("Operation not permitted") && said.contains("sysctl kern.securelevel"), "{said}");
+            assert_eq!(now(), ["old\n400000\n", "old\n400000\n"]);
+        }
     }
 
     #[test]

@@ -166,6 +166,22 @@ class ProjectId(unittest.TestCase):
         for b in (none, zero):
             self.assertEqual(differ(b, five), {"other-xattr": ["f"], "project ID": ["f"]})
 
+    def test_own_id_of_0_on_bcachefs_is_none(self):
+        # bcachefs.project: the ID set on the entry itself, beside the one it has.
+        own, has = "bcachefs.project", "bcachefs_effective.project"
+        none, zero, id42, id43 = (recorded(x, fstype="bcachefs") for x in (
+            {}, {own: b"0", has: b"0"}, {own: b"42", has: b"42"}, {own: b"43", has: b"43"}))
+        inherited = recorded({has: b"42"}, fstype="bcachefs")
+        self.assertEqual((differ(none, zero), differ(zero, none)), ({}, {}))
+        for b, a, attrs in ((zero, inherited, 1), (none, id42, 2), (zero, id42, 2), (id42, id43, 2)):
+            for x, y in ((b, a), (a, b)):
+                self.assertEqual(differ(x, y), {"other-xattr": ["f"] * attrs, "project ID": ["f"]}, (x, y))
+        # By the attribute alone too.
+        for b, a, differs in ((None, b"0", False), (b"0", b"42", True), (None, b"42", True), (b"42", b"43", True)):
+            for x, y in ((b, a), (a, b)):
+                e, f = (recorded({} if v is None else {own: v}) for v in (x, y))
+                self.assertEqual(differ(e, f), {"other-xattr": ["f"]} if differs else {}, (x, y))
+
 
 class UnreadableXattrs(unittest.TestCase):
     ATTRS = {"security.selinux": b"label", "system.posix_acl_access": b"acl", "user.a": b"1"}

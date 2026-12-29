@@ -12,6 +12,9 @@ usage:
   bko-backup check [--full] [--repair]
   bko-backup prune [--dry-run]   drop old backups now, free their room
   bko-backup verify-release [--older] [--list] MANIFEST [FILE...]   check a release's signature and files
+  bko-backup install [--switch]   put this bundle in its place, or over an older one;
+                                  asks nothing, sets up nothing (--switch: for backotter-get,
+                                  which removes the package next)
   bko-backup --version [--json]
   bko-backup --help
 
@@ -59,6 +62,9 @@ pub enum Command {
         older: bool,
         list: bool,
     },
+    Install {
+        switch: bool,
+    },
 }
 
 /// Parses ARGS (without the program's name).
@@ -67,9 +73,9 @@ pub enum Command {
 ///
 /// What is wrong with them: exit status 2.
 pub fn parse(args: &[String]) -> Result<Command, String> {
-    let Some(first) = args.first() else {
-        return Err("say setup, run, status, stick, check, prune or verify-release".into());
-    };
+    let first = args
+        .first()
+        .ok_or("say setup, run, status, stick, check, prune, verify-release or install")?;
     let rest = &args[1..];
     match first.as_str() {
         "-h" | "--help" => {
@@ -158,6 +164,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 older,
                 list,
             })
+        }
+        "install" => {
+            let mut f = Flags::new(rest, &[], &["--switch"], first)?;
+            let switch = f.switch("--switch");
+            f.done().map(|()| Command::Install { switch })
         }
         other => Err(format!("unknown command {other:?}")),
     }
@@ -325,6 +336,9 @@ mod tests {
                 list: true
             })
         );
+        for (line, switch) in [("install", false), ("install --switch", true)] {
+            assert_eq!(p(line), Ok(Command::Install { switch }));
+        }
     }
 
     #[test]
@@ -352,7 +366,9 @@ mod tests {
             ("prune --full", "unknown argument"),
             ("prune latest", "unknown argument"),
             ("setup --json", "unknown argument"),
-            ("", "or verify-release"),
+            ("", "or install"),
+            ("install /usr/local", "unknown argument"),
+            ("install --switch --switch", "given twice"),
             ("verify-release", "name the release's list"),
             ("verify-release --older", "name the release's list"),
             ("verify-release l.json --json", "unknown argument"),
@@ -375,6 +391,7 @@ mod tests {
             "check",
             "prune",
             "verify-release",
+            "install",
             "--version",
         ] {
             assert!(USAGE.contains(&format!("bko-backup {c}")), "{c}");

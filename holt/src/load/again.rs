@@ -196,6 +196,10 @@ impl Runner for Archiver {
         _: &[(String, String)],
         _: bool,
     ) -> Result<String, String> {
+        // Whether the backup can be read (inbackup.rs): it can.
+        if args.contains(&"ls") {
+            return Ok("fstab\n".into());
+        }
         let mut says = self.0.borrow_mut();
         says.asked.push(format!("{path} {}", args.join(" ")));
         says.answer.clone()

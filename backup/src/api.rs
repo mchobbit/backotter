@@ -33,6 +33,7 @@ pub const BUILT: &[&str] = &[
     "stick",
     "prune",
     "verify-release",
+    "install",
 ];
 
 /// Whether A is `--json` or `--json=N`.

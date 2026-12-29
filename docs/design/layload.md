@@ -1026,6 +1026,11 @@ efivarfs bound in):
      `grub-install --target=x86_64-efi --bootloader-id=debian --no-nvram`
      and a copy to `EFI/boot/bootx64.efi`; then one `update-grub` (os-prober
      off) and no initramfs rebuild.  `efi_entries` makes `TrueNAS-N`.
+   - MX Linux and antiX beside another system on the ESP: `grub-install`
+     goes to `EFI/MX` (`EFI/antiX`).  Then `EFI/debian/grub.cfg`, where the
+     Debian that it leads to isn't restored, gets the content of
+     `EFI/MX/grub.cfg` (docs/design/mx.md, "An ESP shared with a real
+     Debian").
    - rEFInd (PikaOS): nothing installed.  Its binaries, drivers, theme and
      `refind.conf` (in `EFI/refind` and `EFI/BOOT`) come back with the ESP,
      and `refind_linux.conf` with /boot; only the NVRAM entry is made, when

@@ -7,13 +7,19 @@
 //! there or one folder up (the tarball's top).  Every file is checked
 //! against the sums before anything is copied, and the running program
 //! must be the bundle's bko-backup.  `/usr/local/lib` and
-//! `/usr/local/sbin` (and the folders above) must be closed to other users
-//! before anything is written.  The copy goes to
+//! `/usr/local/sbin` (and the folders above) must be closed to other
+//! users before anything is written, and a folder that holds others' files
+//! too isn't replaced (`only_ours`).  The copy goes to
 //! `/usr/local/lib/backotter/`, written whole beside it, checked, then
 //! swapped in at once (the sums flat), and `/usr/local/sbin/bko-backup` is
 //! a link to the installed bko-backup, for people to type (the timer and
 //! the cron line run the bundle's path).  Then `bundle::verify` checks it
 //! as every run does.
+//!
+//! A bundle may hold a fourth file, the script `backotter-get`
+//! (docs/design/distribution.md, "Built (DI4)"), linked in
+//! `/usr/local/bin` if that is closed to other users.  One without it is
+//! as good: the image's may be.
 //!
 //! The package's bko-backup (`/usr/libexec/backotter/`, run/place.rs)
 //! copies and links nothing: its bundle is checked where it is
@@ -33,6 +39,18 @@ pub const BACKUP: &str = "bko-backup";
 /// The bundle's three programs.
 pub const FILES: [&str; 3] = [BACKUP, HOLT, RUSTIC];
 
+/// The script that upgrades and removes this program: in a bundle when its
+/// sums name it.  No program of the bundle starts it.
+pub const GET: &str = "backotter-get";
+
+/// The folders of the tarball's two links (run/place.rs): `SBIN/bko-backup`
+/// and `BIN/backotter-get`.
+#[derive(Debug, Clone)]
+pub struct Links {
+    pub sbin: PathBuf,
+    pub bin: PathBuf,
+}
+
 /// The `linux-<arch>` folder name for this machine's architecture.
 pub fn arch() -> &'static str {
     match std::env::consts::ARCH {
@@ -46,7 +64,8 @@ fn fail(text: impl Into<String>) -> Stop {
     Stop::new(Exit::Failed, "bundle", text)
 }
 
-/// A bundle found: each of `FILES` with where it is and its sum.
+/// A bundle found: each of `FILES`, and `GET` if it has one, with where it
+/// is and its sum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub sums: PathBuf,
@@ -95,7 +114,7 @@ pub fn find(folder: &Path, arch: &str) -> Result<Source, Stop> {
             if dir.is_some_and(|d| d != format!("linux-{arch}")) {
                 continue;
             }
-            if !FILES.contains(&base) {
+            if !FILES.contains(&base) && base != GET {
                 continue;
             }
             let at = match dir {
@@ -104,7 +123,7 @@ pub fn find(folder: &Path, arch: &str) -> Result<Source, Stop> {
             };
             files.push((base.to_string(), at, hash.to_string()));
         }
-        for need in FILES {
+        for need in FILES.into_iter().chain([GET]) {
             let n = files.iter().filter(|(n, _, _)| n == need).count();
             if n > 1 {
                 return Err(fail(format!(
@@ -112,7 +131,7 @@ pub fn find(folder: &Path, arch: &str) -> Result<Source, Stop> {
                     sums.display()
                 )));
             }
-            if n == 0 {
+            if n == 0 && need != GET {
                 return Err(fail(format!(
                     "{} doesn't name {need} for linux-{arch}",
                     sums.display()
@@ -148,7 +167,7 @@ fn read_checked(src: &Source, running: &[u8]) -> Result<Vec<(String, Vec<u8>, St
         }
         if name == BACKUP && b != running {
             return Err(fail(format!(
-                "this bko-backup isn't the bundle's {}: run that one's setup",
+                "this bko-backup isn't the bundle's {}: run that one instead",
                 at.display()
             )));
         }
@@ -192,22 +211,94 @@ fn nearest(p: &Path) -> &Path {
     at
 }
 
-/// Whether DEST and SBIN can hold what root runs: each, or the nearest
-/// folder above it that is there, and every folder above that, belongs to
-/// root (or this user) and no one else can write it (`bundle::verify`'s
-/// rule).  Checked before anything is written: a group that could write
-/// /usr/local/sbin could replace the link root runs.
+/// Whether DEST and LINKS' `sbin` can hold what root runs: each, or the
+/// nearest folder above it that is there, and every folder above that,
+/// belongs to root (or this user) and no one else can write it
+/// (`bundle::verify`'s rule).  (`bin` isn't asked: `commit` makes no link
+/// in an open one.)  And `SBIN/bko-backup` is a link or isn't
+/// there.  Checked before anything is written: a group that could write
+/// /usr/local/sbin could replace the link root runs, and the bundle there
+/// now stays when the new one's link can't be made.
 ///
 /// # Errors
 ///
-/// Exit 1, naming the folder and what to do.
-pub fn check_places(dest: &Path, sbin: Option<&Path>) -> Result<(), Stop> {
-    for p in std::iter::once(dest).chain(sbin) {
+/// Exit 1, naming the folder or the file and what to do.
+pub fn check_places(dest: &Path, links: Option<&Links>) -> Result<(), Stop> {
+    for p in std::iter::once(dest).chain(links.map(|l| l.sbin.as_path())) {
         bundle::closed_dir(nearest(p)).map_err(|e| {
             fail(format!(
-                "{e}: the bundle can't be installed there safely (chmod go-w, chown root, then run setup again)"
+                "{e}: the bundle can't be installed there safely (chmod go-w, chown root, then run this again)"
             ))
         })?;
+    }
+    match links.map(|l| l.sbin.join(BACKUP)) {
+        Some(at) if occupied(&at)? => Err(fail(format!(
+            "{} is there and isn't a link to the bundle's: move it away, then run this again",
+            at.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// DEST is about to be replaced and removed: it must hold nothing but a
+/// bundle's own files.
+///
+/// # Errors
+///
+/// Exit 3, naming (some of) the others; exit 1: it can't be read.
+fn only_ours(dest: &Path) -> Result<(), Stop> {
+    let cant = |e: std::io::Error| fail(format!("{}: {e}", dest.display()));
+    let mut others = Vec::new();
+    match std::fs::read_dir(dest) {
+        Ok(dir) => {
+            for e in dir {
+                let name = e.map_err(cant)?.file_name();
+                let ours = |n: &str| name == *n;
+                if !FILES.into_iter().chain([SUMS, GET]).any(ours) {
+                    others.push(name.to_string_lossy().into_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(cant(e)),
+    }
+    if others.is_empty() {
+        return Ok(());
+    }
+    others.sort();
+    if others.len() > 5 {
+        others.truncate(5);
+        others.push("...".into());
+    }
+    Err(Stop::new(
+        Exit::Refused,
+        "other_files",
+        format!(
+            "{} also has files that aren't BackOtter's, and they would be deleted with it: {} (move them away, then run this again)",
+            dest.display(),
+            others.join(", ")
+        ),
+    ))
+}
+
+/// Whether something that isn't a link is at AT: not ours.
+fn occupied(at: &Path) -> Result<bool, Stop> {
+    match std::fs::symlink_metadata(at) {
+        Ok(m) => Ok(!m.file_type().is_symlink()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(fail(format!("{}: {e}", at.display()))),
+    }
+}
+
+/// DIR and each missing folder above it made, 0755 whatever the umask.
+fn make_dirs(dir: &Path) -> Result<(), Stop> {
+    let missing: Vec<&Path> = dir.ancestors().take_while(|d| !d.is_dir()).collect();
+    for d in missing.into_iter().rev() {
+        std::fs::create_dir(d)
+            .and_then(|()| {
+                std::fs::set_permissions(d, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            })
+            .map_err(|e| fail(format!("can't make {}: {e}", d.display())))?;
     }
     Ok(())
 }
@@ -307,17 +398,21 @@ impl Staged {
     }
 
     /// The bundle put in DEST's place in one step (`swap_in`), the earlier
-    /// one removed after; then checked as runs check it, and the link
-    /// `SBIN/bko-backup` to it (SBIN None: no link, for tests that can't
-    /// write one).  The lines said.
+    /// one removed after; then checked as runs check it, and LINKS to it
+    /// (None: the package's, which has its own).  The lines said.
     ///
     /// # Errors
     ///
     /// Exit 1: it couldn't be put in place, `bundle::verify` refuses it,
-    /// or something else is at the link's place.
-    pub fn commit(mut self, sbin: Option<&Path>) -> Result<Vec<String>, Stop> {
+    /// or something else is at the link's place (the earlier one stays).
+    /// Exit 3: as `only_ours`.
+    pub fn commit(mut self, links: Option<&Links>) -> Result<Vec<String>, Stop> {
         let mut said = Vec::new();
+        if links.is_some() {
+            check_places(&self.dest, links)?;
+        }
         if self.fresh {
+            only_ours(&self.dest)?;
             let parent = self.dest.parent().unwrap_or(Path::new("/"));
             let had = swap_in(&self.dir, &self.dest)
                 .map_err(|e| fail(format!("can't put {} in place: {e}", self.dest.display())))?;
@@ -346,8 +441,39 @@ impl Staged {
             None if !self.fresh => said.push(format!("the bundle in {dest} is this one")),
             None => {}
         }
-        if let Some(sbin) = sbin {
-            said.extend(link(&self.dest.join(BACKUP), sbin)?);
+        if let Some(l) = links {
+            said.extend(link(&self.dest.join(BACKUP), &l.sbin)?);
+            let (get, at) = (self.dest.join(GET), l.bin.join(GET));
+            if !now.iter().any(|(n, _)| n == GET) {
+                // (An earlier bundle's link.)
+                if std::fs::read_link(&at).is_ok_and(|to| to == get) {
+                    std::fs::remove_file(&at)
+                        .map_err(|e| fail(format!("can't remove {}: {e}", at.display())))?;
+                    said.push(format!("removed {}: this bundle has none", at.display()));
+                }
+            } else if occupied(&at)? {
+                // DECISION(own-backotter-get-stays): a file of the user's own at the link's place
+                // stays, and that is said, as BackOtter never starts it from there.
+                // Alternative: refuse, as for bko-backup. Default, not asked.
+                said.push(format!(
+                    "{} isn't a link to the bundle's, and stays as it is: the installed one is {}",
+                    at.display(),
+                    get.display()
+                ));
+            } else if std::fs::read_link(&at).is_ok_and(|to| to == get) {
+                // (There already, in an open folder too.)
+            } else if let Err(e) = bundle::closed_dir(nearest(&l.bin)) {
+                // DECISION(no-link-in-an-open-folder): where others can write in the link's folder,
+                // the link isn't made, and that is said: root never starts anything by it.
+                // Alternative: refuse, as for bko-backup's. Default, not asked.
+                said.push(format!(
+                    "{} isn't made: {e}. The installed one is {}",
+                    at.display(),
+                    get.display()
+                ));
+            } else {
+                said.extend(link(&get, &l.bin)?);
+            }
         }
         Ok(said)
     }
@@ -370,16 +496,16 @@ impl Drop for Staged {
 ///
 /// # Errors
 ///
-/// Exit 1: a folder others could write (`check_places`, SBIN's too), a
-/// source file that isn't the one its sums name, a write that failed, or
-/// a bundle `bundle::verify` refuses.
+/// Exit 1: a folder others could write or a file at the link's place
+/// (`check_places`), a source file that isn't the one its sums name, a write that failed, or
+/// a bundle `bundle::verify` refuses.  Exit 3: as `only_ours`.
 pub fn stage(
     src: &Source,
     dest: &Path,
-    sbin: Option<&Path>,
+    links: Option<&Links>,
     running: &[u8],
 ) -> Result<Staged, Stop> {
-    check_places(dest, sbin)?;
+    check_places(dest, links)?;
     let files = read_checked(src, running)?;
     let same_place = src.files.iter().all(|(n, at, _)| {
         std::fs::canonicalize(at).ok() == std::fs::canonicalize(dest.join(n)).ok()
@@ -404,20 +530,9 @@ pub fn stage(
     let (Some(parent), Some(new)) = (dest.parent(), beside(dest)) else {
         return Err(fail(format!("{} names no folder", dest.display())));
     };
-    if !parent.is_dir() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(parent)
-            .map_err(|e| fail(format!("can't make {}: {e}", parent.display())))?;
-    }
-    // A stopped install's: never a link followed.
-    match std::fs::symlink_metadata(&new) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&new),
-        Ok(_) => std::fs::remove_file(&new),
-        Err(_) => Ok(()),
-    }
-    .map_err(|e| fail(format!("can't remove {}: {e}", new.display())))?;
+    only_ours(dest)?;
+    make_dirs(parent)?;
+    remove(&new)?; // (a stopped install's)
     std::fs::DirBuilder::new()
         .mode(0o755)
         .create(&new)
@@ -444,6 +559,35 @@ pub fn stage(
         .map_err(|e| fail(format!("{}: {e}", new.display())))?;
     bundle::verify(new)?;
     Ok(staged)
+}
+
+/// P removed, whatever it is, if it is there: never a link followed.
+fn remove(p: &Path) -> Result<bool, Stop> {
+    match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(_) => return Ok(false),
+    }
+    .map_err(|e| fail(format!("can't remove {}: {e}", p.display())))?;
+    Ok(true)
+}
+
+/// What a killed install left beside DEST removed: the bundle it was
+/// writing, or the earlier one (`swap_in`).  The lines said.
+///
+/// # Errors
+///
+/// Exit 1: it can't be removed.
+pub fn clear_leftovers(dest: &Path) -> Result<Vec<String>, Stop> {
+    let mut said = Vec::new();
+    if let Some(new) = beside(dest) {
+        for p in [new.with_extension("old"), new] {
+            if remove(&p)? {
+                said.push(format!("removed {}, a stopped install's", p.display()));
+            }
+        }
+    }
+    Ok(said)
 }
 
 /// The package's bundle in DIR, taken where it is: checked as runs check
@@ -491,7 +635,7 @@ pub fn first_on_path(sbin: &Path, ours: &Path) -> Option<String> {
     })
 }
 
-/// `stage`, then `commit`: SRC installed into DEST, linked from SBIN.
+/// `stage`, then `commit`: SRC installed into DEST, linked from LINKS.
 ///
 /// # Errors
 ///
@@ -499,39 +643,22 @@ pub fn first_on_path(sbin: &Path, ours: &Path) -> Option<String> {
 pub fn install(
     src: &Source,
     dest: &Path,
-    sbin: Option<&Path>,
+    links: Option<&Links>,
     running: &[u8],
 ) -> Result<Vec<String>, Stop> {
-    stage(src, dest, sbin, running)?.commit(sbin)
+    stage(src, dest, links, running)?.commit(links)
 }
 
-/// `SBIN/bko-backup` a link to TO: made, or one to elsewhere replaced; a
-/// file that isn't a link is not ours and is refused.
-fn link(to: &Path, sbin: &Path) -> Result<Vec<String>, Stop> {
-    let at = sbin.join(BACKUP);
-    match std::fs::symlink_metadata(&at) {
-        Ok(m) if m.file_type().is_symlink() => {
-            if std::fs::read_link(&at).ok().as_deref() == Some(to) {
-                return Ok(Vec::new());
-            }
-        }
-        Ok(_) => {
-            return Err(fail(format!(
-                "{} is there and isn't a link to the bundle's: move it away, then run setup again",
-                at.display()
-            )));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(fail(format!("{}: {e}", at.display()))),
+/// A link to TO in DIR, by TO's name: made, or one to elsewhere replaced.
+/// (`occupied` was asked before: what isn't a link is not ours.)
+fn link(to: &Path, dir: &Path) -> Result<Vec<String>, Stop> {
+    let name = to.file_name().unwrap_or_default();
+    let at = dir.join(name);
+    if std::fs::read_link(&at).is_ok_and(|now| now == to) {
+        return Ok(Vec::new());
     }
-    if !sbin.is_dir() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(sbin)
-            .map_err(|e| fail(format!("can't make {}: {e}", sbin.display())))?;
-    }
-    let tmp = sbin.join(".bko-backup.new");
+    make_dirs(dir)?;
+    let tmp = dir.join(format!(".{}.new", name.display()));
     let _ = std::fs::remove_file(&tmp);
     std::os::unix::fs::symlink(to, &tmp)
         .and_then(|()| std::fs::rename(&tmp, &at))
@@ -549,6 +676,13 @@ fn link(to: &Path, sbin: &Path) -> Result<Vec<String>, Stop> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    fn links(tp: &Path) -> Links {
+        Links {
+            sbin: tp.join("sbin"),
+            bin: tp.join("bin"),
+        }
+    }
 
     /// A backup-bin set in DIR: SHA256SUMS at the top, the programs in
     /// linux-ARCH/ (and an arm64 line the amd64 install passes over).
@@ -580,8 +714,9 @@ mod tests {
         assert_eq!(src.files.len(), 3);
         assert!(find(&sub, "riscv64").is_err());
         let dest = tp.join("lib/backotter");
-        let sbin = tp.join("sbin");
-        let said = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap();
+        let links = links(tp);
+        let sbin = links.sbin.clone();
+        let said = install(&src, &dest, Some(&links), b"bko-backup program").unwrap();
         assert!(said[0].starts_with("installed the bundle"), "{said:?}");
         for n in FILES {
             let m = std::fs::metadata(dest.join(n)).unwrap();
@@ -594,14 +729,14 @@ mod tests {
             dest.join(BACKUP)
         );
         // Again: the same bundle, nothing written.
-        let said = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap();
+        let said = install(&src, &dest, Some(&links), b"bko-backup program").unwrap();
         assert_eq!(
             said,
             [format!("the bundle in {} is this one", dest.display())]
         );
         // From the installed folder itself (setup run again from it).
         let inst = find(&dest, "amd64").unwrap();
-        install(&inst, &dest, Some(&sbin), b"bko-backup program").unwrap();
+        install(&inst, &dest, Some(&links), b"bko-backup program").unwrap();
         // Another bundle: swapped in whole, nothing left beside it.
         let sub2 = tp.join("tar2/linux-amd64");
         std::fs::create_dir_all(&sub2).unwrap();
@@ -617,7 +752,7 @@ mod tests {
         }
         std::fs::write(tp.join("tar2").join(SUMS), sums).unwrap();
         let src2 = find(&sub2, "amd64").unwrap();
-        let said = install(&src2, &dest, Some(&sbin), b"bko-backup program, version 2").unwrap();
+        let said = install(&src2, &dest, Some(&links), b"bko-backup program, version 2").unwrap();
         assert!(said[0].starts_with("installed the bundle"), "{said:?}");
         assert_eq!(
             std::fs::read(dest.join(HOLT)).unwrap(),
@@ -639,20 +774,25 @@ mod tests {
         let sub = set(&tp.join("tar"), "amd64");
         let src = find(&sub, "amd64").unwrap();
         // A group could write the sbin folder: nothing written anywhere.
-        let sbin = tp.join("sbin");
+        let links = links(tp);
+        let sbin = links.sbin.clone();
         std::fs::create_dir(&sbin).unwrap();
         std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o775)).unwrap();
         let dest = tp.join("lib/backotter");
-        let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
+        let e = install(&src, &dest, Some(&links), b"bko-backup program").unwrap_err();
         assert!(e.text.contains("can be written by other users"), "{e:?}");
         assert!(!tp.join("lib").exists());
-        // The lib folder's parent open: the same.
+        // The bin folder isn't asked: nothing of this bundle goes there.
         std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir(&links.bin).unwrap();
+        std::fs::set_permissions(&links.bin, std::fs::Permissions::from_mode(0o775)).unwrap();
+        install(&src, &dest, Some(&links), b"bko-backup program").unwrap();
+        // The lib folder's parent open: refused as well.
         let open = tp.join("open");
         std::fs::create_dir(&open).unwrap();
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         let dest = open.join("lib/backotter");
-        let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
+        let e = install(&src, &dest, Some(&links), b"bko-backup program").unwrap_err();
         assert!(e.text.contains("can be written by other users"), "{e:?}");
         assert!(!open.join("lib").exists());
     }
@@ -680,13 +820,102 @@ mod tests {
         // A file at the link's place that isn't ours.
         let sub = set(&tp.join("tar2"), "amd64");
         let src = find(&sub, "amd64").unwrap();
-        let sbin = tp.join("sbin");
+        let links = links(tp);
+        let sbin = links.sbin.clone();
         std::fs::create_dir_all(&sbin).unwrap();
         // Not the umask's mode: a folder its group can write is refused before.
         std::fs::set_permissions(&sbin, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(sbin.join(BACKUP), b"#!/bin/sh\n").unwrap();
-        let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
+        let e = install(&src, &dest, Some(&links), b"bko-backup program").unwrap_err();
         assert!(e.text.contains("isn't a link"), "{e:?}");
+        assert!(!dest.exists(), "refused before anything is written");
+        // One that came since: the earlier bundle stays.
+        std::fs::remove_file(sbin.join(BACKUP)).unwrap();
+        let staged = stage(&src, &dest, Some(&links), b"bko-backup program").unwrap();
+        std::fs::write(sbin.join(BACKUP), b"#!/bin/sh\n").unwrap();
+        let e = staged.commit(Some(&links)).unwrap_err();
+        assert!(e.text.contains("isn't a link"), "{e:?}");
+        assert!(!dest.exists() && !beside(&dest).unwrap().exists());
+    }
+
+    /// A bundle with backotter-get: installed and linked with the others; a
+    /// file of the user's own in the link's place stays; a later bundle
+    /// without it takes the link away.
+    #[test]
+    fn with_backotter_get() {
+        let t = bko_holt::testutil::TempDir::new("bkob-install-get");
+        let tp = t.path();
+        std::fs::set_permissions(tp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let get = b"#!/bin/sh\n# backotter-get\n";
+        let bundle_of = |name: &str, tag: &str, get: Option<&[u8]>| {
+            let sub = tp.join(name).join("linux-amd64");
+            std::fs::create_dir_all(&sub).unwrap();
+            let mut sums = String::new();
+            let programs = FILES.map(|n| (n, format!("{n}{tag}").into_bytes()));
+            for (n, b) in programs.into_iter().chain(get.map(|g| (GET, g.to_vec()))) {
+                std::fs::write(sub.join(n), &b).unwrap();
+                let sum = bko_holt::bytes::sha256_hex(&b);
+                let _ = writeln!(sums, "{sum}  linux-amd64/{n}");
+            }
+            std::fs::write(tp.join(name).join(SUMS), sums).unwrap();
+            find(&sub, "amd64").unwrap()
+        };
+        let with = bundle_of("with", "", Some(get));
+        assert_eq!(with.files.len(), 4);
+        let (dest, links) = (tp.join("lib/backotter"), links(tp));
+        let at = links.bin.join(GET);
+        let put = |src: &Source, running: &[u8]| install(src, &dest, Some(&links), running);
+        put(&with, b"bko-backup").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&dest.join(GET)), 0o755);
+        assert_eq!(std::fs::read(&at).unwrap(), get);
+        assert_eq!(std::fs::read_link(&at).unwrap(), dest.join(GET));
+        let sums = std::fs::read_to_string(dest.join(SUMS)).unwrap();
+        assert!(sums.contains("  backotter-get\n"), "{sums}");
+        // From the installed folder: a link that is gone comes back.
+        std::fs::remove_file(&at).unwrap();
+        put(&find(&dest, "amd64").unwrap(), b"bko-backup").unwrap();
+        assert_eq!(std::fs::read_link(&at).unwrap(), dest.join(GET));
+        // The three the same, and only the script another: a new bundle.
+        let newer = bundle_of("newer", "", Some(b"#!/bin/sh\n# newer\n"));
+        put(&newer, b"bko-backup").unwrap();
+        assert_eq!(std::fs::read(&at).unwrap(), b"#!/bin/sh\n# newer\n");
+        // The user's own file.
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, b"saved by hand").unwrap();
+        let said = put(&with, b"bko-backup").unwrap();
+        assert!(
+            said.iter().any(|l| l.contains("stays as it is")),
+            "{said:?}"
+        );
+        assert_eq!(std::fs::read(&at).unwrap(), b"saved by hand");
+        // Another bundle, which has none: the link goes, not that file.
+        let without = bundle_of("without", " 2", None);
+        put(&without, b"bko-backup 2").unwrap();
+        assert!(at.exists() && !dest.join(GET).exists());
+        std::fs::remove_file(&at).unwrap();
+        put(&with, b"bko-backup").unwrap();
+        put(&without, b"bko-backup 2").unwrap();
+        assert!(std::fs::symlink_metadata(&at).is_err());
+        // Named twice: refused.
+        let sums = tp.join("with").join(SUMS);
+        let mut twice = std::fs::read_to_string(&sums).unwrap();
+        let last = twice.lines().last().unwrap().to_string();
+        let _ = writeln!(twice, "{last}");
+        std::fs::write(&sums, twice).unwrap();
+        let e = find(&tp.join("with/linux-amd64"), "amd64").unwrap_err();
+        assert!(
+            e.text.contains("names backotter-get for linux-amd64 twice"),
+            "{e:?}"
+        );
+        // What killed installs leave, a link too: gone, and nothing it led to.
+        let new = beside(&dest).unwrap();
+        std::fs::create_dir(&new).unwrap();
+        std::fs::write(new.join("x"), b"").unwrap();
+        std::os::unix::fs::symlink(&dest, new.with_extension("old")).unwrap();
+        assert_eq!(clear_leftovers(&dest).unwrap().len(), 2);
+        assert!(clear_leftovers(&dest).unwrap().is_empty());
+        bundle::verify(&dest).unwrap();
     }
 
     /// The package's bundle: taken as it is, nothing written, no link; and

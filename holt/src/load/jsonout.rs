@@ -523,7 +523,7 @@ fn disk_json(t: &TargetDisk) -> Obj {
 /// This machine (`here`): its DMI UUID as the dump reads it, how it booted,
 /// whether UEFI variables can be written here.
 /// How this machine booted: uefi, bios, or None where it can't be told.
-fn boot_mode_here(sys: &Sys) -> Option<&'static str> {
+pub(crate) fn boot_mode_here(sys: &Sys) -> Option<&'static str> {
     use crate::other::Family;
     let bootmethod =
         |out: Option<String>| match out.map(|s| s.trim().to_ascii_lowercase()).as_deref() {

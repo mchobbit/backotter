@@ -282,6 +282,7 @@ by name, rather than make a backup that would restore wrong.
 
 ```
 bko-backup setup [--answers FILE] [--new-id]   interactive, once (again to change it)
+bko-backup install [--switch]
 bko-backup run [--dry-run] [--json] [--no-stick]
 bko-backup status [--json]
 bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
@@ -296,6 +297,9 @@ bko-backup --version [--json]
   file of the answers, for tests and BackShot1; the password from a file
   it names).  `--new-id`: a new install ID, for a real second machine
   restored from another's backup (open question 11).
+- `install`: only setup's step 2, for backotter-get: puts a tarball's bundle
+  in place, or over an older one, and asks nothing (distribution.md,
+  "Built (DI4)", with `--switch` and its exit statuses).
 - `run`: one backup, never prompts.  What the timer runs.  `--dry-run`
   does every check (supported system, coverage, LUKS keyslots, target
   reachable, room, what would be snapshotted and what read live) and
@@ -376,6 +380,7 @@ refuses: see setup step 11).
    and shows what a backup would capture and how (the capture table,
    below).
 2. Install the bundle (open question 2); a package's stays where it is.
+   `bko-backup install` does this step alone.
 3. **What is backed up.**  Every file system the system mounts or names
    in fstab (and every ZFS dataset of its pools), listed by disk with
    model, size and serial.  The internal disks the system needs (dump's
@@ -463,7 +468,8 @@ install.rs, schedule.rs, live.rs the machine's), backup/src/status.rs;
 whole-setup test tests/setup_whole.rs with rustic-bko .10 and bko-holt, no
 root).*  Where this section left it open:
 - Order: refusals, the bundle found and checked (and `/usr/local/lib`,
-  `/usr/local/sbin` and the folders above them closed to other users; a
+  `/usr/local/sbin`, `/usr/local/bin` and the folders above them closed to
+  other users, and no plain file where the link goes; a
   package's bundle only checked where it is, and two bundles refused
   first of all: DI1),
   then the target (step 4) before the disks (step 3), so the target's
@@ -657,8 +663,9 @@ root).*  Where this section left it open:
   random minute and hour, the job's output to `logger -t bko-backup`
   where there is one; dcron (told by its program: "dillon's cron daemon",
   `cron.update`) reads that folder's lines without a user field and
-  without variable lines, so its line has neither (not checked on a
-  dcron machine yet).  "Live" for cron is only that the daemon still
+  without variable lines, so its line has neither (on Void, dcron
+  started a backup from it, 2026-12-29; after a restart, see
+  distribution.md, "Built (DI4)").  "Live" for cron is only that the daemon still
   runs; a job isn't run to prove it.  An earlier setup's cron file goes
   when the timer takes over.  The first run, when asked for, starts
   after setup's lock is released.
@@ -2371,7 +2378,9 @@ this spec left it open:
   has no HTTP or TLS of its own and the machine may have no Python.
 - Cache: `/var/cache/backotter/rustic` (rustic's `--cache-dir`), its
   contents excluded from the backup (the folder kept), so a daily run
-  doesn't read every pack's index again.  Said at setup.  The checks
+  doesn't read every pack's index again.  Said at setup.  So are the
+  contents of `/var/cache/backotter/images`, the rescue images that
+  backotter-get keeps (distribution.md, D4).  The checks
   never use it: every rustic-bko `check`, a run's whole read-back (step
   11; bko-holt's calls by `RUSTIC_NO_CACHE=true`), `check` and `check
   --repair`, and what `prune` reads before it drops anything, read the

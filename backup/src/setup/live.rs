@@ -3,11 +3,13 @@
 //! program, the timer or cron file written and checked live.
 
 use super::SetupHost;
+use super::install::Links;
 use super::schedule::{self, Scheduler};
 use crate::exit::{Exit, Stop};
 use crate::lock;
+use crate::run::busy;
 use crate::run::live::{SELF_EXE, System, own_path};
-use crate::run::{busy, place::SBIN};
+use crate::run::place::{BIN, SBIN};
 use crate::tool;
 use crate::tree::{facts, others::Facts};
 use std::io::Read;
@@ -101,8 +103,11 @@ impl SetupHost for System {
         Ok((own_path()?, b))
     }
 
-    fn sbin(&self) -> Option<PathBuf> {
-        Some(PathBuf::from(SBIN))
+    fn links(&self) -> Option<Links> {
+        Some(Links {
+            sbin: SBIN.into(),
+            bin: BIN.into(),
+        })
     }
 
     fn fs_type(&self, p: &Path) -> Option<String> {

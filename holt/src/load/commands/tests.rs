@@ -8803,6 +8803,8 @@ fn leap16_uefi_grub_through_shim() {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -11828,6 +11830,8 @@ fn zfs_create_time_properties() {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -12863,6 +12867,8 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -21147,7 +21153,6 @@ fn an_opal_segment_is_not_remade_as_software_luks_silently() {
 /// /dev/label/*) is on a partition of the layout as much as one it names by
 /// the partition: load makes the pool, and doesn't refuse the dump.
 #[test]
-#[ignore = "r2bsd-1: a FreeBSD pool vdev named by label or id is refused"]
 fn audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout() {
     let j = corpus_json("freebsd14");
     assert!(
@@ -21168,6 +21173,7 @@ fn audit_r2bsd_1_a_freebsd_vdev_by_label_or_id_is_a_device_of_the_layout() {
         "/dev/gptid/bc000000-0000-4000-8000-000000000004",
         "/dev/diskid/DISK-BKOIDENT1p3",
         "/dev/label/zdisk",
+        "/dev/vtbd0p3.nop",
     ] {
         let mut v = crate::json::parse(&j.replace("/dev/vtbd0p3", path)).unwrap();
         at_mut(&mut v, &["storage", "disks", "0"]).put("serial", "BKOIDENT1");
@@ -25836,4 +25842,758 @@ fn grubs_files_get_their_metadata_back_after_grub_install() {
         let atimes = at("atimes.before");
         assert_eq!((atimes[0] + 1, back + 1), (keep, atimes[1]), "{name}: {bt:#?}");
     }
+}
+
+/// The dump of corpus freebsd15 (ZFS root) with MORE: what is mounted where,
+/// and datasets like its zroot/home but for some fields.
+fn freebsd_zfs_with(mounts: &[(&str, &str)], datasets: &[(&str, &[(&str, &str)], &[(&str, &str)])]) -> Value {
+    let mut v = corpus_value("freebsd15");
+    let all = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let home = all.iter().find(|d| s(d, "name").as_deref() == Some("zroot/home")).unwrap().clone();
+    for (name, fields, props) in datasets {
+        let mut d = home.clone();
+        d.put("name", *name);
+        for (k, x) in *fields {
+            d.put(k, x.parse::<u64>().map_or_else(|_| Value::from(*x), Value::UInt));
+        }
+        let mut own = crate::json::Obj::new();
+        for (k, x) in *props {
+            own.put(k, crate::json::Obj::new().set("value", *x).set("source", "local"));
+        }
+        d.put("properties", own);
+        all.push(d);
+    }
+    let ms = at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap();
+    for (at, ds) in mounts {
+        ms.push(crate::json::Obj::new().set("target", *at).set("source", *ds).set("fstype", "zfs").set("options", "rw").build());
+    }
+    v
+}
+
+fn freebsd_plan(v: &Value) -> Built {
+    let a = ["l.json", "--repo", "/r", "--password-file", "/p"].map(str::to_string);
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&a) else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: vec![("vtbd0".into(), "vtbd4".into())],
+        ..Mapping::default()
+    };
+    build(&Layout::from_json(v.clone()).unwrap(), &o, &m)
+}
+
+fn words(b: &Built, stage: Stage) -> String {
+    b.stage(stage).iter().map(|c| c.argv.join(" ")).collect::<Vec<_>>().join("\n")
+}
+
+/// BSD night Z, 2026-12-28: a `filesystem_limit` set anywhere has zfs keep
+/// `filesystem_count` and `snapshot_count` on every dataset, listed as set
+/// there: `zfs create` refused them, after the wipe ("'filesystem_count' is
+/// readonly").
+#[test]
+fn zfs_counts_of_a_limit_are_not_set() {
+    let v = freebsd_zfs_with(&[], &[(
+        "zroot/lim",
+        &[("mountpoint", "/zroot/lim")],
+        &[("filesystem_limit", "5"), ("filesystem_count", "0"), ("snapshot_limit", "7"), ("snapshot_count", "2")],
+    )]);
+    let f = words(&freebsd_plan(&v), Stage::Format);
+    let l = f.lines().find(|l| l.ends_with(" zroot/lim")).unwrap();
+    assert_eq!(l, "zfs create -u -o filesystem_limit=5 -o snapshot_limit=7 zroot/lim");
+}
+
+/// BSD night Z: a `FreeBSD` dump lists no backup sources, so a legacy dataset
+/// was never mounted for the restore: its files went into the directory below
+/// it, and the restored system mounted the empty dataset over them.
+#[test]
+fn a_freebsd_legacy_dataset_is_mounted_where_the_source_had_it() {
+    let mut v = freebsd_zfs_with(
+        &[("/leg", "zroot/leg"), ("/jail/x/data", "zroot/byhand"), ("/old", "zroot/leg@old")],
+        &[
+            ("zroot/leg", &[("mountpoint", "legacy")], &[("mountpoint", "legacy")]),
+            ("zroot/byhand", &[("mountpoint", "legacy")], &[("mountpoint", "legacy")]),
+            ("zroot/idle", &[("mountpoint", "legacy"), ("mounted", "no")], &[("mountpoint", "legacy")]),
+        ],
+    );
+    let fstab = at_mut(&mut v, &["storage", "fstab"]).as_array_mut().unwrap();
+    for (ds, at) in [("zroot/leg", "/leg"), ("zroot/idle", "/idle")] {
+        fstab.push(crate::json::Obj::new().set("spec", ds).set("file", at).set("type", "zfs").set("options", "rw").set("resolves_to", Value::Null).build());
+    }
+    let b = freebsd_plan(&v);
+    let m = words(&b, Stage::Mount);
+    for l in ["mount -t zfs zroot/leg /mnt/bko-target/leg", "mount -t zfs zroot/byhand /mnt/bko-target/jail/x/data"] {
+        assert_eq!(m.lines().filter(|x| *x == l).count(), 1, "{l}: {m}");
+    }
+    assert!(!m.contains("leg@old") && !m.contains("zroot/idle"), "{m}");
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("fstab's ")).collect();
+    assert_eq!(said, ["fstab's /idle is the ZFS dataset zroot/idle, which wasn't mounted there when the dump was made; not mounted for the restore"]);
+}
+
+/// BSD night Z: load says which datasets a `FreeBSD` backup lacks, however
+/// little they hold, and that a boot environment among them can't be started
+/// (load/zfslost.rs); but not one that the dump knows to be empty.
+#[test]
+fn a_freebsd_dataset_that_was_not_mounted_is_said() {
+    let v = freebsd_zfs_with(&[], &[
+        ("zroot/conf", &[("mounted", "no"), ("referenced", "106496")], &[]),
+        ("zroot/empty", &[("mounted", "no"), ("referenced", "98304")], &[]),
+        ("zroot/ROOT/old", &[("mounted", "no"), ("referenced", "1610612736"), ("canmount", "noauto"), ("mountpoint", "/")], &[]),
+    ]);
+    let said = |v: &Value| -> Vec<String> {
+        freebsd_plan(v).notes.into_iter().filter(|n| n.starts_with("ZFS ")).collect()
+    };
+    let small = "zroot/ROOT (96 KiB), zroot/usr (96 KiB), zroot/var (96 KiB), zroot/conf (104 KiB), zroot/empty (96 KiB); they are made empty";
+    let mut counted = v.clone();
+    for d in at_mut(&mut counted, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("mounted") == Some("no") {
+            let n = if matches!(d.get_str("name"), Some("zroot/conf" | "zroot/ROOT/old")) { 7u64 } else { 2 };
+            d.put("objects", n);
+        }
+    }
+    for (v, small) in [(&v, small), (&counted, " zroot/conf (104 KiB); they are made empty")] {
+        let said = said(v);
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].contains(": zroot/ROOT/old (1.5 GiB); they are made empty, so none of them can be started ("), "{said:?}");
+        assert!(said[1].contains(small), "{said:?}");
+    }
+    assert!(!said(&counted)[1].contains("zroot/empty"));
+}
+
+/// The count of files alone doesn't make a dataset empty (the review of
+/// 2026-12-29): one that refers to gigabytes, or to nobody knows how much, may be
+/// the only copy, and the snapshots of one may hold what it doesn't any more.
+#[test]
+fn a_dataset_counted_empty_that_takes_room_is_said() {
+    let idle = |refers: &'static str, used: &'static str| [("mounted", "no"), ("objects", "2"), ("referenced", refers), ("used", used)];
+    let (big, limit, snaps, empty) = (idle("5368709120", "5368709120"), idle("1048576", "1048576"), idle("98304", "3221225472"), idle("98304", "98304"));
+    let (top, below) = (idle("98304", "3221323776"), idle("98304", "3221225472"));
+    let mut v = freebsd_zfs_with(&[], &[
+        ("zroot/big", &big, &[]),
+        ("zroot/limit", &limit, &[]),
+        ("zroot/snaps", &snaps, &[]),
+        ("zroot/empty", &empty, &[]),
+        // (What is below it isn't its own.)
+        ("zroot/top", &top, &[]),
+        ("zroot/top/below", &below, &[]),
+        ("zroot/unknown", &empty, &[]),
+    ]);
+    for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("name") == Some("zroot/unknown") {
+            d.put("referenced", Value::Null);
+        }
+    }
+    let notes = freebsd_plan(&v).notes;
+    let lost = notes.iter().find(|n| n.starts_with("ZFS datasets that weren't mounted when the dump was made, so")).unwrap();
+    assert!(lost.contains(": zroot/big (5 GiB), zroot/unknown; they are made empty ("), "{lost}");
+    let small = notes.iter().find(|n| n.contains("take no more room than an empty one")).unwrap();
+    assert!(!small.contains("zroot/snaps") && !small.contains("zroot/top"), "{small}");
+    let snaps = notes.iter().find(|n| n.contains("its snapshots hold")).unwrap();
+    let held = "(its snapshots hold about 3 GiB, which no backup has)";
+    assert!(snaps.contains(&format!("but with snapshots: zroot/snaps {held}, zroot/top/below {held}; they are made empty, without the snapshots, and a restore doesn't ask first")), "{snaps}");
+    for ds in ["zroot/limit", "zroot/empty", "zroot/top ("] {
+        assert!(!notes.iter().any(|n| n.starts_with("ZFS ") && n.contains(ds)), "{ds}: {notes:?}");
+    }
+    let l = Layout::from_json(v.clone()).unwrap();
+    let accepts = |ds: &str| crate::load::zfslost::accepts(&l, ds);
+    assert!(accepts("zroot/big") && accepts("zroot/unknown") && !accepts("zroot/snaps") && !accepts("zroot/empty"));
+    let all = v.arr_at(&["storage", "zfs", "tools", "datasets"]);
+    let warned = crate::report::unmounted_data(all, Some("zroot/ROOT/default"));
+    assert!(warned.iter().any(|w| w.contains("zroot/big (5 GiB)")), "{warned:?}");
+    assert!(!warned.iter().any(|w| w.contains("zroot/empty") || w.contains("zroot/limit")), "{warned:?}");
+}
+
+/// What its snapshots hold is reckoned from `used`, which has other things too: a
+/// pool's own dataset ZFS's data, one with a `reservation` below it, or its own
+/// `refreservation`, that room.  It makes a note at most, never a refusal (the
+/// check of 2026-12-29).
+#[test]
+fn what_snapshots_hold_is_never_refused() {
+    let (kib, mib, gib) = (1u64 << 10, 1u64 << 20, 1u64 << 30);
+    let text = |n: u64| n.to_string();
+    let idle = |refers: u64, used: u64| [("mounted", "no".to_string()), ("objects", "2".into()), ("referenced", text(refers)), ("used", text(used))];
+    let sets = [
+        ("zroot/up", idle(300 * kib, 5 * gib + 300 * kib), ("", String::new())),
+        ("zroot/up/kept", idle(96 * kib, 96 * kib), ("reservation", text(5 * gib))),
+        ("zroot/room", idle(96 * kib, 2 * gib), ("refreservation", text(2 * gib))),
+        ("zroot/wide", idle(300 * kib, 40 * mib + 300 * kib), ("", String::new())),
+    ];
+    let fields: Vec<Vec<(&str, &str)>> = sets.iter().map(|(_, f, _)| f.iter().map(|(k, x)| (*k, x.as_str())).collect()).collect();
+    let props: Vec<Vec<(&str, &str)>> = sets.iter().map(|(.., (k, x))| if k.is_empty() { vec![] } else { vec![(*k, x.as_str())] }).collect();
+    let all: Vec<_> = (0..sets.len()).map(|i| (sets[i].0, fields[i].as_slice(), props[i].as_slice())).collect();
+    let v = freebsd_zfs_with(&[], &all);
+    let notes: Vec<String> = freebsd_plan(&v).notes.into_iter().filter(|n| n.starts_with("ZFS datasets")).collect();
+    for ds in ["zroot/up", "zroot/room"] {
+        assert!(!notes.iter().any(|n| n.contains(ds)), "{ds}: {notes:?}");
+    }
+    assert!(notes.iter().any(|n| n.contains("snapshots: zroot/wide (its snapshots hold about 40 MiB, which no backup has);")), "{notes:?}");
+    let l = Layout::from_json(v).unwrap();
+    for (ds, ..) in &sets {
+        assert!(!crate::load::zfslost::accepts(&l, ds), "{ds}");
+    }
+
+    // The pool's own, empty, on a GhostBSD: 1.2 MiB of `used` are ZFS's.
+    let mut v = corpus_value("ghostbsd26-zfs");
+    for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("name") == Some("zroot") {
+            d.put("objects", 2u64);
+        }
+    }
+    let notes = freebsd_plan(&v).notes;
+    assert!(!notes.iter().any(|n| n.contains("zroot (")), "{notes:?}");
+}
+
+/// BSD night Z: `.zfs` of a dataset with snapdir=visible is in a backup of the
+/// running system, and stopped the restore after the wipe ("Failed to create
+/// the directory `.zfs/snapshot/night`").  Its own, or its parent's; not where
+/// a child hides it again.
+#[test]
+fn a_visible_snapdir_is_left_out_of_the_restore() {
+    let v = freebsd_zfs_with(
+        &[("/zroot/vis", "zroot/vis"), ("/zroot/vis/k[id]", "zroot/vis/kid"), ("/hid", "zroot/vis/hid")],
+        &[
+            ("zroot/vis", &[], &[("snapdir", "visible")]),
+            ("zroot/vis/kid", &[], &[]),
+            ("zroot/vis/hid", &[], &[("snapdir", "hidden")]),
+        ],
+    );
+    let r = words(&freebsd_plan(&v), Stage::Restore);
+    for g in ["--glob !/zroot/vis/.zfs/** --glob !/zroot/vis/.zfs", "/.zfs"] {
+        assert!(r.contains(g), "{g}: {r}");
+    }
+    assert!(!r.contains("/hid/.zfs") && !r.contains("!/.zfs"), "{r}");
+    assert_eq!(r.matches("/.zfs ").count() + usize::from(r.ends_with("/.zfs")), 2, "{r}");
+    assert!(!words(&freebsd_plan(&freebsd_zfs_with(&[], &[])), Stage::Restore).contains(".zfs"));
+}
+
+/// BSD night Z: a dataset the source had mounted by a jail, by `bectl mount`
+/// or by hand is mounted for the restore where the backup has its files, and
+/// one it had unmounted isn't mounted at all: `zfs mount` refuses a jailed
+/// one ("dataset is exported to a local zone"), after the wipe, and what the
+/// backup has of the directory under an unmounted one went into it.
+#[test]
+fn freebsd_datasets_are_mounted_where_the_source_had_them() {
+    let v = freebsd_zfs_with(
+        &[("/jails/web/data", "zroot/jdata"), ("/by/hand", "zroot/moved"), ("/tmp/be_mount.x", "zroot/ROOT/old"), ("/plain", "zroot/plain"), ("/same", "zroot/same")],
+        &[
+            ("zroot/jdata", &[("mountpoint", "/data")], &[("jailed", "on"), ("mountpoint", "/data")]),
+            ("zroot/idle", &[("mountpoint", "/idle"), ("mounted", "no")], &[("jailed", "on"), ("mountpoint", "/idle")]),
+            ("zroot/moved", &[("mountpoint", "/right")], &[("mountpoint", "/right")]),
+            ("zroot/ROOT/old", &[("mountpoint", "/"), ("canmount", "noauto")], &[("canmount", "noauto")]),
+            ("zroot/plain", &[("mountpoint", "/plain")], &[]),
+            ("zroot/same", &[("mountpoint", "/same")], &[("jailed", "on")]),
+        ],
+    );
+    let m = words(&freebsd_plan(&v), Stage::Mount);
+    for l in [
+        "mount -t zfs zroot/jdata /mnt/bko-target/jails/web/data",
+        "mount -t zfs zroot/moved /mnt/bko-target/by/hand",
+        "mount -t zfs zroot/ROOT/old /mnt/bko-target/tmp/be_mount.x",
+        "zfs mount zroot/plain",
+        "mount -t zfs zroot/same /mnt/bko-target/same",
+        "zfs mount zroot/ROOT/default",
+    ] {
+        assert_eq!(m.lines().filter(|x| *x == l).count(), 1, "{l}: {m}");
+    }
+    assert!(!m.contains("zroot/idle") && !m.contains("zfs mount zroot/moved") && !m.contains("zfs mount zroot/ROOT/old"), "{m}");
+}
+
+/// BSD night Z: a quota is set once the files are there (a dataset whose
+/// compression was turned off after they were written needs more room than it
+/// had: "Disc quota exceeded", half the files gone), and before `readonly=on`.
+/// Audit r2fields-3's load half: quotas for users, groups and projects, and
+/// what `zfs allow` permits, too.
+#[test]
+fn zfs_quotas_and_delegations_are_set_after_the_restore() {
+    let mut v = freebsd_zfs_with(&[("/q", "zroot/q")], &[(
+        "zroot/q",
+        &[("mountpoint", "/q")],
+        &[("quota", "67108864"), ("refquota", "0"), ("readonly", "on")],
+    )]);
+    let all = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let q = all.last_mut().unwrap();
+    q.put("quotas", crate::json::parse(r#"[{"type": "user", "id": 1500, "bytes": 9, "objects": 5}, {"type": "project", "id": 7, "bytes": null, "objects": 8}, {"type": "group", "sid": "S-1-5-2", "bytes": 3}]"#).unwrap());
+    q.put("allow", crate::json::parse(r#"[{"scope": "both", "type": "user", "name": "alice", "id": 1500, "permissions": "@ops,mount"}, {"scope": "local", "type": "group", "id": 7, "permissions": "send"},
+        {"scope": "descendent", "type": "everyone", "permissions": "rename"}, {"scope": "create", "permissions": "destroy"}, {"scope": "both", "type": "user", "name": "ghost", "permissions": "hold"}, {"scope": "set", "name": "@ops", "permissions": "hold,send"}]"#).unwrap());
+    let b = freebsd_plan(&v);
+    let f = words(&b, Stage::Format);
+    let made = f.lines().find(|l| l.ends_with(" zroot/q")).unwrap();
+    assert_eq!(made, "zfs create -u -o refquota=0 zroot/q");
+    let boot = words(&b, Stage::Boot);
+    let at = boot.find("zroot/q quota 64 MiB").unwrap_or_else(|| panic!("{boot}"));
+    let rest: Vec<&str> = boot[at..].lines().skip(1).collect();
+    assert_eq!(
+        rest,
+        [
+            "zfs set userquota@1500=9 userobjquota@1500=5 projectobjquota@7=8 groupquota@S-1-5-2=3 zroot/q",
+            "zfs allow -s @ops hold,send zroot/q",
+            "zfs allow -u 1500 @ops,mount zroot/q",
+            "zfs allow -l -g 7 send zroot/q",
+            "zfs allow -d -e rename zroot/q",
+            "zfs allow -c destroy zroot/q",
+            "zfs set readonly=on zroot/q",
+        ]
+    );
+}
+
+/// BSD night Z: a cache device or hot spare that died, or that was wiped,
+/// refused the whole restore, though a pool is whole without them; and so did
+/// the dead disk of a mirror.
+#[test]
+fn a_gone_cache_device_spare_or_mirror_half_is_left_out() {
+    let (a, b) = (leaf3("vda"), leaf3("vdb"));
+    let gone = r#""5990407340329938835": {"name": "5990407340329938835", "vdev_type": "disk", "path": "5990407340329938835"}"#;
+    let says = |l: &Built, t: &str| assert!(l.notes.iter().any(|n| n.contains(t)), "{t}: {:?}", l.notes);
+    let l = pool_with_vdevs(&a, Some(&format!("{gone}, {b}")));
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert_eq!(create_words(&l), "rpool /dev/vda3 spare /dev/vdb3");
+    says(&l, "ZFS pool rpool: its hot spare 5990407340329938835 was gone or empty when the dump was made");
+    assert_eq!(create_words(&pool_with_vdevs(&a, Some(gone))), "rpool /dev/vda3");
+
+    let mirror = |kids: &str| format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{kids}}}}}"#);
+    let l = pool_with_vdevs(&mirror(&format!("{gone}, {b}")), None);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert_eq!(create_words(&l), "rpool /dev/vdb3");
+    says(&l, "a restore makes mirror-0 without it, one disk, not a mirror.  To add a disk to it after a restore: zpool attach rpool /dev/vdb3 DEVICE");
+    let l = pool_with_vdevs(&mirror(&format!("{a}, {gone}, {b}")), None);
+    assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3");
+    says(&l, "a mirror of those left");
+    // Controls: a mirror with nothing left, and a raidz, are refused.
+    assert!(!pool_with_vdevs(&mirror(gone), None).problems.is_empty());
+    let raidz = mirror(&format!("{a}, {gone}, {b}")).replace("mirror", "raidz1");
+    let raidz = raidz.replace(r#""vdev_type": "raidz1""#, r#""vdev_type": "raidz""#);
+    let l = pool_with_vdevs(&raidz, None);
+    assert!(l.problems.iter().any(|p| p.contains("5990407340329938835")), "{:?}", l.problems);
+
+    // A raidz whose dead disk's name another partition has now: never made
+    // on that (another file system, or nothing that is known), whatever says that it's gone.
+    // vda1 has nothing that the dump knows (a BIOS boot partition).
+    let states = [r#""not_present": 1"#, r#""state": "OFFLINE""#, r#""state": "REMOVED""#, r#""state": "UNAVAIL""#, r#""state": "FAULTED""#];
+    for (say, at) in states.iter().flat_map(|s| [(s, "/dev/vda2"), (s, "/dev/vda1")]) {
+        let other = format!(r#""{at}": {{"name": "{at}", "vdev_type": "disk", "path": "{at}", {say}}}"#);
+        let raidz = format!(r#""raidz1-0": {{"name": "raidz1-0", "vdev_type": "raidz", "vdevs": {{{a}, {other}, {b}}}}}"#);
+        let l = pool_with_vdevs(&raidz, None);
+        assert!(l.problems.iter().any(|p| p.contains(&format!("ZFS vdev {at} was gone or empty when the dump was made"))), "{say}: {:?}", l.problems);
+        // And one of a mirror's is left out.
+        let l = pool_with_vdevs(&mirror(&format!("{a}, {other}, {b}")), None);
+        assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3", "{say}");
+    }
+    // One taken offline that is still the pool's own is made.
+    let own = b.replace(r#""vdev_type""#, r#""state": "OFFLINE", "vdev_type""#);
+    let l = pool_with_vdevs(&mirror(&format!("{a}, {own}")), None);
+    assert_eq!(create_words(&l), "rpool mirror /dev/vda3 /dev/vdb3");
+
+    // A cache on a disk that holds nothing now.
+    let mut v = corpus_value("freebsd15");
+    add_disk_like(&mut v, "vtbd0", "vtbd1");
+    let d = at_mut(&mut v, &["storage", "disks"]).as_array_mut().unwrap().last_mut().unwrap();
+    for k in ["partition_table", "content"] {
+        d.put(k, Value::Null);
+    }
+    d.put("partitions", Vec::<Value>::new());
+    let c = crate::json::parse(r#"{"/dev/vtbd1": {"name": "/dev/vtbd1", "vdev_type": "disk", "path": "/dev/vtbd1", "state": "OFFLINE"}}"#).unwrap();
+    at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"]).put("l2cache", c);
+    let l = freebsd_plan(&v);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert!(!words(&l, Stage::Assemble).contains(" cache "), "{}", words(&l, Stage::Assemble));
+    says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
+    // So too one wiped under a pool that still says ONLINE.
+    let mut on = v.clone();
+    at_mut(&mut on, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "l2cache", "/dev/vtbd1"]).put("state", "ONLINE");
+    let l = freebsd_plan(&on);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    says(&l, "ZFS pool zroot: its cache device /dev/vtbd1 was gone or empty");
+
+    // One that a hot spare stands in for: the spare is made in its place.
+    let tops = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "vdevs", "zroot"]).get_mut("vdevs").unwrap();
+    let mut kids = crate::json::parse(r#"{"/dev/vtbd1": {"name": "/dev/vtbd1", "vdev_type": "disk", "path": "/dev/vtbd1", "state": "OFFLINE"}}"#).unwrap();
+    for (n, k) in tops.as_object().unwrap().to_vec() {
+        kids.put(&n, k);
+    }
+    let pair = crate::json::Obj::new().set("name", "spare-0").set("vdev_type", "spare").set("vdevs", kids).build();
+    *tops = crate::json::Obj::new().set("spare-0", pair).build();
+    let l = freebsd_plan(&v);
+    assert!(l.problems.is_empty(), "{:?}", l.problems);
+    assert!(words(&l, Stage::Assemble).contains(" zroot /dev/vtbd4p"), "{}", words(&l, Stage::Assemble));
+
+    // In a raidz: refused, and the dump can say so.
+    let tops = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "vdevs", "zroot"]).get_mut("vdevs").unwrap();
+    at_mut(tops, &["spare-0"]).put("vdev_type", "raidz");
+    let said = vdev_refusals(&Layout::from_json(v.clone()).unwrap(), &v.arr_at(&["storage", "zfs", "tools", "imported_pools"])[0]);
+    let want = ["ZFS vdev /dev/vtbd1 was gone or empty when the dump was made, and the pool can't be made without it"];
+    assert_eq!(said, want);
+
+    // Offline, and an empty table on it since (n52): as gone.
+    let tops = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs", "vdevs", "zroot"]).get_mut("vdevs").unwrap();
+    at_mut(tops, &["spare-0", "vdevs", "/dev/vtbd1"]).put("state", "OFFLINE");
+    at_mut(&mut v, &["storage", "disks", "1"]).put("partition_table", crate::json::parse(r#"{"type": "gpt", "sector_size": 512}"#).unwrap());
+    let said = vdev_refusals(&Layout::from_json(v.clone()).unwrap(), &v.arr_at(&["storage", "zfs", "tools", "imported_pools"])[0]);
+    assert_eq!(said, want);
+}
+
+/// The coordinator's review of BSD night Z: planning took time by the third
+/// power of the mounted datasets, 48 s for 100 (a debug build).  With 1,000
+/// it is some seconds now, and was hours.
+#[test]
+fn a_thousand_mounted_datasets_are_planned_in_time() {
+    let names: Vec<(String, String)> = (0..1000).map(|i| (format!("/srv/d{i}"), format!("zroot/d{i}"))).collect();
+    let mounts: Vec<(&str, &str)> = names.iter().map(|(at, ds)| (at.as_str(), ds.as_str())).collect();
+    let fields: Vec<[(&str, &str); 1]> = names.iter().map(|(at, _)| [("mountpoint", at.as_str())]).collect();
+    let sets: Vec<(&str, &[(&str, &str)], &[(&str, &str)])> = names.iter().zip(&fields).map(|((_, ds), f)| (ds.as_str(), &f[..], &[][..])).collect();
+    let v = freebsd_zfs_with(&mounts, &sets);
+    let began = std::time::Instant::now();
+    let b = freebsd_plan(&v);
+    let took = began.elapsed();
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert_eq!(words(&b, Stage::Mount).lines().filter(|l| l.starts_with("zfs mount zroot/d")).count(), 1000);
+    assert!(took.as_secs() < 120, "{took:?}");
+}
+
+/// A pool's own dataset is made with its pool: its quotas for users and what
+/// `zfs allow` permits on it were left out, unsaid.
+#[test]
+fn a_pools_own_dataset_gets_its_quotas_and_permissions() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let ds = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot")).unwrap();
+    d.put("quotas", crate::json::parse(r#"[{"type": "user", "id": 1500, "bytes": 9}]"#).unwrap());
+    d.put("allow", crate::json::parse(r#"[{"scope": "create", "permissions": "destroy"}]"#).unwrap());
+    d.put("default_quotas", crate::json::parse(r#"[{"property": "defaultuserquota", "value": 700}]"#).unwrap());
+    let b = freebsd_plan(&v);
+    let w = words(&b, Stage::Boot);
+    assert_eq!(w.matches("zfs set userquota@1500=9 zroot\n").count(), 1, "{w}");
+    // By itself, and no more than a warning where ZFS doesn't know it.
+    let c: Vec<_> = b.stage(Stage::Boot).iter().filter(|c| c.argv.iter().any(|a| a == "defaultuserquota=700")).collect();
+    assert!(c.len() == 1 && c[0].warns && c[0].argv.iter().any(|a| a.contains("|| printf")), "{c:?}");
+    assert_eq!(w.matches("zfs allow -c destroy zroot").count(), 1, "{w}");
+}
+
+/// BSD night Z's w65: `zpool create -o` takes no user property ("property
+/// 'org.x:own' is not a valid pool or vdev property"), after the wipe: set once
+/// the pool is there.
+#[test]
+fn a_pools_user_properties_are_set_once_it_is_made() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let own = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "local_properties"]);
+    own.put("org.x:own", "it's 'one'");
+    own.put("comment", "a pool");
+    let w = words(&freebsd_plan(&v), Stage::Assemble);
+    let create = w.find("zpool create").unwrap();
+    let line = w[create..].lines().next().unwrap();
+    assert!(line.contains("comment=a pool") && !line.contains("org.x:own"), "{line}");
+    let set = w.find("sh org.x:own=it's 'one' zroot").expect("not set");
+    let b = freebsd_plan(&v);
+    let c = b.stage(Stage::Assemble).iter().find(|c| c.argv.iter().any(|a| a.starts_with("org.x:own"))).unwrap();
+    assert!(c.warns, "its warning isn't shown");
+    assert!(create < set, "{w}");
+}
+
+/// BSD night Z's n68: MidnightBSD's OpenZFS 2.1 calls xattr=dir "on", and the
+/// rescue system's 2.4 takes "on" for `sa`: the dataset came back so.  But
+/// 2.3 (Debian 13, TrueNAS 25) says "on" and means `sa`.
+#[test]
+fn xattr_on_is_what_the_sources_zfs_meant() {
+    // By the newest features of the source's ZFS; 2.2's are the oldest here.
+    let since = |features: &[&str]| {
+        let mut v = xattr_on();
+        let f = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).get_mut("features").unwrap();
+        let Value::Obj(f) = f else { panic!("{f:?}") };
+        f.retain(|(k, _)| !matches!(k.as_str(), "raidz_expansion" | "fast_dedup" | "longname" | "large_microzap" | "dynamic_gang_header" | "physical_rewrite"));
+        f.extend(features.iter().map(|k| (k.to_string(), Value::from("disabled"))));
+        v
+    };
+    let made = |v: &Value, ds: &str| {
+        let f = words(&freebsd_plan(v), Stage::Format);
+        let l = f.lines().find(|l| l.starts_with("zfs create") && l.ends_with(ds)).unwrap_or_else(|| panic!("{ds}: {f}"));
+        l.split(' ').find(|w| w.starts_with("xattr=")).unwrap().to_string()
+    };
+    let (v23, v24) = (["raidz_expansion", "fast_dedup", "longname", "large_microzap"], ["fast_dedup", "longname", "dynamic_gang_header"]);
+    for (which, v, on) in [
+        ("2.2", since(&[]), "xattr=dir"),
+        ("TrueNAS 24.10's 2.2.99", since(&["raidz_expansion", "fast_dedup"]), "xattr=dir"),
+        ("2.3", since(&v23), "xattr=on"),
+        ("2.4", since(&v24), "xattr=on"),
+    ] {
+        assert_eq!(made(&v, "zroot/on"), on, "{which}");
+        for (ds, want) in [("zroot/sa", "xattr=sa"), ("zroot/off", "xattr=off"), ("zroot/dir", "xattr=dir")] {
+            assert_eq!(made(&v, ds), want, "{which}");
+        }
+    }
+    // 2.1 knew fewer still; and no features listed: not known, so as it is.
+    let mut v = since(&[]);
+    let pool = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]);
+    let Some(Value::Obj(f)) = pool.get_mut("features") else { panic!() };
+    f.retain(|(k, _)| !matches!(k.as_str(), "block_cloning" | "vdev_zaps_v2" | "head_errlog" | "blake3" | "zilsaxattr" | "redaction_list_spill"));
+    assert_eq!(made(&v, "zroot/on"), "xattr=dir");
+    for none in [Value::Obj(Vec::new()), Value::Null] {
+        at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("features", none);
+        assert_eq!(made(&v, "zroot/on"), "xattr=on");
+    }
+}
+
+fn xattr_on() -> Value {
+    freebsd_zfs_with(&[], &[("zroot/on", &[], &[("xattr", "on")]), ("zroot/sa", &[], &[("xattr", "sa")]), ("zroot/off", &[], &[("xattr", "off")]), ("zroot/dir", &[], &[("xattr", "dir")])])
+}
+
+/// BSD night Z's z15: five copies by `cp` share their blocks, the restore wrote
+/// each in full, and the pool was full after the disks were erased.
+#[test]
+fn a_pool_too_small_for_its_shared_files_is_said() {
+    let said = |size: u64, more: &[(&str, &str)], props: &[(&str, &str)]| {
+        let f: Vec<_> = [("referenced", "30000000000"), ("mounted", "yes")].iter().chain(more).copied().collect();
+        let mut v = freebsd_zfs_with(&[("/c", "zroot/c")], &[("zroot/c", &f, props)]);
+        at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0"]).put("size", size);
+        let b = freebsd_plan(&v);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.notes.iter().filter(|n| n.starts_with("WARNING: ZFS pool zroot: its files may share room")).count()
+    };
+    assert_eq!(said(20_000_000_000, &[], &[]), 1);
+    assert_eq!(said(90_000_000_000, &[], &[]), 0);
+    // Comes back empty, or shares again.
+    assert_eq!(said(20_000_000_000, &[("mounted", "no")], &[]), 0);
+    assert_eq!(said(20_000_000_000, &[], &[("dedup", "on")]), 0);
+    // A start environment that `bectl mount` has mounted.
+    assert_eq!(said(20_000_000_000, &[("canmount", "noauto"), ("mountpoint", "/")], &[]), 0);
+    assert_eq!(said(20_000_000_000, &[("canmount", "noauto"), ("mountpoint", "/c")], &[]), 1);
+}
+
+/// A dataset that only a disk left out hid isn't hidden here: no note says
+/// that it comes back empty.
+#[test]
+fn what_a_disk_left_out_hid_is_not_said_to_be_empty() {
+    let mut v = freebsd_zfs_with(&[("/d", "zroot/d")], &[("zroot/d", &[("mountpoint", "/d")], &[])]);
+    let over = crate::json::parse(r#"{"target": "/d", "source": "/dev/vtbd9p1", "device": "vtbd9p1", "fstype": "ufs", "options": "rw"}"#).unwrap();
+    at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap().push(over);
+    let b = freebsd_plan(&v);
+    assert!(!b.notes.iter().any(|n| n.contains("was hidden when")), "{:?}", b.notes);
+    assert!(words(&b, Stage::Mount).contains("zfs mount zroot/d\n"), "{}", words(&b, Stage::Mount));
+}
+
+/// BSD night Z's w70: a disk that a `zpool replace` or `zpool detach` took out
+/// of a pool keeps its label, and close looked for the pool there: "the disks
+/// don't show it done: not done (not made: /dev/vtbd3)", with all restored.
+#[test]
+fn a_disk_that_left_its_pool_is_not_looked_for() {
+    let b = pool_with_vdevs(&leaf3("vda"), None);
+    assert_eq!(b.zfs_set_aside, ["vdb3"]);
+    assert!(b.notes.iter().any(|n| n.starts_with("ZFS pool rpool: vdb3 still had its label, but was no longer in it")), "{:?}", b.notes);
+    let both = format!(r#""mirror-0": {{"name": "mirror-0", "vdev_type": "mirror", "vdevs": {{{}, {}}}}}"#, leaf3("vda"), leaf3("vdb"));
+    let b = pool_with_vdevs(&both, None);
+    assert!(b.zfs_set_aside.is_empty() && !b.notes.iter().any(|n| n.contains("still had its label")), "{:?}", b.notes);
+}
+
+/// No mount of the source leads out of the target.
+#[test]
+fn a_freebsd_mount_with_a_dotdot_is_refused() {
+    let dot = "/../../etc";
+    let v = freebsd_zfs_with(&[(dot, "zroot/x"), ("/a/../../b", "zroot/leg")], &[("zroot/x", &[("mountpoint", "/x")], &[]), ("zroot/leg", &[("mountpoint", "legacy")], &[])]);
+    let b = freebsd_plan(&v);
+    for (ds, at) in [("zroot/x", dot), ("zroot/leg", "/a/../../b")] {
+        assert!(b.problems.iter().any(|p| p.starts_with(&format!("{ds:?} was mounted at {at:?}, which isn't a safe path"))), "{:?}", b.problems);
+    }
+    assert!(!words(&b, Stage::Mount).contains(".."), "{}", words(&b, Stage::Mount));
+}
+
+/// BSD night Z: a UFS on a ZFS volume that fstab mounts. The volume came back
+/// empty, and the restored system stopped at its start: "Automatic file
+/// system check failed", single-user mode.  It is made again, and mounted for
+/// the restore where the source had it; the one that wasn't mounted is made.
+#[test]
+fn a_ufs_on_a_zfs_volume_is_made_again() {
+    let vol: &[(&str, &str)] = &[("type", "volume"), ("volsize", "536870912"), ("mounted", "-"), ("mountpoint", "-")];
+    let mut v = freebsd_zfs_with(&[], &[("zroot/vol", vol, &[]), ("zroot/idle", vol, &[]), ("zroot/raw", vol, &[])]);
+    for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if matches!(s(d, "name").as_deref(), Some("zroot/vol" | "zroot/idle")) {
+            d.put("ufs", crate::json::parse(r#"{"newfs": "newfs -L volufs -O 2 -U -j -s 1048576 DEVICE", "tunefs": {"-a": "disabled", "-L": "volufs"}}"#).unwrap());
+        }
+    }
+    let line = |ds: &str, at: &str| crate::json::Obj::new().set("spec", format!("/dev/zvol/{ds}")).set("source", format!("/dev/zvol/{ds}")).set("file", at).set("target", at).set("type", "ufs").set("fstype", "ufs").set("options", "rw").build();
+    let ms = at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap();
+    ms.push(line("zroot/vol", "/vol"));
+    let fstab = at_mut(&mut v, &["storage", "fstab"]).as_array_mut().unwrap();
+    fstab.extend([line("zroot/vol", "/vol"), line("zroot/idle", "/idle")]);
+    let b = freebsd_plan(&v);
+    let f = words(&b, Stage::Format);
+    assert_eq!(f.matches(" DEVICE").count(), 0, "{f}");
+    for l in ["-s 1048576 /dev/zvol/zroot/vol", "-s 1048576 /dev/zvol/zroot/idle"] {
+        assert!(f.lines().any(|x| x.starts_with("newfs ") && x.ends_with(l)), "{l}: {f}");
+    }
+    assert!(!f.contains("/dev/zvol/zroot/raw"), "{f}");
+    let m = words(&b, Stage::Mount);
+    assert_eq!(m.matches("mount -t ufs /dev/zvol/").count(), 1, "{m}");
+    assert!(m.contains("mount -t ufs /dev/zvol/zroot/vol /mnt/bko-target/vol"), "{m}");
+    assert!(!b.notes.iter().any(|n| n.contains("isn't on the layout's disks")), "{:?}", b.notes);
+    assert!(b.notes.iter().any(|n| n.starts_with("ZFS volume zroot/raw: made empty")), "{:?}", b.notes);
+    for n in ["ZFS volume zroot/vol: its UFS is made again on it, and gets its files back", "ZFS volume zroot/idle: its UFS is made again on it, but comes back empty: it wasn't mounted"] {
+        assert!(b.notes.iter().any(|x| x.starts_with(n)), "{n}: {:?}", b.notes);
+    }
+
+    // After a cut, the open stage waits for the volume of the pool it has just
+    // imported, before it looks at the UFS.
+    let has = |c: &Cmd, words: &str| c.argv.iter().any(|a| a.contains(words)) && c.argv.iter().any(|a| a == "/dev/zvol/zroot/vol");
+    let wait = b.open.iter().position(|c| has(c, "didn't appear")).unwrap();
+    let fsck = b.open.iter().position(|c| has(c, "fsck_ffs")).unwrap();
+    assert!(b.open.iter().position(|c| c.argv.iter().any(|a| a.contains("zpool import"))).unwrap() < wait && wait < fsck);
+
+    // Under a later mount: another file system's, a nullfs (whose files go into it, as
+    // load mounts it all the same) or one of itself, which hides nothing.
+    for (source, ty, says, times) in [
+        ("/dev/ufs/other", "ufs", ", but without its files: another mount hid it when the dump was made, so the backup has none of them (", 0),
+        ("/usr", "nullfs", ", but without its files: another mount hid it when the dump was made, so the backup has none of them, and what the backup has at /vol, the other mount's files, goes into it instead (", 1),
+        ("/vol", "nullfs", ", and gets its files back", 1),
+    ] {
+        let mut v = v.clone();
+        let over = crate::json::Obj::new().set("target", "/vol").set("source", source).set("fstype", ty).set("options", "rw").build();
+        at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap().push(over);
+        let b = freebsd_plan(&v);
+        let n: Vec<&String> = b.notes.iter().filter(|n| n.contains("zroot/vol")).collect();
+        assert!(n.len() == 1 && n[0].starts_with(&format!("ZFS volume zroot/vol: its UFS is made again on it{says}")), "{source}: {n:?}");
+        assert_eq!(words(&b, Stage::Mount).matches("mount -t ufs /dev/zvol/zroot/vol ").count(), times, "{source}");
+        let l = Layout::from_json(v).unwrap();
+        assert_eq!(crate::load::zfslost::accepts(&l, "zroot/vol"), !says.contains("gets"), "{source}");
+    }
+
+    // Named by its label, as `newfs -L` gives it.
+    let mut named = crate::json::parse(&v.compact().replace("/dev/zvol/zroot/vol", "/dev/ufs/volufs")).unwrap();
+    for d in at_mut(&mut named, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("name") == Some("zroot/vol") {
+            d.at_mut(&["ufs"]).unwrap().put("names", vec!["/dev/ufs/volufs"]);
+        }
+    }
+    let b = freebsd_plan(&named);
+    let m = words(&b, Stage::Mount);
+    assert!(m.contains("mount -t ufs /dev/zvol/zroot/vol /mnt/bko-target/vol"), "{m}");
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(!b.notes.iter().any(|n| n.contains("which the backup has on none of its disks")), "{:?}", b.notes);
+    assert!(!b.notes.iter().any(|n| n.contains("isn't on the layout's disks")), "{:?}", b.notes);
+    assert!(b.notes.iter().any(|n| n.starts_with("ZFS volume zroot/vol: its UFS is made again on it, and gets its files back")), "{:?}", b.notes);
+}
+
+/// BSD night Z: a dataset that a file system mounted after it hid (a UFS with
+/// `late` in fstab, on a directory above it).  The backup has what hid it at
+/// its path; mounted for the restore, the dataset would take those files.
+#[test]
+fn a_freebsd_mount_that_another_hid_is_said_and_not_filled() {
+    let mut v = freebsd_zfs_with(
+        &[("/over", "zroot/over"), ("/over/ufs/in", "zroot/in"), ("/twice", "zroot/first"), ("/twice", "zroot/then"), ("/overt", "zroot/beside")],
+        &[
+            ("zroot/over", &[("mountpoint", "/over")], &[]),
+            ("zroot/in", &[("mountpoint", "/over/ufs/in")], &[]),
+            ("zroot/first", &[("mountpoint", "/twice")], &[]),
+            ("zroot/then", &[("mountpoint", "/twice")], &[]),
+            ("zroot/beside", &[("mountpoint", "/overt")], &[]),
+        ],
+    );
+    let ms = at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap();
+    for (at, source, ty) in [("/over/ufs", "/dev/ufs/extra", "ufs"), ("/over", "/usr", "nullfs")] {
+        ms.push(crate::json::Obj::new().set("target", at).set("source", source).set("fstype", ty).set("options", "rw").build());
+    }
+    let b = freebsd_plan(&v);
+    let m = words(&b, Stage::Mount);
+    for (ds, times) in [("zroot/over", 1), ("zroot/in", 0), ("zroot/first", 0), ("zroot/then", 1), ("zroot/beside", 1)] {
+        assert_eq!(m.lines().filter(|l| *l == format!("zfs mount {ds}")).count(), times, "{ds}: {m}");
+    }
+    // (One note, of all: what a nullfs covered is in no backup either.)
+    let said: Vec<&String> = b.notes.iter().filter(|n| n.contains(" hid ") || n.contains("was hidden when")).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("ZFS datasets that another mount hid when the dump was made"), "{said:?}");
+    for ds in ["zroot/over", "zroot/in", "zroot/first"] {
+        assert!(said[0].contains(&format!("{ds} (")), "{ds}: {said:?}");
+    }
+    assert!(!said[0].contains("zroot/then") && !said[0].contains("zroot/beside"), "{said:?}");
+}
+
+/// BSD night Z: close's list of what is mounted under the target, by its own
+/// words, on MidnightBSD 4.1's `mount`: `mount -p`'s second word was "space"
+/// for a dataset with a space in its name, and the rest was then busy.
+#[test]
+fn a_freebsd_mount_with_a_space_is_unmounted_at_the_close() {
+    let v = freebsd_zfs_with(&[], &[]);
+    let b = freebsd_plan(&v);
+    let script = b.stage(Stage::Close).iter().find(|c| c.argv[0] == "sh").unwrap().argv[2].clone();
+    let list = script.split_once(" | awk ").unwrap().0.replace("LC_ALL=C.UTF-8 mount |", "cat |");
+    let said = "zroot/ROOT/default on /mnt/bko-target (zfs, local, noatime, nfsv4acls)\ndevfs on /dev (devfs)\nzroot/with space on /mnt/bko-target/zroot/with space (zfs, local, nfsv4acls)\n/dev/gpt/a on b on /mnt/bko-target/x (1) (ufs, local, soft-updates)\ndata on /mnt/bko-target/donn\u{e9}es (zfs, local)\n";
+    let out = std::process::Command::new("sh")
+        .args(["-c", &format!("printf '%s' \"$0\" | {list}"), said])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "/mnt/bko-target\n/dev\n/mnt/bko-target/zroot/with space\n/mnt/bko-target/x (1)\n/mnt/bko-target/donn\u{e9}es\n");
+}
+
+/// BSD night Z: a key file on a dataset that isn't encrypted was said to be
+/// "inside the encrypted datasets".
+#[test]
+fn where_the_source_keeps_a_zfs_key_is_said_as_it_is() {
+    let mut v = freebsd_zfs_with(&[], &[("zroot/lock", &[("mountpoint", "/lock")], &[])]);
+    let ds = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+    let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot/lock")).unwrap();
+    for (k, x) in [("encryption", "aes-256-gcm"), ("encryptionroot", "zroot/lock"), ("keyformat", "hex"), ("keylocation", "file:///root/hex")] {
+        d.put(k, x);
+    }
+    let said = |v: &Value| freebsd_plan(v).problems.join("\n");
+    assert!(said(&v).contains("(the source keeps its hex key in /root/hex, which is restored after the datasets are made: give that key)"), "{}", said(&v));
+}
+
+/// BSD night Z: a dataset made with --key-file's key kept that file as its
+/// keylocation on FreeBSD and illumos, where the source asked for its
+/// passphrase or had the key in a file of its own.
+#[test]
+fn a_freebsd_zfs_key_is_looked_for_where_the_source_had_it() {
+    for loc in ["prompt", "file:///root/pp"] {
+        let mut v = freebsd_zfs_with(&[], &[("zroot/lock", &[("mountpoint", "/lock")], &[])]);
+        let ds = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap();
+        let d = ds.iter_mut().find(|d| d.get_str("name") == Some("zroot/lock")).unwrap();
+        for (k, x) in [("encryption", "aes-256-gcm"), ("encryptionroot", "zroot/lock"), ("keyformat", "passphrase"), ("keylocation", loc)] {
+            d.put(k, x);
+        }
+        let a = ["l.json", "--repo", "/r", "--password-file", "/p", "--key-file", "zroot/lock=/tmp/k"].map(str::to_string);
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&a) else {
+            unreachable!()
+        };
+        let m = Mapping { pairs: vec![("vtbd0".into(), "vtbd4".into())], ..Mapping::default() };
+        let b = build(&Layout::from_json(v).unwrap(), &o, &m);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(words(&b, Stage::Format).contains("keylocation=file:///tmp/k"), "{}", words(&b, Stage::Format));
+        assert!(words(&b, Stage::Boot).contains(&format!("zfs set keylocation={loc} zroot/lock")), "{}", words(&b, Stage::Boot));
+    }
+}
+
+/// BSD night Z: a pool on a disk with a glabel, no table on it.
+#[test]
+fn a_glabel_on_a_whole_disk_is_that_disk() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let of = |v: &Value| crate::other::freebsd::layout_dev(&Layout::from_json(v.clone()).unwrap(), "label/tank0");
+    assert_eq!(of(&v), None);
+    at_mut(&mut v, &["storage", "disks", "0"]).put("glabel", "tank0");
+    assert_eq!(of(&v).as_deref(), Some("vtbd0"));
+}
+
+/// BSD night Z: a pool on a glabel. `glabel label` on its partition once the
+/// pool had it was refused, after the wipe ("Can't store metadata on
+/// /dev/vtbd4p1: Operation not permitted"): the label is made first, and the
+/// pool on it.
+#[test]
+fn a_pool_on_a_glabel_is_made_on_the_label() {
+    let mut v = freebsd_zfs_with(&[], &[]);
+    let parts = at_mut(&mut v, &["storage", "disks", "0", "partitions"]).as_array_mut().unwrap();
+    let (mut nodes, mut other) = (String::new(), 0);
+    for p in parts.iter_mut() {
+        if p.at(&["content", "type"]).and_then(Value::as_str) == Some("zfs_member") {
+            p.put("glabel", "tank 0");
+            nodes = p.get_str("name").unwrap().replace("vtbd0", "/dev/vtbd4");
+        } else if p.at(&["content", "type"]).and_then(Value::as_str).is_none() {
+            p.put("glabel", "plain");
+            other += 1;
+        }
+    }
+    let b = freebsd_plan(&v);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let m = words(&b, Stage::Assemble);
+    let label = m.find(&format!("glabel label tank 0 {nodes}")).expect("no label");
+    let create = m.find("zpool create").unwrap();
+    assert!(label < create, "{m}");
+    assert!(m[create..].contains("/dev/label/tank%200") && !m[create..].contains(&nodes), "{m}");
+    let f = words(&b, Stage::Format);
+    assert!(!f.contains("glabel label tank 0"), "{f}");
+    assert_eq!(f.matches("glabel label plain").count(), other, "{f}");
 }

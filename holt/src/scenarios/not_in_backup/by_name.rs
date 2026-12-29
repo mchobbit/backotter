@@ -308,7 +308,7 @@ fn a_plain_fuse_mount_hides_no_idle_ntfs_on_linux() {
 }
 
 /// The other systems' dumps say too what was mounted; but not of which device a mount by
-/// `FreeBSD`'s or OpenBSD's FUSE (ntfs-3g) is, so there it isn't known.  (What a target
+/// `FreeBSD`'s or OpenBSD's FUSE (ntfs-3g) is, so on OpenBSD it isn't known then.  (What a target
 /// there has: other/load.rs `an_idle_ntfs_is_looked_for_off_linux`.)
 #[test]
 fn an_idle_ntfs_off_linux_is_one_too() {
@@ -320,8 +320,15 @@ fn an_idle_ntfs_off_linux_is_one_too() {
         part.put("content", crate::json::parse(ntfs).unwrap());
         // (Not where the disklabel has the system's own.)
         part.put("start_lba", 34u64);
+        if let Some(n) = part.get_u64("sectors").filter(|_| part.get("end_lba").is_some()) {
+            part.put("end_lba", 33 + n);
+        }
         let dev = part.get_str("name").unwrap().to_string();
-        let lost = |v: &Value| planned(v).unbacked.iter().any(|x| x.dev == dev);
+        // (A `FreeBSD` dump's are other/geom.rs `lost`'s, for `only_copy` too.)
+        let lost = |v: &Value| {
+            planned(v).unbacked.iter().any(|x| x.dev == dev)
+                || crate::other::geom::lost(v).iter().any(|(x, ..)| x.dev == dev)
+        };
         assert!(lost(&v), "{name} {dev}");
         for source in ["/dev/fuse", "fusefs"] {
             let mut v = v.clone();
@@ -329,7 +336,8 @@ fn an_idle_ntfs_off_linux_is_one_too() {
             let mounts = v.at_mut(&["storage", "mounts"]);
             let mounts = mounts.and_then(Value::as_array_mut).unwrap();
             mounts.push(crate::json::parse(&fuse).unwrap());
-            assert!(!lost(&v), "{name} {dev} {source}");
+            // (`FreeBSD`'s rule asks all the same: the user, 2026-12-29.)
+            assert_eq!(lost(&v), name == "freebsd15", "{name} {dev} {source}");
         }
     }
     // On `FreeBSD`, whose partitions have nodes: as on Linux.

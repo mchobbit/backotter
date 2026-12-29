@@ -162,6 +162,7 @@ fn antix_dump() {
         (s(&v, &["os", "id"]), s(&v, &["os", "version_id"])),
         ("debian", "13")
     );
+    assert_eq!(s(&v, &["os", "distrib_id"]), "antiX");
     assert_eq!(s(&v, &["firmware", "mode"]), "bios");
     let disk = v.at(&["storage", "disks", "0"]).unwrap();
     assert_eq!(s(disk, &["name"]), "nvme0n1");
@@ -281,8 +282,9 @@ fn antix_plan_is_debian_bios() {
 }
 
 /// antiX is planned as the Debian 13 it says it is: the same machine with
-/// no /etc/lsb-release or /etc/antix-version gets the same plan, so nothing
-/// in bko-holt tells antiX apart (docs/design/antix.md, "bko-holt").
+/// no /etc/lsb-release or /etc/antix-version gets the same plan.  Load tells
+/// antiX apart only on UEFI, on an ESP shared with another system
+/// (scenarios/mx.rs).
 #[test]
 fn antix_is_planned_as_debian_13() {
     let t = antix();

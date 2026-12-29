@@ -68,7 +68,7 @@ bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 # ---- close ----
 # everything under the target, deepest first
 sh -c 'awk '\''{ print $2 }'\'' /etc/mnttab | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
-zpool export rpool
+sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 || { echo '\''rpool: not imported, nothing to export'\''; exit 0; }; zpool export rpool'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status pool rpool

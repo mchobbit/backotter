@@ -58,7 +58,7 @@ mkfs.fat -F 32 -i BC000001 -S 512 -s 8 -f 2 -R 32 -h 2048 -M 0xf8 /dev/sdq2
 # check: /dev/sdq2 is vfat with the source's FAT size, sector and cluster size (read back by bko-holt's own probe)
 zfs create -u rpool/ROOT
 zfs create -u -o mountpoint=/ -o acltype=posix rpool/ROOT/pve-1
-zfs create -u -o xattr=sa -o refquota=1073741824 -o acltype=posix rpool/data/subvol-101-disk-0
+zfs create -u -o xattr=sa -o acltype=posix rpool/data/subvol-101-disk-0
 zfs create -u -o mountpoint=/var/lib/vz rpool/var-lib-vz
 zpool set bootfs=rpool/ROOT/pve-1 rpool
 
@@ -120,6 +120,8 @@ umount --recursive /mnt/bko-target/dev
 sh -c '[ ! -d /run/bko-holt/lvm-devices ] || { rm -rf /mnt/bko-target/etc/lvm/devices && cp -a /run/bko-holt/lvm-devices /mnt/bko-target/etc/lvm/devices && touch -r /run/bko-holt/lvm-devices.parent /mnt/bko-target/etc/lvm && rm -f /run/bko-holt/lvm-devices.parent && rm -rf /run/bko-holt/lvm-devices; }'
 # the atimes this stage's reads changed, put back
 bash -c 'set -o pipefail; tdev=$(find /mnt/bko-target -maxdepth 0 -printf %D 2>/dev/null); { if [ ! -f /run/bko-holt/atimes.before.dev.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/dev -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.dev.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/dev -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/dev: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && if [ ! -f /run/bko-holt/atimes.before.run.gz ]; then :; elif { [ -n "$tdev" ] && [ "$(find /mnt/bko-target/run -maxdepth 0 -printf %D 2>/dev/null)" = "$tdev" ]; }; then gzip -dc /run/bko-holt/atimes.before.run.gz | LC_ALL=C comm -z -23 - <({ find /mnt/bko-target/run -xdev -printf '\''%D\t%A@\t%p\0'\''; true; } | ( LC_ALL=C; while IFS= read -r -d '\'''\'' r; do if [ "${r%%$'\''\t'\''*}" = "$tdev" ]; then printf '\''%s\0'\'' "${r#*$'\''\t'\''}"; fi; done ) | LC_ALL=C sort -z); else printf '\''%s\n'\'' '\''atimes: /mnt/bko-target/run: its atimes not put back: it is not on the restored file system now'\'' >&2; fi && gzip -dc /run/bko-holt/atimes.before.gz | LC_ALL=C comm -z -23 - <(find /mnt/bko-target \( -path /mnt/bko-target/dev -o -path /mnt/bko-target/proc -o -path /mnt/bko-target/sys -o -path /mnt/bko-target/run \) -prune -o -printf '\''%A@\t%p\0'\'' | LC_ALL=C sort -z); } | bko-holt atimes-back'
+# the source's refquota, once the files are there: they can take more room here than there
+sh -c 'zfs set "$1" "$2" || printf '\''%s\n'\'' "warning: $2 has no $3 now: the source'\''s, $4, is less than its files take here, as they were written anew with its settings of today. To set one, choose a bigger size: zfs set $3=SIZE '\''$2'\''" >&2' sh refquota=1073741824 rpool/data/subvol-101-disk-0 refquota '1 GiB'
 
 # ---- close ----
 # the restored tree (umount-tree when nothing is mounted at /mnt/bko-target itself: close run again, or after a stop before the mount stage)

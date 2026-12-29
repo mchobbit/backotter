@@ -15,6 +15,7 @@ pub mod bsdlabel;
 pub mod dfly;
 pub mod freebsd;
 pub mod geli;
+pub(crate) mod geom;
 pub mod haiku;
 pub mod illumos;
 pub mod labelled;
@@ -81,6 +82,15 @@ impl Family {
     /// disks there): Linux's tools then, but this module's stages.
     pub fn on_linux(self) -> bool {
         matches!(self, Self::Redox | Self::Genode)
+    }
+
+    /// `mount -o`'s word for no options of its own on FAM: a BSD's mount
+    /// knows no "defaults" ("mount option <defaults> is unknown").
+    pub(crate) fn no_mount_options(fam: Option<Self>) -> &'static str {
+        match fam {
+            Some(Self::FreeBsd | Self::NetBsd | Self::OpenBsd | Self::DragonFly) => "rw",
+            _ => "defaults",
+        }
     }
 
     /// A report's family: os.family, absent from Linux's.
@@ -412,7 +422,7 @@ pub fn node_path(sys: &Sys, node: &str) -> String {
 /// `ZimaOS` p7's upper_etc or p8's .log (load/zimaos.rs), or on
 /// EasyOS the working directory's initrd (load/easyos.rs), or on deepin
 /// status.list on `/persistent` (load/deepin.rs: its raw `/` has the
-/// etc/fstab, but not the rest).
+/// etc/fstab, but not the rest), or on a `FreeBSD` without an fstab /etc/rc.
 pub fn restored_marker(layout: &Value) -> &'static str {
     if crate::load::deepin::of(layout).is_some() {
         return crate::load::deepin::MARKER;
@@ -452,6 +462,9 @@ pub fn restored_marker(layout: &Value) -> &'static str {
         Some(Family::Illumos) => "etc/vfstab",
         Some(Family::Redox) => "etc/hostname",
         Some(Family::Genode) => "boot",
+        // (One that says in loader.conf where / is may have no fstab: rc(8)'s
+        // own script, which every FreeBSD has.)
+        Some(Family::FreeBsd) if layout.arr_at(&["storage", "fstab"]).is_empty() => "etc/rc",
         _ => "etc/fstab",
     }
 }
@@ -894,6 +907,7 @@ pub fn frame(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn_refused(w.0, w.1);
     }
+    geom::warn_unknown(sys, &out);
     crate::load::bootarea::warn(sys, &out);
     crate::load::sizes::warn(sys, &out);
     // A number load refuses the layout for (report.rs build_with).

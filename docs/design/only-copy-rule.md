@@ -45,7 +45,7 @@ its disk out. Onto a blank or other disk, a note.
 | A ZFS clone with nothing of its own | `origin` is set and `used` is at most 1 MiB: it is a snapshot in all but name. A note names it |
 | Swap | content `swap`, `swaps`, crypttab's `swap`; for a ZFS volume also `storage.swaps` or a swap line of fstab or vfstab that names `/dev/zvol/[dsk/]NAME` (FreeBSD: also with `.eli`) |
 | illumos' crash dump volume | illumos and the name `POOL/dump`. The dump has no `dumpadm` record, so the name is all there is |
-| Known to be empty, or as good as | ZFS dataset: `referenced` at most 256 KiB (empty ones on the recorded machines have 24 to 196 KiB). A note names it, as it may hold a few small files: see 6. btrfs subvolume: `has_files` false. Never a ZFS volume: see 3 |
+| Known to be empty, or as good as | ZFS dataset: `objects` at most 2, its top directory and one of ZFS's own (FreeBSD's and MidnightBSD's dumps), with `referenced` at most 1 MiB: no note either, unless its snapshots hold more than 1 MiB. The dump doesn't list those, so that is worked out from `used`, less the dataset's own data, what is below it and what a `reservation` or `refreservation` keeps, and not for a pool's own dataset, whose `used` has ZFS's own data. It only makes a note, never a refusal. Else `referenced` at most 256 KiB (empty ones on the recorded machines have 24 to 196 KiB). A note names it, as it may hold a few small files: see 6. btrfs subvolume: `has_files` false. Never a ZFS volume: see 3 |
 | Made again by the restore | ESPs left to the boot stage. Ubuntu's `rpool/keystore`, if the dump had it open: load makes the volume, its LUKS and its ext4 again, and `keystores()` writes the pool's new key into it (checked in the code) |
 | A stale md member | `array_runs` |
 | Nothing recognised on it, and no name for it | `content` null (BIOS boot, Microsoft reserved, a vendor's partition): not known to hold anything, so a note at most. With a name (`unrecognised`: BitLocker, ReiserFS) it is refused: section 4. Beside an own tree it is refused without a name too, as before |
@@ -119,7 +119,9 @@ partitions in the backup is lost.
 **Hidden on FreeBSD and illumos.** Their dumps don't record what covers what, but list the
 mounts in the order that they were made. So a dataset is hidden if a later mount, of
 something else, is at its place or above it (not a FreeBSD `unionfs`, which shows what is
-under it). Not seen: a `lofs` mount on illumos, which the dump leaves out.
+under it). A `nullfs` hides too, but not one of the place itself; a jail's are below its dataset, so they
+hide nothing. The dump's warning, the plan and the refusal use one test for this
+(`other/freebsd.rs` `is_covered`), for partitions too. Not seen: a `lofs` mount on illumos, which the dump leaves out.
 
 **Where it is on.** illumos names the whole disk, and the pool's label is on a slice: that
 is looked at. If the dump doesn't say how to find a device of the pool, a pool that would
@@ -225,11 +227,19 @@ array, as any type is.
   made anew.
 - An older dump has the type already, so this works with old backups too. A second restore
   isn't refused: the place is blank then.
-- The other systems' dumps say what was mounted too, but only Linux's dump warns. OpenBSD
+- The other systems' dumps say what was mounted too, but only Linux's, FreeBSD's and
+  MidnightBSD's dumps warn. OpenBSD
   and NetBSD mount an MBR's partition by its letter in the disklabel: the dump lists it in
   both, and either one's mount counts. A FUSE mount on FreeBSD or OpenBSD (ntfs-3g) doesn't
-  say of which device it is: with one there, only the note. What NetBSD says of one isn't
-  known.
+  say of which device it is: with one there, only the note on OpenBSD. What NetBSD says of
+  one isn't known.
+- **FreeBSD and MidnightBSD** (the user, 2026-12-29) have this section's kinds, and UFS, FAT
+  and GELI, from a rule of their own (`other/geom.rs` `lost` and `unknown`), which names what
+  the dump doesn't know by its first bytes. ZFS is `load/zfslost.rs`' there as everywhere.
+  It follows that another system's partition is refused there with a FUSE mount too, where
+  OpenBSD has only the note. As the backup may have it then, the dump, the note and the
+  refusal say that it may be the only copy, and why that isn't known (`why` is `fuse`, with
+  `undated`).
 - **Mounted, it is as before:** the backup has its files, and a note says that its
   partition is left empty. A restore in place isn't refused, puts nothing of it back, and
   mounts nothing there: what the backup has of it is to be restored by hand. On a system
@@ -274,7 +284,10 @@ Tests:
   some 230 KiB of files (SSH keys, a password store) can be in one that isn't refused.
   A note names it, on every plan. On an unusual pool (large sectors, a wide raidz) an
   empty one may have more than 256 KiB: then the restore asks needlessly.
-  *Proposal, not built:* the dump records whether an unmounted dataset holds files.
+  FreeBSD's and MidnightBSD's dumps say how many files an unmounted dataset holds
+  (`objects`, from `zfs userspace`, where the pool counts them and the key is loaded), so
+  there an empty one is known.
+  *Proposal, not built, for the others:* the dump records whether an unmounted dataset holds files.
   `zdb -d POOL/SET` prints how many objects a dataset has, without mounting it and, it
   seems, without its key; an empty one has a few that are always there. That number has
   to be measured on each platform first, as `zdb` isn't made for scripts. The other way

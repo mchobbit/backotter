@@ -218,8 +218,13 @@ cryptodisk install and MocaccinoOS's are.
 
 **What is typed at the screen.** At each boot, the firmware starts GRUB from
 `\EFI\Sparky\`. If grub-install took the signed path, that is shim with
-Debian's signed GRUB, which reads `EFI/debian/grub.cfg` (securebootfix's
-copy). Otherwise it is an unsigned `grubx64.efi` with its config built in.
+Debian's signed GRUB, which reads the `grub.cfg` beside it,
+`EFI/Sparky/grub.cfg`. Only if that is missing does it read
+`EFI/debian/grub.cfg` (securebootfix's copy). This is GRUB 2.12's rule, seen
+by booting MX and antiX, antiX with the same package version as Sparky; Sparky
+itself wasn't tried without the file. GRUB 2.06 reads only the latter
+(docs/design/mx.md, "Which grub.cfg the signed GRUB reads"). Otherwise it is an
+unsigned `grubx64.efi` with its config built in.
 Either way, GRUB asks "Enter passphrase for ..." before Linux, because
 `/boot` is inside the LUKS1 volume. The person types the passphrase there,
 once. The initramfs then opens the same volume by itself: cryptroot reads
@@ -602,8 +607,8 @@ and `verify`, by hand (attended): `cycle` refuses family A.
   Harmless, but not known.
 - **Signed or unsigned GRUB.** Whether Debian's grub-install, with the
   signed packages present, installs shim plus signed GRUB (NVRAM to
-  `shimx64.efi`, `cryptomount` in `EFI/Sparky/grub.cfg`, signed GRUB then
-  reading `EFI/debian/grub.cfg`) or a plain `grubx64.efi` (NVRAM to
+  `shimx64.efi`, `cryptomount` in `EFI/Sparky/grub.cfg`, which the signed
+  GRUB then reads) or a plain `grubx64.efi` (NVRAM to
   `grubx64.efi`, `cryptomount` built in). The script accepts either and
   prints which.
 - **GRUB's prompt on the serial console** in the rehearsal (OVMF's console

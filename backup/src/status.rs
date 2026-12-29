@@ -19,9 +19,10 @@
 
 use crate::api;
 use crate::cli::{self, Command};
+use crate::config::Target;
 use crate::exit::Stop;
 use crate::run::{self, Start, decide};
-use crate::rustic::{Dumped, Snapshot};
+use crate::rustic::{Dumped, Snapshot, UNCHECKED};
 use crate::setup::SetupHost;
 use crate::state::{self, State};
 use crate::store;
@@ -208,7 +209,9 @@ pub fn last_runs(
 /// What the repository says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Backups {
+    /// Where it is (`shown`).
     pub repository: String,
+    /// How many backups it has, each counted once (`decide::leftovers`).
     pub snapshots: usize,
     /// The newest checked snapshot: id, time, its system.json's sequence.
     pub checked: Option<(String, String, Option<u64>)>,
@@ -218,6 +221,7 @@ pub struct Backups {
     pub complete: Option<(String, String)>,
     /// The `bko-unchecked` ones kept, newest first: id, time.
     pub unchecked: Vec<(String, String)>,
+    /// How many are tagged `bko-damaged`.
     pub damaged_tagged: usize,
 }
 
@@ -226,15 +230,16 @@ pub struct Backups {
 /// (OPENED, a path under /run/bko-backup that is gone once status
 /// ends), so it is shown by the drive's file system UUID and the path
 /// on it instead; a REST target as OPENED shows it.
-pub fn shown(target: &crate::config::Target, install_id: &str, opened: &str) -> String {
+pub fn shown(target: &Target, install_id: &str, opened: &str) -> String {
+    // autoreviewed: original kept
     match target {
-        crate::config::Target::Local { uuid } => format!(
+        Target::Local { uuid } => format!(
             "{}/{}/{install_id}/{} on the backup drive (file system UUID {uuid})",
             store::STORE,
             store::MACHINES,
             store::REPO
         ),
-        crate::config::Target::Rest { .. } => opened.to_string(),
+        Target::Rest { .. } => opened.to_string(),
     }
 }
 
@@ -247,38 +252,43 @@ fn files_missing(s: &Snapshot) -> u64 {
         .map_or(0, |n| n.parse().unwrap_or(1))
 }
 
+/// When S was made, to put snapshots in order by: the greater is the
+/// newer; the id settles a tie.
+fn made(s: &Snapshot) -> ((i64, u32), &str) {
+    (s.utc, &s.id)
+}
+
 /// The newest checked snapshot of SNAPS (no label, no `bko-unchecked` or
 /// `bko-damaged` tag) that WANTED takes, each backup once
 /// (`decide::leftovers`).
 fn newest_checked(snaps: &[Snapshot], wanted: fn(&Snapshot) -> bool) -> Option<&Snapshot> {
+    let checked = |s: &Snapshot| {
+        s.label.is_empty() && !s.has_tag(UNCHECKED) && !s.has_tag(decide::DAMAGED_TAG)
+    };
     decide::each_once(snaps)
         .into_iter()
-        .filter(|s| s.label.is_empty())
-        .filter(|s| !s.has_tag(crate::rustic::UNCHECKED) && !s.has_tag(decide::DAMAGED_TAG))
-        .filter(|s| wanted(s))
-        .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+        .filter(|s| checked(s) && wanted(s))
+        .max_by_key(|s| made(s))
 }
 
-/// The newest checked snapshot of SNAPS and the unchecked ones, newest
-/// first; each backup once (`decide::leftovers`).
+/// The newest checked snapshot of SNAPS, the unchecked ones, newest first,
+/// and how many are tagged `bko-damaged`; each backup once
+/// (`decide::leftovers`).
 pub fn sort_out(snaps: &[Snapshot]) -> (Option<&Snapshot>, Vec<&Snapshot>, usize) {
-    let checked = newest_checked(snaps, |_| true);
-    let snaps = decide::each_once(snaps);
-    let mut unchecked: Vec<&Snapshot> = snaps
-        .iter()
-        .copied()
-        .filter(|s| s.has_tag(crate::rustic::UNCHECKED))
-        .collect();
-    unchecked.sort_by(|a, b| b.utc.cmp(&a.utc).then_with(|| b.id.cmp(&a.id)));
-    let damaged = snaps
+    // autorewritten
+    let once = decide::each_once(snaps);
+    let damaged = once
         .iter()
         .filter(|s| s.has_tag(decide::DAMAGED_TAG))
         .count();
-    (checked, unchecked, damaged)
+    let mut unchecked = once;
+    unchecked.retain(|s| s.has_tag(UNCHECKED));
+    unchecked.sort_by(|a, b| made(b).cmp(&made(a)));
+    (newest_checked(snaps, |_| true), unchecked, damaged)
 }
 
 /// Each stick written, and whether it is behind the newest checked
-/// backup's SEQUENCE.
+/// backup's SEQUENCE (None, not known: none is said to be).
 pub fn sticks_behind(st: &State, sequence: Option<u64>) -> Vec<(state::StickWrite, bool)> {
     st.sticks
         .iter()

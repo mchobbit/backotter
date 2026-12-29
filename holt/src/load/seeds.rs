@@ -140,30 +140,37 @@ fn about_several(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> String {
     )
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+/// The text that V has under KEY.
+fn s(v: &Value, key: &str) -> Option<String> {
+    v.get_str(key).map(str::to_string)
 }
 
-fn strs(v: &Value, at: &[&str]) -> Vec<String> {
-    v.arr_at(at)
-        .iter()
-        .filter_map(|x| x.as_str().map(str::to_string))
-        .collect()
+/// The texts in the list that V has at PATH.
+fn strs(v: &Value, path: &[&str]) -> Vec<String> {
+    let texts = v.arr_at(path).iter().filter_map(Value::as_str);
+    texts.map(str::to_string).collect()
 }
 
+/// V's `uuid` in lower case, "" where it has none.
 fn uuid(v: &Value) -> String {
-    s(v, "uuid").unwrap_or_default().to_ascii_lowercase()
+    v.get_str("uuid").unwrap_or_default().to_ascii_lowercase()
 }
 
 /// The device of the btrfs that the source had at FILE: None where it had
 /// none there, or something else over it.
-fn mounted_at(v: &Value, file: &str) -> Option<String> {
-    let at = file.trim_end_matches('/');
-    v.arr_at(&["storage", "mounts"])
+fn mounted_at<'a>(v: &'a Value, file: &str) -> Option<&'a str> {
+    // autorewritten
+    let bare = |path: &'a str| path.trim_end_matches('/');
+    let file = file.trim_end_matches('/');
+    // (The last one mounted there is the one that was seen.)
+    let on_top = v
+        .arr_at(&["storage", "mounts"])
         .iter()
-        .rfind(|m| s(m, "target").is_some_and(|t| t.trim_end_matches('/') == at))
-        .filter(|m| s(m, "fstype").as_deref() == Some("btrfs"))
-        .and_then(|m| s(m, "device"))
+        .rfind(|m| m.get_str("target").map(bare) == Some(file))?;
+    if on_top.get_str("fstype") != Some("btrfs") {
+        return None;
+    }
+    on_top.get_str("device")
 }
 
 /// An fstab line of a btrfs by a name (LABEL=) that several have resolves to
@@ -173,35 +180,35 @@ fn mounted_at(v: &Value, file: &str) -> Option<String> {
 /// resolves to a raw volume (a snapshot's or a clone's) or to a thin pool's
 /// own device: load refuses such a dump (commands.rs, `mount`).
 pub(super) fn mounted_lines(v: &mut Value) {
+    // autorewritten
     let raw = raw_device_names(v);
-    let copy = |d: &str| {
-        raw.iter().any(|r| r == d)
+    let refused = |dev: &str| {
+        raw.iter().any(|r| r == dev)
             || v.arr_at(&["storage", "dm_devices"])
                 .iter()
-                .any(|x| x.get_str("name") == Some(d) && super::layout::thin_pool_own(v, x))
+                .any(|d| d.get_str("name") == Some(dev) && super::layout::thin_pool_own(v, d))
     };
-    let at: Vec<Option<String>> = v
-        .arr_at(&["storage", "fstab"])
-        .iter()
-        .map(|e| {
-            mounted_at(v, &s(e, "file")?).filter(|_| !e.get_str("resolves_to").is_some_and(copy))
-        })
-        .collect();
-    let Some(Value::Arr(a)) = v.at_mut(&["storage", "fstab"]) else {
+    // The device that a line is to resolve to, where that is another one.
+    let better = |line: &Value| {
+        let mounted = mounted_at(v, line.get_str("file")?)?;
+        let taken = line.get_str("resolves_to");
+        let same_name = line.arr_at(&["ambiguous", "devices"]);
+        let wrong = taken != Some(mounted)
+            && same_name.iter().any(|d| d.as_str() == Some(mounted))
+            && !taken.is_some_and(refused);
+        wrong.then(|| mounted.to_string())
+    };
+    let fstab = v.arr_at(&["storage", "fstab"]);
+    let picked: Vec<Option<String>> = fstab.iter().map(better).collect();
+
+    let Some(Value::Arr(fstab)) = v.at_mut(&["storage", "fstab"]) else {
         return;
     };
-    for (e, on) in a.iter_mut().zip(at) {
-        let same = e
-            .get("ambiguous")
-            .map(|x| strs(x, &["devices"]))
-            .unwrap_or_default();
-        let Some(d) = on.filter(|d| same.contains(d) && s(e, "resolves_to").as_ref() != Some(d))
-        else {
-            continue;
-        };
-        e.put("resolves_to", d.as_str());
-        if let Some(x) = e.get_mut("ambiguous") {
-            x.put("picked_by", "mounted");
+    for (line, dev) in fstab.iter_mut().zip(picked) {
+        let Some(dev) = dev else { continue };
+        line.put("resolves_to", dev);
+        if let Some(ambiguous) = line.get_mut("ambiguous") {
+            ambiguous.put("picked_by", "mounted");
         }
     }
 }

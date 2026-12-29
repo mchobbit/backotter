@@ -101,85 +101,139 @@ fn fits(t: &[u8], groups: &[usize], sep: u8, ok: fn(u8) -> bool) -> bool {
     true
 }
 
+/// A MAC address with separators, 17 bytes long: the groups for `fits`.
+const SIX_PAIRS: [usize; 6] = [2; 6];
+
+/// The MAC addresses in `s`, rule by rule, a rule's prefixes one by one, and
+/// then by position. Two rules can give the same one.
 pub(super) fn mac_spans(s: &str) -> Vec<(usize, usize)> {
-    let mut out = pattern_spans(s, &[2, 2, 2, 2, 2, 2], b':', is_hex);
-    let known = out.len();
-    // EFI's "MAC:525400123456" (a PXE entry's description) and "MAC(5254...".
-    for pre in ["MAC:", "MAC("] {
-        let b = s.as_bytes();
-        let mut from = 0;
-        while let Some(i) = s[from..].find(pre) {
-            let st = from + i + pre.len();
-            if b.len() >= st + 12
-                && b[st..st + 12].iter().all(|&c| is_hex(c))
-                && b.get(st + 12).is_none_or(|&c| !is_hex(c))
-            {
-                out.push((st, st + 12));
+    // autorewritten
+    let plain = pattern_spans(s, &SIX_PAIRS, b':', is_hex);
+    let mut beside_colons = macs_beside_colons(s);
+    beside_colons.retain(|span| plain.binary_search(span).is_err());
+    [
+        plain,
+        efi_macs(s),
+        beside_colons,
+        bootif_macs(s),
+        dracut_macs(s),
+        card_name_macs(s),
+    ]
+    .concat()
+}
+
+/// Whether `s` starts with a MAC address without separators: 12 hex digits,
+/// not 13.
+fn starts_with_bare_mac(s: &str) -> bool {
+    s.bytes().take_while(|&c| is_hex(c)).count() == 12
+}
+
+/// EFI's "MAC:525400123456" (a PXE entry's description) and "MAC(5254...".
+fn efi_macs(s: &str) -> Vec<(usize, usize)> {
+    // autorewritten
+    let mut spans = Vec::new();
+    for prefix in ["MAC:", "MAC("] {
+        for (i, _) in s.match_indices(prefix) {
+            let start = i + prefix.len();
+            if starts_with_bare_mac(&s[start..]) {
+                spans.push((start, start + 12));
             }
-            from = st;
         }
     }
-    // Beside a colon of the text's ("authenticated 52:54:00:12:34:56: ok",
-    // "addr:52:54:..."), after a DHCP client's 01, and the two a firewall's
-    // log line has before the packet's type (MAC=, 14 pairs).
-    let run = |c: char| c.is_ascii_hexdigit() || c == ':';
+    spans
+}
+
+/// MACs by the runs of hex digits and colons: each run is taken as a whole and
+/// judged by its parts. This finds the ones beside a colon of the text's, which
+/// the plain pattern refuses, but plain ones too: `mac_spans` drops those that
+/// the pattern has already.
+fn macs_beside_colons(s: &str) -> Vec<(usize, usize)> {
+    // autorewritten
+    let in_run = |c: char| c.is_ascii_hexdigit() || c == ':';
+    let all_pairs = |parts: &[&str]| parts.iter().all(|part| part.len() == 2);
+    let mut spans = Vec::new();
     let mut at = 0;
-    while let Some(i) = s[at..].find(run) {
-        let st = at + i;
-        at = s[st..].find(|c| !run(c)).map_or(s.len(), |n| st + n);
-        let end = at - usize::from(s[..at].ends_with(':'));
-        let groups: Vec<&str> = s[st..end.max(st)].split(':').collect();
-        let pairs = groups.iter().rev().take_while(|g| g.len() == 2).count();
-        let glued = s[..st].ends_with(char::is_alphanumeric);
-        let ends = match groups.len() {
-            14 if pairs == 14 && s[..st].ends_with("MAC=") => vec![end - 24, end - 6],
-            6 if pairs == 6 && !glued => vec![end],
-            7 if pairs == 6 || pairs == 7 && (glued || groups[0] == "01") => vec![end],
-            _ => Vec::new(),
-        };
-        for e in ends {
-            if out[..known].binary_search(&(e - 17, e)).is_err() {
-                out.push((e - 17, e));
+    while let Some(skipped) = s[at..].find(in_run) {
+        let start = at + skipped;
+        let run = s[start..].split(|c| !in_run(c)).next().unwrap_or("");
+        at = start + run.len();
+
+        // One colon behind is the text's: "authenticated 52:54:...:56: ok".
+        let run = run.strip_suffix(':').unwrap_or(run);
+        let end = start + run.len();
+        let before = &s[..start];
+        let glued = before.ends_with(char::is_alphanumeric);
+        let parts: Vec<&str> = run.split(':').collect();
+        match parts.len() {
+            6 if all_pairs(&parts) && !glued => spans.push((end - 17, end)),
+            // A part before the address: none of its own if it's no pair
+            // ("addr:52:54:...", "eth0:52:54:..."), the end of a word
+            // ("MAC:52:54:...", where the run starts at the A), or the 01
+            // that a DHCP client puts there.
+            7 if all_pairs(&parts[1..]) && (parts[0].len() != 2 || glued || parts[0] == "01") => {
+                spans.push((end - 17, end));
+            }
+            // A firewall's log line: MAC=, two addresses, the packet's type.
+            14 if all_pairs(&parts) && before.ends_with("MAC=") => {
+                spans.push((start, start + 17));
+                spans.push((start + 18, start + 35));
+            }
+            _ => {}
+        }
+    }
+    spans
+}
+
+/// PXELINUX's BOOTIF=01-52-54-00-12-34-56 on a kernel command line (the
+/// first pair is the hardware type).
+fn bootif_macs(s: &str) -> Vec<(usize, usize)> {
+    // autorewritten
+    let mut spans = Vec::new();
+    for (i, prefix) in s.match_indices("BOOTIF=") {
+        let start = i + prefix.len() + "01-".len();
+        let end = start + 17;
+        // `get`: the text can end before that, or have a longer character.
+        if s.get(start..end)
+            .is_some_and(|mac| fits(mac.as_bytes(), &SIX_PAIRS, b'-', is_hex))
+        {
+            spans.push((start, end));
+        }
+    }
+    spans
+}
+
+/// dracut's ifname=NAME:MAC and ip=...:MTU:MAC on a kernel command line.
+fn dracut_macs(s: &str) -> Vec<(usize, usize)> {
+    // autorewritten
+    let ends_value = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\');
+    let mut spans = Vec::new();
+    for prefix in ["ifname=", "ip="] {
+        for (i, _) in s.match_indices(prefix) {
+            let start = i + prefix.len();
+            let value = s[start..].split(ends_value).next().unwrap_or("").as_bytes();
+            let mac = value.len().saturating_sub(17);
+            if mac > 0 && value[mac - 1] == b':' && fits(&value[mac..], &SIX_PAIRS, b':', is_hex) {
+                spans.push((start + mac, start + value.len()));
             }
         }
     }
-    // On a kernel command line: PXELINUX's BOOTIF=01-52-54-00-12-34-56 (the
-    // first pair is the hardware type), dracut's ifname=NAME:MAC and
-    // ip=...:MTU:MAC; and systemd's names for a card of no known slot.
-    for (i, pre) in s.match_indices("BOOTIF=") {
-        let st = i + pre.len() + 3;
-        let mac = s.get(st..st + 17).map(str::as_bytes);
-        if mac.is_some_and(|m| fits(m, &[2, 2, 2, 2, 2, 2], b'-', is_hex)) {
-            out.push((st, st + 17));
-        }
-    }
-    for pre in ["ifname=", "ip="] {
-        for (i, _) in s.match_indices(pre) {
-            let st = i + pre.len();
-            let end = s[st..]
-                .find(|c: char| c.is_whitespace() || "\"'\\".contains(c))
-                .map_or(s.len(), |n| st + n);
-            let mac = end.saturating_sub(17);
-            if mac > st
-                && s.as_bytes()[mac - 1] == b':'
-                && s.get(mac..end)
-                    .is_some_and(|m| fits(m.as_bytes(), &[2, 2, 2, 2, 2, 2], b':', is_hex))
-            {
-                out.push((mac, end));
+    spans
+}
+
+/// systemd's names for a card of no known slot: enx525400123456.
+fn card_name_macs(s: &str) -> Vec<(usize, usize)> {
+    // autorewritten
+    let mut spans = Vec::new();
+    for prefix in ["enx", "wlx", "wwx"] {
+        for (i, _) in s.match_indices(prefix) {
+            let start = i + prefix.len();
+            let in_word = s[..i].ends_with(char::is_alphanumeric);
+            if !in_word && starts_with_bare_mac(&s[start..]) {
+                spans.push((start, start + 12));
             }
         }
     }
-    for pre in ["enx", "wlx", "wwx"] {
-        for (i, _) in s.match_indices(pre) {
-            let st = i + pre.len();
-            let word = !s[..i].ends_with(char::is_alphanumeric);
-            let digits = s[st..].bytes().take_while(|&c| is_hex(c)).count();
-            if word && digits == 12 {
-                out.push((st, st + 12));
-            }
-        }
-    }
-    out
+    spans
 }
 
 /// The MAC addresses in an EFI load option (`load_option_hex`: attributes,

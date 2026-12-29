@@ -489,7 +489,7 @@ the machine then, and says what it did.
 | leads to a filesystem that is on no disk of the machine | replaces the content |
 | leads to one that load made empty, because it wasn't mounted when the dump was made | replaces the content: the usual dual boot on one disk |
 | leads to a filesystem that is restored, or is on another disk of the machine | leaves it byte for byte |
-| names a LUKS container (`cryptomount -u`) that was closed when the dump was made, and whose header the restore erased: any on a partition or a disk | replaces the content |
+| names a LUKS container (`cryptomount -u`) that was closed when the dump was made, and whose header the restore erased: nearly any on a partition or a disk (the exception is below) | replaces the content |
 | names a closed LUKS container that is on a disk of the machine. That can be the old one: on an LVM volume or an array, a restore onto the source's own disk can leave it whole | leaves it byte for byte; with a warning if the dump has it |
 | leads to a filesystem that load made empty and that is on another disk too: the source's old disk, still attached | leaves it, with a warning that gives the command to run if that disk goes |
 | holds anything but the lines that `grub-install` writes, or names no UUID, or one of a ZFS pool or a FAT | leaves it, with a warning |
@@ -521,6 +521,10 @@ What the step can't see:
 - **A closed LUKS container is recognised only by a `cryptomount` line.** If the file has
   none, and the filesystem that it names is in a closed container, it is replaced.
   `grub-install` writes that line whenever `/boot` is encrypted.
+- **A closed LUKS2 container with a very large metadata area** (`--luks2-metadata-size 4m`) has
+  its second header just behind the 4 MiB that load erases at the start of a partition.
+  `blkid` still finds the container by it, so the file stays, with a warning. The plan's
+  note doesn't say so.
 - **"Restored" is said of a filesystem, not of the Debian in it.** The file stays, although
   the menu is lost, if the Debian's filesystem was mounted when the dump was made but its
   files aren't in the backup: another mount hid it, `bko-backup` left it out, or the
@@ -537,7 +541,9 @@ How it goes with the question about an only copy (`only_copy`, only-copy-rule.md
 
 - In a restore onto the source's own disk, load refuses the whole plan before it erases
   a Debian that no backup has. It never keeps or skips that filesystem alone. With
-  `--accept-empty` it makes it empty, and then the step corrects the file.
+  `--accept-empty` it makes it empty, and then the step corrects the file. The exception is
+  a LUKS container that was closed at the dump, on an LVM volume or an array: load makes
+  nothing there, so the container can stay whole, and the file stays with a warning.
 - On a disk left out with `--leave-out-disk`, where load takes that, the Debian stays, and so
   does the file.
 

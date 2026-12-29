@@ -29,6 +29,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "blockdev",
     "btrfs",
     "cat",
+    "chflags",
     "chmod",
     "chroot",
     "cmp",
@@ -42,11 +43,13 @@ pub(crate) const TOOLS: &[&str] = &[
     "diskinfo",
     "dkctl",
     "dmsetup",
+    "efibootmgr",
     "fdisk",
     "find",
     "findmnt",
     "flock",
     "fstat",
+    "fsync",
     "geli",
     "gpart",
     "grep",
@@ -96,6 +99,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "wc",
     "zfs",
     "zpool",
+    "zdb",
 ];
 
 /// The other words in a command's place: the restored system's ld.so

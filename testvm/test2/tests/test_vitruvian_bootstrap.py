@@ -801,7 +801,7 @@ class CleanUp(unittest.TestCase):
         r, calls, _ = self.run_it("teardown && echo clean || echo lazy",
                                   "[ $(wc -l <\"${0%/bin/*}/calls\") -gt 2 ] || exit 1; DONE", stdout=subprocess.PIPE)
         self.assertEqual((r.stdout, len(calls)), ("clean\n", 3))
-        r, calls, _ = self.run_it("teardown && echo clean || echo lazy", "case $* in *-l*) DONE ;; *) exit 1 ;; esac",
+        r, calls, _ = self.run_it("teardown && echo clean || echo lazy", "case $* in *' -l '*) DONE ;; *) exit 1 ;; esac",
                                   stdout=subprocess.PIPE)
         self.assertEqual(r.stdout, "lazy\n")
         self.assertIn("-R -l", calls[-1])
@@ -809,7 +809,7 @@ class CleanUp(unittest.TestCase):
     def test_a_lazy_unmount_is_no_success(self):
         end = CODE[CODE.index("\nteardown || bad+="):]
         r, _, _ = self.run_it("die() { echo \"die: $*\"; exit 1; }\nbad=()\n" + end,
-                              "case $* in *-l*) DONE ;; *) exit 1 ;; esac", stdout=subprocess.PIPE)
+                              "case $* in *' -l '*) DONE ;; *) exit 1 ;; esac", stdout=subprocess.PIPE)
         self.assertEqual(r.returncode, 1)
         self.assertIn("die: 1 checks failed: unmounting", r.stdout)
         self.assertNotIn("BKO-VITRUVIAN-INSTALL-OK", r.stdout)

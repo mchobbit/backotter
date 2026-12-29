@@ -255,6 +255,17 @@ pub fn imported_pools(
         return Ok(Vec::new());
     }
     let status = ask(&["status", "-P"])?;
+    // FreeBSD: a vdev may go by a label (/dev/gpt/zfs0, /dev/label/tank),
+    // which is no link to what it is on.
+    let geom = match fam {
+        Some(crate::other::Family::FreeBsd) if loaded => sys.run("sysctl", &["-n", "kern.geom.conftxt"]).unwrap_or_default(),
+        _ => String::new(),
+    };
+    let device = |p: &String| {
+        p.strip_prefix("/dev/")
+            .and_then(|n| crate::other::freebsd::under_label(&geom, n))
+            .unwrap_or_else(|| resolve_name(sys, p))
+    };
     Ok(parse_zpool_status(&status)
         .into_iter()
         .map(|(name, paths)| ImportedPool {
@@ -262,7 +273,7 @@ pub fn imported_pools(
                 .iter()
                 .find(|(n, _)| *n == name)
                 .map_or_else(|| "-".into(), |(_, a)| a.clone()),
-            devices: paths.iter().map(|p| resolve_name(sys, p)).collect(),
+            devices: paths.iter().map(device).collect(),
             name,
         })
         .collect())
@@ -606,6 +617,9 @@ impl System {
 pub struct Mapping {
     /// (source disk name, target disk kernel name)
     pub pairs: Vec<(String, String)>,
+    /// The targets --erase names, by whatever path (`is_erased`), for the
+    /// builder, which has no scan to resolve one by.
+    pub erased: Vec<String>,
     /// Source disks whose table ends where the target does, not where the
     /// source's did, so a GPT's backup header and last usable LBA go there:
     /// a bigger target, or one --fit-largest sized the table to.  A bigger
@@ -719,6 +733,15 @@ pub(crate) fn other_disk(src: &Disk, t: &BlockDev) -> bool {
         return a != b;
     }
     matches!((known(&src.serial), known(&t.serial)), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether SRC and T are known to be the same disk: both have a WWID, or both
+/// a serial, and that is the same one.
+pub(crate) fn known_same(src: &Disk, t: &BlockDev) -> bool {
+    if let (Some(a), Some(b)) = (known(&src.wwid), known(&t.wwid)) {
+        return a == b;
+    }
+    matches!((known(&src.serial), known(&t.serial)), (Some(a), Some(b)) if a == b)
 }
 
 /// An identity field with something in it.
@@ -910,8 +933,14 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
         // `wiped_again` refuses what would wipe it once more.)
         let unknown = t.use_unknown.as_deref();
         let unknown = unknown.filter(|_| !load_wiped(layout, d, t, sys));
-        check_target(d, t, opts, &ours, own, recorded, wrote, unknown, &mut m, sys);
+        let can_fit = crate::other::Family::of_layout(&layout.v).is_none();
+        check_target(
+            d, t, opts, &ours, own, recorded, wrote, unknown, can_fit, &mut m, sys,
+        );
         m.pairs.push((d.name.clone(), t.b.name.clone()));
+        if is_erased(opts, t, sys) {
+            m.erased.push(t.b.name.clone());
+        }
         if let Some(x) = t.b.transport() {
             m.transports.push((t.b.name.clone(), x));
         }
@@ -3152,7 +3181,11 @@ pub fn layout_uuids(layout: &Layout) -> LayoutUuids {
             }
         }
     }
-    LayoutUuids { disks, arrays }
+    LayoutUuids {
+        disks,
+        arrays,
+        sfdisk: crate::other::Family::of_layout(&layout.v).is_none(),
+    }
 }
 
 /// `layout_uuids`'.
@@ -3163,6 +3196,8 @@ pub struct LayoutUuids {
     /// member whose superblock is at its end (metadata 1.0 and 0.90) begins
     /// with the array's data, so the filesystem in the array shows on it.
     arrays: Vec<(String, String)>,
+    /// Its tables are sfdisk's to write, so --fit-largest can change them.
+    sfdisk: bool,
 }
 
 impl LayoutUuids {
@@ -3287,6 +3322,7 @@ pub(crate) const UNTOLD: &str = "what is on it now isn't told for the restore's 
 /// WROTE: this session's partition stage wrote T for SRC: --erase, which
 /// would wipe the restore, is never the way on from what is there now.
 /// UNKNOWN: T's `use_unknown`, unless load wrote T in this session.
+/// CAN_FIT: --fit-largest takes this layout (fit.rs: a Linux one).
 #[allow(clippy::too_many_arguments)]
 fn check_target(
     src: &Disk,
@@ -3297,6 +3333,7 @@ fn check_target(
     recorded: bool,
     wrote: bool,
     unknown: Option<&str>,
+    can_fit: bool,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -3338,13 +3375,24 @@ fn check_target(
     // With --fit-largest or --fit the sizes are the fit's business (fit.rs),
     // which says what it changes and refuses what it can't fit.
     if t.b.size_bytes < src.size_bytes && opts.fit_by(&src.name).is_none() {
+        // (A few sectors less read "16 GiB < 16 GiB".)
+        let human = [t.b.size_bytes, src.size_bytes].map(crate::report::human);
+        let [here, there] = if human[0] == human[1] {
+            [t.b.size_bytes, src.size_bytes].map(|b| format!("{b} bytes"))
+        } else {
+            human
+        };
+        // (fit.rs refuses another system's: its table isn't sfdisk's.)
+        let fit = if can_fit {
+            ", or --fit-largest PCT to fit the layout to it"
+        } else {
+            ""
+        };
         m.problems.push(
             about(
                 ProblemCode::TargetTooSmall,
                 format!(
-                    "{who}: the target is smaller ({} < {}); version 1 needs the same size or bigger, or --fit-largest PCT to fit the layout to it",
-                    crate::report::human(t.b.size_bytes),
-                    crate::report::human(src.size_bytes)
+                    "{who}: the target is smaller ({here} < {there}); version 1 needs the same size or bigger{fit}"
                 ),
             )
             .with("target_bytes", t.b.size_bytes)
@@ -5312,6 +5360,24 @@ mod tests {
         );
     }
 
+    /// BSD night Z: a pool just made on /dev/label/glab was taken for another
+    /// of its name ("assemble ran, but the disks don't show it done: partly
+    /// done (missing: pool gla_bko)").
+    #[test]
+    fn a_freebsd_pool_on_a_label_is_on_the_partition_below() {
+        let t = tree();
+        t.file("/dev/zfs", "");
+        let status = "  pool: gla\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\tgla  ONLINE\n\t  /dev/label/glab  ONLINE\n\t  /dev/gpt/a.eli  ONLINE\n\t  /dev/vtbd4p3  ONLINE\n";
+        let conf = "0 DISK vtbd4 1073741824 512 hd 16 sc 63\n1 PART vtbd4p1 400 512 i 1\n2 LABEL label/glab 400 512 i 0\n2 LABEL gpt/other 400 512 i 0\n1 PART vtbd4p2 400 512 i 2\n2 LABEL gpt/a 400 512 i 0\n3 ELI gpt/a.eli 400 512\n1 PART vtbd4p3 400 512 i 3\n";
+        let r = FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "gla\t/mnt/bko-target\n")
+            .with("zpool status -P", status)
+            .with("sysctl -n kern.geom.conftxt", conf);
+        let s = Sys::new(t.root(), Box::new(r), false);
+        let on = |f| imported_pools(f, &s).unwrap().remove(0).devices;
+        assert_eq!(on(Some(crate::other::Family::FreeBsd)), ["vtbd4p1", "vtbd4p2.eli", "vtbd4p3"]);
+    }
+
     #[test]
     fn fit_largest_takes_a_smaller_target() {
         let t = tree();
@@ -5565,7 +5631,7 @@ mod tests {
         assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
         let codes = |recorded: bool| {
             let mut m = Mapping::default();
-            check_target(d, tg, &o, &ours, false, recorded, false, None, &mut m, &s);
+            check_target(d, tg, &o, &ours, false, recorded, false, None, true, &mut m, &s);
             m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
         };
         assert!(codes(false).contains(&C::NotBlank));
@@ -5784,6 +5850,25 @@ mod tests {
         assert_eq!(refusal_on(None, &l, &o, &real, &s, real.disk("scsi_2_3_0").unwrap()).map(|g| g.0), None);
     }
 
+    /// A target a few sectors smaller read "16 GiB < 16 GiB", and one for
+    /// FreeBSD was sent to --fit-largest, which fit.rs refuses there.
+    #[test]
+    fn a_smaller_target_is_told_what_can_be_done() {
+        let t = tree();
+        t.disk("vde", "253:64", &[], 512)
+            .file("/sys/block/vde/size", "33554424\n");
+        let s = sys(&t);
+        let says = |l: &Layout| {
+            let o = opts(&["--map", "vda=vde"]);
+            map(l, &o, &scan(&s, &o, &[]), &s).problems[0].text.clone()
+        };
+        let mut l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        let less = "vda -> /dev/vde: the target is smaller (17179865088 bytes < 17179869184 bytes); version 1 needs the same size or bigger";
+        assert_eq!(says(&l), format!("{less}, or --fit-largest PCT to fit the layout to it"));
+        l.v.at_mut(&["os"]).unwrap().put("family", "freebsd");
+        assert_eq!(says(&l), less);
+    }
+
     /// OG4 C-LOAD (4Kn): a source of 4096-byte logical sectors goes onto a
     /// 4Kn target of its size with no sector-size problem; onto a 512-byte
     /// one it is refused with `sector_size`, its figures the other way
@@ -5875,6 +5960,13 @@ mod tests {
             p.text,
             "vda -> /dev/vdc: the target is smaller (8 GiB < 16 GiB); version 1 needs the same size or bigger, or --fit-largest PCT to fit the layout to it"
         );
+        // (Not for another system's, whose fit fit.rs refuses: bsd-night U.)
+        let mut l = layout();
+        let family = crate::json::parse(r#"{"family": "freebsd"}"#).unwrap();
+        l.v.put("os", family);
+        let o = opts(&["--map", "vda=vdc"]);
+        let said = one(&map(&l, &o, &scan(&s, &o, &[]), &s), C::TargetTooSmall).text;
+        assert!(said.ends_with("version 1 needs the same size or bigger"), "{said}");
         assert_eq!(
             (p.str_field("disk"), p.str_field("target")),
             (Some("vda"), Some("vdc"))
@@ -8007,6 +8099,8 @@ mod tests {
         ] {
             let o = opts(&["--map", "vda=vdb", "--erase", erase]);
             assert_eq!(is_erased(&o, vdb, &s), named, "{erase}");
+            let m = map(&l, &o, &scan(&s, &o, &[]), &s);
+            assert_eq!(m.erased, if named { vec!["vdb"] } else { vec![] }, "{erase}");
             assert_eq!(partition_counts_done(&l, d, vdb, &o, &s), !named, "{erase}");
             assert_eq!(unrecorded(&l, d, vdb, &o, &s), named, "{erase}");
         }

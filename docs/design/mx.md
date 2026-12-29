@@ -489,7 +489,7 @@ the machine then, and says what it did.
 | leads to a filesystem that is on no disk of the machine | replaces the content |
 | leads to one that load made empty, because it wasn't mounted when the dump was made | replaces the content: the usual dual boot on one disk |
 | leads to a filesystem that is restored, or is on another disk of the machine | leaves it byte for byte |
-| names a LUKS container (`cryptomount -u`) that was closed when the dump was made, and whose header the restore erased: nearly any on a partition or a disk (the exception is below) | replaces the content |
+| names a LUKS container (`cryptomount -u`) that was closed when the dump was made, and whose header the restore erased: any on a partition or a disk | replaces the content |
 | names a closed LUKS container that is on a disk of the machine. That can be the old one: on an LVM volume or an array, a restore onto the source's own disk can leave it whole | leaves it byte for byte; with a warning if the dump has it |
 | leads to a filesystem that load made empty and that is on another disk too: the source's old disk, still attached | leaves it, with a warning that gives the command to run if that disk goes |
 | holds anything but the lines that `grub-install` writes, or names no UUID, or one of a ZFS pool or a FAT | leaves it, with a warning |
@@ -521,10 +521,10 @@ What the step can't see:
 - **A closed LUKS container is recognised only by a `cryptomount` line.** If the file has
   none, and the filesystem that it names is in a closed container, it is replaced.
   `grub-install` writes that line whenever `/boot` is encrypted.
-- **A closed LUKS2 container with a very large metadata area** (`--luks2-metadata-size 4m`) has
-  its second header just behind the 4 MiB that load erases at the start of a partition.
-  `blkid` still finds the container by it, so the file stays, with a warning. The plan's
-  note doesn't say so.
+- **A volume group that load doesn't make.** If all its volumes were inactive at the dump, as
+  on antiX, which has no LVM tools, load ends without making the group (below). A container's
+  bytes can then still be on the disk, but nothing finds them there, GRUB neither, so the
+  file is replaced.
 - **"Restored" is said of a filesystem, not of the Debian in it.** The file stays, although
   the menu is lost, if the Debian's filesystem was mounted when the dump was made but its
   files aren't in the backup: another mount hid it, `bko-backup` left it out, or the
@@ -613,9 +613,44 @@ of them down: the source 10 of 114, restored before the fix 15 of 142, after it 
 - HoltTest1's own readings had it on 5 of 8 disks "after", 1 of 5 "before" and 0 of 13
   sources. The counted starts never came near that rate, and that isn't explained.
 
-**Not run:** D and E on antiX, a closed LUKS container beside MX or antiX, Secure Boot on, a
+**Not run:** D and E on antiX, Secure Boot on, a
 real PC, and a whole Debian starting afterwards. The full records of the first "before" runs
 were deleted on 2026-12-28; their logs, hashes and start results were kept for this table.
+
+### A Debian in a closed LUKS container (2026-12-29)
+
+In guests on Chopin, with b90740dcb. The container was closed at the dump and held a menu and
+marker files, not a whole Debian. `EFI/debian/grub.cfg` was written by hand in
+`grub-install`'s form. The own entry started MX or antiX in every row.
+
+| The container | Restored onto | Systems | Container afterwards | `EFI/debian/grub.cfg` | Fallback |
+|---|---|---|---|---|---|
+| on a partition | a new disk | MX, antiX | not there | corrected | starts MX or antiX |
+| the same, before the fix (62cababf2) | a new disk | MX, antiX | not there | unchanged | stops at `grub>` |
+| on a partition | the source's own disk | MX, antiX | header gone | corrected | starts MX or antiX |
+| on a partition, `--luks2-metadata-size 4m` | the source's own disk | MX | both headers gone | corrected | starts MX |
+| on an LVM volume at the front of its group | the source's own disk | MX, antiX | header gone | corrected | starts MX or antiX |
+| on an LVM volume behind 128 MiB of swap | the source's own disk | MX; antiX with the group active | whole, same sha256 | stays, warning | asks for the passphrase, then shows that Debian's menu |
+| the same, but the group inactive at the dump | the source's own disk | antiX | bytes whole, group not made | corrected | starts antiX |
+| on a second disk that stays | a new disk | MX | untouched | stays | asks for the passphrase, then shows that Debian's menu |
+
+- **Where the volume lies decides.** Load erases a partition's first 4 MiB, and LVM's data
+  starts at 1 MiB. A volume at the front loses its header; one further back survives.
+- **The second header of a container with a 4 MiB metadata area** is wiped too, by
+  `sfdisk --wipe-partitions always` in the partition stage.
+- Load first refused each restore onto the source's own disk, because it could erase an only
+  copy. `--accept-empty` let it go on.
+
+Two faults of load were seen, not of this step, and aren't fixed:
+
+- **Exit 1 after a complete restore**, if a container on a partition was closed at the dump:
+  "close ran, but the disks don't show it done: not done (not made: ...)". The system starts.
+  62cababf2 does the same.
+- **A volume group whose volumes were all inactive at the dump isn't made.** The plan says
+  that its volumes come back without content; load runs no `vgcfgrestore` and ends with exit 1.
+
+Not run: a container on an array, a wrong passphrase, the last row and the 4 MiB one on
+antiX. The logs are on Bigfoot, `~/backotter-work/mx-shared-esp-records/closed-luks`.
 
 ### Checked without a machine
 

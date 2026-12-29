@@ -1457,6 +1457,11 @@ impl Follow {
             }
             "warning" => {
                 self.warnings += 1;
+                // One that says why nothing goes on: not only at the end,
+                // which may never come.
+                if v.get_bool("now") == Some(true) {
+                    self.now = Some(Clean::line(v.get_str("text").unwrap_or("?"), cap::PROBLEM));
+                }
                 let cmd = v.get_str("source") != Some("archiver");
                 if self.warned.iter().filter(|w| w.cmd == cmd).count() < WARNED_MAX {
                     self.warned.push(Warning { cmd, text: Clean::line(v.get_str("text").unwrap_or("?"), cap::PROBLEM) });
@@ -1627,6 +1632,16 @@ mod tests {
 
     /// Every warning counts; the first WARNED_MAX of the commands' and of
     /// the archiver's are kept with their texts, on one line and clean.
+    /// A target disk that went away: said at once, as the end may not come.
+    #[test]
+    fn a_warning_that_says_now_is_shown_at_once() {
+        let mut f = fed(&format!("{}\n", GOOD.lines().next().unwrap()));
+        f.feed(b"{\"event\":\"warning\",\"stage\":\"restore\",\"n\":1,\"source\":\"cmd\",\"text\":\"the disk is gone\",\"item\":null,\"now\":true}\n", 0);
+        assert!(f.text(0).as_str().contains("Now: the disk is gone"), "{}", f.text(0).as_str());
+        f.feed(b"{\"event\":\"warning\",\"stage\":\"restore\",\"n\":1,\"source\":\"cmd\",\"text\":\"another\",\"item\":null}\n", 0);
+        assert!(!f.text(0).as_str().contains("another"));
+    }
+
     #[test]
     fn warnings_are_counted_and_kept_to_a_limit() {
         let mut f = fed(&format!("{}\n", GOOD.lines().next().unwrap()));

@@ -372,6 +372,9 @@ impl From<std::io::Error> for NoCopy {
 /// area of 128 MiB (cryptsetup's own limits).
 const AREA_MAX: u64 = 136 << 20;
 
+/// luksHeaderBackup reads whole pages, of 64 KiB on some machines.
+const PAGE_MAX: u64 = 64 << 10;
+
 /// `take` as cryptsetup reads, past the page cache (DIRECT), or through it
 /// (CACHED) where that fails or finds neither copy whole.  The cache may
 /// have what the disk has no more, so the header is then like the worse of
@@ -380,26 +383,27 @@ fn take_either<D: ByteSource, C: ByteSource>(
     direct: &dyn Fn() -> std::io::Result<D>,
     cached: &dyn Fn() -> std::io::Result<C>,
 ) -> (Looked, Result<File, NoCopy>) {
+    // autorewritten
     let (disk, copy) = take(direct);
     let copies = state(disk.as_ref());
-    let instead = match &copy {
+    let try_cache = match &copy {
         Ok(_) => copies == Copies::Unknown,
         // (Another try would only wait again.)
         Err(NoCopy::Changing) => false,
         Err(NoCopy::Unread(at)) => has(cached, *at),
         Err(NoCopy::Other(_)) => true,
     };
-    if !instead {
+    if !try_cache {
         let no_copy = copy.as_ref().err().cloned();
         return (Looked { shown: disk, copies, no_copy, cached_only: false }, copy);
     }
-    let failed = copy.is_err();
+    let direct_failed = copy.is_err();
     let (cache, copy) = take(cached);
     let looked = Looked {
         copies: copies.max(state(cache.as_ref())),
         shown: either(disk, || cache),
         no_copy: copy.as_ref().err().cloned(),
-        cached_only: failed && copy.is_ok(),
+        cached_only: direct_failed && copy.is_ok(),
     };
     (looked, copy)
 }
@@ -409,7 +413,7 @@ fn take_either<D: ByteSource, C: ByteSource>(
 fn has<C: ByteSource>(cached: &dyn Fn() -> std::io::Result<C>, at: u64) -> bool {
     cached().is_ok_and(|c| {
         let n = usize::try_from(c.size().saturating_sub(at).min(4096)).unwrap_or(4096);
-        n > 0 && c.read_at(at, n).len() == n
+        n > 0 && c.read_exact_at(at, n).is_some()
     })
 }
 
@@ -423,36 +427,91 @@ fn either(disk: Option<Seen>, cache: impl FnOnce() -> Option<Seen>) -> Option<Se
 }
 
 /// What the header OPEN gives is like (None: it can't be opened), and a
-/// private copy of it: one that a second read finds the same, so not half of
-/// a header that a cryptsetup on the source was writing meanwhile.
+/// private copy of it.  A header that changes meanwhile is read again, five
+/// times in all.
 fn take<S: ByteSource>(open: &dyn Fn() -> std::io::Result<S>) -> (Option<Seen>, Result<File, NoCopy>) {
-    let mut state = None;
-    let mut once = || -> Result<Option<File>, NoCopy> {
-        let src = open()?;
-        let s = read(&src);
-        state = Some(s.clone());
-        let far = s.far.unwrap_or(AREA_MAX).min(AREA_MAX);
-        // luksHeaderBackup reads whole pages.
-        let n = far.checked_next_multiple_of(64 << 10).unwrap_or(far).min(src.size());
-        if let Some(at) = s.bad.iter().map(|&at| at as u64).find(|&at| at < n) {
-            return Err(NoCopy::Unread(at));
-        }
-        let f = private_copy(&src, n)?;
-        let held = Seen { bad: s.bad.clone(), ..read(&Plain(&f, n)) };
-        let same = held == s && holds(&f, &open()?, n)?;
-        Ok(same.then_some(f))
-    };
+    // autorewritten
+    let mut last = None;
     for _ in 0..5 {
-        match once() {
-            Ok(Some(f)) => {
-                let ours = same_file(&f, &path(&f));
-                return (state, if ours { Ok(f) } else { Err(NoCopy::Other("/proc doesn't show this process".into())) });
+        let copy = match open() {
+            Ok(src) => {
+                let header = read(&src);
+                let copy = steady_copy(&src, &header, open);
+                last = Some(header);
+                copy
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
-            Err(e) => return (state, Err(e)),
+            Err(e) => Err(e.into()),
+        };
+        match copy {
+            Err(NoCopy::Changing) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            copy => return (last, copy.and_then(shown_in_proc)),
         }
     }
-    (state, Err(NoCopy::Changing))
+    (last, Err(NoCopy::Changing))
+}
+
+/// A private copy of SRC, whose header was seen as HEADER: one that a second
+/// read (OPEN) finds the same, so not half of a header that a cryptsetup on
+/// the source was writing meanwhile (`NoCopy::Changing`).
+fn steady_copy<S: ByteSource>(src: &S, header: &Seen, open: &dyn Fn() -> std::io::Result<S>) -> Result<File, NoCopy> {
+    // autorewritten
+    let far = header.far.unwrap_or(AREA_MAX).min(AREA_MAX);
+    let n = far.next_multiple_of(PAGE_MAX).min(src.size());
+    if let Some(at) = header.bad.iter().map(|&at| at as u64).find(|&at| at < n) {
+        return Err(NoCopy::Unread(at));
+    }
+    let f = private_copy(src, n)?;
+    // (Bad blocks past N aren't in the copy.)
+    let copied = Seen { bad: header.bad.clone(), ..read(&Plain(&f, n)) };
+    if copied == *header && holds(&f, &open()?, n)? { Ok(f) } else { Err(NoCopy::Changing) }
+}
+
+/// The first N bytes of SRC, in an anonymous file as long as SRC.
+fn private_copy(src: &dyn ByteSource, n: u64) -> Result<File, NoCopy> {
+    // autorewritten
+    use std::io::Write;
+    let mut f = anonymous()?;
+    for (at, len) in pieces(0..n, 1 << 20) {
+        let piece = match src.read_exact_at(at, len) {
+            Some(piece) => piece,
+            None => piece_by_blocks(src, at, len)?,
+        };
+        f.write_all(&piece)?;
+    }
+    // The rest a hole; a length the file can't have changes nothing that
+    // cryptsetup reads.
+    let _ = f.set_len(src.size());
+    Ok(f)
+}
+
+/// The LEN bytes of SRC at AT, which can't be read at once: 4 KiB at a time,
+/// to say where the first is that can't be read.
+fn piece_by_blocks(src: &dyn ByteSource, at: u64, len: usize) -> Result<Vec<u8>, NoCopy> {
+    let mut piece = Vec::with_capacity(len);
+    for (at, len) in pieces(at..at.saturating_add(len as u64), 4096) {
+        piece.extend(src.read_exact_at(at, len).ok_or(NoCopy::Unread(at))?);
+    }
+    Ok(piece)
+}
+
+/// Whether the first N bytes of SRC are F's.
+fn holds(f: &File, src: &dyn ByteSource, n: u64) -> std::io::Result<bool> {
+    for (at, len) in pieces(0..n, 1 << 20) {
+        if src.read_at(at, len) != read_back(f, at, len)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// RANGE in pieces of SIZE bytes, the last one maybe shorter: the offset and
+/// length of each.
+fn pieces(range: std::ops::Range<u64>, size: usize) -> impl Iterator<Item = (u64, usize)> {
+    let end = range.end;
+    range.step_by(size).map(move |at| {
+        let left = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
+        (at, left.min(size))
+    })
 }
 
 /// A file's first bytes, so many: a private copy's, as many as were copied,
@@ -487,19 +546,6 @@ fn read_back(f: &File, at: u64, n: usize) -> std::io::Result<Vec<u8>> {
     Ok(b)
 }
 
-/// Whether the first N bytes of SRC are F's.
-fn holds(f: &File, src: &dyn ByteSource, n: u64) -> std::io::Result<bool> {
-    let mut at = 0_u64;
-    while at < n {
-        let want = usize::try_from(n.saturating_sub(at).min(1 << 20)).unwrap_or(1 << 20);
-        if src.read_at(at, want) != read_back(f, at, want)? {
-            return Ok(false);
-        }
-        at = at.saturating_add(want as u64);
-    }
-    Ok(true)
-}
-
 /// The path cryptsetup opens F by, a process of its own: bko-holt's
 /// descriptor, which it doesn't inherit.
 fn path(f: &File) -> String {
@@ -507,49 +553,21 @@ fn path(f: &File) -> String {
     format!("/proc/{}/fd/{}", std::process::id(), f.as_raw_fd())
 }
 
-/// Whether PATH is F, as cryptsetup will see it (a /proc of another pid
-/// namespace, or none, isn't).
-fn same_file(f: &File, path: &str) -> bool {
+/// F, if its `path` is F, as cryptsetup will see it: a /proc of another pid
+/// namespace, or none, has something else there, or nothing.
+fn shown_in_proc(f: File) -> Result<File, NoCopy> {
     use std::os::unix::fs::MetadataExt;
-    match (f.metadata(), std::fs::metadata(path)) {
-        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
-        _ => false,
+    let id = |m: std::fs::Metadata| (m.dev(), m.ino());
+    match (f.metadata().map(id), std::fs::metadata(path(&f)).map(id)) {
+        (Ok(ours), Ok(there)) if ours == there => Ok(f),
+        _ => Err(NoCopy::Other("/proc doesn't show this process".into())),
     }
-}
-
-/// The first N bytes of SRC, in an anonymous file as long as SRC.
-fn private_copy(src: &dyn ByteSource, n: u64) -> Result<File, NoCopy> {
-    use std::io::Write;
-    let mut f = anonymous()?;
-    let mut at = 0_u64;
-    while at < n {
-        let want = usize::try_from(n.saturating_sub(at).min(1 << 20)).unwrap_or(1 << 20);
-        let mut b = src.read_at(at, want);
-        if b.len() != want {
-            // Where: so 4 KiB at a time, to the first that can't be read.
-            b.clear();
-            while b.len() < want {
-                let from = at.saturating_add(b.len() as u64);
-                let block = want.saturating_sub(b.len()).min(4096);
-                let mut got = src.read_at(from, block);
-                if got.len() != block {
-                    return Err(NoCopy::Unread(from));
-                }
-                b.append(&mut got);
-            }
-        }
-        f.write_all(&b)?;
-        at = at.saturating_add(want as u64);
-    }
-    // The rest a hole; a length the file can't have changes nothing that
-    // cryptsetup reads.
-    let _ = f.set_len(src.size());
-    Ok(f)
 }
 
 /// A new empty file in RAM with no name, mode 0600, not inherited.
 #[cfg(target_os = "linux")]
 fn anonymous() -> std::io::Result<File> {
+    // autorewritten
     use std::os::fd::FromRawFd;
     use std::os::raw::{c_char, c_int, c_uint};
     use std::os::unix::fs::PermissionsExt;
@@ -560,17 +578,12 @@ fn anonymous() -> std::io::Result<File> {
     const CLOEXEC: c_uint = 1;
     // Linux 6.3's, which vm.memfd_noexec=2 asks for; EINVAL before.
     const NOEXEC_SEAL: c_uint = 8;
-    let mut fd = -1;
-    for flags in [CLOEXEC | NOEXEC_SEAL, CLOEXEC] {
+    let fd = [CLOEXEC | NOEXEC_SEAL, CLOEXEC]
+        .into_iter()
         // SAFETY: a valid NUL-terminated name.
-        fd = unsafe { memfd_create(c"bko-luks-header".as_ptr(), flags) };
-        if fd >= 0 {
-            break;
-        }
-    }
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+        .map(|flags| unsafe { memfd_create(c"bko-luks-header".as_ptr(), flags) })
+        .find(|&fd| fd >= 0)
+        .ok_or_else(std::io::Error::last_os_error)?;
     // SAFETY: a descriptor just made, owned by nothing else.
     let f = unsafe { File::from_raw_fd(fd) };
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;

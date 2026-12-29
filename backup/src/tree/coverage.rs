@@ -1,37 +1,43 @@
-//! What the tree must cover (docs/design/bko-backup.md, Run step 4), from
-//! the dump made with one `--only-disk` per recorded disk:
+//! What the backup tree must cover (docs/design/bko-backup.md, Run step 4),
+//! worked out from a dump made with one `--only-disk` per recorded disk.
+//! Whatever is on a recorded disk and in no backup would come back empty, so
+//! a run is refused for it unless a rule here says otherwise.
 //!
-//! - every file system on the recorded disks, through any stack of
-//!   partitions, md, LUKS and LVM, is mounted by the system (so in the
-//!   tree, or left out on purpose by the dump: Ubuntu's ZFS keystore) and
-//!   not only under another file system's mount at the same path, is a
-//!   hint's device, is another device of a file system that is (a btrfs
-//!   or bcachefs over several, a btrfs's seed device; a copy with the same
-//!   UUID isn't), or is left out by setup (by UUID, or by its partition's
-//!   PARTUUID);
-//!   bs1-common's `check_coverage`, widened from its list of types to
-//!   every device the dump probed as a file system;
-//! - every LUKS container, md member and LVM physical volume is open (a
-//!   closed one's file systems were never probed), or left out by setup, or
-//!   a physical volume with nothing on it (`empty_pvs`);
-//! - every ZFS pool is imported (one that isn't gives the dump no dataset),
-//!   or left out by setup (`pools`);
-//! - every btrfs subvolume is mounted or under one that is (`subvolumes`);
-//! - every ZFS filesystem dataset of the recorded disks' pools with
-//!   `canmount` not `off` and a mountpoint is a tree source, a hint source,
-//!   left out by setup (it or a parent), or, when nothing mounts it and
-//!   `canmount=on`, read for the run (`Origin::Unmounted`: from its
-//!   snapshot, snap/zfs.rs, else mounted read-only, said there);
-//!   one whose key isn't loaded is refused, and one with `canmount=noauto`
-//!   that nothing mounts too (bko-holt load mounts only the `noauto`
-//!   datasets the dump saw mounted, so its files would come back in its
-//!   parent's); one nothing mounts that has no mount point of its own
-//!   (`mountpoint=legacy`; none, or `canmount=off`, with files in it) is
-//!   said, not in the backup, and so is a volume with no device;
-//! - each is mounted at a path the layout can name (UTF-8);
-//! - the target is on none of the recorded disks.
+//! - A file system, through any stack of partitions, md, LUKS and LVM
+//!   (`filesystems`), is covered when the system mounts it, and not only
+//!   under another file system's mount at the same path; when it is a hint's
+//!   device; or when it is another device of a covered one (a btrfs or
+//!   bcachefs over several, a btrfs's seed device). A copy with the same UUID
+//!   isn't. A mounted one that isn't in the tree was left out by the dump on
+//!   purpose (Ubuntu's ZFS keystore). This is bs1-common's `check_coverage`,
+//!   widened from its list of types to every device the dump probed as a
+//!   file system.
+//! - A container (`CONTAINERS`: LUKS, md, LVM, GELI, dm-verity, bcache) is
+//!   open: a closed one's file systems were never probed. An LVM physical
+//!   volume with nothing on it may stay closed (`empty_pvs`).
+//! - A disk, partition or volume on which bko-holt recognises nothing, and
+//!   which nothing uses, is refused unless setup left it out. One that is
+//!   blank, or has no name to be left out by, is only said (`unrecognised`).
+//! - A ZFS pool is imported: one that isn't gives the dump no dataset
+//!   (`pools`).
+//! - A btrfs subvolume is mounted, or under one that is (`subvolumes`).
+//! - A ZFS filesystem dataset with a mountpoint and `canmount` not `off` is a
+//!   source of the tree or of a hint (`zfs`). One that nothing mounts is
+//!   read for the run if it has `canmount=on` (`Origin::Unmounted`: from its
+//!   snapshot, snap/zfs.rs, else mounted read-only). It is refused if its key
+//!   isn't loaded, or if it has `canmount=noauto`: bko-holt load mounts only
+//!   the `noauto` datasets the dump saw mounted, so its files would come back
+//!   in its parent's.
+//! - A dataset that nothing mounts and that has no mount point of its own
+//!   (`mountpoint=legacy`; with files in it, also none or `canmount=off`) is
+//!   only said, and so is a ZFS volume with no device.
+//! - Every mount point is a path the layout can name: UTF-8 (`named`).
+//! - The target is on none of the recorded disks (`target`).
 //!
-//! A refusal for something setup can leave out has the name a left-out
+//! What setup left out isn't refused, as long as it is what setup saw
+//! (`unlike`). Setup names it by UUID, by its partition's PARTUUID, by a
+//! dataset's name (which takes those under it too) or by a pool's GUID. A
+//! refusal for something setup can leave out has the name that a left-out
 //! entry gives it (`way_out`); what the system needs (`needed`) has none.
 
 use super::sources::{LabelPool, label_pools, labels_taken, layout_pools, pool_of};
@@ -72,9 +78,9 @@ pub struct Dev {
     /// LVM volumes).
     pub holders: Vec<String>,
     /// For a btrfs or bcachefs, this device's own identity in its file
-    /// system (btrfs's device UUID or ID, bcachefs's index), and how many
-    /// devices the file system has.
+    /// system: btrfs's device UUID or ID, bcachefs's index.
     pub member: Option<String>,
+    /// How many devices that file system has.
     pub members: Option<u64>,
     /// The btrfs that are built on it, a seed device, by UUID: it is a device
     /// of theirs too, with a UUID of its own.
@@ -100,8 +106,9 @@ pub struct Dev {
     /// The GUID of that one's pool.
     pub pool: Option<String>,
     /// What it is open on, by kernel name, and is gone without: what it is a
-    /// holder of; a partition (`md0p1`), the array or volume it is of; a ZFS
-    /// volume, its pool's devices.  Empty for a disk and its partitions.
+    /// holder of; for a partition of an array or volume (`md0p1`), that one;
+    /// for a ZFS volume, its pool's devices. Empty for a disk and its
+    /// partitions.
     pub on: Vec<String>,
     /// The other devices of the imported ZFS pool or the open LVM group it
     /// is in.
@@ -125,144 +132,22 @@ impl Dev {
     }
 }
 
-/// `Dev::hidden` of the device NAME.
-fn hidden(layout: &Value, name: &str) -> Vec<String> {
-    layout
-        .arr_at(&["storage", "mounts"])
-        .iter()
-        .filter(|m| m.get_str("device") == Some(name))
-        .filter(|m| {
-            m.at(&["covered_by", "target"]).is_some()
-                && m.str_at(&["covered_by", "seen"]) != Some("all")
-        })
-        .filter_map(|m| m.get_str("target").map(str::to_string))
-        .collect()
-}
-
 /// Every device the layout describes: the disks, md arrays and
 /// device-mapper devices, their partitions, loop devices, and the rest.
 pub fn devices(layout: &Value) -> Vec<Dev> {
-    let needed = needed(layout);
-    let empty_pvs = empty_pvs(layout);
-    let blank: Vec<Option<&str>> = layout
-        .arr_at(&["blank"])
-        .iter()
-        .map(Value::as_str)
-        .collect();
-    let pool_parts: Vec<&str> = layout
-        .arr_at(&["storage", "dm_devices"])
-        .iter()
-        .filter(|d| matches!(d.str_at(&["dm", "lv_layer"]), Some("tdata" | "tmeta")))
-        .filter_map(|d| d.get_str("name"))
-        .collect();
     let pools = label_pools(layout);
-    // (An imported pool's other devices are its own all the same.)
-    let old = pools
+    let tables = DeviceTables::of(layout, &pools);
+    tables
+        .all
         .iter()
-        .filter(|p| p.taken.is_some() && p.imported.is_none());
-    let mut old: BTreeSet<String> = old.flat_map(|p| p.on.iter().cloned()).collect();
-    old.extend(labels_taken(layout).into_iter().flatten().map(|t| t.dev));
-    let units = units(layout, &pools);
-    let all = each(layout);
-    let disks = layout.arr_at(&["storage", "disks"]);
-    let one = |(d, whole): &(&Value, &Value)| -> Option<Dev> {
-        let volume = zfs_volume(whole);
-        let pool = volume.as_deref().map(pool_of);
-        let pool = pool.and_then(|n| pools.iter().find(|p| p.imported.as_deref() == Some(n)));
-        let is = |x: &Value| std::ptr::eq(x, *whole);
-        // (A disk's partitions are there as long as it is.)
-        let of_a_stack = !is(d) && !disks.iter().any(is);
-        let s = |k: &[&str]| d.str_at(k).map(str::to_string);
-        let l = |k: &str| -> Vec<String> {
-            d.arr_at(&[k])
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        };
-        Some(Dev {
-            name: d.get_str("name")?.to_string(),
-            path: s(&["path"]),
-            links: l("links"),
-            fstype: s(&["content", "type"]),
-            usage: s(&["content", "usage"]),
-            uuid: s(&["content", "uuid"]),
-            label: s(&["content", "label"]),
-            mounted: !d.arr_at(&["mounted_at"]).is_empty(),
-            mounted_at: l("mounted_at"),
-            hidden: hidden(layout, d.get_str("name")?),
-            holders: l("holders"),
-            member: d
-                .str_at(&["content", "device", "uuid"])
-                .map(str::to_string)
-                .or_else(|| {
-                    d.at(&["content", "device", "devid"])
-                        .or_else(|| d.at(&["content", "dev_idx"]))
-                        .and_then(Value::as_u64)
-                        .map(|n| n.to_string())
-                }),
-            members: d
-                .at(&["content", "num_devices"])
-                .or_else(|| d.at(&["content", "nr_devices"]))
-                .and_then(Value::as_u64),
-            seed_of: layout
-                .arr_at(&["storage", "btrfs"])
-                .iter()
-                .filter(|f| {
-                    let mut seeds = f.arr_at(&["seeds"]).iter();
-                    seeds.any(|x| x.get_str("device") == d.get_str("name"))
-                })
-                .filter_map(|f| f.get_str("uuid").map(str::to_string))
-                .collect(),
-            partuuid: s(&["uuid"]),
-            needed: needed.get(d.get_str("name")?).cloned(),
-            fstab: fstab_path(layout, d.get_str("name")?),
-            unknown: unknown(d, &pool_parts),
-            blank: blank.contains(&d.get_str("name")),
-            disk: d.get_str("kind") == Some("disk")
-                && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
-            empty_pv: empty_pvs.contains(d.get_str("name")?),
-            on: match &volume {
-                Some(_) => pool.map(|p| p.on.clone()).unwrap_or_default(),
-                None if of_a_stack => vec![whole.get_str("name")?.to_string()],
-                None => under(whole.get_str("name")?, &all),
-            },
-            with: units
-                .iter()
-                .filter(|u| u.contains(&d.get_str("name").unwrap_or_default()))
-                .flatten()
-                .filter(|o| Some(**o) != d.get_str("name"))
-                .map(|o| (*o).to_string())
-                .collect(),
-            firmware: d
-                .str_at(&["md", "metadata_version"])
-                .is_some_and(|m| m.starts_with("external:")),
-            pool: pool.map(|p| p.guid.clone()),
-            old_pool: old.contains(d.get_str("name")?),
-            volume,
-        })
-    };
-    all.iter().filter_map(one).collect()
-}
-
-/// Where fstab has the system mount device NAME by itself.
-fn fstab_path(layout: &Value, name: &str) -> Option<String> {
-    let waits = |e: &&Value| {
-        e.get_str("options")
-            .is_some_and(|o| o.split(',').any(|o| o == "noauto"))
-    };
-    layout
-        .arr_at(&["storage", "fstab"])
-        .iter()
-        .filter(|e| e.get_str("resolves_to") == Some(name) && !waits(e))
-        .filter_map(|e| e.get_str("file"))
-        .find(|f| f.starts_with('/'))
-        .map(str::to_string)
+        .filter_map(|(d, whole)| tables.dev(d, whole))
+        .collect()
 }
 
 /// Every device the layout describes, each with the one it is a partition
 /// of (else itself).
 pub(super) fn each(layout: &Value) -> Vec<(&Value, &Value)> {
+    // autorewritten
     let list = |k: &str| layout.arr_at(&["storage", k]);
     let mut out = Vec::new();
     for d in ["disks", "md_arrays", "dm_devices"]
@@ -272,92 +157,265 @@ pub(super) fn each(layout: &Value) -> Vec<(&Value, &Value)> {
         out.push((d, d));
         out.extend(d.arr_at(&["partitions"]).iter().map(|p| (p, d)));
     }
-    for d in ["loop_devices", "other_devices"].into_iter().flat_map(list) {
-        out.push((d, d));
-    }
+    let unparted = ["loop_devices", "other_devices"].into_iter().flat_map(list);
+    out.extend(unparted.map(|d| (d, d)));
     out
 }
 
-/// The devices of ALL that NAME is a holder of.
-fn under(name: &str, all: &[(&Value, &Value)]) -> Vec<String> {
-    all.iter()
-        .filter(|(d, _)| {
-            d.arr_at(&["holders"])
-                .iter()
-                .any(|h| h.as_str() == Some(name))
+/// A layout, with what its other parts say of its devices worked out once
+/// for all of them. Devices go by kernel name.
+struct DeviceTables<'a> {
+    layout: &'a Value,
+    /// `each` of the layout.
+    all: Vec<(&'a Value, &'a Value)>,
+    pools: &'a [LabelPool],
+    /// The devices of each imported pool, and of each open LVM group.
+    units: Vec<Vec<&'a str>>,
+    empty_pvs: BTreeSet<&'a str>,
+    /// The layers of thin pools: a device on one is a thin pool.
+    thin_layers: Vec<&'a str>,
+    /// `Dev::needed` of each device that has one.
+    needed: BTreeMap<String, String>,
+    /// `Dev::blank`.
+    blank: BTreeSet<&'a str>,
+    /// `Dev::old_pool`.
+    old_pool: BTreeSet<String>,
+}
+
+impl<'a> DeviceTables<'a> {
+    /// LAYOUT, whose vdev labels name POOLS.
+    fn of(layout: &'a Value, pools: &'a [LabelPool]) -> Self {
+        // autorewritten
+        let thin_layer =
+            |d: &&Value| matches!(d.str_at(&["dm", "lv_layer"]), Some("tdata" | "tmeta"));
+        let dm_devices = layout.arr_at(&["storage", "dm_devices"]).iter();
+        DeviceTables {
+            layout,
+            all: each(layout),
+            pools,
+            units: units(layout, pools),
+            empty_pvs: empty_pvs(layout),
+            thin_layers: dm_devices
+                .filter(thin_layer)
+                .filter_map(|d| d.get_str("name"))
+                .collect(),
+            needed: needed(layout),
+            blank: texts(layout, "blank").collect(),
+            old_pool: old_pool_devices(layout, pools),
+        }
+    }
+
+    /// Device D, a partition of WHOLE or WHOLE itself. None when it has no
+    /// name, or WHOLE has none (`open_on`; a ZFS volume goes by its link).
+    fn dev(&self, d: &Value, whole: &Value) -> Option<Dev> {
+        // autorewritten
+        let name = d.get_str("name")?;
+        let text = |path: &[&str]| d.str_at(path).map(str::to_string);
+        let list = |key: &str| texts(d, key).map(str::to_string).collect::<Vec<_>>();
+        let volume = zfs_volume(whole);
+        let pool = volume.as_deref().and_then(|v| self.imported(pool_of(v)));
+        let on = match volume {
+            Some(_) => pool.map(|p| p.on.clone()).unwrap_or_default(),
+            None => self.open_on(d, whole)?,
+        };
+        Some(Dev {
+            name: name.to_string(),
+            path: text(&["path"]),
+            links: list("links"),
+            fstype: text(&["content", "type"]),
+            usage: text(&["content", "usage"]),
+            uuid: text(&["content", "uuid"]),
+            label: text(&["content", "label"]),
+            mounted: !d.arr_at(&["mounted_at"]).is_empty(),
+            mounted_at: list("mounted_at"),
+            hidden: self.hidden(name),
+            holders: list("holders"),
+            member: member(d),
+            members: number(d, [&["content", "num_devices"], &["content", "nr_devices"]]),
+            seed_of: self.seed_of(name),
+            partuuid: text(&["uuid"]),
+            needed: self.needed.get(name).cloned(),
+            fstab: self.fstab(name),
+            unknown: unknown(d, &self.thin_layers),
+            blank: self.blank.contains(name),
+            disk: d.get_str("kind") == Some("disk") && zfs_volume(d).is_none(),
+            empty_pv: self.empty_pvs.contains(name),
+            pool: pool.map(|p| p.guid.clone()),
+            volume,
+            on,
+            with: self.with(name),
+            firmware: d
+                .str_at(&["md", "metadata_version"])
+                .is_some_and(|m| m.starts_with("external:")),
+            old_pool: self.old_pool.contains(name),
         })
-        .filter_map(|(d, _)| d.get_str("name").map(str::to_string))
-        .collect()
+    }
+
+    /// The pool imported as NAME.
+    fn imported(&self, name: &str) -> Option<&LabelPool> {
+        self.pools
+            .iter()
+            .find(|p| p.imported.as_deref() == Some(name))
+    }
+
+    /// `Dev::on` of D, in WHOLE, which is no ZFS volume. None when WHOLE has
+    /// no name.
+    fn open_on(&self, d: &Value, whole: &Value) -> Option<Vec<String>> {
+        // autorewritten
+        let name = whole.get_str("name")?;
+        let mut disks = self.layout.arr_at(&["storage", "disks"]).iter();
+        // (A disk's partitions are there as long as it is.)
+        let of_a_disk = disks.any(|x| std::ptr::eq(x, whole));
+        if !std::ptr::eq(d, whole) && !of_a_disk {
+            return Some(vec![name.to_string()]);
+        }
+        let held = |x: &Value| texts(x, "holders").any(|h| h == name);
+        let below = self.all.iter().filter(|(x, _)| held(x));
+        Some(below.filter_map(|(x, _)| owned(x, "name")).collect())
+    }
+
+    /// `Dev::hidden` of device NAME.
+    fn hidden(&self, name: &str) -> Vec<String> {
+        // autorewritten
+        let covered = |m: &Value| {
+            m.at(&["covered_by", "target"]).is_some()
+                && m.str_at(&["covered_by", "seen"]) != Some("all")
+        };
+        let mounts = self.layout.arr_at(&["storage", "mounts"]).iter();
+        mounts
+            .filter(|m| m.get_str("device") == Some(name) && covered(m))
+            .filter_map(|m| owned(m, "target"))
+            .collect()
+    }
+
+    /// `Dev::seed_of` of device NAME.
+    fn seed_of(&self, name: &str) -> Vec<String> {
+        let is_seed = |s: &Value| s.get_str("device") == Some(name);
+        let btrfs = self.layout.arr_at(&["storage", "btrfs"]).iter();
+        btrfs
+            .filter(|f| f.arr_at(&["seeds"]).iter().any(is_seed))
+            .filter_map(|f| owned(f, "uuid"))
+            .collect()
+    }
+
+    /// `Dev::fstab` of device NAME.
+    fn fstab(&self, name: &str) -> Option<String> {
+        // autorewritten
+        let noauto = |line: &Value| {
+            let options = line.get_str("options");
+            options.is_some_and(|o| o.split(',').any(|o| o == "noauto"))
+        };
+        let lines = self.layout.arr_at(&["storage", "fstab"]).iter();
+        lines
+            .filter(|l| l.get_str("resolves_to") == Some(name) && !noauto(l))
+            .filter_map(|l| owned(l, "file"))
+            .find(|file| file.starts_with('/'))
+    }
+
+    /// `Dev::with` of device NAME.
+    fn with(&self, name: &str) -> Vec<String> {
+        let its_units = self.units.iter().filter(|u| u.contains(&name));
+        let others = its_units.flatten().filter(|o| **o != name);
+        others.map(|o| (*o).to_string()).collect()
+    }
+}
+
+/// The strings of V's list KEY.
+fn texts<'a>(v: &'a Value, key: &str) -> impl Iterator<Item = &'a str> + use<'a> {
+    v.arr_at(&[key]).iter().filter_map(Value::as_str)
+}
+
+/// V's string KEY.
+fn owned(v: &Value, key: &str) -> Option<String> {
+    v.get_str(key).map(str::to_string)
+}
+
+/// The number at the first of PATHS that D has anything at.
+fn number(d: &Value, paths: [&[&str]; 2]) -> Option<u64> {
+    paths.into_iter().find_map(|p| d.at(p))?.as_u64()
+}
+
+/// `Dev::member` of D.
+fn member(d: &Value) -> Option<String> {
+    let uuid = d.str_at(&["content", "device", "uuid"]);
+    uuid.map(str::to_string).or_else(|| {
+        let id = number(
+            d,
+            [&["content", "device", "devid"], &["content", "dev_idx"]],
+        );
+        id.map(|n| n.to_string())
+    })
 }
 
 /// The ZFS volume D is, by its link (`/dev/zvol/POOL/...`, a `+` for a
 /// space).
 fn zfs_volume(d: &Value) -> Option<String> {
-    d.arr_at(&["links"])
-        .iter()
-        .filter_map(Value::as_str)
+    texts(d, "links")
         .find_map(|l| l.strip_prefix("/dev/zvol/"))
         .map(|v| v.replace('+', " "))
 }
 
-/// The devices of each of POOLS that is imported and of each open LVM group.
+/// The devices of `Dev::old_pool`, of POOLS and of a spare's or cache
+/// device's labels. (An imported pool's other devices are its own all the
+/// same.)
+fn old_pool_devices(layout: &Value, pools: &[LabelPool]) -> BTreeSet<String> {
+    let old = |p: &&LabelPool| p.taken.is_some() && p.imported.is_none();
+    let of_old = pools.iter().filter(old).flat_map(|p| p.on.iter().cloned());
+    let taken = labels_taken(layout).into_iter().flatten().map(|t| t.dev);
+    of_old.chain(taken).collect()
+}
+
+/// The devices of each of POOLS that is imported, and of each open LVM group.
 fn units<'a>(layout: &'a Value, pools: &'a [LabelPool]) -> Vec<Vec<&'a str>> {
-    let of_pools = pools
-        .iter()
-        .filter(|p| p.imported.is_some())
-        .map(|p| p.on.iter().map(String::as_str).collect());
-    let of_groups = layout
-        .arr_at(&["storage", "lvm", "volume_groups"])
-        .iter()
-        .filter(|vg| open_group(vg))
-        .map(|vg| {
-            vg.arr_at(&["physical_volumes"])
-                .iter()
-                .filter_map(|p| p.get_str("device"))
-                .collect()
-        });
+    let imported = pools.iter().filter(|p| p.imported.is_some());
+    let of_pools = imported.map(|p| p.on.iter().map(String::as_str).collect());
+    let of_groups = open_groups(layout).map(|vg| {
+        let pvs = vg.arr_at(&["physical_volumes"]).iter();
+        pvs.filter_map(|pv| pv.get_str("device")).collect()
+    });
     of_pools.chain(of_groups).collect()
 }
 
-/// Whether an LV of volume group VG is active.
-fn open_group(vg: &Value) -> bool {
-    vg.arr_at(&["logical_volumes"])
-        .iter()
-        .any(|l| l.get_str("active_device").is_some())
+/// The LVM volume groups with an active LV.
+fn open_groups(layout: &Value) -> impl Iterator<Item = &Value> {
+    let active = |lv: &Value| lv.get_str("active_device").is_some();
+    let groups = layout.arr_at(&["storage", "lvm", "volume_groups"]).iter();
+    groups.filter(move |vg| vg.arr_at(&["logical_volumes"]).iter().any(active))
 }
 
-/// The physical volumes, by kernel name, of the open LVM groups that no LV
-/// has a segment on (`vgextend` just added it), or only a thin pool's spare,
-/// which LVM never activates: nothing is in them, and there is nothing to
-/// open.  By the group's metadata, since one with an LV that isn't active has
-/// no holder either.
+/// The physical volumes, by kernel name, of the open LVM groups that nothing
+/// is in (`vgextend` just added it), so that there is nothing to open. The
+/// group's metadata tells: a PV of an LV that isn't active has no holder
+/// either.
 fn empty_pvs(layout: &Value) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
-    for vg in layout.arr_at(&["storage", "lvm", "volume_groups"]) {
-        let lvs = vg.arr_at(&["logical_volumes"]);
-        if !open_group(vg) {
-            continue;
-        }
-        // A segment names the PVs it is on in a list (`stripes`; a pvmove's
-        // in `mirrors`).
-        let used: BTreeSet<&str> = lvs
-            .iter()
-            .filter(|l| !l.get_str("name").is_some_and(|n| n.ends_with("_pmspare")))
-            .flat_map(|l| l.arr_at(&["segments"]))
-            .filter_map(Value::as_object)
-            .flatten()
-            .filter_map(|(_, v)| v.as_array())
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
-        out.extend(
-            vg.arr_at(&["physical_volumes"])
-                .iter()
-                .filter(|p| p.get_str("name").is_some_and(|n| !used.contains(n)))
-                .filter_map(|p| p.get_str("device")),
-        );
+    for vg in open_groups(layout) {
+        let used = used_pvs(vg);
+        let empty = |pv: &&Value| pv.get_str("name").is_some_and(|n| !used.contains(n));
+        let pvs = vg.arr_at(&["physical_volumes"]).iter();
+        out.extend(pvs.filter(empty).filter_map(|pv| pv.get_str("device")));
     }
     out
+}
+
+/// The physical volumes, by LVM's name, that an LV of group VG has a segment
+/// on. A thin pool's spare doesn't count: LVM never activates it.
+fn used_pvs(vg: &Value) -> BTreeSet<&str> {
+    // autorewritten
+    let spare = |lv: &Value| lv.get_str("name").is_some_and(|n| n.ends_with("_pmspare"));
+    let lvs = vg.arr_at(&["logical_volumes"]).iter();
+    let segments = lvs
+        .filter(|lv| !spare(lv))
+        .flat_map(|lv| lv.arr_at(&["segments"]));
+    // A segment names the PVs it is on in a list (`stripes`; a pvmove's in
+    // `mirrors`).
+    segments
+        .filter_map(Value::as_object)
+        .flatten()
+        .filter_map(|(_, field)| field.as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect()
 }
 
 /// What D, on which the dump recognised nothing (its `content` is null), is

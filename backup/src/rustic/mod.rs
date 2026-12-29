@@ -363,9 +363,9 @@ impl std::fmt::Debug for Rustic {
 
 impl Rustic {
     /// The driver for EXE (the bundle's rustic-bko, its checked copy), its
-    /// empty profile made in `WORK_DIR` (the run's private directory, made 0700 when it
-    /// isn't there; its parent must be), `PASSWORD_FILE` read by rustic-bko
-    /// (never here), REPO and CACHE.
+    /// empty profile made in `WORK_DIR` (the run's private directory, made
+    /// 0700 when it isn't there; its parent must be), `PASSWORD_FILE` read
+    /// by rustic-bko (never here), REPO and CACHE.
     ///
     /// # Errors
     ///
@@ -377,6 +377,7 @@ impl Rustic {
         repo: Repo,
         cache: Cache,
     ) -> Result<Self, String> {
+        // autorewritten
         let exe = exe.into();
         if !exe.name().is_absolute() {
             return Err(format!(
@@ -390,15 +391,19 @@ impl Rustic {
             password_file: password_file.into(),
             cache,
         };
+        // Each call that takes them builds them anew; a path that can't be
+        // given is said here, before any call.
         globals.args()?;
-        let drive: Option<Box<dyn Drive>> = match &repo {
-            Repo::Local(p) => Some(Box::new(LocalDrive::new(p.clone()))),
-            Repo::Rest(_) | Repo::RestLogin(_) => None,
-        };
-        let mut red = Redactor::new();
-        if let Repo::RestLogin(s) = &repo {
-            if let Some(pw) = redact::url_password(&s.0) {
-                red.learn_url_password(pw);
+
+        let mut drive: Option<Box<dyn Drive>> = None;
+        let mut redactor = Redactor::new();
+        match &repo {
+            Repo::Local(dir) => drive = Some(Box::new(LocalDrive::new(dir.clone()))),
+            Repo::Rest(_) => {}
+            Repo::RestLogin(url) => {
+                if let Some(password) = redact::url_password(&url.0) {
+                    redactor.learn_url_password(password);
+                }
             }
         }
         Ok(Rustic {
@@ -406,7 +411,7 @@ impl Rustic {
             globals,
             repo,
             drive,
-            redactor: red,
+            redactor,
             log: None,
             stop: None,
             halt: None,
@@ -423,7 +428,7 @@ impl Rustic {
     /// Every call from now on is stopped (SIGTERM, then SIGKILL after
     /// `exec::GRACE`), or not started, once FLAG is set: bko-backup's
     /// SIGTERM, SIGINT and SIGHUP handlers set it (Run step 0), so the
-    /// exit path finds rustic-bko gone before it unmounts the tree.  The
+    /// exit path finds rustic-bko gone before it unmounts the tree. The
     /// call then fails `interrupted`.
     pub fn stop_on(&mut self, flag: &'static AtomicBool) {
         self.stop = Some(flag);
@@ -438,7 +443,7 @@ impl Rustic {
 
     /// Every call from now on is stopped as by `stop_on`, or not started,
     /// once FLAG is set (the run's watch of its LVM snapshots, during the
-    /// backup alone; None: no longer).  The call then fails `halted`.
+    /// backup alone; None: no longer). The call then fails `halted`.
     pub fn halt_on(&mut self, flag: Option<&'static AtomicBool>) {
         self.halt = flag;
     }
@@ -465,7 +470,10 @@ impl Rustic {
         self.exe.start()
     }
 
+    /// A call's whole environment. `WITH_REPO`: the repository in it, and
+    /// with it a login's password: wipe it after use.
     fn env(&self, with_repo: bool) -> Vec<(String, String)> {
+        // autorewritten
         let mut env = vec![
             ("PATH".to_string(), PATH.to_string()),
             ("LC_ALL".to_string(), "C".to_string()),
@@ -484,24 +492,23 @@ impl Rustic {
     /// The globals can't be given, or the whole holds a word of
     /// `argv::NEVER`.
     pub fn argv(&self, args: &[String]) -> Result<Vec<String>, String> {
-        let mut a = if args.first().is_some_and(|c| c == "check") {
-            let none = argv::Globals {
-                cache: Cache::None,
-                ..self.globals.clone()
-            };
-            none.args()?
-        } else {
-            self.globals.args()?
-        };
-        a.extend(args.iter().cloned());
-        if let Some(bad) = argv::forbidden(&a) {
-            return Err(format!("{bad:?} never goes on rustic-bko's command line"));
+        // autorewritten
+        let mut globals = self.globals.clone();
+        if args.first().is_some_and(|command| command == "check") {
+            // With a cache it would compare the cache with itself.
+            globals.cache = Cache::None;
         }
-        Ok(a)
+        let mut argv = globals.args()?;
+        argv.extend_from_slice(args);
+        match argv::forbidden(&argv) {
+            Some(bad) => Err(format!("{bad:?} never goes on rustic-bko's command line")),
+            None => Ok(argv),
+        }
     }
 
     /// Runs ARGS (after the globals, unless BARE: `--help`, `--version`)
-    /// to its end, however it ends.
+    /// to its end, however it ends: at most MAX bytes of standard output,
+    /// at most TIMEOUT long. WHAT names the call in an error.
     fn run(
         &self,
         what: &str,
@@ -523,6 +530,7 @@ impl Rustic {
         timeout: Option<Duration>,
         each: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Ran, Failed> {
+        // autorewritten
         self.run_call(what, args, bare, max, timeout, self.stop, each)
     }
 
@@ -541,15 +549,19 @@ impl Rustic {
         stop: Option<&'static AtomicBool>,
         each: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Ran, Failed> {
-        let args = args.map_err(|e| Failed::refused(what, e))?;
-        let argv = if bare {
-            args
-        } else {
-            self.argv(&args).map_err(|e| Failed::refused(what, e))?
-        };
+        // autorewritten
+        let refused = |why: String| Failed::refused(what, why);
+        let mut argv = args.map_err(refused)?;
+        if !bare {
+            argv = self.argv(&argv).map_err(refused)?;
+        }
+        // The call's own limit, or what is left of `after_stop`'s: the
+        // shorter one of those there are.
         let left = self
             .until
-            .map(|u| u.saturating_duration_since(Instant::now()));
+            .map(|end| end.saturating_duration_since(Instant::now()));
+        let timeout = timeout.into_iter().chain(left).min();
+
         let mut env = self.env(!bare);
         let ran = exec::run(
             &Call {
@@ -557,7 +569,7 @@ impl Rustic {
                 argv: &argv,
                 env: &env,
                 stdout_max: max,
-                timeout: timeout.into_iter().chain(left).min(),
+                timeout,
                 redactor: &self.redactor,
                 stop,
                 halt: self.halt,
@@ -566,19 +578,19 @@ impl Rustic {
             },
             each,
         );
-        for (_, v) in &mut env {
-            bko_holt::recovery::zeroize_string(v);
+        // Before anything returns: a login's password is in it.
+        for (_, value) in &mut env {
+            bko_holt::recovery::zeroize_string(value);
         }
-        ran.map_err(|e| Failed::refused(what, e))
+        ran.map_err(refused)
     }
 
     /// `run`, which must exit 0.
     fn ok(&self, what: &str, args: Result<Vec<String>, String>, max: u64) -> Result<Ran, Failed> {
         let ran = self.run(what, args, false, max, None)?;
-        if ran.end == End::Exit(0) {
-            Ok(ran)
-        } else {
-            Err(Failed::of(what, &ran))
+        match ran.end {
+            End::Exit(0) => Ok(ran),
+            _ => Err(Failed::of(what, &ran)),
         }
     }
 

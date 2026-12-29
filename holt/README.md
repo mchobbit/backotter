@@ -566,6 +566,8 @@ hand, then `--only boot`.
   (`src/report/zfs_rules.rs`).  On Linux and illumos the quotas and `allow`
   aren't recorded and don't come back: set them by hand after a restore.  On
   Linux `dump` warns where there are any; on illumos nothing says so.
+  A pool's own dataset has `usedbysnapshots`, what its snapshots hold, where
+  that is anything.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,
@@ -801,7 +803,7 @@ hand, then `--only boot`.
   dataset of 256 KiB or less, a clone with next to nothing of its own (a note
   names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty
   (no files, 1 MiB at most; if its snapshots hold more than that, a note says
-  about how much),
+  about how much, though not of a pool's own dataset in an older dump),
   and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept

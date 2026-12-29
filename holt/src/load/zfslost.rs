@@ -222,11 +222,14 @@ fn sets(layout: &Layout) -> Vec<Set> {
         let idle = || d.get_str("mounted") == Some("no") && !by.read(d);
         // (Its snapshots may hold what it doesn't any more: the rest of `used`, by our
         // reckoning, so this only makes a note, and refuses nothing.  Of a pool's own
-        // dataset that has ZFS's own data too.)
+        // dataset that has ZFS's own data too, so the dump has ZFS's word for it.)
         let its = bytes.unwrap_or(0).max(kept_for(d, "refreservation"));
         let its = its.saturating_add(below.get(name.as_str()).copied().unwrap_or(0));
-        let own = used.filter(|_| name.contains('/')).unwrap_or(0);
-        let snapshots = own.saturating_sub(its);
+        let snapshots = if name.contains('/') {
+            used.unwrap_or(0).saturating_sub(its)
+        } else {
+            number(d, "usedbysnapshots").unwrap_or(0)
+        };
         let none = !hidden && !volume && crate::report::holds_none(d);
         let empty = || none && snapshots <= OWN;
         let there = if volume {

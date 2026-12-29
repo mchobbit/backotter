@@ -1184,6 +1184,18 @@ class PoolFigures(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("a pool's space in use changes as the machine runs", out)
 
+    def test_a_pools_own_snapshots(self):
+        # A pool's own dataset has usedbysnapshots where its snapshots hold anything:
+        # none do on the restored system, as they aren't restored.
+        src, dst = self.dump(), self.dump()
+        for d in (src, dst):
+            d["storage"]["zfs"]["tools"]["datasets"] = [{"name": "rpool", "used": 9, "quota": "none"}]
+        src["storage"]["zfs"]["tools"]["datasets"][0]["usedbysnapshots"] = 5
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        dst["storage"]["zfs"]["tools"]["datasets"][0]["quota"] = "5"
+        self.assertEqual(self.judge(src, dst)[0], 1)
+
     def test_size_compared(self):
         src, dst = self.dump(), self.dump()
         dst["storage"]["zfs"]["tools"]["imported_pools"][0]["size"] = 2000

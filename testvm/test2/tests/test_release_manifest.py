@@ -386,7 +386,7 @@ class RealPackages(BP.PackageCase):
             wr(sums, rd(sums) + f"{sha(data)}  {name}\n".encode())
         if not BP.RPM:
             for plat, m in (("linux", "x86_64"), ("linux-arm64", "aarch64")):
-                add(f"backotter-0.2.0-1.{m}.rpm", package(self.programs(plat)))
+                add(f"backotter-0.2.0-1.{m}.rpm", package(self.files(plat)))
         add("backotter-live-linux-0.2.0-amd64.img", b"image")
 
         def run(out):

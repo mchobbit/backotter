@@ -43,7 +43,10 @@
 //! Linux only: the other platforms' images have their own loaders and
 //! menus.
 
-use super::{DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker};
+use super::{
+    DIR, Located, Marker, NotOk, check_identity, locate_linux, not_ok, read_marker,
+    two_sticks_linux,
+};
 use crate::bytes::OffsetSource;
 use crate::fatfs::Volume;
 use crate::json::{Obj, Value};
@@ -402,23 +405,9 @@ fn marker_says_menu_reads(m: &Marker) -> Result<(), String> {
 /// A refusal: its code, exit status and line.
 pub type Refusal = (ErrorCode, u8, String);
 
-fn config_not_ok(n: &NotOk) -> Refusal {
-    (
-        ErrorCode::ConfigNotOk,
-        1,
-        format!(
-            "bko-holt stick --boot-default: the stick's config partition is {}: {}; nothing was written",
-            n.state, n.why
-        ),
-    )
-}
-
-fn failed(line: String) -> Refusal {
-    (
-        ErrorCode::BootWriteFailed,
-        1,
-        format!("bko-holt stick --boot-default: {line}"),
-    )
+/// The refusal CODE, exit status 1, its line saying WHY.
+fn refusal(code: ErrorCode, why: &str) -> Refusal {
+    (code, 1, format!("bko-holt stick --boot-default: {why}"))
 }
 
 /// The directory the partition is mounted at, under `RUN_DIR`.
@@ -442,6 +431,7 @@ pub const RO_OPTIONS: &str = "ro,nosuid,nodev,noexec";
 /// nothing mounted); the mount, the write or the read-back failed
 /// (`boot_write_failed`, exit 1).
 pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
+    // autorewritten
     if !sys.privileged {
         return Err((
             ErrorCode::NotRoot,
@@ -449,30 +439,79 @@ pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
             "bko-holt stick --boot-default: it mounts the stick's config partition to write it: run it as root".into(),
         ));
     }
-    let m = read_marker(sys, None).map_err(|n| config_not_ok(&n))?;
-    let loc = locate_linux(sys, &m).map_err(|n| config_not_ok(&n))?;
-    if let Some(n) = super::two_sticks_linux(sys, &loc) {
-        return Err(config_not_ok(&n));
+    let (m, loc, dev) = config_partition(sys).map_err(|n| {
+        let why = format!(
+            "the stick's config partition is {}: {}; nothing was written",
+            n.state, n.why
+        );
+        refusal(ErrorCode::ConfigNotOk, &why)
+    })?;
+    if let BootChoice::Default { id, .. } = choice {
+        image_reads_boot_env(sys, &m, id).map_err(|why| {
+            refusal(
+                ErrorCode::BootEnvUnread,
+                &format!("{why}; nothing was written"),
+            )
+        })?;
     }
-    check_partition(sys, &m, &loc).map_err(|n| config_not_ok(&n))?;
+    // The document has the warnings of the write and the read-back only.
+    let warned = sys.warnings().len();
+    let (done, was) = write_and_check(sys, &dev, choice)
+        .map_err(|why| refusal(ErrorCode::BootWriteFailed, &why))?;
+    let (id, timeout) = match choice {
+        BootChoice::Default { id, timeout } => (Some(id.as_str()), Some(*timeout)),
+        BootChoice::None => (None, None),
+    };
+    let done = match done {
+        Done::Written => "written",
+        Done::Removed => "removed",
+        Done::NotThere => "not_there",
+    };
+    let boot_disk = Obj::new()
+        .set("node", loc.node)
+        .set("found_by", loc.found_by)
+        .build();
+    Ok(jsonout::header("bko-holt-stick-boot")
+        .set("boot_disk", boot_disk)
+        .set("partition", m.number)
+        .set("dev", dev)
+        .set("path", BOOT_ENV)
+        .set("boot_default", id)
+        .set("boot_timeout", timeout)
+        .set("done", done)
+        .set("replaced", was)
+        .set("warnings", warnings_since(sys, warned))
+        .build())
+}
+
+/// The config partition of the stick this system was started from, checked
+/// to be the image's: the image's marker, where the partition is, and its
+/// own device.
+fn config_partition(sys: &Sys) -> Result<(Marker, Located, String), NotOk> {
+    // autorewritten
+    let m = read_marker(sys, None)?;
+    let loc = locate_linux(sys, &m)?;
+    if let Some(two) = two_sticks_linux(sys, &loc) {
+        return Err(two);
+    }
+    check_partition(sys, &m, &loc)?;
+    // `locate_linux` always names one.
     let Some(dev) = loc.dev.clone() else {
-        return Err(config_not_ok(&not_ok(
+        return Err(not_ok(
             "unreadable",
             format!(
                 "partition {} of {} has no device of its own",
                 m.number, loc.node
             ),
-        )));
+        ));
     };
-    if let BootChoice::Default { id, .. } = choice {
-        image_reads_boot_env(sys, &m, id).map_err(|why| {
-            (
-                ErrorCode::BootEnvUnread,
-                1,
-                format!("bko-holt stick --boot-default: {why}; nothing was written"),
-            )
-        })?;
-    }
+    Ok((m, loc, dev))
+}
+
+/// CHOICE carried out on the partition DEV, then looked at through a second,
+/// read-only mount: `write_at`'s answer, or what failed.
+fn write_and_check(sys: &Sys, dev: &str, choice: &BootChoice) -> Result<(Done, bool), String> {
+    // autorewritten
     let at = mount_dir();
     let words = |what: &str| RoMountWords {
         cant_make: format!("{at} can't be made for the {what} mount of {dev}"),
@@ -480,61 +519,35 @@ pub fn set(sys: &Sys, choice: &BootChoice) -> Result<Value, Refusal> {
         still_mounted: format!("{dev} is still mounted at {at}: `umount {at}`"),
     };
     let warned = sys.warnings().len();
-    let last_warning = |sys: &Sys| {
-        sys.warnings()
-            .get(warned..)
-            .and_then(|w| w.last().cloned())
+    // A mount that fails says why as a warning, but not where no command
+    // runs (`Sys::sysroot`), nor a second time in the same words.
+    let mount_error = || {
+        warnings_since(sys, warned)
+            .pop()
             .unwrap_or_else(|| "the mount failed".into())
     };
-    let (done, was) = sys
-        .with_mount("vfat", RW_OPTIONS, &dev, &at, &words("write"), |a| {
+    let done = sys
+        .with_mount("vfat", RW_OPTIONS, dev, &at, &words("write"), |a| {
             write_at(&sys.p(a), choice)
         })
-        .ok_or_else(|| failed(format!("{}; nothing was written", last_warning(sys))))?
-        .map_err(|e| failed(format!("{dev}: {e}")))?;
-    sys.with_ro_mount("vfat", RO_OPTIONS, &dev, &at, &words("read-back"), |a| {
+        .ok_or_else(|| format!("{}; nothing was written", mount_error()))?
+        .map_err(|e| format!("{dev}: {e}"))?;
+    sys.with_ro_mount("vfat", RO_OPTIONS, dev, &at, &words("read-back"), |a| {
         read_back(&sys.p(a), choice)
     })
-    .ok_or_else(|| {
-        failed(format!(
-            "{}, so what was written wasn't checked",
-            last_warning(sys)
-        ))
-    })?
-    .map_err(|e| failed(format!("{dev}: {e}")))?;
-    let (id, timeout) = match choice {
-        BootChoice::Default { id, timeout } => (Some(id.as_str()), Some(*timeout)),
-        BootChoice::None => (None, None),
-    };
-    let warnings: Vec<String> = sys.warnings().get(warned..).unwrap_or_default().to_vec();
-    Ok(jsonout::header("bko-holt-stick-boot")
-        .set(
-            "boot_disk",
-            Obj::new()
-                .set("node", loc.node.as_str())
-                .set("found_by", loc.found_by)
-                .build(),
-        )
-        .set("partition", m.number)
-        .set("dev", dev.as_str())
-        .set("path", BOOT_ENV)
-        .set("boot_default", id)
-        .set("boot_timeout", timeout)
-        .set(
-            "done",
-            match done {
-                Done::Written => "written",
-                Done::Removed => "removed",
-                Done::NotThere => "not_there",
-            },
-        )
-        .set("replaced", was)
-        .set("warnings", warnings)
-        .build())
+    .ok_or_else(|| format!("{}, so what was written wasn't checked", mount_error()))?
+    .map_err(|e| format!("{dev}: {e}"))?;
+    Ok(done)
+}
+
+/// What SYS warned of after its first BEFORE warnings.
+fn warnings_since(sys: &Sys, before: usize) -> Vec<String> {
+    sys.warnings().into_iter().skip(before).collect()
 }
 
 /// The line text mode prints on standard output for DOC, `set`'s.
 pub fn text(doc: &Value) -> String {
+    // autorewritten
     let dev = doc.get_str("dev").unwrap_or("?");
     match doc.get_str("done") {
         Some("written") => format!(
@@ -567,6 +580,7 @@ mod tests {
 
     #[test]
     fn choices() {
+        // autoreviewed: original kept
         assert_eq!(
             parse_choice("other>bko-rescue", None),
             Ok(default("other>bko-rescue", TIMEOUT_DEFAULT))
@@ -641,6 +655,7 @@ mod tests {
 
     #[test]
     fn aliases_pair_with_the_new_paths() {
+        // autoreviewed: original kept
         assert_eq!(BOOT_DEFAULTS.len(), BOOT_ALIASES.len());
         assert_eq!(BOOT_DEFAULTS.len(), LR3_PATHS.len());
         for ((new, old), lr3) in BOOT_DEFAULTS.iter().zip(BOOT_ALIASES).zip(LR3_PATHS) {
@@ -674,6 +689,7 @@ mod tests {
 
     #[test]
     fn the_file_is_grubs_environment_block() {
+        // autoreviewed: original kept
         let b = env_block("other>bko-rescue-serial", 15);
         assert_eq!(b.len(), 1024);
         let head =
@@ -694,6 +710,7 @@ mod tests {
         rw: bool,
         ro: bool,
     ) -> (Sys, std::rc::Rc<std::cell::RefCell<Vec<String>>>) {
+        // autoreviewed: original kept
         let at = mount_dir();
         let mut r = FakeRunner::default().with(&format!("umount {at}"), "");
         if rw {
@@ -719,6 +736,7 @@ mod tests {
 
     #[test]
     fn writes_then_reads_back_then_removes() {
+        // autoreviewed: original kept
         let t = stick();
         let (sys, calls) = mounting(&t, true, true);
         let c = default("other>bko-rescue-serial", 20);
@@ -792,6 +810,7 @@ mod tests {
 
     #[test]
     fn refusals() {
+        // autoreviewed: original kept
         let c = default("other>bko-rescue", 10);
         // Not root.
         let t = stick();
@@ -853,6 +872,7 @@ mod tests {
 
     /// `marker(3)` with its holt_features line as LINE ("" drops it).
     fn marker_features(line: &str) -> String {
+        // autoreviewed: original kept
         marker(3)
             .lines()
             .map(|l| {
@@ -867,6 +887,7 @@ mod tests {
 
     #[test]
     fn a_stick_whose_menu_doesnt_read_boot_env_is_refused() {
+        // autoreviewed: original kept
         let c = default("other>bko-rescue", 10);
         let refused_for = |t: &Tree, c: &BootChoice, why: &str| {
             let (sys, calls) = mounting(t, true, true);
@@ -969,6 +990,7 @@ mod tests {
 
     #[test]
     fn read_back_catches_a_difference() {
+        // autoreviewed: original kept
         let t = Tree::new("stickboot");
         let d = t.p("/m");
         std::fs::create_dir_all(d.join("backotter")).unwrap();

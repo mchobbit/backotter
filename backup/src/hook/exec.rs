@@ -583,59 +583,111 @@ fn reader(
     Ok(())
 }
 
-/// Waits for CHILD (PID, its group's too), stopping the group (SIGTERM,
-/// then SIGKILL `GRACE` later) once C's stop flag is set or its timeout
-/// has passed since START, and killing what the group left after a stop:
-/// why it was stopped, if it was, and its status.
-fn wait(
-    child: &mut std::process::Child,
+/// A hook that was started.
+struct Running {
+    child: std::process::Child,
+    /// Its PID, its group's number too.
     pid: i32,
-    c: &Cmd<'_>,
-    start: Instant,
-) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
-    let timeout = Duration::from_secs(c.timeout_s);
-    let mut stopping: Option<(End, Instant)> = None;
-    let mut killed = false;
-    let mut nap = Duration::from_millis(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Ok(s),
-            Ok(None) => {}
-            Err(e) => break Err(e),
-        }
-        let now = Instant::now();
-        match &stopping {
-            None => {
-                let why = if c.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-                    Some(End::Stopped)
-                } else if now.duration_since(start) >= timeout {
-                    Some(End::TimedOut(c.timeout_s))
-                } else {
-                    None
-                };
-                if let Some(why) = why {
-                    kill_group(pid, sys::SIGTERM);
-                    stopping = Some((why, now));
-                }
-            }
-            Some((_, at)) if !killed && now.duration_since(*at) >= GRACE => {
-                kill_group(pid, sys::SIGKILL);
-                killed = true;
-            }
-            Some(_) => {}
-        }
-        std::thread::sleep(nap);
-        nap = (nap * 2).min(Duration::from_millis(100));
-    };
-    if stopping.is_some() {
-        // What its group left (a lock's holder): a stopped hook keeps none.
-        kill_group(pid, sys::SIGKILL);
-    }
-    (stopping.map(|(why, _)| why), status)
+    /// Told once by each of its two readers, at its pipe's end.
+    closed: mpsc::Receiver<()>,
 }
 
-/// The end a call is told as, from what `wait` gave: why it was stopped,
-/// else its status; one that didn't pass while the run's stop flag was set
+impl Running {
+    /// Starts C's command and the readers of its output (into SHARED).
+    ///
+    /// # Errors
+    ///
+    /// Why it couldn't be: nothing of it is left running.
+    fn start(c: &Cmd<'_>, shared: &Arc<Shared>) -> Result<Running, String> {
+        // autorewritten
+        let argv0 = c.argv.first().ok_or("an empty command")?;
+        let exe = resolve(argv0)?;
+        let mut child = command(&exe, c)
+            .spawn()
+            .map_err(|e| format!("{}: {e}", exe.display()))?;
+        let pid = i32::try_from(child.id()).unwrap_or(0);
+        let (done, closed) = mpsc::channel();
+        let readers = [
+            child.stdout.take().map(|p| reader(p, shared, &done)),
+            child.stderr.take().map(|p| reader(p, shared, &done)),
+        ];
+        // Of two errors, the last is told.
+        if let Some(e) = readers.into_iter().rev().flatten().find_map(Result::err) {
+            // No thread to read its output (the system's limit): it never
+            // outlives its call.
+            kill_group(pid, sys::SIGKILL);
+            let _ = child.wait();
+            let why = format!("no thread for its output: {e}; stopped");
+            shared.write(&End::NotStarted(why.clone()).to_string());
+            return Err(why);
+        }
+        Ok(Running { child, pid, closed })
+    }
+
+    /// Waits for its process, stopping the group (SIGTERM, then SIGKILL
+    /// `GRACE` later) once there is a reason to (`why_stop`): that reason,
+    /// if there was one, and the process's status.
+    fn wait(
+        &mut self,
+        c: &Cmd<'_>,
+        begun: Instant,
+    ) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
+        // autorewritten
+        let mut stopping = None;
+        let mut kill_at = None;
+        let mut nap = Duration::from_millis(5);
+        loop {
+            match self.child.try_wait() {
+                Ok(None) => {}
+                Ok(Some(status)) => return (stopping, Ok(status)),
+                Err(e) => return (stopping, Err(e)),
+            }
+            let now = Instant::now();
+            if stopping.is_none() {
+                stopping = why_stop(c, now.duration_since(begun));
+                if stopping.is_some() {
+                    kill_group(self.pid, sys::SIGTERM);
+                    kill_at = Some(now + GRACE);
+                }
+            } else if kill_at.take_if(|at| now >= *at).is_some() {
+                kill_group(self.pid, sys::SIGKILL);
+            }
+            std::thread::sleep(nap);
+            nap = (nap * 2).min(Duration::from_millis(100));
+        }
+    }
+
+    /// Whether its output, which closes with it unless a process it left
+    /// holds it, is still open `OUTPUT_GRACE` from now.
+    fn left_open(&self) -> bool {
+        let until = Instant::now() + OUTPUT_GRACE;
+        let closes = || {
+            let left = until.saturating_duration_since(Instant::now());
+            self.closed.recv_timeout(left).is_ok()
+        };
+        // One for each reader: `command` pipes both outputs.
+        !(closes() && closes())
+    }
+}
+
+/// Whether the run's stop flag, if C heeds it, is set.
+fn stop_set(c: &Cmd<'_>) -> bool {
+    c.stop.is_some_and(|s| s.load(Ordering::SeqCst))
+}
+
+/// Why C, running for RAN, is to be stopped now, if it is.
+fn why_stop(c: &Cmd<'_>, ran: Duration) -> Option<End> {
+    if stop_set(c) {
+        Some(End::Stopped)
+    } else if ran >= Duration::from_secs(c.timeout_s) {
+        Some(End::TimedOut(c.timeout_s))
+    } else {
+        None
+    }
+}
+
+/// The end a call is told as: why it was stopped (STOPPING), else its
+/// status; one that didn't pass while the run's stop flag was set
 /// (`STOP_SET`) was stopped with the run (systemd's stop, its control
 /// group's SIGTERM, reaches the hook with bko-backup), whatever it says.
 fn settle(
@@ -643,15 +695,17 @@ fn settle(
     status: std::io::Result<std::process::ExitStatus>,
     stop_set: bool,
 ) -> End {
+    // autorewritten
     use std::os::unix::process::ExitStatusExt;
-    let end = match (stopping, status) {
-        (Some(why), _) => return why,
-        (None, Ok(s)) => match (s.code(), s.signal()) {
-            (Some(code), _) => End::Exit(code),
-            (None, Some(sig)) => End::Signal(sig),
-            (None, None) => End::Signal(0),
+    if let Some(why) = stopping {
+        return why;
+    }
+    let end = match status {
+        Ok(s) => match s.code() {
+            Some(code) => End::Exit(code),
+            None => End::Signal(s.signal().unwrap_or(0)),
         },
-        (None, Err(e)) => End::NotStarted(format!("couldn't be waited for: {e}")),
+        Err(e) => End::NotStarted(format!("couldn't be waited for: {e}")),
     };
     if stop_set && !end.ok() {
         End::Stopped
@@ -660,108 +714,60 @@ fn settle(
     }
 }
 
-/// Runs C to its end (spawned from the calling thread, whose death the
-/// parent-death signal follows).
-pub fn run(c: &Cmd<'_>) -> Outcome {
-    let start = Instant::now();
-    let shared = Arc::new(Shared {
+/// What C's readers share, as the call starts.
+fn shared_of(c: &Cmd<'_>) -> Shared {
+    Shared {
         prefix: format!("hook {} {}: ", c.name, c.stage.as_str()),
         log: Mutex::new(c.log.and_then(|f| f.try_clone().ok())),
         redactor: Arc::clone(c.redactor),
         tail: Mutex::new(VecDeque::new()),
         lines: AtomicUsize::new(0),
-    });
+    }
+}
+
+/// Runs C to its end (spawned from the calling thread, whose death the
+/// parent-death signal follows).
+pub fn run(c: &Cmd<'_>) -> Outcome {
+    // autorewritten
+    let begun = Instant::now();
+    let shared = Arc::new(shared_of(c));
     shared.write(&c.redactor.line(&format!("$ {}", c.argv.join(" "))));
-    let not_started = |why: String| Outcome {
-        end: End::NotStarted(why),
+    let never_ran = |end: End| Outcome {
+        end,
         secs: 0,
         tail: Vec::new(),
         left_open: false,
     };
-    let stop_set = || c.stop.is_some_and(|s| s.load(Ordering::SeqCst));
-    if stop_set() {
-        return Outcome {
-            end: End::Stopped,
-            ..not_started(String::new())
-        };
+    if stop_set(c) {
+        return never_ran(End::Stopped);
     }
-    let exe = match c.argv.first().map(|a| resolve(a)) {
-        Some(Ok(e)) => e,
-        Some(Err(e)) => return not_started(e),
-        None => return not_started("an empty command".into()),
+    let mut hook = match Running::start(c, &shared) {
+        Ok(hook) => hook,
+        Err(why) => return never_ran(End::NotStarted(why)),
     };
-    let mut child = match command(&exe, c).spawn() {
-        Ok(ch) => ch,
-        Err(e) => return not_started(format!("{}: {e}", exe.display())),
-    };
-    let pid = i32::try_from(child.id()).unwrap_or(0);
-    let (tx, rx) = mpsc::channel();
-    let mut readers = 0;
-    let mut no_thread = None;
-    for pipe in [
-        child
-            .stdout
-            .take()
-            .map(|o| Box::new(o) as Box<dyn Read + Send>),
-        child
-            .stderr
-            .take()
-            .map(|e| Box::new(e) as Box<dyn Read + Send>),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match reader(pipe, &shared, &tx) {
-            Ok(()) => readers += 1,
-            Err(e) => no_thread = Some(e),
-        }
-    }
-    drop(tx);
-    if let Some(e) = no_thread {
-        // No thread to read its output (the system's limit): it never
-        // outlives its call.
-        kill_group(pid, sys::SIGKILL);
-        let _ = child.wait();
-        let o = not_started(format!("no thread for its output: {e}; stopped"));
-        shared.write(&o.end.to_string());
-        return o;
-    }
-    if let (Some(tell), Some(g)) = (c.spawned, group_of(pid)) {
+    if let (Some(tell), Some(g)) = (c.spawned, group_of(hook.pid)) {
         tell(g);
     }
-    let (stopping, status) = wait(&mut child, pid, c, start);
-    let stopped_here = stopping.is_some();
-    let end = settle(stopping, status, stop_set());
-    if end == End::Stopped && !stopped_here {
-        // Stopped with the run: what its group left goes too, as `wait`
-        // does for a group it stopped.
-        kill_group(pid, sys::SIGKILL);
+    let (stopping, status) = hook.wait(c, begun);
+    let end = settle(stopping, status, stop_set(c));
+    if matches!(end, End::Stopped | End::TimedOut(_)) {
+        // What its group left (a lock's holder): a stopped hook keeps
+        // none, whether it was stopped here or with the run.
+        kill_group(hook.pid, sys::SIGKILL);
     }
-    // Its output closes with it, unless a process it left holds it.
-    let until = Instant::now() + OUTPUT_GRACE;
-    let mut closed = 0;
-    while closed < readers {
-        let left = until.saturating_duration_since(Instant::now());
-        if rx.recv_timeout(left).is_err() {
-            break;
-        }
-        closed += 1;
-    }
-    let left_open = closed < readers;
+    let left_open = hook.left_open();
     let tail = shared
         .tail
         .lock()
         .map(|t| t.iter().cloned().collect())
         .unwrap_or_default();
-    let secs = start.elapsed().as_secs();
-    shared.write(&format!(
-        "{end} ({secs} s){}",
-        if left_open {
-            "; a process it left holds its output, which goes on into this log"
-        } else {
-            ""
-        }
-    ));
+    let secs = begun.elapsed().as_secs();
+    let held = if left_open {
+        "; a process it left holds its output, which goes on into this log"
+    } else {
+        ""
+    };
+    shared.write(&format!("{end} ({secs} s){held}"));
     Outcome {
         end,
         secs,

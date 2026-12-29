@@ -159,8 +159,6 @@ fn civil_of(s: &Snapshot) -> Civil {
 pub const INCONSISTENT_AGE: i64 = 7 * 86_400;
 /// ... the newest this many of them kept.
 pub const INCONSISTENT_KEPT: usize = 3;
-/// Snapshot IDs per `forget` call.
-pub(super) const FORGET_CHUNK: usize = 50;
 
 /// What the keep policy chose for the group's snapshots.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -172,14 +170,21 @@ pub struct Selection {
     /// Of `forget`, the copies a cut tag change left over, each with the
     /// copy of the same backup that stands.
     pub copies: Vec<(String, String)>,
-    /// Each snapshot kept, newest first, and why (rustic's words for the
-    /// policy's slots: `daily`, `weekly`, `monthly`; `complete daily`,
-    /// `complete weekly`, `complete monthly`: kept beside a partial one
-    /// with that slot; then `newest`,
-    /// `complete`, `this run`, `bko-read-owed`, `unchecked`,
-    /// `inconsistent`, `bko-damaged`: one no checked snapshot made after
-    /// it stands for, with no run's own checked, as in a dry run; and
-    /// `this run partial`, below).  `damaged`'s aren't among them.
+    /// Each snapshot kept, newest first, and why (`damaged`'s aren't among
+    /// them).  A checked one's words, in this order:
+    /// - `daily`, `weekly`, `monthly`: the policy's slots, in rustic's
+    ///   words;
+    /// - `complete daily`, `complete weekly`, `complete monthly`: kept
+    ///   beside a partial one with that slot, in the order they are found
+    ///   (the newest partial one's first);
+    /// - `newest`: the newest checked one; any other that is the newest
+    ///   without `partial:N`: `complete`;
+    /// - `this run`, `bko-read-owed`.
+    ///
+    /// Another's: `unchecked` or `inconsistent` alone; or `bko-damaged`,
+    /// then why it may not go (`this run`, `bko-read-owed`, `this run
+    /// partial`), nothing when it is only that no checked snapshot made
+    /// after it stands for it: no run's own checked, as in a dry run.
     pub kept: Vec<(String, Vec<&'static str>)>,
     /// Of `forget`, open question 14's unchecked `inconsistent:WHAT` ones.
     pub inconsistent: Vec<String>,
@@ -203,6 +208,87 @@ fn newest_first(a: &Snapshot, b: &Snapshot) -> std::cmp::Ordering {
 /// Whether S was saved with `partial:N` (files it couldn't read).
 fn is_partial(s: &Snapshot) -> bool {
     s.tags.iter().any(|t| t.starts_with("partial:"))
+}
+
+/// A kind of slot the keep policy gives.
+struct Kind {
+    /// `Selection::kept`'s word for a snapshot in such a slot ...
+    slot: &'static str,
+    /// ... and for a complete one kept beside a partial one in it.
+    beside: &'static str,
+    /// Whether two snapshots are of the same day, week or month, as rustic
+    /// compares them.
+    same: fn(&Civil, &Civil) -> bool,
+}
+
+const DAILY: Kind = Kind {
+    slot: "daily",
+    beside: "complete daily",
+    same: |a, b| a.year == b.year && a.yday == b.yday,
+};
+const WEEKLY: Kind = Kind {
+    slot: "weekly",
+    beside: "complete weekly",
+    same: |a, b| a.year == b.year && a.iso_week == b.iso_week,
+};
+const MONTHLY: Kind = Kind {
+    slot: "monthly",
+    beside: "complete monthly",
+    same: |a, b| a.year == b.year && a.month == b.month,
+};
+
+/// For each of CHECKED (newest first), the words of the slots KEEP gives
+/// it, then of the partial ones' slots it is kept beside.
+fn slot_words(checked: &[&Snapshot], keep: &Keep) -> Vec<Vec<&'static str>> {
+    // autorewritten
+    let dates: Vec<Civil> = checked.iter().map(|s| civil_of(s)).collect();
+    let mut words: Vec<Vec<&'static str>> = vec![Vec::new(); checked.len()];
+
+    // rustic_core's `KeepOptions::matches`, its daily, weekly and monthly
+    // rows: newest first, a snapshot takes a slot of a kind when it is the
+    // oldest of the list or lies in another period than the snapshot just
+    // before it (the next newer one), while the kind has slots left.
+    let counts = [
+        (DAILY, keep.daily),
+        (WEEKLY, keep.weekly),
+        (MONTHLY, keep.monthly),
+    ];
+    for (kind, mut left) in counts {
+        for (i, date) in dates.iter().enumerate() {
+            let is_oldest = i + 1 == dates.len();
+            let new_period = is_oldest || i == 0 || !(kind.same)(date, &dates[i - 1]);
+            if new_period && left > 0 {
+                left -= 1;
+                words[i].push(kind.slot);
+            }
+        }
+    }
+
+    for i in (0..checked.len()).filter(|&i| is_partial(checked[i])) {
+        for kind in [DAILY, WEEKLY, MONTHLY] {
+            if !words[i].contains(&kind.slot) {
+                continue;
+            }
+            // The whole list is searched, not neighbours as for the slots:
+            // a year's first days and its last can both be in a week 1 (or
+            // 52), a year apart.
+            let same_period = |date: &Civil| {
+                (kind.same)(date, &dates[i])
+                    && (kind.slot != WEEKLY.slot || date.iso_year == dates[i].iso_year)
+            };
+            // DECISION(complete-beside-partial): beside a partial backup in a slot, the newest
+            // complete one of its period is kept too. Alternative: only the partial one.
+            // User, 2026-12-22.
+            let complete = checked
+                .iter()
+                .zip(&dates)
+                .position(|(s, date)| !is_partial(s) && same_period(date));
+            if let Some(j) = complete.filter(|&j| !words[j].contains(&kind.beside)) {
+                words[j].push(kind.beside);
+            }
+        }
+    }
+    words
 }
 
 /// The keep policy over SNAPS (the repository's snapshots): the group of
@@ -236,10 +322,6 @@ fn is_partial(s: &Snapshot) -> bool {
 ///
 /// A copy left over by a cut tag change (`leftovers`) is forgotten, and
 /// all else is as if it weren't there; the run's own is never one.
-#[allow(
-    clippy::too_many_lines,
-    reason = "the policy's slots, then the unchecked ones: open questions 14 and 19"
-)]
 pub fn select(
     snaps: &[Snapshot],
     host: &str,
@@ -247,172 +329,124 @@ pub fn select(
     keep: &Keep,
     now: i64,
 ) -> Selection {
+    // autorewritten
     let is_own = |s: &Snapshot| own.is_some_and(|o| s.first_id() == o);
+    let in_group = |s: &Snapshot| {
+        s.hostname == host
+            && s.label.is_empty()
+            // DECISION(stick-backups-not-forgotten): backups made from the stick are neither counted
+            // nor forgotten. Alternative: keep only the newest few. Default, not asked.
+            && (s.has_tag(OWN_TAG) || is_own(s))
+    };
+    let mut copies = leftovers(snaps);
+    copies.retain(|(copy, _)| in_group(copy) && !is_own(copy));
     let mut group: Vec<&Snapshot> = snaps
         .iter()
-        .filter(|s| s.hostname == host && s.label.is_empty())
-        // DECISION(stick-backups-not-forgotten): backups made from the stick are neither counted
-        // nor forgotten. Alternative: keep only the newest few. Default, not asked.
-        .filter(|s| s.has_tag(OWN_TAG) || is_own(s))
+        .filter(|s| in_group(s) && !copies.iter().any(|(copy, _)| copy.id == s.id))
         .collect();
-    let mut copies = leftovers(snaps);
-    copies.retain(|(c, _)| !is_own(c) && group.iter().any(|s| s.id == c.id));
-    group.retain(|s| !copies.iter().any(|(c, _)| c.id == s.id));
-    let is_checked = |s: &Snapshot| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG);
-    let mut checked: Vec<&Snapshot> = group.iter().copied().filter(|s| is_checked(s)).collect();
-    checked.sort_by(|a, b| newest_first(a, b));
-    let complete = checked
-        .iter()
-        .find(|s| !is_partial(s))
-        .map(|s| s.id.clone());
-    let mut sel = Selection {
-        copies: copies
-            .iter()
-            .map(|(c, stands)| (c.id.clone(), stands.id.clone()))
-            .collect(),
-        ..Default::default()
-    };
-    let mut forget: Vec<&Snapshot> = copies.iter().map(|(c, _)| *c).collect();
-    let mut damaged: Vec<&Snapshot> = Vec::new();
-    // rustic_core's `KeepOptions::matches`, its daily, weekly and monthly
-    // rows: newest first, a snapshot takes a slot of a kind when it is the
-    // oldest of the list or lies in another period than the snapshot just
-    // before it (the next newer one), while the kind has slots left.
-    let mut counts = [keep.daily, keep.weekly, keep.monthly];
-    let names = ["daily", "weekly", "monthly"];
-    let same: [fn(&Civil, &Civil) -> bool; 3] = [
-        |a, b| a.year == b.year && a.yday == b.yday,
-        |a, b| a.year == b.year && a.iso_week == b.iso_week,
-        |a, b| a.year == b.year && a.month == b.month,
-    ];
-    let mut last: Option<Civil> = None;
-    let mut slots: Vec<Vec<&'static str>> = Vec::with_capacity(checked.len());
-    // Beside a partial one in a slot, its period's newest complete one.
-    let beside_names = ["complete daily", "complete weekly", "complete monthly"];
-    let mut beside: Vec<(usize, &'static str)> = Vec::new();
-    for (i, s) in checked.iter().enumerate() {
-        let c = civil_of(s);
-        let has_next = i + 1 < checked.len();
+    group.sort_by(|a, b| newest_first(a, b));
+    let (checked, unchecked): (Vec<&Snapshot>, Vec<&Snapshot>) = group
+        .into_iter()
+        .partition(|s| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG));
+
+    let newest = checked.first().copied();
+    let complete = checked.iter().copied().find(|s| !is_partial(s));
+    let own_checked = checked.iter().copied().find(|s| is_own(s));
+    let is = |s: &Snapshot, other: Option<&Snapshot>| other.is_some_and(|o| o.id == s.id);
+    let own_or_owed = |s: &Snapshot| {
         let mut why: Vec<&'static str> = Vec::new();
-        for k in 0..3 {
-            let new_period = !has_next || last.is_none_or(|l| !same[k](&c, &l));
-            if new_period && counts[k] > 0 {
-                counts[k] -= 1;
-                why.push(names[k]);
-                // DECISION(complete-beside-partial): beside a partial backup in a slot, the newest
-                // complete one of its period is kept too. Alternative: only the partial one.
-                // User, 2026-12-22.
-                if is_partial(s) {
-                    // The whole list is searched, not neighbours as for
-                    // the slots: a year's first days and its last can both
-                    // be in a week 1 (or 52), a year apart.
-                    let full = checked.iter().position(|x| {
-                        let x_c = civil_of(x);
-                        !is_partial(x)
-                            && same[k](&x_c, &c)
-                            && (names[k] != "weekly" || x_c.iso_year == c.iso_year)
-                    });
-                    if let Some(j) = full.filter(|j| !beside.contains(&(*j, beside_names[k]))) {
-                        beside.push((j, beside_names[k]));
-                    }
-                }
-            }
-        }
-        last = Some(c);
-        slots.push(why);
-    }
-    for (i, (s, mut why)) in checked.iter().zip(slots).enumerate() {
-        why.extend(beside.iter().filter(|b| b.0 == i).map(|b| b.1));
-        if i == 0 {
-            why.push("newest");
-        } else if complete.as_deref() == Some(s.id.as_str()) {
-            why.push("complete");
-        }
         if is_own(s) {
             why.push("this run");
         }
         if s.has_tag(READ_OWED) {
             why.push(READ_OWED);
         }
+        why
+    };
+
+    let mut forget: Vec<&Snapshot> = copies.iter().map(|(copy, _)| *copy).collect();
+    let mut kept: Vec<(&Snapshot, Vec<&'static str>)> = Vec::new();
+    let mut inconsistent: Vec<&Snapshot> = Vec::new();
+    let mut damaged: Vec<&Snapshot> = Vec::new();
+
+    let words = slot_words(&checked, keep);
+    for (s, mut why) in checked.iter().copied().zip(words) {
+        if is(s, newest) {
+            why.push("newest");
+        } else if is(s, complete) {
+            why.push("complete");
+        }
+        why.extend(own_or_owed(s));
         if why.is_empty() {
             forget.push(s);
         } else {
-            sel.kept.push((s.id.clone(), why));
+            kept.push((s, why));
         }
     }
-    // Open question 19's: a checked snapshot made after every damaged one,
-    // the run's own; when it is partial, the newest complete one's time
-    // bounds what may go.
-    let own_checked = checked.iter().find(|s| is_own(s)).copied();
-    let complete_utc = checked.iter().find(|s| !is_partial(s)).map(|s| s.utc);
-    let may_go = |s: &Snapshot| match own_checked {
-        None => false,
-        Some(o) if is_partial(o) => complete_utc.is_some_and(|c| s.utc < c),
-        Some(_) => true,
-    };
+
+    let (damaged_ones, unchecked): (Vec<&Snapshot>, Vec<&Snapshot>) =
+        unchecked.into_iter().partition(|s| s.has_tag(DAMAGED_TAG));
+
+    // Open question 19's: they may go when the run's own is checked, as it
+    // was made after them all; when it is partial, only those older than
+    // the newest complete one.
+    let own_partial = own_checked.is_some_and(is_partial);
+    for s in damaged_ones {
+        let mut why = vec![DAMAGED_TAG];
+        why.extend(own_or_owed(s));
+        if own_partial && !is_own(s) && complete.is_none_or(|c| s.utc >= c.utc) {
+            why.push(PARTIAL_RUN);
+        }
+        if own_checked.is_some() && why == [DAMAGED_TAG] {
+            damaged.push(s);
+        } else {
+            kept.push((s, why));
+        }
+    }
+
     // Open question 14's: the group's inconsistent snapshots older than its
     // newest checked one.
-    let newest = checked.first().map(|s| s.utc);
-    let mut unchecked: Vec<&Snapshot> = group.iter().copied().filter(|s| !is_checked(s)).collect();
-    unchecked.sort_by(|a, b| newest_first(a, b));
-    let mut inconsistent = 0;
+    let mut seen = 0;
     for s in unchecked {
-        if s.has_tag(DAMAGED_TAG) {
-            if !is_own(s) && !s.has_tag(READ_OWED) && may_go(s) {
-                damaged.push(s);
-            } else {
-                let mut why = vec![DAMAGED_TAG];
-                if is_own(s) {
-                    why.push("this run");
-                }
-                if s.has_tag(READ_OWED) {
-                    why.push(READ_OWED);
-                }
-                if own_checked.is_some() && !is_own(s) && !may_go(s) {
-                    why.push(PARTIAL_RUN);
-                }
-                sel.kept.push((s.id.clone(), why));
-            }
+        let may_go = s.tags.iter().any(|t| t.starts_with("inconsistent:"))
+            && own_or_owed(s).is_empty()
+            && newest.is_some_and(|n| s.utc < n.utc);
+        if !may_go {
+            kept.push((s, vec!["unchecked"]));
             continue;
         }
-        let eligible = s.tags.iter().any(|t| t.starts_with("inconsistent:"))
-            && !s.has_tag(READ_OWED)
-            && !is_own(s)
-            && newest.is_some_and(|n| s.utc < n);
-        if !eligible {
-            sel.kept.push((s.id.clone(), vec!["unchecked"]));
-            continue;
-        }
-        inconsistent += 1;
+        seen += 1;
         // DECISION(inconsistent-backups-kept): backups that failed the consistency check go after 7
         // days, but the newest 3 stay. Alternative: other numbers, or keep all. User, 2026-12-14.
-        if inconsistent > INCONSISTENT_KEPT && now - s.utc.0 >= INCONSISTENT_AGE {
+        if seen > INCONSISTENT_KEPT && now - s.utc.0 >= INCONSISTENT_AGE {
             forget.push(s);
-            sel.inconsistent.push(s.id.clone());
+            inconsistent.push(s);
         } else {
-            sel.kept.push((s.id.clone(), vec!["inconsistent"]));
+            kept.push((s, vec!["inconsistent"]));
         }
     }
+
     forget.sort_by(|a, b| newest_first(b, a));
-    sel.forget = forget.iter().map(|s| s.id.clone()).collect();
-    damaged.sort_by(|a, b| newest_first(b, a));
-    sel.damaged = damaged.iter().map(|s| s.id.clone()).collect();
-    newest_kept_first(&mut sel.kept, &group);
-    sel
+    kept.sort_by(|a, b| newest_first(a.0, b.0));
+    let ids = |of: &[&Snapshot]| of.iter().map(|s| s.id.clone()).collect::<Vec<String>>();
+    damaged.reverse();
+    Selection {
+        forget: ids(&forget),
+        copies: copies
+            .iter()
+            .map(|(copy, stands)| (copy.id.clone(), stands.id.clone()))
+            .collect(),
+        kept: kept
+            .into_iter()
+            .map(|(s, why)| (s.id.clone(), why))
+            .collect(),
+        inconsistent: ids(&inconsistent),
+        damaged: ids(&damaged),
+    }
 }
 
-/// KEPT sorted newest first by the time of each in GROUP.
-fn newest_kept_first(kept: &mut [(String, Vec<&'static str>)], group: &[&Snapshot]) {
-    kept.sort_by(|a, b| {
-        let t = |id: &str| {
-            group
-                .iter()
-                .find(|s| s.id == id)
-                .map(|s| (s.utc, s.id.clone()))
-        };
-        t(&b.0).cmp(&t(&a.0))
-    });
-}
+/// Snapshot IDs per `forget` call.
+pub(super) const FORGET_CHUNK: usize = 50;
 
 /// The last prune's time (seconds) the state records for `REPOSITORY_ID`;
 /// None when it records none, or one for another repository.

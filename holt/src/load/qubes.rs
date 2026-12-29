@@ -20,11 +20,24 @@ fn s(v: &Value, k: &str) -> Option<String> {
 pub const LOADER: &str = "EFI/qubes/grubx64.efi";
 pub const ENTRY: &str = "Qubes OS";
 
-/// The Qubes releases load restores: 4.3 and later.
+/// The Qubes releases load restores: 4.3 and later.  A piece of V that isn't
+/// a number, or isn't there, counts as 0.
 fn supported_version(v: &str) -> bool {
-    let mut it = v.split('.').map(|x| x.parse::<u64>().unwrap_or(0));
-    let (a, b) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
-    (a, b) >= (4, 3)
+    let mut numbers = v.split('.').map(|n| n.parse::<u64>().unwrap_or(0));
+    let major = numbers.next().unwrap_or(0);
+    let minor = numbers.next().unwrap_or(0);
+    (major, minor) >= (4, 3)
+}
+
+/// Whether one of the volume groups VGS is VG with the thin pool POOL.
+fn has_thin_pool(vgs: &[Value], vg: &str, pool: &str) -> bool {
+    vgs.iter()
+        .filter(|g| g.get_str("name") == Some(vg))
+        .flat_map(|g| g.arr_at(&["logical_volumes"]))
+        .any(|lv| {
+            lv.get_str("name") == Some(pool)
+                && lv.str_at(&["segments", "0", "type"]) == Some("thin-pool")
+        })
 }
 
 impl Builder<'_> {
@@ -33,65 +46,49 @@ impl Builder<'_> {
     }
 
     /// What load refuses on a Qubes source, whatever the stage: a release
-    /// before 4.3, Qubes's btrfs layout (its root on btrfs, or a
-    /// file-reflink pool), and a pool qubes.xml names that the dump's LVM
-    /// doesn't have.
+    /// before 4.3, one that boots by BIOS, Qubes's btrfs layout (its root on
+    /// btrfs, or a file-reflink pool), and a thin pool qubes.xml names that
+    /// the dump's LVM doesn't have.
     pub(crate) fn qubes_problems(&mut self) {
+        // autorewritten
         if !self.is_qubes() {
             return;
         }
-        let ver = self
-            .layout
-            .str_at(&["os", "version_id"])
-            .unwrap_or("")
-            .to_string();
-        if !supported_version(&ver) {
+        let layout = self.layout;
+
+        let version = layout.str_at(&["os", "version_id"]).unwrap_or_default();
+        if !supported_version(version) {
             self.problems.push(format!(
-                "Qubes OS {ver}: bko-holt load restores Qubes OS 4.3 and later only"
+                "Qubes OS {version}: bko-holt load restores Qubes OS 4.3 and later only"
             ));
         }
-        if !self.layout.uefi() {
+
+        if !layout.uefi() {
             self.problems.push("Qubes OS booting by BIOS: bko-holt load restores only a Qubes OS that boots by UEFI (GRUB 2, without shim); nothing here would make this one boot".into());
         }
-        let root_btrfs = self
-            .layout
+
+        let pools = layout.arr(&["storage", "qubes", "pools"]);
+        let btrfs_root = layout
             .arr(&["storage", "fstab"])
             .iter()
-            .any(|e| s(e, "file").as_deref() == Some("/") && mounts_btrfs(&self.layout.v, e));
-        let pools = self.layout.arr(&["storage", "qubes", "pools"]).to_vec();
-        if root_btrfs
-            || pools
-                .iter()
-                .any(|p| s(p, "driver").as_deref() == Some("file-reflink"))
-        {
+            .any(|line| line.get_str("file") == Some("/") && mounts_btrfs(&layout.v, line));
+        let reflink_pool = pools
+            .iter()
+            .any(|p| p.get_str("driver") == Some("file-reflink"));
+        if btrfs_root || reflink_pool {
             self.problems.push("Qubes OS on btrfs (the installer's btrfs layout, a file-reflink pool) isn't supported by bko-holt load; only its default LVM thin layout is".into());
         }
-        let vgs = self
-            .layout
-            .arr(&["storage", "lvm", "volume_groups"])
-            .to_vec();
-        for p in pools
-            .iter()
-            .filter(|p| s(p, "driver").as_deref() == Some("lvm_thin"))
-        {
-            let (vg, tp) = (
-                s(p, "volume_group").unwrap_or_default(),
-                s(p, "thin_pool").unwrap_or_default(),
-            );
-            let has = vgs.iter().any(|g| {
-                s(g, "name").as_deref() == Some(vg.as_str())
-                    && g.get("logical_volumes")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .any(|l| {
-                            s(l, "name").as_deref() == Some(tp.as_str())
-                                && l.at(&["segments", "0", "type"]).and_then(Value::as_str)
-                                    == Some("thin-pool")
-                        })
-            });
-            if !has {
-                self.problems.push(format!("Qubes OS: qubes.xml's pool {} is the thin pool {vg}/{tp}, which isn't in the dump", s(p, "name").unwrap_or_default()));
+
+        let vgs = layout.arr(&["storage", "lvm", "volume_groups"]);
+        for pool in pools {
+            if pool.get_str("driver") != Some("lvm_thin") {
+                continue;
+            }
+            let vg = pool.get_str("volume_group").unwrap_or_default();
+            let thin_pool = pool.get_str("thin_pool").unwrap_or_default();
+            if !has_thin_pool(vgs, vg, thin_pool) {
+                let name = pool.get_str("name").unwrap_or_default();
+                self.problems.push(format!("Qubes OS: qubes.xml's pool {name} is the thin pool {vg}/{thin_pool}, which isn't in the dump"));
             }
         }
     }

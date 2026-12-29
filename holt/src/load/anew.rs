@@ -1321,13 +1321,283 @@ mod tests {
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
 
+    /// What a file system whose label is NAME holds.
+    fn fs(name: &str) -> Vec<u8> {
+        let mut img = crate::probe::ext::sample::image(0, 0, 0, name);
+        img.truncate(8 << 10);
+        img
+    }
+
+    /// Where the data starts on `member`.
+    const DATA: usize = 16 << 10;
+
+    /// The only member of a mirror that holds `fs` NAME.  (What is behind
+    /// that on it isn't the array's.)
+    fn member(name: &str) -> Vec<u8> {
+        use crate::probe::md::sample;
+        let mut img = sample::v1(DATA, 4096, "deb13:0", 1, 0, 0);
+        sample::v1_of(&mut img, 4096, 17, &[0]);
+        let inside = fs(name);
+        for (at, len) in [(80, inside.len()), (128, DATA)] {
+            img[4096 + at..][..8].copy_from_slice(&(len as u64 / 512).to_le_bytes());
+        }
+        [img, inside, vec![7; 512]].concat()
+    }
+
+    /// The SHA-256 a mark has for `fs` NAME, or ("md:NAME") for `member` NAME.
+    fn sha(name: &str) -> String {
+        let bytes = match name.strip_prefix("md:") {
+            Some(name) => member(name).split_off(DATA),
+            None => fs(name),
+        };
+        crate::bytes::sha256_hex(&bytes)
+    }
+
+    /// TEXT's lines, sorted, a name for each SHA-256 (`sha`).
+    fn named(text: &str) -> Vec<String> {
+        // autorewritten
+        let mut text = text.to_string();
+        for name in ["a", "b", "c"] {
+            for name in [name.to_string(), format!("md:{name}")] {
+                text = text.replace(&sha(&name), &name);
+            }
+        }
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        lines.sort();
+        lines
+    }
+
+    const FORMAT: &[Stage] = &[Stage::Format];
+    const ASSEMBLE: &[Stage] = &[Stage::Assemble];
+    const TARGET: &str = "/mnt/bko-target";
+
+    /// A run onto vdb, which has its partitions: /boot is on vdb1, / in the
+    /// array md127, which assemble makes on vdb3.  What vdb2 and the disk
+    /// itself hold is the partition stage's alone.
+    struct Run {
+        t: Tree,
+        s: Sys,
+        lay: Layout,
+        m: Mapping,
+        sy: System,
+        b: Built,
+    }
+
+    impl Run {
+        fn new(name: &str) -> Self {
+            // autorewritten
+            let content = crate::probe::probe_all(&crate::bytes::MemSource(member("a")));
+            let mut v = crate::json::parse(&crate::load::layout::sample::bios_mbr()).unwrap();
+            crate::load::layout::for_each_device_mut(&mut v, |d| {
+                if d.get_str("name") == Some("vda3") {
+                    d.put("content", content[0].to_json());
+                }
+            });
+            let array =
+                r#"[{"name": "md0", "md": {"members": [{"device": "vda3", "slot": "0"}]}}]"#;
+            let array = crate::json::parse(array).unwrap();
+            v.at_mut(&["storage"]).unwrap().put("md_arrays", array);
+            let step = |argv: &[&str]| Cmd {
+                on: vec!["vda".into()],
+                ..Cmd::new(argv)
+            };
+            let lay = Layout::from_json(v).unwrap();
+            let m = Mapping {
+                pairs: vec![("vda".into(), "vdb".into())],
+                ..Mapping::default()
+            };
+            let t = Tree::new(name);
+            t.file("/dev/vdb", vec![0; 512]);
+            Self {
+                s: Sys::new(t.root(), Box::new(FakeRunner::default()), true),
+                t,
+                sy: System {
+                    disks: vec![disk("vdb", &["vdb1", "vdb2", "vdb3"])],
+                    mounts: Vec::new(),
+                    pools: Vec::new(),
+                    pvs: Vec::new(),
+                    devs: Vec::new(),
+                    swaps: Vec::new(),
+                },
+                b: Built {
+                    stages: vec![
+                        (
+                            Stage::Assemble,
+                            vec![step(&["mdadm", "--create", "/dev/md127", "/dev/vdb3"])],
+                        ),
+                        (
+                            Stage::Format,
+                            vec![
+                                step(&["mke2fs", "/dev/vdb1"]),
+                                step(&["mke2fs", "/dev/md127"]),
+                            ],
+                        ),
+                    ],
+                    filesystems: ["/dev/vdb1", "/dev/md127"]
+                        .map(|node| (node.into(), "ext2".into(), None))
+                        .into(),
+                    made: Vec::new(),
+                    datasets: Vec::new(),
+                    md_left_out: Vec::new(),
+                    ..crate::load::commands::build(&lay, &opts(&[]), &m)
+                },
+                lay,
+                m,
+            }
+        }
+
+        /// NODE holds `fs` or `member` NAME, or ("") isn't there.
+        fn put(&self, node: &str, name: &str) {
+            match name.strip_prefix("md:") {
+                _ if name.is_empty() => _ = std::fs::remove_file(self.t.p(node)),
+                Some(name) => _ = self.t.file(node, member(name)),
+                None => _ = self.t.file(node, fs(name)),
+            }
+        }
+
+        /// So vdb1, vdb2, vdb3 and md127.
+        fn there(&self, names: [&str; 4]) {
+            let nodes = ["/dev/vdb1", "/dev/vdb2", "/dev/vdb3", "/dev/md127"];
+            for (node, name) in nodes.into_iter().zip(names) {
+                self.put(node, name);
+            }
+        }
+
+        /// vdb's mark says SAYS.
+        fn mark(&self, says: &str) {
+            for (path, text) in status::disk_marks(LEFT, says, &self.m, &self.sy, &self.s) {
+                self.t.file(&path, text);
+            }
+        }
+
+        /// So these lines, each content by its name (`sha`).
+        fn marked(&self, lines: &[&str]) {
+            let line = |l: &&str| match l.split_once(' ') {
+                Some((kind, name)) => format!("{kind} {}\n", sha(name)),
+                None => format!("{l}\n"),
+            };
+            self.mark(&lines.iter().map(line).collect::<String>());
+        }
+
+        /// Stage S began and didn't end.
+        fn unfinished(&self, s: Stage) {
+            let text = status::restore_mark_text(&self.lay, &self.m);
+            self.t.file(&status::unfinished_marker(s), text);
+        }
+
+        /// The dump, where KEY of what vda3 held is IS, or isn't there.
+        fn dump_with(&self, key: &str, is: Option<&Value>) -> Layout {
+            // autorewritten
+            let mut v = self.lay.v.clone();
+            crate::load::layout::for_each_device_mut(&mut v, |d| {
+                let of_vda3 = d.get_str("name") == Some("vda3");
+                if let Some(Value::Obj(c)) = d.get_mut("content").filter(|_| of_vda3) {
+                    c.retain(|(k, _)| k != key);
+                    c.extend(is.map(|is| (key.to_string(), is.clone())));
+                }
+            });
+            Layout::from_json(v).unwrap()
+        }
+
+        fn before(&self) -> Before {
+            Before::look(&self.lay, &self.m, &self.sy, &self.b, &self.s)
+        }
+
+        fn after(&self, was: &Before, s: Stage, ended: bool) -> Vec<String> {
+            named(&was.after(s, ended, &self.lay, &self.m, &self.sy, &self.b, &self.s))
+        }
+
+        fn older(&self) -> Option<String> {
+            older(&self.lay, &self.m, &self.sy, &self.b, &self.s)
+        }
+
+        /// `problems`, with ARGS, of a run that makes REMAKING anew (none: one
+        /// whose partition stage runs).
+        fn refused(&self, remaking: &[Stage], args: &[&str]) -> Vec<Problem> {
+            let would = WouldRun {
+                partition: remaking.is_empty(),
+                remaking: remaking.to_vec(),
+                ..WouldRun::default()
+            };
+            let o = opts(args);
+            problems(&self.lay, &o, &self.sy, &self.s, &self.m, &self.b, &would)
+        }
+
+        /// Stage S is refused for WHAT, and the refusal says `GO_ON`: the marks
+        /// say MARKS, a stage is UNFINISHED, and that is THERE on vdb1, vdb3
+        /// and md127 ("0": nothing is on it).
+        fn goes_on(
+            &self,
+            s: Stage,
+            what: &str,
+            marks: &[&str],
+            unfinished: Option<Stage>,
+            there: [&str; 3],
+            go_on: &str,
+        ) {
+            // autorewritten
+            self.marked(marks);
+            let [boot, member, root] = there;
+            self.there([boot, "", member, root.trim_matches('0')]);
+            if root == "0" {
+                self.t.file("/dev/md127", [0; 4096]);
+            }
+            for s in [Stage::Assemble, Stage::Format] {
+                let _ = std::fs::remove_file(self.t.p(&status::unfinished_marker(s)));
+            }
+            if let Some(s) = unfinished {
+                self.unfinished(s);
+            }
+            let stage = s.name();
+            let want = format!(
+                r#"{{"code":"remake_after_restore","text":"vda -> /dev/vdb: {stage} would make {what} anew, and as far as load can tell a restore may be in it; {go_on}; to start again, run --only partition with --erase /dev/vdb, which wipes it first","disk":"vda","target":"vdb","stage":"{stage}"}}"#
+            );
+            let all = self.refused(&[s], &[]);
+            let all: Vec<String> = all.iter().map(|p| p.to_json().compact()).collect();
+            assert_eq!(all, [want], "{marks:?} {there:?}");
+        }
+    }
+
+    fn disk(name: &str, parts: &[&str]) -> target::TargetDisk {
+        // autorewritten
+        let dev = |name: &str| crate::blockdev::BlockDev {
+            name: name.into(),
+            size_bytes: 1 << 34,
+            ..Default::default()
+        };
+        target::TargetDisk {
+            b: dev(name),
+            parts: parts.iter().map(|p| dev(p)).collect(),
+            table: None,
+            signatures: Vec::new(),
+            uuids: Vec::new(),
+            in_use: Vec::new(),
+            hard_use: Vec::new(),
+            boot_medium: false,
+            holds_root: false,
+            use_unknown: None,
+            unread: None,
+            mounted: Vec::new(),
+        }
+    }
+
+    fn opts(args: &[&str]) -> Options {
+        let all = [&["l.json", "--map", "vda=vdb"], args].concat();
+        let all: Vec<String> = all.into_iter().map(String::from).collect();
+        match crate::load::parse_args(&all).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            crate::load::Parsed::Help => unreachable!(),
+        }
+    }
+
     /// Blank space and swap are nothing; OpenBSD's softraid metadata, which
     /// no probe knows, is something.
     #[test]
     fn what_is_on_a_node() {
+        // autorewritten
         let t = Tree::new("load-anew-found");
         let mut chunk = vec![0u8; 64 << 10];
-        let at = crate::other::softraid::META_OFFSET as usize;
+        let at = usize::try_from(crate::other::softraid::META_OFFSET).unwrap();
         chunk[at..at + 8].copy_from_slice(b"marcCRAM");
         t.file("/dev/rsd1a", chunk)
             .file("/dev/vdb1", vec![0u8; 64 << 10])
@@ -1345,6 +1615,7 @@ mod tests {
     /// array that is on and on that one's members, and in an array of stripes.
     #[test]
     fn where_the_volumes_are_in_a_container() {
+        // autorewritten
         // In MiB, and so many.
         let at = |guest: &str, dev: &str| {
             let file = format!(
@@ -1386,6 +1657,7 @@ mod tests {
     /// tells where a volume is whose group is in another's volume.
     #[test]
     fn where_things_are_in_a_container_in_another() {
+        // autorewritten
         use crate::load::layout::sample;
         let at = |l: &str| {
             let v = crate::json::parse(l).unwrap();
@@ -1414,6 +1686,13 @@ mod tests {
         let l = sample::fittable_lvm(false);
         let ends = |head| [(1, head), (13008, 1), (13009, head), (13520, 1)];
         assert_eq!(at(&l).unwrap(), ends(8));
+        // (A group on what the dump can't name may be in any partition that
+        // it doesn't know.)
+        let on = r#"["ALLOCATABLE"], "device": "vda3""#;
+        let nowhere = l.replacen(on, r#"["ALLOCATABLE"]"#, 1);
+        assert_eq!(at(&nowhere), Some(Vec::new()));
+        let nowhere = Layout::from_json(crate::json::parse(&nowhere).unwrap()).unwrap();
+        assert_eq!(mib(&nowhere, "").unwrap(), ends(8));
         let crypt = r#""name": "dm-9", "slaves": ["dm-0"]"#;
         let l = with(&holds(&l, "dm-0", luks), "dm_devices", crypt);
         assert_eq!(at(&l).unwrap(), ends(24));
@@ -1432,6 +1711,7 @@ mod tests {
     /// ubuntu26-raid's layout, once CHANGE has changed what the members of
     /// its array hold, vda2 to vdd2.
     fn array_of_four(mut change: impl FnMut(usize, &mut Value)) -> Layout {
+        // autorewritten
         // (Built in: the root tests run in a guest that has no corpus.)
         let file = include_str!("../../tests/corpus/ubuntu26-raid/src.json");
         let mut v = crate::json::parse(file).unwrap();
@@ -1452,6 +1732,7 @@ mod tests {
     /// isn't in stripes, nor in a raid0 where its smallest member has ended.
     #[test]
     fn where_the_volumes_are_in_an_array_of_stripes() {
+        // autorewritten
         let half = 512 << 10;
         // The volumes are from 1 MiB on and from 2049 on, up to 30697: the
         // rows of these, with as many chunks of data in each, and so many.
@@ -1493,6 +1774,7 @@ mod tests {
     #[test]
     #[ignore = "root only: loop devices and mdadm"]
     fn a_real_array_has_its_parts_there() {
+        // autorewritten
         let sh = |a: &str| {
             let o = std::process::Command::new("sh").args(["-c", a]).output();
             let o = o.unwrap();
@@ -1525,7 +1807,7 @@ mod tests {
                 "mdadm --create {node} --run --assume-clean --metadata=1.2 --bitmap=none --chunk=64K --raid-devices=4 --level={how} {}",
                 all.join(" ")
             ));
-            let dev = |i: usize| FileSource::open_direct(std::path::Path::new(all[i])).unwrap();
+            let dev = |i: usize| FileSource::open_direct(Path::new(all[i])).unwrap();
             let lay = array_of_four(|i, c| *c = crate::probe::probe_all(&dev(i))[0].to_json());
             let size: u64 = sh(&format!("blockdev --getsize64 {node}"))
                 .trim()
@@ -1542,7 +1824,7 @@ mod tests {
                         .map(|(i, m)| {
                             let (from, part) =
                                 below(&lay, "md0", m, (at * 512, len * 512)).unwrap();
-                            assert!(part <= len * 512 + (4 * 64 << 10), "{how}");
+                            assert!(part <= len * 512 + ((4 * 64) << 10), "{how}");
                             sha_of(&dev(i), &[(from, part)]).unwrap()
                         })
                         .collect::<Vec<_>>()
@@ -1563,6 +1845,7 @@ mod tests {
     /// past the first 8 MiB.
     #[test]
     fn the_first_use_shows_further_in() {
+        // autorewritten
         use crate::bytes::MemSource;
         let sha = |img: &[u8]| held_by(&MemSource(img.to_vec()), &[]).unwrap().2.unwrap();
         let mut f2fs = crate::probe::f2fs::sample::image("", 0);
@@ -1591,6 +1874,7 @@ mod tests {
 
     #[test]
     fn a_command_names_a_node() {
+        // autorewritten
         for (w, node, want) in [
             (&["mke2fs", "/dev/vdb1"][..], "/dev/vdb1", true),
             (&["mke2fs", "/dev/vdb12"], "/dev/vdb1", false),
@@ -1603,9 +1887,906 @@ mod tests {
             ),
             (&["mount", "/dev/mapper/a-b"], "/dev/mapper/a", false),
             (&["newfs", "/dev/rsd1a"], "/dev/sd1a", true),
+            (&["mount", "/mnt/dev/vdb1"], "/dev/vdb1", true),
+            (&["mount", "/dev/vdb1\u{e9}"], "/dev/vdb1", false),
+            (&["cp", "/dev/vdb1.x", "/dev/vdb1_x"], "/dev/vdb1", false),
             (&["true", ""], "", false),
         ] {
             assert_eq!(names_node(&Cmd::new(w), node), want, "{w:?} {node}");
+        }
+    }
+
+    /// Only a mark that is surely the disk's own says that a stage is due or
+    /// how the tree came about; a content counts from any.
+    #[test]
+    fn what_the_marks_say() {
+        // autorewritten
+        let mut r = Run::new("load-anew-marks");
+        let flags = |r: &Run| {
+            let l = left(&r.m, &r.sy, &r.s);
+            [l.here, l.due, l.booted, here(&r.m, &r.sy, &r.s)]
+        };
+        assert_eq!(flags(&r), [false; 4]);
+        let was = r.before();
+        assert_eq!(
+            was.after(Stage::Assemble, false, &r.lay, &r.m, &r.sy, &r.b, &r.s),
+            ""
+        );
+
+        let contents = ["begun md:a", "held md:b", "made a", "made c", "older b"];
+        r.marked(&[&["by-hand", "due", "booted"], &contents[..]].concat());
+        assert_eq!(flags(&r), [true; 4]);
+        let text = r.before();
+        let text = text.after(Stage::Assemble, false, &r.lay, &r.m, &r.sy, &r.b, &r.s);
+        let mut made = [sha("a"), sha("c")];
+        made.sort();
+        let want = [
+            "due".into(),
+            "by-hand".into(),
+            "booted".into(),
+            format!("older {}", sha("b")),
+            format!("made {}", made[0]),
+            format!("made {}", made[1]),
+            format!("begun {}", sha("md:a")),
+            format!("held {}", sha("md:b")),
+        ];
+        assert_eq!(text, want.map(|l: String| l + "\n").concat());
+
+        // Lines that are no mark of ours, and what isn't trimmed.
+        let a = sha("a");
+        r.mark(&format!("due {a}\nnewer {a}\nDue\n due\nmade  {a}\n"));
+        assert_eq!(flags(&r), [true, false, false, true]);
+        r.put("/dev/vdb1", "a");
+        assert_eq!(r.refused(FORMAT, &[]).len(), 1);
+
+        // Another disk has the same serial.
+        r.sy.disks.push(disk("vdc", &[]));
+        for d in ["vdb", "vdc"] {
+            r.t.file(&format!("/sys/block/{d}/serial"), "S\n");
+        }
+        r.marked(&["due", "booted", "made a"]);
+        assert_eq!(flags(&r), [false, false, false, true]);
+        assert_eq!(r.refused(FORMAT, &[]).len(), 0);
+    }
+
+    /// A node is assemble's if a step of that names it, else format's if it is
+    /// a file system's, else the partition stage's, and so is one the source
+    /// hasn't; md127 isn't on the disk.
+    #[test]
+    fn whose_the_places_are() {
+        // autorewritten
+        let mut r = Run::new("load-anew-places");
+        r.sy.disks = vec![disk("vdb", &["vdb1", "vdb3", "vdb4"])];
+        let places = on_the_disks(&r.lay, &r.m, &r.sy, &r.b);
+        let want = [
+            (Stage::Partition, "/dev/vdb"),
+            (Stage::Partition, "/dev/vdb2"),
+            (Stage::Assemble, "/dev/vdb3"),
+            (Stage::Partition, "/dev/vdb4"),
+            (Stage::Format, "/dev/vdb1"),
+        ];
+        assert_eq!(places, want.map(|(s, node)| (s, node.to_string())));
+    }
+
+    /// What the marks say after a stage, by what they said before it, and what
+    /// was on vdb1, vdb2, vdb3 and md127 before and after it.
+    #[test]
+    fn what_a_stage_leaves() {
+        // autorewritten
+        use Stage::{Assemble, Format, Partition};
+        const NONE: [&str; 4] = ["", "", "", ""];
+        let r = Run::new("load-anew-stages");
+        // (ENDED, or it stopped.)
+        for (marks, was, s, ended, is, want) in [
+            // Whoever's it was, partition had the leave to wipe it.
+            (
+                &["by-hand", "booted", "made a", "held md:b"][..],
+                ["a", "", "md:a", ""],
+                Partition,
+                true,
+                ["", "c", "", ""],
+                &["due", "older a", "older c", "older md:a"][..],
+            ),
+            // The array gives back what it held, and so do its members.
+            (
+                &["due", "older b", "older md:b"],
+                ["", "", "md:b", ""],
+                Assemble,
+                true,
+                ["", "", "md:b", "b"],
+                &["due", "older b", "older md:b"],
+            ),
+            (
+                &["due"],
+                NONE,
+                Assemble,
+                true,
+                ["c", "a", "md:b", ""],
+                &["due", "held md:b", "older b", "older c"],
+            ),
+            (
+                &["due", "begun a"],
+                NONE,
+                Assemble,
+                false,
+                ["", "", "md:b", ""],
+                &["begun a", "begun md:b", "due", "held md:b", "older b"],
+            ),
+            (
+                &["made a"],
+                NONE,
+                Assemble,
+                true,
+                ["a", "", "", "b"],
+                &["made a", "older b"],
+            ),
+            // (What is no array's member isn't held.)
+            (&[], NONE, Assemble, false, ["", "", "a", ""], &["begun a"]),
+            // Somebody may have used what it began over.
+            (
+                &[],
+                ["a", "", "", ""],
+                Assemble,
+                false,
+                ["a", "", "md:b", "c"],
+                &["begun md:b", "held md:b"],
+            ),
+            // (But a partition that no later stage makes says nothing of that.)
+            (
+                &[],
+                ["", "a", "", ""],
+                Assemble,
+                true,
+                ["", "a", "", "c"],
+                &["older c"],
+            ),
+            // What was there may hold a restore until format has ended.
+            (
+                &["due", "older b", "begun md:b"],
+                ["a", "", "md:b", "b"],
+                Format,
+                false,
+                ["a", "", "md:b", "c"],
+                &["due", "made c", "older b"],
+            ),
+            (
+                &["due", "older b", "begun md:b"],
+                ["a", "", "md:b", "b"],
+                Format,
+                true,
+                ["a", "c", "md:b", "b"],
+                &["made a", "made b", "made c"],
+            ),
+            (
+                &[],
+                ["", "a", "", ""],
+                Format,
+                true,
+                ["", "a", "md:b", "c"],
+                &["made c"],
+            ),
+        ] {
+            r.marked(marks);
+            r.there(was);
+            let before = r.before();
+            r.there(is);
+            let about = format!("{marks:?} {was:?} {s:?} {ended} {is:?}");
+            assert_eq!(r.after(&before, s, ended), want, "{about}");
+        }
+    }
+
+    /// The members of an array that was open aren't held, whatever they say:
+    /// it wasn't made anew.
+    #[test]
+    fn an_open_arrays_members_are_whole() {
+        // autorewritten
+        let mut r = Run::new("load-anew-open");
+        r.b.made = vec![("md0".into(), "/dev/md127".into())];
+        for (md, want) in [("a", &["older c"][..]), ("", &["held md:c", "older c"])] {
+            r.there(["", "", "", md]);
+            r.marked(&["older a"]);
+            let before = r.before();
+            assert!(before.agreed.is_empty());
+            r.there(["", "", "md:c", "c"]);
+            let mut want = want.to_vec();
+            want.push("older a");
+            want.sort_unstable();
+            assert_eq!(r.after(&before, Stage::Assemble, true), want, "{md}");
+        }
+    }
+
+    /// Not begun, so refused later: an array on which load can't tell where the
+    /// volumes are.
+    #[test]
+    fn a_volume_nobody_can_place_is_not_begun() {
+        let mut r = Run::new("load-anew-unplaced");
+        r.lay = r.dump_with("level", Some(&"linear".into()));
+        let before = r.before();
+        r.put("/dev/vdb3", "md:a");
+        let left = r.after(&before, Stage::Assemble, false);
+        assert_eq!(left, ["held md:a", "older a"]);
+    }
+
+    /// As a stage begins; and whether one that stopped changed anything, what
+    /// can't be read counting as changed.
+    #[test]
+    fn what_was_there_as_a_stage_begins() {
+        // autorewritten
+        let r = Run::new("load-anew-begins");
+        r.marked(&["due", "booted", "begun md:a", "held md:b", "made c"]);
+        r.there(["a", "", "md:a", ""]);
+        let was = r.before();
+        assert_eq!(was.agreed, BTreeSet::from(["vda3".to_string()]));
+        let begins = |s| named(&was.begins(s));
+        assert_eq!(begins(Stage::Partition), ["due", "older a", "older md:a"]);
+        for s in [Stage::Assemble, Stage::Format] {
+            assert_eq!(begins(s), ["booted", "due", "held md:b", "made c"]);
+        }
+        let still = |was: &Before| was.still(&r.lay, &r.m, &r.sy, &r.b, &r.s);
+        for (there, want) in [
+            (["a", "", "md:a", ""], true),
+            (["b", "", "md:a", ""], false),
+            (["", "", "md:a", ""], false),
+            (["", "a", "md:a", ""], false),
+            (["a", "", "md:a", "c"], false),
+        ] {
+            r.there(there);
+            assert_eq!(still(&was), want, "{there:?}");
+        }
+        r.there(["", "", "", ""]);
+        assert!(still(&r.before()));
+        r.t.symlink("/dev/vdb1", "/nowhere");
+        assert!(!still(&r.before()));
+    }
+
+    /// What an earlier attempt made of load's own content is load's own still
+    /// once that attempt is undone, but nobody else's is.
+    #[test]
+    fn what_undoing_an_assemble_changed() {
+        // autorewritten
+        let r = Run::new("load-anew-undone");
+        for (marks, want) in [
+            (&["older md:a"][..], &["begun md:b", "older md:a"][..]),
+            (&[], &[]),
+        ] {
+            r.marked(marks);
+            r.there(["", "", "md:a", ""]);
+            let was = r.before();
+            r.there(["", "", "md:b", ""]);
+            let was = was.undone(&r.lay, &r.m, &r.sy, &r.b, &r.s);
+            assert_eq!(r.after(&was, Stage::Assemble, false), want);
+        }
+    }
+
+    /// The refusal of a run that would wipe the target: for what the marks
+    /// don't know, but not where the target is named, blank, refused already
+    /// or can't be read.
+    #[test]
+    fn what_partition_may_not_wipe() {
+        // autorewritten
+        let mut r = Run::new("load-anew-wipe");
+        r.there(["", "a", "md:b", ""]);
+        let all = |r: &Run, args: &[&str]| -> Vec<String> {
+            let all = r.refused(&[], args).into_iter();
+            all.map(|p| p.to_json().compact()).collect()
+        };
+        let want = r#"{"code":"erase_required","text":"vda -> /dev/vdb: as far as load can tell, a restore may be in /dev/vdb2 (ext2); give --erase /dev/vdb to wipe it","disk":"vda","target":"vdb","ours":false,"same_identity":false}"#;
+        assert_eq!(all(&r, &[]), [want]);
+        r.marked(&["made a"]);
+        let of_member = want.replace("vdb2 (ext2)", "vdb3 (linux_raid_member)");
+        assert_eq!(all(&r, &[]), [of_member]);
+        r.marked(&["made a", "older md:b"]);
+        assert_eq!(all(&r, &[]).len(), 0);
+        r.marked(&[]);
+        assert_eq!(all(&r, &["--erase", "/dev/vdb"]).len(), 0);
+        for (code, tgt, want) in [
+            (ProblemCode::NotBlank, "vdb", 0),
+            (ProblemCode::Held, "vdb", 0),
+            (ProblemCode::InUse, "vdb", 0),
+            (ProblemCode::UseUnknown, "vdb", 0),
+            (ProblemCode::ReadOnly, "vdb", 1),
+            (ProblemCode::Held, "vdc", 1),
+        ] {
+            r.m.problems = [Problem::new(code, "").with("target", tgt)]
+                .into_iter()
+                .collect();
+            assert_eq!(all(&r, &[]).len(), want, "{code:?} {tgt}");
+        }
+        r.m.problems = crate::load::codes::Problems::default();
+        r.s = Sys::new(r.t.root(), Box::new(FakeRunner::default()), false);
+        assert_eq!(all(&r, &[]).len(), 0);
+        r.s = Sys::new(r.t.root(), Box::new(FakeRunner::default()), true);
+        r.sy.disks = vec![disk("vdb", &[])];
+        assert_eq!(all(&r, &[]).len(), 0);
+    }
+
+    /// What the refusal of a format stage, over /boot, says of going on with
+    /// what is there (`Run::goes_on`).
+    #[test]
+    fn how_to_go_on_without_format() {
+        // autorewritten
+        let r = Run::new("load-anew-no-format");
+        for (marks, unfinished, there, go_on) in [
+            (
+                &[][..],
+                None,
+                ["a", "", "b"],
+                "to go on with it, run --only mount and the stages after it",
+            ),
+            (
+                &[],
+                None,
+                ["a", "", ""],
+                "to go on with it, run --only open, then --only mount and the stages after it",
+            ),
+            (
+                &["older b"],
+                Some(Stage::Format),
+                ["a", "", "b"],
+                "this session's format stage stopped or failed before its end, so there is no going on with it",
+            ),
+            (
+                &["older b"],
+                None,
+                ["a", "", "b"],
+                "what is on /dev/md127 is older than this session's partition stage, so there is no going on with it",
+            ),
+            (
+                &[],
+                None,
+                ["a", "", "0"],
+                "there is no file system on /dev/md127, so there is no going on with it",
+            ),
+        ] {
+            r.goes_on(
+                Stage::Format,
+                "/dev/vdb1 (ext2)",
+                marks,
+                unfinished,
+                there,
+                go_on,
+            );
+        }
+    }
+
+    /// So of an assemble stage, over the array's member.
+    #[test]
+    fn how_to_go_on_without_assemble() {
+        // autorewritten
+        let r = Run::new("load-anew-no-assemble");
+        let member = "/dev/vdb3 (linux_raid_member)";
+        for (marks, unfinished, there, go_on) in [
+            (
+                &["due", "held md:a"][..],
+                None,
+                ["", "md:a", ""],
+                "to go on with it, run --only open, then --only format and the stages after it",
+            ),
+            (
+                &["due", "held md:a", "made c"],
+                None,
+                ["", "md:a", ""],
+                "to go on with it, run --only open, then --only mount and the stages after it",
+            ),
+            (
+                &["held md:a"],
+                None,
+                ["", "md:a", ""],
+                "to go on with it, run --only open, then --only mount and the stages after it",
+            ),
+            (
+                &["held md:a"],
+                None,
+                ["", "md:a", "a"],
+                "what is on /dev/md127 is older than this session's partition stage; to go on, run --only open, then --only format and the stages after it",
+            ),
+            (
+                &["held md:a"],
+                Some(Stage::Format),
+                ["", "md:a", "0"],
+                "this session's format stage stopped or failed before its end; to go on, run --only open, then --only format and the stages after it",
+            ),
+            // (No member was whole as that began.)
+            (
+                &[],
+                Some(Stage::Assemble),
+                ["", "md:a", ""],
+                "this session's assemble stage stopped or failed before its end, so there is no going on with it",
+            ),
+        ] {
+            r.goes_on(Stage::Assemble, member, marks, unfinished, there, go_on);
+        }
+    }
+
+    /// An array made again as it was isn't refused, nor is format before that
+    /// is there; but both are where its member isn't the dump's as it was, or
+    /// where the step doesn't keep what it holds.
+    #[test]
+    fn an_array_that_holds_what_it_held() {
+        // autorewritten
+        const BOTH: &[Stage] = &[Stage::Assemble, Stage::Format];
+        let mut r = Run::new("load-anew-again");
+        r.there(["b", "", "md:a", ""]);
+        let nodes = |r: &Run, of: &[Stage]| -> Vec<String> {
+            let all = r.refused(of, &[]).into_iter();
+            all.map(|p| p.split_whitespace().nth(6).unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(nodes(&r, ASSEMBLE).len(), 0);
+        assert_eq!(nodes(&r, BOTH).len(), 0);
+        assert_eq!(nodes(&r, FORMAT), ["/dev/vdb1"]);
+
+        // (What is in md127 tells nothing of what assemble is about.)
+        r.t.file("/dev/md127", [0; 4096]);
+        for (key, is) in [
+            ("uuid", Value::from("another")),
+            ("data_offset_bytes", Value::from(1u64 << 20)),
+            ("level", Value::from("raid10")),
+        ] {
+            let dump = r.dump_with(key, Some(&is));
+            let as_it_was = std::mem::replace(&mut r.lay, dump);
+            assert_eq!(nodes(&r, BOTH), ["/dev/vdb3"], "{key}");
+            assert!(r.refused(BOTH, &[])[0].contains("; to go on with it, run "));
+            r.lay = as_it_was;
+        }
+
+        // Assemble began with it whole, or not.
+        let marker = status::unfinished_marker(Stage::Assemble);
+        for (whole, want) in [(vec!["vda3".to_string()], 0), (Vec::new(), 1)] {
+            let began = status::AssembleBegan {
+                open: Vec::new(),
+                whole,
+            };
+            let text = status::assemble_unfinished_text(&r.lay, &r.m, &began);
+            r.t.file(&marker, text);
+            assert_eq!(nodes(&r, ASSEMBLE).len(), want);
+        }
+        std::fs::remove_file(r.t.p(&marker)).unwrap();
+
+        let luks = Cmd {
+            on: vec!["vda".into()],
+            ..Cmd::new(&["cryptsetup", "luksFormat", "/dev/vdb3"])
+        };
+        r.b.stages[0].1.push(luks);
+        assert_eq!(nodes(&r, BOTH), ["/dev/vdb3"]);
+        r.b.stages[0].1.pop();
+        r.b.md_left_out = vec!["vda3".into()];
+        assert_eq!(nodes(&r, BOTH), ["/dev/vdb3"]);
+        // Assemble makes nothing.
+        r.b.stages[0].1.clear();
+        assert_eq!(nodes(&r, BOTH), ["/dev/vdb1"]);
+    }
+
+    /// A member of stripes is made again only in its place in the same ones; of
+    /// a mirror it may be any, but no spare.  What the dump doesn't say is no
+    /// difference.
+    #[test]
+    fn a_member_as_the_dump_has_it() {
+        // autorewritten
+        let mut r = Run::new("load-anew-member");
+        let slot = |lay: &Layout, slot: &str| {
+            let mut v = lay.v.clone();
+            let member = ["storage", "md_arrays", "0", "md", "members", "0"];
+            v.at_mut(&member).unwrap().put("slot", slot);
+            Layout::from_json(v).unwrap()
+        };
+        let made_again = |r: &Run| r.refused(ASSEMBLE, &[]).is_empty();
+        for (level, name, other_place) in [(1i32, "raid1", true), (5, "raid5", false)] {
+            let mut img = member("a");
+            img[4096 + 72..][..4].copy_from_slice(&level.to_le_bytes());
+            r.t.file("/dev/vdb3", &img);
+            let content = &crate::probe::probe_all(&crate::bytes::MemSource(img))[0].to_json();
+            assert_eq!(content.get_str("level"), Some(name));
+            for key in ["level", "raid_disks", "chunk_size", "layout"] {
+                r.lay = r.dump_with(key, content.get(key));
+            }
+            assert!(made_again(&r), "{name}");
+            let another = r.dump_with("chunk_size", Some(&4096u64.into()));
+            let unsaid = r.dump_with("chunk_size", None);
+            let dump = std::mem::replace(&mut r.lay, another);
+            assert_eq!(made_again(&r), other_place, "{name}: another chunk size");
+            r.lay = unsaid;
+            assert!(made_again(&r), "{name}: a chunk size nobody knows");
+            for (is, want) in [("1", other_place), ("spare", false)] {
+                r.lay = slot(&dump, is);
+                assert_eq!(made_again(&r), want, "{name} {is}");
+            }
+            r.lay = dump;
+        }
+    }
+
+    /// A place that no step tells the disk of may be on any; and what is on
+    /// another disk, under the name of a node to make, is no target's.
+    #[test]
+    fn which_disk_a_place_is_on() {
+        // autorewritten
+        let mut r = Run::new("load-anew-disk");
+        r.marked(&["held md:a"]);
+        r.there(["", "", "md:a", "b"]);
+        assert_eq!(r.older().as_deref(), Some("/dev/md127"));
+        for c in &mut r.b.stages[1].1 {
+            c.on = vec!["vdz".into()];
+        }
+        assert_eq!(r.older(), None);
+        assert_eq!(r.refused(FORMAT, &[]).len(), 0);
+        for c in &mut r.b.stages[1].1 {
+            c.on.clear();
+        }
+        assert_eq!(r.refused(FORMAT, &[]).len(), 1);
+        r.b.made = vec![("md0".into(), "/dev/md127".into())];
+        assert_eq!(r.refused(FORMAT, &[]).len(), 1);
+        r.sy.disks.push(disk("md127", &[]));
+        assert_eq!(r.refused(FORMAT, &[]).len(), 0);
+    }
+
+    /// What mount is refused for: a file system older than the partition
+    /// stage, by its content, or as the array it is on is held, wherever the
+    /// next read comes from; and a stage that didn't end.
+    #[test]
+    fn what_mount_waits_for() {
+        // autorewritten
+        let mut r = Run::new("load-anew-mount");
+        for (marks, there, want) in [
+            (&[][..], ["a", "", "md:a", "a"], None),
+            (&["older a"], ["b", "a", "md:a", ""], None),
+            (&["older a"], ["b", "a", "md:a", "a"], Some("/dev/md127")),
+            (&["held md:a"], ["b", "", "md:a", "c"], Some("/dev/md127")),
+            (&["held md:a"], ["b", "", "md:a", ""], None),
+            (&["held md:a"], ["b", "", "md:b", "c"], None),
+            (
+                &["held md:a", "older b"],
+                ["b", "", "md:a", "c"],
+                Some("/dev/vdb1"),
+            ),
+        ] {
+            r.marked(marks);
+            r.there(there);
+            assert_eq!(r.older().as_deref(), want, "{marks:?} {there:?}");
+        }
+        let text =
+            "what is on /dev/x is older than this session's partition stage: format makes it anew";
+        assert_eq!(
+            older_problem("/dev/x").to_json(),
+            Problem::new(ProblemCode::Other, text).to_json()
+        );
+
+        let o = opts(&[]);
+        let waits = |r: &Run| {
+            let p = unfinished_problem(&r.lay, &o, &r.sy, &r.s, &r.m, &r.b);
+            p.map(|(p, way)| (p.to_json().compact(), way))
+        };
+        let want = |stage: &str, then: &str, way: &str| {
+            let text = format!(
+                r#"{{"code":"other","text":"this session's {stage} stage stopped or failed before its end, and what it didn't come to may be missing; {then}"}}"#
+            );
+            Some((text, way.to_string()))
+        };
+        assert_eq!(waits(&r), None);
+        r.marked(&["made a", "made md:a"]);
+        r.there(["a", "", "md:a", "a"]);
+        r.unfinished(Stage::Format);
+        assert_eq!(unfinished(&r.lay, &r.m, &r.s), Some(Stage::Format));
+        let again = want("format", "run --only format again", "--only format");
+        assert_eq!(waits(&r), again);
+        r.put("/dev/md127", "");
+        let way = "--only open, then --only format";
+        assert_eq!(waits(&r), want("format", &format!("run {way} again"), way));
+        r.put("/dev/vdb1", "c");
+        let way = "--only partition with --erase /dev/vdb";
+        let then = format!("to start again, run {way}, which wipes it first");
+        assert_eq!(waits(&r), want("format", &then, way));
+        r.unfinished(Stage::Assemble);
+        assert_eq!(unfinished(&r.lay, &r.m, &r.s), Some(Stage::Assemble));
+        let again = want("assemble", "run --only assemble again", "--only assemble");
+        assert_eq!(waits(&r), again);
+        r.m.pairs[0].1 = "vdc".into();
+        assert_eq!(waits(&r), None);
+    }
+
+    /// On Haiku what is there as the partition stage left it is older without
+    /// a mark, until format begins.
+    #[test]
+    fn what_a_restart_leaves_is_older() {
+        // autorewritten
+        let r = Run::new("load-anew-restart");
+        r.there(["a", "", "", ""]);
+        let raw = format!("{}/raw", crate::other::haiku::dir_of("vdb"));
+        r.t.file(&raw, vec![1; 4096]);
+        let record = "partition 1 1 4\n";
+        r.t.file(&target::table_record("vdb"), record);
+        let heads = target::partition_heads(record, "vdb", 512, &r.s).unwrap();
+        let boot = crate::sys::BootId::parse(&"0".repeat(32)).unwrap();
+        let heads = [("vdb".to_string(), heads)];
+        let mark = status::restart_mark_text(&r.lay, &r.m, &boot, None, &heads);
+        r.t.file(&status::restart_marker(), mark);
+        assert_eq!(r.older().as_deref(), Some("/dev/vdb1"));
+        r.t.file(&status::format_began_marker(), "");
+        assert_eq!(r.older(), None);
+        std::fs::remove_file(r.t.p(&status::format_began_marker())).unwrap();
+        r.t.file(&raw, vec![2; 4096]);
+        assert_eq!(r.older(), None);
+    }
+
+    /// Which file under the target shows that somebody copied a backup there.
+    #[test]
+    fn a_file_that_load_didnt_copy() {
+        // autorewritten
+        const ROOT: (&str, &str) = ("/dev/md127", "");
+        let mut r = Run::new("load-anew-file");
+        r.b.datasets = vec!["pool/home".into()];
+        r.marked(&["made a"]);
+        r.t.symlink("/dev/mapper/root", "../md127");
+        r.put("/dev/md127", "a");
+        for (files, mounts, want) in [
+            (&["/etc/fstab"][..], &[ROOT][..], Some("/etc/fstab")),
+            (
+                &["/etc/fstab"],
+                &[("/dev/mapper/root", "")],
+                Some("/etc/fstab"),
+            ),
+            (&["/etc/fstab"], &[("pool/home", "")], Some("/etc/fstab")),
+            (&["/etc/fstab"], &[("/dev/vdc1", "")], None),
+            (&["/etc/fstab"], &[], None),
+            // mkfs' and mount's own, and what is empty.
+            (&["/.nilfs", "/.a/b", "/etc/empty"], &[ROOT], None),
+            (&["/etc/.pwd.lock"], &[ROOT], Some("/etc/.pwd.lock")),
+            (&["/etc/link"], &[ROOT], Some("/etc/link")),
+            (&["/a/b/c", "/a/z"], &[ROOT], Some("/a/z")),
+            // Another file system is mounted there, or beside the target.
+            (&["/boot/x"], &[ROOT, ("/dev/vdc1", "/boot")], None),
+            (
+                &["/boot/x"],
+                &[ROOT, ("/dev/vdb1", "/boot")],
+                Some("/boot/x"),
+            ),
+            (&["/x"], &[ROOT, ("/dev/vdc1", "")], None),
+            (&["-b/x"], &[("/dev/md127", "-b")], None),
+        ] {
+            for dir in [TARGET, "/mnt/bko-target-b"] {
+                let _ = std::fs::remove_dir_all(r.t.p(dir));
+            }
+            r.t.dir(TARGET);
+            for f in files {
+                let path = format!("{TARGET}{f}");
+                match f.rsplit('/').next() {
+                    Some("link") => _ = r.t.symlink(&path, "/nowhere"),
+                    Some("empty") => _ = r.t.file(&path, ""),
+                    _ => _ = r.t.file(&path, "x"),
+                }
+            }
+            // (Each is mounted on the one before.)
+            r.sy.mounts = (1u32..)
+                .zip(mounts)
+                .map(|(parent, (source, at))| crate::mounts::Mount {
+                    id: parent + 1,
+                    parent,
+                    source: (*source).into(),
+                    target: format!("{TARGET}{at}"),
+                    ..Default::default()
+                })
+                .collect();
+            let o = opts(&["--repo", "/srv/r", "--password-file", "/k/pw"]);
+            let all = copy_problems(&o, &r.sy, &r.s, &r.m, &r.b);
+            let want = want.map(|f| {
+                format!("vda -> /dev/vdb: {TARGET}{f} is there, and this session's load didn't copy it; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, go on with --only boot, then --only close; to start again, run --only partition with --erase /dev/vdb, which wipes it first")
+            });
+            let texts: Vec<&str> = all.iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                Vec::from_iter(want.as_deref()),
+                "{files:?} {mounts:?}"
+            );
+        }
+    }
+
+    /// The marks of a boot stage that ended over files copied by hand, and
+    /// what a copy after that is told.
+    #[test]
+    fn a_backup_copied_by_hand_stays() {
+        // autorewritten
+        let r = Run::new("load-anew-by-hand");
+        let settle = |s, found| settled(s, found, &r.m, &r.sy, &r.s);
+        // Load made nothing there.
+        assert_eq!(settle(Stage::Boot, true), []);
+        for (marks, s, found, want) in [
+            (&["due", "older a"][..], Stage::Mount, false, &[][..]),
+            (&["older a"], Stage::Close, true, &["by-hand"]),
+            (&["older a"], Stage::Boot, true, &["booted", "by-hand"]),
+            (&["by-hand"], Stage::Boot, false, &["booted", "by-hand"]),
+            (
+                &["by-hand", "booted"],
+                Stage::Close,
+                false,
+                &["booted", "by-hand"],
+            ),
+            (&["booted"], Stage::Close, false, &[]),
+        ] {
+            r.marked(marks);
+            let marks = settle(s, found);
+            assert_eq!(marks.len(), 1);
+            assert!(marks[0].1.starts_with("disk vdb "));
+            let lines: Vec<String> = named(&marks[0].1)
+                .into_iter()
+                .filter(|l| !l.starts_with("disk "))
+                .collect();
+            assert_eq!(lines, want, "{s:?} {found}");
+        }
+
+        let told = |args: &[&str]| -> Vec<String> {
+            let all = copy_problems(&opts(args), &r.sy, &r.s, &r.m, &r.b);
+            all.iter().map(|p| p.to_json().compact()).collect()
+        };
+        let repo = [
+            "--repo",
+            "/srv/r",
+            "--password-file",
+            "/k/pw",
+            "--snapshot",
+            "ab12",
+        ];
+        let want = |then: &str| {
+            format!(
+                r#"{{"code":"other_snapshot","text":"vda -> /dev/vdb: this session's load didn't copy the files that are there; a copy deletes nothing, so files of two backups might be there; if the backup was copied by hand, {then}; to start again, run --only partition with --erase /dev/vdb, which wipes it first","disk":"vda","target":"vdb","snapshot":null,"given":"ab12"}}"#
+            )
+        };
+        r.marked(&["by-hand"]);
+        let open = "go on with --only open, --only mount, --only boot, then --only close";
+        assert_eq!(told(&repo), [want(open)]);
+        assert_eq!(told(&[]).len(), 0);
+        r.marked(&["by-hand", "booted"]);
+        assert_eq!(told(&repo), [want("nothing is left to do")]);
+        // Load's own copy is there.
+        for (path, text) in status::disk_marks(status::COPIED, "snapshot ab12\n", &r.m, &r.sy, &r.s)
+        {
+            r.t.file(&path, text);
+        }
+        assert_eq!(told(&repo).len(), 0);
+        let marks = settle(Stage::Boot, true);
+        assert!(!marks[0].1.contains("by-hand") && !marks[0].1.contains("booted"));
+    }
+
+    /// A device that logs what is read of it, from which byte on and how much,
+    /// and whose read number FAILS (from 0) fails.
+    struct Logged {
+        bytes: Vec<u8>,
+        reads: std::cell::RefCell<Vec<(u64, usize)>>,
+        fails: Option<usize>,
+    }
+
+    impl ByteSource for Logged {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_at(&self, at: u64, len: usize) -> Vec<u8> {
+            // autorewritten
+            let mut reads = self.reads.borrow_mut();
+            reads.push((at, len));
+            if self.fails == Some(reads.len() - 1) {
+                return Vec::new();
+            }
+            let bytes = self
+                .bytes
+                .iter()
+                .skip(usize::try_from(at).unwrap())
+                .take(len);
+            bytes.copied().collect()
+        }
+    }
+
+    /// The parts are read in their order, a MiB at most at a time, as far as
+    /// the device goes; no hash of what can't all be read, or of nothing.
+    #[test]
+    fn what_is_hashed() {
+        // autorewritten
+        const MIB: usize = 1 << 20;
+        let dev = |fails| Logged {
+            bytes: (0..=250).cycle().take(2 * MIB + 9).collect(),
+            reads: std::cell::RefCell::default(),
+            fails,
+        };
+        let parts = [(7, u64::MAX), (3 << 20, 5), (1, 0), (2, 3)];
+        let whole = dev(None);
+        let hash = [&whole.bytes[7..], &whole.bytes[2..5]].concat();
+        let hash = crate::bytes::sha256_hex(&hash);
+        assert_eq!(sha_of(&whole, &parts), Some(hash));
+        let reads = [
+            (7, MIB),
+            (7 + MIB as u64, MIB),
+            (7 + 2 * MIB as u64, 2),
+            (2, 3),
+        ];
+        assert_eq!(*whole.reads.borrow(), reads);
+        for n in 0..reads.len() {
+            let d = dev(Some(n));
+            assert_eq!(sha_of(&d, &parts), None);
+            assert_eq!(*d.reads.borrow(), reads[..=n]);
+        }
+        assert_eq!(sha_of(&dev(None), &parts[1..3]), None);
+    }
+
+    /// Of a container its head from where its data starts, then the volumes
+    /// that aren't all in that; of a node that can't be opened only that
+    /// something is there.
+    #[test]
+    fn what_is_looked_at_of_a_container() {
+        // autorewritten
+        use crate::bytes::MemSource;
+        const KIB: u64 = 1 << 10;
+        SHORT_HEAD.set(Some(4 * KIB));
+        let mut luks =
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", "");
+        luks.resize(64 << 10, 5);
+        let from = DATA as u64;
+        for (img, from) in [(luks, 0), (member("a"), from)] {
+            let volumes = [
+                (from + 3 * KIB, 2 * KIB),
+                (from + KIB, 3 * KIB),
+                (from.saturating_sub(KIB), KIB),
+                (from + 6 * KIB, 1),
+            ];
+            let dev = MemSource(img);
+            let (_, _, sha) = held_by(&dev, &volumes).unwrap();
+            let mut parts = vec![(from, 4 * KIB), volumes[0], volumes[2], volumes[3]];
+            if from == 0 {
+                parts.remove(2);
+            }
+            assert!(sha.is_some());
+            assert_eq!(sha, sha_of(&dev, &parts), "{from}");
+        }
+        SHORT_HEAD.set(None);
+
+        let t = Tree::new("load-anew-unreadable");
+        t.symlink("/dev/vdb1", "/nowhere");
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(
+            found(&s, None, "/dev/vdb1", &[]).unwrap().kind,
+            "unreadable"
+        );
+    }
+
+    /// Where a part of what is on vda2 is there, by what the dump says vda2
+    /// holds.  None: load can't tell, or the numbers go too far.
+    #[test]
+    fn where_a_part_is_below() {
+        // autorewritten
+        let luks = |offset: &str| {
+            format!(
+                r#"{{"type": "crypto_LUKS", "data_offset_bytes": 3, "segments": {{"0": {{"offset": {offset}}}}}}}"#
+            )
+        };
+        let raid = |level: &str, more: &str| {
+            format!(
+                r#"{{"type": "linux_raid_member", "level": "{level}", "data_offset_bytes": 100, "raid_disks": 4, "layout": 258{more}}}"#
+            )
+        };
+        let chunk = r#", "chunk_size": 10"#;
+        let max = u64::MAX;
+        for (content, part, want) in [
+            ("null".to_string(), (5, 6), Some((5, 6))),
+            (luks(r#""0x10""#), (5, 6), Some((21, 6))),
+            (luks("16"), (5, 6), Some((21, 6))),
+            (luks("null"), (5, 6), Some((8, 6))),
+            (luks("16"), (max, 6), None),
+            (raid("raid1", ""), (5, 6), Some((105, 6))),
+            (raid("raid5", ""), (5, 6), None),
+            (raid("raid5", r#", "chunk_size": 0"#), (5, 6), None),
+            (raid("raid5", chunk), (29, 1), Some((100, 10))),
+            (raid("raid5", chunk), (29, 2), Some((100, 20))),
+            (raid("raid5", chunk), (30, 30), Some((110, 10))),
+            (raid("raid5", chunk), (0, 0), None),
+            (raid("raid5", chunk), (max, 1), None),
+            (raid("raid10", chunk), (20, 20), Some((110, 10))),
+            // (A member of it says no size.)
+            (raid("raid0", chunk), (0, 1), None),
+            (r#"{"type": "LVM2_member"}"#.into(), (5, 6), None),
+            ("{}".into(), (5, 6), None),
+        ] {
+            let lay = array_of_four(|i, c| {
+                if i == 0 {
+                    *c = crate::json::parse(&content).unwrap();
+                }
+            });
+            assert_eq!(below(&lay, "md0", "vda2", part), want, "{content} {part:?}");
         }
     }
 }

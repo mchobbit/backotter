@@ -188,7 +188,8 @@ fn open_at(dir: &File, name: &[u8], flags: c_int, mode: u32) -> io::Result<File>
 }
 
 /// The directory PATH, which the user named, for `open_dir_beneath`.  Not
-/// opened for real: in its place could be a device.
+/// opened for real: in its place could be a device.  (On musl std drops the
+/// `O_PATH`, and `O_DIRECTORY` alone keeps devices out.)
 ///
 /// # Errors
 ///
@@ -200,6 +201,9 @@ pub fn open_top(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+/// How both ways below open a directory: not for real, and not through a link.
+const DIR_ITSELF: c_int = O_PATH | O_DIRECTORY | O_NOFOLLOW;
+
 /// The directory REL below TOP, as an `O_PATH` descriptor.  No component is
 /// followed as a symbolic link; a mount on the way is crossed.  `openat2`
 /// where the kernel has it (5.6), else one `openat` with `O_NOFOLLOW` a
@@ -207,8 +211,8 @@ pub fn open_top(path: &Path) -> io::Result<File> {
 ///
 /// # Errors
 ///
-/// A component is missing, a link (`ELOOP`, or `ENOTDIR` without
-/// `openat2`), or not a directory.
+/// A component is missing, a link (`ELOOP` or `ENOTDIR`: that differs by
+/// where it is and by the way taken), or not a directory.
 pub fn open_dir_beneath(top: &File, rel: &[u8]) -> io::Result<File> {
     match open_dir_openat2(top, rel) {
         // EPERM: an old seccomp filter's answer to a call it doesn't know.
@@ -218,16 +222,16 @@ pub fn open_dir_beneath(top: &File, rel: &[u8]) -> io::Result<File> {
 }
 
 fn open_dir_openat2(top: &File, rel: &[u8]) -> io::Result<File> {
+    // autorewritten
     let path = c(if rel.is_empty() { b"." } else { rel })?;
     let how = OpenHow {
-        flags: (O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            .unsigned_abs()
-            .into(),
+        flags: (DIR_ITSELF | O_CLOEXEC).unsigned_abs().into(),
         mode: 0,
         resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
     };
     // SAFETY: PATH ends in a NUL, HOW is the kernel's struct open_how and
-    // its size is given; both outlive the call.
+    // its size is given; both outlive the call.  Every argument is 64 bits
+    // wide, as `syscall` takes them.
     let fd = unsafe {
         syscall(
             NR_OPENAT2,
@@ -241,12 +245,11 @@ fn open_dir_openat2(top: &File, rel: &[u8]) -> io::Result<File> {
 }
 
 fn open_dir_walk(top: &File, rel: &[u8]) -> io::Result<File> {
-    const DIR: c_int = O_PATH | O_DIRECTORY | O_NOFOLLOW;
-    let mut at = open_at(top, b"", DIR, 0)?;
-    for part in rel.split(|&b| b == b'/').filter(|p| !p.is_empty()) {
-        at = open_at(&at, part, DIR, 0)?; // `component` refuses ".."
+    let mut dir = open_at(top, b"", DIR_ITSELF, 0)?;
+    for name in rel.split(|&b| b == b'/').filter(|n| !n.is_empty()) {
+        dir = open_at(&dir, name, DIR_ITSELF, 0)?; // `component` refuses ".."
     }
-    Ok(at)
+    Ok(dir)
 }
 
 /// The object NAME in DIR itself, `O_PATH | O_NOFOLLOW`: for its metadata
@@ -274,24 +277,26 @@ pub fn reopen_dir(dir: &File) -> io::Result<File> {
 ///
 /// It isn't there, or isn't a regular file.
 pub fn open_read(dir: &File, name: &[u8]) -> io::Result<File> {
-    let regular = |f: &File| {
-        if f.metadata()?.is_file() {
-            Ok(())
-        } else {
-            Err(io::Error::other("not a regular file"))
-        }
-    };
+    // autorewritten
     // Looked at first: opening a device can do something to it.
-    regular(&open_path(dir, name)?)?;
+    only_regular(open_path(dir, name)?)?;
     let flags = O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
     // Reading would give a restored file another atime than the backup's.
-    // Only its owner and root may ask for that.
-    let f = match open_at(dir, name, flags | O_NOATIME, 0) {
-        Err(e) if e.raw_os_error() == Some(EPERM) => open_at(dir, name, flags, 0)?,
-        r => r?,
-    };
-    regular(&f)?;
-    Ok(f)
+    let file = match open_at(dir, name, flags | O_NOATIME, 0) {
+        // Only its owner and root may ask for that.
+        Err(e) if e.raw_os_error() == Some(EPERM) => open_at(dir, name, flags, 0),
+        r => r,
+    }?;
+    // And again: something else can have the name by now.
+    only_regular(file)
+}
+
+fn only_regular(file: File) -> io::Result<File> {
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::Error::other("not a regular file"))
+    }
 }
 
 /// A new file, 0600, `O_EXCL | O_NOFOLLOW`.

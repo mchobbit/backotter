@@ -732,18 +732,6 @@ pub fn shown(d: &Dev) -> String {
     s + ")"
 }
 
-/// The containers coverage judges when nothing is open on them: what is
-/// in one is in no backup unless it is opened (a LUKS volume, an md
-/// member, an LVM physical volume), and a restore makes it empty.
-const CONTAINERS: &[(&str, &str)] = &[
-    ("crypto_LUKS", "LUKS container"),
-    ("linux_raid_member", "md RAID member"),
-    ("LVM2_member", "LVM physical volume"),
-    ("geli", "GELI container"),
-    ("DM_verity_hash", "dm-verity hash tree"),
-    ("bcache", "bcache device"),
-];
-
 /// Whether A and B are two devices of one btrfs or bcachefs: the same type
 /// and file system UUID, more than one device in it, and each its own
 /// device in it.  A copy of a device (dd, an LVM snapshot, a mirrored ESP)
@@ -825,6 +813,18 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
 
 /// Why setup can't leave out what has no name (`way_out`).
 const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
+
+/// The containers coverage judges when nothing is open on them: what is
+/// in one is in no backup unless it is opened (a LUKS volume, an md
+/// member, an LVM physical volume), and a restore makes it empty.
+const CONTAINERS: &[(&str, &str)] = &[
+    ("crypto_LUKS", "LUKS container"),
+    ("linux_raid_member", "md RAID member"),
+    ("LVM2_member", "LVM physical volume"),
+    ("geli", "GELI container"),
+    ("DM_verity_hash", "dm-verity hash tree"),
+    ("bcache", "bcache device"),
+];
 
 /// Refuses D, which no backup would have, to R: WHY, and what puts it in one
 /// (TODO).
@@ -954,6 +954,53 @@ pub fn filesystems(
             r,
         );
     }
+}
+
+/// The path where mounted D is hidden: every mount of it is at a path
+/// where the tree has another file system (the running system's top
+/// mount there), and no tree entry is of D.  None when one is.
+fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
+    if entries
+        .iter()
+        .any(|e| e.device.as_deref() == Some(d.name.as_str()))
+    {
+        return None;
+    }
+    let other_fs = |e: &Entry| match e.device.as_deref() {
+        None => true,
+        Some(n) => {
+            n != d.name
+                && !devs
+                    .iter()
+                    .find(|x| x.name == n)
+                    .is_some_and(|x| same_fs_other_device(d, x))
+        }
+    };
+    let mut first = None;
+    for p in &d.mounted_at {
+        let top = entries.iter().find(|e| match &e.origin {
+            Origin::Live { from } => from == p,
+            _ => e.path == *p,
+        });
+        match top {
+            Some(e) if other_fs(e) => {
+                first.get_or_insert_with(|| p.clone());
+            }
+            // The dump's sources have one of two mounts whose paths differ
+            // only in bytes that aren't UTF-8.
+            None if !exact(p) => {
+                first.get_or_insert_with(|| p.clone());
+            }
+            // Nor has it one that a mount above its place hides.
+            None if d.hidden.contains(p) => {
+                first.get_or_insert_with(|| p.clone());
+            }
+            // A mount the tree has no entry at (an alias in another
+            // mount, the keystore the dump leaves out) or one of D's own.
+            _ => return None,
+        }
+    }
+    first
 }
 
 /// Every partition on the recorded disks with nothing bko-holt recognises
@@ -1091,53 +1138,6 @@ pub fn pools(
             },
         );
     }
-}
-
-/// The path where mounted D is hidden: every mount of it is at a path
-/// where the tree has another file system (the running system's top
-/// mount there), and no tree entry is of D.  None when one is.
-fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
-    if entries
-        .iter()
-        .any(|e| e.device.as_deref() == Some(d.name.as_str()))
-    {
-        return None;
-    }
-    let other_fs = |e: &Entry| match e.device.as_deref() {
-        None => true,
-        Some(n) => {
-            n != d.name
-                && !devs
-                    .iter()
-                    .find(|x| x.name == n)
-                    .is_some_and(|x| same_fs_other_device(d, x))
-        }
-    };
-    let mut first = None;
-    for p in &d.mounted_at {
-        let top = entries.iter().find(|e| match &e.origin {
-            Origin::Live { from } => from == p,
-            _ => e.path == *p,
-        });
-        match top {
-            Some(e) if other_fs(e) => {
-                first.get_or_insert_with(|| p.clone());
-            }
-            // The dump's sources have one of two mounts whose paths differ
-            // only in bytes that aren't UTF-8.
-            None if !exact(p) => {
-                first.get_or_insert_with(|| p.clone());
-            }
-            // Nor has it one that a mount above its place hides.
-            None if d.hidden.contains(p) => {
-                first.get_or_insert_with(|| p.clone());
-            }
-            // A mount the tree has no entry at (an alias in another
-            // mount, the keystore the dump leaves out) or one of D's own.
-            _ => return None,
-        }
-    }
-    first
 }
 
 /// Every one of ENTRIES is at a path the layout can name: one that isn't

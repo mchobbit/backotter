@@ -925,9 +925,9 @@ fn is_or_shares_fs(d: &Dev, o: &Dev) -> bool {
     o.name == d.name || device_of(d, o)
 }
 
-/// The containers coverage judges when nothing is open on them: what is
-/// in one is in no backup unless it is opened (a LUKS volume, an md
-/// member, an LVM physical volume), and a restore makes it empty.
+/// The containers coverage judges when nothing is open on them, by type, and
+/// what each is called: what is in one is in no backup unless it is opened,
+/// and a restore makes it empty.
 const CONTAINERS: &[(&str, &str)] = &[
     ("crypto_LUKS", "LUKS container"),
     ("linux_raid_member", "md RAID member"),
@@ -937,36 +937,21 @@ const CONTAINERS: &[(&str, &str)] = &[
     ("bcache", "bcache device"),
 ];
 
-/// Refuses D, which no backup would have, to R: WHY, and what puts it in one
-/// (TODO).
-fn uncovered(d: &Dev, devs: &[Dev], why: String, todo: &str, r: &mut Refusals) {
-    r.uncovered("uncovered", why, todo, way_out(d, devs));
+/// What the devices are judged by, and where the outcome goes: lines to
+/// SAID, refusals to R.
+struct Judge<'a> {
+    devs: &'a [Dev],
+    entries: &'a [Entry],
+    setup: &'a Setup<'a>,
+    /// `left_out` of DEVS.
+    left_out: BTreeSet<String>,
+    said: &'a mut Vec<String>,
+    r: &'a mut Refusals,
 }
 
-/// Whether an entry reads D through the dump's hint.
-fn hinted(d: &Dev, entries: &[Entry]) -> bool {
-    entries.iter().any(|e| match &e.origin {
-        Origin::Hint(h) => names(d, &h.device) || e.device.as_deref() == Some(d.name.as_str()),
-        _ => false,
-    })
-}
-
-/// What is said of D, which setup left out.
-fn left_line(d: &Dev, setup: &Setup<'_>) -> String {
-    let by = match (&d.uuid, &d.partuuid) {
-        (Some(u), _) if setup.left_out_uuid(u) => format!("UUID {u}"),
-        (_, Some(p)) if setup.left_out_device(d) => format!("PARTUUID {p}"),
-        _ => "with what it is in".into(),
-    };
-    format!(
-        "{}: left out by setup ({by}): a restore brings it back empty",
-        shown(d)
-    )
-}
-
-/// Every file system on the recorded disks is in the tree (or left out by
-/// setup, said in SAID), and every LUKS container, md member and LVM
-/// physical volume is open or has nothing on it; refusals go to R.
+/// Every file system on the recorded disks is in the tree, and every
+/// container (`CONTAINERS`) is open or has nothing on it; or setup left it
+/// out, which is said in SAID. Refusals go to R.
 pub fn filesystems(
     devs: &[Dev],
     entries: &[Entry],
@@ -974,150 +959,47 @@ pub fn filesystems(
     said: &mut Vec<String>,
     r: &mut Refusals,
 ) {
-    let left_out = left_out(devs, setup);
-    let hinted = |d: &Dev| hinted(d, entries);
-    let fs: Vec<&Dev> = devs
-        .iter()
-        .filter(|d| {
-            d.usage.as_deref() == Some("filesystem") && d.fstype.as_deref() != Some("zfs_member")
-        })
-        .collect();
-    let covered: Vec<&Dev> = fs
-        .iter()
-        .copied()
-        .filter(|d| d.mounted || hinted(d))
-        .collect();
-    let mut done = BTreeSet::new();
+    // autorewritten
+    let mut judge = Judge::new(devs, entries, setup, said, r);
+    let fs: Vec<&Dev> = devs.iter().filter(|d| is_filesystem(d)).collect();
+    let covered = fs.iter().filter(|d| d.mounted || judge.hinted(d));
+    let covered: Vec<&Dev> = covered.copied().collect();
+    // Each device is judged once: as a file system, else as a disk of
+    // firmware RAID, else as a container.
+    let mut judged = BTreeSet::new();
     for d in fs {
-        if !done.insert(d.name.clone()) || hinted(d) {
+        if !judged.insert(&d.name) || judge.hinted(d) {
             continue;
         }
         if d.mounted {
-            // Mounted: in the tree, unless every mount of it is hidden under
-            // another file system's at the same path (the tree, as the
-            // running system, shows only the top one).
-            if let Some(p) = hidden_at(d, devs, entries).filter(|_| !left_out.contains(&d.name)) {
-                uncovered(
-                    d,
-                    devs,
-                    format!(
-                        "{} is mounted at {p}, under another file system mounted there, so its files aren't in the backup and a restore would make it empty",
-                        shown(d)
-                    ),
-                    "unmount the one on top or mount it elsewhere",
-                    r,
-                );
-            }
-            continue;
+            judge.mounted(d);
+        } else if !covered.iter().any(|c| device_of(d, c)) {
+            judge.unmounted(d);
         }
-        if covered.iter().any(|c| device_of(d, c)) {
-            continue;
-        }
-        if left_out.contains(&d.name) {
-            said.push(left_line(d, setup));
-            continue;
-        }
-        uncovered(
-            d,
-            devs,
-            format!(
-                "{} is on a recorded disk and nothing mounts it, so it wouldn't be in the backup and a restore would make it empty",
-                shown(d)
-            ),
-            "mount it (in fstab, so the restored system mounts it too)",
-            r,
-        );
     }
     for d in devs {
-        let raid = left_out.contains(&d.name) && raid_member(&d.name, devs);
-        if raid && done.insert(d.name.clone()) {
-            said.push(format!(
+        if judge.is_left_out(d) && raid_member(&d.name, devs) && judged.insert(&d.name) {
+            judge.said.push(format!(
                 "{}: left out by setup with the firmware RAID it is in, which bko-holt load can't make: a restore brings it back empty",
                 d.name
             ));
         }
     }
     for d in devs {
-        let Some((_, what)) = CONTAINERS
-            .iter()
-            .find(|(t, _)| d.fstype.as_deref() == Some(*t))
-        else {
-            continue;
-        };
-        if !d.holders.is_empty() || hinted(d) || !done.insert(d.name.clone()) {
-            continue;
-        }
-        if left_out.contains(&d.name) {
-            said.push(left_line(d, setup));
-            continue;
-        }
-        if d.empty_pv {
-            continue;
-        }
-        uncovered(
-            d,
-            devs,
-            format!(
-                "{what} {} isn't open, so nothing in it is in the backup and a restore would make it empty",
-                shown(d)
-            ),
-            "open it (and mount what is in it) before the run",
-            r,
-        );
-    }
-}
-
-/// The path where mounted D is hidden: every mount of it is at a path
-/// where the tree has another file system (the running system's top
-/// mount there), and no tree entry is of D.  None when one is.
-fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
-    if entries
-        .iter()
-        .any(|e| e.device.as_deref() == Some(d.name.as_str()))
-    {
-        return None;
-    }
-    let other_fs = |e: &Entry| match e.device.as_deref() {
-        None => true,
-        Some(n) => {
-            n != d.name
-                && !devs
-                    .iter()
-                    .find(|x| x.name == n)
-                    .is_some_and(|x| same_fs_other_device(d, x))
-        }
-    };
-    let mut first = None;
-    for p in &d.mounted_at {
-        let top = entries.iter().find(|e| match &e.origin {
-            Origin::Live { from } => from == p,
-            _ => e.path == *p,
-        });
-        match top {
-            Some(e) if other_fs(e) => {
-                first.get_or_insert_with(|| p.clone());
-            }
-            // The dump's sources have one of two mounts whose paths differ
-            // only in bytes that aren't UTF-8.
-            None if !exact(p) => {
-                first.get_or_insert_with(|| p.clone());
-            }
-            // Nor has it one that a mount above its place hides.
-            None if d.hidden.contains(p) => {
-                first.get_or_insert_with(|| p.clone());
-            }
-            // A mount the tree has no entry at (an alias in another
-            // mount, the keystore the dump leaves out) or one of D's own.
-            _ => return None,
+        if let Some(what) = container(d)
+            && d.holders.is_empty()
+            && !judge.hinted(d)
+            && judged.insert(&d.name)
+        {
+            judge.closed(d, what);
         }
     }
-    first
 }
 
 /// Every partition on the recorded disks with nothing bko-holt recognises
-/// on it (Windows under `BitLocker`) is left out by setup, said in SAID as
-/// what has no name to be left out by is, and what holds nothing; refusals
-/// go to R.
+/// on it (Windows under `BitLocker`) is left out by setup. That is said in
+/// SAID, and so is one that holds nothing, or that has no name to be left
+/// out by; refusals go to R.
 pub fn unrecognised(
     devs: &[Dev],
     entries: &[Entry],
@@ -1125,51 +1007,186 @@ pub fn unrecognised(
     said: &mut Vec<String>,
     r: &mut Refusals,
 ) {
-    let left_out = left_out(devs, setup);
-    for d in devs.iter().filter(|d| d.unknown.is_some()) {
-        if d.mounted || !d.holders.is_empty() || hinted(d, entries) {
-            continue;
+    // autorewritten
+    let mut judge = Judge::new(devs, entries, setup, said, r);
+    for d in devs {
+        if d.unknown.is_some() && !d.mounted && d.holders.is_empty() && !judge.hinted(d) {
+            judge.unrecognised(d);
         }
-        if left_out.contains(&d.name) {
-            said.push(left_line(d, setup));
-            continue;
+    }
+}
+
+impl<'a> Judge<'a> {
+    fn new(
+        devs: &'a [Dev],
+        entries: &'a [Entry],
+        setup: &'a Setup<'a>,
+        said: &'a mut Vec<String>,
+        r: &'a mut Refusals,
+    ) -> Self {
+        // autorewritten
+        let left_out = left_out(devs, setup);
+        Judge {
+            devs,
+            entries,
+            setup,
+            left_out,
+            said,
+            r,
         }
-        if d.blank {
-            said.push(format!(
-                "{}: its first {} are all zeros, so it holds nothing: not in the backup",
-                shown(d),
+    }
+
+    fn is_left_out(&self, d: &Dev) -> bool {
+        self.left_out.contains(&d.name)
+    }
+
+    /// Whether an entry reads D through the dump's hint.
+    fn hinted(&self, d: &Dev) -> bool {
+        self.entries.iter().any(|e| match &e.origin {
+            Origin::Hint(h) => names(d, &h.device) || e.device.as_ref() == Some(&d.name),
+            _ => false,
+        })
+    }
+
+    /// File system D is mounted: in the tree, unless every mount of it is
+    /// hidden (`hidden_at`).
+    fn mounted(&mut self, d: &Dev) {
+        // autorewritten
+        if !self.is_left_out(d)
+            && let Some(p) = hidden_at(d, self.devs, self.entries)
+        {
+            let why = format!(
+                "{} is mounted at {p}, under another file system mounted there, so its files aren't in the backup and a restore would make it empty",
+                shown(d)
+            );
+            self.refuse(d, why, "unmount the one on top or mount it elsewhere");
+        }
+    }
+
+    /// File system D is in no backup: nothing mounts it, or another device
+    /// of it.
+    fn unmounted(&mut self, d: &Dev) {
+        // autorewritten
+        if self.is_left_out(d) {
+            self.say_left_out(d);
+        } else {
+            let why = format!(
+                "{} is on a recorded disk and nothing mounts it, so it wouldn't be in the backup and a restore would make it empty",
+                shown(d)
+            );
+            let todo = "mount it (in fstab, so the restored system mounts it too)";
+            self.refuse(d, why, todo);
+        }
+    }
+
+    /// Nothing is open on container D, a WHAT.
+    fn closed(&mut self, d: &Dev, what: &str) {
+        // autorewritten
+        if self.is_left_out(d) {
+            self.say_left_out(d);
+        } else if !d.empty_pv {
+            let why = format!(
+                "{what} {} isn't open, so nothing in it is in the backup and a restore would make it empty",
+                shown(d)
+            );
+            let todo = "open it (and mount what is in it) before the run";
+            self.refuse(d, why, todo);
+        }
+    }
+
+    /// Nothing is recognised on D, and nothing uses it.
+    fn unrecognised(&mut self, d: &Dev) {
+        // autorewritten
+        let what = shown(d);
+        if self.is_left_out(d) {
+            self.say_left_out(d);
+        } else if d.blank {
+            self.said.push(format!(
+                "{what}: its first {} are all zeros, so it holds nothing: not in the backup",
                 human(blank::HEAD)
             ));
-            continue;
-        }
-        if unnamed(d, devs) {
+        } else if unnamed(d, self.devs) {
             // (load leaves a disk with nothing recognised on it alone.)
             let then = if d.disk {
                 ""
             } else {
                 ", and a restore makes it empty"
             };
-            said.push(format!(
-                "{}: nothing bko-holt recognises is on it and nothing mounts it: not in the backup{then}",
-                shown(d)
+            self.said.push(format!(
+                "{what}: nothing bko-holt recognises is on it and nothing mounts it: not in the backup{then}"
             ));
-            continue;
+        } else {
+            let why = format!(
+                "{what} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty"
+            );
+            self.refuse(d, why, "");
         }
-        uncovered(
-            d,
-            devs,
-            format!(
-                "{} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty",
-                shown(d)
-            ),
-            "",
-            r,
-        );
+    }
+
+    fn say_left_out(&mut self, d: &Dev) {
+        // autorewritten
+        let by = match (&d.uuid, &d.partuuid) {
+            (Some(u), _) if self.setup.left_out_uuid(u) => format!("UUID {u}"),
+            (_, Some(p)) if self.setup.left_out_device(d) => format!("PARTUUID {p}"),
+            _ => "with what it is in".to_string(),
+        };
+        self.said.push(format!(
+            "{}: left out by setup ({by}): a restore brings it back empty",
+            shown(d)
+        ));
+    }
+
+    /// Refuses D, which no backup would have: WHY, and what puts it in one
+    /// (TODO).
+    fn refuse(&mut self, d: &Dev, why: String, todo: &str) {
+        self.r
+            .uncovered("uncovered", why, todo, way_out(d, self.devs));
     }
 }
 
+/// Whether D has a file system, by the dump's probe (a ZFS vdev, which the
+/// probe calls one too, is its pool's to judge).
+fn is_filesystem(d: &Dev) -> bool {
+    d.usage.as_deref() == Some("filesystem") && d.fstype.as_deref() != Some("zfs_member")
+}
+
+/// What D is called, if it is one of `CONTAINERS`.
+fn container(d: &Dev) -> Option<&'static str> {
+    let ty = d.fstype.as_deref()?;
+    let (_, what) = CONTAINERS.iter().find(|(t, _)| *t == ty)?;
+    Some(what)
+}
+
+/// The first path D is mounted at, if all its mounts are hidden: each is
+/// under another file system's, and no tree entry is of D.
+///
+/// The tree, as the running system, shows only the top mount at a path.
+fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
+    // autorewritten
+    let entry_dev = |e: &Entry| devs.iter().find(|x| e.device.as_ref() == Some(&x.name));
+    let entry_at = |path: &String| {
+        entries.iter().find(|e| match &e.origin {
+            Origin::Live { from } => from == path,
+            _ => e.path == *path,
+        })
+    };
+    let hidden = |path: &String| match entry_at(path) {
+        Some(e) => !entry_dev(e).is_some_and(|x| same_fs_other_device(d, x)),
+        // The dump's sources lack a mount that one above its place hides, and
+        // have one of two whose paths differ only in bytes that aren't UTF-8.
+        // Any other that the tree has no entry at isn't hidden (an alias in
+        // another mount, the keystore the dump leaves out).
+        None => d.hidden.contains(path) || !exact(path),
+    };
+    let in_tree = entries.iter().any(|e| e.device.as_ref() == Some(&d.name));
+    if in_tree || !d.mounted_at.iter().all(hidden) {
+        return None;
+    }
+    d.mounted_at.first().cloned()
+}
+
 /// Whether D holds something, which bko-holt doesn't recognise and nothing
-/// uses, and has no name to be left out by: a volume, or a copy.  There is no
+/// uses, and has no name to be left out by: a volume, or a copy. There is no
 /// other way on for the user, so it is only said, and the kept layout marks
 /// it as it does what setup left out (`stored`).
 pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {

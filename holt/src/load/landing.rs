@@ -1144,7 +1144,8 @@ impl<'a> Builder<'a> {
 const EMPTY: &str = "is made anew, EMPTY";
 const WITHOUT: &str = "is made anew without the files it had";
 
-/// Such a place of one that isn't back, and what of it is.
+/// A place of a directory whose files aren't back, and what below it is all the
+/// same.
 struct Astray<'d, 'l> {
     view: &'d View<'l>,
     but: Vec<String>,
@@ -1153,15 +1154,19 @@ struct Astray<'d, 'l> {
 /// The directories below X, by their paths there, that are back all the same, as
 /// they are at another place of the backup too: of DIRS, LANDING's.
 fn back_below(landing: &Landing<'_>, dirs: &Dirs<'_>, x: &View<'_>) -> Vec<String> {
+    // autorewritten
     let mut out: Vec<String> = Vec::new();
-    let its = dirs.range(x.dir.clone()..).skip(1);
-    let its = its.take_while(|(d, _)| d.fs == x.dir.fs);
-    for (d, views) in its.filter(|(d, _)| under_dir(&d.path, &x.dir.path)) {
-        let is_back = || views.iter().any(|y| landing.is_back(d, &y.goes));
-        let here = views.iter().find(|y| y.place == x.place).map(|y| &y.at);
-        let here = here.filter(|at| !out.iter().any(|b| under_dir(at, b)));
-        if let Some(at) = here.filter(|_| is_back()) {
-            out.push(at.clone());
+    // (The first is X's own.  Not all after it are below it: `/a-b` is between `/a`
+    // and `/a/b`.)
+    let after = dirs.range(x.dir.clone()..).skip(1);
+    let same_fs = after.take_while(|(dir, _)| dir.fs == x.dir.fs);
+    for (dir, views) in same_fs.filter(|(dir, _)| dir.is_below(&x.dir)) {
+        let Some(here) = views.iter().find(|y| y.place == x.place) else {
+            continue;
+        };
+        let is_said = out.iter().any(|b| under_dir(&here.at, b));
+        if !is_said && views.iter().any(|y| landing.is_back(dir, &y.goes)) {
+            out.push(here.at.clone());
         }
     }
     out
@@ -1176,6 +1181,17 @@ fn is_astray(landing: &Landing<'_>, views: &[View<'_>]) -> bool {
     !views.is_empty() && views.iter().all(is_lost)
 }
 
+/// What ALL has for the filesystem of E, of a btrfs for its subvolume: a new list at
+/// the end where it has none.
+fn list_of<'l, 'e, T>(all: &'l mut Vec<(&'e Value, Vec<T>)>, e: &'e Value) -> &'l mut Vec<T> {
+    let is_its = |(x, _): &(&Value, _)| covered::identity(x) == covered::identity(e);
+    let i = all.iter().position(is_its).unwrap_or(all.len());
+    if i == all.len() {
+        all.push((e, Vec::new()));
+    }
+    &mut all[i].1
+}
+
 impl Builder<'_> {
     /// Whether A and B are mounts of the same filesystem, of a btrfs of the same
     /// subvolume.
@@ -1187,6 +1203,7 @@ impl Builder<'_> {
     /// (`covered::mounted_over`), but for those that come back by MS, the mount
     /// stage's mounts, from where another mount showed them.
     pub(super) fn over_notes(&mut self, ms: &[(String, Cmd)]) {
+        // autorewritten
         let all = self.layout.arr(&["storage", covered::MOUNTED_OVER]);
         if all.is_empty() {
             return;
@@ -1205,6 +1222,7 @@ impl Builder<'_> {
 
     /// The last look at the plan (the module doc).
     pub(super) fn landing_notes(&mut self) {
+        // autorewritten
         let has_sources = self.layout.v.at(&["storage", "backup_sources"]).is_some();
         if self.fam.is_some() || !has_sources || !self.problems.is_empty() {
             return;
@@ -1226,17 +1244,19 @@ impl Builder<'_> {
 
     /// Corrects the notes that say EMPTY of the filesystems FILLED.
     fn are_not_empty(&mut self, filled: &HashSet<String>) {
-        let its = |n: &Note| {
+        // autorewritten
+        for i in 0..self.note_codes.len() {
+            let n = &self.note_codes[i];
             let device = n.str_field("device").map(|d| self.fs_on(d));
-            n.code == NoteCode::NotRestored && device.is_some_and(|d| filled.contains(&d))
-        };
-        let its: Vec<bool> = self.note_codes.iter().map(its).collect();
-        for (n, _) in self.note_codes.iter_mut().zip(its).filter(|(_, its)| *its) {
+            let is_filled = device.is_some_and(|d| filled.contains(&d));
+            if n.code != NoteCode::NotRestored || !is_filled {
+                continue;
+            }
             let text = n.text.replacen(EMPTY, WITHOUT, 1);
-            for t in self.notes.iter_mut().filter(|t| **t == n.text) {
+            let old = std::mem::replace(&mut self.note_codes[i].text, text.clone());
+            for t in self.notes.iter_mut().filter(|t| **t == old) {
                 t.clone_from(&text);
             }
-            n.text = text;
         }
     }
 
@@ -1288,14 +1308,18 @@ impl Builder<'_> {
     /// Those of DIRS, LANDING's, that don't get their files back, and of which no
     /// note says so.
     fn astray(&self, landing: &Landing<'_>, dirs: &Dirs<'_>) -> BTreeSet<Dir> {
-        let is_unsaid = |(_, views): &(&Dir, &Vec<View<'_>>)| {
-            let is_told = |x: &View<'_>| self.is_told(landing, Whose::Own, x);
-            is_astray(landing, views)
+        // autorewritten
+        let mut astray = BTreeSet::new();
+        for (dir, views) in dirs {
+            // (`is_astray` first: with no views none is.)
+            if is_astray(landing, views)
                 && self.is_made(landing.mount_at(views[0].place))
-                && !views.iter().any(is_told)
-        };
-        let its = dirs.iter().filter(is_unsaid);
-        its.map(|(dir, _)| dir.clone()).collect()
+                && !views.iter().any(|x| self.is_told(landing, Whose::Own, x))
+            {
+                astray.insert(dir.clone());
+            }
+        }
+        astray
     }
 
     /// The notes of the files that a directory has under a mount which the restore
@@ -1307,33 +1331,28 @@ impl Builder<'_> {
         dirs: &Dirs<'_>,
         astray: &mut BTreeSet<Dir>,
     ) -> Vec<Note> {
+        // autorewritten
         let mut notes = Vec::new();
-        let archiver = &self.opts.archiver;
-        let (flags, to) = match is_restic(archiver) {
-            true => ("", " --target"),
-            false => (" --numeric-id", ""),
-        };
-        // (`latest` may be another backup by then.)
-        let snapshot = &self.opts.snapshot;
-        let word = snapshot.split(':').next().unwrap_or_default();
-        let (snapshot, which) = match is_id(word) {
-            true => (snapshot.clone(), ""),
-            false => (
-                snapshot.replacen(word, "SNAPSHOT", 1),
-                ", SNAPSHOT the ID of the backup you restored",
-            ),
-        };
-        let its = |p: &&String| !landing.mounts.contains_key(*p);
-        for p in landing.places.keys().filter(its) {
+        for p in landing.places.keys() {
+            if landing.mounts.contains_key(p) {
+                continue;
+            }
+            // The directory that the mount at P was on.
             let on = upwards(p).nth(1).and_then(|d| nearest(&landing.places, d));
             let Some((at, Some(on))) = on else { continue };
             let own = on.dir.at(from(p, at));
+            // (By the mounts alone: the command puts them there whatever the restore
+            // leaves out.)
             if !astray.contains(&own) || !landing.is_back(&own, &landing.onto(p)) {
                 continue;
             }
             let views = &dirs[&own];
-            let x = views.iter().find(|x| x.goes == Goes::Out);
-            let (x, put) = x.map_or((&views[0], ", where the restore puts them"), |x| (x, ""));
+            let left_out = views.iter().find(|x| x.goes == Goes::Out);
+            let x = left_out.unwrap_or(&views[0]);
+            let put = match left_out {
+                Some(_) => "",
+                None => ", where the restore puts them",
+            };
             let seen = format!("in {}{put}{}", x.at, self.by_order());
             let lost = if landing.goes(p) == Goes::Out {
                 format!("aren't restored there. The backup has them {seen}. To put them back")
@@ -1344,17 +1363,45 @@ impl Builder<'_> {
                 )
             };
             let e = landing.mount_at(x.place);
+            let (command, which) = self.put_back(&x.at, p);
             let text = format!(
-                "{}: WARNING: the files, if any, that the directory {p} has under what was mounted there {lost}, run this on the restored system, with nothing mounted at {p} or below it (REPOSITORY is the backup's{which}): `{} -r REPOSITORY restore{flags} --target-metadata {}{to} {}`",
-                self.subject(e).0,
-                shell_quote(archiver),
-                shell_quote(&snapshot_path(&snapshot, &x.at)),
-                shell_quote(p)
+                "{}: WARNING: the files, if any, that the directory {p} has under what was mounted there {lost}, run this on the restored system, with nothing mounted at {p} or below it (REPOSITORY is the backup's{which}): `{command}`",
+                self.subject(e).0
             );
             notes.push(self.covered_coded(e, "astray", text));
+            // (What is below it at that place comes back with it.)
             astray.retain(|d| !d.is_below(&own) || dirs[d].iter().all(|y| y.place != x.place));
         }
         notes
+    }
+
+    /// The command that restores what the backup has at AT into the directory TO,
+    /// and what its reader has to know of SNAPSHOT in it.
+    fn put_back(&self, at: &str, to: &str) -> (String, &'static str) {
+        // autorewritten
+        // (`latest` may be another backup by then.)
+        let snapshot = &self.opts.snapshot;
+        let word = snapshot.split(':').next().unwrap_or_default();
+        let (snapshot, which) = if is_id(word) {
+            (snapshot.clone(), "")
+        } else {
+            (
+                snapshot.replacen(word, "SNAPSHOT", 1),
+                ", SNAPSHOT the ID of the backup you restored",
+            )
+        };
+        let (flags, target) = if is_restic(&self.opts.archiver) {
+            ("", " --target")
+        } else {
+            (" --numeric-id", "")
+        };
+        let command = format!(
+            "{} -r REPOSITORY restore{flags} --target-metadata {}{target} {}",
+            shell_quote(&self.opts.archiver),
+            shell_quote(&snapshot_path(&snapshot, at)),
+            shell_quote(to)
+        );
+        (command, which)
     }
 
     /// The notes of the filesystems that don't get all of their files back:
@@ -1365,54 +1412,27 @@ impl Builder<'_> {
         dirs: &Dirs<'_>,
         astray: &BTreeSet<Dir>,
     ) -> Vec<Note> {
+        // autorewritten
         // By filesystem, of a btrfs by subvolume.
         let mut all: Vec<(&Value, Vec<Astray<'_, '_>>)> = Vec::new();
         for views in astray.iter().map(|d| &dirs[d]) {
-            let e = landing.mount_at(views[0].place);
-            let its = |(x, _): &(&Value, _)| covered::identity(x) == covered::identity(e);
-            let i = all.iter().position(its).unwrap_or(all.len());
-            if i == all.len() {
-                all.push((e, Vec::new()));
-            }
+            let its = list_of(&mut all, landing.mount_at(views[0].place));
             for x in views {
                 // (Said of a directory above it.)
                 let is_said = |y: &Astray<'_, '_>| {
-                    let but = y.but.iter().any(|b| under_dir(&x.at, b));
-                    under_dir(&x.at, &y.view.at) && x.goes.is_as(&y.view.goes) && !but
+                    under_dir(&x.at, &y.view.at)
+                        && x.goes.is_as(&y.view.goes)
+                        && !y.but.iter().any(|b| under_dir(&x.at, b))
                 };
-                if !all[i].1.iter().any(is_said) {
+                if !its.iter().any(is_said) {
                     let but = back_below(landing, dirs, x);
-                    all[i].1.push(Astray { view: x, but });
+                    its.push(Astray { view: x, but });
                 }
             }
         }
         let note = |(e, places): (&Value, Vec<Astray<'_, '_>>)| {
-            let place = |Astray { view: x, but }: &Astray<'_, '_>| {
-                let mut remarks = Vec::new();
-                if !landing.has_any(x) || !but.is_empty() {
-                    remarks.push("if anything".to_string());
-                }
-                remarks.extend(match &but[..] {
-                    [] => None,
-                    [one] => Some(format!("except {one}, which is back")),
-                    [one, more @ ..] => Some(format!(
-                        "except {one} and {} more, which are back",
-                        more.len()
-                    )),
-                });
-                let remarks = match remarks.join("; ") {
-                    r if r.is_empty() => r,
-                    r => format!(" ({r})"),
-                };
-                let goes = match x.goes {
-                    Goes::On(q, Some(_)) if self.is_same(e, landing.made_at(q)) => {
-                        "goes into another directory of it".to_string()
-                    }
-                    _ => self.goes_where(landing, &x.at),
-                };
-                format!("under {}{remarks} {goes}", x.at)
-            };
-            let places: Vec<String> = places.iter().map(place).collect();
+            let places = places.iter().map(|x| self.astray_place(landing, e, x));
+            let places: Vec<String> = places.collect();
             let (shown, what) = self.subject(e);
             let text = format!(
                 "{shown}: WARNING: {what} is made anew, but what the backup has of it {}{}; to have that on it again, restore it there by hand afterwards",
@@ -1424,6 +1444,36 @@ impl Builder<'_> {
         all.into_iter().map(note).collect()
     }
 
+    /// What the note of the filesystem of E says of ASTRAY, a place of it.
+    fn astray_place(&self, landing: &Landing<'_>, e: &Value, astray: &Astray<'_, '_>) -> String {
+        // autorewritten
+        let x = astray.view;
+        let mut remarks = Vec::new();
+        if !landing.has_any(x) || !astray.but.is_empty() {
+            remarks.push("if anything".to_string());
+        }
+        match &astray.but[..] {
+            [] => {}
+            [one] => remarks.push(format!("except {one}, which is back")),
+            [one, more @ ..] => {
+                let more = more.len();
+                remarks.push(format!("except {one} and {more} more, which are back"));
+            }
+        }
+        let remarks = if remarks.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", remarks.join("; "))
+        };
+        let goes = match x.goes {
+            Goes::On(q, Some(_)) if self.is_same(e, landing.made_at(q)) => {
+                "goes into another directory of it".to_string()
+            }
+            _ => self.goes_where(landing, &x.at),
+        };
+        format!("under {}{remarks} {goes}", x.at)
+    }
+
     /// The notes of the filesystems that get others' files, but for those of
     /// ASTRAY, whose notes name them.
     fn mixed_notes(
@@ -1432,6 +1482,8 @@ impl Builder<'_> {
         dirs: &Dirs<'_>,
         astray: &BTreeSet<Dir>,
     ) -> Vec<Note> {
+        // autorewritten
+        // By the filesystem that gets them.
         let mut all: Vec<(&Value, Vec<&View<'_>>)> = Vec::new();
         for (dir, views) in dirs.iter().filter(|(d, _)| !astray.contains(d)) {
             for x in views.iter().filter(|x| !landing.is_back(dir, &x.goes)) {
@@ -1444,28 +1496,25 @@ impl Builder<'_> {
                 if is_said || self.is_same(its, on) || !self.is_made(on) {
                     continue;
                 }
-                let is_on = |(y, _): &(&Value, _)| covered::identity(y) == covered::identity(on);
-                let i = all.iter().position(is_on).unwrap_or(all.len());
-                if i == all.len() {
-                    all.push((on, Vec::new()));
-                }
+                let places = list_of(&mut all, on);
+                // (Said of a directory above it.)
                 let is_in = |y: &&View<'_>| under_dir(&x.at, &y.at) && x.goes.is_as(&y.goes);
-                if !all[i].1.iter().any(is_in) {
-                    all[i].1.push(x);
+                if !places.iter().any(is_in) {
+                    places.push(x);
                 }
             }
         }
-        let note = |(e, places): (&Value, Vec<&View<'_>>)| {
-            let place = |x: &&View<'_>| {
-                let its = self.named(landing.mount_at(x.place));
-                let if_any = if landing.has_any(x) {
-                    ""
-                } else {
-                    " (if anything)"
-                };
-                format!("under {}{if_any}, of {its}", x.at)
+        let place = |x: &View<'_>| {
+            let if_any = if landing.has_any(x) {
+                ""
+            } else {
+                " (if anything)"
             };
-            let places: Vec<String> = places.iter().map(place).collect();
+            let its = self.named(landing.mount_at(x.place));
+            format!("under {}{if_any}, of {its}", x.at)
+        };
+        let note = |(e, places): (&Value, Vec<&View<'_>>)| {
+            let places: Vec<String> = places.into_iter().map(place).collect();
             let (shown, what) = self.subject(e);
             let text = format!(
                 "{shown}: WARNING: {what} gets files that aren't its own: what the backup has {}, goes onto it{}",

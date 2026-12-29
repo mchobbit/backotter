@@ -1334,7 +1334,7 @@ fn backup_dir(target: &str, way: &[&str]) -> String {
     let dir = way.last().copied().unwrap_or_default();
     let link: Vec<String> = way.iter().map(|w| format!("[ -L \"$t\"{w} ]")).collect();
     format!(
-        "out() {{ echo \"warning: {dir} is reached by a link that leads out of the restored system while load runs (to ${{b:-nothing}}), so any GELI metadata backups in it are left as they are. They are the old providers': never give one to geli restore, or the new provider would be lost. Write them again on the restored system: geli backup PROVIDER FILE\" >&2; exit 0; }}; t=$(cd -P {} && pwd -P) || exit 1; b=$(cd -P \"$t\"{dir} 2>/dev/null && pwd -P) || {{ {} || exit 0; out; }}; case $b/ in \"$t\"/*) ;; *) out ;; esac; ",
+        "out() {{ echo \"warning: {dir} is reached by a link that leads out of the restored system while load runs (to ${{b:-nothing}}), so any GELI metadata backups in it are left as they are. They are the old providers': never give one to geli restore, or the new provider would be lost. Write them again on the restored system: geli backup PROVIDER FILE (if ls -lo shows schg, uchg, sappnd or uappnd on FILE, first run chflags 0 FILE, and set the flags again afterwards)\" >&2; exit 0; }}; t=$(cd -P {} && pwd -P) || exit 1; b=$(cd -P \"$t\"{dir} 2>/dev/null && pwd -P) || {{ {} || exit 0; out; }}; case $b/ in \"$t\"/*) ;; *) out ;; esac; ",
         crate::load::shell_quote(target),
         link.join(" || ")
     )
@@ -4979,7 +4979,7 @@ pub(crate) mod tests {
                 symlink(if there { &far } else { std::path::Path::new("/no/such.eli") }, d.join("ada0p4.eli")).unwrap();
                 let (ok, said) = go(bs);
                 assert!(ok && away("ada0p4.eli", &said) && said.lines().count() == 1, "{said}");
-                assert!(said.ends_with("write it again: geli backup PROVIDER /var/backups/ada0p4.eli\n"), "{said}");
+                assert!(said.ends_with("write it again: geli backup PROVIDER /var/backups/ada0p4.eli (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)\n"), "{said}");
                 assert_eq!((text(&far).as_str(), r.calls(), std::fs::read_dir(&d).unwrap().count()), ("far\n", 0, 1));
                 assert!(link(&d.join("ada0p4.eli")));
             }
@@ -5010,6 +5010,8 @@ pub(crate) mod tests {
             symlink(to, &d).unwrap();
             let (ok, said) = go(&same);
             assert!(ok && said.starts_with("warning: /var/backups is reached by a link that leads out of the restored system while load runs (to "), "{said}");
+            // From whole restores, 2026-12-29: that command fails where the file has schg.
+            assert!(said.ends_with("geli backup PROVIDER FILE (if ls -lo shows schg, uchg, sappnd or uappnd on FILE, first run chflags 0 FILE, and set the flags again afterwards)\n"), "{said}");
             assert_eq!(text(&out.join("ada0p4.eli")), "far\n");
         }
         new();

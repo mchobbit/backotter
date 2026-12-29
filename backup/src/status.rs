@@ -109,13 +109,15 @@ pub struct Running {
     /// The command, as `command_of` names it; None: not known.
     pub command: Option<&'static str>,
     /// The log folder of the run it makes; None: it makes none (a dry
-    /// run, `check`, `prune`, `setup`, `install`, `stick`), or hasn't its folder yet.
+    /// run, `check`, `prune`, `setup`, `install`, `stick`), or hasn't its
+    /// folder yet.
     pub run: Option<String>,
 }
 
-/// The command LINE (`/proc/PID/cmdline`) names, of those that take the
-/// run lock.
+/// The command LINE (`/proc/PID/cmdline`: each argument with a NUL after
+/// it) names, of those that take the run lock.
 fn command_of(line: &[u8]) -> Option<&'static str> {
+    // autoreviewed: original kept
     let args: Vec<String> = line
         .strip_suffix(b"\0")?
         .split(|b| *b == 0)
@@ -133,6 +135,7 @@ fn command_of(line: &[u8]) -> Option<&'static str> {
         Command::Install { .. } => Some("install"),
         Command::Stick { .. } => Some("stick"),
         Command::StickRepair { .. } => Some("stick repair"),
+        // These take no lock.
         Command::Help
         | Command::Version { .. }
         | Command::Status { .. }
@@ -140,31 +143,32 @@ fn command_of(line: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// What process PID, the run lock's holder, does: its command line, and
-/// the run whose `run.log` it has open (a run keeps its own open to its
-/// end).  None: it has ended.
+/// What process PID, the run lock's holder, does.  None: it has ended.
 fn running(pid: i64) -> Option<Running> {
     let proc = Path::new("/proc").join(pid.to_string());
     let line = std::fs::read(proc.join("cmdline")).ok()?;
-    let folder_of = |log: &Path| {
-        let dir = log.parent()?.file_name()?.to_str()?;
-        (log.file_name()? == "run.log" && store::is_log_name(dir)).then(|| dir.to_string())
-    };
     Some(Running {
         command: command_of(&line),
-        run: std::fs::read_dir(proc.join("fd")).ok().and_then(|fds| {
-            fds.flatten()
-                .find_map(|f| folder_of(&std::fs::read_link(f.path()).ok()?))
-        }),
+        run: run_logged(&proc.join("fd")),
+    })
+}
+
+/// The run whose `run.log` is among a process's open files, FDS
+/// (`/proc/PID/fd`): a run keeps its own open to its end.
+fn run_logged(fds: &Path) -> Option<String> {
+    std::fs::read_dir(fds).ok()?.flatten().find_map(|fd| {
+        let file = std::fs::read_link(fd.path()).ok()?;
+        let folder = file.parent()?.file_name()?.to_str()?;
+        (file.file_name()? == "run.log" && store::is_log_name(folder)).then(|| folder.to_string())
     })
 }
 
 /// The runs' folders in LOGS; none when it isn't there.
 fn folders(logs: &Path) -> Result<Vec<store::RunFolder>, String> {
     match logs.symlink_metadata() {
+        Ok(_) => store::Logs::open(logs)?.runs(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(format!("{}: {e}", logs.display())),
-        Ok(_) => store::Logs::open(logs).and_then(|l| l.runs()),
     }
 }
 
@@ -179,6 +183,7 @@ pub fn last_runs(
     logs: &Path,
     holder: &dyn Fn() -> Option<i64>,
 ) -> (Result<Vec<RunResult>, String>, Option<Running>) {
+    // autoreviewed: original kept
     let look = || {
         let mut runs = folders(logs).map(|f| run_results(&f));
         let now = holder().and_then(running);
@@ -186,17 +191,17 @@ pub fn last_runs(
         for r in runs.iter_mut().flatten() {
             if r.exit.is_none() && going == Some(&r.name) {
                 r.code = RUNNING.into();
-                r.text = String::new();
+                r.text.clear();
             }
         }
         (runs, now)
     };
-    let seen = look();
+    let (runs, now) = look();
     let stopped = |r: &RunResult| r.exit.is_none() && r.code != RUNNING;
-    if seen.0.iter().flatten().any(stopped) {
+    if runs.iter().flatten().any(stopped) {
         look()
     } else {
-        seen
+        (runs, now)
     }
 }
 

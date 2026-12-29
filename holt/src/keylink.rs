@@ -269,14 +269,14 @@ pub(crate) struct Refused {
 
 /// K (a key file's absolute path on the restored system) as the restored
 /// system reads it from the restored tree TARGET: every link followed
-/// inside TARGET, as the dump follows them in the source's (`walk`).
+/// inside TARGET, as the dump follows them in the source's tree (`walk`).
 /// Refused: K not a path the restore brings back, a loop, a target that
-/// isn't there, isn't a regular file (a directory, FIFO, device), lies
-/// under /dev, /proc, /sys or /run or is reached through one of them, one
-/// other than EXPECT (the path on the restored system, when given), and a
-/// name with a newline (the shell's `$(...)` would cut it).
+/// isn't there, isn't a regular file, lies under /dev, /proc, /sys or /run
+/// or is reached through one of them, one other than EXPECT (the path on the
+/// restored system, when given), and a name with a newline (the shell's
+/// `$(...)` could cut it).
 pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<PathBuf, Refused> {
-    use std::os::unix::ffi::OsStrExt;
+    // autorewritten
     if !in_restored_tree(k) {
         return Err(Refused {
             text: format!(
@@ -285,83 +285,71 @@ pub(crate) fn resolve(target: &str, k: &str, expect: Option<&str>) -> Result<Pat
             linked: false,
         });
     }
-    let root = Path::new(target);
-    let inside = |p: &str| root.join(p.trim_start_matches('/'));
+    let inside = |p: &str| Path::new(target).join(p.trim_start_matches('/'));
     let (links, end) = walk(
         k,
         |p| {
-            let f = inside(p);
-            std::fs::symlink_metadata(&f)
-                .is_ok_and(|m| m.file_type().is_symlink())
-                .then(|| std::fs::read_link(&f).ok())
-                .flatten()
-                .map(|to| to.to_string_lossy().into_owned())
+            let to = std::fs::read_link(inside(p)).ok()?;
+            Some(to.to_string_lossy().into_owned())
         },
-        |p| std::fs::symlink_metadata(inside(p)).is_ok(),
-        |p| std::fs::metadata(inside(p)).is_ok_and(|m| m.is_dir()),
+        |p| inside(p).symlink_metadata().is_ok(),
+        |p| inside(p).is_dir(),
     );
-    let refused = |text: String| Refused {
-        text,
-        linked: links > 0,
+    let refused = |why: String| {
+        Err(Refused {
+            text: format!("{k}: {why}"),
+            linked: links > 0,
+        })
     };
     let on = match end {
         End::At(p) => p,
         End::Loop => {
-            return Err(refused(format!(
-                "{k}: a symbolic link that loops (too many symlinks)"
-            )));
+            return refused("a symbolic link that loops (too many symlinks)".to_string());
         }
         End::Through(p) => {
-            return Err(refused(format!(
-                "{k}: a symbolic link on its path leads through {p}, under /dev, /proc, /sys or /run, which the restore doesn't bring back"
-            )));
+            return refused(format!(
+                "a symbolic link on its path leads through {p}, under /dev, /proc, /sys or /run, which the restore doesn't bring back"
+            ));
         }
         End::Missing(p) if links > 0 => {
-            return Err(refused(format!(
-                "{k}: leads to {p}, not in the restored tree {target} (a dangling link, or a link through something that isn't a directory)"
-            )));
+            return refused(format!(
+                "leads to {p}, not in the restored tree {target} (a dangling link, or a link through something that isn't a directory)"
+            ));
         }
         End::Missing(_) => {
-            return Err(refused(format!(
-                "{k}: not in the restored tree {target} (missing, or a part of its path isn't a directory)"
-            )));
+            return refused(format!(
+                "not in the restored tree {target} (missing, or a part of its path isn't a directory)"
+            ));
         }
     };
+    // A link to /dev itself, or K written `//dev/x`.
     if under_unrestored(&on) {
-        return Err(refused(format!(
-            "{k}: leads to {on}, under /dev, /proc, /sys or /run, which the restore doesn't bring back"
-        )));
+        return refused(format!(
+            "leads to {on}, under /dev, /proc, /sys or /run, which the restore doesn't bring back"
+        ));
     }
     let real = inside(&on);
-    match std::fs::symlink_metadata(&real) {
-        Ok(m) if m.file_type().is_file() => {}
-        Ok(m) => {
-            let what = if m.is_dir() {
-                "a directory"
-            } else {
-                "not a regular file (a FIFO, socket or device)"
-            };
-            return Err(refused(format!("{k}: leads to {on}, {what}")));
+    match real.symlink_metadata() {
+        Ok(m) if m.is_file() => {}
+        Ok(m) if m.is_dir() => return refused(format!("leads to {on}, a directory")),
+        Ok(_) => {
+            return refused(format!(
+                "leads to {on}, not a regular file (a FIFO, socket or device)"
+            ));
         }
-        Err(e) => return Err(refused(format!("{k}: {}: {e}", real.display()))),
+        Err(e) => return refused(format!("{}: {e}", real.display())),
     }
-    // EXPECT as `walk` writes a path (`//` and `.` left out).
-    let plain = |e: &str| {
-        let v: Vec<&str> = e
-            .split('/')
-            .filter(|c| !c.is_empty() && *c != ".")
-            .collect();
-        format!("/{}", v.join("/"))
-    };
-    if let Some(e) = expect.filter(|e| plain(e) != on) {
-        return Err(refused(format!(
-            "{k}: leads to {on}, not {e} (a symbolic link on its path)"
-        )));
+    // Compared as paths, from the root: `//`, `.` and a trailing `/` in
+    // EXPECT don't count.
+    if let Some(e) = expect
+        && Path::new("/").join(e) != Path::new(&on)
+    {
+        return refused(format!(
+            "leads to {on}, not {e} (a symbolic link on its path)"
+        ));
     }
-    if real.as_os_str().as_bytes().contains(&b'\n') {
-        return Err(refused(format!(
-            "{k}: leads to a name with a newline in it"
-        )));
+    if target.contains('\n') || on.contains('\n') {
+        return refused("leads to a name with a newline in it".to_string());
     }
     Ok(real)
 }
@@ -372,28 +360,27 @@ const USAGE: &str =
 /// `bko-holt key-path TARGET KEY_FILE [--expect PATH] [--warn |
 /// --why-on-stdout]`: the boot stage's key steps (load's
 /// `restored_key_files`).  Prints `KEY_FILE` as the restored system in
-/// TARGET reads it (`resolve`), else says why not on standard error
-/// (`warning: ` first with --warn; on standard output instead with
-/// --why-on-stdout, for a caller that only then knows whether it is a
-/// warning: `or_fail`'s `Kept::Given`) and exits `REFUSED`, or
-/// `REFUSED_LINK` when a symbolic link is on its path in TARGET.  Reads
-/// only; writes nothing.
+/// TARGET reads it (`resolve`); else says why not, where the flag asks for
+/// it (`Why`), and exits `REFUSED`, or `REFUSED_LINK` when a symbolic link
+/// is on its path in TARGET.  Reads only; writes nothing.
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     use std::io::Write;
     use std::os::unix::ffi::OsStrExt;
+    let bad_usage = || {
+        eprint!("{USAGE}");
+        2
+    };
     let mut pos: Vec<&str> = Vec::new();
     let mut expect: Option<&str> = None;
     let mut why = Why::Stderr;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--expect" => {
-                let Some(e) = it.next() else {
-                    eprint!("{USAGE}");
-                    return 2;
-                };
-                expect = Some(e);
-            }
+            "--expect" => match it.next() {
+                Some(e) => expect = Some(e),
+                None => return bad_usage(),
+            },
             "--warn" => why = Why::Warn,
             "--why-on-stdout" => why = Why::Stdout,
             "-h" | "--help" => {
@@ -404,30 +391,30 @@ pub fn main(args: &[String]) -> u8 {
         }
     }
     let [target, k] = pos[..] else {
-        eprint!("{USAGE}");
-        return 2;
+        return bad_usage();
     };
     match resolve(target, k, expect) {
         Ok(p) => {
-            let full = Path::new(target).join(k.trim_start_matches('/'));
-            if p != full {
+            if p != Path::new(target).join(k.trim_start_matches('/')) {
                 eprintln!(
                     "bko-holt key-path: {k} is {} in the restored tree",
                     p.display()
                 );
             }
             let mut out = std::io::stdout().lock();
+            // Two writes: a path that can't go out then stays buffered, and
+            // `print::lost` tells it at the end.  In one, std drops it.
             let _ = out.write_all(p.as_os_str().as_bytes());
             let _ = out.write_all(b"\n");
             0
         }
-        Err(e) => {
+        Err(Refused { text, linked }) => {
             match why {
-                Why::Stderr => eprintln!("bko-holt key-path: {}", e.text),
-                Why::Warn => eprintln!("warning: bko-holt key-path: {}", e.text),
-                Why::Stdout => println!("bko-holt key-path: {}", e.text),
+                Why::Stderr => eprintln!("bko-holt key-path: {text}"),
+                Why::Warn => eprintln!("warning: bko-holt key-path: {text}"),
+                Why::Stdout => println!("bko-holt key-path: {text}"),
             }
-            if e.linked { REFUSED_LINK } else { REFUSED }
+            if linked { REFUSED_LINK } else { REFUSED }
         }
     }
 }

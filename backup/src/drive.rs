@@ -29,57 +29,69 @@
 use crate::system::DriveFacts;
 use std::path::{Path, PathBuf};
 
-/// The longest value read for any of them (bko-holt's stick reader
-/// refuses a field over its `FIELD_MAX`; a label is at most 255 bytes).
+/// The longest value, in bytes, that `read` and `udev` give (bko-holt's
+/// stick reader refuses a field over its `FIELD_MAX`; a label is at most
+/// 255 bytes, four times that with every byte escaped).
 const VALUE_MAX: usize = 1024;
 
 /// The most layers looked under for a LUKS container.
 const LAYERS_MAX: usize = 16;
 
+/// The text of the file REL under ROOT, trimmed; None when it is empty or
+/// too long.
 fn read(root: &Path, rel: &str) -> Option<String> {
-    let p = root.join(rel.trim_start_matches('/'));
-    let t = std::fs::read_to_string(p).ok()?;
-    let t = t.trim().to_string();
-    (!t.is_empty() && t.len() <= VALUE_MAX).then_some(t)
+    // Joined with its leading slash, REL would leave ROOT.
+    let text = std::fs::read_to_string(root.join(rel.trim_start_matches('/'))).ok()?;
+    let value = text.trim();
+    (!value.is_empty() && value.len() <= VALUE_MAX).then(|| value.to_string())
+}
+
+/// Whether VALUE says something and holds no control character.
+fn is_plain(value: &str) -> bool {
+    !value.trim().is_empty() && !value.chars().any(char::is_control)
 }
 
 /// KEY in udev's record of the block device DEVNO (`MAJ:MIN`), under ROOT.
+/// Only the first line with KEY counts, even when its value is no good.
 fn udev(root: &Path, devno: &str, key: &str) -> Option<String> {
-    let t = std::fs::read_to_string(root.join(format!("run/udev/data/b{devno}"))).ok()?;
-    let want = format!("E:{key}=");
-    t.lines()
-        .find_map(|l| l.strip_prefix(&want))
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && v.len() <= VALUE_MAX && !v.chars().any(char::is_control))
+    let record = std::fs::read_to_string(root.join(format!("run/udev/data/b{devno}"))).ok()?;
+    let value = record
+        .lines()
+        .find_map(|l| l.strip_prefix("E:")?.strip_prefix(key)?.strip_prefix('='))?
+        .trim();
+    (value.len() <= VALUE_MAX && is_plain(value)).then(|| value.to_string())
 }
 
 /// udev's `\xNN` escapes undone (`ID_FS_LABEL_ENC`); None when what that
-/// gives isn't UTF-8 or holds a control character.
+/// gives isn't UTF-8, is blank or holds a control character.  A `\x`
+/// without two hex digits stays as it is (but `\x+5`, which
+/// `from_str_radix` takes for a number, gives None).
+///
+/// It panics when the two bytes after a `\x` end inside a character
+/// (`\xa€`), which udev never writes: it escapes every `\` of a label.
 fn unescape(s: &str) -> Option<String> {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
-            if let Ok(v) = u8::from_str_radix(&s[i + 2..i + 4], 16) {
-                out.push(v);
-                i += 4;
-                continue;
-            }
+    // autorewritten
+    let mut pieces = s.split("\\x");
+    let mut out = pieces.next()?.as_bytes().to_vec();
+    for piece in pieces {
+        if piece.len() >= 2
+            && let Ok(byte) = u8::from_str_radix(&piece[..2], 16)
+        {
+            out.push(byte);
+            out.extend_from_slice(&piece.as_bytes()[2..]);
+        } else {
+            out.extend_from_slice(b"\\x");
+            out.extend_from_slice(piece.as_bytes());
         }
-        out.push(b[i]);
-        i += 1;
     }
-    String::from_utf8(out)
-        .ok()
-        .filter(|v| !v.trim().is_empty() && !v.chars().any(char::is_control))
+    String::from_utf8(out).ok().filter(|v| is_plain(v))
 }
 
 /// The disk serial udev's record of DEVNO gives, in lsblk's order.
 fn serial(root: &Path, devno: &str) -> Option<String> {
     ["ID_SCSI_SERIAL", "ID_SERIAL_SHORT", "ID_SERIAL"]
-        .iter()
-        .find_map(|k| udev(root, devno, k))
+        .into_iter()
+        .find_map(|key| udev(root, devno, key))
 }
 
 /// A file system type by lsblk's name for it: a mount's `ntfs3` is
@@ -87,10 +99,11 @@ fn serial(root: &Path, devno: &str) -> Option<String> {
 /// none).
 pub fn lsblk_type(t: &str) -> String {
     match t {
-        "ntfs3" => "ntfs".into(),
-        "msdos" => "vfat".into(),
-        _ => t.to_string(),
+        "ntfs3" => "ntfs",
+        "msdos" => "vfat",
+        _ => t,
     }
+    .to_string()
 }
 
 /// The device the file system of UUID is on, under ROOT: its kernel name

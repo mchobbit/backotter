@@ -52,27 +52,6 @@ const DUE: &str = "due";
 const BY_HAND: &str = "by-hand";
 const BOOTED: &str = "booted";
 
-/// How much of a place is looked at: a file system's superblock and its
-/// first files.  Of a container more, for what is in it: LUKS2's header is
-/// 16 MiB, and LVM's volumes start behind 1 MiB of its own (`volumes_in`
-/// what is further in).
-const HEAD: u64 = 8 << 20;
-const CONTAINER_HEAD: u64 = 48 << 20;
-
-#[cfg(test)]
-thread_local! {
-    /// Less than that, for a sample whose volumes are further in.
-    pub(crate) static SHORT_HEAD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-fn container_head() -> u64 {
-    #[cfg(test)]
-    if let Some(len) = SHORT_HEAD.get() {
-        return len;
-    }
-    CONTAINER_HEAD
-}
-
 /// What the `LEFT` marks of a run's targets say, all of them together: a
 /// content is known on whichever disk it is.
 #[derive(Debug, Clone, Default)]
@@ -424,6 +403,27 @@ fn names_node(c: &Cmd, node: &str) -> bool {
     c.argv.iter().any(|w| within(w, node) || within(w, &raw))
 }
 
+/// How much of a place is looked at: a file system's superblock and its
+/// first files.  Of a container more, for what is in it: LUKS2's header is
+/// 16 MiB, and LVM's volumes start behind 1 MiB of its own (`volumes_in`
+/// what is further in).
+const HEAD: u64 = 8 << 20;
+const CONTAINER_HEAD: u64 = 48 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Less than that, for a sample whose volumes are further in.
+    pub(crate) static SHORT_HEAD: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn container_head() -> u64 {
+    #[cfg(test)]
+    if let Some(len) = SHORT_HEAD.get() {
+        return len;
+    }
+    CONTAINER_HEAD
+}
+
 /// What a place holds: its kind (blkid's TYPE), and the SHA-256 of how it
 /// begins, None where it can't be read.
 struct Found {
@@ -448,6 +448,7 @@ impl Found {
 /// recognised, so nothing a stage could take from anybody, or swap, or no
 /// such node (it's in what isn't open).
 fn found(sys: &Sys, fam: Option<Family>, node: &str, volumes: &[(u64, u64)]) -> Option<Found> {
+    // autorewritten
     let path = status::read_path(sys, fam, node);
     if !sys.exists(&path) {
         return None;
@@ -469,24 +470,31 @@ fn found(sys: &Sys, fam: Option<Family>, node: &str, volumes: &[(u64, u64)]) -> 
     };
     let (kind, content, sha) = held_by(&dev, volumes)?;
     let member = kind == "linux_raid_member";
-    let half = || {
-        let start = data_offset(&content);
-        let size = content.get_u64("component_size_bytes").filter(|n| *n > 0);
-        let array = OffsetSource {
-            inner: &dev,
-            start,
-            len: size.unwrap_or(dev.size().saturating_sub(start)),
-        };
-        held_by(&array, &[])?.2
-    };
     let mirror = member && content.get_str("level") == Some("raid1");
+    let half = mirror.then(|| half_of(&dev, &content)).flatten();
+    let array = member.then(|| md::state(&dev)).flatten();
     Some(Found {
-        half: mirror.then(half).flatten(),
         kind,
         sha,
         content,
-        array: member.then(|| md::state(&dev)).flatten(),
+        array,
+        half,
     })
+}
+
+/// The SHA-256 of what a mirror holds, as its member DEV has it, whose
+/// superblock says CONTENT.
+fn half_of(dev: &dyn ByteSource, content: &Value) -> Option<String> {
+    // autorewritten
+    let start = data_offset(content);
+    let size = content.get_u64("component_size_bytes").filter(|n| *n > 0);
+    let array = OffsetSource {
+        inner: dev,
+        start,
+        len: size.unwrap_or(dev.size().saturating_sub(start)),
+    };
+    let (_, _, sha) = held_by(&array, &[])?;
+    sha
 }
 
 /// What DEV holds, for `found`: the kind, what its probe says, and the SHA-256.
@@ -494,6 +502,7 @@ fn held_by(
     dev: &dyn ByteSource,
     volumes: &[(u64, u64)],
 ) -> Option<(String, Value, Option<String>)> {
+    // autorewritten
     let softraid = || {
         let at = crate::other::softraid::META_OFFSET;
         dev.read_at(at, 8) == b"marcCRAM"
@@ -505,12 +514,14 @@ fn held_by(
         None => return None,
     };
     let head = (0, HEAD);
+    // Its own head, and those of VOLUMES that aren't all in that.
     let container = |from: u64| {
         let len = container_head();
         let end = from.saturating_add(len);
-        let further = |x: &&(u64, u64)| x.0 < from || x.0.saturating_add(x.1) > end;
-        let volumes = volumes.iter().filter(further).copied();
-        std::iter::once((from, len)).chain(volumes).collect()
+        let beyond = |(at, n): &(u64, u64)| *at < from || at.saturating_add(*n) > end;
+        let mut parts = vec![(from, len)];
+        parts.extend(volumes.iter().filter(|x| beyond(x)));
+        parts
     };
     let parts = match kind.as_str() {
         // What is in the array: md writes to the superblock before it
@@ -541,8 +552,9 @@ fn data_offset(content: &Value) -> u64 {
 }
 
 /// The SHA-256 of PARTS of DEV, each from a byte on so many, or of what there
-/// is of them.
+/// is of them.  None: there is nothing, or some of it can't be read.
 fn sha_of(dev: &dyn ByteSource, parts: &[(u64, u64)]) -> Option<String> {
+    // autorewritten
     let mut sha = Sha256::new();
     for &(from, len) in parts {
         let end = from.saturating_add(len).min(dev.size());
@@ -556,29 +568,34 @@ fn sha_of(dev: &dyn ByteSource, parts: &[(u64, u64)]) -> Option<String> {
     (!sha.is_empty()).then(|| sha.hex())
 }
 
+/// The stages that take what is there: partition all of it.
+const TAKING: [Stage; 3] = [Stage::Partition, Stage::Assemble, Stage::Format];
+
 /// `left`, and on Haiku, which sees a new table's partitions only after a
 /// restart, that what is on a disk is older while that is as its partition
 /// stage left it, which its restart mark tells (`status::recorded_heads`),
 /// until format begins (two mkfs may write the same).
 fn known(layout: &Layout, mapping: &Mapping, system: &System, built: &Built, sys: &Sys) -> Left {
-    let mut known = left(mapping, system, sys);
+    // autorewritten
+    let mut out = left(mapping, system, sys);
+    if sys.exists(&status::format_began_marker()) {
+        return out;
+    }
     let as_left = |src: &str, tgt: &str| {
         let was = status::recorded_heads(layout, src, tgt, sys)?;
         let record = sys.read(&target::table_record(tgt))?;
         let ss = layout.disk(src)?.sector_size;
-        (target::partition_heads(&record, tgt, ss, sys)? == was).then(|| src.to_string())
+        Some(target::partition_heads(&record, tgt, ss, sys)? == was)
     };
-    if sys.exists(&status::format_began_marker()) {
-        return known;
-    }
     let pairs = mapping.pairs.iter();
-    let disks: Vec<String> = pairs.filter_map(|(src, tgt)| as_left(src, tgt)).collect();
+    let same = pairs.filter(|(src, tgt)| as_left(src, tgt) == Some(true));
+    let disks: Vec<String> = same.map(|(src, _)| src.clone()).collect();
     if !disks.is_empty() {
         let there = looked_at(&TAKING, layout, mapping, system, built, sys).into_iter();
         let older = there.filter(|(p, _)| p.on(&disks));
-        known.older.extend(older.filter_map(|(_, f)| f.sha));
+        out.older.extend(older.filter_map(|(_, f)| f.sha));
     }
-    known
+    out
 }
 
 /// Each place of the stages OF that holds something, and what.
@@ -590,13 +607,15 @@ fn looked_at(
     built: &Built,
     sys: &Sys,
 ) -> Vec<(Place, Found)> {
+    // autorewritten
     let fam = Family::of_layout(&layout.v);
-    let places = places(layout, mapping, system, built).into_iter();
-    places
+    places(layout, mapping, system, built)
+        .into_iter()
         .filter(|p| of.contains(&p.stage))
         .filter_map(|p| {
             let volumes = p.volumes.as_deref().unwrap_or_default();
-            found(sys, fam, &p.node, volumes).map(|f| (p, f))
+            let f = found(sys, fam, &p.node, volumes)?;
+            Some((p, f))
         })
         .collect()
 }
@@ -606,9 +625,6 @@ fn plain(system: &System, node: &str) -> bool {
     let mut disks = system.disks.iter();
     disks.any(|t| t.path() == node || t.parts.iter().any(|p| p.dev_path() == node))
 }
-
-/// The stages that take what is there: partition all of it.
-const TAKING: [Stage; 3] = [Stage::Partition, Stage::Assemble, Stage::Format];
 
 /// The first file system there that is older than this session's partition
 /// stage: format is due, whatever it looks like.

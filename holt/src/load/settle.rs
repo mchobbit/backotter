@@ -185,74 +185,84 @@ fn gone_read_only(m: &Mount) -> bool {
     m.fstype != "zfs" && has(&m.options, "rw") && has(&m.super_options, "ro")
 }
 
-/// The kernel name of the device at /dev path DEV (a /dev/mapper link's
-/// dm-N), or None when it isn't one.
-fn kernel_name(sys: &Sys, dev: &str) -> Option<String> {
-    let rest = dev.strip_prefix("/dev/")?;
-    let named = match sys.readlink(dev) {
-        Some(l) => l.rsplit('/').next().unwrap_or(&l).to_string(),
-        None => rest.rsplit('/').next().unwrap_or(rest).to_string(),
-    };
-    (!named.is_empty() && sys.exists(&format!("/dev/{named}"))).then_some(named)
+/// The block devices to fsync, by kernel name: the target disks DISKS, their
+/// partitions and everything stacked on them, and the file systems' devices
+/// SOURCES with everything they sit on.  The top of a stack comes first, but
+/// not always: the walk is breadth-first, so a device reached by two paths of
+/// different length (md0 on both vdc and dm-0, dm-0 on vdb2), or an array's
+/// member on a disk not in DISKS, can come before what sits on it.
+pub(crate) fn devices(sys: &Sys, disks: &[String], sources: &[String]) -> Vec<String> {
+    // autorewritten
+    let mut bottom_up = follow_stack(disks_and_partitions(sys, disks), |n| {
+        sys.list(&format!("{}/holders", sysfs_dir(sys, disks, n)))
+    });
+    // A device that two of SOURCES name stays in twice: the later one
+    // decides its place.
+    let named = sources.iter().filter_map(|s| kernel_name(sys, s)).collect();
+    let top_down = follow_stack(named, |n| sys.list(&format!("/sys/block/{n}/slaves")));
+    for n in top_down.into_iter().rev() {
+        add_device(&mut bottom_up, n);
+    }
+    bottom_up.reverse();
+    bottom_up
 }
 
-/// The block devices to fsync, by kernel name, the top of each stack first:
-/// the target disks DISKS, their partitions and everything stacked on them
-/// (holders, holders' holders), and the file systems' devices SOURCES with
-/// what they sit on (slaves, slaves' slaves).
-pub(crate) fn devices(sys: &Sys, disks: &[String], sources: &[String]) -> Vec<String> {
-    // Found bottom up: each device before anything stacked on it.
-    let mut found: Vec<String> = Vec::new();
-    let add = |n: String, found: &mut Vec<String>| {
-        if !found.contains(&n) {
-            found.push(n);
-        }
-    };
-    for d in disks {
-        if !sys.exists(&format!("/dev/{d}")) {
-            continue;
-        }
-        add(d.clone(), &mut found);
+/// Those of DISKS that are there, each followed by its partitions.
+fn disks_and_partitions(sys: &Sys, disks: &[String]) -> Vec<String> {
+    // autorewritten
+    let mut found = Vec::new();
+    for d in disks.iter().filter(|d| sys.exists(&format!("/dev/{d}"))) {
+        add_device(&mut found, d.clone());
         for p in sys.list(&format!("/sys/block/{d}")) {
             if sys.exists(&format!("/sys/block/{d}/{p}/partition")) {
-                add(p, &mut found);
+                add_device(&mut found, p);
             }
         }
     }
-    // Up from the disks and partitions: a holder's sysfs directory is
-    // /sys/block/NAME (dm-N, mdN); a partition's is under its disk's.
+    found
+}
+
+/// The sysfs directory of device N: a partition's is in its disk's, one of
+/// DISKS; any other's (sdX, dm-N, mdN) is /sys/block/N.
+fn sysfs_dir(sys: &Sys, disks: &[String], n: &str) -> String {
+    disks
+        .iter()
+        .filter(|d| *d != n)
+        .map(|d| format!("/sys/block/{d}/{n}"))
+        .find(|dir| sys.exists(dir))
+        .unwrap_or_else(|| format!("/sys/block/{n}"))
+}
+
+/// The kernel name of the device at /dev path DEV (dm-N for a /dev/mapper
+/// link), or None when it isn't a device in /dev.
+fn kernel_name(sys: &Sys, dev: &str) -> Option<String> {
+    if !dev.starts_with("/dev/") {
+        return None;
+    }
+    let path = sys.readlink(dev).unwrap_or_else(|| dev.to_string());
+    let name = path.rsplit('/').next().filter(|n| !n.is_empty())?;
+    sys.exists(&format!("/dev/{name}"))
+        .then(|| name.to_string())
+}
+
+/// NAMES, then what NEXT gives for each of them, for each of those, and so
+/// on; nothing found is added twice, so a cycle ends.
+fn follow_stack(mut names: Vec<String>, next: impl Fn(&str) -> Vec<String>) -> Vec<String> {
     let mut i = 0;
-    while i < found.len() {
-        let n = found[i].clone();
-        let dir = disks
-            .iter()
-            .find(|d| **d != n && sys.exists(&format!("/sys/block/{d}/{n}")))
-            .map_or_else(
-                || format!("/sys/block/{n}"),
-                |d| format!("/sys/block/{d}/{n}"),
-            );
-        for h in sys.list(&format!("{dir}/holders")) {
-            add(h, &mut found);
+    while i < names.len() {
+        for n in next(&names[i]) {
+            add_device(&mut names, n);
         }
         i += 1;
     }
-    // Down from the file systems' devices, then taken bottom up.
-    let mut down: Vec<String> = sources.iter().filter_map(|s| kernel_name(sys, s)).collect();
-    let mut j = 0;
-    while j < down.len() {
-        let n = down[j].clone();
-        for s in sys.list(&format!("/sys/block/{n}/slaves")) {
-            if !down.contains(&s) {
-                down.push(s);
-            }
-        }
-        j += 1;
+    names
+}
+
+/// Adds N to NAMES unless it's there.
+fn add_device(names: &mut Vec<String>, n: String) {
+    if !names.contains(&n) {
+        names.push(n);
     }
-    for n in down.into_iter().rev() {
-        add(n, &mut found);
-    }
-    found.reverse();
-    found
 }
 
 /// The imported pools of the target's ZFS file systems FS, by name.

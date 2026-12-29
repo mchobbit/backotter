@@ -92,13 +92,19 @@ fn listed_file(node: &Value) -> Option<(&str, Option<u64>)> {
 }
 
 /// What names REPO to OPTS's archiver, and the variables that go with it
-/// (`crate::repofile::args`): an sftp repository's, rustic-bko's opendal:sftp
-/// (crate::sftp), and --repo-file's, which is in the variables alone.
+/// (`crate::repofile::args`): an sftp repository's, `opendal:sftp` for
+/// rustic-bko (`crate::sftp`), and --repo-file's, which is in the variables
+/// alone.
 fn repo_words(opts: &Options, repo: &str) -> (Vec<String>, Vec<(String, String)>) {
-    let restic = super::rawvol::is_restic(&opts.archiver);
+    // autorewritten
+    let flag = if super::rawvol::is_restic(&opts.archiver) {
+        "--repo"
+    } else {
+        "--repository"
+    };
     crate::repofile::args(
         &opts.archiver,
-        if restic { "--repo" } else { "--repository" },
+        flag,
         repo,
         opts.repo_file.as_deref(),
         opts.ssh_key.as_deref(),
@@ -108,12 +114,12 @@ fn repo_words(opts: &Options, repo: &str) -> (Vec<String>, Vec<(String, String)>
 /// The archiver's arguments before its command's: its repository, REPO.
 pub(crate) fn repo_args(opts: &Options, repo: &str) -> Vec<String> {
     // rustic-bko's empty profile first (archprofile.rs).
-    let mut a = super::archprofile::args(&opts.archiver);
-    a.extend(repo_words(opts, repo).0);
-    if let Some(p) = &opts.password_file {
-        a.extend(["--password-file".to_string(), p.clone()]);
+    let mut args = super::archprofile::args(&opts.archiver);
+    args.extend(repo_words(opts, repo).0);
+    if let Some(file) = &opts.password_file {
+        args.extend(["--password-file".to_string(), file.clone()]);
     }
-    a
+    args
 }
 
 /// The variables it runs with then: an sftp repository's, --repo-file's,
@@ -127,24 +133,21 @@ pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
 /// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
 /// sizes (with LONG, which restic does without): its arguments.
 fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
+    // autorewritten
     let dir = crate::luksfetch::BKO_DIR;
-    let restic = super::rawvol::is_restic(&opts.archiver);
-    let mut a = repo_args(opts, repo);
-    let (words, end): (&[&str], Vec<String>) = if restic {
-        (
-            &["ls", "--json", "--recursive"],
-            vec![opts.snapshot.clone(), dir.to_string()],
-        )
+    let mut argv = repo_args(opts, repo);
+    let mut add = |words: &[&str]| argv.extend(words.iter().map(ToString::to_string));
+    if super::rawvol::is_restic(&opts.archiver) {
+        add(&["ls", "--json", "--recursive", &opts.snapshot, dir]);
     } else {
-        (
-            &["--no-progress", "ls", "--json", "--long", "--recursive"],
-            vec![super::rawvol::snapshot_path(&opts.snapshot, dir)],
-        )
-    };
-    let words = words.iter().filter(|w| long || **w != "--long");
-    a.extend(words.map(ToString::to_string));
-    a.extend(end);
-    a
+        add(&["--no-progress", "ls", "--json"]);
+        if long {
+            add(&["--long"]);
+        }
+        let tree = super::rawvol::snapshot_path(&opts.snapshot, dir);
+        add(&["--recursive", &tree]);
+    }
+    argv
 }
 
 /// Every image LAYOUT's restore stage will ask for.

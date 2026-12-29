@@ -876,3 +876,11 @@ shell its prompt.
 | `check` compared by code, path and set | also by `path_hex`, never by `text` | the texts can differ (`mondo/README.md`) |
 | nothing on a backup among several that is incomplete | it stands below the list, without a number | else nobody would learn of it |
 | nothing on how an earlier run's options are known | its run folder has them | `--only close` needs the same `--map` |
+| after a run that left something open, `--only close` with that run's options | only if that run got as far as the erase (`partition*.events` in its folder) and didn't end well | a run that stopped before ERASE opened nothing |
+| "again" with the same media needs no new read | that, and the kernel's log has no error of the backup's disks since the read (`kernel-errors`) | the design's "and there was no read error" |
+| the first draft of a refused `layout` stays, the next one is `layout-2.json` | the next one is `layout.json`, if the refused try left no file | nothing is written over; the first name that is free is taken |
+| Enter at a question without a usual answer: not said | it asks again, but for "is this the computer?", where it is "no" | |
+| `find_stick` finds the stick | the command looks itself, each time | `find_stick` ends the command if the stick is out or has no BACKOTTER partition |
+| the logs of a run are in RAM: every end says so | not after Enter or `p` on the last screen, which has said it | the computer restarts at once |
+| `dmesg.txt` is one file | one more after each step that needs it | nothing is written over |
+| `rescuer.sh`'s steps, so `--guided` could take any program that is handed in | `--guided` needs `IMAGE_ONLY=1` | the command runs only the image's own programs |

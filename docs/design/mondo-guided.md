@@ -1,7 +1,15 @@
 # Restoring an old Mondo Rescue backup with one guided command
 
-Status: proposed, 2026-12-27, second draft.  Nothing here is built.  The decisions in section 10
-are the user's.  What three reviews of the first draft changed is in section 11.
+Status: version 1 is built, 2026-12-29, with the recommended choice for each decision in section 10
+(user, 2026-12-29; D1: (b), so bko-rescue is as it was).  What the parts pass to each other, and where
+the code differs from this paper, is in mondo-guided-interfaces.md; the user's guide is
+docs/bko-stick-mondo.md.  What three reviews of the first draft changed is in section 11.
+
+Tested: each part, and the whole command on a terminal, with stand-ins for the disks, `bko-mondo` and
+`bko-holt` (section 8, "Unit tests").  **Not tested yet**: anything in the image.  `stick.sh
+--guided` is written, and hasn't run; so the six first runs, the planted faults, and a real
+computer are all still to come.  Step 5 of "Order of work" too: a review of its own, before that.
+Not built: the second piece, and what section 9 leaves out.
 
 This is about someone who has an old Mondo Rescue backup and wants the computer back.  The backup
 is on one disc, or in ISO files on a USB disk.  They start BackOtter's Linux rescue image and type
@@ -504,7 +512,7 @@ another computer.  Connect that disk here, and type these two commands.
 They erase nothing:
 
   mount /dev/sdX1 /mnt/bko-target
-  bko-mondo unpack --media /run/... /run/... --target /mnt/bko-target
+  bko-mondo unpack --media /run/... --media /run/... --target /mnt/bko-target
 
 sdX1 is the new disk's partition: "lsblk" shows it.  The result is a disk with
 files.  It doesn't start a computer.  Any computer with Linux can read it;
@@ -1233,7 +1241,10 @@ tests that matter most:
 
 ### In the private image
 
-`stick.sh NAME ... --guided`: the same test as today, with the same two extra disks that must keep
+(Written on 2026-12-29 and tried against the stand-ins, `Guided` in `test_stick_mondo.py`; no run in
+an image yet.)
+
+`stick.sh NAME ... --guided`, only with `IMAGE_ONLY=1`: the same test as today, with the same two extra disks that must keep
 their SHA-256, the same comparison of the files, the same start of the restored system.  Only
 the middle differs.  `guided.py` sits at the console's screen (as `img-boot.py` does), waits for
 the exact words of each screen, and types the answers.
@@ -1242,7 +1253,9 @@ It must reach the same result as the separate commands.  The proof is the compar
 the source, as now.  Besides, the calls that **write** must be the ones that `rescuer.sh steps` runs, in
 the same order: `--through mount`, `unpack --layout`, `--only boot`, `--only close`.  Two things differ
 on purpose: `--only partition` before them, and the options `--json`, `--expect-plan`, `--erase`,
-`--only-disk` and `--fit`.
+`--only-disk` and `--fit`.  `guided.py calls` compares them with `bko-mondo`'s own page.  At the
+question about the erase the image is asked how much was written to each disk so far: nothing
+but to the stick may have changed since before the command.
 
 First runs, one each:
 
@@ -1436,9 +1449,9 @@ codes of the refusals and of the losses, what the plan's hash covers, the form o
 events, what `load` does with larger and smaller disks, the mount options, the image's inputs, the
 times and the memory.
 
-Not checked, and to be settled while building:
+Not checked, and to be settled in the image (the drivers for exFAT and NTFS are there:
+mondo-guided-interfaces.md, section 7):
 
-- whether the image's kernel has the drivers for exFAT and NTFS;
 - `--only partition` and then `--through mount` with one hash, on a Mondo layout with `--fit`: bko-rescue
   does this with BackOtter's own backups;
 - the boot step run a second time after a copy by `bko-mondo`;

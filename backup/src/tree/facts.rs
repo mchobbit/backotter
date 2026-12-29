@@ -211,25 +211,40 @@ fn read_trim(p: &Path) -> Option<String> {
 }
 
 /// `zpool list -vHP`'s vdev paths by pool.
+///
+/// A pool's line starts with its name.  Its vdevs' lines follow, indented:
+/// the devices by path, among groups (`mirror-0`).
 pub fn parse_zpool_list(out: &str) -> BTreeMap<String, Vec<String>> {
-    let mut pools: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut cur: Option<String> = None;
+    // autorewritten
+    let mut pools = BTreeMap::new();
+    // The vdevs of the pool whose lines these are.
+    let mut vdevs: Option<&mut Vec<String>> = None;
     for line in out.lines() {
-        let Some(first) = line.split('\t').find(|w| !w.is_empty()) else {
+        let Some(first) = line.split('\t').find(|field| !field.is_empty()) else {
             continue;
         };
+        let indented = line.starts_with(['\t', ' ']);
         // The classes of a pool's vdevs are said at the line's start too.
-        let class = matches!(first, "logs" | "cache" | "spares" | "special" | "dedup");
-        if !line.starts_with('\t') && !line.starts_with(' ') && (!class || cur.is_none()) {
-            cur = Some(first.to_string());
-            pools.entry(first.to_string()).or_default();
-        } else if first.starts_with("/dev/") {
-            if let Some(p) = &cur {
-                pools.entry(p.clone()).or_default().push(first.to_string());
-            }
+        // No class comes before the first pool: that is a pool of that name.
+        let class =
+            vdevs.is_some() && matches!(first, "logs" | "cache" | "spares" | "special" | "dedup");
+        if !indented && !class {
+            vdevs = Some(pools.entry(first.to_string()).or_default());
+        } else if first.starts_with("/dev/")
+            && let Some(vdevs) = &mut vdevs
+        {
+            vdevs.push(first.to_string());
         }
     }
     pools
+}
+
+/// `zpool list -H -o name,guid`'s GUIDs by pool.
+pub fn parse_guids(out: &str) -> BTreeMap<String, String> {
+    out.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(pool, guid)| (pool.to_string(), guid.trim().to_string()))
+        .collect()
 }
 
 /// The entries of fstab P; none when it isn't there.
@@ -239,18 +254,10 @@ pub fn parse_zpool_list(out: &str) -> BTreeMap<String, Vec<String>> {
 /// It is there and can't be read.
 pub fn fstab(p: &Path) -> Result<Vec<bko_holt::mounts::FstabEntry>, String> {
     match crate::ns::read_lossy(p) {
-        Ok(t) => Ok(bko_holt::mounts::parse_fstab(&t)),
+        Ok(text) => Ok(bko_holt::mounts::parse_fstab(&text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(format!("{}: {e}", p.display())),
     }
-}
-
-/// `zpool list -H -o name,guid`'s GUIDs by pool.
-pub fn parse_guids(out: &str) -> BTreeMap<String, String> {
-    out.lines()
-        .filter_map(|l| l.split_once('\t'))
-        .map(|(name, guid)| (name.to_string(), guid.trim().to_string()))
-        .collect()
 }
 
 /// The udev link folders an fstab spec is resolved through, with the

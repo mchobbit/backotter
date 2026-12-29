@@ -295,10 +295,6 @@ impl Added {
     }
 }
 
-fn nanos(t: SystemTime) -> Option<u128> {
-    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos())
-}
-
 /// A known_hosts line's key, `TYPE BASE64` (after a `@marker`, if any).
 fn blob(line: &str) -> Option<String> {
     let mut words = line.split_whitespace().skip_while(|w| w.starts_with('@'));
@@ -320,84 +316,89 @@ fn backup(path: &Path) -> PathBuf {
 /// but a plain file at PATH is refused, untouched.  Err after the record
 /// was made: the record stays (the session's next is N + 1).
 pub fn add(dir: &Path, n: usize, path: &Path, line: &str, offered: &[Key]) -> io::Result<()> {
-    if line.contains('\n') || line.is_empty() || path.to_str().is_none_or(|p| p.contains('\n')) {
-        return Err(io::Error::other("not a line for known_hosts"));
+    // autorewritten
+    let bad_line = || io::Error::other("not a line for known_hosts");
+    // The record keeps the path and the line as a line of text each.
+    if line.is_empty() || line.contains('\n') || path.to_str().is_none_or(|p| p.contains('\n')) {
+        return Err(bad_line());
     }
     let parent = path.parent().ok_or_else(|| io::Error::other("no folder"))?;
-    let new_dir = match fs::symlink_metadata(parent) {
-        Ok(m) if m.is_dir() => false,
-        Ok(_) => {
-            return Err(io::Error::other(format!(
-                "{} isn't a folder",
-                parent.display()
-            )));
+    let new_dir = match lstat(parent)? {
+        None => true,
+        Some(m) if m.is_dir() => false,
+        Some(_) => {
+            let why = format!("{} isn't a folder", parent.display());
+            return Err(io::Error::other(why));
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        Err(e) => return Err(e),
     };
-    let ours = blob(line).ok_or_else(|| io::Error::other("not a line for known_hosts"))?;
+
+    let accepted = blob(line).ok_or_else(bad_line)?;
     let also: Vec<String> = offered
         .iter()
         .map(|k| format!("{} {}", k.kind, k.key))
-        .filter(|b| *b != ours)
+        .filter(|key| *key != accepted)
         .collect();
-    let (new_file, lead, mtime, had) = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => {
-            let b = fs::read(path)?;
-            let had = String::from_utf8_lossy(&b)
-                .lines()
-                .filter(|l| blob(l).is_some_and(|x| x == ours || also.contains(&x)))
-                .map(str::to_string)
-                .collect();
-            (
-                false,
-                b.last().is_some_and(|c| *c != b'\n'),
-                m.modified().ok().and_then(nanos),
-                had,
-            )
+
+    let there = lstat(path)?;
+    let before = match &there {
+        None => Vec::new(),
+        Some(m) if m.is_file() => fs::read(path)?,
+        Some(_) => {
+            let why = format!("{} isn't a plain file", path.display());
+            return Err(io::Error::other(why));
         }
-        Ok(_) => {
-            return Err(io::Error::other(format!(
-                "{} isn't a plain file",
-                path.display()
-            )));
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (true, false, None, Vec::new()),
-        Err(e) => return Err(e),
     };
-    let old = fs::symlink_metadata(backup(path)).is_ok();
-    let a = Added {
+    let had = String::from_utf8_lossy(&before)
+        .lines()
+        .filter(|l| blob(l).is_some_and(|key| key == accepted || also.contains(&key)))
+        .map(str::to_string)
+        .collect();
+    let new_file = there.is_none();
+    let added = Added {
         path: path.to_path_buf(),
         new_file,
         new_dir,
-        lead,
+        lead: before.last().is_some_and(|b| *b != b'\n'),
         line: line.to_string(),
-        mtime,
+        mtime: there.and_then(|m| nanos(m.modified().ok()?)),
         also,
         had,
-        old,
+        old: fs::symlink_metadata(backup(path)).is_ok(),
     };
-    let rec = dir.join(format!("{RECORD}{n}"));
-    let mut r = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&rec)?;
-    r.write_all(a.text().as_bytes())?;
-    drop(r);
+
+    create(&dir.join(format!("{RECORD}{n}")))?.write_all(added.text().as_bytes())?;
     if new_dir {
         fs::DirBuilder::new().mode(0o700).create(parent)?;
     }
-    let mut f = if new_file {
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?
+    let mut file = if new_file {
+        create(path)?
     } else {
         OpenOptions::new().append(true).open(path)?
     };
-    f.write_all(&a.bytes())
+    file.write_all(&added.bytes())
+}
+
+/// What is at PATH, a link not followed; None when nothing is.
+fn lstat(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Nanoseconds since 1970; None before it.
+fn nanos(t: SystemTime) -> Option<u128> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_nanos())
+}
+
+/// A new 0600 file at PATH, where nothing may be yet.
+fn create(path: &Path) -> io::Result<fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 /// Every addition recorded in DIR taken out, newest first; the records

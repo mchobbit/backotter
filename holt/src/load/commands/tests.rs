@@ -25696,7 +25696,7 @@ fn a_dataset_counted_empty_that_takes_room_is_said() {
     let idle = |refers: &'static str, used: &'static str| [("mounted", "no"), ("objects", "2"), ("referenced", refers), ("used", used)];
     let (big, limit, snaps, empty) = (idle("5368709120", "5368709120"), idle("1048576", "1048576"), idle("98304", "3221225472"), idle("98304", "98304"));
     let (top, below) = (idle("98304", "3221323776"), idle("98304", "3221225472"));
-    let v = freebsd_zfs_with(&[], &[
+    let mut v = freebsd_zfs_with(&[], &[
         ("zroot/big", &big, &[]),
         ("zroot/limit", &limit, &[]),
         ("zroot/snaps", &snaps, &[]),
@@ -25706,7 +25706,6 @@ fn a_dataset_counted_empty_that_takes_room_is_said() {
         ("zroot/top/below", &below, &[]),
         ("zroot/unknown", &empty, &[]),
     ]);
-    let mut v = v;
     for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
         if d.get_str("name") == Some("zroot/unknown") {
             d.put("referenced", Value::Null);
@@ -25714,7 +25713,7 @@ fn a_dataset_counted_empty_that_takes_room_is_said() {
     }
     let notes = freebsd_plan(&v).notes;
     let lost = notes.iter().find(|n| n.starts_with("ZFS datasets that weren't mounted when the dump was made, so")).unwrap();
-    assert!(lost.contains(": zroot/big (5.0 GiB), zroot/unknown; they are made empty ("), "{lost}");
+    assert!(lost.contains(": zroot/big (5 GiB), zroot/unknown; they are made empty ("), "{lost}");
     let small = notes.iter().find(|n| n.contains("take no more room than an empty one")).unwrap();
     assert!(small.contains("zroot/snaps (96 KiB), zroot/top/below (96 KiB);"), "{small}");
     for ds in ["zroot/limit", "zroot/empty", "zroot/top ("] {
@@ -25725,7 +25724,7 @@ fn a_dataset_counted_empty_that_takes_room_is_said() {
     assert!(accepts("zroot/big") && accepts("zroot/unknown") && !accepts("zroot/snaps") && !accepts("zroot/empty"));
     let all = v.arr_at(&["storage", "zfs", "tools", "datasets"]);
     let warned = crate::report::unmounted_data(all, Some("zroot/ROOT/default"));
-    assert!(warned.iter().any(|w| w.contains("zroot/big (5.0 GiB)")), "{warned:?}");
+    assert!(warned.iter().any(|w| w.contains("zroot/big (5 GiB)")), "{warned:?}");
     assert!(!warned.iter().any(|w| w.contains("zroot/empty") || w.contains("zroot/limit")), "{warned:?}");
 }
 

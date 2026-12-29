@@ -239,34 +239,37 @@ pub(super) fn put_stick_json(m: &mut dyn Media, at: &Path, v: &Value) -> std::io
     })
 }
 
-/// Why the system.json now in the machine's folder D refuses this write of
-/// DOC: it names another machine (`stick_other_machine`), or it is a later
+/// Why the system.json now in the machine's folder D refuses (3) this write
+/// of DOC: it names another machine (`stick_other_machine`), or it is a later
 /// backup of the same repository (`stick_newer`), its `.sha256` matching or
-/// not.
+/// not.  One that can't be read, or isn't JSON, refuses nothing.
 ///
 /// A run seldom meets the second: its step 8 takes the `sequence` of a
 /// copy whose `.sha256` matches, so what it writes is later still, and
 /// goes over that copy (`cmd::after_pass` notes it).  The refusal says so:
 /// any run does it, a timer's too.
 fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
+    // autorewritten
     let Some(there) = fs::read_to_string(d.join(SYSTEM))
         .ok()
-        .and_then(|t| bko_holt::json::parse(&t).ok())
+        .and_then(|text| bko_holt::json::parse(&text).ok())
     else {
         return Ok(());
     };
-    if let Some(id) = there.str_at(&["machine", "install_id"]) {
-        if !id.eq_ignore_ascii_case(folder) {
-            return Err(refused(
-                "stick_other_machine",
-                format!(
-                    "the stick's folder {MACHINES}/{folder}/ holds the system.json of another machine (install ID {id}): it was copied or edited by hand; nothing was written (remove that folder from the stick to write this machine's)"
-                ),
-            ));
-        }
+    if let Some(id) = there.str_at(&["machine", "install_id"])
+        && !id.eq_ignore_ascii_case(folder)
+    {
+        return Err(refused(
+            "stick_other_machine",
+            format!(
+                "the stick's folder {MACHINES}/{folder}/ holds the system.json of another machine (install ID {id}): it was copied or edited by hand; nothing was written (remove that folder from the stick to write this machine's)"
+            ),
+        ));
     }
-    let same = there.str_at(&["backup", "repository_id"]).is_some()
-        && there.str_at(&["backup", "repository_id"]) == doc.str_at(&["backup", "repository_id"]);
+    let repository = ["backup", "repository_id"];
+    let same = there
+        .str_at(&repository)
+        .is_some_and(|id| doc.str_at(&repository) == Some(id));
     match (there.get_u64("sequence"), doc.get_u64("sequence")) {
         // DECISION(later-backup-on-stick): `bko-backup stick` refuses to replace a later copy on
         // the stick; a run writes over it, and says so. Alternative: a run refuses too (open
@@ -282,45 +285,49 @@ fn other_machine(d: &Path, folder: &str, doc: &Value) -> Result<(), Stop> {
 }
 
 /// Carries out STEPS for the machine's folder D: NEW the bytes for
-/// `system.json.new`.
+/// `system.json.new`.  It stops at the first that fails.
 fn steps(d: &Path, steps: &[WriteStep], new: &[u8]) -> std::io::Result<()> {
-    let mut removed = false;
-    for s in steps {
-        match s {
+    // autorewritten
+    let [system, sum, prev, prev_sum, system_new] =
+        [SYSTEM, SUM, PREV, PREV_SUM, NEW].map(|name| d.join(name));
+    let mut folder_removed = false;
+    for step in steps {
+        match step {
             WriteStep::RemovePrev => {
-                gone(&d.join(PREV))?;
-                gone(&d.join(PREV_SUM))?;
+                gone(&prev)?;
+                gone(&prev_sum)?;
             }
             WriteStep::RemoveOld => {
-                for f in [SYSTEM, SUM, PREV, PREV_SUM, NEW] {
-                    gone(&d.join(f))?;
+                for p in [&system, &sum, &prev, &prev_sum, &system_new] {
+                    gone(p)?;
                 }
             }
             WriteStep::RemoveFolder => {
                 // Only an empty folder goes: its restore-logs/ keep it.
-                removed = d.is_dir() && fs::remove_dir(d).is_ok();
+                folder_removed = d.is_dir() && fs::remove_dir(d).is_ok();
             }
             WriteStep::WriteNew => {
                 fs::create_dir_all(d)?;
-                put(&d.join(NEW), new)?;
+                put(&system_new, new)?;
             }
             WriteStep::PrevAside => {
-                if d.join(SYSTEM).exists() {
-                    moved(&d.join(SYSTEM), &d.join(PREV))?;
-                    if d.join(SUM).exists() {
-                        moved(&d.join(SUM), &d.join(PREV_SUM))?;
+                if system.exists() {
+                    moved(&system, &prev)?;
+                    if sum.exists() {
+                        moved(&sum, &prev_sum)?;
                     } else {
-                        gone(&d.join(PREV_SUM))?;
+                        // The sum goes with its file: an older one's never stays.
+                        gone(&prev_sum)?;
                     }
                 }
             }
-            WriteStep::NewInPlace => moved(&d.join(NEW), &d.join(SYSTEM))?,
-            WriteStep::WriteSum => put(
-                &d.join(SUM),
-                format!("{}  {SYSTEM}\n", bko_holt::bytes::sha256_hex(new)).as_bytes(),
-            )?,
+            WriteStep::NewInPlace => moved(&system_new, &system)?,
+            WriteStep::WriteSum => {
+                let hex = bko_holt::bytes::sha256_hex(new);
+                put(&sum, format!("{hex}  {SYSTEM}\n").as_bytes())?;
+            }
             WriteStep::SyncDir => {
-                if removed {
+                if folder_removed {
                     sync_dir(d.parent().unwrap_or(d))?;
                 } else if d.is_dir() {
                     sync_dir(d)?;
@@ -332,26 +339,22 @@ fn steps(d: &Path, steps: &[WriteStep], new: &[u8]) -> std::io::Result<()> {
 }
 
 /// The answer's warnings, as bko-holt and good.rs give them: codes and
-/// words.
+/// words.  The room's come first, then those about the file W writes (DOC,
+/// or its body without the layout).
 fn warnings(s: &Stick, w: &StickWrite, doc: &Value) -> Vec<(&'static str, String)> {
-    let mut out: Vec<(&'static str, String)> = Vec::new();
-    let written = match w {
-        StickWrite::Whole { warnings, .. } => {
-            out.extend(warnings.iter().map(|x| (x.code, x.text.clone())));
-            Some(doc.clone())
-        }
+    // autorewritten
+    use std::borrow::Cow;
+    let (room, written) = match w {
+        StickWrite::Whole { warnings, .. } => (warnings, Some(Cow::Borrowed(doc))),
         StickWrite::WithoutLayout { body, warnings, .. } => {
-            out.extend(warnings.iter().map(|x| (x.code, x.text.clone())));
-            bko_holt::json::parse(body).ok()
+            (warnings, bko_holt::json::parse(body).ok().map(Cow::Owned))
         }
-        StickWrite::RemoveOld { .. } => None,
+        StickWrite::RemoveOld { .. } => return Vec::new(),
     };
+    let mut out: Vec<_> = room.iter().map(|x| (x.code, x.text.clone())).collect();
     if let Some(v) = written {
-        out.extend(
-            bko_holt::stick::schema_warnings(&s.marker, &v)
-                .into_iter()
-                .map(|x| (x.code, x.text)),
-        );
+        let schema = bko_holt::stick::schema_warnings(&s.marker, &v);
+        out.extend(schema.into_iter().map(|x| (x.code, x.text)));
         out.extend(super::good::warnings(&s.marker_doc, &v));
     }
     out
@@ -361,22 +364,16 @@ fn warnings(s: &Stick, w: &StickWrite, doc: &Value) -> Vec<(&'static str, String
 /// `stick_write` makes it (`without_layout` with B's own
 /// `layout_left_out`, printed as bko-holt prints `body`).
 pub(super) fn body_of(b: &[u8], doc: &Value) -> bool {
-    let Some(v) = std::str::from_utf8(b)
-        .ok()
-        .and_then(|t| bko_holt::json::parse(t).ok())
-    else {
-        return false;
+    // autorewritten
+    let left_out = || {
+        let v = bko_holt::json::parse(std::str::from_utf8(b).ok()?).ok()?;
+        let why = v.get(bko_holt::stick::LAYOUT_LEFT_OUT_KEY)?;
+        Some((why.get_str("code")?.to_string(), why.get_u64("bytes")?))
     };
-    let (Some(code), Some(bytes)) = (
-        v.str_at(&["layout_left_out", "code"]),
-        v.get("layout_left_out").and_then(|l| l.get_u64("bytes")),
-    ) else {
-        return false;
-    };
-    bko_holt::stick::without_layout(doc, code, bytes)
-        .pretty()
-        .as_bytes()
-        == b
+    left_out().is_some_and(|(code, bytes)| {
+        let body = bko_holt::stick::without_layout(doc, &code, bytes).pretty();
+        body.as_bytes() == b
+    })
 }
 
 /// Writes W to the partition mounted at AT of stick S, as the module

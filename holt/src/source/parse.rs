@@ -370,34 +370,98 @@ pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
 ///
 /// Why it can't be read.
 pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let v = crate::json::parse(text)
+    // autorewritten
+    let json = crate::json::parse(text)
         .or_else(|_| crate::json::parse(&text.replace(r"\x", r"\\x")))
         .map_err(|e| e.to_string())?;
-    let mut out = Vec::new();
-    let mut found = false;
-    for r in v.get_arr("report").into_iter().flatten() {
-        for row in r
-            .get_arr(kind)
-            .inspect(|_| found = true)
-            .into_iter()
-            .flatten()
-        {
+    let mut rows = Vec::new();
+    let mut listed = false;
+    for list in json
+        .arr_at(&["report"])
+        .iter()
+        .filter_map(|r| r.get_arr(kind))
+    {
+        listed = true;
+        for row in list {
             let Value::Obj(fields) = row else {
                 return Err(format!("a {kind:?} row that is no object"));
             };
-            out.push(
-                fields
-                    .iter()
-                    .map(|(k, x)| (k.clone(), field_of(x)))
-                    .collect(),
-            );
+            let fields = fields.iter().map(|(name, v)| (name.clone(), field_of(v)));
+            rows.push(fields.collect());
         }
     }
-    if found {
-        Ok(out)
+    if listed {
+        Ok(rows)
     } else {
         Err(format!("no {kind:?} list in it"))
     }
+}
+
+/// A field of an LVM row as text: null is empty.
+fn field_of(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.trim().to_string(),
+        Value::Null => String::new(),
+        other => other.compact(),
+    }
+}
+
+/// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
+pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
+    r.get("vg_attr")
+        .is_some_and(|attr| attr.chars().nth(2) == Some('x'))
+}
+
+/// Whether `pvs --foreign --shared` with the system ID and lock type
+/// failed, saying ERR, as this lvm2 knows no such option (glibc's words,
+/// musl's) or field: it passes over no VG for them.
+pub fn lvm_too_old(err: &str) -> bool {
+    // autorewritten
+    let ends = [
+        "Unrecognised field: vg_systemid",
+        "Unrecognised field: vg_lock_type",
+        "unrecognized option '--foreign'",
+        "unrecognized option '--shared'",
+        "unrecognized option: foreign",
+        "unrecognized option: shared",
+    ];
+    err.lines()
+        .map(str::trim_end)
+        .any(|l| ends.iter().any(|end| l.ends_with(end)))
+}
+
+/// The regular expression of exactly PATH, for an LVM filter.  LVM's
+/// configuration takes one of two backslashes away inside a string, so one
+/// of PATH's own (`dm_escaped`'s `\xNN`) is four.
+pub fn regex_exact(path: &str) -> String {
+    // autorewritten
+    let mut regex = String::from("^");
+    for c in path.chars() {
+        if c == '\\' {
+            regex.push_str(r"\\\\");
+        } else {
+            if ".^$|?*+()[]{}".contains(c) {
+                regex.push('\\');
+            }
+            regex.push(c);
+        }
+    }
+    regex.push('$');
+    regex
+}
+
+/// A thin pool's metadata superblock (its first block): whether the
+/// kernel's `needs_check` flag is set; None when it isn't one (the magic,
+/// 27022010, at byte 32; the flags, bit 0 `needs_check`, at byte 4).
+pub fn thin_needs_check(sb: &[u8]) -> Option<bool> {
+    let magic = u64::from_le_bytes(sb.get(32..40)?.try_into().ok()?);
+    let flags = u32::from_le_bytes(sb.get(4..8)?.try_into().ok()?);
+    (magic == 27_022_010).then_some(flags & 1 != 0)
+}
+
+/// LVM's device-mapper name of VG/LV (each `-` doubled).
+pub fn dm_name(vg: &str, lv: &str) -> String {
+    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
 }
 
 /// The device's own ID in `btrfs inspect-internal dump-super`'s output.
@@ -443,35 +507,6 @@ pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
         }
     }
     devs
-}
-
-/// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
-pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
-    r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')
-}
-
-/// Whether `pvs --foreign --shared` with the system ID and lock type
-/// failed, saying ERR, as this lvm2 knows no such option (glibc's words,
-/// musl's) or field: it passes over no VG for them.
-pub fn lvm_too_old(err: &str) -> bool {
-    let ends = [
-        "Unrecognised field: vg_systemid",
-        "Unrecognised field: vg_lock_type",
-        "unrecognized option '--foreign'",
-        "unrecognized option '--shared'",
-        "unrecognized option: foreign",
-        "unrecognized option: shared",
-    ];
-    err.lines()
-        .any(|l| ends.iter().any(|e| l.trim_end().ends_with(e)))
-}
-
-fn field_of(x: &Value) -> String {
-    match x {
-        Value::Str(s) => s.trim().to_string(),
-        Value::Null => String::new(),
-        other => other.compact(),
-    }
 }
 
 /// A pool `zpool import -d ...` finds: its name, numeric ID and state.
@@ -1032,42 +1067,6 @@ pub fn abroot_present(grub_cfg: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// The regular expression of exactly PATH, for an LVM filter.  LVM's
-/// configuration takes one of two backslashes away inside a string, so one
-/// of PATH's own (`dm_escaped`'s `\xNN`) is four.
-pub fn regex_exact(path: &str) -> String {
-    let mut s = String::from("^");
-    for c in path.chars() {
-        if c == '\\' {
-            s.push_str(r"\\\\");
-            continue;
-        }
-        if ".^$|?*+()[]{}".contains(c) {
-            s.push('\\');
-        }
-        s.push(c);
-    }
-    s.push('$');
-    s
-}
-
-/// A thin pool's metadata superblock (its first block): whether the
-/// kernel's `needs_check` flag is set; None when it isn't one (the magic,
-/// 27022010, at byte 32; the flags, bit 0 `needs_check`, at byte 4).
-pub fn thin_needs_check(sb: &[u8]) -> Option<bool> {
-    let magic = u64::from_le_bytes(sb.get(32..40)?.try_into().ok()?);
-    if magic != 27_022_010 {
-        return None;
-    }
-    let flags = u32::from_le_bytes(sb.get(4..8)?.try_into().ok()?);
-    Some(flags & 1 != 0)
-}
-
-/// LVM's device-mapper name of VG/LV (each `-` doubled).
-pub fn dm_name(vg: &str, lv: &str) -> String {
-    format!("{}-{}", vg.replace('-', "--"), lv.replace('-', "--"))
 }
 
 /// A /dev/disk/by-* link's name decoded: udev writes each byte outside its

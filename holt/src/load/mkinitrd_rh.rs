@@ -290,75 +290,90 @@ impl Builder<'_> {
     /// What / is on that a nash image has to open or assemble first (LUKS,
     /// LVM, md RAID; "LVM on LUKS"), or None: anywhere in the stack under
     /// fstab's / by the device it resolves to (else the mount's), and under
-    /// every device of its btrfs.
+    /// every device of its btrfs.  Where neither says which device it is,
+    /// the name fstab gives it may tell.
     fn root_on_a_stack(&self) -> Option<String> {
-        let at_root = |k: &str, sect: &str, dev: &str| -> Option<String> {
+        // autorewritten
+        let entry_of_root = |section: &str, key: &str| {
             self.layout
-                .arr(&["storage", sect])
+                .arr(&["storage", section])
                 .iter()
-                .find(|e| s(e, k).as_deref() == Some("/"))
-                .and_then(|e| s(e, dev))
+                .find(|e| e.get_str(key) == Some("/"))
         };
-        let spec = at_root("file", "fstab", "spec").unwrap_or_default();
-        let Some(dev) = at_root("file", "fstab", "resolves_to")
-            .or_else(|| at_root("target", "mounts", "device"))
+        let line = entry_of_root("fstab", "file");
+        let Some(root) = line
+            .and_then(|l| s(l, "resolves_to"))
+            .or_else(|| s(entry_of_root("mounts", "target")?, "device"))
         else {
-            // Nothing says which device it is: its name may.
-            return spec
-                .starts_with("/dev/mapper/")
-                .then_some("LUKS or LVM")
-                .or_else(|| spec.starts_with("/dev/md").then_some("md RAID"))
-                .map(str::to_string);
+            let spec = line?.get_str("spec")?;
+            return if spec.starts_with("/dev/mapper/") {
+                Some("LUKS or LVM".into())
+            } else if spec.starts_with("/dev/md") {
+                Some("md RAID".into())
+            } else {
+                None
+            };
         };
-        let mut todo: std::collections::VecDeque<String> = [dev.clone()].into();
-        if let Some(fs) = self.btrfs_fs_on(&dev) {
-            todo.extend(
-                fs.get("devices")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| s(d, "device").or_else(|| d.as_str().map(str::to_string))),
-            );
+
+        let mut kinds: Vec<&str> = Vec::new();
+        for name in self.stack_under(root) {
+            let kind = self.layout.device(&name).and_then(stack_kind);
+            kinds.extend(kind.filter(|k| !kinds.contains(k)));
         }
-        let mut seen: Vec<String> = Vec::new();
-        let mut on: Vec<&str> = Vec::new();
-        while let Some(n) = todo.pop_front() {
-            if seen.contains(&n) {
+        (!kinds.is_empty()).then(|| kinds.join(" on "))
+    }
+
+    /// ROOT, the other devices of its btrfs, and all that these are on, each
+    /// once and the nearest first.
+    fn stack_under(&self, root: String) -> Vec<String> {
+        // autorewritten
+        let btrfs = self.btrfs_fs_on(&root);
+        let mut todo = std::collections::VecDeque::from([root]);
+        todo.extend(
+            btrfs
+                .iter()
+                .flat_map(|fs| fs.arr_at(&["devices"]))
+                .filter_map(|d| s(d, "device").or_else(|| d.as_str().map(str::to_string))),
+        );
+        let mut found = Vec::new();
+        while let Some(name) = todo.pop_front() {
+            if found.contains(&name) {
                 continue;
             }
-            if let Some(d) = self.layout.device(&n) {
-                let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
-                let what = if dm("target") == Some("crypt")
-                    || dm("dm_uuid").is_some_and(|u| u.starts_with("CRYPT-"))
-                {
-                    Some("LUKS")
-                } else if dm("target") == Some("lvm")
-                    || dm("dm_uuid").is_some_and(|u| u.starts_with("LVM-"))
-                {
-                    Some("LVM")
-                } else {
-                    d.get("md").filter(|m| !m.is_null()).map(|_| "md RAID")
-                };
-                on.extend(what.filter(|w| !on.contains(w)));
-                todo.extend(self.layout.slaves(&n));
-                // A partition of an array is on the array.
-                todo.extend(
-                    self.layout
-                        .arr(&["storage", "md_arrays"])
-                        .iter()
-                        .filter(|a| {
-                            a.get("partitions")
-                                .and_then(Value::as_array)
-                                .into_iter()
-                                .flatten()
-                                .any(|p| s(p, "name").as_deref() == Some(n.as_str()))
-                        })
-                        .filter_map(|a| s(a, "name")),
-                );
-            }
-            seen.push(n);
+            todo.extend(self.layout.slaves(&name));
+            // A partition of an array is on the array.
+            let has_it = |array: &&Value| {
+                array
+                    .arr_at(&["partitions"])
+                    .iter()
+                    .any(|p| p.get_str("name") == Some(&name))
+            };
+            let arrays = self.layout.arr(&["storage", "md_arrays"]).iter();
+            todo.extend(arrays.filter(has_it).filter_map(|a| s(a, "name")));
+            found.push(name);
         }
-        (!on.is_empty()).then(|| on.join(" on "))
+        found
+    }
+}
+
+/// What a nash image would have to do for DEVICE, a dump's entry: open it
+/// (LUKS, LVM) or assemble it (md RAID); None for a plain one.
+fn stack_kind(device: &Value) -> Option<&'static str> {
+    // autorewritten
+    let is_dm = |target: &str, uuid: &str| {
+        device.str_at(&["dm", "target"]) == Some(target)
+            || device
+                .str_at(&["dm", "dm_uuid"])
+                .is_some_and(|u| u.starts_with(uuid))
+    };
+    if is_dm("crypt", "CRYPT-") {
+        Some("LUKS")
+    } else if is_dm("lvm", "LVM-") {
+        Some("LVM")
+    } else if device.get("md").is_some_and(|md| !md.is_null()) {
+        Some("md RAID")
+    } else {
+        None
     }
 }
 

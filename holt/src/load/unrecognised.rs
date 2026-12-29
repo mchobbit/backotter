@@ -131,12 +131,14 @@ impl Named {
     }
 }
 
+/// The text at key K of V.
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
+    v.get_str(k)
 }
 
+/// The list at PATH in V; empty where there is none.
 fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
-    v.at(path).and_then(Value::as_array).map_or(&[], |a| a)
+    v.arr_at(path)
 }
 
 /// The systems whose restore tree is their own partitions, made by their own
@@ -151,106 +153,116 @@ fn own_tree(v: &Value) -> bool {
         || super::easyos::of(v).is_some()
 }
 
-/// Whether a mount of type T needs a filesystem on its device: not swap,
-/// ZFS (its pool's), a bind, memory, a kernel view or the network.  (mfs:
-/// OpenBSD's /tmp names the swap partition.)
+/// Mount types that need no filesystem on a device, besides `PSEUDO`'s.
+const NO_FS_NEEDED: &[&str] = &[
+    // Swap, ZFS (its pool's), and fstab's words for no type.
+    "swap",
+    "zfs",
+    "none",
+    "ignore",
+    // Memory: OpenBSD's /tmp, whose line names the swap partition.
+    "mfs",
+    // Kernel views.
+    "devfs",
+    "fdesc",
+    "fdescfs",
+    "procfs",
+    "linprocfs",
+    "linsysfs",
+    "kernfs",
+    "ptyfs",
+    // Another directory's files.
+    "nullfs",
+    "null",
+    "lofs",
+    "unionfs",
+    "union",
+    // The network's, or the host's of a virtual machine.
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smbfs",
+    "smb3",
+    "sshfs",
+    "fuse.sshfs",
+    "9p",
+    "virtiofs",
+    "ceph",
+    "glusterfs",
+    "fuse.glusterfs",
+];
+
+/// Whether a mount of type T needs a filesystem on its device.
 fn needs_fs(t: &str) -> bool {
     // (squashfs is among the pseudo ones for its loop mounts; a partition
     // fstab mounts as one needs it all the same.)
-    if t != "squashfs" && crate::mounts::PSEUDO.contains(&t) {
-        return false;
-    }
-    !matches!(
-        t,
-        "swap"
-            | "zfs"
-            | "none"
-            | "ignore"
-            | "mfs"
-            | "devfs"
-            | "fdesc"
-            | "fdescfs"
-            | "procfs"
-            | "linprocfs"
-            | "linsysfs"
-            | "kernfs"
-            | "ptyfs"
-            | "nullfs"
-            | "null"
-            | "lofs"
-            | "unionfs"
-            | "union"
-            | "nfs"
-            | "nfs4"
-            | "cifs"
-            | "smbfs"
-            | "smb3"
-            | "sshfs"
-            | "fuse.sshfs"
-            | "9p"
-            | "virtiofs"
-            | "ceph"
-            | "glusterfs"
-            | "fuse.glusterfs"
-    )
+    let pseudo = t != "squashfs" && crate::mounts::PSEUDO.contains(&t);
+    !pseudo && !NO_FS_NEEDED.contains(&t)
+}
+
+/// Whether the dump says that it recognised nothing on device D itself: only
+/// an explicit `"content": null` does, as a partitioned disk may have no such
+/// key.
+fn null_content(d: &Value) -> bool {
+    d.get("content").is_some_and(Value::is_null)
+}
+
+/// The type of the partition table on D.
+fn table_type(d: &Value) -> Option<&str> {
+    d.str_at(&["partition_table", "type"])
+}
+
+/// Whether the dump has partitions on D, a BSD disklabel's included.
+fn has_partitions(d: &Value) -> bool {
+    !arr(d, &["partitions"]).is_empty() || !arr(d, &["label_partitions"]).is_empty()
 }
 
 /// Whether device D has nothing recognised on it and nothing else says what
-/// load does with it.  Only an explicit `"content": null` counts: a
-/// partitioned disk may have no such key.  WHOLE: D is a whole disk, whose
-/// sector 0 the dump always reads as `boot_code` (`kind: none` when it is
-/// all zero), and reads as an MBR `partition_table` when it ends in 55AA
-/// (a loader put on a filesystem on the whole disk): only its partitions
-/// make it a container (`probe-3`).  (A whole disk with a
-/// GPT: `under_gpt`.)
+/// load does with it.  WHOLE: D is a whole disk.  (One with a GPT:
+/// `under_gpt`.)
 fn blank(d: &Value, whole: bool) -> bool {
+    // autorewritten
     let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
-    let mbr = d
-        .at(&["partition_table", "type"])
-        .and_then(Value::as_str)
-        .is_some_and(|t| matches!(t, "dos" | "mbr"));
-    let some = |k: &str| {
-        d.get(k)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-    };
-    d.get("content").is_some_and(Value::is_null)
-        // Removable media and memory, none of a restore's: Debian's fstab
-        // line for a floppy or CD drive, which have no `content` when the
-        // dump finds no filesystem in them.
-        && !matches!(
-            d.get("kind").and_then(Value::as_str),
-            Some("rom" | "floppy" | "loop" | "zram" | "nbd" | "ram")
-        )
-        // Written byte for byte: a raw partition or volume, an unmounted
-        // ESP, a boot partition's code.
-        && !set("raw_partition")
-        && !set("raw_volume")
-        && !set("esp_image")
-        && (whole || !set("boot_code"))
-        // A container of partitions, or a softraid chunk or key disk.
-        && ((whole && mbr) || !set("partition_table"))
-        && !some("partitions")
-        && !some("label_partitions")
-        && !set("softraid_volume")
-        // Plain dm-crypt: crypttab's at each boot (a random key), or a
-        // problem of its own.
-        && d.at(&["dm", "crypt_type"]).and_then(Value::as_str) != Some("PLAIN")
+    // Removable media and memory, none of a restore's: Debian's fstab line
+    // for a floppy or CD drive, which have no `content` when the dump finds
+    // no filesystem in them.
+    let removable = matches!(
+        s(d, "kind"),
+        Some("rom" | "floppy" | "loop" | "zram" | "nbd" | "ram")
+    );
+    // Written byte for byte: a raw partition or volume, an unmounted ESP, a
+    // boot partition's code.  (Of a whole disk the dump always reads sector 0
+    // as `boot_code`, `kind: none` when it is all zero.)
+    let copied = set("raw_partition")
+        || set("raw_volume")
+        || set("esp_image")
+        || (!whole && set("boot_code"));
+    // A whole disk whose sector 0 ends in 55AA is read as one with an MBR,
+    // also where that is a loader put on a filesystem on the disk itself:
+    // only its partitions make it a container (`probe-3`).
+    let mbr = matches!(table_type(d), Some("dos" | "mbr"));
+    let table = set("partition_table") && !(whole && mbr);
+    let container = table || has_partitions(d);
+    // A softraid chunk or key disk.
+    let softraid = set("softraid_volume");
+    // Plain dm-crypt: crypttab's at each boot (a random key), or a problem of
+    // its own.
+    let plain_crypt = d.str_at(&["dm", "crypt_type"]) == Some("PLAIN");
+    null_content(d) && !(removable || copied || container || softraid || plain_crypt)
 }
 
 /// Whether the whole disk or md array D has a GPT and nothing recognised on
 /// itself, which is what a dump has of a filesystem made over an older GPT
 /// whose backup copy is still there (`report::examine` looks for none on a
-/// GPT disk).  With partitions in the table (shown by the kernel still: a btrfs
-/// leaves the primary copy alone) on Linux only, where a mount's device is
-/// the one it names.
+/// GPT disk).  With partitions in the table (shown by the kernel still: a
+/// btrfs leaves the primary copy alone) on Linux only, where a mount's device
+/// is the one it names.
 fn under_gpt(d: &Value, linux: bool) -> bool {
-    let none = |k: &str| (arr(d, &[k])).is_empty();
-    d.get("content").is_some_and(Value::is_null)
+    null_content(d)
         && s(d, "kind").is_none_or(|k| matches!(k, "disk" | "md"))
         && !crate::rawpart::unmapped_kind(d)
-        && d.at(&["partition_table", "type"]).and_then(Value::as_str) == Some("gpt")
-        && (linux || none("partitions") && none("label_partitions"))
+        && table_type(d) == Some("gpt")
+        && (linux || !has_partitions(d))
 }
 
 /// Whether load mounts fstab's line E all the same when it is `noauto`
@@ -262,29 +274,31 @@ fn mounted_anyway(e: &Value) -> bool {
         || at.starts_with("/boot/")
 }
 
+/// Whether entry E names a /dev/X.eli: it is about what is inside the GELI.
+fn inside_geli(e: &Value) -> bool {
+    e.get_bool("eli") == Some(true)
+}
+
 /// The source device a mount, fstab or backup source entry E names as SRC:
 /// the GELI provider for a /dev/X.eli one (`other::geli::fstab_src`).
 fn provider<'a>(v: &'a Value, e: &Value, src: &'a str) -> &'a str {
-    if e.get("eli").and_then(Value::as_bool) != Some(true) {
+    if !inside_geli(e) {
         return src;
     }
     device_in(v, src)
-        .and_then(|d| d.at(&["geli", "provider"]))
-        .and_then(Value::as_str)
+        .and_then(|d| d.str_at(&["geli", "provider"]))
         .unwrap_or(src)
 }
 
 /// Whether D is GELI whose contents the dump doesn't tell of, and entry E is
 /// what is in it (`Named::untold`).
 fn untold_geli(d: &Value, e: &Value) -> bool {
-    e.get("eli").and_then(Value::as_bool) == Some(true)
-        && d.at(&["content", "type"]).and_then(Value::as_str) == Some("geli")
-        && d.get("geli").is_none()
+    inside_geli(e) && d.str_at(&["content", "type"]) == Some("geli") && d.get("geli").is_none()
 }
 
 /// Whether entry E's options have one of ANY.
 fn has_option(e: &Value, any: &[&str]) -> bool {
-    s(e, "options").is_some_and(|o| o.split(',').any(|o| any.contains(&o)))
+    s(e, "options").is_some_and(|all| all.split(',').any(|o| any.contains(&o)))
 }
 
 /// What messages call device D, of source name DEV: an LV's `VG/LV`.

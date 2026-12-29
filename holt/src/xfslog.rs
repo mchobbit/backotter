@@ -65,11 +65,11 @@ impl Log {
     }
 }
 
-/// `xfs_logprint -t`'s state, from its output.
+/// Whether `xfs_logprint -t`'s output says the log is clean; None when it
+/// says neither clean nor dirty.
 pub fn parse_logprint(out: &str) -> Option<bool> {
-    let at = out.find("state: <")? + "state: <".len();
-    let rest = &out[at..];
-    match &rest[..rest.find('>')?] {
+    let (_, rest) = out.split_once("state: <")?;
+    match rest.split_once('>')?.0 {
         "CLEAN" => Some(true),
         "DIRTY" => Some(false),
         _ => None,
@@ -78,16 +78,18 @@ pub fn parse_logprint(out: &str) -> Option<bool> {
 
 /// What the log of the XFS on DEV (kernel name KNAME) needs.
 pub fn state(sys: &Sys, dev: &str, kname: &str) -> Log {
+    // autorewritten
     if crate::sys::safe_name(kname, b"-_") && sys.is_dir(&format!("/sys/fs/xfs/{kname}")) {
         return Log::Active;
     }
     if !sys.installed("xfs_logprint") {
         return Log::Unknown("no xfs_logprint".into());
     }
-    match sys.run_any("xfs_logprint", &["-t", dev]).as_deref().map(parse_logprint) {
-        Some(Some(true)) => Log::Clean,
-        Some(Some(false)) => Log::Dirty,
-        _ => Log::Unknown(format!("xfs_logprint -t {dev} gave no state")),
+    let out = sys.run_any("xfs_logprint", &["-t", dev]);
+    match out.as_deref().and_then(parse_logprint) {
+        Some(true) => Log::Clean,
+        Some(false) => Log::Dirty,
+        None => Log::Unknown(format!("xfs_logprint -t {dev} gave no state")),
     }
 }
 

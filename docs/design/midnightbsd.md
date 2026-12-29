@@ -466,7 +466,8 @@ since), rustic-bko from round rel22, the sets built above:
   every step on the installed system and on the stick stops.
 - On both, the comparison before the restored system's first boot finds nothing.
 - On `zfs` the ESP's FAT16 comes back with 30 reserved sectors for 1: a note, not a
-  failure. bko-holt doesn't pass that number to the stick's `newfs_msdos`.
+  failure. bko-holt didn't pass that number to the stick's `newfs_msdos`; since
+  2026-12-28 it does, and the X13's ESP came back with its 1.
 - MidnightBSD needed no new entry in the list of files a boot changes.
 - FreeBSD's own `ufs` lane, rerun with the changed scripts: PASS, 0 unexpected,
   52,835 files.

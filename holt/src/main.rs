@@ -130,7 +130,7 @@ SOURCE_DATE_EPOCH, when set, fixes the report's timestamp.
 /// under `BKO_HOLT_NO_COMMIT` they refuse to run at all (load never runs them
 /// without --commit, which the variable refuses, so only a bug or a hand
 /// would).
-const WRITING_HELPERS: [&str; 18] = [
+const WRITING_HELPERS: [&str; 19] = [
     "snapcore-boot-areas",
     "boot-areas",
     "md-lbs",
@@ -144,6 +144,7 @@ const WRITING_HELPERS: [&str; 18] = [
     "write-table",
     "rewrite",
     "fat-set",
+    "ufs-id",
     bko_holt::load::snapshots::VERB,
     "log-copy",
     "atimes-back",
@@ -280,6 +281,7 @@ fn command(args: &[String]) -> ExitCode {
         Some("rawpart-stage") => ExitCode::from(bko_holt::rawpart::main(&args[1..])),
         Some("write-table") => ExitCode::from(bko_holt::load::writetable::main(&args[1..])),
         Some("rewrite") => ExitCode::from(bko_holt::load::rewrite::main(&args[1..])),
+        Some("ufs-id") => ExitCode::from(bko_holt::load::ufsid::main(&args[1..])),
         Some("fat-set") => ExitCode::from(bko_holt::load::fatset::main(&args[1..])),
         Some(bko_holt::load::snapshots::VERB) => {
             ExitCode::from(bko_holt::load::snapshots::main(&args[1..]))

@@ -9,6 +9,7 @@ use crate::mounts;
 use crate::parttable::Table;
 use crate::probe::{self, Content};
 use crate::sys::Sys;
+use std::path::Path;
 
 /// GPT type of the BIOS boot partition gpart bootcode -p fills.
 pub const FREEBSD_BOOT: &str = "83bd6b9d-7f41-11dc-be0b-001560b84f0f";
@@ -94,7 +95,7 @@ pub fn boot_partition_kind(src: &dyn ByteSource) -> &'static str {
 pub fn mbr_code_kind(code: &[u8]) -> &'static str {
     if contains(code, b"Boot loader too large") || contains(code, b"Missing boot loader") {
         "freebsd-pmbr"
-    } else if contains(code, b"F1") && contains(code, b"Default:") {
+    } else if contains(code, b"\r\nBoot: ") && contains(code, b"FreeBS\xc4Drive ") {
         "freebsd-boot0"
     } else {
         crate::bootcode::identify(code).kind.as_str()
@@ -137,6 +138,25 @@ pub(super) fn tunefs_of(sys: &Sys, dev: &str) -> Option<Value> {
         return None;
     }
     Some(o.build())
+}
+
+/// `snapshots_said` of the UFS C, mounted at PLACE, when it has any.
+pub(super) fn snapshots_warning(c: &Content, place: &str) -> Option<String> {
+    let (_, n) = c.details.0.iter().find(|(k, _)| k == "snapshots")?;
+    Some(snapshots_said(place, n.as_u64()?))
+}
+
+/// What a UFS's N snapshots, mounted at PLACE, are to a backup and to a
+/// restore of it: ordinary files, each as big as all that the UFS held.
+pub(super) fn snapshots_said(place: &str, n: u64) -> String {
+    let what = if n == 1 {
+        "a UFS snapshot".to_string()
+    } else {
+        format!("{n} UFS snapshots")
+    };
+    format!(
+        "{place} has {what}. A backup reads each as an ordinary file with all that this file system held when it was made, and a restore writes it back as such a file, not as a snapshot: it takes that much more room, and may not fit. Leave them out of the backup, or delete them before it (`find -x {place} -flags +snapshot` lists them)"
+    )
 }
 
 /// dumpfs -m's newfs command, with the device as DEVICE.
@@ -302,8 +322,13 @@ pub(crate) fn own_name(name: &str) -> Option<String> {
 }
 
 /// The device spec SPEC by its disk's own name, where /dev has the other one
-/// as a link to it: /dev/nda0p2 for /dev/nvd0p2 (.eli too); else SPEC.
+/// as a link to it: /dev/nda0p2 for /dev/nvd0p2 (.eli too); the provider by
+/// its own name, for the label of what is inside GELI or on a whole disk
+/// (`geom::labelled`); else SPEC.
 pub(super) fn real_spec(sys: &Sys, spec: &str) -> String {
+    if let Some(on) = super::geom::labelled(sys, spec) {
+        return on;
+    }
     let (dev, eli) = spec
         .strip_suffix(".eli")
         .map_or((spec, ""), |d| (d, ".eli"));
@@ -314,8 +339,17 @@ pub(super) fn real_spec(sys: &Sys, spec: &str) -> String {
     }
 }
 
+/// The directories of /dev that GEOM puts a file system's own label in, and
+/// the types of the file systems whose label it is.
+const FS_LABELS: [(&str, &[&str]); 3] = [
+    ("ufs/", &["ufs"]),
+    ("msdosfs/", &["vfat", "msdos"]),
+    ("ext2fs/", &["ext2", "ext3", "ext4"]),
+];
+
 /// The partition a device spec names: /dev/vtbd0p2, /dev/gpt/LABEL,
-/// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL;
+/// /dev/gptid/UUID, /dev/label/NAME (glabel), /dev/ufsid/ID, /dev/ufs/LABEL
+/// (`FS_LABELS`), /dev/diskid/DISK-SERIALp2;
 /// and `DragonFly`'s /dev/part-by-label/NAME.LETTER, the partition LETTER of
 /// the slice whose disklabel64 is named NAME.  Each disk's list of names
 /// holds its GEOM labels (FreeBSD) or its slices' disklabel64 names
@@ -361,26 +395,41 @@ pub fn resolve(
             .map(|(p, _)| p.name.clone());
     }
     if s.starts_with("label/") {
-        return parts()
-            .find(|(p, g)| {
-                g.iter().any(|(n, gl)| {
-                    *n == p.name && glabel_node("label/", gl.as_bytes()).as_deref() == Some(s)
-                })
-            })
-            .map(|(p, _)| p.name.clone());
+        // (A whole disk's too.)
+        return disks
+            .iter()
+            .flat_map(|(_, _, g)| g)
+            .find(|(_, gl)| glabel_node("label/", gl.as_bytes()).as_deref() == Some(s))
+            .map(|(n, _)| n.clone());
     }
     if let Some(u) = s.strip_prefix("ufsid/") {
         return parts()
             .find(|(p, _)| p.contents.first().and_then(|c| c.uuid.as_deref()) == Some(u))
             .map(|(p, _)| p.name.clone());
     }
-    if s.starts_with("ufs/") {
+    // A disk by its serial number, or a partition of it.
+    if s.starts_with("diskid/") {
+        return disks.iter().find_map(|(d, found, _)| {
+            let node = glabel_node("diskid/DISK-", d.serial.as_deref()?.as_bytes())?;
+            let name = format!("{}{}", d.name, s.strip_prefix(&node)?);
+            (name == d.name || found.iter().any(|p| p.name == name)).then_some(name)
+        });
+    }
+    // A file system's own label (glabel(8)): ufs/, msdosfs/ and ext2fs/.
+    if let Some((dir, kinds)) = FS_LABELS.iter().find(|(d, _)| s.starts_with(d)) {
         return parts()
             .find(|(p, _)| {
                 p.contents
                     .first()
-                    .and_then(|c| c.label.as_deref())
-                    .and_then(|l| glabel_node("ufs/", l.as_bytes()))
+                    .filter(|c| kinds.contains(&c.kind.as_str()))
+                    .and_then(|c| {
+                        // (A FAT's: its boot sector's first, as
+                        // g_label_msdosfs.c takes it.)
+                        let boot = c.details.0.iter().find(|(k, _)| k == "boot_sector_label");
+                        let boot = boot.and_then(|(_, v)| v.as_str());
+                        boot.or(c.label.as_deref())
+                    })
+                    .and_then(|l| glabel_node(dir, l.as_bytes()))
                     .as_deref()
                     == Some(s)
             })
@@ -390,6 +439,49 @@ pub fn resolve(
         return Some(s.to_string());
     }
     None
+}
+
+/// The device of the layout that DEV, a name GEOM gives one beside its own
+/// (without /dev/), is: gpt/LABEL, gptid/UUID, label/NAME (glabel),
+/// diskid/DISK-SERIAL with what follows it for a partition, each a GELI
+/// provider's too with .eli; and X.nop (gnop) is X, as gnop keeps nothing on
+/// the disk.  `zpool status` names a pool's devices so where the pool was
+/// made or last imported by them.  None where no device has the name, or two
+/// have it.
+pub(crate) fn layout_dev(layout: &crate::load::layout::Layout, dev: &str) -> Option<String> {
+    let here = |n: String| layout.device(&n).is_some().then_some(n);
+    if let Some(x) = dev.strip_suffix(".eli") {
+        return here(format!("{}.eli", layout_dev(layout, x)?));
+    }
+    if let Some(x) = dev.strip_suffix(".nop") {
+        return here(x.to_string()).or_else(|| layout_dev(layout, x));
+    }
+    let disks = layout.arr(&["storage", "disks"]);
+    let mut found: Vec<String> = Vec::new();
+    if dev.starts_with("diskid/") {
+        for d in disks {
+            let node = d.get_str("serial").and_then(|x| glabel_node("diskid/", format!("DISK-{x}").as_bytes()));
+            let rest = node.and_then(|n| dev.strip_prefix(&n).map(str::to_string));
+            found.extend(rest.zip(d.get_str("name")).and_then(|(r, n)| here(format!("{n}{r}"))));
+        }
+    } else {
+        let (class, _) = dev.split_once('/')?;
+        for p in disks.iter().flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"]))) {
+            let node = match class {
+                "gpt" => p.get_str("partlabel").and_then(gpt_node),
+                "gptid" => p.get_str("uuid").map(|u| format!("gptid/{}", u.to_ascii_lowercase())),
+                "label" => p.get_str("glabel").and_then(|l| glabel_node("label/", l.as_bytes())),
+                _ => None,
+            };
+            if node.as_deref() == Some(dev) {
+                found.extend(p.get_str("name").map(str::to_string));
+            }
+        }
+    }
+    match &found[..] {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
 }
 
 /// The disks a FreeBSD dump keeps for --only-disk ONLY and --exclude-disk
@@ -440,6 +532,70 @@ pub fn geom_disks(conftxt: &str) -> Vec<(String, Vec<String>)> {
             Some((_, ds)) if !ds.contains(r) => ds.push(r.clone()),
             Some(_) => {}
             None => out.push(((*name).to_string(), vec![r.clone()])),
+        }
+    }
+    out
+}
+
+/// The provider that the GEOM label NAME (gpt/zfs0, label/tank, diskid/DISK-Xp3;
+/// with .eli, the GELI on it) is another name of, in the tree
+/// `kern.geom.conftxt` prints: the first above it that is no label.
+pub(crate) fn under_label(conftxt: &str, name: &str) -> Option<String> {
+    let (bare, eli) = name.strip_suffix(".eli").map_or((name, ""), |n| (n, ".eli"));
+    let mut above: Vec<(usize, &str, &str)> = Vec::new();
+    for l in conftxt.lines() {
+        let mut w = l.split_whitespace();
+        let (Some(depth), Some(class), Some(n)) = (w.next().and_then(|d| d.parse().ok()), w.next(), w.next()) else {
+            continue;
+        };
+        above.retain(|(d, ..)| *d < depth);
+        if n == bare && class == "LABEL" {
+            let (.., on) = above.iter().rev().find(|(_, c, _)| *c != "LABEL")?;
+            return Some(format!("{on}{eli}"));
+        }
+        above.push((depth, class, n));
+    }
+    None
+}
+
+/// What `kern.geom.conftxt` (CONFTXT) shows on the whole disk DISK that keeps
+/// it, or a partition of it, open for writing while it is there, so that
+/// nothing else can write the disk: each GEOM provider, with the command that
+/// lets go of it.  An old disk's gmirror comes up by itself where the kernel
+/// has `geom_mirror`, and again as soon as something has written the disk, so
+/// a stop alone doesn't last: its own metadata goes too, from this disk only; the others are attached by hand.  (gconcat and gstripe
+/// open their disks only while something uses theirs.)
+pub fn geom_holders(conftxt: &str, disk: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut here = false;
+    // The provider at each depth, for the one a class stands on.
+    let mut above: Vec<&str> = Vec::new();
+    for l in conftxt.lines() {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        let (Some(depth), Some(class), Some(name)) = (w.first(), w.get(1), w.get(2)) else {
+            continue;
+        };
+        let Ok(deep) = depth.parse::<usize>() else {
+            continue;
+        };
+        above.truncate(deep);
+        let on = above.last().copied().unwrap_or(disk);
+        above.push(name);
+        if *depth == "0" {
+            here = *class == "DISK" && *name == disk;
+            continue;
+        }
+        let short = name.rsplit('/').next().unwrap_or(name);
+        let stop = match *class {
+            "ELI" => format!("geli detach {name}"),
+            "MIRROR" => format!("gmirror stop {short}; gmirror clear {on}"),
+            "RAID3" => format!("graid3 stop {short}; graid3 clear {on}"),
+            "RAID" => format!("graid stop {short}"),
+            "JOURNAL" => format!("gjournal stop {name}; gjournal clear {on}"),
+            _ => continue,
+        };
+        if here && !out.iter().any(|(n, _)| n == name) {
+            out.push(((*name).to_string(), stop));
         }
     }
     out
@@ -520,7 +676,7 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
             out.push((d, why));
         }
     };
-    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_fstab(&t)) else {
+    let Some(mount_list) = sys.ask("mount", &["-p"]).map(|t| mounts::parse_mount_p(&t)) else {
         return any("`mount -p` doesn't say what is mounted on it");
     };
     let mut pools: Option<Vec<(String, Vec<String>)>> = None;
@@ -628,9 +784,141 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     on
 }
 
+/// Whether a mount of OVER (its source, type and place), made after one of UNDER (its
+/// source and place), hides what is on that.  Not a unionfs, which shows what it
+/// covers, nor the same source again, nor a nullfs of UNDER's own place on it.
+pub(crate) fn covers(over: (&str, &str, &str), under: (&str, &str)) -> bool {
+    let ((source, ty, at), (of, below)) = (over, under);
+    let itself = ty == "nullfs" && Path::new(source) == Path::new(below) && Path::new(at) == Path::new(below);
+    !at.is_empty() && Path::new(below).starts_with(at) && source != of && ty != "unionfs" && !itself
+}
+
+/// Whether a later one of MOUNTS (a dump's `storage.mounts`) `covers` the one at I.
+pub(crate) fn is_covered(mounts: &[Value], i: usize) -> bool {
+    fn is<'a>(m: &'a Value, k: &str) -> &'a str {
+        m.get_str(k).unwrap_or_default()
+    }
+    let (of, at) = (is(&mounts[i], "source"), is(&mounts[i], "target"));
+    let over = |m: &Value| covers((is(m, "source"), is(m, "fstype"), is(m, "target")), (of, at));
+    !at.is_empty() && mounts[i + 1..].iter().any(over)
+}
+
+/// The disks' and pools' mounts of MOUNTS (`storage.mounts`, in `mount -p`'s
+/// order, the oldest first) that a later one hides, mounted at the same place
+/// or on a directory above it, each with the one that hides it: load doesn't mount
+/// these for the restore.  (One under a nullfs it does, and what the backup has there
+/// goes into it: `is_covered` says that no backup has its own files.)
+pub(crate) fn hidden_mounts(mounts: &[Value]) -> Vec<(&Value, &Value)> {
+    let ty = |m: &Value| m.get_str("fstype").unwrap_or_default().to_string();
+    let mut out = Vec::new();
+    // From the last: the last mount at each path so far.
+    let mut later: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, m) in mounts.iter().enumerate().rev() {
+        let (ty, source) = (ty(m), m.get_str("source").unwrap_or_default());
+        let t = m.get_str("target").unwrap_or_default().trim_end_matches('/');
+        if t.is_empty() {
+            continue;
+        }
+        if matches!(ty.as_str(), "zfs" | "ufs" | "msdosfs" | "ext2fs") && !source.contains('@') {
+            let above = std::iter::successors(Some(t), |p| p.rsplit_once('/').map(|(up, _)| up));
+            let by = above.filter_map(|p| later.get(p)).max();
+            out.extend(by.map(|x| (m, &mounts[*x])));
+        }
+        if !matches!(ty.as_str(), "nullfs" | "unionfs") {
+            later.entry(t).or_insert(i);
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// What the dump warns, and load says, of one of `hidden_mounts`.
+pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
+    let g = |v: &Value, k: &str| v.get_str(k).unwrap_or_default().to_string();
+    format!(
+        "{}, mounted at {}, was hidden when the dump was made by {}, mounted at {} after it: the backup has none of its files, and a restore makes it empty (to have them, unmount what hides it, then dump and back up again)",
+        g(m, "source"),
+        g(m, "target"),
+        g(by, "source"),
+        g(by, "target")
+    )
+}
+
+impl crate::load::commands::Builder<'_> {
+    /// `FreeBSD`: the notes on the UFS and FAT file systems that another mount hid
+    /// (`hidden_mounts`), but one that is made again on a disk, which has a note of
+    /// its own (`bsd_unmounted_note`), a dataset (load/zfslost.rs has those) and a
+    /// ZFS volume (`zvol_ufs_said`).
+    pub(crate) fn hidden_disks_note(&mut self) {
+        if self.fam != Some(super::Family::FreeBsd) {
+            return;
+        }
+        let mounts = self.mounts_here();
+        let noted = |m: &Value| m.get_str("device").is_some_and(|d| self.not_restored(d));
+        let hidden = hidden_mounts(&mounts).into_iter();
+        let zfs = |m: &Value| m.get_str("fstype") == Some("zfs") || m.get_str("source").is_some_and(|x| self.zvol_ufs(x).is_some());
+        let hidden = hidden.filter(|(m, _)| !zfs(m) && !noted(m));
+        let said: Vec<String> = hidden.map(hidden_text).collect();
+        self.notes.extend(said);
+    }
+}
+
+/// The ZFS volume that SPEC is, by /dev/zvol/VOLUME or by the label or the ID
+/// of the UFS on it (`glabel status`: `sysctl kern.geom.conftxt` has those of
+/// the disks and memory disks alone).
+pub(super) fn volume_of(sys: &Sys, spec: &str) -> Option<String> {
+    if let Some(n) = spec.strip_prefix("/dev/zvol/") {
+        return Some(n.to_string());
+    }
+    let label = spec.strip_prefix("/dev/").filter(|n| n.starts_with("ufs/") || n.starts_with("ufsid/"))?;
+    let on = sys.run("glabel", &["status", "-s"])?.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next() == Some(label)).then(|| w.nth(1)?.strip_prefix("zvol/").map(str::to_string)).flatten()
+    });
+    on
+}
+
+/// Gives each ZFS volume of ZFS that a line of LINES, the mounts and fstab,
+/// has as a UFS, by /dev/zvol/VOLUME or by the UFS's label or ID
+/// (/dev/ufs/NAME, /dev/ufsid/ID), its `ufs`: the `newfs` that makes it again
+/// and its `tunefs` settings, as a partition's, those `names`, and the ID.
+fn add_zvol_ufs<'e>(sys: &Sys, zfs: &mut Value, lines: impl Iterator<Item = &'e mounts::FstabEntry>) {
+    let vols: Vec<(String, Option<&str>)> = lines
+        .filter(|m| m.vfstype == "ufs")
+        .filter_map(|m| {
+            let own = m.spec.starts_with("/dev/zvol/");
+            Some((volume_of(sys, &m.spec)?, (!own).then_some(m.spec.as_str())))
+        })
+        .collect();
+    let list = zfs.at_mut(&["tools", "datasets"]).and_then(Value::as_array_mut);
+    for d in list.into_iter().flatten() {
+        let Some(name) = d.get_str("name").filter(|n| vols.iter().any(|(v, _)| v == n)) else {
+            continue;
+        };
+        let mut names: Vec<&str> = vols.iter().filter(|(v, _)| v == name).filter_map(|(_, n)| *n).collect();
+        names.sort_unstable();
+        names.dedup();
+        let id = names.iter().find_map(|n| n.strip_prefix("/dev/ufsid/"));
+        let dev = format!("/dev/zvol/{name}");
+        let newfs = sys.run("dumpfs", &["-m", &dev]).and_then(|t| newfs_of(&t, &dev));
+        if let Some(newfs) = newfs {
+            let mut ufs = Obj::new().set("newfs", newfs).set("tunefs", tunefs_of(sys, &dev));
+            if !names.is_empty() {
+                ufs = ufs.set("names", names.clone());
+            }
+            if let Some(id) = id {
+                ufs = ufs.set("content", Obj::new().set("uuid", id));
+            }
+            d.put("ufs", ufs);
+        }
+    }
+}
+
 /// Warns of each imported pool of the dump (its OS and STORAGE) with a vdev
 /// on a disk of LEFT_OUT that load refuses the dump for, as it has no such
-/// device (`unknown_vdevs`, load's own check).
+/// device (`unknown_vdevs`, load's own check).  And of what else load
+/// refuses of a pool's devices, or makes the pool without: said now, while
+/// the pool can still be put right, not when its disks are all that is lost.
 fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], left_out: &[String]) {
     let v = Obj::new()
         .set("format", crate::report::FORMAT)
@@ -642,13 +930,22 @@ fn warn_split_pools(sys: &Sys, os: Value, storage: Value, seen: &[ReadDisk], lef
     };
     for p in l.v.arr_at(&["storage", "zfs", "tools", "imported_pools"]) {
         let (mut vdevs, mut disks) = (Vec::new(), Vec::new());
+        for w in crate::load::commands::made_without(&l, p) {
+            sys.warn(w);
+        }
+        let mut refused = crate::load::commands::vdev_refusals(&l, p);
         for x in crate::load::commands::unknown_vdevs(&l, p) {
             let mut on = disks_of(sys, std::slice::from_ref(&x), seen);
             on.retain(|d| left_out.contains(d));
             if !on.is_empty() {
+                refused.retain(|r| !r.contains(&x));
                 vdevs.push(x);
             }
             disks.extend(on);
+        }
+        if !refused.is_empty() {
+            let n = p.get_str("name").unwrap_or("?");
+            sys.warn_refused(format!("ZFS: bko-holt load refuses this layout, before it erases anything, for its pool {n}: {}.  Where a device is missing, replace it (`zpool replace {n}`) or, a log, remove it (`zpool remove {n}`); then dump and back up again.  Or, if the system can do without the pool, export it (`zpool export {n}`) and dump and back up without its disks (--exclude-disk)", refused.join("; ")), None);
         }
         if vdevs.is_empty() {
             continue;
@@ -772,16 +1069,26 @@ pub fn report_only(
             continue;
         };
         let name = d.name.clone();
-        let (table, found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
+        let (table, mut found) = read_disk(&src, &d, &|n, t| part_name(&name, n, t));
         let mut labels = Vec::new();
-        for f in &found {
-            if let Some(l) = glabel(&OffsetSource {
+        for f in &mut found {
+            let mut part = OffsetSource {
                 inner: &src,
                 start: f.start,
                 len: f.size,
-            }) {
+            };
+            if let Some(l) = glabel(&part) {
                 labels.push((f.name.clone(), l));
+                // What is on the label ends before the label's own sector:
+                // GELI has its metadata in the last one there.
+                if f.contents.is_empty() {
+                    part.len = part.len.saturating_sub(d.sector);
+                    f.contents = probe::probe_all(&part);
+                }
             }
+        }
+        if let (None, Some(l)) = (&table, glabel(&src)) {
+            labels.push((d.name.clone(), l));
         }
         whole.push(if table.is_none() {
             probe::probe_all(&src)
@@ -794,7 +1101,7 @@ pub fn report_only(
         tables.push(table);
         seen.push((d, found, labels));
     }
-    let mount_list = mounts::parse_fstab(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
+    let mount_list = mounts::parse_mount_p(&super::listed(sys, "mount", &["-p"], super::NO_MOUNTS));
     // The partition a mount, an fstab line or a swap is on.
     let device = |spec: &str| resolve(&real_spec(sys, spec), &seen);
     // What --only-disk leaves out: the devices (disks and partitions) of
@@ -899,6 +1206,46 @@ pub fn report_only(
     let mut disks_json = Vec::new();
     let mut members: Vec<(String, Content)> = Vec::new();
     let mut boot_blocks = Vec::new();
+    // What newfs and tunefs made the UFS on NAME with, a partition or a whole
+    // disk.
+    let ufs_facts = |name: &str, c: &Content, extra: &mut Obj| {
+        let mut dev = format!("/dev/{name}");
+        let mount = mount_list
+            .iter()
+            .find(|m| device(&m.spec).as_deref() == Some(name));
+        // Whether it has /.snap (newfs -U makes one; installers may
+        // remove it), where it's mounted.
+        if let Some(mp) = mount.map(|m| m.file.clone()) {
+            extra.put(
+                "snap_dir",
+                sys.is_dir(&format!(
+                    "{}/.snap",
+                    if mp == "/" { "" } else { mp.as_str() }
+                )),
+            );
+        }
+        if let Some(w) = mount.and_then(|m| snapshots_warning(c, &m.file)) {
+            sys.warn(w);
+        }
+        // One mounted by its disk's diskid name has no node of its own while
+        // it is (GEOM takes da1p1 away once diskid/DISK-Xp1 is open for
+        // writing).
+        let mut newfs = sys.run("dumpfs", &["-m", &dev]);
+        if let (None, Some(m)) = (&newfs, mount) {
+            if m.spec != dev {
+                newfs = sys.run("dumpfs", &["-m", &m.spec]);
+                if newfs.is_some() {
+                    dev.clone_from(&m.spec);
+                }
+            }
+        }
+        let newfs = newfs.map(|t| newfs_of(&t, &dev));
+        if newfs.as_ref().is_none_or(Option::is_none) && sys.runs_commands() {
+            sys.warn_refused(format!("{dev}: `dumpfs -m` doesn't say how this UFS was made, so bko-holt load can't make it again and refuses this layout"), None);
+        }
+        extra.put_some("newfs", newfs);
+        extra.put_some("tunefs", tunefs_of(sys, &dev));
+    };
     for (i, (d, found, labels)) in seen.iter().enumerate() {
         if left_out.contains(&d.name) {
             continue;
@@ -943,27 +1290,17 @@ pub fn report_only(
                     extra.put("boot_code", code);
                 }
             }
+            if let Some(s) = src.as_ref().filter(|_| f.contents.is_empty()) {
+                let part = OffsetSource {
+                    inner: s,
+                    start: f.start,
+                    len: f.size,
+                };
+                let ty = f.field("type").unwrap_or_default();
+                extra.put_some("unrecognised", super::geom::unrecognised(ty, &part));
+            }
             if f.contents.first().is_some_and(|c| c.kind == "ufs") {
-                let dev = format!("/dev/{}", f.name);
-                // Whether it has /.snap (newfs -U makes one; installers may
-                // remove it), where it's mounted.
-                if let Some(mp) = mount_list
-                    .iter()
-                    .find(|m| device(&m.spec).as_deref() == Some(f.name.as_str()))
-                    .map(|m| m.file.clone())
-                {
-                    extra.put(
-                        "snap_dir",
-                        sys.is_dir(&format!(
-                            "{}/.snap",
-                            if mp == "/" { "" } else { mp.as_str() }
-                        )),
-                    );
-                }
-                if let Some(t) = sys.run("dumpfs", &["-m", &dev]) {
-                    extra.put("newfs", newfs_of(&t, &dev));
-                }
-                extra.put_some("tunefs", tunefs_of(sys, &dev));
+                ufs_facts(&f.name, &f.contents[0], &mut extra);
             }
             let gl = labels
                 .iter()
@@ -988,31 +1325,63 @@ pub fn report_only(
             .set("partition_table", super::table_json(tables[i].as_ref(), d))
             .set("partitions", parts);
         if let Some(t) = &tables[i] {
-            o.put(
-                "boot_code",
-                super::boot_code_obj(t.boot_code(), mbr_code_kind(t.boot_code())),
-            );
+            let code = super::boot_code_obj(t.boot_code(), mbr_code_kind(t.boot_code()));
+            // Between the disk's signature and the table: boot0 has the time
+            // its menu waits there (boot0cfg -t), in ticks.
+            let after = src.as_ref().map(|s| s.read_at(444, 2));
+            let after = after.filter(|b| matches!(t, Table::Mbr(_)) && !crate::bytes::is_zero(b));
+            let after = after.map(|b| crate::bytes::hex(&b));
+            o.put("boot_code", code.set_some("bytes_444", after));
         }
         for c in &whole[i] {
             members.push((d.name.clone(), c.clone()));
         }
         o.put("content", probe::content_json(&whole[i]));
+        // (A UFS on a disk without a table: `newfs /dev/da1`.)
+        if let Some(c) = whole[i].first().filter(|c| c.kind == "ufs") {
+            ufs_facts(&d.name, c, &mut o);
+        }
+        // (`geli init /dev/da1`, as the Handbook has it.)
+        let gl = labels.iter().find(|(n, _)| *n == d.name);
+        let gl = gl.map(|(_, l)| l.as_str());
+        o.put_some("glabel", gl);
+        let on_disk = Found {
+            name: d.name.clone(),
+            number: 0,
+            start: 0,
+            size: d.size,
+            json: Obj::new(),
+            contents: whole[i].clone(),
+        };
+        members.extend(super::geli::dump_partition(
+            sys,
+            &on_disk,
+            gl,
+            &seen,
+            &mount_list,
+            &mut o,
+        ));
         o.put("mounted_at", mounted_at(&d.name));
         disks_json.push(o.build());
     }
+    // (A UFS on a ZFS volume of a pool here, load makes again: `add_zvol_ufs`.)
+    let volume = |spec: &str| volume_of(sys, spec).is_some_and(|v| sys.run("zfs", &["list", "-H", "-o", "name", &v]).is_some());
+    let unplaced = super::geom::unplaced(sys, &mount_list, &|spec| device(spec).is_some() || volume(spec));
     let mut mounts_json: Vec<Value> = mount_list
         .iter()
         .map(|m| {
-            super::geli::mark(
-                Obj::new()
-                    .set("target", m.file.as_str())
-                    .set("source", m.spec.as_str())
-                    .set("fstype", m.vfstype.as_str())
-                    .set("options", m.options.as_str())
-                    .set("device", device(&m.spec))
-                    .build(),
-                &m.spec,
-            )
+            let mut o = Obj::new()
+                .set("target", m.file.as_str())
+                .set("source", m.spec.as_str())
+                .set("fstype", m.vfstype.as_str())
+                .set("options", m.options.as_str())
+                .set("device", device(&m.spec));
+            let on = unplaced
+                .iter()
+                .find(|u| u.file == m.file && u.spec == m.spec);
+            o.put_some("not_on_disks", on.map(|u| u.what.clone()));
+            o.put_some("stands_on", on.map(|u| u.under.clone()));
+            super::geli::mark(o.build(), &real_spec(sys, &m.spec))
         })
         .collect();
     // Each mount's size and space used (RT10m).
@@ -1022,7 +1391,15 @@ pub fn report_only(
             mounts::parse_fstab(&t)
                 .iter()
                 .filter(|e| !on_out(&e.spec))
-                .map(|e| super::geli::mark(e.to_json(device(&e.spec).as_deref()), &e.spec))
+                .inspect(|e| {
+                    if let Some(w) = super::geom::by_serial(&e.to_json(None)) {
+                        sys.warn(w);
+                    }
+                })
+                .map(|e| {
+                    let on = device(&e.spec);
+                    super::geli::mark(e.to_json(on.as_deref()), &real_spec(sys, &e.spec))
+                })
                 .collect(),
         ),
         None => Value::Null,
@@ -1075,6 +1452,17 @@ pub fn report_only(
         &out_pools,
     );
     crate::report::add_zfs_sizes(sys, &mut zfs, false);
+    crate::report::add_zfs_rules(sys, &mut zfs);
+    let lines = sys.read("/etc/fstab").map(|t| mounts::parse_fstab(&t)).unwrap_or_default();
+    add_zvol_ufs(sys, &mut zfs, mount_list.iter().chain(&lines));
+    // (Said now, while the source is there to mount them.)
+    let root = mount_list.iter().find(|m| m.file == "/" && m.vfstype == "zfs").map(|m| m.spec.as_str());
+    for w in crate::report::unmounted_data(zfs.arr_at(&["tools", "datasets"]), root) {
+        sys.warn(w);
+    }
+    super::geom::warn_unplaced(sys, &unplaced, &fstab);
+    super::geom::warn_swap(sys, &fstab);
+    super::geom::warn_covered(sys, &mount_list);
     let storage = Obj::new()
         .set("disks", disks_json)
         .set("mounts", mounts_json)
@@ -1095,9 +1483,8 @@ pub fn report_only(
                 })
                 .collect::<Vec<_>>(),
         );
-    if !left_out.is_empty() {
-        warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
-    }
+    super::geom::warn_unmounted(sys, &storage.clone().build());
+    warn_split_pools(sys, super::os_json(sys, fam, os), storage.clone().build(), &seen, &left_out);
     let mut evidence = vec![format!(
         "machdep.bootmethod says {}",
         firmware.to_uppercase()
@@ -1124,6 +1511,10 @@ pub fn report_only(
         )
         .set("boot_partitions", boot_blocks)
         .set("loader_conf", sys.read("/boot/loader.conf"))
+        .set_some(
+            "disk_settings",
+            super::geom::disk_settings(sys, seen.iter().map(|(d, _, _)| d.name.as_str())),
+        )
         .set("efibootmgr", efi)
         .set(
             "kernel",
@@ -1188,6 +1579,30 @@ pub(crate) fn journal_paths(v: &Value) -> Vec<String> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// FreeBSD 15.1's own listing (2026-12-28): a mirror, a GELI provider and
+    /// labels, which hold nothing open.
+    #[test]
+    fn what_keeps_a_disk_open() {
+        let t = "0 DISK vtbd6 17179869184 512 hd 16 sc 63\n\
+                 1 PART vtbd6p3 15031820288 512 i 3 o 2148028416 ty freebsd-ufs xs GPT xt 516e7cb6-6ecf-11d6-8ff8-00022d09712b\n\
+                 2 LABEL gptid/ed0c9af2-d686-11f1-b8e3-a565e46fe720 524288 512 i 0 o 0\n\
+                 0 DISK vtbd4 25769803776 512 hd 16 sc 63\n\
+                 1 MIRROR mirror/old 25769803264 512\n\
+                 2 LABEL ufsid/6b31b2daffc086b0 25769803264 512 i 0 o 0\n\
+                 0 DISK vtbd3 1073741824 512 hd 16 sc 63\n\
+                 1 ELI vtbd3.eli 1073741312 512\n";
+        let one = |n: &str, c: &str| vec![(n.to_string(), c.to_string())];
+        assert_eq!(geom_holders(t, "vtbd4"), one("mirror/old", "gmirror stop old; gmirror clear vtbd4"));
+        // One on a partition: its metadata is there.
+        let p = "0 DISK ada0 17179869184 512 hd 16 sc 63\n\
+                 1 PART ada0p2 1073741824 512 i 2 o 20480 ty freebsd-swap xs GPT xt 516e7cb5-6ecf-11d6-8ff8-00022d09712b\n\
+                 2 MIRROR mirror/swap 1073741312 512\n";
+        assert_eq!(geom_holders(p, "ada0"), one("mirror/swap", "gmirror stop swap; gmirror clear ada0p2"));
+        assert_eq!(geom_holders(t, "vtbd3"), one("vtbd3.eli", "geli detach vtbd3.eli"));
+        assert_eq!(geom_holders(t, "vtbd6"), []);
+        assert_eq!(geom_holders(t, "vtbd"), []);
+    }
 
     /// What a dump with --exclude-disk or --only-disk can't leave out, as
     /// the running system sees it: a ZFS root on GELI (bsdinstall's
@@ -1368,6 +1783,50 @@ pub(super) mod tests {
         ]
     }
 
+    /// A file system's own label: a UFS's, a FAT's (its boot sector's before
+    /// its root directory's, as GEOM has it) and an ext4's; never one of
+    /// another file system's.
+    #[test]
+    fn file_system_labels_resolve() {
+        let c = |kind: &str, label: &str, boot: Option<&str>| {
+            let mut d = Obj::new();
+            d.put("boot_sector_label", boot.map(str::to_string));
+            vec![Content {
+                kind: kind.into(),
+                usage: "filesystem",
+                uuid: None,
+                label: Some(label.into()),
+                version: None,
+                details: d,
+                extra: None,
+            }]
+        };
+        let parts = vec![
+            found("da0p1", 1, c("vfat", "EFISYS", None)),
+            found("da0p2", 2, c("ufs", "root", None)),
+            found("da0p3", 3, c("ext4", "my linux", None)),
+            found("da0p4", 4, c("vfat", "NEW", Some("OLD"))),
+        ];
+        let mut da0 = raw("da0");
+        da0.serial = Some("S3 X".into());
+        let disks = vec![(da0, parts, vec![])];
+        for (spec, part) in [
+            ("/dev/msdosfs/EFISYS", Some("da0p1")),
+            ("/dev/ufs/root", Some("da0p2")),
+            ("/dev/ext2fs/my%20linux", Some("da0p3")),
+            ("/dev/msdosfs/OLD", Some("da0p4")),
+            ("/dev/msdosfs/NEW", None),
+            ("/dev/msdosfs/root", None),
+            ("/dev/ufs/EFISYS", None),
+            ("/dev/diskid/DISK-S3%20Xp2", Some("da0p2")),
+            ("/dev/diskid/DISK-S3%20X", Some("da0")),
+            ("/dev/diskid/DISK-S3%20Xp5", None),
+            ("/dev/diskid/DISK-S3p2", None),
+        ] {
+            assert_eq!(resolve(spec, &disks).as_deref(), part, "{spec}");
+        }
+    }
+
     /// OG4 C-NAMES: glabel (sys/geom/label/g_label.c, `g_label_create`)
     /// refuses a label whose provider exists ("Label %s(%s) already
     /// exists"): /dev/gpt/NAME is the first partition of that name GEOM
@@ -1422,6 +1881,26 @@ pub(super) mod tests {
                 None
             ]
         );
+    }
+
+    /// The coordinator's review of BSD night Z: a UFS on a ZFS volume that
+    /// fstab names by its label or its ID.
+    #[test]
+    fn a_ufs_on_a_volume_is_found_by_its_label_and_id() {
+        let t = crate::testutil::Tree::new("zvol-ufs");
+        let labels = "                 ufs/other  N/A  vtbd0p2\n                  ufs/vola  N/A  zvol/vm/a\n    ufsid/68aa00112233aabb  N/A  zvol/vm/a\n";
+        let r = crate::sys::FakeRunner::default()
+            .with("glabel status -s", labels)
+            .with("dumpfs -m /dev/zvol/vm/a", "# newfs command for x\nnewfs -L vola -O 2 -U /dev/zvol/vm/a \n");
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let mut zfs = crate::json::parse(r#"{"tools": {"datasets": [{"name": "vm/a"}, {"name": "vm/b"}]}}"#).unwrap();
+        let lines = crate::mounts::parse_fstab("/dev/ufs/vola /a ufs rw 2 2\n/dev/ufsid/68aa00112233aabb /a2 ufs ro 0 0\n/dev/ufs/other /o ufs rw 2 2\n");
+        add_zvol_ufs(&sys, &mut zfs, lines.iter());
+        let of = |i: usize| zfs.arr_at(&["tools", "datasets"])[i].get("ufs").cloned();
+        let a = of(0).unwrap();
+        assert_eq!(a.get("names").unwrap().compact(), r#"["/dev/ufs/vola","/dev/ufsid/68aa00112233aabb"]"#);
+        assert_eq!(a.at(&["content", "uuid"]).and_then(Value::as_str), Some("68aa00112233aabb"));
+        assert_eq!(of(1), None);
     }
 
     /// cnames-3 edges, against `g_label.c`'s `g_label_mangle_name`,
@@ -1671,6 +2150,31 @@ pub(super) mod tests {
         });
         assert_eq!(part_name("ada0", 1, &gpt), "ada0s1");
         assert_eq!(mbr_code_kind(&[0u8; 440]), "none");
+        // The end of FreeBSD 15.1's boot0.
+        let boot0 = b" PXE\r\nBoot: \xa0\r\x8a\x83\xa5\xa6\xa9\x06\x07\x0b\x0c\x10\x13\x12\x05\x04\x03\x01\xbfWi\xeeLinu\xf8FreeBS\xc4Drive \x00\x01\x80\xcf";
+        assert_eq!(mbr_code_kind(boot0), "freebsd-boot0");
+    }
+
+    /// Bsd-night U, m01: the boot menu of boot0 waited no more (its time,
+    /// `boot0cfg -t 546`, is in the MBR's bytes 444 and 445).
+    #[test]
+    fn boot0_keeps_its_menus_time() {
+        let mut img = vec![0u8; 8192 * 512];
+        img[446 + 4] = 0xa5;
+        img[446 + 8..446 + 12].copy_from_slice(&40u32.to_le_bytes());
+        img[446 + 12..446 + 16].copy_from_slice(&8000u32.to_le_bytes());
+        img[..4].copy_from_slice(&[0xfc, 0x31, 0xc0, 0x8e]);
+        img[440..446].copy_from_slice(&[0xab, 0xcd, 0x12, 0x34, 0x22, 0x02]);
+        img[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let sector = img[..512].to_vec();
+        let (t, r, _) = uefi_ufs("fbsd-boot0", "/dev/vtbd0p2", Some((img, "")));
+        let (v, _, _) = dump_and_plan(&t, r);
+        let d = v.at(&["storage", "disks", "1"]).unwrap();
+        assert_eq!(d.at(&["boot_code", "bytes_444"]).and_then(Value::as_str), Some("2202"));
+        let w = crate::load::writetable::plan(d, 8192 * 512).unwrap();
+        assert_eq!(w[0].1[440..446], sector[440..446]);
+        // (Nothing else there; the GPT disk has none.)
+        assert!(v.at(&["storage", "disks", "0", "boot_code", "bytes_444"]).is_none());
     }
 
     // ---- dump, then load's plan of it -----------------------------------
@@ -1763,15 +2267,19 @@ pub(super) mod tests {
         let sys = Sys::new(t.root(), Box::new(r), true);
         let os = crate::osrel::parse("ID=freebsd\nVERSION_ID=\"15.1\"\n");
         let v = report(&sys, Family::FreeBsd, Some(&os), "2026-12-14T00:00:00Z");
-        let (b, lines) = plan_of(&v);
+        let (b, lines) = plan_of(&v, &[]);
         (v, b, lines)
     }
 
     /// load's plan of the dump V, as `dump_and_plan` gives it.
-    fn plan_of(v: &Value) -> (crate::load::commands::Built, Vec<String>) {
+    pub(in crate::other) fn plan_of(
+        v: &Value,
+        more: &[&str],
+    ) -> (crate::load::commands::Built, Vec<String>) {
         use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
         let l = Layout::from_json(v.clone()).unwrap();
-        let Ok(Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        let args: Vec<String> = ["l.json"].iter().chain(more).map(|a| (*a).to_string()).collect();
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
             unreachable!()
         };
         let pairs = l
@@ -1894,12 +2402,11 @@ pub(super) mod tests {
         assert_eq!(calls.borrow().len(), 2);
     }
 
-    /// Audit other-2: fstab names / by its UFS's fs_id (/dev/ufsid/ID; the
-    /// dump resolves it).  newfs draws a new fs_id, so load must set the old
+    /// Audit other-2, and bsd-night U's a06: fstab names / by its UFS's
+    /// fs_id (/dev/ufsid/ID; the dump resolves it).  newfs draws a new fs_id, so load must set the old
     /// one, rewrite the line or refuse; else the restored system stops at
     /// mountroot.
     #[test]
-    #[ignore = "other-2: a UFS-id root is restored under a new id"]
     fn a_ufsid_root_is_not_restored_under_a_new_id() {
         let id = "6a1b2c3d01020304"; // probe::ufs::sample's fs_id
         let (t, r, _) = uefi_ufs("fbsd-ufsid", &format!("/dev/ufsid/{id}"), None);
@@ -1920,6 +2427,8 @@ pub(super) mod tests {
             b.problems,
             b.notes
         );
+        // This line needs it: a failure stops load (else it is a warning).
+        assert!(lines.iter().any(|l| l.contains(" ufs-id /dev/")), "{lines:#?}");
     }
 
     /// Audit other-4: a data file system fstab mounts from a device the
@@ -1928,7 +2437,6 @@ pub(super) mod tests {
     /// its files go into the root's file system and fstab names a device
     /// load never made.
     #[test]
-    #[ignore = "other-4: a FreeBSD data mount the dump cannot resolve is dropped"]
     fn a_data_mount_the_dump_cannot_resolve_is_not_dropped() {
         let gpt = || {
             let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
@@ -1971,6 +2479,618 @@ pub(super) mod tests {
             }
         }
         assert!(dropped.is_empty(), "{dropped:#?}");
+    }
+
+    /// Bsd-night U, b05: `newfs /dev/vtbd1`, a UFS on a disk without a table.
+    /// The dump had no newfs command for it, and load refused the layout.
+    #[test]
+    fn a_ufs_on_a_whole_disk_is_made_again() {
+        let mut img = vec![0u8; 8192 * 512];
+        put_ufs(&mut img, 0);
+        let (t, r, _) = uefi_ufs(
+            "fbsd-whole",
+            "/dev/vtbd0p2",
+            Some((img, "/dev/vtbd1\t/data\tufs\trw")),
+        );
+        let r = r.with(
+            "dumpfs -m /dev/vtbd1",
+            "# newfs command for /dev/vtbd1 (/dev/vtbd1)\nnewfs -O 2 -U /dev/vtbd1 \n",
+        );
+        let (v, b, lines) = dump_and_plan(&t, r);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert_eq!(
+            v.at(&["storage", "disks", "1", "newfs"]).and_then(Value::as_str),
+            Some("newfs -O 2 -U DEVICE")
+        );
+        let has = |x: &str| lines.iter().any(|l| l.contains(x));
+        assert!(has("newfs -O 2 -U /dev/vtbd5"), "{lines:#?}");
+        assert!(has(" ufs-id --may-fail /dev/vtbd5 6a1b2c3d01020304"), "{lines:#?}");
+        assert!(has("/mnt/bko-target/data"), "{lines:#?}");
+    }
+
+    /// Bsd-night U, b03: a root that fstab mounts `ro` (an appliance's):
+    /// load's `mount -o defaults` failed after the wipe ("mount option
+    /// <defaults> is unknown").
+    #[test]
+    fn no_mount_by_defaults() {
+        let (t, r, _) = uefi_ufs("fbsd-ro", "/dev/vtbd0p2", None);
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\tro\t1\t1\n");
+        let (_, b, lines) = dump_and_plan(&t, r);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target";
+        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+    }
+
+    /// The dump of a FreeBSD with content of type TY on a second disk's only
+    /// partition, vtbd1p1, and its plan.
+    pub(in crate::other) fn beside(ty: &str) -> (Value, crate::load::commands::Built, Vec<String>) {
+        let img = gpt_disk(1, &[("0fc63daf-8483-4772-8e79-3d69d8477de4", 40, 8150)]);
+        let (t, r, _) = uefi_ufs("fbsd-beside", "/dev/vtbd0p2", Some((img, "")));
+        let (mut v, _, _) = dump_and_plan(&t, r);
+        let c = crate::json::parse(&format!(r#"{{"type": "{ty}", "label": "theirs"}}"#)).unwrap();
+        v.at_mut(&["storage", "disks", "1", "partitions", "0"]).unwrap().put("content", c);
+        let (b, lines) = plan_of(&v, &[]);
+        (v, b, lines)
+    }
+
+    /// Bsd-night U, f03: loader.conf's vfs.root.mountfrom names the root, and
+    /// fstab has no line for it: load refused the layout.
+    #[test]
+    fn a_root_that_fstab_does_not_list() {
+        // (And with no fstab at all: a jail host's appliance image.)
+        for fstab in [Some("proc\t/proc\tprocfs\trw\t0\t0\n"), Some(""), None] {
+            let (t, r, _) = uefi_ufs("fbsd-noroot", "/dev/vtbd0p2", None);
+            std::fs::remove_file(t.p("/etc/fstab")).unwrap();
+            if let Some(x) = fstab {
+                t.file("/etc/fstab", x);
+            }
+            let (v, b, lines) = dump_and_plan(&t, r);
+            assert!(b.problems.is_empty(), "{fstab:?}: {:?}", b.problems);
+            let want = "mount -t ufs -o rw /dev/vtbd4p2 /mnt/bko-target ";
+            assert!(lines.iter().any(|l| l.contains(want)), "{fstab:?}: {lines:#?}");
+            // (What the look into the backup before the wipe asks for, and
+            // the look into the tree after the copy: a file it has.)
+            let marker = if fstab.is_some_and(|x| !x.is_empty()) { "etc/fstab" } else { "etc/rc" };
+            assert_eq!(crate::other::restored_marker(&v), marker);
+            let said = "fstab has no line for /: vtbd0p2, ";
+            assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+        }
+    }
+
+    /// Bsd-night U: a UFS mounted by hand came back empty, its files in the
+    /// root's /data, and nothing said so.
+    #[test]
+    fn a_mount_by_hand_gets_its_files_back() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd1p1\t/data\tufs\trw,acls";
+        let (t, r, _) = uefi_ufs("fbsd-hand", "/dev/vtbd0p2", Some((img, line)));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let (_, b, lines) = dump_and_plan(&t, r);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = "mount -t ufs -o rw,acls /dev/vtbd5p1 /mnt/bko-target/data";
+        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+        let said = "the ufs on vtbd1p1 was mounted at /data when the dump was made, though fstab has no line for it";
+        assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+    }
+
+    /// Bsd-night U, h07: a `noauto` line that wasn't mounted, with files in
+    /// its directory: they went into its new file system, and the root lost
+    /// them.  One mounted at another place by hand gets its own there.
+    #[test]
+    fn a_line_not_mounted_at_the_dump() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd1p1\t/usb\tufs\trw,noauto";
+        let (t, r, _) = uefi_ufs("fbsd-off", "/dev/vtbd0p2", Some((img, line)));
+        let answers = r.answers;
+        let root = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n";
+        let mounted = |b: &crate::load::commands::Built| -> Vec<String> {
+            let all = b.stage(crate::load::Stage::Mount).iter();
+            all.filter(|c| c.argv[0] == "mount")
+                .map(|c| c.argv.last().unwrap().clone())
+                .collect()
+        };
+        let elsewhere = format!("{root}/dev/vtbd1p1\t/here\tufs\trw\t0 0\n");
+        // (g03: /usb mounted, and the ESP over it.)
+        let covered = format!("{root}/dev/vtbd1p1\t/usb\tufs\trw\t0 0\n/dev/vtbd0p1\t/usb\tmsdosfs\trw\t0 0\n");
+        let off = |then: &str| {
+            format!("fstab's /usb (vtbd1p1) wasn't mounted when the dump was made: {then}; ")
+        };
+        for (mounts, at, said, lost) in [
+            (root, None, off("it isn't for the restore either"), "was mounted nowhere"),
+            (&elsewhere, Some("/here"), off("its files come back through /here, where it was mounted"), ""),
+            (&covered, Some("/usb"), "another file system was mounted over fstab's /usb (vtbd1p1) when the dump was made: ".into(), "was covered by another mount"),
+        ] {
+            let mut r = crate::sys::FakeRunner::default();
+            r.answers.clone_from(&answers);
+            let (_, b, _) = dump_and_plan(&t, r.with("mount -p", mounts));
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let noted = |start: &str| b.notes.iter().any(|n| n.starts_with(start));
+            let anew = "vtbd1p1: WARNING: its ufs is made anew, EMPTY: it ";
+            assert_eq!(noted(anew), !lost.is_empty(), "{:?}", b.notes);
+            assert!(noted(&format!("{anew}{lost}")) || lost.is_empty(), "{:?}", b.notes);
+            assert!(noted(&said), "{:?}", b.notes);
+            // (Of what another mount hid, one note, not `hidden_text`'s too.)
+            assert!(!b.notes.iter().any(|n| n.contains("was hidden when the dump was made")), "{:?}", b.notes);
+            let want = ["/mnt/bko-target".to_string()].into_iter();
+            let want: Vec<String> = want.chain(at.map(|a| format!("/mnt/bko-target{a}"))).collect();
+            assert_eq!(mounted(&b), want);
+        }
+    }
+
+    /// The dump, the plan and the refusal have one rule for what hides a partition
+    /// (`is_covered`): a nullfs of its own place doesn't; one on that place, or on a
+    /// directory above it, does, though the partition is mounted for the restore.
+    #[test]
+    fn a_ufs_under_a_nullfs_is_refused_where_the_dump_warns() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd1p1\t/srv/data\tufs\trw";
+        for listed in [true, false] {
+            let (t, r, _) = uefi_ufs("fbsd-nullfs", "/dev/vtbd0p2", Some((img.clone(), line)));
+            let answers = r.answers;
+            let fstab = if listed { format!("{line}\t2\t2\n") } else { String::new() };
+            t.file("/etc/fstab", format!("/dev/vtbd0p2\t/\tufs\trw\t1\t1\n{fstab}"));
+            for (over, hid) in [("/srv/data\t/srv/data", false), ("/home\t/srv/data", true), ("/home\t/srv", true)] {
+                let mounts = format!("/dev/vtbd0p2\t/\tufs\trw\t1 1\n{line}\t0 0\n{over}\tnullfs\trw\t0 0\n");
+                let mut r = crate::sys::FakeRunner::default();
+                r.answers.clone_from(&answers);
+                t.file("/dev/vtbd1", img.clone());
+                let (v, b, _) = dump_and_plan(&t, r.with("mount -p", &mounts));
+                let what = format!("{over:?} {listed}");
+                assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+                let warned = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str).any(|w| w.starts_with("/dev/vtbd1p1 is mounted at /srv/data, and "));
+                assert_eq!(warned, hid, "{what}");
+                let there = b.stage(crate::load::Stage::Mount).iter().any(|c| c.argv.last().is_some_and(|x| x == "/mnt/bko-target/srv/data"));
+                // (As before 2026-12-29: by hand, not with another at the same place.)
+                assert_eq!(there, listed || over.ends_with("/srv"), "{what}");
+
+                let of = |s: &str| b.notes.iter().filter(|n| n.contains(s)).count();
+                assert_eq!(of("vtbd1p1: WARNING: its ufs is made anew, "), usize::from(hid), "{what}: {:?}", b.notes);
+                let into = "made anew, without its files: it was covered by another mount when the dump was made";
+                assert_eq!(of(into), usize::from(hid && there), "{what}: {:?}", b.notes);
+                assert_eq!(of("what the backup has at /srv/data, the other mount's files, goes into it instead"), usize::from(hid && there), "{what}: {:?}", b.notes);
+                assert_eq!(of("its files go back on it"), 0, "{what}: {:?}", b.notes);
+                assert_eq!(of("and what the backup has there, another mount's files, goes onto it"), usize::from(hid && there && !listed), "{what}: {:?}", b.notes);
+                assert_eq!(of("so it comes back empty, and its files, which the backup has, go into the file system below /srv/data"), usize::from(!hid && !listed), "{what}: {:?}", b.notes);
+
+                let l = crate::load::layout::Layout::from_json(v).unwrap();
+                let p = only_copies(&t, &answers, &l, &img, &[("vtbd1", "vtbd1")], &[]);
+                assert_eq!(p.len(), usize::from(hid), "{what}: {p:?}");
+                if hid {
+                    assert_eq!((p[0].str_field("dev"), p[0].str_field("why")), (Some("vtbd1p1"), Some("hidden")), "{what}");
+                    assert!(p[0].contains("another mount covered it when the dump was made"), "{what}: {}", p[0].text);
+                }
+            }
+        }
+    }
+
+    /// The second review: fstab has `noauto /mnt` for a disk that isn't there,
+    /// and a UFS was mounted there by hand: it came back empty, its files in
+    /// the root, and nothing said so.
+    #[test]
+    fn a_disk_mounted_where_fstab_has_an_absent_one() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        for (line, kind) in [("/dev/da9p1", "ufs"), ("/dev/ufs/stick", "ufs"), ("nas:/x", "nfs")] {
+            let hand = Some((img.clone(), "/dev/vtbd1p1\t/mnt\tufs\trw"));
+            let (t, r, _) = uefi_ufs("fbsd-absent", "/dev/vtbd0p2", hand);
+            t.file(
+                "/etc/fstab",
+                format!("/dev/vtbd0p2\t/\tufs\trw\t1\t1\n{line}\t/mnt\t{kind}\trw,noauto\t0\t0\n"),
+            );
+            let (_, b, lines) = dump_and_plan(&t, r);
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let on_mnt: Vec<&String> = lines
+                .iter()
+                .filter(|l| l.contains("Mount: mount ") && l.contains("/mnt/bko-target/mnt"))
+                .collect();
+            let want = "Mount: mount -t ufs -o rw /dev/vtbd5p1 /mnt/bko-target/mnt ";
+            assert!(on_mnt.len() == 1 && on_mnt[0].starts_with(want), "{line}: {lines:#?}");
+        }
+    }
+
+    /// The second review: a gmirror mounted by hand at another UFS's noauto
+    /// line: its files went onto that UFS.
+    #[test]
+    fn a_mirror_mounted_at_another_ones_line() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 4000), (UFS_T, 4096, 8150)]);
+        put_ufs(&mut img, 40);
+        put_ufs(&mut img, 4096);
+        let line = "/dev/vtbd1p1\t/data\tufs\trw,noauto";
+        let (t, r, _) = uefi_ufs("fbsd-mirror-off", "/dev/vtbd0p2", Some((img, line)));
+        let r = r
+            .with(
+                "sysctl -n kern.geom.conftxt",
+                "0 DISK vtbd1 4194304 512 hd 16 sc 63\n1 PART vtbd1p2 2076160 512 i 2 o 2097152 ty freebsd-ufs xs GPT\n2 MIRROR mirror/data 2075648 512\n",
+            )
+            .with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n/dev/mirror/data\t/data\tufs\trw\t0 0\n");
+        let (_, b, lines) = dump_and_plan(&t, r);
+        assert!(!lines.iter().any(|l| l.contains("/dev/vtbd5p1 /mnt/bko-target/data")), "{lines:#?}");
+        let said = "something else was mounted over fstab's /data (vtbd1p1) when the dump was made, a gmirror(8) volume, which load doesn't make: ";
+        assert!(b.notes.iter().any(|n| n.starts_with(said)), "{:?}", b.notes);
+    }
+
+    /// `only_copy_problems` of a restore of L onto the disks of T, mapped as
+    /// PAIRS, with IMG on vtbd1 now.
+    fn only_copies(
+        t: &crate::testutil::Tree,
+        answers: &std::collections::HashMap<String, String>,
+        l: &crate::load::layout::Layout,
+        img: &[u8],
+        pairs: &[(&str, &str)],
+        more: &[&str],
+    ) -> Vec<crate::load::codes::Problem> {
+        use crate::load::{Parsed, commands, target::Mapping, unbacked};
+        t.file("/dev/vtbd1", img.to_vec());
+        t.file("/dev/vtbd1p1", img[40 * 512..8151 * 512].to_vec());
+        if img.iter().all(|b| *b == 0) {
+            std::fs::remove_file(t.p("/dev/vtbd1p1")).unwrap();
+        }
+        let mut r = crate::sys::FakeRunner::default();
+        r.answers.clone_from(answers);
+        let sys = Sys::new(t.root(), Box::new(r.with("mount -p", "")), true);
+        let mut args = vec!["l.json".to_string()];
+        for (from, to) in pairs {
+            args.extend(["--map".into(), format!("{from}={to}"), "--erase".into(), (*to).into()]);
+        }
+        args.extend(more.iter().map(|a| (*a).to_string()));
+        let Ok(Parsed::Run(o)) = crate::load::parse_args(&args) else {
+            unreachable!()
+        };
+        let pairs = pairs.iter().map(|(a, b)| ((*a).to_string(), (*b).to_string())).collect();
+        let m = Mapping { pairs, ..Mapping::default() };
+        let b = commands::build(l, &o, &m);
+        assert!(!b.problems.iter().any(|p| p.contains("--accept-empty")), "{:?}", b.problems);
+        let system = crate::other::load::scan(&sys, Family::FreeBsd, &o, &[]);
+        unbacked::only_copy_problems(Some(Family::FreeBsd), l, &o, &sys, &system, &m, &b)
+    }
+
+    /// The last review: what the dump doesn't recognise (Windows' BitLocker,
+    /// Apple's file systems) had no warning, and no refusal onto its own disk.
+    /// Not what holds no files by its type, nor a blank partition.
+    #[test]
+    fn the_only_copy_of_what_the_dump_does_not_know() {
+        let head = |at: usize, x: &[u8]| {
+            let mut b = vec![0u8; 4096];
+            b[at..at + x.len()].copy_from_slice(x);
+            b
+        };
+        const DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        const APFS: &str = "7c3457ef-0000-11aa-aa11-00306543ecac";
+        const MSR: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+        let other = "something that bko-holt doesn't recognise";
+        for (ty, on, holds) in [
+            (DATA, head(3, b"-FVE-FS-"), Some("BitLocker")),
+            (APFS, head(32, b"NXSB"), Some("APFS")),
+            (APFS, head(1024, b"H+\0\x04"), Some("HFS+")),
+            (UFS_T, vec![0x5a; 8192], Some(other)),
+            (UFS_T, vec![0; 512], None),
+            (MSR, vec![0x5a; 8192], None),
+            (FREEBSD_BOOT, vec![0x5a; 8192], None),
+            ("516e7cb5-6ecf-11d6-8ff8-00022d09712b", vec![0x5a; 8192], None),
+        ] {
+            let mut img = gpt_disk(1, &[(ty, 40, 8150)]);
+            img[40 * 512..40 * 512 + on.len()].copy_from_slice(&on);
+            let (t, r, _) = uefi_ufs("fbsd-unknown", "/dev/vtbd0p2", Some((img.clone(), "")));
+            t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+            let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+            let answers = r.answers.clone();
+            let (v, b, _) = dump_and_plan(&t, r);
+            let of = |all: &[Value]| -> Vec<String> {
+                let all = all.iter().filter_map(Value::as_str);
+                all.filter(|w| w.starts_with("vtbd1p1: ")).map(str::to_string).collect()
+            };
+            let w = of(v.arr_at(&["warnings"]));
+            let n: Vec<_> = b.notes.iter().filter(|n| n.starts_with("vtbd1p1: WARNING: ")).collect();
+            let l = crate::load::layout::Layout::from_json(v).unwrap();
+            let said = |img: &[u8], pairs: &[(&str, &str)], more: &[&str]| {
+                only_copies(&t, &answers, &l, img, pairs, more)
+            };
+            let own = [("vtbd1", "vtbd1")];
+            let p = said(&img, &own, &[]);
+            let Some(holds) = holds else {
+                assert!(p.is_empty() && w.is_empty() && n.is_empty(), "{ty}: {p:?} {w:?} {n:?}");
+                // Something is there since the dump: it isn't what that held.
+                let mut later = img.clone();
+                later[40 * 512..8151 * 512].fill(0x5a);
+                let p = said(&later, &own, &[]);
+                if ty != UFS_T {
+                    assert!(p.is_empty(), "{ty}: {p:?}");
+                    continue;
+                }
+                let starts = "vtbd1p1: the dump names nothing on it, but something is on /dev/vtbd1p1, its place, now; ";
+                assert!(p.len() == 1 && p[0].starts_with(starts) && !p[0].contains("held"), "{p:?}");
+                assert!(said(&later, &own, &["--accept-empty", "vtbd1p1"]).is_empty());
+                continue;
+            };
+            assert!(w.len() == 1 && w[0].starts_with(&format!("vtbd1p1: it holds {holds}: ")), "{w:?}");
+            assert!(n.len() == 1 && n[0].contains(&format!("it holds {holds}, and comes back EMPTY")), "{n:?}");
+            assert_eq!(p.len(), 1, "{holds}: {p:?}");
+            let starts = format!("vtbd1p1: it held {holds}, and /dev/vtbd1p1, its place, isn't blank right now, but ");
+            assert!(p[0].starts_with(&starts) && p[0].contains("--accept-empty vtbd1p1"), "{p:?}");
+            assert!(said(&img, &own, &["--accept-empty", "vtbd1p1"]).is_empty());
+            // An earlier restore's, whose partition is empty; a new disk; and
+            // another disk (by its serial number) with something there.
+            let mut empty = img.clone();
+            empty[40 * 512..8151 * 512].fill(0);
+            assert!(said(&empty, &own, &[]).is_empty());
+            assert!(said(&vec![0; img.len()], &own, &[]).is_empty());
+            assert!(said(&img, &[("vtbd1", "vtbd0")], &[]).is_empty());
+            // The two disks swapped.
+            assert_eq!(said(&img, &[("vtbd0", "vtbd1"), ("vtbd1", "vtbd0")], &[]).len(), 1);
+        }
+    }
+
+    /// The last review: a GELI provider that nothing had attached, on a disk
+    /// that --map gives to another one of the source, went with only a warning:
+    /// it has no UUID, and was looked for on its own disk's target alone.
+    #[test]
+    fn the_only_copy_of_a_geli_provider_on_swapped_disks() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        let geli = probe::geli::sample::guest((8150 - 40 + 1) * 512);
+        img[40 * 512..8151 * 512].copy_from_slice(&geli);
+        let (t, r, _) = uefi_ufs("fbsd-swapped", "/dev/vtbd0p2", Some((img.clone(), "")));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+        let answers = r.answers.clone();
+        let (v, _, _) = dump_and_plan(&t, r);
+        let l = crate::load::layout::Layout::from_json(v).unwrap();
+        let said = |pairs: &[(&str, &str)]| only_copies(&t, &answers, &l, &img, pairs, &[]);
+        let p = said(&[("vtbd0", "vtbd1"), ("vtbd1", "vtbd0")]);
+        assert!(p.len() == 1 && p[0].starts_with("vtbd1p1: its GELI provider is on /dev/vtbd1p1 right now"), "{p:?}");
+        assert_eq!(said(&[("vtbd1", "vtbd1")]).len(), 1);
+        assert!(said(&[("vtbd1", "vtbd0")]).is_empty());
+    }
+
+    /// The saved dumps of healthy FreeBSD, GhostBSD and HardenedBSD systems
+    /// have nothing of that kind.
+    #[test]
+    fn saved_dumps_hold_nothing_unknown() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let mut n = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path().join("src.json");
+            let Some(v) = std::fs::read_to_string(&p).ok().and_then(|t| crate::json::parse(&t).ok()) else {
+                continue;
+            };
+            if Family::of_layout(&v) == Some(Family::FreeBsd) {
+                n += 1;
+                let unknown = crate::other::geom::unknown(&v);
+                let unknown: Vec<_> = unknown.iter().map(|(x, ..)| &x.dev).collect();
+                let lost = crate::other::geom::lost(&v);
+                let lost: Vec<_> = lost.iter().map(|(x, ..)| &x.dev).collect();
+                assert!(unknown.is_empty() && lost.is_empty(), "{}: {unknown:?} {lost:?}", p.display());
+            }
+        }
+        assert!(n >= 8, "{n}");
+    }
+
+    /// The second review: a FreeBSD beside a Linux, restored onto its own disk
+    /// with --erase: the only copy of the Linux went with only a warning.  And a
+    /// UFS, a FAT or a GELI provider that nothing had mounted.  Onto a new disk
+    /// that has nothing of it the plan only warns.
+    #[test]
+    fn the_only_copy_on_the_sources_own_disk() {
+        use crate::load::layout::Layout;
+        const ID: &str = "11111111-2222-4333-8444-555555555555";
+        let mut ntfs = vec![0u8; 65536];
+        ntfs[3..11].copy_from_slice(b"NTFS    ");
+        ntfs[11..13].copy_from_slice(&512u16.to_le_bytes());
+        ntfs[13] = 8;
+        ntfs[0x28..0x30].copy_from_slice(&8000u64.to_le_bytes());
+        ntfs[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdefu64.to_le_bytes());
+        ntfs[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let size = (8150 - 40 + 1) * 512;
+        for (what, on, refused) in [
+            ("ext4", probe::ext::sample::image(4, 0x40, 0, "linux"), true),
+            ("xfs", probe::xfs::sample::image("linux"), true),
+            ("btrfs", probe::btrfs::sample::image("linux", 1), true),
+            ("ntfs", ntfs, true),
+            ("crypto_LUKS", probe::luks::sample::luks2_plain(ID, ""), true),
+            ("linux_raid_member", probe::md::sample::v1(1 << 20, 4096, "pc:0", 1, 0, 0), true),
+            ("LVM2_member", probe::lvm::sample::pv(4096, 1 << 20), true),
+            ("ufs", probe::ufs::sample::image("old"), true),
+            ("geli", probe::geli::sample::guest(size), true),
+            ("swap", probe::misc::sample::swap(256, ""), false),
+        ] {
+            let mut img = gpt_disk(1, &[("0fc63daf-8483-4772-8e79-3d69d8477de4", 40, 8150)]);
+            let n = on.len().min(size);
+            img[40 * 512..40 * 512 + n].copy_from_slice(&on[..n]);
+            let part = img[40 * 512..8151 * 512].to_vec();
+            let (t, r, _) = uefi_ufs("fbsd-own", "/dev/vtbd0p2", Some((img.clone(), "")));
+            t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+            t.file("/dev/vtbd1p1", part);
+            let r = r.with("mount -p", "/dev/vtbd0p2\t/\tufs\trw\t1 1\n");
+            let answers = r.answers.clone();
+            let (v, _, _) = dump_and_plan(&t, r);
+            let its = v.at(&["storage", "disks", "1", "partitions", "0", "content", "type"]);
+            assert_eq!(its.and_then(Value::as_str), Some(what));
+            let l = Layout::from_json(v).unwrap();
+            // The disk now: as it was, or new and empty.
+            let said = |img: &[u8], more: &[&str]| {
+                only_copies(&t, &answers, &l, img, &[("vtbd1", "vtbd1")], more)
+            };
+            let p = said(&img, &[]);
+            assert_eq!(p.len(), usize::from(refused), "{what}: {p:?}");
+            for p in &p {
+                assert!(p.starts_with("vtbd1p1: ") && p.contains("/dev/vtbd1p1 right now"), "{what}: {p}");
+                assert!(p.contains("only copy") && p.contains("--accept-empty vtbd1p1"), "{what}: {p}");
+            }
+            if refused {
+                assert!(said(&img, &["--accept-empty", "vtbd1p1"]).is_empty(), "{what}");
+            }
+            assert!(said(&vec![0; img.len()], &[]).is_empty(), "{what}");
+
+            // With something mounted by FUSE, from a device that the dump can't
+            // say: refused all the same, but not as what no backup has.
+            let mut r = crate::sys::FakeRunner::default();
+            r.answers.clone_from(&answers);
+            t.file("/dev/vtbd1", img.clone());
+            let mounts = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n/dev/fuse\t/mnt/win\tfusefs\trw\t0 0\n";
+            let (v, b, _) = dump_and_plan(&t, r.with("mount -p", mounts));
+            let maybe = ["ext4", "xfs", "btrfs", "ntfs"].contains(&what);
+            let fuse = "something was mounted by FUSE when the dump was made, and the dump can't say from which device";
+            let w: Vec<&str> = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str).filter(|w| w.starts_with("vtbd1p1: its ")).collect();
+            let n: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("vtbd1p1: WARNING: its ")).collect();
+            let l = Layout::from_json(v.clone()).unwrap();
+            let after = only_copies(&t, &answers, &l, &img, &[("vtbd1", "vtbd1")], &[]);
+            assert_eq!(after.len(), p.len(), "{what}: {after:?}");
+            if maybe {
+                assert!(w.len() == 1 && w[0].contains(&format!("is another system's, and {fuse}: this may be the only copy")), "{what}: {w:?}");
+                assert!(n.len() == 1 && n[0].contains(&format!("comes back EMPTY: {fuse}, so this may be the only copy of what was on it; FreeBSD can't make one")), "{what}: {n:?}");
+                assert!(after[0].contains(&format!("right now, as the dump found it, but {fuse}: this may be its only copy, and the restore would erase it")), "{what}: {}", after[0].text);
+                assert_eq!((after[0].str_field("why"), after[0].field("undated")), (Some("fuse"), Some(&Value::Bool(true))), "{what}");
+                assert!(!after[0].contains("no backup"), "{what}: {}", after[0].text);
+            } else {
+                assert!(!w.iter().any(|w| w.contains("FUSE")) && !n.iter().any(|n| n.contains("FUSE")), "{what}: {w:?} {n:?}");
+                let texts = |p: &[crate::load::codes::Problem]| p.iter().map(|p| p.text.clone()).collect::<Vec<_>>();
+                assert_eq!(texts(&after), texts(&p), "{what}");
+            }
+        }
+    }
+
+    /// What hides a mount: another one at its place or above it, a nullfs too; but
+    /// neither a unionfs, nor the same file system again, nor a nullfs of the place
+    /// itself, which show its files.
+    #[test]
+    fn a_mount_is_covered_by_another_over_it() {
+        for (source, ty, at, hid) in [
+            ("/usr", "nullfs", "/a/srv", true),
+            ("/usr", "nullfs", "/a", true),
+            ("/a/srv/part", "nullfs", "/a/srv", true),
+            ("/a/srv", "nullfs", "/a/srv", false),
+            ("/a/srv", "nullfs", "/a/srv/below", false),
+            ("/a", "nullfs", "/a", true),
+            ("/dev/ufs/x", "ufs", "/a", true),
+            ("/dev/ufs/x", "ufs", "/a/sr", false),
+            ("<above>:/x", "unionfs", "/a/srv", false),
+            ("tank/srv", "zfs", "/a/srv", false),
+        ] {
+            assert_eq!(covers((source, ty, at), ("tank/srv", "/a/srv")), hid, "{source} {at}");
+        }
+    }
+
+    /// A data disk mounted by hand where fstab has a noauto line for the ESP:
+    /// its files went onto the ESP.  With nothing mounted there, the ESP is
+    /// (the boot stage needs it).
+    #[test]
+    fn a_disk_mounted_where_fstab_has_the_esp() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd0p1\t/boot/efi\tmsdosfs\trw,noauto";
+        let (t, r, _) = uefi_ufs("fbsd-espline", "/dev/vtbd0p2", Some((img, line)));
+        let answers = r.answers;
+        let root = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n";
+        for there in [None, Some("/dev/vtbd1p1\t/boot/efi\tufs\trw\t0 0\n")] {
+            let mut r = crate::sys::FakeRunner::default();
+            r.answers.clone_from(&answers);
+            let mounts = format!("{root}{}", there.unwrap_or_default());
+            let (_, b, _) = dump_and_plan(&t, r.with("mount -p", &mounts));
+            assert!(b.problems.is_empty(), "{:?}", b.problems);
+            let at: Vec<&str> = b
+                .stage(crate::load::Stage::Mount)
+                .iter()
+                .filter(|c| c.argv[0] == "mount" && c.argv.last().unwrap().ends_with("/boot/efi"))
+                .map(|c| c.argv[2].as_str())
+                .collect();
+            let want = if there.is_some() { "ufs" } else { "msdosfs" };
+            assert_eq!(at, [want], "{:?}", b.notes);
+            // (The other disk is no EFI partition without a loader.)
+            let looks = b.stage(crate::load::Stage::Boot).iter();
+            let looks = looks.filter(|c| c.argv.iter().any(|a| a.contains("has no loader on it")));
+            assert_eq!(looks.count(), usize::from(there.is_none()));
+        }
+    }
+
+    /// The join of BSD night's Z and U: a UFS on a ZFS volume that fstab names
+    /// by its label is made again, so it isn't refused as one on none of the
+    /// disks.  One on a partition of a volume, which isn't made, still is.
+    #[test]
+    fn a_ufs_on_a_volume_by_its_label_is_no_unplaced_mount() {
+        let (t, r, _) = uefi_ufs("fbsd-zvol-label", "/dev/vtbd0p2", None);
+        let lines = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n/dev/ufs/vola\t/a\tufs\trw\t2 2\n/dev/ufs/inner\t/b\tufs\trw\t2 2\n";
+        t.file("/etc/fstab", lines);
+        let r = r
+            .with("mount -p", lines)
+            .with("glabel status -s", "  ufs/vola  N/A  zvol/vm/a\n  ufs/inner  N/A  zvol/vm/bp1\n")
+            .with("zfs list -H -o name vm/a", "vm/a\n");
+        let (v, _, _) = dump_and_plan(&t, r);
+        let unplaced: Vec<&str> = v
+            .arr_at(&["storage", "mounts"])
+            .iter()
+            .filter(|m| m.get_str("not_on_disks").is_some())
+            .filter_map(|m| m.get_str("target"))
+            .collect();
+        assert_eq!(unplaced, ["/b"]);
+    }
+
+    /// Bsd-night U, b07: a FAT mounted by hand too; its root takes no mode
+    /// or times, which must not fail the restore.
+    #[test]
+    fn a_fat_mounted_by_hand_gets_its_files_back() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd0p1\t/fat\tmsdosfs\trw,noatime";
+        let (t, r, _) = uefi_ufs("fbsd-handfat", "/dev/vtbd0p2", Some((img, line)));
+        t.file("/etc/fstab", "/dev/vtbd0p2\t/\tufs\trw\t1\t1\n");
+        let more = ["--snapshot", "latest", "--repo", "/r"];
+        let (v, ..) = dump_and_plan(&t, r);
+        let (b, lines) = plan_of(&v, &more);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let want = "mount -t msdosfs -o rw /dev/vtbd4p1 /mnt/bko-target/fat";
+        assert!(lines.iter().any(|l| l.contains(want)), "{lines:#?}");
+        let restore = b.stage(crate::load::Stage::Restore);
+        let spared = "[WARN] restore fat: chmod failed.\n";
+        assert!(
+            restore
+                .iter()
+                .any(|c| c.stdin.as_deref().is_some_and(|i| i.contains(spared))),
+            "{restore:#?}"
+        );
+    }
+
+    /// Bsd-night U, b02: `mksnap_ffs`'s snapshots came back as files as big as
+    /// the file system's content, and nothing said so.
+    #[test]
+    fn ufs_snapshots_are_said() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let at = 40 * 512 + 65536 + 1116;
+        img[at..at + 4].copy_from_slice(&7u32.to_le_bytes());
+        img[at + 4..at + 8].copy_from_slice(&9u32.to_le_bytes());
+        let line = "/dev/vtbd1p1\t/data\tufs\trw";
+        let (t, r, _) = uefi_ufs("fbsd-snap", "/dev/vtbd0p2", Some((img, line)));
+        let (v, b, _) = dump_and_plan(&t, r);
+        let w: Vec<&str> = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str).collect();
+        assert!(w.iter().any(|w| w.starts_with("/data has 2 UFS snapshots. ")), "{w:?}");
+        assert!(!w.iter().any(|w| w.starts_with("/ has ")), "{w:?}");
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(b.notes.iter().any(|n| n.starts_with("WARNING: /data has 2 UFS snapshots. ")), "{:?}", b.notes);
+    }
+
+    /// Bsd-night U, a13: /data on a gmirror.  The dump says that load refuses
+    /// it, and how to go on; `--accept-empty` leaves it out with a note.
+    #[test]
+    fn a_mount_on_a_mirror_is_refused_or_left_out() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/mirror/data\t/data\tufs\trw";
+        let (t, r, _) = uefi_ufs("fbsd-mirror", "/dev/vtbd0p2", Some((img, line)));
+        let r = r.with(
+            "sysctl -n kern.geom.conftxt",
+            "0 DISK vtbd1 4194304 512 hd 16 sc 63\n1 PART vtbd1p1 4152832 512 i 1 o 20480 ty freebsd-ufs xs GPT\n2 MIRROR mirror/data 4152320 512\n",
+        );
+        let (v, b, _) = dump_and_plan(&t, r);
+        let marks = v.arr_at(&["restore_refused"]);
+        assert_eq!(marks.len(), 1, "{marks:?}");
+        assert_eq!(marks[0].get_str("accept"), Some("--accept-empty"), "{marks:?}");
+        assert!(b.problems.iter().any(|p| p.starts_with("/data was mounted from /dev/mirror/data, a gmirror(8) volume, which load can't make again") && p.contains("--accept-empty mirror/data")), "{:?}", b.problems);
+        let (b, lines) = plan_of(&v, &["--accept-empty", "mirror/data"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(b.notes.iter().any(|n| n.starts_with("--accept-empty: /dev/mirror/data isn't made again: ")), "{:?}", b.notes);
+        assert!(!lines.iter().any(|l| l.contains("/mnt/bko-target/data")), "{lines:#?}");
     }
 
     /// `uefi_ufs` on NVMe disks, nda0 and nda1 (/data), whose fstab and
@@ -2054,7 +3174,7 @@ pub(super) mod tests {
             assert_eq!(p.get("snap_dir"), Some(&Value::Bool(false)));
             p.put("snap_dir", Value::Null);
         }
-        let (b, _) = plan_of(&v);
+        let (b, _) = plan_of(&v, &[]);
         assert!(!b.problems.iter().any(|p| p.contains("mounts /")), "{:?}", b.problems);
         let n = told(&b);
         assert_eq!(n.len(), 2, "{n:?}");

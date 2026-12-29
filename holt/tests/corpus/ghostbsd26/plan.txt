@@ -12,6 +12,13 @@
 #   - fstab's /dev/fd (fdescfs) isn't on the layout's disks; not mounted
 
 # ---- partition ----
+# the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)
+# vtbd0p2: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=552 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=29348392 count=2048 conv=fsync
+# vtbd0p3: its first 4 MiB and its last 1 MiB
+dd if=/dev/zero of=/dev/sdq bs=512 seek=29350440 count=8192 conv=fsync
+dd if=/dev/zero of=/dev/sdq bs=512 seek=33542696 count=2048 conv=fsync
 # vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
 sh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'
 gpart show sdq
@@ -22,6 +29,8 @@ gpart show sdq
 # ---- format ----
 # vtbd0p2: UFS as the source's (dumpfs -m)
 newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -k 6400 -m 8 -o time -s 29349888 -t /dev/sdqp2
+# vtbd0p2: the source's ID (/dev/ufsid/bc00000000000001)
+bko-holt ufs-id --may-fail /dev/sdqp2 bc00000000000001
 # vtbd0p2: GEOM label rootfs0, as the source's
 glabel label rootfs0 /dev/sdqp2
 # vtbd0p3: GEOM label swap0, as the source's
@@ -51,7 +60,7 @@ bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 
 # ---- close ----
 # everything under the target, deepest first
-sh -c 'mount -p | awk '\''{ print $2 }'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
+sh -c 'LC_ALL=C.UTF-8 mount | sed -n '\''s/^.* on \(\/.*\) ([^()]*)$/\1/p'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
 
 # Nothing was written.  To run it: bko-holt load layout.json ... --through close --commit
 # golden_plans.rs: status filesystem /dev/sdqp2 ufs -

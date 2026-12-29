@@ -404,7 +404,11 @@ fn raw_gpt_partitions_refusals() {
     let (red, _) = crate::redact::redact(&v);
     assert!(rawpart_plan(&red, true).problems.is_empty());
     for n in [4096u64, 16384] {
-        let ps = put(&part, "sectors", Value::from(n));
+        let ps = with(&|e: &mut Value| {
+            let p = e.at_mut(&part).unwrap();
+            p.put("sectors", Value::from(n));
+            p.put("end_lba", Value::from(p.get_u64("start_lba").unwrap() + n - 1));
+        });
         assert!(has(&ps, "its size is exact"), "{n}: {ps:?}");
     }
     let ps = with(&|e: &mut Value| {

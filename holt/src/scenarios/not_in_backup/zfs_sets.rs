@@ -728,6 +728,9 @@ fn a_dataset_under_a_later_mount_is_refused_off_linux_too() {
                 "[]",
                 false,
             ),
+            ("a nullfs over it", vec![&srv, &mount("/a/srv", "/usr", "nullfs")], "[]", true),
+            ("seen at another place", vec![&srv, &nfs("/a/srv"), &mount("/b", "tank/srv", "zfs")], "[]", false),
+            ("a nullfs of itself", vec![&srv, &mount("/a/srv", "/a/srv", "nullfs")], "[]", false),
             ("read elsewhere", vec![&srv, &nfs("/a/srv")], be, false),
         ] {
             assert_eq!(

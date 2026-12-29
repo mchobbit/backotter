@@ -707,6 +707,21 @@ fn unsure_snapshot(
     ))
 }
 
+/// Whether OPTS's copy goes on with an earlier session's (`--only open` after
+/// a restart), whose marks went with that session's memory: nothing says
+/// which snapshot it was.
+fn unrecorded_copy(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> bool {
+    opts.repo.is_some()
+        && sys.exists(&opened_marker())
+        && copied_snapshot(mapping, system, sys).is_none()
+        && !anew::here(mapping, system, sys)
+}
+
 /// The snapshot a copy with OPTS that begins now is of, for the copy marks,
 /// and what to say where a later run can't tell another from it.  Its ID;
 /// where the archiver doesn't say, what the marks there name, as it counts
@@ -1379,6 +1394,26 @@ pub(crate) fn read_as<'a>(
         m.due = m.is_failure() && (m.due || !tree_up && sys.exists(&boot_marker()));
     }
     let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
+    // Text mode's `--only open` of an earlier session's restore (a power cut
+    // in the copy, then a restart): its files are there, how many can't be
+    // seen, and `--through` went on to the boot stage with some missing.  The
+    // archiver copies only what isn't there; without --repo it was the user
+    // who restored, by hand, and the row stays done.
+    let opened_row = (!opts.json
+        && copy_marks
+        && !booted
+        && sys.read(&opened_marker()).is_some_and(|m| m == restore_mark_text(layout, &mapping))
+        && !copy_marked(&restore_done_marker(), layout, &mapping, sys)
+        // (Not over what this session made after it opened that.)
+        && !anew::here(&mapping, &system, sys))
+    .then(|| {
+        let why = "opened here, with no record that its copy ended";
+        if opts.repo.is_some() {
+            (Stage::Restore, State::Partly, format!("{why}: the stage copies what is missing"))
+        } else {
+            (Stage::Restore, State::Done, format!("{why}: with --repo, --only restore copies what is missing"))
+        }
+    });
     if let Some((snap, sure)) = other.flatten() {
         out.push((
             Stage::Restore,
@@ -1402,6 +1437,8 @@ pub(crate) fn read_as<'a>(
             State::Partly,
             "this session's restore stage began and didn't end".into(),
         ));
+    } else if let Some(row) = opened_row.filter(|_| restored) {
+        out.push(row);
     } else if let Some(m) = missing.as_ref().filter(|m| m.due) {
         // Whatever is mounted now: the tree can't show it.
         out.push((Stage::Restore, State::Partly, m.text()));
@@ -1466,10 +1503,12 @@ pub(crate) fn read_as<'a>(
     // carrying the source's UUID.
     // (An OpenBSD softraid volume stays attached after close, as
     // other/softraid.rs says: its partitions don't count as open.)
+    // (Nor does a FreeBSD glabel's /dev/label/NAME, which is there as long as
+    // its disk is.)
     let containers: Vec<(String, String)> = built
         .made
         .iter()
-        .filter(|(_, n)| !crate::other::softraid::is_volume_node(n) && is_here(n))
+        .filter(|(_, n)| closes(n) && is_here(n))
         .cloned()
         .collect();
     // (What a killed run left mounted in RUN_DIR too, which close takes off.)
@@ -1513,7 +1552,11 @@ pub(crate) fn read_as<'a>(
         }
         // NTFS and exFAT: the format stage leaves them empty (BackOtter
         // makes neither), so they carry no UUID after it (audit r2stacks-2).
-        if matches!(ty, Some("ntfs" | "exfat")) {
+        // So are what another system has beside FreeBSD, its Linux swap too
+        // (bsd-night U u02).
+        let from = Family::of_layout(&layout.v);
+        let content = layout.content(name);
+        if content.is_some_and(|c| commands::passed_over(c, from, false)) {
             return;
         }
         if illumos && ty == Some("zfs_member") {
@@ -1612,10 +1655,10 @@ pub(crate) fn read_as<'a>(
             .iter()
             .find(|r| r.0 == Stage::Assemble)
             .is_some_and(|r| matches!(r.1, State::NotDone | State::Partly));
-    let why = if closed || !partitioned {
-        String::new()
-    } else if open {
+    let why = if open {
         "still open".into()
+    } else if closed || !partitioned {
+        String::new()
     } else {
         format!("not made: {}", unsigned.join(", "))
     };
@@ -1895,7 +1938,16 @@ pub fn run(layout: &Layout, opts: &Options, sys: &Sys) -> (u8, String, String) {
             erase.join(" ")
         );
     }
+    // The rows read the disks: a copy cut short looks the same there, closed.
+    // (After a boot stage here, a repair without a copy: nothing to say.)
+    let unsure = next.is_none()
+        && !copy_marked(&restore_done_marker(), layout, &r.mapping, sys)
+        && !boot_done_here(layout, &r.mapping, sys);
+    if unsure {
+        out += "# This system has no record of the copy: it restarted since, or the files were restored by hand.  Whether they all came back can't be seen from here.  If a power cut or a crash stopped the restore, go on with --only open, --only mount, then --through close with --repo, which copies what is missing; or start again: --only partition with --erase, then --through close\n";
+    }
     match next {
+        None if unsure => out += "next: nothing that can be seen from here\n",
         None => out += "next: nothing; every stage is done\n",
         Some(s) => out += &format!("next: {}\n", s.name()),
     }
@@ -1997,11 +2049,20 @@ pub(crate) fn snapshot_note(
     opts: &Options,
     sys: &Sys,
 ) -> Option<Note> {
-    let said = copies_over(would).then(|| unsure_snapshot(mapping, system, opts, sys))??;
-    let text = format!(
-        "WARNING: {said}, so this run takes it for that one; {}",
-        erase_first(mapping, system)
-    );
+    if !copies_over(would) {
+        return None;
+    }
+    let erase = erase_first(mapping, system);
+    let text = if let Some(said) = unsure_snapshot(mapping, system, opts, sys) {
+        format!("WARNING: {said}, so this run takes it for that one; {erase}")
+    } else if unrecorded_copy(mapping, system, opts, sys) {
+        format!(
+            "WARNING: this system has no record of which backup was being copied onto the disks before (it restarted since). If that wasn't {}, a newer one made meanwhile say, files of both will be there, as a copy deletes nothing; {erase}",
+            short_snapshot(&opts.snapshot)
+        )
+    } else {
+        return None;
+    };
     Some(Note::new(NoteCode::SnapshotUnchecked, text))
 }
 
@@ -2412,6 +2473,12 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         })
         .collect();
     doc.set("bystanders", bystanders).build()
+}
+
+/// Whether the close stage takes NODE, which the assemble stage made, away.
+fn closes(node: &str) -> bool {
+    let label = node.starts_with("/dev/label/") && !node.ends_with(".eli");
+    !label && !crate::other::softraid::is_volume_node(node)
 }
 
 #[cfg(test)]
@@ -3431,6 +3498,49 @@ mod tests {
             strs(&v, &["resume", "why"])[0],
             "the disks can't all be matched to the layout"
         );
+    }
+
+    /// Text mode after a power cut in the copy and a restart: `--only open`
+    /// and `mount`, then `--through close` took the files there for the whole
+    /// copy, ran the boot stage and ended well, with files missing.
+    #[test]
+    fn an_opened_restore_without_a_record_of_its_copy_is_copied_again() {
+        let t = rescue_j("status-opened-cut", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = Layout::from_json(crate::json::parse(&sample::bios_mbr()).unwrap()).unwrap();
+        formatted(&t);
+        mounted(&t);
+        let m = mark(&sample::bios_mbr(), &s);
+        let row = |a: &[&str]| {
+            let o = opts_j(&[&["--map", "vda=vdb"], a].concat());
+            let (rows, _) = rows(&l, &o, &s);
+            rows.into_iter().find(|r| r.0 == Stage::Restore).map(|r| (r.1, r.2)).unwrap()
+        };
+        let repo = ["--repo", "/srv/r", "--password-file", "/k/pw"];
+        assert_eq!(row(&repo).0, State::Done);
+        t.file(&opened_marker(), m.as_str());
+        let (st, why) = row(&repo);
+        assert!(st == State::Partly && why.contains("no record that its copy ended"), "{st:?} {why}");
+        // Without --repo it was restored by hand: said, and done.
+        let (st, why) = row(&[]);
+        assert!(st == State::Done && why.contains("no record that its copy ended"), "{st:?} {why}");
+        // Which backup it was isn't known either: a newer one's files would
+        // come beside those only the older one has.
+        let said = |a: &[&str]| {
+            let o = opts_j(&[&["--map", "vda=vdb"], a].concat());
+            let p = target::prepare(&l, &o, &s);
+            let would = crate::load::plan::WouldRun { restore: true, ..Default::default() };
+            snapshot_note(&p.mapping, &p.system, &would, &o, &s).map(|n| n.text)
+        };
+        let n = said(&repo).unwrap();
+        assert!(n.contains("no record of which backup was being copied") && n.contains("--only partition with --erase /dev/vdb"), "{n}");
+        assert_eq!(said(&[]), None);
+        std::fs::remove_file(t.p(&opened_marker())).unwrap();
+        assert_eq!(said(&repo), None);
+        t.file(&opened_marker(), m.as_str());
+        // The copy ended here: done.
+        t.file(&restore_done_marker(), m.as_str());
+        assert_eq!(row(&repo).0, State::Done);
     }
 
     /// Under --json the restore row needs this session's complete mark
@@ -4574,6 +4684,31 @@ mod tests {
         assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
     }
 
+    /// Bsd-night U, u02: a restore of a FreeBSD beside a Linux went through
+    /// every stage and then said "close ran, but the disks don't show it done":
+    /// it wanted the ext4, the btrfs and the Linux swap that load had left out.
+    #[test]
+    fn close_wants_nothing_of_another_systems_beside_freebsd() {
+        let t = rescue_j("status-close-beside-freebsd", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let part = |i: &'static str| ["storage", "disks", "0", "partitions", i, "content"];
+        for ty in ["ext4", "btrfs", "swap", "crypto_LUKS"] {
+            let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            v.at_mut(&["os"]).unwrap().put("family", "freebsd");
+            v.at_mut(&part("0")).unwrap().put("type", "ufs");
+            v.at_mut(&part("1")).unwrap().put("type", ty);
+            record(&t, &v.compact(), &s);
+            t.file("/dev/vdbs1", vec![0u8; 65536]);
+            t.file("/dev/vdbs2", vec![0u8; 65536]);
+            let lay = Layout::from_json(v).unwrap();
+            let r = rows(&lay, &opts_j(&["--map", "vda=vdb"]), &s).0;
+            let r = r.into_iter().find(|r| r.0 == Stage::Close).unwrap();
+            // (The UFS is wanted: this test doesn't make it.)
+            let want = (State::NotDone, "not made: /dev/vdbs1");
+            assert_eq!((r.1, r.2.as_str()), want, "{ty}: {r:?}");
+        }
+    }
+
     /// An md member the kernel had marked faulty and out of the array is
     /// left out of the create (commands.rs `md`), so its partition carries
     /// no md superblock after a restore that went through every stage:
@@ -4697,6 +4832,17 @@ mod tests {
             .find(|r| r.0 == Stage::Close)
             .unwrap();
         assert_ne!(close.2, "still open", "{close:?}");
+    }
+
+    /// BSD night Z: a pool on a glabel was restored, and load ended with
+    /// "close ran, but the disks don't show it done: not done (still open)".
+    #[test]
+    fn a_freebsd_glabel_is_nothing_that_close_takes_away() {
+        assert!(!closes("/dev/label/tank%200"));
+        assert!(!closes("/dev/label/swap"));
+        for n in ["/dev/label/tank.eli", "/dev/vtbd4p2.eli", "/dev/mapper/label", "/dev/md/0", "/dev/gpt/label"] {
+            assert!(closes(n), "{n}");
+        }
     }
 
     /// The mounted snapshots that the restore stage makes don't keep the mount
@@ -4925,14 +5071,28 @@ mod tests {
                 .find(|r| r.get_str("name") == Some("close"))
                 .and_then(|r| r.get_str("state").map(str::to_string));
             assert_eq!(close.as_deref(), Some("done"), "{}: {text}", c.name);
+            let nothing = if c.complete || c.booted {
+                "\nnext: nothing; every stage is done\n"
+            } else {
+                "\nnext: nothing that can be seen from here\n"
+            };
             let want_text = c.next.map_or_else(
-                || "\nnext: nothing; every stage is done\n".to_string(),
+                || nothing.to_string(),
                 |n| format!("\nnext: {n}\n"),
             );
             let got = (
                 text.contains(&want_text),
                 v.get_str("next").map(str::to_string),
                 v.get_bool("all_done"),
+            );
+            // Done as far as the disks show, with no record of the copy: said
+            // so (a power cut in the middle of one, then a restart).
+            let unsure = c.next.is_none() && !c.complete && !c.booted;
+            assert_eq!(
+                text.contains("# This system has no record of the copy: it restarted since"),
+                unsure,
+                "{}: {text}",
+                c.name
             );
             let want = (true, c.next.map(str::to_string), Some(c.next.is_none()));
             if got != want {

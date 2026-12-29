@@ -19,7 +19,7 @@
 
 use super::anew;
 use super::asmade;
-use super::codes::{FailureCode, Problems};
+use super::codes::{FailureCode, Problem, ProblemCode, Problems};
 use super::commands::Cmd;
 use super::jsonout::{self, FailFacts};
 use super::kept;
@@ -76,7 +76,13 @@ fn key_step_env(c: &Cmd, cmd: &mut Command) {
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
 /// for the terminal.  A read-back runs here, with SYS's probe.
-fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<String>, String> {
+/// Meanwhile DISKS, the run's targets, are watched (`Watched`).
+fn run_cmd_on(
+    c: &Cmd,
+    log: &mut Option<std::fs::File>,
+    sys: &Sys,
+    disks: &[String],
+) -> Result<Vec<String>, String> {
     log_line(log, &c.shell());
     if c.is_note() {
         return Ok(Vec::new());
@@ -140,7 +146,9 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     // Its standard output and error, and how many of the two are open.
     let mut got = [Vec::new(), Vec::new()];
     let mut open = got.len();
+    let mut seen = 0;
     let mut silence = Silence::new();
+    let mut disks = Watched::new(sys, disks, c.archiver);
     let waited = wait_passing_term(&mut child.child, &mut || {
         for (is_err, piece) in rx.try_iter() {
             silence.broken();
@@ -148,6 +156,15 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
                 Some(p) => got[usize::from(is_err)].extend(p),
                 None => open -= 1,
             }
+        }
+        if c.archiver {
+            for l in outage_lines(&got[1], &mut seen) {
+                eprintln!("bko-holt load: {l}");
+            }
+        }
+        if let Some(text) = disks.gone() {
+            log_line(log, &text);
+            eprintln!("bko-holt load: {text}");
         }
         if let Some(secs) = silence.due() {
             let text = silent_text(c, secs);
@@ -201,6 +218,12 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         let err = err_redacted(&out.stderr);
         Err(failed_text(c, &c.argv[0], &out.status, &err, &stderr_tail(&err)))
     }
+}
+
+/// `run_cmd_on`, with no target disk to watch.
+#[cfg(test)]
+fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<String>, String> {
+    run_cmd_on(c, log, sys, &[])
 }
 
 /// The read-back C, and its warning, where a failure of C is only that.
@@ -323,6 +346,73 @@ fn silent_text(c: &Cmd, secs: u64) -> String {
     )
 }
 
+/// The archiver's whole lines in ERR from *SEEN on that say its repository
+/// went away (a backup drive pulled out, a network down: it waits for it, for
+/// minutes) or is back: shown as they come, the rest only at a failure.
+fn outage_lines(err: &[u8], seen: &mut usize) -> Vec<String> {
+    let new = &err[*seen..];
+    let Some(end) = new.iter().rposition(|b| *b == b'\n') else {
+        return Vec::new();
+    };
+    *seen += end + 1;
+    String::from_utf8_lossy(&new[..end])
+        .lines()
+        .filter(|l| l.contains("the repository doesn't answer") || l.contains("the repository answers again"))
+        .map(|l| plan::text_repo_redacted(l.trim_end()).into_owned())
+        .collect()
+}
+
+/// The run's target disks, watched while a command runs: a ZFS
+/// pool whose disk is pulled out waits for it for good, and the archiver or
+/// a boot step with it, which not even SIGKILL ends (FreeBSD 15.1).  Nothing
+/// said why nothing came any more.
+struct Watched {
+    nodes: Vec<(String, std::path::PathBuf)>,
+    looked: Instant,
+    /// How many looks in a row must miss one: with the archiver, one; with
+    /// another command, three, as it may stop an array and make it again.
+    looks: u32,
+    missed: u32,
+}
+
+/// How often `Watched` looks.
+const WATCH: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 5 });
+
+impl Watched {
+    /// Those of DISKS with a node in /dev now.
+    fn new(sys: &Sys, disks: &[String], archiver: bool) -> Self {
+        let nodes = disks
+            .iter()
+            .map(|n| (n.clone(), sys.p(&format!("/dev/{n}"))))
+            .filter(|(_, p)| p.exists())
+            .collect();
+        Self {
+            nodes,
+            looked: Instant::now(),
+            looks: if archiver { 1 } else { 3 },
+            missed: 0,
+        }
+    }
+
+    /// What to say of one that isn't there any more, once.
+    fn gone(&mut self) -> Option<String> {
+        if self.nodes.is_empty() || self.looked.elapsed() < WATCH {
+            return None;
+        }
+        self.looked = Instant::now();
+        let Some(i) = self.nodes.iter().position(|(_, p)| !p.exists()) else {
+            self.missed = 0;
+            return None;
+        };
+        self.missed += 1;
+        if self.missed < self.looks {
+            return None;
+        }
+        let (name, _) = self.nodes.remove(i);
+        Some(format!("the target disk {name} isn't there any more: it was pulled out, or it failed.  If this doesn't end by itself within a minute, restart this system (with the power button if need be), check the disk, then start again"))
+    }
+}
+
 /// Waits for CHILD, `run_cmd`'s command, with TICK at each look.  A SIGTERM
 /// or SIGHUP bko-holt took meanwhile (crate::sys::catch_term_signals) goes
 /// on to CHILD (alone: it shares bko-holt's process group), and SIGKILL
@@ -380,11 +470,11 @@ fn run_text(
     c: &Cmd,
     log: &mut Option<std::fs::File>,
     sys: &Sys,
-    _: &mut Events<'_>,
+    ev: &mut Events<'_>,
     at: &At,
 ) -> Result<Vec<String>, StepFail> {
     crate::sys::catch_interrupt(at.stage.makes());
-    run_cmd(c, log, sys).map_err(StepFail::of_text)
+    run_cmd_on(c, log, sys, &ev.targets).map_err(StepFail::of_text)
 }
 
 /// A command's standard error ERR as its failure, its warnings and their
@@ -477,9 +567,12 @@ fn failed_text(
             ));
         }
         if is_full.is_none() {
-            text.push_str(
-                "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.",
-            );
+            // (rustic-bko's word for having given up on its repository.)
+            text.push_str(if err.contains("the repository doesn't answer any more") {
+                REPO_GONE
+            } else {
+                CHECK_REPO
+            });
         }
         return text;
     }
@@ -494,8 +587,16 @@ fn failed_text(
         text.push_str(":\n    ");
         text.push_str(&tail.join("\n    "));
     }
+    // (137: a shell's word for its command's SIGKILL.)
+    use std::os::unix::process::ExitStatusExt;
+    if c.archiver && (status.signal() == Some(crate::sys::SIGKILL) || status.code() == Some(137)) {
+        text.push_str(KILLED);
+    }
     text
 }
+
+/// What ends an archiver by SIGKILL, when load doesn't.
+const KILLED: &str = "\n    Something killed it: most often this system had too little memory (`dmesg` says so then). Close other programs, or give the machine 1 GB or more, and run the restore stage again.";
 
 /// How a step failed: the text text mode prints after `bko-holt load:
 /// STAGE: `, what the `failed` event adds, and whether it was the stop's
@@ -560,6 +661,8 @@ pub struct Events<'a> {
     /// marks carry for an older bko-holt (`status::restart_mark_text`),
     /// never read to tell a boot.
     clock_boot: Option<std::time::SystemTime>,
+    /// The run's target disks, by their kernel names (`Watched`).
+    targets: Vec<String>,
     stopping: bool,
     /// How many snapshots the restored system lacks, for `end`.
     lacking: usize,
@@ -578,6 +681,7 @@ impl<'a> Events<'a> {
             dry_archiver: false,
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
+            targets: Vec::new(),
             stopping: false,
             lacking: 0,
             lock: None,
@@ -593,6 +697,7 @@ impl<'a> Events<'a> {
             dry_archiver: false,
             booted_at: restart_boot(),
             clock_boot: restart_clock(),
+            targets: Vec::new(),
             stopping: false,
             lacking: 0,
             lock: None,
@@ -930,6 +1035,7 @@ fn run_cmd_json_out(
     // When the child was seen to have ended.
     let mut ended: Option<Instant> = None;
     let mut silence = Silence::new();
+    let mut disks = Watched::new(sys, &ev.targets, c.archiver);
     // Standard output's lines in order, each marked when it is one of the
     // archiver's status lines; standard error as it came.
     let mut stdout: Vec<(Vec<u8>, bool)> = Vec::new();
@@ -1007,6 +1113,19 @@ fn run_cmd_json_out(
                 stderr.extend_from_slice(&l);
             }
             None => {}
+        }
+        if let Some(text) = disks.gone() {
+            log_line(log, &text);
+            ev.emit(
+                jsonout::event("warning")
+                    .set("stage", stage)
+                    .set("n", at.n)
+                    .set("source", "cmd")
+                    .set("text", text)
+                    .set("item", Value::Null)
+                    .set("now", true)
+                    .build(),
+            );
         }
         if let Some(p) = pending {
             if sent.is_none_or(|t| t.elapsed() >= progress_every(t0.elapsed())) {
@@ -1429,9 +1548,33 @@ fn asks_restore_help(c: &Cmd) -> bool {
     c.argv.iter().any(|a| a.contains(" restore --help > "))
 }
 
+/// What a copy that left files without contents says to do.
+const CHECK_REPO: &str = "\n    To find what is damaged in the repository, run `rustic-bko check --read-data` on it.";
+
+/// The same where the repository went away in the middle (its drive pulled
+/// out, the network down): nothing says it is damaged.
+const REPO_GONE: &str = "\n    The repository didn't answer any more: its drive was pulled out, or the network is down. Once it is back (mounted again where it was), run the restore stage again: it copies only what is missing.";
+
+/// After a copy that failed: the plan's mount points (status's mount row;
+/// on some systems --target itself is none) aren't all mounted any more,
+/// though they were as the copy began.  FreeBSD unmounts a UFS whose disk stops
+/// answering (pulled out, or a bad block under a directory), and the
+/// archiver goes on into the empty directory: this system's own memory.
+fn target_gone(layout: &Layout, opts: &Options, sys: &Sys) -> Option<String> {
+    let (st, _) = state_of(layout, opts, sys, Stage::Mount);
+    if !matches!(st, State::NotDone | State::Partly) {
+        return None;
+    }
+    Some(format!(
+        "\n    The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more. `dmesg` may say more. What was copied after that is in this system's own {}: check the disk, restart this system, then start again.",
+        opts.target
+    ))
+}
+
 /// Close's read-back after a stop before everything was made: close's row
 /// (STATE, WHY) says only that things aren't made, never that anything is
-/// open ("not made: ..." is its word for that alone), and FORMAT, format's
+/// open ("not made: ..." is its word for that alone, and nothing at all where
+/// not even the partition table is made), and FORMAT, format's
 /// row as close began, says the making wasn't done either.  Close then did
 /// its part.  A "not made" where format read done stays close's failure
 /// (A14, r2stacks-2), and so does one after a copy began (COPY_BEGAN:
@@ -1440,7 +1583,7 @@ fn asks_restore_help(c: &Cmd) -> bool {
 /// isn't turned into 0 and advice to erase (audit review P-4).
 fn closed_before_made(state: State, why: &str, format: State, copy_began: bool) -> bool {
     state == State::NotDone
-        && why.starts_with("not made: ")
+        && (why.is_empty() || why.starts_with("not made: "))
         && matches!(format, State::NotDone | State::Partly)
         && !copy_began
 }
@@ -1615,16 +1758,17 @@ fn run_core(
             layout.str_at(&["generated"]).map(str::to_string),
         ));
     });
-    // Text mode takes no lock, but a --commit refuses while a --json load
-    // holds one (J8): the shell is one key away from a detached load.
+    // Refused before the checks while another load holds the lock (J8): the
+    // shell is one key away from a detached load.
     if !opts.json && opts.commit {
         if let Some(holder) = lock_holder(sys) {
             return fail_with(out, err, &lock_held_text(holder));
         }
     }
-    // Under --json a --commit run takes the lock before its checks, so
-    // they read disks no other load is writing.
-    let lock = (opts.json && opts.commit && commit_ok).then(|| Lock::take(sys));
+    // A --commit run takes the lock before its checks, so they read disks
+    // no other load is writing.  In text mode too: two of them on one
+    // target, started from two terminals, wiped and wrote into each other.
+    let lock = (opts.commit && commit_ok).then(|| Lock::take(sys));
     let p = plan::check(layout, opts, sys);
     let counts: Vec<(&str, usize)> = stages
         .iter()
@@ -1803,6 +1947,7 @@ fn run_core(
     let mark = status::restore_mark_text(layout, &p.mapping);
     // The target disks, by kernel name, for settle.rs's fsync.
     let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
+    ev.targets.clone_from(&disks);
     let mut tree_opts = opts.clone();
     tree_opts.json = false;
     // The stages --through skipped, with what status read.
@@ -2026,6 +2171,25 @@ fn run_core(
                 if again.is_empty() {
                     let there = super::target::prepare(layout, opts, sys).system;
                     again = anew::copy_problems(opts, &there, sys, m, b);
+                }
+                // A copy into a tree that isn't mounted (mount failed, or this
+                // system started again since) would go into this system's own
+                // memory or disk.
+                if again.is_empty() {
+                    if let (State::NotDone | State::Partly, why) =
+                        state_of(layout, opts, sys, Stage::Mount)
+                    {
+                        again.push(
+                            Problem::new(
+                                ProblemCode::TreeNotTargets,
+                                format!(
+                                    "the target's file systems aren't all mounted ({why}): the copy would go into this system's own"
+                                ),
+                            )
+                            .with("target", opts.target.as_str()),
+                        );
+                        way = "--only mount first".into();
+                    }
                 }
                 "copied"
             }
@@ -2673,6 +2837,12 @@ fn run_core(
                         let advice = late.advice(l, &f.text, f.exit());
                         f.text = format!("{lacks}: {}\n    {advice}", f.text);
                     }
+                    if s == Stage::Restore && c.archiver && !asks_restore_help(c) {
+                        if let Some(gone) = target_gone(layout, opts, sys) {
+                            f.text = f.text.replace(CHECK_REPO, "");
+                            f.text.push_str(&gone);
+                        }
+                    }
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
                         nothing_copied(sys, &copy_marks(false, there.as_deref()), &mut log);
@@ -2951,7 +3121,8 @@ fn run_core(
                 })
                 .collect();
             let note = format!(
-                "close: nothing of load's is open now, but the restore isn't made ({why}; format wasn't done as close began); to start again, run --only partition with {}",
+                "close: nothing of load's is open now, but the restore isn't made ({}; format wasn't done as close began); to start again, run --only partition with {}",
+                if why.is_empty() { "the disks haven't the source's partition table" } else { why.as_str() },
                 erase.join(" ")
             );
             log_line(&mut log, &format!("note: {note}"));
@@ -6094,7 +6265,8 @@ mod tests {
         assert!(!closed_before_made(State::NotDone, nm, State::Nothing, false));
         assert!(!closed_before_made(State::NotDone, nm, State::Unknown, false));
         assert!(!closed_before_made(State::NotDone, "still open", State::NotDone, false));
-        assert!(!closed_before_made(State::NotDone, "", State::NotDone, false));
+        // A power cut in the partition stage: no table to hold anything.
+        assert!(closed_before_made(State::NotDone, "", State::NotDone, false));
         assert!(!closed_before_made(State::Partly, nm, State::NotDone, false));
         // A copy began (restore.started, audit review P-4): never.
         assert!(!closed_before_made(State::NotDone, nm, State::NotDone, true));
@@ -7517,6 +7689,160 @@ mod tests {
             (Some(4), Some(4))
         );
         assert!(!t.p(&lock_path()).exists());
+    }
+
+    /// A text-mode run holds the lock while it writes, and only then.
+    #[test]
+    fn a_text_mode_run_holds_the_lock_too() {
+        let (t, s, l) = restored("load-exec-text-lock", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let seen = std::cell::Cell::new(0);
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit"];
+        run_with(&lay, &opts_of(&args), &s, &[Stage::Restore], &|_, _, _| {
+            let held = std::fs::read_to_string(t.p(&lock_path())).unwrap();
+            assert!(held.contains(&format!("\"pid\":{}", std::process::id())), "{held}");
+            seen.set(seen.get() + 1);
+            Ok(vec![])
+        });
+        assert!(seen.get() > 0);
+        assert!(!t.p(&lock_path()).exists());
+    }
+
+    #[test]
+    fn a_repository_gone_away_is_said_as_it_happens() {
+        let c = Cmd {
+            archiver: true,
+            ..Cmd::new(&["rustic-bko", "restore"])
+        };
+        let status = std::process::Command::new("false").status().unwrap();
+        for (kill, killed) in [("kill -9 $$", true), ("exit 137", true), ("kill -15 $$", false), ("exit 1", false)] {
+            let status = std::process::Command::new("sh").args(["-c", kill]).status().unwrap();
+            assert_eq!(failed_text(&c, "rustic-bko", &status, "", &["x"]).ends_with(KILLED), killed, "{kill}");
+        }
+        let lost = "[ERROR] restore a: contents not restored: pack x not read: ";
+        let e = format!("{lost}the repository doesn't answer any more\n");
+        assert!(failed_text(&c, "rustic-bko", &status, &e, &[]).ends_with(REPO_GONE));
+        let e = format!("{lost}bad sector\n");
+        assert!(failed_text(&c, "rustic-bko", &status, &e, &[]).ends_with(CHECK_REPO));
+        let mut seen = 0;
+        let mut err = b"[WARN] pack x not read (try 1 of 3)\n[WARN] the repository doesn't".to_vec();
+        assert!(outage_lines(&err, &mut seen).is_empty());
+        err.extend(b" answer, waiting up to 300s for it: https://u:secret@h/r\n[INFO] the rep");
+        let l = outage_lines(&err, &mut seen);
+        assert_eq!(l, ["[WARN] the repository doesn't answer, waiting up to 300s for it: https://u:REDACTED@h/r"]);
+        err.extend(b"ository answers again\n");
+        assert_eq!(outage_lines(&err, &mut seen), ["[INFO] the repository answers again"]);
+        assert!(outage_lines(&err, &mut seen).is_empty());
+    }
+
+    /// A disk pulled out while the archiver runs is said at once, once.
+    #[test]
+    fn a_target_disk_that_goes_away_is_said_while_the_copy_runs() {
+        let t = crate::testutil::Tree::new("load-exec-watched");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        // (vdd: an earlier restore's, with a record; none of this run's.)
+        for d in ["vdb", "vdc", "vdd"] {
+            t.file(&super::super::target::table_record(d), "").file(&format!("/dev/{d}"), "");
+        }
+        let disks = ["vdb", "vdc", "gone"].map(String::from);
+        let mut other = Watched::new(&s, &disks, false);
+        let mut w = Watched::new(&s, &disks, true);
+        assert_eq!(w.nodes.len(), 2);
+        std::fs::remove_file(t.p("/dev/vdd")).unwrap();
+        assert_eq!(w.gone(), None);
+        std::fs::remove_file(t.p("/dev/vdc")).unwrap();
+        assert!(w.gone().unwrap().starts_with("the target disk vdc isn't there any more"));
+        assert_eq!(w.gone(), None);
+        // Another command than the archiver may stop an array and make it again.
+        assert_eq!((other.gone(), other.gone()), (None, None));
+        t.file("/dev/vdc", "");
+        assert_eq!(other.gone(), None);
+        std::fs::remove_file(t.p("/dev/vdc")).unwrap();
+        assert_eq!((other.gone(), other.gone()), (None, None));
+        assert!(other.gone().unwrap().contains("vdc"));
+    }
+
+    /// The target disk fails or is pulled out in the middle of the copy:
+    /// FreeBSD unmounts its UFS, and the backup isn't to blame.
+    #[test]
+    fn a_target_gone_in_the_middle_of_the_copy_is_named() {
+        let (t, s, l) = restored("load-exec-gone", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "");
+        let lay = layout_of(&l);
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit", "--json"];
+        let run = |gone: bool| {
+            let (code, _, err) = events_with(&lay, &args, &s, &[Stage::Restore], &|c, _, _, _, _| {
+                if !c.archiver || asks_restore_help(c) {
+                    return Ok(vec![]);
+                }
+                if gone {
+                    t.file("/proc/self/mountinfo", "");
+                }
+                Err(StepFail::of_text(format!("rustic-bko failed (exit status: 1): 1 file{CHECK_REPO}")))
+            }, &|| false);
+            assert_eq!(code, EXIT_FAILED, "{err}");
+            err
+        };
+        let e = run(false);
+        assert!(e.contains(CHECK_REPO) && !e.contains("pulled out"), "{e}");
+        let e = run(true);
+        assert!(
+            !e.contains(CHECK_REPO)
+                && e.contains("The target disk failed, or was pulled out, in the middle of the copy: its file systems aren't mounted any more."),
+            "{e}"
+        );
+    }
+
+    /// Ubuntu Core and Tiny Hat mount nothing at --target itself: a copy
+    /// that fails there with everything mounted isn't the disk's fault.
+    #[test]
+    fn a_failed_copy_without_a_mount_at_the_target_is_not_the_disks() {
+        for guest in ["uc24", "tinyhat64"] {
+            let p = format!("{}/tests/corpus/{guest}/src.json", env!("CARGO_MANIFEST_DIR"));
+            let l = Layout::from_json(crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()).unwrap();
+            let (t, s) = blank_rescue(&format!("load-exec-gone-{guest}"), 1 << 28);
+            let o = opts_of(&["--map", &format!("{}=vdb", l.disks[0].name)]);
+            let points = {
+                let p = super::super::target::prepare(&l, &o, &s);
+                super::super::commands::build(&p.layout, &o, &p.mapping).mount_points
+            };
+            assert!(!points.is_empty() && !points.contains(&o.target), "{guest}: {points:?}");
+            let line = |i: usize, p: &String| format!("{} 1 0:{} / {p} rw - tmpfs none rw\n", 50 + i, 50 + i);
+            let all: String = points.iter().enumerate().map(|(i, p)| line(i, p)).collect();
+            t.file("/proc/self/mountinfo", all.as_str());
+            assert_eq!(target_gone(&l, &o, &s), None, "{guest}");
+            t.file("/proc/self/mountinfo", "");
+            assert!(target_gone(&l, &o, &s).is_some(), "{guest}");
+        }
+    }
+
+    /// A copy with the targets' file systems not mounted (the mount stage
+    /// failed, or the system started again) went into the rescue system's own
+    /// memory, all of it, and only then said that nothing was restored.
+    #[test]
+    fn no_copy_into_an_unmounted_tree() {
+        let (t, s, l) = restored("load-exec-unmounted", "/usr/sbin/rustic-bko");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/proc/self/mountinfo", "");
+        let lay = layout_of(&l);
+        let (code, evs, err) = events_with(
+            &lay,
+            &["--map", "vda=vdb", "--repo", "/srv/r", "--password-file", "/k/pw", "--only", "restore", "--commit", "--json"],
+            &s,
+            &[Stage::Restore],
+            &|_, _, _, _, _| panic!("nothing runs"),
+            &|| false,
+        );
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{err}");
+        assert_eq!(names(&evs), ["start", "stage", "problems", "end"], "{err}");
+        let p = &evs[2].get_arr("problems").unwrap()[0];
+        assert_eq!(p.get_str("code"), Some("tree_not_targets"));
+        assert!(
+            err.contains("the target's file systems aren't all mounted (not mounted: /mnt/bko-target")
+                && err.ends_with("nothing was copied; run --only mount first\n"),
+            "{err}"
+        );
     }
 
     /// The checks asked again as a stage's turn comes give `problems` too,

@@ -1,0 +1,163 @@
+{
+ "format": "bko-mondo-layout",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-27T14:03:17Z",
+ "exit": 4,
+ "action": "check",
+ "file": "/root/cell/layout.json",
+ "written": false,
+ "media": {
+  "count": 1,
+  "serial": "0d9e9021d80f2bc07fbb03ffe0bbad0d6402bca...word.",
+  "made": "Tue Dec 22 10:45:58 AM UTC 2026",
+  "sets": 166,
+  "big_files": 6,
+  "attribute_lists": true
+ },
+ "token": "ac24de1d599c8041c8732ebe0968e21620d52d8313db918768b414f04829c3ea",
+ "file_sha256": "227b9ee7f625c80d69ca09ceef15d90faf24b6fed8b27059545541f37e8c1b9f",
+ "accepted": false,
+ "loadable": false,
+ "edits": [],
+ "layout": {
+  "host": {
+   "hostname": "cedar"
+  },
+  "os": {
+   "id": "ubuntu",
+   "version_id": "24.04",
+   "version_codename": "noble",
+   "machine": "x86_64",
+   "kernel_release": "6.8.0-149-generic"
+  },
+  "firmware": {
+   "mode": "uefi"
+  },
+  "storage": {
+   "disks": [
+    {
+     "name": "vda",
+     "size_bytes": 17179869184,
+     "logical_sector_size": 512,
+     "boot_code": null,
+     "partition_table": {
+      "type": "gpt",
+      "first_usable_lba": 2048,
+      "disk_guid": "48334649-cf12-462e-ac15-9e95ec9245a6"
+     },
+     "partitions": [
+      {
+       "name": "vda1",
+       "number": 1,
+       "start_lba": 2048,
+       "sectors": 1562624,
+       "type": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+       "content": {
+        "type": "vfat",
+        "uuid": "DF75-11F7",
+        "label": null
+       }
+      },
+      {
+       "name": "vda2",
+       "number": 2,
+       "start_lba": 1564672,
+       "sectors": 31987712,
+       "type": "0fc63daf-8483-4772-8e79-3d69d8477de4",
+       "content": {
+        "type": "ext4",
+        "uuid": "29c1c826-d4e3-460d-bc21-c0c1df419ae1",
+        "label": null
+       }
+      }
+     ]
+    }
+   ],
+   "dm_devices": [],
+   "mounts": [
+    {
+     "device": "vda2",
+     "target": "/",
+     "fstype": "ext4"
+    },
+    {
+     "device": "vda1",
+     "target": "/boot/efi",
+     "fstype": "vfat"
+    }
+   ]
+  },
+  "boot": {
+   "loader": {
+    "name": "grub",
+    "firmware": "uefi",
+    "via_shim": true
+   },
+   "esps": [
+    {
+     "device": "vda1",
+     "mounted_at": "/boot/efi"
+    }
+   ]
+  },
+  "mondo": {
+   "backup": {
+    "serial": "0d9e9021d80f2bc07fbb03ffe0bbad0d6402bca...word.",
+    "made": "Tue Dec 22 10:45:58 AM UTC 2026",
+    "system": "Ubuntu 24.04.5 LTS",
+    "records_sha256": "9b4c4ee6aed8d3b67977a00dce23a187ef3663011330c5f5a64de41e05bfe8f0"
+   },
+   "open": [
+    {
+     "code": "ext_features",
+     "level": "start",
+     "kind": "guess",
+     "paths": [
+      "/storage/disks/0/partitions/1/content/features",
+      "/storage/disks/0/partitions/1/content/block_size",
+      "/storage/disks/0/partitions/1/content/inode_size"
+     ],
+     "what": "ext4 on vda2: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
+     "why": "Mondo doesn't record which features a file system had.  Nor does it record other settings, such as what the kernel does after an error (`tune2fs -e`): the new file system has the usual ones",
+     "risk": "the system doesn't start if its GRUB or its kernel can't read one of them; if the blocks of a file system had another size, its numbers of blocks (all, free, kept for root), the groups of blocks and inodes, the first block and the room to grow were others too",
+     "change": []
+    },
+    {
+     "code": "efi_entry",
+     "level": "start",
+     "kind": "guess",
+     "paths": [
+      "/boot/efi/entries/0"
+     ],
+     "what": "the firmware's entry Ubuntu for EFI/ubuntu/shimx64.efi",
+     "why": "Mondo doesn't record the firmware's boot entries",
+     "risk": "the firmware may not find the system by itself, or show it by another name",
+     "change": []
+    }
+   ],
+   "grade": {
+    "name": "proven",
+    "text": "Restores of this system from Mondo backups have been tested."
+   }
+  }
+ },
+ "room": [
+  {
+   "mounted_at": "/",
+   "also_mounted_at": [],
+   "on": "ext4 on vda2",
+   "holds_bytes": 15600000000,
+   "holds_inodes": 1000000,
+   "fit": "vda=fill"
+  },
+  {
+   "mounted_at": "/boot/efi",
+   "also_mounted_at": [],
+   "on": "vfat on vda1",
+   "holds_bytes": 1090000000,
+   "holds_inodes": null,
+   "fit": null
+  }
+ ]
+}

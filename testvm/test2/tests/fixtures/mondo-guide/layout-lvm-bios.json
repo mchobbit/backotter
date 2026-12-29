@@ -1,0 +1,189 @@
+{
+ "format": "bko-mondo-layout",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-27T13:53:18Z",
+ "exit": 4,
+ "action": "check",
+ "file": "/root/cell/layout.json",
+ "written": false,
+ "media": {
+  "count": 1,
+  "serial": "06c950619c0e996063fd0653e0ff1d0885f0bae8...word.",
+  "made": "Tue Dec 22 10:47:19 AM UTC 2026",
+  "sets": 96,
+  "big_files": 4,
+  "attribute_lists": true
+ },
+ "token": "1ef4cdf4b1e4f9928d14cc52088b40ae3a52974c3050b04f280138ad1ab1c2e7",
+ "file_sha256": "8a4c48d09e5b67965dec75fd20dbd937f37f354ab630c3296f3e26b4fccc204d",
+ "accepted": false,
+ "loadable": false,
+ "edits": [],
+ "layout": {
+  "host": {
+   "hostname": "birch"
+  },
+  "os": {
+   "id": "rocky",
+   "version_id": "10.3",
+   "version_codename": null,
+   "machine": "x86_64",
+   "kernel_release": "6.12.0-264.25.1.el10_3.x86_64"
+  },
+  "firmware": {
+   "mode": "bios"
+  },
+  "storage": {
+   "disks": [
+    {
+     "name": "vda",
+     "size_bytes": 17179869184,
+     "logical_sector_size": 512,
+     "boot_code": {
+      "kind": "grub2"
+     },
+     "partition_table": {
+      "type": "gpt",
+      "first_usable_lba": 2048,
+      "disk_guid": "38593463-1ce1-4f69-b7fd-dc78158014ff"
+     },
+     "partitions": [
+      {
+       "name": "vda1",
+       "number": 1,
+       "start_lba": 2048,
+       "sectors": 2048,
+       "type": "21686148-6449-6e6f-744e-656564454649",
+       "content": null
+      },
+      {
+       "name": "vda2",
+       "number": 2,
+       "start_lba": 4096,
+       "sectors": 2097152,
+       "type": "bc13c2ff-59e6-4262-a352-b275fd6f7172",
+       "content": {
+        "type": "xfs",
+        "uuid": "b9bbcd69-0048-4f7c-88f7-078ffceaf78e",
+        "label": null
+       }
+      },
+      {
+       "name": "vda3",
+       "number": 3,
+       "start_lba": 2101248,
+       "sectors": 31451136,
+       "type": "e6d6d379-f507-44c2-a23c-238f2a3df928",
+       "content": {
+        "type": "LVM2_member",
+        "uuid": "Opv0gf-8lPn-3dRy-HpWI-y9p3-oQj1-dNIkb9"
+       }
+      }
+     ]
+    }
+   ],
+   "dm_devices": [
+    {
+     "name": "dm-0",
+     "size_bytes": 14382268416,
+     "slaves": [
+      "vda3"
+     ],
+     "content": {
+      "type": "xfs",
+      "uuid": "ed2eba30-f65c-4d0c-a038-a32055e08142",
+      "label": null
+     },
+     "dm": {
+      "vg": "rl_birch",
+      "lv": "root"
+     }
+    },
+    {
+     "name": "dm-1",
+     "size_bytes": 1719664640,
+     "slaves": [
+      "vda3"
+     ],
+     "content": {
+      "type": "swap",
+      "uuid": "b045d99f-7cde-44c8-a429-cfdb710efa38",
+      "label": null
+     },
+     "dm": {
+      "vg": "rl_birch",
+      "lv": "swap"
+     }
+    }
+   ],
+   "mounts": [
+    {
+     "device": "dm-0",
+     "target": "/",
+     "fstype": "xfs"
+    },
+    {
+     "device": "vda2",
+     "target": "/boot",
+     "fstype": "xfs"
+    }
+   ]
+  },
+  "boot": {
+   "loader": {
+    "name": "grub",
+    "firmware": "bios",
+    "via_shim": false
+   },
+   "esps": []
+  },
+  "mondo": {
+   "backup": {
+    "serial": "06c950619c0e996063fd0653e0ff1d0885f0bae8...word.",
+    "made": "Tue Dec 22 10:47:19 AM UTC 2026",
+    "system": "Rocky Linux 10.3 (Red Quartz)",
+    "records_sha256": "75bc626aeae5fa3d70029ef07250937a1a00d26350bef11272b3f19c8439fb9a"
+   },
+   "open": [
+    {
+     "code": "xfs_features",
+     "level": "start",
+     "kind": "guess",
+     "paths": [
+      "/storage/dm_devices/0/content/features",
+      "/storage/dm_devices/0/content/block_size",
+      "/storage/disks/0/partitions/1/content/features",
+      "/storage/disks/0/partitions/1/content/block_size"
+     ],
+     "what": "XFS on rl_birch/root, vda2: block size 4096, features lazysbcount attr2 projid32bit crc finobt rmapbt reflink inobtcount ftype sparse bigtime nrext64 (those for Linux 6.12 and later)",
+     "why": "Mondo doesn't record which features a file system had.  Nor does it record other settings, such as stripes, the size of directory blocks and how much room inodes may take (`imaxpct`): the new file system has the usual ones",
+     "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+     "change": []
+    }
+   ],
+   "grade": {
+    "name": "proven",
+    "text": "Restores of this system from Mondo backups have been tested."
+   }
+  }
+ },
+ "room": [
+  {
+   "mounted_at": "/",
+   "also_mounted_at": [],
+   "on": "xfs on rl_birch/root",
+   "holds_bytes": 14200000000,
+   "holds_inodes": 7000000,
+   "fit": "vda=fill-lv"
+  },
+  {
+   "mounted_at": "/boot",
+   "also_mounted_at": [],
+   "on": "xfs on vda2",
+   "holds_bytes": 990000000,
+   "holds_inodes": 500000,
+   "fit": null
+  }
+ ]
+}

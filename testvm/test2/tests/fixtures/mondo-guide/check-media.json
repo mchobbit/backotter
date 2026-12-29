@@ -1,0 +1,87 @@
+{
+ "format": "bko-mondo-check",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-27T11:47:44Z",
+ "exit": 4,
+ "dry_run": false,
+ "target": null,
+ "media": {
+  "count": 1,
+  "serial": "08df3020508fa40277b06da50519b09f7f0179e...word.",
+  "made": "Sun Dec 27 11:35:28 UTC 2026",
+  "sets": 117,
+  "big_files": 2,
+  "attribute_lists": true
+ },
+ "stopped": null,
+ "counts": {
+  "sets": 117,
+  "files": 61363,
+  "big_files": 2,
+  "dirs": 8755,
+  "symlinks": 9036,
+  "hard_links": 14,
+  "devices": 177,
+  "specials": 1,
+  "xattrs": 16,
+  "acls": 17,
+  "bytes": 2990092048,
+  "no_checksum": 45715,
+  "no_checksum_bytes": 552848420
+ },
+ "incomplete": {
+  "items": [
+   {
+    "code": "newline_name",
+    "path": "/line",
+    "path_hex": null,
+    "set": 69,
+    "text": "part of a name with a newline in it, which Mondo can't back up"
+   },
+   {
+    "code": "not_in_set",
+    "path": "/srv/awkward/a/new",
+    "path_hex": null,
+    "set": 69,
+    "text": "it is listed, and isn't in the set: gone or unreadable at the time"
+   }
+  ],
+  "unlisted": 0
+ },
+ "notes": {
+  "items": [
+   {
+    "code": "split_link",
+    "path": "/var/lib/awkward/hard4",
+    "path_hex": null,
+    "set": 7,
+    "text": "1 of its 4 names are in this set"
+   },
+   {
+    "code": "device_gone",
+    "path": "/dev/disk/by-diskseq/37",
+    "path_hex": null,
+    "set": 68,
+    "text": "a device that was gone when Mondo came to it"
+   },
+   {
+    "code": "split_link",
+    "path": "/srv/awkward/a/hard1",
+    "path_hex": null,
+    "set": 69,
+    "text": "3 of its 4 names are in this set"
+   },
+   {
+    "code": "split_link",
+    "path": "/.snapshots/1/snapshot/usr/bin/perl",
+    "path_hex": null,
+    "set": 112,
+    "text": "1 of its 2 names are in this set"
+   }
+  ],
+  "unlisted": 0
+ },
+ "check_now": null,
+ "room": null
+}

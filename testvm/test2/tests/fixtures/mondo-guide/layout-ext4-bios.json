@@ -1,0 +1,162 @@
+{
+ "format": "bko-mondo-layout",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-29T10:13:39Z",
+ "exit": 4,
+ "action": "check",
+ "file": "/mnt/bko-target",
+ "written": false,
+ "media": {
+  "count": 1,
+  "serial": "0a7e50a9250b06f0d842049d40b764071c102a96...word.",
+  "made": "Tue Dec 22 06:19:58 AM UTC 2026",
+  "sets": 101,
+  "big_files": 1,
+  "attribute_lists": true
+ },
+ "token": "169a91c78aeda0ac728dc25f77b182c059451027a7d74f64d3c852b0f6e2e418",
+ "file_sha256": "f67f60f7e6c10fd5ec7d5018082d4a706abe187f2d582efce4994f7b861e69ce",
+ "accepted": false,
+ "loadable": false,
+ "edits": [],
+ "room": [
+  {
+   "mounted_at": "/",
+   "also_mounted_at": [],
+   "on": "ext4 on vda3",
+   "holds_bytes": 13759111168,
+   "holds_inodes": 861556,
+   "fit": "vda=fill"
+  },
+  {
+   "mounted_at": "/boot",
+   "also_mounted_at": [],
+   "on": "ext4 on vda1",
+   "holds_bytes": 971280384,
+   "holds_inodes": 62452,
+   "fit": null
+  }
+ ],
+ "layout": {
+  "host": {
+   "hostname": "alder"
+  },
+  "os": {
+   "id": "debian",
+   "version_id": "12",
+   "version_codename": "bookworm",
+   "machine": "x86_64",
+   "kernel_release": "6.1.0-58-amd64"
+  },
+  "firmware": {
+   "mode": "bios"
+  },
+  "storage": {
+   "disks": [
+    {
+     "name": "vda",
+     "size_bytes": 17179869184,
+     "logical_sector_size": 512,
+     "boot_code": {
+      "kind": "grub2"
+     },
+     "partition_table": {
+      "type": "dos",
+      "disk_signature": "6fbfc5db"
+     },
+     "partitions": [
+      {
+       "name": "vda1",
+       "number": 1,
+       "start_lba": 2048,
+       "sectors": 1998848,
+       "type": "0x83",
+       "content": {
+        "type": "ext4",
+        "uuid": "792b8695-24e4-43bf-8003-0151b424a789",
+        "label": null
+       }
+      },
+      {
+       "name": "vda2",
+       "number": 2,
+       "start_lba": 2000896,
+       "sectors": 3999744,
+       "type": "0x82",
+       "content": {
+        "type": "swap",
+        "uuid": "652d9ab8-3955-4d1b-9641-56440532510d",
+        "label": null
+       }
+      },
+      {
+       "name": "vda3",
+       "number": 3,
+       "start_lba": 6000640,
+       "sectors": 27551744,
+       "type": "0x83",
+       "content": {
+        "type": "ext4",
+        "uuid": "5dac49a0-9320-405a-8aea-f90d880a43b0",
+        "label": null
+       }
+      }
+     ]
+    }
+   ],
+   "dm_devices": [],
+   "mounts": [
+    {
+     "device": "vda3",
+     "target": "/",
+     "fstype": "ext4"
+    },
+    {
+     "device": "vda1",
+     "target": "/boot",
+     "fstype": "ext4"
+    }
+   ]
+  },
+  "boot": {
+   "loader": {
+    "name": "grub",
+    "firmware": "bios",
+    "via_shim": false
+   },
+   "esps": []
+  },
+  "mondo": {
+   "backup": {
+    "serial": "0a7e50a9250b06f0d842049d40b764071c102a96...word.",
+    "made": "Tue Dec 22 06:19:58 AM UTC 2026",
+    "system": "Debian GNU/Linux 12 (bookworm)",
+    "records_sha256": "bcc4c34a06d36341497f2ab2b4d8d6c5d83dea2d3d0fa709d43d266f93aee998"
+   },
+   "open": [
+    {
+     "code": "ext_features",
+     "level": "start",
+     "kind": "guess",
+     "paths": [
+      "/storage/disks/0/partitions/0/content/features",
+      "/storage/disks/0/partitions/0/content/block_size",
+      "/storage/disks/0/partitions/0/content/inode_size",
+      "/storage/disks/0/partitions/2/content/features",
+      "/storage/disks/0/partitions/2/content/block_size",
+      "/storage/disks/0/partitions/2/content/inode_size"
+     ],
+     "what": "ext4 on vda1, vda3: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
+     "why": "Mondo doesn't record which features a file system had.  Nor does it record other settings, such as what the kernel does after an error (`tune2fs -e`): the new file system has the usual ones",
+     "risk": "the system doesn't start if its GRUB or its kernel can't read one of them; if the blocks of a file system had another size, its numbers of blocks (all, free, kept for root), the groups of blocks and inodes, the first block and the room to grow were others too",
+     "change": []
+    }
+   ],
+   "grade": {
+    "name": "proven",
+    "text": "Restores of this system from Mondo backups have been tested."
+   }
+  }
+ }
+}

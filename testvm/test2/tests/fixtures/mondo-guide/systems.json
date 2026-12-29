@@ -1,0 +1,85 @@
+{
+ "format": "bko-mondo-systems",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-29T10:12:46Z",
+ "exit": 0,
+ "systems": [
+  {
+   "name": "Debian 12",
+   "os": "debian:12"
+  },
+  {
+   "name": "Debian 13",
+   "os": "debian:13"
+  },
+  {
+   "name": "Debian 14",
+   "os": "debian:14"
+  },
+  {
+   "name": "Ubuntu 24.04",
+   "os": "ubuntu:24.04"
+  },
+  {
+   "name": "Ubuntu 26.04",
+   "os": "ubuntu:26.04"
+  },
+  {
+   "name": "Linux Mint 22",
+   "os": "linuxmint:22"
+  },
+  {
+   "name": "Zorin OS 18",
+   "os": "zorin:18"
+  },
+  {
+   "name": "KDE neon",
+   "os": "neon:24"
+  },
+  {
+   "name": "elementary OS 8",
+   "os": "elementary:8"
+  },
+  {
+   "name": "TUXEDO OS 24.04",
+   "os": "tuxedo:24.04"
+  },
+  {
+   "name": "Devuan 6",
+   "os": "devuan:6"
+  },
+  {
+   "name": "Kali Linux",
+   "os": "kali"
+  },
+  {
+   "name": "Rocky Linux 10",
+   "os": "rocky:10"
+  },
+  {
+   "name": "AlmaLinux 10",
+   "os": "almalinux:10"
+  },
+  {
+   "name": "CentOS Stream 10",
+   "os": "centos:10"
+  },
+  {
+   "name": "Fedora 44",
+   "os": "fedora:44"
+  },
+  {
+   "name": "Fedora 45",
+   "os": "fedora:45"
+  },
+  {
+   "name": "Nobara 44",
+   "os": "nobara:44"
+  },
+  {
+   "name": "Ultramarine 45",
+   "os": "ultramarine:45"
+  }
+ ]
+}

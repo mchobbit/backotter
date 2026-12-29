@@ -1,0 +1,11 @@
+{
+ "format": "bko-mondo-error",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-29T10:13:17Z",
+ "exit": 3,
+ "code": "medium_missing",
+ "text": "medium 5 isn't the last one; the ones after it are missing",
+ "needs": null,
+ "faults": null
+}

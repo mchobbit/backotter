@@ -1,0 +1,11 @@
+{
+ "format": "bko-mondo-error",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-29T10:13:09Z",
+ "exit": 3,
+ "code": "partial_backup",
+ "text": "the backup doesn't hold the whole system: a kernel in /boot with its modules, GRUB's directory in /boot, what is in /usr, what is in /var are missing (it was made with -I /etc and -E /mnt/work).  The files in the backup can still be restored: mount an empty file system, and give its mount point to `bko-mondo unpack --target DIR`",
+ "needs": null,
+ "faults": null
+}

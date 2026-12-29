@@ -1,0 +1,157 @@
+{
+ "format": "bko-mondo-unpack",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-29T10:21:53Z",
+ "exit": 4,
+ "dry_run": false,
+ "target": "/mnt/bko-target",
+ "media": {
+  "count": 1,
+  "serial": "0a7e50a9250b06f0d842049d40b764071c102a96...word.",
+  "made": "Tue Dec 22 06:19:58 AM UTC 2026",
+  "sets": 101,
+  "big_files": 1,
+  "attribute_lists": true
+ },
+ "stopped": null,
+ "counts": {
+  "sets": 101,
+  "files": 33580,
+  "big_files": 1,
+  "dirs": 4554,
+  "symlinks": 4448,
+  "hard_links": 1,
+  "devices": 0,
+  "specials": 1,
+  "xattrs": 7,
+  "acls": 0,
+  "bytes": 2189914172,
+  "no_checksum": 15935,
+  "no_checksum_bytes": 63612143
+ },
+ "incomplete": {
+  "items": [
+   {
+    "code": "not_created",
+    "path": "/srv/marks/a/null",
+    "path_hex": null,
+    "set": 3,
+    "text": "Operation not permitted (os error 1)"
+   },
+   {
+    "code": "owner",
+    "path": "/srv/marks/a/suid",
+    "path_hex": null,
+    "set": 3,
+    "text": "can't be given to 1:4: Invalid argument (os error 22); its setuid and setgid bits are left off"
+   },
+   {
+    "code": "newline_name",
+    "path": "/line",
+    "path_hex": null,
+    "set": 3,
+    "text": "part of a name with a newline in it, which Mondo can't back up"
+   },
+   {
+    "code": "not_in_set",
+    "path": "/srv/marks/a/new",
+    "path_hex": null,
+    "set": 3,
+    "text": "it is listed, and isn't in the set: gone or unreadable at the time"
+   },
+   {
+    "code": "owner",
+    "path": "/usr/lib/dbus-1.0/dbus-daemon-launch-helper",
+    "path_hex": null,
+    "set": 20,
+    "text": "can't be given to 0:107: Invalid argument (os error 22); its setuid and setgid bits are left off"
+   },
+   {
+    "code": "data_damaged",
+    "path": "/usr/lib/modules/6.1.0-58-amd64/modules.symbols",
+    "path_hex": null,
+    "set": 20,
+    "text": "damaged gzip data (its CRC is wrong); the first 631258 bytes are there"
+   },
+   {
+    "code": "not_created",
+    "path": "/dev/autofs",
+    "path_hex": null,
+    "set": 100,
+    "text": "Operation not permitted (os error 1)"
+   },
+   {
+    "code": "acl",
+    "path": "/srv/marks/a/acl",
+    "path_hex": null,
+    "set": 3,
+    "text": "system.posix_acl_access: Invalid argument (os error 22)"
+   },
+   {
+    "code": "acl",
+    "path": "/srv/marks/a/dacl",
+    "path_hex": null,
+    "set": 3,
+    "text": "system.posix_acl_default: Invalid argument (os error 22)"
+   }
+  ],
+  "unlisted": 0
+ },
+ "notes": {
+  "items": [
+   {
+    "code": "made_sparse",
+    "path": "/srv/marks/a/sparse",
+    "path_hex": null,
+    "set": 3,
+    "text": "it took less room on the source than a full file of its length, so its blocks of zeros weren't written: they are holes, where the file system can have any"
+   },
+   {
+    "code": "split_link",
+    "path": "/usr/bin/bzip2",
+    "path_hex": null,
+    "set": 73,
+    "text": "a hard link: 1 of its 3 names are together in the backup, the others are separate files or weren't backed up"
+   },
+   {
+    "code": "split_link",
+    "path": "/usr/bin/perl",
+    "path_hex": null,
+    "set": 73,
+    "text": "a hard link: 1 of its 2 names are together in the backup, the others are separate files or weren't backed up"
+   },
+   {
+    "code": "device_gone",
+    "path": "/dev/disk/by-diskseq/14",
+    "path_hex": null,
+    "set": 100,
+    "text": "a device that was gone when Mondo came to it"
+   },
+   {
+    "code": "owner_name_differs",
+    "path": "/srv/marks/a/suid",
+    "path_hex": null,
+    "set": 3,
+    "text": "the ACL list names the owner daemon, which is 1 here, and it has 0: names are never used for owners"
+   },
+   {
+    "code": "owner_name_differs",
+    "path": "/srv/marks/a/suid",
+    "path_hex": null,
+    "set": 3,
+    "text": "the ACL list names the group adm, which is 4 here, and it has 0: names are never used for owners"
+   },
+   {
+    "code": "no_checksum",
+    "path": null,
+    "path_hex": null,
+    "set": null,
+    "text": "the backup has no checksum for the data of 15935 files (63612143 bytes), stored as they are, nor for the names, owners, modes and times: damage there can't be seen"
+   }
+  ],
+  "unlisted": 0
+ },
+ "check_now": null,
+ "room": null
+}

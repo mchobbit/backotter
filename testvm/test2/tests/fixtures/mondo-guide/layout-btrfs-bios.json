@@ -1,0 +1,225 @@
+{
+ "format": "bko-mondo-layout",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-24T19:35:29Z",
+ "exit": 4,
+ "action": "check",
+ "file": "/root/cell/layout.json",
+ "written": false,
+ "media": {
+  "count": 1,
+  "serial": "0eeb0bd104fc40e3ca059df02c730a2c10af30...word.",
+  "made": "Thu Dec 24 19:23:48 UTC 2026",
+  "sets": 116,
+  "big_files": 2,
+  "attribute_lists": true
+ },
+ "token": "9051506591db368899bc283e836096fba3d06c39bba9f94c41bc977766eadd63",
+ "file_sha256": "07faac5a16ab448b1f2da0473fc169e3eda006cde9608dd2875d0aa0a2c53dca",
+ "accepted": false,
+ "loadable": false,
+ "edits": [],
+ "layout": {
+  "host": {
+   "hostname": "dogwood"
+  },
+  "os": {
+   "id": "debian",
+   "version_id": "13",
+   "version_codename": "trixie",
+   "machine": "x86_64",
+   "kernel_release": "6.12.121+deb13-amd64"
+  },
+  "firmware": {
+   "mode": "bios"
+  },
+  "storage": {
+   "disks": [
+    {
+     "name": "vda",
+     "size_bytes": 17179869184,
+     "logical_sector_size": 512,
+     "boot_code": {
+      "kind": "grub2"
+     },
+     "partition_table": {
+      "type": "dos",
+      "disk_signature": "be0742cf"
+     },
+     "partitions": [
+      {
+       "name": "vda1",
+       "number": 1,
+       "start_lba": 2048,
+       "sectors": 1998848,
+       "type": "0x83",
+       "content": {
+        "type": "ext4",
+        "uuid": "52191ea8-a42d-4c0e-9697-5ecc291d564c",
+        "label": null
+       }
+      },
+      {
+       "name": "vda2",
+       "number": 2,
+       "start_lba": 2000896,
+       "sectors": 3999744,
+       "type": "0x82",
+       "content": {
+        "type": "swap",
+        "uuid": "ca17f644-9462-4e88-8836-ccc4ac82a87b",
+        "label": null
+       }
+      },
+      {
+       "name": "vda3",
+       "number": 3,
+       "start_lba": 6000640,
+       "sectors": 27551744,
+       "type": "0x83",
+       "content": {
+        "type": "btrfs",
+        "uuid": "58383e4d-2c6b-4a43-868c-b9f6a7bf18c9",
+        "label": null
+       }
+      }
+     ]
+    }
+   ],
+   "dm_devices": [],
+   "mounts": [
+    {
+     "device": "vda3",
+     "target": "/",
+     "fstype": "btrfs"
+    },
+    {
+     "device": "vda3",
+     "target": "/home",
+     "fstype": "btrfs"
+    },
+    {
+     "device": "vda1",
+     "target": "/boot",
+     "fstype": "ext4"
+    },
+    {
+     "device": "vda3",
+     "target": "/srv/byhand",
+     "fstype": "btrfs"
+    }
+   ]
+  },
+  "boot": {
+   "loader": {
+    "name": "grub",
+    "firmware": "bios",
+    "via_shim": false
+   },
+   "esps": []
+  },
+  "mondo": {
+   "backup": {
+    "serial": "0eeb0bd104fc40e3ca059df02c730a2c10af30...word.",
+    "made": "Thu Dec 24 19:23:48 UTC 2026",
+    "system": "Debian GNU/Linux 13 (trixie)",
+    "records_sha256": "fe0180f0352e693ebbf0478725a8c247af03829f3b6ee2b6198e758cb7b59556"
+   },
+   "open": [
+    {
+     "code": "ext_features",
+     "level": "start",
+     "kind": "guess",
+     "paths": [
+      "/storage/disks/0/partitions/0/content/features",
+      "/storage/disks/0/partitions/0/content/block_size",
+      "/storage/disks/0/partitions/0/content/inode_size"
+     ],
+     "what": "ext4 on vda1: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum orphan_file",
+     "why": "Mondo doesn't record which features a file system had.  Nor does it record other settings, such as what the kernel does after an error (`tune2fs -e`): the new file system has the usual ones",
+     "risk": "the system doesn't start if its GRUB or its kernel can't read one of them; if the blocks of a file system had another size, its numbers of blocks (all, free, kept for root), the groups of blocks and inodes, the first block and the room to grow were others too",
+     "change": []
+    },
+    {
+     "code": "btrfs_default",
+     "level": "differs",
+     "kind": "guess",
+     "paths": [
+      "/storage/btrfs/0/default_subvolume/id"
+     ],
+     "what": "the default subvolume of the btrfs on vda3: the top level (ID 5)",
+     "why": "Mondo doesn't record which one it was; a new btrfs has this one",
+     "risk": "a mount that names no subvolume shows other files than on the old machine.  `btrfs subvolume set-default` changes it, also later",
+     "change": []
+    },
+    {
+     "code": "btrfs_features",
+     "level": "start",
+     "kind": "guess",
+     "paths": [
+      "/storage/disks/0/partitions/2/content/features",
+      "/storage/disks/0/partitions/2/content/compat_ro_features",
+      "/storage/disks/0/partitions/2/content/node_size",
+      "/storage/disks/0/partitions/2/content/sector_size",
+      "/storage/disks/0/partitions/2/content/checksum",
+      "/storage/btrfs/0/allocation_profiles"
+     ],
+     "what": "btrfs on vda3: features extended_iref skinny_metadata no_holes free_space_tree, nodes of 16384 bytes, sectors of 4096, checksum crc32c, data single, metadata dup",
+     "why": "Mondo doesn't record how a btrfs was made.  These are what mkfs.btrfs gives it by itself, for the oldest installed kernel (6.12), and how free space is kept by the options that `mount` shows",
+     "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+     "change": []
+    },
+    {
+     "code": "btrfs_lost",
+     "level": "loss",
+     "kind": "left_out",
+     "paths": [
+      "/storage/btrfs/0/subvolumes",
+      "/storage/btrfs/0/quota_enabled",
+      "/storage/btrfs/0/qgroups"
+     ],
+     "what": "on vda3 only these subvolumes are made: @rootfs (ID 256), @home (ID 257), @byhand (ID 258).  Any other one that could be reached from / comes back as a directory with its files, a snapshot as one more copy of them; one that couldn't isn't in the backup",
+     "why": "Mondo saves files, and records no subvolumes; these are the ones that something mounts",
+     "risk": "gone are snapshots as such, and which subvolumes were read-only, quotas, settings such as `chattr +C`, and what files shared.  Snapper, Docker or `btrfs send` don't find what they made",
+     "change": []
+    },
+    {
+     "code": "system_unproven",
+     "level": "start",
+     "kind": "unproven",
+     "paths": [],
+     "what": "Restores of this system have been tested, but not with disks like these (btrfs).",
+     "why": "every system and every kind of disk has its own ways; restored in tests were Debian 12, MX Linux 25, Debian 13, Ubuntu 24.04, Ubuntu 26.04, Linux Mint 22, Zorin OS 18, KDE neon, elementary OS 8, Devuan 6, Kali Linux, Rocky Linux 10",
+     "risk": "something that nobody has seen yet can keep it from starting",
+     "change": []
+    }
+   ],
+   "grade": {
+    "name": "proven_other_disks",
+    "text": "Restores of this system have been tested, but not with disks like these (btrfs)."
+   }
+  }
+ },
+ "room": [
+  {
+   "mounted_at": "/",
+   "also_mounted_at": [
+    "/home",
+    "/srv/byhand"
+   ],
+   "on": "btrfs on vda3",
+   "holds_bytes": 12348030976,
+   "holds_inodes": null,
+   "fit": "vda=fill"
+  },
+  {
+   "mounted_at": "/boot",
+   "also_mounted_at": [],
+   "on": "ext4 on vda1",
+   "holds_bytes": 971300000,
+   "holds_inodes": 62400,
+   "fit": null
+  }
+ ]
+}

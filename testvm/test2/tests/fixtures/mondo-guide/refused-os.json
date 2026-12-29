@@ -1,0 +1,11 @@
+{
+ "format": "bko-mondo-error",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-27T10:19:52Z",
+ "exit": 3,
+ "code": "os_unsupported",
+ "text": "the system is openSUSE Leap 15.6; bko-holt can't restore this release of it.  Supported are Debian 12, Debian 13, Debian 14, Ubuntu 24.04, Ubuntu 26.04, Linux Mint 22, Zorin OS 18, KDE neon, elementary OS 8, TUXEDO OS 24.04, Devuan 6, Kali Linux, Rocky Linux 10, AlmaLinux 10, CentOS Stream 10, Fedora 44, Fedora 45, Nobara 44, Ultramarine 45.  The files in the backup can still be restored: mount an empty file system, and give its mount point to `bko-mondo unpack --target DIR`",
+ "needs": null,
+ "faults": null
+}

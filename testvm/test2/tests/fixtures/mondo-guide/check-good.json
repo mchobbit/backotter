@@ -1,0 +1,118 @@
+{
+ "format": "bko-mondo-check",
+ "schema": 1,
+ "version": "0.1.0",
+ "generated": "2026-12-29T10:19:33Z",
+ "exit": 4,
+ "dry_run": false,
+ "target": null,
+ "media": {
+  "count": 1,
+  "serial": "0a7e50a9250b06f0d842049d40b764071c102a96...word.",
+  "made": "Tue Dec 22 06:19:58 AM UTC 2026",
+  "sets": 101,
+  "big_files": 1,
+  "attribute_lists": true
+ },
+ "stopped": null,
+ "counts": {
+  "sets": 101,
+  "files": 33580,
+  "big_files": 1,
+  "dirs": 4554,
+  "symlinks": 4448,
+  "hard_links": 1,
+  "devices": 173,
+  "specials": 1,
+  "xattrs": 7,
+  "acls": 8,
+  "bytes": 2189914165,
+  "no_checksum": 15935,
+  "no_checksum_bytes": 63612143
+ },
+ "incomplete": {
+  "items": [
+   {
+    "code": "newline_name",
+    "path": "/line",
+    "path_hex": null,
+    "set": 3,
+    "text": "part of a name with a newline in it, which Mondo can't back up"
+   },
+   {
+    "code": "not_in_set",
+    "path": "/srv/marks/a/new",
+    "path_hex": null,
+    "set": 3,
+    "text": "it is listed, and isn't in the set: gone or unreadable at the time"
+   }
+  ],
+  "unlisted": 0
+ },
+ "notes": {
+  "items": [
+   {
+    "code": "split_link",
+    "path": "/usr/bin/bzip2",
+    "path_hex": null,
+    "set": 73,
+    "text": "1 of its 3 names are in this set"
+   },
+   {
+    "code": "split_link",
+    "path": "/usr/bin/perl",
+    "path_hex": null,
+    "set": 73,
+    "text": "1 of its 2 names are in this set"
+   },
+   {
+    "code": "device_gone",
+    "path": "/dev/disk/by-diskseq/14",
+    "path_hex": null,
+    "set": 100,
+    "text": "a device that was gone when Mondo came to it"
+   },
+   {
+    "code": "no_checksum",
+    "path": null,
+    "path_hex": null,
+    "set": null,
+    "text": "the backup has no checksum for the data of 15935 files (63612143 bytes), stored as they are, nor for the names, owners, modes and times: damage there can't be seen"
+   }
+  ],
+  "unlisted": 0
+ },
+ "check_now": null,
+ "room": [
+  {
+   "mounted_at": "/",
+   "also_mounted_at": [],
+   "on": "ext4 on vda3",
+   "holds_bytes": 13759111168,
+   "holds_inodes": 861556,
+   "fit": "vda=fill",
+   "needs_bytes": 1983152128,
+   "needs_at_least_bytes": 1964118016,
+   "needs_at_most_bytes": 1986206226,
+   "needs_inodes": 42409,
+   "fits": "yes",
+   "larger_by_bytes": null,
+   "remedy": null
+  },
+  {
+   "mounted_at": "/boot",
+   "also_mounted_at": [],
+   "on": "ext4 on vda1",
+   "holds_bytes": 971280384,
+   "holds_inodes": 62452,
+   "fit": null,
+   "needs_bytes": 95817728,
+   "needs_at_least_bytes": 95797248,
+   "needs_at_most_bytes": 95841798,
+   "needs_inodes": 346,
+   "fits": "yes",
+   "larger_by_bytes": null,
+   "remedy": null
+  }
+ ]
+}

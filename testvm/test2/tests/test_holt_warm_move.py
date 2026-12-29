@@ -21,6 +21,18 @@ tree = test_holt_warm_cap.tree
 MIN = 1 / 1440   # tag()'s and age()'s DAYS, in minutes
 
 
+def crashes(times, count, only, prints=""):
+    """The body of a stand-in that a signal kills the first TIMES times it is called with ONLY in its arguments,
+    after it has printed PRINTS; else it is the real one.  File COUNT gets a line each time it is killed."""
+    return f"""if [[ " $* " == *'{only}'* && $(cat '{count}' 2>/dev/null | wc -l) -lt {times} ]]; then
+    echo killed >>'{count}'
+    printf '%s' '{prints}'
+    ulimit -c 0
+    kill -ABRT $$
+fi
+exec "$REAL" "$@\""""
+
+
 class Idle(HostPrune):
     """holt-warm-host.sh idle ROOT TAG MINUTES: exit 0 for a tag that nothing uses or that isn't there,
     1 for all else.  The script comes on stdin, as holt-warm sends it.
@@ -102,6 +114,44 @@ class Idle(HostPrune):
         os.rename(os.path.join(self.proc, "1"), os.path.join(self.proc, "gone"))    # an empty process list
         self.assertEqual(self.idle("t"), (1, "the open files can't be read\n"))
 
+    def test_a_list_cut_short_by_a_crash_is_read_again(self):
+        """What reads /proc or looks for the locks is killed by a signal once, or twice: the answer is as without that."""
+        tag(self.root, "t")
+        tag(self.root, "open")
+        self.process(100, "x", cwd=f"{self.root}/open/target")
+        for name, only in (("find", "/cwd "), ("cat", "/cmdline"), ("find", "-name .cargo-lock ")):
+            for times in (1, 2):
+                with self.subTest(only, times=times):
+                    count = os.path.join(self.t, "count")
+                    self.stand_in(name, crashes(times, count, only, "/\n"))
+                    self.assertEqual(self.idle("t"), (0, "free\n"))
+                    self.assertEqual(rd(count), "killed\n" * times)
+                    os.unlink(count)
+                    self.assertEqual(self.idle("open"), (1, "a process has it open\n"))
+                    os.unlink(os.path.join(self.bin, name))
+                    if os.path.exists(count):
+                        os.unlink(count)
+
+    def test_a_list_cut_short_by_each_try_counts_as_in_use(self):
+        """Neither idle nor the prune takes the part that was printed for the whole list."""
+        tag(self.root, "t")
+        for name, only, why in (("find", "/cwd ", "the open files can't be read"),
+                                ("cat", "/cmdline", "the command lines can't be read"),
+                                ("find", "-name .cargo-lock ", "its .cargo-lock files can't be read")):
+            with self.subTest(only):
+                count = os.path.join(self.t, "count")
+                self.stand_in(name, crashes(99, count, only, "/\n"))
+                rc, out = self.idle("t")
+                self.assertEqual((rc, out.splitlines()[-1]), (1, why), out)
+                self.assertEqual(rd(count), "killed\n" * 3)
+                self.stand_in("nice", 'shift 2; exec "$@"')
+                r = self.prune()
+                self.assertIn(f"keep t: {why}\n", r.stdout)
+                self.assertTrue(self.warm("t"))
+                self.stand_in("nice", "exit 9")
+                os.unlink(os.path.join(self.bin, name))
+                os.unlink(count)
+
     def test_a_busy_that_fails_counts_as_in_use(self):
         """It stops at an error or without a word, isn't there, or complains and still says "free"."""
         tag(self.root, "t")
@@ -146,6 +196,8 @@ class Idle(HostPrune):
 class Move(MacSide):
     """testvm/holt-warm test, whose tag leaves an overloaded host.  Every host is this machine here
     too, but each has a root of its own: on()."""
+
+    stand_in = HostPrune.stand_in
 
     def setUp(self):
         super().setUp()
@@ -316,6 +368,26 @@ exec /usr/bin/rsync "${{a[@]}}"
         wr(script, text)
         self.last_used("t", 120)
         self.moves("t")
+
+    def test_a_find_that_crashes_once_does_not_hold_the_tag(self):
+        self.rank(("cage", 0.3, True), ("chopin", 3.8, True))
+        self.recorded("t", minutes=120)
+        count = os.path.join(self.t, "count")
+        self.stand_in("find", crashes(1, count, "/cwd "))
+        self.moves("t")
+        self.assertEqual(rd(count), "killed\n")
+
+    def test_a_find_that_always_crashes_and_the_tag_stays(self):
+        self.rank(("cage", 0.3, True), ("chopin", 3.8, True))
+        self.recorded("t", minutes=120)
+        count = os.path.join(self.t, "count")
+        self.stand_in("find", crashes(99, count, "/cwd "))
+        r = self.hw("test", "t")
+        self.assertEqual((r.returncode, self.ran_on()), (0, "chopin"), r.stderr)
+        self.assertRegex(r.stderr, r"(?m)^holt-warm: t stays on m@chopin\.local, which is overloaded: proc_links: ended by signal 6, 3 times\n"
+                                   r"the open files can't be read$")
+        self.assertEqual(rd(count), "killed\n" * 3)
+        self.assertFalse(os.path.exists(self.on("cage")))
 
     def test_a_host_that_cannot_take_the_tag_does_not_get_it(self):
         """Its root can't be made (a disk that is gone or read-only), or the tree doesn't go there (one that is full).

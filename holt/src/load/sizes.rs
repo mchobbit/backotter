@@ -115,82 +115,119 @@ fn past_device(dev: &str, size: Option<u64>, c: &Value) -> Option<String> {
     ))
 }
 
-/// What mkfs.xfs isn't given for the XFS C on DEV, whatever the device's
-/// size, as said to the user: an allocation group bigger than the whole
-/// filesystem (mkfs.xfs: "agsize too big") where there is more than one,
-/// an internal log bigger than an allocation group (it lives in one), or a
-/// stripe width that isn't a whole number of stripe units (the kernel's "SB
-/// stripe unit/width mismatch").  One group bigger than its filesystem
-/// (commands.rs `xfs_group_past_fs`) is made the filesystem's size, so it
-/// is held to what mkfs.xfs makes of a group that size: its log in it, a
-/// whole number of stripe units (mkfs.xfs rounds the group up to one, past
-/// the filesystem: "agsize too big"), and no less than mkfs.xfs's least
-/// group, 16 MiB.  Each is a count of the XFS's blocks.  Sizes past 64 PiB,
-/// from_json refuses first (layout.rs `impossible_numbers`).
-///
-/// Then an internal log more than mkfs.xfs makes room for in the group it
-/// puts it in (commands.rs `xfs_log_room`): past that group's headers,
-/// reserves and, in group 0, the root directory's inode chunk, or past the
-/// end of a short last group of two.  mkfs.xfs refuses that log, or fails
-/// writing that group, only once the disk is wiped.
+/// Why mkfs.xfs can't make the XFS C of DEV again, whatever the device's
+/// size, as said to the user; None for any other content.  Its counts don't
+/// fit each other (`xfs_misfit`), or its log doesn't fit its group
+/// (`xfs_log_misfit`), which mkfs.xfs finds only once the disk is wiped.
+/// Sizes past 64 PiB, `from_json` refuses first (layout.rs
+/// `impossible_numbers`).
 pub(super) fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
-    if c.get("type").and_then(Value::as_str) != Some("xfs") {
+    // autorewritten
+    if c.get_str("type") != Some("xfs") {
         return None;
     }
-    let n = |k: &str| u(c, k).filter(|&n| n > 0);
-    let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
-    let more = |k: &str, a: Option<u64>, than: &str, b: Option<u64>| {
-        let (a, b) = a.zip(b).filter(|(a, b)| a > b)?;
-        Some(format!("{k} {a}, more than its {than} {b}"))
-    };
-    let stripes = || {
-        let (su, sw) = n("stripe_unit").zip(u(c, "stripe_width"))?;
-        (sw == 0 || sw % su != 0)
-            .then(|| format!("stripe_width {sw}, which isn't a multiple of its stripe_unit {su}"))
-    };
-    let what = match super::commands::xfs_group_past_fs(c) {
-        Some((ag, blocks, bs)) => {
-            let one = format!("one allocation group of ag_blocks {ag}, more than its blocks {blocks}, and those {blocks} blocks, the group load makes,");
-            more("log_blocks", n("log_blocks").filter(|_| internal), "blocks", Some(blocks))
-                .or_else(stripes)
-                .or_else(|| {
-                    let su = n("stripe_unit").filter(|su| blocks % su != 0)?;
-                    Some(format!("{one} aren't a multiple of its stripe_unit {su}"))
-                })
-                .or_else(|| {
-                    (blocks.saturating_mul(bs) < super::fit::XFS_AG_MIN_BYTES)
-                        .then(|| format!("{one} are under the 16 MiB mkfs.xfs makes a group of"))
-                })
-        }
-        None => more("ag_blocks", n("ag_blocks"), "blocks", n("blocks"))
-            .or_else(|| more("log_blocks", n("log_blocks").filter(|_| internal), "ag_blocks", n("ag_blocks")))
-            .or_else(stripes),
-    };
-    if let Some(what) = what {
+    if let Some(what) = xfs_misfit(c) {
         return Some(format!(
             "{dev}: the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
         ));
     }
-    let log = n("log_blocks").filter(|_| internal)?;
-    let r = super::commands::xfs_log_room(c)?;
-    let at = format!("group {} of {}", r.group, r.made.groups);
-    let what = if log > r.room {
-        let chunk = if r.group == 0 { ", reserves and the root directory's inode chunk" } else { " and reserves" };
-        format!(
-            "an internal log of log_blocks {log}, more than the {} blocks mkfs.xfs makes room for in {at}, the one it puts the log in: {} blocks less its headers{chunk}",
-            r.room, r.made.ag
-        )
-    } else if log > r.fits {
-        format!(
-            "an internal log of log_blocks {log}, more than the {} blocks past the headers of {at}, the one mkfs.xfs puts the log in: the short last group, of {} blocks",
-            r.fits, r.group_blocks
-        )
-    } else {
-        return None;
-    };
+    let what = xfs_log_misfit(c)?;
     Some(format!(
         "{dev}: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped; the dump is damaged, or an older mkfs.xfs or xfs_growfs left the XFS so; load can't make it again"
     ))
+}
+
+/// The XFS C's count K, in blocks; 0 is as good as none.
+fn xfs_blocks(c: &Value, k: &str) -> Option<u64> {
+    u(c, k).filter(|&n| n > 0)
+}
+
+/// The blocks of the XFS C's log where that is internal, as it is unless the
+/// dump says otherwise.  An external one is on a device of its own, and in no
+/// allocation group.
+fn xfs_internal_log(c: &Value) -> Option<u64> {
+    xfs_blocks(c, "log_blocks").filter(|_| c.get_bool("log_internal") != Some(false))
+}
+
+/// The first of the XFS C's counts that doesn't fit another:
+/// - an allocation group bigger than the whole filesystem (mkfs.xfs: "agsize
+///   too big");
+/// - an internal log bigger than an allocation group: it lives in one;
+/// - a stripe width that doesn't fit the stripe unit (`xfs_stripe_misfit`).
+///
+/// A single group bigger than its filesystem is no misfit: load makes it the
+/// filesystem's size (commands.rs `xfs_group_past_fs`).  The log is held to
+/// that size, and so is the group itself (`xfs_one_group_misfit`).
+fn xfs_misfit(c: &Value) -> Option<String> {
+    // autorewritten
+    let log = xfs_internal_log(c);
+    if let Some((ag, blocks, block_size)) = super::commands::xfs_group_past_fs(c) {
+        return xfs_more("log_blocks", log, "blocks", Some(blocks))
+            .or_else(|| xfs_stripe_misfit(c))
+            .or_else(|| xfs_one_group_misfit(c, ag, blocks, block_size));
+    }
+    let ag = xfs_blocks(c, "ag_blocks");
+    xfs_more("ag_blocks", ag, "blocks", xfs_blocks(c, "blocks"))
+        .or_else(|| xfs_more("log_blocks", log, "ag_blocks", ag))
+        .or_else(|| xfs_stripe_misfit(c))
+}
+
+/// That an XFS's COUNT, called NAME, is more than MOST, called BOUND.  None
+/// where the dump lacks either.
+fn xfs_more(name: &str, count: Option<u64>, bound: &str, most: Option<u64>) -> Option<String> {
+    let (count, most) = count.zip(most).filter(|(count, most)| count > most)?;
+    Some(format!("{name} {count}, more than its {bound} {most}"))
+}
+
+/// A stripe width that isn't a whole number of stripe units (the kernel's "SB
+/// stripe unit/width mismatch"); a width of 0 beside a unit is one too.
+fn xfs_stripe_misfit(c: &Value) -> Option<String> {
+    let (unit, width) = xfs_blocks(c, "stripe_unit").zip(u(c, "stripe_width"))?;
+    (width == 0 || width % unit != 0)
+        .then(|| format!("stripe_width {width}, which isn't a multiple of its stripe_unit {unit}"))
+}
+
+/// Why mkfs.xfs makes no single group of all the BLOCKS (of `BLOCK_SIZE`
+/// bytes) of the XFS C, whose own group is AG blocks: they aren't a whole
+/// number of stripe units (mkfs.xfs rounds the group up to one, past the
+/// filesystem: "agsize too big"), or are under its least group, 16 MiB.
+fn xfs_one_group_misfit(c: &Value, ag: u64, blocks: u64, block_size: u64) -> Option<String> {
+    // autorewritten
+    let why = match xfs_blocks(c, "stripe_unit") {
+        Some(unit) if blocks % unit != 0 => format!("aren't a multiple of its stripe_unit {unit}"),
+        _ if blocks.saturating_mul(block_size) < super::fit::XFS_AG_MIN_BYTES => {
+            "are under the 16 MiB mkfs.xfs makes a group of".into()
+        }
+        _ => return None,
+    };
+    Some(format!(
+        "one allocation group of ag_blocks {ag}, more than its blocks {blocks}, and those {blocks} blocks, the group load makes, {why}"
+    ))
+}
+
+/// An internal log of the XFS C bigger than mkfs.xfs makes room for in the
+/// group it puts it in (commands.rs `xfs_log_room`): past what that group's
+/// headers, reserves and, in group 0, the root directory's inode chunk leave,
+/// which mkfs.xfs refuses; or past the end of a short last group of two, and
+/// it fails writing that group.
+fn xfs_log_misfit(c: &Value) -> Option<String> {
+    // autorewritten
+    let log = xfs_internal_log(c)?;
+    let place = super::commands::xfs_log_room(c)?;
+    let group = format!("group {} of {}", place.group, place.made.groups);
+    if log > place.room {
+        let kept = if place.group == 0 { ", reserves and the root directory's inode chunk" } else { " and reserves" };
+        return Some(format!(
+            "an internal log of log_blocks {log}, more than the {} blocks mkfs.xfs makes room for in {group}, the one it puts the log in: {} blocks less its headers{kept}",
+            place.room, place.made.ag
+        ));
+    }
+    (log > place.fits).then(|| {
+        format!(
+            "an internal log of log_blocks {log}, more than the {} blocks past the headers of {group}, the one mkfs.xfs puts the log in: the short last group, of {} blocks",
+            place.fits, place.group_blocks
+        )
+    })
 }
 
 /// Volume group VG's sizes, which are counts of extents in the dump: why

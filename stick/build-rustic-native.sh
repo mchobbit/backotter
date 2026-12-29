@@ -17,7 +17,7 @@
 # copy of VM with its SSH on PORT, smoke-tests the binary there (backs up and
 # restores a small tree with a fifo and a symlink), and writes
 # $BKO_BIN/PLATFORM/rustic-bko and rustic-commit (rustic's and rustic_core's
-# commits, rustc, the guest).  BKO_BIN defaults to ~/backotter-work/bko-bin,
+# commits, rustc and its flag UNROLL_FIX, the guest).  BKO_BIN defaults to ~/backotter-work/bko-bin,
 # where make-img-bsd.sh picks it up; a test round gives it a BKO_BIN of its
 # own.
 #
@@ -61,6 +61,9 @@ set -euo pipefail
 WORK=${BKO_WORK:-$HOME/backotter-work}
 BKO_BIN=${BKO_BIN:-$WORK/bko-bin}
 REPO=https://github.com/mchobbit/rustic
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
 stick=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "build-rustic: $*" >&2; exit 1; }
 # shellcheck source=../testvm/vm-lib.sh
@@ -181,7 +184,7 @@ start=$SECONDS
 rc=0
 # Default features, not "release" (which adds self-update); see the fork's
 # build-backotter.sh.  The release profile is the fork's own.
-T=14400 vm_ssh "$in_src/rustic && ${fast}nice cargo build --release --locked 2>&1" |
+T=14400 vm_ssh "$in_src/rustic && ${fast}env RUSTFLAGS='$UNROLL_FIX' nice cargo build --release --locked 2>&1" |
     tee "$logs/build.log" | { grep -v '^ *\(Compiling\|Downloaded\|Downloading\)' || true; } || rc=$?
 [[ $rc == 0 ]] || die "the build failed (log: $logs/build.log)"
 echo "Built in $((SECONDS - start)) s"
@@ -206,6 +209,6 @@ vm_ssh "cat $bin" >"$BKO_BIN/$PLATFORM/rustic-bko.part"
 chmod 755 "$BKO_BIN/$PLATFORM/rustic-bko.part"
 mv "$BKO_BIN/$PLATFORM/rustic-bko.part" "$BKO_BIN/$PLATFORM/rustic-bko"
 printf '%s\nrustic_core %s\n%s, built natively in %s%s\n' \
-    "$commit" "$core" "$rustc_version" "$VM" "$fast_note" >"$BKO_BIN/$PLATFORM/rustic-commit"
+    "$commit" "$core" "$rustc_version $UNROLL_FIX" "$VM" "$fast_note" >"$BKO_BIN/$PLATFORM/rustic-commit"
 ls -l "$BKO_BIN/$PLATFORM/rustic-bko"
 echo "Done in $((SECONDS - start_all)) s"

@@ -61,6 +61,9 @@ pub mod live;
 use crate::config::{self, Config, Keep, Keyboard, LeftOut, Room, Target};
 use crate::exit::{Exit, Stop};
 use crate::installid::InstallId;
+use crate::program::Program;
+use crate::run::bundle;
+use crate::run::place::{Kind, Places};
 use crate::run::report::Report;
 use crate::run::{Host, Start, Zeroed, decide};
 use crate::rustic::{Cache, Dumped, Probe, Repo, Rustic, Snapshot};
@@ -81,7 +84,7 @@ pub const HINT_WARNING: &str = "A password hint, if you want one: bko-rescue sho
 
 /// What setup asks of the machine, beyond a run's `Host`.
 pub trait SetupHost: Host {
-    /// Itself as a run's `Host` (no trait upcasting before Rust 1.86).
+    /// Itself as a run's `Host` (from when the floor was below 1.86, the first Rust with trait upcasting).
     fn host(&mut self) -> &mut dyn Host;
     /// The machine's mounts, fstab, block devices and disks
     /// (tree/others.rs's facts, gathered as a run gathers them).
@@ -99,9 +102,13 @@ pub trait SetupHost: Host {
     ///
     /// It can't be read.
     fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop>;
-    /// Where `bko-backup` is linked to the installed bundle's
+    /// Where `bko-backup` is linked to the tarball's installed bundle's
     /// (`/usr/local/sbin`); None: no link.
     fn sbin(&self) -> Option<PathBuf>;
+    /// The two folders a bundle may be installed in (run/place.rs).
+    fn places(&self) -> Places {
+        Places::default()
+    }
     /// The type of the file system mounted at P (its mount's root).
     fn fs_type(&self, p: &Path) -> Option<String>;
     /// What starts runs here (Setup step 11).
@@ -230,6 +237,14 @@ struct Previous {
     /// The thin LVs runs read live since one stopped at their pool's
     /// ceiling (`state::LVM_LIVE`): setup removes the file.
     lvm_live: Vec<state::HeldLv>,
+}
+
+/// Where setup's bundle comes from.
+enum Origin {
+    /// An unpacked tarball's, to be installed.
+    Tarball(install::Source),
+    /// The package's, used where it is.
+    Package(install::Staged),
 }
 
 /// `state::SETUP_MADE`'s.
@@ -886,6 +901,11 @@ fn steps(
     h.start(Start::Setup, &mut |l| rep.say(l))?;
     *started = true;
     let stop = h.stop_flag();
+    // One bundle on a machine: which, before anything else.
+    let (exe, bytes) = h.running()?;
+    let places = h.places();
+    let kind = places.for_setup(&exe)?;
+    let home = places.folder(kind).to_path_buf();
     // A container, among the rest "Refused in v1" names: special::check.
     let sched = h.scheduler()?;
     let paths = h.paths().clone();
@@ -894,14 +914,28 @@ fn steps(
     let full = dump(h, &[])?;
     crate::special::check(&full, &h.special())?;
     // 2. The bundle: found, checked, and where it goes closed to others,
-    // now; installed once the repository is judged.
-    let (exe, bytes) = h.running()?;
-    let folder = ask
-        .bundle()
-        .or_else(|| exe.parent().map(Path::to_path_buf))
-        .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
-    let src = install::find(&folder, install::arch())?;
-    install::check_places(&paths.bundle, h.sbin().as_deref())?;
+    // now; installed once the repository is judged.  The package's is
+    // where it stays.
+    let named = ask.bundle();
+    let from = if kind == Kind::Package {
+        if let Some(b) = named.filter(|b| places.kind_of(&b.join(install::BACKUP)) != Some(kind)) {
+            return Err(bad_answer(format!(
+                "the answers' `bundle` is {}, but this is the package's bko-backup, whose bundle is {}: leave `bundle` out",
+                b.display(),
+                home.display()
+            )));
+        }
+        Origin::Package(install::in_place(&home, &bytes)?)
+    } else {
+        let folder = named
+            .or_else(|| exe.parent().map(Path::to_path_buf))
+            .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
+        let src = install::find(&folder, install::arch())?;
+        install::check_places(&home, h.sbin().as_deref())?;
+        Origin::Tarball(src)
+    };
+    let sbin = h.sbin();
+    let link_in = sbin.as_deref().filter(|_| kind == Kind::Local);
     // The install ID: the earlier one, unless --new-id; that of the
     // repository an earlier setup made and didn't finish; else one made
     // now (a local store's `root-<uuid>` folder may yet be adopted).
@@ -1068,12 +1102,20 @@ fn steps(
     ));
     // 2. The bundle written beside the installed one and checked: setup
     // runs its rustic-bko; it goes in place once the repository is judged
-    // and made (dropped before then: removed).
-    let staged = install::stage(&src, &paths.bundle, h.sbin().as_deref(), &bytes)?;
-    let rustic_exe = staged.dir().join(crate::run::bundle::RUSTIC);
+    // and made (dropped before then: removed).  Setup runs a copy of its
+    // rustic-bko, as checked here.
+    let staged = match from {
+        Origin::Tarball(src) => install::stage(&src, &home, link_in, &bytes)?,
+        Origin::Package(staged) => staged,
+    };
+    let programs = bundle::open(staged.dir(), &paths.work)?;
+    if kind == Kind::Package {
+        // (It may have been upgraded since it was checked above.)
+        bundle::same_round(&programs, &bko_holt::bytes::sha256_hex(&bytes))?;
+    }
+    let rustic_exe = programs.rustic;
     // 4. The target reached, the store opened.  This machine's folder on a
     // store is made only when its repository is.
-    state::ensure_dir(&paths.work).map_err(|e| failed("work", e))?;
     let mut store: Option<Store> = None;
     let mut top: Option<PathBuf> = None;
     let mut repo: Option<Repo> = match &chosen {
@@ -1594,11 +1636,10 @@ fn steps(
     // The config as a run reads it.
     Config::parse(&cfg.to_json().pretty()).map_err(|e| with_made(failed("config", e), made_ref))?;
     // 2. The bundle in place, now that the repository is judged and made.
+    // (A package may have come since setup started.)
     stopped(stop).map_err(|e| with_made(e, made_ref))?;
-    for l in staged
-        .commit(h.sbin().as_deref())
-        .map_err(|e| with_made(e, made_ref))?
-    {
+    places.for_setup(&exe).map_err(|e| with_made(e, made_ref))?;
+    for l in staged.commit(link_in).map_err(|e| with_made(e, made_ref))? {
         rep.say(&l);
     }
     // The state as one change: config.json last, an earlier password and
@@ -1637,7 +1678,12 @@ fn steps(
     }
     // The timer and the cron line run the bundle's own bko-backup, the
     // file `bundle::verify` checks; the sbin link is for people to type.
-    let run_exe = paths.bundle.join(install::BACKUP);
+    let run_exe = home.join(install::BACKUP);
+    if kind == Kind::Package {
+        if let Some(l) = sbin.and_then(|s| install::first_on_path(&s, &run_exe)) {
+            rep.note(l);
+        }
+    }
     let seed = u32::from_le_bytes(h.random());
     stopped(stop)?;
     let stop_s = schedule::stop_timeout_s(&cfg.hooks);
@@ -1713,7 +1759,7 @@ pub fn check_hint(hint: Option<&str>, pw: &str) -> Result<Option<String>, String
 )]
 fn add_recovery_key(
     r: &Rustic,
-    rustic_exe: &Path,
+    rustic_exe: &Program,
     work: &Path,
     stop: Option<&'static AtomicBool>,
     w: &bko_holt::recovery::Words,
@@ -1728,7 +1774,7 @@ fn add_recovery_key(
     let done = (|| {
         r.key_add(&file).map_err(|e| failed("key_add", e))?;
         let mut check = Rustic::new(
-            rustic_exe.to_path_buf(),
+            rustic_exe.clone(),
             work,
             file.clone(),
             repo.again(),

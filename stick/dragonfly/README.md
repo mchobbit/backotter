@@ -78,10 +78,12 @@ What changes from the official image:
 
 ## rustic-bko: cross-built
 
-DragonFly's packaged Rust is 1.85.1 (6.4 and the development repository
-alike), and rustic needs 1.91 (it and rustic_core use `let` chains, among
-other things), so it can't be built natively in a guest as on NetBSD or
-OpenBSD.  `build-rustic.sh [PORT]` cross-compiles it on the KVM host instead:
+DragonFly's packaged Rust was 1.85.1 when this was made (6.4 and the
+development repository alike), too old for rustic, which uses `let` chains,
+among other things.  So it couldn't be built natively in a guest as on NetBSD
+or OpenBSD.  The package is 1.98.1 now (`dragonfly6`'s repository,
+2026-12-28), which is new enough, but no native build has been tried.
+`build-rustic.sh [PORT]` cross-compiles it on the KVM host instead:
 `x86_64-unknown-dragonfly` is a tier-3 target, with no std from rustup, so it
 builds with a pinned nightly and `-Zbuild-std`, and the C code in the
 dependencies and the link go through clang and lld against a sysroot copied

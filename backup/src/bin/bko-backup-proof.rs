@@ -35,6 +35,7 @@ fn main() {
 mod linux {
     use bko_backup::config::{LeftOut, LeftOutId};
     use bko_backup::exit::{Exit, Stop};
+    use bko_backup::run::{bundle, place};
     use bko_backup::rustic::{self, AddFile, Backup, Cache, Rustic};
     use bko_backup::system::{self, Capture, How};
     use bko_backup::tree::{self, Origin, Setup, build, coverage, facts, others, prepare};
@@ -219,10 +220,11 @@ mod linux {
         for s in &r.said {
             say(s);
         }
-        let mut o = build::Options::default();
-        if let Some(h) = &a.holt {
-            o.holt.clone_from(h);
-        }
+        let holt = a
+            .holt
+            .clone()
+            .unwrap_or_else(|| Path::new(place::LOCAL).join(bundle::HOLT));
+        let o = build::Options::new(holt.into());
         let mut t = build::Tree::build(&plan, &o, &mut |s| say(s))?;
         r.staged.clone_from(&t.staged);
         r.entries = t

@@ -204,12 +204,25 @@ pub struct Problem {
     /// `only_copy`'s: it can't be told whether what is there is the one the
     /// dump found or one an earlier restore made.
     pub undated: bool,
+    /// `only_copy`'s: bko-holt doesn't know what is there but by its name
+    /// (BitLocker, ReiserFS), so the restore makes nothing in its place.
+    pub unrecognised: bool,
+    /// `only_copy`'s: an NTFS or exFAT, which the restore doesn't make either.
+    pub left_empty: bool,
     /// `only_copy`'s, where it is of several LVs: each one's own, the first
     /// being the one that the other fields are of.
     pub lvs: Vec<Problem>,
     /// `only_copy`'s of an md array: its partitions that nothing mounted, each
     /// with its type, in words (`md0p2 (ext4)`).  The backup may have the others.
     pub partitions: Vec<String>,
+    /// `only_copy`'s of an imported ZFS pool (`pool`): its volumes, and its
+    /// datasets that nothing mounted, by name.  No backup has them.  With a
+    /// volume there is no `way`.
+    pub datasets: Vec<String>,
+    /// Whether another mount hid one of those datasets.
+    pub hides: bool,
+    /// Whether the rescue stick made the backup, and hadn't opened that pool.
+    pub beside: bool,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -240,6 +253,11 @@ impl Problem {
             .as_deref()
             .is_some_and(|uuids| uuids.split_whitespace().count() > 1)
     }
+
+    /// Whether it is an `only_copy` of what the restore makes nothing in place of.
+    pub fn is_unmade(&self) -> bool {
+        self.code == "only_copy" && (self.unrecognised || self.left_empty) && self.seed_of.is_none()
+    }
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
@@ -255,6 +273,7 @@ pub(crate) fn problem(p: &Value) -> Problem {
         }
     };
     let images = p.arr_at(&["images"]).iter().map(image).collect();
+    let datasets = p.arr_at(&["datasets"]);
     Problem {
         code: st(p, "code").unwrap_or_else(|| "other".into()),
         text: st(p, "text").unwrap_or_default(),
@@ -285,8 +304,13 @@ pub(crate) fn problem(p: &Value) -> Problem {
         container_at: st(p, "container_at"),
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
+        unrecognised: p.get_bool("unrecognised") == Some(true),
+        left_empty: p.get_bool("left_empty") == Some(true),
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         partitions: strs(p, "partitions"),
+        datasets: datasets.iter().filter_map(|d| st(d, "name")).collect(),
+        hides: datasets.iter().any(|d| d.get_bool("hidden") == Some(true)),
+        beside: p.get_bool("beside") == Some(true),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),
@@ -336,6 +360,11 @@ impl Lack {
     /// backup has some of its files, or others for its place.
     pub fn empties(self) -> bool {
         matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
+    }
+
+    /// Whether no backup of the system ever has it, mounted or not.
+    pub fn apart(self) -> bool {
+        matches!(self, Lack::UnmountedApart | Lack::OwnTree)
     }
 }
 
@@ -1665,15 +1694,17 @@ mod tests {
         let texts = texts.map(|k| format!(r#""{k}": "{k}""#)).join(", ");
         let p = problem_of(&format!(
             r#"{{{texts}, "disks": ["sda"], "images": [{{"name": "vg/a"}}], "accept": false, "undated": true, "loader": true,
-                "lvs": [{{"code": "only_copy", "lvs": [{{}}]}}], "partitions": ["md0p2 (ext4)"]}}"#
+                "unrecognised": true, "left_empty": true, "beside": true,
+                "lvs": [{{"code": "only_copy", "lvs": [{{}}]}}], "partitions": ["md0p2 (ext4)"],
+                "datasets": [{{"name": "tank/a"}}, {{"name": "tank/b", "hidden": true}}]}}"#
         ));
         let shown = format!("{p:?}");
         let (shown, lvs) = shown.split_once("lvs: [").unwrap();
         assert_eq!(
             shown,
-            r#"Problem { code: "code", text: "text", disk: Some("disk"), lv: Some("lv"), target: Some("target"), name: Some("name"), disks: ["sda"], os: Some("os"), images: [Image { name: "vg/a", disks: ["sda"] }], dev: Some("dev"), accept: Some(false), mount: Some("mount"), fstype: Some("type"), why: Some("why"), way: Some("way"), seed_of: Some("seed_of"), by: Some("by"), left_out: Some("left_out"), pool: Some("pool"), guid: Some("guid"), live_guid: Some("live_guid"), container: Some("container"), container_at: Some("container_at"), unread: Some("unread"), undated: true, "#
+            r#"Problem { code: "code", text: "text", disk: Some("disk"), lv: Some("lv"), target: Some("target"), name: Some("name"), disks: ["sda"], os: Some("os"), images: [Image { name: "vg/a", disks: ["sda"] }], dev: Some("dev"), accept: Some(false), mount: Some("mount"), fstype: Some("type"), why: Some("why"), way: Some("way"), seed_of: Some("seed_of"), by: Some("by"), left_out: Some("left_out"), pool: Some("pool"), guid: Some("guid"), live_guid: Some("live_guid"), container: Some("container"), container_at: Some("container_at"), unread: Some("unread"), undated: true, unrecognised: true, left_empty: true, "#
         );
-        let tail = r#"], partitions: ["md0p2 (ext4)"], what: Some("what"), boots: Some("boots"), loader: true, again: Some("again") }"#;
+        let tail = r#"], partitions: ["md0p2 (ext4)"], datasets: ["tank/a", "tank/b"], hides: true, beside: true, what: Some("what"), boots: Some("boots"), loader: true, again: Some("again") }"#;
         assert!(lvs.ends_with(tail), "{lvs}");
         assert_eq!(p.lvs[0].code, "only_copy");
         // One without a code is `other`, an LV's own too.

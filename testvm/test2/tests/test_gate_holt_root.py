@@ -97,7 +97,7 @@ test result: FAILED. 4 passed; 2 failed; 0 ignored; 0 measured; 2424 filtered ou
 def outputs(**change):
     f = {"steps.tsv": STEPS, "tests.tsv": TESTS, "build.log": "    Finished `test` profile\n", "run-lib.log": LIB,
          "run-lib.err": LIB_ERR, "run-root_stack.log": STACK, "run-root_stack.err": "",
-         "info.txt": "commit=" + "c" * 40 + "\ntoolchain=1.94.1\ntargets=lib root_stack\n"
+         "info.txt": "commit=" + "c" * 40 + "\ntoolchain=1.95.0\ntargets=lib root_stack\n"
                      "guest=debian13-zfs: 6.12.121+deb13-amd64 zfsutils-linux 2.3.9-0+deb13u1\nram_peak_kib=851556\n"}
     f.update({k.replace("__", ".").replace("run_", "run-"): v for k, v in change.items()})
     return {k: v for k, v in f.items() if v is not None}
@@ -303,7 +303,7 @@ class Runner(unittest.TestCase):
 # rustup's cargo: the build makes FAKE_DIR/built's binaries, and says so as cargo does.
 FAKE_CARGO = r"""#!/bin/bash
 tc=${1#+}; shift
-[[ $tc == "${FAKE_TC:-1.94.1}" ]] || exit 1
+[[ $tc == "${FAKE_TC:-1.95.0}" ]] || exit 1
 [[ ${1:-} == -V ]] && { echo "cargo $tc (fake)"; exit 0; }
 echo "cargo $*" >>"$FAKE_DIR/calls"
 if [[ -n ${FAKE_BUILD_ERROR:-} ]]; then echo "$FAKE_BUILD_ERROR" >&2; exit 101; fi
@@ -386,7 +386,7 @@ class Script(unittest.TestCase):
         world.write(self.fake, "tests.lib", f"{CACHE}\troot only: a loop device\na::pinned\trecords-7: a bug\nb::hand\tneeds BKO_X\n{FLAGS}\t\n")
         world.write(self.fake, "tests.root_stack", "md_luks_lvm_stack\troot only: real stacks\nzfs_mirror_pool\troot only: real stacks\n")
         world.write(self.home, "backotter-work/vms/debian13-zfs/debian13-zfs.qcow2", "")
-        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.85", "holt/src/mdsb.rs": '    #[ignore = "root only: a loop device"]\n',
+        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.95", "holt/src/mdsb.rs": '    #[ignore = "root only: a loop device"]\n',
                      "holt/tests/root_stack.rs": '#[ignore = "root only: real stacks"]\n', "holt/tests/cli.rs": "// root only: no\n",
                      "testvm/vm-lib.sh": FAKE_VM_LIB, "COMMIT": "c" * 40 + "\n"}.items():
             world.write(self.top, p, t)
@@ -497,7 +497,7 @@ class Script(unittest.TestCase):
         self.assertFalse([c for c in self.calls() if c.startswith("boot")])
 
     def test_what_it_refuses(self):
-        self.assertIn("no Rust 1.94.1", self.run_it(rc=2, FAKE_TC="1.90.0")[0])
+        self.assertIn("no Rust 1.95.0", self.run_it(rc=2, FAKE_TC="1.90.0")[0])
         os.unlink(os.path.join(self.home, "backotter-work/vms/debian13-zfs/debian13-zfs.qcow2"))
         self.assertIn("no guest debian13-zfs here", self.run_it(rc=2)[0])
         self.assertEqual(self.calls(), [])

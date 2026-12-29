@@ -856,10 +856,9 @@ fn write_to(
 /// fsync: POSIX's EINVAL ("not a file on which this operation is
 /// possible") or ENOSYS, which a raw disk device on some systems may give
 /// (std's `InvalidInput` and Unsupported).  ENOTSUP/EOPNOTSUPP is Unsupported
-/// too from std 1.94.1, but Uncategorized from 1.85.1 (the floor), so a
-/// floor build fails on it.  Its writes are done (`write_all_at` returned),
-/// so that one is let go; any other error (EIO) is the table not reaching
-/// the disk.
+/// too (1.85.1's std called it Uncategorized, 1.94.1's doesn't).  Its writes
+/// are done (`write_all_at` returned), so that one is let go; any other error
+/// (EIO) is the table not reaching the disk.
 pub(crate) fn sync_unsupported(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),

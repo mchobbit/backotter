@@ -241,7 +241,7 @@ class HostTest(unittest.TestCase):
         os.makedirs(self.ram)
         self.log = os.path.join(self.t, "cargo.log")
         bin_ = os.path.join(self.home, ".cargo", "bin")
-        wr(os.path.join(bin_, "rustup"), "#!/bin/sh\n[ \"$1 $2\" = \"run 1.94.1\" ] || exit 1\necho rustc 1.94.1\n", 0o755)
+        wr(os.path.join(bin_, "rustup"), "#!/bin/sh\n[ \"$1 $2\" = \"run 1.95.0\" ] || exit 1\necho rustc 1.95.0\n", 0o755)
         wr(os.path.join(bin_, "cargo"),
            f"#!/bin/sh\n{{ echo \"pwd=$(pwd -P)\"; echo \"tc=$RUSTUP_TOOLCHAIN\"; echo \"target=$CARGO_TARGET_DIR\";"
            f" echo \"tmp=$TMPDIR\"; [ -d \"$TMPDIR\" ] && echo tmpdir-exists; echo \"args=$*\";"
@@ -250,7 +250,7 @@ class HostTest(unittest.TestCase):
         self.dir = os.path.join(os.path.realpath(self.t), "holt-warm", "f14")
         wr(os.path.join(self.dir, "src", "holt", "Cargo.toml"), "[package]\n")
 
-    def run_test(self, *args, tc="1.94.1", rc="0", **extra):
+    def run_test(self, *args, tc="1.95.0", rc="0", **extra):
         env = without_cargos(os.environ)
         env.update(HOME=self.home, BKO_HOLT_WARM_TMP=self.ram, CARGO_RC=rc,
                    BKO_TESTVM=os.path.join(self.t, "no-testvm"), **extra)
@@ -262,7 +262,7 @@ class HostTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         log = rd(self.log)
         self.assertIn(f"pwd={os.path.join(self.dir, 'src', 'holt')}\n", log)
-        self.assertIn("tc=1.94.1\n", log)
+        self.assertIn("tc=1.95.0\n", log)
         self.assertIn(f"target={self.dir}/target\n", log)
         self.assertIn(f"tmp={self.ram}/holt-warm-f14.", log)
         self.assertIn("tmpdir-exists\n", log)

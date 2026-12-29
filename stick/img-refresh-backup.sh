@@ -17,7 +17,10 @@
 #                BACKUP_BUILD/PLATFORM/bko-backup (default
 #                /bkoscratch/backup-build/bin), with bko-backup.build
 #                beside it (linux-arm64 is built on an arm64 host, then the
-#                two are copied there)
+#                two are copied there).  Its .build must name the flag
+#                against Rust issue 164297 (docs/rust-fault-164297.md):
+#                BKO_ALLOW_NO_UNROLL_FIX=1 takes one without it, with a
+#                WARNING (the user's call alone)
 #   bko-holt     HOLT_BIN/PLATFORM/bko-holt (default BKO_WORK/holt-bin), with
 #                its COMMIT, which is HOLT_COMMIT here
 #   rustic-bko   BKO_BIN/PLATFORM/rustic-bko (default BKO_WORK/bko-bin), with
@@ -118,6 +121,14 @@ asked() {
         LC_ALL=C grep -aqF -e "$w" -- "$f"
     fi
 }
+# flagged FILE RUST: FILE's build record names the flag against Rust issue 164297, or this refuses.
+flagged() {
+    [[ $2 != *-unroll-runtime=false* ]] || return 0
+    [[ ${BKO_ALLOW_NO_UNROLL_FIX:-} == 1 ]] ||
+        die "$1's record names no -unroll-runtime=false (its Rust: '${2:0:80}'): Rust issue 164297 can make it wrong" \
+            "(docs/rust-fault-164297.md): build it again (BKO_ALLOW_NO_UNROLL_FIX=1 takes it as it is: the user's call)"
+    echo "img-refresh-backup: WARNING: $1 is without the flag against Rust issue 164297: taken anyway (BKO_ALLOW_NO_UNROLL_FIX=1)" >&2
+}
 declare -A want hcommit version
 for p; do
     b=$SRC/$p/bko-backup
@@ -129,6 +140,7 @@ for p; do
     version[$p]=$v
     [[ $c == "$COMMIT" ]] || die "$b was built from commit ${c:-none}, not ${COMMIT:0:12} ($b.build): build it from a git archive of that commit (build-holt.sh)"
     [[ ${want[$p/bko-backup]} =~ ^[0-9a-f]{64}$ ]] || die "$b.build has no sha256"
+    flagged "$b" "$(grep -m 1 '^rust ' "$b.build")"
     h=$HB/$p/bko-holt; r=$BB/$p/rustic-bko
     [[ -f $h ]] || die "no $h (refresh holt-bin first: stick/img-refresh-holt.sh)"
     [[ -f $r ]] || die "no $r (bko-bin has no $p)"

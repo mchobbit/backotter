@@ -341,7 +341,7 @@ def passed():
     logs = {"cargo-test.log": fx("cargo-test.log"), "golden.log": "test result: ok. 18 passed; 0 failed; 0 ignored; "
             "0 measured; 0 filtered out; finished in 6.2s\n", "redact-corpus.log": tg.fx("holt", "redact-corpus-pass.log"),
             "pinned.log": fx("pinned.log"), "audit-ledger.md": ledger()}
-    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "cargo-test", "golden-plans", "redact-corpus")}
+    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "haiku", "cargo-test", "golden-plans", "redact-corpus")}
     return dict(steps, pinned={"rc": 101, "secs": 13, "note": ""}), logs, tg.fx_json("holt", "diff-clean.json")
 
 
@@ -579,7 +579,7 @@ class Script(unittest.TestCase):
             world.write(self.bin, n, FAKE_CARGO, 0o755)
         world.write(self.bin, "rustup", "#!/bin/bash\nexit 0\n", 0o755)
         world.write(self.bin, "mountpoint", "#!/bin/bash\nexit 0\n", 0o755)
-        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.85", "holt/tests/golden_plans.rs": "",
+        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.95", "holt/tests/golden_plans.rs": "",
                      "holt/tests/corpus/debian12/src.json": "{}", AUDIT_LEDGER: ledger()}.items():
             world.write(self.top, p, t)
         text = tg.read_file(tg.HoltTestScript.SCRIPT)
@@ -619,7 +619,7 @@ class Script(unittest.TestCase):
         """Whatever the caller's: unlike ones would build the shared target directory anew at each step."""
         self.run_it(CARGO_PROFILE_DEV_OPT_LEVEL="0", CARGO_PROFILE_DEV_DEBUG="2")
         self.assertEqual(tg.read_file(self.log + ".profile").splitlines(),
-                         ["check 1 line-tables-only"] + ["test 1 line-tables-only"] * 4)
+                         ["check 1 line-tables-only"] * 2 + ["test 1 line-tables-only"] * 4)
         self.assertIn("\nCARGO_PROFILE_DEV_OPT_LEVEL=1\nCARGO_PROFILE_DEV_DEBUG=line-tables-only\n", self.sh("--check").stdout)
 
     @unittest.skipUnless(hasattr(os, "O_NOATIME"), "Linux alone can read a directory and leave its atime")
@@ -652,7 +652,7 @@ class Script(unittest.TestCase):
         self.assertIn("test --locked --offline --no-fail-fast -- --skip golden_ --skip the_spec_lists_every_code SPEC=1 ROOT=unset DUMPS=", calls)
         self.assertEqual(o.extra["skipped"][judge.SPEC_TEST], "its codes have uncommitted edits")
         r = self.sh("--check", "--no-spec", "x")
-        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_ "
+        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.95.0 test --locked --offline --no-fail-fast -- --skip golden_ "
                       "--skip the_spec_lists_every_code\n", r.stdout)
         r = self.sh("--check", "--no-spec")
         self.assertEqual((r.returncode, r.stderr), (2, "holt-test: --no-spec says why\n"))

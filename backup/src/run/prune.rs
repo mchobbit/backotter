@@ -29,7 +29,7 @@
 //!   drive pulled half way never holds one whose packs are gone.
 
 use super::report::Report;
-use super::{Host, Opened, Opening, Start, bundle, failed, forget, hardware_check, host_of};
+use super::{Host, Opened, Opening, Start, failed, forget, hardware_check, host_of};
 use super::{decide, open_repository, owed};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
@@ -48,10 +48,12 @@ pub fn prune(h: &mut dyn Host, dry: bool, rep: &mut Report) -> Result<(), Stop> 
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    bundle::verify(&paths.bundle)?;
+    let programs = h.open_bundle(&mut |l| rep.say(l))?;
     let mut machine = None;
     let opening = Opening::Run { dry };
-    let mut o = open_repository(h, &st, opening, &mut machine, None, &mut |l| rep.say(l))?;
+    let mut o = open_repository(h, &st, &programs, opening, &mut machine, None, &mut |l| {
+        rep.say(l);
+    })?;
     let facts = h.host_facts();
     hardware_check(&o, &facts, h.now(), rep)?;
     let host = host_of(&facts, &st.install_id);

@@ -491,6 +491,7 @@ class GuestRunner(og2test.Og2Case):
         class Runner:
             def cmd(self, argv, cwd=None, env=None, timeout=None):
                 calls.append(argv)
+                assert env["RUSTFLAGS"] == "-C llvm-args=-unroll-runtime=false"   # (Rust issue 164297)
                 out = os.path.join(env["CARGO_TARGET_DIR"], "release")
                 os.makedirs(out, exist_ok=True)
                 with open(os.path.join(out, "bko-holt"), "w") as f:

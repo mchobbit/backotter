@@ -214,7 +214,7 @@ impl Builder<'_> {
         // /crypto_keyfile.bin's keyslots (or none, with kept headers): from
         // the rescue system, on the restored file; nothing runs in the tree.
         out.extend(self.restored_key_files(&t));
-        out.push(Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"));
+        out.push(self.atimes_cmd(&t, "if-missing"));
         self.notes.push(KEPT.into());
         out.push(Cmd::note(KEPT));
         if d.get("mode").and_then(Value::as_str) == Some("overlayroot") {

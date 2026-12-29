@@ -7,6 +7,7 @@
 #
 # Notes:
 #   - ZFS volume rpool/keystore: made empty; archivers back up files, not zvols
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): rpool (192 KiB), rpool/ROOT (192 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - debconf's grub-pc/install_devices still names the source's disks; `dpkg-reconfigure grub-pc` on the restored system fixes it
 
 # ---- partition ----

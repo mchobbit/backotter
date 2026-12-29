@@ -201,7 +201,7 @@ class Script(tgh.Script):
         # the judge's own list of them, each once
         want = sorted(t for t, why in judge.ignored(tgh.fx("cargo-test.log")) if judge.kind(why)[0] == "pinned")
         self.assertEqual((sorted(names.split()), len(want)), (want, 69))
-        self.assertIn("1.94.1", info["step.pinned"])
+        self.assertIn("1.95.0", info["step.pinned"])
         self.assertEqual(tg.read_file(os.path.join(self.out, "audit-ledger.md")), tgh.ledger())
 
     def test_its_ids_are_the_judges(self):
@@ -233,7 +233,7 @@ class Script(tgh.Script):
 
     def test_a_check_names_the_step(self):
         self.assertIn("\npinned: " + os.path.join(self.bin, "cargo")
-                      + " +1.94.1 test --locked --offline --no-fail-fast -- --ignored --exact NAME...\n", self.sh("--check").stdout)
+                      + " +1.95.0 test --locked --offline --no-fail-fast -- --ignored --exact NAME...\n", self.sh("--check").stdout)
 
 
 if __name__ == "__main__":

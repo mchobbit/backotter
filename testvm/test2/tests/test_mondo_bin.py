@@ -115,6 +115,8 @@ class Refresh(TB.RefreshHoltArm64):
         self.refused("with its bko-mondo.build: the Linux image carries bko-mondo")
         self.mondo("linux", B40)
         self.refused(f"was built from commit {B40}, not {H40[:12]} (bko-mondo.build)")
+        wr(self.f + ".build", build_note("linux/bko-mondo\n", H40, flag=""))
+        self.refused("linux/bko-mondo's record names no -unroll-runtime=false")   # (Rust issue 164297)
         self.mondo("linux")
         wr(self.f, "another\n", 0o755)
         self.refused("bko-mondo.build says")

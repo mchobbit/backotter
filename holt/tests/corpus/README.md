@@ -1,11 +1,11 @@
 # H1: the dump corpus and its golden plans
 
-One redacted `bko-holt dump` of each of the corpus's 118 guests, and the plan
+One redacted `bko-holt dump` of each of the corpus's 119 guests, and the plan
 `bko-holt load` makes of each (docs/design/test2.md, "Shared pieces to
 build", H1).  `holt/tests/golden_plans.rs` plans every dump again and fails
 when a plan changes or breaks an invariant, so a change to load shows here
 first, as a diff of plans, and HoltTest2 runs the guests whose plans
-changed.  Most of the 118 are HoltTest2's sources (testvm/test2/classes.json);
+changed.  Most of the 119 are HoltTest2's sources (testvm/test2/classes.json);
 some are not sources yet, and golden_plans.rs logs each source with no dump
 (`NO DUMP`).
 
@@ -920,6 +920,15 @@ write, and at boot remakes the initramfs with dracut and grub.cfg with
 efibootmgr: no grub-install.  Its `backup_sources` has
 `/mnt`, the harness's 9p share that held bko-holt in the chroot, which load
 doesn't mount ("The golden plans", below).
+kinoite45 (`make-fedora.sh --ostree`: Fedora Kinoite 45, kinoite44's layout;
+docs/design/bazzite45-aurora.md) was added on 2026-12-28 from its HoltTest1
+PASS, `p3k2` on clementi, dumped by a bko-holt 0.2.6 built from 958a9cc54; the
+image the same as the run recorded (generation `-`; `--vms` named the
+directory it ran from, as the guest wasn't in the hosts' `vms/` yet).  Its
+dump is the first here whose boot entries start with `/boot` and whose /boot
+is mounted `ro`.  Its golden plan is kinoite44's but for what newer dumps say
+of a FAT's geometry and time zone, a btrfs's size and an ext4's orphan file
+size (`orphan_file_size=128`).
 The others weren't collected again ("Adding a source", below).  index.tsv's `host`, `run`, `result`,
 `report_time` (report.txt's mtime), `generated` (the dump's own time),
 `tool_version` and `generation` (the guest's image-state generation at
@@ -1355,6 +1364,17 @@ plan of 305 lines, check_plan ok, nothing scrubbed or filled.  `golden_plans`
 report: only qubes43 differs (new), no invariant broken; plan.txt and
 plan.json blessed on chopin, no other guest's files changed.
 
+So did kinoite45 (2026-12-28), collected from clementi and built twice in a
+private directory on chopin (mode 0700, the holt build in its RAM disk, all
+deleted after the build): chopin with 158 of its 163 strings and the raw dump's
+identifiers, cinqcent with 155 of its 160, copland with 133 of its 138, cage
+with 131 of its 136, czerny with 134 of its 139, clementi with 137 of its 142,
+the Mac with the git e-mail, 0 findings; the same sha256 from both builds
+(src.json `323e69dd...`, index.tsv `ecdaa7b9...`), 20 identifiers, a plan of
+162 lines, check_plan ok, nothing scrubbed or filled.  `golden_plans` report:
+only kinoite45 differs (new), no invariant broken; plan.txt and plan.json
+blessed on chopin, no other guest's files changed.
+
 ## The golden plans
 
 Each dump is planned as check_plan plans it, through holt's public API
@@ -1397,8 +1417,8 @@ since Bazzite's B2) and fails unless its paths are exactly the mount points
 the plan's mount stage mounts at /mnt/bko-target (a `zfs mount` counts by its
 dataset's mountpoint).  Load builds its tree from fstab, `dump` from the
 running mounts, so this holds the two rules together.  The older dumps have
-no `backup_sources` and are passed over; kinoite44's, chimera-uefi's,
-chimera-zfs's, gentoo's and gentoo-systemd's have it, and so do oi2610's,
+no `backup_sources` and are passed over; kinoite44's, kinoite45's,
+chimera-uefi's, chimera-zfs's, gentoo's and gentoo-systemd's have it, and so do oi2610's,
 omnios60's and omnios60-mirror's, with illumos' inactive boot environments
 (`golden_backup_sources_of_illumos_bes`).  A folder that a VM's host shares
 (9p or virtiofs, on no device, in no fstab entry) is passed over: qubes43's
@@ -1445,7 +1465,7 @@ paths: cmp-run.sh changes to ~/backotter-work, and cargo test runs in holt/.
 
 ```
 testvm/test2/h1/collect-dumps.sh --out RAW         # default T2_HOST_ROOT/h1-raw
-~/backotter-work/cmp-run.sh --reserve 2 4 env CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
+~/backotter-work/cmp-run.sh --reserve 2 4 env RUSTUP_TOOLCHAIN=1.95.0 CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
     BKO_HOLT_CORPUS_RAW=RAW BKO_HOLT_CORPUS_OUT=OUT ~/.cargo/bin/cargo test \
     --manifest-path "$PWD/holt/Cargo.toml" --test corpus_build -- --ignored --nocapture
                                                    # twice, into two OUTs: the same sha256s
@@ -1475,7 +1495,7 @@ Both absolute, and run from the copy's root, as above.
 ```
 printf '%s\n' GUEST... > SOURCES
 testvm/test2/h1/collect-dumps.sh --sources SOURCES --out RAW
-~/backotter-work/cmp-run.sh --reserve 2 4 env CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
+~/backotter-work/cmp-run.sh --reserve 2 4 env RUSTUP_TOOLCHAIN=1.95.0 CARGO_TARGET_DIR=/mnt/bko-ram/NAME/target \
     BKO_HOLT_CORPUS_RAW=RAW BKO_HOLT_CORPUS_OUT=OUT ~/.cargo/bin/cargo test \
     --manifest-path "$PWD/holt/Cargo.toml" --test corpus_build -- --ignored --nocapture
                                                    # twice, into two OUTs: the same sha256s

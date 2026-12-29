@@ -1406,14 +1406,256 @@ mod tests {
     use super::*;
 
     const ID: &str = "48334649-cf12-462e-ac15-000000000001";
+    const ID2: &str = "48334649-cf12-462e-ac15-000000000002";
+    /// What no record has.
+    const LOST: &str = "UUID=99999999-2222-3333-4444-555555555555";
     /// What GRUB puts before the words of its own.
     const IMAGE: &str = "BOOT_IMAGE=/boot/vmlinuz-6.8.0-149-generic";
+    const HALFWAY: &str = "if they don't fit there, the restore stops halfway";
+    /// `/` of an `on_btrfs`.
+    const ON_ROOTFS: (&str, &str, &str) = ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs");
+
+    /// F with LINES, a `;` between two, at the end of its fstab.  The first of them is number
+    /// 5 in a `deb`'s layout.
+    fn with_lines(mut f: Facts, lines: &str) -> Facts {
+        for l in lines.split(';').filter(|l| !l.is_empty()) {
+            line(&mut f, l);
+        }
+        f
+    }
+
+    /// F with WORDS as the kernel's command line.
+    fn booted(mut f: Facts, words: &str) -> Facts {
+        f.cmdline = Found::Here(cmdline(words));
+        f
+    }
+
+    /// F with the first partition of `vdb`, where nothing else is, as KIND at PLACE by fstab.
+    fn data_disk(f: &mut Facts, place: &str, kind: &str) {
+        row(f, &format!("/dev/vdb1 {place} {kind} 1048576 {ID}"));
+        line(f, &format!("/dev/vdb1 {place} {kind} defaults,nofail 2"));
+        vdb(f, &["1 2048 2097152 83"]);
+    }
+
+    /// The second disk of F, with the partitions PARTS.
+    fn vdb(f: &mut Facts, parts: &[&str]) {
+        let bytes = 12_884_901_888;
+        here(&mut f.fdisk)[1] = disk("/dev/vdb", bytes, TableKind::Dos, "11223344", parts);
+    }
+
+    /// The record that V's value at PATH is of.
+    fn source<'a>(v: &'a Value, path: &str) -> &'a str {
+        let mut all = v.arr_at(&["mondo", "values"]).iter();
+        let value = all.find(|o| o.get_str("path") == Some(path));
+        value.unwrap().get_str("source").unwrap()
+    }
+
+    /// The device of line I of the layout's fstab.
+    fn resolved(v: &Value, i: usize) -> Option<&str> {
+        at(v, &format!("/storage/fstab/{i}/resolves_to")).as_str()
+    }
+
+    /// V's open points CODE, each whole: its head (level, kind, source, paths and `--set`),
+    /// what, why and risk.
+    fn points(v: &Value, code: &str) -> Vec<[String; 4]> {
+        // autorewritten
+        let all = v.arr_at(&["mondo", "open"]).iter();
+        let whole = |o: &Value| {
+            let text = |k| o.get_str(k).unwrap().to_string();
+            let list = |k| o.get(k).unwrap().compact();
+            let head = [text("level"), text("kind"), text("from"), text("source")].join(", ");
+            let head = format!("{head} {} {}", list("paths"), list("change"));
+            [head, text("what"), text("why"), text("risk")]
+        };
+        all.filter(|o| o.get_str("code") == Some(code))
+            .map(whole)
+            .collect()
+    }
+
+    /// The only one.
+    fn point(v: &Value, code: &str) -> [String; 4] {
+        <[_; 1]>::try_from(points(v, code)).unwrap()[0].clone()
+    }
+
+    /// The texts of V's notes CODE.
+    fn noted<'a>(v: &'a Value, code: &str) -> Vec<&'a str> {
+        let all = v.arr_at(&["mondo", "notes"]).iter();
+        let all = all.filter(|n| n.get_str("code") == Some(code));
+        all.map(|n| n.get_str("text").unwrap()).collect()
+    }
+
+    /// What and risk of the points `not_mounted` in the layout of F: there may be no room for
+    /// the files.
+    fn not_mounted(f: &Facts) -> Vec<(String, String)> {
+        let all = points(&made(f, &[]), "not_mounted").into_iter();
+        all.map(|[head, what, _, risk]| {
+            assert!(head.starts_with("stop, left_out, "), "{head}");
+            (what, risk)
+        })
+        .collect()
+    }
+
+    /// F is refused for CODE with TEXT, to which only the way on is added.
+    fn refused_with(f: &Facts, code: &str, text: &str) {
+        let why = stopped(f, &[]).why;
+        assert_eq!(why.code, code, "{}", why.text);
+        assert!(why.text.starts_with(&format!("{text}.  ")), "{}", why.text);
+    }
+
+    // ---- names
+
+    #[test]
+    fn a_tag_is_found_in_each_of_its_spellings() {
+        // autorewritten
+        for (spec, name, want) in [
+            ("LABEL=a b", "LABEL", Some("a b")),
+            ("LABEL=\"a b\"", "LABEL", Some("a b")),
+            ("LABEL='a b'", "LABEL", Some("a b")),
+            ("LABEL='a b\"", "LABEL", Some("'a b\"")),
+            ("LABEL=\"", "LABEL", Some("\"")),
+            ("LABEL=a\\x20b", "LABEL", Some("a\\x20b")),
+            ("/dev/disk/by-label/a\\x20b", "LABEL", Some("a b")),
+            ("/dev/disk/by-label/a/b", "LABEL", Some("a/b")),
+            ("/dev/disk/by-uuid/DF75-11F7", "UUID", Some("DF75-11F7")),
+            ("/dev/disk/by-partuuid/x", "PARTUUID", Some("x")),
+            ("/dev/disk/by-partuuid/x", "UUID", None),
+            ("/dev/disk/by-UUID/x", "UUID", None),
+            ("/dev/disk/by-uuid", "UUID", None),
+            ("PARTLABEL=x", "LABEL", None),
+            ("label=x", "LABEL", None),
+            ("LABEL", "LABEL", None),
+            ("LABELx", "LABEL", None),
+            ("LABEL=", "LABEL", None),
+            ("LABEL=\"\"", "LABEL", None),
+        ] {
+            assert_eq!(tag(spec, name).as_deref(), want, "{spec}");
+        }
+        for (link, name) in [
+            ("\\x26\\x2f", "&/"),
+            ("\\xc3\\xa9", "é"),
+            ("é\\x41é", "éAé"),
+            ("a\\x2", "a\\x2"),
+            ("\\xzz\\x\\x41", "\\xzz\\xA"),
+            // No text, so it is as it was.
+            ("\\x41\\xff", "\\x41\\xff"),
+        ] {
+            assert_eq!(unhex(link), name);
+        }
+    }
+
+    #[test]
+    fn a_links_name_is_the_hardwares_or_not() {
+        // autorewritten
+        for (spec, is) in [
+            ("/dev/disk/by-id/ata-X-part1", true),
+            ("/dev/disk/by-path/pci-0000:00:1f.2-ata-1", true),
+            ("/dev/disk/by-id/dm-name-vg-root", false),
+            ("/dev/disk/by-id/dm-uuid-LVM-x", true),
+            ("/dev/disk/by-uuid/DF75-11F7", false),
+            ("/dev/vda1", false),
+        ] {
+            assert_eq!(hardware(spec), is, "{spec}");
+        }
+    }
+
+    /// In the order of the records.
+    #[test]
+    fn every_file_that_names_a_uuid_is_known() {
+        // autorewritten
+        let mut f = with_lines(ubuefi(), "UUID=n /x ext4 nofail; LABEL=n /y ext4 rw");
+        let words = "root= root root=$r root=LABEL=l root=LABEL=m xroot=UUID=x resume=UUID=k \
+                     resume=UUID=$k";
+        f.kernel_cmdline = Found::Here(cmdline(words));
+        f.resume = shell(&[("RESUME", "UUID=i")]);
+        // Nobody knows what a damaged one names.
+        f.grub_cfg.insert("/boot/x.cfg".into(), bad("damaged"));
+        let own = |all: &[(&str, &str)]| -> Vec<(String, String)> {
+            let one = |(what, u): &(&str, &str)| ((*what).into(), (*u).into());
+            all.iter().map(one).collect()
+        };
+        let (first, second) = ("the kernel command line", "/etc/kernel/cmdline");
+        let by_uuid = format!("UUID={UROOT}");
+        let menu = "/boot/grub/grub.cfg";
+        let all = [
+            (first, &*by_uuid),
+            (second, "LABEL=l"),
+            (second, "LABEL=m"),
+            (menu, &by_uuid),
+        ];
+        assert_eq!(roots(&f), own(&all));
+        let grub = [(menu, UROOT), ("EFI/ubuntu/grub.cfg", UROOT)];
+        assert_eq!(grub_uuids(&f), own(&grub));
+        let all = [
+            ("/etc/fstab", UROOT),
+            ("/etc/fstab", "DF75-11F7"),
+            ("/etc/fstab", "n"),
+            (first, UROOT),
+            (menu, UROOT),
+            (second, "k"),
+            grub[0],
+            grub[1],
+            ("RESUME= in initramfs-tools", "i"),
+        ];
+        assert_eq!(uuids(&f), own(&all));
+        assert_eq!(root(&f, "UUID").as_deref(), Some(UROOT));
+        assert_eq!(root(&f, "LABEL").as_deref(), Some("l"));
+        assert_eq!(root(&f, "PARTUUID"), None);
+    }
+
+    /// As the kernel and blkid do it: a FAT's in either case, others as they are.
+    #[test]
+    fn a_uuid_is_that_of_something_that_can_be_mounted() {
+        // autorewritten
+        let mut f = ubuefi();
+        here(&mut f.fstab)[1].spec = "UUID=df75-11f7".into();
+        let v = made(&f, &[]);
+        assert_eq!(resolved(&v, 1), Some("vda1"));
+        let upper = format!("UUID={}", XROOT.to_uppercase());
+        // A PV's is LVM's.
+        for spec in [upper, format!("UUID={PV}")] {
+            let f = with_lines(rlvm(), &format!("{spec} /mnt/x auto noauto"));
+            let v = made(&f, &[]);
+            assert_eq!(resolved(&v, 3), None, "{spec}");
+            assert!(notes(&v).contains(&"mount_missing"));
+        }
+        // And one that nothing has is on no device: this is no line of the btrfs's.
+        let line = format!("{LOST} /old btrfs subvol=@old,nofail");
+        let v = made(&with_lines(on_btrfs(&[ON_ROOTFS]), &line), &[]);
+        assert!(!at(&v, "/storage/btrfs").compact().contains("@old"));
+    }
+
+    // ---- what is on a disk, and the names of partitions
+
+    #[test]
+    fn a_line_is_a_disks_by_its_spec() {
+        // autorewritten
+        let line = |spec: &str, options: &str| {
+            let mut f = with_lines(Facts::default(), &format!("{spec} /mnt ext4 {options}"));
+            here(&mut f.fstab).remove(0)
+        };
+        let disks = "UUID=x LABEL=x PARTUUID=x PARTLABEL=x /dev/vda1 /dev/disk/by-id/x \
+                     /dev/srv/home /dev/loop/x";
+        for spec in disks.split(' ') {
+            assert!(on_disk(&line(spec, "defaults,nobind")), "{spec}");
+            // A tag is no path that could be bound.
+            for bind in ["ro,bind", "rbind,ro"] {
+                assert_eq!(on_disk(&line(spec, bind)), spec.contains('='), "{spec}");
+            }
+        }
+        let others = "uuid=x /srv/a tmpfs box:/dev/x /dev/fd/3 /dev/shm/x /dev/shm /dev/sr0 \
+                      /dev/cdrom /dev/dvd /dev/fd0 /dev/loop3 /dev/zram0";
+        for spec in others.split(' ') {
+            assert!(!on_disk(&line(spec, "defaults")), "{spec}");
+        }
+        let goes_on = |options: &str| optional(&line("tmpfs", options));
+        assert!(goes_on("rw,noauto") && goes_on("nofail,rw"));
+        assert!(!goes_on("_netdev,noautox,x-nofail"));
+    }
 
     #[test]
     fn of_several_swaps_the_one_with_the_value_has_the_name() {
+        // autorewritten
         let mut f = ubuefi();
-        let other = ID.replace("0001", "0002");
-        vda(&mut f).parts.clear();
         let parts = [
             "1 2048 1562624 EFI System",
             "2 1564672 27000000 Linux filesystem",
@@ -1422,181 +1664,46 @@ mod tests {
         ];
         vda(&mut f).parts = disk("/dev/vda", 0, TableKind::Gpt, "", &parts).parts;
         here(&mut f.mountlist)[0].size = RowSize::Kib(13_500_000);
-        for (n, id) in [(3, &other), (4, &ID.to_string())] {
+        for (n, id) in [(3, ID2), (4, ID)] {
             row(&mut f, &format!("/dev/vda{n} swap swap 1048576 {id}"));
         }
-        line(
-            &mut f,
-            &format!("PARTUUID={} none swap sw 0", ID.to_uppercase()),
-        );
-        line(&mut f, &format!("PARTUUID={other} none swap sw 0"));
         f.partitions = Found::Absent;
         f.df = Found::Absent;
         f.df_inodes = Found::Absent;
-        let v = made(&f, &[]);
-        let uuid = |i| at(&v, &format!("/storage/disks/0/partitions/{i}/uuid")).as_str();
-        assert_eq!((uuid(2), uuid(3)), (Some(other.as_str()), Some(ID)));
-    }
-
-    #[test]
-    fn a_menu_full_of_names_is_not_listed_whole() {
-        let mut f = deb();
-        let words: Vec<String> = (0..4000).map(|i| format!("resume=UUID=x{i}")).collect();
-        f.cmdline = Found::Here(cmdline(&words.join(" ")));
-        let v = made(&f, &[]);
-        let mut all = v.arr_at(&["mondo", "notes"]).iter();
-        let note = all
-            .find(|n| n.get_str("code") == Some("not_found"))
-            .unwrap();
-        let text = note.get_str("text").unwrap();
-        assert_eq!(text.matches("resume=").count(), LOST_MAX);
-        assert!(text.ends_with(", and more"));
-    }
-
-    /// With the device's number damaged, `/` seemed to be on `/boot`'s device.
-    #[test]
-    fn a_line_of_mount_against_df_is_told_of() {
-        let devices = |v: &Value| -> Vec<String> {
-            let all = v.arr_at(&["storage", "mounts"]).iter();
-            all.map(|m| m.get_str("device").unwrap().into()).collect()
+        // KEY of both, in V.
+        let get = |v: &Value, key: &str| -> Vec<String> {
+            let parts = v.arr_at(&["storage", "disks", "0", "partitions"]).iter();
+            let own = parts.skip(2).map(|p| p.get_str(key).unwrap_or("none"));
+            own.map(ToString::to_string).collect()
         };
-        let mut f = deb();
-        let good = made(&f, &[]);
-        assert!(!open(&good).contains(&"not_known"));
-        here(&mut f.mounts)[0].source = "/dev/vda1".into();
-        for (df, by) in [(true, "`df` in Mondo's log"), (false, "mountlist.txt")] {
-            if !df {
-                f.df = Found::Absent;
-            }
-            let v = made(&f, &[]);
-            assert_eq!(devices(&v), devices(&good)[1..]);
-            let mut all = v.arr_at(&["mondo", "open"]).iter();
-            let one = all
-                .find(|o| o.get_str("code") == Some("not_known"))
-                .unwrap();
-            assert_eq!(
-                one.get_str("what"),
-                Some("not known: what was mounted at /")
-            );
-            let why = format!("`mount` in Mondo's log has vda1, but {by} has vda3");
-            assert_eq!(one.get_str("why"), Some(&why[..]));
-        }
-        // Something mounted over another is there twice, and `df` has the last.
-        let mut f = deb();
-        mount(&mut f, "/dev/vda1 / ext4 rw");
-        assert!(!open(&made(&f, &[])).contains(&"not_known"));
-    }
-
-    /// The last row won, and `root=` was then the device of nothing.
-    #[test]
-    fn a_root_that_is_mounted_twice_is_still_the_root() {
-        let mut f = deb();
-        let id = here(&mut f.mountlist)[0].id.clone().unwrap();
-        row(&mut f, &format!("/dev/vda3 /srv/all ext4 13775872 {id}"));
-        mount(&mut f, "/dev/vda3 /srv/all ext4 rw");
-        below(&mut f, "srv/all", 9);
-        f.cmdline = Found::Here(cmdline(&format!("root=UUID={id}")));
-        made(&f, &[]);
-        f.cmdline = Found::Here(cmdline("root=/dev/vda1"));
-        refused(
-            &f,
-            &[],
-            "records_disagree",
-            "the device of / is vda3 by /etc/fstab",
-        );
-    }
-
-    #[test]
-    fn a_tag_is_found_in_each_of_its_spellings() {
-        for spec in [
-            "LABEL=a b",
-            "LABEL=\"a b\"",
-            "LABEL='a b'",
-            "/dev/disk/by-label/a\\x20b",
-        ] {
-            assert_eq!(tag(spec, "LABEL").as_deref(), Some("a b"), "{spec}");
-        }
-        assert_eq!(tag("PARTLABEL=x", "LABEL"), None);
-        assert_eq!(tag("LABEL=", "LABEL"), None);
-        assert_eq!(
-            tag("/dev/disk/by-uuid/DF75-11F7", "UUID").as_deref(),
-            Some("DF75-11F7")
-        );
-        assert_eq!(unhex("a\\x2"), "a\\x2");
-    }
-
-    fn mountlist_has_no_ids(f: &mut Facts) {
-        for r in here(&mut f.mountlist) {
-            if r.mount == "/" {
-                r.id = None;
-            }
-        }
-    }
-
-    /// `/dev/srv` is no optical drive, and `mdata` no array.
-    #[test]
-    fn a_group_can_have_any_name() {
-        let id = "11111111-2222-3333-4444-555555555555";
-        for vg in [
-            "srv", "fdata", "looper", "loop", "cdrom", "zram0", "mdata", "mpath1", "via_x",
-        ] {
-            for dev in ["", "mapper/", "disk/by-id/dm-name-"] {
-                let dev = match dev {
-                    "" => format!("/dev/{vg}/home"),
-                    _ => format!("/dev/{dev}{vg}-home"),
-                };
-                let mut f = rlvm();
-                data_group(&mut f, vg, &["home"]);
-                row(&mut f, &format!("/dev/mapper/{vg}-home /home xfs lvm {id}"));
-                line(&mut f, &format!("{dev} /home xfs defaults"));
-                below(&mut f, "home", 5);
-                let v = made(&f, &[]);
-                let to = at(&v, "/storage/fstab/3/resolves_to");
-                assert!(to.as_str().is_some_and(|t| t.starts_with("dm-")), "{dev}");
-                // Mounted by hand it is reported.
-                here(&mut f.fstab).pop();
-                here(&mut f.mountlist).pop();
-                row(&mut f, &format!("/dev/{vg}/home /home xfs lvm {id}"));
-                let v = made(&f, &[]);
-                let want = ["not_known", "not_mounted", "xfs_features"];
-                assert_eq!(open(&v), want, "{dev}");
-            }
-        }
-        let on = |spec: &str| {
-            let mut f = Facts::default();
-            line(&mut f, &format!("{spec} /mnt ext4 noauto"));
-            on_disk(&here(&mut f.fstab)[0])
-        };
-        for no in [
-            "/dev/sr0",
-            "/dev/cdrom",
-            "/dev/fd0",
-            "/dev/loop3",
-            "/dev/shm/x",
-        ] {
-            assert!(!on(no), "{no}");
-        }
-    }
-
-    #[test]
-    fn a_label_in_a_links_name_can_have_any_character() {
-        for (link, label) in [
-            ("R\\x26D", "R&D"),
-            ("a\\x28b\\x29", "a(b)"),
-            ("my\\x20disk\\x2f1", "my disk/1"),
-        ] {
-            let mut f = deb();
-            here(&mut f.fstab)[1].spec = format!("/dev/disk/by-label/{link}");
-            let v = made(&f, &[]);
-            let to = at(&v, "/storage/fstab/1/resolves_to");
-            assert_eq!(to.as_str(), Some("vda1"), "{link}");
-            let c = at(&v, "/storage/disks/0/partitions/0/content");
-            assert_eq!(c.get_str("label"), Some(label));
-        }
+        let upper = ID.to_uppercase();
+        let both = format!("PARTUUID={upper} none swap sw; PARTUUID={ID2} none swap sw");
+        let v = made(&with_lines(f.clone(), &both), &[]);
+        assert_eq!(get(&v, "uuid"), [ID2, ID]);
+        assert_eq!(noted(&v, "swap_unused"), [""; 0]);
+        // One whose value Mindi doesn't have can be either.
+        let other = ID.replace("0001", "0003");
+        let line = format!("PARTUUID={other} none swap sw");
+        let v = made(&with_lines(f.clone(), &line), &[]);
+        assert_eq!(get(&v, "uuid"), ["none"; 2]);
+        let either = format!(".  The swap on vda3 has {ID2}.  The swap on vda4 has {ID}");
+        assert!(point(&v, "mount_missing")[1].ends_with(&either));
+        let unused = "made, but not used by /etc/fstab: the swap on vda3, vda4";
+        assert_eq!(noted(&v, "swap_unused"), [unused]);
+        // A label too, where Mindi has nothing for the other.
+        let mut half = with_lines(f.clone(), &format!("PARTLABEL={ID2} none swap sw"));
+        here(&mut half.mountlist)[3].id = None;
+        let v = made(&half, &[&format!("vda4.fs-uuid={ID}")]);
+        assert_eq!(get(&v, "partlabel"), [ID2, "none"]);
+        // The only one it must be.
+        here(&mut f.mountlist).pop();
+        vda(&mut f).parts.pop();
+        assert_eq!(get(&made(&with_lines(f, &line), &[]), "uuid"), [other]);
     }
 
     #[test]
     fn a_partuuid_on_gpt_goes_back_to_its_partition() {
+        // autorewritten
         for (fstab, words) in [(true, false), (false, true), (true, true)] {
             let mut f = ubuefi();
             let spec = format!("PARTUUID={}", ID.to_uppercase());
@@ -1604,72 +1711,101 @@ mod tests {
                 here(&mut f.fstab)[0].spec.clone_from(&spec);
             }
             if words {
-                f.cmdline = Found::Here(cmdline(&format!("{IMAGE} root={spec} ro")));
+                f = booted(f, &format!("{IMAGE} root={spec} ro"));
             }
             let v = made(&f, &[]);
-            let p = at(&v, "/storage/disks/0/partitions/1");
-            assert_eq!(p.get_str("uuid"), Some(ID));
-            assert_eq!(from(&v, "/storage/disks/0/partitions/1/uuid"), "file");
-            assert_eq!(
-                at(&v, "/storage/fstab/0/resolves_to").as_str(),
-                Some("vda2")
-            );
+            let path = "/storage/disks/0/partitions/1/uuid";
+            assert_eq!(at(&v, path).as_str(), Some(ID));
+            assert_eq!(from(&v, path), "file");
+            assert_eq!(source(&v, path) == "/etc/fstab", fstab);
+            assert_eq!(resolved(&v, 0), Some("vda2"));
             assert_eq!(open(&v), ["efi_entry", "ext_features"]);
         }
         // Two for one partition, and one for two.
-        let mut f = ubuefi();
+        let mut f = booted(ubuefi(), &format!("root=PARTUUID={ID2}"));
         here(&mut f.fstab)[0].spec = format!("PARTUUID={ID}");
-        f.cmdline = Found::Here(cmdline(
-            "root=PARTUUID=48334649-cf12-462e-ac15-000000000002",
-        ));
-        refused(&f, &[], "reference", "already");
+        let text = format!(
+            "the kernel command line names PARTUUID={ID2}, but vda2 is PARTUUID={ID} already"
+        );
+        refused_with(&f, "reference", &text);
         here(&mut f.fstab)[1].spec = format!("PARTUUID={ID}");
         f.cmdline = Found::Absent;
-        refused(&f, &[], "reference", "which vda2 has already");
+        let text = format!("/etc/fstab names PARTUUID={ID}, which vda2 has already");
+        refused_with(&f, "reference", &text);
+        // An MBR's is no GUID, and nothing here is called so.
+        here(&mut f.fstab)[0].spec = "PARTUUID=6fbfc5db-02".into();
+        refused(&f, &[], "reference", "line 1, names PARTUUID=6fbfc5db-02");
     }
 
     #[test]
     fn a_partuuid_on_an_mbr_is_its_signature_and_number() {
+        // autorewritten
         let mut f = deb();
-        here(&mut f.fstab)[0].spec = "PARTUUID=6fbfc5db-03".into();
-        let v = made(&f, &[]);
-        assert_eq!(
-            at(&v, "/storage/fstab/0/resolves_to").as_str(),
-            Some("vda3")
-        );
-        for no in ["6fbfc5db-07", "6fbfc5dc-03"] {
+        for spec in ["PARTUUID=6fbfc5db-03", "PARTUUID=6FBFC5DB-03"] {
+            here(&mut f.fstab)[0].spec = spec.into();
+            let v = made(&f, &[]);
+            assert_eq!(resolved(&v, 0), Some("vda3"));
+            // It is made of these, and is no value of its own.
+            assert_eq!(from(&v, "/storage/disks/0/partitions/2/uuid"), "nothing");
+        }
+        for no in ["6fbfc5db-07", "6fbfc5dc-03", "6fbfc5db-3"] {
             here(&mut f.fstab)[0].spec = format!("PARTUUID={no}");
             refused(&f, &[], "reference", no);
         }
         // Another partition than the mountlist has there.
         here(&mut f.fstab)[0].spec = "PARTUUID=6fbfc5db-01".into();
-        refused(&f, &[], "records_disagree", "the device of /");
+        let text = "the device of / is vda3 by mountlist.txt, but vda1 by /etc/fstab";
+        refused_with(&f, "records_disagree", text);
+        // It has no room for a name.
+        here(&mut f.fstab)[0].spec = "PARTLABEL=root".into();
+        refused(&f, &[], "reference", "line 1, names PARTLABEL=root");
     }
 
     #[test]
     fn a_partlabel_goes_back_too() {
-        let mut f = ubuefi();
+        // autorewritten
+        // As many as GPT has room for, in UTF-16: the last one takes two.
+        let long = format!("{}\u{1f9a6}", "x".repeat(34));
+        for label in ["root", &long] {
+            let mut f = booted(ubuefi(), &format!("{IMAGE} root=PARTLABEL={label}"));
+            here(&mut f.fstab)[0].spec = format!("PARTLABEL={label}");
+            let v = made(&f, &[]);
+            let path = "/storage/disks/0/partitions/1/partlabel";
+            assert_eq!(at(&v, path).as_str(), Some(label));
+            assert_eq!(from(&v, path), "file");
+            assert_eq!(resolved(&v, 0), Some("vda2"));
+            assert_eq!(open(&v), ["efi_entry", "ext_features"]);
+        }
+        let mut f = booted(ubuefi(), "root=PARTLABEL=other");
+        here(&mut f.fstab)[0].spec = format!("PARTLABEL=x{long}");
+        let text = format!(
+            "/etc/fstab names PARTLABEL=x{long}, but vda2 is the only partition it could be, and \
+             the name is too long already"
+        );
+        refused_with(&f, "reference", &text);
         here(&mut f.fstab)[0].spec = "PARTLABEL=root".into();
-        let v = made(&f, &[]);
-        let p = at(&v, "/storage/disks/0/partitions/1");
-        assert_eq!(p.get_str("partlabel"), Some("root"));
-        assert_eq!(open(&v), ["efi_entry", "ext_features"]);
+        let text =
+            "the kernel command line names PARTLABEL=other, but vda2 is PARTLABEL=root already";
+        refused_with(&f, "reference", text);
     }
 
+    /// No other record has them here.
     #[test]
-    fn a_root_by_label_gives_the_label_back() {
+    fn a_file_system_gets_the_label_or_uuid_that_it_is_named_by() {
+        // autorewritten
+        let gets = |f: &Facts, i: usize, key: &str, want: &str| {
+            let c = format!("/storage/disks/0/partitions/{i}/content");
+            assert_eq!(at(&made(f, &[]), &c).get_str(key), Some(want));
+        };
+        let f = booted(ubuefi(), "root=LABEL=cloudimg-rootfs ro");
+        gets(&f, 1, "label", "cloudimg-rootfs");
         let mut f = ubuefi();
-        f.cmdline = Found::Here(cmdline("root=LABEL=cloudimg-rootfs ro"));
-        let v = made(&f, &[]);
-        let c = at(&v, "/storage/disks/0/partitions/1/content");
-        assert_eq!(c.get_str("label"), Some("cloudimg-rootfs"));
-        // And a UUID in the command line alone is the root's.
-        let mut f = ubuefi();
-        mountlist_has_no_ids(&mut f);
+        here(&mut f.mountlist)[0].id = None;
         here(&mut f.fstab)[0].spec = "LABEL=r".into();
-        let v = made(&f, &[]);
-        let c = at(&v, "/storage/disks/0/partitions/1/content");
-        assert_eq!(c.get_str("uuid"), Some(UROOT));
+        gets(&f, 1, "uuid", UROOT);
+        let mut f = deb();
+        here(&mut f.fstab)[1].spec = "/dev/disk/by-label/my\\x20R\\x26D\\x2f\\x28b\\x29".into();
+        gets(&f, 0, "label", "my R&D/(b)");
     }
 
     /// udev's link to the mapped device NAME.
@@ -1679,24 +1815,40 @@ mod tests {
 
     #[test]
     fn names_that_a_new_disk_may_not_have_are_left_to_the_user() {
+        // autorewritten
         let mut f = deb();
+        let link = "/dev/disk/by-id/ata-X-part1";
         here(&mut f.fstab)[0].spec = "/dev/vda3".into();
         assert_eq!(open(&made(&f, &[])), ["device_name", "ext_features"]);
-        let image = "BOOT_IMAGE=/vmlinuz-6.1.0-58-amd64";
-        f.cmdline = Found::Here(cmdline(&format!("{image} root=/dev/vda3 ro")));
-        assert_eq!(open(&made(&f, &[])), ["device_name", "ext_features"]);
-        let mut f = deb();
-        here(&mut f.fstab)[1].spec = "/dev/disk/by-id/ata-X-part1".into();
+        f = booted(f, "BOOT_IMAGE=/vmlinuz-6.1.0-58-amd64 root=/dev/vda3 ro");
+        here(&mut f.fstab)[1].spec = link.into();
         let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features", "hardware_name"]);
-        assert_eq!(
-            at(&v, "/storage/fstab/1/resolves_to").as_str(),
-            Some("vda1")
-        );
-        here(&mut f.fstab)[1].options = "nofail".into();
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features"]);
-        assert!(notes(&v).contains(&"device_name"));
+        assert_eq!(open(&v), ["device_name", "ext_features", "hardware_name"]);
+        assert_eq!(resolved(&v, 1), Some("vda1"));
+        let head = "start, left_out, file, /etc/fstab and the kernel command line [] []";
+        let risk = "then the system doesn't find it.  Edit the line after the restore, before the \
+                    first start";
+        let both = "/etc/fstab has /dev/vda3 for /; the kernel command line has root=/dev/vda3";
+        let why = "that is the kernel's name, and the new disk may have another";
+        assert_eq!(point(&v, "device_name"), [head, both, why, risk]);
+        let what = format!("/etc/fstab has {link} for /boot");
+        let why = "that is a name of the hardware, and the new disk may have another";
+        assert_eq!(point(&v, "hardware_name"), [head, &what, why, risk]);
+        let all = at(&v, "/mondo/open").compact();
+        assert!(all.find("device_name") < all.find("hardware_name"));
+
+        // The system starts without these.
+        for (spec, option) in [(link, "nofail"), ("/dev/vda1", "noauto")] {
+            let mut f = deb();
+            here(&mut f.fstab)[1].options = option.into();
+            assert_eq!(noted(&made(&f, &[]), "device_name"), [""; 0]);
+            here(&mut f.fstab)[1].spec = spec.into();
+            let v = made(&f, &[]);
+            assert_eq!(open(&v), ["ext_features"]);
+            let has = format!("/etc/fstab has {spec} for /boot");
+            let text = format!("{has}, a name that the new disk may not have");
+            assert_eq!(noted(&v, "device_name"), [text]);
+        }
         // An LV's name is the same everywhere: `rlvm` has root= by it.
         let mut f = rlvm();
         for root in ["/dev/rl_rocky10-lvm/root", &by_id("rl_rocky10--lvm-root")] {
@@ -1712,49 +1864,167 @@ mod tests {
         refused(&f, &[], "luks", "dm-name-old-x at /mnt/x is most likely");
     }
 
+    // ---- the lines of fstab
+
+    #[test]
+    fn the_layout_has_the_lines_and_swaps_as_they_were() {
+        // autorewritten
+        let mut f = deb();
+        here(&mut f.fstab)[1].freq = 1;
+        let mut file = here(&mut f.swaps)[0].clone();
+        (file.path, file.kind) = ("/swapfile".into(), "file".into());
+        here(&mut f.swaps).push(file);
+        let v = made(&f, &[]);
+        let line = |i| at(&v, &format!("/storage/fstab/{i}")).compact();
+        let boot = format!(
+            r#"{{"spec":"UUID={BOOT}","file":"/boot","type":"ext4","options":"defaults","freq":1,"passno":2,"resolves_to":"vda1"}}"#
+        );
+        assert_eq!(line(1), boot);
+        let cdrom = r#"{"spec":"/dev/sr0","file":"/media/cdrom0","type":"udf,iso9660","options":"user,noauto","freq":0,"passno":0,"resolves_to":null}"#;
+        assert_eq!(line(3), cdrom);
+        let swaps =
+            r#"[{"file":"/dev/vda2","type":"partition"},{"file":"/swapfile","type":"file"}]"#;
+        assert_eq!(at(&v, "/storage/swaps").compact(), swaps);
+        let mounts = r#"[{"source":"/dev/vda3","device":"vda3","target":"/","fstype":"ext4","options":"rw,relatime,errors=remount-ro"},{"source":"/dev/vda1","device":"vda1","target":"/boot","fstype":"ext4","options":"rw,relatime"}]"#;
+        assert_eq!(at(&v, "/storage/mounts").compact(), mounts);
+        assert_eq!(from(&v, "/storage/fstab/1/resolves_to"), "file");
+        assert_eq!(from(&v, "/storage/fstab/3/resolves_to"), "nothing");
+        assert_eq!(from(&v, "/storage/mounts/1"), "log");
+        assert_eq!(source(&v, "/storage/mounts/1"), "mount in Mondo's log");
+        assert_eq!(source(&v, "/storage/fstab/1/resolves_to"), "/etc/fstab");
+    }
+
+    /// `load` would take the first of two, the kernel takes the last.
+    #[test]
+    fn a_btrfs_gets_the_subvolume_that_the_kernel_takes() {
+        // autorewritten
+        for (options, want, twice) in [
+            ("rw,subvol=@old,subvol=@rootfs", "rw,subvol=@rootfs", true),
+            ("rw,subvol=./@rootfs", "rw,subvol=@rootfs", false),
+            ("rw,subvol=@rootfs", "rw,subvol=@rootfs", false),
+        ] {
+            let f = on_btrfs(&[("/", options, ON_ROOTFS.2)]);
+            let v = made(&f, &[]);
+            let i = v.arr_at(&["storage", "fstab"]).len() - 1;
+            let path = format!("/storage/fstab/{i}/options");
+            assert_eq!(at(&v, &path).as_str(), Some(want));
+            let text = format!(
+                "/etc/fstab names more than one subvolume for / (`{options}`): the kernel takes \
+                 the last one, and so does the restore"
+            );
+            let want = if twice { vec![text] } else { vec![] };
+            assert_eq!(noted(&v, "fstab_twice"), want);
+        }
+    }
+
     #[test]
     fn a_line_nothing_answers_is_a_refusal_an_open_point_or_a_note() {
-        let lost = "UUID=99999999-2222-3333-4444-555555555555";
-        let mut f = deb();
-        line(&mut f, &format!("{lost} /mnt/usb ext4 noauto"));
+        // autorewritten
+        let mut f = with_lines(deb(), &format!("{LOST} /mnt/usb ext4 noauto"));
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features"]);
-        assert!(notes(&v).contains(&"mount_missing"));
+        let names = format!("/etc/fstab names {LOST} for /mnt/usb");
+        let text = format!("{names}, which isn't in the backup");
+        assert_eq!(noted(&v, "mount_missing"), [&*text]);
+        f.excluded = vec![
+            (format!("{LOST}0"), "another".into()),
+            (LOST.into(), "no such device".into()),
+        ];
+        let left = format!("Mondo left {LOST} out: no such device");
+        let v = made(&f, &[]);
+        assert_eq!(noted(&v, "mount_missing"), [format!("{text}.  {left}")]);
 
-        f.excluded = vec![(lost.into(), "no such device".into())];
         here(&mut f.fstab)[5].options = "defaults".into();
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features", "mount_missing"]);
-        let what = v.arr_at(&["mondo", "open"]).iter();
-        let mut missing = what.filter(|o| o.get_str("code") == Some("mount_missing"));
-        let why = missing.next().unwrap().get_str("why").unwrap();
-        assert!(why.contains("no such device"), "{why}");
+        let head = r#"left_out, file, /etc/fstab ["/storage/fstab/5/resolves_to"] []"#;
+        let want = [
+            &format!("start, {head}"),
+            &format!("{names}, which the new system won't have"),
+            &format!("the backup doesn't have it.  {left}"),
+            "the restored system waits for it at boot, and may stop there",
+        ];
+        assert_eq!(point(&v, "mount_missing"), want);
 
         // With files it would be the file system above that gets them.
         below(&mut f, "mnt/usb", 1);
-        refused(&f, &[], "reference", "no such device");
+        let text = format!(
+            "/etc/fstab, line 6, names {LOST} for /mnt/usb, which nothing in the backup has.  {left}"
+        );
+        refused_with(&f, "reference", &text);
         here(&mut f.fstab)[5].options = "defaults,nofail".into();
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features", "mount_missing"]);
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let missing = all.find(|o| o.get_str("code") == Some("mount_missing"));
-        assert_eq!(missing.unwrap().get_str("level"), Some("loss"));
-        assert!(at(&v, "/storage/fstab/5/resolves_to").is_null());
-        let text = missing.unwrap().get_str("why").unwrap();
-        assert!(
-            text.ends_with(
-                "Mondo left UUID=99999999-2222-3333-4444-555555555555 out: no such device"
+        assert_eq!(resolved(&v, 5), None);
+        let want = [
+            &format!("loss, {head}"),
+            &format!(
+                "{names}, which no record has: it isn't made, and the line stays and does nothing \
+                 until such a disk is there"
             ),
-            "{text}"
-        );
+            &format!(
+                "by Mondo's log nothing was mounted there, but the backup has files from there.  \
+                 {left}"
+            ),
+            "what is on that disk isn't in this backup.  The files that the backup has from there \
+             go into the file system above, where the log says they were",
+        ];
+        assert_eq!(point(&v, "mount_missing"), want);
 
         let mut f = deb();
-        here(&mut f.fstab)[1].spec = lost.into();
+        here(&mut f.fstab)[1].spec = LOST.into();
         here(&mut f.mountlist).remove(1);
         refused(&f, &[], "reference", "line 2, names UUID=99999999");
+        // `/` must be a device's.
+        for root in ["", "tmpfs / ext4 defaults"] {
+            let mut f = with_lines(deb(), root);
+            here(&mut f.fstab).remove(0);
+            let text = "/etc/fstab has no line for / that names a device of the backup";
+            refused_with(&f, "reference", text);
+        }
+    }
+
+    /// Of a line that isn't used the layout has no place to name, and those after it move up.
+    #[test]
+    fn a_point_names_the_lines_place_in_the_layout() {
+        let lost = format!("{LOST} /x ext4 defaults");
+        let f = with_lines(deb(), &format!("/dev/vda1 /boot ext4 rw; {lost}; {lost}"));
+        let v = made(&f, &[]);
+        let paths = |p: &[String; 4]| p[0].split_once("fstab ").unwrap().1.to_string();
+        let all: Vec<String> = points(&v, "mount_missing").iter().map(paths).collect();
+        assert_eq!(all, [r#"["/storage/fstab/5/resolves_to"] []"#, "[] []"]);
+        assert_eq!(v.arr_at(&["storage", "fstab"]).len(), 6);
+    }
+
+    /// The line can mean a swap that has got another UUID.
+    #[test]
+    fn a_swap_that_no_line_names_is_told_of_with_one_that_is_missing() {
+        // autorewritten
         let mut f = deb();
-        here(&mut f.fstab).remove(0);
-        refused(&f, &[], "reference", "no line for /");
+        here(&mut f.fstab)[2].spec = LOST.into();
+        // `/boot` has no line then either, but is no swap.
+        here(&mut f.fstab).remove(1);
+        let what = format!("/etc/fstab names {LOST} for none, which the new system won't have");
+        let [head, told, ..] = point(&made(&f, &[]), "mount_missing");
+        assert_eq!(told, format!("{what}.  The swap on vda2 has {SWAP}"));
+        let paths =
+            r#"["/storage/fstab/1/resolves_to","/storage/disks/0/partitions/1/content/uuid"]"#;
+        assert!(head.contains(paths), "{head}");
+        // Not one that Mondo's copy of fstab names.
+        f.fstab_copy = deb().fstab;
+        assert_eq!(point(&made(&f, &[]), "mount_missing")[1], what);
+        // Nor for a line that is no swap's.
+        here(&mut f.fstab)[1].fstype = "ext4".into();
+        f.fstab_copy = Found::Absent;
+        assert_eq!(point(&made(&f, &[]), "mount_missing")[1], what);
+        let mut f = rlvm();
+        here(&mut f.fstab)[2].spec = LOST.into();
+        let [head, told, ..] = point(&made(&f, &[]), "mount_missing");
+        assert!(
+            told.contains(".  The swap on rl_rocky10-lvm/swap has b045d99f-"),
+            "{told}"
+        );
+        assert!(head.contains(r#","/storage/dm_devices/"#), "{head}");
     }
 
     /// The system starts without it.  But the files that are there can be its own,
@@ -1762,64 +2032,57 @@ mod tests {
     /// Mindi has left out.
     #[test]
     fn files_where_a_disk_is_missing_go_above_only_if_the_log_says_that_they_were_there() {
-        let lost = "UUID=99999999-2222-3333-4444-555555555555";
+        // autorewritten
         let with = |options: &str| {
-            let mut f = deb();
-            line(&mut f, &format!("{lost} /data ext4 {options}"));
+            let mut f = with_lines(deb(), &format!("{LOST} /data ext4 {options}"));
             below(&mut f, "data", 5000);
+            mount(&mut f, "tmpfs /data/below tmpfs rw");
             f
         };
         for options in ["nofail", "noauto", "defaults,noauto,user"] {
-            assert_eq!(
-                open(&made(&with(options), &[])),
-                ["ext_features", "mount_missing"]
-            );
+            let v = made(&with(options), &[]);
+            assert_eq!(open(&v), ["ext_features", "mount_missing"]);
         }
-        refused(&with("defaults"), &[], "reference", "line 6, names");
+        let names =
+            format!("/etc/fstab, line 6, names {LOST} for /data, which nothing in the backup has");
+        let why = |f: &Facts, why: &str| refused_with(f, "reference", &format!("{names}{why}"));
+        why(&with("defaults"), "");
 
         // Something was, or can have been.
-        for m in [
-            "/dev/mapper/secret /data ext4 rw",
-            "systemd-1 /data autofs rw",
-        ] {
-            let mut f = with("nofail");
-            mount(&mut f, m);
-            let s = stopped(&f, &[]);
-            assert!(
-                ["reference", "luks"].contains(&s.why.code),
-                "{}",
-                s.why.text
-            );
-        }
+        let mut f = with("nofail");
+        mount(&mut f, "/dev/mapper/secret /data ext4 rw");
+        let s = stopped(&f, &[]);
+        assert!(
+            ["reference", "luks"].contains(&s.why.code),
+            "{}",
+            s.why.text
+        );
         let mut f = with("nofail");
         mount(&mut f, "systemd-1 /data autofs rw");
-        refused(&f, &[], "reference", ", though systemd-1 was there");
-        let no_list = "without the log's list of mounts it can't be told what they were on";
-        refused(&no_log(with("nofail")), &[], "reference", no_list);
+        why(&f, ", though systemd-1 was there");
+        let mut f = with("nofail");
+        free(&mut f, "tmpfs", "/data", 1000, 10, 990);
+        why(&f, ", though tmpfs was there");
+        let no_list = ".  The backup has files from there, and without the log's list of mounts \
+                       it can't be told what they were on";
+        why(&no_log(with("nofail")), no_list);
         // Half a list is none.
         let mut f = with("nofail");
         here(&mut f.mounts).retain(|m| m.target != "/");
-        refused(&f, &[], "reference", no_list);
+        why(&f, no_list);
 
         // The system's own directories must come back whatever fstab says.
-        let mut f = deb();
-        line(&mut f, &format!("{lost} /var ext4 nofail"));
+        let f = with_lines(deb(), &format!("{LOST} /var ext4 nofail"));
         refused(&f, &[], "reference", "for /var, which nothing");
     }
 
     #[test]
     fn what_is_on_no_disk_is_no_concern() {
-        let mut f = deb();
-        for l in [
-            "server:/x /net nfs defaults",
-            "tmpfs /tmp tmpfs defaults",
-            "/srv/a /srv/b none bind",
-            "proc /proc proc defaults",
-            "/swapfile none swap sw",
-            "/dev/zram0 none swap defaults",
-        ] {
-            line(&mut f, l);
-        }
+        // autorewritten
+        let lines = "server:/x /net nfs defaults; tmpfs /tmp tmpfs defaults; \
+                     /srv/a /srv/b none bind; proc /proc proc defaults; \
+                     /swapfile none swap sw; /dev/zram0 none swap defaults";
+        let mut f = with_lines(deb(), lines);
         // Whether that swap file was in use only the log says.
         assert_eq!(open(&made(&f, &[])), ["ext_features", "not_known"]);
         let mut file = here(&mut f.swaps)[0].clone();
@@ -1827,146 +2090,535 @@ mod tests {
         here(&mut f.swaps).push(file);
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features"]);
-        for i in 5..11 {
-            assert!(at(&v, &format!("/storage/fstab/{i}/resolves_to")).is_null());
+        assert_eq!((5..11).find_map(|i| resolved(&v, i)), None);
+        assert_eq!(noted(&v, "mount_missing"), [""; 0]);
+    }
+
+    /// `/dev/srv` is no optical drive, and `mdata` no array.
+    #[test]
+    fn a_group_can_have_any_name() {
+        // autorewritten
+        for vg in "srv fdata looper loop cdrom zram0 mdata mpath1 via_x".split(' ') {
+            let mapped = format!("/dev/mapper/{vg}-home");
+            let link = by_id(&format!("{vg}-home"));
+            for dev in [&format!("/dev/{vg}/home"), &mapped, &link] {
+                let mut f = rlvm();
+                data_group(&mut f, vg, &["home"]);
+                row(&mut f, &format!("{mapped} /home xfs lvm {ID}"));
+                line(&mut f, &format!("{dev} /home xfs defaults"));
+                below(&mut f, "home", 5);
+                let v = made(&f, &[]);
+                let device = resolved(&v, 3);
+                assert!(device.is_some_and(|d| d.starts_with("dm-")), "{dev}");
+                // Mounted by hand it is reported.
+                here(&mut f.fstab).pop();
+                here(&mut f.mountlist).pop();
+                row(&mut f, &format!("/dev/{vg}/home /home xfs lvm {ID}"));
+                let codes = ["not_known", "not_mounted", "xfs_features"];
+                assert_eq!(open(&made(&f, &[])), codes, "{dev}");
+            }
         }
     }
+
+    #[test]
+    fn an_empty_partition_is_mounted_by_nothing() {
+        // autorewritten
+        let mut f = ubuefi();
+        let part = ["3 33552384 34 Microsoft basic data"];
+        let mut part = disk("/dev/vda", 0, TableKind::Gpt, "", &part).parts;
+        vda(&mut f).parts.append(&mut part);
+        line(&mut f, "/dev/vda3 /mnt/win ntfs3 defaults");
+        row(&mut f, "/dev/vda3 /mnt/win ntfs3 17");
+        let v = made(&f, &[]);
+        assert_eq!(resolved(&v, 3), None);
+        let codes = "efi_entry empty_partition ext_features mount_missing";
+        assert_eq!(open(&v).join(" "), codes);
+    }
+
+    // ---- disks and groups that aren't made
+
+    /// Then the line's own point would say it twice.
+    #[test]
+    fn what_is_on_a_disk_left_out_is_covered_by_that() {
+        // autorewritten
+        let gone = "What was on it isn't in this backup.  With vdb.use=yes it is made, empty";
+        let waits = |its: &str| {
+            format!(
+                "the restored system waits for it at boot, and may stop there: put nofail into \
+                 {its} in /etc/fstab before the first start.  {gone}"
+            )
+        };
+        let (one, each) = (waits("its line"), waits("each of its lines"));
+        let swap = format!("UUID={ID2} none swap sw");
+        let two = format!("{swap}; /dev/vdb2 /srv ext4 rw");
+        for (lines, n, level, risk) in [
+            ("", 0, "loss", gone),
+            ("/dev/vdb1 none swap sw,nofail", 1, "loss", gone),
+            ("/dev/vdb2 /srv ext4 noauto", 1, "loss", gone),
+            ("/dev/vdb1 none swap sw", 1, "start", &*one),
+            (&swap, 1, "start", &one),
+            (&swap.replace("UUID", "LABEL"), 1, "start", &one),
+            (&two, 2, "start", &each),
+        ] {
+            let mut f = with_lines(deb(), lines);
+            row(&mut f, &format!("/dev/vdb1 swap swap 1000 {ID2}"));
+            row(&mut f, &format!("/dev/vdb2 /srv ext4 1048576 {ID}"));
+            vdb(&mut f, &["1 2048 2000 82", "2 4096 2097152 83"]);
+            let v = made(&f, &[]);
+            assert_eq!(open(&v), ["disk_left_out", "ext_features"], "{lines}");
+            let paths = (5..5 + n).map(|i| format!(r#""/storage/fstab/{i}/resolves_to""#));
+            let paths = paths.collect::<Vec<_>>().join(",");
+            let [head, _, why, told] = point(&v, "disk_left_out");
+            let from = "left_out, record, mountlist.txt";
+            let want = format!(r#"{level}, {from} [{paths}] ["vdb.use=yes"]"#);
+            assert_eq!(head, want);
+            assert_eq!(why, "nothing on it is in the backup");
+            assert_eq!(told, risk);
+        }
+    }
+
+    #[test]
+    fn a_group_without_disks_is_left_out_with_its_lines() {
+        // autorewritten
+        let lines = format!("/dev/old/x /mnt/x xfs defaults; {LOST} /mnt/y xfs defaults");
+        let mut f = with_lines(rlvm(), &lines);
+        row(&mut f, "/dev/mapper/old-x /mnt/x xfs lvm");
+        let v = made(&f, &[]);
+        let [head, what, _, risk] = point(&v, "disk_left_out");
+        let paths = r#"mountlist.txt ["/storage/fstab/3/resolves_to"] []"#;
+        assert_eq!(head, format!("start, left_out, record, {paths}"));
+        assert_eq!(what, "the volume group old isn't made");
+        let end = "first start.  What was on it isn't in this backup";
+        assert!(risk.ends_with(end), "{risk}");
+        // The other line is of no such group.
+        assert!(point(&v, "mount_missing")[1].contains("/mnt/y"));
+    }
+
+    // ---- fstab against the other records
 
     /// Mondo keeps a copy of fstab: the only thing to hold most of it against.
     #[test]
     fn fstab_is_held_against_mondos_copy() {
+        // autorewritten
         let mut f = deb();
         f.fstab_copy = f.fstab.clone();
         assert_eq!(open(&made(&f, &[])), ["ext_features"]);
-        here(&mut f.fstab)[1].options = "noauto".into();
-        here(&mut f.fstab_copy).pop();
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features", "fstab_differs"]);
-        let mut all = v.arr_at(&["mondo", "open"]).iter();
-        let o = all.find(|o| o.get_str("code") == Some("fstab_differs"));
-        let what = o.unwrap().get_str("what").unwrap();
         let line = |options: &str| format!("`UUID={BOOT} /boot ext4 {options} 0 2` (vda1)");
-        let both = [line("noauto"), line("defaults")];
-        assert!(both.iter().all(|l| what.contains(l)), "{what}");
-        assert_eq!(
-            o.unwrap().at(&["paths", "0"]),
-            Some(&"/storage/fstab".into())
-        );
-    }
-
-    #[test]
-    fn root_must_be_there_and_be_the_same_everywhere() {
+        let differs = |f: &Facts, how: &str| {
+            let v = made(f, &[]);
+            assert_eq!(open(&v), ["ext_features", "fstab_differs"]);
+            let want = [
+                r#"start, guess, file, /etc/fstab ["/storage/fstab"] []"#,
+                &format!(
+                    "/etc/fstab isn't as Mondo's own copy of it: {how}.  The one in the backup is \
+                     used"
+                ),
+                "one of the two is damaged, or it was changed during the backup",
+                "the restored system may not mount what it needs, and not start.  Look at \
+                 /etc/fstab after the restore, before the first start",
+            ];
+            assert_eq!(point(&v, "fstab_differs"), want);
+            assert_eq!(from(&v, "/storage/fstab"), "file");
+        };
+        let cdrom = "`/dev/sr1 /media/cdrom1 udf,iso9660 user,noauto 0 0`";
+        here(&mut f.fstab)[1].options = "noauto".into();
+        let (own, old) = (line("noauto"), line("defaults"));
+        let old = format!("only the copy has {old}");
+        differs(&f, &format!("only the backup has {own}; {old}"));
+        here(&mut f.fstab_copy).pop();
+        differs(&f, &format!("only the backup has {own}, {cdrom}; {old}"));
+        // One that is there twice, against once.
         let mut f = deb();
-        f.cmdline = Found::Here(cmdline("root=/dev/vda9"));
-        refused(
-            &f,
-            &[],
-            "reference",
-            "root=/dev/vda9 in the kernel command line",
-        );
-        f.cmdline = Found::Here(cmdline(&format!("root=UUID={BOOT}")));
-        refused(&f, &[], "records_disagree", "the device of / is vda3");
-        // What GRUB or the shell fills in isn't known here.
-        f.cmdline = Found::Here(cmdline("root=$root"));
-        assert_eq!(open(&made(&f, &[])), ["ext_features", "running_kernel"]);
-    }
-
-    #[test]
-    fn dracut_must_be_told_of_the_roots_volume() {
+        f.fstab_copy = f.fstab.clone();
+        let last = here(&mut f.fstab)[4].clone();
+        here(&mut f.fstab).push(last);
+        differs(&f, &format!("only the backup has {cdrom}"));
+        std::mem::swap(&mut f.fstab, &mut f.fstab_copy);
+        differs(&f, &format!("only the copy has {cdrom}"));
+        here(&mut f.fstab_copy).pop();
+        here(&mut f.fstab_copy).swap(0, 1);
+        differs(&f, "the lines are in another order");
+        // A volume is called by its group and name.
         let mut f = rlvm();
-        let words = format!("root={LV_ROOT} rd.lvm.lv=rl_rocky10-lvm/swap");
-        f.kernel_cmdline = Found::Here(cmdline(&words));
-        refused(&f, &[], "reference", "none for rl_rocky10-lvm/root");
-        f.kernel_cmdline =
-            Found::Here(cmdline(&format!("root={LV_ROOT} rd.lvm.vg=rl_rocky10-lvm")));
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
-        // Without any it finds all by itself.
-        f.kernel_cmdline = Found::Here(cmdline(&format!("root={LV_ROOT} ro")));
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
-        let more = format!("root={LV_ROOT} rd.lvm.lv=rl_rocky10-lvm/root rd.lvm.lv=old/x");
-        f.kernel_cmdline = Found::Here(cmdline(&more));
-        assert!(notes(&made(&f, &[])).contains(&"not_found"));
+        f.fstab_copy = f.fstab.clone();
+        here(&mut f.fstab).swap(0, 1);
+        here(&mut f.fstab)[1].passno = 1;
+        let what = point(&made(&f, &[]), "fstab_differs")[1].clone();
+        let own = format!("backup has `UUID={XROOT} / xfs defaults 0 1` (rl_rocky10-lvm/root);");
+        assert!(what.contains(&own), "{what}");
     }
 
     #[test]
-    fn resume_and_grubs_uuids_are_only_told_of() {
+    fn fstab_and_the_mountlist_must_agree() {
+        // autorewritten
         let mut f = deb();
-        assert!(!notes(&made(&f, &[])).contains(&"not_found"));
-        let lost = "UUID=99999999-2222-3333-4444-555555555555";
-        f.resume = shell(&[("RESUME", lost)]);
-        let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features"]);
-        let all = v.arr_at(&["mondo", "notes"]);
-        let note = all
-            .iter()
-            .find(|n| n.get_str("code") == Some("not_found"))
-            .unwrap();
-        assert!(note.get_str("text").unwrap().contains("conf.d/resume"));
-        for none in ["none", "auto", "", "/swapfile"] {
-            f.resume = shell(&[("RESUME", none)]);
-            assert!(!notes(&made(&f, &[])).contains(&"not_found"), "{none}");
+        here(&mut f.fstab)[1].fstype = "xfs".into();
+        let text = "the file system at /boot is ext4 by mountlist.txt, but xfs by /etc/fstab";
+        refused_with(&f, "records_disagree", text);
+        let other = with_lines(deb(), "/dev/vda1 /x xfs nofail");
+        refused_with(&other, "records_disagree", &text.replace("/boot", "/x"));
+        for right in ["auto", "ext4", "vfat,ext4"] {
+            here(&mut f.fstab)[1].fstype = right.into();
+            assert_eq!(open(&made(&f, &[])), ["ext_features"], "{right}");
         }
+        let mut f = rlvm();
+        here(&mut f.fstab)[0].spec = "/dev/vda2".into();
+        let text = "the device of / is rl_rocky10-lvm/root by mountlist.txt, but vda2 by \
+                    /etc/fstab";
+        refused_with(&f, "records_disagree", text);
     }
 
     #[test]
     fn a_line_twice_is_used_once() {
-        let mut f = deb();
-        line(&mut f, "/dev/vda1 /boot ext4 defaults 2");
+        // autorewritten
+        let f = with_lines(deb(), "/dev/vda1 /boot ext4 defaults 2");
         let v = made(&f, &[]);
         assert_eq!(v.arr_at(&["storage", "fstab"]).len(), 5);
-        assert!(notes(&v).contains(&"fstab_twice"));
+        let text = |n| format!("/etc/fstab has /boot twice; line {n} isn't used for the restore");
+        assert_eq!(noted(&v, "fstab_twice"), [text(6)]);
+        // Two that are no device's are the same too, and what has no place is never twice.
+        let lines = "tmpfs /x tmpfs rw; none /x tmpfs rw; none none swap rw";
+        let f = with_lines(deb(), lines);
+        let x = text(7).replace("/boot", "/x");
+        assert_eq!(noted(&made(&f, &[]), "fstab_twice"), [x]);
 
         // Two devices at one place: `mount` says which.
-        let two = |f: &mut Facts| {
-            let id = "11111111-2222-3333-4444-555555555555";
-            row(f, &format!("/dev/vdb1 /boot ext4 1048576 {id}"));
-            line(f, &format!("UUID={id} /boot ext4 defaults 2"));
-            here(&mut f.fdisk)[1] = disk(
-                "/dev/vdb",
-                12_884_901_888,
-                TableKind::Dos,
-                "11223344",
-                &["1 2048 2097152 83"],
-            );
-        };
-        let mut f = deb();
-        two(&mut f);
+        let mut f = with_lines(deb(), &format!("UUID={ID} /boot ext4 defaults 2"));
+        row(&mut f, &format!("/dev/vdb1 /boot ext4 1048576 {ID}"));
+        vdb(&mut f, &["1 2048 2097152 83"]);
         let v = made(&f, &[]);
-        assert_eq!(
-            at(&v, "/storage/fstab/1/resolves_to").as_str(),
-            Some("vda1")
-        );
+        assert_eq!(resolved(&v, 1), Some("vda1"));
+        assert_eq!(noted(&v, "fstab_twice"), [text(6)]);
         assert_eq!(v.arr_at(&["storage", "fstab"]).len(), 5);
         here(&mut f.mounts)[1].source = "/dev/vdb1".into();
         let v = made(&f, &[]);
-        assert_eq!(
-            at(&v, "/storage/fstab/4/resolves_to").as_str(),
-            Some("vdb1")
+        assert_eq!(resolved(&v, 4), Some("vdb1"));
+        assert_eq!(noted(&v, "fstab_twice"), [text(2)]);
+        // A third is held against the one that is kept.
+        let third = with_lines(f.clone(), "/dev/vdb1 /boot ext4 defaults 2");
+        let told = [text(2), text(7)];
+        assert_eq!(noted(&made(&third, &[]), "fstab_twice"), told);
+        let text = format!(
+            "the device of /boot is UUID={BOOT} by line 2 of /etc/fstab, but UUID={ID} by line 6 \
+             of /etc/fstab"
         );
+        for other in ["/dev/vda3", "/dev/vdz1"] {
+            here(&mut f.mounts)[1].source = other.into();
+            refused_with(&f, "records_disagree", &text);
+        }
         f.mounts = Found::Absent;
-        refused(&f, &[], "records_disagree", "line 2 of /etc/fstab");
+        refused_with(&f, "records_disagree", &text);
+    }
+
+    /// Its files would go into the file system above it.
+    #[test]
+    fn the_esp_must_be_in_fstab() {
+        // autorewritten
+        let mut f = ubuefi();
+        here(&mut f.fstab).remove(1);
+        let text = "the EFI system partition /boot/efi isn't in /etc/fstab; its files are in the \
+                    backup, but its UUID isn't recorded";
+        refused_with(&f, "esp", text);
+        // Nor is it with a line that is something else's.
+        refused_with(&with_lines(f, "tmpfs /boot/efi vfat rw"), "esp", text);
+        // With BIOS nothing starts from it.
+        let mut f = deb();
+        f.esps = ubuefi().esps;
+        assert_eq!(open(&made(&f, &[])), ["ext_features"]);
+    }
+
+    /// `load` makes it with its log on itself, and doesn't change fstab.
+    #[test]
+    fn an_empty_disk_whose_log_was_elsewhere_does_not_mount() {
+        // autorewritten
+        let way = "take that option out of /etc/fstab before the first start";
+        for option in ["logdev", "rtdev", "journal_path"].map(|o| format!("{o}=/dev/vdc1")) {
+            let what = format!(
+                "/srv is made with its log and its data on vdb1 alone, but /etc/fstab has it with \
+                 {option}"
+            );
+            let mut f = deb();
+            data_disk(&mut f, "/srv", "ext4");
+            let mut with = |options: String| {
+                here(&mut f.fstab)[5].options = options;
+                // Left out, as it is by itself, that is all there is to say.
+                let v = made(&f, &[]);
+                assert!(!open(&v).contains(&"mount_missing"));
+                assert!(!notes(&v).contains(&"mount_missing"));
+                made(&f, &["vdb.use=yes"])
+            };
+            let v = with(format!("noatime,{option}"));
+            let want = [
+                r#"start, left_out, file, /etc/fstab ["/storage/fstab/5/options"] []"#,
+                &what,
+                "`bko-mondo layout` can't make a file system on two devices yet",
+                &format!("the restored system can't mount it at boot, and may stop there: {way}"),
+            ];
+            assert_eq!(point(&v, "mount_missing"), want);
+            let v = with(format!("noatime,{option},noauto"));
+            assert!(!open(&v).contains(&"mount_missing"));
+            let text = format!("{what}, and so it doesn't mount: {way}");
+            assert_eq!(noted(&v, "mount_missing"), [text]);
+        }
+    }
+
+    // ---- the command lines
+
+    #[test]
+    fn root_must_be_there_and_be_the_same_everywhere() {
+        // autorewritten
+        let mut f = booted(deb(), "root=/dev/vda9");
+        f.excluded = vec![("/dev/vda9".into(), "too small".into())];
+        let text = "root=/dev/vda9 in the kernel command line names what nothing in the backup \
+                    has.  Mondo left /dev/vda9 out: too small";
+        refused_with(&f, "reference", text);
+        let words = format!("root=UUID={ROOT} root=UUID={ROOT} root=UUID={BOOT}");
+        let text = "the device of / is vda3 by /etc/fstab, but vda1 by the kernel command line";
+        refused_with(&booted(deb(), &words), "records_disagree", text);
+        // What GRUB or the shell fills in isn't known here.
+        let f = booted(deb(), "root=$root");
+        assert_eq!(open(&made(&f, &[])), ["ext_features", "running_kernel"]);
+        // A name of the hardware is that of whatever was there.
+        let f = booted(deb(), "root=/dev/disk/by-path/pci-1-part3");
+        let what = "the kernel command line has root=/dev/disk/by-path/pci-1-part3";
+        assert_eq!(point(&made(&f, &[]), "hardware_name")[1], what);
+    }
+
+    /// The last row won, and `root=` was then the device of nothing.
+    #[test]
+    fn a_root_that_is_mounted_twice_is_still_the_root() {
+        let mut f = deb();
+        row(&mut f, &format!("/dev/vda3 /srv/all ext4 13775872 {ROOT}"));
+        mount(&mut f, "/dev/vda3 /srv/all ext4 rw");
+        below(&mut f, "srv/all", 9);
+        let f = booted(f, &format!("root=UUID={ROOT}"));
+        made(&f, &[]);
+        let text = "the device of / is vda3 by /etc/fstab";
+        refused(&booted(f, "root=/dev/vda1"), &[], "records_disagree", text);
+    }
+
+    #[test]
+    fn dracut_must_be_told_of_the_roots_volume() {
+        // autorewritten
+        let mut f = rlvm();
+        // The first of the command lines names none, which says nothing of the other.
+        here(&mut f.cmdline).retain(|(k, _)| !k.starts_with("rd.lvm"));
+        for (words, fine) in [
+            ("rd.lvm.lv=rl_rocky10-lvm/swap", false),
+            ("rd.lvm.vg=old", false),
+            ("rd.lvm.lv=rl_rocky10-lvm", false),
+            ("rd.lvm.vg=rl_rocky10-lvm/root", false),
+            ("rd.lvm.lv=", false),
+            ("rd.lvm.vg=rl_rocky10-lvm", true),
+            ("rd.lvm.lv=old/x rd.lvm.lv=rl_rocky10-lvm/root", true),
+            ("rd.lvm.lv=old/x rd.lvm.vg=rl_rocky10-lvm", true),
+            // Without any it finds all by itself.
+            ("ro", true),
+            ("rd.lvm.lv rd.lvm.conf=0", true),
+        ] {
+            f.kernel_cmdline = Found::Here(cmdline(&format!("root={LV_ROOT} {words}")));
+            if fine {
+                let v = made(&f, &[]);
+                assert_eq!(open(&v), ["xfs_features"], "{words}");
+                assert_eq!(notes(&v).contains(&"not_found"), words.contains("old/x"));
+            } else {
+                let text = "/etc/kernel/cmdline has rd.lvm.lv= or rd.lvm.vg=, but none for \
+                            rl_rocky10-lvm/root, which is /";
+                refused_with(&f, "reference", text);
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_system_starts_without_is_only_told_of() {
+        // autorewritten
+        let mut f = deb();
+        assert_eq!(noted(&made(&f, &[]), "not_found"), [""; 0]);
+        for fine in ["none", "auto", "", "/swapfile", "/dev/vda2"] {
+            f.resume = shell(&[("RESUME", fine)]);
+            assert_eq!(noted(&made(&f, &[]), "not_found"), [""; 0], "{fine}");
+        }
+        f.resume = shell(&[("RESUME", LOST)]);
+        let words = format!(
+            "root=UUID={ROOT} resume=/dev/vda9 resume=/var/swap resume=none resume=UUID={SWAP} \
+             resume={LOST} resume=/dev/disk/by-id/x rd.lvm.vg=old rd.lvm.lv=old/x"
+        );
+        let mut f = booted(f, &words);
+        for g in f.grub_cfg.values_mut() {
+            here(g).fs_uuids.insert("dead-beef".into());
+        }
+        let v = made(&f, &[]);
+        let want = format!(
+            "named, but nothing in the backup has it: rd.lvm.lv=old/x in the kernel command line, \
+             rd.lvm.vg=old in the kernel command line, resume=/dev/disk/by-id/x in the kernel \
+             command line, resume=/dev/vda9 in the kernel command line, resume={LOST} in \
+             /etc/initramfs-tools/conf.d/resume, resume={LOST} in the kernel command line, \
+             resume=none in the kernel command line, the UUID dead-beef in /boot/grub/grub.cfg"
+        );
+        assert_eq!(noted(&v, "not_found"), [want]);
+    }
+
+    /// After so many the search stops too: of 4000 names each would cost one.
+    #[test]
+    fn a_menu_full_of_names_is_not_listed_whole() {
+        // autorewritten
+        let first = "resume=UUID=x0000 in ";
+        for (key, n, grub, more, first) in [
+            ("resume", 100, 0, false, first),
+            ("resume", 101, 0, true, first),
+            // GRUB's come after these.
+            ("resume", 100, 1, true, first),
+            ("", 0, 100, false, "the UUID y0000 in "),
+            ("", 0, 101, true, "the UUID y0000 in "),
+            // The words come from the last to the first here.
+            ("resume", 4000, 0, true, "resume=UUID=x3899 in "),
+            // These cost nothing, and the first by name are listed.
+            ("rd.lvm.vg", 4000, 0, true, "rd.lvm.vg=UUID=x0000 in "),
+        ] {
+            let words = (0..n).rev().map(|i| format!("{key}=UUID=x{i:04}"));
+            let mut f = booted(deb(), &words.collect::<Vec<_>>().join(" "));
+            for g in f.grub_cfg.values_mut() {
+                here(g).fs_uuids = (0..grub).map(|i| format!("y{i:04}")).collect();
+            }
+            let v = made(&f, &[]);
+            let (_, list) = noted(&v, "not_found")[0].split_once("has it: ").unwrap();
+            assert!(list.starts_with(first), "{list}");
+            assert_eq!(list.matches(" in ").count(), 100);
+            assert_eq!(list.ends_with(", and more"), more, "{n}, {grub}");
+        }
+    }
+
+    /// So many lines differ only where one is another system's.
+    #[test]
+    fn a_whole_other_fstab_is_not_listed_whole() {
+        // autorewritten
+        for (n, more) in [(100, false), (101, true)] {
+            let mut f = deb();
+            f.fstab_copy = f.fstab.clone();
+            for i in 0..n {
+                line(&mut f, &format!("UUID=x /x{i} ext4 noauto"));
+            }
+            let what = point(&made(&f, &[]), "fstab_differs")[1].clone();
+            assert_eq!(what.matches("`UUID=x").count(), 100);
+            assert_eq!(what.contains("`, and more.  The one in"), more, "{n}");
+        }
+    }
+
+    #[test]
+    fn lvms_own_list_of_devices_is_told_of() {
+        // autorewritten
+        let mut f = rlvm();
+        let text = "/etc/lvm/devices/system.devices names a physical volume by its device; on a \
+                    disk of another name LVM looks for it by its id";
+        assert_eq!(noted(&made(&f, &[]), "lvm_devices"), [text]);
+        let devices = std::mem::take(&mut f.lvm_devices);
+        assert_eq!(noted(&made(&f, &[]), "lvm_devices"), [""; 0]);
+        // Without LVM it is a leftover.
+        let mut f = deb();
+        f.lvm_devices = devices;
+        assert_eq!(noted(&made(&f, &[]), "lvm_devices"), [""; 0]);
+    }
+
+    // ---- what was mounted
+
+    /// With the device's number damaged, `/` seemed to be on `/boot`'s device.
+    #[test]
+    fn a_line_of_mount_against_df_is_told_of() {
+        // autorewritten
+        let devices = |v: &Value| -> Vec<String> {
+            let all = v.arr_at(&["storage", "mounts"]).iter();
+            all.map(|m| m.get_str("device").unwrap().into()).collect()
+        };
+        let mut f = deb();
+        let good = made(&f, &[]);
+        assert!(!open(&good).contains(&"not_known"));
+        here(&mut f.mounts)[0].source = "/dev/vda1".into();
+        for (df, by) in [(true, "`df` in Mondo's log"), (false, "mountlist.txt")] {
+            if !df {
+                f.df = Found::Absent;
+            }
+            let v = made(&f, &[]);
+            assert_eq!(devices(&v), devices(&good)[1..]);
+            let want = [
+                "differs, left_out, record, mount in Mondo's log [] []",
+                "not known: what was mounted at /",
+                &format!("`mount` in Mondo's log has vda1, but {by} has vda3"),
+                "one of these records is damaged.  The layout goes by mountlist.txt and \
+                 /etc/fstab, so compare what is above with what you know of the system",
+            ];
+            assert_eq!(points(&v, "not_known")[0], want);
+        }
+        // A btrfs's row has the place of its line, mounted or not.
+        let mut f = deb();
+        data_disk(&mut f, "/srv", "btrfs");
+        below(&mut f, "srv", 12);
+        mount(&mut f, "/dev/vda1 /srv ext4 rw");
+        assert_eq!(devices(&made(&f, &[])), ["vda3", "vda1", "vda1"]);
+        // Something mounted over another is there twice, and `df` has the last.  But the same
+        // line twice is one mount.
+        let mut f = deb();
+        for (options, n) in [("rw", 3), ("rw", 3), ("ro", 4)] {
+            mount(&mut f, &format!("/dev/vda1 / ext4 {options}"));
+            let v = made(&f, &[]);
+            assert!(!open(&v).contains(&"not_known"));
+            assert_eq!(devices(&v).len(), n);
+        }
+    }
+
+    /// `load` goes by the layout's mounts where a subvolume was mounted by hand, so that what
+    /// fstab alone has is there too.
+    #[test]
+    fn a_line_that_was_not_mounted_is_there_for_load_beside_one_by_hand() {
+        // autorewritten
+        let btrfs = |places: &[_]| {
+            let by_hand = ("/mnt/x", "", "subvolid=300,subvol=/@x");
+            on_btrfs(&[&[ON_ROOTFS, by_hand], places].concat())
+        };
+        let last = |f: &Facts| {
+            let v = made(f, &[]);
+            let all = v.arr_at(&["storage", "mounts"]);
+            let path = format!("/storage/mounts/{}", all.len() - 1);
+            assert_eq!((from(&v, &path), source(&v, &path)), ("file", "/etc/fstab"));
+            at(&v, &path).compact()
+        };
+        let mut f = btrfs(&[]);
+        data_disk(&mut f, "/srv", "ext4");
+        below(&mut f, "srv", 12);
+        let want = r#"{"source":"/dev/vdb1","device":"vdb1","target":"/srv","fstype":"ext4","options":"defaults,nofail"}"#;
+        assert_eq!(last(&f), want);
+        let mut f = btrfs(&[]);
+        here(&mut f.partitions).retain(|(name, _)| name != "vdb");
+        data_group(&mut f, "data", &["all"]);
+        row(&mut f, &format!("/dev/mapper/data-all /data ext4 lvm {ID}"));
+        line(&mut f, "/dev/data/all /data ext4 defaults 2");
+        below(&mut f, "data", 12);
+        let want = r#"{"source":"/dev/mapper/data-all","device":"dm-0","target":"/data","fstype":"ext4","options":"defaults"}"#;
+        assert_eq!(last(&f), want);
+        // The subvolume, as the kernel calls it.
+        let mut f = btrfs(&[("/srv", "subvol=@srv", "")]);
+        here(&mut f.df).retain(|d| d.target != "/srv");
+        let v = made(&f, &[]);
+        let root = |i| at(&v, &format!("/storage/mounts/{i}")).get_str("root");
+        let roots = [None, Some("/@rootfs"), Some("/@x"), Some("/@srv")];
+        assert_eq!([0, 1, 2, 3].map(root), roots);
     }
 
     #[test]
     fn a_mount_by_hand_with_files_is_told_of() {
+        // autorewritten
         let mut f = deb();
         below(&mut f, "mnt/work", 12);
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features", "not_mounted"]);
-        let point = |v: &Value| {
-            let mut all = v.arr_at(&["mondo", "open"]).iter();
-            let o = all.find(|o| o.get_str("code") == Some("not_mounted"));
-            let get = |k| o.unwrap().get_str(k).unwrap().to_string();
-            (get("what"), get("level"), get("risk"))
-        };
-        let (what, level, risk) = point(&v);
-        assert_eq!(
+        let what = "mounted, but not by /etc/fstab: /dev/vdb at /mnt/work";
+        let head = "stop, left_out, record, mountlist.txt and Mondo's log [] []";
+        let by_hand = [
+            head,
             what,
-            "mounted, but not by /etc/fstab: /dev/vdb at /mnt/work"
-        );
-        // There may be no room for them.
-        assert_eq!(level, "stop");
-        assert!(risk.ends_with("the restore stops halfway"), "{risk}");
+            "/etc/fstab has no line for it, but the backup has files of it",
+            &format!("its files go into the file system above it; {HALFWAY}"),
+        ];
+        assert_eq!(point(&v, "not_mounted"), by_hand);
         // The layout's mounts are those of its own devices.
         assert_eq!(v.arr_at(&["storage", "mounts"]).len(), 2);
         // `df` has it too.
@@ -1974,151 +2626,136 @@ mod tests {
         free(&mut f, "/dev/vdb", "/mnt/work", 1000, 10, 990);
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features", "not_known", "not_mounted"]);
-        assert_eq!(point(&v).0, what);
+        assert_eq!(point(&v, "not_mounted"), by_hand);
         assert_eq!(v.arr_at(&["storage", "mounts"]).len(), 0);
         // With neither nobody can say.
         f.df = Found::Absent;
-        let (what, level, _) = point(&made(&f, &[]));
-        assert!(
-            what.starts_with("not known: whether something was mounted"),
-            "{what}"
-        );
-        let (what, ..) = point(&made(&no_log(f.clone()), &[]));
-        let want = "not known: whether the machine had more disks, and whether something was";
-        assert!(what.starts_with(want), "{what}");
-        assert_eq!(level, "stop");
+        let unknown = |disks: &str| {
+            [
+                "stop, left_out, record, no record [] []".to_string(),
+                format!(
+                    "not known: {disks}whether something was mounted that /etc/fstab doesn't \
+                     have, by hand, from a ZFS pool or from an encrypted disk"
+                ),
+                "Mondo's log, which has it, is missing or can't be used".into(),
+                format!(
+                    "its files go into the file system above it, and aren't encrypted there; \
+                     {HALFWAY}"
+                ),
+            ]
+        };
+        assert_eq!(point(&made(&f, &[]), "not_mounted"), unknown(""));
+        f.fdisk = Found::Absent;
+        assert_eq!(point(&made(&f, &[]), "not_mounted"), unknown(""));
+        let more = unknown("whether the machine had more disks, and ");
+        assert_eq!(point(&made(&no_log(f), &[]), "not_mounted"), more);
 
         // A tag in the wrong case is none, to `mount` too.
         let mut f = deb();
         here(&mut f.fstab)[1].spec = format!("uuid={BOOT}");
-        assert_eq!(open(&made(&f, &[])), ["ext_features", "not_mounted"]);
-        // As the snap of Firefox does it: its files are the system's own.
+        let v = made(&f, &[]);
+        assert_eq!(open(&v), ["ext_features", "not_mounted"]);
+        assert_eq!(noted(&v, "swap_unused"), [""; 0]);
+    }
+
+    /// As the snap of Firefox does it: its files are the system's own.
+    #[test]
+    fn a_second_place_with_few_files_is_only_told_of() {
+        // autorewritten
         let mut f = ubuefi();
         let snap = "/var/snap/firefox/common/host-hunspell";
         mount(&mut f, &format!("/dev/vda2 {snap} ext4 ro,noexec"));
         below(&mut f, &snap[1..], 9);
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["efi_entry", "ext_features"]);
-        let mut all = v.arr_at(&["mondo", "notes"]).iter();
-        let n = all.find(|n| n.get_str("code") == Some("mounted_twice"));
-        let text = n.unwrap().get_str("text").unwrap();
-        assert!(
-            text.contains(&format!(": /dev/vda2 at {snap}.  ")),
-            "{text}"
+        let text = format!(
+            "mounted in a second place too: /dev/vda2 at {snap}.  What the backup has from there \
+             becomes files of their own"
         );
+        assert_eq!(noted(&v, "mounted_twice"), [text]);
         // But not if it is nowhere else.
         here(&mut f.mounts).retain(|m| m.target != "/");
         here(&mut f.df).retain(|d| d.target != "/");
         assert!(open(&made(&f, &[])).contains(&"not_mounted"));
-        let mut f = deb();
-        here(&mut f.fstab).retain(|l| l.fstype != "swap");
-        let v = made(&f, &[]);
-        assert!(notes(&v).contains(&"swap_unused"));
-        assert_eq!(open(&v), ["ext_features"]);
-    }
-
-    /// WHAT and RISK of V's points `not_mounted`.
-    fn not_mounted(v: &Value) -> Vec<(&str, &str)> {
-        let all = v.arr_at(&["mondo", "open"]).iter();
-        let all = all.filter(|o| o.get_str("code") == Some("not_mounted"));
-        let get = |o: &'_ Value, k| o.get_str(k).map(ToString::to_string);
-        assert!(
-            all.clone()
-                .all(|o| get(o, "level").as_deref() == Some("stop"))
-        );
-        all.map(|o| (o.get_str("what").unwrap(), o.get_str("risk").unwrap()))
-            .collect()
-    }
-
-    fn note<'a>(v: &'a Value, code: &str) -> Option<&'a str> {
-        let mut all = v.arr_at(&["mondo", "notes"]).iter();
-        let n = all.find(|n| n.get_str("code") == Some(code));
-        n.and_then(|n| n.get_str("text"))
     }
 
     /// `load` binds nothing, so what the backup has from the second place is
     /// written once more, into the file system above.
     #[test]
     fn a_second_place_with_much_in_it_can_fill_the_disk() {
-        type Change<'a> = &'a dyn Fn(&mut Facts);
-        let whole = "/dev/vdb1 at /export";
-        let bound = "/srv/a at /export";
-        let by_fstab = |f: &mut Facts| {
-            line(f, "/srv/a /export none defaults,bind");
-            mount(f, "/dev/vdb1 /export ext4 rw,relatime");
-        };
-        let by_hand = |f: &mut Facts| mount(f, "/dev/vdb1 /export ext4 rw,relatime");
-        for (how, shown) in [(&by_hand as Change<'_>, whole), (&by_fstab, bound)] {
-            for (files, bigs, stops) in [
-                (0, 0, None),
-                (1, 0, Some(false)),
-                (999, 0, Some(false)),
-                (1000, 0, Some(true)),
-                (500_000, 0, Some(true)),
+        // autorewritten
+        for (lines, shown) in [
+            ("", "/dev/vdb1 at /export"),
+            ("/srv/a /export none defaults,bind", "/srv/a at /export"),
+            ("/srv/a /export none rbind", "/srv/a at /export"),
+        ] {
+            for (files, big, stops) in [
+                (0, false, None),
+                (1, false, Some(false)),
+                (999, false, Some(false)),
+                (1000, false, Some(true)),
                 // Ten disks of virtual machines.
-                (10, 1, Some(true)),
+                (10, true, Some(true)),
             ] {
                 let mut f = deb();
-                data_disk(&mut f, "/srv");
+                data_disk(&mut f, "/srv", "ext4");
                 below(&mut f, "srv", 500_000);
                 mount(&mut f, "/dev/vdb1 /srv ext4 rw,relatime");
-                how(&mut f);
+                mount(&mut f, "/dev/vdb1 /export ext4 rw,relatime");
                 below(&mut f, "export", files);
-                if bigs > 0 {
-                    f.names.bigs.insert("export".into(), bigs);
+                if big {
+                    f.names.bigs.insert("export".into(), 1);
                 }
-                let v = made(&f, &[]);
-                let note = note(&v, "mounted_twice");
-                let got = not_mounted(&v);
-                match stops {
-                    Some(true) => {
-                        let what = format!("mounted in a second place too: {shown}");
-                        let risk = "those files go into the file system above it once more; if \
-                                    they don't fit there, the restore stops halfway";
-                        assert_eq!(got, [(what.as_str(), risk)], "{files}");
-                        assert_eq!(note, None);
-                    }
-                    Some(false) => {
-                        assert_eq!(got, []);
-                        let want = format!("mounted in a second place too: {shown}.  ");
-                        assert!(note.unwrap().starts_with(&want), "{note:?}");
-                    }
-                    None => assert_eq!((got, note), (vec![], None)),
-                }
+                let v = made(&with_lines(f, lines), &[]);
+                let what = format!("mounted in a second place too: {shown}");
+                let (point, note) = (points(&v, "not_mounted"), noted(&v, "mounted_twice"));
+                let want = [
+                    "stop, left_out, record, mountlist.txt and Mondo's log [] []",
+                    &what,
+                    "`load` doesn't mount it there, but the backup has many or big files from there",
+                    &format!("those files go into the file system above it once more; {HALFWAY}"),
+                ];
+                let want = (stops == Some(true)).then(|| want.map(String::from));
+                assert_eq!(point, Vec::from_iter(want), "{files}");
+                assert_eq!(note.len(), usize::from(stops == Some(false)));
+                assert!(note.iter().all(|n| n.starts_with(&format!("{what}.  "))));
             }
         }
         // A line for a bind mount that wasn't there: these files are its own.
-        let mut f = deb();
-        line(&mut f, "/srv/a /export none bind,noauto");
+        let mut f = with_lines(deb(), "/srv/a /export none bind,noauto");
+        mount(&mut f, "tmpfs /export/x tmpfs rw");
         below(&mut f, "export", 5000);
-        let v = made(&f, &[]);
-        assert_eq!((not_mounted(&v), note(&v, "mounted_twice")), (vec![], None));
+        assert_eq!(not_mounted(&f), []);
+        assert_eq!(noted(&made(&f, &[]), "mounted_twice"), [""; 0]);
         // Without the log's list nobody knows, and `df` leaves them out.
         f.mounts = Found::Absent;
-        assert_eq!(
-            not_mounted(&made(&f, &[]))[0].0,
-            "mounted in a second place too: /srv/a at /export"
-        );
+        let what = "mounted in a second place too: /srv/a at /export";
+        assert_eq!(not_mounted(&f)[0].0, what);
     }
 
-    /// `/dev/vdb1` with ext4 for F, at MOUNT by fstab.
-    fn data_disk(f: &mut Facts, mount: &str) {
-        row(f, &format!("/dev/vdb1 {mount} ext4 1048576 {ID}"));
-        line(f, &format!("/dev/vdb1 {mount} ext4 defaults,nofail 2"));
-        let table = TableKind::Dos;
-        let vdb = disk(
-            "/dev/vdb",
-            12_884_901_888,
-            table,
-            "11223344",
-            &["1 2048 2097152 83"],
-        );
-        here(&mut f.fdisk)[1] = vdb;
+    /// `twice` has more to say of it.
+    #[test]
+    fn a_second_place_of_the_esp_is_told_of_as_that() {
+        // autorewritten
+        let mut f = ubuefi();
+        for at in ["/boot/grub/esp", "/boot/grub/esp2"] {
+            mount(&mut f, &format!("/dev/vda1 {at} vfat rw"));
+            below(&mut f, &at[1..], 8);
+        }
+        let shim = "EFI/ubuntu/shimx64.efi";
+        keep(&mut f, &format!("boot/efi/{shim} boot/grub/esp/{shim}"));
+        let v = made(&f, &[]);
+        let one = |code| <[&str; 1]>::try_from(noted(&v, code)).unwrap()[0];
+        let text = twice::of_facts(&f)[0].text();
+        assert_eq!(one("esp_twice"), format!("/boot/grub/esp: {text}"));
+        let text = "mounted in a second place too: /dev/vda1 at /boot/grub/esp2.  ";
+        assert!(one("mounted_twice").starts_with(text));
     }
 
     /// `load` mounts no share, whether fstab has it or not.
     #[test]
     fn a_share_with_files_in_the_backup_is_told_of() {
+        // autorewritten
         for (kind, source) in [
             ("nfs", "box:/x"),
             ("nfs4", "box:/x"),
@@ -2139,114 +2776,168 @@ mod tests {
                 // Not mounted, so these are the system's own.
                 below(&mut f, "srv", 12);
                 assert_eq!(open(&made(&f, &[])), ["ext_features"], "{kind}");
+                // One of the log's lists is enough to say so.
+                let mut one = [f.clone(), f.clone()];
+                (one[0].mounts, one[1].df) = (Found::Absent, Found::Absent);
+                assert_eq!(one.each_ref().map(not_mounted), [[], []]);
                 // Mounted, but empty, or left out of the backup.
                 mount(&mut f, &format!("{source} /srv {kind} rw"));
                 below(&mut f, "srv", 0);
                 let v = made(&f, &[]);
                 assert_eq!((open(&v), notes(&v)), (open(&quiet), notes(&quiet)));
                 below(&mut f, "srv", 12);
-                let what = format!("a share that was mounted: {source} at /srv");
-                let risk = "its files go into the file system above it, and are hidden there \
-                            when it is mounted again; if they don't fit there, the restore stops \
-                            halfway";
-                let want = [(what.as_str(), risk)];
-                assert_eq!(not_mounted(&made(&f, &[])), want);
+                let want = [[
+                    "stop, left_out, record, mountlist.txt and Mondo's log [] []".to_string(),
+                    format!("a share that was mounted: {source} at /srv"),
+                    "`load` doesn't mount it, but the backup has files of it".into(),
+                    format!(
+                        "its files go into the file system above it, and are hidden there when \
+                         it is mounted again; {HALFWAY}"
+                    ),
+                ]];
+                assert_eq!(points(&made(&f, &[]), "not_mounted"), want);
                 // `df` alone has it too.
                 f.mounts = Found::Absent;
-                free(&mut f, source, "/srv", 1000, 10, 990);
-                here(&mut f.df)[2].kind = kind.into();
-                assert_eq!(not_mounted(&made(&f, &[])), want);
+                by_df(&mut f, source, "/srv", kind);
+                assert_eq!(points(&made(&f, &[]), "not_mounted"), want);
                 // With neither only fstab can say it.
                 f.df = Found::Absent;
-                let v = made(&f, &[]);
-                let got = not_mounted(&v);
+                let got = points(&made(&f, &[]), "not_mounted");
                 assert_eq!(got.contains(&want[0]), listed, "{kind}");
-                assert!(got.iter().any(|g| g.0.starts_with("not known: whether")));
+                assert_eq!(got.len(), 1 + usize::from(listed));
+                assert!(got[usize::from(listed)][1].starts_with("not known: whether"));
             }
         }
     }
 
-    /// `data_disk` with KIND at PLACE, FILES from there, and the lines MOUNTS.
-    fn over(place: &str, kind: &str, mounts: &[&str], files: u64) -> Facts {
+    #[test]
+    fn what_was_mounted_is_told_of_in_one_order() {
+        // autorewritten
+        let mut f = over("/srv", "ext4", "/dev/vdb1 /srv ext4 rw", 12);
+        // Not what is made of a file or by a program.
+        let sources = "box:/x /dev/vdb1 /dev/vdc2 /dev/sr0 /dev/loop3 /dev/fuse /dev/loop/x \
+                       /dev/vdc1 gvfsd";
+        for (i, source) in sources.split(' ').enumerate() {
+            let kind = if i == 0 { "nfs" } else { "ext4" };
+            mount(&mut f, &format!("{source} /mnt/{i} {kind} rw"));
+            below(&mut f, &format!("mnt/{i}"), 1000);
+        }
+        let what: Vec<_> = not_mounted(&f).into_iter().map(|(what, _)| what).collect();
+        let want = [
+            "mounted, but not by /etc/fstab: /dev/loop/x at /mnt/6, /dev/vdc1 at /mnt/7, /dev/vdc2 \
+             at /mnt/2",
+            "mounted in a second place too: /dev/vdb1 at /mnt/1",
+            "a share that was mounted: box:/x at /mnt/0",
+        ];
+        assert_eq!(what, want);
+    }
+
+    // ---- what was on top of a place in fstab
+
+    /// `data_disk` with KIND at PLACE, FILES from there, and the lines MOUNTS, a `;` between two.
+    fn over(place: &str, kind: &str, mounts: &str, files: u64) -> Facts {
         let mut f = deb();
-        data_disk(&mut f, place);
-        here(&mut f.mountlist).last_mut().unwrap().format = kind.into();
-        here(&mut f.fstab).last_mut().unwrap().fstype = kind.into();
-        for m in mounts {
+        data_disk(&mut f, place, kind);
+        for m in mounts.split(';').filter(|m| !m.is_empty()) {
             mount(&mut f, m);
         }
         below(&mut f, &place[1..], files);
         f
     }
 
-    /// The same mounts as `df` has them: only what can be seen has numbers.
+    /// A row of `df`: only what can be seen has numbers.
     fn by_df(f: &mut Facts, source: &str, at: &str, kind: &str) {
         free(f, source, at, 1000, 10, 990);
         here(&mut f.df).last_mut().unwrap().kind = kind.into();
     }
 
-    /// The backup has the files of what was on top.  That was said of a btrfs alone.
+    /// The backup has the files of what was on top, or of what was above: then what fstab has
+    /// further down can't be seen either.
     #[test]
-    fn what_was_mounted_on_top_of_a_place_in_fstab_is_told_of() {
-        let risk = "what was in the ext4 on vdb1 itself isn't in this backup: it must come from \
-                    another one.  The files from /srv go into it instead; if they don't fit \
-                    there, the restore stops halfway";
-        for (source, kind, shown) in [
-            ("/dev/vdc1", "xfs", "/dev/vdc1 (xfs)"),
-            ("/dev/loop3", "squashfs", "/dev/loop3 (squashfs)"),
+    fn what_was_mounted_over_a_place_in_fstab_is_told_of() {
+        // autorewritten
+        let go = "the files that the backup has from there go into that ext4";
+        for (place, source, kind, shown) in [
+            ("/srv", "/dev/vdc1", "xfs", "/dev/vdc1 (xfs)"),
+            ("/srv", "/dev/loop3", "squashfs", "/dev/loop3 (squashfs)"),
             // `mount --bind` of a directory of `/`.
-            ("/dev/vda3", "ext4", "/dev/vda3 (ext4)"),
-            ("tmpfs", "tmpfs", "tmpfs"),
-            ("none", "tmpfs", "tmpfs"),
-            ("scratch", "tmpfs", "scratch (tmpfs)"),
+            ("/srv", "/dev/vda3", "ext4", "/dev/vda3 (ext4)"),
+            ("/srv", "tmpfs", "tmpfs", "tmpfs"),
+            ("/srv", "none", "tmpfs", "tmpfs"),
+            ("/srv", "scratch", "tmpfs", "scratch (tmpfs)"),
             // The other machine's place can have the same name.
-            ("box:/srv", "nfs4", "box:/srv (nfs4)"),
-            ("ann@box:/srv", "fuse.sshfs", "ann@box:/srv (fuse.sshfs)"),
+            ("/srv", "box:/srv", "nfs4", "box:/srv (nfs4)"),
+            ("/srv", "ann@box:", "fuse.sshfs", "ann@box: (fuse.sshfs)"),
+            ("/srv/data", "tmpfs", "tmpfs", "tmpfs"),
+            ("/srv/data", "/dev/vdc1", "ext4", "/dev/vdc1 (ext4)"),
+            ("/srv/data", "box:/x", "nfs4", "box:/x (nfs4)"),
         ] {
             let top = format!("{source} /srv {kind} rw");
-            let own = "/dev/vdb1 /srv ext4 rw";
-            let go = "the files that the backup has from there go into that ext4";
-            let hid = format!(
-                "/srv was {shown}, on top of the ext4 on vdb1 that /etc/fstab has at /srv: {go}"
-            );
-            let instead =
-                format!("/srv was {shown}, and /etc/fstab has the ext4 on vdb1 at /srv: {go}");
-            let mut f = over("/srv", "ext4", &[own, &top], 12);
+            let own = format!("/dev/vdb1 {place} ext4 rw");
+            let both = format!("{own};{top}");
+            let shown = if place == "/srv" {
+                shown.to_string()
+            } else {
+                format!("a directory of {shown}, which was mounted at /srv")
+            };
+            let point = |has: &str| {
+                let what = format!("{place} was {shown}, {has} at {place}: {go}");
+                let risk = format!(
+                    "what was in the ext4 on vdb1 itself isn't in this backup: it must come from \
+                     another one.  The files from {place} go into it instead; {HALFWAY}"
+                );
+                [(what, risk)]
+            };
+            let hid = point("on top of the ext4 on vdb1 that /etc/fstab has");
+            let instead = point("and /etc/fstab has the ext4 on vdb1");
             // By either list, or both.
-            assert_eq!(not_mounted(&made(&f, &[])), [(&hid[..], risk)], "{source}");
+            let mut f = over(place, "ext4", &both, 12);
+            assert_eq!(not_mounted(&f), hid, "{source}");
             by_df(&mut f, source, "/srv", kind);
-            assert_eq!(not_mounted(&made(&f, &[])), [(&hid[..], risk)], "{source}");
+            assert_eq!(not_mounted(&f), hid, "{source}");
             f.mounts = Found::Absent;
-            assert_eq!(not_mounted(&made(&f, &[])), [(&instead[..], risk)]);
+            assert_eq!(not_mounted(&f), instead);
             // With neither nobody can say.
             f.df = Found::Absent;
-            let v = made(&f, &[]);
-            let got = not_mounted(&v);
+            let got = not_mounted(&f);
             assert_eq!(got.len(), 1);
             assert!(got[0].0.starts_with("not known: whether"), "{got:?}");
             // What fstab has wasn't there at all, as with `noauto`.
-            let mut f = over("/srv", "ext4", &[&top], 12);
+            let mut f = over(place, "ext4", &top, 12);
             by_df(&mut f, source, "/srv", kind);
-            assert_eq!(not_mounted(&made(&f, &[])), [(&instead[..], risk)]);
+            assert_eq!(not_mounted(&f), instead);
+            // The other way round nothing is hidden.
+            let f = over(place, "ext4", &format!("{top};{own}"), 12);
+            assert_eq!(not_mounted(&f), []);
+        }
+        // The one above has a place of its own, and what it hides has another.
+        for (top, n) in [("tmpfs /srv tmpfs rw", 1), ("box:/x /srv nfs4 rw", 2)] {
+            let mounts = format!("/dev/vdb1 /srv/data ext4 rw;{top}");
+            let mut f = over("/srv/data", "ext4", &mounts, 12);
+            below(&mut f, "srv", 3);
+            let all = not_mounted(&f);
+            assert_eq!(all.len(), n);
+            assert!(all[n - 1].0.starts_with("/srv/data was a directory of "));
         }
         // Without `df` two records are at odds here, and that is told of already.
-        let f = over("/srv", "ext4", &["/dev/vda3 /srv ext4 rw"], 12);
-        let v = made(&f, &[]);
-        assert_eq!(not_mounted(&v), []);
-        let all = v.arr_at(&["mondo", "open"]).iter();
-        let mut what = all.filter_map(|o| o.get_str("what"));
-        assert!(what.any(|w| w == "not known: what was mounted at /srv"));
+        let f = over("/srv", "ext4", "/dev/vda3 /srv ext4 rw", 12);
+        assert_eq!(not_mounted(&f), []);
+        let what = "not known: what was mounted at /srv";
+        assert_eq!(points(&made(&f, &[]), "not_known")[0][1], what);
+        // The rest of the point.
+        let v = made(&over("/srv", "ext4", "tmpfs /srv tmpfs rw", 12), &[]);
+        let [head, _, told, _] = point(&v, "not_mounted");
+        assert_eq!(head, "stop, left_out, log, Mondo's log [] []");
+        let why = "Mondo saves what is on top, and `load` mounts what /etc/fstab says";
+        assert_eq!(told, why);
     }
 
     #[test]
     fn what_was_on_top_is_told_of_for_every_file_system() {
+        // autorewritten
         for kind in ["ext2", "ext3", "ext4", "xfs", "vfat", "f2fs", "nilfs2"] {
-            let own = format!("/dev/vdb1 /srv {kind} rw");
-            let f = over("/srv", kind, &[&own, "tmpfs /srv tmpfs rw"], 12);
-            let v = made(&f, &[]);
-            let [(what, risk)] = not_mounted(&v)[..] else {
-                panic!("{kind}");
-            };
+            let mounts = format!("/dev/vdb1 /srv {kind} rw; tmpfs /srv tmpfs rw");
+            let (what, risk) = not_mounted(&over("/srv", kind, &mounts, 1)).remove(0);
             assert!(what.ends_with(&format!(" go into that {kind}")), "{what}");
             let own = format!("what was in the {kind} on vdb1 itself isn't in this backup");
             assert!(risk.starts_with(&own), "{risk}");
@@ -2255,380 +2946,245 @@ mod tests {
         let mut f = deb();
         mount(&mut f, "tmpfs /boot tmpfs rw");
         here(&mut f.df).retain(|d| d.target != "/boot");
-        let v = made(&f, &[]);
-        assert!(
-            not_mounted(&v)[0].0.contains("the ext4 on vda1 that"),
-            "{:?}",
-            not_mounted(&v)
-        );
+        assert!(not_mounted(&f)[0].0.contains("the ext4 on vda1 that"));
         let mut f = ubuefi();
         mount(&mut f, "/dev/sda1 /boot/efi vfat rw");
         here(&mut f.df).retain(|d| d.target != "/boot/efi");
-        let v = made(&f, &[]);
-        assert!(not_mounted(&v)[0].0.contains("the vfat on vda1 that"));
+        assert!(not_mounted(&f)[0].0.contains("the vfat on vda1 that"));
         let mut f = rlvm();
         data_group(&mut f, "data", &["all"]);
         row(&mut f, &format!("/dev/mapper/data-all /data ext4 lvm {ID}"));
         line(&mut f, "/dev/data/all /data ext4 defaults 2");
         below(&mut f, "data", 12);
         mount(&mut f, "/dev/mapper/data-all /data ext4 rw");
-        assert_eq!(not_mounted(&made(&f, &[])), []);
+        assert_eq!(not_mounted(&f), []);
         mount(&mut f, "tmpfs /data tmpfs rw");
-        let v = made(&f, &[]);
-        assert!(not_mounted(&v)[0].0.contains(" on data/all that"));
-    }
-
-    /// Then what fstab has further down can't be seen either.
-    #[test]
-    fn what_was_mounted_above_a_place_in_fstab_is_told_of() {
-        let own = "/dev/vdb1 /srv/data ext4 rw";
-        let go = "the files that the backup has from there go into that ext4";
-        for (source, kind, shown) in [
-            ("tmpfs", "tmpfs", "tmpfs"),
-            ("/dev/vdc1", "ext4", "/dev/vdc1 (ext4)"),
-            ("box:/x", "nfs4", "box:/x (nfs4)"),
-        ] {
-            let was = format!("/srv/data was a directory of {shown}, which was mounted at /srv");
-            let hid =
-                format!("{was}, on top of the ext4 on vdb1 that /etc/fstab has at /srv/data: {go}");
-            let instead = format!("{was}, and /etc/fstab has the ext4 on vdb1 at /srv/data: {go}");
-            let top = format!("{source} /srv {kind} rw");
-            let mut f = over("/srv/data", "ext4", &[own, &top], 12);
-            let what = |f: &Facts| -> Vec<String> {
-                let v = made(f, &[]);
-                not_mounted(&v).iter().map(|o| o.0.to_string()).collect()
-            };
-            assert_eq!(what(&f), [&hid[..]]);
-            by_df(&mut f, source, "/srv", kind);
-            assert_eq!(what(&f), [&hid[..]]);
-            f.mounts = Found::Absent;
-            assert_eq!(what(&f), [&instead[..]]);
-            let f = over("/srv/data", "ext4", &[&top], 12);
-            assert_eq!(what(&f), [&instead[..]]);
-            // The other way round nothing is hidden.
-            let f = over("/srv/data", "ext4", &[&top, own], 12);
-            assert_eq!(what(&f), [""; 0]);
-            // The one above has a place of its own, and what it hides has another.
-            let mut f = over("/srv/data", "ext4", &[own, &top], 12);
-            below(&mut f, "srv", 3);
-            let all = what(&f);
-            assert_eq!(all.len(), if kind == "tmpfs" { 1 } else { 2 });
-            assert_eq!(all.last(), Some(&hid));
-        }
+        assert!(not_mounted(&f)[0].0.contains(" on data/all that"));
     }
 
     /// Nothing is claimed that isn't so, or that the log doesn't have.
     #[test]
     fn an_ordinary_mount_is_nothing_on_top() {
+        // autorewritten
         let own = "/dev/vdb1 /srv ext4 rw";
+        let top = "tmpfs /srv tmpfs rw";
         let auto = "systemd-1 /srv autofs rw,fd=40,direct";
-        for (why, mounts) in [
-            ("alone", &[own][..]),
-            ("it is there twice", &[own, own]),
-            (
-                "a directory of its own over it",
-                &[own, "/dev/vdb1 /srv ext4 rw,noatime"],
-            ),
-            ("made at the first look", &[auto, own]),
-            ("or later than the list", &[auto]),
-            ("over something else", &["tmpfs /srv tmpfs rw", own]),
-            (
-                "over something else, further up",
-                &["tmpfs /srv tmpfs rw", auto],
-            ),
-            ("further down", &[own, "tmpfs /srv/tmp tmpfs rw"]),
-            ("beside it", &[own, "tmpfs /srv2 tmpfs rw"]),
+        for mounts in [
+            "OWN",
+            "OWN; OWN",
+            // A directory of its own over it.
+            "OWN; OWN,noatime",
+            // Made at the first look, or later than the list.
+            "AUTO; OWN",
+            "AUTO",
+            // It is over something else, there or further up.
+            "TOP; OWN",
+            "TOP; AUTO",
+            // Further down, and beside it.
+            "OWN; tmpfs /srv/tmp tmpfs rw",
+            "OWN; tmpfs /srv2 tmpfs rw",
             // Told of by `not_known`: the log doesn't have it.
-            ("it wasn't there, nor was anything else", &[]),
+            "",
             // That can be a name of its own.
-            (
-                "by its UUID",
-                &["/dev/disk/by-uuid/48334649-cf12-462e-ac15-000000000001 /srv ext4 rw"],
-            ),
+            "/dev/disk/by-uuid/ID /srv ext4 rw",
             // These show its own files.
-            (
-                "an overlay",
-                &[
-                    own,
-                    "overlay /srv overlay rw,lowerdir=/srv,upperdir=/var/a,workdir=/var/b",
-                ],
-            ),
-            ("gocryptfs", &[own, "/srv/.enc /srv fuse.gocryptfs rw"]),
-            ("a mergerfs", &[own, "/srv:/mnt/b /srv fuse.mergerfs rw"]),
+            "OWN; overlay /srv overlay rw,lowerdir=/srv,upperdir=/var/a,workdir=/var/b",
+            "OWN; /srv/.enc /srv fuse.gocryptfs rw",
+            "OWN; /srv:/mnt/b /srv fuse.mergerfs rw",
         ] {
-            let f = over("/srv", "ext4", mounts, 12);
-            assert_eq!(not_mounted(&made(&f, &[])), [], "{why}");
+            let names = [("OWN", own), ("TOP", top), ("AUTO", auto), ("ID", ID)];
+            let all = names
+                .iter()
+                .fold(mounts.to_string(), |m, (n, text)| m.replace(n, text));
+            assert_eq!(not_mounted(&over("/srv", "ext4", &all, 12)), [], "{mounts}");
         }
         // One further up that fstab has too.
         for (spec, kind) in [("tmpfs", "tmpfs"), ("box:/x", "nfs")] {
-            let mut f = over(
-                "/srv/data",
-                "ext4",
-                &[&format!("{spec} /srv {kind} rw")],
-                12,
-            );
-            line(&mut f, &format!("{spec} /srv {kind} defaults"));
-            assert_eq!(not_mounted(&made(&f, &[])), []);
+            let up = format!("{spec} /srv {kind} rw");
+            let f = over("/srv/data", "ext4", &up, 12);
+            assert_eq!(not_mounted(&with_lines(f, &up)), []);
         }
         // An overlay of others is one, and so is what `df` alone has.
-        let other = "overlay /srv overlay rw,lowerdir=/mnt/a,upperdir=/mnt/b,workdir=/mnt/c";
-        let f = over("/srv", "ext4", &[own, other], 12);
-        assert_eq!(not_mounted(&made(&f, &[])).len(), 1);
+        let dirs = "lowerdir=/mnt/a,upperdir=/mnt/b,workdir=/mnt/c";
+        let other = format!("{own}; overlay /srv overlay rw,{dirs}");
+        assert_eq!(not_mounted(&over("/srv", "ext4", &other, 12)).len(), 1);
         // `df` has its own numbers there: then the other list is damaged.
-        for top in ["/dev/vdc1 /srv ext4 rw", "tmpfs /srv tmpfs rw"] {
-            for mounts in [&[own, top][..], &[top]] {
+        for top in ["/dev/vdc1 /srv ext4 rw", top] {
+            for mounts in [&*format!("{own}; {top}"), top] {
                 let mut f = over("/srv", "ext4", mounts, 12);
                 by_df(&mut f, "/dev/vdb1", "/srv", "ext4");
-                assert_eq!(not_mounted(&made(&f, &[])), []);
+                assert_eq!(not_mounted(&f), []);
             }
         }
-        let mut f = over("/srv", "ext4", &[own], 12);
+        let mut f = over("/srv", "ext4", own, 12);
         by_df(&mut f, "/dev/vda1", "/srv", "ext4");
-        let v = made(&f, &[]);
-        assert_eq!(not_mounted(&v), []);
-        assert!(all_open(&v).contains(&"not_known"));
+        assert_eq!(not_mounted(&f), []);
+        assert!(all_open(&made(&f, &[])).contains(&"not_known"));
         // One further up that only `df` has: the other list has lost it.
-        let mut f = over("/srv/data", "ext4", &["/dev/vdb1 /srv/data ext4 rw"], 12);
+        let mut f = over("/srv/data", "ext4", "/dev/vdb1 /srv/data ext4 rw", 12);
         by_df(&mut f, "tmpfs", "/srv", "tmpfs");
-        assert_eq!(not_mounted(&made(&f, &[])).len(), 1);
+        assert_eq!(not_mounted(&f).len(), 1);
         // With it `df` has lost the numbers of what is on top of that.
-        here(&mut f.mounts).insert(
-            0,
-            Mounted {
-                source: "tmpfs".into(),
-                target: "/srv".into(),
-                fstype: "tmpfs".into(),
-                options: "rw".into(),
-            },
-        );
-        assert_eq!(not_mounted(&made(&f, &[])), []);
+        mount(&mut f, top);
+        here(&mut f.mounts).rotate_right(1);
+        assert_eq!(not_mounted(&f), []);
         // An older `df` has numbers for both: then the order decides.
-        let top = "tmpfs /srv tmpfs rw";
-        for (mounts, some) in [([own, top], 1), ([top, own], 0)] {
-            let mut f = over("/srv", "ext4", &mounts, 12);
+        for (first, last, some) in [(own, top, 1), (top, own, 0)] {
+            let mut f = over("/srv", "ext4", &format!("{first}; {last}"), 12);
             by_df(&mut f, "/dev/vdb1", "/srv", "ext4");
             by_df(&mut f, "tmpfs", "/srv", "tmpfs");
-            assert_eq!(not_mounted(&made(&f, &[])).len(), some);
+            assert_eq!(not_mounted(&f).len(), some);
         }
         // What is mounted over `/` hides nothing from a program that runs already (run).
         for over in ["tmpfs / tmpfs rw", "/dev/vdc1 / ext4 rw"] {
             let mut f = deb();
             mount(&mut f, over);
-            assert_eq!(not_mounted(&made(&f, &[])), []);
+            assert_eq!(not_mounted(&f), []);
             here(&mut f.df)[0].device = over.split_once(' ').unwrap().0.into();
-            assert_eq!(not_mounted(&made(&f, &[])), []);
+            assert_eq!(not_mounted(&f), []);
         }
     }
 
     /// `load` doesn't mount this one, where something else on a btrfs was mounted by hand.
     #[test]
     fn nothing_goes_into_what_load_leaves_out() {
-        let mut f = on_btrfs(&[
-            ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs"),
-            ("/mnt/x", "", "subvolid=300,subvol=/@x"),
-        ]);
-        data_disk(&mut f, "/srv");
-        mount(&mut f, "tmpfs /srv tmpfs rw");
-        below(&mut f, "srv", 12);
-        assert_eq!(not_mounted(&made(&f, &[])).len(), 1);
-        here(&mut f.fstab).last_mut().unwrap().options = "noauto".into();
-        assert_eq!(not_mounted(&made(&f, &[])), []);
+        // autorewritten
+        let all = [ON_ROOTFS, ("/mnt/x", "", "subvolid=300,subvol=/@x")];
+        for (places, left) in [(&all[..], 0), (&all[..1], 1)] {
+            let mut f = on_btrfs(places);
+            data_disk(&mut f, "/srv", "ext4");
+            mount(&mut f, "tmpfs /srv tmpfs rw");
+            below(&mut f, "srv", 12);
+            assert_eq!(not_mounted(&f).len(), 1);
+            here(&mut f.fstab).last_mut().unwrap().options = "noauto".into();
+            assert_eq!(not_mounted(&f).len(), left);
+        }
     }
 
     /// Some of it can be in the backup from another place.
     #[test]
     fn what_was_hidden_can_have_been_seen_elsewhere() {
-        let own = "/dev/vdb1 /srv ext4 rw";
-        let tops = [own, "/dev/vdb1 /mnt/b ext4 rw", "tmpfs /srv tmpfs rw"];
-        let mut f = over("/srv", "ext4", &tops, 12);
-        let risk = |f: &Facts| not_mounted(&made(f, &[]))[0].1.to_string();
-        assert!(risk(&f).starts_with("what was in the ext4 on vdb1 itself isn't in this backup"));
+        // autorewritten
+        let own = "/dev/vdb1 /srv ext4 rw; /dev/vdb1 /mnt/b ext4 rw; /dev/vdb1 /mnt/c ext4 rw";
+        let mut f = over("/srv", "ext4", &format!("{own}; tmpfs /srv tmpfs rw"), 12);
+        let risk = |f: &Facts| not_mounted(f).pop().unwrap().1;
+        let none = "what was in the ext4 on vdb1 itself isn't in this backup";
+        assert!(risk(&f).starts_with(none));
+        let some = |places: &str| {
+            format!(
+                "of the ext4 on vdb1 itself this backup has only what was to be seen at {places}.  \
+                 The files from /srv go into it instead; {HALFWAY}"
+            )
+        };
         below(&mut f, "mnt/b", 40);
-        let want = "of the ext4 on vdb1 itself this backup has only what was to be seen at \
-                    /mnt/b.  The files from /srv go into it instead; if they don't fit there, the \
-                    restore stops halfway";
-        assert_eq!(risk(&f), want);
+        assert_eq!(risk(&f), some("/mnt/b"));
+        below(&mut f, "mnt/c", 40);
+        assert_eq!(risk(&f), some("/mnt/b and /mnt/c"));
         // But not if that was hidden too.
         mount(&mut f, "tmpfs /mnt tmpfs rw");
-        assert!(risk(&f).starts_with("what was in the ext4 on vdb1 itself isn't in this backup"));
+        assert!(risk(&f).starts_with(none));
     }
 
     /// Without files there `mount_empty` has it, and says why.
     #[test]
     fn what_was_on_top_can_have_had_no_files() {
-        let why = |mounts: &[&str], place: &str| {
-            let f = over(place, "ext4", mounts, 0);
-            let v = made(&f, &["vdb.use=yes"]);
-            assert_eq!(not_mounted(&v), []);
-            told(&v, "mount_empty", "why").to_string()
-        };
-        let rest = "the backup has no files of it, and nothing shows whether there were any";
-        let own = "/dev/vdb1 /srv/data ext4 rw";
-        assert_eq!(
-            why(&[own], "/srv/data"),
-            format!("it was mounted, but {rest}")
-        );
-        assert_eq!(
-            why(&[own, "tmpfs /srv/data tmpfs rw"], "/srv/data"),
-            format!("during the backup /srv/data was tmpfs, so {rest}")
-        );
-        assert_eq!(
-            why(&[own, "/dev/vdc1 /srv ext4 rw"], "/srv/data"),
-            format!(
-                "during the backup /srv/data was a directory of /dev/vdc1 (ext4), which was \
-                 mounted at /srv, so {rest}"
-            )
-        );
+        // autorewritten
+        let was = "during the backup /srv/data was";
+        let above = "a directory of /dev/vdc1 (ext4), which was mounted at /srv";
+        for (top, why) in [
+            ("", "it was mounted, but".to_string()),
+            ("tmpfs /srv/data tmpfs rw", format!("{was} tmpfs, so")),
+            ("/dev/vdc1 /srv ext4 rw", format!("{was} {above}, so")),
+        ] {
+            let mounts = format!("/dev/vdb1 /srv/data ext4 rw;{top}");
+            let v = made(&over("/srv/data", "ext4", &mounts, 0), &["vdb.use=yes"]);
+            assert_eq!(points(&v, "not_mounted").len(), 0);
+            let rest = "the backup has no files of it, and nothing shows whether there were any";
+            assert_eq!(told(&v, "mount_empty", "why"), format!("{why} {rest}"));
+        }
     }
 
     /// What was larger can fill what is there now: that is counted where it goes.
     #[test]
     fn the_room_counts_what_was_on_top() {
-        let tops = ["/dev/vdb1 /srv ext4 rw", "/dev/vdc1 /srv ext4 rw"];
-        let mut f = over("/srv", "ext4", &tops, 500_000);
+        let mounts = "/dev/vdb1 /srv ext4 rw; /dev/vdc1 /srv ext4 rw";
+        let mut f = over("/srv", "ext4", mounts, 500_000);
         assert!(!all_open(&made(&f, &[])).contains(&"may_not_fit"));
         f.names.sets.insert(vec!["srv".into()], 200);
         let v = made(&f, &[]);
         assert!(told(&v, "may_not_fit", "what").contains("/srv"));
-        assert_eq!(not_mounted(&v).len(), 1);
+        assert_eq!(points(&v, "not_mounted").len(), 1);
     }
+
+    // ---- a btrfs
 
     /// Each has its own side of it: where the subvolume's files go, and what is lost below.
     #[test]
     fn a_subvolume_on_top_of_an_ext4_is_told_of_from_both_sides() {
-        let mut f = on_btrfs(&[("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs")]);
-        data_disk(&mut f, "/srv");
+        // autorewritten
+        let mut f = on_btrfs(&[ON_ROOTFS]);
+        data_disk(&mut f, "/srv", "ext4");
         mount(&mut f, "/dev/vdb1 /srv ext4 rw");
         mount(&mut f, "/dev/vda3 /srv btrfs rw,subvolid=260,subvol=/@srv");
         below(&mut f, "srv", 12);
-        let v = made(&f, &[]);
-        assert!(told(&v, "mount_empty", "what").contains("subvolume @srv"));
+        assert!(told(&made(&f, &[]), "mount_empty", "what").contains("subvolume @srv"));
         let want = "/srv was /dev/vda3 (btrfs), on top of the ext4 on vdb1 that ";
-        assert!(not_mounted(&v)[0].0.starts_with(want));
-        assert_eq!(not_mounted(&v).len(), 1);
+        assert!(not_mounted(&f)[0].0.starts_with(want));
+        assert_eq!(not_mounted(&f).len(), 1);
     }
 
     /// What was on top of a btrfs's own place is told of there, and once.
     #[test]
     fn what_was_on_top_of_a_btrfs_is_told_of_once() {
-        let places = [
-            ("/", "subvol=@rootfs", "subvolid=256,subvol=/@rootfs"),
-            ("/srv", "subvol=@srv", "subvolid=260,subvol=/@srv"),
-        ];
+        // autorewritten
+        let srv = ("/srv", "subvol=@srv", "subvolid=260,subvol=/@srv");
         for (source, kind) in [("tmpfs", "tmpfs"), ("/dev/vdc1", "xfs")] {
-            let mut f = on_btrfs(&places);
+            let mut f = on_btrfs(&[ON_ROOTFS, srv]);
             below(&mut f, "srv", 12);
-            let differs = |v: &Value| {
-                let all = v.arr_at(&["mondo", "open"]).iter();
-                let all = all.filter(|o| o.get_str("code") == Some("subvolume_differs"));
-                all.count()
-            };
-            assert_eq!(differs(&made(&f, &[])), 0);
+            assert_eq!(points(&made(&f, &[]), "subvolume_differs").len(), 0);
             mount(&mut f, &format!("{source} /srv {kind} rw"));
             here(&mut f.df).retain(|d| d.target != "/srv");
             by_df(&mut f, source, "/srv", kind);
-            let v = made(&f, &[]);
-            let what = told(&v, "subvolume_differs", "what");
+            let what = point(&made(&f, &[]), "subvolume_differs")[1].clone();
             assert!(what.contains("/srv"), "{what}");
-            assert_eq!((differs(&v), not_mounted(&v).len()), (1, 0), "{source}");
+            assert_eq!(not_mounted(&f), [], "{source}");
         }
     }
 
-    /// `load` makes it with its log on itself, and doesn't change fstab.
+    /// `btrfs` knows which files each place of it has.
     #[test]
-    fn an_empty_disk_whose_log_was_elsewhere_does_not_mount() {
-        for (option, optional) in [
-            ("logdev=/dev/vdc1", false),
-            ("rtdev=/dev/vdc1", false),
-            ("journal_path=/dev/vdc1", false),
-            ("logdev=/dev/vdc1", true),
-        ] {
-            let mut f = deb();
-            data_disk(&mut f, "/srv");
-            let l = here(&mut f.fstab).last_mut().unwrap();
-            let nofail = if optional { ",nofail" } else { "" };
-            l.options = format!("noatime,{option}{nofail}");
-            // Left out, as it is by itself, that is all there is to say.
-            let v = made(&f, &[]);
-            assert!(!open(&v).contains(&"mount_missing"));
-            assert!(!notes(&v).contains(&"mount_missing"));
-            let v = made(&f, &["vdb.use=yes"]);
-            let what = format!(
-                "/srv is made with its log and its data on vdb1 alone, but /etc/fstab has it with \
-                 {option}"
-            );
-            if optional {
-                assert!(!open(&v).contains(&"mount_missing"));
-                assert!(note(&v, "mount_missing").unwrap().starts_with(&what));
-                continue;
-            }
-            let mut all = v.arr_at(&["mondo", "open"]).iter();
-            let o = all.find(|o| o.get_str("code") == Some("mount_missing"));
-            let o = o.expect(option);
-            assert_eq!(o.get_str("what"), Some(what.as_str()));
-            assert_eq!(o.get_str("level"), Some("start"));
-            assert_eq!(
-                o.get_str("risk"),
-                Some(
-                    "the restored system can't mount it at boot, and may stop there: take that \
-                     option out of /etc/fstab before the first start"
-                )
-            );
-            let paths = r#"["/storage/fstab/5/options"]"#;
-            assert_eq!(o.get("paths").unwrap().compact(), paths);
-        }
-    }
-
-    #[test]
-    fn the_esp_must_be_in_fstab() {
-        let mut f = ubuefi();
-        here(&mut f.fstab).remove(1);
-        refused(&f, &[], "esp", "/boot/efi isn't in /etc/fstab");
-    }
-
-    #[test]
-    fn a_swap_on_a_disk_left_out_is_covered_by_that() {
-        let mut f = deb();
-        let id = "11111111-2222-3333-4444-555555555555";
-        row(&mut f, &format!("/dev/vdb1 swap swap 1000 {id}"));
-        here(&mut f.mountlist)[3].size = RowSize::Kib(1000);
-        line(&mut f, &format!("UUID={id} none swap sw"));
-        here(&mut f.fdisk)[1] = disk(
-            "/dev/vdb",
-            12_884_901_888,
-            TableKind::Dos,
-            "11223344",
-            &["1 2048 2097152 82"],
-        );
-        assert_eq!(open(&made(&f, &[])), ["disk_left_out", "ext_features"]);
-    }
-
-    #[test]
-    fn an_empty_partition_is_mounted_by_nothing() {
-        let mut f = ubuefi();
-        vda(&mut f).parts.push(
-            disk(
-                "/dev/vda",
-                0,
-                TableKind::Gpt,
-                "",
-                &["3 33552384 34 Microsoft basic data"],
+    fn another_place_of_a_btrfs_is_told_of_where_it_has_the_same_files() {
+        // autorewritten
+        // The same subvolume, so its files are there twice.
+        let place = |at| (at, "", ON_ROOTFS.2);
+        let mut f = on_btrfs(&[ON_ROOTFS, place("/mnt/x"), place("/mnt/y")]);
+        let twice = |f: &Facts| {
+            let v = made(f, &[]);
+            assert_eq!(points(&v, "not_mounted").len(), 0);
+            noted(&v, "mounted_twice").concat()
+        };
+        let told = |places: &str| {
+            format!(
+                "mounted in a second place too: {places}.  What the backup has from there \
+                 becomes files of their own"
             )
-            .parts
-            .remove(0),
-        );
-        line(&mut f, "/dev/vda3 /mnt/win ntfs3 defaults");
-        row(&mut f, "/dev/vda3 /mnt/win ntfs3 17");
-        let v = made(&f, &[]);
-        assert!(at(&v, "/storage/fstab/3/resolves_to").is_null());
-        assert_eq!(
-            open(&v),
-            [
-                "efi_entry",
-                "empty_partition",
-                "ext_features",
-                "mount_missing"
-            ]
-        );
+        };
+        assert_eq!(twice(&f), told("/dev/vda3 at /mnt/x, /dev/vda3 at /mnt/y"));
+        // Hidden, so what the backup has from there is the others'.
+        for (at, left) in [
+            ("/mnt/x", told("/dev/vda3 at /mnt/y")),
+            ("/mnt/y", String::new()),
+        ] {
+            mount(&mut f, &format!("tmpfs {at} tmpfs rw"));
+            here(&mut f.df).retain(|d| d.target != at);
+            assert_eq!(twice(&f), left);
+        }
+        // With another disk's second place it has nothing to do.
+        data_disk(&mut f, "/srv", "ext4");
+        for at in ["srv", "export"] {
+            mount(&mut f, &format!("/dev/vdb1 /{at} ext4 rw"));
+            below(&mut f, at, 12);
+        }
+        assert_eq!(twice(&f), told("/dev/vdb1 at /export"));
     }
 }

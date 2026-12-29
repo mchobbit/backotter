@@ -46,6 +46,8 @@ What it doesn't understand is an error or a "stop", never a guess.
       a system that can't be restored whole (screen U)
   places --facts F --found G... [--choice C] [--stick DISK]
       where the logs can go
+  kernel-errors --dmesg FILE --since SECONDS --disk NODE...
+      the lines of the kernel's log with an error of one of these disks
   limits, systems FILE
       texts for --help and --systems
 
@@ -666,7 +668,8 @@ def systems_of(path):
 def odd_end(program, code, d):
     """The page for an end of PROGRAM with CODE that isn't understood."""
     page = Page().text("%s ended in a way that this program doesn't know (exit code %s)." % (program, code))
-    if d and clean(d.get("text")).strip():
+    # A plan's `text` is its whole page, which is in the log.
+    if d and d["format"] != "bko-holt-plan" and clean(d.get("text")).strip():
         page.gap().text(d["text"], "  ")
     return page
 
@@ -1440,7 +1443,7 @@ def judged(path, code, c, disks):
             return "ok", Page(), None, d
         return "stop", Page().text("bko-holt's plan isn't for the disks that you chose.  This is a fault in BackOtter."), None, d
     if code != 4 or d.get("ok") is not False or not problems:
-        return "stop", odd_end("bko-holt load", code, d).extend(page) or page, None, d
+        return "stop", odd_end("bko-holt load", code, d).gap().raw(*page), None, d
     if codes == {"ours_busy"}:
         return "close", Page().text("An earlier run left something open on the disk.  It is closed now."), None, d
     codes.discard("ours_busy")
@@ -1575,15 +1578,19 @@ def is_there(path):
 def read_errors(path, since, f):
     """The lines of the kernel's log in PATH, from SINCE on, with an error of one of the backup's disks."""
     b = chosen(f)
-    names = {os.path.basename(x) for x in b["disks"]}
-    names |= {os.path.basename(m["loop"]) for m in f["scan"]["media"] if m["id"] in b["media"] and m.get("loop")}
+    return errors_of(path, since, b["disks"] + [m["loop"] for m in f["scan"]["media"] if m["id"] in b["media"] and m.get("loop")])
+
+
+def errors_of(path, since, nodes):
+    """The lines of the kernel's log in PATH, from SINCE on, with an error of one of NODES or a partition of it."""
+    names = {os.path.basename(x) for x in nodes}
     parts = "|".join(re.escape(n) + ("(p?[0-9]+)?" if not n[-1].isdigit() else "(p[0-9]+)?") for n in sorted(names))
     out = []
     for line in read(path).splitlines():
         at = re.match(r"(?:<\d+>)?\[\s*(\d+(?:\.\d+)?)\]", line)
         if at and float(at.group(1)) < since:
             continue
-        if re.search(r"\berrors?\b", line, re.I) and re.search(r"(?<![A-Za-z0-9_])(%s)(?![A-Za-z0-9_])" % parts, line):
+        if re.search(r"\berrors?\b(?!=)", line, re.I) and re.search(r"(?<![A-Za-z0-9_])(%s)(?![A-Za-z0-9_])" % parts, line):
             out.append(line)
     return out
 
@@ -2255,6 +2262,10 @@ def list_word(a):
     return "".join(line.rstrip() + "\n" for line in out)
 
 
+def kernel_errors(a):
+    return "".join("%s\n" % clean(x) for x in errors_of(a.dmesg, a.since, a.disk))
+
+
 def limits(_):
     return LIMITS
 
@@ -2301,7 +2312,8 @@ OPTIONS = {
     "ids": (path_text, "one"), "shown": (path_text, "one"), "stage": (path_text, "many"), "copied": (path_text, "one"),
     "ram": (one_of("yes", "no"), "one"), "run": (path_text, "one"),
     "cause": (one_of("backup", "target", "full", "step", "other"), "one"), "step": (str, "one"), "reason": (str, "one"),
-    "erased": (one_of("yes", "maybe"), "one"), "copy-ended": (None, "one"), "count": (number, "one")}
+    "erased": (one_of("yes", "maybe"), "one"), "copy-ended": (None, "one"), "count": (number, "one"),
+    "disk": (path_text, "many")}
 
 # Each word: what it calls, how many arguments (from, to), the options that it needs, and those that it takes.
 WORDS = {
@@ -2323,6 +2335,7 @@ WORDS = {
     "failure": (failure, 0, 0, "cause step reason choice found erased", "copy-ended count"),
     "cannot": (cannot, 0, 0, "reason", "found"),
     "places": (places, 0, 0, "facts found", "choice stick"),
+    "kernel-errors": (kernel_errors, 0, 0, "dmesg since disk", ""),
     "limits": (limits, 0, 0, "", ""),
     "systems": (systems, 1, 1, "", ""),
     "get": (get, 2, 2, "", ""),

@@ -254,6 +254,7 @@ A document can have more questions in it (`questions`, `warning`): each is an ob
 | `show FILE [FIELD]` | the lines of `screen` of the document, or of the object at `FIELD` |
 | `answer FILE TYPED [FIELD]` | `DO`, a tab, `VALUE` (empty for null), a line's end.  Exit 3: no such answer |
 | `list FILE` | of `check.json` or `unpack.json`: every item of `incomplete`, one a line: `CODE`, two spaces, the path (without one `set N`), two spaces, the text.  Before them `N not listed` if `unlisted` isn't 0.  Then the same for `notes`, then `check_now` with `what` and `risk` |
+| `kernel-errors --dmesg FILE --since SECONDS --disk NODE...` | the lines of the kernel's log with an error of one of these disks or of a partition of them, from SECONDS after the start on.  None: nothing.  The command asks it for the target after a failed step (`cause` is `target` then), and for the backup's disks before it leaves out a second read |
 
 So the command needs no JSON of its own.
 

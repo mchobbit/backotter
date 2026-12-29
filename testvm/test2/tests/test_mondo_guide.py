@@ -1076,6 +1076,12 @@ class Plan(Base):
                         (dict(good, exit=0, problems=[{"code": "in_use"}]), 0), (dict(good, schema=2), 0)):
             self.assertEqual(self.judge(d, code)["next"], "stop")
 
+    def test_an_odd_end_keeps_the_problems_text(self):
+        """Both are shown: that the end is odd, and what bko-holt said."""
+        d = self.judge(self.plan(self.c, self.f, [{"code": "in_use", "text": "the disk is held"}], exit=1), 1)
+        self.assertIn("ended in a way that this program doesn't know (exit code 1)", self.flat(d))
+        self.assertIn("- the disk is held", self.flat(d))
+
     def test_a_real_plan_with_a_problem(self):
         d = json.loads((SCENARIOS / "app-lovelace-bystander/13/stdout").read_text())
         out = self.judge(d, 4)
@@ -1149,6 +1155,24 @@ class There(Base):
             raise OSError(5, "Input/output error")
         with mock.patch.object(g.os, "preadv", broken):
             self.assertIn("Input/output error", g.blocks_read(str(p), "disk", size))
+
+
+class KernelErrors(Base):
+
+    def test_the_lines_of_these_disks_since_then(self):
+        log = """[   99.0] I/O error, dev nvme0n1, sector 1 op 0x1:(WRITE)
+[  101.0] I/O error, dev nvme0n1, sector 2 op 0x1:(WRITE)
+[  102.0] Buffer I/O error on dev nvme0n1p3, logical block 5, lost async page write
+[  103.0] I/O error, dev nvme0n10, sector 3
+[  104.0] I/O error, dev sdb, sector 4 op 0x0:(READ)
+[  105.0] EXT4-fs (nvme0n1p3): mounted filesystem with ordered data mode. Opts: errors=remount-ro
+[  106.0] nvme0n1: p1 p2 p3
+"""
+        code, out, err = self.run_main("kernel-errors", "--dmesg", self.put(log), "--since", "100.5", "--disk", "/dev/nvme0n1", "--disk", "/dev/sda")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(out.splitlines(), log.splitlines()[1:3])
+        self.assertEqual(self.run_main("kernel-errors", "--dmesg", self.put(""), "--since", "0", "--disk", "/dev/sda"), (0, "", ""))
+        self.fails(2, "kernel-errors", "--dmesg", self.put(log), "--since", "0")
 
 
 class Check(Base):

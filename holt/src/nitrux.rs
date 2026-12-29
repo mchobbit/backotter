@@ -130,6 +130,51 @@ pub(crate) fn real_path(os: Option<&OsRelease>, mounts: &[Mount], path: &str) ->
     }
 }
 
+/// Takes the second mounts of the tree's filesystems out of SOURCES: what
+/// mountbinds binds at /Users, at /System and under it, and under overlayroot
+/// (OVERLAY) anything mounted inside the real root at `LOWER/...` (NUTS's
+/// agent mounts `NX_HOME` and `NX_VAR_LIB` at its /home and /var/lib in
+/// overlayroot-chroot, and may leave them; an admin's mount there).  One
+/// whose device isn't that of a source in `TREE` is no second mount, but a
+/// refusal: the tree would miss what it holds, or restore it into the real
+/// root's own directory.
+fn drop_binds(sources: &mut Vec<BackupSource>, refusals: &mut Vec<String>, overlay: bool) {
+    // autorewritten
+    let under = |path: &str, dir: &str| {
+        path.strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let is_bind = |s: &BackupSource| {
+        let by_mountbinds = s.path == USERS || s.path == SYSTEM || under(&s.path, SYSTEM);
+        let in_real_root =
+            under(&s.path, LOWER) || s.from.as_deref().is_some_and(|from| under(from, LOWER));
+        by_mountbinds || (overlay && in_real_root)
+    };
+    let tree_devices: Vec<&str> = sources
+        .iter()
+        .filter(|s| TREE.contains(&s.path.as_str()))
+        .filter_map(|s| s.device.as_deref())
+        .collect();
+    let of_the_tree = |s: &BackupSource| {
+        s.device
+            .as_deref()
+            .is_some_and(|device| tree_devices.contains(&device))
+    };
+    for s in sources.iter().filter(|s| is_bind(s) && !of_the_tree(s)) {
+        let place = if s.path == USERS || s.path.starts_with(SYSTEM) {
+            "where mountbinds binds the system's own directories"
+        } else {
+            "inside the real root at /media/root-ro (by NUTS's agent, or in an overlayroot-chroot session)"
+        };
+        refusals.push(format!(
+            "Nitrux: {} ({}) is mounted {place}, but isn't one of the backup's filesystems (/, /home, /var/lib, /boot/efi): bko-holt doesn't know what it is",
+            s.path,
+            s.device.as_deref().unwrap_or(&s.source)
+        ));
+    }
+    sources.retain(|s| !is_bind(s));
+}
+
 /// What dump found (`boot.nitrux`).
 #[derive(Debug)]
 pub(crate) struct Dump {
@@ -165,45 +210,6 @@ fn running(sys: &Sys, name: &str) -> Vec<String> {
         .collect();
     out.sort_by_key(|p| p.parse::<u64>().unwrap_or(0));
     out
-}
-
-/// The second mounts of the tree's filesystems, out of SOURCES: what
-/// mountbinds binds at /Users and under /System, and under overlayroot
-/// (OVERLAY) anything mounted inside the real root at `LOWER/...` (NUTS's
-/// agent mounts NX_HOME and NX_VAR_LIB at its /home and /var/lib in
-/// overlayroot-chroot, and may leave them; an admin's mount there), each a
-/// mount of one of the tree's filesystems (the device of one of `TREE`'s
-/// sources).  One that isn't is a refusal: the tree would miss what it
-/// holds, or restore it into the real root's own directory.
-fn drop_binds(sources: &mut Vec<BackupSource>, refusals: &mut Vec<String>, overlay: bool) {
-    let tree_devs: Vec<String> = sources
-        .iter()
-        .filter(|s| TREE.contains(&s.path.as_str()))
-        .filter_map(|s| s.device.clone())
-        .collect();
-    let under = |p: &str, d: &str| p.starts_with(&format!("{d}/"));
-    let bind = |s: &BackupSource| {
-        let p = s.path.as_str();
-        p == USERS
-            || p == SYSTEM
-            || under(p, SYSTEM)
-            || (overlay && (under(p, LOWER) || s.from.as_deref().is_some_and(|f| under(f, LOWER))))
-    };
-    for s in sources.iter().filter(|s| bind(s)) {
-        if !s.device.as_ref().is_some_and(|d| tree_devs.contains(d)) {
-            let what = if s.path.starts_with(SYSTEM) || s.path == USERS {
-                "where mountbinds binds the system's own directories"
-            } else {
-                "inside the real root at /media/root-ro (by NUTS's agent, or in an overlayroot-chroot session)"
-            };
-            refusals.push(format!(
-                "Nitrux: {} ({}) is mounted {what}, but isn't one of the backup's filesystems (/, /home, /var/lib, /boot/efi): bko-holt doesn't know what it is",
-                s.path,
-                s.device.as_deref().unwrap_or(&s.source)
-            ));
-        }
-    }
-    sources.retain(|s| !bind(s));
 }
 
 /// Nitrux's part of the dump, when this is Nitrux.  SOURCES are the

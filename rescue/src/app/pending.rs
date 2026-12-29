@@ -416,24 +416,6 @@ impl Look {
     }
 }
 
-/// What has been offered or noticed, and when the stick was last looked
-/// for.
-#[derive(Clone, Debug, Default)]
-pub struct Watch {
-    pub last: Option<i64>,
-    /// (device, serial) already asked or told about, while it stays in.
-    pub told: Vec<(String, String)>,
-}
-
-/// "1 file", "3 files".
-fn files(n: usize) -> String {
-    if n == 1 {
-        "1 file".to_string()
-    } else {
-        format!("{n} files")
-    }
-}
-
 /// The stick's serial and label in the source.json SOURCE: each there, and
 /// at most 64 bytes.
 fn identity_in(source: &[u8]) -> Option<(String, String)> {
@@ -562,21 +544,112 @@ impl App {
     }
 }
 
+/// What has been offered or noticed, and when the stick was last looked
+/// for.
+#[derive(Clone, Debug, Default)]
+pub struct Watch {
+    pub last: Option<i64>,
+    /// (device, serial) already asked or told about, while it stays in.
+    pub told: Vec<(String, String)>,
+}
+
+impl Watch {
+    /// Whether the stick is to be looked for at NOW, which is then the last
+    /// time it was: at most every CHECK_EVERY_S, or when the clock went back.
+    fn due(&mut self, now: i64) -> bool {
+        if self.last.is_some_and(|t| (0..CHECK_EVERY_S).contains(&(now - t))) {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+/// "1 file", "3 files".
+fn files(n: usize) -> String {
+    match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    }
+}
+
+/// Where answer A leads: None, on to the screen, unless it is one for the
+/// app itself (the shell, plain mode, quit).
+fn elsewhere<T>(a: Answer<T>) -> Option<Go> {
+    match a {
+        Answer::Ok(_) | Answer::Back | Answer::Button(_) => None,
+        Answer::Shell | Answer::Plain | Answer::Quit => Some(Go::of(a)),
+    }
+}
+
+/// A notice about the stick, and where its answer leads.
+fn tell(ui: &mut dyn Ui, title: &str, text: &str) -> Option<Go> {
+    elsewhere(ui.message(&Message::new(Chrome::ours(s::SCR_STICK, title), Clean::text(text, cap::PROBLEM))))
+}
+
+/// The one partition the stick is at, by LOOK.  Else the lines that say why
+/// there is none; WAIT: "N files wait in DIR".
+fn only_stick<'a>(look: &'a Look, wait: &str) -> Result<&'a str, Vec<String>> {
+    // autorewritten
+    let Some((serial, label)) = &look.want else {
+        return Err(vec![format!("{wait}, and nothing says which stick this system was started from ({} is missing)", sys::RAM_COPY_SOURCE)]);
+    };
+    match look.same.as_slice() {
+        [dev] => Ok(dev),
+        [] => {
+            let gone = format!("{wait}; the stick this system was started from ({label}, serial {serial}) isn't plugged in");
+            let others = look.other.iter().map(|(dev, serial)| format!("another stick's partition, {dev}, serial {serial}: never written"));
+            Err(std::iter::once(gone).chain(others).collect())
+        }
+        more => Err(vec![format!("{wait}; two partitions have this stick's serial {serial} ({}): neither is written", more.join(", "))]),
+    }
+}
+
+/// What the save R on DEV did, as `--save-pending`'s lines.
+fn saved_lines(r: &Saved, dev: &str, dir: &str) -> Vec<String> {
+    let saved = r.saved.iter().map(|p| format!("saved {p} on {dev}"));
+    let failed = r.failed.iter().map(|(p, why)| format!("not saved {p}: {why}"));
+    let refused = r.refused.iter().map(|e| format!("{dev} not written: {e}; nothing saved"));
+    let mount = r.mount.iter().map(|e| format!("{dev} couldn't be mounted: {e}; nothing saved"));
+    let unmount = r.unmount.iter().map(|e| format!("{dev} couldn't be unmounted: {e}; the copies in {dir} are kept"));
+    saved.chain(failed).chain(refused).chain(mount).chain(unmount).collect()
+}
+
+/// What the save R did, as its result screen's title and words.
+fn saved_words(r: &Saved, dir: &str) -> (&'static str, String) {
+    // autorewritten
+    let line = |e: &str| Clean::line(e, cap::LOG_LINE).as_str().to_string();
+    let mut text = if let Some(e) = &r.refused {
+        s::pending_refused(&line(e), dir)
+    } else if let Some(e) = &r.mount {
+        s::pending_mount_failed(&line(e), dir)
+    } else {
+        let saved = (!r.saved.is_empty()).then(|| s::pending_saved(&files(r.saved.len()), &r.saved.join("\n  ")));
+        let failed = r.failed.iter().map(|(p, why)| s::pending_failed(p, &line(why), dir));
+        saved.into_iter().chain(failed).collect::<Vec<_>>().join("\n")
+    };
+    if let Some(e) = &r.unmount {
+        // On a line of its own, even with nothing said before it.
+        text.push('\n');
+        text.push_str(&s::pending_unmount_failed(&line(e), dir));
+    }
+    (if r.all() { s::PENDING_SAVED_TITLE } else { s::PENDING_NOT_SAVED_TITLE }, text)
+}
+
 impl App {
     /// Before a screen (docs/design/rescue-ram.md, L2): while files wait for
     /// the stick, at most every CHECK_EVERY_S, the stick looked for, and
     /// offered the files when it is back; another stick's notice.  None to
     /// go on to the screen, else where to.
     pub(crate) fn stick_back(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        // autorewritten
         // Not in a dry run, which writes nothing, nor while a restore runs.
         if self.wh.os != Os::Linux || self.opts.dry_run || self.restore.as_ref().is_some_and(|r| r.run.is_some()) {
             return None;
         }
-        let now = self.sys.now();
-        if self.watch.last.is_some_and(|t| (0..CHECK_EVERY_S).contains(&(now - t))) {
+        if !self.watch.due(self.sys.now()) {
             return None;
         }
-        self.watch.last = Some(now);
         let n = waiting(&self.sys.pending_base()).len();
         if n == 0 {
             self.watch.told.clear();
@@ -587,58 +660,44 @@ impl App {
             return None;
         }
         let look = self.look_for_stick();
-        let present = look.present();
         // Unplugged since: told again when it comes back.
+        let present = look.present();
         self.watch.told.retain(|k| present.contains(k));
-        let Some((want, _)) = look.want.clone() else { return None };
-        let dir = self.sys.pending_base().display().to_string();
-        let fresh = |w: &Watch, k: &(String, String)| !w.told.contains(k);
-        let answer = |a: Answer<()>| match a {
-            Answer::Ok(()) | Answer::Back | Answer::Button(_) => None,
-            a => Some(Go::of(a)),
-        };
-        let same: Vec<(String, String)> = look.same.iter().map(|d| (d.clone(), want.to_ascii_uppercase())).collect();
+        let (want, _) = look.want.as_ref()?;
+        let (count, dir) = (files(n), self.sys.pending_base().display().to_string());
         if look.same.len() > 1 {
-            if !same.iter().any(|k| fresh(&self.watch, k)) {
+            // `present` has these first.
+            let same = &present[..look.same.len()];
+            if same.iter().all(|k| self.watch.told.contains(k)) {
                 return None;
             }
-            self.watch.told.extend(same);
-            let t = s::pending_two(&look.same.join(", "), &files(n), &dir);
-            let m = Message::new(Chrome::ours(s::SCR_STICK, s::PENDING_TWO_TITLE), Clean::text(&t, cap::PROBLEM));
-            return answer(ui.message(&m));
+            self.watch.told.extend_from_slice(same);
+            return tell(ui, s::PENDING_TWO_TITLE, &s::pending_two(&look.same.join(", "), &count, &dir));
         }
-        if let ([dev], [key]) = (look.same.as_slice(), same.as_slice()) {
-            if fresh(&self.watch, key) {
-                self.watch.told.push(key.clone());
-                let dev = dev.clone();
-                return self.offer_pending(ui, &dev, n, &dir);
-            }
+        // One notice a look: the next stick's comes with the next look.
+        let new = present.into_iter().find(|k| !self.watch.told.contains(k))?;
+        self.watch.told.push(new.clone());
+        let (dev, serial) = new;
+        if look.same.contains(&dev) {
+            return self.offer_pending(ui, &dev, &count, &dir);
         }
-        let (dev, serial) = look.other.iter().find(|k| fresh(&self.watch, k)).cloned()?;
-        self.watch.told.push((dev.clone(), serial.clone()));
-        let t = s::other_stick(&dev, &serial, &want.to_ascii_uppercase(), &files(n), &dir);
-        let m = Message::new(Chrome::ours(s::SCR_STICK, s::OTHER_STICK_TITLE), Clean::text(&t, cap::PROBLEM));
-        answer(ui.message(&m))
+        tell(ui, s::OTHER_STICK_TITLE, &s::other_stick(&dev, &serial, &want.to_ascii_uppercase(), &count, &dir))
     }
 
-    /// The stick this system was started from is back, as DEV, and N files
-    /// wait in DIR: "Save N files to the stick", and what the save did.
-    fn offer_pending(&mut self, ui: &mut dyn Ui, dev: &str, n: usize, dir: &str) -> Option<Go> {
-        let mut q = Question::new(Chrome::ours(s::SCR_STICK, s::STICK_BACK_TITLE), Clean::text(&s::stick_back(dev, &files(n), dir), cap::PROBLEM));
-        q.yes = Clean::line(&s::btn_save_files(&files(n)), cap::LINE);
+    /// The stick this system was started from is back, as DEV, and COUNT
+    /// ("3 files") wait in DIR: "Save 3 files to the stick", and what the
+    /// save did.
+    fn offer_pending(&mut self, ui: &mut dyn Ui, dev: &str, count: &str, dir: &str) -> Option<Go> {
+        // autorewritten
+        let mut q = Question::new(Chrome::ours(s::SCR_STICK, s::STICK_BACK_TITLE), Clean::text(&s::stick_back(dev, count, dir), cap::PROBLEM));
+        q.yes = Clean::line(&s::btn_save_files(count), cap::LINE);
         q.no = Clean::ours(s::BTN_NOT_NOW);
-        match ui.yes_no(&q) {
-            Answer::Ok(true) => {}
-            Answer::Ok(false) | Answer::Back | Answer::Button(_) => return None,
-            a => return Some(Go::of(a)),
+        let a = ui.yes_no(&q);
+        if a != Answer::Ok(true) {
+            return elsewhere(a);
         }
-        let r = self.save_pending(dev);
-        let (title, text) = saved_words(&r, dir);
-        let m = Message::new(Chrome::ours(s::SCR_STICK, title), Clean::text(&text, cap::PROBLEM));
-        match ui.message(&m) {
-            Answer::Ok(()) | Answer::Back | Answer::Button(_) => None,
-            a => Some(Go::of(a)),
-        }
+        let (title, text) = saved_words(&self.save_pending(dev), dir);
+        tell(ui, title, &text)
     }
 
     /// `bko-rescue --save-pending`: the waiting files saved on the stick
@@ -646,6 +705,7 @@ impl App {
     /// asking.  Its lines and exit status: 0 when nothing waits or all
     /// were saved, 1 otherwise.
     pub(crate) fn save_now(&mut self) -> (Vec<String>, i32) {
+        // autorewritten
         let dir = self.sys.pending_base().display().to_string();
         if self.wh.os != Os::Linux {
             return (vec!["only the Linux image runs from RAM: nothing waits for its stick".to_string()], 0);
@@ -655,60 +715,13 @@ impl App {
             return (vec![format!("nothing waits in {dir}")], 0);
         }
         let look = self.look_for_stick();
-        let Some((want, label)) = look.want.clone() else {
-            return (vec![format!("{} wait in {dir}, and nothing says which stick this system was started from ({} is missing)", files(n), sys::RAM_COPY_SOURCE)], 1);
+        let dev = match only_stick(&look, &format!("{} wait in {dir}", files(n))) {
+            Ok(dev) => dev,
+            Err(lines) => return (lines, 1),
         };
-        let dev = match look.same.as_slice() {
-            [dev] => dev.clone(),
-            [] => {
-                let mut v = vec![format!("{} wait in {dir}; the stick this system was started from ({label}, serial {want}) isn't plugged in", files(n))];
-                v.extend(look.other.iter().map(|(d, sr)| format!("another stick's partition, {d}, serial {sr}: never written")));
-                return (v, 1);
-            }
-            more => return (vec![format!("{} wait in {dir}; two partitions have this stick's serial {want} ({}): neither is written", files(n), more.join(", "))], 1),
-        };
-        let r = self.save_pending(&dev);
-        let mut v: Vec<String> = r.saved.iter().map(|p| format!("saved {p} on {dev}")).collect();
-        v.extend(r.failed.iter().map(|(p, why)| format!("not saved {p}: {why}")));
-        if let Some(e) = &r.refused {
-            v.push(format!("{dev} not written: {e}; nothing saved"));
-        }
-        if let Some(e) = &r.mount {
-            v.push(format!("{dev} couldn't be mounted: {e}; nothing saved"));
-        }
-        if let Some(e) = &r.unmount {
-            v.push(format!("{dev} couldn't be unmounted: {e}; the copies in {dir} are kept"));
-        }
-        let code = i32::from(!r.all());
-        (v, code)
+        let r = self.save_pending(dev);
+        (saved_lines(&r, dev, &dir), i32::from(!r.all()))
     }
-}
-
-/// The save's result screen: its title and words.
-fn saved_words(r: &Saved, dir: &str) -> (&'static str, String) {
-    if let Some(e) = &r.refused {
-        let mut t = s::pending_refused(Clean::line(e, cap::LOG_LINE).as_str(), dir);
-        if let Some(u) = &r.unmount {
-            t.push('\n');
-            t.push_str(&s::pending_unmount_failed(Clean::line(u, cap::LOG_LINE).as_str(), dir));
-        }
-        return (s::PENDING_NOT_SAVED_TITLE, t);
-    }
-    if let Some(e) = &r.mount {
-        return (s::PENDING_NOT_SAVED_TITLE, s::pending_mount_failed(&Clean::line(e, cap::LOG_LINE).as_str().to_string(), dir));
-    }
-    let mut t = if r.saved.is_empty() { String::new() } else { s::pending_saved(&files(r.saved.len()), &r.saved.join("\n  ")) };
-    for (p, why) in &r.failed {
-        if !t.is_empty() {
-            t.push('\n');
-        }
-        t.push_str(&s::pending_failed(p, Clean::line(why, cap::LOG_LINE).as_str(), dir));
-    }
-    if let Some(e) = &r.unmount {
-        t.push('\n');
-        t.push_str(&s::pending_unmount_failed(Clean::line(e, cap::LOG_LINE).as_str(), dir));
-    }
-    (if r.all() { s::PENDING_SAVED_TITLE } else { s::PENDING_NOT_SAVED_TITLE }, t)
 }
 
 #[cfg(test)]

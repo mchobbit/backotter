@@ -679,46 +679,57 @@ pub fn list_path() -> String {
 
 /// `bko-holt grub-meta keep|back TARGET DIR`.
 pub fn main(args: &[String]) -> u8 {
-    let list = list_path();
-    let list = Path::new(&list);
-    let owner = super::kept::marker();
-    let owner = Path::new(&owner);
-    let warn = |w: &[String]| {
-        for w in w {
-            eprintln!("warning: bko-holt grub-meta: {w}");
-        }
-    };
-    match args {
-        [what, target, dir] if what == "keep" => match keep(list, owner, target, dir, &mut Real) {
-            Ok((said, warned)) => {
-                println!("grub-meta: {said}");
-                warn(&warned);
-                0
-            }
-            Err(e) => {
-                eprintln!("bko-holt grub-meta: {e}");
-                1
-            }
-        },
-        [what, target, dir] if what == "back" => {
-            let r = back(list, target, dir, &mut Real);
-            for d in &r.done {
-                println!("grub-meta: {d}");
-            }
-            println!(
-                "grub-meta: {} files' metadata put back, {} had it, {} gone, {} warnings",
-                r.done.len(),
-                r.same,
-                r.gone,
-                r.warned.len()
-            );
-            warn(&r.warned);
-            0
-        }
+    // autorewritten
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args[..] {
+        ["keep", target, dir] => main_keep(target, dir),
+        ["back", target, dir] => main_back(target, dir),
         _ => {
             eprintln!("usage: bko-holt grub-meta keep|back TARGET DIR");
             2
         }
+    }
+}
+
+/// Exit status 1 where it made no new list (see above).
+fn main_keep(target: &str, dir: &str) -> u8 {
+    // autorewritten
+    let (list, owner) = (list_path(), super::kept::marker());
+    match keep(Path::new(&list), Path::new(&owner), target, dir, &mut Real) {
+        Ok((said, warned)) => {
+            println!("grub-meta: {said}");
+            print_warnings(&warned);
+            0
+        }
+        Err(e) => {
+            eprintln!("bko-holt grub-meta: {e}");
+            1
+        }
+    }
+}
+
+/// Exit status 0 whatever it couldn't put back (see above).
+fn main_back(target: &str, dir: &str) -> u8 {
+    // autorewritten
+    let r = back(Path::new(&list_path()), target, dir, &mut Real);
+    for line in &r.done {
+        println!("grub-meta: {line}");
+    }
+    println!(
+        "grub-meta: {} files' metadata put back, {} had it, {} gone, {} warnings",
+        r.done.len(),
+        r.same,
+        r.gone,
+        r.warned.len()
+    );
+    print_warnings(&r.warned);
+    0
+}
+
+/// Each as a line that load shows (`Cmd::warns`).
+fn print_warnings(warned: &[String]) {
+    for w in warned {
+        eprintln!("warning: bko-holt grub-meta: {w}");
     }
 }
 
@@ -733,25 +744,32 @@ const WRITERS: [&str; 5] = [
 ];
 
 impl super::commands::Builder<'_> {
-    /// OUT, the generic boot stage up to its tail, with `grub-meta keep` at
-    /// AT and `grub-meta back` last, where a step from AT on runs one of
-    /// GRUB's programs (`WRITERS`); else as it is.
+    /// `around`, with the layout's GRUB directory.
     pub(crate) fn grub_meta_around(&self, t: &str, at: usize, out: &mut Vec<super::commands::Cmd>) {
-        use super::commands::Cmd;
-        if !out[at..]
-            .iter()
-            .flat_map(|c| &c.argv)
-            .any(|a| WRITERS.iter().any(|w| a.contains(w)))
-        {
-            return;
-        }
-        let exe = std::env::current_exe()
-            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
-        let dir = self.grub_dir();
-        let step = |what: &str| Cmd::new(&[exe.as_str(), "grub-meta", what, t, dir]).warns();
-        out.push(step("back").why(format!("{dir}: the files GRUB's programs made anew get back the mode, owner, ACLs and other extended attributes they were restored with (a SELinux label only where a file has none)")));
-        out.insert(at, step("keep").why(format!("{dir}: each restored file's mode, owner and extended attributes, kept (those a run of this stage that stopped kept stay)")));
+        around(self.grub_dir(), t, at, out);
     }
+}
+
+/// OUT, the generic boot stage up to its tail, with `grub-meta keep` at AT
+/// and `grub-meta back` last, both of DIR in the target T, where a step from
+/// AT on runs one of GRUB's programs (`WRITERS`); else as it is.
+fn around(dir: &str, t: &str, at: usize, out: &mut Vec<super::commands::Cmd>) {
+    // autorewritten
+    let writes = |arg: &String| WRITERS.iter().any(|w| arg.contains(w));
+    if !out[at..].iter().flat_map(|c| &c.argv).any(writes) {
+        return;
+    }
+    // It can't be told where /proc isn't mounted, say; the name alone is then
+    // looked up in PATH.
+    let exe = std::env::current_exe()
+        .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+    let step = |what: &str, why: String| {
+        super::commands::Cmd::new(&[exe.as_str(), "grub-meta", what, t, dir])
+            .warns()
+            .why(why)
+    };
+    out.insert(at, step("keep", format!("{dir}: each restored file's mode, owner and extended attributes, kept (those a run of this stage that stopped kept stay)")));
+    out.push(step("back", format!("{dir}: the files GRUB's programs made anew get back the mode, owner, ACLs and other extended attributes they were restored with (a SELinux label only where a file has none)")));
 }
 
 #[cfg(test)]

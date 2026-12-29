@@ -1445,70 +1445,80 @@ pub struct Dataset {
     pub mounted: bool,
     /// Its key isn't loaded (`keystatus` `unavailable`).
     pub locked: bool,
-    /// It holds more than one with no files does, or little more: load names those
-    /// in a note, and asks about none.
+    /// It holds more than `SMALL`. One with no files doesn't, nor one with
+    /// next to none: load names such a one in a note, and doesn't ask about it.
     pub files: bool,
 }
 
 impl Dataset {
+    /// Whether it has a mount point of its own, or fstab or a unit gives it
+    /// one (`legacy`). With `canmount=off` nothing mounts it, whatever its
+    /// `mountpoint`.
+    fn placed(&self) -> bool {
+        self.canmount != "off" && (self.mountpoint == "legacy" || self.mountpoint.starts_with('/'))
+    }
+
     /// Why no run has it, though none is refused for it: nothing mounts it
     /// and it has no mount point of its own, to read it at or for a restore
-    /// to mount it at.  It is fstab's or a unit's to mount (Docker's zfs
-    /// driver's layers, a `noauto` or `nofail` line), or a backup received
-    /// from elsewhere; without files, as a rule the parent of others.
+    /// to mount it at.
+    ///
+    /// A `legacy` one is fstab's or a unit's to mount (Docker's zfs driver's
+    /// layers, a `noauto` or `nofail` line). Another one with files is a
+    /// backup received from elsewhere; without files, it is as a rule the
+    /// parent of others, and not worth a line.
     fn unplaced(&self) -> Option<&'static str> {
-        let legacy = self.mountpoint == "legacy" && self.canmount != "off";
-        if self.mounted || !legacy && !self.files || legacy && self.locked {
-            return None;
-        }
-        match self.mountpoint.as_str() {
-            _ if legacy => Some("mountpoint=legacy"),
-            _ if self.canmount == "off" => Some("canmount=off"),
-            m => (!m.starts_with('/')).then_some("mountpoint=none"),
+        // autorewritten
+        let legacy = self.placed() && self.mountpoint == "legacy";
+        if self.mounted || self.placed() && !legacy {
+            None
+        } else if legacy {
+            (!self.locked).then_some("mountpoint=legacy")
+        } else if !self.files {
+            None
+        } else if self.canmount == "off" {
+            Some("canmount=off")
+        } else {
+            Some("mountpoint=none")
         }
     }
 }
 
 /// The filesystem datasets of the recorded disks' pools.
 pub fn datasets(layout: &Value) -> Vec<Dataset> {
+    // autorewritten
     let pools = layout_pools(layout);
-    layout
-        .arr_at(&["storage", "zfs", "tools", "datasets"])
-        .iter()
-        .filter(|d| d.get_str("type") == Some("filesystem"))
-        .filter_map(|d| {
-            let name = d.get_str("name")?.to_string();
-            if !pools.contains(pool_of(&name)) {
-                return None;
-            }
-            Some(Dataset {
-                mountpoint: d.get_str("mountpoint").unwrap_or("none").to_string(),
-                canmount: d.get_str("canmount").unwrap_or("on").to_string(),
-                mounted: d.get_str("mounted") == Some("yes"),
-                locked: d.get_str("keystatus") == Some("unavailable"),
-                files: d.get("referenced").and_then(Value::as_u64) > Some(SMALL),
-                name,
-            })
+    let sets = layout.arr_at(&["storage", "zfs", "tools", "datasets"]);
+    let read = |d: &Value| {
+        let name = d.get_str("name")?;
+        let ours = d.get_str("type") == Some("filesystem") && pools.contains(pool_of(name));
+        ours.then(|| Dataset {
+            name: name.to_string(),
+            mountpoint: d.get_str("mountpoint").unwrap_or("none").to_string(),
+            canmount: d.get_str("canmount").unwrap_or("on").to_string(),
+            mounted: d.get_str("mounted") == Some("yes"),
+            locked: d.get_str("keystatus") == Some("unavailable"),
+            files: d.get_u64("referenced").is_some_and(|n| n > SMALL),
         })
-        .collect()
+    };
+    sets.iter().filter_map(read).collect()
 }
 
 /// The volumes of the recorded disks' pools that have no device among DEVS
 /// (`volmode=none`, a key not loaded), so that nothing sees what is on them.
+/// None is known where udev doesn't say of a device which volume it is.
 pub fn shut_volumes(layout: &Value, devs: &[Dev]) -> Vec<String> {
-    let pools = layout_pools(layout);
-    // (Where udev says of no device which volume it is, none is known.)
+    // autorewritten
     let unknown = |d: &Dev| d.name.starts_with("zd") && d.volume.is_none();
-    let sets: &[Value] = if devs.iter().any(unknown) {
-        &[]
-    } else {
-        layout.arr_at(&["storage", "zfs", "tools", "datasets"])
-    };
+    if devs.iter().any(unknown) {
+        return Vec::new();
+    }
+    let pools = layout_pools(layout);
+    let has_device = |v: &str| devs.iter().any(|d| d.volume.as_deref() == Some(v));
+    let sets = layout.arr_at(&["storage", "zfs", "tools", "datasets"]);
     sets.iter()
         .filter(|d| d.get_str("type") == Some("volume"))
         .filter_map(|d| d.get_str("name"))
-        .filter(|v| pools.contains(pool_of(v)))
-        .filter(|v| !devs.iter().any(|d| d.volume.as_deref() == Some(v)))
+        .filter(|v| pools.contains(pool_of(v)) && !has_device(v))
         .map(str::to_string)
         .collect()
 }
@@ -1517,34 +1527,22 @@ pub fn shut_volumes(layout: &Value, devs: &[Dev]) -> Vec<String> {
 /// setup doesn't ask about, only said by every run (`zfs`).
 pub(super) fn only_said(layout: &Value, devs: &[Dev]) -> BTreeSet<String> {
     let sources = layout.arr_at(&["storage", "backup_sources"]);
-    let read = |n: &str| sources.iter().any(|s| s.get_str("source") == Some(n));
-    let sets = datasets(layout).into_iter();
-    sets.filter(|d| d.unplaced().is_some() && !read(&d.name))
-        .map(|d| d.name)
-        .chain(shut_volumes(layout, devs))
-        .collect()
-}
-
-/// How many datasets that are only said are named one by one.
-const SAID_NAMED: usize = 5;
-
-/// NAMES, the first of them, for a sentence.
-fn some(names: &[String]) -> String {
-    let named = names[..names.len().min(SAID_NAMED)].join(", ");
-    match names.len().saturating_sub(SAID_NAMED) {
-        0 => named,
-        n => format!("{named} and {n} more"),
-    }
+    let read = |name: &str| sources.iter().any(|s| s.get_str("source") == Some(name));
+    let unplaced = datasets(layout)
+        .into_iter()
+        .filter(|d| d.unplaced().is_some() && !read(&d.name));
+    let names = unplaced.map(|d| d.name);
+    names.chain(shut_volumes(layout, devs)).collect()
 }
 
 /// Every dataset that holds files at a mount point is in the tree: as a
-/// source, a hint source, left out by setup (said, unless it is in DROPPED:
-/// a mounted one `plan` took out of the tree, said there), or read
-/// through a read-only mount made for the run (an entry added to ENTRIES);
-/// one nothing mounts and that has no mount point is said, and so are SHUT,
-/// the volumes with no device; refusals go to R, once
-/// ENTRIES has them all (what setup can leave out depends on them).
-#[allow(clippy::too_many_lines)]
+/// source, a hint source, or, where nothing mounts it, read for the run (an
+/// entry added to ENTRIES).
+///
+/// SAID has the last ones, those setup left out (but for DROPPED: mounted
+/// ones that `plan` took out of the tree, and said), those that nothing
+/// mounts and that have no mount point, and SHUT, the volumes with no
+/// device. Refusals go to R.
 pub fn zfs(
     sets: &[Dataset],
     shut: &[String],
@@ -1554,150 +1552,178 @@ pub fn zfs(
     said: &mut Vec<String>,
     r: &mut Refusals,
 ) {
+    // autorewritten
     let mut added = Vec::new();
     let mut unplaced: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    // The datasets refused: code, dataset, why, what to do about it.
-    let mut refused: Vec<(&'static str, &Dataset, String, &str)> = Vec::new();
+    // Refused, but only once all the entries are there: what setup can leave
+    // out depends on them.
+    let mut refused = Vec::new();
     for d in sets {
-        let is_legacy = d.mountpoint == "legacy";
-        let placed = d.canmount != "off" && (d.mountpoint.starts_with('/') || is_legacy);
-        if !placed && d.unplaced().is_none() {
+        let Dataset {
+            name, mountpoint, ..
+        } = d;
+        let why_unplaced = d.unplaced();
+        if !d.placed() && why_unplaced.is_none() {
+            // As a rule the parent of others, without files of its own.
             continue;
         }
-        if placed && !is_legacy && !path_ok(&d.mountpoint) {
+        if d.placed() && mountpoint != "legacy" && !path_ok(mountpoint) {
             r.add(
                 "tree",
                 format!(
-                    "ZFS dataset {}: mountpoint {:?} isn't a plain absolute path",
-                    d.name, d.mountpoint
+                    "ZFS dataset {name}: mountpoint {mountpoint:?} isn't a plain absolute path"
                 ),
             );
             continue;
         }
-        let in_tree = entries.iter().any(|e| {
-            e.fstype == "zfs"
-                && (e.source == d.name
-                    || matches!(&e.origin, Origin::Hint(h) if h.device == d.name))
-        });
-        if in_tree {
+        if entries.iter().any(|e| reads(e, name)) {
             continue;
         }
-        if setup.left_out_dataset(&d.name) {
-            if !dropped.contains(&d.name) {
+        if setup.left_out_dataset(name) {
+            if !dropped.contains(name) {
                 said.push(format!(
-                    "ZFS dataset {} ({}): left out by setup: a restore makes it empty",
-                    d.name, d.mountpoint
+                    "ZFS dataset {name} ({mountpoint}): left out by setup: a restore makes it empty"
                 ));
             }
-            continue;
-        }
-        if let Some(why) = d.unplaced() {
-            unplaced.entry(why).or_default().push(d.name.clone());
-            continue;
-        }
-        if d.locked {
-            refused.push((
-                "zfs_key",
-                d,
-                format!(
-                    "ZFS dataset {} ({}) is encrypted and its key isn't loaded, so it can't be read",
-                    d.name, d.mountpoint
-                ),
-                "load its key (zfs load-key) and mount it before the run",
+        } else if let Some(why) = why_unplaced {
+            unplaced.entry(why).or_default().push(name.clone());
+        } else if let Some(refusal) = unreadable(d, entries.iter().chain(&added)) {
+            refused.push((d, refusal));
+        } else {
+            said.push(format!(
+                "ZFS dataset {name} isn't mounted (canmount=on): backed up at its mount point {mountpoint}"
             ));
-            continue;
+            added.push(read_for_the_run(d));
         }
-        if d.mounted {
-            refused.push((
-                "zfs_unplaced",
-                d,
-                format!(
-                    "ZFS dataset {} is mounted, but not where the dump's backup sources have it",
-                    d.name
-                ),
-                "dump again",
-            ));
-            continue;
-        }
-        if d.canmount != "on" {
-            refused.push((
-                "zfs_unmounted",
-                d,
-                format!(
-                    "ZFS dataset {} (canmount={}, mountpoint {}) isn't mounted, and a restore wouldn't mount it to put its files back (bko-holt load mounts the noauto datasets the dump saw mounted, only)",
-                    d.name, d.canmount, d.mountpoint
-                ),
-                "mount it before the run",
-            ));
-            continue;
-        }
-        if let Some(e) = entries
-            .iter()
-            .chain(added.iter())
-            .find(|e: &&Entry| e.path == d.mountpoint)
-        {
-            refused.push((
-                "zfs_unmounted",
-                d,
-                format!(
-                    "ZFS dataset {} isn't mounted, and its mount point {} holds {} ({}) already",
-                    d.name, d.mountpoint, e.source, e.fstype
-                ),
-                "set its mountpoint",
-            ));
-            continue;
-        }
-        said.push(format!(
-            "ZFS dataset {} isn't mounted (canmount=on): backed up at its mount point {}",
-            d.name, d.mountpoint
-        ));
-        added.push(Entry {
-            path: d.mountpoint.clone(),
-            fstype: "zfs".into(),
-            source: d.name.clone(),
-            device: None,
-            subvol: None,
-            origin: Origin::Unmounted(Hint {
-                device: d.name.clone(),
-                fstype: "zfs".into(),
-                options: DATASET_OPTIONS.into(),
-                command: None,
-            }),
-        });
     }
     for (why, names) in unplaced {
-        let named = some(&names);
-        said.push(match names.len() {
-            1 => format!(
-                "ZFS dataset {named} ({why}) isn't mounted, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank"
-            ),
-            _ => format!(
-                "ZFS datasets {named} ({why}) aren't mounted, so not in the backup: a restore makes them empty, and asks first if the disk isn't blank"
-            ),
-        });
+        let isnt = format!("({why}) isn't mounted");
+        let arent = format!("({why}) aren't mounted");
+        said.push(not_in_backup("dataset", &names, &isnt, &arent));
     }
-    match shut.len() {
-        0 => {}
-        1 => said.push(format!(
-            "ZFS volume {} has no device, so not in the backup: a restore makes it empty, and asks first if the disk isn't blank",
-            some(shut)
-        )),
-        _ => said.push(format!(
-            "ZFS volumes {} have no device, so not in the backup: a restore makes them empty, and asks first if the disk isn't blank",
-            some(shut)
-        )),
+    if !shut.is_empty() {
+        said.push(not_in_backup(
+            "volume",
+            shut,
+            "has no device",
+            "have no device",
+        ));
     }
     if !added.is_empty() {
         entries.extend(added);
         super::sources::sort_parents_first(entries);
     }
-    for (code, d, why, todo) in refused {
-        r.uncovered(
-            code,
-            why,
-            todo,
-            dataset_way_out(&d.name, &d.mountpoint, entries),
-        );
+    for (d, Unreadable { code, why, todo }) in refused {
+        let way_out = dataset_way_out(&d.name, &d.mountpoint, entries);
+        r.uncovered(code, why, todo, way_out);
+    }
+}
+
+/// Whether entry E reads dataset NAME.
+fn reads(e: &Entry, name: &str) -> bool {
+    let hinted = matches!(&e.origin, Origin::Hint(h) if h.device == name);
+    e.fstype == "zfs" && (e.source == name || hinted)
+}
+
+/// Why a dataset can't be read, for a refusal: its code, the reason, and what
+/// to do about it.
+struct Unreadable {
+    code: &'static str,
+    why: String,
+    todo: &'static str,
+}
+
+/// What keeps the run from reading D, which has a mount point and is in none
+/// of ENTRIES: its key isn't loaded, it is mounted where the dump didn't see
+/// it, a restore wouldn't mount it, or one of ENTRIES is at its mount point.
+fn unreadable<'a>(d: &Dataset, mut entries: impl Iterator<Item = &'a Entry>) -> Option<Unreadable> {
+    // autorewritten
+    let Dataset {
+        name,
+        mountpoint,
+        canmount,
+        ..
+    } = d;
+    if d.locked {
+        return Some(Unreadable {
+            code: "zfs_key",
+            why: format!(
+                "ZFS dataset {name} ({mountpoint}) is encrypted and its key isn't loaded, so it can't be read"
+            ),
+            todo: "load its key (zfs load-key) and mount it before the run",
+        });
+    }
+    if d.mounted {
+        return Some(Unreadable {
+            code: "zfs_unplaced",
+            why: format!(
+                "ZFS dataset {name} is mounted, but not where the dump's backup sources have it"
+            ),
+            todo: "dump again",
+        });
+    }
+    if canmount != "on" {
+        return Some(Unreadable {
+            code: "zfs_unmounted",
+            why: format!(
+                "ZFS dataset {name} (canmount={canmount}, mountpoint {mountpoint}) isn't mounted, and a restore wouldn't mount it to put its files back (bko-holt load mounts the noauto datasets the dump saw mounted, only)"
+            ),
+            todo: "mount it before the run",
+        });
+    }
+    let there = entries.find(|e| e.path == *mountpoint)?;
+    Some(Unreadable {
+        code: "zfs_unmounted",
+        why: format!(
+            "ZFS dataset {name} isn't mounted, and its mount point {mountpoint} holds {} ({}) already",
+            there.source, there.fstype
+        ),
+        todo: "set its mountpoint",
+    })
+}
+
+/// The entry of D, which nothing mounts, read for the run at its mount point:
+/// from its snapshot, else a read-only mount.
+fn read_for_the_run(d: &Dataset) -> Entry {
+    // autorewritten
+    Entry {
+        path: d.mountpoint.clone(),
+        fstype: "zfs".into(),
+        source: d.name.clone(),
+        device: None,
+        subvol: None,
+        origin: Origin::Unmounted(Hint {
+            device: d.name.clone(),
+            fstype: "zfs".into(),
+            options: DATASET_OPTIONS.into(),
+            command: None,
+        }),
+    }
+}
+
+/// The line for NAMES, each a WHAT that no backup has: ISNT says why of one,
+/// ARENT of more.
+fn not_in_backup(what: &str, names: &[String], isnt: &str, arent: &str) -> String {
+    let (s, why, them) = match names.len() {
+        1 => ("", isnt, "it"),
+        _ => ("s", arent, "them"),
+    };
+    format!(
+        "ZFS {what}{s} {} {why}, so not in the backup: a restore makes {them} empty, and asks first if the disk isn't blank",
+        some(names)
+    )
+}
+
+/// How many datasets that are only said are named one by one.
+const SAID_NAMED: usize = 5;
+
+/// NAMES, the first of them, for a sentence.
+fn some(names: &[String]) -> String {
+    let (first, rest) = names.split_at(names.len().min(SAID_NAMED));
+    let first = first.join(", ");
+    match rest.len() {
+        0 => first,
+        n => format!("{first} and {n} more"),
     }
 }
 
@@ -1710,16 +1736,13 @@ pub fn zfs(
 /// one of the system's own, where ENTRIES has nothing else), or one under it
 /// is in the tree.
 fn dataset_way_out(name: &str, at: &str, entries: &[Entry]) -> Result<LeftOut, String> {
+    // autorewritten
     if system_mount(at) && !entries.iter().any(|e| e.path == at) {
         return Err(format!("the system has it at {at}"));
     }
-    let under = entries.iter().find(|e| {
-        e.fstype == "zfs"
-            && e.source
-                .strip_prefix(name)
-                .is_some_and(|x| x.starts_with('/'))
-    });
-    match under {
+    let is_under = |ds: &str| ds.strip_prefix(name).is_some_and(|x| x.starts_with('/'));
+    let mut in_tree = entries.iter().filter(|e| e.fstype == "zfs");
+    match in_tree.find(|e| is_under(&e.source)) {
         Some(e) => Err(format!("{}, under it, is in the backup", e.source)),
         None => Ok(LeftOut {
             id: LeftOutId::Dataset(name.to_string()),

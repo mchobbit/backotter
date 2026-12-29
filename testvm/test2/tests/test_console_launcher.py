@@ -281,6 +281,55 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         self.assertEqual(log, ["backup", "restore any"], r.stdout + r.stderr)
         self.assertNotIn("dry run", r.stdout)
 
+    def mondo(self, lib, code=0):
+        """A fake bko-stick-mondo, as the shell line that names it."""
+        path = os.path.join(lib.dir, "bko-stick-mondo")
+        with open(path, "w") as f:
+            f.write('#!/bin/sh\necho "mondo $#" >>"%s"\nexit %d\n' % (lib.log, code))
+        os.chmod(path, 0o755)
+        return 'MONDO="%s"; show_status() { :; }; clear() { :; }\n' % path
+
+    def test_the_menus_mondo_item(self):
+        """Item m starts bko-stick-mondo without options.  Its last words stay until Enter, but for a usual end."""
+        lib = self.lib()
+        for code, keys in ((0, "m\n\n"), (1, "m\n\n\n"), (2, "m\n\n\n")):
+            r, log = lib.run(self.mondo(lib, code) + "menu nested; echo returned", stubs=False, stdin=keys)
+            self.assertEqual(log, ["mondo 0"], r.stdout + r.stderr)
+            self.assertEqual(r.stdout.count("  m) Restore from a Mondo Rescue backup\n"), 2, r.stdout)
+            self.assertTrue(r.stdout.endswith("returned\n"), r.stdout)
+        # One Enter less, and it is still waiting when the input ends: the shell ends there.
+        r, _ = lib.run(self.mondo(lib, 1) + "menu nested; echo returned", stubs=False, stdin="m\n\n")
+        self.assertNotIn("returned", r.stdout)
+
+    def test_an_image_without_it_has_no_mondo_item(self):
+        lib = self.lib()
+        r, log = lib.run('MONDO=/nowhere/x; show_status() { :; }; clear() { :; }\nmenu nested; echo returned', stubs=False, stdin="m\n\n")
+        self.assertEqual(log, [])
+        self.assertNotIn("Mondo", r.stdout + r.stderr)
+        self.assertIn("returned", r.stdout)
+
+    def test_a_dry_runs_menu_refuses_m(self):
+        lib = self.lib()
+        with open(lib.cmdline, "w") as f:
+            f.write("BOOT_IMAGE=/casper/vmlinuz bko.dry-run quiet\n")
+        r, log = lib.run(self.mondo(lib) + "menu nested; echo returned", stubs=False, stdin="m\n\n\n")
+        self.assertEqual(log, [], r.stdout + r.stderr)
+        self.assertIn("A dry run (bko.dry-run): 5, 6 and m aren't started", r.stdout)
+        self.assertIn("returned", r.stdout)
+
+    def test_the_first_notes_name_bko_stick_mondo(self):
+        """Its line is the last one before the prompt, and no wider than 80 columns.  Alone it doesn't bring the notes up."""
+        lib = self.lib()
+        notes = 'hostname() { echo pc; }\nfailed_line() { :; }\nNOTE_S=1\neval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF")"\n'
+        line = "An old Mondo Rescue backup?  Choose Shell, then type: bko-stick-mondo"
+        r, _ = lib.run(self.mondo(lib) + notes + 'ram_line() { echo "from RAM"; }\nfirst_notes', stdin="\n")
+        self.assertIn("\nfrom RAM\n\n%s\n\nEnter: start bko-rescue" % line, r.stdout, r.stderr)
+        self.assertLessEqual(len(line), 80)
+        r, _ = lib.run('MONDO=/nowhere/x\n' + notes + 'ram_line() { echo "from RAM"; }\nfirst_notes', stdin="\n")
+        self.assertNotIn("Mondo", r.stdout)
+        r, _ = lib.run(self.mondo(lib) + notes + 'ram_line() { :; }\nfirst_notes; echo end', stdin="\n")
+        self.assertEqual(r.stdout, "end\n")
+
     def test_a_boot_run_whose_console_died_keeps_no_other_console_waiting(self):
         # RT14 review: the boot's run on the primary console ends with "ended" in its mark; one
         # whose script died first (hung up, killed: boot_run_here never starts it again) is over

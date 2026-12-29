@@ -22,7 +22,11 @@
 # from bko-rescue's shell, as "menu" (an alias the shell gets from $ENV) or
 # "$BKO_MENU" (console --menu).  Enter alone there goes (back) to
 # bko-rescue.  On a dry run's boot (bko.dry-run) the menu won't start items
-# 5 and 6, which write the stick or erase disks.
+# 5, 6 and m, which write the stick or erase disks.
+#
+# A backup that Mondo Rescue made isn't bko-rescue's: bko-stick-mondo restores
+# it (docs/bko-stick-mondo.md).  Menu item m starts it, and the first notes
+# name it, since bko-rescue doesn't.
 #
 # Each console's bko-rescue gets a folder of its own for the mounts of its
 # look for backups (BKO_STORE_BASE, /run/bko-store/<tty>; bko-store scan):
@@ -58,6 +62,7 @@ LOWMEM_MARK=/run/backotter-lowmem        # the initrd's: the automatic low-RAM m
 BOOT_MARK=/run/backotter/boot-backup     # made by the one console that starts the boot's run
 BACKUP=/usr/local/bin/bko-stick-backup
 RESTORE=/usr/local/bin/bko-stick-restore
+MONDO=/usr/local/bin/bko-stick-mondo
 STICK_LOCK=/run/backotter/stick.lock     # bko-stick-lib's stick_lock: held while a stick tool runs
 CMDLINE=/proc/cmdline                   # cmdline_has's (the other readers say /proc/cmdline, for their tests)
 RESCUE=/usr/local/bin/bko-rescue
@@ -226,6 +231,14 @@ run_restore() {
     rc=$?
     [[ ${2:-} != boot ]] || : >"$BOOT_MARK/ended"
     restore_result_screen "$rc" "$1"
+}
+
+# run_mondo: bko-stick-mondo in the foreground on this tty.  It says itself how
+# it ended; if that was before its last screen, the menu waits, so that it can be
+# read.  At its end it restarts the computer by itself.
+run_mondo() {
+    clear 2>/dev/null
+    "$MONDO" || read -r -p "Press Enter to continue. " _
 }
 
 # hard_reboot, hard_poweroff: bko-stick-lib's, which says why a restore ends
@@ -486,6 +499,9 @@ notes_screen() {
     for part in "$ram" "$net" "$note" "$failed"; do
         [[ -z $part ]] || text+=$'\n'$part$'\n'
     done
+    # DECISION(mondo-menu-item): the first notes and the text menu name bko-stick-mondo; bko-rescue doesn't.
+    # Alternative: a line on bko-rescue's own "no backups" screen.  User, 2026-12-29.
+    [[ ! -x $MONDO ]] || text+=$'\nAn old Mondo Rescue backup?  Choose Shell, then type: bko-stick-mondo\n'
     printf '%s\nEnter: start bko-rescue (or wait %s s; "menu" in its shell shows this again) ' "$text" "$1"
 }
 
@@ -552,9 +568,9 @@ stick_busy_elsewhere() {
 # backup or restore, its result screen's "menu") or failed (bko-rescue's
 # failures in a row; STATUS its last exit status).  With none (no
 # bko-rescue) it never returns.  No terminal to read from: exit, and agetty
-# starts a fresh console.  A dry run's boot: items 5 and 6 refused.
+# starts a fresh console.  A dry run's boot: items 5, 6 and m refused.
 menu() {
-    local choice back= dry=no
+    local choice back= dry=no writes="5 and 6"
     case ${1:-} in
         nested | left) back="  Enter: back to bko-rescue" ;;
         busy) back="  Enter: start bko-rescue, once that run has ended" ;;
@@ -562,6 +578,7 @@ menu() {
         failed) back="  Enter: start bko-rescue again" ;;
     esac
     ! cmdline_has "$DRY_ARG" || dry=yes
+    [[ ! -x $MONDO ]] || writes="5, 6 and m"
     while :; do
         clear 2>/dev/null
         show_status
@@ -570,7 +587,7 @@ menu() {
             echo
         fi
         if [[ $dry == yes ]]; then
-            echo "A dry run (bko.dry-run): 5 and 6 aren't started; boot BackOtter's other entries for them."
+            echo "A dry run (bko.dry-run): $writes aren't started; boot BackOtter's other entries for them."
             echo
         fi
         echo "  1) Shell"
@@ -580,10 +597,11 @@ menu() {
         echo "  5) Back up this PC to this stick"
         # From this stick or any other disk (boot-menu.md, OQ3): always shown.
         echo "  6) Restore this PC"
+        [[ ! -x $MONDO ]] || echo "  m) Restore from a Mondo Rescue backup"
         [[ -z $back ]] || echo "$back"
         echo
         read -r -p "Choose [1-6]: " choice || exit 0
-        if [[ $dry == yes && ( $choice == 5 || $choice == 6 ) ]]; then
+        if [[ $dry == yes && $choice == [56m] ]]; then
             read -r -p "Not in a dry run: it writes the stick or erases disks.  Press Enter to continue. " _ || exit 0
             continue
         fi
@@ -594,6 +612,7 @@ menu() {
             4) systemctl poweroff ;;
             5) run_backup ;;
             6) run_restore any ;;
+            m) [[ ! -x $MONDO ]] || run_mondo ;;
             "") [[ -z $back ]] || return 0 ;;
         esac
     done

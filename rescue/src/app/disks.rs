@@ -133,17 +133,30 @@ pub fn refusal(code: &str, text: &str) -> String {
     ours.to_string()
 }
 
+/// A size on screen; nothing where bko-holt doesn't give it.
+fn gb_given(bytes: Option<u64>) -> String {
+    bytes.map(gb).unwrap_or_default()
+}
+
+/// By how much the partition changes, in percent.
+fn change_of(z: &Size) -> String {
+    pct(z.change_pct.unwrap_or(0.0))
+}
+
 /// The partition a size verdict changes, as the screens name it.
 fn mount_of(sz: &Size) -> String {
-    Clean::line(
-        sz.mount
-            .as_deref()
-            .or(sz.partition.as_deref())
-            .unwrap_or("the largest partition"),
+    match &sz.mount {
+        Some(mount) => line(mount, 64),
+        None => partition_of(sz),
+    }
+}
+
+/// The same by its device's name, whatever is mounted from it.
+fn partition_of(z: &Size) -> String {
+    line(
+        z.partition.as_deref().unwrap_or("the largest partition"),
         64,
     )
-    .as_str()
-    .to_string()
 }
 
 /// What a grow changes, as the screens name it: the mount (`mount_of`),
@@ -152,52 +165,36 @@ fn mount_of(sz: &Size) -> String {
 /// pool, a filesystem that didn't fill its partition), the partition, with
 /// the sentence that says so.
 fn grow_of(z: &Size) -> (String, Option<String>) {
-    match &z.grow_stays {
-        Some(why) => {
-            let part = Clean::line(
-                z.partition.as_deref().unwrap_or("the largest partition"),
-                64,
-            )
-            .as_str()
-            .to_string();
-            let keeps = z
-                .mount
-                .as_deref()
-                .map(|m| Clean::line(m, 64).as_str().to_string());
-            (
-                part,
-                Some(s::stays(
-                    keeps.as_deref(),
-                    Clean::line(why, cap::LINE).as_str(),
-                )),
-            )
-        }
-        None => (mount_of(z), None),
-    }
+    let Some(why) = &z.grow_stays else {
+        return (mount_of(z), None);
+    };
+    let keeps = z.mount.as_deref().map(|m| line(m, 64));
+    let stays = s::stays(keeps.as_deref(), &line(why, cap::LINE));
+    (partition_of(z), Some(stays))
 }
 
 /// The LV `--fit SRC=fill-lv` would grow with the partition
 /// (`grow.lv`, holt-json.md's open question 37), where it can: its mount
 /// (its name where it has none), its name, and its new size.
 fn lv_grows(z: &Size) -> Option<(String, String, u64)> {
-    let l = z.grow_lv.as_ref().filter(|l| l.possible)?;
-    let name = Clean::line(l.name.as_deref()?, 64).as_str().to_string();
-    let m = l
-        .mount
-        .as_deref()
-        .map_or_else(|| name.clone(), |m| Clean::line(m, 64).as_str().to_string());
-    Some((m, name, l.to_bytes?))
+    let lv = z.grow_lv.as_ref().filter(|lv| lv.possible)?;
+    let name = line(lv.name.as_deref()?, 64);
+    let mount = match &lv.mount {
+        Some(mount) => line(mount, 64),
+        None => name.clone(),
+    };
+    Some((mount, name, lv.to_bytes?))
 }
 
 /// bko-holt's reason for a refused fit, put short: its leading `--fit
 /// SRC=fill-lv: ` goes (the screen names the disk itself).
 fn why_short(w: &str) -> String {
-    let w = w
+    let reason = w
         .strip_prefix("--fit ")
-        .and_then(|r| r.split_once(": "))
-        .filter(|(a, _)| !a.contains(' '))
-        .map_or(w, |(_, b)| b);
-    Clean::line(w, cap::LINE).as_str().to_string()
+        .and_then(|rest| rest.split_once(": "))
+        .filter(|(fit, _)| !fit.contains(' '))
+        .map_or(w, |(_, reason)| reason);
+    line(reason, cap::LINE)
 }
 
 /// A candidate's size line for one old disk, and why it can't be taken
@@ -208,68 +205,74 @@ fn why_short(w: &str) -> String {
 /// the LV of what is mounted can grow with the partition, the row names
 /// the mount.
 fn size_line(src: &Pair, c: &Disk, fit: bool, fill_lv: bool) -> (Option<String>, Option<String>) {
-    let sz = c.size_for(&src.source.name);
+    // autorewritten
+    let Some(z) = c.size_for(&src.source.name) else {
+        return (None, None);
+    };
     let diff = gb(c.size_bytes.abs_diff(src.source.size_bytes));
-    let Some(z) = sz else { return (None, None) };
-    let m = mount_of(z);
-    let (old, new) = (
-        z.old_bytes.map(gb).unwrap_or_default(),
-        z.new_bytes.map(gb).unwrap_or_default(),
-    );
-    let no_fit = (!fit).then(|| s::NO_FIT_SMALLER.to_string());
-    let g = grow_of(z).0;
-    match fits(sz) {
-        Fits::Same => (None, None),
-        Fits::LittleSmaller(_) if z.verdict == "smaller_slack" => {
-            (Some(s::row_slack(&diff)), no_fit)
+    let (old, new) = (gb_given(z.old_bytes), gb_given(z.new_bytes));
+    let (row, smaller) = match fits(Some(z)) {
+        Fits::Same => return (None, None),
+        Fits::Refused => {
+            let (row, why) = refused_size(z);
+            return (Some(row), Some(why));
         }
-        Fits::LittleSmaller(_) => (Some(s::row_smaller(&diff, &m, &old, &new)), no_fit),
-        Fits::MuchSmaller(_) | Fits::BeyondLimit => (
-            Some(s::row_much_smaller(
-                &m,
-                &old,
-                &new,
-                &pct(z.change_pct.unwrap_or(0.0)),
-            )),
-            no_fit,
-        ),
-        Fits::LittleBigger(_) if !fit => (Some(s::row_much_bigger(&diff)), None),
-        Fits::LittleBigger(_) => (Some(s::row_bigger(&diff, &g, &old, &new)), None),
+        Fits::LittleSmaller(_) if z.verdict == "smaller_slack" => (s::row_slack(&diff), true),
+        Fits::LittleSmaller(_) => (s::row_smaller(&diff, &mount_of(z), &old, &new), true),
+        Fits::MuchSmaller(_) | Fits::BeyondLimit => {
+            let row = s::row_much_smaller(&mount_of(z), &old, &new, &change_of(z));
+            (row, true)
+        }
+        Fits::LittleBigger(_) if fit => (s::row_bigger(&diff, &grow_of(z).0, &old, &new), false),
         Fits::MuchBigger if fit && z.grow_to.is_some() => {
-            let g = lv_grows(z).filter(|_| fill_lv).map_or(g, |l| l.0);
-            (Some(s::row_much_bigger_grow(&diff, &g)), None)
+            let lv_mount = lv_grows(z).filter(|_| fill_lv).map(|(mount, _, _)| mount);
+            let grows = lv_mount.unwrap_or_else(|| grow_of(z).0);
+            (s::row_much_bigger_grow(&diff, &grows), false)
         }
-        Fits::MuchBigger => (Some(s::row_much_bigger(&diff)), None),
-        Fits::Refused => match z.verdict.as_str() {
-            "data_wont_fit" => {
-                let (used, most, need) = (
-                    z.used_bytes.map(gb).unwrap_or_default(),
-                    z.most_bytes.map(gb).unwrap_or_default(),
-                    z.needed_bytes.map(gb).unwrap_or_default(),
-                );
-                (
-                    Some(s::row_wont_fit(&m, &used, &most)),
-                    Some(s::wont_fit(&m, &used, &most, &need)),
-                )
-            }
-            "cant_resize" => {
-                let why = z
-                    .why
-                    .as_deref()
-                    .map(|w| Clean::line(w, cap::LINE).as_str().to_string())
-                    .unwrap_or_else(|| s::CANT_RESIZE_WHY.to_string());
-                let used = z.used_bytes.map(gb);
-                (
-                    Some(s::row_cant_resize(&m, used.as_deref())),
-                    Some(s::cant_resize(&why, &m, used.as_deref())),
-                )
-            }
-            v => {
-                let v = Clean::line(v, 32).as_str().to_string();
-                (Some(s::row_unknown(&v)), Some(s::unknown_verdict(&v)))
-            }
-        },
+        Fits::LittleBigger(_) | Fits::MuchBigger => (s::row_much_bigger(&diff), false),
+    };
+    let why = (smaller && !fit).then(|| s::NO_FIT_SMALLER.to_string());
+    (Some(row), why)
+}
+
+/// The size line of a disk that can't be taken for its size, and why.
+fn refused_size(z: &Size) -> (String, String) {
+    // autorewritten
+    let m = mount_of(z);
+    match z.verdict.as_str() {
+        "data_wont_fit" => {
+            let (used, most) = (gb_given(z.used_bytes), gb_given(z.most_bytes));
+            let need = gb_given(z.needed_bytes);
+            (
+                s::row_wont_fit(&m, &used, &most),
+                s::wont_fit(&m, &used, &most, &need),
+            )
+        }
+        "cant_resize" => {
+            let why = match &z.why {
+                Some(why) => line(why, cap::LINE),
+                None => s::CANT_RESIZE_WHY.to_string(),
+            };
+            let used = z.used_bytes.map(gb);
+            (
+                s::row_cant_resize(&m, used.as_deref()),
+                s::cant_resize(&why, &m, used.as_deref()),
+            )
+        }
+        verdict => {
+            let verdict = line(verdict, 32);
+            (s::row_unknown(&verdict), s::unknown_verdict(&verdict))
+        }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn size_line_for_test(
+    src: &Pair,
+    c: &Disk,
+    fit: bool,
+) -> (Option<String>, Option<String>) {
+    size_line(src, c, fit, false)
 }
 
 /// The body rows an 80x24 screen has above a three-row list, OK and its
@@ -284,15 +287,6 @@ fn lv_body_fits(text: &str) -> bool {
     )
     .len()
         <= LV_BODY_ROOM
-}
-
-#[cfg(test)]
-pub(crate) fn size_line_for_test(
-    src: &Pair,
-    c: &Disk,
-    fit: bool,
-) -> (Option<String>, Option<String>) {
-    size_line(src, c, fit, false)
 }
 
 impl App {

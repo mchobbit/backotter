@@ -250,13 +250,12 @@ pub fn mount(sys: &Sys, dev: &str, kname: &str, dir: &str) -> Result<String, Str
     Ok(format!("{dev} at {dir}: {done}"))
 }
 
-/// DIR as a mount point: absolute, not `/`, no `.` or `..`.
-fn plain_dir(dir: &str) -> Option<String> {
-    let d = dir.trim_end_matches('/');
-    let mut parts = d.strip_prefix('/')?.split('/');
-    parts
-        .all(|c| !matches!(c, "" | "." | ".."))
-        .then(|| d.to_string())
+/// DIR as a mount point, without a trailing `/`: absolute, not `/`, no `.`
+/// or `..`.
+fn plain_dir(dir: &str) -> Option<&str> {
+    let dir = dir.trim_end_matches('/');
+    let mut parts = dir.strip_prefix('/')?.split('/');
+    parts.all(|c| !matches!(c, "" | "." | "..")).then_some(dir)
 }
 
 /// The command's arguments: DEVICE and DIR.
@@ -268,61 +267,50 @@ fn parse_args(args: &[String]) -> Result<(String, String), String> {
 /// not, ending with USAGE: `xfs-mount`'s and `ro-mount`'s
 /// (`crate::rolog`).
 pub(crate) fn device_and_dir(args: &[String], usage: &str) -> Result<(String, String), String> {
+    // autorewritten
     let [dev, dir] = args else {
         return Err(usage.to_string());
     };
     if args.iter().any(|a| a.contains('\0')) {
         return Err(format!("a NUL in an argument\n{usage}"));
     }
-    if !dev.starts_with("/dev/") || dev.len() == "/dev/".len() {
+    if dev.strip_prefix("/dev/").is_none_or(str::is_empty) {
         return Err(format!("{dev:?} isn't a device (/dev/...)\n{usage}"));
     }
-    let dir = plain_dir(dir).ok_or_else(|| {
-        format!(
-            "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{usage}"
-        )
-    })?;
-    Ok((dev.clone(), dir))
+    let Some(dir) = plain_dir(dir) else {
+        return Err(format!(
+            "{dir:?} isn't a directory to mount on \
+             (an absolute path other than /, without . or ..)\n{usage}"
+        ));
+    };
+    Ok((dev.clone(), dir.to_string()))
 }
 
 /// `bko-holt xfs-mount DEVICE DIR`.
 pub fn main(args: &[String]) -> u8 {
-    let (dev, dir) = match parse_args(args) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("bko-holt xfs-mount: {e}");
-            return 2;
-        }
+    let (status, message) = match xfs_mount(args) {
+        Ok(done) => (0, done),
+        Err(failed) => failed,
     };
+    eprintln!("bko-holt xfs-mount: {message}");
+    status
+}
+
+/// The command: what was done, or its exit status and why not.
+fn xfs_mount(args: &[String]) -> Result<String, (u8, String)> {
+    // autorewritten
+    let (dev, dir) = parse_args(args).map_err(|e| (2, e))?;
     if !cfg!(target_os = "linux") {
-        eprintln!("bko-holt xfs-mount: Linux only");
-        return 2;
+        return Err((2, "Linux only".into()));
     }
     let sys = Sys::host();
     if !sys.privileged {
-        eprintln!("bko-holt xfs-mount: run it as root");
-        return 1;
+        return Err((1, "run it as root".into()));
     }
-    let kname = match std::fs::canonicalize(&dev) {
-        Ok(p) => p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        Err(e) => {
-            eprintln!("bko-holt xfs-mount: {dev}: {e}");
-            return 1;
-        }
-    };
-    match mount(&sys, &dev, &kname, &dir) {
-        Ok(what) => {
-            eprintln!("bko-holt xfs-mount: {what}");
-            0
-        }
-        Err(e) => {
-            eprintln!("bko-holt xfs-mount: {e}");
-            1
-        }
-    }
+    // /dev/mapper/NAME is a link to the kernel's own name, /dev/dm-N.
+    let node = std::fs::canonicalize(&dev).map_err(|e| (1, format!("{dev}: {e}")))?;
+    let kname = node.file_name().unwrap_or_default().to_string_lossy();
+    mount(&sys, &dev, &kname, &dir).map_err(|e| (1, e))
 }
 
 #[cfg(test)]

@@ -551,152 +551,221 @@ pub struct Staged {
 }
 
 /// Stages LAYOUT's raw partitions' images in DIR (made if it isn't there,
-/// and 0700 either way; a symbolic link is refused): each read from
-/// `DEV_DIR/<PARTUUID>` (`/dev/disk/by-partuuid` on a running system),
-/// copied sparse to `DIR/<PARTUUID>.img` (0600), its size the dump's and
-/// its SHA-256 the dump's, else an error (the partition changed since the
-/// dump: dump again) and the image removed.  A PARTUUID that isn't one
-/// file-name word (ASCII letters, digits and `-`), or a partition without
-/// the dump's SHA-256 (64 hex digits), is refused before anything is written.  Other
-/// `*.img` files in DIR are removed, so a reused DIR holds this layout's
-/// images only.
+/// and 0700 either way): each read from `DEV_DIR/<PARTUUID>`
+/// (`/dev/disk/by-partuuid` on a running system) and copied sparse to
+/// `DIR/<PARTUUID>.img` (0600).  Other `*.img` files in DIR are removed, so
+/// a reused DIR holds this layout's images only.
+///
+/// # Errors
+///
+/// Before anything is written: a PARTUUID that isn't one file-name word
+/// (ASCII letters, digits and `-`), or a partition without the dump's
+/// SHA-256 (64 hex digits).  Then a DIR that is a symbolic link, and an
+/// image that can't be made (its device is missing, say), or whose size or
+/// SHA-256 isn't the dump's (the partition changed since: dump again); that
+/// image is removed.
 pub fn stage(
     layout: &Value,
     dir: &std::path::Path,
     dev_dir: &std::path::Path,
 ) -> Result<Vec<Staged>, String> {
-    let raws: Vec<_> = of_layout(layout)
+    // autorewritten
+    // All of them are checked before anything is touched.
+    let wanted = of_layout(layout)
         .into_iter()
-        .filter(|(_, _, r)| r.get("empty").and_then(Value::as_bool) != Some(true))
-        .collect();
-    for (name, uuid, r) in &raws {
+        .filter(|(_, _, raw)| raw.get_bool("empty") != Some(true))
+        .map(|(name, uuid, raw)| Wanted::checked(name, uuid, &raw))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Rebuilt from its components: `link/` and `link/.` are `link`, which
+    // lstat doesn't follow.
+    let dir: std::path::PathBuf = dir.components().collect();
+    private_dir(&dir)?;
+    remove_other_images(&dir, &wanted)?;
+    wanted.iter().map(|w| w.stage(&dir, dev_dir)).collect()
+}
+
+/// An image to stage: its partition's name and PARTUUID, and the size and
+/// SHA-256 the dump has for it.
+struct Wanted {
+    name: String,
+    uuid: String,
+    size: u64,
+    sha256: String,
+}
+
+impl Wanted {
+    /// The image of partition NAME, from its `raw_partition` RAW; refused if
+    /// it can't be named by UUID, or not be checked.
+    fn checked(name: String, uuid: String, raw: &Value) -> Result<Self, String> {
+        // autorewritten
         if uuid.is_empty() {
             return Err(format!("{name}: a raw partition without a PARTUUID"));
         }
         // ext-audit 002: one word under DEV_DIR and DIR.
-        if !crate::sys::safe_name(uuid, b"-") {
+        if !crate::sys::safe_name(&uuid, b"-") {
             return Err(format!(
                 "{name}: its PARTUUID {uuid:?} isn't one (ASCII letters, digits and -)"
             ));
         }
-        match r.get("sha256").and_then(Value::as_str) {
-            None | Some("") => {
-                return Err(format!(
-                    "{name} ({uuid}): the dump has no SHA-256 for it (dump as root)"
-                ));
-            }
-            Some(h) if !is_sha256(h) => {
-                return Err(format!(
-                    "{name} ({uuid}): the dump's SHA-256 for it, {h:?}, isn't one (64 hex digits)"
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    // Rebuilt from its components: `link/` and `link/.` are `link`, which
-    // lstat doesn't follow.
-    let dir: &std::path::Path = &dir.components().collect::<std::path::PathBuf>();
-    private_dir(dir)?;
-    let want: Vec<String> = raws.iter().map(|(_, u, _)| format!("{u}.img")).collect();
-    for e in std::fs::read_dir(dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-    {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.ends_with(".img") && !want.contains(&n) {
-            std::fs::remove_file(e.path()).map_err(|e| format!("{n}: {e}"))?;
-        }
-    }
-    let mut out = Vec::new();
-    for (name, uuid, r) in raws {
-        let want_sha = r.get("sha256").and_then(Value::as_str).unwrap_or_default();
-        let size = r.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-        let dev = dev_dir.join(&uuid);
-        let file = dir.join(format!("{uuid}.img"));
-        // ext-audit 009: no image is left that isn't the dump's.
-        let sha = copy_sparse(&dev, &file, size).map_err(|e| {
-            let _ = std::fs::remove_file(&file);
-            format!("{name}: {e}")
-        })?;
-        if !sha.eq_ignore_ascii_case(want_sha) {
-            let _ = std::fs::remove_file(&file);
+        let sha256 = raw.get_str("sha256").unwrap_or_default().to_string();
+        if sha256.is_empty() {
             return Err(format!(
-                "{name} ({uuid}): its SHA-256 is {sha} now, {want_sha} in the dump: it changed since, so dump again"
+                "{name} ({uuid}): the dump has no SHA-256 for it (dump as root)"
             ));
         }
-        out.push(Staged {
-            partuuid: uuid,
-            file,
-            bytes: size,
-            sha256: sha,
-        });
+        if !is_sha256(&sha256) {
+            return Err(format!(
+                "{name} ({uuid}): the dump's SHA-256 for it, {sha256:?}, isn't one (64 hex digits)"
+            ));
+        }
+        let size = raw.get_u64("size_bytes").unwrap_or(0);
+        Ok(Self {
+            name,
+            uuid,
+            size,
+            sha256,
+        })
     }
-    Ok(out)
+
+    /// Stages it in DIR, from its partition in `DEV_DIR`.
+    fn stage(&self, dir: &std::path::Path, dev_dir: &std::path::Path) -> Result<Staged, String> {
+        // autorewritten
+        let file = dir.join(format!("{}.img", self.uuid));
+        let sha256 = self
+            .copy_checked(&dev_dir.join(&self.uuid), &file)
+            .inspect_err(|_| {
+                // ext-audit 009: no image is left that isn't the dump's.
+                let _ = std::fs::remove_file(&file);
+            })?;
+        Ok(Staged {
+            partuuid: self.uuid.clone(),
+            file,
+            bytes: self.size,
+            sha256,
+        })
+    }
+
+    /// Copies DEV to FILE, and returns its SHA-256: an error if it isn't the
+    /// dump's.
+    fn copy_checked(
+        &self,
+        dev: &std::path::Path,
+        file: &std::path::Path,
+    ) -> Result<String, String> {
+        // autorewritten
+        let (name, uuid, want) = (&self.name, &self.uuid, &self.sha256);
+        let sha256 = copy_sparse(dev, file, self.size).map_err(|e| format!("{name}: {e}"))?;
+        if !sha256.eq_ignore_ascii_case(want) {
+            return Err(format!(
+                "{name} ({uuid}): its SHA-256 is {sha256} now, {want} in the dump: it changed since, so dump again"
+            ));
+        }
+        Ok(sha256)
+    }
+}
+
+/// Removes every `*.img` of DIR that isn't one of WANTED's.
+fn remove_other_images(dir: &std::path::Path, wanted: &[Wanted]) -> Result<(), String> {
+    // autorewritten
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some(uuid) = name.strip_suffix(".img")
+            && !wanted.iter().any(|w| w.uuid == uuid)
+        {
+            std::fs::remove_file(entry.path()).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// `bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR`: the dump LAYOUT's
 /// raw partitions copied sparse into DIR, a line each on standard output
 /// ("PARTUUID BYTES SHA256"); the caller bind-mounts DIR at
-/// TREE/.bko-holt/rawpart for the backup.  Exit 0, 1 on a failure (a size
-/// or SHA-256 not the dump's), 2 on bad arguments.
+/// TREE/.bko-holt/rawpart for the backup.  Exit 0, 1 on a failure (a layout
+/// that can't be read, a size or SHA-256 not the dump's), 2 on bad arguments.
 pub fn main(args: &[String]) -> u8 {
-    let usage = "usage: bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR";
-    let mut dev_dir = std::path::PathBuf::from("/dev/disk/by-partuuid");
-    let mut pos = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--dev-dir" => match it.next() {
-                Some(d) => dev_dir = d.into(),
-                None => {
-                    eprintln!("{usage}");
-                    return 2;
-                }
-            },
-            "-h" | "--help" => {
-                println!(
-                    "{usage}\n\nCopies the raw partitions a bko-holt dump lists (storage.disks[].partitions[].raw_partition, not the empty slots) sparse into DIR as PARTUUID.img, each checked against the dump's size and SHA-256, and removes DIR's other .img files.  Bind-mount DIR at TREE{RAWPART_DIR} while backing up TREE."
-                );
-                return 0;
-            }
-            x if x.starts_with('-') => {
-                eprintln!("{usage}");
-                return 2;
-            }
-            x => pos.push(x.to_string()),
-        }
-    }
-    let [layout, dir] = pos.as_slice() else {
-        eprintln!("{usage}");
-        return 2;
-    };
-    let v =
-        match crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
-            .map_err(|e| e.to_string())
-            .and_then(|t| crate::json::parse(&t).map_err(|e| e.to_string()))
-        {
-            Ok(v) => v,
+    // autorewritten
+    const USAGE: &str = "usage: bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR";
+    match StageArgs::parse(args) {
+        Some(StageArgs::Stage {
+            layout,
+            dir,
+            dev_dir,
+        }) => match stage_file(layout, dir, dev_dir) {
+            Ok(()) => 0,
             Err(e) => {
-                eprintln!("bko-holt rawpart-stage: {layout}: {e}");
-                return 1;
+                eprintln!("bko-holt rawpart-stage: {e}");
+                1
             }
-        };
-    match stage(&v, std::path::Path::new(dir), &dev_dir) {
-        Ok(st) => {
-            for s in &st {
-                println!("{} {} {}", s.partuuid, s.bytes, s.sha256);
-            }
-            eprintln!(
-                "bko-holt rawpart-stage: {} raw partition images in {dir}",
-                st.len()
+        },
+        Some(StageArgs::Help) => {
+            println!(
+                "{USAGE}\n\nCopies the raw partitions a bko-holt dump lists (storage.disks[].partitions[].raw_partition, not the empty slots) sparse into DIR as PARTUUID.img, each checked against the dump's size and SHA-256, and removes DIR's other .img files.  Bind-mount DIR at TREE{RAWPART_DIR} while backing up TREE."
             );
             0
         }
-        Err(e) => {
-            eprintln!("bko-holt rawpart-stage: {e}");
-            1
+        None => {
+            eprintln!("{USAGE}");
+            2
         }
     }
+}
+
+/// What the arguments of `rawpart-stage` ask for.
+enum StageArgs<'a> {
+    Help,
+    Stage {
+        layout: &'a str,
+        dir: &'a str,
+        dev_dir: &'a str,
+    },
+}
+
+impl<'a> StageArgs<'a> {
+    /// None: bad arguments.  The first bad option or `--help` counts, and
+    /// the number of operands only without either.
+    fn parse(args: &'a [String]) -> Option<Self> {
+        // autorewritten
+        let mut dev_dir = "/dev/disk/by-partuuid";
+        let mut operands = Vec::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            match arg {
+                "--dev-dir" => dev_dir = args.next()?,
+                "-h" | "--help" => return Some(Self::Help),
+                _ if arg.starts_with('-') => return None,
+                _ => operands.push(arg),
+            }
+        }
+        let [layout, dir] = operands[..] else {
+            return None;
+        };
+        Some(Self::Stage {
+            layout,
+            dir,
+            dev_dir,
+        })
+    }
+}
+
+/// `stage` of the dump in the file LAYOUT, and what it staged printed.
+fn stage_file(layout: &str, dir: &str, dev_dir: &str) -> Result<(), String> {
+    // autorewritten
+    use std::path::Path;
+    let dump = crate::bytes::read_to_string_bounded(Path::new(layout), crate::LAYOUT_MAX)
+        .map_err(|e| e.to_string())
+        .and_then(|text| crate::json::parse(&text).map_err(|e| e.to_string()))
+        .map_err(|e| format!("{layout}: {e}"))?;
+    let staged = stage(&dump, Path::new(dir), Path::new(dev_dir))?;
+    for s in &staged {
+        println!("{} {} {}", s.partuuid, s.bytes, s.sha256);
+    }
+    eprintln!(
+        "bko-holt rawpart-stage: {} raw partition images in {dir}",
+        staged.len()
+    );
+    Ok(())
 }
 
 #[cfg(test)]

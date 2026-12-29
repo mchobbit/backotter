@@ -314,29 +314,34 @@ fn had(fs: &Value, c: &Value) -> Option<u64> {
 /// here: a profile that takes more of them becomes dup for metadata and
 /// single for data.  With what was changed so, as the end of a line.
 pub(super) fn lowered(mut fs: Value, c: &Value) -> (Value, String) {
-    let (n, mut said) = (fs.arr_at(&["devices"]).len(), String::new());
+    // autorewritten
     if had(&fs, c).is_none() {
-        return (fs, said);
+        return (fs, String::new());
     }
+    let here = fs.arr_at(&["devices"]).len();
+    let mut changed = Vec::new();
     for (kind, alone) in [("data", "single"), ("metadata", "dup")] {
-        let was = strs(&fs, &["allocation_profiles", kind]);
-        let Some(first) = was.first() else { continue };
-        let can = was.iter().find(|p| fewest(p) <= n);
+        // (A btrfs can have several, after a conversion that didn't end.)
+        let profiles = strs(&fs, &["allocation_profiles", kind]);
+        let Some(first) = profiles.first() else {
+            continue;
+        };
+        let can = profiles.iter().find(|p| fewest(p) <= here);
         // DECISION(btrfs-with-missing-device): a btrfs that lacked a device is made on those it
         // has, with a profile they allow and a warning. Alternative: refuse, or keep the profile on
         // more disks. Default, not asked.
         if can.is_none() {
             let takes = fewest(first);
-            said.extend([format!(
+            changed.push(format!(
                 "; its {kind} was {first}, which takes {takes} devices, and is made {alone}"
-            )]);
+            ));
         }
-        let p = can.map_or(alone, String::as_str).to_string();
+        let made = can.map_or(alone, String::as_str);
         if let Some(all) = fs.get_mut("allocation_profiles") {
-            all.put(kind, vec![p]);
+            all.put(kind, vec![made]);
         }
     }
-    (fs, said)
+    (fs, changed.concat())
 }
 
 impl Builder<'_> {

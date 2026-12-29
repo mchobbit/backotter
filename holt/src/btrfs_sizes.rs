@@ -613,9 +613,9 @@ pub(crate) fn measure(
     left: Duration,
     free: Option<u64>,
 ) -> Measured {
-    let n = subjects.len();
+    // autorewritten
     let mut out = Measured {
-        held: vec![None; n],
+        held: vec![None; subjects.len()],
         ..Measured::default()
     };
     let late = || format!("it wasn't done after {} seconds", LIMIT.as_secs());
@@ -631,71 +631,68 @@ pub(crate) fn measure(
     let spawned = std::thread::Builder::new()
         .name("bko-holt-sizes".into())
         .spawn(move || {
-            #[cfg(not(test))]
-            give_way();
-            let mut trees = match open(&at) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = tx.send((0, Held::default(), Some(Stop::Failed(e.to_string()))));
-                    return;
-                }
-            };
-            let mut walk = Walk::new(&mut *trees, &subjects, until, memory);
-            for (i, s) in subjects.iter().enumerate() {
-                let (held, stop) = walk.subvolume(s);
-                let last = stop.as_ref().is_some_and(|s| *s != Stop::Gone);
-                if tx.send((i, held, stop)).is_err() || last {
-                    return;
-                }
+            if !cfg!(test) {
+                give_way();
             }
+            walk_all(open, &at, &subjects, until, memory, &tx);
         });
     if let Err(e) = spawned {
         out.why = Some(format!("no thread to be had: {e}"));
         return out;
     }
-    let mut done = 0;
-    while done < n {
-        let Ok((i, held, stop)) = rx.recv_timeout(end.saturating_duration_since(Instant::now()))
-        else {
-            out.why = Some(late());
-            break;
-        };
-        if stop == Some(Stop::Gone) {
-            done += 1;
-            continue;
-        }
+    for slot in &mut out.held {
+        let left = end.saturating_duration_since(Instant::now());
+        // (One that hangs has run out of time too.)
+        let hangs = (Held::default(), Some(Stop::Time));
+        let (held, stop) = rx.recv_timeout(left).unwrap_or(hangs);
         out.live_sure += held.sure;
-        out.why = stop.map(|s| match s {
-            Stop::Time => late(),
-            Stop::Memory => "it would have taken too much memory".into(),
-            Stop::Gone => "a subvolume was deleted".into(),
-            Stop::Failed(e) => format!("reading the btrfs's trees failed: {e}"),
-        });
-        if out.why.is_some() {
-            break;
-        }
-        out.held[i] = Some(held);
-        done += 1;
+        let why = match stop {
+            None => {
+                *slot = Some(held);
+                continue;
+            }
+            Some(Stop::Gone) => continue,
+            Some(Stop::Time) => late(),
+            Some(Stop::Memory) => "it would have taken too much memory".into(),
+            Some(Stop::Failed(e)) => format!("reading the btrfs's trees failed: {e}"),
+        };
+        out.why = Some(why);
+        break;
     }
     out
 }
 
-#[cfg(all(
-    not(test),
-    target_os = "linux",
-    target_pointer_width = "64",
-    target_endian = "little",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    )
-))]
-use kernel::give_way;
+/// Sends what each of SUBJECTS holds, in their order, and why its walk stopped if it
+/// did, to TX; ends at the first stop but for a subvolume that is gone, and when no one
+/// listens.
+fn walk_all(
+    open: Open,
+    at: &Path,
+    subjects: &[Subject],
+    until: Instant,
+    memory: u64,
+    tx: &std::sync::mpsc::Sender<(Held, Option<Stop>)>,
+) {
+    // autorewritten
+    let mut trees = match open(at) {
+        Ok(trees) => trees,
+        Err(e) => {
+            let _ = tx.send((Held::default(), Some(Stop::Failed(e.to_string()))));
+            return;
+        }
+    };
+    let mut walk = Walk::new(&mut *trees, subjects, until, memory);
+    for s in subjects {
+        let (held, stop) = walk.subvolume(s);
+        let goes_on = matches!(stop, None | Some(Stop::Gone));
+        if tx.send((held, stop)).is_err() || !goes_on {
+            return;
+        }
+    }
+}
 
-#[cfg(all(
-    not(test),
-    not(all(
+cfg_select! {
+    all(
         target_os = "linux",
         target_pointer_width = "64",
         target_endian = "little",
@@ -704,41 +701,19 @@ use kernel::give_way;
             target_arch = "aarch64",
             target_arch = "riscv64"
         )
-    ))
-))]
-fn give_way() {}
+    ) => {
+        use kernel::give_way;
 
-/// The running system's (`kernel::Mounted`); None where this isn't built for
-/// it.
-pub(crate) const RUNNING: Option<Open> = running();
+        /// The running system's (`kernel::Mounted`).
+        pub(crate) const RUNNING: Option<Open> =
+            Some(|at| Ok(Box::new(kernel::Mounted::open(at)?)));
+    }
+    _ => {
+        fn give_way() {}
 
-#[cfg(all(
-    target_os = "linux",
-    target_pointer_width = "64",
-    target_endian = "little",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    )
-))]
-#[allow(clippy::unnecessary_wraps, reason = "None on the other systems")]
-const fn running() -> Option<Open> {
-    Some(|at| Ok(Box::new(kernel::Mounted::open(at)?)))
-}
-
-#[cfg(not(all(
-    target_os = "linux",
-    target_pointer_width = "64",
-    target_endian = "little",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "riscv64"
-    )
-)))]
-const fn running() -> Option<Open> {
-    None
+        /// None: `kernel` isn't built for this system.
+        pub(crate) const RUNNING: Option<Open> = None;
+    }
 }
 
 /// The running kernel's: `BTRFS_IOC_TREE_SEARCH_V2` on an open directory of

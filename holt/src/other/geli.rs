@@ -1304,7 +1304,7 @@ impl Builder<'_> {
                     } else {
                         format!("{srcs}: /var/backups' GELI metadata backups, written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
                     })
-                    .may_lack(&["realpath"])
+                    .may_lack(&["realpath", "fsync"])
                     .warns(),
             );
             // The same for /boot's (geli.md load step 5): bsdinstall's
@@ -1319,7 +1319,7 @@ impl Builder<'_> {
                     } else {
                         format!("{srcs}: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes")
                     })
-                    .may_lack(&["realpath"])
+                    .may_lack(&["realpath", "fsync"])
                     .warns(),
             );
         }
@@ -1419,9 +1419,9 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
     // The name it goes by until all have left their old ones.
     let tmp_at = |i: usize| {
         if dynamic(i) {
-            format!("\"$b\"/\".bko-$n{i}.eli\"")
+            format!("\"$b\"/\".bko-$tag-$n{i}.eli\"")
         } else {
-            at(&format!(".bko-{}", bs[i].tgt))
+            format!("\"$b\"/.bko-\"$tag\"-{}", q(&format!("{}.eli", bs[i].tgt)))
         }
     };
     // Every name it can have there: file K is its own where $g{i}_{K} is set.
@@ -1438,9 +1438,9 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         false => "false".into(),
     };
     let mut s = format!(
-        "umask 077; d={}; c=\"$d-${{b##*/}}\"; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; {GELI_WRITE} salt=$(geli dump {} 2>/dev/null | grep Salt); salt=${{salt##* }}; id=\"$b:$salt\"; k=; if [ -f \"$c\" ]; then read -r k l < \"$c\"; [ \"$l\" = \"$id\" ] || {{ k=; rm -f \"$c\"; }}; fi; ",
+        "umask 077; d={}; c=\"$d-${{b##*/}}\"; rm -rf \"$d\"; mkdir -p \"$d\" || exit 1; trap 'rm -rf \"$d\"' EXIT; m() {{ [ -f \"$d\"/$1 ] || geli backup \"$2\" \"$d\"/$1 || exit 1; }}; {GELI_WRITE} {}salt=$s0; tag=${{salt#????????????????}}; tag=${{salt%\"$tag\"}}; id=\"$b:$salt\"; k=; if [ -f \"$c\" ]; then read -r k l < \"$c\"; [ \"$l\" = \"$id\" ] || {{ k=; rm -f \"$c\"; }}; fi; ",
         q(meta),
-        bs.first().map(|b| q(&b.dev)).unwrap_or_default()
+        bs.iter().enumerate().map(|(i, b)| format!("s{i}=$(salt {}); ", q(&b.dev))).collect::<String>()
     );
     let mut all: Vec<String> = Vec::new();
     for b in bs {
@@ -1459,7 +1459,7 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
     }
     let mut find = String::new();
     for (i, b) in bs.iter().enumerate() {
-        s += &format!("f{i}=; w{i}=; r{i}=; ");
+        s += &format!("f{i}=; w{i}=; r{i}=; v{i}=; ");
         for k in 0..files(b).len() {
             s += &format!("g{i}_{k}=; ");
         }
@@ -1467,34 +1467,28 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
         for (k, n) in names(b).iter().enumerate() {
             let found = found(k, n);
             match owner(n) {
-                Some(j) if j != i && dynamic(j) => {
-                    find += &format!(
-                        "! ours {f} || {{ {c} && m {j} {dev} && cmp -s {f} \"$d\"/{j}; }} || {found}; ",
-                        f = at(n),
-                        c = chose(j, n),
-                        dev = q(&bs[j].dev)
-                    );
-                }
+                // Another provider's new name: that one's own if it has its salt; or if it has
+                // none, as a cut left it so.  (If this one has no other then, it is given one.)
                 Some(j) if j != i => {
-                    find += &format!(
-                        "! ours {f} || {{ m {j} {dev}; cmp -s {f} \"$d\"/{j}; }} || {found}; ",
-                        f = at(n),
-                        dev = q(&bs[j].dev)
-                    );
+                    let c = if dynamic(j) { format!("{} && ", chose(j, n)) } else { String::new() };
+                    find += &format!("! ours {f} || {{ {c}{{ x=$(salt {f}); [ -z \"$x\" ] && v{i}=1 || [ \"$x\" = \"$s{j}\" ]; }}; }} || {found}; ", f = at(n));
                 }
                 _ => find += &format!("! ours {} || {found}; ", at(n)),
             }
         }
         if !b.cands.contains(&b.tgt) {
-            // Its new name: its own if it holds its metadata as it is now, as all was done
-            // before then.  Another file there is one of its old ones, where it has any and
-            // that isn't another provider's.
+            // Its new name: its own if it has its salt, as all was done before then, or none,
+            // as a cut left it so.  Another file there is one of its old ones, where it has
+            // any and that isn't another provider's.
             let (k, f) = (files(b).len() - 1, at(&b.tgt));
             let (new, own) = (is_new(i, &b.tgt), found(k, &b.tgt));
-            find += &format!("! {new} || ! ours {f} || {{ m {i} {dev}; ! cmp -s {f} \"$d\"/{i}; }} || {own}; ", dev = q(&b.dev));
+            find += &format!("! {new} || ! ours {f} || {{ x=$(salt {f}); [ -n \"$x\" ] && [ \"$x\" != \"$s{i}\" ]; }} || {own}; ");
             if !bs.iter().enumerate().any(|(j, o)| j != i && o.cands.contains(&b.tgt)) {
                 find += &format!("[ -z \"$f{i}\" ] || ! {new} || ! ours {f} || {own}; ");
             }
+        }
+        if bs.len() > 1 {
+            find += &format!("f{i}=${{f{i}:-$v{i}}}; ");
         }
     }
     let name_of = |i: usize| {
@@ -1543,21 +1537,33 @@ fn backup_script(bs: &[Backup], meta: &str) -> String {
     s += &format!(
         "s=$s$r; trap '' HUP INT QUIT TERM; [ -z \"$s\" ] || k=${{k:-$(octal \"$b\")}}; [ -z \"$k\" ] || [ -f \"$c\" ] || mark || exit 1; had() {{ [ -z \"$k\" ] || echo \"./$k\"; {lines}}}; "
     );
-    let (mut takes, mut puts, mut late) = (String::new(), String::new(), String::new());
+    let (mut takes, mut puts, mut late, mut tmps) = (String::new(), String::new(), String::new(), String::new());
+    for (i, b) in bs.iter().enumerate().filter(|_| bs.len() > 1) {
+        let mut others = String::new();
+        for (j, o) in bs.iter().enumerate().filter(|(j, _)| *j != i) {
+            for (k, n) in files(o).iter().enumerate() {
+                others += &format!("[ -z \"$g{j}_{k}\" ] || [ -z \"$r{i}$r{j}\" ] || set -- \"${{@}}\" {}; ", at(n));
+            }
+        }
+        let own: String = files(b).iter().enumerate().map(|(k, n)| format!("[ -z \"$g{i}_{k}\" ] || alone {i} {} \"${{@}}\" || return 1; ", at(n))).collect();
+        takes += &format!("[ -z \"$f{i}\" ] || {{ set --; {others}{own}}}; ");
+    }
     for (i, b) in bs.iter().enumerate() {
         let own: String = files(b).iter().enumerate().map(|(k, n)| format!("[ -z \"$g{i}_{k}\" ] || set -- \"${{@}}\" {}; ", at(n))).collect();
         takes += &format!("[ -z \"$r{i}\" ] || {{ set --; {own}take {i} \"$w{i}\" {} {} \"${{@}}\"; }} || return 1; ", new_at(i), tmp_at(i));
+        tmps += &format!("! is {t} || set -- \"${{@}}\" {t}; ", t = tmp_at(i));
         for (k, n) in files(b).iter().enumerate() {
-            let new: Vec<String> = (0..bs.len()).map(|j| is_new(j, n)).filter(|w| w != "false").collect();
+            // (Another provider's new name, only if that has one to write there.)
+            let new: Vec<String> = (0..bs.len()).map(|j| (j, is_new(j, n))).filter(|(_, w)| w != "false").map(|(j, w)| if j == i { w } else { format!("{{ {w} && [ -n \"$f{j}\" ]; }}") }).collect();
             if !new.iter().any(|w| w == "true") {
                 let any: String = new.iter().map(|w| format!("{w} || ")).collect();
                 late += &format!("[ -z \"$g{i}_{k}\" ] || {any}! is {f} || {{ rest {i} {new} {f}; del {f}; }}; ", f = at(n), new = new_at(i));
             }
         }
-        puts += &format!("[ -z \"$f{i}\" ] || put {i} \"$w{i}\" {} {} \"$r{i}\" || return 1; ", new_at(i), tmp_at(i));
+        puts += &format!("[ -z \"$f{i}\" ] || put {i} \"$w{i}\" {} {} || return 1; ", new_at(i), tmp_at(i));
     }
     s += &format!(
-        "all() {{ [ -z \"$s\" ] || {{ [ -z \"$k\" ] || bare \"$b\"; [ -n \"$a\" ] || keep; }} || return 1; if [ \"$a\" = \"$b\"/.bko-had2 ]; then :; {late}else :; {takes}[ -z \"$r\" ] || {{ sync && mv -f \"$b\"/.bko-had \"$b\"/.bko-had2 && sync; }} || return 1; fi; {puts}[ -z \"$s\" ] || sync; [ -z \"$s\" ] || rm -f \"$b\"/.bko-had \"$b\"/.bko-had2; }}; all; e=$?; [ -z \"$k\" ] || back; exit $e"
+        "all() {{ [ -z \"$s\" ] || {{ [ -z \"$k\" ] || bare \"$b\"; [ -n \"$a\" ] || keep; }} || return 1; if [ \"$a\" = \"$b\"/.bko-had2 ]; then :; {late}else :; {takes}[ -z \"$r\" ] || {{ set --; {tmps}flush \"${{@}}\" && mv -f \"$b\"/.bko-had \"$b\"/.bko-had2 && flush \"$b\"/.bko-had2; }} || return 1; fi; {puts}[ -z \"$s\" ] || {{ rm -f \"$b\"/.bko-had \"$b\"/.bko-had2; }}; }}; all; e=$?; [ -z \"$k\" ] || back; exit $e"
     );
     s
 }
@@ -4614,7 +4620,7 @@ pub(crate) mod tests {
         // metadata as it is now), failing for the device $FAIL names.
         std::fs::write(
             bin.join("geli"),
-            "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n",
+            &format!("#!/bin/sh\n[ \"$1 $2\" != \"backup $FAIL\" ] || exit 1\n{}", crate::other::flags::tests::GELI),
         )
         .unwrap();
         crate::testutil::executable(bin.join("geli"));
@@ -4735,12 +4741,11 @@ pub(crate) mod tests {
         // A run stopped between its renames (power lost): the first
         // provider's backup has the second's old name, the second's not
         // yet its new one.  The next run still knows the second had one.
-        // (geli dump says no salt here.)
         let d = tmp.path().join("stopped");
         std::fs::create_dir_all(&d).unwrap();
         std::fs::write(d.join("vtbd1p4.eli"), "/dev/vtbd1p4\n").unwrap();
-        std::fs::write(d.join(".bko-vtbd2p4.eli"), "/dev/vtbd2p4\n").unwrap();
-        std::fs::write(d.join(".bko-had2"), "\nvtbd1p4/0\nvtbd1p4/0/vtbd0p4\nvtbd2p4/0\nvtbd2p4/0/vtbd1p4\n").unwrap();
+        std::fs::write(d.join(".bko-vtbd1p401234567-vtbd2p4.eli"), "/dev/vtbd2p4\n").unwrap();
+        std::fs::write(d.join(".bko-had2"), "vtbd1p40123456789abcdef\nvtbd1p4/0\nvtbd1p4/0/vtbd0p4\nvtbd2p4/0\nvtbd2p4/0/vtbd1p4\n").unwrap();
         for p in std::fs::read_dir(&d).unwrap() {
             std::fs::set_permissions(p.unwrap().path(), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
@@ -4837,8 +4842,9 @@ pub(crate) mod tests {
         for of in STOPS {
             // The same name: written in place.  The folder's go for the record of the file's.
             let time = new(of, &[("ada0p4", of)]);
-            for _ in 0..2 {
-                assert_eq!((go(&same, &[]), r.calls()), (good.clone(), 4), "{of}");
+            // (The second time only the folder's go, as nothing is written.)
+            for calls in [4, 2] {
+                assert_eq!((go(&same, &[]), r.calls()), (good.clone(), calls), "{of}");
                 assert_eq!((now(), r.flags(&d).as_str(), mtime(&d)), (vec![format!("ada0p4.eli /dev/ada0p4 {of}")], of, time));
             }
             // Another name, in a folder with the flag: the old one goes, and only it.
@@ -4878,7 +4884,7 @@ pub(crate) mod tests {
         // Cut in the first write, with that file's flag off: `.bko-had` still knows them.
         new("0", &[("vtbd0p4", "2"), ("vtbd1p4", "400000")]);
         assert!(!go(&shift, &[("CAT", "case $1 in */0) kill -9 $PPID; exit 1 ;; esac")]).0);
-        assert_eq!(std::fs::read_to_string(d.join(".bko-had")).unwrap(), "0123ab\n./0\nvtbd1p4/2\nvtbd1p4/2/vtbd0p4\nvtbd2p4/400000\nvtbd2p4/400000/vtbd1p4\n");
+        assert_eq!(std::fs::read_to_string(d.join(".bko-had")).unwrap(), "vtbd1p40123456789abcdef\n./0\nvtbd1p4/2\nvtbd1p4/2/vtbd0p4\nvtbd2p4/400000\nvtbd2p4/400000/vtbd1p4\n");
         assert_eq!((go(&shift, &[]), now()), (good.clone(), vec!["vtbd1p4.eli /dev/vtbd1p4 2".to_string(), "vtbd2p4.eli /dev/vtbd2p4 400000".to_string()]));
         // No flag, or uarch, which ZFS sets by itself: chflags isn't run.
         new("4000", &[("ada0p4", "4000")]);
@@ -4886,7 +4892,7 @@ pub(crate) mod tests {
         // A write that fails: an error, and the flags are back.  Run again.
         new("400000", &[("ada0p4", "2")]);
         assert!(!go(&same, &[("CAT", "exit 1")]).0);
-        assert_eq!((now(), r.flags(&d).as_str()), (vec![".bko-had 0123ab\n./400000\nada0p4/2\nada0p4/2/ada0p4 0".to_string(), "ada0p4.eli  2".to_string()], "400000"));
+        assert_eq!((now(), r.flags(&d).as_str()), (vec![".bko-had ada0p40123456789abcdef\n./400000\nada0p4/2\nada0p4/2/ada0p4 0".to_string(), "ada0p4.eli  2".to_string()], "400000"));
         assert_eq!((go(&same, &[]), now()), (good.clone(), vec!["ada0p4.eli /dev/ada0p4 2".to_string()]));
         // The signals of a terminal and of load, in the write and in the deletion.
         new("400000", &[("ada0p4", "0")]);
@@ -4968,6 +4974,17 @@ pub(crate) mod tests {
             Case("changed, a link", one(), vec![("a0->../far/k", "400000")], vec!["a1.eli->../far/k /dev/a1 400000 a0:640", "k /dev/a1 400000 a0:640"], ""),
             Case("changed, two names", one(), vec![("a0&h", "400000")], vec!["a1.eli /dev/a1 400000 a0:640", "h /dev/a1 400000 a0:640"], ""),
             Case("shifted", shift(), vec![("a0", "2"), ("a1", "400000")], vec!["a1.eli /dev/a1 2 a0:640", "a2.eli /dev/a2 400000 a1:604"], ""),
+            // (Third review: that name is another's, who had none, so nothing is written there.)
+            Case("shifted, the first had none", shift(), vec![("a1", "2")], vec!["a2.eli /dev/a2 2 a1:640"], ""),
+            // Third review: a file by the step's own name that came from the source.
+            Case("the source's own", one(), vec![("a0", "2"), (".bko-a1", "0")], vec![".bko-a1.eli old .bko-a1 0 .bko-a1:604", "a1.eli /dev/a1 2 a0:640"], ""),
+            Case("the source's own, a link", shift(), vec![("a0", "2"), (".bko-a1->/no/such", "link")], vec![".bko-a1.eli->/no/such nothing", "a1.eli /dev/a1 2 a0:640"], ""),
+            // Third review: a link to another provider's backup, which led to itself then, and
+            // stopped load after the erase.  Two names of one file are the same fault.
+            Case("shifted, a link to the other", shift(), vec![("a1", "2"), ("a0->a1.eli", "link")], vec!["a1.eli /dev/a1 2 new:600", "a2.eli /dev/a2 2 a1:640"], "warning: /b/a0.eli was a link to another provider's GELI metadata backup"),
+            Case("swapped, a link to the other", swap(), vec![("a0", "0"), ("a1->a0.eli", "link")], vec!["a0.eli /dev/a0 0 new:600", "a1.eli /dev/a1 0 a0:640"], "warning: /b/a1.eli was a link to another provider's GELI metadata backup"),
+            Case("shifted, a link by way of another", shift(), vec![("a1->../far/k", "0"), ("a0->a1.eli", "link")], vec!["a1.eli /dev/a1 0 new:600", "a2.eli->../far/k /dev/a2 0 a1:640", "k /dev/a2 0 a1:640"], "warning: /b/a0.eli was a link to another provider's GELI metadata backup"),
+            Case("a kept link to the other", vec![bk(&["a0"], "a0", &[]), bk(&["a1"], "a2", &[])], vec![("a1", "0"), ("a0->a1.eli", "link")], vec!["a0.eli /dev/a0 0 new:600", "a2.eli /dev/a2 0 a1:640"], "warning: /b/a0.eli was a link to another provider's GELI metadata backup"),
             Case("shifted, a link", shift(), vec![("a0->../far/k", "2"), ("a1", "0")], vec!["a1.eli->../far/k /dev/a1 2 a0:640", "a2.eli /dev/a2 0 a1:604", "k /dev/a1 2 a0:640"], ""),
             Case("swapped", swap(), vec![("a0", "1000000"), ("a1", "0")], vec!["a0.eli /dev/a0 0 a1:604", "a1.eli /dev/a1 1000000 a0:640"], ""),
             // Two old files for one new name: one of them, with the flags of both.
@@ -5000,6 +5017,8 @@ pub(crate) mod tests {
     }
 
     fn cuts(Case(name, bs, have, want, warns): &Case, (dir, back): (&str, bool), whole: bool) {
+        // Each kill, or, in the usual run, one of a few commands.
+        let (kills, step) = if whole { (&["before", "after"][..], 1) } else { (&["before"][..], 5) };
         use crate::other::flags::tests::{Rig, mtime};
         use std::collections::HashMap;
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -5010,7 +5029,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&cut).unwrap();
         // Each command: $AT counts down to the kill of the whole step, before or after it.
         // (Not grep: it runs beside geli.)
-        for name in ["geli", "stat", "chflags", "touch", "rm", "cat", "mv", "cmp", "mkdir", "sync", "realpath"] {
+        for name in ["geli", "stat", "chflags", "touch", "rm", "cat", "mv", "cmp", "mkdir", "sync", "fsync", "realpath"] {
             let own = r.root.join("bin").join(name);
             let real = match name {
                 "sync" => ":".into(),
@@ -5110,10 +5129,41 @@ pub(crate) mod tests {
                 }
                 let said = check(old, "no cut");
                 assert_eq!(said.is_empty(), warns.is_empty(), "{name}: {said}");
+                // Third review, 2026-12-29: the step runs again after it has finished, as a later
+                // one failed, and is cut: it wrote each file again, without a note, and the
+                // next run took an empty one for another provider's old one.
+                let finished = |what: &str, then: &dyn Fn()| {
+                    let (time, was) = new(dir, have);
+                    assert_eq!(go(&script, NEVER, "").0, Some(0));
+                    then();
+                    let (end, said) = go(&script, NEVER, "");
+                    assert_eq!((end, now(&was), said), (Some(0), want.clone(), String::new()), "{name}, folder {dir}, finished, then {what}");
+                    assert_eq!(mtime(&d), time, "{name}, folder {dir}, finished, then {what}: its time");
+                };
+                for n in (1..).step_by(step) {
+                    let mut ended = false;
+                    for when in kills {
+                        finished(&format!("cut {when} command {n}"), &|| drop(go(&script, n, when)));
+                        ended |= go(&script, n, when).0.is_some();
+                    }
+                    if ended {
+                        break;
+                    }
+                }
+                // A file that a power cut left empty then, and new keys (the same salt).
+                for f in std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path()).filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.starts_with("/dev/"))) {
+                    finished(&format!("{} empty", f.display()), &|| {
+                        let _ = r.run("chmod u+w \"$1\"", &[&f.display().to_string()], &[]);
+                        std::fs::write(&f, "").unwrap();
+                    });
+                }
+                finished("other keys", &|| {
+                    assert_eq!(r.run(&script, &[], &[("KEY", " k2")]), (true, String::new()), "{name}, other keys");
+                });
                 let mut ended = 0;
-                for n in 1.. {
+                for n in (1..).step_by(step) {
                     // (After one is before the next, but for what the shell does itself.)
-                    for when in if whole { &["before", "after"][..] } else { &["before"] } {
+                    for when in kills {
                         let what = format!("cut {when} command {n}");
                         let old = new(dir, have);
                         ended += usize::from(go(&script, n, when).0.is_some());
@@ -5242,9 +5292,9 @@ pub(crate) mod tests {
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         for (n, body) in [
-            ("geli", "#!/bin/sh\n[ \"$2\" != \"$FAIL\" ] || exit 1\necho \"$2\" >\"$3\"\n"),
-            ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n"),
-            ("stat", "#!/bin/sh\necho 0\n"),
+            ("geli", format!("#!/bin/sh\n[ \"$1 $2\" != \"backup $FAIL\" ] || exit 1\n{}", crate::other::flags::tests::GELI)),
+            ("cat", "#!/bin/sh\n[ \"$FAIL\" != cat ] || exit 1\nexec /bin/cat \"$@\"\n".to_string()),
+            ("stat", "#!/bin/sh\necho 0\n".to_string()),
         ] {
             std::fs::write(bin.join(n), body).unwrap();
             crate::testutil::executable(bin.join(n));

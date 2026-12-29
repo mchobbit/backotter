@@ -431,23 +431,22 @@ fn boot_skips(line: &Value, gpt: bool) -> bool {
     }
 }
 
-/// GPT and MBR types, and BSD disklabel types, of partitions that are there
-/// to hold a filesystem.  Others with nothing recognised (BIOS boot,
+/// GPT and MBR types of partitions that are there to hold a filesystem, on
+/// a system other than Linux.  Others with nothing recognised (BIOS boot,
 /// reserved, firmware's) are as they should be.
 const DATA_TYPES: [&str; 9] = [
-    // Linux filesystem, /home, /srv, extended boot; Microsoft basic data;
-    // FreeBSD UFS, MidnightBSD UFS.
-    "0fc63daf-8483-4772-8e79-3d69d8477de4",
-    "933ac7e1-2eb4-4f13-b844-0e14e2aef915",
-    "3b8f8425-20e0-4f3b-907f-1a25a76f98e8",
-    "bc13c2ff-59e6-4262-a352-b275fd6f7172",
-    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
-    "516e7cb6-6ecf-11d6-8ff8-00022d09712b",
-    "0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7",
-    "0x83",
-    "0x07",
+    "0fc63daf-8483-4772-8e79-3d69d8477de4", // Linux filesystem
+    "933ac7e1-2eb4-4f13-b844-0e14e2aef915", // Linux /home
+    "3b8f8425-20e0-4f3b-907f-1a25a76f98e8", // Linux /srv
+    "bc13c2ff-59e6-4262-a352-b275fd6f7172", // Linux extended boot
+    "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", // Microsoft basic data
+    "516e7cb6-6ecf-11d6-8ff8-00022d09712b", // FreeBSD UFS
+    "0394ef8b-237e-11e1-b4b3-e89a8f7fc3a7", // MidnightBSD UFS
+    "0x83",                                 // Linux
+    "0x07",                                 // NTFS, exFAT
 ];
 
+/// And a BSD disklabel's.
 const DATA_LABEL_TYPES: [&str; 3] = ["4.2BSD", "HAMMER2", "ext2fs"];
 
 /// A partition, LV or md array with nothing recognised on it that nothing
@@ -462,98 +461,109 @@ pub(crate) struct Unused {
 
 /// Those of dump or layout V: they come back empty, which is only said.
 pub(crate) fn unused(v: &Value) -> Vec<Unused> {
+    // autorewritten
     if own_tree(v) {
         return Vec::new();
     }
-    let mut used: Vec<&str> = Vec::new();
-    for (list, key) in [
-        ("fstab", "resolves_to"),
-        ("crypttab", "resolves_to"),
-        ("mounts", "device"),
-        ("swaps", "device"),
-        ("backup_sources", "device"),
-        ("xfs_external_logs", "log_device"),
-    ] {
-        used.extend(arr(v, &["storage", list]).iter().filter_map(|e| s(e, key)));
-    }
-    used.extend(
-        arr(v, &["storage", "dmcrypt", "entries"])
-            .iter()
-            .filter_map(|e| s(e, "resolves_to")),
-    );
-    for d in arr(v, &["storage", "dm_devices"]) {
-        used.extend(arr(d, &["slaves"]).iter().filter_map(Value::as_str));
-    }
-    for d in arr(v, &["storage", "md_arrays"]) {
-        used.extend(arr(d, &["slaves"]).iter().filter_map(Value::as_str));
-        used.extend(
-            arr(d, &["md", "members"])
-                .iter()
-                .filter_map(|m| s(m, "device")),
-        );
-    }
-    let mut out = Vec::new();
-    let mut add = |d: &Value, what: &'static str| {
-        if let Some(n) = s(d, "name") {
-            if blank(d, false) && !used.contains(&n) {
-                out.push(Unused {
-                    dev: n.to_string(),
-                    name: called(d, n),
-                    what,
-                });
-            }
-        }
-    };
-    // Beside Linux, one of any other type is another system's (Apple APFS),
-    // which bko-backup leaves out by name.  A BSD's own slice, with nothing
-    // on it, holds its disklabel.
-    let partitions = if crate::other::Family::of_layout(v).is_none() {
-        ("partitions", "type", NOTHING_TO_BACK_UP, false)
-    } else {
-        ("partitions", "type", &DATA_TYPES[..], true)
-    };
-    for sect in ["disks", "softraid_volumes"] {
-        for d in arr(v, &["storage", sect]) {
-            for (list, key, types, there) in [
-                partitions,
-                ("label_partitions", "fstype", &DATA_LABEL_TYPES[..], true),
-            ] {
-                for p in arr(d, &[list]) {
-                    let one = |t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
-                    if s(p, key).is_some_and(|t| one(t) == there) {
-                        add(p, "partition");
-                    }
-                }
-            }
-        }
-    }
-    // LVs and md arrays: not LVM's hidden layers (a thin pool's, a
-    // snapshot's), nor a thin pool with no thin LVs yet (Proxmox's fresh
-    // pve/data), which is over them.
-    let pool_part: Vec<&str> = arr(v, &["storage", "dm_devices"])
-        .iter()
-        .filter(|d| {
-            matches!(
-                d.at(&["dm", "lv_layer"]).and_then(Value::as_str),
-                Some("tdata" | "tmeta")
-            )
+    let used = devices_in_use(v);
+    let partitions = data_partitions(v).into_iter().map(|d| (d, "partition"));
+    let volumes = data_volumes(v).into_iter().map(|d| (d, "volume"));
+    partitions
+        .chain(volumes)
+        .filter(|(d, _)| blank(d, false))
+        .filter_map(|(d, what)| {
+            let dev = s(d, "name").filter(|n| !used.contains(n))?;
+            Some(Unused {
+                dev: dev.to_string(),
+                name: called(d, dev),
+                what,
+            })
         })
-        .filter_map(|d| s(d, "name"))
-        .collect();
-    for sect in ["md_arrays", "dm_devices"] {
-        for d in arr(v, &["storage", sect]) {
-            let lv = d.at(&["dm", "lv"]).is_some_and(|x| !x.is_null());
-            let layer = d.at(&["dm", "lv_layer"]).is_some_and(|x| !x.is_null());
-            let pool = arr(d, &["slaves"])
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|x| pool_part.contains(&x));
-            if sect == "md_arrays" || lv && !layer && !pool {
-                add(d, "volume");
-            }
+        .collect()
+}
+
+/// The devices of V that something is mounted from, opened from or built on.
+fn devices_in_use(v: &Value) -> Vec<&str> {
+    // autorewritten
+    let named_in: [(&[&str], &str); 7] = [
+        (&["storage", "fstab"], "resolves_to"),
+        (&["storage", "crypttab"], "resolves_to"),
+        (&["storage", "dmcrypt", "entries"], "resolves_to"),
+        (&["storage", "mounts"], "device"),
+        (&["storage", "swaps"], "device"),
+        (&["storage", "backup_sources"], "device"),
+        (&["storage", "xfs_external_logs"], "log_device"),
+    ];
+    let mut used: Vec<&str> = Vec::new();
+    for (list, key) in named_in {
+        used.extend(arr(v, list).iter().filter_map(|e| s(e, key)));
+    }
+    for list in ["dm_devices", "md_arrays"] {
+        for d in arr(v, &["storage", list]) {
+            used.extend(slaves(d));
+        }
+    }
+    for a in arr(v, &["storage", "md_arrays"]) {
+        let members = arr(a, &["md", "members"]).iter();
+        used.extend(members.filter_map(|m| s(m, "device")));
+    }
+    used
+}
+
+/// The devices that the volume or array D is on.
+fn slaves(d: &Value) -> impl Iterator<Item = &str> {
+    arr(d, &["slaves"]).iter().filter_map(Value::as_str)
+}
+
+/// V's partitions, a disklabel's too, of a type that may hold data.
+fn data_partitions(v: &Value) -> Vec<&Value> {
+    // autorewritten
+    let is_in = |types: &[&str], t: &str| types.iter().any(|x| x.eq_ignore_ascii_case(t));
+    let linux = crate::other::Family::of_layout(v).is_none();
+    let by_type = |t: &str| {
+        if linux {
+            // One of any other type is another system's (Apple APFS), which
+            // bko-backup leaves out by name.
+            !is_in(NOTHING_TO_BACK_UP, t)
+        } else {
+            // A BSD's own slice, with nothing on it, holds its disklabel.
+            is_in(&DATA_TYPES, t)
+        }
+    };
+    let mut out = Vec::new();
+    for list in ["disks", "softraid_volumes"] {
+        for d in arr(v, &["storage", list]) {
+            let parts = arr(d, &["partitions"]).iter();
+            out.extend(parts.filter(|p| s(p, "type").is_some_and(by_type)));
+            let labelled = arr(d, &["label_partitions"]).iter();
+            out.extend(
+                labelled.filter(|p| s(p, "fstype").is_some_and(|t| is_in(&DATA_LABEL_TYPES, t))),
+            );
         }
     }
     out
+}
+
+/// V's md arrays and LVs.  Not LVM's hidden layers (a thin pool's, a
+/// snapshot's), nor a thin pool with no thin LVs yet (Proxmox's fresh
+/// pve/data), which is over them.
+fn data_volumes(v: &Value) -> Vec<&Value> {
+    // autorewritten
+    let dms = arr(v, &["storage", "dm_devices"]);
+    let pool_layers: Vec<&str> = dms
+        .iter()
+        .filter(|d| matches!(d.str_at(&["dm", "lv_layer"]), Some("tdata" | "tmeta")))
+        .filter_map(|d| s(d, "name"))
+        .collect();
+    let set = |d: &Value, k: &str| d.at(&["dm", k]).is_some_and(|x| !x.is_null());
+    let lvs = dms.iter().filter(|d| {
+        let pool = slaves(d).any(|x| pool_layers.contains(&x));
+        set(d, "lv") && !set(d, "lv_layer") && !pool
+    });
+    arr(v, &["storage", "md_arrays"])
+        .iter()
+        .chain(lvs)
+        .collect()
 }
 
 /// Whether DEV is a partition of an md array, which load never makes: its

@@ -420,7 +420,7 @@ impl Builder<'_> {
         self.notes.push(what.into());
         let mut out = vec![
             Cmd::note(gate),
-            Cmd::new(&["sh", "-c", &self.atimes(&t, "if-missing")]).why("the restored atimes (the restore stage lists them), to put back after this stage's reads"),
+            self.atimes_cmd(&t, "if-missing"),
             Cmd::note(what),
         ];
         let target = disk_of(self.layout, z).and_then(|d| self.names.mapping.target_of(&d.name));
@@ -1134,7 +1134,7 @@ fn check_files(
 
 #[cfg(test)]
 mod tests {
-    use super::super::commands::{Built, build};
+    use super::super::commands::{Built, assert_atimes_by_bash, build};
     use super::super::target::{Mapping, System, TargetDisk};
     use super::super::{Parsed, Stage, parse_args};
     use super::*;
@@ -1886,7 +1886,8 @@ mod tests {
             assert_eq!(all[i].argv.get(1).map_or("", |a| a), word, "{start}");
             assert_eq!(all[i].warns, warns, "{start}");
         }
-        assert_eq!(all[first + 1].argv[0], "sh");
+        assert_eq!(all[first + 1].argv[0], "bash");
+        assert_atimes_by_bash(&all.iter().map(Cmd::shell).collect::<String>());
         let by_hand = " has booted since (then with the NVRAM entry's command, to run by hand)";
         assert!(why(first + 3).ends_with(by_hand), "{}", why(first + 3));
     }

@@ -400,225 +400,756 @@ mod tests {
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
     use std::cell::RefCell;
-
-    /// A flusher that fails the paths it's told to, and records what it
-    /// was asked.
-    #[derive(Default)]
-    struct Fake {
-        fail_fs: Vec<String>,
-        fail_dev: Vec<String>,
-        asked: RefCell<Vec<String>>,
-    }
-
-    impl Flush for Fake {
-        fn syncfs(&self, dir: &Path) -> std::io::Result<()> {
-            let d = dir.to_string_lossy().into_owned();
-            self.asked.borrow_mut().push(format!("syncfs {d}"));
-            if self.fail_fs.iter().any(|f| d.ends_with(f.as_str())) {
-                return Err(std::io::Error::from_raw_os_error(5));
-            }
-            Ok(())
-        }
-        fn fsync_dev(&self, dev: &Path) -> std::io::Result<bool> {
-            let d = dev.to_string_lossy().into_owned();
-            self.asked.borrow_mut().push(format!("fsync {d}"));
-            if self.fail_dev.iter().any(|f| d.ends_with(f.as_str())) {
-                return Err(std::io::Error::from_raw_os_error(5));
-            }
-            Ok(true)
-        }
-    }
-
-    fn asked(f: &Fake, t: &Tree) -> Vec<String> {
-        let root = t.root().to_string_lossy().into_owned();
-        f.asked
-            .borrow()
-            .iter()
-            .map(|a| a.replace(&root, ""))
-            .collect()
-    }
+    use std::io::{Error, Result as IoResult};
+    use std::rc::Rc;
 
     const T: &str = "/mnt/bko-target";
 
-    /// A rescue system with vdb (vdb1 the ESP, vdb2 a LUKS volume holding
-    /// root as dm-0), the target mounted, and the boot stage's rbinds.
-    fn rescue(name: &str, root_super: &str) -> (Tree, Sys) {
-        let t = Tree::new(name);
-        t.disk("vdb", "253:16", &[0u8; 4096], 512)
+    /// A rescue system in a temporary tree, and the flusher for it: it
+    /// flushes nothing, notes what it's asked and fails what it's told to.
+    struct Machine {
+        tree: Tree,
+        /// What was done, in order: `syncfs DIR`, `fsync DEVICE`, `sync`,
+        /// and the commands run.
+        did: Rc<RefCell<Vec<String>>>,
+        /// Those that fail with EIO.
+        failing: Vec<&'static str>,
+        /// The device that can't be opened.
+        unopenable: &'static str,
+        /// What `zpool list` says of each pool.
+        health: Vec<(&'static str, &'static str)>,
+        /// Once this is done, mountinfo reads so (None: it's gone).
+        then: Option<(&'static str, Option<String>)>,
+    }
+
+    impl Machine {
+        fn new(name: &str, mountinfo: &str) -> Self {
+            // autorewritten
+            let tree = Tree::new(name);
+            tree.file(MOUNTINFO, mountinfo);
+            Self {
+                tree,
+                did: Rc::default(),
+                failing: Vec::new(),
+                unopenable: "",
+                health: Vec::new(),
+                then: None,
+            }
+        }
+
+        /// `check` of the target T on this machine.
+        fn check(&self, t: &str, disks: &[&str], mounts: bool) -> Result<Vec<String>, String> {
+            // autorewritten
+            let did = Rc::clone(&self.did);
+            let mut runner = FakeRunner {
+                act: Some(Rc::new(move |cmd, _| did.borrow_mut().push(cmd.into()))),
+                ..FakeRunner::default()
+            };
+            for (pool, says) in &self.health {
+                runner = runner.with(&format!("zpool list -H -o health {pool}"), says);
+            }
+            let sys = Sys::new(self.tree.root(), Box::new(runner), true);
+            check(&sys, t, &strings(disks), mounts, self)
+        }
+
+        fn did(&self) -> Vec<String> {
+            self.did.borrow().clone()
+        }
+
+        fn flush(&self, how: &str, path: &Path) -> IoResult<()> {
+            // autorewritten
+            let path = path.strip_prefix(self.tree.root()).unwrap();
+            let what = format!("{how} /{}", path.display());
+            self.did.borrow_mut().push(what.clone());
+            match &self.then {
+                Some((when, Some(text))) if *when == what => {
+                    self.tree.file(MOUNTINFO, text);
+                }
+                Some((when, None)) if *when == what => {
+                    std::fs::remove_file(self.tree.p(MOUNTINFO)).unwrap();
+                }
+                _ => {}
+            }
+            if self.failing.contains(&what.as_str()) {
+                return Err(eio());
+            }
+            Ok(())
+        }
+    }
+
+    impl Flush for Machine {
+        fn syncfs(&self, dir: &Path) -> IoResult<()> {
+            self.flush("syncfs", dir)
+        }
+        fn fsync_dev(&self, dev: &Path) -> IoResult<bool> {
+            self.flush("fsync", dev)?;
+            Ok(self.unopenable.is_empty() || !dev.ends_with(self.unopenable))
+        }
+        fn sync_all(&self) {
+            self.did.borrow_mut().push("sync".into());
+        }
+    }
+
+    fn eio() -> Error {
+        Error::from_raw_os_error(5)
+    }
+
+    fn strings(s: &[&str]) -> Vec<String> {
+        s.iter().map(ToString::to_string).collect()
+    }
+
+    /// The mounts of `rescue`: the root file system's super options are ROOT.
+    /// The rescue system's own come first; the target's /dev and /run are
+    /// the boot stage's rbinds, a stick's mount among them.
+    fn mounted(root: &str) -> String {
+        // autorewritten
+        format!(
+            "20 1 0:21 / / rw,relatime - ext4 /dev/sda1 rw\n\
+             21 20 0:5 / /dev rw - devtmpfs udev rw\n\
+             22 20 0:30 / /run rw - tmpfs tmpfs rw\n\
+             23 22 8:17 / /run/stick rw - vfat /dev/sdb1 rw\n\
+             36 20 254:0 / {T} rw,relatime - ext4 /dev/mapper/root {root}\n\
+             37 36 253:17 / {T}/boot/efi rw,relatime - vfat /dev/vdb1 rw,errors=remount-ro\n\
+             38 36 0:50 / {T}/srv rw - zfs tank/srv ro,xattr\n\
+             39 36 0:5 / {T}/dev rw - devtmpfs udev rw\n\
+             40 36 0:30 / {T}/run rw - tmpfs tmpfs rw\n\
+             41 40 8:17 / {T}/run/stick rw - vfat /dev/sdb1 rw\n"
+        )
+    }
+
+    /// The disk vdb: vdb1 is the ESP, vdb2 a LUKS volume that holds the root
+    /// file system as dm-0.  /srv is in the pool `tank`, read-only already.
+    fn rescue(name: &str, root: &str) -> Machine {
+        // autorewritten
+        let mut m = Machine::new(name, &mounted(root));
+        m.tree
+            .disk("vdb", "253:16", &[0u8; 4096], 512)
             .partition("vdb", "vdb1", "253:17", 1, 0, 4, &[0u8; 4096])
             .partition("vdb", "vdb2", "253:18", 2, 4, 4, &[0u8; 4096])
             .file("/sys/block/vdb/vdb2/holders/dm-0", "")
             .file("/sys/block/dm-0/slaves/vdb2", "")
-            .dir("/sys/block/dm-0/holders")
             .file("/dev/dm-0", "")
-            .symlink("/dev/mapper/root", "../dm-0")
-            .dir("/mnt/bko-target/boot/efi");
-        t.file(
-            "/proc/self/mountinfo",
-            format!(
-                "20 1 0:21 / / rw,relatime - ext4 /dev/sda1 rw\n\
-                 21 20 0:5 / /dev rw - devtmpfs udev rw\n\
-                 22 20 0:30 / /run rw - tmpfs tmpfs rw\n\
-                 23 22 8:17 / /run/stick rw - vfat /dev/sdb1 rw\n\
-                 36 20 254:0 / {T} rw,relatime - ext4 /dev/mapper/root {root_super}\n\
-                 37 36 253:17 / {T}/boot/efi rw,relatime - vfat /dev/vdb1 rw,errors=remount-ro\n\
-                 38 36 0:5 / {T}/dev rw - devtmpfs udev rw\n\
-                 39 36 0:30 / {T}/run rw - tmpfs tmpfs rw\n\
-                 40 39 8:17 / {T}/run/stick rw - vfat /dev/sdb1 rw\n"
-            ),
-        );
-        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
-        (t, s)
+            .symlink("/dev/mapper/root", "../dm-0");
+        m.health = vec![("tank", "ONLINE\n")];
+        m
     }
 
-    /// The target's own file systems are synced, once a superblock; the
-    /// rescue's (a stick under /run, rbound into the tree) and pseudo file
-    /// systems aren't; then the devices, top of the stack first.
+    /// All that's done on `rescue`, in order.
+    const ALL_OF_RESCUE: [&str; 8] = [
+        "syncfs /mnt/bko-target",
+        "syncfs /mnt/bko-target/boot/efi",
+        "syncfs /mnt/bko-target/srv",
+        "zpool list -H -o health tank",
+        "fsync /dev/dm-0",
+        "fsync /dev/vdb2",
+        "fsync /dev/vdb1",
+        "fsync /dev/vdb",
+    ];
+
+    // ---- check ----
+
     #[test]
-    fn syncs_the_targets_file_systems_then_its_devices() {
-        let (t, s) = rescue("settle-ok", "rw,errors=remount-ro");
-        let f = Fake::default();
-        let log = check(&s, T, &["vdb".into()], true, &f).unwrap();
+    fn flushes_the_file_systems_then_the_devices() {
+        // autorewritten
+        let m = rescue("settle-ok", "rw,errors=remount-ro");
         assert_eq!(
-            asked(&f, &t),
+            m.check(T, &["vdb"], true).unwrap(),
             [
-                "syncfs /mnt/bko-target",
-                "syncfs /mnt/bko-target/boot/efi",
-                "fsync /dev/dm-0",
-                "fsync /dev/vdb2",
-                "fsync /dev/vdb1",
-                "fsync /dev/vdb",
-            ],
-            "{log:?}"
-        );
-    }
-
-    /// A syncfs error fails, naming the device, the file system, the mount
-    /// point and the error; the rest is still flushed and said.
-    #[test]
-    fn a_syncfs_error_fails_naming_the_device() {
-        let (_t, s) = rescue("settle-eio", "rw");
-        let f = Fake {
-            fail_fs: vec![T.into()],
-            ..Fake::default()
-        };
-        let e = check(&s, T, &["vdb".into()], true, &f).unwrap_err();
-        assert!(
-            e.starts_with("/dev/mapper/root (ext4 at /mnt/bko-target): its writes didn't all reach the disk: syncfs: "),
-            "{e}"
-        );
-        assert!(e.contains("os error 5"), "{e}");
-        assert_eq!(e.lines().count(), 1, "{e}");
-        let f = Fake {
-            fail_dev: vec!["/dev/vdb".into()],
-            ..Fake::default()
-        };
-        let e = check(&s, T, &["vdb".into()], true, &f).unwrap_err();
-        assert!(
-            e.starts_with("/dev/vdb: writes to it failed: fsync: "),
-            "{e}"
-        );
-    }
-
-    /// ext4 made read-only by an error under its read-write mount fails;
-    /// a read-only mount of its own doesn't, nor ZFS's readonly=on.
-    #[test]
-    fn a_file_system_gone_read_only_fails() {
-        let (_t, s) = rescue("settle-ro", "ro,errors=remount-ro");
-        let e = check(&s, T, &[], true, &Fake::default()).unwrap_err();
-        assert!(
-            e.contains("/dev/mapper/root (ext4 at /mnt/bko-target): the kernel made it read-only"),
-            "{e}"
-        );
-        let m = |o: &str, fs: &str, so: &str| Mount {
-            options: o.into(),
-            fstype: fs.into(),
-            super_options: so.into(),
-            ..Mount::default()
-        };
-        assert!(gone_read_only(&m(
-            "rw,relatime",
-            "ext4",
-            "ro,errors=remount-ro"
-        )));
-        assert!(!gone_read_only(&m(
-            "rw,relatime",
-            "ext4",
-            "rw,errors=remount-ro"
-        )));
-        assert!(!gone_read_only(&m("ro,relatime", "ext4", "ro")));
-        assert!(!gone_read_only(&m("rw", "zfs", "ro,xattr")));
-    }
-
-    /// After close's commands (mounts: false) only the devices: the target
-    /// disk and its partitions, what's still there.
-    #[test]
-    fn after_close_only_the_disks() {
-        let (t, s) = rescue("settle-close", "rw");
-        let f = Fake::default();
-        check(&s, T, &["vdb".into(), "vdz".into()], false, &f).unwrap();
-        assert_eq!(
-            asked(&f, &t),
-            [
-                "fsync /dev/dm-0",
-                "fsync /dev/vdb2",
-                "fsync /dev/vdb1",
-                "fsync /dev/vdb"
+                "syncfs /dev/mapper/root (ext4 at /mnt/bko-target): ok",
+                "syncfs /dev/vdb1 (vfat at /mnt/bko-target/boot/efi): ok",
+                "syncfs tank/srv (zfs at /mnt/bko-target/srv): ok",
+                "zpool tank: ONLINE",
+                "fsync /dev/dm-0: ok",
+                "fsync /dev/vdb2: ok",
+                "fsync /dev/vdb1: ok",
+                "fsync /dev/vdb: ok",
             ]
         );
+        assert_eq!(m.did(), ALL_OF_RESCUE);
     }
 
-    /// A ZFS target: each pool's health; SUSPENDED fails.
+    /// The log says so, and the rest is still flushed.
     #[test]
-    fn a_suspended_pool_fails() {
-        let t = Tree::new("settle-zfs");
-        t.file(
-            "/proc/self/mountinfo",
-            format!(
-                "36 20 0:50 / {T} rw,relatime - zfs rpool/ROOT/debian rw,xattr,posixacl\n\
-                 37 36 0:51 / {T}/home rw,relatime - zfs rpool/home rw,xattr,posixacl\n"
-            ),
+    fn a_device_that_cant_be_opened_is_no_failure() {
+        // autorewritten
+        let mut m = rescue("settle-unopenable", "rw");
+        m.unopenable = "vdb1";
+        assert_eq!(
+            m.check(T, &["vdb"], true).unwrap()[5..],
+            [
+                "fsync /dev/vdb2: ok",
+                "fsync /dev/vdb1: can't open it, so nothing to flush",
+                "fsync /dev/vdb: ok",
+            ]
         );
-        for (health, ok) in [("ONLINE", true), ("SUSPENDED", false)] {
-            let s = Sys::new(
-                t.root(),
-                Box::new(
-                    FakeRunner::default()
-                        .with("zpool list -H -o health rpool", &format!("{health}\n")),
-                ),
-                true,
-            );
-            let f = Fake::default();
-            let r = check(&s, T, &[], true, &f);
-            assert_eq!(r.is_ok(), ok, "{health}: {r:?}");
-            assert_eq!(f.asked.borrow().len(), 2);
-            if !ok {
-                assert!(r.unwrap_err().starts_with("ZFS pool rpool: SUSPENDED"));
-            }
+        assert_eq!(m.did(), ALL_OF_RESCUE);
+    }
+
+    /// Everything goes wrong: every failure is told, in order, and none
+    /// keeps the rest from being flushed.
+    #[test]
+    fn collects_every_failure_and_stops_at_none() {
+        // autorewritten
+        let mut m = rescue("settle-all-fail", "ro");
+        m.failing = vec![
+            "syncfs /mnt/bko-target",
+            "syncfs /mnt/bko-target/srv",
+            "fsync /dev/dm-0",
+            "fsync /dev/vdb",
+        ];
+        m.health = vec![("tank", "SUSPENDED\n")];
+        let eio = eio();
+        assert_eq!(
+            m.check(T, &["vdb"], true).unwrap_err(),
+            [
+                format!("/dev/mapper/root (ext4 at /mnt/bko-target): its writes didn't all reach the disk: syncfs: {eio}"),
+                format!("tank/srv (zfs at /mnt/bko-target/srv): its writes didn't all reach the disk: syncfs: {eio}"),
+                "/dev/mapper/root (ext4 at /mnt/bko-target): the kernel made it read-only while load wrote to it, its answer to a write the disk refused".into(),
+                "ZFS pool tank: SUSPENDED: its writes didn't all reach the disks (`zpool status tank` says which)".into(),
+                format!("/dev/dm-0: writes to it failed: fsync: {eio}"),
+                format!("/dev/vdb: writes to it failed: fsync: {eio}"),
+            ]
+            .join("\n    ")
+        );
+        assert_eq!(m.did(), ALL_OF_RESCUE);
+    }
+
+    /// One failed flush, of a file system or of a device, is enough, and is
+    /// all that's told.
+    #[test]
+    fn any_one_failure_fails() {
+        // autorewritten
+        for (failing, why) in [
+            (
+                "syncfs /mnt/bko-target/boot/efi",
+                "/dev/vdb1 (vfat at /mnt/bko-target/boot/efi): its writes didn't all reach the disk: syncfs: ",
+            ),
+            ("fsync /dev/vdb2", "/dev/vdb2: writes to it failed: fsync: "),
+        ] {
+            let mut m = rescue("settle-one-fails", "rw");
+            m.failing = vec![failing];
+            let e = m.check(T, &["vdb"], true).unwrap_err();
+            assert_eq!(e, format!("{why}{}", eio()));
+            assert_eq!(m.did(), ALL_OF_RESCUE);
         }
     }
 
-    /// Of two mounts stacked at one path, the top one's file system is
-    /// the one the path reaches.
+    /// The devices under the file systems are flushed whatever the disks are.
     #[test]
-    fn a_covered_mount_is_reached_through_the_top_one() {
-        let ms = parse_mountinfo(&format!(
-            "36 20 8:3 / {T} rw - ext4 /dev/sda3 rw\n\
-             37 36 8:1 / {T}/boot rw - ext4 /dev/sda1 rw\n\
-             38 37 8:2 / {T}/boot rw - ext4 /dev/sda2 rw\n\
-             39 36 8:3 /home {T}/home rw - ext4 /dev/sda3 rw\n"
-        ));
-        let fs: Vec<(&str, &str)> = file_systems(&ms, T)
-            .iter()
-            .map(|m| (m.source.as_str(), m.target.as_str()))
-            .collect();
+    fn flushes_the_file_systems_devices_without_a_disk() {
+        let m = rescue("settle-no-disk", "rw");
+        m.check(T, &[], true).unwrap();
         assert_eq!(
-            fs,
+            m.did()[4..],
+            ["fsync /dev/dm-0", "fsync /dev/vdb1", "fsync /dev/vdb2"]
+        );
+    }
+
+    /// After close's commands (not `mounts`) only the devices are flushed:
+    /// no file system, no pool, and a read-only one isn't looked for.
+    #[test]
+    fn after_close_only_the_disks() {
+        // autorewritten
+        let m = rescue("settle-close", "ro");
+        let log = m.check(T, &["vdb", "vdz"], false).unwrap();
+        assert_eq!(
+            log,
             [
-                ("/dev/sda3", T),
-                ("/dev/sda2", "/mnt/bko-target/boot"),
-                ("/dev/sda1", "/mnt/bko-target/boot"),
+                "fsync /dev/dm-0: ok",
+                "fsync /dev/vdb2: ok",
+                "fsync /dev/vdb1: ok",
+                "fsync /dev/vdb: ok",
             ]
         );
+        assert_eq!(m.did(), ALL_OF_RESCUE[4..]);
+    }
+
+    #[test]
+    fn without_mountinfo_only_a_sync() {
+        // autorewritten
+        for mounts in [true, false] {
+            let m = rescue("settle-no-mountinfo", "rw");
+            std::fs::remove_file(m.tree.p(MOUNTINFO)).unwrap();
+            assert_eq!(
+                m.check(T, &["vdb"], mounts).unwrap(),
+                ["sync: no /proc/self/mountinfo, so sync(2), which reports no error"]
+            );
+            assert_eq!(m.did(), ["sync"]);
+        }
+    }
+
+    /// Which file systems are read-only is asked after the last syncfs, whose
+    /// own writes can be the ones that fail; what's flushed was settled
+    /// before the first.
+    #[test]
+    fn mountinfo_is_read_again_after_the_syncfs_calls() {
+        // autorewritten
+        let gone = "/dev/mapper/root (ext4 at /mnt/bko-target): the kernel made it read-only while load wrote to it, its answer to a write the disk refused";
+        let (rw, ro) = (mounted("rw"), mounted("ro,errors=remount-ro"));
+        for (before, after, want) in [
+            (&rw, Some(ro.clone()), Some(gone)),
+            (&ro, Some(ro.clone()), Some(gone)),
+            (&ro, Some(rw.clone()), None),
+            (&ro, None, None),
+        ] {
+            let mut m = rescue("settle-again", "rw");
+            m.tree.file(MOUNTINFO, before);
+            m.then = Some(("syncfs /mnt/bko-target/srv", after));
+            let r = m.check(T, &["vdb"], true);
+            assert_eq!(r.err().as_deref(), want);
+            assert_eq!(m.did(), ALL_OF_RESCUE);
+        }
+    }
+
+    /// Of what's read-only after the syncfs calls, only a superblock that was
+    /// synced is told, and once, at its first mount under T: not /elsewhere,
+    /// not the new one, not the root file system again at T itself.
+    #[test]
+    fn only_the_synced_ones_can_be_gone_read_only() {
+        // autorewritten
+        let mut m = rescue("settle-only-synced", "rw");
+        let after = format!(
+            "50 1 254:0 / /elsewhere rw - ext4 /dev/outside ro\n\
+             51 1 9:9 / {T}/new rw - ext4 /dev/new ro\n\
+             52 1 254:0 /home {T}/home rw - ext4 /dev/second ro\n\
+             53 1 254:0 / {T} rw - ext4 /dev/mapper/root ro\n"
+        );
+        m.then = Some(("syncfs /mnt/bko-target/srv", Some(after)));
+        assert_eq!(
+            m.check(T, &["vdb"], true).unwrap_err(),
+            "/dev/second (ext4 at /mnt/bko-target/home): the kernel made it read-only while load wrote to it, its answer to a write the disk refused"
+        );
+        assert_eq!(m.did(), ALL_OF_RESCUE);
+    }
+
+    /// load gives T without a trailing slash.  With one the file systems are
+    /// flushed all the same, but none is seen to have gone read-only.
+    #[test]
+    fn a_trailing_slash_hides_what_went_read_only() {
+        let m = rescue("settle-slash", "ro");
+        assert!(m.check("/mnt/bko-target/", &["vdb"], true).is_ok());
+        assert_eq!(m.did(), ALL_OF_RESCUE);
+    }
+
+    /// Each pool is asked about once, in mount order, though one has failed.
+    #[test]
+    fn asks_each_pool_once() {
+        // autorewritten
+        let mut m = Machine::new(
+            "settle-pools",
+            &format!(
+                "36 20 0:50 / {T} rw - zfs rpool/ROOT/debian rw\n\
+                 37 36 0:51 / {T}/boot rw - zfs bpool rw\n\
+                 38 36 0:52 / {T}/home rw - zfs rpool/home rw\n\
+                 39 36 0:53 / {T}/odd rw - zfs /nameless rw\n\
+                 40 36 0:54 / {T}/data rw - fuse tank/data rw\n"
+            ),
+        );
+        m.health = vec![("rpool", "FAULTED\n"), ("bpool", "UNAVAIL\n")];
+        assert_eq!(
+            m.check(T, &[], true).unwrap_err(),
+            "ZFS pool rpool: FAULTED: its writes didn't all reach the disks (`zpool status rpool` says which)\n    \
+             ZFS pool bpool: UNAVAIL: its writes didn't all reach the disks (`zpool status bpool` says which)"
+        );
+        assert_eq!(
+            m.did()[5..],
+            [
+                "zpool list -H -o health rpool",
+                "zpool list -H -o health bpool"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pool_that_takes_no_writes_fails() {
+        // autorewritten
+        let mut m = rescue("settle-health", "rw");
+        for bad in ["SUSPENDED", "FAULTED", "UNAVAIL", " FAULTED\n"] {
+            m.health = vec![("tank", bad)];
+            assert_eq!(
+                m.check(T, &[], true).unwrap_err(),
+                format!(
+                    "ZFS pool tank: {}: its writes didn't all reach the disks (`zpool status tank` says which)",
+                    bad.trim()
+                )
+            );
+        }
+        for good in ["ONLINE\n", "DEGRADED", "REMOVED", "suspended", ""] {
+            m.health = vec![("tank", good)];
+            let log = m.check(T, &[], true).unwrap();
+            assert_eq!(log[3], format!("zpool tank: {}", good.trim()));
+        }
+        m.health.clear();
+        let log = m.check(T, &[], true).unwrap();
+        assert_eq!(log[3], "zpool tank: no health from zpool list");
+    }
+
+    #[test]
+    fn the_failures_text() {
+        assert_eq!(
+            failed_text("/dev/a: x\n    /dev/b: y"),
+            "what the stage wrote didn't all reach the disks, so it hasn't happened \
+             (the kernel's log, dmesg, names the failed writes):\n    /dev/a: x\n    /dev/b: y"
+        );
+    }
+
+    // ---- The target's file systems ----
+
+    /// The mounts `file_systems` picks for the target T, as `SOURCE TARGET`.
+    fn picked(t: &str, mountinfo: &str) -> Vec<String> {
+        file_systems(&parse_mountinfo(mountinfo), t)
+            .iter()
+            .map(|m| format!("{} {}", m.source, m.target))
+            .collect()
+    }
+
+    /// Only what's at or under the target, once a superblock, in mount order;
+    /// no pseudo file system.
+    #[test]
+    fn picks_the_targets_file_systems() {
+        // autorewritten
+        let mounts = "1 0 8:1 / / rw - ext4 root rw\n\
+             2 1 8:3 / /t rw - btrfs top rw\n\
+             3 2 8:3 /home /t/home rw - btrfs top-again rw\n\
+             4 2 8:2 / /t/boot rw - ext4 boot rw\n\
+             5 2 0:9 / /t/tmp rw - tmpfs tmpfs rw\n\
+             6 1 8:4 / /t2 rw - ext4 sibling rw\n";
+        let target = ["top /t", "boot /t/boot"];
+        for (t, want) in [
+            ("/t", &target[..]),
+            ("/t/", &target),
+            ("/t//", &target),
+            ("/t/boot", &["boot /t/boot"]),
+            ("/none", &[]),
+            // Only the root's own mount; everything.
+            ("/", &["root /"]),
+            ("", &["root /", "top /t", "boot /t/boot", "sibling /t2"]),
+            ("//", &["root /", "top /t", "boot /t/boot", "sibling /t2"]),
+        ] {
+            assert_eq!(picked(t, mounts), want, "{t:?}");
+        }
+    }
+
+    /// A copy of a mount outside the target is left out, but only under its
+    /// dev, proc, sys and run; Ubuntu Core's own partitions stay.
+    #[test]
+    fn leaves_out_what_an_rbind_brought() {
+        // autorewritten
+        assert_eq!(
+            picked(
+                "/t",
+                "1 0 8:9 / /run/stick rw - vfat stick rw\n\
+                 2 0 8:8 / /srv rw - ext4 srv rw\n\
+                 3 0 8:1 / /t rw - ext4 root rw\n\
+                 4 3 8:9 / /t/dev rw - vfat stick rw\n\
+                 5 3 8:9 / /t/proc/x rw - vfat stick rw\n\
+                 6 3 8:9 / /t/sys/x rw - vfat stick rw\n\
+                 7 3 8:9 / /t/run/stick rw - vfat stick rw\n\
+                 8 3 8:7 / /t/run/mnt/ubuntu-seed rw - vfat seed rw\n\
+                 9 3 8:9 /sub /t/run/sub rw - vfat another-root rw\n\
+                 10 3 8:8 / /t/runner rw - ext4 srv rw\n"
+            ),
+            [
+                "root /t",
+                "seed /t/run/mnt/ubuntu-seed",
+                "another-root /t/run/sub",
+                "srv /t/runner",
+            ]
+        );
+    }
+
+    /// Of mounts stacked at one path, the top one is what the path reaches.
+    /// A superblock is taken at a mount that isn't covered; one that has none
+    /// comes last, at its first.
+    #[test]
+    fn a_covered_mount_comes_last() {
+        // autorewritten
+        for (why, mounts, want) in [
+            (
+                "stacked",
+                "1 0 8:3 / /t rw - ext4 root rw\n\
+                 2 1 8:1 / /t/boot rw - ext4 under rw\n\
+                 3 2 8:2 / /t/boot rw - ext4 over rw\n\
+                 4 1 8:3 /home /t/home rw - ext4 root rw\n",
+                &["root /t", "over /t/boot", "under /t/boot"][..],
+            ),
+            (
+                "covered here, open there",
+                "1 0 8:1 / /t/a rw - ext4 a rw\n\
+                 2 1 8:2 / /t/a rw - ext4 b rw\n\
+                 3 0 8:1 / /t/c rw - ext4 a rw\n",
+                &["b /t/a", "a /t/c"],
+            ),
+            (
+                "covered twice, and by a pseudo file system",
+                "1 0 8:1 / /t/a rw - ext4 a rw\n\
+                 2 1 0:9 / /t/a rw - tmpfs tmpfs rw\n\
+                 3 0 8:1 / /t/b rw - ext4 a rw\n\
+                 4 3 0:9 / /t/b rw - tmpfs tmpfs rw\n",
+                &["a /t/a"],
+            ),
+            (
+                "its own parent, and repeated IDs",
+                "1 1 8:1 / /t rw - ext4 a rw\n\
+                 2 0 8:2 / /t/b rw - ext4 b rw\n\
+                 2 0 8:3 / /t/c rw - ext4 c rw\n\
+                 3 2 8:4 / /t/c rw - ext4 d rw\n",
+                &["b /t/b", "d /t/c", "a /t", "c /t/c"],
+            ),
+        ] {
+            assert_eq!(picked("/t", mounts), want, "{why}");
+        }
+    }
+
+    #[test]
+    fn under_is_at_or_below() {
+        // autorewritten
+        for (p, t, want) in [
+            ("/t", "/t", true),
+            ("/t/a", "/t", true),
+            ("/t2", "/t", false),
+            ("/", "/t", false),
+            ("/t", "/t/", false),
+            ("/t/a", "/t/", false),
+            ("/", "/", true),
+            ("/a", "/", false),
+            ("/a", "", true),
+            ("", "", true),
+            ("a", "", false),
+        ] {
+            assert_eq!(under(p, t), want, "{p:?} under {t:?}");
+        }
+    }
+
+    /// The superblock read-only under a read-write mount; not a mount that's
+    /// read-only itself, nor ZFS's `readonly=on`.
+    #[test]
+    fn read_only_by_the_kernel() {
+        // autorewritten
+        for (options, fstype, super_options, want) in [
+            ("rw,relatime", "ext4", "ro,errors=remount-ro", true),
+            ("relatime,rw", "btrfs", "ssd,ro", true),
+            ("rw,relatime", "ext4", "rw,errors=remount-ro", false),
+            ("ro,relatime", "ext4", "ro", false),
+            ("rwx", "ext4", "ro", false),
+            ("rw", "ext4", "", false),
+            ("rw", "zfs", "ro,xattr", false),
+        ] {
+            let m = Mount {
+                options: options.into(),
+                fstype: fstype.into(),
+                super_options: super_options.into(),
+                ..Mount::default()
+            };
+            assert_eq!(gone_read_only(&m), want, "{m:?}");
+        }
+    }
+
+    // ---- The block devices ----
+
+    /// `devices` in a tree with the FILES, given as `dev/NAME` or below
+    /// /sys/block.
+    fn found(files: &[&str], disks: &[&str], sources: &[&str]) -> Vec<String> {
+        // autorewritten
+        let tree = Tree::new("settle-devices");
+        for f in files {
+            if f.starts_with("dev/") {
+                tree.file(&format!("/{f}"), "");
+            } else {
+                tree.file(&format!("/sys/block/{f}"), "");
+            }
+        }
+        tree.symlink("/dev/mapper/root", "../dm-0")
+            .symlink("/dev/mapper/gone", "../dm-99");
+        let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
+        devices(&sys, &strings(disks), &strings(sources))
+    }
+
+    /// From the disks up: the partitions (vda3 has no `partition` file, so it
+    /// is none), and holders of holders.
+    #[test]
+    fn devices_on_the_disks() {
+        // autorewritten
+        let vda = [
+            "dev/vda",
+            "vda/vda1/partition",
+            "vda/vda2/partition",
+            "vda/vda10/partition",
+            "vda/vda3/size",
+            "vda/queue/rotational",
+        ];
+        assert_eq!(found(&vda, &["vda"], &[]), ["vda10", "vda2", "vda1", "vda"]);
+        assert_eq!(
+            found(&vda, &["gone", "vda", "vda"], &[]),
+            ["vda10", "vda2", "vda1", "vda"],
+            "a disk missing, one named twice"
+        );
+        assert!(found(&vda[1..], &["vda"], &[]).is_empty(), "no /dev/vda");
+        assert_eq!(
+            found(
+                &[
+                    "dev/vda",
+                    "dev/vdb",
+                    "vda/vda1/partition",
+                    "vda/vda1/holders/md0",
+                    "vdb/holders/md0",
+                    "md0/holders/dm-0",
+                    "dm-0/holders/dm-1",
+                    "dm-1/holders/dm-0",
+                ],
+                &["vda", "vdb"],
+                &[]
+            ),
+            ["dm-1", "dm-0", "md0", "vdb", "vda1", "vda"],
+            "an array of a partition and a disk; holders in a circle"
+        );
+        assert_eq!(
+            found(
+                &[
+                    "dev/vda",
+                    "dev/vdb",
+                    "vdb/vdb1/partition",
+                    "vdb/vdb1/holders/dm-0",
+                ],
+                &["vda", "vdb"],
+                &[]
+            ),
+            ["dm-0", "vdb1", "vdb", "vda"],
+            "a holder of the second disk's partition"
+        );
+    }
+
+    /// A name in another disk's directory is taken for its partition, one in
+    /// its own isn't.  Of two disks that have the name, the first one's counts.
+    #[test]
+    fn a_disk_in_a_disks_directory() {
+        // autorewritten
+        let files = [
+            "dev/vda",
+            "dev/vdb",
+            "vda/vdb/holders/dm-1",
+            "vdb/holders/dm-2",
+            "vda/vda/holders/dm-3",
+            "vda/holders/dm-4",
+        ];
+        assert_eq!(
+            found(&files, &["vda", "vdb"], &[]),
+            ["dm-1", "dm-4", "vdb", "vda"]
+        );
+        let twice = [
+            "dev/vda",
+            "dev/vdb",
+            "vda/p1/partition",
+            "vda/p1/holders/dm-1",
+            "vdb/p1/partition",
+            "vdb/p1/holders/dm-2",
+        ];
+        assert_eq!(
+            found(&twice, &["vdb", "vda"], &[]),
+            ["dm-2", "vda", "p1", "vdb"]
+        );
+    }
+
+    /// From the file systems' devices down: slaves of slaves.
+    #[test]
+    fn devices_under_the_file_systems() {
+        // autorewritten
+        let stack = [
+            "dev/dm-0",
+            "dev/dm-1",
+            "dev/vda1",
+            "dm-0/slaves/dm-1",
+            "dm-1/slaves/vda1",
+            "dm-1/slaves/vdb1",
+            "dm-1/slaves/dm-0",
+        ];
+        let all = ["dm-0", "dm-1", "vda1", "vdb1"];
+        assert_eq!(found(&stack, &[], &["/dev/mapper/root"]), all);
+        assert_eq!(found(&stack, &[], &["/dev/dm-0"]), all);
+        assert_eq!(found(&stack, &[], &["/dev/disk/x/vda1"]), ["vda1"]);
+        assert!(
+            found(
+                &stack,
+                &[],
+                &[
+                    "",
+                    "tmpfs",
+                    "tank/vda1",
+                    "vda1",
+                    "/devs/vda1",
+                    "/dev/",
+                    "/dev/gone",
+                    "/dev/mapper/gone"
+                ]
+            )
+            .is_empty(),
+            "sources that are no device"
+        );
+        assert_eq!(
+            found(
+                &stack[..3],
+                &[],
+                &["/dev/dm-0", "/dev/dm-1", "/dev/mapper/root"]
+            ),
+            ["dm-1", "dm-0"],
+            "a source given twice counts where it's last"
+        );
+    }
+
+    /// Both ways: what the disks led to keeps its place; an array's member on
+    /// another disk comes before all of that.
+    #[test]
+    fn devices_on_and_under() {
+        // autorewritten
+        let files = [
+            "dev/vda",
+            "dev/md0",
+            "dev/sdz1",
+            "vda/vda1/partition",
+            "vda/vda1/holders/md0",
+            "md0/slaves/vda1",
+            "md0/slaves/vdb1",
+        ];
+        assert_eq!(
+            found(&files, &["vda"], &["/dev/sdz1", "/dev/md0"]),
+            ["sdz1", "vdb1", "md0", "vda1", "vda"]
+        );
+    }
+
+    // ---- The flushers ----
+
+    /// The kernel only for the running system: `Inert` finds no fault even
+    /// with a path that isn't there.
+    #[test]
+    fn a_tests_tree_is_never_flushed() {
+        // autorewritten
+        let tree = Tree::new("settle-for-sys");
+        let gone = tree.p("/gone");
+        let of = |root: &Path| for_sys(&Sys::new(root, Box::new(FakeRunner::default()), true));
+        let inert = of(tree.root());
+        assert!(inert.syncfs(&gone).is_ok());
+        assert!(inert.fsync_dev(&gone).unwrap());
+        inert.sync_all();
+        #[cfg(target_os = "linux")]
+        {
+            let real = of(Path::new("/"));
+            assert!(real.syncfs(&gone).is_err());
+            assert!(!real.fsync_dev(&gone).unwrap());
+        }
+    }
+
+    /// The real one, on a file of ours and on /proc, which has no disk: a file
+    /// there takes no fsync (EINVAL), and that's no failure.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernels_answers() {
+        let tree = Tree::new("settle-real");
+        tree.file("/dev/vda", "x");
+        assert!(Real.syncfs(Path::new("/proc")).is_ok());
+        let e = Real.syncfs(&tree.p("/gone")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(Real.fsync_dev(&tree.p("/dev/vda")).unwrap());
+        assert!(Real.fsync_dev(Path::new(MOUNTINFO)).unwrap());
+        assert!(!Real.fsync_dev(&tree.p("/dev/gone")).unwrap());
     }
 }

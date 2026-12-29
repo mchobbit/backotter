@@ -184,10 +184,12 @@ fn names<'a>(layout: &'a Layout, mapping: &'a Mapping) -> Names<'a> {
 /// The source disk D and its partitions, a BSD disklabel's too, each with its
 /// node on the target.
 fn devs<'a>(layout: &'a Layout, names: &Names<'_>, d: &'a Disk) -> Vec<(&'a str, String)> {
+    // autorewritten
     let label = layout
         .device(&d.name)
-        .and_then(|v| v.get("label_partitions"));
-    let label = label.and_then(Value::as_array).into_iter().flatten();
+        .and_then(|v| v.get("label_partitions"))
+        .and_then(Value::as_array);
+    let label = label.into_iter().flatten();
     std::iter::once(d.name.as_str())
         .chain(d.parts.iter().map(|p| p.name.as_str()))
         .chain(label.filter_map(|p| p.get_str("name")))
@@ -198,7 +200,13 @@ fn devs<'a>(layout: &'a Layout, names: &Names<'_>, d: &'a Disk) -> Vec<(&'a str,
 /// The disks and partitions, and the file systems format makes.  (Not what
 /// assemble makes on what it made: it shows in the partition.)
 fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) -> Vec<Place> {
+    // autorewritten
     let names = names(layout, mapping);
+    let assembled = |node: &str| {
+        let mut commands = built.stage(Stage::Assemble).iter();
+        commands.any(|c| names_node(c, node))
+    };
+    let formatted = |node: &str| built.filesystems.iter().any(|f| f.0 == node);
     let mut out: Vec<Place> = Vec::new();
     for (src, tgt) in &mapping.pairs {
         let Some(d) = layout.disk(src) else { continue };
@@ -209,10 +217,9 @@ fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) ->
             if out.iter().any(|p| p.node == node) {
                 continue;
             }
-            let mut by = built.stage(Stage::Assemble).iter();
-            let stage = if by.any(|c| names_node(c, &node)) {
+            let stage = if assembled(&node) {
                 Stage::Assemble
-            } else if built.filesystems.iter().any(|f| f.0 == node) {
+            } else if formatted(&node) {
                 continue; // below
             } else {
                 Stage::Partition
@@ -227,43 +234,66 @@ fn places(layout: &Layout, mapping: &Mapping, system: &System, built: &Built) ->
         }
     }
     for (node, _, _) in &built.filesystems {
-        let by = built.stage(Stage::Format).iter();
+        let commands = built.stage(Stage::Format).iter();
+        let making = commands.filter(|c| names_node(c, node));
         out.push(Place {
             stage: Stage::Format,
             node: node.clone(),
             dev: String::new(),
-            disks: by
-                .filter(|c| names_node(c, node))
-                .flat_map(|c| c.on.clone())
-                .collect(),
+            disks: making.flat_map(|c| c.on.clone()).collect(),
             volumes: Some(Vec::new()),
         });
     }
     out
 }
 
+/// `places`' nodes that are on the targets themselves, not in what assemble
+/// makes there, each with its stage.
+pub(crate) fn on_the_disks(
+    layout: &Layout,
+    mapping: &Mapping,
+    system: &System,
+    built: &Built,
+) -> Vec<(Stage, String)> {
+    // autorewritten
+    let names = names(layout, mapping);
+    let disks = mapping.pairs.iter().filter_map(|(src, _)| layout.disk(src));
+    let own: Vec<String> = disks
+        .flat_map(|d| devs(layout, &names, d))
+        .map(|(_, node)| node)
+        .collect();
+    places(layout, mapping, system, built)
+        .into_iter()
+        .filter(|p| p.stage != Stage::Format || own.contains(&p.node))
+        .map(|p| (p.stage, p.node))
+        .collect()
+}
+
 /// Where what is in the arrays and containers on the source's device DEV
 /// starts, and in the logical volumes there, and where these end (`lv_ends`):
 /// from a byte on so many.  None: load can't tell where one of them is.
 fn volumes_in(layout: &Layout, dev: &str) -> Option<Vec<(u64, u64)>> {
+    // autorewritten
     let of_group = |x: &String| {
-        let c = layout.content(x);
-        c.and_then(|c| c.get_str("type")) == Some("LVM2_member")
+        let content = layout.content(x);
+        content.and_then(|c| c.get_str("type")) == Some("LVM2_member")
     };
     let mut out = Vec::new();
     // How much of a volume: a container's data in one is further in.
     let mut head = HEAD;
-    let all = ["dm_devices", "md_arrays"].map(|l| layout.arr(&["storage", l]));
+    let all = ["dm_devices", "md_arrays"].map(|list| layout.arr(&["storage", list]));
     let names = all.into_iter().flatten().filter_map(|x| x.get_str("name"));
     for x in names.filter(|x| *x != dev) {
         let Some(way) = way_up(layout, dev, x, 0) else {
             continue;
         };
-        let volume = way[..way.len() - 1].iter().position(of_group);
-        let (at, len) = down(layout, &way[volume.map_or(0, |i| i + 1)..], (0, HEAD))?;
-        match volume {
-            Some(_) => head = head.max(at.checked_add(len)?),
-            None => out.push((at, len)),
+        let under = &way[..way.len() - 1];
+        if let Some(group) = under.iter().position(of_group) {
+            // In a volume of that group's, so from its start on.
+            let (at, len) = down(layout, &way[group + 1..], (0, HEAD))?;
+            head = head.max(at.checked_add(len)?);
+        } else {
+            out.push(down(layout, &way, (0, HEAD))?);
         }
     }
     for vg in layout.arr(&["storage", "lvm", "volume_groups"]) {
@@ -284,11 +314,16 @@ fn volumes_in(layout: &Layout, dev: &str) -> Option<Vec<(u64, u64)>> {
 /// The source's devices from DEV up to X, which is on it, DEPTH below
 /// another.  None: it isn't.
 fn way_up(layout: &Layout, dev: &str, x: &str, depth: usize) -> Option<Vec<String>> {
+    // autorewritten
     if x == dev {
         return Some(vec![x.into()]);
     }
+    // (A damaged dump's devices may be on each other.)
+    if depth >= 8 {
+        return None;
+    }
     let on = layout.slaves(x);
-    let mut on = on.iter().filter(|_| depth < 8);
+    let mut on = on.iter();
     let mut way = on.find_map(|under| way_up(layout, dev, under, depth + 1))?;
     way.push(x.into());
     Some(way)
@@ -298,13 +333,14 @@ fn way_up(layout: &Layout, dev: &str, x: &str, depth: usize) -> Option<Vec<Strin
 /// (`way_up`) is on its first.
 fn down(layout: &Layout, way: &[String], part: (u64, u64)) -> Option<(u64, u64)> {
     let mut steps = way.windows(2).rev();
-    steps.try_fold(part, |part, x| below(layout, &x[1], &x[0], part))
+    steps.try_fold(part, |part, step| below(layout, &step[1], &step[0], part))
 }
 
 /// Where the part of the source's array or container X (or volume) is on
 /// UNDER, one of those it is on: in an array of stripes, all of the rows that
 /// it is in.
 fn below(layout: &Layout, x: &str, under: &str, (at, len): (u64, u64)) -> Option<(u64, u64)> {
+    // autorewritten
     let Some(c) = layout.content(under) else {
         // (A hidden volume, one half of another or a pool's: as far in.)
         return Some((at, len));
@@ -312,52 +348,59 @@ fn below(layout: &Layout, x: &str, under: &str, (at, len): (u64, u64)) -> Option
     let (start, at, len) = match c.get_str("type")? {
         "crypto_LUKS" => {
             let segment = c.at(&["segments", "0"]);
-            let segment = segment.and_then(|s| s.get_u64_lenient("offset"));
-            (segment.unwrap_or(data_offset(c)), at, len)
+            let start = segment.and_then(|s| s.get_u64_lenient("offset"));
+            (start.unwrap_or(data_offset(c)), at, len)
         }
         "linux_raid_member" if c.get_str("level") == Some("raid1") => (data_offset(c), at, len),
         "linux_raid_member" => {
-            let chunk = c.get_u64("chunk_size").filter(|n| *n > 0)?;
-            let first = md_row(c, at / chunk)?;
-            let end = md_row(c, at.checked_add(len)?.checked_sub(1)? / chunk)?.checked_add(1)?;
-            // Where its smallest member ends, a raid0 goes on on the others.
-            let of = layout.slaves(x);
-            let ends = of
-                .iter()
-                .map(|m| layout.content(m)?.get_u64("data_size_bytes"));
-            if c.get_str("level") == Some("raid0") && end > ends.min()?? / chunk {
-                return None;
-            }
-            let rows = end.checked_sub(first)?;
-            (
-                data_offset(c),
-                first.checked_mul(chunk)?,
-                rows.checked_mul(chunk)?,
-            )
+            let (at, len) = rows(layout, x, c, (at, len))?;
+            (data_offset(c), at, len)
         }
         _ => return None,
     };
     Some((start.checked_add(at)?, len))
 }
 
+/// The rows that a part of the array of stripes X is in, on a member with the
+/// content C: from a byte of its data on so many.
+fn rows(layout: &Layout, x: &str, c: &Value, (at, len): (u64, u64)) -> Option<(u64, u64)> {
+    // autorewritten
+    let chunk = c.get_u64("chunk_size").filter(|n| *n > 0)?;
+    let last = at.checked_add(len)?.checked_sub(1)?;
+    let first = md_row(c, at / chunk)?;
+    let end = md_row(c, last / chunk)?.checked_add(1)?;
+    if c.get_str("level") == Some("raid0") {
+        // Where its smallest member ends, a raid0 goes on on the others.
+        let members = layout.slaves(x);
+        let sizes = members
+            .iter()
+            .map(|m| layout.content(m)?.get_u64("data_size_bytes"));
+        let smallest = sizes.collect::<Option<Vec<u64>>>()?.into_iter().min()?;
+        if end > smallest / chunk {
+            return None;
+        }
+    }
+    let rows = end.checked_sub(first)?;
+    Some((first.checked_mul(chunk)?, rows.checked_mul(chunk)?))
+}
+
 /// The row that chunk N is in, or its first copy, on each member of an array
 /// of stripes that one with the content C is of.
 fn md_row(c: &Value, n: u64) -> Option<u64> {
+    // autorewritten
     let disks = c.get_u64("raid_disks")?;
+    let row = |parity| n.checked_div(disks.checked_sub(parity)?);
     match c.get_str("level")? {
-        "raid0" => n.checked_div(disks),
-        "raid4" | "raid5" => n.checked_div(disks.checked_sub(1)?),
-        "raid6" => n.checked_div(disks.checked_sub(2)?),
+        "raid0" => row(0),
+        "raid4" | "raid5" => row(1),
+        "raid6" => row(2),
         "raid10" => {
             // As in `md_layout_name`: near copies, and offset ones a row on.
             let how = c.get_u64("layout")?;
-            let rows = if how & 0x10000 == 0 {
-                1
-            } else {
-                (how >> 8) & 0xff
-            };
-            let row = n.checked_mul(how & 0xff)?.checked_div(disks)?;
-            row.checked_mul(rows)
+            let near = how & 0xff;
+            let offset = how & 0x10000 != 0;
+            let rows = if offset { (how >> 8) & 0xff } else { 1 };
+            n.checked_mul(near)?.checked_div(disks)?.checked_mul(rows)
         }
         _ => None,
     }
@@ -366,15 +409,19 @@ fn md_row(c: &Value, n: u64) -> Option<u64> {
 /// Whether the command C has NODE among its words, or in a script, or
 /// OpenBSD's or NetBSD's raw device of it.
 fn names_node(c: &Cmd, node: &str) -> bool {
+    // autorewritten
+    if node.is_empty() {
+        return false;
+    }
     let raw = node.replacen("/dev/", "/dev/r", 1);
+    // /dev/vdb1 doesn't name /dev/vdb, nor /dev/mapper/a-b /dev/mapper/a.
+    let goes_on =
+        |rest: &str| rest.starts_with(|x: char| x.is_alphanumeric() || "/._-".contains(x));
     let within = |text: &str, n: &str| {
-        text.match_indices(n).any(|(i, _)| {
-            let next = text[i + n.len()..].chars().next();
-            next.is_none_or(|x| !x.is_alphanumeric() && !"/._-".contains(x))
-        })
+        let mut all = text.match_indices(n);
+        all.any(|(i, _)| !goes_on(&text[i + n.len()..]))
     };
-    let mut words = c.argv.iter();
-    !node.is_empty() && words.any(|w| within(w, node) || within(w, &raw))
+    c.argv.iter().any(|w| within(w, node) || within(w, &raw))
 }
 
 /// What a place holds: its kind (blkid's TYPE), and the SHA-256 of how it
@@ -551,27 +598,6 @@ fn looked_at(
             let volumes = p.volumes.as_deref().unwrap_or_default();
             found(sys, fam, &p.node, volumes).map(|f| (p, f))
         })
-        .collect()
-}
-
-/// `places`' nodes that are on the targets themselves, not in what assemble
-/// makes there, each with its stage.
-pub(crate) fn on_the_disks(
-    layout: &Layout,
-    mapping: &Mapping,
-    system: &System,
-    built: &Built,
-) -> Vec<(Stage, String)> {
-    let names = names(layout, mapping);
-    let disks = mapping.pairs.iter().filter_map(|(src, _)| layout.disk(src));
-    let own: Vec<String> = disks
-        .flat_map(|d| devs(layout, &names, d))
-        .map(|(_, node)| node)
-        .collect();
-    let places = places(layout, mapping, system, built).into_iter();
-    places
-        .filter(|p| p.stage != Stage::Format || own.contains(&p.node))
-        .map(|p| (p.stage, p.node))
         .collect()
 }
 

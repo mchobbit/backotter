@@ -256,6 +256,78 @@ impl Reads<'_> {
     }
 }
 
+/// A LUKS container dump runs cryptsetup for.
+pub(crate) struct Header<'a> {
+    node: &'a str,
+    copies: Copies,
+    /// The private copy, or why there is none.
+    copy: Result<File, NoCopy>,
+}
+
+impl<'a> Header<'a> {
+    pub(crate) fn new(sys: &Sys, node: &'a str) -> Self {
+        // autorewritten
+        let p = sys.p(node);
+        let cached = || Plain::open(&p);
+        let before = sys.luks_looks.borrow().get(node).cloned();
+        match before {
+            // What was tried in vain isn't tried again.
+            Some(Looked { copies, no_copy: Some(why), .. }) => Self { node, copies, copy: Err(why) },
+            Some(Looked { copies, cached_only: true, .. }) => {
+                let (cache, copy) = take(&cached);
+                Self { node, copies: copies.max(state(cache.as_ref())), copy }
+            }
+            _ => {
+                let (looked, copy) = take_either(&|| FileSource::open_direct(&p), &cached);
+                let copies = looked.copies;
+                // A header something is writing is looked at again next time.
+                if looked.no_copy != Some(NoCopy::Changing) {
+                    sys.luks_looks.borrow_mut().insert(node.to_string(), looked);
+                }
+                Self { node, copies, copy }
+            }
+        }
+    }
+
+    /// The device it is of.
+    pub(crate) fn node(&self) -> &str {
+        self.node
+    }
+
+    /// RUN's answer (cryptsetup, on the path it is given) for the copy.
+    /// Where there is none, or cryptsetup FAILED on it, for the source
+    /// itself, if cryptsetup writes nothing there; else why it wasn't run.
+    pub(crate) fn run<T>(&self, run: impl Fn(&str) -> T, failed: impl Fn(&T) -> bool) -> Result<T, String> {
+        // autorewritten
+        let why = match &self.copy {
+            Ok(copy) => {
+                let answer = run(&path(copy));
+                // (Neither copy whole: the source would only say the same.)
+                if !failed(&answer) || self.copies == Copies::Unknown {
+                    return Ok(answer);
+                }
+                "cryptsetup failed on a private copy of its header".to_string()
+            }
+            Err(e) => format!("no private copy of its header could be made for cryptsetup ({e})"),
+        };
+        let node = self.node;
+        let not_run = |would: &str, because: &str| {
+            Err(format!("{why}, and it isn't run on {node} itself, which it {would} write to: {because}"))
+        };
+        match self.copies {
+            Copies::Whole => {
+                let answer = run(node);
+                if failed(&answer) && matches!(self.copy, Err(NoCopy::Unread(_))) {
+                    return Err(format!("{why}, and cryptsetup failed on {node} itself too"));
+                }
+                Ok(answer)
+            }
+            Copies::Bad(which, what) => not_run("would", &format!("the header's {which} copy is {what}")),
+            Copies::Unknown => not_run("might", "neither copy of the header could be read whole from the disk"),
+        }
+    }
+}
+
 /// What `Header::new` found of a container, kept in `Sys` for the rest of
 /// the dump, which so tries a bad sector once.  Not the private copy, up to
 /// 136 MiB of RAM for each container: only that there was none, and why.
@@ -280,12 +352,6 @@ enum NoCopy {
     Other(String),
 }
 
-impl From<std::io::Error> for NoCopy {
-    fn from(e: std::io::Error) -> Self {
-        Self::Other(e.to_string())
-    }
-}
-
 impl std::fmt::Display for NoCopy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -296,72 +362,9 @@ impl std::fmt::Display for NoCopy {
     }
 }
 
-/// A LUKS container dump runs cryptsetup for.
-pub(crate) struct Header<'a> {
-    node: &'a str,
-    copies: Copies,
-    /// The private copy, or why there is none.
-    copy: Result<File, NoCopy>,
-}
-
-impl<'a> Header<'a> {
-    pub(crate) fn new(sys: &Sys, node: &'a str) -> Self {
-        let p = sys.p(node);
-        // What was tried before, in vain, isn't again.
-        if let Some(l) = sys.luks_looks.borrow().get(node) {
-            if let Some(e) = &l.no_copy {
-                return Self { node, copies: l.copies, copy: Err(e.clone()) };
-            }
-            if l.cached_only {
-                let (cache, copy) = take(&|| Plain::open(&p));
-                return Self { node, copies: l.copies.max(state(cache.as_ref())), copy };
-            }
-        }
-        let (l, copy) = take_either(&|| FileSource::open_direct(&p), &|| Plain::open(&p));
-        let copies = l.copies;
-        // A header something is writing: looked at again.
-        if l.no_copy != Some(NoCopy::Changing) {
-            sys.luks_looks.borrow_mut().insert(node.to_string(), l);
-        }
-        Self { node, copies, copy }
-    }
-
-    /// The device it is of.
-    pub(crate) fn node(&self) -> &str {
-        self.node
-    }
-
-    /// RUN's answer (cryptsetup, on the path it is given) for the copy.
-    /// Where there is none, or cryptsetup FAILED on it, for the source
-    /// itself, if cryptsetup writes nothing there; else why it wasn't run.
-    pub(crate) fn run<T>(&self, run: impl Fn(&str) -> T, failed: impl Fn(&T) -> bool) -> Result<T, String> {
-        let why = match &self.copy {
-            Ok(f) => {
-                let r = run(&path(f));
-                // (Neither copy whole: the source would only say the same.)
-                if !failed(&r) || self.copies == Copies::Unknown {
-                    return Ok(r);
-                }
-                "cryptsetup failed on a private copy of its header".to_string()
-            }
-            Err(e) => format!("no private copy of its header could be made for cryptsetup ({e})"),
-        };
-        let node = self.node;
-        match self.copies {
-            Copies::Whole => {
-                let r = run(node);
-                if failed(&r) && matches!(self.copy, Err(NoCopy::Unread(_))) {
-                    return Err(format!("{why}, and cryptsetup failed on {node} itself too"));
-                }
-                Ok(r)
-            }
-            Copies::Unknown => Err(format!(
-                "{why}, and it isn't run on {node} itself, which it might write to: neither copy of the header could be read whole from the disk"
-            )),
-            Copies::Bad(which, what) => Err(format!(
-                "{why}, and it isn't run on {node} itself, which it would write to: the header's {which} copy is {what}"
-            )),
-        }
+impl From<std::io::Error> for NoCopy {
+    fn from(e: std::io::Error) -> Self {
+        Self::Other(e.to_string())
     }
 }
 

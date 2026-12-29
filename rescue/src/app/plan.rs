@@ -123,6 +123,9 @@ pub enum Lack {
     /// It isn't one of the system's own partitions, all that a backup of that
     /// system has.
     OwnTree,
+    /// Something was mounted by FUSE on `FreeBSD`, which doesn't say from which
+    /// device: the backup has its files if it was this.
+    Fuse,
     /// A `why` this doesn't know: the words are true of any.
     Unknown,
 }
@@ -153,6 +156,7 @@ impl Lack {
             Some("hidden_part") => Lack::HiddenPart,
             Some("part") => Lack::Part,
             Some("own_tree") => Lack::OwnTree,
+            Some("fuse") => Lack::Fuse,
             Some(_) => Lack::Unknown,
         }
     }
@@ -160,7 +164,7 @@ impl Lack {
     /// Whether the restored filesystem is empty for certain: not where the
     /// backup has some of its files, or others for its place.
     pub fn empties(self) -> bool {
-        matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
+        matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree | Lack::Fuse)
     }
 
     /// Whether no backup of the system ever has it, mounted or not.

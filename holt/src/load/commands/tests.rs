@@ -25688,6 +25688,47 @@ fn a_freebsd_dataset_that_was_not_mounted_is_said() {
     assert!(!said(&counted)[1].contains("zroot/empty"));
 }
 
+/// The count of files alone doesn't make a dataset empty (the review of
+/// 2026-12-29): one that refers to gigabytes, or to nobody knows how much, may be
+/// the only copy, and the snapshots of one may hold what it doesn't any more.
+#[test]
+fn a_dataset_counted_empty_that_takes_room_is_said() {
+    let idle = |refers: &'static str, used: &'static str| [("mounted", "no"), ("objects", "2"), ("referenced", refers), ("used", used)];
+    let (big, limit, snaps, empty) = (idle("5368709120", "5368709120"), idle("1048576", "1048576"), idle("98304", "3221225472"), idle("98304", "98304"));
+    let (top, below) = (idle("98304", "3221323776"), idle("98304", "3221225472"));
+    let v = freebsd_zfs_with(&[], &[
+        ("zroot/big", &big, &[]),
+        ("zroot/limit", &limit, &[]),
+        ("zroot/snaps", &snaps, &[]),
+        ("zroot/empty", &empty, &[]),
+        // (What is below it isn't its own.)
+        ("zroot/top", &top, &[]),
+        ("zroot/top/below", &below, &[]),
+        ("zroot/unknown", &empty, &[]),
+    ]);
+    let mut v = v;
+    for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("name") == Some("zroot/unknown") {
+            d.put("referenced", Value::Null);
+        }
+    }
+    let notes = freebsd_plan(&v).notes;
+    let lost = notes.iter().find(|n| n.starts_with("ZFS datasets that weren't mounted when the dump was made, so")).unwrap();
+    assert!(lost.contains(": zroot/big (5.0 GiB), zroot/unknown; they are made empty ("), "{lost}");
+    let small = notes.iter().find(|n| n.contains("take no more room than an empty one")).unwrap();
+    assert!(small.contains("zroot/snaps (96 KiB), zroot/top/below (96 KiB);"), "{small}");
+    for ds in ["zroot/limit", "zroot/empty", "zroot/top ("] {
+        assert!(!notes.iter().any(|n| n.starts_with("ZFS ") && n.contains(ds)), "{ds}: {notes:?}");
+    }
+    let l = Layout::from_json(v.clone()).unwrap();
+    let accepts = |ds: &str| crate::load::zfslost::accepts(&l, ds);
+    assert!(accepts("zroot/big") && accepts("zroot/unknown") && !accepts("zroot/snaps") && !accepts("zroot/empty"));
+    let all = v.arr_at(&["storage", "zfs", "tools", "datasets"]);
+    let warned = crate::report::unmounted_data(all, Some("zroot/ROOT/default"));
+    assert!(warned.iter().any(|w| w.contains("zroot/big (5.0 GiB)")), "{warned:?}");
+    assert!(!warned.iter().any(|w| w.contains("zroot/empty") || w.contains("zroot/limit")), "{warned:?}");
+}
+
 /// BSD night Z: `.zfs` of a dataset with snapdir=visible is in a backup of the
 /// running system, and stopped the restore after the wipe ("Failed to create
 /// the directory `.zfs/snapshot/night`").  Its own, or its parent's; not where
@@ -26079,6 +26120,24 @@ fn a_ufs_on_a_zfs_volume_is_made_again() {
     let wait = b.open.iter().position(|c| has(c, "didn't appear")).unwrap();
     let fsck = b.open.iter().position(|c| has(c, "fsck_ffs")).unwrap();
     assert!(b.open.iter().position(|c| c.argv.iter().any(|a| a.contains("zpool import"))).unwrap() < wait && wait < fsck);
+
+    // Under a later mount: another file system's, a nullfs (whose files go into it, as
+    // load mounts it all the same) or one of itself, which hides nothing.
+    for (source, ty, says, times) in [
+        ("/dev/ufs/other", "ufs", ", but without its files: another mount hid it when the dump was made, so the backup has none of them (", 0),
+        ("/usr", "nullfs", ", but without its files: another mount hid it when the dump was made, so the backup has none of them, and what the backup has at /vol, the other mount's files, goes into it instead (", 1),
+        ("/vol", "nullfs", ", and gets its files back", 1),
+    ] {
+        let mut v = v.clone();
+        let over = crate::json::Obj::new().set("target", "/vol").set("source", source).set("fstype", ty).set("options", "rw").build();
+        at_mut(&mut v, &["storage", "mounts"]).as_array_mut().unwrap().push(over);
+        let b = freebsd_plan(&v);
+        let n: Vec<&String> = b.notes.iter().filter(|n| n.contains("zroot/vol")).collect();
+        assert!(n.len() == 1 && n[0].starts_with(&format!("ZFS volume zroot/vol: its UFS is made again on it{says}")), "{source}: {n:?}");
+        assert_eq!(words(&b, Stage::Mount).matches("mount -t ufs /dev/zvol/zroot/vol ").count(), times, "{source}");
+        let l = Layout::from_json(v).unwrap();
+        assert_eq!(crate::load::zfslost::accepts(&l, "zroot/vol"), !says.contains("gets"), "{source}");
+    }
 
     // Named by its label, as `newfs -L` gives it.
     let mut named = crate::json::parse(&v.compact().replace("/dev/zvol/zroot/vol", "/dev/ufs/volufs")).unwrap();

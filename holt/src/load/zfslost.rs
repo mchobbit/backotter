@@ -28,7 +28,7 @@ use crate::json::{Obj, Value};
 use crate::other::Family;
 use crate::report::human;
 use crate::sys::Sys;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// The most that a dataset may refer to and not be refused: just over what an
@@ -50,6 +50,8 @@ const NAMED: usize = 10;
 struct Set {
     name: String,
     volume: bool,
+    /// A volume on which the dump found a UFS, by a mount or a line of fstab.
+    ufs: bool,
     /// It was mounted, and another mount hid it.
     hidden: bool,
     /// It is of a pool that the stick didn't open (`By`), mounted or not.
@@ -75,7 +77,10 @@ impl Set {
     fn shown(&self) -> String {
         let used = self.bytes.map(human);
         let of = match (self.volume, self.size.map(human), used) {
-            (true, Some(size), Some(used)) => format!(" ({size}, {used} of it used)"),
+            (true, Some(size), Some(used)) => {
+                let hid = if self.hidden { ", hidden" } else { "" };
+                format!(" ({size}, {used} of it used{hid})")
+            }
             (_, _, Some(used)) if self.hidden => format!(" ({used}, hidden)"),
             (_, _, Some(used)) => format!(" ({used})"),
             _ => String::new(),
@@ -151,20 +156,17 @@ fn hidden(layout: &Layout) -> (BTreeSet<String>, BTreeSet<String>) {
     let (mut sets, mut devs) = (BTreeSet::new(), BTreeSet::new());
     if Family::of_layout(&layout.v).is_some() {
         // (`FreeBSD` and illumos list their mounts in the order that they were made.
-        // Through a unionfs what is under it is seen.)
+        // Not hidden by a unionfs, nor by a nullfs of itself: `covers`.)
         let all = layout.arr(&["storage", "mounts"]);
         for (i, e) in all.iter().enumerate() {
-            let (at, of) = (e.get_str("target"), e.get_str("source"));
-            let over = |m: &Value| {
-                let above = m.get_str("target").zip(at);
-                above.is_some_and(|(m, at)| Path::new(at).starts_with(m))
-                    && m.get_str("source") != of
-                    && m.get_str("fstype") != Some("unionfs")
-            };
+            let of = e.get_str("source");
             // (Not one that the backup mounts itself: another boot environment's.)
             let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
             let itself = sources.any(|b| of.is_some() && b.str_at(&["mount", "device"]) == of);
-            if all[i + 1..].iter().any(over) && !itself {
+            // (Nor one that was seen at another place.)
+            let over = |i: usize| crate::other::freebsd::is_covered(all, i);
+            let seen = || (0..all.len()).any(|j| all[j].get_str("source") == of && !over(j));
+            if over(i) && !itself && !seen() {
                 let zfs = e.get_str("fstype") == Some("zfs");
                 let hid = if zfs { &mut sets } else { &mut devs };
                 hid.extend(of.map(str::to_string));
@@ -196,17 +198,30 @@ fn sets(layout: &Layout) -> Vec<Set> {
     }
     let (by, (hidden, devs)) = (By::of(layout), hidden(layout));
     let number = |d: &Value, k: &str| d.get(k).and_then(Value::as_u64);
-    let all = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
+    let all = layout.arr(&["storage", "zfs", "tools", "datasets"]);
+    // What those right below each have in all.
+    let mut below: BTreeMap<&str, u64> = BTreeMap::new();
+    for d in all {
+        let up = d.get_str("name").and_then(|n| n.rsplit_once('/'));
+        if let Some(((up, _), used)) = up.zip(number(d, "used")) {
+            let sum = below.entry(up).or_default();
+            *sum = sum.saturating_add(used);
+        }
+    }
     let set = |d: &Value| {
         let name = d.get_str("name")?.to_string();
         let (bytes, used) = (number(d, "referenced"), number(d, "used"));
         let volume = d.get_str("type") == Some("volume");
-        let hidden = hidden.contains(&name);
+        let ufs = volume && d.get("ufs").is_some_and(|u| !u.is_null());
+        let hidden = hidden.contains(&name) || ufs && devs.iter().any(|x| is_on_volume(d, x, &name));
         let beside = by.beside.iter().any(|p| name.split('/').next() == Some(p));
         let idle = || d.get_str("mounted") == Some("no") && !by.read(d);
-        // (Its top directory and one of ZFS's own: not even a small file, where
-        // the dump has the count, report/zfs_rules.rs.)
-        let empty = || !hidden && number(d, "objects").is_some_and(|n| n <= 2);
+        // (Its snapshots may hold what it doesn't any more: the rest of `used`.)
+        let snapshots = || {
+            let own = used.unwrap_or(u64::MAX).saturating_sub(bytes.unwrap_or(0));
+            own.saturating_sub(below.get(name.as_str()).copied().unwrap_or(0))
+        };
+        let empty = || !hidden && crate::report::holds_none(d) && snapshots() <= OWN;
         let there = if volume {
             for_system(layout, &name) || volume_read(layout, &name, &devs, beside)
         } else {
@@ -227,6 +242,7 @@ fn sets(layout: &Layout) -> Vec<Set> {
         let set = Set {
             name,
             volume,
+            ufs,
             hidden: hidden && !beside,
             beside,
             bytes,
@@ -235,7 +251,7 @@ fn sets(layout: &Layout) -> Vec<Set> {
         };
         (!by.answers(&set)).then_some(set)
     };
-    all.filter_map(set).collect()
+    all.iter().filter_map(set).collect()
 }
 
 /// Whether the backup has dataset NAME.  BESIDE: of a pool that the stick didn't open
@@ -276,6 +292,12 @@ fn is_volume(spec: &str, name: &str) -> bool {
     of == name || of.strip_prefix("dsk/") == Some(name)
 }
 
+/// Whether SPEC is volume NAME's (D's) device, or the label or ID of the UFS on it.
+fn is_on_volume(d: &Value, spec: &str, name: &str) -> bool {
+    let mut names = d.arr_at(&["ufs", "names"]).iter();
+    is_volume(spec, name) || names.any(|l| l.as_str() == Some(spec))
+}
+
 /// Whether the backup has all that is on volume NAME, or load makes it again
 /// (swap, and Ubuntu's rpool/keystore, whose LUKS container was open: its new key
 /// goes there, commands.rs `keystores`).  HIDDEN: the devices of which it hasn't all
@@ -289,9 +311,9 @@ fn volume_read(layout: &Layout, name: &str, hidden: &BTreeSet<String>, beside: b
     let lists = &["backup_sources", "mounts"][..if beside { 1 } else { 2 }];
     let mut sets = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
     let set = sets.find(|d| d.get_str("name") == Some(name));
-    let labels = set.map_or(&[][..], |d| d.arr_at(&["ufs", "names"]));
     let its = |x: &str| {
-        (is_volume(x, name) || labels.iter().any(|l| l.as_str() == Some(x))) && !hidden.contains(x)
+        let on = set.map_or_else(|| is_volume(x, name), |d| is_on_volume(d, x, name));
+        on && !hidden.contains(x)
     };
     devs.any(|(dev, of)| of == name && all_read(layout, &dev, hidden, lists, 0))
         || Family::of_layout(&layout.v).is_some()
@@ -443,25 +465,33 @@ fn problem(
     let pool = p.get_str("name").unwrap_or_default();
     let guid = imported_guid(p).unwrap_or_default();
     let list: Vec<String> = sets.iter().map(Set::shown).collect();
-    let volumes = sets.iter().any(|x| x.volume);
+    // (One whose UFS the dump knows is like a dataset: mounted, it is in a backup.)
+    let raw = |x: &&Set| x.volume && !x.ufs;
+    let volumes = sets.iter().any(|x| raw(&x));
     let beside = sets.iter().any(|x| !x.volume && x.beside);
-    let idle = sets.iter().any(|x| !x.volume && !x.hidden) && !beside;
+    let idle = sets.iter().any(|x| !raw(&x) && !x.hidden) && !beside;
+    let ufs: Vec<&str> = sets.iter().filter(|x| x.ufs).map(|x| x.name.as_str()).collect();
+    let those = match (sets.iter().any(|x| !x.volume), ufs.is_empty()) {
+        (_, true) => "those datasets",
+        (true, false) => "those datasets, and the volumes with a UFS,",
+        (false, false) => "the volumes with a UFS",
+    };
     let hidden = sets.iter().any(|x| x.hidden);
     let mut why = Vec::new();
     if volumes {
-        why.push("a backup has files, not volumes");
+        why.push("a backup has files, not volumes".to_string());
     }
     if beside {
-        why.push("the rescue stick didn't open this pool, which was imported already, so it read none of its datasets");
+        why.push("the rescue stick didn't open this pool, which was imported already, so it read none of its datasets".into());
     }
     why.extend(match (idle, hidden) {
-        (true, true) => Some("those datasets were mounted nowhere, or hidden by another mount, when the dump was made"),
-        (true, false) if volumes => Some("those datasets were mounted nowhere when the dump was made"),
-        (true, false) if sets.len() == 1 => Some("it was mounted nowhere when the dump was made"),
-        (true, false) => Some("they were mounted nowhere when the dump was made"),
-        (false, true) if volumes => Some("another mount hid those datasets when the dump was made"),
-        (false, true) if sets.len() == 1 => Some("another mount hid it when the dump was made"),
-        (false, true) => Some("other mounts hid them when the dump was made"),
+        (true, true) => Some(format!("{those} were mounted nowhere, or hidden by another mount, when the dump was made")),
+        (true, false) if volumes => Some(format!("{those} were mounted nowhere when the dump was made")),
+        (true, false) if sets.len() == 1 => Some("it was mounted nowhere when the dump was made".into()),
+        (true, false) => Some("they were mounted nowhere when the dump was made".into()),
+        (false, true) if volumes => Some(format!("another mount hid {} when the dump was made", those.trim_end_matches(','))),
+        (false, true) if sets.len() == 1 => Some("another mount hid it when the dump was made".into()),
+        (false, true) => Some("other mounts hid them when the dump was made".into()),
         (false, false) => None,
     });
     let why = why.join(", and ");
@@ -494,7 +524,15 @@ fn problem(
         Some(way) => {
             format!("{way}, then dump and back up again (or copy off what is in {it}), or")
         }
-        None => format!("copy off what you need of {it} (`zfs send`; Proxmox: vzdump), then"),
+        None => {
+            let mount = if ufs.is_empty() || beside {
+                String::new()
+            } else {
+                let nothing = if hidden { ", with nothing over it" } else { "" };
+                format!("mount the UFS on {}{nothing}, then dump and back up again, and ", ufs.join(", "))
+            };
+            format!("{mount}copy off what you need of {} (`zfs send`; Proxmox: vzdump), then", if mount.is_empty() { it } else { "the others" })
+        }
     };
     let text = match &held {
         Ok((at, is)) => format!(
@@ -559,7 +597,7 @@ impl Builder<'_> {
                 .collect()
         };
         // (On Linux, `covered_notes` has the hidden ones.)
-        let hidden = sets.iter().filter(|x| x.hidden && self.fam.is_some());
+        let hidden = sets.iter().filter(|x| x.hidden && !x.volume && self.fam.is_some());
         let beside = sets.iter().filter(|x| x.beside && !x.volume);
         let (hidden, beside): (Vec<&Set>, Vec<&Set>) = (hidden.collect(), beside.collect());
         let shown = |x: &Set| {

@@ -467,7 +467,10 @@ below):
 - What another system has on the disk (Linux's ext4, btrfs, XFS, LUKS and LVM,
   Windows' NTFS) comes back as an empty partition of the same place, size and
   type: a backup made on FreeBSD hasn't its files, and FreeBSD can't make it.
-  `dump` and `plan` warn of each by name: back it up from its own system.  One
+  `dump` and `plan` warn of each by name: back it up from its own system.  With
+  something mounted by FUSE (as ntfs-3g does for NTFS), the dump can't say from
+  which device: the warnings, and `load`'s refusal below, then say that such a
+  partition may be the only copy, not that the backup lacks it.  One
   that FreeBSD had mounted (ext4 by `ext2fs`) is refused, unless
   `--accept-empty NAME` leaves it out.
 - Onto the source's own disk, `load` refuses to erase the only copy of any of
@@ -795,7 +798,8 @@ hand, then `--only boot`.
   a Proxmox server in place, from a script too, needs that.  Copy the volumes
   off first (`zfs send`; vzdump).  Not refused: a blank or other disk, a
   dataset of 256 KiB or less, a clone with next to nothing of its own (a note
-  names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty,
+  names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty
+  (no files, 1 MiB at most, and no more than that in snapshots),
   and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
@@ -1074,7 +1078,9 @@ or by `bectl mount`.  Not in the backup, and so:
   from 2.3).  Where that may be more than the pool has, `dump` warns, and
   `load`'s plan says it.
 - What another mount hid, mounted later at the same place or on a directory
-  above it: it comes back empty.  `dump` warns of it, and `load` says it.
+  above it: it comes back empty.  `dump` warns of it, and `load` says it.  (A
+  nullfs hides too, but not one of the place itself.  `load` mounts what a
+  nullfs hid all the same, and the nullfs' files go into it.)
 - What a ZFS volume holds, other than a UFS that the source had mounted, by
   /dev/zvol/VOLUME or by its label (/dev/ufs/NAME): the volume comes back
   empty, and `load` says so.  A UFS that wasn't mounted, but is in fstab, is

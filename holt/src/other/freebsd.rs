@@ -9,6 +9,7 @@ use crate::mounts;
 use crate::parttable::Table;
 use crate::probe::{self, Content};
 use crate::sys::Sys;
+use std::path::Path;
 
 /// GPT type of the BIOS boot partition gpart bootcode -p fills.
 pub const FREEBSD_BOOT: &str = "83bd6b9d-7f41-11dc-be0b-001560b84f0f";
@@ -783,10 +784,30 @@ fn disks_of(sys: &Sys, vdevs: &[String], seen: &[ReadDisk]) -> Vec<String> {
     on
 }
 
+/// Whether a mount of OVER (its source, type and place), made after one of UNDER (its
+/// source and place), hides what is on that.  Not a unionfs, which shows what it
+/// covers, nor the same source again, nor a nullfs of UNDER's own place on it.
+pub(crate) fn covers(over: (&str, &str, &str), under: (&str, &str)) -> bool {
+    let ((source, ty, at), (of, below)) = (over, under);
+    let itself = ty == "nullfs" && Path::new(source) == Path::new(below) && Path::new(at) == Path::new(below);
+    !at.is_empty() && Path::new(below).starts_with(at) && source != of && ty != "unionfs" && !itself
+}
+
+/// Whether a later one of MOUNTS (a dump's `storage.mounts`) `covers` the one at I.
+pub(crate) fn is_covered(mounts: &[Value], i: usize) -> bool {
+    fn is<'a>(m: &'a Value, k: &str) -> &'a str {
+        m.get_str(k).unwrap_or_default()
+    }
+    let (of, at) = (is(&mounts[i], "source"), is(&mounts[i], "target"));
+    let over = |m: &Value| covers((is(m, "source"), is(m, "fstype"), is(m, "target")), (of, at));
+    !at.is_empty() && mounts[i + 1..].iter().any(over)
+}
+
 /// The disks' and pools' mounts of MOUNTS (`storage.mounts`, in `mount -p`'s
 /// order, the oldest first) that a later one hides, mounted at the same place
-/// or on a directory above it, each with the one that hides it.  (A nullfs or
-/// unionfs over one may show its files: not said.)
+/// or on a directory above it, each with the one that hides it: load doesn't mount
+/// these for the restore.  (One under a nullfs it does, and what the backup has there
+/// goes into it: `is_covered` says that no backup has its own files.)
 pub(crate) fn hidden_mounts(mounts: &[Value]) -> Vec<(&Value, &Value)> {
     let ty = |m: &Value| m.get_str("fstype").unwrap_or_default().to_string();
     let mut out = Vec::new();
@@ -826,7 +847,8 @@ pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
 impl crate::load::commands::Builder<'_> {
     /// `FreeBSD`: the notes on the UFS and FAT file systems that another mount hid
     /// (`hidden_mounts`), but one that is made again on a disk, which has a note of
-    /// its own (`bsd_unmounted_note`), and a dataset (load/zfslost.rs has those).
+    /// its own (`bsd_unmounted_note`), a dataset (load/zfslost.rs has those) and a
+    /// ZFS volume (`zvol_ufs_said`).
     pub(crate) fn hidden_disks_note(&mut self) {
         if self.fam != Some(super::Family::FreeBsd) {
             return;
@@ -834,7 +856,8 @@ impl crate::load::commands::Builder<'_> {
         let mounts = self.mounts_here();
         let noted = |m: &Value| m.get_str("device").is_some_and(|d| self.not_restored(d));
         let hidden = hidden_mounts(&mounts).into_iter();
-        let hidden = hidden.filter(|(m, _)| m.get_str("fstype") != Some("zfs") && !noted(m));
+        let zfs = |m: &Value| m.get_str("fstype") == Some("zfs") || m.get_str("source").is_some_and(|x| self.zvol_ufs(x).is_some());
+        let hidden = hidden.filter(|(m, _)| !zfs(m) && !noted(m));
         let said: Vec<String> = hidden.map(hidden_text).collect();
         self.notes.extend(said);
     }
@@ -2852,6 +2875,53 @@ pub(super) mod tests {
                 assert!(said(&img, &["--accept-empty", "vtbd1p1"]).is_empty(), "{what}");
             }
             assert!(said(&vec![0; img.len()], &[]).is_empty(), "{what}");
+
+            // With something mounted by FUSE, from a device that the dump can't
+            // say: refused all the same, but not as what no backup has.
+            let mut r = crate::sys::FakeRunner::default();
+            r.answers.clone_from(&answers);
+            t.file("/dev/vtbd1", img.clone());
+            let mounts = "/dev/vtbd0p2\t/\tufs\trw\t1 1\n/dev/fuse\t/mnt/win\tfusefs\trw\t0 0\n";
+            let (v, b, _) = dump_and_plan(&t, r.with("mount -p", mounts));
+            let maybe = ["ext4", "xfs", "btrfs", "ntfs"].contains(&what);
+            let fuse = "something was mounted by FUSE when the dump was made, and the dump can't say from which device";
+            let w: Vec<&str> = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str).filter(|w| w.starts_with("vtbd1p1: its ")).collect();
+            let n: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("vtbd1p1: WARNING: its ")).collect();
+            let l = Layout::from_json(v.clone()).unwrap();
+            let after = only_copies(&t, &answers, &l, &img, &[("vtbd1", "vtbd1")], &[]);
+            assert_eq!(after.len(), p.len(), "{what}: {after:?}");
+            if maybe {
+                assert!(w.len() == 1 && w[0].contains(&format!("is another system's, and {fuse}: this may be the only copy")), "{what}: {w:?}");
+                assert!(n.len() == 1 && n[0].contains(&format!("comes back EMPTY: {fuse}, so this may be the only copy of what was on it; FreeBSD can't make one")), "{what}: {n:?}");
+                assert!(after[0].contains(&format!("right now, as the dump found it, but {fuse}: this may be its only copy, and the restore would erase it")), "{what}: {}", after[0].text);
+                assert_eq!((after[0].str_field("why"), after[0].field("undated")), (Some("fuse"), Some(&Value::Bool(true))), "{what}");
+                assert!(!after[0].contains("no backup"), "{what}: {}", after[0].text);
+            } else {
+                assert!(!w.iter().any(|w| w.contains("FUSE")) && !n.iter().any(|n| n.contains("FUSE")), "{what}: {w:?} {n:?}");
+                let texts = |p: &[crate::load::codes::Problem]| p.iter().map(|p| p.text.clone()).collect::<Vec<_>>();
+                assert_eq!(texts(&after), texts(&p), "{what}");
+            }
+        }
+    }
+
+    /// What hides a mount: another one at its place or above it, a nullfs too; but
+    /// neither a unionfs, nor the same file system again, nor a nullfs of the place
+    /// itself, which show its files.
+    #[test]
+    fn a_mount_is_covered_by_another_over_it() {
+        for (source, ty, at, hid) in [
+            ("/usr", "nullfs", "/a/srv", true),
+            ("/usr", "nullfs", "/a", true),
+            ("/a/srv/part", "nullfs", "/a/srv", true),
+            ("/a/srv", "nullfs", "/a/srv", false),
+            ("/a/srv", "nullfs", "/a/srv/below", false),
+            ("/a", "nullfs", "/a", true),
+            ("/dev/ufs/x", "ufs", "/a", true),
+            ("/dev/ufs/x", "ufs", "/a/sr", false),
+            ("<above>:/x", "unionfs", "/a/srv", false),
+            ("tank/srv", "zfs", "/a/srv", false),
+        ] {
+            assert_eq!(covers((source, ty, at), ("tank/srv", "/a/srv")), hid, "{source} {at}");
         }
     }
 

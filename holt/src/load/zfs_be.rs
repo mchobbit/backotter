@@ -887,12 +887,24 @@ impl Builder<'_> {
 
     /// What becomes of the ZFS volume NAME (DS), which has a UFS.
     pub(crate) fn zvol_ufs_said(&self, ds: &Value, name: &str) -> String {
-        let is = |m: &Value| {
-            let (at, spec) = (s(m, "target").unwrap_or_default(), s(m, "source").unwrap_or_default());
-            self.zvol_ufs(&spec).as_deref() == s(ds, "name").as_deref() && !self.was_hidden(&spec, &at)
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let its = |i: &usize| {
+            let spec = s(&mounts[*i], "source").unwrap_or_default();
+            self.zvol_ufs(&spec).as_deref() == s(ds, "name").as_deref()
         };
-        if self.layout.arr(&["storage", "mounts"]).iter().any(is) {
+        let its: Vec<usize> = (0..mounts.len()).filter(its).collect();
+        // (As load/zfslost.rs has it, which refuses to erase one that is hidden.)
+        if its.iter().any(|i| !crate::other::freebsd::is_covered(mounts, *i)) {
             format!("ZFS volume {name}: its UFS is made again on it, and gets its files back")
+        } else if let Some(i) = its.last() {
+            let (at, spec) = (s(&mounts[*i], "target").unwrap_or_default(), s(&mounts[*i], "source").unwrap_or_default());
+            // (`zvol_mounts` mounts it then.)
+            let instead = if self.was_hidden(&spec, &at) {
+                String::new()
+            } else {
+                format!(", and what the backup has at {at}, the other mount's files, goes into it instead")
+            };
+            format!("ZFS volume {name}: its UFS is made again on it, but without its files: another mount hid it when the dump was made, so the backup has none of them{instead} (to have them, unmount what hides it, then dump and back up again)")
         } else {
             format!("ZFS volume {name}: its UFS is made again on it, but comes back empty: it wasn't mounted when the dump was made, so the backup has none of its files (to have them, mount it, then dump and back up again)")
         }

@@ -243,12 +243,21 @@ pub(crate) fn other_be(n: &str, root: Option<&str>) -> bool {
     })
 }
 
+/// Whether D, a file system that isn't mounted, is known to hold no file: ZFS
+/// counts two objects at most in it (`objects`, report/zfs_rules.rs: its top
+/// directory and one of its own), and it refers to no more than an empty one may.
+/// (More than that is something, whatever the count says.)
+pub(crate) fn holds_none(d: &Value) -> bool {
+    let number = |k: &str| d.get(k).and_then(Value::as_u64);
+    number("objects").is_some_and(|n| n <= 2) && number("referenced").is_some_and(|r| r <= 1 << 20)
+}
+
 /// What a backup of the mounted file systems lacks of DATASETS (`zfs list`'s,
 /// as the dump has them), as a sentence each for the dump's warnings (load's
 /// own, by its rule, are load/zfslost.rs's): the file systems that aren't mounted and hold something, and
 /// apart from them the boot environments beside ROOT, the booted one's
 /// dataset, which load makes too, but which can't be started then.  One holds
-/// something when ZFS counts files in it (`objects`, report/zfs_rules.rs) or,
+/// something unless ZFS counts none in it (`holds_none`) or,
 /// where that isn't known (its key isn't loaded, an old pool), when it refers
 /// to more than the pool's emptiest file system does: an empty one refers to
 /// as much as any other empty one of its pool (96 KiB with an ashift of 12,
@@ -268,8 +277,7 @@ pub(crate) fn unmounted_data(datasets: &[Value], root: Option<&str>) -> Vec<Stri
         let (Some(n), Some(r)) = (d.get_str("name"), refers(d)) else {
             continue;
         };
-        // (An empty one's two: its top directory and one of ZFS's own.)
-        let holds = d.get("objects").and_then(Value::as_u64).map(|n| n > 2);
+        let holds = d.get("objects").and_then(Value::as_u64).map(|_| !holds_none(d));
         if holds.unwrap_or(r > least.get(&pool(n)).copied().unwrap_or(0).min(1 << 20)) {
             let to = if other_be(n, root) { &mut bes } else { &mut data };
             to.push(format!("{n} ({})", crate::report::human(r)));

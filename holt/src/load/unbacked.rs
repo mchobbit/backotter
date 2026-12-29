@@ -1664,6 +1664,9 @@ pub enum Lack {
     /// It isn't of the system's own tree, which is all that a backup of that
     /// system ever has.
     OwnTree,
+    /// Something was mounted by FUSE on `FreeBSD`, and it isn't known from which
+    /// device: it may be this, and the backup has its files then.
+    Fuse,
 }
 
 impl Lack {
@@ -1674,6 +1677,7 @@ impl Lack {
             Self::HiddenPart => "hidden_part",
             Self::Part => "part",
             Self::OwnTree => "own_tree",
+            Self::Fuse => "fuse",
         }
     }
 }
@@ -2345,7 +2349,8 @@ fn freebsd_unknown(
 /// or its place there can't be read.  By its type and UUID; what has none (a
 /// GELI provider, BitLocker) by its place on its own disk, unless that is known
 /// to be another.  Load makes nothing that is FOREIGN, so that is what the dump
-/// found; a UFS or a GELI provider may be an earlier restore's.  WIPES: the
+/// found; a UFS or a GELI provider may be an earlier restore's.  Where it isn't
+/// known whether the backup has it (`Lack::Fuse`), `undated` too.  WIPES: the
 /// partition stage runs, else format alone.
 fn freebsd_lost(
     fam: Option<Family>,
@@ -2396,14 +2401,15 @@ fn freebsd_lost(
     let (dev, accepted) = (src, x.accepted);
     Some(if let Some((t, n, found)) = held {
         let on = t.path();
+        let sure = found.sure && x.lack != Lack::Fuse;
         let text = format!(
             "{dev}: its {is} is on /dev/{n} right now{}, but {}; {}",
             found.says,
-            x.reason(found.sure),
-            x.todo(dev, &on, found.sure)
+            x.reason(sure),
+            x.todo(dev, &on, sure)
         );
         let p = marked(x.problem(text, dev, t, &ty), None, &ty);
-        if found.sure { p } else { p.with("undated", true) }
+        if sure { p } else { p.with("undated", true) }
     } else {
         let (t, why) = unread.filter(|_| !known.get())?;
         let on = t.path();

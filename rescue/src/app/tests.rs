@@ -4187,6 +4187,18 @@ fn what_backotter_does_not_restore_is_erased_only_on_a_yes() {
         assert!(!q.contains("anew") && !q.contains("recognise") && !q.contains("mount it"), "{q}");
         assert_eq!(t.app.accept_empty_gone, ["sda3"]);
     }
+    // Something was mounted by FUSE, on FreeBSD: the backup may have it.
+    let fuse = maybe.replace(r#""unmounted""#, r#""fuse""#);
+    let p = plan::problem(&crate::json::parse(&fuse).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+    for s in ["something was mounted by FUSE, and the backup doesn't say from which device, so it isn't known whether the backup has its files.", "and this may be its only copy."] {
+        assert!(q.contains(s), "{s:?}: {q}");
+    }
+    assert!(!q.contains("nothing had it mounted"), "{q}");
 }
 
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has

@@ -179,21 +179,15 @@ pub(super) fn unplaced(
 /// `dump`'s warning of each file system of MOUNTS (`mount -p`'s, in the order
 /// they were mounted) that a later one covers: no backup of files reads it.
 pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
-    let below = |file: &str, top: &str| {
-        file == top
-            || file
-                .strip_prefix(top)
-                .is_some_and(|r| r.starts_with('/') || top == "/")
-    };
     for (i, m) in mounts.iter().enumerate() {
         // (A mounted snapshot, tank/data@old, is no file system to restore.)
         if !matches!(m.vfstype.as_str(), "ufs" | "zfs" | "msdosfs" | "ext2fs") || m.spec.contains('@') {
             continue;
         }
-        // (unionfs shows what is below it.)
+        let under = (m.spec.as_str(), m.file.as_str());
         let over = mounts[i + 1..]
             .iter()
-            .find(|o| o.vfstype != "unionfs" && below(&m.file, &o.file));
+            .find(|o| super::freebsd::covers((&o.spec, &o.vfstype, &o.file), under));
         if let Some(o) = over {
             sys.warn(format!("{} is mounted at {}, and {} was mounted over it at {} later: a backup doesn't have what is on {}. Unmount what covers it, then dump and back up again", m.spec, m.file, o.spec, o.file, m.spec));
         }
@@ -205,6 +199,18 @@ pub(super) fn warn_covered(sys: &Sys, mounts: &[FstabEntry]) {
 fn foreign(ty: &str) -> bool {
     let own = ["ufs", "vfat", "msdos", "swap", "geli", "zfs_member"];
     !own.contains(&ty)
+}
+
+/// What the dump, the plan and `only_copy` say where `by_fuse` has it that it isn't
+/// known whether a partition was mounted.
+const FUSE: &str = "something was mounted by FUSE when the dump was made, and the dump can't say from which device";
+
+/// Whether something of STORAGE was mounted by FUSE (as ntfs-3g does), from a device
+/// that `mount -p` doesn't name: it may be any that holds files and that
+/// `FreeBSD` itself doesn't mount.
+fn by_fuse(storage: &Value) -> bool {
+    let source = |m: &Value| matches!(m.get_str("source"), Some("/dev/fuse" | "fusefs"));
+    storage.arr_at(&["mounts"]).iter().any(source)
 }
 
 /// Whether the content C, of a dump of the family FAM, is another system's
@@ -239,6 +245,8 @@ pub(super) struct Unmounted {
     shut: bool,
     /// Another system's: load makes nothing on it.
     foreign: bool,
+    /// Something was mounted by FUSE, and it may be this (`by_fuse`).
+    fuse: bool,
     covered: bool,
     /// Its line of fstab: the mount point, and ", noauto" where it is that.
     line: Option<(String, &'static str)>,
@@ -259,6 +267,7 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
     let mounts = storage.arr_at(&["mounts"]);
     let known = mounts.iter().any(|m| m.get_str("target") == Some("/"));
     let hidden = super::freebsd::hidden_mounts(mounts);
+    let fuse = by_fuse(storage);
     let disks = storage.arr_at(&["disks"]);
     disks
         .iter()
@@ -323,6 +332,8 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
                 is,
                 shut,
                 foreign,
+                // (These hold no files themselves.)
+                fuse: fuse && foreign && !matches!(ty, "crypto_LUKS" | "LVM2_member" | "linux_raid_member"),
                 covered,
                 line: line.and_then(|e| {
                     let opts = e.get_str("options").unwrap_or_default();
@@ -378,6 +389,7 @@ pub(crate) fn unknown(v: &Value) -> Vec<(Unbacked, String, bool)> {
         return vec![];
     }
     let mounts = v.arr_at(&["storage", "mounts"]);
+    let fuse = v.get("storage").is_some_and(by_fuse);
     let used = |n: &str| {
         let on = |m: &Value| m.arr_at(&["stands_on"]).iter().any(|x| x.as_str() == Some(n));
         mounts.iter().any(|m| m.get_str("device") == Some(n) || on(m))
@@ -404,8 +416,12 @@ pub(crate) fn unknown(v: &Value) -> Vec<(Unbacked, String, bool)> {
             let lost = Unbacked {
                 dev: dev.to_string(),
                 mount: String::new(),
-                lack: Lack::Unmounted,
-                why: "nothing had it mounted when the dump was made, so no backup of files has what is on it".into(),
+                lack: if fuse { Lack::Fuse } else { Lack::Unmounted },
+                why: if fuse {
+                    FUSE.into()
+                } else {
+                    "nothing had it mounted when the dump was made, so no backup of files has what is on it".into()
+                },
                 copy: "its only copy",
                 then: "erase it and leave its place EMPTY".into(),
                 way: None,
@@ -435,10 +451,18 @@ pub(crate) fn lost(v: &Value) -> Vec<(Unbacked, String, bool)> {
             ("it was mounted nowhere when the dump was made", Some("mount it"))
         };
         let lost = Unbacked {
-            why: format!("{was}{}, so no backup of files has what is on it", u.line_said()),
+            why: if u.fuse {
+                format!("{FUSE}{}", u.line_said())
+            } else {
+                format!("{was}{}, so no backup of files has what is on it", u.line_said())
+            },
             mount: u.line.map(|(file, _)| file).unwrap_or_default(),
             dev: u.dev,
-            lack: if u.covered { Lack::Hidden } else { Lack::Unmounted },
+            lack: match (u.fuse, u.covered) {
+                (true, _) => Lack::Fuse,
+                (_, true) => Lack::Hidden,
+                _ => Lack::Unmounted,
+            },
             copy: "its only copy",
             then: if u.foreign {
                 "erase it and leave its place EMPTY"
@@ -461,6 +485,10 @@ pub(crate) fn lost(v: &Value) -> Vec<(Unbacked, String, bool)> {
 /// `dump`'s warning of the `unknown` of V, the whole dump.
 pub(super) fn warn_unknown(sys: &Sys, v: &Value) {
     for (x, is, _) in unknown(v).into_iter().filter(|(.., seen)| *seen) {
+        if x.lack == Lack::Fuse {
+            sys.warn(format!("{}: it holds {is}, and {FUSE}: this may be the only copy of what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", x.dev));
+            continue;
+        }
         sys.warn(format!("{}: it holds {is}: a backup made here doesn't have what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", x.dev));
     }
 }
@@ -469,6 +497,10 @@ pub(super) fn warn_unknown(sys: &Sys, v: &Value) {
 /// late.
 pub(super) fn warn_unmounted(sys: &Sys, storage: &Value) {
     for u in unmounted(storage).into_iter().filter(|u| !u.covered) {
+        if u.fuse {
+            sys.warn(format!("{}: its {} is another system's, and {FUSE}: this may be the only copy of what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", u.dev, u.is));
+            continue;
+        }
         if u.foreign {
             sys.warn(format!("{}: its {} is another system's: a backup made here doesn't have what is on it, and bko-holt load leaves it empty. If it holds data, back it up from its own system too", u.dev, u.is));
             continue;
@@ -688,7 +720,12 @@ impl crate::load::commands::Builder<'_> {
         let mut out = Vec::new();
         for (x, is, _) in all.collect::<Vec<_>>() {
             let src = x.dev;
-            let text = format!("{src}: WARNING: it holds {is}, and comes back EMPTY: a backup made on FreeBSD doesn't have what was on it, and whatever the target holds there is erased. If it holds data, back it up from its own system before restoring onto that disk");
+            let hasnt = if x.lack == Lack::Fuse {
+                format!("{FUSE}, so this may be the only copy of what was on it")
+            } else {
+                "a backup made on FreeBSD doesn't have what was on it".into()
+            };
+            let text = format!("{src}: WARNING: it holds {is}, and comes back EMPTY: {hasnt}, and whatever the target holds there is erased. If it holds data, back it up from its own system before restoring onto that disk");
             self.coded_note(
                 Note::new(NoteCode::NotRestored, text)
                     .with("device", src.as_str())
@@ -713,7 +750,12 @@ impl crate::load::commands::Builder<'_> {
         let storage = self.layout.v.get("storage").cloned().unwrap_or(Value::Null);
         let its = unmounted(&storage).into_iter().find(|u| u.dev == src);
         if let Some(u) = its.filter(|u| u.foreign) {
-            let text = format!("{src}: WARNING: its {} is another system's, and comes back EMPTY: a backup made on FreeBSD doesn't have what was on it, FreeBSD can't make one, and whatever the target holds there is erased. If it holds data, back it up from its own system before restoring onto that disk", u.is);
+            let hasnt = if u.fuse {
+                format!("{FUSE}, so this may be the only copy of what was on it;")
+            } else {
+                "a backup made on FreeBSD doesn't have what was on it,".into()
+            };
+            let text = format!("{src}: WARNING: its {} is another system's, and comes back EMPTY: {hasnt} FreeBSD can't make one, and whatever the target holds there is erased. If it holds data, back it up from its own system before restoring onto that disk", u.is);
             self.coded_note(
                 Note::new(NoteCode::NotRestored, text)
                     .with("device", src)

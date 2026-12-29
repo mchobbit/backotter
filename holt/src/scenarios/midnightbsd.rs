@@ -757,6 +757,60 @@ fn what_no_backup_has_beside_the_running_system_is_asked_about_once() {
     }
 }
 
+/// With something mounted by FUSE, a partition that the dump doesn't know may be that:
+/// asked about, but not as what no backup has.
+#[test]
+fn a_bitlocker_that_may_be_mounted_by_fuse_may_be_the_only_copy() {
+    let (t, mut r) = neighbours(false, "", &[]);
+    *r.answers.get_mut("mount -p").unwrap() += "/dev/fuse\t/mnt/win\tfusefs\trw\t0 0\n";
+    let (t, v, b) = dumped((t, r));
+    let fuse = "something was mounted by FUSE when the dump was made, and the dump can't say from which device";
+    let w: Vec<&str> = arr(&v, &["warnings"]).iter().filter_map(Value::as_str).filter(|w| w.contains("vtbd0p5")).collect();
+    assert!(w.len() == 1 && w[0].starts_with(&format!("vtbd0p5: it holds BitLocker, and {fuse}: this may be the only copy")), "{w:?}");
+    let n: Vec<&String> = b.notes.iter().filter(|n| n.contains("vtbd0p5")).collect();
+    assert!(n.len() == 1 && n[0].contains(&format!("comes back EMPTY: {fuse}, so this may be the only copy of what was on it, and whatever")), "{n:?}");
+    let p = refused(&t, &v, &[]);
+    let p = p.iter().find(|p| p.str_field("dev") == Some("vtbd0p5")).unwrap();
+    assert!(p.contains(&format!("isn't blank right now, but {fuse}: this may be its only copy")), "{}", p.text);
+    assert_eq!((p.str_field("why"), p.field("undated")), (Some("fuse"), Some(&Value::Bool(true))));
+}
+
+/// The way for a volume with a UFS that the dump knows is a dataset's: mounted, it is
+/// in the next backup.  Another volume beside it has the old one.
+#[test]
+fn a_volume_with_a_ufs_is_to_be_mounted_and_backed_up() {
+    let (t, v, _) = dumped(neighbours(false, "", &[]));
+    let with = |sets: &[(&str, &str)]| {
+        let mut v = v.clone();
+        let all = v.at_mut(&["storage", "zfs", "tools", "datasets"]).and_then(Value::as_array_mut).unwrap();
+        for (name, ty) in sets {
+            let mut d = all[0].clone();
+            d.put("name", *name);
+            d.put("type", if *ty == "zfs" { "filesystem" } else { "volume" });
+            d.put("mounted", if *ty == "zfs" { Value::from("no") } else { Value::Null });
+            d.put("referenced", 50u64 << 20);
+            if *ty != "zfs" {
+                d.put("volsize", 512u64 << 20);
+            }
+            if *ty == "ufs" {
+                d.put("ufs", crate::json::parse(r#"{"newfs": "newfs -O 2 -U DEVICE", "tunefs": {}, "names": ["/dev/ufs/idle"]}"#).unwrap());
+            }
+            all.push(d);
+        }
+        let p = refused(&t, &v, &["--accept-empty", "vtbd0p4", "--accept-empty", "vtbd0p5"]);
+        assert_eq!(p.len(), 1, "{p:#?}");
+        (p[0].text.clone(), p[0].str_field("way").map(str::to_string))
+    };
+    let (text, way) = with(&[("zroot/idle", "ufs")]);
+    assert!(text.contains("no backup has its volume zroot/idle (512 MiB, 50 MiB of it used) (it was mounted nowhere when the dump was made): this is its only copy"), "{text}");
+    assert!(text.contains("; mount it, then dump and back up again (or copy off what is in it), or give --accept-empty zroot to"), "{text}");
+    assert_eq!(way.as_deref(), Some("mount it"));
+    let (text, way) = with(&[("zroot/idle", "ufs"), ("zroot/vm", "raw"), ("zroot/old", "zfs")]);
+    assert!(text.contains("(a backup has files, not volumes, and those datasets, and the volumes with a UFS, were mounted nowhere when the dump was made)"), "{text}");
+    assert!(text.contains("; mount the UFS on zroot/idle, then dump and back up again, and copy off what you need of the others (`zfs send`; Proxmox: vzdump), then give --accept-empty zroot"), "{text}");
+    assert_eq!(way, None);
+}
+
 /// With nothing but the clone that has nothing of its own, and the neighbours gone
 /// from the disk since, nothing is asked: a note alone.
 #[test]

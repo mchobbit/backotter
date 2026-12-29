@@ -109,5 +109,17 @@ newfs btrfs nr
 install -d -m 755 /usr/local/bko && install -m 755 $RESTIC $RUSTIC /usr/local/bko/
 FSMETA_DIR=$B timeout 400 sh $B/nonroot-inner.sh /mnt/btrfs-nr /usr/local/bko/restic-bko /usr/local/bko/rustic-bko >$LB/nonroot.log 2>&1
 echo "nonroot $?" >$LB/nonroot.status
-for FS in $FSS; do python3 $B/judge.py $LB/$FS $FS $LB; done
+# judge.py says PASS, FAIL or LIMIT of each need and exits 0, whatever it says.  One that
+# crashed or said nothing judged nothing: a FAIL of its own, not a few needs less.
+judged() {  # FSTYPE
+    local out rc
+    out=$(python3 $B/judge.py $LB/$1 $1 $LB); rc=$?
+    [[ -z $out ]] || printf '%s\n' "$out"
+    if [[ $rc -ne 0 ]]; then
+        echo "FAIL harness: [$1] judge.py exited $rc, so its needs aren't all judged (its error is in check.out)"
+    elif ! grep -qE "^(PASS|FAIL|LIMIT) \[$1\] " <<<"$out"; then
+        echo "FAIL harness: [$1] judge.py gave no result line"
+    fi
+}
+for FS in $FSS; do judged $FS; done
 python3 -c 'import tarfile; t = tarfile.open("/root/bk/logs.tar", "w"); t.add("/mnt/bkw/logs", arcname="."); t.close()'

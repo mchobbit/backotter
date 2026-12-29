@@ -380,12 +380,17 @@ def record(root: str, skip: list[str] = ()) -> dict[str, dict]:
 
 
 def xattr_value(xattrs: dict[str, str], name: str) -> str | None:
-    """The hex value of xattr name, as compared: bcachefs_effective.project is
-    derived and appears once a project ID has been set at all, so a value of
-    0 (no project ID: Linux 6.12 lists it on a file given ID 0) is the same as
-    none; the project ID itself is compared as "project ID"."""
+    """The hex value of xattr name, as compared: bcachefs_effective.project (the
+    ID an entry has) and bcachefs.project (one set on it, not inherited) appear
+    once a project ID has been set at all, so a value of 0 (no project ID:
+    listed on a file given ID 0) is the same as none; the project ID itself is
+    compared as "project ID", so a 0 set below a directory with an ID still
+    differs from that ID inherited.  (An entry's own 0 stays when it is moved
+    into such a directory, where none takes the directory's ID; the tools
+    don't keep which it was, an accepted difference in their BACKOTTER.md.)"""
     v = xattrs.get(name)
-    if name == "bcachefs_effective.project" and v is not None and bytes.fromhex(v).strip(b"\0 \n") == b"0":
+    if (name in ("bcachefs.project", "bcachefs_effective.project") and v is not None
+            and bytes.fromhex(v).strip(b"\0 \n") == b"0"):
         return None
     return v
 

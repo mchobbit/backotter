@@ -219,9 +219,10 @@ def xattr_kind(name):
 
 def xattr_value(xattrs, name):
     """fsmeta.py's xattr_value() (a copy, as UNREADABLE is), for a listing's values too: a
-    bcachefs_effective.project of 0, which bcachefs lists once a file was given ID 0, is none."""
+    bcachefs.project (set on the entry) or bcachefs_effective.project (the ID it has) of 0, which
+    bcachefs lists once a file was given ID 0, is none."""
     v = xattrs.get(name)
-    if name == "bcachefs_effective.project" and re.fullmatch("(00|20|0a)*30(00|20|0a)*", v or ""):
+    if name in ("bcachefs.project", "bcachefs_effective.project") and re.fullmatch("(00|20|0a)*30(00|20|0a)*", v or ""):
         return None
     return v
 

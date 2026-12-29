@@ -65,11 +65,12 @@ impl Dir {
 
     /// Whether it is one of ALL, or below one.
     fn is_in(&self, all: &HashSet<Self>) -> bool {
-        let is_one = |path: &str| {
-            let (fs, path) = (self.fs.clone(), path.to_string());
-            all.contains(&Self { fs, path })
-        };
-        upwards(&self.path).any(is_one)
+        upwards(&self.path).any(|path| {
+            all.contains(&Self {
+                fs: self.fs.clone(),
+                path: path.to_string(),
+            })
+        })
     }
 
     /// The directory REST below it.
@@ -79,6 +80,78 @@ impl Dir {
             path: join(&self.path, rest),
         }
     }
+}
+
+/// Places, and what each shows.  None: the dump doesn't tell.
+type Shown = BTreeMap<String, Option<Dir>>;
+
+/// The path REST below DIR.
+fn join(dir: &str, rest: &str) -> String {
+    match (dir.trim_end_matches('/'), rest.trim_matches('/')) {
+        ("", "") => "/".to_string(),
+        (dir, "") => dir.to_string(),
+        (dir, rest) => format!("{dir}/{rest}"),
+    }
+}
+
+/// The path P from DIR on, which it is at or below.
+fn from<'a>(p: &'a str, dir: &str) -> &'a str {
+    p.strip_prefix(dir.trim_end_matches('/')).unwrap_or(p)
+}
+
+/// The directory P and those above it, the deepest first.
+fn upwards(p: &str) -> impl Iterator<Item = &str> {
+    Path::new(p).ancestors().filter_map(Path::to_str)
+}
+
+/// The entry of MAP at the directory P, or else at the next one above.
+fn nearest<'m, T>(map: &'m BTreeMap<String, T>, p: &str) -> Option<(&'m str, &'m T)> {
+    let (at, found) = upwards(p).find_map(|dir| map.get_key_value(dir))?;
+    Some((at, found))
+}
+
+/// The paths where SHOWN has the directory DIR.
+fn views_in(shown: &Shown, dir: &Dir) -> Vec<String> {
+    // autorewritten
+    let mut views = Vec::new();
+    for (place, top) in shown {
+        let Some(top) = top.as_ref().filter(|top| dir.is_below(top)) else {
+            continue;
+        };
+        let at = join(place, from(&dir.path, &top.path));
+        // (Not where another place between the two hides it.)
+        if nearest(shown, &at).is_some_and(|(seen, _)| seen == place) {
+            views.push(at);
+        }
+    }
+    views
+}
+
+/// The path that a glob of `glob_literal`'s is of.
+fn literal(glob: &str) -> String {
+    let mut path = String::new();
+    let mut chars = glob.chars();
+    while let Some(c) = chars.next() {
+        path.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    path
+}
+
+/// `Landing::globs` of GLOBS.  (One of a directory itself is only of what that
+/// has of its own, its mode and times, and not of what is in it.)
+fn by_directory(globs: &[String]) -> HashMap<String, (usize, bool)> {
+    // autorewritten
+    let mut last = HashMap::new();
+    for (i, glob) in globs.iter().enumerate() {
+        let (is_out, glob) = match glob.strip_prefix('!') {
+            Some(glob) => (true, glob),
+            None => (false, &glob[..]),
+        };
+        if let Some(dir) = glob.strip_suffix("/**") {
+            last.insert(literal(dir), (i, is_out));
+        }
+    }
+    last
 }
 
 /// Where the restore puts files of the backup.
@@ -223,9 +296,6 @@ pub(super) struct Landing<'v> {
     remade: BTreeSet<String>,
 }
 
-/// Places, and what each shows.  None: the dump doesn't tell.
-type Shown = BTreeMap<String, Option<Dir>>;
-
 /// Where the files that are seen at some places aren't seen, or may not be
 /// (`covered::mounted_over`).
 struct Over {
@@ -257,65 +327,6 @@ pub(super) struct Only {
 /// Where every system has a memory filesystem, which no dump lists: what a disk has
 /// there is stale, and nothing is said of it.
 const RUN: &str = "/run";
-
-/// The path REST below DIR.
-fn join(dir: &str, rest: &str) -> String {
-    match (dir.trim_end_matches('/'), rest.trim_matches('/')) {
-        ("", "") => "/".to_string(),
-        (dir, "") => dir.to_string(),
-        (dir, rest) => format!("{dir}/{rest}"),
-    }
-}
-
-/// The path P from DIR on, which it is at or below.
-fn from<'a>(p: &'a str, dir: &str) -> &'a str {
-    p.strip_prefix(dir.trim_end_matches('/')).unwrap_or(p)
-}
-
-/// The directory P and those above it, the deepest first.
-fn upwards(p: &str) -> impl Iterator<Item = &str> {
-    Path::new(p).ancestors().filter_map(Path::to_str)
-}
-
-/// The entry of MAP at the directory P, or else at the next one above.
-fn nearest<'m, T>(map: &'m BTreeMap<String, T>, p: &str) -> Option<(&'m str, &'m T)> {
-    let (at, found) = upwards(p).find_map(|d| map.get_key_value(d))?;
-    Some((at, found))
-}
-
-/// The paths where SHOWN has the directory DIR.
-fn views_in(shown: &Shown, dir: &Dir) -> Vec<String> {
-    let view = |(p, x): (&String, &Option<Dir>)| {
-        let x = x.as_ref().filter(|x| dir.is_below(x))?;
-        let at = join(p, from(&dir.path, &x.path));
-        let is_there = nearest(shown, &at).is_some_and(|(place, _)| place == p);
-        is_there.then_some(at)
-    };
-    shown.iter().filter_map(view).collect()
-}
-
-/// The path that a glob of `glob_literal`'s is of.
-fn literal(glob: &str) -> String {
-    let mut chars = glob.chars();
-    let next = || match chars.next()? {
-        '\\' => chars.next(),
-        c => Some(c),
-    };
-    std::iter::from_fn(next).collect()
-}
-
-/// `Landing::globs` of GLOBS.  (One of a directory itself is only of what that
-/// has of its own, its mode and times, and not of what is in it.)
-fn by_directory(globs: &[String]) -> HashMap<String, (usize, bool)> {
-    let mut out = HashMap::new();
-    for (i, g) in globs.iter().enumerate() {
-        let (is_out, g) = g.strip_prefix('!').map_or((false, &g[..]), |g| (true, g));
-        if let Some(dir) = g.strip_suffix("/**") {
-            out.insert(literal(dir), (i, is_out));
-        }
-    }
-    out
-}
 
 impl<'v> Landing<'v> {
     /// The place that the backup has P from; None: the dump doesn't tell whose

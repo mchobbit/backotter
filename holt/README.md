@@ -1103,23 +1103,13 @@ Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
 `/boot/*.eli`) and their folder, and on the top folder of a UFS that had no
 `.snap`.  If it can't set a flag again, a warning names the file and gives the
 command for the restored system.  If the power goes or the step is killed while
-a flag is cleared, run `load` again.  It then sets the flags of the GELI backups
-and their folder, as it noted them first (in `.bko-had` in that folder, gone at the
-end, and in memory).  It can't know the others, as the dump doesn't have them:
-those of `zpool.cache`, of a UFS's top folder, and of the GELI backups' folder if
-the power went just before the note was on the disk.  (That folder's time is lost
-then too, or if the power goes just after the note is deleted.)  Set the flags by
-hand on the restored system, for instance `chflags schg /etc/zfs/zpool.cache`.
-Four things differ:
+a flag is cleared, the flag is lost: running `load` again can't know it, as the
+dump doesn't have it.  Then set it by hand on the restored system, for instance
+`chflags schg /etc/zfs/zpool.cache`.  Four things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
-  name, `load` renames the restored file, or the link in its place, and writes the
-  new metadata into it.  So it keeps its mode, owner, ACL, extended attributes,
-  flags and other names, and the folder its flags and times.  If the source had
-  two for one provider, one stays, with the flags of both, and the other is
-  deleted.  If the old one can't be renamed, `load` writes a new file with the old
-  one's flags and deletes the old one.  A warning says so if old metadata stays
-  anywhere, or flags can't be set.
+  name, `load` deletes the old backup, flags and all; the new one has none, and a
+  warning gives the command.  If the old one can't be deleted, a warning says so.
 - A link that leads out of the restored system while `load` runs is left as it is,
   and a warning says so: an absolute link does, as it leads into the rescue
   system then.  That holds for a GELI backup, and on the way to `/var/backups`,

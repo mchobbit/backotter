@@ -28,6 +28,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "blockdev",
     "btrfs",
     "cat",
+    "chflags",
     "chmod",
     "chroot",
     "cmp",

@@ -5099,8 +5099,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         crate::testutil::executable(bin.join("zpool"));
-        std::fs::write(bin.join("fsync"), "#!/bin/sh\n").unwrap();
-        crate::testutil::executable(bin.join("fsync"));
+        for (name, text) in [("fsync", ""), ("stat", "echo 0\n")] {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{text}")).unwrap();
+            crate::testutil::executable(bin.join(name));
+        }
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let own = root.join("run").display().to_string();
         std::fs::create_dir_all(&own).unwrap();
@@ -5227,6 +5229,7 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
             ("zpool", zpool),
             ("fsync", "#!/bin/sh\necho \"fsync $(for f; do echo \"${f##*/}\"; done | xargs)\" >>\"$LOG\"\n"),
             ("zdb", "#!/bin/sh\n[ \"$1 $2\" = '-C -U' ] && [ -z \"$NO_ZDB\" ] && cat \"$3\"\n"),
+            ("stat", "#!/bin/sh\necho 0\n"),
         ];
         for (name, text) in fakes {
             std::fs::write(bin.join(name), text).unwrap();
@@ -5262,7 +5265,7 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
             }
         };
         let one = "fsync zpool.cache run\nset zroot\n";
-        let two = "fsync zpool.cache run\nset data\nfsync zpool.cache zpool.cache\n";
+        let two = "fsync zpool.cache run\nset data\nfsync zpool.cache\nfsync zpool.cache\n";
 
         // As it should go; and run again.
         new();
@@ -5279,7 +5282,7 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
             new();
             let (ok, said, sets) = run(99, more);
             assert!(!ok && sets.matches("set zroot").count() == 2 && !sets.contains("set data"), "{more:?}: {sets}");
-            for x in ["ZFS didn't write its cache file (", "though zpool set reported no error", "at its start: zroot data. Run this step again.", "mount -u / && zpool import -f POOL"] {
+            for x in ["ZFS didn't write its cache file (", "though zpool set reported no error", "at its start: zroot data. To put it right, run this step again.", "mount -u / && zpool import -f POOL"] {
                 assert!(said.contains(x), "{more:?}: {x:?}: {said}");
             }
             assert_eq!(std::fs::read_to_string(&cache).unwrap(), "    pool_guid: 1\n", "{more:?}");
@@ -5300,6 +5303,129 @@ sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done
         new();
         assert!(run(0, &[("NO_ZDB", "1")]).0);
         holds("no zdb");
+        // No place for ZFS's own file: said, and nothing written.
+        new();
+        std::fs::remove_dir_all(&own).unwrap();
+        let (ok, said, _) = run(0, &[]);
+        assert!(!ok && said.contains("ZFS couldn't write its cache file (") && said.contains("start: zroot data. Put that right"), "{said}");
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "    pool_guid: 1\n");
+    }
+
+    /// Tester U, 2026-12-29: a zpool.cache that the source has immutable (schg) comes
+    /// back so, and the step couldn't write it, however often it ran.  Each flag that
+    /// stops a write is cleared for it and set again, after a failure too.
+    #[test]
+    fn a_zpool_cache_that_a_flag_protects_is_written_and_keeps_it() {
+        use crate::load::Stage;
+        let f = format!("{}/tests/corpus/freebsd15-geli/src.json", env!("CARGO_MANIFEST_DIR"));
+        let b = plan(j(&std::fs::read_to_string(f).unwrap()), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let mut all = b.stage(Stage::Boot).iter();
+        let script = all.find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile"))).unwrap().argv[2].clone();
+        let tmp = crate::testutil::TempDir::new("zpool-cache-flags");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (bin, t, own, flags) = (root.join("bin"), root.join("t"), root.join("run"), root.join("flags"));
+        for d in [&bin, &own, &flags] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // A file's flags are in $FLAGS (octal), and its mode has the write that they stop.
+        // cat stops at $CAT, the second file's alone where $ONLY says so.
+        let fakes = [
+            ("zpool", "[ \"$1\" = get ] && { echo 11; exit; }; echo new >\"${2#cachefile=}\"\n"),
+            ("fsync", ""),
+            ("zdb", ""),
+            ("cat", "eval \"$CAT\"; sed '' \"$1\"\n"),
+            ("stat", r#"o=$(sed '' "$FLAGS/$(echo "$3" | tr / _)")
+case $2 in %Of) echo $o ;; %Sf) case $o in 400000) echo schg ;; 2) echo uchg ;; 1000000) echo sappnd ;; 4) echo uappnd ;; 404000) echo schg,uarch ;; esac ;; esac
+"#),
+            ("chflags", r#"n=$FLAGS/$(echo "$2" | tr / _); echo "$1" >>"$FLAGS.log"
+[ "$1" != "$REFUSE" ] || { echo "chflags: $2: Operation not permitted" >&2; exit 1; }
+case $1 in noschg,nouchg,nosappnd,nouappnd) printf '%o\n' $((0$(sed '' "$n") & ~0x60006)) >"$n.new" ;; *) echo "$1" >"$n.new" ;; esac
+mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || chmod 444 "$2"
+"#),
+        ];
+        for (name, text) in fakes {
+            std::fs::write(bin.join(name), format!("#!/bin/sh\n{text}")).unwrap();
+            crate::testutil::executable(bin.join(name));
+        }
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let script = script.replace("/mnt/bko-target", &t.display().to_string());
+        let script = script.replace(crate::load::RUN_DIR, &own.display().to_string());
+        let files = [t.join("etc/zfs/zpool.cache"), t.join("boot/zfs/zpool.cache")];
+        let kept = |f: &std::path::Path| flags.join(f.display().to_string().replace('/', "_"));
+        let calls = root.join("flags.log");
+        // Both files, with flags O; then the step, with MORE set.
+        let new = |o: &str| {
+            let _ = std::fs::remove_dir_all(&t);
+            for f in &files {
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(f, "old\n").unwrap();
+                std::fs::write(kept(f), format!("{o}\n")).unwrap();
+                if o != "0" && o != "4000" {
+                    std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o444)).unwrap();
+                }
+            }
+        };
+        let run = |more: &[(&str, &str)]| {
+            let _ = std::fs::remove_file(&calls);
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(&script).env("PATH", &path).env("FLAGS", &flags).envs(more.iter().copied());
+            let o = c.output().unwrap();
+            (o.status.success(), String::from_utf8_lossy(&o.stderr).to_string())
+        };
+        // Each file's contents and flags.
+        let now = || files.each_ref().map(|f| std::fs::read_to_string(f).unwrap() + &std::fs::read_to_string(kept(f)).unwrap());
+        let good = (true, String::new());
+        for o in ["400000", "2", "1000000", "4", "404000"] {
+            new(o);
+            for _ in 0..2 {
+                assert_eq!(run(&[]), good, "{o}");
+                assert_eq!(now(), [format!("new\n{o}\n"), format!("new\n{o}\n")], "{o}");
+            }
+        }
+        // None that stops it: none is touched.
+        for o in ["0", "4000"] {
+            new(o);
+            assert_eq!(run(&[]), good, "{o}");
+            assert!(!calls.exists() && now()[0] == format!("new\n{o}\n"), "{o}");
+        }
+        // No room: said, each flag there again, and the other file still tried; run again.
+        new("404000");
+        let (ok, said) = run(&[("CAT", "echo 'cat: stdout: No space left on device' >&2; exit 1")]);
+        assert!(!ok && now() == ["404000\n", "404000\n"], "{said}: {:?}", now());
+        for f in &files {
+            for x in ["The restored system's zpool.cache (@) couldn't be written, for the reason above", "is there room? df @; does a flag stop it? ls -lo @"] {
+                let x = x.replace('@', &f.display().to_string());
+                assert!(said.contains(&x), "{x}: {said}");
+            }
+        }
+        assert!(said.contains("then run this step again. If it fails again, start the restored system") && !said.contains("warning"), "{said}");
+        assert_eq!(run(&[]), good);
+        assert_eq!(now(), ["new\n404000\n", "new\n404000\n"]);
+        // The flags can't be set again: a warning with what to run.
+        new("400000");
+        let (ok, said) = run(&[("REFUSE", "400000")]);
+        let f = files[0].display();
+        let x = format!("warning: {f} had the flags schg, as on the source. This step cleared them to write the file, and couldn't set them again. Set them now: chflags schg {f}\n");
+        assert!(ok && said.contains(&x), "{said}");
+        // The power goes in between: run again, it is written, without the flag (as the
+        // README says).
+        new("400000");
+        assert!(!run(&[("CAT", "kill -9 $PPID; exit 1")]).0);
+        assert_eq!(now(), ["0\n", "old\n400000\n"]);
+        assert_eq!(run(&[]), good);
+        assert_eq!(now(), ["new\n0\n", "new\n400000\n"]);
+        // Ctrl-C there doesn't stop it.
+        new("400000");
+        assert_eq!(run(&[("CAT", "kill -INT $PPID; kill -TERM $PPID")]), good);
+        assert_eq!(now(), ["new\n400000\n", "new\n400000\n"]);
+        // The flags can't be cleared (root can write a file whose mode says no, so the
+        // fake holds for others alone).
+        new("400000");
+        let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd")]);
+        if now()[0].starts_with("old") {
+            assert!(!ok && said.contains("Operation not permitted") && said.contains("sysctl kern.securelevel"), "{said}");
+            assert_eq!(now(), ["old\n400000\n", "old\n400000\n"]);
+        }
     }
 
     #[test]

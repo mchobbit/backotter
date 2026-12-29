@@ -597,52 +597,18 @@ fn one(
     name: &str,
     boot: &Starts,
 ) -> Result<Disk, Refusal> {
+    // autorewritten
+    let log = usable_block(list, name)?;
+    has_partitions(work.facts, log, name)?;
     let at = work.disks.len();
-    let block = block(list, name);
-    if let Some(d) = block {
-        let twice = list.iter().filter(|o| o.device == d.device).count() > 1;
-        if let Some(n) = d.fault.clone() {
-            return Err(n.into());
-        }
-        if twice {
-            return Err(odd(&format!("{} is there twice", d.device)));
-        }
-        if let Some(TableKind::Other(kind)) = &d.table {
-            return Err(unreadable(
-                name,
-                &format!(
-                    "its partition table is of the type {}",
-                    show(kind.as_bytes())
-                ),
-            ));
-        }
-    } else if !list.is_empty() {
-        return Err(unreadable(
-            name,
-            "the log has no partition table for that disk",
-        ));
-    }
-    let whole = format!("/dev/{name}");
-    if split(name).is_some() || !super::make::device(name) {
-        return Err(odd(&format!("{} is no disk's name", show(name.as_bytes()))));
-    }
-    let rows = refuse::mountlist(work.facts)?;
-    if let Some(r) = rows.iter().find(|r| r.device == whole) {
-        return Err(whole_disk(&whole, &show(r.mount.as_bytes())));
-    }
-    let disk = match block {
-        Some(d) if d.form == Form::NoTable => {
-            let named = |r: &&MountRow| r.device.starts_with(&whole);
-            return Err(if rows.iter().any(|r| named(&r)) {
-                unreadable(name, "the log has no partition table for that disk")
-            } else {
-                whole_disk(&whole, "nothing the backup has, or for LVM")
-            });
-        }
+    let disk = match log {
         Some(d) if d.form == Form::Exact => exact(work, d, name, at)?,
-        d => nolog::disk(work, d, name, at, boot)?,
+        _ => nolog::disk(work, log, name, at, boot)?,
     };
-    if let Some(why) = disk.impossible().filter(|_| work.marks.needs.is_empty()) {
+    // While an answer is missing, a number may be a stand-in for it.
+    if let Some(why) = disk.impossible()
+        && work.marks.needs.is_empty()
+    {
         return Err(if work.asked.any() {
             let text = format!("the disk {name} can't be made with these answers: {why}");
             Refusal::new(super::make::USAGE, text)
@@ -651,6 +617,65 @@ fn one(
         });
     }
     Ok(disk)
+}
+
+const NOT_LISTED: &str = "the log has no partition table for that disk";
+
+/// fdisk's block of the disk NAME; `None` without any list of fdisk's.
+///
+/// # Errors
+///
+/// The list lacks the disk, or what it has of it can't be used.
+fn usable_block<'a>(
+    list: &'a [fdisk::Disk],
+    name: &str,
+) -> Result<Option<&'a fdisk::Disk>, Refusal> {
+    // autorewritten
+    let Some(d) = block(list, name) else {
+        return if list.is_empty() {
+            Ok(None)
+        } else {
+            Err(unreadable(name, NOT_LISTED))
+        };
+    };
+    if let Some(n) = &d.fault {
+        return Err(n.clone().into());
+    }
+    if list.iter().filter(|o| o.device == d.device).count() > 1 {
+        return Err(odd(&format!("{} is there twice", d.device)));
+    }
+    if let Some(TableKind::Other(kind)) = &d.table {
+        let kind = show(kind.as_bytes());
+        let why = format!("its partition table is of the type {kind}");
+        return Err(unreadable(name, &why));
+    }
+    Ok(Some(d))
+}
+
+/// Makes sure that the disk NAME is one with partitions.
+///
+/// # Errors
+///
+/// NAME is no disk's, or that disk is used as a whole, by the mountlist or by
+/// LOG, fdisk's block of it.
+fn has_partitions(facts: &Facts, log: Option<&fdisk::Disk>, name: &str) -> Result<(), Refusal> {
+    // autorewritten
+    if split(name).is_some() || !super::make::device(name) {
+        return Err(odd(&format!("{} is no disk's name", show(name.as_bytes()))));
+    }
+    let device = format!("/dev/{name}");
+    let rows = refuse::mountlist(facts)?;
+    if let Some(r) = rows.iter().find(|r| r.device == device) {
+        return Err(whole_disk(&device, &show(r.mount.as_bytes())));
+    }
+    if log.is_none_or(|d| d.form != Form::NoTable) {
+        return Ok(());
+    }
+    Err(if rows.iter().any(|r| r.device.starts_with(&device)) {
+        unreadable(name, NOT_LISTED)
+    } else {
+        whole_disk(&device, "nothing the backup has, or for LVM")
+    })
 }
 
 fn odd(text: &str) -> Refusal {
@@ -669,64 +694,35 @@ fn unreadable(name: &str, why: &str) -> Refusal {
     )
 }
 
-/// The size in KiB that `/proc/partitions` has for NAME.
-pub(super) fn kib_of(facts: &Facts, name: &str) -> Option<u64> {
-    let all = facts.partitions.here()?;
-    all.iter().find(|(n, _)| n == name).map(|(_, kib)| *kib)
-}
-
+/// WHAT is A by one source, but B by another; the answer SET settles it.
 fn disagree(what: &str, a: (&str, &str), b: (&str, &str), set: &str) -> Refusal {
+    let ((a, by_a), (b, by_b)) = (a, b);
     Refusal::new(
         "records_disagree",
         format!(
-            "{what} is {} by {}, but {} by {}.  If one is right, give `--set {set}=...`",
-            a.0, a.1, b.0, b.1
+            "{what} is {a} by {by_a}, but {b} by {by_b}.  If one is right, give `--set {set}=...`"
         ),
     )
 }
 
 /// The disk as fdisk's block D has it.
 fn exact(work: &mut Work<'_>, d: &fdisk::Disk, name: &str, at: usize) -> Result<Disk, Refusal> {
-    let facts = work.facts;
+    // autorewritten
     let path = format!("/storage/disks/{at}");
     let sector = d.sector_size.filter(|s| matches!(s, 512 | 4096));
     let sector = sector.ok_or_else(|| odd(&format!("{name} has no usable sector size")))?;
-    let sector = answer_sector(work, name, &path, Some((u64::from(sector), FDISK)))
-        .unwrap_or_else(|| sector.into());
-    let bytes = size(work, name, &path, d.bytes, sector)?;
-
-    let gpt = d.table == Some(TableKind::Gpt);
-    let table = format!("{path}/partition_table/type");
-    let recorded = if gpt { "gpt" } else { "dos" };
-    let gpt = if let Some(t) = work.asked.get(&format!("{name}.table")) {
-        let set = format!("{name}.table");
-        work.marks.answered(&set, table, t, Some((recorded, FDISK)));
-        if t != recorded {
-            // The types of one table mean nothing in the other.
-            let text = format!("--set {set}={t}: the log's table is {recorded}, with its types");
-            return Err(Refusal::new(super::make::USAGE, text));
-        }
-        gpt
-    } else {
-        work.marks
-            .checked(table, Whence::Log, FDISK, &grub_table(facts, recorded)?);
-        gpt
-    };
+    let sector = u64::from(sector);
+    let sector = answer_sector(work, name, &path, Some((sector, FDISK))).unwrap_or(sector);
+    let bytes = disk_bytes(work, name, &path, d.bytes, sector)?;
+    let gpt = check_table_kind(work, d, name, &path)?;
     let id = disk_id(work, d, name, &path, gpt)?;
-
     let mut parts = Vec::new();
-    for p in &d.parts {
-        parts.push(part(
-            work,
-            p,
-            name,
-            gpt,
-            sector,
-            &format!("{path}/partitions/{}", parts.len()),
-        )?);
+    for (i, p) in d.parts.iter().enumerate() {
+        let path = format!("{path}/partitions/{i}");
+        parts.push(part(work, p, name, gpt, sector, &path)?);
     }
     parts.sort_by_key(|p| p.number);
-    same_numbers(work.facts, name, &parts)?;
+    same_partitions(work.facts, name, &parts)?;
     Ok(Disk {
         name: name.into(),
         bytes,
@@ -739,29 +735,6 @@ fn exact(work: &mut Work<'_>, d: &fdisk::Disk, name: &str, at: usize) -> Result<
     })
 }
 
-/// # Errors
-///
-/// `/proc/partitions` lacks one of the PARTS of the disk NAME, and has another that isn't
-/// there: a number is wrong.  Of an extended or a BIOS boot partition no other record
-/// has it.
-fn same_numbers(facts: &Facts, name: &str, parts: &[Part]) -> Result<(), Refusal> {
-    let all = facts.partitions.here().into_iter().flatten();
-    let kernel = all.map(|(n, _)| n.as_str());
-    let kernel = kernel.filter(|n| split(n).is_some_and(|(disk, _)| disk == name));
-    let kernel: BTreeSet<&str> = kernel.collect();
-    let table: BTreeSet<&str> = parts.iter().map(|p| p.name.as_str()).collect();
-    let more = |a: &BTreeSet<&str>, b| a.difference(b).copied().collect::<Vec<_>>().join(", ");
-    let (ours, theirs) = (more(&table, &kernel), more(&kernel, &table));
-    if ours.is_empty() || theirs.is_empty() {
-        return Ok(());
-    }
-    let text = format!(
-        "of the partitions of {name}, fdisk in Mondo's log has {ours}, but not {theirs}, which \
-         /proc/partitions there has instead: one of the two is damaged"
-    );
-    Err(Refusal::new("records_disagree", text))
-}
-
 /// `sector-size`, where it is given.  BACKUP is what it goes against.
 pub(super) fn answer_sector(
     work: &mut Work<'_>,
@@ -769,6 +742,7 @@ pub(super) fn answer_sector(
     path: &str,
     backup: Option<(u64, &str)>,
 ) -> Option<u64> {
+    // autorewritten
     let path = format!("{path}/logical_sector_size");
     let set = format!("{name}.sector-size");
     let Some(given) = work.asked.number(&set) else {
@@ -777,58 +751,107 @@ pub(super) fn answer_sector(
         }
         return None;
     };
-    let backup = backup.map(|(b, s)| (b.to_string(), s));
-    let backup = backup.as_ref().map(|(b, s)| (b.as_str(), *s));
+    let backup = backup.map(|(size, source)| (size.to_string(), source));
+    let backup = backup.as_ref().map(|(size, source)| (&size[..], *source));
     work.marks.answered(&set, path, &given.to_string(), backup);
     Some(given)
 }
 
 /// The disk's size: fdisk's, `/proc/partitions` agreeing.
-fn size(
+fn disk_bytes(
     work: &mut Work<'_>,
     name: &str,
     path: &str,
     bytes: u64,
     sector: u64,
 ) -> Result<u64, Refusal> {
+    // autorewritten
     let path = format!("{path}/size_bytes");
     let set = format!("{name}.sectors");
     if let Some(n) = work.asked.number(&set) {
         let backup = (bytes / sector).to_string();
-        work.marks
-            .answered(&set, path, &n.to_string(), Some((&backup, FDISK)));
+        let backup = Some((&backup[..], FDISK));
+        work.marks.answered(&set, path, &n.to_string(), backup);
         return n.checked_mul(sector).ok_or_else(|| {
-            Refusal::new(
-                super::make::USAGE,
-                format!("--set {set}={n}: no disk is that big"),
-            )
+            let text = format!("--set {set}={n}: no disk is that big");
+            Refusal::new(super::make::USAGE, text)
         });
     }
-    let other = kib_of(work.facts, name);
-    if let Some(kib) = other.filter(|k| *k != bytes / 1024) {
-        let kib = (format!("{kib} KiB"), "/proc/partitions");
-        let log = format!("{bytes} bytes");
+    let kernel = kib_of(work.facts, name);
+    if let Some(kib) = kernel.filter(|kib| *kib != bytes / 1024) {
         return Err(disagree(
             &format!("the size of {name}"),
-            (&log, "fdisk"),
-            (&kib.0, kib.1),
+            (&format!("{bytes} bytes"), "fdisk"),
+            (&format!("{kib} KiB"), "/proc/partitions"),
             &set,
         ));
     }
-    let by: &[&str] = if other.is_some() {
-        &["/proc/partitions"]
-    } else {
-        &[]
-    };
-    work.marks.checked(path, Whence::Log, FDISK, by);
+    let by = kernel.map(|_| "/proc/partitions");
+    work.marks.checked(path, Whence::Log, FDISK, by.as_slice());
     Ok(bytes)
+}
+
+/// The size in KiB that `/proc/partitions` has for NAME.
+pub(super) fn kib_of(facts: &Facts, name: &str) -> Option<u64> {
+    let all = facts.partitions.here()?;
+    all.iter().find(|(n, _)| n == name).map(|(_, kib)| *kib)
+}
+
+/// Whether the table of fdisk's block D is GPT, the answer and `grub.cfg`
+/// agreeing.
+///
+/// # Errors
+///
+/// One of them has the other kind of table.
+fn check_table_kind(
+    work: &mut Work<'_>,
+    d: &fdisk::Disk,
+    name: &str,
+    path: &str,
+) -> Result<bool, Refusal> {
+    // autorewritten
+    let path = format!("{path}/partition_table/type");
+    let gpt = d.table == Some(TableKind::Gpt);
+    let recorded = if gpt { "gpt" } else { "dos" };
+    let set = format!("{name}.table");
+    if let Some(given) = work.asked.get(&set) {
+        let backup = Some((recorded, FDISK));
+        work.marks.answered(&set, path, given, backup);
+        if given != recorded {
+            // The types of one table mean nothing in the other.
+            let text =
+                format!("--set {set}={given}: the log's table is {recorded}, with its types");
+            return Err(Refusal::new(super::make::USAGE, text));
+        }
+    } else {
+        let by = grub_agrees(work.facts, recorded)?;
+        work.marks.checked(path, Whence::Log, FDISK, by.as_slice());
+    }
+    Ok(gpt)
+}
+
+/// `grub.cfg`, if it has the table as RECORDED.  With several disks it may be
+/// another's that it means.
+fn grub_agrees(facts: &Facts, recorded: &str) -> Result<Option<&'static str>, Refusal> {
+    // autorewritten
+    let disks = facts.fdisk.here().into_iter().flatten();
+    let one = disks.filter(|d| d.table.is_some()).count() == 1;
+    match grub_says(facts).filter(|_| one) {
+        None => Ok(None),
+        Some(table) if table == recorded => Ok(Some("grub.cfg")),
+        Some(table) => Err(Refusal::new(
+            "records_disagree",
+            format!("the partition table is {recorded} by {FDISK}, but {table} by grub.cfg"),
+        )),
+    }
 }
 
 /// What `grub.cfg` says of the table GRUB reads `/boot` from.
 pub(super) fn grub_says(facts: &Facts) -> Option<&'static str> {
-    let has = |m: &str| {
+    // autorewritten
+    let has = |module: &str| {
         let mut all = facts.grub_cfg.values().filter_map(Found::here);
-        all.any(|g| g.modules.contains(m))
+        all.any(|g| g.modules.contains(module))
     };
     match (has("part_gpt"), has("part_msdos")) {
         (true, false) => Some("gpt"),
@@ -837,20 +860,7 @@ pub(super) fn grub_says(facts: &Facts) -> Option<&'static str> {
     }
 }
 
-/// RECORDED against `grub.cfg`.  With several disks it may be another's.
-fn grub_table(facts: &Facts, recorded: &str) -> Result<Vec<&'static str>, Refusal> {
-    let disks = facts.fdisk.here().into_iter().flatten();
-    let one = disks.filter(|d| d.table.is_some()).count() == 1;
-    match grub_says(facts).filter(|_| one) {
-        Some(t) if t == recorded => Ok(vec!["grub.cfg"]),
-        Some(t) => Err(Refusal::new(
-            "records_disagree",
-            format!("the partition table is {recorded} by {FDISK}, but {t} by grub.cfg"),
-        )),
-        None => Ok(Vec::new()),
-    }
-}
-
+/// The GUID of a GPT disk, or the signature in an MBR.
 fn disk_id(
     work: &mut Work<'_>,
     d: &fdisk::Disk,
@@ -858,43 +868,42 @@ fn disk_id(
     path: &str,
     gpt: bool,
 ) -> Result<String, Refusal> {
-    let facts = work.facts;
-    let form = |t: &str| if gpt { guid(t) } else { signature(t) };
-    let log = d.id.as_deref().and_then(form);
+    // autorewritten
     let path = id_path(path, gpt);
-    // The MBR's is of the disk it was read from alone.  On GPT it is 0 or
-    // left over.
-    let from = facts.config.here().and_then(|c| c.loader_device.as_deref());
-    let mbr = facts
-        .mbr
-        .here()
-        .filter(|m| !gpt && from == Some(&d.device) && m.signature != 0);
-    let mbr = mbr.map(|m| format!("{:08x}", m.signature));
     let set = format!("{name}.id");
+    let log = d.id.as_deref().and_then(|id| id_form(id, gpt));
+    // On GPT it is 0 or left over.
+    let mbr = mbr_signature(work.facts, &d.device).filter(|_| !gpt);
     if let Some(given) = given_id(work, &set, gpt)? {
-        let backup = mbr.as_deref().or(log.as_deref()).map(|b| (b, FDISK));
+        let backup = mbr.as_deref().or(log.as_deref()).map(|id| (id, FDISK));
         work.marks.answered(&set, path, &given, backup);
         return Ok(given);
     }
-    match (mbr, log) {
-        (Some(m), Some(l)) if m != l => Err(disagree(
-            &format!("the signature of {name}"),
-            (&m, "BOOTLOADER.MBR"),
-            (&l, "fdisk"),
-            &set,
-        )),
-        (Some(m), l) => {
-            let by: &[&str] = if l.is_some() { &["fdisk"] } else { &[] };
-            work.marks
-                .checked(path, Whence::Record, "BOOTLOADER.MBR", by);
-            Ok(m)
+    let (id, from, source, by) = match (mbr, log) {
+        (Some(mbr), Some(log)) if mbr != log => {
+            return Err(disagree(
+                &format!("the signature of {name}"),
+                (&mbr, "BOOTLOADER.MBR"),
+                (&log, "fdisk"),
+                &set,
+            ));
         }
-        (None, Some(l)) => {
-            work.marks.value(path, Whence::Log, FDISK);
-            Ok(l)
+        (Some(mbr), log) => {
+            let by = log.map(|_| "fdisk");
+            (mbr, Whence::Record, "BOOTLOADER.MBR", by)
         }
-        (None, None) => Err(odd(&format!("{name} has no usable disk identifier"))),
-    }
+        (None, Some(log)) => (log, Whence::Log, FDISK, None),
+        (None, None) => return Err(odd(&format!("{name} has no usable disk identifier"))),
+    };
+    work.marks.checked(path, from, source, by.as_slice());
+    Ok(id)
+}
+
+/// The signature in BOOTLOADER.MBR, if that was read from DEVICE.
+fn mbr_signature(facts: &Facts, device: &str) -> Option<String> {
+    let read_from = facts.config.here()?.loader_device.as_deref()?;
+    let mbr = facts.mbr.here()?;
+    (read_from == device && mbr.signature != 0).then(|| format!("{:08x}", mbr.signature))
 }
 
 pub(super) fn id_path(disk: &str, gpt: bool) -> String {
@@ -904,21 +913,52 @@ pub(super) fn id_path(disk: &str, gpt: bool) -> String {
 
 /// `vda.id`, held to the table's own form.
 pub(super) fn given_id(work: &Work<'_>, set: &str, gpt: bool) -> Result<Option<String>, Refusal> {
-    let Some(v) = work.asked.get(set) else {
+    // autorewritten
+    let Some(given) = work.asked.get(set) else {
         return Ok(None);
     };
-    let form = if gpt { guid(v) } else { signature(v) };
+    if let Some(id) = id_form(given, gpt) {
+        return Ok(Some(id));
+    }
     let what = if gpt {
         "a GUID"
     } else {
         "8 hex digits, not all 0"
     };
-    form.map(Some).ok_or_else(|| {
-        Refusal::new(
-            super::make::USAGE,
-            format!("--set {set}={v}: this disk's id is {what}"),
-        )
-    })
+    let text = format!("--set {set}={given}: this disk's id is {what}");
+    Err(Refusal::new(super::make::USAGE, text))
+}
+
+/// TEXT as the id of a disk with such a table, if it can be one.
+fn id_form(text: &str, gpt: bool) -> Option<String> {
+    if gpt { guid(text) } else { signature(text) }
+}
+
+/// Makes sure that the kernel had the same partitions.
+///
+/// # Errors
+///
+/// `/proc/partitions` lacks one of the PARTS of the disk NAME, and has another that isn't
+/// there: a number is wrong.  Of an extended or a BIOS boot partition no other record
+/// has it.
+fn same_partitions(facts: &Facts, name: &str, parts: &[Part]) -> Result<(), Refusal> {
+    // autorewritten
+    let kernel = facts.partitions.here().into_iter().flatten();
+    let kernel = kernel.map(|(n, _)| n.as_str());
+    let of_disk = |n: &&str| split(n).is_some_and(|(disk, _)| disk == name);
+    let kernel: BTreeSet<&str> = kernel.filter(of_disk).collect();
+    let table: BTreeSet<&str> = parts.iter().map(|p| p.name.as_str()).collect();
+    let (ours, theirs) = (&table - &kernel, &kernel - &table);
+    if ours.is_empty() || theirs.is_empty() {
+        return Ok(());
+    }
+    let names = |all: BTreeSet<&str>| all.into_iter().collect::<Vec<_>>().join(", ");
+    let (ours, theirs) = (names(ours), names(theirs));
+    let text = format!(
+        "of the partitions of {name}, fdisk in Mondo's log has {ours}, but not {theirs}, \
+         which /proc/partitions there has instead: one of the two is damaged"
+    );
+    Err(Refusal::new("records_disagree", text))
 }
 
 fn part(

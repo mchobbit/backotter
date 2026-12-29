@@ -17,8 +17,8 @@
 //! The dump records, for a crypttab key file with a link on its path, where
 //! it leads and whether that is a regular file (`of`), so load can refuse a
 //! link into /dev, /proc, /sys or /run, a dangling one or one to something
-//! other than a file at plan time (`link_problem`), before any container is
-//! made with a temporary key.
+//! other than a file at plan time (`commands::key_file_link_refusal`), before
+//! any container is made with a temporary key.
 
 use crate::json::{Obj, Value};
 use crate::sys::Sys;
@@ -47,12 +47,10 @@ fn strictly_under_unrestored(p: &str) -> bool {
 /// What the dump found of a key file with a link on its path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
-    /// The path it leads to in the source's tree, followed as a chroot at
-    /// its root would (absolute links from the root, relative ones from
-    /// their directory, `..` at the root staying there); for a dangling
-    /// link, the path that isn't there; for one through /dev, /proc, /sys
-    /// or /run, the path below it; in both, the rest after it as the link
-    /// wrote it, `..` included, unfollowed (`walk`).  None: a loop.
+    /// The path it leads to in the source's tree, as `walk` follows it.  For
+    /// a dangling link, the path that isn't there; for one through /dev,
+    /// /proc, /sys or /run, the path below it; in both, what comes after as
+    /// the link wrote it, `..` included, unfollowed.  None: a loop.
     pub resolved: Option<String>,
     /// Whether that is a regular file.
     pub regular: bool,
@@ -169,10 +167,11 @@ fn walk(
     (links, End::At(cur))
 }
 
-/// K's link, in SYS's tree (the running system's, or --sysroot's, /etc
-/// read through its overlay as `Sys::readlink` reads it): None when K isn't
-/// a file the restore brings back (`restorable_key_file`) or no link is on
-/// its path, so a dump without one is as before.
+/// The link on the path of crypttab's key file K in SYS's tree (the running
+/// system's, or --sysroot's, /etc read through its overlay as
+/// `Sys::readlink` reads it).  None when K isn't a file the restore brings
+/// back (`restorable_key_file`) or no link is on its path, so a dump without
+/// one is as before.
 pub fn of(sys: &Sys, k: &str) -> Option<Link> {
     if !crate::load::commands::restorable_key_file(k) {
         return None;
@@ -181,10 +180,10 @@ pub fn of(sys: &Sys, k: &str) -> Option<Link> {
 }
 
 /// Whether K is a path the restore brings back and `resolve` takes: an
-/// absolute path in the restored tree, no `..`, not under /dev, /proc,
-/// /sys or /run.  Unlike crypttab's `restorable_key_file`, a `:` is only a
-/// name's (GELI's key files, ZFS's keylocation have no `path:device`
-/// form): crypttab's are filtered by that before they reach `resolve`.
+/// absolute path in the restored tree, no `..`, not /dev, /proc, /sys or
+/// /run or under one.  A `:` is only a name's here: crypttab alone has the
+/// `path:device` form, and `restorable_key_file` drops that before a key
+/// file reaches `resolve`; GELI's key files and ZFS's keylocation have none.
 pub(crate) fn in_restored_tree(k: &str) -> bool {
     crate::load::commands::safe_target_subpath(k) && !under_unrestored(k)
 }
@@ -192,6 +191,7 @@ pub(crate) fn in_restored_tree(k: &str) -> bool {
 /// `of` for a key file K that isn't crypttab's (GELI's): None when K isn't
 /// `in_restored_tree` or no link is on its path.
 pub fn of_path(sys: &Sys, k: &str) -> Option<Link> {
+    // autorewritten
     if !in_restored_tree(k) {
         return None;
     }
@@ -199,23 +199,13 @@ pub fn of_path(sys: &Sys, k: &str) -> Option<Link> {
     if links == 0 {
         return None;
     }
-    Some(match end {
-        End::Loop => Link {
-            resolved: None,
-            regular: false,
-        },
-        // Recorded as the path under /dev, /proc, /sys or /run, which
-        // `Link::refusal` refuses; a dangling one as the path that isn't
-        // there.
-        End::Through(p) | End::Missing(p) => Link {
-            resolved: Some(p),
-            regular: false,
-        },
-        End::At(p) => Link {
-            regular: sys.is_file(&p),
-            resolved: Some(p),
-        },
-    })
+    let (regular, resolved) = match end {
+        End::At(p) => (sys.is_file(&p), Some(p)),
+        // `Link::refusal` refuses each of these.
+        End::Through(p) | End::Missing(p) => (false, Some(p)),
+        End::Loop => (false, None),
+    };
+    Some(Link { resolved, regular })
 }
 
 impl Link {
@@ -232,19 +222,19 @@ impl Link {
 
     /// The link the dump recorded in the crypttab entry E, if any.
     pub(crate) fn recorded(e: &Value) -> Option<Self> {
-        let regular = e.get(REGULAR).and_then(Value::as_bool)?;
         Some(Self {
-            resolved: e.get(RESOLVED).and_then(Value::as_str).map(str::to_string),
-            regular,
+            regular: e.get_bool(REGULAR)?,
+            resolved: e.get_str(RESOLVED).map(str::to_string),
         })
     }
 
-    /// Why the restore can't make a keyslot of K through it, or None: it
-    /// leads to a regular file the restore brings back.  (A link into /dev
-    /// the restored boot may read as the source's did, a raw key device:
-    /// still nothing in the restored tree, as a key file under /dev is
-    /// not, `restorable_key_file`.)
+    /// Why the restore can't make a keyslot of K through this link, or None:
+    /// it leads to a regular file the restore brings back.  (Through a link
+    /// into /dev the restored boot may read a raw key device as the source's
+    /// did, but the restored tree holds no such file, as with a key file
+    /// under /dev itself: `restorable_key_file`.)
     pub(crate) fn refusal(&self, k: &str) -> Option<String> {
+        // autorewritten
         match &self.resolved {
             None => Some(format!("{k} is a symbolic link that loops")),
             Some(r) if under_unrestored(r) => Some(format!(

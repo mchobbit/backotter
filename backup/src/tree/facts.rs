@@ -1,13 +1,18 @@
-//! The machine's facts `others.rs` judges (Linux): the mount table of the
-//! tool's namespace, fstab, each block device's whole disks (sysfs: a
-//! partition's parent, a stacked device's `slaves`, to devices with a
-//! `device` of their own; a ZFS volume's are its pool's; loop devices and
-//! memory rest on none, nor does a network block device, which is marked),
-//! every whole disk's marks (removable, USB, SD), model, serials and size,
-//! the file system UUIDs udev links, the devices of each mounted btrfs and
-//! bcachefs (sysfs), and each imported pool's vdevs (`zpool list -vHP`)
-//! and GUID, only when a file system of ZFS or on a ZFS volume is mounted.
-//! Read-only.
+//! The machine's facts that `others.rs` judges (Linux), read and never
+//! changed:
+//!
+//! - the mount table of the tool's own namespace, and fstab;
+//! - the block device each mount and fstab line names, and the file system
+//!   UUIDs, by udev's links;
+//! - the devices of each mounted btrfs and bcachefs on several (sysfs);
+//! - the whole disks under each block device (sysfs): a partition is on its
+//!   parent, a stacked device on its `slaves`, down to devices with a
+//!   `device` of their own.  A ZFS volume is on its pool's disks.  A loop
+//!   device and memory are on none; nor is a network block device, which is
+//!   marked;
+//! - every whole disk's marks (removable, USB, SD), model, serials and size;
+//! - each imported pool's vdevs and GUID (`zpool list`), only when ZFS is
+//!   mounted, or a file system on a ZFS volume is mounted or in fstab.
 
 use super::others::{Disk, Facts};
 use crate::tool;
@@ -16,55 +21,40 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-/// The udev link folders an fstab spec is resolved through, with the
-/// spec's tag.
-const BY: &[(&str, &str)] = &[
-    ("UUID", "/dev/disk/by-uuid"),
-    ("LABEL", "/dev/disk/by-label"),
-    ("PARTUUID", "/dev/disk/by-partuuid"),
-    ("PARTLABEL", "/dev/disk/by-partlabel"),
-];
-
-/// The kernel name of the block device node P leads to.
+/// The kernel name of the block device that the node or link P leads to.
 fn kname(p: &Path) -> Option<String> {
-    let t = std::fs::canonicalize(p).ok()?;
-    let name = t.file_name()?.to_str()?.to_string();
-    Path::new("/sys/class/block")
-        .join(&name)
-        .exists()
-        .then_some(name)
+    let node = std::fs::canonicalize(p).ok()?;
+    let name = node.file_name()?.to_str()?;
+    let known = Path::new("/sys/class/block").join(name).exists();
+    known.then(|| name.to_string())
 }
 
-fn read_trim(p: &Path) -> Option<String> {
-    std::fs::read_to_string(p)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// udev's escape (`\x20`) undone, as fstab names a label.
+/// S without udev's escapes (`\x20` for a space), as fstab names a label.
+/// What only looks like an escape stays as it is.
 fn udev_unescape(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
-            if let Some(Ok(v)) = s.get(i + 2..i + 4).map(|h| u8::from_str_radix(h, 16)) {
-                out.push(v);
-                i += 4;
-                continue;
-            }
+    // autorewritten
+    let mut parts = s.split("\\x");
+    let mut out = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        if let Some((hex, rest)) = part.split_at_checked(2)
+            && let Ok(byte) = u8::from_str_radix(hex, 16)
+        {
+            out.push(byte);
+            out.extend_from_slice(rest.as_bytes());
+        } else {
+            out.extend_from_slice(b"\\x");
+            out.extend_from_slice(part.as_bytes());
         }
-        out.push(b[i]);
-        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
 
 /// The device a mount's source names: the first of a bcachefs on several,
-/// which names each (`/dev/sda2:/dev/sdb2`).
+/// whose source names them all (`/dev/sda2:/dev/sdb2`).
 fn first_device(source: &str) -> &str {
-    source.split(":/dev/").next().unwrap_or(source)
+    source
+        .split_once(":/dev/")
+        .map_or(source, |(first, _)| first)
 }
 
 /// Each ZFS volume's pool, by the volume's kernel name: udev's links under
@@ -133,6 +123,48 @@ fn walk(sys: &Path, k: &str, depth: u32, out: &mut BTreeSet<String>) {
     }
 }
 
+/// The devices (kernel names) of each mounted btrfs and bcachefs on
+/// several, as sysfs (its `fs` folder FS) lists them:
+/// `btrfs/FSID/devices/NAME`, `bcachefs/UUID/dev-N/block` (a link to the
+/// device).
+fn members(fs: &Path) -> Vec<Vec<String>> {
+    let names = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let (btrfs, bcachefs) = (fs.join("btrfs"), fs.join("bcachefs"));
+    let mut out: Vec<Vec<String>> = names(&btrfs)
+        .iter()
+        .map(|id| names(&btrfs.join(id).join("devices")))
+        .collect();
+    for id in names(&bcachefs) {
+        let d = bcachefs.join(id);
+        let mut devs: Vec<String> = names(&d)
+            .iter()
+            .filter(|n| n.starts_with("dev-"))
+            .filter_map(|n| std::fs::read_link(d.join(n).join("block")).ok())
+            .filter_map(|l| Some(l.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        devs.sort();
+        out.push(devs);
+    }
+    out.retain(|v| v.len() > 1);
+    out
+}
+
+fn read_trim(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn disk(sys: &Sys, name: &str, serials: Vec<String>) -> Disk {
     let b = sys.p(&format!("/sys/block/{name}"));
     let dev = b.join("device");
@@ -167,41 +199,6 @@ fn disks(sys: &Sys, mut used: BTreeSet<String>) -> BTreeMap<String, Disk> {
             (d, x)
         })
         .collect()
-}
-
-/// The devices (kernel names) of each mounted btrfs and bcachefs on
-/// several, as sysfs (its `fs` folder FS) lists them:
-/// `btrfs/FSID/devices/NAME`, `bcachefs/UUID/dev-N/block` (a link to the
-/// device).
-fn members(fs: &Path) -> Vec<Vec<String>> {
-    let names = |d: &Path| -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        v
-    };
-    let (btrfs, bcachefs) = (fs.join("btrfs"), fs.join("bcachefs"));
-    let mut out: Vec<Vec<String>> = names(&btrfs)
-        .iter()
-        .map(|id| names(&btrfs.join(id).join("devices")))
-        .collect();
-    for id in names(&bcachefs) {
-        let d = bcachefs.join(id);
-        let mut devs: Vec<String> = names(&d)
-            .iter()
-            .filter(|n| n.starts_with("dev-"))
-            .filter_map(|n| std::fs::read_link(d.join(n).join("block")).ok())
-            .filter_map(|l| Some(l.file_name()?.to_string_lossy().into_owned()))
-            .collect();
-        devs.sort();
-        out.push(devs);
-    }
-    out.retain(|v| v.len() > 1);
-    out
 }
 
 /// `zpool list -vHP`'s vdev paths by pool.
@@ -246,6 +243,15 @@ pub fn parse_guids(out: &str) -> BTreeMap<String, String> {
         .map(|(name, guid)| (name.to_string(), guid.trim().to_string()))
         .collect()
 }
+
+/// The udev link folders an fstab spec is resolved through, with the
+/// spec's tag.
+const BY: &[(&str, &str)] = &[
+    ("UUID", "/dev/disk/by-uuid"),
+    ("LABEL", "/dev/disk/by-label"),
+    ("PARTUUID", "/dev/disk/by-partuuid"),
+    ("PARTLABEL", "/dev/disk/by-partlabel"),
+];
 
 /// The facts, gathered now.
 ///

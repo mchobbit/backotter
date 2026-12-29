@@ -188,20 +188,19 @@ impl Target {
     ///
     /// A directory on the way is missing or is a symbolic link.
     pub fn parent<'p>(&mut self, path: &'p RelPath) -> io::Result<(Rc<File>, &'p [u8])> {
-        let Some((dir, name)) = path.split() else {
-            return Ok((self.root.clone(), b""));
-        };
-        if dir.is_empty() {
+        // autorewritten
+        let (parent, name) = path.split().unwrap_or_default();
+        if parent.is_empty() {
             return Ok((self.root.clone(), name));
         }
-        if let Some((kept, f)) = &self.last {
-            if kept == dir {
-                return Ok((f.clone(), name));
-            }
+        if let Some((kept, dir)) = &self.last
+            && kept == parent
+        {
+            return Ok((dir.clone(), name));
         }
-        let f = Rc::new(sys::open_dir_beneath(&self.root, dir)?);
-        self.last = Some((dir.to_vec(), f.clone()));
-        Ok((f, name))
+        let dir = Rc::new(sys::open_dir_beneath(&self.root, parent)?);
+        self.last = Some((parent.to_vec(), dir.clone()));
+        Ok((dir, name))
     }
 
     /// Forgets the kept directory: after one has been removed or replaced.
@@ -209,14 +208,14 @@ impl Target {
         self.last = None;
     }
 
-    /// The index in `mounts` of the file system PATH is on.
+    /// The index in `mounts` of the file system PATH is on: of those above
+    /// it, the deepest.
     pub fn mount_of(&self, path: &RelPath) -> usize {
-        self.mounts
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| below(m.at.bytes(), path.bytes()).is_some())
-            .max_by_key(|(_, m)| m.at.bytes().len())
-            .map_or(0, |(i, _)| i)
+        let at = |i: usize| self.mounts[i].at.bytes();
+        (0..self.mounts.len())
+            .filter(|&i| below(at(i), path.bytes()).is_some())
+            .max_by_key(|&i| at(i).len())
+            .unwrap_or(0)
     }
 
     /// Whether something is mounted at PATH itself.
@@ -231,19 +230,21 @@ impl Target {
     ///
     /// It's too long, or the read failed.
     pub fn read(&mut self, path: &RelPath, max: u64) -> io::Result<Option<Vec<u8>>> {
+        // autorewritten
         let opened = self
             .parent(path)
             .and_then(|(dir, name)| sys::open_read(&dir, name));
-        let f = match opened {
+        let file = match opened {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            r => r?,
+            opened => opened?,
         };
-        let mut out = Vec::new();
-        f.take(max.saturating_add(1)).read_to_end(&mut out)?;
-        if out.len() as u64 > max {
+        let mut data = Vec::new();
+        // One byte more than allowed tells a file that is too long.
+        file.take(max.saturating_add(1)).read_to_end(&mut data)?;
+        if data.len() as u64 > max {
             return Err(io::Error::other(format!("over {max} bytes long")));
         }
-        Ok(Some(out))
+        Ok(Some(data))
     }
 
     /// Everything written to disk, on each of the file systems.
@@ -252,14 +253,13 @@ impl Target {
     ///
     /// Each one that failed.
     pub fn sync(&self) -> Result<(), Vec<String>> {
-        let failed: Vec<String> = self
-            .mounts
-            .iter()
-            .filter_map(|m| {
-                let e = sys::sync_fs(&m.dir).err()?;
-                Some(format!("the file system at {}: {e}", m.at.show()))
-            })
-            .collect();
+        // autorewritten
+        let mut failed = Vec::new();
+        for m in &self.mounts {
+            if let Err(e) = sys::sync_fs(&m.dir) {
+                failed.push(format!("the file system at {}: {e}", m.at.show()));
+            }
+        }
         if failed.is_empty() {
             Ok(())
         } else {
@@ -271,14 +271,13 @@ impl Target {
 /// PATH's part below BASE, both without a trailing slash; empty where they
 /// are the same.
 pub(crate) fn below<'a>(base: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
-    if base.is_empty() || base == b"/" {
+    if matches!(base, b"" | b"/") {
         return Some(path.strip_prefix(b"/").unwrap_or(path));
     }
-    let rest = path.strip_prefix(base)?;
-    if rest.is_empty() {
-        Some(rest)
-    } else {
-        rest.strip_prefix(b"/")
+    match path.strip_prefix(base)? {
+        [] => Some(&[]),
+        [b'/', rest @ ..] => Some(rest),
+        _ => None, // `/mnt/tx` isn't below `/mnt/t`
     }
 }
 

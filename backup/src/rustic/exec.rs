@@ -178,66 +178,69 @@ fn spawn(mut c: std::process::Command) -> std::io::Result<std::process::Child> {
     c.spawn()
 }
 
+/// Writes LINE to LOG, if there is one.  A log that can't be written (a full
+/// disk) fails no call.
 pub(super) fn log_line(log: Option<&mut std::fs::File>, line: &str) {
     if let Some(f) = log {
         let _ = writeln!(f, "{line}");
     }
 }
 
-/// Reads standard output up to MAX bytes and one more; sets OVER and
-/// stops reading when there is more (the child then meets a closed pipe).
+/// Reads standard output to its end, or until it is longer than MAX bytes:
+/// then sets OVER and stops reading (the child meets a closed pipe).  What
+/// came before a failed read counts as all of it.
 fn read_stdout(mut out: impl Read, max: u64, over: &AtomicBool) -> Vec<u8> {
+    // autorewritten
     let mut buf = Vec::new();
     let mut chunk = vec![0u8; 65536];
     loop {
         match out.read(&mut chunk) {
             Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() as u64 > max {
-                    over.store(true, Ordering::SeqCst);
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
+        if buf.len() as u64 > max {
+            over.store(true, Ordering::SeqCst);
+            break;
+        }
     }
+    // dump's bytes can be a secret.  A best effort: what BUF left behind as
+    // it grew isn't wiped.
     chunk.fill(0);
     buf
 }
 
-/// Reads standard error to its end, a line at a time, each through RED
-/// into LOG and kept (the last `KEEP_LINES`); the lines kept and how many
-/// were not.
+/// Reads standard error to its end, each line through RED into LOG and to
+/// EACH: the last `KEEP_LINES` lines, and how many came before those.  A line
+/// that a failed read cut short is left out: half a secret isn't known as one.
 fn read_stderr(
     err: impl Read,
     red: &Redactor,
     mut log: Option<std::fs::File>,
     each: &mut (dyn FnMut(&str) + Send),
 ) -> (Vec<String>, usize) {
+    // autorewritten
     let mut kept = VecDeque::new();
-    let mut dropped = 0usize;
-    let mut reader = std::io::BufReader::new(err);
+    let mut dropped = 0;
+    let mut err = std::io::BufReader::new(err);
     let mut raw = Vec::new();
-    loop {
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+    while matches!(err.read_until(b'\n', &mut raw), Ok(1..)) {
         let text = String::from_utf8_lossy(&raw);
         let line = red.line(text.trim_end_matches(['\n', '\r']));
+        raw.clear();
         log_line(log.as_mut(), &line);
         each(&line);
-        kept.push_back(line);
-        if kept.len() > KEEP_LINES {
+        if kept.len() == KEEP_LINES {
             kept.pop_front();
             dropped += 1;
         }
+        kept.push_back(line);
     }
+    // What a failed read left of a line, unfiltered.  A best effort: the
+    // lines before it, in RAW's and ERR's memory, aren't wiped.
     raw.fill(0);
-    (Vec::from(kept), dropped)
+    (kept.into(), dropped)
 }
 
 /// Waits for CHILD (PID), stopping it (SIGTERM, then with KILL SIGKILL

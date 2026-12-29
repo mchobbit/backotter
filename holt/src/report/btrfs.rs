@@ -1035,72 +1035,93 @@ fn shows(all: &[Mount], m: &Mount, path: &str) -> bool {
     false
 }
 
+/// A word of btrfs's as a number, where it is one; `-` is its null.
+fn number_or_text(word: &str) -> Value {
+    match word.parse::<u64>() {
+        Ok(n) => Value::UInt(n),
+        Err(_) if word == "-" => Value::Null,
+        Err(_) => Value::from(word),
+    }
+}
+
 /// `btrfs qgroup show -p -r -e --raw`: qgroupid, referenced, exclusive,
 /// max referenced, max exclusive, parents, and (btrfs-progs 6.x) the path.
 pub fn parse_btrfs_qgroups(out: &str) -> Vec<Value> {
-    let num = |s: &str| match s {
-        "none" | "-" => Value::Null,
-        _ => s
-            .parse::<u64>()
-            .map_or_else(|_| Value::from(s), Value::UInt),
+    // autorewritten
+    let bytes = |word: &str| match word {
+        "none" => Value::Null,
+        _ => number_or_text(word),
     };
+    let qgroup = |line: &str| {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [
+            id,
+            referenced,
+            exclusive,
+            max_referenced,
+            max_exclusive,
+            parents,
+            path @ ..,
+        ] = &words[..]
+        else {
+            return None;
+        };
+        if !id.contains('/') {
+            return None;
+        }
+        // "-" (btrfs-progs 6) or "---" (older) when there's no parent.
+        let parents: Vec<&str> = if parents.chars().all(|c| c == '-') {
+            vec![]
+        } else {
+            parents.split(',').collect()
+        };
+        let qgroup = Obj::new()
+            .set("qgroupid", *id)
+            .set("referenced", bytes(referenced))
+            .set("exclusive", bytes(exclusive))
+            .set("max_referenced", bytes(max_referenced))
+            .set("max_exclusive", bytes(max_exclusive))
+            .set("parents", parents)
+            .set("path", (!path.is_empty()).then(|| path.join(" ")));
+        Some(qgroup.build())
+    };
+    // They come after the line of dashes under the columns' names.
     out.lines()
-        .skip_while(|l| !l.trim_start().starts_with("--"))
+        .skip_while(|line| !line.trim_start().starts_with("--"))
         .skip(1)
-        .filter_map(|l| {
-            let w: Vec<&str> = l.split_whitespace().collect();
-            if w.len() < 6 || !w[0].contains('/') {
-                return None;
-            }
-            // "-" (btrfs-progs 6) or "---" (older) when there's no parent.
-            let parents: Vec<String> = if w[5].chars().all(|c| c == '-') {
-                vec![]
-            } else {
-                w[5].split(',').map(str::to_string).collect()
-            };
-            Some(
-                Obj::new()
-                    .set("qgroupid", w[0])
-                    .set("referenced", num(w[1]))
-                    .set("exclusive", num(w[2]))
-                    .set("max_referenced", num(w[3]))
-                    .set("max_exclusive", num(w[4]))
-                    .set("parents", parents)
-                    .set("path", (w.len() > 6).then(|| w[6..].join(" ")))
-                    .build(),
-            )
-        })
+        .filter_map(qgroup)
         .collect()
 }
 
 /// "ID 256 gen 10 parent 5 top level 5 `parent_uuid` - `received_uuid` - uuid ... path @rootfs"
-pub fn parse_btrfs_subvol_line(l: &str) -> Option<Value> {
-    let w: Vec<&str> = l.split_whitespace().collect();
-    if w.first() != Some(&"ID") {
+pub fn parse_btrfs_subvol_line(line: &str) -> Option<Value> {
+    // autorewritten
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.first() != Some(&"ID") {
         return None;
     }
-    let mut o = Obj::new();
-    let mut i = 0;
-    while i + 1 < w.len() {
-        let (key, n) = match (w[i], w.get(i + 1)) {
-            ("top", Some(&"level")) => ("top_level", 2),
+    let mut subvolume = Obj::new();
+    let mut rest = &words[..];
+    while let [key, value, after @ ..] = rest {
+        match (*key, *value) {
             ("path", _) => {
                 // (With all the white space that is in a name.)
-                o.put("path", l.split_once(" path ").map(|(_, p)| p));
+                let path = line.split_once(" path ").map(|(_, path)| path);
+                subvolume.put("path", path);
                 break;
             }
-            (k, _) => (k, 1),
-        };
-        let v = w.get(i + n).copied().unwrap_or("");
-        let v = match v.parse::<u64>() {
-            Ok(n) => Value::UInt(n),
-            Err(_) if v == "-" => Value::Null,
-            Err(_) => Value::from(v),
-        };
-        o.put(&key.to_ascii_lowercase(), v);
-        i += n + 1;
+            ("top", "level") => {
+                let (id, after) = after.split_first().unwrap_or((&"", &[]));
+                subvolume.put("top_level", number_or_text(id));
+                rest = after;
+            }
+            _ => {
+                subvolume.put(&key.to_ascii_lowercase(), number_or_text(value));
+                rest = after;
+            }
+        }
     }
-    Some(o.build())
+    Some(subvolume.build())
 }
 
 #[cfg(test)]

@@ -953,7 +953,7 @@ pub(crate) mod tests {
     #[test]
     fn which_sockets_are_masters() {
         // autorewritten
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{DirBuilderExt, symlink};
         let short = ShortDir::new();
         let at = |p: &str| short.0.join(p);
         let masters = [
@@ -963,11 +963,17 @@ pub(crate) mod tests {
             "h9.0/.ssh-connectionB/master",
             "h9.0/h8.0/.ssh-connectionC/master",
         ];
+        // A directory that can't be read (but by root) is passed over.  Made
+        // before and after `h9.0`, so that one is listed ahead of it.
+        let closed = ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"].map(at);
+        let make_closed = |dir| std::fs::DirBuilder::new().mode(0).create(dir).unwrap();
+        closed[..4].iter().for_each(make_closed);
         // Made in an order that is not the sorted one, nor its reverse: a
         // directory may list its entries as they came, or the last first.
         for i in [1, 0, 2, 3, 4] {
             socket(&at(masters[i]));
         }
+        closed[4..].iter().for_each(make_closed);
         for not_one in [
             "master",
             "h9.0/master",
@@ -992,7 +998,12 @@ pub(crate) mod tests {
         symlink(at(masters[0]), at(".ssh-connectionLink/master")).unwrap();
         symlink(at(".ssh-connection"), at(".ssh-connectionToDir")).unwrap();
         symlink(at("h9.0"), at("linked")).unwrap();
-        assert_eq!(master_sockets(&short.0), masters.map(at));
+        let found = master_sockets(&short.0);
+        // `ShortDir` can't remove these.
+        for dir in &closed {
+            std::fs::remove_dir(dir).unwrap();
+        }
+        assert_eq!(found, masters.map(at));
         assert!(master_sockets(&at("not-there")).is_empty());
     }
 
@@ -1286,8 +1297,9 @@ disabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)
 [ERROR] restore /b c: contents not restored: again
 [ERROR] restore : contents not restored: x
 x [ERROR] restore /no: contents not restored: x
+[ERROR] restore /e: contents not restored: x
 ";
-        assert_eq!(archiver_lost_files(err), ["/b c", "/a", "/d"]);
+        assert_eq!(archiver_lost_files(err), ["/b c", "/a", "/d", "/e"]);
         assert!(archiver_lost_files(RUSTIC_REFUSED).is_empty());
     }
 

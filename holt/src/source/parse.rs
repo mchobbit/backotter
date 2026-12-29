@@ -7,8 +7,7 @@ use crate::json::Value;
 use std::collections::BTreeMap;
 
 /// The columns of every lsblk run (`lsblk -J -b -p -o COLUMNS`).
-pub const LSBLK_COLUMNS: &str =
-    "NAME,KNAME,TYPE,FSTYPE,FSVER,UUID,LABEL,PARTUUID,PARTLABEL,PARTTYPE,SERIAL,RO,MAJ:MIN,MOUNTPOINTS";
+pub const LSBLK_COLUMNS: &str = "NAME,KNAME,TYPE,FSTYPE,FSVER,UUID,LABEL,PARTUUID,PARTLABEL,PARTTYPE,SERIAL,RO,MAJ:MIN,MOUNTPOINTS";
 
 /// One block device as lsblk shows it.  Strings lsblk gives as null are
 /// empty.
@@ -35,42 +34,53 @@ pub struct Dev {
     pub children: Vec<String>,
 }
 
-fn field(v: &Value, k: &str) -> String {
-    match v.get(k) {
-        Some(Value::Str(s)) => s.clone(),
-        Some(Value::UInt(n)) => n.to_string(),
-        Some(Value::Int(n)) => n.to_string(),
-        Some(Value::Bool(b)) => if *b { "1" } else { "0" }.to_string(),
-        _ => String::new(),
-    }
-}
-
 /// lsblk's JSON (a tree) as a list, parents before their holders, each
 /// device once (an md array under each of its members' disks is one).
 pub fn lsblk(text: &str) -> Option<Vec<Dev>> {
-    let v = crate::json::parse(text).ok()?;
-    let mut out: Vec<Dev> = Vec::new();
-    for d in v.get_arr("blockdevices")? {
-        walk(d, &mut out);
+    let tree = crate::json::parse(text).ok()?;
+    let mut devs = Vec::new();
+    for v in tree.get_arr("blockdevices")? {
+        walk(v, &mut devs);
     }
-    Some(out)
+    Some(devs)
 }
 
-fn walk(v: &Value, out: &mut Vec<Dev>) {
-    let kids = v.get_arr("children").map(Vec::as_slice).unwrap_or_default();
+/// Adds the device V to DEVS, then all that is on it.
+fn walk(v: &Value, devs: &mut Vec<Dev>) {
+    // autorewritten
+    let holders = v.get_arr("children").map_or(&[][..], Vec::as_slice);
+    let dev = one_dev(v, holders);
+    match devs.iter_mut().find(|d| d.name == dev.name) {
+        // Met before, under another parent: only its new holders are news.
+        Some(known) => {
+            for child in dev.children {
+                if !known.children.contains(&child) {
+                    known.children.push(child);
+                }
+            }
+        }
+        None => devs.push(dev),
+    }
+    for holder in holders {
+        walk(holder, devs);
+    }
+}
+
+/// The device V of lsblk's tree by itself, its HOLDERS by name only.
+fn one_dev(v: &Value, holders: &[Value]) -> Dev {
+    // autorewritten
+    // The column MOUNTPOINT (before util-linux 2.37 the only one) is no list.
     let mountpoints = match v.get("mountpoints").or_else(|| v.get("mountpoint")) {
-        Some(Value::Arr(a)) => a
+        Some(Value::Arr(all)) => all
             .iter()
             .filter_map(Value::as_str)
             .map(str::to_string)
             .collect(),
-        Some(Value::Str(s)) => vec![s.clone()],
+        Some(Value::Str(one)) => vec![one.clone()],
         _ => Vec::new(),
     };
-    let d = Dev {
+    Dev {
         name: field(v, "name"),
-        // `lsblk -p` prints KNAME as a path too (/dev/sda, /dev/dm-0);
-        // the kernel name is the bare word sysfs uses.
         kname: bare_kname(&field(v, "kname")),
         ty: field(v, "type"),
         fstype: field(v, "fstype"),
@@ -84,21 +94,25 @@ fn walk(v: &Value, out: &mut Vec<Dev>) {
         ro: matches!(field(v, "ro").as_str(), "1" | "true"),
         majmin: field(v, "maj:min"),
         mountpoints,
-        children: kids.iter().map(|k| field(k, "name")).collect(),
-    };
-    match out.iter_mut().find(|o| o.name == d.name) {
-        Some(o) => {
-            for c in d.children {
-                if !o.children.contains(&c) {
-                    o.children.push(c);
-                }
-            }
-        }
-        None => out.push(d),
+        children: holders.iter().map(|h| field(h, "name")).collect(),
     }
-    for k in kids {
-        walk(k, out);
+}
+
+/// One column of a device as text: a bool as `1` or `0`, null as nothing.
+fn field(v: &Value, column: &str) -> String {
+    match v.get(column) {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::UInt(n)) => n.to_string(),
+        Some(Value::Int(n)) => n.to_string(),
+        Some(Value::Bool(b)) => u8::from(*b).to_string(),
+        _ => String::new(),
     }
+}
+
+/// `lsblk -p` prints KNAME as a path too (/dev/sda, /dev/dm-0); the kernel
+/// name is the bare word sysfs uses.
+fn bare_kname(kname: &str) -> String {
+    kname.strip_prefix("/dev/").unwrap_or(kname).to_string()
 }
 
 impl Dev {
@@ -111,23 +125,37 @@ impl Dev {
     }
 }
 
-/// A kernel name without lsblk -p's `/dev/` in front.
-fn bare_kname(k: &str) -> String {
-    k.strip_prefix("/dev/").unwrap_or(k).to_string()
-}
-
 /// The kernel names of the whole disks under a device, from `lsblk -J -s`'s
 /// inverse tree (its leaves are the disks).
 pub fn disks_under(text: &str) -> Option<Vec<String>> {
-    let devs = lsblk(text)?;
-    let mut v: Vec<String> = devs
-        .iter()
+    let mut disks: Vec<String> = lsblk(text)?
+        .into_iter()
         .filter(|d| d.ty == "disk")
-        .map(|d| d.kname.clone())
+        .map(|d| d.kname)
         .collect();
-    v.sort();
-    v.dedup();
-    Some(v)
+    disks.sort();
+    disks.dedup();
+    Some(disks)
+}
+
+/// The partition's number in a name the kernel gives (`sda2`, `nvme0n1p2`,
+/// `md0p1`); none in a whole device's (`sda`, `nvme0n1`, `md0`, `dm-0`).
+pub fn partition_number(kname: &str) -> Option<u32> {
+    // autorewritten
+    let stem = kname.trim_end_matches(|c: char| c.is_ascii_digit());
+    let number = &kname[stem.len()..];
+    // A disk whose own name ends in a digit has a `p` before the number.
+    let is_partition = stem
+        .strip_suffix('p')
+        .is_some_and(|disk| disk.ends_with(|c: char| c.is_ascii_digit()))
+        || ["sd", "vd", "hd", "xvd"]
+            .iter()
+            .any(|disk| stem.starts_with(disk));
+    if is_partition {
+        number.parse().ok()
+    } else {
+        None
+    }
 }
 
 /// `mdadm --examine --export`'s KEY=VALUE lines.
@@ -140,14 +168,10 @@ pub fn export(text: &str) -> BTreeMap<String, String> {
 
 /// `mdadm --examine`'s "Events : N" (0.90's "Events : 0.N" too).
 pub fn examine_events(text: &str) -> Option<u64> {
-    text.lines().find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        if k.trim() != "Events" {
-            return None;
-        }
-        let v = v.trim();
-        v.rsplit('.').next()?.parse().ok()
-    })
+    text.lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| k.trim() == "Events")
+        .find_map(|(_, v)| v.trim().rsplit('.').next()?.parse().ok())
 }
 
 /// A UUID as one lower-case word, without `:` or `-`, so mdadm's
@@ -156,6 +180,41 @@ pub fn norm_uuid(u: &str) -> String {
     u.chars()
         .filter(|c| *c != ':' && *c != '-')
         .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// mdadm.conf's ARRAY lines: (device, UUID), continuation lines joined.
+pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
+    // autorewritten
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or_default();
+        let words = line.trim();
+        if words.is_empty() {
+            continue;
+        }
+        match lines.last_mut() {
+            // A blank in front continues the line before.
+            Some(last) if line.starts_with([' ', '\t']) => {
+                last.push(' ');
+                last.push_str(words);
+            }
+            _ => lines.push(words.to_string()),
+        }
+    }
+    lines
+        .iter()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next()? != "ARRAY" {
+                return None;
+            }
+            // Not `<ignore>`, nor a bare name.
+            let dev = words.next().filter(|d| d.starts_with("/dev/"))?;
+            let uuid =
+                words.find_map(|w| w.strip_prefix("UUID=").or_else(|| w.strip_prefix("uuid=")))?;
+            Some((dev.to_string(), uuid.to_string()))
+        })
         .collect()
 }
 
@@ -796,40 +855,6 @@ pub fn clean_options(fstype: &str) -> &'static str {
     }
 }
 
-/// mdadm.conf's ARRAY lines: (device, UUID), continuation lines joined.
-pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in text.lines() {
-        let l = raw.split('#').next().unwrap_or("");
-        if l.trim().is_empty() {
-            continue;
-        }
-        if l.starts_with([' ', '\t']) {
-            if let Some(last) = lines.last_mut() {
-                last.push(' ');
-                last.push_str(l.trim());
-                continue;
-            }
-        }
-        lines.push(l.trim().to_string());
-    }
-    lines
-        .iter()
-        .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            if w.next()? != "ARRAY" {
-                return None;
-            }
-            let dev = w.next()?;
-            let uuid = l
-                .split_whitespace()
-                .find_map(|x| x.strip_prefix("UUID=").or_else(|| x.strip_prefix("uuid=")))?;
-            dev.starts_with("/dev/")
-                .then(|| (dev.to_string(), uuid.to_string()))
-        })
-        .collect()
-}
-
 /// The name the kernel command line TEXT (a file of them: grub's
 /// defaults, /etc/kernel/cmdline, a loader entry, grub.cfg) gives the LUKS
 /// volume UUID: `rd.luks.name=UUID=NAME`, `luks.name=UUID=NAME`,
@@ -926,17 +951,6 @@ pub fn cmdline_root(text: &str) -> Option<String> {
         .rev()
         .find_map(|w| w.strip_prefix("root="))
         .map(str::to_string)
-}
-
-/// The partition's number in a name the kernel gives (`sda2`, `nvme0n1p2`,
-/// `md0p1`); none in a whole device's (`sda`, `nvme0n1`, `md0`, `dm-0`).
-pub fn partition_number(kname: &str) -> Option<u32> {
-    let of = kname.trim_end_matches(|c: char| c.is_ascii_digit());
-    let part = of
-        .strip_suffix('p')
-        .is_some_and(|d| d.ends_with(|c: char| c.is_ascii_digit()))
-        || ["sd", "vd", "hd", "xvd"].iter().any(|d| of.starts_with(d));
-    kname[of.len()..].parse().ok().filter(|_| part)
 }
 
 /// A btrfs subvolume a kernel command line boots as `/`:

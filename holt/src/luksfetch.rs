@@ -264,85 +264,174 @@ impl Fetch {
 /// characters; then, in brackets, the cause those lines leave out
 /// (`crate::sftp::archiver_cause`: ssh's reason an sftp login failed).
 fn last_line(err: &[u8]) -> String {
-    let t = String::from_utf8_lossy(err);
-    let lines: Vec<&str> = t.lines().map(str::trim).collect();
-    let said = lines
-        .iter()
-        .position(|l| *l == "Message:")
-        .and_then(|i| lines[i + 1..].iter().find(|l| !l.is_empty()))
-        .or_else(|| lines.iter().rev().find(|l| l.starts_with("error")))
-        .or_else(|| {
-            lines
-                .iter()
-                .rev()
-                .find(|l| !l.is_empty() && !l.to_ascii_lowercase().contains("backtrace"))
-        });
+    // autorewritten
+    let text = String::from_utf8_lossy(err);
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    let message = || {
+        let at = lines.iter().position(|l| *l == "Message:")?;
+        lines[at + 1..].iter().find(|l| !l.is_empty())
+    };
+    let error = || lines.iter().rfind(|l| l.starts_with("error"));
+    let last = || {
+        let backtrace = |l: &str| l.to_ascii_lowercase().contains("backtrace");
+        lines.iter().rfind(|l| !l.is_empty() && !backtrace(l))
+    };
+    let said = message().or_else(error).or_else(last);
     // Every URL's password, not only the first's (ext-audit 006), before
     // the cut.
     let redacted = |s: &str| crate::load::plan::text_repo_redacted(s).into_owned();
-    let l = redacted(said.copied().unwrap_or(""));
-    let l = if l.chars().count() > 300 {
-        l.chars().take(300).collect::<String>() + "…"
-    } else {
-        l
-    };
-    match crate::sftp::archiver_cause(&t).map(|c| redacted(&c)) {
-        Some(c) if l.contains(&c) => l,
-        Some(c) if l.is_empty() => c,
-        Some(c) => format!("{l} ({c})"),
-        None => l,
+    let mut said = redacted(said.copied().unwrap_or(""));
+    if let Some((cut, _)) = said.char_indices().nth(300) {
+        said.truncate(cut);
+        said.push('…');
+    }
+    match crate::sftp::archiver_cause(&text).map(|cause| redacted(&cause)) {
+        Some(cause) if said.is_empty() => cause,
+        Some(cause) if !said.contains(&cause) => format!("{said} ({cause})"),
+        _ => said,
     }
 }
+
+/// What was read; or what there was of it, for the caller to wipe, and why
+/// there's no more.  (Empty from `take_pieces`: TO got the pieces.)
+type Captured = Result<Vec<u8>, (Vec<u8>, String)>;
 
 /// The buffer's first size: the header's, or this much when the dump
 /// recorded none (it then grows, each old copy zeroed).
 const FIRST_READ: usize = 1 << 20;
 
 /// At most MAX bytes and one more of R, in a buffer that never leaves a
-/// copy of what it held: each regrowth copies into a new buffer and zeroes
-/// the old one.  An allocation that fails is an error, not an abort.
-fn read_capped(r: &mut impl Read, max: u64) -> Result<Vec<u8>, (Vec<u8>, String)> {
-    let cap = max.saturating_add(1);
-    let mut body: Vec<u8> = Vec::new();
-    if body
-        .try_reserve_exact(usize::try_from(cap).unwrap_or(usize::MAX).min(FIRST_READ))
-        .is_err()
-    {
-        return Err((body, "no memory for what it wrote".into()));
-    }
+/// copy of what it held.
+fn read_capped(r: &mut impl Read, max: u64) -> Captured {
+    // autorewritten
+    let cap = usize::try_from(max.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut body = empty_buffer(cap.min(FIRST_READ)).map_err(|why| (Vec::new(), why))?;
     let mut chunk = [0u8; 65536];
-    loop {
-        let left = cap - body.len() as u64;
-        if left == 0 {
-            break;
-        }
-        let want = chunk.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+    let read = fill(&mut body, cap, r, &mut chunk);
+    crate::recovery::zeroize_bytes(&mut chunk);
+    match read {
+        Ok(()) => Ok(body),
+        Err(why) => Err((body, why)),
+    }
+}
+
+/// R's bytes put in BODY, by way of CHUNK, until R ends or BODY has CAP of
+/// them; else why not (a read failed, or there was no memory).  A `Vec` that
+/// grows by itself leaves its old copy in memory: here each regrowth copies
+/// into a new buffer and zeroes the old one.
+fn fill(body: &mut Vec<u8>, cap: usize, r: &mut impl Read, chunk: &mut [u8]) -> Result<(), String> {
+    // autorewritten
+    while body.len() < cap {
+        let want = chunk.len().min(cap - body.len());
         let n = match r.read(&mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => {
-                crate::recovery::zeroize_bytes(&mut chunk);
-                return Err((body, format!("its output couldn't be read: {e}")));
-            }
+            Err(e) => return Err(format!("its output couldn't be read: {e}")),
         };
-        if body.len() + n > body.capacity() {
-            let mut bigger: Vec<u8> = Vec::new();
-            let to = (body.capacity().saturating_mul(2))
-                .max(body.len() + n)
-                .min(usize::try_from(cap).unwrap_or(usize::MAX));
-            if bigger.try_reserve_exact(to).is_err() {
-                crate::recovery::zeroize_bytes(&mut chunk);
-                return Err((body, "no memory for what it wrote".into()));
-            }
-            bigger.extend_from_slice(&body);
-            crate::recovery::zeroize_bytes(&mut body);
-            body = bigger;
+        let needed = body.len() + n;
+        if needed > body.capacity() {
+            let doubled = body.capacity().saturating_mul(2);
+            let mut bigger = empty_buffer(doubled.max(needed).min(cap))?;
+            bigger.extend_from_slice(body);
+            crate::recovery::zeroize_bytes(body);
+            *body = bigger;
         }
         body.extend_from_slice(&chunk[..n]);
     }
-    crate::recovery::zeroize_bytes(&mut chunk);
-    Ok(body)
+    Ok(())
+}
+
+/// A buffer with room for SIZE bytes.  An allocation that fails is an
+/// error, not an abort.
+fn empty_buffer(size: usize) -> Result<Vec<u8>, String> {
+    let mut buffer = Vec::new();
+    match buffer.try_reserve_exact(size) {
+        Ok(()) => Ok(buffer),
+        Err(_) => Err("no memory for what it wrote".into()),
+    }
+}
+
+/// What R gives to its end, the last 16 KiB of it kept (an archiver's
+/// standard error), whole lines only: a line the cut split is dropped, as
+/// its rest could be a repository URL's password without the `SCHEME://`
+/// `last_line`'s redaction looks for.  A read `EINTR` broke off is retried
+/// (ext-audit 010), any other read error ends it.
+fn tail_of(r: &mut impl Read) -> Vec<u8> {
+    // autorewritten
+    const KEEP: usize = 16384;
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 4096];
+    // Whether the last cut fell inside a line.
+    let mut split = false;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        kept.extend_from_slice(&buf[..n]);
+        if kept.len() > KEEP {
+            let cut = kept.len() - KEEP;
+            split = kept[cut - 1] != b'\n';
+            kept.drain(..cut);
+        }
+    }
+    if split {
+        let newline = kept.iter().position(|&b| b == b'\n');
+        kept.drain(..newline.map_or(kept.len(), |i| i + 1));
+    }
+    kept
+}
+
+/// A piece of a command's output; an empty one at its end.
+type Piece = std::io::Result<Vec<u8>>;
+
+/// PIPE to its end, or until nobody takes the pieces any more.
+fn send_pieces(pipe: &mut impl Read, to: &std::sync::mpsc::SyncSender<Piece>) {
+    // autorewritten
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        let piece = match pipe.read(&mut buf) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            read => read.map(|n| buf[..n].to_vec()),
+        };
+        let last = piece.as_ref().map_or(true, Vec::is_empty);
+        if to.send(piece).is_err() || last {
+            return;
+        }
+    }
+}
+
+/// The pieces of OF, each given to TO, for LIMIT from now, or (LATE) from the
+/// first of them.  None: that wasn't time enough.
+fn take_pieces(
+    of: &std::sync::mpsc::Receiver<Piece>,
+    limit: Duration,
+    late: bool,
+    to: &mut dyn FnMut(&[u8]),
+) -> Option<Captured> {
+    // autorewritten
+    let gone = |_| Err(std::io::ErrorKind::BrokenPipe.into());
+    let mut first = late.then(|| of.recv().unwrap_or_else(gone));
+    let end = Instant::now() + limit;
+    loop {
+        let piece = if let Some(piece) = first.take() {
+            piece
+        } else {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            of.recv_timeout(left).ok()?
+        };
+        match piece {
+            Ok(p) if p.is_empty() => return Some(Ok(p)),
+            Ok(p) => to(&p),
+            Err(e) => return Some(Err((Vec::new(), e.to_string()))),
+        }
+    }
 }
 
 /// Why a dump wasn't the file: the archiver failed (or couldn't be read:
@@ -361,42 +450,6 @@ impl DumpFailed {
             said: String::new(),
         }
     }
-}
-
-/// What R gives to its end, the last 16 KiB of it kept (an archiver's
-/// standard error), whole lines only: a line the cut split is dropped, as
-/// its rest could be a repository URL's password without the `SCHEME://`
-/// `last_line`'s redaction looks for.  A read `EINTR` broke off is retried
-/// (ext-audit 010), any other read error ends it.
-fn tail_of(r: &mut impl Read) -> Vec<u8> {
-    const KEEP: usize = 16384;
-    let mut all = Vec::new();
-    let mut buf = [0u8; 4096];
-    // Whether bytes were dropped and the kept ones start inside a line.
-    let mut split = false;
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                all.extend_from_slice(&buf[..n]);
-                if all.len() > KEEP {
-                    let drop = all.len() - KEEP;
-                    split = all[drop - 1] != b'\n';
-                    all.drain(..drop);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => break,
-        }
-    }
-    if split {
-        let start = all
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(all.len(), |i| i + 1);
-        all.drain(..start);
-    }
-    all
 }
 
 /// Runs ARGV, with ENV's variables, and reads at most MAX bytes of its
@@ -452,49 +505,6 @@ pub(crate) fn run_dump_to(
     to: &mut dyn FnMut(&[u8]),
 ) -> Result<(), DumpFailed> {
     run_dump_or_to(argv, env, 0, stdin_null, asks, Some(limit), Some(to)).map(|_| ())
-}
-
-/// A piece of a command's output; an empty one at its end.
-type Piece = std::io::Result<Vec<u8>>;
-
-/// PIPE to its end, or until nobody takes the pieces any more.
-fn send_pieces(pipe: &mut impl Read, to: &std::sync::mpsc::SyncSender<Piece>) {
-    let mut buf = vec![0; 1 << 16];
-    loop {
-        let piece = match pipe.read(&mut buf) {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            r => r.map(|n| buf[..n].to_vec()),
-        };
-        let last = !matches!(&piece, Ok(p) if !p.is_empty());
-        if to.send(piece).is_err() || last {
-            return;
-        }
-    }
-}
-
-/// The pieces of OF, each given to TO, for LIMIT from now, or (LATE) from the
-/// first of them.  None: that wasn't time enough.
-fn take_pieces(
-    of: &std::sync::mpsc::Receiver<Piece>,
-    limit: Duration,
-    late: bool,
-    to: &mut dyn FnMut(&[u8]),
-) -> Option<Result<Vec<u8>, (Vec<u8>, String)>> {
-    let gone = |_| Err(std::io::ErrorKind::BrokenPipe.into());
-    let first = late.then(|| of.recv().unwrap_or_else(gone));
-    let end = Instant::now() + limit;
-    let rest = std::iter::from_fn(|| {
-        let left = end.saturating_duration_since(Instant::now());
-        (!left.is_zero()).then(|| of.recv_timeout(left).ok())?
-    });
-    for piece in first.into_iter().chain(rest) {
-        match piece {
-            Ok(p) if p.is_empty() => return Some(Ok(p)),
-            Ok(p) => to(&p),
-            Err(e) => return Some(Err((Vec::new(), e.to_string()))),
-        }
-    }
-    None
 }
 
 fn run_dump_or_to(

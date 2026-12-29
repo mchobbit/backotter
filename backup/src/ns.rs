@@ -20,6 +20,10 @@ pub struct Namespace {
     pub run_dir: PathBuf,
 }
 
+/// This thread's own mount table: /proc/self is the thread-group leader's.
+#[cfg(target_os = "linux")]
+const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
+
 /// Enters a private mount namespace and mounts the tool's tmpfs at
 /// `RUN_DIR`.  Call it once, while the process has one thread: unshare
 /// moves only the calling thread (it quietly copies a shared `fs_struct` for
@@ -29,22 +33,14 @@ pub struct Namespace {
 ///
 /// # Errors
 ///
-/// Why: the run then stops (exit 1) before it has made anything.
+/// Why: the run then stops (exit 1) before it has mounted anything the
+/// system could see.
 #[cfg(target_os = "linux")]
 pub fn enter() -> Result<Namespace, String> {
-    use sys::{MS_NODEV, MS_NOSUID, MS_PRIVATE, MS_REC};
-    // This thread's own view: /proc/self is the thread-group leader's.
-    const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
+    // autorewritten
+    // This thread's own, as MOUNTINFO is.
     const NS: &str = "/proc/thread-self/ns/mnt";
-    match thread_count(&read("/proc/self/status")?) {
-        Some(1) => {}
-        Some(n) => {
-            return Err(format!(
-                "{n} threads: only the one that unshares would leave the system's mount namespace"
-            ));
-        }
-        None => return Err("/proc/self/status: no Threads: line".into()),
-    }
+    one_thread()?;
     let caller = ns_id(NS)?;
     let init = ns_id("/proc/1/ns/mnt")?;
     sys::unshare_mounts().map_err(|e| format!("no mount namespace of its own: {e}"))?;
@@ -54,45 +50,14 @@ pub fn enter() -> Result<Namespace, String> {
             "still in the caller's or init's mount namespace ({id}) after unshare"
         ));
     }
+    let mounts = make_private()?;
     // Nothing mounted from here on shows anywhere else.
-    sys::mount(None, "/", None, MS_REC | MS_PRIVATE, None)
-        .map_err(|e| format!("/ can't be made private: {e}"))?;
-    let info = read(MOUNTINFO)?;
-    let shared = propagated(&info);
-    if !shared.is_empty() {
-        return Err(format!(
-            "mounts still shared with the system after / was made private: {}",
-            shared.join(", ")
-        ));
-    }
-    let run_dir = PathBuf::from(RUN_DIR);
-    let mounts = bko_holt::mounts::parse_mountinfo(&info);
-    let (have, missing) = nearest_existing(&run_dir)?;
-    in_ram(&mounts, &have)?;
-    for d in missing.iter().rev() {
-        make_dir(d)?;
-    }
-    // (Not noexec: the checked bko-holt and rustic-bko run from here,
-    // program.rs.)
-    sys::mount(
-        Some("bko-backup"),
-        RUN_DIR,
-        Some("tmpfs"),
-        MS_NOSUID | MS_NODEV,
-        Some("mode=0700"),
-    )
-    .map_err(|e| format!("can't mount a tmpfs at {RUN_DIR}: {e}"))?;
-    let after = bko_holt::mounts::parse_mountinfo(&read(MOUNTINFO)?);
-    match mount_at(&after, &run_dir) {
-        Some(m) if m.target == RUN_DIR && m.fstype == "tmpfs" => {}
-        _ => return Err(format!("{RUN_DIR} isn't the tmpfs just mounted there")),
-    }
-    mode_700(&run_dir)?;
+    mount_run_dir(&mounts)?;
     Ok(Namespace {
         id,
         caller,
         init,
-        run_dir,
+        run_dir: PathBuf::from(RUN_DIR),
     })
 }
 
@@ -106,29 +71,86 @@ pub fn enter() -> Result<Namespace, String> {
     Err("a private mount namespace is Linux's alone".into())
 }
 
+/// Refuses a process of more than one thread (`enter` says why).
+#[cfg(target_os = "linux")]
+fn one_thread() -> Result<(), String> {
+    match thread_count(&read("/proc/self/status")?) {
+        Some(1) => Ok(()),
+        Some(n) => Err(format!(
+            "{n} threads: only the one that unshares would leave the system's mount namespace"
+        )),
+        None => Err("/proc/self/status: no Threads: line".into()),
+    }
+}
+
+/// Cuts every mount off from the namespace this one was copied from, checks
+/// that none is still shared, and returns them.
+#[cfg(target_os = "linux")]
+fn make_private() -> Result<Vec<Mount>, String> {
+    // autorewritten
+    sys::mount(None, "/", None, sys::MS_REC | sys::MS_PRIVATE, None)
+        .map_err(|e| format!("/ can't be made private: {e}"))?;
+    let info = read(MOUNTINFO)?;
+    let shared = propagated(&info);
+    if !shared.is_empty() {
+        return Err(format!(
+            "mounts still shared with the system after / was made private: {}",
+            shared.join(", ")
+        ));
+    }
+    Ok(bko_holt::mounts::parse_mountinfo(&info))
+}
+
+/// Mounts the tool's tmpfs at `RUN_DIR` and checks it.  The place must be in
+/// RAM already by MOUNTS, the table before it: so no directory made for the
+/// mount point reaches a disk either.
+#[cfg(target_os = "linux")]
+fn mount_run_dir(mounts: &[Mount]) -> Result<(), String> {
+    // autorewritten
+    let run_dir = Path::new(RUN_DIR);
+    let (have, missing) = nearest_existing(run_dir)?;
+    in_ram(mounts, &have)?;
+    // Its parents first: they are after it in MISSING.
+    for d in missing.iter().rev() {
+        make_dir(d)?;
+    }
+    // (Not noexec: the checked bko-holt and rustic-bko run from here,
+    // program.rs.)
+    sys::mount(
+        Some("bko-backup"),
+        RUN_DIR,
+        Some("tmpfs"),
+        sys::MS_NOSUID | sys::MS_NODEV,
+        Some("mode=0700"),
+    )
+    .map_err(|e| format!("can't mount a tmpfs at {RUN_DIR}: {e}"))?;
+    let after = bko_holt::mounts::parse_mountinfo(&read(MOUNTINFO)?);
+    match mount_at(&after, run_dir) {
+        Some(m) if m.target == RUN_DIR && m.fstype == "tmpfs" => mode_700(run_dir),
+        _ => Err(format!("{RUN_DIR} isn't the tmpfs just mounted there")),
+    }
+}
+
 /// FROM bind-mounted at TO (in this process's namespace: call `enter`
 /// first), then remounted nosuid, nodev, noexec: no device node or
 /// set-user-ID file under it acts.
 ///
 /// # Errors
 ///
-/// mount(2)'s.
+/// mount(2)'s, or TO isn't UTF-8.
 #[cfg(target_os = "linux")]
 pub fn bind(from: &str, to: &Path) -> std::io::Result<()> {
     use sys::{MS_BIND, MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_REMOUNT};
     let to = to
         .to_str()
         .ok_or_else(|| std::io::Error::other("not UTF-8"))?;
+    // Two calls: a new bind mount takes its source's flags and ignores these.
     sys::mount(Some(from), to, None, MS_BIND, None)?;
-    sys::mount(
-        None,
-        to,
-        None,
-        MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC,
-        None,
-    )
+    let restrict = MS_REMOUNT | MS_BIND | MS_NOSUID | MS_NODEV | MS_NOEXEC;
+    sys::mount(None, to, None, restrict, None)
 }
 
+/// `read_lossy`, its error naming the file.
 #[cfg(target_os = "linux")]
 fn read(p: &str) -> Result<String, String> {
     read_lossy(p).map_err(|e| format!("{p}: {e}"))
@@ -137,15 +159,17 @@ fn read(p: &str) -> Result<String, String> {
 /// The mount namespace /proc/PID/ns/mnt names (`mnt:[N]`).
 #[cfg(target_os = "linux")]
 fn ns_id(link: &str) -> Result<String, String> {
-    let t = std::fs::read_link(link).map_err(|e| format!("{link}: {e}"))?;
-    let t = t.to_string_lossy().into_owned();
-    if t.starts_with("mnt:[") {
-        Ok(t)
+    let target = std::fs::read_link(link).map_err(|e| format!("{link}: {e}"))?;
+    let id = target.to_string_lossy().into_owned();
+    if id.starts_with("mnt:[") {
+        Ok(id)
     } else {
-        Err(format!("{link} is {t:?}, not a mount namespace"))
+        Err(format!("{link} is {id:?}, not a mount namespace"))
     }
 }
 
+/// The new directory D, mode 0700 exactly: mkdir(2)'s mode loses what the
+/// umask takes and gains a parent's set-group-ID bit, so it is set again.
 #[cfg(target_os = "linux")]
 fn make_dir(d: &Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -156,6 +180,7 @@ fn make_dir(d: &Path) -> Result<(), String> {
         .map_err(|e| format!("can't make {}: {e}", d.display()))
 }
 
+/// D is a directory (not a link to one) of mode 0700 exactly.
 #[cfg(target_os = "linux")]
 fn mode_700(d: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;

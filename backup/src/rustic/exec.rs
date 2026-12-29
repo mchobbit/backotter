@@ -98,46 +98,84 @@ pub struct Call<'a> {
     pub kill: bool,
 }
 
-#[cfg(target_os = "linux")]
+/// The system calls std doesn't offer.
 mod sys {
-    use std::ffi::{c_int, c_ulong};
-    pub(super) const SIGTERM: c_int = 15;
-    const PR_SET_PDEATHSIG: c_int = 1;
-    const ESRCH: i32 = 3;
+    use std::ffi::c_int;
 
-    // SAFETY: getppid(2) and kill(2) take integers and no pointer, so
-    // they are safe to call; prctl(2) is variadic in every Linux libc.
+    pub(super) const SIGTERM: c_int = 15;
+
+    // SAFETY: kill(2) takes two integers and no pointer.
     unsafe extern "C" {
-        safe fn getppid() -> c_int;
         pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
-        fn prctl(option: c_int, ...) -> c_int;
     }
 
-    /// In the child, between fork and exec: SIGTERM when the parent
-    /// (PARENT) dies, and an error should it be gone already.  Only
-    /// async-signal-safe calls, no allocation.
-    pub(super) fn pdeathsig(parent: c_int) -> std::io::Result<()> {
-        // SAFETY: PR_SET_PDEATHSIG takes one unsigned long, the signal;
-        // the call reads no memory of ours.
-        let rc = unsafe { prctl(PR_SET_PDEATHSIG, c_ulong::from(SIGTERM.unsigned_abs())) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+    /// In the child, between fork and exec: asks for a SIGTERM when the
+    /// thread that spawned it ends.  An error when PARENT, its process, has
+    /// died already, as that signal would never come.
+    #[cfg(target_os = "linux")]
+    pub(super) fn pdeathsig(parent: u32) -> std::io::Result<()> {
+        // autorewritten
+        use std::io::Error;
+        const PR_SET_PDEATHSIG: c_int = 1;
+        const ESRCH: i32 = 3;
+        // SAFETY: as prctl(2) is declared in every Linux libc.
+        unsafe extern "C" {
+            fn prctl(option: c_int, ...) -> c_int;
         }
-        if getppid() != parent {
-            return Err(std::io::Error::from_raw_os_error(ESRCH));
+        let signal = std::ffi::c_ulong::from(SIGTERM.unsigned_abs());
+        // SAFETY: PR_SET_PDEATHSIG takes one unsigned long, the signal; the
+        // call reads no memory of ours.
+        if unsafe { prctl(PR_SET_PDEATHSIG, signal) } != 0 {
+            return Err(Error::last_os_error());
+        }
+        if std::os::unix::process::parent_id() != parent {
+            return Err(Error::from_raw_os_error(ESRCH));
         }
         Ok(())
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-mod sys {
-    use std::ffi::c_int;
-    pub(super) const SIGTERM: c_int = 15;
-    // SAFETY: kill(2) takes two integers and no pointer.
-    unsafe extern "C" {
-        pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
+/// CALL's command: started from the program's checked copy, if it has one,
+/// but called by its own name.
+fn command(call: &Call<'_>) -> std::process::Command {
+    // autorewritten
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut c = Command::new(call.exe.start());
+    c.arg0(call.exe.name())
+        .args(call.argv)
+        .env_clear()
+        .envs(call.env.iter().map(|(name, value)| (name, value)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: the closure runs in the child between fork and exec and
+        // makes only async-signal-safe calls (prctl, getppid), allocating
+        // nothing.
+        unsafe {
+            c.pre_exec(move || sys::pdeathsig(parent));
+        }
     }
+    c
+}
+
+/// Starts C.  A program just written (program.rs) can be busy for a moment:
+/// a child that another thread forked meanwhile has it open for writing
+/// until it runs its own program.  So a busy one is tried for a second.
+fn spawn(mut c: std::process::Command) -> std::io::Result<std::process::Child> {
+    // autorewritten
+    for _ in 0..100 {
+        match c.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+    c.spawn()
 }
 
 pub(super) fn log_line(log: Option<&mut std::fs::File>, line: &str) {
@@ -247,46 +285,6 @@ fn wait(
         }
         std::thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(100));
-    }
-}
-
-fn command(call: &Call<'_>) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let mut c = Command::new(call.exe.start());
-    c.arg0(call.exe.name())
-        .args(call.argv)
-        .env_clear()
-        .envs(call.env.iter().map(|(k, v)| (k, v)))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(target_os = "linux")]
-    {
-        let parent = i32::try_from(std::process::id()).unwrap_or(0);
-        // SAFETY: the closure runs in the child between fork and exec and
-        // makes only async-signal-safe calls (prctl, getppid), allocating
-        // nothing.
-        unsafe {
-            c.pre_exec(move || sys::pdeathsig(parent));
-        }
-    }
-    c
-}
-
-/// Starts C.  A program just written (program.rs) can be busy for a moment:
-/// a child another thread started meanwhile has it open for writing until
-/// it runs its own program.
-fn spawn(mut c: std::process::Command) -> std::io::Result<std::process::Child> {
-    let mut tries = 100;
-    loop {
-        match c.spawn() {
-            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries > 0 => {
-                tries -= 1;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            done => return done,
-        }
     }
 }
 

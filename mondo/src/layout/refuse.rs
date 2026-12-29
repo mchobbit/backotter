@@ -150,37 +150,38 @@ pub(super) const SYSTEM_DIRS: [&str; 7] =
 
 /// Whether fstab's type for a device agrees with what is on it.
 pub fn type_agrees(fstab: &str, content: &str) -> bool {
-    fstab.split(',').any(|t| match t {
+    fstab.split(',').any(|kind| match kind {
         "auto" => true,
         "msdos" | "dos" => content == "vfat",
         // Its driver mounts all three.
-        "ext4" => matches!(content, "ext2" | "ext3" | "ext4"),
-        t => t == content,
+        "ext4" => ["ext2", "ext3", "ext4"].contains(&content),
+        _ => kind == content,
     })
 }
 
+/// The file systems that can be made, by their names in the mountlist.
+const FORMATS: [&str; 9] = [
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "nilfs2", "vfat", "swap",
+];
+
 /// Whether FORMAT, as the mountlist has it, is one that can be made.
 pub(super) fn can_make(format: &str) -> bool {
-    const ALL: [&str; 9] = [
-        "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "nilfs2", "vfat", "swap",
-    ];
-    ALL.contains(&format)
+    FORMATS.contains(&format)
 }
 
 /// Why WHAT, with the file system FORMAT, can't come back.
 pub(super) fn bad_format(what: &str, format: &str) -> Refusal {
+    // autorewritten
     if format == "zfs" {
         let text = format!("{what} is on ZFS, which `bko-mondo layout` can't make yet");
         return Refusal::new("zfs", text);
     }
-    Refusal::new(
-        "fs_unsupported",
-        format!(
-            "{what} has the file system {}, which isn't one of ext2, ext3, ext4, xfs, btrfs, \
-             f2fs, nilfs2, vfat and swap",
-            show(format.as_bytes())
-        ),
-    )
+    let format = show(format.as_bytes());
+    let [others @ .., last] = FORMATS;
+    let others = others.join(", ");
+    let text =
+        format!("{what} has the file system {format}, which isn't one of {others} and {last}");
+    Refusal::new("fs_unsupported", text)
 }
 
 /// Everything that can be refused before a disk is looked at.

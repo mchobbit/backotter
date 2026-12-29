@@ -366,107 +366,108 @@ pub fn end_masters(dir: &std::path::Path, ssh: &std::path::Path) {
     }
 }
 
-/// The longest `archiver_cause`, in characters.
+/// The longest `archiver_cause` and `archiver_message`, in characters: a
+/// longer one is cut there, and a `…` follows.
 const CAUSE_MAX: usize = 400;
 
-/// Why the archiver failed, from its standard error ERR, where its last
-/// lines don't say: the last `Source:` block of an opendal error (rustic-bko
-/// logs each failed opendal operation so, and for its sftp service the
-/// block holds ssh's own words: a refused key, an unknown host key, a
-/// closed port, while rustic's `Message:` and its last lines only say the
-/// backend failed), else restic-bko's `subprocess ssh: ` lines (its sftp
-/// backend passes ssh's standard error on so).  At most the block's last 3
-/// lines, joined with a space, every URL's password redacted, its final
-/// period dropped, at most `CAUSE_MAX` characters; None when ERR has
-/// neither.
+/// LINES joined with a space, every URL's password redacted.  To be called
+/// before `cut`, which could leave a password's start that the redaction no
+/// longer sees (ext-audit 006).
+fn joined_redacted(lines: &[&str]) -> String {
+    crate::load::plan::text_repo_redacted(&lines.join(" ")).into_owned()
+}
+
+/// TEXT, cut as `CAUSE_MAX` says; None when it is empty.
+fn cut(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    Some(match text.char_indices().nth(CAUSE_MAX) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    })
+}
+
+/// Why the archiver failed, from its standard error ERR, for when its last
+/// lines don't say.  It is taken from one of these:
+///
+/// - rustic-bko: the last `Source:` block of an opendal error.  rustic-bko
+///   logs each failed opendal operation with one, and for the sftp service
+///   it holds ssh's own words (a refused key, an unknown host key, a closed
+///   port), while rustic's `Message:` and its last lines only say that the
+///   backend failed.
+/// - restic-bko: its `subprocess ssh: ` lines, as its sftp backend passes
+///   on ssh's standard error.  Only looked for when there is no `Source:`.
+///
+/// Lines repeated in a row count once.  At most the last 3 lines, joined
+/// with a space, every URL's password redacted, periods at the very end
+/// dropped, at most `CAUSE_MAX` characters.  None when nothing is left, or
+/// ERR has neither.
 pub fn archiver_cause(err: &str) -> Option<String> {
+    // autorewritten
     let lines: Vec<&str> = err.lines().map(str::trim).collect();
-    let block: Vec<&str> = match lines.iter().rposition(|l| l.starts_with("Source:")) {
-        Some(i) => std::iter::once(lines[i]["Source:".len()..].trim())
-            .chain(
-                lines[i + 1..]
-                    .iter()
-                    .copied()
-                    .take_while(|l| !l.is_empty() && !matches!(*l, "Backtrace:" | "Context:")),
-            )
-            .filter(|l| !l.is_empty())
-            .collect(),
+    let last_source = lines.iter().enumerate().rev().find_map(|(i, line)| {
+        let first = line.strip_prefix("Source:")?;
+        Some((first.trim(), &lines[i + 1..]))
+    });
+    let mut said: Vec<&str> = match last_source {
+        Some((first, below)) => {
+            // The block ends at an empty line or the next part's heading.
+            let block = below
+                .iter()
+                .copied()
+                .take_while(|l| !matches!(*l, "" | "Backtrace:" | "Context:"));
+            std::iter::once(first).chain(block).collect()
+        }
         None => lines
             .iter()
             .filter_map(|l| l.strip_prefix("subprocess ssh:"))
             .map(str::trim)
-            .filter(|l| !l.is_empty())
             .collect(),
     };
-    let mut block = block;
-    block.dedup();
-    let last = &block[block.len().saturating_sub(3)..];
-    let text = last.join(" ");
-    // Every URL's password redacted before the cut, which could leave a
-    // password's start the redaction no longer sees (ext-audit 006).
-    let text = crate::load::plan::text_repo_redacted(&text);
-    let text = text.trim_end_matches('.').trim_end();
-    if text.is_empty() {
-        return None;
-    }
-    Some(if text.chars().count() > CAUSE_MAX {
-        text.chars().take(CAUSE_MAX).collect::<String>() + "…"
-    } else {
-        text.to_string()
-    })
+    said.retain(|l| !l.is_empty());
+    said.dedup();
+    let text = joined_redacted(&said[said.len().saturating_sub(3)..]);
+    cut(text.trim_end_matches('.').trim_end())
 }
 
 /// What rustic-bko's own error says, from its standard error ERR: the
-/// paragraph after its last `Message:` line (rustic's summary, e.g. `No
-/// repository config file found for opendal:sftp:. Please check the
-/// repository.`), which sits above its `Some additional details` and
-/// backtrace lines, so a failure's last lines leave it out.  At most the
-/// paragraph's first 3 lines, joined with a space, every URL's password
-/// redacted, at most `CAUSE_MAX` characters; None when ERR has none.
+/// paragraph after its last `Message:` line.  That is rustic's summary, e.g.
+/// `No repository config file found for opendal:sftp:. Please check the
+/// repository.`; it sits above the `Some additional details` and backtrace
+/// lines, so a failure's last lines leave it out.  At most the paragraph's
+/// first 3 lines, joined with a space, every URL's password redacted, at
+/// most `CAUSE_MAX` characters.  None when ERR has none, or an empty one.
 pub fn archiver_message(err: &str) -> Option<String> {
+    // autorewritten
     let lines: Vec<&str> = err.lines().map(str::trim).collect();
-    let i = lines.iter().rposition(|l| *l == "Message:")?;
-    let para: Vec<&str> = lines[i + 1..]
+    let heading = lines.iter().rposition(|l| *l == "Message:")?;
+    let paragraph: Vec<&str> = lines[heading + 1..]
         .iter()
         .copied()
         .skip_while(|l| l.is_empty())
         .take_while(|l| !l.is_empty())
         .take(3)
         .collect();
-    let text = para.join(" ");
-    // Redacted before the cut (ext-audit 006).
-    let text = crate::load::plan::text_repo_redacted(&text);
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    Some(if text.chars().count() > CAUSE_MAX {
-        text.chars().take(CAUSE_MAX).collect::<String>() + "…"
-    } else {
-        text.to_string()
-    })
+    cut(joined_redacted(&paragraph).trim())
 }
 
 /// The files rustic-bko could not restore the contents of, from its standard
-/// error ERR: each `[ERROR] restore PATH: contents not restored: ...` line
-/// (its exit 1, "the contents of N files could not be restored"), PATH as
-/// written there, in the order given and without a repeat.  Empty when ERR
-/// has none.
+/// error ERR: the PATH of each `[ERROR] restore PATH: contents not restored:
+/// ...` line (its exit 1, "the contents of N files could not be restored"),
+/// as written there, in that order, each once.  Empty when ERR has none.
 pub fn archiver_lost_files(err: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for l in err.lines() {
-        let Some(rest) = l.trim().strip_prefix("[ERROR] restore ") else {
-            continue;
-        };
-        let Some((path, _)) = rest.split_once(": contents not restored") else {
-            continue;
-        };
-        let path = path.trim();
-        if !path.is_empty() && !out.iter().any(|p| p == path) {
-            out.push(path.to_string());
-        }
-    }
-    out
+    // autorewritten
+    let mut seen = std::collections::HashSet::new();
+    err.lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("[ERROR] restore ")?;
+            let (path, _) = rest.split_once(": contents not restored")?;
+            Some(path.trim())
+        })
+        .filter(|path| !path.is_empty() && seen.insert(*path))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The checks of `--ssh-key KEY` with `--repo REPO` and ARCHIVER, shared by

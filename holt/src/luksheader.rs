@@ -566,26 +566,63 @@ fn ancestor_fault(uid: u32, mode: u32, me: u32) -> Option<String> {
 /// `storage.luks_headers`' entry for the device DEV, when its header is kept.
 pub fn kept<'a>(layout: &'a Value, dev: &str) -> Option<&'a Value> {
     layout
-        .at(&["storage", "luks_headers"])
-        .and_then(Value::as_array)?
+        .arr_at(&["storage", "luks_headers"])
         .iter()
-        .find(|h| h.get("device").and_then(Value::as_str) == Some(dev))
+        .find(|entry| entry.get_str("device") == Some(dev))
 }
 
 /// Where load finds a kept header's FILE: in DIR (load's
 /// --luks-header-dir), else beside the layout.
 pub fn path_at_load(dir: Option<&str>, layout_path: &str, file: &str) -> String {
-    let base = match dir {
-        Some(d) => d.trim_end_matches('/').to_string(),
-        None => match std::path::Path::new(layout_path)
+    // autorewritten
+    let beside_layout = || {
+        std::path::Path::new(layout_path)
             .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-        {
-            Some(p) if !p.is_empty() => p,
-            _ => ".".to_string(),
-        },
+            .and_then(std::path::Path::to_str)
+            .filter(|parent| !parent.is_empty())
+            .unwrap_or(".")
     };
+    let base = dir.map_or_else(beside_layout, |d| d.trim_end_matches('/'));
     format!("{base}/{file}")
+}
+
+/// Whether the file at PATH is the header the dump kept, H its entry of
+/// `storage.luks_headers` (its SHA-256): None when it is, else why not.
+pub fn check_file(path: &str, h: &Value) -> Option<String> {
+    let want = h.get_str("sha256").unwrap_or("");
+    match regular_file_sha256(path) {
+        Err(e) => Some(format!("{path}: {e}")),
+        Ok(sha256) if sha256 != want => Some(format!(
+            "{path} isn't the header the dump kept (its SHA-256 differs)"
+        )),
+        Ok(_) => None,
+    }
+}
+
+/// The SHA-256 of the file at PATH, a link followed, as ever; hashed a MiB
+/// at a time, never held whole (ext-audit 015).  Only a regular file's: PATH
+/// comes from the dump's `file`, and a device or FIFO (`../../dev/zero`, a
+/// link to a disk) reports no size and never ends, so it is refused before
+/// it is opened.
+fn regular_file_sha256(path: &str) -> std::io::Result<String> {
+    // autorewritten
+    use std::io::{Error, Read};
+    let check_type_and_size = |m: &std::fs::Metadata| {
+        if !m.is_file() {
+            Err("not a regular file".to_string())
+        } else if m.len() > HEADER_MAX {
+            Err(format!("more than {HEADER_MAX} bytes"))
+        } else {
+            Ok(())
+        }
+    };
+    check_type_and_size(&std::fs::metadata(path)?).map_err(Error::other)?;
+    let f = std::fs::File::open(path)?;
+    // PATH may be another file by now, or a growing one: what was opened is
+    // checked too (its message has PATH twice), and no more than
+    // `HEADER_MAX` bytes are read whatever happens to it.
+    check_type_and_size(&f.metadata()?).map_err(|why| Error::other(format!("{path}: {why}")))?;
+    crate::bytes::sha256_read(&mut f.take(HEADER_MAX))
 }
 
 /// Whether the file at P starts with LUKS's magic (`LUKS\xba\xbe`, either
@@ -706,50 +743,6 @@ pub(crate) fn header_copy(b: &[u8], at: usize) -> Option<&[u8]> {
     let mut sum = copy.to_vec();
     sum.get_mut(448..512)?.fill(0);
     (crate::bytes::sha256(&sum).as_slice() == sub(copy, 448, 32)).then_some(copy)
-}
-
-/// Whether the file at PATH is the header the dump kept (its SHA-256):
-/// None when it is, else why not.  Hashed a MiB at a time, never held
-/// whole (ext-audit 015); a link at PATH is followed, as ever.  Only a
-/// regular file: PATH comes from the dump's `file`, and a device or FIFO
-/// (`../../dev/zero`, a link to a disk) reports no size and never ends,
-/// so it is refused before it is opened; and no more than `HEADER_MAX`
-/// bytes are read whatever happens to the file meanwhile.
-pub fn check_file(path: &str, h: &Value) -> Option<String> {
-    use std::io::Read;
-    let want = h.get("sha256").and_then(Value::as_str).unwrap_or("");
-    let p = std::path::Path::new(path);
-    let size = |m: &std::fs::Metadata| {
-        if !m.is_file() {
-            Some(format!("{path}: not a regular file"))
-        } else if m.len() > HEADER_MAX {
-            Some(format!("{path}: more than {HEADER_MAX} bytes"))
-        } else {
-            None
-        }
-    };
-    let sha = match std::fs::metadata(p) {
-        Err(e) => return Some(format!("{path}: {e}")),
-        Ok(m) => {
-            if let Some(why) = size(&m) {
-                return Some(why);
-            }
-            std::fs::File::open(p).and_then(|f| {
-                let m = f.metadata()?;
-                if let Some(why) = size(&m) {
-                    return Err(std::io::Error::other(why));
-                }
-                crate::bytes::sha256_read(&mut f.take(HEADER_MAX))
-            })
-        }
-    };
-    match sha {
-        Err(e) => Some(format!("{path}: {e}")),
-        Ok(s) if s != want => Some(format!(
-            "{path} isn't the header the dump kept (its SHA-256 differs)"
-        )),
-        Ok(_) => None,
-    }
 }
 
 #[cfg(test)]

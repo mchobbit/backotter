@@ -15,7 +15,7 @@ use crate::target::Target;
 use crate::write::{Stopped, times_kept, unless_fatal, unless_full};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, Metadata};
-use std::io;
+use std::io::{self, BufRead};
 use std::os::unix::fs::MetadataExt as _;
 use std::rc::Rc;
 
@@ -184,51 +184,56 @@ pub fn lists(
     names: &mut Names,
     report: &mut Report,
 ) -> Result<(), Stopped> {
-    if let Some(place) = xattrs {
-        match media.list(place) {
-            Ok(r) => {
-                let mut list = XattrList::new(r);
-                each("xattr", &mut || list.block(), report, |b, report| {
-                    xattr_block(target, &b, later, report)
-                })?;
-            }
-            Err(e) => report.incomplete(unread("xattr", &e)),
+    // autorewritten
+    if let Some(r) = open_list("xattr", media, xattrs, report) {
+        let mut list = XattrList::new(r);
+        while let Some(b) = next_usable("xattr", || list.block(), report) {
+            xattr_block(target, &b, later, report)?;
         }
     }
-    if let Some(place) = acls {
-        match media.list(place) {
-            Ok(r) => {
-                let mut list = AclList::new(r);
-                let mut said = Said::new();
-                each("ACL", &mut || list.block(), report, |b, report| {
-                    let ids = names.get(target, report);
-                    acl_block(target, ids, &b, later, &mut said, report)
-                })?;
-            }
-            Err(e) => report.incomplete(unread("ACL", &e)),
+    if let Some(r) = open_list("ACL", media, acls, report) {
+        let mut list = AclList::new(r);
+        let mut said = Said::new();
+        while let Some(b) = next_usable("ACL", || list.block(), report) {
+            let ids = names.get(target, report);
+            acl_block(target, ids, &b, later, &mut said, report)?;
         }
     }
     Ok(())
 }
 
-/// Every block of a list through USE, to its end or its damage.
-fn each<B>(
+/// The list at PLACE.  `None`: there is none, or it can't be opened, which is
+/// then on the report.  WHAT is `xattr` or `ACL`.
+fn open_list(
     what: &str,
-    next: &mut dyn FnMut() -> Result<Option<B>, ListError>,
+    media: &Media,
+    place: Option<&Place>,
     report: &mut Report,
-    mut use_it: impl FnMut(B, &mut Report) -> Result<(), Stopped>,
-) -> Result<(), Stopped> {
+) -> Option<impl BufRead + use<>> {
+    // autorewritten
+    media
+        .list(place?)
+        .inspect_err(|e| report.incomplete(unread(what, e)))
+        .ok()
+}
+
+/// What BLOCK, a list's own `block`, gives next.  Damaged ones are reported and
+/// passed over.  `None` at the list's end, or where it can't be read any further.
+fn next_usable<B>(
+    what: &str,
+    mut block: impl FnMut() -> Result<Option<B>, ListError>,
+    report: &mut Report,
+) -> Option<B> {
+    // autorewritten
     loop {
-        match next() {
-            Ok(Some(b)) => use_it(b, report)?,
-            Ok(None) => return Ok(()),
-            Err(e) => {
-                let ends = matches!(e, ListError::End(_));
-                report.incomplete(e.item(what));
-                if ends {
-                    return Ok(());
-                }
-            }
+        let e = match block() {
+            Ok(b) => return b,
+            Err(e) => e,
+        };
+        let is_end = matches!(e, ListError::End(_));
+        report.incomplete(e.item(what));
+        if is_end {
+            return None;
         }
     }
 }
@@ -240,8 +245,9 @@ struct Found<'p> {
     is: Metadata,
 }
 
-/// `None`: it isn't there, which is on the report unless ASIDE.  For a path that
-/// LATER knows as missing one line is enough, and the report has it already.
+/// `None`: it isn't there or can't be looked at, which is on the report unless
+/// ASIDE.  For a path that LATER knows as missing one line is enough, and the
+/// report has it already.
 fn find<'p>(
     target: &mut Target,
     path: &'p RelPath,
@@ -249,33 +255,32 @@ fn find<'p>(
     aside: bool,
     report: &mut Report,
 ) -> Result<Option<Found<'p>>, Stopped> {
+    // autorewritten
     let found = target.parent(path).and_then(|(dir, name)| {
         let is = sys::open_path(&dir, name)?.metadata()?;
         Ok(Found { dir, name, is })
     });
-    match found {
-        Ok(f) => Ok(Some(f)),
-        Err(e) => {
-            let e = unless_fatal(target, path, "looking at it", e)?;
-            let known = e.kind() == io::ErrorKind::NotFound && later.missing.contains(path);
-            if aside || known {
-                return Ok(None);
-            }
-            let text = format!("the backup has attributes for it, but it wasn't restored: {e}");
-            if path.bytes().starts_with(b"dev/") {
-                report.note(Item::about(Code::DeviceGone, path.bytes(), text));
-            } else {
-                report.incomplete(Item::about(Code::NoSuchPath, path.bytes(), text));
-            }
-            Ok(None)
-        }
+    let e = match found {
+        Ok(found) => return Ok(Some(found)),
+        Err(e) => unless_fatal(target, path, "looking at it", e)?,
+    };
+    let known = e.kind() == io::ErrorKind::NotFound && later.missing.contains(path);
+    if aside || known {
+        return Ok(None);
     }
+    let text = format!("the backup has attributes for it, but it wasn't restored: {e}");
+    if path.bytes().starts_with(b"dev/") {
+        report.note(Item::about(Code::DeviceGone, path.bytes(), text));
+    } else {
+        report.incomplete(Item::about(Code::NoSuchPath, path.bytes(), text));
+    }
+    Ok(None)
 }
 
-/// PATH as a list has it, or an item that says why it can't be one.
+/// PATH as a list has it.  `None`: it can't be one, and an item says why.
 fn clean(path: &[u8], report: &mut Report) -> Option<RelPath> {
     RelPath::clean(path)
-        .map_err(|e| report.incomplete(Item::about(Code::BadName, no_slash(path), e)))
+        .inspect_err(|e| report.incomplete(Item::about(Code::BadName, no_slash(path), e)))
         .ok()
 }
 

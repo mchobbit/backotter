@@ -5415,9 +5415,9 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
         assert_eq!(now(), ["0\n", "old\n400000\n"]);
         assert_eq!(run(&[]), good);
         assert_eq!(now(), ["new\n0\n", "new\n400000\n"]);
-        // Ctrl-C there doesn't stop it.
+        // Ctrl-C and Ctrl-\ there don't stop it.
         new("400000");
-        assert_eq!(run(&[("CAT", "kill -INT $PPID; kill -TERM $PPID")]), good);
+        assert_eq!(run(&[("CAT", "for s in HUP INT QUIT TERM; do kill -$s $PPID; done")]), good);
         assert_eq!(now(), ["new\n400000\n", "new\n400000\n"]);
         // The flags can't be cleared (root can write a file whose mode says no, so the
         // fake holds for others alone).
@@ -5425,6 +5425,8 @@ mv "$n.new" "$n"; [ $((0$(sed '' "$n") & 0x60006)) = 0 ] && chmod 644 "$2" || ch
         let (ok, said) = run(&[("REFUSE", "noschg,nouchg,nosappnd,nouappnd")]);
         if now()[0].starts_with("old") {
             assert!(!ok && said.contains("Operation not permitted") && said.contains("sysctl kern.securelevel"), "{said}");
+            // (Nothing was cleared, so nothing is said to have been.)
+            assert!(!said.contains("This step cleared"), "{said}");
             assert_eq!(now(), ["old\n400000\n", "old\n400000\n"]);
         }
     }

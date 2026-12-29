@@ -1080,8 +1080,8 @@ no such file that it can write, though the source had one (it isn't in the
 backup, or it is a link, or its folder leads outside the restored system), `load`
 warns.  If the file has a flag that stops a write (`schg`, `uchg`, `sappnd` or
 `uappnd`; `ls -lo` shows it), `load` clears it, writes the file, and sets it
-again, also when the write failed.  If the power goes in that moment, the file
-loses the flag: running `load` again writes the file but can't know the flag, as
+again, also when the write failed.  If the power goes or the step is
+killed in that moment, the file loses the flag: running `load` again writes the file but can't know the flag, as
 the dump doesn't have it.  Then set it by hand on the restored system, for
 instance `chflags schg /etc/zfs/zpool.cache`.
 

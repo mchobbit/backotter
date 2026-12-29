@@ -726,10 +726,72 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::os::unix::fs::{symlink, DirBuilderExt as _, PermissionsExt as _};
+    use std::rc::Rc;
+
+    use super::super::stick::Stick;
+    use super::super::{Opts, Where};
     use super::*;
+    use crate::secret::Secret;
+    use crate::testkit::{fuzz_cases, Rng};
+    use crate::ui::{self, Reply, Scripted};
+
+    /// A test's own folder, 0700, removed when the test ends.
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new(test: &str) -> Dir {
+            let d = std::env::temp_dir().join(format!("bko-rescue-pending-{test}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+            Dir(d)
+        }
+
+        /// The file REL in it, its folders made.
+        fn file(&self, rel: &str, body: &str) -> PathBuf {
+            let p = self.0.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+            p
+        }
+
+        fn text(&self, rel: &str) -> String {
+            fs::read_to_string(self.0.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The names in DIR, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    /// The paths that wait under BASE.
+    fn rels(base: &Path) -> Vec<String> {
+        waiting(base).into_iter().map(|w| w.rel).collect()
+    }
+
+    fn fat(serial: &str, labels: &[&str]) -> FatId {
+        FatId { serial: serial.into(), labels: labels.iter().map(|l| l.to_string()).collect() }
+    }
+
+    fn key(dev: &str, serial: &str) -> (String, String) {
+        (dev.to_string(), serial.to_string())
+    }
+
+    // ---- A FAT file system's identity ----
 
     /// A FAT boot sector: FAT32 when FAT32 (root cluster 2), else FAT16.
-    pub fn boot(fat32: bool, serial: u32, label: &[u8; 11]) -> Vec<u8> {
+    fn boot(fat32: bool, serial: u32, label: &[u8; 11]) -> Vec<u8> {
+        // autoreviewed: original kept
         let mut b = vec![0u8; 512];
         b[11..13].copy_from_slice(&512u16.to_le_bytes());
         b[13] = 4;
@@ -753,6 +815,13 @@ mod tests {
         b
     }
 
+    /// `boot` with BYTES put AT.
+    fn boot_with(fat32: bool, at: usize, bytes: &[u8]) -> Vec<u8> {
+        let mut b = boot(fat32, 1, b"BACKOTTER  ");
+        b[at..at + bytes.len()].copy_from_slice(bytes);
+        b
+    }
+
     fn entry(name: &[u8; 11], attr: u8) -> Vec<u8> {
         let mut e = vec![0u8; 32];
         e[..11].copy_from_slice(name);
@@ -761,116 +830,1061 @@ mod tests {
     }
 
     #[test]
+    fn an_identity_matched() {
+        let id = fat("3F2A-9C71", &["OLD NAME", "BackOtter"]);
+        assert!(id.has_label("OLD NAME") && id.has_label("BACKOTTER") && id.has_label(" backotter\n"));
+        assert!(!id.has_label("BACKOTTE") && !id.has_label("BACKOTTER2") && !id.has_label(""));
+        assert!(id.is("3F2A-9C71", "BACKOTTER") && id.is(" 3f2a-9c71\n", "old name"));
+        assert!(!id.is("3F2A-9C72", "BACKOTTER"), "another serial");
+        assert!(!id.is("3F2A-9C71", "EFI"), "another label");
+        assert!(!fat("3F2A-9C71", &[]).is("3F2A-9C71", ""), "no label");
+    }
+
+    #[test]
     fn boot_sectors() {
-        let (id, at, len) = boot_sector(&boot(true, 0x3F2A_9C71, b"BACKOTTER  ")).unwrap();
-        assert_eq!(id, FatId { serial: "3F2A-9C71".into(), labels: vec!["BACKOTTER".into()] });
+        // autorewritten
         // Reserved 32 + 2 FATs of 100, cluster 2: sector 232; one cluster of 4.
-        assert_eq!((at, len), (232 * 512, 4 * 512));
-        let (id, at, len) = boot_sector(&boot(false, 0x0000_00AB, b"NO NAME    ")).unwrap();
-        assert_eq!(id, FatId { serial: "0000-00AB".into(), labels: vec![] });
-        assert_eq!((at, len), (104 * 512, 512 * 32));
-        assert!(!id.is("0000-00ab", "x") && !id.has_label("NO NAME"));
-        // Not FAT: no signature, no extended signature, a bad sector size.
+        assert_eq!(boot_sector(&boot(true, 0x3F2A_9C71, b"BACKOTTER  ")), Some((fat("3F2A-9C71", &["BACKOTTER"]), 232 * 512, 4 * 512)));
+        // Reserved 4 + 2 FATs of 50; 512 entries of 32 bytes.
+        assert_eq!(boot_sector(&boot(false, 0x0000_00AB, b"BACKOTTER  ")), Some((fat("0000-00AB", &["BACKOTTER"]), 104 * 512, 512 * 32)));
+        // Only the first 512 bytes count.
         let mut b = boot(true, 1, b"BACKOTTER  ");
-        b[511] = 0;
-        assert!(boot_sector(&b).is_none());
-        let mut b = boot(true, 1, b"BACKOTTER  ");
-        b[66] = 0;
-        assert!(boot_sector(&b).is_none());
-        let mut b = boot(false, 1, b"BACKOTTER  ");
-        b[11] = 7;
-        assert!(boot_sector(&b).is_none());
-        assert!(boot_sector(&[0u8; 100]).is_none());
+        b.extend([0xFF; 512]);
+        assert_eq!(boot_sector(&b), boot_sector(&b[..512]));
+        // A root directory that isn't in the first cluster.
+        assert_eq!(boot_sector(&boot_with(true, 44, &[5, 0, 0, 0])).unwrap().1, (232 + 3 * 4) * 512);
+    }
+
+    #[test]
+    fn a_boot_sectors_label() {
+        // autorewritten
+        let label = |l: &[u8; 11]| {
+            let ids = [true, false].map(|fat32| boot_sector(&boot(fat32, 1, l)).unwrap().0);
+            assert_eq!(ids[0], ids[1], "FAT32 and FAT16");
+            ids[0].labels.clone()
+        };
+        assert_eq!(label(b"ELEVENCHARS"), ["ELEVENCHARS"]);
+        assert_eq!(label(b" A  B      "), [" A  B"]);
+        assert_eq!(label(b"A\x1fB~\x7f\x80\xe5\0\0\0\0"), ["A?B~???????"]);
+        assert_eq!(label(b"no name    "), ["no name"]);
+        assert!(label(b"NO NAME    ").is_empty() && label(b"           ").is_empty());
+        // The signature 0x28: a serial, and no label whatever is there.
+        for (fat32, at) in [(true, 66), (false, 38)] {
+            assert_eq!(boot_sector(&boot_with(fat32, at, &[0x28])).unwrap().0, fat("0000-0001", &[]));
+        }
+    }
+
+    #[test]
+    fn not_a_fat_boot_sector() {
+        // autorewritten
+        let none = |fat32: bool, at: usize, bytes: &[u8], what: &str| assert_eq!(boot_sector(&boot_with(fat32, at, bytes)), None, "FAT32 {fat32}: {what}");
+        for fat32 in [true, false] {
+            none(fat32, 510, &[0x54], "the end mark's first byte");
+            none(fat32, 511, &[0], "the end mark's second byte");
+            for size in [0u16, 7, 256, 513, 1536, 8192, 0x8000] {
+                none(fat32, 11, &size.to_le_bytes(), "the sector size");
+            }
+            for sectors in [0, 3, 129, 255] {
+                none(fat32, 13, &[sectors], "sectors in a cluster");
+            }
+            none(fat32, 14, &[0, 0], "nothing reserved");
+            none(fat32, 16, &[0], "no FAT");
+            for sig in [0, 0x27, 0x2A, 0xFF] {
+                none(fat32, if fat32 { 66 } else { 38 }, &[sig], "no extended signature");
+            }
+        }
+        none(true, 36, &[0; 4], "a FAT of no sector");
+        for cluster in [0, 1] {
+            none(true, 44, &[cluster, 0, 0, 0], "a root cluster before the first");
+        }
+        assert_eq!(boot_sector(&[]), None);
+        assert_eq!(boot_sector(&boot(true, 1, b"BACKOTTER  ")[..511]), None);
+    }
+
+    #[test]
+    fn where_the_root_directory_is() {
+        // autorewritten
+        let root = |b: &[u8]| boot_sector(b).map(|(_, at, len)| (at, len)).unwrap();
+        for size in [512u16, 1024, 2048, 4096] {
+            let bytes = u64::from(size);
+            assert_eq!(root(&boot_with(true, 11, &size.to_le_bytes())), (232 * bytes, 4 * bytes));
+            assert_eq!(root(&boot_with(false, 11, &size.to_le_bytes())), (104 * bytes, 512 * 32));
+        }
+        for sectors in [1u8, 2, 8, 64, 128] {
+            assert_eq!(root(&boot_with(true, 13, &[sectors])), (232 * 512, u64::from(sectors) * 512));
+        }
+        // At most 64 KiB of it.
+        for (entries, len) in [(0u16, 0), (1, 32), (2047, 2047 * 32), (2048, 65536), (2049, 65536), (0xFFFF, 65536)] {
+            assert_eq!(root(&boot_with(false, 17, &entries.to_le_bytes())), (104 * 512, len));
+        }
+        // The largest numbers a damaged sector can hold.
+        let mut b = boot_with(true, 11, &[0x00, 0x10, 128, 0xFF, 0xFF, 0xFF]);
+        b[36..40].fill(0xFF);
+        b[44..48].fill(0xFF);
+        let max = u64::from(u32::MAX);
+        assert_eq!(root(&b), ((0xFFFF + 255 * max + (max - 2) * 128) * 4096, 65536));
+    }
+
+    #[test]
+    fn damaged_sectors_and_directories_are_read_without_a_panic() {
+        // autorewritten
+        let mut rng = Rng::new(0x3F2A_9C71);
+        for i in 0..fuzz_cases(2000) {
+            let mut b: Vec<u8> = (0..512).map(|_| rng.next_u64() as u8).collect();
+            dir_label(&b[..rng.below(513) as usize]);
+            // Half of them get as far as the numbers.
+            if i % 2 == 0 {
+                b[11..13].copy_from_slice(&4096u16.to_le_bytes());
+                b[13] = 1 << rng.below(8);
+                b[22..24].fill(0);
+            }
+            b[510..].copy_from_slice(&[0x55, 0xAA]);
+            b[66] = 0x29;
+            assert!(boot_sector(&b).is_none_or(|(id, _, len)| id.serial.len() == 9 && len <= 65536));
+        }
     }
 
     #[test]
     fn the_root_directorys_label() {
+        // autorewritten
         let mut d = entry(b"OLDLABEL   ", 0x08);
         d[0] = 0xE5; // deleted
         d.extend(entry(b"A\0B\0C\0D\0E\0F", 0x0F)); // a long name's
+        d.extend(entry(b"FILE    TXT", 0x20));
+        d.extend(entry(b"FOLDER     ", 0x18));
         d.extend(entry(b"BACKOTTER  ", 0x08));
         d.extend(entry(b"LATER      ", 0x08));
         assert_eq!(dir_label(&d).as_deref(), Some("BACKOTTER"));
+        // Nothing after the end mark counts.
         let mut e = entry(b"FILE    TXT", 0x20);
         e.extend(vec![0u8; 32]);
         e.extend(entry(b"AFTER END  ", 0x08));
         assert_eq!(dir_label(&e), None);
+        // Other attributes beside the label's; a first byte 0x05.
+        assert_eq!(dir_label(&entry(b"ARCHIVED   ", 0x28)).as_deref(), Some("ARCHIVED"));
+        assert_eq!(dir_label(&entry(b"\x05TTER      ", 0x08)).as_deref(), Some("?TTER"));
+        // The first label is the one, though it says nothing.
+        for blank in [b"NO NAME    ", b"           "] {
+            let e = [entry(blank, 0x08), entry(b"LATER      ", 0x08)].concat();
+            assert_eq!(dir_label(&e), None);
+        }
+        // A piece of an entry is none.
+        assert_eq!(dir_label(&entry(b"BACKOTTER  ", 0x08)[..31]), None);
+        assert_eq!(dir_label(&[]), None);
     }
 
     #[test]
     fn read_off_a_device() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-fat-{}", std::process::id()));
-        let mut img = boot(false, 0x1234_ABCD, b"NO NAME    ");
-        img.resize(104 * 512, 0);
-        img.extend(entry(b"BACKOTTER  ", 0x08));
-        fs::write(&d, &img).unwrap();
-        let id = read_fat_id(&d);
-        let _ = fs::remove_file(&d);
-        assert_eq!(id, Some(FatId { serial: "1234-ABCD".into(), labels: vec!["BACKOTTER".into()] }));
-        assert!(id.unwrap().is("1234-abcd", "backotter"));
+        // autorewritten
+        let d = Dir::new("fat");
+        // A device of the boot sector B, and the root directory ROOT AT.
+        let read = |b: Vec<u8>, at: usize, root: &[u8]| {
+            let mut img = b;
+            img.resize(at, 0);
+            img.extend(root);
+            let dev = d.0.join("dev");
+            fs::write(&dev, &img).unwrap();
+            read_fat_id(&dev)
+        };
+        let root = |name: &[u8; 11]| entry(name, 0x08);
+        assert_eq!(read(boot(false, 0x1234_ABCD, b"NO NAME    "), 104 * 512, &root(b"BACKOTTER  ")), Some(fat("1234-ABCD", &["BACKOTTER"])));
+        assert_eq!(read(boot(true, 0x1234_ABCD, b"NO NAME    "), 232 * 512, &root(b"BACKOTTER  ")), Some(fat("1234-ABCD", &["BACKOTTER"])));
+        // Renamed in one place: both labels, the boot sector's first.
+        assert_eq!(read(boot(true, 1, b"BACKOTTER  "), 232 * 512, &root(b"MY STICK   ")), Some(fat("0000-0001", &["BACKOTTER", "MY STICK"])));
+        // The same in both, case aside, is one, a leading space or not.
+        assert_eq!(read(boot(true, 1, b"BACKOTTER  "), 232 * 512, &root(b"backotter  ")), Some(fat("0000-0001", &["BACKOTTER"])));
+        assert_eq!(read(boot(true, 1, b" TOOLS     "), 232 * 512, &root(b" tools     ")), Some(fat("0000-0001", &[" TOOLS"])));
+        // Its first cluster (4 sectors) is read, no more.
+        let far = |n: usize| [entry(b"FILE    TXT", 0x20).repeat(n), root(b"MY STICK   ")].concat();
+        assert_eq!(read(boot(true, 1, b"BACKOTTER  "), 232 * 512, &far(63)).unwrap().labels, ["BACKOTTER", "MY STICK"]);
+        assert_eq!(read(boot(true, 1, b"BACKOTTER  "), 232 * 512, &far(64)).unwrap().labels, ["BACKOTTER"]);
+        // No root directory there: what the boot sector says.
+        assert_eq!(read(boot(true, 1, b"BACKOTTER  "), 512, &[]), Some(fat("0000-0001", &["BACKOTTER"])));
+        assert_eq!(read(boot_with(false, 17, &[0, 0]), 104 * 512, &root(b"MY STICK   ")), Some(fat("0000-0001", &["BACKOTTER"])));
+        // Not FAT, too short, not there, not a file.
+        assert_eq!(read(vec![0; 512], 512, &[]), None);
+        assert_eq!(read(boot(true, 1, b"BACKOTTER  ")[..511].to_vec(), 511, &[]), None);
+        assert_eq!(read_fat_id(&d.0.join("none")), None);
+        assert_eq!(read_fat_id(&d.0), None);
     }
 
     #[test]
     fn partitions_from_sys_block() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-sysblock-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        for p in ["sda/sda1", "sda/sda3", "nvme0n1/nvme0n1p2", "loop0/holders"] {
-            fs::create_dir_all(d.join(p)).unwrap();
+        // autorewritten
+        let d = Dir::new("sysblock");
+        for p in ["sda/sda3", "sda/sda1", "nvme0n1/nvme0n1p2", "sdb/.sdb1", "sdb/sd b2", "sdb/sdb\u{e9}"] {
+            d.file(&format!("{p}/partition"), "1\n");
         }
-        for p in ["sda/sda1", "sda/sda3", "nvme0n1/nvme0n1p2"] {
-            fs::write(d.join(p).join("partition"), "1\n").unwrap();
+        fs::create_dir_all(d.0.join("loop0/holders")).unwrap();
+        fs::create_dir_all(d.0.join("sdc/sdc1/partition")).unwrap();
+        d.file("a-file", "");
+        assert_eq!(partitions_in(&d.0), ["/dev/nvme0n1p2", "/dev/sda1", "/dev/sda3"].map(PathBuf::from));
+        assert!(partitions_in(&d.0.join("none")).is_empty());
+        // As in /sys, where each disk is a link; a name of 64 bytes, not 65.
+        let (fits, long) = ("p".repeat(64), "q".repeat(65));
+        d.file(&format!("devices/sdd/{fits}/partition"), "1\n");
+        d.file(&format!("devices/sdd/{long}/partition"), "1\n");
+        fs::create_dir(d.0.join("block")).unwrap();
+        symlink("../devices/sdd", d.0.join("block/sdd")).unwrap();
+        assert_eq!(partitions_in(&d.0.join("block")), [Path::new("/dev").join(fits)]);
+    }
+
+    #[test]
+    fn at_most_256_partitions() {
+        let d = Dir::new("sysblock-many");
+        for i in 0..300 {
+            d.file(&format!("sd{}/p{i:03}/partition", i % 3), "1\n");
         }
-        let v = partitions_in(&d);
-        let _ = fs::remove_dir_all(&d);
-        assert_eq!(v, ["/dev/nvme0n1p2", "/dev/sda1", "/dev/sda3"].map(PathBuf::from));
+        let v = partitions_in(&d.0);
+        assert_eq!(v, (0..256).map(|i| PathBuf::from(format!("/dev/p{i:03}"))).collect::<Vec<_>>());
+    }
+
+    // ---- The files that wait, and one written to the stick ----
+
+    #[test]
+    fn what_waits() {
+        // autorewritten
+        let d = Dir::new("waiting");
+        let report = d.file("backotter/reports/bko-report-20261123-142630.txt", "r");
+        d.file("backotter/machines/0b7e/restore-logs/20261123T142630Z.log.gz", "l");
+        d.file("backotter/reports/.hidden", "h");
+        d.file("backotter/reports/odd name", "o");
+        d.file("backotter/.hidden/x", "x");
+        d.file("elsewhere/x", "x");
+        symlink("/etc/passwd", d.0.join("backotter/reports/link")).unwrap();
+        symlink(d.0.join("elsewhere"), d.0.join("backotter/folder-link")).unwrap();
+        let v = waiting(&d.0);
+        assert_eq!(rels(&d.0), ["backotter/machines/0b7e/restore-logs/20261123T142630Z.log.gz", "backotter/reports/bko-report-20261123-142630.txt"]);
+        assert_eq!(v[1].path, report);
+        assert!(waiting(&d.0.join("none")).is_empty() && waiting(&d.0.join("elsewhere")).is_empty());
+        // `backotter` itself a link, or a file.
+        symlink(d.0.join("backotter"), d.0.join("elsewhere/backotter")).unwrap();
+        assert!(waiting(&d.0.join("elsewhere")).is_empty());
+        d.file("a-file/backotter", "x");
+        assert!(waiting(&d.0.join("a-file")).is_empty());
+    }
+
+    #[test]
+    fn what_waits_is_sorted_folder_by_folder() {
+        let d = Dir::new("waiting-order");
+        for f in ["b", "a-b", "a/z", "a/B", "Z"] {
+            d.file(&format!("backotter/{f}"), "x");
+        }
+        assert_eq!(rels(&d.0), ["Z", "a/B", "a/z", "a-b", "b"].map(|f| format!("backotter/{f}")));
+    }
+
+    #[test]
+    fn the_limits_of_what_waits() {
+        // autorewritten
+        // `backotter` and seven folders in it, not eight.
+        let d = Dir::new("waiting-limits");
+        d.file("deep/backotter/2/3/4/5/6/7/8/in", "x");
+        d.file("deep/backotter/2/3/4/5/6/7/8/9/out", "x");
+        assert_eq!(rels(&d.0.join("deep")), ["backotter/2/3/4/5/6/7/8/in"]);
+        // Names of 128 bytes, not 129.
+        let (fits, long) = ("n".repeat(128), "o".repeat(129));
+        d.file(&format!("names/backotter/{fits}"), "x");
+        d.file(&format!("names/backotter/{long}"), "x");
+        assert_eq!(rels(&d.0.join("names")), [format!("backotter/{fits}")]);
+        // Files of REPORT_MAX bytes, no more (holes: nothing is written).
+        for (name, len) in [("fits", REPORT_MAX), ("over", REPORT_MAX + 1)] {
+            let p = d.file(&format!("sizes/backotter/{name}"), "");
+            fs::File::options().write(true).open(p).unwrap().set_len(len).unwrap();
+        }
+        assert_eq!(rels(&d.0.join("sizes")), ["backotter/fits"]);
+        // The first WAITING_MAX files, over all folders.
+        for i in 0..40 {
+            d.file(&format!("many/backotter/a/{i:02}"), "x");
+            d.file(&format!("many/backotter/b/{i:02}"), "x");
+        }
+        let v = rels(&d.0.join("many"));
+        assert_eq!((v.len(), v[WAITING_MAX - 1].as_str()), (64, "backotter/b/23"));
     }
 
     #[test]
     fn names_with_a_suffix() {
-        assert_eq!(suffixed("bko-report-20261123-142630.txt", 1), "bko-report-20261123-142630-1.txt");
-        assert_eq!(suffixed("20261123T142630Z.log.gz", 2), "20261123T142630Z-2.log.gz");
-        assert_eq!(suffixed("plain", 3), "plain-3");
-        let d = std::env::temp_dir().join(format!("bko-rescue-free-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        assert_eq!(free_name(&d, "a.txt").as_deref(), Some("a.txt"));
-        fs::write(d.join("a.txt"), "x").unwrap();
-        fs::write(d.join("a-1.txt"), "x").unwrap();
-        assert_eq!(free_name(&d, "a.txt").as_deref(), Some("a-2.txt"));
-        // put: the new file beside the old, which is kept; no temporary left.
-        let src = d.join("src");
-        fs::write(&src, "new").unwrap();
-        assert_eq!(put(&src, &d.join("x/y"), "a.txt").unwrap(), "a.txt");
-        assert_eq!(put(&src, &d, "a.txt").unwrap(), "a-2.txt");
-        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "x");
-        assert_eq!(fs::read_to_string(d.join("a-2.txt")).unwrap(), "new");
-        assert!(!fs::read_dir(&d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with('.')));
-        let _ = fs::remove_dir_all(&d);
+        // autorewritten
+        for (name, n, want) in [
+            ("bko-report-20261123-142630.txt", 1, "bko-report-20261123-142630-1.txt"),
+            ("20261123T142630Z.log.gz", 2, "20261123T142630Z-2.log.gz"),
+            ("plain", 3, "plain-3"),
+            (".hidden", 1, ".hidden-1"),
+            (".hidden.txt", 1, ".hidden-1.txt"),
+            ("..x", 1, ".-1.x"),
+            ("end.", 99, "end-99."),
+            ("\u{e9}\u{e9}.txt", 1, "\u{e9}\u{e9}-1.txt"),
+            ("", 1, "-1"),
+        ] {
+            assert_eq!(suffixed(name, n), want);
+        }
     }
+
+    #[test]
+    fn a_free_name() {
+        // autorewritten
+        let d = Dir::new("free");
+        assert_eq!(free_name(&d.0, "a.txt").as_deref(), Some("a.txt"));
+        assert_eq!(free_name(&d.0.join("none"), "a.txt").as_deref(), Some("a.txt"));
+        d.file("a.txt", "x");
+        d.file("a-2.txt", "x");
+        assert_eq!(free_name(&d.0, "a.txt").as_deref(), Some("a-1.txt"));
+        // A folder takes a name, and a link that leads nowhere.
+        fs::create_dir(d.0.join("a-1.txt")).unwrap();
+        symlink("nowhere", d.0.join("a-3.txt")).unwrap();
+        assert_eq!(free_name(&d.0, "a.txt").as_deref(), Some("a-4.txt"));
+        // SUFFIX_MAX is the last one tried.
+        for n in 4..SUFFIX_MAX {
+            d.file(&suffixed("a.txt", n), "x");
+        }
+        assert_eq!(free_name(&d.0, "a.txt").as_deref(), Some("a-99.txt"));
+        d.file("a-99.txt", "x");
+        assert_eq!(free_name(&d.0, "a.txt"), None);
+    }
+
+    #[test]
+    fn a_file_put_on_the_stick() {
+        // autorewritten
+        let d = Dir::new("put");
+        let src = d.file("src", "new");
+        // Into folders made for it, 0600, nothing else beside it.
+        let dir = d.0.join("x/y");
+        assert_eq!(put(&src, &dir, "a.txt").unwrap(), "a.txt");
+        assert_eq!(d.text("x/y/a.txt"), "new");
+        assert_eq!(fs::metadata(dir.join("a.txt")).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert_eq!(names(&dir), ["a.txt"]);
+        // Beside files of its name, which are kept, as the source is.
+        fs::write(&src, "newer").unwrap();
+        assert_eq!(put(&src, &dir, "a.txt").unwrap(), "a-1.txt");
+        symlink("nowhere", dir.join("a-2.txt")).unwrap();
+        assert_eq!(put(&src, &dir, "a.txt").unwrap(), "a-3.txt");
+        assert_eq!(["a.txt", "a-1.txt", "a-3.txt"].map(|n| d.text(&format!("x/y/{n}"))), ["new", "newer", "newer"]);
+        assert_eq!(names(&dir), ["a-1.txt", "a-2.txt", "a-3.txt", "a.txt"]);
+        assert_eq!(d.text("src"), "newer");
+    }
+
+    #[test]
+    fn a_temporary_file_left_by_another_is_kept() {
+        // autorewritten
+        let d = Dir::new("put-tmp");
+        let src = d.file("src", "new");
+        d.file("to/.a.txt.tmp", "left");
+        d.file("to/.a.txt.tmp-1", "left");
+        assert_eq!(put(&src, &d.0.join("to"), "a.txt").unwrap(), "a.txt");
+        assert_eq!(names(&d.0.join("to")), [".a.txt.tmp", ".a.txt.tmp-1", "a.txt"]);
+        assert_eq!((d.text("to/.a.txt.tmp"), d.text("to/.a.txt.tmp-1")), ("left".into(), "left".into()));
+        // `.b.tmp-99` is the last one tried; with none free nothing is written.
+        d.file("to/.b.tmp", "left");
+        for n in 1..SUFFIX_MAX {
+            d.file(&format!("to/.b.tmp-{n}"), "left");
+        }
+        assert_eq!(put(&src, &d.0.join("to"), "b").unwrap(), "b");
+        fs::remove_file(d.0.join("to/b")).unwrap();
+        d.file("to/.b.tmp-99", "left");
+        assert_eq!(put(&src, &d.0.join("to"), "b").unwrap_err().to_string(), "no temporary name is free");
+        assert!(!d.0.join("to/b").exists());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_put() {
+        // autorewritten
+        let d = Dir::new("put-fails");
+        let to = d.0.join("to");
+        // Not there, or over REPORT_MAX (grown since it was listed): the
+        // folder isn't made.
+        assert_eq!(put(&d.0.join("none"), &to, "a").unwrap_err().kind(), io::ErrorKind::NotFound);
+        let big = d.file("big", "");
+        fs::File::options().write(true).open(&big).unwrap().set_len(REPORT_MAX + 1).unwrap();
+        assert_eq!(put(&big, &to, "a").unwrap_err().to_string(), "over the size the stick takes for one file");
+        assert!(!to.exists());
+        // One of REPORT_MAX gets past that, to a folder that can't be made.
+        fs::File::options().write(true).open(&big).unwrap().set_len(REPORT_MAX).unwrap();
+        assert_eq!(put(&big, &big.join("to"), "a").unwrap_err().kind(), io::ErrorKind::NotADirectory);
+        // Every name taken.
+        let src = d.file("src", "new");
+        d.file("to/a", "x");
+        for n in 1..=SUFFIX_MAX {
+            d.file(&format!("to/a-{n}"), "x");
+        }
+        assert_eq!(put(&src, &to, "a").unwrap_err().to_string(), "every free name is taken");
+        assert_eq!(names(&to).len(), 100);
+        // A file where its folder goes.
+        assert!(put(&src, &src, "a").is_err());
+        assert_eq!(d.text("src"), "new");
+    }
+
+    #[test]
+    fn empty_folders_pruned() {
+        // autorewritten
+        let d = Dir::new("prune");
+        fs::create_dir_all(d.0.join("top/a/b/c")).unwrap();
+        fs::create_dir_all(d.0.join("top/d/empty")).unwrap();
+        fs::create_dir_all(d.0.join("linked/empty")).unwrap();
+        let kept = d.file("top/d/kept", "x");
+        symlink(d.0.join("linked"), d.0.join("top/link")).unwrap();
+        prune_empty(&d.0.join("top"));
+        assert_eq!(names(&d.0.join("top")), ["d", "link"]);
+        assert_eq!(names(&d.0.join("top/d")), ["kept"]);
+        assert!(d.0.join("linked/empty").is_dir(), "no link followed");
+        // Emptied: the top goes too, and what holds it stays.
+        fs::remove_file(kept).unwrap();
+        fs::remove_file(d.0.join("top/link")).unwrap();
+        prune_empty(&d.0.join("top"));
+        assert_eq!(names(&d.0), ["linked"]);
+        prune_empty(&d.0.join("top"));
+    }
+
+    // ---- The stick looked for, and the save ----
 
     #[test]
     fn a_lock_in_proc_locks() {
         let l = b"1: FLOCK  ADVISORY  WRITE 812 00:1a:4711 0 EOF\n2: POSIX  ADVISORY  WRITE 90 08:02:123 0 EOF\n";
         assert!(lock_held(l, 4711) && lock_held(l, 123));
-        assert!(!lock_held(l, 471) && !lock_held(l, 12) && !lock_held(b"", 4711));
+        assert!(!lock_held(l, 471) && !lock_held(l, 711) && !lock_held(l, 12) && !lock_held(l, 812));
+        assert!(!lock_held(b"", 4711) && !lock_held(b"00:1a:4711\n", 4711));
+        assert!(lock_held(b"\xFF\xFE\n1: FLOCK  ADVISORY  WRITE 812 00:1a:4711 0 EOF", 4711), "not UTF-8 elsewhere");
     }
 
     #[test]
-    fn what_waits() {
-        let d = std::env::temp_dir().join(format!("bko-rescue-waiting-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(d.join("backotter/reports")).unwrap();
-        fs::create_dir_all(d.join("backotter/machines/0b7e/restore-logs")).unwrap();
-        fs::create_dir_all(d.join("elsewhere")).unwrap();
-        fs::write(d.join("backotter/reports/bko-report-20261123-142630.txt"), "r").unwrap();
-        fs::write(d.join("backotter/machines/0b7e/restore-logs/20261123T142630Z.log.gz"), "l").unwrap();
-        fs::write(d.join("backotter/reports/.hidden"), "h").unwrap();
-        fs::write(d.join("backotter/reports/odd name"), "o").unwrap();
-        fs::write(d.join("elsewhere/x"), "x").unwrap();
-        std::os::unix::fs::symlink("/etc/passwd", d.join("backotter/reports/link")).unwrap();
-        let v: Vec<String> = waiting(&d).into_iter().map(|w| w.rel).collect();
-        let _ = fs::remove_dir_all(&d);
-        assert_eq!(v, ["backotter/machines/0b7e/restore-logs/20261123T142630Z.log.gz", "backotter/reports/bko-report-20261123-142630.txt"]);
-        assert!(waiting(&d).is_empty());
+    fn all_saved_or_not() {
+        let all = Saved { saved: vec!["backotter/a".into()], ..Saved::default() };
+        assert!(all.all());
+        assert!(!Saved::default().all(), "nothing saved");
+        assert!(!Saved { failed: vec![key("backotter/b", "why")], ..all.clone() }.all());
+        assert!(!Saved { mount: Some("why".into()), ..all.clone() }.all());
+        assert!(!Saved { unmount: Some("why".into()), ..all.clone() }.all());
+        assert!(!Saved { refused: Some("why".into()), ..all }.all());
+    }
+
+    #[test]
+    fn what_has_been_plugged_in() {
+        let look = Look { want: Some(key("3f2a-9c71", "BACKOTTER")), same: vec!["/dev/sdd3".into(), "/dev/sde3".into()], other: vec![key("/dev/sdf3", "aaaa-bbbb")] };
+        assert_eq!(look.present(), [key("/dev/sdd3", "3F2A-9C71"), key("/dev/sde3", "3F2A-9C71"), key("/dev/sdf3", "aaaa-bbbb")]);
+        assert!(Look::default().present().is_empty());
+    }
+
+    /// What the fake system has, and what was done with it.
+    #[derive(Default)]
+    struct Seen {
+        now: i64,
+        source: Option<Vec<u8>>,
+        parts: Vec<(&'static str, FatId)>,
+        /// The partitions once the mount is made: a stick swapped then.
+        parts_on_mount: Option<Vec<(&'static str, FatId)>>,
+        /// The program that fails (`mount`, `umount`).
+        fails: &'static str,
+        /// Each command run, MNT for the mount point; umount's with how
+        /// many files still wait.
+        ran: Vec<String>,
+        /// How many times the partitions were listed.
+        looks: usize,
+    }
+
+    /// A system with a stick: BASE's `stick` folder, moved into the mount
+    /// point while it is mounted.
+    struct Fake {
+        base: PathBuf,
+        seen: Rc<RefCell<Seen>>,
+    }
+
+    struct Ended(sys::Output);
+
+    impl sys::Job for Ended {
+        fn poll(&mut self) -> Option<sys::Output> {
+            Some(self.0.clone())
+        }
+        fn kill(&mut self) {}
+    }
+
+    impl sys::Sys for Fake {
+        fn start(&mut self, c: sys::Cmd) -> Box<dyn sys::Job> {
+            // autorewritten
+            let mut seen = self.seen.borrow_mut();
+            let prog = c.prog.file_name().unwrap().to_str().unwrap().to_string();
+            let mnt = PathBuf::from(c.args.last().unwrap());
+            let mut line = c.line().replace(mnt.to_str().unwrap(), "MNT");
+            if prog == "umount" {
+                line += &format!(", {} waiting", waiting(&self.pending_base()).len());
+            }
+            seen.ran.push(line);
+            if seen.fails == prog {
+                return Box::new(Ended(sys::Output { code: Some(32), stderr: format!("{prog}: it is so.\nmore\n").into_bytes(), ..sys::Output::default() }));
+            }
+            let (on, off) = (mnt.join("backotter"), self.base.join("stick/backotter"));
+            if prog == "mount" {
+                let _ = fs::rename(off, on);
+                if let Some(parts) = seen.parts_on_mount.take() {
+                    seen.parts = parts;
+                }
+            } else {
+                let _ = fs::rename(on, off);
+            }
+            Box::new(Ended(sys::Output { code: Some(0), ..sys::Output::default() }))
+        }
+        fn now(&self) -> i64 {
+            self.seen.borrow().now
+        }
+        fn read(&self, path: &Path, max: usize) -> Option<Vec<u8>> {
+            // Read only where the machine that runs the tests has a stick's
+            // lock file: no lock is held here.
+            if path == Path::new("/proc/locks") {
+                return None;
+            }
+            let source = self.seen.borrow().source.clone();
+            source.filter(|b| path == Path::new(sys::RAM_COPY_SOURCE) && b.len() <= max)
+        }
+        fn which(&self, name: &str) -> Option<PathBuf> {
+            Some(Path::new("/bin").join(name))
+        }
+        fn run_base(&self) -> PathBuf {
+            self.base.clone()
+        }
+        fn pending_base(&self) -> PathBuf {
+            self.base.join("pending")
+        }
+        fn partitions(&self) -> Vec<PathBuf> {
+            let mut seen = self.seen.borrow_mut();
+            seen.looks += 1;
+            seen.parts.iter().map(|(dev, _)| PathBuf::from(dev)).collect()
+        }
+        fn fat_id(&self, dev: &Path) -> Option<FatId> {
+            // A FAT without a serial stands for a partition that isn't FAT.
+            self.seen.borrow().parts.iter().find(|(d, id)| dev == Path::new(d) && !id.serial.is_empty()).map(|(_, id)| id.clone())
+        }
+        fn sleep_ms(&mut self, _: u64) {}
+        fn start_load(&mut self, _: sys::Cmd, _: sys::How, _: &Path, _: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
+            unreachable!()
+        }
+        fn attach(&mut self, _: Option<u32>, _: &Path, _: &Path, _: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+            unreachable!()
+        }
+        fn alive(&self, _: u32) -> bool {
+            unreachable!()
+        }
+        fn proc_start(&self, _: u32) -> Option<String> {
+            unreachable!()
+        }
+        fn exists(&self, _: &Path) -> bool {
+            unreachable!()
+        }
+        fn shell(&mut self) {
+            unreachable!()
+        }
+        fn read_tail(&self, _: &Path, _: usize) -> Option<Vec<u8>> {
+            unreachable!()
+        }
+        fn ports(&self) -> Option<Vec<sys::Port>> {
+            unreachable!()
+        }
+        fn reachable(&mut self, _: &str, _: u16, _: u64) -> bool {
+            unreachable!()
+        }
+        fn room(&self, _: &Path) -> Option<(u64, u64)> {
+            unreachable!()
+        }
+    }
+
+    /// The app on the fake system (its session wiped before its folder).
+    struct T {
+        app: App,
+        seen: Rc<RefCell<Seen>>,
+        dir: Dir,
+    }
+
+    const SOURCE: &str = r#"{"fat_serial": "3f2a-9c71", "label": "BACKOTTER"}"#;
+    const LOG: &str = "backotter/logs/20261123T142630Z.log.gz";
+    const REPORT: &str = "backotter/reports/bko-report-20261123-142630.txt";
+    const NOW: i64 = 1_000_000;
+
+    /// Started from the stick 3F2A-9C71, a log and a report waiting for
+    /// it, and PARTS plugged in.
+    fn app_on(test: &str, os: Os, dry_run: bool, parts: &[(&'static str, FatId)]) -> T {
+        // autorewritten
+        let dir = Dir::new(test);
+        dir.file(&format!("pending/{LOG}"), "the log");
+        dir.file(&format!("pending/{REPORT}"), "the report");
+        fs::create_dir(dir.0.join("stick")).unwrap();
+        let seen = Rc::new(RefCell::new(Seen { now: NOW, source: Some(SOURCE.into()), parts: parts.to_vec(), ..Seen::default() }));
+        let fake = Fake { base: dir.0.clone(), seen: seen.clone() };
+        let session = sys::Session::new(&dir.0).unwrap();
+        let app = App::new(Box::new(fake), session, Opts { holt: None, rustic: "rustic-bko".into(), dry_run }, Where { os, ssh: false, serial: false });
+        T { app, seen, dir }
+    }
+
+    fn app(test: &str, parts: &[(&'static str, FatId)]) -> T {
+        app_on(test, Os::Linux, false, parts)
+    }
+
+    fn ours() -> FatId {
+        fat("3F2A-9C71", &["BACKOTTER"])
+    }
+
+    fn another() -> FatId {
+        fat("1111-2222", &["BACKOTTER"])
+    }
+
+    impl T {
+        fn pending(&self) -> PathBuf {
+            self.dir.0.join("pending")
+        }
+
+        /// The pending folder, as the texts name it.
+        fn at(&self) -> String {
+            self.pending().display().to_string()
+        }
+
+        fn waits(&self) -> Vec<String> {
+            rels(&self.pending())
+        }
+
+        fn ran(&self) -> Vec<String> {
+            std::mem::take(&mut self.seen.borrow_mut().ran)
+        }
+
+        fn mount_point(&self) -> PathBuf {
+            self.app.session.path("pending-mnt")
+        }
+
+        /// A look CHECK_EVERY_S after the last, the screens answered with
+        /// REPLIES: where to, and the screens.
+        fn back(&mut self, replies: impl IntoIterator<Item = Reply>) -> (Option<Go>, Vec<(String, String)>) {
+            self.seen.borrow_mut().now += CHECK_EVERY_S;
+            let mut ui = Screens::new(replies);
+            let go = self.app.stick_back(&mut ui);
+            assert!(ui.script.replies.is_empty(), "replies left: {:?}", ui.script.replies);
+            (go, ui.shown)
+        }
+
+        /// The offer taken, the program FAILS failing, MEANWHILE done while
+        /// the question is up: the result's text, titled as not all saved.
+        fn not_all_saved(&mut self, fails: &'static str, meanwhile: impl FnMut() + 'static) -> String {
+            self.seen.borrow_mut().fails = fails;
+            let mut ui = Screens { meanwhile: Box::new(meanwhile), ..Screens::new([Reply::Yes, Reply::Ok]) };
+            assert_eq!(self.app.stick_back(&mut ui), None);
+            let (title, text) = ui.shown.pop().unwrap();
+            assert_eq!(title, s::PENDING_NOT_SAVED_TITLE);
+            text
+        }
+
+        /// What is said of an unmount that failed.
+        fn still_mounted(&self) -> String {
+            s::pending_unmount_failed("umount: it is so.", &self.at())
+        }
+    }
+
+    /// The scripted Ui, with each screen's title and text kept.
+    struct Screens {
+        script: Scripted,
+        shown: Vec<(String, String)>,
+        /// Done while a question is up.
+        meanwhile: Box<dyn FnMut()>,
+    }
+
+    impl Screens {
+        fn new(replies: impl IntoIterator<Item = Reply>) -> Screens {
+            Screens { script: Scripted::new(replies), shown: Vec::new(), meanwhile: Box::new(|| ()) }
+        }
+    }
+
+    impl Ui for Screens {
+        fn yes_no(&mut self, d: &Question) -> Answer<bool> {
+            assert_eq!(d.chrome.screen.as_str(), s::SCR_STICK);
+            self.shown.push((d.chrome.title.as_str().into(), format!("{}\n< {} > < {} >", d.text.as_str(), d.yes.as_str(), d.no.as_str())));
+            (self.meanwhile)();
+            self.script.yes_no(d)
+        }
+        fn message(&mut self, d: &Message) -> Answer<()> {
+            assert_eq!(d.chrome.screen.as_str(), s::SCR_STICK);
+            self.shown.push((d.chrome.title.as_str().into(), d.text.as_str().into()));
+            self.script.message(d)
+        }
+        fn menu(&mut self, _: &ui::Menu) -> Answer<usize> {
+            unreachable!()
+        }
+        fn radio(&mut self, _: &ui::Radio) -> Answer<usize> {
+            unreachable!()
+        }
+        fn input(&mut self, _: &ui::Input) -> Answer<String> {
+            unreachable!()
+        }
+        fn password(&mut self, _: &ui::Password) -> Answer<Secret> {
+            unreachable!()
+        }
+        fn view(&mut self, _: &ui::TextView) -> Answer<()> {
+            unreachable!()
+        }
+        fn progress(&mut self, _: &ui::Progress, _: &mut dyn FnMut() -> ui::Tick) -> Answer<()> {
+            unreachable!()
+        }
+        fn words(&mut self, _: &ui::Words) -> Answer<Secret> {
+            unreachable!()
+        }
+    }
+
+    fn screen(title: &str, text: String) -> (String, String) {
+        (title.to_string(), text)
+    }
+
+    #[test]
+    fn the_stick_among_the_partitions() {
+        let efi = fat("3F2A-9C71", &["EFI"]);
+        let t = app("look", &[("/dev/sda1", efi), ("/dev/sda2", fat("", &["BACKOTTER"])), ("/dev/sdc3", another()), ("/dev/sdd3", fat("3f2a-9C71", &["OLD", "backotter"]))]);
+        let look = t.app.look_for_stick();
+        assert_eq!(look, Look { want: Some(key("3f2a-9c71", "BACKOTTER")), same: vec!["/dev/sdd3".into()], other: vec![key("/dev/sdc3", "1111-2222")] });
+        assert!(t.ran().is_empty(), "nothing mounted to look");
+    }
+
+    #[test]
+    fn which_stick_it_is() {
+        // autorewritten
+        let mut t = app("which", &[("/dev/sdd3", ours())]);
+        let at_start = |id: Option<FatId>| Stick { state: "ok".into(), why: None, dev: None, from_ram_copy: false, fat_id: id, machines: Vec::new() };
+        t.app.stick = Some(at_start(Some(fat("AAAA-BBBB", &["FIRST", "SECOND"]))));
+        let read = Some(key("AAAA-BBBB", "FIRST"));
+        let source = |serial: &str, label: &str| Some(format!(r#"{{"fat_serial": "{serial}", "label": "{label}"}}"#).into_bytes());
+        // 64 bytes, and 64 characters of 65 bytes.
+        let (fits, long) = ("x".repeat(64), format!("\u{e9}{}", "x".repeat(63)));
+        let padded = |len: usize| Some([SOURCE.as_bytes(), &b" ".repeat(len - SOURCE.len())].concat());
+        // The copy's source.json when it is whole, else the one read at start.
+        for (json, want) in [
+            (Some(SOURCE.into()), Some(key("3f2a-9c71", "BACKOTTER"))),
+            (source(&fits, &fits), Some(key(&fits, &fits))),
+            (padded(64 * 1024), Some(key("3f2a-9c71", "BACKOTTER"))),
+            (padded(64 * 1024 + 1), read.clone()),
+            (source(&long, "BACKOTTER"), read.clone()),
+            (source("3F2A-9C71", &long), read.clone()),
+            (source("", "BACKOTTER"), read.clone()),
+            (source("3F2A-9C71", ""), read.clone()),
+            (Some(br#"{"fat_serial": "3F2A-9C71"}"#.to_vec()), read.clone()),
+            (Some(br#"{"label": "BACKOTTER"}"#.to_vec()), read.clone()),
+            (Some(br#"{"fat_serial": 1, "label": "BACKOTTER"}"#.to_vec()), read.clone()),
+            (Some(SOURCE.as_bytes()[..30].to_vec()), read.clone()),
+            (Some([SOURCE.as_bytes(), b"\xFF"].concat()), read.clone()),
+            (Some(Vec::new()), read.clone()),
+            (None, read),
+        ] {
+            let said = json.as_deref().map(|b| String::from_utf8_lossy(b).chars().take(80).collect::<String>());
+            t.seen.borrow_mut().source = json;
+            assert_eq!(t.app.look_for_stick().want, want, "{said:?}");
+        }
+        // Neither says it: nothing is looked for.
+        t.seen.borrow_mut().looks = 0;
+        for stick in [None, Some(at_start(None)), Some(at_start(Some(fat("3F2A-9C71", &[]))))] {
+            t.app.stick = stick;
+            assert_eq!(t.app.look_for_stick(), Look::default());
+        }
+        assert_eq!(t.seen.borrow().looks, 0);
+    }
+
+    #[test]
+    fn a_save_in_its_order() {
+        // autorewritten
+        let mut t = app("save", &[("/dev/sdd3", ours())]);
+        t.dir.file(&format!("stick/{REPORT}"), "an older report");
+        let r = t.app.save_pending("/dev/sdd3");
+        let new = "backotter/reports/bko-report-20261123-142630-1.txt";
+        assert_eq!(r, Saved { saved: vec![LOG.into(), new.into()], ..Saved::default() });
+        // The waiting copies are still there when it is unmounted.
+        assert_eq!(t.ran(), ["/bin/mount -t vfat -o rw,nosuid,nodev,noexec /dev/sdd3 MNT", "/bin/umount MNT, 2 waiting"]);
+        assert_eq!([LOG, REPORT, new].map(|f| t.dir.text(&format!("stick/{f}"))), ["the log", "an older report", "the report"]);
+        // Then they go, and their folders, not the pending folder.
+        assert!(names(&t.pending()).is_empty() && !t.mount_point().exists());
+    }
+
+    #[test]
+    fn a_file_that_fails_still_waits() {
+        // autorewritten
+        // `backotter/logs` is a file on the stick: the log can't be saved.
+        let mut t = app("save-part", &[("/dev/sdd3", ours())]);
+        t.dir.file("stick/backotter/logs", "in the way");
+        let r = t.app.save_pending("/dev/sdd3");
+        assert_eq!(r.saved, [REPORT]);
+        assert!(r.failed.len() == 1 && r.failed[0].0 == LOG && !r.failed[0].1.is_empty(), "{r:?}");
+        assert!(r.mount.is_none() && r.unmount.is_none() && r.refused.is_none() && !r.all(), "{r:?}");
+        assert_eq!(t.waits(), [LOG]);
+        assert_eq!(names(&t.pending().join("backotter")), ["logs"], "the empty folder went");
+        assert_eq!(t.dir.text("stick/backotter/logs"), "in the way");
+    }
+
+    #[test]
+    fn a_save_that_may_not_start() {
+        // autorewritten
+        let mut t = app("save-not", &[("/dev/sdd3", ours()), ("/dev/sdc3", another())]);
+        let not_mounted = |why: &str| Saved { mount: Some(why.into()), ..Saved::default() };
+        let refused = |dev: &str| Saved { refused: Some(s::pending_not_the_stick(dev)), ..Saved::default() };
+        // Not a device: not even looked for.
+        for dev in ["sdd3", "/dev/../sdd3", "/dev/sd d3", ""] {
+            assert_eq!(t.app.save_pending(dev), not_mounted(&format!("{dev} isn't a device")));
+        }
+        assert_eq!(t.seen.borrow().looks, 0);
+        // Another stick, one not there, one of two alike, or nothing that
+        // says which it is.
+        assert_eq!(t.app.save_pending("/dev/sdc3"), refused("/dev/sdc3"));
+        assert_eq!(t.app.save_pending("/dev/sde3"), refused("/dev/sde3"));
+        t.seen.borrow_mut().parts.push(("/dev/sdf3", ours()));
+        assert_eq!(t.app.save_pending("/dev/sdd3"), refused("/dev/sdd3"));
+        t.seen.borrow_mut().parts.pop();
+        t.seen.borrow_mut().source = None;
+        assert_eq!(t.app.save_pending("/dev/sdd3"), refused("/dev/sdd3"));
+        // No folder to mount it on: what is there is kept.
+        t.seen.borrow_mut().source = Some(SOURCE.into());
+        let mnt = t.mount_point();
+        fs::write(&mnt, "a file").unwrap();
+        assert_eq!(t.app.save_pending("/dev/sdd3"), not_mounted(&format!("{} is not a directory", mnt.display())));
+        assert!(t.ran().is_empty() && mnt.is_file());
+        assert_eq!(t.waits(), [LOG, REPORT]);
+    }
+
+    #[test]
+    fn a_mount_that_fails() {
+        let mut t = app("save-mount", &[("/dev/sdd3", ours())]);
+        t.seen.borrow_mut().fails = "mount";
+        assert_eq!(t.app.save_pending("/dev/sdd3"), Saved { mount: Some("mount: it is so.".into()), ..Saved::default() });
+        assert_eq!(t.ran().len(), 1, "no unmount");
+        assert!(!t.mount_point().exists());
+        assert_eq!(t.waits(), [LOG, REPORT]);
+    }
+
+    #[test]
+    fn an_unmount_that_fails() {
+        // Written, but maybe not all on the stick yet: every copy is kept.
+        let mut t = app("save-umount", &[("/dev/sdd3", ours())]);
+        t.seen.borrow_mut().fails = "umount";
+        assert_eq!(t.app.save_pending("/dev/sdd3"), Saved { saved: vec![LOG.into(), REPORT.into()], unmount: Some("umount: it is so.".into()), ..Saved::default() });
+        assert_eq!(t.waits(), [LOG, REPORT]);
+        assert_eq!(fs::read_to_string(t.mount_point().join(LOG)).unwrap(), "the log");
+    }
+
+    #[test]
+    fn a_stick_swapped_as_it_is_mounted() {
+        // autorewritten
+        // Another serial, another label, or gone: unmounted, not written.
+        for (i, now) in [vec![("/dev/sdd3", another())], vec![("/dev/sdd3", fat("3F2A-9C71", &["EFI"]))], vec![]].into_iter().enumerate() {
+            let mut t = app(&format!("save-swapped{i}"), &[("/dev/sdd3", ours())]);
+            t.seen.borrow_mut().parts_on_mount = Some(now);
+            assert_eq!(t.app.save_pending("/dev/sdd3"), Saved { refused: Some(s::pending_not_the_stick("/dev/sdd3")), ..Saved::default() });
+            assert_eq!(t.ran().last().unwrap(), "/bin/umount MNT, 2 waiting");
+            assert!(names(&t.dir.0.join("stick")).is_empty() && !t.mount_point().exists());
+            assert_eq!(t.waits(), [LOG, REPORT]);
+        }
+    }
+
+    // ---- What the user sees ----
+
+    #[test]
+    fn when_the_stick_is_looked_for() {
+        // autorewritten
+        let mut t = app("when", &[]);
+        // Never yet, 5 s ago, or later than now (the clock was set back):
+        // yes.  Less than 5 s ago: no.
+        for (last, looks) in [(None, 1), (Some(NOW), 0), (Some(NOW - 4), 0), (Some(NOW - 5), 1), (Some(NOW + 1), 1)] {
+            t.seen.borrow_mut().looks = 0;
+            t.app.watch.last = last;
+            assert_eq!(t.app.stick_back(&mut Screens::new([])), None);
+            assert_eq!(t.seen.borrow().looks, looks, "{last:?}");
+            assert_eq!(t.app.watch.last, if looks == 1 { Some(NOW) } else { last });
+        }
+        // Nothing waits: not looked for, and what was told is forgotten.
+        fs::remove_dir_all(t.pending()).unwrap();
+        t.app.watch = Watch { last: None, told: vec![key("/dev/sdd3", "3F2A-9C71")] };
+        t.seen.borrow_mut().looks = 0;
+        assert_eq!(t.app.stick_back(&mut Screens::new([])), None);
+        assert_eq!((t.seen.borrow().looks, t.app.watch.last, t.app.watch.told.len()), (0, Some(NOW), 0));
+    }
+
+    #[test]
+    fn not_looked_for_in_a_dry_run_or_off_linux() {
+        for (test, os, dry_run) in [("dry", Os::Linux, true), ("freebsd", Os::FreeBsd, false), ("illumos", Os::Illumos, false)] {
+            let mut t = app_on(test, os, dry_run, &[("/dev/sdd3", ours())]);
+            assert_eq!(t.back([]), (None, vec![]), "{test}");
+            assert_eq!((t.seen.borrow().looks, t.app.watch.last), (0, None), "{test}");
+        }
+    }
+
+    #[test]
+    fn the_offer_and_what_came_of_it() {
+        // autorewritten
+        let mut t = app("offer", &[("/dev/sdd3", ours())]);
+        let at = t.at();
+        let offer = |files: &str| screen(s::STICK_BACK_TITLE, format!("{}\n< Save {files} to the stick > < Not now >", s::stick_back("/dev/sdd3", files, &at)));
+        // One can't be saved.
+        t.dir.file("stick/backotter/logs", "in the way");
+        let (go, shown) = t.back([Reply::Yes, Reply::Ok]);
+        assert_eq!((go, shown.len()), (None, 2));
+        assert_eq!(shown[0], offer("2 files"));
+        assert_eq!(shown[1].0, s::PENDING_NOT_SAVED_TITLE);
+        let (saved, failed) = shown[1].1.rsplit_once('\n').unwrap();
+        assert_eq!(saved, s::pending_saved("1 file", REPORT));
+        assert!(failed.starts_with(&format!("{LOG} couldn't be saved (")) && failed.ends_with(&format!("it still waits in {at}.")), "{failed}");
+        // Plugged in again with room for it: all saved.
+        t.app.watch.told.clear();
+        fs::remove_file(t.dir.0.join("stick/backotter/logs")).unwrap();
+        assert_eq!(t.back([Reply::Yes, Reply::Ok]), (None, vec![offer("1 file"), screen(s::PENDING_SAVED_TITLE, s::pending_saved("1 file", LOG))]));
+    }
+
+    #[test]
+    fn the_words_of_a_mount_or_an_unmount_that_fails() {
+        let mut t = app("words-mount", &[("/dev/sdd3", ours())]);
+        assert_eq!(t.not_all_saved("mount", || ()), s::pending_mount_failed("mount: it is so.", &t.at()));
+        let mut t = app("words-umount", &[("/dev/sdd3", ours())]);
+        let saved = s::pending_saved("2 files", &format!("{LOG}\n  {REPORT}"));
+        assert_eq!(t.not_all_saved("umount", || ()), format!("{saved}\n{}", t.still_mounted()));
+    }
+
+    #[test]
+    fn the_words_of_a_stick_swapped() {
+        // autorewritten
+        let refused = |t: &T| s::pending_refused(&s::pending_not_the_stick("/dev/sdd3"), &t.at());
+        // As it was mounted, and it can't be unmounted: nothing is written.
+        let mut t = app("words-swapped", &[("/dev/sdd3", ours())]);
+        t.seen.borrow_mut().parts_on_mount = Some(vec![("/dev/sdd3", another())]);
+        assert_eq!(t.not_all_saved("umount", || ()), format!("{}\n{}", refused(&t), t.still_mounted()));
+        assert!(names(&t.mount_point()).is_empty());
+        // While the question was up: not mounted.
+        let mut t = app("words-swapped-early", &[("/dev/sdd3", ours())]);
+        let seen = t.seen.clone();
+        assert_eq!(t.not_all_saved("", move || seen.borrow_mut().parts = vec![("/dev/sdd3", another())]), refused(&t));
+        assert!(t.ran().is_empty());
+    }
+
+    #[test]
+    fn the_words_when_the_files_went_meanwhile() {
+        // None saved, and none that failed: an empty text, or an empty first
+        // line.  So it is, which isn't to say that it should be.
+        for (test, fails) in [("words-none", ""), ("words-none-umount", "umount")] {
+            let mut t = app(test, &[("/dev/sdd3", ours())]);
+            let pending = t.pending();
+            let text = t.not_all_saved(fails, move || fs::remove_dir_all(&pending).unwrap());
+            assert_eq!(text, if fails.is_empty() { String::new() } else { format!("\n{}", t.still_mounted()) });
+        }
+    }
+
+    #[test]
+    fn where_each_answer_leads() {
+        // autorewritten
+        let ends = || [(Reply::Shell, Go::Shell), (Reply::Plain, Go::Plain), (Reply::Quit, Go::Quit)];
+        let mut t = app("answers", &[("/dev/sdd3", ours())]);
+        // The question: anything but yes saves nothing.
+        for (reply, go) in [(Reply::No, None), (Reply::Back, None), (Reply::Button(3), None)].into_iter().chain(ends().map(|(r, go)| (r, Some(go)))) {
+            t.app.watch.told.clear();
+            let (got, shown) = t.back([reply]);
+            assert_eq!((got, shown.len()), (go, 1));
+        }
+        assert!(t.ran().is_empty() && t.waits().len() == 2);
+        // The result, and each notice.
+        for (parts, saves) in [(vec![("/dev/sdd3", ours())], true), (vec![("/dev/sdd3", another())], false), (vec![("/dev/sdd3", ours()), ("/dev/sde3", ours())], false)] {
+            t.seen.borrow_mut().parts = parts;
+            for (reply, go) in [(Reply::Ok, None), (Reply::Back, None), (Reply::Button(3), None)].into_iter().chain(ends().map(|(r, go)| (r, Some(go)))) {
+                t.app.watch.told.clear();
+                t.dir.file(&format!("pending/{LOG}"), "the log");
+                let yes = saves.then_some(Reply::Yes);
+                assert_eq!(t.back(yes.into_iter().chain([reply])).0, go);
+            }
+        }
+    }
+
+    #[test]
+    fn told_once_while_it_stays_in() {
+        // autorewritten
+        let mut t = app("told", &[("/dev/sdb3", another()), ("/dev/sdc3", fat("aaaa-bbbb", &["BACKOTTER"])), ("/dev/sdd3", ours())]);
+        let at = t.at();
+        let notice = |dev: &str, serial: &str| (None, vec![screen(s::OTHER_STICK_TITLE, s::other_stick(dev, serial, "3F2A-9C71", "2 files", &at))]);
+        // The stick first, then the others, one a look, then nothing.
+        assert_eq!(t.back([Reply::No]).1[0].0, s::STICK_BACK_TITLE);
+        assert_eq!(t.app.watch.told, [key("/dev/sdd3", "3F2A-9C71")]);
+        assert_eq!(t.back([Reply::Ok]), notice("/dev/sdb3", "1111-2222"));
+        assert_eq!(t.back([Reply::Ok]), notice("/dev/sdc3", "aaaa-bbbb"));
+        assert_eq!(t.app.watch.told, [key("/dev/sdd3", "3F2A-9C71"), key("/dev/sdb3", "1111-2222"), key("/dev/sdc3", "aaaa-bbbb")]);
+        assert_eq!(t.back([]), (None, vec![]));
+        // One pulled is forgotten, the rest are not; back, it is told again.
+        let pulled = t.seen.borrow_mut().parts.remove(0);
+        assert_eq!(t.back([]), (None, vec![]));
+        assert_eq!(t.app.watch.told, [key("/dev/sdd3", "3F2A-9C71"), key("/dev/sdc3", "aaaa-bbbb")]);
+        t.seen.borrow_mut().parts.push(pulled);
+        assert_eq!(t.back([Reply::Ok]), notice("/dev/sdb3", "1111-2222"));
+        // Another stick under a name told about: told.
+        t.seen.borrow_mut().parts[0].1.serial = "CCCC-DDDD".into();
+        assert_eq!(t.back([Reply::Ok]), notice("/dev/sdc3", "CCCC-DDDD"));
+        // Nothing says any more which stick it is: all are forgotten.
+        t.seen.borrow_mut().source = None;
+        assert_eq!(t.back([]), (None, vec![]));
+        assert!(t.app.watch.told.is_empty());
+    }
+
+    #[test]
+    fn two_sticks_alike() {
+        // autorewritten
+        let mut t = app("alike", &[("/dev/sdd3", ours()), ("/dev/sde3", ours()), ("/dev/sdf3", another())]);
+        let at = t.at();
+        let alike = |devs: &str| (None, vec![screen(s::PENDING_TWO_TITLE, s::pending_two(devs, "2 files", &at))]);
+        assert_eq!(t.back([Reply::Ok]), alike("/dev/sdd3, /dev/sde3"));
+        assert_eq!(t.app.watch.told, [key("/dev/sdd3", "3F2A-9C71"), key("/dev/sde3", "3F2A-9C71")]);
+        // Told once, and no other stick's notice while both are in.
+        assert_eq!(t.back([]), (None, vec![]));
+        // A third: told of all three.
+        t.seen.borrow_mut().parts.push(("/dev/sdg3", ours()));
+        assert_eq!(t.back([Reply::Ok]), alike("/dev/sdd3, /dev/sde3, /dev/sdg3"));
+        // Only the stick left, told about already: not offered, and now the
+        // other one's notice.
+        t.seen.borrow_mut().parts.retain(|(dev, _)| ["/dev/sdd3", "/dev/sdf3"].contains(dev));
+        assert_eq!(t.back([Reply::Ok]).1[0].0, s::OTHER_STICK_TITLE);
+        assert!(t.ran().is_empty());
+    }
+
+    #[test]
+    fn the_lines_of_a_save_without_asking() {
+        // autorewritten
+        let mut t = app("now", &[("/dev/sdd3", ours())]);
+        let at = t.at();
+        let fails = |line: String| (vec![line], 1);
+        // A mount that fails; an unmount.
+        t.seen.borrow_mut().fails = "mount";
+        assert_eq!(t.app.save_now(), fails("/dev/sdd3 couldn't be mounted: mount: it is so.; nothing saved".into()));
+        t.seen.borrow_mut().fails = "umount";
+        let (saved_log, saved_report) = (format!("saved {LOG} on /dev/sdd3"), format!("saved {REPORT} on /dev/sdd3"));
+        let kept = format!("/dev/sdd3 couldn't be unmounted: umount: it is so.; the copies in {at} are kept");
+        assert_eq!(t.app.save_now(), (vec![saved_log.clone(), saved_report.clone(), kept.clone()], 1));
+        fs::remove_dir_all(t.mount_point()).unwrap();
+        // Swapped as it was mounted.
+        t.seen.borrow_mut().parts_on_mount = Some(vec![("/dev/sdd3", another())]);
+        let refused = format!("/dev/sdd3 not written: {}; nothing saved", s::pending_not_the_stick("/dev/sdd3"));
+        assert_eq!(t.app.save_now(), (vec![refused, kept], 1));
+        // One can't be saved; then it can.
+        t.seen.borrow_mut().fails = "";
+        t.seen.borrow_mut().parts = vec![("/dev/sdd3", ours())];
+        let in_the_way = t.dir.file("stick/backotter/logs", "in the way");
+        let (lines, code) = t.app.save_now();
+        assert_eq!((lines.len(), &lines[0], code), (2, &saved_report, 1));
+        assert!(lines[1].starts_with(&format!("not saved {LOG}: ")), "{lines:?}");
+        fs::remove_file(in_the_way).unwrap();
+        assert_eq!(t.app.save_now(), (vec![saved_log], 0));
+        assert_eq!(t.app.save_now(), (vec![format!("nothing waits in {at}")], 0));
+    }
+
+    #[test]
+    fn no_save_without_the_one_stick() {
+        // autorewritten
+        let mut t = app("now-not", &[("/dev/sdb3", another()), ("/dev/sdc3", fat("aaaa-bbbb", &["BACKOTTER"]))]);
+        let wait = format!("2 files wait in {}", t.at());
+        assert_eq!(
+            t.app.save_now(),
+            (
+                vec![
+                    format!("{wait}; the stick this system was started from (BACKOTTER, serial 3f2a-9c71) isn't plugged in"),
+                    "another stick's partition, /dev/sdb3, serial 1111-2222: never written".into(),
+                    "another stick's partition, /dev/sdc3, serial aaaa-bbbb: never written".into(),
+                ],
+                1
+            )
+        );
+        t.seen.borrow_mut().parts = vec![("/dev/sdd3", ours()), ("/dev/sde3", ours())];
+        assert_eq!(t.app.save_now(), (vec![format!("{wait}; two partitions have this stick's serial 3f2a-9c71 (/dev/sdd3, /dev/sde3): neither is written")], 1));
+        t.seen.borrow_mut().source = None;
+        let missing = format!("{wait}, and nothing says which stick this system was started from ({} is missing)", sys::RAM_COPY_SOURCE);
+        assert_eq!(t.app.save_now(), (vec![missing], 1));
+        assert!(t.ran().is_empty() && t.waits().len() == 2);
+        // Off Linux nothing waits for a stick.
+        let mut t = app_on("now-bsd", Os::FreeBsd, false, &[("/dev/sdd3", ours())]);
+        assert_eq!(t.app.save_now(), (vec!["only the Linux image runs from RAM: nothing waits for its stick".into()], 0));
+        assert!(t.ran().is_empty() && t.waits().len() == 2);
     }
 }

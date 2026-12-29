@@ -265,23 +265,17 @@ fn add_device(names: &mut Vec<String>, n: String) {
     }
 }
 
-/// The imported pools of the target's ZFS file systems FS, by name.
-fn pools(fs: &[&Mount]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for m in fs.iter().filter(|m| m.fstype == "zfs") {
-        let p = m.source.split('/').next().unwrap_or("").to_string();
-        if !p.is_empty() && !out.contains(&p) {
-            out.push(p);
-        }
-    }
-    out
-}
+const MOUNTINFO: &str = "/proc/self/mountinfo";
 
-/// The stage's writes on the disks: the target T's file systems synced
-/// (`mounts`: false after close's commands, which took them down), the
-/// devices under them and the target disks DISKS (kernel names) fsynced,
-/// through F.  Ok: what the log gets.  Err: every failure, one a line, each
-/// naming its device.
+/// One step's result: Ok its line for the log, Err its failure.
+type Step = Result<String, String>;
+
+/// Gets the stage's writes onto the disks, through F: syncs the target T's
+/// file systems (MOUNTS: false after close's commands, which took them
+/// down), then fsyncs the devices under them and the target disks DISKS
+/// (kernel names).  Every step is taken, whatever failed before it.  Ok:
+/// what the log gets.  Err: every failure, one a line, each naming its
+/// device.
 pub(crate) fn check(
     sys: &Sys,
     t: &str,
@@ -289,80 +283,107 @@ pub(crate) fn check(
     mounts: bool,
     f: &dyn Flush,
 ) -> Result<Vec<String>, String> {
-    let Some(info) = sys.read("/proc/self/mountinfo") else {
+    // autorewritten
+    let Some(info) = sys.read(MOUNTINFO) else {
         // No mountinfo: not Linux.
         f.sync_all();
-        return Ok(vec![
-            "sync: no /proc/self/mountinfo, so sync(2), which reports no error".into(),
-        ]);
+        return Ok(vec![format!(
+            "sync: no {MOUNTINFO}, so sync(2), which reports no error"
+        )]);
     };
-    let mut log = Vec::new();
-    let mut bad = Vec::new();
     let all = parse_mountinfo(&info);
-    let fs = if mounts {
-        file_systems(&all, t)
-    } else {
-        Vec::new()
-    };
-    for m in &fs {
-        let at = sys.p(&m.target);
-        match f.syncfs(&at) {
-            Ok(()) => log.push(format!(
-                "syncfs {} ({} at {}): ok",
-                m.source, m.fstype, m.target
-            )),
-            Err(e) => bad.push(format!(
-                "{} ({} at {}): its writes didn't all reach the disk: syncfs: {e}",
-                m.source, m.fstype, m.target
-            )),
-        }
-    }
-    // Read again: syncfs's own writes can be the ones that fail.
+    let mut steps: Vec<Step> = Vec::new();
+    let mut sources = Vec::new();
     if mounts {
-        let now = sys
-            .read("/proc/self/mountinfo")
-            .map(|s| parse_mountinfo(&s))
-            .unwrap_or_default();
-        let mut said = BTreeSet::new();
-        for m in now
-            .iter()
-            .filter(|m| under(&m.target, t) && gone_read_only(m))
-        {
-            if fs.iter().any(|x| x.devno == m.devno) && said.insert(m.devno.clone()) {
-                bad.push(format!(
-                    "{} ({} at {}): the kernel made it read-only while load wrote to it, its answer to a write the disk refused",
-                    m.source, m.fstype, m.target
-                ));
-            }
-        }
-        for p in pools(&fs) {
-            match sys
-                .run("zpool", &["list", "-H", "-o", "health", &p])
-                .map(|s| s.trim().to_string())
-            {
-                Some(h) if matches!(h.as_str(), "SUSPENDED" | "FAULTED" | "UNAVAIL") => {
-                    bad.push(format!(
-                        "ZFS pool {p}: {h}: its writes didn't all reach the disks (`zpool status {p}` says which)"
-                    ));
-                }
-                Some(h) => log.push(format!("zpool {p}: {h}")),
-                None => log.push(format!("zpool {p}: no health from zpool list")),
-            }
+        let fs = file_systems(&all, t);
+        steps.extend(fs.iter().map(|m| sync_file_system(sys, m, f)));
+        steps.extend(made_read_only(sys, t, &fs).into_iter().map(Err));
+        steps.extend(pools(&fs).into_iter().map(|p| pool_health(sys, p)));
+        sources.extend(fs.iter().map(|m| m.source.clone()));
+    }
+    let devs = devices(sys, disks, &sources);
+    steps.extend(devs.iter().map(|d| fsync_device(sys, d, f)));
+
+    let (mut log, mut failures) = (Vec::new(), Vec::new());
+    for step in steps {
+        match step {
+            Ok(line) => log.push(line),
+            Err(failure) => failures.push(failure),
         }
     }
-    let sources: Vec<String> = fs.iter().map(|m| m.source.clone()).collect();
-    for d in devices(sys, disks, &sources) {
-        let dev = format!("/dev/{d}");
-        match f.fsync_dev(&sys.p(&dev)) {
-            Ok(true) => log.push(format!("fsync {dev}: ok")),
-            Ok(false) => log.push(format!("fsync {dev}: can't open it, so nothing to flush")),
-            Err(e) => bad.push(format!("{dev}: writes to it failed: fsync: {e}")),
-        }
-    }
-    if bad.is_empty() {
+    if failures.is_empty() {
         Ok(log)
     } else {
-        Err(bad.join("\n    "))
+        Err(failures.join("\n    "))
+    }
+}
+
+/// How the log and the failures name M's file system.
+fn described(m: &Mount) -> String {
+    format!("{} ({} at {})", m.source, m.fstype, m.target)
+}
+
+/// The syncfs of M's file system.
+fn sync_file_system(sys: &Sys, m: &Mount, f: &dyn Flush) -> Step {
+    let fs = described(m);
+    match f.syncfs(&sys.p(&m.target)) {
+        Ok(()) => Ok(format!("syncfs {fs}: ok")),
+        Err(e) => Err(format!(
+            "{fs}: its writes didn't all reach the disk: syncfs: {e}"
+        )),
+    }
+}
+
+/// A failure for each of the file systems SYNCED that the kernel has made
+/// read-only.  It reads mountinfo again, after the syncfs calls: their own
+/// writes can be the ones that fail.
+fn made_read_only(sys: &Sys, t: &str, synced: &[&Mount]) -> Vec<String> {
+    // autorewritten
+    let now = parse_mountinfo(&sys.read(MOUNTINFO).unwrap_or_default());
+    let mut said = BTreeSet::new();
+    now.iter()
+        .filter(|m| under(&m.target, t) && gone_read_only(m))
+        .filter(|m| synced.iter().any(|s| s.devno == m.devno))
+        .filter(|m| said.insert(m.devno.as_str()))
+        .map(|m| {
+            format!(
+                "{}: the kernel made it read-only while load wrote to it, its answer to a write the disk refused",
+                described(m)
+            )
+        })
+        .collect()
+}
+
+/// The pools of the ZFS file systems among FS, by name, each once.
+fn pools<'a>(fs: &[&'a Mount]) -> Vec<&'a str> {
+    let mut seen = BTreeSet::new();
+    fs.iter()
+        .filter(|m| m.fstype == "zfs")
+        .filter_map(|m| m.source.split('/').next())
+        .filter(|p| !p.is_empty() && seen.insert(*p))
+        .collect()
+}
+
+/// The health of the imported pool POOL: one that ZFS stopped writing to
+/// fails.
+fn pool_health(sys: &Sys, pool: &str) -> Step {
+    let health = sys.run("zpool", &["list", "-H", "-o", "health", pool]);
+    match health.as_deref().map(str::trim) {
+        Some(h @ ("SUSPENDED" | "FAULTED" | "UNAVAIL")) => Err(format!(
+            "ZFS pool {pool}: {h}: its writes didn't all reach the disks (`zpool status {pool}` says which)"
+        )),
+        Some(h) => Ok(format!("zpool {pool}: {h}")),
+        None => Ok(format!("zpool {pool}: no health from zpool list")),
+    }
+}
+
+/// The fsync of the device with the kernel name NAME.
+fn fsync_device(sys: &Sys, name: &str, f: &dyn Flush) -> Step {
+    let dev = format!("/dev/{name}");
+    match f.fsync_dev(&sys.p(&dev)) {
+        Ok(true) => Ok(format!("fsync {dev}: ok")),
+        Ok(false) => Ok(format!("fsync {dev}: can't open it, so nothing to flush")),
+        Err(e) => Err(format!("{dev}: writes to it failed: fsync: {e}")),
     }
 }
 

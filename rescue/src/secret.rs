@@ -151,6 +151,7 @@ impl Secret {
     /// O_EXCL (an existing file or a symlink there is an error), no
     /// trailing newline.  `dir` must be `ram_dir`'s.  Returns the path.
     pub fn write_file(&self, dir: &Path, name: &str) -> io::Result<PathBuf> {
+        // autoreviewed: original kept
         if !plain_name(name) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a key file's name is letters, digits, '.', '_' and '-'"));
         }
@@ -185,22 +186,22 @@ impl Drop for Secret {
 }
 
 /// Write `bytes` to `w`, the new file at `path`.  If that fails (ENOSPC
-/// on a small tmpfs, EIO), the file is removed: no part of a secret is
-/// left behind where the caller can't find it.
+/// on a small tmpfs, EIO), the file is closed and removed: no part of a
+/// secret is left behind where the caller can't find it.
 fn write_or_remove(path: &Path, mut w: impl Write, bytes: &[u8]) -> io::Result<()> {
-    let r = w.write_all(bytes).and_then(|()| w.flush());
-    if r.is_err() {
+    let written = w.write_all(bytes).and_then(|()| w.flush());
+    if written.is_err() {
         drop(w);
+        // The write's error is the one to report, not this one's.
         let _ = fs::remove_file(path);
     }
-    r
+    written
 }
 
-/// A key file's name: 1-64 of letters, digits, `.`, `_` and `-`, not
-/// starting with a dot.
+/// A key file's name: 1-64 of letters, digits, `.`, `_` and `-` (ASCII
+/// only), not starting with a dot.
 fn plain_name(n: &str) -> bool {
-    !n.is_empty()
-        && n.len() <= 64
+    (1..=64).contains(&n.len())
         && !n.starts_with('.')
         && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }

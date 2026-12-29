@@ -204,8 +204,8 @@ fn volume_image(layout: &Layout, dm: &Value) -> Option<Image> {
 /// one of the stages after restore alone.
 pub(super) fn before_restore(opts: &Options) -> bool {
     opts.stages()
-        .iter()
-        .any(|s| *s == Stage::Plan || (s.writes() && *s <= Stage::Restore))
+        .into_iter()
+        .any(|stage| stage == Stage::Plan || (stage.writes() && stage <= Stage::Restore))
 }
 
 /// The archiver's own ways to a password, beside --password-file.
@@ -220,19 +220,19 @@ const PASSWORD_VARS: [&str; 6] = [
 
 /// Whether the archiver would ask for the password: nothing gives it.
 pub(crate) fn asks_password(opts: &Options) -> bool {
-    let set = |v: &&str| std::env::var_os(v).is_some_and(|x| !x.is_empty());
-    opts.password_file.is_none() && !PASSWORD_VARS.iter().any(|v| set(&v))
+    let set = |name: &&str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    opts.password_file.is_none() && !PASSWORD_VARS.iter().any(set)
 }
 
 /// Whether OPTS's run may list at all: under --json not without a password
 /// file, nor a repository with its password in its URL (`password_needed`
 /// and `repo_has_password` are its problems then).
 pub(crate) fn may_list(opts: &Options) -> bool {
-    let in_url = opts
-        .repo
-        .as_deref()
-        .is_some_and(super::plan::repo_has_password);
-    !opts.json || (opts.password_file.is_some() && !in_url)
+    if !opts.json {
+        return true;
+    }
+    let repo = opts.repo.as_deref();
+    opts.password_file.is_some() && !repo.is_some_and(super::plan::repo_has_password)
 }
 
 /// Why a plan with OPTS asks the archiver nothing of REPO, where that has

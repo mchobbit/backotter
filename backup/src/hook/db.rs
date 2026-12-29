@@ -69,75 +69,71 @@ impl Db {
     }
 }
 
-/// The cgroup path in CGROUP (`/proc/PID/cgroup`): cgroup v2's `0::`
-/// line, else v1's `name=systemd`.
-fn cgroup_path(cgroup: &str) -> Option<&str> {
+/// The cgroup path in CGROUP (`/proc/PID/cgroup`): cgroup v2's `0::` line,
+/// else v1's `name=systemd`.  None: no such line, or a user's session.
+fn system_path(cgroup: &str) -> Option<&str> {
     let line = cgroup
         .lines()
         .find(|l| l.starts_with("0::"))
         .or_else(|| cgroup.lines().find(|l| l.contains(":name=systemd:")))?;
-    line.splitn(3, ':').nth(2)
+    // ID:CONTROLLERS:PATH, and the path may hold colons too.
+    let path = line.splitn(3, ':').nth(2)?;
+    let session = path.split('/').any(|c| c == "user.slice");
+    (!session).then_some(path)
 }
 
 /// The service a process belongs to, from its `/proc/PID/cgroup`: the
-/// systemd unit (`.service`) it runs in (cgroup v2's `0::` line, else v1's
-/// `name=systemd`), never one of a user's session; `OpenRC`'s `openrc.NAME`
-/// as `NAME`.  None: no service.
+/// innermost systemd unit (`.service`) it runs in, never one of a user's
+/// session; `OpenRC`'s `openrc.NAME` as `NAME`.  None: no service.
 pub fn unit_of(cgroup: &str) -> Option<String> {
-    let path = cgroup_path(cgroup)?;
-    if path.split('/').any(|c| c == "user.slice") {
-        return None;
-    }
-    path.split('/')
-        .rev()
-        .find_map(|c| {
-            if c.ends_with(".service") {
-                Some(c.to_string())
-            } else {
-                c.strip_prefix("openrc.").map(str::to_string)
-            }
-        })
-        .filter(|u| crate::config::unit_ok(u))
+    let unit = system_path(cgroup)?.rsplit('/').find_map(|c| {
+        if c.ends_with(".service") {
+            Some(c)
+        } else {
+            c.strip_prefix("openrc.")
+        }
+    })?;
+    crate::config::unit_ok(unit).then(|| unit.to_string())
 }
 
 /// The host's service a container's process runs under, from its
 /// CGROUP: the outermost `.service` (podman's Quadlet unit,
 /// `systemd-nspawn@NAME.service`), never one of a user's session.
 pub fn host_unit_of(cgroup: &str) -> Option<String> {
-    let path = cgroup_path(cgroup)?;
-    if path.split('/').any(|c| c == "user.slice") {
-        return None;
+    let unit = system_path(cgroup)?
+        .split('/')
+        .find(|c| c.ends_with(".service"))?;
+    crate::config::unit_ok(unit).then(|| unit.to_string())
+}
+
+/// UNIT without its suffix, and the suffix: `service` when it has none (the
+/// `.0` of `mysql8.0` isn't one).
+fn split_suffix(unit: &str) -> (&str, &str) {
+    match unit.rsplit_once('.') {
+        Some((name, suffix))
+            if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_lowercase()) =>
+        {
+            (name, suffix)
+        }
+        _ => (unit, "service"),
     }
-    path.split('/')
-        .find(|c| c.ends_with(".service"))
-        .map(str::to_string)
-        .filter(|u| crate::config::unit_ok(u))
 }
 
 /// Whether a hook's `covers` entry COVER names UNIT: the same name, with
-/// `.service` taken as said when COVER has no suffix; and for an instance
+/// `.service` taken as said when either has no suffix; and for an instance
 /// (`postgresql@16-main.service`) its template (`postgresql@.service`) or
 /// its base name (`postgresql.service`, Debian's umbrella unit).
 pub fn covers(cover: &str, unit: &str) -> bool {
-    let full = |u: &str| -> String {
-        let suffixed = u
-            .rsplit_once('.')
-            .is_some_and(|(_, s)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase()));
-        if suffixed {
-            u.to_string()
-        } else {
-            format!("{u}.service")
-        }
-    };
-    let (c, u) = (full(cover), full(unit));
-    if c == u {
-        return true;
-    }
-    let Some((base, rest)) = u.split_once('@') else {
+    // autorewritten
+    let (cover, cover_suffix) = split_suffix(cover);
+    let (unit, unit_suffix) = split_suffix(unit);
+    if cover_suffix != unit_suffix {
         return false;
-    };
-    let suffix = rest.rsplit_once('.').map_or("service", |(_, s)| s);
-    c == format!("{base}@.{suffix}") || c == format!("{base}.{suffix}")
+    }
+    let names_all_instances = unit
+        .split_once('@')
+        .is_some_and(|(base, _)| cover.strip_suffix('@').unwrap_or(cover) == base);
+    cover == unit || names_all_instances
 }
 
 /// Each process's facts, as `scan` reads them.

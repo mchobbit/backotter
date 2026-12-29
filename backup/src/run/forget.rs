@@ -445,6 +445,108 @@ pub fn select(
     }
 }
 
+/// Why the snapshot ID, one of SEL's `forget`, falls out (a `forget`
+/// line's words).
+fn forgotten_why(sel: &Selection, id: &str) -> String {
+    // autorewritten
+    if let Some((_, stands)) = sel.copies.iter().find(|(copy, _)| copy == id) {
+        format!(
+            "left over by a tag change that was cut short: snapshot {stands} is the same backup"
+        )
+    } else if sel.inconsistent.iter().any(|i| i == id) {
+        "inconsistent, over 7 days old, not among the newest 3".into()
+    } else {
+        "checked, out of the keep policy".into()
+    }
+}
+
+/// Each of SEL's `forget` said, WHAT (`would forget`) before it, its time
+/// and why after.
+pub fn each(what: &str, snaps: &[Snapshot], sel: &Selection, say: &mut dyn FnMut(&str)) {
+    for id in &sel.forget {
+        let snap = snaps.iter().find(|s| &s.id == id);
+        let time = snap.map_or("?", |s| s.time.as_str());
+        let why = forgotten_why(sel, id);
+        say(&format!("{what} snapshot {id} ({time}, {why})"));
+    }
+}
+
+/// Why a `bko-damaged` snapshot whose blobs and trees are all there again
+/// is kept (open question 19).
+pub const BLOBS_BACK: &str = "bko-damaged, its blobs back (a later backup wrote them again): kept, the prune doesn't refuse for it";
+
+/// What a check without `--read-data` found a `bko-damaged` snapshot
+/// still missing, said.
+fn missing_said(c: &crate::rustic::Checked) -> String {
+    match (c.findings.missing_blobs, c.findings.missing_trees) {
+        (b, 0) => format!("still missing {b} blob(s)"),
+        (0, t) => format!("still missing {t} tree(s)"),
+        (b, t) => format!("still missing {b} blob(s) and {t} tree(s)"),
+    }
+}
+
+/// The `bko-damaged` snapshots of SNAPS this tool keeps whatever the
+/// policy (open question 19 forgets only its own of the run's group, never
+/// one tagged `bko-read-owed`, and only those still missing blobs), each
+/// with why (HERE's for those this run kept for its own reasons), oldest
+/// first.  A prune refuses while one of them names a blob the index
+/// lacks.
+pub fn damaged_kept<'a>(
+    snaps: &'a [Snapshot],
+    host: &str,
+    here: &[(String, String)],
+) -> Vec<(&'a Snapshot, String)> {
+    // autorewritten
+    let why = |s: &Snapshot| {
+        let this_run_s = here.iter().find(|(id, _)| *id == s.id);
+        if let Some((_, why)) = this_run_s {
+            why.as_str()
+        } else if !s.has_tag(OWN_TAG) {
+            "another tool's (no bko-backup tag): never forgotten by this tool"
+        } else if s.hostname != host || !s.label.is_empty() {
+            "of another group (another host name, or a label): never forgotten by this tool's runs here"
+        } else if s.has_tag(READ_OWED) {
+            "tagged bko-read-owed: kept until its read is done"
+        } else {
+            "not forgotten this run"
+        }
+    };
+    let mut kept: Vec<(&Snapshot, String)> = snaps
+        .iter()
+        .filter(|s| s.has_tag(DAMAGED_TAG))
+        .map(|s| (s, why(s).to_string()))
+        .collect();
+    kept.sort_by(|a, b| newest_first(b.0, a.0));
+    kept
+}
+
+/// DAMAGED's IDs, times and why each is kept, said in one line.
+fn listed(damaged: &[(&Snapshot, String)]) -> String {
+    let each: Vec<String> = damaged
+        .iter()
+        .map(|(s, why)| format!("{} ({}, {why})", s.id, s.time))
+        .collect();
+    each.join("; ")
+}
+
+/// When the failed prune's TEXT says a blob is lost and snapshots of
+/// DAMAGED (`damaged_kept`'s) still miss theirs: that those stop it.
+pub fn refused_for(text: &str, damaged: &[(&Snapshot, String)]) -> Option<String> {
+    // autorewritten
+    let missing: Vec<&str> = damaged
+        .iter()
+        .filter(|(_, why)| why != BLOBS_BACK)
+        .map(|(s, _)| s.id.as_str())
+        .collect();
+    if missing.is_empty() || !text.contains("is missing in index") {
+        return None;
+    }
+    Some(format!(
+        "no prune can pass while these bko-damaged snapshot(s) are kept and their lost blobs missing: {}; forgetting them is the user's call",
+        missing.join(", ")
+    ))
+}
+
 /// Snapshot IDs per `forget` call.
 pub(super) const FORGET_CHUNK: usize = 50;
 
@@ -559,98 +661,12 @@ fn rfc(t: i64) -> String {
     bko_holt::report::rfc3339(u64::try_from(t).unwrap_or(0))
 }
 
-/// Why the snapshot S, forgotten by the keep policy's forget, falls out
-/// (a `forget` line's words).
-fn forgotten_why(sel: &Selection, id: &str) -> String {
-    if let Some((_, stands)) = sel.copies.iter().find(|(c, _)| c == id) {
-        format!(
-            "left over by a tag change that was cut short: snapshot {stands} is the same backup"
-        )
-    } else if sel.inconsistent.iter().any(|i| i == id) {
-        "inconsistent, over 7 days old, not among the newest 3".into()
-    } else {
-        "checked, out of the keep policy".into()
-    }
-}
-
 /// Why a `bko-damaged` snapshot still missing blobs or trees goes (open
 /// question 19), said after what it is missing.
 const DAMAGED_WHY: &str = "it can't be restored whole while they are missing (its other files could, and go with it), and kept it makes the prune refuse; this run's snapshot, checked, was made after it";
 
-/// Why a `bko-damaged` snapshot whose blobs and trees are all there again
-/// is kept (open question 19).
-pub const BLOBS_BACK: &str = "bko-damaged, its blobs back (a later backup wrote them again): kept, the prune doesn't refuse for it";
-
 /// Why a `bko-damaged` snapshot is kept beside a partial run's snapshot.
 const PARTIAL_WHY: &str = "bko-damaged, stamped at or after the newest complete checked snapshot, and this run's is partial:N: kept, it may hold the newest copy of files this run couldn't read";
-
-/// What a check without `--read-data` found a `bko-damaged` snapshot
-/// still missing, said.
-fn missing_said(c: &crate::rustic::Checked) -> String {
-    match (c.findings.missing_blobs, c.findings.missing_trees) {
-        (b, 0) => format!("still missing {b} blob(s)"),
-        (0, t) => format!("still missing {t} tree(s)"),
-        (b, t) => format!("still missing {b} blob(s) and {t} tree(s)"),
-    }
-}
-
-/// The `bko-damaged` snapshots of SNAPS this tool keeps whatever the
-/// policy (open question 19 forgets only its own of the run's group, never
-/// one tagged `bko-read-owed`, and only those still missing blobs), each
-/// with why (HERE's for those this run kept for its own reasons), oldest
-/// first.  A prune refuses while one of them names a blob the index
-/// lacks.
-pub fn damaged_kept<'a>(
-    snaps: &'a [Snapshot],
-    host: &str,
-    here: &[(String, String)],
-) -> Vec<(&'a Snapshot, String)> {
-    let mut out: Vec<(&Snapshot, String)> = snaps
-        .iter()
-        .filter(|s| s.has_tag(DAMAGED_TAG))
-        .map(|s| {
-            let why = if let Some((_, w)) = here.iter().find(|(i, _)| *i == s.id) {
-                w.clone()
-            } else if !s.has_tag(OWN_TAG) {
-                "another tool's (no bko-backup tag): never forgotten by this tool".into()
-            } else if s.hostname != host || !s.label.is_empty() {
-                "of another group (another host name, or a label): never forgotten by this tool's runs here".into()
-            } else if s.has_tag(READ_OWED) {
-                "tagged bko-read-owed: kept until its read is done".into()
-            } else {
-                "not forgotten this run".into()
-            };
-            (s, why)
-        })
-        .collect();
-    out.sort_by(|a, b| newest_first(b.0, a.0));
-    out
-}
-
-/// DAMAGED's IDs and times, said in one line.
-fn listed(damaged: &[(&Snapshot, String)]) -> String {
-    damaged
-        .iter()
-        .map(|(s, why)| format!("{} ({}, {why})", s.id, s.time))
-        .collect::<Vec<_>>()
-        .join("; ")
-}
-
-/// When the failed prune's TEXT says a blob is lost and snapshots of
-/// DAMAGED (`damaged_kept`'s) still miss theirs: that those stop it.
-pub fn refused_for(text: &str, damaged: &[(&Snapshot, String)]) -> Option<String> {
-    let missing: Vec<&str> = damaged
-        .iter()
-        .filter(|(_, w)| w != BLOBS_BACK)
-        .map(|(s, _)| s.id.as_str())
-        .collect();
-    (text.contains("is missing in index") && !missing.is_empty()).then(|| {
-        format!(
-            "no prune can pass while these bko-damaged snapshot(s) are kept and their lost blobs missing: {}; forgetting them is the user's call",
-            missing.join(", ")
-        )
-    })
-}
 
 /// Of CHUNK (snapshot IDs a forget was given), those AFTER (the snapshots
 /// listed after it) no longer has.
@@ -1075,19 +1091,6 @@ pub fn step(
         }
     }
     Ok(done)
-}
-
-/// Each of SEL's `forget` said, WHAT (`would forget`) before it, its time
-/// and why after.
-pub fn each(what: &str, snaps: &[Snapshot], sel: &Selection, say: &mut dyn FnMut(&str)) {
-    for id in &sel.forget {
-        let s = snaps.iter().find(|s| &s.id == id);
-        say(&format!(
-            "{what} snapshot {id} ({}, {})",
-            s.map_or("?", |s| s.time.as_str()),
-            forgotten_why(sel, id)
-        ));
-    }
 }
 
 /// A dry run's step 14 (Run step 14 isn't run): what a real run would

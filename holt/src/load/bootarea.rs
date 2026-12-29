@@ -293,7 +293,8 @@ fn too_big_words(p: &Value) -> &'static str {
     }
 }
 
-/// What a system's boot areas are, and what starts it without them.
+/// What the boot areas of system WHO are.  WHO is one of the names in
+/// `IMAGES`.
 fn image_words(who: &str) -> &'static str {
     match who {
         "EasyOS" => "the MBR's boot code and Limine's stage 2 in the gap after it",
@@ -305,7 +306,8 @@ fn image_words(who: &str) -> &'static str {
 impl Area {
     /// The area and why it has no copy.
     fn head(&self) -> String {
-        let (dev, why) = (&self.dev, &self.why);
+        // autorewritten
+        let Self { dev, why, .. } = self;
         match self.what {
             What::Esp => format!(
                 "{dev}: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it: it {why}"
@@ -328,44 +330,48 @@ impl Area {
 
     /// What a restore without it leaves, and whether that starts.
     fn comes_back(&self) -> String {
-        let (made, starts) = match self.what {
-            What::Esp => (
-                if self.no_fs {
-                    "the restore makes no file system there"
-                } else if self.loader {
-                    "the restore makes it anew with this system's own boot loader and nothing else"
-                } else {
-                    "the restore makes it anew, empty"
-                },
-                match self.boots {
-                    Boots::Yes if self.loader => "",
-                    Boots::Yes => " (the source started by BIOS, without it)",
-                    _ => {
-                        ", and the restored machine may not start until its boot loader is put there"
-                    }
-                },
-            ),
-            What::BootCode | What::Mbr | What::Gap => (
-                "the restore writes none there",
-                match self.boots {
-                    Boots::Yes => " (the source started by UEFI, without it)",
-                    _ => ", and the restored machine may not start by BIOS",
-                },
-            ),
-            What::Image(_) => (
-                "the restore writes none",
-                match self.boots {
-                    Boots::Yes => ", so the restored disk boots by UEFI only",
-                    Boots::Unsure => {
-                        ", and the restored disk boots by UEFI only, though the source boots by BIOS"
-                    }
-                    Boots::No => {
-                        ", and the restored disk won't start: this 32-bit image boots by BIOS only"
-                    }
-                },
-            ),
-        };
-        format!("{made}{starts}")
+        format!("{}{}", self.left_there(), self.then_starts())
+    }
+
+    /// What load leaves in the area's place.
+    fn left_there(&self) -> &'static str {
+        // autorewritten
+        match self.what {
+            What::Esp if self.no_fs => "the restore makes no file system there",
+            What::Esp if self.loader => {
+                "the restore makes it anew with this system's own boot loader and nothing else"
+            }
+            What::Esp => "the restore makes it anew, empty",
+            What::BootCode | What::Mbr | What::Gap => "the restore writes none there",
+            What::Image(_) => "the restore writes none",
+        }
+    }
+
+    /// Whether the restored machine then starts: the rest of `left_there`'s
+    /// sentence.  (`Boots::No` is an image's only.)
+    fn then_starts(&self) -> &'static str {
+        // autorewritten
+        match (self.what, self.boots) {
+            // (With its own loader it starts: nothing to add.)
+            (What::Esp, Boots::Yes) if self.loader => "",
+            (What::Esp, Boots::Yes) => " (the source started by BIOS, without it)",
+            (What::Esp, Boots::Unsure | Boots::No) => {
+                ", and the restored machine may not start until its boot loader is put there"
+            }
+            (What::BootCode | What::Mbr | What::Gap, Boots::Yes) => {
+                " (the source started by UEFI, without it)"
+            }
+            (What::BootCode | What::Mbr | What::Gap, Boots::Unsure | Boots::No) => {
+                ", and the restored machine may not start by BIOS"
+            }
+            (What::Image(_), Boots::Yes) => ", so the restored disk boots by UEFI only",
+            (What::Image(_), Boots::Unsure) => {
+                ", and the restored disk boots by UEFI only, though the source boots by BIOS"
+            }
+            (What::Image(_), Boots::No) => {
+                ", and the restored disk won't start: this 32-bit image boots by BIOS only"
+            }
+        }
     }
 
     /// How to get it into a backup.
@@ -383,8 +389,9 @@ impl Area {
 /// For the messages that say DISKS' boot code was written with their
 /// tables: what of it wasn't, as the dump has no copy; "" where all was.
 pub(crate) fn but_unread_code(v: &Value, disks: &[&str]) -> String {
-    let not: Vec<String> = unkept(v)
-        .into_iter()
+    // autorewritten
+    let unwritten: Vec<String> = unkept(v)
+        .iter()
         .filter(|a| disks.contains(&a.disk.as_str()))
         .filter_map(|a| match a.what {
             What::BootCode => Some(format!("{}'s", a.dev)),
@@ -394,34 +401,32 @@ pub(crate) fn but_unread_code(v: &Value, disks: &[&str]) -> String {
             What::Esp | What::Image(_) => None,
         })
         .collect();
-    if not.is_empty() {
+    if unwritten.is_empty() {
         return String::new();
     }
     format!(
         " (but not {}, which the dump has no copy of)",
-        not.join(" or ")
+        unwritten.join(" or ")
     )
 }
 
 /// `dump`'s warnings for the report V, each with whether load refuses the
 /// layout for it.
 pub(super) fn dump_warnings(v: &Value) -> Vec<(String, bool)> {
+    // autorewritten
     let fam = Family::of_layout(v);
-    unkept(v)
-        .iter()
-        .map(|a| {
-            let refuses = if a.refused {
-                format!(
-                    "; bko-holt load refuses this layout unless given --accept-empty {}",
-                    a.dev
-                )
-            } else {
-                String::new()
-            };
-            let text = format!("{}; {}{refuses}; {}", a.head(), a.comes_back(), a.fix(fam));
-            (text, a.refused)
-        })
-        .collect()
+    let warning = |a: &Area| {
+        let refusal = if a.refused {
+            format!(
+                "; bko-holt load refuses this layout unless given --accept-empty {}",
+                a.dev
+            )
+        } else {
+            String::new()
+        };
+        format!("{}; {}{refusal}; {}", a.head(), a.comes_back(), a.fix(fam))
+    };
+    unkept(v).iter().map(|a| (warning(a), a.refused)).collect()
 }
 
 /// Gives `dump`'s warnings for the report V.

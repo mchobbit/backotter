@@ -1007,6 +1007,138 @@ fn mount_of(s: &Value) -> Value {
         .build()
 }
 
+impl<'a> Builder<'a> {
+    /// What the restore leaves out of the tree, by what is known when MS, the
+    /// mount stage's mounts, are: `restore`'s globs up to its scratch ones, in
+    /// their order.
+    pub(super) fn tree_globs(&self, ms: &[(String, Cmd)]) -> Vec<String> {
+        // autorewritten
+        let at: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
+        let plans = || self.btrfs.values();
+        let mut globs: Vec<String> = plans().flat_map(Plan::globs).collect();
+        let through = plans().flat_map(|p| p.alias_mount_point_globs(&at));
+        globs.extend(let_through_in_order(&globs, through.collect()));
+        globs.extend(self.left_out_pool_globs());
+        globs.extend(self.left_empty_globs());
+        let reformat = self.layout.arr(&["load_reformat", "restore_globs"]).iter();
+        globs.extend(reformat.filter_map(Value::as_str).map(str::to_string));
+        globs.extend_from_slice(&self.unlisted_globs);
+        globs.extend_from_slice(&self.moved_globs);
+        globs
+    }
+
+    /// Where the files of the backup go with MS, the mount stage's mounts, and
+    /// GLOBS, the restore's.
+    pub(super) fn landing(&self, ms: &[(String, Cmd)], globs: &[String]) -> Landing<'a> {
+        // autorewritten
+        let (places, unread) = self.places();
+        let mut of: HashMap<String, Vec<String>> = HashMap::new();
+        for (at, place) in &places {
+            if let Some(place) = place {
+                let its = of.entry(place.dir.fs.clone()).or_default();
+                its.push(at.clone());
+            }
+        }
+        let over = self.over(&places);
+        let mounts = self.made_places(ms);
+        Landing {
+            bare: self.bare(&places, &mounts),
+            empty: empty(&over, &places, &unread),
+            over,
+            places,
+            unread,
+            of,
+            mounts,
+            apart: self.apart_places(),
+            globs: by_directory(globs),
+            remade: self.remade(),
+        }
+    }
+
+    /// `Landing::apart`.
+    fn apart_places(&self) -> BTreeMap<String, Place<'a>> {
+        // autorewritten
+        let mut apart = BTreeMap::new();
+        for f in self.layout.arr(&["storage", "btrfs"]) {
+            let Some(plan) = f.get_str("uuid").and_then(|u| self.btrfs.get(u)) else {
+                continue;
+            };
+            let device = f.arr_at(&["devices"]).iter().find_map(Value::as_str);
+            let shared = plan.shared.iter().map(|s| (&s.backup, &s.path));
+            let filled = plan.filled.iter().map(|f| (&f.at, &f.path));
+            for (at, subvol) in shared.chain(filled) {
+                let own = self.place_on(device.unwrap_or_default(), subvol);
+                apart.insert(trim(at).to_string(), own);
+            }
+        }
+        apart
+    }
+
+    /// `Landing::remade`.
+    fn remade(&self) -> BTreeSet<String> {
+        let is_remade = |d: &&Value| d.at(&["content", "reformatted_from"]).is_some();
+        let remade = all_devices(&self.layout.v).filter(is_remade);
+        let names = remade.filter_map(|d| d.get_str("name"));
+        names.map(|d| self.fs_on(d)).collect()
+    }
+
+    /// `Landing::mounts`, of MS.
+    fn made_places(&self, ms: &[(String, Cmd)]) -> Places<'a> {
+        // autorewritten
+        let v = &self.layout.v;
+        // By their names here, the source's devices and datasets.
+        let mut devices = HashMap::new();
+        for d in all_devices(v).filter_map(|d| d.get_str("name")) {
+            if let Some(here) = self.names.dev(d) {
+                devices.entry(here).or_insert(d);
+            }
+        }
+        let mut sets = HashMap::new();
+        for d in v.arr_at(&["storage", "zfs", "tools", "datasets"]) {
+            if let Some(name) = d.get_str("name") {
+                sets.insert(self.zname(name), name);
+            }
+        }
+        let place = |c: &Cmd| {
+            let (what, opts, _) = mounted(c)?;
+            if let Some(name) = sets.get(what) {
+                let set = Obj::new().set("fstype", "zfs").set("source", *name);
+                return Some(self.restored(set.build()));
+            }
+            let device = *devices.get(what)?;
+            Some(self.place_on(device, &covered::subvol_by(v, device, opts)))
+        };
+        // (The last at a place is on top there.)
+        let all = ms.iter().map(|(p, c)| (trim(p).to_string(), place(c)));
+        all.collect()
+    }
+
+    /// A place of the restore where the filesystem on DEVICE is, of a btrfs its
+    /// subvolume SUBVOL.
+    fn place_on(&self, device: &str, subvol: &str) -> Place<'a> {
+        // autorewritten
+        let ty = self.layout.content(device).and_then(|c| c.get_str("type"));
+        let root = join("/", subvol);
+        let options = format!("subvol={}", covered::as_kernel(&root));
+        let mount = Obj::new()
+            .set("device", device)
+            .set("fstype", ty)
+            .set("super_options", options)
+            .set("root", root);
+        self.restored(mount.build())
+    }
+
+    /// Such a place, where MOUNT is.
+    fn restored(&self, mount: Value) -> Place<'a> {
+        Place {
+            dir: self.dir_of(&mount),
+            mount: Cow::Owned(mount),
+            by_hand: false,
+            in_doubt: false,
+        }
+    }
+}
+
 /// How a note says that a filesystem gets nothing back, and that it gets others'
 /// files.
 const EMPTY: &str = "is made anew, EMPTY";
@@ -1044,31 +1176,11 @@ fn is_astray(landing: &Landing<'_>, views: &[View<'_>]) -> bool {
     !views.is_empty() && views.iter().all(is_lost)
 }
 
-impl<'a> Builder<'a> {
+impl Builder<'_> {
     /// Whether A and B are mounts of the same filesystem, of a btrfs of the same
     /// subvolume.
     fn is_same(&self, a: &Value, b: &Value) -> bool {
         self.fs_of(a) == self.fs_of(b) && covered::subvol(a) == covered::subvol(b)
-    }
-
-    /// What the restore leaves out of the tree, by what is known when MS, the
-    /// mount stage's mounts, are: `restore`'s globs up to its scratch ones, in
-    /// their order.
-    pub(super) fn tree_globs(&self, ms: &[(String, Cmd)]) -> Vec<String> {
-        let at: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
-        let mut globs: Vec<String> = self.btrfs.values().flat_map(Plan::globs).collect();
-        let through = self.btrfs.values();
-        let through = through
-            .flat_map(|p| p.alias_mount_point_globs(&at))
-            .collect();
-        let through = let_through_in_order(&globs, through);
-        globs.extend(through);
-        globs.extend(self.left_out_pool_globs());
-        globs.extend(self.left_empty_globs());
-        let reformat = self.layout.arr(&["load_reformat", "restore_globs"]).iter();
-        globs.extend(reformat.filter_map(Value::as_str).map(str::to_string));
-        globs.extend([&self.unlisted_globs[..], &self.moved_globs].concat());
-        globs
     }
 
     /// Warnings of the files that were under a memory filesystem or an overlay
@@ -1089,99 +1201,6 @@ impl<'a> Builder<'a> {
             "WARNING: the disk's own files in {at} were under {ty} when the source was dumped. What is restored at {at} is what the backup has at {at}: not those files, unless the backup was made without that mount. If the backup has {}, the disk's own files are in it: if they are missing from {at} after the restore, restore them from there by hand",
             views.join(" or ")
         )));
-    }
-
-    /// Where the files of the backup go with MS, the mount stage's mounts, and
-    /// GLOBS, the restore's.
-    pub(super) fn landing(&self, ms: &[(String, Cmd)], globs: &[String]) -> Landing<'a> {
-        let v = &self.layout.v;
-        let (places, unread) = self.places();
-        let mut of: HashMap<String, Vec<String>> = HashMap::new();
-        for (at, place) in &places {
-            if let Some(p) = place {
-                of.entry(p.dir.fs.clone()).or_default().push(at.clone());
-            }
-        }
-        let mut apart = BTreeMap::new();
-        for f in v.arr_at(&["storage", "btrfs"]) {
-            let plan = f.get_str("uuid").and_then(|u| self.btrfs.get(u));
-            let device = f.arr_at(&["devices"]).iter().find_map(Value::as_str);
-            let shared = plan.into_iter().flat_map(|p| &p.shared);
-            let filled = plan.into_iter().flat_map(|p| &p.filled);
-            let all = shared.map(|s| (&s.backup, &s.path));
-            for (at, path) in all.chain(filled.map(|f| (&f.at, &f.path))) {
-                let own = self.place_on(device.unwrap_or_default(), path);
-                apart.insert(trim(at).to_string(), own);
-            }
-        }
-        let remade = all_devices(v).filter(|d| d.at(&["content", "reformatted_from"]).is_some());
-        let remade = remade.filter_map(|d| Some(self.fs_on(d.get_str("name")?)));
-        let over = self.over(&places);
-        let mounts = self.made_places(ms);
-        Landing {
-            bare: self.bare(&places, &mounts),
-            empty: empty(&over, &places, &unread),
-            over,
-            places,
-            unread,
-            of,
-            mounts,
-            apart,
-            globs: by_directory(globs),
-            remade: remade.collect(),
-        }
-    }
-
-    /// `Landing::mounts`, of MS.
-    fn made_places(&self, ms: &[(String, Cmd)]) -> BTreeMap<String, Option<Place<'a>>> {
-        let v = &self.layout.v;
-        // By their names here, the source's devices and datasets.
-        let mut devices = HashMap::new();
-        for d in all_devices(v).filter_map(|d| d.get_str("name")) {
-            if let Some(here) = self.names.dev(d) {
-                devices.entry(here).or_insert(d);
-            }
-        }
-        let sets = v.arr_at(&["storage", "zfs", "tools", "datasets"]).iter();
-        let sets = sets.filter_map(|d| d.get_str("name"));
-        let sets: HashMap<String, &str> = sets.map(|n| (self.zname(n), n)).collect();
-        let place = |c: &Cmd| {
-            let (what, opts, _) = mounted(c)?;
-            if let Some(name) = sets.get(what) {
-                let set = Obj::new().set("fstype", "zfs").set("source", *name);
-                return Some(self.restored(set.build()));
-            }
-            let device = *devices.get(what)?;
-            Some(self.place_on(device, &covered::subvol_by(v, device, opts)))
-        };
-        let all = ms.iter().map(|(p, c)| (trim(p).to_string(), place(c)));
-        all.collect()
-    }
-
-    /// A place of the restore where the filesystem on DEVICE is, of a btrfs its
-    /// subvolume SUBVOL.
-    fn place_on(&self, device: &str, subvol: &str) -> Place<'a> {
-        let ty = self.layout.content(device).and_then(|c| c.get_str("type"));
-        let subvol = join("/", subvol);
-        let e = Obj::new()
-            .set("device", device)
-            .set("fstype", ty)
-            .set(
-                "super_options",
-                format!("subvol={}", covered::as_kernel(&subvol)),
-            )
-            .set("root", subvol);
-        self.restored(e.build())
-    }
-
-    /// Such a place, where MOUNT is.
-    fn restored(&self, mount: Value) -> Place<'a> {
-        Place {
-            dir: self.dir_of(&mount),
-            mount: Cow::Owned(mount),
-            by_hand: false,
-            in_doubt: false,
-        }
     }
 
     /// The last look at the plan (the module doc).

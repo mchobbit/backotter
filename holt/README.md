@@ -1066,10 +1066,12 @@ format makes the booted one the bootfs, and the boot stage the other again
 once it has seen its files there.
 
 On FreeBSD and MidnightBSD, `load` writes the restored system's `zpool.cache`
-anew, and then checks that it names each new pool, as a start needs it for a
-pool that `/` isn't on: FreeBSD can delete that file on a UFS and report no
-error.  If it isn't there it tries once more, and then fails (exit 1) and says
-what to do.  If the backup didn't have the file, though the source did, `load`
+anew, as a start needs it for a pool that `/` isn't on.  FreeBSD can delete that
+file on a UFS and report no error, so ZFS writes it in the rescue system first,
+`load` checks that it names each new pool, and then copies it.  If it isn't right
+`load` tries once more, and then fails (exit 1) and says what to do.  If there is
+no such file that it can write, though the source had one (it isn't in the
+backup, or it is a link, or its folder leads outside the restored system), `load`
 warns.
 
 On FreeBSD and MidnightBSD, a backup of the running system has the ZFS

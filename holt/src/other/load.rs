@@ -1807,14 +1807,12 @@ impl Builder<'_> {
         let ps = pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
         let find = format!("set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && [ ! -L {qt}$c ] || continue; r=$(cd -P {qt}${{c%/*}} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in {qt}/*) ;; *) echo \"$c leads outside the target ($r): left as it is\" >&2; continue ;; esac; for o; do [ \"$o\" != \"$r\" ] || continue 2; done; set -- \"$@\" \"$r\"; done;");
         let (set, lacks): (String, &[&str]) = if self.fam == Some(Family::FreeBsd) {
-            (format!("{FREEBSD_CACHE} set_cache \"$1\" {ps} || exit 1"), &["fsync", "zdb"])
+            (format!("f={RUN_DIR}/zpool.cache; {FREEBSD_CACHE} set_cache {ps} || exit 1; for c; do cat \"$f\" > \"$c\" || exit 1; done; fsync \"$@\""), &["zdb"])
         } else {
-            (format!("[ $# -gt 0 ] || exit 0; for p in {ps}; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done"), &[])
+            (format!("[ $# -gt 0 ] || exit 0; for p in {ps}; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done; f=$1; shift; for c; do cat \"$f\" > \"$c\" || exit 1; done"), &[])
         };
         Some(
-            Cmd::new(&["sh", "-c", &format!(
-                "{find} {set}; f=$1; shift; for c; do cat \"$f\" > \"$c\" || exit 1; done"
-            )])
+            Cmd::new(&["sh", "-c", &format!("{find} {set}")])
             .may_lack(lacks)
             .warns()
             .why(format!(
@@ -2092,18 +2090,19 @@ fn cache_pools(
     }
 }
 
-/// `cache_rewrite` on `FreeBSD` and `MidnightBSD`: sets the cachefile of each pool to
-/// the first file, and sees to it that the file has them all.  On a UFS, where the
-/// directory's entry for a new file isn't on the disk yet, the kernel's fsync gives ZFS
-/// `ERELOOKUP`; ZFS then deletes the file, and `zpool set` ends well (tester U,
-/// 2026-12-29: 8 of 8 times; `sync` doesn't help).  A second pool isn't imported at the
-/// start then.  fsync(1) goes on until the entry is there, so it comes first.  Then the
-/// file must have each pool's GUID, by zdb, which reads the file alone (the name isn't
-/// enough: the source's own file has that too); where zdb can't say, that it isn't empty
-/// will do, as ZFS writes all of it or deletes it.  Else once more; and a file is left
-/// there after a failure, so that this step, run again, finds one.  On a root on ZFS too,
-/// where it does no harm.
-const FREEBSD_CACHE: &str = r#"[ $# -gt 0 ] || { echo "warning: the restored system has no zpool.cache, though the source had one: it may not find its pools at its start, but for the one it starts from. If so, import each once in it: zpool import -f POOL" >&2; exit 0; }; has_all() { [ -s "$f" ] || return 1; has=$(zdb -C -U "$f" 2>/dev/null); case $has in *pool_guid:*) ;; *) return 0 ;; esac; for g in $guids; do printf '%s\n' "$has" | grep -q "pool_guid: $g\$" || return 1; done; }; set_cache() { f=$1; shift; guids=; fsync "$f" "${f%/*}"; for p; do guids="$guids $(zpool get -H -o value guid "$p")"; zpool set cachefile="$f" "$p" || return 1; has_all && continue; [ -e "$f" ] || : > "$f"; fsync "$f" "${f%/*}"; zpool set cachefile="$f" "$p" || return 1; has_all && continue; [ -e "$f" ] || : > "$f"; echo "ZFS didn't write $f, though zpool set reported no error: without it the restored system doesn't find these pools at its start: $*. Run this step again. If it fails again, start the restored system, and where it stops (single-user mode) run: mount -u / && zpool import -f POOL, for each pool that zpool list doesn't show" >&2; return 1; done; };"#;
+/// `cache_rewrite` on `FreeBSD` and `MidnightBSD`.  On a UFS, where the directory's entry
+/// for a new file isn't on the disk yet, the kernel's fsync gives ZFS `ERELOOKUP`; ZFS
+/// then deletes the file, and `zpool set` ends well (tester U, 2026-12-29: 8 of 8 times;
+/// `sync` doesn't help).  A second pool isn't imported at the start then.  So ZFS writes
+/// $f, in load's own directory in the rescue system's memory, and the restored files get
+/// its contents: ZFS never has one of those to delete, and whatever fails or stops, each
+/// is there for the step to run again.
+///
+/// $f may be on a UFS too: fsync(1), which goes on until the entry is there, comes first.
+/// Then $f must have each pool's GUID, by zdb, which reads the file alone; where zdb can't
+/// say, that it isn't empty will do, as ZFS writes all of it or deletes it.  Else once
+/// more.  On a root on ZFS too, where it does no harm.
+const FREEBSD_CACHE: &str = r#"[ $# -gt 0 ] || { echo "warning: the restored system has no zpool.cache that this step can write, though the source had one (it isn't in the backup, or it is a link, or its folder leads outside the restored system): the restored system may not find its pools at its start, but for the one it starts from. If so, import each once in it: zpool import -f POOL" >&2; exit 0; }; has_all() { [ -s "$f" ] || return 1; has=$(zdb -C -U "$f" 2>/dev/null); case $has in *pool_guid:*) ;; *) return 0 ;; esac; for g in $guids; do printf '%s\n' "$has" | grep -q "pool_guid: $g\$" || return 1; done; }; set_cache() { guids=; for p; do guids="$guids $(zpool get -H -o value guid "$p")"; for try in 1 2; do : > "$f" && fsync "$f" "${f%/*}" && zpool set cachefile="$f" "$p" || return 1; has_all && continue 2; done; echo "ZFS didn't write its cache file ($f), though zpool set reported no error, so the restored system's zpool.cache still names the old pools: it wouldn't find these at its start: $*. Run this step again. If it fails again, start the restored system, and where it stops (single-user mode) run: mount -u / && zpool import -f POOL, for each pool that zpool list doesn't show" >&2; return 1; done; };"#;
 
 /// `freebsd_efi_check`: for each ESP, $1 its directory, $2 its partition and $3
 /// that's GUID.  Silent where there is no loader to start.

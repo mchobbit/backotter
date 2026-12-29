@@ -80,6 +80,12 @@ def mac_root():
                               or "~/backotter-work/test2")
 
 
+# Seconds for one platform's holt-e2.sh.  Its tests run twice, cross-built and natively: at 90111e4db
+# over 3 hours each time on freebsd and dragonfly (tests/odd_numbers.rs and plan_json.rs, whose plans wait a
+# second at each question a BSD's tools don't answer).
+E2_TIMEOUT = 8 * 3600
+
+
 def ssh(host, cmd, timeout=None):
     return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=30", "-o", "ServerAliveInterval=30",
                            ht.ssh(host), cmd], capture_output=True, text=True, timeout=timeout)
@@ -123,9 +129,11 @@ class Ref:
             cdir = f"{self.h}/t2host/holt-bin/{code}"
             e2 = os.path.join(os.path.dirname(src), "testvm/holttest1d/holt-e2.sh")
             out = f"{self.h}/e2/{p}"
+            # (First: a thread that dies here leaves no result, and cmd_run would take that for a pass.)
+            res[p] = (False, f"{h}: holt-e2.sh gave no verdict in {E2_TIMEOUT // 3600} hours; it may still run there ({out})")
             r = ssh(h, f"rm -rf {out}; mkdir -p {self.h}/e2; env HOLT_SRC={src} {e2} --reserved "
                        f"{self.name} {p} {cdir}/{p}/bko-holt {cdir}/cross/{p}/bko-holt {out} >{self.h}/e2/{p}.log 2>&1;"
-                       f" echo exit $?; cat {out}/e2.txt", timeout=4 * 3600)
+                       f" echo exit $?; cat {out}/e2.txt", timeout=E2_TIMEOUT)
             lines = r.stdout.strip().splitlines()
             res[p] = ("exit 0" in lines[:1], f"{h}: " + " | ".join(lines))
             os.makedirs(f"{self.d}/e2/{p}", exist_ok=True)

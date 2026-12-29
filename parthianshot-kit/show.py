@@ -11,3 +11,6 @@ for x in r:
         for g in F.get(k,[]): print('  -',k[0],str(g)[:420])
     v=(x.get('verdict') or {}).get('bugs',[])
     for g in v: print('  * judge bug:',g[:300])
+    for w in x.get('reviews') or []:
+        for g in w.get('findings') or []: print('  R%d'%w['round'],g['kind'],g['where'][:120],'|',g['what'][:300])
+        for g in (w.get('mend') or {}).get('per_finding',[]): print('     mend:',g[:300])

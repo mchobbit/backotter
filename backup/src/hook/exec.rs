@@ -165,21 +165,60 @@ pub struct Outcome {
 /// A relative path, or a name no folder of `PATH` has as an executable
 /// file.
 pub fn resolve(argv0: &str) -> Result<PathBuf, String> {
+    // autorewritten
     use std::os::unix::fs::PermissionsExt;
     if argv0.starts_with('/') {
         return Ok(PathBuf::from(argv0));
     }
-    if argv0.contains('/') || argv0.is_empty() {
+    if argv0.is_empty() || argv0.contains('/') {
         return Err(format!(
             "{argv0:?} is neither an absolute path nor a bare name"
         ));
     }
+    let executable = |p: &PathBuf| {
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
     PATH.split(':')
-        .map(|d| Path::new(d).join(argv0))
-        .find(|p| {
-            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .map(|dir| Path::new(dir).join(argv0))
+        .find(executable)
         .ok_or_else(|| format!("{argv0} isn't in {PATH}"))
+}
+
+/// Why the command ARGV0 (as `resolve` finds it) mustn't run as root: it,
+/// or a folder on its way (as named and as its links lead), is one another
+/// user could change.  None: it may (or isn't there: its call fails as not
+/// started).
+pub fn unsafe_command(argv0: &str) -> Option<String> {
+    let named = resolve(argv0).ok()?;
+    let real = std::fs::canonicalize(&named).ok().filter(|r| *r != named);
+    let me = bko_holt::sys::euid();
+    std::iter::once(&named)
+        .chain(&real)
+        .flat_map(|way| way.ancestors())
+        .find_map(|p| others_can_change(p, me))
+}
+
+/// Why another user could change P, a file or folder: it belongs to one who
+/// is neither root nor ME (the run's own), or others than its owner may
+/// write it (a folder with the sticky bit set excepted: only a file's owner
+/// may replace it there).  None too when P can't be looked at.
+fn others_can_change(p: &Path, me: u32) -> Option<String> {
+    // autorewritten
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    let (owner, mode) = (m.uid(), m.mode());
+    if owner != 0 && owner != me {
+        return Some(format!("{} belongs to user {owner}", p.display()));
+    }
+    let sticky_folder = m.is_dir() && mode & 0o1000 != 0;
+    if mode & 0o022 != 0 && !sticky_folder {
+        return Some(format!(
+            "{} can be written by others than its owner (mode {:04o})",
+            p.display(),
+            mode & 0o7777
+        ));
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -702,43 +741,6 @@ pub fn run(c: &Cmd<'_>) -> Outcome {
         tail,
         left_open,
     }
-}
-
-/// Why the command ARGV0 (as `resolve` finds it) mustn't run as root:
-/// it, or a folder on its way (as named and as its links lead), belongs
-/// to another user than root (or the run's own), or others than its owner
-/// may write it (a folder with the sticky bit set excepted: only a file's
-/// owner may replace it there).  None: it may (or isn't there: its call
-/// fails as not started).
-pub fn unsafe_command(argv0: &str) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let exe = resolve(argv0).ok()?;
-    let me = bko_holt::sys::euid();
-    let mut ways = vec![exe.clone()];
-    if let Ok(real) = std::fs::canonicalize(&exe) {
-        if real != exe {
-            ways.push(real);
-        }
-    }
-    for way in &ways {
-        for p in way.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-            let Ok(m) = std::fs::metadata(p) else {
-                continue;
-            };
-            let mode = m.mode();
-            if m.uid() != 0 && m.uid() != me {
-                return Some(format!("{} belongs to user {}", p.display(), m.uid()));
-            }
-            if mode & 0o022 != 0 && !(m.is_dir() && mode & 0o1000 != 0) {
-                return Some(format!(
-                    "{} can be written by others than its owner (mode {:04o})",
-                    p.display(),
-                    mode & 0o7777
-                ));
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]

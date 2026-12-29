@@ -237,16 +237,15 @@ pub struct Use {
 impl Use {
     /// How MOUNTS and sysfs's holders use partition P (its dump JSON).
     fn of(sys: &Sys, p: &Value, mounts: &[Mount]) -> Use {
+        // autorewritten
         let mut u = Use::default();
         for m in mounts.iter().filter(|m| mount_is_of(sys, m, p)) {
             u.mounted = true;
+            // mountinfo's first option is "rw" or "ro".
             u.rw |= m.options.split(',').next() == Some("rw");
         }
-        for h in strs(p, "holders") {
-            if sys
-                .read_trim(&format!("/sys/block/{h}/dm/uuid"))
-                .is_some_and(|x| x.starts_with("CRYPT-VERITY-"))
-            {
+        for holder in strs(p, "holders") {
+            if is_verity(sys, holder) {
                 u.verity = true;
             } else {
                 u.held = true;
@@ -256,29 +255,35 @@ impl Use {
     }
 }
 
-fn strs<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a str> {
-    v.get(k)
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+/// Whether the block device HOLDER is a dm-verity one.
+fn is_verity(sys: &Sys, holder: &str) -> bool {
+    sys.read_trim(&format!("/sys/block/{holder}/dm/uuid"))
+        .is_some_and(|uuid| uuid.starts_with("CRYPT-VERITY-"))
 }
 
 /// Whether mount M is of partition P itself: by device number, or (btrfs
-/// and others have an anonymous one, 0:NN) by the device its source names.
+/// and others have an anonymous one, 0:NN) by the device its source names:
+/// P's path, one of its links, or a link that leads to its node.
 fn mount_is_of(sys: &Sys, m: &Mount, p: &Value) -> bool {
-    let str_of = |k: &str| p.get(k).and_then(Value::as_str).filter(|x| !x.is_empty());
-    if str_of("devno") == Some(m.devno.as_str()) {
+    // autorewritten
+    let is = |key: &str, value: &str| p.get_str(key) == Some(value);
+    // Two unknown device numbers ("") are no match.
+    if !m.devno.is_empty() && is("devno", &m.devno) {
         return true;
     }
-    m.source.starts_with("/dev/")
-        && (str_of("path") == Some(m.source.as_str())
-            || strs(p, "links").any(|l| l == m.source)
-            || std::fs::canonicalize(sys.p(&m.source)).is_ok_and(|c| {
-                c.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| Some(n) == str_of("name"))
-            }))
+    let source = m.source.as_str();
+    let is_link_to_p = || {
+        let name = p.get_str("name");
+        std::fs::canonicalize(sys.p(source))
+            .is_ok_and(|node| name.is_some_and(|n| node.file_name() == Some(n.as_ref())))
+    };
+    source.starts_with("/dev/")
+        && (is("path", source) || strs(p, "links").any(|l| l == source) || is_link_to_p())
+}
+
+/// The strings in V's array K; none if it has no such array.
+fn strs<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a str> {
+    v.get_arr(k).into_iter().flatten().filter_map(Value::as_str)
 }
 
 /// The image path of the partition PARTUUID in the backup's tree.

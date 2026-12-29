@@ -11,7 +11,7 @@
 #   ht1-debug.sh GUEST build [SRC]    build bko-holt from SRC (default
 #                                     ~/backotter-work/holt-src) with
 #                                     build-holt.sh: on the host for Linux
-#                                     (its Rust, 1.85.1), in a build guest
+#                                     (rustup's 1.95.0), in a build guest
 #                                     kept up between builds otherwise
 #   ht1-debug.sh GUEST again [STAGE]  a rebuild without the safety checks,
 #                                     through STAGE (default: close), the

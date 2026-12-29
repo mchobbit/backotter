@@ -78,7 +78,7 @@
         backward when T has it applied).  Exit 0 tests only, 1 refused
   og2 mutants-slices [--tree T] [--count] [--json]   S6's cargo-mutants slices (og2lib/mutants.py):
         file, test filter, lines, the counts and shards the jobs learnt (OG2_ROOT/s6/state.json);
-        --count lists each slice's mutants here (cargo-mutants on 1.94.1: a build host)
+        --count lists each slice's mutants here (cargo-mutants on 1.95.0: a build host)
   og2 fuzz-table [--json]           S1's per-target index (og2lib/fuzz.py, OG2_ROOT/fuzz/index.json): jobs,
         windows, slot-hours, the cov end point, still rising, new SIGs, findings, known hits, corpus
         (§17.1's data table); `og2 collect` folds each fuzz job in and streams new corpus units to the master

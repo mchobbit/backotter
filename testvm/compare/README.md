@@ -225,7 +225,7 @@ prep-rustic-src.sh's lock is kept per manifest digest.  `BKO_PROFILE=fast`
 is for fix rounds: the last round of a batch is built release.
 
 The host-side Rust (prep-rustic-src.sh's cargo on every builder, and the
-Linux rustic-bko where that unit lands) is rustup's 1.94.1, named in `RUSTUP_TOOLCHAIN`
+Linux rustic-bko where that unit lands) is rustup's 1.95.0, named in `RUSTUP_TOOLCHAIN`
 (`BKO_RUST_TOOLCHAIN` changes it), never the host's rustup default, which a
 reinstall can reset (Chopin's went to 1.85.1, too old for rustic's
 dependencies).  The deal keeps the Linux unit off a host whose Rust has no

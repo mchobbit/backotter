@@ -310,7 +310,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   boot areas.
 
 HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
-has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1
+has which pass; Bazzite's are `kinoite44` and `kinoite45`, its Kinoite base, and BackShot1
 is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
 `chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
 root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,
@@ -370,10 +370,11 @@ native encryption with its key file in each initramfs, in HoltTest1V:
 (the clone as a full copy), takes the passphrase by `--key-file`, rebuilds
 the default one's initramfs, installs no loader and makes both NVRAM
 entries; docs/design/zfsbootmenu.md).  Build it static
-(`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target
-x86_64-unknown-linux-gnu`) to run it on musl systems such as Alpine and Void
+(`RUSTFLAGS="-C target-feature=+crt-static -C llvm-args=-unroll-runtime=false"
+cargo build --release --target x86_64-unknown-linux-gnu`; "Building" says why
+the second flag) to run it on musl systems such as Alpine and Void
 too; on the other systems, build it there
-(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.85).
+(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.95).
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
 from the devices themselves.  As another user `dump` falls back to udev's
 database and says so under `warnings`; `load` won't plan from such a dump.
@@ -670,10 +671,25 @@ hand, then `--only boot`.
   null), which a blank partition hasn't.  (A partition of swap's or a reserved
   type has it only where udev names what is there; closed LUKS on one is
   refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
-  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system a whole disk without
-  a partition table has `unrecognised` too, where udev names what is on it:
-  `dump` warns that no backup has that, and a restore needs no target for the
-  disk, so it doesn't erase it.
+  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system but
+  SteamOS a partition, an md array, an open LUKS container and a whole disk
+  without a partition table have `unrecognised` too, where udev names what is
+  on it (BitLocker, ReiserFS) and nothing had it in use: `dump` warns that no
+  backup has that, and `load` refuses to erase it on the source's own disk
+  until `--accept-empty` names it.  A whole disk needs no target, so only a
+  restore of another disk onto it is refused.  An NTFS or exFAT (Windows'
+  partition) that nothing had mounted is warned of and refused in the same way:
+  `load` doesn't make those, and leaves their place empty.
+- What no backup of files has of an imported ZFS pool: its volumes (a Proxmox
+  virtual machine's disk) and the datasets that nothing had mounted, or that
+  another mount hid.  A restore destroys the pool and makes it anew, so onto
+  the pool's own disks `load` refuses (exit 4), and names each, until
+  `--accept-empty POOL` (or a device of the pool) gives up all of it, or
+  `--accept-empty POOL/DATASET` that one and what is below it.  A restore of
+  a Proxmox server in place, from a script too, needs that.  Copy the volumes
+  off first (`zfs send`; vzdump).  Not refused: a blank or other disk, a
+  dataset of 256 KiB or less, a clone with next to nothing of its own (a note
+  names those), and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,
@@ -1037,21 +1053,31 @@ bko-recovery-words check aban abil able ...   # or the words on standard input
 
 ## Building
 
-No dependencies; builds offline with Debian 13's own cargo (1.85):
+No dependencies; builds offline with Rust 1.95 or later (rustup's: Debian 13's
+own, 1.85, is too old):
 
 ```
-cargo build --release      # target/release/bko-holt (and bko-recovery-words)
+RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo build --release
+# target/release/bko-holt (and bko-recovery-words)
 ```
+
+Don't leave that flag out: Rust before 1.100.0 has a fault that can silently
+make a wrong program (Rust issue 164297), and the flag stops it.  Our build
+scripts add it themselves.  All about it, and when it may go:
+`docs/rust-fault-164297.md`.
 
 The shipped Linux binary is built on Chopin by
-`testvm/holttest1d/build-holt.sh linux` with rustup's 1.94.1, named in
+`testvm/holttest1d/build-holt.sh linux` with rustup's 1.95.0, named in
 `RUSTUP_TOOLCHAIN` (`HOLT_RUST_TOOLCHAIN` changes it), never the host's
-rustup default: that is the Rust the shipped builds have used, so a host
-whose default changes (Chopin's reinstall reset it) still builds the same.
-Holt itself still builds with 1.85 (`rust-version`).  Without that
-toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
+rustup default: a host whose default changes (Chopin's reinstall reset it)
+still builds the same.  1.95 is also the oldest Rust that bko-holt promises
+to build with (`rust-version`).  Without that
+toolchain it stops and says how to add it (`rustup toolchain install 1.95.0
 --profile minimal`).  The other systems build with their own packaged Rust,
-1.85 or later.
+1.95 or later, but for Haiku, whose newest is 1.94.1: `build-holt.sh haiku`
+passes cargo `--ignore-rust-version` until HaikuPorts has 1.95.  So the code
+must not use anything newer than 1.94.1 yet: gate:holt and gate:rescue
+check that too (their `haiku` step).
 
 `testvm/list-decisions [NAME]` lists the design decisions marked in the
 source (`DECISION(name)`), of every program here.

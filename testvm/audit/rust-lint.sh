@@ -24,12 +24,12 @@
 #                  (audit-hosts.py probe: rustup's toolchains, targets and
 #                  components, flock, time, cc) and pick-host ranks them by
 #                  room for RESERVE; audit-hosts.py lint-plan deals the
-#                  targets: the best host that has rustup 1.94.1 with clippy
-#                  and rustfmt and 1.85.1 is the primary (fmt, doc, holt's
+#                  targets: the best host that has rustup 1.95.0 with clippy
+#                  and rustfmt, and the floor's, is the primary (fmt, doc, holt's
 #                  parser pass and floor check, --tests, rustic, and its
 #                  share of the targets), and up to N-1 more run clippy over
 #                  the rest of the targets, each target only on a host with
-#                  its std (1.94.1's rust-std; openbsd, dragonfly and haiku
+#                  its std (1.95.0's rust-std; openbsd, dragonfly and haiku
 #                  nightly-2026-10-31 with clippy and rust-src).  A host
 #                  left out says why, with the rustup command that would add
 #                  what it lacks.  The hosts' outputs merge into one raw/
@@ -43,8 +43,9 @@
 #                  triples; default all of them.  holt is linted for each;
 #                  rustic_core for all but the two musl ones (its lib only,
 #                  off Linux); rustic for linux only.  fmt, doc, holt's
-#                  parser pass and its 1.85.1 check run once, on linux
-#   --tests        also holt's cargo test, on 1.85.1 and 1.94.1 (the forks'
+#                  parser pass and its floor check run once, on linux
+#   --tests        also holt's cargo test, on 1.95.0, and the floor's when
+#                  that is another version (the forks'
 #                  tests are fork-tests.sh's)
 #   --baseline     write testvm/audit/rust/baseline.txt from this run (commit
 #                  it, with the scope files if they changed)

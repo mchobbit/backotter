@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -365,6 +366,12 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                 return f.read()
 
         master, slave = os.openpty()
+        # No echo: nothing here reads the master, and on macOS the last close of the slave waits
+        # for what is unread there, for good once a process of the session has opened /dev/tty,
+        # as its /bin/sh does (2026-12-28: bash never got through its exit).
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
         with open(os.path.join(lib.dir, "out"), "wb") as out:
             p = subprocess.Popen([BASH, "-c", f'BKO_CONSOLE_LIB=1 . "{LINUX}"\nSELF="{LINUX}"\n' + lib.stubs() + body],
                                  stdin=slave, stdout=out, stderr=out, start_new_session=True)
@@ -381,13 +388,14 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                 self.assertEqual(p.wait(timeout=30), 0)
                 return text(), time.monotonic() - began
             finally:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
+                # The master first: closing it ends such a wait, and a kill does not.
                 try:
                     os.close(master)
                 except OSError:
                     pass    # a step closed it
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=30)
 
     def test_the_first_notes_show_the_address_above_the_remote_access_note(self):
         lib = self.lib()

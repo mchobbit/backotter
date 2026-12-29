@@ -960,7 +960,7 @@ class SpecJson(unittest.TestCase):
 
     def test_entries_and_kinds(self):
         names = self.sf.names()
-        self.assertEqual(len(names), 124)   # 119 (mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin, qubes43), and A6's five arm64 sources
+        self.assertEqual(len(names), 125)   # 120 (kinoite45, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, deepin25, ultramarine45, steamos3, debian14, gnomeos51, gnomeos51-tpm, rocky10-thinlvm, lubuntu2604, peppermint, sparky, openkylin, qubes43), and A6's five arm64 sources
         text = rd(os.path.join(WT, "testvm", "holttest1d", "ht1.sh"))
         m = re.search(r'case \$G in\n(.*?)\nesac', text, re.S)
         bsd = re.search(r"^\s*(\S+)\)\s*\n\s*exec .*ht1-bsd\.sh", m.group(1), re.M).group(1).split("|")
@@ -2491,6 +2491,25 @@ vm_boot() {
     def test_up_at_once(self):
         rc, err, calls, _ = self.run_fn(["up"])
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
+
+
+# --- build-holt.sh: Haiku's Rust is older than our rust-version ------------------------------------
+
+class BuildHoltHaikuFloor(unittest.TestCase):
+    """Haiku's packaged Rust is 1.94.1 and our rust-version 1.95: cargo gets --ignore-rust-version in
+    Haiku's guest, for both programs, and in no other platform's."""
+
+    def test_haiku_alone(self):
+        with open(os.path.join(WT, "testvm", "holttest1d", "build-holt.sh"), encoding="utf-8") as f:
+            text = f.read()
+        m = re.search(r'^no_floor=\n.*no_floor=.*$', text, re.M)
+        self.assertIsNotNone(m, "build-holt.sh sets no_floor")
+        for plat, want in (("haiku", " --ignore-rust-version"), ("freebsd", ""), ("illumos", "")):
+            p = subprocess.run(["bash", "-euc", m.group(0) + '\nprintf %s "$no_floor"'], capture_output=True, text=True,
+                               env=dict(os.environ, PLATFORM=plat), timeout=10)
+            self.assertEqual((p.returncode, p.stdout), (0, want), plat)
+        for d in ("/tmp/rescue/rescue", "/tmp/holt"):   # (UNROLL_FIX: Rust issue 164297)
+            self.assertIn(f"cd {d} && env RUSTFLAGS='$UNROLL_FIX' cargo build --release --offline$no_floor 2>&1", text)
 
 
 # --- build-holt.sh: illumos's VM build needs no libgcc_s ------------------------------------------

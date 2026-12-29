@@ -7,8 +7,11 @@
 //! listings and package marks (steps 6, 10: snap/) and the live tree
 //! (steps 8, 10).
 
+use super::bundle::{self, Programs};
+use super::place::Places;
 use super::{Host, Paths, Start, TargetRoom, busy};
 use crate::exit::{Exit, Stop};
+use crate::program::Program;
 use crate::store::Machine;
 use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
 use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
@@ -82,6 +85,8 @@ pub const TARGET_DIR: &str = "/run/bko-backup/target";
 /// The machine.
 pub struct System {
     paths: Paths,
+    /// The bundle's programs, once `open_bundle` checked them.
+    programs: Option<Programs>,
     /// The rescue sticks' machinery, made at its first use (after `start`:
     /// in the namespace).  Before the lock and the namespace, so that its
     /// mount goes first.
@@ -107,6 +112,7 @@ impl Default for System {
     fn default() -> Self {
         System {
             paths: Paths::system(),
+            programs: None,
             stick: None,
             lock: None,
             namespace: None,
@@ -136,6 +142,34 @@ impl Drop for System {
             }
             let _ = c.wait();
         }
+    }
+}
+
+/// This program, whatever is at its path now: its bytes.  For its path,
+/// `own_path`.
+pub(crate) const SELF_EXE: &str = "/proc/self/exe";
+
+/// This program's path, read once, before the first `ns::enter`: the mount
+/// it was started from stays the earlier namespace's.  When this was the
+/// only process there (a unit with `PrivateTmp=yes`, say), that namespace
+/// ends with `enter`, and the kernel then tells the path from that mount's
+/// root (`/lib/backotter/bko-backup` where `/usr/local` is a mount).  Once
+/// a process, not a `System`: setup's first run has one of its own, after
+/// setup's namespace.
+pub(crate) fn own_path() -> Result<PathBuf, Stop> {
+    static PATH: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| std::fs::read_link(SELF_EXE).map_err(|e| e.to_string()))
+        .clone()
+        .map_err(|e| Stop::new(Exit::Failed, "bundle", format!("{SELF_EXE}: {e}")))
+}
+
+impl System {
+    /// The bundle's bko-holt, as `open_bundle` checked it.
+    fn holt(&self) -> Result<Program, Stop> {
+        self.programs
+            .as_ref()
+            .map(|p| p.holt.clone())
+            .ok_or_else(|| Stop::new(Exit::Failed, "internal", "the bundle wasn't checked"))
     }
 }
 
@@ -217,6 +251,7 @@ impl Host for System {
         if bko_holt::sys::euid() != 0 {
             return Err(Stop::new(Exit::Refused, "not_root", "run it as root"));
         }
+        own_path()?;
         if how == Start::Status {
             let n = ns::enter().map_err(|e| Stop::new(Exit::Failed, "namespace_failed", e))?;
             self.namespace = Some(n);
@@ -278,6 +313,26 @@ impl Host for System {
             self.swept = swept;
         }
         prepare::solus_esp(say).map(|_| ())
+    }
+
+    fn open_bundle(&mut self, say: &mut dyn FnMut(&str)) -> Result<Programs, Stop> {
+        let exe = own_path()?;
+        let (dir, own) = Places::default().for_command(&exe)?;
+        let p = bundle::open(&dir, &self.paths.work)?;
+        let running = bko_holt::bytes::sha256_file(Path::new(SELF_EXE))
+            .map_err(|e| Stop::new(Exit::Failed, "bundle", format!("{SELF_EXE}: {e}")))?;
+        if own {
+            bundle::same_round(&p, &running)?;
+        } else if p.backup.as_ref() != Some(&running) {
+            say(&format!(
+                "{} is another version than the BackOtter installed in {}, whose bko-holt and rustic-bko it uses",
+                exe.display(),
+                dir.display()
+            ));
+        }
+        self.paths.bundle = dir;
+        self.programs = Some(p.clone());
+        Ok(p)
     }
 
     fn databases(&mut self) -> Vec<crate::hook::db::Db> {
@@ -409,7 +464,11 @@ impl Host for System {
             );
             return;
         };
-        match tool::run(&inh, &["--list".into()], Duration::from_secs(30)) {
+        match tool::run(
+            &inh.as_path().into(),
+            &["--list".into()],
+            Duration::from_secs(30),
+        ) {
             Ok(o) if o.ok() => {}
             _ => {
                 say(&format!(
@@ -490,10 +549,7 @@ impl Host for System {
     }
 
     fn build_tree(&mut self, plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
-        let o = build::Options {
-            holt: self.paths.holt(),
-            ..build::Options::default()
-        };
+        let o = build::Options::new(self.holt()?);
         let t = build::Tree::build(plan, &o, say)?;
         let dir = t.dir.clone();
         self.tree = Some(t);
@@ -556,7 +612,7 @@ impl Host for System {
         say: &mut dyn FnMut(&str),
     ) -> Result<snap::Taken, Stop> {
         let mut taken = snap::Taken::default();
-        let holt = self.paths.holt();
+        let holt = self.holt()?;
         for g in &sp.groups {
             match g {
                 snap::Group::Btrfs(p) => self.snaps.views(p, &mut taken),
@@ -706,7 +762,7 @@ fn btrfs_usage(uuid: &str) -> Option<snap::btrfs::Usage> {
 fn carriers(uuid: &str) -> Option<Vec<String>> {
     let blkid = tool::which("blkid")?;
     let o = tool::run(
-        &blkid,
+        &blkid.into(),
         &[
             "-c".into(),
             "/dev/null".into(),

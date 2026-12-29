@@ -237,7 +237,7 @@ class Mutants(og2test.Og2Case):
                           "2", "--jobs", "2", "--output", "/o", "--shard", "2/5", "--re", "check_bytes", "--", "--lib",
                           "luksfetch::"])
         self.assertEqual(MU.argv("cargo", "/t", sl, list_=True)[-1], "--list")
-        self.assertEqual(MU.env_for()["RUSTUP_TOOLCHAIN"], "1.94.1")
+        self.assertEqual(MU.env_for()["RUSTUP_TOOLCHAIN"], "1.95.0")
 
     def test_count_shards_and_descriptions(self):
         self.assertEqual(MU.count_listing(fixture("mutants-list.txt")), 10)

@@ -5543,8 +5543,8 @@ impl Builder<'_> {
             .filter_map(|p| {
                 let n = s(p, "name")?;
                 let ty = p
-                    .at(&["content", "type"])
-                    .and_then(Value::as_str)
+                    .str_at(&["content", "type"])
+                    .or(p.str_at(&["unrecognised", "type"]))
                     .unwrap_or("nothing recognised")
                     .to_string();
                 Some((n, ty))
@@ -11440,55 +11440,6 @@ impl Builder<'_> {
         self.illumos_be_notes();
         self.unbacked_bootfs_note();
         self.unmounted_note();
-    }
-
-    /// The datasets the dump found unmounted, so a backup has no source for
-    /// them, that held more than 1 MiB (freebsd-bs1's `check_coverage`
-    /// threshold, which empty containers stay under): made empty, said
-    /// (audit zfs-8), as a locked boot environment is by the dump.  Only
-    /// where the dump lists its backup sources (older ones don't) and has
-    /// none for the dataset.
-    fn unmounted_note(&mut self) {
-        let Some(sources) = self
-            .layout
-            .v
-            .at(&["storage", "backup_sources"])
-            .and_then(Value::as_array)
-        else {
-            return;
-        };
-        let backed: Vec<String> = sources.iter().filter_map(|b| s(b, "source")).collect();
-        let empty: Vec<String> = self
-            .layout
-            .arr(&["storage", "zfs", "tools", "datasets"])
-            .iter()
-            .filter(|d| {
-                s(d, "type").as_deref() == Some("filesystem")
-                    && s(d, "mounted").as_deref() == Some("no")
-                    && num(d, "referenced").is_some_and(|r| r > 1 << 20)
-                    && s(d, "name").is_some_and(|n| !backed.contains(&n))
-            })
-            .filter_map(|d| {
-                Some(format!(
-                    "{} ({})",
-                    s(d, "name")?,
-                    crate::report::human(num(d, "referenced")?)
-                ))
-            })
-            .collect();
-        if empty.is_empty() {
-            return;
-        }
-        let (shown, more) = empty.split_at(empty.len().min(10));
-        self.notes.push(format!(
-            "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}{}; they are made empty (mount them, or load their keys, and dump and back up again to have them)",
-            shown.join(", "),
-            if more.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} more", more.len())
-            }
-        ));
     }
 
     fn make_dataset(&mut self, ds: &Value, out: &mut Vec<Cmd>) {

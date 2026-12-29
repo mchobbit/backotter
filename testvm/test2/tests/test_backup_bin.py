@@ -37,12 +37,13 @@ R = TR.R
 BASH = shutil.which("bash")
 LINUX = sys.platform.startswith("linux") and shutil.which("flock")
 B40, H40 = "b" * 40, "a" * 40
+UNROLL_FIX = "-C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/rust-fault-164297.md)
 RUSTIC = "c" * 40 + " (local)\nrustic_core " + "d" * 40 + " (local)\n"
 
 
-def build_note(data, commit=B40, version="0.1.0"):
+def build_note(data, commit=B40, version="0.1.0", flag=" " + UNROLL_FIX):
     """build-holt.sh's NAME.build beside a binary of the bytes DATA."""
-    return f"sha256 {sha(data)}\ncommit {commit}\nversion {version}\n"
+    return f"sha256 {sha(data)}\ncommit {commit}\nversion {version}\nrust unknown{flag}\n"
 
 THREE = ("bko-backup", "bko-holt", "rustic-bko")
 ELF = {"linux": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\x3e\0",
@@ -110,7 +111,7 @@ class BuildHolt(unittest.TestCase):
         t = {"linux": "x86_64", "linux-arm64": "aarch64"}[plat] + "-unknown-linux-gnu"
         name = {"backup": "bko-backup", "holt": "bko-holt"}[crate]
         b, src = os.path.join(self.d, "bin"), src or os.path.join(self.d, "tree")
-        wr(os.path.join(b, "cargo"), f"#!/bin/sh\nmkdir -p '{self.d}/{rel}/{t}/release'\n"
+        wr(os.path.join(b, "cargo"), f"#!/bin/sh\necho \"$RUSTFLAGS\" >'{self.d}/rustflags'\nmkdir -p '{self.d}/{rel}/{t}/release'\n"
            f"printf '#!/bin/sh\\necho {name} 1.2.3\\n' >'{self.d}/{rel}/{t}/release/{name}'\n"
            f"chmod 755 '{self.d}/{rel}/{t}/release/{name}'\n", 0o755)
         wr(os.path.join(b, "readelf"), f"#!/bin/sh\necho '{readelf}'\n", 0o755)
@@ -135,6 +136,7 @@ class BuildHolt(unittest.TestCase):
                 out = os.path.join(self.d, "out")
                 self.assertEqual(rd(os.path.join(out, name + ".build")),
                                  build_note(rd(os.path.join(out, name), "rb"), version="1.2.3"))
+                self.assertEqual(rd(os.path.join(self.d, "rustflags")), f"-C target-feature=+crt-static {UNROLL_FIX}\n")
 
     @unittest.skipUnless(LINUX, "needs GNU realpath")
     def test_a_bko_holt_that_is_not_static_does_not_land(self):
@@ -196,13 +198,15 @@ class BuildHolt(unittest.TestCase):
                 for c in ("holt", "backup")]
         self.assertEqual(sorted(prof[0].split("\n")), sorted(prof[1].split("\n")))
         self.assertIn("lto = true", prof[1])
-        self.assertEqual(rd(BUILD_HOLT).count('RUSTFLAGS="-C target-feature=+crt-static"'), 2)
+        self.assertEqual(rd(BUILD_HOLT).count('RUSTFLAGS="-C target-feature=+crt-static $UNROLL_FIX"'), 2)
 
 
 class Untouched(unittest.TestCase):
     """bko-backup lives outside holt/ so that its commits make no HoltTest2 cell due (decision 2)."""
 
-    PATHS = ["backup/src/main.rs", "backup/Cargo.toml", "backup/Cargo.lock", "backup/tests/run_whole.rs"]
+    PATHS = ["backup/src/main.rs", "backup/Cargo.toml", "backup/Cargo.lock", "backup/tests/run_whole.rs",
+             "stick/backup-package.sh", "stick/backup-package-install.sh", "stick/backup-package-remove.sh",
+             "stick/backup-package-licence.txt"]
 
     def test_not_in_holts_code(self):
         self.assertEqual(carry.holt_code_paths(self.PATHS + ["holt/src/main.rs"]), ["holt/src/main.rs"])
@@ -254,7 +258,7 @@ class SetCase(unittest.TestCase):
 
     def env(self, **over):
         e = dict(os.environ, BKO_WORK=self.w, BACKUP_BUILD=self.src, PATH=self.bin + os.pathsep + os.environ["PATH"])
-        for k in ("BACKUP_BIN", "HOLT_BIN", "BKO_BIN", "BKO_IMG_DIR", "T2_HOST_ROOT", "SOURCE_DATE_EPOCH"):
+        for k in ("BACKUP_BIN", "HOLT_BIN", "BKO_BIN", "BKO_IMG_DIR", "T2_HOST_ROOT", "SOURCE_DATE_EPOCH", "BKO_ALLOW_NO_UNROLL_FIX"):
             e.pop(k, None)
         e.update(over)
         return e
@@ -294,6 +298,15 @@ class Refresh(SetCase):
         self.assertNotIn("note:", r.stderr)
         # Never inside holt-bin, which is as it was.
         self.assertEqual(sorted(os.listdir(os.path.join(self.w, "holt-bin"))), ["SHA256SUMS", "linux", "linux-arm64"])
+
+    def test_a_build_without_the_flag_of_164297_refuses(self):
+        data, note = program("bko-backup", "linux"), os.path.join(self.src, "linux", "bko-backup.build")
+        for text in (build_note(data, flag=""), "".join(build_note(data).splitlines(True)[:3])):   # (no rust line: an older script's)
+            wr(note, text)
+            self.refused(self.refresh(), "linux/bko-backup's record names no -unroll-runtime=false", "Rust issue 164297")
+        r = self.refresh(BKO_ALLOW_NO_UNROLL_FIX="1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("linux/bko-backup is without the flag against Rust issue 164297: taken anyway", r.stderr)
 
     def test_one_architecture_keeps_the_others_lines(self):
         self.assertEqual(self.refresh().returncode, 0)
@@ -609,7 +622,8 @@ class RefreshHoltArm64(unittest.TestCase):
         for rel in rels:
             wr(os.path.join(self.src, rel), rel + "\n", 0o755)
         wr(os.path.join(self.src, "SHA256SUMS"), "".join(f"{sha(rel + chr(10))}  {rel}\n" for rel in self.builds))
-        wr(os.path.join(self.src, "BUILD-INFO"), f"bko-holt code {self.CODE} (holt {H40[:7]}), HoltTest2's builds\n")
+        wr(os.path.join(self.src, "BUILD-INFO"), f"bko-holt code {self.CODE} (holt {H40[:7]}), HoltTest2's builds\n" +
+           "".join(f"sha256 {sha(rel + chr(10))} {rel} rustc 1.95.0 {UNROLL_FIX} host x\n" for rel in self.builds))
 
     def run_it(self, *plats):
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-holt.sh"), H40, self.CODE] + list(plats),
@@ -638,7 +652,8 @@ class RefreshHoltArm64(unittest.TestCase):
     def test_a_binary_of_unknown_source_refuses(self):
         for note, say in ((None, "bko-holt.build: HoltTest2 doesn't build linux-arm64's"),
                           (build_note("another", H40), "bko-holt.build says"),
-                          (build_note("linux-arm64/bko-holt\n", B40), "was built from commit " + B40)):
+                          (build_note("linux-arm64/bko-holt\n", B40), "was built from commit " + B40),
+                          (build_note("linux-arm64/bko-holt\n", H40, flag=""), "names no -unroll-runtime=false")):
             with self.subTest(say=say):
                 os.remove(self.note) if note is None else wr(self.note, note)
                 r = self.run_it("linux", "linux-arm64")
@@ -687,8 +702,9 @@ class BinInstall(unittest.TestCase):
         sums = {}
         for p in plats:
             for n in ("restic-bko", "rustic-bko", "rustic-commit"):
-                wr(os.path.join(d, p, n), f"{n} {p} {tag}\n", 0o755)
-                sums[f"./{n}" if own else f"./{p}/{n}"] = sha(f"{n} {p} {tag}\n")
+                text = f"{n} {p} {tag}\n" + (UNROLL_FIX + "\n" if n == "rustic-commit" else "")
+                wr(os.path.join(d, p, n), text, 0o755)
+                sums[f"./{n}" if own else f"./{p}/{n}"] = sha(text)
         wr(os.path.join(d, plats[0], "SHA256SUMS") if own else os.path.join(d, "SHA256SUMS"),
            "".join(f"{s}  {n}\n" for n, s in sorted(sums.items())))
 
@@ -764,16 +780,18 @@ class BinInstallProfile(unittest.TestCase):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-bin-profile-"))
         self.addCleanup(shutil.rmtree, self.t, True)
 
-    def install(self, env=None, **lines):
-        """A round of RELEASE's platforms, LINES' ones with another profile line, installed."""
+    def install(self, env=None, nofix=(), **lines):
+        """A round of RELEASE's platforms, LINES' ones with another profile line, installed.  NOFIX's were
+        built before the flag against Rust issue 164297."""
         r, sums = os.path.join(self.t, "roundrel19", "bin"), ""
         for p, line in dict(self.RELEASE, **lines).items():
             for n, text in (("restic-bko", "x"), ("rustic-bko", "y"), ("restic-bko.digest", "go version go1.26.10 linux/amd64\n"),
-                            ("rustic-bko.digest", f"rustic-bko {p}, native\nsources 1 2\n{line}\ndigest 3\n")):
+                            ("rustic-bko.digest", f"rustic-bko {p}, native\nsources 1 2\n{line}\ndigest 3\n"),
+                            ("rustic-commit", RUSTIC + "rustc 1.95.0 " + ("" if p in nofix else UNROLL_FIX) + "\n")):
                 wr(os.path.join(r, p, n), text)
                 sums += f"{sha(text)}  ./{p}/{n}\n"
         wr(os.path.join(r, "SHA256SUMS"), sums)
-        e = {k: v for k, v in os.environ.items() if k != "BKO_ALLOW_FAST_PROFILE"}
+        e = {k: v for k, v in os.environ.items() if k not in ("BKO_ALLOW_FAST_PROFILE", "BKO_ALLOW_NO_UNROLL_FIX")}
         return subprocess.run([BASH, os.path.join(STICK, "bko-bin-install.sh"), "rel19"],
                               env=dict(e, BKO_WORK=self.t, **(env or {})), capture_output=True, text=True, timeout=120)
 
@@ -796,6 +814,16 @@ class BinInstallProfile(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("WARNING: a rustic-bko of the fast profile for haiku: taken anyway", r.stderr)
         self.assertTrue(os.path.exists(os.path.join(self.t, "bko-bin", "haiku", "rustic-bko")))
+
+    def test_one_without_the_flag_of_164297_is_refused(self):
+        r = self.install(nofix=("freebsd", "linux-arm64"))
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("names no -unroll-runtime=false for freebsd linux-arm64: Rust issue 164297", r.stderr)
+        self.assertEqual(os.listdir(self.t), ["roundrel19"])
+        # Going back to a round from before the flag: the user's override.
+        r = self.install({"BKO_ALLOW_NO_UNROLL_FIX": "1"}, nofix=self.RELEASE)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("WARNING: a rustic-bko without the flag against Rust issue 164297 for dragonfly freebsd", r.stderr)
 
 
 class BundleCheck(unittest.TestCase):

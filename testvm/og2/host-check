@@ -8,9 +8,9 @@
         PASS, WARN or FAIL:
           nightly, nightly:llvm-tools   nightly-2026-10-31 with llvm-tools
           nightly:miri, nightly:rust-src   on hosts that run S6's san (chopin, cinqcent)
-          stable                        1.94.1 installed
+          stable                        1.95.0 installed
           cargo-fuzz, cargo-mutants     `cargo +nightly-2026-10-31 fuzz --version`,
-                                        `cargo +1.94.1 mutants --version` (versions recorded)
+                                        `cargo +1.95.0 mutants --version` (versions recorded)
           fuzz-vendor                   the dir `og2-fuzz vendor-dir` prints (run from the host's
                                         ~/backotter-work/testvm/og2/fuzz) is there and not empty
           go                            ~/sdk/go1.26.10/bin/go (version recorded)

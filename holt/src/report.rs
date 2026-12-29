@@ -2533,7 +2533,8 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
 /// Each whole disk with something on it that udev has a name for and no probe
 /// here knows (`ReiserFS` straight on the disk) gets that name in OUT, the report
 /// (`unrecognised`), and a warning where nothing had it in use: no backup has
-/// it.  A restore needs no target for such a disk, so it erases none.  (What is
+/// it.  A restore needs no target for such a disk, so it erases none but as
+/// another disk's target, which load refuses (`apart::found_whole`).  (What is
 /// mounted from one is in the warning of what has no known filesystem, or of
 /// what is outside an own tree.  One that reads as a table too, `BitLocker`, is
 /// `warn_unbuildable`'s.)
@@ -2566,6 +2567,91 @@ fn warn_unknown_disks(sys: &Sys, ctx: &Ctx<'_>, out: &mut Value) {
                 "{name} holds {ty}, which bko-holt doesn't recognise and nothing had mounted: no backup of files has what is on it, and a restore puts nothing of it back; if it holds data, back it up another way"
             ));
         }
+    }
+}
+
+/// The same of each partition, LV and md array, and of what is in an open LUKS
+/// container, on a system whose backup isn't its own tree (load/apart.rs has what
+/// is beside one): load refuses to erase it in place by that name
+/// (`apart::named`).  Not of a blank one, whose record in udev is an old one.
+fn warn_unknown(sys: &Sys, ctx: &Ctx<'_>, out: &mut Value) {
+    use crate::load::{apart, layout::Layout, unbacked};
+    if crate::covered::tree_of(out).is_some() {
+        return;
+    }
+    let mut named: Vec<String> = Vec::new();
+    let mut name = |d: &mut Value| {
+        let n = d.get_str("name").unwrap_or_default().to_string();
+        let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+        let it = ctx.devs.iter().find(|x| x.b.name == n);
+        let ty = it.and_then(|x| probe::only_udevs(x.b.udev.get("ID_FS_TYPE")));
+        let ty = ty.filter(|t| !apart::no_files(t));
+        let (Some(it), Some(ty)) = (it, ty) else {
+            return;
+        };
+        if set("content") || set("partition_table") || apart::is_blank(sys, &it.b.dev_path()) {
+            return;
+        }
+        d.put("unrecognised", Obj::new().set("type", ty).build());
+        named.push(n);
+    };
+    for list in ["disks", "md_arrays", "dm_devices"] {
+        let Some(Value::Arr(devs)) = out.at_mut(&["storage", list]) else {
+            continue;
+        };
+        for d in devs {
+            if let Some(Value::Arr(parts)) = d.at_mut(&["partitions"]) {
+                parts.iter_mut().for_each(&mut name);
+            }
+            // (`warn_unknown_disks` has a whole one.)
+            if list != "disks" {
+                name(d);
+            }
+        }
+    }
+    let layout = (!named.is_empty()).then(|| Layout::from_json(out.clone()).ok());
+    let Some(l) = layout.flatten() else {
+        return;
+    };
+    for n in &named {
+        if let Some(ty) = apart::named(&l, n) {
+            sys.warn(format!(
+                "{} holds {ty}, which bko-holt doesn't recognise and nothing had mounted: no backup of files has what is on it, and {}; if it holds data, back it up another way",
+                apart::shown(&l, n),
+                unbacked::left(&l, n)
+            ));
+        }
+    }
+}
+
+/// A warning for each NTFS and exFAT in OUT, the report, that nothing had mounted, as
+/// load refuses to erase it in place (`unbacked::idle_left_empty`).  Not of what
+/// `warn_unmounted` has said, beside an own tree.
+fn warn_idle_left_empty(sys: &Sys, out: &Value) {
+    use crate::load::{apart, layout::Layout, unbacked};
+    let lists = ["disks", "md_arrays", "dm_devices"].into_iter();
+    let devs = lists.flat_map(|k| out.arr_at(&["storage", k]));
+    let devs = devs.flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"])));
+    let of = |d: &Value, k: &str| d.str_at(&["content", k]).map(str::to_string);
+    let is = |d: &&Value| of(d, "type").is_some_and(|t| unbacked::LEFT_EMPTY.contains(&&*t));
+    let all: Vec<&Value> = devs.filter(is).collect();
+    let layout = (!all.is_empty()).then(|| Layout::from_json(out.clone()).ok());
+    let Some(l) = layout.flatten() else {
+        return;
+    };
+    for d in all {
+        let n = d.get_str("name").unwrap_or_default();
+        if !unbacked::idle_left_empty(&l, n) || unbacked::extra_unmounted(&l, n).is_some() {
+            continue;
+        }
+        let label = of(d, "label").map(|l| format!(" \"{l}\""));
+        sys.warn(format!(
+            "{} holds {}{} that nothing had mounted: no backup of files has what is on it, and {}; if it holds data, back it up another way",
+            apart::shown(&l, n),
+            of(d, "type").unwrap_or_default(),
+            label.unwrap_or_default(),
+            unbacked::left(&l, n)
+        ));
     }
 }
 
@@ -4858,6 +4944,8 @@ pub fn build_with(
     let mut out = out.build();
     warn_over_gpt(sys, &ctx, &out, &unshown);
     warn_unknown_disks(sys, &ctx, &mut out);
+    warn_unknown(sys, &ctx, &mut out);
+    warn_idle_left_empty(sys, &out);
     // Gentoo's grub-install would go to the wrong place without the ESP: load
     // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
     // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.

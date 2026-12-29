@@ -14,9 +14,15 @@
 //! a link to the installed bko-backup, for people to type (the timer and
 //! the cron line run the bundle's path).  Then `bundle::verify` checks it
 //! as every run does.
+//!
+//! The package's bko-backup (`/usr/libexec/backotter/`, run/place.rs)
+//! copies and links nothing: its bundle is checked where it is
+//! (`in_place`), and what else a person may start by typing `bko-backup` is
+//! said (`first_on_path`).
 
 use crate::exit::{Exit, Stop};
 use crate::run::bundle::{self, HOLT, RUSTIC, SUMS};
+use crate::run::place::beside;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -290,6 +296,8 @@ pub struct Staged {
     /// DIR is a new one, to be swapped in.
     fresh: bool,
     committed: bool,
+    /// The package's (`in_place`): its sums when it was checked.
+    package: Option<Vec<(String, String)>>,
 }
 
 impl Staged {
@@ -324,11 +332,20 @@ impl Staged {
                 "installed the bundle (bko-backup, bko-holt, rustic-bko) in {}",
                 self.dest.display()
             ));
-        } else {
-            self.committed = true;
-            said.push(format!("the bundle in {} is this one", self.dest.display()));
         }
-        bundle::verify(&self.dest)?;
+        self.committed = true;
+        let now = bundle::verify(&self.dest)?;
+        let dest = self.dest.display();
+        match &self.package {
+            Some(sums) if *sums == now => {
+                said.push(format!("the package's bundle stays in {dest}"));
+            }
+            Some(_) => said.push(format!(
+                "the package's bundle in {dest} was upgraded while setup ran: the backups from now on use the new one"
+            )),
+            None if !self.fresh => said.push(format!("the bundle in {dest} is this one")),
+            None => {}
+        }
         if let Some(sbin) = sbin {
             said.extend(link(&self.dest.join(BACKUP), sbin)?);
         }
@@ -381,9 +398,10 @@ pub fn stage(
             dest: dest.to_path_buf(),
             fresh: false,
             committed: false,
+            package: None,
         });
     }
-    let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
+    let (Some(parent), Some(new)) = (dest.parent(), beside(dest)) else {
         return Err(fail(format!("{} names no folder", dest.display())));
     };
     if !parent.is_dir() {
@@ -393,7 +411,6 @@ pub fn stage(
             .create(parent)
             .map_err(|e| fail(format!("can't make {}: {e}", parent.display())))?;
     }
-    let new = parent.join(format!(".{}.new", name.to_string_lossy()));
     // A stopped install's: never a link followed.
     match std::fs::symlink_metadata(&new) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(&new),
@@ -411,6 +428,7 @@ pub fn stage(
         dest: dest.to_path_buf(),
         fresh: true,
         committed: false,
+        package: None,
     };
     let new = &staged.dir;
     std::fs::set_permissions(new, std::os::unix::fs::PermissionsExt::from_mode(0o755))
@@ -426,6 +444,51 @@ pub fn stage(
         .map_err(|e| fail(format!("{}: {e}", new.display())))?;
     bundle::verify(new)?;
     Ok(staged)
+}
+
+/// The package's bundle in DIR, taken where it is: checked as runs check
+/// it, its bko-backup the running program (its bytes RUNNING).  `commit`
+/// then only checks it again.
+///
+/// # Errors
+///
+/// Exit 1: `bundle::verify` refuses it, or its sums name no bko-backup;
+/// exit 4 (`upgraded`): they name another than the running one, the package
+/// having been upgraded since it started.
+pub fn in_place(dir: &Path, running: &[u8]) -> Result<Staged, Stop> {
+    let sums = bundle::verify(dir)?;
+    let named = sums.iter().find(|(n, _)| n == BACKUP);
+    let running = bko_holt::bytes::sha256_hex(running);
+    bundle::same_sum(dir, named.map(|(_, h)| h.as_str()), &running)?;
+    Ok(Staged {
+        dir: dir.to_path_buf(),
+        dest: dir.to_path_buf(),
+        fresh: false,
+        committed: false,
+        package: Some(sums),
+    })
+}
+
+/// What SBIN's `bko-backup` (`/usr/local/sbin`, before the package's
+/// `/usr/sbin` on PATH) is, when it isn't OURS, the package's: a link a
+/// tarball's setup left, a script.  It is said, never removed: the timer
+/// and the cron line name OURS by its path.
+pub fn first_on_path(sbin: &Path, ours: &Path) -> Option<String> {
+    let at = sbin.join(BACKUP);
+    std::fs::symlink_metadata(&at).ok()?;
+    let real = std::fs::canonicalize(&at).ok();
+    if real.is_none() {
+        return Some(format!(
+            "{} is a link to a program that is gone (an earlier setup from a tarball leaves one): remove it",
+            at.display()
+        ));
+    }
+    (real != std::fs::canonicalize(ours).ok()).then(|| {
+        format!(
+            "{} is another program, and typing `bko-backup` may start it instead of the package's: remove or rename it",
+            at.display()
+        )
+    })
 }
 
 /// `stage`, then `commit`: SRC installed into DEST, linked from SBIN.
@@ -624,5 +687,74 @@ mod tests {
         std::fs::write(sbin.join(BACKUP), b"#!/bin/sh\n").unwrap();
         let e = install(&src, &dest, Some(&sbin), b"bko-backup program").unwrap_err();
         assert!(e.text.contains("isn't a link"), "{e:?}");
+    }
+
+    /// The package's bundle: taken as it is, nothing written, no link; and
+    /// what would run in its place by name is said.
+    #[test]
+    fn the_packages_own() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-package");
+        let d = t.path().join("libexec");
+        let sbin = t.path().join("sbin");
+        for p in [&d, &sbin] {
+            std::fs::create_dir(p).unwrap();
+        }
+        let mut sums = String::new();
+        for n in FILES {
+            std::fs::write(d.join(n), n).unwrap();
+            let _ = writeln!(sums, "{}  {n}", bko_holt::bytes::sha256_hex(n.as_bytes()));
+        }
+        std::fs::write(d.join(SUMS), sums).unwrap();
+        for n in FILES.iter().chain([&SUMS]) {
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(d.join(n), mode).unwrap();
+        }
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let s = in_place(&d, BACKUP.as_bytes()).unwrap();
+        assert_eq!(s.dir(), d);
+        let said = s.commit(None).unwrap();
+        assert!(said.len() == 1 && said[0].contains("stays in"), "{said:?}");
+        assert_eq!(std::fs::read_dir(t.path()).unwrap().count(), 2);
+        // Replaced whole before this first check: put off, as `same_round`;
+        // sums that name no bko-backup are no upgrade.
+        let e = in_place(&d, b"another").err().unwrap();
+        assert_eq!((e.exit, e.code), (Exit::Deferred, "upgraded"), "{e:?}");
+        let sums = std::fs::read_to_string(d.join(SUMS)).unwrap();
+        let unnamed: String = sums
+            .lines()
+            .filter(|l| !l.ends_with(BACKUP))
+            .fold(String::new(), |t, l| t + l + "\n");
+        std::fs::write(d.join(SUMS), unnamed).unwrap();
+        let e = in_place(&d, BACKUP.as_bytes()).err().unwrap();
+        assert_eq!((e.exit, e.code), (Exit::Failed, "bundle"), "{e:?}");
+        std::fs::write(d.join(SUMS), sums).unwrap();
+
+        let ours = d.join(BACKUP);
+        let at = sbin.join(BACKUP);
+        assert_eq!(first_on_path(&sbin, &ours), None);
+        std::os::unix::fs::symlink(&ours, &at).unwrap();
+        assert_eq!(first_on_path(&sbin, &ours), None);
+        std::fs::remove_file(&at).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/bko-backup", &at).unwrap();
+        assert!(first_on_path(&sbin, &ours).unwrap().contains("is gone"));
+        std::fs::remove_file(&at).unwrap();
+        std::fs::write(&at, "#!/bin/sh\n").unwrap();
+        let said = first_on_path(&sbin, &ours).unwrap();
+        assert!(said.contains("is another program"), "{said}");
+        // Upgraded before `commit`: in part, then whole.
+        let s = in_place(&d, BACKUP.as_bytes()).unwrap();
+        let again = in_place(&d, BACKUP.as_bytes()).unwrap();
+        std::fs::write(d.join(HOLT), "changed").unwrap();
+        assert!(in_place(&d, BACKUP.as_bytes()).is_err());
+        assert!(s.commit(None).is_err());
+        let sum = |b: &str| bko_holt::bytes::sha256_hex(b.as_bytes());
+        let sums = std::fs::read_to_string(d.join(SUMS)).unwrap();
+        std::fs::write(d.join(SUMS), sums.replace(&sum(HOLT), &sum("changed"))).unwrap();
+        let said = again.commit(None).unwrap();
+        assert!(
+            said.len() == 1 && said[0].contains("was upgraded while setup ran"),
+            "{said:?}"
+        );
     }
 }

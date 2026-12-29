@@ -430,7 +430,7 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
     h.start(Start::Check, &mut |l| rep.say(l))?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    crate::run::bundle::verify(&paths.bundle)?;
+    let programs = h.open_bundle(&mut |l| rep.say(l))?;
     let id = folder(&st);
 
     // The stick first: no reason to reach the repository for none.
@@ -441,7 +441,10 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
 
     let mut machine = None;
     let look = crate::run::Opening::Look;
-    let repo = crate::run::open_repository(h, &st, look, &mut machine, None, &mut |l| rep.say(l))?;
+    let repo =
+        crate::run::open_repository(h, &st, &programs, look, &mut machine, None, &mut |l| {
+            rep.say(l);
+        })?;
     let there = held.as_ref().and_then(|copy| {
         let n = sequence_there(&copy.body, Some(&repo.repository_id))?;
         Some((copy.body.as_slice(), n))

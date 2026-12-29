@@ -33,8 +33,9 @@
 #                holt-lints.txt's [flags] and its [clippy.toml] (CLIPPY_CONF_DIR);
 #                clippy-parser (linux): clippy --lib with [flags] and [parser];
 #                doc (cargo doc --no-deps --document-private-items);
-#                check-1.85.1 (cargo +1.85.1 check --all-targets, the floor);
-#                with --tests, test-1.85.1 and test-TOOLCHAIN (cargo test)
+#                check-FLOOR (cargo +FLOOR check --all-targets);
+#                with --tests, test-FLOOR and test-TOOLCHAIN (cargo test;
+#                once when they are the same)
 #   rustic_core  fmt (--all); clippy --workspace --all-targets --all-features
 #                (linux), clippy -p rustic_core --lib --all-features (other
 #                targets), upstream's lints and FORK_FLAGS; doc --workspace
@@ -60,8 +61,9 @@
 # touched when it last built others.  The tests' TMPDIR is
 # /mnt/bko-ram/bko-audit/rustlint-RUN (the reservation's disk).
 #
-#   TOOLCHAIN    rustup toolchain (default 1.94.1)
-#   FLOOR        holt's floor toolchain (default 1.85.1)
+#   TOOLCHAIN    rustup toolchain (default 1.95.0)
+#   FLOOR        holt's floor toolchain (default 1.95.0: rust-version's; the
+#                same as TOOLCHAIN until that is a newer one)
 #   NIGHTLY      for the build-std targets (default nightly-2026-10-31, as
 #                stick/dragonfly/build-rustic.sh; needs its clippy and
 #                rust-src components)
@@ -74,8 +76,8 @@ set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 CACHE=/bkoscratch/bko-audit/cache
-TOOLCHAIN=${TOOLCHAIN:-1.94.1}
-FLOOR=${FLOOR:-1.85.1}
+TOOLCHAIN=${TOOLCHAIN:-1.95.0}
+FLOOR=${FLOOR:-1.95.0}
 NIGHTLY=${NIGHTLY:-nightly-2026-10-31}
 FORK_FLAGS=${FORK_FLAGS:--W clippy::undocumented_unsafe_blocks -W clippy::multiple_unsafe_ops_per_block}
 JOBS=${JOBS:-8}
@@ -117,7 +119,7 @@ trap 'rm -rf "$RAMTMP"' EXIT
     echo "targets=$targets"
     echo "toolchain=$TOOLCHAIN"
     echo "clippy_only=$only"
-    for tc in "$TOOLCHAIN" "$FLOOR" "$NIGHTLY"; do
+    for tc in $(printf '%s\n' "$TOOLCHAIN" "$FLOOR" "$NIGHTLY" | uniq); do
         echo "rustc_$tc=$(rustc +"$tc" -V 2>&1)"
         echo "clippy_$tc=$(cargo +"$tc" clippy -V 2>/dev/null || echo "no clippy")"
         echo "rustfmt_$tc=$(rustfmt +"$tc" -V 2>&1 | head -1)"
@@ -210,7 +212,7 @@ run_holt() {
         cargo +"$FLOOR" check --all-targets --message-format=json
     if [[ $tests == 1 ]]; then
         local tc
-        for tc in "$FLOOR" "$TOOLCHAIN"; do
+        for tc in $(printf '%s\n' "$FLOOR" "$TOOLCHAIN" | uniq); do
             step holt "$HOST_TARGET" "test-$tc" "$D/$HOST_TARGET.test-$tc.txt" 0 \
                 env TMPDIR="$RAMTMP" cargo +"$tc" test --no-fail-fast
         done

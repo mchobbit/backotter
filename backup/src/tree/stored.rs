@@ -61,6 +61,7 @@ fn each<'a>(v: &'a mut Value, at: &[&str]) -> std::slice::IterMut<'a, Value> {
 ///
 /// `storage.left_out` lists what isn't in the backup (`not_in_backup`): where
 /// there is something, load asks before it erases a disk (`load/left_out.rs`).
+/// An empty list says that nothing is missing (`load/zfslost.rs`).
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in the layout, as it wasn't when setup
 /// dumped.  What stays of it is marked `left_out`, and so is what
@@ -78,10 +79,8 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         top.retain(|(k, _)| k != blank::MARK);
     }
     let list = not_in_backup(layout, &devs, &out, setup);
-    if !list.is_empty() {
-        if let Some(storage) = l.get_mut("storage") {
-            storage.put("left_out", list);
-        }
+    if let Some(storage) = l.get_mut("storage") {
+        storage.put("left_out", list);
     }
     // `/` stays in the tree whatever the config says (`drop_left_out`).
     let root_left = |s: &Value| s.get_str("path") == Some("/") && cut.left_mount(s);
@@ -840,7 +839,9 @@ mod tests {
                 "{what}"
             );
             // What setup didn't leave out stays as the dump has it.
-            assert_eq!(stored(&open, &NONE), open, "{what}");
+            let mut all = stored(&open, &NONE);
+            marked(&mut all);
+            assert_eq!(all, open, "{what}");
 
             let mut kept = stored(&shut, &setup);
             assert_eq!(stored(&open, &setup).pretty(), kept.pretty(), "{what}");
@@ -1835,7 +1836,8 @@ mod tests {
     /// file manager when the run dumped.  Restored onto the machine's own disks
     /// the plan asks before it wipes them, as it does when nothing had it
     /// mounted, and load makes nothing of it.  So with what setup left out on a
-    /// disk that it doesn't record, which no run's dump has.
+    /// disk that it doesn't record, which no run's dump has: then the list
+    /// doesn't name the Windows, and load asks about that too.
     #[test]
     fn what_was_left_out_is_not_wiped_unasked() {
         // autorewritten
@@ -1869,7 +1871,11 @@ mod tests {
             let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
             let kept = stored(&dump(&src), &of(&left_out));
             assert_eq!(texts(kept.arr_at(LEFT_OUT)), [says]);
-            assert_eq!(only_copies(&kept, &here, args), ["/dev/vdb", "/dev/vdc"]);
+            let mut asks = vec!["/dev/vdb", "/dev/vdc"];
+            if path.is_some() {
+                asks.insert(0, "sdb1");
+            }
+            assert_eq!(only_copies(&kept, &here, args), asks, "{says}");
         }
     }
 

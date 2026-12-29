@@ -279,26 +279,30 @@ impl<F: Flags> Walk<'_, F> {
 
 /// An open file's inode flags, read and set.
 pub trait Flags {
-    /// Its flags; None where its file system keeps none.
+    /// F's flags; None where its file system keeps none.
     fn get(&mut self, f: &File) -> io::Result<Option<u32>>;
-    /// Sets them to FLAGS.
+    /// Sets F's flags to FLAGS.
     fn set(&mut self, f: &File, flags: u32) -> io::Result<()>;
-    /// Whether M is what btrfs shows in a snapshot where a subvolume is
-    /// nested in what it was taken of: a directory with the inode number 2
-    /// (`BTRFS_EMPTY_SUBVOL_DIR_OBJECTID`), which no other has there.
+    /// Whether M is what btrfs shows in a snapshot where a subvolume is nested
+    /// in what it was taken of: a directory with the inode number 2
+    /// (`BTRFS_EMPTY_SUBVOL_DIR_OBJECTID`), which no other has on btrfs.
     fn is_stub(&self, m: &Metadata) -> bool {
         m.is_dir() && m.ino() == 2
     }
 }
 
-/// The kernel's `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS`, where holt is built
-/// for an architecture with the generic ioctl numbers.
+/// The kernel's own flags: `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS`, on Linux,
+/// on an architecture with the generic ioctl numbers; elsewhere an error.
 pub struct Kernel;
 
-/// An 'f' ioctl's number in asm-generic's encoding (direction in bits
-/// 30-31: read 2, write 1; the argument's size in 16-29).
-#[cfg(any(
-    test,
+/// An 'f' ioctl's number as asm-generic encodes it: DIR (read 2, write 1) in
+/// bits 30-31, its argument's SIZE in 16-29, the 'f' in 8-15, NR in 0-7.
+#[allow(dead_code, reason = "only the tests use it where Kernel has no ioctl")]
+const fn ioc_f(dir: u32, nr: u32, size: usize) -> u32 {
+    (dir << 30) | ((size as u32) << 16) | ((b'f' as u32) << 8) | nr
+}
+
+cfg_select! {
     all(
         target_os = "linux",
         any(
@@ -309,121 +313,83 @@ pub struct Kernel;
             target_arch = "riscv64",
             target_arch = "loongarch64"
         )
-    )
-))]
-const fn ioc_f(dir: u32, nr: u32, size: usize) -> u32 {
-    (dir << 30) | ((size as u32) << 16) | ((b'f' as u32) << 8) | nr
-}
+    ) => {
+        mod sys {
+            use std::os::raw::{c_int, c_long};
 
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "loongarch64"
-    )
-))]
-mod sys {
-    use std::os::raw::{c_int, c_long};
+            /// ioctl's request as the libc declares it: an int in musl's, an
+            /// unsigned long in glibc's.
+            #[cfg(target_env = "musl")]
+            pub(super) type IoctlReq = c_int;
+            #[cfg(not(target_env = "musl"))]
+            pub(super) type IoctlReq = std::os::raw::c_ulong;
 
-    /// ioctl's request as the libc declares it: an int in musl's, an
-    /// unsigned long in glibc's.
-    #[cfg(target_env = "musl")]
-    pub type IoctlReq = c_int;
-    #[cfg(not(target_env = "musl"))]
-    pub(super) type IoctlReq = std::os::raw::c_ulong;
+            /// _IOR('f', 1, long) and _IOW('f', 2, long); on musl the same 32
+            /// bits as an int (GETFLAGS negative), which the ABI sign-extends
+            /// as an int.
+            const SIZE: usize = size_of::<c_long>();
+            pub(super) const GETFLAGS: IoctlReq = super::ioc_f(2, 1, SIZE) as IoctlReq;
+            pub(super) const SETFLAGS: IoctlReq = super::ioc_f(1, 2, SIZE) as IoctlReq;
 
-    /// _IOR('f', 1, long) and _IOW('f', 2, long); on musl the same 32 bits
-    /// as an int (GETFLAGS negative), which the ABI sign-extends as an int.
-    const SIZE: usize = size_of::<c_long>();
-    pub(super) const GETFLAGS: IoctlReq = super::ioc_f(2, 1, SIZE) as IoctlReq;
-    pub(super) const SETFLAGS: IoctlReq = super::ioc_f(1, 2, SIZE) as IoctlReq;
+            // The errors of a file system that keeps no inode flags; these
+            // numbers hold on each architecture above.
+            pub(super) const EINVAL: i32 = 22;
+            pub(super) const ENOTTY: i32 = 25;
+            pub(super) const EOPNOTSUPP: i32 = 95;
 
-    // SAFETY: ioctl(2) is variadic and returns int in every Linux libc, and
-    // this prototype is each libc's exactly: the request an int on musl and
-    // an unsigned long on glibc (IoctlReq).
-    unsafe extern "C" {
-        pub(super) fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "loongarch64"
-    )
-))]
-impl Flags for Kernel {
-    fn get(&mut self, f: &File) -> io::Result<Option<u32>> {
-        let mut v: std::os::raw::c_int = 0;
-        // SAFETY: f's descriptor is open for the call; FS_IOC_GETFLAGS
-        // writes one int (the kernel's, whatever the number's size says)
-        // through the pointer, to v, which outlives the call.
-        let rc = unsafe {
-            sys::ioctl(
-                f.as_raw_fd(),
-                sys::GETFLAGS,
-                &mut v as *mut std::os::raw::c_int,
-            )
-        };
-        if rc == 0 {
-            return Ok(Some(v as u32));
+            // SAFETY: ioctl(2) is variadic and returns int in every Linux
+            // libc, and this prototype is each libc's exactly: the request an
+            // int on musl and an unsigned long on glibc (IoctlReq).
+            unsafe extern "C" {
+                pub(super) fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
+            }
         }
-        let e = io::Error::last_os_error();
-        // ENOTTY, EINVAL, EOPNOTSUPP: no inode flags here.
-        match e.raw_os_error() {
-            Some(25 | 22 | 95) => Ok(None),
-            _ => Err(e),
+
+        impl Flags for Kernel {
+            fn get(&mut self, f: &File) -> io::Result<Option<u32>> {
+                // autorewritten
+                let mut flags: i32 = 0;
+                // SAFETY: f's descriptor is open for the call; FS_IOC_GETFLAGS
+                // writes one int (whatever size its number says) through the
+                // pointer, to flags, which outlives the call.
+                let rc = unsafe { sys::ioctl(f.as_raw_fd(), sys::GETFLAGS, &raw mut flags) };
+                if rc == 0 {
+                    return Ok(Some(flags.cast_unsigned()));
+                }
+                let e = io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(sys::ENOTTY | sys::EINVAL | sys::EOPNOTSUPP) => Ok(None),
+                    _ => Err(e),
+                }
+            }
+
+            fn set(&mut self, f: &File, flags: u32) -> io::Result<()> {
+                // autorewritten
+                let flags = flags.cast_signed();
+                // SAFETY: f's descriptor is open for the call; FS_IOC_SETFLAGS
+                // reads one int through the pointer, from flags, which
+                // outlives the call.
+                let rc = unsafe { sys::ioctl(f.as_raw_fd(), sys::SETFLAGS, &raw const flags) };
+                if rc == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
         }
     }
+    _ => {
+        impl Flags for Kernel {
+            fn get(&mut self, _f: &File) -> io::Result<Option<u32>> {
+                Err(io::Error::other(
+                    "inode flags are read only on Linux, on an architecture holt knows the ioctl's number of",
+                ))
+            }
 
-    fn set(&mut self, f: &File, flags: u32) -> io::Result<()> {
-        let v = flags as std::os::raw::c_int;
-        // SAFETY: f's descriptor is open for the call; FS_IOC_SETFLAGS reads
-        // one int through the pointer, from v, which outlives the call.
-        let rc = unsafe {
-            sys::ioctl(
-                f.as_raw_fd(),
-                sys::SETFLAGS,
-                &v as *const std::os::raw::c_int,
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
+            fn set(&mut self, _f: &File, _flags: u32) -> io::Result<()> {
+                Err(io::Error::other("inode flags are set only on Linux"))
+            }
         }
-    }
-}
-
-#[cfg(not(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "riscv64",
-        target_arch = "loongarch64"
-    )
-)))]
-impl Flags for Kernel {
-    fn get(&mut self, _f: &File) -> io::Result<Option<u32>> {
-        Err(io::Error::other(
-            "inode flags are read only on Linux, on an architecture holt knows the ioctl's number of",
-        ))
-    }
-
-    fn set(&mut self, _f: &File, _flags: u32) -> io::Result<()> {
-        Err(io::Error::other("inode flags are set only on Linux"))
     }
 }
 

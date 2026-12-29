@@ -376,6 +376,18 @@ pub(super) fn body_of(b: &[u8], doc: &Value) -> bool {
     })
 }
 
+/// The bytes of the system.json in the machine's folder D, when W needn't be
+/// written: its `.sha256` matches, and it is W's very file or, when the
+/// whole one doesn't fit now (FITS), W's without its layout.  `body_of`
+/// knows any such body, the one this write would make too.
+fn already_there(d: &Path, w: &ToWrite<'_>, fits: &StickWrite) -> Option<Vec<u8>> {
+    let b = fs::read(d.join(SYSTEM)).ok()?;
+    let sum = fs::read(d.join(SUM)).ok()?;
+    let whole_fits = matches!(fits, StickWrite::Whole { .. });
+    let same = b == w.text.as_bytes() || (!whole_fits && body_of(&b, w.doc));
+    (same && bko_holt::stick::checksum_ok(&sum, &b) == Ok(true)).then_some(b)
+}
+
 /// Writes W to the partition mounted at AT of stick S, as the module
 /// says; the outcome, and what `check` should then find.
 ///
@@ -391,47 +403,37 @@ pub fn write(
     w: &ToWrite<'_>,
     stop: Option<&AtomicBool>,
 ) -> Result<(Outcome, Expect), Stop> {
+    // autorewritten
     let words = s.words();
-    let fail = |e: std::io::Error| failed("stick_write_failed", format!("{words}: {e}"));
-    // The stick's own document first: nothing is written to another's.
-    let (sj, have) = stick_json(at, s)?;
+    let write_failed =
+        |why: &dyn std::fmt::Display| failed("stick_write_failed", format!("{words}: {why}"));
     let dir = at.join(MACHINES).join(w.folder);
+
+    // The stick's own document first: nothing is written to another's.
+    let (stick_doc, have) = stick_json(at, s)?;
     other_machine(&dir, w.folder, w.doc)?;
+
     // A write cut off leaves system.json.new (or stick.json.new): "Room"
     // is measured without them.
-    gone(&dir.join(NEW)).map_err(fail)?;
-    gone(&at.join(STICK_NEW)).map_err(fail)?;
+    for leftover in [dir.join(NEW), at.join(STICK_NEW)] {
+        gone(&leftover).map_err(|e| write_failed(&e))?;
+    }
     let (Some(free), Some(cluster)) = (m.free(at), super::cluster(m.sys(), &s.config_dev)) else {
-        return Err(failed(
-            "stick_write_failed",
-            format!("{words}: the config partition's free space or cluster size can't be read"),
+        return Err(write_failed(
+            &"the config partition's free space or cluster size can't be read",
         ));
     };
-    let now = room(at, w.folder, free, cluster);
-    let len = w.text.len() as u64;
-    let answer = bko_holt::stick::stick_write(&s.marker, w.doc, len, &now);
-    let (kind, new, text) = match &answer {
-        StickWrite::Whole { text, .. } => (Answer::Whole, w.text.as_bytes().to_vec(), text.clone()),
-        StickWrite::WithoutLayout { body, text, .. } => (
-            Answer::WithoutLayout,
-            body.as_bytes().to_vec(),
-            text.clone(),
-        ),
-        StickWrite::RemoveOld { text, .. } => (Answer::RemoveOld, Vec::new(), text.clone()),
-    };
-    // Up to date, whatever the answer would remove: the stick holds this
-    // very file with its sum, or (the whole one not fitting now) this
-    // backup's body without its layout.  Nothing is removed to write it
-    // again.
-    let held = fs::read(dir.join(SYSTEM)).ok().filter(|b| {
-        fs::read(dir.join(SUM)).is_ok_and(|sum| bko_holt::stick::checksum_ok(&sum, b) == Ok(true))
-    });
-    let same = held.filter(|b| {
-        b.as_slice() == w.text.as_bytes()
-            || (kind == Answer::WithoutLayout && *b == new)
-            || (kind != Answer::Whole && body_of(b, w.doc))
-    });
-    let warned = warnings(s, &answer, w.doc);
+    let fits = bko_holt::stick::stick_write(
+        &s.marker,
+        w.doc,
+        w.text.len() as u64,
+        &room(at, w.folder, free, cluster),
+    );
+    // Up to date, whatever FITS would remove: nothing is removed to write
+    // the same backup again.
+    let there = already_there(&dir, w, &fits);
+
+    // The last moment to stop: once the steps begin they run to their end.
     if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
         return Err(Stop::new(
             Exit::Failed,
@@ -439,35 +441,39 @@ pub fn write(
             format!("{words}: stopped before the stick was written: nothing was written"),
         ));
     }
-    let id = stick_id(m, at, sj, have)
-        .map_err(|e| failed("stick_write_failed", format!("{words}: {e}")))?;
-    let mut lines: Vec<String> = Vec::new();
-    let (kind, expect) = if let Some(b) = same {
-        (Answer::UpToDate, Expect::File(b))
+    let stick_id = stick_id(m, at, stick_doc, have).map_err(|e| write_failed(&e))?;
+
+    let (answer, expect, said) = if let Some(b) = there {
+        (Answer::UpToDate, Expect::File(b), None)
     } else {
-        steps(&dir, bko_holt::stick::write_steps(&answer), &new).map_err(fail)?;
-        if !text.is_empty() {
-            lines.push(text);
-        }
-        let expect = if kind == Answer::RemoveOld {
-            Expect::Gone
-        } else {
-            Expect::File(new)
+        let (answer, new, text) = match &fits {
+            StickWrite::Whole { text, .. } => (Answer::Whole, Some(w.text), text),
+            StickWrite::WithoutLayout { body, text, .. } => {
+                (Answer::WithoutLayout, Some(body.as_str()), text)
+            }
+            StickWrite::RemoveOld { text, .. } => (Answer::RemoveOld, None, text),
         };
-        (kind, expect)
+        // None: RemoveOld's steps write no file, so no bytes are used.
+        let bytes = new.unwrap_or_default().as_bytes();
+        steps(&dir, bko_holt::stick::write_steps(&fits), bytes).map_err(|e| write_failed(&e))?;
+        let expect = new.map_or(Expect::Gone, |text| Expect::File(text.into()));
+        // TEXT is empty when nothing had to give way.
+        let said = Some(text.clone()).filter(|t| !t.is_empty());
+        (answer, expect, said)
     };
-    lines.extend(warned.iter().map(|(_, t)| t.clone()));
-    Ok((
-        Outcome {
-            stick: words.clone(),
-            stick_id: id,
-            answer: kind,
-            sequence: w.doc.get_u64("sequence"),
-            lines,
-            warnings: warned.into_iter().map(|(c, _)| c.to_string()).collect(),
-        },
-        expect,
-    ))
+    let (codes, texts): (Vec<_>, Vec<_>) = warnings(s, &fits, w.doc)
+        .into_iter()
+        .map(|(code, text)| (code.to_string(), text))
+        .unzip();
+    let outcome = Outcome {
+        stick: words,
+        stick_id,
+        answer,
+        sequence: w.doc.get_u64("sequence"),
+        lines: said.into_iter().chain(texts).collect(),
+        warnings: codes,
+    };
+    Ok((outcome, expect))
 }
 
 /// What the partition mounted (read-only) at AT holds for FOLDER is what
@@ -478,36 +484,35 @@ pub fn write(
 ///
 /// What differs, in words.
 pub fn check(at: &Path, folder: &str, expect: &Expect, id: &str) -> Result<(), String> {
-    let d = at.join(MACHINES).join(folder);
-    let sj = fs::read_to_string(at.join(STICK_JSON)).map_err(|e| format!("{STICK_JSON}: {e}"))?;
-    let got = bko_holt::json::parse(&sj)
+    // autorewritten
+    let stick =
+        fs::read_to_string(at.join(STICK_JSON)).map_err(|e| format!("{STICK_JSON}: {e}"))?;
+    let got = bko_holt::json::parse(&stick)
         .ok()
         .and_then(|v| v.get_str("stick_id").map(str::to_ascii_lowercase));
     if got.as_deref() != Some(id) {
         return Err(format!("{STICK_JSON}'s stick_id isn't {id}"));
     }
-    match expect {
-        Expect::Gone => {
-            if d.join(SYSTEM).exists() {
-                return Err(format!("{MACHINES}/{folder}/{SYSTEM} is still there"));
-            }
+    let d = at.join(MACHINES).join(folder);
+    let written = match expect {
+        Expect::File(b) => b,
+        Expect::Gone if d.join(SYSTEM).exists() => {
+            return Err(format!("{MACHINES}/{folder}/{SYSTEM} is still there"));
         }
-        Expect::File(b) => {
-            let body = fs::read(d.join(SYSTEM)).map_err(|e| format!("{SYSTEM}: {e}"))?;
-            if body != *b {
-                return Err(format!(
-                    "{MACHINES}/{folder}/{SYSTEM} isn't what was written"
-                ));
-            }
-            let sum = fs::read(d.join(SUM)).map_err(|e| format!("{SUM}: {e}"))?;
-            match bko_holt::stick::checksum_ok(&sum, &body) {
-                Ok(true) => {}
-                Ok(false) => return Err(format!("{SUM} doesn't match {SYSTEM}")),
-                Err(e) => return Err(format!("{SUM} {e}")),
-            }
-        }
+        Expect::Gone => return Ok(()),
+    };
+    let read = |name: &str| fs::read(d.join(name)).map_err(|e| format!("{name}: {e}"));
+    let body = read(SYSTEM)?;
+    if body != *written {
+        return Err(format!(
+            "{MACHINES}/{folder}/{SYSTEM} isn't what was written"
+        ));
     }
-    Ok(())
+    match bko_holt::stick::checksum_ok(&read(SUM)?, &body) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(format!("{SUM} doesn't match {SYSTEM}")),
+        Err(e) => Err(format!("{SUM} {e}")),
+    }
 }
 
 #[cfg(test)]

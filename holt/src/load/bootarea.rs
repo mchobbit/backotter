@@ -851,274 +851,1044 @@ mod tests {
     use crate::load::commands::{self, Built, Cmd};
     use crate::load::layout::Layout;
     use crate::load::target::Mapping;
-    use crate::load::{Parsed, Stage, parse_args};
+    use crate::load::{Options, Parsed, Stage, parse_args};
+    use crate::sys::FakeRunner;
 
-    fn corpus(name: &str) -> Value {
-        let p = format!(
-            "{}/tests/corpus/{name}/src.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+    // ---- dumps ----
+
+    const STOPPED: &str = "reading stopped at byte 0 of 512";
+    const ESP: &str = crate::parttable::ESP;
+    const GIB: u64 = 1 << 30;
+
+    fn json(text: &str) -> Value {
+        parse(text).unwrap()
     }
 
-    /// The plan of V, its first disk mapped, with ARGS.
-    fn plan(v: &Value, args: &[&str]) -> Built {
-        let l = Layout::from_json(v.clone()).unwrap();
-        let mut a = vec!["l.json".to_string()];
-        a.extend(args.iter().map(ToString::to_string));
-        let Ok(Parsed::Run(o)) = parse_args(&a) else {
-            panic!("{args:?}");
-        };
-        let m = Mapping {
-            pairs: vec![(l.disks[0].name.clone(), "sdq".into())],
-            ..Mapping::default()
-        };
-        commands::build(&l, &o, &m)
+    /// The sample dump of GUEST.
+    fn corpus(guest: &str) -> Value {
+        let dir = env!("CARGO_MANIFEST_DIR");
+        json(&std::fs::read_to_string(format!("{dir}/tests/corpus/{guest}/src.json")).unwrap())
     }
 
-    fn missing(b: &Built) -> Vec<Problem> {
-        b.coded_problems()
-            .0
-            .into_iter()
-            .filter(|p| p.code == ProblemCode::BootAreaMissing)
-            .collect()
+    /// A dump of nothing but a FAMILY started by MODE, and DISKS.
+    fn small(family: &str, mode: &str, disks: &str) -> Value {
+        json(&format!(
+            r#"{{"os": {{"family": "{family}"}}, "firmware": {{"mode": "{mode}"}},
+                "storage": {{"disks": {disks}}}}}"#
+        ))
     }
 
-    fn field(p: &Problem, k: &str) -> String {
-        p.fields
-            .iter()
-            .find(|(n, _)| n == k)
-            .and_then(|(_, v)| v.as_str())
-            .unwrap_or_default()
-            .to_string()
+    /// `small` with one disk, sd0, whose one partition, sd0a, has KEYS.
+    fn small_partition(family: &str, mode: &str, keys: &str) -> Value {
+        let disks = format!(r#"[{{"name": "sd0", "partitions": [{{"name": "sd0a", {keys}}}]}}]"#);
+        small(family, mode, &disks)
     }
 
-    fn part<'a>(v: &'a mut Value, i: &str) -> &'a mut Value {
-        v.at_mut(&["storage", "disks", "0", "partitions", i])
-            .unwrap()
+    fn disk(v: &mut Value, i: usize) -> &mut Value {
+        v.at_mut(&["storage", "disks", &i.to_string()]).unwrap()
     }
 
-    fn drop_key(v: &mut Value, k: &str) {
+    /// Partition I (from 0) of the first disk.
+    fn part(v: &mut Value, i: usize) -> &mut Value {
+        disk(v, 0).at_mut(&["partitions", &i.to_string()]).unwrap()
+    }
+
+    /// The first partition of a mirror's second disk.
+    fn twin(v: &mut Value) -> &mut Value {
+        disk(v, 1).at_mut(&["partitions", "0"]).unwrap()
+    }
+
+    fn remove(v: &mut Value, key: &str) {
         let Value::Obj(o) = v else {
             panic!("no object")
         };
-        o.retain(|(n, _)| n != k);
+        o.retain(|(k, _)| k != key);
     }
 
     /// Partition I's ESP as a dump that couldn't read it leaves it.
-    fn unread_esp(v: &mut Value, i: &str) {
+    fn unread_esp(v: &mut Value, i: usize) {
         let p = part(v, i);
-        drop_key(p, "esp_image");
-        drop_key(p, "esp_image_format");
-        p.put("esp_image_error", "reading stopped at byte 4096 of 1048576");
+        remove(p, "esp_image");
+        remove(p, "esp_image_format");
+        p.put("esp_image_error", STOPPED);
     }
 
-    fn dumps() -> Vec<(String, Value)> {
-        let dir = format!("{}/tests/corpus", env!("CARGO_MANIFEST_DIR"));
-        std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(|e| {
-                let p = e.unwrap().path().join("src.json");
-                p.is_file().then(|| {
-                    (
-                        p.display().to_string(),
-                        parse(&std::fs::read_to_string(&p).unwrap()).unwrap(),
-                    )
-                })
-            })
+    /// Partition I's ESP as a dump leaves one that holds too much.
+    fn big_esp(v: &mut Value, i: usize) {
+        unread_esp(v, i);
+        remove(part(v, i), "esp_image_error");
+        part(v, i).put("esp_image_too_big", true);
+    }
+
+    /// The `boot_code` of a boot partition an older bko-holt read as zeros.
+    fn empty_code() -> Value {
+        json(r#"{"kind": "empty", "image_b64": ""}"#)
+    }
+
+    /// The `boot_code` of a disk whose first sector couldn't be read.
+    fn unread_sector() -> Value {
+        crate::other::boot_code_obj(&[], "none").build()
+    }
+
+    fn started_by(v: &mut Value, mode: &str) {
+        v.at_mut(&["firmware"]).unwrap().put("mode", mode);
+        if let Some(l) = v.at_mut(&["boot", "loader"]) {
+            l.put("firmware", mode);
+        }
+    }
+
+    /// No mount and no fstab line of V has /boot/efi.
+    fn unmount_esp(v: &mut Value) {
+        for (list, at) in [("mounts", "target"), ("fstab", "file")] {
+            v.at_mut(&["storage", list])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .retain(|m| m.get_str(at) != Some("/boot/efi"));
+        }
+    }
+
+    /// GUEST as `MidnightBSD` would be, its ESP (if any) mounted nowhere.
+    fn as_midnightbsd(guest: &str) -> Value {
+        let text = corpus(guest).compact();
+        let mut v = json(&text.replace(FREEBSD_BOOT, MIDNIGHTBSD_BOOT));
+        let os = v.at_mut(&["os"]).unwrap();
+        os.put("id", "midnightbsd");
+        os.put("version_id", "4.1.0");
+        unmount_esp(&mut v);
+        v
+    }
+
+    // ---- plans ----
+
+    fn options(args: &[&str]) -> Options {
+        // autorewritten
+        let args: Vec<String> = ["l.json"]
+            .iter()
+            .chain(args)
+            .map(ToString::to_string)
+            .collect();
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            panic!("{args:?}")
+        };
+        o
+    }
+
+    /// The layout's first disk to sdq, and no other.
+    fn first_to_sdq(l: &Layout) -> Mapping {
+        Mapping {
+            pairs: vec![(l.disks[0].name.clone(), "sdq".into())],
+            ..Mapping::default()
+        }
+    }
+
+    /// The plan of V with ARGS, its first disk mapped.
+    fn plan(v: &Value, args: &[&str]) -> Built {
+        let l = Layout::from_json(v.clone()).unwrap();
+        commands::build(&l, &options(args), &first_to_sdq(&l))
+    }
+
+    fn missing(b: &Built) -> Vec<Problem> {
+        let all = b.coded_problems().0.into_iter();
+        all.filter(|p| p.code == ProblemCode::BootAreaMissing)
             .collect()
     }
 
-    /// A UFS that a power cut left is put right before the mount stage, which
-    /// refuses it.
-    #[test]
-    fn freebsd_a_ufs_cut_short_is_put_right_on_opening() {
-        let b = plan(&corpus("hardenedbsd15"), &[]);
-        let open: Vec<String> = b.open.iter().map(|c| c.shell()).collect();
+    /// The one `boot_area_missing` problem of B, with no note beside it that
+    /// says the same.
+    #[track_caller]
+    fn only_missing(b: &Built) -> Problem {
+        let mut all = missing(b);
+        assert_eq!(all.len(), 1, "{:?}", b.problems);
+        let said = |n: &String| n.contains("the dump has no copy of");
+        assert!(!b.notes.iter().any(said), "{:?}", b.notes);
+        all.remove(0)
+    }
+
+    /// P's fields in their order, as JSON.
+    fn fields(p: &Problem) -> String {
+        Value::Obj(p.fields.clone()).compact()
+    }
+
+    fn field(p: &Problem, k: &str) -> Value {
+        let found = p.fields.iter().find(|(n, _)| n == k);
+        found.unwrap_or_else(|| panic!("no {k}")).1.clone()
+    }
+
+    #[track_caller]
+    fn assert_note(b: &Built, note: &str) {
         assert!(
-            open.iter().any(|c| c.contains("fsck_ffs -fp ")
-                && c.contains(" /dev/sdq")
-                && c.contains("start again")),
-            "{open:#?}"
+            b.notes.iter().any(|n| n == note),
+            "no {note}\nin {:#?}",
+            b.notes
         );
     }
 
-    /// A disk used before: an old pool's labels at the new UFS's place outlast
-    /// newfs, and stopped the restore after the wipe.
+    fn shells(cmds: &[Cmd]) -> Vec<String> {
+        cmds.iter().map(Cmd::shell).collect()
+    }
+
+    /// Whether a command of stage ST is explained with WHY.
+    fn explains(b: &Built, st: Stage, why: &str) -> bool {
+        let mut whys = b.stage(st).iter().filter_map(|c| c.why.as_deref());
+        whys.any(|w| w.contains(why))
+    }
+
+    // ---- the areas with no copy ----
+
+    /// WHAT on sd0a of sd0, unread for the error E: refused, nothing sure.
+    fn area(what: What) -> Area {
+        // autorewritten
+        Area {
+            dev: "sd0a".into(),
+            disk: "sd0".into(),
+            what,
+            why: "couldn't be read whole (E)".into(),
+            unread: true,
+            boots: Boots::Unsure,
+            loader: false,
+            refused: true,
+            no_fs: false,
+        }
+    }
+
     #[test]
-    fn freebsd_what_a_used_disk_held_is_zeroed_first() {
-        let v = corpus("hardenedbsd15");
-        let b = plan(&v, &["--erase", "sdq"]);
-        let part: Vec<String> = b.stage(Stage::Partition).iter().map(|c| c.shell()).collect();
-        let at = |w: &str| {
-            let n = part.iter().position(|c| c.contains(w));
-            n.unwrap_or_else(|| panic!("{w}: {part:#?}"))
-        };
-        for p in &Layout::from_json(v).unwrap().disks[0].parts {
-            let zeros = |seek: u64, count: u64| {
-                at(&format!("dd if=/dev/zero of=/dev/sdq bs=512 seek={seek} count={count} "))
+    fn the_words_of_fields() {
+        // autorewritten
+        let whats = [
+            What::Esp,
+            What::BootCode,
+            What::Mbr,
+            What::Gap,
+            What::Image("X"),
+        ];
+        assert_eq!(
+            whats.map(What::as_str),
+            ["esp", "boot_code", "mbr", "gap", "boot_areas"]
+        );
+        let boots = [Boots::Yes, Boots::Unsure, Boots::No];
+        assert_eq!(boots.map(Boots::as_str), ["yes", "unsure", "no"]);
+    }
+
+    /// No sample dump says anything of its boot areas.
+    #[test]
+    fn a_whole_dump_says_nothing() {
+        // autorewritten
+        let dir = format!("{}/tests/corpus", env!("CARGO_MANIFEST_DIR"));
+        let mut dumps = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path().join("src.json");
+            if !p.is_file() {
+                continue;
+            }
+            dumps += 1;
+            let v = json(&std::fs::read_to_string(&p).unwrap());
+            assert_eq!(unkept(&v), [], "{}", p.display());
+            assert_eq!(dump_warnings(&v), [], "{}", p.display());
+            assert_eq!(old_signs(&v, &BootFiles::rescue()), [], "{}", p.display());
+        }
+        assert!(dumps > 20, "{dumps}");
+    }
+
+    /// Either of the two places says UEFI; BIOS only where neither does and
+    /// the dump could tell.
+    #[test]
+    fn which_firmware_started_the_source() {
+        // autorewritten
+        for (loader, mode, by_uefi, by_bios) in [
+            ("null", r#""uefi""#, true, false),
+            (r#""uefi""#, "null", true, false),
+            (r#""uefi""#, r#""bios""#, true, false),
+            (r#""bios""#, r#""bios""#, false, true),
+            (r#""bios""#, r#""unknown""#, false, false),
+            (r#""bios""#, "null", false, false),
+            ("null", "null", false, false),
+        ] {
+            let v = json(&format!(
+                r#"{{"boot": {{"loader": {{"firmware": {loader}}}}}, "firmware": {{"mode": {mode}}}}}"#
+            ));
+            assert_eq!((uefi(&v), bios(&v)), (by_uefi, by_bios), "{loader} {mode}");
+        }
+        assert!(!uefi(&json("{}")) && !bios(&json("{}")));
+    }
+
+    #[test]
+    fn what_isnt_there_is_none_or_empty() {
+        let v = json(r#"{"a": "x", "n": 1, "l": {"m": [1, 2]}}"#);
+        assert_eq!(
+            (s(&v, "a"), s(&v, "n"), s(&v, "b")),
+            (Some("x"), None, None)
+        );
+        assert_eq!(arr(&v, &["l", "m"]).len(), 2);
+        assert!(arr(&v, &["l"]).is_empty() && arr(&v, &["l", "x"]).is_empty());
+    }
+
+    /// The disk's own code comes first, then each partition's; what has no
+    /// name is left out.
+    #[test]
+    fn unread_code_in_the_order_of_the_disks() {
+        // autorewritten
+        const DISKS: &str = r#"[
+            {"name": "sd0", "boot_code": {"error": "E1", "gap_error": "E2"}, "partitions": [
+                {"name": "sd0a", "boot_code": {"error": "E3"}, "esp_image_error": "E4"},
+                {"boot_code": {"error": "no name"}, "esp_image_error": "no name"},
+                {"name": "sd0b", "boot_code": {"kind": "empty"}},
+                {"name": "sd0c", "boot_code": {"error": "E5"}}]},
+            {"boot_code": {"error": "no name"}, "partitions": [
+                {"name": "x", "boot_code": {"error": "of a disk with no name"}}]},
+            {"name": "sd1", "boot_code": {"gap_error": "E6"}}]"#;
+        let v = small("redox", "bios", DISKS);
+        let found: Vec<_> = unkept(&v)
+            .into_iter()
+            .map(|a| (a.dev, a.disk, a.what, a.why))
+            .collect();
+        let want = [
+            ("sd0", "sd0", What::Mbr, "E1"),
+            ("sd0", "sd0", What::Gap, "E2"),
+            ("sd0a", "sd0", What::BootCode, "E3"),
+            ("sd0a", "sd0", What::Esp, "E4"),
+            ("sd0c", "sd0", What::BootCode, "E5"),
+            ("sd1", "sd1", What::Gap, "E6"),
+        ]
+        .map(|(dev, disk, what, e)| {
+            (
+                dev.to_string(),
+                disk.to_string(),
+                what,
+                format!("couldn't be read whole ({e})"),
+            )
+        });
+        assert_eq!(found, want);
+        // Another system's table isn't write-table's to put back, nor one of
+        // a dump that doesn't say whose it is.
+        assert_eq!(unkept(&small("linux", "bios", DISKS)), []);
+        let mut nobodys = v;
+        remove(&mut nobodys, "os");
+        assert_eq!(unkept(&nobodys), []);
+        // illumos' installboot writes the first sector, not the gap.
+        let illumos = unkept(&small("illumos", "bios", DISKS));
+        assert_eq!((illumos.len(), illumos[0].what), (5, What::Gap));
+        assert!(illumos.iter().all(|a| a.what != What::Mbr));
+    }
+
+    /// Only FreeBSD says for sure that UEFI started it, without the code.
+    /// It is refused all the same.
+    #[test]
+    fn whether_a_system_starts_without_its_boot_code() {
+        // autorewritten
+        for (family, mode, boots) in [
+            ("freebsd", "uefi", Boots::Yes),
+            ("freebsd", "bios", Boots::Unsure),
+            ("freebsd", "unknown", Boots::Unsure),
+            ("netbsd", "uefi", Boots::Unsure),
+            ("illumos", "uefi", Boots::Unsure),
+        ] {
+            let v = small_partition(
+                family,
+                mode,
+                r#""boot_code": {"error": "E"}, "content": null"#,
+            );
+            let want = Area {
+                boots,
+                ..area(What::BootCode)
             };
-            let head = zeros(p.start_lba, p.sectors.min(8192));
-            assert!(at("gpart destroy -F sdq") < head && head < at(" write-table "), "{part:#?}");
-            if p.sectors > 8192 + 2048 {
-                zeros(p.start_lba + p.sectors - 2048, 2048);
+            assert_eq!(unkept(&v), [want], "{family} {mode}");
+        }
+    }
+
+    /// Of each system's ESP: whether load puts a loader on it, whether the
+    /// source started without it, and whether one too big to keep is refused
+    /// (an unread one always is).
+    #[test]
+    fn what_becomes_of_each_systems_esp() {
+        // autorewritten
+        const OTHER_TYPE: &str = "0xef";
+        // In capitals: types are compared whatever their case.
+        const ESP: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+        use Boots::{Unsure, Yes};
+        for (family, mode, ptype, loader, boots, big_refused) in [
+            ("freebsd", "uefi", ESP, false, Unsure, true),
+            ("freebsd", "bios", ESP, false, Yes, true),
+            ("freebsd", "unknown", ESP, false, Unsure, true),
+            ("netbsd", "uefi", ESP, true, Yes, false),
+            ("netbsd", "uefi", OTHER_TYPE, false, Unsure, false),
+            ("netbsd", "bios", ESP, false, Yes, false),
+            ("openbsd", "uefi", ESP, true, Yes, false),
+            ("openbsd", "uefi", OTHER_TYPE, false, Unsure, false),
+            ("openbsd", "bios", OTHER_TYPE, false, Yes, false),
+            ("illumos", "uefi", ESP, true, Yes, false),
+            ("illumos", "uefi", OTHER_TYPE, true, Yes, false),
+            ("illumos", "bios", ESP, false, Yes, false),
+            ("illumos", "unknown", ESP, false, Unsure, false),
+            ("dragonfly", "uefi", ESP, false, Unsure, false),
+            ("dragonfly", "bios", ESP, false, Unsure, false),
+            ("haiku", "uefi", ESP, false, Unsure, true),
+            ("haiku", "bios", ESP, false, Unsure, true),
+            ("redox", "bios", ESP, false, Unsure, true),
+            ("genode", "bios", ESP, false, Unsure, true),
+        ] {
+            let keys =
+                |mark: &str| format!(r#""type": "{ptype}", "content": {{"type": "vfat"}}, {mark}"#);
+            let unread = small_partition(family, mode, &keys(r#""esp_image_error": "E""#));
+            let want = Area {
+                boots,
+                loader,
+                ..area(What::Esp)
+            };
+            assert_eq!(
+                unkept(&unread),
+                std::slice::from_ref(&want),
+                "{family} {mode}"
+            );
+            let big = small_partition(family, mode, &keys(r#""esp_image_too_big": true"#));
+            let want = Area {
+                why: "holds over 64 MiB, more than a dump keeps".into(),
+                unread: false,
+                refused: big_refused,
+                ..want
+            };
+            assert_eq!(unkept(&big), [want], "{family} {mode}");
+        }
+        // One without a type isn't known to be on a GPT.
+        let untyped = r#""content": {"type": "vfat"}, "esp_image_error": "E""#;
+        for family in ["netbsd", "openbsd"] {
+            let v = small_partition(family, "uefi", untyped);
+            assert_eq!(unkept(&v), [area(What::Esp)], "{family}");
+        }
+    }
+
+    /// With no file system known on it, load makes none, so has no place for
+    /// a loader; the source started by BIOS still did without.
+    #[test]
+    fn an_esp_of_no_known_file_system_gets_no_loader() {
+        // autorewritten
+        for content in [r#""content": null, "#, ""] {
+            for (mode, boots) in [("uefi", Boots::Unsure), ("bios", Boots::Yes)] {
+                let keys = format!(r#""type": "{ESP}", {content}"esp_image_error": "E""#);
+                let a = &unkept(&small_partition("netbsd", mode, &keys))[0];
+                assert_eq!(
+                    (a.no_fs, a.loader, a.boots),
+                    (true, false, boots),
+                    "{content}{mode}"
+                );
             }
         }
     }
 
-    /// A source disk with a file system on the whole of it: both ends go too,
-    /// on the disk that --erase names and on no other.
+    /// Of the two limits, the partition's size is named where that is over
+    /// 4 GiB; a read error goes before either.
     #[test]
-    fn freebsd_both_ends_of_a_disk_without_a_table_are_cleared_by_erase() {
-        let mut v = corpus("hardenedbsd15");
-        let d = v.at_mut(&["storage", "disks", "0"]).unwrap();
-        d.put("partition_table", Value::Null);
-        d.put("partitions", Value::Arr(vec![]));
-        let part = |a: &[&str]| -> Vec<String> {
-            plan(&v, a).stage(Stage::Partition).iter().map(|c| c.shell()).collect()
+    fn why_an_esp_has_no_copy() {
+        // autorewritten
+        const HOLDS: &str = "holds over 64 MiB, more than a dump keeps";
+        const OVER: &str = "is over 4 GiB, more than a dump keeps";
+        let why = |keys: &str| {
+            let a = unkept(&small_partition("redox", "bios", keys)).remove(0);
+            (a.why, a.unread)
         };
-        let erased = part(&["--erase", "sdq"]);
-        assert!(
-            erased[0].contains("gpart destroy -F sdq")
-                && erased[0].contains("dd if=/dev/zero of=/dev/sdq bs=1m count=1 ")
-                && erased[0].contains("dd if=/dev/zero of=/dev/sdq bs=$2 seek=$(($4 - 1048576 / $2))"),
-            "{erased:#?}"
-        );
-        assert!(!erased.iter().any(|c| c.contains("write-table")), "{erased:#?}");
-        for a in [&[][..], &["--erase", "sdz"][..]] {
-            assert!(!part(a).iter().any(|c| c.contains("dd ")), "{a:?}");
-        }
-        // Named by another path (/dev/diskid/...): the mapping knows it.
-        let l = Layout::from_json(v.clone()).unwrap();
-        let a = ["l.json", "--erase", "/dev/diskid/DISK-TT1"].map(String::from);
-        let Ok(Parsed::Run(o)) = parse_args(&a) else { panic!() };
-        let m = Mapping {
-            pairs: vec![(l.disks[0].name.clone(), "sdq".into())],
-            erased: vec!["sdq".into()],
-            ..Mapping::default()
-        };
-        let b = commands::build(&l, &o, &m);
-        assert!(b.stage(Stage::Partition)[0].shell().contains("gpart destroy -F sdq"));
-    }
-
-    /// A backup made with the EFI partition not mounted has nothing of it:
-    /// the restored disk won't start with UEFI, and the run says so.
-    #[test]
-    fn freebsd_an_efi_partition_without_a_loader_is_said() {
-        let run = |dir: &std::path::Path| {
-            let b = plan(&corpus("freebsd15-geli"), &["--target", dir.to_str().unwrap()]);
-            let c = b.stage(Stage::Boot).iter().find(|c| c.shell().contains("*.efi")).unwrap();
-            assert!(c.warns);
-            let o = std::process::Command::new(&c.argv[0]).args(&c.argv[1..]).output().unwrap();
-            assert!(o.status.success());
-            String::from_utf8(o.stderr).unwrap()
-        };
-        let t = crate::testutil::Tree::new("bootarea-esp");
-        t.dir("/boot/efi");
-        let e = run(&t.p("/"));
-        assert!(
-            e.starts_with("warning: the restored EFI partition (/boot/efi) has no loader on it")
-                && e.ends_with("copy it to efi/boot/bootx64.efi on that partition\n"),
-            "{e}"
-        );
-        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", "MZ");
-        assert_eq!(run(&t.p("/")), "");
-        // A BIOS source's: nothing is looked at.
-        let b = plan(&corpus("freebsd15"), &[]);
-        assert!(!b.stage(Stage::Boot).iter().any(|c| c.shell().contains("*.efi")));
-    }
-
-    /// A mistyped target isn't put down to the backup's fstab as well.
-    #[test]
-    fn a_source_disk_without_a_target_is_no_fstab_without_a_root() {
-        let l = Layout::from_json(corpus("hardenedbsd15")).unwrap();
-        let o = match parse_args(&["l.json".to_string()]) {
-            Ok(Parsed::Run(o)) => o,
-            _ => panic!(),
-        };
-        let mut m = Mapping::default();
-        m.problems.push("--map vtbd0=vtbd9: no whole disk vtbd9 here".to_string());
-        let said = |m: &Mapping| commands::build(&l, &o, m).problems.join("\n");
-        let p = said(&m);
-        assert!(p.contains("/ can't be restored while a disk of the source has no target"), "{p}");
-        assert!(!p.contains("nothing in fstab"), "{p}");
-        // Still a problem, whatever the mapping says.
-        assert!(said(&Mapping::default()).contains("nothing in fstab"));
-    }
-
-    /// No dump there is says anything of its boot areas.
-    #[test]
-    fn a_whole_dump_says_nothing() {
-        let all = dumps();
-        assert!(all.len() > 20, "{}", all.len());
-        for (p, v) in all {
-            assert_eq!(unkept(&v), [], "{p}");
-            assert_eq!(dump_warnings(&v), vec![], "{p}");
-            assert_eq!(old_signs(&v, &BootFiles::rescue()), [], "{p}");
+        let big = |size: u64| format!(r#""esp_image_too_big": true, "size_bytes": {size}"#);
+        assert_eq!(why(&big(4 * GIB)), (HOLDS.into(), false));
+        assert_eq!(why(&big(4 * GIB + 1)), (OVER.into(), false));
+        assert_eq!(why(r#""esp_image_too_big": true"#), (HOLDS.into(), false));
+        let both = format!(r#"{}, "esp_image_error": "E""#, big(5 * GIB));
+        assert_eq!(why(&both), ("couldn't be read whole (E)".into(), true));
+        for kept in [
+            r#""esp_image": [], "esp_image_error": "E""#,
+            r#""esp_image": null, "esp_image_too_big": true"#,
+            r#""esp_image_too_big": false"#,
+            r#""esp_image_too_big": "yes""#,
+        ] {
+            assert_eq!(
+                unkept(&small_partition("redox", "bios", kept)),
+                [],
+                "{kept}"
+            );
         }
     }
 
-    /// An ESP the dump couldn't read, on each of the systems whose dump
-    /// keeps one: a warning, a coded problem with nothing planned past it,
-    /// and with --accept-empty a note.
+    /// One that fstab names, with nothing recognised on it, is
+    /// `fs_unrecognised`'s; the first sector's code of a disk that it names
+    /// isn't.
     #[test]
-    fn an_unread_esp_is_refused_unless_accepted() {
-        for (guest, i, dev, boots, says) in [
+    fn an_unrecognised_esp_that_fstab_names_is_not_said_twice() {
+        // autorewritten
+        let said = |disk: &str, named: &str| {
+            let mut v = small(
+                "freebsd",
+                "bios",
+                &format!(r#"[{{"name": "sd0", {disk}}}]"#),
+            );
+            let line =
+                format!(r#"[{{"file": "/x", "type": "msdosfs", "resolves_to": "{named}"}}]"#);
+            v.at_mut(&["storage"]).unwrap().put("fstab", json(&line));
+            unkept(&v).len()
+        };
+        let esp = |content: &str| {
+            format!(
+                r#""partitions": [{{"name": "sd0a", "content": {content}, "esp_image_error": "E"}}]"#
+            )
+        };
+        assert_eq!(said(&esp("null"), "sd0a"), 0);
+        assert_eq!(said(&esp("null"), "sd0b"), 1);
+        assert_eq!(said(&esp(r#"{"type": "vfat"}"#), "sd0a"), 1);
+        assert_eq!(
+            said(r#""content": null, "boot_code": {"error": "E"}"#, "sd0"),
+            1
+        );
+    }
+
+    /// The images' (`IMAGES`): refused but where UEFI started the
+    /// source, and a 32-bit image always.  They come before the disks' own.
+    #[test]
+    fn unread_boot_areas_of_images() {
+        // autorewritten
+        const I686: &str = r#", "boot": {"arch_cfg": {"arch": "i686"}}"#;
+        const X64: &str = r#", "boot": {"arch_cfg": {"arch": "x86_64"}}"#;
+        let image = |key: &str, mode: &str, more: &str| {
+            json(&format!(
+                r#"{{"firmware": {{"mode": "{mode}"}}, "boot": {{"{key}": {{"disk": "vda", "boot_areas_error": "E"{more}}}}}}}"#
+            ))
+        };
+        for (key, who) in [
+            ("tinyhat", "Tiny Hat"),
+            ("easyos", "EasyOS"),
+            ("snapcore", "Ubuntu Core"),
+        ] {
+            for (mode, more, boots, refused) in [
+                ("uefi", "", Boots::Yes, false),
+                ("uefi", X64, Boots::Yes, false),
+                ("bios", "", Boots::Unsure, true),
+                ("unknown", X64, Boots::Unsure, true),
+                ("uefi", I686, Boots::No, true),
+                ("bios", I686, Boots::No, true),
+            ] {
+                let want = Area {
+                    dev: "vda".into(),
+                    disk: "vda".into(),
+                    boots,
+                    refused,
+                    ..area(What::Image(who))
+                };
+                assert_eq!(
+                    unkept(&image(key, mode, more)),
+                    [want],
+                    "{key} {mode} {more}"
+                );
+            }
+            let mut v = image(key, "bios", "");
+            remove(v.at_mut(&["boot", key]).unwrap(), "disk");
+            assert_eq!(unkept(&v), []);
+            let mut v = image(key, "bios", "");
+            v.at_mut(&["boot", key])
+                .unwrap()
+                .put("boot_areas_error", Value::Null);
+            assert_eq!(unkept(&v), []);
+        }
+        let mut v = small(
+            "redox",
+            "bios",
+            r#"[{"name": "sd0", "boot_code": {"error": "E"}}]"#,
+        );
+        v.put(
+            "boot",
+            json(
+                r#"{"snapcore": {"disk": "c", "boot_areas_error": "E"},
+                    "easyos": {"disk": "b", "boot_areas_error": "E"},
+                    "tinyhat": {"disk": "a", "boot_areas_error": "E"}}"#,
+            ),
+        );
+        let devs: Vec<String> = unkept(&v).into_iter().map(|a| a.dev).collect();
+        assert_eq!(devs, ["a", "b", "c", "sd0"]);
+    }
+
+    // ---- what is said of an area ----
+
+    #[test]
+    fn the_head_names_the_area_and_why() {
+        // autorewritten
+        for (what, says) in [
             (
-                "alpinebsd",
-                "0",
-                "dk0",
-                "yes",
-                "with this system's own boot loader and nothing else",
+                What::Esp,
+                "sd0a: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it: it couldn't be read whole (E)",
             ),
             (
-                "oi2610",
-                "0",
-                "c2t0d0s0",
-                "yes",
-                "with this system's own boot loader and nothing else",
+                What::BootCode,
+                "sd0a: the dump has no copy of this partition's boot code: it couldn't be read whole (E)",
             ),
             (
-                "omnios58",
-                "0",
-                "c3t0d0s0",
-                "yes",
-                "the source started by BIOS, without it",
+                What::Mbr,
+                "sd0a: the dump has no copy of the boot code in its first sector: it couldn't be read whole (E)",
             ),
             (
-                "redox",
-                "1",
-                "vdb2",
-                "unsure",
-                "until its boot loader is put there",
+                What::Gap,
+                "sd0a: the dump has no copy of the boot code between its MBR and its first partition: it couldn't be read whole (E)",
             ),
             (
-                "sculpt2610",
-                "1",
-                "vdb2",
-                "unsure",
-                "until its boot loader is put there",
+                What::Image("Tiny Hat"),
+                "Tiny Hat: the dump has no copy of sd0a's boot areas, the MBR's boot code and GRUB's core.img in the gap after it: they couldn't be read whole (E)",
+            ),
+            (
+                What::Image("EasyOS"),
+                "EasyOS: the dump has no copy of sd0a's boot areas, the MBR's boot code and Limine's stage 2 in the gap after it: they couldn't be read whole (E)",
+            ),
+            (
+                What::Image("Ubuntu Core"),
+                "Ubuntu Core: the dump has no copy of sd0a's boot areas, the MBR's boot code and BIOS Boot's core.img: they couldn't be read whole (E)",
             ),
         ] {
-            let whole = corpus(guest);
-            let base = plan(&whole, &[]);
+            assert_eq!(area(what).head(), says);
+        }
+    }
+
+    #[test]
+    fn what_comes_back_and_whether_it_starts() {
+        // autorewritten
+        const NO_LOADER: &str =
+            ", and the restored machine may not start until its boot loader is put there";
+        const BY_BIOS: &str = " (the source started by BIOS, without it)";
+        let esp = |boots, loader, no_fs| {
+            Area {
+                boots,
+                loader,
+                no_fs,
+                ..area(What::Esp)
+            }
+            .comes_back()
+        };
+        assert_eq!(
+            esp(Boots::Yes, true, false),
+            "the restore makes it anew with this system's own boot loader and nothing else"
+        );
+        assert_eq!(
+            esp(Boots::Yes, false, false),
+            format!("the restore makes it anew, empty{BY_BIOS}")
+        );
+        assert_eq!(
+            esp(Boots::Unsure, false, false),
+            format!("the restore makes it anew, empty{NO_LOADER}")
+        );
+        assert_eq!(
+            esp(Boots::Yes, false, true),
+            format!("the restore makes no file system there{BY_BIOS}")
+        );
+        assert_eq!(
+            esp(Boots::Unsure, false, true),
+            format!("the restore makes no file system there{NO_LOADER}")
+        );
+        let of = |what, boots| {
+            Area {
+                boots,
+                ..area(what)
+            }
+            .comes_back()
+        };
+        for what in [What::BootCode, What::Mbr, What::Gap] {
+            assert_eq!(
+                of(what, Boots::Yes),
+                "the restore writes none there (the source started by UEFI, without it)"
+            );
+            assert_eq!(
+                of(what, Boots::Unsure),
+                "the restore writes none there, and the restored machine may not start by BIOS"
+            );
+        }
+        for (boots, says) in [
+            (
+                Boots::Yes,
+                "the restore writes none, so the restored disk boots by UEFI only",
+            ),
+            (
+                Boots::Unsure,
+                "the restore writes none, and the restored disk boots by UEFI only, though the source boots by BIOS",
+            ),
+            (
+                Boots::No,
+                "the restore writes none, and the restored disk won't start: this 32-bit image boots by BIOS only",
+            ),
+        ] {
+            assert_eq!(of(What::Image("EasyOS"), boots), says);
+        }
+    }
+
+    #[test]
+    fn how_to_get_it_into_a_backup() {
+        // autorewritten
+        let unread = area(What::Esp);
+        let big = Area {
+            unread: false,
+            ..area(What::Esp)
+        };
+        for fam in [None, Some(Family::FreeBsd), Some(Family::Redox)] {
+            assert_eq!(
+                unread.fix(fam),
+                "dump and back up again (a second try may read it)"
+            );
+        }
+        assert_eq!(
+            big.fix(Some(Family::FreeBsd)),
+            "mount it, then dump and back up again, so that its files are in the backup"
+        );
+        assert_eq!(
+            big.fix(Some(Family::Redox)),
+            "copy its files to another place first"
+        );
+        assert_eq!(big.fix(None), "copy its files to another place first");
+    }
+
+    /// Only of the disks asked about, and only code that write-table writes.
+    #[test]
+    fn what_wasnt_written_with_the_tables() {
+        // autorewritten
+        let mut v = small(
+            "freebsd",
+            "bios",
+            r#"[{"name": "sd0", "boot_code": {"error": "E", "gap_error": "E"}, "partitions": [
+                    {"name": "sd0a", "boot_code": {"error": "E"}}]},
+                {"name": "sd1", "partitions": [{"name": "sd1a", "boot_code": {"error": "E"}}]},
+                {"name": "sd2", "partitions": [{"name": "sd2a", "esp_image_error": "E"}]}]"#,
+        );
+        v.put(
+            "boot",
+            json(r#"{"easyos": {"disk": "sd2", "boot_areas_error": "E"}}"#),
+        );
+        assert_eq!(
+            but_unread_code(&v, &["sd1"]),
+            " (but not sd1a's, which the dump has no copy of)"
+        );
+        assert_eq!(
+            but_unread_code(&v, &["sd1", "sd0"]),
+            " (but not the code in sd0's first sector or the code in the gap after sd0's MBR or sd0a's or sd1a's, which the dump has no copy of)"
+        );
+        for none in [&["sd2"][..], &["sd0a"], &[]] {
+            assert_eq!(but_unread_code(&v, none), "", "{none:?}");
+        }
+    }
+
+    /// `dump` warns of each area, and marks those that load refuses.
+    #[test]
+    fn dump_warns_of_each() {
+        // autorewritten
+        const REFUSED: &str = "sd0: the dump has no copy of the boot code between its MBR and its first partition: it couldn't be read whole (E); the restore writes none there, and the restored machine may not start by BIOS; bko-holt load refuses this layout unless given --accept-empty sd0; dump and back up again (a second try may read it)";
+        const SAID: &str = "sd0a: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it: it holds over 64 MiB, more than a dump keeps; the restore makes it anew, empty (the source started by BIOS, without it); copy its files to another place first";
+        let v = small(
+            "netbsd",
+            "bios",
+            r#"[{"name": "sd0", "boot_code": {"gap_error": "E"}, "partitions": [
+                {"name": "sd0a", "content": {"type": "vfat"}, "esp_image_too_big": true}]}]"#,
+        );
+        assert_eq!(
+            dump_warnings(&v),
+            [(REFUSED.to_string(), true), (SAID.to_string(), false)]
+        );
+        let sys = Sys::new("/nonexistent", Box::new(FakeRunner::default()), false);
+        warn(&sys, &v);
+        assert_eq!(sys.warnings(), [REFUSED, SAID]);
+        assert_eq!(
+            Value::from(sys.restore_refused().unwrap()),
+            json(&format!(
+                r#"[{{"text": "{REFUSED}", "accept": "--accept-empty"}}]"#
+            ))
+        );
+        // FreeBSD's fix for one too big is its own.
+        let v = small_partition("freebsd", "uefi", r#""esp_image_too_big": true"#);
+        let (text, refused) = dump_warnings(&v).remove(0);
+        assert!(refused);
+        assert!(
+            text.ends_with("; bko-holt load refuses this layout unless given --accept-empty sd0a; mount it, then dump and back up again, so that its files are in the backup"),
+            "{text}"
+        );
+    }
+
+    // ---- an older dump's signs, and FreeBSD's boot code ----
+
+    fn damaged(dev: &str) -> String {
+        format!(
+            "WARNING: {dev}: the dump's copy of this EFI system partition may be damaged: a read error stopped the look at its FAT (the FAT can't be read), and that bko-holt kept zeros for what it couldn't read; it is written back as it is, so if the restored machine doesn't start, put its boot loader there again"
+        )
+    }
+
+    /// DEV's sign, of type TY, with what to do.
+    fn codeless(dev: &str, ty: &str, again: &str) -> String {
+        format!(
+            "WARNING: {dev}: the dump found no boot code in this {ty} partition, though the source started by BIOS: an older bko-holt said that of one it couldn't read too; if the restored machine doesn't start, {again}"
+        )
+    }
+
+    fn sign(disk: &str, text: String) -> (String, String) {
+        (disk.to_string(), text)
+    }
+
+    /// An ESP kept raw since its FAT couldn't be read, on any of the systems
+    /// whose table load writes.
+    #[test]
+    fn an_esp_kept_with_a_read_error() {
+        // autorewritten
+        const RAW: &str = r#""esp_image_format": {"kind": "raw", "why": "the FAT can't be read"}"#;
+        let of = |family: &str, keys: &str| {
+            old_signs(&small_partition(family, "uefi", keys), &BootFiles::rescue())
+        };
+        let kept = format!(r#""esp_image": [], {RAW}"#);
+        for family in ["freebsd", "redox", "illumos"] {
+            assert_eq!(
+                of(family, &kept),
+                [sign("sd0", damaged("sd0a"))],
+                "{family}"
+            );
+        }
+        assert_eq!(of("linux", &kept), []);
+        let mut nobodys = small_partition("redox", "uefi", &kept);
+        remove(&mut nobodys, "os");
+        assert_eq!(old_signs(&nobodys, &BootFiles::rescue()), []);
+        assert_eq!(of("redox", RAW), []);
+        assert_eq!(
+            of(
+                "redox",
+                &kept.replace("can't be read", "can't be read: not FAT")
+            ),
+            []
+        );
+    }
+
+    /// Zeros in every boot partition of a FreeBSD that BIOS started; first
+    /// come the ESPs of all disks.
+    #[test]
+    fn freebsds_boot_partitions_all_without_code() {
+        // autorewritten
+        const AGAIN: &str = "write it again from this rescue system: gpart bootcode -p /boot/gptboot -i N DISK (DISK: the new disk)";
+        let upper = FREEBSD_BOOT.to_ascii_uppercase();
+        let disks = format!(
+            r#"[{{"name": "sd0", "partitions": [
+                    {{"name": "sd0a", "type": "{upper}", "boot_code": {{"kind": "empty"}}}},
+                    {{"name": "no type"}}, {{"name": "nor here", "boot_code": {{"kind": "empty"}}}}]}},
+                {{"name": "sd1", "partitions": [
+                    {{"name": "sd1a", "type": "{FREEBSD_BOOT}", "boot_code": {{"kind": "empty"}}}},
+                    {{"name": "sd1b", "type": "{ESP}", "esp_image": [],
+                      "esp_image_format": {{"why": "the FAT can't be read"}}}}]}}]"#
+        );
+        let files = BootFiles::rescue();
+        let code = |dev: &str| codeless(dev, "freebsd-boot", AGAIN);
+        assert_eq!(
+            old_signs(&small("freebsd", "bios", &disks), &files),
+            [
+                sign("sd1", damaged("sd1b")),
+                sign("sd0", code("sd0a")),
+                sign("sd1", code("sd1a"))
+            ]
+        );
+        // Not where BIOS isn't said to have started it, or not FreeBSD.
+        for (family, mode) in [
+            ("freebsd", "uefi"),
+            ("freebsd", "unknown"),
+            ("dragonfly", "bios"),
+        ] {
+            let signs = old_signs(&small(family, mode, &disks), &files);
+            assert_eq!(signs, [sign("sd1", damaged("sd1b"))], "{family} {mode}");
+        }
+        // One with code, or not said to be empty, started it.
+        for started in [
+            r#"{"kind": "gptboot"}"#,
+            r#"{"kind": "unread", "error": "E"}"#,
+            "null",
+        ] {
+            let mut v = small("freebsd", "bios", &disks);
+            part(&mut v, 0).put("boot_code", json(started));
+            assert_eq!(
+                old_signs(&v, &files),
+                [sign("sd1", damaged("sd1b"))],
+                "{started}"
+            );
+        }
+    }
+
+    /// What has no name is called "", the disk and the partition alike.
+    #[test]
+    fn signs_of_what_has_no_name() {
+        // autorewritten
+        let keys = format!(
+            r#""type": "{FREEBSD_BOOT}", "number": 8, "boot_code": {{"kind": "empty"}},
+                "esp_image": [], "esp_image_format": {{"why": "the FAT can't be read"}}"#
+        );
+        let disks = format!(
+            r#"[{{"name": "sd0", "partitions": [{{{keys}}}]}},
+                {{"partitions": [{{"name": "x", {keys}}}]}}]"#
+        );
+        let code = |dev: &str, n: &str| {
+            let again = format!(
+                "write it again from this rescue system: gpart bootcode -p /boot/gptboot -i {n} DISK (DISK: the new disk)"
+            );
+            codeless(dev, "freebsd-boot", &again)
+        };
+        assert_eq!(
+            old_signs(&small("freebsd", "bios", &disks), &BootFiles::rescue()),
+            [
+                sign("sd0", damaged("")),
+                sign("", damaged("x")),
+                sign("sd0", code("", "N")),
+                sign("", code("x", "8")),
+            ]
+        );
+    }
+
+    /// A mirror's twin has the code: nothing to say.
+    #[test]
+    fn a_mirrors_boot_partitions() {
+        // autorewritten
+        const AGAIN: &str = "write it again from this rescue system: gpart bootcode -p /boot/gptzfsboot -i 1 DISK (DISK: the new disk)";
+        let mut v = corpus("freebsd15-mirror");
+        part(&mut v, 0).put("boot_code", empty_code());
+        assert_eq!(old_signs(&v, &BootFiles::rescue()), []);
+        twin(&mut v).put("boot_code", empty_code());
+        let says = |dev: &str| codeless(dev, "freebsd-boot", AGAIN);
+        assert_eq!(
+            old_signs(&v, &BootFiles::rescue()),
+            [
+                sign("vtbd0", says("vtbd0p1")),
+                sign("vtbd1", says("vtbd1p1"))
+            ]
+        );
+        // The plan says it of the disk that is restored only.
+        let b = plan(&v, &[]);
+        assert_note(&b, &says("vtbd0p1"));
+        assert!(
+            !b.notes
+                .iter()
+                .any(|n| n.contains("vtbd1p1: the dump found")),
+            "{:?}",
+            b.notes
+        );
+        started_by(&mut v, "uefi");
+        assert_eq!(old_signs(&v, &BootFiles::rescue()), []);
+    }
+
+    /// A disk FreeBSD and `MidnightBSD` share has a boot partition of each.
+    /// Only the dumped system's own counts, and only it is given that
+    /// system's boot files.
+    #[test]
+    fn a_shared_disks_other_boot_partition_isnt_its_own() {
+        // autorewritten
+        const MIRROR: &str = "freebsd15-mirror";
+        let files = BootFiles::rescue();
+        for (mut v, own, theirs) in [
+            (corpus(MIRROR), FREEBSD_BOOT, MIDNIGHTBSD_BOOT),
+            (as_midnightbsd(MIRROR), MIDNIGHTBSD_BOOT, FREEBSD_BOOT),
+        ] {
+            let [own_name, their_name] = [own, theirs].map(|t| boot_type(t).unwrap());
+            assert_eq!(own_boot_type(&v), own);
+            twin(&mut v).put("type", theirs);
+            assert_eq!(old_signs(&v, &files), []);
+            let again = "write it again from this rescue system: gpart bootcode -p /boot/gptzfsboot -i 1 DISK (DISK: the new disk)";
+            assert_eq!(bootcode_again(&v, "vtbd0p1", &files), again);
+            // Unread, theirs is asked about, without this system's files.
+            assert_eq!(
+                bootcode_again(&v, "vtbd1p1", &files),
+                format!(
+                    "put its boot code back from the system it belongs to: this {their_name} partition doesn't start the one restored"
+                )
+            );
+            // Its own has no code: theirs, which has, doesn't hide it.
+            let mut empty = v.clone();
+            part(&mut empty, 0).put("boot_code", empty_code());
+            assert_eq!(
+                old_signs(&empty, &files),
+                [sign("vtbd0", codeless("vtbd0p1", own_name, again))]
+            );
+            // Theirs has none: nothing to say of this system.
+            twin(&mut v).put("boot_code", empty_code());
+            assert_eq!(old_signs(&v, &files), []);
+        }
+    }
+
+    /// The file is that of the root's file system, the number the
+    /// partition's, or N where the dump has none.
+    #[test]
+    fn the_command_for_a_boot_partition() {
+        // autorewritten
+        let mut v = small_partition("freebsd", "bios", r#""number": 7"#);
+        let files = BootFiles {
+            from: "FROM",
+            open: "OPEN && ".into(),
+            close: " && CLOSE".into(),
+            root: "/r",
+            esp: "unused",
+            make_esp: "unused",
+            know: "KNOW; ",
+        };
+        let says = |file: &str, n: &str| {
+            format!(
+                "write it again FROM: OPEN && gpart bootcode -p /r/boot/{file} -i {n} DISK && CLOSE (KNOW; DISK: the new disk)"
+            )
+        };
+        assert_eq!(bootcode_again(&v, "sd0a", &files), says("gptboot", "7"));
+        assert_eq!(bootcode_again(&v, "sd9", &files), says("gptboot", "N"));
+        for (mounts, file) in [
+            (
+                r#"[{"target": "/x", "fstype": "zfs"}, {"target": "/", "fstype": "ufs"}]"#,
+                "gptboot",
+            ),
+            (
+                r#"[{"target": "/x", "fstype": "ufs"}, {"target": "/", "fstype": "zfs"}]"#,
+                "gptzfsboot",
+            ),
+        ] {
+            v.at_mut(&["storage"]).unwrap().put("mounts", json(mounts));
+            assert_eq!(bootcode_again(&v, "sd0a", &files), says(file, "7"));
+        }
+        // Types are compared whatever their case.
+        for (ptype, own) in [(FREEBSD_BOOT, true), (MIDNIGHTBSD_BOOT, false), (ESP, true)] {
+            part(&mut v, 0).put("type", ptype.to_ascii_uppercase());
+            let again = bootcode_again(&v, "sd0a", &files);
+            assert_eq!(again.starts_with("write it again"), own, "{again}");
+        }
+    }
+
+    // ---- load's plan ----
+
+    const HOLDS_TOO_MUCH: &str = "holds over 64 MiB, more than a dump keeps";
+    const WITH_LOADER: &str =
+        "the restore makes it anew with this system's own boot loader and nothing else";
+    const EMPTY: &str = "the restore makes it anew, empty, and the restored machine may not start until its boot loader is put there";
+    const NO_FS: &str = "the restore makes no file system there, and the restored machine may not start until its boot loader is put there";
+
+    /// What is said of ESP DEV, which has no copy for WHY and COMES BACK so.
+    fn lost_esp(dev: &str, why: &str, comes_back: &str) -> String {
+        format!(
+            "{dev}: this EFI system partition was mounted nowhere, so its files aren't in the backup, and the dump has no copy of it: it {why}; {comes_back}"
+        )
+    }
+
+    /// An ESP the dump couldn't read, on each of the systems whose dump keeps
+    /// one: a warning, a coded problem with nothing planned past it, and with
+    /// --accept-empty a note.
+    #[test]
+    fn an_unread_esp_is_refused_unless_accepted() {
+        // autorewritten
+        const BY_BIOS: &str =
+            "the restore makes it anew, empty (the source started by BIOS, without it)";
+        const PUT: &str =
+            "before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there";
+        for (guest, i, dev, says, boots, again) in [
+            ("alpinebsd", 0, "dk0", WITH_LOADER, "yes", None),
+            ("oi2610", 0, "c2t0d0s0", WITH_LOADER, "yes", None),
+            ("omnios58", 0, "c3t0d0s0", BY_BIOS, "yes", None),
+            ("redox", 1, "vdb2", EMPTY, "unsure", Some(PUT)),
+            ("sculpt2610", 1, "vdb2", EMPTY, "unsure", Some(PUT)),
+        ] {
+            let mut v = corpus(guest);
+            let base = plan(&v, &[]);
             assert!(missing(&base).is_empty(), "{guest}");
-            let mut v = whole;
             unread_esp(&mut v, i);
-            let w = dump_warnings(&v);
-            assert_eq!(w.len(), 1, "{guest}: {w:?}");
-            assert!(
-                w[0].0.starts_with(&format!(
-                    "{dev}: this EFI system partition was mounted nowhere"
-                )) && w[0].0.contains("reading stopped at byte 4096 of 1048576")
-                    && w[0].0.contains(&format!(
-                        "refuses this layout unless given --accept-empty {dev}"
-                    )),
-                "{guest}: {w:?}"
+            let head = lost_esp(dev, &format!("couldn't be read whole ({STOPPED})"), says);
+            let fix = "dump and back up again (a second try may read it)";
+            assert_eq!(
+                dump_warnings(&v),
+                [(
+                    format!(
+                        "{head}; bko-holt load refuses this layout unless given --accept-empty {dev}; {fix}"
+                    ),
+                    true
+                )]
             );
             let b = plan(&v, &[]);
-            let m = missing(&b);
-            assert_eq!(m.len(), 1, "{guest}: {:?}", b.problems);
+            let m = only_missing(&b);
             assert_eq!(
                 b.problems.len(),
                 base.problems.len() + 1,
@@ -1126,39 +1896,37 @@ mod tests {
                 b.problems
             );
             assert_eq!(
-                ["dev", "what", "why", "boots"].map(|k| field(&m[0], k)),
-                [dev, "esp", "unread", boots],
-                "{guest}"
+                m.text,
+                format!("{head}; {fix}, or give --accept-empty {dev} to restore without it")
             );
-            assert!(m[0].text.contains(says), "{guest}: {}", m[0].text);
-            assert!(
-                m[0].text.contains(&format!("--accept-empty {dev}")),
-                "{guest}"
+            let again_field = again.map_or("null".to_string(), |a| format!("\"{a}\""));
+            assert_eq!(
+                fields(&m),
+                format!(
+                    r#"{{"dev":"{dev}","what":"esp","why":"unread","boots":"{boots}","loader":{},"again":{again_field}}}"#,
+                    says == WITH_LOADER
+                )
             );
             let b = plan(&v, &["--accept-empty", dev]);
             assert_eq!(b.problems, base.problems, "{guest}");
-            assert!(
-                b.notes
-                    .iter()
-                    .any(|n| n.starts_with(&format!("--accept-empty: {dev}: ")) && n.contains(says)),
-                "{guest}: {:?}",
-                b.notes
-            );
+            let then = again.map_or(String::new(), |a| format!("; {a}"));
+            assert_note(&b, &format!("--accept-empty: {head}{then}"));
         }
     }
 
     /// The flag naming a partition the dump did read is still wrong, and so
-    /// is another name beside the right one.
+    /// is another name beside the right one.  On a disk that isn't restored
+    /// nothing is asked, and the name isn't wrong.
     #[test]
-    fn accept_empty_of_a_kept_area_is_unknown() {
+    fn accept_empty_takes_the_names_of_unkept_areas_only() {
+        // autorewritten
         let unknown = |b: &Built, n: &str| {
-            b.problems
-                .iter()
-                .any(|p| p.starts_with(&format!("--accept-empty {n}: ")))
+            let start = format!("--accept-empty {n}: ");
+            b.problems.iter().any(|p| p.starts_with(&start))
         };
         let mut v = corpus("redox");
         assert!(unknown(&plan(&v, &["--accept-empty", "vdb2"]), "vdb2"));
-        unread_esp(&mut v, "1");
+        unread_esp(&mut v, 1);
         let b = plan(&v, &["--accept-empty", "vdb2", "--accept-empty", "vdb1"]);
         assert!(
             !unknown(&b, "vdb2") && unknown(&b, "vdb1"),
@@ -1166,6 +1934,58 @@ mod tests {
             b.problems
         );
         assert!(missing(&b).is_empty());
+
+        let mut v = corpus("freebsd15-mirror");
+        assert!(unknown(&plan(&v, &["--accept-empty", "vtbd1"]), "vtbd1"));
+        disk(&mut v, 1).put("boot_code", unread_sector());
+        assert!(missing(&plan(&v, &[])).is_empty());
+        let b = plan(&v, &["--accept-empty", "vtbd1"]);
+        assert!(!unknown(&b, "vtbd1"), "{:?}", b.problems);
+        assert!(
+            !b.notes.iter().any(|n| n.starts_with("--accept-empty: ")),
+            "{:?}",
+            b.notes
+        );
+    }
+
+    /// Problems and notes keep the areas' order; one name answers for all of
+    /// a disk's own code; the old signs come last.
+    #[test]
+    fn several_areas_in_their_order() {
+        // autorewritten
+        let mut v = corpus("redox");
+        disk(&mut v, 0).put("boot_code", unread_sector());
+        disk(&mut v, 0)
+            .at_mut(&["boot_code"])
+            .unwrap()
+            .put("gap_error", "E");
+        part(&mut v, 0).put("boot_code", json(r#"{"kind": "unread", "error": "E"}"#));
+        unread_esp(&mut v, 1);
+        // (The fourth partition gets an ESP's marks, for a sign beside the areas.)
+        part(&mut v, 3).put("esp_image", json("[]"));
+        part(&mut v, 3).put(
+            "esp_image_format",
+            json(r#"{"why": "the FAT can't be read"}"#),
+        );
+        let whats =
+            |b: &Built| -> Vec<Value> { missing(b).iter().map(|p| field(p, "what")).collect() };
+        assert_eq!(
+            whats(&plan(&v, &[])),
+            ["mbr", "gap", "boot_code", "esp"].map(Value::from)
+        );
+        let b = plan(&v, &["--accept-empty", "vdb2", "--accept-empty", "vdb"]);
+        assert_eq!(whats(&b), ["boot_code"].map(Value::from));
+        let starts: Vec<&str> = b
+            .notes
+            .iter()
+            .filter(|n| n.starts_with("--accept-empty: ") || **n == damaged("vdb4"))
+            .map(|n| n.split(':').nth(1).unwrap().trim())
+            .collect();
+        assert_eq!(starts, ["vdb", "vdb", "vdb2", "vdb4"]);
+        assert_note(
+            &b,
+            "--accept-empty: vdb: the dump has no copy of the boot code between its MBR and its first partition: it couldn't be read whole (E); the restore writes none there, and the restored machine may not start by BIOS; if it doesn't start by BIOS, put its boot code back from the system's own image or installer",
+        );
     }
 
     /// An ESP with nothing recognised on it either (its first sector was the
@@ -1173,245 +1993,150 @@ mod tests {
     /// it: no file system is made, none mounted for a loader.
     #[test]
     fn an_unread_esp_of_no_known_file_system() {
+        // autorewritten
         for (guest, i, dev) in [
-            ("alpinebsd", "0", "dk0"),
-            ("oi2610", "0", "c2t0d0s0"),
-            ("redox", "1", "vdb2"),
+            ("alpinebsd", 0, "dk0"),
+            ("oi2610", 0, "c2t0d0s0"),
+            ("redox", 1, "vdb2"),
         ] {
-            let base = plan(&corpus(guest), &[]).problems;
             let mut v = corpus(guest);
+            let base = plan(&v, &[]).problems;
             unread_esp(&mut v, i);
             part(&mut v, i).put("content", Value::Null);
-            let b = plan(&v, &[]);
-            assert_eq!(missing(&b).len(), 1, "{guest}: {:?}", b.problems);
             // No FAT, so no loader of this system's own either.
-            assert_eq!(field(&missing(&b)[0], "boots"), "unsure", "{guest}");
-            assert!(
-                field(&missing(&b)[0], "again").contains("make a FAT file system on it and put"),
-                "{guest}"
+            assert_eq!(
+                fields(&only_missing(&plan(&v, &[]))),
+                format!(
+                    r#"{{"dev":"{dev}","what":"esp","why":"unread","boots":"unsure","loader":false,"again":"before the first start by UEFI, make a FAT file system on it and put its boot loader (EFI/BOOT/BOOTX64.EFI) there"}}"#
+                )
             );
             let b = plan(&v, &["--accept-empty", dev]);
             assert_eq!(b.problems, base, "{guest}");
-            let ran: Vec<String> = [Stage::Format, Stage::Mount, Stage::Boot]
-                .iter()
-                .flat_map(|s| b.stage(*s))
-                .filter(|c| !c.is_note())
-                .map(Cmd::shell)
-                .filter(|c| {
-                    c.contains("newfs_msdos")
-                        || c.contains("mkfs.fat")
-                        || c.contains("mount_msdos")
-                        || c.contains("pcfs")
-                })
-                .collect();
-            assert_eq!(ran, Vec::<String>::new(), "{guest}");
-        }
-    }
-
-    /// FreeBSD: an unread ESP, one too big, and an unread boot partition,
-    /// each with the commands that put its loader back.
-    #[test]
-    fn freebsd_says_how_to_start_again() {
-        let args = ["--key-file", "vtbd0p3=/k/geli.pass"];
-        let mut v = corpus("freebsd15-geli");
-        // Mounted nowhere, so in no fstab.
-        part(&mut v, "0").put("mounted_at", Vec::<String>::new());
-        for k in ["mounts", "fstab"] {
-            v.at_mut(&["storage", k])
-                .and_then(Value::as_array_mut)
-                .unwrap()
-                .retain(|m| {
-                    m.get("target")
-                        .or_else(|| m.get("file"))
-                        .and_then(Value::as_str)
-                        != Some("/boot/efi")
-                });
-        }
-        assert!(missing(&plan(&v, &args)).is_empty());
-        for (key, x, why) in [
-            (
-                "esp_image_error",
-                Value::from("reading stopped at byte 0 of 1048576"),
-                "unread",
-            ),
-            ("esp_image_too_big", Value::from(true), "too_big"),
-        ] {
-            let mut v = v.clone();
-            part(&mut v, "0").put(key, x);
-            let b = plan(&v, &args);
-            let m = missing(&b);
-            assert_eq!(m.len(), 1, "{:?}", b.problems);
-            assert_eq!(
-                [field(&m[0], "why"), field(&m[0], "boots")],
-                [why, "unsure"]
-            );
-            let mut a = args.to_vec();
-            a.extend(["--accept-empty", "vtbd0p1"]);
-            let b = plan(&v, &a);
-            assert!(missing(&b).is_empty(), "{:?}", b.problems);
-            assert!(
-                b.notes.iter().any(|n| n.starts_with("--accept-empty: vtbd0p1: ")
-                    && n.contains("mount -t msdosfs /dev/sdqp1 /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/BOOTX64.EFI && umount /mnt")),
-                "{:?}",
-                b.notes
-            );
-        }
-
-        let mut v = corpus("freebsd15");
-        part(&mut v, "0").put(
-            "boot_code",
-            crate::other::boot_partition_obj(
-                "empty",
-                Err("reading stopped at byte 0 of 524288".into()),
-            ),
-        );
-        assert_eq!(dump_warnings(&v).len(), 1);
-        let b = plan(&v, &[]);
-        let m = missing(&b);
-        assert_eq!(m.len(), 1, "{:?}", b.problems);
-        assert_eq!(
-            ["dev", "what", "why", "boots"].map(|k| field(&m[0], k)),
-            ["vtbd0p1", "boot_code", "unread", "unsure"]
-        );
-        let b = plan(&v, &["--accept-empty", "vtbd0p1"]);
-        assert!(missing(&b).is_empty(), "{:?}", b.problems);
-        // Neither stage says its boot code was written.
-        let said = |st: Stage| -> String {
-            b.stage(st)
-                .iter()
-                .map(|c| format!("{} {}\n", c.shell(), c.why.as_deref().unwrap_or_default()))
-                .collect()
-        };
-        for st in [Stage::Partition, Stage::Boot] {
-            let t = said(st);
-            assert!(
-                t.contains("(but not vtbd0p1's, which the dump has no copy of)"),
-                "{t}"
-            );
-        }
-        assert!(
-            b.notes
-                .iter()
-                .any(|n| n.contains("gpart bootcode -p /boot/gptzfsboot -i 1 DISK")),
-            "{:?}",
-            b.notes
-        );
-    }
-
-    /// Too big to keep: the systems whose load makes the ESP empty, with no
-    /// loader, ask; the others only say so, and illumos as it did.
-    #[test]
-    fn a_big_esp_asks_where_it_would_come_back_empty() {
-        for (guest, i, asks, notes) in [
-            ("redox", "1", 1, 0),
-            ("sculpt2610", "1", 1, 0),
-            ("alpinebsd", "0", 0, 1),
-            ("oi2610", "0", 0, 0),
-        ] {
-            let mut v = corpus(guest);
-            unread_esp(&mut v, i);
-            drop_key(part(&mut v, i), "esp_image_error");
-            part(&mut v, i).put("esp_image_too_big", true);
-            let b = plan(&v, &[]);
-            assert_eq!(missing(&b).len(), asks, "{guest}: {:?}", b.problems);
-            assert_eq!(
-                b.notes
-                    .iter()
-                    .filter(|n| n.contains("more than a dump keeps"))
-                    .count(),
-                notes,
-                "{guest}: {:?}",
-                b.notes
-            );
-            assert_eq!(
-                dump_warnings(&v)[0].0.contains("refuses this layout"),
-                asks == 1,
-                "{guest}"
-            );
-        }
-    }
-
-    /// An illumos ESP too big to keep with nothing recognised on it: its
-    /// format stage makes nothing there, so it is a note here.
-    #[test]
-    fn a_big_illumos_esp_of_no_known_file_system_is_a_note() {
-        let mut v = corpus("oi2610");
-        unread_esp(&mut v, "0");
-        drop_key(part(&mut v, "0"), "esp_image_error");
-        part(&mut v, "0").put("esp_image_too_big", true);
-        part(&mut v, "0").put("content", Value::Null);
-        let b = plan(&v, &[]);
-        assert!(missing(&b).is_empty(), "{:?}", b.problems);
-        assert!(
-            b.notes.iter().any(|n| n.contains("more than a dump keeps")
-                && n.contains("the restore makes no file system there")),
-            "{:?}",
-            b.notes
-        );
-    }
-
-    /// A dump that couldn't tell the firmware: nothing says BIOS started it.
-    #[test]
-    fn an_unknown_firmware_is_not_bios() {
-        for (guest, i) in [("omnios58", "0"), ("freebsd15", "0")] {
-            let mut v = corpus(guest);
-            for k in ["bios", "unknown"] {
-                v.at_mut(&["firmware"]).unwrap().put("mode", k);
-                if let Some(l) = v.at_mut(&["boot", "loader"]) {
-                    l.put("firmware", k);
-                }
-                if guest == "omnios58" {
-                    unread_esp(&mut v, i);
-                    let a = unkept(&v);
-                    assert_eq!(
-                        a[0].boots,
-                        if k == "bios" {
-                            Boots::Yes
-                        } else {
-                            Boots::Unsure
-                        }
-                    );
-                    assert_eq!(dump_warnings(&v)[0].0.contains("BIOS"), k == "bios");
-                } else {
-                    let empty = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
-                    part(&mut v, i).put("boot_code", empty);
-                    assert_eq!(
-                        old_signs(&v, &BootFiles::rescue()).len(),
-                        usize::from(k == "bios")
-                    );
+            for st in [Stage::Format, Stage::Mount, Stage::Boot] {
+                for c in b.stage(st).iter().filter(|c| !c.is_note()).map(Cmd::shell) {
+                    let fat = ["newfs_msdos", "mkfs.fat", "mount_msdos", "pcfs"];
+                    assert!(!fat.iter().any(|w| c.contains(w)), "{guest}: {c}");
                 }
             }
         }
     }
 
-    /// A disk `dump --disk` was given by a link, or an image, has the rest
-    /// of that path in its name and its partitions': the refusal's own words
+    /// The loader's file name is the source's architecture's.
+    #[test]
+    fn an_arm64_sources_loader() {
+        // autorewritten
+        for (guest, i, args, says) in [
+            (
+                "redox",
+                1,
+                &[][..],
+                "put its boot loader (EFI/BOOT/BOOTAA64.EFI) there",
+            ),
+            (
+                "freebsd15-geli",
+                0,
+                &GELI_KEY,
+                "cp /boot/loader.efi /mnt/EFI/BOOT/BOOTAA64.EFI && ",
+            ),
+        ] {
+            let mut v = corpus(guest);
+            unmount_esp(&mut v);
+            unread_esp(&mut v, i);
+            let os = v.at_mut(&["os"]).unwrap();
+            remove(os, "machine");
+            os.put("architecture", "aarch64");
+            let again = field(&only_missing(&plan(&v, args)), "again");
+            assert!(again.as_str().unwrap().contains(says), "{again:?}");
+        }
+    }
+
+    /// Too big to keep: the systems whose load makes the ESP empty, with no
+    /// loader, ask; the others only say so, and illumos' format stage says it
+    /// itself, but of one with nothing recognised on it.
+    #[test]
+    fn a_big_esp_asks_where_it_would_come_back_empty() {
+        // autorewritten
+        const FIX: &str = "copy its files to another place first";
+        const AGAIN: &str =
+            "before the first start by UEFI, put its boot loader (EFI/BOOT/BOOTX64.EFI) there";
+        for (guest, i, dev, says, asks, notes) in [
+            ("redox", 1, "vdb2", EMPTY, true, 0),
+            ("sculpt2610", 1, "vdb2", EMPTY, true, 0),
+            ("alpinebsd", 0, "dk0", WITH_LOADER, false, 1),
+            ("oi2610", 0, "c2t0d0s0", WITH_LOADER, false, 0),
+            ("oi2610", 0, "c2t0d0s0", NO_FS, false, 1),
+        ] {
+            let mut v = corpus(guest);
+            big_esp(&mut v, i);
+            if says == NO_FS {
+                part(&mut v, i).put("content", Value::Null);
+            }
+            let note = lost_esp(dev, HOLDS_TOO_MUCH, says);
+            let refuses = if asks {
+                format!("; bko-holt load refuses this layout unless given --accept-empty {dev}")
+            } else {
+                String::new()
+            };
+            assert_eq!(
+                dump_warnings(&v),
+                [(format!("{note}{refuses}; {FIX}"), asks)]
+            );
+            let b = plan(&v, &[]);
+            let too_big = |b: &Built| -> Vec<String> {
+                let mut all = b.notes.clone();
+                all.retain(|n| n.contains("more than a dump keeps"));
+                all
+            };
+            assert_eq!(too_big(&b), vec![note.clone(); notes], "{guest}");
+            let accepted = plan(&v, &["--accept-empty", dev]);
+            if !asks {
+                // Accepting one that is only noted isn't wrong, and changes
+                // nothing.
+                assert!(missing(&b).is_empty(), "{guest}: {:?}", b.problems);
+                assert_eq!((accepted.problems, accepted.notes), (b.problems, b.notes));
+                continue;
+            }
+            let m = only_missing(&b);
+            assert_eq!(
+                m.text,
+                format!("{note}; {FIX}, or give --accept-empty {dev} to restore without it")
+            );
+            assert_eq!(
+                fields(&m),
+                format!(
+                    r#"{{"dev":"{dev}","what":"esp","why":"too_big","boots":"unsure","loader":false,"again":"{AGAIN}"}}"#
+                )
+            );
+            assert!(missing(&accepted).is_empty(), "{:?}", accepted.problems);
+            assert_eq!(
+                too_big(&accepted),
+                [format!("--accept-empty: {note}; {AGAIN}")]
+            );
+        }
+    }
+
+    /// A disk `dump --disk` was given by a link, or an image, has the rest of
+    /// that path in its name and its partitions': the refusal's own words
     /// answer it, in a dump that couldn't read its ESP and in an older one
     /// that called it too big.
     #[test]
     fn a_disk_named_by_a_link_can_be_accepted() {
-        for disk in [
+        // autorewritten
+        for name in [
             "disk/by-id/ata-X_1",
             "disk/by-path/pci-0000:00:04.0-ata-",
             "/srv/redox.img",
         ] {
-            let text = corpus("redox").compact().replace("vdb", disk);
-            let whole = parse(&text).unwrap();
+            let whole = json(&corpus("redox").compact().replace("vdb", name));
             let base = plan(&whole, &[]);
-            assert!(missing(&base).is_empty(), "{disk}: {:?}", base.problems);
-            for big in [false, true] {
+            assert!(missing(&base).is_empty(), "{name}: {:?}", base.problems);
+            for spoil in [unread_esp, big_esp] {
                 let mut v = whole.clone();
-                unread_esp(&mut v, "1");
-                if big {
-                    drop_key(part(&mut v, "1"), "esp_image_error");
-                    part(&mut v, "1").put("esp_image_too_big", true);
-                }
-                let m = missing(&plan(&v, &[]));
-                assert_eq!(m.len(), 1, "{disk}");
-                let dev = field(&m[0], "dev");
-                assert_eq!(dev, format!("{disk}2"));
-                let b = plan(&v, &["--accept-empty", &dev]);
-                assert_eq!(b.problems, base.problems, "{disk}");
+                spoil(&mut v, 1);
+                let dev = field(&only_missing(&plan(&v, &[])), "dev");
+                assert_eq!(dev, Value::from(format!("{name}2")));
+                let b = plan(&v, &["--accept-empty", dev.as_str().unwrap()]);
+                assert_eq!(b.problems, base.problems, "{name}");
             }
         }
     }
@@ -1422,78 +2147,268 @@ mod tests {
     /// installboot writes it.
     #[test]
     fn an_unread_first_sector_is_the_disks() {
-        let unread = crate::other::boot_code_obj(&[], "none").build();
-        let first = |v: &mut Value| {
-            v.at_mut(&["storage", "disks", "0"])
-                .unwrap()
-                .put("boot_code", unread.clone());
-        };
-        for (guest, disk, says) in [
-            ("freebsd15", "vtbd0", "gpart bootcode -b /boot/pmbr DISK"),
-            ("redox", "vdb", "from the system's own image or installer"),
+        // autorewritten
+        for (guest, dev, again) in [
+            (
+                "freebsd15",
+                "vtbd0",
+                "if it doesn't start by BIOS, write it again from this rescue system: gpart bootcode -b /boot/pmbr DISK (DISK: the new disk)",
+            ),
+            (
+                "redox",
+                "vdb",
+                "if it doesn't start by BIOS, put its boot code back from the system's own image or installer",
+            ),
         ] {
-            let base = plan(&corpus(guest), &[]);
             let mut v = corpus(guest);
-            first(&mut v);
+            let base = plan(&v, &[]);
+            disk(&mut v, 0).put("boot_code", unread_sector());
+            let head = format!(
+                "{dev}: the dump has no copy of the boot code in its first sector: it couldn't be read whole ({STOPPED}); the restore writes none there, and the restored machine may not start by BIOS"
+            );
             let w = dump_warnings(&v);
             assert_eq!(w.len(), 1, "{guest}: {w:?}");
             assert!(
-                w[0].0.starts_with(&format!(
-                    "{disk}: the dump has no copy of the boot code in its first sector: it couldn't be read whole (reading stopped at byte 0 of 512)"
-                )) && w[0].0.contains(&format!("--accept-empty {disk};")),
+                w[0].0.starts_with(&head) && w[0].0.contains(&format!("--accept-empty {dev};")),
                 "{w:?}"
             );
-            let b = plan(&v, &[]);
-            let m = missing(&b);
-            assert_eq!(m.len(), 1, "{guest}: {:?}", b.problems);
             assert_eq!(
-                ["dev", "what", "why", "boots"].map(|k| field(&m[0], k)),
-                [disk, "mbr", "unread", "unsure"],
-                "{guest}"
+                fields(&only_missing(&plan(&v, &[]))),
+                format!(
+                    r#"{{"dev":"{dev}","what":"mbr","why":"unread","boots":"unsure","loader":false,"again":"{again}"}}"#
+                )
             );
-            let b = plan(&v, &["--accept-empty", disk]);
+            let b = plan(&v, &["--accept-empty", dev]);
             assert_eq!(b.problems, base.problems, "{guest}");
-            assert!(b.notes.iter().any(|n| n.contains(says)), "{:?}", b.notes);
-            let not = format!("(but not the code in {disk}'s first sector, which the dump has no copy of)");
-            assert!(
-                b.stage(Stage::Partition)
-                    .iter()
-                    .any(|c| c.why.as_deref().is_some_and(|w| w.contains(&not))),
-                "{guest}"
+            assert_note(&b, &format!("--accept-empty: {head}; {again}"));
+            let but = format!(
+                "(but not the code in {dev}'s first sector, which the dump has no copy of)"
             );
+            assert!(explains(&b, Stage::Partition, &but), "{guest}");
         }
         let mut v = corpus("omnios58");
-        first(&mut v);
+        disk(&mut v, 0).put("boot_code", unread_sector());
         assert_eq!(unkept(&v), []);
     }
 
-    /// The corpus's GUEST as `MidnightBSD` would be, its ESP (if any) mounted
-    /// nowhere.
-    fn as_midnightbsd(guest: &str) -> Value {
-        let text = corpus(guest)
-            .compact()
-            .replace(FREEBSD_BOOT, MIDNIGHTBSD_BOOT);
-        let mut v = parse(&text).unwrap();
-        let os = v.at_mut(&["os"]).unwrap();
-        os.put("id", "midnightbsd");
-        os.put("version_id", "4.1.0");
-        for k in ["mounts", "fstab"] {
-            v.at_mut(&["storage", k])
-                .and_then(Value::as_array_mut)
-                .unwrap()
-                .retain(|m| {
-                    let at = m.get("target").or_else(|| m.get("file"));
-                    at.and_then(Value::as_str) != Some("/boot/efi")
-                });
-        }
-        v
+    /// A gap that couldn't be read is named by its disk.  The MBR's own code
+    /// is written, and the stage says what isn't.
+    #[test]
+    fn an_unread_gap_is_the_disks() {
+        // autorewritten
+        const AGAIN: &str = "if it doesn't start by BIOS, put its boot code back from the system's own image or installer";
+        let mut v = corpus("redox");
+        disk(&mut v, 0)
+            .at_mut(&["boot_code"])
+            .unwrap()
+            .put("gap_error", STOPPED);
+        assert_eq!(
+            fields(&only_missing(&plan(&v, &[]))),
+            format!(
+                r#"{{"dev":"vdb","what":"gap","why":"unread","boots":"unsure","loader":false,"again":"{AGAIN}"}}"#
+            )
+        );
+        let b = plan(&v, &["--accept-empty", "vdb"]);
+        assert!(missing(&b).is_empty(), "{:?}", b.problems);
+        let but = "boot code exactly (but not the code in the gap after vdb's MBR, which the dump has no copy of)";
+        assert!(explains(&b, Stage::Partition, but));
+        // FreeBSD has a command for its other code, none for this.
+        let mut v = corpus("freebsd15");
+        disk(&mut v, 0).put("boot_code", json(r#"{"gap_error": "E"}"#));
+        assert_eq!(
+            field(&only_missing(&plan(&v, &[])), "again"),
+            Value::from(AGAIN)
+        );
     }
 
-    /// V's boot partition I has no code in the dump: as an old bko-holt left
-    /// it (`old_signs`).
-    fn empty_code(v: &mut Value, i: &str) {
-        let code = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
-        part(v, i).put("boot_code", code);
+    /// Tiny Hat and Ubuntu Core: a problem or a note, never both, and nothing
+    /// that says the boot areas are written back.  Without the reason (an
+    /// older dump's) neither.
+    #[test]
+    fn an_images_boot_areas_in_the_plan() {
+        // autorewritten
+        const IMAGE: &str = "put its boot code back from the system's own image or installer";
+        const TINY_HAT: &str = "Tiny Hat: the dump has no copy of vda's boot areas, the MBR's boot code and GRUB's core.img in the gap after it";
+        const UBUNTU_CORE: &str = "Ubuntu Core: the dump has no copy of vda's boot areas, the MBR's boot code and BIOS Boot's core.img";
+        const BY_UEFI: &str = "so the restored disk boots by UEFI only";
+        const BY_BIOS: &str =
+            "and the restored disk boots by UEFI only, though the source boots by BIOS";
+        const BIOS_ONLY: &str =
+            "and the restored disk won't start: this 32-bit image boots by BIOS only";
+        let unsure = Some(("unsure", format!("if it doesn't start by BIOS, {IMAGE}")));
+        let never = Some(("no", format!("{IMAGE}: it won't start before that")));
+        for (guest, key, mode, head, starts, refused) in [
+            ("tinyhat64", "tinyhat", "uefi", TINY_HAT, BY_UEFI, &None),
+            ("tinyhat64", "tinyhat", "bios", TINY_HAT, BY_BIOS, &unsure),
+            ("tinyhat64", "tinyhat", "uefi", TINY_HAT, BIOS_ONLY, &never),
+            ("uc24", "snapcore", "uefi", UBUNTU_CORE, BY_UEFI, &None),
+            ("uc24", "snapcore", "bios", UBUNTU_CORE, BY_BIOS, &unsure),
+        ] {
+            let mut v = corpus(guest);
+            started_by(&mut v, mode);
+            let image = v.at_mut(&["boot", key]).unwrap();
+            image.put("boot_areas", Value::Null);
+            if starts == BIOS_ONLY {
+                image
+                    .at_mut(&["boot", "arch_cfg"])
+                    .unwrap()
+                    .put("arch", "i686");
+            }
+            assert!(missing(&plan(&v, &[])).is_empty(), "{guest}");
+            v.at_mut(&["boot", key])
+                .unwrap()
+                .put("boot_areas_error", STOPPED);
+            let said = format!(
+                "{head}: they couldn't be read whole ({STOPPED}); the restore writes none, {starts}"
+            );
+            let (warning, marked) = &dump_warnings(&v)[0];
+            assert_eq!(warning.contains("refuses this layout"), refused.is_some());
+            assert_eq!(*marked, refused.is_some());
+            let b = plan(&v, &[]);
+            let about = |b: &Built| b.notes.iter().filter(|n| n.contains(STOPPED)).count();
+            let Some((boots, again)) = refused else {
+                assert!(missing(&b).is_empty(), "{guest}: {:?}", b.problems);
+                assert_note(&b, &said);
+                assert_eq!(about(&b), 1, "{:?}", b.notes);
+                continue;
+            };
+            assert_eq!(
+                fields(&only_missing(&b)),
+                format!(
+                    r#"{{"dev":"vda","what":"boot_areas","why":"unread","boots":"{boots}","loader":false,"again":"{again}"}}"#
+                )
+            );
+            assert_eq!(about(&b), 0, "{:?}", b.notes);
+            let b = plan(&v, &["--accept-empty", "vda"]);
+            assert!(missing(&b).is_empty(), "{:?}", b.problems);
+            assert_note(&b, &format!("--accept-empty: {said}; {again}"));
+            assert_eq!(about(&b), 1, "{:?}", b.notes);
+            let written = |n: &String| n.contains("the boot stage writes back");
+            assert!(!b.notes.iter().any(written), "{:?}", b.notes);
+            let wont_boot = |p: &String| p.contains("the restored disk wouldn't boot");
+            assert!(!b.problems.iter().any(wont_boot), "{:?}", b.problems);
+        }
+    }
+
+    /// The signs of a dump an older bko-holt made are notes, no refusal.
+    #[test]
+    fn an_old_dumps_signs_are_notes() {
+        // autorewritten
+        let mut v = corpus("redox");
+        let base = plan(&v, &[]);
+        part(&mut v, 1).put(
+            "esp_image_format",
+            json(r#"{"version": 1, "kind": "raw", "why": "the FAT can't be read", "crc32": "00000000"}"#),
+        );
+        let b = plan(&v, &[]);
+        assert_eq!(b.problems, base.problems);
+        assert_note(&b, &damaged("vdb2"));
+    }
+
+    // ---- FreeBSD's commands ----
+
+    const GELI_KEY: [&str; 2] = ["--key-file", "vtbd0p3=/k/geli.pass"];
+
+    /// FreeBSD's ESP, unread or too big, with the commands that put its
+    /// loader back.
+    #[test]
+    fn freebsd_says_how_to_put_its_loader_back() {
+        // autorewritten
+        const MOUNT: &str = "mount -t msdosfs /dev/sdqp1 /mnt && mkdir -p /mnt/EFI/BOOT && cp /boot/loader.efi /mnt/EFI/BOOT/BOOTX64.EFI && umount /mnt (as root)";
+        const START: &str =
+            "before the first start by UEFI, put its boot loader there from this rescue system: ";
+        let mut whole = corpus("freebsd15-geli");
+        // Mounted nowhere, so in no fstab.
+        part(&mut whole, 0).put("mounted_at", Vec::<String>::new());
+        unmount_esp(&mut whole);
+        assert!(missing(&plan(&whole, &GELI_KEY)).is_empty());
+        let unread = format!("couldn't be read whole ({STOPPED})");
+        for (spoil, why, words) in [
+            (unread_esp as fn(&mut Value, usize), "unread", &*unread),
+            (big_esp, "too_big", HOLDS_TOO_MUCH),
+        ] {
+            for (says, newfs) in [(EMPTY, ""), (NO_FS, "newfs_msdos /dev/sdqp1 && ")] {
+                let mut v = whole.clone();
+                spoil(&mut v, 0);
+                if says == NO_FS {
+                    part(&mut v, 0).put("content", Value::Null);
+                }
+                let again = format!("{START}{newfs}{MOUNT}");
+                assert_eq!(
+                    fields(&only_missing(&plan(&v, &GELI_KEY))),
+                    format!(
+                        r#"{{"dev":"vtbd0p1","what":"esp","why":"{why}","boots":"unsure","loader":false,"again":"{again}"}}"#
+                    )
+                );
+                let b = plan(
+                    &v,
+                    &[&GELI_KEY[..], &["--accept-empty", "vtbd0p1"]].concat(),
+                );
+                assert!(missing(&b).is_empty(), "{:?}", b.problems);
+                let lost = lost_esp("vtbd0p1", words, says);
+                assert_note(&b, &format!("--accept-empty: {lost}; {again}"));
+            }
+        }
+        // A partition with no node here.
+        unread_esp(&mut whole, 0);
+        let mut l = Layout::from_json(whole).unwrap();
+        l.disks[0].parts.retain(|p| p.name != "vtbd0p1");
+        let b = commands::build(&l, &options(&GELI_KEY), &first_to_sdq(&l));
+        let again = format!("{START}{}", MOUNT.replace("/dev/sdqp1", "NODE"));
+        assert_eq!(field(&only_missing(&b), "again"), Value::from(again));
+    }
+
+    /// FreeBSD's unread boot partition: neither stage says its code was
+    /// written.
+    #[test]
+    fn freebsd_says_how_to_write_its_boot_partition_again() {
+        // autorewritten
+        const AGAIN: &str = "if it doesn't start, write it again from this rescue system: gpart bootcode -p /boot/gptzfsboot -i 1 DISK (DISK: the new disk)";
+        let mut v = corpus("freebsd15");
+        let unread = crate::other::boot_partition_obj("empty", Err(STOPPED.into()));
+        part(&mut v, 0).put("boot_code", unread);
+        assert_eq!(dump_warnings(&v).len(), 1);
+        assert_eq!(
+            fields(&only_missing(&plan(&v, &[]))),
+            format!(
+                r#"{{"dev":"vtbd0p1","what":"boot_code","why":"unread","boots":"unsure","loader":false,"again":"{AGAIN}"}}"#
+            )
+        );
+        let b = plan(&v, &["--accept-empty", "vtbd0p1"]);
+        assert!(missing(&b).is_empty(), "{:?}", b.problems);
+        assert_note(
+            &b,
+            &format!(
+                "--accept-empty: vtbd0p1: the dump has no copy of this partition's boot code: it couldn't be read whole ({STOPPED}); the restore writes none there, and the restored machine may not start by BIOS; {AGAIN}"
+            ),
+        );
+        for st in [Stage::Partition, Stage::Boot] {
+            let said = b
+                .stage(st)
+                .iter()
+                .map(|c| format!("{} {}", c.shell(), c.why.as_deref().unwrap_or_default()));
+            let said: Vec<String> = said.collect();
+            let but = "(but not vtbd0p1's, which the dump has no copy of)";
+            assert!(said.iter().any(|t| t.contains(but)), "{said:#?}");
+        }
+        // Started by UEFI, it does without: nothing to do again.
+        started_by(&mut v, "uefi");
+        let m = only_missing(&plan(&v, &[]));
+        assert_eq!(
+            (field(&m, "boots"), field(&m, "again")),
+            (Value::from("yes"), Value::Null)
+        );
+    }
+
+    const OWN_BOOT: &str = "from the restored system's own /boot, not this rescue system's, which doesn't know MidnightBSD's partition types: ";
+
+    /// B has NOTE, and no note that sends the user to the rescue system's
+    /// files.
+    #[track_caller]
+    fn assert_own_files(b: &Built, note: &str) {
+        assert_note(b, note);
+        let rescue = |n: &String| n.contains("from this rescue system:");
+        assert!(!b.notes.iter().any(rescue), "{:?}", b.notes);
     }
 
     /// `MidnightBSD`'s boot areas are FreeBSD's under types of its own, but
@@ -1501,324 +2416,337 @@ mod tests {
     /// FreeBSD rescue system's code doesn't know those types.  Close has
     /// unmounted the restored system by then, so each says how to mount it.
     #[test]
-    fn midnightbsd_takes_its_own_boot_files() {
-        const OWN: &str = "from the restored system's own /boot, not this rescue system's, which doesn't know MidnightBSD's partition types: ";
+    fn midnightbsd_takes_its_own_boot_code() {
+        // autorewritten
+        const KNOW: &str = "(after load's close stage; DISK: the new disk)";
         const ZFS: &str =
             "zpool import -N -o readonly=on -R /tmp/root zroot && zfs mount zroot/ROOT/default && ";
         const UFS: &str = "mkdir -p /tmp/root && mount -t ufs -o ro /dev/sdqp2 /tmp/root && ";
-        let says = |b: &Built, what: &str| {
-            assert!(
-                b.notes.iter().any(|n| n.ends_with(what)),
-                "{what}: {:?}",
-                b.notes
-            );
-            let rescue = |n: &String| n.contains("from this rescue system:");
-            assert!(!b.notes.iter().any(rescue), "{:?}", b.notes);
-        };
         for (guest, open, file, close) in [
             ("freebsd15", ZFS, "gptzfsboot", " && zpool export zroot"),
             ("ghostbsd26", UFS, "gptboot", " && umount /tmp/root"),
         ] {
-            let v = as_midnightbsd(guest);
-            assert_eq!(plan(&v, &[]).problems, Vec::<String>::new(), "{guest}");
-            let mut empty = v.clone();
-            empty_code(&mut empty, "0");
-            let b = plan(&empty, &[]);
-            assert!(
-                b.notes
-                    .iter()
-                    .any(|n| n.contains("in this mnbsd-boot partition")),
-                "{:?}",
-                b.notes
+            let whole = as_midnightbsd(guest);
+            assert_eq!(plan(&whole, &[]).problems, Vec::<String>::new(), "{guest}");
+            let mut v = whole.clone();
+            part(&mut v, 0).put("boot_code", empty_code());
+            let again = format!(
+                "write it again {OWN_BOOT}{open}gpart bootcode -p /tmp/root/boot/{file} -i 1 DISK{close} {KNOW}"
             );
-            says(
-                &b,
-                &format!(
-                    "; if the restored machine doesn't start, write it again {OWN}{open}gpart bootcode -p /tmp/root/boot/{file} -i 1 DISK{close} (after load's close stage; DISK: the new disk)"
-                ),
+            assert_own_files(&plan(&v, &[]), &codeless("vtbd0p1", "mnbsd-boot", &again));
+            let mut v = whole;
+            disk(&mut v, 0).put("boot_code", unread_sector());
+            let again = format!(
+                "if it doesn't start by BIOS, write it again {OWN_BOOT}{open}gpart bootcode -b /tmp/root/boot/pmbr DISK{close} {KNOW}"
             );
-            let mut unread = v.clone();
-            let code = crate::other::boot_code_obj(&[], "none").build();
-            unread
-                .at_mut(&["storage", "disks", "0"])
-                .unwrap()
-                .put("boot_code", code);
-            says(
-                &plan(&unread, &["--accept-empty", "vtbd0"]),
+            assert_eq!(
+                field(&only_missing(&plan(&v, &[])), "again"),
+                Value::from(&*again)
+            );
+            assert_own_files(
+                &plan(&v, &["--accept-empty", "vtbd0"]),
                 &format!(
-                    "; if it doesn't start by BIOS, write it again {OWN}{open}gpart bootcode -b /tmp/root/boot/pmbr DISK{close} (after load's close stage; DISK: the new disk)"
+                    "--accept-empty: vtbd0: the dump has no copy of the boot code in its first sector: it couldn't be read whole ({STOPPED}); the restore writes none there, and the restored machine may not start by BIOS; {again}"
                 ),
             );
         }
-        // By UEFI, on GELI: its providers are attached first.  The ESP isn't
-        // mounted on /mnt, which would hide what load has under it.
-        for (guest, keys, open, close) in [
+    }
+
+    /// By UEFI, on GELI: its providers are attached first.  The ESP isn't
+    /// mounted on /mnt, which would hide what load has under it.
+    #[test]
+    fn midnightbsd_takes_its_own_loader() {
+        // autorewritten
+        const UFS_KEYS: [&str; 4] = [
+            "--key-file",
+            "vtbd0p3=/k/geli.pass",
+            "--key-file",
+            "vtbd0p3:1=/k/geli.pass1",
+        ];
+        for (guest, keys, open, close, exports) in [
             (
                 "freebsd15-geli",
-                &["--key-file", "vtbd0p3=/k/geli.pass"][..],
+                &GELI_KEY[..],
                 "zpool import -N -o readonly=on -R /tmp/root zroot && zfs mount zroot/ROOT/default",
                 "zpool export zroot",
+                true,
             ),
             (
                 "freebsd15-geli-ufs",
-                &[
-                    "--key-file",
-                    "vtbd0p3=/k/geli.pass",
-                    "--key-file",
-                    "vtbd0p3:1=/k/geli.pass1",
-                ],
+                &UFS_KEYS,
                 "mkdir -p /tmp/root && mount -t ufs -o ro /dev/sdqp3.eli /tmp/root",
                 "umount /tmp/root",
+                false,
             ),
         ] {
             let mut v = as_midnightbsd(guest);
-            unread_esp(&mut v, "0");
+            unread_esp(&mut v, 0);
             let b = plan(&v, &[keys, &["--accept-empty", "vtbd0p1"]].concat());
             assert_eq!(b.problems, Vec::<String>::new(), "{guest}");
-            says(
+            let lost = lost_esp(
+                "vtbd0p1",
+                &format!("couldn't be read whole ({STOPPED})"),
+                EMPTY,
+            );
+            assert_own_files(
                 &b,
                 &format!(
-                    "; before the first start by UEFI, put its boot loader there {OWN}geli attach /dev/sdqp3 && {open} && mkdir -p /tmp/esp && mount -t msdosfs /dev/sdqp1 /tmp/esp && mkdir -p /tmp/esp/EFI/BOOT && cp /tmp/root/boot/loader.efi /tmp/esp/EFI/BOOT/BOOTX64.EFI && umount /tmp/esp && {close} && geli detach /dev/sdqp3.eli (after load's close stage; geli attach takes a key file with -k; as root)"
+                    "--accept-empty: {lost}; before the first start by UEFI, put its boot loader there {OWN_BOOT}geli attach /dev/sdqp3 && {open} && mkdir -p /tmp/esp && mount -t msdosfs /dev/sdqp1 /tmp/esp && mkdir -p /tmp/esp/EFI/BOOT && cp /tmp/root/boot/loader.efi /tmp/esp/EFI/BOOT/BOOTX64.EFI && umount /tmp/esp && {close} && geli detach /dev/sdqp3.eli (after load's close stage; geli attach takes a key file with -k; as root)"
                 ),
             );
             // What it says of the pool and the providers is what close does.
-            let closes: Vec<String> = b
-                .stage(Stage::Close)
-                .iter()
-                .map(|c| c.shell().trim_end().to_string())
-                .collect();
-            assert!(
-                closes.iter().any(|c| c.ends_with("; geli detach /dev/sdqp3.eli'")),
+            let closes = shells(b.stage(Stage::Close));
+            let ends = |w: &str| closes.iter().any(|c| c.trim_end().ends_with(w));
+            assert!(ends("; geli detach /dev/sdqp3.eli'"), "{guest}: {closes:?}");
+            assert_eq!(
+                ends("; zpool export zroot'"),
+                exports,
                 "{guest}: {closes:?}"
             );
-            assert_eq!(
-                closes.iter().any(|c| c.ends_with("; zpool export zroot'")),
-                guest == "freebsd15-geli"
-            );
         }
-        // A pool of its name is imported here: its import again gives it
-        // another name too.
-        let mut v = as_midnightbsd("freebsd15");
-        empty_code(&mut v, "0");
-        let l = Layout::from_json(v).unwrap();
-        let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string()]) else {
-            panic!()
-        };
-        let m = Mapping {
-            pairs: vec![("vtbd0".into(), "sdq".into())],
-            pool_names: vec![("zroot".into(), "zroot_bko".into())],
-            ..Mapping::default()
-        };
-        let b = commands::build(&l, &o, &m);
-        assert!(
-            b.notes.iter().any(|n| n.contains("zpool import -N -o readonly=on -R /tmp/root -t zroot zroot_bko && zfs mount zroot_bko/ROOT/default && ")
-                && n.contains(" && zpool export zroot_bko (")),
-            "{:?}",
-            b.notes
-        );
     }
 
-    /// A disk FreeBSD and `MidnightBSD` share has a boot partition of each.
-    /// Only the dumped system's own counts, and only it is given that
-    /// system's boot files.
+    /// Where a pool of its name is imported here, its import again gives it
+    /// another name too.  A name that the shell would split is quoted.
     #[test]
-    fn a_shared_disks_other_boot_partition_isnt_its_own() {
-        for (midnight, own, other) in [
-            (false, "freebsd-boot", "mnbsd-boot"),
-            (true, "mnbsd-boot", "freebsd-boot"),
+    fn midnightbsds_pool_under_another_name_or_quoted() {
+        // autorewritten
+        let whole = as_midnightbsd("freebsd15");
+        for (source, here, import, dataset, export) in [
+            (
+                "zroot",
+                "zroot_bko",
+                "-t zroot zroot_bko",
+                "zroot_bko/ROOT/default",
+                "zroot_bko",
+            ),
+            (
+                "zroot",
+                "z bko",
+                "-t zroot 'z bko'",
+                "'z bko/ROOT/default'",
+                "'z bko'",
+            ),
+            (
+                "z root",
+                "z root",
+                "'z root'",
+                "'z root/ROOT/default'",
+                "'z root'",
+            ),
+            (
+                "z root",
+                "zroot",
+                "-t 'z root' zroot",
+                "zroot/ROOT/default",
+                "zroot",
+            ),
         ] {
-            let mut v = if midnight {
-                as_midnightbsd("freebsd15-mirror")
-            } else {
-                corpus("freebsd15-mirror")
-            };
-            let theirs = if midnight {
-                FREEBSD_BOOT
-            } else {
-                MIDNIGHTBSD_BOOT
-            };
-            v.at_mut(&["storage", "disks", "1", "partitions", "0"])
-                .unwrap()
-                .put("type", theirs);
-            let files = BootFiles::rescue();
-            assert_eq!(old_signs(&v, &files), []);
-            // Its own has no code: the other's, which has, doesn't hide it.
-            let mut empty = v.clone();
-            empty_code(&mut empty, "0");
-            let w = old_signs(&empty, &files);
-            assert_eq!(w.len(), 1, "{w:?}");
-            assert!(
-                w[0].1.starts_with("WARNING: vtbd0p1: ")
-                    && w[0].1.contains(&format!("in this {own} partition")),
-                "{w:?}"
+            let mut v = json(&whole.compact().replace("zroot", source));
+            part(&mut v, 0).put("boot_code", empty_code());
+            let l = Layout::from_json(v).unwrap();
+            let mut m = first_to_sdq(&l);
+            if here != source {
+                m.pool_names = vec![(source.into(), here.into())];
+            }
+            let b = commands::build(&l, &options(&[]), &m);
+            let again = format!(
+                "write it again {OWN_BOOT}zpool import -N -o readonly=on -R /tmp/root {import} && zfs mount {dataset} && gpart bootcode -p /tmp/root/boot/gptzfsboot -i 1 DISK && zpool export {export} (after load's close stage; DISK: the new disk)"
             );
-            // The other's has none: nothing to say of this system.
-            let mut foreign = v.clone();
-            foreign
-                .at_mut(&["storage", "disks", "1", "partitions", "0"])
-                .unwrap()
-                .put(
-                    "boot_code",
-                    parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap(),
-                );
-            assert_eq!(old_signs(&foreign, &files), []);
-            // Unread, it is asked about, without this system's files.
-            assert_eq!(
-                bootcode_again(&v, "vtbd1p1", &files),
-                format!(
-                    "put its boot code back from the system it belongs to: this {other} partition doesn't start the one restored"
-                )
-            );
-            assert!(bootcode_again(&v, "vtbd0p1", &files).contains("gpart bootcode -p "));
+            assert_own_files(&b, &codeless("vtbd0p1", "mnbsd-boot", &again));
         }
     }
 
-    /// A gap that couldn't be read is named by its disk.
+    /// Every GELI provider of the root's pool is attached and detached, in
+    /// the pool's order; another pool's isn't.
     #[test]
-    fn an_unread_gap_is_the_disks() {
-        let mut v = corpus("redox");
-        v.at_mut(&["storage", "disks", "0", "boot_code"])
-            .unwrap()
-            .put("gap_error", "reading stopped at byte 0 of 1048064");
-        let b = plan(&v, &[]);
-        let m = missing(&b);
-        assert_eq!(
-            ["dev", "what", "boots"].map(|k| field(&m[0], k)),
-            ["vdb", "gap", "unsure"]
+    fn midnightbsds_pool_on_several_providers() {
+        // autorewritten
+        let mut v = as_midnightbsd("freebsd15-geli-bios");
+        part(&mut v, 0).put("boot_code", empty_code());
+        // Two more partitions with GELI, like the third.
+        let third = part(&mut v, 2).compact();
+        let all = disk(&mut v, 0).at_mut(&["partitions"]);
+        let all = all.and_then(Value::as_array_mut).unwrap();
+        for n in [4, 5] {
+            let mut p = json(&third.replace("vtbd0p3", &format!("vtbd0p{n}")));
+            p.put("number", n);
+            p.put("partlabel", format!("zfs{n}"));
+            all.push(p);
+        }
+        v.at_mut(&["storage", "zfs"]).unwrap().put(
+            "pools_from_labels",
+            json(
+                r#"[{"name": "other", "member_devices": ["vtbd0p5.eli"]},
+                    {"name": "zroot", "member_devices": ["vtbd0p4.eli", null, "vtbd0p2", "vtbd0p3.eli"]}]"#,
+            ),
         );
-        assert!(field(&m[0], "again").contains("from the system's own image or installer"));
-        let b = plan(&v, &["--accept-empty", "vdb"]);
-        assert!(missing(&b).is_empty(), "{:?}", b.problems);
-        // The MBR's own code is written; the stage says what isn't.
-        let why = "boot code exactly (but not the code in the gap after vdb's MBR, which the dump has no copy of)";
+        let b = plan(
+            &v,
+            &[
+                "--key-file",
+                "vtbd0p3=/k/3",
+                "--key-file",
+                "vtbd0p4=/k/4",
+                "--key-file",
+                "vtbd0p5=/k/5",
+            ],
+        );
+        let again = format!(
+            "write it again {OWN_BOOT}geli attach /dev/sdqp4 && geli attach /dev/sdqp3 && zpool import -N -o readonly=on -R /tmp/root zroot && zfs mount zroot/ROOT/default && gpart bootcode -p /tmp/root/boot/gptzfsboot -i 1 DISK && zpool export zroot && geli detach /dev/sdqp4.eli && geli detach /dev/sdqp3.eli (after load's close stage; geli attach takes a key file with -k; DISK: the new disk)"
+        );
+        assert_own_files(&b, &codeless("vtbd0p1", "mnbsd-boot", &again));
+    }
+
+    /// Where fstab doesn't tell the root's device, NODE stands for it.
+    #[test]
+    fn midnightbsds_root_that_fstab_does_not_name() {
+        // autorewritten
+        let mut v = as_midnightbsd("ghostbsd26");
+        part(&mut v, 0).put("boot_code", empty_code());
+        v.at_mut(&["storage", "fstab", "0"])
+            .unwrap()
+            .put("resolves_to", Value::Null);
+        let again = format!(
+            "write it again {OWN_BOOT}mkdir -p /tmp/root && mount -t ufs -o ro NODE /tmp/root && gpart bootcode -p /tmp/root/boot/gptboot -i 1 DISK && umount /tmp/root (after load's close stage; DISK: the new disk)"
+        );
+        assert_own_files(&plan(&v, &[]), &codeless("vtbd0p1", "mnbsd-boot", &again));
+    }
+
+    // ---- other files of load, on the same systems ----
+
+    /// A UFS that a power cut left is put right before the mount stage, which
+    /// refuses it.
+    #[test]
+    fn freebsd_a_ufs_cut_short_is_put_right_on_opening() {
+        let open = shells(&plan(&corpus("hardenedbsd15"), &[]).open);
+        let words = ["fsck_ffs -fp ", " /dev/sdq", "start again"];
         assert!(
-            b.stage(Stage::Partition)
-                .iter()
-                .any(|c| c.why.as_deref().is_some_and(|w| w.contains(why)))
+            open.iter().any(|c| words.iter().all(|w| c.contains(w))),
+            "{open:#?}"
         );
     }
 
-    /// Tiny Hat and Ubuntu Core: refused where the source started by BIOS
-    /// (and the 32-bit Tiny Hat always), a note where by UEFI; the note a
-    /// dump without the reason gets is as it was.
+    /// A disk used before: an old pool's labels at the new UFS's place outlast
+    /// newfs, and stopped the restore after the wipe.
     #[test]
-    fn an_images_boot_areas_ask_where_bios_starts_it() {
-        for (guest, key) in [("tinyhat64", "tinyhat"), ("uc24", "snapcore")] {
-            for (mode, i686, boots) in [
-                ("uefi", false, None),
-                ("bios", false, Some("unsure")),
-                ("uefi", true, Some("no")),
-            ] {
-                if i686 && key != "tinyhat" {
-                    continue;
-                }
-                let mut v = corpus(guest);
-                v.at_mut(&["firmware"]).unwrap().put("mode", mode);
-                if let Some(l) = v.at_mut(&["boot", "loader"]) {
-                    l.put("firmware", mode);
-                }
-                let b = v.at_mut(&["boot", key]).unwrap();
-                b.put("boot_areas", Value::Null);
-                if i686 {
-                    b.at_mut(&["boot", "arch_cfg"]).unwrap().put("arch", "i686");
-                }
-                let old = plan(&v, &[]);
-                assert!(missing(&old).is_empty(), "{guest}");
-                v.at_mut(&["boot", key]).unwrap().put(
-                    "boot_areas_error",
-                    "reading stopped at byte 48640 of 1048064",
-                );
-                let b = plan(&v, &[]);
-                let m = missing(&b);
-                assert_eq!(
-                    m.first().map(|p| field(p, "boots")).as_deref(),
-                    boots,
-                    "{guest} {mode} {i686}: {:?}",
-                    b.problems
-                );
-                let said = |b: &Built| {
-                    b.notes
-                        .iter()
-                        .filter(|n| n.contains("reading stopped at byte 48640"))
-                        .count()
-                };
-                assert_eq!(
-                    said(&b),
-                    usize::from(boots.is_none()),
-                    "{guest}: {:?}",
-                    b.notes
-                );
-                assert_eq!(
-                    dump_warnings(&v)[0].0.contains("refuses this layout"),
-                    boots.is_some()
-                );
-                if boots.is_some() {
-                    assert_eq!(field(&m[0], "dev"), "vda");
-                    assert_eq!(
-                        field(&m[0], "again").ends_with("it won't start before that"),
-                        i686
-                    );
-                    let b = plan(&v, &["--accept-empty", "vda"]);
-                    assert!(missing(&b).is_empty(), "{:?}", b.problems);
-                    assert_eq!(said(&b), 1, "{guest}: {:?}", b.notes);
-                    // Nor that the boot stage writes them back.
-                    assert!(
-                        !b.notes
-                            .iter()
-                            .any(|n| n.contains("the boot stage writes back")),
-                        "{:?}",
-                        b.notes
-                    );
-                    assert!(
-                        !b.problems
-                            .iter()
-                            .any(|p| p.contains("the restored disk wouldn't boot")),
-                        "{:?}",
-                        b.problems
-                    );
-                }
+    fn freebsd_what_a_used_disk_held_is_zeroed_first() {
+        // autorewritten
+        let v = corpus("hardenedbsd15");
+        let cmds = shells(plan(&v, &["--erase", "sdq"]).stage(Stage::Partition));
+        let at = |w: &str| {
+            let n = cmds.iter().position(|c| c.contains(w));
+            n.unwrap_or_else(|| panic!("{w}: {cmds:#?}"))
+        };
+        let zeros = |seek: u64, count: u64| {
+            at(&format!(
+                "dd if=/dev/zero of=/dev/sdq bs=512 seek={seek} count={count} "
+            ))
+        };
+        for p in &Layout::from_json(v).unwrap().disks[0].parts {
+            let head = zeros(p.start_lba, p.sectors.min(8192));
+            assert!(
+                at("gpart destroy -F sdq") < head && head < at(" write-table "),
+                "{cmds:#?}"
+            );
+            if p.sectors > 8192 + 2048 {
+                zeros(p.start_lba + p.sectors - 2048, 2048);
             }
         }
     }
 
-    /// The two signs in a dump an older bko-holt made: notes, no refusal.
+    /// A source disk with a file system on the whole of it: both ends go too,
+    /// on the disk that --erase names and on no other.
     #[test]
-    fn an_old_dumps_signs_are_notes() {
-        let mut v = corpus("redox");
-        part(&mut v, "1").put(
-            "esp_image_format",
-            parse(r#"{"version": 1, "kind": "raw", "why": "the FAT can't be read", "crc32": "00000000"}"#).unwrap(),
-        );
-        let base = plan(&corpus("redox"), &[]);
-        let b = plan(&v, &[]);
-        assert_eq!(b.problems, base.problems);
-        assert!(
-            b.notes.iter().any(|n| n.starts_with(
-                "WARNING: vdb2: the dump's copy of this EFI system partition may be damaged"
-            )),
-            "{:?}",
-            b.notes
-        );
-
-        let mut v = corpus("freebsd15-mirror");
-        let empty = parse(r#"{"kind": "empty", "image_b64": ""}"#).unwrap();
-        part(&mut v, "0").put("boot_code", empty.clone());
-        // Its twin has the code: nothing to say.
-        assert_eq!(old_signs(&v, &BootFiles::rescue()), []);
-        v.at_mut(&["storage", "disks", "1", "partitions", "0"])
-            .unwrap()
-            .put("boot_code", empty);
-        let w = old_signs(&v, &BootFiles::rescue());
-        assert_eq!(w.len(), 2, "{w:?}");
-        assert!(
-            w[0].1
-                .contains("gpart bootcode -p /boot/gptzfsboot -i 1 DISK"),
-            "{w:?}"
-        );
-        v.at_mut(&["firmware"]).unwrap().put("mode", "uefi");
-        if let Some(l) = v.at_mut(&["boot", "loader"]) {
-            l.put("firmware", "uefi");
+    fn freebsd_both_ends_of_a_disk_without_a_table_are_cleared_by_erase() {
+        // autorewritten
+        let mut v = corpus("hardenedbsd15");
+        disk(&mut v, 0).put("partition_table", Value::Null);
+        disk(&mut v, 0).put("partitions", Value::Arr(vec![]));
+        let cmds = |args: &[&str]| shells(plan(&v, args).stage(Stage::Partition));
+        let erased = cmds(&["--erase", "sdq"]);
+        for w in [
+            "gpart destroy -F sdq",
+            "dd if=/dev/zero of=/dev/sdq bs=1m count=1 ",
+            "dd if=/dev/zero of=/dev/sdq bs=$2 seek=$(($4 - 1048576 / $2))",
+        ] {
+            assert!(erased[0].contains(w), "{w}: {erased:#?}");
         }
-        assert_eq!(old_signs(&v, &BootFiles::rescue()), []);
+        assert!(
+            !erased.iter().any(|c| c.contains("write-table")),
+            "{erased:#?}"
+        );
+        for args in [&[][..], &["--erase", "sdz"]] {
+            assert!(!cmds(args).iter().any(|c| c.contains("dd ")), "{args:?}");
+        }
+        // Named by another path (/dev/diskid/...): the mapping knows it.
+        let l = Layout::from_json(v.clone()).unwrap();
+        let m = Mapping {
+            erased: vec!["sdq".into()],
+            ..first_to_sdq(&l)
+        };
+        let b = commands::build(&l, &options(&["--erase", "/dev/diskid/DISK-TT1"]), &m);
+        assert!(
+            b.stage(Stage::Partition)[0]
+                .shell()
+                .contains("gpart destroy -F sdq")
+        );
+    }
+
+    /// A backup made with the EFI partition not mounted has nothing of it:
+    /// the restored disk won't start with UEFI, and the run says so.
+    #[test]
+    fn freebsd_an_efi_partition_without_a_loader_is_said() {
+        // autorewritten
+        let looks = |c: &&Cmd| c.shell().contains("*.efi");
+        let t = crate::testutil::Tree::new("bootarea-esp");
+        t.dir("/boot/efi");
+        let root = t.p("/");
+        let b = plan(
+            &corpus("freebsd15-geli"),
+            &["--target", root.to_str().unwrap()],
+        );
+        let check = b.stage(Stage::Boot).iter().find(looks).unwrap();
+        assert!(check.warns);
+        let run = || {
+            let o = std::process::Command::new(&check.argv[0])
+                .args(&check.argv[1..])
+                .output()
+                .unwrap();
+            assert!(o.status.success());
+            String::from_utf8(o.stderr).unwrap()
+        };
+        let e = run();
+        assert!(
+            e.starts_with("warning: the restored EFI partition (/boot/efi) has no loader on it")
+                && e.ends_with("copy it to efi/boot/bootx64.efi on that partition\n"),
+            "{e}"
+        );
+        t.file("/boot/efi/EFI/BOOT/BOOTX64.EFI", "MZ");
+        assert_eq!(run(), "");
+        // A BIOS source's: nothing is looked at.
+        let b = plan(&corpus("freebsd15"), &[]);
+        assert!(!b.stage(Stage::Boot).iter().any(|c| looks(&c)));
+    }
+
+    /// A mistyped target isn't put down to the backup's fstab as well.
+    #[test]
+    fn a_source_disk_without_a_target_is_no_fstab_without_a_root() {
+        // autorewritten
+        const NO_ROOT: &str = "nothing in fstab";
+        let l = Layout::from_json(corpus("hardenedbsd15")).unwrap();
+        let said = |m: &Mapping| commands::build(&l, &options(&[]), m).problems.join("\n");
+        let mut mistyped = Mapping::default();
+        mistyped
+            .problems
+            .push("--map vtbd0=vtbd9: no whole disk vtbd9 here".to_string());
+        let p = said(&mistyped);
+        assert!(
+            p.contains("/ can't be restored while a disk of the source has no target"),
+            "{p}"
+        );
+        assert!(!p.contains(NO_ROOT), "{p}");
+        // Still a problem, whatever the mapping says.
+        assert!(said(&Mapping::default()).contains(NO_ROOT));
     }
 }

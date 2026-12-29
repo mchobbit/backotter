@@ -402,174 +402,192 @@ fn which(
     list: &[fdisk::Disk],
     boot: Option<&str>,
 ) -> Result<Vec<String>, Refusal> {
+    // autorewritten
     let facts = work.facts;
-    let rows = refuse::mountlist(facts)?;
-    // Where each disk is mounted, and which can't be done without.
-    let mut mounts: BTreeMap<String, Vec<&MountRow>> = BTreeMap::new();
-    let mut needed: BTreeSet<String> = boot.iter().map(ToString::to_string).collect();
-    let disk_of = |device: &str| -> Option<String> {
-        let name = device.strip_prefix("/dev/")?;
-        Some(split(name).map_or(name, |s| s.0).to_string())
-    };
-    let mut together: Vec<(BTreeSet<String>, bool)> = Vec::new();
-    for g in groups {
-        let disks: BTreeSet<String> = g
-            .pvs
-            .iter()
-            .filter_map(|p| disk_of(&format!("/dev/{p}")))
-            .collect();
-        let mut must = false;
-        for r in rows.iter().filter(|r| g.has(&r.device)) {
-            must |= refuse::needed(facts, &r.mount);
-            for d in &disks {
-                mounts.entry(d.clone()).or_default().push(r);
-            }
-        }
-        for d in &disks {
-            mounts.entry(d.clone()).or_default();
-        }
-        together.push((disks, must));
-    }
-    for r in rows
-        .iter()
-        .filter(|r| !groups.iter().any(|g| g.has(&r.device)))
-    {
-        let odd = || NotUnderstood {
-            what: "mountlist.txt".into(),
-            line: r.line,
-            text: format!("{} is no disk's name", r.device),
-        };
-        let name = disk_of(&r.device)
-            .filter(|n| super::make::device(n))
-            .ok_or_else(odd)?;
-        mounts.entry(name.clone()).or_default().push(r);
-        if refuse::needed(facts, &r.mount) {
-            needed.insert(name);
-        }
-    }
-    let known: BTreeSet<String> = mounts
-        .keys()
-        .cloned()
-        .chain(
-            list.iter()
-                .filter(|d| is_disk(&d.device))
-                .filter_map(|d| disk_of(&d.device)),
-        )
-        .collect();
-    let mut used = needed;
-    for name in &known {
+    let recorded = rows_by_disk(facts, groups)?;
+    let must = |rows: &[&MountRow]| rows.iter().any(|r| refuse::needed(facts, &r.mount));
+    let needed = recorded.iter().filter(|(_, rows)| must(rows));
+    let mut used: BTreeSet<String> = needed.map(|(name, _)| name.clone()).collect();
+    used.extend(boot.map(Into::into));
+
+    let listed = list.iter().filter_map(|d| restorable(&d.device));
+    let known = listed.map(disk_of);
+    for name in known.chain(recorded.keys().map(String::as_str)) {
         match work.asked.get(&format!("{name}.use")) {
-            Some("yes") => drop(used.insert(name.clone())),
-            Some(_) => drop(work.confirmed.insert(name.clone())),
+            Some("yes") => drop(used.insert(name.into())),
+            Some(_) => drop(work.confirmed.insert(name.into())),
             None => {}
         }
     }
-    // A group brings all its disks, and they may hold part of another.
+    complete_groups(&mut used, groups);
+    if let Some(name) = used.intersection(&work.confirmed).next() {
+        let text = format!("--set {name}.use=no: a part of what must come back is on {name}");
+        return Err(Refusal::new(super::make::USAGE, text));
+    }
+
+    for (name, rows) in recorded.iter().filter(|(name, _)| !used.contains(*name)) {
+        if work.confirmed.contains(name) {
+            work.marks.away.insert(name.clone(), None);
+        } else {
+            left_out(work, list, name, rows);
+        }
+        work.skipped.insert(name.clone());
+    }
+
+    Ok(in_order(used, list))
+}
+
+/// NAMES in the order of fdisk's LIST.  Those it doesn't have come last, `sdb`
+/// before `sdaa`.
+fn in_order(names: BTreeSet<String>, list: &[fdisk::Disk]) -> Vec<String> {
+    let place = |name: &String| {
+        let mut listed = list.iter().map(|d| d.device.strip_prefix("/dev/"));
+        let at = listed.position(|n| n == Some(name));
+        (at.unwrap_or(usize::MAX), name.len())
+    };
+    let mut names: Vec<String> = names.into_iter().collect();
+    names.sort_by_key(place);
+    names
+}
+
+/// The disks that the mountlist and the volume groups name, each with the rows
+/// of what was on it.  All that a group has is on each of its disks.
+///
+/// # Errors
+///
+/// There is no mountlist, or a row of it names no disk.
+fn rows_by_disk<'a>(
+    facts: &'a Facts,
+    groups: &[Group<'_>],
+) -> Result<BTreeMap<String, Vec<&'a MountRow>>, Refusal> {
+    // autorewritten
+    let rows = refuse::mountlist(facts)?;
+    let mut all: BTreeMap<String, Vec<&MountRow>> = BTreeMap::new();
+    for g in groups {
+        let volumes: Vec<&MountRow> = rows.iter().filter(|r| g.has(&r.device)).collect();
+        for disk in disks_under(g) {
+            all.entry(disk).or_default().extend(&volumes);
+        }
+    }
+    let in_group = |r: &MountRow| groups.iter().any(|g| g.has(&r.device));
+    for r in rows.iter().filter(|r| !in_group(r)) {
+        let disk = r.device.strip_prefix("/dev/").map(disk_of);
+        let Some(disk) = disk.filter(|d| super::make::device(d)) else {
+            return Err(NotUnderstood {
+                what: "mountlist.txt".into(),
+                line: r.line,
+                text: format!("{} is no disk's name", r.device),
+            }
+            .into());
+        };
+        all.entry(disk.into()).or_default().push(r);
+    }
+    Ok(all)
+}
+
+/// The disk that the device NAME is on, or is.
+fn disk_of(name: &str) -> &str {
+    split(name).map_or(name, |(disk, _)| disk)
+}
+
+fn disks_under(group: &Group<'_>) -> BTreeSet<String> {
+    let disks = group.pvs.iter().map(|pv| disk_of(pv));
+    disks.map(Into::into).collect()
+}
+
+/// A group brings all its disks into USED, and they may hold part of another.
+fn complete_groups(used: &mut BTreeSet<String>, groups: &[Group<'_>]) {
+    // autorewritten
+    let together: Vec<BTreeSet<String>> = groups.iter().map(disks_under).collect();
     loop {
         let before = used.len();
-        for (disks, must) in &together {
-            if *must || disks.iter().any(|d| used.contains(d)) {
+        for disks in &together {
+            if !disks.is_disjoint(used) {
                 used.extend(disks.iter().cloned());
             }
         }
         if used.len() == before {
-            break;
+            return;
         }
     }
-    if let Some(name) = used.iter().find(|n| work.confirmed.contains(*n)) {
-        let text = format!("--set {name}.use=no: a part of what must come back is on {name}");
-        return Err(Refusal::new(super::make::USAGE, text));
-    }
-    for name in known.iter().filter(|n| !used.contains(*n)) {
-        if let Some(on) = mounts.get(name) {
-            if work.confirmed.contains(name) {
-                work.marks.away.insert(name.clone(), None);
-            } else {
-                left_out(work, list, name, on);
-            }
-            work.skipped.insert(name.clone());
-        }
-    }
-    let place = |n: &String| {
-        let at = list
-            .iter()
-            .position(|d| d.device.strip_prefix("/dev/") == Some(n));
-        (at.unwrap_or(usize::MAX), n.len(), n.clone())
-    };
-    let mut used: Vec<String> = used.into_iter().collect();
-    used.sort_by_key(place);
-    Ok(used)
 }
 
 /// A data disk nothing was saved of: to make it would erase one for nothing.
-fn left_out(work: &mut Work<'_>, list: &[fdisk::Disk], name: &str, on: &[&MountRow]) {
+fn left_out(work: &mut Work<'_>, list: &[fdisk::Disk], name: &str, rows: &[&MountRow]) {
+    // autorewritten
     let size = block(list, name).map_or_else(String::new, |d| format!(" ({})", short(d.bytes)));
-    let at = on.iter().filter(|r| r.mount.starts_with('/'));
-    let shown: Vec<String> = at.map(|r| show(r.mount.as_bytes())).collect();
-    let swap = on.iter().any(|r| r.mount == "swap");
-    let mounted = match (shown.join(", "), swap) {
+    let mounts = rows.iter().filter(|r| r.mount.starts_with('/'));
+    let mounts: Vec<String> = mounts.map(|r| show(r.mount.as_bytes())).collect();
+    let swap = rows.iter().any(|r| r.mount == "swap");
+    let had = match (mounts.join(", "), swap) {
         (at, true) if at.is_empty() => "it had swap".to_string(),
         (at, false) if at.is_empty() => "it had no mount point".to_string(),
         (at, true) => format!("it was mounted at {at}, and had swap"),
         (at, false) => format!("it was mounted at {at}"),
     };
-    let what = format!("the disk {name}{size} isn't made: {mounted}");
+    let what = format!("the disk {name}{size} isn't made: {had}");
     let set = Some(format!("{name}.use=yes"));
-    refs::not_made(work, what, "nothing on it is in the backup", on, set);
+    refs::not_made(work, what, "nothing on it is in the backup", rows, set);
     work.marks.away(name);
 }
 
-/// Whether fdisk's DEVICE is a disk one could restore to.
-fn is_disk(device: &str) -> bool {
-    const NOT: [&str; 9] = [
-        "ram", "loop", "zram", "sr", "fd", "dm-", "md", "nbd", "mapper/",
-    ];
-    let name = device.strip_prefix("/dev/").unwrap_or("");
-    super::make::device(name) && !NOT.iter().any(|n| name.starts_with(n))
-}
-
-/// Where the disk NAME was mounted when its files went into the backup.
-fn by_hand(facts: &Facts, name: &str) -> String {
-    let mounts = facts.mounts.here().into_iter().flatten();
-    let mounts = mounts.map(|m| (&m.source, &m.target));
-    let df = facts.df.here().into_iter().flatten();
-    let all = mounts.chain(df.map(|d| (&d.device, &d.target)));
-    let on = all.filter(|(d, at)| {
-        let d = d.trim_start_matches("/dev/");
-        let its = d == name || split(d).is_some_and(|s| s.0 == name);
-        its && refuse::files_at(facts, at) > 0
-    });
-    let at: BTreeSet<String> = on.map(|(_, at)| show(at.as_bytes())).collect();
-    at.into_iter().collect::<Vec<_>>().join(", ")
+/// The name of fdisk's DEVICE, if it is a disk one could restore to.
+fn restorable(device: &str) -> Option<&str> {
+    // `make::device` alone refuses `dm-0` and `mapper/x`.
+    const NOT: [&str; 7] = ["ram", "loop", "zram", "sr", "fd", "md", "nbd"];
+    let name = device.strip_prefix("/dev/")?;
+    let not = NOT.iter().any(|n| name.starts_with(n));
+    (super::make::device(name) && !not).then_some(name)
 }
 
 /// The disks nothing in the records names: the one the ISO was written to is
 /// one of them.
 fn others(work: &mut Work<'_>, list: &[fdisk::Disk]) {
-    for d in list.iter().filter(|d| is_disk(&d.device)) {
-        let name = &d.device[5..];
-        let made = work.disks.iter().any(|m| m.name == name);
-        if !made && !work.skipped.contains(name) {
-            let part = signs::encrypted_part(d);
-            let part = part.map_or(String::new(), |p| format!(" ({p} is encrypted)"));
-            let at = by_hand(work.facts, name);
-            let what = if at.is_empty() {
-                "nothing of it is in the backup".into()
-            } else {
-                format!("its files from {at} go into the file system above that")
-            };
-            let text = format!("{name}{part}: {what}; left out");
-            work.marks.note("disk_left_out", text);
+    // autorewritten
+    for d in list {
+        let Some(name) = restorable(&d.device) else {
+            continue;
+        };
+        if work.skipped.contains(name) || work.disks.iter().any(|m| m.name == name) {
+            continue;
         }
+        let part = signs::encrypted_part(d);
+        let part = part.map_or_else(String::new, |p| format!(" ({p} is encrypted)"));
+        let at = mounted_with_files(work.facts, name);
+        let what = if at.is_empty() {
+            "nothing of it is in the backup".into()
+        } else {
+            format!("its files from {at} go into the file system above that")
+        };
+        let text = format!("{name}{part}: {what}; left out");
+        work.marks.note("disk_left_out", text);
     }
     for (device, mount) in signs::apart(work.facts) {
         let (device, mount) = (show(device.as_bytes()), show(mount.as_bytes()));
         let text = format!(
-            "{device} at {mount}: most likely an encrypted disk that isn't the system's; nothing \
-             of it is in the backup; left out"
+            "{device} at {mount}: most likely an encrypted disk that isn't the system's; \
+             nothing of it is in the backup; left out"
         );
         work.marks.note("disk_left_out", text);
     }
+}
+
+/// Where the disk NAME was mounted when its files went into the backup.
+fn mounted_with_files(facts: &Facts, name: &str) -> String {
+    // autorewritten
+    let mounts = facts.mounts.here().into_iter().flatten();
+    let mounts = mounts.map(|m| (&m.source, &m.target));
+    let df = facts.df.here().into_iter().flatten();
+    let df = df.map(|d| (&d.device, &d.target));
+    let on_it = |device: &str| {
+        let device = device.trim_start_matches("/dev/");
+        device == name || disk_of(device) == name
+    };
+    let saved = mounts
+        .chain(df)
+        .filter(|(device, at)| on_it(device) && refuse::files_at(facts, at) > 0);
+    let at: BTreeSet<String> = saved.map(|(_, at)| show(at.as_bytes())).collect();
+    at.into_iter().collect::<Vec<_>>().join(", ")
 }
 
 /// The disk NAME with its partitions and the answers about it.

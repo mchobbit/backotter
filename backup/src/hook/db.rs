@@ -865,11 +865,13 @@ mod tests {
         let t = TempDir::new("bkob-procs");
         let proc = t.path();
         let gitea = "0::/system.slice/gitea.service\n";
+        // Looked into for a PostgreSQL server, so in the test's own folder.
+        let data = proc.join("data").display().to_string();
         add(proc, "1", "systemd", "0::/init.scope\n");
         for (pid, ppid) in [("100", "1"), ("101", "100")] {
             let d = add(proc, pid, "postgres", POSTGRES);
             std::fs::write(d.join("stat"), format!("{pid} (postgres) S {ppid} 1 1\n")).unwrap();
-            symlink("/var/lib/pgsql/data", d.join("cwd")).unwrap();
+            symlink(&data, d.join("cwd")).unwrap();
         }
         // Below a cgroup named in Latin-1.
         let d = add(proc, "200", "gitea", gitea);
@@ -893,11 +895,7 @@ mod tests {
         assert_eq!(
             found(&procs),
             [
-                Db::new(
-                    Kind::PostgreSql,
-                    "postgresql.service",
-                    "/var/lib/pgsql/data"
-                ),
+                Db::new(Kind::PostgreSql, "postgresql.service", data),
                 Db::new(Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db"),
             ]
         );
@@ -926,14 +924,15 @@ mod tests {
                 symlink(to, d.join("fd").join(fd)).unwrap();
             }
             std::fs::write(d.join("fd/4"), "no link").unwrap();
-            symlink("/srv", d.join("cwd")).unwrap();
+            // Looked into for a PostgreSQL server, so in the test's own folder.
+            symlink("../data", d.join("cwd")).unwrap();
             let p = facts(t.path());
             let mut files = p.files;
             files.sort();
             (files.join(" "), p.cwd)
         };
         // A server's, in a service or not.
-        let all = ("/srv/a.db-wal /srv/log".to_string(), Some("/srv".into()));
+        let all = ("/srv/a.db-wal /srv/log".to_string(), Some("../data".into()));
         assert_eq!(kept("mysqld", "0::/x.scope\n"), all);
         assert_eq!(kept("postgres", POSTGRES), all);
         // A service's: by its own unit, or by the host's alone.

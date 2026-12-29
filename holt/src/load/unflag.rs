@@ -88,31 +88,42 @@ pub fn letters(flags: u32) -> String {
     .into()
 }
 
-/// What a walk did: the entries it looked at, those it cleared (each's
-/// path from DIR, empty for DIR, and the restricting flags it had), the
-/// directories whose sticky bit it took off, btrfs's empty directories it
-/// removed, and what failed.
+/// What a walk did.  Each path is from DIR, and empty for DIR itself.
 #[derive(Debug, Default)]
 pub struct Walked {
+    /// How many entries it looked at the flags of, DIR included: not those in
+    /// `removed`, nor those that couldn't be opened or removed, or had changed.
     pub seen: u64,
+    /// The entries it took restricting flags off, each with those it had.
     pub cleared: Vec<(Vec<u8>, u32)>,
+    /// The directories it took the sticky bit off.
     pub unstuck: Vec<Vec<u8>>,
+    /// btrfs's empty directories, which it removed.
     pub removed: Vec<Vec<u8>>,
+    /// What failed, each a line that starts with the entry's path.
     pub errors: Vec<String>,
 }
 
 impl Walked {
-    /// What it changed, a line for each entry, for the log.
+    /// What it changed, a line for each change, for the log.
     pub fn report(&self) -> Vec<String> {
-        let cleared = self.cleared.iter();
-        let cleared =
-            cleared.map(|(p, f)| format!("{}: its flags taken off: {}", show(p), letters(*f)));
-        let unstuck = self.unstuck.iter();
-        let unstuck = unstuck.map(|p| format!("{}: its sticky bit taken off", show(p)));
-        let removed = self.removed.iter().map(|p| {
-            format!("{}: removed, the empty directory btrfs has in a snapshot where a subvolume is nested", show(p))
-        });
-        cleared.chain(unstuck).chain(removed).collect()
+        // autorewritten
+        let mut lines = Vec::new();
+        for (rel, had) in &self.cleared {
+            let had = letters(*had);
+            lines.push(format!("{}: its flags taken off: {had}", show(rel)));
+        }
+        for rel in &self.unstuck {
+            lines.push(format!("{}: its sticky bit taken off", show(rel)));
+        }
+        for rel in &self.removed {
+            lines.push(format!(
+                "{}: removed, the empty directory btrfs has in a snapshot \
+                 where a subvolume is nested",
+                show(rel)
+            ));
+        }
+        lines
     }
 }
 

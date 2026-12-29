@@ -955,7 +955,8 @@ pub(crate) struct Before {
     known: Left,
     there: Vec<(Place, Found)>,
     /// Of what was there, what load didn't know: --erase lets the stage make
-    /// it anew all the same, but until it has, it isn't load's.
+    /// it anew all the same, but until it has, it isn't load's.  (None:
+    /// something that can't be read.)
     unknown: BTreeSet<Option<String>>,
     /// Some of that was where assemble or format makes something.
     over_unknown: bool,
@@ -988,13 +989,14 @@ impl Before {
         built: &Built,
         sys: &Sys,
     ) -> Self {
-        let mut known = self.known.clone();
-        let was = |p: &Place| {
+        // autorewritten
+        let was_own = |p: &Place| {
             let mut all = self.there.iter();
             all.any(|(q, f)| q.node == p.node && self.known.knows(f))
         };
         let now = looked_at(&[Stage::Assemble], layout, mapping, system, built, sys);
-        let own = now.into_iter().filter(|(p, _)| was(p));
+        let own = now.into_iter().filter(|(p, _)| was_own(p));
+        let mut known = self.known.clone();
         known.begun.extend(own.filter_map(|(_, f)| f.sha));
         Self::with(known, layout, mapping, system, built, sys)
     }
@@ -1007,26 +1009,32 @@ impl Before {
         built: &Built,
         sys: &Sys,
     ) -> Self {
+        // autorewritten
         let there = looked_at(&TAKING, layout, mapping, system, built, sys);
-        let unknown: Vec<_> = there.iter().filter(|(_, f)| !known.knows(f)).collect();
         let agreed = whole_arrays(layout, mapping, built, sys, &known, &there);
         let mut whole = agreed.clone();
-        for a in layout.arr(&["storage", "md_arrays"]) {
-            let name = a.get_str("name").unwrap_or_default();
+        for array in layout.arr(&["storage", "md_arrays"]) {
+            let name = array.get_str("name").unwrap_or_default();
             let mut made = built.made.iter();
             if made.any(|(src, node)| src == name && sys.exists(node)) {
-                let members = a.at(&["md", "members"]).and_then(Value::as_array);
+                let members = array.at(&["md", "members"]).and_then(Value::as_array);
                 let members = members.into_iter().flatten();
                 whole.extend(members.filter_map(|m| Some(m.get_str("device")?.into())));
             }
         }
+        let mut unknown = BTreeSet::new();
+        let mut over_unknown = false;
+        for (p, f) in there.iter().filter(|(_, f)| !known.knows(f)) {
+            unknown.insert(f.sha.clone());
+            over_unknown |= p.stage != Stage::Partition;
+        }
         Self {
+            known,
+            there,
+            unknown,
+            over_unknown,
             agreed,
             whole,
-            over_unknown: unknown.iter().any(|(p, _)| p.stage != Stage::Partition),
-            unknown: unknown.iter().map(|(_, f)| f.sha.clone()).collect(),
-            there,
-            known,
         }
     }
 
@@ -1040,12 +1048,16 @@ impl Before {
         built: &Built,
         sys: &Sys,
     ) -> bool {
+        // autorewritten
         let now = looked_at(&TAKING, layout, mapping, system, built, sys);
-        let same = |(p, f): &(Place, Found), all: &[(Place, Found)]| {
-            let mut all = all.iter();
-            f.sha.is_some() && all.any(|(q, g)| p.node == q.node && f.sha == g.sha)
+        // (What can't be read may have changed.)
+        let all_in = |some: &[(Place, Found)], all: &[(Place, Found)]| {
+            some.iter().all(|(p, f)| {
+                let mut all = all.iter();
+                f.sha.is_some() && all.any(|(q, g)| p.node == q.node && f.sha == g.sha)
+            })
         };
-        self.there.iter().all(|x| same(x, &now)) && now.iter().all(|x| same(x, &self.there))
+        all_in(&self.there, &now) && all_in(&now, &self.there)
     }
 
     /// The marks' lines as stage S begins: partition has the leave to wipe
@@ -1060,9 +1072,10 @@ impl Before {
     }
 
     fn wiped(&self) -> Left {
+        let there = self.there.iter();
         Left {
             due: true,
-            older: self.there.iter().filter_map(|x| x.1.sha.clone()).collect(),
+            older: there.filter_map(|(_, f)| f.sha.clone()).collect(),
             ..Left::default()
         }
     }
@@ -1080,6 +1093,7 @@ impl Before {
         built: &Built,
         sys: &Sys,
     ) -> String {
+        // autorewritten
         let mut left = match s {
             Stage::Partition => self.wiped(),
             Stage::Format if ended => Left::default(),
@@ -1089,6 +1103,7 @@ impl Before {
             left.begun.clear();
         }
         for (p, f) in looked_at(&TAKING, layout, mapping, system, built, sys) {
+            // (What an earlier place has added counts: two may hold the same.)
             let new = !left.knows(&f) && !self.unknown.contains(&f.sha);
             let Some(sha) = f.sha else { continue };
             match (s, p.stage) {
@@ -1102,8 +1117,10 @@ impl Before {
                 (Stage::Assemble, Stage::Assemble) => {
                     if f.array.is_some() && !self.whole.contains(&p.dev) {
                         left.held.insert(sha.clone());
-                        // (As below, whichever half is read.)
-                        left.older.extend(f.half.filter(|_| !self.over_unknown));
+                        // (As above, whichever half is read.)
+                        if !self.over_unknown {
+                            left.older.extend(f.half);
+                        }
                     }
                     // Run again, assemble makes anew what it had made when it
                     // stopped, where what is put into that since shows.
@@ -1111,11 +1128,10 @@ impl Before {
                         left.begun.insert(sha);
                     }
                 }
-                (_, Stage::Assemble) => {}
+                // What format ended with is made, whoever made it.
+                (Stage::Format, Stage::Format) if new || ended => _ = left.made.insert(sha),
                 // An XFS's log too, in a partition of its own.
-                (Stage::Format, at) if new || ended && at == Stage::Format => {
-                    left.made.insert(sha);
-                }
+                (Stage::Format, Stage::Partition) if new => _ = left.made.insert(sha),
                 _ => {}
             }
         }
@@ -1127,6 +1143,7 @@ impl Before {
 /// partition stage ended.
 #[cfg(test)]
 pub(crate) fn all_older(layout: &Layout, opts: &Options, sys: &Sys) {
+    // autorewritten
     let p = super::plan::check(layout, opts, sys);
     let (m, system) = (&p.mapping, &p.system);
     let was = Before::look(layout, m, system, &p.built, sys);

@@ -283,100 +283,89 @@ pub(super) fn load_option_macs(h: &str) -> Vec<String> {
 
 /// A user name as /etc/passwd allows it.
 pub(super) fn user_like(u: &str) -> bool {
-    let b = u.as_bytes();
-    !b.is_empty()
-        && b.len() <= 32
-        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
-        && b.iter()
-            .all(|&c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    u.len() <= 32
+        && u.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && u.bytes().all(|c| is_alnum(c) || b"_.-".contains(&c))
 }
+
+/// The by-id names to look at. The others (wwn-, dm-name-, md-) are passed
+/// over.
+const BUSES: [&str; 9] = [
+    "ata-",
+    "scsi-",
+    "usb-",
+    "nvme-",
+    "mmc-",
+    "ieee1394-",
+    "memstick-",
+    "virtio-",
+    "cciss-",
+];
 
 /// The serial numbers in /dev/disk/by-id links (udev's BUS-MODEL_SERIAL,
 /// with spaces as '_') and FreeBSD's diskid/DISK-SERIAL: a device whose
 /// serial is nowhere else in the dump (a CD drive, a USB stick) still has
-/// it there.
+/// it there. Each is given once, udev's first.
 pub(super) fn link_serials(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for (pre, buses) in [
-        (
-            "by-id/",
-            &[
-                "ata-",
-                "scsi-",
-                "usb-",
-                "nvme-",
-                "mmc-",
-                "ieee1394-",
-                "memstick-",
-                "virtio-",
-                "cciss-",
-            ][..],
-        ),
-        ("diskid/", &["DISK-"][..]),
-    ] {
-        let mut from = 0;
-        while let Some(i) = s[from..].find(pre) {
-            let st = from + i + pre.len();
-            from = st;
-            let rest = &s[st..];
-            let name = &rest[..rest
-                .find(|c: char| c == '"' || c == '/' || c.is_whitespace() || c == ',')
-                .unwrap_or(rest.len())];
-            let Some(bus) = buses.iter().find(|b| name.starts_with(**b)) else {
-                continue;
-            };
-            let mut id = &name[bus.len()..];
-            // -part3 (udev), -0:0 (a USB LUN), p3 / s1a (FreeBSD's slices).
-            if let Some(p) = id
-                .rfind("-part")
-                .filter(|&p| id[p + 5..].bytes().all(|c| c.is_ascii_digit()) && p + 5 < id.len())
-            {
-                id = &id[..p];
-            }
-            if let Some(p) = id.rfind('-').filter(|&p| {
-                id[p + 1..].contains(':')
-                    && id[p + 1..].bytes().all(|c| c.is_ascii_digit() || c == b':')
-            }) {
-                id = &id[..p];
-            }
-            let mut segs: Vec<&str> = id.split('_').collect();
-            // nvme-MODEL_SERIAL_1: the namespace.
-            if segs.len() > 2
-                && segs
-                    .last()
-                    .is_some_and(|l| l.len() <= 2 && l.bytes().all(|c| c.is_ascii_digit()))
-            {
-                segs.pop();
-            }
-            let ser = if *bus == "DISK-" {
-                strip_slice(id)
-            } else if segs.len() >= 2 {
-                segs.last().copied().unwrap_or("")
-            } else {
-                ""
-            };
-            if ser.len() >= 4 && !out.iter().any(|x| x == ser) {
-                out.push(ser.to_string());
-            }
+    // autorewritten
+    let udev = names_in(s, "by-id/").filter_map(udev_serial);
+    let freebsd = names_in(s, "diskid/").filter_map(freebsd_serial);
+    let mut serials: Vec<String> = Vec::new();
+    for serial in udev.chain(freebsd) {
+        if serial.len() >= 4 && !serials.iter().any(|known| known == serial) {
+            serials.push(serial.to_string());
         }
     }
-    out
+    serials
 }
 
-/// FreeBSD's partition suffix: p2, s1, s1a.
+/// The file names that stand behind `dir` in `s`.
+fn names_in<'a>(s: &'a str, dir: &'a str) -> impl Iterator<Item = &'a str> {
+    let ends_name = |c: char| c.is_whitespace() || matches!(c, '"' | '/' | ',');
+    s.match_indices(dir)
+        .filter_map(move |(i, _)| s[i + dir.len()..].split(ends_name).next())
+}
+
+fn udev_serial(name: &str) -> Option<&str> {
+    let id = BUSES.iter().find_map(|bus| name.strip_prefix(bus))?;
+    let (model, last) = strip_part_and_lun(id).rsplit_once('_')?;
+    // nvme-MODEL_SERIAL_1: the namespace.
+    let is_namespace = last.len() <= 2 && last.bytes().all(|c| c.is_ascii_digit());
+    match model.rsplit_once('_') {
+        Some((_, serial)) if is_namespace => Some(serial),
+        _ => Some(last),
+    }
+}
+
+fn freebsd_serial(name: &str) -> Option<&str> {
+    let id = name.strip_prefix("DISK-")?;
+    Some(strip_slice(strip_part_and_lun(id)))
+}
+
+/// `id` without its -part3 (udev), then without its -0:0 (a USB LUN).
+fn strip_part_and_lun(id: &str) -> &str {
+    // autorewritten
+    let id = match id.rsplit_once("-part") {
+        Some((disk, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => disk,
+        _ => id,
+    };
+    match id.rsplit_once('-') {
+        Some((disk, lun))
+            if lun.contains(':') && lun.bytes().all(|c| c.is_ascii_digit() || c == b':') =>
+        {
+            disk
+        }
+        _ => id,
+    }
+}
+
+/// `id` without FreeBSD's partition suffix: p2, s1, s1a.
 fn strip_slice(id: &str) -> &str {
-    let b = id.as_bytes();
-    let mut e = b.len();
-    if e > 0 && (b'a'..=b'h').contains(&b[e - 1]) && e > 1 && b[e - 2].is_ascii_digit() {
-        e -= 1;
-    }
-    let digits_end = e;
-    while e > 0 && b[e - 1].is_ascii_digit() {
-        e -= 1;
-    }
-    if e < digits_end && e > 1 && (b[e - 1] == b'p' || b[e - 1] == b's') {
-        &id[..e - 1]
-    } else {
-        id
+    let numbered = id.strip_suffix(|c| matches!(c, 'a'..='h')).unwrap_or(id);
+    let lettered = numbered.trim_end_matches(|c: char| c.is_ascii_digit());
+    let has_number = lettered.len() < numbered.len();
+    match lettered.strip_suffix(['p', 's']) {
+        Some(disk) if has_number && !disk.is_empty() => disk,
+        _ => id,
     }
 }

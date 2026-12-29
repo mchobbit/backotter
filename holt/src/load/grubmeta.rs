@@ -396,8 +396,8 @@ fn parse_xattr(word: &str) -> Option<(String, Vec<u8>)> {
 /// TARGET's DIR as a chroot at TARGET finds it; None when no directory is
 /// there.
 fn grub_dir(target: &str, dir: &str) -> Result<Option<PathBuf>, String> {
-    let d = resolve_in_target(target, Path::new(&format!("{target}{dir}")))?;
-    Ok(d.filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())))
+    let found = resolve_in_target(target, Path::new(&format!("{target}{dir}")))?;
+    Ok(found.filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir())))
 }
 
 /// Whether GRUB's programs may have made NOW since the list was made, where
@@ -405,34 +405,70 @@ fn grub_dir(target: &str, dir: &str) -> Result<Option<PathBuf>, String> {
 /// same file (what writes into one leaves its metadata), nor when an archiver
 /// gave it an mtime from before it was made.
 fn made_anew(now: &File, was: Option<&File>) -> bool {
-    let same = was.is_some_and(|was| {
-        now.written == was.written
-            || (now.born.is_some() && (now.ino, now.born) == (was.ino, was.born))
-    });
-    !same && now.born.is_none_or(|b| now.written.0 + COARSE >= b.0)
+    let same_contents = |was: &File| now.written == was.written;
+    // An inode's number is used again: only with its birth time is it one file.
+    let same_file = |was: &File| now.born.is_some() && (now.ino, now.born) == (was.ino, was.born);
+    let untouched = was.is_some_and(|was| same_contents(was) || same_file(was));
+    let archived = |born: Time| now.written.0 + COARSE < born.0;
+    !untouched && !now.born.is_some_and(archived)
 }
 
 /// The files for the list of a run again: OLD's where GRUB's programs may
 /// have made the file anew (`made_anew`) or taken it away, else as FOUND.
 /// One they made that OLD hasn't got is theirs, and isn't listed.
 fn merged(old: Vec<Kept>, found: Vec<Kept>) -> Vec<Kept> {
-    let mut old: BTreeMap<_, _> = old.into_iter().map(|k| (k.path.clone(), k)).collect();
+    // autorewritten
+    let mut old: BTreeMap<PathBuf, Kept> = old.into_iter().map(|k| (k.path.clone(), k)).collect();
     let mut files = Vec::new();
     for now in found {
         let was = old.remove(&now.path);
-        files.extend(if made_anew(&now.file, was.as_ref().map(|k| &k.file)) {
-            was
-        } else {
-            Some(now)
-        });
+        let anew = made_anew(&now.file, was.as_ref().map(|was| &was.file));
+        files.extend(if anew { was } else { Some(now) });
     }
+    // What is left of OLD is gone from the tree.
     files.extend(old.into_values());
     files
 }
 
-/// `keep`: what it did, and its warnings.  With no OWNER (`kept.for`) the
+/// The list an earlier run left at LIST, None when there is none; Err: why
+/// the one that is there doesn't count.  With no OWNER (`kept.for`) the
 /// stage's commands are run by hand, and nothing says whose an old list is:
 /// it counts where the files themselves tell, all with a birth time.
+fn earlier_list(list: &Path, owner: &Path) -> Result<Option<Vec<Kept>>, String> {
+    // autorewritten
+    let bytes = match std::fs::read(list) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let files = parse_list(&bytes).ok_or("not a whole list of this bko-holt's")?;
+    if owner.exists() || files.iter().all(|k| k.file.born.is_some()) {
+        Ok(Some(files))
+    } else {
+        Err("whose it is can't be told, on a file system without birth times".to_string())
+    }
+}
+
+/// BYTES written to LIST, mode 0600: they are whole under its name, or not
+/// there.
+fn write_list(list: &Path, bytes: &[u8]) -> io::Result<()> {
+    // autorewritten
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let part = list.with_extension("new");
+    // One that a stopped run left; if it can't go, making it anew says so.
+    let _ = std::fs::remove_file(&part);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&part)?
+        .write_all(bytes)?;
+    std::fs::rename(&part, list)
+}
+
+/// `keep`: what it did, and its warnings.  OWNER is load's `kept.for`, which
+/// says that an old list is this restore's (`earlier_list`).
 fn keep(
     list: &Path,
     owner: &Path,
@@ -440,58 +476,26 @@ fn keep(
     dir: &str,
     sys: &mut impl Sys,
 ) -> Result<(String, Vec<String>), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let (mut found, mut warned) = (Vec::new(), Vec::new());
-    let told = |l: &Vec<Kept>| owner.exists() || l.iter().all(|k| k.file.born.is_some());
-    let old = match std::fs::read(list) {
-        Ok(b) => match parse_list(&b) {
-            None => Err("not a whole list of this bko-holt's".to_string()),
-            Some(l) if !told(&l) => {
-                Err("whose it is can't be told, on a file system without birth times".into())
-            }
-            Some(l) => Ok(l),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
-    };
-    let again = list.exists() && old.is_ok();
-    let old = old.unwrap_or_else(|e| {
+    // autorewritten
+    let mut warned = Vec::new();
+    let earlier = earlier_list(list, owner).unwrap_or_else(|e| {
         warned.push(format!(
             "{}: {e}: discarded, and a new one is made: a file in {dir} that an earlier run of this boot stage made anew keeps the mode, owner and attributes GRUB gave it",
             list.display()
         ));
-        Vec::new()
+        None
     });
-    if let Some(d) = grub_dir(target, dir)? {
-        walk(&d, &d, sys, &mut found, &mut warned);
+    let mut found = Vec::new();
+    if let Some(base) = grub_dir(target, dir)? {
+        walk(&base, &base, sys, &mut found, &mut warned);
     }
-    let files = if again { merged(old, found) } else { found };
-    // Whole under its name, or not there.
-    let part = list.with_extension("new");
-    let write = || {
-        let _ = std::fs::remove_file(&part);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&part)?;
-        f.write_all(&list_bytes(&files))?;
-        std::fs::rename(&part, list)
+    let (files, with) = match earlier {
+        Some(old) => (merged(old, found), ", with an earlier run's list"),
+        None => (found, ""),
     };
-    write().map_err(|e| format!("{}: {e}", list.display()))?;
-    Ok((
-        format!(
-            "the metadata of {} files in {dir} kept{}",
-            files.len(),
-            if again {
-                ", with an earlier run's list"
-            } else {
-                ""
-            }
-        ),
-        warned,
-    ))
+    write_list(list, &list_bytes(&files)).map_err(|e| format!("{}: {e}", list.display()))?;
+    let said = format!("the metadata of {} files in {dir} kept{with}", files.len());
+    Ok((said, warned))
 }
 
 /// What `back` did.

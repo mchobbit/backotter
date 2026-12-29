@@ -229,7 +229,7 @@ pub struct Waiting {
 /// A name a waiting file or folder may have: ours are stamps, install IDs
 /// and words (`20261123T142630Z.log.gz`, `bko-report-...txt`).
 fn plain_name(n: &str) -> bool {
-    !n.is_empty() && n.len() <= 128 && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    !n.is_empty() && n.len() <= 128 && !n.starts_with('.') && n.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
 }
 
 /// The files that wait under BASE (the pending folder), each under
@@ -237,30 +237,34 @@ fn plain_name(n: &str) -> bool {
 /// no link followed, each at most REPORT_MAX bytes; sorted, at most
 /// WAITING_MAX.
 pub fn waiting(base: &Path) -> Vec<Waiting> {
-    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<Waiting>) {
-        let Ok(rd) = fs::read_dir(dir) else { return };
-        let mut names: Vec<String> = rd.flatten().filter_map(|e| e.file_name().to_str().map(str::to_string)).filter(|n| plain_name(n)).collect();
-        names.sort();
-        for n in names {
-            if out.len() >= WAITING_MAX {
-                return;
-            }
-            let p = dir.join(&n);
-            let Ok(m) = fs::symlink_metadata(&p) else { continue };
-            let r = format!("{rel}/{n}");
-            if m.is_dir() && depth < DEPTH_MAX {
-                walk(&p, &r, depth + 1, out);
-            } else if m.is_file() && m.len() <= REPORT_MAX {
-                out.push(Waiting { rel: r, path: p });
-            }
-        }
-    }
-    let mut out = Vec::new();
+    let mut found = Vec::new();
     let top = base.join("backotter");
     if fs::symlink_metadata(&top).is_ok_and(|m| m.is_dir()) {
-        walk(&top, "backotter", 1, &mut out);
+        add_waiting(&top, "backotter", 1, &mut found);
     }
-    out
+    found
+}
+
+/// The files that wait in DIR, which is REL on the partition and the
+/// DEPTH-th folder down, and in its folders, added to FOUND.
+fn add_waiting(dir: &Path, rel: &str, depth: usize, found: &mut Vec<Waiting>) {
+    // autorewritten
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    let mut names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| plain_name(n)).collect();
+    names.sort();
+    for name in names {
+        if found.len() >= WAITING_MAX {
+            return;
+        }
+        let path = dir.join(&name);
+        let rel = format!("{rel}/{name}");
+        let Ok(m) = fs::symlink_metadata(&path) else { continue };
+        if m.is_dir() && depth < DEPTH_MAX {
+            add_waiting(&path, &rel, depth + 1, found);
+        } else if m.is_file() && m.len() <= REPORT_MAX {
+            found.push(Waiting { rel, path });
+        }
+    }
 }
 
 /// Whether PATH is there (a link counts).
@@ -271,56 +275,81 @@ fn there(p: &Path) -> bool {
 /// NAME with `-N` before its first dot (not a leading one):
 /// `bko-report-20261123-142630-1.txt`, `20261123T142630Z-2.log.gz`.
 pub fn suffixed(name: &str, n: u32) -> String {
-    match name.char_indices().skip(1).find(|(_, c)| *c == '.') {
-        Some((i, _)) => format!("{}-{n}{}", &name[..i], &name[i..]),
-        None => format!("{name}-{n}"),
-    }
+    let dot = name.char_indices().skip(1).find(|(_, c)| *c == '.').map_or(name.len(), |(i, _)| i);
+    let (stem, ext) = name.split_at(dot);
+    format!("{stem}-{n}{ext}")
 }
 
 /// NAME, or the first `suffixed` name that isn't in DIR: None when all
 /// SUFFIX_MAX are.
 pub fn free_name(dir: &Path, name: &str) -> Option<String> {
-    if !there(&dir.join(name)) {
-        return Some(name.to_string());
-    }
-    (1..=SUFFIX_MAX).map(|n| suffixed(name, n)).find(|c| !there(&dir.join(c)))
+    first_free(dir, |n| if n == 0 { name.to_string() } else { suffixed(name, n) })
+}
+
+/// The first of the names NAMED gives for 0 to SUFFIX_MAX that isn't in
+/// DIR.
+fn first_free(dir: &Path, named: impl Fn(u32) -> String) -> Option<String> {
+    (0..=SUFFIX_MAX).map(named).find(|name| !there(&dir.join(name)))
 }
 
 /// SRC written into DIR (made if missing) as NAME, or a free `-N` name
 /// there, by a new temporary file renamed into place, synced, DIR synced:
 /// the name it got.
 pub fn put(src: &Path, dir: &Path, name: &str) -> io::Result<String> {
-    let mut b = Vec::new();
-    fs::File::open(src)?.take(REPORT_MAX + 1).read_to_end(&mut b)?;
-    if b.len() as u64 > REPORT_MAX {
-        return Err(io::Error::other("over the size the stick takes for one file"));
-    }
+    // autorewritten
+    let bytes = read_to_put(src)?;
     fs::create_dir_all(dir)?;
     let name = free_name(dir, name).ok_or_else(|| io::Error::other("every free name is taken"))?;
-    let tmp = (0..=SUFFIX_MAX)
-        .map(|n| if n == 0 { format!(".{name}.tmp") } else { format!(".{name}.tmp-{n}") })
-        .find(|t| !there(&dir.join(t)))
-        .ok_or_else(|| io::Error::other("no temporary name is free"))?;
-    let tmp = dir.join(tmp);
-    let done = (|| -> io::Result<()> {
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-        f.write_all(&b)?;
-        f.sync_all()?;
-        drop(f);
-        // Checked again just before: a file of that name is never replaced.
-        if there(&dir.join(&name)) {
-            return Err(io::Error::other("a file of that name came in the meantime"));
-        }
-        fs::rename(&tmp, dir.join(&name))
-    })();
-    if let Err(e) = done {
+    let tmp_name = |n| if n == 0 { format!(".{name}.tmp") } else { format!(".{name}.tmp-{n}") };
+    let tmp = dir.join(first_free(dir, tmp_name).ok_or_else(|| io::Error::other("no temporary name is free"))?);
+    if let Err(e) = write_synced(&tmp, &bytes).and_then(|()| rename_to_new(&tmp, &dir.join(&name))) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    // The file itself is synced: a folder that can't be is no failure.
     if let Ok(d) = fs::File::open(dir) {
         let _ = d.sync_all();
     }
     Ok(name)
+}
+
+/// SRC's bytes, unless it is over REPORT_MAX (it may have grown since it
+/// was listed).
+fn read_to_put(src: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(src)?.take(REPORT_MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > REPORT_MAX {
+        return Err(io::Error::other("over the size the stick takes for one file"));
+    }
+    Ok(bytes)
+}
+
+/// BYTES in the new file PATH, 0600, synced and closed.
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// FROM renamed TO, unless something of that name is there by now.  Looked
+/// for just before the rename: only what comes between the two is replaced.
+fn rename_to_new(from: &Path, to: &Path) -> io::Result<()> {
+    if there(to) {
+        return Err(io::Error::other("a file of that name came in the meantime"));
+    }
+    fs::rename(from, to)
+}
+
+/// The empty folders under DIR removed, DIR's too (each a pending
+/// folder of ours).
+fn prune_empty(dir: &Path) {
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            prune_empty(&e.path());
+        }
+    }
+    // One that still holds something isn't removed: this fails.
+    let _ = fs::remove_dir(dir);
 }
 
 /// What a save of the waiting files did.
@@ -631,19 +660,6 @@ impl App {
         let code = i32::from(!r.all());
         (v, code)
     }
-}
-
-/// The empty folders under DIR removed, DIR's too (each a pending
-/// folder of ours).
-fn prune_empty(dir: &Path) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                prune_empty(&e.path());
-            }
-        }
-    }
-    let _ = fs::remove_dir(dir);
 }
 
 /// The save's result screen: its title and words.

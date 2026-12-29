@@ -961,6 +961,8 @@ fn same_partitions(facts: &Facts, name: &str, parts: &[Part]) -> Result<(), Refu
     Err(Refusal::new("records_disagree", text))
 }
 
+/// fdisk's partition P of DISK, with the answers about it.  PATH is its place
+/// in the layout.
 fn part(
     work: &mut Work<'_>,
     p: &fdisk::Part,
@@ -969,26 +971,26 @@ fn part(
     sector: u64,
     path: &str,
 ) -> Result<Part, Refusal> {
+    // autorewritten
     let name = part_name(disk, p.number);
     if p.device != format!("/dev/{name}") {
         return Err(odd(&format!("{} as {name}", show(p.device.as_bytes()))));
     }
-    let start = given_number(work, &format!("{name}.start"), path, "start_lba", p.start);
+    let at = |key: &str| format!("{path}/{key}");
+    let set = format!("{name}.start");
+    let start = given_number(work, &set, at("start_lba"), p.start);
     if start.is_none() {
-        work.marks
-            .value(format!("{path}/start_lba"), Whence::Log, FDISK);
+        work.marks.value(at("start_lba"), Whence::Log, FDISK);
     }
     let set = format!("{name}.sectors");
-    let sectors = given_number(work, &set, path, "sectors", p.sectors);
+    let sectors = given_number(work, &set, at("sectors"), p.sectors);
     if sectors.is_none() {
         let by = check_size(work.facts, &name, p.sectors, sector)?;
-        work.marks
-            .checked(format!("{path}/sectors"), Whence::Log, FDISK, &by);
+        work.marks.checked(at("sectors"), Whence::Log, FDISK, &by);
     }
-    let kind = kind(work, p, &name, gpt, path)?;
+    let kind = kind(work, p, &name, gpt, at("type"))?;
     if !gpt {
-        work.marks
-            .value(format!("{path}/bootable"), Whence::Log, FDISK);
+        work.marks.value(at("bootable"), Whence::Log, FDISK);
     }
     let uuid = given_uuid(work, &name, gpt, path)?;
     Ok(Part {
@@ -1003,152 +1005,160 @@ fn part(
     })
 }
 
+/// The number that SET gives for PATH, where fdisk has LOG.
+fn given_number(work: &mut Work<'_>, set: &str, path: String, log: u64) -> Option<u64> {
+    let given = work.asked.number(set)?;
+    let log = log.to_string();
+    work.marks
+        .answered(set, path, &given.to_string(), Some((&log, FDISK)));
+    Some(given)
+}
+
 /// `vda2.uuid`: a partition on GPT has one of its own.
+///
+/// # Errors
+///
+/// It is given for one on an MBR.
 pub(super) fn given_uuid(
     work: &mut Work<'_>,
     name: &str,
     gpt: bool,
     path: &str,
 ) -> Result<Option<String>, Refusal> {
+    // autorewritten
     let set = format!("{name}.uuid");
-    let Some(v) = work.asked.get(&set) else {
+    let Some(given) = work.asked.get(&set) else {
         return Ok(None);
     };
     if !gpt {
         let text = format!("--set {set}: partitions have a GUID on GPT only");
         return Err(Refusal::new(super::make::USAGE, text));
     }
-    work.marks.answered(&set, format!("{path}/uuid"), v, None);
-    Ok(Some(v.into()))
-}
-
-fn given_number(work: &mut Work<'_>, set: &str, path: &str, key: &str, backup: u64) -> Option<u64> {
-    let n = work.asked.number(set)?;
-    let backup = backup.to_string();
-    let path = format!("{path}/{key}");
     work.marks
-        .answered(set, path, &n.to_string(), Some((&backup, FDISK)));
-    Some(n)
+        .answered(&set, format!("{path}/uuid"), given, None);
+    Ok(Some(given.into()))
 }
 
-/// fdisk's size against the mountlist's and `/proc/partitions`'.
+/// Which records have fdisk's size of the partition NAME too.
+///
+/// # Errors
+///
+/// The mountlist or `/proc/partitions` has another.
 fn check_size(
     facts: &Facts,
     name: &str,
     sectors: u64,
     sector: u64,
 ) -> Result<Vec<&'static str>, Refusal> {
-    let bytes = sectors.checked_mul(sector);
-    let kib = bytes.ok_or_else(|| odd(&format!("{name} is too big for any disk")))? / 1024;
-    let device = format!("/dev/{name}");
-    let log = format!("{kib} KiB");
-    let no = |other: &str, by: &str| {
+    // autorewritten
+    let Some(bytes) = sectors.checked_mul(sector) else {
+        return Err(odd(&format!("{name} is too big for any disk")));
+    };
+    let kib = bytes / 1024;
+    let differs = |other: &str, by: &str| {
         Err(disagree(
             &format!("the size of {name}"),
-            (&log, "fdisk"),
+            (&format!("{kib} KiB"), "fdisk"),
             (other, by),
             &format!("{name}.sectors"),
         ))
     };
+
+    let device = format!("/dev/{name}");
+    let mut swaps = facts.swaps.here().into_iter().flatten();
+    let swap_in_use = swaps.any(|s| s.path == device);
+    let rows = facts.mountlist.here().into_iter().flatten();
+    // Of a swap that wasn't in use Mindi makes up a size.
+    let rows = rows.filter(|r| r.device == device && (swap_in_use || !r.swap_size()));
     let mut by = Vec::new();
-    for r in facts.mountlist.here().into_iter().flatten() {
+    for r in rows {
         let RowSize::Kib(has) = r.size else { continue };
-        if r.device != device {
-            continue;
-        }
-        if r.swap_size() {
-            // /proc/swaps counts whole pages, and leaves out the one with the
-            // header.  Of a swap that wasn't in use Mindi makes up a size.
-            let mut swaps = facts.swaps.here().into_iter().flatten();
-            if swaps.any(|s| s.path == device) {
-                if (kib / 4 * 4).checked_sub(4) != Some(has) {
-                    return no(
-                        &format!("{has} KiB and the 4 of its header"),
-                        "mountlist.txt",
-                    );
-                }
-                by.push("mountlist");
+        if !r.swap_size() {
+            if has != kib {
+                return differs(&format!("{has} KiB"), "mountlist.txt");
             }
-        } else if has == kib {
-            by.push("mountlist");
-        } else {
-            return no(&format!("{has} KiB"), "mountlist.txt");
+        } else if (kib / 4 * 4).checked_sub(4) != Some(has) {
+            // /proc/swaps counts whole pages, and leaves out the one with the
+            // header.
+            let has = format!("{has} KiB and the 4 of its header");
+            return differs(&has, "mountlist.txt");
         }
+        by = vec!["mountlist"];
     }
-    by.dedup();
-    if let Some(has) = kib_of(facts, name) {
+    match kib_of(facts, name) {
+        Some(has) if has == kib => by.push("/proc/partitions"),
         // The kernel shows an extended partition as 1 KiB.
-        if has == kib {
-            by.push("/proc/partitions");
-        } else if has > 1 {
-            return no(&format!("{has} KiB"), "/proc/partitions");
-        }
+        None | Some(0 | 1) => {}
+        Some(has) => return differs(&format!("{has} KiB"), "/proc/partitions"),
     }
     Ok(by)
 }
 
+/// The type of P, as the layout has it.
 fn kind(
     work: &mut Work<'_>,
     p: &fdisk::Part,
     name: &str,
     gpt: bool,
-    path: &str,
+    path: String,
 ) -> Result<String, Refusal> {
+    // autorewritten
     let set = format!("{name}.type");
-    let path = format!("{path}/type");
     let given = given_kind(work, &set, gpt)?;
-    let recorded = match &p.kind {
+    // On GPT fdisk gives a name, which can be unknown or mean several types.
+    let log = match &p.kind {
         PartKind::Mbr(n) if !gpt => Ok(format!("0x{n:02x}")),
-        PartKind::Gpt(n) if gpt => match parttypes::gpt(n) {
-            TypeGuess::One(g) => Ok(g.to_string()),
-            TypeGuess::Several(all) => Err((n.as_str(), all.first().copied())),
-            TypeGuess::Unknown => Err((n.as_str(), None)),
+        PartKind::Gpt(called) if gpt => match parttypes::gpt(called) {
+            TypeGuess::One(guid) => Ok(guid.to_string()),
+            TypeGuess::Several(all) => Err((called, all.first().copied())),
+            TypeGuess::Unknown => Err((called, None)),
         },
         _ => return Err(odd(&format!("the type of {name}"))),
     };
     if let Some(given) = given {
-        let backup = recorded.as_deref().ok().map(|r| (r, FDISK));
+        let backup = log.as_deref().ok().map(|kind| (kind, FDISK));
         work.marks.answered(&set, path, &given, backup);
         return Ok(given);
     }
-    match recorded {
-        Ok(k) => {
+    let (called, likely) = match log {
+        Ok(kind) => {
             work.marks.value(path, Whence::Log, FDISK);
-            Ok(k)
+            return Ok(kind);
         }
-        Err((n, offer)) => {
-            let device = format!("/dev/{name}");
-            let rows = work.facts.mountlist.here().into_iter().flatten();
-            let known = rows
-                .into_iter()
-                .any(|r| r.device == device)
-                .then_some(LINUX);
-            let why = format!(
-                "the type of {name}, which fdisk calls {:?}",
-                show(n.as_bytes())
-            );
-            work.marks
-                .need(set, why, offer.or(known).map(ToString::to_string));
-            Ok(LINUX.into())
-        }
-    }
+        Err(unclear) => unclear,
+    };
+    let device = format!("/dev/{name}");
+    let mut rows = work.facts.mountlist.here().into_iter().flatten();
+    let in_mountlist = rows.any(|r| r.device == device);
+    let offer = likely.or(in_mountlist.then_some(LINUX));
+    let called = show(called.as_bytes());
+    let why = format!("the type of {name}, which fdisk calls {called:?}");
+    work.marks.need(set, why, offer.map(Into::into));
+    // It does until the answer is there.
+    Ok(LINUX.into())
 }
 
 /// `vda2.type`, held to the table's own form.
+///
+/// # Errors
+///
+/// It is a type of the other kind of table.
 pub(super) fn given_kind(work: &Work<'_>, set: &str, gpt: bool) -> Result<Option<String>, Refusal> {
-    let Some(v) = work.asked.get(set) else {
+    // autorewritten
+    let Some(given) = work.asked.get(set) else {
         return Ok(None);
     };
-    if gpt == v.starts_with("0x") {
-        let what = if gpt {
-            "a GUID"
-        } else {
-            "a number such as 0x83"
-        };
-        let text = format!("--set {set}={v}: on this disk a type is {what}");
-        return Err(Refusal::new(super::make::USAGE, text));
+    let of_gpt = !given.starts_with("0x");
+    if of_gpt == gpt {
+        return Ok(Some(given.into()));
     }
-    Ok(Some(v.into()))
+    let form = if gpt {
+        "a GUID"
+    } else {
+        "a number such as 0x83"
+    };
+    let text = format!("--set {set}={given}: on this disk a type is {form}");
+    Err(Refusal::new(super::make::USAGE, text))
 }
 
 /// The disk GRUB's boot code goes to.

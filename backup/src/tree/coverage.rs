@@ -582,23 +582,26 @@ fn started_from(layout: &Value, partuuid: &str) -> bool {
 /// Why entry L, which names device D, doesn't cover it: its partition holds
 /// something else than setup saw (one that held nothing was formatted; an
 /// MBR's PARTUUIDs are numbers, which move when a partition is deleted), or
-/// the system has come to use it.  None: it is what setup left out.
+/// the system has come to use it. None: it is what setup left out.
 pub fn unlike(l: &LeftOut, d: &Dev) -> Option<String> {
-    let of_partition = match &l.id {
+    // autorewritten
+    let partition = match &l.id {
         LeftOutId::Partuuid(p) => Some((p, None)),
         LeftOutId::Held { partuuid, holds } => Some((partuuid, Some(holds))),
         LeftOutId::Uuid(_) | LeftOutId::Dataset(_) | LeftOutId::Pool { .. } => None,
     };
-    if let Some((p, then)) = of_partition.filter(|(_, then)| d.holds().as_ref() != *then) {
-        let then = then.map_or("nothing bko-holt recognises", String::as_str);
+    if let Some((p, held)) = partition
+        && held != d.holds().as_ref()
+    {
+        let held = held.map_or("nothing bko-holt recognises", String::as_str);
         return Some(format!(
-            "isn't what setup left out as PARTUUID {p}, which held {then}"
+            "isn't what setup left out as PARTUUID {p}, which held {held}"
         ));
     }
-    let seen = l.path.as_deref();
+    let seen_at = l.path.as_deref();
     let why = match (&d.needed, &d.fstab) {
-        (Some(why), _) if !seen.is_some_and(system_mount) => why.clone(),
-        (None, Some(at)) if of_partition.is_some() && seen != Some(at) => {
+        (Some(why), _) if !seen_at.is_some_and(system_mount) => why.clone(),
+        (None, Some(at)) if partition.is_some() && seen_at != Some(at) => {
             format!("fstab has it at {at}")
         }
         _ => return None,
@@ -606,16 +609,18 @@ pub fn unlike(l: &LeftOut, d: &Dev) -> Option<String> {
     Some(format!("was left out by setup, but {why} now"))
 }
 
-/// What setup left out is what it saw (`unlike`): else it would be in no
-/// backup with a line at most.  Refusals go to R, but for a device that has
-/// one, which says what to do.
+/// Refuses, in R, each of DEVS that an entry of SETUP names but that isn't
+/// what setup left out (`unlike`): it would be in no backup, with a line at
+/// most to say so. Not a device that has a refusal already, which says what
+/// to do.
 pub fn changed(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
+    // autorewritten
     for d in devs.iter().filter(|d| !setup.left_out_device(d)) {
-        let what = shown(d);
         let Some(why) = setup.naming(d).find_map(|l| unlike(l, d)) else {
             continue;
         };
-        if !r.list.iter().any(|(_, t)| t.contains(&what)) {
+        let what = shown(d);
+        if !r.list.iter().any(|(_, text)| text.contains(&what)) {
             r.add(
                 "uncovered",
                 format!("{what} {why}: run setup again, to back it up or to leave it out"),
@@ -624,56 +629,71 @@ pub fn changed(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
     }
 }
 
-/// What setup left out of DEVS, by kernel name: the devices it named, and
-/// what is open on them (a LUKS container left out closed, opened since);
-/// firmware RAID, which load can't make, once all there is on it is; not one
-/// that something else needs (a container the system's own LVM group has
-/// since been given), which no restore could do without.
+/// What setup left out of DEVS, by kernel name: the devices it named, what
+/// is open on them (a LUKS container left out closed, opened since), and the
+/// firmware RAID they are in (`with_raid`). Not one that something else needs
+/// (a container the system's own LVM group has since been given): no restore
+/// could do without it.
 pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
+    // autorewritten
     let named = devs.iter().filter(|d| setup.left_out_device(d));
-    let mut out = with_open(devs, named.map(|d| d.name.clone()).collect());
+    let mut out = with_open(devs, kernel_names(named));
     for raid in devs.iter().filter(|d| d.firmware) {
-        let of_it = with_open(devs, raid.on.iter().cloned().collect());
-        let all = with_open(devs, out.union(&of_it).cloned().collect());
-        // (What is open on it is judged by itself.)
-        let stays = |d: &Dev| {
-            d.mounted
-                || d.needed.is_some()
-                || d.fstype.is_some() && d.holders.is_empty()
-                || d.unknown.is_some() && !d.blank && way_out(d, devs).is_ok()
-        };
-        let more = |d: &&Dev| {
-            all.contains(&d.name) && !out.contains(&d.name) && !raid.on.contains(&d.name)
-        };
-        if out.intersection(&of_it).next().is_some() && !devs.iter().filter(more).any(stays) {
-            out = all;
-        }
+        out = with_raid(raid, devs, out);
     }
+    // What one device stays for may need another in turn.
     loop {
-        let stays = |o: &&Dev| !out.contains(&o.name);
-        let needs = |o: &Dev, d: &Dev| {
-            o.on.contains(&d.name) || o.with.contains(&d.name) || device_of(d, o)
-        };
-        let needed: Vec<String> = devs
-            .iter()
-            .filter(|d| out.contains(&d.name) && devs.iter().filter(stays).any(|o| needs(o, d)))
-            .map(|d| d.name.clone())
-            .collect();
+        let staying: Vec<&Dev> = devs.iter().filter(|d| !out.contains(&d.name)).collect();
+        let is_needed = |d: &&Dev| out.contains(&d.name) && staying.iter().any(|o| needs(o, d));
+        let needed = kernel_names(devs.iter().filter(is_needed));
         if needed.is_empty() {
             return out;
         }
-        out.retain(|n| !needed.contains(n));
+        out.retain(|name| !needed.contains(name));
     }
+}
+
+/// OUT, what is left out of DEVS, with all of the firmware RAID array RAID,
+/// which load can't make: once something of it is left out, and nothing that
+/// would go with the rest has to stay.
+fn with_raid(raid: &Dev, devs: &[Dev], out: BTreeSet<String>) -> BTreeSet<String> {
+    // autorewritten
+    let of_raid = with_open(devs, raid.on.iter().cloned().collect());
+    if out.is_disjoint(&of_raid) {
+        return out;
+    }
+    let all = with_open(devs, &out | &of_raid);
+    let goes_too =
+        |d: &Dev| all.contains(&d.name) && !out.contains(&d.name) && !raid.on.contains(&d.name);
+    let has_to_stay = |d: &Dev| {
+        d.mounted
+            || d.needed.is_some()
+            // (What is open on it is judged by itself.)
+            || d.fstype.is_some() && d.holders.is_empty()
+            || d.unknown.is_some() && !d.blank && way_out(d, devs).is_ok()
+    };
+    if devs.iter().any(|d| goes_too(d) && has_to_stay(d)) {
+        out
+    } else {
+        all
+    }
+}
+
+/// Whether O can't do without D: it is open on it, in one pool or LVM group
+/// with it, or has a file system that D is a device of.
+fn needs(o: &Dev, d: &Dev) -> bool {
+    o.on.contains(&d.name) || o.with.contains(&d.name) || device_of(d, o)
+}
+
+fn kernel_names<'a>(devs: impl Iterator<Item = &'a Dev>) -> BTreeSet<String> {
+    devs.map(|d| d.name.clone()).collect()
 }
 
 /// OUT, and of DEVS what is only there while something of it is open.
 pub(super) fn with_open(devs: &[Dev], mut out: BTreeSet<String>) -> BTreeSet<String> {
     loop {
-        let more: Vec<String> = devs
-            .iter()
-            .filter(|d| !out.contains(&d.name) && gone_without(d, &out))
-            .map(|d| d.name.clone())
-            .collect();
+        let gone = |d: &&Dev| !out.contains(&d.name) && gone_without(d, &out);
+        let more = kernel_names(devs.iter().filter(gone));
         if more.is_empty() {
             return out;
         }
@@ -703,27 +723,15 @@ pub struct Out<'a> {
 impl<'a> Out<'a> {
     /// What SETUP left out of LAYOUT, whose devices are DEVS.
     pub fn of(layout: &Value, devs: &'a [Dev], setup: &'a Setup<'a>) -> Self {
+        // autorewritten
         let mut devices = left_out(devs, setup);
-        let on_them = |p: &LabelPool| !p.on.is_empty() && p.on.iter().all(|d| devices.contains(d));
         let mut labels = label_pools(layout);
-        labels.retain(|p| {
-            // (Its device would go with it: `pools` refuses that.)
-            if !on_them(p) && p.taken.is_some() && p.imported.is_none() {
-                return false;
-            }
-            let name = match &p.imported {
-                None if p.namesake => None,
-                n => n.as_ref().or(Some(&p.name)),
-            };
-            on_them(p)
-                || setup.left_out_pool(&p.guid)
-                || name.is_some_and(|n| setup.left_out_dataset(n))
-        });
-        let vdev = |d: &&Dev| {
+        labels.retain(|p| pool_left_out(p, &devices, setup));
+        let vdevs = devs.iter().filter(|d| {
             d.fstype.as_deref() == Some("zfs_member")
                 && labels.iter().any(|p| p.on.contains(&d.name))
-        };
-        devices.extend(devs.iter().filter(vdev).map(|d| d.name.clone()));
+        });
+        devices.extend(kernel_names(vdevs));
         Out {
             devs,
             setup,
@@ -744,35 +752,50 @@ impl<'a> Out<'a> {
         if fstype == Some("zfs") {
             return source.is_some_and(|s| self.dataset(s));
         }
-        device
-            .and_then(|n| self.devs.iter().find(|d| names(d, n)))
-            .is_some_and(|d| self.devices.contains(&d.name))
+        let dev = device.and_then(|h| self.devs.iter().find(|d| names(d, h)));
+        dev.is_some_and(|d| self.devices.contains(&d.name))
     }
 
     /// Whether the system has come to use what is mounted at PATH, of it: at
     /// one of its own mount points, where setup saw nothing it left out.
     pub fn in_use(&self, path: &str) -> bool {
-        let seen = |l: &LeftOut| l.path.as_deref() == Some(path);
-        system_mount(path) && !self.setup.left_out.iter().any(seen)
+        let mut seen_at = self.setup.left_out.iter().map(|l| l.path.as_deref());
+        system_mount(path) && !seen_at.any(|p| p == Some(path))
     }
 
     /// Whether D, of it, is only there while something else of it is open or
     /// imported.
     pub fn gone(&self, d: &Dev) -> bool {
-        let of_pool = |v: &String| self.pools.contains(pool_of(v));
+        let pool = d.volume.as_deref().map(pool_of);
         self.devices.contains(&d.name)
-            && (gone_without(d, &self.devices) || d.volume.as_ref().is_some_and(of_pool))
+            && (gone_without(d, &self.devices) || pool.is_some_and(|p| self.pools.contains(p)))
     }
+}
+
+/// Whether pool P is left out with DEVICES, being on nothing else, or by
+/// SETUP, by its GUID or its name.
+fn pool_left_out(p: &LabelPool, devices: &BTreeSet<String>, setup: &Setup<'_>) -> bool {
+    // autorewritten
+    if !p.on.is_empty() && p.on.iter().all(|d| devices.contains(d)) {
+        return true;
+    }
+    if p.taken.is_some() && p.imported.is_none() {
+        // What its device holds now would go with it: `pools` refuses that.
+        return false;
+    }
+    // (The name of a `namesake` is another pool's now.)
+    let name = match &p.imported {
+        Some(now) => Some(now),
+        None => (!p.namesake).then_some(&p.name),
+    };
+    setup.left_out_pool(&p.guid) || name.is_some_and(|n| setup.left_out_dataset(n))
 }
 
 /// The recorded disks the dump describes, by kernel name.
 pub fn recorded_disks(layout: &Value) -> BTreeSet<String> {
-    layout
-        .arr_at(&["storage", "disks"])
-        .iter()
-        .filter_map(|d| d.get_str("name"))
-        .map(str::to_string)
-        .collect()
+    let disks = layout.arr_at(&["storage", "disks"]).iter();
+    let named = disks.filter_map(|d| d.get_str("name"));
+    named.map(str::to_string).collect()
 }
 
 /// Whether hint device H (`/dev/X`, a link to it, or a kernel name) is D.
@@ -787,113 +810,120 @@ fn same_uuid(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// How a file system is said: `vdb1 (ext4, UUID ..., label "data")`, or
-/// what holds nothing recognised: `vda3 (Microsoft basic data, 300 GiB)`; a
-/// device-mapper device with its `/dev/mapper` name too (`dm-2
-/// (/dev/mapper/vg-data, ext4, ...)`), and a ZFS volume with its own, since
-/// its kernel name says nothing of what it is and changes from boot to boot.
+/// How a device is said: `vdb1 (ext4, UUID ..., label "data")`, or one that
+/// holds nothing recognised: `vda3 (Microsoft basic data, 300 GiB)`.
+///
+/// A device-mapper device or ZFS volume has its link too (`dm-2
+/// (/dev/mapper/vg-data, ext4, ...)`), since its kernel name says nothing of
+/// what it is and changes from boot to boot.
 pub fn shown(d: &Dev) -> String {
-    use std::fmt::Write;
-    let mut s = format!("{} (", d.name);
-    if let Some(m) = d
-        .links
-        .iter()
-        .find(|l| l.starts_with("/dev/mapper/") || l.starts_with("/dev/zvol/"))
-    {
-        let _ = write!(s, "{m}, ");
-    }
+    let telling = |l: &&String| l.starts_with("/dev/mapper/") || l.starts_with("/dev/zvol/");
     let what = d.fstype.as_deref().or(d.unknown.as_deref());
-    s.push_str(what.unwrap_or("?"));
-    if let Some(u) = &d.uuid {
-        let _ = write!(s, ", UUID {u}");
-    }
-    if let Some(l) = &d.label {
-        let _ = write!(s, ", label {l:?}");
-    }
-    s + ")"
+    let mut parts = Vec::new();
+    parts.extend(d.links.iter().find(telling).cloned());
+    parts.push(what.unwrap_or("?").to_string());
+    parts.extend(d.uuid.as_ref().map(|u| format!("UUID {u}")));
+    parts.extend(d.label.as_ref().map(|l| format!("label {l:?}")));
+    format!("{} ({})", d.name, parts.join(", "))
 }
 
 /// Whether A and B are two devices of one btrfs or bcachefs: the same type
 /// and file system UUID, more than one device in it, and each its own
-/// device in it.  A copy of a device (dd, an LVM snapshot, a mirrored ESP)
+/// device in it. A copy of a device (dd, an LVM snapshot, a mirrored ESP)
 /// has the UUID and isn't another device of the file system.
 fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
-    let multi = matches!(a.fstype.as_deref(), Some("btrfs" | "bcachefs"));
-    multi
+    let uuids = a.uuid.as_ref().zip(b.uuid.as_ref());
+    let members = a.member.as_ref().zip(b.member.as_ref());
+    a.name != b.name
+        && matches!(a.fstype.as_deref(), Some("btrfs" | "bcachefs"))
         && a.fstype == b.fstype
-        && a.name != b.name
-        && matches!((&a.uuid, &b.uuid), (Some(x), Some(y)) if same_uuid(x, y))
+        && uuids.is_some_and(|(a, b)| same_uuid(a, b))
         && a.members.is_some_and(|n| n > 1)
-        && matches!((&a.member, &b.member), (Some(x), Some(y)) if x != y)
+        && members.is_some_and(|(a, b)| a != b)
 }
 
 /// Whether D is another device of the file system on O: `same_fs_other_device`,
-/// or a seed device that O's btrfs is built on.  That one hasn't all its files
+/// or a seed device that O's btrfs is built on. That one hasn't all its files
 /// without D; D's own, from before, is there without O.
 fn device_of(d: &Dev, o: &Dev) -> bool {
-    let built = |u: &String| d.seed_of.iter().any(|s| same_uuid(s, u));
+    let built_on_d = |u: &String| d.seed_of.iter().any(|s| same_uuid(s, u));
     same_fs_other_device(d, o)
-        || o.fstype.as_deref() == Some("btrfs") && o.uuid.as_ref().is_some_and(built)
+        || o.fstype.as_deref() == Some("btrfs") && o.uuid.as_ref().is_some_and(built_on_d)
 }
 
 /// Whether D is a disk of firmware RAID.
 pub(super) fn raid_member(d: &str, devs: &[Dev]) -> bool {
-    devs.iter()
-        .any(|r| r.firmware && r.on.iter().any(|o| o == d))
+    let mut raids = devs.iter().filter(|r| r.firmware);
+    raids.any(|r| r.on.iter().any(|o| o == d))
 }
 
-/// The entry setup leaves out what D holds by: its UUID; its partition's
-/// PARTUUID when it has none, or when a device that wouldn't be left out
-/// with it has the same one (a copy; a member of an array that runs, but
-/// for firmware RAID's: a mirror's hold what is on it).
+/// Why setup can't leave out what has no name (`way_out`).
+const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
+
+/// The entry setup leaves out what D holds by: its UUID (`own_uuid`), else
+/// its partition's PARTUUID (`own_partition`).
 ///
 /// # Errors
 ///
 /// Why setup can't leave it out: the system needs it, or it has no name of
 /// its own that lasts.
 pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
-    let same = |o: &Dev| o.name == d.name || device_of(d, o);
-    if let Some(why) = devs
-        .iter()
-        .filter(|o| same(o))
-        .find_map(|o| o.needed.as_ref())
-    {
-        return Err(why.clone());
+    // autorewritten
+    let mut of_its_fs = devs.iter().filter(|o| is_or_shares_fs(d, o));
+    if let Some(why) = of_its_fs.find_map(|o| o.needed.clone()) {
+        return Err(why);
     }
-    let with = |o: &Dev| {
-        same(o)
-            || (d.fstype.as_deref() == Some("linux_raid_member")
-                && o.fstype == d.fstype
-                && o.holders.is_empty())
-            || devs.iter().filter(|r| r.firmware).any(|r| {
-                let of_it = |x: &Dev| x.name == r.name || r.on.contains(&x.name);
-                of_it(o) && of_it(d)
-            })
-    };
-    let own = |id: fn(&Dev) -> Option<&String>, with: &dyn Fn(&Dev) -> bool| {
-        id(d)
-            .filter(|u| {
-                devs.iter()
-                    .all(|o| with(o) || !id(o).is_some_and(|x| same_uuid(x, u)))
-            })
-            .cloned()
-    };
-    let partition = |partuuid| match d.holds() {
-        Some(holds) => LeftOutId::Held { partuuid, holds },
-        None => LeftOutId::Partuuid(partuuid),
-    };
-    own(|x| x.uuid.as_ref(), &with)
+    let id = own_uuid(d, devs)
         .map(LeftOutId::Uuid)
-        .or_else(|| own(|x| x.partuuid.as_ref(), &|o| o.name == d.name).map(partition))
-        .map(|id| LeftOut {
-            id,
-            path: d.fstab.as_ref().or(d.mounted_at.first()).cloned(),
-        })
-        .ok_or_else(|| NO_NAME.to_string())
+        .or_else(|| own_partition(d, devs))
+        .ok_or(NO_NAME)?;
+    let path = d.fstab.as_ref().or(d.mounted_at.first()).cloned();
+    Ok(LeftOut { id, path })
 }
 
-/// Why setup can't leave out what has no name (`way_out`).
-const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
+/// D's UUID, unless a device that wouldn't be left out with it has the same
+/// one (a copy).
+fn own_uuid(d: &Dev, devs: &[Dev]) -> Option<String> {
+    let uuid = d.uuid.as_ref()?;
+    let has_it = |o: &Dev| o.uuid.as_ref().is_some_and(|u| same_uuid(u, uuid));
+    let copied = devs.iter().any(|o| has_it(o) && !goes_with(d, o, devs));
+    (!copied).then(|| uuid.clone())
+}
+
+/// D's partition with what it holds, by its PARTUUID, unless another device
+/// has the same one.
+fn own_partition(d: &Dev, devs: &[Dev]) -> Option<LeftOutId> {
+    // autorewritten
+    let partuuid = d.partuuid.clone()?;
+    let has_it = |o: &Dev| o.partuuid.as_ref().is_some_and(|p| same_uuid(p, &partuuid));
+    if devs.iter().any(|o| o.name != d.name && has_it(o)) {
+        return None;
+    }
+    Some(match d.holds() {
+        Some(holds) => LeftOutId::Held { partuuid, holds },
+        None => LeftOutId::Partuuid(partuuid),
+    })
+}
+
+/// Whether O goes with D when setup leaves out the UUID both have: it is of
+/// the same file system; or both are md members, and O's array doesn't run
+/// (a running mirror's hold what is on it); or both are of one firmware RAID,
+/// whose mirrored disks have what is on it too.
+fn goes_with(d: &Dev, o: &Dev, devs: &[Dev]) -> bool {
+    let idle_md = d.fstype.as_deref() == Some("linux_raid_member")
+        && o.fstype == d.fstype
+        && o.holders.is_empty();
+    let one_raid = |r: &Dev| {
+        let of_it = |x: &Dev| x.name == r.name || r.on.contains(&x.name);
+        r.firmware && of_it(o) && of_it(d)
+    };
+    is_or_shares_fs(d, o) || idle_md || devs.iter().any(one_raid)
+}
+
+/// Whether O is D, or D is another device of the file system on it.
+fn is_or_shares_fs(d: &Dev, o: &Dev) -> bool {
+    o.name == d.name || device_of(d, o)
+}
 
 /// The containers coverage judges when nothing is open on them: what is
 /// in one is in no backup unless it is opened (a LUKS volume, an md

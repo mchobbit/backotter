@@ -481,7 +481,12 @@ pub(crate) mod testing {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
+    /// Set for the copy of a test that `as_root` runs: the directory to use.
     const INSIDE: &str = "BKO_MONDO_TEST_INSIDE";
+
+    fn given_dir() -> Option<PathBuf> {
+        std::env::var_os(INSIDE).map(PathBuf::from)
+    }
 
     /// A directory that goes when the test ends.  The copy of a test that
     /// has mounts of its own never deletes: it uses the first one's
@@ -490,19 +495,19 @@ pub(crate) mod testing {
 
     impl Tmp {
         pub(crate) fn new(name: &str) -> Self {
-            if let Some(p) = std::env::var_os(INSIDE) {
-                return Self(p.into());
+            if let Some(dir) = given_dir() {
+                return Self(dir);
             }
-            let dir = format!("bko-mondo-{name}-{}", std::process::id());
-            let p = std::env::temp_dir().join(dir);
-            std::fs::create_dir(&p).unwrap();
-            Self(p)
+            let name = format!("bko-mondo-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
         }
     }
 
     impl Drop for Tmp {
         fn drop(&mut self) {
-            if std::env::var_os(INSIDE).is_none() {
+            if given_dir().is_none() {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
@@ -519,37 +524,37 @@ pub(crate) mod testing {
     /// Without root, a user namespace gives it: foreign owners, ACLs and
     /// capabilities work there, device nodes and `trusted.*` don't.
     pub(crate) fn as_root(test: &str) -> Option<Tmp> {
-        if std::env::var_os(INSIDE).is_some() {
-            return Some(Tmp::new(""));
+        // autorewritten
+        if let Some(dir) = given_dir() {
+            return Some(Tmp(dir));
         }
         let ns: &[&str] = if crate::sys::is_root() {
             &["-m"]
         } else {
             &["-Urm", "--map-auto"]
         };
-        let probe = Command::new("unshare")
-            .args(ns)
-            .arg("true")
-            .stderr(Stdio::null())
-            .status();
+        let unshare = || {
+            let mut command = Command::new("unshare");
+            command.args(ns);
+            command
+        };
+        let probe = unshare().arg("true").stderr(Stdio::null()).status();
         if !probe.is_ok_and(|s| s.success()) {
             eprintln!("skipped: `unshare {}` doesn't work here", ns.join(" "));
             return None;
         }
         let tmp = Tmp::new(&test.replace("::", "-"));
-        let out = Command::new("unshare")
-            .args(ns)
+        let copy = unshare()
             .arg(std::env::current_exe().unwrap())
             .args([test, "--exact", "--nocapture", "--test-threads=1"])
             .env(INSIDE, &tmp.0)
             .output()
             .unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            out.status.success() && text.contains("1 passed"),
-            "{text}{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = String::from_utf8_lossy(&copy.stdout);
+        let err = String::from_utf8_lossy(&copy.stderr);
+        // A name that no test has would succeed too.
+        let passed = copy.status.success() && out.contains("1 passed");
+        assert!(passed, "{out}{err}");
         None
     }
 
@@ -569,204 +574,658 @@ pub(crate) mod testing {
 
     /// An empty target on a tmpfs, for the inside of `as_root`.
     pub(crate) fn target(t: &Tmp) -> Target {
-        mount_tmpfs(&t.0.join("t"), "size=16m,mode=755");
-        Target::open(&t.0.join("t"), &[]).unwrap()
+        let top = t.0.join("t");
+        mount_tmpfs(&top, "size=16m,mode=755");
+        Target::open(&top, &[]).unwrap()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{as_root, mount_tmpfs, rel, run};
+    use super::testing::{Tmp, as_root, mount_tmpfs, rel, run};
     use super::*;
+    use std::ffi::OsStr;
+    use std::fs::{
+        create_dir, create_dir_all, read_dir, read_link, remove_dir, remove_file, write,
+    };
     use std::os::unix::fs::symlink;
+    use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    const TABLE: &[u8] = b"\
-22 1 259:6 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p6 rw,errors=remount-ro\n\
-30 22 0:26 / /run rw,nosuid - tmpfs tmpfs rw\n\
-90 22 8:1 / /mnt/t rw - ext4 /dev/sda1 rw\n\
-91 90 8:2 / /mnt/t/boot rw master:7 propagate_from:2 - ext4 /dev/sda2 rw\n\
-92 22 8:3 / /mnt/t\\040x rw - ext4 /dev/sda3 ro,relatime\n\
-93 22 0:40 /@a\\040b/c /mnt/u rw - btrfs /dev/sda4 rw,subvolid=257,subvol=/@a\\040b/c\n\
-short line\n";
-
-    #[test]
-    fn mountinfo_is_read_with_its_escapes_and_optional_fields() {
-        let t = parse_mounts(TABLE);
-        assert_eq!(t.len(), 6);
-        let row = |i: usize| (t[i].at.as_slice(), t[i].read_only);
-        assert_eq!(row(3), (&b"/mnt/t/boot"[..], false));
-        assert_eq!(row(4), (&b"/mnt/t x"[..], true));
-        assert_eq!((t[3].id, &t[3].dev[..]), (91, &b"8:2"[..]));
-        assert_eq!(
-            (&t[3].root[..], &t[5].root[..]),
-            (&b"/"[..], &b"/@a b/c"[..])
-        );
-        assert_eq!(unescape(b"a\\134b\\0\\777"), b"a\\b\\0\\777");
-    }
-
-    #[test]
-    fn a_target_that_is_not_a_clean_mounted_tree_is_refused() {
-        let t = parse_mounts(TABLE);
-        let check = |t: &[Row], at: &str| check_mounts(t, at.as_bytes());
-        check(&t, "/mnt/t").unwrap();
-        let not_mounted = check(&t, "/mnt/t/etc").unwrap_err();
-        assert!(not_mounted.contains("nothing is mounted"), "{not_mounted}");
-        assert!(check(&t, "/mnt/t x").unwrap_err().contains("read-only"));
-        for (dev, fstype, want) in [
-            (&b"0:5"[..], "devtmpfs", "devtmpfs"),
-            (b"0:21", "proc", "proc"),
-            (b"259:6", "ext4", "also mounted at /,"),
-            // Not only the places every system has.
-            (b"0:26", "tmpfs", "also mounted at /run,"),
-        ] {
-            let mut t = t.clone();
-            t.push(Row {
-                id: 99,
-                dev: dev.to_vec(),
-                root: b"/".to_vec(),
-                at: b"/mnt/t/x".to_vec(),
-                read_only: false,
-                fstype: fstype.into(),
-            });
-            let e = check(&t, "/mnt/t").unwrap_err();
-            assert!(e.contains(want), "{e}");
+    /// DIR as a target of one file system, with no look at what is there: it
+    /// takes no root and no mount.
+    fn unchecked(dir: &Path) -> Target {
+        Target {
+            path: dir.into(),
+            root: Rc::new(File::open(dir).unwrap()),
+            mounts: vec![mount("/")],
+            last: None,
         }
     }
 
+    /// A mount for `Target::mounts`.  `/proc` stands in for its directory:
+    /// syncing a real disk can be slow.
+    fn mount(at: &str) -> Mount {
+        // autorewritten
+        Mount {
+            at: rel(at),
+            dev: b"8:1".to_vec(),
+            root: b"/".to_vec(),
+            fstype: "ext4".into(),
+            dir: File::open("/proc").unwrap(),
+            fat: false,
+            noted: false,
+        }
+    }
+
+    // Opening.
+
     #[test]
-    fn without_root_nothing_is_opened() {
+    fn without_root_nothing_is_looked_at() {
         if sys::is_root() {
             eprintln!("skipped: this is root");
             return;
         }
-        let e = Target::open(Path::new("/tmp"), &[]).unwrap_err();
-        assert_eq!(e.code, "not_root");
+        let e = Target::open(Path::new("/no/such"), &[]).unwrap_err();
+        let want = Refusal::new("not_root", "only root can restore owners and modes");
+        assert_eq!(e, want);
+    }
+
+    /// Why TOP is refused.
+    fn why(top: &Path, media: &[PathBuf]) -> String {
+        let e = Target::open(top, media).unwrap_err();
+        assert_eq!(e.code, "target");
+        e.text
+    }
+
+    fn bind(from: &Path, to: &Path) {
+        let [from, to] = [from, to].map(|p| p.to_str().unwrap());
+        run("mount", &["--bind", from, to]);
+    }
+
+    fn umount(at: &Path) {
+        run("umount", &[at.to_str().unwrap()]);
+    }
+
+    #[test]
+    fn an_opened_target_knows_its_mounts() {
+        // autorewritten
+        let Some(t) = as_root("target::tests::an_opened_target_knows_its_mounts") else {
+            return;
+        };
+        let top = testing::target(&t).path;
+        let [sub, boot] = ["sub", "boot"].map(|name| top.join(name));
+        create_dir(&sub).unwrap();
+        create_dir(&boot).unwrap();
+        // Of two at one place the upper one counts.
+        run("mount", &["-t", "ramfs", "ramfs", boot.to_str().unwrap()]);
+        bind(&sub, &boot);
+        mount_tmpfs(&top.join("home"), "size=4m");
+        symlink("t", t.0.join("link")).unwrap();
+
+        let target = Target::open(&t.0.join("link"), &[]).unwrap();
+        assert_eq!(target.path, t.0.canonicalize().unwrap().join("t"));
+        let own = &target.mounts[0].dev;
+        let known: Vec<_> = target
+            .mounts
+            .iter()
+            .map(|m| (m.at.show(), &m.root[..], &m.fstype[..], m.dev == *own))
+            .collect();
+        let want = [
+            ("/".into(), &b"/"[..], "tmpfs", true),
+            ("/boot".into(), b"/sub", "tmpfs", true),
+            ("/home".into(), b"/", "tmpfs", false),
+        ];
+        assert_eq!(known, want);
+        assert!(target.mounts.iter().all(|m| !m.fat && !m.noted));
+        // Opened to be synced, which an `O_PATH` descriptor can't be.
+        target.sync().unwrap();
     }
 
     #[test]
     fn the_refusals_on_real_mounts() {
+        // autorewritten
         let Some(t) = as_root("target::tests::the_refusals_on_real_mounts") else {
             return;
         };
-        let top = t.0.join("t");
-        let why = |media: &[PathBuf]| Target::open(&top, media).unwrap_err().text;
-        std::fs::create_dir(&top).unwrap();
-        assert!(why(&[]).contains("nothing is mounted"));
-        let e = Target::open(Path::new("/"), &[]).unwrap_err();
-        assert!(e.text.contains("own root"), "{}", e.text);
+        let dir = t.0.canonicalize().unwrap();
+        let [top, link, other] = ["t", "link", "other"].map(|name| dir.join(name));
+        let own_root = "the target is the running system's own root";
+        assert_eq!(why(Path::new("/proc/.."), &[]), own_root);
+        // The target is named as it was given.
+        symlink("t", &link).unwrap();
+        let shown = link.display();
+        let missing = format!("the target {shown}: No such file or directory (os error 2)");
+        assert_eq!(why(&link, &[]), missing);
+        create_dir(&top).unwrap();
+        assert!(why(&link, &[]).starts_with("nothing is mounted at "));
 
+        // The first medium inside, whether it's there or not, by its real place.
+        for (medium, real) in [("t", "t"), ("t/no", "t/no"), ("link", "t")] {
+            let media = [dir.clone(), dir.join(medium), top.join("last")];
+            let real = dir.join(real);
+            let want = format!("the medium {} is inside the target {shown}", real.display());
+            assert_eq!(why(&link, &media), want);
+        }
         mount_tmpfs(&top, "size=4m");
-        std::fs::create_dir(top.join("lost+found")).unwrap();
-        mount_tmpfs(&top.join("boot"), "size=4m");
-        std::fs::create_dir(top.join("boot/efi")).unwrap();
-        let ok = Target::open(&top, &[]).unwrap();
-        assert_eq!(ok.mounts.len(), 2);
-        assert!(ok.is_mount(&rel("boot")) && !ok.is_mount(&rel("boot/efi")));
-        assert_eq!(ok.mount_of(&rel("boot/vmlinuz")), 1);
-        assert_eq!(ok.mount_of(&rel("bootx")), 0);
-        ok.sync().unwrap();
-        drop(ok);
-
-        std::fs::create_dir(top.join("m")).unwrap();
-        assert!(why(&[top.join("m")]).contains("inside the target"));
-        std::fs::write(top.join("boot/efi/f"), b"x").unwrap();
-        assert!(why(&[]).contains("/boot/efi/f"));
-        std::fs::remove_file(top.join("boot/efi/f")).unwrap();
-        symlink("x", top.join("m/l")).unwrap();
-        assert!(why(&[]).contains("/m/l"));
-        std::fs::remove_file(top.join("m/l")).unwrap();
-
-        // A program that runs from the tree; one that only stands in it is
-        // no reason.
-        std::fs::copy("/bin/sleep", top.join("sleep")).unwrap();
-        let started = |c: &mut std::process::Command| c.arg("30").spawn().unwrap();
-        let mut child = started(&mut std::process::Command::new(top.join("sleep")));
-        // The kernel wakes the starter a moment before /proc/PID/exe names
-        // the new program, so the first look can come too early.
-        let begun = Instant::now();
-        let e = loop {
-            let e = Target::open(&top, &[]).map_or_else(|e| e.text, |_| "opened".into());
-            if e.contains("the program of process") || begun.elapsed() > Duration::from_secs(10) {
-                break e;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        child.kill().unwrap();
-        child.wait().unwrap();
-        std::fs::remove_file(top.join("sleep")).unwrap();
-        assert!(e.contains("the program of process"), "{e}");
-        let mut child = started(std::process::Command::new("sleep").current_dir(&top));
-        let r = Target::open(&top, &[]);
-        child.kill().unwrap();
-        child.wait().unwrap();
-        r.unwrap();
+        Target::open(&top, &[dir.clone(), dir.join("tx")]).unwrap();
 
         let boot = top.join("boot");
+        mount_tmpfs(&boot, "size=4m");
+        write(boot.join("f"), "").unwrap();
+        assert_eq!(why(&top, &[]), "the target isn't empty: it has /boot/f");
         run("mount", &["-o", "remount,ro", boot.to_str().unwrap()]);
-        assert!(why(&[]).contains("read-only"));
-        run("umount", &[boot.to_str().unwrap()]);
+        let read_only = format!("{} is mounted read-only", boot.display());
+        assert_eq!(why(&top, &[]), read_only);
+        umount(&boot);
 
-        // Another file system's directory, wherever it is mounted.
-        let bind = |from: &Path, to: &Path| {
-            run(
-                "mount",
-                &["--bind", from.to_str().unwrap(), to.to_str().unwrap()],
-            );
-        };
-        let other = t.0.join("other");
+        // Only a directory of another file system, but its own all the same.
         mount_tmpfs(&other, "size=4m");
-        std::fs::create_dir(other.join("empty")).unwrap();
+        create_dir(other.join("empty")).unwrap();
         bind(&other.join("empty"), &boot);
-        let e = why(&[]);
-        assert!(e.contains("also mounted at") && e.contains("/other"), "{e}");
-        run("umount", &[boot.to_str().unwrap()]);
+        let shared = format!("is also mounted at {}, outside it", other.display());
+        assert!(why(&top, &[]).ends_with(&shared));
+        umount(&boot);
         Target::open(&top, &[]).unwrap();
     }
 
     #[test]
-    fn a_mount_that_another_one_hides_is_not_the_target() {
-        let name = "target::tests::a_mount_that_another_one_hides_is_not_the_target";
-        let Some(t) = as_root(name) else {
-            return;
-        };
-        let up = t.0.join("up");
-        let top = up.join("t");
-        mount_tmpfs(&top, "size=4m");
-        // Two at one place: the upper one counts, with its own kind.
-        mount_tmpfs(&top, "size=4m");
-        mount_tmpfs(&top.join("a/b"), "size=4m");
-        assert_eq!(Target::open(&top, &[]).unwrap().mounts.len(), 2);
-        // One below the target, hidden.
-        mount_tmpfs(&top.join("a"), "size=4m");
-        std::fs::create_dir(top.join("a/b")).unwrap();
-        let e = Target::open(&top, &[]).unwrap_err().text;
-        assert!(e.contains("/t/a/b") && e.contains("hidden"), "{e}");
-        run("umount", &[top.join("a").to_str().unwrap()]);
-        // The target itself, by one above it: its row is still in the table,
-        // and the path leads to a directory of `up`'s file system.
-        mount_tmpfs(&up, "size=4m");
-        std::fs::create_dir(&top).unwrap();
-        let e = Target::open(&top, &[]).unwrap_err().text;
-        assert!(e.contains("hidden"), "{e}");
+    fn an_empty_target_has_directories_only() {
+        // autorewritten
+        let t = Tmp::new("target-empty");
+        create_dir_all(t.0.join("boot/efi")).unwrap();
+        create_dir(t.0.join("lost+found")).unwrap();
+        let target = unchecked(&t.0);
+        target.check_empty().unwrap();
+        for file in ["f", "boot/efi/f", "lost+found/#12"] {
+            let place = t.0.join(file);
+            let want = format!("the target isn't empty: it has /{file}");
+            write(&place, "").unwrap();
+            assert_eq!(target.check_empty().unwrap_err(), want);
+            remove_file(&place).unwrap();
+            // To a directory, but not one.
+            symlink("/", &place).unwrap();
+            assert_eq!(target.check_empty().unwrap_err(), want);
+            remove_file(&place).unwrap();
+        }
     }
 
     #[test]
-    fn a_file_of_the_restored_system_is_read_from_the_target_only() {
-        let name = "target::tests::a_file_of_the_restored_system_is_read_from_the_target_only";
-        let Some(t) = as_root(name) else {
+    fn the_directory_listed_last_is_looked_into_first_and_to_its_end() {
+        // autorewritten
+        let t = Tmp::new("target-order");
+        create_dir(t.0.join("a")).unwrap();
+        create_dir(t.0.join("b")).unwrap();
+        let listed = read_dir(&t.0).unwrap().map(|entry| entry.unwrap().path());
+        let [first, last] = &listed.collect::<Vec<_>>()[..] else {
+            panic!("not two directories");
+        };
+        write(first.join("f"), "").unwrap();
+        create_dir(last.join("sub")).unwrap();
+        write(last.join("sub/f"), "").unwrap();
+        let place = last.strip_prefix(&t.0).unwrap().display();
+        let want = format!("the target isn't empty: it has /{place}/sub/f");
+        assert_eq!(unchecked(&t.0).check_empty().unwrap_err(), want);
+    }
+
+    #[test]
+    fn a_target_full_of_directories_is_not_empty() {
+        // autorewritten
+        // As root for the tmpfs: a disk takes seconds for so many.
+        let Some(t) = as_root("target::tests::a_target_full_of_directories_is_not_empty") else {
             return;
         };
-        let mut target = testing::target(&t);
-        let top = target.path.clone();
-        std::fs::create_dir(top.join("etc")).unwrap();
-        std::fs::write(top.join("etc/passwd"), b"12345").unwrap();
-        symlink("/etc/passwd", top.join("etc/group")).unwrap();
-        let passwd = target.read(&rel("etc/passwd"), 5).unwrap();
-        assert_eq!(passwd.unwrap(), b"12345");
-        assert!(target.read(&rel("etc/passwd"), 4).is_err());
-        assert!(target.read(&rel("etc/group"), 99).is_err());
-        assert!(target.read(&rel("etc/no"), 9).unwrap().is_none());
-        assert!(target.read(&rel("no/no"), 9).unwrap().is_none());
+        let target = testing::target(&t);
+        // The target itself is one of them.
+        for n in 1..DIRS_MAX {
+            create_dir(target.path.join(n.to_string())).unwrap();
+        }
+        target.check_empty().unwrap();
+        create_dir(target.path.join("one more")).unwrap();
+        let want = "the target isn't empty: it is full of directories";
+        assert_eq!(target.check_empty().unwrap_err(), want);
+    }
+
+    // The ways in.
+
+    #[test]
+    fn parent_gives_the_directory_and_the_name() {
+        // autorewritten
+        let t = Tmp::new("target-parent");
+        create_dir_all(t.0.join("a/b")).unwrap();
+        create_dir(t.0.join("c")).unwrap();
+        let top = t.0.canonicalize().unwrap();
+        let mut target = unchecked(&t.0);
+        // None is in the directory that is kept from the one before.
+        for (path, parent, name) in [
+            ("/", "", ""),
+            ("a", "", "a"),
+            ("a/f", "a", "f"),
+            ("a/b/f", "a/b", "f"),
+            ("a/x", "a", "x"),
+            ("c/f", "c", "f"),
+        ] {
+            let path = rel(path);
+            let (dir, got) = target.parent(&path).unwrap();
+            let place = read_link(format!("/proc/self/fd/{}", dir.as_raw_fd())).unwrap();
+            assert_eq!(place, top.join(parent));
+            assert_eq!(got, name.as_bytes());
+            assert_eq!(Rc::ptr_eq(&dir, target.root()), parent.is_empty());
+        }
+    }
+
+    #[test]
+    fn parent_keeps_the_last_directory_until_told_to_forget_it() {
+        // autorewritten
+        let t = Tmp::new("target-kept");
+        create_dir(t.0.join("a")).unwrap();
+        let mut target = unchecked(&t.0);
+        let mut dir_of = |path: &str| target.parent(&rel(path)).map(|(dir, _)| dir);
+        let kept = dir_of("a/f").unwrap();
+        remove_dir(t.0.join("a")).unwrap();
+        // Neither the root nor one that can't be opened takes its place.
+        dir_of("/").unwrap();
+        dir_of("f").unwrap();
+        dir_of("no/f").unwrap_err();
+        assert!(Rc::ptr_eq(&dir_of("a/f").unwrap(), &kept));
+        target.forget();
+        let gone = target.parent(&rel("a/f")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn a_path_is_on_the_deepest_mount_above_it() {
+        // autorewritten
+        let mut target = unchecked(Path::new("/proc"));
+        let more = ["boot/efi", "boot", "home", "home"].map(mount);
+        target.mounts.extend(more);
+        for (path, index, is_mount) in [
+            ("/", 0, true),
+            ("etc/fstab", 0, false),
+            ("bootx", 0, false),
+            ("boot", 2, true),
+            ("boot/vmlinuz", 2, false),
+            ("boot/efi", 1, true),
+            ("boot/efi/x", 1, false),
+            // Of two at one place, the later one.
+            ("home/x", 4, false),
+        ] {
+            assert_eq!(target.mount_of(&rel(path)), index, "{path}");
+            assert_eq!(target.is_mount(&rel(path)), is_mount, "{path}");
+        }
+        target.mounts.clear();
+        assert_eq!(target.mount_of(&rel("etc")), 0);
+    }
+
+    #[test]
+    fn a_file_is_read_up_to_its_limit_and_from_the_target_only() {
+        // autorewritten
+        let t = Tmp::new("target-read");
+        create_dir(t.0.join("etc")).unwrap();
+        write(t.0.join("etc/passwd"), "12345").unwrap();
+        write(t.0.join("etc/empty"), "").unwrap();
+        symlink("/etc/passwd", t.0.join("etc/link")).unwrap();
+        symlink("/etc", t.0.join("out")).unwrap();
+        let mut target = unchecked(&t.0);
+        let mut read = |path: &str, max| target.read(&rel(path), max);
+
+        for max in [5, 6, u64::MAX] {
+            assert_eq!(read("etc/passwd", max).unwrap().unwrap(), b"12345");
+        }
+        assert_eq!(read("etc/empty", 0).unwrap().unwrap(), b"");
+        let too_long = read("etc/passwd", 4).unwrap_err();
+        assert_eq!(too_long.to_string(), "over 4 bytes long");
+        for missing in ["etc/no", "no/no"] {
+            assert!(read(missing, 9).unwrap().is_none(), "{missing}");
+        }
+        for not_a_file in ["etc/link", "out/passwd", "etc", "/", "etc/passwd/x"] {
+            assert!(read(not_a_file, u64::MAX).is_err(), "{not_a_file}");
+        }
+    }
+
+    #[test]
+    fn sync_names_each_file_system_that_failed() {
+        // autorewritten
+        let proc = Path::new("/proc");
+        let mut target = unchecked(proc);
+        target.sync().unwrap();
+        // The kernel doesn't sync an `O_PATH` descriptor.
+        let unsyncable = |at: &str| Mount {
+            dir: sys::open_top(proc).unwrap(),
+            ..mount(at)
+        };
+        let more = [unsyncable("boot"), mount("home"), unsyncable("srv")];
+        target.mounts.extend(more);
+        let bad = "Bad file descriptor (os error 9)";
+        let want = ["/boot", "/srv"].map(|at| format!("the file system at {at}: {bad}"));
+        assert_eq!(target.sync().unwrap_err(), want);
+    }
+
+    #[test]
+    fn below_goes_by_whole_components() {
+        // autorewritten
+        for (base, path, want) in [
+            ("/mnt/t", "/mnt/t", Some("")),
+            ("/mnt/t", "/mnt/t/a/b", Some("a/b")),
+            ("/mnt/t", "/mnt/tx", None),
+            ("/mnt/t", "/mnt", None),
+            ("/mnt/t", "/", None),
+            ("a", "a/b", Some("b")),
+            // The root, as the running system and as a `RelPath` has it.
+            ("/", "/", Some("")),
+            ("/", "/a/b", Some("a/b")),
+            ("", "", Some("")),
+            ("", "a/b", Some("a/b")),
+        ] {
+            let got = below(base.as_bytes(), path.as_bytes());
+            assert_eq!(got, want.map(str::as_bytes), "{path} below {base}");
+        }
+    }
+
+    // The mount table.
+
+    fn row(dev: &str, at: &str, fstype: &str) -> Row {
+        Row {
+            id: 1,
+            dev: dev.into(),
+            root: b"/".to_vec(),
+            at: at.into(),
+            read_only: false,
+            fstype: fstype.into(),
+        }
+    }
+
+    fn read_only(row: Row) -> Row {
+        Row {
+            read_only: true,
+            ..row
+        }
+    }
+
+    #[test]
+    fn a_mountinfo_line_gives_its_row() {
+        // autorewritten
+        let table = b"\
+22 1 259:6 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p6 rw,errors=remount-ro\n\
+91 90 8:2 / /mnt/t/boot rw master:7 propagate_from:2 - vfat /dev/sda2 rw,rootcontext=x\n\
+92 22 8:3 / /mnt/t\\040x rw,nosuid - ext4 /dev/sda3 noatime,ro\n\
+94 22 8:4 / /mnt/ro ro,nosuid - ext4 /dev/sda4 rw\n\
+93 22 0:40 /@a\\040b/c /mnt/u rw - btrfs /dev/sda5 rw,subvol=/@a\\040b/c\n";
+        let numbered = |id, row| Row { id, ..row };
+        let want = [
+            numbered(22, row("259:6", "/", "ext4")),
+            numbered(91, row("8:2", "/mnt/t/boot", "vfat")),
+            numbered(92, read_only(row("8:3", "/mnt/t x", "ext4"))),
+            numbered(94, read_only(row("8:4", "/mnt/ro", "ext4"))),
+            Row {
+                root: b"/@a b/c".to_vec(),
+                ..numbered(93, row("0:40", "/mnt/u", "btrfs"))
+            },
+        ];
+        assert_eq!(parse_mounts(table), want);
+    }
+
+    #[test]
+    fn a_damaged_mountinfo_line_is_skipped_alone() {
+        // autorewritten
+        for damaged in [
+            "",
+            "short line",
+            "x 0 8:1 / /a rw - ext4 /dev/sda1 rw",
+            "\u{e9} 0 8:1 / /a rw - ext4 /dev/sda1 rw",
+            "1 0 8:1 / /a rw shared:1 ext4 /dev/sda1 rw",
+            "1 0 8:1 / /a rw -",
+        ] {
+            let table = format!("{damaged}\n1 0 8:2 / /b rw - ext4 /dev/sda2 rw");
+            let rows = parse_mounts(table.as_bytes());
+            assert_eq!(rows, [row("8:2", "/b", "ext4")], "{damaged}");
+        }
+        // Nothing past the type has to be there, and no byte has to be UTF-8.
+        let want = Row {
+            at: b"/\xff".to_vec(),
+            ..row("8:1", "", "f\u{fffd}")
+        };
+        assert_eq!(parse_mounts(b"1 0 8:1 / /\xff rw - f\xff"), [want]);
+    }
+
+    #[test]
+    fn only_a_whole_octal_escape_stands_for_a_byte() {
+        // autorewritten
+        for (escaped, want) in [
+            (&b""[..], &b""[..]),
+            (b"a\\040\\011b\\012", b"a \tb\n"),
+            // What comes out isn't looked at again.
+            (b"\\134040", b"\\040"),
+            (b"\\000\\107\\377", b"\0G\xff"),
+            (b"\\400\\080\\008\\\\040", b"\\400\\080\\008\\ "),
+            (b"\\", b"\\"),
+            (b"\\04", b"\\04"),
+            (b"\xff\\0", b"\xff\\0"),
+        ] {
+            assert_eq!(unescape(escaped), want, "{}", show(escaped));
+        }
+    }
+
+    /// Whether a target at `/mnt/t` may have ROWS next to what a system
+    /// always has.
+    fn check(rows: &[Row]) -> Result<(), String> {
+        let system = [
+            row("259:6", "/", "ext4"),
+            row("0:21", "/proc", "proc"),
+            row("0:26", "/run", "tmpfs"),
+        ];
+        check_mounts(&[&system, rows].concat(), b"/mnt/t")
+    }
+
+    #[test]
+    fn mounts_of_the_targets_own_are_accepted() {
+        // autorewritten
+        let top = row("8:1", "/mnt/t", "ext4");
+        check(std::slice::from_ref(&top)).unwrap();
+        check(&[
+            top.clone(),
+            row("8:2", "/mnt/t/boot", "vfat"),
+            // Twice, but nowhere else.
+            row("8:2", "/mnt/t/efi", "vfat"),
+            // What is only named like the target isn't in it.
+            row("0:5", "/mnt/tx", "devtmpfs"),
+        ])
+        .unwrap();
+        // The target alone may be mounted elsewhere.
+        check(&[row("8:1", "/media/x", "ext4"), top]).unwrap();
+    }
+
+    #[test]
+    fn a_place_where_nothing_is_mounted_is_refused() {
+        for at in ["/mnt", "/mnt/t/boot", "/mnt/tx"] {
+            assert_eq!(
+                check(&[row("8:1", at, "proc")]).unwrap_err(),
+                "nothing is mounted at /mnt/t: `bko-holt load --through mount` makes the target"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mount_that_does_not_belong_in_the_target_is_refused() {
+        // autorewritten
+        let top = row("8:1", "/mnt/t", "ext4");
+        let proc = row("0:21", "/mnt/t/p", "proc");
+        let shared = row("0:26", "/mnt/t/s", "tmpfs");
+        let shared_again = row("0:26", "/media/x", "tmpfs");
+        let over_shared = row("8:2", "/mnt/t/s", "ext4");
+        let proc_text = "proc is mounted at /mnt/t/p, inside the target";
+        let shared_text = "the file system mounted at /mnt/t/s, inside the target, \
+                           is also mounted at /run, outside it";
+        let read_only_text = "/mnt/t/s is mounted read-only";
+        for (rows, want) in [
+            (vec![&top, &proc], proc_text),
+            (vec![&top, &shared], shared_text),
+            (vec![&read_only(top.clone())], "/mnt/t is mounted read-only"),
+            // The table's first is the one named.
+            (vec![&top, &proc, &shared], proc_text),
+            (vec![&shared, &proc, &top], shared_text),
+            // So is the first place outside.
+            (vec![&top, &shared, &shared_again], shared_text),
+            // Of two faults of one mount, too, one comes first.
+            (vec![&top, &read_only(proc.clone())], proc_text),
+            (vec![&top, &read_only(shared.clone())], read_only_text),
+            // One that another mount hides counts as well.
+            (vec![&top, &shared, &over_shared], shared_text),
+        ] {
+            let rows: Vec<Row> = rows.into_iter().cloned().collect();
+            assert_eq!(check(&rows).unwrap_err(), want);
+        }
+        for fstype in ["devtmpfs", "sysfs", "efivarfs", "cgroup2"] {
+            let e = check(&[row("0:99", "/mnt/t", fstype)]).unwrap_err();
+            let want = format!("{fstype} is mounted at /mnt/t, inside the target");
+            assert_eq!(e, want);
+        }
+    }
+
+    // The mounts themselves.
+
+    #[test]
+    fn a_mounts_number_is_the_tables() {
+        let table = parse_mounts(&std::fs::read("/proc/self/mountinfo").unwrap());
+        let proc = table.iter().rfind(|r| r.at == b"/proc").unwrap();
+        assert_eq!(mount_id(&File::open("/proc").unwrap()).unwrap(), proc.id);
+    }
+
+    fn hidden(at: &Path) -> String {
+        let at = at.display();
+        format!("the file system mounted at {at} is hidden by another mount: unmount one of them")
+    }
+
+    #[test]
+    fn a_path_that_does_not_lead_to_its_mount_is_an_error() {
+        // autorewritten
+        let t = Tmp::new("target-astray");
+        create_dir(t.0.join("dir")).unwrap();
+        symlink("dir", t.0.join("link")).unwrap();
+        let root = File::open(&t.0).unwrap();
+        let open = |at: &Path| {
+            // No mount has this number.
+            let row = Row {
+                id: u64::MAX,
+                ..row("8:1", at.to_str().unwrap(), "ext4")
+            };
+            open_mounts(&root, &[row], t.0.as_os_str().as_bytes())
+        };
+
+        assert!(open(Path::new("/elsewhere")).unwrap().is_empty());
+        for name in ["dir", "gone"] {
+            let at = t.0.join(name);
+            assert_eq!(open(&at).unwrap_err(), hidden(&at));
+        }
+        let link = t.0.join("link");
+        let e = open(&link).unwrap_err();
+        let want = format!("the mount at {}: ", link.display());
+        assert!(e.starts_with(&want), "{e}");
+    }
+
+    #[test]
+    fn a_mount_that_another_one_hides_is_refused() {
+        // autorewritten
+        let Some(t) = as_root("target::tests::a_mount_that_another_one_hides_is_refused") else {
+            return;
+        };
+        let up = t.0.canonicalize().unwrap().join("up");
+        let top = up.join("t");
+        let [upper, lower] = ["a", "a/b"].map(|name| top.join(name));
+        mount_tmpfs(&top, "size=4m");
+        mount_tmpfs(&lower, "size=4m");
+        Target::open(&top, &[]).unwrap();
+
+        // Below the target: its path leads nowhere, then to a directory of
+        // the mount that hides it.
+        mount_tmpfs(&upper, "size=4m");
+        assert_eq!(why(&top, &[]), hidden(&lower));
+        create_dir(&lower).unwrap();
+        assert_eq!(why(&top, &[]), hidden(&lower));
+        umount(&upper);
+
+        // The target itself, by one above it: its row is still in the table,
+        // and the path leads to a directory of `up`'s file system.
+        mount_tmpfs(&up, "size=4m");
+        create_dir(&top).unwrap();
+        assert_eq!(why(&top, &[]), hidden(&top));
+    }
+
+    /// A user namespace can't mount FAT, so this looks at what the machine
+    /// has: mostly its EFI partition.
+    #[test]
+    fn a_fat_file_system_is_known() {
+        // autorewritten
+        let table = parse_mounts(&std::fs::read("/proc/self/mountinfo").unwrap());
+        let is_fat = |r: &&Row| ["vfat", "msdos", "exfat"].contains(&r.fstype.as_str());
+        for row in table.iter().filter(is_fat) {
+            // Not everyone may look into it, and another mount can hide it.
+            let opened = File::open(OsStr::from_bytes(&row.at))
+                .map_err(|e| e.to_string())
+                .and_then(|root| open_mounts(&root, std::slice::from_ref(row), &row.at));
+            match opened {
+                Ok(mounts) => assert!(mounts[0].fat, "{row:?}"),
+                Err(e) => eprintln!("skipped: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_is_named_for_its_root_before_its_program() {
+        // Each has both below `/`.
+        let what = in_use(Path::new("/")).unwrap();
+        assert!(what.starts_with("the root of process "), "{what}");
+        let t = Tmp::new("target-in-use");
+        assert_eq!(in_use(&t.0), None);
+    }
+
+    /// `sleep`, until the test ends, however it ends.
+    struct Sleeper(Child);
+
+    impl Sleeper {
+        /// PROGRAM is `sleep` or a copy of it.
+        fn start(program: &Path, dir: &Path) -> Self {
+            // autorewritten
+            let mut command = Command::new(program);
+            let sleeper = Self(command.arg("30").current_dir(dir).spawn().unwrap());
+            // The kernel wakes the starter a moment before /proc/PID/exe
+            // names the new program.
+            let exe = format!("/proc/{}/exe", sleeper.0.id());
+            let own = std::env::current_exe().unwrap();
+            let begun = Instant::now();
+            while read_link(&exe).unwrap() == own {
+                assert!(begun.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            sleeper
+        }
+    }
+
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn a_program_that_runs_from_the_target_is_named() {
+        // autorewritten
+        let Some(t) = as_root("target::tests::a_program_that_runs_from_the_target_is_named") else {
+            return;
+        };
+        let top = testing::target(&t).path;
+        // One that only stands in the tree is no reason.
+        let standing = Sleeper::start(Path::new("/bin/sleep"), &top);
+        Target::open(&top, &[]).unwrap();
+        drop(standing);
+
+        let program = top.join("sleep");
+        std::fs::copy("/bin/sleep", &program).unwrap();
+        let running = Sleeper::start(&program, Path::new("/"));
+        let (pid, shown) = (running.0.id(), top.display());
+        // Before the file it runs from, which is no part of a new tree either.
+        let want = format!("the program of process {pid} is in the target {shown}");
+        assert_eq!(why(&top, &[]), want);
     }
 }

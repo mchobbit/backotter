@@ -257,10 +257,6 @@ fn clevis_slots(sys: &Sys, node: &str) -> Option<Vec<u64>> {
     Some(slots.iter().filter_map(|slot| slot.parse().ok()).collect())
 }
 
-/// How long the dump's key tests may take, all containers together, before
-/// crypttab's key files are tried no more (`record`).
-const TESTS_LIMIT: Duration = Duration::from_secs(30);
-
 /// What `test_key` found of a key file on a LUKS device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyTest {
@@ -284,14 +280,9 @@ pub(crate) enum KeyTest {
 /// way followed (/dev/disk/by-uuid/U and /dev/vda2 are one), in the tree.
 fn device_id(sys: &Sys, node: &str) -> String {
     let root = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
-    std::fs::canonicalize(sys.p(node))
-        .ok()
-        .and_then(|c| {
-            c.strip_prefix(&root)
-                .ok()
-                .map(|r| format!("/{}", r.display()))
-        })
-        .unwrap_or_else(|| node.to_string())
+    let device = std::fs::canonicalize(sys.p(node)).ok();
+    let in_tree = device.as_deref().and_then(|d| d.strip_prefix(&root).ok());
+    in_tree.map_or_else(|| node.to_string(), |d| format!("/{}", d.display()))
 }
 
 /// Whether the key file K opens the LUKS VERSION ("1" or "2") device ON,
@@ -307,14 +298,8 @@ pub(crate) fn test_key(
     version: &str,
     header: &Value,
 ) -> KeyTest {
-    test_key_for(
-        sys,
-        k,
-        on,
-        version,
-        header,
-        "a restore gives it no key slot",
-    )
+    let else_ = "a restore gives it no key slot";
+    test_key_for(sys, k, on, version, header, else_)
 }
 
 /// `test_key`, a warning of it saying what the restore does then: ELSE.
@@ -326,12 +311,12 @@ fn test_key_for(
     header: &Value,
     else_: &str,
 ) -> KeyTest {
-    if let Some(t) = kept_test(sys, k, on.node()) {
-        return t;
-    }
-    let t = test_key_once(sys, k, on, version, header, else_);
-    sys.keep_key_test((k.to_string(), device_id(sys, on.node())), t);
-    t
+    // autorewritten
+    kept_test(sys, k, on.node()).unwrap_or_else(|| {
+        let answer = test_key_once(sys, k, on, version, header, else_);
+        sys.keep_key_test((k.to_string(), device_id(sys, on.node())), answer);
+        answer
+    })
 }
 
 /// `test_key`'s answer for the key file K on the device NODE, when it has
@@ -349,52 +334,56 @@ fn test_key_once(
     header: &Value,
     else_: &str,
 ) -> KeyTest {
+    // autorewritten
     let node = on.node();
-    let untested = |why: String| {
+    let untested = |why: &str| {
         sys.warn(format!("{node}: the key file {k} wasn't tested, so whether it is a key of the container isn't known, and {else_}: {why}"));
         KeyTest::Unknown
     };
-    if version != "1" && header.get("tokens").and_then(Value::as_array).is_none() {
-        return untested("the LUKS2 header's tokens weren't read".to_string());
+    // Any failure but "not a key" (no memory for an argon2 slot, a
+    // cryptsetup without --disable-external-tokens, the time limit) leaves
+    // it unknown, and the restore then gives it no slot: said.
+    let undecided = |how: &str| {
+        sys.warn(format!("{node}: cryptsetup's test of the key file {k} {how}: whether it is a key of the container isn't known, and {else_}"));
+        KeyTest::Unknown
+    };
+
+    let luks2 = version != "1";
+    if luks2 && header.get_arr("tokens").is_none() {
+        return untested("the LUKS2 header's tokens weren't read");
     }
     let held = token_slots(header);
-    let tokened = version != "1" && !held.is_empty();
-    let key = format!("--key-file={k}");
-    let mut args = vec!["open", "--test-passphrase", "--verbose", key.as_str()];
-    // A token (systemd-tpm2's) could open it by itself, with
-    // no word of the key file: external tokens are left out.
-    if tokened {
-        args.push("--disable-external-tokens");
-    }
-    // Exit 2 is cryptsetup's "No key available with this
-    // passphrase": not a key of it.  Any other failure (no memory
-    // for an argon2 slot, a cryptsetup without
-    // --disable-external-tokens, the time limit) leaves it
-    // unknown, and the restore then gives it no slot: said.
+    let tokened = luks2 && !held.is_empty();
+    let key_file = format!("--key-file={k}");
     let test = |on: &str| {
-        let args: Vec<&str> = args.iter().copied().chain([on]).collect();
+        let mut args = vec!["open", "--test-passphrase", "--verbose", &key_file];
+        // A token (systemd-tpm2's) could open it by itself, with
+        // no word of the key file: external tokens are left out.
+        if tokened {
+            args.push("--disable-external-tokens");
+        }
+        args.push(on);
         sys.run_code("cryptsetup", &args)
     };
-    let tested = match on.run(test, |r| matches!(r, Some((_, c)) if !matches!(c, 0 | 2))) {
-        Ok(r) => r,
-        Err(why) => return untested(why),
-    };
-    match tested {
-        Some((out, 0)) => match unlocked_slot(&out).filter(|&n| n < slots_of(version)) {
+    // Exit 2 is an answer too: "No key available with this passphrase".
+    let failed = |r: &Option<(String, i32)>| matches!(r, Some((_, exit)) if !matches!(exit, 0 | 2));
+
+    match on.run(test, failed) {
+        Err(why) => untested(&why),
+        Ok(None) => undecided("didn't finish"),
+        Ok(Some((_, 2))) => KeyTest::NotKey,
+        Ok(Some((said, 0))) => match unlocked_slot(&said).filter(|&n| n < slots_of(version)) {
             Some(n) if held.contains(&n) => KeyTest::Token(n),
             None if tokened => KeyTest::Unsaid(None),
             slot => KeyTest::Opens(slot),
         },
-        Some((_, 2)) => KeyTest::NotKey,
-        r => {
-            sys.warn(format!(
-                "{node}: cryptsetup's test of the key file {k} {}: whether it is a key of the container isn't known, and {else_}",
-                r.map_or_else(|| "didn't finish".to_string(), |(_, c)| format!("failed (exit {c})"))
-            ));
-            KeyTest::Unknown
-        }
+        Ok(Some((_, exit))) => undecided(&format!("failed (exit {exit})")),
     }
 }
+
+/// How long the dump's key tests may take, all containers together, before
+/// crypttab's key files are tried no more (`record`).
+const TESTS_LIMIT: Duration = Duration::from_secs(30);
 
 /// Whether one test of a key file on the LUKS container of CONTENT is worth
 /// its cost to the running system: cryptsetup tries the key slots in turn,
@@ -402,6 +391,7 @@ fn test_key_once(
 /// own memory (1 GiB, usually).  So: at most four slots no token holds, one
 /// at least, and twice the memory of the largest is available.
 fn affordable(sys: &Sys, version: &str, content: &Value) -> bool {
+    // autoreviewed: original kept
     let (open, memory) = if version == "1" {
         (content.get_u64_lenient("keyslots_active"), 0)
     } else {
@@ -450,6 +440,7 @@ impl Line {
     /// header or a loop file, which load refuses.  `options=` are
     /// cryptsetup's own (`-l` is --keyfile-size).
     fn dmcrypt(v: &Value) -> Vec<Line> {
+        // autoreviewed: original kept
         let list = v
             .get("entries")
             .and_then(Value::as_array)
@@ -468,6 +459,7 @@ impl Line {
     }
 
     fn all(v: &Value, whole: impl Fn(&Value) -> bool) -> Vec<Line> {
+        // autoreviewed: original kept
         v.as_array()
             .into_iter()
             .flatten()
@@ -505,6 +497,7 @@ pub(crate) fn record(
     dmcrypt: &Value,
     initramfs_keys: &[String],
 ) {
+    // autoreviewed: original kept
     record_within(
         sys,
         sections,
@@ -524,6 +517,7 @@ fn record_within(
     initramfs_keys: &[String],
     limit: Duration,
 ) {
+    // autoreviewed: original kept
     if !sys.privileged || !sys.runs_commands() {
         return;
     }

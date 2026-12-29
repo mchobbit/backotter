@@ -39,7 +39,8 @@ use crate::luksheader::{copy_content, header_copy};
 use crate::sys::Sys;
 use std::fs::File;
 
-/// The two copies of a LUKS2 header's metadata, the better state first.
+/// The two copies of a LUKS2 header's metadata, the better state first: the
+/// `max` of two is the worse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Copies {
     /// Both whole and of one age, or LUKS1, which has one: cryptsetup
@@ -57,26 +58,14 @@ pub(crate) enum Copies {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
     copies: Copies,
-    /// How far the header goes by the larger of the whole copies (cryptsetup
-    /// may take either).
+    /// How far the header goes, by the larger of the whole copies: cryptsetup
+    /// may take either.
     far: Option<u64>,
     /// The LUKS UUID a whole LUKS2 copy has.
     uuid: Option<String>,
-    /// Where blocks that were asked for couldn't be read (`Reads`).
+    /// Where the blocks are that were asked for and couldn't be read
+    /// (`start`).
     bad: Vec<usize>,
-}
-
-/// The size and content of the copy at AT of B, a container's `start`, when
-/// it is whole.
-fn whole(b: &[u8], at: usize) -> Option<(usize, Value)> {
-    let c = header_copy(b, at)?;
-    Some((c.len(), copy_content(c)?))
-}
-
-/// Where cryptsetup looks for a second copy without a whole first one: the
-/// sizes a copy can have.
-fn legal_offsets() -> impl Iterator<Item = usize> {
-    (14..=22).map(|n| 1_usize << n)
 }
 
 /// The header SRC starts with.
@@ -85,41 +74,45 @@ fn read(src: &dyn ByteSource) -> Seen {
     seen(&b, bad)
 }
 
-/// The two copies in B, the container's `start`, BAD what couldn't be read
-/// of it.
+/// What B, a container's `start`, says of its header, BAD being where it
+/// couldn't be read.
 fn seen(b: &[u8], bad: Vec<usize>) -> Seen {
+    // autorewritten
     if version(b) == Some(1) {
-        return Seen { copies: Copies::Whole, far: Some(luks1_area(b)), uuid: None, bad };
+        return Seen { copies: Copies::Whole, far: Some(luks1_end(b)), uuid: None, bad };
     }
-    // The copy that isn't whole, before END.
-    let hurt = |end: usize| if bad.iter().any(|&at| at < end) { "unreadable" } else { "damaged" };
-    // A whole first copy says where the second is.
     let first = whole(b, 0);
+    // A whole first copy says where the second is.
     let second = match &first {
-        Some((len, _)) => whole(b, *len),
+        Some((size, _)) => whole(b, *size),
         None => legal_offsets().find_map(|at| whole(b, at)),
     };
-    let seq = |c: &Value| c.get("sequence_id").and_then(Value::as_u64);
-    let far = [&first, &second]
-        .into_iter()
-        .flatten()
-        .filter_map(|(_, c)| crate::luksheader::hdr_and_areas(c))
-        .max();
-    let uuid = first.as_ref().or(second.as_ref()).and_then(|(_, c)| c.get_str("uuid")).map(str::to_string);
-    let copies = match (first, second) {
-        (Some((_, x)), Some((_, y))) => {
-            match seq(&x).cmp(&seq(&y)) {
-                std::cmp::Ordering::Equal => Copies::Whole,
-                std::cmp::Ordering::Less => Copies::Bad("first", "older than the second"),
-                std::cmp::Ordering::Greater => Copies::Bad("second", "older than the first"),
-            }
-        }
-        (Some(_), None) => Copies::Bad("second", hurt(usize::MAX)),
-        // The second is as far in as it is long.
-        (None, Some((len, _))) => Copies::Bad("first", hurt(len)),
+    // What is wrong with a copy that isn't whole, and ends at END.
+    let fault = |end: usize| if bad.iter().any(|&at| at < end) { "unreadable" } else { "damaged" };
+    let copies = match (&first, &second) {
+        (Some((_, first)), Some((_, second))) => by_age(first, second),
+        // With the first whole, whatever couldn't be read is the second's.
+        (Some(_), None) => Copies::Bad("second", fault(usize::MAX)),
+        // The second is as far in as it is long, so the first ends there.
+        (None, Some((size, _))) => Copies::Bad("first", fault(*size)),
         (None, None) => Copies::Unknown,
     };
+    let contents = || first.iter().chain(&second).map(|(_, content)| content);
+    let far = contents().filter_map(crate::luksheader::hdr_and_areas).max();
+    let uuid = contents().next().and_then(|c| c.get_str("uuid")).map(str::to_string);
     Seen { copies, far, uuid, bad }
+}
+
+/// The state of two whole copies, by their contents: cryptsetup writes the
+/// older one again from the newer.
+fn by_age(first: &Value, second: &Value) -> Copies {
+    use std::cmp::Ordering;
+    let age = |content: &Value| content.get_u64("sequence_id");
+    match age(first).cmp(&age(second)) {
+        Ordering::Equal => Copies::Whole,
+        Ordering::Less => Copies::Bad("first", "older than the second"),
+        Ordering::Greater => Copies::Bad("second", "older than the first"),
+    }
 }
 
 /// The LUKS version B, a container's start, says at its first copy.
@@ -127,22 +120,38 @@ fn version(b: &[u8]) -> Option<u16> {
     (b.get(..6)? == b"LUKS\xba\xbe").then(|| be16(b, 6))
 }
 
-/// How far the LUKS1 header B goes: the end of the last of its eight
-/// keyslots' key material, each at its offset (in sectors), the volume key's
-/// bytes times its stripes.
-fn luks1_area(b: &[u8]) -> u64 {
-    let key = u64::from(be32(b, 108));
-    (0..8_usize)
-        .map(|i| {
-            let at = i.saturating_mul(48).saturating_add(208);
-            let n = |o: usize| u64::from(be32(b, at.saturating_add(o)));
-            n(40).saturating_mul(512).saturating_add(n(44).saturating_mul(key))
-        })
-        .max()
-        .unwrap_or(0)
-        .max(4096)
+/// The size and content of the copy at AT of B, a container's `start`, when
+/// it is whole.
+fn whole(b: &[u8], at: usize) -> Option<(usize, Value)> {
+    let copy = header_copy(b, at)?;
+    Some((copy.len(), copy_content(copy)?))
 }
 
+/// Where cryptsetup looks for a second copy without a whole first one: the
+/// sizes a copy can have, 16 KiB to 4 MiB.
+fn legal_offsets() -> impl Iterator<Item = usize> {
+    (14..=22).map(|n| 1_usize << n)
+}
+
+/// How far the LUKS1 header B goes: the end of the last keyslot's key
+/// material, which is at its offset (in sectors), as long as the volume key
+/// times its stripes.
+fn luks1_end(b: &[u8]) -> u64 {
+    // autorewritten
+    // The eight keyslots, 48 bytes each, are the header's last.
+    const SLOTS: [usize; 8] = [208, 256, 304, 352, 400, 448, 496, 544];
+    let field = |at: usize| u64::from(be32(b, at));
+    let key_bytes = field(108);
+    let ends = SLOTS.map(|slot| {
+        let (sector, stripes) = (field(slot.saturating_add(40)), field(slot.saturating_add(44)));
+        sector.saturating_mul(512).saturating_add(stripes.saturating_mul(key_bytes))
+    });
+    // At least the block that the header itself is in, whatever they say.
+    ends.into_iter().fold(4096, u64::max)
+}
+
+/// The state of the copies S found; Unknown for a container that can't be
+/// opened.
 fn state(s: Option<&Seen>) -> Copies {
     s.map_or(Copies::Unknown, |s| s.copies)
 }

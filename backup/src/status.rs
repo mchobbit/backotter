@@ -559,119 +559,93 @@ fn unopened_line(e: &Stop) -> String {
     format!("{what} ({}): {}", e.code, e.text)
 }
 
-/// S as `bko-backup-status`.
-#[allow(clippy::too_many_lines, reason = "the JSON, key by key")]
+/// S as `bko-backup-status`.  What isn't known, or isn't there, is null, its
+/// key kept; but `repository` has other keys when it can't be read (its
+/// `readable` tells).
 pub fn doc(s: &Status) -> Value {
-    let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
-    let runs: Vec<Value> = s
-        .runs
-        .iter()
-        .flatten()
-        .map(|r| {
-            Obj::new()
-                .set("name", r.name.as_str())
-                .set("exit", r.exit.map_or(Value::Null, Value::from))
-                .set("code", r.code.as_str())
-                .set("text", r.text.as_str())
-                .set("dry_run", r.dry_run)
-                .set("snapshot", opt(&r.snapshot))
-                .set("capture_line", opt(&r.capture_line))
-                .build()
-        })
-        .collect();
-    let running = s.running.as_ref().map_or(Value::Null, |n| {
+    // autorewritten
+    let runs: Vec<Obj> = s.runs.iter().flatten().map(run_doc).collect();
+    let running = s.running.as_ref().map(|n| {
         Obj::new()
-            .set("command", n.command.map_or(Value::Null, Value::from))
-            .set("run", opt(&n.run))
-            .build()
+            .set("command", n.command)
+            .set("run", n.run.as_deref())
     });
-    let repo = match &s.backups {
-        Ok(b) => Obj::new()
-            .set("readable", true)
-            .set("shown", b.repository.as_str())
-            .set("snapshots", u64::try_from(b.snapshots).unwrap_or(u64::MAX))
-            .set(
-                "newest_checked",
-                b.checked.as_ref().map_or(Value::Null, |(id, t, seq)| {
-                    Obj::new()
-                        .set("id", id.as_str())
-                        .set("time", t.as_str())
-                        .set("sequence", seq.map_or(Value::Null, Value::from))
-                        .set("partial", b.missing)
-                        .build()
-                }),
-            )
-            .set(
-                "newest_complete",
-                b.complete.as_ref().map_or(Value::Null, |(id, t)| {
-                    Obj::new()
-                        .set("id", id.as_str())
-                        .set("time", t.as_str())
-                        .build()
-                }),
-            )
-            .set(
-                "unchecked",
-                Value::Arr(
-                    b.unchecked
-                        .iter()
-                        .map(|(id, t)| {
-                            Obj::new()
-                                .set("id", id.as_str())
-                                .set("time", t.as_str())
-                                .build()
-                        })
-                        .collect(),
-                ),
-            )
-            .set(
-                "damaged_tagged",
-                u64::try_from(b.damaged_tagged).unwrap_or(u64::MAX),
-            )
-            .build(),
-        Err(e) => Obj::new()
-            .set("readable", false)
-            .set("code", e.code)
-            .set("text", e.text.as_str())
-            .build(),
-    };
-    let lvm_live: Vec<Value> = s
-        .lvm_live
-        .iter()
-        .map(|l| {
-            Obj::new()
-                .set("lv", l.lv.as_str())
-                .set("path", l.path.as_str())
-                .set("pool", l.pool.as_str())
-                .set("run", l.run.as_str())
-                .set("why", l.why.as_str())
-                .build()
-        })
-        .collect();
-    let sticks: Vec<Value> = s
-        .sticks
-        .iter()
-        .map(|(w, behind)| {
-            Obj::new()
-                .set("stick_id", w.stick_id.as_str())
-                .set("written", w.written.as_str())
-                .set("sequence", w.sequence)
-                .set("behind", *behind)
-                .build()
-        })
-        .collect();
+    let sticks: Vec<Obj> = s.sticks.iter().map(stick_doc).collect();
+    let lvm_live: Vec<Obj> = s.lvm_live.iter().map(lvm_doc).collect();
     api::header("bko-backup-status")
         .set("install_id", s.install_id.as_str())
         .set("repository_id", s.repository_id.as_str())
-        .set("runs", Value::Arr(runs))
-        .set("runs_error", opt(&s.runs.as_ref().err().cloned()))
+        .set("runs", runs)
+        .set("runs_error", s.runs.as_ref().err())
         .set("running", running)
-        .set("repository", repo)
+        .set("repository", repository_doc(&s.backups))
         .set("damaged", s.damaged_mark)
-        .set("sticks", Value::Arr(sticks))
-        .set("lvm_live", Value::Arr(lvm_live))
-        .set("next_run", opt(&s.next_run))
+        .set("sticks", sticks)
+        .set("lvm_live", lvm_live)
+        .set("next_run", s.next_run.as_deref())
         .build()
+}
+
+fn run_doc(r: &RunResult) -> Obj {
+    Obj::new()
+        .set("name", r.name.as_str())
+        .set("exit", r.exit)
+        .set("code", r.code.as_str())
+        .set("text", r.text.as_str())
+        .set("dry_run", r.dry_run)
+        .set("snapshot", r.snapshot.as_deref())
+        .set("capture_line", r.capture_line.as_deref())
+}
+
+/// What the repository says, or why it can't be read: `readable` tells which.
+fn repository_doc(backups: &Result<Backups, Stop>) -> Obj {
+    // autorewritten
+    let b = match backups {
+        Ok(b) => b,
+        Err(e) => {
+            return Obj::new()
+                .set("readable", false)
+                .set("code", e.code)
+                .set("text", e.text.as_str());
+        }
+    };
+    let snapshot = |id: &str, time: &str| Obj::new().set("id", id).set("time", time);
+    let checked = b.checked.as_ref().map(|(id, time, sequence)| {
+        snapshot(id, time)
+            .set("sequence", *sequence)
+            .set("partial", b.missing)
+    });
+    let complete = b.complete.as_ref().map(|(id, time)| snapshot(id, time));
+    let unchecked: Vec<Obj> = b
+        .unchecked
+        .iter()
+        .map(|(id, time)| snapshot(id, time))
+        .collect();
+    Obj::new()
+        .set("readable", true)
+        .set("shown", b.repository.as_str())
+        .set("snapshots", b.snapshots)
+        .set("newest_checked", checked)
+        .set("newest_complete", complete)
+        .set("unchecked", unchecked)
+        .set("damaged_tagged", b.damaged_tagged)
+}
+
+fn stick_doc((w, behind): &(state::StickWrite, bool)) -> Obj {
+    Obj::new()
+        .set("stick_id", w.stick_id.as_str())
+        .set("written", w.written.as_str())
+        .set("sequence", w.sequence)
+        .set("behind", *behind)
+}
+
+fn lvm_doc(l: &state::HeldLv) -> Obj {
+    Obj::new()
+        .set("lv", l.lv.as_str())
+        .set("path", l.path.as_str())
+        .set("pool", l.pool.as_str())
+        .set("run", l.run.as_str())
+        .set("why", l.why.as_str())
 }
 
 #[cfg(test)]

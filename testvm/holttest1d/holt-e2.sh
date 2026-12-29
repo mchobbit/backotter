@@ -5,7 +5,7 @@
 #
 #   holt-e2.sh PLATFORM VM_BIN CROSS_BIN OUT          (TMPDIR: a directory in the RAM disk)
 #   holt-e2.sh --reserved NAME PLATFORM VM_BIN CROSS_BIN OUT
-#             the same under cmp-run.sh --reserve HOLT_RESERVE M (HOLT_RESERVE default 6,
+#             the same under cmp-run.sh --reserve HOLT_RESERVE M (HOLT_RESERVE default 8,
 #             M the guest's MEM in GiB and 2; why those: "Room" below), TMPDIR
 #             /mnt/bko-ram/t2e-NAME-PLATFORM, made before and removed after
 #
@@ -42,8 +42,11 @@
 #   the lib, which cargo compiles beside it, 2.3.  A 4 GiB freebsd guest swapped for 36 minutes and
 #   then killed it.  8 GiB with cargo's 4 jobs still lost 2 of 3 freebsd builds; with 2 jobs it
 #   lost none, on any of the five systems, and no BSD swapped.
-# Whole runs then wrote at most 4.8 GiB to the RAM disk (illumos; freebsd 2.2): D is 6.  The
-# scope's memory limit is D + M and counts the RAM disk's pages, so D has to cover them: at
+# Runs then wrote 2.0 to 4.8 GiB to the RAM disk (illumos the most), but dragonfly's 4.9 by the end
+# of the cross-built tests and 7.5 before the last native ones: HAMMER2 doesn't use a deleted
+# file's blocks again until bulkfree has run twice, which the script has it do between the two
+# halves (40 s; the file then stopped growing).  So D is 8.  The scope's memory limit is D + M
+# and counts the RAM disk's pages, so D has to cover them: at
 # 3 + 6, ref-20261218-bsd5's guests were throttled until they stopped answering ssh.
 set -uo pipefail
 
@@ -66,7 +69,7 @@ if [[ ${1:-} == --reserved ]]; then
     finish() { rm -rf --one-file-system "$tmp"; exit "$1"; }
     trap 'finish 143' TERM; trap 'finish 130' INT; trap 'finish 129' HUP
     rm -rf --one-file-system "$tmp"; mkdir -p "$tmp" || finish 2
-    WEAR_TAG=e2:$name:$1 "${HOLT_CMP_RUN:-$WORK/cmp-run.sh}" --reserve "${HOLT_RESERVE:-6}" $((MEM / 1024 + 2)) \
+    WEAR_TAG=e2:$name:$1 "${HOLT_CMP_RUN:-$WORK/cmp-run.sh}" --reserve "${HOLT_RESERVE:-8}" $((MEM / 1024 + 2)) \
         env TMPDIR="$tmp" "$HERE/holt-e2.sh" "$@" || rc=$?
     finish "$rc"
 fi
@@ -74,6 +77,8 @@ fi
 [[ $# -eq 4 ]] || die "usage: holt-e2.sh [--reserved NAME] PLATFORM VM_BIN CROSS_BIN OUT"
 PLATFORM=$1 VMB=$(realpath -- "$2") XB=$(realpath -- "$3") OUT=$4
 LIMITS=""   # sh for the native build's shell, ending in ;
+RECLAIM=""  # sh that makes the guest use deleted files' blocks again ("Room")
+LIB_T=3600   # seconds for the lib's tests; any other test binary gets 3600
 GUEST_PATH=/sbin:/usr/sbin:/bin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin:/opt/ooce/bin:/usr/gnu/bin
 case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
     freebsd) VM=freebsd14 RUST='env ASSUME_ALWAYS_YES=yes pkg install -y rust' ;;
@@ -81,7 +86,8 @@ case $PLATFORM in   # (build-holt.sh's guests and Rust installs)
     illumos) VM=omnios60 RUST='pkg install -q ooce/developer/rust developer/gcc15; s=$?; [ $s -eq 0 ] || [ $s -eq 4 ]' ;;
     # (OpenBSD's login class gives root's ssh a data limit of 4 GiB a process: "Room".)
     openbsd) VM=openbsd8 RUST='pkg_add -I rust' LIMITS='ulimit -d unlimited;' ;;
-    dragonfly) VM=dragonfly6 RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
+    # (3278 of its 3752 lib tests in 3600 s, 2026-12-29)
+    dragonfly) VM=dragonfly6 LIB_T=7200 RECLAIM='hammer2 bulkfree / && hammer2 bulkfree /' RUST='export ASSUME_ALWAYS_YES=yes; pkg upgrade -y && pkg install -y rust && cargo --version' ;;
     *) die "PLATFORM: freebsd, netbsd, illumos, openbsd or dragonfly" ;;
 esac
 [[ -f $VMB && -f $XB ]] || die "no $VMB or $XB"
@@ -176,7 +182,7 @@ verdict "$OUT/step1.txt"
 run_tests() {  # ARTIFACTS.tsv DIR: each test binary (NAME 1 PATH) run in the tree, DIR/NAME.log
     # Status 1, why in GONE, as soon as the guest is lost: each binary left would wait out ssh's
     # ConnectTimeout, and the build after them too (24 binaries, 12 minutes: ref-20261228T2253).
-    local name test path s rc
+    local name test path s rc t
     : >"$2/tests.tsv"
     # (fd 3: vm_ssh's ssh reads stdin, and would eat the list)
     # stdout (libtest's results) in NAME.log, stderr (a test's children's, which libtest's
@@ -185,8 +191,9 @@ run_tests() {  # ARTIFACTS.tsv DIR: each test binary (NAME 1 PATH) run in the tr
     # result was counted missing.  (vm_ssh has no tty: ssh keeps the two streams apart.)
     while IFS=$'\t' read -r -u 3 name test path; do
         [[ $test == 1 ]] || continue
-        s=$SECONDS rc=0
-        T=3600 vm_ssh "cd $tree && $path --test-threads=2" </dev/null >"$2/$name.log" 2>"$2/$name.err" || rc=$?
+        s=$SECONDS rc=0 t=3600
+        [[ $name != lib-bko_holt ]] || t=$LIB_T
+        T=$t vm_ssh "cd $tree && $path --test-threads=2" </dev/null >"$2/$name.log" 2>"$2/$name.err" || rc=$?
         printf '%s\t%s\t%s\n' "$name" "$rc" "$((SECONDS - s))" >>"$2/tests.tsv"
         # (255 is ssh's own failure, or a test binary's exit)
         [[ $rc -ne 255 ]] || ! GONE=$(lost) || return 1
@@ -213,6 +220,7 @@ else
     if [[ -n $GONE ]]; then
         echo "no native build: $GONE" >"$OUT/native/failed"
     else
+        [[ -z $RECLAIM ]] || T=600 vm_ssh "$env; $RECLAIM" </dev/null >"$OUT/reclaim.log" 2>&1 || true
         # The same tests built natively in this guest, from the same tree.
         nrc=0
         # (CARGO_INCREMENTAL=0: a throwaway build has no use for incremental's caches, nor, with

@@ -1403,7 +1403,7 @@ following, and these steps follow it:
   the build image, not the bare test guest. It has 8 GiB, and cargo 2 jobs
   there, since 2026-12-29, on every system: rustc of the lib
   test alone takes 4.8 to 5.4 GiB (4 GiB, all but illumos's, killed it). The
-  RAM-disk reservation is 6 GiB (3 at first, 8 from 2026-12-18), as QEMU's
+  RAM-disk reservation is 8 GiB since 2026-12-18 (it was 3), as QEMU's
   -snapshot file there takes every guest write, and both builds go without
   debug information and incremental's caches: with them, holt-cross.sh's
   target/ and the executables' copies in the guest filled a small host's 10

@@ -756,6 +756,22 @@ for n in a b; do echo x >"$TMPDIR/e2-target/$n"; printf 'lib-%s\\t1\\t%s\\n' $n 
             # (OpenBSD's 4 GiB data limit a process, which the lib test's rustc passes)
             self.assertEqual("ulimit -d unlimited;" in build, plat == "openbsd")
             self.assertRegex(self.step2(), rf"^E2 step 2 {plat}: PASS, 1 tests")
+            self.assertNotIn("bulkfree", log)
+
+    def test_dragonfly_frees_blocks_between_the_halves(self):
+        _, log = self.e2("dragonfly")
+        what = [w for ln in log.splitlines() for w in ("--test-threads", "bulkfree", "cargo test") if w in ln]
+        self.assertEqual(what, ["--test-threads"] * 2 + ["bulkfree", "cargo test", "--test-threads"])
+        self.assertEqual(log.count("hammer2 bulkfree /"), 2, "HAMMER2 frees at the second pass")
+
+    def test_dragonfly_s_lib_tests_get_longer(self):
+        with open(os.path.join(self.d, "testvm/holttest1d/holt-cross.sh"), "a") as f:
+            f.write("sed -i 's/^lib-a/lib-bko_holt/' \"$3/artifacts.tsv\"\n")
+        for plat, t in (("dragonfly", "7200"), ("freebsd", "3600")):
+            os.path.exists(self.log) and os.remove(self.log)
+            _, log = self.e2(plat)
+            ts = [ln.split()[0] for ln in log.splitlines() if "e2-target" in ln and "--test-threads" in ln]
+            self.assertEqual(ts, ["T=" + t, "T=3600"], plat)   # (lib-bko_holt, then lib-b)
 
     def test_a_guest_lost_in_the_tests_ends_the_run(self):
         _, log = self.e2("netbsd", LOSE="--test-threads")

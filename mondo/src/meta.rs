@@ -20,12 +20,18 @@ use std::os::unix::fs::MetadataExt as _;
 use std::rc::Rc;
 
 /// The most memory `Later` takes, about four million directories.  What
-/// doesn't fit is reported, each path.
+/// doesn't fit is reported, each path, where the backup loses by it.
 pub const LATER_MAX: usize = 512 << 20;
 
 /// The most that `Later::missing` takes beside that, over a hundred thousand paths.
 const MISSING_MAX: usize = 16 << 20;
 
+/// About what one entry of `Later`'s maps and sets takes, without its path's
+/// bytes.
+const ENTRY_COST: usize = 96;
+
+/// What waits for the run's end, and what later entries and the lists have to
+/// know of what came before.
 #[derive(Debug, Default)]
 pub struct Later {
     /// A directory's atime and mtime.
@@ -50,9 +56,10 @@ impl Later {
         LATER_MAX.saturating_sub(self.cost + self.links.cost())
     }
 
-    /// Room for MORE bytes and an entry's own size.
-    fn fits(&mut self, more: usize) -> bool {
-        let cost = more.saturating_add(96);
+    /// Takes the room for an entry with PATH.  False, and none taken, when
+    /// there isn't enough.
+    fn reserve(&mut self, path: &RelPath) -> bool {
+        let cost = path.bytes().len() + ENTRY_COST;
         let fits = cost <= self.room();
         if fits {
             self.cost += cost;
@@ -63,7 +70,7 @@ impl Later {
     /// A directory's atime and mtime.  False when it no longer fits.
     #[must_use]
     pub fn dir(&mut self, path: RelPath, atime: Time, mtime: Time) -> bool {
-        let fits = self.dirs.contains_key(&path) || self.fits(path.bytes().len());
+        let fits = self.dirs.contains_key(&path) || self.reserve(&path);
         if fits {
             self.dirs.insert(path, (atime, mtime));
         }
@@ -79,7 +86,7 @@ impl Later {
     /// PATH was made without the backup's metadata.  What doesn't fit goes
     /// unnoted: it's no loss of the backup's.
     pub fn parent_made(&mut self, path: RelPath) {
-        if self.fits(path.bytes().len()) {
+        if self.reserve(&path) {
             self.made.insert(path);
         }
     }
@@ -88,7 +95,7 @@ impl Later {
     /// object.  False when it no longer fits.
     #[must_use]
     pub fn replaced(&mut self, path: &RelPath, set: Option<u32>) -> bool {
-        let fits = self.replaced.contains_key(path) || self.fits(path.bytes().len());
+        let fits = self.replaced.contains_key(path) || self.reserve(path);
         if fits {
             self.replaced.insert(path.clone(), set);
         }
@@ -99,7 +106,7 @@ impl Later {
     /// goes unnoted: then its attributes get a line of their own.  It takes no
     /// room from what is restored.
     pub fn missing(&mut self, path: RelPath) {
-        let cost = self.missing_cost + path.bytes().len() + 96;
+        let cost = self.missing_cost + path.bytes().len() + ENTRY_COST;
         if cost <= MISSING_MAX && self.missing.insert(path) {
             self.missing_cost = cost;
         }
@@ -149,6 +156,7 @@ pub struct Names(Option<Ids>);
 
 impl Names {
     fn get(&mut self, target: &mut Target, report: &mut Report) -> &Ids {
+        // autoreviewed: original kept
         self.0.get_or_insert_with(|| {
             let ids = Ids::read(target);
             if let Some(e) = &ids.unread {

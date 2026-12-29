@@ -90,42 +90,43 @@ pub const VIEW_MAX: usize = 4 * 1024 * 1024;
 const B_VIEW: usize = 1;
 const B_ADVANCED: usize = 2;
 
-/// Each platform's mount of a FAT partition, and its unmount (*Check*
-/// each on the images: RT13's boot-test runs a report).
+/// Each platform's mount of the FAT partition DEV at DIR, and its unmount
+/// (*Check* each on the images: RT13's boot-test runs a report).
 pub fn mount_argv(os: Os, dev: &str, dir: &Path) -> (Vec<String>, Vec<String>) {
-    let d = dir.display().to_string();
-    let mount: Vec<&str> = match os {
-        Os::Linux => vec!["mount", "-t", "vfat", "-o", "rw,nosuid,nodev,noexec", dev, &d],
-        Os::FreeBsd | Os::DragonFly => vec!["mount_msdosfs", dev, &d],
-        Os::NetBsd | Os::OpenBsd => vec!["mount_msdos", dev, &d],
-        Os::Illumos => vec!["mount", "-F", "pcfs", dev, &d],
-        Os::Haiku => vec!["mount", "-t", "fat", dev, &d],
-        Os::MacOs => vec!["mount", "-t", "msdos", dev, &d],
+    // autorewritten
+    let mount: &[&str] = match os {
+        Os::Linux => &["mount", "-t", "vfat", "-o", "rw,nosuid,nodev,noexec"],
+        Os::FreeBsd | Os::DragonFly => &["mount_msdosfs"],
+        Os::NetBsd | Os::OpenBsd => &["mount_msdos"],
+        Os::Illumos => &["mount", "-F", "pcfs"],
+        Os::Haiku => &["mount", "-t", "fat"],
+        Os::MacOs => &["mount", "-t", "msdos"],
     };
-    let umount = match os {
-        Os::Haiku => vec!["unmount", d.as_str()],
-        _ => vec!["umount", d.as_str()],
-    };
-    (mount.into_iter().map(str::to_string).collect(), umount.into_iter().map(str::to_string).collect())
+    let umount = if os == Os::Haiku { "unmount" } else { "umount" };
+    let dir = dir.display().to_string();
+    let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect();
+    (argv(&[mount, &[dev, &dir]].concat()), argv(&[umount, &dir]))
 }
 
-/// A device path bko-holt named, as a mount takes it.
+/// Whether D, a device path bko-holt named, is plain enough to mount.
 pub(crate) fn plain_dev(d: &str) -> bool {
-    d.starts_with("/dev/") && !d.contains("..") && d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b','))
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/_-.,".contains(&b);
+    d.starts_with("/dev/") && !d.contains("..") && d.bytes().all(plain)
 }
 
 /// Run ARGV (a mount or an unmount), at most a minute: its first line of
 /// standard error when it fails.
 pub(crate) fn run_argv(app: &mut App, argv: &[String]) -> Result<(), String> {
+    // autorewritten
     let Some(prog) = app.sys.which(&argv[0]) else { return Err(format!("{} isn't here", argv[0])) };
-    let mut c = Cmd::new(&prog, argv[1..].iter().map(OsString::from).collect());
-    c.timeout_ms = 60_000;
-    let out = wait(app.sys.start(c), &mut *app.sys);
+    let mut cmd = Cmd::new(&prog, argv[1..].iter().map(OsString::from).collect());
+    cmd.timeout_ms = 60_000;
+    let out = wait(app.sys.start(cmd), &mut *app.sys);
     if out.code == Some(0) {
-        Ok(())
-    } else {
-        Err(Clean::line(out.stderr_text().lines().next().unwrap_or("it failed"), cap::LOG_LINE).as_str().to_string())
+        return Ok(());
     }
+    let said = out.stderr_text();
+    Err(Clean::line(said.lines().next().unwrap_or("it failed"), cap::LOG_LINE).as_str().to_string())
 }
 
 impl App {

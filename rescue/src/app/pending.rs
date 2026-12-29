@@ -370,8 +370,17 @@ pub struct Saved {
 }
 
 impl Saved {
+    /// Files were saved, every one, and nothing went wrong.
     pub fn all(&self) -> bool {
         self.failed.is_empty() && self.mount.is_none() && self.unmount.is_none() && self.refused.is_none() && !self.saved.is_empty()
+    }
+
+    fn not_mounted(why: String) -> Saved {
+        Saved { mount: Some(why), ..Saved::default() }
+    }
+
+    fn refused(why: String) -> Saved {
+        Saved { refused: Some(why), ..Saved::default() }
     }
 }
 
@@ -382,8 +391,7 @@ pub const STICK_LOCK: &str = "/run/backotter/stick.lock";
 
 /// Whether /proc/locks LOCKS holds a lock on inode INO (`MAJ:MIN:INO `).
 pub fn lock_held(locks: &[u8], ino: u64) -> bool {
-    let want = format!(":{ino} ");
-    String::from_utf8_lossy(locks).lines().any(|l| l.contains(&want))
+    String::from_utf8_lossy(locks).contains(&format!(":{ino} "))
 }
 
 /// Where the stick is, as looked for.
@@ -399,9 +407,12 @@ pub struct Look {
 
 impl Look {
     /// Every (device, serial) with the label: what has been plugged in.
+    /// The stick's own come first (`stick_back` relies on it), its serial
+    /// in capitals.
     fn present(&self) -> Vec<(String, String)> {
-        let want = self.want.as_ref().map(|w| w.0.to_ascii_uppercase()).unwrap_or_default();
-        self.same.iter().map(|d| (d.clone(), want.clone())).chain(self.other.iter().cloned()).collect()
+        let serial = self.want.as_ref().map(|(serial, _)| serial.to_ascii_uppercase()).unwrap_or_default();
+        let same = self.same.iter().map(|dev| (dev.clone(), serial.clone()));
+        same.chain(self.other.iter().cloned()).collect()
     }
 }
 
@@ -423,19 +434,40 @@ fn files(n: usize) -> String {
     }
 }
 
+/// The stick's serial and label in the source.json SOURCE: each there, and
+/// at most 64 bytes.
+fn identity_in(source: &[u8]) -> Option<(String, String)> {
+    let v = crate::json::parse(std::str::from_utf8(source).ok()?).ok()?;
+    let field = |key| v.get_str(key).filter(|x| !x.is_empty() && x.len() <= 64).map(str::to_string);
+    Some((field("fat_serial")?, field("label")?))
+}
+
+/// FILES written on the partition mounted at MNT, each at its own path:
+/// what was saved and what wasn't, and the waiting copies of those saved.
+fn put_all<'a>(files: &'a [Waiting], mnt: &Path) -> (Saved, Vec<&'a Path>) {
+    // autorewritten
+    let mut r = Saved::default();
+    let mut copies = Vec::new();
+    for f in files {
+        let (dir, name) = f.rel.rsplit_once('/').unwrap_or(("", &f.rel));
+        match put(&f.path, &mnt.join(dir), name) {
+            Ok(name) => {
+                r.saved.push(format!("{dir}/{name}"));
+                copies.push(f.path.as_path());
+            }
+            Err(e) => r.failed.push((f.rel.clone(), e.to_string())),
+        }
+    }
+    (r, copies)
+}
+
 impl App {
     /// The serial and label of the stick this system was started from:
     /// the copy made at boot's source.json, else what bko-rescue read off
     /// the partition at start (`Stick::fat_id`).
     fn stick_identity(&self) -> Option<(String, String)> {
-        let from_copy = self.sys.read(Path::new(sys::RAM_COPY_SOURCE), 64 * 1024).and_then(|b| {
-            let v = crate::json::parse(std::str::from_utf8(&b).ok()?).ok()?;
-            let ok = |x: &str| !x.is_empty() && x.len() <= 64;
-            let serial = v.get_str("fat_serial").filter(|x| ok(x))?.to_string();
-            let label = v.get_str("label").filter(|x| ok(x))?.to_string();
-            Some((serial, label))
-        });
-        from_copy.or_else(|| {
+        let source = self.sys.read(Path::new(sys::RAM_COPY_SOURCE), 64 * 1024);
+        source.and_then(|b| identity_in(&b)).or_else(|| {
             let id = self.stick.as_ref()?.fat_id.as_ref()?;
             Some((id.serial.clone(), id.labels.first()?.clone()))
         })
@@ -443,28 +475,26 @@ impl App {
 
     /// The stick looked for among the partitions, by `stick_identity`.
     pub(crate) fn look_for_stick(&self) -> Look {
-        let mut l = Look { want: self.stick_identity(), ..Look::default() };
-        let Some((serial, label)) = l.want.clone() else { return l };
+        // autorewritten
+        let mut look = Look { want: self.stick_identity(), ..Look::default() };
+        let Some((serial, label)) = &look.want else { return look };
         for dev in self.sys.partitions() {
-            let Some(id) = self.sys.fat_id(&dev) else { continue };
-            if !id.has_label(&label) {
-                continue;
-            }
-            let d = dev.display().to_string();
-            if id.is(&serial, &label) {
-                l.same.push(d);
+            let Some(id) = self.sys.fat_id(&dev).filter(|id| id.has_label(label)) else { continue };
+            let dev = dev.display().to_string();
+            if id.is(serial, label) {
+                look.same.push(dev);
             } else {
-                l.other.push((d, id.serial));
+                look.other.push((dev, id.serial));
             }
         }
-        l
+        look
     }
 
     /// Whether a stick tool runs: `STICK_LOCK` is held.
     pub(crate) fn stick_tool_running(&self) -> bool {
         use std::os::unix::fs::MetadataExt as _;
-        let Ok(m) = fs::symlink_metadata(STICK_LOCK) else { return false };
-        self.sys.read(Path::new("/proc/locks"), 4 << 20).is_some_and(|l| lock_held(&l, m.ino()))
+        let Ok(lock) = fs::symlink_metadata(STICK_LOCK) else { return false };
+        self.sys.read(Path::new("/proc/locks"), 4 << 20).is_some_and(|locks| lock_held(&locks, lock.ino()))
     }
 
     /// The waiting files saved on the partition DEV, mounted read-write
@@ -474,73 +504,65 @@ impl App {
     /// (swapped between that check and the mount): unless it is the one
     /// partition with the stick's serial and label, nothing is written.
     pub(crate) fn save_pending(&mut self, dev: &str) -> Saved {
+        // autorewritten
         let base = self.sys.pending_base();
         let files = waiting(&base);
-        let mut r = Saved::default();
-        if !report::plain_dev(dev) {
-            r.mount = Some(format!("{dev} isn't a device"));
-            return r;
-        }
-        if self.stick_tool_running() {
-            r.refused = Some(s::PENDING_STICK_TOOL.to_string());
-            return r;
-        }
-        let look = self.look_for_stick();
-        let Some((serial, label)) = look.want.clone() else {
-            r.refused = Some(s::pending_not_the_stick(dev));
-            return r;
+        let (serial, label) = match self.check_before_mount(dev) {
+            Ok(want) => want,
+            Err(why_not) => return why_not,
         };
-        if look.same != [dev.to_string()] {
-            r.refused = Some(s::pending_not_the_stick(dev));
-            return r;
-        }
         let mnt = self.session.path("pending-mnt");
         if let Err(e) = sys::own_dir(&mnt, None) {
-            r.mount = Some(e.to_string());
-            return r;
+            return Saved::not_mounted(e.to_string());
         }
         let (mount, umount) = report::mount_argv(self.wh.os, dev, &mnt);
         if let Err(e) = report::run_argv(self, &mount) {
             let _ = fs::remove_dir(&mnt);
-            r.mount = Some(e);
-            return r;
+            return Saved::not_mounted(e);
         }
         // What is mounted is what DEV is now: still the stick, or unmounted
         // unwritten.
         if !self.sys.fat_id(Path::new(dev)).is_some_and(|id| id.is(&serial, &label)) {
-            r.refused = Some(s::pending_not_the_stick(dev));
-            match report::run_argv(self, &umount) {
-                Ok(()) => {
-                    let _ = fs::remove_dir(&mnt);
-                }
-                Err(e) => r.unmount = Some(e),
+            let unmount = report::run_argv(self, &umount).err();
+            if unmount.is_none() {
+                let _ = fs::remove_dir(&mnt);
             }
-            return r;
+            return Saved { unmount, ..Saved::refused(s::pending_not_the_stick(dev)) };
         }
-        let mut done: Vec<&Waiting> = Vec::new();
-        for f in &files {
-            let (dir, name) = f.rel.rsplit_once('/').unwrap_or(("", f.rel.as_str()));
-            match put(&f.path, &mnt.join(dir), name) {
-                Ok(n) => {
-                    r.saved.push(format!("{dir}/{n}"));
-                    done.push(f);
-                }
-                Err(e) => r.failed.push((f.rel.clone(), e.to_string())),
-            }
-        }
-        let un = report::run_argv(self, &umount);
+        let (mut r, copies) = put_all(&files, &mnt);
+        r.unmount = report::run_argv(self, &umount).err();
         let _ = fs::remove_dir(&mnt);
-        if let Err(e) = un {
-            r.unmount = Some(e);
-            return r;
+        // Not unmounted, the stick's files may not all be written: every
+        // waiting copy is kept.
+        if r.unmount.is_none() {
+            for copy in copies {
+                let _ = fs::remove_file(copy);
+            }
+            prune_empty(&base.join("backotter"));
         }
-        for f in done {
-            let _ = fs::remove_file(&f.path);
-        }
-        prune_empty(&base.join("backotter"));
         r
     }
 
+    /// The stick's serial and label, when DEV may be mounted: no stick tool
+    /// runs, and DEV is the one partition that has them.  Else the save's
+    /// result, nothing done.
+    fn check_before_mount(&self, dev: &str) -> Result<(String, String), Saved> {
+        // autorewritten
+        if !report::plain_dev(dev) {
+            return Err(Saved::not_mounted(format!("{dev} isn't a device")));
+        }
+        if self.stick_tool_running() {
+            return Err(Saved::refused(s::PENDING_STICK_TOOL.to_string()));
+        }
+        let look = self.look_for_stick();
+        match look.want {
+            Some(want) if look.same == [dev] => Ok(want),
+            _ => Err(Saved::refused(s::pending_not_the_stick(dev))),
+        }
+    }
+}
+
+impl App {
     /// Before a screen (docs/design/rescue-ram.md, L2): while files wait for
     /// the stick, at most every CHECK_EVERY_S, the stick looked for, and
     /// offered the files when it is back; another stick's notice.  None to

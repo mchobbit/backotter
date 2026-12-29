@@ -1,22 +1,27 @@
 //! A read-only look at an XFS that isn't mounted, whose log may be dirty
-//! (Tiny Hat never unmounts THDATA cleanly at poweroff, docs/design/
-//! tinyhat.md, TH6): what is read is the file system's current state, and
-//! nothing is written to its device.
+//! (Tiny Hat never unmounts THDATA cleanly at poweroff,
+//! docs/design/tinyhat.md, TH6): what is read is the file system's current
+//! state, and nothing is written to its device.
 //!
-//! `ro,norecovery` writes nothing but leaves out every change still only in
-//! the log (stale files and times); `ro` alone replays the log into the
-//! device (a write to the source, and on a write-blocked device the mount
-//! fails).  So: a clean log (`xfs_logprint -t`'s `state: <CLEAN>`, which
-//! only reads) is mounted `ro,norecovery`, as nothing is in the log; any
-//! other (dirty, or not known) through a throwaway device-mapper snapshot of
-//! the device, where the kernel replays the log: the snapshot target only
-//! reads its origin, and its copy-on-write space is a sparse file under
-//! `RUN_DIR` (RAM on the rescue system), unlinked once its loop device has
-//! it.  An XFS the kernel already has (`/sys/fs/xfs/NAME`: mounted, or a
-//! mount detached but still in use) is mounted as it is: a second mount
-//! takes the kernel's own, and replays nothing.  Without a snapshot to be
-//! had (no dmsetup or losetup, no dm-snapshot), the caller refuses rather
-//! than read stale state or write the source.
+//! Neither usual read-only mount does both.  `ro,norecovery` writes nothing
+//! but leaves out every change still only in the log (stale files and
+//! times); `ro` alone replays the log into the device (a write to the
+//! source, and on a write-blocked device the mount fails).  So it depends on
+//! the log:
+//!
+//! - Clean (`xfs_logprint -t`, which only reads, says `state: <CLEAN>`):
+//!   nothing is in the log, so the device is mounted `ro,norecovery`.
+//! - Dirty, or not known: the kernel replays the log into a throwaway
+//!   device-mapper snapshot of the device, and that is mounted.  The
+//!   snapshot target only reads its origin; its copy-on-write space is a
+//!   sparse file under `RUN_DIR` (RAM on the rescue system), unlinked once
+//!   its loop device has it.
+//! - The kernel has the XFS already (`/sys/fs/xfs/NAME`: mounted, or a mount
+//!   detached but still in use): mounted as if clean, since a second mount
+//!   takes the kernel's own, and replays nothing.
+//!
+//! Without a snapshot to be had (no dmsetup or losetup, no dm-snapshot), the
+//! caller refuses rather than read stale state or write the source.
 //!
 //! The snapshot goes away by itself with its mount: its loop device is
 //! detached at once (the kernel then lets it go when device-mapper does)
@@ -83,6 +88,14 @@ pub fn state(sys: &Sys, dev: &str, kname: &str) -> Log {
         Some(Some(true)) => Log::Clean,
         Some(Some(false)) => Log::Dirty,
         _ => Log::Unknown(format!("xfs_logprint -t {dev} gave no state")),
+    }
+}
+
+/// Why LOG needs a replay, for a message.
+pub fn why_replay(log: &Log) -> String {
+    match log {
+        Log::Unknown(why) => format!("whether its log is clean isn't known ({why})"),
+        _ => "its log is dirty (not cleanly unmounted)".into(),
     }
 }
 
@@ -192,49 +205,6 @@ pub fn ready(sys: &Sys, dev: &str, kname: &str, tag: &str) -> (Log, Result<How, 
     (log, r)
 }
 
-/// Why LOG needs a replay, for a message.
-pub fn why_replay(log: &Log) -> String {
-    match log {
-        Log::Unknown(why) => format!("whether its log is clean isn't known ({why})"),
-        _ => "its log is dirty (not cleanly unmounted)".into(),
-    }
-}
-
-/// DIR as a mount point: absolute, not `/`, no `.` or `..`.
-fn plain_dir(dir: &str) -> Option<String> {
-    let d = dir.trim_end_matches('/');
-    let mut parts = d.strip_prefix('/')?.split('/');
-    parts
-        .all(|c| !matches!(c, "" | "." | ".."))
-        .then(|| d.to_string())
-}
-
-/// The command's arguments: DEVICE and DIR.
-fn parse_args(args: &[String]) -> Result<(String, String), String> {
-    device_and_dir(args, USAGE)
-}
-
-/// ARGS as DEVICE and DIR (a device under /dev, a mount point), or why
-/// not, ending with USAGE: `xfs-mount`'s and `ro-mount`'s
-/// (`crate::rolog`).
-pub(crate) fn device_and_dir(args: &[String], usage: &str) -> Result<(String, String), String> {
-    let [dev, dir] = args else {
-        return Err(usage.to_string());
-    };
-    if args.iter().any(|a| a.contains('\0')) {
-        return Err(format!("a NUL in an argument\n{usage}"));
-    }
-    if !dev.starts_with("/dev/") || dev.len() == "/dev/".len() {
-        return Err(format!("{dev:?} isn't a device (/dev/...)\n{usage}"));
-    }
-    let dir = plain_dir(dir).ok_or_else(|| {
-        format!(
-            "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{usage}"
-        )
-    })?;
-    Ok((dev.clone(), dir))
-}
-
 /// Mounts the XFS on DEV at DIR read-only as `ready` says: what was done.
 ///
 /// # Errors
@@ -274,6 +244,41 @@ pub fn mount(sys: &Sys, dev: &str, kname: &str, dir: &str) -> Result<String, Str
             )
         }
     })
+}
+
+/// DIR as a mount point: absolute, not `/`, no `.` or `..`.
+fn plain_dir(dir: &str) -> Option<String> {
+    let d = dir.trim_end_matches('/');
+    let mut parts = d.strip_prefix('/')?.split('/');
+    parts
+        .all(|c| !matches!(c, "" | "." | ".."))
+        .then(|| d.to_string())
+}
+
+/// The command's arguments: DEVICE and DIR.
+fn parse_args(args: &[String]) -> Result<(String, String), String> {
+    device_and_dir(args, USAGE)
+}
+
+/// ARGS as DEVICE and DIR (a device under /dev, a mount point), or why
+/// not, ending with USAGE: `xfs-mount`'s and `ro-mount`'s
+/// (`crate::rolog`).
+pub(crate) fn device_and_dir(args: &[String], usage: &str) -> Result<(String, String), String> {
+    let [dev, dir] = args else {
+        return Err(usage.to_string());
+    };
+    if args.iter().any(|a| a.contains('\0')) {
+        return Err(format!("a NUL in an argument\n{usage}"));
+    }
+    if !dev.starts_with("/dev/") || dev.len() == "/dev/".len() {
+        return Err(format!("{dev:?} isn't a device (/dev/...)\n{usage}"));
+    }
+    let dir = plain_dir(dir).ok_or_else(|| {
+        format!(
+            "{dir:?} isn't a directory to mount on (an absolute path other than /, without . or ..)\n{usage}"
+        )
+    })?;
+    Ok((dev.clone(), dir))
 }
 
 /// `bko-holt xfs-mount DEVICE DIR`.

@@ -88,7 +88,7 @@ enum Fw {
 }
 
 /// UUID's 16 bytes, as ext4 and swap store them.
-fn uuid_bytes(uuid: &str) -> Vec<u8> {
+pub(super) fn uuid_bytes(uuid: &str) -> Vec<u8> {
     let hex = uuid.replace('-', "");
     (0..16)
         .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
@@ -97,7 +97,7 @@ fn uuid_bytes(uuid: &str) -> Vec<u8> {
 
 /// The boot entry the firmware makes by itself for a whole `NVMe` disk (the
 /// rehearsal's Boot0002): no partition and no file in it.
-fn firmwares_own_entry() -> Vec<u8> {
+pub(super) fn firmwares_own_entry() -> Vec<u8> {
     let mut path = vec![2u8, 1, 12, 0, 0xd0, 0x41, 0x03, 0x0a, 0, 0, 0, 0];
     path.extend([1u8, 1, 6, 0, 0, 4]);
     path.extend([3u8, 23, 16, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -270,7 +270,7 @@ pub(super) fn vitruvian_bios_dump() -> Value {
 }
 
 /// V's plan with EXTRA options, each disk mapped onto itself.
-fn plan_of(v: &Value, extra: &[&str]) -> Built {
+pub(super) fn plan_of(v: &Value, extra: &[&str]) -> Built {
     plan_without(v, extra, "")
 }
 
@@ -298,7 +298,7 @@ fn plan_without(v: &Value, extra: &[&str], left: &str) -> Built {
     )
 }
 
-fn stage(b: &Built, st: Stage) -> String {
+pub(super) fn stage(b: &Built, st: Stage) -> String {
     b.stage(st).iter().map(Cmd::shell).collect()
 }
 
@@ -645,14 +645,17 @@ const ENTRIES: [(&[u8], u8, &[u8]); 8] = [
 
 /// BT's `efibootmgr --create` commands, each entry's label and loader,
 /// first in the restored boot order first (each new one goes first).
-fn entries_made(bt: &str) -> Vec<(String, String)> {
+pub(super) fn entries_made(bt: &str) -> Vec<(String, String)> {
     let mut made: Vec<(String, String)> = bt
         .lines()
         .filter(|l| l.starts_with("efibootmgr --quiet --create "))
         .map(|l| {
             let (_, l) = l.split_once(" --label ").unwrap();
             let (label, file) = l.split_once(" --loader ").unwrap();
-            (label.to_string(), file.trim_matches('\'').to_string())
+            (
+                label.trim_matches('\'').to_string(),
+                file.trim_matches('\'').to_string(),
+            )
         })
         .collect();
     made.reverse();
@@ -660,7 +663,7 @@ fn entries_made(bt: &str) -> Vec<(String, String)> {
 }
 
 /// BT's commands, without the comments.
-fn commands(bt: &str) -> String {
+pub(super) fn commands(bt: &str) -> String {
     bt.lines()
         .filter(|l| !l.starts_with('#'))
         .fold(String::new(), |a, l| a + l + "\n")
@@ -817,7 +820,7 @@ fn planned_from(v: &Value, extra: &[&str]) -> (String, Vec<String>) {
     (commands(&stage(&b, Stage::Boot)), b.notes)
 }
 
-fn warnings(notes: &[String]) -> Vec<&String> {
+pub(super) fn warnings(notes: &[String]) -> Vec<&String> {
     notes.iter().filter(|n| n.starts_with("WARNING")).collect()
 }
 

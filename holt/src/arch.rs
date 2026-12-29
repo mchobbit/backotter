@@ -51,7 +51,7 @@ pub(crate) struct Names {
     pub grub: &'static str,
     /// shim, as shim's packages name it.  (`MokManager`, mmx64.efi or
     /// mmaa64.efi, and shim's fallback, fbx64.efi or fbaa64.efi, come back
-    /// with the ESP; nothing reads them by name.)
+    /// with the ESP; only a WARNING of load's looks for the latter.)
     pub shim: &'static str,
     /// systemd-boot's EFI binary, as bootctl installs it.
     pub systemd_boot: &'static str,

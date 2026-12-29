@@ -201,33 +201,31 @@ pub(super) struct Seed {
     device: String,
 }
 
+/// What the superblock on D says under KEY.
+fn detail<'a>(d: &'a Dev, key: &str) -> Option<&'a Value> {
+    let details = &d.contents.first()?.details.0;
+    details.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
 /// The mounted btrfs that are built on seed devices, by UUID: the kernel
 /// lists those with its devices, though each has a UUID of its own.
 pub(super) fn built_on_seeds(sys: &Sys, ctx: &Ctx<'_>) -> BTreeMap<String, Vec<Seed>> {
-    let seeding = |d: &Dev| {
-        let c = d.contents.first();
-        c.is_some_and(|c| c.details.0.iter().any(|(k, _)| k == "seeding"))
-    };
-    let mut out = BTreeMap::new();
+    // autorewritten
+    let mut built = BTreeMap::new();
     for uuid in sys.list("/sys/fs/btrfs") {
-        let names = sys.list(&format!("/sys/fs/btrfs/{uuid}/devices"));
-        let seeds: Vec<Seed> = names
-            .iter()
-            .filter_map(|n| ctx.dev(n).filter(|d| seeding(d)))
-            .filter_map(|d| {
-                let device = d.b.name.clone();
-                Some(Seed {
-                    uuid: d.fs_uuid()?,
-                    device,
-                })
-            })
-            .filter(|s| s.uuid != uuid)
-            .collect();
+        let mut seeds = Vec::new();
+        for device in sys.list(&format!("/sys/fs/btrfs/{uuid}/devices")) {
+            let seeding = ctx.dev(&device).filter(|d| detail(d, "seeding").is_some());
+            match seeding.and_then(Dev::fs_uuid) {
+                Some(its) if its != uuid => seeds.push(Seed { uuid: its, device }),
+                _ => {}
+            }
+        }
         if !seeds.is_empty() {
-            out.insert(uuid, seeds);
+            built.insert(uuid, seeds);
         }
     }
-    out
+    built
 }
 
 /// The report's line for each seed device of BUILT: a restore stops at it
@@ -243,36 +241,39 @@ pub(super) fn warn_seeds(
     dm: &[Value],
     sources: &[BackupSource],
 ) {
-    let raw = |n: &str| {
+    // autorewritten
+    let is_raw = |name: &str| {
         dm.iter().any(|d| {
-            d.get_str("name") == Some(n) && d.get("raw_volume").is_some_and(|r| !r.is_null())
+            d.get_str("name") == Some(name) && d.get("raw_volume").is_some_and(|r| !r.is_null())
         })
     };
+    let hidden = |m: &Mount| crate::mounts::hidden(ctx.mounts, m);
     for (uuid, seeds) in built {
-        let devs: Vec<&Dev> = ctx
-            .devs
-            .iter()
+        let devs = ctx.devs.iter();
+        let devs: Vec<&Dev> = devs
             .filter(|d| d.fs_uuid().as_ref() == Some(uuid))
             .collect();
         let mounts = mounts_of(sys, ctx, &devs);
-        let at = mounts.first().map_or("MOUNTPOINT", |m| m.target.as_str());
-        let hidden = |m: &&&Mount| crate::mounts::hidden(ctx.mounts, m);
-        let seen = mounts.iter().find(|m| !hidden(m));
-        let read = sources
-            .iter()
-            .filter_map(|s| s.device.as_deref())
-            .any(|n| devs.iter().any(|d| d.b.name == n) || seeds.iter().any(|s| s.device == n));
-        let has = if read && !mounts.iter().any(|m| hidden(&m)) {
+
+        let is_its = |name: &str| {
+            devs.iter().any(|d| d.b.name == name) || seeds.iter().any(|s| s.device == name)
+        };
+        let mut backed_up = sources.iter().filter_map(|s| s.device.as_deref());
+        let has = if backed_up.any(is_its) && !mounts.iter().any(|m| hidden(m)) {
             "a backup has its files, but "
         } else {
             ""
         };
-        let (first, on) = match seen {
-            Some(m) => ("", m.target.as_str()),
-            None if mounts.is_empty() => ("", "MOUNTPOINT"),
+
+        // The seed is taken out at a mount that is seen.  Where none is, one has
+        // to be uncovered, or made (MOUNTPOINT), first.
+        let at = mounts.first().map_or("MOUNTPOINT", |m| m.target.as_str());
+        let (first, on) = match mounts.iter().find(|m| !hidden(m)) {
+            Some(seen) => ("", seen.target.as_str()),
+            None if mounts.is_empty() => ("", at),
             None => ("unmount what hides it and ", at),
         };
-        for Seed { uuid: seed, device } in seeds.iter().filter(|s| !raw(&s.device)) {
+        for Seed { uuid: seed, device } in seeds.iter().filter(|s| !is_raw(&s.device)) {
             let path = ctx.dev(device).map(|d| d.b.dev_path()).unwrap_or_default();
             sys.warn(format!(
                 "btrfs {uuid}, mounted at {at}, is built on the seed device {device} (btrfs {seed}): {has}a restore doesn't make that again, and stops before it wipes anything; to avoid that, {first}take the seed out (btrfs device remove {path} {on}) and back up again"
@@ -281,79 +282,59 @@ pub(super) fn warn_seeds(
     }
 }
 
+/// Whether nothing is over D or its disk.  A multipath path, an md member or
+/// an LVM layer shows the superblock of what is over it, and stays with that.
+fn nothing_over(ctx: &Ctx<'_>, d: &Dev) -> bool {
+    let disk = d.b.parent.as_deref().and_then(|p| ctx.dev(p));
+    d.b.holders.is_empty() && disk.is_none_or(|disk| disk.b.holders.is_empty())
+}
+
 /// Whether D holds a whole btrfs by itself: its superblock counts one
-/// device, and D is a disk or partition with nothing over it or its disk (a
-/// multipath path, an md member or an LVM layer shows another device's
-/// superblock, and stays with it).
+/// device, and D is a disk or partition with nothing over it or its disk
+/// (`nothing_over`).
 fn alone(ctx: &Ctx<'_>, d: &Dev) -> bool {
-    let free = |x: &Dev| x.b.holders.is_empty();
     d.read_ok
         && matches!(d.b.kind, Kind::Disk | Kind::Partition)
-        && free(d)
-        && d.b
-            .parent
-            .as_deref()
-            .and_then(|p| ctx.dev(p))
-            .is_none_or(free)
-        && d.contents
-            .first()
-            .and_then(|c| c.details.0.iter().find(|(k, _)| k == "num_devices"))
-            .and_then(|(_, v)| v.as_u64())
-            == Some(1)
+        && nothing_over(ctx, d)
+        && detail(d, "num_devices").and_then(Value::as_u64) == Some(1)
 }
 
 /// DEVS, the devices with btrfs fsid UUID, as (its devices, the copies of
 /// them): a copy is one the mounted btrfs's sysfs doesn't list
 /// (/sys/fs/btrfs/UUID/devices/NAME) though one it lists has its devid,
-/// mounted nowhere, with nothing over it or its disk (a thin snapshot of a
-/// device, which has its superblock; audit b1 review).  A multipath path,
-/// an md member or an LVM layer shows the superblock of what is over it,
-/// and stays with it, as in `alone`.  Such a copy is no device of the btrfs: an entry of
-/// its own, as `alone`'s twins get, so that load doesn't make the btrfs over
-/// it.  None where there is no copy, or nothing mounts the btrfs (sysfs has
-/// no list then).
+/// mounted nowhere, with nothing over it or its disk (`nothing_over`), as a
+/// thin snapshot of a device is, which has its superblock (audit b1 review).  Such a
+/// copy is no device of the btrfs: an entry of its own, as `alone`'s twins
+/// get, so that load doesn't make the btrfs over it.  None where there is no
+/// copy, or nothing mounts the btrfs (sysfs has no list then).
 fn copies_apart<'a>(
     sys: &Sys,
     ctx: &Ctx<'_>,
     uuid: &str,
     devs: &[&'a Dev],
 ) -> Option<(Vec<&'a Dev>, Vec<&'a Dev>)> {
+    // autorewritten
     let dir = format!("/sys/fs/btrfs/{uuid}/devices");
     if devs.len() < 2 || !sys.is_dir(&dir) {
         return None;
     }
-    let listed = |d: &Dev| sys.exists(&format!("{dir}/{}", d.b.name));
-    let devid = |d: &Dev| {
-        d.contents
-            .first()
-            .and_then(|c| c.details.0.iter().find(|(k, _)| k == "device"))
-            .and_then(|(_, v)| v.get("devid"))
-            .and_then(Value::as_u64)
-    };
-    let ids: Vec<u64> = devs
-        .iter()
-        .filter(|d| listed(d))
-        .filter_map(|d| devid(d))
-        .collect();
-    let free = |x: &Dev| x.b.holders.is_empty();
-    let copy = |d: &Dev| {
-        !listed(d)
-            && free(d)
-            && d.b
-                .parent
-                .as_deref()
-                .and_then(|p| ctx.dev(p))
-                .is_none_or(free)
-            && devid(d).is_some_and(|i| ids.contains(&i))
+    let is_listed = |d: &Dev| sys.exists(&format!("{dir}/{}", d.b.name));
+    let devid = |d: &Dev| detail(d, "device")?.get_u64("devid");
+    let listed = devs.iter().filter(|d| is_listed(d));
+    let listed_ids: Vec<u64> = listed.filter_map(|d| devid(d)).collect();
+    let is_copy = |d: &Dev| {
+        !is_listed(d)
+            && nothing_over(ctx, d)
+            && devid(d).is_some_and(|id| listed_ids.contains(&id))
             && mounts_of(sys, ctx, &[d]).is_empty()
     };
-    let (copies, members): (Vec<&Dev>, Vec<&Dev>) = devs.iter().copied().partition(|d| copy(d));
+    let (copies, members): (Vec<&Dev>, Vec<&Dev>) = devs.iter().copied().partition(|d| is_copy(d));
     (!copies.is_empty() && !members.is_empty()).then_some((members, copies))
 }
 
 /// Whether D is one of a thin pool's own devices (LVM's `_tdata`,
 /// `_tmeta`, `-tpool` and the visible pool LV over them, `lv_layer` in
-/// storage.dm_devices, and the raid1, mirror or cache sub-LVs under them:
+/// `storage.dm_devices`, and the raid1, mirror or cache sub-LVs under them:
 /// `crate::probe::lvm::thin_pool_own`, which load/layout.rs's
 /// `thin_pool_own` asks of a dump too): the start of its data is a thin
 /// LV's first chunk, so it shows that LV's superblock (a btrfs as the
@@ -361,20 +342,20 @@ fn copies_apart<'a>(
 /// audit D2), nor holding what an fstab or crypttab tag names
 /// (`Ctx::tag`).
 pub(super) fn thin_pool_own(ctx: &Ctx<'_>, d: &Dev) -> bool {
+    // autorewritten
     use crate::probe::lvm::LvDev;
-    let dev = |n: &str| {
-        let x = ctx.dev(n)?;
-        let rest = x.b.dm_uuid.as_deref()?.strip_prefix("LVM-")?;
+    let lv = |name: &str| {
+        let b = &ctx.dev(name)?.b;
+        // The VG's UUID and the LV's, of 32 characters each, then "-LAYER".
+        let uuids = b.dm_uuid.as_deref()?.strip_prefix("LVM-")?;
+        let layer = uuids.get(64..).map(|l| l.trim_start_matches('-'));
         Some(LvDev {
-            layer: rest
-                .get(64..)
-                .map(|l| l.trim_start_matches('-'))
-                .filter(|l| !l.is_empty()),
-            vg: rest.get(..32),
-            holders: x.b.holders.iter().map(String::as_str).collect(),
+            layer: layer.filter(|l| !l.is_empty()),
+            vg: uuids.get(..32),
+            holders: b.holders.iter().map(String::as_str).collect(),
         })
     };
-    crate::probe::lvm::thin_pool_own(&d.b.name, &dev)
+    crate::probe::lvm::thin_pool_own(&d.b.name, &lv)
 }
 
 /// The btrfs mounts of DEVS.

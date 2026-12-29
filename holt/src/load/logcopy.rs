@@ -224,24 +224,26 @@ pub fn main(args: &[String]) -> u8 {
             0
         }
         Err(e) => {
-            let (said, code) = not_copied(&e, dir, &src, cfg!(target_os = "freebsd"));
+            let (said, code) = not_copied(&e, root, dir, &src, cfg!(target_os = "freebsd"));
             eprintln!("bko-holt log-copy: {said}");
             code
         }
     }
 }
 
-/// What `main` says when E kept the log SRC out of DIR, and its exit status.  FREEBSD
+/// What `main` says when E kept the log SRC out of ROOT's DIR, and its exit status.  FREEBSD
 /// (`MidnightBSD` too): a warning, as all is restored by then, and a flag of the
 /// source's (`schg` on /var/log) must not fail the restore.  The flag stays: it guards
 /// that system's logs, and this one is only ours.  Elsewhere
 /// an error, as before: a step after it may need the copy (ostree.rs's label).
-fn not_copied(e: &str, dir: &str, src: &str, freebsd: bool) -> (String, u8) {
+fn not_copied(e: &str, root: &str, dir: &str, src: &str, freebsd: bool) -> (String, u8) {
     if !freebsd {
         return (e.to_string(), 1);
     }
+    // (The restored system's own path: load has unmounted ROOT when this is read.)
+    let dir = dir.strip_prefix(root).unwrap_or(dir);
     let said = format!(
-        "warning: this restore's log isn't in the restored system's {dir}: {e}. The restore doesn't need it there, and a log that is there is an earlier restore's. To keep this one, copy {src} before you stop the rescue system"
+        "warning: this restore's log couldn't be copied whole to the restored system's {dir}: {e}. The restore doesn't need it there. What is there can be from an earlier restore, or a part of this one's. To keep this log, copy {src} from the rescue system before you stop that"
     );
     (said, 0)
 }
@@ -279,10 +281,11 @@ mod tests {
     #[test]
     fn a_log_that_cant_be_copied_fails_no_freebsd_restore() {
         let e = "/t/var/log/bko-holt: Operation not permitted (os error 1)";
-        assert_eq!(not_copied(e, "/t/var/log/bko-holt", "/r/log", false), (e.to_string(), 1));
-        let (said, code) = not_copied(e, "/t/var/log/bko-holt", "/r/log", true);
+        assert_eq!(not_copied(e, "/t", "/t/var/log/bko-holt", "/r/log", false), (e.to_string(), 1));
+        let (said, code) = not_copied(e, "/t", "/t/var/log/bko-holt", "/r/log", true);
         assert!(code == 0 && said.starts_with("warning: ") && !said.contains('\n'), "{said}");
-        assert!(said.contains(e) && said.contains("copy /r/log before"), "{said}");
+        assert!(said.contains(e) && said.contains("copy /r/log from the rescue system before"), "{said}");
+        assert!(said.contains("system's /var/log/bko-holt: ") && said.contains("a part of this one's"), "{said}");
     }
 
     fn read(p: impl AsRef<Path>) -> String {

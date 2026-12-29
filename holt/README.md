@@ -1083,25 +1083,31 @@ backup, or it is a link, or its folder leads outside the restored system), `load
 warns.
 
 A file or folder of the source can have a flag that stops a write or a deletion
-(`schg`, `uchg`, `sappnd` or `uappnd`; `ls -lo` shows it).  On FreeBSD and
-MidnightBSD `load` clears it for a moment where it must, and sets it again, also
-when the write failed or you press Ctrl-C: on `zpool.cache`, on GELI's metadata
-backups (`/var/backups/*.eli`, `/boot/*.eli`) and their folder, and on the top
-folder of a UFS that had no `.snap`.  If it can't set a flag again, a warning
-names the file and gives the command.  If the power goes or the step is killed in
-that moment, the flag is lost: running `load` again can't know it, as the dump
-doesn't have it.  Then set it by hand on the restored system, for instance
-`chflags schg /etc/zfs/zpool.cache`.  Three things differ:
+(`schg`, `uchg`, `sappnd` or `uappnd`), or a deletion alone (`sunlnk` or
+`uunlnk`); `ls -lo` shows it.  On FreeBSD and MidnightBSD `load` clears it for a
+moment where it must, and sets it again, also when the write failed or you press
+Ctrl-C: on `zpool.cache`, on GELI's metadata backups (`/var/backups/*.eli`,
+`/boot/*.eli`) and their folder, and on the top folder of a UFS that had no
+`.snap`.  If it can't set a flag again, a warning names the file and gives the
+command for the restored system.  If the power goes or the step is killed while
+a flag is cleared, the flag is lost: running `load` again can't know it, as the
+dump doesn't have it.  Then set it by hand on the restored system, for instance
+`chflags schg /etc/zfs/zpool.cache`.  If the rescue system's `kern.securelevel`
+is above 0, `schg`, `sappnd` and `sunlnk` can't be cleared: the step says so,
+and that the rescue system must be started again first.  Three things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
   name, `load` deletes the old backup, flags and all; the new one has none, and a
   warning gives the command.  If the old one can't be deleted, a warning says so.
 - A link that leads out of the restored system while `load` runs is left as it is,
   and a warning says so: an absolute link does, as it leads into the rescue
-  system then.  That holds for a GELI backup, `/var/backups`, `/boot`, `.snap` and
-  `zpool.cache`.  A link that stays in the restored system is followed.
+  system then.  That holds for a GELI backup, and on the way to `/var/backups`,
+  `/boot`, a `.snap` or a `zpool.cache`.  Such a link that stays in the restored
+  system is followed.  A `.snap` or `zpool.cache` that is a link itself is always
+  left as it is.
 - `load` clears no flag for the copy of its own log in `/var/log/bko-holt`.  If a
-  flag or anything else stops that copy, `load` warns and goes on.
+  flag or anything else stops that copy, `load` warns and goes on.  What is there
+  then can be from an earlier restore, or a part of this one's.
 
 On FreeBSD and MidnightBSD, a backup of the running system has the ZFS
 datasets that are mounted, and `load` mounts each where the source had it:

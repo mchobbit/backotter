@@ -1,7 +1,7 @@
 //! fstab, mounts, swaps, and every other name of a device: each must be found
 //! in the layout.
 
-use super::disks::{Disk, Part};
+use super::disks::{self, Disk, Part};
 use super::facts::Facts;
 use super::make::{NO_RECORD, Words, Work, guid};
 use super::mountlist::MountRow;
@@ -389,14 +389,14 @@ impl Named {
     }
 }
 
-/// Mindi's own reason for leaving SPEC out of the mountlist.
+/// Mindi's own reason for leaving SPEC out of the mountlist, for the end of a
+/// sentence.
 fn reason(facts: &Facts, spec: &str) -> String {
-    let mut all = facts.excluded.iter();
-    let why = all.find(|(d, _)| d == spec);
-    why.map_or_else(String::new, |(d, why)| {
-        let (d, why) = (show(d.as_bytes()), show(why.as_bytes()));
-        format!(".  Mondo left {d} out: {why}")
-    })
+    let Some((device, why)) = facts.excluded.iter().find(|(d, _)| d == spec) else {
+        return String::new();
+    };
+    let (device, why) = (show(device.as_bytes()), show(why.as_bytes()));
+    format!(".  Mondo left {device} out: {why}")
 }
 
 /// That the files below the mount point of L are none of what L names, whose
@@ -408,11 +408,12 @@ fn reason(facts: &Facts, spec: &str) -> String {
 /// encrypted one that was opened by a name without a digit.  `df` alone won't do:
 /// it doesn't have what is mounted when somebody looks (`x-systemd.automount`).
 fn idle(facts: &Facts, l: &FstabLine) -> Result<(), String> {
+    // autorewritten
     if !optional(l) || refuse::system_dir(&l.file) {
         return Err(String::new());
     }
     // One without `/` can't be the whole list.
-    let whole = |m: &&Vec<Mounted>| m.iter().any(|m| m.target == "/");
+    let whole = |all: &&Vec<Mounted>| all.iter().any(|m| m.target == "/");
     let Some(mounts) = facts.mounts.here().filter(whole) else {
         let text = ".  The backup has files from there, and without the log's list of mounts it \
                     can't be told what they were on";
@@ -420,12 +421,12 @@ fn idle(facts: &Facts, l: &FstabLine) -> Result<(), String> {
     };
     let rows = facts.mountlist.here().into_iter().flatten();
     let rows = rows.map(|r| (&r.device, &r.mount));
+    let mounts = mounts.iter().map(|m| (&m.source, &m.target));
     let df = facts.df.here().into_iter().flatten();
-    let all = mounts.iter().map(|m| (&m.source, &m.target));
-    let mut all = rows.chain(all).chain(df.map(|d| (&d.device, &d.target)));
-    match all.find(|(_, at)| **at == l.file) {
+    let df = df.map(|d| (&d.device, &d.target));
+    match rows.chain(mounts).chain(df).find(|(_, at)| **at == l.file) {
         None => Ok(()),
-        Some((d, _)) => Err(format!(", though {} was there", show(d.as_bytes()))),
+        Some((device, _)) => Err(format!(", though {} was there", show(device.as_bytes()))),
     }
 }
 
@@ -434,8 +435,9 @@ fn is_of(l: &FstabLine, r: &MountRow) -> bool {
     if !is_swap(l) {
         return r.mount == l.file;
     }
-    let id = ["UUID", "LABEL"].iter().find_map(|t| tag(&l.spec, t));
-    r.mount == "swap" && (r.device == l.spec || (id.is_some() && r.id == id))
+    // All swaps have the same mount point, so it takes a name.
+    let id = || tag(&l.spec, "UUID").or_else(|| tag(&l.spec, "LABEL"));
+    r.mount == "swap" && (r.device == l.spec || id().is_some_and(|id| r.id == Some(id)))
 }
 
 /// An open point for a disk or a volume group that isn't made: WHAT, and WHY.
@@ -447,16 +449,16 @@ pub(super) fn not_made(
     rows: &[&MountRow],
     set: Option<String>,
 ) {
+    // autorewritten
     let lines = work.facts.fstab.here().into_iter().flatten();
-    let of_it = |l: &&FstabLine| rows.iter().any(|r| is_of(l, r));
-    let waits = lines.filter(of_it).filter(|l| !optional(l)).count();
-    let its = if waits > 1 {
-        "each of its lines"
-    } else {
-        "its line"
+    let waits = lines.filter(|l| !optional(l) && rows.iter().any(|r| is_of(l, r)));
+    let (its, level) = match waits.count() {
+        0 => ("", None),
+        1 => ("its line", Some(Level::Start)),
+        _ => ("each of its lines", Some(Level::Start)),
     };
     let mut risk = String::new();
-    if waits > 0 {
+    if level.is_some() {
         risk = format!(
             "the restored system waits for it at boot, and may stop there: put nofail into {its} \
              in /etc/fstab before the first start.  "
@@ -470,7 +472,7 @@ pub(super) fn not_made(
         what,
         why: why.into(),
         risk,
-        level: (waits > 0).then_some(Level::Start),
+        level,
         change: set.into_iter().collect(),
     };
     let from = (Whence::Record, "mountlist.txt");
@@ -480,133 +482,135 @@ pub(super) fn not_made(
 
 /// The disk or the volume group that what L names is on, if that isn't made.
 fn left_out(work: &Work<'_>, l: &FstabLine) -> Option<String> {
-    let mut rows = work.facts.mountlist.here().into_iter().flatten();
+    // autorewritten
+    let rows = work.facts.mountlist.here().into_iter().flatten();
+    let mut rows = rows.filter(|r| is_of(l, r) && work.device(&r.device).is_none());
     rows.find_map(|r| {
-        let same = is_of(l, r);
-        let group = volumes::lv_of(&r.device).map(|(group, _)| group);
-        let name = r.device.trim_start_matches("/dev/");
-        let disk = || super::disks::split(name).map(|(disk, _)| disk.to_string());
-        let on = group
-            .or_else(disk)
-            .filter(|on| work.marks.away.contains_key(on));
-        on.filter(|_| same && work.device(&r.device).is_none())
+        let on = if let Some((group, _)) = volumes::lv_of(&r.device) {
+            group
+        } else {
+            let name = r.device.trim_start_matches("/dev/");
+            disks::split(name)?.0.to_string()
+        };
+        work.marks.away.contains_key(&on).then_some(on)
     })
 }
 
+/// The lines of `/etc/fstab` as the layout has them, each with its device.
 fn fstab(work: &mut Work<'_>, open: &mut Named) -> Result<Vec<Value>, Refusal> {
+    // autorewritten
     let facts = work.facts;
     let lines: &[FstabLine] = facts.fstab.here().map_or(&[], |l| l);
     let mut found: Vec<Option<String>> = Vec::new();
-    let (mut missing, mut away, mut aside) = (Vec::new(), Vec::new(), Vec::new());
     for l in lines {
-        let at = l.file.starts_with('/').then_some(l.file.as_str());
-        let name = if on_disk(l) {
-            // One that is made empty can't be mounted.
-            resolve(work, &l.spec, at).filter(|(n, _)| work.contents.contains_key(n))
-        } else {
-            None
-        };
-        let (spec, file) = (show(l.spec.as_bytes()), show(l.file.as_bytes()));
-        let Some((name, how)) = name else {
-            found.push(None);
-            let on = left_out(work, l).filter(|_| on_disk(l));
-            if let Some(on) = on {
-                away.push((l.line, on));
-            } else if on_disk(l) {
-                let why = reason(facts, &l.spec);
-                if at.is_some_and(|m| refuse::needed(facts, m)) {
-                    if let Err(but) = idle(facts, l) {
-                        let text = format!(
-                            "/etc/fstab, line {}, names {spec} for {file}, which nothing in \
-                             the backup has{but}{why}",
-                            l.line
-                        );
-                        return Err(Refusal::new("reference", text));
-                    }
-                }
-                missing.push((l, why));
-            }
-            continue;
-        };
-        let text = format!("/etc/fstab has {spec} for {file}");
-        if optional(l) && how != How::Safe {
-            let text = format!("{text}, a name that the new disk may not have");
-            work.marks.note("device_name", text);
-        } else {
-            open.add(how, text);
-        }
-        agrees(work, l, &name)?;
-        if let Some(option) = signs::aside(&l.options) {
-            aside.push((l, option, name.clone()));
-        }
-        found.push(Some(name));
+        found.push(line_device(work, l, open)?);
     }
     if work.uefi {
         esp(work, lines, &found)?;
     }
-    let root = lines
-        .iter()
-        .zip(&found)
-        .any(|(l, f)| l.file == "/" && f.is_some());
-    if !root {
+    let all = || lines.iter().zip(&found);
+    if !all().any(|(l, device)| l.file == "/" && device.is_some()) {
         let text = "/etc/fstab has no line for / that names a device of the backup";
         return Err(Refusal::new("reference", text));
     }
     let keep = once(work, lines, &found)?;
-    let place = |line: u32| {
-        let all = lines.iter().zip(&keep).filter(|(_, k)| **k);
-        all.map(|x| x.0).position(|o| o.line == line)
-    };
-    for (line, on) in away {
-        if let Some(k) = place(line) {
-            work.marks
-                .lacks(&on, format!("/storage/fstab/{k}/resolves_to"));
+    let used = all().zip(keep).filter(|(_, keep)| *keep);
+    let kept: Vec<_> = used.map(|(line, _)| line).collect();
+    // Which place a line has in the layout is known only now, so what is to be said of some
+    // had to wait.  `None` for one that isn't kept: what it names is missing all the same.
+    let place = |l: &FstabLine| kept.iter().position(|(k, _)| k.line == l.line);
+
+    for (l, _) in all().filter(|(l, device)| device.is_none() && on_disk(l)) {
+        if let Some(on) = left_out(work, l) {
+            if let Some(k) = place(l) {
+                let path = format!("/storage/fstab/{k}/resolves_to");
+                work.marks.lacks(&on, path);
+            }
+        } else {
+            gone(work, l, &reason(facts, &l.spec), place(l));
         }
     }
-    for (l, why) in missing {
-        gone(work, l, &why, place(l.line));
-    }
-    for (l, option, name) in aside {
-        alone(work, l, option, &name, place(l.line));
+    for (l, device) in all() {
+        if let (Some(name), Some(option)) = (device, signs::aside(&l.options)) {
+            alone(work, l, option, name, place(l));
+        }
     }
     copies(work, lines);
     let mut out = Vec::new();
-    for (l, name) in lines
-        .iter()
-        .zip(found)
-        .enumerate()
-        .filter(|(i, _)| keep[*i])
-        .map(|x| x.1)
-    {
-        let mut options = l.options.clone();
-        if let Some(name) = &name {
-            let path = format!("/storage/fstab/{}/resolves_to", out.len());
-            work.marks.value(path, Whence::File, "/etc/fstab");
-            if work.contents[name].kind == btrfs::KIND {
-                options = one_subvolume(work, l).unwrap_or(options);
-            }
-        }
-        out.push(line_value(l, options, name));
+    for (k, (l, device)) in kept.iter().enumerate() {
+        out.push(line_value(work, l, k, device.as_deref()));
     }
     Ok(out)
 }
 
-/// The line L as the layout has it, with OPTIONS, for the device NAME.
-fn line_value(l: &FstabLine, options: String, name: Option<String>) -> Value {
+/// The device of the layout that the line L mounts or turns on.  `None` for one that names no
+/// disk, and for one that the system can do without.  It is refused if the system needs it,
+/// or if files would end up in the wrong place.
+fn line_device(
+    work: &mut Work<'_>,
+    l: &FstabLine,
+    open: &mut Named,
+) -> Result<Option<String>, Refusal> {
+    // autorewritten
+    if !on_disk(l) {
+        return Ok(None);
+    }
+    let facts = work.facts;
+    let (spec, file) = (show(l.spec.as_bytes()), show(l.file.as_bytes()));
+    let at = l.file.starts_with('/').then_some(l.file.as_str());
+    // One that is made empty can't be mounted.
+    let made = |(name, _): &(String, How)| work.contents.contains_key(name);
+    let Some((name, how)) = resolve(work, &l.spec, at).filter(made) else {
+        // A disk that isn't made has an open point of its own.
+        if refuse::needed(facts, &l.file) && left_out(work, l).is_none() {
+            idle(facts, l).map_err(|but| {
+                let (line, why) = (l.line, reason(facts, &l.spec));
+                let text = format!(
+                    "/etc/fstab, line {line}, names {spec} for {file}, which nothing in the \
+                     backup has{but}{why}"
+                );
+                Refusal::new("reference", text)
+            })?;
+        }
+        return Ok(None);
+    };
+    let text = format!("/etc/fstab has {spec} for {file}");
+    if optional(l) && how != How::Safe {
+        let text = format!("{text}, a name that the new disk may not have");
+        work.marks.note("device_name", text);
+    } else {
+        open.add(how, text);
+    }
+    agrees(work, l, &name)?;
+    Ok(Some(name))
+}
+
+/// The line L as the layout has it at the place K, for DEVICE.
+fn line_value(work: &mut Work<'_>, l: &FstabLine, k: usize, device: Option<&str>) -> Value {
+    // autorewritten
+    let mut options = None;
+    if let Some(name) = device {
+        let path = format!("/storage/fstab/{k}/resolves_to");
+        work.marks.value(path, Whence::File, "/etc/fstab");
+        if work.contents[name].kind == btrfs::KIND {
+            options = one_subvolume(work, l);
+        }
+    }
     Obj::new()
         .set("spec", l.spec.as_str())
         .set("file", l.file.as_str())
         .set("type", l.fstype.as_str())
-        .set("options", options)
+        .set("options", options.as_ref().unwrap_or(&l.options))
         .set("freq", u64::from(l.freq))
         .set("passno", u64::from(l.passno))
-        .set("resolves_to", name)
+        .set("resolves_to", device)
         .build()
 }
 
 /// The options of L, a line for a btrfs, where `load` would read them in another way than
 /// the kernel: with the one subvolume that counts.
 fn one_subvolume(work: &mut Work<'_>, l: &FstabLine) -> Option<String> {
+    // autoreviewed: original kept
     let options = btrfs::for_load(&l.options)?;
     if btrfs::names_two(&l.options) {
         let text = format!(

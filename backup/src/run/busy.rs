@@ -1,14 +1,14 @@
 //! A busy system defers the run (docs/design/bko-backup.md, Run step 1 and
-//! "Consistency model", decision 9): a package manager holding its lock,
-//! or an updater from bs1-common's `UPDATERS` list active.  Each check only
-//! looks: a lock is asked about (`F_GETLK`, /proc/locks), never taken, so
-//! a package manager starting this instant is never refused by it.  Only
-//! root's write locks on the managers' own files count (and only root's
-//! emerge): no other user can hold the backups off.
+//! "Consistency model", decision 9): a package manager at work, or an
+//! updater from bs1-common's `UPDATERS` list active.  Each check only looks:
+//! a lock is asked about (`F_GETLK`, /proc/locks), never taken, so a package
+//! manager starting at this instant is never refused because of it.  Only
+//! root's write locks on the managers' own files count, and only root's
+//! emerge: no other user can hold the backups off.
 
 /// The package managers' locks: (manager, file).  dpkg, rpm and xbps lock
-/// with fcntl; apk with flock; pacman's is a file that is there while it
-/// runs.  zypper and emerge are told otherwise (`zypp_pid`, `comm`).
+/// with fcntl, apk with flock.  The others are told by something else:
+/// pacman by `PACMAN_LOCK`, zypper by `ZYPP_PID`, emerge by `BUSY_COMMS`.
 pub const LOCKS: &[(&str, &str)] = &[
     ("dpkg", "/var/lib/dpkg/lock-frontend"),
     ("dpkg", "/var/lib/dpkg/lock"),
@@ -18,8 +18,8 @@ pub const LOCKS: &[(&str, &str)] = &[
     ("apk", "/lib/apk/db/lock"),
 ];
 
-/// pacman's lock file: there while pacman runs (or after it was killed:
-/// pacman itself then refuses to run until it is removed).
+/// pacman's lock file: there while pacman runs, or after it was killed
+/// (pacman itself then refuses to run until it is removed).
 pub const PACMAN_LOCK: &str = "/var/lib/pacman/db.lck";
 
 /// zypper's (libzypp's) pid file.
@@ -49,84 +49,77 @@ pub const UPDATERS: &[&str] = &[
 /// A lock /proc/locks lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcLock {
-    /// FLOCK, POSIX or OFDLCK.
+    /// FLOCK, POSIX, OFDLCK, LEASE ...
     pub kind: String,
     /// It is a write (exclusive) lock.
     pub write: bool,
-    /// Its holder as /proc/locks gives it (-1 for an OFD lock, 0 when it
-    /// is out of this PID namespace).
+    /// Its holder as /proc/locks gives it: -1 for an OFD lock; one held
+    /// from out of this PID namespace isn't listed.
     pub pid: i64,
     pub major: u32,
     pub minor: u32,
     pub ino: u64,
 }
 
-/// Each lock in /proc/locks' TEXT (`1: FLOCK  ADVISORY  WRITE 1234
-/// 08:02:131 0 EOF`; blocked waiters' `->` lines are left out: a waiter
-/// holds nothing).
+/// Each lock in /proc/locks' TEXT; a line that isn't one is left out.
 pub fn proc_locks(text: &str) -> Vec<ProcLock> {
-    let mut out = Vec::new();
-    for l in text.lines() {
-        let f: Vec<&str> = l.split_whitespace().collect();
-        if f.get(1) == Some(&"->") {
-            continue;
-        }
-        // id: kind advisory/mandatory mode pid maj:min:ino start end
-        let (Some(kind), Some(mode), Some(pid), Some(dev)) =
-            (f.get(1), f.get(3), f.get(4), f.get(5))
-        else {
-            continue;
-        };
-        let parts: Vec<&str> = dev.split(':').collect();
-        if let [maj, min, ino] = parts.as_slice() {
-            if let (Ok(a), Ok(b), Ok(c), Ok(p)) = (
-                u32::from_str_radix(maj, 16),
-                u32::from_str_radix(min, 16),
-                ino.parse::<u64>(),
-                pid.parse::<i64>(),
-            ) {
-                out.push(ProcLock {
-                    kind: (*kind).to_string(),
-                    write: *mode == "WRITE",
-                    pid: p,
-                    major: a,
-                    minor: b,
-                    ino: c,
-                });
-            }
-        }
+    text.lines().filter_map(proc_lock).collect()
+}
+
+/// The lock on LINE: `1: FLOCK  ADVISORY  WRITE 1234 08:02:131 0 EOF` (id,
+/// kind, advisory or mandatory, mode, pid, device in hex and inode, start,
+/// end).  None for a blocked waiter's (`1: -> FLOCK ...`): it holds nothing.
+fn proc_lock(line: &str) -> Option<ProcLock> {
+    // autorewritten
+    let [_, kind, _, mode, pid, file, ..] = line.split_whitespace().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    if kind == "->" {
+        return None;
     }
-    out
+    let [major, minor, ino] = file.split(':').collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    Some(ProcLock {
+        kind: kind.to_string(),
+        write: mode == "WRITE",
+        pid: pid.parse().ok()?,
+        major: u32::from_str_radix(major, 16).ok()?,
+        minor: u32::from_str_radix(minor, 16).ok()?,
+        ino: ino.parse().ok()?,
+    })
 }
 
 /// Whether LOCKS hold a write flock on the file of inode INO on one of
-/// DEVS (its `stat` device, and its mount's, which /proc/locks gives for
-/// btrfs, whose subvolumes stat with devices of their own), held by root
-/// (ROOT says whether a pid is root's).  A read lock, another user's, or
-/// a lock on another file system with that inode number never counts: no
-/// user can hold off the backups by locking a file of their own.
+/// DEVS, held by root (ROOT says whether a pid is root's).  DEVS are the
+/// file's `stat` device and its mount's: /proc/locks gives the latter, and
+/// a btrfs's subvolumes stat with devices of their own.  A read lock, another
+/// user's, or a lock on another file system with that inode number never
+/// counts: no user can hold off the backups by locking a file of their own.
 pub fn flock_held(
     locks: &[ProcLock],
     ino: u64,
     devs: &[(u32, u32)],
     root: &dyn Fn(i64) -> bool,
 ) -> bool {
-    locks.iter().any(|l| {
-        l.kind == "FLOCK"
-            && l.write
-            && l.ino == ino
-            && devs.contains(&(l.major, l.minor))
-            && root(l.pid)
-    })
+    locks
+        .iter()
+        .any(|l| is_write_flock(l, ino, devs) && root(l.pid))
 }
 
 /// The process of LOCKS that holds a write flock on the file of inode INO
-/// on one of DEVS (`flock_held`), whoever runs it.
+/// on one of DEVS (as for `flock_held`), whoever runs it.
 pub fn flock_pid(locks: &[ProcLock], ino: u64, devs: &[(u32, u32)]) -> Option<i64> {
-    locks
-        .iter()
-        .find(|l| flock_held(std::slice::from_ref(l), ino, devs, &|_| true))
-        .map(|l| l.pid)
+    let lock = locks.iter().find(|l| is_write_flock(l, ino, devs))?;
+    Some(lock.pid)
+}
+
+/// Whether LOCK is a write flock on the file of inode INO on one of DEVS.
+fn is_write_flock(lock: &ProcLock, ino: u64, devs: &[(u32, u32)]) -> bool {
+    lock.kind == "FLOCK"
+        && lock.write
+        && lock.ino == ino
+        && devs.contains(&(lock.major, lock.minor))
 }
 
 /// The device (major, minor) of mount `mnt_id` in mountinfo's TEXT.

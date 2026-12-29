@@ -3152,6 +3152,10 @@ fn run_core(
                 t0,
             );
             return fail_with(out, err, &msg);
+        } else if s == Stage::Close && !why.is_empty() {
+            // What load wasn't to make, and so isn't there.
+            log_line(&mut log, &format!("note: {why}"));
+            err += &format!("bko-holt load: close: {why}\n");
         }
         // Haiku (RT14): format.began again once the disks show format
         // done, with what format made on each target, which ties it to the
@@ -6321,6 +6325,53 @@ mod tests {
             "{err}"
         );
         assert!(!err.contains("nothing of load's is open now"), "{err}");
+    }
+
+    /// A LUKS container that was closed when the dump was made isn't load's to
+    /// make: close ends with exit 0 and says what isn't there.  A file system
+    /// that load should have made is still a failure.
+    #[test]
+    fn close_after_a_restore_without_a_closed_container_is_no_failure() {
+        let (t, s, _) = restored("load-exec-close-closed-luks", "/usr/sbin/rustic-bko");
+        let lay = Layout::from_json(
+            crate::json::parse(&crate::load::layout::sample::closed_luks()).unwrap(),
+        )
+        .unwrap();
+        let map = opts_of(&["--map", "vda=vdb"]);
+        for (path, text) in crate::load::target::prepare(&lay, &map, &s).mapping.records {
+            t.file(&path, text);
+        }
+        let o = opts_of(&["--map", "vda=vdb", "--only", "close", "--commit"]);
+        let said = "bko-holt load: close: /dev/vdb2 has no LUKS container: vda2's was closed when the dump was made, so its content isn't in the backup and load didn't make it\n";
+        for gone in [None, Some("/dev/vdb1")] {
+            with_filesystems(&t);
+            t.file("/proc/self/mountinfo", "36 35 253:19 / /mnt/bko-target rw,relatime - btrfs /dev/vdb3 rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n");
+            t.file("/dev/vdb2", vec![0u8; 65536]);
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                if closes_the_tree(c) {
+                    t.file("/proc/self/mountinfo", "");
+                    if let Some(dev) = gone {
+                        t.file(dev, vec![0u8; 65536]);
+                    }
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &o, &s, &[Stage::Close], &step);
+            if gone.is_none() {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+                assert!(
+                    out.contains("# close done\n") && err.contains(said),
+                    "{out}{err}"
+                );
+                assert!(!err.contains("not done"), "{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(
+                    err.contains("bko-holt load: close ran, but the disks don't show it done: not done (not made: /dev/vdb1)\n"),
+                    "{err}"
+                );
+            }
+        }
     }
 
     // ---- the copy marks (RT10e, J10) --------------------------------------

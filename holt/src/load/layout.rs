@@ -2229,6 +2229,35 @@ pub mod sample {
             )
     }
 
+    /// `bios_mbr` with CONTENT on vda2 instead of its swap, and no swap line
+    /// in fstab.
+    fn with_vda2(content: &str) -> String {
+        let mut t = bios_mbr();
+        for (from, to) in [
+            (
+                r#"{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#,
+                content,
+            ),
+            (
+                r#",
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}"#,
+                "",
+            ),
+        ] {
+            assert!(t.contains(from), "the sample changed, no {from}");
+            t = t.replacen(from, to, 1);
+        }
+        t
+    }
+
+    /// `bios_mbr` with a LUKS container on vda2 that was closed when the dump
+    /// was made: load makes nothing on it.
+    pub fn closed_luks() -> String {
+        with_vda2(
+            r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "c105ed00-0000-4000-8000-000000000002", "label": null, "version": "2"}"#,
+        )
+    }
+
     /// A minimal dump: Debian 13, one BIOS + MBR disk with /boot, swap and /.
     pub fn bios_mbr() -> String {
         r#"{

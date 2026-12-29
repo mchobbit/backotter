@@ -1081,7 +1081,10 @@ names resolve): `status::rows`, structured.
 ```
 
 - `state`: `done`, `partly`, `not_done`, `nothing`, `unknown` (the words
-  of `State::word`, snake case).  `why` as text mode prints it.
+  of `State::word`, snake case).  `why` as text mode prints it.  A `done`
+  close can have one (2026-12-29): the LUKS containers that were closed when
+  the dump was made and so aren't on the targets ("/dev/vdb2 has no LUKS
+  container: ...").
 - `next`: the stage text mode names after `next:`, or null with
   `all_done` true ("nothing; every stage is done").  Except after a
   reboot (open question 41, built 2026-12-09): close's row then reads done

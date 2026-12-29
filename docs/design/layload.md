@@ -1298,7 +1298,11 @@ wants everything made as well as nothing open; when format's row was not
 done as close began (a stop before format), close that leaves nothing open
 ends 0 with a note naming `--only partition --erase`, while a "not made"
 after a format that read done, or after a copy began (`restore.started`),
-is still close's failure; status then names partition next, not
+is still close's failure.  Not wanted there: a LUKS container that was
+closed when the dump was made and that the plan's note says load doesn't
+make (`Built::closed_luks`, 2026-12-29).  Close's row then reads done, says
+which container isn't there and why, and close ends 0 with the same words
+as a note.  After a stop before format, status names partition next, not
 assemble (after a stop marked unfinished, or after an assemble that ended
 when its md, LUKS, LVM or ZFS labels are on the targets' raw devices and
 no copy began: audit review P-3 and its residual).  Close's other steps ask first too: each md member's `bko-holt

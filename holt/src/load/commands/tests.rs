@@ -8552,6 +8552,7 @@ fn leap16_uefi_grub_through_shim() {
         md_left_out: vec![],
         unbacked: vec![],
         closed: vec![],
+        closed_luks: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -11579,6 +11580,7 @@ fn zfs_create_time_properties() {
         md_left_out: vec![],
         unbacked: vec![],
         closed: vec![],
+        closed_luks: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -12616,6 +12618,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         md_left_out: vec![],
         unbacked: vec![],
         closed: vec![],
+        closed_luks: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -20731,8 +20734,8 @@ fn a_closed_luks_containers_cipher_isnt_tried() {
 }
 
 /// crypto-1's note names the container's crypttab line, and none is given
-/// for a container that was open (data_luks).  The close check's own
-/// test of it (`status::crypt_over`) agrees.
+/// for a container that was open (data_luks).  Status's close row goes by the
+/// same (`Built::closed_luks`).
 #[test]
 fn a_closed_luks_container_note_names_its_crypttab_line() {
     let base = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
@@ -20743,6 +20746,7 @@ fn a_closed_luks_container_note_names_its_crypttab_line() {
         &data_crypttab("vda2", None, &["luks", "noauto"]),
     );
     let b = built_from(&closed, &[]);
+    assert_eq!(b.closed_luks, ["vda2"]);
     let n: Vec<&String> = b.notes.iter().filter(|n| n.contains("was closed")).collect();
     assert_eq!(n.len(), 1, "{:?}", b.notes);
     assert!(
@@ -20754,9 +20758,7 @@ fn a_closed_luks_container_note_names_its_crypttab_line() {
     let open = data_luks("", None, &["luks"]);
     let b = built_from(&open, &[]);
     assert!(!b.notes.iter().any(|n| n.contains("was closed")), "{:?}", b.notes);
-    let l = |j: &str| Layout::from_json(crate::json::parse(j).unwrap()).unwrap();
-    assert!(!crate::load::status::crypt_over(&l(&closed), "vda2", 0));
-    assert!(crate::load::status::crypt_over(&l(&open), "vda2", 0));
+    assert!(b.closed_luks.is_empty(), "{:?}", b.closed_luks);
 }
 
 /// crypto-6: KDE Linux and GNOME OS with a second disk, a LUKS2 data

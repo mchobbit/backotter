@@ -641,11 +641,13 @@ marker files, not a whole Debian. `EFI/debian/grub.cfg` was written by hand in
 - Load first refused each restore onto the source's own disk, because it could erase an only
   copy. `--accept-empty` let it go on.
 
-Two faults of load were seen, not of this step, and aren't fixed:
+Two faults of load were seen, not of this step:
 
 - **Exit 1 after a complete restore**, if a container on a partition was closed at the dump:
   "close ran, but the disks don't show it done: not done (not made: ...)". The system starts.
-  62cababf2 does the same.
+  62cababf2 does the same. Fixed on 2026-12-29: load ends with exit 0 and says which container
+  isn't there and why ([layload.md](layload.md), "close"). Tested in unit tests, not yet in a
+  guest.
 - **A volume group whose volumes were all inactive at the dump isn't made.** The plan says
   that its volumes come back without content; load runs no `vgcfgrestore` and ends with exit 1.
 

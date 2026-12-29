@@ -1326,6 +1326,7 @@ impl Builder<'_> {
     /// load makes that holds a LUKS container no crypt device was open on
     /// when the dump was made.
     fn closed_luks_note(&mut self, src: &str) {
+        self.closed_luks.push(src.to_string());
         let uuid = self.layout.content(src).and_then(|c| s(c, "uuid"));
         let tab = self
             .layout

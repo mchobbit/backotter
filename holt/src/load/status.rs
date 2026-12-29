@@ -928,20 +928,6 @@ pub(crate) fn kind_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<Stri
         .map(|c| c.kind)
 }
 
-/// Whether a crypt dm device of LAYOUT sits on the source device SRC,
-/// straight or through others (dm-integrity under LUKS2's).
-pub(crate) fn crypt_over(layout: &Layout, src: &str, depth: usize) -> bool {
-    layout.arr(&["storage", "dm_devices"]).iter().any(|d| {
-        let Some(n) = d.get("name").and_then(Value::as_str) else {
-            return false;
-        };
-        let under = layout.slaves(n);
-        under.iter().any(|x| x == src)
-            && (d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
-                || (depth < 8 && crypt_over(layout, n, depth + 1)))
-    })
-}
-
 /// The UUID of what's on a device node, read from the device.
 fn uuid_at(sys: &Sys, fam: Option<Family>, node: &str) -> Option<String> {
     let src = sys.open_dev(&read_path(sys, fam, node))?;
@@ -1527,6 +1513,7 @@ pub(crate) fn read_as<'a>(
     // so after it alone none does (`Reading::assembled_seen`).
     let mut assembled_seen = false;
     let mut blank = vec![];
+    let mut left_out = vec![];
     let illumos = fam == Some(Family::Illumos);
     let mut check_raw = |name: &str, node: String| {
         // A replace's old device, or a spare that was in use: made as
@@ -1582,10 +1569,11 @@ pub(crate) fn read_as<'a>(
         checked += 1;
         if uuid_at(sys, fam, &node) != Some(want.to_ascii_lowercase()) {
             // A LUKS container closed when the dump was made: load makes
-            // nothing on it (the plan's note, rawvol.rs `closed_luks_note`).
-            if ty == Some("crypto_LUKS") && !crypt_over(layout, name, 0) {
-                unsigned.push(format!(
-                    "{node} ({name}'s LUKS container was closed when the dump was made: load doesn't make it, and its content isn't in the backup)"
+            // nothing on it (the plan's note, rawvol.rs `closed_luks_note`),
+            // so it isn't missing, but said.
+            if built.closed_luks.iter().any(|d| d == name) {
+                left_out.push(format!(
+                    "{node} has no LUKS container: {name}'s was closed when the dump was made, so its content isn't in the backup and load didn't make it"
                 ));
             } else {
                 blank.push((name.to_string(), node.clone()));
@@ -1657,7 +1645,9 @@ pub(crate) fn read_as<'a>(
             .is_some_and(|r| matches!(r.1, State::NotDone | State::Partly));
     let why = if open {
         "still open".into()
-    } else if closed || !partitioned {
+    } else if closed {
+        left_out.join("; ")
+    } else if !partitioned {
         String::new()
     } else {
         format!("not made: {}", unsigned.join(", "))
@@ -4682,6 +4672,108 @@ mod tests {
         t.file("/dev/vdb1", vec![0u8; 65536]);
         let r = close();
         assert_eq!((r.1, r.2.as_str()), (State::NotDone, "not made: /dev/vdb1"), "{r:?}");
+    }
+
+    /// A LUKS container on a partition that was closed when the dump was made:
+    /// load makes nothing on it, as the plan says, so close's row doesn't want
+    /// it there, and says what isn't (a restore with all it promised ended
+    /// with exit 1, docs/design/mx.md, 2026-12-29).  A file system that load
+    /// makes is still wanted beside it.
+    #[test]
+    fn close_wants_no_container_that_was_closed_at_the_dump() {
+        let t = rescue_j("status-close-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let l = sample::closed_luks();
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = ["--map", "vda=vdb", "--only", "status"];
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let close = || {
+            let rows = rows(&lay, &opts_j(&a), &s).0;
+            rows.into_iter().find(|r| r.0 == Stage::Close).unwrap()
+        };
+        let said = "/dev/vdb2 has no LUKS container: vda2's was closed when the dump was made, so its content isn't in the backup and load didn't make it";
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::Done, said), "{r:?}");
+        let (code, out, _) = run(&lay, &opts_j(&a), &s);
+        assert_eq!(code, EXIT_OK, "{out}");
+        assert!(
+            out.contains(&format!("\nclose      done           ({said})\n")),
+            "{out}"
+        );
+        let v = doc_of(&l, &[&a[..], &["--json"]].concat(), &s).1;
+        let row = v.arr_at(&["stages"]).last().unwrap();
+        assert_eq!(
+            (row.get_str("state"), row.get_str("why")),
+            (Some("done"), Some(said))
+        );
+
+        // The container is there after all (nothing wiped it): nothing to say.
+        t.file(
+            "/dev/vdb2",
+            crate::probe::luks::sample::luks2("c105ed00-0000-4000-8000-000000000002", ""),
+        );
+        let r = close();
+        assert_eq!((r.1, r.2.as_str()), (State::Done, ""), "{r:?}");
+
+        // The ext4 not made is still seen, alone.
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        t.file("/dev/vdb1", vec![0u8; 65536]);
+        let r = close();
+        assert_eq!(
+            (r.1, r.2.as_str()),
+            (State::NotDone, "not made: /dev/vdb1"),
+            "{r:?}"
+        );
+    }
+
+    /// A container that was open is load's to make: one that isn't there is
+    /// still "not made".  Beside it, the closed one doesn't keep what assemble
+    /// made from being opened again (`Reading::openable`).
+    #[test]
+    fn close_wants_the_container_that_was_open_beside_a_closed_one() {
+        let t = rescue_j("status-close-open-and-closed-luks", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        let at = |j: &str| {
+            let j = crate::json::parse(j).unwrap();
+            j.at(&["storage", "disks", "0", "partitions", "1", "content"])
+                .unwrap()
+                .clone()
+        };
+        let mut v = crate::json::parse(&luks_keyfile()).unwrap();
+        *v.at_mut(&["storage", "disks", "0", "partitions", "1", "content"])
+            .unwrap() = at(&sample::closed_luks());
+        v.at_mut(&["storage", "fstab"])
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .retain(|e| e.get_str("type") != Some("swap"));
+        let l = v.compact();
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = ["--map", "vda=vdb", "--only", "status"];
+        let lay = Layout::from_json(v).unwrap();
+        let look = || {
+            let r = read(&lay, &opts_j(&a), &s);
+            let close = r.rows.iter().find(|r| r.0 == Stage::Close).unwrap();
+            (close.1, close.2.clone(), r.openable)
+        };
+        t.file("/dev/vdb3", vec![0u8; 65536]);
+        assert_eq!(
+            look(),
+            (State::NotDone, "not made: /dev/vdb3".to_string(), false)
+        );
+        t.file(
+            "/dev/vdb3",
+            crate::probe::luks::sample::luks2("a3a3a3a3-0000-4000-8000-000000000003", ""),
+        );
+        let (st, why, openable) = look();
+        assert!(
+            st == State::Done && why.starts_with("/dev/vdb2 has no LUKS container: ") && openable,
+            "{st:?} {why} {openable}"
+        );
     }
 
     /// Bsd-night U, u02: a restore of a FreeBSD beside a Linux went through

@@ -1254,6 +1254,10 @@ pub struct Built {
     /// (`only_copy_problems`).  Those beside an own tree are in `unbacked`
     /// (load/apart.rs).
     pub closed: Vec<String>,
+    /// Those of the containers that are LUKS, on a partition, a whole disk or
+    /// an md array: the notes say that they don't come back (load/rawvol.rs
+    /// `closed_luks_note`), so status's close row doesn't want them there.
+    pub closed_luks: Vec<String>,
     /// The source devices that steps name and that have none here
     /// (`nowhere_problem`), a problem of theirs or not.
     pub(crate) nowhere: Vec<String>,
@@ -1682,6 +1686,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         md_left_out: vec![],
         unbacked: vec![],
         closed: vec![],
+        closed_luks: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -1824,6 +1829,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         md_left_out: b.md_left_out,
         unbacked: b.unbacked,
         closed: b.closed,
+        closed_luks: b.closed_luks,
         nowhere,
         restore_options: b.restore_options,
         space,
@@ -1928,6 +1934,8 @@ pub(crate) struct Builder<'a> {
     pub(crate) unbacked: Vec<super::unbacked::Unbacked>,
     /// Built's `closed`.
     pub(crate) closed: Vec<String>,
+    /// Built's `closed_luks`.
+    pub(crate) closed_luks: Vec<String>,
     /// The fstab lines whose place had nothing mounted when the source was
     /// dumped, and that aren't mounted for the restore (load/unlisted.rs).
     pub(crate) unmounted: Vec<super::unlisted::UnmountedLine>,

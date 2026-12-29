@@ -400,67 +400,72 @@ fn mount_id(f: &File) -> io::Result<u64> {
         .ok_or_else(|| io::Error::other("/proc doesn't say which mount it is"))
 }
 
+/// The mounts of TABLE at or below TOP, which is open as ROOT.
 fn open_mounts(root: &File, table: &[Row], top: &[u8]) -> Result<Vec<Mount>, String> {
+    // autorewritten
     let mut mounts: Vec<Mount> = Vec::new();
     for r in table {
-        let Some(rel) = below(top, &r.at) else {
-            continue;
+        let at = match below(top, &r.at) {
+            None => continue,
+            Some(b"") => RelPath::default(),
+            Some(rel) => RelPath::clean(rel)?,
         };
-        let at = if rel.is_empty() {
-            RelPath::default()
-        } else {
-            RelPath::clean(rel)?
-        };
-        if mounts.iter().any(|m| m.at == at) {
-            continue; // of two at one place, opening it gave the top one
+        // Of two at one place, opening it gave the top one.
+        if !mounts.iter().any(|m| m.at == at) {
+            mounts.push(open_mount(root, table, &r.at, at)?);
         }
-        let fail = |e: io::Error| format!("the mount at {}: {e}", show(&r.at));
-        // The table says what is mounted by path, and a path can lead
-        // elsewhere: to a mount over a directory above it.
-        let hidden = || {
-            format!(
-                "the file system mounted at {} is hidden by another mount: unmount one of them",
-                show(&r.at)
-            )
-        };
-        let dir = sys::open_dir_beneath(root, at.bytes()).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                hidden()
-            } else {
-                fail(e)
-            }
-        })?;
-        let dir = sys::reopen_dir(&dir).map_err(fail)?;
-        let id = mount_id(&dir).map_err(fail)?;
-        let row = table.iter().find(|x| x.id == id && x.at == r.at);
-        let row = row.ok_or_else(hidden)?;
-        let kind = sys::fs_type(&dir).map_err(fail)?;
-        mounts.push(Mount {
-            at,
-            dev: row.dev.clone(),
-            root: row.root.clone(),
-            fstype: row.fstype.clone(),
-            dir,
-            fat: [sys::MSDOS_SUPER_MAGIC, sys::EXFAT_SUPER_MAGIC].contains(&kind),
-            noted: false,
-        });
     }
     Ok(mounts)
+}
+
+/// The mount TABLE has at PATH, which is AT below ROOT.
+fn open_mount(root: &File, table: &[Row], path: &[u8], at: RelPath) -> Result<Mount, String> {
+    // autorewritten
+    let shown = show(path);
+    let fail = |e: io::Error| format!("the mount at {shown}: {e}");
+    // The table says what is mounted by path, and a path can lead
+    // elsewhere: to a mount over a directory above it.  There the rest of
+    // the path is missing, or is a directory of that mount.
+    let hidden = || {
+        format!(
+            "the file system mounted at {shown} is hidden by another mount: unmount one of them"
+        )
+    };
+    let dir = sys::open_dir_beneath(root, at.bytes()).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => hidden(),
+        _ => fail(e),
+    })?;
+    let dir = sys::reopen_dir(&dir).map_err(fail)?;
+    let id = mount_id(&dir).map_err(fail)?;
+    let row = table
+        .iter()
+        .find(|r| r.id == id && r.at == path)
+        .ok_or_else(hidden)?;
+    let kind = sys::fs_type(&dir).map_err(fail)?;
+    Ok(Mount {
+        at,
+        dev: row.dev.clone(),
+        root: row.root.clone(),
+        fstype: row.fstype.clone(),
+        dir,
+        fat: matches!(kind, sys::MSDOS_SUPER_MAGIC | sys::EXFAT_SUPER_MAGIC),
+        noted: false,
+    })
 }
 
 /// A process whose root or program is below PATH.  Those that can't be
 /// looked at (in a user namespace) aren't in it.
 fn in_use(path: &Path) -> Option<String> {
-    let procs = std::fs::read_dir("/proc").ok()?;
-    for p in procs.flatten() {
-        let name = p.file_name();
-        if !name.as_bytes().iter().all(u8::is_ascii_digit) {
+    // autorewritten
+    for process in std::fs::read_dir("/proc").ok()?.flatten() {
+        let pid = process.file_name();
+        if !pid.as_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
         for (link, what) in [("root", "the root"), ("exe", "the program")] {
-            let at = std::fs::read_link(p.path().join(link));
-            if at.is_ok_and(|at| at.starts_with(path)) {
-                return Some(format!("{what} of process {}", name.to_string_lossy()));
+            let leads_to = std::fs::read_link(process.path().join(link));
+            if leads_to.is_ok_and(|to| to.starts_with(path)) {
+                return Some(format!("{what} of process {}", pid.display()));
             }
         }
     }

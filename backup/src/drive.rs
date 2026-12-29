@@ -14,17 +14,18 @@
 //!   else the partition's the same way, else the disk's sysfs
 //!   `device/serial`;
 //! - the UUID of the LUKS container it is in, when it is encrypted and
-//!   unlocked now: in the device-mapper UUID of a mapping under it.  Of a
-//!   locked drive that is all the rescue stick sees.
+//!   unlocked now: in the device-mapper UUID of the mapping it is on, or
+//!   of one further down.  Of a locked drive that is all the rescue stick
+//!   sees.
 //!
 //! bko-rescue compares them as bko-store cleans them (white space
 //! squeezed, at most 64 characters) and a type by lsblk's name for it
 //! (`lsblk_type`), so the values here are kept as they are.
 //!
 //! Each is null when it can't be told: a file system on a device mapper
-//! or md device names no disk's serial, and a machine without udev's
-//! records has none of them.  Everything is read under a root, `/` on the
-//! machine, a folder in the tests.
+//! or md device names no disk's serial, and without udev's records there
+//! is only what sysfs tells, the serial and the container.  Everything is
+//! read under a root, `/` on the machine, a folder in the tests.
 
 use crate::system::DriveFacts;
 use std::path::{Path, PathBuf};
@@ -174,48 +175,42 @@ fn luks_under(root: &Path, name: &str, depth: usize) -> Option<String> {
         .or_else(|| luks_of_mapping(root, name))
 }
 
+/// The serial of the disk that the device NAME, number DEVNO, is or is a
+/// partition of, under ROOT.
+fn disk_serial(root: &Path, name: &str, devno: &str) -> Option<String> {
+    // autorewritten
+    let Some(disk) = disk_folder(root, name) else {
+        // `read`, unlike `udev`, doesn't refuse a control character.
+        return serial(root, devno)
+            .or_else(|| read(root, &format!("sys/class/block/{name}/device/serial")));
+    };
+    // Not by `read`: here the serial may be of any length.
+    let disk_file = |rel: &str| {
+        let text = std::fs::read_to_string(disk.join(rel)).ok()?;
+        Some(text.trim().to_string())
+    };
+    disk_file("dev")
+        .and_then(|disk_devno| serial(root, &disk_devno))
+        .or_else(|| serial(root, devno))
+        .or_else(|| disk_file("device/serial").filter(|s| is_plain(s)))
+}
+
 /// The facts of the drive with the file system of UUID, under ROOT (`/`
 /// on the machine).
 pub fn facts(root: &Path, uuid: &str) -> DriveFacts {
+    // autorewritten
     let Some(name) = device_name(root, uuid) else {
         return DriveFacts::default();
     };
-    let class = format!("sys/class/block/{name}");
-    let Some(devno) = read(root, &format!("{class}/dev")) else {
+    let Some(devno) = read(root, &format!("sys/class/block/{name}/dev")) else {
         return DriveFacts::default();
     };
-    let label = udev(root, &devno, "ID_FS_LABEL_ENC")
-        .and_then(|l| unescape(&l))
-        .or_else(|| udev(root, &devno, "ID_FS_LABEL"));
-    let fstype = udev(root, &devno, "ID_FS_TYPE");
-    // A partition's disk is its sysfs folder's parent.
-    let disk: Option<PathBuf> = root
-        .join(&class)
-        .join("partition")
-        .is_file()
-        .then(|| std::fs::canonicalize(root.join(&class)).ok())
-        .flatten()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let serial = match &disk {
-        Some(d) => {
-            let ddev = std::fs::read_to_string(d.join("dev"))
-                .ok()
-                .map(|s| s.trim().to_string());
-            ddev.and_then(|n| serial(root, &n))
-                .or_else(|| serial(root, &devno))
-                .or_else(|| {
-                    std::fs::read_to_string(d.join("device/serial"))
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-                })
-        }
-        None => serial(root, &devno).or_else(|| read(root, &format!("{class}/device/serial"))),
-    };
     DriveFacts {
-        label,
-        serial,
-        fstype,
+        label: udev(root, &devno, "ID_FS_LABEL_ENC")
+            .and_then(|escaped| unescape(&escaped))
+            .or_else(|| udev(root, &devno, "ID_FS_LABEL")),
+        serial: disk_serial(root, &name, &devno),
+        fstype: udev(root, &devno, "ID_FS_TYPE"),
         luks_uuid: luks_under(root, &name, 0),
     }
 }

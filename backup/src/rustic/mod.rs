@@ -198,10 +198,11 @@ pub struct Failed {
     /// The command, e.g. `backup`, `cat config`.
     pub what: String,
     /// How it ended; None when it wasn't run (its arguments refused, or
-    /// it couldn't be started).
+    /// it couldn't be started), and for some answers that can't be used
+    /// (`Failed::refused`).
     pub end: Option<End>,
     /// What it said about it (its standard error's telling line), or why
-    /// it wasn't run.
+    /// it wasn't run or its answer can't be used.
     pub said: String,
     /// Its standard error's last lines, filtered.
     pub tail: Vec<String>,
@@ -209,15 +210,20 @@ pub struct Failed {
 
 impl std::fmt::Display for Failed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Failed { what, said, .. } = self;
         match self.end {
-            Some(e) if self.said.is_empty() => write!(f, "rustic-bko {} {e}", self.what),
-            Some(e) => write!(f, "rustic-bko {} {e}: {}", self.what, self.said),
-            None => write!(f, "rustic-bko {}: {}", self.what, self.said),
+            Some(end) if said.is_empty() => write!(f, "rustic-bko {what} {end}"),
+            Some(end) => write!(f, "rustic-bko {what} {end}: {said}"),
+            None => write!(f, "rustic-bko {what}: {said}"),
         }
     }
 }
 
+/// `Failed::said`'s start when the repository's drive or server is full.
+const NO_ROOM: &str = "no room left on the backup drive or server";
+
 impl Failed {
+    /// WHAT wasn't run, or its answer can't be used: WHY.
     fn refused(what: &str, why: impl Into<String>) -> Self {
         Failed {
             what: what.to_string(),
@@ -227,18 +233,20 @@ impl Failed {
         }
     }
 
+    /// WHAT ran, as RAN tells, and failed.
     fn of(what: &str, ran: &Ran) -> Self {
-        let n = ran.stderr.len();
+        // autorewritten
         let mut said = parse::last_word(&ran.stderr);
         if parse::says_no_room(&ran.stderr) {
             // (Its message names the file alone, the cause far below it.)
             said = format!("{NO_ROOM} ({said})");
         }
+        let last_40 = ran.stderr.len().saturating_sub(40)..;
         Failed {
             what: what.to_string(),
             end: Some(ran.end),
             said,
-            tail: ran.stderr[n.saturating_sub(40)..].to_vec(),
+            tail: ran.stderr[last_40].to_vec(),
         }
     }
 
@@ -263,19 +271,16 @@ impl Failed {
     }
 }
 
-/// `Failed::said`'s start when the repository's drive or server is full.
-const NO_ROOM: &str = "no room left on the backup drive or server";
-
 /// A backup that saved its snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
     pub snapshot: Snapshot,
     /// rustic-bko exited 3 for files, directories or metadata it couldn't
-    /// read, left out (Run step 9: listed, the run partial).  Not when
-    /// every warning it gave was about its parent (`parse::is_parent_
-    /// warning`: blobs a damaged pack took out of the index, the file read
-    /// again whole), which rustic-bko 0.12.0+backotter.10 counts as
-    /// incomplete too though nothing is missing.
+    /// read, left out (Run step 9: listed, the run partial). Not when every
+    /// warning it gave was about its parent (`parse::is_parent_warning`:
+    /// blobs a damaged pack took out of the index, the file read again
+    /// whole), which rustic-bko 0.12.0+backotter.10 counts as incomplete
+    /// too though nothing is missing.
     pub partial: bool,
     /// Its `[WARN]` lines but the parent's: what it couldn't read
     /// (bko-stick-backup's `unreadable_list` reads these), the first
@@ -297,7 +302,8 @@ impl Saved {
 /// A check's result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
-    /// rustic-bko found nothing wrong.
+    /// rustic-bko found nothing wrong, or nothing that stood when the
+    /// packs were read once more.
     pub passed: bool,
     pub findings: Findings,
 }

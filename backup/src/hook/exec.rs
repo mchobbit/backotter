@@ -462,10 +462,13 @@ pub fn end_group(g: Group) -> (Vec<i32>, Vec<i32>) {
 
 /// What the readers of one call share.
 struct Shared {
+    /// Before each line: whose it is.
     prefix: String,
     log: Mutex<Option<std::fs::File>>,
     redactor: Arc<Redactor>,
+    /// The last `TAIL` pieces.
     tail: Mutex<VecDeque<String>>,
+    /// The pieces so far, those the log didn't get too.
     lines: AtomicUsize,
 }
 
@@ -474,10 +477,10 @@ impl Shared {
     /// call's readers, or the run's own lines, never land inside it).
     fn write(&self, l: &str) {
         let text = format!("{} {}{l}\n", bko_holt::timestamp(), self.prefix);
-        if let Ok(mut g) = self.log.lock() {
-            if let Some(f) = g.as_mut() {
-                let _ = f.write_all(text.as_bytes());
-            }
+        if let Ok(mut log) = self.log.lock()
+            && let Some(f) = log.as_mut()
+        {
+            let _ = f.write_all(text.as_bytes());
         }
     }
 
@@ -487,39 +490,42 @@ impl Shared {
         let text = String::from_utf8_lossy(raw);
         let line = self.redactor.line(text.trim_end_matches(['\n', '\r']));
         for piece in pieces(&line, LINE_MAX) {
-            self.piece(piece);
+            self.log_piece(piece);
+            self.keep_in_tail(piece);
         }
     }
 
-    fn piece(&self, line: &str) {
-        let n = self.lines.fetch_add(1, Ordering::SeqCst);
-        match n.cmp(&LOG_LINES) {
-            std::cmp::Ordering::Less => self.write(line),
-            std::cmp::Ordering::Equal => self.write("(more output, not kept)"),
-            std::cmp::Ordering::Greater => {}
+    /// PIECE to the log, unless `LOG_LINES` went there already; the first
+    /// one too many is told as such.
+    fn log_piece(&self, piece: &str) {
+        match self.lines.fetch_add(1, Ordering::SeqCst) {
+            ..LOG_LINES => self.write(piece),
+            LOG_LINES => self.write("(more output, not kept)"),
+            _ => {}
         }
-        if let Ok(mut t) = self.tail.lock() {
-            t.push_back(line.to_string());
-            if t.len() > TAIL {
-                t.pop_front();
+    }
+
+    fn keep_in_tail(&self, piece: &str) {
+        if let Ok(mut tail) = self.tail.lock() {
+            tail.push_back(piece.to_string());
+            if tail.len() > TAIL {
+                tail.pop_front();
             }
         }
     }
 }
 
 /// LINE cut into pieces of at most MAX bytes, each at a character's edge
-/// (an empty line is one empty piece).
+/// (an empty line is one empty piece).  MAX must hold any character of LINE
+/// (4 always does), or it never ends.
 fn pieces(line: &str, max: usize) -> Vec<&str> {
+    // autorewritten
     let mut out = Vec::new();
     let mut rest = line;
     while rest.len() > max {
-        let mut at = max;
-        while !rest.is_char_boundary(at) {
-            at -= 1;
-        }
-        let (a, b) = rest.split_at(at);
-        out.push(a);
-        rest = b;
+        let (piece, more) = rest.split_at(rest.floor_char_boundary(max));
+        out.push(piece);
+        rest = more;
     }
     out.push(rest);
     out
@@ -536,33 +542,45 @@ fn cut_char(raw: &[u8]) -> usize {
 /// Reads PIPE to its end, a line at a time (at most `READ_MAX` bytes, a
 /// character cut at that edge carried to the next), then says so on DONE.
 fn read(pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
-    let mut r = std::io::BufReader::new(pipe);
+    // autorewritten
+    let mut pipe = std::io::BufReader::new(pipe);
     let mut raw = Vec::new();
-    let mut carry = Vec::new();
     loop {
-        raw.clear();
-        raw.append(&mut carry);
         let room = (READ_MAX - raw.len()) as u64;
-        match r.by_ref().take(room).read_until(b'\n', &mut raw) {
-            Ok(0) | Err(_) => {
-                if !raw.is_empty() {
-                    s.line(&raw);
-                }
-                break;
-            }
-            Ok(_) => {
-                if raw.len() >= READ_MAX && !raw.ends_with(b"\n") {
-                    let keep = cut_char(&raw);
-                    carry.extend_from_slice(&raw[raw.len() - keep..]);
-                    raw.truncate(raw.len() - keep);
-                }
-                s.line(&raw);
-            }
+        let got = pipe.by_ref().take(room).read_until(b'\n', &mut raw);
+        if matches!(got, Ok(0) | Err(_)) {
+            break;
         }
+        // Short of `READ_MAX`, it is the line's end, or the output's.
+        let carried = if raw.len() < READ_MAX {
+            0
+        } else {
+            cut_char(&raw)
+        };
+        let end = raw.len() - carried;
+        s.line(&raw[..end]);
+        raw.drain(..end);
+    }
+    // A character never finished, or what came before an error.
+    if !raw.is_empty() {
+        s.line(&raw);
     }
     raw.fill(0);
-    carry.fill(0);
     let _ = done.send(());
+}
+
+/// Starts a thread reading PIPE into S, telling DONE at its end.
+fn reader(
+    pipe: impl Read + Send + 'static,
+    s: &Arc<Shared>,
+    done: &mpsc::Sender<()>,
+) -> std::io::Result<()> {
+    // autorewritten
+    let (s, done) = (Arc::clone(s), done.clone());
+    std::thread::Builder::new()
+        .name("hook-output".into())
+        .spawn(move || read(pipe, &s, &done))?;
+    Ok(())
 }
 
 /// Waits for CHILD (PID, its group's too), stopping the group (SIGTERM,
@@ -640,19 +658,6 @@ fn settle(
     } else {
         end
     }
-}
-
-/// Starts a thread reading PIPE into S, telling DONE at its end.
-fn reader(
-    pipe: impl Read + Send + 'static,
-    s: &Arc<Shared>,
-    done: &mpsc::Sender<()>,
-) -> std::io::Result<()> {
-    let (s, d) = (Arc::clone(s), done.clone());
-    std::thread::Builder::new()
-        .name("hook-output".into())
-        .spawn(move || read(pipe, &s, &d))
-        .map(|_| ())
 }
 
 /// Runs C to its end (spawned from the calling thread, whose death the

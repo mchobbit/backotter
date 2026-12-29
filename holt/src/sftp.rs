@@ -472,51 +472,52 @@ pub fn archiver_lost_files(err: &str) -> Vec<String> {
 
 /// The checks of `--ssh-key KEY` with `--repo REPO` and ARCHIVER, shared by
 /// load, luks-headers and snapshot-layout: why they don't go together, or
-/// None.  An `sftp://` address rustic-bko reads must be one `parse` takes;
-/// a key is for such an address only, an absolute path.
+/// None.  An `sftp://` address for rustic-bko must be one `parse` takes;
+/// restic-bko's own address isn't looked at.  A key must be an absolute path,
+/// and goes with rustic-bko and an `sftp://` address only.
 pub fn check(archiver: &str, repo: Option<&str>, key: Option<&str>) -> Option<String> {
+    // autorewritten
+    // The order counts, as only the first fault is told: the address, the
+    // key's form, then whether they go together.
     let restic = crate::load::rawvol::is_restic(archiver);
-    if let Some(r) = repo {
-        if !restic {
-            if let Some(Err(why)) = parse(r) {
-                return Some(format!("--repo: {why}"));
-            }
+    if !restic && let Some(Err(why)) = repo.and_then(parse) {
+        return Some(format!("--repo: {why}"));
+    }
+    let key = key?;
+    if !key.starts_with('/') {
+        return Some(format!("--ssh-key {key}: not an absolute path"));
+    }
+    match repo {
+        None => Some("--ssh-key is for an sftp repository: give --repo sftp://... too".into()),
+        Some(url) if !is_sftp(url) => {
+            Some("--ssh-key is for an sftp repository (--repo sftp://...)".into())
         }
-    }
-    let k = key?;
-    if !k.starts_with('/') {
-        return Some(format!("--ssh-key {k}: not an absolute path"));
-    }
-    let Some(r) = repo else {
-        return Some("--ssh-key is for an sftp repository: give --repo sftp://... too".into());
-    };
-    if !is_sftp(r) {
-        return Some("--ssh-key is for an sftp repository (--repo sftp://...)".into());
-    }
-    if restic {
-        return Some(format!(
+        Some(_) if restic => Some(format!(
             "--ssh-key is for rustic-bko's sftp; {archiver} logs in with ssh's own keys"
-        ));
+        )),
+        Some(_) => None,
     }
-    None
 }
 
-/// `check`, and under --json (JSON) the key file's checks, as load's key
-/// files are checked (holt-json.md, "Secrets" 4): why not, or None.  For
-/// luks-headers and snapshot-layout, which refuse their arguments with it.
+/// `check`, and under --json (JSON) also the checks of the key file itself,
+/// the ones load's key files get (holt-json.md, "Secrets" 4): why not, or
+/// None.  For luks-headers and snapshot-layout, which refuse their arguments
+/// with it.
 pub(crate) fn args_refused(
     archiver: &str,
     repo: Option<&str>,
     key: Option<&str>,
     json: bool,
 ) -> Option<String> {
+    // autorewritten
     if let Some(why) = check(archiver, repo, key) {
         return Some(why);
     }
-    let k = key.filter(|_| json)?;
-    crate::load::plan::key_file_unsafe(&crate::sys::Sys::host(), k, false).map(|(_, why)| {
-        format!("--ssh-key {k}: {why}; under --json it must be a private file of bko-holt's own user")
-    })
+    let key = key.filter(|_| json)?;
+    let (_, why) = crate::load::plan::key_file_unsafe(&crate::sys::Sys::host(), key, false)?;
+    Some(format!(
+        "--ssh-key {key}: {why}; under --json it must be a private file of bko-holt's own user"
+    ))
 }
 
 #[cfg(test)]

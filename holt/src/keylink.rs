@@ -431,28 +431,26 @@ pub(crate) enum Why {
     Stdout,
 }
 
-/// The shell words of the boot stage's call: `"${BKO_HOLT:-bko-holt}"
-/// key-path T K` (exec gives a key step `BKO_HOLT`, the bko-holt that runs
-/// the plan, so the plan names no machine's path; typed by hand, the
-/// bko-holt on PATH), with `--expect K` when EXPECT (a recorded key file:
-/// no link on its path), and WHY's flag.
+/// The shell words of the boot stage's call, `"${BKO_HOLT:-bko-holt}"
+/// key-path T K`, with `--expect K` when EXPECT (a recorded key file: no link
+/// on its path) and WHY's flag.  exec gives a key step `BKO_HOLT`, the
+/// bko-holt that runs the plan, so the plan names no machine's path; typed by
+/// hand, the call finds the bko-holt on PATH.
 pub(crate) fn call(t: &str, k: &str, expect: bool, why: Why) -> String {
+    // autorewritten
     use crate::load::shell_quote;
-    let mut s = format!(
-        "\"${{BKO_HOLT:-bko-holt}}\" key-path {} {}",
-        shell_quote(t),
-        shell_quote(k)
-    );
-    if expect {
-        s.push_str(" --expect ");
-        s.push_str(&shell_quote(k));
-    }
-    match why {
-        Why::Stderr => {}
-        Why::Warn => s += " --warn",
-        Why::Stdout => s += " --why-on-stdout",
-    }
-    s
+    let (t, k) = (shell_quote(t), shell_quote(k));
+    let expect = if expect {
+        format!(" --expect {k}")
+    } else {
+        String::new()
+    };
+    let flag = match why {
+        Why::Stderr => "",
+        Why::Warn => " --warn",
+        Why::Stdout => " --why-on-stdout",
+    };
+    format!("\"${{BKO_HOLT:-bko-holt}}\" key-path {t} {k}{expect}{flag}")
 }
 
 /// The variable a key step's script holds the resolved key file in, quoted
@@ -584,23 +582,18 @@ fn call_failed(open_as: &str) -> String {
     )
 }
 
-/// A key step's script whose key file must get its keyslot (the temporary
-/// key goes after it, or no other keyslot may open the container): K
-/// resolved in T into `$k`, else the step fails there, before any keyslot
-/// is added or the temporary key removed (it stays, so the boot stage can
-/// run again), saying (KEPT) what still opens UNDER and how to go on, or,
-/// when `key-path` itself couldn't run, that.  With --key-file
-/// (`Kept::Given`), a key file refused with a link on its path instead
-/// gets no keyslot and a `warning:` (the step `warns`), once --key-file's
-/// key opens UNDER (`luks_key_test`; with crypttab's `key-slot=N`, opens
-/// keyslot N: `luks_key_test_slot`): nothing then is locked out, and no
-/// keyslot is changed but the temporary key's, which a format stage
-/// without --key-file made and which then goes, while the run has it
-/// (`commands::given_temp_key_removal`, after which --key-file's key
-/// must still open UNDER, keyslot N with a pin).  `key-path` gives its
-/// reason on standard output there (`Why::Stdout`), which the script
-/// prints as a warning only on that path, so a refusal that fails the
-/// step is never labelled one.  Then BODY.
+/// The script's words that print `key-path`'s reason (`Why::Stdout`, in `$k`).
+const PRINT_WHY: &str = "printf '%s\\n' \"$k\" >&2";
+
+/// A key step's script whose key file must get its keyslot (the temporary key
+/// goes after it, or no other keyslot may open the container): K resolved in
+/// T into `$k`, then BODY.
+///
+/// When `key-path` refuses K, the step fails there, before any keyslot is
+/// added or the temporary key removed, so the boot stage can run again.  It
+/// says what still opens UNDER (KEPT) and how to go on, or, when `key-path`
+/// itself couldn't run, that.  Only with --key-file (`Kept::Given`) may a
+/// link's refusal be no failure: `given_despite_link`.
 pub(crate) fn or_fail(
     t: &str,
     k: &str,
@@ -609,67 +602,96 @@ pub(crate) fn or_fail(
     kept: Kept<'_>,
     body: &str,
 ) -> String {
-    use crate::load::commands::{luks_key_test, luks_key_test_slot};
+    // autorewritten
     use crate::load::shell_quote;
     let say = |linked| shell_quote(&refused_text(k, open_as, under, kept, linked));
-    let failed = shell_quote(&call_failed(open_as));
-    let Kept::Given(given, pin, tmp) = kept else {
-        return format!(
-            "k=$({}) || {{ s=$?; case $s in {REFUSED}) echo {} >&2; exit $s ;; {REFUSED_LINK}) echo {} >&2; exit {REFUSED_LINK} ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
-            call(t, k, false, Why::Stderr),
-            say(false),
-            say(true),
-        );
+    let no_link = format!("echo {} >&2; exit $s", say(false));
+    let link = format!("echo {} >&2; exit {REFUSED_LINK}", say(true));
+    let (why, no_link, link) = match kept {
+        Kept::Temp(_) | Kept::TempOr(..) => (Why::Stderr, no_link, link),
+        // The reason comes on standard output, into `$k`: the script prints
+        // it, as a warning only where the step goes on, so a refusal that
+        // fails the step is never labelled one.
+        Kept::Given(given, pin, tmp) => (
+            Why::Stdout,
+            format!("{PRINT_WHY}; {no_link}"),
+            given_despite_link(k, open_as, under, given, pin, tmp, &link),
+        ),
     };
-    let in_slot = pin
-        .map(|n| format!(" in keyslot {n}, as crypttab's key-slot={n} asks"))
-        .unwrap_or_default();
+    format!(
+        "k=$({}) || {{ s=$?; case $s in {REFUSED}) {no_link} ;; {REFUSED_LINK}) {link} ;; *) echo {} \"$s\" >&2; exit $s ;; esac; }}; {body}",
+        call(t, k, false, why),
+        shell_quote(&call_failed(open_as)),
+    )
+}
+
+/// What `or_fail`'s script does with --key-file (`Kept::Given`'s fields:
+/// GIVEN, PIN, TMP) when K is refused with a link on its path.
+///
+/// If --key-file's key opens UNDER (with crypttab's `key-slot=N`, PIN, opens
+/// keyslot N), nothing is locked out: K gets no keyslot, the step a `warning:`
+/// (it `warns`), and the only keyslot changed is that of the temporary key a
+/// format stage without --key-file made.  That one goes, while the run has
+/// the key (`commands::given_temp_key_removal`, after which --key-file's key
+/// must still open UNDER, keyslot N with a pin).  If the key doesn't open it,
+/// FAIL.  Any other failure of cryptsetup is the step's.
+fn given_despite_link(
+    k: &str,
+    open_as: &str,
+    under: &str,
+    given: &str,
+    pin: Option<u64>,
+    tmp: Option<&str>,
+    fail: &str,
+) -> String {
+    // autorewritten
+    use crate::load::commands::{given_temp_key_removal, luks_key_test, luks_key_test_slot};
+    use crate::load::shell_quote;
+    let dev = shell_quote(under);
+    let (opens, in_slot, slot) = match pin {
+        // Keyslot N is asked only once the key opens some keyslot.  Alone,
+        // its test exits 1 both when N is empty and when --key-file can't be
+        // read (or another bad parameter); the first test tells these apart,
+        // so the text that the key doesn't open N comes only when N is empty
+        // or holds another key.
+        Some(n) => (
+            luks_key_test_slot(given, n, &dev, "exit 0", "exit 2"),
+            format!(" in keyslot {n}, as crypttab's key-slot={n} asks"),
+            format!(" --key-slot={n}"),
+        ),
+        None => ("exit 0".to_string(), String::new(), String::new()),
+    };
+    // Run in a subshell: 0 opens, 2 doesn't, anything else is cryptsetup's
+    // own failure (said, its status kept).
+    let test = luks_key_test(given, &dev, &opens, "exit 2");
     let skipped = shell_quote(&format!(
         "warning: {open_as}: the restored key file {k} has a symbolic link on its path that bko-holt key-path refused (the warning above): no keyslot of it is added, and it stays as restored; {open_as} opens with --key-file's key{in_slot}, as the plan does for such a link the dump found"
     ));
-    // --key-file's key tried in a subshell: 0 opens, 2 doesn't, anything
-    // else cryptsetup's own failure (said, its status kept).  With a pin,
-    // keyslot N is asked only once the key opens some keyslot: the test of
-    // keyslot N alone exits 1 both when N is empty and when --key-file
-    // can't be read (or another bad parameter), which the first test tells
-    // apart, so only the key in another keyslot, or N empty, gets the text
-    // that it doesn't open N.
-    let dev = shell_quote(under);
-    let test = match pin {
-        Some(n) => luks_key_test(
+    let drop_temp = tmp.map_or_else(String::new, |tmp| {
+        let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file={given} {dev}");
+        let removal = given_temp_key_removal(
+            tmp,
             given,
-            &dev,
-            &luks_key_test_slot(given, n, &dev, "exit 0", "exit 2"),
-            "exit 2",
-        ),
-        None => luks_key_test(given, &dev, "exit 0", "exit 2"),
-    };
-    // Then the temporary key, if the format stage made one.
-    let drop_temp = tmp
-        .map(|x| {
-            let slot = pin.map(|n| format!(" --key-slot={n}")).unwrap_or_default();
-            let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file={given} {dev}");
-            format!(
-                "{}; ",
-                crate::load::commands::given_temp_key_removal(x, given, under, open_as, "--key-file's key", &keep_test, false, true)
-            )
-        })
-        .unwrap_or_default();
-    let why = "printf '%s\\n' \"$k\" >&2";
+            under,
+            open_as,
+            "--key-file's key",
+            &keep_test,
+            false,
+            true,
+        );
+        format!("{removal}; ")
+    });
     format!(
-        "k=$({}) || {{ s=$?; case $s in {REFUSED}) {why}; echo {} >&2; exit $s ;; {REFUSED_LINK}) ( {test} ); o=$?; case $o in 0) printf 'warning: %s\\n' \"$k\" >&2; echo {skipped} >&2; {drop_temp}exit 0 ;; 2) {why}; echo {} >&2; exit {REFUSED_LINK} ;; *) {why}; exit $o ;; esac ;; *) echo {failed} \"$s\" >&2; exit $s ;; esac; }}; {body}",
-        call(t, k, false, Why::Stdout),
-        say(false),
-        say(true),
+        "( {test} ); o=$?; case $o in 0) printf 'warning: %s\\n' \"$k\" >&2; echo {skipped} >&2; {drop_temp}exit 0 ;; 2) {PRINT_WHY}; {fail} ;; *) {PRINT_WHY}; exit $o ;; esac"
     )
 }
 
 /// A key step's script whose keyslot can be left out (a recorded key file
-/// crypttab doesn't name: another keyslot opens the container): K resolved
-/// in T into `$k`, then BODY; else a `warning:` (the step `warns`, so the
-/// terminal has it), and no keyslot of K.  Any other failure of the call
-/// (bko-holt not found) fails the step.  EXPECT: K's path must have no
-/// link (`call`).
+/// crypttab doesn't name: another keyslot opens the container): K resolved in
+/// T into `$k`, then BODY.  When `key-path` refuses K: a `warning:` (the step
+/// `warns`, so the terminal has it), and no keyslot of K.  Any other failure
+/// of the call (bko-holt not found) fails the step.  EXPECT: K's path must
+/// have no link (`call`).
 pub(crate) fn or_warn(
     t: &str,
     k: &str,
@@ -681,10 +703,10 @@ pub(crate) fn or_warn(
     or_warn_else(t, k, open_as, expect, warning, body, "")
 }
 
-/// `or_warn`, with REFUSED run after the warning when K is refused (none
-/// when empty: `or_warn`'s script).  The --key-file key step's: the
-/// temporary key a format stage without --key-file left goes then, once
-/// --key-file's key opens the container (`commands::given_temp_key_removal`).
+/// `or_warn`, with the commands REFUSED (none when empty) run after the
+/// warning.  The --key-file key step's: the temporary key a format stage
+/// without --key-file left goes then, once --key-file's key opens the
+/// container (`commands::given_temp_key_removal`).
 pub(crate) fn or_warn_else(
     t: &str,
     k: &str,
@@ -694,6 +716,7 @@ pub(crate) fn or_warn_else(
     body: &str,
     refused: &str,
 ) -> String {
+    // autorewritten
     use crate::load::shell_quote;
     let refused = if refused.is_empty() {
         String::new()

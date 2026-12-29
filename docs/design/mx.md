@@ -353,7 +353,8 @@ emptied or gone, and another mode, owner or attribute still fail.
 
 ## bko-holt
 
-No change is expected in `holt/src`. os-release is Debian 13's, so the
+No change was needed in `holt/src` for this run. (Later, for an ESP shared with
+another system: the next section.) os-release is Debian 13's, so the
 `("debian", "13")` row takes it, as it took 25.3.
 
 New since 25.3 is the ESP's `iocharset=ascii,utf8`. load mounts with fstab's
@@ -365,6 +366,355 @@ ext4 superblock's check interval, on /boot, / and /home. load's mke2fs doesn't
 keep it, so a restored system has no check by time. This holds for every ext
 source with an interval. antix.md on `os/antix` has the details. Nothing in
 holt changes for this run (2026-12-24).
+
+## An ESP shared with a real Debian
+
+2026-12-28, at the user's request, for MX and for antiX. The user approved the
+merge once the comparison below passes. It passed on 2026-12-29.
+
+**The fault:** MX and antiX say `ID=debian` in os-release, as Debian does. With a
+real Debian on the same ESP, load could run `grub-install --bootloader-id=debian`.
+That writes MX's GRUB over Debian's and leaves `EFI/MX` old. It happened when no
+boot entry named a loader, and when Debian's entry started the source or came first.
+VitruvianOS had the same fault (docs/design/vitruvian.md).
+
+**The rule now:** if the source is MX or antiX, and another system's loader is on an
+ESP too, GRUB goes to `EFI/MX` (`EFI/antiX`), spelled as the ESP spells it.
+
+| | What load does |
+|---|---|
+| `grub-install` | `--bootloader-id=MX` (`antiX`) |
+| `EFI/debian` | left as the backup has it, but for `grub.cfg` |
+| `EFI/debian/grub.cfg` | gets the content of `EFI/MX/grub.cfg` if the Debian that it leads to isn't restored; else left as the backup has it ("When load corrects `EFI/debian/grub.cfg`") |
+| A boot entry for another installer's directory (Debian's, Ubuntu's, Windows's) | doesn't decide where GRUB goes; it is made again as it was |
+| A boot entry for a directory of the user's own (`EFI/mine`) | followed, as before |
+| `EFI/BOOT/BOOTX64.EFI` | the rules for every system: written anew only if it was a copy of MX's own GRUB, or with `--removable` |
+| Debian's entry is first and its menu isn't in the backup | MX's entry goes first, a new one if it had none (docs/design/sparky.md) |
+
+**If no other installer's directory has a loader, nothing changes.** A lone MX has an
+`EFI/debian` too, but with a `grub.cfg` alone. The installer copies it there from
+`EFI/MX`, for a start from `EFI/BOOT` (see "Which grub.cfg the signed GRUB reads"). So
+only a file that ends in `.efi` counts as another system's.
+
+**A lone MX can still count as shared.** If its `/etc/default/grub` is Debian's, a plain
+`grub-install` puts MX's own GRUB in `EFI/debian`, and `EFI/MX` is then the old one. The
+dump can't tell that from a Debian's GRUB. Load writes to `EFI/MX` and leaves
+`EFI/debian` as it was. The note says that `EFI/debian` "may be" another system's, unless
+its `grub.cfg` names a filesystem that is neither MX's `/boot` nor its `/`.
+
+### How load knows MX and antiX
+
+`dump` now records `DISTRIB_ID` from `/etc/lsb-release` as `os.distrib_id`, for every
+system that has one. A plain Debian has no such file. The field is left out if
+there is none. An older bko-holt doesn't look at the field.
+
+| The dump | Load takes the source for MX (antiX) if |
+|---|---|
+| has `os.distrib_id` | it is `MX` (`antiX`); unless a fixed `GRUB_DISTRIBUTOR` says Debian, or that or the first name in GRUB's menu says the other of the two |
+| hasn't (an older dump) | the first name in GRUB's menu starts with the word "MX" ("antiX"), **and** `GRUB_DISTRIBUTOR` reads `/etc/lsb-release` or starts with that word itself |
+
+An older dump needs both, because a real Debian can have MX in its menu: os-prober
+puts it there, after Debian's own entries. A first entry that os-prober made
+("(on /dev/...)") doesn't count.
+
+### The plan's WARNINGs
+
+- **It may be MX.** Something in the dump speaks for MX, but the table's conditions
+  aren't met, or an older dump has a name of the user's own. If GRUB then goes over a
+  loader in `EFI/debian`, and `EFI/MX` has one too, the plan says so and what to do.
+  The commands are what they were.
+- **No loader in `EFI/MX`, but one in `EFI/debian`.** Load can't tell whose that is.
+  It still writes there, as before, and the plan says so.
+- **`EFI/BOOT` starts the machine, and can stop with no menu.** No boot entry that is made
+  starts anything (or `--no-nvram`), or the first that does is for `EFI/BOOT`. The plan
+  says what can stop, and gives the command that makes MX's entry:
+  - The fallback is MX's own signed GRUB. `EFI/BOOT` has no `grub.cfg`, so it reads
+    `EFI/debian/grub.cfg`. That leads to a filesystem that isn't restored, and load
+    can't correct the file.
+  - The same, but with `EFI/BOOT/fbx64.efi`, as MX's installer leaves it. Shim starts
+    that first. It makes a boot entry for each directory that has a `BOOTX64.CSV`, in the
+    ESP's order, and starts the first, which may be Debian's.
+  - The fallback is another system's loader, whose menu isn't, or may not be, in the
+    backup. Not said of Debian's shim where load corrects the file.
+- **MX's signed GRUB is older than 2.12, or the dump doesn't have its version.** It may
+  read only `EFI/debian/grub.cfg`, even from `EFI/MX`. If that leads to a filesystem that
+  isn't restored, and load can't correct it, the plan says which file to copy.
+- **`--reformat` of the filesystem with `/boot`, and the first boot entry starts a GRUB
+  in `EFI/debian` that may be MX's own.** That GRUB is left as it was, reads only the old
+  filesystem type, and stops. The plan says to put MX's entry first. Not said of a shim:
+  the signed GRUB behind it has the readers for ext4, XFS, Btrfs and others built in.
+
+If the source is surely MX or antiX, there is no "may be VitruvianOS" WARNING.
+
+### Which grub.cfg the signed GRUB reads
+
+Seen on 2026-12-28 by booting, with `EFI/debian/grub.cfg` naming a filesystem that isn't
+there. MX 25.4 (GRUB 1+2.12+9+deb13u4) and antiX 26.1 (deb13u2) did
+the same.
+
+| Started from | GRUB | What it did |
+|---|---|---|
+| `EFI/MX`, by MX's boot entry, with `EFI/MX/grub.cfg` | 2.12 (also Debian 13.0's, 1+2.12+9) | started MX |
+| the same, but without `EFI/MX/grub.cfg` | 2.12 | stopped at `grub>` |
+| `EFI/BOOT`, with no boot entries and no `fbx64.efi` | 2.12 | stopped at `grub>` |
+| `EFI/MX`, by MX's boot entry, with `EFI/MX/grub.cfg` | Debian 12's 1+2.06+13+deb12u1 | stopped at `grub>` |
+
+So:
+
+- **GRUB 2.12** reads the `grub.cfg` in the directory that it was started from. Only if
+  there is none does it read `EFI/debian/grub.cfg`. MX's own boot entry is then enough.
+- **GRUB 2.06** reads only `EFI/debian/grub.cfg`, wherever it is started from. MX 23 and
+  antiX 23 are on Debian 12, which has it.
+- **With `EFI/BOOT/fbx64.efi` and no boot entries**, that program makes the entries in the
+  order of the ESP's directories and starts the first: MX if `EFI/MX` comes before
+  `EFI/debian`, else Debian. A restored ESP had `BOOT`, `MX`, `debian`.
+
+### When load corrects `EFI/debian/grub.cfg`
+
+**The user's decision (2026-12-28):** "Correct it: Point it at MX only when its Debian isn't
+restored; shown in the comparison." The same for antiX.
+
+**The reason:** MX's installer makes that file lead to MX, by copying `EFI/MX/grub.cfg`
+there (`bootman.cpp`). A Debian installed later makes it lead to Debian. If that Debian
+isn't restored, a GRUB that reads the file stops at its prompt. That matters mainly when
+`EFI/BOOT` starts the machine, and with GRUB 2.06 at every start.
+
+A step after `grub-install` does it, on the restored ESP (`GRUB_DEBIAN_STUB`). It is in every
+plan for a sure MX or antiX on a shared ESP, if GRUB goes to `EFI/MX` (`EFI/antiX`). The
+plan says what may happen. The step decides by the restored file and the disks that are in
+the machine then, and says what it did.
+
+| `EFI/debian/grub.cfg` | The step |
+|---|---|
+| leads to a filesystem that is on no disk of the machine | replaces the content |
+| leads to one that load made empty, because it wasn't mounted when the dump was made | replaces the content: the usual dual boot on one disk |
+| leads to a filesystem that is restored, or is on another disk of the machine | leaves it byte for byte |
+| names a LUKS container (`cryptomount -u`) that was closed when the dump was made, and whose header the restore erased: nearly any on a partition or a disk (the exception is below) | replaces the content |
+| names a closed LUKS container that is on a disk of the machine. That can be the old one: on an LVM volume or an array, a restore onto the source's own disk can leave it whole | leaves it byte for byte; with a warning if the dump has it |
+| leads to a filesystem that load made empty and that is on another disk too: the source's old disk, still attached | leaves it, with a warning that gives the command to run if that disk goes |
+| holds anything but the lines that `grub-install` writes, or names no UUID, or one of a ZFS pool or a FAT | leaves it, with a warning |
+| isn't there | makes nothing |
+| is a symbolic link, or a directory on the way is one | leaves it, with a warning |
+
+It also leaves the file, with a warning, if:
+
+- `EFI/MX/grub.cfg` isn't there, or leads to a filesystem that isn't found;
+- a disk is part of an array, a volume group or a bcache that isn't all active and readable:
+  the Debian may be in there. An array can be assembled and not started, and a group can
+  have one volume that isn't active; both count. The same goes for three harmless things, with
+  which load never corrects the file by itself:
+  - a thin snapshot that LVM leaves inactive;
+  - a disk of a volume group that holds no volume;
+  - an Intel or DDF RAID, whose container is never active itself;
+- `blkid` isn't there or fails, or the new file can't be written.
+
+What counts as a file that `grub-install` writes:
+
+- Every line is a `cryptomount -u`, a `search` by UUID, a `set prefix=`, an `insmod`, a
+  `configfile`, a comment or empty.
+- The step doesn't look at the path after `configfile`, nor at what follows
+  `set prefix=...;` on the same line. A file that you changed only there is replaced too,
+  if its filesystem isn't restored.
+
+What the step can't see:
+
+- **A closed LUKS container is recognised only by a `cryptomount` line.** If the file has
+  none, and the filesystem that it names is in a closed container, it is replaced.
+  `grub-install` writes that line whenever `/boot` is encrypted.
+- **A closed LUKS2 container with a very large metadata area** (`--luks2-metadata-size 4m`) has
+  its second header just behind the 4 MiB that load erases at the start of a partition.
+  `blkid` still finds the container by it, so the file stays, with a warning. The plan's
+  note doesn't say so.
+- **"Restored" is said of a filesystem, not of the Debian in it.** The file stays, although
+  the menu is lost, if the Debian's filesystem was mounted when the dump was made but its
+  files aren't in the backup: another mount hid it, `bko-backup` left it out, or the
+  Debian is in a btrfs subvolume that was mounted nowhere, beside one that was. The plan
+  names those losses in notes or questions of their own.
+- **What you do by hand before the boot stage.** The step takes a filesystem that was mounted
+  nowhere at the dump for an empty one. If you put that Debian back into it yourself, or
+  kept it because you didn't let load make that filesystem, the file is replaced all the
+  same. Copy it back from the backup, or run that Debian's `grub-install`.
+- **Only `EFI/debian` on the ESP that `grub-install` writes to is corrected**, never one on a
+  second ESP.
+
+How it goes with the question about an only copy (`only_copy`, only-copy-rule.md):
+
+- In a restore onto the source's own disk, load refuses the whole plan before it erases
+  a Debian that no backup has. It never keeps or skips that filesystem alone. With
+  `--accept-empty` it makes it empty, and then the step corrects the file. The exception is
+  a LUKS container that was closed at the dump, on an LVM volume or an array: load makes
+  nothing there, so the container can stay whole, and the file stays with a warning.
+- On a disk left out with `--leave-out-disk`, where load takes that, the Debian stays, and so
+  does the file.
+
+What load promises:
+
+- Nothing else in `EFI/debian` is touched, and nothing is made there.
+- The new file is made in `EFI/MX` and renamed over the old one. A run that is killed leaves
+  the old file or the new one. Running the boot stage again gives the same result, and
+  removes what was left half written.
+- A lone MX or antiX, and every other system, gets no such step.
+- `--reformat`, `--removable` and `--no-nvram` change nothing about it. Load has no
+  `--new-uuids` yet; when it does, a restored Debian's new UUID must count as restored.
+
+**If you restore that Debian later**, run its own `grub-install` again: until then a GRUB that
+reads `EFI/debian/grub.cfg` starts MX.
+
+**`EFI/MX/grub.cfg` is always there when it is needed.** The restored system's
+`grub-install` writes it on each restore, together with the signed GRUB, and with the
+UUID of the restored `/boot`. That is the same with `--reformat`, because `grub-install`
+runs after the files are back. In the runs on 2026-12-28, `grub-install --bootloader-id=MX`
+(`antiX`) wrote every file in its own directory again with the same bytes, `grub.cfg`
+too. An unsigned GRUB (without Debian's `grub-efi-amd64-signed`) gets no `grub.cfg`, and
+needs none: the place of its menu is built in.
+
+### The comparison (HoltTest1)
+
+Runs of 2026-12-27 to 2026-12-29 on Chopin, with the guests mx254luks and an antiX 26.1 on
+UEFI. "Before" is 9164fc804. "After" is 49c754716, the final code, for every setup below.
+Debian on the ESP was its real loader files, not a whole Debian.
+
+In every run "after", the system's own directory (`EFI/MX` or `EFI/antiX`) was written again
+with the same bytes, `EFI/BOOT` was unchanged and no temporary file was left. Outside the ESP
+only the initrds (dates, random names) and load's log differed in content.
+
+**A: the system's own fallback, no boot entry (MX and antiX). B: Debian's entry first, Debian's
+fallback (MX and antiX).** The same result in both:
+
+| | Before | After |
+|---|---|---|
+| Debian's shim, GRUB, MokManager, `fbx64.efi` | overwritten | unchanged |
+| `EFI/debian/BOOTX64.CSV` | MX: overwritten; antiX: written again, same bytes | unchanged |
+| `EFI/debian/grub.cfg` | written again, same bytes | unchanged |
+| Own entry and fallback (in B, Debian's entry too) | start | start |
+
+**C: `EFI/debian/grub.cfg` names a filesystem that isn't there (MX and antiX). E: it names a
+Debian's filesystem on the same disk, not mounted at the dump, which load makes again empty
+(MX only).** The same result in both:
+
+| | Before | After |
+|---|---|---|
+| `EFI/debian/grub.cfg` | unchanged, leads to nothing that starts | has the content of the system's own `grub.cfg`; load warns |
+| The rest of `EFI/debian` | unchanged | unchanged |
+| Own entry | starts | starts |
+| Fallback | stops at `grub>` | starts |
+
+**D: it names a system on another disk that stays in the machine (MX only).** Before and after:
+all of `EFI/debian` unchanged, the own entry starts MX, the fallback starts the other disk's
+system.
+
+**Services on antiX:** after some restores avahi-daemon, bluetooth or connman was down. The
+fix isn't the cause. runit starts all services at once, and these three give up until the
+next boot if dbus isn't up yet (`sv start dbus && sv check dbus || exit 170`). Starts with one
+of them down: the source 10 of 114, restored before the fix 15 of 142, after it 20 of 151.
+
+- For bluetooth the console showed the error. For the other two the cause is inferred from
+  the same line in their scripts: their messages go to a log that HoltTest1 doesn't keep.
+- HoltTest1's own readings had it on 5 of 8 disks "after", 1 of 5 "before" and 0 of 13
+  sources. The counted starts never came near that rate, and that isn't explained.
+
+**Not run:** D and E on antiX, a closed LUKS container beside MX or antiX, Secure Boot on, a
+real PC, and a whole Debian starting afterwards. The full records of the first "before" runs
+were deleted on 2026-12-28; their logs, hashes and start results were kept for this table.
+
+### Checked without a machine
+
+2026-12-28. The same inputs were planned by the code before the fix and with it, and
+the commands and the notes compared.
+
+| Inputs | Number | Commands differ | Only notes differ |
+|---|---|---|---|
+| All unit tests that make a plan | 21,159 | 10 | 11 |
+| The golden plans (`golden_plans`) | 141 | 0 | 0 |
+| Made-up ESPs: a lone MX or antiX | 3,276 | 0 | 0 |
+| Made-up ESPs: VitruvianOS | 23,868 | 0 | 0 |
+| Made-up ESPs: Debian and five other systems | 167,076 | 0 | 0 |
+| Made-up ESPs: MX or antiX beside another system | 68,328 | 17,736 | 16,806 |
+
+- The 21 that differ in the unit tests are all from this fix's own tests.
+- The made-up ESPs vary the directories, the fallback, the boot entries with their order,
+  the entry that started the source, `EFI/debian/grub.cfg` and the options.
+- Where the directory stays the same and the commands differ, the source's own boot
+  entry now goes first, because Debian's menu isn't in the backup.
+- A few unit test inputs have random values and couldn't be paired: 5 before the fix, 12
+  with it, none of them of MX or antiX. The rest that have no pair (836) are from this
+  fix's own tests, which stop early on the old code.
+
+Of the 11 new tests, 7 fail with the old planning, and one because the old dump has no
+`os.distrib_id`. The other 3 say what must not change (a lone MX, a real Debian beside
+MX, `EFI/mine`); each fails when that part of the fix is broken on purpose.
+
+After a review the notes and WARNINGs were corrected (commit after 75a17bcd0) and compared
+again, with the made-up ESPs plus ones where MX's, antiX's or Debian's directory has a
+GRUB and no shim: 334,620 plans. The commands differ in none. The notes differ in 8,192,
+all of MX or antiX beside another system.
+
+Then the WARNING on `EFI/debian/grub.cfg` was corrected (above) and the same number of
+plans compared again, now with `BOOTX64.CSV` and, in half of them, `fbx64.efi`. The
+commands differ in none. The notes differ in 4,087, all of MX or antiX beside another
+system.
+
+Then load got the step that corrects `EFI/debian/grub.cfg`. The same number of plans was
+compared with 3d865ad12:
+
+| Plans | Number | With the new step | Any other command differs | Notes differ |
+|---|---|---|---|---|
+| MX beside another system | 58,266 | 22,644 | 0 | 7,568 |
+| antiX beside another system | 28,665 | 7,242 | 0 | 2,414 |
+| A lone MX or antiX | 4,329 | 0 | 0 | 0 |
+| VitruvianOS, Debian and five other systems | 243,360 | 0 | 0 | 0 |
+
+- MX's and antiX's plans without the step write GRUB to another directory, or the dump
+  lists no loader in `EFI/MX` (`EFI/antiX`).
+- 1,198 plans lose a WARNING, because load now corrects the file. None gets a new one.
+- The step's script ran in the unit tests as a real shell script on a scratch folder, with
+  a made-up `blkid`: each case in the tables above, and runs killed before, during and after
+  the write. Since then it has run in guests (the comparison above).
+
+After a second review the step's script got stricter (arrays, volume groups, the source's
+old disk, open LUKS containers), and the plan's note longer. The same plans were compared
+with 63b019f13. The step is in the same plans, with the same arguments. No other command
+differs. The notes differ in 9,962 plans (7,548 of MX, 2,414 of antiX, all beside another
+system), by the longer note. Four unit tests fail with the script and note from before.
+
+Then `main` was merged (11989e42c, with the refusals for an only copy), and `main` was
+compared with the merged branch:
+
+| Plans | Number | With the step | Commands differ |
+|---|---|---|---|
+| MX beside another system | 58,266 | 22,644 | 22,724 |
+| antiX beside another system | 28,665 | 7,242 | 7,268 |
+| A lone MX or antiX | 4,329 | 0 | 0 |
+| VitruvianOS, Debian and five other systems | 243,360 | 0 | 0 |
+
+- The step is in as many plans as before the merge. The last two rows' notes don't differ
+  either.
+- Of the plans that the unit tests make, 16,338 could be paired. None differs. The
+  new MX tests' own plans have no pair in `main`.
+- One rule of the step changed: a LUKS container that was closed when the dump was made, and
+  that is still there after the restore, now holds the file back. Before, the step took it
+  for an empty one. No made-up ESP has such a container; a unit test does.
+
+### Known limits
+
+- MX's own GRUB in `EFI/debian` (above) isn't renewed. With `--reformat` the restored
+  system can stop in grub rescue until its entry for `EFI/MX` is put first. The plan has
+  a WARNING.
+- If MX's loader is only on a second ESP, GRUB still goes to `/boot/efi`, over the one in
+  `EFI/debian` there. The plan has a WARNING.
+- A real Debian beside an MX, with a `GRUB_DISTRIBUTOR` of its user's own, always gets the
+  "may be MX" WARNING. Dumping again doesn't clear it: Debian has no `/etc/lsb-release`, so
+  a new dump says no more than an older one. Its commands are right.
+- An antiX or MX that starts from a directory that a plain `grub-install` made
+  (`EFI/antix-26.1`) keeps it, as one of the user's own.
+- A leftover boot entry whose loader is on no ESP is still followed on an ESP that
+  isn't shared, as before.
+- If a boot entry names `EFI/MX` but the dump lists no loader there, GRUB goes there, as
+  before, and `EFI/debian/grub.cfg` stays as the backup has it.
+- If the ESP wasn't mounted when the dump was made, the dump has no list of its files,
+  and load does what it did before.
+- antiX on UEFI has run here only in a guest that a script installed, not antiX's own
+  installer. Its rules are from the installer's source, the unit tests and that guest.
 
 ## Rehearsal
 

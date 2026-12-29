@@ -95,13 +95,17 @@ def render_nodes(tree):
     return "\n".join(out) + "\n"
 
 
+UNREAD_NODES = 'a\ttype="file"\n"unread"\ttree=' + "c" * 64 + "\trepo=/root/og2/repos/r1\n"
+
+
 class FakeLayer:
     """No guest, no port, no mkfs, no go: each direction's out/ made from the tree; the restore runs
     the restorer (a wrapper plant's wrapper, made back over for this machine, or the stand-in tool),
     which copies the source's listing to DEST.og2-fake.list (the wrapper then edits it)."""
 
-    def __init__(self, status=0, inner_rc=0, mkfs_why=None, runner_rc=0):
+    def __init__(self, status=0, inner_rc=0, mkfs_why=None, runner_rc=0, unread=()):
         self.status, self.inner_rc, self.mkfs_why, self.runner_rc = status, inner_rc, mkfs_why, runner_rc
+        self.unread = unread                 # rt_nodes steps that fail, their listing cut after its first name
         self.runs, self.released = [], 0
 
     def claim_port(self):
@@ -170,9 +174,14 @@ class FakeLayer:
                 g.write(f.read())
             for n in ("src", "dst") + (("src2",) if b != r else ()):
                 with open(os.path.join(od, f"{n}.nodes"), "w", encoding="utf-8", errors="surrogateescape") as f:
-                    f.write(render_nodes(tree))
+                    f.write(UNREAD_NODES if f"nodes-{n}" in self.unread else render_nodes(tree))
+            nrc = {n: int(n in self.unread) for n in ("nodes-src", "nodes-src2", "nodes-dst")}
+            with open(os.path.join(od, "nodes.err"), "w") as f:
+                f.writelines(f"rt_nodes: can't read tree {n}\n" for n in nrc if nrc[n])
             with open(os.path.join(od, "rc.txt"), "w") as f:
-                f.write(f"plant 0\nbackup 0\nnodes-src 0\nrestore {rr.returncode}\nbackup3 0\nnodes-dst 0\n")
+                f.write(f"plant 0\nbackup 0\nnodes-src {nrc['nodes-src']}\n" +
+                        (f"backup2 0\nnodes-src2 {nrc['nodes-src2']}\n" if b != r else "") +
+                        f"restore {rr.returncode}\nbackup3 0\nnodes-dst {nrc['nodes-dst']}\n")
         return self.runner_rc
 
 
@@ -699,6 +708,35 @@ class RunnerTest(S3Case):
         rc, keep, raws, summ = self.run_job(job)
         self.assertEqual(rc, 3)
         self.assertIn("round", summ["why"])
+
+    def test_a_snapshot_not_listed_whole_is_harness(self):
+        for step, dirs in (("nodes-src", GR.DIRECTIONS), ("nodes-dst", GR.DIRECTIONS),
+                           ("nodes-src2", ("restic-rustic", "rustic-restic"))):
+            job = dict(self.job("freebsd15"), job=f"guest-{step}")
+            rc, keep, raws, summ = self.run_job(job, layer=FakeLayer(unread=(step,)))
+            self.assertEqual((rc, summ["verdict"], raws), (3, "HARNESS", []))      # no diff of half a listing
+            self.assertIn(f"{step} exit 1): rt_nodes: can't read tree {step}", summ["why"])
+            for d in GR.DIRECTIONS:
+                self.assertEqual(f"t0 {d}: " in summ["why"], d in dirs, (step, d))
+
+    def test_a_snapshot_not_listed_whole_keeps_the_findings(self):
+        name = "s3-freebsd-extattr"
+        keep = os.path.join(self.tmp, "keep-unread")
+        spec, job = self.wrapped(name, keep)
+        rc, keep, raws, summ = self.run_job(job, layer=FakeLayer(unread=("nodes-dst",)), keep=keep)
+        self.assertEqual((rc, summ["verdict"]), (3, "HARNESS"))
+        hits = PL.match(spec["expect"], raws)
+        self.assertTrue(hits)
+        # Replayed: a listing that isn't whole is no "pass"; a difference seen is still a "fail".
+        raw, sig = hits[0]
+        tree = os.path.join(self.tmp, "tree")
+        os.makedirs(os.path.join(tree, "testvm", "og2", "cases"))
+        with open(os.path.join(tree, "testvm", "og2", "cases", f"{sig}.case"), "w") as f:
+            json.dump(dict(read_json(os.path.join(keep, raw["input"])), sig=sig, expect="fail"), f)
+        for j, want in ((dict(self.job("freebsd15"), job="guest-u1"), "error"), (dict(job, job="guest-u2"), "fail")):
+            k = keep if want == "fail" else None
+            _, k, _, _ = self.run_job(j, layer=FakeLayer(unread=("nodes-dst",)), keep=k, tree=tree)
+            self.assertEqual([(r["sig"], r["result"]) for r in GR.replay_rows(k)], [(sig, want)])
 
     def test_planter_built_once_or_harness(self):
         job = self.job("freebsd15")

@@ -545,95 +545,383 @@ pub(crate) mod sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bko_holt::testutil::TempDir;
 
-    const INFO: &str = "\
-22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw
-25 1 0:23 / /run rw,nosuid,nodev,noexec,relatime shared:5 - tmpfs tmpfs rw,size=1600k,mode=755
-1 0 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
-40 1 259:1 / /boot/efi rw,relatime master:3 - vfat /dev/nvme0n1p1 rw
-41 25 0:40 / /run/user/1000 rw,nosuid,nodev,relatime - tmpfs tmpfs rw,mode=700
-42 1 0:41 / /run\\040away rw,relatime shared:9 - ext4 /dev/sdb1 rw
-43 25 0:42 / /run rw,relatime - ext4 /dev/sdc1 rw
-";
-
-    #[test]
-    fn shared_mounts_named() {
-        assert_eq!(
-            propagated(INFO),
-            ["/proc", "/run", "/", "/boot/efi", "/run away"]
-        );
-        let private = "1 0 259:2 / / rw,relatime - ext4 /dev/nvme0n1p2 rw\n\
-                       2 1 0:23 / /run rw unbindable - tmpfs tmpfs rw\n";
-        assert!(propagated(private).is_empty());
-    }
-
-    #[test]
-    fn which_mount() {
-        let m = bko_holt::mounts::parse_mountinfo(INFO);
-        let at =
-            |p: &str| mount_at(&m, Path::new(p)).map(|m| (m.target.as_str(), m.fstype.as_str()));
-        // /run twice: the later mount is on top.
-        assert_eq!(at("/run/bko-backup"), Some(("/run", "ext4")));
-        assert_eq!(at("/run/user/1000/x"), Some(("/run/user/1000", "tmpfs")));
-        assert_eq!(at("/runaway"), Some(("/", "ext4")));
-        assert_eq!(at("/run away/x"), Some(("/run away", "ext4")));
-        assert_eq!(at("/"), Some(("/", "ext4")));
-        assert!(in_ram(&m, Path::new("/run/user/1000")).is_ok());
-        let e = in_ram(&m, Path::new("/run/bko-backup")).unwrap_err();
-        assert!(e.contains("not in RAM"), "{e}");
-        let m1 = bko_holt::mounts::parse_mountinfo(
-            &INFO.replace("43 25 0:42 / /run rw,relatime - ext4 /dev/sdc1 rw\n", ""),
-        );
-        assert!(in_ram(&m1, Path::new("/run/bko-backup")).is_ok());
-        assert!(
-            in_ram(&[], Path::new("/run"))
-                .unwrap_err()
-                .contains("no mount")
-        );
-    }
-
-    #[test]
-    fn read_whatever_its_bytes() {
-        let t = bko_holt::testutil::TempDir::new("bkob-lossy");
-        let p = t.path().join("mountinfo");
-        std::fs::write(
-            &p,
-            b"36 1 8:17 / /mnt/caf\xe9 rw - ext4 /dev/sdb1 rw\n37 1 8:18 / /srv rw - xfs /dev/sdb2 rw\n",
-        )
-        .unwrap();
-        let m = bko_holt::mounts::parse_mountinfo(&read_lossy(&p).unwrap());
-        let at: Vec<&str> = m.iter().map(|m| m.target.as_str()).collect();
-        assert_eq!(at, ["/mnt/caf\u{fffd}", "/srv"]);
-        assert!(read_lossy(t.path().join("none")).is_err());
-    }
-
-    #[test]
-    fn nearest() {
-        let t = bko_holt::testutil::TempDir::new("bkob-ns");
-        let want = t.path().join("a/b");
-        let (have, missing) = nearest_existing(&want).unwrap();
-        assert_eq!(have, t.path());
-        assert_eq!(missing, [want.clone(), t.path().join("a")]);
-        std::fs::write(t.path().join("f"), "").unwrap();
-        assert!(nearest_existing(&t.path().join("f/x")).is_err());
-        std::os::unix::fs::symlink(t.path(), t.path().join("l")).unwrap();
-        assert!(
-            nearest_existing(&t.path().join("l/x"))
-                .unwrap_err()
-                .contains("isn't a directory")
-        );
+    fn mount(target: &str, fstype: &str) -> Mount {
+        Mount {
+            target: target.into(),
+            fstype: fstype.into(),
+            ..Mount::default()
+        }
     }
 
     #[test]
     fn threads_counted() {
-        assert_eq!(thread_count("Name:\tx\nThreads:\t1\nSigQ:\t0/1\n"), Some(1));
-        assert_eq!(thread_count("Threads:\t12\n"), Some(12));
-        assert_eq!(thread_count("Name:\tx\n"), None);
+        for (status, want) in [
+            ("Name:\tx\nThreads:\t1\nSigQ:\t0/1\n", Some(1)),
+            ("Threads: \t 32 \r\n", Some(32)),
+            ("Threads:\t4294967295\n", Some(u32::MAX)),
+            ("Threads:\t4294967296\n", None),
+            ("", None),
+            // Only at a line's start, whatever the process is called.
+            ("Name:\tThreads:\t1\nThreads:\t2\n", Some(2)),
+            // The first such line decides.
+            ("Threads:\t5\nThreads:\t1\n", Some(5)),
+            ("Threads:\tx\nThreads:\t1\n", None),
+        ] {
+            assert_eq!(thread_count(status), want, "{status:?}");
+        }
+    }
+
+    #[test]
+    fn propagated_mounts_named_in_order() {
+        let info = "\
+22 1 0:21 / /proc rw,relatime shared:12 - proc proc rw
+25 1 0:23 / /run rw,nosuid shared:5 - tmpfs tmpfs rw,mode=755
+1 0 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+40 1 259:1 / /boot/efi rw master:3 - vfat /dev/nvme0n1p1 rw
+41 25 0:40 / /run/user/1000 rw - tmpfs tmpfs rw,mode=700
+42 1 0:41 / /run\\040away\\134 rw shared:9 - ext4 /dev/sdb1 rw
+43 25 0:42 / /run rw shared:7 master:5 - ext4 /dev/sdc1 rw
+44 1 0:43 / /last rw new_option master:2 propagate_from:1 - ext4 /dev/sdd1 rw
+";
+        assert_eq!(
+            propagated(info).join(","),
+            "/proc,/run,/,/boot/efi,/run away\\,/run,/last"
+        );
+    }
+
+    #[test]
+    fn private_mounts_and_broken_lines_not_named() {
+        for line in [
+            "",
+            "1 0 8:1 / /a rw - ext4 /dev/sda1 rw",
+            "1 0 8:1 / /a rw propagate_from:2 - ext4 /dev/sda1 rw",
+            "1 0 8:1 / /a rw shared - ext4 /dev/sda1 rw",
+            "1 0 8:1 / /a rw unshared:1 - ext4 /dev/sda1 rw",
+            // Not among the optional fields.
+            "1 0 8:1 shared:1 /a shared:2 - ext4 shared:3 master:4",
+            // The `-` missing or too early.
+            "1 0 8:1 / /a rw shared:1 ext4 /dev/sda1 rw",
+            "1 0 8:1 / /a - shared:1 - ext4 /dev/sda1 rw",
+            "- 0 8:1 / /a rw shared:1 - ext4 /dev/sda1 rw",
+        ] {
+            // Whatever a line is, the next one counts.
+            let info = format!("{line}\n2 1 8:2 / /b rw shared:1 - xfs /dev/sdb1 rw\n");
+            assert_eq!(propagated(&info), ["/b"], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn longest_mount_point_wins_then_the_last() {
+        let mounts = [
+            mount("/run/user/1000", "tmpfs"),
+            mount("/run", "tmpfs"),
+            mount("/", "ext4"),
+            mount("/run", "btrfs"),
+        ];
+        for (path, want) in [
+            ("/", 2),
+            ("/run", 3),
+            ("/run/bko-backup", 3),
+            ("/run/user/1000", 0),
+            ("/run/user/1000/x", 0),
+            // Names that only share a prefix.
+            ("/run/user/10001", 3),
+            ("/runaway", 2),
+            ("/ru", 2),
+        ] {
+            let m = mount_at(&mounts, Path::new(path)).unwrap();
+            assert!(std::ptr::eq(m, &raw const mounts[want]), "{path}: {m:?}");
+        }
+        for path in ["/", "/ru", "/runaway", "/x/run", "run"] {
+            assert_eq!(mount_at(&mounts[..2], Path::new(path)), None, "{path}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let latin1 = Path::new(std::ffi::OsStr::from_bytes(b"/caf\xe9"));
+            assert_eq!(mount_at(&mounts, latin1), None);
+        }
+    }
+
+    #[test]
+    fn only_tmpfs_and_ramfs_are_in_ram() {
+        let path = Path::new("/run/bko-backup");
+        for fstype in ["tmpfs", "ramfs"] {
+            let mounts = [mount("/", "ext4"), mount("/run", fstype)];
+            assert_eq!(in_ram(&mounts, path), Ok(()));
+        }
+        for fstype in ["ext4", "devtmpfs", "tmpfs2", ""] {
+            let mounts = [mount("/", "tmpfs"), mount("/run", fstype)];
+            let want = format!(
+                "/run/bko-backup is on /run ({fstype}), not in RAM: \
+                 the tool's files there would reach a disk"
+            );
+            assert_eq!(in_ram(&mounts, path), Err(want));
+        }
+        let want = Err("no mount holds /run/bko-backup".into());
+        assert_eq!(in_ram(&[mount("/tmp", "tmpfs")], path), want);
+    }
+
+    #[test]
+    fn read_whatever_its_bytes() {
+        let t = TempDir::new("bkob-lossy");
+        let p = t.path().join("mountinfo");
+        std::fs::write(&p, b"/mnt/caf\xe9 rw\r\n\0\xff\xfe").unwrap();
+        let want = "/mnt/caf\u{fffd} rw\r\n\0\u{fffd}\u{fffd}";
+        assert_eq!(read_lossy(&p).unwrap(), want);
+        let e = read_lossy(t.path().join("none")).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn nearest_directory_and_what_is_missing() {
+        let t = TempDir::new("bkob-ns");
+        let d = t.path();
+        assert_eq!(nearest_existing(d), Ok((d.into(), vec![])));
+        let missing = ["a/b/c", "a/b", "a"].map(|p| d.join(p)).to_vec();
+        assert_eq!(nearest_existing(&d.join("a/b/c")), Ok((d.into(), missing)));
+        let want = Err("none of bkob-none/x is there".into());
+        assert_eq!(nearest_existing(Path::new("bkob-none/x")), want);
+    }
+
+    #[test]
+    fn no_file_or_link_on_the_way() {
+        let t = TempDir::new("bkob-ns-way");
+        let at = |name: &str| t.path().join(name);
+        std::fs::write(at("file"), "").unwrap();
+        std::os::unix::fs::symlink(t.path(), at("link")).unwrap();
+        std::os::unix::fs::symlink("none", at("dangling")).unwrap();
+        for (path, culprit) in [
+            ("file", "file"),
+            ("link", "link"),
+            ("link/x/y", "link"),
+            ("dangling/x", "dangling"),
+        ] {
+            let want = format!("{} isn't a directory", at(culprit).display());
+            assert_eq!(nearest_existing(&at(path)), Err(want), "{path}");
+        }
+        // Any error but "not there" ends the search at once.
+        let below = at("file/x/y");
+        let want = format!("{}: Not a directory (os error 20)", below.display());
+        assert_eq!(nearest_existing(&below), Err(want));
     }
 
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn linux_only() {
-        assert!(enter().is_err());
+        let want = "a private mount namespace is Linux's alone";
+        assert_eq!(enter(), Err(want.into()));
+    }
+
+    /// None of these may change a mount, whoever runs them: each call that
+    /// could is refused before the kernel, or by it for a path that isn't
+    /// there.
+    #[cfg(target_os = "linux")]
+    mod linux {
+        use super::*;
+        use std::ffi::{OsStr, c_int};
+        use std::io::{Error, ErrorKind};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        const EPERM: i32 = 1;
+        const ENOENT: i32 = 2;
+        const EBADF: i32 = 9;
+        const ENOTDIR: i32 = 20;
+        const EINVAL: i32 = 22;
+        const ENOTTY: i32 = 25;
+
+        fn chmod(p: &Path, mode: u32) {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        fn errno<T: std::fmt::Debug>(r: Result<T, Error>) -> i32 {
+            r.unwrap_err().raw_os_error().unwrap()
+        }
+
+        /// R failed before any system call, for the reason WHY.
+        fn assert_refused(r: Result<(), Error>, why: &str) {
+            let e = r.unwrap_err();
+            assert_eq!((e.kind(), &*e.to_string()), (ErrorKind::Other, why));
+        }
+
+        fn assert_nul(r: Result<(), Error>, at: usize) {
+            let why = format!("nul byte found in provided data at position: {at}");
+            assert_refused(r, &why);
+        }
+
+        #[test]
+        fn a_second_thread_refused() {
+            std::thread::scope(|s| {
+                // It is there until `stay` goes, however the harness runs this.
+                let (stay, wait) = std::sync::mpsc::channel::<()>();
+                s.spawn(move || wait.recv());
+                let e = enter().unwrap_err();
+                drop(stay);
+                let (n, why) = e.split_once(' ').unwrap();
+                assert!(n.parse::<u32>().unwrap() >= 2, "{e}");
+                let want = "only the one that unshares would leave the system's mount namespace";
+                assert_eq!(why.strip_prefix("threads: "), Some(want));
+            });
+        }
+
+        #[test]
+        fn read_names_the_file() {
+            let t = TempDir::new("bkob-read");
+            let p = t.path().join("f").display().to_string();
+            let want = format!("{p}: No such file or directory (os error 2)");
+            assert_eq!(read(&p), Err(want));
+            std::fs::write(&p, "a\n").unwrap();
+            assert_eq!(read(&p), Ok("a\n".into()));
+        }
+
+        #[test]
+        fn namespace_named_by_its_link() {
+            let t = TempDir::new("bkob-ns-id");
+            let link = t.path().join("link").display().to_string();
+            for (target, shown) in [
+                (&b"net:[4026531840]"[..], r#""net:[4026531840]""#),
+                (b"/mnt:[1]", r#""/mnt:[1]""#),
+                (b"caf\xe9\"", "\"caf\u{fffd}\\\"\""),
+            ] {
+                symlink(OsStr::from_bytes(target), &link).unwrap();
+                let want = format!("{link} is {shown}, not a mount namespace");
+                assert_eq!(ns_id(&link), Err(want));
+                std::fs::remove_file(&link).unwrap();
+            }
+            symlink("mnt:[4026531841]", &link).unwrap();
+            assert_eq!(ns_id(&link), Ok("mnt:[4026531841]".into()));
+            let dir = t.path().display().to_string();
+            let want = format!("{dir}: Invalid argument (os error 22)");
+            assert_eq!(ns_id(&dir), Err(want));
+        }
+
+        #[test]
+        fn directory_made_0700() {
+            let t = TempDir::new("bkob-make");
+            // Its set-group-ID bit goes to a directory made in it.
+            chmod(t.path(), 0o2755);
+            let d = t.path().join("d");
+            make_dir(&d).unwrap();
+            assert_eq!(mode_700(&d), Ok(()));
+            chmod(&d, 0o755);
+            let want = format!("can't make {}: File exists (os error 17)", d.display());
+            assert_eq!(make_dir(&d), Err(want));
+            assert!(mode_700(&d).is_err(), "one already there was changed");
+        }
+
+        #[test]
+        fn only_a_directory_of_mode_0700_will_do() {
+            let t = TempDir::new("bkob-mode");
+            let [d, file, link] = ["d", "file", "link"].map(|n| t.path().join(n));
+            let want = format!("{}: No such file or directory (os error 2)", d.display());
+            assert_eq!(mode_700(&d), Err(want));
+            std::fs::create_dir(&d).unwrap();
+            std::fs::write(&file, "").unwrap();
+            symlink(&d, &link).unwrap();
+            let refused = |p: &Path| {
+                let want = format!("{} isn't a directory of mode 0700", p.display());
+                assert_eq!(mode_700(p), Err(want));
+            };
+            for mode in [0o755, 0o710, 0o701, 0o600, 0o1700, 0o2700, 0o4700] {
+                chmod(&d, mode);
+                refused(&d);
+            }
+            chmod(&d, 0o700);
+            assert_eq!(mode_700(&d), Ok(()));
+            chmod(&file, 0o700);
+            refused(&file);
+            refused(&link);
+        }
+
+        #[test]
+        fn first_string_with_a_nul_reported() {
+            let mount = |source, target, fstype, data| {
+                sys::mount(Some(source), target, Some(fstype), 0, Some(data))
+            };
+            assert_nul(mount("\0", "/\0", "ab\0", "abc\0"), 0);
+            assert_nul(mount("s", "/\0", "ab\0", "abc\0"), 1);
+            assert_nul(mount("s", "", "ab\0", "abc\0"), 2);
+            assert_nul(mount("s", "", "t", "abc\0"), 3);
+            assert_nul(sys::umount2("/none\0", 0), 5);
+        }
+
+        #[test]
+        fn mount_errors_are_the_kernels() {
+            let t = TempDir::new("bkob-mount");
+            std::fs::write(t.path().join("file"), "").unwrap();
+            let [none, below] = ["none", "file/x"].map(|n| t.path().join(n).display().to_string());
+            let mount =
+                |target: &str, source, fstype| errno(sys::mount(source, target, fstype, 0, None));
+            assert_eq!(mount(&none, None, None), ENOENT);
+            assert_eq!(mount(&below, None, None), ENOTDIR);
+            // It takes the source and the type before it looks for the target,
+            // each a page long at most (64 KiB on some Arm kernels).
+            let long = "x".repeat(70_000);
+            assert_eq!(mount(&none, Some(&*long), None), EINVAL);
+            assert_eq!(mount(&none, None, Some(&*long)), EINVAL);
+            // A kernel before 5.9 asks for the right to unmount first.
+            let unmounted = errno(sys::umount2(&none, sys::MNT_DETACH));
+            assert!([ENOENT, EPERM].contains(&unmounted), "{unmounted}");
+            // The flags come first there.
+            assert_eq!(errno(sys::umount2(&none, 1 << 30)), EINVAL);
+        }
+
+        #[test]
+        fn bind_refused() {
+            let t = TempDir::new("bkob-bind");
+            let none = t.path().join("none");
+            assert_eq!(errno(bind("/", &none)), ENOENT);
+            assert_nul(bind("/ab\0", &none), 3);
+            assert_nul(bind("/", Path::new("/a\0")), 2);
+            // TO's name is looked at before FROM's.
+            let latin1 = Path::new(OsStr::from_bytes(b"/caf\xe9"));
+            assert_refused(bind("\0", latin1), "not UTF-8");
+        }
+
+        #[test]
+        fn constants() {
+            use sys::*;
+            assert_eq!(RUN_DIR, "/run/bko-backup");
+            assert_eq!([MS_RDONLY, MS_NOSUID, MS_NODEV, MS_NOEXEC], [1, 2, 4, 8]);
+            assert_eq!([MS_REMOUNT, MS_NOATIME, MS_BIND], [0x20, 0x400, 0x1000]);
+            assert_eq!([MS_REC, MS_PRIVATE], [0x4000, 0x4_0000]);
+            assert_eq!((MNT_DETACH, BTRFS_SUBVOL_ROOT_INO), (2, 256));
+        }
+
+        #[test]
+        fn subvolume_names_checked_before_the_call() {
+            type Call = fn(c_int, &str) -> Result<(), Error>;
+            let destroy: Call = sys::snap_destroy;
+            let create: Call = |dest, name| sys::snap_create(dest, name, -1, true);
+            // The longest name leaves room for its NUL in the struct's field.
+            for (call, longest) in [(destroy, 4087), (create, 4039)] {
+                let x = "x".repeat(longest + 1);
+                // The length is in bytes: an e acute is two.
+                let e_acute = "\u{e9}".repeat(longest / 2 + 1);
+                for name in ["", "/", "a/b", "/a", "a/", "\0", "a\0b", &x, &e_acute] {
+                    let why = format!("{name:?}: not a name in a directory");
+                    assert_refused(call(-1, name), &why);
+                }
+                for name in ["a", "caf\u{e9} 1", &x[1..]] {
+                    assert_eq!(errno(call(-1, name)), EBADF, "{name}");
+                }
+            }
+        }
+
+        #[test]
+        fn no_btrfs_no_ioctl() {
+            let null = std::fs::File::open("/dev/null").unwrap();
+            for (fd, want) in [(null.as_raw_fd(), ENOTTY), (-1, EBADF)] {
+                assert_eq!(errno(sys::snap_destroy(fd, "a")), want);
+                assert_eq!(errno(sys::snap_create(fd, "a", fd, false)), want);
+                assert_eq!(errno(sys::subvol_id(fd)), want);
+                assert_eq!(errno(sys::fs_uuid(fd)), want);
+                assert_eq!(errno(sys::set_readonly(fd)), want);
+            }
+        }
     }
 }

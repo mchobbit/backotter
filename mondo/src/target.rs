@@ -7,7 +7,7 @@ use crate::sys;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::fd::AsRawFd as _;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -67,12 +67,14 @@ pub struct Mount {
     pub noted: bool,
 }
 
+/// The tree a restore writes to, held open.
 #[derive(Debug)]
 pub struct Target {
     pub path: PathBuf,
     root: Rc<File>,
     /// Never empty: the target itself is one.
     pub mounts: Vec<Mount>,
+    /// The directory `parent` opened last, by its path.
     last: Option<(Vec<u8>, Rc<File>)>,
 }
 
@@ -94,44 +96,87 @@ impl Target {
                 "only root can restore owners and modes",
             ));
         }
+        Self::open_as_root(path, media).map_err(refuse)
+    }
+
+    /// The rest of `open`; the error is the text of its refusal.
+    fn open_as_root(path: &Path, media: &[PathBuf]) -> Result<Self, String> {
+        // autorewritten
         let shown = show(path.as_os_str().as_bytes());
-        let path = path
-            .canonicalize()
-            .map_err(|e| refuse(format!("the target {shown}: {e}")))?;
+        let fail = |e: io::Error| format!("the target {shown}: {e}");
+        let path = path.canonicalize().map_err(fail)?;
         let top = path.as_os_str().as_bytes();
         if top == b"/" {
-            return Err(refuse("the target is the running system's own root"));
+            return Err("the target is the running system's own root".into());
         }
         let table = std::fs::read("/proc/self/mountinfo")
-            .map_err(|e| refuse(format!("/proc/self/mountinfo: {e}; is /proc mounted?")))?;
+            .map_err(|e| format!("/proc/self/mountinfo: {e}; is /proc mounted?"))?;
         let table = parse_mounts(&table);
-        let media: Vec<PathBuf> = media
+
+        let medium_inside = media
             .iter()
             .map(|m| m.canonicalize().unwrap_or_else(|_| m.clone()))
-            .collect();
-        if let Some(m) = media.iter().find(|m| m.starts_with(&path)) {
-            return Err(refuse(format!(
-                "the medium {} is inside the target {shown}",
-                show(m.as_os_str().as_bytes())
-            )));
+            .find(|m| m.starts_with(&path));
+        if let Some(medium) = medium_inside {
+            let medium = show(medium.as_os_str().as_bytes());
+            return Err(format!("the medium {medium} is inside the target {shown}"));
         }
-        check_mounts(&table, top).map_err(refuse)?;
+        check_mounts(&table, top)?;
         if let Some(what) = in_use(&path) {
-            return Err(refuse(format!("{what} is in the target {shown}")));
+            return Err(format!("{what} is in the target {shown}"));
         }
 
-        let root = File::open(&path).map_err(|e| refuse(format!("the target {shown}: {e}")))?;
-        let mounts = open_mounts(&root, &table, top).map_err(refuse)?;
+        let root = File::open(&path).map_err(fail)?;
+        let mounts = open_mounts(&root, &table, top)?;
         let target = Self {
             path,
             root: Rc::new(root),
             mounts,
             last: None,
         };
-        target.check_empty().map_err(refuse)?;
+        target.check_empty()?;
         Ok(target)
     }
 
+    /// Only directories, `lost+found` and mount points: what making and
+    /// mounting the file systems leaves.
+    fn check_empty(&self) -> Result<(), String> {
+        // autorewritten
+        let mut todo = vec![RelPath::default()];
+        let mut seen = 0;
+        while let Some(dir) = todo.pop() {
+            seen += 1;
+            if seen > DIRS_MAX {
+                return Err("the target isn't empty: it is full of directories".into());
+            }
+            todo.extend(self.only_dirs(&dir)?);
+        }
+        Ok(())
+    }
+
+    /// What is in the directory AT, which must be directories only.  Not even
+    /// `lost+found` may hold a file: that is e2fsck's, from an old file system.
+    fn only_dirs(&self, at: &RelPath) -> Result<Vec<RelPath>, String> {
+        // autorewritten
+        let fail = |e: io::Error| format!("{}: {e}", at.show());
+        let dir = sys::open_dir_beneath(&self.root, at.bytes()).map_err(fail)?;
+        // By its number: nothing on the way is looked up again.
+        let list = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        let mut dirs = Vec::new();
+        for entry in list.map_err(fail)? {
+            let entry = entry.map_err(fail)?;
+            let path = [at.bytes(), b"/", entry.file_name().as_bytes()].concat();
+            let path = RelPath::clean(&path)?;
+            if !entry.file_type().map_err(fail)?.is_dir() {
+                return Err(format!("the target isn't empty: it has {}", path.show()));
+            }
+            dirs.push(path);
+        }
+        Ok(dirs)
+    }
+}
+
+impl Target {
     pub fn root(&self) -> &Rc<File> {
         &self.root
     }
@@ -221,35 +266,6 @@ impl Target {
             Err(failed)
         }
     }
-
-    /// Only directories, `lost+found` and mount points: what making and
-    /// mounting the file systems leaves.
-    fn check_empty(&self) -> Result<(), String> {
-        let mut todo = vec![RelPath::default()];
-        let mut seen = 0;
-        while let Some(at) = todo.pop() {
-            seen += 1;
-            if seen > DIRS_MAX {
-                return Err("the target isn't empty: it is full of directories".into());
-            }
-            let fail = |e: io::Error| format!("{}: {e}", at.show());
-            let dir = sys::open_dir_beneath(&self.root, at.bytes()).map_err(fail)?;
-            let list = std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-            for entry in list.map_err(fail)? {
-                let entry = entry.map_err(fail)?;
-                let mut path = at.bytes().to_vec();
-                path.push(b'/');
-                path.extend_from_slice(&entry.file_name().into_vec());
-                let path = RelPath::clean(&path)?;
-                if !entry.file_type().map_err(fail)?.is_dir() {
-                    return Err(format!("the target isn't empty: it has {}", path.show()));
-                }
-                // One with something in it is e2fsck's: an old file system.
-                todo.push(path);
-            }
-        }
-        Ok(())
-    }
 }
 
 /// PATH's part below BASE, both without a trailing slash; empty where they
@@ -325,14 +341,6 @@ fn unescape(s: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The number of the mount F is on.
-fn mount_id(f: &File) -> io::Result<u64> {
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
-    info.lines()
-        .find_map(|l| l.strip_prefix("mnt_id:")?.trim().parse().ok())
-        .ok_or_else(|| io::Error::other("/proc doesn't say which mount it is"))
-}
-
 fn check_mounts(table: &[Row], top: &[u8]) -> Result<(), String> {
     if !table.iter().any(|r| r.at == top) {
         return Err(format!(
@@ -367,6 +375,14 @@ fn check_mounts(table: &[Row], top: &[u8]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The number of the mount F is on.
+fn mount_id(f: &File) -> io::Result<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()))?;
+    info.lines()
+        .find_map(|l| l.strip_prefix("mnt_id:")?.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("/proc doesn't say which mount it is"))
 }
 
 fn open_mounts(root: &File, table: &[Row], top: &[u8]) -> Result<Vec<Mount>, String> {

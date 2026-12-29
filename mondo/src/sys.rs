@@ -639,13 +639,13 @@ pub fn fs_type(f: &File) -> io::Result<u64> {
     Ok(statfs(f)?.kind)
 }
 
-/// The bytes free on F's file system.
+/// How large the blocks of F's file system are, or what it says instead.
 ///
 /// # Errors
 ///
 /// What the file system gives.
-pub fn free_bytes(f: &File) -> io::Result<u64> {
-    free(f).map(|free| free.bytes)
+pub fn block_size(f: &File) -> io::Result<u64> {
+    Ok(statfs(f)?.bsize)
 }
 
 /// What is free on a file system; `u64::MAX` where it doesn't say.
@@ -675,29 +675,27 @@ impl Default for Free {
 ///
 /// What the file system gives.
 pub fn free(f: &File) -> io::Result<Free> {
+    // autorewritten
     let s = statfs(f)?;
     let block = s.bsize.max(1);
     // One without a limit, as a tmpfs with `size=0`, says that it has no blocks at all.
     // btrfs and FAT say so of their inodes.
-    let said = |all: u64, n: u64| if all == 0 { u64::MAX } else { n };
+    let or_no_limit = |free: u64, total: u64| if total == 0 { u64::MAX } else { free };
     Ok(Free {
-        bytes: said(s.blocks, s.bfree.saturating_mul(block)),
+        bytes: or_no_limit(s.bfree.saturating_mul(block), s.blocks),
         block,
-        files: said(s.files, s.ffree),
+        files: or_no_limit(s.ffree, s.files),
     })
 }
 
-/// How large the blocks of F's file system are, or what it says instead.
+/// The bytes free on F's file system.
 ///
 /// # Errors
 ///
 /// What the file system gives.
-pub fn block_size(f: &File) -> io::Result<u64> {
-    Ok(statfs(f)?.bsize)
+pub fn free_bytes(f: &File) -> io::Result<u64> {
+    Ok(free(f)?.bytes)
 }
-
-/// `FALLOC_FL_KEEP_SIZE` and `FALLOC_FL_PUNCH_HOLE` (`linux/falloc.h`).
-const PUNCH: c_int = 1 | 2;
 
 /// Makes LEN bytes of F at AT a hole.  They read as zeros after it, whatever was there;
 /// F stays as long as it is.
@@ -706,35 +704,45 @@ const PUNCH: c_int = 1 | 2;
 ///
 /// `EOPNOTSUPP`: a file system without holes, as FAT.
 pub fn punch_hole(f: &File, at: u64, len: u64) -> io::Result<()> {
-    let n = |n: u64| i64::try_from(n).map_err(|_| invalid());
-    done(fallocate(f.as_raw_fd(), PUNCH, n(at)?, n(len)?))
+    // `linux/falloc.h`.  The kernel takes the second only with the first.
+    const FALLOC_FL_KEEP_SIZE: c_int = 1;
+    const FALLOC_FL_PUNCH_HOLE: c_int = 2;
+    let signed = |n: u64| i64::try_from(n).map_err(|_| invalid());
+    let mode = FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE;
+    done(fallocate(f.as_raw_fd(), mode, signed(at)?, signed(len)?))
 }
 
-/// How much of F isn't a hole (`SEEK_DATA` and `SEEK_HOLE`, `linux/fs.h`).
+/// How much of F isn't a hole.
 ///
 /// # Errors
 ///
 /// It can't be asked.
 #[cfg(test)]
 pub fn data_bytes(f: &File) -> io::Result<u64> {
+    // autorewritten
+    // `linux/fs.h`.
+    const SEEK_DATA: c_int = 3;
+    const SEEK_HOLE: c_int = 4;
     const ENXIO: i32 = 6;
-    let next = |from: i64, how| match lseek(f.as_raw_fd(), from, how) {
+    let next = |what: c_int, from: i64| match lseek(f.as_raw_fd(), from, what) {
         -1 => Err(io::Error::last_os_error()),
-        n => Ok(n),
+        at => Ok(at),
     };
-    let (mut at, mut all) = (0, 0);
+    let (mut hole, mut total) = (0, 0);
     loop {
-        let start = match next(at, 3) {
-            Err(e) if e.raw_os_error() == Some(ENXIO) => return Ok(all),
+        let data = match next(SEEK_DATA, hole) {
+            // Only a hole from there on, or the end.
+            Err(e) if e.raw_os_error() == Some(ENXIO) => return Ok(total),
             r => r?,
         };
-        at = next(start, 4)?;
-        all += (at - start).unsigned_abs();
+        hole = next(SEEK_HOLE, data)?;
+        total += (hole - data).unsigned_abs();
     }
 }
 
-/// Writes out everything F's file system holds.  It also gives the write
-/// errors since F was opened, so F has to be opened before the first write.
+/// Writes out everything F's file system holds.  From Linux 5.8 on it also
+/// gives the write errors since F was opened, so F has to be opened before
+/// the first write.
 ///
 /// # Errors
 ///
@@ -775,10 +783,13 @@ pub(crate) mod testing {
     /// both down, so no limit in seconds would do; what slows only one of
     /// them down is gone at the next try.
     pub(crate) fn assert_linear(n: usize, parts: usize, work: &dyn Fn(usize)) {
+        // autorewritten
         const LIMIT: u32 = 20;
         let cost = |times: usize, n: usize| {
             let before = cpu();
-            (0..times).for_each(|_| work(n));
+            for _ in 0..times {
+                work(n);
+            }
             cpu().checked_sub(before).unwrap()
         };
         let mut tries = Vec::new();

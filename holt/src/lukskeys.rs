@@ -171,24 +171,22 @@ pub(crate) fn token_slots(c: &Value) -> Vec<u64> {
     held
 }
 
-/// How long the dump's key tests may take, all containers together, before
-/// crypttab's key files are tried no more (`record`).
-const TESTS_LIMIT: Duration = Duration::from_secs(30);
-
 /// LUKS1 key slot N's PBKDF2 iterations, from the header on NODE: None
 /// unless the slot is active there.
 fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
+    // autorewritten
     use crate::bytes::{ByteSource, be32, sub};
+    const ACTIVE: u32 = 0x00ac_71f3;
     if n >= LUKS1_SLOTS {
         return None;
     }
-    let src = sys.open_dev(node)?;
-    let b = src.read_exact_at(0, 4096)?;
-    if sub(&b, 0, 6) != b"LUKS\xba\xbe" {
+    let header = sys.open_dev(node)?.read_exact_at(0, 4096)?;
+    if sub(&header, 0, 6) != b"LUKS\xba\xbe" {
         return None;
     }
+    // The slots' records, 48 bytes each: the state, then the iterations.
     let at = 208 + 48 * usize::try_from(n).ok()?;
-    (be32(&b, at) == 0x00ac_71f3).then(|| u64::from(be32(&b, at + 4)))
+    (be32(&header, at) == ACTIVE).then(|| u64::from(be32(&header, at + 4)))
 }
 
 /// Where the key file's slot N is the first active one of the LUKS1 header
@@ -201,23 +199,23 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
 /// that no key file opened may be anyone's, and cost far less).  HELD:
 /// slots that aren't a passphrase's, never taken.
 fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]) -> Option<u64> {
-    let opened = |i: u64| {
-        found
-            .iter()
-            .any(|e| e.get("slot").and_then(Value::as_u64) == Some(i))
-    };
-    let others: Vec<(u64, u64)> = (0..LUKS1_SLOTS)
-        .filter(|&i| i != n)
-        .filter_map(|i| Some((i, luks1_iterations(sys, node, i)?)))
+    // autorewritten
+    // Each with its iterations.
+    let mut others: Vec<(u64, u64)> = (0..LUKS1_SLOTS)
+        .filter(|&slot| slot != n)
+        .filter_map(|slot| Some((slot, luks1_iterations(sys, node, slot)?)))
         .collect();
-    if others.first().is_some_and(|(i, _)| *i < n) {
+    // Before HELD's are left out: one of those can be the first, too.
+    if others.first().is_some_and(|&(slot, _)| slot < n) {
         return None;
     }
-    let mut own = others.iter().filter(|(i, _)| !held.contains(i));
-    own.clone()
-        .find(|(i, _)| !opened(*i))
-        .or_else(|| own.next())
-        .map(|(_, c)| *c)
+    others.retain(|(slot, _)| !held.contains(slot));
+    let opened = |slot: u64| found.iter().any(|e| e.get_u64("slot") == Some(slot));
+    others
+        .iter()
+        .find(|&&(slot, _)| !opened(slot))
+        .or(others.first())
+        .map(|&(_, iterations)| iterations)
 }
 
 /// Whether ITERATIONS of PBKDF2 are too few for a typed passphrase, as a
@@ -226,7 +224,7 @@ fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]
 /// the key file's own, are fewer still.
 pub(crate) fn too_cheap(iterations: u64, file: Option<u64>) -> bool {
     iterations < crate::load::commands::WEAK_PASSPHRASE_ITERATIONS
-        && file.is_none_or(|f| f >= iterations)
+        && file.is_none_or(|file| file >= iterations)
 }
 
 /// For crypttab's key file in slot N of the LUKS1 header on NODE:
@@ -235,10 +233,11 @@ pub(crate) fn too_cheap(iterations: u64, file: Option<u64>) -> bool {
 fn past_key_file(sys: &Sys, node: &str, n: u64) -> Option<u64> {
     let file = luks1_iterations(sys, node, n);
     let mut held = clevis_slots(sys, node)?;
-    held.extend(
-        (0..LUKS1_SLOTS)
-            .filter(|&i| luks1_iterations(sys, node, i).is_some_and(|c| too_cheap(c, file))),
-    );
+    for slot in 0..LUKS1_SLOTS {
+        if luks1_iterations(sys, node, slot).is_some_and(|i| too_cheap(i, file)) {
+            held.push(slot);
+        }
+    }
     other_iterations(sys, node, n, &[], &held)
 }
 
@@ -246,21 +245,21 @@ fn past_key_file(sys: &Sys, node: &str, n: u64) -> Option<u64> {
 /// the gap before the data): random keys, at a cost too low for a
 /// passphrase.  None when the header can't be read.
 fn clevis_slots(sys: &Sys, node: &str) -> Option<Vec<u64>> {
+    // autorewritten
     use crate::bytes::{ByteSource, be32};
-    let src = sys.open_dev(node)?;
-    let sectors = be32(&src.read_exact_at(0, 4096)?, 104);
-    let len = usize::try_from(u64::from(sectors) * 512)
-        .ok()?
-        .min(16 << 20);
-    let slots = crate::source::parse::luksmeta_clevis(&src.read_exact_at(0, len)?);
-    Some(
-        slots
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|s| s.parse().ok())
-            .collect(),
-    )
+    const MOST: usize = 16 << 20;
+    let dev = sys.open_dev(node)?;
+    // Where the data starts, in sectors.
+    let data = be32(&dev.read_exact_at(0, 4096)?, 104);
+    let gap_end = usize::try_from(u64::from(data) * 512).ok()?.min(MOST);
+    let slots = crate::source::parse::luksmeta_clevis(&dev.read_exact_at(0, gap_end)?);
+    let slots = slots.unwrap_or_default();
+    Some(slots.iter().filter_map(|slot| slot.parse().ok()).collect())
 }
+
+/// How long the dump's key tests may take, all containers together, before
+/// crypttab's key files are tried no more (`record`).
+const TESTS_LIMIT: Duration = Duration::from_secs(30);
 
 /// What `test_key` found of a key file on a LUKS device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

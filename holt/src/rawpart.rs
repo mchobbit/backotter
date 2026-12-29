@@ -185,6 +185,29 @@ pub(crate) fn assembled_if_empty(t: &str) -> bool {
     t != "crypto_LUKS" && crate::load::commands::MADE_BY_ASSEMBLE.contains(&t)
 }
 
+/// A raw partition: its image backed up, or an empty slot made zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Image(String),
+    Empty(String),
+}
+
+/// The rule for the system os-release's ID names: GNOME OS's (GN2) has
+/// `unmade` on, and its installer's empty slots (`gnomeos_usr_empty`,
+/// `gnomeos_usr_v_empty`, which sysupdate itself matches as version
+/// "empty": seen on gnomeos51, docs/design/gnome-os.md "What GN2 found");
+/// every other system takes `Rule::GENERIC`.
+pub fn rule_for(os_id: Option<&str>) -> Rule {
+    match os_id {
+        Some(crate::sysupdate::gnomeos::OS_ID) => Rule {
+            unmade: true,
+            empty_labels: &crate::sysupdate::gnomeos::EMPTY_LABELS,
+            ..Rule::GENERIC
+        },
+        _ => Rule::GENERIC,
+    }
+}
+
 /// How a partition is in use on the running system.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Use {
@@ -244,29 +267,6 @@ fn mount_is_of(sys: &Sys, m: &Mount, p: &Value) -> bool {
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| Some(n) == str_of("name"))
             }))
-}
-
-/// A raw partition: its image backed up, or an empty slot made zero.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pick {
-    Image(String),
-    Empty(String),
-}
-
-/// The rule for the system os-release's ID names: GNOME OS's (GN2) has
-/// `unmade` on, and its installer's empty slots (`gnomeos_usr_empty`,
-/// `gnomeos_usr_v_empty`, which sysupdate itself matches as version
-/// "empty": seen on gnomeos51, docs/design/gnome-os.md "What GN2 found");
-/// every other system takes `Rule::GENERIC`.
-pub fn rule_for(os_id: Option<&str>) -> Rule {
-    match os_id {
-        Some(crate::sysupdate::gnomeos::OS_ID) => Rule {
-            unmade: true,
-            empty_labels: &crate::sysupdate::gnomeos::EMPTY_LABELS,
-            ..Rule::GENERIC
-        },
-        _ => Rule::GENERIC,
-    }
 }
 
 /// The image path of the partition PARTUUID in the backup's tree.
@@ -447,15 +447,6 @@ pub fn of_layout(layout: &Value) -> Vec<(String, String, Value)> {
 
 // ---- staging: bko-holt rawpart-stage ---------------------------------------
 
-/// One image staged: its file, size and SHA-256.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Staged {
-    pub partuuid: String,
-    pub file: std::path::PathBuf,
-    pub bytes: u64,
-    pub sha256: String,
-}
-
 /// Copies DEV (SIZE bytes) to OUT, sparse: a 4 KiB block of zeros is a
 /// hole.  Whatever OUT was (a file, a symbolic link) is unlinked first and
 /// OUT is made anew, 0600, so nothing is written through a link.  Returns
@@ -540,6 +531,15 @@ fn private_dir(dir: &std::path::Path) -> Result<(), String> {
     }
     d.set_permissions(std::fs::Permissions::from_mode(0o700))
         .map_err(err)
+}
+
+/// One image staged: its file, size and SHA-256.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Staged {
+    pub partuuid: String,
+    pub file: std::path::PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// Stages LAYOUT's raw partitions' images in DIR (made if it isn't there,

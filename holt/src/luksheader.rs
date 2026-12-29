@@ -83,253 +83,327 @@ fn unused_name(uuid: Option<&str>, dev: &str, used: &[String]) -> String {
         .unwrap_or_else(|| file_name(uuid, dev))
 }
 
-/// Every device in the dump that holds LUKS: (name, node, aliases, content).
-fn luks_devices(sections: &[&[Value]]) -> Vec<(String, String, Vec<String>, Value)> {
-    let mut out = Vec::new();
-    let mut add = |x: &Value| {
-        if x.at(&["content", "type"]).and_then(Value::as_str) == Some("crypto_LUKS") {
-            let name = x
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let node = x
-                .get("path")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("/dev/{name}"), str::to_string);
-            let mut aliases: Vec<String> = x
-                .get("links")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|l| l.as_str().map(str::to_string))
-                .collect();
-            if let Some(mp) = x.at(&["dm", "mapper_path"]).and_then(Value::as_str) {
-                aliases.push(mp.to_string());
-            }
-            if let (Some(vg), Some(lv)) = (
-                x.at(&["dm", "vg"]).and_then(Value::as_str),
-                x.at(&["dm", "lv"]).and_then(Value::as_str),
-            ) {
-                aliases.push(format!("/dev/{vg}/{lv}"));
-            }
-            out.push((
-                name,
-                node,
-                aliases,
-                x.get("content").cloned().unwrap_or(Value::Null),
-            ));
-        }
+/// Saves the headers of WANT (device names; and those --keep-luks-header
+/// names) as files, and returns `storage.luks_headers`.  SECTIONS are the
+/// dump's disks, md and dm devices.
+pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options) -> Vec<Value> {
+    // autorewritten
+    let devices = luks_devices(sections);
+    let names = names_to_keep(sys, &devices, want, &opts.keep);
+    if names.is_empty() {
+        return vec![];
+    }
+    let Some(dir) = dir_to_save_in(sys, opts, &names) else {
+        return vec![];
     };
-    for sect in sections {
-        for d in *sect {
-            add(d);
-            for p in d
-                .get("partitions")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                add(p);
-            }
+    let mut entries = Vec::new();
+    let mut files = Vec::new();
+    for name in names {
+        let Some(device) = devices.iter().find(|d| d.name == name) else {
+            // One of WANT that isn't LUKS in this dump.
+            continue;
+        };
+        match save_header(sys, device, dir, &mut files) {
+            Ok(entry) => entries.push(entry),
+            Err(why) => sys.warn(format!("{name}: {why}")),
         }
     }
-    out
-}
-
-/// The minimum size of a LUKS2 header backup: both binary headers with
-/// their JSON areas, and the keyslots area (cryptsetup's
-/// `LUKS2_hdr_and_areas_size`).
-pub(crate) fn hdr_and_areas(c: &Value) -> Option<u64> {
-    // Checked arithmetic guards against corrupt on-disk header_size or
-    // keyslots_size values overflowing u64.
-    let n = |k: &str| {
-        c.get(k).and_then(|v| {
-            v.as_u64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-    };
-    n("header_size")?
-        .checked_mul(2)?
-        .checked_add(n("keyslots_size")?)
-}
-
-fn resolve_luks_arg<'a>(
-    sys: &Sys,
-    all: &'a [(String, String, Vec<String>, Value)],
-    k: &str,
-) -> Option<&'a str> {
-    let bare = k.trim_start_matches("/dev/");
-    if let Some((name, _, _, _)) = all.iter().find(|(name, node, aliases, _)| {
-        name == bare
-            || node == k
-            || aliases
-                .iter()
-                .any(|a| a == k || a.trim_start_matches("/dev/") == bare)
-    }) {
-        return Some(name.as_str());
-    }
-    let kp = if k.starts_with('/') {
-        sys.p(k)
-    } else {
-        sys.p(&format!("/dev/{k}"))
-    };
-    let canon = std::fs::canonicalize(kp).ok()?;
-    all.iter()
-        .find(|(_, node, _, _)| std::fs::canonicalize(sys.p(node)).ok().as_ref() == Some(&canon))
-        .map(|(name, _, _, _)| name.as_str())
-}
-
-/// `--keep-luks-header all`: each LUKS2 container of ALL joins NAMES.
-/// (LUKS1 has no kept header in load: it makes a new one with the dumped
-/// UUID, which needs no word here.)
-fn every_luks2(all: &[(String, String, Vec<String>, Value)], names: &mut Vec<String>) {
-    for (n, _, _, c) in all {
-        if c.get("version").and_then(Value::as_str) == Some("2") && !names.contains(n) {
-            names.push(n.clone());
-        }
-    }
+    entries
 }
 
 /// The names of SECTIONS' devices (`capture`'s) that hold LUKS2.
 pub(crate) fn luks2_names(sections: &[&[Value]]) -> Vec<String> {
     let mut names = Vec::new();
-    every_luks2(&luks_devices(sections), &mut names);
+    add_every_luks2(&mut names, &luks_devices(sections));
+    names.into_iter().map(str::to_string).collect()
+}
+
+/// The minimum size of a LUKS2 header backup, C being the container's
+/// content in the dump: both binary headers with their JSON areas, and the
+/// keyslots area (cryptsetup's `LUKS2_hdr_and_areas_size`).  None when C
+/// doesn't say, or a damaged header's sizes overflow.
+pub(crate) fn hdr_and_areas(c: &Value) -> Option<u64> {
+    let size = |key: &str| {
+        let v = c.get(key)?;
+        v.as_u64().or_else(|| v.as_str()?.parse().ok())
+    };
+    size("header_size")?
+        .checked_mul(2)?
+        .checked_add(size("keyslots_size")?)
+}
+
+/// A device in the dump that holds LUKS, of either version.
+struct LuksDevice<'a> {
+    name: &'a str,
+    node: String,
+    /// Its other paths: udev's links, /dev/mapper's, an LV's /dev/VG/LV.
+    aliases: Vec<String>,
+    content: &'a Value,
+}
+
+impl<'a> LuksDevice<'a> {
+    /// D, an entry of the dump's disks, partitions, md or dm devices, when
+    /// it holds LUKS.
+    fn of(d: &'a Value) -> Option<Self> {
+        // autorewritten
+        let content = d.get("content")?;
+        if content.get_str("type") != Some("crypto_LUKS") {
+            return None;
+        }
+        let name = d.get_str("name").unwrap_or("");
+        let node = d
+            .get_str("path")
+            .map_or_else(|| format!("/dev/{name}"), str::to_string);
+        let links = d.arr_at(&["links"]).iter().filter_map(Value::as_str);
+        let mapper = d.str_at(&["dm", "mapper_path"]);
+        let mut aliases: Vec<String> = links.chain(mapper).map(str::to_string).collect();
+        if let (Some(vg), Some(lv)) = (d.str_at(&["dm", "vg"]), d.str_at(&["dm", "lv"])) {
+            aliases.push(format!("/dev/{vg}/{lv}"));
+        }
+        Some(Self {
+            name,
+            node,
+            aliases,
+            content,
+        })
+    }
+
+    fn version(&self) -> Option<&'a str> {
+        self.content.get_str("version")
+    }
+
+    /// Whether ARG is its node, or its name or an alias (with /dev/ or not).
+    fn is_called(&self, arg: &str) -> bool {
+        let bare = without_dev(arg);
+        self.name == bare
+            || self.node == arg
+            || self.aliases.iter().any(|alias| without_dev(alias) == bare)
+    }
+}
+
+/// Every device of SECTIONS that holds LUKS, a disk before its partitions.
+fn luks_devices<'a>(sections: &[&'a [Value]]) -> Vec<LuksDevice<'a>> {
+    sections
+        .iter()
+        .copied()
+        .flatten()
+        .flat_map(|d| std::iter::once(d).chain(d.arr_at(&["partitions"])))
+        .filter_map(LuksDevice::of)
+        .collect()
+}
+
+/// The devices whose headers are kept: WANT, then those of DEVICES that
+/// KEEP (--keep-luks-header) names.
+fn names_to_keep<'a>(
+    sys: &Sys,
+    devices: &[LuksDevice<'a>],
+    want: &'a [String],
+    keep: &[String],
+) -> Vec<&'a str> {
+    // autorewritten
+    let mut names: Vec<&str> = want.iter().map(String::as_str).collect();
+    if keep.iter().any(|arg| arg == ALL) {
+        add_every_luks2(&mut names, devices);
+    }
+    for arg in keep.iter().filter(|arg| *arg != ALL) {
+        match find_device(sys, devices, arg) {
+            Some(device) => add_name(&mut names, device.name),
+            None => sys.warn(format!(
+                "--keep-luks-header {arg}: no LUKS container is on {} in this dump",
+                without_dev(arg)
+            )),
+        }
+    }
     names
 }
 
-/// Saves the headers of WANT (device names; and those --keep-luks-header
-/// names) as files, and returns `storage.luks_headers`.  SECTIONS are the
-/// dump's disks, md and dm devices.
-pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options) -> Vec<Value> {
-    let all = luks_devices(sections);
-    let mut names: Vec<String> = want.to_vec();
-    if opts.keep.iter().any(|k| k == ALL) {
-        every_luks2(&all, &mut names);
+/// `--keep-luks-header all`: each LUKS2 container of DEVICES joins NAMES.
+/// (LUKS1 has no kept header in load: it makes a new one with the dumped
+/// UUID, which needs no word here.)
+fn add_every_luks2<'a>(names: &mut Vec<&'a str>, devices: &[LuksDevice<'a>]) {
+    for device in devices.iter().filter(|d| d.version() == Some("2")) {
+        add_name(names, device.name);
     }
-    for k in opts.keep.iter().filter(|k| *k != ALL) {
-        let Some(n) = resolve_luks_arg(sys, &all, k).map(str::to_string) else {
-            sys.warn(format!(
-                "--keep-luks-header {k}: no LUKS container is on {} in this dump",
-                k.trim_start_matches("/dev/")
-            ));
-            continue;
-        };
-        if !names.contains(&n) {
-            names.push(n);
-        }
+}
+
+fn add_name<'a>(names: &mut Vec<&'a str>, name: &'a str) {
+    if !names.contains(&name) {
+        names.push(name);
     }
-    if names.is_empty() {
-        return vec![];
+}
+
+/// The device of DEVICES that ARG of --keep-luks-header names: as it
+/// `is_called`, else by any other link to its node.
+fn find_device<'d, 'a>(
+    sys: &Sys,
+    devices: &'d [LuksDevice<'a>],
+    arg: &str,
+) -> Option<&'d LuksDevice<'a>> {
+    // autorewritten
+    if let Some(device) = devices.iter().find(|d| d.is_called(arg)) {
+        return Some(device);
     }
-    // A running Puppy (crate::puppy) keeps /run in its save layer, not on
-    // a tmpfs: the default directory would be saved with the system and
-    // backed up with it.
-    // EasyOS (crate::easyos) likewise: /run is a directory of its session.
-    if opts.dir.is_none() && crate::easyos::is_easyos(sys) {
-        sys.warn(format!("--keep-luks-header: the LUKS2 headers of {} aren't saved: this is a running EasyOS, whose /run is a directory of its session, not a tmpfs, so {DEFAULT_DIR} would keep them in the system and its backups; give --luks-header-dir DIR (yours, off the session); load can't keep them otherwise", names.join(", ")));
-        return vec![];
+    let path = if arg.starts_with('/') {
+        arg.to_string()
+    } else {
+        format!("/dev/{arg}")
+    };
+    let real = |path: &str| std::fs::canonicalize(sys.p(path)).ok();
+    let target = real(&path)?;
+    devices
+        .iter()
+        .find(|d| real(&d.node).as_ref() == Some(&target))
+}
+
+fn without_dev(path: &str) -> &str {
+    path.trim_start_matches("/dev/")
+}
+
+/// Where the header files go: --luks-header-dir, else `DEFAULT_DIR`.  None,
+/// and said why NAMES' headers aren't saved, on a running system whose /run
+/// isn't a tmpfs: the default directory would be saved with the system there,
+/// and backed up with it.
+fn dir_to_save_in<'a>(sys: &Sys, opts: &'a Options, names: &[&str]) -> Option<&'a str> {
+    // autorewritten
+    if let Some(dir) = &opts.dir {
+        return Some(dir);
     }
-    if opts.dir.is_none() && sys.is_file(crate::puppy::PUPSTATE) {
-        sys.warn(format!("--keep-luks-header: the LUKS2 headers of {} aren't saved: this is a running Puppy Linux, whose /run is a directory of its save layer, not a tmpfs, so {DEFAULT_DIR} would keep them in the system and its backups; give --luks-header-dir DIR (yours, off the save layer); load can't keep them otherwise", names.join(", ")));
-        return vec![];
+    // EasyOS first: it has Puppy's PUPSTATE too.
+    let (system, place) = if crate::easyos::is_easyos(sys) {
+        ("EasyOS", "session")
+    } else if sys.is_file(crate::puppy::PUPSTATE) {
+        ("Puppy Linux", "save layer")
+    } else {
+        return Some(DEFAULT_DIR);
+    };
+    sys.warn(format!(
+        "--keep-luks-header: the LUKS2 headers of {} aren't saved: this is a running {system}, whose /run is a directory of its {place}, not a tmpfs, so {DEFAULT_DIR} would keep them in the system and its backups; give --luks-header-dir DIR (yours, off the {place}); load can't keep them otherwise",
+        names.join(", ")
+    ));
+    None
+}
+
+/// What a dump without a container's header means, for the warnings.
+const HEADER_LOST: &str = "a restore can't bring back its volume key, keyslots and tokens \
+    (load makes a new container, or refuses where the system opens it by them: \
+    Ubuntu Core, GNOME OS)";
+
+/// Saves DEVICE's header as a file in DIR, under a name that none of FILES
+/// has, and returns its entry of `storage.luks_headers`; else why it isn't
+/// kept.
+fn save_header(
+    sys: &Sys,
+    device: &LuksDevice<'_>,
+    dir: &str,
+    files: &mut Vec<String>,
+) -> Result<Value, String> {
+    // autorewritten
+    if device.version() != Some("2") {
+        return Err(format!(
+            "its LUKS header is LUKS{}, not LUKS2: not kept (load keeps LUKS2 headers only)",
+            device.version().unwrap_or("?")
+        ));
     }
-    let dir = opts.dir.clone().unwrap_or_else(|| DEFAULT_DIR.to_string());
-    let mut out = Vec::new();
-    let mut files: Vec<String> = Vec::new();
-    for n in names {
-        let Some((_, node, _, c)) = all.iter().find(|(x, _, _, _)| *x == n) else {
-            continue;
-        };
-        let uuid = c.get("uuid").and_then(Value::as_str);
-        if c.get("version").and_then(Value::as_str) != Some("2") {
-            sys.warn(format!("{n}: its LUKS header is LUKS{}, not LUKS2: not kept (load keeps LUKS2 headers only)", c.get("version").and_then(Value::as_str).unwrap_or("?")));
-            continue;
-        }
-        if !sys.privileged {
-            sys.warn(format!("{n}: not running as root, so its LUKS2 header wasn't saved: a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
-            continue;
-        }
-        if !sys.runs_commands() {
-            // dump's --sysroot: cryptsetup isn't run, so nothing is made
-            // (or removed) in the tree it describes for its file; said as
-            // the command's failure is.
-            sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
-            continue;
-        }
-        let file = unused_name(uuid, &n, &files);
-        files.push(file.clone());
-        let path = format!("{}/{file}", dir.trim_end_matches('/'));
-        let made = make_header_dir(sys, &dir);
-        if let Err(e) = made {
-            sys.warn(format!(
-                "{n}: can't make {dir} for its LUKS2 header ({e}): load can't keep it"
-            ));
-            continue;
-        }
-        // On a private copy of the header (crate::lukscopy): on the source
-        // cryptsetup would repair a damaged copy of the two.  The file has
-        // the repaired header, as it always had, not the source's bytes:
-        // luksHeaderRestore refuses one whose first copy lost its magic,
-        // and a key test of the file (the stick's) would repair it there,
-        // so its SHA-256 would no longer be the dump's.
-        let ran = crate::lukscopy::Header::new(sys, node).run(
-            |from| {
-                // cryptsetup won't write over a file.
-                let _ = std::fs::remove_file(sys.p(&path));
-                sys.run(
-                    "cryptsetup",
-                    &["luksHeaderBackup", from, "--header-backup-file", &path],
-                )
-            },
-            Option::is_none,
-        );
-        let ran = match ran {
-            Ok(r) => r,
-            Err(why) => {
-                let _ = std::fs::remove_file(sys.p(&path));
-                sys.warn(format!("{n}: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS): {why}"));
-                continue;
-            }
-        };
-        // What cryptsetup wrote, read a MiB at a time and never held whole
-        // (ext-audit 015): its size, LUKS's magic at its start, its SHA-256.
-        let dst = sys.p(&path);
-        let facts = match std::fs::metadata(&dst) {
-            Ok(m) if m.len() > HEADER_MAX => {
-                let _ = std::fs::remove_file(&dst);
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote more than {HEADER_MAX} bytes, more than a LUKS2 header can be: not kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
-                continue;
-            }
-            Ok(m) => crate::bytes::sha256_file(&dst)
-                .ok()
-                .map(|sha| (m.len(), luks_magic(&dst), sha)),
-            Err(_) => None,
-        };
-        match (ran, facts) {
-            (Some(_), Some((len, true, sha)))
-                if hdr_and_areas(c).is_none_or(|need| len >= need) =>
-            {
-                out.push(
-                    Obj::new()
-                        .set("device", n.as_str())
-                        .set("luks_uuid", uuid.map(str::to_string))
-                        .set("label", c.get("label").cloned().unwrap_or(Value::Null))
-                        .set("file", file.as_str())
-                        .set("written_to", path.as_str())
-                        .set("bytes", len)
-                        .set("sha256", sha)
-                        .build(),
-                );
-            }
-            (Some(_), Some((len, _, _))) => {
-                let _ = std::fs::remove_file(&dst);
-                sys.warn(format!("{n}: `cryptsetup luksHeaderBackup` wrote {len} bytes that aren't a whole LUKS2 header: not kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)"));
-            }
-            _ => sys.warn(format!("{n}: `cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS)")),
-        }
+    if !sys.privileged {
+        return Err(format!(
+            "not running as root, so its LUKS2 header wasn't saved: {HEADER_LOST}"
+        ));
     }
-    out
+    if !sys.runs_commands() {
+        // dump's --sysroot: cryptsetup isn't run, so nothing is made or
+        // removed in the tree it describes; said as a failure of it is.
+        return Err(backup_failed(&device.node));
+    }
+    let uuid = device.content.get_str("uuid");
+    let file = unused_name(uuid, device.name, files);
+    // Taken, even if this header then can't be saved.
+    files.push(file.clone());
+    make_header_dir(sys, dir)
+        .map_err(|e| format!("can't make {dir} for its LUKS2 header ({e}): load can't keep it"))?;
+    let path = format!("{}/{file}", dir.trim_end_matches('/'));
+    let (bytes, sha256) = back_up_header(sys, device, &path)?;
+    Ok(Obj::new()
+        .set("device", device.name)
+        .set("luks_uuid", uuid)
+        .set("label", device.content.get("label").cloned())
+        .set("file", file)
+        .set("written_to", path)
+        .set("bytes", bytes)
+        .set("sha256", sha256)
+        .build())
+}
+
+/// Has cryptsetup write DEVICE's header to the file PATH, and returns the
+/// file's size and SHA-256; else why the header isn't kept.  A file found
+/// not to be a whole header is removed.
+fn back_up_header(sys: &Sys, device: &LuksDevice<'_>, path: &str) -> Result<(u64, String), String> {
+    // autorewritten
+    let ran = run_header_backup(sys, &device.node, path);
+    // Looked up only now: where /etc is read through an overlay, the removal
+    // of an old file may have changed where PATH leads (`Sys::p`).
+    let file = sys.p(path);
+    let discard = || {
+        let _ = std::fs::remove_file(&file);
+    };
+    let ran = ran.map_err(|why| {
+        discard();
+        format!("its LUKS2 header isn't kept, so {HEADER_LOST}: {why}")
+    })?;
+    let refuse = |wrote: &str| {
+        discard();
+        format!("`cryptsetup luksHeaderBackup` wrote {wrote}: not kept, so {HEADER_LOST}")
+    };
+    let size = std::fs::metadata(&file).ok().map(|m| m.len());
+    if size.is_some_and(|n| n > HEADER_MAX) {
+        return Err(refuse(&format!(
+            "more than {HEADER_MAX} bytes, more than a LUKS2 header can be"
+        )));
+    }
+    // Hashed a MiB at a time, never held whole (ext-audit 015).
+    let facts = size.and_then(|n| {
+        let sha256 = crate::bytes::sha256_file(&file).ok()?;
+        Some((n, sha256, luks_magic(&file)))
+    });
+    let (Some(_), Some((size, sha256, magic))) = (ran, facts) else {
+        // What a failed cryptsetup wrote, if anything, stays there.
+        return Err(backup_failed(&device.node));
+    };
+    if !magic || hdr_and_areas(device.content).is_some_and(|need| size < need) {
+        return Err(refuse(&format!(
+            "{size} bytes that aren't a whole LUKS2 header"
+        )));
+    }
+    Ok((size, sha256))
+}
+
+/// `cryptsetup luksHeaderBackup` of the container at NODE into the file
+/// PATH: its output, None when it failed.  Err: why there is no backup, when
+/// the private copy was no use and cryptsetup couldn't be run on NODE itself
+/// (or, after a read error there, failed on it too).
+///
+/// It runs on a private copy of the header (`crate::lukscopy`), and on NODE
+/// itself only when neither of the header's two copies there is damaged: it
+/// would repair that one.  The file has the repaired header, not the
+/// source's bytes: luksHeaderRestore refuses one whose first copy lost its
+/// magic, and a key test of the file (the stick's) would repair it there, so
+/// its SHA-256 would no longer be the dump's.
+fn run_header_backup(sys: &Sys, node: &str, path: &str) -> Result<Option<String>, String> {
+    // autorewritten
+    let back_up = |from: &str| {
+        // cryptsetup won't write over a file.
+        let _ = std::fs::remove_file(sys.p(path));
+        sys.run(
+            "cryptsetup",
+            &["luksHeaderBackup", from, "--header-backup-file", path],
+        )
+    };
+    crate::lukscopy::Header::new(sys, node).run(back_up, Option::is_none)
+}
+
+fn backup_failed(node: &str) -> String {
+    format!(
+        "`cryptsetup luksHeaderBackup {node}` failed: its LUKS2 header isn't kept, so {HEADER_LOST}"
+    )
 }
 
 /// DIR (--luks-header-dir, absolute) made, or there already, as the

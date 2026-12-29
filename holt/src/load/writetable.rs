@@ -103,6 +103,29 @@ pub(crate) fn chs_still(old: u64, new: u64) -> bool {
     old == new || (old >= CHS_REACH && new >= CHS_REACH)
 }
 
+/// DISK's `sector_size`, refused unless it is one a disk can have: checked
+/// before anything is divided by it.
+fn checked_sector_size(disk: &Value) -> Result<u64, String> {
+    let ss = sector_size(disk);
+    if !(512..=65536).contains(&ss) || !ss.is_power_of_two() {
+        return Err(format!(
+            "sector size {ss} isn't a power of two in 512..=65536"
+        ));
+    }
+    Ok(ss)
+}
+
+/// The byte partition P starts at (0 without a `start_lba`); None where that
+/// overflows.
+fn part_start(p: &Value, ss: u64) -> Option<u64> {
+    u(p, "start_lba").unwrap_or(0).checked_mul(ss)
+}
+
+/// Partition P's length in bytes: its `size_bytes`, else its `sectors`.
+fn part_len(p: &Value, ss: u64) -> Option<u64> {
+    u(p, "size_bytes").or_else(|| u(p, "sectors")?.checked_mul(ss))
+}
+
 /// A GPT's protective MBR's four entries, bytes 446..510 of sector 0, as
 /// the dump's `protective_mbr.entries` record them (a hybrid MBR's too:
 /// audit cmds-4, fit-1).
@@ -193,20 +216,22 @@ fn pmbr_entry(out: &mut [u8], e: &Value, src_total: u64, total: u64) {
 /// source's SRC_TOTAL, the backup's entries taking ENTRY_SECTORS: the
 /// source's tail (the sectors from its last usable LBA, SRC_LAST, to its
 /// backup header, SRC_BACKUP) kept before the target's backup header at its
-/// end, so the last usable LBA moves by exactly the growth.  FreeBSD's
-/// gpart ends the usable range on a 4 KiB boundary (40 sectors of tail on a
-/// 16 GiB disk, not 33); illumos' 9-entry label reserves 16 KiB for its
-/// entries (33, not 4).  The write-table plan, the sfdisk script and
-/// --fit-largest's growth all end the usable range here.
+/// end, so the last usable LBA moves by exactly the growth.  A tail worked
+/// out from the entry count would hand the source's reserve to the usable
+/// range: FreeBSD's gpart ends that on a 4 KiB boundary (40 sectors of tail
+/// on a 16 GiB disk, not 33), and illumos' EFI label has 9 entries (3
+/// sectors) yet reserves 16 KiB for them (33 sectors of tail, not 4).  The
+/// write-table plan, the sfdisk script and --fit-largest's growth all end
+/// the usable range here.
 ///
-/// What the dump can't vouch for falls back: no SRC_LAST, the least tail
-/// (the backup entries and header, as before this rule); a backup header
-/// not past SRC_LAST or not on the disk, the disk's last sector; a tail
-/// shorter than the least (a last usable LBA in the backup entries), the
-/// least, so the result is never past where the backup entries start.  A
-/// backup header short of the disk's end (a disk grown without moving its
-/// GPT) measures the tail to that header, so the space past it is the
-/// target's to use, as it was before this rule.
+/// What the dump can't vouch for falls back:
+/// - no SRC_LAST: the least tail, the backup entries and header;
+/// - a backup header not past SRC_LAST or not on the disk: the disk's last
+///   sector.  One short of the disk's end (a disk grown without moving its
+///   GPT) does count, so the space past it is the target's to use;
+/// - a tail shorter than the least (a last usable LBA in the backup
+///   entries): the least, so the result is never past where the backup
+///   entries start.
 pub(crate) fn gpt_last_kept(
     src_total: u64,
     src_last: Option<u64>,
@@ -214,15 +239,15 @@ pub(crate) fn gpt_last_kept(
     total: u64,
     entry_sectors: u64,
 ) -> u64 {
+    // autorewritten
     let least = 1 + entry_sectors;
-    let tail = src_last
-        .map_or(least, |l| {
-            let end = src_backup
-                .filter(|&b| b > l && b < src_total)
-                .unwrap_or(src_total.saturating_sub(1));
-            end.saturating_sub(l)
-        })
-        .max(least);
+    let tail = src_last.map_or(least, |last| {
+        src_backup
+            .filter(|&backup| last < backup && backup < src_total)
+            .unwrap_or(src_total.saturating_sub(1))
+            .saturating_sub(last)
+            .max(least)
+    });
     total.saturating_sub(1).saturating_sub(tail)
 }
 
@@ -244,374 +269,425 @@ pub(crate) fn check(disk: &Value, size: u64) -> Result<(), String> {
 
 /// `plan`'s writes, without the imaged ESPs' unless IMAGES.
 fn writes(disk: &Value, size: u64, images: bool) -> Result<Vec<(u64, Vec<u8>)>, String> {
-    let t = disk
+    // autorewritten
+    let table = disk
         .get("partition_table")
         .filter(|t| !t.is_null())
         .ok_or("the disk has no partition table")?;
-    let ss = u(t, "sector_size").unwrap_or(512);
-    if !(512..=65536).contains(&ss) || !ss.is_power_of_two() {
-        return Err(format!(
-            "sector size {ss} isn't a power of two in 512..=65536"
-        ));
-    }
+    let ss = checked_sector_size(disk)?;
     let total = size / ss;
     if total == 0 {
         return Err(format!(
             "the device ({size} bytes) holds no {ss}-byte sectors"
         ));
     }
-    let src_total = u(disk, "size_bytes").unwrap_or(size) / ss;
-    let parts: Vec<&Value> = disk
-        .get("partitions")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
-        .unwrap_or_default();
-    let code = disk
-        .at(&["boot_code", "code_b64"])
-        .and_then(Value::as_str)
-        .and_then(unbase64)
-        .unwrap_or_default();
-    let mut mbr = vec![0u8; ss as usize];
-    mbr[..code.len().min(440)].copy_from_slice(&code[..code.len().min(440)]);
-    mbr[510] = 0x55;
-    mbr[511] = 0xaa;
-    let mut out = Vec::new();
-    match s(t, "type").as_deref() {
-        Some("gpt") => {
-            let disk_guid =
-                guid_bytes(&s(t, "disk_guid").ok_or("no disk GUID")?).ok_or("a bad disk GUID")?;
-            let n_u64 = u(t, "entry_count").unwrap_or(128);
-            let esz_u64 = u(t, "entry_size").unwrap_or(128);
-            if !(1..=4096).contains(&n_u64) {
-                return Err(format!(
-                    "GPT entry_count {n_u64} is out of range (1..=4096)"
-                ));
-            }
-            if !(128..=4096).contains(&esz_u64) || !esz_u64.is_power_of_two() {
-                return Err(format!(
-                    "GPT entry_size {esz_u64} isn't a power of two in 128..=4096"
-                ));
-            }
-            let (n, esz) = (n_u64 as usize, esz_u64 as usize);
-            let table_bytes = n
-                .checked_mul(esz)
-                .filter(|&b| b <= (16 << 20))
-                .ok_or("GPT entry table is too large")?;
-            let entry_sectors = table_bytes.div_ceil(ss as usize) as u64;
-            let min_sectors = entry_sectors
-                .checked_mul(2)
-                .and_then(|x| x.checked_add(3))
-                .ok_or("GPT entry table overflows LBA")?;
-            if total < src_total {
-                return Err(format!(
-                    "the device ({total} sectors) is smaller than the source disk ({src_total})"
-                ));
-            }
-            if src_total < min_sectors || total < min_sectors {
-                return Err(format!(
-                    "the device ({total} sectors) is too small for a GPT with {n} entries (needs at least {min_sectors} sectors)"
-                ));
-            }
-            let max_last = total - 2 - entry_sectors;
-            let first = u(t, "first_usable_lba").unwrap_or(2 + entry_sectors);
-            // Same size: the source's last usable LBA; bigger: the source's
-            // tail past it (its backup entries and header) kept, moved to the
-            // device's end.  illumos' EFI label has 9 entries (3 sectors) yet
-            // reserves 16 KiB for them, 33 sectors in all, not 4: a tail
-            // worked out from the entry count would hand its reserve to the
-            // usable range.
-            let src_last = u(t, "last_usable_lba").unwrap_or(src_total - 2 - entry_sectors);
-            let last = if total > src_total {
-                // A partition the source ran into its own tail (a table out
-                // of spec) still ends inside the usable range, as it did
-                // before the tail was kept.
-                let parts_end = parts
-                    .iter()
-                    .filter_map(|p| {
-                        u(p, "end_lba").or_else(|| {
-                            Some(u(p, "start_lba")?.saturating_add(u(p, "sectors")?.checked_sub(1)?))
-                        })
-                    })
-                    .max()
-                    .unwrap_or(0);
-                gpt_last_kept(src_total, Some(src_last), u(t, "backup_lba"), total, entry_sectors)
-                    .max(parts_end)
-                    .min(max_last)
-            } else {
-                src_last
-            };
-            if last > max_last {
-                return Err(format!(
-                    "the device ({total} sectors) is smaller than the source disk ({src_total})"
-                ));
-            }
-            if first < 2 + entry_sectors || first > last {
-                return Err(format!("GPT usable LBA range {first}..={last} is invalid"));
-            }
-            let mut entries = vec![0u8; table_bytes];
-            for p in &parts {
-                let num_u64 = u(p, "number").ok_or("a partition without a number")?;
-                let Ok(num) = usize::try_from(num_u64) else {
-                    return Err(format!(
-                        "partition {num_u64} is past the table's {n} entries"
-                    ));
-                };
-                if num == 0 || num > n {
-                    return Err(format!("partition {num} is past the table's {n} entries"));
-                }
-                let e = &mut entries[(num - 1) * esz..num * esz];
-                e[0..16].copy_from_slice(
-                    &guid_bytes(&s(p, "type").unwrap_or_default())
-                        .ok_or(format!("partition {num}: a bad type GUID"))?,
-                );
-                e[16..32].copy_from_slice(
-                    &guid_bytes(&s(p, "uuid").unwrap_or_default())
-                        .ok_or(format!("partition {num}: a bad GUID"))?,
-                );
-                let start = u(p, "start_lba").ok_or("no start_lba")?;
-                let end = match u(p, "end_lba") {
-                    Some(end) => end,
-                    None => {
-                        let secs = u(p, "sectors").unwrap_or(1);
-                        if secs == 0 {
-                            return Err(format!("partition {num}: zero sectors"));
-                        }
-                        start
-                            .checked_add(secs - 1)
-                            .ok_or_else(|| format!("partition {num}: end LBA overflows"))?
-                    }
-                };
-                if start < 2 + entry_sectors || end < start || end > max_last {
-                    return Err(format!(
-                        "partition {num} ({start}..={end}) overlaps GPT metadata or exceeds device"
-                    ));
-                }
-                e[32..40].copy_from_slice(&start.to_le_bytes());
-                e[40..48].copy_from_slice(&end.to_le_bytes());
-                e[48..56].copy_from_slice(&u(p, "attributes").unwrap_or(0).to_le_bytes());
-                for (i, c) in s(p, "partlabel")
-                    .unwrap_or_default()
-                    .encode_utf16()
-                    .take(36)
-                    .enumerate()
-                {
-                    e[56 + 2 * i..58 + 2 * i].copy_from_slice(&c.to_le_bytes());
-                }
-            }
-            let ecrc = crc32(&entries);
-            let header = |my: u64, alt: u64, elba: u64| {
-                let mut h = vec![0u8; ss as usize];
-                h[0..8].copy_from_slice(b"EFI PART");
-                h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-                h[12..16].copy_from_slice(&92u32.to_le_bytes());
-                h[24..32].copy_from_slice(&my.to_le_bytes());
-                h[32..40].copy_from_slice(&alt.to_le_bytes());
-                h[40..48].copy_from_slice(&first.to_le_bytes());
-                h[48..56].copy_from_slice(&last.to_le_bytes());
-                h[56..72].copy_from_slice(&disk_guid);
-                h[72..80].copy_from_slice(&elba.to_le_bytes());
-                h[80..84].copy_from_slice(&(n as u32).to_le_bytes());
-                h[84..88].copy_from_slice(&(esz as u32).to_le_bytes());
-                h[88..92].copy_from_slice(&ecrc.to_le_bytes());
-                let c = crc32(&h[..92]);
-                h[16..20].copy_from_slice(&c.to_le_bytes());
-                h
-            };
-            // The protective MBR: the source's entries (a hybrid MBR's
-            // too), each in its slot, the 0xee one reaching the new end.
-            let pm = t
-                .at(&["protective_mbr", "entries"])
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let sig = pm
-                .first()
-                .and_then(|e| s(e, "uuid"))
-                .and_then(|u| u32::from_str_radix(u.split('-').next().unwrap_or(""), 16).ok())
-                .unwrap_or(0);
-            mbr[440..444].copy_from_slice(&sig.to_le_bytes());
-            if pm.is_empty() {
-                mbr_entry(&mut mbr[446..462], false, 0xee, 1, total - 1);
-            } else {
-                mbr[446..510].copy_from_slice(&pmbr_area(&pm, src_total, total).bytes);
-            }
-            // Whole sectors (illumos' EFI label has 9 entries, 1152 bytes, and
-            // a raw disk device takes only whole sectors).
-            entries.resize(entry_sectors as usize * ss as usize, 0);
-            let primary_entries_off = 2u64.checked_mul(ss).ok_or("primary GPT offset overflows")?;
-            let backup_entries_off = (total - 1 - entry_sectors)
-                .checked_mul(ss)
-                .ok_or("backup GPT entries offset overflows")?;
-            let backup_hdr_off = (total - 1)
-                .checked_mul(ss)
-                .ok_or("backup GPT header offset overflows")?;
-            out.push((0, mbr));
-            out.push((ss, header(1, total - 1, 2)));
-            out.push((primary_entries_off, entries.clone()));
-            out.push((backup_entries_off, entries));
-            out.push((
-                backup_hdr_off,
-                header(total - 1, 1, total - 1 - entry_sectors),
-            ));
-        }
-        Some("dos" | "mbr") => {
-            if total < src_total {
-                return Err(format!(
-                    "the device ({total} sectors) is smaller than the source disk ({src_total})"
-                ));
-            }
-            let sig = s(t, "disk_signature")
-                .and_then(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok())
-                .unwrap_or(0);
-            mbr[440..444].copy_from_slice(&sig.to_le_bytes());
-            // (The time FreeBSD's boot0 waits at its menu.)
-            let after = disk.at(&["boot_code", "bytes_444"]);
-            let after = after
-                .and_then(Value::as_str)
-                .and_then(|x| u16::from_str_radix(x, 16).ok());
-            mbr[444..446].copy_from_slice(&after.unwrap_or(0).to_be_bytes());
-            // Validate primary slot numbers, non-zero 32-bit LBAs and sector
-            // counts, target disk bounds, and non-overlapping spans before
-            // encoding MBR entries.
-            let mut spans: Vec<(usize, u64, u64)> = Vec::new();
-            for p in &parts {
-                if p.get("logical").and_then(Value::as_bool) == Some(true)
-                    || p.get("extended").and_then(Value::as_bool) == Some(true)
-                {
-                    return Err(
-                        "extended and logical partitions aren't written by write-table".into(),
-                    );
-                }
-                let num_u64 = u(p, "number").ok_or("a partition without a number")?;
-                let Ok(num) = usize::try_from(num_u64) else {
-                    return Err(format!("MBR partition {num_u64} isn't a primary one"));
-                };
-                if !(1..=4).contains(&num) {
-                    return Err(format!("MBR partition {num} isn't a primary one"));
-                }
-                if spans.iter().any(|(n, _, _)| *n == num) {
-                    return Err(format!("MBR partition {num} is listed twice"));
-                }
-                let ty = s(p, "type")
-                    .and_then(|t| mbr_type(&t))
-                    .ok_or(format!("partition {num}: a bad type"))?;
-                let (start, secs) = (u(p, "start_lba").unwrap_or(0), u(p, "sectors").unwrap_or(0));
-                let end = start
-                    .checked_add(secs)
-                    .ok_or_else(|| format!("partition {num}: end LBA overflows"))?;
-                if start == 0
-                    || secs == 0
-                    || start > u64::from(u32::MAX)
-                    || secs > u64::from(u32::MAX)
-                    || end > total
-                {
-                    return Err(format!(
-                        "partition {num} ({start}+{secs} sectors) overlaps MBR, overflows 32-bit LBA, or exceeds device"
-                    ));
-                }
-                if let Some((other, _, _)) = spans.iter().find(|(_, s, e)| start < *e && *s < end) {
-                    return Err(format!("MBR partitions {other} and {num} overlap"));
-                }
-                spans.push((num, start, end));
-                mbr_entry(
-                    &mut mbr[446 + 16 * (num - 1)..462 + 16 * (num - 1)],
-                    p.get("bootable").and_then(Value::as_bool) == Some(true),
-                    ty,
-                    start,
-                    secs,
-                );
-            }
-            out.push((0, mbr));
-        }
+    let job = Job {
+        disk,
+        table,
+        parts: disk.arr_at(&["partitions"]),
+        size,
+        ss,
+        total,
+        src_total: u(disk, "size_bytes").unwrap_or(size) / ss,
+    };
+    let mut out = match table.get_str("type") {
+        Some("gpt") => gpt_writes(&job)?,
+        Some("dos" | "mbr") => vec![(0, dos_sector(&job)?)],
         other => {
             return Err(format!(
                 "partition table type {other:?} isn't one write-table writes"
             ));
         }
-    }
-    // GRUB's core.img in an MBR disk's gap (offline.rs's gap_b64).
-    if let Some(g) = disk
-        .at(&["boot_code", "gap_b64"])
-        .and_then(Value::as_str)
-        .and_then(unbase64)
-        .filter(|b| !b.is_empty())
-    {
-        // In whole sectors, as a raw disk device takes them: the source's
-        // gap is zero past its last non-zero 512-byte block
-        // (other::image_b64), and a partition starts on a sector.
-        let mut g = g;
-        let padded = (g.len() as u64)
-            .div_ceil(ss)
-            .checked_mul(ss)
-            .ok_or("MBR boot gap overflows offset")?;
-        g.resize(padded as usize, 0);
-        let gap_end = ss
-            .checked_add(padded)
-            .ok_or("MBR boot gap overflows offset")?;
-        if gap_end > size {
-            return Err("MBR boot gap exceeds device size".into());
-        }
-        if let Some(min_start) = parts
-            .iter()
-            .filter_map(|p| u(p, "start_lba"))
-            .filter(|&l| l > 0)
-            .min()
-        {
-            if let Some(part_byte) = min_start.checked_mul(ss) {
-                if gap_end > part_byte {
-                    return Err(format!(
-                        "MBR boot gap ({} bytes) overlaps first partition at LBA {min_start}",
-                        g.len()
-                    ));
-                }
+    };
+    out.extend(gap_write(&job)?);
+    if images {
+        for p in job.parts {
+            if let Some(img) = p.get("esp_image") {
+                out.extend(esp_writes(p, img, ss, size)?);
             }
         }
-        out.push((ss, g));
     }
-    // An unmounted ESP's bytes (other/'s esp_image), where they were, in
-    // whole sectors (`esp_writes`).
-    for p in &parts {
-        if let Some(img) = p.get("esp_image").filter(|_| images) {
-            out.extend(esp_writes(p, img, ss, size)?);
-        }
-    }
-    // Boot areas the partitions held, back where they were.
-    for p in &parts {
-        if let Some(img) = p
-            .at(&["boot_code", "image_b64"])
-            .and_then(Value::as_str)
-            .and_then(unbase64)
-            .filter(|b| !b.is_empty())
-        {
-            let start = u(p, "start_lba")
-                .unwrap_or(0)
-                .checked_mul(ss)
-                .ok_or("boot_code start_lba overflows")?;
-            let len = u(p, "size_bytes")
-                .or_else(|| u(p, "sectors").and_then(|n| n.checked_mul(ss)))
-                .unwrap_or(0);
-            let padded_u64 = (img.len() as u64)
-                .div_ceil(ss)
-                .checked_mul(ss)
-                .ok_or("boot_code padded size overflows")?;
-            if img.len() as u64 > len || padded_u64 > len {
-                return Err(format!(
-                    "partition {}'s boot code is bigger than the partition",
-                    u(p, "number").unwrap_or(0)
-                ));
-            }
-            if start.checked_add(padded_u64).is_none_or(|end| end > size) {
-                return Err(format!(
-                    "partition {}'s boot code exceeds device size",
-                    u(p, "number").unwrap_or(0)
-                ));
-            }
-            let mut b = img;
-            b.resize(padded_u64 as usize, 0);
-            out.push((start, b));
-        }
+    for p in job.parts {
+        out.extend(boot_area_write(&job, p)?);
     }
     Ok(out)
+}
+
+/// A dump's disk and the device its table is planned for.
+struct Job<'a> {
+    disk: &'a Value,
+    table: &'a Value,
+    parts: &'a [Value],
+    /// The device's bytes.
+    size: u64,
+    /// The bytes in a sector, `checked_sector_size`'s.
+    ss: u64,
+    /// The device's whole sectors, at least 1.
+    total: u64,
+    /// The source disk's.
+    src_total: u64,
+}
+
+impl Job<'_> {
+    fn smaller_than_source(&self) -> String {
+        format!(
+            "the device ({} sectors) is smaller than the source disk ({})",
+            self.total, self.src_total
+        )
+    }
+
+    /// Sector 0 with the source's boot code and the signature, its disk
+    /// signature and entries still zeros.
+    fn boot_sector(&self) -> Vec<u8> {
+        let mut mbr = vec![0u8; self.ss as usize];
+        let code = blob(self.disk, &["boot_code", "code_b64"]);
+        let n = code.len().min(440);
+        mbr[..n].copy_from_slice(&code[..n]);
+        mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+        mbr
+    }
+}
+
+/// The bytes V keeps as base64 at PATH; empty where it has none, or text
+/// that isn't base64.
+fn blob(v: &Value, path: &[&str]) -> Vec<u8> {
+    v.str_at(path).and_then(unbase64).unwrap_or_default()
+}
+
+/// B with zeros to the end of its last sector: a raw disk device takes only
+/// whole ones.
+fn pad(b: &mut Vec<u8>, ss: u64) {
+    b.resize(b.len().next_multiple_of(ss as usize), 0);
+}
+
+/// A GPT's header fields on the device, checked.
+struct Gpt {
+    disk_guid: [u8; 16],
+    /// 1..=4096.
+    entry_count: u64,
+    /// A power of two in 128..=4096.
+    entry_size: u64,
+    /// The sectors between the two copies of the entries, all a partition
+    /// may use.
+    min_first: u64,
+    max_last: u64,
+    /// The usable range the headers give, inside that.
+    first_usable: u64,
+    last_usable: u64,
+}
+
+impl Gpt {
+    fn new(job: &Job<'_>) -> Result<Self, String> {
+        // autorewritten
+        let &Job {
+            table,
+            total,
+            src_total,
+            ..
+        } = job;
+        let disk_guid = table.get_str("disk_guid").ok_or("no disk GUID")?;
+        let disk_guid = guid_bytes(disk_guid).ok_or("a bad disk GUID")?;
+        let entry_count = u(table, "entry_count").unwrap_or(128);
+        if !(1..=4096).contains(&entry_count) {
+            return Err(format!(
+                "GPT entry_count {entry_count} is out of range (1..=4096)"
+            ));
+        }
+        let entry_size = u(table, "entry_size").unwrap_or(128);
+        if !(128..=4096).contains(&entry_size) || !entry_size.is_power_of_two() {
+            return Err(format!(
+                "GPT entry_size {entry_size} isn't a power of two in 128..=4096"
+            ));
+        }
+        let entry_sectors = (entry_count * entry_size).div_ceil(job.ss);
+        if total < src_total {
+            return Err(job.smaller_than_source());
+        }
+        // The protective MBR, two headers and two copies of the entries.
+        let min_sectors = 3 + 2 * entry_sectors;
+        if src_total < min_sectors {
+            return Err(format!(
+                "the device ({total} sectors) is too small for a GPT with {entry_count} entries (needs at least {min_sectors} sectors)"
+            ));
+        }
+        let min_first = 2 + entry_sectors;
+        // (The device has room for this: it is no smaller than the source.)
+        let max_last = total - 2 - entry_sectors;
+        let first_usable = u(table, "first_usable_lba").unwrap_or(min_first);
+        let src_last = u(table, "last_usable_lba").unwrap_or(src_total - 2 - entry_sectors);
+        let last_usable = if total == src_total {
+            src_last
+        } else {
+            // A partition the source ran into its own tail (a table out of
+            // spec) still ends inside the usable range.
+            let parts_end = job.parts.iter().filter_map(end_lba).max().unwrap_or(0);
+            let backup = u(table, "backup_lba");
+            gpt_last_kept(src_total, Some(src_last), backup, total, entry_sectors)
+                .max(parts_end)
+                .min(max_last)
+        };
+        if last_usable > max_last {
+            return Err(job.smaller_than_source());
+        }
+        if first_usable < min_first || first_usable > last_usable {
+            return Err(format!(
+                "GPT usable LBA range {first_usable}..={last_usable} is invalid"
+            ));
+        }
+        Ok(Self {
+            disk_guid,
+            entry_count,
+            entry_size,
+            min_first,
+            max_last,
+            first_usable,
+            last_usable,
+        })
+    }
+
+    /// The table of entries, each partition in the slot of its number.
+    fn entries(&self, parts: &[Value]) -> Result<Vec<u8>, String> {
+        // autorewritten
+        let size = self.entry_size as usize;
+        let mut table = vec![0u8; self.entry_count as usize * size];
+        for p in parts {
+            let num = u(p, "number").ok_or("a partition without a number")?;
+            if !(1..=self.entry_count).contains(&num) {
+                return Err(format!(
+                    "partition {num} is past the table's {} entries",
+                    self.entry_count
+                ));
+            }
+            let at = (num as usize - 1) * size;
+            self.put_entry(&mut table[at..at + size], p, num)?;
+        }
+        Ok(table)
+    }
+
+    /// Writes partition P, number NUM, into its entry E.
+    fn put_entry(&self, e: &mut [u8], p: &Value, num: u64) -> Result<(), String> {
+        // autorewritten
+        let guid = |k: &str| guid_bytes(p.get_str(k).unwrap_or_default());
+        let type_guid = guid("type").ok_or_else(|| format!("partition {num}: a bad type GUID"))?;
+        let part_guid = guid("uuid").ok_or_else(|| format!("partition {num}: a bad GUID"))?;
+        let start = u(p, "start_lba").ok_or("no start_lba")?;
+        let end = if let Some(end) = u(p, "end_lba") {
+            end
+        } else {
+            let more = u(p, "sectors")
+                .unwrap_or(1)
+                .checked_sub(1)
+                .ok_or_else(|| format!("partition {num}: zero sectors"))?;
+            start
+                .checked_add(more)
+                .ok_or_else(|| format!("partition {num}: end LBA overflows"))?
+        };
+        if start < self.min_first || end < start || end > self.max_last {
+            return Err(format!(
+                "partition {num} ({start}..={end}) overlaps GPT metadata or exceeds device"
+            ));
+        }
+        let attributes = u(p, "attributes").unwrap_or(0);
+        e[0..16].copy_from_slice(&type_guid);
+        e[16..32].copy_from_slice(&part_guid);
+        e[32..40].copy_from_slice(&start.to_le_bytes());
+        e[40..48].copy_from_slice(&end.to_le_bytes());
+        e[48..56].copy_from_slice(&attributes.to_le_bytes());
+        // The name: 36 UTF-16 units at most.
+        let name = p.get_str("partlabel").unwrap_or_default().encode_utf16();
+        for (to, unit) in e[56..128].chunks_exact_mut(2).zip(name) {
+            to.copy_from_slice(&unit.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// The header at sector LBA, a whole sector: the other header is at
+    /// OTHER, and this one's entries, of CRC-32 ENTRIES_CRC, at ENTRIES_LBA.
+    fn header(&self, ss: u64, lba: u64, other: u64, entries_lba: u64, entries_crc: u32) -> Vec<u8> {
+        // autorewritten
+        let mut h = vec![0u8; ss as usize];
+        let mut put = |at: usize, field: &[u8]| h[at..at + field.len()].copy_from_slice(field);
+        put(0, b"EFI PART");
+        // Revision 1.0, and the header's length.
+        put(8, &0x0001_0000u32.to_le_bytes());
+        put(12, &92u32.to_le_bytes());
+        put(24, &lba.to_le_bytes());
+        put(32, &other.to_le_bytes());
+        put(40, &self.first_usable.to_le_bytes());
+        put(48, &self.last_usable.to_le_bytes());
+        put(56, &self.disk_guid);
+        put(72, &entries_lba.to_le_bytes());
+        put(80, &(self.entry_count as u32).to_le_bytes());
+        put(84, &(self.entry_size as u32).to_le_bytes());
+        put(88, &entries_crc.to_le_bytes());
+        // The header's own CRC-32, taken with its field zero.
+        let crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&crc.to_le_bytes());
+        h
+    }
+}
+
+/// Partition P's last sector, where the dump gives it or enough to tell.
+fn end_lba(p: &Value) -> Option<u64> {
+    u(p, "end_lba").or_else(|| {
+        let more = u(p, "sectors")?.checked_sub(1)?;
+        Some(u(p, "start_lba")?.saturating_add(more))
+    })
+}
+
+/// A GPT's five writes: the protective MBR, then the primary's header and
+/// entries, then the backup's entries and, in the device's last sector, its
+/// header.
+fn gpt_writes(job: &Job<'_>) -> Result<Vec<(u64, Vec<u8>)>, String> {
+    // autorewritten
+    let ss = job.ss;
+    let gpt = Gpt::new(job)?;
+    let mut entries = gpt.entries(job.parts)?;
+    let crc = crc32(&entries);
+    // illumos' EFI label has 9 entries, 1152 bytes: not whole sectors.
+    pad(&mut entries, ss);
+    let backup = job.total - 1;
+    let backup_entries = gpt.max_last + 1;
+    Ok(vec![
+        (0, protective_mbr(job)),
+        (ss, gpt.header(ss, 1, backup, 2, crc)),
+        (2 * ss, entries.clone()),
+        (backup_entries * ss, entries),
+        (backup * ss, gpt.header(ss, backup, 1, backup_entries, crc)),
+    ])
+}
+
+/// A GPT's sector 0: the source's entries (a hybrid MBR's too), each in its
+/// slot, the 0xee one reaching the new end; one 0xee entry over the whole
+/// device where the dump has none.
+fn protective_mbr(job: &Job<'_>) -> Vec<u8> {
+    // autorewritten
+    let entries = job.table.arr_at(&["protective_mbr", "entries"]);
+    // An entry's uuid is the disk signature, a dash and its number.
+    let signature = entries
+        .first()
+        .and_then(|e| e.get_str("uuid")?.split('-').next())
+        .and_then(|x| u32::from_str_radix(x, 16).ok())
+        .unwrap_or(0);
+    let mut mbr = job.boot_sector();
+    mbr[440..444].copy_from_slice(&signature.to_le_bytes());
+    if entries.is_empty() {
+        mbr_entry(&mut mbr[446..462], false, 0xee, 1, job.total - 1);
+    } else {
+        mbr[446..510].copy_from_slice(&pmbr_area(entries, job.src_total, job.total).bytes);
+    }
+    mbr
+}
+
+/// An MBR disk's sector 0.  Every partition must be a primary one with a
+/// number of its own, its start and length not zero and in 32 bits, on the
+/// device, and apart from the others.
+fn dos_sector(job: &Job<'_>) -> Result<Vec<u8>, String> {
+    // autorewritten
+    if job.total < job.src_total {
+        return Err(job.smaller_than_source());
+    }
+    let signature = job
+        .table
+        .get_str("disk_signature")
+        .and_then(|x| u32::from_str_radix(x.trim_start_matches("0x"), 16).ok())
+        .unwrap_or(0);
+    // The time FreeBSD's boot0 waits at its menu.
+    let bytes_444 = job
+        .disk
+        .str_at(&["boot_code", "bytes_444"])
+        .and_then(|x| u16::from_str_radix(x, 16).ok())
+        .unwrap_or(0);
+    let mut mbr = job.boot_sector();
+    mbr[440..444].copy_from_slice(&signature.to_le_bytes());
+    mbr[444..446].copy_from_slice(&bytes_444.to_be_bytes());
+
+    // The partitions so far: number, first sector, first sector past it.
+    let mut spans: Vec<(u64, u64, u64)> = Vec::new();
+    for p in job.parts {
+        let is = |k: &str| p.get_bool(k) == Some(true);
+        if is("logical") || is("extended") {
+            return Err("extended and logical partitions aren't written by write-table".into());
+        }
+        let num = u(p, "number").ok_or("a partition without a number")?;
+        if !(1..=4).contains(&num) {
+            return Err(format!("MBR partition {num} isn't a primary one"));
+        }
+        if spans.iter().any(|&(n, ..)| n == num) {
+            return Err(format!("MBR partition {num} is listed twice"));
+        }
+        let ptype = p
+            .get_str("type")
+            .and_then(mbr_type)
+            .ok_or_else(|| format!("partition {num}: a bad type"))?;
+        let start = u(p, "start_lba").unwrap_or(0);
+        let sectors = u(p, "sectors").unwrap_or(0);
+        let end = start
+            .checked_add(sectors)
+            .ok_or_else(|| format!("partition {num}: end LBA overflows"))?;
+        let fits = |n: u64| (1..=u64::from(u32::MAX)).contains(&n);
+        if !fits(start) || !fits(sectors) || end > job.total {
+            return Err(format!(
+                "partition {num} ({start}+{sectors} sectors) overlaps MBR, overflows 32-bit LBA, or exceeds device"
+            ));
+        }
+        if let Some((other, ..)) = spans.iter().find(|&&(_, s, e)| start < e && s < end) {
+            return Err(format!("MBR partitions {other} and {num} overlap"));
+        }
+        spans.push((num, start, end));
+        let at = 446 + 16 * (num as usize - 1);
+        mbr_entry(&mut mbr[at..at + 16], is("bootable"), ptype, start, sectors);
+    }
+    Ok(mbr)
+}
+
+/// GRUB's core.img, back in an MBR disk's gap from sector 1 (offline.rs's
+/// `gap_b64`).  It may end inside a sector, as the dump drops the gap's
+/// last zero 512-byte blocks (`other::image_b64`); padded it still ends
+/// before the first partition, which starts on a sector.
+fn gap_write(job: &Job<'_>) -> Result<Option<(u64, Vec<u8>)>, String> {
+    // autorewritten
+    let mut gap = blob(job.disk, &["boot_code", "gap_b64"]);
+    if gap.is_empty() {
+        return Ok(None);
+    }
+    pad(&mut gap, job.ss);
+    let end = job.ss + gap.len() as u64;
+    if end > job.size {
+        return Err("MBR boot gap exceeds device size".into());
+    }
+    let starts = job.parts.iter().filter_map(|p| u(p, "start_lba"));
+    if let Some(first) = starts.filter(|&lba| lba > 0).min() {
+        if end > first.saturating_mul(job.ss) {
+            return Err(format!(
+                "MBR boot gap ({} bytes) overlaps first partition at LBA {first}",
+                gap.len()
+            ));
+        }
+    }
+    Ok(Some((job.ss, gap)))
+}
+
+/// The boot area partition P held, back where it was.
+fn boot_area_write(job: &Job<'_>, p: &Value) -> Result<Option<(u64, Vec<u8>)>, String> {
+    // autorewritten
+    let mut img = blob(p, &["boot_code", "image_b64"]);
+    if img.is_empty() {
+        return Ok(None);
+    }
+    pad(&mut img, job.ss);
+    let len = img.len() as u64;
+    let num = u(p, "number").unwrap_or(0);
+    let start = part_start(p, job.ss).ok_or("boot_code start_lba overflows")?;
+    if len > part_len(p, job.ss).unwrap_or(0) {
+        return Err(format!(
+            "partition {num}'s boot code is bigger than the partition"
+        ));
+    }
+    if start.checked_add(len).is_none_or(|end| end > job.size) {
+        return Err(format!("partition {num}'s boot code exceeds device size"));
+    }
+    Ok(Some((start, img)))
 }
 
 /// The writes that put back partition P's `esp_image` (IMG): the dump's

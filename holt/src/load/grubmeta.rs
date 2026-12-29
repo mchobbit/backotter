@@ -503,27 +503,115 @@ fn keep(
 struct Report {
     /// Each file put back, and what of it.
     done: Vec<String>,
-    /// Files that had it all.
+    /// Files that had it all, and those of which nothing could be put back:
+    /// each failure is a line of `warned`.
     same: usize,
     /// Files no longer there.
     gone: usize,
     warned: Vec<String>,
 }
 
+/// What of one file was put back, and what couldn't be.
+#[derive(Default)]
+struct Tried {
+    did: Vec<String>,
+    failed: Vec<String>,
+}
+
+impl Tried {
+    /// RESULT is of putting WHAT back, which is DID where it worked.
+    fn note(&mut self, result: io::Result<()>, what: &str, did: String) {
+        match result {
+            Ok(()) => self.did.push(did),
+            Err(e) => self.fail(what, &e),
+        }
+    }
+    fn fail(&mut self, what: &str, e: &io::Error) {
+        self.failed.push(format!("{what} NOT put back: {e}"));
+    }
+}
+
 /// Whether each directory between BASE and P is one, and no symbolic link.
 fn dirs_real(base: &Path, p: &Path, sys: &mut impl Sys) -> bool {
     p.ancestors()
         .skip(1)
-        .take_while(|a| *a != base)
-        .all(|a| sys.lstat(a).is_ok_and(|s| s.mode & S_IFMT == S_IFDIR))
+        .take_while(|dir| *dir != base)
+        .all(|dir| sys.lstat(dir).is_ok_and(|st| st.mode & S_IFMT == S_IFDIR))
+}
+
+/// K's owner and group put back on P, where it has others.  FOUND: what P had
+/// before anything was put back.
+fn owner_back(p: &Path, k: &Kept, found: Stat, sys: &mut impl Sys, tried: &mut Tried) {
+    if (found.uid, found.gid) != (k.uid, k.gid) {
+        let what = format!("owner {}:{}", k.uid, k.gid);
+        let did = format!("{what} (was {}:{})", found.uid, found.gid);
+        tried.note(sys.chown(p, k.uid, k.gid), &what, did);
+    }
+}
+
+/// K's extended attributes put back on P, and those taken off that a restore
+/// would have written and K hasn't got, unless K has unread ones.  A label
+/// that is there stays.
+fn xattrs_back(p: &Path, k: &Kept, sys: &mut impl Sys, tried: &mut Tried) {
+    // autorewritten
+    let now = match sys.xattr_names(p) {
+        Ok(names) => names,
+        Err(e) => return tried.fail("its extended attributes", &e),
+    };
+    for (name, value) in &k.xattrs {
+        // The label the setfiles step gave it stays.
+        let labelled = name == LABEL && now.contains(name);
+        // Each as it is by then: XFS has an ACL under two names, and the
+        // second came with the first.
+        if !labelled && !sys.xattr(p, name).is_ok_and(|v| v == *value) {
+            tried.note(sys.set_xattr(p, name, value), name, name.clone());
+        }
+    }
+    // One that K hasn't got may be one that couldn't be read.
+    if k.unread {
+        return;
+    }
+    let kept = |name: &str| k.xattrs.iter().any(|(n, _)| n == name);
+    // A btrfs property the new file has from its directory stays: it isn't
+    // `managed`.
+    for name in now.iter().filter(|n| managed(n) && *n != LABEL && !kept(n)) {
+        match sys.remove_xattr(p, name) {
+            // Gone with the other of its two names.
+            Err(e) if e.raw_os_error() == Some(ENODATA) => {}
+            result => tried.note(
+                result,
+                &format!("having no {name}"),
+                format!("{name} removed (it had none)"),
+            ),
+        }
+    }
+}
+
+/// K's mode put back on P, where it has another.  FOUND: what P had before
+/// anything was put back.
+fn mode_back(p: &Path, k: &Kept, found: Stat, sys: &mut impl Sys, tried: &mut Tried) {
+    // As it is now: chown and an ACL change it.
+    let now = sys.lstat(p).map_or(found.mode, |st| st.mode) & 0o7777;
+    if now != k.mode {
+        let what = format!("mode {:04o}", k.mode);
+        let did = format!("{what} (was {:04o})", found.mode & 0o7777);
+        tried.note(sys.chmod(p, k.mode), &what, did);
+    }
 }
 
 /// K's metadata put back on its file below BASE, where it differs.
 fn back_one(base: &Path, k: &Kept, sys: &mut impl Sys, r: &mut Report) {
+    // autorewritten
     let p = base.join(&k.path);
     let name = p.display();
-    let st = match sys.lstat(&p) {
-        Ok(st) => st,
+    let found = match sys.lstat(&p) {
+        Ok(st) if st.mode & S_IFMT == S_IFREG && dirs_real(base, &p, sys) => st,
+        Ok(_) => {
+            r.warned.push(format!(
+                "{name}: not the regular file it was restored as: left as it is"
+            ));
+            return;
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             r.gone += 1;
             return;
@@ -533,76 +621,31 @@ fn back_one(base: &Path, k: &Kept, sys: &mut impl Sys, r: &mut Report) {
             return;
         }
     };
-    if st.mode & S_IFMT != S_IFREG || !dirs_real(base, &p, sys) {
-        r.warned.push(format!(
-            "{name}: not the regular file it was restored as: left as it is"
-        ));
-        return;
-    }
-    let mut did = Vec::new();
-    let mut failed = |what: String, e: &io::Error| {
-        r.warned.push(format!("{name}: {what} NOT put back: {e}"));
-    };
-    if (st.uid, st.gid) != (k.uid, k.gid) {
-        let what = format!("owner {}:{}", k.uid, k.gid);
-        match sys.chown(&p, k.uid, k.gid) {
-            Ok(()) => did.push(format!("{what} (was {}:{})", st.uid, st.gid)),
-            Err(e) => failed(what, &e),
-        }
-    }
-    match sys.xattr_names(&p) {
-        Ok(now) => {
-            // Each as it is by then: XFS has an ACL under two names.
-            for (n, v) in &k.xattrs {
-                let there = now.contains(n);
-                if (there && n == LABEL) || sys.xattr(&p, n).is_ok_and(|x| x == *v) {
-                    continue;
-                }
-                match sys.set_xattr(&p, n, v) {
-                    Ok(()) => did.push(n.clone()),
-                    Err(e) => failed(n.clone(), &e),
-                }
-            }
-            // A btrfs property the new file has from its directory stays.
-            for n in now.iter().filter(|n| {
-                managed(n) && *n != LABEL && !k.unread && !k.xattrs.iter().any(|(x, _)| x == *n)
-            }) {
-                match sys.remove_xattr(&p, n) {
-                    Ok(()) => did.push(format!("{n} removed (it had none)")),
-                    // Gone with the other of its two names.
-                    Err(e) if e.raw_os_error() == Some(ENODATA) => {}
-                    Err(e) => failed(format!("having no {n}"), &e),
-                }
-            }
-        }
-        Err(e) => failed("its extended attributes".into(), &e),
-    }
-    // As it is now: chown and an ACL change it.
-    let mode = sys.lstat(&p).map_or(st.mode, |s| s.mode) & 0o7777;
-    if mode != k.mode {
-        let what = format!("mode {:04o}", k.mode);
-        match sys.chmod(&p, k.mode) {
-            Ok(()) => did.push(format!("{what} (was {:04o})", st.mode & 0o7777)),
-            Err(e) => failed(what, &e),
-        }
-    }
-    if did.is_empty() {
+    // In this order: chown takes setuid off, and an ACL's mask is the mode's
+    // group bits.
+    let mut tried = Tried::default();
+    owner_back(&p, k, found, sys, &mut tried);
+    xattrs_back(&p, k, sys, &mut tried);
+    mode_back(&p, k, found, sys, &mut tried);
+    let failed = tried.failed.iter().map(|f| format!("{name}: {f}"));
+    r.warned.extend(failed);
+    if tried.did.is_empty() {
         r.same += 1;
     } else {
-        r.done.push(format!("{name}: {}", did.join(", ")));
+        r.done.push(format!("{name}: {}", tried.did.join(", ")));
     }
 }
 
 /// `back`.  The list goes once it is all put back; with a warning it stays,
 /// for a run again.
 fn back(list: &Path, target: &str, dir: &str, sys: &mut impl Sys) -> Report {
+    // autorewritten
     let mut r = Report::default();
-    let files = match std::fs::read(list) {
-        Ok(b) => parse_list(&b).ok_or_else(|| "not a whole list of grub-meta's".to_string()),
-        Err(e) => Err(e.to_string()),
-    };
+    let files = std::fs::read(list)
+        .map_err(|e| e.to_string())
+        .and_then(|b| parse_list(&b).ok_or_else(|| "not a whole list of grub-meta's".into()));
     let files = match files {
-        Ok(f) => f,
+        Ok(files) => files,
         Err(e) => {
             r.warned.push(format!(
                 "{}: {e}: the metadata of the files in {dir} that this stage made anew is NOT put back",
@@ -620,11 +663,11 @@ fn back(list: &Path, target: &str, dir: &str, sys: &mut impl Sys) -> Report {
         Ok(None) => r.gone = files.len(),
         Err(e) => r.warned.push(e),
     }
-    if r.warned.is_empty() {
-        if let Err(e) = std::fs::remove_file(list) {
-            r.warned
-                .push(format!("{}: {e}: not removed", list.display()));
-        }
+    if r.warned.is_empty()
+        && let Err(e) = std::fs::remove_file(list)
+    {
+        let line = format!("{}: {e}: not removed", list.display());
+        r.warned.push(line);
     }
     r
 }

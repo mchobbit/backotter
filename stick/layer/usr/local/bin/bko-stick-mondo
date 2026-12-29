@@ -40,6 +40,7 @@ KEYMAPS='/run/bko-rescue/*/keymap'
 TICK=2          # seconds between two looks at a program that runs
 SLOW=10         # seconds between two lines of progress where a line can't be rewritten
 STALL=300       # seconds without a line of progress before the person is told
+LOOK_TIME=60    # seconds that a look at the backup's disk may take
 
 # The words that let something be written.  bko-mondo-guide has them too, and
 # the command goes on only if both take what was typed.
@@ -78,13 +79,14 @@ CLOSED=no       # yes: what an earlier run left open was closed
 TYPED=''        # the word before the erase, as it was typed
 TOLD=no         # yes: the last screen says how it ended
 KEEP_MEDIA=no   # yes: the backup stays mounted when the command ends (screen U)
-WRAPPED=no CHILD='' DRAIN=no INPUT=yes INPLACE=no LINE=no
+WRAPPED=no CHILD='' INPUT=yes INPLACE=no LINE=no
+OFFER_LOGS=no   # yes: it ended for a reason that someone may have to look into
 GO=find KEY='' THEN=describe
 FOUND='' FOUNDS=() MEDIA=() SEEN_DISKS=''
 ANSWERS=() SYSTEMS='' LAYOUT='' LAYOUT_TEXT='' CHECKED='' TOKEN='' BOOTED=bios
-FACTS='' CHOICE='' OPTIONS='' LOAD=() TARGETS=() RESTORED=()
-IDS='' PLAN='' PLAN_RC='' SHOWN='' HASH='' EVENTS='' ENDED='' WHY='' CAUSE=''
-CHECK='' CHECK_RC='' CHECK_SAID='' THERE='' DMESG='' SINCE=0 NEED_READ=yes GO_ON=() FITS_ASKED=()
+FACTS='' CHOSEN='' PICKS=() CHOICE='' OPTIONS='' LOAD=() TARGETS=() RESTORED=() MODE='' NO_ENTRY=() AGAIN=()
+IDS='' PLAN='' PLAN_RC='' SHOWN='' HASH='' EVENTS='' ENDED='' WHY='' CAUSE='' WARNINGS=''
+CHECK='' CHECK_RC='' CHECK_SAID='' IS_THERE='' DMESG='' SINCE=0 NEED_READ=yes GO_ON=() FITS_ASKED=()
 READ_THERE='' READ_DMESG='' READ_SINCE=0
 COPIED='' LAST_CAUSE='' COUNT=0
 
@@ -106,7 +108,9 @@ run() {
     say "  exit $rc"
     return "$rc"
 }
-die() { REASON=$*; exit 1; }
+die() { REASON=$* OFFER_LOGS=yes; exit 1; }
+# In a second try the disk is erased already.
+nothing() { if [[ $ERASED == no ]]; then echo "Nothing was erased."; else echo "Nothing more was erased."; fi; }
 
 # A line that is rewritten in place, on a terminal that isn't a serial console.
 live() {
@@ -142,6 +146,7 @@ pages() {
     while ((${#lines[@]} - i > page + 1)); do
         term "${lines[@]:i:page}"
         i=$((i + page))
+        drain
         (printf '%s' "-- Enter: the rest${2:+   q: back} -- ") 2>/dev/null
         if ! read -r a; then
             no_input
@@ -150,6 +155,14 @@ pages() {
         [[ -z ${2:-} || $a != [qQ] ]] || return 1
     done
     term "${lines[@]:i}"
+}
+# back_after TEXT: a text to read before a question is asked again.  Without the
+# last stop that question would push its end off the screen.
+back_after() {
+    pages "$1" back && [[ $INPUT == yes ]] || return 0
+    drain
+    (printf '%s' "-- Enter: back -- ") 2>/dev/null
+    read -r _ || no_input
 }
 
 # no_input: the terminal gives no more answers.  Before the erase that ends the
@@ -176,11 +189,11 @@ answered() {
 # What was typed, as it can go back to the screen.
 typed() { local t=${ANSWER//[^[:print:]]/?}; printf '%s' "${t:0:60}"; }
 
-# Keys that were pressed while a long step ran are no answer to what comes next.
+# drain: whatever was typed before a question was on the screen is no answer to
+# it, least of all the word ERASE.  (A Ctrl-D among it ends one read, not all.)
 drain() {
-    [[ $DRAIN == yes ]] || return 0
-    DRAIN=no
-    IFS= read -r -s -d '' -t 0.05 -n 100000 _ 2>/dev/null
+    [[ $INPUT == yes ]] || return 0
+    while IFS= read -r -s -d '' -t 0.05 -n 100000 _ 2>/dev/null; do :; done
     return 0
 }
 
@@ -188,6 +201,7 @@ drain() {
 # answers with a space between them, "-" for Enter alone.
 choose() {
     local k
+    drain
     while answered "> "; do
         for k in $1; do
             [[ ${ANSWER:--} != "$k" ]] || return 0
@@ -245,8 +259,8 @@ ask() {
     local prompt again got rc
     prompt=$(field "$1" "${2:+$2.}prompt") || broken
     [[ -n $prompt ]] || die "bko-mondo-guide gave a question without an answer"
-    drain
     screen "$@"
+    drain
     DO=end VALUE=
     while answered "$prompt"; do
         got=$("$GUIDE" answer "$1" "$ANSWER" ${2:+"$2"} 2>"$W/guide.err")
@@ -275,19 +289,24 @@ span() {
 
 # tool MODE OUT CMD...: runs a program and waits; its output is in OUT, its
 # messages are in the log, its exit status is RC.  It runs beside this script,
-# so that a signal and the clock are seen meanwhile.  MODE:
+# so that a signal and the clock are seen meanwhile.  In a restore that has begun
+# it has a session of its own: Ctrl-C goes to every program of the terminal's,
+# and bko-holt ends at it, whatever this script does with it.  MODE:
 #   quiet    nothing on the screen
 #   check    the percentage, as a line of its own
 #   step     the line of the step LABEL, with the percentage or the time
 LABEL=''
 tool() {
     local mode=$1 out=$2 fd line='' part='' rc t0=$SECONDS heard=$SECONDS told=no pct='' what='' p0=$SECONDS phase=''
+    local -a apart=()
     shift 2
+    # The program keeps this one's process ID: nothing here leads a process group.
+    [[ $WRITING == no ]] || apart=(setsid --wait)
     say "\$ ${*@Q}"
     rm -f "$W/pipe"
     mkfifo "$W/pipe" || die "can't make a pipe in $W"
     # The pipe first: if OUT can't be written, the read below ends all the same.
-    "$@" 2>"$W/pipe" >"$out" </dev/null &
+    "${apart[@]}" "$@" 2>"$W/pipe" >"$out" </dev/null &
     CHILD=$!
     exec {fd}<"$W/pipe"
     rm -f "$W/pipe"
@@ -337,7 +356,6 @@ tool() {
     wait "$CHILD"
     RC=$?
     CHILD=''
-    ((SECONDS - t0 < 2)) || DRAIN=yes
     TOOK=$((SECONDS - p0))
     say "  exit $RC after $((SECONDS - t0)) s"
 }
@@ -375,9 +393,9 @@ kernel_log() { fresh DMESG dmesg .txt; dmesg >"$DMESG" 2>>"$LOG"; }
 
 may_stop() {
     WRITING=no
-    trap 'say "Ctrl-C"; exit 1' INT QUIT
+    trap 'say "Ctrl-C"; INPUT=no; exit 1' INT QUIT
     trap 'say "the terminal went away"; INPUT=no; exit 1' HUP
-    trap 'say "SIGTERM"; exit 1' TERM
+    trap 'say "SIGTERM"; INPUT=no; exit 1' TERM
     trap - TSTP PIPE
 }
 # From the first write on nothing stops it half-way but a failure or a TERM: a
@@ -385,7 +403,7 @@ may_stop() {
 no_stop() {
     WRITING=yes
     trap '' INT QUIT HUP TSTP PIPE
-    trap 'REASON="stopped by the system (SIGTERM)"; exit 2' TERM
+    trap 'REASON="stopped by the system (SIGTERM)"; INPUT=no; exit 2' TERM
 }
 end_child() {
     [[ -n $CHILD ]] || return 0
@@ -460,7 +478,7 @@ look_for_stick() {
     [[ -z $STICK ]] || STICK_ARGS=(--stick "/dev/$STICK")
 }
 STICK_ARGS=()
-disks_here() { lsblk -dnpo TYPE,NAME,SIZE,SERIAL 2>/dev/null | grep '^disk '; }
+disks_here() { lsblk -dnpo TYPE,NAME,SIZE,MODEL,SERIAL 2>/dev/null | grep '^disk '; }
 
 # get_facts [systems]: what the disks are now, in FACTS; with "systems" also
 # which system is on them.
@@ -486,16 +504,17 @@ get_facts() {
     "$GUIDE" facts --systems "$tsv" >"$FACTS" 2>"$W/guide.err" || broken
 }
 
-# there: is the chosen backup still there?  No answer within a minute is "gone".
+# there: is the chosen backup still there?  No answer within a minute is "gone":
+# a read from a disk that is failing can wait for ever.
 there() {
-    fresh THERE there .json
-    if ! timeout -k 5 60 "$GUIDE" there --found "$FOUND" >"$THERE" 2>"$W/guide.err"; then
+    fresh IS_THERE there .json
+    if ! timeout -k 5 "$LOOK_TIME" "$GUIDE" there --found "$FOUND" >"$IS_THERE" 2>"$W/guide.err"; then
         say "$(<"$W/guide.err")"
         printf '{"format": "bko-mondo-guide", "schema": 1, "word": "there", "next": "gone", "why": "%s"}\n' \
-            "it can't be read" >"$THERE"
+            "it can't be read" >"$IS_THERE"
     fi
-    NEXT=$(field "$THERE" next) || broken
-    say "the backup is there: $NEXT $(field "$THERE" why)"
+    NEXT=$(field "$IS_THERE" next) || broken
+    say "the backup is there: $NEXT $(field "$IS_THERE" why)"
     [[ $NEXT == yes ]]
 }
 
@@ -519,7 +538,7 @@ find_backup() {
     # Whatever is chosen later: a disk with a medium on it stays held back.
     FOUNDS+=(--found "$FOUND")
     case $NEXT in
-        one) [[ -n $KEY ]] || screen "$FOUND" ;;
+        one) screen "$FOUND" ;;
         several | incomplete | discs | none | gone)
             while :; do
                 ask "$FOUND"
@@ -532,7 +551,7 @@ find_backup() {
                         break
                         ;;
                     look) GO="find"; return ;;
-                    limits) show "" "$("$GUIDE" limits)" ;;
+                    limits) show ""; back_after "$("$GUIDE" limits)" ;;
                     stop) stop ;;
                     *) unknown "$DO" ;;
                 esac
@@ -664,7 +683,7 @@ accept_guesses() {
             ask "$said"
             case $DO in
                 accept) [[ $ANSWER == "$ACCEPT" ]] || unknown "$ANSWER"; break ;;
-                details) pages "$(<"$LAYOUT_TEXT")" back ;;
+                details) back_after "$(<"$LAYOUT_TEXT")" ;;
                 *) stop ;;
             esac
         done
@@ -683,7 +702,7 @@ accept_guesses() {
 refused_by() {
     screen "$1"
     REASON=$(field "$1" reason) || REASON=''
-    TOLD=yes
+    TOLD=yes OFFER_LOGS=yes
     exit 1
 }
 
@@ -704,7 +723,7 @@ choose_disks() {
     local said about n
     local -a picks=() args=()
     STEP="choosing the disk"
-    FITS_ASKED=()
+    FITS_ASKED=() NO_ENTRY=()
     # A disk that was connected since the search may have a Mondo backup on it too.
     if [[ $(disks_here) != "$SEEN_DISKS" ]]; then
         say "the disks aren't those of the search any more"
@@ -746,21 +765,59 @@ choose_disks() {
             *) unknown "$NEXT" ;;
         esac
     done
-    CHOICE=$said
+    # What the disks were when they were chosen: the look before the erase goes by it.
+    CHOICE=$said CHOSEN=$FACTS PICKS=("${picks[@]}")
+    take_choice
+    GO=look
+}
+# take_choice: the disks and bko-holt's options of CHOICE.
+take_choice() {
+    local n
     fresh OPTIONS options ""
     "$GUIDE" get "$CHOICE" load_options >"$OPTIONS" 2>"$W/guide.err" || broken
     mapfile -t LOAD <"$OPTIONS"
     n=$(field "$CHOICE" targets) || broken
     mapfile -t TARGETS <<<"$n"
     [[ ${#LOAD[@]} -ge 6 && -n ${TARGETS[0]} ]] || die "no disk was chosen"
-    GO=look
 }
+# without_entry: the same choice, but for the start entry in the firmware.
+without_entry() {
+    local n
+    local -a args=()
+    NO_ENTRY=(--no-entry)
+    for n in "${PICKS[@]}"; do args+=(--pick "$n"); done
+    doc CHOICE disks disks "$CHECKED" --facts "$CHOSEN" "${FOUNDS[@]}" "${STICK_ARGS[@]}" "${args[@]}" --no-entry
+    [[ $NEXT == "done" ]] || unknown "$NEXT"
+    take_choice
+}
+# same_choice BEFORE FACTS [OPTION]: whether the chosen disks are still those of BEFORE, in SAID.
+same_choice() {
+    local was=$1 facts=$2
+    shift 2
+    doc SAID still-chosen still-chosen --checked "$CHECKED" --choice "$CHOICE" --before "$was" --facts "$facts" \
+        "${FOUNDS[@]}" "${STICK_ARGS[@]}" "${AGAIN[@]}" "$@"
+    case $NEXT in
+        same) return 0 ;;
+        changed) return 1 ;;
+        *) unknown "$NEXT" ;;
+    esac
+}
+SAID=''
 
 # ---- steps 6 and 8: what would stop the restore --------------------------------------------------------------
 
+# make_plan FACTS: bko-holt's plan in PLAN, and what the guide makes of it in SAID and NEXT.
+make_plan() {
+    fresh PLAN plan .json
+    tool quiet "$PLAN" "$HOLT" load "$LAYOUT" "${LOAD[@]}" --json
+    PLAN_RC=$RC
+    json_get "$PLAN" text >"${PLAN%.json}.txt" 2>>"$LOG"
+    doc SAID plan-said plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$1"
+}
+
 # look_ahead: the IDs and bko-holt's plan.  Fails if it has to go on elsewhere (GO).
 look_ahead() {
-    local said x closed=no mode
+    local said x closed=no
     local -a ours=()
     for x in "${RESTORED[@]}"; do ours+=(--restored "$x"); done
     doc IDS ids ids "$CHECKED" --facts "$FACTS" --choice "$CHOICE" --found "$FOUND" "${ours[@]}"
@@ -775,13 +832,15 @@ look_ahead() {
         *) unknown "$NEXT" ;;
     esac
     while :; do
-        fresh PLAN plan .json
-        tool quiet "$PLAN" "$HOLT" load "$LAYOUT" "${LOAD[@]}" --json
-        PLAN_RC=$RC
-        json_get "$PLAN" text >"${PLAN%.json}.txt" 2>>"$LOG"
-        doc said plan-said plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$FACTS"
+        make_plan "$FACTS"
+        said=$SAID
         case $NEXT in
             ok) break ;;
+            no_entry)
+                [[ ${#NO_ENTRY[@]} -eq 0 ]] || unknown "$NEXT"
+                screen "$said"
+                without_entry
+                ;;
             close)
                 [[ $closed == no ]] || die "an earlier run left something open on the disk, and it can't be closed.  Restart BackOtter, and run this command again"
                 closed=yes CLOSED=yes
@@ -800,8 +859,8 @@ look_ahead() {
             *) unknown "$NEXT" ;;
         esac
     done
-    mode=$(field "$CHECKED" layout.firmware.mode) || broken
-    if [[ $mode == uefi ]]; then
+    MODE=$(field "$CHECKED" layout.firmware.mode) || broken
+    if [[ $MODE == uefi ]]; then
         x=$("$STACKSPY" esp-unmounted "${PLAN%.json}.txt" "$TGT" 2>>"$LOG") || die "bko-holt's plan couldn't be looked at"
         [[ -z $x ]] || die "the restored system's EFI partition wouldn't be mounted for the step that makes it start"
     fi
@@ -810,9 +869,12 @@ look_ahead() {
 # ---- step 7: reading the whole backup ----------------------------------------------------------------------------
 
 read_backup() {
+    local x
     STEP="reading the whole backup"
+    x="Nothing is erased yet."
+    [[ $ERASED == no ]] || x="Nothing more is erased until you type $ERASE."
     show "" "Reading the whole backup, to look for damage and to see that the files fit." \
-        "Nothing is erased yet.  This takes about as long as the restore itself." \
+        "$x" "This takes about as long as the restore itself." \
         "You can leave the computer alone: it asks you once more before it erases." ""
     SINCE=$(now)
     fresh CHECK check .json
@@ -821,7 +883,7 @@ read_backup() {
     "$GUIDE" list "$CHECK" >"${CHECK%.json}.txt" 2>/dev/null
     kernel_log
     there
-    READ_THERE=$THERE READ_DMESG=$DMESG READ_SINCE=$SINCE
+    READ_THERE=$IS_THERE READ_DMESG=$DMESG READ_SINCE=$SINCE
     GO_ON=() NEED_READ=no
 }
 
@@ -829,15 +891,15 @@ read_backup() {
 judge_check() {
     while :; do
         doc CHECK_SAID check-said check "$CHECK" --exit "$CHECK_RC" --checked "$CHECKED" --choice "$CHOICE" --found "$FOUND" \
-            --there "$READ_THERE" --dmesg "$READ_DMESG" --since "$READ_SINCE" "${GO_ON[@]}" "${FITS_ASKED[@]}"
+            --there "$READ_THERE" --dmesg "$READ_DMESG" --since "$READ_SINCE" "${GO_ON[@]}" "${FITS_ASKED[@]}" "${AGAIN[@]}"
         case $NEXT in
-            ok) screen "$CHECK_SAID"; GO=confirm; return ;;
             stop) refused_by "$CHECK_SAID" ;;
             inodes) KEEP_MEDIA=yes; mkdir -p "$TGT"; ask "$CHECK_SAID"; stop ;;
-            cable | bigger | unsure | damage) ask "$CHECK_SAID" ;;
+            ok | cable | bigger | unsure | damage) ask "$CHECK_SAID" ;;
             *) unknown "$NEXT" ;;
         esac
         case $NEXT:$DO in
+            ok:go_on) GO=confirm; return ;;
             *:back) GO=choose; return ;;
             cable:again)
                 NEED_READ=yes GO=look
@@ -864,10 +926,17 @@ confirm() {
     local -a ours=()
     STEP="asking before the erase"
     get_facts systems
+    # Hours can have passed since the choice.  A disk that is another one now has
+    # never been searched for a backup.
+    if ! same_choice "$CHOSEN" "$FACTS"; then
+        screen "$SAID"
+        GO=find THEN=choose
+        return
+    fi
     look_ahead || return
     for x in "${RESTORED[@]}"; do ours+=(--restored "$x"); done
-    doc SHOWN disks-shown confirm --plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$FACTS" --found "$FOUND" \
-        --checked "$CHECKED" --check "$CHECK_SAID" --ids "$IDS" "${ours[@]}" "${STICK_ARGS[@]}"
+    doc SHOWN disks-shown confirm --plan "$PLAN" --exit "$PLAN_RC" --choice "$CHOICE" --facts "$FACTS" "${FOUNDS[@]}" \
+        --checked "$CHECKED" --check "$CHECK_SAID" --ids "$IDS" "${ours[@]}" "${STICK_ARGS[@]}" "${AGAIN[@]}"
     [[ $NEXT != stop ]] || refused_by "$SHOWN"
     [[ $NEXT == ask ]] || unknown "$NEXT"
     ask "$SHOWN"
@@ -883,7 +952,7 @@ confirm() {
     STEP="looking at the disks once more"
     facts=$FACTS
     get_facts
-    doc said same-disks same-disks --shown "$SHOWN" --facts "$FACTS"
+    doc said same-disks same-disks --shown "$SHOWN" --facts "$FACTS" "${AGAIN[@]}"
     FACTS=$facts
     if [[ $NEXT != same ]]; then
         TYPED=''
@@ -895,7 +964,7 @@ confirm() {
     fi
     if ! there; then
         TYPED='' NEED_READ=yes GO=find THEN=choose
-        show "" "The backup can't be read any more: $(field "$THERE" why)." "Nothing was erased."
+        show "" "The backup can't be read any more: $(field "$IS_THERE" why)." "$(nothing)"
         return
     fi
     HASH=$(field "$SHOWN" hash) && [[ $HASH =~ ^[0-9a-f]{64}$ ]] || die "the plan has no hash"
@@ -904,13 +973,15 @@ confirm() {
 
 # ---- steps 11 to 15: the restore --------------------------------------------------------------------------------------------
 
-# ended STAGE...: how the last writing bko-holt ended: NEXT, WHY.
+# ended STAGE...: how the last writing bko-holt ended: NEXT, WHY.  What it warned
+# of is in the log.
 ended() {
     local x
     local -a stages=()
     for x; do stages+=(--stage "$x"); done
     doc ENDED events events "$EVENTS" --exit "$RC" "${stages[@]}"
-    WHY=$(field "$ENDED" reason) || broken
+    WHY=$(field "$ENDED" reason) && x=$(field "$ENDED" warnings) || broken
+    while IFS= read -r x; do say "  warning: $x"; done < <(printf '%s' "${x:+$x$'\n'}")
 }
 
 # target_fails: whether the kernel had an error of a target since the step began.
@@ -930,6 +1001,7 @@ cause_of() { CAUSE=$1; ! target_fails || CAUSE=target; }
 restore() {
     local x
     [[ $TYPED == "$ERASE" && -n $HASH ]] || die "a fault in BackOtter: nothing was confirmed"
+    WARNINGS=''
     no_stop
     show "" "Restoring.  Leave the computer on, and leave the backup connected." ""
 
@@ -938,6 +1010,7 @@ restore() {
     SINCE=$(now)
     # Until its events say something else.
     [[ $ERASED == yes ]] || ERASED=maybe
+    AGAIN=(--erased yes)
     writing partition step --only partition --expect-plan "$HASH"
     ended partition
     case $NEXT in
@@ -948,7 +1021,7 @@ restore() {
             ;;
         untouched)
             stop_line
-            [[ $ERASED == yes ]] || ERASED=no
+            [[ $ERASED == yes ]] || ERASED=no AGAIN=()
             may_stop
             screen "$ENDED"
             die "$WHY"
@@ -963,6 +1036,7 @@ restore() {
 
     STEP="make partitions and file systems" LABEL=$STEP
     SINCE=$(now)
+    plan_again || { stop_line; cause_of other; failed "$CAUSE" "$WHY" yes; return; }
     OPEN=yes
     writing make step --through mount --expect-plan "$HASH"
     ended format mount
@@ -976,6 +1050,27 @@ restore() {
     GO="done"
 }
 
+# plan_again: the plan for the steps after the erase, in HASH.  bko-holt's plan
+# also has what it finds on the disk, and closes what holds it: so the one of the
+# ERASE screen needn't be right any more.  It has to be for the same disks.
+plan_again() {
+    local facts=$FACTS now
+    get_facts
+    now=$FACTS FACTS=$facts
+    if ! same_choice "$facts" "$now" --after-erase; then
+        WHY=$(field "$SAID" changed) || broken
+        WHY="the disk isn't the one that was erased any more: ${WHY//$'\n'/; }"
+        return 1
+    fi
+    make_plan "$now"
+    if [[ $NEXT != ok ]]; then
+        WHY=$(field "$SAID" reason) || broken
+        WHY="bko-holt can't go on after the erase: $WHY"
+        return 1
+    fi
+    HASH=$(field "$SAID" hash) && [[ $HASH =~ ^[0-9a-f]{64}$ ]] || die "the plan has no hash"
+}
+
 copy_files() {
     local unpack why cause
     STEP="copy the files" LABEL=$STEP
@@ -986,7 +1081,7 @@ copy_files() {
     kernel_log
     there
     doc COPIED copied copied "$unpack" --exit "$RC" --check "$CHECK" --choice "$CHOICE" --found "$FOUND" \
-        --there "$THERE" --dmesg "$DMESG" --since "$SINCE"
+        --there "$IS_THERE" --dmesg "$DMESG" --since "$SINCE" "${GO_ON[@]}"
     cause=$(field "$COPIED" cause) && why=$(field "$COPIED" reason) || broken
     case $NEXT in
         ok | not_all) done_line "$TOOK" ;;
@@ -1009,7 +1104,8 @@ copy_files() {
 # last_step NAME STAGE LABEL: the boot step or the closing, which can be run
 # again as long as nothing is closed.
 last_step() {
-    local text
+    local text x keys last
+    local -a entry
     STEP=$3 LABEL=$3
     while :; do
         SINCE=$(now)
@@ -1017,18 +1113,30 @@ last_step() {
         ended "$2"
         if [[ $NEXT == ok ]]; then
             [[ $2 != close ]] || OPEN=no
+            x=$(field "$ENDED" warnings) || broken
+            if [[ $2 == boot && -n $x ]]; then
+                fresh WARNINGS warnings .txt
+                printf '%s\n' "$x" >"$WARNINGS"
+            fi
             done_line "$TOOK"
             return 0
         fi
         stop_line
-        text=$("$GUIDE" show "$ENDED" 2>"$W/guide.err") || broken
+        text=$("$GUIDE" show "$ENDED" 2>"$W/guide.err") && x=$(field "$ENDED" entry_failed) || broken
+        entry=() keys="1 2 3" last="1, 2 or 3"
+        if [[ $x == yes && $MODE == uefi && ${#NO_ENTRY[@]} -eq 0 ]]; then
+            entry=("  4. Do it without a start entry in this computer's firmware.  The start program"
+                "     is then put in EFI/BOOT on the disk too, where firmware looks by itself")
+            keys="1 2 3 4" last="1, 2, 3 or 4"
+        fi
         while :; do
-            drain
             show "" "All files are copied.  This step failed: $3" "  ${text//$'\n'/$'\n'  }" "" \
                 "  1. Try that step again" "  2. Save the logs" \
-                "  3. Close the disks and stop.  To restore after that, start from the beginning" "" "Choose 1-3:"
-            choose "1 2 3" "Type 1, 2 or 3:" || ANSWER=3
+                "  3. Close the disks and stop.  To restore after that, start from the beginning" "${entry[@]}" "" \
+                "Choose 1-${keys: -1}:"
+            choose "$keys" "Type $last:" || ANSWER=3
             case $ANSWER in
+                4) without_entry; show ""; break ;;
                 1) show ""; break ;;
                 2) RESULT=FAILED REASON=$WHY; save_logs; RESULT='' ;;
                 3)
@@ -1047,8 +1155,10 @@ failed() {
     local said why
     local -a more=()
     say "failed: $STEP: $1: $2"
-    [[ $1 == "$LAST_CAUSE" ]] || COUNT=0
-    LAST_CAUSE=$1 COUNT=$((COUNT + 1))
+    # The same reason is the same disk or the same lack of room; else the same words at the same step.
+    case $1 in backup | target | full) why=$1 ;; *) why="$STEP: $2" ;; esac
+    [[ $why == "$LAST_CAUSE" ]] || COUNT=0
+    LAST_CAUSE=$why COUNT=$((COUNT + 1))
     # With the files copied they stay mounted until it's known what comes next.
     if [[ -n ${4:-} ]]; then more=(--copy-ended); else close_disks; fi
     RESULT=FAILED REASON=$2
@@ -1099,7 +1209,7 @@ finished() {
     [[ $x != ok ]] || RESULT=RESTORED
     from_ram && ram=yes
     doc said finished finished --checked "$CHECKED" --choice "$CHOICE" --facts "$FACTS" --found "$FOUND" --copied "$COPIED" \
-        --booted "$BOOTED" --ram "$ram" --run "$W"
+        --booted "$BOOTED" --ram "$ram" --run "$W" "${NO_ENTRY[@]}" ${WARNINGS:+--warnings "$WARNINGS"}
     [[ $(field "$said" result) == "$RESULT" ]] || die "bko-mondo-guide doesn't agree on how it ended"
     # The backup's disk is unplugged before Enter.
     run "$STORE" release --mondo
@@ -1132,7 +1242,7 @@ save_logs() {
     keep=$STEP
     [[ $INPUT == yes ]] || return 0
     get_facts
-    doc said places places --facts "$FACTS" "${FOUNDS[@]}" --choice "$CHOICE" "${STICK_ARGS[@]}"
+    doc said places places --facts "$FACTS" "${FOUNDS[@]}" ${CHOICE:+--choice "$CHOICE"} "${STICK_ARGS[@]}"
     FACTS=$facts
     ask "$said"
     [[ $DO == save ]] || return 0
@@ -1205,6 +1315,16 @@ finish() {
             ;;
     esac
     [[ -n $AFTER ]] || show "The logs of this run are in RAM.  They are gone when it is switched off:" "  $W"
+    # The last screen of a restore has this too.
+    if [[ $OFFER_LOGS == yes || $RESULT == FAILED && $TOLD == no ]]; then
+        while [[ $INPUT == yes ]]; do
+            show "" "Enter: end   l: save the logs"
+            choose "- l L m M q Q" "Press Enter to end, or type l to save the logs:" || break
+            [[ $ANSWER == [lL] ]] || break
+            # Apart: a failure in it must not end this.
+            (save_logs) || show "" "The logs couldn't be saved.  They are still in the folder above."
+        done
+    fi
     sync
     LOG=/dev/null
     case $AFTER in

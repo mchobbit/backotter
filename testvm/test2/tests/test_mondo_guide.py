@@ -99,7 +99,8 @@ def disc(i, number, last, **over):
 
 def scan(*media, **over):
     disks = [{"name": n, "type": "disk", "model": m, "serial": s, "size_bytes": b, "tran": "usb"} for n, m, s, b in (
-        ("/dev/sdb", "WD Elements", "WX1234", 2000398934016), ("/dev/sdc", "Samsung T7", "S6X2", 1000204886016))]
+        ("/dev/sdb", "WD Elements", "WX1234", 2000398934016), ("/dev/sdc", "Samsung T7", "S6X2", 1000204886016),
+        ("/dev/sda", "Samsung SSD 870", "S5Y1", 500107862016))]
     disks.append({"name": "/dev/sr0", "type": "rom", "model": "DVD", "serial": None, "size_bytes": 700 << 20, "tran": "sata"})
     d = {"format": "bko-store-mondo", "schema": 1, "base": "/run/bko-store/mondo", "drives": 1, "disks": disks,
          "looked_at": [{"device": "/dev/sdb1", "fstype": "ext4", "label": "backups", "uuid": "bb-1", "size_bytes": 1,
@@ -197,7 +198,7 @@ class Base(unittest.TestCase):
                     (sysfs / "device/serial").write_text(d["serial"] + "\n")
 
         def output_of(argv):
-            return pvs if argv[0] == "pvs" else json.dumps({"blockdevices": disks})
+            return (pvs if isinstance(pvs, tuple) else (pvs, True)) if argv[0] == "pvs" else (json.dumps({"blockdevices": disks}), True)
         with mock.patch.object(g, "output_of", output_of):
             code, out, err = self.run_main("facts", *more)
         self.assertEqual((code, err), (0, ""))
@@ -480,14 +481,14 @@ class Facts(Base):
     def test_what_lsblk_doesnt_say_is_an_error(self):
         for bad in (None, "", "{}", '{"blockdevices": 1}', json.dumps({"blockdevices": [dict(world()[0], ro=None)]}),
                     json.dumps({"blockdevices": [dict(world()[0], size=None)]})):
-            with mock.patch.object(g, "output_of", lambda argv, bad=bad: bad if argv[0] == "lsblk" else None):
+            with mock.patch.object(g, "output_of", lambda argv, bad=bad: (bad or "", bad is not None) if argv[0] == "lsblk" else ("", False)):
                 self.fails(1, "facts")
 
     @unittest.skipUnless(shutil.which("lsblk"), "needs lsblk")
     def test_the_real_lsblk_takes_these_options(self):
         """It reads this machine's list and goes by its form only."""
-        out = g.output_of(g.LSBLK)
-        if out is None:
+        out, well = g.output_of(g.LSBLK)
+        if not well:
             self.skipTest("lsblk can't list the devices here")
         for d in json.loads(out)["blockdevices"]:
             self.assertLessEqual({"name", "kname", "maj:min", "type", "size", "log-sec", "ro", "mountpoints", "pttype"}, set(d))
@@ -524,7 +525,8 @@ Which one?  1-2, or q to stop:""", self.text(d))
         self.assertEqual(self.do(d, "2"), ["backup", d["backups"][1]["key"]])
         self.assertEqual((self.do(d, "3"), self.do(d, ""), self.do(d, "Q")), (3, 3, ["stop", ""]))
         again = self.group(scan(*TWO_PLACES), "--backup", d["backups"][1]["key"])
-        self.assertEqual((again["next"], again["chosen"]["disks"], again["screen"]), ("one", ["/dev/sdc"], []))
+        self.assertEqual((again["next"], again["chosen"]["disks"]), ("one", ["/dev/sdc"]))
+        self.assertIn("  /dev/sda3  (LUKS)                    ... encrypted, not looked at", again["screen"])
 
     def test_a_backup_that_isnt_there_any_more(self):
         d = self.group(scan(*TWO_PLACES))
@@ -700,6 +702,7 @@ Disk vda, 16 GiB, MBR, starts the machine
             self.assertIn("The restored system may not start here.", self.flat(d["warning"]))
             self.assertIn(words, self.flat(d["warning"]))
             self.assertEqual((self.do(d, "", "warning"), self.do(d, "y", "warning")), (["no", ""], ["yes", ""]))
+            self.assertEqual("can't make a start entry" in self.flat(d["warning"]), booted == "bios")
         self.assertIsNone(self.describe(LAYOUTS[2], "uefi")["warning"])
         bad = copy.deepcopy(OLD)
         bad["layout"]["firmware"]["mode"] = "coreboot"
@@ -790,6 +793,8 @@ Everything on the disk that you choose will be erased.
   1. /dev/sda (Samsung SSD 870, 465.8G, serial S5Y1, SATA)
        sda1 ntfs "Windows"
        sda2 ext4, holds Ubuntu 22.04.5 LTS
+       It can hold a Mondo backup that wasn't seen: sda3 (encrypted, not
+         looked at).
   2. /dev/nvme0n1 (KINGSTON NV2, 931.5G, serial 50026B, NVMe)
        nothing that is recognised
 
@@ -941,6 +946,8 @@ b: choose another disk   q: stop   Choose 1-2:"""))
         d = self.word(*self.pick(facts=self.facts(few)))
         self.assertEqual((d["next"], self.do(d, ""), self.do(d, "q")), ("none", ["look", ""], ["stop", ""]))
         self.assertIn("/dev/sdf (SATA DOM", self.text(d))
+        # The case isn't to be opened while the computer runs.
+        self.assertIn("Switch the computer off, put in a disk that is at least as large as the old one, start BackOtter again,", self.flat(d))
         d = self.word(*self.pick(facts=self.facts(few + [world()[0]]), layout=self.two()))
         self.assertEqual(d["next"], "none")
         self.assertIn("The old computer had 2 disks, and only 1 here can be used.", self.flat(d))
@@ -1034,6 +1041,25 @@ class Plan(Base):
     def test_ok(self):
         d = self.judge(self.plan(self.c, self.f), 0)
         self.assertEqual((d["next"], d["hash"]), ("ok", HASH))
+
+    def test_a_firmware_that_cant_be_written_to(self):
+        """It won't ask about a UEFI restore whose boot step has to fail: it plans it without a start entry."""
+        uefi = fix(LAYOUTS[2])
+        f = self.facts()
+        old = uefi["layout"]["storage"]["disks"][0]["name"]
+        fit = next((r["fit"] for r in uefi["room"] if r["fit"]), "unused")
+        pick = "%s=/dev/nvme0n1,%s" % (old, fit)
+        for layout, choose, efivars, want in ((uefi, (), False, "no_entry"), (uefi, (), True, "ok"), (uefi, (), None, "ok"),
+                                              (uefi, ("--no-entry",), False, "ok"), (OLD, (), False, "ok")):
+            c = self.word(*self.pick(pick if layout is uefi else "vda=/dev/nvme0n1,vda=fill", facts=f, layout=layout), *choose)
+            p = self.plan(c, f)
+            p["here"]["efivars"] = efivars
+            d = self.word("plan", self.put(p), "--exit", 0, "--choice", self.put(c), "--facts", self.put(f))
+            self.assertEqual((d["next"], d["hash"] is None), (want, want != "ok"))
+            self.assertEqual((c["load_options"][-2:] == ["--no-nvram", "--removable"], c["no_entry"]), (bool(choose), bool(choose)))
+        # The two always go together.
+        c["no_entry"] = True
+        self.fails(1, "plan", self.put(p), "--exit", 0, "--choice", self.put(c), "--facts", self.put(f))
 
     def test_a_plan_for_other_disks_stops(self):
         def change(f):
@@ -1196,7 +1222,8 @@ class Check(Base):
 
     def test_the_real_good_one(self):
         d = self.judge(fix("check-good.json"), 4)
-        self.assertEqual((d["next"], d["damaged_files"], d["not_saved"], d["answers"]), ("ok", 0, 2, []))
+        self.assertEqual((d["next"], d["damaged_files"], d["not_saved"]), ("ok", 0, 2))
+        self.assertEqual([self.do(d, k) for k in ("", "q", "ERASE")], [["go_on", ""], ["stop", ""], 3])
         self.assertIn("No damage was found.  The files fit:\n  /      (ext4 on vda3)  the files take about 1.8 GiB, and it holds 12.8 GiB\n",
                       self.text(d))
         self.assertEqual(self.text(d).count("the files take about"), 2)
@@ -1286,8 +1313,44 @@ class Check(Base):
         self.assertEqual(self.judge(self.short(fix("check-good.json"), "no"), 7, "--fits-asked", choice=unused)["next"], "bigger")
         d = self.judge(self.short(fix("check-good.json"), larger=None), 7)
         self.assertEqual((d["next"], {a["do"] for a in d["answers"]}), ("inodes", {"stop"}))
-        self.assertIn("the remedy", self.text(d))
+        self.assertIn("A larger disk doesn't help: BackOtter makes the file systems as they were in the old computer, and knows no "
+                      "way to give / more room.", self.flat(d))
         self.assertIn("bko-mondo unpack --target", self.text(d))
+        self.assertNotIn("mkfs", self.text(d))
+        d = self.judge(self.short(fix("check-good.json"), "unsure", None), 7)
+        self.assertIn("A larger disk doesn't change that.", self.flat(d))
+
+    def test_too_many_files(self):
+        """It will say so where a file system can't hold so many files, with both numbers, and how to make one that can."""
+        d = self.judge(self.short(fix("check-good.json"), larger=None, needs_inodes=900000), 7)
+        self.assertEqual(d["next"], "inodes")
+        self.assertIn("too many files for it: there are 900,000, and it can hold about 861,556", self.flat(d))
+        self.assertNotIn("the files take about", self.text(d))
+        # Those of /boot as well (346), and a tenth more.
+        self.assertIn("It needs room for so many files: mkfs.ext4 -N 990380.", self.flat(d))
+
+    def test_each_system_folder_is_named(self):
+        """It will warn when a damaged file is one that the system needs to start, and name its folder."""
+        for path, folder in (("/bin/sh", "/bin"), ("/boot/vmlinuz-6.1", "/boot"), ("/etc/fstab", "/etc"), ("/lib/ld.so", "/lib"),
+                             ("/lib64/ld.so", "/lib64"), ("/sbin/init", "/sbin"), ("/usr/bin/bash", "/usr"), ("/home/etc/x", None),
+                             ("/etcetera", None), ("/srv/usr", None)):
+            d = fix("check-good.json")
+            d["incomplete"]["items"] = [{"code": "data_damaged", "path": path, "path_hex": None, "set": 1, "text": "t"}]
+            flat = self.flat(self.judge(d, 4))
+            if folder:
+                self.assertIn("WARNING: files in %s are among them. The system may not start without them." % folder, flat, path)
+            else:
+                self.assertNotIn("WARNING", flat, path)
+
+    def test_the_other_notes(self):
+        """It will show the check's notes about Mondo's own records."""
+        d = fix("check-good.json")
+        self.assertNotIn("Also:", self.judge(d, 4)["screen"])
+        d["notes"]["items"].append({"code": "records", "path": None, "path_hex": None, "set": None, "text": "the list of files has two names"})
+        out = self.judge(d, 4)
+        self.assertIn("  - the list of files has two names", out["screen"])
+        self.assertLess(out["screen"].index("Also:"), out["screen"].index("  - the list of files has two names"))
+        self.assertNotIn("split_link", self.text(out))
 
     def test_damage_and_lack_of_room_together(self):
         """It will show damage and lack of room together."""
@@ -1316,14 +1379,14 @@ class Check(Base):
 
 class Confirm(Base):
 
-    def make(self, disks=None, layout=None, picks=("vda=/dev/nvme0n1,vda=fill",), check=None, facts=None, ids=None, plan=None, more=()):
+    def make(self, disks=None, layout=None, picks=("vda=/dev/nvme0n1,vda=fill",), check=None, facts=None, ids=None, plan=None, more=(),
+             found=None, options=()):
         f, layout = facts or self.facts(disks), layout or OLD
-        found = self.group()
-        c = self.choice(*picks, facts=f, layout=layout)
-        i = ids or self.word("ids", self.put(layout), "--facts", self.put(f), "--choice", self.put(c), "--found", self.put(found))
+        c = self.word(*self.pick(*picks, facts=f, layout=layout), *options)
+        i = ids or self.word("ids", self.put(layout), "--facts", self.put(f), "--choice", self.put(c), "--found", self.put(self.group()))
         plan = plan or self.plan(c, f)
-        return ["confirm", "--plan", self.put(plan), "--exit", plan["exit"], "--choice", self.put(c), "--facts", self.put(f), "--found",
-                self.put(found), "--checked", self.put(layout), "--check", self.put(check or fix("check-good.json")), "--ids", self.put(i),
+        return ["confirm", "--plan", self.put(plan), "--exit", plan["exit"], "--choice", self.put(c), "--facts", self.put(f),
+                *(x for d in found or [self.group()] for x in ("--found", self.put(d))), "--checked", self.put(layout), "--check", self.put(check or fix("check-good.json")), "--ids", self.put(i),
                 "--stick", "/dev/sdd", *more]
 
     def test_the_page(self):
@@ -1355,6 +1418,143 @@ class Confirm(Base):
             self.assertEqual(self.do(d, typed), 3, typed)
         self.assertEqual([x["name"] for x in d["shown"]], ["/dev/nvme0n1", "/dev/sdb"])
         self.assertNotIn('"system"', json.dumps(d["shown"]))
+
+    def test_what_wasnt_searched(self):
+        """It will name on the ERASE screen what on the disk couldn't be searched for a Mondo backup."""
+        disks = world()
+        disks[1]["children"] = [part("/dev/nvme0n1p1", GB, "ext4", None, "n1")]
+        nvme = {"name": "/dev/nvme0n1", "type": "disk", "model": "KINGSTON NV2", "serial": "50026B", "size_bytes": 1000204886016, "tran": "nvme"}
+        s = scan(*three())
+        s["disks"].append(nvme)
+        s["looked_at"].append(dict(s["looked_at"][1], device="/dev/nvme0n1p1", disks=["/dev/nvme0n1"]))
+        f = self.facts(disks)
+        for size_bytes, seen in ((5, True), (0, False), (None, True)):
+            s["bad_isos"] = [{"device": "/dev/nvme0n1p1", "path": "/old/m-1.iso", "why": "wrong fs type", "size_bytes": size_bytes}]
+            page = self.word(*self.make(facts=f, found=[self.group(s)]))
+            said = "It can hold a Mondo backup that wasn't seen: /old/m-1.iso on nvme0n1p1 (it can't be opened)."
+            self.assertEqual(said in self.flat(page), seen)
+            self.assertEqual(said in self.flat(self.word(*self.pick(facts=f, found=[self.group(s)]))), seen)
+        s["bad_isos"], s["limits"] = [], [{"device": "/dev/nvme0n1p1", "what": "iso_files", "max": 200}]
+        self.assertIn("wasn't seen: nvme0n1p1 (only its first 200 ISO files were looked into).",
+                      self.flat(self.word(*self.make(facts=f, found=[self.group(s)]))))
+        s["limits"] = []
+        for n in range(1, 7):
+            s["not_looked_at"].append({"device": "/dev/nvme0n1p%d" % (n + 1), "fstype": "x", "label": None, "size_bytes": 1,
+                                       "disks": ["/dev/nvme0n1"], "code": "partial", "why": "why %d" % n})
+        flat = self.flat(self.word(*self.make(facts=f, found=[self.group(s)])))
+        self.assertIn("wasn't seen: nvme0n1p2 (why 1); nvme0n1p3 (why 2); nvme0n1p4 (why 3); nvme0n1p5 (why 4); and 2 more.", flat)
+        # The last search that saw this disk counts, and one that saw another disk of that name doesn't.
+        clear = copy.deepcopy(s)
+        clear["not_looked_at"] = []
+        self.assertNotIn("Mondo backup that wasn't seen", self.flat(self.word(*self.make(facts=f, found=[self.group(s), self.group(clear)]))))
+        clear["disks"][-1] = dict(nvme, serial="another")
+        self.assertIn("wasn't seen", self.flat(self.word(*self.make(facts=f, found=[self.group(s), self.group(clear)]))))
+        self.assertIn("It wasn't searched for a Mondo backup.", self.flat(self.word(*self.make(facts=f, found=[self.group(clear)]))))
+        self.assertNotIn("searched", self.flat(self.word(*self.make())), "nothing is on it")
+
+    def test_a_held_disk_or_the_stick_is_never_a_target(self):
+        """It won't ask about a disk that holds the backup, that any search found a Mondo medium on, or that is the stick."""
+        good = self.make()
+        self.assertEqual(self.word(*good)["next"], "ask")
+        nvme = {"name": "/dev/nvme0n1", "type": "disk", "model": "KINGSTON NV2", "serial": "50026B", "size_bytes": 1000204886016, "tran": "nvme"}
+
+        def held_on(node, **more):
+            m = three() + [medium(3, 2, False, device=node + "p1", disks=[node], serial="another")]
+            s = scan(*m)
+            s["disks"].append(dict(nvme, name=node, **more))
+            return self.group(s)
+        first = [held_on("/dev/nvme0n1"), self.group()]
+        renamed = [held_on("/dev/nvme7n1"), self.group()]
+        only = scan(*three(device="/dev/nvme0n1p1", disks=["/dev/nvme0n1"]))
+        only["disks"].append(nvme)
+        for argv in (self.make(found=first), self.make(found=renamed), self.make(found=[self.group(), self.group(only)]),
+                     good[:good.index("--stick")] + ["--stick", "/dev/nvme0n1"]):
+            self.assertIn("holds a backup, or is the BackOtter stick", self.fails(1, *argv))
+
+    def test_the_plans_warnings(self):
+        """It will show the WARNING notes of bko-holt's plan before the erase."""
+        f = self.facts()
+        p = self.plan(self.choice(facts=f), f)
+        self.assertNotIn("bko-holt, which makes the disk", self.text(self.word(*self.make(facts=f, plan=p))))
+        p["notes"] += [{"code": "x", "text": "vda: WARNING: vda's MBR holds a boot manager, which isn't written back"},
+                       {"code": "y", "text": "only to be known"}]
+        d = self.word(*self.make(facts=f, plan=p))
+        self.assertIn("bko-holt, which makes the disk, warns of this:", d["screen"])
+        self.assertIn("- vda: WARNING: vda's MBR holds a boot manager, which isn't written back", self.flat(d))
+        self.assertNotIn("only to be known", self.text(d))
+        self.assertLess(self.text(d).index("WARNING"), self.text(d).index("Type ERASE"))
+
+    def test_a_second_try_says_that_more_isnt_erased(self):
+        """In a second try it won't say that nothing was erased."""
+        for more, want in (((), "Nothing was erased. "), (("--erased", "yes"), "Nothing more was erased. ")):
+            d = self.word(*self.make(more=more))
+            self.assertTrue(d["again"].startswith(want), d["again"])
+            shown = self.put(d)
+            f = self.facts()
+            f["disks"][1]["serial"] = "other"
+            self.assertIn(want.strip(), self.flat(self.word("same-disks", "--shown", shown, "--facts", self.put(f), *more)))
+            self.assertIn(want.strip(), self.flat(self.still(f, *more)))
+
+    def still(self, f, *more, before=None, stick="/dev/sdd", found=None):
+        before = before or self.facts()
+        c = self.choice(facts=before)
+        return self.word("still-chosen", "--checked", self.put(OLD), "--choice", self.put(c), "--before", self.put(before), "--facts",
+                         self.put(f), *(x for d in found or [self.group()] for x in ("--found", self.put(d))), "--stick", stick, *more)
+
+    def test_still_chosen(self):
+        """It will notice when the chosen disk was changed for another one, also without a serial number or a link."""
+        disks = world()
+        disks[1].update(serial=None)
+        disks[1]["children"] = [part("/dev/nvme0n1p1", GB, "ext4", "data", "n1", at=["/x"], children=[
+            part("/dev/mapper/vg-lv", GB, "ext4", None, "lv", kind="lvm")])]
+        before = self.facts(disks)
+        self.assertEqual(self.still(before, before=before)["next"], "same")
+
+        def other(**over):
+            now = copy.deepcopy(before)
+            now["disks"][1].update(over)
+            return now
+        for field, value in (("model", "KINGSTON NV3"), ("serial", "1"), ("lsblk_serial", "1"), ("wwid", "w"), ("by_id", "/dev/disk/by-id/x"),
+                             ("size_bytes", 1000204886017), ("sector", 4096), ("table", {"type": "gpt", "id": "z"}), ("contents", [])):
+            d = self.still(other(**{field: value}), before=before)
+            self.assertEqual((d["next"], len(d["changed"])), ("changed", 1), field)
+        for k, v, want in (("uuid", "n2", "changed"), ("fstype", "xfs", "changed"), ("label", "x", "changed"), ("size_bytes", 5, "changed"),
+                           ("mounted", False, "same"), ("system", "Debian", "same")):
+            now = other()
+            now["disks"][1]["contents"][0][k] = v
+            self.assertEqual(self.still(now, before=before)["next"], want, k)
+        # The volumes of an earlier run, which was closed since.
+        now = other()
+        del now["disks"][1]["contents"][1]
+        self.assertEqual(self.still(now, before=before)["next"], "same")
+        # After the erase its contents are others.
+        for over, want in ((dict(table=None, contents=[], by_id=None), "same"), (dict(model="other"), "changed")):
+            self.assertEqual(self.still(other(**over), "--after-erase", before=before)["next"], want)
+        gone = other()
+        del gone["disks"][1]
+        self.assertIn("isn't there any more", self.flat(self.still(gone, before=before)))
+
+    def test_still_chosen_looks_at_the_rules_again(self):
+        """It won't go on with a disk that couldn't be chosen now."""
+        f = self.facts()
+        self.assertIn("the BackOtter stick", self.flat(self.still(f, stick="/dev/nvme0n1")))
+        twin = copy.deepcopy(f)
+        twin["disks"].append(dict(f["disks"][1], name="/dev/nvme1n1"))
+        self.assertIn("it can't be told from /dev/nvme1n1", self.flat(self.still(twin)))
+        self.assertEqual(self.still(dict(f, disks=[dict(x, read_only=x["name"] == "/dev/nvme0n1" or x["read_only"]) for x in f["disks"]]))["next"],
+                         "changed")
+
+    def test_a_group_that_pvs_couldnt_name(self):
+        """It will say that data on other disks may be lost too, where it couldn't be read which disks an LVM group is on."""
+        disks = world()
+        disks[1]["children"] = [part("/dev/nvme0n1p1", GB, "LVM2_member", None, "pv1")]
+        disks.append(disk("sdg", "M", "g", 32 * GB, "sata", part("/dev/sdg1", GB, "LVM2_member", None, "pv2")))
+        known = "  /dev/nvme0n1p1\tdata\tid-1\n  /dev/sdg1\tdata\tid-1\n"
+        lost = "Part of an LVM group that couldn't be read."
+        for pvs, shared, unknown in (((known, True), True, False), ((known, False), True, False), (("", False), False, True), (("", True), False, False),
+                                     (("  /dev/nvme0n1p1\t\t\n", False), False, True)):
+            flat = self.flat(self.word(*self.make(facts=self.facts(disks, pvs))))
+            self.assertEqual(("Part of a group with /dev/sdg." in flat, lost in flat), (shared, unknown), pvs)
 
     def test_a_group_and_what_cant_be_read(self):
         disks = world()
@@ -1481,6 +1681,23 @@ class Events(Base):
                              (json.dumps(error), 0), ([dict(start, format="other"), end], 4)):
             self.assertEqual(self.judge(events if not isinstance(events, dict) else json.dumps(events), code, "partition")["next"], "failed")
 
+    def test_the_warnings_of_a_step(self):
+        """It will give what bko-holt warned of, in a step that ended well too."""
+        e = self.real("app-rec-wiped/35-boot")
+        warn = [{"event": "warning", "stage": "boot", "n": 3, "source": "cmd", "text": t} for t in ("a\nb", "c", "c", "")]
+        d = self.judge(e[:-2] + warn + e[-2:], e[-1]["exit"], "boot")
+        self.assertEqual((d["next"], d["warnings"]), ("ok", ["a b", "c"]))
+        self.assertEqual(self.judge(e, e[-1]["exit"], "boot")["warnings"], [])
+
+    def test_the_start_entry_failed(self):
+        e = self.real("app-rec-wiped/35-boot")
+        for code, program, stage, want in (("efi_vars", "efibootmgr", "boot", True), ("efi_vars", None, "boot", True),
+                                           ("cmd_failed", "efibootmgr", "boot", True), ("cmd_failed", "grub-install", "boot", False),
+                                           ("efi_vars", None, "close", False), ("cmd_failed", None, "boot", False)):
+            bad = e[:9] + [{"event": "failed", "stage": stage, "code": code, "program": program, "text": "x"},
+                           {"event": "end", "exit": 1, "stopped": False}]
+            self.assertIs(self.judge(bad, 1, "boot")["entry_failed"], want, (code, program, stage))
+
     def test_a_step_that_failed(self):
         e = self.real("app-rec-wiped/35-boot")
         bad = e[:9] + [{"event": "failed", "stage": "boot", "code": "command_failed", "text": "grub-install failed"},
@@ -1505,11 +1722,67 @@ class TheEnd(Base):
         self.f, self.found = self.facts(), self.group()
         self.c = self.choice(facts=self.f)
 
-    def copied(self, d, code, check="check-good.json", there="yes", dmesg=""):
+    def copied(self, d, code, check="check-good.json", there="yes", dmesg="", more=()):
         t = {"format": "bko-mondo-guide", "schema": 1, "word": "there", "next": there}
         return self.word("copied", self.put(d), "--exit", code, "--check", self.put(fix(check) if isinstance(check, str) else check),
                          "--choice", self.put(self.c), "--found", self.put(self.found), "--there", self.put(t), "--dmesg", self.put(dmesg),
-                         "--since", "5")
+                         "--since", "5", *more)
+
+    def test_new_damage_that_looks_like_the_old(self):
+        """It will take new damage for a backup that can't be read, also where the check found the same kind at the same place."""
+        def lost(n, *paths):
+            d = fix(n)
+            d["incomplete"]["items"] = [{"code": "set_damaged", "path": None, "path_hex": None, "set": 7, "text": "t"}] + [
+                {"code": "after_damage", "path": p, "path_hex": None, "set": 7, "text": "t"} for p in paths]
+            return d
+        check = lost("check-damaged.json", "/a", None)
+        error = "[   10.0] I/O error, dev sdb, sector 1"
+        for paths, there, dmesg, more, want in (
+                (("/a", None), "yes", "", (), "not_all"), (("/a", None, None), "yes", "", (), "unread"), (("/a", "/b"), "yes", "", (), "unread"),
+                (("/a",), "yes", "", (), "not_all"), (("/a", None), "gone", "", (), "unread"), (("/a", None), "yes", error, (), "unread"),
+                (("/a", None), "yes", error, ("--go-on",), "not_all"), (("/a", None), "gone", error, ("--go-on",), "unread")):
+            d = self.copied(lost("unpack-damaged.json", *paths), 4, check, there, dmesg, more)
+            self.assertEqual(d["next"], want, (paths, there, dmesg, more))
+        # Without any damage each byte was read and is right.
+        good = fix("unpack-damaged.json")
+        good["incomplete"]["items"] = []
+        good["exit"] = 0
+        self.assertEqual(self.copied(good, 0, there="gone", dmesg=error)["next"], "ok")
+
+    def test_a_backup_that_cant_be_opened_any_more(self):
+        """It will give the advice about the cable where the backup can't be opened after the erase."""
+        def error(code):
+            return {"format": "bko-mondo-error", "schema": 1, "exit": 3, "code": code, "text": "why"}
+        line = "[   10.0] I/O error, dev sdb, sector 1"
+        for code in g.MEDIA_CODES:
+            d = self.copied(error(code), 3)
+            self.assertEqual((d["next"], d["cause"], d["reason"]), ("failed", "backup", "the backup (on /dev/sdb) can't be read any more: why"))
+        for out, code, there, dmesg, cause in ((error("other"), 3, "yes", "", "other"), (error("other"), 3, "gone", "", "backup"),
+                                               ("", 137, "yes", line, "backup"), ("", 137, "yes", "", "other"),
+                                               (error("no_room"), 3, "gone", "", "full"),
+                                               (dict(fix("unpack-damaged.json"), exit=1, stopped="/mnt/x: Input/output error"), 1, "gone", "", "target")):
+            self.assertEqual(self.copied(out, code, there=there, dmesg=dmesg)["cause"], cause, (code, there, dmesg))
+
+    def test_the_end_tells_of_warnings(self):
+        """It will show on the last screen what the boot step warned of."""
+        ok = {"format": "bko-mondo-guide", "schema": 1, "word": "copied", "next": "ok", "losses": [], "list": None}
+        self.assertNotIn("warning", self.text(self.finished(ok)))
+        p = self.put("one of them\n" + "x" * 300 + "\n")
+        d = self.finished(ok, "--warnings", p)
+        self.assertEqual(d["result"], "RESTORED")
+        self.assertIn("The step that makes the system start gave 2 warnings:\n  - one of them\n", self.text(d))
+        self.assertIn("They are in " + p, self.flat(d).replace(" ", "").replace("Theyarein", "They are in "))
+        d = self.finished(ok, "--warnings", self.put("a\nb\nc\nd\ne\n"))
+        self.assertIn("  - c\n  ... and 2 more: ", self.text(d))
+        self.assertNotIn("- d", self.text(d))
+
+    def test_the_end_without_a_start_entry(self):
+        ok = {"format": "bko-mondo-guide", "schema": 1, "word": "copied", "next": "ok", "losses": [], "list": None}
+        words = "No start entry was made in this computer's firmware."
+        self.assertNotIn(words, self.flat(self.finished(ok)))
+        self.assertIn(words, self.flat(self.finished(ok, "--no-entry")))
+        self.c = self.word(*self.pick("vda=/dev/nvme0n1,vda=fill", facts=self.f), "--no-entry")
+        self.assertIn(words, self.flat(self.finished(ok)))
 
     def test_the_real_copy_of_a_damaged_backup(self):
         """`check` and `unpack` name the same damage in the same way, but for the text."""
@@ -1633,6 +1906,16 @@ Enter: start it   l: save the logs   p: power off   m: menu""")
         d = self.word(*argv, "--stick", "/dev/sdd")
         self.assertEqual((d["next"], d["places"]), ("ask", ["/dev/sdd3", "/dev/sdc1", "/dev/sde1"]))
         self.assertEqual([self.do(d, k) for k in ("1", "3", "4", "5")], [["save", "/dev/sdd3"], ["save", "/dev/sde1"], ["stop", ""], 3])
+        # The search saw sdc.  Someone connected sde after it.
+        flat = self.flat(d)
+        self.assertEqual(flat.count("It wasn't searched for a Mondo backup."), 1)
+        self.assertLess(flat.index("3. sde1"), flat.index("It wasn't searched"))
+        s = scan(*three())
+        s["bad_isos"] = [{"device": "/dev/sdc1", "path": "/m.iso", "why": "x", "size_bytes": 5}]
+        d = self.word("places", "--facts", self.put(self.f), "--found", self.put(self.group(s)), "--stick", "/dev/sdd")
+        self.assertIn("serial S6X2). It can hold a Mondo backup that wasn't seen: /m.iso on sdc1 (it can't be opened).", self.flat(d))
+        # Before any search as well.
+        self.assertEqual(self.word("places", "--facts", self.put(self.f), "--stick", "/dev/sdd")["places"], ["/dev/sdd3", "/dev/sdc1", "/dev/sde1"])
         both = self.put(self.group(scan(*TWO_PLACES)))
         d = self.word("places", "--facts", self.put(self.f), "--found", both)
         # Without --stick it is one more USB disk; sdb and sdc hold media.

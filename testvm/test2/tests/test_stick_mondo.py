@@ -92,7 +92,7 @@ class Run:
             (t / d).mkdir(parents=True)
         os.chmod(t / "run", 0o700)
         self.raw, self.out, self.at, self.erased, self.status = b"", "", 0, [], None
-        self.said, self.erases = {}, []
+        self.said, self.auto, self.passed = {}, True, 0
         self.stick = "sdd"
         self.disks = mg.world()
         self.scan = mg.scan(*mg.three())
@@ -213,6 +213,16 @@ class Run:
             self.fd = None
         return True
 
+    # Two questions that say nothing by themselves: most tests have them answered with Enter.
+    NOTHING = re.compile(r"No damage was found\.(?:(?!\n> )[\s\S])*?Press Enter to go on, or type q to stop\.\r?\n> |"
+                         r"Enter: end   l: save the logs\r?\n> ")
+
+    def pass_by(self):
+        m = self.NOTHING.search(self.out, self.passed) if self.auto else None
+        if m:
+            self.passed = m.end()
+            self.type("\n")
+
     def expect(self, text, timeout=60, pattern=None):
         """Waits for TEXT after what was found last, whatever its line breaks are."""
         pattern = re.compile(pattern or r"\s+".join(re.escape(w) for w in text.split()))
@@ -226,6 +236,7 @@ class Run:
                 self.test.fail("%r didn't come.  The last of the screen:\n%s\nThe last of the log:\n%s" % (
                     text, self.out[self.at:][-3000:], self.log()[-3000:]))
             self.read(0.2)
+            self.pass_by()
 
     def send(self, text):
         self.prompt()
@@ -255,6 +266,7 @@ class Run:
         end = time.monotonic() + timeout
         while self.p.poll() is None:
             self.read(0.05)
+            self.pass_by()
             if time.monotonic() > end:
                 self.test.fail("it doesn't end:\n" + self.out[-3000:])
         self.status = self.p.returncode
@@ -311,6 +323,9 @@ class Run:
 
     def audit(self):
         t, calls = self.test, self.calls()
+        # Once a restore has failed, no screen of a second try says that nothing was erased.
+        tried = self.out.find("THE RESTORE DIDN'T FINISH")
+        t.assertNotRegex(self.out[tried:] if tried >= 0 else "", r"Nothing\s+(was|is)\s+(erased|changed)")
         for line in re.split(r"[\r\n]+", self.out):
             t.assertLessEqual(mg.g.width(line), 80, line)
             t.assertTrue(line.isprintable(), repr(line))
@@ -324,16 +339,20 @@ class Run:
                 t.assertEqual(stage, [], c)
                 plans[i], options = c, own
                 continue
-            # No other option than those of the last plan.
-            if options:
-                t.assertEqual(own, options)
+            # No other option than those of the last plan, but where the start entry failed and isn't wanted any more.
+            if options and own != options:
+                t.assertEqual((own, stage), (options + NO_ENTRY, ["--only"]))
+                t.assertIn(c[c.index("--only") + 1], ("boot", "close"))
             if c[c.index(stage[0]) + 1] == "close":
                 continue
-            # The word was typed after the last plan before it, and the hash is that plan's.
+            # The word was typed after the last plan before the erase, and the hash is that plan's.  The next step has the
+            # hash of a plan that was made after the erase.
             last = max(n for n in plans if n < i)
-            t.assertTrue([n for n in self.erased if last < n <= i], "written without the word ERASE: %s" % c)
+            erase = max(n for n, c in loads if n <= i and "partition" in c)
+            t.assertTrue([n for n in self.erased if max(n for n in plans if n < erase) < n <= erase], "written without the word ERASE: %s" % c)
             if "boot" not in c:
                 t.assertEqual(c[c.index("--expect-plan") + 1], "%064x" % (last + 1), c)
+                t.assertTrue(last > erase or i == erase, c)
         for i, c in enumerate(calls):
             if c[:2] == ["bko-mondo", "unpack"]:
                 t.assertTrue(self.erased and i >= self.erased[0])
@@ -342,6 +361,7 @@ class Run:
                 t.assertFalse([x for x in c if held in x or disk and disk["serial"] in x], c)
 
 
+NO_ENTRY = ["--no-nvram", "--removable"]
 START = ("Press Enter to go on", "")
 LAYOUT = (*START, "Is this the computer you want back?", "y", "Type accept to go on:", "accept")
 DISK = ("goes onto: 1-2", "2", "Choose 1-2:", "1")
@@ -389,10 +409,11 @@ class TheWholeWay(Base):
         self.assertEqual(sorted(steps, key=r.out.index), steps)
         for x in ("erase the disk", "make partitions and file systems", "copy the files", "make the system start", "close the disks"):
             self.assertRegex(r.out, r"\[done\]  %s +\d+ s" % x)
-        # The first plan is made before the long read, the second one after it.
-        words = [c[1] + " --commit" * ("--commit" in c) for c in r.calls() if c[0] in ("bko-mondo", "bko-holt")]
+        # The first plan is made before the long read, the second one after it, and the third one after the erase.
+        words = [" ".join([c[1], *(c[c.index(x) + 1] for x in ("--only", "--through") if x in c)]) for c in r.calls() if c[0] in ("bko-mondo", "bko-holt")]
         at = words.index("check")
-        self.assertEqual((words[at - 1], words[at + 1], words.count("load")), ("load", "load", 2))
+        self.assertEqual((words[at - 1], words[at + 1:at + 5], words.count("load")),
+                         ("load", ["load", "load partition", "load", "load mount"], 3))
         self.assertEqual(r.calls("bko-holt", "--only", "boot")[0].count("--expect-plan"), 0)
         first = r.calls("bko-holt", "--only", "partition")[0]
         self.assertEqual(first[2:], [str(r.w / "layout.json"), "--map", "vda=/dev/disk/by-id/wwn-50026B", "--only-disk",
@@ -455,13 +476,78 @@ class TheWholeWay(Base):
         self.assertNotIn("WARNING: the old computer started", r.out)
         self.assertEqual(r.calls("bko-stick-stacks")[0][1:], ["esp-unmounted", str(r.w / "plan.txt"), str(r.t / "target")])
 
+    UEFI = (*LAYOUT[:4], "Go on all the same?", "y", "Type accept", "accept", "goes onto", "2", "Leave the new room", "1")
+
+    def test_a_uefi_system_on_a_computer_that_was_started_with_bios(self):
+        """No start entry can be made then.  So it is restored without one, and says so before the erase and at the end."""
+        r = self.run_of(*self.UEFI, setup=lambda r: setattr(r, "layout", mg.fix("layout-ext4-uefi.json")))
+        r.go("This computer's firmware can't be written to now, so no start entry is made in it.", None, *ERASE,
+             "No start entry was made in this computer's firmware.", None, "Enter: start it", "m")
+        self.restored(r)
+        self.assertIn("If you go on, BackOtter can't make a start entry in this", r.out)
+        for c in r.calls("bko-holt", "--commit"):
+            self.assertLessEqual(set(NO_ENTRY), set(c))
+        self.assertEqual(r.calls("bko-holt", "partition")[0][3:-6], (r.w / "options-2").read_text().split("\n")[:-1])
+
+    def test_a_uefi_system_whose_start_entry_cant_be_made(self):
+        """The firmware refuses it only at the boot step: the person can go on without the entry."""
+        no = dict(exit=1, out=events(code=1, failed="boot", text="efibootmgr failed").replace('"cmd_failed"', '"efi_vars"'))
+
+        def setup(r):
+            r.layout = mg.fix("layout-ext4-uefi.json")
+            (r.t / "efi").mkdir()
+            r.says("boot", no, {})
+        r = self.run_of(*LAYOUT, "goes onto", "2", "Leave the new room", "1", *ERASE, "Do it without a start entry", "5", "You typed: 5", "4",
+                        "No start entry was made in this computer's firmware.", None, "Enter: start it", "m", setup=setup)
+        self.restored(r, writes=["partition", "mount", "unpack", "boot", "boot", "close"])
+        boots = [c[3:] for c in r.calls("bko-holt", "boot")]
+        self.assertEqual([[x for x in c if x in NO_ENTRY] for c in boots], [[], NO_ENTRY])
+        self.assertEqual([x for x in r.calls("bko-holt", "close")[0] if x in NO_ENTRY], NO_ENTRY)
+        # Not for another failure, and not for a system that starts with BIOS.
+        other = dict(exit=1, out=events(code=1, failed="boot"))
+        for layout, answer in (("layout-ext4-uefi.json", other), (None, no)):
+            def setup2(r, layout=layout, answer=answer):
+                if layout:
+                    r.layout = mg.fix(layout)
+                    (r.t / "efi").mkdir()
+                r.says("boot", answer)
+            r = self.run_of(*LAYOUT, "goes onto", "2", "1-2:", "1", *ERASE, "Choose 1-3:", "3", "p: power off", "m", setup=setup2)
+            self.assertEqual(r.wait(), 2)
+            self.assertNotIn("without a start entry", r.out)
+
+    def test_what_the_boot_step_warned_of(self):
+        """It is on the last screen and in the logs, and the restore is still a whole one."""
+        warned = events("boot").replace('{"event": "stage_done"', "".join(
+            json.dumps({"event": "warning", "stage": "boot", "n": 2, "source": "cmd", "text": x}) + "\n" for x in ("no room for a second kernel", "b")
+        ) + '{"event": "stage_done"')
+        r = self.run_of(*GOOD, *ERASE, "The step that makes the system start gave 2 warnings:", None, "- no room for a second kernel", None,
+                        "Enter: start it", "m", setup=lambda r: r.says("boot", dict(out=warned)))
+        self.restored(r)
+        self.assertEqual((r.w / "warnings.txt").read_text(), "no room for a second kernel\nb\n")
+        self.assertIn("warning: no room for a second kernel", r.log())
+
+    def test_the_checks_result_waits_for_enter(self):
+        """On 24 lines the question about the erase would push it off the screen."""
+        r = Run(self, rows=24)
+        r.auto = False
+        r.start()
+        for key in ("", "y", "accept", "2", "1"):
+            while r.expect("", pattern=r"-- Enter: the rest[^\n]*-- |(?<=\n)> ").out[:r.at].endswith("-- "):
+                r.type("\n")
+            r.type(key + "\n")
+        r.expect("No damage was found.").expect("Press Enter to go on, or type q to stop.").prompt()
+        time.sleep(1)
+        r.read(0)
+        self.assertNotIn("THIS DISK WILL BE ERASED", r.out)
+        self.stopped(r.type("q\n"))
+        self.assertNotIn("THIS DISK WILL BE ERASED", r.out)
+
     def test_uefi_whose_efi_partition_wouldnt_be_mounted(self):
         for answer in ((0, "nvme0n1p1\n"), (1, "")):
             def setup(r):
                 r.layout = mg.fix("layout-ext4-uefi.json")
                 r.says("stacks", answer)
-            r = self.run_of(*START, "want back?", "y", "Go on all the same?", "y", "Type accept", "accept", "goes onto", "2",
-                            "Leave the new room", "1", setup=setup)
+            r = self.run_of(*self.UEFI, setup=setup)
             self.stopped(r)
             self.assertEqual(r.calls("bko-mondo", "check"), [])
 
@@ -541,6 +627,23 @@ class NothingWithoutTheWord(Base):
         self.stopped(r.type("q\n"))
         self.assertNotIn("answer: ERASE", r.log())
 
+    def test_what_was_typed_ahead_is_no_answer(self):
+        """All answers in one go, before their questions are on the screen: only the first one counts."""
+        for ahead in ("1\nERASE\nERASE\n", "1\n\x04ERASE\n", "1\n\x04\x04\nERASE\n"):
+            r = self.run_of(*GOOD[:-2], "Choose 1-2:", None).prompt().type(ahead)
+            r.expect(ERASE[0]).prompt()
+            time.sleep(1)
+            r.read(0)
+            self.assertEqual(r.writes(), [])
+            self.stopped(r.type("q\n"))
+            self.assertNotIn("answer: ERASE", r.log())
+        r = self.run_of(rows=14).expect("-- Enter: the rest").type("\n" * 9)
+        r.expect("Press Enter to go on, or type q to stop.").prompt()
+        time.sleep(1)
+        r.read(0)
+        self.assertNotIn("Looking for Mondo backups", r.out)
+        self.stopped(r.type("q\n"))
+
     def test_the_command_looks_at_the_words_itself(self):
         """A guide that takes another word erases nothing: the command has the words too."""
         for name, steps in (("ERASE", GOOD), ("ACCEPT", LAYOUT[:4]), ("DAMAGED", GOOD)):
@@ -587,7 +690,8 @@ class Finding(Base):
         self.assertEqual(len(r.calls("bko-store", "scan")), 2)
 
     def test_what_cant_be_restored(self):
-        r = self.run_of(*START, "No Mondo backup was found", "?", "This version can't restore:", "q", setup=lambda r: r.says("scan", mg.scan()))
+        r = self.run_of(*START, "No Mondo backup was found", "?", "This version can't restore:", None, "-- Enter: back --", None,
+                        setup=lambda r: r.says("scan", mg.scan())).type("\n").go("No Mondo backup was found", "q")
         self.stopped(r)
 
     def test_a_missing_disc(self):
@@ -691,7 +795,8 @@ class TheOldComputer(Base):
         self.stopped(self.run_of(*LAYOUT, setup=lambda r: r.says("accept", error("hash", "the token is another one"))))
 
     def test_the_details_and_the_acceptance(self):
-        r = self.run_of(*LAYOUT[:4], "Type accept", "d", "The program's whole page.", "accept", "goes onto", "q")
+        r = self.run_of(*LAYOUT[:4], "Type accept", "d", "The program's whole page.", None, "-- Enter: back --", None)
+        r.type("\n").go("Type accept to go on:", "accept", "goes onto", "q")
         self.stopped(r)
         accept = r.calls("bko-mondo", "layout", "--accept")
         self.assertEqual(len(accept), 1)
@@ -740,6 +845,34 @@ class TheDisks(Base):
         r.send("accept").go("goes onto: 1-3", "q")
         self.stopped(r)
         self.assertEqual(len(r.calls("bko-store", "scan")), 2)
+
+    def test_the_stick_isnt_offered_also_if_it_isnt_on_usb(self):
+        def setup(r):
+            r.disks[4]["tran"] = "sata"
+        r = self.run_of(*LAYOUT, "Not offered:", None, "/dev/sdd (SanDisk Ultra, 57.3G, serial 4C53): the BackOtter stick", None,
+                        "goes onto: 1-2", "q", setup=setup)
+        self.stopped(r)
+
+    def test_a_disk_that_an_earlier_search_found_a_backup_on(self):
+        """It isn't offered, also if the next search doesn't see that backup any more."""
+        r = self.run_of(*START, "Which one?", "1", *LAYOUT[2:4], "Type accept", None, setup=lambda r: r.says(
+            "scan", mg.scan(*mg.three(), *mg.three(3, device="/dev/sda1", folder="/old")), mg.scan(*mg.three())))
+        r.disks.append(mg.disk("sdg", "NEW", "N1", 600 * GB, "sata"))
+        r.world()
+        r.send("accept").go("Not offered:", None, "/dev/sda (Samsung SSD 870, 465.8G, serial S5Y1): it holds a Mondo backup too", None,
+                            "goes onto: 1-2", "q")
+        self.stopped(r)
+        self.assertEqual(len(r.calls("bko-store", "scan")), 2)
+
+    def test_the_disks_that_are_left_alone_arent_looked_into(self):
+        """Which system is on a disk is only looked up for those that hold no backup, and not for the stick."""
+        def setup(r):
+            r.scan = mg.scan(*mg.three(), *mg.three(3, device="/dev/sdc1", folder="/old"))
+            r.disks[3]["children"][0]["fstype"] = "ext4"
+            r.disks[4]["children"].append(mg.part("/dev/sdd4", GB, "ext4", None, "dd-4"))
+        r = self.run_of(*START, "Which one?", "1", *LAYOUT[2:], "goes onto: 1-2", "q", setup=setup)
+        self.stopped(r)
+        self.assertEqual({c[-2] for c in r.calls("mount")}, {"/dev/sda2"})
 
     def test_the_old_computers_disk_is_connected(self):
         """It stops before the long read."""
@@ -809,7 +942,7 @@ class ReadingTheBackup(Base):
         self.stopped(r.expect("film.mkv").go("The files don't fit:", "2"))
 
     def test_a_larger_disk_wouldnt_help(self):
-        r = self.check(report("check", 7, room=room("no", None, "It has too few inodes."))).go("It has too few inodes.", "")
+        r = self.check(report("check", 7, room=room("no", None, "It has too few inodes."))).go("A larger disk doesn't help", "")
         self.stopped(r)
         self.assertNotIn(["bko-store", "release", "--mondo"], r.calls())
 
@@ -818,6 +951,11 @@ class ReadingTheBackup(Base):
         self.stopped(self.check(d).go("It can't be said beforehand", "3"))
         self.stopped(self.check(d).go("It can't be said beforehand", "1", "goes onto", "q"))
         self.restored(self.check(d).go("It can't be said beforehand", "2", *ERASE, "Enter: start it", "m"))
+
+    def test_the_question_about_the_room_is_asked_for_each_disk(self):
+        r = self.check(report("check", 7, room=room("unsure"))).go("It can't be said beforehand", "2", ERASE[0], "b", *DISK,
+                                                                  "It can't be said beforehand", "3")
+        self.stopped(r)
 
     def test_it_cant_be_said_and_is_damaged(self):
         """Both are asked."""
@@ -841,6 +979,27 @@ class ReadingTheBackup(Base):
         r = self.check(dict(exit=4, out=bad, then={"dmesg": self.LOG}))
         self.stopped(r.go("couldn't be read everywhere", "2", "Type damaged", "damaged", ERASE[0], "q"))
         self.stopped(self.check(dict(exit=4, out=bad, then={"dmesg": self.LOG})).go("couldn't be read everywhere", "3"))
+
+    def test_read_errors_of_a_second_read(self):
+        """"Go on with what could be read" was said of the first one only."""
+        r = self.check(dict(exit=4, out=report("check", 4, [item("data_damaged")]), then={"dmesg": self.LOG}))
+        r.go("couldn't be read everywhere", "2", "Type damaged", "damaged", ERASE[0], None)
+        r.set("gone", "its disk isn't there")
+        r.send("ERASE").expect("The backup can't be read any more")
+        (r.t / "state/gone").unlink()
+        self.stopped(r.go(*DISK, "couldn't be read everywhere", "3"))
+        self.assertEqual(len(r.calls("bko-mondo", "check")), 2)
+
+    def test_what_wasnt_searched_is_on_the_erase_screen(self):
+        def setup(r):
+            nvme = {"name": "/dev/nvme0n1", "type": "disk", "model": "KINGSTON NV2", "serial": "50026B", "size_bytes": 1000204886016, "tran": "nvme"}
+            r.disks[1]["children"] = [mg.part("/dev/nvme0n1p1", GB, "ext4", None, "n1")]
+            r.scan["disks"].append(nvme)
+            r.scan["looked_at"].append(dict(r.scan["looked_at"][1], device="/dev/nvme0n1p1", disks=["/dev/nvme0n1"]))
+            r.scan["bad_isos"] = [{"device": "/dev/nvme0n1p1", "path": "/old/m-1.iso", "why": "wrong fs type", "size_bytes": 5}]
+        doubt = "It can hold a Mondo backup that wasn't seen: /old/m-1.iso on nvme0n1p1"
+        r = self.run_of(*LAYOUT, doubt, None, *DISK, "THIS DISK WILL BE ERASED", None, doubt, None, "Type ERASE to go on:", "q", setup=setup)
+        self.stopped(r)
 
     def test_the_backup_was_pulled(self):
         """There is no going on with it.  After Enter it is searched for again, and read again."""
@@ -872,6 +1031,37 @@ class WhileTheQuestionWasOpen(Base):
         r.send("ERASE").expect(say)
         r.go("goes onto", "q")
         return self.stopped(r)
+
+    def test_it_was_changed_during_the_read(self):
+        """Hours can pass between the choice and the question.  A disk without a serial number, taken for the chosen one, was
+        never searched for a backup: so there is a new search, and no question about the erase."""
+        def setup(r, **over):
+            r.disks[1].update(serial=None)
+            r.says("check", dict(out=report("check"), then={"disks": r.disks[:1] + [dict(r.disks[1], **over)] + r.disks[2:]}))
+        r = self.run_of(*GOOD, "The disk isn't the one that you chose any more. Nothing was erased.", None, "its model changed", None,
+                        "goes onto", None, setup=lambda r: setup(r, model="KINGSTON NV3"))
+        self.assertNotIn(ERASE[0], r.out)
+        # What was read before was read from other mounts, if not from another disk: so it is read again.
+        self.stopped(r.go("1-2, or q to stop", "2", *DISK[2:], ERASE[0], "q"))
+        self.assertEqual((len(r.calls("bko-store", "scan")), len(r.calls("bko-mondo", "check"))), (2, 2))
+        r = self.run_of(*GOOD, *ERASE, "Enter: start it", "m", setup=setup)
+        self.assertIn("vda=/dev/nvme0n1", self.restored(r).calls("bko-holt", "partition")[0])
+
+    def test_the_backup_is_read_again_after_a_new_search(self):
+        r = self.asked()
+        r.set("gone", "its disk isn't there")
+        r.send("ERASE").expect("The backup can't be read any more")
+        (r.t / "state/gone").unlink()
+        self.stopped(r.go(*DISK, ERASE[0], "q"))
+        self.assertEqual(len(r.calls("bko-mondo", "check")), 2)
+
+    def test_the_backups_disk_doesnt_answer(self):
+        """A read that never ends counts as gone."""
+        r = self.asked(numbers={"LOOK_TIME": 1})
+        r.set("hangs", "1")
+        r.send("ERASE").expect("The backup can't be read any more: it can't be read. Nothing was erased.")
+        (r.t / "state/hangs").unlink()
+        self.stopped(r.go("goes onto", "q"))
 
     def test_two_disks_changed_places(self):
         r = self.asked()
@@ -987,8 +1177,21 @@ class AfterTheWord(Base):
         self.restored(r, writes=["partition", "mount", "close", *ALL])
         self.assertEqual(len(r.calls("bko-mondo", "check")), 1)
         hashes = [c[c.index("--expect-plan") + 1] for c in r.calls("bko-holt", "--expect-plan")]
-        self.assertEqual((hashes[0], hashes[2]), (hashes[1], hashes[3]))
-        self.assertNotEqual(hashes[0], hashes[2])
+        self.assertEqual((len(hashes), len(set(hashes))), (4, 4))
+
+    def test_something_held_the_disk_before_the_erase(self):
+        """bko-holt lets go of it, and its plan is another one then: the next step goes by a new plan."""
+        r = self.run_of(*GOOD, *ERASE, "Enter: start it", "m", setup=lambda r: r.set("holder", ["md127"]))
+        self.restored(r)
+
+    def test_the_plan_after_the_erase(self):
+        """Nothing more is written if it isn't for the same disk, or if it has a problem."""
+        busy = dict(exit=4, out={"problems": [{"code": "in_use", "text": "it is mounted", "disks": ["sda"]}]})
+        for setup, why in ((lambda r: r.says("plan", {}, {}, busy), "bko-holt can't go on after the erase: it is mounted"),
+                           (lambda r: r.says("partition", dict(then={"disks": r.disks[:1] + [dict(r.disks[1], model="other")] + r.disks[2:]})),
+                            "the disk isn't the one that was erased any more")):
+            r = self.run_of(*GOOD, *ERASE, self.FAILED, None, "It stopped at: make partitions and file systems", None, why, "m", setup=setup)
+            self.ends(r, ["partition"])
 
     def test_run_it_again_then_stop(self):
         """A disk was erased by then, so this is no "nothing was changed"."""
@@ -1002,6 +1205,12 @@ class AfterTheWord(Base):
                         *DISK, ERASE[0], "q", more=lambda r: None)
         self.ends(r, ["partition", "mount", "close"])
         self.assertEqual(len(r.calls("bko-mondo", "check")), 2)
+        self.assertIn("Nothing more is erased until you type ERASE.", r.out)
+        # Errors in the second read: the screen about the cable is one of a second try too.
+        bad = dict(exit=4, out=report("check", 4, [item("data_damaged")]), then={"dmesg": log})
+        r = self.failed("mount", dict(exit=1, out=events(code=1, failed="format"), then={"dmesg": log}), "Enter: run it again", "",
+                        *DISK, "couldn't be read everywhere", "3", more=lambda r: r.says("check", report("check"), bad))
+        self.ends(r, ["partition", "mount", "close"])
         r = self.failed("unpack", report("unpack", 4, [item("set_damaged")]), "Enter: run it again", "", *DISK, ERASE[0], "q")
         self.ends(r, ["partition", "mount", "unpack", "close"])
         self.assertEqual(len(r.calls("bko-mondo", "check")), 2)
@@ -1012,9 +1221,33 @@ class AfterTheWord(Base):
                         "This has happened 2 times now", "", "You typed:", "r", "goes onto", "q")
         self.ends(r, ["partition", "mount", "close"] * 2)
 
+    def test_another_failure_isnt_the_same_one(self):
+        r = self.failed("mount", [dict(exit=1, out=events(code=1, failed="format", text=x)) for x in ("no room", "no program")],
+                        "Enter: run it again", "", *DISK, *ERASE, self.FAILED, None, "Why: no program", None, "Enter: run it again", "m")
+        self.ends(r, ["partition", "mount", "close"] * 2)
+        self.assertNotIn("This has happened", r.out)
+
     def test_power_off(self):
         r = self.failed("mount", dict(exit=1, out=events(code=1, failed="format")), "p: power off", "p")
         self.assertEqual((r.wait(), r.ended()), (2, ["poweroff"]))
+        # Also where the files were still mounted for `g`.
+        r = self.failed("unpack", report("unpack", 4, [item("set_damaged")]), "p: power off", "p")
+        self.assertEqual((r.wait(), r.ended()), (2, ["poweroff"]))
+        self.assertEqual(r.writes(), ["partition", "mount", "unpack", "close"])
+
+    def test_the_disks_errors_at_the_first_and_the_last_step(self):
+        log = "[  150.000000] I/O error, dev nvme0n1, sector 5 op 0x1:(WRITE)\n"
+        r = self.failed("partition", dict(exit=1, out=events(code=1, failed="partition"), then={"dmesg": log}))
+        self.ends(r.expect(mg.g.ADVICE["target"][:40]).send("m"), ["partition"])
+        r = self.run_of(*GOOD, *ERASE, "Choose 1-3:", "3", self.FAILED, None, mg.g.ADVICE["target"][:40], "m",
+                        setup=lambda r: r.says("boot", dict(exit=1, out=events(code=1, failed="boot"), then={"dmesg": log})))
+        self.ends(r, ["partition", "mount", "unpack", "boot", "close"])
+
+    def test_all_is_on_the_disk_before_the_last_screen(self):
+        r = self.run_of(*GOOD, *ERASE, "Enter: start it", None)
+        close = max(i for i, c in enumerate(r.calls()) if "close" in c)
+        self.assertTrue([x for x in (r.t / "syncs").read_text().split() if int(x) > close])
+        self.restored(r.send("m"))
 
     def test_the_boot_step_again(self):
         """It is asked before anything is closed."""
@@ -1105,6 +1338,30 @@ class SignalsAfterTheWord(Base):
         self.assertIsNone(r.p.poll())
         r.set("go", "1")
         self.restored(r.go("Enter: start it", "m"))
+
+    def test_ctrl_c_doesnt_reach_the_programs(self):
+        """bko-holt would end at it, half-way, whatever this command does with it."""
+        for stage in ("partition", "mount", "boot", "close"):
+            r = self.run_of(*GOOD, *ERASE, setup=lambda r: r.says(stage, dict(sleep=60)))
+            end = time.monotonic() + 40
+            while stage not in r.writes() and time.monotonic() < end:
+                r.read(0.1)
+            time.sleep(0.5)
+            r.type("\x03")
+            r.type("\x03")
+            time.sleep(1)
+            r.set("go", "1")
+            self.restored(r.go("Enter: start it", "m"))
+
+    def test_ctrl_c_at_a_question_of_the_second_try(self):
+        """It ends the command then, and says what was erased."""
+        r = self.run_of(*GOOD, *ERASE, "Enter: run it again", "", "goes onto", None,
+                        setup=lambda r: r.says("mount", dict(exit=1, out=events(code=1, failed="format"))))
+        r.prompt().type("\x03")
+        self.assertEqual(r.wait(), 2)
+        self.assertEqual((r.writes(), r.result()[0]), (["partition", "mount", "close"], "FAILED"))
+        self.assertIn("This was erased, and won't start as it is: /dev/nvme0n1", r.out)
+        self.assertNotIn("Enter: end", r.out)
 
     def test_the_terminal_goes_away(self):
         """The restore goes on to its end, the log is whole, and nothing restarts by itself."""
@@ -1207,6 +1464,42 @@ class SavingTheLogs(Base):
                         "BackOtter runs from this stick, so leave it in.", "m", setup=lambda r: r.set("ram", False))
         self.restored(r)
 
+    def test_after_an_end_before_the_erase(self):
+        """Where it ends for a reason of its own, and not because it was told to."""
+        def ended(*steps, code=1, setup):
+            r = Run(self)
+            r.auto = False
+            setup(r)
+            r.start().go(*steps, "Enter: end l: save the logs", "x", "Press Enter to end", "l", "Save the logs to:", "1", "You can take it out now.",
+                         None, "Enter: end l: save the logs", "")
+            self.assertEqual(r.wait(), code)
+            self.assertLessEqual({"run.log", "RESULT"}, self.tar(r))
+            return r
+        self.assertEqual(ended(*START, setup=lambda r: r.says("scan", (1, ""))).writes(), [])
+        r = ended(*START, "want back?", "y", "Type accept", "accept", "goes onto", "2", "Choose 1-2:", "1", "because of tool_missing", None,
+                  setup=lambda r: r.says("plan", dict(exit=4, out={"problems": [{"code": "tool_missing", "text": "because of tool_missing", "disks": []}]})))
+        self.assertEqual((r.writes(), r.result()[0]), ([], "STOPPED"))
+        # In a second try, also after q.
+        r = ended(*START, "want back?", "y", "Type accept", "accept", *DISK, "Press Enter to go on, or type q to stop.", "", *ERASE,
+                  "Enter: run it again", "", "goes onto", "q", code=2,
+                  setup=lambda r: r.says("mount", dict(exit=1, out=events(code=1, failed="format"))))
+        self.assertEqual(r.result()[0], "FAILED")
+        for how in ("q\n", "\x03", "\x04"):
+            r = self.run_of(*START, "want back?", None).prompt().type(how)
+            self.stopped(r)
+            self.assertNotIn("Enter: end", r.out)
+
+    def test_the_disk_for_the_logs_gives_errors(self):
+        """It won't say that they are saved."""
+        for fault in ("no-sync", "no-umount"):
+            r = self.run_of(*GOOD, *ERASE, "Enter: start it", None)
+            r.set(fault, True)
+            r.send("l").go("Save the logs to:", "1", "The logs weren't saved: they couldn't be written to /dev/sdd3.", "m")
+            self.restored(r)
+            self.assertNotIn("Saved:", r.out)
+            if fault == "no-sync":
+                self.assertEqual(list((r.t / "run/stick-mondo/save").iterdir()), [])
+
     def test_it_cant_be_saved(self):
         r = self.run_of(*GOOD, *ERASE, "Enter: start it", "l", "Save the logs to:", "4", "Enter: start it", None)
         r.set("no-mount", True)
@@ -1272,7 +1565,7 @@ class TheStart(Base):
         """Each "will" and "won't" of docs/bko-stick-mondo.md names a test, and each one that it names is there."""
         here = Path(__file__).resolve().parent
         text = (here.parents[2] / "docs/bko-stick-mondo.md").read_text()
-        tests = {n: (here / ("test_%s.py" % n)).read_text() for n in ("stick_mondo", "mondo_guide", "console_launcher")}
+        tests = {n: (here / ("test_%s.py" % n)).read_text() for n in ("stick_mondo", "mondo_guide", "console_launcher", "store_scan_mondo")}
         part = text[text.index("## What it will do"):text.index("## What it can't restore")]
         rows = [x for x in part.splitlines() if x.startswith("| ") and x != "| | Tests |"]
         self.assertGreater(len(rows), 30)
@@ -1402,7 +1695,7 @@ class Guided(Base):
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, "", ""))
         rows = [x.split("\t") for x in (out / "steps.tsv").read_text().splitlines()]
         self.assertEqual([x[0] for x in rows], ["accept", "search", "layout", "draft-check", "draft-check", "accept", "plan", "room", "plan",
-                                                "partition", "mount", "unpack", "boot", "close"])
+                                                "partition", "plan", "mount", "unpack", "boot", "close"])
         self.assertTrue(all(len(x) == 3 and x[2].isdigit() for x in rows))
         self.assertEqual((out / "plan.out").read_text().strip(), "# the plan")
         self.assertIn("stage_done", (out / "boot.out").read_text())

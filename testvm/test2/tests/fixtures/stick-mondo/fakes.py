@@ -5,6 +5,7 @@ of them touches anything outside the test's folder."""
 import json
 import os
 import re
+import signal
 import sys
 import time
 
@@ -17,7 +18,7 @@ def state(what, default=None):
             text = f.read()
     except FileNotFoundError:
         return default
-    return json.loads(text) if what not in ("dmesg", "stick", "gone") else text
+    return json.loads(text) if what not in ("dmesg", "stick", "gone", "hangs") else text
 
 
 def write(path, text, mode="w"):
@@ -134,6 +135,8 @@ def small():
         end(0)
     if name == "umount":
         call()
+        if state("no-umount") and args[-1].endswith("/save"):
+            end(32, "umount: target is busy\n")
         left = [m for m in mounted() if m and m != args[-1]]
         write("mounted", "".join(m + "\n" for m in left))
         if os.path.exists(args[-1] + "/etc/os-release"):
@@ -141,7 +144,12 @@ def small():
         end(0)
     if name == "dmesg":
         end(0, state("dmesg"))
-    if name in ("pvs", "sync"):
+    if name == "sync":
+        # After how many calls.  (No call of its own: finish's comes when all is done.)
+        p = os.path.join(T, "calls")
+        write("syncs", "%d\n" % (len(open(p).readlines()) if os.path.exists(p) else 0), "a")
+        end(1 if state("no-sync") and "-f" in args else 0)
+    if name == "pvs":
         end(0)
     # systemctl: nothing may ever get here.
     call()
@@ -161,6 +169,8 @@ def store():
 def there():
     # What the real one says is in test_mondo_guide.py.
     why = state("gone")
+    while state("hangs"):
+        time.sleep(0.1)
     end(0, {"format": "bko-mondo-guide", "schema": 1, "word": "there", "next": "gone" if why else "yes", "why": why})
 
 
@@ -201,13 +211,32 @@ def mondo():
 # ---- bko-holt
 
 def holt():
+    """Like the real one, which the command must not take for simpler than it is: under --json it ends at a Ctrl-C, also
+    when it was started where SIGINT is ignored; its plan, and so the hash, has what holds a disk in it; and the boot stage
+    of a UEFI system fails where the firmware can't be written to."""
     n = call()
+    efi = os.path.isdir(os.path.join(T, "efi"))
     if args[0] == "--version":
         end(0, "bko-holt 0\n")
     if not os.path.exists(args[1]):
         end(2, {"format": "bko-holt-error", "schema": 1, "exit": 2, "code": "usage", "text": "no layout"})
     if "--commit" in args:
         stage = value("--only" if "--only" in args else "--through")
+        start = {"event": "start", "format": "bko-holt-events", "schema": 1}
+        signal.signal(signal.SIGINT, lambda *_: end(1, "".join(json.dumps(x) + "\n" for x in (
+            start, {"event": "stage", "stage": stage}, {"event": "stopping", "signal": "SIGINT"}, {"event": "end", "exit": 1, "stopped": True}))))
+        made = state("plan-made", {})
+        if "--expect-plan" in args and (value("--expect-plan"), state("holder")) != (made.get("hash"), made.get("holder")):
+            end(4, "".join(json.dumps(x) + "\n" for x in (
+                start, {"event": "problems", "problems": [{"code": "plan_changed", "text": "the plan has changed"}]},
+                {"event": "end", "exit": 4, "stopped": False})))
+        if stage == "partition" and state("holder"):
+            write("state/holder", "null")
+        if stage == "boot" and state("layout")["layout"]["firmware"]["mode"] == "uefi" and not efi and "--no-nvram" not in args:
+            end(1, "".join(json.dumps(x) + "\n" for x in (
+                start, {"event": "stage", "stage": stage},
+                {"event": "failed", "stage": stage, "code": "efi_vars", "program": "efibootmgr", "text": "efibootmgr failed"},
+                {"event": "end", "exit": 1, "stopped": False})))
         if stage == "close":
             for f in os.listdir(os.path.join(T, "holt")):
                 if f != "log":
@@ -217,7 +246,7 @@ def holt():
         os.makedirs(os.path.join(T, "holt/log"), exist_ok=True)
         write("holt/log/load.log", stage + "\n", "a")
         stages = ["format", "mount"] if stage == "mount" else [stage]
-        lines = [{"event": "start", "format": "bko-holt-events", "schema": 1}]
+        lines = [start]
         for s in stages:
             lines += [{"event": "stage", "stage": s}, {"event": "stage_done", "stage": s}]
         lines.append({"event": "end", "exit": 0, "stopped": False})
@@ -227,7 +256,9 @@ def holt():
     doc["disks"], doc["erase"] = [], every("--erase")
     for m in every("--map"):
         old, _, link = m.partition("=")
-        node = "/dev/" + os.path.basename(os.readlink(os.path.join(T, "by-id", os.path.basename(link))))
+        node = link
+        if link.startswith("/dev/disk/by-id/"):
+            node = "/dev/" + os.path.basename(os.readlink(os.path.join(T, "by-id", os.path.basename(link))))
         d = disks[node]
         r = json.loads(json.dumps(row))
         r["source"].update(name=old, size_bytes=next(x["size_bytes"] for x in layout["layout"]["storage"]["disks"] if x["name"] == old))
@@ -235,6 +266,8 @@ def holt():
         doc["disks"].append(r)
     # Each plan has another hash, so that it shows which one is used.
     doc.update(ok=True, exit=0, problems=[], plan_sha256="%064x" % (n + 1), text="# the plan\n")
+    doc["here"].update(efivars=efi, boot_mode="uefi" if efi else "bios")
+    write("state/plan-made", json.dumps({"hash": doc["plan_sha256"], "holder": state("holder")}))
     code, out = said("plan", (0, doc))
     if isinstance(out, dict) and out.get("problems") and "disks" not in out:
         out = dict(doc, ok=False, exit=code, problems=out["problems"])

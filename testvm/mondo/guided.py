@@ -125,6 +125,9 @@ def erases_only(text, serial):
 def answer(text, a):
     """What a person types at this screen; None: the word ERASE is asked for."""
     line = on_one_line(text)
+    # It ended, and offers to save the logs, which are in the machine's RAM for as long as it runs.
+    if line.endswith("Enter: end l: save the logs >"):
+        raise Stop("it ended before the question about the erase: " + said(text))
     if re.search(r"Type ERASE to go on:\n+> $", text):
         return None
     for words, key in (("Press Enter to go on, or type q to stop.", ""), ("Is this the computer you want back? [y/N]", "y"),

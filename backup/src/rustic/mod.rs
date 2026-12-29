@@ -35,7 +35,7 @@ use crate::program::Program;
 use exec::{Call, Ran};
 use local::{Drive, LocalDrive, PackRead};
 use redact::Redactor;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1011,7 +1011,7 @@ impl Rustic {
 
     /// `tag` ID (a whole ID): the snapshot as it is after the change,
     /// under its new ID (a tag change saves it anew; found by the ID it
-    /// was first saved with, `parse::retagged`).  The change made already
+    /// was first saved with, `parse::retagged`). The change made already
     /// by a call that a signal ended before it said so: as that left it.
     ///
     /// # Errors
@@ -1019,35 +1019,35 @@ impl Rustic {
     /// rustic-bko's, or the snapshot can't be found after, or doesn't
     /// show the change.
     pub fn tag(&self, id: &str, change: &TagChange) -> Result<Snapshot, Failed> {
-        let args = argv::tag(id, change);
-        let before = self.snapshots()?;
-        let shows = |s: &Snapshot| match change {
-            TagChange::Add(t) => t.iter().all(|t| s.has_tag(t)),
-            TagChange::Remove(t) => !t.iter().any(|t| s.has_tag(t)),
+        // autorewritten
+        let refused = |why: String| Failed::refused("tag", why);
+        let shows_it = |s: &Snapshot| match change {
+            TagChange::Add(tags) => tags.iter().all(|t| s.has_tag(t)),
+            TagChange::Remove(tags) => !tags.iter().any(|t| s.has_tag(t)),
         };
+
+        let before = self.snapshots()?;
         let Some(was) = before.iter().find(|s| s.id == id) else {
+            // Saved anew already, by a call cut short.
             return before
                 .iter()
-                .find(|s| s.original.as_deref() == Some(id) && shows(s))
+                .find(|s| s.original.as_deref() == Some(id) && shows_it(s))
                 .cloned()
-                .ok_or_else(|| Failed::refused("tag", format!("no snapshot {id}")));
+                .ok_or_else(|| refused(format!("no snapshot {id}")));
         };
-        let first = was.first_id();
-        self.ok("tag", args, MIB)?;
+        self.ok("tag", argv::tag(id, change), MIB)?;
         let after = self.snapshots()?;
         let now = parse::retagged(&before, &after, id).ok_or_else(|| {
-            Failed::refused(
-                "tag",
-                format!(
-                    "snapshot {id} (first saved as {first}) can't be found after its tag change"
-                ),
-            )
+            refused(format!(
+                "snapshot {id} (first saved as {}) can't be found after its tag change",
+                was.first_id()
+            ))
         })?;
-        if !shows(now) {
-            return Err(Failed::refused(
-                "tag",
-                format!("snapshot {} doesn't show the tag change", now.id),
-            ));
+        if !shows_it(now) {
+            return Err(refused(format!(
+                "snapshot {} doesn't show the tag change",
+                now.id
+            )));
         }
         Ok(now.clone())
     }
@@ -1071,7 +1071,7 @@ impl Rustic {
     }
 
     /// `bko-backup prune`'s prune (`argv::prune_least`), and what it said
-    /// it frees (DRY: would free).  Stopped or failed at any point, it has
+    /// it frees (DRY: would free). Stopped or failed at any point, it has
     /// deleted nothing a snapshot uses, and an index still names it all.
     ///
     /// # Errors
@@ -1099,14 +1099,15 @@ impl Rustic {
     /// rustic-bko's (more than MAX bytes included), but a path that isn't
     /// in the snapshot (`NotInTree`).
     pub fn dump(&self, id: &str, path: &str, max: u64) -> Result<Dumped, Failed> {
-        let ran = self.run("dump", argv::dump(id, path), false, max, None)?;
+        // autorewritten
+        let mut ran = self.run("dump", argv::dump(id, path), false, max, None)?;
         match ran.end {
             End::Exit(0) => Ok(Dumped::Bytes(ran.stdout)),
             End::Exit(1) if parse::says_not_in_tree(&ran.stderr) => Ok(Dumped::NotInTree),
             _ => {
-                let mut out = ran.stdout;
-                out.fill(0);
-                Err(Failed::of("dump", &Ran { stdout: out, ..ran }))
+                // What came of the file is wiped, not only freed.
+                ran.stdout.fill(0);
+                Err(Failed::of("dump", &ran))
             }
         }
     }
@@ -1121,15 +1122,7 @@ impl Rustic {
     /// output must fail, never give a shorter list: step 14 would read
     /// fewer packs).
     pub fn list_packs(&self) -> Result<Vec<String>, Failed> {
-        let ran = self.ok(
-            "list packs",
-            Ok(vec!["list".into(), "packs".into()]),
-            256 * MIB,
-        )?;
-        parse::pack_ids(&String::from_utf8_lossy(&ran.stdout)).map_err(|why| Failed {
-            said: why,
-            ..Failed::of("list packs", &ran)
-        })
+        self.list("packs", parse::pack_ids)
     }
 
     /// `list indexpacks`: the whole ID of every pack the index names,
@@ -1146,39 +1139,41 @@ impl Rustic {
 
     /// `list_index_packs`, EVERY pack or only the tree packs.
     fn index_packs(&self, every: bool) -> Result<Vec<String>, Failed> {
-        let ran = self.ok(
-            "list indexpacks",
-            Ok(vec!["list".into(), "indexpacks".into()]),
-            256 * MIB,
-        )?;
-        let out = String::from_utf8_lossy(&ran.stdout);
-        let ids = if every {
-            parse::index_pack_ids(&out)
+        if every {
+            self.list("indexpacks", parse::index_pack_ids)
         } else {
-            parse::index_tree_pack_ids(&out)
-        };
-        ids.map_err(|why| Failed {
-            said: why,
-            ..Failed::of("list indexpacks", &ran)
+            self.list("indexpacks", parse::index_tree_pack_ids)
+        }
+    }
+
+    /// `list KIND`: the IDs that `IDS_IN` finds in its output.
+    fn list(
+        &self,
+        kind: &str,
+        ids_in: impl Fn(&str) -> Result<Vec<String>, String>,
+    ) -> Result<Vec<String>, Failed> {
+        // autorewritten
+        let what = format!("list {kind}");
+        let ran = self.ok(&what, Ok(vec!["list".into(), kind.into()]), 256 * MIB)?;
+        ids_in(&String::from_utf8_lossy(&ran.stdout)).map_err(|said| Failed {
+            said,
+            ..Failed::of(&what, &ran)
         })
     }
 
     /// The whole IDs of every pack the backend or the index has (`list
-    /// packs`, then `list indexpacks`), each once: where a damaged pack a
-    /// check names by its first 8 hex digits is found.
+    /// packs`, then `list indexpacks`), one that both have once: where a
+    /// damaged pack a check names by its first 8 hex digits is found.
     ///
     /// # Errors
     ///
     /// Either list's.
     pub fn known_packs(&self) -> Result<Vec<String>, Failed> {
-        let mut all = self.list_packs()?;
-        let mut seen: std::collections::HashSet<String> = all.iter().cloned().collect();
-        for p in self.list_index_packs()? {
-            if seen.insert(p.clone()) {
-                all.push(p);
-            }
-        }
-        Ok(all)
+        let mut packs = self.list_packs()?;
+        let indexed = self.list_index_packs()?;
+        let there: HashSet<String> = packs.iter().cloned().collect();
+        packs.extend(indexed.into_iter().filter(|id| !there.contains(id)));
+        Ok(packs)
     }
 
     /// `repair index`: the index made to match the packs there (open
@@ -1189,12 +1184,8 @@ impl Rustic {
     ///
     /// rustic-bko's.
     pub fn repair_index(&self) -> Result<(), Failed> {
-        self.ok(
-            "repair index",
-            Ok(vec!["repair".into(), "index".into()]),
-            MIB,
-        )
-        .map(drop)
+        let args = vec!["repair".into(), "index".into()];
+        self.ok("repair index", Ok(args), MIB).map(drop)
     }
 }
 
@@ -1205,6 +1196,7 @@ mod tests {
     use std::rc::Rc;
 
     fn driver(t: &bko_holt::testutil::TempDir, repo: Repo) -> Rustic {
+        // autoreviewed: original kept
         let work = t.path().join("run");
         Rustic::new(
             "/usr/local/lib/backotter/rustic-bko",
@@ -1218,6 +1210,7 @@ mod tests {
 
     #[test]
     fn profile_made_empty_and_private() {
+        // autoreviewed: original kept
         use std::os::unix::fs::PermissionsExt;
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
         let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
@@ -1236,6 +1229,7 @@ mod tests {
     /// it is taken away.
     #[test]
     fn whose_files_are_read() {
+        // autoreviewed: original kept
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
         let mut r = driver(&t, Repo::rest("rest:http://nas/r").unwrap());
         let cached = |r: &Rustic, c: &str| {
@@ -1253,6 +1247,7 @@ mod tests {
 
     #[test]
     fn repository_by_environment() {
+        // autoreviewed: original kept
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
         let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
         let env = r.env(true);
@@ -1274,6 +1269,7 @@ mod tests {
 
     #[test]
     fn rest_login_from_its_file() {
+        // autoreviewed: original kept
         use std::os::unix::fs::PermissionsExt;
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
         let dir = t.path().join("state");
@@ -1309,6 +1305,7 @@ mod tests {
 
     #[test]
     fn refused_before_running() {
+        // autoreviewed: original kept
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
         let r = driver(&t, Repo::local("/mnt/t/repo").unwrap());
         let f = r.forget(&[]).unwrap_err();
@@ -1347,6 +1344,7 @@ mod tests {
     /// check with CHECK (standard error; both exit 1).  It notes its calls
     /// in `calls`, and the packs named in `named`.
     fn as_rustic(t: &bko_holt::testutil::TempDir, check: &str, by_name: &str) -> Rustic {
+        // autoreviewed: original kept
         let d = t.path();
         let w = |n: &str, s: &str| std::fs::write(d.join(n), s).unwrap();
         w("check", &format!("{check}{FOUND}"));
@@ -1409,6 +1407,7 @@ mod tests {
     /// damaged only while the drive answers, before that read and after it.
     #[test]
     fn a_doubtful_pack_judged() {
+        // autoreviewed: original kept
         let unread = format!("[ERROR] error reading pack {} : the backend\n", &DATA[..8]);
         let missing = format!(
             "[ERROR] pack {} mark: no mark is referenced by the index with size 9 but not present!\n",
@@ -1474,6 +1473,7 @@ mod tests {
     /// packs are read by name, or all of them for a whole read.
     #[test]
     fn packs_read_by_name_when_the_trees_cannot_be() {
+        // autoreviewed: original kept
         let t = bko_holt::testutil::TempDir::new("bkob-byname");
         let trees = "[ERROR] error checking trees : the backend\nMessage:\nreading failed\n";
         let unread = format!("[ERROR] error reading pack {} : the backend\n", &TREE[..8]);
@@ -1532,6 +1532,7 @@ mod tests {
     /// already, by a call stopped before it said so, is found.
     #[test]
     fn calls_after_a_stop() {
+        // autoreviewed: original kept
         static STOP: AtomicBool = AtomicBool::new(true);
         let (first, now) = ("a".repeat(64), "b".repeat(64));
         let t = bko_holt::testutil::TempDir::new("bkob-rustic");
@@ -1572,6 +1573,7 @@ echo '[{{"time":"2026-12-16T03:01:04Z","tree":"e1","paths":["/"],"hostname":"h",
 
     #[test]
     fn failed_said() {
+        // autoreviewed: original kept
         let ran = Ran {
             end: End::Exit(1),
             stdout: vec![],

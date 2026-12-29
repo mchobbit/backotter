@@ -304,8 +304,8 @@ class Media(Base):
         self.one({"empty.iso": b"", "old/half.iso": b"cut", "good.iso": medium()})
         doc = self.scan()
         why = "wrong fs type, bad option, bad superblock"
-        self.assertEqual(doc["bad_isos"], [{"device": "/dev/sdb1", "path": "/empty.iso", "why": why},
-                                           {"device": "/dev/sdb1", "path": "/old/half.iso", "why": why}])
+        self.assertEqual(doc["bad_isos"], [{"device": "/dev/sdb1", "path": "/empty.iso", "why": why, "size_bytes": 0},
+                                           {"device": "/dev/sdb1", "path": "/old/half.iso", "why": why, "size_bytes": 3}])
         self.assertEqual(self.names(doc), [("/", "good.iso")])
         self.assertEqual([a[2] for a in self.w.calls if a[-2].endswith("half.iso")], ["iso9660", "udf"])
 
@@ -441,7 +441,7 @@ class Media(Base):
 class Reading(Base):
     def test_the_options_of_every_file_system(self):
         want = {"ext2": "ro,loop", "ext3": "ro,noload,loop", "ext4": "ro,noload,loop", "xfs": "ro,norecovery,loop",
-                "f2fs": "ro,norecovery,loop", "btrfs": "ro,rescue=nologreplay", "exfat": "ro", "iso9660": "ro", "udf": "ro",
+                "f2fs": "ro,norecovery,loop", "btrfs": "ro,rescue=nologreplay,subvolid=5", "exfat": "ro", "iso9660": "ro", "udf": "ro",
                 "vfat": "ro,utf8", "ntfs": "ro,loop", "ntfs3": "ro,loop"}
         self.assertEqual(store.MONDO_OPTS, want)
         names = sorted(want)
@@ -495,6 +495,42 @@ class Reading(Base):
             self.w.fill(self.t / n, {n + ".iso": medium()})
             self.w.mounted("/dev/sdb1", self.t / n, root, majmin="0:44")
         self.assertEqual(self.names(self.scan()), [("/", "all.iso")])
+
+    def test_all_of_a_btrfs_is_searched_when_one_subvolume_is_mounted(self):
+        """It will search the whole of a btrfs of which only one subvolume is mounted, and leave that mount as it is."""
+        self.one({"@home/a.iso": medium(), "@backups/m.iso": medium()}, "btrfs", uuid="b")
+        self.w.fill(self.t / "home", {"a.iso": medium()})
+        self.w.mounted("/dev/sdb1", self.t / "home", "/@home", majmin="0:44")
+        doc = self.scan()
+        self.assertEqual(self.names(doc), [("/@backups", "m.iso"), ("/@home", "a.iso")])
+        self.assertEqual((doc["not_looked_at"], doc["looked_at"][0]["how"]), ([], "mount"))
+        self.assertIn(["mount", "-t", "btrfs", "-o", "ro,subvolid=5" + SAFE, "/dev/sdb1", self.base + "/fs/sdb1"], self.w.calls)
+        self.release()
+        self.assertEqual([(m["at"], m["root"]) for m in self.w.mounts], [(str(self.t / "home"), "/@home")])
+
+    def test_a_part_of_a_file_system_is_said_to_be_one(self):
+        """It will say so where only the mounted part of a file system could be searched."""
+        for fs in ("btrfs", "ext4"):
+            with self.subTest(fs):
+                self.w.tops, self.w.mounts = [], []
+                self.one({"m.iso": medium()}, fs, uuid="b") if fs == "btrfs" else self.w.tops.append(disk("/dev/sdb", part("/dev/sdb1", fs)))
+                shutil.rmtree(self.t / "home", True)
+                self.w.fill(self.t / "home", {"a.iso": medium(), "bad/x": b""})
+                self.w.mounted("/dev/sdb1", self.t / "home", "/@home", majmin="0:44")
+                self.w.fail["/dev/sdb1"] = "device is busy"
+                real = os.scandir
+
+                def scandir(p):
+                    if str(p).endswith("/bad"):
+                        raise OSError(5, "Input/output error")
+                    return real(p)
+                with mock.patch.object(store.os, "scandir", scandir):
+                    doc = self.scan()
+                self.assertEqual((self.names(doc), doc["looked_at"][0]["how"]), ([("/", "a.iso")], "bind"))
+                self.assertEqual([(x["device"], x["code"], x["disks"], x["why"]) for x in doc["not_looked_at"]],
+                                 [("/dev/sdb1", "partial", ["/dev/sdb"], "only the part of it that is mounted (/@home) was searched"),
+                                  ("/dev/sdb1", "read_failed", ["/dev/sdb"], "/bad can't be read: Input/output error")])
+                self.release()
 
     def test_a_mount_that_another_one_hides(self):
         self.one({"never": b"read"})
@@ -670,7 +706,8 @@ class Disks(Base):
         with mock.patch.object(store, "mondo_medium", says):
             doc = self.scan()
         self.assertEqual(doc["bad_isos"], [{"device": "/dev/sdb1", "path": "/m.iso",
-                                            "why": "archives/THIS-CD-NUMBER can't be read: Input/output error"}])
+                                            "why": "archives/THIS-CD-NUMBER can't be read: Input/output error",
+                                            "size_bytes": os.lstat(self.t / "content/0/m.iso").st_size}])
         self.assertEqual(self.w.ours(), [])
 
 

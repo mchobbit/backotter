@@ -1328,6 +1328,9 @@ MONDO_KINDS = KINDS | {"rom"}
 MONDO_OPTS = dict(
     RO_OPTS,
     iso9660="ro", udf="ro",
+    # The top of the file system with every subvolume below it, not the subvolume that is set to
+    # be shown first: the search has to see all of it.
+    btrfs=RO_OPTS["btrfs"] + ",subvolid=5",
     # DECISION(mondo-fat-utf8): the search for Mondo backups mounts FAT with utf8, so that names in
     # any script can be opened. Alternative: the kernel's default, which shows them as question
     # marks. Default, not asked.
@@ -1573,7 +1576,8 @@ def not_opened(n, tree, k):
 
 def bound(names, mnt, base):
     """Show at MNT, read-only, a mount that someone has of one of the devices
-    NAMES.  None: there is no such mount; else "" or why it couldn't be."""
+    NAMES.  (None: there is no such mount; else "" or why it couldn't be; the
+    part of the file system that it shows, "/" being all of it)."""
     table = mount_table()
     at = [m for m in table if os.path.realpath(m["source"]) in names
           and not (m["target"] + "/").startswith((SCAN_ROOT + "/", base + "/"))]
@@ -1596,9 +1600,17 @@ def bound(names, mnt, base):
         elif "ro" not in now[0]["opts"]:
             why = "its mount couldn't be shown read-only"
         else:
-            return ""
+            return "", m["root"]
         told(["umount", mnt])
-    return why
+    return why, "/"
+
+
+def btrfs_top(k, mnt):
+    """Show the whole of the btrfs on K at MNT, in place of the part of it that
+    bound() shows there; whether it does.  It is mounted already, so its log
+    isn't an issue, and the kernel takes no option about it here."""
+    told(["umount", mnt])
+    return told(["mount", "-t", "btrfs", "-o", "ro,subvolid=5" + SAFE, k, mnt])[0] == 0
 
 
 def new_dir(path):
@@ -1702,7 +1714,13 @@ def search_mondo(base, exclude):
         mnt = new_dir(os.path.join(new_dir(os.path.join(base, "fs")), os.path.basename(k)))
         names = {x for y in same for x in (y, os.path.realpath(y), os.path.realpath(tree.nodes[y].get("name") or y))}
         names |= set().union(*(loops.get(x, set()) for x in names))
-        why, how = bound(names, mnt, base), "bind"
+        (why, root), how = bound(names, mnt, base), "bind"
+        if why == "" and root != "/" and fs == "btrfs":
+            # Somebody has mounted one subvolume, or some, and not all of it.
+            if btrfs_top(k, mnt):
+                root, how = "/", "mount"
+            else:
+                why, root = bound(names, mnt, base)
         if why is None:
             how = "mount"
             rc, text = told(["mount", "-t", fs, "-o", MONDO_OPTS[fs] + SAFE, k, mnt])
@@ -1717,10 +1735,12 @@ def search_mondo(base, exclude):
             d = os.path.join(SYS_BTRFS, u, "devices")
             same |= {"/dev/" + x for x in (os.listdir(d) if os.path.isdir(d) else [])} & set(tree.nodes)
         disks = tree.disks(*same)
+        if root != "/":
+            pass_over(k, disks, "partial", "only the part of it that is mounted (%s) was searched" % clean(root, 200))
         found, isos = [], 0
         for what, path, more in mondo_look(mnt, set(mountinfo_targets())):
             if what == "bad":
-                if not any(p["device"] == k for p in passed):
+                if not any((p["device"], p["code"]) == (k, "read_failed") for p in passed):
                     pass_over(k, disks, "read_failed", "%s can't be read: %s" % (clean(path, 200), more))
                 continue
             m = {"kind": "folder", "device": k, "fstype": fs, "label": n.get("label") or None, "disks": disks,
@@ -1742,7 +1762,7 @@ def search_mondo(base, exclude):
                 at = next(a for a in (os.path.join(base, "iso", str(i)) for i in itertools.count()) if a not in there)
                 says, why = open_iso(mnt + path, at)
                 if why:
-                    bad.append({"device": k, "path": path, "why": why})
+                    bad.append({"device": k, "path": path, "why": why, "size_bytes": more.st_size})
                 if not says:
                     continue
                 loop = [x["source"] for x in mount_table() if x["target"] == at][-1:]

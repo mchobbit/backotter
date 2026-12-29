@@ -1,53 +1,51 @@
-//! What load's restore stage clears away in each btrfs snapshot it makes of a
-//! base, before the archiver's exact restore fills it (load/snapshots.rs).
+//! Readies each btrfs snapshot that load's restore stage makes of a base for
+//! the archiver's exact restore into it (load/snapshots.rs).
 //!
 //! A shared snapshot comes back as a writable snapshot of its base (the
-//! subvolume it was a snapshot of on the source, restored by then), made
-//! exact from the backup by `rustic-bko restore --exact`, which removes
-//! what the backup's snapshot hasn't got and rewrites what differs.  An
-//! entry of the base's that is immutable or append-only (chattr +i, +a)
-//! refuses that: Linux lets no one unlink, rename or rewrite an immutable
-//! file, nor remove anything from an immutable or append-only directory.
-//! rustic-bko takes those flags off only where the backup's node for the
-//! entry says it had them, so what the snapshot hasn't got at all keeps
-//! them, and the restore fails, "Operation not permitted": `BackShot2`'s
-//! btrfs-1 content on anduinos2, planted in /srv after the deployment
-//! snapshot of @root was taken, so in the base and not in the snapshot.
+//! subvolume it was a snapshot of on the source, restored by then), which
+//! `rustic-bko restore --exact` then makes exact from the backup: it removes
+//! what the backup's snapshot hasn't got and rewrites what differs.  Three
+//! things that the base brings along would make it fail or come out wrong, so
+//! `clear_tree` takes them out of DIR, the new snapshot, first.
 //!
-//! This takes `FS_IMMUTABLE_FL` and `FS_APPEND_FL` off each regular file and
-//! directory in DIR (DIR too) that has either, and changes nothing else: an
-//! entry with neither isn't written to (its change time stays, and its
-//! inode, which the base's shares).  The exact restore then puts back each
-//! entry's flags as the backup's node has them: with a flag off, the
-//! entry's metadata no longer matches its node's, so the restore sets it,
-//! the flags last (rustic-bko's late flags pass), and what the snapshot
-//! hasn't got is removed.  The snapshot ends with the source's flags,
-//! exactly; the base keeps its own (this changes DIR alone).
+//! **Immutable and append-only entries** (chattr +i, +a).  Linux lets no one
+//! unlink, rename or rewrite an immutable file, nor remove anything from an
+//! immutable or append-only directory.  rustic-bko takes those flags off only
+//! where the backup's node for the entry says it had them, so what the snapshot
+//! hasn't got at all keeps them, and the restore fails, "Operation not
+//! permitted": `BackShot2`'s btrfs-1 content on anduinos2, planted in /srv
+//! after the deployment snapshot of @root was taken, so in the base and not in
+//! the snapshot.  So `FS_IMMUTABLE_FL` and `FS_APPEND_FL` go off each regular
+//! file and directory that has either, DIR included.  An entry with neither
+//! isn't written to: it keeps its change time, and its inode stays shared with
+//! the base's.  The snapshot still ends with exactly the source's flags: an
+//! entry whose flag went off no longer matches its node's metadata, so the
+//! restore sets that again, the flags last (rustic-bko's late flags pass).  The
+//! base keeps its own flags, as only DIR is changed.
 //!
-//! It also removes the empty directories that btrfs leaves in a snapshot
-//! where the base has a subvolume nested (inode 2, `Flags::is_stub`).
-//! Nothing can be made in one, and its mode, owner and times can't be set:
-//! where the backup has a directory with files there, as the source's
-//! snapshot was taken before the subvolume was made (systemd's
-//! /var/lib/machines), the restore fails, "Permission denied", and where it
-//! has an empty one with mode 0700, that comes back 0755.  With the directory
-//! gone, the restore makes a real one.
+//! **The empty directories that btrfs shows** in a snapshot where the base has
+//! a subvolume nested (inode 2, `Flags::is_stub`).  Nothing can be made in
+//! one, and its mode, owner and times can't be set.  Where the source's
+//! snapshot was taken before that subvolume was made (systemd's
+//! /var/lib/machines), the backup may have a directory with files there, and
+//! the restore fails, "Permission denied", or an empty one with mode 0700,
+//! which comes back 0755.  So they are removed, and the restore makes real
+//! ones.
 //!
-//! And it takes the sticky bit off each directory that others may write in
-//! (/tmp, /var/tmp).  In one, Linux refuses even root an open with `O_CREAT`
-//! of another user's file (`fs.protected_regular`, which systemd sets to 1 and
-//! Debian and Ubuntu to 2), and rustic-bko opens a file so to rewrite it: a
-//! user's file there that has changed since the snapshot failed it at every
-//! try, "Permission denied".  The exact restore puts each directory's mode
-//! back, after its files.
+//! **The sticky bit of a directory that its group or others may write in**
+//! (/tmp, /var/tmp).  There Linux refuses even root an open with `O_CREAT` of
+//! another user's file (`fs.protected_regular`, which systemd sets to 1, Debian
+//! and Ubuntu to 2), and that is how rustic-bko opens a file to rewrite it: a
+//! user's file that had changed since the snapshot failed at every try,
+//! "Permission denied".  So the bit goes off; the restore puts each directory's
+//! mode back after its files.
 //!
 //! Each entry is opened by its name in its directory's descriptor, through
-//! /proc/self/fd, so a tree deeper than `PATH_MAX` is walked whole; symlinks
-//! aren't followed and special files aren't opened.  Each entry changed is
-//! named (`Walked::report`; bytes outside printable ASCII as \xNN).  A file
-//! system that keeps no inode flags (the ioctl's ENOTTY, EOPNOTSUPP,
-//! EINVAL) has none to clear.  Anything else that fails is an error, once the
-//! rest is done.  Linux only (btrfs).
+//! /proc/self/fd, so a tree deeper than `PATH_MAX` is walked whole.  What is
+//! listed as a symlink or a special file is left alone, unopened.  Each entry
+//! changed is named (`Walked::report`).  A file system that keeps no inode
+//! flags has none to clear; anything else that fails is an error, listed once
+//! the rest is done.  Linux only (btrfs).
 
 use std::fs::{File, FileType, Metadata};
 use std::io;
@@ -60,37 +58,34 @@ use std::path::{Path, PathBuf};
 pub const IMMUTABLE: u32 = 0x10;
 /// `FS_APPEND_FL`.
 pub const APPEND: u32 = 0x20;
-/// The inode flags that refuse a restore's removing, replacing or
-/// rewriting an entry.
+/// The inode flags that stop a restore from removing, replacing or rewriting
+/// an entry.
 pub const RESTRICTING: u32 = IMMUTABLE | APPEND;
 
-/// PATH (from DIR) as printed: printable ASCII as it is but for `\`, the
-/// rest as \xNN; DIR itself is ".".
+/// REL, a path from DIR, as printed: printable ASCII as it is, any other byte
+/// and `\` as \xNN; DIR itself (empty) as ".".
 pub fn show(rel: &[u8]) -> String {
+    // autorewritten
     if rel.is_empty() {
         return ".".into();
     }
-    let mut s = String::with_capacity(rel.len());
-    for &b in rel {
-        if (0x20..0x7f).contains(&b) && b != b'\\' {
-            s.push(char::from(b));
-        } else {
-            s.push_str(&format!("\\x{b:02x}"));
-        }
-    }
-    s
+    rel.iter()
+        .map(|&b| match b {
+            b' '..=b'~' if b != b'\\' => char::from(b).to_string(),
+            _ => format!("\\x{b:02x}"),
+        })
+        .collect()
 }
 
-/// The flags FLAGS names, as chattr's letters.
+/// Those of FLAGS that restrict, as chattr's letters.
 pub fn letters(flags: u32) -> String {
-    let mut v = Vec::new();
-    if flags & IMMUTABLE != 0 {
-        v.push("i");
+    match flags & RESTRICTING {
+        IMMUTABLE => "i",
+        APPEND => "a",
+        RESTRICTING => "i a",
+        _ => "",
     }
-    if flags & APPEND != 0 {
-        v.push("a");
-    }
-    v.join(" ")
+    .into()
 }
 
 /// What a walk did: the entries it looked at, those it cleared (each's

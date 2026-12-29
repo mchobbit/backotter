@@ -304,12 +304,88 @@ pub struct Status {
     /// The last ones, or why their folders can't be read.
     pub runs: Result<Vec<RunResult>, String>,
     pub running: Option<Running>,
+    /// What the repository says, or why it can't be opened.
     pub backups: Result<Backups, Stop>,
+    /// Whether it is marked damaged, so that runs stop (`damaged`).
     pub damaged_mark: bool,
+    /// Each stick written, and whether it is behind (`sticks_behind`).
     pub sticks: Vec<(state::StickWrite, bool)>,
     pub next_run: Option<String>,
     /// The thin LVs read live until setup (state's `lvm-live`).
     pub lvm_live: Vec<state::HeldLv>,
+}
+
+/// Gathers the status over H.
+///
+/// # Errors
+///
+/// Not root (exit 3), not set up or a wrong state (exit 2).
+pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
+    // autorewritten
+    h.start(Start::Status, &mut |_| {})?;
+    let paths = h.paths().clone();
+    let st = state::load(&paths.state)?;
+    let (runs, running) = last_runs(&paths.logs, &|| h.lock_holder());
+    // A repository that can't be opened stops nothing: the rest is told.
+    let backups = ask_repository(h, &st);
+    let newest = backups.as_ref().ok().and_then(|b| b.checked.as_ref());
+    let sequence = newest.and_then(|(_, _, sequence)| *sequence);
+    let sticks = sticks_behind(&st, sequence);
+    let damaged_mark = damaged(&st.dir, &st.config.repository_id);
+    Ok(Status {
+        install_id: st.install_id.to_string(),
+        repository_id: st.config.repository_id,
+        runs,
+        running,
+        backups,
+        damaged_mark,
+        sticks,
+        next_run: h.next_run(),
+        lvm_live: st.lvm_live,
+    })
+}
+
+/// Opens the repository over H, only to look, and asks what it has.
+fn ask_repository(h: &mut dyn SetupHost, st: &State) -> Result<Backups, Stop> {
+    // autorewritten
+    let programs = h.open_bundle(&mut |_| {})?;
+    // The machine's folder, which status has no use for: only looking never
+    // fills it.
+    let mut machine = None;
+    let opened = run::open_repository(
+        h.host(),
+        st,
+        &programs,
+        run::Opening::Look,
+        &mut machine,
+        None,
+        &mut |_| {},
+    )?;
+    let id_time = |s: &Snapshot| (s.id.clone(), s.time.clone());
+    let (checked, unchecked, damaged_tagged) = sort_out(&opened.snaps);
+    Ok(Backups {
+        repository: shown(
+            &st.config.target,
+            st.install_id.as_str(),
+            &opened.r.repo().shown(),
+        ),
+        snapshots: decide::each_once(&opened.snaps).len(),
+        checked: checked.map(|s| (s.id.clone(), s.time.clone(), sequence_in(&opened, &s.id))),
+        missing: checked.map_or(0, files_missing),
+        complete: newest_checked(&opened.snaps, |s| files_missing(s) == 0).map(id_time),
+        unchecked: unchecked.into_iter().map(id_time).collect(),
+        damaged_tagged,
+    })
+}
+
+/// The sequence in snapshot ID's system.json; None when that can't be read.
+fn sequence_in(opened: &run::Opened, id: &str) -> Option<u64> {
+    let max = bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX;
+    let Ok(Dumped::Bytes(bytes)) = opened.r.dump(id, run::SYSTEM_JSON_AT, max) else {
+        return None;
+    };
+    let system = json::parse(std::str::from_utf8(&bytes).ok()?).ok()?;
+    crate::system::sequence_of(&system)
 }
 
 /// Whether the damage the state in DIR records stops the runs into the
@@ -319,76 +395,25 @@ fn damaged(dir: &Path, repository_id: &str) -> bool {
     !matches!(run::owed::damage(dir, repository_id), Ok(None))
 }
 
-/// Gathers the status over H.
+/// `bko-backup status` on this machine.
 ///
 /// # Errors
 ///
-/// Not root (exit 3), not set up or a wrong state (exit 2).
-pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
-    h.start(Start::Status, &mut |_| {})?;
-    let paths = h.paths().clone();
-    let st = state::load(&paths.state)?;
-    let (runs, running) = last_runs(&paths.logs, &|| h.lock_holder());
-    let mut machine = None;
-    let look = run::Opening::Look;
-    let backups = h
-        .open_bundle(&mut |_| {})
-        .and_then(|p| {
-            run::open_repository(h.host(), &st, &p, look, &mut machine, None, &mut |_| {})
-        })
-        .map(|o| {
-            let (checked, unchecked, damaged_tagged) = sort_out(&o.snaps);
-            let missing = checked.map_or(0, files_missing);
-            let checked = checked.map(|s| {
-                let seq = match o.r.dump(
-                    &s.id,
-                    run::SYSTEM_JSON_AT,
-                    bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
-                ) {
-                    Ok(Dumped::Bytes(b)) => String::from_utf8(b)
-                        .ok()
-                        .and_then(|t| bko_holt::json::parse(&t).ok())
-                        .as_ref()
-                        .and_then(crate::system::sequence_of),
-                    _ => None,
-                };
-                (s.id.clone(), s.time.clone(), seq)
-            });
-            Backups {
-                repository: shown(
-                    &st.config.target,
-                    st.install_id.as_str(),
-                    &o.r.repo().shown(),
-                ),
-                snapshots: decide::each_once(&o.snaps).len(),
-                checked,
-                missing,
-                complete: newest_checked(&o.snaps, |s| files_missing(s) == 0)
-                    .map(|s| (s.id.clone(), s.time.clone())),
-                unchecked: unchecked
-                    .iter()
-                    .map(|s| (s.id.clone(), s.time.clone()))
-                    .collect(),
-                damaged_tagged,
-            }
-        });
-    let damaged_mark = damaged(&st.dir, &st.config.repository_id);
-    let seq = backups
-        .as_ref()
-        .ok()
-        .and_then(|b| b.checked.as_ref())
-        .and_then(|c| c.2);
-    Ok(Status {
-        install_id: st.install_id.to_string(),
-        repository_id: st.config.repository_id.clone(),
-        runs,
-        running,
-        backups,
-        damaged_mark,
-        sticks: sticks_behind(&st, seq),
-        next_run: h.next_run(),
-        lvm_live: st.lvm_live.clone(),
-    })
+/// As `gather`; off Linux, refused.
+pub fn on_this_machine() -> Result<Status, Stop> {
+    // autoreviewed: original kept
+    #[cfg(target_os = "linux")]
+    {
+        gather(&mut run::live::System::default())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(Stop::new(
+            crate::exit::Exit::Refused,
+            "not_linux",
+            "tells of a running Linux system's backups only",
+        ))
+    }
 }
 
 /// S as lines for a person.
@@ -630,27 +655,6 @@ pub fn doc(s: &Status) -> Value {
         .set("lvm_live", Value::Arr(lvm_live))
         .set("next_run", opt(&s.next_run))
         .build()
-}
-
-/// `bko-backup status` on this machine.
-///
-/// # Errors
-///
-/// As `gather`; off Linux, refused.
-pub fn on_this_machine() -> Result<Status, Stop> {
-    #[cfg(target_os = "linux")]
-    {
-        let mut h = run::live::System::default();
-        gather(&mut h)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err(Stop::new(
-            crate::exit::Exit::Refused,
-            "not_linux",
-            "tells of a running Linux system's backups only",
-        ))
-    }
 }
 
 #[cfg(test)]

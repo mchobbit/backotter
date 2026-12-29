@@ -380,6 +380,9 @@ fn stack_kind(device: &Value) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::parse;
+    use crate::load::Stage;
+    use crate::load::commands::{Built, tests::built_from};
     use crate::testutil::Tree;
 
     /// The end of the init mkinitrd 6.0.93 wrote on pclinuxos-bios.
@@ -389,21 +392,150 @@ mod tests {
     const BUILTIN: &str = "kernel/fs/ext4/ext4.ko\nkernel/drivers/nvme/host/nvme-core.ko\nkernel/drivers/nvme/host/nvme.ko\n";
     const DEP: &str = "kernel/fs/xfs/xfs.ko.gz:\nkernel/fs/f2fs/f2fs.ko.gz: kernel/lib/lz4/lz4_compress.ko.gz\nkernel/drivers/block/virtio_blk.ko.gz: kernel/drivers/virtio/virtio.ko.gz\nkernel/drivers/scsi/megaraid/megaraid_sas.ko.gz:\n";
 
+    /// The pclinuxos corpus machine (/ on vda3, two kernels), each value at
+    /// a PATH ("storage/fstab") replaced by a JSON text.
+    fn pclinuxos_with(edits: &[(&str, &str)]) -> Built {
+        // autorewritten
+        let src = include_str!("../../tests/corpus/pclinuxos/src.json");
+        let mut layout = parse(src).unwrap();
+        for (path, json) in edits {
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            let parent: Vec<&str> = parent.split('/').collect();
+            layout
+                .at_mut(&parent)
+                .unwrap()
+                .put(key, parse(json).unwrap());
+        }
+        built_from(&layout.compact(), &[])
+    }
+
+    /// The boot stage's commands that make an image: their words.
+    fn image_commands(b: &Built) -> Vec<Vec<&str>> {
+        // autorewritten
+        let makes_one = |c: &&Cmd| {
+            c.argv
+                .iter()
+                .any(|a| [MKINITRD_ONE, DRACUT_ONE_IMAGE].contains(&a.as_str()))
+        };
+        b.stage(Stage::Boot)
+            .iter()
+            .filter(makes_one)
+            .map(|c| c.argv.iter().map(String::as_str).collect())
+            .collect()
+    }
+
+    /// Those of LINES that start with TOOL.
+    fn of<'a>(tool: &str, lines: &'a [String]) -> Vec<&'a str> {
+        lines
+            .iter()
+            .map(String::as_str)
+            .filter(|l| l.starts_with(tool))
+            .collect()
+    }
+
     #[test]
     fn nash_mounts_the_type_it_is_given() {
-        assert_eq!(
-            root_type_verdict(INIT, "xfs"),
-            Ok("its init mounts / as xfs (mkrootdev -t)".into())
-        );
+        // autorewritten
+        let is_xfs = || Ok("its init mounts / as xfs (mkrootdev -t)".into());
+        let no_line =
+            || Err("its init has no mkrootdev line, so it wouldn't know / is xfs".to_string());
+        assert_eq!(root_type_verdict(INIT, "xfs"), is_xfs());
         assert_eq!(
             root_type_verdict(INIT, "ext4"),
             Err("its init mounts / as xfs (mkrootdev -t), not ext4".into())
         );
-        assert!(
-            root_type_verdict("#!/bin/nash\nmkrootdev UUID=x\n", "ext4")
-                .unwrap_err()
-                .contains("no mkrootdev line")
+        for (init, want) in [
+            // No -t, nothing after it, another word, no line at all.
+            ("#!/bin/nash\nmkrootdev UUID=x\n", no_line()),
+            ("mkrootdev UUID=x -t\n", no_line()),
+            ("mkrootdev -txfs UUID=x\n", no_line()),
+            ("", no_line()),
+            // An indented line, and one that only starts like it.
+            ("if x\n\t mkrootdev -o ro -t xfs UUID=x\n", is_xfs()),
+            ("mkrootdevs -t ext4 x\nmkrootdev -t xfs x\n", is_xfs()),
+            ("echo mkrootdev -t ext4 x\nmkrootdev -t xfs x\n", is_xfs()),
+            // The first line counts, and its first -t.
+            (
+                "mkrootdev -t xfs -t ext4 x\nmkrootdev -t ext4 x\n",
+                is_xfs(),
+            ),
+            ("mkrootdev UUID=x\nmkrootdev -t xfs x\n", no_line()),
+        ] {
+            assert_eq!(root_type_verdict(init, "xfs"), want, "{init:?}");
+        }
+    }
+
+    /// Which images are made again, and the reason each other one stays:
+    /// the kernel's name comes first, then its modules, then who made it.
+    #[test]
+    fn the_kernels_whose_image_is_made_again() {
+        // autorewritten
+        let images = r#"[
+            {"kernel": "nash", "made_by": "nash"},
+            {"kernel": "dracut", "made_by": "dracut"},
+            {"kernel": "unread", "made_by": null},
+            {"kernel": "other", "made_by": "x"},
+            {"made_by": "nash"},
+            {"kernel": "6.1+a~b_c-d", "made_by": "nash"},
+            {"kernel": "bare", "made_by": "nash"},
+            {"kernel": "gone", "made_by": "x"},
+            {"kernel": "a b", "made_by": "nash"},
+            {"kernel": "../x", "made_by": "x"},
+            {"kernel": "", "made_by": null}]"#;
+        let installed = r#"[
+            {"version": "nash", "modules_installed": true},
+            {"version": "dracut", "modules_installed": true},
+            {"version": "unread", "modules_installed": false},
+            {"version": "unread", "modules_installed": true},
+            {"version": "other", "modules_installed": true},
+            {"version": "6.1+a~b_c-d", "modules_installed": true},
+            {"version": "bare", "modules_installed": false},
+            {"version": "a b", "modules_installed": true}]"#;
+        let kernels_of = |generator: &str| {
+            let layout = format!(
+                r#"{{"boot": {{"initramfs": {{"generator": {generator}, "mkinitrd_rh": {{"images": {images}}}}}, "kernels": {{"installed": {installed}}}}}}}"#
+            );
+            kernels(&parse(&layout).unwrap())
+        };
+        let kept = |by_maker: &[(&str, &'static str)]| -> Vec<(String, &'static str)> {
+            let always = [
+                ("bare", "has no modules in /lib/modules"),
+                ("gone", "has no modules in /lib/modules"),
+                ("a b", "isn't a kernel version's name"),
+                ("../x", "isn't a kernel version's name"),
+                ("", "isn't a kernel version's name"),
+            ];
+            by_maker
+                .iter()
+                .chain(&always)
+                .map(|(k, why)| (k.to_string(), *why))
+                .collect()
+        };
+
+        // Any generator but dracut's is taken for mkinitrd.
+        for generator in [r#""mkinitrd-rh""#, "null"] {
+            let (made, left) = kernels_of(generator);
+            assert_eq!(made, ["nash", "unread", "6.1+a~b_c-d"]);
+            assert_eq!(
+                left,
+                kept(&[
+                    ("dracut", "has an image dracut made"),
+                    ("other", "has an image mkinitrd didn't make"),
+                ])
+            );
+        }
+        let (made, left) = kernels_of(r#""dracut""#);
+        assert_eq!(made, ["dracut"]);
+        assert_eq!(
+            left,
+            kept(&[
+                ("nash", "has an image mkinitrd made"),
+                ("unread", "has an image that couldn't be read"),
+                ("other", "has an image dracut didn't make"),
+                ("6.1+a~b_c-d", "has an image mkinitrd made"),
+            ])
         );
+        assert_eq!(kernels(&parse("{}").unwrap()), (vec![], vec![]));
     }
 
     /// In the image (flat, gzipped, either spelling), built in, or missing:
@@ -411,11 +543,14 @@ mod tests {
     /// given it, said for one the kernel doesn't have.
     #[test]
     fn a_module_in_the_image_or_the_kernel() {
+        // autorewritten
         let v = |m: &str, required: bool| module_verdict(m, LIST, BUILTIN, DEP, required);
         assert_eq!(v("xfs", true), Ok("has xfs".into()));
-        assert_eq!(v("vivaldi_fmap", false), Ok("has vivaldi_fmap".into()));
+        for vivaldi in ["vivaldi_fmap", "vivaldi-fmap"] {
+            assert_eq!(v(vivaldi, false), Ok(format!("has {vivaldi}")));
+        }
         assert_eq!(v("ext4", true), Ok("ext4 is built into its kernel".into()));
-        for nvme in ["nvme", "nvme_core"] {
+        for nvme in ["nvme", "nvme_core", "nvme-core"] {
             assert_eq!(
                 v(nvme, false),
                 Ok(format!("{nvme} is built into its kernel"))
@@ -429,19 +564,43 @@ mod tests {
                 ))
             );
         }
-        assert_eq!(
-            v("pcieportdrv", false),
-            Ok("pcieportdrv: its kernel has no module of that name".into())
-        );
+        // lz4_compress is in modules.dep only as what another one needs.
+        for m in ["pcieportdrv", "lz4_compress"] {
+            assert_eq!(
+                v(m, false),
+                Ok(format!("{m}: its kernel has no module of that name"))
+            );
+        }
         // Not by a part of a name, nor by a file that isn't a module's.
         assert!(module_verdict("virtio_b", LIST, "", DEP, true).is_err());
         assert!(module_verdict("modprobe", LIST, "", "", true).is_err());
+    }
+
+    /// Which lines of an image's list are the module xfs.
+    #[test]
+    fn a_modules_file_in_the_list() {
+        // autorewritten
+        for (line, is_xfs) in [
+            ("lib/modules/K/xfs.ko", true),
+            ("lib/modules/K/xfs.ko.zst", true),
+            ("usr/lib/modules/K/kernel/fs/xfs.ko.gz", true),
+            ("  lib/modules/K/xfs.ko  ", true),
+            ("root/xfs.ko", false),
+            ("lib/modules/K/xfs.kobject", false),
+            ("lib/modules/K/xfs.ko/", false),
+            ("lib/modules/K/xfs", false),
+            ("lib/modules/K/XFS.ko", false),
+        ] {
+            let found = module_verdict("xfs", line, "", "", true);
+            assert_eq!(found.is_ok(), is_xfs, "{line:?}: {found:?}");
+        }
     }
 
     /// virtio's and `NVMe`'s sysfs: the disk's driver, then its PCI device's;
     /// a partition's disk is above it; nothing for a name not there.
     #[test]
     fn the_drivers_under_a_disk() {
+        // autorewritten
         let t = Tree::new("mkinitrd-rh-drivers");
         let pci = "/sys/devices/pci0000:00";
         for (dev, driver, module) in [
@@ -472,5 +631,214 @@ mod tests {
         assert_eq!(disk_drivers(&sysfs, "vdb3"), ["virtio_blk", "virtio_pci"]);
         assert_eq!(disk_drivers(&sysfs, "nvme0n1p2"), ["nvme"]);
         assert!(disk_drivers(&sysfs, "dm-0").is_empty());
+        assert!(disk_drivers(&t.p("/none"), "vdb3").is_empty());
+    }
+
+    /// The walk up stays below /sys/devices, says a module once, where it
+    /// is first met, and goes on past a driver that has none.
+    #[test]
+    fn the_walk_up_from_a_disk() {
+        // autorewritten
+        let t = Tree::new("mkinitrd-rh-walk");
+        for (dir, module) in [
+            ("/sys/devices", "top"),
+            ("/sys/devices/bus", "sd_mod"),
+            ("/sys/devices/bus/host", "ahci"),
+            ("/sys/devices/bus/host/port", "gone"),
+            ("/sys/devices/bus/host/port/sda", "sd_mod"),
+            ("/elsewhere/sdb", "sd_mod"),
+        ] {
+            t.symlink(
+                &format!("{dir}/driver/module"),
+                &t.p(&format!("/sys/module/{module}")).to_string_lossy(),
+            );
+        }
+        for module in ["top", "sd_mod", "ahci"] {
+            t.dir(&format!("/sys/module/{module}"));
+        }
+        for (name, dir) in [
+            ("sda", "/sys/devices/bus/host/port/sda"),
+            ("sdb", "/elsewhere/sdb"),
+        ] {
+            t.symlink(
+                &format!("/sys/class/block/{name}"),
+                &t.p(dir).to_string_lossy(),
+            );
+        }
+        assert_eq!(disk_drivers(&t.p("/sys"), "sda"), ["sd_mod", "ahci"]);
+        assert!(disk_drivers(&t.p("/sys"), "sdb").is_empty());
+    }
+
+    /// mkinitrd's plan: a command for each kernel, a note for each image and
+    /// .old copy that stays, a problem when no image is made.
+    #[test]
+    fn the_plan_with_mkinitrd() {
+        // autorewritten
+        let b = pclinuxos_with(&[
+            (
+                "boot/initramfs/mkinitrd_rh/images",
+                r#"[{"kernel": "6.18.64-pclos1", "made_by": "nash"}, {"kernel": "6.18.66-pclos1", "made_by": "dracut"}]"#,
+            ),
+            ("boot/kernels/old_copies", r#"["a.old", 1, "b.old"]"#),
+        ]);
+        assert_eq!(
+            image_commands(&b),
+            [[
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                MKINITRD_ONE,
+                "sh",
+                "6.18.64-pclos1"
+            ]]
+        );
+        assert_eq!(
+            of("mkinitrd: ", &b.notes),
+            [
+                "mkinitrd: kernel 6.18.66-pclos1 has an image dracut made; its restored image stays",
+                "mkinitrd: bootloader-config's .old copies in /boot (a.old, b.old) came back as they were; this stage doesn't remake them",
+            ]
+        );
+        assert!(of("mkinitrd: ", &b.problems).is_empty(), "{:?}", b.problems);
+
+        let b = pclinuxos_with(&[("boot/initramfs/mkinitrd_rh/images", "[]")]);
+        assert!(image_commands(&b).is_empty());
+        assert!(of("mkinitrd: ", &b.notes).is_empty(), "{:?}", b.notes);
+        assert_eq!(
+            of("mkinitrd: ", &b.problems),
+            [
+                "mkinitrd: no kernel in /boot has an initrd-K.img that Red Hat's mkinitrd made and modules to make it again from"
+            ]
+        );
+    }
+
+    /// dracut's, where it made the images that boot: each by its own name.
+    #[test]
+    fn the_plan_with_dracut() {
+        // autorewritten
+        let dracut = ("boot/initramfs/generator", r#""dracut""#);
+        let b = pclinuxos_with(&[
+            dracut,
+            (
+                "boot/initramfs/mkinitrd_rh/images",
+                r#"[{"kernel": "6.18.64-pclos1", "made_by": "nash"}, {"kernel": "6.18.66-pclos1", "made_by": "dracut"}]"#,
+            ),
+            ("boot/kernels/old_copies", r#"["a.old"]"#),
+        ]);
+        assert_eq!(
+            image_commands(&b),
+            [[
+                "chroot",
+                "/mnt/bko-target",
+                "sh",
+                "-c",
+                DRACUT_ONE_IMAGE,
+                "sh",
+                "6.18.66-pclos1",
+                "/boot/initrd-6.18.66-pclos1.img"
+            ]]
+        );
+        assert_eq!(
+            of("dracut: ", &b.notes),
+            ["dracut: kernel 6.18.64-pclos1 has an image mkinitrd made; its restored image stays"]
+        );
+        assert!(of("mkinitrd: ", &b.notes).is_empty(), "{:?}", b.notes);
+        assert!(of("dracut: ", &b.problems).is_empty(), "{:?}", b.problems);
+
+        // The corpus's images are both mkinitrd's.
+        let b = pclinuxos_with(&[dracut]);
+        assert!(image_commands(&b).is_empty());
+        assert_eq!(
+            of("dracut: ", &b.problems),
+            [
+                "dracut: no kernel in /boot has an initrd-K.img that dracut made and modules to make it again from"
+            ]
+        );
+    }
+
+    /// A / on LUKS, LVM or md is refused, by all it stands on from the top
+    /// down, and then nothing else is said or run of mkinitrd.
+    #[test]
+    fn a_root_on_a_stack_is_refused() {
+        // autorewritten
+        let what = |fstab: &str, storage: &[(&str, &str)]| -> Option<String> {
+            let mut edits = vec![
+                ("storage/fstab", fstab),
+                ("storage/mounts", r#"[{"target": "/", "device": "crypt"}]"#),
+                ("boot/kernels/old_copies", r#"["a.old"]"#),
+                (
+                    "storage/dm_devices",
+                    r#"[
+                    {"name": "crypt", "dm": {"target": "crypt"}, "slaves": ["vda3"]},
+                    {"name": "crypt2", "dm": {"dm_uuid": "CRYPT-LUKS2-x"}, "slaves": ["lv2"]},
+                    {"name": "lv", "dm": {"target": "lvm"}, "slaves": ["crypt"]},
+                    {"name": "lv2", "dm": {"dm_uuid": "LVM-x"}, "slaves": ["crypt", "crypt2"]},
+                    {"name": "linear", "dm": {"target": "linear", "dm_uuid": "x"}, "md": null, "slaves": ["vda3"]},
+                    {"name": "two", "slaves": ["lv2", "md0"]},
+                    {"name": "on_part", "dm": {"target": "linear"}, "slaves": ["md0p1"]}]"#,
+                ),
+                (
+                    "storage/md_arrays",
+                    r#"[{"name": "md0", "md": {"members": [{"device": "lv"}]}, "slaves": ["vda3"], "partitions": [{"name": "md0p1"}]}]"#,
+                ),
+            ];
+            edits.extend(storage);
+            let b = pclinuxos_with(&edits);
+            let refused = b.problems.iter().find_map(|p| {
+                p.strip_prefix("PCLinuxOS's root is on ")?
+                    .strip_suffix("; bko-holt has no tested way to rebuild a mkinitrd (nash) image that opens it, so it won't restore this machine")
+            });
+            let planned = image_commands(&b).len() + of("mkinitrd: ", &b.notes).len();
+            assert_eq!(planned, if refused.is_some() { 0 } else { 3 }, "{fstab}");
+            refused.map(str::to_string)
+        };
+        let on = |device: &str| {
+            format!(
+                r#"[{{"file": "/home", "resolves_to": "crypt"}}, {{"file": "/", "spec": "/dev/mapper/x", "resolves_to": "{device}"}}]"#
+            )
+        };
+        for (device, want) in [
+            ("vda3", None),
+            ("linear", None),
+            ("crypt", Some("LUKS")),
+            ("lv", Some("LVM on LUKS")),
+            // A loop, and LUKS on both sides of the LVM: each named once.
+            ("lv2", Some("LVM on LUKS")),
+            ("crypt2", Some("LUKS on LVM")),
+            // Two side by side come before what is under the first.
+            ("two", Some("LVM on md RAID on LUKS")),
+            // By the array's members, also from a partition of it.
+            ("md0", Some("md RAID on LVM on LUKS")),
+            ("md0p1", Some("md RAID on LVM on LUKS")),
+            ("on_part", Some("md RAID on LVM on LUKS")),
+        ] {
+            assert_eq!(what(&on(device), &[]).as_deref(), want, "{device}");
+        }
+        // Every device of a btrfs, as a text or an object.
+        for (devices, want) in [
+            (r#"["vda3", "crypt"]"#, "LUKS"),
+            (r#"["vda3", {"device": "lv"}]"#, "LVM on LUKS"),
+        ] {
+            let btrfs = format!(r#"[{{"devices": {devices}}}]"#);
+            assert_eq!(
+                what(&on("vda3"), &[("storage/btrfs", &btrfs)]).as_deref(),
+                Some(want)
+            );
+        }
+        // No device in fstab: the mount's; none there: the name.
+        let by_spec = |spec: &str| format!(r#"[{{"file": "/", "spec": "{spec}"}}]"#);
+        assert_eq!(what(&by_spec("UUID=x"), &[]).as_deref(), Some("LUKS"));
+        for (spec, want) in [
+            ("/dev/mapper/vg-root", Some("LUKS or LVM")),
+            ("/dev/md0", Some("md RAID")),
+            ("/dev/sda1", None),
+        ] {
+            assert_eq!(
+                what(&by_spec(spec), &[("storage/mounts", "[]")]).as_deref(),
+                want,
+                "{spec}"
+            );
+        }
     }
 }

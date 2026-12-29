@@ -190,32 +190,10 @@ pub(crate) struct Fs {
     pub luks: Option<String>,
 }
 
-/// The process ids whose program is NAME: argv[0]'s last component, or
-/// argv[1]'s where argv[0] is a shell running a script.
-fn running(sys: &Sys, name: &str) -> Vec<String> {
-    let base = |a: &str| a.rsplit('/').next().unwrap_or("").to_string();
-    let mut out: Vec<String> = sys
-        .list("/proc")
-        .into_iter()
-        .filter(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
-        .filter(|p| {
-            sys.read(&format!("/proc/{p}/cmdline")).is_some_and(|c| {
-                let mut argv = c.split('\0');
-                let a0 = base(argv.next().unwrap_or(""));
-                a0 == name
-                    || (matches!(a0.as_str(), "sh" | "bash" | "dash")
-                        && argv.next().is_some_and(|a1| base(a1) == name))
-            })
-        })
-        .collect();
-    out.sort_by_key(|p| p.parse::<u64>().unwrap_or(0));
-    out
-}
-
 /// Nitrux's part of the dump, when this is Nitrux.  SOURCES are the
-/// generic backup sources (`/media/root-ro` among them under overlayroot),
-/// FS a device's filesystem.
-#[allow(clippy::too_many_lines)]
+/// generic backup sources (`/media/root-ro` among them under overlayroot);
+/// here the real root becomes their `/`, and the second mounts and the
+/// tmpfs upper go.  FS gives a device's filesystem.
 pub(crate) fn read(
     sys: &Sys,
     os: Option<&OsRelease>,
@@ -223,164 +201,220 @@ pub(crate) fn read(
     sources: &mut Vec<BackupSource>,
     fs: &dyn Fn(&str) -> Fs,
 ) -> Option<Dump> {
+    // autorewritten
     if !is_nitrux(os) {
         return None;
     }
-    let mut refusals: Vec<String> = Vec::new();
+    // In an opened source the kernel line and the processes are the rescue
+    // system's: they say nothing of the Nitrux on the disks.
     let offline = sys.offline_source();
     let cmdline = if offline {
         None
     } else {
         sys.read("/proc/cmdline")
     };
-    let arg = cmdline
-        .as_deref()
-        .and_then(overlayroot_arg)
-        .map(str::to_string);
-    let overlay = root_overlay(mounts);
-    let mode = match (offline, overlay) {
-        (true, _) => "offline",
-        (false, None) => "plain",
-        (false, Some(o)) => {
-            let lower = lowerdir(o);
-            let tmpfs = arg
-                .as_deref()
-                .is_some_and(|a| a == "tmpfs" || a.starts_with("tmpfs:"));
-            if lower.as_deref() != Some(LOWER)
-                || !mounts.iter().any(|m| m.target == LOWER)
-                || !tmpfs
-            {
-                refusals.push(format!(
-                    "Nitrux: / is an overlay that isn't NX Overlayroot's tmpfs root over {LOWER} (lowerdir {}, overlayroot={} on the kernel line): bko-holt supports Nitrux as its installer sets it up, with overlayroot=tmpfs, or booted with overlayroot=disabled (docs/design/nitrux.md)",
-                    lower.as_deref().unwrap_or("(none)"),
-                    arg.as_deref().unwrap_or("(none)")
-                ));
-            }
-            "overlayroot"
-        }
+    let arg = cmdline.as_deref().and_then(overlayroot_arg);
+    let mode = if offline {
+        "offline"
+    } else if root_overlay(mounts).is_some() {
+        "overlayroot"
+    } else {
+        "plain"
     };
-    if mode == "overlayroot" {
-        match sources.iter_mut().find(|s| s.from.as_deref() == Some(LOWER)) {
-            Some(s) => {
-                s.path = "/".into();
-                s.note = Some(ROOT_NOTE.into());
-            }
-            None => refusals.push(format!(
-                "Nitrux: nothing mounted at {LOWER} is among the backup's sources: the real root can't be backed up"
-            )),
-        }
-        // What's under the merged / or the tmpfs upper is never a source.
-        sources.retain(|s| {
-            s.path == "/"
-                || !s
-                    .from
-                    .as_deref()
-                    .is_some_and(|f| f == UPPER || f.starts_with(&format!("{UPPER}/")))
-        });
-        sources.sort_by(|a, b| a.path.cmp(&b.path));
+    let overlayroot = mode == "overlayroot";
+
+    let mut refusals = Vec::new();
+    if overlayroot {
+        refusals.extend(foreign_overlay(mounts, arg));
+        use_real_root(sources, &mut refusals);
     }
-    drop_binds(sources, &mut refusals, mode == "overlayroot");
-    let at = |p: &str| sources.iter().find(|s| s.path == p);
-    for p in TREE {
-        if at(p).and_then(|s| s.device.as_ref()).is_none() {
-            refusals.push(format!(
-                "Nitrux: nothing is mounted at {p}, where its installer puts a filesystem of its own (/, /home, /var/lib and the ESP at /boot/efi): a backup would miss its files; bko-holt supports Nitrux as its installer lays it out (a BIOS install, with no ESP, isn't supported)"
-            ));
-        }
+    drop_binds(sources, &mut refusals, overlayroot);
+    let [root, esp, home, var_lib] = tree_filesystems(sources, fs, &mut refusals);
+    if let Some(t) = root.fstype.as_deref().filter(|t| *t != "xfs") {
+        refusals.push(format!(
+            "Nitrux: / is {t}, not the XFS its installer makes (NUTS and its rescue entry need it)"
+        ));
     }
-    let of = |p: &str| at(p).and_then(|s| s.device.as_deref()).map(fs);
-    let root = of("/");
-    if let Some(t) = root.as_ref().and_then(|r| r.fstype.as_deref()) {
-        if t != "xfs" {
-            refusals.push(format!(
-                "Nitrux: / is {t}, not the XFS its installer makes (NUTS and its rescue entry need it)"
-            ));
-        }
-    }
-    // NUTS (nuts-cpp a96f222d): nuts-helper's applyUpdate creates the lock
-    // (no pid in it) before anything else and removes it on every return;
-    // only nuts-agent, which it runs through overlayroot-chroot, writes the
-    // real root and /var/lib.  A helper killed part-way leaves the lock in
-    // /run until the next start, and NUTS itself won't run while it's
-    // there: such a lock, with no NUTS process alive, is only a warning.
-    let mut nuts: Vec<String> = Vec::new();
-    if !offline {
-        let agent = running(sys, NUTS_AGENT);
-        let helper = running(sys, NUTS_HELPER);
-        let chroot = running(sys, OVERLAYROOT_CHROOT);
-        let lock = [NUTS_LOCK, NUTS_LOCK_VAR]
-            .into_iter()
-            .find(|f| sys.exists(f));
-        if let Some(f) = lock {
-            nuts.push("lock".into());
-            let alive: Vec<String> = [(NUTS_HELPER, &helper), (OVERLAYROOT_CHROOT, &chroot)]
-                .iter()
-                .filter(|(_, p)| !p.is_empty())
-                .map(|(n, p)| format!("{n} (pid {})", p.join(", ")))
-                .collect();
-            if agent.is_empty() && !alive.is_empty() {
-                refusals.push(format!(
-                    "Nitrux: {f} is there and {} is running: NUTS is applying an update to / and /var/lib, and a backup now could pair a new /var/lib with an old /; dump again when it's done",
-                    alive.join(", ")
-                ));
-            } else if agent.is_empty() {
-                sys.warn(format!(
-                    "Nitrux: {f} is there, but no NUTS process is running: an update stopped part-way since this start (NUTS itself won't run again until a restart clears it); check that / and /var/lib are whole before a backup you mean to keep"
-                ));
-            }
-        }
-        if !agent.is_empty() {
-            refusals.push(format!(
-                "Nitrux: {NUTS_AGENT} is running (pid {}): NUTS is unpacking an update into the real root; dump again when it's done",
-                agent.join(", ")
-            ));
-            nuts.push("agent".into());
-        }
-        if lock.is_none() && agent.is_empty() && !chroot.is_empty() {
-            sys.warn(format!(
-                "Nitrux: {OVERLAYROOT_CHROOT} is running (pid {}): the real root is writable in its session, and what it changes while the backup reads / may be half in it",
-                chroot.join(", ")
-            ));
-            nuts.push("chroot".into());
-        }
-        // nuts-helper's step before applyUpdate (no lock yet): xfsdump of
-        // the real root into /home/.nuts, then zstd.
-        let dump = running(sys, "xfsdump");
-        if !dump.is_empty() {
-            sys.warn(format!(
-                "Nitrux: xfsdump is running (pid {}): NUTS (or someone) is writing a dump of the real root, under /home/.nuts for NUTS's own; the backup may hold it half-written, and NUTS's update may follow",
-                dump.join(", ")
-            ));
-            nuts.push("xfsdump".into());
-        }
-        if sys.exists(NUTS_PENDING) {
-            sys.warn(format!(
-                "Nitrux: NUTS applied an update that this system hasn't started yet ({NUTS_PENDING}): the backup has the updated / and /var/lib, but the dump's kernel and versions are the running one's; restart before a backup you mean to keep"
-            ));
-            nuts.push("pending_reboot".into());
-        }
-    }
-    let uuid = |p: &str| of(p).and_then(|f| f.uuid);
-    let label = |p: &str| of(p).and_then(|f| f.label);
-    let esp = of("/boot/efi");
+    let nuts = if offline {
+        Vec::new()
+    } else {
+        nuts_at_work(sys, &mut refusals)
+    };
     Some(Dump {
         json: Obj::new()
             .set("mode", mode)
             .set("overlayroot", arg)
-            .set("lower", (mode == "overlayroot").then_some(LOWER))
-            .set("root_uuid", root.as_ref().and_then(|r| r.uuid.clone()))
-            .set("root_label", root.as_ref().and_then(|r| r.label.clone()))
-            .set("root_luks_uuid", root.as_ref().and_then(|r| r.luks.clone()))
-            .set("home_uuid", uuid("/home"))
-            .set("var_lib_uuid", uuid("/var/lib"))
-            .set("home_label", label("/home"))
-            .set("var_lib_label", label("/var/lib"))
-            .set("esp_uuid", esp.and_then(|f| f.uuid))
+            .set("lower", overlayroot.then_some(LOWER))
+            .set("root_uuid", root.uuid)
+            .set("root_label", root.label)
+            .set("root_luks_uuid", root.luks)
+            .set("home_uuid", home.uuid)
+            .set("var_lib_uuid", var_lib.uuid)
+            .set("home_label", home.label)
+            .set("var_lib_label", var_lib.label)
+            .set("esp_uuid", esp.uuid)
             .set("grub_efi", sys.is_file(&format!("/boot/efi/{GRUB_EFI}")))
             .set("nuts", nuts)
             .set("refusals", refusals)
             .build(),
     })
+}
+
+/// The refusal of an overlay at `/` that isn't NX Overlayroot's; ARG is the
+/// kernel line's `overlayroot=`.
+fn foreign_overlay(mounts: &[Mount], arg: Option<&str>) -> Option<String> {
+    // autorewritten
+    let tmpfs = arg.is_some_and(|a| a == "tmpfs" || a.starts_with("tmpfs:"));
+    if tmpfs && overlayroot_mounted(mounts) {
+        return None;
+    }
+    let lower = root_overlay(mounts).and_then(lowerdir);
+    Some(format!(
+        "Nitrux: / is an overlay that isn't NX Overlayroot's tmpfs root over {LOWER} (lowerdir {}, overlayroot={} on the kernel line): bko-holt supports Nitrux as its installer sets it up, with overlayroot=tmpfs, or booted with overlayroot=disabled (docs/design/nitrux.md)",
+        lower.as_deref().unwrap_or("(none)"),
+        arg.unwrap_or("(none)")
+    ))
+}
+
+/// Under overlayroot: the source read at `LOWER` becomes the backup's `/`,
+/// and the tmpfs upper, with all that is mounted in it, is no source.
+fn use_real_root(sources: &mut Vec<BackupSource>, refusals: &mut Vec<String>) {
+    // autorewritten
+    match sources.iter_mut().find(|s| s.from.as_deref() == Some(LOWER)) {
+        Some(root) => {
+            root.path = "/".into();
+            root.note = Some(ROOT_NOTE.into());
+        }
+        None => refusals.push(format!(
+            "Nitrux: nothing mounted at {LOWER} is among the backup's sources: the real root can't be backed up"
+        )),
+    }
+    let in_upper = |from: &str| {
+        from.strip_prefix(UPPER)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    sources.retain(|s| s.path == "/" || !s.from.as_deref().is_some_and(in_upper));
+    // They were sorted by path, and the root's has just changed.
+    sources.sort_by(|a, b| a.path.cmp(&b.path));
+}
+
+/// The filesystems at `TREE`'s places, in its order.  A place with none is
+/// a refusal, and all of its `Fs` is unknown.
+fn tree_filesystems(
+    sources: &[BackupSource],
+    fs: &dyn Fn(&str) -> Fs,
+    refusals: &mut Vec<String>,
+) -> [Fs; 4] {
+    // autorewritten
+    TREE.map(|place| {
+        let source = sources.iter().find(|s| s.path == place);
+        if let Some(device) = source.and_then(|s| s.device.as_deref()) {
+            return fs(device);
+        }
+        refusals.push(format!(
+            "Nitrux: nothing is mounted at {place}, where its installer puts a filesystem of its own (/, /home, /var/lib and the ESP at /boot/efi): a backup would miss its files; bko-holt supports Nitrux as its installer lays it out (a BIOS install, with no ESP, isn't supported)"
+        ));
+        Fs {
+            uuid: None,
+            label: None,
+            fstype: None,
+            luks: None,
+        }
+    })
+}
+
+/// What NUTS is doing on the running system, for `boot.nitrux.nuts`; a
+/// refusal while it may be writing, a warning of what else a backup should
+/// know.
+///
+/// (nuts-cpp a96f222d) nuts-helper's `applyUpdate` creates the lock (no pid
+/// in it) before anything else and removes it on every return; only
+/// nuts-agent, which it runs through overlayroot-chroot, writes the real
+/// root and /var/lib.  A helper killed part-way leaves the lock in /run
+/// until the next start, and NUTS itself won't run while it's there: such a
+/// lock, with no NUTS process alive, is only a warning.
+fn nuts_at_work(sys: &Sys, refusals: &mut Vec<String>) -> Vec<&'static str> {
+    // autorewritten
+    let mut seen = Vec::new();
+    let agent = running(sys, NUTS_AGENT);
+    let helper = running(sys, NUTS_HELPER);
+    let chroot = running(sys, OVERLAYROOT_CHROOT);
+    let lock = [NUTS_LOCK, NUTS_LOCK_VAR]
+        .into_iter()
+        .find(|path| sys.exists(path));
+    if lock.is_some() {
+        seen.push("lock");
+    }
+    if let Some(pids) = agent {
+        refusals.push(format!(
+            "Nitrux: {NUTS_AGENT} is running (pid {pids}): NUTS is unpacking an update into the real root; dump again when it's done"
+        ));
+        seen.push("agent");
+    } else if let Some(lock) = lock {
+        let alive: Vec<String> = [(NUTS_HELPER, helper), (OVERLAYROOT_CHROOT, chroot)]
+            .into_iter()
+            .filter_map(|(name, pids)| pids.map(|pids| format!("{name} (pid {pids})")))
+            .collect();
+        if alive.is_empty() {
+            sys.warn(format!(
+                "Nitrux: {lock} is there, but no NUTS process is running: an update stopped part-way since this start (NUTS itself won't run again until a restart clears it); check that / and /var/lib are whole before a backup you mean to keep"
+            ));
+        } else {
+            refusals.push(format!(
+                "Nitrux: {lock} is there and {} is running: NUTS is applying an update to / and /var/lib, and a backup now could pair a new /var/lib with an old /; dump again when it's done",
+                alive.join(", ")
+            ));
+        }
+    } else if let Some(pids) = chroot {
+        sys.warn(format!(
+            "Nitrux: {OVERLAYROOT_CHROOT} is running (pid {pids}): the real root is writable in its session, and what it changes while the backup reads / may be half in it"
+        ));
+        seen.push("chroot");
+    }
+    // nuts-helper's step before applyUpdate (no lock yet): xfsdump of the
+    // real root into /home/.nuts, then zstd.
+    if let Some(pids) = running(sys, "xfsdump") {
+        sys.warn(format!(
+            "Nitrux: xfsdump is running (pid {pids}): NUTS (or someone) is writing a dump of the real root, under /home/.nuts for NUTS's own; the backup may hold it half-written, and NUTS's update may follow"
+        ));
+        seen.push("xfsdump");
+    }
+    if sys.exists(NUTS_PENDING) {
+        sys.warn(format!(
+            "Nitrux: NUTS applied an update that this system hasn't started yet ({NUTS_PENDING}): the backup has the updated / and /var/lib, but the dump's kernel and versions are the running one's; restart before a backup you mean to keep"
+        ));
+        seen.push("pending_reboot");
+    }
+    seen
+}
+
+/// The process ids whose program is NAME, lowest first, as the messages
+/// have them ("812, 1034"); None if it isn't running.
+fn running(sys: &Sys, name: &str) -> Option<String> {
+    // autorewritten
+    let mut pids = sys.list("/proc");
+    pids.retain(|entry| {
+        !entry.is_empty()
+            && entry.bytes().all(|c| c.is_ascii_digit())
+            && sys
+                .read(&format!("/proc/{entry}/cmdline"))
+                .is_some_and(|cmdline| runs(&cmdline, name))
+    });
+    pids.sort_by_key(|pid| pid.parse::<u64>().unwrap_or(0));
+    (!pids.is_empty()).then(|| pids.join(", "))
+}
+
+/// Whether CMDLINE (/proc's: the arguments, a NUL after each) is program
+/// NAME's: argv[0]'s last component, or argv[1]'s where argv[0] is a shell
+/// running a script.
+fn runs(cmdline: &str, name: &str) -> bool {
+    let mut args = cmdline
+        .split('\0')
+        .map(|arg| arg.rsplit_once('/').map_or(arg, |(_, last)| last));
+    match args.next() {
+        Some("sh" | "bash" | "dash") => args.next() == Some(name),
+        program => program == Some(name),
+    }
 }
 
 /// What dump says of the LUKS2 containers (LUKS, their devices; KEPT,

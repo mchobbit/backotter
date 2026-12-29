@@ -1,27 +1,27 @@
 //! An sftp repository as rustic-bko reads one (holt-json.md's open
-//! question 49, approved 2026-12-10 by the user).
+//! question 49, approved by the user 2026-12-10).
 //!
-//! rustic-bko has no `sftp:` backend of its own: an `sftp://` address goes
-//! to opendal's sftp service, `--repository opendal:sftp`, its options in
-//! `OPENDAL_*` variables (rustic's `process_config` reads them): the
+//! rustic-bko has no `sftp:` backend of its own.  An `sftp://` address goes
+//! to opendal's sftp service: `--repository opendal:sftp`, with its options
+//! in `OPENDAL_*` variables (rustic's `process_config` reads them): the
 //! endpoint, the root, the login name, the key file (`--ssh-key`) and the
-//! strict known-hosts check.  bko-rescue makes the same translation for
-//! its own runs (rescue/src/app/repo.rs, `sftp_env`).
+//! strict known-hosts check.  bko-rescue makes the same translation for its
+//! own runs (rescue/src/app/repo.rs, `sftp_env`).
 //!
 //! - Keys only: no password login.  The key stays in its file; only its
 //!   path is passed.
 //! - The server's key must be in root's `known_hosts` already (bko-rescue's
-//!   host-key screen puts it there, in RAM): bko-holt adds none and asks
-//!   nothing, and an unknown key fails.
+//!   host-key screen puts it there, in RAM).  bko-holt adds none and asks
+//!   nothing: an unknown key fails.
 //! - The path is always from `/` (opendal's root is absolute), not from the
 //!   login's home as restic's `sftp:` takes it (backup-store.md,
 //!   stick-config.md).
 //! - The login name is the address's (`sftp://USER@HOST/...`), else root.
-//! - opendal makes each folder of the root that isn't there when it
-//!   connects (left so: no fork patch), so a path typed wrong leaves empty
-//!   folders on the server and then finds no repository there.
+//! - When opendal connects, it makes each folder of the root that isn't
+//!   there (left so: no fork patch).  So a path typed wrong leaves empty
+//!   folders on the server, and then no repository is found there.
 //!
-//! restic-bko keeps its own `sftp:` backend: for it an address goes as it
+//! restic-bko keeps its own `sftp:` backend: it is given an address as it
 //! is, and `--ssh-key` is refused.
 
 /// rustic-bko's repository for an sftp address.
@@ -30,7 +30,11 @@ pub const REPOSITORY: &str = "opendal:sftp";
 /// The login name when the address names none.
 pub const DEFAULT_USER: &str = "root";
 
-/// The longest address taken (a line, as bko-rescue's field holds).
+/// The port when the address names none.
+const DEFAULT_PORT: u16 = 22;
+
+/// The longest address taken, in bytes after its `sftp://` (a line, as
+/// bko-rescue's field holds).
 const URL_MAX: usize = 4096;
 
 /// An sftp address's parts, as opendal's sftp service takes them.
@@ -43,137 +47,140 @@ pub struct Sftp {
     pub root: String,
 }
 
-/// A login name ssh takes as it is: letters, digits, `.`, `_`, `-`, not
-/// first (bko-rescue's rule).
-fn plain_user(u: &str) -> bool {
-    !u.is_empty()
-        && u.len() <= 64
-        && !u.starts_with('-')
-        && u.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+/// Whether ssh takes WORD as it is: ASCII letters, digits and the characters
+/// of MARKS only, at least one of them, and no `-` first, which ssh would
+/// read as an option.
+fn plain(word: &str, marks: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || marks.contains(c))
 }
 
-/// A host name or address ssh takes as it is: letters, digits, `.`, `-`,
-/// `:` and `_`, not starting with `-`.
-fn plain_host(h: &str) -> bool {
-    !h.is_empty()
-        && !h.starts_with('-')
-        && h.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_'))
+/// A login name ssh takes as it is, of at most 64 characters (bko-rescue's
+/// rule).
+fn plain_user(user: &str) -> bool {
+    user.len() <= 64 && plain(user, "._-")
 }
 
-/// Whether URL is an `sftp://` address (taken or not by `parse`).
+/// A host name or address (IPv6 too) ssh takes as it is.
+fn plain_host(host: &str) -> bool {
+    plain(host, "._-:")
+}
+
+/// Whether URL is an `sftp://` address, one `parse` takes or not.  White
+/// space before it is passed over here, not by `parse`.
 pub fn is_sftp(url: &str) -> bool {
     url.trim_start().starts_with("sftp://")
 }
 
-/// `sftp://[USER@]HOST[:PORT]/PATH`'s parts.  None for an address that
+/// The parts of `sftp://[USER@]HOST[:PORT]/PATH`.  None for an address that
 /// isn't `sftp://`; Err(why) for one bko-holt can't take: no path, a
 /// password in it, a login name or host ssh would read as something else,
 /// a port that isn't one, white space or a control character.
 pub fn parse(url: &str) -> Option<Result<Sftp, String>> {
-    let rest = url.strip_prefix("sftp://")?;
-    Some(parse_rest(rest))
+    url.strip_prefix("sftp://").map(parse_rest)
 }
 
+/// `parse` for REST, what follows `sftp://`.
 fn parse_rest(rest: &str) -> Result<Sftp, String> {
-    const FORM: &str = "an sftp address is sftp://[USER@]HOST[:PORT]/PATH, its path from /";
-    if rest.len() > URL_MAX || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(format!("{FORM}, with no spaces or control characters"));
-    }
-    let Some((auth, path)) = rest.split_once('/') else {
-        return Err(format!("{FORM}: it names no path"));
-    };
-    if path.trim_matches('/').is_empty() {
-        return Err(format!("{FORM}: it names no path"));
-    }
-    let (user, hostport) = match auth.rsplit_once('@') {
-        // DECISION(sftp-keys-only): sftp works with a key file only. Alternative: ask for a
-        // password. User, 2026-12-10.
-        Some((u, _)) if u.contains(':') => {
-            return Err(format!(
-                "{FORM}: a password goes in no address (bko-holt logs in with a key: --ssh-key FILE)"
-            ));
-        }
-        Some((u, _)) if !plain_user(u) => {
-            return Err(format!(
-                "{FORM}: the login name is letters, digits, '.', '_' and '-' (not first)"
-            ));
-        }
-        Some((u, hp)) => (u.to_string(), hp),
-        None => (DEFAULT_USER.to_string(), auth),
-    };
-    let bad_port = || format!("{FORM}: its port isn't a number from 1 to 65535");
-    let (host, port) = match hostport.strip_prefix('[') {
-        Some(v6) => {
-            let Some((h, after)) = v6.split_once(']') else {
-                return Err(format!("{FORM}: an IPv6 address's ] is missing"));
-            };
-            let port = match after.strip_prefix(':') {
-                Some(p) => p.parse().map_err(|_| bad_port())?,
-                None if after.is_empty() => 22,
-                None => return Err(bad_port()),
-            };
-            (h.to_string(), port)
-        }
-        None => match hostport.rsplit_once(':') {
-            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| bad_port())?),
-            None => (hostport.to_string(), 22),
-        },
-    };
-    if port == 0 {
-        return Err(bad_port());
-    }
-    if !plain_host(&host) {
-        return Err(format!(
-            "{FORM}: the host is letters, digits, '.', '-', ':' and '_' (not starting with '-')"
-        ));
-    }
-    Ok(Sftp {
-        user,
-        host,
-        port,
-        root: format!("/{}", path.trim_start_matches('/')),
+    address_parts(rest).map_err(|why| {
+        format!("an sftp address is sftp://[USER@]HOST[:PORT]/PATH, its path from /{why}")
     })
 }
 
-/// The variables opendal's sftp service reads (`OPENDAL_` and the
-/// option's name), as bko-rescue's `sftp_env` gives them: the endpoint with
-/// its port always (opendal's ssh takes `ssh://HOST:PORT`, a bare IPv6
-/// address included, the port after its last colon), the root, strict
-/// known-hosts checking, the login name and the key file.  A path, never a
-/// secret: the key stays in its file.
-pub fn env(s: &Sftp, key: Option<&str>) -> Vec<(String, String)> {
-    let mut v = vec![
-        (
-            "OPENDAL_ENDPOINT".to_string(),
-            format!("ssh://{}:{}", s.host, s.port),
-        ),
-        ("OPENDAL_ROOT".to_string(), s.root.clone()),
-        (
-            "OPENDAL_KNOWN_HOSTS_STRATEGY".to_string(),
-            "strict".to_string(),
-        ),
-        ("OPENDAL_USER".to_string(), s.user.clone()),
-    ];
-    if let Some(k) = key {
-        v.push(("OPENDAL_KEY".to_string(), k.to_string()));
+/// The parts of REST, `[USER@]HOST[:PORT]/PATH`, or what is wrong with it:
+/// the end of `parse_rest`'s sentence, with the `:` or `,` it starts with.
+fn address_parts(rest: &str) -> Result<Sftp, &'static str> {
+    // autorewritten
+    if rest.len() > URL_MAX || rest.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(", with no spaces or control characters");
     }
-    v
+
+    let (login, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.trim_start_matches('/');
+    if path.is_empty() {
+        return Err(": it names no path");
+    }
+
+    // At the last @: one before it is the login name's or a password's, and refused.
+    let (user, server) = login.rsplit_once('@').unwrap_or((DEFAULT_USER, login));
+
+    // DECISION(sftp-keys-only): sftp works with a key file only. Alternative: ask for a
+    // password. User, 2026-12-10.
+    if user.contains(':') {
+        return Err(
+            ": a password goes in no address (bko-holt logs in with a key: --ssh-key FILE)",
+        );
+    }
+    if !plain_user(user) {
+        return Err(": the login name is letters, digits, '.', '_' and '-' (not first)");
+    }
+
+    // PORT with its colon, or nothing; an IPv6 address is in brackets.
+    let (host, port) = if let Some(v6) = server.strip_prefix('[') {
+        v6.split_once(']')
+            .ok_or(": an IPv6 address's ] is missing")?
+    } else {
+        server.split_at(server.rfind(':').unwrap_or(server.len()))
+    };
+    let port = if port.is_empty() {
+        DEFAULT_PORT
+    } else {
+        port.strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .filter(|&p| p != 0)
+            .ok_or(": its port isn't a number from 1 to 65535")?
+    };
+    if !plain_host(host) {
+        return Err(": the host is letters, digits, '.', '-', ':' and '_' (not starting with '-')");
+    }
+
+    Ok(Sftp {
+        user: user.to_string(),
+        host: host.to_string(),
+        port,
+        root: format!("/{path}"),
+    })
+}
+
+/// The variables opendal's sftp service reads (`OPENDAL_` and the option's
+/// name) for S and the key file KEY, as bko-rescue's `sftp_env` gives them.
+/// The endpoint always has its port: opendal's ssh takes `ssh://HOST:PORT`,
+/// a bare IPv6 address included, the port after its last colon.  KEY is a
+/// path, never a secret: the key stays in its file.
+pub fn env(s: &Sftp, key: Option<&str>) -> Vec<(String, String)> {
+    // autorewritten
+    let mut vars = vec![
+        ("OPENDAL_ENDPOINT", format!("ssh://{}:{}", s.host, s.port)),
+        ("OPENDAL_ROOT", s.root.clone()),
+        ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict".to_string()),
+        ("OPENDAL_USER", s.user.clone()),
+    ];
+    vars.extend(key.map(|k| ("OPENDAL_KEY", k.to_string())));
+    vars.into_iter()
+        .map(|(name, value)| (name.to_string(), value))
+        .collect()
 }
 
 /// What ARCHIVER is given for REPO: its repository argument, and the
-/// variables it runs with.  rustic-bko and an `sftp://` address that
-/// `parse` takes: `opendal:sftp` and `env`; anything else as it is, with
-/// none (an address `parse` refuses was refused by `check` first).
-pub fn archiver_repo(archiver: &str, repo: &str, key: Option<&str>) -> (String, Vec<(String, String)>) {
-    if crate::load::rawvol::is_restic(archiver) {
-        return (repo.to_string(), Vec::new());
+/// variables it runs with.  For rustic-bko and an `sftp://` address that
+/// `parse` takes: `opendal:sftp` and `env`'s.  Anything else goes as it is,
+/// with no variables (an address `parse` refuses was refused by `check`
+/// first).
+pub fn archiver_repo(
+    archiver: &str,
+    repo: &str,
+    key: Option<&str>,
+) -> (String, Vec<(String, String)>) {
+    // autorewritten
+    if !crate::load::rawvol::is_restic(archiver)
+        && let Some(Ok(sftp)) = parse(repo)
+    {
+        return (REPOSITORY.to_string(), env(&sftp, key));
     }
-    match parse(repo) {
-        Some(Ok(s)) => (REPOSITORY.to_string(), env(&s, key)),
-        _ => (repo.to_string(), Vec::new()),
-    }
+    (repo.to_string(), Vec::new())
 }
 
 /// The ssh masters of one archiver run.  opendal's sftp service logs in

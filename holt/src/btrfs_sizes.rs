@@ -729,10 +729,12 @@ cfg_select! {
     )
 ))]
 pub(crate) mod kernel {
-    use super::{Key, Trees};
+    use super::{Key, Trees, u32_at, u64_at};
+    use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::raw::c_int;
+    use std::os::raw::{c_int, c_long, c_uint};
+    use std::path::Path;
 
     #[cfg(target_env = "musl")]
     type IoctlReq = c_int;
@@ -745,27 +747,31 @@ pub(crate) mod kernel {
         reason = "musl's request is the same 32 bits as an int"
     )]
     const TREE_SEARCH_V2: IoctlReq = 0xC070_9411_u32 as IoctlReq;
-    /// The answers' room, in u64s: 1 MiB, more than the largest item.
-    const ROOM: usize = 1 << 17;
+    /// That struct in u64s, and where in it the number of items is.
     const HEAD: usize = 14;
+    const NR_ITEMS: usize = 8;
+    /// The answers' room after it, in u64s: 1 MiB, more than the largest item.
+    const ROOM: usize = 1 << 17;
     const EOVERFLOW: i32 = 75;
 
     // SAFETY: ioctl(2)'s prototype on glibc and musl (variadic, the request
     // as IoctlReq); setpriority(2)'s and syscall(2)'s.
     unsafe extern "C" {
         fn ioctl(fd: c_int, request: IoctlReq, ...) -> c_int;
-        fn setpriority(which: c_int, who: std::os::raw::c_uint, prio: c_int) -> c_int;
-        fn syscall(number: std::os::raw::c_long, ...) -> std::os::raw::c_long;
+        fn setpriority(which: c_int, who: c_uint, prio: c_int) -> c_int;
+        fn syscall(number: c_long, ...) -> c_long;
     }
 
     /// Makes the calling thread give way to all others, for the disk and
     /// the processor.  Where it can't, the walk's time limit is all.
     pub(crate) fn give_way() {
+        // autorewritten
         // ioprio_set(IOPRIO_WHO_PROCESS, this thread, IOPRIO_CLASS_IDLE).
-        #[cfg(target_arch = "x86_64")]
-        const IOPRIO_SET: std::os::raw::c_long = 251;
-        #[cfg(not(target_arch = "x86_64"))]
-        const IOPRIO_SET: std::os::raw::c_long = 30;
+        const IOPRIO_SET: c_long = if cfg!(target_arch = "x86_64") {
+            251
+        } else {
+            30
+        };
         let (who, idle): (c_int, c_int) = (1, 3 << 13);
         // SAFETY: three ints, no memory of ours; 0 is the calling thread.
         let _ = unsafe { syscall(IOPRIO_SET, who, 0 as c_int, idle) };
@@ -775,17 +781,66 @@ pub(crate) mod kernel {
     }
 
     pub(crate) struct Mounted {
-        dir: std::fs::File,
+        dir: File,
+        /// The ioctl's argument, and the answers after it.
         buf: Vec<u64>,
     }
 
     impl Mounted {
         /// The btrfs whose directory AT is.
-        pub(crate) fn open(at: &std::path::Path) -> io::Result<Self> {
+        pub(crate) fn open(at: &Path) -> io::Result<Self> {
             Ok(Mounted {
-                dir: std::fs::File::open(at)?,
+                dir: File::open(at)?,
                 buf: vec![0; HEAD + ROOM],
             })
+        }
+
+        /// Has the kernel fill the room with the first items of the tree TREE
+        /// from the key FROM to TO; how many these are.
+        fn fill(&mut self, tree: u64, from: Key, to: Key) -> io::Result<u64> {
+            // autorewritten
+            // struct btrfs_ioctl_search_key, and the room's size after it.
+            let head: [u64; HEAD] = [
+                tree,
+                from.objectid,
+                to.objectid,
+                from.offset,
+                to.offset,
+                // min_transid and max_transid
+                0,
+                u64::MAX,
+                // min_type and max_type, of 32 bits each
+                u64::from(from.ty) | u64::from(to.ty) << 32,
+                // nr_items: as many as there is room for
+                u64::from(u32::MAX),
+                // unused
+                0,
+                0,
+                0,
+                0,
+                // buf_size
+                (ROOM * 8) as u64,
+            ];
+            loop {
+                self.buf[..HEAD].copy_from_slice(&head);
+                // SAFETY: buf is aligned to 8 and holds the 112 bytes of
+                // struct btrfs_ioctl_search_args_v2 and the buf_size bytes
+                // after them, which is all that the kernel writes; it lives
+                // for the call.
+                let r =
+                    unsafe { ioctl(self.dir.as_raw_fd(), TREE_SEARCH_V2, self.buf.as_mut_ptr()) };
+                if r == 0 {
+                    // The kernel wrote how many there are over nr_items, of 32 bits.
+                    return Ok(self.buf[NR_ITEMS] & u64::from(u32::MAX));
+                }
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() == Some(EOVERFLOW) {
+                    return Err(io::Error::other("an item of over 1 MiB"));
+                }
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
         }
     }
 
@@ -797,107 +852,60 @@ pub(crate) mod kernel {
             to: Key,
             each: &mut dyn FnMut(Key, &[u8]) -> bool,
         ) -> io::Result<()> {
+            // autorewritten
             let mut next = from;
             loop {
-                // struct btrfs_ioctl_search_key: tree_id, min_objectid,
-                // max_objectid, min_offset, max_offset, min_transid,
-                // max_transid; min_type and max_type; nr_items and unused;
-                // 4 unused; then buf_size.
-                let types = u64::from(next.ty) | u64::from(to.ty) << 32;
-                let head = [
-                    tree,
-                    next.objectid,
-                    to.objectid,
-                    next.offset,
-                    to.offset,
-                    0,
-                    u64::MAX,
-                    types,
-                    u64::from(u32::MAX),
-                    0,
-                    0,
-                    0,
-                    0,
-                    (ROOM * 8) as u64,
-                ];
-                self.buf[..HEAD].copy_from_slice(&head);
-                // SAFETY: buf is aligned to 8 and holds the 112 bytes of
-                // struct btrfs_ioctl_search_args_v2 and the buf_size bytes
-                // after them, which is all that the kernel writes; it lives
-                // for the call.
-                let r =
-                    unsafe { ioctl(self.dir.as_raw_fd(), TREE_SEARCH_V2, self.buf.as_mut_ptr()) };
-                if r != 0 {
-                    let e = io::Error::last_os_error();
-                    if e.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if e.raw_os_error() == Some(EOVERFLOW) {
-                        return Err(io::Error::other("an item of over 1 MiB"));
-                    }
-                    return Err(e);
-                }
-                // The kernel wrote how many items there are over nr_items.
-                let found = self.buf[8] & u64::from(u32::MAX);
-                if found == 0 {
-                    return Ok(());
-                }
-                let room = bytes(&self.buf[HEAD..]);
-                let mut at = 0;
-                let mut last = next;
+                let found = self.fill(tree, next, to)?;
+                let mut answers = bytes(&self.buf[HEAD..]);
+                let mut last = None;
                 for _ in 0..found {
-                    // struct btrfs_ioctl_search_header: transid, objectid,
-                    // offset, type, len.
-                    let head = room.get(at..at + 32);
-                    let word = |i: usize| head.and_then(|h| super::u64_at(h, i));
-                    let (Some(objectid), Some(offset), Some(tl)) = (word(8), word(16), word(24))
-                    else {
-                        return Err(io::Error::other("a torn answer"));
-                    };
-                    let ty = u32::try_from(tl & u64::from(u32::MAX)).unwrap_or(u32::MAX);
-                    let len = usize::try_from(tl >> 32).unwrap_or(usize::MAX);
-                    at += 32;
-                    let item = at.checked_add(len).and_then(|e| room.get(at..e));
-                    let Some(item) = item else {
-                        return Err(io::Error::other("a torn answer"));
-                    };
-                    last = Key {
-                        objectid,
-                        ty,
-                        offset,
-                    };
-                    if !each(last, item) {
+                    let (key, item, rest) =
+                        split_first(answers).ok_or_else(|| io::Error::other("a torn answer"))?;
+                    if !each(key, item) {
                         return Ok(());
                     }
-                    at += len;
+                    answers = rest;
+                    last = Some(key);
                 }
-                if last >= to {
-                    return Ok(());
+                match last {
+                    Some(last) if last < to => next = after(last),
+                    _ => return Ok(()),
                 }
-                next = after(last);
             }
         }
     }
 
+    /// The first of ANSWERS, its key and what it holds, and those after it;
+    /// None where it is torn.
+    fn split_first(answers: &[u8]) -> Option<(Key, &[u8], &[u8])> {
+        // autorewritten
+        // struct btrfs_ioctl_search_header: transid, objectid, offset, type,
+        // len.
+        let (head, rest) = answers.split_at_checked(32)?;
+        let key = Key {
+            objectid: u64_at(head, 8)?,
+            ty: u32_at(head, 24)?,
+            offset: u64_at(head, 16)?,
+        };
+        let len = usize::try_from(u32_at(head, 28)?).ok()?;
+        let (item, rest) = rest.split_at_checked(len)?;
+        Some((key, item, rest))
+    }
+
     /// The key right after K.
     fn after(k: Key) -> Key {
+        // autorewritten
+        let key = |objectid, ty, offset| Key {
+            objectid,
+            ty,
+            offset,
+        };
         if k.offset < u64::MAX {
-            Key {
-                offset: k.offset + 1,
-                ..k
-            }
+            key(k.objectid, k.ty, k.offset + 1)
         } else if k.ty < 255 {
-            Key {
-                ty: k.ty + 1,
-                offset: 0,
-                ..k
-            }
+            key(k.objectid, k.ty + 1, 0)
         } else {
-            Key {
-                objectid: k.objectid + 1,
-                ty: 0,
-                offset: 0,
-            }
+            key(k.objectid + 1, 0, 0)
         }
     }
 
@@ -906,6 +914,76 @@ pub(crate) mod kernel {
         // SAFETY: any byte of a u64 is a u8, whose alignment is 1; the
         // length is the slice's own, and it is borrowed for as long.
         unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Key, after, split_first};
+
+        fn key(objectid: u64, ty: u32, offset: u64) -> Key {
+            Key {
+                objectid,
+                ty,
+                offset,
+            }
+        }
+
+        #[test]
+        fn a_search_goes_on_at_the_very_next_key() {
+            // autorewritten
+            const MAX: u64 = u64::MAX;
+            for (last, next) in [
+                (key(5, 1, 0), key(5, 1, 1)),
+                (key(5, 1, MAX - 1), key(5, 1, MAX)),
+                (key(5, 1, MAX), key(5, 2, 0)),
+                (key(5, 254, MAX), key(5, 255, 0)),
+                (key(5, 255, 0), key(5, 255, 1)),
+                (key(5, 255, MAX), key(6, 0, 0)),
+            ] {
+                assert_eq!(after(last), next, "{last:?}");
+            }
+        }
+
+        /// An item of the key (7, 8, 9), said to be of LEN bytes, as the kernel gives it.
+        fn answer(len: u32, item: &[u8]) -> Vec<u8> {
+            // autorewritten
+            let mut b = Vec::new();
+            for field in [u64::MAX, 7, 9] {
+                b.extend(field.to_le_bytes());
+            }
+            for field in [8, len] {
+                b.extend(field.to_le_bytes());
+            }
+            b.extend(item);
+            b
+        }
+
+        #[test]
+        fn answers_are_read_one_after_the_other() {
+            let answers = [answer(5, b"first"), answer(0, b""), answer(4, b"last")].concat();
+            let mut rest = &answers[..];
+            for expected in [&b"first"[..], b"", b"last"] {
+                let (k, item, after_it) = split_first(rest).unwrap();
+                assert_eq!((k, item), (key(7, 8, 9), expected));
+                rest = after_it;
+            }
+            assert_eq!(rest, b"");
+        }
+
+        #[test]
+        fn a_torn_answer_is_none() {
+            // autorewritten
+            let whole = answer(4, b"item");
+            assert!(split_first(&whole).is_some());
+            // Within its head, and within the item.
+            for len in 0..whole.len() {
+                assert_eq!(split_first(&whole[..len]), None, "{len} bytes");
+            }
+            // Longer than all the room there is.
+            for len in [5, u32::MAX] {
+                assert_eq!(split_first(&answer(len, b"item")), None, "{len}");
+            }
+        }
     }
 }
 

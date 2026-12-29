@@ -243,81 +243,94 @@ fn read_stderr(
     (kept.into(), dropped)
 }
 
-/// Waits for CHILD (PID), stopping it (SIGTERM, then with KILL SIGKILL
-/// after `GRACE`) once OVER, STOP or HALT is set or TIMEOUT has passed:
-/// why it was stopped, if it was, and its status.
+/// What the caller's flags ask for, the stop flag first.
+fn flagged(call: &Call<'_>) -> Option<End> {
+    let set = |flag: Option<&AtomicBool>| flag.is_some_and(|f| f.load(Ordering::SeqCst));
+    if set(call.stop) {
+        Some(End::Stopped)
+    } else if set(call.halt) {
+        Some(End::Halted)
+    } else {
+        None
+    }
+}
+
+/// How a child that wasn't stopped ended.
+fn ended(status: std::process::ExitStatus) -> End {
+    use std::os::unix::process::ExitStatusExt;
+    match status.code() {
+        Some(code) => End::Exit(code),
+        None => End::Signal(status.signal().unwrap_or(0)),
+    }
+}
+
+/// Waits until CHILD, running CALL, has ended.  Stops it once OVER or one of
+/// CALL's flags is set, or its time is up: one SIGTERM, then with `kill` a
+/// SIGKILL after `GRACE`, again at each turn.  Why it was stopped is then how
+/// it ended, whatever its status, even if that can't be had.
 fn wait(
     child: &mut std::process::Child,
-    pid: i32,
+    call: &Call<'_>,
     over: &AtomicBool,
-    (stop, halt): (Option<&AtomicBool>, Option<&AtomicBool>),
-    (timeout, kill): (Option<Duration>, bool),
-) -> (Option<End>, std::io::Result<std::process::ExitStatus>) {
+) -> std::io::Result<End> {
+    // autorewritten
     let start = Instant::now();
+    // Why it was stopped, and when.
     let mut stopped: Option<(End, Instant)> = None;
     let mut nap = Duration::from_millis(5);
     loop {
-        match child.try_wait() {
-            Ok(Some(s)) => return (stopped.map(|(why, _)| why), Ok(s)),
-            Ok(None) => {}
-            Err(e) => return (stopped.map(|(why, _)| why), Err(e)),
+        match (child.try_wait(), stopped) {
+            (Ok(None), _) => {}
+            (_, Some((why, _))) => return Ok(why),
+            (Ok(Some(status)), None) => return Ok(ended(status)),
+            (Err(e), None) => return Err(e),
         }
         let now = Instant::now();
-        match stopped {
-            None => {
-                let why = if over.load(Ordering::SeqCst) {
-                    Some(End::TooMuch)
-                } else if stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-                    Some(End::Stopped)
-                } else if halt.is_some_and(|s| s.load(Ordering::SeqCst)) {
-                    Some(End::Halted)
-                } else if timeout.is_some_and(|t| now.duration_since(start) >= t) {
-                    Some(End::TimedOut)
-                } else {
-                    None
-                };
-                if let Some(why) = why {
-                    sys::kill(pid, sys::SIGTERM);
-                    stopped = Some((why, now));
-                }
-            }
-            Some((_, at)) if kill && now.duration_since(at) >= GRACE => {
+        if let Some((_, at)) = stopped {
+            if call.kill && now.duration_since(at) >= GRACE {
                 let _ = child.kill();
             }
-            Some(_) => {}
+        } else {
+            let late = call.timeout.is_some_and(|t| now.duration_since(start) >= t);
+            let why = if over.load(Ordering::SeqCst) {
+                Some(End::TooMuch)
+            } else {
+                flagged(call).or(late.then_some(End::TimedOut))
+            };
+            if let Some(why) = why {
+                // It hasn't been waited for, so its pid is still its own.
+                if let Ok(pid) = i32::try_from(child.id()) {
+                    sys::kill(pid, sys::SIGTERM);
+                }
+                stopped = Some((why, now));
+            }
         }
         std::thread::sleep(nap);
         nap = (nap * 2).min(Duration::from_millis(100));
     }
 }
 
+/// What READER read: nothing if it panicked (in the caller's `each`).
+fn joined<T: Default>(reader: Option<std::thread::ScopedJoinHandle<'_, T>>) -> T {
+    reader.and_then(|r| r.join().ok()).unwrap_or_default()
+}
+
 /// Runs CALL to its end, each filtered standard error line also given to
-/// EACH as it comes.  When the stop flag is set already, it isn't started
-/// (`End::Stopped`).
+/// EACH as it comes.  When one of its flags is set already, it isn't started
+/// (`End::Stopped`, `End::Halted`).
 ///
 /// # Errors
 ///
 /// It couldn't be started, or waited for (the reason).
 pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, String> {
+    // autorewritten
+    let name = call.exe.name().display();
     let mut log = call.log.and_then(|f| f.try_clone().ok());
     // The command line holds no secret (the driver's argv never does);
     // filtered all the same.
-    log_line(
-        log.as_mut(),
-        &call.redactor.line(&format!(
-            "$ {} {}",
-            call.exe.name().display(),
-            call.argv.join(" ")
-        )),
-    );
-    let unstarted = if call.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-        Some(End::Stopped)
-    } else if call.halt.is_some_and(|s| s.load(Ordering::SeqCst)) {
-        Some(End::Halted)
-    } else {
-        None
-    };
-    if let Some(end) = unstarted {
+    let line = format!("$ {name} {}", call.argv.join(" "));
+    log_line(log.as_mut(), &call.redactor.line(&line));
+    if let Some(end) = flagged(call) {
         log_line(log.as_mut(), &format!("rustic-bko {end}"));
         return Ok(Ran {
             end,
@@ -326,57 +339,38 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
             stderr_dropped: 0,
         });
     }
+
     let mut child = spawn(command(call)).map_err(|e| {
-        let (name, start) = (call.exe.name(), call.exe.start());
-        let copy = if start == name {
+        let start = call.exe.start();
+        let copy = if start == call.exe.name() {
             String::new()
         } else {
             format!(" (its checked copy, {})", start.display())
         };
-        format!("{}{copy} couldn't be started: {e}", name.display())
+        format!("{name}{copy} couldn't be started: {e}")
     })?;
-    let pid = i32::try_from(child.id()).unwrap_or(0);
-    let over = AtomicBool::new(false);
-    let out = child.stdout.take();
-    let err = child.stderr.take();
-    let (stopped, status, mut stdout, (stderr, stderr_dropped)) = std::thread::scope(|s| {
-        let out_thread = out.map(|o| {
-            let over = &over;
-            let max = call.stdout_max;
-            s.spawn(move || read_stdout(o, max, over))
-        });
-        let err_thread = err.map(|e| {
-            let red = call.redactor;
+    let over = &AtomicBool::new(false);
+    let (waited, mut stdout, (stderr, stderr_dropped)) = std::thread::scope(|s| {
+        let out = child.stdout.take();
+        let out = out.map(|o| s.spawn(move || read_stdout(o, call.stdout_max, over)));
+        let err = child.stderr.take().map(|e| {
             let log = log.as_ref().and_then(|f| f.try_clone().ok());
-            s.spawn(move || read_stderr(e, red, log, each))
+            s.spawn(move || read_stderr(e, call.redactor, log, each))
         });
-        let (stopped, status) = wait(
-            &mut child,
-            pid,
-            &over,
-            (call.stop, call.halt),
-            (call.timeout, call.kill),
-        );
-        let stdout = out_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-        let stderr = err_thread.and_then(|t| t.join().ok()).unwrap_or_default();
-        (stopped, status, stdout, stderr)
+        let waited = wait(&mut child, call, over);
+        // The readers end when nobody has the pipes open any more: not the
+        // child, nor one that it started and left behind.
+        (waited, joined(out), joined(err))
     });
-    // Over the limit is said as that, however it ended (a closed pipe's
-    // SIGPIPE, or the SIGTERM sent here).
-    let end = match (stopped, status) {
+
+    let end = match waited {
+        // Said as that however it ended: of the closed pipe's SIGPIPE, of the
+        // SIGTERM sent here, or by itself before either.
         _ if over.load(Ordering::SeqCst) => End::TooMuch,
-        (Some(why), _) => why,
-        (None, Ok(s)) => {
-            use std::os::unix::process::ExitStatusExt;
-            match (s.code(), s.signal()) {
-                (Some(c), _) => End::Exit(c),
-                (None, Some(sig)) => End::Signal(sig),
-                (None, None) => End::Signal(0),
-            }
-        }
-        (None, Err(e)) => {
+        Ok(end) => end,
+        Err(e) => {
             stdout.fill(0);
-            return Err(format!("{}: {e}", call.exe.name().display()));
+            return Err(format!("{name}: {e}"));
         }
     };
     if end == End::TooMuch {

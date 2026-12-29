@@ -12,10 +12,6 @@ use super::commands::{Builder, Cmd, efi_dedupe};
 use super::layout::mounts_btrfs;
 use crate::json::Value;
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
-
 /// The loader Qubes's installer puts on the ESP, and its NVRAM entry's name.
 pub const LOADER: &str = "EFI/qubes/grubx64.efi";
 pub const ENTRY: &str = "Qubes OS";
@@ -180,87 +176,72 @@ impl Builder<'_> {
     /// source's NVRAM had none for it on the layout's disks (a dump taken
     /// where the NVRAM isn't the source's).  Made last, so it comes first.
     pub(crate) fn qubes_entry(&mut self) -> Vec<Cmd> {
-        let loader = format!("\\{}", LOADER.replace('/', "\\"));
-        let order: Vec<String> = self
-            .layout
-            .v
-            .at(&["boot", "efi", "boot_order"])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|x| x.as_str().map(str::to_string))
-            .collect();
-        let on_layout = |part: &str| {
-            self.layout
-                .disks
-                .iter()
-                .any(|d| d.parts.iter().any(|p| p.name == part))
+        // autorewritten
+        let layout = self.layout;
+
+        let order = layout.arr(&["boot", "efi", "boot_order"]);
+        let in_order = |number: &str| order.iter().any(|n| n.as_str() == Some(number));
+        // The NVRAM has it as \EFI\..., in upper or lower case.
+        let is_loader = |file: &str| {
+            file.replace('\\', "/")
+                .trim_start_matches('/')
+                .eq_ignore_ascii_case(LOADER)
         };
-        let made = self
-            .layout
-            .arr(&["boot", "efi", "entries"])
-            .iter()
-            .any(|e| {
-                s(e, "number").is_some_and(|n| order.contains(&n))
-                    && s(e, "file").is_some_and(|f| {
-                        f.replace('/', "\\")
-                            .trim_start_matches('\\')
-                            .eq_ignore_ascii_case(&loader[1..])
-                    })
-                    && e.at(&["partition", "device"])
-                        .and_then(Value::as_str)
-                        .is_some_and(on_layout)
-            });
+        let on_layout = |part: &str| {
+            let mut parts = layout.disks.iter().flat_map(|d| &d.parts);
+            parts.any(|p| p.name == part)
+        };
+        let made = layout.arr(&["boot", "efi", "entries"]).iter().any(|e| {
+            e.get_str("number").is_some_and(in_order)
+                && e.get_str("file").is_some_and(is_loader)
+                && e.str_at(&["partition", "device"]).is_some_and(on_layout)
+        });
         if made {
             return Vec::new();
         }
-        let holds = |esp: &Value| {
-            esp.at(&["contents", "files"])
-                .and_then(Value::as_array)
-                .is_some_and(|f| {
-                    f.iter().any(|f| {
-                        f.get("path")
-                            .and_then(Value::as_str)
-                            .is_some_and(|p| p.eq_ignore_ascii_case(LOADER))
-                    })
-                })
+
+        // The ESP that holds the loader, else the first.
+        let holds_loader = |esp: &&Value| {
+            esp.arr_at(&["contents", "files"])
+                .iter()
+                .filter_map(|f| f.get_str("path"))
+                .any(|path| path.eq_ignore_ascii_case(LOADER))
         };
-        let esps = self.layout.arr(&["boot", "esps"]).to_vec();
-        let Some(part) = esps
-            .iter()
-            .find(|e| holds(e))
-            .or_else(|| esps.first())
-            .and_then(|e| s(e, "device"))
-        else {
+        let esps = layout.arr(&["boot", "esps"]);
+        let esp = esps.iter().find(holds_loader).or(esps.first());
+        let Some(part) = esp.and_then(|e| e.get_str("device")) else {
             self.problems.push(format!(
                 "Qubes OS: the dump has no ESP, so there's nowhere for {LOADER}"
             ));
             return Vec::new();
         };
-        let Some((disk, num)) = self.layout.disks.iter().find_map(|d| {
-            d.parts
-                .iter()
-                .find(|p| p.name == part)
-                .map(|p| (d.name.clone(), p.number))
-        }) else {
+
+        let disk_and_number = layout.disks.iter().find_map(|d| {
+            let p = d.parts.iter().find(|p| p.name == part)?;
+            Some((&d.name, p.number))
+        });
+        let Some((disk, number)) = disk_and_number else {
             self.notes.push(format!(
                 "Qubes OS: its ESP {part} isn't on the layout's disks; no boot entry made"
             ));
             return Vec::new();
         };
-        let Some(tgt) = self.names.mapping.target_of(&disk) else {
+        let Some(target) = self.names.mapping.target_of(disk) else {
             return Vec::new();
         };
+
+        let dev = format!("/dev/{target}");
+        let loader = format!("\\{}", LOADER.replace('/', "\\"));
         vec![
-            efi_dedupe(&format!("/dev/{tgt}"), num, &loader),
+            efi_dedupe(&dev, number, &loader),
             Cmd::new(&[
                 "efibootmgr",
                 "--quiet",
                 "--create",
                 "--disk",
-                &format!("/dev/{tgt}"),
+                &dev,
                 "--part",
-                &num.to_string(),
+                &number.to_string(),
                 "--label",
                 ENTRY,
                 "--loader",

@@ -389,12 +389,14 @@ fn kill_group(pid: i32, sig: std::ffi::c_int) {
 /// PID's process group, start time and whether it is a zombie, from
 /// `PROC/PID/stat` (Linux's).
 fn stat_of(proc: &Path, pid: &str) -> Option<(i32, u64, bool)> {
-    let s = crate::ns::read_lossy(proc.join(pid).join("stat")).ok()?;
+    let stat = crate::ns::read_lossy(proc.join(pid).join("stat")).ok()?;
     // pid (comm) state ppid pgrp ...: comm may hold any byte, spaces and
-    // ')' too.
-    let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
-    let zombie = matches!(f.first().copied(), Some("Z" | "X"));
-    Some((f.get(2)?.parse().ok()?, f.get(19)?.parse().ok()?, zombie))
+    // ')' too, so the fields are counted from the last ')': the 3rd is the
+    // first after it.
+    let after_comm: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let field = |n: usize| after_comm.get(n - 3).copied();
+    let zombie = matches!(field(3), Some("Z" | "X"));
+    Some((field(5)?.parse().ok()?, field(22)?.parse().ok()?, zombie))
 }
 
 /// The group a hook started as PID leads (it is its session's leader).
@@ -403,33 +405,35 @@ fn group_of(pid: i32) -> Option<Group> {
     Some(Group { pgid: pid, start })
 }
 
-/// G's members still running under PROC: the processes of its group
-/// started no earlier than its leader; none when the leader's number is
-/// another process's now (a group is never given a number in use, so a
-/// group of that number with its leader gone is G's, but for a new process
-/// of that number that made a group and left: not guarded against).
+/// G's members still running under PROC, in order: the processes of its
+/// group started no earlier than its leader.  There are none when the
+/// leader's number is another process's now.  (A group is never given a
+/// number in use, so a group of that number with its leader gone is G's,
+/// but for a new process of that number that made a group and left: not
+/// guarded against.)
 fn members(proc: &Path, g: Group) -> Vec<i32> {
+    // autorewritten
     if g.pgid <= 1 {
         return Vec::new();
     }
-    if stat_of(proc, &g.pgid.to_string()).is_some_and(|(_, start, _)| start != g.start) {
+    let leader = stat_of(proc, &g.pgid.to_string());
+    if leader.is_some_and(|(_, start, _)| start != g.start) {
         return Vec::new();
     }
-    let Ok(rd) = std::fs::read_dir(proc) else {
+    let running_member = |name: &str| {
+        let pid: i32 = name.parse().ok()?;
+        let (pgrp, start, zombie) = stat_of(proc, name)?;
+        (pgrp == g.pgid && start >= g.start && !zombie).then_some(pid)
+    };
+    let Ok(entries) = std::fs::read_dir(proc) else {
         return Vec::new();
     };
-    let mut out: Vec<i32> = rd
+    let mut pids: Vec<i32> = entries
         .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let pid = name.to_str()?;
-            let n: i32 = pid.parse().ok()?;
-            let (pgrp, start, zombie) = stat_of(proc, pid)?;
-            (pgrp == g.pgid && start >= g.start && !zombie).then_some(n)
-        })
+        .filter_map(|e| running_member(e.file_name().to_str()?))
         .collect();
-    out.sort_unstable();
-    out
+    pids.sort_unstable();
+    pids
 }
 
 /// Ends what a killed run's hook left running in its group G (its leader
@@ -438,21 +442,19 @@ fn members(proc: &Path, g: Group) -> Vec<i32> {
 /// none is left or `GRACE` has passed.  The members killed, and those still
 /// there (in the kernel's hands).  Never this process, never group 1.
 pub fn end_group(g: Group) -> (Vec<i32>, Vec<i32>) {
+    // autorewritten
     let me = i32::try_from(std::process::id()).unwrap_or(0);
-    let proc = Path::new("/proc");
     let mut killed = std::collections::BTreeSet::new();
     let until = Instant::now() + GRACE;
     loop {
-        let m: Vec<i32> = members(proc, g).into_iter().filter(|p| *p != me).collect();
-        if m.is_empty() {
-            return (killed.into_iter().collect(), Vec::new());
+        let mut left = members(Path::new("/proc"), g);
+        left.retain(|pid| *pid != me);
+        if left.is_empty() || Instant::now() >= until {
+            return (killed.into_iter().collect(), left);
         }
-        if Instant::now() >= until {
-            return (killed.into_iter().collect(), m);
-        }
-        for p in &m {
-            sys::kill(*p, sys::SIGKILL);
-            killed.insert(*p);
+        for pid in left {
+            sys::kill(pid, sys::SIGKILL);
+            killed.insert(pid);
         }
         std::thread::sleep(Duration::from_millis(50));
     }

@@ -13,6 +13,7 @@
 use super::Content;
 use crate::bytes::{ByteSource, hex};
 use crate::json::{Obj, Value};
+use std::ffi::CStr;
 
 /// The size of a label, which starts at a multiple of it.
 const LABEL_SIZE: u64 = 256 << 10;
@@ -355,197 +356,156 @@ impl Xdr<'_> {
 /// The native encoding: libnvpair's in-memory nvpairs copied out.  Each
 /// pair is size (i32), name length (i16, with its NUL), reserved (i16),
 /// element count (i32), type (i32), the name, then the value 8-aligned
-/// from the pair's start; a size of 0 ends a list.  Embedded nvlists follow
-/// right after the pair that holds them, each ended the same way.
+/// from the pair's start (pairs themselves start at 12 in the blob, so not
+/// from the blob's); a size of 0 ends a list.  Embedded nvlists follow right
+/// after the pair that holds them, each ended the same way.
+fn unpack_native(b: &[u8]) -> Result<Value, String> {
+    let little = matches!(b, [_, 1, ..]);
+    // The pairs come after the header and the list's version and flags.
+    let (_, rest) = b.split_at(12);
+    Native { little, rest }.list(0)
+}
+
 struct Native<'a> {
-    b: &'a [u8],
-    i: usize,
     little: bool,
+    /// What is still to be read, of the blob or of one pair's value.
+    rest: &'a [u8],
 }
 
 impl Native<'_> {
-    fn n<const N: usize>(&self, o: usize) -> Result<[u8; N], String> {
-        let s = self
-            .b
-            .get(o..o.checked_add(N).ok_or("bad offset")?)
-            .ok_or("nvlist truncated")?;
-        let mut a: [u8; N] = s.try_into().map_err(|_| "nvlist truncated".to_string())?;
-        if !self.little {
-            a.reverse();
-        }
-        Ok(a)
-    }
-    fn u16(&self, o: usize) -> Result<u16, String> {
-        self.n::<2>(o).map(u16::from_le_bytes)
-    }
-    fn u32(&self, o: usize) -> Result<u32, String> {
-        self.n::<4>(o).map(u32::from_le_bytes)
-    }
-    fn u64(&self, o: usize) -> Result<u64, String> {
-        self.n::<8>(o).map(u64::from_le_bytes)
-    }
-    fn cstr_until(&self, o: usize, limit: usize) -> Result<String, String> {
-        let rest = self.b.get(o..limit).ok_or("nvlist truncated")?;
-        let end = rest
-            .iter()
-            .position(|&c| c == 0)
-            .ok_or("unterminated string")?;
-        Ok(String::from_utf8_lossy(&rest[..end]).into_owned())
-    }
-
+    /// The list that starts here, inside DEPTH others.
     fn list(&mut self, depth: usize) -> Result<Value, String> {
+        // autorewritten
         if depth > MAX_DEPTH {
             return Err("nvlist nested too deeply".into());
         }
-        let mut o = Obj::new();
+        let mut list = Obj::new();
         loop {
-            let start = self.i;
-            let size = self.u32(start)? as usize;
+            let start = self.rest;
+            let size = self.number(u32::from_le_bytes)? as usize;
             if size == 0 {
-                self.i += 4;
-                break;
+                return Ok(list.build());
             }
-            let name_len = self.u16(start + 4)? as usize;
-            let nelem = self.u32(start + 8)?;
-            let typ = self.u32(start + 12)? as i32;
-            // Bound every nvpair header, aligned value offset, string, and
-            // element array strictly within `start..end`.
-            let end = start
-                .checked_add(size)
-                .filter(|&e| e <= self.b.len())
-                .ok_or("bad nvpair size")?;
-            let voff = (16usize.saturating_add(name_len) + 7) & !7;
-            if name_len == 0 || size < voff || nelem > MAX_ELEMENTS {
+            let name_len = usize::from(self.number(u16::from_le_bytes)?);
+            let _reserved = self.number(u16::from_le_bytes)?;
+            let nelem = self.number(u32::from_le_bytes)?;
+            let data_type = self.number(u32::from_le_bytes)?;
+
+            let (pair, next_pair) = start.split_at_checked(size).ok_or("bad nvpair size")?;
+            let name_end = 16 + name_len;
+            let value_start = name_end.next_multiple_of(8);
+            let name = pair.get(16..name_end).ok_or("bad nvpair size")?;
+            let mut data = Native {
+                little: self.little,
+                rest: pair.get(value_start..).ok_or("bad nvpair size")?,
+            };
+            if name_len == 0 || nelem > MAX_ELEMENTS {
                 return Err("bad nvpair size".into());
             }
-            let name = self.cstr_until(start + 16, start + 16 + name_len)?;
-            // The value is 8-aligned from the pair's start (pairs themselves
-            // start at 12 in the file, so not from the file's).
-            let v = start + voff;
-            let check_end = |p: usize, len: usize| -> Result<(), String> {
-                p.checked_add(len)
-                    .filter(|&e| e <= end)
-                    .map(|_| ())
-                    .ok_or_else(|| "nvlist truncated".into())
+            let name = c_string(name)?;
+
+            self.rest = next_pair;
+            let value = match data_type {
+                DATA_TYPE_NVLIST => self.list(depth + 1)?,
+                DATA_TYPE_NVLIST_ARRAY => self.array(nelem, |native| native.list(depth + 1))?,
+                _ => data.value(data_type, nelem)?,
             };
-            let scalar = |w: usize, signed: bool| -> Result<Value, String> {
-                check_end(v, w)?;
-                let raw = match w {
-                    1 => u64::from(self.n::<1>(v)?[0]),
-                    2 => u64::from(self.u16(v)?),
-                    4 => u64::from(self.u32(v)?),
-                    _ => self.u64(v)?,
-                };
-                Ok(if signed {
-                    let shift = 64 - 8 * w as u32;
-                    Value::Int(((raw << shift) as i64) >> shift)
-                } else {
-                    Value::UInt(raw)
-                })
-            };
-            let elem = |k: usize, w: usize, signed: bool| -> Result<Value, String> {
-                let p = v
-                    .checked_add(k.checked_mul(w).ok_or("bad offset")?)
-                    .ok_or("bad offset")?;
-                check_end(p, w)?;
-                let raw = match w {
-                    1 => u64::from(self.n::<1>(p)?[0]),
-                    2 => u64::from(self.u16(p)?),
-                    4 => u64::from(self.u32(p)?),
-                    _ => self.u64(p)?,
-                };
-                Ok(if signed {
-                    let shift = 64 - 8 * w as u32;
-                    Value::Int(((raw << shift) as i64) >> shift)
-                } else {
-                    Value::UInt(raw)
-                })
-            };
-            let value = match typ {
-                1 => Value::Bool(true),
-                2 | 23 => scalar(1, false)?,
-                22 => scalar(1, true)?,
-                3 => scalar(2, true)?,
-                4 => scalar(2, false)?,
-                5 => scalar(4, true)?,
-                6 => scalar(4, false)?,
-                21 => {
-                    check_end(v, 4)?;
-                    Value::Bool(self.u32(v)? != 0)
-                }
-                7 => scalar(8, true)?,
-                8 | 18 => scalar(8, false)?,
-                9 => Value::Str(self.cstr_until(v, end)?),
-                10 => {
-                    check_end(v, nelem as usize)?;
-                    Value::Str(crate::bytes::hex(&self.b[v..v + nelem as usize]))
-                }
-                11..=16 | 24..=26 => {
-                    let (w, signed) = match typ {
-                        11 => (2, true),
-                        12 => (2, false),
-                        13 => (4, true),
-                        14 => (4, false),
-                        15 => (8, true),
-                        16 => (8, false),
-                        24 => (4, false),
-                        25 => (1, true),
-                        _ => (1, false),
-                    };
-                    let a = (0..nelem as usize)
-                        .map(|k| elem(k, w, signed))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    if typ == 24 {
-                        Value::Arr(
-                            a.into_iter()
-                                .map(|x| Value::Bool(x != Value::UInt(0)))
-                                .collect(),
-                        )
-                    } else {
-                        Value::Arr(a)
-                    }
-                }
-                17 => {
-                    // nelem pointers, then the strings one after another.
-                    let ptrs = (nelem as usize).checked_mul(8).ok_or("bad nvpair size")?;
-                    check_end(v, ptrs)?;
-                    let mut p = v + ptrs;
-                    let mut a = Vec::new();
-                    for _ in 0..nelem {
-                        let s = self.cstr_until(p, end)?;
-                        p += s.len() + 1;
-                        a.push(Value::Str(s));
-                    }
-                    Value::Arr(a)
-                }
-                19 | 20 => Value::Null, // filled in below
-                _ => Value::Null,
-            };
-            self.i = start + size;
-            let value = match typ {
-                19 => self.list(depth + 1)?,
-                20 => {
-                    let mut a = Vec::new();
-                    for _ in 0..nelem {
-                        a.push(self.list(depth + 1)?);
-                    }
-                    Value::Arr(a)
-                }
-                _ => value,
-            };
-            o.put(&name, value);
+            list.put(&name, value);
         }
-        Ok(o.build())
+    }
+
+    /// The value of a pair, whose bytes for it are all there is to read; Null
+    /// for a type not known here (double, ...).
+    fn value(&mut self, data_type: u32, nelem: u32) -> Result<Value, String> {
+        // autorewritten
+        Ok(match data_type {
+            DATA_TYPE_BOOLEAN => true.into(), // it has no value: present means true
+            DATA_TYPE_BOOLEAN_VALUE => self.number(boolean)?.into(),
+            DATA_TYPE_INT8 => self.number(i8::from_le_bytes)?.into(),
+            DATA_TYPE_BYTE | DATA_TYPE_UINT8 => self.number(u8::from_le_bytes)?.into(),
+            DATA_TYPE_INT16 => self.number(i16::from_le_bytes)?.into(),
+            DATA_TYPE_UINT16 => self.number(u16::from_le_bytes)?.into(),
+            DATA_TYPE_INT32 => self.number(i32::from_le_bytes)?.into(),
+            DATA_TYPE_UINT32 => self.number(u32::from_le_bytes)?.into(),
+            DATA_TYPE_INT64 => self.number(i64::from_le_bytes)?.into(),
+            DATA_TYPE_UINT64 | DATA_TYPE_HRTIME => self.number(u64::from_le_bytes)?.into(),
+            DATA_TYPE_STRING => c_string(self.rest)?.into(),
+
+            DATA_TYPE_BYTE_ARRAY => {
+                let bytes = self.rest.get(..nelem as usize);
+                hex(bytes.ok_or("nvlist truncated")?).into()
+            }
+            DATA_TYPE_BOOLEAN_ARRAY => self.numbers(nelem, boolean)?,
+            DATA_TYPE_INT8_ARRAY => self.numbers(nelem, i8::from_le_bytes)?,
+            DATA_TYPE_UINT8_ARRAY => self.numbers(nelem, u8::from_le_bytes)?,
+            DATA_TYPE_INT16_ARRAY => self.numbers(nelem, i16::from_le_bytes)?,
+            DATA_TYPE_UINT16_ARRAY => self.numbers(nelem, u16::from_le_bytes)?,
+            DATA_TYPE_INT32_ARRAY => self.numbers(nelem, i32::from_le_bytes)?,
+            DATA_TYPE_UINT32_ARRAY => self.numbers(nelem, u32::from_le_bytes)?,
+            DATA_TYPE_INT64_ARRAY => self.numbers(nelem, i64::from_le_bytes)?,
+            DATA_TYPE_UINT64_ARRAY => self.numbers(nelem, u64::from_le_bytes)?,
+            DATA_TYPE_STRING_ARRAY => self.strings(nelem)?,
+            _ => Value::Null,
+        })
+    }
+
+    /// NELEM 8-byte pointers, of no use here, then the strings one after another.
+    fn strings(&self, nelem: u32) -> Result<Value, String> {
+        // autorewritten
+        let mut at = nelem as usize * 8;
+        let mut strings = Vec::new();
+        for _ in 0..nelem {
+            let string = c_string(self.rest.get(at..).ok_or("nvlist truncated")?)?;
+            // The decoded text's length: after invalid UTF-8 that overshoots, as
+            // the character put in its place takes 3 bytes.
+            at += string.len() + 1;
+            strings.push(string);
+        }
+        Ok(strings.into())
+    }
+
+    fn numbers<const N: usize, T: Into<Value>>(
+        &mut self,
+        nelem: u32,
+        from_le_bytes: fn([u8; N]) -> T,
+    ) -> Result<Value, String> {
+        self.array(nelem, |native| native.number(from_le_bytes))
+    }
+
+    fn array<T: Into<Value>>(
+        &mut self,
+        nelem: u32,
+        element: impl Fn(&mut Self) -> Result<T, String>,
+    ) -> Result<Value, String> {
+        // autorewritten
+        let mut elements = Vec::new();
+        for _ in 0..nelem {
+            elements.push(element(self)?.into());
+        }
+        Ok(Value::Arr(elements))
+    }
+
+    /// The next N bytes, put in little-endian order, as a number.
+    fn number<const N: usize, T>(&mut self, from_le_bytes: fn([u8; N]) -> T) -> Result<T, String> {
+        let (bytes, rest) = self.rest.split_first_chunk().ok_or("nvlist truncated")?;
+        self.rest = rest;
+        let mut bytes = *bytes;
+        if !self.little {
+            bytes.reverse();
+        }
+        Ok(from_le_bytes(bytes))
     }
 }
 
-fn unpack_native(b: &[u8]) -> Result<Value, String> {
-    let mut n = Native {
-        b,
-        i: 12,
-        little: b[1] == 1,
-    };
-    n.list(0)
+/// A `boolean_t`, a C enum.
+fn boolean(bytes: [u8; 4]) -> bool {
+    bytes != [0; 4]
+}
+
+/// The text up to the NUL that must be in FIELD.
+fn c_string(field: &[u8]) -> Result<String, String> {
+    let text = CStr::from_bytes_until_nul(field).map_err(|_| "unterminated string")?;
+    Ok(text.to_string_lossy().into_owned())
 }
 
 /// Encodes JSON-ish values as an XDR nvlist, for tests: strings, u64s,

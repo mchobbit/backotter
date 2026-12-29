@@ -230,63 +230,72 @@ fn xfs_log_misfit(c: &Value) -> Option<String> {
     })
 }
 
-/// Volume group VG's sizes, which are counts of extents in the dump: why
-/// load can't work with them, as said to the user.  A thin pool or thin LV
-/// in a group whose extent size the dump doesn't give (probe/lvm.rs
-/// `vg_summary` leaves one out that is past 2^64 bytes) has no known size.
-/// And extents that together are past 2^64 bytes: from_json holds each
-/// number to 64 PiB (layout.rs `impossible_numbers`), not a group's sum of
-/// hundreds of them.  `thin_of`, fit.rs `resize_vg` and `fill_lv_at` ask it
-/// before they add any of them up.
+/// Why load can't work with volume group VG's sizes, which are counts of
+/// extents in the dump, as said to the user:
+/// - A thin pool or thin LV has no known size where the dump doesn't give
+///   the extent size (lvmtext.rs `vg_summary` writes null for one that is
+///   past 2^64 bytes).
+/// - Extents that together are past 2^64 bytes: those of one LV's segments,
+///   of all the LVs' striped segments, or of all the PVs.  `from_json` holds
+///   each number to 64 PiB (layout.rs `impossible_numbers`), not a group's
+///   sum of hundreds of them.
+///
+/// `thin_of`, fit.rs `resize_vg` and `fill_lv_at` ask it before they add any
+/// of them up.
 pub(crate) fn vg_impossible(vg: &Value) -> Option<String> {
-    let list = |v: &Value, k: &str| -> Vec<Value> {
-        v.get(k).and_then(Value::as_array).cloned().unwrap_or_default()
-    };
-    let named = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
-    let name = named(vg);
-    let ext = u(vg, "extent_size_bytes");
-    let past = |what: String| {
-        Some(format!(
-            "{what} past 2^64 bytes, which no disk has: the dump is damaged, or the group's metadata was"
-        ))
-    };
-    // A sum of extent counts, in bytes (of extents of a byte where the size
-    // isn't known: no sum is less than its count).
-    fn sum(counts: impl Iterator<Item = u64>, ext: Option<u64>) -> Option<u64> {
-        let mut n = 0u64;
-        for c in counts {
-            n = n.checked_add(c)?;
-        }
-        n.checked_mul(ext.unwrap_or(1).max(1))
-    }
-    let bytes = |counts: &mut dyn Iterator<Item = u64>| sum(counts, ext);
-    let lvs = list(vg, "logical_volumes");
-    for lv in &lvs {
-        let segs = list(lv, "segments");
-        let ln = named(lv);
-        let thin = segs
-            .iter()
-            .any(|g| matches!(g.get("type").and_then(Value::as_str), Some("thin-pool" | "thin")));
-        if ext.is_none() && thin {
+    // autorewritten
+    let extent_size = u(vg, "extent_size_bytes");
+    let vg_name = vg.get_str("name").unwrap_or("?");
+    let lvs = vg.arr_at(&["logical_volumes"]);
+    for lv in lvs {
+        let segments = lv.arr_at(&["segments"]);
+        let lv_name = format!("{vg_name}/{}", lv.get_str("name").unwrap_or("?"));
+        let thin = segments.iter().any(|s| matches!(s.get_str("type"), Some("thin-pool" | "thin")));
+        if thin && extent_size.is_none() {
             return Some(format!(
-                "the dump doesn't give {name}'s extent size (extent_size_bytes), so the size of {name}/{ln} isn't known"
+                "the dump doesn't give {vg_name}'s extent size (extent_size_bytes), so the size of {lv_name} isn't known"
             ));
         }
-        if bytes(&mut segs.iter().filter_map(|g| u(g, "extent_count"))).is_none() {
-            return past(format!("the extent_count of {name}/{ln}'s segments together is"));
+        if extents_overflow(segments, "extent_count", extent_size) {
+            return Some(past_all_disks(&format!("the extent_count of {lv_name}'s segments")));
         }
     }
-    let striped = lvs.iter().flat_map(|lv| list(lv, "segments")).filter(|g| {
-        g.get("type").and_then(Value::as_str) == Some("striped")
-    });
-    if bytes(&mut striped.filter_map(|g| u(&g, "extent_count"))).is_none() {
-        return past(format!("the extent_count of {name}'s logical volumes together is"));
+    // (Only striped segments, linear ones among them, take the PVs' extents;
+    // the other kinds, a RAID's or a thin LV's, lie on other LVs.)
+    let striped = lvs
+        .iter()
+        .flat_map(|lv| lv.arr_at(&["segments"]))
+        .filter(|s| s.get_str("type") == Some("striped"));
+    if extents_overflow(striped, "extent_count", extent_size) {
+        return Some(past_all_disks(&format!("the extent_count of {vg_name}'s logical volumes")));
     }
-    let pvs = list(vg, "physical_volumes");
-    if bytes(&mut pvs.iter().filter_map(|p| u(p, "pe_count"))).is_none() {
-        return past(format!("the pe_count of {name}'s physical volumes together is"));
+    if extents_overflow(vg.arr_at(&["physical_volumes"]), "pe_count", extent_size) {
+        return Some(past_all_disks(&format!("the pe_count of {vg_name}'s physical volumes")));
     }
     None
+}
+
+/// Whether the extents that ENTRIES count in KEY are together past 2^64
+/// bytes.  Where the extent size isn't known, or is 0, an extent is taken as a
+/// byte: no sum in bytes is less than its count.
+fn extents_overflow<'a>(
+    entries: impl IntoIterator<Item = &'a Value>,
+    key: &str,
+    extent_size: Option<u64>,
+) -> bool {
+    // autorewritten
+    entries
+        .into_iter()
+        .filter_map(|e| u(e, key))
+        .try_fold(0, u64::checked_add)
+        .and_then(|extents| extents.checked_mul(extent_size.unwrap_or(1).max(1)))
+        .is_none()
+}
+
+fn past_all_disks(counts: &str) -> String {
+    format!(
+        "{counts} together is past 2^64 bytes, which no disk has: the dump is damaged, or the group's metadata was"
+    )
 }
 
 /// The partitions of LAYOUT that end past where the table sfdisk makes on

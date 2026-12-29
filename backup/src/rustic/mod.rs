@@ -793,43 +793,43 @@ impl Rustic {
     ///
     /// The drive can't be synced: what it was given may not be on it.
     pub fn fresh(&self) -> Result<(), Failed> {
-        self.drive.as_deref().map_or(Ok(()), |d| {
-            d.fresh().map_err(|e| {
-                Failed::refused("check", format!("the backup drive can't be synced: {e}"))
-            })
-        })
+        let Some(drive) = self.drive.as_deref() else {
+            return Ok(());
+        };
+        drive
+            .fresh()
+            .map_err(|e| Failed::refused("check", format!("the backup drive can't be synced: {e}")))
     }
 
-    /// `check`: IDS (none: every snapshot), reading READ.  A check that
-    /// found something is `passed: false`, not an error.  Its findings
-    /// are read from every line of its standard error, however many.  A
-    /// local repository's packs are then judged (`judged`).
+    /// `check`: IDS (none: every snapshot), reading READ. A check that
+    /// found something is `passed: false`, not an error. Its findings are
+    /// read from every line of its standard error, however many. A local
+    /// repository's packs are then judged (`judged`).
     ///
     /// # Errors
     ///
     /// It couldn't check (the repository didn't open, the backend failed
     /// before the check could end, it was stopped): any end but exit 0,
-    /// or exit 1 with rustic's "check found errors!".  A local
+    /// or exit 1 with rustic's "check found errors!". A local
     /// repository's drive that can't be synced, or no longer answers.
     pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
-        let every = match read {
+        if read == ReadData::None {
             // No pack read: none to judge.
-            ReadData::None => return self.check_with(argv::check(ids, read)),
-            ReadData::All => true,
-            ReadData::Subset { .. } | ReadData::New { .. } => false,
-        };
+            return self.check_with(argv::check(ids, read));
+        }
+        let every = read == ReadData::All;
         self.fresh()?;
-        let c = self.check_with(argv::check(ids, read))?;
-        self.judged(ids, every, c)
+        let checked = self.check_with(argv::check(ids, read))?;
+        self.judged(ids, every, checked)
     }
 
     /// `check --read-data --read-data-packs-from=FILE ID...` (Run step
     /// 14): the trees of the snapshots IDS (at least one; which packs are
     /// read doesn't depend on them), and in full exactly the packs FILE
-    /// names (whole IDs, white space between them), no other.  A named
+    /// names (whole IDs, white space between them), no other. A named
     /// pack the repository has only in the index is a finding
     /// (`PackTrouble::Missing`); one the index hasn't is
-    /// `PackTrouble::NotIndexed`, not damage (both by the whole ID).  FILE
+    /// `PackTrouble::NotIndexed`, not damage (both by the whole ID). FILE
     /// is the caller's own record of the packs (a file in state): it must
     /// name at least one pack, else rustic-bko refuses (`Failed`).
     ///
@@ -839,91 +839,114 @@ impl Rustic {
     /// absolute, or names no pack or a word that isn't a whole pack ID.
     pub fn check_packs(&self, ids: &[String], file: &Path) -> Result<Checked, Failed> {
         self.fresh()?;
-        let c = self.check_with(argv::check_packs(ids, file))?;
-        self.judged(ids, false, c)
+        let checked = self.check_with(argv::check_packs(ids, file))?;
+        self.judged(ids, false, checked)
     }
 
     /// What C, a check of the snapshots IDS on a local repository, says of
-    /// its packs, judged against the drive.  When the trees couldn't be
+    /// its packs, judged against the drive. When the trees couldn't be
     /// walked rustic-bko read no pack and named none: the packs the index
-    /// names are read by name (EVERY one, or the tree packs).  Each pack it
-    /// couldn't read, or didn't find, is then read once more: whole, it is
-    /// no finding; failing again, it is damaged.  Nothing is, unless the
-    /// drive still answers.
+    /// names are read by name (EVERY one, or the tree packs). Each pack it
+    /// couldn't read, or didn't find, is then read once more (`judge_doubtful`).
+    /// None counts as damaged unless the drive still answers.
     ///
     /// # Errors
     ///
     /// The drive doesn't answer, or a call failed: nothing is known of the
     /// packs.
     fn judged(&self, ids: &[String], every: bool, mut c: Checked) -> Result<Checked, Failed> {
-        let Some(drive) = self.drive.as_deref().filter(|_| !c.passed) else {
+        // autorewritten
+        let Some(drive) = self.drive.as_deref() else {
             return Ok(c);
         };
-        let answers = || {
-            drive.answers().map_err(|e| {
-                Failed::refused(
-                    "check",
-                    format!("the backup drive doesn't answer ({e}), so no pack counts as damaged"),
-                )
-            })
-        };
-        answers()?;
+        if c.passed {
+            return Ok(c);
+        }
+        Self::still_answers(drive)?;
         // A tree the index lacks stops it too: with no pack damaged,
         // `check --repair` tags its snapshot and reads again.
         let gone = every && c.findings.missing_trees > 0 && !c.findings.damaged().is_empty();
         if c.findings.unread_trees > 0 || gone {
             c.findings.add_packs(self.read_by_name(ids, every)?);
         }
-        let doubtful: Vec<String> = c
+        self.judge_doubtful(drive, &mut c)?;
+        if !c.findings.damaged().is_empty() {
+            // It may have gone during those reads.
+            Self::still_answers(drive)?;
+        }
+        Ok(c)
+    }
+
+    /// Fails when DRIVE no longer answers: a read that failed then says
+    /// nothing about the pack.
+    fn still_answers(drive: &dyn Drive) -> Result<(), Failed> {
+        drive.answers().map_err(|e| {
+            Failed::refused(
+                "check",
+                format!("the backup drive doesn't answer ({e}), so no pack counts as damaged"),
+            )
+        })
+    }
+
+    /// Reads each pack that C couldn't read, or didn't find, from DRIVE once
+    /// more: whole, it is no finding; failing again, it is what that read
+    /// says. C passes if one at least was read, no error is left but
+    /// rustic-bko's own last word (that it found some), and none of its
+    /// lines went unlisted.
+    fn judge_doubtful(&self, drive: &dyn Drive, c: &mut Checked) -> Result<(), Failed> {
+        // autorewritten
+        let doubtful: Vec<&str> = c
             .findings
             .packs
             .iter()
             .filter(|p| matches!(p.kind, PackTrouble::Unreadable | PackTrouble::Missing))
-            .map(|p| p.id.clone())
+            .map(|p| p.id.as_str())
             .collect();
-        if !doubtful.is_empty() {
-            let known: BTreeSet<String> = self.list_index_packs()?.into_iter().collect();
-            let mut names = BTreeSet::new();
-            let mut packs = BTreeSet::new();
-            for name in doubtful {
-                let ids: Vec<String> = known
-                    .range(name.clone()..)
-                    .take_while(|id| id.starts_with(&name))
-                    .cloned()
-                    .collect();
-                if !ids.is_empty() {
-                    names.insert(name);
-                    packs.extend(ids);
-                }
-            }
-            let mut now = Vec::new();
-            for id in &packs {
-                if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
-                    return Err(Failed {
-                        end: Some(End::Stopped),
-                        ..Failed::refused("check", "")
-                    });
-                }
-                now.extend(self.read_again(drive, id));
-            }
-            c.findings.read_again(&names, now);
-            c.passed = !names.is_empty()
-                && c.findings.left_out == 0
-                && c.findings
-                    .errors
-                    .iter()
-                    .all(|e| e.contains("check found errors"));
+        if doubtful.is_empty() {
+            return Ok(());
         }
-        if !c.findings.damaged().is_empty() {
-            answers()?;
+        // A finding often gives an ID's first digits alone: every pack in
+        // the index whose ID starts so is read. A name that fits none is
+        // left out, and its finding stays.
+        let indexed: BTreeSet<String> = self.list_index_packs()?.into_iter().collect();
+        let mut names = BTreeSet::new();
+        let mut packs = BTreeSet::new();
+        for name in doubtful {
+            let ids: Vec<&String> = indexed
+                .range(name.to_string()..)
+                .take_while(|id| id.starts_with(name))
+                .collect();
+            if !ids.is_empty() {
+                names.insert(name.to_string());
+                packs.extend(ids);
+            }
         }
-        Ok(c)
+
+        let mut now = Vec::new();
+        for id in packs {
+            if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                return Err(Failed {
+                    end: Some(End::Stopped),
+                    ..Failed::refused("check", "")
+                });
+            }
+            now.extend(self.read_again(drive, id));
+        }
+        c.findings.read_again(&names, now);
+        c.passed = !names.is_empty()
+            && c.findings.left_out == 0
+            && c.findings
+                .errors
+                .iter()
+                .all(|e| e.contains("check found errors"));
+        Ok(())
     }
 
     /// The pack ID read once more from DRIVE, said in the log: what is
     /// wrong with it, None when nothing is.
     fn read_again(&self, drive: &dyn Drive, id: &str) -> Option<PackFinding> {
-        let (kind, why) = match drive.read_pack(id) {
+        // autorewritten
+        let (trouble, why) = match drive.read_pack(id) {
             PackRead::Whole => (None, "whole".to_string()),
             PackRead::Wrong => (
                 Some(PackTrouble::Corrupt),
@@ -936,7 +959,7 @@ impl Rustic {
         let line = format!("pack {id}, read once more: {why}");
         let mut log = self.log.as_ref().and_then(|f| f.try_clone().ok());
         exec::log_line(log.as_mut(), &format!("bko-backup: {line}"));
-        kind.map(|kind| PackFinding {
+        trouble.map(|kind| PackFinding {
             id: id.to_string(),
             kind,
             line,
@@ -944,48 +967,46 @@ impl Rustic {
     }
 
     /// The packs the index names, EVERY one or its tree packs, read in full
-    /// by name (`check_packs`): what is found of them.  Which snapshot of
-    /// IDS (none: any) it names doesn't matter.
+    /// by name (`check_packs`): what is found of them. Which snapshot it
+    /// names doesn't matter: the first of IDS, or the newest there is.
     fn read_by_name(&self, ids: &[String], every: bool) -> Result<Findings, Failed> {
+        // autorewritten
         let packs = self.index_packs(every)?;
         let id = match ids.first() {
             Some(id) => id.clone(),
             None => match self.snapshots()?.pop() {
-                Some(s) => s.id,
+                Some(newest) => newest.id,
                 None => return Ok(Findings::default()),
             },
         };
         if packs.is_empty() {
             return Ok(Findings::default());
         }
-        let file = self.globals.profile.with_file_name(BY_NAME);
+        // In the run's private directory, beside the profile.
+        let profile = &self.globals.profile;
+        let dir = profile.parent().unwrap_or(profile);
         let list = format!("{}\n", packs.join("\n"));
-        let dir = file.parent().unwrap_or(&file);
         crate::state::write_file(dir, BY_NAME, list.as_bytes())
             .map_err(|e| Failed::refused("check", e))?;
-        self.check_with(argv::check_packs(&[id], &file))
-            .map(|c| c.findings)
+        let checked = self.check_with(argv::check_packs(&[id], &dir.join(BY_NAME)))?;
+        Ok(checked.findings)
     }
 
     /// Runs a `check` of ARGS.
     fn check_with(&self, args: Result<Vec<String>, String>) -> Result<Checked, Failed> {
+        // autorewritten
         let mut findings = Findings::default();
         let mut found_errors = false;
-        let ran = self.run_with("check", args, false, 4 * MIB, None, &mut |l| {
-            findings.add(l);
-            found_errors |= l.contains("check found errors!");
+        let ran = self.run_with("check", args, false, 4 * MIB, None, &mut |line| {
+            findings.add(line);
+            found_errors |= line.contains("check found errors!");
         })?;
-        match ran.end {
-            End::Exit(0) => Ok(Checked {
-                passed: findings.errors.is_empty(),
-                findings,
-            }),
-            End::Exit(1) if found_errors => Ok(Checked {
-                passed: false,
-                findings,
-            }),
-            _ => Err(Failed::of("check", &ran)),
-        }
+        let passed = match ran.end {
+            End::Exit(0) => findings.errors.is_empty(),
+            End::Exit(1) if found_errors => false,
+            _ => return Err(Failed::of("check", &ran)),
+        };
+        Ok(Checked { passed, findings })
     }
 
     /// `tag` ID (a whole ID): the snapshot as it is after the change,

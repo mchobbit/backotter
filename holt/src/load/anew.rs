@@ -1162,15 +1162,16 @@ fn not_copied<'a>(
     system: &System,
     sys: &Sys,
 ) -> Vec<(&'a String, &'a String, String)> {
-    let mine = |tgt: &String| {
-        let t = system.disk(tgt)?;
+    // autorewritten
+    let mut out = Vec::new();
+    for (src, tgt) in &mapping.pairs {
+        let Some(t) = system.disk(tgt) else { continue };
         let made = disk_says(LEFT, t, system, sys).is_some();
-        (made && status::copied_onto(tgt, system, sys).is_none()).then(|| t.path())
-    };
-    let targets = mapping.pairs.iter();
-    targets
-        .filter_map(|(src, tgt)| Some((src, tgt, mine(tgt)?)))
-        .collect()
+        if made && status::copied_onto(tgt, system, sys).is_none() {
+            out.push((src, tgt, t.path()));
+        }
+    }
+    out
 }
 
 /// Whether files are in the tree, mounted now, that no copy of this session's
@@ -1183,10 +1184,12 @@ pub(crate) fn by_hand(
     mapping: &Mapping,
     built: &Built,
 ) -> bool {
-    !not_copied(mapping, system, sys).is_empty() && {
-        let now = target::prepare(layout, opts, sys).system;
-        a_file(&now, sys, &opts.target, built).is_some()
+    // autorewritten
+    if not_copied(mapping, system, sys).is_empty() {
+        return false;
     }
+    let now = target::prepare(layout, opts, sys).system;
+    a_file(&now, sys, &opts.target, built).is_some()
 }
 
 /// The marks once stage S, from mount on, has ended well, of the targets that
@@ -1199,6 +1202,7 @@ pub(crate) fn settled(
     system: &System,
     sys: &Sys,
 ) -> Vec<(String, String)> {
+    // autorewritten
     let was = left(mapping, system, sys);
     let by_hand = (found || was.by_hand) && !not_copied(mapping, system, sys).is_empty();
     let now = Left {
@@ -1206,11 +1210,14 @@ pub(crate) fn settled(
         booted: by_hand && (s == Stage::Boot || was.booted),
         ..Left::default()
     };
+    // (A mark for each of these targets, in their order.)
     let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
-    let made = targets.map(|t| disk_says(LEFT, t, system, sys).is_some());
     let marks = status::disk_marks(LEFT, &now.text(), mapping, system, sys);
-    let marks = marks.into_iter().zip(made).filter(|x| x.1);
-    marks.map(|x| x.0).collect()
+    let marks = marks.into_iter().zip(targets);
+    marks
+        .filter(|(_, t)| disk_says(LEFT, t, system, sys).is_some())
+        .map(|(mark, _)| mark)
+        .collect()
 }
 
 /// Why this run's copy may not begin: files are there that no copy of this
@@ -1223,25 +1230,28 @@ pub(crate) fn copy_problems(
     mapping: &Mapping,
     built: &Built,
 ) -> Vec<Problem> {
+    // autorewritten
     let targets = not_copied(mapping, system, sys);
     if opts.repo.is_none() || targets.is_empty() {
         return Vec::new();
     }
     let was = left(mapping, system, sys);
-    let (what, then) = match a_file(system, sys, &opts.target, built) {
-        Some(file) => (
+    let (what, then) = if let Some(file) = a_file(system, sys, &opts.target, built) {
+        (
             format!("{file} is there, and this session's load didn't copy it"),
             "go on with --only boot, then --only close",
-        ),
-        None if !was.by_hand => return Vec::new(),
-        None => (
+        )
+    } else if was.by_hand {
+        (
             "this session's load didn't copy the files that are there".into(),
             if was.booted {
                 "nothing is left to do"
             } else {
                 "go on with --only open, --only mount, --only boot, then --only close"
             },
-        ),
+        )
+    } else {
+        return Vec::new();
     };
     targets
         .into_iter()
@@ -1262,15 +1272,19 @@ pub(crate) fn copy_problems(
 /// Not one at the top of one whose name starts with a dot, as mkfs and mount
 /// leave some (.nilfs, .sujournal).
 fn a_file(system: &System, sys: &Sys, target: &str, built: &Built) -> Option<String> {
+    // autorewritten
     let real = |node: &str| {
         let p = sys.p(node);
         std::fs::canonicalize(&p).unwrap_or(p)
     };
     let made: Vec<PathBuf> = built.filesystems.iter().map(|x| real(&x.0)).collect();
     let mounts: Vec<PathBuf> = system.mounts.iter().map(|m| sys.p(&m.target)).collect();
-    let mut under = system.mounts.iter().filter(|m| {
-        let below = m.target.strip_prefix(target);
+    let under_target = |dir: &str| {
+        let below = dir.strip_prefix(target);
         below.is_some_and(|x| x.is_empty() || x.starts_with('/'))
+    };
+    let mut under = system.mounts.iter().filter(|m| {
+        under_target(&m.target)
             && !crate::mounts::hidden(&system.mounts, m)
             && (built.datasets.contains(&m.source) || made.contains(&real(&m.source)))
     });
@@ -1282,6 +1296,7 @@ fn a_file(system: &System, sys: &Sys, target: &str, built: &Built) -> Option<Str
 /// The first file (with something in it) or symlink in DIR or below, not in
 /// MOUNTS; TOP: DIR is the top of a file system.
 fn first_file(dir: &Path, mounts: &[PathBuf], top: bool) -> Option<PathBuf> {
+    // autorewritten
     let mut below = Vec::new();
     for e in std::fs::read_dir(dir).ok()?.filter_map(Result::ok) {
         let Ok(kind) = e.file_type() else { continue };
@@ -1289,7 +1304,8 @@ fn first_file(dir: &Path, mounts: &[PathBuf], top: bool) -> Option<PathBuf> {
             continue;
         }
         let path = e.path();
-        if kind.is_symlink() || kind.is_file() && e.metadata().is_ok_and(|m| m.len() > 0) {
+        let holds_something = || e.metadata().is_ok_and(|m| m.len() > 0);
+        if kind.is_symlink() || kind.is_file() && holds_something() {
             return Some(path);
         }
         if kind.is_dir() && !mounts.contains(&path) {

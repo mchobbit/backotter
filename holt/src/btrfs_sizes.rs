@@ -264,6 +264,14 @@ pub(crate) struct Walk<'a> {
     memory: u64,
 }
 
+fn key(objectid: u64, ty: u32, offset: u64) -> Key {
+    Key {
+        objectid,
+        ty,
+        offset,
+    }
+}
+
 impl<'a> Walk<'a> {
     /// A walk of ALL that ends at UNTIL, and before it takes MEMORY bytes.
     pub(crate) fn new(
@@ -272,12 +280,13 @@ impl<'a> Walk<'a> {
         until: Instant,
         memory: u64,
     ) -> Self {
-        let of = |s: &Subject| [s.base, s.clone_from];
+        // autorewritten
+        let sources = all.iter().flat_map(|s| [s.base, s.clone_from]);
         Walk {
             trees,
             seen: Seen::default(),
             files: Files::default(),
-            sources: all.iter().flat_map(of).flatten().collect(),
+            sources: sources.flatten().collect(),
             until,
             memory,
         }
@@ -286,80 +295,64 @@ impl<'a> Walk<'a> {
     /// What S holds, after those walked before it; and, where the walk
     /// ended before its end, why: what is counted then is part of it.
     pub(crate) fn subvolume(&mut self, s: &Subject) -> (Held, Option<Stop>) {
+        // autorewritten
         let mut held = Held::default();
         let hidden = match self.hidden(s) {
-            Ok(h) => h,
-            Err(e) => return (held, Some(e)),
+            Ok(hidden) => hidden,
+            Err(stop) => return (held, Some(stop)),
         };
+        let at = self.enter(s);
         let (until, memory) = (self.until, self.memory);
         let (before, files) = (&self.seen, &mut self.files);
         let mut seen = Seen::default();
-        // (None: no other needs its files.)
-        let at = u32::try_from(files.walked.len()).ok();
-        let at = at.filter(|_| self.sources.contains(&s.id));
-        if let Some(at) = at {
-            files.walked.insert(s.id, at);
-        }
         let mut file: Option<File> = None;
         let mut stop = None;
-        let mut n = 0u32;
-        let searched = self.trees.search(
-            s.id,
-            Key {
-                objectid: ROOT_DIR,
-                ty: 0,
-                offset: 0,
-            },
-            Key {
-                objectid: LAST_INODE,
-                ty: 255,
-                offset: u64::MAX,
-            },
-            &mut |k, item| {
-                if n % 1024 == 0 {
-                    let used = before.bytes() + seen.bytes() + files.bytes();
-                    if Instant::now() >= until {
-                        stop = Some(Stop::Time);
-                        return false;
-                    }
-                    if used > memory {
-                        stop = Some(Stop::Memory);
-                        return false;
+        let mut items = 0u64;
+        let (first, last) = (key(ROOT_DIR, 0, 0), key(LAST_INODE, 255, u64::MAX));
+        let searched = self.trees.search(s.id, first, last, &mut |k, item| {
+            if items % 1024 == 0 {
+                let used = before.bytes() + seen.bytes() + files.bytes();
+                if Instant::now() >= until {
+                    stop = Some(Stop::Time);
+                } else if used > memory {
+                    stop = Some(Stop::Memory);
+                }
+                if stop.is_some() {
+                    return false;
+                }
+            }
+            items += 1;
+            if file.as_ref().is_some_and(|f| f.inode != k.objectid) {
+                end(file.take(), s, at, files, &mut held);
+            }
+            match (k.ty, &mut file) {
+                (INODE_ITEM, _) => {
+                    let Some(i) = inode(item) else {
+                        // Nobody can say what a damaged one is: it may be a file.
+                        held.files = true;
+                        return true;
+                    };
+                    let named = i.links > 0;
+                    held.files |= named && !i.directory;
+                    held.compressed |= i.flags & FLAG_COMPRESS != 0;
+                    if named && i.regular && !hidden.contains(&k.objectid) {
+                        file = Some(File {
+                            inode: k.objectid,
+                            size: i.size,
+                            whole_to: 0,
+                            solid: true,
+                            full: Bytes::default(),
+                            adds: Bytes::default(),
+                            list: DefaultHasher::new(),
+                        });
                     }
                 }
-                n = n.wrapping_add(1);
-                if file.as_ref().is_some_and(|f| f.inode != k.objectid) {
-                    end(file.take(), s, at, files, &mut held);
-                }
-                match k.ty {
-                    INODE_ITEM => {
-                        let i = inode(item);
-                        held.files |= i.as_ref().is_none_or(|i| !i.directory && i.links > 0);
-                        let Some(i) = i else { return true };
-                        held.compressed |= i.flags & FLAG_COMPRESS != 0;
-                        if i.regular && i.links > 0 && !hidden.contains(&k.objectid) {
-                            file = Some(File {
-                                inode: k.objectid,
-                                size: i.size,
-                                whole_to: 0,
-                                solid: true,
-                                full: Bytes::default(),
-                                adds: Bytes::default(),
-                                list: DefaultHasher::new(),
-                            });
-                        }
-                    }
-                    EXTENT_DATA => {
-                        if let Some(f) = &mut file {
-                            extent(f, k.offset, item, before, &mut seen);
-                        }
-                    }
-                    _ => {}
-                }
-                true
-            },
-        );
-        end(file.take(), s, at, files, &mut held);
+                (EXTENT_DATA, Some(f)) => extent(f, k.offset, item, before, &mut seen),
+                _ => {}
+            }
+            true
+        });
+        end(file, s, at, files, &mut held);
         self.seen.take(seen);
         let failed = searched.err().map(|e| match e.kind() {
             io::ErrorKind::NotFound if !s.live => Stop::Gone,
@@ -368,49 +361,67 @@ impl<'a> Walk<'a> {
         (held, stop.or(failed))
     }
 
+    /// Enters S among those walked, and gives its place there; None: no other needs
+    /// its files.
+    fn enter(&mut self, s: &Subject) -> Option<u32> {
+        if !self.sources.contains(&s.id) {
+            return None;
+        }
+        let at = u32::try_from(self.files.walked.len()).ok()?;
+        self.files.walked.insert(s.id, at);
+        Some(at)
+    }
+
     /// The inodes of S that its mount points hide.
     fn hidden(&mut self, s: &Subject) -> Result<HashSet<u64>, Stop> {
-        let mut out = HashSet::new();
-        for p in &s.mount_points {
-            let mut at = Some(ROOT_DIR);
-            for name in p.split('/').filter(|n| !n.is_empty()) {
-                let Some(dir) = at else { break };
-                at = self
-                    .entries(s.id, dir)?
-                    .into_iter()
-                    .find(|(n, _)| n == name.as_bytes())
-                    .map(|(_, i)| i);
-            }
-            let mut dirs: Vec<u64> = at.filter(|&i| i != ROOT_DIR).into_iter().collect();
-            while let Some(d) = dirs.pop() {
-                for (_, i) in self.entries(s.id, d)? {
-                    if out.insert(i) {
-                        dirs.push(i);
+        // autorewritten
+        let mut hidden = HashSet::new();
+        for path in &s.mount_points {
+            let mut dirs = match self.lookup(s.id, path)? {
+                None | Some(ROOT_DIR) => continue,
+                Some(dir) => vec![dir],
+            };
+            while let Some(dir) = dirs.pop() {
+                for (_, inode) in self.entries(s.id, dir)? {
+                    if hidden.insert(inode) {
+                        dirs.push(inode);
                     }
                 }
             }
         }
-        Ok(out)
+        Ok(hidden)
+    }
+
+    /// The inode at PATH in the tree TREE; None where there is none, or a subvolume.
+    fn lookup(&mut self, tree: u64, path: &str) -> Result<Option<u64>, Stop> {
+        // autorewritten
+        let mut at = ROOT_DIR;
+        for name in path.split('/').filter(|n| !n.is_empty()) {
+            let mut entries = self.entries(tree, at)?.into_iter();
+            let Some((_, inode)) = entries.find(|(n, _)| n == name.as_bytes()) else {
+                return Ok(None);
+            };
+            at = inode;
+        }
+        Ok(Some(at))
     }
 
     /// The entries of the directory DIR of the tree TREE, but for subvolumes.
     fn entries(&mut self, tree: u64, dir: u64) -> Result<Vec<(Vec<u8>, u64)>, Stop> {
+        // autorewritten
         if Instant::now() >= self.until {
             return Err(Stop::Time);
         }
-        let mut out = Vec::new();
-        let key = |offset| Key {
-            objectid: dir,
-            ty: DIR_INDEX,
-            offset,
-        };
-        let r = self
-            .trees
-            .search(tree, key(0), key(u64::MAX), &mut |_, item| {
-                out.extend(dir_entry(item));
-                true
-            });
-        r.map(|()| out).map_err(|e| Stop::Failed(e.to_string()))
+        let mut entries = Vec::new();
+        let (first, last) = (key(dir, DIR_INDEX, 0), key(dir, DIR_INDEX, u64::MAX));
+        let searched = self.trees.search(tree, first, last, &mut |_, item| {
+            entries.extend(dir_entry(item));
+            true
+        });
+        match searched {
+            Ok(()) => Ok(entries),
+            Err(e) => Err(Stop::Failed(e.to_string())),
+        }
     }
 }
 

@@ -57,27 +57,30 @@ fn first_device(source: &str) -> &str {
         .map_or(source, |(first, _)| first)
 }
 
-/// Each ZFS volume's pool, by the volume's kernel name: udev's links under
-/// DIR (`/dev/zvol/POOL/...`), which have a `+` for a space.
+/// Each ZFS volume's pool, by the volume's kernel name, from udev's links
+/// under DIR: `/dev/zvol/POOL/...`, with a `+` for a space in POOL.
 fn volumes(dir: &Path) -> BTreeMap<String, String> {
-    fn add(dir: &Path, pool: &str, out: &mut BTreeMap<String, String>) {
-        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let p = e.path();
-            if !p.is_symlink() {
-                add(&p, pool, out);
-            } else if let Ok(t) = std::fs::canonicalize(&p) {
-                if let Some(k) = t.file_name() {
-                    out.insert(k.to_string_lossy().into_owned(), pool.to_string());
-                }
-            }
-        }
-    }
     let mut out = BTreeMap::new();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+    for e in entries(dir) {
         let pool = e.file_name().to_string_lossy().replace('+', " ");
-        add(&e.path(), &pool, &mut out);
+        add_volumes(&e.path(), &pool, &mut out);
     }
     out
+}
+
+/// Adds the volumes of POOL linked in DIR and the folders in it.
+fn add_volumes(dir: &Path, pool: &str, out: &mut BTreeMap<String, String>) {
+    // autorewritten
+    for e in entries(dir) {
+        let path = e.path();
+        if !path.is_symlink() {
+            add_volumes(&path, pool, out);
+        } else if let Ok(node) = std::fs::canonicalize(&path)
+            && let Some(name) = node.file_name()
+        {
+            out.insert(name.to_string_lossy().into_owned(), pool.to_string());
+        }
+    }
 }
 
 /// What is under block device K, through partitions and stacks, as sysfs
@@ -86,40 +89,35 @@ fn volumes(dir: &Path) -> BTreeMap<String, String> {
 /// file system judged by itself) nor memory.
 fn under(sys: &Path, k: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    walk(sys, k, 0, &mut out);
+    add_under(&sys.join("class/block"), k, 0, &mut out);
     out
 }
 
-fn walk(sys: &Path, k: &str, depth: u32, out: &mut BTreeSet<String>) {
+/// Adds what is under K, itself DEPTH steps down, to OUT.  CLASS is sysfs's
+/// folder of all block devices.
+fn add_under(class: &Path, k: &str, depth: u32, out: &mut BTreeSet<String>) {
+    // autorewritten
+    // Damaged `slaves` could go in circles, or a name lead out of CLASS.
     if depth > 16 || k.contains('/') {
         return;
     }
-    let base = sys.join("class/block").join(k);
-    if base.join("partition").exists() {
-        if let Some(parent) = std::fs::canonicalize(&base).ok().and_then(|p| {
-            p.parent()
-                .and_then(Path::file_name)
-                .map(|n| n.to_string_lossy().into_owned())
-        }) {
-            walk(sys, &parent, depth + 1, out);
+    let device = class.join(k);
+    if device.join("partition").exists() {
+        // CLASS has links: the real folder is in the whole disk's.
+        let real = std::fs::canonicalize(&device).ok();
+        let disk = real.as_deref().and_then(Path::parent);
+        if let Some(name) = disk.and_then(Path::file_name) {
+            add_under(class, &name.to_string_lossy(), depth + 1, out);
         }
         return;
     }
-    let slaves: Vec<String> = std::fs::read_dir(base.join("slaves"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
-    if slaves.is_empty() {
-        let none = ["loop", "zram", "ram"].iter().any(|p| k.starts_with(p));
-        if base.exists() && !none {
-            out.insert(k.to_string());
-        }
-        return;
+    let slaves = sysfs_names(&device.join("slaves"));
+    for slave in &slaves {
+        add_under(class, slave, depth + 1, out);
     }
-    for s in slaves {
-        walk(sys, &s, depth + 1, out);
+    let file_or_memory = ["loop", "zram", "ram"].iter().any(|p| k.starts_with(p));
+    if slaves.is_empty() && device.exists() && !file_or_memory {
+        out.insert(k.to_string());
     }
 }
 
@@ -128,34 +126,43 @@ fn walk(sys: &Path, k: &str, depth: u32, out: &mut BTreeSet<String>) {
 /// `btrfs/FSID/devices/NAME`, `bcachefs/UUID/dev-N/block` (a link to the
 /// device).
 fn members(fs: &Path) -> Vec<Vec<String>> {
-    let names = |d: &Path| -> Vec<String> {
-        let mut v: Vec<String> = std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        v
-    };
+    // autorewritten
     let (btrfs, bcachefs) = (fs.join("btrfs"), fs.join("bcachefs"));
-    let mut out: Vec<Vec<String>> = names(&btrfs)
-        .iter()
-        .map(|id| names(&btrfs.join(id).join("devices")))
-        .collect();
-    for id in names(&bcachefs) {
-        let d = bcachefs.join(id);
-        let mut devs: Vec<String> = names(&d)
-            .iter()
-            .filter(|n| n.starts_with("dev-"))
-            .filter_map(|n| std::fs::read_link(d.join(n).join("block")).ok())
-            .filter_map(|l| Some(l.file_name()?.to_string_lossy().into_owned()))
-            .collect();
-        devs.sort();
-        out.push(devs);
+    let mut all = Vec::new();
+    for id in sysfs_names(&btrfs) {
+        all.push(sysfs_names(&btrfs.join(id).join("devices")));
     }
-    out.retain(|v| v.len() > 1);
-    out
+    for id in sysfs_names(&bcachefs) {
+        all.push(bcachefs_devices(&bcachefs.join(id)));
+    }
+    all.retain(|devices| devices.len() > 1);
+    all
+}
+
+/// The devices of the bcachefs whose sysfs folder is DIR, sorted.
+fn bcachefs_devices(dir: &Path) -> Vec<String> {
+    let mut devices: Vec<String> = sysfs_names(dir)
+        .iter()
+        .filter(|name| name.starts_with("dev-"))
+        .filter_map(|name| std::fs::read_link(dir.join(name).join("block")).ok())
+        .filter_map(|link| Some(link.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    devices.sort();
+    devices
+}
+
+/// The names in folder DIR, sorted.
+fn sysfs_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = entries(dir)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// What is in folder DIR: nothing when it can't be read.
+fn entries(dir: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
 fn read_trim(p: &Path) -> Option<String> {

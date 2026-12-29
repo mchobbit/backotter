@@ -198,11 +198,12 @@ pub type How = (String, &'static str, Option<Snapshot>);
 /// log needed; why not, when it needs a replay and no snapshot can be made.
 pub fn ready(sys: &Sys, dev: &str, kname: &str, tag: &str) -> (Log, Result<How, String>) {
     let log = state(sys, dev, kname);
-    if log.plain() {
-        return (log, Ok((dev.to_string(), CLEAN_OPTIONS, None)));
-    }
-    let r = snapshot(sys, dev, tag).map(|s| (s.dev.clone(), REPLAY_OPTIONS, Some(s)));
-    (log, r)
+    let how = if log.plain() {
+        Ok((dev.to_string(), CLEAN_OPTIONS, None))
+    } else {
+        snapshot(sys, dev, tag).map(|s| (s.dev.clone(), REPLAY_OPTIONS, Some(s)))
+    };
+    (log, how)
 }
 
 /// Mounts the XFS on DEV at DIR read-only as `ready` says: what was done.
@@ -212,38 +213,41 @@ pub fn ready(sys: &Sys, dev: &str, kname: &str, tag: &str) -> (Log, Result<How, 
 /// Why not: no snapshot for a log that needs a replay, or the mount failed
 /// (and its snapshot is removed).
 pub fn mount(sys: &Sys, dev: &str, kname: &str, dir: &str) -> Result<String, String> {
+    // autorewritten
     let (log, how) = ready(sys, dev, kname, "mount");
     let (from, opts, snap) = how.map_err(|e| {
         format!(
-            "{dev}: {}, and no throwaway snapshot to replay it into could be made ({e}): not mounted, as a mount without the log would read stale files and one with it would write {dev}",
+            "{dev}: {}, and no throwaway snapshot to replay it into could be made ({e}): \
+             not mounted, as a mount without the log would read stale files and one with it \
+             would write {dev}",
             why_replay(&log)
         )
     })?;
-    if sys
-        .run("mount", &["-t", "xfs", "-o", opts, &from, dir])
-        .is_none()
-    {
+    if sys.run("mount", &["-t", "xfs", "-o", opts, &from, dir]).is_none() {
         if let Some(s) = &snap {
             remove(sys, s);
         }
         return Err(format!("`mount -t xfs -o {opts} {from} {dir}` failed"));
     }
-    Ok(match (&log, snap) {
-        (Log::Active, _) => format!("{dev} at {dir}: the kernel had it mounted already; mounted read-only from that"),
-        (_, None) => format!("{dev} at {dir}: its log is clean; mounted read-only without recovery"),
+    let done = match (&log, snap) {
+        (Log::Active, _) => {
+            "the kernel had it mounted already; mounted read-only from that".to_string()
+        }
+        (_, None) => "its log is clean; mounted read-only without recovery".to_string(),
         (_, Some(s)) => {
-            let note = if release_when_unmounted(sys, &s) {
+            let undo = if release_when_unmounted(sys, &s) {
                 format!("`umount {dir}` removes the snapshot too")
             } else {
                 format!("`umount {dir}`, then `dmsetup remove {}`", s.name)
             };
             format!(
-                "{dev} at {dir}: {}: replayed into a throwaway snapshot ({}), {dev} not written; {note}",
+                "{}: replayed into a throwaway snapshot ({}), {dev} not written; {undo}",
                 why_replay(&log),
                 s.dev
             )
         }
-    })
+    };
+    Ok(format!("{dev} at {dir}: {done}"))
 }
 
 /// DIR as a mount point: absolute, not `/`, no `.` or `..`.

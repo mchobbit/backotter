@@ -25,13 +25,16 @@ use crate::sys::Sys;
 /// RAM, never in a backup's tree.
 pub const DEFAULT_DIR: &str = "/run/bko-holt/luks-headers";
 
-/// The largest header backup dump keeps and load reads back: a LUKS2
+/// The largest header backup dump keeps and load reads back.  A LUKS2
 /// header is two metadata copies of at most 4 MiB each and a keyslots area
 /// of at most 128 MiB (cryptsetup's --luks2-metadata-size and
 /// --luks2-keyslots-size), 136 MiB in all; the rest is room.
 pub const HEADER_MAX: u64 = 256 << 20;
 
-/// dump's options for them.
+/// `--keep-luks-header all`: every LUKS2 container's header.
+pub const ALL: &str = "all";
+
+/// dump's options for the headers.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Options {
     /// --keep-luks-header DEV: devices (kernel names, or /dev paths), or
@@ -42,45 +45,42 @@ pub struct Options {
     pub dir: Option<String>,
 }
 
-/// `--keep-luks-header all`: every LUKS2 container's header.
-pub const ALL: &str = "all";
-
 /// A header file's name: by the LUKS UUID, else by the device.
 pub fn file_name(uuid: Option<&str>, dev: &str) -> String {
-    let safe = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    match uuid.filter(|u| safe(u)) {
-        Some(u) => format!("luks2-header-{u}.img"),
-        None => format!("luks2-header-{}.img", plain(dev)),
+    format!("{}.img", file_stem(uuid, dev))
+}
+
+/// `file_name` without its `.img`.  A UUID is what the disk says it is: one
+/// with anything in it that a file's name shouldn't have isn't used.
+fn file_stem(uuid: Option<&str>, dev: &str) -> String {
+    let fits = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    match uuid.filter(|u| !u.is_empty() && u.bytes().all(fits)) {
+        Some(u) => format!("luks2-header-{u}"),
+        None => format!("luks2-header-{}", plain(dev)),
     }
 }
 
-/// DEV with a `_` for what a header file's name doesn't have.
+/// DEV with a `_` for each character but ASCII letters, digits, `-` and `_`.
 fn plain(dev: &str) -> String {
-    dev.replace(
-        |c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'),
-        "_",
-    )
+    let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
+    dev.replace(|c| !fits(c), "_")
 }
 
 /// `file_name`, with the device's name after it when one of USED, this
-/// dump's other header files, has that name: a cloned disk's container has
-/// the same UUID.
+/// dump's other header files, has that name (a cloned disk's container has
+/// the same UUID), and a number after that when one has that name too.
 fn unused_name(uuid: Option<&str>, dev: &str, used: &[String]) -> String {
-    let file = file_name(uuid, dev);
-    let long = format!(
-        "{}-{}",
-        file.strip_suffix(".img").unwrap_or(&file),
-        plain(dev)
-    );
-    std::iter::once(file.clone())
-        .chain(std::iter::once(format!("{long}.img")))
-        .chain((2..=used.len()).map(|i| format!("{long}-{i}.img")))
-        .find(|f| !used.contains(f))
-        .unwrap_or(file)
+    // autorewritten
+    let stem = file_stem(uuid, dev);
+    let with_dev = format!("{stem}-{}", plain(dev));
+    // With these there is one name more than USED has, so one is free.
+    let numbered = (2..=used.len()).map(|n| format!("{with_dev}-{n}"));
+    [stem, with_dev.clone()]
+        .into_iter()
+        .chain(numbered)
+        .map(|stem| format!("{stem}.img"))
+        .find(|file| !used.contains(file))
+        .unwrap_or_else(|| file_name(uuid, dev))
 }
 
 /// Every device in the dump that holds LUKS: (name, node, aliases, content).

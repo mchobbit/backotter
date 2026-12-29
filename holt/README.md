@@ -1095,7 +1095,7 @@ a flag is cleared, the flag is lost: running `load` again can't know it, as the
 dump doesn't have it.  Then set it by hand on the restored system, for instance
 `chflags schg /etc/zfs/zpool.cache`.  If the rescue system's `kern.securelevel`
 is above 0, `schg`, `sappnd` and `sunlnk` can't be cleared: the step says so,
-and that the rescue system must be started again first.  Three things differ:
+and that the rescue system must be started again first.  Four things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
   name, `load` writes a new file, gives it the old one's flags and deletes the old
@@ -1107,6 +1107,10 @@ and that the rescue system must be started again first.  Three things differ:
   `/boot`, a `.snap` or a `zpool.cache`.  Such a link that stays in the restored
   system is followed.  A `.snap` or `zpool.cache` that is a link itself is always
   left as it is.
+- `newfs` makes a `.snap` in the top folder of each UFS, and `load` removes it
+  where the dump says that the source had none.  One with something in it (made on
+  the source between the dump and the backup) stays as the backup has it, and a
+  warning says so.
 - `load` clears no flag for the copy of its own log in `/var/log/bko-holt`.  If a
   flag or anything else stops that copy, `load` warns and goes on.  What is there
   then can be from an earlier restore, or a part of this one's.

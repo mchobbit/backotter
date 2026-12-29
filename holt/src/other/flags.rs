@@ -34,10 +34,11 @@ pub(crate) use unheld;
 
 /// A UFS whose source had no .snap, and to which newfs gave one: $1 its top folder,
 /// whose times stay, by way of the file $2, and $3 the target.  Not where a link on the way
-/// (that no file system of the target is mounted on) leads out of that.
+/// (that no file system of the target is mounted on) leads out of that, nor one that has
+/// something in it: made on the source after the dump and before the backup.
 pub(crate) const NO_SNAP: &str = concat!(
     unheld!(),
-    r#" t=$(cd -P "$3" && pwd -P) || exit 1; u=$(cd -P "$1" 2>/dev/null && pwd -P) || exit 0; { [ -d "$u"/.snap ] && [ ! -L "$u"/.snap ]; } || exit 0; case $u/ in "$t"/*) ;; *) echo "warning: ${1#"$3"} leads out of the restored system while load runs (to $u): its .snap is left as it is" >&2; exit 0 ;; esac; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; trap '' HUP INT QUIT TERM; unheld "$u" gone "$u" "$2""#
+    r#" t=$(cd -P "$3" && pwd -P) || exit 1; u=$(cd -P "$1" 2>/dev/null && pwd -P) || exit 0; { [ -d "$u"/.snap ] && [ ! -L "$u"/.snap ]; } || exit 0; case $u/ in "$t"/*) ;; *) echo "warning: ${1#"$3"} leads out of the restored system while load runs (to $u): its .snap is left as it is" >&2; exit 0 ;; esac; [ -z "$(ls -A "$u"/.snap)" ] || { echo "warning: $(seen "$u"/.snap) has something in it, so it stays as the backup has it, though the source had no .snap when its layout was dumped. If you don't need it, delete it on the restored system" >&2; exit 0; }; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; trap '' HUP INT QUIT TERM; unheld "$u" gone "$u" "$2""#
 );
 
 /// `geli::backup_script`'s part that writes: in the folder `$b`, from the directory `$d`.
@@ -191,10 +192,22 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         // Nothing to clear: chflags isn't run.
         new("4000", "0");
         assert_eq!((go(&[]), r.calls()), (good.clone(), 0));
-        // rmdir fails (something is in it): an error, and the flags and times are back.
+        // From whole restores, 2026-12-29: one with something in it stopped load after the
+        // erase ("rmdir: Directory not empty").  It is the backup's, and stays as it is.
+        for of_snap in ["0", "400000"] {
+            let time = new("400000", "0");
+            std::fs::write(snap.join("x"), "s").unwrap();
+            r.flag(&snap, of_snap);
+            r.calls();
+            let was = mtime(&snap);
+            let said = "warning: /t/.snap has something in it, so it stays as the backup has it, though the source had no .snap when its layout was dumped. If you don't need it, delete it on the restored system\n";
+            assert_eq!((go(&[]), r.calls()), ((true, said.to_string()), 0));
+            assert_eq!((std::fs::read_to_string(snap.join("x")).unwrap().as_str(), mtime(&snap), r.flags(&snap).as_str()), ("s", was, of_snap));
+            assert_eq!((r.flags(&top).as_str(), mtime(&top)), ("400000", time));
+        }
+        // rmdir fails: an error, and the flags and times are back.
         let time = new("400000", "0");
-        std::fs::write(snap.join("x"), "").unwrap();
-        let (ok, said) = go(&[]);
+        let (ok, said) = go(&[("RM", "echo 'rmdir: x: Input/output error' >&2; exit 1")]);
         assert!(!ok && !said.contains("warning"), "{said}");
         assert_eq!((r.flags(&top).as_str(), mtime(&top)), ("400000", time));
         // Ctrl-C, Ctrl-\ and load's own stop don't end it in between.

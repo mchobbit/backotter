@@ -21,9 +21,10 @@ docs/design/mondo-guided.md, "In the private image").
         newest run folder in RUNS: OUT/steps.tsv, NAME.out and NAME.err of each step, `mounted` and
         `df-unpack`.  What bko-mondo unpack said in JSON becomes the page that it prints without
         --json, which judge.py reads.  It ends when guided-stop is there, beside OUT
-  guided.py calls RUN.LOG PAGE
+  guided.py calls RUN.LOG PAGE [--new-room TEXT]
         whether the calls that wrote are those that bko-mondo's own page PAGE prints, in that order,
-        with the erase before them.  Exit 1, and what differs, if not
+        with the erase before them.  With --new-room also whether each load has --fit, or none if
+        TEXT is empty: what `drive` was told.  Exit 1, and what differs, if not
 
 Only the standard library, and nothing of the image's own but what is on the screen."""
 
@@ -431,7 +432,7 @@ def writes(argv):
     return "--commit" in argv or [os.path.basename(argv[0]), *argv[1:2]] == ["bko-mondo", "unpack"]
 
 
-def calls(log, page):
+def calls(log, page, room=None):
     with open(log, encoding="utf-8", errors="surrogateescape") as f:
         did = [c[0] for c in commands(f.read()) if c[0] and writes(c[0])]
     with open(page, encoding="utf-8", errors="surrogateescape") as f:
@@ -445,6 +446,9 @@ def calls(log, page):
     options = {tuple(x for i, x in enumerate(c) if c[i - 1] in ("--map", "--only-disk", "--erase", "--fit")) for c in did if "--commit" in c}
     if len(options) != 1:
         raise Stop("not every load had the same options: %s" % sorted(options))
+    fit = [c for c in did if "--commit" in c and "--fit" in c]
+    if room is not None and bool(fit) != bool(room):
+        raise Stop("the new room was to go to the entry with %r, and no load has --fit" % room if room else "the new room was to stay unused: %s" % shlex.join(fit[0]))
     bad = [c for c in did if ("--only" in c and after(c, "--only") == "partition" or "--through" in c) and "--expect-plan" not in c]
     if bad:
         raise Stop("a call without the plan's hash: %s" % bad[0])
@@ -469,6 +473,8 @@ def main(argv):
             q.add_argument(n)
         if w == "unwritten":
             q.add_argument("serials", nargs="+")
+        if w == "calls":
+            q.add_argument("--new-room")
     a = p.parse_args(argv)
     try:
         if a.word == "drive":
@@ -477,7 +483,7 @@ def main(argv):
             return erase(a)
         if a.word == "unwritten":
             return unwritten(a.table, a.serials)
-        return watch(a.runs, a.out) if a.word == "watch" else calls(a.log, a.page)
+        return watch(a.runs, a.out) if a.word == "watch" else calls(a.log, a.page, a.new_room)
     except (Stop, OSError) as e:
         print("guided: %s" % e)
         return 1

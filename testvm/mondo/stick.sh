@@ -25,7 +25,8 @@
 #                   are those of the page that rescuer.sh follows
 #   --new-room TEXT with --guided: a larger disk's new room goes to the entry with TEXT, else it
 #                   stays unused
-#   --size GIB      the blank disk's size (16).  One disk, the layout's vda
+#   --size GIB      the blank disk's size (16).  One disk, the layout's vda.  What a larger one
+#                   makes larger is judged only with --guided
 #   --memory MIB    of the machine with the image (4096)
 #   --port N        for SSH (3895)
 #   --src FILE      fsmeta.py's record of the source's files, .json or .json.gz
@@ -311,7 +312,7 @@ if [[ -n $guided ]]; then
     # Without its steps nothing below can be judged.  (A restore that failed says so itself.)
     ((rc != 0 || after == 0)) || fail HARNESS "$(tail -n 1 "$O/guided-after")"
     ((rc != 0)) || cp "$O/restore/guided-run/layout.json" "$O/layout.json" || fail HARNESS "the command's run folder didn't come back"
-    ((rc != 0)) || python3 -I -B "$HERE/guided.py" calls "$O/restore/guided-run/run.log" "$O/restore/accept.out" >> "$O/guided.log" 2>&1 || fail COMPARE "$(says)"
+    ((rc != 0)) || python3 -I -B "$HERE/guided.py" calls "$O/restore/guided-run/run.log" "$O/restore/accept.out" --new-room "$room" >> "$O/guided.log" 2>&1 || fail COMPARE "$(says)"
     step_error() { says; }
 else
     TMO=10800 r steps; rc=$?; fetch

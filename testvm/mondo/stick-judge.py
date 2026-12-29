@@ -31,6 +31,9 @@ there is goes the same way as there:
                which options, must be as Mondo's log has it, by the layout.  A file that the
                package manager finds changed must be as the source's record has it
 
+On a larger disk (stick.sh --size, with --guided) the sizes have to be those that load's --fit
+gives, as holttest1d/judge.py works them out, and none without --fit but the disk's own.
+
 A btrfs without volumes.py's record of the source is HARNESS: a lost subvolume wouldn't show.
 
 A row is HARNESS, COMPARE, "not checked" (there is no record to hold it against, said
@@ -39,6 +42,7 @@ the page names what a subvolume became), "guess" (an open point of which no more
 one of judge.py's, whose SILENT is COMPARE here.  `judge` ends with 0, with 4 for COMPARE and with 5 for HARNESS.
 """
 import collections
+import copy
 import datetime
 import gzip
 import importlib.util
@@ -59,7 +63,8 @@ def module(path):
 
 def text_of(path):
     try:
-        return open(path, errors="replace").read()
+        with open(path, errors="replace") as f:
+            return f.read()
     except OSError:
         return ""
 
@@ -254,6 +259,111 @@ def subvolumes(d, j, f, layout, dst, out):
     return wrong
 
 
+def with_room(d, f, layout, dst, out):
+    """The LAYOUT as it has to be on a larger disk: the disk's size is DST's, and what `--fit` makes larger is as
+    large as holttest1d/judge.py works it out, from the sizes alone, as it does for cell.sh's `fit`.  And a
+    function that says whether another value may be DST's there: what mkfs or LVM choose for a size, no more.
+    None: the disk isn't larger."""
+    disks = [v["storage"]["disks"][0] for v in (layout, dst)]
+    more = disks[1]["size_bytes"] - disks[0]["size_bytes"]
+    given = text_of(f"{d}/restore/guided-run/options").splitlines()
+    fits = [given[i + 1] for i, x in enumerate(given[:-1]) if x == "--fit"]
+    if more <= 0 or len(layout["storage"]["disks"]) != 1:
+        return None
+    layout, name = copy.deepcopy(layout), disks[0]["name"]
+    layout["storage"]["disks"][0]["size_bytes"] += more
+    if not fits:
+        out.append(("test set-up", "machine", 1, "the disk is larger, and the new room stays unused", f"{more} bytes"))
+        return layout, lambda k, want, got: False
+    if fits not in ([f"{name}=fill"], [f"{name}=fill-lv"]):
+        out.append(("HARNESS", "machine", 1, "nothing here can work out what grows by this --fit", " ".join(fits)))
+        return None
+    # What a layout leaves out and a dump has: sizes that follow from others, and the end of the GPT.  Load takes
+    # the usual one: the copy of the table is behind it.
+    before = copy.deepcopy(layout)
+    before["storage"]["disks"][0]["size_bytes"] -= more
+    for x in before["storage"]["disks"][0]["partitions"]:
+        x.setdefault("size_bytes", x["sectors"] * disks[0]["logical_sector_size"])
+    for x in before["storage"]["disks"][0]["partitions"] + (before["storage"].get("dm_devices") or []):
+        c = x.get("content") or {}
+        if c.get("blocks") and c.get("block_size"):
+            c.setdefault("size_bytes", c["blocks"] * c["block_size"])
+    table, sector = before["storage"]["disks"][0]["partition_table"], disks[0]["logical_sector_size"]
+    if table["type"] == "gpt":
+        table.setdefault("last_usable_lba", disks[0]["size_bytes"] // sector - 2 - 128 * 128 // sector)
+    plan, flat, now = f.holt.fit_plan(before, more, None, fits[0].endswith("-lv")), {}, {}
+    if plan["problems"] or not plan["disks"][0]["amount"]:
+        out.append(("HARNESS", "machine", 1, "what grows by --fit couldn't be worked out", "; ".join(plan["problems"])))
+        return None
+    f.holt.flatten(before, "", flat)
+    f.holt.flatten(dst, "", now)
+    want = f.holt.fit_expect(plan, flat)
+    for path, value in want.items():
+        *up, last = path.split(".")
+        x = layout
+        for k in up:
+            x = x[int(k)] if isinstance(x, list) else x.get(k, {})
+        if "segments" not in up and ".partition_table." not in path:       # below, and not in a layout
+            x[last] = value
+    for v, g in plan["vgs"].items():
+        for i, segments in g["segments"].items():
+            layout["storage"]["lvm"]["volume_groups"][v]["logical_volumes"][i]["segments"] = segments
+    out.append(("test set-up", "machine", 1, f"the disk is larger, with --fit {fits[0]}: what has to grow by it, and how far, is as holttest1d/judge.py works it out", f"{more} bytes"))
+
+    def may(k, want_, got):
+        return bool(f.holt.fit_may_differ(k, got, plan, flat, want) or f.holt.lvm_seqno_why(k, want_, got, before, plan, flat, now))
+    return layout, may
+
+
+def sized(what, fact, text, dump, super_in):
+    """TEXT, one of disks_said's facts, with a word for each size in it that is the one in DUMP.  So two facts are
+    the same then if each is right for its own machine's sizes, and they differ in nothing else.  SUPER_IN is
+    holttest1d/judge.py's _ext_has_super."""
+    text, st = text or "", dump["storage"]
+    parts = st["disks"][0]["partitions"]
+    groups = (st.get("lvm") or {}).get("volume_groups") or []
+    gib = lambda m, n: "SIZE" if n is not None and abs(float(m) - n / 2**30) <= 0.00501 else m
+
+    def number(pattern, n):
+        nonlocal text
+        text = re.sub(pattern, lambda m: m[1] + "SIZE" if n is not None and int(m[2]) == n else m[0], text)
+    if fact == "partition":
+        number(r"(size=)(\d+)", next((p["sectors"] for p in parts if f"/dev/{p['name']}" == what), None))
+    elif (what, fact) == ("the disk", "last-lba"):
+        disk = st["disks"][0]
+        number(r"()(\d+)", disk["size_bytes"] // disk["logical_sector_size"] - 2 - 128 * 128 // disk["logical_sector_size"])
+    elif what.startswith("LV "):
+        sizes = [v["size_bytes"] for g in groups for v in g["logical_volumes"] if v["name"] == what[3:]]
+        text = re.sub(r"<?\b(\d+\.\d+)g\b", lambda m: gib(m[1], sizes[0] if len(sizes) == 1 else None), text)
+    elif what.startswith("PV "):
+        pvs = [(v["pe_count"] * g["extent_size_bytes"], v["dev_size_bytes"]) for g in groups for v in g["physical_volumes"] if f"/dev/{v['device']}" == what[3:]]
+        # Its size, what is free, the device's size.
+        m = re.search(r" <?(\d+\.\d+)g (\S+) <?(\d+\.\d+)g ", text)
+        if m and len(pvs) == 1:
+            text = f"{text[:m.start()]} {gib(m[1], pvs[0][0])} {m[2]} {gib(m[3], pvs[0][1])} {text[m.end():]}"
+    else:
+        has = [(f"/dev/{x['name']}", x["content"]) for x in parts] + [((x.get("dm") or {}).get("mapper_path"), x["content"]) for x in st.get("dm_devices") or []]
+        c = next((c for at, c in has if c and what in (f"{c['type']} {at}", f"{c['type']} {c['uuid']}")), {})
+        m = re.search(r"agcount=(\d+), agsize=", text)
+        if c.get("type") == "xfs" and fact == "data":
+            number(r"(blocks=)(\d+)", c.get("blocks"))
+        elif c.get("type") == "xfs" and fact == "meta-data" and m and c.get("blocks"):
+            number(r"(agsize=)(\d+)", -(-c["blocks"] // int(m[1])))
+        elif c.get("type") == "ext4" and c.get("block_size") == 4096 and c.get("blocks") and c.get("inodes") and text.isdigit():
+            # Load keeps the number of inodes, and so has fewer in each of more groups.
+            groups = -(-c["blocks"] // 32768)
+            each, table = c["inodes"] // groups, c["inodes"] // groups * c["inode_size"] // 4096
+            if fact == "Overhead clusters":
+                # Each group's table and two maps, the superblock and what goes with it where there is a copy, and the
+                # journal, of one of mke2fs's sizes.
+                copies = sum(super_in(g, c["features"]) for g in range(groups))
+                journal = int(text) - groups * (table + 2) - copies * (1 + -(-groups // 64) + 1024)
+                text = "SIZE" if journal in {1024 << i for i in range(9)} else text
+            else:
+                number(r"()(\d+)", {"Block count": c["blocks"], "Inode count": c["inodes"], "Inodes per group": each, "Inode blocks per group": table}.get(fact))
+    return text
+
+
 def machine(d, j, f, layout, uefi, out):
     """Returns what `subvolumes` does."""
     dst, own = j.same_place(json.load(open(f"{d}/dst-dump.json")), ())
@@ -265,7 +375,12 @@ def machine(d, j, f, layout, uefi, out):
         out.append(("named" if has == want else "COMPARE", "machine", 1, "whose list of packages it has: this bko-holt's dump doesn't say it, and the source's files say " + str(want), f"boot.package_db: {has}"))
     if layout["storage"].get("swaps"):
         layout["storage"]["swaps"] = j.on_disk(layout["storage"]["swaps"])
-    off, bad = j.held(layout, dst, {"storage": {}, "boot": {}}, set()), j.entries(layout, dst)
+    room = with_room(d, f, layout, dst, out)
+    off, bad = j.held(room[0] if room else layout, dst, {"storage": {}, "boot": {}}, set()), j.entries(layout, dst)
+    chosen = [k for k, (want, got) in off.items() if room and room[1](k, want, got)]
+    if chosen:
+        out.append(("named", "machine", len(chosen), "what mkfs or LVM choose for the new size [holttest1d/judge.py, fit_may_differ and lvm_seqno_why]",
+                    "; ".join(f"{k}: {off[k][0]} -> {off.pop(k)[1]}" for k in chosen)))
     for k, (want, got) in off.items():
         out.append(("COMPARE", "machine", 1, "the restored machine isn't what the layout says", f"{k}: {json.dumps(got)[:200]} and not {json.dumps(want)[:200]}"))
     if bad:
@@ -280,7 +395,10 @@ def machine(d, j, f, layout, uefi, out):
             out.append(("HARNESS", "machine", 1, "nothing of blkid or sfdisk on one of the sides", f"{len(was)} facts, {len(now)} facts"))
         noted, by = j.noted(layout, "not_recorded", layout, "storage.disks.0.partitions.0.uuid"), collections.defaultdict(list)
         for a, b in sorted(k for k in was.keys() | now.keys() if was.get(k) != now.get(k)):
-            by[allowed(a, b, was.get((a, b)), now.get((a, b)), noted)].append(f"{a}, {b}: {was.get((a, b))} -> {now.get((a, b))}")
+            why = allowed(a, b, was.get((a, b)), now.get((a, b)), noted)
+            if not why and room and sized(a, b, was.get((a, b)), layout, f.holt._ext_has_super) == sized(a, b, now.get((a, b)), dst, f.holt._ext_has_super):
+                why = "a size on the larger disk: the one that the restored machine's dump has, which was compared with the layout above"
+            by[why].append(f"{a}, {b}: {was.get((a, b))} -> {now.get((a, b))}")
         for why, some in by.items():
             out.append(("named" if why else "COMPARE", "machine", len(some), why or "the source's truth.txt says something else", "; ".join(some)))
         out.append(("same", "machine", sum(now.get(k) == v for k, v in was.items()), "facts of truth.txt: partitions, file systems, volumes, firmware entries", ""))

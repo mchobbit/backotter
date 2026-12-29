@@ -880,99 +880,67 @@ fn once(
 /// Every `root=` must be the device of `/`, and dracut must be told to turn
 /// its volume on.
 fn root_words(work: &Work<'_>, fstab: &[Value], open: &mut Named) -> Result<(), Refusal> {
+    // autorewritten
     let facts = work.facts;
     let mut lines = fstab.iter().filter(|l| l.get_str("file") == Some("/"));
     let own = lines.find_map(|l| l.get_str("resolves_to"));
-    let own = own.unwrap_or_default().to_string();
+    let own = own.unwrap_or_default();
+    let all = roots(facts);
     let mut seen = BTreeSet::new();
-    for (what, spec) in roots(facts) {
+    for (what, spec) in &all {
         // The same in every entry of a menu.
-        if !seen.insert(spec.clone()) {
+        if !seen.insert(spec) {
             continue;
         }
         let shown = show(spec.as_bytes());
-        let Some((name, how)) = resolve(work, &spec, Some("/")) else {
-            let why = reason(facts, &spec);
+        let Some((name, how)) = resolve(work, spec, Some("/")) else {
+            let why = reason(facts, spec);
             let text = format!("root={shown} in {what} names what nothing in the backup has{why}");
             return Err(Refusal::new("reference", text));
         };
         if name != own {
             return Err(fs::disagree(
                 "the device of /",
-                (&work.called(&own), "/etc/fstab"),
-                (&work.called(&name), &what),
+                (&work.called(own), "/etc/fstab"),
+                (&work.called(&name), what),
                 None,
             ));
         }
         open.add(how, format!("the kernel command line has root={shown}"));
     }
-    let lv = work.volumes.lvs.iter().find(|l| l.name == own);
-    let Some((vg, lv)) = lv.map(|l| (l.vg.clone(), format!("{}/{}", l.vg, l.volume))) else {
+    dracut_words(work, own)
+}
+
+/// dracut turns on the volumes that a command line names, or all where it names none: one
+/// that names some must have that of `/`, OWN, or its group.
+fn dracut_words(work: &Work<'_>, own: &str) -> Result<(), Refusal> {
+    // autorewritten
+    let Some(lv) = work.volumes.lvs.iter().find(|l| l.name == own) else {
         return Ok(());
     };
-    for (what, c) in refuse::command_lines(facts) {
-        let of = |key: &str| -> Vec<&str> {
-            let all = c.iter().filter(|(k, _)| k == key);
-            all.filter_map(|(_, v)| v.as_deref()).collect()
-        };
-        let (lvs, vgs) = (of("rd.lvm.lv"), of("rd.lvm.vg"));
-        // Without any dracut turns on all it finds.
-        if lvs.is_empty() && vgs.is_empty() {
-            continue;
-        }
-        if !lvs.contains(&lv.as_str()) && !vgs.contains(&vg.as_str()) {
-            return Err(Refusal::new(
-                "reference",
-                format!("{what} has rd.lvm.lv= or rd.lvm.vg=, but none for {lv}, which is /"),
-            ));
+    let root = format!("{}/{}", lv.vg, lv.volume);
+    let ours = [("rd.lvm.lv", root.as_str()), ("rd.lvm.vg", lv.vg.as_str())];
+    for (what, line) in refuse::command_lines(work.facts) {
+        let words = line.iter().filter_map(|(k, v)| Some((&**k, v.as_deref()?)));
+        let named: Vec<_> = words
+            .filter(|(k, _)| ["rd.lvm.lv", "rd.lvm.vg"].contains(k))
+            .collect();
+        if !named.is_empty() && !named.iter().any(|w| ours.contains(w)) {
+            let text =
+                format!("{what} has rd.lvm.lv= or rd.lvm.vg=, but none for {root}, which is /");
+            return Err(Refusal::new("reference", text));
         }
     }
     Ok(())
 }
 
-/// Names in one note: more than these nobody reads.
+/// Names in one note, and lines of fstab in one point: more than these nobody reads.
 const LOST_MAX: usize = 100;
 
 /// What the system starts without: notes.
 fn other_words(work: &mut Work<'_>) {
-    let facts = work.facts;
-    let known = volumes::known(facts);
-    let volumes: BTreeSet<String> = known.iter().map(|(vg, lv)| format!("{vg}/{lv}")).collect();
-    let groups: BTreeSet<&String> = known.iter().map(|(vg, _)| vg).collect();
-    let mut lost: BTreeSet<String> = BTreeSet::new();
-    for (what, v) in words(facts, "rd.lvm.lv") {
-        if !volumes.contains(&v) {
-            lost.insert(format!("rd.lvm.lv={} in {what}", show(v.as_bytes())));
-        }
-    }
-    for (what, v) in words(facts, "rd.lvm.vg") {
-        if !groups.contains(&v) {
-            lost.insert(format!("rd.lvm.vg={} in {what}", show(v.as_bytes())));
-        }
-    }
-    let mut resume = words(facts, "resume");
-    let file = facts.resume.here().and_then(|r| r.get("RESUME"));
-    let file = file.filter(|r| !matches!(r.as_str(), "" | "none" | "auto"));
-    resume.extend(file.map(|r| ("/etc/initramfs-tools/conf.d/resume".to_string(), r.clone())));
-    let mut seen = BTreeMap::new();
-    for (what, v) in resume {
-        if lost.len() > LOST_MAX {
-            break;
-        }
-        // The file system of a swap file.
-        let file = v.starts_with('/') && !v.starts_with("/dev/");
-        if !file && !there(work, &v, &mut seen) {
-            lost.insert(format!("resume={} in {what}", show(v.as_bytes())));
-        }
-    }
-    for (what, u) in grub_uuids(facts) {
-        if lost.len() > LOST_MAX {
-            break;
-        }
-        if !there(work, &format!("UUID={u}"), &mut seen) {
-            lost.insert(format!("the UUID {} in {what}", show(u.as_bytes())));
-        }
-    }
+    // autorewritten
+    let lost = lost_names(work);
     if !lost.is_empty() {
         let more = if lost.len() > LOST_MAX {
             ", and more"
@@ -980,13 +948,11 @@ fn other_words(work: &mut Work<'_>) {
             ""
         };
         let list: Vec<String> = lost.into_iter().take(LOST_MAX).collect();
-        let text = format!(
-            "named, but nothing in the backup has it: {}{more}",
-            list.join(", ")
-        );
+        let list = list.join(", ");
+        let text = format!("named, but nothing in the backup has it: {list}{more}");
         work.marks.note("not_found", text);
     }
-    let mut devices = facts.lvm_devices.here().into_iter().flatten();
+    let mut devices = work.facts.lvm_devices.here().into_iter().flatten();
     if devices.any(|d| d.kind == "devname") && !work.volumes.groups.is_empty() {
         work.marks.note(
             "lvm_devices",
@@ -994,6 +960,54 @@ fn other_words(work: &mut Work<'_>) {
              of another name LVM looks for it by its id",
         );
     }
+}
+
+/// What the command lines, GRUB's files and initramfs-tools name besides `/`, and nothing in
+/// the backup has: each name and where it is.  With more than `LOST_MAX` it looks no further.
+fn lost_names(work: &Work<'_>) -> BTreeSet<String> {
+    // autorewritten
+    let facts = work.facts;
+    let known = volumes::known(facts);
+    let volumes: BTreeSet<_> = known.iter().map(|(vg, lv)| format!("{vg}/{lv}")).collect();
+    let groups: BTreeSet<_> = known.into_iter().map(|(vg, _)| vg).collect();
+    let mut lost = BTreeSet::new();
+    for (key, known) in [("rd.lvm.lv", volumes), ("rd.lvm.vg", groups)] {
+        let mut all = words(facts, key);
+        all.retain(|(_, v)| !known.contains(v));
+        let all = all.into_iter();
+        lost.extend(all.map(|(what, v)| format!("{key}={} in {what}", show(v.as_bytes()))));
+    }
+
+    let mut resume = words(facts, "resume");
+    let conf = facts.resume.here().and_then(|r| r.get("RESUME"));
+    let conf = conf.filter(|r| !["", "none", "auto"].contains(&r.as_str()));
+    resume.extend(conf.map(|r| ("/etc/initramfs-tools/conf.d/resume".into(), r.clone())));
+    // Another path is that of a swap file, and names no device.
+    resume.retain(|(_, v)| !v.starts_with('/') || v.starts_with("/dev/"));
+    let mut seen = BTreeMap::new();
+    // Whether there is room for more.  The text is made only for one that is lost: nearly all
+    // are known.
+    let mut look = |spec: &str, text: &dyn Fn() -> String| {
+        // Enough for the note: a damaged menu can have thousands, and each costs a search.
+        let room = lost.len() <= LOST_MAX;
+        if room && !there(work, spec, &mut seen) {
+            lost.insert(text());
+        }
+        room
+    };
+    for (what, v) in &resume {
+        let text = || format!("resume={} in {what}", show(v.as_bytes()));
+        if !look(v, &text) {
+            break;
+        }
+    }
+    for (what, u) in &grub_uuids(facts) {
+        let text = || format!("the UUID {} in {what}", show(u.as_bytes()));
+        if !look(&format!("UUID={u}"), &text) {
+            break;
+        }
+    }
+    lost
 }
 
 /// From so many names on, what the backup has of a second place can fill the

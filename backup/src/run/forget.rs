@@ -1280,20 +1280,59 @@ fn preview_forget(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rustic::{Cache, Checked, Repo, Rustic, parse};
+    use bko_holt::testutil::TempDir;
+    use std::sync::atomic::AtomicBool;
+
+    /// The tags of a snapshot `check --repair` found damaged.
+    const DAMAGED: [&str; 2] = ["bko-unchecked", "bko-damaged"];
+
+    /// Noon of the day most tests run on.
+    const NOW: &str = "2026-12-22T12:00:00Z";
+
+    const POLICY: Keep = Keep {
+        daily: 7,
+        weekly: 5,
+        monthly: 12,
+        prune_days: 7,
+    };
+
+    fn slots(daily: u64, weekly: u64, monthly: u64) -> Keep {
+        Keep {
+            daily,
+            weekly,
+            monthly,
+            prune_days: 7,
+        }
+    }
 
     fn id(n: usize) -> String {
         format!("{n:064x}")
     }
 
-    /// A snapshot of host H at the UTC time T (RFC 3339, `Z` or an
-    /// offset), tagged TAGS.
+    fn ids(list: impl IntoIterator<Item = usize>) -> Vec<String> {
+        list.into_iter().map(id).collect()
+    }
+
+    /// The seconds since 1970 of T (RFC 3339, `Z` or an offset).
+    fn at(t: &str) -> i64 {
+        parse::utc(t).unwrap().0
+    }
+
+    /// SECS since 1970 in RFC 3339, `Z`.
+    fn utc(secs: i64) -> String {
+        bko_holt::report::rfc3339(u64::try_from(secs).unwrap())
+    }
+
+    /// Snapshot N of host H, saved by this tool at T, tagged TAGS.
     fn snap(n: usize, t: &str, h: &str, tags: &[&str]) -> Snapshot {
+        // autorewritten
         Snapshot {
             id: id(n),
             original: None,
             tree: String::new(),
             time: t.into(),
-            utc: crate::rustic::parse::utc(t).unwrap(),
+            utc: parse::utc(t).unwrap(),
             hostname: h.into(),
             label: String::new(),
             paths: vec!["/".into()],
@@ -1305,63 +1344,86 @@ mod tests {
         }
     }
 
-    /// `snap`'s, saved by another tool (no `bko-backup` tag).
-    fn foreign(n: usize, t: &str, h: &str, tags: &[&str]) -> Snapshot {
-        let mut s = snap(n, t, h, tags);
+    /// `snap`'s of host h, on DAY of December 2026 at HOUR.
+    fn dec(n: usize, day: usize, hour: usize, tags: &[&str]) -> Snapshot {
+        snap(n, &format!("2026-12-{day:02}T{hour:02}:00:00Z"), "h", tags)
+    }
+
+    /// S as another tool saves it (no `bko-backup` tag).
+    fn foreign(mut s: Snapshot) -> Snapshot {
         s.tags.retain(|t| t != OWN_TAG);
         s
     }
 
-    fn at(s: &str) -> i64 {
-        crate::rustic::parse::utc(s).unwrap().0
+    /// Why SEL keeps snapshot N; None: it doesn't.
+    fn why(sel: &Selection, n: usize) -> Option<Vec<&'static str>> {
+        let kept = sel.kept.iter().find(|(i, _)| *i == id(n))?;
+        Some(kept.1.clone())
     }
 
-    const POLICY: Keep = Keep {
-        daily: 7,
-        weekly: 5,
-        monthly: 12,
-        prune_days: 7,
-    };
+    /// What F says.
+    fn said(f: impl FnOnce(&mut dyn FnMut(&str))) -> Vec<String> {
+        let mut lines = Vec::new();
+        f(&mut |line| lines.push(line.to_string()));
+        lines
+    }
 
     #[test]
     fn civil_dates() {
-        let c = civil(at("2026-12-22T10:00:00Z"));
-        assert_eq!((c.year, c.month, c.yday, c.iso_week), (2026, 12, 356, 52));
-        // 2021-01-03 is in ISO week 53 of 2020; 2024-12-30 in week 1 of
-        // 2025; 2020-12-31 (a leap year's 366th day) in week 53.
-        assert_eq!(civil(at("2021-01-03T12:00:00Z")).iso_week, 53);
-        assert_eq!(civil(at("2024-12-30T12:00:00Z")).iso_week, 1);
-        let c = civil(at("2020-12-31T12:00:00Z"));
-        assert_eq!((c.yday, c.iso_week), (366, 53));
-        assert_eq!(civil(at("2026-01-01T00:00:00Z")).iso_week, 1);
-        assert_eq!(civil(at("2027-01-01T00:00:00Z")).iso_week, 53);
-        // The year the week belongs to.
-        for (t, y, w) in [
-            ("2021-01-03T12:00:00Z", 2020, 53),
-            ("2025-01-02T12:00:00Z", 2025, 1),
-            ("2025-12-28T12:00:00Z", 2025, 52),
-            ("2025-12-30T12:00:00Z", 2026, 1),
-            ("2023-01-01T12:00:00Z", 2022, 52),
+        // autorewritten
+        // The ISO year is the one the week belongs to.
+        for (t, year, month, yday, iso_year, iso_week) in [
+            ("2026-12-22T10:00:00Z", 2026, 12, 356, 2026, 52),
+            ("2021-01-03T12:00:00Z", 2021, 1, 3, 2020, 53),
+            ("2023-01-01T12:00:00Z", 2023, 1, 1, 2022, 52),
+            ("2024-12-30T12:00:00Z", 2024, 12, 365, 2025, 1),
+            ("2025-01-02T12:00:00Z", 2025, 1, 2, 2025, 1),
+            ("2025-12-28T12:00:00Z", 2025, 12, 362, 2025, 52),
+            ("2025-12-30T12:00:00Z", 2025, 12, 364, 2026, 1),
+            ("2026-01-01T00:00:00Z", 2026, 1, 1, 2026, 1),
+            ("2027-01-01T00:00:00Z", 2027, 1, 1, 2026, 53),
+            ("2027-01-07T00:00:00Z", 2027, 1, 7, 2027, 1),
+            // Around a leap day; 1900 had none, 2000 one.
+            ("2020-12-31T12:00:00Z", 2020, 12, 366, 2020, 53),
+            ("2005-01-02T12:00:00Z", 2005, 1, 2, 2004, 53),
+            ("2024-02-29T00:00:00Z", 2024, 2, 60, 2024, 9),
+            ("2024-03-01T00:00:00Z", 2024, 3, 61, 2024, 9),
+            ("2000-03-01T00:00:00Z", 2000, 3, 61, 2000, 9),
+            ("1900-03-01T00:00:00Z", 1900, 3, 60, 1900, 9),
+            // The last second before 1970.
+            ("1969-12-31T23:59:59Z", 1969, 12, 365, 1970, 1),
         ] {
             let c = civil(at(t));
-            assert_eq!((c.iso_year, c.iso_week), (y, w), "{t}");
+            assert_eq!(
+                (c.year, c.month, c.yday, c.iso_year, c.iso_week),
+                (year, month, yday, iso_year, iso_week),
+                "{t}"
+            );
         }
-        let c = civil(at("1969-12-31T23:59:59Z"));
-        assert_eq!((c.year, c.month, c.yday), (1969, 12, 365));
-        assert_eq!(civil(at("2024-03-01T00:00:00Z")).yday, 61);
     }
 
     #[test]
     fn days_in_the_snapshot_s_own_offset() {
-        // 23:30 at +02:00 on the 21st is 21:30Z: the 21st either way; 00:30
-        // at +02:00 on the 22nd is 22:30Z on the 21st: the 22nd for rustic.
-        let a = snap(1, "2026-12-22T00:30:00+02:00", "h", &[]);
-        assert_eq!(offset_of(&a), 7200);
-        assert_eq!(civil_of(&a).yday, 356);
-        let b = snap(2, "2026-12-21T19:00:00-05:00", "h", &[]);
-        assert_eq!(offset_of(&b), -18_000);
-        assert_eq!(civil_of(&b).yday, 355, "00:00Z on the 22nd");
-        assert_eq!(offset_of(&snap(3, "2026-12-21T19:00:00Z", "h", &[])), 0);
+        // autorewritten
+        // 22:30Z on the 21st is the 22nd at +02:00, for rustic too; 00:00Z
+        // on the 22nd is the 21st at -05:00.
+        for (t, offset, yday) in [
+            ("2026-12-22T00:30:00+02:00", 7200, 356),
+            ("2026-12-21T19:00:00-05:00", -18_000, 355),
+            ("2026-12-21T19:00:00+05:45", 20_700, 355),
+            ("2026-12-21T19:00:00Z", 0, 355),
+        ] {
+            let s = snap(1, t, "h", &[]);
+            assert_eq!((offset_of(&s), civil_of(&s).yday), (offset, yday), "{t}");
+        }
+        // No offset that can be read.
+        for t in [
+            "", "2:00", "00:00", "02:00z", "+24:00", "+01:60", "x02:00", "+02.00", "+0x:00",
+        ] {
+            let mut s = snap(1, NOW, "h", &[]);
+            s.time = t.into();
+            assert_eq!(offset_of(&s), 0, "{t}");
+        }
     }
 
     /// A month of daily runs, some failed (unchecked), some twice a day:
@@ -1369,128 +1431,162 @@ mod tests {
     /// taking a day's slot nor being forgotten.
     #[test]
     fn a_series_of_mixed_days() {
-        let mut snaps = Vec::new();
-        let mut n = 0;
-        let mut push = |day: u32, hour: u32, tags: &[&str]| {
-            n += 1;
-            let t = format!("2026-12-{day:02}T{hour:02}:00:00Z");
-            snaps.push(snap(n, &t, "h", tags));
-            n
-        };
-        // Dec 1-21, one checked run a day at 02:00, ...
-        let mut by_day = std::collections::BTreeMap::new();
-        for d in 1..=21 {
-            by_day.insert(d, push(d, 2, &[]));
-        }
-        // ... a second checked one on the 20th and 21st, ...
-        let second20 = push(20, 14, &[]);
-        let second21 = push(21, 14, &[]);
-        // ... and the 22nd's own run failed its read-back (unchecked)
-        // after the 21st's two: the newest snapshot of the 21st and 22nd.
-        let failed22 = push(22, 2, &["bko-unchecked"]);
-        let failed18 = push(18, 20, &["bko-unchecked"]);
-        let other = {
-            n += 1;
-            snaps.push(snap(n, "2026-12-10T05:00:00Z", "other", &[]));
-            n
-        };
-        let sel = select(&snaps, "h", None, &POLICY, at("2026-12-22T12:00:00Z"));
-        let kept: std::collections::BTreeSet<String> =
-            sel.kept.iter().map(|(i, _)| i.clone()).collect();
-        // Daily: the newest of each of the last 7 checked days (21 .. 15),
-        // the 22nd having none checked; the 21st's and 20th's newest are
-        // their second runs.
-        let mut want = vec![second21, second20];
-        want.extend((15..=19).map(|d| by_day[&d]));
-        // Weekly (ISO weeks, Monday first): the 21st (week 52) is a daily
-        // already; the newest of week 51 (Dec 14-20) is the 20th's second;
-        // week 50 (Dec 7-13): the 13th; week 49 (Nov 30-Dec 6): the 6th.
-        // Monthly: December's newest (the 21st's), then the oldest
-        // snapshot of the list, the 1st, takes a weekly and monthly slot
-        // (rustic's last-of-list rule).
-        want.extend([by_day[&13], by_day[&6], by_day[&1]]);
-        want.extend([failed22, failed18]);
-        let want: std::collections::BTreeSet<String> = want.into_iter().map(id).collect();
-        assert_eq!(kept, want, "{:#?}", sel.kept);
-        assert!(!kept.contains(&id(other)), "another group isn't this one's");
-        assert!(!sel.forget.contains(&id(other)));
-        // The rest of the checked ones fall out, oldest first.
-        let mut gone: Vec<u32> = (2..=12).filter(|d| *d != 6).collect();
-        gone.push(14);
-        gone.extend([20, 21]);
-        let gone: Vec<String> = gone.iter().map(|d| id(by_day[d])).collect();
-        assert_eq!(sel.forget, gone);
-        for (i, why) in &sel.kept {
-            if *i == id(failed22) || *i == id(failed18) {
-                assert_eq!(why, &["unchecked"]);
-            }
-            if *i == id(second21) {
-                assert_eq!(why, &["daily", "weekly", "monthly", "newest"]);
-            }
-        }
-        // The order of the list doesn't matter.
-        let mut shuffled = snaps.clone();
-        shuffled.reverse();
+        // autorewritten
+        // Dec 1-21, one checked run a day at 02:00, numbered by its day.
+        let mut snaps: Vec<Snapshot> = (1..=21).map(|d| dec(d, d, 2, &[])).collect();
+        snaps.extend([
+            // A second checked one on the 20th and the 21st.
+            dec(120, 20, 14, &[]),
+            dec(121, 21, 14, &[]),
+            // Failed read-backs: the newest snapshots of the 22nd and 18th.
+            dec(222, 22, 2, &["bko-unchecked"]),
+            dec(218, 18, 20, &["bko-unchecked"]),
+            // Other groups': another host's, a labelled one.
+            snap(300, "2026-12-10T05:00:00Z", "other", &[]),
+            Snapshot {
+                label: "x".into(),
+                ..dec(301, 10, 6, &[])
+            },
+        ]);
+        let sel = select(&snaps, "h", None, &POLICY, at(NOW));
+        let kept: Vec<(String, &[&str])> = vec![
+            (id(222), &["unchecked"]),
+            // Daily: the newest of each of the last 7 checked days, 21 to
+            // 15.
+            (id(121), &["daily", "weekly", "monthly", "newest"]),
+            // Weekly (ISO weeks, Monday first): the 21st is week 52, the
+            // 20th the newest of week 51 (Dec 14-20), ...
+            (id(120), &["daily", "weekly"]),
+            (id(19), &["daily"]),
+            (id(218), &["unchecked"]),
+            (id(18), &["daily"]),
+            (id(17), &["daily"]),
+            (id(16), &["daily"]),
+            (id(15), &["daily"]),
+            // ... the 13th of week 50, the 6th of week 49 (Nov 30-Dec 6).
+            (id(13), &["weekly"]),
+            (id(6), &["weekly"]),
+            // The oldest of the list takes a slot of each kind that has one
+            // left (rustic's last-of-list rule).
+            (id(1), &["weekly", "monthly"]),
+        ];
+        let sel_kept: Vec<(String, &[&str])> = sel
+            .kept
+            .iter()
+            .map(|(i, why)| (i.clone(), why.as_slice()))
+            .collect();
+        assert_eq!(sel_kept, kept);
+        // The rest of the checked ones fall out, oldest first; the other
+        // groups' are in neither list.
         assert_eq!(
-            select(&shuffled, "h", None, &POLICY, at("2026-12-22T12:00:00Z")).forget,
-            sel.forget
+            sel.forget,
+            ids([2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 14, 20, 21])
         );
+        // The order of the list doesn't matter.
+        snaps.reverse();
+        assert_eq!(select(&snaps, "h", None, &POLICY, at(NOW)), sel);
     }
 
     /// Over months: weekly and monthly slots, and a policy of 0s keeping
     /// the newest checked one alone.
     #[test]
     fn weeks_and_months() {
-        let mut snaps = Vec::new();
-        // One checked snapshot every 3 days from 2026-01-01 to 2026-12-31.
+        // autorewritten
+        // One checked snapshot every 3 days from 2026-01-01 to 2026-12-30.
         let start = at("2026-01-01T12:00:00Z");
-        let mut i = 0;
-        while start + i * 3 * 86_400 <= at("2026-12-31T12:00:00Z") {
-            let secs = start + i * 3 * 86_400;
-            let t = bko_holt::report::rfc3339(u64::try_from(secs).unwrap());
-            snaps.push(snap(usize::try_from(i).unwrap() + 1, &t, "h", &[]));
-            i += 1;
-        }
-        let k = Keep {
-            daily: 2,
-            weekly: 3,
-            monthly: 4,
-            prune_days: 7,
-        };
-        let sel = select(&snaps, "h", None, &k, at("2027-01-01T00:00:00Z"));
-        let kept: Vec<String> = sel
+        let snaps: Vec<Snapshot> = (0..122)
+            .map(|i| {
+                let t = utc(start + 3 * 86_400 * i64::from(i));
+                snap(usize::try_from(i).unwrap() + 1, &t, "h", &[])
+            })
+            .collect();
+        let now = at("2027-01-01T00:00:00Z");
+        let sel = select(&snaps, "h", None, &slots(2, 3, 4), now);
+        let day_of = |i: &String| &snaps.iter().find(|s| s.id == *i).unwrap().time[..10];
+        let kept: Vec<(&str, &[&str])> = sel
             .kept
             .iter()
-            .map(|(i, _)| snaps.iter().find(|s| &s.id == i).unwrap().time[..10].to_string())
+            .map(|(i, why)| (day_of(i), why.as_slice()))
             .collect();
-        // The last is Dec 30 (week 53, Dec 28 - Jan 3).  Daily: Dec 30,
-        // Dec 27; weekly: Dec 30, Dec 27 (week 52), Dec 24 and 21 (52:
-        // no), Dec 18 (51); monthly: Dec 30, Nov 30, Oct 31, Sep 28; the
-        // oldest, Jan 1, gets no slot (none left of any kind).
         assert_eq!(
             kept,
             [
-                "2026-12-30",
-                "2026-12-27",
-                "2026-12-18",
-                "2026-11-30",
-                "2026-10-31",
-                "2026-09-28",
-            ],
-            "{:#?}",
-            sel.kept
+                // Week 53 (Dec 28 - Jan 3).
+                (
+                    "2026-12-30",
+                    ["daily", "weekly", "monthly", "newest"].as_slice()
+                ),
+                // Week 52, as are Dec 24 and 21.
+                ("2026-12-27", &["daily", "weekly"]),
+                ("2026-12-18", &["weekly"]),
+                ("2026-11-30", &["monthly"]),
+                ("2026-10-31", &["monthly"]),
+                ("2026-09-28", &["monthly"]),
+                // The oldest, Jan 1, gets none: no kind has a slot left.
+            ]
         );
         assert_eq!(sel.forget.len() + sel.kept.len(), snaps.len());
-        let none = Keep {
-            daily: 0,
-            weekly: 0,
-            monthly: 0,
-            prune_days: 7,
+
+        let sel = select(&snaps, "h", None, &slots(0, 0, 0), now);
+        assert_eq!(sel.kept, [(id(122), vec!["newest"])]);
+        assert_eq!(sel.forget, ids(1..=121));
+    }
+
+    /// A weekly slot goes by the civil year and the ISO week, as rustic's:
+    /// week 53 is two over New Year, and a week 1 at both ends of a year is
+    /// one when its two snapshots are neighbours.
+    #[test]
+    fn weekly_slots_over_new_year() {
+        // autorewritten
+        let weekly = |days: [&str; 3]| {
+            let mut n = 10;
+            let snaps = days.map(|day| {
+                n -= 1;
+                snap(n, &format!("{day}T02:00:00Z"), "h", &[])
+            });
+            let sel = select(&snaps, "h", None, &slots(0, 5, 0), at(NOW));
+            [9, 8, 7].map(|n| why(&sel, n).unwrap_or_default().contains(&"weekly"))
         };
-        let sel = select(&snaps, "h", None, &none, at("2027-01-01T00:00:00Z"));
-        assert_eq!(sel.kept.len(), 1);
-        assert_eq!(sel.kept[0].1, ["newest"]);
-        assert_eq!(sel.forget.len(), snaps.len() - 1);
+        let split = weekly(["2027-01-01", "2026-12-31", "2026-12-01"]);
+        assert_eq!(split, [true, true, true]);
+        let joined = weekly(["2025-12-30", "2025-01-02", "2024-12-01"]);
+        assert_eq!(joined, [true, false, true]);
+    }
+
+    /// The same day, week and month of another year is another period.
+    #[test]
+    fn a_year_apart() {
+        let snaps =
+            [2026, 2025, 2024].map(|year| snap(year, &format!("{year}-12-22T02:00:00Z"), "h", &[]));
+        let sel = select(&snaps, "h", None, &POLICY, at(NOW));
+        assert_eq!(why(&sel, 2025).unwrap(), ["daily", "weekly", "monthly"]);
+    }
+
+    /// A snapshot is held against the next newer one alone: with offsets
+    /// that change, a day can come back and takes a slot again.  Of two of
+    /// one second the later nanosecond is the newer, then the greater ID.
+    #[test]
+    fn neighbours_and_ties() {
+        // autorewritten
+        let snaps = [
+            snap(4, "2026-12-22T01:00:00Z", "h", &[]),
+            snap(3, "2026-12-21T22:45:00Z", "h", &[]),
+            // 22:30Z.
+            snap(2, "2026-12-22T00:30:00+02:00", "h", &[]),
+            snap(1, "2026-12-01T02:00:00Z", "h", &[]),
+        ];
+        let sel = select(&snaps, "h", None, &slots(3, 0, 0), at(NOW));
+        assert_eq!(sel.forget, ids([1]));
+        assert_eq!(why(&sel, 2).unwrap(), ["daily"]);
+
+        let snaps = [
+            snap(3, "2026-12-21T02:00:00.1Z", "h", &[]),
+            snap(1, "2026-12-21T02:00:00.2Z", "h", &[]),
+            snap(2, "2026-12-21T02:00:00.1Z", "h", &[]),
+        ];
+        let sel = select(&snaps, "h", None, &slots(0, 0, 0), at(NOW));
+        assert_eq!(sel.kept, [(id(1), vec!["newest"])]);
+        assert_eq!(sel.forget, ids([2, 3]));
     }
 
     /// Late December in week 1 of the next year has early January's year
@@ -1498,6 +1594,7 @@ mod tests {
     /// partial one is of its own week, not a year away.
     #[test]
     fn a_partial_week_s_complete_one_is_of_that_week() {
+        // autorewritten
         let snaps = [
             snap(6, "2025-12-30T02:00:00Z", "h", &[]),
             snap(5, "2025-06-10T02:00:00Z", "h", &[]),
@@ -1506,13 +1603,8 @@ mod tests {
             snap(2, "2025-01-01T02:00:00Z", "h", &[]),
             snap(1, "2024-12-20T02:00:00Z", "h", &[]),
         ];
-        let k = Keep {
-            daily: 0,
-            weekly: 5,
-            monthly: 0,
-            prune_days: 7,
-        };
-        let sel = select(&snaps, "h", None, &k, at("2025-12-31T00:00:00Z"));
+        let now = at("2025-12-31T00:00:00Z");
+        let sel = select(&snaps, "h", None, &slots(0, 5, 0), now);
         let kept = [
             (id(6), vec!["weekly", "newest"]),
             (id(5), vec!["weekly"]),
@@ -1529,104 +1621,108 @@ mod tests {
     /// question 14's inconsistent ones after 7 days, the newest 3 kept.
     #[test]
     fn what_is_never_forgotten() {
-        let now = at("2026-12-22T12:00:00Z");
-        let snaps = vec![
+        // autorewritten
+        let inconsistent = ["bko-unchecked", "inconsistent:boot"];
+        let snaps = [
             // The oldest of the list: rustic's last-of-list rule gives it
             // slots, so 3 isn't the one that gets them.
-            snap(14, "2026-12-01T01:00:00Z", "h", &[]),
-            snap(1, "2026-12-01T02:00:00Z", "h", &["bko-unchecked"]),
-            snap(
-                2,
-                "2026-12-01T03:00:00Z",
-                "h",
-                &["bko-unchecked", "bko-damaged"],
-            ),
-            snap(3, "2026-12-01T04:00:00Z", "h", &["bko-read-owed"]),
-            snap(4, "2026-12-01T05:00:00Z", "h", &[]),
-            snap(
-                5,
-                "2026-12-02T01:00:00Z",
-                "h",
-                &["bko-unchecked", "inconsistent:boot"],
-            ),
-            snap(
-                6,
-                "2026-12-02T02:00:00Z",
-                "h",
-                &["bko-unchecked", "inconsistent:layout"],
-            ),
-            snap(
-                7,
-                "2026-12-02T03:00:00Z",
-                "h",
-                &["bko-unchecked", "inconsistent:packages"],
-            ),
-            snap(
-                8,
-                "2026-12-03T01:00:00Z",
-                "h",
-                &["bko-unchecked", "inconsistent:boot"],
-            ),
-            snap(
-                9,
-                "2026-12-16T01:00:00Z",
-                "h",
-                &["bko-unchecked", "inconsistent:boot"],
-            ),
-            snap(
+            dec(14, 1, 1, &[]),
+            dec(1, 1, 2, &["bko-unchecked"]),
+            dec(2, 1, 3, &DAMAGED),
+            // Falls out of the policy, but its read is owed.
+            dec(3, 1, 4, &["bko-read-owed"]),
+            dec(4, 1, 5, &[]),
+            dec(5, 2, 1, &inconsistent),
+            dec(6, 2, 2, &["bko-unchecked", "inconsistent:layout"]),
+            // The newest 3 inconsistent ones: 7, 8 and 9, whatever their
+            // age.
+            dec(7, 2, 3, &["bko-unchecked", "inconsistent:packages"]),
+            dec(8, 3, 1, &inconsistent),
+            dec(9, 16, 1, &inconsistent),
+            // Damage decides first.
+            dec(
                 10,
-                "2026-12-16T02:00:00Z",
-                "h",
+                16,
+                2,
                 &["bko-unchecked", "inconsistent:boot", "bko-damaged"],
             ),
-            snap(11, "2026-12-16T03:00:00Z", "h", &[]),
-            snap(12, "2026-12-16T04:00:00Z", "h", &[]),
+            // 12 is the 16th's newest.
+            dec(11, 16, 3, &[]),
+            dec(12, 16, 4, &[]),
+            // Not a checked one, though `bko-unchecked` is missing.
+            dec(15, 17, 5, &["bko-damaged"]),
             // Newer than the newest checked: kept, whatever its age.
-            snap(
-                13,
-                "2026-12-17T04:00:00Z",
-                "h",
-                &["bko-unchecked", "inconsistent:boot"],
-            ),
+            dec(13, 17, 4, &inconsistent),
         ];
-        let sel = select(&snaps, "h", None, &POLICY, now);
-        // 4 (Dec 1's newest checked) has its daily slot, 14 the oldest's;
-        // 3, tagged bko-read-owed, falls out of the policy but is kept; 11
-        // falls out (12 is the 16th's newest).  Of the inconsistent ones older than
-        // 12: 9 (6 days old), 8, 7 kept (the newest 3), 6 and 5 forgotten.
-        assert_eq!(sel.forget, [id(5), id(6), id(11)]);
-        let why = |n: usize| {
-            sel.kept
-                .iter()
-                .find(|(i, _)| *i == id(n))
-                .unwrap()
-                .1
-                .clone()
-        };
-        assert_eq!(why(3), ["bko-read-owed"]);
-        assert_eq!(why(4), ["daily", "weekly"]);
-        assert_eq!(why(14), ["daily", "weekly", "monthly"]);
-        assert_eq!(why(1), ["unchecked"]);
-        assert_eq!(why(2), ["bko-damaged"]);
-        assert_eq!(why(10), ["bko-damaged"]);
-        assert!(sel.damaged.is_empty());
-        assert_eq!(why(13), ["unchecked"]);
-        assert_eq!(why(9), ["inconsistent"]);
-        assert_eq!(why(12), ["daily", "weekly", "monthly", "newest"]);
+        let sel = select(&snaps, "h", None, &POLICY, at(NOW));
+        assert_eq!(sel.forget, ids([5, 6, 11]));
+        assert_eq!(sel.inconsistent, ids([6, 5]), "newest first");
+        assert!(sel.damaged.is_empty() && sel.copies.is_empty());
+        let kept = [
+            (id(15), vec!["bko-damaged"]),
+            (id(13), vec!["unchecked"]),
+            (id(12), vec!["daily", "weekly", "monthly", "newest"]),
+            (id(10), vec!["bko-damaged"]),
+            (id(9), vec!["inconsistent"]),
+            (id(8), vec!["inconsistent"]),
+            (id(7), vec!["inconsistent"]),
+            (id(4), vec!["daily", "weekly"]),
+            (id(3), vec!["bko-read-owed"]),
+            (id(2), vec!["bko-damaged"]),
+            (id(1), vec!["unchecked"]),
+            (id(14), vec!["daily", "weekly", "monthly"]),
+        ];
+        assert_eq!(sel.kept, kept);
+
         // No checked snapshot: nothing forgotten.
-        let only: Vec<Snapshot> = snaps
-            .iter()
-            .filter(|s| s.has_tag(UNCHECKED))
-            .cloned()
-            .collect();
-        assert!(select(&only, "h", None, &POLICY, now).forget.is_empty());
+        let mut only = snaps.to_vec();
+        only.retain(|s| s.has_tag(UNCHECKED) || s.has_tag(DAMAGED_TAG));
+        assert!(select(&only, "h", None, &POLICY, at(NOW)).forget.is_empty());
         // The newest checked one is tagged bko-read-owed: kept, once.
-        let one = [snap(1, "2026-12-01T02:00:00Z", "h", &["bko-read-owed"])];
-        let sel = select(&one, "h", None, &POLICY, now);
+        let one = [dec(1, 1, 2, &["bko-read-owed"])];
         assert_eq!(
-            sel.kept[0].1,
-            ["daily", "weekly", "monthly", "newest", "bko-read-owed"]
+            select(&one, "h", None, &POLICY, at(NOW)).kept,
+            [(
+                id(1),
+                vec!["daily", "weekly", "monthly", "newest", "bko-read-owed"]
+            )]
         );
+    }
+
+    /// Open question 14: at 7 days, not a second before; one whose read is
+    /// owed, the run's own and one as old as the newest checked one aren't
+    /// counted among the newest 3, nor forgotten.
+    #[test]
+    fn inconsistent_ones_go_at_seven_days() {
+        // autorewritten
+        let tags = ["bko-unchecked", "inconsistent:boot"];
+        let snaps = [
+            dec(9, 10, 2, &[]),
+            dec(8, 10, 2, &tags),
+            dec(
+                7,
+                9,
+                2,
+                &["bko-unchecked", "inconsistent:boot", "bko-read-owed"],
+            ),
+            dec(6, 8, 2, &tags),
+            dec(5, 7, 2, &tags),
+            dec(4, 6, 2, &tags),
+            dec(3, 5, 2, &tags),
+            dec(2, 4, 2, &tags),
+        ];
+        let go = at("2026-12-12T02:00:00Z");
+        let forget = |own: Option<usize>, now| {
+            select(&snaps, "h", own.map(id).as_deref(), &POLICY, now).forget
+        };
+        assert_eq!(forget(None, go - 1), ids([2]));
+        assert_eq!(forget(None, go), ids([2, 3]));
+        assert_eq!(forget(Some(2), go), ids([3]));
+        assert_eq!(forget(Some(6), go), ids([2]));
+        let sel = select(&snaps, "h", Some(&id(2)), &POLICY, go);
+        for n in [8, 7, 2] {
+            assert_eq!(why(&sel, n).unwrap(), ["unchecked"], "{n}");
+        }
     }
 
     /// The run's own snapshot, checked moments before, is never forgotten
@@ -1635,46 +1731,44 @@ mod tests {
     /// RTC) in a repository over a year old.
     #[test]
     fn the_run_s_own_snapshot_is_kept() {
-        let now = at("2026-12-22T12:00:00Z");
-        let mut snaps = Vec::new();
-        for d in 1..=21 {
-            snaps.push(snap(d, &format!("2026-12-{d:02}T02:00:00Z"), "h", &[]));
-        }
+        // autorewritten
+        let mut snaps: Vec<Snapshot> = (1..=21).map(|d| dec(d, d, 2, &[])).collect();
         // A run at 10:00 by a clock hours fast, then the run that NTP set
         // right, at 06:00 the same day: its snapshot sorts below.
-        snaps.push(snap(30, "2026-12-22T10:00:00Z", "h", &[]));
-        snaps.push(snap(31, "2026-12-22T06:00:00Z", "h", &[]));
-        let before = select(&snaps, "h", None, &POLICY, now);
-        assert!(before.forget.contains(&id(31)), "the bug: {before:#?}");
-        let sel = select(&snaps, "h", Some(&id(31)), &POLICY, now);
-        assert!(!sel.forget.contains(&id(31)), "{sel:#?}");
-        let why = &sel.kept.iter().find(|(i, _)| *i == id(31)).unwrap().1;
-        assert_eq!(why, &["this run"]);
-        // The rest as before.
-        let mut rest = before.forget.clone();
+        snaps.push(dec(30, 22, 10, &[]));
+        snaps.push(dec(31, 22, 6, &[]));
+        let of = |snaps: &[Snapshot], own: Option<usize>| {
+            select(snaps, "h", own.map(id).as_deref(), &POLICY, at(NOW))
+        };
+        let other = of(&snaps, None);
+        assert!(other.forget.contains(&id(31)), "not the run's: {other:#?}");
+        let sel = of(&snaps, Some(31));
+        assert_eq!(why(&sel, 31).unwrap(), ["this run"]);
+        // The rest as without it.
+        let mut rest = other.forget;
         rest.retain(|i| *i != id(31));
         assert_eq!(sel.forget, rest);
         // By its first ID: step 12's tags saved it anew.
-        let mut renamed = snaps.clone();
-        let last = renamed.last_mut().unwrap();
-        last.original = Some(id(31));
-        last.id = id(32);
-        let sel = select(&renamed, "h", Some(&id(31)), &POLICY, now);
-        assert!(!sel.forget.contains(&id(32)), "{sel:#?}");
+        snaps[22].original = Some(id(31));
+        snaps[22].id = id(32);
+        let sel = of(&snaps, Some(31));
+        assert_eq!(why(&sel, 32).unwrap(), ["this run"]);
+        assert_eq!(sel.forget, rest);
 
         // A dead RTC: 400 daily snapshots, the run's own stamped 2000.
-        let mut snaps = Vec::new();
         let start = at("2025-11-01T03:00:00Z");
-        for k in 0..400 {
-            let t = bko_holt::report::rfc3339(u64::try_from(start + k * 86_400).unwrap());
-            snaps.push(snap(usize::try_from(k).unwrap() + 1, &t, "h", &[]));
-        }
+        let mut snaps: Vec<Snapshot> = (0..400)
+            .map(|day| {
+                let t = utc(start + 86_400 * i64::from(day));
+                snap(usize::try_from(day).unwrap() + 1, &t, "h", &[])
+            })
+            .collect();
         snaps.push(snap(9999, "2000-01-01T00:05:00Z", "h", &[]));
-        let before = select(&snaps, "h", None, &POLICY, now);
-        assert!(before.forget.contains(&id(9999)), "the bug: no slot left");
-        let sel = select(&snaps, "h", Some(&id(9999)), &POLICY, now);
+        let other = of(&snaps, None);
+        assert!(other.forget.contains(&id(9999)), "no slot left");
+        let sel = of(&snaps, Some(9999));
         assert!(!sel.forget.contains(&id(9999)));
-        assert_eq!(sel.forget.len(), before.forget.len() - 1);
+        assert_eq!(sel.forget.len(), other.forget.len() - 1);
     }
 
     /// Copy N, tagged TAGS, of the backup first saved as FIRST (its tree
@@ -1693,7 +1787,7 @@ mod tests {
     /// the two has the greater ID or was the first.
     #[test]
     fn a_cut_tag_change_s_leftover_goes() {
-        let now = at("2026-12-22T12:00:00Z");
+        // autorewritten
         // The tags of the copy that stands, and of the one left over
         // (inconsistent:boot twice, so open question 14's rule has more
         // than the 3 it keeps).
@@ -1704,94 +1798,116 @@ mod tests {
             (&["bko-unchecked", "inconsistent:boot"], &["bko-unchecked"]),
             // Going on, or coming off: a read too many, never one too few.
             (&["bko-read-owed"], &[]),
-            (&["bko-unchecked", "bko-damaged"], &[]),
-            (&["bko-unchecked", "bko-damaged"], &["bko-unchecked"]),
+            (&DAMAGED, &[]),
+            (&DAMAGED, &["bko-unchecked"]),
             // Cut, then repaired: both damaged.
-            (
-                &["bko-unchecked", "bko-damaged", "partial:3"],
-                &["bko-unchecked", "bko-damaged"],
-            ),
+            (&["bko-unchecked", "bko-damaged", "partial:3"], &DAMAGED),
             (&["bko-unchecked", "inconsistent:boot"], &["bko-unchecked"]),
         ];
-        for flip in [false, true] {
-            let (hi, lo) = if flip { (0, 500) } else { (500, 0) };
+        for (stands_from, left_from) in [(500, 0), (0, 500)] {
             // Three weeks of runs, each cut so in turn, and the run's own.
-            let mut once = Vec::new();
-            let mut both = Vec::new();
-            let mut left = Vec::new();
+            let own = copy(3001, 3000, "2026-12-22T02:00:00Z", &[]);
+            let mut once = vec![own.clone()];
+            let mut both = vec![own];
+            let mut copies = Vec::new();
             for d in 1..=21 {
-                let (stands, over) = cuts[d % cuts.len()];
+                let (stands_tags, left_tags) = cuts[d % cuts.len()];
+                let (stands, left) = (d + stands_from, d + left_from);
                 let t = format!("2026-12-{d:02}T02:00:00Z");
                 // The first ID the one left over's, as a first cut has it,
                 // or neither's.
-                let first = if d % 2 == 0 { d + lo } else { d + 2000 };
-                once.push(copy(d + hi, first, &t, stands));
-                both.push(copy(d + hi, first, &t, stands));
-                both.push(copy(d + lo, first, &t, over));
-                left.push(id(d + lo));
+                let first = if d % 2 == 0 { left } else { d + 2000 };
+                once.push(copy(stands, first, &t, stands_tags));
+                both.push(copy(stands, first, &t, stands_tags));
+                both.push(copy(left, first, &t, left_tags));
+                copies.push((id(left), id(stands)));
             }
-            let own = copy(3001, 3000, "2026-12-22T02:00:00Z", &[]);
-            once.push(own.clone());
-            both.push(own);
-            let own = id(3000);
-            let want = select(&once, "h", Some(&own), &POLICY, now);
-            let sel = select(&both, "h", Some(&own), &POLICY, now);
-            assert_eq!(sel.kept, want.kept, "flip {flip}");
-            assert_eq!(sel.damaged, want.damaged, "flip {flip}");
-            assert_eq!(sel.inconsistent, want.inconsistent, "flip {flip}");
-            let set = |v: Vec<String>| v.into_iter().collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(
-                set(sel.forget.clone()),
-                set([want.forget, left.clone()].concat()),
-                "flip {flip}"
-            );
-            for i in &left {
-                let n = usize::from_str_radix(i, 16).unwrap() - lo + hi;
-                let why = forgotten_why(&sel, i);
-                assert!(why.contains(&id(n)), "the one that stands: {why}");
+            let of = |snaps: &[Snapshot]| select(snaps, "h", Some(&id(3000)), &POLICY, at(NOW));
+            let (want, sel) = (of(&once), of(&both));
+            assert_eq!(sel.kept, want.kept);
+            assert_eq!(sel.damaged, want.damaged);
+            assert_eq!(sel.inconsistent, want.inconsistent);
+            assert_eq!(sel.copies, copies);
+            // Copies and the policy's together, oldest first.
+            let mut forget = want.forget;
+            forget.extend(copies.iter().map(|(left, _)| left.clone()));
+            let time_of = |i: &String| both.iter().find(|s| s.id == *i).unwrap().utc;
+            forget.sort_by_key(|i| (time_of(i), i.clone()));
+            assert_eq!(sel.forget, forget);
+            for (left, stands) in &copies {
+                assert!(forgotten_why(&sel, left).contains(stands));
             }
         }
-        // Two alike, one of them a person's own, of another tree or of one
-        // that isn't known: each a snapshot, and none is a leftover.
+    }
+
+    /// Two alike that aren't one backup saved twice, or whose copy isn't
+    /// this tool's to forget: none is a leftover.
+    #[test]
+    fn no_leftover_of_another_s() {
+        // autorewritten
         let t = "2026-12-20T02:00:00Z";
-        let a = copy(2, 1, t, &["bko-unchecked"]);
-        let other_tree = Snapshot {
-            tree: id(7),
-            ..copy(3, 1, t, &[])
+        let pair = |second_tags: &[&str], change: fn(&mut Snapshot, &mut Snapshot)| {
+            let mut a = copy(2, 1, t, &["bko-unchecked"]);
+            let mut b = copy(3, 1, t, second_tags);
+            change(&mut a, &mut b);
+            [a, b]
         };
-        let mine = copy(3, 1, t, &["rewrite"]);
-        for b in [other_tree, mine] {
-            let sel = select(&[a.clone(), b], "h", None, &POLICY, now);
-            assert!(sel.forget.is_empty(), "{sel:#?}");
-            assert_eq!(sel.kept.len(), 2);
-        }
-        let unknown = |n, tags| Snapshot {
-            tree: String::new(),
-            ..copy(n, 1, t, tags)
+        let of = |snaps: &[Snapshot], own: Option<usize>| {
+            select(snaps, "h", own.map(id).as_deref(), &POLICY, at(NOW))
         };
-        let sel = select(
-            &[unknown(2, &["bko-unchecked"]), unknown(3, &[])],
-            "h",
-            None,
-            &POLICY,
-            now,
-        );
-        assert!(sel.forget.is_empty(), "{sel:#?}");
-        // Another tool's, another group's, and the run's own: never.
-        let b = copy(3, 1, t, &[]);
-        for (change, own) in [
+        // As they are, the first one goes.
+        let sel = of(&pair(&[], |_, _| ()), None);
+        assert_eq!((sel.forget, sel.kept.len()), (ids([2]), 1));
+        for (name, snaps) in [
+            ("of another tree", pair(&[], |_, b| b.tree = id(7))),
+            ("a person's own tag", pair(&["rewrite"], |_, _| ())),
             (
-                (|s: &mut Snapshot| s.tags.retain(|t| t != OWN_TAG)) as fn(&mut Snapshot),
-                None,
+                "of trees not known",
+                pair(&[], |a, b| {
+                    a.tree = String::new();
+                    b.tree = String::new();
+                }),
             ),
-            (|s| s.hostname = "other".into(), None),
-            (|s| s.label = "x".into(), None),
-            (|_| (), Some(id(1))),
         ] {
-            let mut two = [a.clone(), b.clone()];
-            two.iter_mut().for_each(change);
-            let sel = select(&two, "h", own.as_deref(), &POLICY, now);
-            assert!(sel.forget.is_empty(), "{sel:#?}");
+            let sel = of(&snaps, None);
+            assert!(sel.forget.is_empty(), "{name}: {sel:#?}");
+            assert_eq!(sel.kept.len(), 2, "{name}");
+        }
+        for (name, snaps) in [
+            (
+                "another tool's",
+                pair(&[], |a, b| {
+                    a.tags.retain(|t| t != OWN_TAG);
+                    b.tags.retain(|t| t != OWN_TAG);
+                }),
+            ),
+            (
+                "another host's",
+                pair(&[], |a, b| {
+                    a.hostname = "other".into();
+                    b.hostname = "other".into();
+                }),
+            ),
+            (
+                "labelled",
+                pair(&[], |a, b| {
+                    a.label = "x".into();
+                    b.label = "x".into();
+                }),
+            ),
+        ] {
+            assert_eq!(of(&snaps, None), Selection::default(), "{name}");
+        }
+        let sel = of(&pair(&[], |_, _| ()), Some(1));
+        assert!(sel.forget.is_empty() && sel.copies.is_empty(), "{sel:#?}");
+        assert_eq!(sel.kept.len(), 2, "the run's own, both copies");
+        // Nor does a damaged copy of the run's own go for the checked one,
+        // partial or not.
+        for tags in [&[][..], &["partial:3"]] {
+            let copies = pair(tags, |a, _| a.tags.push("bko-damaged".into()));
+            let sel = of(&copies, Some(1));
+            assert!(sel.forget.is_empty() && sel.damaged.is_empty(), "{sel:#?}");
+            assert_eq!(why(&sel, 2).unwrap(), ["bko-damaged", "this run"]);
         }
     }
 
@@ -1804,111 +1920,65 @@ mod tests {
     /// bko-read-owed and the run's own stay.
     #[test]
     fn damaged_ones_go_once_a_checked_one_is_made_after_them() {
-        let now = at("2026-12-22T12:00:00Z");
-        let mut snaps = Vec::new();
-        for d in 1..=20 {
-            snaps.push(snap(d, &format!("2026-12-{d:02}T02:00:00Z"), "h", &[]));
-        }
-        let dmg = |n, t: &str, extra: &[&str]| {
-            let mut tags = vec!["bko-unchecked", "bko-damaged"];
-            tags.extend_from_slice(extra);
-            snap(n, t, "h", &tags)
+        // autorewritten
+        let mut snaps: Vec<Snapshot> = (1..=20).map(|d| dec(d, d, 2, &[])).collect();
+        // The run's own, stamped before the 20th's (a clock set back): made
+        // after every other one all the same.
+        snaps.push(dec(60, 19, 23, &[]));
+        let whole = snaps.clone();
+        snaps.extend([
+            // Older than most checked ones.
+            dec(40, 5, 3, &DAMAGED),
+            // Stamped in the future, by a clock running fast at its run.
+            snap(41, "2027-03-01T00:00:00Z", "h", &DAMAGED),
+            // Damage decides, not inconsistent:boot.
+            dec(
+                42,
+                3,
+                3,
+                &["bko-unchecked", "bko-damaged", "inconsistent:boot"],
+            ),
+            dec(43, 4, 3, &["bko-unchecked", "bko-damaged", "bko-read-owed"]),
+            foreign(dec(50, 6, 3, &DAMAGED)),
+            snap(51, "2026-12-06T04:00:00Z", "old-name", &DAMAGED),
+        ]);
+        let of = |snaps: &[Snapshot], own: Option<usize>| {
+            select(snaps, "h", own.map(id).as_deref(), &POLICY, at(NOW))
         };
-        // 40, older than most checked ones; 41, stamped in the future by a
-        // clock running fast at its run (after the run's own below);
-        // 42, also inconsistent:boot (damage decides); 43 tagged
-        // bko-read-owed.
-        snaps.push(dmg(40, "2026-12-05T03:00:00Z", &[]));
-        snaps.push(dmg(41, "2027-03-01T00:00:00Z", &[]));
-        snaps.push(dmg(42, "2026-12-03T03:00:00Z", &["inconsistent:boot"]));
-        snaps.push(dmg(43, "2026-12-04T03:00:00Z", &["bko-read-owed"]));
-        // Another tool's and another group's, damaged too.
-        snaps.push(foreign(
-            50,
-            "2026-12-06T03:00:00Z",
-            "h",
-            &["bko-unchecked", "bko-damaged"],
-        ));
-        snaps.push(snap(
-            51,
-            "2026-12-06T04:00:00Z",
-            "old-name",
-            &["bko-unchecked", "bko-damaged"],
-        ));
-        // The run's own, checked, stamped before the 20th's (a clock set
-        // back): made after every snapshot above all the same.
-        snaps.push(snap(60, "2026-12-19T23:00:00Z", "h", &[]));
-        let without: Vec<Snapshot> = snaps
-            .iter()
-            .filter(|s| !s.has_tag(DAMAGED_TAG))
-            .cloned()
-            .collect();
-        let policy = select(&without, "h", Some(&id(60)), &POLICY, now);
 
         // No run's own (a dry run): every damaged one kept, though checked
         // ones stamped after 40 and 42 are there.
-        let sel = select(&snaps, "h", None, &POLICY, now);
+        let sel = of(&snaps, None);
         assert!(sel.damaged.is_empty(), "{sel:#?}");
         for n in [40, 41, 42] {
-            assert!(!sel.forget.contains(&id(n)));
-            let why = &sel.kept.iter().find(|(i, _)| *i == id(n)).unwrap().1;
-            assert_eq!(why, &["bko-damaged"], "{n}");
+            assert_eq!(why(&sel, n).unwrap(), ["bko-damaged"], "{n}");
+            assert!(!sel.forget.contains(&id(n)), "{n}");
         }
 
-        // The run's own checked: 42, 40 and 41 may go, oldest first,
-        // none in the policy's forget, nor kept; the policy's picks as
-        // without them.
-        let sel = select(&snaps, "h", Some(&id(60)), &POLICY, now);
-        assert_eq!(sel.damaged, [id(42), id(40), id(41)], "{sel:#?}");
-        assert_eq!(sel.forget, policy.forget);
-        for n in [40, 41, 42] {
-            assert!(!sel.kept.iter().any(|(i, _)| *i == id(n)), "{n}");
-        }
+        // The run's own checked: 42, 40 and 41 may go, oldest first, and
+        // the policy's picks are as without them.
+        let sel = of(&snaps, Some(60));
+        assert_eq!(sel.damaged, ids([42, 40, 41]));
+        assert_eq!(sel.forget, of(&whole, Some(60)).forget);
         assert!(sel.inconsistent.is_empty(), "42 is damaged first");
-        let why = |n: usize| {
-            sel.kept
-                .iter()
-                .find(|(i, _)| *i == id(n))
-                .map(|k| k.1.clone())
-        };
-        assert_eq!(why(43).unwrap(), ["bko-damaged", "bko-read-owed"]);
-        assert!(why(60).unwrap().contains(&"this run"));
-        assert!(why(20).unwrap().contains(&"newest"));
-        for n in [50, 51] {
-            assert!(why(n).is_none() && !sel.forget.contains(&id(n)), "{n}");
+        for n in [40, 41, 42, 50, 51] {
+            assert_eq!(why(&sel, n), None, "{n}");
+            assert!(!sel.forget.contains(&id(n)), "{n}");
         }
+        assert_eq!(why(&sel, 43).unwrap(), ["bko-damaged", "bko-read-owed"]);
+        assert!(why(&sel, 60).unwrap().contains(&"this run"));
+        assert!(why(&sel, 20).unwrap().contains(&"newest"));
 
-        // The run's own not checked (it never reaches step 14 so), or
-        // the run's own given as a damaged one: none goes.
+        // The run's own not checked (it never reaches step 14 so), or a
+        // damaged one: none goes.
         let mut unchecked_own = snaps.clone();
-        unchecked_own
-            .last_mut()
-            .unwrap()
-            .tags
-            .push(UNCHECKED.into());
-        let sel = select(&unchecked_own, "h", Some(&id(60)), &POLICY, now);
+        unchecked_own[20].tags.push(UNCHECKED.into());
+        let sel = of(&unchecked_own, Some(60));
         assert!(sel.damaged.is_empty(), "{sel:#?}");
-        let sel = select(&snaps, "h", Some(&id(41)), &POLICY, now);
+        assert_eq!(why(&sel, 40).unwrap(), ["bko-damaged"]);
+        let sel = of(&snaps, Some(41));
         assert!(sel.damaged.is_empty() && !sel.forget.contains(&id(41)));
-        let why = &sel.kept.iter().find(|(i, _)| *i == id(41)).unwrap().1;
-        assert_eq!(why, &["bko-damaged", "this run"]);
-
-        // What is kept beside the policy, and why; this run's own reasons
-        // (its blobs back) first.
-        let here = [(id(40), BLOBS_BACK.to_string())];
-        let kept = damaged_kept(&snaps, "h", &here);
-        let kept: Vec<(String, String)> = kept
-            .iter()
-            .map(|(s, w)| (s.id.clone(), w.clone()))
-            .collect();
-        assert_eq!(kept.len(), 6, "{kept:#?}");
-        let w = |n: usize| kept.iter().find(|(i, _)| *i == id(n)).unwrap().1.clone();
-        assert!(w(50).contains("another tool's"));
-        assert!(w(51).contains("another group"));
-        assert!(w(43).contains("bko-read-owed"));
-        assert_eq!(w(40), BLOBS_BACK);
-        assert_eq!(w(41), "not forgotten this run");
-        assert_eq!(kept[0].0, id(42), "oldest first");
+        assert_eq!(why(&sel, 41).unwrap(), ["bko-damaged", "this run"]);
     }
 
     /// The run's own snapshot partial (`partial:N`): a damaged one stamped
@@ -1917,86 +1987,53 @@ mod tests {
     /// ones may go.  With no complete checked one, none may go.
     #[test]
     fn a_partial_run_keeps_the_damaged_ones_after_the_complete_one() {
-        let now = at("2026-12-22T12:00:00Z");
-        let dmg = |n, t: &str| snap(n, t, "h", &["bko-unchecked", "bko-damaged"]);
+        // autorewritten
+        let owed = ["bko-unchecked", "bko-damaged", "bko-read-owed"];
         let mut snaps = vec![
-            snap(1, "2026-12-10T02:00:00Z", "h", &[]),
-            dmg(2, "2026-12-09T02:00:00Z"),
-            dmg(3, "2026-12-11T02:00:00Z"),
-            dmg(4, "2026-12-10T02:00:00Z"),
-            snap(5, "2026-12-12T02:00:00Z", "h", &["partial:1"]),
-            // The run's own, partial.
-            snap(6, "2026-12-13T02:00:00Z", "h", &["partial:3"]),
+            dec(1, 10, 2, &[]),
+            dec(2, 9, 2, &DAMAGED),
+            dec(3, 11, 2, &DAMAGED),
+            // Stamped with the complete one.
+            dec(4, 10, 2, &DAMAGED),
+            dec(5, 12, 2, &["partial:1"]),
+            dec(7, 11, 3, &owed),
+            dec(8, 9, 3, &owed),
+            // The run's own.
+            dec(6, 13, 2, &["partial:3"]),
         ];
-        let sel = select(&snaps, "h", Some(&id(6)), &POLICY, now);
-        assert_eq!(sel.damaged, [id(2)], "{sel:#?}");
-        let why = |sel: &Selection, n: usize| {
-            sel.kept
-                .iter()
-                .find(|(i, _)| *i == id(n))
-                .map(|k| k.1.clone())
-        };
+        let of = |snaps: &[Snapshot]| select(snaps, "h", Some(&id(6)), &POLICY, at(NOW));
+        let sel = of(&snaps);
+        assert_eq!(sel.damaged, ids([2]));
         assert_eq!(why(&sel, 3).unwrap(), ["bko-damaged", PARTIAL_RUN]);
+        assert_eq!(why(&sel, 4).unwrap(), ["bko-damaged", PARTIAL_RUN]);
         assert_eq!(
-            why(&sel, 4).unwrap(),
-            ["bko-damaged", PARTIAL_RUN],
-            "stamped with the complete one: kept"
+            why(&sel, 7).unwrap(),
+            ["bko-damaged", "bko-read-owed", PARTIAL_RUN]
         );
+        assert_eq!(why(&sel, 8).unwrap(), ["bko-damaged", "bko-read-owed"]);
         assert!(why(&sel, 1).unwrap().contains(&"complete"));
-        // The run's own complete: every one may go.
-        snaps[5].tags.retain(|t| !t.starts_with("partial:"));
-        let sel = select(&snaps, "h", Some(&id(6)), &POLICY, now);
-        assert_eq!(sel.damaged, [id(2), id(4), id(3)], "{sel:#?}");
-        // Partial, and no complete checked one at all: none may go.
-        let partial_only: Vec<Snapshot> = snaps
-            .iter()
-            .filter(|s| s.id != id(1))
-            .cloned()
-            .map(|mut s| {
-                if s.id == id(6) {
-                    s.tags.push("partial:3".into());
-                }
-                s
-            })
-            .collect();
-        let sel = select(&partial_only, "h", Some(&id(6)), &POLICY, now);
+
+        // No complete checked one at all: none may go.
+        let sel = of(&snaps[1..]);
         assert!(sel.damaged.is_empty(), "{sel:#?}");
         assert_eq!(why(&sel, 2).unwrap(), ["bko-damaged", PARTIAL_RUN]);
+
+        // The run's own complete: every one may go.
+        snaps[7].tags.retain(|t| !t.starts_with("partial:"));
+        assert_eq!(of(&snaps).damaged, ids([2, 4, 3]));
     }
 
-    /// A forget that failed or was stopped part-way: the IDs of its chunk
-    /// the list after it no longer has, for their "forgot" lines.
+    /// A month's complete one is of that civil month, though its last days
+    /// can be in a week of the next year.
     #[test]
-    fn gone_after_a_forget_that_stopped() {
-        let after = [
-            snap(1, "2026-12-01T02:00:00Z", "h", &[]),
-            snap(3, "2026-12-03T02:00:00Z", "h", &[]),
+    fn a_partial_month_s_complete_one() {
+        let snaps = [
+            snap(3, "2025-12-30T02:00:00Z", "h", &["partial:2"]),
+            snap(2, "2025-12-02T02:00:00Z", "h", &[]),
+            snap(1, "2025-11-30T02:00:00Z", "h", &[]),
         ];
-        let chunk = [id(1), id(2), id(3), id(4)];
-        assert_eq!(gone(&chunk, &after), [&id(2), &id(4)]);
-        assert!(gone(&chunk[..1], &after).is_empty());
-    }
-
-    #[test]
-    fn what_a_damaged_one_is_still_missing() {
-        use crate::rustic::Checked;
-        use crate::rustic::parse::findings;
-        let c = |text: &str| Checked {
-            passed: false,
-            findings: findings(&text.lines().map(str::to_string).collect::<Vec<_>>()),
-        };
-        assert_eq!(
-            missing_said(&c(
-                "[ERROR] file \"a\" blob a189d4ee is missing in index\n[ERROR] file \"b\" blob b189d4ee is missing in index\n[ERROR] check found errors!"
-            )),
-            "still missing 2 blob(s)"
-        );
-        assert_eq!(
-            missing_said(&c(
-                "[ERROR] error checking trees : `rustic_core` experienced an error related to `internal operations`.\n\nMessage:\nTree ID `0a5a616e` not found in index\n"
-            )),
-            "still missing 1 tree(s)"
-        );
+        let sel = select(&snaps, "h", None, &slots(0, 0, 1), at(NOW));
+        assert_eq!(why(&sel, 2).unwrap(), ["complete monthly", "complete"]);
     }
 
     /// Another tool's snapshots in the same group (bko-stick-backup's: the
@@ -2004,30 +2041,18 @@ mod tests {
     /// `bko-backup` tag) are neither kept nor forgotten, nor take a slot.
     #[test]
     fn another_tool_s_snapshots_are_left_alone() {
-        let now = at("2026-12-22T12:00:00Z");
-        let mut snaps = Vec::new();
-        for d in 1..=21 {
-            snaps.push(snap(d, &format!("2026-12-{d:02}T02:00:00Z"), "h", &[]));
-        }
-        let own_only = select(&snaps, "h", None, &POLICY, now);
-        // A stick backup on most days, a later one the same day.
-        for d in 1..=21 {
-            snaps.push(foreign(
-                100 + d,
-                &format!("2026-12-{d:02}T20:00:00Z"),
-                "h",
-                &[],
-            ));
-        }
-        snaps.push(foreign(
-            200,
-            "2026-12-03T21:00:00Z",
-            "h",
-            &["bko-unchecked"],
-        ));
-        let sel = select(&snaps, "h", None, &POLICY, now);
+        // autorewritten
+        let mut snaps: Vec<Snapshot> = (1..=21).map(|d| dec(d, d, 2, &[])).collect();
+        let own_only = select(&snaps, "h", None, &POLICY, at(NOW));
+        // A stick backup on every day, later than the day's own.
+        snaps.extend((1..=21).map(|d| foreign(dec(100 + d, d, 20, &[]))));
+        snaps.push(foreign(dec(200, 3, 21, &["bko-unchecked"])));
+        let sel = select(&snaps, "h", None, &POLICY, at(NOW));
         assert_eq!(sel, own_only, "the stick's take no slot, none forgotten");
         assert!(sel.forget.iter().all(|i| *i < id(100)));
+        // But the run's own is, whatever its tags.
+        let sel = select(&snaps, "h", Some(&id(105)), &POLICY, at(NOW));
+        assert!(why(&sel, 105).unwrap().contains(&"this run"));
     }
 
     /// A partial snapshot (`partial:N`) takes its slot as a checked one,
@@ -2035,186 +2060,428 @@ mod tests {
     /// full copy of what later runs couldn't read.
     #[test]
     fn the_newest_complete_one_is_kept() {
-        let now = at("2026-12-22T12:00:00Z");
-        let k = Keep {
-            daily: 3,
-            weekly: 0,
-            monthly: 0,
-            prune_days: 7,
-        };
-        let mut snaps = vec![snap(1, "2026-12-10T02:00:00Z", "h", &[])];
-        for d in 11..=21 {
-            snaps.push(snap(
-                d,
-                &format!("2026-12-{d:02}T02:00:00Z"),
-                "h",
-                &["partial:2"],
-            ));
-        }
-        let sel = select(&snaps, "h", None, &k, now);
-        assert!(!sel.forget.contains(&id(1)), "{sel:#?}");
-        let why = &sel.kept.iter().find(|(i, _)| *i == id(1)).unwrap().1;
-        assert_eq!(why, &["complete"]);
+        // autorewritten
+        let mut snaps = vec![dec(1, 10, 2, &[])];
+        snaps.extend((11..=21).map(|d| dec(d, d, 2, &["partial:2"])));
+        let of = |snaps: &[Snapshot]| select(snaps, "h", None, &slots(3, 0, 0), at(NOW));
+        let sel = of(&snaps);
+        assert!(!sel.forget.contains(&id(1)));
+        assert_eq!(why(&sel, 1).unwrap(), ["complete"]);
         assert_eq!(sel.kept.len(), 4, "3 days and the complete one");
         // A newer complete one: the older one goes.
-        snaps.push(snap(40, "2026-12-15T05:00:00Z", "h", &[]));
-        let sel = select(&snaps, "h", None, &k, now);
+        snaps.push(dec(40, 15, 5, &[]));
+        let sel = of(&snaps);
         assert!(sel.forget.contains(&id(1)));
-        assert!(!sel.forget.contains(&id(40)));
-    }
-
-    fn whys(sel: &Selection, n: usize) -> Option<Vec<&'static str>> {
-        sel.kept
-            .iter()
-            .find(|(i, _)| *i == id(n))
-            .map(|k| k.1.clone())
+        assert_eq!(why(&sel, 40).unwrap(), ["complete"]);
     }
 
     /// In each slot a partial snapshot has, the newest complete one of the
     /// same day, week or month is kept beside it, taking no slot.
     #[test]
     fn a_complete_one_beside_each_partial_slot() {
-        let now = at("2026-12-22T12:00:00Z");
-        let k = Keep {
-            daily: 3,
-            weekly: 0,
-            monthly: 0,
-            prune_days: 7,
-        };
-        let day = |n, d: u32, h: u32, tags: &[&str]| {
-            snap(n, &format!("2026-12-{d:02}T{h:02}:00:00Z"), "h", tags)
-        };
-        let snaps = vec![
+        // autorewritten
+        let mut snaps = [
             // The 21st: complete, the newest.
-            day(1, 21, 20, &[]),
+            dec(1, 21, 20, &[]),
             // The 20th: a partial one last, two complete ones before it.
-            day(2, 20, 20, &["partial:3"]),
-            day(3, 20, 14, &[]),
-            day(4, 20, 2, &[]),
+            dec(2, 20, 20, &["partial:3"]),
+            dec(3, 20, 14, &[]),
+            dec(4, 20, 2, &[]),
             // The 19th: partial ones alone.
-            day(5, 19, 20, &["partial:1"]),
-            day(6, 19, 2, &["partial:1"]),
+            dec(5, 19, 20, &["partial:1"]),
+            dec(6, 19, 2, &["partial:1"]),
             // The 18th, past the 3 days: a complete one in no slot.
-            day(7, 18, 2, &[]),
+            dec(7, 18, 2, &[]),
             // The oldest, which has no slot left.
-            day(8, 17, 2, &[]),
+            dec(8, 17, 2, &[]),
             // Not candidates: unchecked, damaged, another tool's, another
             // host's, all complete and newer on the 20th than 3.
-            day(9, 20, 15, &["bko-unchecked"]),
-            day(10, 20, 16, &["bko-unchecked", "bko-damaged"]),
-            foreign(11, "2026-12-20T17:00:00Z", "h", &[]),
+            dec(9, 20, 15, &["bko-unchecked"]),
+            dec(10, 20, 16, &DAMAGED),
+            foreign(dec(11, 20, 17, &[])),
             snap(12, "2026-12-20T18:00:00Z", "other", &[]),
         ];
-        let sel = select(&snaps, "h", None, &k, now);
-        assert_eq!(whys(&sel, 1).unwrap(), ["daily", "newest"]);
-        assert_eq!(whys(&sel, 2).unwrap(), ["daily"]);
-        assert_eq!(whys(&sel, 3).unwrap(), ["complete daily"]);
-        assert_eq!(whys(&sel, 5).unwrap(), ["daily"], "3 days, not 2");
+        let of = |snaps: &[Snapshot]| select(snaps, "h", None, &slots(3, 0, 0), at(NOW));
+        let sel = of(&snaps);
+        assert_eq!(why(&sel, 1).unwrap(), ["daily", "newest"]);
+        assert_eq!(why(&sel, 2).unwrap(), ["daily"]);
+        assert_eq!(why(&sel, 3).unwrap(), ["complete daily"]);
+        assert_eq!(why(&sel, 5).unwrap(), ["daily"], "3 days, not 2");
         // 6, partial, stands for nothing; 4 isn't its day's newest complete.
-        assert_eq!(sel.forget, [id(8), id(7), id(6), id(4)], "{sel:#?}");
+        assert_eq!(sel.forget, ids([8, 7, 6, 4]));
 
         // A slot whose own snapshot is complete keeps nothing more.
-        let mut whole = snaps.clone();
-        whole[1].tags.retain(|t| !t.starts_with("partial:"));
-        let sel = select(&whole, "h", None, &k, now);
-        assert_eq!(sel.forget, [id(8), id(7), id(6), id(4), id(3)]);
+        snaps[1].tags.retain(|t| !t.starts_with("partial:"));
+        assert_eq!(of(&snaps).forget, ids([8, 7, 6, 4, 3]));
     }
 
     /// Weekly and monthly slots alike; one complete snapshot may stand
-    /// beside several slots, and one that has a slot itself says both.
+    /// beside several slots, each said once, the newest partial one's
+    /// first.
     #[test]
     fn complete_ones_beside_weekly_and_monthly_partials() {
-        let now = at("2026-12-22T12:00:00Z");
-        let k = Keep {
-            daily: 1,
-            weekly: 2,
-            monthly: 2,
-            prune_days: 7,
-        };
-        let snaps = vec![
+        // autorewritten
+        let day = |n, day: &str, tags: &[&str]| snap(n, &format!("{day}T02:00:00Z"), "h", tags);
+        let snaps = [
             // Week 52 and December: partial since Monday the 21st.
-            snap(1, "2026-12-22T02:00:00Z", "h", &["partial:2"]),
-            snap(2, "2026-12-21T02:00:00Z", "h", &["partial:2"]),
+            day(1, "2026-12-22", &["partial:2"]),
+            day(2, "2026-12-21", &["partial:2"]),
             // Week 51 (Dec 14-20): partial last, complete on the 16th.
-            snap(3, "2026-12-20T02:00:00Z", "h", &["partial:2"]),
-            snap(4, "2026-12-16T02:00:00Z", "h", &[]),
-            snap(5, "2026-12-15T02:00:00Z", "h", &[]),
+            day(3, "2026-12-20", &["partial:2"]),
+            day(4, "2026-12-16", &[]),
+            day(5, "2026-12-15", &[]),
             // November: partial last, complete on the 12th.
-            snap(6, "2026-11-30T02:00:00Z", "h", &["partial:1"]),
-            snap(7, "2026-11-12T02:00:00Z", "h", &[]),
-            snap(8, "2026-11-11T02:00:00Z", "h", &[]),
-            snap(9, "2026-10-01T02:00:00Z", "h", &[]),
+            day(6, "2026-11-30", &["partial:1"]),
+            day(7, "2026-11-12", &[]),
+            day(8, "2026-11-11", &[]),
+            day(9, "2026-10-01", &[]),
         ];
-        let sel = select(&snaps, "h", None, &k, now);
+        let sel = select(&snaps, "h", None, &slots(1, 2, 2), at(NOW));
+        let kept = [
+            (id(1), vec!["daily", "weekly", "monthly", "newest"]),
+            (id(3), vec!["weekly"]),
+            // December's newest complete one and week 51's: the same.
+            (
+                id(4),
+                vec!["complete monthly", "complete weekly", "complete"],
+            ),
+            (id(6), vec!["monthly"]),
+            (id(7), vec!["complete monthly"]),
+        ];
+        assert_eq!(sel.kept, kept);
+        assert_eq!(sel.forget, ids([9, 8, 5, 2]));
+
+        // One that has a slot itself says both; one newer than the partial
+        // one stands beside it too; and beside two partial ones that both
+        // have a slot of its day (2 and 1) it says so once.
+        let snaps = [
+            snap(5, "2026-12-22T03:00:00Z", "h", &[]),
+            snap(4, "2026-12-22T01:00:00Z", "h", &["partial:1"]),
+            snap(3, "2026-12-21T22:45:00Z", "h", &["partial:1"]),
+            snap(2, "2026-12-22T00:30:00+02:00", "h", &["partial:1"]),
+            snap(1, "2026-12-22T00:20:00+02:00", "h", &["partial:1"]),
+        ];
+        let sel = select(&snaps, "h", None, &slots(5, 0, 0), at(NOW));
+        let kept = [
+            (id(5), vec!["daily", "complete daily", "newest"]),
+            (id(3), vec!["daily"]),
+            (id(2), vec!["daily"]),
+            (id(1), vec!["daily"]),
+        ];
+        assert_eq!(sel.kept, kept);
+    }
+
+    /// What `each` says of a snapshot of each kind, in `forget`'s order; `?`
+    /// for the time of one not listed.
+    #[test]
+    fn forgotten_ones_said() {
+        // autorewritten
+        let sel = Selection {
+            forget: ids([1, 2, 3]),
+            copies: vec![(id(2), id(9))],
+            // A copy is said as one, whatever else it is.
+            inconsistent: ids([2, 1]),
+            ..Selection::default()
+        };
         assert_eq!(
-            whys(&sel, 1).unwrap(),
-            ["daily", "weekly", "monthly", "newest"]
+            forgotten_why(&sel, &id(2)),
+            format!(
+                "left over by a tag change that was cut short: snapshot {} is the same backup",
+                id(9)
+            )
         );
-        assert_eq!(whys(&sel, 3).unwrap(), ["weekly"]);
-        // December's newest complete one and week 51's: the same.
+        let snaps = [dec(2, 2, 2, &[]), dec(1, 1, 2, &[])];
+        let lines = said(|say| each("would forget", &snaps, &sel, say));
         assert_eq!(
-            whys(&sel, 4).unwrap(),
-            ["complete monthly", "complete weekly", "complete"]
+            lines,
+            [
+                format!(
+                    "would forget snapshot {} (2026-12-01T02:00:00Z, inconsistent, over 7 days old, not among the newest 3)",
+                    id(1)
+                ),
+                format!(
+                    "would forget snapshot {} (2026-12-02T02:00:00Z, {})",
+                    id(2),
+                    forgotten_why(&sel, &id(2))
+                ),
+                format!(
+                    "would forget snapshot {} (?, checked, out of the keep policy)",
+                    id(3)
+                ),
+            ]
         );
-        assert_eq!(whys(&sel, 6).unwrap(), ["monthly"]);
-        assert_eq!(whys(&sel, 7).unwrap(), ["complete monthly"]);
-        assert_eq!(sel.forget, [id(9), id(8), id(5), id(2)], "{sel:#?}");
+    }
+
+    #[test]
+    fn what_a_damaged_one_is_still_missing() {
+        // autorewritten
+        let blob = "[ERROR] file \"a\" blob a189d4ee is missing in index\n";
+        let other_blob = "[ERROR] file \"b\" blob b189d4ee is missing in index\n";
+        let tree = "[ERROR] error checking trees : `rustic_core` experienced an error related to `internal operations`.\n\nMessage:\nTree ID `0a5a616e` not found in index\n";
+        let end = "[ERROR] check found errors!";
+        for (stderr, missing) in [
+            ([blob, other_blob, end].concat(), "still missing 2 blob(s)"),
+            (tree.to_string(), "still missing 1 tree(s)"),
+            (
+                [blob, other_blob, tree].concat(),
+                "still missing 2 blob(s) and 1 tree(s)",
+            ),
+            (end.to_string(), "still missing 0 blob(s)"),
+        ] {
+            let lines: Vec<String> = stderr.lines().map(str::to_string).collect();
+            let checked = Checked {
+                passed: false,
+                findings: parse::findings(&lines),
+            };
+            assert_eq!(missing_said(&checked), missing);
+        }
+    }
+
+    /// The damaged ones kept beside the policy, oldest first, each with the
+    /// first reason that holds: this run's own (its blobs back), then
+    /// another tool's, another group's, a read owed.
+    #[test]
+    fn why_damaged_ones_are_kept() {
+        // autorewritten
+        let owed = ["bko-unchecked", "bko-damaged", "bko-read-owed"];
+        let snaps = [
+            dec(7, 9, 2, &DAMAGED),
+            foreign(dec(1, 1, 2, &DAMAGED)),
+            dec(8, 8, 2, &[]),
+            foreign(snap(2, "2026-12-02T02:00:00Z", "other", &DAMAGED)),
+            snap(3, "2026-12-03T02:00:00Z", "other", &owed),
+            Snapshot {
+                label: "x".into(),
+                ..dec(4, 4, 2, &DAMAGED)
+            },
+            dec(5, 5, 2, &owed),
+            foreign(dec(6, 6, 2, &DAMAGED)),
+        ];
+        let here = [(id(6), BLOBS_BACK.to_string())];
+        let another_tool_s = "another tool's (no bko-backup tag): never forgotten by this tool";
+        let another_group_s = "of another group (another host name, or a label): never forgotten by this tool's runs here";
+        let want = [
+            (1, another_tool_s),
+            (2, another_tool_s),
+            (3, another_group_s),
+            (4, another_group_s),
+            (5, "tagged bko-read-owed: kept until its read is done"),
+            (6, BLOBS_BACK),
+            (7, "not forgotten this run"),
+        ]
+        .map(|(n, why)| (id(n), why.to_string()));
+        let kept: Vec<(String, String)> = damaged_kept(&snaps, "h", &here)
+            .into_iter()
+            .map(|(s, why)| (s.id.clone(), why))
+            .collect();
+        assert_eq!(kept, want);
+    }
+
+    /// A prune that failed for a lost blob: the damaged ones kept stop it,
+    /// but not one whose blobs are back.
+    #[test]
+    fn a_refused_prune_names_the_damaged_ones() {
+        // autorewritten
+        let text = "the prune failed (Blob ID `ab` is missing in index files)";
+        let (a, b, c) = (dec(1, 1, 2, &[]), dec(2, 2, 2, &[]), dec(3, 3, 2, &[]));
+        let kept = [
+            (&a, "why".to_string()),
+            (&b, BLOBS_BACK.to_string()),
+            (&c, "why".to_string()),
+        ];
+        let want = format!(
+            "no prune can pass while these bko-damaged snapshot(s) are kept and their lost blobs missing: {}, {}; forgetting them is the user's call",
+            id(1),
+            id(3)
+        );
+        assert_eq!(refused_for(text, &kept), Some(want));
+        assert_eq!(refused_for(text, &kept[1..2]), None, "its blobs are back");
+        assert_eq!(refused_for("the prune failed (no route)", &kept), None);
     }
 
     #[test]
     fn prunes_due() {
-        let d = 86_400;
-        assert!(!prune_due(1000, 1000 + 7 * d - 1, 7));
-        assert!(prune_due(1000, 1000 + 7 * d, 7));
+        // autorewritten
+        let day = 86_400;
+        assert!(!prune_due(1000, 1000 + 7 * day - 1, 7));
+        assert!(prune_due(1000, 1000 + 7 * day, 7));
         assert!(prune_due(1000, 999, 7), "a clock set back");
-        assert!(!prune_due(0, d - 1, 1));
-        assert!(prune_due(0, d, 1));
+        assert!(!prune_due(1000, 1000, 7));
+        assert!(!prune_due(0, day - 1, 1));
+        assert!(prune_due(0, day, 1));
+        assert_eq!(next_due(1000, 7), 1000 + 7 * day);
+        // More days than an i64 holds, in seconds or at all: due at its last
+        // second alone.
+        for days in [u64::MAX, u64::MAX / 2, 1 << 50] {
+            assert!(!prune_due(0, i64::MAX - 1, days), "{days}");
+            assert_eq!(next_due(1000, days), i64::MAX, "{days}");
+        }
     }
 
+    /// The first that holds: a snapshot's tag (any host's), the state, no
+    /// checked snapshot in the group (another tool's counts as one).
     #[test]
     fn prunes_blocked() {
-        let snaps = [snap(1, "2026-12-01T02:00:00Z", "h", &[])];
-        let none = owed::OwedState::default();
-        assert_eq!(prune_blocked(&snaps, &none, "h"), None);
-        assert!(
-            prune_blocked(&snaps, &none, "x")
-                .unwrap()
-                .contains("no checked")
-        );
-        let all = owed::OwedState {
-            read_all: true,
-            read_packs: None,
+        // autorewritten
+        let state = |read_all, read_packs: Option<&str>| owed::OwedState {
+            read_all,
+            read_packs: read_packs.map(str::to_string),
         };
-        assert!(
-            prune_blocked(&snaps, &all, "h")
-                .unwrap()
-                .contains("read-all")
-        );
-        let packs = owed::OwedState {
-            read_all: false,
-            read_packs: Some(String::new()),
-        };
-        assert!(prune_blocked(&snaps, &packs, "h").is_some());
-        let tagged = [snap(1, "2026-12-01T02:00:00Z", "h", &["bko-read-owed"])];
-        assert!(
-            prune_blocked(&tagged, &none, "h")
-                .unwrap()
-                .contains("bko-read-owed")
-        );
+        let nothing_owed = owed::OwedState::default();
+        let checked = [dec(1, 1, 2, &[])];
+        assert_eq!(prune_blocked(&checked, &nothing_owed, "h"), None);
+        let another_tool_s = [foreign(dec(1, 1, 2, &[]))];
+        assert_eq!(prune_blocked(&another_tool_s, &nothing_owed, "h"), None);
+
+        let none_checked = Some("the group has no checked snapshot");
+        assert_eq!(prune_blocked(&checked, &nothing_owed, "x"), none_checked);
+        let unchecked = [dec(1, 1, 2, &["bko-unchecked"])];
+        assert_eq!(prune_blocked(&unchecked, &nothing_owed, "h"), none_checked);
+
+        let by_state = Some("the state's read-all or read-packs is set: the read owed comes first");
+        for owed in [state(true, None), state(false, Some(""))] {
+            assert_eq!(prune_blocked(&checked, &owed, "h"), by_state);
+            assert_eq!(prune_blocked(&checked, &owed, "x"), by_state);
+        }
+        let by_tag = Some("a snapshot carries bko-read-owed: the read owed comes first");
+        let tagged = [dec(1, 1, 2, &["bko-read-owed"])];
+        for host in ["h", "x"] {
+            assert_eq!(prune_blocked(&tagged, &nothing_owed, host), by_tag);
+            assert_eq!(prune_blocked(&tagged, &state(true, None), host), by_tag);
+        }
     }
 
     #[test]
     fn prune_records() {
-        let t = bko_holt::testutil::TempDir::new("bkob-forget");
+        // autorewritten
+        let t = TempDir::new("bkob-forget");
         let d = t.path().join("st");
         state::ensure_dir(&d).unwrap();
-        assert_eq!(last_prune(&d, "r1").unwrap(), None);
+        assert_eq!(last_prune(&d, "r1"), Ok(None));
         record_prune(&d, "r1", 1_797_465_599).unwrap();
-        assert_eq!(last_prune(&d, "r1").unwrap(), Some(1_797_465_599));
-        assert_eq!(last_prune(&d, "r2").unwrap(), None, "another repository's");
-        let text = state::read_state_file(&d, PRUNED).unwrap().unwrap();
-        assert!(text.contains("2026-12-16T23:59:59Z"), "{text}");
-        state::write_file(&d, PRUNED, b"nope").unwrap();
+        assert_eq!(last_prune(&d, "r1"), Ok(Some(1_797_465_599)));
+        assert_eq!(last_prune(&d, "r2"), Ok(None), "another repository's");
+        let written = || state::read_state_file(&d, PRUNED).unwrap().unwrap();
+        assert_eq!(
+            written(),
+            r#"{
+  "repository_id": "r1",
+  "at": 1797465599,
+  "time": "2026-12-16T23:59:59Z"
+}
+"#
+        );
+        // A clock before 1970.
+        record_prune(&d, "r1", -5).unwrap();
+        assert_eq!(last_prune(&d, "r1"), Ok(Some(-5)));
+        assert!(written().contains("1970-01-01T00:00:00Z"), "{}", written());
+
+        let file = d.join(PRUNED).display().to_string();
+        let last = |text: &str| {
+            state::write_file(&d, PRUNED, text.as_bytes()).unwrap();
+            last_prune(&d, "r1")
+        };
+        let not_json = last("nope").unwrap_err();
+        assert!(
+            not_json.starts_with(&format!("{file}: not JSON: ")),
+            "{not_json}"
+        );
+        // Whose it is comes before what it says.
+        assert_eq!(last(r#"{"repository_id": "r2", "at": "x"}"#), Ok(None));
+        assert_eq!(last(r#"{"repository_id": "r2"}"#), Ok(None));
+        assert_eq!(last(r#"{"at": 5}"#), Ok(None));
+        let no_at = Err(format!("{file}: no \"at\""));
+        assert_eq!(last(r#"{"repository_id": "r1"}"#), no_at);
+        assert_eq!(last(r#"{"repository_id": "r1", "at": "5"}"#), no_at);
+        assert_eq!(last(r#"{"repository_id": "r1", "at": 5.5}"#), no_at);
+
+        // Not a file: it can be neither read nor written over.
+        state::remove_file(&d, PRUNED).unwrap();
+        std::fs::create_dir(d.join(PRUNED)).unwrap();
         assert!(last_prune(&d, "r1").is_err());
+        assert!(record_prune(&d, "r1", 5).is_err());
+    }
+
+    /// A forget that failed or was stopped part-way: the IDs of its chunk
+    /// the list after it no longer has, for their "forgot" lines.
+    #[test]
+    fn gone_after_a_forget_that_stopped() {
+        let after = [dec(1, 1, 2, &[]), dec(3, 3, 2, &[])];
+        let chunk = [id(1), id(2), id(3), id(4)];
+        assert_eq!(gone(&chunk, &after), [&id(2), &id(4)]);
+        assert!(gone(&chunk[..1], &after).is_empty());
+    }
+
+    /// The damaged ones a run without a prune keeps, `?` for the time of
+    /// one not listed; nothing said when there is none.
+    #[test]
+    fn damaged_ones_held_until_the_next_prune() {
+        // autorewritten
+        let snaps = [dec(1, 1, 2, &DAMAGED)];
+        let mut sel = Selection {
+            damaged: ids([1, 2]),
+            ..Selection::default()
+        };
+        assert_eq!(
+            said(|say| hold(&snaps, &sel, "the prune isn't due", say)),
+            [format!(
+                "2 bko-damaged snapshot(s) kept until the next due prune (the prune isn't due): {} (2026-12-01T02:00:00Z); {} (?); then each is forgotten if a check still finds its blobs missing",
+                id(1),
+                id(2)
+            )]
+        );
+        sel.damaged.clear();
+        assert!(said(|say| hold(&snaps, &sel, "why", say)).is_empty());
+    }
+
+    /// A rustic-bko that can't be started: step 14 can't list the
+    /// snapshots, which is said and kept, not an error; a dry run says so
+    /// too.  With the stop flag set the run ends there, nothing said.
+    /// Neither writes anything.
+    #[test]
+    fn snapshots_that_can_t_be_listed() {
+        // autorewritten
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let t = TempDir::new("bkob-forget-list");
+        let d = t.path().join("st");
+        let repo = Repo::rest("rest:http://nas/r").unwrap();
+        let exe = "/nonexistent/rustic-bko";
+        let work_dir = t.path().join("run");
+        let mut r = Rustic::new(exe, &work_dir, "/pw", repo, Cache::None).unwrap();
+        let run = |r: &Rustic, say: &mut dyn FnMut(&str)| {
+            let mut c = owed::Tracked::default();
+            let mut at = |p: Point| -> Result<(), Stop> { panic!("no pack is written: {p:?}") };
+            step(r, &d, "r", "h", &POLICY, 0, &mut c, &mut at, say)
+        };
+
+        let mut done = None;
+        let lines = said(|say| done = Some(run(&r, say)));
+        let failed =
+            "no forget or prune this run: the snapshots couldn't be listed (rustic-bko snapshots: ";
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(failed), "{lines:?}");
+        let want = Done {
+            failed: lines,
+            ..Done::default()
+        };
+        assert_eq!(done.unwrap().unwrap(), want);
+
+        let lines = said(|say| preview(&r, &d, "r", "h", &POLICY, 0, say));
+        let unknown =
+            "would forget: not known, the snapshots couldn't be listed (rustic-bko snapshots: ";
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(unknown), "{lines:?}");
+
+        r.stop_on(&STOP);
+        let mut done = None;
+        assert!(said(|say| done = Some(run(&r, say))).is_empty());
+        let stop = done.unwrap().unwrap_err();
+        assert_eq!((stop.exit, stop.code), (Exit::Failed, "interrupted"));
+        assert!(
+            stop.text.starts_with("stopped by a signal: snapshots: "),
+            "{}",
+            stop.text
+        );
+        assert!(!d.exists());
     }
 }

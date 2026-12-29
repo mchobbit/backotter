@@ -138,16 +138,21 @@ fn offset_of(s: &Snapshot) -> i64 {
 /// The `+HH:MM` or `-HH:MM` that TIME ends with, in seconds.
 fn seconds_east(time: &str) -> Option<i64> {
     // autorewritten
-    let offset = time.get(time.len().checked_sub(6)?..)?;
+    let start = time.len().checked_sub(6)?;
+    if time.ends_with(['Z', 'z']) || time.as_bytes()[start + 3] != b':' {
+        return None;
+    }
+    // Never inside a character: `parse::utc`, which every listed time has
+    // passed, takes nothing but ASCII.
+    let offset = &time[start..];
     let sign = match offset.as_bytes()[0] {
         b'+' => 1,
         b'-' => -1,
         _ => return None,
     };
-    let hours: i64 = offset.get(1..3)?.parse().ok()?;
-    let minutes: i64 = offset.get(4..6)?.parse().ok()?;
-    let sound = offset.as_bytes()[3] == b':' && hours < 24 && minutes < 60;
-    sound.then_some(sign * (hours * 3600 + minutes * 60))
+    let hours: i64 = offset[1..3].parse().ok()?;
+    let minutes: i64 = offset[4..6].parse().ok()?;
+    (hours < 24 && minutes < 60).then_some(sign * (hours * 3600 + minutes * 60))
 }
 
 fn civil_of(s: &Snapshot) -> Civil {
@@ -338,21 +343,20 @@ pub fn select(
             // nor forgotten. Alternative: keep only the newest few. Default, not asked.
             && (s.has_tag(OWN_TAG) || is_own(s))
     };
+    let mut group: Vec<&Snapshot> = snaps.iter().filter(|s| in_group(s)).collect();
+    // By ID, not by entry: a forget takes the ID, however often it is listed.
     let mut copies = leftovers(snaps);
-    copies.retain(|(copy, _)| in_group(copy) && !is_own(copy));
-    let mut group: Vec<&Snapshot> = snaps
-        .iter()
-        .filter(|s| in_group(s) && !copies.iter().any(|(copy, _)| copy.id == s.id))
-        .collect();
-    group.sort_by(|a, b| newest_first(a, b));
-    let (checked, unchecked): (Vec<&Snapshot>, Vec<&Snapshot>) = group
+    copies.retain(|(copy, _)| !is_own(copy) && group.iter().any(|s| s.id == copy.id));
+    group.retain(|s| !copies.iter().any(|(copy, _)| copy.id == s.id));
+    let mut sorted = group.clone();
+    sorted.sort_by(|a, b| newest_first(a, b));
+    let (checked, unchecked): (Vec<&Snapshot>, Vec<&Snapshot>) = sorted
         .into_iter()
         .partition(|s| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG));
 
     let newest = checked.first().copied();
     let complete = checked.iter().copied().find(|s| !is_partial(s));
     let own_checked = checked.iter().copied().find(|s| is_own(s));
-    let is = |s: &Snapshot, other: Option<&Snapshot>| other.is_some_and(|o| o.id == s.id);
     let own_or_owed = |s: &Snapshot| {
         let mut why: Vec<&'static str> = Vec::new();
         if is_own(s) {
@@ -370,10 +374,11 @@ pub fn select(
     let mut damaged: Vec<&Snapshot> = Vec::new();
 
     let words = slot_words(&checked, keep);
-    for (s, mut why) in checked.iter().copied().zip(words) {
-        if is(s, newest) {
+    for (i, (s, mut why)) in checked.iter().copied().zip(words).enumerate() {
+        // By place: the newest's ID, listed once more, isn't the newest again.
+        if i == 0 {
             why.push("newest");
-        } else if is(s, complete) {
+        } else if complete.is_some_and(|c| c.id == s.id) {
             why.push("complete");
         }
         why.extend(own_or_owed(s));
@@ -384,30 +389,29 @@ pub fn select(
         }
     }
 
-    let (damaged_ones, unchecked): (Vec<&Snapshot>, Vec<&Snapshot>) =
-        unchecked.into_iter().partition(|s| s.has_tag(DAMAGED_TAG));
-
-    // Open question 19's: they may go when the run's own is checked, as it
-    // was made after them all; when it is partial, only those older than
-    // the newest complete one.
     let own_partial = own_checked.is_some_and(is_partial);
-    for s in damaged_ones {
-        let mut why = vec![DAMAGED_TAG];
-        why.extend(own_or_owed(s));
-        if own_partial && !is_own(s) && complete.is_none_or(|c| s.utc >= c.utc) {
-            why.push(PARTIAL_RUN);
-        }
-        if own_checked.is_some() && why == [DAMAGED_TAG] {
-            damaged.push(s);
-        } else {
-            kept.push((s, why));
-        }
-    }
-
-    // Open question 14's: the group's inconsistent snapshots older than its
-    // newest checked one.
     let mut seen = 0;
+    // Damaged or not in one pass, newest first: `kept`'s sort leaves the
+    // entries of one ID in the order they come.
     for s in unchecked {
+        // Open question 19's: they may go when the run's own is checked, as
+        // it was made after them all; when it is partial, only those older
+        // than the newest complete one.
+        if s.has_tag(DAMAGED_TAG) {
+            let mut why = vec![DAMAGED_TAG];
+            why.extend(own_or_owed(s));
+            if own_partial && !is_own(s) && complete.is_none_or(|c| s.utc >= c.utc) {
+                why.push(PARTIAL_RUN);
+            }
+            if own_checked.is_some() && why == [DAMAGED_TAG] {
+                damaged.push(s);
+            } else {
+                kept.push((s, why));
+            }
+            continue;
+        }
+        // Open question 14's: the group's inconsistent snapshots older than
+        // its newest checked one.
         let may_go = s.tags.iter().any(|t| t.starts_with("inconsistent:"))
             && own_or_owed(s).is_empty()
             && newest.is_some_and(|n| s.utc < n.utc);
@@ -427,7 +431,10 @@ pub fn select(
     }
 
     forget.sort_by(|a, b| newest_first(b, a));
-    kept.sort_by(|a, b| newest_first(a.0, b.0));
+    // The entries of one ID stand together, at the time of the first listed
+    // (GROUP is in the order of SNAPS).
+    let first_utc = |id: &str| group.iter().find(|s| s.id == id).map(|s| s.utc);
+    kept.sort_by_cached_key(|(s, _)| std::cmp::Reverse((first_utc(&s.id), &s.id)));
     let ids = |of: &[&Snapshot]| of.iter().map(|s| s.id.clone()).collect::<Vec<String>>();
     damaged.reverse();
     Selection {
@@ -699,7 +706,8 @@ struct Doomed {
 /// What the checks of the damaged snapshots decided.
 struct Checks {
     go: Vec<Doomed>,
-    /// The ones this run keeps for its own reasons: ID, why.
+    /// This run's own reasons to keep one: ID, why.  An ID that is in `go`
+    /// too goes all the same.
     stay: Vec<(String, String)>,
 }
 
@@ -718,9 +726,14 @@ fn gone<'a>(chunk: &'a [String], after: &[Snapshot]) -> Vec<&'a String> {
         .collect()
 }
 
-/// Open question 19: the "forgot" line of the damaged snapshot D, counted
-/// in DONE.
-fn record(done: &mut Done, d: &Doomed, say: &mut dyn FnMut(&str)) {
+/// Open question 19: the "forgot" line of the damaged snapshot ID, one of
+/// DOOMED, counted in DONE.
+fn record(done: &mut Done, doomed: &[Doomed], id: &str, say: &mut dyn FnMut(&str)) {
+    // autorewritten
+    // By ID, as the forget: of one doomed twice the first check speaks.
+    let Some(d) = doomed.iter().find(|d| d.id == id) else {
+        return;
+    };
     done.forgotten.push(d.id.clone());
     done.forgotten_damaged += 1;
     say(&format!(
@@ -967,8 +980,9 @@ impl Work<'_> {
     }
 
     /// Each of SEL's `damaged` still in SNAPS checked without
-    /// `--read-data`: those still missing blobs or trees go, the others stay,
-    /// and so do SEL's `PARTIAL_RUN` ones, without a check.
+    /// `--read-data`: in `go` when it still misses blobs or trees, else in
+    /// `stay`, which has SEL's `PARTIAL_RUN` ones from the start.  An ID listed
+    /// twice can come to be in both.
     fn check_damaged(self, snaps: &[Snapshot], sel: &Selection) -> Result<Checks, Stop> {
         // autorewritten
         let mut go: Vec<Doomed> = Vec::new();
@@ -1035,16 +1049,15 @@ impl Work<'_> {
         for chunk in doomed.chunks(FORGET_CHUNK) {
             let ids: Vec<String> = chunk.iter().map(|d| d.id.clone()).collect();
             let Err(e) = self.r.forget(&ids) else {
-                for d in chunk {
-                    record(done, d, say);
+                for id in &ids {
+                    record(done, doomed, id, say);
                 }
                 continue;
             };
             match self.r.snapshots_after_stop() {
                 Ok(after) => {
-                    let gone = gone(&ids, &after);
-                    for d in chunk.iter().filter(|d| gone.contains(&&d.id)) {
-                        record(done, d, say);
+                    for id in gone(&ids, &after) {
+                        record(done, doomed, id, say);
                     }
                 }
                 Err(unlisted) => say(&format!(
@@ -1066,8 +1079,9 @@ impl Work<'_> {
         Ok(true)
     }
 
-    /// The prune inside items 1-6.  Its own failure is noted, with the KEPT
-    /// damaged snapshots that stop it; an item's is returned.
+    /// The prune inside items 1-6.  Its own failure is noted when the items
+    /// pass, with the KEPT damaged snapshots that make it refuse, if any.  An
+    /// item's is returned, and the prune's before it only said.
     fn prune(
         self,
         kept: &[(&Snapshot, String)],
@@ -1237,22 +1251,26 @@ fn preview_forget(
 
     // Open question 19's, which a real run may forget once its own is
     // checked: kept by `select` with no run's own.
-    let may_go = |id: &String| {
-        sel.kept
-            .iter()
-            .any(|(kept, why)| kept == id && why.as_slice() == [DAMAGED_TAG])
-    };
-    let damaged = damaged_kept(snaps, host, &[]);
-    let (damaged_going, damaged_staying): (Vec<_>, Vec<_>) = damaged
-        .into_iter()
-        .filter(|(s, _)| !sel.forget.contains(&s.id))
-        .partition(|(s, _)| may_go(&s.id));
+    let may_go: Vec<&String> = sel
+        .kept
+        .iter()
+        .filter(|(_, why)| why.as_slice() == [DAMAGED_TAG])
+        .map(|(id, _)| id)
+        .collect();
+    // An ID's first entry tells its time, as in `each`.
+    let mut damaged_going: Vec<&Snapshot> = may_go
+        .iter()
+        .filter_map(|id| snaps.iter().find(|s| &s.id == *id))
+        .collect();
+    damaged_going.sort_by(|a, b| newest_first(b, a));
+    let mut damaged_staying = damaged_kept(snaps, host, &[]);
+    damaged_staying.retain(|(s, _)| !sel.forget.contains(&s.id) && !may_go.contains(&&s.id));
 
     if sel.forget.is_empty() && damaged_going.is_empty() {
         say("would forget nothing");
     }
     each("would forget", snaps, &sel, say);
-    for (s, _) in &damaged_going {
+    for s in &damaged_going {
         say(&format!(
             "would forget snapshot {} ({}, bko-damaged) at the next due prune after a checked run, if a check then still finds its blobs missing: it can't be restored whole while they are (its other files could, and go with it), and kept it makes the prune refuse; kept if a later backup wrote them again, or if that run is partial:N and it is stamped at or after the newest complete checked one",
             s.id, s.time

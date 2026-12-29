@@ -61,20 +61,11 @@ impl Disk {
         self.bytes / self.sector
     }
 
-    /// GPT's own sectors at the start, and as many at the end.
-    fn reserved(&self) -> u64 {
-        match (self.gpt, self.sector) {
-            (false, _) => 1,
-            (true, 4096) => 6,
-            (true, _) => 34,
-        }
-    }
-
     /// Without it sfdisk refuses a partition that starts before 1 MiB.
     pub(super) fn first_usable(&self) -> Option<u64> {
-        let first = self.parts.iter().map(|p| p.start).min();
         let usual = (1 << 20) / self.sector;
-        self.gpt.then(|| first.map_or(usual, |f| f.min(usual)))
+        let starts = self.parts.iter().map(|p| p.start);
+        self.gpt.then(|| starts.fold(usual, u64::min))
     }
 
     /// The partition of the type BIOS boot that GRUB takes: the first.
@@ -85,73 +76,97 @@ impl Disk {
     /// Why no such table can be: it is asked before the layout's own checks,
     /// since there it would be this program's fault.
     fn impossible(&self) -> Option<String> {
-        let (low, all) = (self.reserved(), self.sectors());
-        let high = if self.gpt {
-            all.saturating_sub(low)
-        } else {
-            all
+        let usable = self.usable();
+        let mut parts = self.parts.iter();
+        parts
+            .find_map(|p| self.fault_of(p, &usable))
+            .or_else(|| self.missing_logical())
+            .or_else(|| self.beside_extended())
+            .or_else(|| self.overlap())
+    }
+
+    /// The sectors that partitions can be in.
+    fn usable(&self) -> std::ops::Range<u64> {
+        let all = self.sectors();
+        // GPT has a header and 128 entries at both ends, and an MBR before the
+        // first of them.
+        match (self.gpt, self.sector) {
+            (false, _) => 1..all,
+            (true, 4096) => 6..all.saturating_sub(5),
+            (true, _) => 34..all.saturating_sub(33),
+        }
+    }
+
+    /// What is wrong with the place, the number or the GUID of P, one of the
+    /// partitions.
+    fn fault_of(&self, p: &Part, usable: &std::ops::Range<u64>) -> Option<String> {
+        // autorewritten
+        let Some(end) = p.start.checked_add(p.sectors) else {
+            return Some(format!("{} is too big for any disk", p.name));
         };
-        let outer = self.parts.iter().find(|p| p.extended());
+        let most = if self.gpt { 128 } else { 60 };
+        let in_extended = || {
+            let extended = self.parts.iter().find(|o| o.extended());
+            extended.is_some_and(|o| p.start > o.start && end <= o.past_end())
+        };
+        // P itself is one of these.
+        let same_guid = self.parts.iter().filter(|o| o.uuid == p.uuid);
+        let same_number = self.parts.iter().filter(|o| o.number == p.number);
+        let fault = if p.sectors == 0 || p.start < usable.start || end > usable.end {
+            "isn't on the disk".into()
+        } else if !self.gpt && end > u64::from(u32::MAX) {
+            "is too far out for an MBR".into()
+        } else if p.number == 0 || p.number > most {
+            format!("has the number {}", p.number)
+        } else if self.logical(p) && !in_extended() {
+            "isn't in an extended partition".into()
+        } else if p.uuid.is_some() && same_guid.count() > 1 {
+            "isn't the only one with its GUID".into()
+        } else if same_number.count() > 1 {
+            "is there twice".into()
+        } else {
+            return None;
+        };
+        Some(format!("{} {fault}", p.name))
+    }
+
+    /// A gap in the numbers of the logical partitions: sfdisk numbers them
+    /// itself, one after the other.
+    fn missing_logical(&self) -> Option<String> {
+        let logical = self.parts.iter().filter(|p| self.logical(p));
+        let mut numbers: Vec<u32> = logical.map(|p| p.number).collect();
+        numbers.sort_unstable();
+        let (want, is) = (5..).zip(numbers).find(|(want, is)| want != is)?;
+        let name = |n| part_name(&self.name, n);
+        Some(format!("{} is there, but not {}", name(is), name(want)))
+    }
+
+    /// What can't be beside an extended partition: another such, or a primary
+    /// one in the same place.
+    fn beside_extended(&self) -> Option<String> {
+        // autorewritten
+        let mut all = self.parts.iter().filter(|p| p.extended());
+        let extended = all.next()?;
+        if all.next().is_some() {
+            return Some("it has two extended partitions".into());
+        }
+        let (start, end) = (extended.start, extended.past_end());
+        let primary = |p: &&Part| !self.logical(p) && !p.extended();
+        let mut primary = self.parts.iter().filter(primary);
+        let over = primary.find(|p| p.start < end && start < p.past_end())?;
+        Some(format!("{} and {} overlap", over.name, extended.name))
+    }
+
+    /// Two partitions in one place, the extended one aside.
+    fn overlap(&self) -> Option<String> {
+        // autorewritten
         let mut spans: Vec<(u64, u64, &str)> = Vec::new();
         for p in &self.parts {
-            let Some(end) = p.start.checked_add(p.sectors) else {
-                return Some(format!("{} is too big for any disk", p.name));
-            };
-            // GPT's last usable sector is `high` itself.
-            if p.sectors == 0 || p.start < low || end > high + u64::from(self.gpt) {
-                return Some(format!("{} isn't on the disk", p.name));
-            }
-            if !self.gpt && end > u64::from(u32::MAX) {
-                return Some(format!("{} is too far out for an MBR", p.name));
-            }
-            let most = if self.gpt { 128 } else { 60 };
-            if p.number == 0 || p.number > most {
-                return Some(format!("{} has the number {}", p.name, p.number));
-            }
             if self.logical(p) {
-                let inside = |o: &Part| p.start > o.start && end <= o.start + o.sectors;
-                if !outer.is_some_and(inside) {
-                    return Some(format!("{} isn't in an extended partition", p.name));
-                }
                 // The sector before it has its table.
-                spans.push((p.start - 1, end, &p.name));
+                spans.push((p.start - 1, p.past_end(), &p.name));
             } else if !p.extended() {
-                spans.push((p.start, end, &p.name));
-            }
-            let same = |o: &&Part| o.uuid.is_some() && o.uuid == p.uuid;
-            if self.parts.iter().filter(same).count() > 1 {
-                return Some(format!("{} isn't the only one with its GUID", p.name));
-            }
-            let twice = |o: &&Part| o.number == p.number;
-            if self.parts.iter().filter(twice).count() > 1 {
-                return Some(format!("{} is there twice", p.name));
-            }
-        }
-        // sfdisk numbers them itself, one after the other.
-        let mut logical: Vec<u32> = self
-            .parts
-            .iter()
-            .filter(|p| self.logical(p))
-            .map(|p| p.number)
-            .collect();
-        logical.sort_unstable();
-        if let Some((n, is)) = (5..).zip(logical).find(|(n, is)| n != is) {
-            let name = |n| part_name(&self.name, n);
-            return Some(format!("{} is there, but not {}", name(is), name(n)));
-        }
-        if let Some(o) = outer {
-            if self.parts.iter().filter(|p| p.extended()).count() > 1 {
-                return Some("it has two extended partitions".into());
-            }
-            let end = o.start + o.sectors;
-            let primary = self
-                .parts
-                .iter()
-                .filter(|p| !self.logical(p) && !p.extended());
-            for p in primary {
-                if p.start < end && o.start < p.start + p.sectors {
-                    return Some(format!("{} and {} overlap", p.name, o.name));
-                }
+                spans.push((p.start, p.past_end(), &p.name));
             }
         }
         spans.sort_unstable();
@@ -165,6 +180,11 @@ impl Disk {
 }
 
 impl Part {
+    /// The first sector behind it.
+    fn past_end(&self) -> u64 {
+        self.start + self.sectors
+    }
+
     pub(super) fn extended(&self) -> bool {
         matches!(self.kind.as_str(), "0x05" | "0x0f" | "0x85")
     }
@@ -178,13 +198,13 @@ impl Part {
 /// Disk and number of the partition NAME, as the kernel names them.  `None`:
 /// it is a whole disk, or no disk's.
 pub(super) fn split(name: &str) -> Option<(&str, u32)> {
+    // autorewritten
     let base = name.trim_end_matches(|c: char| c.is_ascii_digit());
-    let number: u32 = name[base.len()..].parse().ok().filter(|n| *n > 0)?;
-    // A disk whose own name ends in a digit gets a `p` between.
-    let ends_so = |b: &str| b.ends_with(|c: char| c.is_ascii_digit());
-    if let Some(disk) = base.strip_suffix('p').filter(|b| ends_so(b)) {
+    let number = name[base.len()..].parse().ok().filter(|n| *n > 0)?;
+    if let Some(disk) = base.strip_suffix('p').filter(|d| ends_in_digit(d)) {
         return Some((disk, number));
     }
+    // With these the number is the whole disk's.
     let whole = matches!(
         base,
         "mmcblk" | "loop" | "ram" | "md" | "sr" | "fd" | "zram" | "nbd" | "dm-" | "zd" | "pmem"
@@ -195,12 +215,13 @@ pub(super) fn split(name: &str) -> Option<(&str, u32)> {
 
 /// `split`'s other way.
 pub(super) fn part_name(disk: &str, number: u32) -> String {
-    let p = if disk.ends_with(|c: char| c.is_ascii_digit()) {
-        "p"
-    } else {
-        ""
-    };
+    let p = if ends_in_digit(disk) { "p" } else { "" };
     format!("{disk}{p}{number}")
+}
+
+/// Such a disk has a `p` between its name and a partition's number.
+fn ends_in_digit(disk: &str) -> bool {
+    disk.ends_with(|c: char| c.is_ascii_digit())
 }
 
 /// The disks with their tables, into WORK; those that aren't needed are left

@@ -5,7 +5,7 @@
 //! this program must be able to read the list that offers its successor.  A
 //! key given twice is one: two readers could each take another.
 
-use bko_holt::json::Value;
+use bko_holt::json::{self, Value};
 use std::collections::BTreeSet;
 
 /// What the list says it is: a file signed for another purpose is refused.
@@ -55,56 +55,61 @@ fn bad<T>(text: impl Into<String>) -> Result<T, Wrong> {
 ///
 /// It has another form, or breaks a rule.
 pub fn parse(bytes: &[u8]) -> Result<Manifest, Wrong> {
+    // autorewritten
     let Ok(text) = std::str::from_utf8(bytes) else {
         return bad("not text");
     };
-    let v = bko_holt::json::parse(text).map_err(|e| Wrong::Bad(format!("not JSON: {e}")))?;
+    let v = json::parse(text).map_err(|e| Wrong::Bad(format!("not JSON: {e}")))?;
     no_key_twice(&v)?;
     if v.get_str("format") != Some(FORMAT) {
         return bad(format!("its \"format\" isn't {FORMAT:?}"));
     }
+    // (Before all that follows, which another schema may well have changed.)
     match v.get_u64("schema") {
         Some(SCHEMA) => {}
         Some(n) => return Err(Wrong::Newer(n)),
         None => return bad("no \"schema\" number"),
     }
-    let list = |key: &str| match v.get_arr(key) {
-        Some(l) => Ok(l),
-        None => bad(format!("no {key:?} list")),
-    };
-    let entries = list("files")?;
-    if entries.is_empty() || entries.len() > FILES_MAX {
-        return bad(format!("{} files, not 1 to {FILES_MAX}", entries.len()));
-    }
-    let mut files: Vec<Entry> = Vec::new();
-    for e in entries {
-        let f = entry(e)?;
-        if files.iter().any(|o| o.name == f.name) {
-            return bad(format!("{} is there twice", f.name));
-        }
-        let what = |e: &Entry| [e.kind.clone(), e.platform.clone(), e.arch.clone()];
-        if files.iter().any(|o| what(o) == what(&f)) {
-            return bad(format!("two files are {}", what(&f).join(" ")));
-        }
-        files.push(f);
-    }
-    let mut no_image = Vec::new();
-    for a in list("no_image")? {
-        match a.as_str() {
-            Some(a) if is_word(a) => no_image.push(a.to_string()),
-            _ => return bad("\"no_image\" holds what isn't an architecture"),
-        }
-    }
+    // (Read in the order written here: of several faults, the first is the one told.)
     Ok(Manifest {
+        files: files(list(&v, "files")?)?,
+        no_image: no_image(list(&v, "no_image")?)?,
         number: number(&v, "number")?,
         version: field(&v, "version", |t| version(t).is_some())?,
         date: field(&v, "date", crate::state::is_time)?,
-        files,
-        no_image,
     })
 }
 
+/// V's list KEY.
+fn list<'a>(v: &'a Value, key: &str) -> Result<&'a [Value], Wrong> {
+    match v.get_arr(key) {
+        Some(items) => Ok(items),
+        None => bad(format!("no {key:?} list")),
+    }
+}
+
+/// The files in ITEMS: no two have the same name, or the same kind, platform and architecture.
+fn files(items: &[Value]) -> Result<Vec<Entry>, Wrong> {
+    // autorewritten
+    if !(1..=FILES_MAX).contains(&items.len()) {
+        return bad(format!("{} files, not 1 to {FILES_MAX}", items.len()));
+    }
+    let mut files: Vec<Entry> = Vec::with_capacity(items.len());
+    for item in items {
+        let new = entry(item)?;
+        if files.iter().any(|f| f.name == new.name) {
+            return bad(format!("{} is there twice", new.name));
+        }
+        if files.iter().any(|f| f.what() == new.what()) {
+            return bad(format!("two files are {}", new.what().join(" ")));
+        }
+        files.push(new);
+    }
+    Ok(files)
+}
+
 fn entry(v: &Value) -> Result<Entry, Wrong> {
+    // autoreviewed: original kept
     Ok(Entry {
         kind: field(v, "kind", is_word)?,
         platform: field(v, "platform", is_word)?,
@@ -117,6 +122,22 @@ fn entry(v: &Value) -> Result<Entry, Wrong> {
     })
 }
 
+impl Entry {
+    /// What the file is, and for which machines: one release has one such file.
+    fn what(&self) -> [&str; 3] {
+        [&self.kind, &self.platform, &self.arch]
+    }
+}
+
+/// The architectures in ITEMS.
+fn no_image(items: &[Value]) -> Result<Vec<String>, Wrong> {
+    let arch = |item: &Value| match item.as_str() {
+        Some(t) if is_word(t) => Ok(t.to_string()),
+        _ => bad("\"no_image\" holds what isn't an architecture"),
+    };
+    items.iter().map(arch).collect()
+}
+
 /// V's text KEY, when it is GOOD.
 fn field(v: &Value, key: &str, good: impl Fn(&str) -> bool) -> Result<String, Wrong> {
     match v.get_str(key) {
@@ -126,6 +147,7 @@ fn field(v: &Value, key: &str, good: impl Fn(&str) -> bool) -> Result<String, Wr
     }
 }
 
+/// V's number KEY, which is never 0.
 fn number(v: &Value, key: &str) -> Result<u64, Wrong> {
     match v.get_u64(key) {
         Some(n) if n > 0 => Ok(n),
@@ -143,29 +165,30 @@ pub(crate) fn version(t: &str) -> Option<[u32; 3]> {
     parts?.try_into().ok()
 }
 
+/// A short word, as a kind, a platform or an architecture is: `amd64`.
 fn is_word(t: &str) -> bool {
-    (1..=20).contains(&t.len())
-        && t.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    matches!(t.len(), 1..=20) && t.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9'))
 }
 
 /// A plain file name: no folder, no `-` or `.` at its start.
 fn is_name(t: &str) -> bool {
-    t.len() <= 200
-        && t.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+    t.len() <= 200 && t.starts_with(|c: char| c.is_ascii_alphanumeric()) && is_plain(t, "._+-")
 }
 
+/// An address on the web, `https` only, with no query and nothing to quote.
 fn is_url(t: &str) -> bool {
-    t.len() <= 500
-        && t.starts_with("https://")
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._~:/+%-".contains(&b))
+    t.len() <= 500 && t.starts_with("https://") && is_plain(t, "._~:/+%-")
+}
+
+/// Whether T is of ASCII letters, digits and MARKS alone.
+fn is_plain(t: &str, marks: &str) -> bool {
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || marks.contains(c))
 }
 
 /// No object of V, at any depth, has a key twice.
 fn no_key_twice(v: &Value) -> Result<(), Wrong> {
+    // autoreviewed: original kept
     match v {
         Value::Obj(members) => {
             let mut seen = BTreeSet::new();
@@ -187,197 +210,413 @@ mod tests {
     use super::*;
 
     const R8: &str = include_str!("../../tests/data/release/r8.json");
+    /// Before the list's own keys.
+    const LIST: &str = "{";
+    /// Before the first file's keys.
+    const FILE: &str = "\"files\"";
 
-    /// R8 with its first OLD as NEW.
-    fn changed(old: &str, new: &str) -> String {
-        assert!(R8.contains(old), "{old}");
-        R8.replacen(old, new, 1)
+    fn read(text: &str) -> Result<Manifest, Wrong> {
+        parse(text.as_bytes())
+    }
+
+    /// TEXT is refused, and all that is said is WHY.
+    #[track_caller]
+    fn refused(text: &str, why: &str) {
+        assert_eq!(read(text), bad(why), "{text}");
+    }
+
+    /// TEXT with its first OLD as NEW.
+    #[track_caller]
+    fn changed(text: &str, old: &str, new: &str) -> String {
+        assert!(text.contains(old), "{old}");
+        text.replacen(old, new, 1)
+    }
+
+    /// TEXT with the value of the first KEY after PLACE as NEW, which is JSON.
+    #[track_caller]
+    fn set(text: &str, place: &str, key: &str, new: &str) -> String {
+        let (before, rest) = text.split_once(place).unwrap();
+        let (between, rest) = rest.split_once(&format!("\"{key}\": ")).unwrap();
+        let (line, after) = rest.split_once('\n').unwrap();
+        let comma = if line.ends_with(',') { "," } else { "" };
+        format!("{before}{place}{between}\"{key}\": {new}{comma}\n{after}")
+    }
+
+    /// R8 with one value set.
+    #[track_caller]
+    fn with(place: &str, key: &str, new: &str) -> String {
+        set(R8, place, key, new)
+    }
+
+    /// R8 with the first KEY after PLACE named "other".
+    #[track_caller]
+    fn without(place: &str, key: &str) -> String {
+        let (before, rest) = R8.split_once(place).unwrap();
+        let rest = changed(rest, &format!("\"{key}\""), "\"other\"");
+        format!("{before}{place}{rest}")
+    }
+
+    /// T as JSON, each character escaped.
+    fn json(t: &str) -> String {
+        let units: Vec<String> = t.encode_utf16().map(|u| format!("\\u{u:04x}")).collect();
+        format!("\"{}\"", units.concat())
+    }
+
+    /// The text T as KEY's value is taken when it is GOOD, else refused.
+    #[track_caller]
+    fn text(place: &str, key: &str, t: &str, good: bool) {
+        let why = (!good).then(|| Wrong::Bad(format!("{key:?} can't be {t:?}")));
+        assert_eq!(read(&with(place, key, &json(t))).err(), why, "{key} {t:?}");
+    }
+
+    /// All of ASCII, and some others: two letters, a digit and an otter.
+    fn characters() -> impl Iterator<Item = char> {
+        ('\0'..='\x7f').chain(['\u{e9}', '\u{c9}', '\u{663}', '\u{1f9a6}'])
+    }
+
+    /// One good file, as JSON.
+    fn file(kind: &str, platform: &str, arch: &str, name: &str) -> String {
+        let sha256 = "0".repeat(64);
+        format!(
+            r#"{{"kind": "{kind}", "platform": "{platform}", "arch": "{arch}", "version": "0.3.0",
+                "name": "{name}", "size": 1, "sha256": "{sha256}", "url": "https://x/"}}"#
+        )
+    }
+
+    /// R8 with FILES for its own.
+    fn with_files(files: &[String]) -> String {
+        let new = format!("\"files\": [{}], \"old\": [", files.join(","));
+        changed(R8, "\"files\": [", &new)
     }
 
     #[test]
-    fn a_list_read() {
-        let m = parse(R8.as_bytes()).unwrap();
-        assert_eq!((m.number, m.version.as_str()), (8, "0.3.0"));
+    fn a_whole_list() {
+        // autorewritten
+        // (The list's own version isn't its files'.)
+        let m = read(&with(LIST, "version", "\"0.4.10\"")).unwrap();
+        let first = Entry {
+            kind: "tar".into(),
+            platform: "linux".into(),
+            arch: "amd64".into(),
+            version: "0.3.0".into(),
+            name: "backotter-backup-0.3.0-linux-amd64.tar".into(),
+            size: 39,
+            sha256: "c43f70c285c3ce844f73e536667a8b7ac9c480306c55089b982cdc17f3ff4287".into(),
+            url: "https://kotter.dev/release/0.3.0/backotter-backup-0.3.0-linux-amd64.tar".into(),
+        };
+        assert_eq!(m.files[0], first);
+        let kinds: Vec<&str> = m.files.iter().map(|f| f.kind.as_str()).collect();
+        assert_eq!(kinds, ["tar", "tar", "deb", "deb", "rpm", "rpm", "image"]);
+        assert_eq!((m.number, m.version.as_str()), (8, "0.4.10"));
         assert_eq!(m.date, "2027-01-15T10:00:00Z");
-        assert_eq!(m.files.len(), 7);
         assert_eq!(m.no_image, ["arm64"]);
-        let f = &m.files[6];
-        assert_eq!(f.name, "backotter-live-linux-0.3.0-amd64.img");
-        assert_eq!([&f.kind, &f.platform, &f.arch], ["image", "linux", "amd64"]);
-        assert_eq!((f.size, f.version.as_str()), (37, "0.3.0"));
-        assert!(f.url.ends_with(&f.name), "{}", f.url);
     }
 
     /// A later release's list may hold more.
     #[test]
     fn what_is_not_known_is_taken() {
-        let m = parse(R8.as_bytes()).unwrap();
-        let more = changed(
-            "\"schema\": 1,",
-            "\"schema\": 1, \"new\": {\"a\": [1.5, null]},",
-        );
-        assert_eq!(parse(more.as_bytes()).unwrap(), m);
-        let more = changed("\"kind\": \"tar\",", "\"kind\": \"tar\", \"new\": 1,");
-        assert_eq!(parse(more.as_bytes()).unwrap(), m);
-        for (key, old) in [("kind", "tar"), ("platform", "linux"), ("arch", "amd64")] {
-            let (old, new) = (
-                format!("\"{key}\": \"{old}\""),
-                format!("\"{key}\": \"new9\""),
-            );
-            assert!(parse(changed(&old, &new).as_bytes()).is_ok(), "{key}");
+        // autorewritten
+        let m = read(R8).unwrap();
+        for (old, more) in [
+            ("\"schema\": 1,", "\"new\": {\"a\": [1.5, null, true]},"),
+            ("\"kind\": \"tar\",", "\"new\": 1,"),
+        ] {
+            let t = changed(R8, old, &format!("{old} {more}"));
+            assert_eq!(read(&t).unwrap(), m);
+        }
+        for key in ["kind", "platform", "arch"] {
+            text(FILE, key, "new9", true);
         }
     }
 
     #[test]
     fn another_schema() {
-        for n in [0, 2, 99] {
-            let t = changed("\"schema\": 1,", &format!("\"schema\": {n},"));
-            assert_eq!(parse(t.as_bytes()), Err(Wrong::Newer(n)));
+        // autorewritten
+        // (Nothing else of such a list is looked at.)
+        for n in [0, 2, 99, u64::MAX] {
+            let t = format!("{{\"format\": \"backotter-release\", \"schema\": {n}}}");
+            assert_eq!(read(&t), Err(Wrong::Newer(n)));
         }
-    }
-
-    /// TEXT is refused, and WHY is said.
-    #[track_caller]
-    fn refused(text: &str, why: &str) {
-        match parse(text.as_bytes()) {
-            Err(Wrong::Bad(e)) => assert!(e.contains(why), "{why}: {e}"),
-            other => panic!("{why}: {other:?}\n{text}"),
+        let why = "no \"schema\" number";
+        refused(&without(LIST, "schema"), why);
+        for new in ["\"1\"", "1.0", "-1", "null"] {
+            refused(&with(LIST, "schema", new), why);
         }
     }
 
     #[test]
     fn another_form() {
-        refused("[]", "\"format\"");
-        refused(&R8[..R8.len() - 3], "not JSON");
-        refused(&format!("{R8}{R8}"), "not JSON");
-        assert_eq!(parse(b"\xff"), bad("not text"));
-        for (old, new, why) in [
-            ("\"files\": [", "\"files\": [], \"f\": [", "0 files"),
-            ("\"files\": [", "\"files\": [3, ", "\"kind\""),
-            ("\"files\"", "\"file\"", "\"files\""),
-            ("\"no_image\"", "\"no_images\"", "\"no_image\""),
-            ("\"arm64\"\n ]", "\"arm 64\"\n ]", "\"no_image\""),
-            ("\"arm64\"\n ]", "7\n ]", "\"no_image\""),
-            ("\"backotter-release\"", "\"backotter-other\"", "\"format\""),
-            ("\"backotter-release\"", "1", "\"format\""),
-            ("\"schema\": 1,", "\"schema\": \"1\",", "\"schema\""),
-            ("\"schema\": 1,", "\"schema\": 1.0,", "\"schema\""),
-        ] {
-            refused(&changed(old, new), why);
+        // autorewritten
+        // (It isn't JSON either.)
+        assert_eq!(parse(b"{\xff"), bad("not text"));
+        refused("", "not JSON: unexpected end at byte 0");
+        let marked = format!("\u{feff}{R8}");
+        refused(&marked, "not JSON: unexpected character at byte 0");
+        let why = format!("not JSON: trailing characters at byte {}", R8.len());
+        for junk in [R8, "\0", "x", "\u{feff}"] {
+            refused(&format!("{R8}{junk}"), &why);
+        }
+        let format = "its \"format\" isn't \"backotter-release\"";
+        for t in ["[]", "null", "{}", "{\"format\": 1}", "{\"schema\": 2}"] {
+            refused(t, format);
+        }
+        let others = "backotter-other|backotter-release2|backotter-release |Backotter-release";
+        for new in others.split('|') {
+            refused(&with(LIST, "format", &json(new)), format);
+        }
+        for key in ["files", "no_image"] {
+            let why = format!("no {key:?} list");
+            refused(&without(LIST, key), &why);
+            refused(&with(LIST, key, "{}, \"old\": ["), &why);
+        }
+        refused(&changed(R8, "[", "[3, "), "no \"kind\" text");
+    }
+
+    /// A list with all these faults: each is told before those below it.
+    #[test]
+    fn the_first_fault_is_told() {
+        // autorewritten
+        // The end of the url line of the file before: the next file's keys come next.
+        const THIRD: &str = "arm64.tar\"\n";
+        const FOURTH: &str = "amd64.deb\"\n";
+        // (The third has the second's name, and is what the first is.)
+        let name = "backotter-backup-0.3.0-linux-arm64.tar";
+        let (named, name) = (format!("{name} is there twice"), json(name));
+        let faults = [
+            (
+                LIST,
+                "keys",
+                r#"1, "keys": ["#,
+                r#"the key "keys" is there twice"#,
+            ),
+            (
+                LIST,
+                "format",
+                "1",
+                r#"its "format" isn't "backotter-release""#,
+            ),
+            (LIST, "schema", "null", r#"no "schema" number"#),
+            (LIST, "files", r#"1, "x1": ["#, r#"no "files" list"#),
+            (FILE, "kind", "1", r#"no "kind" text"#),
+            (FILE, "platform", "1", r#"no "platform" text"#),
+            (FILE, "arch", "1", r#"no "arch" text"#),
+            (FILE, "version", "1", r#"no "version" text"#),
+            (FILE, "name", "1", r#"no "name" text"#),
+            (
+                FILE,
+                "size",
+                "0",
+                r#""size" isn't a whole number from 1 up"#,
+            ),
+            (FILE, "sha256", "1", r#"no "sha256" text"#),
+            (FILE, "url", "1", r#"no "url" text"#),
+            (THIRD, "url", r#""x""#, r#""url" can't be "x""#),
+            (THIRD, "name", &name, &named),
+            (THIRD, "kind", r#""tar""#, "two files are tar linux amd64"),
+            (FOURTH, "kind", r#""X""#, r#""kind" can't be "X""#),
+            (LIST, "no_image", r#"1, "x2": ["#, r#"no "no_image" list"#),
+            (
+                LIST,
+                "number",
+                "0",
+                r#""number" isn't a whole number from 1 up"#,
+            ),
+            (LIST, "version", r#""4""#, r#""version" can't be "4""#),
+            (LIST, "date", r#""x""#, r#""date" can't be "x""#),
+        ];
+        let mut t = R8.to_string();
+        for (place, key, new, why) in faults.into_iter().rev() {
+            t = set(&t, place, key, new);
+            refused(&t, why);
         }
     }
 
-    /// Each value as it can't be, and at its limits.
     #[test]
-    fn values() {
-        let long = |start: &str, n: usize| format!("{start}{}", "a".repeat(n - start.len()));
-        let m = parse(R8.as_bytes()).unwrap();
-        let f = &m.files[0];
-        let set = |key: &str, old: &str, new: &str| {
-            let (old, new) = (format!("\"{key}\": {old}"), format!("\"{key}\": {new}"));
-            changed(&old, &new)
-        };
-        let past = "18446744073709551616";
-        for new in ["0", "-1", "8.0", "8e0", "\"8\"", "null", past] {
-            refused(&set("number", "8", new), "\"number\"");
-            refused(&set("size", "39", new), "\"size\"");
+    fn numbers() {
+        // autorewritten
+        for n in [1, 2, u64::MAX] {
+            let number = read(&with(LIST, "number", &n.to_string())).unwrap().number;
+            let size = read(&with(FILE, "size", &n.to_string())).unwrap().files[0].size;
+            assert_eq!((number, size), (n, n));
         }
-        let text = |key: &str, old: &str, bad: &str| {
-            for new in bad.split('|') {
-                refused(
-                    &set(key, &format!("{old:?}"), &format!("\"{new}\"")),
-                    &format!("{key:?}"),
-                );
+        for (place, key) in [(LIST, "number"), (FILE, "size")] {
+            let why = format!("{key:?} isn't a whole number from 1 up");
+            refused(&without(place, key), &why);
+            for new in "0 -1 8.0 8e0 \"8\" null 18446744073709551616".split(' ') {
+                refused(&with(place, key, new), &why);
             }
-            refused(&set(key, &format!("{old:?}"), "1"), &format!("{key:?}"));
+        }
+    }
+
+    #[test]
+    fn what_is_no_text() {
+        // autorewritten
+        let file = "kind platform arch version name sha256 url";
+        for (place, keys) in [(LIST, "version date"), (FILE, file)] {
+            for key in keys.split(' ') {
+                let why = format!("no {key:?} text");
+                refused(&without(place, key), &why);
+                for new in ["1", "null", "[\"a\"]"] {
+                    refused(&with(place, key, new), &why);
+                }
+            }
+        }
+    }
+
+    /// Lower-case letters and digits, 1 to 20.
+    #[test]
+    fn words() {
+        // autorewritten
+        let not_one = "\"no_image\" holds what isn't an architecture";
+        let no_image = |items: &str| read(&changed(R8, "[\n  \"arm64\"\n ]", items));
+        let word = |t: &str, good: bool| {
+            for key in ["kind", "platform", "arch"] {
+                text(FILE, key, t, good);
+            }
+            let got = no_image(&format!("[\"a\", {}]", json(t))).map(|m| m.no_image);
+            if good {
+                assert_eq!(got.unwrap(), ["a", t]);
+            } else {
+                assert_eq!(got, bad(not_one));
+            }
         };
-        let versions = "|0.3|0.3.0.1|0.03.0|+0.3.0|0.3.0-rc1|0.3.|0.3.4294967296";
-        text("version", "0.3.0", versions);
-        for new in versions.split('|') {
-            // (The first file's: the list's own comes before it.)
-            let old = "\"arch\": \"amd64\",\n   \"version\": \"0.3.0\"";
-            refused(
-                &changed(old, &old.replace("0.3.0", new)),
-                &format!("\"version\" can't be {new:?}"),
-            );
+        for c in characters() {
+            let good = matches!(c, 'a'..='z' | '0'..='9');
+            word(&c.to_string(), good);
+            word(&format!("a{c}"), good);
         }
-        text("date", &m.date, "|2027-01-15|2027-01-15 10:00:00Z");
-        let words = format!("|Tar|t r|t-r|{}", long("", 21));
-        text("kind", &f.kind, &words);
-        text("platform", &f.platform, &words);
-        text("arch", &f.arch, &words);
-        let names = "|.x|-x|a/b|../x|a b|a\\n|\u{e9}|";
-        text("name", &f.name, &format!("{names}{}", long("", 201)));
-        let upper = f.sha256.to_uppercase();
-        text("sha256", &f.sha256, &format!("|{upper}|{}", &f.sha256[1..]));
-        let urls = "|http://kotter.dev/x|https://a b|https://a?b|https://a\\\"|file:///x|";
-        text("url", &f.url, &format!("{urls}{}", long("https://", 501)));
-        for (key, old, new) in [
-            ("name", &f.name, long("", 200)),
-            ("url", &f.url, long("https://", 500)),
-            ("kind", &f.kind, long("", 20)),
+        word("", false);
+        word(&"a".repeat(20), true);
+        word(&"a".repeat(21), false);
+
+        assert!(no_image("[]").unwrap().no_image.is_empty());
+        for items in ["[7]", "[null, \"a\"]", "[[\"a\"]]"] {
+            assert_eq!(no_image(items), bad(not_one));
+        }
+    }
+
+    #[test]
+    fn names() {
+        // autorewritten
+        for c in characters() {
+            let good = matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9');
+            text(FILE, "name", &c.to_string(), good);
+            text(FILE, "name", &format!("a{c}"), good || "._+-".contains(c));
+        }
+        for t in ["", "../x", "/etc/x", ".x", "-x", "_x", "+x"] {
+            text(FILE, "name", t, false);
+        }
+        text(FILE, "name", &"a".repeat(200), true);
+        text(FILE, "name", &"a".repeat(201), false);
+    }
+
+    #[test]
+    fn urls() {
+        // autorewritten
+        for c in characters() {
+            let good = matches!(c, 'a'..='z' | 'A'..='Z' | '0'..='9') || "._~:/+%-".contains(c);
+            text(FILE, "url", &format!("https://a{c}"), good);
+        }
+        for t in "|a|http://a|file:///a|https:/a|HTTPS://a|xhttps://a".split('|') {
+            text(FILE, "url", t, false);
+        }
+        let long = |n: usize| format!("https://{}", "a".repeat(n - 8));
+        text(FILE, "url", &long(500), true);
+        text(FILE, "url", &long(501), false);
+    }
+
+    #[test]
+    fn dates_and_hashes() {
+        for t in "|2027-01-15|2027-01-15 10:00:00Z|2027-01-15T10:00:00".split('|') {
+            text(LIST, "date", t, false);
+        }
+        text(LIST, "date", "2031-12-31T23:59:59Z", true);
+        text(FILE, "sha256", &"0a".repeat(32), true);
+        for t in ["", "0", "0A", "0g", "0a0"] {
+            text(FILE, "sha256", &t.repeat(32), false);
+        }
+    }
+
+    #[test]
+    fn versions() {
+        // autorewritten
+        for (t, parts) in [
+            ("0.0.0", [0, 0, 0]),
+            ("1.20.300", [1, 20, 300]),
+            ("4294967295.4294967295.4294967295", [u32::MAX; 3]),
         ] {
-            let text = set(key, &format!("{old:?}"), &format!("{new:?}"));
-            parse(text.as_bytes()).unwrap();
+            assert_eq!(version(t), Some(parts));
+            text(LIST, "version", t, true);
+            text(FILE, "version", t, true);
         }
+        let parts = "|3|0.3|0.3.0.1|0.3.0.|.0.3.0|0..3|0.3.|4294967296.0.0|0.3.4294967296";
+        let forms =
+            "0.03.0|00.3.0|0.3.00|+0.3.0|0.3.-1|0.3.0-rc1|v0.3.0| 0.3.0|0.3.0 |0,3,0|0.3.\u{663}";
+        for t in parts.split('|').chain(forms.split('|')) {
+            assert_eq!(version(t), None, "{t:?}");
+            text(LIST, "version", t, false);
+            text(FILE, "version", t, false);
+        }
+        // As numbers, and the first part first.
+        assert!(version("0.10.0") > version("0.9.9"));
+        assert!(version("1.0.0") > version("0.99.99"));
+        assert!(version(crate::api::VERSION).is_some());
     }
 
     #[test]
     fn a_file_twice() {
-        let again = |name: &str, kind: &str| {
-            let m = parse(R8.as_bytes()).unwrap();
-            let (f, url) = (&m.files[0], "https://x/");
-            let entry = format!(
-                "{{\"kind\": \"{kind}\", \"platform\": \"linux\", \"arch\": \"amd64\", \"version\": \"0.3.0\", \
-                 \"name\": \"{name}\", \"size\": 1, \"sha256\": \"{}\", \"url\": \"{url}\"}}",
-                f.sha256
-            );
-            parse(changed("\"files\": [", &format!("\"files\": [{entry},")).as_bytes())
+        // autorewritten
+        let first = file("a", "b", "c", "n");
+        let list = |last: &String| {
+            let files = [first.clone(), file("z", "z", "z", "z"), last.clone()];
+            read(&with_files(&files))
         };
-        assert!(again("other", "other").is_ok());
-        let e = again("backotter_0.3.0_amd64.deb", "other");
-        assert_eq!(e, bad("backotter_0.3.0_amd64.deb is there twice"));
-        assert_eq!(again("other", "deb"), bad("two files are deb linux amd64"));
-        // 200 files are taken, 201 aren't.
-        let many = |n: usize| {
-            let one = |i| {
-                format!(
-                    "{{\"kind\": \"k{i}\", \"platform\": \"p\", \"arch\": \"a\", \"version\": \"0.3.0\", \
-                     \"name\": \"n{i}\", \"size\": 1, \"sha256\": \"{}\", \"url\": \"https://x/\"}}",
-                    "0".repeat(64)
-                )
-            };
-            let list = (0..n).map(one).collect::<Vec<_>>().join(",");
-            let new = format!("\"files\": [{list}], \"old\": [");
-            parse(changed("\"files\": [", &new).as_bytes())
-        };
-        assert_eq!(many(200).unwrap().files.len(), 200);
-        assert_eq!(many(201), bad("201 files, not 1 to 200"));
+        // One difference in what they are is enough, but not in their names.
+        for (kind, platform, arch) in [("x", "b", "c"), ("a", "x", "c"), ("a", "b", "x")] {
+            let named = |name| list(&file(kind, platform, arch, name));
+            assert_eq!(named("N").unwrap().files.len(), 3);
+            assert_eq!(named("n"), bad("n is there twice"));
+        }
+        assert_eq!(list(&file("a", "b", "c", "N")), bad("two files are a b c"));
+        assert_eq!(list(&file("z", "z", "z", "N")), bad("two files are z z z"));
+        assert_eq!(list(&first), bad("n is there twice"));
     }
 
     #[test]
-    fn a_key_twice() {
-        for (old, new) in [
-            ("\"number\": 8,", "\"number\": 8, \"number\": 9,"),
-            ("\"number\": 8,", "\"number\": 8, \"number\": 8,"),
-            ("\"number\": 8,", "\"number\": 8, \"n\\u0075mber\": 9,"),
-            ("\"size\": 39,", "\"size\": 39, \"size\": 40,"),
-            (
-                "\"schema\": 1,",
-                "\"schema\": 1, \"new\": [{\"a\": {\"b\": 1, \"b\": 1}}],",
-            ),
-        ] {
-            match parse(changed(old, new).as_bytes()) {
-                Err(Wrong::Bad(e)) => assert!(e.contains("is there twice"), "{e}"),
-                other => panic!("{new}: {other:?}"),
-            }
+    fn how_many_files() {
+        // autorewritten
+        for n in [1, 200] {
+            let one = |i| file(&format!("k{i}"), "p", "a", &format!("n{i}"));
+            let files: Vec<String> = (0..n).map(one).collect();
+            assert_eq!(read(&with_files(&files)).unwrap().files.len(), n);
+        }
+        // (Counted before any is read.)
+        for n in [0, 201] {
+            let files = vec!["3".to_string(); n];
+            refused(&with_files(&files), &format!("{n} files, not 1 to 200"));
         }
     }
 
     #[test]
-    fn versions_compare_as_numbers() {
-        assert!(version("0.10.0") > version("0.9.9"));
-        assert!(version("1.0.0") > version("0.99.99"));
-        assert!(version(crate::api::VERSION).is_some());
+    fn a_key_twice() {
+        // autorewritten
+        for (t, key) in [
+            (r#"{"a": 1, "b": 2, "a": 3}"#, "a"),
+            (r#"{"a": 1, "a": 1}"#, "a"),
+            (r#"{"number": 8, "n\u0075mber": 9}"#, "number"),
+            (r#"{"\"": 1, "\"": 1}"#, "\""),
+            (r#"{"": 1, "": 1}"#, ""),
+            (r#"{"new": [1, {"a": {"b": 1, "b": 1}}]}"#, "b"),
+            (r#"[[], [{"a": 1, "a": 1}]]"#, "a"),
+            // The first is told, and an object's before what the second value holds.
+            (r#"{"a": {"b": 1, "b": 1}, "c": 1, "c": 1}"#, "b"),
+            (r#"{"a": 1, "a": {"b": 1, "b": 1}}"#, "a"),
+            (r#"[{"a": 1, "a": 1}, {"b": 1, "b": 1}]"#, "a"),
+        ] {
+            refused(t, &format!("the key {key:?} is there twice"));
+        }
+        // Two objects may share a key, one in the other too, and neither "A" nor " a" is "a".
+        let new = r#""new": [{"new": {"a": 1, "A": 1, " a": 1, "a ": 1}}, {"new": 1}], "schema""#;
+        assert_eq!(read(&changed(R8, "\"schema\"", new)), read(R8));
     }
 }

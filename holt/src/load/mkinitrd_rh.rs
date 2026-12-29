@@ -116,19 +116,17 @@ pub(crate) fn kernels(layout: &Value) -> (Vec<String>, Vec<(String, &'static str
 }
 
 /// What an image's nash init (INIT) says of a / made TYPE: it mounts / as
-/// the type its mkrootdev line gives.
+/// the type its first mkrootdev line gives.
 pub(crate) fn root_type_verdict(init: &str, ty: &str) -> Result<String, String> {
+    // autorewritten
     let given = init
         .lines()
         .find_map(|l| l.trim().strip_prefix("mkrootdev "))
-        .and_then(|l| {
-            let mut w = l.split_whitespace();
-            w.find(|x| *x == "-t")?;
-            w.next()
-        });
+        .and_then(|args| args.split_whitespace().skip_while(|w| *w != "-t").nth(1));
     match given {
         Some(g) if g == ty => Ok(format!("its init mounts / as {ty} (mkrootdev -t)")),
         Some(g) => Err(format!("its init mounts / as {g} (mkrootdev -t), not {ty}")),
+        // Or the line gives no type.
         None => Err(format!(
             "its init has no mkrootdev line, so it wouldn't know / is {ty}"
         )),
@@ -147,27 +145,24 @@ pub(crate) fn module_verdict(
     dep: &str,
     required: bool,
 ) -> Result<String, String> {
-    // A path's module: the file name up to ".ko", with the kernel's own
-    // two spellings (nvme-core.ko is nvme_core) made one.
-    let is = |path: &str| {
-        path.trim()
-            .rsplit('/')
-            .next()
-            .and_then(|f| f.split_once(".ko"))
-            .is_some_and(|(n, rest)| {
-                (rest.is_empty() || rest.starts_with('.'))
-                    && n.replace('-', "_") == module.replace('-', "_")
-            })
-    };
+    // autorewritten
+    // The kernel's own two spellings (nvme-core.ko is nvme_core) made one.
+    let wanted = module.replace('-', "_");
+    let is = |path: &str| module_of(path).is_some_and(|m| m.replace('-', "_") == wanted);
+
     if list.lines().any(|l| l.contains("lib/modules/") && is(l)) {
-        Ok(format!("has {module}"))
-    } else if builtin.lines().any(is) {
-        Ok(format!("{module} is built into its kernel"))
-    } else if required
-        || dep
-            .lines()
-            .any(|l| l.split_once(':').is_some_and(|(p, _)| is(p)))
-    {
+        return Ok(format!("has {module}"));
+    }
+    if builtin.lines().any(is) {
+        return Ok(format!("{module} is built into its kernel"));
+    }
+    // modules.dep's lines are "PATH: the paths it needs".
+    let in_tree = || {
+        dep.lines()
+            .filter_map(|l| l.split_once(':'))
+            .any(|(path, _)| is(path))
+    };
+    if required || in_tree() {
         Err(format!(
             "has no {module} module, and its kernel doesn't have it built in"
         ))
@@ -176,31 +171,43 @@ pub(crate) fn module_verdict(
     }
 }
 
+/// The module whose file PATH names: the file name up to ".ko", which ends
+/// it or has a suffix after it (.ko.gz).
+fn module_of(path: &str) -> Option<&str> {
+    let file = path.trim().rsplit('/').next()?;
+    let (name, rest) = file.split_once(".ko")?;
+    (rest.is_empty() || rest.starts_with('.')).then_some(name)
+}
+
 /// The modules of the drivers under the block device NAME ("vdb3"), the
 /// disk's own first, then its controller's and the buses' above it, as
 /// SYSFS (/sys) has them here: the rescue system, on the machine that will
 /// boot.  Empty for a device without any.
 pub(crate) fn disk_drivers(sysfs: &Path, name: &str) -> Vec<String> {
+    // autorewritten
+    let mut modules = Vec::new();
     let Ok(devices) = sysfs.join("devices").canonicalize() else {
-        return Vec::new();
+        return modules;
     };
-    let mut out: Vec<String> = Vec::new();
-    let mut at = sysfs.join("class/block").join(name).canonicalize().ok();
-    while let Some(dir) = at.filter(|d| *d != devices && d.starts_with(&devices)) {
-        if let Some(m) = dir
-            .join("driver/module")
-            .canonicalize()
-            .ok()
-            .and_then(|m| Some(m.file_name()?.to_string_lossy().into_owned()))
-        {
-            if !out.contains(&m) {
-                out.push(m);
-            }
+    let Ok(device) = sysfs.join("class/block").join(name).canonicalize() else {
+        return modules;
+    };
+    // A disk's `device` is a directory above its own, so the walk up meets it.
+    for dir in device
+        .ancestors()
+        .take_while(|d| *d != devices && d.starts_with(&devices))
+    {
+        let Ok(module) = dir.join("driver/module").canonicalize() else {
+            continue;
+        };
+        let Some(m) = module.file_name().map(|m| m.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if !modules.contains(&m) {
+            modules.push(m);
         }
-        // A disk's `device` is its parent directory, so the walk up meets it.
-        at = dir.parent().map(Path::to_path_buf);
     }
-    out
+    modules
 }
 
 impl Builder<'_> {

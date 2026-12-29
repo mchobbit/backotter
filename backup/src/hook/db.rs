@@ -417,164 +417,225 @@ pub fn scan() -> Vec<Db> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bko_holt::testutil::TempDir;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    #[test]
+    fn names_of_kinds() {
+        // autorewritten
+        for (comm, kind, shown) in [
+            ("postgres", Kind::PostgreSql, "PostgreSQL"),
+            ("postmaster", Kind::PostgreSql, "PostgreSQL"),
+            ("mysqld", Kind::MySql, "MySQL"),
+            ("mariadbd", Kind::MariaDb, "MariaDB"),
+        ] {
+            assert_eq!(server_kind(comm), Some(kind), "{comm}");
+            assert_eq!(kind.as_str(), shown);
+        }
+        assert_eq!(server_kind("psql"), None);
+        assert_eq!(Kind::Sqlite.as_str(), "SQLite");
+    }
 
     #[test]
     fn units() {
-        assert_eq!(
-            unit_of("0::/system.slice/postgresql@16-main.service\n").as_deref(),
-            Some("postgresql@16-main.service")
-        );
-        assert_eq!(
-            unit_of("12:pids:/x\n1:name=systemd:/system.slice/mariadb.service\n").as_deref(),
-            Some("mariadb.service")
-        );
-        // A user's session: no service.
-        assert_eq!(
-            unit_of("0::/user.slice/user-1000.slice/user@1000.service/app.slice/firefox.service\n"),
-            None
-        );
-        assert_eq!(
-            unit_of("0::/openrc.postgresql-16\n").as_deref(),
-            Some("postgresql-16")
-        );
-        assert_eq!(unit_of("0::/system.slice/docker-abc.scope\n"), None);
-        // A container's: the host's unit it runs under.
-        let quadlet = "0::/system.slice/app.service/libpod-payload-0123/system.slice/db.service\n";
-        assert_eq!(unit_of(quadlet).as_deref(), Some("db.service"));
-        assert_eq!(host_unit_of(quadlet).as_deref(), Some("app.service"));
-        assert_eq!(host_unit_of("0::/system.slice/docker-abc.scope\n"), None);
-        assert_eq!(
-            host_unit_of("0::/user.slice/user-1000.slice/user@1000.service/x.service\n"),
-            None
-        );
-        assert_eq!(unit_of("0::/\n"), None);
-        assert_eq!(unit_of(""), None);
+        // autorewritten
+        // A cgroup file, its innermost service and its outermost.
+        for (cgroup, unit, host_unit) in [
+            (
+                "0::/system.slice/postgresql@16-main.service\n",
+                Some("postgresql@16-main.service"),
+                Some("postgresql@16-main.service"),
+            ),
+            (
+                "12:pids:/x\n1:name=systemd:/system.slice/mariadb.service\n",
+                Some("mariadb.service"),
+                Some("mariadb.service"),
+            ),
+            // cgroup v2's line goes before v1's, wherever it stands.
+            (
+                "1:name=systemd:/v1.service\n0::/v2.service\n",
+                Some("v2.service"),
+                Some("v2.service"),
+            ),
+            ("1:name=systemd:/v1.service\n0::/\n", None, None),
+            // v2's line has ID 0, not 10.
+            ("10::/x.service\n", None, None),
+            // A path with a colon.
+            (
+                "0::/a:b.service\n",
+                Some("a:b.service"),
+                Some("a:b.service"),
+            ),
+            // A user's session: no service.
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/firefox.service\n",
+                None,
+                None,
+            ),
+            (
+                "0::/user.slice/user-1000.slice/user@1000.service/x.service\n",
+                None,
+                None,
+            ),
+            // Only `user.slice` itself makes a session.
+            (
+                "0::/user-1000.slice/x.service\n",
+                Some("x.service"),
+                Some("x.service"),
+            ),
+            ("0::/openrc.postgresql-16\n", Some("postgresql-16"), None),
+            // A container's: the host's unit it runs under is the outermost.
+            (
+                "0::/system.slice/app.service/libpod-payload-0123/system.slice/db.service\n",
+                Some("db.service"),
+                Some("app.service"),
+            ),
+            ("0::/system.slice/docker-abc.scope\n", None, None),
+            // No unit's name: none, not the next one.
+            ("0::/a.service/+x.service\n", None, Some("a.service")),
+            ("0::/+x.service/a.service\n", Some("a.service"), None),
+            ("0::/\n", None, None),
+            ("", None, None),
+        ] {
+            assert_eq!(unit_of(cgroup).as_deref(), unit, "{cgroup}");
+            assert_eq!(host_unit_of(cgroup).as_deref(), host_unit, "{cgroup}");
+        }
     }
 
     #[test]
     fn covers_names() {
-        assert!(covers("postgresql.service", "postgresql.service"));
-        assert!(covers("postgresql", "postgresql.service"));
-        assert!(covers("postgresql.service", "postgresql@16-main.service"));
-        assert!(covers("postgresql@.service", "postgresql@16-main.service"));
-        assert!(covers("postgresql@16-main", "postgresql@16-main.service"));
-        assert!(covers("mysqld", "mysqld"));
-        assert!(!covers(
-            "postgresql@15-main.service",
-            "postgresql@16-main.service"
-        ));
-        assert!(!covers("mysql.service", "mariadb.service"));
-        assert!(!covers("postgres", "postgresql.service"));
-        assert!(!covers("postgresql.socket", "postgresql.service"));
+        // autorewritten
+        for (cover, unit) in [
+            ("postgresql.service", "postgresql.service"),
+            ("postgresql", "postgresql.service"),
+            ("postgresql.service", "postgresql"),
+            ("postgresql.service", "postgresql@16-main.service"),
+            ("postgresql", "postgresql@16-main.service"),
+            ("postgresql@.service", "postgresql@16-main.service"),
+            ("postgresql@16-main", "postgresql@16-main.service"),
+            ("mysqld", "mysqld"),
+            // A version is no suffix, nor is nothing.
+            ("mysql8.0", "mysql8.0.service"),
+            ("mysql.", "mysql..service"),
+            // A socket's instance, by its own suffix.
+            ("db.socket", "db@1.socket"),
+            ("db@.socket", "db@1.socket"),
+            // The first `@` starts the instance.
+            ("a", "a@b@c.service"),
+        ] {
+            assert!(covers(cover, unit), "{cover} covers {unit}");
+        }
+        for (cover, unit) in [
+            ("postgresql@15-main.service", "postgresql@16-main.service"),
+            ("mysql.service", "mariadb.service"),
+            ("postgres", "postgresql.service"),
+            ("postgresql.socket", "postgresql.service"),
+            ("db.service", "db@1.socket"),
+            ("db@.service", "db@1.socket"),
+            ("a@b", "a@b@c.service"),
+            // An instance doesn't stand for its template.
+            ("postgresql@16-main.service", "postgresql.service"),
+        ] {
+            assert!(!covers(cover, unit), "{cover} doesn't cover {unit}");
+        }
     }
 
-    fn p(comm: &str, cgroup: &str, cwd: Option<&str>, files: &[&str], parent: &str) -> Proc {
+    const POSTGRES: &str = "0::/system.slice/postgresql.service\n";
+    const MARIADB: &str = "0::/system.slice/mariadb.service\n";
+
+    fn strings(s: &[&str]) -> Vec<String> {
+        s.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// A server's process, started by systemd, with FILES open.
+    fn server(comm: &str, cgroup: &str, cwd: &str, files: &[&str]) -> Proc {
         Proc {
             comm: comm.into(),
             cgroup: cgroup.into(),
-            cwd: cwd.map(str::to_string),
-            files: files.iter().map(|s| (*s).to_string()).collect(),
-            dirs: Vec::new(),
-            parent_comm: parent.into(),
-            contained: false,
+            cwd: Some(cwd.into()),
+            files: strings(files),
+            parent_comm: "systemd".into(),
+            ..Proc::default()
+        }
+    }
+
+    /// Another program's process, with FILES open.
+    fn other(comm: &str, cgroup: &str, files: &[&str]) -> Proc {
+        Proc {
+            cwd: None,
+            ..server(comm, cgroup, "", files)
+        }
+    }
+
+    fn child_of(parent_comm: &str, p: Proc) -> Proc {
+        Proc {
+            parent_comm: parent_comm.into(),
+            ..p
+        }
+    }
+
+    fn contained(p: Proc) -> Proc {
+        Proc {
+            contained: true,
+            ..p
         }
     }
 
     #[test]
     fn what_runs() {
+        // autorewritten
         let pg = "0::/system.slice/postgresql@16-main.service\n";
+        let data = "/var/lib/postgresql/16/main";
+        let library = "/var/lib/jellyfin/data/library.db-wal";
         let procs = [
-            p(
-                "postgres",
-                pg,
-                Some("/var/lib/postgresql/16/main"),
-                &[],
-                "systemd",
-            ),
-            // Its backends.
-            p(
-                "postgres",
-                pg,
-                Some("/var/lib/postgresql/16/main"),
-                &[],
-                "postgres",
-            ),
-            p(
-                "mariadbd",
-                "0::/system.slice/mariadb.service\n",
-                Some("/var/lib/mysql"),
-                &[],
-                "systemd",
-            ),
+            server("postgres", pg, data, &[]),
+            child_of("postgres", server("postgres", pg, data, &[])),
+            server("mariadbd", MARIADB, "/var/lib/mysql", &[]),
             // In a container: its own namespace's paths.
-            Proc {
-                contained: true,
-                ..p(
-                    "mysqld",
-                    "0::/system.slice/docker-abc.scope\n",
-                    Some("/var/lib/mysql"),
-                    &[],
-                    "containerd-shim",
-                )
-            },
-            Proc {
-                contained: true,
-                ..p(
-                    "postgres",
-                    "0::/machine.slice/systemd-nspawn@web.service/payload/system.slice/postgresql.service\n",
-                    Some("/var/lib/postgresql/16/main"),
-                    &[],
-                    "systemd",
-                )
-            },
-            p(
+            contained(server(
+                "mysqld",
+                "0::/system.slice/docker-abc.scope\n",
+                "/var/lib/mysql",
+                &[],
+            )),
+            contained(server(
+                "postgres",
+                "0::/machine.slice/systemd-nspawn@web.service/payload/system.slice/postgresql.service\n",
+                data,
+                &[],
+            )),
+            other(
                 "jellyfin",
                 "0::/system.slice/jellyfin.service\n",
-                None,
-                &[
-                    "/var/lib/jellyfin/data/library.db-wal",
-                    "/var/lib/jellyfin/data/library.db-wal",
-                ],
-                "systemd",
+                &[library, library],
             ),
             // A user's browser, and a package manager's own.
-            p(
+            other(
                 "firefox",
                 "0::/user.slice/user-1000.slice/session-2.scope\n",
-                None,
                 &["/home/m/.mozilla/places.sqlite-wal"],
-                "systemd",
             ),
-            p(
+            other(
                 "packagekitd",
                 "0::/system.slice/packagekit.service\n",
-                None,
                 &["/usr/lib/sysimage/rpm/rpmdb.sqlite-wal"],
-                "systemd",
             ),
-            // A server that couldn't be placed.
-            p("postgres", pg, Some("/"), &[], "systemd"),
-            p("postgres", pg, None, &[], "systemd"),
+            // Servers that couldn't be placed.
+            server("postgres", pg, "/", &[]),
+            server("postgres", pg, "var/lib", &[]),
+            other("postgres", pg, &[]),
         ];
-        let d = found(&procs);
-        let mut boxed = Db::new(Kind::MySql, "mysqld", "/var/lib/mysql");
-        boxed.contained = true;
-        let mut nspawn = Db::new(
-            Kind::PostgreSql,
-            "systemd-nspawn@web.service",
-            "/var/lib/postgresql/16/main",
-        );
-        nspawn.contained = true;
+        let in_container = |kind, unit, path| Db {
+            contained: true,
+            ..Db::new(kind, unit, path)
+        };
         assert_eq!(
-            d,
+            found(&procs),
             [
-                Db::new(
-                    Kind::PostgreSql,
-                    "postgresql@16-main.service",
-                    "/var/lib/postgresql/16/main"
-                ),
-                nspawn,
-                boxed,
+                Db::new(Kind::PostgreSql, "postgresql@16-main.service", data),
+                in_container(Kind::PostgreSql, "systemd-nspawn@web.service", data),
+                in_container(Kind::MySql, "mysqld", "/var/lib/mysql"),
                 Db::new(Kind::MariaDb, "mariadb.service", "/var/lib/mysql"),
                 Db::new(
                     Kind::Sqlite,
@@ -585,45 +646,142 @@ mod tests {
         );
     }
 
+    /// A PostgreSQL backend whose postmaster isn't seen is no server.
+    /// Only PostgreSQL has them.
+    #[test]
+    fn a_backend_is_no_server() {
+        for parent in ["postgres", "postmaster"] {
+            for comm in ["postgres", "postmaster"] {
+                let backend = child_of(parent, server(comm, POSTGRES, "/data", &[]));
+                assert_eq!(found(&[backend]), [], "{comm} of {parent}");
+            }
+        }
+        let mysqld = child_of("postgres", server("mysqld", "0::/\n", "/data", &[]));
+        assert_eq!(found(&[mysqld]), [Db::new(Kind::MySql, "mysqld", "/data")]);
+    }
+
+    #[test]
+    fn a_service_s_sqlite_databases() {
+        // autorewritten
+        let app = "0::/system.slice/app.service\n";
+        let files = [
+            "/srv/b.db-wal",
+            "/srv/a.db-wal",
+            "/srv/not-open-in-wal-mode.db",
+            "/srv/gone.db-wal (deleted)",
+            "/srv/-wal",
+            "relative.db-wal",
+            // Only that very name is a package manager's.
+            "/srv/my-rpmdb.sqlite-wal",
+        ];
+        let paths = |procs: &[Proc]| -> Vec<(String, bool)> {
+            found(procs)
+                .into_iter()
+                .map(|d| (d.path, d.contained))
+                .collect()
+        };
+        assert_eq!(
+            paths(&[other("app", app, &files)]),
+            [
+                ("/srv/a.db".to_string(), false),
+                ("/srv/b.db".to_string(), false),
+                ("/srv/my-rpmdb.sqlite".to_string(), false),
+            ]
+        );
+        // The same path in a container is another file.
+        let one = other("app", app, &["/srv/a.db-wal"]);
+        assert_eq!(
+            paths(&[contained(one.clone()), one]),
+            [
+                ("/srv/a.db".to_string(), false),
+                ("/srv/a.db".to_string(), true),
+            ]
+        );
+        // A server's own files are its own.
+        let mariadbd = server("mariadbd", MARIADB, "/var/lib/mysql", &["/srv/a.db-wal"]);
+        assert_eq!(paths(&[mariadbd]), [("/var/lib/mysql".to_string(), false)]);
+    }
+
     #[test]
     fn a_server_s_files_elsewhere() {
-        let pg = "0::/system.slice/postgresql.service\n";
+        // autorewritten
         let data = "/var/lib/pgsql/data";
+        let postgres = |files| server("postgres", POSTGRES, data, files);
         let procs = [
-            Proc {
-                dirs: vec!["/srv/wal".into(), "/var/lib/pgsql/data/x".into()],
-                ..p(
-                    "postgres",
-                    pg,
-                    Some(data),
-                    &["/var/lib/pgsql/data/base/1/2"],
-                    "systemd",
-                )
-            },
-            // A backend's files: one in a tablespace, one in the data.
-            p(
+            // A backend's files: one in a tablespace, one in the data.  It
+            // may be listed before its server.
+            child_of(
                 "postgres",
-                pg,
-                Some(data),
-                &["/srv/ts1/PG_16/5/6", "/var/lib/pgsql/data/base/1/3"],
-                "postgres",
+                postgres(&["/srv/ts1/PG_16/5/6", "/var/lib/pgsql/data/base/1/3"]),
             ),
-            p(
+            Proc {
+                dirs: strings(&["/srv/wal", "/var/lib/pgsql/data/x", "../wal"]),
+                ..postgres(&["/var/lib/pgsql/data/base/1/2", "relative/file"])
+            },
+            server(
                 "mariadbd",
-                "0::/system.slice/mariadb.service\n",
-                Some("/var/lib/mysql"),
-                &["/var/log/mysql/binlog.000001", "/var/lib/mysql/ibdata1"],
-                "systemd",
+                MARIADB,
+                "/var/lib/mysql",
+                &[
+                    "/var/log/mysql/binlog.000002",
+                    "/var/log/mysql/binlog.000001",
+                    "/var/lib/mysql/ibdata1",
+                    // Not in the data folder, for all that its name says.
+                    "/var/lib/mysql-files/x",
+                ],
             ),
         ];
         let d = found(&procs);
+        assert_eq!(d.len(), 2);
         assert_eq!(d[0].kind, Kind::PostgreSql);
         assert_eq!(d[0].extra, ["/srv/ts1/PG_16/5", "/srv/wal"]);
-        assert_eq!(d[1].extra, ["/var/log/mysql"]);
-        assert!(a_file("/var/lib/x"));
-        assert!(!a_file("/var/lib/x (deleted)"));
-        assert!(!a_file("socket:[123]"));
-        assert!(!a_file("/dev/null"));
+        assert_eq!(d[1].kind, Kind::MariaDb);
+        assert_eq!(d[1].extra, ["/var/lib/mysql-files", "/var/log/mysql"]);
+    }
+
+    /// A container's files say nothing of this system's folders.  The
+    /// server's first process says whether it is in one.
+    #[test]
+    fn no_files_elsewhere_for_a_container() {
+        // autorewritten
+        let here = server("mariadbd", MARIADB, "/data", &["/var/log/mysql/binlog"]);
+        let boxed = contained(here.clone());
+        let shown = |procs: &[Proc]| {
+            let d = found(procs);
+            assert_eq!(d.len(), 1);
+            (d[0].contained, d[0].extra.len())
+        };
+        assert_eq!(shown(std::slice::from_ref(&boxed)), (true, 0));
+        assert_eq!(shown(&[boxed.clone(), here.clone()]), (true, 0));
+        assert_eq!(shown(&[here, boxed]), (false, 1));
+    }
+
+    #[test]
+    fn which_open_files_count() {
+        // autorewritten
+        for l in ["/var/lib/x", "/devices/x", "/system/x"] {
+            assert!(a_file(l), "{l}");
+        }
+        for l in [
+            "/var/lib/x (deleted)",
+            "socket:[123]",
+            "/dev/null",
+            "/proc/1/stat",
+            "/sys/block",
+        ] {
+            assert!(!a_file(l), "{l}");
+        }
+    }
+
+    /// Process PID's folder in the made-up PROC, with COMM and CGROUP and
+    /// empty `ns` and `fd` folders.
+    fn add(proc: &Path, pid: &str, comm: &str, cgroup: &str) -> PathBuf {
+        let d = proc.join(pid);
+        std::fs::create_dir_all(d.join("ns")).unwrap();
+        std::fs::create_dir_all(d.join("fd")).unwrap();
+        std::fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(d.join("cgroup"), cgroup).unwrap();
+        d
     }
 
     /// A service's sandbox (systemd's `ProtectSystem=`) is a mount namespace
@@ -631,8 +789,8 @@ mod tests {
     /// hasn't both.
     #[test]
     fn a_sandbox_is_no_container() {
-        use std::os::unix::fs::symlink;
-        let t = bko_holt::testutil::TempDir::new("bkob-boxes");
+        // autorewritten
+        let t = TempDir::new("bkob-boxes");
         let proc = t.path().join("proc");
         for root in ["host", "image"] {
             std::fs::create_dir_all(t.path().join(root).join("var/lib/mysql")).unwrap();
@@ -649,6 +807,7 @@ mod tests {
             "200 mysqld docker-abc.scope 4 4 image cwd /var/lib/mysql",
             "210 mariadbd rooted.service 5 1 image cwd /var/lib/mysql",
             "220 app systemd-nspawn@twin.service 6 6 host fd/7 /var/lib/app.db-wal",
+            "230 app imaged.service 10 1 image fd/7 /var/lib/app.db-wal",
             // A process that ended meanwhile.
             "300 mysqld ended.service - - - - -",
             // Not known to be a sandbox.
@@ -656,14 +815,12 @@ mod tests {
             "320 mysqld nopid.service 8 - host cwd /var/lib/mysql",
             // A sandbox with its data from elsewhere (`BindPaths=`).
             "330 mysqld bound.service 9 1 host cwd /srv/bound",
+            // Init's own mounts: its folder isn't asked after.
+            "340 mysqld plain.service 1 1 host cwd /srv/plain",
         ];
         for row in rows {
             let f: Vec<&str> = row.split(' ').collect();
-            let d = proc.join(f[0]);
-            std::fs::create_dir_all(d.join("ns")).unwrap();
-            std::fs::create_dir_all(d.join("fd")).unwrap();
-            std::fs::write(d.join("comm"), format!("{}\n", f[1])).unwrap();
-            std::fs::write(d.join("cgroup"), format!("0::/system.slice/{}\n", f[2])).unwrap();
+            let d = add(&proc, f[0], f[1], &format!("0::/system.slice/{}\n", f[2]));
             let root = t.path().join(f[5]).display().to_string();
             for (known, name, to) in [
                 (f[3], "ns/mnt", format!("mnt:[{}]", f[3])),
@@ -687,54 +844,52 @@ mod tests {
                 "mysqld /var/lib/mysql true",
                 "nopid.service /var/lib/mysql true",
                 "noroot.service /var/lib/mysql true",
+                "plain.service /srv/plain false",
                 "mariadb.service /var/lib/mysql false",
                 "rooted.service /var/lib/mysql true",
                 "app.service /var/lib/app.db false",
+                "imaged.service /var/lib/app.db true",
                 "systemd-nspawn@twin.service /var/lib/app.db true",
             ]
         );
         // Init's namespace unknown: nothing taken as a container's.
         std::fs::remove_file(proc.join("1/ns/mnt")).unwrap();
-        assert!(found(&read_procs(&proc, 0)).iter().all(|d| !d.contained));
+        let d = found(&read_procs(&proc, 0));
+        assert_eq!(d.len(), shown.len());
+        assert!(d.iter().all(|d| !d.contained));
     }
 
     #[test]
     fn reads_a_proc_tree() {
-        let t = bko_holt::testutil::TempDir::new("bkob-procs");
+        // autorewritten
+        let t = TempDir::new("bkob-procs");
         let proc = t.path();
-        let mk = |pid: &str, comm: &str, cgroup: &str, ppid: &str| {
-            let d = proc.join(pid);
-            std::fs::create_dir_all(d.join("fd")).unwrap();
-            std::fs::write(d.join("comm"), format!("{comm}\n")).unwrap();
-            std::fs::write(d.join("cgroup"), cgroup).unwrap();
-            std::fs::write(d.join("stat"), format!("{pid} ({comm} x) S {ppid} 1 1\n")).unwrap();
-            d
-        };
-        mk("1", "systemd", "0::/init.scope\n", "0");
-        let d = mk(
-            "100",
-            "postgres",
-            "0::/system.slice/postgresql.service\n",
-            "1",
-        );
-        std::os::unix::fs::symlink("/var/lib/pgsql/data", d.join("cwd")).unwrap();
-        let d = mk(
-            "101",
-            "postgres",
-            "0::/system.slice/postgresql.service\n",
-            "100",
-        );
-        std::os::unix::fs::symlink("/var/lib/pgsql/data", d.join("cwd")).unwrap();
-        let d = mk("200", "gitea", "0::/system.slice/gitea.service\n", "1");
-        std::os::unix::fs::symlink("/var/lib/gitea/gitea.db-wal", d.join("fd/7")).unwrap();
-        std::os::unix::fs::symlink("/var/lib/gitea/gitea.db", d.join("fd/6")).unwrap();
+        let gitea = "0::/system.slice/gitea.service\n";
+        add(proc, "1", "systemd", "0::/init.scope\n");
+        for (pid, ppid) in [("100", "1"), ("101", "100")] {
+            let d = add(proc, pid, "postgres", POSTGRES);
+            std::fs::write(d.join("stat"), format!("{pid} (postgres) S {ppid} 1 1\n")).unwrap();
+            symlink("/var/lib/pgsql/data", d.join("cwd")).unwrap();
+        }
         // Below a cgroup named in Latin-1.
+        let d = add(proc, "200", "gitea", gitea);
         let latin1 = b"0::/caf\xe9/system.slice/gitea.service\n";
-        std::fs::write(proc.join("200/cgroup"), latin1).unwrap();
-        mk("300", "me", "0::/system.slice/gitea.service\n", "1");
+        std::fs::write(d.join("cgroup"), latin1).unwrap();
+        symlink("/var/lib/gitea/gitea.db-wal", d.join("fd/7")).unwrap();
+        symlink("/var/lib/gitea/gitea.db", d.join("fd/6")).unwrap();
+        // This process itself, however its number is written; one that ended
+        // before its cgroup was read; what is no process.
+        add(proc, "300", "me", gitea);
+        add(proc, "0300", "me", gitea);
+        let d = add(proc, "400", "ended", gitea);
+        std::fs::remove_file(d.join("cgroup")).unwrap();
+        add(proc, "4x", "no-pid", gitea);
         std::fs::write(proc.join("self"), "").unwrap();
+
         let procs = read_procs(proc, 300);
-        assert_eq!(procs.len(), 4);
+        let mut comms: Vec<&str> = procs.iter().map(|p| p.comm.as_str()).collect();
+        comms.sort_unstable();
+        assert_eq!(comms, ["gitea", "postgres", "postgres", "systemd"]);
         assert_eq!(
             found(&procs),
             [
@@ -746,5 +901,89 @@ mod tests {
                 Db::new(Kind::Sqlite, "gitea.service", "/var/lib/gitea/gitea.db"),
             ]
         );
+        assert!(read_procs(&proc.join("none"), 300).is_empty());
+    }
+
+    /// The facts of a tree's one process, PID 7.
+    fn facts(proc: &Path) -> Proc {
+        let mut procs = read_procs(proc, 0);
+        assert_eq!(procs.len(), 1);
+        procs.remove(0)
+    }
+
+    #[test]
+    fn whose_open_files_are_read() {
+        // autorewritten
+        let kept = |comm: &str, cgroup: &str| {
+            let t = TempDir::new("bkob-fds");
+            let d = add(t.path(), "7", comm, cgroup);
+            for (fd, to) in [
+                ("0", "/dev/null"),
+                ("1", "/srv/log"),
+                ("2", "/srv/a.db-wal"),
+                ("3", "/srv/b (deleted)"),
+            ] {
+                symlink(to, d.join("fd").join(fd)).unwrap();
+            }
+            std::fs::write(d.join("fd/4"), "no link").unwrap();
+            symlink("/srv", d.join("cwd")).unwrap();
+            let p = facts(t.path());
+            let mut files = p.files;
+            files.sort();
+            (files.join(" "), p.cwd)
+        };
+        // A server's, in a service or not.
+        let all = ("/srv/a.db-wal /srv/log".to_string(), Some("/srv".into()));
+        assert_eq!(kept("mysqld", "0::/x.scope\n"), all);
+        assert_eq!(kept("postgres", POSTGRES), all);
+        // A service's: by its own unit, or by the host's alone.
+        let wal = ("/srv/a.db-wal".to_string(), None);
+        assert_eq!(kept("app", "0::/openrc.app\n"), wal);
+        assert_eq!(kept("app", "0::/app.service/+x.service\n"), wal);
+        // Nobody's.
+        assert_eq!(kept("app", "0::/x.scope\n"), (String::new(), None));
+    }
+
+    /// `pg_wal` and the tablespaces, a PostgreSQL server's only.
+    #[test]
+    fn reads_where_postgresql_links_to() {
+        // autorewritten
+        let dirs = |comm: &str| {
+            let t = TempDir::new("bkob-pgdata");
+            let data = t.path().join("data");
+            std::fs::create_dir_all(data.join("pg_tblspc/not-a-link")).unwrap();
+            symlink("/srv/wal", data.join("pg_wal")).unwrap();
+            symlink("/srv/ts1", data.join("pg_tblspc/16384")).unwrap();
+            let proc = t.path().join("proc");
+            symlink(&data, add(&proc, "7", comm, POSTGRES).join("cwd")).unwrap();
+            facts(&proc).dirs
+        };
+        assert_eq!(dirs("postgres"), ["/srv/wal", "/srv/ts1"]);
+        assert_eq!(dirs("postmaster"), ["/srv/wal", "/srv/ts1"]);
+        assert!(dirs("mysqld").is_empty());
+    }
+
+    /// The program's name and its parent's, whatever stands in them.
+    #[test]
+    fn reads_the_parent_s_name() {
+        // autorewritten
+        let t = TempDir::new("bkob-parents");
+        let d = add(t.path(), "7", "odd) S 8 (x \t", "0::/\n");
+        // The parent: a process ending just now, with no cgroup left.
+        std::fs::create_dir(t.path().join("9")).unwrap();
+        std::fs::write(t.path().join("9/comm"), "postmaster \n").unwrap();
+        for (stat, parent) in [
+            ("7 (odd) S 8 (x) S 9 1 1\n", "postmaster"),
+            ("7 (odd) S 8 (x) S 10 1 1\n", ""),
+            ("7 (odd) S\n", ""),
+            ("7\n", ""),
+        ] {
+            std::fs::write(d.join("stat"), stat).unwrap();
+            let p = facts(t.path());
+            assert_eq!(p.comm, "odd) S 8 (x");
+            assert_eq!(p.parent_comm, parent, "{stat}");
+        }
+        std::fs::remove_file(d.join("stat")).unwrap();
+        assert_eq!(facts(t.path()).parent_comm, "");
     }
 }

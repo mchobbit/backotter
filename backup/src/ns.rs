@@ -205,47 +205,40 @@ pub fn read_lossy(p: impl AsRef<Path>) -> std::io::Result<String> {
 
 /// The `Threads:` count in STATUS (/proc/self/status).
 pub fn thread_count(status: &str) -> Option<u32> {
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("Threads:"))
-        .and_then(|n| n.trim().parse().ok())
+    let count = status.lines().find_map(|l| l.strip_prefix("Threads:"))?;
+    count.trim().parse().ok()
 }
 
 /// The mount points in INFO (/proc/self/mountinfo) still shared with, or
 /// receiving from, another namespace (`shared:N`, `master:N`).
 pub fn propagated(info: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in info.lines() {
+    // autorewritten
+    let mount_point_if_propagated = |line: &str| {
         let f: Vec<&str> = line.split(' ').collect();
-        let Some(dash) = f.iter().position(|x| *x == "-") else {
-            continue;
-        };
-        if dash < 6 {
-            continue;
-        }
-        if f[6..dash]
+        // ID, parent, device, root, mount point and options, then the
+        // optional fields, however many, up to a lone `-` (one before them
+        // makes no range, and so no mount).
+        let end = f.iter().position(|x| *x == "-")?;
+        f.get(6..end)?
             .iter()
             .any(|o| o.starts_with("shared:") || o.starts_with("master:"))
-        {
-            out.push(bko_holt::mounts::unescape(f[4]));
-        }
-    }
-    out
+            .then(|| bko_holt::mounts::unescape(f[4]))
+    };
+    info.lines().filter_map(mount_point_if_propagated).collect()
 }
 
 /// The mount PATH is on: the one with the longest mount point that is PATH
-/// or a parent of it, the last mounted when several are stacked there.
+/// or a parent of it, the last mounted when several are stacked there.  (A
+/// later mount on a parent, which hides a longer one, isn't looked for.)
 pub fn mount_at<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
     let p = path.to_str()?;
-    let under =
+    let holds_path =
         |t: &str| t == "/" || p == t || p.strip_prefix(t).is_some_and(|r| r.starts_with('/'));
-    let mut best: Option<&Mount> = None;
-    for m in mounts.iter().filter(|m| under(&m.target)) {
-        if best.is_none_or(|b| m.target.len() >= b.target.len()) {
-            best = Some(m);
-        }
-    }
-    best
+    mounts
+        .iter()
+        .filter(|m| holds_path(&m.target))
+        // Of equals it takes the last, the top of a stack.
+        .max_by_key(|m| m.target.len())
 }
 
 /// PATH's mount is in RAM (tmpfs or ramfs).
@@ -254,6 +247,7 @@ pub fn mount_at<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
 ///
 /// It isn't, or no mount holds it.
 pub fn in_ram(mounts: &[Mount], path: &Path) -> Result<(), String> {
+    // autoreviewed: original kept
     match mount_at(mounts, path) {
         Some(m) if m.fstype == "tmpfs" || m.fstype == "ramfs" => Ok(()),
         Some(m) => Err(format!(
@@ -271,8 +265,10 @@ pub fn in_ram(mounts: &[Mount], path: &Path) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// One on the way is there but isn't a directory.
+/// The nearest one there isn't a directory, one can't be looked up, or (of a
+/// relative PATH) none is there.
 pub fn nearest_existing(path: &Path) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    // autoreviewed: original kept
     let mut missing = Vec::new();
     for a in path.ancestors() {
         match std::fs::symlink_metadata(a) {

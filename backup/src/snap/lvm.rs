@@ -314,128 +314,169 @@ pub enum Decision {
 /// The LVM part of a run's plan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Planned {
+    /// The VGs that get a snapshot, in the tree's order.
     pub groups: Vec<VgPlan>,
     /// Per tree path.
     pub reads: BTreeMap<String, Decision>,
+    /// Each entry read live and why, VG by VG.
     pub said: Vec<String>,
+}
+
+/// One volume group's free extents, as its classic snapshots take them.
+struct FreeExtents<'a> {
+    vg: &'a str,
+    /// None: they couldn't be read.
+    facts: Option<VgFacts>,
+    /// Those of the snapshots planned so far.
+    taken: u64,
+    /// Why no classic snapshot may take any (`autoextend_blocks`).
+    blocked: Option<String>,
+}
+
+impl<'a> FreeExtents<'a> {
+    fn of(vg: &'a str, facts: &Facts) -> Self {
+        FreeExtents {
+            vg,
+            facts: facts.vgs.get(vg).copied(),
+            taken: 0,
+            blocked: autoextend_blocks(vg, facts),
+        }
+    }
+
+    /// Takes a classic snapshot's extents for an LV of SIZE bytes, or says
+    /// why it can't.
+    fn take(&mut self, size: u64) -> Result<u64, String> {
+        // autorewritten
+        let vg = self.vg;
+        if let Some(why) = &self.blocked {
+            return Err(why.clone());
+        }
+        let Some(VgFacts { extent, free }) = self.facts else {
+            return Err(format!(
+                "the room of its volume group {vg} couldn't be read"
+            ));
+        };
+        let left = free - self.taken;
+        let need = cow_extents(size, extent, COW_PCT);
+        if need > left {
+            return Err(format!(
+                "its volume group {vg} has {left} free extent{}{}, less than the {need} ({COW_PCT}% of the LV) its snapshot needs",
+                if left == 1 { "" } else { "s" },
+                if self.taken == 0 { "" } else { " left" }
+            ));
+        }
+        self.taken += need;
+        Ok(need)
+    }
+}
+
+/// Why C, on the LV AT (`VG/LV`), is read live whatever `lvs` tells of the
+/// LV, or None.
+fn kept_live(c: &Candidate<'_>, at: &str, facts: &Facts) -> Option<String> {
+    // autorewritten
+    let fstype = c.entry.fstype.as_str();
+    if let Some(why) = &c.live {
+        Some(why.clone())
+    } else if let Some(run) = facts.held.get(at) {
+        Some(format!(
+            "a run ({run}) stopped its backup at its thin pool's ceiling: read live until `bko-backup setup` is run again"
+        ))
+    } else if !FS_TYPES.contains(&fstype) {
+        Some(format!(
+            "{fstype} on LVM isn't snapshotted (bko-holt ro-mount mounts ext3, ext4 and XFS)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// How LV, in the volume group of FREE, is snapshotted (a classic
+/// snapshot's extents are taken from FREE), or why it isn't.
+fn how_snapshotted(
+    lv: &LvFacts,
+    free: &mut FreeExtents<'_>,
+    facts: &Facts,
+    thin_start_pct: u64,
+) -> Result<How, String> {
+    // autorewritten
+    if lv.is_snapshot() {
+        return Err("it is an LVM snapshot itself".to_string());
+    }
+    match lv.segtype.as_str() {
+        "thin" if lv.pool.is_empty() => Err("its thin pool isn't known".to_string()),
+        "thin" => match thin_blocked(free.vg, &lv.pool, facts, thin_start_pct) {
+            Some(why) => Err(why),
+            None => Ok(How::Thin {
+                pool: key(free.vg, &lv.pool),
+            }),
+        },
+        "" => Err("its segment type ? isn't snapshotted".to_string()),
+        t if matches!(t, "linear" | "striped" | "mirror") || t.starts_with("raid") => {
+            let extents = free.take(lv.size)?;
+            Ok(How::Classic { extents })
+        }
+        t => Err(format!("its segment type {t} isn't snapshotted")),
+    }
 }
 
 /// The LVM reading of CANDS (the tree's entries on an LV that the system
 /// mounts read-write, in the tree's order), from FACTS and the margin.
-#[allow(
-    clippy::many_single_char_names,
-    clippy::too_many_lines,
-    reason = "each LV's decision, in turn"
-)]
 pub fn plan(cands: &[Candidate<'_>], facts: &Facts, thin_start_pct: u64) -> Planned {
-    let mut out = Planned::default();
-    let mut order: Vec<String> = Vec::new();
+    // autorewritten
+    let mut vgs: Vec<&str> = Vec::new();
     for c in cands {
-        if !order.contains(&c.vg) {
-            order.push(c.vg.clone());
+        if !vgs.contains(&c.vg.as_str()) {
+            vgs.push(&c.vg);
         }
     }
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    let mut count = 0usize;
-    for vg in order {
-        let mut group = VgPlan {
-            vg: vg.clone(),
-            snaps: Vec::new(),
-        };
-        let k = out.groups.len();
-        let mut free = facts.vgs.get(&vg).map(|v| v.free);
-        let grows = autoextend_blocks(&vg, facts);
+    let mut out = Planned::default();
+    // Each LV's first path in the tree: a second one is read live.
+    let mut first_paths: BTreeMap<String, &str> = BTreeMap::new();
+    let mut made = 0;
+    for vg in vgs {
+        let mut free = FreeExtents::of(vg, facts);
+        let mut snaps = Vec::new();
         for c in cands.iter().filter(|c| c.vg == vg) {
-            let e = c.entry;
-            let at = key(&c.vg, &c.lv);
-            let how: Result<How, String> = if let Some(p) = seen.get(&at) {
-                Err(format!("its LV is in the tree at {p} too"))
-            } else if let Some(w) = &c.live {
-                Err(w.clone())
-            } else if let Some(run) = facts.held.get(&at) {
-                Err(format!(
-                    "a run ({run}) stopped its backup at its thin pool's ceiling: read live until `bko-backup setup` is run again"
-                ))
-            } else if !FS_TYPES.contains(&e.fstype.as_str()) {
-                Err(format!(
-                    "{} on LVM isn't snapshotted (bko-holt ro-mount mounts ext3, ext4 and XFS)",
-                    e.fstype
-                ))
-            } else if count >= SNAPSHOTS_MAX {
+            let path = &c.entry.path;
+            let at = key(vg, &c.lv);
+            // The first reason that holds is the one said.
+            let how = if let Some(first) = first_paths.get(&at) {
+                Err(format!("its LV is in the tree at {first} too"))
+            } else if let Some(why) = kept_live(c, &at, facts) {
+                Err(why)
+            } else if made >= SNAPSHOTS_MAX {
                 Err(format!(
                     "the run makes {SNAPSHOTS_MAX} LVM snapshots at most"
                 ))
+            } else if let Some(lv) = facts.lvs.get(&at) {
+                how_snapshotted(lv, &mut free, facts, thin_start_pct)
             } else {
-                match facts.lvs.get(&at) {
-                    None => Err("its room couldn't be read".to_string()),
-                    Some(l) if l.is_snapshot() => Err("it is an LVM snapshot itself".to_string()),
-                    Some(l) if l.segtype == "thin" => {
-                        if l.pool.is_empty() {
-                            Err("its thin pool isn't known".to_string())
-                        } else {
-                            match thin_blocked(&vg, &l.pool, facts, thin_start_pct) {
-                                Some(w) => Err(w),
-                                None => Ok(How::Thin {
-                                    pool: key(&vg, &l.pool),
-                                }),
-                            }
-                        }
-                    }
-                    Some(l)
-                        if matches!(l.segtype.as_str(), "linear" | "striped" | "mirror")
-                            || l.segtype.starts_with("raid") =>
-                    {
-                        match (facts.vgs.get(&vg), free, &grows) {
-                            (_, _, Some(w)) => Err(w.clone()),
-                            (Some(v), Some(f), None) => {
-                                let need = cow_extents(l.size, v.extent, COW_PCT);
-                                if f >= need {
-                                    free = Some(f - need);
-                                    Ok(How::Classic { extents: need })
-                                } else {
-                                    Err(format!(
-                                        "its volume group {vg} has {f} free extent{}{}, less than the {need} ({COW_PCT}% of the LV) its snapshot needs",
-                                        if f == 1 { "" } else { "s" },
-                                        if f == v.free { "" } else { " left" }
-                                    ))
-                                }
-                            }
-                            _ => Err(format!(
-                                "the room of its volume group {vg} couldn't be read"
-                            )),
-                        }
-                    }
-                    Some(l) => Err(format!(
-                        "its segment type {} isn't snapshotted",
-                        if l.segtype.is_empty() {
-                            "?"
-                        } else {
-                            &l.segtype
-                        }
-                    )),
-                }
+                Err("its room couldn't be read".to_string())
             };
-            seen.entry(at.clone()).or_insert_with(|| e.path.clone());
-            match how {
+            let decision = match how {
                 Ok(how) => {
-                    count += 1;
-                    group.snaps.push(Snap {
-                        path: e.path.clone(),
+                    made += 1;
+                    snaps.push(Snap {
+                        path: path.clone(),
                         lv: c.lv.clone(),
-                        fstype: e.fstype.clone(),
+                        fstype: c.entry.fstype.clone(),
                         how,
                     });
-                    out.reads.insert(e.path.clone(), Decision::Snapshot(k));
+                    // This VG's group, pushed below.
+                    Decision::Snapshot(out.groups.len())
                 }
                 Err(why) => {
                     out.said
-                        .push(format!("LVM {at} ({}): read live: {why}", e.path));
-                    out.reads.insert(e.path.clone(), Decision::Live(why));
+                        .push(format!("LVM {at} ({path}): read live: {why}"));
+                    Decision::Live(why)
                 }
-            }
+            };
+            out.reads.insert(path.clone(), decision);
+            first_paths.entry(at).or_insert(path);
         }
-        if !group.snaps.is_empty() {
-            out.groups.push(group);
+        if !snaps.is_empty() {
+            let vg = vg.to_string();
+            out.groups.push(VgPlan { vg, snaps });
         }
     }
     out

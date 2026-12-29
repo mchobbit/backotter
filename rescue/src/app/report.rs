@@ -1,35 +1,38 @@
-//! The bug report (rescue-screens.md, "The bug report"): `r` or <
-//! Report > on any help screen.  `bko-holt report-bug --output FILE`,
-//! redacted by default, with the password hint and the typed address in
-//! a `--strip-file`; saved to the stick's BACKOTTER partition as
-//! `backotter/reports/bko-report-YYYYMMDD-HHMMSS.txt` (UTC), then
-//! "Report saved" says where.  < Advanced > makes one that isn't
-//! redacted, only after a typed YES, beside the first as
-//! `...-UNREDACTED.txt`.
+//! The bug report (rescue-screens.md, "The bug report"): `r` or
+//! < Report > on any help screen runs `bko-holt report-bug`, and "Report
+//! saved" says where the report is.
 //!
-//! - The file is made first in RAM (`/run/bko-rescue/reports/`, a 0700
-//!   directory of ours), then copied onto the config partition, mounted
-//!   read-write for this only at a new directory in the session's,
-//!   synced, and unmounted.  No partition, a mount that fails, or a dry
-//!   run (`DRY_RUN_TO_STICK`), and it stays in RAM, and the screen says
-//!   it's lost at power off.
-//! - The QR code of the mock (open question 4: version 2's quiet zone and
-//!   GitHub's upper-case path untested) isn't drawn: the text is shown
-//!   full width, as the mock does where there are no half-blocks.
-//! - Nothing is sent from the stick: it only saves files.
+//! - It is redacted.  What bko-holt can't know to take out (the password
+//!   hint, the address and the key file's path the user typed) goes to it
+//!   in a `--strip-file`, never on its command line; without that file no
+//!   report is made.
+//! - < Advanced > makes a second one that isn't redacted, only after a
+//!   typed YES, beside the first as `...-UNREDACTED.txt`.
+//! - A report is made in RAM (`/run/bko-rescue/reports/`, a 0700
+//!   directory of ours), then copied to the stick's BACKOTTER partition as
+//!   `backotter/reports/bko-report-YYYYMMDD-HHMMSS.txt` (UTC).  That is
+//!   mounted read-write for this only, at a new directory in the
+//!   session's, synced, and unmounted.  With no partition, a mount that
+//!   fails, too little room there, or a dry run (`DRY_RUN_TO_STICK`) it
+//!   stays in RAM, and the screen says it's lost at power off.  With the
+//!   stick gone, a copy waits for it (docs/design/rescue-ram.md, R5c;
+//!   pending.rs).
 //! - The stick keeps the REPORTS_KEPT newest reports, each with its
-//!   `-UNREDACTED` twin as one pair, and removes older ones after it
-//!   writes a new one, as it does the restore logs.  Before it saves one,
-//!   it refuses when the save would leave the partition under
-//!   REPORT_ROOM_MIN free (holt-json.md's open question 17): the report
-//!   stays in RAM, and the screen says to copy the other reports off.
+//!   `-UNREDACTED` twin as one pair; older ones go after a new one is
+//!   written, as the restore logs do.  A save that would leave the
+//!   partition under REPORT_ROOM_MIN free is refused (holt-json.md's open
+//!   question 17): the report stays in RAM, and the screen says to copy
+//!   the other reports off.
 //! - A report whose stamp isn't later than every other pair on the stick
 //!   removes nothing (open question 20): a clock is wrong, this computer's
 //!   or the one that saved the later pair, and "newest" can't be told.
 //!   "Report saved" says so.  The floor still holds, so a pair stamped in
-//!   the future stops the removal until it is copied off.
-//!   Restore logs keep the same rule (open question 26: restore.rs's
-//!   `logs_to_remove`).
+//!   the future stops the removal until it is copied off.  Restore logs
+//!   keep the same rule (open question 26: restore.rs's `logs_to_remove`).
+//! - The QR code of the mock (open question 4: version 2's quiet zone and
+//!   GitHub's upper-case path untested) isn't drawn: the text is shown
+//!   full width, as the mock does where there are no half-blocks.
+//! - Nothing is sent from the stick: it only saves files.
 
 use std::ffi::OsString;
 use std::fs;

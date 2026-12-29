@@ -486,43 +486,42 @@ pub(crate) struct Pruned {
     pub clock: Option<(String, String)>,
 }
 
-/// A report's stamp (`YYYYMMDD-HHMMSS`) from its name, when it is one of
-/// ours: `bko-report-STAMP.txt` or `bko-report-STAMP-UNREDACTED.txt`.
+/// The stamp (`YYYYMMDD-HHMMSS`) in NAME when it is one of our reports':
+/// `bko-report-STAMP.txt` or `bko-report-STAMP-UNREDACTED.txt`.
 fn report_stamp(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix("bko-report-")?;
-    let (stamp, tail) = (rest.get(..15)?, rest.get(15..)?);
-    let b = stamp.as_bytes();
-    let ok = b[..8].iter().all(u8::is_ascii_digit) && b[8] == b'-' && b[9..].iter().all(u8::is_ascii_digit);
-    (ok && (tail == ".txt" || tail == "-UNREDACTED.txt")).then_some(stamp)
+    let (stamp, end) = name.strip_prefix("bko-report-")?.split_at_checked(15)?;
+    let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    let is_stamp = stamp.split_once('-').is_some_and(|(day, time)| day.len() == 8 && digits(day) && digits(time));
+    (is_stamp && matches!(end, ".txt" | "-UNREDACTED.txt")).then_some(stamp)
 }
 
-/// The reports in FILES (each name and size in `backotter/reports`) that
-/// go once NAME is written: every one whose stamp isn't NAME's or among
-/// the newest REPORTS_KEPT - 1 others, by name (a UTC timestamp).  NAME's
-/// own pair always stays.  Files that aren't reports stay.
+/// Which of FILES (each name and size in `backotter/reports`) go once the
+/// report NAME is written: every one whose stamp isn't among the newest
+/// REPORTS_KEPT.  NAME's own stamp is one of those (when NAME is a
+/// report's name), so its pair always stays.  A pair stays or goes as one.
+/// Files that aren't reports stay.
 ///
-/// When another pair's stamp is later than NAME's, none go, and
-/// the latest other stamp comes back (holt-json.md's open question 20): a
-/// clock is wrong, this computer's or the one that saved that pair, so
-/// "newest" can't be told.  Stamps come from the clocks alone (FAT's file
-/// times too), so no other order is safe.  A default taken: this holds
-/// however few pairs there are, so "Report saved" says the clock looks
-/// wrong even when nothing would have gone.
+/// When another pair's stamp is later than NAME's, none go, and the latest
+/// other stamp comes back (holt-json.md's open question 20): a clock is
+/// wrong, this computer's or the one that saved that pair, so "newest"
+/// can't be told.  Stamps come from the clocks alone (FAT's file times
+/// too), so no other order is safe.  A default taken: this holds however
+/// few pairs there are, so "Report saved" says the clock looks wrong even
+/// when nothing would have gone.
 fn reports_to_remove(files: &[(String, u64)], name: &str) -> (Vec<String>, Option<String>) {
+    // autorewritten
     let new = report_stamp(name);
-    let mut stamps: Vec<&str> = files.iter().filter_map(|(n, _)| report_stamp(n)).filter(|st| Some(*st) != new).collect();
-    stamps.sort_unstable();
-    stamps.dedup();
-    if let (Some(n), Some(latest)) = (new, stamps.last()) {
-        // Fixed-width digits: by name is by time.  NAME's own stamp isn't
-        // among the others, so one as late is never there.
-        if *latest > n {
-            return (Vec::new(), Some((*latest).to_string()));
+    // In order: a stamp's digits are of fixed width, so by name is by time.
+    let others: std::collections::BTreeSet<&str> = files.iter().filter_map(|(n, _)| report_stamp(n)).filter(|st| Some(*st) != new).collect();
+    if let (Some(new), Some(latest)) = (new, others.last()) {
+        if *latest > new {
+            return (Vec::new(), Some(latest.to_string()));
         }
     }
-    let others = REPORTS_KEPT.saturating_sub(usize::from(new.is_some()));
-    let gone = &stamps[..stamps.len().saturating_sub(others)];
-    (files.iter().filter(|(n, _)| report_stamp(n).is_some_and(|st| gone.contains(&st))).map(|(n, _)| n.clone()).collect(), None)
+    let others_kept = REPORTS_KEPT - usize::from(new.is_some());
+    let too_old: Vec<&str> = others.into_iter().rev().skip(others_kept).collect();
+    let gone = files.iter().map(|(n, _)| n).filter(|n| report_stamp(n).is_some_and(|st| too_old.contains(&st)));
+    (gone.cloned().collect(), None)
 }
 
 /// A stamp (`YYYYMMDD-HHMMSS`, checked by report_stamp, or a restore
@@ -534,38 +533,41 @@ pub(crate) fn stamp_words(st: &str) -> String {
     }
 }
 
-/// N bytes in MiB to a tenth, rounded down (UP false) or up, as bko-holt's
-/// room_check prints them: room down and need up, so the two never print
+/// N bytes in MiB to a tenth, rounded up (UP) or down, as bko-holt's
+/// room_check prints them: need up and room down, so the two never print
 /// equal.
 fn mib(n: u128, up: bool) -> String {
-    let t = n * 10;
-    let d = 1u128 << 20;
-    let t = if up { t.div_ceil(d) } else { t / d };
-    format!("{}.{} MiB", t / 10, t % 10)
+    const MIB: u128 = 1 << 20;
+    let tenths = if up { (n * 10).div_ceil(MIB) } else { n * 10 / MIB };
+    format!("{}.{} MiB", tenths / 10, tenths % 10)
 }
 
-/// Whether a report of LEN bytes may be saved where FILES are (None: no
-/// `backotter/reports` yet, so it takes a cluster too), the partition
-/// FREE bytes free in clusters of CLUSTER, once REMOVE go after it.  The
-/// save is the copy and the removal after it: the room it leaves counts
-/// the files it removes, and it must fit beside them first.  Each file
-/// and folder takes whole clusters.  Why not, in words: they name the
-/// other reports to copy off only when there are some (OTHERS).
+/// Whether a report of LEN bytes may be saved beside FILES (None: no
+/// `backotter/reports` yet, so that is made too) on a partition with FREE
+/// bytes free, in clusters of CLUSTER; if not, why, in words.  It must fit
+/// beside them first; then, REMOVE of them gone after it, it must leave
+/// REPORT_ROOM_MIN free.  Each file and folder takes whole clusters.  The
+/// words name the other reports as what to copy off only when there are
+/// some (OTHERS).
 fn report_room(files: Option<&[(String, u64)]>, remove: &[String], len: u64, free: u64, cluster: u64, others: bool) -> Result<(), String> {
+    // autorewritten
     if len > REPORT_MAX {
         return Err(s::report_too_big(&mib(len.into(), true), &mib(REPORT_MAX.into(), false)));
     }
-    let cl = u128::from(cluster.max(1));
-    let up = |n: u64| u128::from(n).div_ceil(cl) * cl;
-    let new = up(len) + if files.is_none() { cl } else { 0 };
-    let freed: u128 = files.unwrap_or(&[]).iter().filter(|(n, _)| remove.contains(n)).map(|(_, l)| up(*l)).sum();
+    // u128: no sum of sizes a damaged FAT gives overflows it.
+    let cluster = u128::from(cluster.max(1));
+    let on_disk = |len: u64| u128::from(len).next_multiple_of(cluster);
+    let folder = if files.is_none() { cluster } else { 0 };
+    let need = on_disk(len) + folder;
     let free = u128::from(free);
-    let min = u128::from(REPORT_ROOM_MIN);
-    if free < new {
-        return Err(s::report_no_room(&mib(new, true), &mib(free, false), others));
+    if free < need {
+        return Err(s::report_no_room(&mib(need, true), &mib(free, false), others));
     }
-    if free - new + freed < min {
-        return Err(s::report_short(&mib(free - new + freed, false), &mib(min, true), others));
+    let freed: u128 = files.unwrap_or_default().iter().filter(|(n, _)| remove.contains(n)).map(|(_, len)| on_disk(*len)).sum();
+    let left = free - need + freed;
+    let min = u128::from(REPORT_ROOM_MIN);
+    if left < min {
+        return Err(s::report_short(&mib(left, false), &mib(min, true), others));
     }
     Ok(())
 }

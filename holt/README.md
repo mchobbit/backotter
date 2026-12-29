@@ -565,7 +565,9 @@ hand, then `--only boot`.
   its `objects`, how many files and directories it holds
   (`src/report/zfs_rules.rs`).  On Linux and illumos the quotas and `allow`
   aren't recorded and don't come back: set them by hand after a restore.  On
-  Linux `dump` warns where there are any; on illumos nothing says so.
+  Linux `dump` warns where there are any, and names what it couldn't check: a
+  dataset whose key isn't loaded, one on which `zfs` failed, and what isn't
+  answered after 20 seconds in all.  On illumos nothing says so.
   A pool's own dataset has `usedbysnapshots`, what its snapshots hold, where
   that is anything.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,

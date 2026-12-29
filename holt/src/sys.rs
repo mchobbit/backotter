@@ -121,6 +121,12 @@ pub trait Runner {
         self.run(prog, args)
     }
 
+    /// `run_code`, for no longer than LIMIT.
+    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, i32)> {
+        let _ = limit;
+        self.run_code(prog, args)
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
@@ -308,6 +314,10 @@ impl Runner for RealRunner {
 
     fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
         Self { timeout: limit }.run(prog, args)
+    }
+
+    fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<(String, i32)> {
+        Self { timeout: limit }.run_code(prog, args)
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -1710,6 +1720,14 @@ impl Sys {
     /// `Runner::run_code`.
     pub fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
         self.runner.run_code(prog, args)
+    }
+
+    /// `run_code`, for no longer than LIMIT nor than any other command, and whether no
+    /// answer means that the tool failed (`Runner::no_answer_fails`).
+    pub fn run_code_within(&self, prog: &str, args: &[&str], limit: Duration) -> Result<(String, i32), bool> {
+        let limit = limit.min(self.runner.time_limit());
+        let said = self.runner.run_code_within(prog, args, limit);
+        said.ok_or_else(|| self.runner.no_answer_fails(prog, args))
     }
 
     /// Runs a system tool that answers on standard error; see

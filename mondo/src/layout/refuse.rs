@@ -310,70 +310,79 @@ pub(super) fn mountlist(facts: &Facts) -> Result<&[MountRow], Refusal> {
     }
 }
 
+/// The system's family, if it is one that is taken.
 fn system(facts: &Facts) -> Result<Family, Refusal> {
-    let os = facts.os_release.here();
-    let get = |k: &str| {
-        let v = os.and_then(|os| os.get(k)).map(String::as_str);
-        v.filter(|v| !v.is_empty())
-    };
+    // autorewritten
     if let Some(asks) = system::unknown(facts) {
-        // Of these no answer would be true.
-        marked(facts, None)?;
-        if image_based(facts) {
-            let text = format!("it can't be told what system this is, but {OSTREE}");
-            return Err(Refusal::new("os_unsupported", text));
-        }
-        return Err(asks);
+        return Err(unnamed(facts, asks));
     }
-    let id = get("ID").unwrap_or("");
+    let get = |key: &str| facts.os_release.here()?.get(key).map(String::as_str);
+    let id = get("ID").unwrap_or_default();
     let version = get("VERSION_ID");
-    let name = show(get("PRETTY_NAME").unwrap_or(id).as_bytes());
+    let release = major(version.unwrap_or_default());
+    let name = get("PRETTY_NAME").filter(|n| !n.is_empty()).unwrap_or(id);
+    let name = show(name.as_bytes());
+
     let Some(family) = family(id, version, get("VERSION_CODENAME")) else {
-        let why = why_not(id, major(version.unwrap_or("")));
-        return Err(unsupported(&name, why));
+        return Err(unsupported(&name, why_not(id, release)));
     };
-    marked(
-        facts,
-        Some(name.as_str()).filter(|_| facts.os_set.is_none()),
-    )?;
+    if let Some((other, why)) = marked(facts) {
+        // Where the user has named the system, it doesn't call itself anything.
+        let described = if facts.os_set.is_some() {
+            other.into()
+        } else {
+            format!("{other}, though it calls itself {name}")
+        };
+        return Err(unsupported(&described, why));
+    }
     if image_based(facts) {
-        let kinoite = id == "fedora" && version.is_some_and(|v| ["44", "45"].contains(&major(v)));
         // Fedora's name, but other disks.  bko-holt has it at these two (its FEDORA_ATOMIC).
-        let why = if kinoite { NO_MONDO } else { OSTREE };
-        return Err(unsupported(&name, why));
+        let atomic = matches!((id, release), ("fedora", "44" | "45"));
+        return Err(unsupported(&name, if atomic { NO_MONDO } else { OSTREE }));
     }
     Ok(family)
+}
+
+/// The refusal where no os-release says what system it is: ASKS, the question to the
+/// user, unless no answer to it would be true.
+fn unnamed(facts: &Facts, asks: Refusal) -> Refusal {
+    if let Some((other, why)) = marked(facts) {
+        unsupported(other, why)
+    } else if image_based(facts) {
+        let text = format!("it can't be told what system this is, but {OSTREE}");
+        Refusal::new("os_unsupported", text)
+    } else {
+        asks
+    }
 }
 
 const OSTREE: &str = "its edition is image-based (it has /ostree), and that can't be restored from \
                       a Mondo backup";
 
-/// The refusal of the system NAME, for WHY.
+/// The refusal of the system NAME, for WHY, and what is supported.  That is no help
+/// where the reason is Mondo's: then the backup itself can't be complete.
 fn unsupported(name: &str, why: &str) -> Refusal {
     let mut text = format!("the system is {name}; {why}");
     if ![NO_MONDO, NOT_LINUX].contains(&why) {
-        let taken = SYSTEMS.map(|s| s.3).join(", ");
-        text = format!("{text}.  Supported are {taken}");
+        text += ".  Supported are ";
+        text += &SYSTEMS.map(|s| s.3).join(", ");
     }
     Refusal::new("os_unsupported", text)
 }
 
-/// The systems that have another's name in os-release, which is NAME, if it says
-/// one: a file of their own tells of them.
-fn marked(facts: &Facts, name: Option<&str>) -> Result<(), Refusal> {
-    let mut marks = MARKS.iter();
-    let Some((_, other)) = marks.find(|(n, _)| facts.names.kept.contains_key(*n)) else {
-        return Ok(());
-    };
-    let calls = name.map_or_else(String::new, |n| format!(", though it calls itself {n}"));
-    let not_holt = [BACKUP_SERVER, MAIL_GATEWAY].contains(other);
-    let why = if not_holt { NOT_HOLT } else { NO_MONDO };
-    Err(unsupported(&format!("{other}{calls}"), why))
+/// The system that a file of its own tells of, and why it isn't taken: in os-release
+/// it has another's name.
+fn marked(facts: &Facts) -> Option<(&'static str, &'static str)> {
+    let (_, name) = MARKS
+        .iter()
+        .find(|(file, _)| facts.names.kept.contains_key(*file))?;
+    let not_holt = [BACKUP_SERVER, MAIL_GATEWAY].contains(name);
+    Some((name, if not_holt { NOT_HOLT } else { NO_MONDO }))
 }
 
 fn image_based(facts: &Facts) -> bool {
-    let ostree = |n: &String| n == "ostree" || n.starts_with("ostree/");
-    facts.names.kept.keys().any(ostree)
+    let mut names = facts.names.kept.keys();
+    names.any(|n| n == "ostree" || n.starts_with("ostree/"))
 }
 
 const GRUB_DIR: &str = "GRUB's directory in /boot";

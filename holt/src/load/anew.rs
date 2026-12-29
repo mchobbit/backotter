@@ -42,10 +42,11 @@ const BEGUN: &str = "begun";
 /// halves is read is chance, so no SHA-256 of a file system on it says
 /// whether that is older: it is while the members hold what they held.
 const HELD: &str = "held";
-/// Another line of theirs: no format stage has ended since the partition
-/// stage.
+
+/// A line of its own, without a content: no format stage has ended since the
+/// partition stage.
 const DUE: &str = "due";
-/// Others: a boot or close stage has ended with files there that this
+/// Two more: a boot or close stage has ended with files there that this
 /// session's load didn't copy; and the boot stage has.  They show only while
 /// they are mounted.
 const BY_HAND: &str = "by-hand";
@@ -84,6 +85,7 @@ pub(crate) struct Left {
     /// So with `BY_HAND` and `BOOTED`.
     by_hand: bool,
     pub(crate) booted: bool,
+    /// The SHA-256 of each content, by what its line calls it.
     older: BTreeSet<String>,
     made: BTreeSet<String>,
     /// None once assemble has ended or format begins: from then on a restore
@@ -93,19 +95,21 @@ pub(crate) struct Left {
 }
 
 pub(crate) fn left(mapping: &Mapping, system: &System, sys: &Sys) -> Left {
+    // autorewritten
     let mut out = Left::default();
     let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
     for (says, sure) in targets.filter_map(|t| disk_says(LEFT, t, system, sys)) {
         out.here |= sure;
-        for l in says.lines() {
-            match l.split_once(' ') {
+        for line in says.lines() {
+            match line.split_once(' ') {
                 Some((OLDER, sha)) => _ = out.older.insert(sha.into()),
                 Some((MADE, sha)) => _ = out.made.insert(sha.into()),
                 Some((BEGUN, sha)) => _ = out.begun.insert(sha.into()),
                 Some((HELD, sha)) => _ = out.held.insert(sha.into()),
-                None if l == DUE => out.due |= sure,
-                None if l == BY_HAND => out.by_hand |= sure,
-                None if l == BOOTED => out.booted |= sure,
+                None if line == DUE => out.due |= sure,
+                None if line == BY_HAND => out.by_hand |= sure,
+                None if line == BOOTED => out.booted |= sure,
+                // (The disk's own line, for one.)
                 _ => {}
             }
         }
@@ -120,35 +124,32 @@ pub(crate) fn here(mapping: &Mapping, system: &System, sys: &Sys) -> bool {
 }
 
 impl Left {
+    /// Whether F is load's own, to wipe or make anew.  (What is only `HELD`
+    /// isn't.)
     fn knows(&self, f: &Found) -> bool {
-        [&self.older, &self.made, &self.begun]
-            .iter()
-            .any(|x| f.is_of(x))
+        f.is_of(&self.older) || f.is_of(&self.made) || f.is_of(&self.begun)
     }
 
     /// The marks' lines.
     fn text(&self) -> String {
-        let mut s = String::new();
-        for (line, is) in [
+        // autorewritten
+        let flags = [
             (DUE, self.due),
             (BY_HAND, self.by_hand),
             (BOOTED, self.booted),
-        ] {
-            if is {
-                s += &format!("{line}\n");
-            }
-        }
-        for (what, shas) in [
+        ];
+        let contents = [
             (OLDER, &self.older),
             (MADE, &self.made),
             (BEGUN, &self.begun),
             (HELD, &self.held),
-        ] {
-            for sha in shas {
-                s += &format!("{what} {sha}\n");
-            }
+        ];
+        let set = flags.into_iter().filter(|(_, is)| *is);
+        let mut lines: Vec<String> = set.map(|(line, _)| format!("{line}\n")).collect();
+        for (what, shas) in contents {
+            lines.extend(shas.iter().map(|sha| format!("{what} {sha}\n")));
         }
-        s
+        lines.concat()
     }
 }
 

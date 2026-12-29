@@ -53,6 +53,7 @@ pub mod ask;
 pub mod disks;
 pub mod install;
 pub mod offers;
+pub mod place_only;
 pub mod schedule;
 
 #[cfg(target_os = "linux")]
@@ -74,6 +75,7 @@ use answers::TargetAnswer;
 use ask::{Ask, TargetOffer};
 use bko_holt::json::Value;
 use disks::{Choice, Role};
+use install::Links;
 use schedule::Scheduler;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -102,9 +104,9 @@ pub trait SetupHost: Host {
     ///
     /// It can't be read.
     fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop>;
-    /// Where `bko-backup` is linked to the tarball's installed bundle's
-    /// (`/usr/local/sbin`); None: no link.
-    fn sbin(&self) -> Option<PathBuf>;
+    /// Where the tarball's installed bundle is linked for people to type;
+    /// None: no links.
+    fn links(&self) -> Option<Links>;
     /// The two folders a bundle may be installed in (run/place.rs).
     fn places(&self) -> Places {
         Places::default()
@@ -931,11 +933,11 @@ fn steps(
             .or_else(|| exe.parent().map(Path::to_path_buf))
             .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
         let src = install::find(&folder, install::arch())?;
-        install::check_places(&home, h.sbin().as_deref())?;
+        install::check_places(&home, h.links().as_ref())?;
         Origin::Tarball(src)
     };
-    let sbin = h.sbin();
-    let link_in = sbin.as_deref().filter(|_| kind == Kind::Local);
+    let links = h.links();
+    let link_in = links.as_ref().filter(|_| kind == Kind::Local);
     // The install ID: the earlier one, unless --new-id; that of the
     // repository an earlier setup made and didn't finish; else one made
     // now (a local store's `root-<uuid>` folder may yet be adopted).
@@ -1097,8 +1099,9 @@ fn steps(
     }
     rep.say(&crate::run::report::capture_line(&capture));
     rep.say(&format!(
-        "rustic-bko's cache, {}, is left out of the backup (the folder kept)",
-        paths.cache.display()
+        "rustic-bko's cache, {}, and the rescue images kept in {} are left out of the backup (the folders kept)",
+        paths.cache.display(),
+        crate::run::IMAGES
     ));
     // 2. The bundle written beside the installed one and checked: setup
     // runs its rustic-bko; it goes in place once the repository is judged
@@ -1680,7 +1683,7 @@ fn steps(
     // file `bundle::verify` checks; the sbin link is for people to type.
     let run_exe = home.join(install::BACKUP);
     if kind == Kind::Package {
-        if let Some(l) = sbin.and_then(|s| install::first_on_path(&s, &run_exe)) {
+        if let Some(l) = links.and_then(|l| install::first_on_path(&l.sbin, &run_exe)) {
             rep.note(l);
         }
     }

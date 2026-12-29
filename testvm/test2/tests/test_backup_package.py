@@ -18,7 +18,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 import test_backup_bin as BB  # noqa: E402
-from test_backup_bin import BASH, LINUX, STICK, THREE, program, rd, sha, wr  # noqa: E402
+from test_backup_bin import BASH, GET, LINUX, STICK, THREE, program, rd, sha, wr  # noqa: E402
 
 GPL3 = "/usr/share/common-licenses/GPL-3"
 DEB = LINUX and shutil.which("dpkg-deb") and os.path.exists(GPL3)
@@ -30,7 +30,8 @@ INSTALL, REMOVE = (os.path.join(STICK, f"backup-package-{n}.sh") for n in ("inst
 KNOWS = DIR + "/bko-backup"     # (what makes a bko-backup new enough for a package)
 # What both packages hold: path: (mode, a link's target).
 BOTH = {DIR: (0o755, ""), DIR + "/SHA256SUMS": (0o644, ""), "/usr/sbin/bko-backup": (0o777, "../libexec/backotter/bko-backup"),
-        **{f"{DIR}/{n}": (0o755, "") for n in THREE}}
+        "/usr/bin/backotter-get": (0o777, "../libexec/backotter/backotter-get"),
+        **{f"{DIR}/{n}": (0o755, "") for n in ("backotter-get", *THREE)}}
 NEEDRESTART = """# BackOtter: a backup that is running isn't restarted when its package is upgraded.
 $nrconf{override_rc}->{qr(^bko-backup\\.service$)} = 0;
 """
@@ -86,8 +87,12 @@ class PackageCase(BB.SetCase):
         self.assertIn(text, r.stderr)
         self.assertEqual(self.there() if os.path.exists(self.out) else None, was)
 
-    def programs(self, plat):
-        return {"bko-backup": self.bytes(plat), "bko-holt": program("bko-holt", plat), "rustic-bko": program("rustic-bko", plat)}
+    def sums(self, plat):
+        return "".join(f"{sha(x)}  {n}\n" for n, x in self.files(plat).items())
+
+    def files(self, plat):
+        return {"backotter-get": rd(GET, "rb"), "bko-backup": self.bytes(plat), "bko-holt": program("bko-holt", plat),
+                "rustic-bko": program("rustic-bko", plat)}
 
     def licence(self, data):
         t = data.decode()
@@ -108,7 +113,7 @@ class Deb(PackageCase):
     def test_what_it_holds(self):
         self.assertEqual(sorted(self.made("--kinds", "deb")), ["SHA256SUMS"] + self.NAMES)
         want = dict(BOTH)
-        for d in ("", "/etc", "/etc/needrestart", "/etc/needrestart/conf.d", "/usr", "/usr/libexec", "/usr/sbin", "/usr/share",
+        for d in ("", "/etc", "/etc/needrestart", "/etc/needrestart/conf.d", "/usr", "/usr/bin", "/usr/libexec", "/usr/sbin", "/usr/share",
                   "/usr/share/doc", "/usr/share/doc/backotter"):
             want[d] = (0o755, "")
         want["/usr/share/doc/backotter/copyright"] = want["/etc/needrestart/conf.d/backotter.conf"] = (0o644, "")
@@ -120,9 +125,8 @@ class Deb(PackageCase):
                 self.assertEqual({(m.uid, m.gid, m.uname, m.gname, m.mtime) for m in t.getmembers() + c.getmembers()},
                                  {(0, 0, "root", "root", WHEN)})
                 have = {m.name[1:]: t.extractfile(m).read() for m in t.getmembers() if m.isreg()}
-                self.assertEqual({n: have[f"{DIR}/{n}"] for n in THREE}, self.programs(plat))
-                self.assertEqual(have[DIR + "/SHA256SUMS"].decode(),
-                                 "".join(f"{sha(self.programs(plat)[n])}  {n}\n" for n in THREE))
+                self.assertEqual({n: have[f"{DIR}/{n}"] for n in ("backotter-get", *THREE)}, self.files(plat))
+                self.assertEqual(have[DIR + "/SHA256SUMS"].decode(), self.sums(plat))
                 self.assertEqual(have["/etc/needrestart/conf.d/backotter.conf"].decode(), NEEDRESTART)
                 self.licence(have["/usr/share/doc/backotter/copyright"])
                 self.assertEqual(c.extractfile("./postinst").read(), rd(INSTALL, "rb"))
@@ -263,7 +267,7 @@ class Spec(unittest.TestCase):
         t = subprocess.run([BASH, "-c", '. "$1" && package_spec 0.2.0', "sh", os.path.join(STICK, "backup-package.sh")],
                            check=True, capture_output=True, text=True).stdout
         for line in ("Name: backotter", "Version: 0.2.0", "Release: 1", "AutoReqProv: no", f"%dir {DIR}", f"{DIR}/*",
-                     "/usr/sbin/bko-backup", "%dir /usr/share/licenses/backotter", "cp -a %{tree}/. %{buildroot}/"):
+                     "/usr/sbin/bko-backup", "/usr/bin/backotter-get", "%dir /usr/share/licenses/backotter", "cp -a %{tree}/. %{buildroot}/"):
             self.assertIn("\n" + line + "\n", t)
         self.assertIn(f"\n%post\n{rd(INSTALL)}%preun\n{rd(REMOVE)}%files\n", t)
         # Nothing in the two scripts or the text is a macro of rpm's.
@@ -304,8 +308,8 @@ class Rpm(PackageCase):
                 d = os.path.join(self.t, m)
                 os.mkdir(d)
                 subprocess.run(["sh", "-c", 'rpm2cpio "$1" | cpio -id --quiet', "sh", os.path.join(self.out, name)], check=True, cwd=d)
-                self.assertEqual({n: rd(f"{d}{DIR}/{n}", "rb") for n in THREE}, self.programs(plat))
-                self.assertEqual(rd(f"{d}{DIR}/SHA256SUMS"), "".join(f"{sha(self.programs(plat)[n])}  {n}\n" for n in THREE))
+                self.assertEqual({n: rd(f"{d}{DIR}/{n}", "rb") for n in ("backotter-get", *THREE)}, self.files(plat))
+                self.assertEqual(rd(f"{d}{DIR}/SHA256SUMS"), self.sums(plat))
                 self.licence(rd(f"{d}{lic}/LICENSE", "rb"))
 
     def test_the_same_set_gives_the_same_bytes(self):

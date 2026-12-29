@@ -6,6 +6,10 @@
 # holding one folder of the tarball's name with
 #   SHA256SUMS                                 a line for each file below
 #   linux-ARCH/{bko-backup,bko-holt,rustic-bko}
+#   linux-ARCH/backotter-get                   the script that upgrades and removes
+#                                              BackOtter: backotter-get.sh, beside
+#                                              this one (docs/design/distribution.md,
+#                                              "Built (DI4)")
 #   linux-ARCH/{COMMIT,HOLT_COMMIT,rustic-commit,VERSION}   what they were built
 #                                              from (setup passes these over;
 #                                              rustic-commit's two revisions
@@ -17,7 +21,7 @@
 #
 # --kinds LIST: what to make, of tar, deb and rpm, joined by commas; default
 # tar.  The .deb and the .rpm (backup-package.sh; docs/design/distribution.md,
-# "Built (DI2)") hold the same three programs:
+# "Built (DI2)") hold the same three programs and backotter-get:
 #   OUT/backotter_VERSION_ARCH.deb   OUT/backotter-VERSION-1.{x86_64,aarch64}.rpm
 # They need a VERSION of X.Y.Z, a bko-backup that knows /usr/libexec/backotter,
 # the GPL's text on this host, and dpkg-deb or rpmbuild.  All that is said below
@@ -41,7 +45,13 @@
 # arm64 (default: each the set has; name amd64 alone while arm64's bundle has
 # no test proof).  VERSION is the set's linux-ARCH/VERSION.
 #
-# The same set gives the same bytes on every host: sorted names, root:root,
+# backotter-get isn't in the set: it is this checkout's.  So a tarball's bytes
+# depend on the set and on that script, and a changed script needs a new
+# version, as changed programs do.  Refused: a script with a release's list in
+# it (stick/release_script.py fills in a copy, for the site), as its sums can't
+# be those of a file that holds it; and one that sh can't read.
+#
+# The same set and script give the same bytes on every host: sorted names, root:root,
 # modes 755 and 644, one time (SOURCE_DATE_EPOCH, default 2026-01-01).  Each
 # tarball is read back and checked by its own SHA256SUMS before it is renamed
 # in.  An OUT/NAME there with other bytes is refused unless --replace: a
@@ -79,6 +89,12 @@ for a; do [[ $a == amd64 || $a == arm64 ]] || die "ARCH: amd64 or arm64, not '$a
 kinds="" packages=""   # (each once, in this order)
 for k in tar deb rpm; do [[ ,$list, != *,$k,* ]] || { kinds+=" $k"; [[ $k == tar ]] || packages+=" $k"; }; done
 [[ -z $packages ]] || why=$(package_ready $packages) || die "$why"
+GET=$(cd "$(dirname "$0")" && pwd)/backotter-get.sh
+[[ -f $GET ]] || die "no backotter-get.sh beside this script"
+why=$(sh -n "$GET" 2>&1) || die "sh can't read $GET: $why"
+awk '/^# RELEASE LINES: begin/ { b++ } /<<.END_RELEASE.$/ { o++; at = NR } /^END_RELEASE$/ { c++; ok = NR == at + 1 }
+     END { exit !(b == 1 && o == 1 && c == 1 && ok) }' "$GET" ||
+    die "$GET must have one block of release lines, with nothing in it: a list belongs in the site's copy only (stick/release_script.py)"
 FILES="bko-backup bko-holt rustic-bko"
 FROM="COMMIT HOLT_COMMIT rustic-commit VERSION"
 [[ -d $SET ]] || die "no $SET (stick/img-refresh-backup.sh writes it)"
@@ -134,10 +150,11 @@ package_tar() {
     local a=$1 n; n=$(basename "$3" .tar)
     mkdir -p "$t/in/$n/linux-$a" &&
         (cd "$SET/linux-$a" && cp -- $FILES COMMIT HOLT_COMMIT VERSION "$t/in/$n/linux-$a/") &&
+        cp -- "$GET" "$t/in/$n/linux-$a/backotter-get" &&
         backup_set_rustic "$SET/linux-$a/rustic-commit" | sed 's/ /\nrustic_core /' >"$t/in/$n/linux-$a/rustic-commit" &&
         backup_set_lines "$SET" "linux-$a" >"$t/in/$n/SHA256SUMS" &&
-        (cd "$t/in/$n" && for f in $FROM; do sha256sum "linux-$a/$f" || exit 1; done) >"$t/from" && cat "$t/from" >>"$t/in/$n/SHA256SUMS" &&
-        (cd "$t/in/$n" && chmod 755 . "linux-$a" && cd "linux-$a" && chmod 755 $FILES && chmod 644 $FROM ../SHA256SUMS) &&
+        (cd "$t/in/$n" && for f in backotter-get $FROM; do sha256sum "linux-$a/$f" || exit 1; done) >"$t/from" && cat "$t/from" >>"$t/in/$n/SHA256SUMS" &&
+        (cd "$t/in/$n" && chmod 755 . "linux-$a" && cd "linux-$a" && chmod 755 $FILES backotter-get && chmod 644 $FROM ../SHA256SUMS) &&
         tar -C "$t/in" --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$when" -cf "$3" "$n" &&
         tar -C "$t/back" -xf "$3" && (cd "$t/back/$n" && sha256sum -c --quiet --strict SHA256SUMS)
 }

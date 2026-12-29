@@ -22,9 +22,10 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use bko_backup::lock;
     use bko_backup::run::bundle::{HOLT, RUSTIC, SUMS};
-    use bko_backup::run::place::{LOCAL, PACKAGE, SBIN};
-    use bko_backup::setup::install::BACKUP;
+    use bko_backup::run::place::{BIN, LOCAL, PACKAGE, SBIN};
+    use bko_backup::setup::install::{BACKUP, GET};
     use bko_backup::state::STATE_DIR;
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
@@ -157,6 +158,70 @@ mod linux {
         put(Path::new("/var/lib/pw"), b"correct horse battery\n", 0o600);
     }
 
+    /// `bko-backup install`, the real one: LOCAL's and PACKAGE's programs,
+    /// and ELSEWHERE, a tarball's.  It leaves a bundle in both folders.
+    fn installs(local: &Path, package: &Path, elsewhere: &Path) {
+        let top = elsewhere.parent().unwrap();
+        for n in [HOLT, RUSTIC, GET] {
+            put(&top.join(n), n.as_bytes(), 0o755);
+        }
+        sums(top);
+        let get = bko_holt::bytes::sha256_hex(GET.as_bytes());
+        let t = std::fs::read_to_string(top.join(SUMS)).unwrap();
+        put(
+            &top.join(SUMS),
+            format!("{t}{get}  {GET}\n").as_bytes(),
+            0o644,
+        );
+        // Each refusal, with nothing written.
+        let was = std::fs::read(Path::new(LOCAL).join(SUMS)).unwrap();
+        for (exe, args, code, why) in [
+            (package, &["install"][..], 3, "is the package's"),
+            (package, &["install", "--switch"], 3, "is the package's"),
+            (elsewhere, &["install"], 3, "installed twice"),
+        ] {
+            let (got, said, _) = ran(exe, args);
+            assert_eq!(got, code);
+            assert!(said.contains(why));
+        }
+        let held = lock::take(Path::new(lock::LOCK_DIR), lock::LOCK_FILE).unwrap();
+        assert!(held.is_some());
+        let (code, said, _) = ran(elsewhere, &["install", "--switch"]);
+        assert_eq!(code, 4);
+        assert!(said.contains("another bko-backup run holds"));
+        drop(held);
+        assert_eq!(std::fs::read(Path::new(LOCAL).join(SUMS)).unwrap(), was);
+        let (code, _, _) = ran(elsewhere, &["install", "--switch"]);
+        assert_eq!(code, 0);
+        let (code, _, _) = ran(local, &["install", "--switch"]);
+        assert_eq!(code, 0, "from the installed folder");
+
+        // The first one here, by a shell whose files only it can read: the
+        // folders made for it are open to all.
+        let aside = "/usr/libexec/aside";
+        std::fs::rename(PACKAGE, aside).unwrap();
+        for d in [LOCAL, SBIN, BIN] {
+            std::fs::remove_dir_all(d).unwrap();
+        }
+        std::fs::remove_dir(Path::new(LOCAL).parent().unwrap()).unwrap();
+        let mut c = Command::new("sh");
+        c.args(["-c", "umask 077; exec \"$0\" install"])
+            .arg(elsewhere);
+        let (code, said, _) = outcome(elsewhere, &mut c, &["install"]);
+        assert_eq!(code, 0);
+        assert!(said.contains("reading the layout"));
+        for d in ["/usr/local/lib", LOCAL, SBIN, BIN] {
+            let m = std::fs::symlink_metadata(d).unwrap();
+            assert_eq!(m.permissions().mode() & 0o7777, 0o755, "{d}");
+        }
+        for (dir, n) in [(SBIN, BACKUP), (BIN, GET)] {
+            let to = std::fs::read_link(Path::new(dir).join(n)).unwrap();
+            assert_eq!(to, Path::new(LOCAL).join(n));
+        }
+        assert!(!Path::new("/etc/cron.d/bko-backup").exists());
+        std::fs::rename(aside, PACKAGE).unwrap();
+    }
+
     fn child() {
         for d in ["/usr/libexec", "/usr/local", "/var/lib", "/run"] {
             let st = Command::new("mount")
@@ -228,6 +293,8 @@ mod linux {
             assert_eq!((code, calls.len()), (3, 0));
             assert!(said.contains("installed twice"));
         }
+
+        installs(&local, &package, &elsewhere);
 
         // The package's alone.
         std::fs::remove_dir_all(LOCAL).unwrap();

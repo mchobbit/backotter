@@ -17,7 +17,9 @@
 //! rescue stick: finding it, writing it after each pass, `stick` and
 //! `stick repair` (BB10, stick/); a rest-server's login (BB12: rustic/,
 //! `Repo::RestLogin`); `prune` (run/prune.rs); `verify-release`, the check
-//! of a downloaded release (docs/design/distribution.md, DI3: release/).
+//! of a downloaded release, and `install`, a tarball's bundle put in its
+//! place without setup (docs/design/distribution.md, DI3: release/, and
+//! DI4: `setup/place_only.rs`).
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -178,6 +180,10 @@ pub fn main(args: &[String]) -> u8 {
                 .and_then(|text| release::answer(&mut std::io::stdout().lock(), &text));
             (false, done)
         }
+        Command::Install { switch } => {
+            let mut rep = run::report::Report::default();
+            (false, setup::place_only::on_this_machine(switch, &mut rep))
+        }
     };
     match done {
         Ok(()) => 0,
@@ -239,6 +245,8 @@ mod tests {
         assert_eq!(main(&args("stick")), 3);
         assert_eq!(main(&args("stick repair")), 3);
         assert_eq!(main(&args("verify-release latest.json")), 3);
+        assert_eq!(main(&args("install")), 3);
+        assert_eq!(main(&args("install --switch")), 3);
         // An answers file is read first: a missing one is a usage error.
         let want = if cfg!(target_os = "linux") { 2 } else { 3 };
         assert_eq!(

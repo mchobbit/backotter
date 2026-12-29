@@ -47,6 +47,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "findmnt",
     "flock",
     "fstat",
+    "fsync",
     "geli",
     "gpart",
     "grep",
@@ -95,6 +96,7 @@ pub(crate) const TOOLS: &[&str] = &[
     "wc",
     "zfs",
     "zpool",
+    "zdb",
 ];
 
 /// The other words in a command's place: the restored system's ld.so

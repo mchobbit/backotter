@@ -5084,7 +5084,7 @@ pub(crate) mod tests {
             .find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile")))
             .map(|c| c.argv[2].clone())
             .unwrap_or_else(|| panic!("{:?}", stage(&b, Stage::Boot)));
-        assert!(script.contains("for p in zroot; do"), "{script}");
+        assert!(script.contains("set_cache \"$1\" zroot || exit 1; "), "{script}");
         let tmp = crate::testutil::TempDir::new("zpool-cache");
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         let bin = root.join("bin");
@@ -5165,7 +5165,106 @@ pub(crate) mod tests {
         // None: nothing set.
         let t5 = root.join("t5");
         std::fs::create_dir_all(&t5).unwrap();
-        assert_eq!(run(&t5).0, "");
+        let (l, e) = run(&t5);
+        assert!(l.is_empty() && e.starts_with("warning: the restored system has no zpool.cache, though the source had one"), "{l} {e}");
+    }
+
+    /// Tester U, 2026-12-29: `zpool set cachefile` onto a UFS deleted the file, and
+    /// ended well; a second pool wasn't imported at the start.  So fsync(1) first, the
+    /// file is looked at after each pool, and it is set once more, or the step fails and
+    /// says so.  Run again, it does all that again.  illumos has the old command.
+    #[test]
+    fn a_zpool_cache_that_zfs_deletes_is_seen() {
+        use crate::load::Stage;
+        let corpus = |f: &str| {
+            let f = format!("{}/tests/corpus/{f}", env!("CARGO_MANIFEST_DIR"));
+            std::fs::read_to_string(f).unwrap()
+        };
+        let old = corpus("omnios58/plan.txt");
+        let old = old.lines().find(|l| l.contains("zpool set cachefile")).unwrap();
+        assert!(old.contains("[ $# -gt 0 ] || exit 0; for p in rpool; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done; f=$1; shift; "), "{old}");
+        assert!(!old.contains("fsync") && !old.contains("zdb"), "{old}");
+
+        let b = plan(j(&corpus("freebsd15-geli/src.json")), &["--key-file", "vtbd0p3=/k/geli.pass"]);
+        let mut all = b.stage(Stage::Boot).iter();
+        let script = all.find(|c| c.argv.get(2).is_some_and(|a| a.contains("zpool set cachefile"))).unwrap().argv[2].clone();
+        let script = script.replace("set_cache \"$1\" zroot ||", "set_cache \"$1\" zroot data ||");
+        let tmp = crate::testutil::TempDir::new("zpool-cache-gone");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (bin, t) = (root.join("bin"), root.join("t"));
+        std::fs::create_dir_all(&bin).unwrap();
+        // zpool: `set` writes the pools set so far, by GUID, but the first $BAD times
+        // it deletes the file ($STALE: it leaves it as it was) and ends well all the same.
+        let zpool = r#"#!/bin/sh
+g() { case $1 in zroot) echo 11 ;; data) echo 22 ;; esac; }
+[ "$1" = get ] && { g "$6"; exit; }
+f=${2#cachefile=}; echo "set $3" >>"$LOG"; echo "$3" >>"$LOG.pools"
+[ "$(grep -c ^set "$LOG")" -gt "$BAD" ] || { [ -n "$STALE" ] || rm "$f"; exit 0; }
+sort -u "$LOG.pools" | while read -r p; do echo "    pool_guid: $(g "$p")"; done | sort >"$f"
+"#;
+        let fakes = [
+            ("zpool", zpool),
+            ("fsync", "#!/bin/sh\necho \"fsync $(for f; do echo \"${f##*/}\"; done | xargs)\" >>\"$LOG\"\n"),
+            ("zdb", "#!/bin/sh\n[ \"$1 $2\" = '-C -U' ] && [ -z \"$NO_ZDB\" ] && cat \"$3\"\n"),
+        ];
+        for (name, text) in fakes {
+            std::fs::write(bin.join(name), text).unwrap();
+            crate::testutil::executable(bin.join(name));
+        }
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let (cache, log) = (t.join("etc/zfs/zpool.cache"), root.join("log"));
+        let run = |bad: u32, more: &[(&str, &str)]| {
+            for f in ["log", "log.pools"] {
+                let _ = std::fs::remove_file(root.join(f));
+            }
+            let mut c = std::process::Command::new("sh");
+            c.arg("-c").arg(script.replace("/mnt/bko-target", &t.display().to_string()));
+            c.env("PATH", &path).env("LOG", &log).env("BAD", bad.to_string()).envs(more.iter().copied());
+            let o = c.output().unwrap();
+            let said = String::from_utf8_lossy(&o.stderr).to_string();
+            (o.status.success(), said, std::fs::read_to_string(&log).unwrap_or_default())
+        };
+        let new = || {
+            let _ = std::fs::remove_dir_all(&t);
+            for d in ["etc/zfs", "boot/zfs"] {
+                std::fs::create_dir_all(t.join(d)).unwrap();
+                std::fs::write(t.join(d).join("zpool.cache"), "    pool_guid: 1\n").unwrap();
+            }
+        };
+        let both = "    pool_guid: 11\n    pool_guid: 22\n";
+        let holds = |what: &str| {
+            for f in [&cache, &t.join("boot/zfs/zpool.cache")] {
+                assert_eq!(std::fs::read_to_string(f).unwrap(), both, "{what}: {}", f.display());
+            }
+        };
+
+        // As it should go; and run again.
+        new();
+        for _ in 0..2 {
+            assert_eq!(run(0, &[]), (true, String::new(), "fsync zpool.cache zfs\nset zroot\nset data\n".into()));
+            holds("good");
+        }
+        // Deleted once: set again, for either pool.
+        new();
+        assert_eq!(run(1, &[]), (true, String::new(), "fsync zpool.cache zfs\nset zroot\nfsync zpool.cache zfs\nset zroot\nset data\n".into()));
+        holds("deleted once");
+        // Each time: it fails, says what to do, and leaves an empty file, so that it
+        // isn't passed over the next time.
+        for more in [&[][..], &[("STALE", "1")][..], &[("NO_ZDB", "1")][..]] {
+            new();
+            let (ok, said, sets) = run(99, more);
+            assert!(!ok && sets.matches("set zroot").count() == 2 && !sets.contains("set data"), "{more:?}: {sets}");
+            for x in ["ZFS didn't write ", "/etc/zfs/zpool.cache, though zpool set reported no error", "at its start: zroot data. Run this step again.", "mount -u / && zpool import -f POOL"] {
+                assert!(said.contains(x), "{more:?}: {x:?}: {said}");
+            }
+            assert!(cache.exists(), "{more:?}");
+            assert!(run(0, &[]).0, "{more:?}");
+            holds("run again");
+        }
+        // No zdb that can read it: a file that isn't empty will do.
+        new();
+        assert!(run(0, &[("NO_ZDB", "1")]).0);
+        holds("no zdb");
     }
 
     #[test]

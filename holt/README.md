@@ -1065,6 +1065,13 @@ isn't the booted one (`pkg update` or `beadm activate`, not rebooted yet),
 format makes the booted one the bootfs, and the boot stage the other again
 once it has seen its files there.
 
+On FreeBSD and MidnightBSD, `load` writes the restored system's `zpool.cache`
+anew, and then checks that it names each new pool, as a start needs it for a
+pool that `/` isn't on: FreeBSD can delete that file on a UFS and report no
+error.  If it isn't there it tries once more, and then fails (exit 1) and says
+what to do.  If the backup didn't have the file, though the source did, `load`
+warns.
+
 On FreeBSD and MidnightBSD, a backup of the running system has the ZFS
 datasets that are mounted, and `load` mounts each where the source had it:
 one with mountpoint=legacy that fstab mounts, a jail's, one mounted by hand

@@ -34,7 +34,8 @@ use std::path::{Path, PathBuf};
 /// 255 bytes, four times that with every byte escaped).
 const VALUE_MAX: usize = 1024;
 
-/// The most layers looked under for a LUKS container.
+/// The most layers looked under for a LUKS container (damaged links could
+/// go round for ever).
 const LAYERS_MAX: usize = 16;
 
 /// The text of the file REL under ROOT, trimmed; None when it is empty or
@@ -109,46 +110,68 @@ pub fn lsblk_type(t: &str) -> String {
 /// The device the file system of UUID is on, under ROOT: its kernel name
 /// (`sdb1`), through `/dev/disk/by-uuid`.
 fn device_name(root: &Path, uuid: &str) -> Option<String> {
+    // Not a UUID; some of these would lead out of that folder.
     if uuid.is_empty() || uuid.contains('/') || uuid.starts_with('.') {
         return None;
     }
-    let link = root.join("dev/disk/by-uuid").join(uuid);
-    let dev = std::fs::canonicalize(link).ok()?;
-    dev.file_name()?.to_str().map(str::to_string)
+    let device = std::fs::canonicalize(root.join("dev/disk/by-uuid").join(uuid)).ok()?;
+    Some(device.file_name()?.to_str()?.to_string())
+}
+
+/// The sysfs folder of the disk that NAME (a kernel name) is a partition
+/// of, under ROOT: the parent of the partition's own.  None when NAME is
+/// no partition.
+fn disk_folder(root: &Path, name: &str) -> Option<PathBuf> {
+    let class = root.join("sys/class/block").join(name);
+    if !class.join("partition").is_file() {
+        return None;
+    }
+    let folder = std::fs::canonicalize(class).ok()?;
+    Some(folder.parent()?.to_path_buf())
+}
+
+/// The kernel names of what NAME is directly on, under ROOT: what a
+/// mapping or md array is made of, in the order of their names, then a
+/// partition's disk.
+fn directly_under(root: &Path, name: &str) -> Vec<String> {
+    // autorewritten
+    let slaves = root.join("sys/class/block").join(name).join("slaves");
+    let mut names: Vec<String> = std::fs::read_dir(slaves)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    let disk = disk_folder(root, name);
+    names.extend(disk.and_then(|d| Some(d.file_name()?.to_str()?.to_string())));
+    names
+}
+
+/// The UUID of the LUKS container that NAME itself is the unlocked mapping
+/// of, under ROOT, from its device-mapper UUID: `CRYPT-LUKS1-HEX-...`,
+/// `CRYPT-LUKS2-HEX-...`, or `CRYPT-LUKS2-OPAL-HEX-...` when the disk
+/// encrypts itself.
+fn luks_of_mapping(root: &Path, name: &str) -> Option<String> {
+    let dm = read(root, &format!("sys/class/block/{name}/dm/uuid"))?;
+    let hex = dm
+        .strip_prefix("CRYPT-LUKS")?
+        .split('-')
+        .find(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    bko_holt::report::luks_uuid_from_dm(hex)
 }
 
 /// The UUID of the LUKS container NAME (a kernel name) is in, under ROOT:
-/// NAME itself and every layer down to the disk looked at (what a mapping
-/// or md array is on, a partition's disk), DEPTH layers so far.  Of one
-/// container in another, the one next to the disk: it is unlocked first.
+/// NAME itself and every layer down to the disk looked at, DEPTH layers so
+/// far.  Of one container in another, the one next to the disk: it is
+/// unlocked first.
 fn luks_under(root: &Path, name: &str, depth: usize) -> Option<String> {
     if depth > LAYERS_MAX {
         return None;
     }
-    let class = root.join("sys/class/block").join(name);
-    let mut under: Vec<String> = std::fs::read_dir(class.join("slaves"))
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .collect();
-    under.sort();
-    // A partition's disk is its sysfs folder's parent.
-    if class.join("partition").is_file() {
-        let at = std::fs::canonicalize(&class).ok();
-        under.extend(at.and_then(|p| Some(p.parent()?.file_name()?.to_str()?.to_string())));
-    }
-    under
+    directly_under(root, name)
         .iter()
-        .find_map(|n| luks_under(root, n, depth + 1))
-        .or_else(|| {
-            // `CRYPT-LUKS2-HEX-NAME`, `CRYPT-LUKS2-OPAL-HEX-NAME`.
-            let uuid = read(root, &format!("sys/class/block/{name}/dm/uuid"))?;
-            let hex = uuid
-                .strip_prefix("CRYPT-LUKS")?
-                .split('-')
-                .find(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))?;
-            bko_holt::report::luks_uuid_from_dm(hex)
-        })
+        .find_map(|below| luks_under(root, below, depth + 1))
+        .or_else(|| luks_of_mapping(root, name))
 }
 
 /// The facts of the drive with the file system of UUID, under ROOT (`/`

@@ -7555,3 +7555,6 @@ mod sftp;
 
 // The app under --ui=pipe, against the scripted Ui: tests/pipe.rs.
 mod pipe;
+
+// The bug report's screens, files and secrets: tests/bug_report.rs.
+mod bug_report;

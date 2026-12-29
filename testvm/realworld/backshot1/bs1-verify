@@ -134,8 +134,8 @@
 # again, to that.
 #
 # On every system it compares the restored system's own dump with the
-# source's, field by field (bs1-layout, by HoltTest1's judge.py): for now a
-# note, which stops nothing (LAYOUT, below).
+# source's, field by field (bs1-layout, by HoltTest1's judge.py; LAYOUT,
+# below).
 #
 # On every Linux system with btrfs it compares the subvolumes, nested ones
 # too, by path and read-only flag, with those phase 1 recorded
@@ -165,13 +165,14 @@
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
 # The layout comparison (README.md, "After the first boot: the layout
-# comparison"): the restored system's dump against the source's.  note: what
-# it finds is printed and kept, and stops nothing, nor does it if it can't be
-# made.  check: either one is a FAIL.  Its runs on real machines so far are in
-# the README.
-# DECISION(bs1-strict-layout): note until one clean btrfs run and one clean
-# ZFS or FreeBSD run, then check.  Alternative: check now.  User, 2026-12-27.
-LAYOUT=note
+# comparison"): the restored system's dump against the source's.  check: a
+# difference, or that it can't be made, is a FAIL; the checks after it still
+# run.  note: either one is printed and kept, and stops nothing.  Its runs on
+# real machines are in the README.
+# DECISION(bs1-strict-layout): check, since 2026-12-28, once btrfs (Parrot 7.5)
+# and FreeBSD (MidnightBSD 4.1 on UFS) had a clean run each.  Alternative: note,
+# as before.  User, 2026-12-27.
+LAYOUT=check
 
 FREEBSD=
 [[ $OSTYPE != freebsd* ]] || FREEBSD=1

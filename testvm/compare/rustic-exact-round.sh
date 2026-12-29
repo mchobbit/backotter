@@ -35,7 +35,7 @@
 #      target/ and .git; the log says each HEAD and whether it is clean), go to
 #      ~/backotter-work/RUN/src; a copy is pointed at the local rustic_core by
 #      stick/prep-rustic-src.sh (as the SRC= builds are), and rustic's
-#      build-backotter.sh builds the Linux rustic-bko (rustup's 1.94.1 in
+#      build-backotter.sh builds the Linux rustic-bko (rustup's 1.95.0 in
 #      ~/.cargo/bin, release, x86_64-unknown-linux-musl).  Then cargo test -p
 #      rustic_core as the user, the restore unit and integration tests as root
 #      (sudo -n) with TMPDIR on a tmpfs and on a loop btrfs, and exact-rt.sh
@@ -135,7 +135,7 @@
 #                    never got room, 2N hours after it started): the watchdog
 #   -h, --help       this text
 #
-# Environment: BKO_GIT (~/git), BKO_RUST_TOOLCHAIN (1.94.1), HOT_MAX (each
+# Environment: BKO_GIT (~/git), BKO_RUST_TOOLCHAIN (1.95.0), HOT_MAX (each
 # host's hot_max in testvm/hosts.json, 95 on Chopin and Cinqcent: heavy
 # work on a host with one waits while sensors' Tctl is over it, checked
 # before each job there and on the Mac before it starts one; HOT_MAX set
@@ -208,7 +208,7 @@ CORE_MSG1="backotter: restore --delete leaves a case variant of a planned entry;
 CORE_MSG2="backotter: $CORE_VER; BACKOTTER.md on restore --delete's case variants, a kept group's later names and a planned file gone"
 RUSTIC_MSG_PREFIX="backotter: Cargo.lock takes rustic_core"
 COAUTHOR="Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
-TC=${BKO_RUST_TOOLCHAIN:-1.94.1}
+TC=${BKO_RUST_TOOLCHAIN:-1.95.0}
 SCRATCH=/private/tmp/claude-501/-Users-mchobbit-git-backotter/b1242dfa-05e2-431d-8d8b-21ef05e69ab2/scratchpad
 RX_LINUX_BIN=${RX_LINUX_BIN:-$SCRATCH/rx-linux/bin}
 RX_BSD_BIN=${RX_BSD_BIN:-$SCRATCH/rx-bsd/bin}

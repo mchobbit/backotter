@@ -30,7 +30,18 @@ pub enum Scheduler {
 /// and the `post`s owed then run, a lock still held by its holder), the
 /// SIGKILL to what is left once it ends, or `STOP_S` seconds after the
 /// SIGTERM (`stop_timeout_s`: room for every `post`).
+///
+/// EXE is started through env: `SELinux` labels a file in /usr/local/lib
+/// as a library (`lib_t`), and a unit that starts one directly stays in
+/// systemd's own domain (`init_t`), which may not use the disks or the
+/// backup drive.  env has a program's label.  It replaces itself with EXE,
+/// so the main process is bko-backup, as `KillMode=mixed` needs.  Without
+/// `SyslogIdentifier` the journal would name the lines `env`.
 pub fn service_unit(exe: &str, stop_s: u64) -> String {
+    // DECISION(unit-through-env): the unit starts bko-backup through /usr/bin/env, on every
+    // system and from both folders, and sets no SELinux label or rule.
+    // Alternative: a label with a policy rule, or another folder for the tarball's bundle.
+    // Default, not asked.
     format!(
         "\
 # Written by bko-backup setup; setup writes it again (docs/design/bko-backup.md).
@@ -41,7 +52,10 @@ After=network-online.target local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart={exe} run
+# Through env: started straight from /usr/local/lib, SELinux would keep the run
+# in systemd's own domain (init_t) and refuse it the disks and the backup drive.
+ExecStart=/usr/bin/env {exe} run
+SyslogIdentifier=bko-backup
 Nice=10
 IOSchedulingClass=idle
 SuccessExitStatus=4
@@ -184,8 +198,9 @@ mod tests {
     #[test]
     fn units() {
         let s = service_unit("/usr/local/sbin/bko-backup", 700);
-        assert!(s.contains("ExecStart=/usr/local/sbin/bko-backup run\n"));
         for want in [
+            "\nExecStart=/usr/bin/env /usr/local/sbin/bko-backup run\n",
+            "\nSyslogIdentifier=bko-backup\n",
             "Type=oneshot",
             "Nice=10",
             "IOSchedulingClass=idle",
@@ -196,6 +211,11 @@ mod tests {
         ] {
             assert!(s.contains(want), "{want}");
         }
+        let starts = |s: &str| s.lines().filter(|l| l.starts_with("ExecStart=")).count();
+        assert_eq!(starts(&s), 1);
+        let p = service_unit("/usr/libexec/backotter/bko-backup", 90);
+        assert!(p.contains("\nExecStart=/usr/bin/env /usr/libexec/backotter/bko-backup run\n"));
+        assert_eq!(starts(&p), 1);
         let hook = |pre: bool, post: bool, t: u64| crate::config::Hook {
             name: "h".into(),
             pre: pre.then(|| vec!["/bin/true".to_string()]),

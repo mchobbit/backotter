@@ -78,7 +78,7 @@ targets=$(grep -rq "$ROOT_ONLY" "$holt/src" && echo lib
 if [[ -n $list ]]; then echo "$targets"; exit 0; fi
 [[ -n $targets ]] || die 2 "no test in $holt is ignored as \"root only: ...\""
 
-tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}        # gate:holt's
+tc=${HOLT_RUST_TOOLCHAIN:-1.95.0}        # gate:holt's
 cargo=${CARGO:-$HOME/.cargo/bin/cargo}
 unset RUSTUP_TOOLCHAIN RUSTC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS CARGO_ENCODED_RUSTFLAGS \
     CARGO_BUILD_RUSTC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER

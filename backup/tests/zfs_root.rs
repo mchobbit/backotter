@@ -495,7 +495,7 @@ mod linux {
         let o = Options {
             tree: PathBuf::from("/run/bko-backup/tree"),
             hint_dir: PathBuf::from("/run/bko-backup/hint"),
-            holt: PathBuf::from("/nonexistent/bko-holt"),
+            holt: "/nonexistent/bko-holt".into(),
         };
         let mut lines = Vec::new();
         let mut t = Tree::build(&tree_plan, &o, &mut |l| lines.push(l.to_string())).unwrap();

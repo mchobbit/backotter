@@ -123,7 +123,10 @@ pub fn openindiana_release(text: &str) -> Option<OsRelease> {
 /// (`ID=ubuntu`, `VERSION_ID="26.04"`, only `PRETTY_NAME` names it), so the
 /// Ubuntu 26.04 row takes it with no row of its own; its test is the
 /// guest `linuxlite82` (testvm/make-linuxlite.sh; `HoltTest1` by hand, in
-/// no family yet) and its scenario `scenarios/linuxlite.rs`.  Arch
+/// no family yet) and its scenario `scenarios/linuxlite.rs`.  Voyager
+/// 26.04.1 and 13.7 say they are Ubuntu 26.04 and Debian 13 (only
+/// `PRETTY_NAME` names them), so those two rows take them, with no
+/// whole-machine test of their own (docs/design/voyager.md).  Arch
 /// and Artix have mkinitcpio and grub-mkconfig, Alpine mkinitfs and
 /// grub-mkconfig, Fedora dracut and grub2-mkconfig; `AerynOS`'s initramfs
 /// comes prebuilt with its kernel, and systemd-boot boots it.  Chimera
@@ -221,6 +224,8 @@ pub const SUPPORTED: &[(&str, &str, &str)] = &[
     // Debian 13's verbatim (only the package vos, /etc/vos and /system tell
     // it apart), its GRUB in EFI/Vitruvian (docs/design/vitruvian.md; its
     // scenario is `scenarios/vitruvian.rs`).
+    // Voyager 13.7's too, by its os-release: Debian 13's but for PRETTY_NAME
+    // and the live image's two lines; not tested (docs/design/voyager.md).
     ("debian", "13", "Debian 13"),
     ("linuxmint", "22", "Linux Mint 22"),
     // Linux Mint 27 "Adrien" (Ubuntu 26.04 resolute underneath,
@@ -1075,6 +1080,67 @@ pub(crate) mod tests {
             e.starts_with("this is Linux Lite 8.2 (ID=ubuntu, VERSION_ID=22.04)"),
             "{e}"
         );
+    }
+
+    /// Voyager 26.04.1's /usr/lib/os-release (/etc/os-release links to it),
+    /// from the vendor ISO's casper/filesystem.squashfs (the flatpak
+    /// edition).
+    const VOYAGER2604: &str = "PRETTY_NAME=\"Voyager 26.04.1 LTS\"\nNAME=\"Ubuntu\"\nVERSION_ID=\"26.04\"\nVERSION=\"26.04 (Resolute Raccoon)\"\nVERSION_CODENAME=resolute\nID=ubuntu\nID_LIKE=debian\nHOME_URL=\"https://www.ubuntu.com/\"\nSUPPORT_URL=\"https://help.ubuntu.com/\"\nBUG_REPORT_URL=\"https://bugs.launchpad.net/ubuntu/\"\nPRIVACY_POLICY_URL=\"https://www.ubuntu.com/legal/terms-and-policies/privacy-policy\"\nUBUNTU_CODENAME=resolute\nLOGO=ubuntu-logo\n";
+
+    /// Voyager 13.7's /etc/os-release (a regular file; /usr/lib/os-release
+    /// is the same without the last two lines), from the vendor ISO's
+    /// live/filesystem.squashfs.
+    const VOYAGER13: &str = "PRETTY_NAME=\"Voyager 13.7 debian\"\nNAME=\"Debian GNU/Linux\"\nVERSION_ID=\"13\"\nVERSION=\"13 (trixie)\"\nVERSION_CODENAME=trixie\nDEBIAN_VERSION_FULL=13.7\nID=debian\nHOME_URL=\"https://www.debian.org/\"\nSUPPORT_URL=\"https://www.debian.org/support\"\nBUG_REPORT_URL=\"https://bugs.debian.org/\"\nIMAGE_ID=live\nBUILD_ID=20260516T094204Z\n";
+
+    /// Voyager 26.04.1 and 13.7 are taken by the Ubuntu 26.04 and Debian 13
+    /// rows (no row of their own); not at a major that has no row.
+    #[test]
+    fn voyager() {
+        for (text, id, ver, pretty, major, row, other) in [
+            (
+                VOYAGER2604,
+                "ubuntu",
+                "26.04",
+                "Voyager 26.04.1 LTS",
+                "26",
+                "Ubuntu 26.04",
+                "22.04",
+            ),
+            (
+                VOYAGER13,
+                "debian",
+                "13",
+                "Voyager 13.7 debian",
+                "13",
+                "Debian 13",
+                "11",
+            ),
+        ] {
+            let o = parse(text);
+            assert_eq!(o.get("ID"), Some(id));
+            assert_eq!(o.get("VERSION_ID"), Some(ver));
+            assert_eq!(o.get("PRETTY_NAME"), Some(pretty));
+            assert!(check_supported(Some(&o)).is_ok(), "{pretty}");
+            assert_eq!(
+                SUPPORTED
+                    .iter()
+                    .filter(|(i, v, _)| *i == id && *v == major)
+                    .map(|r| r.2)
+                    .collect::<Vec<_>>(),
+                [row]
+            );
+            // VERSION_ID's line only: PRETTY_NAME has the number too.
+            let old = text.replace(
+                &format!("VERSION_ID=\"{ver}\"\n"),
+                &format!("VERSION_ID=\"{other}\"\n"),
+            );
+            let e = check_supported(Some(&parse(&old))).unwrap_err();
+            assert!(
+                e.starts_with(&format!("this is {pretty} (ID={id}, VERSION_ID={other})")),
+                "{e}"
+            );
+        }
+        assert!(!supported_names().contains("Voyager"));
     }
 
     /// The installed forky system's /etc/os-release (base-files, Debian

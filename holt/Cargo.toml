@@ -2,14 +2,15 @@
 name = "bko-holt"
 version = "0.2.6"
 edition = "2024"
-rust-version = "1.85"
+# DECISION(rust-floor): 1.95, for every program here. Alternative: 1.85, Debian 13's own Rust. User, 2026-12-28.
+rust-version = "1.95"
 # `cargo run` without --bin: bko-holt, as before there were two.
 default-run = "bko-holt"
 description = "Record a Linux system's disk layout and boot setup as JSON, and rebuild disks from it"
 license = "GPL-3.0-or-later"
 publish = false
 
-# No dependencies on purpose: it builds offline with Debian's own cargo, and
+# No dependencies on purpose: it builds offline with cargo alone, and
 # every on-disk format it reads is parsed (and unit-tested) here.
 [dependencies]
 
@@ -50,6 +51,13 @@ must_use_candidate = "allow"
 module_name_repetitions = "allow"
 # On-disk field names (s_blocks, s_block) mirror the formats.
 similar_names = "allow"
+# These ask for what the floor has only had since it went from 1.85 to 1.95: let chains for
+# nested ifs, is_multiple_of() for `n % 512 == 0`, Duration::from_mins() for `from_secs(600)`,
+# and OsStr's display() for a path's `{:?}`.  The older forms are fine here.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
+duration_suboptimal_units = "allow"
+unnecessary_debug_formatting = "allow"
 # Each unsafe block a SAFETY comment, one unsafe operation per block.
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"

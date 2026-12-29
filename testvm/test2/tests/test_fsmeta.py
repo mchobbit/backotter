@@ -1,10 +1,14 @@
 """testvm/compare/fsmeta.py's inode-flags judgement (2026-11-18): an m (FS_NOCOMP_FL) a restore
 gains alone on Btrfs is Btrfs's own and left out; an m lost, any other flag, or an m on another
-file system still differs."""
+file system still differs.  And (script audit, stic-loop-8) a project ID gained, and an extended
+attribute that can't be read."""
 
+import errno
 import importlib.util
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 FSMETA = os.path.join(os.path.dirname(os.path.dirname(TESTS)), "compare", "fsmeta.py")
@@ -92,6 +96,122 @@ class NocompGained(unittest.TestCase):
         after = {"t/f": entry("file", M, btrfs=True), "t/g": dict(entry("file", M, btrfs=True), mode=0o600)}
         self.assertEqual(fsmeta.differences(before, after), {"mode": ["t/g"]})
         self.assertEqual(fsmeta.nocomp_gained(before, after), ["t/f", "t/g"])
+
+
+def recorded(attrs, errors=(), listing=None, fstype=None):
+    """fsmeta.record()'s entry of a file with the attributes ATTRS ({name: bytes}), reading those
+    in ERRORS ({name: errno}) failing; LISTING: the names of each listing in turn, or an errno; on
+    FSTYPE.  What only Linux has is a stand-in (macOS's statfs is bigger than statfs_type()'s buffer)."""
+    listing = list(listing or [])
+
+    def listxattr(path, follow_symlinks=True):
+        names = (listing.pop(0) if len(listing) > 1 else listing[0]) if listing else list(attrs)
+        if isinstance(names, int):
+            raise OSError(names, os.strerror(names))
+        return names
+
+    def getxattr(path, name, follow_symlinks=True):
+        if name in dict(errors) or name not in attrs:
+            e = dict(errors).get(name, errno.ENODATA)
+            raise OSError(e, os.strerror(e))
+        return attrs[name]
+
+    with tempfile.TemporaryDirectory() as d:
+        with open(os.path.join(d, "f"), "w") as f:
+            f.write("x")
+        os.utime(os.path.join(d, "f"), ns=(1, 1))
+        dev = os.stat(d).st_dev
+        with mock.patch.object(fsmeta.os, "listxattr", listxattr, create=True), \
+                mock.patch.object(fsmeta.os, "getxattr", getxattr, create=True), \
+                mock.patch.object(fsmeta, "statfs_type", lambda p: None), \
+                mock.patch.object(fsmeta, "devices", lambda *t: {dev} if fstype in t else set()):
+            return fsmeta.record(d)["f"]
+
+
+def differ(b, a):
+    return fsmeta.differences({"f": b}, {"f": a})
+
+
+class ProjectId(unittest.TestCase):
+    def judged(self, b, a):
+        before, after = entry(), entry()
+        for e, projid in ((before, b), (after, a)):
+            e["projid"] = projid
+            if projid == "absent":
+                del e["projid"]
+        return differ(before, after)
+
+    def test_gained_differs(self):
+        self.assertEqual(self.judged(0, 42), {"project ID": ["f"]})
+
+    def test_lost_or_changed_differs(self):
+        for b, a in ((42, 0), (42, None), (42, 43)):
+            self.assertEqual(self.judged(b, a), {"project ID": ["f"]}, (b, a))
+
+    def test_0_and_none_are_the_same(self):
+        for b, a in ((0, 0), (0, None), (None, 0), (None, None), (42, 42)):
+            self.assertEqual(self.judged(b, a), {}, (b, a))
+
+    def test_source_unknown_is_not_compared(self):
+        # The source's file system has no project IDs, or its record is from before they were kept.
+        for b in (None, "absent"):
+            self.assertEqual(self.judged(b, 42), {}, b)
+
+    def test_gained_on_bcachefs(self):
+        # Its ID is the xattr's, whatever the ioctl says; one of 0 is none.
+        name = "bcachefs_effective.project"
+        none, zero, five = (recorded(x, fstype="bcachefs") for x in ({}, {name: b"0"}, {name: b"5"}))
+        self.assertEqual((none["projid"], zero["projid"], five["projid"]), (0, 0, 5))
+        self.assertEqual(differ(none, zero), {})
+        for b in (none, zero):
+            self.assertEqual(differ(b, five), {"other-xattr": ["f"], "project ID": ["f"]})
+
+
+class UnreadableXattrs(unittest.TestCase):
+    ATTRS = {"security.selinux": b"label", "system.posix_acl_access": b"acl", "user.a": b"1"}
+
+    def test_the_others_are_kept(self):
+        e = recorded(self.ATTRS, {"system.posix_acl_access": errno.EIO})
+        self.assertEqual(e["xattrs"], {"security.selinux": b"label".hex(), "user.a": b"1".hex(),
+                                       "system.posix_acl_access": fsmeta.UNREADABLE + b"EIO".hex()})
+
+    def test_another_attribute_lost_beside_is_seen(self):
+        # Unreadable at the source, the restore losing the label: both, not just the ACL.
+        b = recorded(self.ATTRS, {"system.posix_acl_access": errno.EIO})
+        a = recorded({k: v for k, v in self.ATTRS.items() if k != "security.selinux"})
+        self.assertEqual(differ(b, a), {"selinux": ["f"], "acl": ["f"]})
+
+    def test_unreadable_on_one_side_differs(self):
+        good, bad = recorded(self.ATTRS), recorded(self.ATTRS, {"user.a": errno.EIO})
+        self.assertEqual(differ(good, bad), {"user-xattr": ["f"]})
+        self.assertEqual(differ(bad, good), {"user-xattr": ["f"]})
+
+    def test_unreadable_against_none_differs(self):
+        self.assertEqual(differ(recorded({"user.a": b"1"}, {"user.a": errno.EIO}), recorded({})), {"user-xattr": ["f"]})
+
+    def test_the_same_error_on_both_sides_differs(self):
+        # Two errors don't show that the values agree.
+        bad = recorded(self.ATTRS, {"user.a": errno.EIO})
+        self.assertEqual(differ(bad, bad), {"user-xattr": ["f"]})
+
+    def test_gone_since_the_listing_is_none(self):
+        e = recorded({"user.a": b"1"}, listing=[["user.a", "user.gone"], ["user.a"]])
+        self.assertEqual(e["xattrs"], {"user.a": b"1".hex()})
+
+    def test_no_value_but_still_listed_is_unreadable(self):
+        e = recorded({"user.a": b"1"}, listing=[["trusted.x", "user.a"]])
+        self.assertEqual(e["xattrs"], {"user.a": b"1".hex(), "trusted.x": fsmeta.UNREADABLE + b"ENODATA".hex()})
+
+    def test_a_list_that_fails(self):
+        self.assertEqual(recorded({}, listing=[errno.ENOTSUP])["xattrs"], {})      # a file system without any
+        bad = recorded({}, listing=[errno.E2BIG])
+        self.assertEqual(bad["xattrs"], {"(list)": fsmeta.UNREADABLE + b"E2BIG".hex()})
+        self.assertEqual(differ(bad, bad), {"other-xattr": ["f"]})
+
+    def test_an_older_record_still_compares(self):
+        # One from before, of a file whose attributes all read: nothing new.
+        old = dict(recorded(self.ATTRS), xattrs={k: v.hex() for k, v in self.ATTRS.items()})
+        self.assertEqual(differ(old, recorded(self.ATTRS)), {})
 
 
 if __name__ == "__main__":

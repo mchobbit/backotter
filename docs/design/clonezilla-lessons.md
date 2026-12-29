@@ -148,6 +148,9 @@ CL8 first.
     makes nothing on; for these too where the container's place can't be
     read.  Since 2026-12-25 (the user) also for one on an LV, or in LUKS whose
     header the dump kept, though an earlier restore's looks the same there.
+    Since 2026-12-28 (the user) also for one in LUKS on an LV, a closed LUKS
+    container or md member on an LV, a btrfs subvolume that was mounted
+    nowhere (not a snapshot), and an md array with a partition that was.
     Since 2026-12-24
     so is one that another mount hid, and on KDE Linux, Tiny Hat and Ubuntu
     Core a partition of the user's own on the system's disk, of any type,

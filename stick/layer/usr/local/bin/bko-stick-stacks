@@ -39,7 +39,8 @@ for bash's `read`.
       (containers made anew), and each kept LUKS2 header's TPM2, FIDO2,
       PKCS#11 or clevis token (sealed to the old machine, or to a key it may
       not have):  CONTAINER KIND KEPT.  A kept header whose metadata the
-      dump couldn't read has its tokens read from its file in HDRDIR.
+      dump couldn't read has its tokens read from its file in HDRDIR.  Not
+      those on a disk that PLAN gives no target: it is left as it is.
   bko-stick-stacks esp-unmounted PLAN TARGET
       Each directory load's text plan installs a boot loader on as the ESP
       with no vfat mounted there under TARGET (esp_unmounted): none is fine.
@@ -79,6 +80,10 @@ for bash's `read`.
                   loader's after all of load's)
       or, when none is to be made,
         none WHY  WHY: "load" when load's plan makes it
+  bko-stick-stacks on-disks LAYOUT "DISK..." NAME...
+      Each NAME, as --accept-empty and --accept-luks-defaults take one (sda3,
+      VG/LV, a container by the name it was opened under), that is on one of
+      the layout's DISKs.
   bko-stick-stacks needs-keys LAYOUT
       Exit 0 when the layout holds a LUKS container or an encrypted ZFS
       dataset (load may need keys), 1 otherwise.
@@ -302,8 +307,9 @@ def content_uuids(d):
 
 def disks_under(d, name):
     """The names of the disks the layout's device NAME is on, through LUKS,
-    LVM and md."""
+    LVM and md (or a partition of an array)."""
     above = {x.get("name"): x for sect in ("md_arrays", "dm_devices") for x in storage(d).get(sect) or []}
+    above.update({p.get("name"): {"slaves": [x.get("name")]} for x in storage(d).get("md_arrays") or [] for p in x.get("partitions") or []})
     devs, out, seen, todo = devices(d), set(), set(), [name]
     while todo:
         n = todo.pop()
@@ -316,6 +322,24 @@ def disks_under(d, name):
             x = above[n]
             todo += list(x.get("slaves") or []) + [m.get("device") for m in (x.get("md") or {}).get("members") or []]
     return out
+
+
+def on_disks(layout_path, disks, *names):
+    d, disks = load(layout_path), set(disks.split())
+    st = storage(d)
+    for name in names:
+        on = {name}
+        for x in st.get("dm_devices") or []:
+            dm = x.get("dm") or {}
+            if name in (dm.get("dm_name"), f"{dm.get('vg')}/{dm.get('lv')}"):
+                on.add(x.get("name"))
+        # An LV that wasn't active has no device: its group's.
+        for vg in (st.get("lvm") or {}).get("volume_groups") or []:
+            if name in [f"{vg.get('name')}/{lv.get('name')}" for lv in vg.get("logical_volumes") or []]:
+                on.update(pv.get("device") for pv in vg.get("physical_volumes") or [])
+        if disks & set().union(*(disks_under(d, n) for n in on)):
+            print(name)
+    return 0
 
 
 def leaf_device(d, path):
@@ -1073,9 +1097,29 @@ def header_tokens(path):
     return [t for t in max(whole, key=lambda c: c[1])[2] if isinstance(t, dict)]
 
 
+def without_target(p, d):
+    """The devices of the layout D that are on a disk with no target in the
+    plan P (one left out), stacked ones and their partitions too: the restore
+    doesn't touch them."""
+    disks = {(x.get("source") or {}).get("name") for x in p.get("disks") or [] if not x.get("target")}
+    out = {n for n, (k, _) in devices(d).items() if k.get("name") in disks}
+    stacked = [x for sect in ("md_arrays", "dm_devices") for x in storage(d).get(sect) or []]
+    more = True
+    while more:
+        more = False
+        for x in stacked:
+            on = [m.get("device") for m in (x.get("md") or {}).get("members") or []] + (x.get("slaves") or [])
+            if x.get("name") not in out and any(n in out for n in on):
+                # load refuses to leave out half of what is on several disks.
+                out.update(y.get("name") for y in [x] + (x.get("partitions") or []))
+                more = True
+    return out
+
+
 def tokens(plan_path, layout_path, hdrdir=None):
     p = load(plan_path)
     d = load(layout_path)
+    untouched = without_target(p, d)
     seen = set()
     for t in p.get("tokens") or []:
         key = (str(t.get("container")), str(t.get("kind")))
@@ -1093,6 +1137,8 @@ def tokens(plan_path, layout_path, hdrdir=None):
                 crypt_names[s] = (x.get("dm") or {}).get("dm_name") or x.get("name")
     for h in kept_headers(d):
         dev = h.get("device")
+        if dev in untouched:
+            continue
         k, part = devs.get(dev, (None, None))
         c = ((part or k) or {}).get("content") or {}
         toks = c.get("tokens") or []
@@ -1112,7 +1158,7 @@ def tokens(plan_path, layout_path, hdrdir=None):
     kept = {h.get("device") for h in kept_headers(d)}
     for dev, (k, part) in sorted(devices(d).items(), key=lambda x: str(x[0])):
         c = ((part if part is not None else k) or {}).get("content") or {}
-        if c.get("type") != "crypto_LUKS" or str(c.get("version")) != "1" or dev in kept:
+        if c.get("type") != "crypto_LUKS" or str(c.get("version")) != "1" or dev in kept or dev in untouched:
             continue
         try:
             n = int(c.get("keyslots_active") or 0)
@@ -1163,6 +1209,8 @@ def main(argv):
             return esp_installs(*args)
         if cmd == "esp-entries" and len(args) in (5, 7):
             return esp_entries(*args)
+        if cmd == "on-disks" and len(args) >= 2:
+            return on_disks(*args)
         if cmd == "needs-keys" and len(args) == 1:
             return needs_keys(*args)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:

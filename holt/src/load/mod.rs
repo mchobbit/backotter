@@ -99,6 +99,7 @@ pub(crate) mod vgname;
 pub mod writetable;
 pub mod zfs_be;
 pub mod zfsbootmenu;
+pub mod zfslost;
 pub mod zfsmount;
 pub mod zimaos;
 
@@ -545,7 +546,15 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     load can't make (UFS) is left empty, on any target.  Or
                     the seed device a btrfs is built on: it comes back empty,
                     and all the files go to the btrfs's own device.  Or
-                    a device of an exported ZFS pool with an
+                    a ZFS pool (rpool), one of its devices, or a volume or
+                    dataset of it with all below it (rpool/data), which no
+                    backup has, as a volume is no file, or the dataset was
+                    mounted nowhere or hidden by another mount: the pool is
+                    made anew with those empty.  Or a partition, array or
+                    container, mounted nowhere, whose content bko-holt knows
+                    by its name alone (BitLocker, ReiserFS), or that it
+                    doesn't make (NTFS, exFAT): erased, and
+                    nothing is made there.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
                     erased with the rest, rather than being a problem.  Or a
@@ -944,7 +953,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 };
                 if !ok {
                     return Err(format!(
-                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a target (/dev/vdb), as the plan names it"
+                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3), a ZFS pool or dataset, or a target (/dev/vdb), as the plan names it"
                     ));
                 }
                 if !o.accept_empty.contains(&v) {
@@ -1381,22 +1390,29 @@ fn run_raw(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String)
 
 /// The source-to-target disk pairs `plan` makes of `LAYOUT_TEXT` here, with
 /// OPTS's --map or else by WWID or serial (report-bug gives them as --map to
-/// a run on the redacted layout, whose serials match no disk).
-pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> Vec<(String, String)> {
+/// a run on the redacted layout, whose serials match no disk), and none for a
+/// disk that --leave-out-disk or --pools leaves out; and whether a target
+/// holds what load knows by the layout's identifiers: an earlier stage's work,
+/// or the source system itself.
+pub fn disk_pairs(opts: &Options, layout_text: &str, sys: &Sys) -> (Vec<(String, String)>, bool) {
     let Some(layout) = crate::json::parse(layout_text)
         .ok()
         .and_then(|j| layout::Layout::from_json(j).ok())
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     // Disk names that don't resolve: no pairs, as load itself would refuse
     // to go on (exit 2) rather than map with them unresolved.
     let Ok(chosen) = target::choose_disks(sys, opts) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
-    let opts = &chosen;
-    let system = target::scan(sys, opts, &target::layout_pools(&layout));
-    target::map(&layout, opts, &system, sys).pairs
+    let p = target::prepare(&layout, &chosen, sys);
+    let uuids = target::layout_uuids(&p.layout);
+    let known = p.mapping.pairs.iter().any(|(src, tgt)| {
+        matches!((p.layout.disk(src), p.system.disk(tgt)), (Some(d), Some(t))
+            if t.is_ours(d, &uuids) || target::load_wrote(&p.layout, d, t, sys))
+    });
+    (p.mapping.pairs, known)
 }
 
 /// What `dump` warns of in the report V as load refuses V for it.  A layout

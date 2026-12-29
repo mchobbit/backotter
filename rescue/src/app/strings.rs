@@ -840,9 +840,11 @@ pub fn wont_fit(m: &str, used: &str, most: &str, need: &str) -> String {
     format!("{m} holds {used}; the most it could get on this disk is {most}.  It needs {need}, with room to spare.  Choose another disk.")
 }
 pub fn cant_resize(why: &str, m: &str, used: Option<&str>) -> String {
+    // (Most of bko-holt's reasons have no full stop.)
+    let why = why.trim_end_matches('.');
     match used {
-        Some(u) => format!("{why}  {m}: {u} in use at the backup.  Choose another disk."),
-        None => format!("{why}  Choose another disk."),
+        Some(u) => format!("{why}.  {m}: {u} in use at the backup.  Choose another disk."),
+        None => format!("{why}.  Choose another disk."),
     }
 }
 pub const CANT_RESIZE_WHY: &str = "bko-holt can't make this layout smaller.";
@@ -1369,6 +1371,10 @@ pub fn is_erased(at: &str) -> String {
 pub fn boot_area_change(dev: &str) -> String {
     format!("{dev}: its boot files or boot code aren't restored, as the backup has no copy of them.")
 }
+/// An accepted one that bko-holt doesn't recognise, or doesn't restore (Review's changes).
+pub fn is_gone(dev: &str) -> String {
+    format!("{dev} is erased: what is on it isn't in the backup.")
+}
 pub fn comes_back_empty(lv: &str) -> String {
     format!("{lv} comes back empty: its content isn't in the backup.")
 }
@@ -1447,6 +1453,8 @@ pub const BTN_ERASE_ONLY_COPY: &str = "It may be erased";
 pub const ONLY_COPY_TODO: &str = "If you can do without what is on it, let the restore erase it and make it anew, empty.  Else stop here: mount it and back up again, or copy off what it holds.";
 /// The same of several LVs, one problem for all.
 pub const ONLY_COPY_LVS_TODO: &str = "If you can do without what is on them, let the restore erase them and make them anew: each is asked about on its own.  Else stop here: mount them and back up again, or copy off what they hold.";
+/// The same where no backup of the system ever has them, mounted or not.
+pub const ONLY_COPY_LVS_APART_TODO: &str = "If you can do without what is on them, let the restore erase them and make them anew: each is asked about on its own.  Else stop here: copy off what they hold, or back them up another way.";
 /// The same for each LACK (WAY: `only_copy_keep`'s).
 pub fn only_copy_todo(lack: Lack, way: Option<&str>) -> String {
     let go_on = match lack {
@@ -1612,6 +1620,108 @@ pub fn only_copy_undated(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<
         "{dev}{what} is{on} right now.  It can't be told whether that is the old one, with its files, or one that an earlier restore made{empty}.  {why}: this may be {of}.\n\n\
          If you go on, the restore erases {dev} and makes it {anew}.  Nothing can give its files back after that.  To see what it holds, say No and mount it.{keep}\n\n\
          Erase {dev} and restore it {end}?"
+    )
+}
+/// `only_copy` of an md array with partitions that nothing mounted (its
+/// `partitions`): which the restore makes without them.
+pub const MD_PARTITIONS_TODO: &str = "If you can do without what is on the partitions that the backup lacks, go on without them.  Else stop here: mount them and back up again, or copy off what they hold.";
+/// The same where no backup of the system ever has them, mounted or not.
+pub const MD_PARTITIONS_APART_TODO: &str = "If you can do without what is on the partitions that the backup lacks, go on without them.  Else stop here: copy off what they hold, or back them up another way.";
+/// DEV: the array; PARTS: those partitions, MANY or one; DISK: the disk a member
+/// is on now; UNREAD: why that can't be read; UNDATED: it may be one that a restore
+/// made; APART: no backup of the system ever has them, mounted or not.
+pub fn md_partitions(dev: &str, parts: &str, many: bool, disk: Option<&str>, unread: Option<&str>, undated: bool, apart: bool) -> String {
+    let (its, was, them, their, hold) = if many { ("partitions", "were", "them", "their", "they hold") } else { ("partition", "was", "it", "its", "it holds") };
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether {dev} is still on {on}: {why}.  This may be {their} only copy."),
+        None if undated => format!("{dev} is on {on} right now.  It can't be told whether that is the old one, or one that an earlier restore made.  This may be {their} only copy."),
+        None => format!("{dev} is on {on} right now, and that is {their} only copy."),
+    };
+    let lacks = match (apart, many) {
+        (false, _) => format!("{was} mounted nowhere when the backup was made"),
+        (true, false) => "isn't the system's own, and the backup holds only what is".to_string(),
+        (true, true) => "aren't the system's own, and the backup holds only what is".to_string(),
+    };
+    let keep = if apart {
+        format!("copy off what {hold}, or back {them} up another way: a new backup of this system wouldn't have {them}, mounted or not")
+    } else {
+        format!("mount {them} and back up again, or copy off what {hold}")
+    };
+    format!(
+        "{dev} is an md (software RAID) array.  Its {its} {parts} {lacks}, so the backup has none of the files on {them}.  {is}\n\n\
+         If you go on, the restore makes {dev} anew without partitions, and may erase what was on {them}.  Nothing can give those files back after that.  To keep them, say No and {keep}.\n\n\
+         Restore {dev} without {them}?"
+    )
+}
+/// `only_copy` of an imported ZFS pool (its `datasets`): a volume of it, such as a
+/// virtual machine's disk, or a dataset that nothing mounted or another mount hid,
+/// which no backup has.  WAY: how the next backup has them; none for a volume.
+pub fn pool_todo(way: Option<&str>) -> String {
+    let keep = way.map_or_else(|| ", and".to_string(), |w| format!(": {w} and back up again, or"));
+    format!("If you can do without what is in them, let the restore erase them.  Else stop here{keep} copy off what they hold.")
+}
+/// The problem of a pool with N of them, more than a problem's text has room for.
+pub fn pool_problem_what(pool: Option<&str>, n: usize) -> String {
+    let pool = pool.map_or_else(|| "a ZFS pool".to_string(), |p| format!("ZFS pool {p}"));
+    format!("bko-holt found a problem with the plan, so the restore can't start: it would erase {n} parts of {pool} that aren't in the backup.  \"{BTN_ERASE_ONLY_COPY}\" names them, and asks.")
+}
+/// POOL: its name; SETS: their names, MANY or one, after all else, as they may be
+/// hundreds; WAY: `pool_todo`'s; HIDDEN: another mount hid one of them; BESIDE: the
+/// rescue stick that made the backup hadn't opened the pool; DISK: the disk that the pool is on now; UNREAD: why that can't be read; UNDATED: it may be
+/// one that a restore made.
+#[allow(clippy::too_many_arguments)]
+pub fn pool_data(pool: Option<&str>, sets: &str, many: bool, way: Option<&str>, hidden: bool, beside: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+    let pool = pool.map_or_else(|| "a ZFS pool".to_string(), |p| format!("ZFS pool {p}"));
+    let (them, their, hold) = if many { ("them", "their", "they hold") } else { ("it", "its", "it holds") };
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether the pool is still on {on}: {why}.  This may be {their} only copy."),
+        None if undated => format!("The pool is on {on} right now.  It can't be told whether that is the old one, or one that an earlier restore made.  This may be {their} only copy."),
+        None => format!("The pool is on {on} right now, and that is {their} only copy."),
+    };
+    let or_hidden = if hidden { ", or hidden by another mount," } else { "" };
+    let shut = "the rescue stick that made the backup hadn't opened this pool";
+    let lacks = match way {
+        None if beside => format!("a backup has files, not volumes such as a virtual machine's disk, and {shut}"),
+        Some(_) if beside => shut.to_string(),
+        None => format!("a backup has files, not volumes such as a virtual machine's disk, nor a dataset that was mounted nowhere{}", or_hidden.trim_end_matches(',')),
+        Some(_) => format!("{} mounted nowhere{or_hidden} when the backup was made", if many { "they were" } else { "it was" }),
+    };
+    let keep = way.map_or_else(String::new, |w| format!("{w} and back up again, or "));
+    format!(
+        "{} of {pool} {} not in the backup ({lacks}).  {is}\n\n\
+         If you go on, the restore erases the pool and makes it anew with {them} EMPTY, and without its snapshots.  Nothing can give that back after that.  To keep what {hold}, say No and {keep}copy off what {hold}.\n\n\
+         Restore {pool} without what {hold}?\n\n\
+         Not in the backup: {sets}",
+        if many { "Parts" } else { "A part" },
+        if many { "are" } else { "is" }
+    )
+}
+/// `only_copy` of what bko-holt knows by its name alone (`unrecognised`): BitLocker,
+/// ReiserFS; or of a type that it doesn't restore (`left_empty`), NTFS or exFAT.  The
+/// restore makes nothing in its place.
+pub const UNMADE_CONTENT_TODO: &str = "If you can do without what is on it, let the restore erase it.  Else stop here: copy off what it holds, or back it up another way.";
+/// LACK: why the backup hasn't it; DEV: the device; TY: that name; KNOWN: it is of such
+/// a type; DISK, UNREAD, UNDATED: as `pool_data`'s.
+pub fn unmade_content(lack: Lack, dev: &str, ty: Option<&str>, known: bool, disk: Option<&str>, unread: Option<&str>, undated: bool) -> String {
+    let (ty, it) = (ty.map(|t| format!(" ({t})")).unwrap_or_default(), "what is on it");
+    let on = disk.unwrap_or("a disk this restore erases");
+    let is = match unread {
+        Some(why) => format!("It isn't known whether {it} is still on {on}: {why}.  This may be its only copy."),
+        None if undated && known => format!("Something like that is on {on} right now, and this may be its only copy."),
+        None if undated => format!("Something that bko-holt doesn't recognise is on {on} right now, and this may be its only copy."),
+        None => format!("It is on {on} right now, and that is its only copy."),
+    };
+    let why = match lack {
+        Lack::Unmounted | Lack::UnmountedApart => ", and nothing had it mounted or open when the backup was made, so the backup has nothing of it".to_string(),
+        _ => format!(".  {}", lacks(lack, dev).0),
+    };
+    let held = if known { "is a filesystem that BackOtter doesn't restore" } else { "held something that bko-holt doesn't recognise" };
+    format!(
+        "{dev}{ty} {held}{why}.  {is}\n\n\
+         If you go on, the restore erases it and puts nothing of it back.  Nothing can give it back after that.  To keep it, say No and copy off what it holds, or back it up another way.\n\n\
+         Erase {it}?"
     )
 }
 /// The same for DISK here, which isn't blank and may hold THINGS, what
@@ -1809,7 +1919,7 @@ pub fn leave_out(os: Option<&str>, disks: &[String], images: Option<&[String]>) 
         [] => ("An old disk".to_string(), "holds", "it", "the disk it goes to", "its"),
     };
     format!(
-        "The backup of {sys} holds the system's own files only.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
+        "The backup of {sys} holds only what is on the system's own partitions.  {list} {holds} none of them: nothing on {it} is in the backup, so restoring {it} would erase {goes} and leave {that} empty.\n\n\
          Leave {it} out, and {it} get{s} no disk here: nothing is erased or written for {it}, and the restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?",
         s = if disks.len() > 1 { "" } else { "s" },
@@ -1825,7 +1935,7 @@ fn leave_out_images(sys: &str, disks: &[String], images: &[String]) -> String {
     let (image, many) = images_of(images);
     let (those, stay) = if many { ("those images", "stay") } else { ("that image", "stays") };
     format!(
-        "The backup of {sys} holds the system's own files.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
+        "The backup of {sys} holds what is on the system's own partitions.  Of {list} it has only {image}, and none of {its} files, so restoring {that} would erase {goes} and write nothing back but {those}.\n\n\
          Leave {it} out, and {gets} no disk here: nothing is erased or written for {it}, so not {those} either, which {stay} in the backup.  The restored system comes back without {its} files.  An old disk that is in this computer is not touched.\n\n\
          Leave {it} out of the restore?"
     )
@@ -1848,6 +1958,8 @@ pub const BTN_LEAVE_OUT: &str = "Yes, leave out";
 pub const BTN_TO_LEAVE_OUT: &str = "Leave the disk out";
 pub const LEAVE_OUT_TODO: &str = "If the restored system can do without what is on that disk, leave it out: nothing is erased or written for it.  Else go back, or make a report.";
 pub const LEAVE_OUT_IMAGES_TODO: &str = "If the restored system can do without what is on that disk, leave it out: nothing is erased or written for it.  What the backup has an image of isn't written either, and stays in the backup.  Else go back, or make a report.";
+/// After an only copy's own, where its old disk may be left out instead.
+pub const OR_LEAVE_OUT_TODO: &str = "Or leave the old disk out: nothing is erased or written for it.  What the backup has an image of on it isn't written either, and stays in the backup.";
 /// Disks' row for an old disk left out, and plain mode's line.
 pub const LEFT_OUT_ROW: &str = "left out: nothing is erased or written for it";
 pub const PLAIN_LEFT_OUT: &str = "It is left out: nothing is erased or written for it.";
@@ -2320,6 +2432,15 @@ pub fn earlier_open(name: &str, pid: u32) -> String {
     format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const CANT_FOLLOW_TITLE: &str = "the restore can't be shown";
+/// After Follow it, when its events can't be read (WHY).
+pub fn cant_follow(name: &str, why: &str) -> String {
+    format!("The restore of {name} goes on by itself, but it can't be shown here ({why}).\n\nDon't turn the computer off, and don't start another restore until this one has ended.  Look again tries once more to show it, and goes on to the first screen once it has ended.\n\n{BACKUP_SAFE}")
+}
+/// The same while no bko-holt runs, that bko-rescue (pid PID) still open.
+pub fn cant_follow_open(name: &str, pid: u32, why: &str) -> String {
+    format!("The restore of {name} is open in another bko-rescue on this computer (pid {pid}), but it can't be shown here ({why}).  No step of it is running now.\n\nGo on with it there, or close that bko-rescue: Look again then goes on to the first screen.\n\n{BACKUP_SAFE}")
+}
 pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
 /// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
 pub fn may_run_yet(name: &str, unit: &str) -> String {
@@ -2601,7 +2722,7 @@ pub const ALL: &[&str] = &[
     REPORT_TITLE, REPORT_DRY_RUN, REPORT_GITHUB, REPORT_REDACTED, REPORT_PRIVATE, BTN_VIEW, BTN_ADVANCED,
     REPORT_FAILED_TITLE, REPORT_FAILED, REPORT_NO_STRIP, VIEW_TITLE, ADVANCED_TITLE, ADVANCED_TEXT, ADVANCED_WARN, ADVANCED_PLAIN, TYPE_YES,
     TYPE_YES_FIRST, BTN_MAKE_IT, YES, SESSION_FAILED, NO_RAM_FOR_SECRETS,
-    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, UNREAD, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_UNKNOWN, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_ERASE_ONLY_COPY, ONLY_COPY_TODO, ONLY_COPY_LVS_TODO, ONLY_COPY_TITLE, LEFT_OUT_TODO, LEFT_OUT_TITLE, ONLY_COPY_SEED_TITLE, ONLY_COPY_PART_TITLE, BTN_ERASE_IT, FS_UNRECOGNISED_TODO, FS_UNRECOGNISED_TITLE, ZFS_STALE_POOL_TODO, ZFS_STALE_POOL_TITLE, UNREAD_TITLE, UNREAD_TODO, BOOT_AREA_TODO, BOOT_AREA_TOO_BIG_TODO, BTN_WITHOUT_BOOT_AREA, BOOT_AREA_TITLE, BTN_YES_GO_ON, BOOT_AREAS_AGAIN, BTN_TO_DO, TO_DO_TITLE, BTN_DONT, BTN_TO_DISKS, LEAVE_OUT_TITLE, BTN_LEAVE_OUT, BTN_TO_LEAVE_OUT, LEAVE_OUT_TODO, LEAVE_OUT_IMAGES_TODO, LEFT_OUT_ROW, PLAIN_LEFT_OUT, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
+    SCR_PASSPHRASES, SCR_RESUME, SCR_REVIEW, SCR_RESTORE, SCR_DONE, SCR_FAILURE, BTN_BACK, DISKS_TITLE, DISKS_KEYS, PLANNING_TITLE, PLANNING, PLANNING_FIT, PLANNING_REVIEW, STATUS_TITLE, STATUS_TEXT, ROLE_SYSTEM, ROLE_SYSTEM_SHORT, ROLE_NOTHING, BY_WWID, BY_IDENTITY, WILL_BE_ERASED, CHOSEN_BY_YOU, NO_TARGET, PLAIN_NO_TARGET, PLAIN_ERASED, NOT_USED, NOT_OFFERED, ALREADY_USED, BLANK, UNREAD, REFUSED_STICK, REFUSED_BACKUP, REFUSED_ROOT, REFUSED_IN_USE, REFUSED_UNKNOWN, REFUSED_READ_ONLY, REFUSED_SECTOR, BTN_OK, BTN_THESE_ARE_RIGHT, PLAN_FAILED_TITLE, PLAN_FAILED_WHY, PLAN_FAILED_TODO, NO_LAYOUT_TITLE, NO_LAYOUT_WHY, NO_LAYOUT_TODO, NO_LAYOUT_ON_STICK_WHY, NO_LAYOUT_ON_STICK_TODO, LAYOUT_NONE_TYPED, LAYOUT_NO_ID, LAYOUT_NO_HOLT, LAYOUT_NOT_WRITTEN, HEADERS_TITLE, HEADERS_TEXT, HEADERS_FAILED_TITLE, HEADERS_FAILED_WHY, HEADERS_FAILED_TODO, HEADERS_MISMATCH_STICK_TODO, HEADERS_MISMATCH_UNASKED_TODO, LAYOUT_DIFFERS, HEADERS_NO_REPO, HEADERS_NOT_WRITTEN, SNAP_LAYOUT_TITLE, SNAP_LAYOUT_TEXT, SNAP_LAYOUT_FAILED_TITLE, SNAP_LAYOUT_FAILED_WHY, SNAP_LAYOUT_FAILED_TODO, SNAP_LAYOUT_NOT_WRITTEN, LAYOUT_MISSING_TITLE, LAYOUT_MISSING_UNCHECKED, LAYOUT_MISSING_WHY, LAYOUT_MISSING_TODO, UNCHECKED, UNCHECKED_AFTER, NO_LAYOUT_IN_BACKUP_WHY, NO_LAYOUT_IN_BACKUP_TODO, LAYOUT_NONE_TYPED_IN_BACKUP, NO_LAYOUT_NOTICE_TITLE, ADVICE_ROOM, ADVICE_TOO_BIG, ADVICE_NONE, FROM_BACKUP, NOT_FROM_BACKUP, NOT_FROM_BACKUP_TOO_BIG, NO_LAYOUT_ON_STICK_FIRST, NO_LAYOUT_ON_STICK_FIRST_TOO_BIG, NO_LAYOUT_IN_BACKUP_FIRST, NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG, SHELL_LOOKS, ONE_DISK_KEYS, PUT_IT_ON, NO_SERIAL, NO_CANDIDATES, CANT_RESIZE_WHY, MUCH_SMALLER, A_LITTLE_SMALLER, TOO_SMALL, BIGGER, LITTLE_SMALLER_TITLE, LITTLE_BIGGER_TITLE, MUCH_SMALLER_TITLE, MUCH_BIGGER_TITLE, OFFER_KEYS, SLACK_TEXT, OR_ANOTHER, BTN_SHRINK, BTN_GROW, BTN_KEEP_SIZES, BTN_ANOTHER_DISK, DECIDE_WHY, BEYOND_LIMIT, NO_FIT_ON_STICK, NO_FIT_SMALLER, CHOOSE_ANOTHER, CHOOSE_ONE_FIRST, PASS_NEW, PASS_KEPT_HEADER, PASS_RESUME, LABEL_PASSPHRASE, LABEL_AGAIN, PASSPHRASE_KEYS, PASS_EMPTY, PASS_MISMATCH, BOOT_KB_TITLE, KEYS_DIFFER_TITLE, KEYS_DIFFER_KEYS, BTN_TYPE_ANOTHER, BTN_KEEP_THIS_ONE, PASS_TYPE_ANOTHER, KEY_BLOCKED_TITLE, KEY_FILE_ELSEWHERE, KEY_BLOCKED_TODO, RESUME_TITLE, STARTED_NOT_FINISHED, RESUME_CHOICES, BTN_GO_ON, BTN_START_AGAIN, REVIEW_TITLE, REVIEW_KEYS, REVIEW_ERASE, REVIEW_ERASE_PLAIN, WORD_ERASED, WORD_WRITTEN, WORD_GOES_ON, CHANGES, CHANGES_NONE, NO_PROBLEMS, THIS_STICK, NOTHING_ELSE, NOTHING_CHANGED, CHANGE_PASSPHRASE, NO_OTHER_FS, BTN_RESTORE, BTN_RESTORE_NOW, BTN_SHOW_WHAT, BTN_COMMANDS, BTN_EVERY_COMMAND, REVIEW_PROBLEM_TITLE, REVIEW_PROBLEM_WHY, ERASE_PROBLEM_WHY, REVIEW_PROBLEM_TODO, LV_UNREAD_TODO, BTN_ACCEPT_EMPTY, ACCEPT_EMPTY_TITLE, BTN_LEAVE_EMPTY, BTN_ERASE_ONLY_COPY, ONLY_COPY_TODO, ONLY_COPY_LVS_TODO, ONLY_COPY_LVS_APART_TODO, MD_PARTITIONS_TODO, MD_PARTITIONS_APART_TODO, ONLY_COPY_TITLE, LEFT_OUT_TODO, LEFT_OUT_TITLE, ONLY_COPY_SEED_TITLE, ONLY_COPY_PART_TITLE, BTN_ERASE_IT, FS_UNRECOGNISED_TODO, FS_UNRECOGNISED_TITLE, ZFS_STALE_POOL_TODO, ZFS_STALE_POOL_TITLE, UNREAD_TITLE, UNREAD_TODO, BOOT_AREA_TODO, BOOT_AREA_TOO_BIG_TODO, BTN_WITHOUT_BOOT_AREA, BOOT_AREA_TITLE, BTN_YES_GO_ON, BOOT_AREAS_AGAIN, BTN_TO_DO, TO_DO_TITLE, BTN_DONT, BTN_TO_DISKS, LEAVE_OUT_TITLE, BTN_LEAVE_OUT, BTN_TO_LEAVE_OUT, LEAVE_OUT_TODO, LEAVE_OUT_IMAGES_TODO, OR_LEAVE_OUT_TODO, LEFT_OUT_ROW, PLAIN_LEFT_OUT, BYSTANDER_TITLE, A_DISK_LEFT_ALONE, BYSTANDER_WHY, BYSTANDER_TODO, BYSTANDER_NEEDED_TODO, BTN_TO_PASSPHRASES, BTN_TO_RESUME, RESUME_KEYS, REVIEW_KEYS_DRY, REVIEW_NO_ROWS, YZ_SWAPPED_BOOT, DECIDE_KEYS, MUCH_BIGGER_KEYS, COMMANDS_TITLE, OPEN_HEAD, OPEN_NOTHING, OPEN_UNLISTED, OPEN_THEN, ADVANCED_FS_TITLE, ADVANCED_FS_TEXT, ADVANCED_FS_AFTER, AS_IT_WAS, CHANGED, CANT_CHANGE, BTN_UNDO_ALL,
     RAW_MISSING_TODO,
     RESTORE_AFTER, DRY_AFTER, RESTORE_KEYS, BTN_CANCEL, BTN_STOP_PLAIN, BTN_LOG, NOW_STARTING, NOW_STOPPING, NOW_BETWEEN, NOTHING_TO_DO, FAILED_WORD, STOPPED_WORD, LESS_THAN_A_MINUTE, STOP_TITLE, DRY_STOP_TITLE, DRY_STOP_TEXT, BTN_KEEP_GOING, BTN_STOP, STOP_KEYS, STOP_FAILED_TITLE, STOP_NO_PID, STOP_NO_LOCK, STOP_LOCK_OTHER, STOP_NOT_SENT, LOG_TITLE, DRY_LOG_TITLE, LOG_NONE,
     DONE_PASSPHRASE, AFTER_FIRST, LOG_NO_HOLT_LOG, LOG_NO_FOLDER, LOG_NOT_READ, LOGS_CLOCK_SHORT, BTN_RESTART, BTN_POWER_OFF, BTN_RESTART_ANYWAY, BTN_SHOW_COMMANDS, BTN_LEAVE, DONE_KEYS, SCR_RESTART, RESTART_TITLE, RESTART_TEXT, BTN_WARNINGS, WARNINGS_KEY, WARNINGS_TITLE, RESTART_KEYS, DRY_DONE_KEYS, STICK_IN_TITLE, STICK_IN, OFF_FAILED_TITLE,
@@ -2696,6 +2817,9 @@ mod tests {
             problem_title(MAY_RUN_TITLE),
             may_run("bko-rescue-load-411-1", "no answer in 60 s"),
             may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            problem_title(CANT_FOLLOW_TITLE),
+            cant_follow("lovelace", "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
+            cant_follow_open("lovelace", 411, "/run/bko-rescue/s-411-0/events-1: No such file or directory (os error 2)"),
             ASKING_SYSTEMD.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),
@@ -2773,6 +2897,17 @@ mod tests {
             only_copy_seed_todo(false, true),
             seed_comes_back_empty("sdb2", false),
             seed_comes_back_empty("sdb2", true),
+            md_partitions("md0", "md0p2 (ext4)", false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None, false, false),
+            md_partitions("md0", "md0p2 (ext4), md0p3 (xfs)", true, None, Some("sdb1 can't be read"), false, false),
+            md_partitions("md0", "md0p2 (ext4), md0p3 (xfs)", true, None, None, true, true),
+            pool_todo(None),
+            pool_todo(Some("mount them")),
+            pool_problem_what(Some("rpool"), 300),
+            pool_problem_what(None, 300),
+            is_gone("sdb2"),
+            pool_data(Some("rpool"), "rpool/data/vm-100-disk-0", false, None, true, false, Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None, false),
+            pool_data(Some("rpool"), "rpool/ROOT/old, rpool/ROOT/older", true, Some("mount them"), false, false, None, None, true),
+            pool_data(None, "rpool/ROOT/old", false, Some("unmount what hides it"), true, true, None, Some("sdb1 can't be read"), false),
             only_copy_undated(Lack::Unmounted, "sdb2", Some("vfat"), Some("/data"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), None),
             only_copy_undated(Lack::Hidden, "sdb2", None, None, None, Some("mount it elsewhere")),
             only_copy_undated(Lack::HiddenPart, "sdb2", None, None, None, None),

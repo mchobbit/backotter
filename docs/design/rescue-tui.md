@@ -20,8 +20,8 @@ Code references are to main at b9cacea plus the uncommitted tree, read
 ## Summary
 
 - **One crate, `rescue/`,** beside `holt/`, building one file, `bko-rescue`.
-  No dependencies: no crates.io, no C.  It builds offline with Debian 13's
-  cargo (Rust 1.85 is the floor) and the way `build-holt.sh` builds bko-holt.
+  No dependencies: no crates.io, no C.  It builds offline with
+  cargo alone (Rust 1.95 is the floor, 1.85 until 2026-12-28) and the way `build-holt.sh` builds bko-holt.
   It shares one file of holt's source, the JSON reader (`holt/src/json.rs`),
   and links nothing of bko-holt (D2).
 - **Four layers:** the terminal (raw mode, size, keys, output profiles), a
@@ -197,11 +197,11 @@ Three findings that shape the plan:
 name = "bko-rescue"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "GPL-3.0-or-later"      # it includes holt's json.rs
 publish = false
 
-# No dependencies, as holt/'s: offline, with Debian's own cargo.
+# No dependencies, as holt/'s: offline, with cargo alone.
 [dependencies]
 
 [lib]
@@ -226,7 +226,7 @@ strip = true
 - An unsupported `target_os` is a `compile_error!`, not a silent stub.
   macOS builds too, for development only ("Testing", 2026-12-09): never a
   family of the images.
-- Rust features used are all older than 1.85: `offset_of!` (1.77, for the
+- Rust features used are all old: `offset_of!` (1.77, for the
   header test), `IsTerminal` (1.70), `OnceLock` (1.70).
 
 ### Modules
@@ -791,12 +791,9 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   tests (`cargo test`, about two minutes) when the tree also has what they
   read, `holt/src/bip39-english.txt` and `testvm/rescue`; the guests' builds
   say `none`.  Exit 3 when they fail.
-- **Linux amd64:** on a farm host, rustup's 1.94.1 (`HOLT_RUST_TOOLCHAIN`),
-  `+crt-static`, as bko-holt.  Also once per change with
-  `CARGO=/usr/bin/cargo` (Debian 13's 1.85), to hold the floor (*Check*
-  Debian's cargo is on the hosts).  ui.md says bko-rescue builds "with
-  Debian 13's cargo"; in fact the shipped Linux bko-holt is built with
-  rustup's 1.94.1, so 1.85 is a floor that has to be tested, not what ships.
+- **Linux amd64:** on a farm host, rustup's 1.95.0 (`HOLT_RUST_TOOLCHAIN`),
+  `+crt-static`, as bko-holt.  That is the floor too since 2026-12-28 (it was
+  Debian 13's 1.85), so no build with another cargo is needed to hold it.
 - **linux-arm64:** natively on Bigfoot, as `build-holt.sh linux-arm64`
   builds bko-holt (docs/design/arm64.md, A2).
 - **FreeBSD, NetBSD, OpenBSD, DragonFly, illumos, Haiku:** in `freebsd14`,
@@ -2031,7 +2028,8 @@ mount that refuses every mount).
   plan`) show no target as erased.  bko-rescue plans with `--through
   plan`, which computes them; the fix in holt (`opts.only.filter(writes)`)
   would touch text mode's `--only plan` notes, so it is left for a
-  holt change of its own.
+  holt change of its own.  (Since 2026-12-28 `--only plan` does report the
+  `only_copy` problems of the run that it plans, and fails by them.)
 - **Found in the mocks:** sizes of three figures are `32.0 GB` and `20.0
   GB`, not `32 GB` and `20 GB`; the decision's plain transcript asks
   `[1, 2, o, b]` where every list asks `[1-2, ...]`; the overview's "has
@@ -2171,7 +2169,10 @@ whole-disk md5 the same before and after, no partition record or lock.
     is wiped and no other restore can be started (rescue-screens.md, 10b).
     With no unit either (no systemd, or an older bko-rescue's `run.json`)
     and no `end`, nothing is wiped: "A restore may still be running" (Look
-    again, Go on, Shell).  Since 2026-12-23
+    again, Go on, Shell).  When the events file can't be opened after Follow
+    it, a screen says so, and why, and whether the restore goes on or is
+    only open in the other bko-rescue (Look again, Shell, Leave
+    bko-rescue).  Since 2026-12-23
     `run.json` also says how many runs come after this one (`steps_left`)
     and what those before it did (`done`, `skipped`): the runs to come are
     in the other bko-rescue's memory alone, so a followed run ends in Done
@@ -3004,13 +3005,16 @@ The menu comes up, its last line saying where Enter alone goes:
 menu's status screen says and bko-rescue doesn't, when there is any: the
 RAM line (run from RAM, or "leave it plugged in" after a toram boot short
 of RAM, or low-RAM mode) and the remote-access note (SSH open with the
-stick's keys), up for 8 s or until Enter.  Since the `plymouth` branch's PL7
-(2026-12-20; plymouth.md, "Failure visibility", OQ12) also the failed-units
-line, "Boot problems: N failed units (tty2: systemctl --failed)" ("1 failed
-unit" for one), when `systemctl --failed` lists any: a quiet splash boot's
-messages were under the splash.  That line alone is enough to show the
-notes, and the menu's status screen shows it too, since the notes' prompt
-says that "menu" in bko-rescue's shell shows them again.
+stick's keys), up for 8 s or until Enter.  Since 2026-12-28 the PC's
+addresses are above that note, which says "at the address above"; when
+there is none yet, the screen is drawn again if one comes within the 8
+s.  Since the `plymouth` branch's PL7 (2026-12-20; plymouth.md, "Failure
+visibility", OQ12) also the failed-units line, "Boot problems: N failed
+units (tty2: systemctl --failed)" ("1 failed unit" for one), when
+`systemctl --failed` lists any: a quiet splash boot's messages were
+under the splash.  That line alone is enough to show the notes, and the
+menu's status screen shows it too, since the notes' prompt says that
+"menu" in bko-rescue's shell shows them again.
 
 **Two consoles, two scans.**  Each Linux console's bko-rescue gets its own
 folder for the mounts of its look for backups: the console exports

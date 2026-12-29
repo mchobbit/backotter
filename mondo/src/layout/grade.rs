@@ -435,7 +435,7 @@ mod tests {
             let version = Some(major).filter(|m| *m != "-");
             let taken = refuse::family(id, version, None).is_some();
             assert_eq!(taken, grade != "-", "{l:?}");
-            let names = ["kinoite44", "truenas25", "proxmox9", "proxmox9-mirror"];
+            let names = ["kinoite44", "kinoite45", "truenas25", "proxmox9", "proxmox9-mirror"];
             // These call themselves Fedora or Debian, and are known by a file.
             let other = names.contains(&guest) || [BACKUP_SERVER, MAIL_GATEWAY].contains(&system);
             assert_eq!(!taken || other, expect == "os_unsupported", "{l:?}");

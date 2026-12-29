@@ -59,12 +59,22 @@
         "wwid": null,
         "sector": 512,
         "table": "gpt",
-        "mounts": [],
+        "mounts": [
+          "/run/mnt/ubuntu-boot",
+          "/run/mnt/ubuntu-seed",
+          "/run/mnt/data",
+          "/run/mnt/ubuntu-save",
+          "/writable",
+          "/boot/efi",
+          "/var/lib/snapd/save",
+          "/var/lib/snapd/seed"
+        ],
+        "system": true,
         "largest": {
           "partition": "vda5",
           "size_bytes": 6509542912,
           "holds": "LUKS2, ext4",
-          "mount": "/snap",
+          "mount": "/writable",
           "used_bytes": 1129385984
         }
       },
@@ -119,7 +129,7 @@
           "fill": false,
           "change_pct": null,
           "partition": "vda5",
-          "mount": "/snap",
+          "mount": "/writable",
           "old_bytes": 6509542912,
           "new_bytes": null,
           "used_bytes": 1129385984,

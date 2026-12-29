@@ -369,7 +369,7 @@ fn leave_out_disk_on_kde_linux() {
     assert_eq!(left.disks.len(), 1);
     assert!(left.layout.disk("sdk").is_none());
     assert_eq!(dump_warning(&left.layout.v), None);
-    // A ZFS pool's vdev can't be left out, so no option answers it.
+    // Nor does a ZFS pool's label on it change that.
     let mut zfs = v.clone();
     let Some(Value::Arr(disks)) = zfs.at_mut(&["storage", "disks"]) else {
         unreachable!()
@@ -386,9 +386,8 @@ fn leave_out_disk_on_kde_linux() {
         crate::json::parse(r#"{"type":"zfs_member"}"#).unwrap(),
     );
     let (text, accept) = dump_warning(&zfs).unwrap();
-    assert_eq!(accept, None);
-    let todo =
-        "refuses this layout; load can't leave it out, as a ZFS pool's vdev is on sdk: dump again";
+    assert_eq!(accept, Some("--leave-out-disk"));
+    let todo = "refuses this layout unless given --leave-out-disk sdk; or dump again";
     assert!(text.contains(todo), "{text}");
     let b = plan_system_only(&left.layout);
     assert!(
@@ -651,6 +650,10 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
     let mut v = plain.clone();
     let list = vec!["sdk1 (ntfs, UUID 0123456789ABCDEF)", "/data"];
     v.at_mut(&["storage"]).unwrap().put("left_out", list);
+    // (It marks the device too.)
+    let disks = v.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+    let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", true);
 
     let on = |v: &Value, t: &Tree, extra: &[&str]| -> Vec<String> {
         let p = only_copy(v, t, extra);
@@ -674,7 +677,9 @@ fn a_target_that_isnt_blank_is_asked_about_where_something_was_left_out() {
         // (The system's old disk is on vdb.)
         let all = if asks { vec!["/dev/vdb", "/dev/vdc"] } else { vec!["/dev/vdb"] };
         assert_eq!(on(&v, &t, &[]), all, "{name}");
-        assert_eq!(on(&plain, &t, &[]), [""; 0], "{name}");
+        // (Without the list, what nothing had mounted is asked about by itself.)
+        let itself = if name == "its" { vec!["sdk1"] } else { vec![] };
+        assert_eq!(on(&plain, &t, &[]), itself, "{name}");
         assert_eq!(on(&v, &t, &["--accept-empty", "/dev/vdb"]), all[1..], "{name}");
         let both = ["--accept-empty", "/dev/vdb", "--accept-empty", "/dev/vdc"];
         assert_eq!(on(&v, &t, &both), [""; 0], "{name}");
@@ -1149,7 +1154,18 @@ fn a27_an_unmounted_filesystem_on_md_or_luks_is_not_erased_in_place() {
     let (src0, v0) = container_source("only-copy-in-luks-bare", &bare, "");
     let vb = over_sdk1(&v0, "dm-9", false, "crypt", &fs);
     let t = rescue_of(&src0, "rescue-in-luks-bare", &mbr_disk(&bare));
-    assert!(only_copy_of(&vb, &t, &[], "dm-9").is_empty());
+    let p = only_copy_of(&vb, &t, &[], "dm-9");
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)));
+    assert!(
+        p[0].text.contains(
+            "which is on /dev/vdc1 right now (or one that a restore has made there since"
+        ),
+        "{}",
+        p[0].text
+    );
+    assert!(p[0].text.contains("may be its only copy"), "{}", p[0].text);
+    assert!(only_copy_of(&vb, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
 
     // An LV over sdk1, whose PV isn't there (it is: not_in_backup/on_lvm.rs).
     let pv = crate::json::parse(

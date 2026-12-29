@@ -760,6 +760,8 @@ pub struct JsonFacts {
     /// exec would run them (with --through close when the run names no
     /// stage).
     pub writes: Vec<(String, Vec<&'static str>)>,
+    /// The enrolments to make again (`jsonout::tokens_json`).
+    pub tokens: Vec<crate::json::Value>,
 }
 
 /// The --json run's checks of its own arguments (holt-json.md, "Secrets"):
@@ -1179,11 +1181,17 @@ fn check_listed(
     };
     problems.extend(missing_tools(sys, &built, &scripts));
     // A filesystem mounted nowhere at the dump, its only copy on a target
-    // this run wipes (load/unbacked.rs, audit r2stacks-3).
+    // this run wipes (load/unbacked.rs, audit r2stacks-3).  (`--only plan` says
+    // what the run that it plans is refused for.)
+    let planned = (opts.only == Some(Stage::Plan)).then(|| Options {
+        only: None,
+        ..opts.clone()
+    });
+    let planned = planned.as_ref().unwrap_or(opts);
     let only = super::unbacked::only_copy_problems(
         crate::other::Family::current(),
         layout,
-        opts,
+        planned,
         sys,
         &system,
         &mapping,
@@ -1191,6 +1199,15 @@ fn check_listed(
     );
     problems.retain(|p| !super::apart::said_by(p, &only));
     problems.extend(only);
+    // What no backup has of a ZFS pool on such a target (load/zfslost.rs).
+    problems.extend(super::zfslost::problems(
+        crate::other::Family::current(),
+        layout,
+        planned,
+        sys,
+        &system,
+        &mapping,
+    ));
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).
     problems.extend(super::unbacked::stale_pool_problems(
@@ -1209,8 +1226,8 @@ fn check_listed(
     // Where bko-backup left something out, each target that isn't blank and
     // that this run would erase something on (load/left_out.rs).
     let writes = || {
-        let rows = || super::status::rows(given, opts, sys).0;
-        would_run(layout, opts, sys, &system, &mapping, &built, rows).writes
+        let rows = || super::status::rows(given, planned, sys).0;
+        would_run(layout, planned, sys, &system, &mapping, &built, rows).writes
     };
     problems.extend(super::left_out::problems(layout, opts, sys, &system, &mapping, writes));
     problems.extend(lvm_problem(sys, layout));
@@ -1384,7 +1401,8 @@ fn check_listed(
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
         remade = super::anew::problems(layout, opts, &system, sys, &mapping, &built, &would);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
-        JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
+        let tokens = super::jsonout::tokens_json(layout);
+        JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes, tokens }
     });
     // Nothing copied over another snapshot's copy, nor over files copied by
     // hand, in text mode either, nor made anew that a restore may be in,

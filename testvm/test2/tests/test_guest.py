@@ -22,6 +22,9 @@ from t2lib import run as runmod  # noqa: E402
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 FX = os.path.join(HERE, "fixtures", "guest")
 _tmp, _saved = None, {}
+# How long a test waits for a thread before it says that it hangs.  A sound run never waits it out, however
+# busy the machine (load 20 to 45 on Bigfoot in a self-test: 5 and 10 s could be too short to be scheduled in).
+HANG_S = 60
 ENV = ("T2_MAC_ROOT", "T2_HOST_ROOT", "T2_COPY_ROOT", "T2_LEDGER", "T2_WORK")
 
 
@@ -55,7 +58,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 125)   # 120 (mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 126)   # 121 (kinoite45, mageia10-luks, tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint, sparky), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14, and openkylin, 2026-12-26)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
@@ -83,7 +86,7 @@ class Spec(unittest.TestCase):
         self.assertEqual(new, sorted(["alpine324-uefi", "alpine324-lvm", "alpine324-luks", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16",
                                       "openbsd8-crypt", "uc24",
                                       "endeavouros", "endeavouros-grub", "manjaro", "fedora44-raid", "ubuntu26-raid", "rocky10-raid5", "rocky10-thinlvm", "lubuntu2604", "peppermint", "sparky",
-                                      "freebsd15-mirror", "hardenedbsd15-zfs", "solus49", "omnios60", "omnios60-mirror", "ubuntu26-luks", "chimera", "kinoite44",
+                                      "freebsd15-mirror", "hardenedbsd15-zfs", "solus49", "omnios60", "omnios60-mirror", "ubuntu26-luks", "chimera", "kinoite44", "kinoite45",
                                       "chimera-uefi", "chimera-zfs", "gentoo", "gentoo-systemd", "cachyos-zfs", "anduinos2", "neon24", "garuda", "biglinux", "vanilla3",
                                       "oi2610", "oi2610-bios", "pikaos4", "pikaos4-luks", "proxmox9", "proxmox9-mirror",
                                       "microos", "aeon", "ubuntu24-uefi", "ubuntu24-luks", "elementary8", "elementary8-luks",
@@ -142,9 +145,13 @@ class Spec(unittest.TestCase):
         from t2lib import guest_judge as J
         with open(os.path.join(REPO, "testvm/test2/guest/limits.json"), encoding="utf-8") as f:
             d = json.load(f)
-        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kinoite44", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
+        self.assertEqual(sorted(d), ["ghostbsd26-zfs", "kali", "kdelinux", "kinoite44", "kinoite45", "mageia10", "mageia10-luks", "microos", "omnios60", "omnios60-mirror", "pclinuxos", "pclinuxos-bios", "pearos2611", "pikaos4", "pikaos4-luks",
                                      "slackware15", "slackware15-uefi", "steamos3", "vanilla3"])
         self.assertEqual(sorted(d["kinoite44"]), ["after:boot-state", "after:failed-units", "after:fstab", "image:free"])
+        # kinoite45's are kinoite44's lines, carried before its first GuestTest2 run (bazzite45-aurora.md, What P4 did)
+        self.assertEqual({k: v["lines"] for k, v in d["kinoite45"].items()}, {k: v["lines"] for k, v in d["kinoite44"].items()})
+        for c in d["kinoite45"].values():
+            self.assertTrue(c["why"].startswith("carried from kinoite44, "), c["why"])
         # PikaOS (pikaos.md): its one apt suite, pika, is rolling (sid's), with no -security suite
         for g in ("pikaos4", "pikaos4-luks"):
             self.assertEqual(d[g]["image:sources"]["lines"], ["no -security suite in apt's sources"])
@@ -155,7 +162,10 @@ class Spec(unittest.TestCase):
         self.assertEqual(sorted(d["vanilla3"]), ["after:boot-state", "after:failed-units"])
         self.assertEqual(d["steamos3"]["after:failed-units"]["lines"], ["failed kdumpst-init.service"])
         self.assertEqual(d["steamos3"]["after:boot-state"]["lines"], ["state degraded"])
-        self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units"])
+        # and its 64 MiB efi-A/efi-B hold GRUB alone; KDE Linux's /usr is a read-only erofs image
+        self.assertEqual(d["steamos3"]["image:free"]["lines"], ["/efi has under 200 MiB free"])
+        self.assertEqual(sorted(d["steamos3"]), ["after:boot-state", "after:failed-units", "image:free"])
+        self.assertEqual({k: v["lines"] for k, v in d["kdelinux"].items()}, {"image:free": ["/usr is at least 90% full"]})
         # pearOS (pearos.md, What GuestTest2 found): its stock boot sound has no sound card to play on in the VM
         self.assertEqual({k: v["lines"] for k, v in d["pearos2611"].items()},
                          {"after:boot-state": ["state degraded"], "after:failed-units": ["failed bootsound.service"]})
@@ -620,7 +630,7 @@ class FakeJobs:
         if self.began and on_began:
             on_began()
         if self.hold:
-            self.ev.wait(20)
+            self.ev.wait(2 * HANG_S)
         with self.mu:
             self.running[host] -= 1
         return 0, hostjob.job_dir(env, name, attempt, subdir), {"submitted": 1, "began": 2, "ended": 3, "exit": 0}, None
@@ -639,7 +649,7 @@ def make(cells, io=None, jobs=None, word=None, hosts=("chopin", "cinqcent"), **k
 
 
 class Pool(unittest.TestCase):
-    def wait_for(self, fn, t=5):
+    def wait_for(self, fn, t=HANG_S):
         t0 = time.time()
         while not fn():
             self.assertLess(time.time() - t0, t, "timed out")
@@ -662,7 +672,7 @@ class Pool(unittest.TestCase):
         time.sleep(0.05)
         self.assertEqual(len(jobs.calls), 3)
         jobs.release()
-        th.join(10)
+        th.join(HANG_S)
         self.assertEqual(jobs.peak["chopin"], 3)
         self.assertEqual(len(jobs.calls), 8)
 
@@ -685,7 +695,7 @@ class Pool(unittest.TestCase):
         self.wait_for(lambda: len(jobs.calls) >= 3)
         jobs.calls[2]["began"]()
         jobs.release()
-        th.join(10)
+        th.join(HANG_S)
 
     def test_big_jobs_one_at_a_time(self):
         names = ["zorin18", "pop24", "debian12"]
@@ -703,7 +713,7 @@ class Pool(unittest.TestCase):
         self.assertEqual(len(started & {"zorin18", "pop24"}), 1)   # zorin18 13, pop24 12: both big
         self.assertIn("debian12", started)
         jobs.release()
-        th.join(10)
+        th.join(HANG_S)
         self.assertEqual(len(jobs.calls), 3)
 
     def test_d_and_m(self):
@@ -1068,7 +1078,7 @@ class Reruns(unittest.TestCase):
             done = threading.Event()
             t = threading.Thread(target=lambda: (r.run(), done.set()), daemon=True)
             t.start()
-            self.assertTrue(done.wait(10), "the run never ended")
+            self.assertTrue(done.wait(HANG_S), "the run never ended")
         self.assertEqual(r.line["chopin"], 0)
         self.assertEqual([c["guest"] for c in jobs.calls], ["arch"])
 
@@ -2351,7 +2361,7 @@ class Identity(unittest.TestCase):
 
     def test_the_hosts_are_asked_at_once(self):
         io_, rs = FakeIO(), RS(Word(all_=True), hosts=("chopin", "cinqcent", "copland"))
-        both = threading.Barrier(3, timeout=10)
+        both = threading.Barrier(3, timeout=HANG_S)
         real = io_.script
 
         def script(host, script, data, timeout=120):
@@ -3154,9 +3164,8 @@ class RunnerBlocks(unittest.TestCase):
                 pass
 
         def lost_soon(f):
-            for _ in range(200):
-                if f.lost():
-                    break
+            t0 = time.monotonic()
+            while not f.lost() and time.monotonic() - t0 < HANG_S:
                 time.sleep(0.01)
             return f.lost()
 
@@ -3507,25 +3516,50 @@ class ParallelHashing(unittest.TestCase):
             self.assertEqual({k: got[p] for k, p in self.paths.items()}, self.want)
             self.assertIsNone(got[missing])
 
-    def test_the_pool_reads_at_once(self):
-        live, peak, mu = [0], [0], threading.Lock()
-        real = tool_guest.sha256_file
+    def most_readers(self, spins):
+        """The most files hash_files reads at once, of the three.  No reader is done before each file's
+        thread has come: to read too, or to a lock that another holds.  So the count hangs on no
+        thread's speed; a pool that never sends all three costs HANG_S, and the count stands."""
+        real, mu, all_here = tool_guest.sha256_file, threading.Lock(), threading.Event()
+        come, live, peak = set(), [0], [0]
 
-        def slow(p):
+        def here():
+            come.add(threading.get_ident())
+            if len(come) == len(self.paths):
+                all_here.set()
+
+        class Lock:
+            def __init__(self):
+                self.lock = threading.Lock()
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    with mu:
+                        here()
+                    self.lock.acquire()
+
+            def __exit__(self, *_):
+                self.lock.release()
+
+        def read(p):
             with mu:
                 live[0] += 1
                 peak[0] = max(peak[0], live[0])
-            time.sleep(0.05)
+                here()
+            if not all_here.wait(HANG_S):
+                all_here.set()         # the other readers needn't wait as long again
             with mu:
                 live[0] -= 1
             return real(p)
-        with mock.patch.object(tool_guest, "sha256_file", slow), mock.patch.object(tool_guest, "rotational", lambda dev: False):
-            tool_guest.hash_files(list(self.paths.values()), jobs=4)
-        self.assertGreater(peak[0], 1)
-        peak[0] = 0
-        with mock.patch.object(tool_guest, "sha256_file", slow), mock.patch.object(tool_guest, "rotational", lambda dev: True):
-            tool_guest.hash_files(list(self.paths.values()), jobs=4)
-        self.assertEqual(peak[0], 1)   # one disk that spins: one reader
+        with mock.patch.object(tool_guest, "sha256_file", read), mock.patch.object(tool_guest, "rotational", lambda dev: spins), \
+                mock.patch.object(tool_guest, "threading", mock.Mock(wraps=threading, Lock=Lock)):
+            got = tool_guest.hash_files(list(self.paths.values()), jobs=4)
+        self.assertEqual({k: got[p] for k, p in self.paths.items()}, self.want)
+        return peak[0]
+
+    def test_the_pool_reads_at_once(self):
+        self.assertEqual(self.most_readers(spins=False), 3)
+        self.assertEqual(self.most_readers(spins=True), 1)   # one disk that spins: one reader
 
     def test_identities_over_guests_as_identity_of_each(self):
         with mock.patch.object(tool_guest, "qemu_info", lambda p: {"ok": True}):

@@ -346,9 +346,22 @@ def test_logcmp():
     j2 = put("j2.log", json_log(TEXT_LOG).replace("8 bytes were erased", "9 bytes were erased"))
     rc, out = run("logcmp", t, j2)
     check(rc == 1 and "9 bytes" in out, "logcmp: another line fails, shown")
-    j4 = put("j4.log", json_log(TEXT_LOG).replace("(pid 1088, chronyd)", "(pid 1088, chronyd2)"))
-    rc, out = run("logcmp", t, j4)
-    check(rc == 1 and "chronyd2" in out, "logcmp: umount-tree's lines by pid and namespace only: another process fails")
+    # The rescuer's own services come and go (HoltTest2 debian13-stack+json,
+    # t2h-20261228T0136-2cfa: fwupd, upowerd and xfs_scrub_all in one log).
+    own = "unmounting /mnt/bko-target in mnt:[4026532400] (pid 1200, %s)\n"
+    done = "==== stage restore done\n"
+    more = put("t4.log", TEXT_LOG.replace(done, own % "fwupd" + own % "xfs_scrub_all" + done))
+    j4 = json_log(TEXT_LOG)
+    for a, b, what in ((more, j, "text"), (t, put("j4.log", j4.replace(done, own % "upowerd" + done)), "--json")):
+        rc, out = run("logcmp", a, b)
+        check(rc == 0, "logcmp: more of the rescuer's own services in umount-tree's lines of the %s log are no difference (%s)" % (what, " ".join(out.split())[-160:]))
+    for what, text in {
+        "one of the restore's own programs in umount-tree's lines": j4.replace(done, own % "rustic-bko" + done),
+        "another path in umount-tree's lines": j4.replace(done, (own % "upowerd").replace("bko-target", "bko-target2") + done),
+        "none of umount-tree's lines": "".join(l for l in j4.splitlines(True) if not l.startswith("unmounting ")),
+    }.items():
+        rc, out = run("logcmp", t, put("j4.log", text))
+        check(rc == 1, "logcmp: %s fails (%s)" % (what, " ".join(out.split())[-160:]))
     j3 = put("j3.log", json_log(TEXT_LOG).replace("7 bytes, sha256", "8 bytes, sha256"))
     rc, out = run("logcmp", t, j3)
     check(rc == 1, "logcmp: a private write whose size isn't the text's fails")

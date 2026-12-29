@@ -142,6 +142,165 @@ fn one_on_an_lv_that_is_mounted_whole_is_no_matter() {
     }
 }
 
+/// The user, 2026-12-28: what is in a LUKS container on an LV is refused as one on
+/// the LV itself, and what is on an md array that runs there; so is a container,
+/// or an md member, that was closed.
+#[test]
+fn in_place_a_container_on_an_lv_is_refused_until_accepted() {
+    use crate::probe::{luks, md};
+    const ID: &str = "0f0e0d0c-1111-4222-8333-444455556666";
+    let line = |dir: &str, at: &str| mount(91, ("251:42", "/dev/mapper/mine"), dir, at);
+    let over = mount(92, ("8:177", "/dev/sdl1"), "/", "/srv").replacen(" 1 ", " 91 ", 1);
+    let member = md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    let header = luks::sample::luks2(ID, "");
+    let shut = "but it was closed when the dump was made, so no backup of files has what is on it: this may be its only copy, ";
+    let (open, run_it) = (
+        "open it (cryptsetup open) and mount it",
+        "assemble its array (mdadm --assemble) and mount it",
+    );
+    let ext = "dm-42: its ext4 \"mine\" is on ";
+    let on_md = "md0: its ext4 \"mine\" is on ";
+    let md_line = |dir: &str, at: &str| mount(91, ("9:0", "/dev/md0"), dir, at);
+    // (Dev, mounts: None closed.)
+    for (on, mounts, want, starts, says) in [
+        (
+            &header,
+            None,
+            Some(("unmounted", Some(open))),
+            "nas/vault: its LUKS container is on /dev/vdd1 right now, on LVM ",
+            shut,
+        ),
+        (
+            &member,
+            None,
+            Some(("unmounted", Some(run_it))),
+            "nas/vault: its md array member",
+            shut,
+        ),
+        (
+            &header,
+            Some(vec![]),
+            Some(("unmounted", None)),
+            ext,
+            "it was mounted nowhere when the dump was made",
+        ),
+        (
+            &header,
+            Some(vec![line("/sub", "/mnt/y")]),
+            Some(("part", Some("mount it whole"))),
+            ext,
+            "(only its directory /sub)",
+        ),
+        (
+            &header,
+            Some(vec![line("/", "/srv"), over]),
+            Some(("hidden", None)),
+            ext,
+            "it was hidden when the dump was made",
+        ),
+        (&header, Some(vec![line("/", "/srv")]), None, "", ""),
+        // (On a running array.)
+        (
+            &member,
+            Some(vec![]),
+            Some(("unmounted", None)),
+            on_md,
+            "it was mounted nowhere when the dump was made",
+        ),
+        (
+            &member,
+            Some(vec![md_line("/sub", "/mnt/y")]),
+            Some(("part", Some("mount it whole"))),
+            on_md,
+            "(only its directory /sub)",
+        ),
+        (&member, Some(vec![md_line("/", "/srv")]), None, "", ""),
+    ] {
+        let runs = *on == member && mounts.is_some();
+        let t = machine("not-in-backup-in-lvm", "", "");
+        let on = on[..on.len().min(64 * MIB)].to_vec();
+        lvm_disk(&t, &[("vault", 16, on)]);
+        data_disk(&t, "sdl", (8, 176), &mbr_disk(&ext4(0x55, "new")));
+        let hides = matches!(want, Some(("hidden", _)));
+        if !hides {
+            mounted(&t, &mount(93, ("8:177", "/dev/sdl1"), "/", "/mnt/new"));
+        }
+        if let Some(mounts) = &mounts {
+            let uuid = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+            let mut fs = vec![0u8; 48 * MIB];
+            put(&mut fs, 0, &small(0x66, "mine"));
+            if runs {
+                array(&t, "1.2", &["dm-21"], &fs);
+            } else {
+                mapped(&t, 42, ["mine", &uuid, "dm-21"], &fs);
+            }
+            mounts.iter().for_each(|m| mounted(&t, m));
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let (it, args) = (itself(&t, &DISKS), in_place(&DISKS));
+        let p = only_copies(&v, &it, &args, &[]);
+        assert_eq!(p.len(), usize::from(want.is_some()), "{starts}: {p:?}");
+        let (Some((why, way)), Some(p)) = (want, p.first()) else {
+            continue;
+        };
+        assert!(p.text.starts_with(starts), "{}", p.text);
+        assert!(p.text.contains(says), "{}", p.text);
+        assert!(p.text.contains("doesn't show which"), "{}", p.text);
+        let said = why_and_way(p);
+        assert_eq!(said.0, why);
+        assert!(way.is_none() || said.1 == way, "{said:?}");
+        // As the text names it, or by the kernel's name.
+        let dev = p.str_field("dev").unwrap();
+        assert!(
+            p.text.contains(&format!("--accept-empty {dev} ")),
+            "{}",
+            p.text
+        );
+        assert!(p.field("disks").is_none(), "{p:?}");
+        let other = match (runs, mounts.is_some()) {
+            (true, _) => "md0",
+            (false, true) => "dm-42",
+            (false, false) => "dm-21",
+        };
+        for name in [dev, other] {
+            let (code, text) = load(
+                &v,
+                &it,
+                &[&strs(&args)[..], &["--accept-empty", name]].concat(),
+            );
+            assert_eq!(code, EXIT_OK, "{name}: {text}");
+        }
+        let blank = rescue(&["vdc", "vdd", "vde"]);
+        let maps = ["--map", "sda=vdc", "--map", "sdk=vdd", "--map", "sdl=vde"];
+        let (code, text) = load(&v, &blank, &maps);
+        assert_eq!(code, EXIT_OK, "{text}");
+        assert!(!text.contains("only copy"), "{text}");
+    }
+}
+
+/// Not an md member that was kicked out of an array that was running without it:
+/// a stale copy of what that has.
+#[test]
+fn a_stale_md_member_on_an_lv_is_no_only_copy() {
+    let member = crate::probe::md::sample::v1(64 * MIB, 4096, "nas:0", 1, 0, 0);
+    let t = machine("not-in-backup-stale-on-lvm", "", "");
+    lvm_disk(&t, &[("vault", 16, member)]);
+    let mut v = run(&t, true, FakeRunner::default());
+    let (it, args) = (itself(&t, &DISKS[..2]), in_place(&DISKS[..2]));
+    let notes = |v: &Value| {
+        let all = planned(v).notes;
+        all.iter().filter(|n| n.contains("nas/vault")).count()
+    };
+    assert_eq!((only_copies(&v, &it, &args, &[]).len(), notes(&v)), (1, 1));
+    let dms = v.arr_at(&["storage", "dm_devices"]).iter();
+    let mut its = dms.filter(|d| d.get_str("name") == Some("dm-21"));
+    let id = its.next().unwrap().str_at(&["content", "uuid"]).unwrap();
+    let array = format!(r#"[{{"name": "md7", "md": {{"uuid": "{id}"}}}}]"#);
+    let arrays = crate::json::parse(&array).unwrap();
+    v.at_mut(&["storage"]).unwrap().put("md_arrays", arrays);
+    assert_eq!((only_copies(&v, &it, &args, &[]).len(), notes(&v)), (0, 0));
+}
+
 /// As on Proxmox: two running containers' volumes, one of the host's own that
 /// is mounted, swap, and a virtual machine's disk, which the backup has an image
 /// of.  One problem names the two; each takes its own --accept-empty.
@@ -219,18 +378,95 @@ fn in_place_lvs_on_two_disks_are_one_problem() {
     }
 }
 
-/// No recorded machine has such an LV.
+/// No recorded machine has such an LV, nor such a filesystem on what is on one.
 #[test]
 fn no_recorded_machine_is_asked_about_an_lv() {
     for name in recorded() {
         let v = super::super::corpus_dump(&name);
-        if crate::covered::tree_of(&v).is_some() {
-            continue;
-        }
         let layout = Layout::from_json(v.clone()).unwrap();
         let lv = |d: &str| crate::load::unbacked::lv_name(&layout, d);
         let all = planned(&v).unbacked;
-        let all: Vec<_> = all.iter().filter_map(|x| lv(&x.dev)).collect();
+        let with = |d: &String| [vec![d.clone()], layout.slaves(d)].concat();
+        let all = all.iter().flat_map(|x| with(&x.dev));
+        let all: Vec<_> = all.filter_map(|d| lv(&d)).collect();
         assert!(all.is_empty(), "{name}: {all:?}");
+    }
+}
+
+/// An ordinary system: a partition of an md array on an LV, and a volume in LUKS on an
+/// md array on one, that nothing had mounted.  Before 2026-12-28, a note alone.
+#[test]
+fn in_place_what_is_more_layers_over_an_lv_is_refused_until_accepted() {
+    use super::beside_raw::member;
+    const ID: &str = "0f0e0d0c-1111-4222-8333-444455556666";
+    const TWO: [(&str, &str); 2] = [("sda", "vdc"), ("sdk", "vdd")];
+    let add = |t: &Tree, luks: bool, up: bool| {
+        lvm_disk(t, &[("vault", 16, member())]);
+        let (nr, dev) = if luks {
+            array(
+                t,
+                "1.2",
+                &["dm-21"],
+                &crate::probe::luks::sample::luks2(ID, ""),
+            );
+            let uuid = format!("CRYPT-LUKS2-{}-mine", ID.replace('-', ""));
+            let mut fs = vec![0u8; 48 * MIB];
+            put(&mut fs, 0, &small(0x66, "mine"));
+            mapped(t, 42, ["mine", &uuid, "md0"], &fs);
+            ("251:42", "mapper/mine")
+        } else {
+            let mut img = mbr_disk(&ext4(0x66, "mine"));
+            img.resize(72 * MIB, 0);
+            array(t, "1.2", &["dm-21"], &img);
+            t.partition("md0", "md0p1", "259:0", 1, START, SECTORS, &img);
+            ("259:0", "md0p1")
+        };
+        if up {
+            mounted(t, &format!("91 22 {nr} / /srv rw - ext4 /dev/{dev} rw"));
+        }
+    };
+    for (luks, starts, names) in [
+        (
+            false,
+            "md0: its partition md0p1 (ext4) was mounted nowhere when the dump was made, so no backup of files has what is in it; the LVM physical volume sdk1 (UUID ",
+            &["md0"][..],
+        ),
+        (
+            true,
+            "dm-42: its ext4 \"mine\" is on /dev/vdd1 right now, on LVM (or one that a restore",
+            &["dm-42", "mine"],
+        ),
+    ] {
+        let t = machine("not-in-backup-over-lvm", "", "");
+        add(&t, luks, false);
+        let v = run(&t, true, FakeRunner::default());
+        let (on, args) = (itself(&t, &TWO), in_place(&TWO));
+        let blank = rescue(&["vdc", "vdd"]);
+        let was = problems(&v, &blank, &args, &[]);
+        let (of, was) = (|p: &Problem| p.code == ProblemCode::OnlyCopy, was);
+        assert!(!was.iter().any(of), "{luks}: {was:?}");
+        let p = only_copies(&v, &on, &args, &[]);
+        assert_eq!(p.len(), 1, "{luks}: {p:?}");
+        assert!(p[0].text.starts_with(starts), "{luks}: {}", p[0].text);
+        let give = format!(
+            "before restoring onto /dev/vdd, or give --accept-empty {} to restore",
+            names[0]
+        );
+        assert!(p[0].text.contains(&give), "{luks}: {}", p[0].text);
+        assert_eq!(
+            why_and_way(&p[0]),
+            ("unmounted", Some("mount it")),
+            "{luks}"
+        );
+        assert_eq!(p[0].field("undated"), Some(&Value::Bool(true)), "{luks}");
+        for name in names {
+            let p = problems(&v, &on, &args, &["--accept-empty", name]);
+            assert_eq!(p, was, "{luks}: {name}");
+        }
+        // Mounted, it is in the backup.
+        let t = machine("not-in-backup-over-lvm", "", "");
+        add(&t, luks, true);
+        let v = run(&t, true, FakeRunner::default());
+        assert!(only_copies(&v, &on, &args, &[]).is_empty(), "{luks}");
     }
 }

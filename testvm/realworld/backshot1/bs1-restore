@@ -3,7 +3,7 @@
 # rescue stick, from the backup drive.
 #
 # Usage: bs1-restore --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT]
-#                    [--reformat MOUNT=TYPE]... [--load-wipes] RUN
+#                    [--reformat MOUNT=TYPE]... [--strict-note] [--load-wipes] RUN
 #
 # SERIAL has to be the internal disk's, repeated here on purpose.  Reads the whole
 # backup again first, and wipes nothing unless that passes and the restore plan
@@ -58,20 +58,25 @@
 # and its own dry run says so, plan-erase.txt), and fails after the commit if load skipped
 # the partition, format or restore stage ("# ---- STAGE: done already").
 # The attempt's load-wipes file marks such a restore.
+#
+# --strict-note makes the strict comparison (STRICT, below) a note for this
+# restore: the way on after a difference that turned out to be no fault of the
+# restore's.  backshot1 gives it for BS1_STRICT_NOTE=1.
 
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
 
 # The strict comparison (README.md, "Before the first boot: the strict
 # comparison"): the restored tree against the baseline's manifest, with
-# nothing excused that a boot may change.  note: what it finds is printed and
-# kept (strict.txt), and stops nothing here, nor does it if it can't be made.
-# bs1-verify fails on what it found restored wrong.  check: either one fails
-# the restore, before the boot loader is redone.  Its runs on real machines
-# so far are in the README.
-# DECISION(bs1-strict-layout): note until one clean btrfs run and one clean
-# ZFS or FreeBSD run, then check.  Alternative: check now.  User, 2026-12-27.
-STRICT=note
+# nothing excused that a boot may change.  check: a difference, or that it
+# can't be made, fails the restore before the boot loader is redone; what it
+# found is kept (strict.txt), and strict_stops says how to go on.  note: it is
+# printed and kept, and stops nothing here; bs1-verify fails on what it found
+# restored wrong.  Its runs on real machines are in the README.
+# DECISION(bs1-strict-layout): check, since 2026-12-28, once btrfs (Parrot 7.5)
+# and FreeBSD (MidnightBSD 4.1 on UFS) had a clean run each.  Alternative: note,
+# as before.  User, 2026-12-27.
+STRICT=check
 
 ERASE= PLAN_ONLY=no DETACH=no RUN_NAME= WIPED=no LOAD_WIPES=no
 ARGS=() REFORMAT=()
@@ -85,6 +90,7 @@ while [[ $# -gt 0 ]]; do
         --erase-serial) ERASE=$2; ARGS+=("$1" "$2"); shift 2 ;;
         --plan-only) PLAN_ONLY=yes; ARGS+=("$1"); shift ;;
         --load-wipes) LOAD_WIPES=yes; ARGS+=("$1"); shift ;;
+        --strict-note) STRICT=note; ARGS+=("$1"); shift ;;
         --detach) DETACH=yes; shift ;;
         --fit-largest) FIT=$2; ARGS+=("$1" "$2"); shift 2 ;;
         --reformat) [[ ${2:-} == /*=* ]] || { echo "--reformat wants MOUNT=TYPE" >&2; exit 2; }
@@ -93,7 +99,7 @@ while [[ $# -gt 0 ]]; do
         *) RUN_NAME=$1; ARGS+=("$1"); shift ;;
     esac
 done
-[[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... [--load-wipes] RUN" >&2; exit 2; }
+[[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... [--strict-note] [--load-wipes] RUN" >&2; exit 2; }
 # FreeBSD's load --erase is gpart destroy -F and a 1 MiB dd, which leaves
 # GELI's and ZFS's end-of-disk labels: the script's own wipe below stays.
 if [[ $LOAD_WIPES == yes && -n $FREEBSD ]]; then
@@ -335,6 +341,7 @@ stick_role() {
 
 step "preflight"
 say "restoring run $RUN_NAME, attempt $(basename "$ATTEMPT")"
+[[ $STRICT == check ]] || say "--strict-note: the strict comparison before the first boot is a note for this restore, and won't stop it"
 [[ $LOAD_WIPES == no ]] || say "--load-wipes: the script's release and wipe skipped: bko-holt load --erase does them"
 MARKER=/cdrom/.disk/backotter.json
 [[ -z $FREEBSD ]] || MARKER=/.disk/backotter.json
@@ -934,6 +941,16 @@ step "comparing the restored tree with the baseline, before its first boot"
 # The baseline is from the running source, just before the backup: the
 # snapshot's own metadata, on stdin, tells what changed in between from what
 # came back wrong (bs1-manifest, strict).
+#
+# strict_stops: what a restore that stops here leaves, and how to go on, as the
+# caller shows the log's end alone.  The tree stays mounted, to be looked at, and
+# holds up the next restore's preflight: load's close stage lets go of the disk.
+strict_stops() {
+    say "the files are restored, but not the boot loader: don't boot this system.  Its tree is still mounted at /mnt/bko-target"
+    say "look at $ATTEMPT: strict.txt (\"restored wrong\" is the restore's fault), strict.err and restore.log"
+    say "to restore again, first let go of the disk, here as root: $(printf '%q ' "${LOAD[@]}")--only close --commit"
+    say "then, if the difference is no fault of the restore's: BS1_STRICT_NOTE=1 backshot1 --on TESTBED phase2 $RUN_NAME, with this restore's other options (bs1-restore: --strict-note).  It wipes and restores again, with this comparison as a note"
+}
 strict_rc=0
 if [[ -n $strict_skip ]]; then
     strict_out="left out ($strict_skip)"
@@ -958,7 +975,7 @@ else
 fi
 strict_out="the strict comparison, before the first boot: $strict_out"
 if [[ $strict_rc -ne 0 ]]; then
-    [[ $STRICT != check || $UNNAMED == yes ]] || die "$strict_out"
+    [[ $STRICT != check || $UNNAMED == yes ]] || { strict_stops; die "$strict_out"; }
     strict_out+="; a note, which stops nothing"
 fi
 say "$strict_out"

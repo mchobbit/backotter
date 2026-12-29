@@ -61,6 +61,9 @@ pub mod live;
 use crate::config::{self, Config, Keep, Keyboard, LeftOut, Room, Target};
 use crate::exit::{Exit, Stop};
 use crate::installid::InstallId;
+use crate::program::Program;
+use crate::run::bundle;
+use crate::run::place::{Kind, Places};
 use crate::run::report::Report;
 use crate::run::{Host, Start, Zeroed, decide};
 use crate::rustic::{Cache, Dumped, Probe, Repo, Rustic, Snapshot};
@@ -81,7 +84,7 @@ pub const HINT_WARNING: &str = "A password hint, if you want one: bko-rescue sho
 
 /// What setup asks of the machine, beyond a run's `Host`.
 pub trait SetupHost: Host {
-    /// Itself as a run's `Host` (no trait upcasting before Rust 1.86).
+    /// Itself as a run's `Host` (from when the floor was below 1.86, the first Rust with trait upcasting).
     fn host(&mut self) -> &mut dyn Host;
     /// The machine's mounts, fstab, block devices and disks
     /// (tree/others.rs's facts, gathered as a run gathers them).
@@ -99,9 +102,13 @@ pub trait SetupHost: Host {
     ///
     /// It can't be read.
     fn running(&self) -> Result<(PathBuf, Vec<u8>), Stop>;
-    /// Where `bko-backup` is linked to the installed bundle's
+    /// Where `bko-backup` is linked to the tarball's installed bundle's
     /// (`/usr/local/sbin`); None: no link.
     fn sbin(&self) -> Option<PathBuf>;
+    /// The two folders a bundle may be installed in (run/place.rs).
+    fn places(&self) -> Places {
+        Places::default()
+    }
     /// The type of the file system mounted at P (its mount's root).
     fn fs_type(&self, p: &Path) -> Option<String>;
     /// What starts runs here (Setup step 11).
@@ -232,6 +239,14 @@ struct Previous {
     lvm_live: Vec<state::HeldLv>,
 }
 
+/// Where setup's bundle comes from.
+enum Origin {
+    /// An unpacked tarball's, to be installed.
+    Tarball(install::Source),
+    /// The package's, used where it is.
+    Package(install::Staged),
+}
+
 /// `state::SETUP_MADE`'s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Made {
@@ -239,6 +254,9 @@ struct Made {
     repository_id: String,
     /// The recovery key was added to it.
     recovery_key: bool,
+    /// Setup made it.  False: it was there before, and only its recovery
+    /// key is setup's, so setup again judges it as any other.
+    made: bool,
 }
 
 fn made_json(m: &Made) -> String {
@@ -246,6 +264,7 @@ fn made_json(m: &Made) -> String {
         .set("install_id", m.install_id.as_str())
         .set("repository_id", m.repository_id.as_str())
         .set("recovery_key", m.recovery_key)
+        .set("made", m.made)
         .build()
         .pretty()
 }
@@ -259,6 +278,8 @@ fn parse_made(t: &str) -> Option<Made> {
             .filter(|r| crate::rustic::parse::is_id(r))?
             .to_string(),
         recovery_key: matches!(v.get("recovery_key"), Some(Value::Bool(true))),
+        // (An earlier version's, which has no `made`, wrote only those.)
+        made: !matches!(v.get("made"), Some(Value::Bool(false))),
     })
 }
 
@@ -880,6 +901,11 @@ fn steps(
     h.start(Start::Setup, &mut |l| rep.say(l))?;
     *started = true;
     let stop = h.stop_flag();
+    // One bundle on a machine: which, before anything else.
+    let (exe, bytes) = h.running()?;
+    let places = h.places();
+    let kind = places.for_setup(&exe)?;
+    let home = places.folder(kind).to_path_buf();
     // A container, among the rest "Refused in v1" names: special::check.
     let sched = h.scheduler()?;
     let paths = h.paths().clone();
@@ -888,20 +914,35 @@ fn steps(
     let full = dump(h, &[])?;
     crate::special::check(&full, &h.special())?;
     // 2. The bundle: found, checked, and where it goes closed to others,
-    // now; installed once the repository is judged.
-    let (exe, bytes) = h.running()?;
-    let folder = ask
-        .bundle()
-        .or_else(|| exe.parent().map(Path::to_path_buf))
-        .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
-    let src = install::find(&folder, install::arch())?;
-    install::check_places(&paths.bundle, h.sbin().as_deref())?;
+    // now; installed once the repository is judged.  The package's is
+    // where it stays.
+    let named = ask.bundle();
+    let from = if kind == Kind::Package {
+        if let Some(b) = named.filter(|b| places.kind_of(&b.join(install::BACKUP)) != Some(kind)) {
+            return Err(bad_answer(format!(
+                "the answers' `bundle` is {}, but this is the package's bko-backup, whose bundle is {}: leave `bundle` out",
+                b.display(),
+                home.display()
+            )));
+        }
+        Origin::Package(install::in_place(&home, &bytes)?)
+    } else {
+        let folder = named
+            .or_else(|| exe.parent().map(Path::to_path_buf))
+            .ok_or_else(|| failed("bundle", "the running program has no folder"))?;
+        let src = install::find(&folder, install::arch())?;
+        install::check_places(&home, h.sbin().as_deref())?;
+        Origin::Tarball(src)
+    };
+    let sbin = h.sbin();
+    let link_in = sbin.as_deref().filter(|_| kind == Kind::Local);
     // The install ID: the earlier one, unless --new-id; that of the
     // repository an earlier setup made and didn't finish; else one made
     // now (a local store's `root-<uuid>` folder may yet be adopted).
     let made = prev
         .made
         .as_ref()
+        .filter(|m| m.made)
         .filter(|m| o.new_id || prev.id.as_ref().is_none_or(|p| *p == m.install_id));
     let mut install_id = match (&prev.id, o.new_id, made) {
         (p, _, Some(m)) if p.as_ref() != Some(&m.install_id) => {
@@ -1061,12 +1102,20 @@ fn steps(
     ));
     // 2. The bundle written beside the installed one and checked: setup
     // runs its rustic-bko; it goes in place once the repository is judged
-    // and made (dropped before then: removed).
-    let staged = install::stage(&src, &paths.bundle, h.sbin().as_deref(), &bytes)?;
-    let rustic_exe = staged.dir().join(crate::run::bundle::RUSTIC);
+    // and made (dropped before then: removed).  Setup runs a copy of its
+    // rustic-bko, as checked here.
+    let staged = match from {
+        Origin::Tarball(src) => install::stage(&src, &home, link_in, &bytes)?,
+        Origin::Package(staged) => staged,
+    };
+    let programs = bundle::open(staged.dir(), &paths.work)?;
+    if kind == Kind::Package {
+        // (It may have been upgraded since it was checked above.)
+        bundle::same_round(&programs, &bko_holt::bytes::sha256_hex(&bytes))?;
+    }
+    let rustic_exe = programs.rustic;
     // 4. The target reached, the store opened.  This machine's folder on a
     // store is made only when its repository is.
-    state::ensure_dir(&paths.work).map_err(|e| failed("work", e))?;
     let mut store: Option<Store> = None;
     let mut top: Option<PathBuf> = None;
     let mut repo: Option<Repo> = match &chosen {
@@ -1322,7 +1371,10 @@ fn steps(
         prev.config
             .as_ref()
             .is_some_and(|c| c.repository_id == *id && c.recovery_key)
-            || made.is_some_and(|m| m.repository_id == *id && m.recovery_key)
+            || prev
+                .made
+                .as_ref()
+                .is_some_and(|m| m.repository_id == *id && m.recovery_key)
     });
     let make_key = ask.recovery(has_key)?;
     if make_key {
@@ -1401,6 +1453,7 @@ fn steps(
                 install_id: install_id.clone(),
                 repository_id: c.id.clone(),
                 recovery_key: false,
+                made: true,
             };
             state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
                 .map_err(|e| {
@@ -1416,15 +1469,21 @@ fn steps(
         if let (Some(w), Some(rp)) = (&words, repo.as_ref()) {
             add_recovery_key(&r, &rustic_exe, &paths.work, stop, w, &cfg_id, rp, rep)
                 .map_err(|e| with_made(e, made_now))?;
-            if made_new {
-                // Setup again knows the key is there.
-                let mark = Made {
-                    install_id: install_id.clone(),
-                    repository_id: cfg_id.clone(),
-                    recovery_key: true,
-                };
-                let _ =
-                    state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes());
+            // Setup again knows the key is there, should this one stop.
+            let mark = Made {
+                install_id: install_id.clone(),
+                repository_id: cfg_id.clone(),
+                recovery_key: true,
+                made: made_new
+                    || made
+                        .is_some_and(|m| m.install_id == install_id && m.repository_id == cfg_id),
+            };
+            if let Err(e) =
+                state::write_file(&paths.state, state::SETUP_MADE, made_json(&mark).as_bytes())
+            {
+                rep.note(format!(
+                    "setup couldn't note that it added a recovery key ({e}): if it stops before its end, the next setup doesn't know of the key and offers to make one; this key's 12 words open the repository all the same"
+                ));
             }
         }
         Ok((r, cfg_id, made_new))
@@ -1460,8 +1519,11 @@ fn steps(
         recovery_key = true;
     } else if recovery_key {
         rep.say("no new recovery key: the earlier one's words still open the repository");
-    } else {
+    } else if made_new {
         rep.note("no recovery key: only the password opens the repository");
+    } else {
+        // An earlier setup may have added one and not have noted it.
+        rep.note("no recovery key was made: only the password opens the repository, unless an earlier setup showed you 12 words for it, which then still open it");
     }
     for l in offers::luks_lines(&offers::luks(&layout)) {
         rep.say(&l);
@@ -1574,40 +1636,22 @@ fn steps(
     // The config as a run reads it.
     Config::parse(&cfg.to_json().pretty()).map_err(|e| with_made(failed("config", e), made_ref))?;
     // 2. The bundle in place, now that the repository is judged and made.
+    // (A package may have come since setup started.)
     stopped(stop).map_err(|e| with_made(e, made_ref))?;
-    for l in staged
-        .commit(h.sbin().as_deref())
-        .map_err(|e| with_made(e, made_ref))?
-    {
+    places.for_setup(&exe).map_err(|e| with_made(e, made_ref))?;
+    for l in staged.commit(link_in).map_err(|e| with_made(e, made_ref))? {
         rep.say(&l);
     }
     // The state as one change: config.json last, an earlier password and
     // REST URL zeroed once replaced.
     stopped(stop).map_err(|e| with_made(e, made_ref))?;
     let sdir = &paths.state;
-    let mut changes: Vec<(&str, state::Change)> = Vec::new();
-    if prev.id.as_ref() != Some(&install_id) {
-        changes.push((
-            state::INSTALL_ID,
-            state::Change::Write(format!("{install_id}\n").into_bytes()),
-        ));
-    }
-    changes.push((
-        state::PASSWORD,
-        state::Change::Write(pw.as_str().as_bytes().to_vec()),
-    ));
-    changes.push((
-        state::REST_URL,
-        rest_url.as_ref().map_or(state::Change::Remove, |u| {
-            state::Change::Write(u.as_slice().to_vec())
-        }),
-    ));
-    // Setup again is the word that a thin pool a run stopped at has room.
-    changes.push((state::LVM_LIVE, state::Change::Remove));
-    changes.push((
-        state::CONFIG,
-        state::Change::Write(cfg.to_json().pretty().into_bytes()),
-    ));
+    let mut changes = state_changes(
+        &install_id,
+        pw.as_str().as_bytes(),
+        rest_url.as_ref().map(|u| u.as_slice()),
+        &cfg.to_json().pretty(),
+    );
     let written = state::replace_all(sdir, &changes, &[state::PASSWORD, state::REST_URL]);
     for (_, c) in &mut changes {
         if let state::Change::Write(b) = c {
@@ -1634,7 +1678,12 @@ fn steps(
     }
     // The timer and the cron line run the bundle's own bko-backup, the
     // file `bundle::verify` checks; the sbin link is for people to type.
-    let run_exe = paths.bundle.join(install::BACKUP);
+    let run_exe = home.join(install::BACKUP);
+    if kind == Kind::Package {
+        if let Some(l) = sbin.and_then(|s| install::first_on_path(&s, &run_exe)) {
+            rep.note(l);
+        }
+    }
     let seed = u32::from_le_bytes(h.random());
     stopped(stop)?;
     let stop_s = schedule::stop_timeout_s(&cfg.hooks);
@@ -1654,6 +1703,29 @@ fn steps(
         repository_id: cfg_id,
         first_run,
     })
+}
+
+/// What setup writes in the state, for `state::replace_all`.  Every name is
+/// in it at each setup, an install ID that stays too: only a name that is in
+/// it has a copy that an earlier setup left put back or removed.
+fn state_changes(
+    id: &InstallId,
+    pw: &[u8],
+    rest_url: Option<&[u8]>,
+    config: &str,
+) -> [(&'static str, state::Change); 5] {
+    use state::Change::{Remove, Write};
+    [
+        (state::INSTALL_ID, Write(format!("{id}\n").into_bytes())),
+        (state::PASSWORD, Write(pw.to_vec())),
+        (
+            state::REST_URL,
+            rest_url.map_or(Remove, |u| Write(u.to_vec())),
+        ),
+        // Setup again is the word that a thin pool a run stopped at has room.
+        (state::LVM_LIVE, Remove),
+        (state::CONFIG, Write(config.as_bytes().to_vec())),
+    ]
 }
 
 /// A hint as setup keeps it: one line, at most `config::HINT_MAX`
@@ -1687,7 +1759,7 @@ pub fn check_hint(hint: Option<&str>, pw: &str) -> Result<Option<String>, String
 )]
 fn add_recovery_key(
     r: &Rustic,
-    rustic_exe: &Path,
+    rustic_exe: &Program,
     work: &Path,
     stop: Option<&'static AtomicBool>,
     w: &bko_holt::recovery::Words,
@@ -1702,7 +1774,7 @@ fn add_recovery_key(
     let done = (|| {
         r.key_add(&file).map_err(|e| failed("key_add", e))?;
         let mut check = Rustic::new(
-            rustic_exe.to_path_buf(),
+            rustic_exe.clone(),
             work,
             file.clone(),
             repo.again(),
@@ -1798,6 +1870,49 @@ mod tests {
             ),
         );
         l
+    }
+
+    /// An earlier install ID that a stopped setup left as `install-id.old`
+    /// goes at the next setup, though that one keeps the ID: a later setup
+    /// that fails doesn't put it over the newer one.
+    #[test]
+    fn a_left_install_id_goes_at_the_next_setup() {
+        let t = bko_holt::testutil::TempDir::new("bkob-setup-left-id");
+        let d = t.path().join("backotter");
+        let id =
+            |n: u8| InstallId::parse(&format!("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f{n}")).unwrap();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap();
+        let secrets = [state::PASSWORD, state::REST_URL];
+        // A setup with a new ID, killed before its password was in place.
+        state::write_install_id(&d, &id(2)).unwrap();
+        for (n, b) in [
+            ("install-id.old", format!("{}\n", id(1))),
+            (state::PASSWORD, "old horse".into()),
+            (state::CONFIG, "{}".into()),
+            ("config.json.staged", "{}".into()),
+        ] {
+            state::write_file(&d, n, b.as_bytes()).unwrap();
+        }
+        // The next reads that ID as the earlier one, and keeps it.
+        state::replace_all(
+            &d,
+            &state_changes(&id(2), b"new horse", None, "{}"),
+            &secrets,
+        )
+        .unwrap();
+        assert!(!d.join("install-id.old").exists());
+        // A later one with another ID fails: config.json's place is a folder.
+        std::fs::remove_file(d.join(state::CONFIG)).unwrap();
+        std::fs::create_dir(d.join(state::CONFIG)).unwrap();
+        let e = state::replace_all(
+            &d,
+            &state_changes(&id(3), b"third horse", None, "{}"),
+            &secrets,
+        )
+        .unwrap_err();
+        assert!(e.contains(state::CONFIG), "{e}");
+        assert_eq!(read(state::INSTALL_ID), format!("{}\n", id(2)));
+        assert_eq!(read(state::PASSWORD), "new horse");
     }
 
     fn partuuid(n: u32) -> String {
@@ -2259,6 +2374,7 @@ mod tests {
             install_id: InstallId::parse("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0").unwrap(),
             repository_id: "a".repeat(64),
             recovery_key: true,
+            made: false,
         };
         assert_eq!(parse_made(&made_json(&m)), Some(m));
         assert_eq!(parse_made("{}"), None);

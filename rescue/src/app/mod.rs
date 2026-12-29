@@ -373,6 +373,9 @@ pub struct App {
     /// And those of which the backup may have a part, or others' files for
     /// their place (`only_copy`, plan.rs `Lack::empties`): not empty then.
     pub(crate) accept_empty_part: Vec<String>,
+    /// Those of them that bko-holt doesn't recognise: erased, and nothing is made
+    /// in their place.
+    pub(crate) accept_empty_gone: Vec<String>,
     /// And the seed devices (`only_copy`'s `seed_of`) whose files the backup
     /// has, by the btrfs built on them, each with whether those are several.
     pub(crate) accept_empty_seeds: Vec<(String, bool)>,
@@ -543,6 +546,7 @@ impl App {
             accept_empty: Vec::new(),
             accept_empty_pools: Vec::new(),
             accept_empty_part: Vec::new(),
+            accept_empty_gone: Vec::new(),
             accept_empty_seeds: Vec::new(),
             accept_empty_boot: Vec::new(),
             accept_luks_defaults: Vec::new(),
@@ -972,6 +976,7 @@ impl App {
         self.accept_empty.clear();
         self.accept_empty_pools.clear();
         self.accept_empty_part.clear();
+        self.accept_empty_gone.clear();
         self.accept_empty_seeds.clear();
         self.accept_empty_boot.clear();
         self.accept_luks_defaults.clear();

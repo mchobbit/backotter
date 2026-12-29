@@ -11,6 +11,7 @@ usage:
   bko-backup stick repair [--stick ID]
   bko-backup check [--full] [--repair]
   bko-backup prune [--dry-run]   drop old backups now, free their room
+  bko-backup verify-release [--older] [--list] MANIFEST [FILE...]   check a release's signature and files
   bko-backup --version [--json]
   bko-backup --help
 
@@ -52,6 +53,12 @@ pub enum Command {
     Prune {
         dry_run: bool,
     },
+    VerifyRelease {
+        manifest: String,
+        files: Vec<String>,
+        older: bool,
+        list: bool,
+    },
 }
 
 /// Parses ARGS (without the program's name).
@@ -61,7 +68,7 @@ pub enum Command {
 /// What is wrong with them: exit status 2.
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first() else {
-        return Err("say setup, run, status, stick, check or prune".into());
+        return Err("say setup, run, status, stick, check, prune or verify-release".into());
     };
     let rest = &args[1..];
     match first.as_str() {
@@ -133,6 +140,24 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             let dry_run = f.switch("--dry-run");
             f.done()?;
             Ok(Command::Prune { dry_run })
+        }
+        "verify-release" => {
+            let (options, mut files): (Vec<String>, Vec<String>) =
+                rest.iter().cloned().partition(|a| a.starts_with('-'));
+            let mut f = Flags::new(&options, &[], &["--older", "--list"], first)?;
+            let older = f.switch("--older");
+            let list = f.switch("--list");
+            f.done()?;
+            if files.is_empty() {
+                return Err(format!("{first}: name the release's list, latest.json"));
+            }
+            let manifest = files.remove(0);
+            Ok(Command::VerifyRelease {
+                manifest,
+                files,
+                older,
+                list,
+            })
         }
         other => Err(format!("unknown command {other:?}")),
     }
@@ -282,6 +307,24 @@ mod tests {
         );
         assert_eq!(p("prune"), Ok(Command::Prune { dry_run: false }));
         assert_eq!(p("prune --dry-run"), Ok(Command::Prune { dry_run: true }));
+        assert_eq!(
+            p("verify-release latest.json"),
+            Ok(Command::VerifyRelease {
+                manifest: "latest.json".into(),
+                files: Vec::new(),
+                older: false,
+                list: false
+            })
+        );
+        assert_eq!(
+            p("verify-release --list l.json a.deb --older b.img"),
+            Ok(Command::VerifyRelease {
+                manifest: "l.json".into(),
+                files: vec!["a.deb".into(), "b.img".into()],
+                older: true,
+                list: true
+            })
+        );
     }
 
     #[test]
@@ -309,6 +352,12 @@ mod tests {
             ("prune --full", "unknown argument"),
             ("prune latest", "unknown argument"),
             ("setup --json", "unknown argument"),
+            ("", "or verify-release"),
+            ("verify-release", "name the release's list"),
+            ("verify-release --older", "name the release's list"),
+            ("verify-release l.json --json", "unknown argument"),
+            ("verify-release l.json --key x", "unknown argument"),
+            ("verify-release --list l.json --list", "given twice"),
         ] {
             let e = p(line).expect_err(line);
             assert!(e.contains(why), "{line}: {e}");
@@ -325,6 +374,7 @@ mod tests {
             "stick repair",
             "check",
             "prune",
+            "verify-release",
             "--version",
         ] {
             assert!(USAGE.contains(&format!("bko-backup {c}")), "{c}");

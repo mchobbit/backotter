@@ -574,3 +574,51 @@ fn a_pool_on_layers_beside_an_own_tree_is_refused_until_accepted() {
         }
     }
 }
+
+/// Whatever of a second disk isn't open or mounted beside an own tree, the
+/// backup wouldn't have it if it were: the dump doesn't say to mount or start
+/// it and back up again.
+#[test]
+fn nothing_on_a_second_disk_beside_an_own_tree_is_said_to_mount_and_back_up() {
+    let way = "back it up another way, as the backup of this system is its own partitions only";
+    let ext = "no backup of files has what is on it, and a restore makes it anew, empty";
+    let said = [
+        format!(
+            "sdm1 holds ext4 \"stick\" that nothing had mounted: {ext}; if it holds data, {way}"
+        ),
+        format!(
+            "LVM: active, but mounted nowhere here: nas/share (64 MiB, ext4): no backup of files has what is on them, and a restore makes them anew without it; if one holds data, {way}; a guest's is backed up as an image "
+        ),
+        format!(
+            "md0: an md array that is assembled but not started (on sdn): this dump has neither it nor what is on it, and a restore makes neither; if it holds data, {way}"
+        ),
+        format!(
+            "sdo: linux_raid_member is on the disk itself, in use by nothing here: its array isn't running, so this dump has neither the array nor what is on it, and a restore makes neither; if it holds data, {way}"
+        ),
+    ];
+    for (os, _) in OWN_DATA {
+        let t = own_machine(os);
+        data_disk(&t, "sdm", (8, 192), &mbr_disk(&ext4(0x33, "stick")));
+        share_disk(&t, false);
+        t.disk("sdn", "8:208", &member(1), 512)
+            .disk("sdo", "8:224", &member(2), 512);
+        array(&t, "1.2", &["sdn"], &[]);
+        t.file("/sys/block/md0/md/array_state", "inactive\n");
+        let w = warning_texts(&own_dump(os, &t, &[]).unwrap());
+        for s in &said {
+            let of_it = w.iter().filter(|w| w.starts_with(s)).count();
+            assert_eq!(of_it, 1, "{os}: {s}: {w:#?}");
+        }
+    }
+}
+
+/// The system's own ESP, which fstab has at /boot and nothing had mounted, is
+/// on the tree's disk: mounted, the next backup has it.
+#[test]
+fn an_own_trees_unmounted_esp_is_still_said_to_be_mounted_and_backed_up() {
+    let t = kdelinux::kdelinux_tree(false);
+    t.file("/etc/fstab", "/dev/nvme0n1p1 /boot vfat noauto 0 2\n");
+    let w = warned(&dump_of_os("KDE Linux", &t), "nvme0n1p1 holds vfat");
+    let todo = "; if it holds data, mount it and dump and back up again, or back it up another way";
+    assert!(w.len() == 1 && w[0].ends_with(todo), "{w:?}");
+}

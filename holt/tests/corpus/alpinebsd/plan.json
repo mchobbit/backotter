@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/"],
+        "system": true,
         "largest": {
           "partition": "dk2",
           "size_bytes": 13958609408,

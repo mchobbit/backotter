@@ -378,15 +378,9 @@ impl Builder<'_> {
                 self.problems.push(format!("Tiny Hat: {what} in the dump isn't what its SHA-256 says: the dump was changed or cut short, and the bytes aren't written"));
                 continue;
             }
-            if b64 == "gap" && 512 + bytes.len() as u64 > p1 * 512 {
-                self.problems.push(format!(
-                    "Tiny Hat: {what} ({} bytes from sector 1) would reach the first partition at sector {p1}",
-                    bytes.len()
-                ));
-            }
-            if b64 == "mbr_code_b64" && bytes.len() > 440 {
-                self.problems
-                    .push("Tiny Hat: the MBR's boot code in the dump is over 440 bytes".into());
+            let gap = a.get("gap").filter(|_| b64 == "gap");
+            if let Some(why) = super::snapcore::area_fault(what, &bytes, gap) {
+                self.problems.push(format!("Tiny Hat: {why}"));
             }
         }
     }

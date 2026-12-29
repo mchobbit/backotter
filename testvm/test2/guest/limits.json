@@ -11,6 +11,12 @@
    "why": "Kali is Debian testing rebuilt as kali-rolling: its one apt source is http.kali.org/kali kali-rolling (kali.sources, deb822, written by kali.postinst), which carries the security fixes too; there is no -security suite to point at, as on pikaos4 (docs/design/kali.md, What K1 found)"
   }
  },
+ "kdelinux": {
+  "image:free": {
+   "lines": ["/usr is at least 90% full"],
+   "why": "/usr is the booted version's erofs image (kde-linux_VERSION.erofs), read-only, so df always shows it 100% full; the images themselves are on the btrfs at / and /system, which this check still guards, as it does the ESP at /boot (docs/design/kde-linux.md; GuestTest2 t2v-20261228T0135-35e2, both attempts on Chopin)"
+  }
+ },
  "kinoite44": {
   "image:free": {
    "lines": ["/ is at least 90% full"],
@@ -27,6 +33,24 @@
   "after:fstab": {
    "lines": ["findmnt --verify failed", "findmnt: [E] wrong order: /var/home specified before /var"],
    "why": "Anaconda's ostree fstab lists /home (a link to var/home) before /var; findmnt resolves the link, systemd orders the mounts itself, and HoltTest1 sees the same on source and restore (bazzite.md, What B6 found)"
+  }
+ },
+ "kinoite45": {
+  "image:free": {
+   "lines": ["/ is at least 90% full"],
+   "why": "carried from kinoite44, not run yet: / is the composefs overlay, a read-only EROFS image that df always shows 100% full; the physical root's btrfs shows at /etc and /var"
+  },
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "carried from kinoite44, no GuestTest2 run yet: systemd-remount-fs fails at every boot (below). HoltTest1 p3k2 found Kinoite 45 degraded too, before and after its restore (docs/design/bazzite45-aurora.md, What P3 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed systemd-remount-fs.service"],
+   "why": "carried from kinoite44, no GuestTest2 run yet: it remounts / with fstab's options and the composefs overlay refuses. The one failed unit of Kinoite 45 in P1 and in P3 (docs/design/bazzite45-aurora.md)"
+  },
+  "after:fstab": {
+   "lines": ["findmnt --verify failed", "findmnt: [E] wrong order: /var/home specified before /var"],
+   "why": "carried from kinoite44, no GuestTest2 run yet: Anaconda's ostree fstab lists /home (a link to var/home) before /var. Kinoite 45's fstab has the same order, and HoltTest1 p3k2 got one error from findmnt --verify on the source and on the restore, but its report doesn't have the error's text"
   }
  },
  "mageia10": {
@@ -122,6 +146,10 @@
   }
  },
  "steamos3": {
+  "image:free": {
+   "lines": ["/efi has under 200 MiB free"],
+   "why": "/efi is the booted slot's efi-A or efi-B, 64 MiB each in Valve's own partition table (docs/design/steamos.md, the Disk row), so 200 MiB can never be free.  It holds the slot's GRUB alone (824 KiB used); the kernels are in each slot's root, /boot, so an update never writes one there; image:free's 90% full line still guards it (GuestTest2 t2v-20261227T2020-69ee, the before hook on Chopin)"
+  },
   "after:boot-state": {
    "lines": ["state degraded"],
    "why": "kdumpst-init.service fails at every boot of 3.9.5 (below), so the system is degraded (docs/design/steamos.md, What S1 found and What S5 found)"

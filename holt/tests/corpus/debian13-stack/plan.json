@@ -46,6 +46,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/boot", "/boot/efi", "/srv"],
+        "system": true,
         "largest": {
           "partition": "vda3",
           "size_bytes": 11272192000,
@@ -87,6 +88,7 @@
         "sector": 512,
         "table": "gpt",
         "mounts": ["/", "/boot", "/boot/efi2", "/srv"],
+        "system": true,
         "largest": {
           "partition": "vdb3",
           "size_bytes": 11272192000,

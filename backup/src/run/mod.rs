@@ -55,6 +55,7 @@ pub mod check;
 pub mod decide;
 pub mod forget;
 pub mod owed;
+pub mod place;
 pub mod prune;
 pub mod report;
 
@@ -64,6 +65,7 @@ pub mod live;
 use crate::config::Target;
 use crate::exit::{Exit, Stop};
 use crate::installid::{self, InstallId};
+use crate::program::Program;
 use crate::rustic::local::{Drive, LocalDrive};
 use crate::rustic::{AddFile, Backup, Cache, Dumped, Glob, Repo, Rustic, Snapshot, TagChange};
 use crate::snap;
@@ -72,13 +74,12 @@ use crate::store::{self, Machine, Store};
 use crate::system;
 use crate::tree::{self, Plan, Setup};
 use bko_holt::json::Value;
+use bundle::Programs;
 use decide::{NewestSystem, Verdict};
 use report::Report;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-/// Where the bundle is installed (decision 4, open question 2).
-pub const BUNDLE: &str = "/usr/local/lib/backotter";
 /// rustic-bko's cache (Targets): its contents left out of the backup.
 pub const CACHE: &str = "/var/cache/backotter/rustic";
 /// The post hooks a killed run left (Hooks; build step BB9).
@@ -97,6 +98,8 @@ pub const HEADER_MAX: u64 = 64 << 20;
 pub struct Paths {
     pub state: PathBuf,
     pub logs: PathBuf,
+    /// The bundle's folder: the tarball's (place.rs), where setup installs
+    /// it; a machine's command may be of the package's (`open_bundle`).
     pub bundle: PathBuf,
     pub cache: PathBuf,
     /// The run's private folder, in RAM (`/run/bko-backup/work`): the
@@ -115,7 +118,7 @@ impl Paths {
         Paths {
             state: state::STATE_DIR.into(),
             logs: store::LOG_DIR.into(),
-            bundle: BUNDLE.into(),
+            bundle: place::LOCAL.into(),
             cache: CACHE.into(),
             work: Path::new(crate::ns::RUN_DIR).join("work"),
             pin: Path::new(crate::ns::RUN_DIR).join("machine"),
@@ -123,12 +126,10 @@ impl Paths {
         }
     }
 
+    /// The bundle's rustic-bko, by its path.  A command starts neither
+    /// program so, but its checked copy (`Host::open_bundle`).
     pub fn rustic(&self) -> PathBuf {
         self.bundle.join(bundle::RUSTIC)
-    }
-
-    pub fn holt(&self) -> PathBuf {
-        self.bundle.join(bundle::HOLT)
     }
 }
 
@@ -194,6 +195,21 @@ pub trait Host {
     fn sweep(&mut self, dry: bool, say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
         let _ = (dry, say);
         Ok(())
+    }
+    /// The bundle checked, its programs copied for the whole command
+    /// (`bundle::open`): the machine's is of the folder its own program is
+    /// in (place.rs), and it keeps them for its mounts (`build_tree`,
+    /// `take_views`), so this comes before those.
+    ///
+    /// # Errors
+    ///
+    /// Exit 1: the bundle isn't whole.  Exit 3: two are installed, and
+    /// neither is this program's.  Exit 4: it was replaced since this
+    /// command started.
+    fn open_bundle(&mut self, say: &mut dyn FnMut(&str)) -> Result<Programs, Stop> {
+        let _ = say;
+        let p = self.paths();
+        bundle::open(&p.bundle, &p.work)
     }
     /// Step 5: the databases running (Consistency model, Databases), for
     /// the warning of those no hook covers.
@@ -445,6 +461,36 @@ fn stopped(h: &dyn Host) -> Result<(), Stop> {
     }
 }
 
+/// The run put off: BUSY at work (`Host::busy`), and what that made fail,
+/// if anything did.
+fn too_busy(busy: &[String], failed: Option<&Stop>) -> Stop {
+    let failed = failed.map_or_else(String::new, |e| format!(" ({})", e.text));
+    Stop::new(
+        Exit::Deferred,
+        "busy",
+        format!(
+            "the system is busy: {}{failed}; the timer tries again",
+            busy.join("; ")
+        ),
+    )
+}
+
+/// Step 1's bundle.  A package manager that is upgrading it leaves it
+/// replaced in part for a moment, which fails its check: the run is then
+/// put off, as for any package manager at work.  One found idle right after
+/// has just ended, so the check is made once more, and that one counts.
+fn run_bundle(h: &mut dyn Host, rep: &mut Report) -> Result<Programs, Stop> {
+    let e = match h.open_bundle(&mut |l| rep.say(l)) {
+        Err(e) if e.exit == Exit::Failed => e,
+        done => return done,
+    };
+    let busy = h.busy();
+    if !busy.is_empty() {
+        return Err(too_busy(&busy, Some(&e)));
+    }
+    h.open_bundle(&mut |l| rep.say(l))
+}
+
 /// Why the dump gave no layout, E: a signal, or what it says.
 fn dump_failed(h: &dyn Host, e: &bko_holt::DumpError) -> Stop {
     let stop = |()| decide::dump_stop(e.code, &e.message);
@@ -617,6 +663,8 @@ pub(crate) enum HoltRepo {
 /// The repository opened, checked, and its snapshots.
 pub(crate) struct Opened {
     pub r: Rustic,
+    /// The bundle's programs, `r`'s among them.
+    pub programs: Programs,
     pub repository_id: String,
     pub snaps: Vec<Snapshot>,
     /// The newest snapshot's own system.json, when it has one: the newest
@@ -648,7 +696,8 @@ pub(crate) enum Opening {
 
 /// Run step 1's target and repository: mounted (a local drive) or reached
 /// (a REST server), opened with the password, its ID setup's, its newest
-/// snapshot this machine's.  M receives the machine's folder.
+/// snapshot this machine's.  PROGRAMS are the bundle's, as checked.  M
+/// receives the machine's folder.
 #[allow(
     clippy::too_many_lines,
     reason = "Run step 1's target and repository, check by check"
@@ -656,6 +705,7 @@ pub(crate) enum Opening {
 pub(crate) fn open_repository(
     h: &mut dyn Host,
     st: &State,
+    programs: &Programs,
     opening: Opening,
     machine: &mut Option<Machine>,
     rustic_log: Option<std::fs::File>,
@@ -763,8 +813,14 @@ pub(crate) fn open_repository(
         Repo::Local(p) => Some(h.drive(p)),
         Repo::Rest(_) | Repo::RestLogin(_) => None,
     };
-    let mut r = Rustic::new(paths.rustic(), &paths.work, st.password_file(), repo, cache)
-        .map_err(|e| failed("rustic", e))?;
+    let mut r = Rustic::new(
+        programs.rustic.clone(),
+        &paths.work,
+        st.password_file(),
+        repo,
+        cache,
+    )
+    .map_err(|e| failed("rustic", e))?;
     if let Some(d) = drive {
         r.on_drive(d);
     }
@@ -883,6 +939,7 @@ pub(crate) fn open_repository(
     decide::install_id_check(&newest, &st.install_id)?;
     Ok(Opened {
         r,
+        programs: programs.clone(),
         repository_id: cfg.id,
         snaps,
         newest_doc,
@@ -980,10 +1037,11 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         ));
     }
     st.excludes_ok()?;
-    bundle::verify(&paths.bundle)?;
+    let programs = run_bundle(h, rep)?;
     let mut opened = open_repository(
         h,
         &st,
+        &programs,
         Opening::Run { dry },
         &mut ctx.machine,
         rlog,
@@ -993,14 +1051,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     // off. Alternative: go on, or hold the package manager. User, 2026-12-14.
     let busy = h.busy();
     if !busy.is_empty() {
-        return Err(Stop::new(
-            Exit::Deferred,
-            "busy",
-            format!(
-                "the system is busy: {}; the timer tries again",
-                busy.join("; ")
-            ),
-        ));
+        return Err(too_busy(&busy, None));
     }
     stopped(h)?;
     // 2. Hold awake.
@@ -1203,6 +1254,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     let SavedDoc {
         text: doc_text,
         since,
+        since_unread,
         known,
     } = saved?;
     after_step(h, &sp, &window, &req, &faults, &mut opened, rep)?;
@@ -1237,7 +1289,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     synced(h, rep)?;
     rep.checked = true;
-    if st.layouts_since.is_none() {
+    if st.layouts_since.is_none() && !since_unread {
         if let Some(s) = &snap {
             if let Some(t) = system::since_after_pass(since.as_deref(), s) {
                 state::write_layouts_since(&st.dir, &opened.repository_id, &t)
@@ -1779,6 +1831,12 @@ fn luks_version(layout: &Value, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The system.json dumped as B.
+fn parse_system(b: Vec<u8>) -> Result<Value, String> {
+    let t = String::from_utf8(b).map_err(|_| "not UTF-8".to_string())?;
+    bko_holt::json::parse(&t).map_err(|e| format!("{e:?}"))
+}
+
 /// Open question 11: the newest snapshot's hardware against this
 /// machine's.  New hardware is said; hardware that alternates is refused.
 fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Result<(), Stop> {
@@ -1810,25 +1868,37 @@ fn hardware_check(o: &Opened, layout: &Value, now: i64, rep: &mut Report) -> Res
         time: u64::try_from(newest.utc.0).unwrap_or(0),
         dmi_uuid: theirs,
     }];
+    let mut skipped = Vec::new();
     for s in o.snaps.iter().rev().filter(|s| s.id != newest.id).take(64) {
         let t = u64::try_from(s.utc.0).unwrap_or(0);
         if t < since {
             break;
         }
-        if let Ok(Dumped::Bytes(b)) = o.r.dump(
+        match o.r.dump(
             &s.id,
             SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            let dmi = String::from_utf8(b)
-                .ok()
-                .and_then(|t| bko_holt::json::parse(&t).ok())
-                .and_then(|d| dmi_of(&d));
-            machines.push(installid::SnapshotMachine {
-                time: t,
-                dmi_uuid: dmi,
-            });
+            Ok(Dumped::Bytes(b)) => {
+                let doc = parse_system(b)
+                    .inspect_err(|e| skipped.push(format!("{} ({e})", s.id)))
+                    .ok();
+                machines.push(installid::SnapshotMachine {
+                    time: t,
+                    dmi_uuid: doc.as_ref().and_then(dmi_of),
+                });
+            }
+            Ok(Dumped::NotInTree) => {}
+            Err(e) => skipped.push(format!("{} ({e})", s.id)),
         }
+    }
+    if !skipped.is_empty() {
+        rep.note(format!(
+            "the check whether two machines share this repository skipped {} backup{} whose system.json can't be read: {}",
+            skipped.len(),
+            if skipped.len() == 1 { "" } else { "s" },
+            skipped.join(", ")
+        ));
     }
     match installid::hardware(Some(&this), &machines, now_u) {
         installid::Hardware::Same => Ok(()),
@@ -1895,6 +1965,9 @@ struct SavedDoc {
     text: String,
     /// The `layouts_since` it carries.
     since: Option<String>,
+    /// The checked backups may have an earlier one that couldn't be read:
+    /// the state gets none from this run, so that a later one can read it.
+    since_unread: bool,
     /// The largest `sequence` this machine knew before the run without the
     /// sticks' copies: the state's, and those of the system.json files read
     /// from the repository.
@@ -2027,40 +2100,51 @@ fn backup_step(
 ) -> Result<SavedDoc, Stop> {
     let paths = h.paths();
     let host = host_of(layout, &st.install_id);
-    let checked = decide::newest_checked(&o.snaps, &host, None).cloned();
-    let checked_doc = match &checked {
-        Some(c) if Some(&c.id) == o.newest_doc_of.as_ref() => o.newest_doc.clone(),
-        Some(c) => match o.r.dump(
-            &c.id,
+    let carried = decide::carried(&o.snaps, &host, st.layouts_since.is_some(), &mut |s| {
+        if Some(&s.id) == o.newest_doc_of.as_ref() {
+            return Ok(o.newest_doc.clone());
+        }
+        match o.r.dump(
+            &s.id,
             SYSTEM_JSON_AT,
             bko_holt::snaplayout::SNAPSHOT_SYSTEM_MAX,
         ) {
-            Ok(Dumped::Bytes(b)) => String::from_utf8(b)
-                .ok()
-                .and_then(|t| bko_holt::json::parse(&t).ok()),
-            _ => None,
-        },
-        None => None,
-    };
-    let known = [o.newest_doc.as_ref(), checked_doc.as_ref()]
-        .into_iter()
-        .flatten()
-        .filter_map(system::sequence_of)
-        .fold(st.sequence, u64::max);
+            Ok(Dumped::Bytes(b)) => parse_system(b).map(Some),
+            Ok(Dumped::NotInTree) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    });
+    // (A read that a signal ended is no damage.)
+    stopped(h)?;
+    let known = [
+        o.newest_doc.as_ref().and_then(system::sequence_of),
+        carried.sequence,
+    ]
+    .into_iter()
+    .flatten()
+    .fold(st.sequence, u64::max);
     let seen = sticks.iter().filter_map(system::sequence_of);
     let sequence = system::next_sequence(known, seen).map_err(|e| failed("sequence", e))?;
     let since = system::earliest(
-        [
-            st.layouts_since.clone(),
-            system::snapshot_since(checked_doc.as_ref(), checked.as_ref()),
-        ]
-        .into_iter()
-        .chain(
-            sticks
-                .iter()
-                .map(|v| system::stick_since(v, &o.repository_id)),
-        ),
+        [st.layouts_since.clone(), carried.since.clone()]
+            .into_iter()
+            .chain(
+                sticks
+                    .iter()
+                    .map(|v| system::stick_since(v, &o.repository_id)),
+            ),
     );
+    for (id, e) in &carried.unread {
+        rep.note(format!(
+            "the checked backup {id}'s system.json can't be read ({e}): {}; `bko-backup check --repair` looks for damage and repairs it",
+            if since.is_some() {
+                "the time since which the backups hold their own disk layout was found elsewhere"
+            } else {
+                "the time since which the backups hold their own disk layout isn't known now, so this backup doesn't say it, and the next run looks for it again"
+            }
+        ));
+    }
+    let since_unread = since.is_none() && !carried.unread.is_empty();
     let repository = o.system_repo.clone();
     if let system::Repository::Drive(d) = &repository {
         rep.say(&format!(
@@ -2081,6 +2165,7 @@ fn backup_step(
         capture: rep.capture.clone(),
         at_setup: st.config.keyboard_at_setup.as_ref(),
         layouts_since: since.clone(),
+        since_unread,
         password_hint: st.config.password_hint.clone(),
     })
     .map_err(|e| failed("system_json", e))?;
@@ -2165,7 +2250,12 @@ fn backup_step(
         }
     }
     o.snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
-    Ok(SavedDoc { text, since, known })
+    Ok(SavedDoc {
+        text,
+        since,
+        since_unread,
+        known,
+    })
 }
 
 /// The read-back's Stop: the run failed, the snapshot stays unchecked.
@@ -2303,8 +2393,9 @@ fn readback(
         HoltRepo::Arg(r) => ["--repo".to_string(), r.clone()],
         HoltRepo::RestUrl(f) => ["--repo-file".to_string(), copy(f, state::REST_URL)?],
     };
-    let holt = paths.holt();
-    let archiver = paths.rustic();
+    // The checked copies: bko-holt starts the archiver by the path it is
+    // given, which must be the program checked too.
+    let Programs { holt, rustic, .. } = o.programs.clone();
     let sysid = system::system_id(&st.install_id);
     let common = || -> Vec<String> {
         vec![
@@ -2315,7 +2406,7 @@ fn readback(
             "--snapshot".into(),
             id.clone(),
             "--archiver".into(),
-            archiver.display().to_string(),
+            rustic.start().display().to_string(),
             "--json".into(),
         ]
     };
@@ -2364,7 +2455,7 @@ fn readback(
 
 /// One bko-holt read-back call: it must exit 0.
 fn holt_call(
-    holt: &Path,
+    holt: &Program,
     args: &[String],
     stop: Option<&AtomicBool>,
     rep: &mut Report,
@@ -2512,22 +2603,29 @@ fn finish(
         return done;
     };
     let dir = logs.run_path(&name);
-    let _ = std::fs::write(
-        dir.join("result.json"),
-        report::run_doc(rep, &done).pretty(),
-    );
+    // Said, never failed: the backup is what it is without it.
+    let doc = report::run_doc(rep, &done).pretty();
+    if let Err(e) = logs.write_result(&name, doc.as_bytes()) {
+        rep.note(format!(
+            "this run's result couldn't be written ({e}): `bko-backup status` won't know how the run ended, which the line above says"
+        ));
+    }
     if let Some(m) = &ctx.machine {
         match m.logs() {
             Ok(store_logs) => {
                 if let Err(e) = store_logs.copy_run(&dir) {
                     rep.say(&format!("the log wasn't copied to the store: {e}"));
                 }
-                let _ = store_logs.prune(store::LOGS_KEPT, &name);
+                if let Err(e) = store_logs.prune(store::LOGS_KEPT, &name) {
+                    rep.note(format!("old logs in the store weren't deleted: {e}"));
+                }
             }
             Err(e) => rep.say(&format!("the store's logs/: {e}")),
         }
     }
-    let _ = logs.prune(store::LOGS_KEPT, &name);
+    if let Err(e) = logs.prune(store::LOGS_KEPT, &name) {
+        rep.note(format!("old logs weren't deleted: {e}"));
+    }
     if ctx.machine.is_some() {
         // The log just copied.
         if let Some(e) = h.sync_target() {

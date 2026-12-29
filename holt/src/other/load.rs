@@ -568,8 +568,13 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         })
         .collect();
     let swapctl = super::swapctl(fam, sys);
+    let tool = if fam == Family::Illumos {
+        "swap"
+    } else {
+        "swapctl"
+    };
     let no_swaps =
-        (swapctl.is_none() && sys.installed("swapctl")).then(|| no_answer_from("swapctl", &["-l"]));
+        (swapctl.is_none() && sys.installed(tool)).then(|| no_answer_from(tool, &["-l"]));
     let swaps: Vec<String> = swapctl
         .unwrap_or_default()
         .lines()
@@ -814,7 +819,11 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
         }
         for sw in &swaps {
             if let Some(dev) = freebsd::resolve(sw, &rseen)
-                .or_else(|| sw.strip_prefix("/dev/").map(str::to_string))
+                .or_else(|| {
+                    sw.strip_prefix("/dev/dsk/")
+                        .or_else(|| sw.strip_prefix("/dev/"))
+                        .map(str::to_string)
+                })
                 .filter(|x| mine(x))
                 .or_else(|| deep(sw).then(|| sw.trim_start_matches("/dev/").to_string()))
             {
@@ -3683,6 +3692,152 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// An NTFS boot sector of an MBR partition of 2048 sectors.
+    fn ntfs() -> Vec<u8> {
+        let mut b = vec![0u8; 512];
+        b[3..11].copy_from_slice(b"NTFS    ");
+        b[11..13].copy_from_slice(&512u16.to_le_bytes());
+        b[13] = 8;
+        b[0x28..0x30].copy_from_slice(&2047u64.to_le_bytes());
+        b[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+        b[510..512].copy_from_slice(&[0x55, 0xaa]);
+        b
+    }
+
+    /// The system of family FAM with an NTFS (at sector 64) before its own partition on
+    /// its one disk, which is IMG: the disk's name, the node that is read, and its machine.  LETTER: the NTFS was mounted by its letter in the disklabel.
+    fn beside_an_ntfs(
+        fam: Family,
+        img: &[u8],
+        letter: bool,
+    ) -> (&'static str, &'static str, Tree, Sys) {
+        use crate::other::labelled::tests as fix;
+        let label = |c: char, own: u64| {
+            let parts = [
+                ('a', 12288, 4096, "4.2BSD"),
+                ('c', own, 0, "unused"),
+                (c, 2048, 64, "NTFS"),
+            ];
+            fix::disklabel(16384, None, &parts)
+        };
+        let t = Tree::new("beside-an-ntfs");
+        let r = FakeRunner::default();
+        let by = |root: &str, ntfs: &str| {
+            let own = format!("/dev/{root} on / type ffs (local)\n");
+            let its = format!("/dev/{ntfs} on /win type ntfs (local, read-only)\n");
+            own + if letter { &its } else { "" }
+        };
+        let (disk, node, r) = match fam {
+            Family::OpenBsd => {
+                let r = r
+                    .with("sysctl -n hw.disknames", "sd0:")
+                    .with("disklabel sd0", &label('i', 16384))
+                    .with("mount", &by("sd0a", "sd0i"));
+                ("sd0", "/dev/rsd0c", r)
+            }
+            Family::NetBsd => {
+                let r = r
+                    .with("sysctl -n machdep.bootmethod", "BIOS\n")
+                    .with("sysctl -n hw.disknames", "ld0")
+                    .with("disklabel ld0", &label('e', 16384))
+                    .with("mount", &by("ld0a", "ld0e"));
+                ("ld0", "/dev/rld0d", r)
+            }
+            Family::Haiku => {
+                let df = "/boot\n bfs 1.0 MiB 0.5 MiB QAM-P-W 50% /dev/disk/scsi/2/0/0/1\n";
+                ("scsi_2_0_0", "/dev/disk/scsi/2/0/0/raw", r.with("df", df))
+            }
+            Family::Illumos => {
+                let disks = "-\tc2t0d0\tVirtio\tBlock Device\t8388608\tno\tno\n";
+                t.file("/etc/mnttab", "rpool/ROOT/omnios\t/\tzfs\tdev=4310002\t0\n");
+                let r = r.with("diskinfo -Hp", disks).with("prtconf -v", "");
+                ("c2t0d0", "/dev/rdsk/c2t0d0p0", r)
+            }
+            _ => unreachable!(),
+        };
+        t.file(node, img);
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        (disk, node, t, sys)
+    }
+
+    /// An NTFS that nothing had mounted on the BSDs that name partitions by letters, Haiku
+    /// and illumos, where a partition of load's scan has no node: refused on the disk that
+    /// holds it, as found; on one that can't be read, as unread; not on a blank one or
+    /// after a restore, which leaves its place empty.  And one mounted by its letter,
+    /// which the MBR's own entry doesn't say, is no such one.
+    #[test]
+    fn an_idle_ntfs_is_looked_for_off_linux() {
+        use crate::load::{Parsed, commands, parse_args, target::Mapping, unbacked};
+        use crate::other::labelled::tests as fix;
+        let ufs = crate::probe::ufs::sample::image("");
+        let bfs = crate::probe::bfs::sample::image("Haiku");
+        for fam in [
+            Family::OpenBsd,
+            Family::NetBsd,
+            Family::Haiku,
+            Family::Illumos,
+        ] {
+            let (ty, own, id) = match fam {
+                Family::OpenBsd => (0xa6, &ufs[..], "openbsd\nVERSION_ID=8.0"),
+                Family::NetBsd => (0xa9, &ufs[..], "netbsd\nVERSION_ID=11.1"),
+                Family::Haiku => (0xeb, &bfs[..], "haiku"),
+                _ => (0xbf, &[][..], "omnios\nVERSION_ID=r151058y"),
+            };
+            let mbr = [(0, 0x07, 64, 2048), (1, ty, 4096, 12288)];
+            let img = fix::bsd_disk(&mbr, &[(64, &ntfs()), (4096, own)]);
+            let restored = fix::bsd_disk(&mbr, &[(4096, own)]);
+            let blank = vec![0u8; img.len()];
+            let os = crate::osrel::parse(&format!("ID={id}\n"));
+            let dump = |letter: bool| {
+                let (_, _, _t, sys) = beside_an_ntfs(fam, &img, letter);
+                let at = "2026-12-28T00:00:00Z";
+                match fam {
+                    Family::Haiku => crate::other::haiku::report(&sys, fam, Some(&os), at),
+                    Family::Illumos => crate::other::illumos::report(&sys, fam, Some(&os), at),
+                    _ => crate::other::labelled::report(&sys, fam, Some(&os), at),
+                }
+            };
+            let problems = |v: &Value, now: &[u8], bad: Option<u64>| {
+                let l = Layout::from_json(v.clone()).unwrap();
+                let (disk, node, t, sys) = beside_an_ntfs(fam, now, false);
+                if let Some(at) = bad {
+                    crate::bytes::fail_read(&t.p(node), at);
+                }
+                let args = format!("l.json --map {disk}={disk} --erase {disk}");
+                let args: Vec<String> = args.split(' ').map(String::from).collect();
+                let Ok(Parsed::Run(o)) = parse_args(&args) else {
+                    unreachable!()
+                };
+                let system = scan(&sys, fam, &o, &[]);
+                let m = Mapping {
+                    pairs: vec![(disk.into(), disk.into())],
+                    ..Mapping::default()
+                };
+                let b = commands::build(&l, &o, &m);
+                unbacked::only_copy_problems(Some(fam), &l, &o, &sys, &system, &m, &b)
+            };
+            let v = dump(false);
+            let p = problems(&v, &img, None);
+            assert_eq!(p.len(), 1, "{fam:?}: {p:?}");
+            assert_eq!([p[0].field("unread"), p[0].field("undated")], [None, None]);
+            assert_eq!(p[0].field("left_empty"), Some(&Value::Bool(true)));
+            let found = "right now, as the dump found it, but it was mounted nowhere when the dump was made";
+            assert!(p[0].text.contains(found), "{fam:?}: {}", p[0].text);
+            let p = problems(&v, &img, Some(64 * 512));
+            assert_eq!(p.len(), 1, "{fam:?}: {p:?}");
+            assert!(p[0].str_field("unread").is_some(), "{fam:?}: {p:?}");
+            for (what, now) in [("a blank disk", &blank), ("after a restore", &restored)] {
+                let p = problems(&v, now, None);
+                assert!(p.is_empty(), "{fam:?}, {what}: {p:?}");
+            }
+            if matches!(fam, Family::OpenBsd | Family::NetBsd) {
+                let v = dump(true);
+                let p = problems(&v, &img, None);
+                assert!(p.is_empty(), "{fam:?}: {p:?}");
+            }
+        }
+    }
+
     /// Audit r2bsd-8: an OpenBSD disk with a disklabel and no MBR
     /// (disklabel -E alone) gets its disklabel back before newfs runs on its
     /// partitions, or load refuses it.
@@ -4195,6 +4350,44 @@ mod tests {
         let unknown = crate::load::codes::ProblemCode::UseUnknown;
         let p = m.problems.iter().find(|p| p.code == unknown).unwrap();
         assert!(p.text.starts_with("vda -> /dev/vtbd0: `mount -p` doesn't say what is mounted at /, so it isn't known whether this disk is in use "), "{}", p.text);
+    }
+
+    /// illumos lists its swap with `swap -l`: a disk with a slice in use as
+    /// swap is refused.  A volume's or a file's swap is no disk's; no swap
+    /// (exit 1) leaves no disk in doubt, no answer leaves all of them.
+    #[test]
+    fn illumos_swap_is_in_use() {
+        const HEAD: &str = "swapfile             dev    swaplo   blocks     free\n";
+        let t = Tree::new("other-load-illumos-swap");
+        for d in ["c1t0d0", "c1t1d0"] {
+            t.file(&format!("/dev/rdsk/{d}p0"), vec![0u8; 2048 * 512]);
+        }
+        t.file("/etc/mnttab", "/devices/ramdisk:a\t/\tufs\trw\t0\n");
+        let disks = "SCSI\tc1t0d0\tQEMU\tHARDDISK\t1048576\tno\tno\nSCSI\tc1t1d0\tQEMU\tHARDDISK\t1048576\tno\tno\n";
+        let got = |swap: Result<&str, i32>| {
+            let r = FakeRunner::default()
+                .with("diskinfo -Hp", disks)
+                .with("zpool list -H -o name,altroot", "");
+            let r = match swap {
+                Ok(lines) => r.with("swap -l", &format!("{HEAD}{lines}")),
+                Err(code) => r.exits("swap -l", code),
+            };
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let got = refusals_with_repo(&s, Family::Illumos, "/tmp/repo");
+            let (code, uses) = code_of(&got, "c1t0d0");
+            (code, uses.to_vec(), code_of(&got, "c1t1d0").0)
+        };
+        let slice = "/dev/dsk/c1t0d0s1   102,1         8  2097144  2097144\n";
+        let volume = "/dev/zvol/dsk/rpool/swap 90,1         8  2097144  2097144\n";
+        let file = "/export/swapfile       -         8   204792   204792\n";
+        let used = vec!["c1t0d0s1 is in use as swap".to_string()];
+        assert_eq!(got(Ok(slice)), (Some("in_use"), used.clone(), None));
+        let all = format!("{volume}{file}{slice}");
+        assert_eq!(got(Ok(&all)), (Some("in_use"), used, None));
+        assert_eq!(got(Ok(&format!("{volume}{file}"))), (None, vec![], None));
+        assert_eq!(got(Err(1)), (None, vec![], None));
+        let unknown = Some("use_unknown");
+        assert_eq!(got(Err(2)), (unknown, vec![], unknown));
     }
 
     /// OpenBSD's softraid volumes are disks here themselves: without

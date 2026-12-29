@@ -46,7 +46,7 @@ fn said(layout: &Layout) -> Option<String> {
 
 /// Whether T holds nothing, and that can be read (`TargetDisk::blank` is true
 /// too of a disk that can't be, and of data nothing recognises).
-fn blank(sys: &Sys, t: &TargetDisk) -> bool {
+pub(super) fn blank(sys: &Sys, t: &TargetDisk) -> bool {
     t.blank()
         && sys.open_dev(&t.path()).is_some_and(|f| {
             let head = f.read_at(0, ZERO_HEAD as usize);

@@ -7,6 +7,7 @@
 # Notes:
 #   - dm-1 (label-1): plain dm-crypt that crypttab makes at every boot with a random key from /dev/urandom (swap): nothing is made on nvme0n1p3 but the partition (its ends zeroed, as every new partition's); the restored system's crypttab makes it at its first boot
 #   - ZFS volume rpool/keystore: made empty; archivers back up files, not zvols
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): rpool (192 KiB), rpool/ROOT (192 KiB), rpool/ROOT/ubuntu_xv8vu7/usr (192 KiB), rpool/ROOT/ubuntu_xv8vu7/var (192 KiB), rpool/USERDATA (192 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 
 # ---- partition ----
 # nvme0n1 -> /dev/sdq: clear the old table and signatures

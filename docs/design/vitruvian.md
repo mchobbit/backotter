@@ -537,7 +537,9 @@ disk with `bko-holt` `bc8fae459` (run debian-13-20261227-171420, one round, I an
   80,614 files were compared, with nothing unexpected.
 - The layout dump differs in 32 of 491 fields, all of the kinds approved for vos1:
   GRUB's menu and the kernel's words. `resume=` is no longer among those words; the
-  initramfs has `RESUME=`. Hibernation wasn't tried.
+  initramfs has `RESUME=`. Hibernation wasn't tried. Since 2026-12-28, when a layout
+  difference became a failed check, `bs1-layout` allows these by a rule of their own
+  (`vitruvian_menu`): with it both this run and vos1 have no differences.
 - **Not tested:** the desktop, since g3 shows no monitor on either HDMI port. The
   restored desktop did work in QEMU (vos1).
 - The first try stopped before it erased anything: the stick's sshd shut the

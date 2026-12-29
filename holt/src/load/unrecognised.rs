@@ -628,9 +628,7 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
             );
             (text, accept)
         })
-        // (No option answers these: bko-rescue and the stick don't offer
-        // --leave-out-disk for a table load can't make.)
-        .chain(super::unmakeable::dump_warnings(v).into_iter().map(|t| (t, None)))
+        .chain(super::unmakeable::dump_warnings(v))
         .chain(md_warnings(v).into_iter().map(|t| (t, None)))
         .collect()
 }
@@ -857,8 +855,10 @@ impl Builder<'_> {
         }
         self.swap_under_gpt();
         for u in unused(&self.layout.v) {
-            // (left_out.rs has a note of its own.)
-            let left_out = super::left_out::is(self.layout, &u.dev);
+            // (left_out.rs has a note of its own, and apart.rs of what has a
+            // name.)
+            let left_out = super::left_out::is(self.layout, &u.dev)
+                || super::apart::named(self.layout, &u.dev).is_some();
             if !left_out && self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(
                     "{}: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty {}",

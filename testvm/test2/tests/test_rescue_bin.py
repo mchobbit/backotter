@@ -747,14 +747,17 @@ class Refresh(unittest.TestCase):
             self.built(p, tests="ok 486" if p == "linux" else "none")
         os.makedirs(os.path.join(self.w, "images"))
 
-    def built(self, p, commit=R40, sum=None, tests="none"):
+    FLAG = " -C llvm-args=-unroll-runtime=false"   # (Rust issue 164297: docs/rust-fault-164297.md)
+
+    def built(self, p, commit=R40, sum=None, tests="none", rust=f"rust=rustc 1.95.0 (x){FLAG}\n"):
         """P's bko-rescue.built, as build-holt.sh writes it."""
         wr(os.path.join(self.src, p, "bko-rescue.built"),
-           f"commit={commit}\nsha256={sum or sha(f'rescue {p}' + chr(10))}\ntests={tests}\n")
+           f"commit={commit}\nsha256={sum or sha(f'rescue {p}' + chr(10))}\ntests={tests}\n{rust}")
 
     def run_it(self, *plats, **env):
         e = dict(os.environ, BKO_WORK=self.w, RESCUE_BUILD=self.src)
         e.pop("RESCUE_BIN", None)
+        e.pop("BKO_ALLOW_NO_UNROLL_FIX", None)
         e.pop("T2_HOST_ROOT", None)
         e.update(env)
         return subprocess.run([BASH, os.path.join(STICK, "img-refresh-rescue.sh"), R40] + list(plats or ("netbsd",)),
@@ -831,6 +834,14 @@ class Refresh(unittest.TestCase):
         self.refused("was built from commit bbbbbbbbbbbb, not", way)
         os.remove(os.path.join(self.src, "netbsd", "bko-rescue.built"))
         self.refused("nothing says which commit", way)
+
+    def test_a_build_without_the_flag_of_164297_refuses(self):
+        for rust in ("", "rust=rustc 1.98.1 (x)\n"):              # (an older build-holt.sh's record; one of no flag)
+            self.built("netbsd", rust=rust)
+            self.refused("netbsd/bko-rescue's record names no -unroll-runtime=false", "Rust issue 164297")
+        r = self.run_it(BKO_ALLOW_NO_UNROLL_FIX="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("netbsd/bko-rescue is without the flag against Rust issue 164297: taken anyway", r.stderr)
 
     def test_a_binary_its_build_did_not_record_refuses(self):
         wr(os.path.join(self.src, "netbsd", "bko-rescue"), "an older one\n", 0o755)
@@ -927,6 +938,7 @@ class RescueBuild(unittest.TestCase):
         wr(os.path.join(self.src, "holt", "src", "json.rs"), "\n")
         wr(os.path.join(self.src, "holt", "src", "bip39-english.txt"), "abandon\n")
         wr(os.path.join(self.src, "testvm", "rescue", "fake-bko-holt"), "\n")
+        wr(os.path.join(self.t, "bin", "readelf"), '#!/bin/sh\necho "${READELF:-nothing dynamic}"\n', 0o755)
         # cargo build: a bko-rescue that knows its --version; cargo test: $TEST_RC and two result lines.
         wr(os.path.join(self.t, "bin", "cargo"), """#!/bin/sh
 case $1 in
@@ -952,7 +964,8 @@ esac
         text = rd(fake)
         wr(fake, text.replace("#!/bin/sh\n", "#!/bin/sh\n" + "".join(f"{k}={v}\n" for k, v in env.items()), 1), 0o755)
         e.update(HOLT_CRATE="rescue", HOLT_SRC=self.src, HOLT_OUT=self.out, HOLT_LOGS=self.logs, TMPDIR=tmp, CARGO=fake,
-                 ABI=env.get("ABI", ""))
+                 ABI=env.get("ABI", ""), READELF=env.get("READELF", ""),
+                 PATH=os.path.join(self.t, "bin") + os.pathsep + e["PATH"])
         try:
             return subprocess.run([BASH, self.BUILD_HOLT, self.PLAT], env=e, capture_output=True, text=True, timeout=120)
         finally:
@@ -969,7 +982,8 @@ esac
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             binary = rd(os.path.join(self.out, "bko-rescue"))
             self.assertIn(f"# {commit}\n", binary)
-            self.assertEqual(self.record(), {"commit": commit, "sha256": sha(binary), "tests": "ok 486"})
+            self.assertEqual(self.record(), {"commit": commit, "sha256": sha(binary), "tests": "ok 486",
+                                             "rust": "unknown -C llvm-args=-unroll-runtime=false"})
 
     def test_the_sum_is_this_builds_own(self):
         # Another build into the same HOLT_OUT lands during the tests: this record is not its.
@@ -1009,6 +1023,12 @@ esac
                                 "HOLT_OUT": self.out, "HOLT_LOGS": self.logs})
         self.assertEqual((r.returncode, len(os.listdir(self.out))), (2, 4), r.stdout + r.stderr)
         self.assertEqual(self.build(BUILD_RC=1).returncode, 1)
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_one_that_is_not_static_does_not_land(self):
+        r = self.build(READELF="'INTERP 0x01'")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("asks for a program interpreter: not static", r.stderr)
         self.assertEqual(os.listdir(self.out), [])
 
     def test_a_kept_guests_target_is_not_reused_for_a_commit(self):

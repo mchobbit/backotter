@@ -122,6 +122,7 @@ pub fn run(action: &Action, with: With<'_>) -> Result<Done, Failed> {
                 judged: Some(&judged),
                 loads: judged.loads,
                 file_sha256: Some(sha256::hex(&read.bytes)),
+                room: Some(room::places(&facts, &read.layout)),
                 exit,
             };
             report.done(with.json, &end, true)
@@ -334,6 +335,7 @@ fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done
         judged: None,
         loads,
         file_sha256: written.then(|| sha256::hex(&bytes)),
+        room: None,
         exit,
     };
     report.done(with.json, &end, true)
@@ -399,6 +401,7 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
         judged: Some(&judged),
         loads: judged.loads,
         file_sha256: Some(sha256::hex(&read.bytes)),
+        room: None,
         exit: EXIT_OK,
     };
     if !judged.open() {
@@ -468,6 +471,8 @@ struct Report<'a> {
     /// `load` takes the file as it is, not as it should be.
     loads: bool,
     file_sha256: Option<String>,
+    /// The file systems of the layout: only `--check` tells.
+    room: Option<Vec<Place>>,
     exit: u8,
 }
 
@@ -502,6 +507,8 @@ impl Report<'_> {
             |j| j.token.clone(),
         );
         let file = self.file.map(|f| f.to_string_lossy().into_owned());
+        let room = self.room.as_ref();
+        let room = room.map(|all| all.iter().map(Place::json).collect::<Vec<_>>());
         render::head("bko-mondo-layout", self.exit)
             .set("action", self.action)
             .set("file", file)
@@ -516,6 +523,7 @@ impl Report<'_> {
                 "edits",
                 accept::edits(self.judged.map_or(&[], |j| &j.edits)),
             )
+            .set("room", room)
             .build()
     }
 

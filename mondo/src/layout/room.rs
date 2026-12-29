@@ -92,8 +92,16 @@ impl Fill {
         if self.need.fits_files(holds) != Fits::Yes {
             return Some(more_inodes(&self.place.mounted(), self.need.files));
         }
-        let gain = gain(self.need, holds.bytes, &self.place.volume);
-        (self.fits() != Fits::Yes).then(|| self.place.remedy(Some(gain)))
+        (self.fits() != Fits::Yes).then(|| self.place.remedy(self.larger_by()))
+    }
+
+    /// How much larger than the old one the disk has to be, in bytes: the number that
+    /// `remedy` has.  `None`: the files fit, or a larger disk alone doesn't help.
+    fn larger_by(&self) -> Option<u64> {
+        let holds = self.place.holds;
+        let helps = self.place.fit.is_some() && self.need.fits_files(holds) == Fits::Yes;
+        let short = self.fits() != Fits::Yes;
+        (helps && short).then(|| gain(self.need, holds.bytes, &self.place.volume))
     }
 
     pub fn json(&self) -> Value {
@@ -102,26 +110,34 @@ impl Fill {
             Fits::Unsure => "unsure",
             Fits::No => "no",
         };
-        let files = self.place.holds.files;
-        let also = self.place.also.iter().map(|at| at.as_str().into());
-        Obj::new()
-            .set("mounted_at", self.place.at.as_str())
-            .set("also_mounted_at", Value::Arr(also.collect()))
-            .set("on", self.place.called.as_str())
+        self.place
+            .json()
             .set("needs_bytes", self.need.likely)
             .set("needs_at_least_bytes", self.need.least)
             .set("needs_at_most_bytes", self.need.most)
-            .set("holds_bytes", self.place.holds.bytes)
             .set("needs_inodes", self.need.files)
-            .set("holds_inodes", Some(files).filter(|&n| n != u64::MAX))
             .set("fits", fits)
-            .set("fit", self.place.fit.as_deref())
+            .set("larger_by_bytes", self.larger_by())
             .set("remedy", self.remedy())
             .build()
     }
 }
 
 impl Place {
+    /// What the layout alone says of it: `layout --check` has this much, and `check
+    /// --layout` adds what the files need.
+    pub fn json(&self) -> Obj {
+        let also = self.also.iter().map(|at| at.as_str().into());
+        let files = self.holds.files;
+        Obj::new()
+            .set("mounted_at", self.at.as_str())
+            .set("also_mounted_at", Value::Arr(also.collect()))
+            .set("on", self.called.as_str())
+            .set("holds_bytes", self.holds.bytes)
+            .set("holds_inodes", Some(files).filter(|&n| n != u64::MAX))
+            .set("fit", self.fit.as_deref())
+    }
+
     /// `/ (ext4 on data/root)`.
     pub fn named(&self) -> String {
         format!("{} ({})", self.mounted(), plain(&self.called))
@@ -1154,7 +1170,22 @@ pub(super) mod tests {
             assert_eq!(doc.get_str("fit"), Some("vda=fill-lv"));
             assert_eq!(doc.get_str("remedy").is_some(), fits != "yes");
             assert_eq!(f.remedy().is_some(), fits != "yes");
+            // The number is there with the sentence that has it, and is the same.
+            let more = doc.get_u64("larger_by_bytes");
+            assert_eq!(more.is_some(), fits != "yes");
+            assert!(more.is_none_or(|n| {
+                let least = format!("at least {} larger", size(n));
+                f.remedy().unwrap().contains(&least)
+            }));
         }
+        let short = fill(13_396_553_728, 13_247_111_168);
+        assert_eq!(short.json().get_u64("larger_by_bytes"), Some(2 * GIB));
+        // Where no `--fit` makes it larger a larger disk is no help, whatever its size.
+        let mut stays = short;
+        stays.place.fit = None;
+        let doc = stays.json();
+        assert!(doc.get("larger_by_bytes").unwrap().is_null());
+        assert!(doc.get_str("remedy").unwrap().contains("doesn't help"));
         let want = "restore onto a disk that is at least 2 GiB larger than the old one, with `--fit \
                     vda=fill-lv` in each `bko-holt load` command: / gets the new room";
         assert_eq!(fill(13_396_553_728, 13_247_111_168).remedy().unwrap(), want);
@@ -1210,6 +1241,7 @@ pub(super) mod tests {
         assert!(text.ends_with(&end), "{text}");
         let remedy = many.remedy().unwrap();
         assert!(remedy.starts_with("a larger disk alone doesn't help: / needs"));
+        assert!(many.json().get("larger_by_bytes").unwrap().is_null());
     }
 
     #[test]

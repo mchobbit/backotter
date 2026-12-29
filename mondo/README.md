@@ -8,6 +8,7 @@ It reads Mondo's media itself; neither Mondo nor afio nor star is needed.
     bko-mondo layout --check FILE  --media DIR [--media DIR]... [--json]
     bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json]
     bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--layout FILE] [--dry-run] [--json]
+    bko-mondo systems [--json]
 
 `check` reads a whole backup and writes nothing.  It needs no root.  With
 `--layout` it also says whether the files fit on the layout's file systems.  They
@@ -73,6 +74,30 @@ gives the same as one document.
 For `layout`, 0 means that nothing waits for a yes, and 4 that something does.
 4 is the usual end of a new layout: Mondo doesn't record which features a file
 system had.  An unattended restore goes on only after `--check` ended with 0.
+
+## For programs
+
+- `systems` lists every system that `layout` takes, and needs no backup.  With `--json`
+  each of `systems` has `name` (`Debian 12`) and `os`, which is what `--set os=` takes
+  (`debian:12`; for Kali, which has no releases, `kali`).
+- `check --layout FILE --json` has in `room`, for each file system of the layout, whether
+  the files fit.  `larger_by_bytes` is how much larger than the old one the disk has to be,
+  the number that `remedy` has in words.  It is null where the files fit, and where a larger
+  disk alone doesn't help: nothing makes that file system larger, or it lacks inodes.
+- `layout --check FILE --json` has in `room` what the layout alone says of each file system:
+  `mounted_at`, `also_mounted_at`, `on`, `holds_bytes`, `holds_inodes` and `fit`, with the same
+  values as `check`.  It doesn't read the whole backup, so it doesn't say what the files need.
+  For the other two forms of `layout`, `room` is null.
+- What isn't as in the backup is in `incomplete`: `items`, each with `code`, `path`,
+  `path_hex` (the exact bytes of a path that isn't UTF-8, else null), `set` and `text`; and
+  `unlisted`, how many more there were than there was room for.
+- `check` and `unpack` give the same damage the same `code`, `path`, `path_hex` and `set`.
+  The `text` can differ.  The codes of damage are `set_damaged`, `after_damage`,
+  `data_damaged`, `mismatch` and `list_damaged`.
+- `check` can name damage that `unpack` doesn't meet: in a partition image, which is never
+  written, and in a second copy of a big file with several names, of which one good copy is
+  enough.  `unpack` won't name damage that `check` didn't, unless the media or the new disk
+  couldn't be read that time.  If `unlisted` isn't 0, the two lists can't be compared.
 
 ## Limits
 

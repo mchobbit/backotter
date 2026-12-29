@@ -155,6 +155,11 @@ fn offer((id, own, _, name): &System) -> String {
     format!("{id}:{version}")
 }
 
+/// Every system that `layout` takes: its name, and what `--set os=` takes for it.
+pub fn all() -> impl Iterator<Item = (&'static str, String)> {
+    SYSTEMS.iter().map(|s| (s.3, offer(s)))
+}
+
 fn offers<'a>(all: impl IntoIterator<Item = &'a System>) -> String {
     let all: Vec<String> = all.into_iter().map(offer).collect();
     all.join(", ")
@@ -564,6 +569,10 @@ mod tests {
             assert_eq!(form(&a), Ok(a.clone()));
             assert_eq!(named(&a), Some(s), "{a}");
         }
+        // The list for programs is the table: the names, and the same words.
+        let list: Vec<_> = all().collect();
+        let table: Vec<_> = SYSTEMS.iter().map(|s| (s.3, offer(s))).collect();
+        assert_eq!(list, table);
         for (value, text) in [
             ("debian", "the version too: debian:12, debian:13, debian:14"),
             ("debian:", "such as debian:12"),

@@ -2,9 +2,10 @@
 
 use crate::check;
 use crate::codec::{TOOL_DIRS, Tools};
+use crate::json::Obj;
 use crate::layout::room::Fill;
 use crate::layout::run::{self as layout, Action, With};
-use crate::layout::{Answers, Stop, make};
+use crate::layout::{Answers, Stop, make, system};
 use crate::media::Media;
 use crate::progress::Progress;
 use crate::render::{self, Run};
@@ -25,12 +26,14 @@ Usage: bko-mondo unpack --media DIR [--media DIR]... [--target DIR] [--layout FI
        bko-mondo layout --media DIR [--media DIR]... [--set NAME=VALUE]... [--output FILE] [--json]
        bko-mondo layout --check FILE --media DIR [--media DIR]... [--json]
        bko-mondo layout --accept FILE --media DIR [--media DIR]... [--hash HEX] [--json]
+       bko-mondo systems [--json]
 
 unpack restores the files of a Mondo Rescue backup into a mounted, empty tree
 (--target, by default /mnt/bko-target), between `bko-holt load --through mount`
 and `bko-holt load --only boot`.  check reads the whole backup and writes
 nothing.  layout works out how the disks were divided, for `bko-holt load`, and
-says what in it is a guess.
+says what in it is a guess.  systems lists the systems that layout takes, each
+with what --set os= wants for it; it needs no backup.
 
   --media DIR   a medium of the backup, mounted or copied; all of them are
                 needed, in any order
@@ -84,6 +87,8 @@ enum Command {
         layout: Option<PathBuf>,
     },
     Layout(Action),
+    /// What `layout` takes.
+    Systems,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -113,6 +118,7 @@ pub fn main(args: &[OsString]) -> u8 {
             let tools = Tools::find(&TOOL_DIRS.map(Path::new));
             let done = match &a.command {
                 Command::Layout(action) => with_layout(action, &a, &tools),
+                Command::Systems => Ok(systems(a.json)),
                 _ => run(&a, &tools).map_err(Into::into),
             };
             done.unwrap_or_else(|f| refused(a.json, f.exit, &f.stop))
@@ -136,7 +142,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
     let text = |a: &OsStr| crate::entry::show(a.as_encoded_bytes());
     let mut args = args.iter();
     let command = match args.next().map(|a| (a, a.to_str())) {
-        Some((_, Some(c @ ("unpack" | "check" | "layout")))) => c,
+        Some((_, Some(c @ ("unpack" | "check" | "layout" | "systems")))) => c,
         Some((_, Some("-h" | "--help"))) => return Ok(Parsed::Print(USAGE.into())),
         Some((_, Some("-V" | "--version"))) => {
             let v = format!("bko-mondo {}\n", env!("CARGO_PKG_VERSION"));
@@ -144,7 +150,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
         }
         Some((_, Some("--license"))) => return Ok(Parsed::Print(LICENSE.into())),
         Some((a, _)) => return Err(format!("unknown command {}", text(a))),
-        None => return Err("say unpack, check or layout".into()),
+        None => return Err("say unpack, check, layout or systems".into()),
     };
     let (mut media, mut set) = (Vec::new(), Vec::new());
     // The options that are given once, with their values.
@@ -159,7 +165,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
             _ => Err(format!("{name} needs {what}")),
         };
         match (name, command) {
-            ("--media", _) => media.push(value("a directory")?.into()),
+            ("--media", "unpack" | "check" | "layout") => media.push(value("a directory")?.into()),
             ("--dry-run", "unpack") => dry_run = true,
             ("--json", _) => json = true,
             ("-h" | "--help", _) => return Ok(Parsed::Print(USAGE.into())),
@@ -182,7 +188,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
             _ => return Err(format!("unknown argument {}", text(a))),
         }
     }
-    if media.is_empty() {
+    if media.is_empty() && command != "systems" {
         return Err("no --media".into());
     }
     let command = match command {
@@ -195,6 +201,7 @@ fn parse(args: &[OsString]) -> Result<Parsed, String> {
         "check" => Command::Check {
             layout: once.remove("--layout").map(Into::into),
         },
+        "systems" => Command::Systems,
         _ => Command::Layout(action(&set, once)?),
     };
     Ok(Parsed::Run(Args {
@@ -279,6 +286,20 @@ fn with_layout(action: &Action, a: &Args, tools: &Tools) -> Result<u8, layout::F
     Ok(done.exit)
 }
 
+/// Every system that `layout` takes, from its own table.
+fn systems(json: bool) -> u8 {
+    if json {
+        let one = |(name, os): (&str, String)| Obj::new().set("name", name).set("os", os);
+        let all: Vec<Obj> = system::all().map(one).collect();
+        let doc = render::head("bko-mondo-systems", EXIT_OK).set("systems", all);
+        print(&doc.build().pretty());
+    } else {
+        let line = |(name, os)| format!("{name:<18}  os={os}\n");
+        print(&system::all().map(line).collect::<String>());
+    }
+    EXIT_OK
+}
+
 fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
     let media = Media::open(&a.media, tools)?;
     let total = media.total();
@@ -314,8 +335,10 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
             };
             ("unpack", Some(target.path), outcome)
         }
-        // `layout` has a way of its own.
-        Command::Layout(_) => return Err(Refusal::new(make::USAGE, "not here").into()),
+        // These have ways of their own.
+        Command::Layout(_) | Command::Systems => {
+            return Err(Refusal::new(make::USAGE, "not here").into());
+        }
         Command::Check { layout } => {
             let places = layout.as_ref().map(|f| layout::places(f, &media, tools));
             let places = places.transpose()?;
@@ -456,9 +479,25 @@ mod tests {
             "layout --media /a --check /b --hash TOKEN",
             "layout --media /a --hash TOKEN",
             "layout --media /a --accept /b --hash 12",
+            "systems --media /a",
+            "systems --set os=debian:12",
+            "systems stray",
         ] {
             let bad = &bad.replace("TOKEN", &"0".repeat(64));
             assert!(args(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_systems_needs_no_backup() {
+        for (line, json) in [("systems", false), ("systems --json", true)] {
+            let want = Args {
+                command: Command::Systems,
+                media: Vec::new(),
+                dry_run: false,
+                json,
+            };
+            assert_eq!(args(line), Ok(Parsed::Run(want)));
         }
     }
 

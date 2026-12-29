@@ -9,7 +9,7 @@
 use bko_mondo::json::{self, Value};
 use bko_mondo::md5::Md5;
 use bko_mondo::sys;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -1497,6 +1497,287 @@ fn a_damaged_list_is_called_by_its_name() {
     assert_eq!(texts(&b.mondo("check", &["--json"]).json()), got);
 }
 
+/// What DOC says isn't as in the backup, as whoever compares two reports sees it: the
+/// code, the path with its exact bytes, the set.  Not the text, which differs.
+type Named = (String, Option<String>, Option<String>, Option<u64>);
+
+fn named(doc: &Value) -> Vec<Named> {
+    assert_eq!(doc.u64_at(&["incomplete", "unlisted"]), Some(0));
+    let text = |i: &Value, k: &str| i.get_str(k).map(ToString::to_string);
+    let one = |i: &Value| {
+        let code = text(i, "code").unwrap();
+        (code, text(i, "path"), text(i, "path_hex"), i.get_u64("set"))
+    };
+    let all = doc.arr_at(&["incomplete", "items"]).iter();
+    all.map(one).collect()
+}
+
+/// `member` as one of LINKS names of its file.
+fn linked(links: u32, mut m: Vec<u8>) -> Vec<u8> {
+    m[36..42].copy_from_slice(format!("{links:06o}").as_bytes());
+    m
+}
+
+/// DATA with one bit of its checksum changed: gzip's last 8 bytes are that and the length.
+fn bad_sum(data: &[u8]) -> Vec<u8> {
+    let mut z = gzip(data);
+    let at = z.len() - 8;
+    z[at] ^= 1;
+    z
+}
+
+/// A kind of damage: its name, what makes it of `two_media`, and all that is wrong then:
+/// the code, the path and the set.
+type Kind<'a> = (
+    &'a str,
+    &'a dyn Fn(&Backup),
+    &'a [(&'a str, &'a str, Option<u64>)],
+);
+
+/// `check` before a restore and `unpack` in it name the same damage in the same way, for
+/// each kind of it.  Whoever compares the two takes damage that only `unpack` has for a
+/// backup that couldn't be read that time.
+// It is a table.
+#[allow(clippy::too_many_lines)]
+#[test]
+fn check_and_unpack_name_the_same_damage_in_the_same_way() {
+    let name = "check_and_unpack_name_the_same_damage_in_the_same_way";
+    let Some(tmp) = as_root(name) else { return };
+    let path = |b: &Backup, m, name: &str| b.dir(m).join("archives").join(name);
+    let cut = |b: &Backup, m, name: &str, by: usize| {
+        let data = fs::read(path(b, m, name)).unwrap();
+        b.put(m, name, &data[..data.len() - by]);
+    };
+    let set = |b: &Backup, members: &[Vec<u8>], list: &[u8]| {
+        b.put(2, "1.afio.gz", archive(members));
+        b.put(2, "filelist.1", list);
+    };
+    let file = |name: &str, data: &[u8]| member(9, 0o100_644, name, data);
+    let kinds: [Kind<'_>; 17] = [
+        ("nothing", &|_| {}, &[]),
+        (
+            "other bytes in a set",
+            &|b| {
+                let bad = [file("one", b"1"), b"garbage".to_vec()].concat();
+                b.put(2, "1.afio.gz", bad);
+                b.put(2, "filelist.1", "/one\n/two\n/dev/x\n");
+            },
+            &[
+                ("set_damaged", "", Some(1)),
+                ("after_damage", "/dev/x", Some(1)),
+                ("after_damage", "/two", Some(1)),
+            ],
+        ),
+        (
+            "a set cut within a file",
+            &|b| {
+                b.put(2, "1.afio.gz", file("a/later", b"later\n"));
+                cut(b, 2, "1.afio.gz", 2);
+            },
+            &[
+                ("data_damaged", "/a/later", Some(1)),
+                ("set_damaged", "", Some(1)),
+            ],
+        ),
+        (
+            "an empty set",
+            &|b| b.put(2, "1.afio.gz", ""),
+            &[
+                ("set_damaged", "", Some(1)),
+                ("after_damage", "/a/later", Some(1)),
+            ],
+        ),
+        (
+            "a star set cut short",
+            &|b| {
+                fs::remove_file(path(b, 2, "1.afio.gz")).unwrap();
+                b.put(2, "1.star.gz", fixture("star/tree.star.gz"));
+                cut(b, 2, "1.star.gz", 9);
+                b.put(2, "filelist.1", "/not/there\n");
+            },
+            &[
+                ("set_damaged", "", Some(1)),
+                ("after_damage", "/not/there", Some(1)),
+            ],
+        ),
+        (
+            "a file with two names",
+            &|b| {
+                let first = linked(2, file("n1.z", &bad_sum(b"data")));
+                let second = linked(2, file("n2", b""));
+                set(b, &[first, second], b"/n1\n/n2\n");
+            },
+            &[
+                ("data_damaged", "/n1", Some(1)),
+                ("data_damaged", "/n2", Some(1)),
+            ],
+        ),
+        (
+            "a file that isn't compressed",
+            &|b| set(b, &[file("n.z", b"plain")], b"/n\n"),
+            &[("data_damaged", "/n", Some(1))],
+        ),
+        (
+            "links without a target",
+            &|b| {
+                let none = member(3, 0o120_777, "none", b"");
+                let nul = member(4, 0o120_777, "nul", b"a\0b");
+                let long = member(5, 0o120_777, "long", &[b'x'; 1023]);
+                set(b, &[none, nul, long], b"/none\n/nul\n/long\n");
+            },
+            &[
+                ("data_damaged", "/none", Some(1)),
+                ("data_damaged", "/nul", Some(1)),
+                ("data_damaged", "/long", Some(1)),
+            ],
+        ),
+        (
+            "a list of files with too many names",
+            &|b| b.put(2, "filelist.1", vec![b'\n'; (4 << 20) + 1]),
+            &[("list_damaged", "", Some(1))],
+        ),
+        (
+            "lists of attributes that aren't there",
+            &|b| {
+                for name in ["xattr_list.1.gz", "xattr_list.big.gz"] {
+                    fs::remove_file(path(b, 2, name)).unwrap();
+                }
+            },
+            &[("list_damaged", "", Some(1)), ("list_damaged", "", None)],
+        ),
+        (
+            "empty lists of attributes",
+            &|b| {
+                for name in ["xattr_list.1.gz", "acl_list.1.gz", "xattr_list.big.gz"] {
+                    b.put(2, name, "");
+                }
+            },
+            &[
+                ("list_damaged", "", Some(1)),
+                ("list_damaged", "", Some(1)),
+                ("list_damaged", "", None),
+            ],
+        ),
+        (
+            "blocks of a list that make no sense",
+            &|b| {
+                let attrs = b"# file: a/later\nuser.x=0x0\n\n";
+                b.put(2, "xattr_list.1.gz", gzip(attrs));
+                let acls = b"# file: a/later\nuser::rwq\n\n";
+                b.put(2, "acl_list.1.gz", gzip(acls));
+            },
+            &[
+                ("list_damaged", "/a/later", Some(1)),
+                ("list_damaged", "/a/later", Some(1)),
+            ],
+        ),
+        (
+            "lists that are cut short",
+            &|b| {
+                cut(b, 1, "xattr_list.0.gz", 9);
+                cut(b, 1, "acl_list.0.gz", 9);
+            },
+            &[("list_damaged", "", Some(0)), ("list_damaged", "", Some(0))],
+        ),
+        (
+            "a slice with a bad checksum",
+            &|b| b.put(2, "slice-0000000.00002.dat.gz", bad_sum(b"second ")),
+            &[("data_damaged", "/boot/big", None)],
+        ),
+        (
+            "a slice that is another one",
+            &|b| b.put(2, "slice-0000000.00002.dat.gz", gzip(b"SECOND ")),
+            &[("mismatch", "/boot/big", None)],
+        ),
+        (
+            "a slice that is too short",
+            &|b| b.put(2, "slice-0000000.00002.dat.gz", gzip(b"sec")),
+            &[("mismatch", "/boot/big", None)],
+        ),
+        (
+            "what was never in the backup",
+            &|b| set(b, &[file("x", b"")], b"/x\n/gone\npiece\n"),
+            &[
+                ("not_in_set", "/gone", Some(1)),
+                ("newline_name", "/piece", Some(1)),
+            ],
+        ),
+    ];
+    let mut codes = BTreeSet::new();
+    for (n, (what, spoil, want)) in kinds.into_iter().enumerate() {
+        let b = two_media(tmp.join(&format!("m{n}")));
+        spoil(&b);
+        let t = tmp.join(&format!("t{n}"));
+        mount(&t, "size=16m,mode=755");
+        let check = b.mondo("check", &["--json"]);
+        let (unpack, doc) = b.unpack(&t);
+        let found = named(&check.json());
+        assert_eq!(named(&doc), found, "{what}");
+        let short = found.iter().map(|(code, path, _, set)| {
+            let path = path.as_deref().unwrap_or("");
+            (code.as_str(), path, *set)
+        });
+        assert_eq!(short.collect::<Vec<_>>(), want, "{what}");
+        let exit = if want.is_empty() { 0 } else { 4 };
+        assert_eq!((check.exit, unpack.exit), (exit, exit), "{what}");
+        codes.extend(want.iter().map(|w| w.0));
+    }
+    // All codes of damage were among them.
+    for code in [
+        "set_damaged",
+        "after_damage",
+        "data_damaged",
+        "mismatch",
+        "list_damaged",
+    ] {
+        assert!(codes.contains(code), "{code}");
+    }
+}
+
+/// `check` reads what `unpack` doesn't need, so it can name more damage; never less.  And
+/// a name that isn't UTF-8 has its bytes in both.
+#[test]
+fn check_can_name_damage_that_unpack_never_meets() {
+    let name = "check_can_name_damage_that_unpack_never_meets";
+    let Some(tmp) = as_root(name) else { return };
+    let b = Backup::new(tmp.join("m"), 1, 1, &["/dev/vda9", "/a", "/b"], false);
+    let mut odd = member(2, 0o100_600, "o?.z", &bad_sum(b"x"));
+    let at = odd.iter().position(|&c| c == b'?').unwrap();
+    odd[at] = 0xff;
+    b.put(1, "0.afio.gz", archive(&[odd]));
+    b.put(1, "filelist.0", b"/o\xff\n");
+    b.big(0, "/dev/vda9", &[b"image"]);
+    for (n, name) in [(1, "/a"), (2, "/b")] {
+        b.big(n, name, &[b"whole"]);
+        let mut first = slice0(name, b"whole");
+        first[600..608].copy_from_slice(&2u64.to_le_bytes()); // links
+        b.put(1, &format!("slice-{n:07}.00000.dat"), first);
+    }
+    // An image isn't written, and /b is made as a link to /a.
+    for n in [0, 2] {
+        b.put(1, &format!("slice-{n:07}.00001.dat.gz"), bad_sum(b"whole"));
+    }
+    let t = tmp.join("t");
+    mount(&t, "size=16m,mode=755");
+    let check = named(&b.mondo("check", &["--json"]).json());
+    let (_, doc) = b.unpack(&t);
+    let unpack = named(&doc);
+    let one = |code: &str, path: &str| (code.into(), Some(path.into()), None, None);
+    let odd = Some("2f6fff".to_string());
+    let odd = (
+        "data_damaged".into(),
+        Some("/o\u{fffd}".into()),
+        odd,
+        Some(0),
+    );
+    assert_eq!(unpack, [one("partition_image", "/dev/vda9"), odd]);
+    let more: Vec<_> = check.iter().filter(|i| !unpack.contains(i)).collect();
+    let want = ["/dev/vda9", "/b"].map(|p| one("data_damaged", p));
+    assert_eq!(more, want.iter().collect::<Vec<_>>());
+    assert_eq!(check.len(), unpack.len() + more.len());
+    assert_eq!(fs::read(t.join("b")).unwrap(), b"whole");
+}
+
 #[test]
 fn big_files_that_were_one_come_back_on_two_file_systems() {
     let Some(tmp) = as_root("big_files_that_were_one_come_back_on_two_file_systems") else {
@@ -2096,6 +2377,46 @@ fn check_says_whether_the_files_fit_on_a_layouts_file_systems() {
     assert_eq!(of(&got), want("yes"));
     // Without a layout there is nothing to compare with.
     assert!(doc(&b, &[]).get("room").unwrap().is_null());
+    // They fit, so no disk has to be larger.
+    let boot = &got.arr_at(&["room"])[1];
+    assert!(boot.get("larger_by_bytes").unwrap().is_null());
+
+    // `layout --check` says the same of the file systems, and doesn't read the backup for
+    // it: with a damaged slice it is as well.
+    let slice = b.dir(1).join("archives/slice-0000000.00001.dat.gz");
+    let whole = fs::read(&slice).unwrap();
+    fs::write(&slice, "damaged").unwrap();
+    let bytes = fs::read(&file).unwrap();
+    let look = b.mondo("layout", &["--json", "--check", arg(&file)]);
+    assert_eq!((look.exit, &look.err[..]), (4, ""));
+    let look = look.json();
+    let (of_layout, of_check) = (look.arr_at(&["room"]), got.arr_at(&["room"]));
+    assert_eq!((of_layout.len(), of_check.len()), (2, 2));
+    for (a, b) in of_layout.iter().zip(of_check) {
+        for k in ["mounted_at", "on", "holds_bytes"] {
+            assert!(!a.get(k).unwrap().is_null(), "{k}");
+        }
+        // Each of its fields is one of `check`'s too.
+        for (k, v) in a.as_object().unwrap() {
+            assert_eq!(Some(v), b.get(k), "{k}");
+        }
+        assert!(a.get("needs_bytes").is_none() && a.get("fits").is_none());
+    }
+    let fit = |r: &Value| r.get_str("fit").map(ToString::to_string);
+    assert_eq!(fit(&of_layout[0]).as_deref(), Some("vda=fill"));
+    assert_eq!(fit(&of_layout[1]), None);
+    // The file is as it was, and the other two forms have nothing there.
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    let anew = b.mondo("layout", &["--json"]).json();
+    assert!(anew.get("room").unwrap().is_null());
+    let token = look.get_str("token").unwrap();
+    let copy = tmp.join("accepted.json");
+    fs::copy(&file, &copy).unwrap();
+    let accept = ["--json", "--accept", arg(&copy), "--hash", token];
+    let done = b.mondo("layout", &accept);
+    assert_eq!(done.exit, 0, "{}", done.err);
+    assert!(done.json().get("room").unwrap().is_null());
+    fs::write(&slice, whole).unwrap();
 
     // By the user's answer /boot is too small.
     let small = made("small.json", &["--set", "vda1.sectors=16384"]);
@@ -2116,6 +2437,9 @@ fn check_says_whether_the_files_fit_on_a_layouts_file_systems() {
     let got = doc(&b, &["--layout", arg(&small)]);
     assert_eq!(got.get_u64("exit"), Some(7));
     assert_eq!(of(&got), want("no"));
+    // No larger disk helps /boot.
+    let boot = &got.arr_at(&["room"])[1];
+    assert!(boot.get("larger_by_bytes").unwrap().is_null());
 
     // A layout of another backup says nothing of this one.
     let other = real_backup(tmp.join("n"), "ubuefi");
@@ -2357,6 +2681,41 @@ fn a_system_without_a_name_is_named_by_the_user() {
     fs::write(&file, text.replace("\"os=debian:12\"", "\"os=debian:11\"")).unwrap();
     let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
     assert_eq!(ran.exit, 3, "{}", ran.out);
+}
+
+/// The list for programs has what `--set os=` takes, and all of it.
+#[test]
+fn the_systems_that_layout_takes_are_listed() {
+    let ran = mondo(&["systems", "--json"]);
+    assert_eq!((ran.exit, &ran.err[..]), (0, ""));
+    let doc = ran.json();
+    assert_eq!(doc.get_str("format"), Some("bko-mondo-systems"));
+    let get = |s: &Value, k: &str| s.get_str(k).unwrap().to_string();
+    let all = doc.arr_at(&["systems"]).iter();
+    let all: Vec<_> = all.map(|s| (get(s, "name"), get(s, "os"))).collect();
+    let has = |name: &str, os: &str| all.contains(&(name.into(), os.into()));
+    assert!(has("Debian 12", "debian:12") && has("Ubuntu 24.04", "ubuntu:24.04"));
+    // It has no releases.
+    assert!(has("Kali Linux", "kali"));
+
+    let text = mondo(&["systems"]).out;
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), all.len());
+    for (line, (name, os)) in lines.iter().zip(&all) {
+        assert!(line.starts_with(name.as_str()), "{line}");
+        assert!(line.ends_with(&format!(" os={os}")), "{line}");
+        assert!(line.len() <= 80, "{line}");
+    }
+
+    // A wrong answer is told the same list.
+    let tmp = Tmp::new("systems");
+    let b = real_backup(tmp.join("m"), "deb");
+    let ran = b.mondo("layout", &["--json", "--set", "os=arch:1"]);
+    assert_eq!(ran.exit, 2, "{}", ran.err);
+    let each: Vec<_> = all.iter().map(|(_, os)| os.as_str()).collect();
+    let takes = format!("It takes {}", each.join(", "));
+    let doc = ran.json();
+    assert!(doc.get_str("text").unwrap().ends_with(&takes));
 }
 
 /// `bko-mondo ARGS` on a terminal of its own (`script`), with ANSWER typed

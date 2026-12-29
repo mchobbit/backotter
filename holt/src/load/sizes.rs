@@ -1,23 +1,28 @@
-//! A dump whose filesystem is bigger than the device it's on: its
-//! superblock says more blocks than the partition, LV, md array or LUKS
-//! mapping under it has.  No source system made that; the dump is
-//! inconsistent (a device truncated since, a superblock misread, or a
-//! filesystem grown past its partition), and load would run a mkfs that
-//! can't fit (mke2fs ... 65536k on 28 MiB) or make something else than the
-//! source had.  The kernel refuses such a filesystem too: ext4's "block
-//! count exceeds size of device", XFS's "filesystem size mismatch", btrfs's
-//! device `total_bytes` check, swapon's "swap area shorter than signature
-//! indicates", md's "device too small".
+//! What a dump says that can't fit: a filesystem bigger than the device it's
+//! on (`problems`), an XFS mkfs.xfs won't make (`xfs_counts`), a volume group
+//! whose sizes can't be counted (`vg_impossible`), a partition past its
+//! target's table (`past_target`).
+//!
+//! A filesystem is bigger than its device when its superblock says more
+//! blocks than the partition, LV, md array or LUKS mapping under it has.  No
+//! source system made that; the dump is inconsistent (a device truncated
+//! since, a superblock misread, or a filesystem grown past its partition),
+//! and load would run a mkfs that can't fit (mke2fs ... 65536k on 28 MiB) or
+//! make something else than the source had.  The kernel refuses such a
+//! filesystem too: ext4's "block count exceeds size of device", XFS's
+//! "filesystem size mismatch", btrfs's device `total_bytes` check, swapon's
+//! "swap area shorter than signature indicates", md's "device too small".
 //!
 //! Each device's size is its own entry's (bytes; a partition's sectors are
 //! the disk's logical sectors), and a filesystem is held to the device whose
 //! entry holds it: inside LUKS, LVM or md that's the mapping's dm or md
 //! device, smaller than the partition under it, and a zvol's its volsize.
-//! Smaller than its device is normal and never said.  What the dump gives
-//! no size for (UFS, ZFS, bcachefs, an LVM PV) isn't checked.  What load
-//! doesn't make (`unmade`: a guest's filesystem in a raw volume, say) is held
-//! to its device too, but not to what a mkfs makes.  What a thin pool's own
-//! devices show isn't theirs (`on_pools`), and is held to neither.
+//! Smaller than its device is normal and never said.  What has no size of its
+//! own in the dump (UFS, ZFS, bcachefs) isn't checked, nor is an LVM PV.
+//!
+//! What load doesn't make (`unmade`: a guest's filesystem in a raw volume,
+//! say) is held to its device too, but not to what a mkfs makes.  What a thin
+//! pool's own devices show isn't theirs (`on_pools`), and is held to neither.
 
 use super::codes::{Problem, ProblemCode};
 use crate::json::Value;
@@ -29,71 +34,85 @@ fn u(v: &Value, k: &str) -> Option<u64> {
     v.get_u64_lenient(k)
 }
 
-/// What CONTENT needs of the device it's on, in bytes, and what that is:
-/// None where the dump doesn't say.
+/// What the content C needs of the device it's on, in bytes, and what that
+/// is, as said to the user.  None where the dump doesn't say, or it isn't
+/// checked.  A sum or product past 2^64 is the largest size there is, never
+/// wrapped round to a small one.
 fn needs(c: &Value) -> Option<(u64, String)> {
-    let kind = c.get("type").and_then(Value::as_str).unwrap_or("");
-    match kind {
-        // A btrfs's own total_bytes is every device's: the device's
-        // (dev_item's) is this one's.
-        "btrfs" => {
-            let one = u(c, "num_devices").is_none_or(|n| n <= 1);
-            let b = c
-                .at(&["device"])
-                .and_then(|d| u(d, "total_bytes"))
-                .or_else(|| u(c, "total_bytes").filter(|_| one))?;
-            Some((b, "btrfs (its device item's total_bytes)".into()))
-        }
-        // The payload's offset, and its end where its size is fixed; a
-        // dynamic one needs at least a sector past the offset.
-        "crypto_LUKS" => {
-            let seg = c.at(&["segments", "0"]);
-            let off = seg
-                .and_then(|s| u(s, "offset"))
-                .or_else(|| u(c, "data_offset_bytes"))?;
-            match seg.and_then(|s| u(s, "size")) {
-                Some(n) => Some((
-                    off.saturating_add(n),
-                    format!("LUKS container (payload {} at {})", human(n), human(off)),
-                )),
-                None => Some((
-                    off.saturating_add(512),
-                    format!("LUKS container (payload at {})", human(off)),
-                )),
-            }
-        }
-        // md's v1 superblock: the data area (kernel super_1_load refuses a
-        // device smaller); 0.90's: the size each member gives the array.
-        "linux_raid_member" => match (u(c, "data_offset_bytes"), u(c, "data_size_bytes")) {
-            (Some(off), Some(n)) if n > 0 => Some((
-                off.saturating_add(n),
-                format!("md member (data {} at {})", human(n), human(off)),
-            )),
-            _ => u(c, "component_size_bytes")
-                .filter(|&n| n > 0)
-                .map(|n| (n, "md member (component size)".into())),
-        },
+    // autorewritten
+    match c.get_str("type").unwrap_or("") {
+        "btrfs" => btrfs_needs(c),
+        "crypto_LUKS" => luks_needs(c),
+        "linux_raid_member" => md_member_needs(c),
         // v0 swap has no last_page: its header is a bitmap.
-        "swap" if c.get("version").and_then(Value::as_str) == Some("0") => None,
+        "swap" if c.get_str("version") == Some("0") => None,
         // An ISO 9660 volume (a hybrid image) may start in one partition
         // and run past it; load doesn't make one.
-        "iso9660" => None,
-        "" => None,
-        k => {
-            let b = u(c, "size_bytes")
-                .or_else(|| Some(u(c, "blocks")?.saturating_mul(u(c, "block_size")?)))?;
-            Some((b, k.to_string()))
+        "" | "iso9660" => None,
+        kind => {
+            let blocks = || Some(u(c, "blocks")?.saturating_mul(u(c, "block_size")?));
+            Some((u(c, "size_bytes").or_else(blocks)?, kind.to_string()))
         }
     }
 }
 
+/// A btrfs's own `total_bytes` is all its devices' together; this device's
+/// is in its device item.  Without that, the total serves only where there is
+/// one device, or the dump gives no count of them.
+fn btrfs_needs(c: &Value) -> Option<(u64, String)> {
+    let one_device = u(c, "num_devices").is_none_or(|n| n <= 1);
+    let bytes = c
+        .get("device")
+        .and_then(|item| u(item, "total_bytes"))
+        .or_else(|| u(c, "total_bytes").filter(|_| one_device))?;
+    Some((bytes, "btrfs (its device item's total_bytes)".into()))
+}
+
+/// A LUKS container runs to its payload's end where the payload's size is
+/// fixed; a dynamic one needs at least a sector past the payload's start.
+fn luks_needs(c: &Value) -> Option<(u64, String)> {
+    let segment = c.at(&["segments", "0"]);
+    let in_segment = |k: &str| segment.and_then(|s| u(s, k));
+    let start = in_segment("offset").or_else(|| u(c, "data_offset_bytes"))?;
+    let (payload, what) = match in_segment("size") {
+        Some(size) => (size, format!("payload {} at {}", human(size), human(start))),
+        None => (512, format!("payload at {}", human(start))),
+    };
+    Some((start.saturating_add(payload), format!("LUKS container ({what})")))
+}
+
+/// An md member with a v1 superblock runs to its data area's end (the
+/// kernel's `super_1_load` refuses a smaller device); 0.90's superblock has
+/// only the size each member gives the array.
+fn md_member_needs(c: &Value) -> Option<(u64, String)> {
+    let size = |k: &str| u(c, k).filter(|&n| n > 0);
+    if let Some((start, data)) = u(c, "data_offset_bytes").zip(size("data_size_bytes")) {
+        let what = format!("md member (data {} at {})", human(data), human(start));
+        return Some((start.saturating_add(data), what));
+    }
+    Some((size("component_size_bytes")?, "md member (component size)".into()))
+}
+
 /// The device's name as the plan gives it: a dm device with its mapping's.
 pub(super) fn named(d: &Value) -> String {
-    let name = d.get("name").and_then(Value::as_str).unwrap_or("?");
-    match d.at(&["dm", "dm_name"]).and_then(Value::as_str) {
-        Some(m) if m != name => format!("{name} ({m})"),
+    let name = d.get_str("name").unwrap_or("?");
+    match d.str_at(&["dm", "dm_name"]) {
+        Some(mapping) if mapping != name => format!("{name} ({mapping})"),
         _ => name.to_string(),
     }
+}
+
+/// That the content C of DEV, of SIZE bytes, is bigger than DEV, as said to
+/// the user.  None where it fits, or what it needs isn't known.  A device of
+/// unknown size (or 0, an empty drive's) holds anything.
+fn past_device(dev: &str, size: Option<u64>, c: &Value) -> Option<String> {
+    let size = size.filter(|&s| s > 0)?;
+    let (need, what) = needs(c).filter(|&(need, _)| need > size)?;
+    Some(format!(
+        "{dev}: the dump's {what} is {} ({need} bytes), bigger than {dev} itself, {} ({size} bytes): the dump is inconsistent (a device truncated since, a superblock misread, or a filesystem grown past its partition), and load won't make what can't fit; check the source and dump it again",
+        human(need),
+        human(size)
+    ))
 }
 
 /// What mkfs.xfs isn't given for the XFS C on DEV, whatever the device's
@@ -171,18 +190,6 @@ pub(super) fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
     };
     Some(format!(
         "{dev}: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped; the dump is damaged, or an older mkfs.xfs or xfs_growfs left the XFS so; load can't make it again"
-    ))
-}
-
-/// That the content C of DEV, of SIZE bytes, is bigger than DEV, as said to
-/// the user.
-fn past_device(dev: &str, size: Option<u64>, c: &Value) -> Option<String> {
-    let size = size.filter(|&s| s > 0)?;
-    let (need, what) = needs(c).filter(|(need, _)| *need > size)?;
-    Some(format!(
-        "{dev}: the dump's {what} is {} ({need} bytes), bigger than {dev} itself, {} ({size} bytes): the dump is inconsistent (a device truncated since, a superblock misread, or a filesystem grown past its partition), and load won't make what can't fit; check the source and dump it again",
-        human(need),
-        human(size)
     ))
 }
 

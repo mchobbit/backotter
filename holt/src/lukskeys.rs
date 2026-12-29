@@ -127,10 +127,6 @@ pub(crate) fn plain_file(sys: &Sys, k: &str) -> bool {
     std::fs::canonicalize(&path).is_ok_and(|resolved| resolved == as_written)
 }
 
-/// How long the dump's key tests may take, all containers together, before
-/// crypttab's key files are tried no more (`record`).
-const TESTS_LIMIT: Duration = Duration::from_secs(30);
-
 /// The key slots LUKS1 has.
 const LUKS1_SLOTS: u64 = 8;
 
@@ -151,8 +147,8 @@ pub(crate) fn slots_of(version: &str) -> u64 {
 /// "Key slot N unlocked." line.  None when there is none (a cryptsetup
 /// that doesn't say).
 pub(crate) fn unlocked_slot(out: &str) -> Option<u64> {
-    out.lines().find_map(|l| {
-        l.trim()
+    out.lines().find_map(|line| {
+        line.trim()
             .strip_prefix("Key slot ")?
             .strip_suffix(" unlocked.")?
             .parse()
@@ -163,18 +159,21 @@ pub(crate) fn unlocked_slot(out: &str) -> Option<u64> {
 /// The LUKS2 key slots a token holds (systemd-tpm2's, -fido2's, clevis's):
 /// a file opening one would be a token's key, never a key file's.
 pub(crate) fn token_slots(c: &Value) -> Vec<u64> {
-    c.get("tokens")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t.get("keyslots").and_then(Value::as_array))
-        .flatten()
-        .filter_map(|k| {
-            k.as_u64()
-                .or_else(|| k.as_str().and_then(|s| s.parse().ok()))
-        })
-        .collect()
+    // autorewritten
+    let mut held = Vec::new();
+    for token in c.get_arr("tokens").into_iter().flatten() {
+        for slot in token.get_arr("keyslots").into_iter().flatten() {
+            // LUKS2's JSON has the slot's number as a string.
+            let text = || slot.as_str()?.parse().ok();
+            held.extend(slot.as_u64().or_else(text));
+        }
+    }
+    held
 }
+
+/// How long the dump's key tests may take, all containers together, before
+/// crypttab's key files are tried no more (`record`).
+const TESTS_LIMIT: Duration = Duration::from_secs(30);
 
 /// LUKS1 key slot N's PBKDF2 iterations, from the header on NODE: None
 /// unless the slot is active there.

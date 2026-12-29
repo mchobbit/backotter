@@ -62,7 +62,7 @@ use super::decide::{DAMAGED_TAG, OWN_TAG, READ_OWED, leftovers, newest_checked};
 use super::owed::{self, Point};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
-use crate::rustic::{ReadData, Rustic, Snapshot, UNCHECKED};
+use crate::rustic::{Failed, ReadData, Rustic, Snapshot, UNCHECKED};
 use crate::state::{self, PRUNED};
 use bko_holt::json::Obj;
 use std::path::Path;
@@ -653,7 +653,7 @@ pub struct Done {
 
 /// A step 14 rustic-bko call that a signal stopped (or the stop flag kept
 /// from starting): the run's exit path, as at any other step.
-pub(super) fn interrupted(what: &str, e: &crate::rustic::Failed) -> Stop {
+pub(super) fn interrupted(what: &str, e: &Failed) -> Stop {
     Stop::new(
         Exit::Failed,
         "interrupted",
@@ -668,6 +668,47 @@ const DAMAGED_WHY: &str = "it can't be restored whole while they are missing (it
 /// Why a `bko-damaged` snapshot is kept beside a partial run's snapshot.
 const PARTIAL_WHY: &str = "bko-damaged, stamped at or after the newest complete checked snapshot, and this run's is partial:N: kept, it may hold the newest copy of files this run couldn't read";
 
+/// The repository step 14 works on, its state, the run's group, the keep
+/// policy and the clock.
+#[derive(Clone, Copy)]
+struct Work<'a> {
+    r: &'a Rustic,
+    dir: &'a Path,
+    repository_id: &'a str,
+    host: &'a str,
+    keep: &'a Keep,
+    now: i64,
+}
+
+/// Whether this run prunes.
+enum Gate {
+    /// It does: the snapshots, listed again.
+    Prune(Vec<Snapshot>),
+    /// It doesn't: why, in short (said in full already).
+    Shut(&'static str),
+}
+
+/// A `bko-damaged` snapshot to forget, as run.log names it.
+struct Doomed {
+    id: String,
+    time: String,
+    /// `missing_said`'s.
+    missing: String,
+}
+
+/// What the checks of the damaged snapshots decided.
+struct Checks {
+    go: Vec<Doomed>,
+    /// The ones this run keeps for its own reasons: ID, why.
+    stay: Vec<(String, String)>,
+}
+
+/// TEXT, something that failed, said and kept for the run's result.
+fn note(done: &mut Done, say: &mut dyn FnMut(&str), text: String) {
+    say(&text);
+    done.failed.push(text);
+}
+
 /// Of CHUNK (snapshot IDs a forget was given), those AFTER (the snapshots
 /// listed after it) no longer has.
 fn gone<'a>(chunk: &'a [String], after: &[Snapshot]) -> Vec<&'a String> {
@@ -677,131 +718,34 @@ fn gone<'a>(chunk: &'a [String], after: &[Snapshot]) -> Vec<&'a String> {
         .collect()
 }
 
-fn note(done: &mut Done, say: &mut dyn FnMut(&str), text: String) {
-    say(&text);
-    done.failed.push(text);
-}
-
-/// Open question 19: the "forgot" line of the damaged snapshot ID (one of
-/// those to forget: its ID, time and what it still missed), counted in
-/// DONE.
-fn record(
-    done: &mut Done,
-    to_forget: &[(String, String, String)],
-    id: &str,
-    say: &mut dyn FnMut(&str),
-) {
-    if let Some((_, time, missing)) = to_forget.iter().find(|t| t.0 == id) {
-        done.forgotten.push(id.to_string());
-        done.forgotten_damaged += 1;
-        say(&format!(
-            "forgot bko-damaged snapshot {id} ({time}): {missing}, this run's checked snapshot made after it; this line and its forget line are its record"
-        ));
-    }
+/// Open question 19: the "forgot" line of the damaged snapshot D, counted
+/// in DONE.
+fn record(done: &mut Done, d: &Doomed, say: &mut dyn FnMut(&str)) {
+    done.forgotten.push(d.id.clone());
+    done.forgotten_damaged += 1;
+    say(&format!(
+        "forgot bko-damaged snapshot {} ({}): {}, this run's checked snapshot made after it; this line and its forget line are its record",
+        d.id, d.time, d.missing
+    ));
 }
 
 /// Open question 19's: SEL's `bko-damaged` snapshots kept on a run that
 /// doesn't prune (WHY), said.
 fn hold(snaps: &[Snapshot], sel: &Selection, why: &str, say: &mut dyn FnMut(&str)) {
+    // autorewritten
     if sel.damaged.is_empty() {
         return;
     }
-    let ids = sel
-        .damaged
-        .iter()
-        .map(|id| {
-            let t = snaps
-                .iter()
-                .find(|s| &s.id == id)
-                .map_or("?", |s| s.time.as_str());
-            format!("{id} ({t})")
-        })
-        .collect::<Vec<_>>()
-        .join("; ");
+    let with_time = |id: &String| {
+        let listed = snaps.iter().find(|s| &s.id == id);
+        format!("{id} ({})", listed.map_or("?", |s| s.time.as_str()))
+    };
+    let ids: Vec<String> = sel.damaged.iter().map(with_time).collect();
     say(&format!(
-        "{} bko-damaged snapshot(s) kept until the next due prune ({why}): {ids}; then each is forgotten if a check still finds its blobs missing",
-        sel.damaged.len()
+        "{} bko-damaged snapshot(s) kept until the next due prune ({why}): {}; then each is forgotten if a check still finds its blobs missing",
+        ids.len(),
+        ids.join("; ")
     ));
-}
-
-/// Whether this run prunes: the snapshots listed again when it does;
-/// when not, why (said, and in DONE when something failed), in short.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the repository, its state, the run's group, the policy and clock, and the result"
-)]
-fn prune_gate(
-    r: &Rustic,
-    dir: &Path,
-    repository_id: &str,
-    host: &str,
-    keep: &Keep,
-    now: i64,
-    done: &mut Done,
-    say: &mut dyn FnMut(&str),
-) -> Result<Result<Vec<Snapshot>, &'static str>, Stop> {
-    let snaps = match r.snapshots() {
-        Ok(s) => s,
-        Err(e) if e.interrupted() => return Err(interrupted("snapshots", &e)),
-        Err(e) => {
-            note(
-                done,
-                say,
-                format!("no prune this run: the snapshots couldn't be listed ({e})"),
-            );
-            return Ok(Err("the snapshots couldn't be listed"));
-        }
-    };
-    let st = match owed::load(dir) {
-        Ok(st) => st,
-        Err(e) => {
-            note(
-                done,
-                say,
-                format!(
-                    "no prune this run: the state's read-all or read-packs can't be read ({e})"
-                ),
-            );
-            return Ok(Err("the state can't be read"));
-        }
-    };
-    if let Some(why) = prune_blocked(&snaps, &st, host) {
-        say(&format!("no prune this run: {why}"));
-        return Ok(Err("the prune is blocked"));
-    }
-    let last = match last_prune(dir, repository_id) {
-        Ok(l) => l,
-        Err(e) => {
-            say(&format!(
-                "the state's pruned can't be used ({e}): counted as none recorded"
-            ));
-            None
-        }
-    };
-    let Some(last) = last else {
-        if let Err(e) = record_prune(dir, repository_id, now) {
-            note(
-                done,
-                say,
-                format!("the state's pruned couldn't be written ({e}): no prune this run"),
-            );
-            return Ok(Err("the state's pruned couldn't be written"));
-        }
-        say(&format!(
-            "no prune recorded for this repository: the first is due in {} day(s)",
-            keep.prune_days
-        ));
-        return Ok(Err("no prune recorded yet"));
-    };
-    if !prune_due(last, now, keep.prune_days) {
-        say(&format!(
-            "no prune this run: the last was at {}, the next is due at {}",
-            rfc(last),
-            rfc(next_due(last, keep.prune_days))
-        ));
-        return Ok(Err("the prune isn't due"));
-    }
-    Ok(Ok(snaps))
 }
 
 /// Run step 14 in R's repository (state DIR, `REPOSITORY_ID`), for the
@@ -823,8 +767,7 @@ fn prune_gate(
 /// 1, the read stays owed); a damaged pack (exit 6).
 #[allow(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "the repository, its state and the run's group, policy, clock, snapshot and hooks; step 14 one part after another"
+    reason = "the repository, its state and the run's group, policy, clock, snapshot and hooks"
 )]
 pub fn step(
     r: &Rustic,
@@ -837,52 +780,111 @@ pub fn step(
     at: &mut dyn FnMut(Point) -> Result<(), Stop>,
     say: &mut dyn FnMut(&str),
 ) -> Result<Done, Stop> {
+    // autorewritten
+    let work = Work {
+        r,
+        dir,
+        repository_id,
+        host,
+        keep,
+        now,
+    };
     let mut done = Done::default();
     let snaps = match r.snapshots() {
-        Ok(s) => s,
+        Ok(snaps) => snaps,
         Err(e) if e.interrupted() => return Err(interrupted("snapshots", &e)),
         Err(e) => {
-            note(
-                &mut done,
-                say,
-                format!("no forget or prune this run: the snapshots couldn't be listed ({e})"),
-            );
+            let text =
+                format!("no forget or prune this run: the snapshots couldn't be listed ({e})");
+            note(&mut done, say, text);
             return Ok(done);
         }
     };
     let sel = select(&snaps, host, c.want.as_deref(), keep, now);
-    // The damaged ones kept this run, and why, beside the tags' reasons.
-    let mut here: Vec<(String, String)> = sel
-        .kept
-        .iter()
-        .filter(|(_, w)| w.contains(&PARTIAL_RUN))
-        .map(|(i, _)| (i.clone(), PARTIAL_WHY.to_string()))
-        .collect();
-    let unchecked = sel
-        .kept
-        .iter()
-        .filter(|(_, w)| {
-            w.contains(&"unchecked") || w.contains(&"inconsistent") || w.contains(&DAMAGED_TAG)
-        })
-        .count()
-        + sel.damaged.len();
-    let kept = sel.kept.len() + sel.damaged.len();
-    if sel.forget.is_empty() {
-        say(&format!(
-            "forget: nothing falls out of the keep policy (daily {}, weekly {}, monthly {}); {kept} kept, {unchecked} of them unchecked",
-            keep.daily, keep.weekly, keep.monthly,
-        ));
-    } else {
-        for id in &sel.forget {
-            let s = snaps.iter().find(|s| &s.id == id);
-            say(&format!(
-                "forget: snapshot {id} ({}, {})",
-                s.map_or("?", |s| s.time.as_str()),
-                forgotten_why(&sel, id)
-            ));
+    if !work.apply_policy(&snaps, &sel, &mut done, say)? {
+        hold(&snaps, &sel, "the forget failed", say);
+        return Ok(done);
+    }
+    let mut snaps = match work.gate(&mut done, say)? {
+        Gate::Prune(listed_again) => listed_again,
+        Gate::Shut(why) => {
+            hold(&snaps, &sel, why, say);
+            return Ok(done);
         }
+    };
+
+    // Open question 19: just before the prune they would make refuse, the
+    // damaged ones the run's own checked snapshot was made after.
+    let Checks { go, stay } = work.check_damaged(&snaps, &sel)?;
+    if !work.forget_damaged(&go, &mut done, say)? {
+        return Ok(done);
+    }
+    snaps.retain(|s| !go.iter().any(|d| d.id == s.id));
+    let kept = damaged_kept(&snaps, host, &stay);
+    say_kept(&kept, say);
+
+    work.prune(&kept, c, at, &mut done, say)?;
+    Ok(done)
+}
+
+/// The damaged snapshots still KEPT before the prune, said.  It refuses
+/// while one names a blob the index lacks, and is tried all the same: it
+/// refuses before it writes anything.
+fn say_kept(kept: &[(&Snapshot, String)], say: &mut dyn FnMut(&str)) {
+    // autorewritten
+    if kept.is_empty() {
+        return;
+    }
+    let outcome = if kept.iter().all(|(_, why)| why == BLOBS_BACK) {
+        "none of them makes the prune refuse"
+    } else {
+        "rustic-bko's prune refuses while one of them names a blob the index lacks"
+    };
+    say(&format!(
+        "prune: {} bko-damaged snapshot(s) kept: {}; {outcome}",
+        kept.len(),
+        listed(kept)
+    ));
+}
+
+impl Work<'_> {
+    /// SEL's `forget` forgotten, each said first.  False: a forget failed
+    /// (noted), and there is no prune this run.
+    fn apply_policy(
+        self,
+        snaps: &[Snapshot],
+        sel: &Selection,
+        done: &mut Done,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<bool, Stop> {
+        // autorewritten
+        let is_unchecked = |why: &[&str]| {
+            ["unchecked", "inconsistent", DAMAGED_TAG]
+                .iter()
+                .any(|word| why.contains(word))
+        };
+        let unchecked = sel.kept.iter().filter(|(_, why)| is_unchecked(why)).count();
+        // `damaged`'s are kept as yet, and unchecked.
+        let kept = format!(
+            "{} kept, {} of them unchecked",
+            sel.kept.len() + sel.damaged.len(),
+            unchecked + sel.damaged.len()
+        );
+        if sel.forget.is_empty() {
+            let Keep {
+                daily,
+                weekly,
+                monthly,
+                ..
+            } = self.keep;
+            say(&format!(
+                "forget: nothing falls out of the keep policy (daily {daily}, weekly {weekly}, monthly {monthly}); {kept}"
+            ));
+            return Ok(true);
+        }
+        each("forget:", snaps, sel, say);
         for chunk in sel.forget.chunks(FORGET_CHUNK) {
-            if let Err(e) = r.forget(chunk) {
+            if let Err(e) = self.r.forget(chunk) {
                 if e.interrupted() {
                     return Err(interrupted("forget", &e));
                 }
@@ -891,206 +893,277 @@ pub fn step(
                     done.forgotten.len(),
                     sel.forget.len()
                 );
-                note(&mut done, say, text);
-                hold(&snaps, &sel, "the forget failed", say);
-                return Ok(done);
+                note(done, say, text);
+                return Ok(false);
             }
-            done.forgotten.extend(chunk.iter().cloned());
-            done.forgotten_copies += chunk
-                .iter()
-                .filter(|i| sel.copies.iter().any(|(c, _)| c == *i))
-                .count();
-            done.forgotten_inconsistent += chunk
-                .iter()
-                .filter(|i| sel.inconsistent.contains(i))
-                .count();
+            for id in chunk {
+                done.forgotten.push(id.clone());
+                done.forgotten_copies += usize::from(sel.copies.iter().any(|(copy, _)| copy == id));
+                done.forgotten_inconsistent += usize::from(sel.inconsistent.contains(id));
+            }
         }
         say(&format!(
-            "forgot {} snapshot(s); {kept} kept, {unchecked} of them unchecked",
-            done.forgotten.len(),
+            "forgot {} snapshot(s); {kept}",
+            done.forgotten.len()
         ));
+        Ok(true)
     }
-    // The prune: due, and nothing stops it?
-    let snaps = match prune_gate(r, dir, repository_id, host, keep, now, &mut done, say)? {
-        Ok(s) => s,
-        Err(why) => {
-            hold(&snaps, &sel, why, say);
-            return Ok(done);
-        }
-    };
-    // Open question 19: just before the prune they would make refuse, the
-    // damaged ones the run's own checked snapshot was made after, forgotten
-    // when a check without --read-data still finds blobs or trees of them
-    // missing; one whose blobs are all back is whole, and kept.
-    let mut to_forget: Vec<(String, String, String)> = Vec::new();
-    for id in &sel.damaged {
-        let Some(s) = snaps.iter().find(|s| &s.id == id) else {
-            continue;
+
+    /// Whether a prune is due and nothing stops it.  When not, why is said,
+    /// and noted when something failed.
+    fn gate(self, done: &mut Done, say: &mut dyn FnMut(&str)) -> Result<Gate, Stop> {
+        // autorewritten
+        let snaps = match self.r.snapshots() {
+            Ok(snaps) => snaps,
+            Err(e) if e.interrupted() => return Err(interrupted("snapshots", &e)),
+            Err(e) => {
+                let text = format!("no prune this run: the snapshots couldn't be listed ({e})");
+                note(done, say, text);
+                return Ok(Gate::Shut("the snapshots couldn't be listed"));
+            }
         };
-        match r.check(std::slice::from_ref(id), ReadData::None) {
-            Err(e) if e.interrupted() => return Err(interrupted("check", &e)),
-            Err(e) => here.push((
-                id.clone(),
-                format!(
-                    "bko-damaged, its check without --read-data couldn't run ({e}): kept this run"
-                ),
-            )),
-            Ok(ch) => match lost(&ch) {
+        let owed = match owed::load(self.dir) {
+            Ok(owed) => owed,
+            Err(e) => {
+                let text = format!(
+                    "no prune this run: the state's read-all or read-packs can't be read ({e})"
+                );
+                note(done, say, text);
+                return Ok(Gate::Shut("the state can't be read"));
+            }
+        };
+        if let Some(why) = prune_blocked(&snaps, &owed, self.host) {
+            say(&format!("no prune this run: {why}"));
+            return Ok(Gate::Shut("the prune is blocked"));
+        }
+        let last = last_prune(self.dir, self.repository_id).unwrap_or_else(|e| {
+            say(&format!(
+                "the state's pruned can't be used ({e}): counted as none recorded"
+            ));
+            None
+        });
+        let days = self.keep.prune_days;
+        let Some(last) = last else {
+            if let Err(e) = record_prune(self.dir, self.repository_id, self.now) {
+                let text =
+                    format!("the state's pruned couldn't be written ({e}): no prune this run");
+                note(done, say, text);
+                return Ok(Gate::Shut("the state's pruned couldn't be written"));
+            }
+            say(&format!(
+                "no prune recorded for this repository: the first is due in {days} day(s)"
+            ));
+            return Ok(Gate::Shut("no prune recorded yet"));
+        };
+        if !prune_due(last, self.now, days) {
+            say(&format!(
+                "no prune this run: the last was at {}, the next is due at {}",
+                rfc(last),
+                rfc(next_due(last, days))
+            ));
+            return Ok(Gate::Shut("the prune isn't due"));
+        }
+        Ok(Gate::Prune(snaps))
+    }
+
+    /// Each of SEL's `damaged` still in SNAPS checked without
+    /// `--read-data`: those still missing blobs or trees go, the others stay,
+    /// and so do SEL's `PARTIAL_RUN` ones, without a check.
+    fn check_damaged(self, snaps: &[Snapshot], sel: &Selection) -> Result<Checks, Stop> {
+        // autorewritten
+        let mut go: Vec<Doomed> = Vec::new();
+        let mut stay: Vec<(String, String)> = sel
+            .kept
+            .iter()
+            .filter(|(_, why)| why.contains(&PARTIAL_RUN))
+            .map(|(id, _)| (id.clone(), PARTIAL_WHY.to_string()))
+            .collect();
+        for id in &sel.damaged {
+            let Some(s) = snaps.iter().find(|s| &s.id == id) else {
+                continue;
+            };
+            let checked = match self.r.check(std::slice::from_ref(id), ReadData::None) {
+                Ok(checked) => checked,
+                Err(e) if e.interrupted() => return Err(interrupted("check", &e)),
+                Err(e) => {
+                    let why = format!(
+                        "bko-damaged, its check without --read-data couldn't run ({e}): kept this run"
+                    );
+                    stay.push((id.clone(), why));
+                    continue;
+                }
+            };
+            match lost(&checked) {
                 // DECISION(damaged-backup-forgotten): a damaged backup goes once a later one is
                 // checked and a prune is due. Alternative: keep it until the user deletes it, as
                 // its other files can still be read. User, 2026-12-22.
-                Lost::Data => to_forget.push((id.clone(), s.time.clone(), missing_said(&ch))),
-                Lost::Nothing => here.push((id.clone(), BLOBS_BACK.into())),
-                Lost::Other(lines) => here.push((
-                    id.clone(),
-                    format!(
+                Lost::Data => go.push(Doomed {
+                    id: id.clone(),
+                    time: s.time.clone(),
+                    missing: missing_said(&checked),
+                }),
+                // All back: it is whole.
+                Lost::Nothing => stay.push((id.clone(), BLOBS_BACK.to_string())),
+                Lost::Other(lines) => {
+                    let why = format!(
                         "bko-damaged, its check without --read-data failed otherwise ({}): kept this run",
                         lines.join("; ")
-                    ),
-                )),
-            },
-        }
-    }
-    // Each one's record in run.log: this line before the forget, and the
-    // "forgot" line once it is gone (also after a forget that failed or
-    // was stopped part-way, listed again).
-    for (id, time, missing) in &to_forget {
-        say(&format!(
-            "forget: snapshot {id} ({time}, bko-damaged, {missing}: {DAMAGED_WHY})"
-        ));
-    }
-    let ids: Vec<String> = to_forget.iter().map(|t| t.0.clone()).collect();
-    for chunk in ids.chunks(FORGET_CHUNK) {
-        match r.forget(chunk) {
-            Ok(()) => {
-                for id in chunk {
-                    record(&mut done, &to_forget, id, say);
+                    );
+                    stay.push((id.clone(), why));
                 }
             }
-            Err(e) => {
-                match r.snapshots_after_stop() {
-                    Ok(after) => {
-                        for id in gone(chunk, &after) {
-                            record(&mut done, &to_forget, id, say);
-                        }
+        }
+        Ok(Checks { go, stay })
+    }
+
+    /// DOOMED forgotten.  Each one's record in run.log is a line before the
+    /// forget, and the "forgot" line once it is gone: also after a forget
+    /// that failed or was stopped part-way, by a list made after it.  False:
+    /// a forget failed (noted), and there is no prune this run.
+    fn forget_damaged(
+        self,
+        doomed: &[Doomed],
+        done: &mut Done,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<bool, Stop> {
+        // autorewritten
+        for Doomed { id, time, missing } in doomed {
+            say(&format!(
+                "forget: snapshot {id} ({time}, bko-damaged, {missing}: {DAMAGED_WHY})"
+            ));
+        }
+        for chunk in doomed.chunks(FORGET_CHUNK) {
+            let ids: Vec<String> = chunk.iter().map(|d| d.id.clone()).collect();
+            let Err(e) = self.r.forget(&ids) else {
+                for d in chunk {
+                    record(done, d, say);
+                }
+                continue;
+            };
+            match self.r.snapshots_after_stop() {
+                Ok(after) => {
+                    let gone = gone(&ids, &after);
+                    for d in chunk.iter().filter(|d| gone.contains(&&d.id)) {
+                        record(done, d, say);
                     }
-                    Err(le) => say(&format!(
-                        "the snapshots couldn't be listed after the forget stopped ({le}): which of {} are gone isn't known; each one's forget line above is its record",
-                        chunk.join(", ")
-                    )),
                 }
-                if e.interrupted() {
-                    return Err(interrupted("forget", &e));
-                }
-                let text = format!(
-                    "the forget of bko-damaged snapshot(s) failed ({e}): {} of {} forgotten, no prune this run; the next due prune tries again",
-                    done.forgotten_damaged,
-                    ids.len()
-                );
-                note(&mut done, say, text);
-                return Ok(done);
+                Err(unlisted) => say(&format!(
+                    "the snapshots couldn't be listed after the forget stopped ({unlisted}): which of {} are gone isn't known; each one's forget line above is its record",
+                    ids.join(", ")
+                )),
             }
-        }
-    }
-    let left: Vec<Snapshot> = snaps.into_iter().filter(|s| !ids.contains(&s.id)).collect();
-    // The damaged snapshots still kept, said; a prune refuses while one
-    // names a blob the index lacks (it is tried all the same: it refuses
-    // before it writes anything).
-    let kept_damaged = damaged_kept(&left, host, &here);
-    if !kept_damaged.is_empty() {
-        let tail = if kept_damaged.iter().all(|(_, w)| w == BLOBS_BACK) {
-            "none of them makes the prune refuse"
-        } else {
-            "rustic-bko's prune refuses while one of them names a blob the index lacks"
-        };
-        say(&format!(
-            "prune: {} bko-damaged snapshot(s) kept: {}; {tail}",
-            kept_damaged.len(),
-            listed(&kept_damaged)
-        ));
-    }
-    say("prune: the packs it writes are read in full after it");
-    let mut said: Vec<String> = Vec::new();
-    // The prune's own failure, said (None: it passed, or never ran).
-    let mut prune_err: Option<String> = None;
-    let mut record_err: Option<String> = None;
-    let mut action = || -> Result<(), Stop> {
-        let pruned = r.prune();
-        // Tried to its own end: the next is due in prune_days whatever
-        // came of it.  One a signal stopped, or that never started, isn't
-        // recorded: it is due again once its owed read is done.
-        let stopped = pruned
-            .as_ref()
-            .is_err_and(crate::rustic::Failed::interrupted);
-        if !stopped {
-            if let Err(e) = record_prune(dir, repository_id, now) {
-                record_err = Some(format!(
-                    "the state's pruned couldn't be written ({e}): the next run may prune again"
-                ));
+            if e.interrupted() {
+                return Err(interrupted("forget", &e));
             }
+            let text = format!(
+                "the forget of bko-damaged snapshot(s) failed ({e}): {} of {} forgotten, no prune this run; the next due prune tries again",
+                done.forgotten_damaged,
+                doomed.len()
+            );
+            note(done, say, text);
+            return Ok(false);
         }
-        match pruned {
-            Ok(()) => Ok(()),
-            Err(e) if stopped => {
-                prune_err = Some(format!("the prune was stopped ({e})"));
-                Err(Stop::new(
-                    Exit::Failed,
+        Ok(true)
+    }
+
+    /// The prune inside items 1-6.  Its own failure is noted, with the KEPT
+    /// damaged snapshots that stop it; an item's is returned.
+    fn prune(
+        self,
+        kept: &[(&Snapshot, String)],
+        c: &mut owed::Tracked,
+        at: &mut dyn FnMut(Point) -> Result<(), Stop>,
+        done: &mut Done,
+        say: &mut dyn FnMut(&str),
+    ) -> Result<(), Stop> {
+        // autorewritten
+        let Work {
+            r,
+            dir,
+            repository_id,
+            host,
+            keep,
+            now,
+        } = self;
+        say("prune: the packs it writes are read in full after it");
+        // The prune's own failure and its record's, said once items 1-6 have
+        // ended; None: it passed, or never ran.
+        let mut failure: Option<String> = None;
+        let mut not_recorded: Option<String> = None;
+        let mut action = || -> Result<(), Stop> {
+            let pruned = r.prune();
+            let stopped = pruned.as_ref().is_err_and(Failed::interrupted);
+            // Tried to its own end: the next is due in prune_days whatever
+            // came of it.  One a signal stopped, or kept from starting, isn't
+            // recorded: it is due again once its owed read is done.
+            if !stopped {
+                not_recorded = record_prune(dir, repository_id, now).err();
+            }
+            let Err(e) = pruned else {
+                return Ok(());
+            };
+            let (code, what, next) = if stopped {
+                (
                     "prune_stopped",
-                    format!(
-                        "the prune was stopped ({e}); the packs it may have written were read all the same, and the next run prunes again"
-                    ),
-                ))
-            }
-            Err(e) => {
-                prune_err = Some(format!("the prune failed ({e})"));
-                Err(Stop::new(
-                    Exit::Failed,
+                    format!("the prune was stopped ({e})"),
+                    "the next run prunes again".to_string(),
+                )
+            } else {
+                let less_room = if e.no_room() {
+                    "; `bko-backup prune` needs less room than it"
+                } else {
+                    ""
+                };
+                (
                     "prune_failed",
+                    format!("the prune failed ({e})"),
                     format!(
-                        "the prune failed ({e}); the packs it may have written were read all the same, and the next prune is tried in {} day(s){}",
-                        keep.prune_days,
-                        if e.no_room() {
-                            "; `bko-backup prune` needs less room than it"
-                        } else {
-                            ""
-                        }
+                        "the next prune is tried in {} day(s){less_room}",
+                        keep.prune_days
                     ),
-                ))
-            }
+                )
+            };
+            let text =
+                format!("{what}; the packs it may have written were read all the same, and {next}");
+            failure = Some(what);
+            Err(Stop::new(Exit::Failed, code, text))
+        };
+        let mut said: Vec<String> = Vec::new();
+        let ended =
+            owed::around_pack_writes(r, dir, repository_id, host, c, &mut action, at, &mut |l| {
+                said.push(l.to_string());
+            });
+        for line in &said {
+            say(line);
         }
-    };
-    let out = owed::around_pack_writes(r, dir, repository_id, host, c, &mut action, at, &mut |l| {
-        said.push(l.to_string());
-    });
-    for l in &said {
-        say(l);
-    }
-    if let Some(e) = record_err {
-        note(&mut done, say, e);
-    }
-    match out {
-        Ok(()) => {
+        if let Some(e) = not_recorded {
+            let text = format!(
+                "the state's pruned couldn't be written ({e}): the next run may prune again"
+            );
+            note(done, say, text);
+        }
+        let Err(e) = ended else {
             done.pruned = true;
             say("pruned");
-        }
-        // Items 4-6 passed after the prune's own failure.
-        Err(e) if e.code == "prune_failed" || e.code == "prune_stopped" => {
-            let refused = refused_for(&e.text, &kept_damaged);
-            note(&mut done, say, e.text);
-            if let Some(l) = refused.filter(|_| e.code == "prune_failed") {
-                note(&mut done, say, l);
+            return Ok(());
+        };
+        // By its code: an item that failed after the prune did comes back in
+        // the prune's place.
+        if e.code == "prune_failed" || e.code == "prune_stopped" {
+            let refused = refused_for(&e.text, kept).filter(|_| e.code == "prune_failed");
+            note(done, say, e.text);
+            if let Some(text) = refused {
+                note(done, say, text);
             }
+            return Ok(());
         }
-        Err(e) => {
-            if let Some(p) = prune_err {
-                say(&format!(
-                    "{p}, and the read of the packs it may have written didn't happen: it stays owed to the next run's step 11"
-                ));
-            }
-            return Err(e);
+        if let Some(what) = failure {
+            say(&format!(
+                "{what}, and the read of the packs it may have written didn't happen: it stays owed to the next run's step 11"
+            ));
         }
+        Err(e)
     }
-    Ok(done)
 }
 
 /// A dry run's step 14 (Run step 14 isn't run): what a real run would

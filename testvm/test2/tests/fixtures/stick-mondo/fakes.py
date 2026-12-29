@@ -81,7 +81,7 @@ def nodes(tops, parent=None):
 
 
 COLUMNS = {"NAME": "name", "TYPE": "type", "SIZE": "size", "SERIAL": "serial", "FSTYPE": "fstype", "LABEL": "label", "MODEL": "model",
-           "UUID": "uuid", "TRAN": "tran", "PARTUUID": "partuuid"}
+           "UUID": "uuid", "TRAN": "tran", "PARTUUID": "partuuid", "PTUUID": "ptuuid"}
 
 
 def lsblk():
@@ -101,7 +101,8 @@ def lsblk():
         rows = [(d, p) for d, p in rows if d["name"] in want or not want and p is None]
     for d, p in rows:
         cells = [(os.path.basename(p["name"]) if p else "") if c == "PKNAME" else str(d.get(COLUMNS.get(c)) or "") for c in columns]
-        print(" ".join(cells).rstrip())
+        # Raw: a space in a cell is written as \\x20, and an empty cell stays one.
+        print(" ".join(c.replace(" ", "\\x20") for c in cells) if "r" in flags else " ".join(cells).rstrip())
     end(0)
 
 
@@ -149,7 +150,7 @@ def small():
         p = os.path.join(T, "calls")
         write("syncs", "%d\n" % (len(open(p).readlines()) if os.path.exists(p) else 0), "a")
         end(1 if state("no-sync") and "-f" in args else 0)
-    if name == "pvs":
+    if name in ("pvs", "udevadm"):
         end(0)
     # systemctl: nothing may ever get here.
     call()

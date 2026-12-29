@@ -1902,9 +1902,12 @@ class TheEnd(Base):
         self.assertEqual(d["result"], "RESTORED")
         self.assertIn("The step that makes the system start gave 2 warnings:\n  - one of them\n", self.text(d))
         self.assertIn("They are in " + p, self.flat(d).replace(" ", "").replace("Theyarein", "They are in "))
-        d = self.finished(ok, "--warnings", self.put("a\nb\nc\nd\ne\n"))
-        self.assertIn("  - c\n  ... and 2 more: ", self.text(d))
-        self.assertNotIn("- d", self.text(d))
+        # The file's name follows on this line or on the next, however long it is here.
+        for p in "w", "x" * 100:
+            (self.t / p).write_text("a\nb\nc\nd\ne\n")
+            d = self.finished(ok, "--warnings", str(self.t / p))
+            self.assertRegex(self.text(d), r"\n  - c\n  \.\.\. and 2 more:\s")
+            self.assertNotIn("- d", self.text(d))
 
     def test_the_end_without_a_start_entry(self):
         ok = {"format": "bko-mondo-guide", "schema": 1, "word": "copied", "next": "ok", "losses": [], "list": None}
@@ -2005,6 +2008,11 @@ Enter: start it   l: save the logs   p: power off   m: menu""")
             self.assertEqual([self.do(d, k) for k in ("l", "m", "p", "q")], [["logs", ""], ["menu", ""], ["poweroff", ""], 3])
         self.assertEqual(self.do(self.failure("backup"), "g"), 3)
         self.assertIn("/dev/nvme0n1 may have been erased.", self.flat(self.failure("other", erased="maybe")))
+        # The disk there now can be another one: nothing says that it was erased.
+        d = self.flat(self.failure("other", erased="other"))
+        self.assertIn("/dev/nvme0n1 may be another disk now. The disk that was erased won't start as it is.", d)
+        self.assertIn("If you connected another disk, run it again.", d)
+        self.assertNotRegex(d, "nvme0n1 (was|may have been) erased")
         d = self.failure("target", "--count", 2)
         self.assertEqual((self.do(d, ""), self.do(d, "r")), (3, ["again", ""]))
         self.assertIn("This has happened 2 times now", self.flat(d))

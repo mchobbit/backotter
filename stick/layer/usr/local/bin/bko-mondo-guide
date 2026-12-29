@@ -44,7 +44,7 @@ What it doesn't understand is an error or a "stop", never a guess.
            --ram yes|no --run W [--no-entry] [--warnings FILE]
       the end (screen 9)
   failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G
-          --erased yes|maybe [--copy-ended] [--count N]
+          --erased yes|maybe|other [--copy-ended] [--count N]
       it failed after ERASE (screen F).  CAUSE: backup, target, full, step, other
   cannot --reason TEXT [--found G]
       a system that can't be restored whole (screen U)
@@ -2299,12 +2299,19 @@ def failure(a):
     page = Page().raw("THE RESTORE DIDN'T FINISH.", "")
     page.text("It stopped at: " + a.step).text("Why: " + a.reason, "", "     ").gap()
     them = listed(map(name, targets))
-    if a.erased == "yes":
+    if a.erased == "other":
+        page.text("%s may be another disk now.  The disk that was erased won't start as it is.  Your backup wasn't changed." % (
+            them if len(targets) == 1 else "One of %s" % them))
+    elif a.erased == "yes":
         page.text("%s %s erased and won't start as %s.  Your backup wasn't changed." % (
             (them, "was", "it is") if len(targets) == 1 else (them, "were", "they are")))
     else:
         page.text("%s may have been erased.  Your backup wasn't changed." % them)
-    page.gap().raw("What you can do:").text(ADVICE[a.cause], "  ")
+    page.gap().raw("What you can do:")
+    if a.erased == "other":
+        page.text("If you connected another disk, run it again.  It looks for backups on the disks first, and you choose the disk "
+                  "anew.", "  ")
+    page.text(ADVICE[a.cause], "  ")
     page.gap()
     go_on = a.copy_ended and a.cause == "backup"
     twice = a.count >= 2
@@ -2509,7 +2516,7 @@ OPTIONS = {
     "ids": (path_text, "one"), "shown": (path_text, "one"), "stage": (path_text, "many"), "copied": (path_text, "one"),
     "ram": (one_of("yes", "no"), "one"), "run": (path_text, "one"),
     "cause": (one_of("backup", "target", "full", "step", "other"), "one"), "step": (str, "one"), "reason": (str, "one"),
-    "erased": (one_of("yes", "maybe"), "one"), "copy-ended": (None, "one"), "count": (number, "one"),
+    "erased": (one_of("yes", "maybe", "other"), "one"), "copy-ended": (None, "one"), "count": (number, "one"),
     "disk": (path_text, "many"), "before": (path_text, "one"), "no-entry": (None, "one"), "warnings": (path_text, "one"),
     "after-erase": (None, "one"), "device": (path_text, "one")}
 

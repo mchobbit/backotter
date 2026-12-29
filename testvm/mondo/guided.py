@@ -305,6 +305,15 @@ def page_of(d):
     return "\n".join([*out, "", last, ""])
 
 
+def page_or_text(text):
+    """page_of the report TEXT.  One that is empty or cut off stays as it is: judge.py says then that it isn't whole."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return text
+    return page_of(d)
+
+
 def read(path):
     with open(path, encoding="utf-8", errors="surrogateescape") as f:
         return f.read()
@@ -328,15 +337,18 @@ def told(run, out, before):
     """Writes what the run folder RUN says so far, after the steps BEFORE it; the steps that ended."""
     rows = [(step_of(c[0]), c) for c in commands(read(os.path.join(run, "run.log"))) if c[0]]
     rows = [(s, c) for s, c in rows if s]
-    for (name, text), (_, code, _, errors) in rows:
-        if code is None:
-            continue
-        put(os.path.join(out, name + ".err"), "".join(x + "\n" for x in errors))
-        source = os.path.join(run, text) if text else ""
-        if text and os.path.exists(source):
-            said_ = read(source)
-            put(os.path.join(out, name + ".out"), page_of(json.loads(said_)) if text.endswith(".json") else said_, source)
-    put(os.path.join(out, "steps.tsv"), before + "".join("%s\t%d\t%d\n" % (s[0], c[1], c[2]) for s, c in rows if c[1] is not None))
+    try:
+        for (name, text), (_, code, _, errors) in rows:
+            if code is None:
+                continue
+            put(os.path.join(out, name + ".err"), "".join(x + "\n" for x in errors))
+            source = os.path.join(run, text) if text else ""
+            if text and os.path.exists(source):
+                said_ = read(source)
+                put(os.path.join(out, name + ".out"), page_or_text(said_) if text.endswith(".json") else said_, source)
+    finally:
+        # Whatever is wrong with a report: stick.sh takes the stage of a failure from the last row.
+        put(os.path.join(out, "steps.tsv"), before + "".join("%s\t%d\t%d\n" % (s[0], c[1], c[2]) for s, c in rows if c[1] is not None))
     return [s[0] for s, c in rows if c[1] is not None], [s[0] for s, c in rows if c[1] is None]
 
 

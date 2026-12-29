@@ -60,7 +60,8 @@ restores: half a restore wouldn't start.
   two things can have been written: what an earlier try left open is closed, and the logs are saved
   where you say.
 - **After ERASE**, the disk is erased.  If the restore fails, that disk doesn't start.  Your backup is
-  as it was.  Press Enter to run it again; it starts from the beginning.
+  as it was.  Press Enter to run it again; it starts from the beginning.  If a disk was connected or changed
+  for another one meanwhile, it first searches again, and it reads the whole backup again.
 - **If only the last steps fail**, all files are copied, and it offers to try that step again.  If what
   failed is the start entry in the computer's firmware, it also offers to go on without one.
 - **To ask for help**, type `l` where a screen offers "save the logs".  The last screen does, and so does a
@@ -109,7 +110,8 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 | It will say so if some volumes of an LVM group aren't active, for it can't search them | S `test_a_group_of_which_a_volume_isnt_active` |
 | It will say if other disks may lose data too, because they share an LVM group with it | G `test_a_group_that_pvs_couldnt_name`, `test_a_group_and_what_cant_be_read` |
 | It won't erase anything if a disk changed, or the backup went away, while it waited for `ERASE` | M `WhileTheQuestionWasOpen` |
-| It won't erase a disk that was changed for another one since you chose it.  It searches again | M `test_it_was_changed_during_the_read`, G `test_still_chosen` |
+| It won't erase a disk that was changed for another one since you chose it.  It searches again | M `test_it_was_changed_during_the_read`, `test_the_target_changed`, G `test_still_chosen` |
+| It will search again before you choose a disk anew, if a disk was connected or changed for another one since the last search.  It can't notice this if the other disk has the same name, model and size, no serial number, and nothing on it that tells it apart | M `test_the_disk_was_exchanged_and_b_was_typed`, `test_the_disk_was_exchanged_later_on`, `test_a_disk_that_was_connected_during_the_restore_is_searched` |
 | It will stop if another disk looks like the old computer's own | M `test_the_old_computers_disk_is_connected` |
 
 **Your backup**
@@ -131,6 +133,7 @@ Each line names its tests.  M is `test_stick_mondo.py`, G `test_mondo_guide.py`,
 | It will go on after `ERASE` if you press Ctrl-C or if the terminal goes away | M `SignalsAfterTheWord` |
 | It will look at the disk again after the erase, and won't write to another one | M `test_the_plan_after_the_erase` |
 | It won't erase a disk a second time without asking.  If the disk doesn't have the partitions that it just made, it stops | M `test_the_plan_after_the_erase_would_erase_again`, G `test_a_plan_after_the_erase_may_not_erase_again` |
+| It won't say of a disk that took the place of the erased one that it was erased.  It says that it may be another disk | M `test_run_it_again_after_the_disk_was_exchanged`, G `test_failure` |
 | It won't say "RESTORED" if the backup couldn't be read any more, or a step failed | M `AfterTheWord` |
 | It won't make a half-copied system start, unless you type `g` | M `test_the_backup_couldnt_be_read_any_more`, `test_go_on_with_what_was_copied` |
 | It will list what couldn't be restored | M `test_not_everything_was_restored` |

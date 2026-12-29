@@ -624,7 +624,7 @@ chosen to go on with what could be read.
 | Word | Makes | `do` |
 |---|---|---|
 | `finished --checked D --choice C --facts F --found G --copied V --booted B --ram yes\|no --run W [--no-entry] [--warnings FILE]` | screen 9.  `--ram`: the stick can be taken out now.  `--warnings`: those of the boot step, one a line | `start`, `logs`, `poweroff`, `menu` |
-| `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same reason twice; for `step` and `other` the same step with the same words) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
+| `failure --cause CAUSE --step TEXT --reason TEXT --choice C --found G --erased yes\|maybe\|other [--copy-ended] [--count N]` | screen F.  `CAUSE`: `backup`, `target`, `full`, `step`, `other`.  `--erased other`: a disk was erased, and a target may be another disk now.  `--copy-ended` with `backup` offers `g`.  From `--count 2` (the same reason twice; for `step` and `other` the same step with the same words) Enter isn't an answer, and `r` runs it again | `again`, `go_on`, `logs`, `menu`, `poweroff` |
 | `cannot --reason TEXT [--found G]` | screen U, with a `--media` for each of the backup's folders, a line each with `\` at its end | `stop` |
 | `places --facts F [--found G]... [--choice C] [--stick DISK]` | the question where the logs go.  The stick is there if it has a BACKOTTER partition (FAT).  Others: a file system that is mounted nowhere, is ext4, FAT, exFAT, btrfs or XFS, and is on a USB disk that isn't held and isn't a target.  `places` lists the devices, and `shown` has each with its file system and its disk, without what is on the disk's other partitions | `save` (`value` the device), `stop` |
 
@@ -953,7 +953,7 @@ clears the screen, and the last text can have commands to type.  A shell shows i
 | nothing on a backup among several that is incomplete | it stands below the list, without a number | else nobody would learn of it |
 | nothing on how an earlier run's options are known | its run folder has them | `--only close` needs the same `--map` |
 | after a run that left something open, `--only close` with that run's options | only if that run got as far as the erase (`partition*.events` in its folder) and didn't end well | a run that stopped before ERASE opened nothing |
-| "again" with the same media needs no new read | that, and the kernel's log has no error of the backup's disks since the read (`kernel-errors`) | the design's "and there was no read error" |
+| "again" with the same media needs no new read | that, no disk was connected or exchanged since the search, and the kernel's log has no error of the backup's disks since the read (`kernel-errors`) | the design's "and there was no read error" |
 | the first draft of a refused `layout` stays, the next one is `layout-2.json` | the next one is `layout.json`, if the refused try left no file | nothing is written over; the first name that is free is taken |
 | Enter at a question without a usual answer: not said | it asks again, but for "is this the computer?", where it is "no" | |
 | `find_stick` finds the stick | the command looks itself, each time | `find_stick` ends the command if the stick is out or has no BACKOTTER partition |

@@ -529,6 +529,10 @@ The words after "Why" and "What you can do" depend on the cause:
 After the same reason twice, Enter no longer runs it again: the person has to choose.  For the first
 three rows the cause is the reason.  For the others it is the same step with the same words.
 
+If the target may be another disk now (step 11a, or a look at the disks right after the failure), the screen
+doesn't say that it was erased, but "/dev/nvme0n1 may be another disk now.  The disk that was erased won't
+start as it is."
+
 In a second try the disk has been erased already.  So no screen of it says "Nothing was erased", but
 "Nothing more was erased".
 
@@ -858,7 +862,7 @@ Copy the ISO files to another disk, unplug /dev/sda, and run this command again.
 | 7 | check | `bko-mondo check --layout W/layout.json MEDIA --json` | 0: no damage, fits.  4: sort by code, below.  7: doesn't fit, or can't be said (**wins over 4**: look at the JSON for damage too).  3: refused |
 | 8 | plan | `LOAD --json` again: `HASH` | as step 6 |
 | 9 | ask | are the chosen disks still those of step 5? (below) | the word ERASE.  Else a new search, then screen 5 |
-| 10 | look again | same disks, backup still there (below) | any difference: nothing is erased, back to screen 5 |
+| 10 | look again | same disks, backup still there (below) | any difference: nothing is erased, a new search, then screen 5 |
 | 11 | erase | `LOAD --only partition --commit --json --expect-plan HASH` | below, "Was the disk erased?" |
 | 11a | plan | are they still the same disks?  `LOAD --json` again: a new `HASH` | anything but a good plan for the same disks: failed, the disk is erased |
 | 12 | make | `LOAD --through mount --commit --json --expect-plan HASH` | 0.  Else: failed, the disk is erased |
@@ -943,7 +947,8 @@ The question can stay open for hours.  Right after the word, the command looks a
    from the disk itself, not from memory (`dd iflag=direct`).
 
 If anything differs: "The disks changed while the question was open.  Nothing was erased."  Then
-screen 5 again, or screen 1 if the backup is gone.
+a new search, and screen 5 again, or screen 1 if the backup is gone.  A disk that is another one now has never
+been searched for a backup.
 
 ### Was the disk erased?
 
@@ -1064,9 +1069,12 @@ right: half-written files can't be told from whole ones.  So a new run starts at
 1. **Close what is open.**  If `/run/bko-holt` has the marks of a run, `LOAD --only close --commit`.
    Without this the next plan says `ours_busy`.
 2. **"Enter: run it again" on screen F** goes to screen 5, with the same backup and the guesses that
-   were accepted.  The disks are chosen again, and ERASE is typed again.
-3. **The backup is read again**, except in one case: the command didn't end in between, the media stayed
-   mounted, and there was no read error.  The same size and time of a file don't prove that it can
+   were accepted.  The disks are chosen again, and ERASE is typed again.  But if a target may be another disk
+   now, or any other disk was connected or exchanged, there is a new search before screen 5.  The same goes
+   for every other way back to screen 5.  The command knows a disk by its size, model, serial number, WWN,
+   partition table ID and file systems.  What the restore itself wrote to a target doesn't count.
+3. **The backup is read again**, except in one case: the command didn't end in between, there was no new
+   search, the media stayed mounted, and there was no read error.  The same size and time of a file don't prove that it can
    still be read.
 
 A run of the command from the shell is always a first run.  A disk that isn't blank is no obstacle.

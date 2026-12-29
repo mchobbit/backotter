@@ -225,25 +225,31 @@ impl Files {
 
     /// Whether S gets the inode INODE with the extents LIST without a write.
     fn has(&self, s: &Subject, inode: u64, list: u64) -> bool {
-        let base = s.base.and_then(|b| self.walked.get(&b));
-        let kept = self.kept.get(&Self::of((inode, list)));
-        base.zip(kept)
-            .is_some_and(|(b, (first, last))| (first..=last).contains(&b))
-            || s.clone_from
-                .is_some_and(|c| self.lists.contains(&Self::of((c, list))))
+        // autorewritten
+        if let Some(base) = s.base
+            && let Some(at) = self.walked.get(&base)
+            && let Some((first, last)) = self.kept.get(&Self::of((inode, list)))
+            && (first..=last).contains(&at)
+        {
+            return true;
+        }
+        s.clone_from
+            .is_some_and(|live| self.lists.contains(&Self::of((live, list))))
     }
 
     /// S, the one walked at AT, has it.
     fn add(&mut self, s: &Subject, at: u32, inode: u64, list: u64) {
-        let of = self.kept.entry(Self::of((inode, list)));
-        of.or_insert((at, at)).1 = at;
+        let kept = self.kept.entry(Self::of((inode, list)));
+        let (_, last) = kept.or_insert((at, at));
+        *last = at;
         if s.live {
             self.lists.insert(Self::of((s.id, list)));
         }
     }
 
     fn bytes(&self) -> u64 {
-        self.lists.capacity() as u64 * 9 + self.kept.capacity() as u64 * 17
+        // Each entry, and the table's own byte for it.
+        self.lists.capacity() as u64 * (8 + 1) + self.kept.capacity() as u64 * (16 + 1)
     }
 }
 

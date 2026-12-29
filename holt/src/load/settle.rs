@@ -1,43 +1,44 @@
-//! A writing stage's writes, on the disks for certain before it counts as
-//! done.  The restore's archiver, the boot stage's tools and load's own
-//! file writes leave most of their data in the page cache: a write the
-//! disk then refuses (EIO: a full thin pool or zram device, a failing
-//! drive) fails later, in the kernel's writeback, where no command sees it,
-//! and the stage would end with exit 0 on a tree that isn't on the disk
-//! (BackShot2's trial C, 2026-11-30: a zram target full during the restore,
-//! its EIO seen only by the boot stage's mkinitfs, on a file system ext4
-//! had made read-only by then).
+//! At a writing stage's end: is what it wrote on the disks?
 //!
-//! So at a writing stage's end (and before close's commands take the
-//! mounts down, umount reporting no writeback error) `check` writes it all
-//! out and asks the kernel whether it got there, on Linux:
+//! The restore's archiver, the boot stage's tools and load's own file
+//! writes leave most of their data in the page cache.  A write the disk
+//! then refuses (EIO: a full thin pool or zram device, a failing drive)
+//! fails later, in the kernel's writeback, where no command sees it, and
+//! the stage would end with exit 0 on a tree that isn't on the disk.
+//! (`BackShot2`'s trial C, 2026-11-30: a zram target full during the
+//! restore, its EIO seen only by the boot stage's mkinitfs, on a file
+//! system ext4 had made read-only by then.)
 //!
-//! - syncfs(2) of each file system mounted at or under the target, once a
-//!   superblock: from Linux 5.8 it gives back a writeback error since the
-//!   file system's last syncfs that reported one (errseq: a descriptor
-//!   opened after the error still sees it, unless another syncfs saw it
-//!   first);
-//! - a file system the kernel made read-only under a read-write mount (its
-//!   super options `ro`, its mount's `rw`): ext4's `errors=remount-ro`,
-//!   btrfs's and f2fs's answer to a failed write.  ZFS is left out (its
-//!   `readonly=on`, which the boot stage sets, does the same): an imported
-//!   pool SUSPENDED, FAULTED or UNAVAIL fails instead;
-//! - fsync(2) of each block device under them and of the target disks, top
-//!   of each stack first: the device's own cache flushed, and the error of
-//!   a write to it that went past the file systems (a table, a boot
-//!   sector) seen.
+//! So before a stage counts as done, `check` writes everything out and asks
+//! the kernel whether it got there.  It also runs before close's commands,
+//! which take the mounts down: umount reports no writeback error.  On Linux
+//! it asks, in this order:
 //!
-//! Any of these failing fails the stage, naming the device, the mount and
-//! the error.  Elsewhere (the BSDs, illumos, Haiku) there is no syncfs and
-//! no mountinfo: sync(2), whose errors no one sees.
+//! 1. syncfs(2) of each file system mounted at or under the target, once a
+//!    superblock.  From Linux 5.8 it gives back a writeback error since the
+//!    file system's last syncfs that reported one (errseq: a descriptor
+//!    opened after the error still sees it, unless another syncfs saw it
+//!    first).
+//! 2. Whether the kernel has made one of them read-only, its answer to a
+//!    failed write (`gone_read_only`).  For ZFS it asks for the pool's
+//!    health instead: one SUSPENDED, FAULTED or UNAVAIL fails.
+//! 3. fsync(2) of the target disks and of each block device on them or under
+//!    the file systems.  It flushes the device's own cache, and gives back
+//!    the error of a write that went past the file systems (a table, a boot
+//!    sector).
+//!
+//! Any failure fails the stage, naming the device, the mount and the error;
+//! the rest is still flushed and asked.  Elsewhere (the BSDs, illumos,
+//! Haiku) there is no syncfs and no mountinfo: only sync(2), whose errors no
+//! one sees.
 
 use crate::mounts::{Mount, parse_mountinfo};
 use crate::sys::Sys;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// What does the flushing: the kernel's (`Real`), nothing (`Inert`, for a
-/// test's tree, whose paths aren't the system's), or a test's.
+/// What does the flushing: the kernel (`Real`), nothing (`Inert`), or a
+/// test's fake.
 pub(crate) trait Flush {
     /// syncfs(2) of the file system DIR is on.
     fn syncfs(&self, dir: &Path) -> std::io::Result<()>;
@@ -48,8 +49,17 @@ pub(crate) trait Flush {
     fn sync_all(&self) {}
 }
 
-pub(crate) struct Real;
+/// The flusher for SYS: the kernel on the running system; nothing in a
+/// test's tree, whose paths aren't the system's.
+pub(crate) fn for_sys(sys: &Sys) -> &'static dyn Flush {
+    if sys.root() == Path::new("/") {
+        &Real
+    } else {
+        &Inert
+    }
+}
 
+/// Flushes nothing, and says it went well.
 pub(crate) struct Inert;
 
 impl Flush for Inert {
@@ -61,9 +71,12 @@ impl Flush for Inert {
     }
 }
 
+pub(crate) struct Real;
+
 #[cfg(target_os = "linux")]
 impl Flush for Real {
     fn syncfs(&self, dir: &Path) -> std::io::Result<()> {
+        // autoreviewed: original kept
         use std::os::fd::AsRawFd;
         // SAFETY: syncfs(2) takes one descriptor and is in glibc (2.14 on)
         // and musl alike.
@@ -79,11 +92,13 @@ impl Flush for Real {
     }
 
     fn fsync_dev(&self, dev: &Path) -> std::io::Result<bool> {
+        // autoreviewed: original kept
         // Read-only: its close makes no udev change event, and no exclusive
         // open (a pool's, an md array's) refuses it.
         let Ok(f) = std::fs::File::open(dev) else {
             return Ok(false);
         };
+        // A device that takes no fsync (EINVAL and the like) is no failure.
         match f.sync_all() {
             Err(e) if !super::writetable::sync_unsupported(&e) => Err(e),
             _ => Ok(true),
@@ -91,6 +106,7 @@ impl Flush for Real {
     }
 }
 
+/// No mountinfo here, so `check` only ever calls `sync_all`.
 #[cfg(not(target_os = "linux"))]
 impl Flush for Real {
     fn syncfs(&self, _: &Path) -> std::io::Result<()> {
@@ -105,16 +121,6 @@ impl Flush for Real {
             safe fn sync();
         }
         sync();
-    }
-}
-
-/// The flusher for SYS: the kernel's on the running system, `Inert` in a
-/// test's tree.
-pub(crate) fn for_sys(sys: &Sys) -> &'static dyn Flush {
-    if sys.root() == Path::new("/") {
-        &Real
-    } else {
-        &Inert
     }
 }
 

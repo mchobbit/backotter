@@ -1,0 +1,86 @@
+{
+ "format": "backotter-release",
+ "schema": 1,
+ "number": 8,
+ "version": "0.3.0",
+ "date": "2027-01-15T10:00:00Z",
+ "files": [
+  {
+   "kind": "tar",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.3.0",
+   "name": "backotter-backup-0.3.0-linux-amd64.tar",
+   "size": 39,
+   "sha256": "c43f70c285c3ce844f73e536667a8b7ac9c480306c55089b982cdc17f3ff4287",
+   "url": "https://kotter.dev/release/0.3.0/backotter-backup-0.3.0-linux-amd64.tar"
+  },
+  {
+   "kind": "tar",
+   "platform": "linux",
+   "arch": "arm64",
+   "version": "0.3.0",
+   "name": "backotter-backup-0.3.0-linux-arm64.tar",
+   "size": 39,
+   "sha256": "89778247d504ea2182641468494b60e255cd7a81618572adc629cd8502e4f0bc",
+   "url": "https://kotter.dev/release/0.3.0/backotter-backup-0.3.0-linux-arm64.tar"
+  },
+  {
+   "kind": "deb",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.3.0",
+   "name": "backotter_0.3.0_amd64.deb",
+   "size": 26,
+   "sha256": "a566be2286f4469ae562839ba9ba84f8ff8cbba56e811f9135b8ad6e5522961f",
+   "url": "https://kotter.dev/release/0.3.0/backotter_0.3.0_amd64.deb"
+  },
+  {
+   "kind": "deb",
+   "platform": "linux",
+   "arch": "arm64",
+   "version": "0.3.0",
+   "name": "backotter_0.3.0_arm64.deb",
+   "size": 26,
+   "sha256": "f4b2a4ef07c8f382f590d99af471aae777418e0126a6b87c71190a471c8c6da3",
+   "url": "https://kotter.dev/release/0.3.0/backotter_0.3.0_arm64.deb"
+  },
+  {
+   "kind": "rpm",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.3.0",
+   "name": "backotter-0.3.0-1.x86_64.rpm",
+   "size": 29,
+   "sha256": "eb330ca17edd145064627e3816a03f53710a23582fa5dfc204e431148a7d01fd",
+   "url": "https://kotter.dev/release/0.3.0/backotter-0.3.0-1.x86_64.rpm"
+  },
+  {
+   "kind": "rpm",
+   "platform": "linux",
+   "arch": "arm64",
+   "version": "0.3.0",
+   "name": "backotter-0.3.0-1.aarch64.rpm",
+   "size": 30,
+   "sha256": "e94c36be789a2d4ee74d2953a9915acef7154642e022fa6042fd484a7ea4b644",
+   "url": "https://kotter.dev/release/0.3.0/backotter-0.3.0-1.aarch64.rpm"
+  },
+  {
+   "kind": "image",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.3.0",
+   "name": "backotter-live-linux-0.3.0-amd64.img",
+   "size": 37,
+   "sha256": "67c3ffd0c97de7815faf8a9ecf182bbb539c5ab3779ad6c85116698a41d907a6",
+   "url": "https://github.com/mchobbit/backotter/releases/download/v0.3.0/backotter-live-linux-0.3.0-amd64.img"
+  }
+ ],
+ "no_image": [
+  "arm64"
+ ],
+ "keys": [
+  "main RWQehJ26oZtGxk8XCWb6n2zTNOSiDrrB4QImGBLCPGFv3ddzMVcBESBx",
+  "spare RWQdSq4FAJSuuTxS622SMXrbhXkayX8xcTCaYaXQ37gjhVFIvhkiMnbI"
+ ]
+}

@@ -7,8 +7,13 @@ name = "bko-backup"
 version = "0.2.0"
 dependencies = [
  "bko-holt",
+ "minisign-verify",
 ]
 
 [[package]]
 name = "bko-holt"
 version = "0.2.6"
+
+[[package]]
+name = "minisign-verify"
+version = "0.3.2"

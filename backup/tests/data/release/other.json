@@ -1,0 +1,54 @@
+{
+ "format": "backotter-other",
+ "schema": 1,
+ "number": 9,
+ "version": "0.4.0",
+ "date": "2027-02-01T10:00:00Z",
+ "files": [
+  {
+   "kind": "tar",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter-backup-0.4.0-linux-amd64.tar",
+   "size": 39,
+   "sha256": "bc170a72f743865b81cb7d1025530bc3fee9da0b8a8ed5d1f6e0bc25d2e9e405",
+   "url": "https://kotter.dev/release/0.4.0/backotter-backup-0.4.0-linux-amd64.tar"
+  },
+  {
+   "kind": "deb",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter_0.4.0_amd64.deb",
+   "size": 26,
+   "sha256": "8dbf5639f6cc859b67b43bde08e115181622d57758fd81af469717d8c0218e51",
+   "url": "https://kotter.dev/release/0.4.0/backotter_0.4.0_amd64.deb"
+  },
+  {
+   "kind": "rpm",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter-0.4.0-1.x86_64.rpm",
+   "size": 29,
+   "sha256": "228fa36544a049d3d55adef88b309cd242c7da4c26668e27ae5822cc1edb0e56",
+   "url": "https://kotter.dev/release/0.4.0/backotter-0.4.0-1.x86_64.rpm"
+  },
+  {
+   "kind": "image",
+   "platform": "linux",
+   "arch": "amd64",
+   "version": "0.4.0",
+   "name": "backotter-live-linux-0.4.0-amd64.img",
+   "size": 37,
+   "sha256": "281f011ee34f77cbc876266fb0f631b0f67e048240d37cbf9d276f8842bb6689",
+   "url": "https://github.com/mchobbit/backotter/releases/download/v0.4.0/backotter-live-linux-0.4.0-amd64.img"
+  }
+ ],
+ "no_image": [],
+ "keys": [
+  "main RWQehJ26oZtGxk8XCWb6n2zTNOSiDrrB4QImGBLCPGFv3ddzMVcBESBx",
+  "spare RWQdSq4FAJSuuTxS622SMXrbhXkayX8xcTCaYaXQ37gjhVFIvhkiMnbI"
+ ]
+}

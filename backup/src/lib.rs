@@ -16,7 +16,8 @@
 //! hooks and the warning for a database no hook covers (BB9, hook/); the
 //! rescue stick: finding it, writing it after each pass, `stick` and
 //! `stick repair` (BB10, stick/); a rest-server's login (BB12: rustic/,
-//! `Repo::RestLogin`); `prune` (run/prune.rs).
+//! `Repo::RestLogin`); `prune` (run/prune.rs); `verify-release`, the check
+//! of a downloaded release (docs/design/distribution.md, DI3: release/).
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -30,6 +31,7 @@ pub mod installid;
 pub mod lock;
 pub mod ns;
 pub mod program;
+pub mod release;
 pub mod rootmeta;
 pub mod run;
 pub mod rustic;
@@ -159,6 +161,23 @@ pub fn main(args: &[String]) -> u8 {
             let mut rep = run::report::Report::default();
             (false, run::prune_this_machine(dry_run, &mut rep))
         }
+        Command::VerifyRelease {
+            manifest,
+            files,
+            older,
+            list,
+        } => {
+            let ask = release::Ask {
+                manifest: manifest.into(),
+                files: files.into_iter().map(Into::into).collect(),
+                older,
+                list,
+            };
+            let done = release::Here::this_machine()
+                .and_then(|here| release::verify(&ask, &here))
+                .and_then(|text| release::answer(&mut std::io::stdout().lock(), &text));
+            (false, done)
+        }
     };
     match done {
         Ok(()) => 0,
@@ -219,6 +238,7 @@ mod tests {
         assert_eq!(main(&args("status --json")), 3);
         assert_eq!(main(&args("stick")), 3);
         assert_eq!(main(&args("stick repair")), 3);
+        assert_eq!(main(&args("verify-release latest.json")), 3);
         // An answers file is read first: a missing one is a usage error.
         let want = if cfg!(target_os = "linux") { 2 } else { 3 };
         assert_eq!(

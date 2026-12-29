@@ -390,81 +390,91 @@ const GRUB_DIR: &str = "GRUB's directory in /boot";
 /// What a whole system has and the backup hasn't.  Mondo writes a full,
 /// ordinary mountlist into a backup of `/etc` alone, so only the names tell.
 fn missing(facts: &Facts) -> Result<Vec<&'static str>, Refusal> {
-    let names = &facts.names;
-    let below = |d: &str| names.below.get(d).is_some_and(|n| *n > 0);
-    let grub = |n: &String| n == "boot/grub/grub.cfg" || n == "boot/grub2/grub.cfg";
-    let other = |n: &String| n.starts_with("boot/grub/") || n == "boot/syslinux";
-    let mut missing: Vec<&str> = Vec::new();
-    if !names.kept.contains_key("etc/fstab") {
-        missing.push("/etc/fstab");
-    }
-    if boot::kernels(facts).is_empty() {
-        missing.push("a kernel in /boot with its modules");
-    }
-    // Another loader than GRUB 2 is `loader`'s to say.
-    if !names.kept.keys().any(|n| grub(n) || other(n)) {
-        missing.push(GRUB_DIR);
-    }
-    for (dir, name) in [
-        ("usr", "what is in /usr"),
-        ("etc", "what is in /etc"),
-        ("var", "what is in /var"),
-    ] {
-        if !below(dir) {
-            missing.push(name);
-        }
-    }
-    let config = facts.config.needed()?;
-    let uefi = config.is_some_and(|c| is_uefi(c.boot_type.as_deref()));
-    let loader = |p: &str| p.to_ascii_lowercase().ends_with(".efi");
-    if uefi
-        && !facts
-            .esps
-            .iter()
-            .any(|e| e.files.iter().any(|f| loader(&f.path)))
-    {
-        missing.push("the boot loader on the EFI system partition");
-    }
-    Ok(missing)
+    // autorewritten
+    let fstab = facts.names.kept.contains_key("etc/fstab");
+    let kernel = !boot::kernels(facts).is_empty();
+    let esp_loader = !starts_by_uefi(facts)? || has_efi_loader(facts);
+    let filled = |dir| files_at(facts, dir) > 0;
+    let parts = [
+        (fstab, "/etc/fstab"),
+        (kernel, "a kernel in /boot with its modules"),
+        (has_loader(facts), GRUB_DIR),
+        (filled("/usr"), "what is in /usr"),
+        (filled("/etc"), "what is in /etc"),
+        (filled("/var"), "what is in /var"),
+        (esp_loader, "the boot loader on the EFI system partition"),
+    ];
+    let missing = parts.into_iter().filter(|(there, _)| !there);
+    Ok(missing.map(|(_, what)| what).collect())
 }
 
+/// Whether `/boot` has a loader.  One other than GRUB 2 will do here: it has a refusal
+/// of its own, `loader`.
+fn has_loader(facts: &Facts) -> bool {
+    let kept = &facts.names.kept;
+    kept.keys()
+        .any(|n| n.starts_with("boot/grub/") || n == "boot/grub2/grub.cfg" || n == "boot/syslinux")
+}
+
+fn starts_by_uefi(facts: &Facts) -> Result<bool, Refusal> {
+    let config = facts.config.needed()?;
+    Ok(config.is_some_and(|c| is_uefi(c.boot_type.as_deref())))
+}
+
+fn has_efi_loader(facts: &Facts) -> bool {
+    facts
+        .esps
+        .iter()
+        .flat_map(|esp| &esp.files)
+        .any(|f| f.path.to_ascii_lowercase().ends_with(".efi"))
+}
+
+/// Refuses a backup that lacks a part of the system.
 fn whole(facts: &Facts) -> Result<(), Refusal> {
+    // autorewritten
     let missing = missing(facts)?;
     if missing.is_empty() {
         return Ok(());
     }
     // On ZFS there may be no ESP in fstab, say: then that is the reason.
     signs::check(facts)?;
-    let mut made = Vec::new();
-    // With a list of files the log calls its name an include path too.
-    let of = match &facts.own_list {
-        Some(_) => ("-J", &facts.own_list),
-        None => ("-I", &facts.include),
-    };
-    for (option, value) in [of, ("-E", &facts.exclude)] {
-        // Mondo's own form is `|/etc|/srv`.
-        let paths = value.iter().flat_map(|v| v.split('|'));
-        let paths: Vec<_> = paths.filter(|p| !["", "/"].contains(p)).collect();
-        if !paths.is_empty() {
-            made.push(format!("{option} {}", show(paths.join(" ").as_bytes())));
-        }
-    }
-    let made = if made.is_empty() {
-        String::new()
-    } else {
-        format!(" (it was made with {})", made.join(" and "))
-    };
     let are = if missing.len() == 1 { "is" } else { "are" };
+    let missing = missing.join(", ");
+    let made = made_with(facts);
     Err(Refusal::new(
         "partial_backup",
-        format!(
-            "the backup doesn't hold the whole system: {} {are} missing{made}",
-            missing.join(", ")
-        ),
+        format!("the backup doesn't hold the whole system: {missing} {are} missing{made}"),
     ))
 }
 
-/// 3.2.2 can write `EFI` too.
+/// The options that made it a backup of a part, as an aside: ` (it was made with -I /etc
+/// and -E /srv)`.  Empty if there was none.
+fn made_with(facts: &Facts) -> String {
+    // autorewritten
+    // With a list of files the log calls its name an include path too.
+    let source = match &facts.own_list {
+        Some(list) => ("-J", Some(list)),
+        None => ("-I", facts.include.as_ref()),
+    };
+    let mut options = Vec::new();
+    for (option, value) in [source, ("-E", facts.exclude.as_ref())] {
+        // Mondo's own form is `|/etc|/srv`.  `/` is everything, so it chose nothing.
+        let paths: Vec<_> = value
+            .into_iter()
+            .flat_map(|v| v.split('|'))
+            .filter(|p| !["", "/"].contains(p))
+            .collect();
+        if !paths.is_empty() {
+            options.push(format!("{option} {}", show(paths.join(" ").as_bytes())));
+        }
+    }
+    if options.is_empty() {
+        return String::new();
+    }
+    format!(" (it was made with {})", options.join(" and "))
+}
+
+/// Whether `boot-type` in mondorestore.cfg is UEFI's.  3.2.2 can write `EFI` too.
 pub(super) fn is_uefi(boot_type: Option<&str>) -> bool {
     matches!(boot_type, Some("UEFI" | "EFI"))
 }

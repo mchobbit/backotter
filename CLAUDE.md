@@ -13,6 +13,11 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   machine you are on, ask. The forks (restic, rustic, rustic_core) commit on
   their branch `backotter` (main machine, and Bigfoot: see "Fork commits on
   Bigfoot" below).
+- gmkthree (user, 2026-12-29) is for code audits only. It is not a farm host or
+  a controller: it never drives the farm, runs sync-hosts or takes the farm
+  claim. It commits only on its own branches, never on `main` or the forks'
+  `backotter`. Heavy builds and tests there run in `bko.slice` (4 GB, 2 cores),
+  since the machine also runs Plex and Samba.
 - Push when you think it's appropriate, without asking (user, 2026-12-25), in
   accordance with the best practices at
   https://gitmore.io/resources/checklists/git-workflow-standards-checklist

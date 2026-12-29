@@ -566,32 +566,35 @@ fn data_volumes(v: &Value) -> Vec<&Value> {
         .collect()
 }
 
+/// The partitions of V's md arrays.
+fn array_partitions(v: &Value) -> impl Iterator<Item = &Value> {
+    let arrays = arr(v, &["storage", "md_arrays"]).iter();
+    arrays.flat_map(|a| arr(a, &["partitions"]))
+}
+
 /// Whether DEV is a partition of an md array, which load never makes: its
 /// `md_partitions` decides about it, and `--accept-empty` answers nothing.
 fn on_md(v: &Value, dev: &str) -> bool {
-    arr(v, &["storage", "md_arrays"])
-        .iter()
-        .flat_map(|a| arr(a, &["partitions"]))
-        .any(|p| s(p, "name") == Some(dev))
+    array_partitions(v).any(|p| s(p, "name") == Some(dev))
 }
 
 /// V as load reads it, when it has an md array with partitions.
 fn md_layout(v: &Value) -> Option<Layout> {
-    arr(v, &["storage", "md_arrays"])
-        .iter()
-        .any(|a| !arr(a, &["partitions"]).is_empty())
-        .then(|| Layout::from_json(v.clone()).ok())?
+    array_partitions(v).next()?;
+    Layout::from_json(v.clone()).ok()
 }
 
 /// `dump`'s warnings of the devices in `named` that load doesn't refuse: an
 /// md array's partitions the boot does without.  (Not in a dump that load
 /// doesn't read at all, one not made as root.)
 pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
-    let l = md_layout(v);
-    let used = |dev: &str| l.as_ref().is_none_or(|l| l.md_partition_use(dev).is_some());
+    // autorewritten
+    let Some(l) = md_layout(v) else {
+        return Vec::new();
+    };
     named(v)
         .iter()
-        .filter(|n| on_md(v, &n.dev) && !used(&n.dev))
+        .filter(|n| on_md(v, &n.dev) && l.md_partition_use(&n.dev).is_none())
         .map(|n| {
             format!(
                 "{}: nothing bko-holt recognises is on it, though {}: a restore doesn't make it (bko-holt load makes no partitions inside an md array), and restores what the backup has of it into the filesystem above",
@@ -606,43 +609,50 @@ pub(crate) fn dump_notes(v: &Value) -> Vec<String> {
 /// needs, whatever is on them: load refuses it (`md_partitions`).  Not
 /// firmware RAID, which load makes in no shape (report.rs says so).
 fn md_warnings(v: &Value) -> Vec<String> {
+    // autorewritten
     let Some(l) = md_layout(v) else {
         return Vec::new();
     };
+    let firmware = |a: &Value| {
+        a.str_at(&["md", "metadata_version"])
+            .is_some_and(|m| m.starts_with("external:"))
+    };
     arr(v, &["storage", "md_arrays"])
         .iter()
-        .filter(|a| {
-            !a.str_at(&["md", "metadata_version"])
-                .is_some_and(|m| m.starts_with("external:"))
-        })
-        .filter_map(|a| {
-            let used: Vec<(&str, MdUse)> = arr(a, &["partitions"])
-                .iter()
-                .filter_map(|p| s(p, "name"))
-                .filter_map(|p| Some((p, l.md_partition_use(p)?)))
-                .collect();
-            let names: Vec<&str> = used.iter().map(|(p, _)| *p).collect();
-            // No way out while a stack keeps one of them in use.
-            let nofail = if used.iter().all(|(_, u)| *u == MdUse::Fstab) {
-                ", or give their fstab lines nofail if the system can do without them"
-            } else {
-                ""
-            };
-            (!used.is_empty()).then(|| {
-                format!(
-                    "md array {} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, and refuses this layout; put what they hold on the array itself (or on partitions under it){nofail}, then dump and back up again",
-                    s(a, "name").unwrap_or("?"),
-                    names.join(", ")
-                )
-            })
-        })
+        .filter(|a| !firmware(a))
+        .filter_map(|a| md_warning(&l, a))
         .collect()
+}
+
+/// The warning of array A of layout L, if any of its partitions is in use.
+fn md_warning(l: &Layout, a: &Value) -> Option<String> {
+    // autorewritten
+    let (names, uses): (Vec<&str>, Vec<MdUse>) = arr(a, &["partitions"])
+        .iter()
+        .filter_map(|p| s(p, "name"))
+        .filter_map(|p| Some((p, l.md_partition_use(p)?)))
+        .unzip();
+    if names.is_empty() {
+        return None;
+    }
+    // No way out while a stack keeps one of them in use.
+    let nofail = if uses.iter().all(|u| *u == MdUse::Fstab) {
+        ", or give their fstab lines nofail if the system can do without them"
+    } else {
+        ""
+    };
+    Some(format!(
+        "md array {} has a partition table, and its partitions {} are in use: bko-holt load makes no partitions inside an md array, and refuses this layout; put what they hold on the array itself (or on partitions under it){nofail}, then dump and back up again",
+        s(a, "name").unwrap_or("?"),
+        names.join(", ")
+    ))
 }
 
 /// `dump`'s warnings for the report V, all of what load refuses, each with
 /// the option that answers it (`Sys::warn_refused`).
 pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
-    let root = if v.get("privileged").and_then(Value::as_bool) == Some(false) {
+    // autorewritten
+    let rootless = if v.get_bool("privileged") == Some(false) {
         " (this dump ran without root and had only udev's records: dump again as root first)"
     } else {
         ""
@@ -652,48 +662,60 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<(String, Option<&'static str>)> {
         .filter(|n| !on_md(v, &n.dev))
         .map(|n| {
             let accept = (!n.root()).then_some("--accept-empty");
-            let flag = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
-            if let Some(ty) = &n.foreign {
-                let text = format!(
-                    "{}: its {ty} is another system's, and FreeBSD can't make one, though {}: bko-holt load refuses this layout{flag}; move those files to a UFS or a FAT, then dump and back up again{root}",
-                    n.name,
-                    n.how()
-                );
-                return (text, accept);
-            }
-            if n.detached {
-                let text = format!(
-                    "{}: its GELI provider isn't attached, so what is on it isn't known, though {}: bko-holt load refuses this layout{flag}; attach it (geli attach), then dump and back up again{root}",
-                    n.name,
-                    n.how()
-                );
-                return (text, accept);
-            }
-            let fix = if n.partitioned() {
-                n.partitioned_fix().to_string()
-            } else if n.gpt {
-                // (Not to clear a table whose partitions may be in use.)
-                let clear = if n.parts {
-                    String::new()
-                } else {
-                    format!("{}, or ", super::unmakeable::clear_table(&n.dev, n.thing()))
-                };
-                let to = if n.array { "a disk's" } else { "a" };
-                format!("{clear}move those files to a filesystem on {to} partition")
-            } else {
-                "move those files to a filesystem it can make".to_string()
-            };
-            let text = format!(
-                "{}: {}, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; {fix}, then dump and back up again{root}",
-                n.name,
-                n.lacks(),
-                n.how()
-            );
-            (text, accept)
+            (format!("{}{rootless}", refusal_ahead(n, accept)), accept)
         })
         .chain(super::unmakeable::dump_warnings(v))
         .chain(md_warnings(v).into_iter().map(|t| (t, None)))
         .collect()
+}
+
+/// `dump`'s warning that load will refuse N, unless given ACCEPT.
+fn refusal_ahead(n: &Named, accept: Option<&str>) -> String {
+    // autorewritten
+    let unless = accept.map_or_else(String::new, |a| format!(" unless given {a} {}", n.name));
+    let (why, refuses, fix) = if let Some(ty) = &n.foreign {
+        (
+            format!("its {ty} is another system's, and FreeBSD can't make one"),
+            "refuses",
+            "move those files to a UFS or a FAT".to_string(),
+        )
+    } else if n.detached {
+        (
+            "its GELI provider isn't attached, so what is on it isn't known".to_string(),
+            "refuses",
+            "attach it (geli attach)".to_string(),
+        )
+    } else {
+        (
+            n.lacks().to_string(),
+            "can't make that filesystem again, and refuses",
+            source_fix(n),
+        )
+    };
+    format!(
+        "{}: {why}, though {}: bko-holt load {refuses} this layout{unless}; {fix}, then dump and back up again",
+        n.name,
+        n.how()
+    )
+}
+
+/// What to do on the source about N, on which nothing is recognised.
+fn source_fix(n: &Named) -> String {
+    // autorewritten
+    if n.partitioned() {
+        return n.partitioned_fix().to_string();
+    }
+    if !n.gpt {
+        return "move those files to a filesystem it can make".to_string();
+    }
+    let whose = if n.array { "a disk's" } else { "a" };
+    let move_them = format!("move those files to a filesystem on {whose} partition");
+    if n.parts {
+        // (Not to clear a table whose partitions may be in use.)
+        return move_them;
+    }
+    let clear = super::unmakeable::clear_table(&n.dev, n.thing());
+    format!("{clear}, or {move_them}")
 }
 
 /// Whether fstab's SPEC could name a whole disk: `UUID=`, `LABEL=` or a

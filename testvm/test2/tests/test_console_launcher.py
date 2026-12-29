@@ -301,6 +301,19 @@ class LinuxLoop(LoopCases, unittest.TestCase):
         r, _ = lib.run(self.mondo(lib, 1) + "menu nested; echo returned", stubs=False, stdin="m\n\n")
         self.assertNotIn("returned", r.stdout)
 
+    def test_a_shell_below_its_last_screen(self):
+        """After an end that has commands to type, s starts a shell, and the menu clears the screen only after it."""
+        lib = self.lib()
+        body = self.mondo(lib, 1).replace("clear() { :; }", 'clear() { echo clear >>"$LOG"; }') + (
+            'LOG=%s\nbash() { echo "bash $*" >>"$LOG"; echo "in the shell"; }\nmenu nested; echo returned' % lib.log)
+        for keys, shell in (("m\ns\n\n", ["bash --login"]), ("m\nS\n\n", ["bash --login"]), ("m\n\n\n", []), ("m\nx\n\n", [])):
+            r, log = lib.run(body, stubs=False, stdin=keys)
+            self.assertEqual(log, ["clear", "clear", "mondo 0", *shell, "clear"], r.stdout + r.stderr)
+            self.assertTrue(r.stdout.endswith("returned\n"), r.stdout)
+            self.assertEqual("in the shell" in r.stdout, bool(shell))
+        r, log = lib.run(self.mondo(lib, 0) + "menu nested; echo returned", stubs=False, stdin="m\ns\n\n")
+        self.assertNotIn("shell here", r.stdout + r.stderr)
+
     def test_an_image_without_it_has_no_mondo_item(self):
         lib = self.lib()
         r, log = lib.run('MONDO=/nowhere/x; show_status() { :; }; clear() { :; }\nmenu nested; echo returned', stubs=False, stdin="m\n\n")

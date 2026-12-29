@@ -235,10 +235,17 @@ run_restore() {
 
 # run_mondo: bko-stick-mondo in the foreground on this tty.  It says itself how
 # it ended; if that was before its last screen, the menu waits, so that it can be
-# read.  At its end it restarts the computer by itself.
+# read.  Its last words can be commands to type, and the menu clears the screen:
+# so there is a shell here, below them.  At its end it restarts the computer by
+# itself.
 run_mondo() {
+    local k
     clear 2>/dev/null
-    "$MONDO" || read -r -p "Press Enter to continue. " _
+    "$MONDO" && return
+    read -r -p "Press Enter for the menu, or type s for a shell here: " k || return
+    [[ $k == [sS] ]] || return 0
+    echo 'Type "exit" to come back to the menu.'
+    bash --login
 }
 
 # hard_reboot, hard_poweroff: bko-stick-lib's, which says why a restore ends

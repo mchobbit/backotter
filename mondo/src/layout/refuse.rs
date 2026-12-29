@@ -45,24 +45,54 @@ pub(super) const SYSTEMS: [System; 19] = [
     ("ultramarine", "45", Family::RedHat, "Ultramarine 45"),
 ];
 
+/// The family of the system with os-release's `ID`, `VERSION_ID` and
+/// `VERSION_CODENAME`, if it is one of `SYSTEMS`.
+pub fn family(id: &str, version: Option<&str>, codename: Option<&str>) -> Option<Family> {
+    supported(id, version, codename).map(|system| system.2)
+}
+
+/// ID and major version of the system, as `SYSTEMS` and the matrix have it.
+/// `check` has made sure that it is there.
+pub(super) fn known_as(facts: &Facts) -> (&'static str, &'static str) {
+    let system = facts.os_release.here().and_then(|os| {
+        let value = |key: &str| os.get(key).map(String::as_str);
+        supported(value("ID")?, value("VERSION_ID"), value("VERSION_CODENAME"))
+    });
+    system.map_or(("", ""), |&(id, major, ..)| (id, major))
+}
+
+/// The row of `SYSTEMS` for what os-release says.
+fn supported(id: &str, version: Option<&str>, codename: Option<&str>) -> Option<&'static System> {
+    let version = version.unwrap_or("");
+    // While Debian 14 is in testing it has no VERSION_ID.
+    let testing = id == "debian" && version.is_empty() && codename == Some("forky");
+    let release = if testing { "14" } else { major(version) };
+    SYSTEMS
+        .iter()
+        .find(|(own_id, own_major, ..)| *own_id == id && [release, "*"].contains(own_major))
+}
+
+pub(super) fn major(version: &str) -> &str {
+    version.split('.').next().unwrap_or("")
+}
+
 /// Why the system ID, MAJOR, which isn't one of `SYSTEMS`, isn't taken, by
 /// the matrix.
 pub(super) fn why_not(id: &str, major: &str) -> &'static str {
+    // autorewritten
     if OTHERS.contains(&id) {
         return NOT_LINUX;
     }
-    let rows: Vec<_> = grade::matrix().filter(|r| r.id == id).collect();
-    let mut of_it = rows.iter().filter(|r| r.major == major || r.major == "*");
-    let Some(first) = of_it.next() else {
-        // Another release than bko-holt's says nothing about Mondo: it may
+    let mut rows: Vec<_> = grade::matrix().filter(|r| r.id == id).collect();
+    if rows.is_empty() {
+        return NOT_HOLT;
+    }
+    rows.retain(|r| [major, "*"].contains(&r.major));
+    if rows.is_empty() {
+        // What Mondo can do with another release says nothing about this one: it may
         // be of another kind.
-        return if rows.is_empty() {
-            NOT_HOLT
-        } else {
-            "bko-holt can't restore this release of it"
-        };
-    };
-    if first.mondo == "no" && of_it.all(|r| r.mondo == "no") {
+        "bko-holt can't restore this release of it"
+    } else if rows.iter().all(|r| r.mondo == "no") {
         NO_MONDO
     } else {
         "bko-holt can restore it, but not from a Mondo backup yet"
@@ -99,8 +129,8 @@ const NO_MONDO: &str = "bko-holt can restore it from a BackOtter backup, but Mon
 const WAY_ON: &str = "The files in the backup can still be restored: mount an empty file system, \
                       and give its mount point to `bko-mondo unpack --target DIR`";
 
-/// WHY and what can be done, where it doesn't name an answer already.  Which system
-/// it is the user may not know.
+/// WHY, and what can still be done.  A refusal that names an answer to give has its
+/// way on already, but for the one that asks for the system: the user may not know it.
 pub(super) fn with_way_on(why: Refusal) -> Refusal {
     if why.text.contains("--set ") && !asks_for_system(&why) {
         return why;
@@ -117,40 +147,6 @@ fn asks_for_system(why: &Refusal) -> bool {
 /// its own, and then that one must come back.
 pub(super) const SYSTEM_DIRS: [&str; 7] =
     ["/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/etc"];
-
-/// The family of the system with os-release's `ID`, `VERSION_ID` and
-/// `VERSION_CODENAME`, if it is one of `SYSTEMS`.
-pub fn family(id: &str, version: Option<&str>, codename: Option<&str>) -> Option<Family> {
-    row(id, version, codename).map(|r| r.2)
-}
-
-fn row(id: &str, version: Option<&str>, codename: Option<&str>) -> Option<&'static System> {
-    let version = match version.unwrap_or("") {
-        // In testing it has no VERSION_ID yet.
-        "" if id == "debian" && codename == Some("forky") => "14",
-        v => major(v),
-    };
-    let mut all = SYSTEMS.iter();
-    all.find(|(i, v, ..)| *i == id && (*v == version || *v == "*"))
-}
-
-pub(super) fn major(version: &str) -> &str {
-    version.split('.').next().unwrap_or("")
-}
-
-/// ID and major version of the system, as `SYSTEMS` and the matrix have it.
-/// `check` has made sure that it is there.
-pub(super) fn known_as(facts: &Facts) -> (&'static str, &'static str) {
-    let os = facts.os_release.here();
-    let get = |k: &str| os.and_then(|os| os.get(k)).map(String::as_str);
-    let get = |k| get(k).filter(|v| !v.is_empty());
-    let row = row(
-        get("ID").unwrap_or(""),
-        get("VERSION_ID"),
-        get("VERSION_CODENAME"),
-    );
-    row.map_or(("", ""), |r| (r.0, r.1))
-}
 
 /// Whether fstab's type for a device agrees with what is on it.
 pub fn type_agrees(fstab: &str, content: &str) -> bool {

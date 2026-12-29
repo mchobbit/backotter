@@ -301,8 +301,10 @@ pub(crate) mod sys {
     pub(crate) const MNT_DETACH: c_int = 2;
     const CLONE_NEWNS: c_int = 0x0002_0000;
 
-    // SAFETY: unshare(2) and mount(2) have these signatures in every Linux
-    // libc.  unshare takes one int and no pointer, so it is safe to call.
+    // SAFETY: unshare(2), mount(2), umount2(2) and ioctl(2) have these
+    // signatures in every Linux libc (musl's ioctl has an int request, of
+    // which it takes the same 32 bits).  unshare takes one int and no
+    // pointer, so it is safe to call.
     unsafe extern "C" {
         safe fn unshare(flags: c_int) -> c_int;
         #[link_name = "mount"]
@@ -318,14 +320,25 @@ pub(crate) mod sys {
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
     }
 
-    /// This thread (the process's only one) in a copy of its mount
-    /// namespace.
-    pub(crate) fn unshare_mounts() -> Result<(), Error> {
-        if unshare(CLONE_NEWNS) == 0 {
+    /// What a system call that returned RC came to: 0 is success, anything
+    /// else errno's error.  Call it straight after, before errno can change.
+    fn done(rc: c_int) -> Result<(), Error> {
+        if rc == 0 {
             Ok(())
         } else {
             Err(Error::last_os_error())
         }
+    }
+
+    /// S as C has it: an error if there is a NUL in it.
+    fn c_string(s: &str) -> Result<CString, Error> {
+        CString::new(s).map_err(Error::other)
+    }
+
+    /// This thread (the process's only one) in a copy of its mount
+    /// namespace.
+    pub(crate) fn unshare_mounts() -> Result<(), Error> {
+        done(unshare(CLONE_NEWNS))
     }
 
     pub(crate) fn mount(
@@ -335,30 +348,31 @@ pub(crate) mod sys {
         flags: c_ulong,
         data: Option<&str>,
     ) -> Result<(), Error> {
-        let c = |s: Option<&str>| s.map(CString::new).transpose().map_err(Error::other);
-        let (src, dst, ty, opts) = (c(source)?, c(Some(target))?, c(fstype)?, c(data)?);
-        let ptr = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        // autorewritten
+        let source = source.map(c_string).transpose()?;
+        let target = c_string(target)?;
+        let fstype = fstype.map(c_string).transpose()?;
+        let data = data.map(c_string).transpose()?;
+        let or_null = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
         // SAFETY: each pointer is null, which mount(2) takes for a source,
         // type or data it doesn't need, or a NUL-terminated string that
         // lives to the end of this function.
-        let rc = unsafe { mount_2(ptr(&src), ptr(&dst), ptr(&ty), flags, ptr(&opts).cast()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::last_os_error())
-        }
+        done(unsafe {
+            mount_2(
+                or_null(&source),
+                target.as_ptr(),
+                or_null(&fstype),
+                flags,
+                or_null(&data).cast(),
+            )
+        })
     }
 
     pub(crate) fn umount2(target: &str, flags: c_int) -> Result<(), Error> {
-        let t = CString::new(target).map_err(Error::other)?;
+        let target = c_string(target)?;
         // SAFETY: a NUL-terminated string that lives to the end of this
         // function.
-        let rc = unsafe { umount2_2(t.as_ptr(), flags) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::last_os_error())
-        }
+        done(unsafe { umount2_2(target.as_ptr(), flags) })
     }
 
     /// `BTRFS_IOC_SNAP_DESTROY`: `_IOW(0x94, 15, struct btrfs_ioctl_vol_args)`,

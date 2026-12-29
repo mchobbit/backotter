@@ -516,6 +516,35 @@ pub fn write_sticks(dir: &Path, sticks: &[StickWrite]) -> Result<(), String> {
 
 // ---- the directory and its files ----
 
+/// What is at P itself (a link isn't followed); None when nothing is.  It
+/// must be a KIND, as `is_kind` tells, the tool's user's, closed to others.
+fn own_meta(
+    p: &Path,
+    is_kind: fn(&std::fs::Metadata) -> bool,
+    kind: &str,
+) -> Result<Option<std::fs::Metadata>, String> {
+    // autorewritten
+    let Some(m) = if_there(p.symlink_metadata()).map_err(at_path(p))? else {
+        return Ok(None);
+    };
+    let shown = p.display();
+    if !is_kind(&m) {
+        return Err(format!("{shown} isn't a {kind}"));
+    }
+    let me = bko_holt::sys::euid();
+    if m.uid() != me {
+        return Err(format!("{shown} belongs to user {}, not {me}", m.uid()));
+    }
+    if m.mode() & 0o077 != 0 {
+        return Err(format!(
+            "{shown} is open to other users (mode {:04o}): it must be {}",
+            m.mode() & 0o7777,
+            if m.is_dir() { "0700" } else { "0600" }
+        ));
+    }
+    Ok(Some(m))
+}
+
 /// Whether DIR is there.  It must be a directory (not a link to one), the
 /// tool's user's, closed to others.
 ///
@@ -523,72 +552,35 @@ pub fn write_sticks(dir: &Path, sticks: &[StickWrite]) -> Result<(), String> {
 ///
 /// It is there but isn't such a directory.
 pub fn check_dir(dir: &Path) -> Result<bool, String> {
-    let m = match std::fs::symlink_metadata(dir) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(format!("{}: {e}", dir.display())),
-    };
-    if !m.is_dir() {
-        return Err(format!("{} isn't a directory", dir.display()));
-    }
-    owned_closed(dir, &m)?;
-    Ok(true)
-}
-
-fn owned_closed(p: &Path, m: &std::fs::Metadata) -> Result<(), String> {
-    let me = bko_holt::sys::euid();
-    if m.uid() != me {
-        return Err(format!(
-            "{} belongs to user {}, not {me}",
-            p.display(),
-            m.uid()
-        ));
-    }
-    if m.mode() & 0o077 != 0 {
-        return Err(format!(
-            "{} is open to other users (mode {:04o}): it must be 0{}",
-            p.display(),
-            m.mode() & 0o7777,
-            if m.is_dir() { "700" } else { "600" }
-        ));
-    }
-    Ok(())
+    own_meta(dir, std::fs::Metadata::is_dir, "directory").map(|m| m.is_some())
 }
 
 /// NAME in DIR, a regular file of the tool's user's closed to others; None
 /// when it isn't there.
 fn secret_meta(dir: &Path, name: &str) -> Result<Option<std::fs::Metadata>, String> {
-    let p = dir.join(name);
-    let m = match std::fs::symlink_metadata(&p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", p.display())),
-    };
-    if !m.is_file() {
-        return Err(format!("{} isn't a plain file", p.display()));
-    }
-    owned_closed(&p, &m)?;
-    Ok(Some(m))
+    own_meta(&dir.join(name), std::fs::Metadata::is_file, "plain file")
 }
 
 /// NAME in DIR as text (up to MAX bytes), checked as `secret_meta`; None
 /// when it isn't there.
 pub(crate) fn read_own(dir: &Path, name: &str, max: u64) -> Result<Option<String>, String> {
+    // autorewritten
     use std::io::Read;
     let Some(m) = secret_meta(dir, name)? else {
         return Ok(None);
     };
     let p = dir.join(name);
+    let too_long = || format!("{} is over {max} bytes", p.display());
     if m.len() > max {
-        return Err(format!("{} is over {max} bytes", p.display()));
+        return Err(too_long());
     }
-    let f = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mut text = String::new();
-    f.take(max + 1)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("{}: {e}", p.display()))?;
+    std::fs::File::open(&p)
+        .and_then(|f| f.take(max + 1).read_to_string(&mut text))
+        .map_err(at_path(&p))?;
+    // It may have grown since.
     if text.len() as u64 > max {
-        return Err(format!("{} is over {max} bytes", p.display()));
+        return Err(too_long());
     }
     Ok(Some(text))
 }
@@ -609,6 +601,7 @@ pub fn read_state_file(dir: &Path, name: &str) -> Result<Option<String>, String>
 ///
 /// It can't be made, or it is there and isn't the tool's own (`check_dir`).
 pub fn ensure_dir(dir: &Path) -> Result<(), String> {
+    // autorewritten
     if check_dir(dir)? {
         return Ok(());
     }
@@ -617,7 +610,8 @@ pub fn ensure_dir(dir: &Path) -> Result<(), String> {
         .create(dir)
         .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
         .map_err(|e| format!("can't make {}: {e}", dir.display()))?;
-    check_dir(dir).map(|_| ())
+    check_dir(dir)?;
+    Ok(())
 }
 
 /// Writes BYTES as NAME in DIR (made when missing), mode 0600: into
@@ -625,51 +619,69 @@ pub fn ensure_dir(dir: &Path) -> Result<(), String> {
 ///
 /// # Errors
 ///
-/// Why it couldn't; NAME is then as it was.
+/// Why it couldn't; NAME is then as it was; when only the last sync failed,
+/// it is the new one.
 pub fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    // autorewritten
     ensure_dir(dir)?;
     let p = dir.join(name);
     let tmp = dir.join(format!("{name}.new"));
-    let err = |e: std::io::Error| format!("can't write {}: {e}", p.display());
-    match std::fs::remove_file(&tmp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(err(e)),
-    }
-    let written = (|| {
-        // create_new: never through a link left at NAME.new.
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &p)?;
-        std::fs::File::open(dir)?.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err(e));
-    }
-    Ok(())
+    let failed = |e| format!("can't write {}: {e}", p.display());
+    if_there(std::fs::remove_file(&tmp)).map_err(failed)?;
+    write_new(&tmp, bytes)
+        .and_then(|()| std::fs::rename(&tmp, &p))
+        .and_then(|()| sync_dir(dir))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            failed(e)
+        })
 }
 
 /// Removes NAME from DIR, then syncs DIR; nothing when it isn't there.
 ///
 /// # Errors
 ///
-/// It is there and couldn't be removed.
+/// It is there and couldn't be removed, or DIR couldn't be synced.
 pub fn remove_file(dir: &Path, name: &str) -> Result<(), String> {
     let p = dir.join(name);
-    match std::fs::remove_file(&p) {
-        Ok(()) => std::fs::File::open(dir)
-            .and_then(|d| d.sync_all())
-            .map_err(|e| format!("{}: {e}", dir.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+    match if_there(std::fs::remove_file(&p)) {
+        Ok(Some(())) => sync_dir(dir).map_err(at_path(dir)),
+        Ok(None) => Ok(()),
         Err(e) => Err(format!("can't remove {}: {e}", p.display())),
     }
+}
+
+/// What a call on a file gave; None when the file isn't there.
+fn if_there<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+/// An error's text, after the path P it is about.
+fn at_path(p: &Path) -> impl Fn(std::io::Error) -> String {
+    move |e| format!("{}: {e}", p.display())
+}
+
+/// Writes BYTES into P, a new file, mode 0600, synced.
+fn write_new(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    // autorewritten
+    // create_new: never through a link left at P.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(p)?;
+    // The umask may have taken bits from the mode asked for.
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    f.write_all(bytes)?;
+    f.sync_all()
+}
+
+/// Syncs DIR itself: the names made, moved and removed in it.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
 }
 
 // ---- several files changed as one ----

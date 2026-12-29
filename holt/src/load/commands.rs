@@ -1200,7 +1200,9 @@ pub struct Built {
     pub note_codes: Vec<Note>,
     /// What the stages make, for `status` to look for: assemble's device
     /// nodes and pools, format's filesystems (node, type, UUID) and ZFS
-    /// datasets, and mount's mount points.
+    /// datasets, and mount's mount points.  Assemble's nodes each with the
+    /// device it was in the dump, or `VG/LV` where the dump has no device of
+    /// any volume of the group (`unseen_volumes`).
     pub made: Vec<(String, String)>,
     /// The thin snapshots, in `made` too: the restore stage makes them, or
     /// nothing does without --repo, never assemble.
@@ -1687,6 +1689,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: vec![],
         closed: vec![],
         closed_luks: vec![],
+        unseen: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -1813,7 +1816,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         notes: b.notes,
         codes: b.codes,
         note_codes: b.note_codes,
-        made: b.names.made.into_iter().collect(),
+        made: b.names.made.into_iter().chain(b.unseen).collect(),
         thin_snapshots,
         pools: b.pools,
         filesystems: b.filesystems,
@@ -1936,6 +1939,10 @@ pub(crate) struct Builder<'a> {
     pub(crate) closed: Vec<String>,
     /// Built's `closed_luks`.
     pub(crate) closed_luks: Vec<String>,
+    /// The volumes assemble makes that the dump has no device of
+    /// (`unseen_volumes`): in Built's `made` too, not in `Names::made`,
+    /// which is by the dump's devices.
+    pub(crate) unseen: Vec<(String, String)>,
     /// The fstab lines whose place had nothing mounted when the source was
     /// dumped, and that aren't mounted for the restore (load/unlisted.rs).
     pub(crate) unmounted: Vec<super::unlisted::UnmountedLine>,
@@ -5781,24 +5788,27 @@ impl Builder<'_> {
             }
             let (closers, pools) = (self.closers.len(), self.pools.len());
             let mut wipe = Vec::new();
+            let mut unseen = Vec::new();
             match item {
                 Item::Md(v) => self.md(&v, &outs, &mut out),
                 Item::Luks(v) => self.luks(&v, &mut out),
                 Item::Vg(v) => {
                     wipe.extend(ins.iter().map(|x| unlabel(&self.names.node(x))));
+                    unseen = self.unseen_volumes(&v, &outs);
                     self.vg(&v, &mut out);
                 }
                 Item::Pool(v) => self.pool(&v, &mut out),
             }
             // (The first closer of each is what closes it.)
             if let Some(close) = self.closers.get(closers).cloned() {
-                let nodes = outs.into_iter().map(|(_, node)| node);
+                let nodes = outs.iter().chain(&unseen).map(|(_, node)| node.clone());
                 self.undo.push(Undo {
                     nodes: nodes.chain(self.pools[pools..].iter().cloned()).collect(),
                     close,
                     wipe,
                 });
             }
+            self.unseen.extend(unseen);
             on.done(&mut out);
         }
         for (item, ins, _) in left {

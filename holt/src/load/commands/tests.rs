@@ -8553,6 +8553,7 @@ fn leap16_uefi_grub_through_shim() {
         unbacked: vec![],
         closed: vec![],
         closed_luks: vec![],
+        unseen: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -11581,6 +11582,7 @@ fn zfs_create_time_properties() {
         unbacked: vec![],
         closed: vec![],
         closed_luks: vec![],
+        unseen: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -12619,6 +12621,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         unbacked: vec![],
         closed: vec![],
         closed_luks: vec![],
+        unseen: vec![],
         unmounted: vec![],
         left_empty_paths: vec![],
         restore_options: vec![],
@@ -26327,4 +26330,136 @@ fn a_pool_on_a_glabel_is_made_on_the_label() {
     let f = words(&b, Stage::Format);
     assert!(!f.contains("glabel label tank 0"), "{f}");
     assert_eq!(f.matches("glabel label plain").count(), other, "{f}");
+}
+
+/// `sample::second_group`'s two LVs, for --accept-empty.
+const DEBVG_EMPTY: [&str; 4] = ["--accept-empty", "debvg/swap", "--accept-empty", "debvg/boot"];
+
+/// A group none of whose LVs was active when the dump was made (an antiX
+/// without LVM's tools, docs/design/mx.md, 2026-12-29): the dump has no
+/// device of it, but its metadata, so assemble makes what it makes of the
+/// same group active, and its volumes are named as assemble's, on their
+/// nodes; without that --through took the stage for one with nothing to do.
+/// The LVs are cleared as the plan says, by the new group's nodes, after
+/// it is active.  The refusal without --accept-empty stays.
+#[test]
+fn a_group_with_no_volume_active_at_the_dump_is_made() {
+    let want = |b: &Built| {
+        let all = b.made.iter().map(|(src, node)| format!("{src} {node}"));
+        all.collect::<Vec<_>>()
+    };
+    let nodes = ["/dev/mapper/debvg-boot", "/dev/mapper/debvg-swap"];
+    let off = built_from(&sample::second_group(false), &DEBVG_EMPTY);
+    let mut made = want(&off);
+    made.sort();
+    assert_eq!(made, [format!("debvg/boot {}", nodes[0]), format!("debvg/swap {}", nodes[1])]);
+    let on = built_from(&sample::second_group(true), &[]);
+    let mut made = want(&on);
+    made.sort();
+    assert_eq!(made, [format!("dm-0 {}", nodes[1]), format!("dm-1 {}", nodes[0])]);
+    for b in [&on, &off] {
+        let mut undo: Vec<&str> = b.undo.iter().flat_map(|u| &u.nodes).map(String::as_str).collect();
+        undo.sort_unstable();
+        assert_eq!(undo, nodes);
+    }
+    // The same group: the same commands, then the clearing.
+    let words = |b: &Built| {
+        let all = b.stage(Stage::Assemble).iter();
+        all.map(|c| (c.argv.clone(), c.stdin.clone())).collect::<Vec<_>>()
+    };
+    let (a, b) = (words(&on), words(&off));
+    assert_eq!(a, b[..a.len()], "{b:?}");
+    assert_eq!(b[a.len() - 1].0[..1], ["vgchange"], "{b:?}");
+    let cleared: Vec<&String> = b[a.len()..].iter().flat_map(|(argv, _)| argv).filter(|w| w.contains("/dev/")).collect();
+    assert!(
+        !cleared.is_empty() && cleared.iter().all(|w| nodes.iter().any(|n| w.trim_start_matches("of=") == *n)),
+        "{cleared:?}"
+    );
+    // Without --accept-empty: refused.
+    let b = built_from(&sample::second_group(false), &[]);
+    for lv in ["debvg/swap", "debvg/boot"] {
+        assert!(b.problems.iter().any(|p| p.contains(lv) && p.contains("--accept-empty")), "{:?}", b.problems);
+    }
+}
+
+/// What assemble makes of a thin pool's volumes with none active: each thin
+/// LV but a snapshot that the restore stage makes, and the pool where it has
+/// none; never its hidden parts.
+#[test]
+fn a_thin_pool_with_no_volume_active_at_the_dump_is_made() {
+    let with = |vg: Value| {
+        let mut v = crate::json::parse(&sample::second_group(false)).unwrap();
+        v.at_mut(&["storage", "lvm"]).unwrap().put("volume_groups", Value::Arr(vec![vg]));
+        v
+    };
+    let mut vg = crate::probe::lvm::sample::thin_vg();
+    vg.at_mut(&["physical_volumes", "0"]).unwrap().put("device", "vda2");
+    let nodes = |vg: &Value, extra: &[&str]| {
+        let b = built_from(&with(vg.clone()).compact(), extra);
+        let mut n: Vec<String> = b.made.into_iter().map(|(_, n)| n).collect();
+        n.sort();
+        n
+    };
+    let at = |lvs: &[&str]| -> Vec<String> {
+        lvs.iter().map(|l| format!("/dev/mapper/vos--root-{l}")).collect()
+    };
+    assert_eq!(nodes(&vg, &[]), at(&["init", "root--a", "root--b"]));
+    // root-b a snapshot of root-a: the restore stage's, unless it is to come
+    // back empty.
+    let lv = |vg: &mut Value, name: &str, f: &dyn Fn(&mut Value)| {
+        let lvs = vg.at_mut(&["logical_volumes"]).unwrap().as_array_mut().unwrap();
+        f(lvs.iter_mut().find(|l| l.get_str("name") == Some(name)).unwrap());
+    };
+    let mut snap = vg.clone();
+    lv(&mut snap, "root-b", &|l| {
+        l.at_mut(&["segments", "0"]).unwrap().put("origin", "root-a");
+    });
+    assert_eq!(nodes(&snap, &[]), at(&["init", "root--a"]));
+    assert_eq!(nodes(&snap, &["--accept-empty", "vos-root/root-b"]), at(&["init", "root--a", "root--b"]));
+    // The pool with no thin LV.
+    let mut bare = vg.clone();
+    bare.at_mut(&["logical_volumes"]).unwrap().as_array_mut().unwrap().retain(|l| {
+        !matches!(l.get_str("name"), Some("root-a" | "root-b"))
+    });
+    assert_eq!(nodes(&bare, &[]), at(&["init", "root"]));
+}
+
+/// A group that LVM can't activate as the dump has it isn't counted on, and
+/// the plan says that it doesn't come back, before anything is written:
+/// one that was exported, one of two of a name, one whose PV is bigger than
+/// what holds it.  Only where no volume of it was active: others stay as
+/// they were.
+#[test]
+fn a_group_lvm_wont_activate_is_said_to_be_missing() {
+    let base = |active: bool| crate::json::parse(&sample::second_group(active)).unwrap();
+    let vg = |v: &mut Value, f: &dyn Fn(&mut Value)| f(v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap());
+    let exported = |v: &mut Value| {
+        vg(v, &|g| g.put("status", Value::Arr(["EXPORTED", "RESIZEABLE", "READ", "WRITE"].iter().map(|x| Value::Str((*x).into())).collect())));
+    };
+    let twice = |v: &mut Value| {
+        let g = v.at_mut(&["storage", "lvm", "volume_groups"]).unwrap().as_array_mut().unwrap();
+        let mut other = g[0].clone();
+        other.put("id", "bkoLVM-0000-0000-0000-0000-0000-000022");
+        g.push(other);
+    };
+    let small = |v: &mut Value| {
+        v.at_mut(&["storage", "disks", "0", "partitions", "1"]).unwrap().put("size_bytes", 1_000_000_000u64);
+    };
+    let cases: [(&dyn Fn(&mut Value), &str); 3] = [
+        (&exported, "it was exported (vgexport) when the dump was made, and LVM activates no volume of such a group; to have it in the next backup, run vgimport on the source, activate it, then dump and back up again"),
+        (&twice, "the source has two groups of that name, and LVM can't have the volumes of both active; to have both in the next backup, rename one on the source (vgrename with its UUID), then dump and back up again"),
+        (&small, "its physical volume on vda2 needs 1.9 GiB, and vda2 has 953.7 MiB; check the group on the source (vgck, pvs), then dump and back up again"),
+    ];
+    for (change, why) in cases {
+        let mut v = base(false);
+        change(&mut v);
+        let b = built_from(&v.compact(), &DEBVG_EMPTY);
+        assert!(b.made.is_empty(), "{:?}", b.made);
+        let said = format!("WARNING: volume group debvg: load can't make it again: {why}. Its volumes (swap, boot) don't come back, not even empty, and the restore ends with exit 1");
+        assert!(b.notes.contains(&said), "{said}\n{:#?}", b.notes);
+        let mut v = base(true);
+        change(&mut v);
+        let b = built_from(&v.compact(), &[]);
+        assert!(!b.notes.iter().any(|n| n.contains("load can't make it again")), "{:?}", b.notes);
+    }
 }

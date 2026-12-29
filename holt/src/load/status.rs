@@ -4776,6 +4776,88 @@ mod tests {
         );
     }
 
+    /// A group none of whose volumes was active when the dump was made: status
+    /// has its volumes as assemble's (it said "nothing" of that stage), open as
+    /// long as they are there, and to be opened again once closed.
+    #[test]
+    fn a_group_with_no_volume_active_at_the_dump_is_assembles() {
+        let t = rescue_j("status-unseen-group", &source_mbr());
+        let s = sys_j(&t, FakeRunner::default());
+        // (The PV sample's own UUID.)
+        let l = sample::second_group(false).replace(
+            "bkoLVM-0000-0000-0000-0000-0000-000011",
+            "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff",
+        );
+        record(&t, &l, &s);
+        formatted(&t);
+        t.file("/dev/vdb2", vec![0u8; 65536]);
+        let a = [
+            "--map",
+            "vda=vdb",
+            "--accept-empty",
+            "debvg/swap",
+            "--accept-empty",
+            "debvg/boot",
+            "--only",
+            "status",
+        ];
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let look = || {
+            let r = read(&lay, &opts_j(&a), &s);
+            let row = |st: Stage| {
+                let r = r.rows.iter().find(|r| r.0 == st).unwrap();
+                (r.1, r.2.clone())
+            };
+            (row(Stage::Assemble), row(Stage::Close), r.openable)
+        };
+        let nodes = ["/dev/mapper/debvg-swap", "/dev/mapper/debvg-boot"];
+        let missing = format!("missing: {}, {}", nodes[0], nodes[1]);
+        assert_eq!(
+            look(),
+            (
+                (State::NotDone, missing.clone()),
+                (State::NotDone, "not made: /dev/vdb2".into()),
+                false
+            )
+        );
+        // Made, and open.
+        t.file("/dev/vdb2", crate::probe::lvm::sample::pv(512, 1 << 20));
+        nodes.iter().for_each(|n| _ = t.file(n, ""));
+        assert_eq!(
+            look(),
+            (
+                (State::Done, String::new()),
+                (State::NotDone, "still open".into()),
+                false
+            )
+        );
+        let v = doc_of(&l, &[&a[..], &["--json"]].concat(), &s).1;
+        let open = v.arr_at(&["open", "containers"]);
+        let open: Vec<_> = open
+            .iter()
+            .map(|c| (c.get_str("source"), c.get_str("node")))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                (Some("debvg/swap"), Some(nodes[0])),
+                (Some("debvg/boot"), Some(nodes[1]))
+            ]
+        );
+        // Closed again.
+        nodes
+            .iter()
+            .for_each(|n| std::fs::remove_file(s.p(n)).unwrap());
+        assert_eq!(
+            look(),
+            (
+                (State::NotDone, missing),
+                (State::Done, String::new()),
+                true
+            )
+        );
+    }
+
     /// Bsd-night U, u02: a restore of a FreeBSD beside a Linux went through
     /// every stage and then said "close ran, but the disks don't show it done":
     /// it wanted the ext4, the btrfs and the Linux swap that load had left out.

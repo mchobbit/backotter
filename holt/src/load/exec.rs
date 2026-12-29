@@ -6374,6 +6374,85 @@ mod tests {
         }
     }
 
+    /// A volume group none of whose volumes was active when the dump was made
+    /// is the only thing assemble makes: --through runs the stage, as its plan
+    /// says (it was skipped as "nothing to do already", and close then ended
+    /// with exit 1: docs/design/mx.md, 2026-12-29).  The stage is done once
+    /// its volumes are there, and a failure where they aren't.  Refused before
+    /// anything runs: a volume of that name on a disk that is no target, which
+    /// the clearing would hit.
+    #[test]
+    fn assemble_makes_a_group_with_no_volume_active_at_the_dump() {
+        let (t, s, _) = restored("load-exec-unseen-group", "/usr/sbin/rustic-bko");
+        for p in ["pvcreate", "vgcfgrestore", "vgchange", "vgs", "lvs", "lvcreate", "lvchange"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file("/proc/self/mountinfo", "");
+        let l = crate::load::layout::sample::second_group(false);
+        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
+        let a = ["--map", "vda=vdb", "--accept-empty", "debvg/swap", "--accept-empty", "debvg/boot"];
+        for (path, text) in crate::load::target::prepare(&lay, &opts_of(&a), &s).mapping.records {
+            t.file(&path, text);
+        }
+        let stages = [Stage::Partition, Stage::Assemble];
+        let through = |more: &[&str]| opts_of(&[&a[..], &["--through", "assemble"], more].concat());
+        // The plan.
+        let (code, out, err) = run(&lay, &through(&[]), &s, &stages);
+        assert_eq!(code, EXIT_OK, "{out}{err}");
+        assert!(
+            out.contains("# ---- assemble ----\n") && out.contains("vgcfgrestore"),
+            "{out}"
+        );
+        let nodes = ["/dev/mapper/debvg-swap", "/dev/mapper/debvg-boot"];
+        // One of the two alone comes up, then both.
+        for up in [&nodes[..1], &nodes[..]] {
+            let ran = RefCell::new(Vec::new());
+            let step = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
+                ran.borrow_mut().push(c.argv.join(" "));
+                if c.argv[0] == "vgchange" && c.argv.iter().any(|w| w == "y") {
+                    up.iter().for_each(|n| _ = t.file(n, ""));
+                }
+                Ok(Vec::new())
+            };
+            let (code, out, err) = run_with(&lay, &through(&["--commit"]), &s, &stages, &step);
+            let ran = ran.into_inner();
+            let nth = |what: &str| ran.iter().position(|c| c.contains(what));
+            let order = ["pvcreate ", "vgcfgrestore ", "vgchange ", "wipefs --all /dev/mapper/debvg-swap"];
+            let at: Vec<_> = order.iter().map(|w| nth(w)).collect();
+            assert!(at.iter().all(Option::is_some) && at.is_sorted(), "{at:?} {ran:#?}");
+            if up.len() == 2 {
+                assert_eq!(code, EXIT_OK, "{out}{err}");
+            } else {
+                assert_eq!(code, EXIT_FAILED, "{out}{err}");
+                assert!(
+                    err.contains("bko-holt load: assemble ran, but the disks don't show it done: partly done (missing: /dev/mapper/debvg-boot)"),
+                    "{err}"
+                );
+            }
+            for n in nodes {
+                let _ = std::fs::remove_file(s.p(n));
+            }
+            let _ = std::fs::remove_file(s.p(&status::unfinished_marker(Stage::Assemble)));
+        }
+        // Another disk's debvg/boot.
+        t.disk("vdc", "253:32", &[], 512).file("/sys/block/vdc/size", "33554432\n");
+        t.file("/sys/block/dm-7/dev", "252:7\n")
+            .file("/sys/block/dm-7/size", "2048\n")
+            .file("/sys/block/dm-7/dm/name", "debvg-boot\n")
+            .file("/sys/block/dm-7/dm/uuid", "LVM-x\n")
+            .dir("/sys/block/dm-7/slaves/vdc")
+            .dir("/sys/block/vdc/holders/dm-7");
+        t.file("/dev/dm-7", "");
+        std::os::unix::fs::symlink("../dm-7", s.p(nodes[1])).unwrap();
+        let nothing = |c: &Cmd, _: &mut Option<std::fs::File>, _: &Sys| panic!("{c:?}");
+        let (code, out, err) = run_with(&lay, &through(&["--commit"]), &s, &stages, &nothing);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{out}{err}");
+        assert!(
+            format!("{out}{err}").contains("/dev/mapper/debvg-boot (debvg/boot of the layout) is here already, as "),
+            "{out}{err}"
+        );
+    }
+
     // ---- the copy marks (RT10e, J10) --------------------------------------
 
     /// The sample layout's source disk as load partitioned it in this

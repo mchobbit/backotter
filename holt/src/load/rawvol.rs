@@ -1153,6 +1153,108 @@ impl Builder<'_> {
         }
     }
 
+    /// The volumes of VG that assemble makes, where the dump has a device of
+    /// none of them (OUTS, the group's devices there): all were inactive when
+    /// it was made.  Each as `VG/LV`, and its node.  Without them nothing
+    /// says that assemble has a group to make: --through skipped the stage as
+    /// one with nothing to do (docs/design/mx.md, 2026-12-29).  A pool of no
+    /// thin LV has a node itself.  Not a thin snapshot, which the restore
+    /// stage makes.  None, and a warning, for a group that LVM can't make as
+    /// the dump has it.
+    pub(crate) fn unseen_volumes(
+        &mut self,
+        vg: &Value,
+        outs: &[(String, String)],
+    ) -> Vec<(String, String)> {
+        let name = s(vg, "name").unwrap_or_default();
+        // (Neither a group nor a name LVM doesn't take: `vg` refuses it.)
+        let Ok(thin) = self.thin(vg) else {
+            return Vec::new();
+        };
+        let snapshot = |lv: &str| {
+            let mut all = thin.pools.iter().flat_map(|p| &p.thins);
+            all.any(|l| l.name == lv && l.origin.is_some())
+        };
+        let seen = outs.iter().any(|(src, _)| {
+            let d = self.layout.device(src);
+            let lv = d.and_then(|d| d.at(&["dm", "lv"])?.as_str());
+            !lv.is_some_and(snapshot)
+        });
+        if seen {
+            return Vec::new();
+        }
+        let list = |v: &Value, k: &str| -> Vec<String> {
+            let all = v.get(k).and_then(Value::as_array).into_iter().flatten();
+            all.filter_map(|x| x.as_str().map(str::to_string)).collect()
+        };
+        let lvs = vg.get("logical_volumes").and_then(Value::as_array);
+        let mut names: Vec<String> = lvs
+            .into_iter()
+            .flatten()
+            .filter(|l| l.get("status").is_none() || list(l, "status").iter().any(|x| x == "VISIBLE"))
+            .filter_map(|l| s(l, "name"))
+            .filter(|l| !thin.dropped.contains(l))
+            .collect();
+        for p in &thin.pools {
+            let own = p.thins.iter().filter(|l| l.origin.is_none());
+            let before = names.len();
+            names.extend(own.map(|l| l.name.clone()));
+            if names.len() == before {
+                names.push(p.name.clone());
+            }
+        }
+        let safe = |n: &String| crate::sys::safe_lvm_name(n);
+        if names.is_empty() || !safe(&name) || !names.iter().all(safe) {
+            return Vec::new();
+        }
+        if let Some(why) = self.group_lvm_wont_make(vg, &name) {
+            self.notes.push(format!(
+                "WARNING: volume group {name}: load can't make it again: {why}. Its volumes ({}) don't come back, not even empty, and the restore ends with exit 1",
+                names.join(", ")
+            ));
+            return Vec::new();
+        }
+        names
+            .into_iter()
+            .map(|l| {
+                let node = format!("/dev/mapper/{}", mapper_name(&name, &l));
+                (format!("{name}/{l}"), node)
+            })
+            .collect()
+    }
+
+    /// Why assemble would fail on VG, NAME, no volume of which was active
+    /// when the dump was made: LVM couldn't have activated it there either.
+    fn group_lvm_wont_make(&self, vg: &Value, name: &str) -> Option<String> {
+        let status = vg.get("status").and_then(Value::as_array);
+        if status.is_some_and(|a| a.iter().any(|x| x.as_str() == Some("EXPORTED"))) {
+            return Some("it was exported (vgexport) when the dump was made, and LVM activates no volume of such a group; to have it in the next backup, run vgimport on the source, activate it, then dump and back up again".into());
+        }
+        let groups = self.layout.arr(&["storage", "lvm", "volume_groups"]);
+        let mut same = groups
+            .iter()
+            .filter(|g| s(g, "name").as_deref() == Some(name) && !self.in_raw_volumes(g));
+        if same.nth(1).is_some() {
+            return Some("the source has two groups of that name, and LVM can't have the volumes of both active; to have both in the next backup, rename one on the source (vgrename with its UUID), then dump and back up again".into());
+        }
+        let ext = vg.get("extent_size_bytes").and_then(Value::as_u64)?;
+        let pvs = vg.get("physical_volumes").and_then(Value::as_array)?;
+        pvs.iter().find_map(|p| {
+            let n = |k: &str| p.get(k).and_then(Value::as_u64);
+            let dev = s(p, "device")?;
+            let need = n("pe_count")?.checked_mul(ext)?.checked_add(n("pe_start_bytes")?)?;
+            let has = self.bytes_here(&dev, 0)?;
+            let h = crate::report::human;
+            (need > has).then(|| {
+                format!(
+                    "its physical volume on {dev} needs {}, and {dev} has {}; check the group on the source (vgck, pvs), then dump and back up again",
+                    h(need),
+                    h(has)
+                )
+            })
+        })
+    }
+
     /// The linear and striped LVs of VG that --accept-empty names, right
     /// after vgcfgrestore made them where the target disks hold something
     /// else's old bytes: what the partition stage does to a disk.

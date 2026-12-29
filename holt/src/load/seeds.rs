@@ -65,44 +65,10 @@ fn first(l: &Lost) -> &str {
 /// one yes is for all of it.  Its `why` and `way` are the first's whose files
 /// no backup has, or not all of them.
 fn question(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> Problem {
+    // autorewritten
     let text = match all {
-        [x] => {
-            let (id, on, numbers) = (&x.id, &x.on, &x.numbers);
-            let is = format!(
-                "btrfs {id} ({on}) is built on the seed device {said} (btrfs {seed}), which a restore doesn't make again"
-            );
-            match &x.lost {
-                None => format!(
-                    "{is}: all its files would go to {on} alone ({numbers}), {dev} would come back EMPTY, without its label, and what was changed or deleted since {dev} became a seed is on {dev} alone, which a restore onto the source's own disk erases; on the source, take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so"
-                ),
-                Some(l) => format!(
-                    "{is}; {}: {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it; on the source, {} and take the seed out (btrfs device remove, on the mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
-                    l.why,
-                    first(l)
-                ),
-            }
-        }
-        _ => {
-            let names: Vec<String> = all
-                .iter()
-                .map(|x| format!("btrfs {} ({})", x.id, x.on))
-                .collect();
-            let each: Vec<String> = all
-                .iter()
-                .map(|x| match &x.lost {
-                    None => format!(
-                        "{}: all its files would go to {} alone ({})",
-                        x.id, x.on, x.numbers
-                    ),
-                    Some(l) => format!("{}: {} (on the source, {})", x.id, l.why, first(l)),
-                })
-                .collect();
-            format!(
-                "{} are built on the seed device {said} (btrfs {seed}), which a restore doesn't make again; {}; {dev} would come back EMPTY, without its label, and a restore onto the source's own disk erases what is on it, also what was changed or deleted since it became a seed; on the source, take the seed out (btrfs device remove, on each mounted btrfs), then dump and back up again, or give --accept-empty {dev} to restore it so",
-                names.join(" and "),
-                each.join("; ")
-            )
-        }
+        [x] => about_one(dev, said, seed, x),
+        _ => about_several(dev, said, seed, all),
     };
     let ids: Vec<&str> = all.iter().map(|x| x.id.as_str()).collect();
     let p = Problem::new(ProblemCode::OnlyCopy, text)
@@ -113,6 +79,65 @@ fn question(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> Problem {
         Some(l) => p.with("why", l.lack).with("way", l.way.clone()),
         None => p,
     }
+}
+
+/// The question's text where X alone is built on the seed device.
+fn about_one(dev: &str, said: &str, seed: &str, x: &Sprout) -> String {
+    // autorewritten
+    let (id, on, numbers) = (&x.id, &x.on, &x.numbers);
+    let is = format!(
+        "btrfs {id} ({on}) is built on the seed device {said} (btrfs {seed}), \
+         which a restore doesn't make again"
+    );
+    match &x.lost {
+        None => format!(
+            "{is}: all its files would go to {on} alone ({numbers}), \
+             {dev} would come back EMPTY, without its label, \
+             and what was changed or deleted since {dev} became a seed is on {dev} alone, \
+             which a restore onto the source's own disk erases; \
+             on the source, take the seed out (btrfs device remove, on the mounted btrfs), \
+             then dump and back up again, or give --accept-empty {dev} to restore it so"
+        ),
+        Some(l) => format!(
+            "{is}; {why}: {dev} would come back EMPTY, without its label, \
+             and a restore onto the source's own disk erases what is on it; \
+             on the source, {first} \
+             and take the seed out (btrfs device remove, on the mounted btrfs), \
+             then dump and back up again, or give --accept-empty {dev} to restore it so",
+            why = l.why,
+            first = first(l)
+        ),
+    }
+}
+
+/// The question's text where ALL are built on the seed device.
+fn about_several(dev: &str, said: &str, seed: &str, all: &[Sprout]) -> String {
+    // autorewritten
+    let names: Vec<String> = all
+        .iter()
+        .map(|x| format!("btrfs {} ({})", x.id, x.on))
+        .collect();
+    let each: Vec<String> = all
+        .iter()
+        .map(|x| match &x.lost {
+            None => format!(
+                "{}: all its files would go to {} alone ({})",
+                x.id, x.on, x.numbers
+            ),
+            Some(l) => format!("{}: {} (on the source, {})", x.id, l.why, first(l)),
+        })
+        .collect();
+    format!(
+        "{names} are built on the seed device {said} (btrfs {seed}), \
+         which a restore doesn't make again; {each}; \
+         {dev} would come back EMPTY, without its label, \
+         and a restore onto the source's own disk erases what is on it, \
+         also what was changed or deleted since it became a seed; \
+         on the source, take the seed out (btrfs device remove, on each mounted btrfs), \
+         then dump and back up again, or give --accept-empty {dev} to restore it so",
+        names = names.join(" and "),
+        each = each.join("; ")
+    )
 }
 
 fn s(v: &Value, k: &str) -> Option<String> {

@@ -1127,8 +1127,93 @@ pub fn parse_btrfs_subvol_line(line: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::btrfs_sizes::Open;
+    use crate::btrfs_sizes::fake::{Fake, X};
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
+
+    /// The partition NAME with a btrfs UUID on it, whose superblock says
+    /// DETAILS too.
+    fn dev(name: &str, uuid: &str, details: &str) -> Dev {
+        // autorewritten
+        let Ok(Value::Obj(details)) = crate::json::parse(details) else {
+            panic!("{details}");
+        };
+        Dev {
+            b: crate::blockdev::BlockDev {
+                name: name.into(),
+                kind: Kind::Partition,
+                ..Default::default()
+            },
+            contents: vec![crate::probe::Content {
+                kind: "btrfs".into(),
+                usage: "filesystem",
+                uuid: Some(uuid.into()),
+                label: Some(format!("on {name}")),
+                version: None,
+                details: Obj(details),
+                extra: None,
+            }],
+            read_ok: true,
+            table: None,
+            boot_code: None,
+            partition_boot_code: None,
+            first_partition_lba: None,
+            fat_itself: false,
+            code_only: false,
+            beside: vec![],
+            hidden: None,
+        }
+    }
+
+    /// The mounts of LINES, each "ID PARENT FSROOT TARGET DEVICE SUBVOL" (with
+    /// a SUBVOL of `-`, a tmpfs).
+    fn mounts(lines: &[&str]) -> Vec<Mount> {
+        // autorewritten
+        let mount = |line: &&str| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let [id, parent, root, target, device, subvol] = words[..] else {
+                panic!("{line}");
+            };
+            let (devno, rest) = match subvol {
+                "-" => ("0:9", format!("tmpfs {device} rw")),
+                _ => ("0:30", format!("btrfs /dev/{device} rw,subvol={subvol}")),
+            };
+            format!("{id} {parent} {devno} {root} {target} rw - {rest}\n")
+        };
+        crate::mounts::parse_mountinfo(&lines.iter().map(mount).collect::<String>())
+    }
+
+    fn runner(answers: &[(&str, &str)]) -> FakeRunner {
+        let none = FakeRunner::default();
+        answers.iter().fold(none, |r, (cmd, out)| r.with(cmd, out))
+    }
+
+    fn sys(t: &Tree, answers: &[(&str, &str)]) -> Sys {
+        Sys::new(t.root(), Box::new(runner(answers)), true)
+    }
+
+    /// storage.btrfs of DEVS and the mounts of LINES, without sizes.
+    fn report(s: &Sys, devs: &[Dev], lines: &[&str]) -> Value {
+        let mounts = &mounts(lines);
+        btrfs_json(s, &Ctx { devs, mounts }, &BTreeMap::new(), &[], &[], false)
+    }
+
+    /// KEYS of V, on one line.
+    fn text(v: &Value, keys: &[&str]) -> String {
+        v.at(keys).map_or("no such key".into(), Value::compact)
+    }
+
+    fn names(devs: &[&Dev]) -> Vec<String> {
+        devs.iter().map(|d| d.b.name.clone()).collect()
+    }
+
+    const LIST: &str = "btrfs subvolume list -a -p -u -q /";
+    const LIST_RO: &str = "btrfs subvolume list -a -r /";
+    const DEFAULT: &str = "btrfs subvolume get-default /";
+    const QGROUPS: &str = "btrfs qgroup show -p -r -e --raw /";
+
+    // Properties and the top level.
 
     /// A `property get -t i` that fails leaves the compression "not read",
     /// unless the subvolume's place is gone (deleted since the list).  A
@@ -1136,6 +1221,7 @@ mod tests {
     /// "gone": not read.
     #[test]
     fn a_hung_look_is_not_read() {
+        // autorewritten
         let t = Tree::new("btrfs-props-hung");
         t.dir("/srv/sub");
         let unread = |s: &Sys, p: &str| btrfs_properties(s, p, Some(false), false).1;
@@ -1148,5 +1234,1306 @@ mod tests {
         // Not a place beside it.
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_hung("/sr");
         assert!(!unread(&s, "/srv/gone"));
+    }
+
+    /// The subvolume's own properties come first, or the flag that the list
+    /// gave in their place; of a key said twice the later value stays, at the
+    /// first one's place.  Only the compression can be "not read".
+    #[test]
+    fn properties_as_btrfs_prints_them() {
+        // autorewritten
+        const RO: &str = "btrfs property get -t s /sub";
+        const COMPRESSION: &str = "btrfs property get -t i /sub";
+        let t = Tree::new("btrfs-props");
+        t.dir("/sub");
+        let get = |answers: &[(&str, &str)], ro: Option<bool>| {
+            let r = runner(answers);
+            let calls = r.calls.clone();
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let (props, unread) = btrfs_properties(&s, "/sub", ro, false);
+            (props.build().compact(), unread, calls.take().len())
+        };
+        let both = [
+            (RO, " a=1 \nno property\nro=false\n"),
+            (COMPRESSION, "compression=zstd=9\na=2\n"),
+        ];
+        let said = r#"{"a":"2","ro":"false","compression":"zstd=9"}"#;
+        assert_eq!(get(&both, None), (said.into(), false, 2));
+        let said = r#"{"ro":"true","compression":"zstd=9","a":"2"}"#;
+        assert_eq!(get(&both, Some(true)), (said.into(), false, 1));
+        let said = r#"{"compression":"zstd=9","a":"2"}"#;
+        assert_eq!(get(&both[1..], None), (said.into(), false, 2));
+        assert_eq!(get(&[], Some(false)), (r#"{"ro":"false"}"#.into(), true, 1));
+    }
+
+    /// What isn't known of a top level is null, and said; its size is asked
+    /// for only where the btrfs has compressed with zstd.
+    #[test]
+    fn top_level_records() {
+        // autorewritten
+        const RO: &str = "btrfs property get -t s /top";
+        const COMPRESSION: &str = "btrfs property get -t i /top";
+        const SIZE: &str = "du -sxb /top";
+        let t = Tree::new("btrfs-top");
+        t.dir("/top");
+        let read = |answers: &[(&str, &str)], features: Option<&str>| {
+            let s = sys(&t, answers);
+            let features = features.map(|f| vec!["raid56".to_string(), f.to_string()]);
+            let v = top_level_json(&s, "/top", features.as_deref());
+            (v.compact(), s.warnings())
+        };
+        let all = [(RO, "ro=true\n"), (COMPRESSION, ""), (SIZE, "4096\t/top\n")];
+        let known = |bytes: &str| {
+            format!(
+                r#"{{"readonly":true,"properties":{{"ro":"true"}},"uncompressed_bytes":{bytes}}}"#
+            )
+        };
+        let zstd = Some("compress_zstd");
+        assert_eq!(read(&all, zstd), (known("4096"), vec![]));
+        assert_eq!(read(&all, Some("compress_lzo")), (known("null"), vec![]));
+        assert_eq!(read(&all, None), (known("null"), vec![]));
+        // Anything but "true" is no.
+        let (v, warnings) = read(&[(RO, "ro=1\n"), (COMPRESSION, "")], None);
+        assert_eq!(
+            v,
+            r#"{"readonly":false,"properties":{"ro":"1"},"uncompressed_bytes":null}"#
+        );
+        assert_eq!(warnings, Vec::<String>::new());
+
+        let (v, warnings) = read(&[(SIZE, "du: no\n")], zstd);
+        assert_eq!(
+            v,
+            r#"{"readonly":null,"properties":{},"uncompressed_bytes":null,"compression_unread":true}"#
+        );
+        assert_eq!(
+            warnings,
+            [
+                "btrfs at /top: `btrfs property get` failed: whether its top level is read-only isn't recorded",
+                "btrfs at /top: `du -sxb` failed: what its files take uncompressed isn't recorded, so bko-holt load can't check that they fit",
+                "btrfs at /top: `btrfs property get` failed: its top level's compression property isn't recorded",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_first_five_names() {
+        let of = |n: usize| some_of(&["a", "b", "c", "d", "e", "f", "g"].map(String::from)[..n]);
+        assert_eq!(of(0), "");
+        assert_eq!(of(1), "a");
+        assert_eq!(of(5), "a, b, c, d, e");
+        assert_eq!(of(6), "a, b, c, d, e and 1 more");
+        assert_eq!(of(7), "a, b, c, d, e and 2 more");
+    }
+
+    /// A profile is a directory; the files beside it are figures.
+    #[test]
+    fn allocation_profiles() {
+        // autorewritten
+        let t = Tree::new("btrfs-allocation");
+        t.dir("/sys/fs/btrfs/u1/allocation/data/single")
+            .dir("/sys/fs/btrfs/u1/allocation/metadata/dup")
+            .dir("/sys/fs/btrfs/u1/allocation/metadata/raid1")
+            .file("/sys/fs/btrfs/u1/allocation/metadata/bytes_used", "7\n");
+        let s = sys(&t, &[]);
+        let of = |uuid: &str| btrfs_allocation(&s, uuid).map(|v| v.compact());
+        assert_eq!(
+            of("u1").as_deref(),
+            Some(r#"{"data":["single"],"metadata":["dup","raid1"],"system":[]}"#)
+        );
+        assert_eq!(of("u2"), None);
+    }
+
+    /// Files of a hidden top level's own are those beside the subvolumes and
+    /// the directories that lead to one.
+    #[test]
+    fn a_hidden_top_levels_own_files() {
+        // autorewritten
+        const AT: &str = "/run/bko-holt/btrfs-u1";
+        const MOUNT: &str =
+            "mount -t btrfs -o ro,noexec,nodev,nosuid,subvolid=5 /dev/sda1 /run/bko-holt/btrfs-u1";
+        const UMOUNT: &str = "umount /run/bko-holt/btrfs-u1";
+        let paths = ["@", "<FS_TREE>/<FS_TREE>/snaps/old/1"].map(|p| Obj::new().set("path", p));
+        let listed = Value::from(paths.to_vec());
+        let own = |files: &[&str], listed: &Value| {
+            let t = Tree::new("btrfs-own-files");
+            t.dir(&format!("{AT}/@/etc"))
+                .dir(&format!("{AT}/snaps/old/1/etc"));
+            for f in files {
+                t.file(&format!("{AT}/{f}"), "");
+            }
+            let s = sys(&t, &[(MOUNT, ""), (UMOUNT, "")]);
+            let top = hidden_top_level(&s, "u1", "sda1", "/top", listed, None).unwrap();
+            let (last, own) = top.as_object().unwrap().last().unwrap();
+            assert_eq!(last, "own_files");
+            own.as_bool().unwrap()
+        };
+        assert!(!own(&[], &listed));
+        assert!(!own(&["@/file", "snaps/old/1/file"], &listed));
+        for file in ["file", "@2/file", "snaps/file", "snaps/old/10/file"] {
+            assert!(own(&[file], &listed), "{file}");
+        }
+        // Where the list failed, any name may be a file's.
+        assert!(own(&[], &Value::Null));
+
+        let t = Tree::new("btrfs-own-files");
+        let s = sys(&t, &[]);
+        assert!(hidden_top_level(&s, "u1", "sda1", "/top", &listed, None).is_none());
+        assert_eq!(
+            s.warnings(),
+            [
+                "btrfs u1: a read-only mount of its top level, which another mount hides at /top, failed at /run/bko-holt/btrfs-u1: files that it has outside its subvolumes would be in no backup"
+            ]
+        );
+    }
+
+    // Devices, seeds and copies.
+
+    /// A seed is a seeding device of another btrfs that sysfs lists with this
+    /// one's.
+    #[test]
+    fn seeds_and_their_warnings() {
+        // autorewritten
+        let t = Tree::new("btrfs-seeds");
+        for d in ["sda1", "sdb1", "sdc1", "sdd1", "sdz1"] {
+            t.file(&format!("/sys/fs/btrfs/u1/devices/{d}"), "");
+        }
+        t.file("/sys/fs/btrfs/u2/devices/sdd1", "");
+        let seeding = r#"{"seeding": true}"#;
+        let devs = [
+            dev("sda1", "u1", seeding),
+            dev("sdb1", "s2", seeding),
+            dev("sdc1", "s1", seeding),
+            dev("sdd1", "u2", "{}"),
+        ];
+        let warnings = |lines: &[&str], dm: &str, source: &str| {
+            let mounts = mounts(lines);
+            let ctx = Ctx {
+                devs: &devs,
+                mounts: &mounts,
+            };
+            let s = sys(&t, &[]);
+            let built = built_on_seeds(&s, &ctx);
+            assert_eq!(built.keys().collect::<Vec<_>>(), ["u1"]);
+            let seeds = built["u1"].iter();
+            let seeds: Vec<_> = seeds.map(|s| (&s.uuid[..], &s.device[..])).collect();
+            assert_eq!(seeds, [("s2", "sdb1"), ("s1", "sdc1")]);
+            let source = BackupSource {
+                path: "/".into(),
+                from: None,
+                device: Some(source.into()),
+                fstype: "btrfs".into(),
+                source: String::new(),
+                subvol: None,
+                mount: None,
+                note: None,
+            };
+            let dm = crate::json::parse(dm).unwrap();
+            warn_seeds(&s, &ctx, &built, &[dm], &[source]);
+            s.warnings()
+        };
+        let line = |at: &str, seed: &str, has: &str, first: &str, dev: &str, on: &str| {
+            format!(
+                "btrfs u1, mounted at {at}, is built on the seed device {seed}: {has}a restore doesn't make that again, and stops before it wipes anything; to avoid that, {first}take the seed out (btrfs device remove /dev/{dev} {on}) and back up again"
+            )
+        };
+        let has = "a backup has its files, but ";
+        let (one, two) = ("sdb1 (btrfs s2)", "sdc1 (btrfs s1)");
+        let root = "21 1 /@ / sda1 /@";
+        let data = "22 21 /@data /data sda1 /@data";
+        let over = "23 22 / /data none -";
+        // Its own device or a seed is a source; one of the two is a raw volume.
+        for source in ["sda1", "sdc1"] {
+            assert_eq!(
+                warnings(&[root], r#"{"name": "sdb1", "raw_volume": null}"#, source),
+                [
+                    line("/", one, has, "", "sdb1", "/"),
+                    line("/", two, has, "", "sdc1", "/")
+                ]
+            );
+        }
+        let raw = r#"{"name": "sdb1", "raw_volume": {}}"#;
+        assert_eq!(
+            warnings(&[root], raw, "sdd1"),
+            [line("/", two, "", "", "sdc1", "/")]
+        );
+        // One of its mounts is hidden, or all are.
+        let first_hidden = [data, over, root];
+        assert_eq!(
+            warnings(&first_hidden, raw, "sda1"),
+            [line("/data", two, "", "", "sdc1", "/")]
+        );
+        let unmount = "unmount what hides it and ";
+        assert_eq!(
+            warnings(&first_hidden[..2], raw, "sda1"),
+            [line("/data", two, "", unmount, "sdc1", "/data")]
+        );
+        assert_eq!(
+            warnings(&[], raw, "sda1"),
+            [line("MOUNTPOINT", two, has, "", "sdc1", "MOUNTPOINT")]
+        );
+    }
+
+    /// What isn't a whole btrfs by itself: one of several devices, and what
+    /// something is over, or over its disk.
+    #[test]
+    fn a_btrfs_alone_on_its_device() {
+        // autorewritten
+        let is_alone = |change: &dyn Fn(&mut Dev, &mut Dev)| {
+            let mut disk = dev("sda", "u0", "{}");
+            let mut d = dev("sda1", "u1", r#"{"num_devices": 1}"#);
+            d.b.parent = Some("sda".into());
+            change(&mut d, &mut disk);
+            let devs = [disk, d];
+            let ctx = Ctx {
+                devs: &devs,
+                mounts: &[],
+            };
+            alone(&ctx, &devs[1])
+        };
+        let over = || vec!["dm-0".to_string()];
+        assert!(is_alone(&|_, _| ()));
+        assert!(is_alone(&|d, _| d.b.kind = Kind::Disk));
+        assert!(is_alone(&|d, disk| {
+            // A disk that the dump doesn't know.
+            d.b.parent = Some("sdb".into());
+            disk.b.holders = over();
+        }));
+        assert!(!is_alone(&|_, disk| disk.b.holders = over()));
+        assert!(!is_alone(&|d, _| d.b.holders = over()));
+        assert!(!is_alone(&|d, _| d.b.kind = Kind::Dm));
+        assert!(!is_alone(&|d, _| d.read_ok = false));
+        assert!(!is_alone(&|d, _| d.contents.clear()));
+        assert!(!is_alone(&|d, _| d.contents[0].details = Obj::new()));
+        assert!(!is_alone(&|d, _| d.contents[0]
+            .details
+            .put("num_devices", 2u64)));
+    }
+
+    /// A copy is a device that sysfs doesn't list, with a listed one's devid.
+    #[test]
+    fn copies_of_a_btrfs_device() {
+        // autorewritten
+        let t = Tree::new("btrfs-copies");
+        t.dir("/sys/fs/btrfs/u2/devices");
+        for d in ["sdb", "sdd"] {
+            // As sysfs has them, links; what they name doesn't matter.
+            t.symlink(&format!("/sys/fs/btrfs/u1/devices/{d}"), "../gone");
+        }
+        let apart = |uuid: &str, change: &dyn Fn(&mut [Dev; 4]), lines: &[&str]| {
+            let of = |name, devid| {
+                let details = format!(r#"{{"num_devices": 2, "device": {{"devid": {devid}}}}}"#);
+                dev(name, uuid, &details)
+            };
+            let mut devs = [of("sda", 1), of("sdb", 1), of("sdc", 2), of("sdd", 2)];
+            change(&mut devs);
+            let mounts = mounts(lines);
+            let ctx = Ctx {
+                devs: &devs,
+                mounts: &mounts,
+            };
+            let of_it: Vec<&Dev> = devs.iter().collect();
+            let found = copies_apart(&sys(&t, &[]), &ctx, uuid, &of_it);
+            found.map(|(its, copies)| (names(&its).join(" "), names(&copies).join(" ")))
+        };
+        let are = |its: &str, copies: &str| Some((its.to_string(), copies.to_string()));
+        let over = || vec!["dm-0".to_string()];
+        let devid = |d: &mut Dev, id: u64| {
+            let device = Obj::new().set("devid", id);
+            d.contents[0].details.put("device", device);
+        };
+        assert_eq!(apart("u1", &|_| (), &[]), are("sdb sdd", "sda sdc"));
+        // Not a copy: held, mounted by its name, or with a devid of its own.
+        assert_eq!(
+            apart("u1", &|d| d[0].b.holders = over(), &[]),
+            are("sda sdb sdd", "sdc")
+        );
+        assert_eq!(
+            apart("u1", &|_| (), &["21 1 / / sda /"]),
+            are("sda sdb sdd", "sdc")
+        );
+        assert_eq!(
+            apart("u1", &|d| devid(&mut d[2], 3), &[]),
+            are("sdb sdc sdd", "sda")
+        );
+        let both_own = |d: &mut [Dev; 4]| {
+            devid(&mut d[0], 3);
+            devid(&mut d[2], 4);
+        };
+        assert_eq!(apart("u1", &both_own, &[]), None);
+        // sysfs lists none of them, or doesn't have the btrfs.
+        assert_eq!(apart("u2", &|_| (), &[]), None);
+        assert_eq!(apart("u3", &|_| (), &[]), None);
+    }
+
+    /// By the layer after the two UUIDs in its dm UUID, or its holders'.
+    #[test]
+    fn a_thin_pools_own_devices() {
+        // autorewritten
+        let (vg, lv) = ("a".repeat(32), "b".repeat(32));
+        let own = |uuids: &[&str]| {
+            // Each holds the one before it.
+            let of = |(i, uuid): (usize, &&str)| {
+                let mut d = dev(&format!("dm-{i}"), "u1", "{}");
+                d.b.dm_uuid = Some((*uuid).to_string());
+                d.b.holders = (i > 0)
+                    .then(|| format!("dm-{}", i - 1))
+                    .into_iter()
+                    .collect();
+                d
+            };
+            let devs: Vec<Dev> = uuids.iter().enumerate().map(of).collect();
+            let ctx = Ctx {
+                devs: &devs,
+                mounts: &[],
+            };
+            thin_pool_own(&ctx, &devs[devs.len() - 1])
+        };
+        let plain = format!("LVM-{vg}{lv}");
+        let data = format!("{plain}-tdata");
+        assert!(own(&[&data]));
+        assert!(!own(&[&plain]));
+        assert!(!own(&[&format!("{plain}-real")]));
+        assert!(!own(&[&data[4..]]));
+        assert!(own(&[&data, &plain]));
+        assert!(!own(&[&data, &format!("LVM-{lv}{lv}")]));
+        // A UUID that ends inside a character is none.
+        let odd = format!("LVM-{}é", "a".repeat(31));
+        assert!(!own(&[&odd]));
+        assert!(!own(&[&data, &odd]));
+    }
+
+    // The report.
+
+    /// All that is recorded of a mounted btrfs, its keys and the commands in
+    /// their order.
+    #[test]
+    fn a_mounted_btrfs() {
+        // autorewritten
+        let t = Tree::new("btrfs-whole");
+        t.dir("/srv")
+            .dir("/sys/fs/btrfs/u1/allocation/data/single")
+            .file("/sys/fs/btrfs/u1/features/raid56", "1")
+            .dir("/sys/fs/btrfs/u1/qgroups");
+        let r = runner(&[
+            (
+                LIST,
+                "ID 256 gen 9 top level 5 path @\nID 257 gen 8 top level 5 path @srv\nID 258 gen 7 top level 5 path old\n",
+            ),
+            (LIST_RO, "ID 257 gen 8 top level 5 path @srv\n"),
+            ("btrfs property get -t i /", "compression=zstd\n"),
+            ("btrfs property get -t i /srv", ""),
+            (DEFAULT, " ID 5 (FS_TREE)\n"),
+            (QGROUPS, "--\n0/5 1 2 none 4 1/0\n"),
+        ]);
+        let calls = r.calls.clone();
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let devs = [dev("sda1", "u1", "{}")];
+        // The last shows a directory in @: no subvolume's own mount.
+        let mounts = mounts(&[
+            "21 1 /@ / sda1 /@",
+            "22 21 /@srv /srv sda1 /@srv",
+            "23 21 /@srv /home sda1 /@srv",
+            "24 21 /@/x /etc sda1 /@",
+        ]);
+        let ctx = Ctx {
+            devs: &devs,
+            mounts: &mounts,
+        };
+        let seed = Seed {
+            uuid: "s1".into(),
+            device: "sdb1".into(),
+        };
+        let built = BTreeMap::from([("u1".to_string(), vec![seed])]);
+        // (With the sizes, had anything measured them.)
+        let v = btrfs_json(&s, &ctx, &built, &[], &[], true);
+        let expected = [
+            r#"[{"uuid":"u1","label":"on sda1","devices":["sda1"],"#,
+            r#""seeds":[{"uuid":"s1","device":"sdb1"}],"mounted":true,"features":["raid56"],"#,
+            r#""allocation_profiles":{"data":["single"],"metadata":[],"system":[]},"#,
+            r#""mounted_subvolumes":[{"target":"/","subvol":"/@"},"#,
+            r#"{"target":"/home","subvol":"/@srv"},{"target":"/srv","subvol":"/@srv"}],"#,
+            r#""subvolumes":[{"id":256,"gen":9,"top_level":5,"path":"@","#,
+            r#""readonly":false,"properties":{"ro":"false","compression":"zstd"}},"#,
+            r#"{"id":257,"gen":8,"top_level":5,"path":"@srv","#,
+            r#""readonly":true,"properties":{"ro":"true"}},"#,
+            r#"{"id":258,"gen":7,"top_level":5,"path":"old","#,
+            r#""readonly":false,"properties":null}],"#,
+            r#""default_subvolume":{"id":5},"top_level":null,"quota_enabled":true,"#,
+            r#""qgroups":[{"qgroupid":"0/5","referenced":1,"exclusive":2,"#,
+            r#""max_referenced":null,"max_exclusive":4,"parents":["1/0"],"path":null}]}]"#,
+        ];
+        assert_eq!(v.compact(), expected.concat());
+        assert_eq!(s.warnings(), Vec::<String>::new());
+        assert_eq!(
+            calls.take(),
+            [
+                LIST,
+                LIST_RO,
+                "btrfs property get -t i /",
+                "btrfs property get -t i /srv",
+                DEFAULT,
+                QGROUPS
+            ]
+        );
+    }
+
+    /// Of one that isn't mounted: what was read of it earlier, and no warning.
+    #[test]
+    fn an_unmounted_btrfs() {
+        // autorewritten
+        let t = Tree::new("btrfs-unmounted");
+        let s = sys(&t, &[]);
+        let mut other = dev("sdc1", "u0", "{}");
+        other.contents[0].kind = "ext4".into();
+        let mut pools_own = dev("dm-0", "u1", "{}");
+        pools_own.b.dm_uuid = Some(format!("LVM-{}-tdata", "a".repeat(64)));
+        let devs = [
+            dev("sda1", "u1", "{}"),
+            dev("sdb1", "u1", "{}"),
+            // Neither is a btrfs's device.
+            other,
+            pools_own,
+        ];
+        let ctx = Ctx {
+            devs: &devs,
+            mounts: &[],
+        };
+        let known = |uuid: &str, value: &str| Record {
+            uuid: uuid.into(),
+            dev: "sdz1".into(),
+            value: value.into(),
+        };
+        let profiles = [known("u2", "no"), known("u1", "profiles")];
+        let tops = [known("u1", "top"), known("u1", "later")];
+        let v = btrfs_json(&s, &ctx, &BTreeMap::new(), &profiles, &tops, true);
+        let expected = [
+            r#"[{"uuid":"u1","label":"on sda1","devices":["sda1","sdb1"],"mounted":false,"#,
+            r#""features":null,"allocation_profiles":"profiles","mounted_subvolumes":[],"#,
+            r#""subvolumes":null,"default_subvolume":null,"top_level":"top","#,
+            r#""quota_enabled":null,"qgroups":null}]"#,
+        ];
+        assert_eq!(v.compact(), expected.concat());
+        assert_eq!(s.warnings(), Vec::<String>::new());
+    }
+
+    /// Two whole btrfs with one UUID, and a btrfs beside a copy of its device,
+    /// are entries of their own, each with its own records: sysfs's are of the
+    /// one that it lists.
+    #[test]
+    fn two_entries_with_one_uuid() {
+        // autorewritten
+        let t = Tree::new("btrfs-twins");
+        t.dir("/sys/fs/btrfs/u1/qgroups")
+            .file("/sys/fs/btrfs/u1/devices/sdb1", "")
+            .file("/sys/fs/btrfs/u1/devices/sdd1", "");
+        let known = |dev: &str| Record {
+            uuid: "u1".into(),
+            dev: dev.into(),
+            value: dev.into(),
+        };
+        let known = [known("sdc1"), known("sda1")];
+        let entries = |devs: &[Dev], lines: &[&str]| {
+            let s = sys(&t, &[]);
+            let mounts = &mounts(lines);
+            let v = btrfs_json(
+                &s,
+                &Ctx { devs, mounts },
+                &BTreeMap::new(),
+                &known,
+                &known,
+                false,
+            );
+            let one = |e: &Value| {
+                let keys = [
+                    "devices",
+                    "allocation_profiles",
+                    "top_level",
+                    "features",
+                    "qgroups",
+                ];
+                keys.map(|k| text(e, &[k])).join(" ")
+            };
+            v.as_array().unwrap().iter().map(one).collect::<Vec<_>>()
+        };
+        let of_sysfs = r#"{"data":[],"metadata":[],"system":[]}"#;
+        let whole = r#"{"num_devices": 1}"#;
+        let twins = ["sda1", "sdb1", "sdc1"].map(|n| dev(n, "u1", whole));
+        let failed = r#"{"error":"btrfs qgroup show failed"}"#;
+        // A mounted one comes first.
+        assert_eq!(
+            entries(&twins, &["21 1 /@ / sdb1 /@"]),
+            [
+                format!(r#"["sdb1"] {of_sysfs} null [] {failed}"#),
+                r#"["sda1"] "sda1" "sda1" null null"#.into(),
+                r#"["sdc1"] "sdc1" "sdc1" null null"#.into(),
+            ]
+        );
+        // The quotas are those of the one that sysfs lists.
+        for lines in [
+            &["21 1 /@ /a sda1 /@"][..],
+            &["21 1 /@ /a sda1 /@", "22 21 / /a none -"],
+        ] {
+            let first = &entries(&twins, lines)[0];
+            assert_eq!(first, r#"["sda1"] "sda1" "sda1" null null"#);
+        }
+        let of_two = |name: &str, devid: u64| {
+            let details = format!(r#"{{"num_devices": 2, "device": {{"devid": {devid}}}}}"#);
+            dev(name, "u1", &details)
+        };
+        let copied = [of_two("sda1", 1), of_two("sdb1", 1), of_two("sdd1", 2)];
+        assert_eq!(
+            entries(&copied, &[]),
+            [
+                format!(r#"["sdb1","sdd1"] {of_sysfs} null [] null"#),
+                r#"["sda1"] "sda1" "sda1" null null"#.into(),
+            ]
+        );
+    }
+
+    /// Without the list of the read-only ones each one's own property says it.
+    /// What can't be said is named: by the path, or the ID of a line without
+    /// one (0 where that is no number).
+    #[test]
+    fn subvolumes_that_cant_be_read() {
+        // autorewritten
+        let t = Tree::new("btrfs-unread");
+        t.dir("/a").dir("/b");
+        let s = sys(
+            &t,
+            &[
+                (
+                    LIST,
+                    "ID 256 path @/a\nID 257 path @/b\nID 258\nID x path @/gone\nID none\nnoise\n",
+                ),
+                ("btrfs property get -t s /a", "ro=true\n"),
+                ("btrfs property get -t i /b", "compression=no\n"),
+                (DEFAULT, "ID 5"),
+            ],
+        );
+        let v = report(&s, &[dev("sda1", "u1", "{}")], &["21 1 /@ / sda1 /@"]);
+        let expected = [
+            r#"[{"id":256,"path":"@/a","readonly":true,"properties":{"ro":"true"},"compression_unread":true},"#,
+            r#"{"id":257,"path":"@/b","readonly":null,"properties":{"compression":"no"}},"#,
+            r#"{"id":258,"readonly":null,"properties":null},"#,
+            r#"{"id":"x","path":"@/gone","readonly":null,"properties":{}},"#,
+            r#"{"id":"none","readonly":null,"properties":null}]"#,
+        ];
+        assert_eq!(text(&v, &["0", "subvolumes"]), expected.concat());
+        assert_eq!(
+            s.warnings(),
+            [
+                "btrfs u1: `btrfs subvolume list -r` and `btrfs property get` failed: whether @/b, ID 258, @/gone, ID 0 is read-only isn't recorded",
+                "btrfs u1: `btrfs property get` failed: the compression property of @/a isn't recorded",
+            ]
+        );
+    }
+
+    /// Load refuses a default that isn't in the list, so not the top level.
+    #[test]
+    fn commands_that_fail() {
+        // autorewritten
+        let t = Tree::new("btrfs-failed");
+        t.dir("/sys/fs/btrfs/u1/qgroups");
+        let default = |said: Option<&str>| {
+            let answers: Vec<_> = said.iter().map(|out| (DEFAULT, *out)).collect();
+            let s = sys(&t, &answers);
+            let v = report(&s, &[dev("sda1", "u1", "{}")], &["21 1 /@ / sda1 /@"]);
+            assert_eq!(text(&v, &["0", "subvolumes"]), "null");
+            assert_eq!(
+                text(&v, &["0", "qgroups"]),
+                r#"{"error":"btrfs qgroup show failed"}"#
+            );
+            let refused = s.restore_refused().map(Value::from);
+            let refused = refused.map(|all| text(&all, &["0", "text"]));
+            (text(&v, &["0", "default_subvolume"]), s.warnings(), refused)
+        };
+        let unlisted = "btrfs u1: `btrfs subvolume list /` failed or btrfs isn't installed: its subvolumes aren't listed";
+        let no_quotas = "btrfs u1: `btrfs qgroup show /` failed: its quota groups and limits aren't recorded, and a restore turns quotas on without them";
+        for (said, recorded) in [
+            ("ID 5 (FS_TREE)\n", r#"{"id":5}"#),
+            (" what?\n", r#""what?""#),
+            ("", r#""""#),
+        ] {
+            let warnings = vec![unlisted.to_string(), no_quotas.to_string()];
+            assert_eq!(default(Some(said)), (recorded.into(), warnings, None));
+        }
+        let (recorded, warnings, refused) = default(None);
+        assert_eq!((&recorded[..], refused), ("null", None));
+        let no_default = "btrfs u1: `btrfs subvolume get-default /` failed: its default subvolume isn't recorded";
+        assert_eq!(warnings, [no_default, unlisted, no_quotas]);
+
+        let (recorded, warnings, refused) = default(Some("ID 256 gen 7 top level 5 path @\n"));
+        assert_eq!(recorded, r#"{"id":256,"gen":7,"top_level":5,"path":"@"}"#);
+        let lost = format!(
+            "{unlisted}, its default (ID 256) among them: bko-holt load refuses this layout; dump and back up again once that command works"
+        );
+        assert_eq!(refused, Some(Value::from(&lost).compact()));
+        assert_eq!(warnings, [&lost, no_quotas]);
+    }
+
+    /// Where a btrfs is asked: the first mount that is a directory and what's
+    /// there; none that is hidden, or once gave no answer.
+    #[test]
+    fn the_mount_that_is_asked() {
+        // autorewritten
+        let t = Tree::new("btrfs-asked");
+        t.file("/file", "").dir("/a").dir("/b").dir("/hung/c");
+        let asked = |lines: &[&str]| {
+            let r = runner(&[]);
+            let calls = r.calls.clone();
+            let s = Sys::new(t.root(), Box::new(r), true).with_hung("/hung");
+            report(&s, &[dev("sda1", "u1", "{}")], lines);
+            let calls = calls.take();
+            let list = "btrfs subvolume list -a -p -u -q ";
+            let at = calls.iter().find_map(|c| c.strip_prefix(list));
+            // Nor is a property asked for there.
+            assert!(!calls.iter().any(|c| c.contains("/hung")), "{calls:?}");
+            at.map(str::to_string)
+        };
+        let (a, b) = ("31 1 /@ /a sda1 /@", "32 1 /@b /b sda1 /@b");
+        let file = "33 1 /@f /file sda1 /@f";
+        let hung = "34 1 / /hung/c sda1 /";
+        let dir_of_b = "35 1 /@b/x /b sda1 /@b";
+        assert_eq!(asked(&[a, b]).as_deref(), Some("/a"));
+        assert_eq!(asked(&[file, hung, b, a]).as_deref(), Some("/b"));
+        // Hidden; and a directory of a subvolume, which will do at last.
+        let over_a = "36 31 / /a none -";
+        assert_eq!(asked(&[a, over_a, b]).as_deref(), Some("/b"));
+        assert_eq!(asked(&[dir_of_b, a]).as_deref(), Some("/a"));
+        assert_eq!(asked(&[dir_of_b, file]).as_deref(), Some("/b"));
+        assert_eq!(asked(&[dir_of_b]).as_deref(), Some("/b"));
+        // None is a directory: the first, if that answered.
+        assert_eq!(asked(&[file]).as_deref(), Some("/file"));
+        assert_eq!(asked(&[file, hung]).as_deref(), Some("/file"));
+        assert_eq!(asked(&[hung, file]), None);
+        assert_eq!(asked(&[hung]), None);
+        assert_eq!(asked(&[a, over_a]), None);
+        // Another btrfs's device, or no btrfs.
+        assert_eq!(asked(&["31 1 /@ /a sdb1 /@"]), None);
+        assert_eq!(asked(&["31 1 / /a /dev/sda1 -"]), None);
+    }
+
+    /// With no mount of a subvolume's own root, those there are.
+    #[test]
+    fn mounts_of_directories() {
+        // autorewritten
+        let t = Tree::new("btrfs-directories");
+        let mounted = |lines: &[&str]| {
+            let v = report(&sys(&t, &[]), &[dev("sda1", "u1", "{}")], lines);
+            text(&v, &["0", "mounted_subvolumes"])
+        };
+        let (root, dir) = ("31 1 /@ / sda1 /@", "32 31 /@b/x /b sda1 /@b");
+        let of_root = r#"[{"target":"/","subvol":"/@"}]"#;
+        let of_dir = r#"[{"target":"/b","subvol":"/@b"}]"#;
+        assert_eq!(mounted(&[dir, root]), of_root);
+        assert_eq!(mounted(&[dir]), of_dir);
+    }
+
+    /// What is asked once may take long; one property for each subvolume must
+    /// not.
+    #[test]
+    fn queries_that_may_take_long() {
+        // autorewritten
+        #[derive(Default)]
+        struct Limits(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+        impl crate::sys::Runner for Limits {
+            fn run(&self, _: &str, args: &[&str]) -> Option<String> {
+                self.0
+                    .borrow_mut()
+                    .push(format!("soon: {}", args.join(" ")));
+                None
+            }
+            fn run_slow(&self, _: &str, args: &[&str]) -> Result<String, String> {
+                let args = args.join(" ");
+                let listed = args.starts_with("subvolume list -a -p");
+                self.0.borrow_mut().push(args);
+                listed
+                    .then(|| "ID 256 path @".into())
+                    .ok_or("failed".into())
+            }
+        }
+        let t = Tree::new("btrfs-limits");
+        t.dir("/top")
+            .dir("/sys/fs/btrfs/u1/qgroups")
+            .file("/sys/fs/btrfs/u1/features/compress_zstd", "1");
+        let limits = Limits::default();
+        let calls = limits.0.clone();
+        let s = Sys::new(t.root(), Box::new(limits), true);
+        let lines = ["21 1 / /top sda1 /", "22 1 /@ / sda1 /@"];
+        report(&s, &[dev("sda1", "u1", "{}")], &lines);
+        assert_eq!(
+            calls.take(),
+            [
+                "property get -t s /top",
+                "property get -t i /top",
+                "-sxb /top",
+                "subvolume list -a -p -u -q /top",
+                "subvolume list -a -r /top",
+                "soon: property get -t s /top/@",
+                "soon: property get -t i /top/@",
+                "subvolume get-default /top",
+                "qgroup show -p -r -e --raw /top",
+            ]
+        );
+    }
+
+    /// One that no mount reaches: why, and what isn't recorded.
+    #[test]
+    fn a_btrfs_out_of_reach() {
+        // autorewritten
+        let lost = |quotas: bool, lines: &[&str]| {
+            let t = Tree::new("btrfs-lost");
+            t.dir("/sys/fs/btrfs/u1");
+            if quotas {
+                t.dir("/sys/fs/btrfs/u1/qgroups");
+            }
+            let s = sys(&t, &[]).with_hung("/hung");
+            let v = report(&s, &[dev("sda1", "u1", "{}")], lines);
+            assert_eq!(text(&v, &["0", "mounted"]), "true");
+            assert_eq!(text(&v, &["0", "quota_enabled"]), quotas.to_string());
+            (text(&v, &["0", "qgroups"]), s.warnings().concat())
+        };
+        let hidden = ["21 1 /@ /a sda1 /@", "22 21 / /a none -"];
+        let both = [hidden[0], hidden[1], "23 1 /@b /hung/b sda1 /@b"];
+        let covers = |lost: &str| {
+            format!(
+                "btrfs u1: another mount covers it at /a: {lost} aren't recorded; unmount what covers it and dump again"
+            )
+        };
+        let two = "its subvolumes and its default subvolume";
+        let all = "its subvolumes, its default subvolume, its quota groups and limits";
+        let error = r#"{"error":"no mount reaches it"}"#;
+        assert_eq!(lost(false, &hidden), ("null".into(), covers(two)));
+        assert_eq!(lost(true, &hidden), (error.into(), covers(all)));
+        let no_answer = format!(
+            "btrfs u1: no answer at /hung/b within the time limit (a hung NFS or FUSE mount above it?): {two} aren't recorded; dump again once it answers"
+        );
+        assert_eq!(lost(false, &both), ("null".into(), no_answer));
+    }
+
+    /// A hidden top level is read through a mount of dump's own, by root; else
+    /// what was known of it stays.
+    #[test]
+    fn a_hidden_top_level_in_the_report() {
+        // autorewritten
+        const MOUNT: &str =
+            "mount -t btrfs -o ro,noexec,nodev,nosuid,subvolid=5 /dev/sda1 /run/bko-holt/btrfs-u1";
+        let t = Tree::new("btrfs-hidden-top");
+        t.file("/run/bko-holt/btrfs-u1/file", "").dir("/top");
+        let mounts = mounts(&[
+            "21 1 /@ / sda1 /@",
+            "22 21 / /top sda1 /",
+            "23 22 / /top none -",
+        ]);
+        let hung = self::mounts(&["22 21 / /hung sda1 /", "21 1 /@ / sda1 /@"]);
+        let known = [Record {
+            uuid: "u1".into(),
+            dev: "sda1".into(),
+            value: "known".into(),
+        }];
+        let top = |answers: &[(&str, &str)], root: bool, mounts: &[Mount]| {
+            let s = Sys::new(t.root(), Box::new(runner(answers)), root).with_hung("/hung");
+            let ctx = Ctx {
+                devs: &[dev("sda1", "u1", "{}")],
+                mounts,
+            };
+            let v = btrfs_json(&s, &ctx, &BTreeMap::new(), &[], &known, false);
+            let own = text(&v, &["0", "top_level", "own_files"]);
+            let is_known = v.at(&["0", "top_level"]) == Some(&known[0].value);
+            (is_known, own)
+        };
+        let own = |is_known: bool, own: &str| (is_known, own.to_string());
+        let none = "no such key";
+        let mounted = [(MOUNT, ""), ("umount /run/bko-holt/btrfs-u1", "")];
+        assert_eq!(top(&mounted, true, &mounts), own(false, "true"));
+        assert_eq!(top(&mounted, false, &mounts), own(true, none));
+        assert_eq!(top(&[], true, &mounts), own(true, none));
+        // One that gives no answer isn't hidden, nor one that isn't mounted.
+        assert_eq!(top(&mounted, true, &hung), own(true, none));
+        assert_eq!(top(&mounted, true, &mounts[..1]), own(true, none));
+        // Seen at /top.
+        assert_eq!(top(&mounted, true, &mounts[..2]), own(false, none));
+    }
+
+    // Sizes.
+
+    const A: u64 = 1 << 30;
+    const KIB: u64 = 1024;
+    const FLAG_COMPRESS: u64 = 1 << 11;
+
+    /// A system whose btrfs u1, asked at /, has SUBVOLUMES, each "ID GEN
+    /// PARENT ro|rw PATH" (PARENT as `parent_uuid` has it), and the trees that
+    /// OPEN gives.
+    fn measuring(open: Open, root: bool, subvolumes: &[&str]) -> (Tree, Sys) {
+        // autorewritten
+        let t = Tree::new("btrfs-sizes");
+        t.file("/sys/fs/btrfs/u1/allocation/metadata/bytes_used", "77\n")
+            .file("/proc/meminfo", "MemAvailable:    4000 kB\n");
+        let (mut all, mut readonly) = (String::new(), String::new());
+        for subvolume in subvolumes {
+            let words: Vec<&str> = subvolume.split(' ').collect();
+            let [id, age, of, ro, path] = words[..] else {
+                panic!("{subvolume}");
+            };
+            let line =
+                format!("ID {id} gen {age} top level 5 parent_uuid {of} uuid U{id} path {path}\n");
+            all += &line;
+            if ro == "ro" {
+                readonly += &line;
+            }
+        }
+        let answers = runner(&[(LIST, &all), (LIST_RO, &readonly)]);
+        let mut s = Sys::new(t.root(), Box::new(answers), root);
+        s.btrfs_trees = Some(open);
+        (t, s)
+    }
+
+    /// The entry of storage.btrfs of that btrfs on sda1 with the mounts of
+    /// LINES, and why its sizes aren't all known, if it says so.
+    fn sized(s: &Sys, lines: &[&str]) -> (Value, Option<String>) {
+        // autorewritten
+        let ctx = Ctx {
+            devs: &[dev("sda1", "u1", "{}")],
+            mounts: &mounts(lines),
+        };
+        let v = btrfs_json(s, &ctx, &BTreeMap::new(), &[], &[], true);
+        // The time it took is off what is left for the other btrfs.
+        assert!(s.sizes_left.get() < crate::btrfs_sizes::LIMIT);
+        let warnings = s.warnings();
+        let said = warnings.iter().find_map(|w| {
+            let rest = w.strip_prefix("btrfs u1: how much its subvolumes hold isn't all recorded (")?;
+            rest.strip_suffix("): bko-holt load then can't always say before it writes whether they fit another disk")
+        });
+        (v.as_array().unwrap()[0].clone(), said.map(str::to_string))
+    }
+
+    const SNAPSHOTS: [&str; 8] = [
+        "262 8 - rw older",
+        "259 9 - rw old",
+        "260 12 U256 ro @snapshots/2",
+        "261 11 U256 ro @snapshots/1",
+        "x 1 - rw no-id",
+        "258 20 - rw @home",
+        "256 20 - rw @",
+        "257 13 - rw @snapshots",
+    ];
+    const THEIR_MOUNTS: [&str; 3] = [
+        "21 1 /@ / sda1 /@",
+        "22 21 /@home /home sda1 /@home",
+        "23 21 /@snapshots /.snapshots sda1 /@snapshots",
+    ];
+
+    /// The trees of `SNAPSHOTS`, but for that of 257: @ has a file in the
+    /// home that @home hides.
+    fn snapshots() -> Fake {
+        // autorewritten
+        let mut f = Fake::default();
+        f.file(5, 300, 0, &[X::Plain(6 * A, 256)])
+            .dir(256, 256, 0, &[("home", 257, false), ("a", 259, false)])
+            .dir(256, 257, 0, &[("b", 258, false)])
+            .file(256, 258, 0, &[X::Plain(A, 4)])
+            .file(256, 259, 0, &[X::Plain(2 * A, 1024)])
+            .dir(258, 256, FLAG_COMPRESS, &[])
+            .file(258, 257, 0, &[X::Packed(5 * A, 4, 128, 0, 128)])
+            // The first snapshot has a reflink of the file too.
+            .file(261, 259, 0, &[X::Plain(2 * A, 1024)])
+            .file(261, 260, 0, &[X::Plain(3 * A, 2048)])
+            .file(261, 261, 0, &[X::Plain(2 * A, 1024)])
+            .file(260, 259, 0, &[X::Plain(2 * A, 1024)])
+            .file(260, 260, 0, &[X::Plain(3 * A, 2048)])
+            .file(260, 270, 0, &[X::Plain(4 * A, 512)])
+            .file(259, 270, 0, &[X::Plain(4 * A, 512), X::Plain(6 * A, 256)])
+            .file(262, 270, 0, &[X::Plain(6 * A, 256)]);
+        f
+    }
+
+    /// The `space` of a subvolume restored after the live ones, in KiB.
+    fn later(seen: bool, full: u64, adds: u64, adds_most: u64) -> String {
+        let [full, adds, most] = [full, adds, adds_most].map(|n| n * KIB);
+        format!(
+            r#"{{"live":false,"seen":{seen},"full_bytes":{full},"full_disk_bytes":{full},"has_files":true,"adds_bytes":{adds},"adds_disk_bytes":{adds},"adds_most_bytes":{most},"adds_most_disk_bytes":{most}}}"#
+        )
+    }
+
+    /// What the main restore writes comes first, without what a mount hides,
+    /// then the snapshots in load's order, by what each adds, and last what no
+    /// mount shows, by ID.
+    #[test]
+    fn how_much_each_subvolume_holds() {
+        // autorewritten
+        let trees: Open = |at| {
+            assert!(at.is_dir());
+            let mut f = snapshots();
+            f.dir(257, 256, 0, &[]);
+            Ok(Box::new(f))
+        };
+        let (_t, s) = measuring(trees, true, &SNAPSHOTS);
+        let (v, why) = sized(&s, &THEIR_MOUNTS);
+        assert_eq!(why, None);
+        let live = |data: u64, disk: u64, files: bool| {
+            let (data, disk) = (data * KIB, disk * KIB);
+            format!(
+                r#"{{"live":true,"seen":true,"full_bytes":{data},"full_disk_bytes":{disk},"has_files":{files}}}"#
+            )
+        };
+        let expected = [
+            later(false, 256, 0, 256),
+            later(false, 768, 256, 768),
+            later(true, 3584, 512, 512),
+            later(true, 4096, 2048, 2048),
+            "no such key".into(),
+            live(128, 4, true),
+            live(1024, 1024, true),
+            live(0, 0, false),
+        ];
+        for (i, space) in expected.iter().enumerate() {
+            let its = text(&v, &["subvolumes", &i.to_string(), "space"]);
+            assert_eq!(its, *space, "{}", SNAPSHOTS[i]);
+        }
+        let (data, disk) = ((128 + 1024) * KIB, (4 + 1024) * KIB);
+        let secs = text(&v, &["space", "secs"]);
+        assert_eq!(
+            text(&v, &["space"]),
+            format!(
+                r#"{{"live_bytes":{data},"live_disk_bytes":{disk},"live_sure_bytes":{data},"live_compressed":true,"secs":{secs},"why":null,"metadata_bytes":77}}"#
+            )
+        );
+    }
+
+    /// The top level's files are the first of the live ones where a mount shows
+    /// them.
+    #[test]
+    fn the_size_of_the_top_level() {
+        // autorewritten
+        let trees: Open = |_| {
+            let mut f = Fake::default();
+            f.dir(256, 256, 0, &[])
+                .file(5, 300, 0, &[X::Plain(A, 64)])
+                .file(260, 300, 0, &[X::Plain(A, 64), X::Plain(2 * A, 16)]);
+            Ok(Box::new(f))
+        };
+        let (_t, s) = measuring(trees, true, &["256 9 - rw @", "260 9 - rw hidden/a"]);
+        let (v, why) = sized(&s, &["21 1 / / sda1 /", "22 21 / /hidden none -"]);
+        assert_eq!(why, None);
+        let live = (64 * KIB).to_string();
+        assert_eq!(text(&v, &["space", "live_bytes"]), live);
+        assert_eq!(text(&v, &["space", "live_compressed"]), "false");
+        let hidden = text(&v, &["subvolumes", "1", "space"]);
+        assert_eq!(hidden, later(false, 80, 16, 80));
+    }
+
+    /// The sums are null where a live one isn't measured; one that is
+    /// compressed says so all the same.
+    #[test]
+    fn sizes_that_arent_known() {
+        // autorewritten
+        // The walk ends at 257, which it doesn't find, before @home.
+        let some: Open = |_| {
+            let mut f = snapshots();
+            f.dir(256, 256, FLAG_COMPRESS, &[]);
+            Ok(Box::new(f))
+        };
+        let none: Open = |_| Ok(Box::new(Fake::default()));
+        let failed = "reading the btrfs's trees failed: entity not found";
+        for (open, root, why, compressed, measured) in [
+            (some, true, failed, "true", "true"),
+            (none, true, failed, "null", "no such key"),
+            (
+                none,
+                false,
+                "the dump wasn't run as root",
+                "null",
+                "no such key",
+            ),
+        ] {
+            let (_t, s) = measuring(open, root, &SNAPSHOTS);
+            let (v, said) = sized(&s, &THEIR_MOUNTS);
+            assert_eq!(said.as_deref(), Some(why));
+            assert_eq!(v.str_at(&["space", "why"]), Some(why));
+            assert_eq!(text(&v, &["space", "live_bytes"]), "null");
+            assert_eq!(text(&v, &["space", "live_disk_bytes"]), "null");
+            assert_eq!(text(&v, &["space", "live_compressed"]), compressed);
+            // @'s, and @home's.
+            assert_eq!(text(&v, &["subvolumes", "6", "space", "live"]), measured);
+            assert_eq!(text(&v, &["subvolumes", "5", "space"]), "no such key");
+        }
+    }
+
+    /// No sizes where none are wanted, nor sysfs's of another btrfs with the
+    /// same UUID.
+    #[test]
+    fn sizes_that_arent_its_own() {
+        // autorewritten
+        let trees: Open = |_| Ok(Box::new(Fake::default()));
+        let (t, s) = measuring(trees, true, &SNAPSHOTS);
+        t.file("/sys/fs/btrfs/u1/devices/sdb1", "");
+        let whole = r#"{"num_devices": 1}"#;
+        let ctx = Ctx {
+            devs: &["sda1", "sdb1"].map(|n| dev(n, "u1", whole)),
+            mounts: &mounts(&THEIR_MOUNTS),
+        };
+        let space = |sizes: bool, key: &str| {
+            let v = btrfs_json(&s, &ctx, &BTreeMap::new(), &[], &[], sizes);
+            assert_eq!(text(&v, &["0", "devices"]), r#"["sda1"]"#);
+            text(&v, &["0", "space", key])
+        };
+        assert_eq!(space(false, "why"), "no such key");
+        assert_ne!(space(true, "why"), "no such key");
+        assert_eq!(space(true, "metadata_bytes"), "no such key");
+    }
+
+    /// Which subvolumes the main restore writes: those a mount shows, but for
+    /// load's snapshots and for a read-only one, or Timeshift's, that is mounted
+    /// where the system starts without it.
+    #[test]
+    fn what_is_live() {
+        // autorewritten
+        let trees: Open = |_| {
+            let mut f = Fake::default();
+            for id in 256..270 {
+                f.dir(id, 256, 0, &[("x", 257, false)])
+                    .dir(id, 257, 0, &[("file", 258, false)])
+                    .file(id, 258, 0, &[X::Plain(A, 4)]);
+            }
+            Ok(Box::new(f))
+        };
+        let kinds = |subvolumes: &[&str], lines: &[&str]| {
+            let (_t, s) = measuring(trees, true, subvolumes);
+            let (v, why) = sized(&s, lines);
+            assert_eq!(why, None);
+            let kind = |s: &Value| match ["live", "seen"].map(|k| text(s, &["space", k]) == "true")
+            {
+                [true, true] => "live",
+                [false, true] => "later",
+                [_, false] => "unseen",
+            };
+            let of = |s: &Value| {
+                let bytes = s.u64_at(&["space", "full_bytes"]).unwrap();
+                format!("{} {} {bytes}", s.get_str("path").unwrap(), kind(s))
+            };
+            let all = v.arr_at(&["subvolumes"]).iter().map(of);
+            all.collect::<Vec<_>>()
+        };
+        let subvolumes = [
+            "256 9 - ro @",
+            "257 9 - rw @/in",
+            "258 9 - rw @snapshots",
+            "259 9 - ro @snapshots/no-copy",
+            "260 9 U256 ro @snapshots/1",
+            "261 9 - ro @ro",
+            "262 9 - rw @ro/in",
+            "263 9 - ro @ro2",
+            "264 9 - ro @usr",
+            "265 9 - rw gone",
+            "266 9 - rw @ro/boot",
+            "267 9 - rw timeshift-btrfs/snapshots/1/@",
+            "268 9 - rw @rolling",
+        ];
+        let lines = [
+            "21 1 /@ / sda1 /@",
+            "22 21 /@snapshots /snapshots sda1 /@snapshots",
+            "23 21 /@ro /srv/ro sda1 /@ro",
+            // Its files in x are hidden.
+            "24 23 / /srv/ro/x none -",
+            "25 21 /@usr /mnt/usr sda1 /@usr",
+            "26 21 /@usr /usr sda1 /@usr",
+            // One that can't be seen says nothing of its subvolume.
+            "27 21 /@ro2 /etc/ro sda1 /@ro2",
+            "28 27 / /etc/ro none -",
+            "29 21 /@ro2 /srv/ro2 sda1 /@ro2",
+            "30 21 /@ro/boot /boot sda1 /@ro/boot",
+            "31 21 /timeshift-btrfs/snapshots/1/@ /srv/ts sda1 /timeshift-btrfs/snapshots/1/@",
+            "32 21 /@rolling /srv/rolling sda1 /@rolling",
+        ];
+        assert_eq!(
+            kinds(&subvolumes, &lines),
+            [
+                "@ live 4096",
+                "@/in live 4096",
+                "@snapshots live 4096",
+                "@snapshots/no-copy live 4096",
+                "@snapshots/1 later 4096",
+                "@ro later 0",
+                "@ro/in later 4096",
+                "@ro2 later 4096",
+                "@usr live 4096",
+                "gone unseen 4096",
+                "@ro/boot live 4096",
+                "timeshift-btrfs/snapshots/1/@ later 4096",
+                "@rolling live 4096",
+            ]
+        );
+        // What lies in one of snapper's snapshots is made with it.
+        let slots = [
+            "256 9 - rw @/.snapshots",
+            "257 9 - rw @/.snapshots/1/snapshot",
+            "258 9 - rw @/.snapshots/1/snapshot/etc",
+            "259 9 U257 ro @/.snapshots/2/snapshot",
+            "260 9 U258 rw @/.snapshots/2/snapshot/etc",
+        ];
+        let lines = [
+            "21 1 /@/.snapshots/1/snapshot / sda1 /@/.snapshots/1/snapshot",
+            "22 21 /@/.snapshots /.snapshots sda1 /@/.snapshots",
+        ];
+        assert_eq!(
+            kinds(&slots, &lines),
+            [
+                "@/.snapshots live 4096",
+                "@/.snapshots/1/snapshot live 4096",
+                "@/.snapshots/1/snapshot/etc live 4096",
+                "@/.snapshots/2/snapshot later 4096",
+                "@/.snapshots/2/snapshot/etc later 4096",
+            ]
+        );
+    }
+
+    // Mounts and paths.
+
+    /// Slashes at its ends don't count in a path, nor `<FS_TREE>/` before it
+    /// once; the first mount that has it wins.
+    #[test]
+    fn paths_as_btrfs_prints_them() {
+        // autorewritten
+        let all = mounts(&[
+            "21 1 /@ /at/ sda1 /@",
+            "22 1 / /top/ sda1 /",
+            "23 1 /@/x /x sda1 /@/x",
+            "24 1 /a\\040b /b sda1 /a\\040b",
+        ]);
+        let all: Vec<&Mount> = all.iter().collect();
+        let at = |mounts: &[&Mount], path: &str| {
+            btrfs_reachable_path(mounts, path).unwrap_or_else(|| "nowhere".into())
+        };
+        for (path, place) in [
+            ("@", "/at/"),
+            ("/@/", "/at/"),
+            ("@/x", "/at/x"),
+            ("<FS_TREE>/@/x/", "/at/x"),
+            ("<FS_TREE>/<FS_TREE>/@", "/top/<FS_TREE>/@"),
+            ("@home", "/top/@home"),
+            ("", "/top/"),
+        ] {
+            assert_eq!(at(&all, path), place, "{path}");
+        }
+        assert_eq!(at(&all[..1], ""), "nowhere");
+        assert_eq!(at(&all[2..], "@/x/y"), "/x/y");
+        assert_eq!(at(&all[2..], "a b/c"), "/b/c");
+    }
+
+    /// Not through a mount that is hidden, or where another is on the way; but
+    /// a directory bound onto itself shows the same files.
+    #[test]
+    fn paths_that_a_mount_covers() {
+        // autorewritten
+        let place = |lines: &[&str]| {
+            let all = mounts(lines);
+            let btrfs: Vec<&Mount> = all.iter().filter(|m| m.fstype == "btrfs").collect();
+            uncovered_path(&all, &btrfs, "@/var/lib").unwrap_or_else(|| "nowhere".into())
+        };
+        let root = "21 1 /@ / sda1 /@";
+        let top = "22 21 / /top sda1 /";
+        assert_eq!(place(&[root]), "/var/lib");
+        assert_eq!(place(&[root, top]), "/var/lib");
+        assert_eq!(place(&[root, "23 21 / /var none -"]), "nowhere");
+        assert_eq!(place(&[root, "23 21 / /var none -", top]), "/top/@/var/lib");
+        assert_eq!(place(&[root, "23 1 / / none -"]), "/var/lib");
+        assert_eq!(place(&[root, "23 21 / / none -"]), "nowhere");
+        // What it is mounted on is hidden itself.
+        let below_a = ["20 1 / /a none -", "21 20 /@ /a/b sda1 /@"];
+        assert_eq!(place(&below_a), "/a/b/var/lib");
+        let over_a = "22 20 / /a none -";
+        assert_eq!(place(&[below_a[0], below_a[1], over_a]), "nowhere");
+        // Beside the way, or below its end.
+        for beside in ["/va", "/var/lib/x", "/var/li"] {
+            let over = format!("23 21 / {beside} none -");
+            assert_eq!(place(&[root, &over]), "/var/lib", "{beside}");
+        }
+        // Bound onto itself, and what is on that; another directory, and one of
+        // that name on another filesystem.
+        let bound = "23 21 /@/var /var sda1 /@";
+        assert_eq!(place(&[root, bound]), "/var/lib");
+        assert_eq!(place(&[root, bound, "24 23 / /var/lib none -"]), "nowhere");
+        assert_eq!(place(&[root, "23 21 /@/srv /var sda1 /@"]), "nowhere");
+        assert_eq!(place(&[root, "23 21 /@/var /var none -"]), "nowhere");
+        // The one nearest the root is met first.
+        let deeper = "24 21 / /var/lib none -";
+        assert_eq!(place(&[root, deeper, bound]), "/var/lib");
+        // Mounts on each other in a circle; and a list without mount IDs.
+        let circle = ["21 22 /@ / sda1 /@", "22 21 /@ / sda1 /@"];
+        assert_eq!(place(&circle), "nowhere");
+        assert_eq!(
+            place(&["0 0 /@ / sda1 /@", "0 0 / /var none -"]),
+            "/var/lib"
+        );
+    }
+
+    // btrfs's output.
+
+    #[test]
+    fn odd_qgroup_lines() {
+        // autorewritten
+        let of = |out: &str| Value::from(parse_btrfs_qgroups(out)).compact();
+        let table = |line: &str| of(&format!("0/1 1 1 1 1 -\n  -- --\n{line}\n"));
+        let row = |numbers: &str, parents: &str, path: &str| {
+            let names = ["referenced", "exclusive", "max_referenced", "max_exclusive"];
+            let numbers = names.iter().zip(numbers.split(' '));
+            let numbers: Vec<_> = numbers.map(|(n, v)| format!(r#""{n}":{v},"#)).collect();
+            let numbers = numbers.concat();
+            format!(r#"[{{"qgroupid":"0/5",{numbers}"parents":{parents},"path":{path}}}]"#)
+        };
+        assert_eq!(
+            table(" 0/5 +5 - none 18446744073709551616 1/0,2/0"),
+            row(
+                r#"5 null null "18446744073709551616""#,
+                r#"["1/0","2/0"]"#,
+                "null"
+            )
+        );
+        assert_eq!(
+            table("0/5 1 2 3 4 --- @a  b"),
+            row("1 2 3 4", "[]", r#""@a b""#)
+        );
+        // Too short, no qgroup, and what stands above the dashes.
+        assert_eq!(table("0/5 1 2 3 4\n5 1 2 3 4 -\n"), "[]");
+        assert_eq!(of("0/5 1 2 3 4 -\n"), "[]");
+        // Only the first line that starts with dashes is one, whatever follows.
+        assert_eq!(of("--/5 1 2 3 4 -\n"), "[]");
+        assert_eq!(table("--\n0/5 1 2 3 4 -"), row("1 2 3 4", "[]", "null"));
+    }
+
+    #[test]
+    fn odd_subvolume_lines() {
+        // autorewritten
+        let of = |line: &str| parse_btrfs_subvol_line(line).map_or("none".into(), |v| v.compact());
+        for (line, read) in [
+            ("", "none"),
+            ("id 5", "none"),
+            ("xID 5", "none"),
+            ("ID", "{}"),
+            ("  ID 5", r#"{"id":5}"#),
+            // A key without a value, but for the top level's.
+            ("ID 5 gen", r#"{"id":5}"#),
+            ("ID 5 top level", r#"{"id":5,"top_level":""}"#),
+            ("ID 5 top 6 level 7", r#"{"id":5,"top":6,"level":7}"#),
+            ("ID 5 path", r#"{"id":5}"#),
+            // The later one, at the first one's place.
+            ("ID 5 gen 1 id 6", r#"{"id":6,"gen":1}"#),
+            (
+                "ID -5 GEN - cgen none",
+                r#"{"id":"-5","gen":null,"cgen":"none"}"#,
+            ),
+            (
+                "ID 18446744073709551616",
+                r#"{"id":"18446744073709551616"}"#,
+            ),
+            // All that is after the first " path ".
+            (
+                "ID 5 path  a  b path c ",
+                r#"{"id":5,"path":" a  b path c "}"#,
+            ),
+            ("ID 5 path\ta", r#"{"id":5,"path":null}"#),
+        ] {
+            assert_eq!(of(line), read, "{line:?}");
+        }
     }
 }

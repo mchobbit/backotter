@@ -47,6 +47,8 @@
 //! flags has none to clear; anything else that fails is an error, listed once
 //! the rest is done.  Linux only (btrfs).
 
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::fs::{File, FileType, Metadata};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -127,119 +129,151 @@ impl Walked {
     }
 }
 
-/// Takes the restricting flags off each regular file and directory in
-/// DIR that has any, DIR included, through OPS, and the sticky bit off each
-/// directory that others may write in; and removes btrfs's empty directories
-/// below it (`Flags::is_stub`).  Err when DIR can't be
-/// walked at all (it isn't a directory, or can't be opened).
+/// Takes out of DIR what would spoil an exact restore into it (see the top of
+/// this file): the restricting flags of each regular file and directory, DIR
+/// included, through OPS; the sticky bit of each directory that its group or
+/// others may write in, DIR included; and btrfs's empty directories below it.
+/// Err only when DIR can't be walked at all: it isn't a directory, or can't
+/// be opened.
 pub fn clear_tree(dir: &Path, ops: &mut impl Flags) -> Result<Walked, String> {
-    let m = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    if !m.is_dir() {
+    // autorewritten
+    let failed = |e: io::Error| format!("{}: {e}", dir.display());
+    if !std::fs::symlink_metadata(dir).map_err(failed)?.is_dir() {
         return Err(format!("{}: not a directory", dir.display()));
     }
-    let root = File::open(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut w = Walked::default();
-    one(&root, b"", ops, &mut w);
-    walk(&root, &mut Vec::new(), ops, &mut w);
-    Ok(w)
+    let root = File::open(dir).map_err(failed)?;
+    let mut walk = Walk {
+        ops,
+        rel: Vec::new(),
+        done: Walked::default(),
+    };
+    walk.clear(&root);
+    walk.descend(&root);
+    Ok(walk.done)
 }
 
-/// The entry F (REL): its restricting flags off, if it has any, then a shared
-/// directory's sticky bit.
-fn one(f: &File, rel: &[u8], ops: &mut impl Flags, w: &mut Walked) {
-    w.seen += 1;
-    match ops.get(f) {
-        Ok(Some(fl)) if fl & RESTRICTING != 0 => match ops.set(f, fl & !RESTRICTING) {
-            Ok(()) => w.cleared.push((rel.to_vec(), fl & RESTRICTING)),
-            Err(e) => w.errors.push(format!(
-                "{}: its flags ({}) not taken off: {e}",
-                show(rel),
-                letters(fl)
-            )),
-        },
-        Ok(_) => {}
-        Err(e) => w
-            .errors
-            .push(format!("{}: its flags not read: {e}", show(rel))),
+/// A walk under way.  What `visit`, `clear_flags` and `clear_sticky` return as
+/// an error doesn't name the entry: `failed` does.
+struct Walk<'a, F> {
+    ops: &'a mut F,
+    /// The path from DIR of the entry it is at.
+    rel: Vec<u8>,
+    done: Walked,
+}
+
+impl<F: Flags> Walk<'_, F> {
+    /// Notes that WHAT failed at the entry it is at.
+    fn failed(&mut self, what: impl Display) {
+        let line = format!("{}: {what}", show(&self.rel));
+        self.done.errors.push(line);
     }
-    match f.metadata() {
-        Ok(m) if m.is_dir() && m.mode() & 0o1000 != 0 && m.mode() & 0o022 != 0 => {
-            let mode = m.mode() & 0o6777;
-            match f.set_permissions(std::fs::Permissions::from_mode(mode)) {
-                Ok(()) => w.unstuck.push(rel.to_vec()),
-                Err(e) => w
-                    .errors
-                    .push(format!("{}: its sticky bit not taken off: {e}", show(rel))),
+
+    /// Visits each regular file and directory below DIR, the directory it is
+    /// at: depth first, by name.  Only the directories from the top down to
+    /// the entry it is at are held open, one descriptor each.
+    fn descend(&mut self, dir: &File) {
+        // autorewritten
+        let at = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        for (name, kind) in self.list(&at) {
+            let len = self.rel.len();
+            if len > 0 {
+                self.rel.push(b'/');
+            }
+            self.rel.extend_from_slice(name.as_bytes());
+            if let Err(e) = self.visit(&at.join(name), kind) {
+                self.failed(e);
+            }
+            self.rel.truncate(len);
+        }
+    }
+
+    /// The regular files and directories in AT, the directory it is at, by
+    /// name.
+    fn list(&mut self, at: &Path) -> Vec<(OsString, FileType)> {
+        // autorewritten
+        let entries = match std::fs::read_dir(at) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.failed(format_args!("not read: {e}"));
+                return Vec::new();
+            }
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            match entry.and_then(|e| Ok((e.file_name(), e.file_type()?))) {
+                Ok(entry) => found.push(entry),
+                Err(e) => self.failed(format_args!("not read whole: {e}")),
             }
         }
-        Ok(_) => {}
-        Err(e) => w.errors.push(format!("{}: {e}", show(rel))),
+        found.retain(|(_, kind)| kind.is_file() || kind.is_dir());
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        found
     }
-}
 
-/// Whether two types are the same, a regular file or a directory.
-fn same_kind(a: FileType, b: FileType) -> bool {
-    (a.is_dir() && b.is_dir()) || (a.is_file() && b.is_file())
-}
-
-/// Each regular file and directory below DIR (REL), depth first, by name:
-/// a descriptor open for each directory above the one being read, none for
-/// the rest.
-fn walk(dir: &File, rel: &mut Vec<u8>, ops: &mut impl Flags, w: &mut Walked) {
-    let at = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-    let mut entries = Vec::new();
-    match std::fs::read_dir(&at) {
-        Ok(rd) => {
-            for e in rd {
-                match e.and_then(|e| Ok((e.file_name(), e.file_type()?))) {
-                    Ok(x) => entries.push(x),
-                    Err(err) => w
-                        .errors
-                        .push(format!("{}: not read whole: {err}", show(rel))),
-                }
-            }
+    /// Opens the entry it is at by PATH, listed as a LISTED; removes it if it
+    /// is one of btrfs's empty directories, else clears it and all below it.
+    fn visit(&mut self, path: &Path, listed: FileType) -> Result<(), String> {
+        // autorewritten
+        // Something else may have taken the name since it was listed.  Its
+        // type tells, but for a symlink to something of the same type, which
+        // the open follows; and a FIFO with no writer blocks the open.
+        let f = File::open(path).map_err(|e| format!("not opened: {e}"))?;
+        let m = f.metadata().map_err(|e| e.to_string())?;
+        if m.file_type() != listed {
+            let mode = m.mode();
+            return Err(format!("changed while it was walked (mode {mode:o})"));
         }
-        Err(e) => {
-            w.errors.push(format!("{}: not read: {e}", show(rel)));
-            return;
+        if self.ops.is_stub(&m) {
+            std::fs::remove_dir(path).map_err(|e| format!("not removed: {e}"))?;
+            self.done.removed.push(self.rel.clone());
+            return Ok(());
+        }
+        self.clear(&f);
+        if listed.is_dir() {
+            self.descend(&f);
+        }
+        Ok(())
+    }
+
+    /// Clears F, the entry it is at: its flags first, as an immutable
+    /// directory's mode can't be set; its sticky bit even if they stay.
+    fn clear(&mut self, f: &File) {
+        self.done.seen += 1;
+        if let Err(e) = self.clear_flags(f) {
+            self.failed(e);
+        }
+        if let Err(e) = self.clear_sticky(f) {
+            self.failed(e);
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, ft) in entries {
-        if !(ft.is_dir() || ft.is_file()) {
-            continue;
+
+    /// Takes F's restricting flags off, if it has any; its others stay.
+    fn clear_flags(&mut self, f: &File) -> Result<(), String> {
+        // autorewritten
+        let flags = self.ops.get(f);
+        let flags = flags.map_err(|e| format!("its flags not read: {e}"))?;
+        let flags = flags.unwrap_or(0);
+        if flags & RESTRICTING != 0 {
+            self.ops
+                .set(f, flags & !RESTRICTING)
+                .map_err(|e| format!("its flags ({}) not taken off: {e}", letters(flags)))?;
+            let had = flags & RESTRICTING;
+            self.done.cleared.push((self.rel.clone(), had));
         }
-        let len = rel.len();
-        if !rel.is_empty() {
-            rel.push(b'/');
+        Ok(())
+    }
+
+    /// Takes F's sticky bit off, if it is a directory that its group or others
+    /// may write in.
+    fn clear_sticky(&mut self, f: &File) -> Result<(), String> {
+        let m = f.metadata().map_err(|e| e.to_string())?;
+        let mode = m.mode();
+        if m.is_dir() && mode & 0o1000 != 0 && mode & 0o022 != 0 {
+            f.set_permissions(std::fs::Permissions::from_mode(mode & 0o6777))
+                .map_err(|e| format!("its sticky bit not taken off: {e}"))?;
+            self.done.unstuck.push(self.rel.clone());
         }
-        rel.extend_from_slice(name.as_bytes());
-        match File::open(at.join(&name)) {
-            // What was opened is what the directory listed (not a symlink
-            // or a special file put there since).
-            Ok(f) => match f.metadata() {
-                Ok(m) if same_kind(m.file_type(), ft) && ops.is_stub(&m) => {
-                    match std::fs::remove_dir(at.join(&name)) {
-                        Ok(()) => w.removed.push(rel.clone()),
-                        Err(e) => w.errors.push(format!("{}: not removed: {e}", show(rel))),
-                    }
-                }
-                Ok(m) if same_kind(m.file_type(), ft) => {
-                    one(&f, rel, ops, w);
-                    if ft.is_dir() {
-                        walk(&f, rel, ops, w);
-                    }
-                }
-                Ok(m) => w.errors.push(format!(
-                    "{}: changed while it was walked (mode {:o})",
-                    show(rel),
-                    m.mode()
-                )),
-                Err(e) => w.errors.push(format!("{}: {e}", show(rel))),
-            },
-            Err(e) => w.errors.push(format!("{}: not opened: {e}", show(rel))),
-        }
-        rel.truncate(len);
+        Ok(())
     }
 }
 

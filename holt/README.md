@@ -563,8 +563,9 @@ hand, then `--only boot`.
   groups and projects and its `allow` (what `zfs allow` lets others do),
   which `zfs get all` doesn't list, by number, and one that isn't mounted
   its `objects`, how many files and directories it holds
-  (`src/report/zfs_rules.rs`); on Linux and illumos they aren't recorded
-  (docs/audit-ledger.md, r2fields-3).
+  (`src/report/zfs_rules.rs`).  On Linux and illumos the quotas and `allow`
+  aren't recorded and don't come back: set them by hand after a restore.  On
+  Linux `dump` warns where there are any; on illumos nothing says so.
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  A top level that is mounted,

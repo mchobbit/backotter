@@ -834,13 +834,15 @@ pub(super) fn zfs_json(sys: &Sys, ctx: &Ctx<'_>, left_out: &[String]) -> Value {
         .iter()
         .flat_map(|d| d.contents.iter().map(move |c| (d.b.name.clone(), c)))
         .collect();
-    zfs_section(
+    let zfs = zfs_section(
         sys,
         &members,
         &["/etc/zfs/zpool.cache"],
         ctx.mounts.iter().any(|m| m.fstype == "zfs"),
         left_out,
-    )
+    );
+    super::zfs_rules::warn_not_kept(sys, &zfs);
+    zfs
 }
 
 /// The report's zfs section from the devices' signatures (name, content):

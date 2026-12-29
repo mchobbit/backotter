@@ -165,6 +165,7 @@ fn base64(s: &str) -> bool {
 /// -F`'s): `NAMES TYPE BASE64 [comment]`.  Comments, marked lines
 /// (`@revoked`, `@cert-authority`) and types not in KINDS are left out.
 pub fn keys(stdout: &[u8]) -> Vec<Key> {
+    // autoreviewed: original kept
     let text = String::from_utf8_lossy(stdout);
     let mut out: Vec<Key> = Vec::new();
     for l in text.lines() {
@@ -543,13 +544,133 @@ fn time(nanos: u128) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::fs::{self, FileTimes};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn scratch(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("bko-hostkey-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        d
+    /// The line most tests add.
+    const LINE: &str = "nas.local ssh-ed25519 AAAA3";
+
+    /// A home and a session's directory of a test's own, gone at its end.
+    struct Home {
+        dir: PathBuf,
+        ssh: PathBuf,
+        /// `.ssh/known_hosts` in it.
+        kh: PathBuf,
+        sess: PathBuf,
+    }
+
+    impl Home {
+        /// With no `.ssh` yet.
+        fn bare(name: &str) -> Home {
+            // autorewritten
+            let dir =
+                std::env::temp_dir().join(format!("bko-hostkey-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let ssh = dir.join("home/.ssh");
+            let sess = dir.join("s");
+            fs::create_dir_all(dir.join("home")).unwrap();
+            fs::create_dir(&sess).unwrap();
+            Home {
+                kh: ssh.join("known_hosts"),
+                dir,
+                ssh,
+                sess,
+            }
+        }
+
+        /// With KNOWN in its known_hosts.
+        fn knowing(name: &str, known: impl AsRef<[u8]>) -> Home {
+            let h = Home::bare(name);
+            fs::create_dir(&h.ssh).unwrap();
+            fs::write(&h.kh, known).unwrap();
+            h
+        }
+
+        fn add(&self, n: usize, line: &str, offered: &[Key]) {
+            add(&self.sess, n, &self.kh, line, offered).unwrap();
+        }
+
+        /// The error of adding LINE to PATH.
+        fn refusal(&self, n: usize, path: &Path, line: &str) -> io::Error {
+            add(&self.sess, n, path, line, &[]).unwrap_err()
+        }
+
+        fn undo(&self) {
+            undo_all(&self.sess);
+        }
+
+        fn record(&self, n: usize) -> PathBuf {
+            self.sess.join(format!("known-hosts-{n}"))
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn text(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn modified(path: &Path) -> SystemTime {
+        fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// PATH's time set to one long past, which it returns.
+    fn age(path: &Path) -> SystemTime {
+        let t = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
+        let f = fs::File::options().write(true).open(path).unwrap();
+        f.set_times(FileTimes::new().set_modified(t)).unwrap();
+        t
+    }
+
+    fn append(path: &Path, more: &str) {
+        let mut f = fs::File::options().append(true).open(path).unwrap();
+        f.write_all(more.as_bytes()).unwrap();
+    }
+
+    /// The server's keys as ssh-keyscan gives them, LINE's the first.
+    fn offered() -> Vec<Key> {
+        keys(b"nas.local ssh-ed25519 AAAA3\nnas.local ssh-rsa RRRR1\nnas.local ecdsa-sha2-nistp256 EEEE1\n")
+    }
+
+    /// ssh's UpdateHostKeys as rustic-bko's ssh logs in: the file before
+    /// kept as `known_hosts.old` (a link), the server's other keys added
+    /// (hashed) in a new file renamed over it.
+    fn ssh_learns(kh: &Path, extra: &str) {
+        let bak = backup(kh);
+        let _ = fs::remove_file(&bak);
+        fs::hard_link(kh, &bak).unwrap();
+        let tmp = kh.with_extension("tmp");
+        fs::write(&tmp, text(kh) + extra).unwrap();
+        fs::rename(&tmp, kh).unwrap();
+    }
+
+    #[test]
+    fn the_commands() {
+        // autorewritten
+        let kh = Path::new("/root/.ssh/known_hosts");
+        let scan = scan_cmd(Path::new("/usr/bin/ssh-keyscan"), "nas.local", 2222);
+        let find = find_cmd(Path::new("/k"), "[nas]:2222", kh);
+        let print = fingerprint_cmd(Path::new("/k"), Path::new("/s/host-key"));
+        let loads = loads_cmd(Path::new("/k"), Path::new("/s/id"));
+        assert_eq!(scan.line(), "/usr/bin/ssh-keyscan -T 10 -p 2222 nas.local");
+        assert_eq!(find.line(), "/k -F [nas]:2222 -f /root/.ssh/known_hosts");
+        assert_eq!(print.line(), "/k -l -E sha256 -f /s/host-key");
+        // The passphrase is an argument of its own, and empty.
+        assert_eq!(loads.args, ["-y", "-P", "", "-f", "/s/id"]);
+        assert!(scan.timeout_ms > SCAN_WAIT_S * 1000);
+        for c in [&scan, &find, &print, &loads] {
+            assert_eq!(c.timeout_ms, RUN_MS, "{}", c.line());
+        }
+        assert_eq!((scan.stdout_max, find.stdout_max), (OUT_MAX, OUT_MAX));
     }
 
     const SCAN: &[u8] = b"# 127.0.0.1:22 SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\n\
@@ -562,241 +683,340 @@ mod tests {
 
     #[test]
     fn what_keyscan_says() {
+        // autorewritten
         let k = keys(SCAN);
-        assert_eq!(
-            k.iter().map(|x| x.kind.as_str()).collect::<Vec<_>>(),
-            ["ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519"]
-        );
+        let kinds: Vec<&str> = k.iter().map(|x| x.kind.as_str()).collect();
+        assert_eq!(kinds, ["ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed25519"]);
+        // The best, then the best of the rest, down to the RSA key.
         let b = best(&k).unwrap();
-        assert_eq!(
-            (b.kind.as_str(), b.server_file()),
-            ("ssh-ed25519", "/etc/ssh/ssh_host_ed25519_key.pub")
-        );
+        assert_eq!(b.kind, "ssh-ed25519");
+        assert_eq!(b.server_file(), "/etc/ssh/ssh_host_ed25519_key.pub");
+        let file = |k: &[Key]| best(k).unwrap().server_file();
+        assert_eq!(file(&k[..2]), "/etc/ssh/ssh_host_ecdsa_key.pub");
+        assert_eq!(file(&k[..1]), "/etc/ssh/ssh_host_rsa_key.pub");
+        assert_eq!(best(&[]), None);
         assert_eq!(
             b.line(&pattern("nas.local", 22)),
             "nas.local ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE7/zRGVYVVYlP"
         );
         assert_eq!(pattern("fd00::5", 2222), "[fd00::5]:2222");
-        assert_eq!(
-            best(&k[..2]).unwrap().server_file(),
-            "/etc/ssh/ssh_host_ecdsa_key.pub"
-        );
-        assert!(keys(b"").is_empty());
+        assert_eq!(pattern("fd00::5", 22), "fd00::5");
         // ssh-keygen -F's lines, a hashed name and a marked line among them.
         let found = b"# Host nas.local found: line 2 \n|1|CJhHhFvy=|cdJZ= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIE7/zRGVYVVYlP\n@revoked nas.local ssh-rsa AAAAB3\n";
+        let found = keys(found);
+        assert_eq!((found.len(), found.first()), (1, Some(b)));
+    }
+
+    #[test]
+    fn which_lines_hold_a_key() {
+        // autorewritten
+        let found = |text: &str| -> Vec<String> {
+            keys(text.as_bytes()).into_iter().map(|k| k.key).collect()
+        };
+        assert!(found("").is_empty());
+        // A comment or a marked line, even one shaped like a key's.
+        assert!(found("#h ssh-rsa AAAA\n # ssh-rsa AAAA\n").is_empty());
+        assert!(found("@revoked ssh-rsa AAAA\n").is_empty());
+        // No key, a type in capitals; the good line after them counts.
         assert_eq!(
-            keys(found),
-            vec![Key {
-                kind: "ssh-ed25519".into(),
-                key: "AAAAC3NzaC1lZDI1NTE5AAAAIE7/zRGVYVVYlP".into()
-            }]
+            found("\nh ssh-rsa\nh SSH-RSA AAAA\n\th  ssh-rsa A+/= me@h\r\n"),
+            ["A+/="]
         );
+        // Each key once, where it came first; a key is its type too.
         assert_eq!(
-            fingerprint(
-                b"256 SHA256:lljsvGtqB16HVkdZOfrTDgKT/cGVeJ0B+FAuPGRkwrA 127.0.0.1 (ED25519)\n"
-            )
-            .as_deref(),
-            Some("SHA256:lljsvGtqB16HVkdZOfrTDgKT/cGVeJ0B+FAuPGRkwrA")
+            found("h ssh-rsa B\nh ssh-rsa A\ni ssh-rsa B\nh ssh-ed25519 B\n"),
+            ["B", "A", "B"]
         );
-        assert_eq!(fingerprint(b"256 SHA256:x;y 127.0.0.1 (ED25519)\n"), None);
+        let long = "A".repeat(KEY_MAX);
+        assert_eq!(found(&format!("h ssh-rsa {long}")), [long.as_str()]);
+        assert!(found(&format!("h ssh-rsa {long}A")).is_empty());
+    }
+
+    #[test]
+    fn which_fingerprints_are_good() {
+        // autorewritten
+        let real = "SHA256:lljsvGtqB16HVkdZOfrTDgKT/cGVeJ0B+FAuPGRkwrA";
+        let of = |fp: &str| fingerprint(format!("256 {fp} 127.0.0.1 (ED25519)\n").as_bytes());
+        assert_eq!(of(real).as_deref(), Some(real));
+        assert_eq!(of("SHA256:x;y"), None);
+        assert_eq!(of("SHA256:lljsvGtqB16HVkdZOfrTDgKT;cGVeJ0B"), None);
         assert_eq!(fingerprint(b""), None);
-        let c = scan_cmd(Path::new("/usr/bin/ssh-keyscan"), "nas.local", 2222);
-        assert_eq!(c.line(), "/usr/bin/ssh-keyscan -T 10 -p 2222 nas.local");
-        assert!(c.timeout_ms > SCAN_WAIT_S * 1000);
-        assert_eq!(
-            find_cmd(
-                Path::new("/k"),
-                "[nas]:2222",
-                Path::new("/root/.ssh/known_hosts")
-            )
-            .line(),
-            "/k -F [nas]:2222 -f /root/.ssh/known_hosts"
-        );
-        assert_eq!(
-            fingerprint_cmd(Path::new("/k"), Path::new("/s/host-key")).line(),
-            "/k -l -E sha256 -f /s/host-key"
-        );
+        for (len, good) in [(19, false), (20, true), (64, true), (65, false)] {
+            let fp = format!("SHA256:{}", "a".repeat(len));
+            assert_eq!(of(&fp), good.then_some(fp), "{len} characters");
+        }
+        // The first one is the answer, a bad one too.
+        assert_eq!(of(&format!("SHA256:bad {real}")), None);
     }
 
     #[test]
     fn an_old_file_comes_back_as_it_was() {
-        let d = scratch("old");
-        let ssh = d.join("home/.ssh");
-        fs::create_dir_all(&ssh).unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
-        let kh = ssh.join("known_hosts");
-        // No newline at its end, an odd mode, an old time.
-        let before = b"old.example ssh-ed25519 AAAA1\nother ssh-rsa AAAA2";
-        fs::write(&kh, before).unwrap();
-        fs::set_permissions(&kh, fs::Permissions::from_mode(0o640)).unwrap();
-        let old = UNIX_EPOCH + Duration::new(1_700_000_000, 123_456_789);
-        fs::File::options()
-            .write(true)
-            .open(&kh)
-            .unwrap()
-            .set_times(FileTimes::new().set_modified(old))
-            .unwrap();
-        let sess = d.join("s");
-        fs::create_dir(&sess).unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).unwrap();
-        add(&sess, 1, &kh, "[nas.local]:2222 ssh-ed25519 AAAA4", &[]).unwrap();
+        // autorewritten
+        // No newline at its end, a line that isn't text, an odd mode, an
+        // old time.
+        let before = b"old.example ssh-ed25519 AAAA1\n\xff\xfe\nother ssh-rsa AAAA2";
+        let h = Home::knowing("old", before);
+        fs::set_permissions(&h.ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&h.kh, fs::Permissions::from_mode(0o640)).unwrap();
+        let old = age(&h.kh);
+        let inode = fs::metadata(&h.kh).unwrap().ino();
+        h.add(0, LINE, &[]);
+        h.add(1, "[nas.local]:2222 ssh-ed25519 AAAA4", &[]);
+        let ours: &[u8] = b"\nnas.local ssh-ed25519 AAAA3\n[nas.local]:2222 ssh-ed25519 AAAA4\n";
+        assert_eq!(fs::read(&h.kh).unwrap(), [before, ours].concat());
+        assert_eq!(mode(&h.record(0)), 0o600);
+        h.undo();
+        assert_eq!(fs::read(&h.kh).unwrap(), before);
+        assert_eq!(mode(&h.kh), 0o640);
+        assert_eq!(modified(&h.kh), old);
+        assert_eq!(fs::metadata(&h.kh).unwrap().ino(), inode, "the same file");
+        assert_eq!(mode(&h.ssh), 0o755);
+        assert!(!h.record(0).exists() && !h.record(1).exists(), "done once");
+        h.undo();
         assert_eq!(
-            fs::read_to_string(&kh).unwrap(),
-            "old.example ssh-ed25519 AAAA1\nother ssh-rsa AAAA2\nnas.local ssh-ed25519 AAAA3\n[nas.local]:2222 ssh-ed25519 AAAA4\n"
-        );
-        let rec = sess.join("known-hosts-0");
-        assert_eq!(
-            fs::metadata(&rec).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        undo_all(&sess);
-        assert_eq!(fs::read(&kh).unwrap(), before);
-        let m = fs::metadata(&kh).unwrap();
-        assert_eq!(m.permissions().mode() & 0o777, 0o640);
-        assert_eq!(m.modified().unwrap(), old);
-        assert_eq!(
-            fs::metadata(&ssh).unwrap().permissions().mode() & 0o777,
-            0o755
-        );
-        assert!(!rec.exists(), "done once");
-        undo_all(&sess);
-        assert_eq!(
-            fs::read(&kh).unwrap(),
+            fs::read(&h.kh).unwrap(),
             before,
             "a second wipe changes nothing"
         );
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    /// ssh's UpdateHostKeys as rustic-bko's ssh logs in: the file before
-    /// kept as `known_hosts.old` (a link), the server's other keys added
-    /// (hashed) in a new file renamed over it.
-    fn ssh_learns(kh: &Path, extra: &str) {
-        let bak = backup(kh);
-        let _ = fs::remove_file(&bak);
-        fs::hard_link(kh, &bak).unwrap();
-        let mut b = fs::read(kh).unwrap();
-        b.extend_from_slice(extra.as_bytes());
-        let tmp = kh.with_extension("tmp");
-        fs::write(&tmp, &b).unwrap();
-        fs::rename(&tmp, kh).unwrap();
-    }
-
-    fn offered() -> Vec<Key> {
-        keys(b"nas.local ssh-ed25519 AAAA3\nnas.local ssh-rsa RRRR1\nnas.local ecdsa-sha2-nistp256 EEEE1\n")
-    }
-
-    #[test]
-    fn keys_ssh_learned_since_go_too() {
-        let d = scratch("learned");
-        let ssh = d.join("home/.ssh");
-        fs::create_dir_all(&ssh).unwrap();
-        let kh = ssh.join("known_hosts");
-        // The server's RSA key known before under its address: it stays.
-        let before = "old.example ssh-ed25519 AAAA1\n192.0.2.5 ssh-rsa RRRR1\n";
-        fs::write(&kh, before).unwrap();
-        let sess = d.join("s");
-        fs::create_dir(&sess).unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &offered()).unwrap();
-        ssh_learns(
-            &kh,
-            "|1|c2FsdA==|aGFzaA== ssh-rsa RRRR1\n|1|c2FsdA==|aGFzaA== ecdsa-sha2-nistp256 EEEE1\n",
-        );
-        // Something of the user's since, another server's: it stays.
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&kh)
-            .unwrap()
-            .write_all(b"theirs ssh-rsa AAAA9\n")
-            .unwrap();
-        undo_all(&sess);
-        assert_eq!(
-            fs::read_to_string(&kh).unwrap(),
-            format!("{before}theirs ssh-rsa AAAA9\n")
-        );
-        assert!(
-            !backup(&kh).exists(),
-            "ssh's copy, made this session, holding the key: gone"
-        );
-        // A copy there before is cleaned, not removed.
-        fs::write(backup(&kh), "older ssh-rsa AAAA8\n").unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &offered()).unwrap();
-        ssh_learns(&kh, "nas.local ssh-rsa RRRR1\n");
-        undo_all(&sess);
-        assert_eq!(
-            fs::read_to_string(&kh).unwrap(),
-            format!("{before}theirs ssh-rsa AAAA9\n")
-        );
-        assert_eq!(
-            fs::read_to_string(backup(&kh)).unwrap(),
-            format!("{before}theirs ssh-rsa AAAA9\n")
-        );
-        let _ = fs::remove_dir_all(&d);
-    }
-
-    #[test]
-    fn a_new_file_ssh_rewrote_goes_with_its_folder() {
-        let d = scratch("rewrote");
-        let home = d.join("home");
-        fs::create_dir(&home).unwrap();
-        let kh = home.join(".ssh/known_hosts");
-        let sess = d.join("s");
-        fs::create_dir(&sess).unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &offered()).unwrap();
-        ssh_learns(
-            &kh,
-            "nas.local ssh-rsa RRRR1\nnas.local ecdsa-sha2-nistp256 EEEE1\n",
-        );
-        undo_all(&sess);
-        assert!(!kh.exists() && !backup(&kh).exists() && !home.join(".ssh").exists());
-        // A record from before these were kept (no old=): ssh's copy stays.
-        let a = Added::parse(
-            "file=0\ndir=0\nlead=0\nmtime=\npath=/x/known_hosts\nline=h ssh-ed25519 AAAA3\n",
-        )
-        .unwrap();
-        assert!(a.old && a.also.is_empty() && a.had.is_empty());
-        let _ = fs::remove_dir_all(&d);
+        // An old file that was empty is still there, empty.
+        fs::write(&h.kh, "").unwrap();
+        h.add(0, LINE, &[]);
+        assert_eq!(text(&h.kh), format!("{LINE}\n"));
+        h.undo();
+        assert_eq!(text(&h.kh), "");
     }
 
     #[test]
     fn a_new_file_and_folder_go_again() {
-        let d = scratch("new");
-        let home = d.join("home");
-        fs::create_dir(&home).unwrap();
-        let kh = home.join(".ssh/known_hosts");
-        let sess = d.join("s");
-        fs::create_dir(&sess).unwrap();
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).unwrap();
-        assert_eq!(
-            fs::metadata(home.join(".ssh"))
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(&kh).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        undo_all(&sess);
-        assert!(!kh.exists() && !home.join(".ssh").exists());
+        // autorewritten
+        let h = Home::bare("new");
+        h.add(0, LINE, &[]);
+        assert_eq!((mode(&h.ssh), mode(&h.kh)), (0o700, 0o600));
+        h.undo();
+        assert!(!h.kh.exists() && !h.ssh.exists());
         // Another line added since stays, and the file with it.
-        add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).unwrap();
-        fs::OpenOptions::new()
-            .append(true)
-            .open(&kh)
-            .unwrap()
-            .write_all(b"theirs ssh-rsa AAAA9\n")
-            .unwrap();
-        undo_all(&sess);
-        assert_eq!(fs::read_to_string(&kh).unwrap(), "theirs ssh-rsa AAAA9\n");
-        // A link there is refused, untouched.
-        fs::remove_file(&kh).unwrap();
-        std::os::unix::fs::symlink(d.join("elsewhere"), &kh).unwrap();
-        assert!(add(&sess, 0, &kh, "nas.local ssh-ed25519 AAAA3", &[]).is_err());
-        assert!(!d.join("elsewhere").exists());
-        assert!(add(&sess, 1, &home.join("x"), "two\nlines", &[]).is_err());
-        let _ = fs::remove_dir_all(&d);
+        h.add(0, LINE, &[]);
+        append(&h.kh, "theirs ssh-rsa AAAA9\n");
+        h.undo();
+        assert_eq!(text(&h.kh), "theirs ssh-rsa AAAA9\n");
+        // So does another file in the folder.
+        fs::remove_dir_all(&h.ssh).unwrap();
+        h.add(0, LINE, &[]);
+        fs::write(h.ssh.join("config"), "").unwrap();
+        h.undo();
+        assert!(!h.kh.exists() && h.ssh.join("config").exists());
+        // And a folder that was there, though it is empty again.
+        fs::remove_file(h.ssh.join("config")).unwrap();
+        h.add(0, LINE, &[]);
+        h.undo();
+        assert!(!h.kh.exists() && h.ssh.exists());
+    }
+
+    #[test]
+    fn the_newest_goes_first() {
+        // By number: 10 is newer than 9.  The other way round, 10's line
+        // would keep the file and the folder that 9 made.
+        let h = Home::bare("newest");
+        h.add(9, LINE, &[]);
+        h.add(10, "other ssh-rsa AAAA2", &[]);
+        h.undo();
+        assert!(!h.ssh.exists());
+    }
+
+    #[test]
+    fn keys_ssh_learned_since_go_too() {
+        // autorewritten
+        // The server's RSA key known before under its address: it stays.
+        let before = "old.example ssh-ed25519 AAAA1\n192.0.2.5 ssh-rsa RRRR1\n";
+        let h = Home::knowing("learned", before);
+        h.add(0, LINE, &offered());
+        ssh_learns(
+            &h.kh,
+            "|1|c2FsdA==|aGFzaA== ssh-rsa RRRR1\n|1|c2FsdA==|aGFzaA== ecdsa-sha2-nistp256 EEEE1\n",
+        );
+        // Something of the user's since, another server's: it stays.
+        append(&h.kh, "theirs ssh-rsa AAAA9\n");
+        h.undo();
+        let after = format!("{before}theirs ssh-rsa AAAA9\n");
+        assert_eq!(text(&h.kh), after);
+        assert!(
+            !backup(&h.kh).exists(),
+            "ssh's copy, made this session, holding the key: gone"
+        );
+        // A copy there before is cleaned, not removed.
+        fs::write(backup(&h.kh), "older ssh-rsa AAAA8\n").unwrap();
+        h.add(0, LINE, &offered());
+        ssh_learns(&h.kh, "nas.local ssh-rsa RRRR1\n");
+        h.undo();
+        assert_eq!(text(&h.kh), after);
+        assert_eq!(text(&backup(&h.kh)), after);
+    }
+
+    #[test]
+    fn a_new_file_ssh_rewrote_goes_with_its_folder() {
+        let h = Home::bare("rewrote");
+        h.add(0, LINE, &offered());
+        ssh_learns(
+            &h.kh,
+            "nas.local ssh-rsa RRRR1\nnas.local ecdsa-sha2-nistp256 EEEE1\n",
+        );
+        h.undo();
+        assert!(!h.kh.exists() && !backup(&h.kh).exists() && !h.ssh.exists());
+    }
+
+    #[test]
+    fn lines_the_server_had_before_stay() {
+        // autorewritten
+        // The accepted key under another name, the very line that is
+        // added, and another of the server's keys, revoked.
+        let before = format!(
+            "192.0.2.5 ssh-ed25519 AAAA3\n{LINE}\n@revoked x ssh-rsa RRRR1\nother ssh-rsa AAAA2\n"
+        );
+        let h = Home::knowing("before", &before);
+        h.add(0, LINE, &offered());
+        fs::write(backup(&h.kh), &before).unwrap();
+        h.undo();
+        assert_eq!(text(&h.kh), before);
+        assert!(!backup(&h.kh).exists(), "ssh's copy goes all the same");
+        // Each stays once, where it is first: a copy made since goes.
+        h.add(0, LINE, &offered());
+        append(&h.kh, "192.0.2.5 ssh-ed25519 AAAA3\n");
+        h.undo();
+        assert_eq!(text(&h.kh), before);
+        // The file didn't end in a newline, and the one put before our
+        // line has gone in an edit, with the line above: ours is still
+        // taken out.
+        fs::write(&h.kh, LINE).unwrap();
+        h.add(0, LINE, &[]);
+        fs::write(&h.kh, format!("{LINE}\n")).unwrap();
+        h.undo();
+        assert_eq!(text(&h.kh), "");
+    }
+
+    #[test]
+    fn what_undo_leaves_alone() {
+        // autorewritten
+        let h = Home::knowing("alone", "other ssh-rsa AAAA2\n");
+        let bak = backup(&h.kh);
+        // Our line taken out by hand: not even the time changes.
+        fs::write(&bak, "older ssh-rsa AAAA8\n").unwrap();
+        h.add(0, LINE, &offered());
+        fs::write(&h.kh, "other ssh-rsa AAAA2\nmine ssh-rsa AAAA7\n").unwrap();
+        let old = age(&h.kh);
+        age(&bak);
+        h.undo();
+        assert_eq!(text(&h.kh), "other ssh-rsa AAAA2\nmine ssh-rsa AAAA7\n");
+        assert_eq!((modified(&h.kh), modified(&bak)), (old, old));
+        assert_eq!(text(&bak), "older ssh-rsa AAAA8\n");
+        // A copy made since, but without the accepted key: not ssh's.
+        fs::remove_file(&bak).unwrap();
+        h.add(0, LINE, &offered());
+        fs::write(&bak, "x ssh-rsa RRRR1\n").unwrap();
+        h.undo();
+        assert_eq!(text(&bak), "x ssh-rsa RRRR1\n");
+        // Links in the files' places, and what they lead to.
+        fs::remove_file(&bak).unwrap();
+        h.add(0, LINE, &[]);
+        let elsewhere = h.dir.join("elsewhere");
+        fs::rename(&h.kh, &elsewhere).unwrap();
+        symlink(&elsewhere, &h.kh).unwrap();
+        symlink(&elsewhere, &bak).unwrap();
+        h.undo();
+        assert!(h.kh.is_symlink() && bak.is_symlink());
+        assert!(text(&elsewhere).contains(LINE));
+        // A directory that isn't there, and files that aren't records.
+        undo_all(&h.dir.join("nowhere"));
+        fs::write(h.sess.join("known-hosts-x"), "").unwrap();
+        fs::write(h.record(3), "no record").unwrap();
+        h.undo();
+        assert!(h.sess.join("known-hosts-x").exists());
+        assert!(!h.record(3).exists(), "a bad record goes all the same");
+    }
+
+    #[test]
+    fn what_add_refuses() {
+        // autorewritten
+        let h = Home::knowing("refuses", "other ssh-rsa AAAA2\n");
+        let says = |path: &Path, line: &str| h.refusal(0, path, line).to_string();
+        let not_a_line = "not a line for known_hosts";
+        for line in ["two\nlines", "", "nas.local ssh-ed25519", "nas.local a b\n"] {
+            assert_eq!(says(&h.kh, line), not_a_line, "{line:?}");
+        }
+        assert_eq!(says(&h.ssh.join("two\nlines"), LINE), not_a_line);
+        assert_eq!(says(Path::new("/"), LINE), "no folder");
+        assert_eq!(says(Path::new("/"), ""), not_a_line, "the line first");
+        // Links are refused, and nothing is made where they lead.
+        let (elsewhere, link) = (h.dir.join("elsewhere"), h.ssh.join("link"));
+        symlink(&elsewhere, &link).unwrap();
+        assert_eq!(
+            says(&link, LINE),
+            format!("{} isn't a plain file", link.display())
+        );
+        assert!(!elsewhere.exists());
+        let folder = h.dir.join("folder");
+        symlink(&h.ssh, &folder).unwrap();
+        assert_eq!(
+            says(&folder.join("known_hosts"), LINE),
+            format!("{} isn't a folder", folder.display())
+        );
+        assert_eq!(
+            fs::read_dir(&h.sess).unwrap().count(),
+            0,
+            "refused before any record"
+        );
+        // A number that is taken: its record and the file stay as they are.
+        fs::write(h.record(0), "taken").unwrap();
+        let e = h.refusal(0, &h.kh, LINE);
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(text(&h.record(0)), "taken");
+        assert_eq!(text(&h.kh), "other ssh-rsa AAAA2\n");
+        // Only the last folder is made; the record is there by then.
+        let deep = h.dir.join("a/b/known_hosts");
+        assert_eq!(h.refusal(1, &deep, LINE).kind(), io::ErrorKind::NotFound);
+        assert!(h.record(1).exists() && !h.dir.join("a").exists());
+    }
+
+    #[test]
+    fn the_record() {
+        // autorewritten
+        let h = Home::knowing("record", "@revoked x ssh-rsa RRRR1\nother ssh-rsa AAAA2");
+        age(&h.kh);
+        h.add(0, LINE, &offered());
+        assert_eq!(
+            text(&h.record(0)),
+            format!(
+                "file=0\ndir=0\nlead=1\nold=0\nmtime=1700000000123456789\npath={}\nline={LINE}\nalso=ssh-rsa RRRR1\nalso=ecdsa-sha2-nistp256 EEEE1\nhad=@revoked x ssh-rsa RRRR1\n",
+                h.kh.display()
+            )
+        );
+        // ssh's copy counts as there, even a link that leads nowhere.
+        let h = Home::bare("record-new");
+        fs::create_dir(&h.ssh).unwrap();
+        symlink("nowhere", backup(&h.kh)).unwrap();
+        h.add(0, LINE, &[]);
+        assert_eq!(
+            text(&h.record(0)),
+            format!(
+                "file=1\ndir=0\nlead=0\nold=1\nmtime=\npath={}\nline={LINE}\n",
+                h.kh.display()
+            )
+        );
+        // A record from before these were kept (no old=): ssh's copy stays.
+        let early =
+            "file=0\ndir=0\nlead=0\nmtime=\npath=/x/known_hosts\nline=h ssh-ed25519 AAAA3\n";
+        let a = Added::parse(early).unwrap();
+        assert!(a.old && a.also.is_empty() && a.had.is_empty());
+        // Nothing is undone by a record that lacks a part or names no
+        // full path.
+        assert!(Added::parse("").is_none());
+        for (part, bad) in [
+            ("file=0\n", ""),
+            ("dir=0\n", ""),
+            ("lead=0\n", ""),
+            ("path=/x/known_hosts", "path=x/known_hosts"),
+            ("line=h ssh-ed25519 AAAA3", "line="),
+        ] {
+            assert!(Added::parse(&early.replace(part, bad)).is_none(), "{part}");
+        }
     }
 }

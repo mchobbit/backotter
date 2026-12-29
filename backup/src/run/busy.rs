@@ -310,51 +310,70 @@ mod linux {
         locks_held_by(list, &pid_root)
     }
 
+    /// Why the system is busy: one line per manager or updater at work.
+    pub fn busy() -> Vec<String> {
+        let mut why = locks_held(LOCKS);
+        why.extend(pacman());
+        why.extend(zypper());
+        why.extend(emerge());
+        why.extend(updaters());
+        why
+    }
+
+    fn pacman() -> Option<String> {
+        Path::new(PACMAN_LOCK).exists().then(|| {
+            format!(
+                "pacman holds its lock {PACMAN_LOCK} \
+                 (or a killed pacman left it: remove it once no pacman runs)"
+            )
+        })
+    }
+
+    fn zypper() -> Option<String> {
+        let text = std::fs::read_to_string(ZYPP_PID).ok()?;
+        let pid = zypp_busy(&text, &alive)?;
+        Some(format!("zypper runs (pid {pid}, {ZYPP_PID})"))
+    }
+
     fn alive(pid: u32) -> bool {
         Path::new(&format!("/proc/{pid}")).exists()
     }
 
-    /// Why the system is busy: one line per manager or updater at work.
-    pub fn busy() -> Vec<String> {
-        let mut out = locks_held(LOCKS);
-        if Path::new(PACMAN_LOCK).exists() {
-            out.push(format!("pacman holds its lock {PACMAN_LOCK} (or a killed pacman left it: remove it once no pacman runs)"));
+    /// Root's processes with a name of `BUSY_COMMS`, where Portage is.
+    fn emerge() -> Vec<String> {
+        // autorewritten
+        if !Path::new(PORTAGE).exists() {
+            return Vec::new();
         }
-        if let Ok(t) = std::fs::read_to_string(ZYPP_PID) {
-            if let Some(p) = zypp_busy(&t, &alive) {
-                out.push(format!("zypper runs (pid {p}, {ZYPP_PID})"));
+        let Ok(proc) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let said = |entry: std::fs::DirEntry| {
+            let name = entry.file_name();
+            let pid = name.to_str()?;
+            if !pid.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
-        }
-        // emerge only where Portage is, and only root's.
-        if Path::new(PORTAGE).exists() {
-            if let Ok(rd) = std::fs::read_dir("/proc") {
-                for e in rd.flatten() {
-                    let name = e.file_name();
-                    let Some(pid) = name
-                        .to_str()
-                        .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
-                    else {
-                        continue;
-                    };
-                    let Ok(c) = std::fs::read_to_string(e.path().join("comm")) else {
-                        continue;
-                    };
-                    if BUSY_COMMS.contains(&c.trim()) && pid.parse::<i64>().is_ok_and(pid_root) {
-                        out.push(format!("{} runs (pid {pid})", c.trim()));
-                    }
-                }
-            }
-        }
-        if crate::tool::which("systemctl").is_some() {
-            let mut args: Vec<&str> = vec!["is-active"];
-            args.extend(UPDATERS);
-            if let Ok(o) = crate::tool::system("systemctl", &args, Duration::from_secs(60)) {
-                for u in active_updaters(&o.stdout) {
-                    out.push(format!("the updater {u} is active"));
-                }
-            }
-        }
-        out
+            let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
+            let comm = comm.trim();
+            (BUSY_COMMS.contains(&comm) && pid.parse().is_ok_and(pid_root))
+                .then(|| format!("{comm} runs (pid {pid})"))
+        };
+        proc.flatten().filter_map(said).collect()
+    }
+
+    /// The updaters at work; none where there is no systemctl.
+    fn updaters() -> Vec<String> {
+        // autorewritten
+        let args = [&["is-active"], UPDATERS].concat();
+        // Its exit code says only whether any is active: the output, which.
+        let Ok(o) = crate::tool::system("systemctl", &args, Duration::from_secs(60)) else {
+            return Vec::new();
+        };
+        active_updaters(&o.stdout)
+            .iter()
+            .map(|u| format!("the updater {u} is active"))
+            .collect()
     }
 }
 

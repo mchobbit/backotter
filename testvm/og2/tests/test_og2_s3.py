@@ -4,6 +4,7 @@ and runs the tools as stand-ins), the three S3 wrapper plants found, their fork 
 regress/replay routing, og2-plant's per-OS coverage, the shell scripts' syntax, `og2 dispatch --dry`."""
 
 import io
+import itertools
 import json
 import os
 import re
@@ -523,19 +524,20 @@ class ListingTest(S3Case):
                                                       ("user-xattr", "user.*")])
 
     def test_bcachefs_project_id_0_is_none(self):
-        # By fsmeta.py's records and by the guest's own listing (getfattr -m - names it as well).
-        name = "bcachefs_effective.project"
+        # By fsmeta.py's records and by the guest's own listing (getfattr -m - names both as well).
+        names = ("bcachefs.project", "bcachefs_effective.project")
         stat = "P ./p\nS regular file|0|0|644|1|3|0,0|1.0|1.0\n"
-        for b, a, differs in ((None, "30", False), ("30", None, False), ("30", "300a", False), ("3432", "3432", False),
-                              (None, "3432", True), ("3432", None, True), ("30", "3432", True), ("3432", "30", True),
-                              ("3432", "3433", True)):
+        for name, (b, a, differs) in itertools.product(names, (
+                (None, "30", False), ("30", None, False), ("30", "300a", False), ("3432", "3432", False),
+                (None, "3432", True), ("3432", None, True), ("30", "3432", True), ("3432", "30", True),
+                ("3432", "3433", True))):
             want = [("p", "other-xattr", name, "file")] if differs else []
             ds = self.judged(*({"xattrs": {} if v is None else {name: v}} for v in (b, a)))
-            self.assertEqual([d[:4] for d in ds], want, (b, a))
+            self.assertEqual([d[:4] for d in ds], want, (name, b, a))
             src, dst = (LS.parse_listing(stat + (f"X {name}=0x{v}\n" if v else "")) for v in (b, a))
-            self.assertEqual([d[:4] for d in LS.listing_diffs(src, dst)], want, (b, a))
+            self.assertEqual([d[:4] for d in LS.listing_diffs(src, dst)], want, (name, b, a))
         for v in (None, "", "30", "300a", "3000", "2030", "3030", "3432", "0a", "00", LS.UNREADABLE + b"EIO".hex()):
-            for n in (name, "user.project"):
+            for n in names + ("user.project",):
                 xs = {} if v is None else {n: v}
                 self.assertEqual(LS.xattr_value(xs, n), P.fsmeta().xattr_value(xs, n), (n, v))
 

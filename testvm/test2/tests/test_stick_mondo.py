@@ -89,18 +89,20 @@ def events(*stages, code=0, failed=None, text="it broke", problems=None, begin=(
 
 
 # The start of a program that the resident process runs; for sh, whose start is quicker than bash's.  9 is a pipe for the
-# answer, which can be opened for writing too since it comes from a here-document (in a shell that makes a file for one, the
-# program starts by itself).  7 and 8 are the program's input and output: 0 and 1 are something else while sh writes the
-# line and reads the answer.  The line says who asks, which program it is, and the test's folder.
+# answer; 6 is its other end, which can be opened since the pipe comes from a here-document (in a shell that makes a file for
+# one, the program starts by itself).  7 and 8 are the program's input and output: 0 and 1 are something else while sh writes
+# the line and reads the answer.  The line says who asks, which program it is, and the test's folder.  A worker first says that
+# it has the call; 6 is closed then, so that the wait ends with the worker.
 CLIENT = """exec 7<&0 8>&1 9<<end
 -
 end
-if [ -p /dev/fd/9 ]; then
-    exec 9<>/dev/fd/9
+if [ -p /dev/fd/9 ] && kill -0 %d 2>/dev/null; then
+    exec 6<>/dev/fd/9
     read -r rc <&9
-    printf '%%s\\n' "$$ %s %s" >'%s'
+    printf '%%s\\n' "$$ %s %s" >'%s' && read -r rc <&6
+    exec 6>&-
     read -r rc <&9
-    [ "$rc" = real ] || exit "$rc"
+    [ "${rc:-real}" = real ] || exit "$rc"
 fi
 exec 7<&- 8>&- 9<&-
 """
@@ -121,7 +123,7 @@ class Resident:
                 cls.known = {}
                 os.mkfifo(cls.home / "fifo", 0o600)
                 cls.p = subprocess.Popen([sys.executable, "-I", str(RESIDENT), str(cls.home)], stdin=subprocess.PIPE,
-                                         env={"LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"})
+                                         env={"LC_ALL": "C.UTF-8", "PATH": "/usr/bin:/bin"}, start_new_session=True)
                 atexit.register(cls.end)
             if text not in cls.known:
                 kind = name if name == "fake" else "%s-%d" % (name, len(cls.known))
@@ -135,7 +137,7 @@ class Resident:
     def end(cls):
         cls.p.stdin.close()
         cls.p.wait()
-        shutil.rmtree(cls.home, True)
+        shutil.rmtree("%s.gone" % cls.home, True)
 
 
 @functools.lru_cache(None)
@@ -182,7 +184,7 @@ class Run:
         """A Python program at PATH.  START: the line of sh that starts it by itself.  FIRST: what is looked at before."""
         kind, code = Resident.has(name, text)
         (self.t / (name + ".pyc")).write_bytes(code)
-        client = CLIENT % (kind, self.t, Resident.home / "fifo")
+        client = CLIENT % (Resident.p.pid, kind, self.t, Resident.home / "fifo")
         exe(path, "#!/bin/sh\n" + first + ("" if real else client) + start)
 
     def copy_programs(self, changes, numbers, real):

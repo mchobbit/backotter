@@ -10,7 +10,8 @@ from its first line, as python3 would.
 It answers "real" where that wouldn't do, and the caller then becomes the real program: where a test says that a
 program takes its time (it is sent signals), and where one of the three files can't be opened again.
 
-  resident.py FOLDER    FOLDER/fifo, and FOLDER/KIND.pyc for each KIND.  It ends when its standard input does.
+  resident.py FOLDER    FOLDER/fifo, and FOLDER/KIND.pyc for each KIND.  It ends when its standard input does, so also
+                        when the tests are killed: it has a session of its own.  FOLDER is FOLDER.gone then.
 """
 
 import calendar  # noqa: F401  (these: what the programs import)
@@ -32,7 +33,7 @@ import traceback
 import types
 import unicodedata  # noqa: F401
 
-IN, OUT, ERR, ANSWER = 7, 8, 2, 9      # the caller's: see CLIENT
+IN, OUT, ERR, ANSWER = 7, 8, 2, 6      # the caller's: see CLIENT
 SLOW = ("bko-mondo", "bko-holt", "bko-store", "bko-stick-stacks")
 
 
@@ -130,6 +131,7 @@ def serve(code, nothing, pid, kind, folder):
     proc, said = "/proc/" + pid, "real"
     try:
         answer = os.open("%s/fd/%d" % (proc, ANSWER), os.O_WRONLY)
+        os.write(answer, b"got it\n")
     except OSError:
         return      # the caller was ended meanwhile
     try:
@@ -167,8 +169,7 @@ def work(home, calls, idle):
 
 
 def main(home):
-    workers, pids, free, rest = {}, [], [], {}
-    signal.signal(signal.SIGINT, signal.SIG_IGN)      # a Ctrl-C is for the tests, which then end this
+    workers, pids, busy, free, rest = {}, [], {}, [], {}
     fifo = os.open(os.path.join(home, "fifo"), os.O_RDWR)
     idle, done = os.pipe()
 
@@ -178,11 +179,11 @@ def main(home):
     while True:
         ready = select.select([0, idle, fifo], [], [])[0]
         if 0 in ready and not os.read(0, 1):
-            for pid in pids:      # one may still wait for something in a test's folder
-                os.kill(pid, signal.SIGKILL)
-            return
+            break
         if idle in ready:
-            free += map(int, lines(idle))
+            for line in lines(idle):
+                free.append(int(line))
+                del busy[int(line)]
         for line in lines(fifo) if fifo in ready else ():
             if free:
                 n = free.pop()
@@ -201,7 +202,21 @@ def main(home):
                 # N stays open here, so that no other worker gets its number.
                 workers[n] = to
                 pids.append(pid)
+            busy[n] = line
             os.write(workers[n], line + b"\n")
+    # The tests are over, or were killed.  Whoever still waits becomes the real program, and so does whoever comes now.
+    for pid in pids:
+        os.kill(pid, signal.SIGKILL)
+    os.rename(home, home + ".gone")
+    waiting = list(busy.values())
+    while waiting or select.select([fifo], [], [], 0.2)[0]:
+        for line in waiting or lines(fifo):
+            try:
+                with open("/proc/%s/fd/%d" % (line.split()[0].decode(), ANSWER), "wb") as f:
+                    f.write(b"got it\nreal\n")
+            except OSError:
+                pass    # a worker had it
+        waiting = []
 
 
 if __name__ == "__main__":

@@ -115,11 +115,28 @@ set_root() {
     GIVEN=${1%/} GIVEN=${GIVEN##*/}
 }
 
+# What CMD prints, and its status, once it has ended by itself: a list cut short by a signal must not
+# pass for a whole one (find has aborted in a /proc whose processes came and went, 2026-12-29).  A CMD
+# killed by one (a status over 128) runs again, 3 times in all; then nothing of its list is printed.
+# A crash that the next run made good isn't told: idle takes any complaint for "no telling".
+whole() {
+    local out rc try
+    for try in 1 2 3; do
+        { out=$("$@"); rc=$?; } 2>/dev/null
+        ((rc > 128)) || { [[ -z $out ]] || printf '%s\n' "$out"; return "$rc"; }
+    done
+    echo "$1: ended by signal $((rc - 128)), $try times" >&2
+    return "$rc"
+}
+proc_links() { find "$PROC"/[0-9]*/{cwd,root,exe,fd} -maxdepth 1 -type l -exec readlink {} + 2>/dev/null; }
+proc_cmdlines() { cat "$PROC"/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n'; }
+lock_files() { find "$1" -maxdepth 4 -name .cargo-lock -type f 2>/dev/null; }
+
 # Every path some process of ours has open or runs, its cwd and root, one a line (lsof: those under $1).
 open_paths() {
     if [[ -d $PROC/self/fd ]]; then
         # One find, readlink batched: a readlink per fd took 40 s for 8393 fds.
-        find "$PROC"/[0-9]*/{cwd,root,exe,fd} -maxdepth 1 -type l -exec readlink {} + 2>/dev/null
+        whole proc_links
     elif command -v lsof >/dev/null; then
         echo   # so that nothing open doesn't read as nothing read
         lsof -w -Fn +D "$1" 2>/dev/null | sed -n 's/^n//p'
@@ -128,7 +145,7 @@ open_paths() {
 
 # Every process's command line, an argument a line (ps: a process a line).
 cmdlines() {
-    if [[ -d $PROC/self/fd ]]; then cat "$PROC"/[0-9]*/cmdline 2>/dev/null | tr '\0' '\n'
+    if [[ -d $PROC/self/fd ]]; then whole proc_cmdlines
     else ps -axww -o command= 2>/dev/null; fi
 }
 
@@ -167,7 +184,7 @@ recent() {
 
 # "free", or why tag T must stay.  The stamp comes last again: nothing slow is between that and the rename.
 busy() {
-    local t=$1 mins=$2 span=$3 names l
+    local t=$1 mins=$2 span=$3 names l locks
     ! recent "$t" "$mins" "$span" || return 0
     names=$GIVEN/${t##*/}$'\n'${ROOT##*/}/${t##*/}
     case $(open_paths "$t" | mentions "$names") in
@@ -178,9 +195,12 @@ busy() {
     esac
     [[ $(awk '{ print $2 }' "$PROC/self/mounts" 2>/dev/null | mentions "$names") != yes ]] ||
         { echo "something is mounted in it"; return; }
+    locks=$(whole lock_files "$t")
+    (($? <= 128)) || { echo "its .cargo-lock files can't be read"; return; }
     while IFS= read -r l; do
+        [[ -n $l ]] || continue
         (exec 8<"$l" && lock_fd 8) 2>/dev/null || { echo "${l#"$t"/} is held"; return; }
-    done < <(find "$t" -maxdepth 4 -name .cargo-lock -type f 2>/dev/null)
+    done < <(printf '%s\n' "$locks")
     ! stamped "$t" "$mins" || { echo "used in the last $span"; return; }
     echo free
 }

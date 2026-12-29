@@ -228,20 +228,16 @@ run_restore() {
     restore_result_screen "$rc" "$1"
 }
 
-# hard_reboot, hard_poweroff: after a PASS (or 5) the person takes the stick out
-# first, and after a restore bigger than RAM systemctl and systemd-shutdown
-# may no longer be in the page cache: so the kernel's own reboot or power
-# off, through /proc/sysrq-trigger, by bash builtins only (nothing read from
-# the stick).  bko-stick-restore synced the disks before it ended; "s" syncs
-# once more.  systemctl only if the trigger can't be written.
-hard_reboot() {
-    { echo s >/proc/sysrq-trigger && echo b >/proc/sysrq-trigger; } 2>/dev/null
-    systemctl reboot
-}
-hard_poweroff() {
-    { echo s >/proc/sysrq-trigger && echo o >/proc/sysrq-trigger; } 2>/dev/null
-    systemctl poweroff
-}
+# hard_reboot, hard_poweroff: bko-stick-lib's, which says why a restore ends
+# with them.  Only these two are taken out of it, in a subshell: the whole
+# file would bring its own menu and cmdline_has, and export
+# RUSTIC_STRICT_EXIT to bko-rescue and to every shell started here.  Taken
+# when this script starts, so they are in memory once the stick is out.
+# Without them there (no such file, or an older one), systemctl.
+hard_reboot() { systemctl reboot; }
+hard_poweroff() { systemctl poweroff; }
+# shellcheck source=../../local/bin/bko-stick-lib
+eval "$(. "${BASH_SOURCE[0]%/*}/../../local/bin/bko-stick-lib" >/dev/null 2>&1; declare -f hard_reboot hard_poweroff)"
 
 # restore_result_screen STATUS any|stick: what next, from bko-stick-restore's
 # exit status (stick-restore-boot.md): 0 PASS, 1 refused before writing
@@ -294,7 +290,7 @@ restore_result_screen() {
     done
 }
 
-# Whether a stick tool (bko-stick-backup, bko-stick-restore,
+# Whether a stick tool (bko-stick-backup, bko-stick-restore, bko-stick-mondo,
 # bko-realworld-1a) holds the stick lock now, read from /proc/locks without
 # taking it: taking it, even for a moment, could make a run starting on the
 # other console refuse.

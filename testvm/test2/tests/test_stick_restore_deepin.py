@@ -1,6 +1,6 @@
 """bko-stick-restore's name for a deepin 25 on a disk it is about to erase
-(docs/design/stick-backup.md, "deepin 25"): os_of, and the confirm screen's
-lines, run alone against x13's tree split on its two filesystems; and what
+(docs/design/stick-backup.md, "deepin 25"): bko-stick-lib's os_of, and the
+confirm screen's lines, run alone against x13's tree split on its two filesystems; and what
 bko-realworld-1a says of one.  lsblk, blkid, findmnt, mount and umount are
 fakes: a "mount" copies a tree in, and "umount" refuses, as the real one,
 while something is mounted inside.  Nothing here can reach a disk."""
@@ -54,9 +54,8 @@ class Named(bd.stacks.LibBase):
         (self.t / "calls").write_text("")
         for n, body in FAKES.items():
             exe(self.t / "bin" / n, f"#!/bin/bash\nT={self.t}\n{body}\n")
-        t = RESTORE.read_text()
-        self.funcs = f"PROBE={self.t}/probe\n" + "".join(
-            function(t, n, "bko-stick-restore") for n in ("os_release_name", "pretty_name", "deepin_name", "os_of"))
+        # os_of and what it calls are bko-stick-lib's, which run_bash sources.
+        self.funcs = f"PROBE={self.t}/probe\n"
         # x13's tree, as its two filesystems are on disk.
         self.root, self.data = self.t / "vda4", self.t / "vda5"
         bd.deepin(self.root)

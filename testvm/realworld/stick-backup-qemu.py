@@ -2843,7 +2843,7 @@ def q14(a: argparse.Namespace, res: Results, stick: str, internal: str) -> None:
         while time.monotonic() < end and "==== backing up" not in vm.root("cat /run/q14.out", 30).stdout:
             time.sleep(2)
         rc, out = vm.tool("Q14", "--dry-run --password-file /run/sbk-pw")
-        res.check("Q14", rc == 2 and "another run of bko-stick-backup, bko-stick-restore or bko-realworld-1a is going" in out,
+        res.check("Q14", rc == 2 and "another run of bko-stick-backup, bko-stick-restore, bko-stick-mondo or bko-realworld-1a is going" in out,
                   f"a second run (--dry-run) is refused, exit {rc}")
         end = time.monotonic() + 1800
         while time.monotonic() < end:

@@ -1,6 +1,6 @@
 # shellcheck shell=bash
-# BackOtter rescue stick: what bko-realworld-1a, bko-stick-backup and
-# bko-stick-restore share.
+# BackOtter rescue stick: what bko-realworld-1a, bko-stick-backup,
+# bko-stick-restore and bko-stick-mondo share.
 #
 # Sourced, never run.  The caller sets, before using these:
 #   LOG      the run's log file (/dev/null until there is one)
@@ -12,7 +12,7 @@
 # and gets STICK, CONFIG_DEV (find_stick), INTERNAL and EXTERNALS (find_disks),
 # ROOTS and DEEPIN_ROOTS (find_roots); for open_source, also WORK (a private
 # directory in RAM) and KEYS (NAME=FILE key files given), and gets SRC_ROOT,
-# SRC_DOC, KEYS.
+# SRC_DOC, KEYS; for os_of, also PROBE (an empty directory it mounts at).
 #
 # The tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
 # stick_lock first, before any mount, and holds it until it exits; its EXIT
@@ -39,16 +39,17 @@ SOURCE_STATE=/run/bko-holt/source.json      # bko-holt source open's own state f
 LEFT_EMPTY=()
 LIB=$(readlink -f "${BASH_SOURCE[0]}")
 
-# stick_lock NAME [STATUS]: one lock for bko-realworld-1a, bko-stick-backup
-# and bko-stick-restore, held (by an open file) until the process exits, so a
-# crashed run leaves none.  A refusal exits with STATUS (default 2).  Run it
-# before the EXIT trap is set: a refused run must unmount nothing.
+# stick_lock NAME [STATUS]: one lock for bko-realworld-1a, bko-stick-backup,
+# bko-stick-restore and bko-stick-mondo, held (by an open file) until the
+# process exits, so a crashed run leaves none.  A refusal exits with STATUS
+# (default 2).  Run it before the EXIT trap is set: a refused run must unmount
+# nothing.
 stick_lock() {
     local rc=${2:-2}
     mkdir -p -m 700 "$RUN"
     exec {STICK_LOCK_FD}>>"$RUN/stick.lock" || { echo "$1: can't open $RUN/stick.lock" >&2; exit "$rc"; }
     if ! flock -n "$STICK_LOCK_FD"; then
-        echo "$1: another run of bko-stick-backup, bko-stick-restore or bko-realworld-1a is going ($(cat "$RUN/stick.lock.owner" 2>/dev/null || echo unknown)); wait for it to end" >&2
+        echo "$1: another run of bko-stick-backup, bko-stick-restore, bko-stick-mondo or bko-realworld-1a is going ($(cat "$RUN/stick.lock.owner" 2>/dev/null || echo unknown)); wait for it to end" >&2
         exit "$rc"
     fi
     echo "$1, pid $$, since $(date -u +%H:%M:%S) UTC" >"$RUN/stick.lock.owner"
@@ -240,6 +241,23 @@ lowmem_cap() {
     say "low-RAM mode ($why): the archiver runs with $n thread(s) (BKO_ARCHIVER_THREADS, GOMAXPROCS, RAYON_NUM_THREADS), this run $where$zram"
 }
 
+# hard_reboot, hard_poweroff: after a restore that passed (or
+# bko-stick-restore's status 5) the person takes the stick out first, and
+# after a restore bigger than RAM systemctl and systemd-shutdown may no
+# longer be in the page cache: so the kernel's own reboot or power off,
+# through /proc/sysrq-trigger, by bash builtins only (nothing read from the
+# stick).  The restore synced the disks before it ended; "s" syncs once more.
+# systemctl only if the trigger can't be written.  They call nothing else of
+# this file: the console takes these two alone out of it.
+hard_reboot() {
+    { echo s >/proc/sysrq-trigger && echo b >/proc/sysrq-trigger; } 2>/dev/null
+    systemctl reboot
+}
+hard_poweroff() {
+    { echo s >/proc/sysrq-trigger && echo o >/proc/sysrq-trigger; } 2>/dev/null
+    systemctl poweroff
+}
+
 # unbind: chroot_dump's binds of /dev, /proc, /sys and /run off $SRC again.
 # (umount --recursive takes the bind on top and what is mounted on it, not
 # what is beneath: a mount of the tree's own at $SRC/run, or the tmpfs an
@@ -300,6 +318,19 @@ live_medium() {
     rmdir "$dir" 2>/dev/null || true
     [[ -n $got && $got == "$want" ]] || return 3
     echo "$part"
+}
+
+# from_ram: run from RAM (toram): /cdrom is casper's tmpfs copy.
+from_ram() { [[ $(findmnt -nro FSTYPE /cdrom 2>/dev/null) == tmpfs ]]; }
+
+# stick_here: whether the stick this system started from is plugged in: the
+# live medium is a partition (live_medium: run from RAM, the one the command
+# line names, with this system's image).  Not run from RAM with the stick
+# pulled, nor on a CD.
+stick_here() {
+    local medium
+    medium=$(live_medium 2>/dev/null) && [[ -n $medium ]] || return 1
+    [[ -n $(lsblk -no PKNAME "$medium" 2>/dev/null | head -n 1) ]]
 }
 
 # The disk the live medium was mounted from (casper's /cdrom, or after toram
@@ -1452,13 +1483,98 @@ in_src() {
 
 # os_pretty FILE: PRETTY_NAME of os-release FILE (in_src's, the installed
 # system's), printable characters only, "unknown" when there's none.  Read
-# with sed, as bko-stick-restore's pretty_name does: the file is the source
-# disk's, and never runs as shell here.
+# with sed, as pretty_name below does: the file is the source disk's, and
+# never runs as shell here.
 os_pretty() {
     local n=
     [[ -n ${1:-} && -f $1 ]] &&
         n=$(sed -n 's/^PRETTY_NAME=//p' "$1" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]')
     echo "${n:-unknown}"
+}
+
+# os_release_name ROOT: PRETTY_NAME of the system whose root is mounted at
+# ROOT, read as text (never sourced: it is the disk's, not ours).
+os_release_name() {
+    local f p t
+    for f in etc/os-release usr/lib/os-release; do
+        p=$1/$f
+        if [[ -L $p ]]; then
+            t=$(readlink "$p")
+            [[ $t == /* ]] && p=$1$t
+        fi
+        [[ -f $p ]] || continue
+        pretty_name "$p"
+        return 0
+    done
+    return 1
+}
+
+# pretty_name FILE: the PRETTY_NAME of this os-release.
+pretty_name() {
+    sed -n 's/^PRETTY_NAME=//p' "$1" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]'
+}
+
+# deepin_name PARTITION: PRETTY_NAME of the deepin 25 whose root, PARTITION,
+# is mounted at PROBE.  Its os-release is in the layers of /usr and /etc
+# (docs/design/deepin.md), most of them on the filesystem its fstab names for
+# /persistent: that one is mounted there, read-only, for the look.  It is
+# looked for on the same disk only (a copy of this deepin on another disk has
+# the same UUIDs), and left alone when it is mounted already.  It goes through
+# a loop device, which is read-only itself: ro,noload alone doesn't keep ext4
+# from its orphan cleanup or from noting an error in the superblock.  False
+# when anything on the way is missing or damaged.
+deepin_name() {
+    local SRC=$PROBE SRC_VIEW='' at=$PROBE/persistent f uuid disk p fs dev='' name=''
+    f=$(in_src /etc/fstab)
+    [[ -n $f ]] || return 1
+    uuid=$(awk '$1 !~ /^#/ && $2 == "/persistent" { print $1; exit }' "$f" | tr -d "\"'")
+    case $uuid in
+        UUID=?*) uuid=${uuid#UUID=} ;;
+        /dev/disk/by-uuid/?*) uuid=${uuid#/dev/disk/by-uuid/} ;;
+        *) return 1 ;;
+    esac
+    disk=$(lsblk -no PKNAME "$1" 2>/dev/null | head -n 1)
+    [[ -n $disk ]] || return 1
+    while read -r p _; do
+        [[ $(blkid -p -s UUID -o value "$p" 2>/dev/null) == "$uuid" ]] && { dev=$p; break; }
+    done < <(parts_of "$disk")
+    [[ -n $dev && $dev != "$1" ]] || return 1
+    fs=$(blkid -p -s TYPE -o value "$dev" 2>/dev/null)
+    case $fs in ext2 | ext3 | ext4 | xfs) ;; *) return 1 ;; esac
+    ! findmnt -rn -S "$dev" >/dev/null || return 1
+    mount -t "$fs" -o "$(ro_opts "$fs"),loop,nodev,nosuid,noexec" "$dev" "$at" || return 1
+    if SRC_VIEW=$(deepin_view); then
+        f=$(in_src /etc/os-release /usr/lib/os-release)
+        [[ -z $f ]] || name=$(pretty_name "$f")
+    fi
+    umount "$at" || umount -l "$at"
+    [[ -n $name ]] && echo "$name"
+}
+
+# os_of PARTITION: the OS on it, if it is a root filesystem that can be
+# mounted read-only without replaying a journal (ro_opts; docs/design/
+# ro-boot.md), an ext2/3/4 or XFS through a read-only loop device as
+# deepin_name's (the person may still say no to ERASE).  A partition mounted
+# already is left alone.  A deepin 25 is named even when its layers can't be
+# read: the disk is about to be erased.
+os_of() {
+    local fs o name= r
+    fs=$(blkid -p -s TYPE -o value "$1" 2>/dev/null)
+    case $fs in
+        ext2 | ext3 | ext4 | xfs) o="$(ro_opts "$fs"),loop" ;;
+        btrfs) o=ro,rescue=nologreplay ;;
+        *) return 1 ;;
+    esac
+    ! findmnt -rn -S "$1" >/dev/null || return 1
+    mount -t "$fs" -o "$o,nodev,nosuid,noexec" "$1" "$PROBE" 2>>"$LOG" || return 1
+    for r in "$PROBE" "$PROBE/@"; do
+        name=$(os_release_name "$r") && [[ -n $name ]] && break
+    done
+    if [[ -z $name ]] && deepin_root "$PROBE"; then
+        name=$(deepin_name "$1" 2>>"$LOG") || name="deepin (version unreadable)"
+    fi
+    umount "$PROBE" 2>>"$LOG" || umount -l "$PROBE" 2>>"$LOG"
+    [[ -n $name ]] && echo "$name"
 }
 
 # esp_copies_dir: ESP_COPIES, the one directory on the stick that holds the

@@ -1,6 +1,6 @@
-//! ZFS vdev labels.  Each label holds the pool's configuration as an
-//! XDR-encoded nvlist (the format of /etc/zfs/zpool.cache too), parsed here
-//! into JSON so a pool's layout shows even when it isn't imported.
+//! ZFS vdev labels.  Each label holds the pool's configuration as an nvlist
+//! (the format of /etc/zfs/zpool.cache too), parsed here into JSON so a
+//! pool's layout shows even when it isn't imported.
 
 // A parser of on-disk bytes: here a panic is a damaged disk crashing a restore (RA3).
 #![warn(
@@ -147,20 +147,50 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     })
 }
 
+/// How deep a list may be nested: the outermost is at depth 0.
 const MAX_DEPTH: usize = 32;
+/// The most elements a pair may say it has.
 const MAX_ELEMENTS: u32 = 1 << 20;
+
+// The type of a pair's value, as libnvpair numbers them.
+const DATA_TYPE_BOOLEAN: u32 = 1;
+const DATA_TYPE_BYTE: u32 = 2;
+const DATA_TYPE_INT16: u32 = 3;
+const DATA_TYPE_UINT16: u32 = 4;
+const DATA_TYPE_INT32: u32 = 5;
+const DATA_TYPE_UINT32: u32 = 6;
+const DATA_TYPE_INT64: u32 = 7;
+const DATA_TYPE_UINT64: u32 = 8;
+const DATA_TYPE_STRING: u32 = 9;
+const DATA_TYPE_BYTE_ARRAY: u32 = 10;
+const DATA_TYPE_INT16_ARRAY: u32 = 11;
+const DATA_TYPE_UINT16_ARRAY: u32 = 12;
+const DATA_TYPE_INT32_ARRAY: u32 = 13;
+const DATA_TYPE_UINT32_ARRAY: u32 = 14;
+const DATA_TYPE_INT64_ARRAY: u32 = 15;
+const DATA_TYPE_UINT64_ARRAY: u32 = 16;
+const DATA_TYPE_STRING_ARRAY: u32 = 17;
+const DATA_TYPE_HRTIME: u32 = 18;
+const DATA_TYPE_NVLIST: u32 = 19;
+const DATA_TYPE_NVLIST_ARRAY: u32 = 20;
+const DATA_TYPE_BOOLEAN_VALUE: u32 = 21;
+const DATA_TYPE_INT8: u32 = 22;
+const DATA_TYPE_UINT8: u32 = 23;
+const DATA_TYPE_BOOLEAN_ARRAY: u32 = 24;
+const DATA_TYPE_INT8_ARRAY: u32 = 25;
+const DATA_TYPE_UINT8_ARRAY: u32 = 26;
 
 /// A packed nvlist: a 4-byte header (encoding: 0 native, as in
 /// /etc/zfs/zpool.cache; 1 XDR, as in vdev labels; then the native
-/// encoding's byte order, 1 = little-endian), then the list.
+/// encoding's byte order, 1 = little-endian), then the list.  That starts
+/// with its version and flags, 4 bytes each, in both encodings, so 12 bytes
+/// come before the first pair.
 pub fn unpack(b: &[u8]) -> Result<Value, String> {
-    if b.len() < 12 {
-        return Err("too short".into());
-    }
-    match b[0] {
-        0 => unpack_native(b),
-        1 => unpack_xdr(b),
-        e => Err(format!("unknown nvlist encoding {e}")),
+    match b.first_chunk::<12>() {
+        None => Err("too short".into()),
+        Some([0, ..]) => unpack_native(b),
+        Some([1, ..]) => unpack_xdr(b),
+        Some([e, ..]) => Err(format!("unknown nvlist encoding {e}")),
     }
 }
 

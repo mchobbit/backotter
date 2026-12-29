@@ -266,7 +266,6 @@ impl Unmounted {
 pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
     let mounts = storage.arr_at(&["mounts"]);
     let known = mounts.iter().any(|m| m.get_str("target") == Some("/"));
-    let hidden = super::freebsd::hidden_mounts(mounts);
     let fuse = by_fuse(storage);
     let disks = storage.arr_at(&["disks"]);
     disks
@@ -306,15 +305,9 @@ pub(super) fn unmounted(storage: &Value) -> Vec<Unmounted> {
             if mounts.iter().any(holds) {
                 return None;
             }
-            let of_dev = |m: &&Value| m.get_str("device") == Some(dev);
-            // (Seen: nothing mounted later at its place, nor on a directory
-            // above it.)
-            let seen = |m: &Value| {
-                let at = m.get_str("target").unwrap_or_default();
-                top(mounts, at).is_some_and(|m| of_dev(&m)) && !hidden.iter().any(|(h, _)| std::ptr::eq(*h, m))
-            };
-            let covered = mounts.iter().any(|m| of_dev(&m));
-            if !ours || mounts.iter().filter(of_dev).any(seen) {
+            let mut its = (0..mounts.len()).filter(|i| mounts[*i].get_str("device") == Some(dev)).peekable();
+            let covered = its.peek().is_some();
+            if !ours || its.any(|i| !super::freebsd::is_covered(mounts, i)) {
                 return None;
             }
             let label = c.get_str("label").filter(|l| !l.is_empty());
@@ -616,6 +609,7 @@ impl crate::load::commands::Builder<'_> {
     /// them that file system comes back empty, its files in the one above.
     /// (Linux's: load/unlisted.rs.)
     pub(crate) fn by_hand_mounts(&mut self, ms: &mut Vec<(String, Cmd)>) {
+        self.doubled_notes();
         for (at, kind, src, m) in self.no_fstab_line() {
             let Some(dev) = self.names.dev(&src) else {
                 continue;
@@ -636,7 +630,15 @@ impl crate::load::commands::Builder<'_> {
                 self.notes.push(format!("fstab has no line for /: {src}, which it was mounted from when the dump was made, is mounted there for the restore; the restored system has to find it as the source did (by vfs.root.mountfrom in its loader.conf, as a rule)"));
                 self.opts.target.clone()
             } else {
-                self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, though fstab has no line for it: mounted there for the restore, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't"));
+                // (`bsd_unmounted_note` says that no backup has its files.)
+                let all = self.layout.arr(&["storage", "mounts"]);
+                let hid = all.iter().position(|x| *x == m).is_some_and(|i| super::freebsd::is_covered(all, i));
+                let so = if hid {
+                    "and what the backup has there, another mount's files, goes onto it"
+                } else {
+                    "so that its files go back on it"
+                };
+                self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, though fstab has no line for it: mounted there for the restore, {so}; the restored fstab doesn't list it, as the source's didn't"));
                 format!("{}{at}", self.opts.target)
             };
             ms.push((
@@ -647,28 +649,27 @@ impl crate::load::commands::Builder<'_> {
         }
     }
 
+    /// The notes on those that `by_hand_mounts` passes over, though the backup has their
+    /// files: a mount at the same place showed them (a nullfs of the place itself, a
+    /// unionfs).
+    fn doubled_notes(&mut self) {
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let on = |i: usize| mounts[i].get_str("device");
+        let seen = |i: &usize| !super::freebsd::is_covered(mounts, *i);
+        let again = |i: &usize| {
+            let same = |x: &Value| x.get_str("target") == mounts[*i].get_str("target");
+            mounts[i + 1..].iter().any(same) && !(0..mounts.len()).any(|j| j != *i && on(j) == on(*i))
+        };
+        let its = (0..mounts.len()).filter(|i| on(*i).is_some() && seen(i) && again(i));
+        let its: Vec<_> = its.filter_map(|i| self.unlisted(&mounts[i])).collect();
+        for (at, kind, src, _) in its {
+            self.notes.push(format!("the {kind} on {src} was mounted at {at} when the dump was made, with another mount of the same files over it, and fstab has no line for it: it isn't mounted for the restore, so it comes back empty, and its files, which the backup has, go into the file system below {at}"));
+        }
+    }
+
     /// `by_hand_mounts`'s mounts: mount point, type, device, the dump's
     /// record.
     fn no_fstab_line(&self) -> Vec<(String, String, String, Value)> {
-        if self.fam != Some(super::Family::FreeBsd) {
-            return vec![];
-        }
-        let listed = self.layout.arr(&["storage", "fstab"]);
-        let of = |m: &Value| {
-            let (at, kind) = (m.get_str("target")?, m.get_str("fstype")?);
-            let src = super::geli::fstab_src(self.layout, m, m.get_str("device")?.to_string());
-            let dev = self.names.dev(&src)?;
-            let ours = matches!(kind, "ufs" | "msdosfs")
-                && !listed.iter().any(|e| {
-                    // (Its line may name the place through a link.)
-                    let same = e.get_str("file") == Some(at)
-                        || e.get_str("resolves_to") == m.get_str("device");
-                    same && !self.line_off(e)
-                })
-                && self.filesystems.iter().any(|(d, ..)| *d == dev)
-                && crate::load::commands::safe_target_subpath(at);
-            ours.then(|| (at.to_string(), kind.to_string(), src, m.clone()))
-        };
         let mounts = self.layout.arr(&["storage", "mounts"]);
         mounts
             .iter()
@@ -680,8 +681,30 @@ impl crate::load::commands::Builder<'_> {
                 mounts[i + 1..].iter().all(|x| x.get_str("target") != at)
                     && !self.was_hidden(source, at.unwrap_or_default())
             })
-            .filter_map(|(_, m)| of(m))
+            .filter_map(|(_, m)| self.unlisted(m))
             .collect()
+    }
+
+    /// M, one of the dump's mounts, as `no_fstab_line` has it, if it is of a partition
+    /// that load makes again and no line of fstab mounts it.
+    fn unlisted(&self, m: &Value) -> Option<(String, String, String, Value)> {
+        if self.fam != Some(super::Family::FreeBsd) {
+            return None;
+        }
+        let listed = self.layout.arr(&["storage", "fstab"]);
+        let (at, kind) = (m.get_str("target")?, m.get_str("fstype")?);
+        let src = super::geli::fstab_src(self.layout, m, m.get_str("device")?.to_string());
+        let dev = self.names.dev(&src)?;
+        let ours = matches!(kind, "ufs" | "msdosfs")
+            && !listed.iter().any(|e| {
+                // (Its line may name the place through a link.)
+                let same = e.get_str("file") == Some(at)
+                    || e.get_str("resolves_to") == m.get_str("device");
+                same && !self.line_off(e)
+            })
+            && self.filesystems.iter().any(|(d, ..)| *d == dev)
+            && crate::load::commands::safe_target_subpath(at);
+        ours.then(|| (at.to_string(), kind.to_string(), src, m.clone()))
     }
 
     /// Whether nothing was mounted by E, a line of fstab, when the dump was
@@ -783,7 +806,11 @@ impl crate::load::commands::Builder<'_> {
         } else {
             ("was mounted nowhere", "mount it")
         };
-        let text = format!("{src}: WARNING: its {is} is made anew, EMPTY: it {was} when the dump was made{line}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {then} and back up again (or back it up another way) before restoring onto that disk");
+        let (anew, instead) = match self.nullfs_over(src).filter(|_| u.covered) {
+            Some(at) => ("without its files", format!(", what the backup has at {at}, the other mount's files, goes into it instead")),
+            None => ("EMPTY", String::new()),
+        };
+        let text = format!("{src}: WARNING: its {is} is made anew, {anew}: it {was} when the dump was made{line}, so no backup of files has what was on it{instead}, and whatever the target holds there is erased; if it holds data, {then} and back up again (or back it up another way) before restoring onto that disk");
         let mut n = Note::new(NoteCode::NotRestored, text)
             .with("device", src)
             .with("what", "unmounted_fs");
@@ -791,6 +818,24 @@ impl crate::load::commands::Builder<'_> {
             n = n.with("mount", file.as_str());
         }
         self.coded_note(n);
+    }
+
+    /// Where SRC, a partition that another mount hid, is mounted for the restore all the
+    /// same: only a nullfs hid it (`hidden_mounts` has none of those).
+    fn nullfs_over(&self, src: &str) -> Option<String> {
+        let mounts = self.layout.arr(&["storage", "mounts"]);
+        let (i, m) = mounts.iter().enumerate().rfind(|(_, m)| m.get_str("device") == Some(src))?;
+        let at = m.get_str("target")?;
+        if self.was_hidden(m.get_str("source")?, at) {
+            return None;
+        }
+        let its = |e: &&Value| e.get_str("resolves_to") == Some(src);
+        let line = self.layout.arr(&["storage", "fstab"]).iter().find(its);
+        let there = match line {
+            Some(e) => !self.line_off(e),
+            None => mounts[i + 1..].iter().all(|x| x.get_str("target") != Some(at)),
+        };
+        there.then(|| at.to_string())
     }
 
     /// `FreeBSD`: whether fstab's line E (at FILE, on SRC) isn't mounted for the

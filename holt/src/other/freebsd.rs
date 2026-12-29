@@ -2619,6 +2619,53 @@ pub(super) mod tests {
         }
     }
 
+    /// The dump, the plan and the refusal have one rule for what hides a partition
+    /// (`is_covered`): a nullfs of its own place doesn't; one on that place, or on a
+    /// directory above it, does, though the partition is mounted for the restore.
+    #[test]
+    fn a_ufs_under_a_nullfs_is_refused_where_the_dump_warns() {
+        let mut img = gpt_disk(1, &[(UFS_T, 40, 8150)]);
+        put_ufs(&mut img, 40);
+        let line = "/dev/vtbd1p1\t/srv/data\tufs\trw";
+        for listed in [true, false] {
+            let (t, r, _) = uefi_ufs("fbsd-nullfs", "/dev/vtbd0p2", Some((img.clone(), line)));
+            let answers = r.answers;
+            let fstab = if listed { format!("{line}\t2\t2\n") } else { String::new() };
+            t.file("/etc/fstab", format!("/dev/vtbd0p2\t/\tufs\trw\t1\t1\n{fstab}"));
+            for (over, hid) in [("/srv/data\t/srv/data", false), ("/home\t/srv/data", true), ("/home\t/srv", true)] {
+                let mounts = format!("/dev/vtbd0p2\t/\tufs\trw\t1 1\n{line}\t0 0\n{over}\tnullfs\trw\t0 0\n");
+                let mut r = crate::sys::FakeRunner::default();
+                r.answers.clone_from(&answers);
+                t.file("/dev/vtbd1", img.clone());
+                let (v, b, _) = dump_and_plan(&t, r.with("mount -p", &mounts));
+                let what = format!("{over:?} {listed}");
+                assert!(b.problems.is_empty(), "{what}: {:?}", b.problems);
+                let warned = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str).any(|w| w.starts_with("/dev/vtbd1p1 is mounted at /srv/data, and "));
+                assert_eq!(warned, hid, "{what}");
+                let there = b.stage(crate::load::Stage::Mount).iter().any(|c| c.argv.last().is_some_and(|x| x == "/mnt/bko-target/srv/data"));
+                // (As before 2026-12-29: by hand, not with another at the same place.)
+                assert_eq!(there, listed || over.ends_with("/srv"), "{what}");
+
+                let of = |s: &str| b.notes.iter().filter(|n| n.contains(s)).count();
+                assert_eq!(of("vtbd1p1: WARNING: its ufs is made anew, "), usize::from(hid), "{what}: {:?}", b.notes);
+                let into = "made anew, without its files: it was covered by another mount when the dump was made";
+                assert_eq!(of(into), usize::from(hid && there), "{what}: {:?}", b.notes);
+                assert_eq!(of("what the backup has at /srv/data, the other mount's files, goes into it instead"), usize::from(hid && there), "{what}: {:?}", b.notes);
+                assert_eq!(of("its files go back on it"), 0, "{what}: {:?}", b.notes);
+                assert_eq!(of("and what the backup has there, another mount's files, goes onto it"), usize::from(hid && there && !listed), "{what}: {:?}", b.notes);
+                assert_eq!(of("so it comes back empty, and its files, which the backup has, go into the file system below /srv/data"), usize::from(!hid && !listed), "{what}: {:?}", b.notes);
+
+                let l = crate::load::layout::Layout::from_json(v).unwrap();
+                let p = only_copies(&t, &answers, &l, &img, &[("vtbd1", "vtbd1")], &[]);
+                assert_eq!(p.len(), usize::from(hid), "{what}: {p:?}");
+                if hid {
+                    assert_eq!((p[0].str_field("dev"), p[0].str_field("why")), (Some("vtbd1p1"), Some("hidden")), "{what}");
+                    assert!(p[0].contains("another mount covered it when the dump was made"), "{what}: {}", p[0].text);
+                }
+            }
+        }
+    }
+
     /// The second review: fstab has `noauto /mnt` for a disk that isn't there,
     /// and a UFS was mounted there by hand: it came back empty, its files in
     /// the root, and nothing said so.

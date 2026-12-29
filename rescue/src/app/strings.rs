@@ -1506,13 +1506,14 @@ pub fn only_copy(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, d
         Lack::Unknown => "and the backup has none of its files, or not all of them.  This is the only copy of the files the backup doesn't have.".to_string(),
     };
     let (anew, end) = anew_as(lack);
+    let anew = if lack == Lack::Fuse { "leaves its place EMPTY".to_string() } else { format!("makes it {anew}") };
     let too = kept_by_none(lack);
     // (With a way the first is what to do before a backup.)
     let keep = only_copy_keep(lack, way);
     let say_no = if keep.starts_with("copy off") { "say No and" } else { "say No," };
     format!(
         "{dev}{what} is{on} right now, {why}\n\n\
-         If you go on, the restore erases {dev} and makes it {anew}.  Nothing can give those files back after that.  To keep them, {say_no} {keep}{too}.\n\n\
+         If you go on, the restore erases {dev} and {anew}.  Nothing can give those files back after that.  To keep them, {say_no} {keep}{too}.\n\n\
          Erase {dev} and restore it {end}?"
     )
 }
@@ -1606,8 +1607,12 @@ fn lacks(lack: Lack, dev: &str) -> (String, &'static str) {
     (why, of)
 }
 /// `only_copy` where it can't be told whether what is there is the one the dump
-/// found or an earlier restore's (its `undated`).
+/// found or an earlier restore's, or whether the backup has its files (its `undated`).
 pub fn only_copy_undated(lack: Lack, dev: &str, ty: Option<&str>, mount: Option<&str>, disk: Option<&str>, way: Option<&str>) -> String {
+    // (It is the one that the dump found: load makes nothing on another system's.)
+    if lack == Lack::Fuse {
+        return only_copy(lack, dev, ty, mount, disk, way);
+    }
     let what = type_and_line(ty, mount);
     let on = disk.map(|d| format!(" on {d}")).unwrap_or_default();
     let (why, of) = lacks(lack, dev);

@@ -4201,6 +4201,29 @@ fn what_backotter_does_not_restore_is_erased_only_on_a_yes() {
     assert!(!q.contains("nothing had it mounted"), "{q}");
 }
 
+/// The same of an ext4, an XFS or a btrfs, which bko-holt restores on Linux, and so
+/// doesn't call `left_empty`: on FreeBSD it makes none, so none is an earlier restore's.
+#[test]
+fn what_fuse_may_have_mounted_is_no_earlier_restores() {
+    for ty in ["ext4", "xfs", "btrfs"] {
+        let json = format!(r#"{{"code": "only_copy", "text": "x", "dev": "vtbd1p1", "target": "vtbd1", "type": "{ty}", "mount": "", "why": "fuse", "way": null, "undated": true}}"#);
+        let p = plan::problem(&crate::json::parse(&json).unwrap());
+        let mut t = disks_t("app-lovelace", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+        ui.done();
+        let q = one_spaced(&ui.flat(s::ONLY_COPY_PART_TITLE, 0));
+        for x in [
+            &format!("vtbd1p1 ({ty}) is on /dev/vtbd1 right now, and this may be its only copy: when the backup was made, something was mounted by FUSE"),
+            "the restore erases vtbd1p1 and leaves its place EMPTY.",
+            "say No and copy off what it holds, or back it up another way.",
+        ] {
+            assert!(q.contains(x), "{x:?}: {q}");
+        }
+        assert!(!q.contains("earlier restore") && !q.contains("anew") && !q.contains("mount it"), "{q}");
+    }
+}
+
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
 /// the files, so the question doesn't say that it has none, but where they
 /// go, and that the device comes back empty.

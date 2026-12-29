@@ -25715,7 +25715,10 @@ fn a_dataset_counted_empty_that_takes_room_is_said() {
     let lost = notes.iter().find(|n| n.starts_with("ZFS datasets that weren't mounted when the dump was made, so")).unwrap();
     assert!(lost.contains(": zroot/big (5 GiB), zroot/unknown; they are made empty ("), "{lost}");
     let small = notes.iter().find(|n| n.contains("take no more room than an empty one")).unwrap();
-    assert!(small.contains("zroot/snaps (96 KiB), zroot/top/below (96 KiB);"), "{small}");
+    assert!(!small.contains("zroot/snaps") && !small.contains("zroot/top"), "{small}");
+    let snaps = notes.iter().find(|n| n.contains("its snapshots hold")).unwrap();
+    let held = "(its snapshots hold about 3 GiB, which no backup has)";
+    assert!(snaps.contains(&format!("but with snapshots: zroot/snaps {held}, zroot/top/below {held}; they are made empty, without the snapshots, and a restore doesn't ask first")), "{snaps}");
     for ds in ["zroot/limit", "zroot/empty", "zroot/top ("] {
         assert!(!notes.iter().any(|n| n.starts_with("ZFS ") && n.contains(ds)), "{ds}: {notes:?}");
     }
@@ -25726,6 +25729,46 @@ fn a_dataset_counted_empty_that_takes_room_is_said() {
     let warned = crate::report::unmounted_data(all, Some("zroot/ROOT/default"));
     assert!(warned.iter().any(|w| w.contains("zroot/big (5 GiB)")), "{warned:?}");
     assert!(!warned.iter().any(|w| w.contains("zroot/empty") || w.contains("zroot/limit")), "{warned:?}");
+}
+
+/// What its snapshots hold is reckoned from `used`, which has other things too: a
+/// pool's own dataset ZFS's data, one with a `reservation` below it, or its own
+/// `refreservation`, that room.  It makes a note at most, never a refusal (the
+/// check of 2026-12-29).
+#[test]
+fn what_snapshots_hold_is_never_refused() {
+    let (kib, mib, gib) = (1u64 << 10, 1u64 << 20, 1u64 << 30);
+    let text = |n: u64| n.to_string();
+    let idle = |refers: u64, used: u64| [("mounted", "no".to_string()), ("objects", "2".into()), ("referenced", text(refers)), ("used", text(used))];
+    let sets = [
+        ("zroot/up", idle(300 * kib, 5 * gib + 300 * kib), ("", String::new())),
+        ("zroot/up/kept", idle(96 * kib, 96 * kib), ("reservation", text(5 * gib))),
+        ("zroot/room", idle(96 * kib, 2 * gib), ("refreservation", text(2 * gib))),
+        ("zroot/wide", idle(300 * kib, 40 * mib + 300 * kib), ("", String::new())),
+    ];
+    let fields: Vec<Vec<(&str, &str)>> = sets.iter().map(|(_, f, _)| f.iter().map(|(k, x)| (*k, x.as_str())).collect()).collect();
+    let props: Vec<Vec<(&str, &str)>> = sets.iter().map(|(.., (k, x))| if k.is_empty() { vec![] } else { vec![(*k, x.as_str())] }).collect();
+    let all: Vec<_> = (0..sets.len()).map(|i| (sets[i].0, fields[i].as_slice(), props[i].as_slice())).collect();
+    let v = freebsd_zfs_with(&[], &all);
+    let notes: Vec<String> = freebsd_plan(&v).notes.into_iter().filter(|n| n.starts_with("ZFS datasets")).collect();
+    for ds in ["zroot/up", "zroot/room"] {
+        assert!(!notes.iter().any(|n| n.contains(ds)), "{ds}: {notes:?}");
+    }
+    assert!(notes.iter().any(|n| n.contains("snapshots: zroot/wide (its snapshots hold about 40 MiB, which no backup has);")), "{notes:?}");
+    let l = Layout::from_json(v).unwrap();
+    for (ds, ..) in &sets {
+        assert!(!crate::load::zfslost::accepts(&l, ds), "{ds}");
+    }
+
+    // The pool's own, empty, on a GhostBSD: 1.2 MiB of `used` are ZFS's.
+    let mut v = corpus_value("ghostbsd26-zfs");
+    for d in at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]).as_array_mut().unwrap() {
+        if d.get_str("name") == Some("zroot") {
+            d.put("objects", 2u64);
+        }
+    }
+    let notes = freebsd_plan(&v).notes;
+    assert!(!notes.iter().any(|n| n.contains("zroot (")), "{notes:?}");
 }
 
 /// BSD night Z: `.zfs` of a dataset with snapdir=visible is in a backup of the

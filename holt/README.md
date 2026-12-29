@@ -799,7 +799,8 @@ hand, then `--only boot`.
   off first (`zfs send`; vzdump).  Not refused: a blank or other disk, a
   dataset of 256 KiB or less, a clone with next to nothing of its own (a note
   names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty
-  (no files, 1 MiB at most, and no more than that in snapshots),
+  (no files, 1 MiB at most; if its snapshots hold more than that, a note says
+  about how much),
   and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
@@ -1080,7 +1081,9 @@ or by `bectl mount`.  Not in the backup, and so:
 - What another mount hid, mounted later at the same place or on a directory
   above it: it comes back empty.  `dump` warns of it, and `load` says it.  (A
   nullfs hides too, but not one of the place itself.  `load` mounts what a
-  nullfs hid all the same, and the nullfs' files go into it.)
+  nullfs hid all the same, and the nullfs' files go into it.  A partition with
+  a nullfs of its own place on it, and no line in fstab, isn't mounted: its
+  files go into the file system below, and a note says so.)
 - What a ZFS volume holds, other than a UFS that the source had mounted, by
   /dev/zvol/VOLUME or by its label (/dev/ufs/NAME): the volume comes back
   empty, and `load` says so.  A UFS that wasn't mounted, but is in fstab, is

@@ -59,6 +59,8 @@ struct Set {
     /// What it refers to, and a volume's size.
     bytes: Option<u64>,
     size: Option<u64>,
+    /// What its snapshots hold, about: by our reckoning (`sets`).
+    snapshots: u64,
     kind: Kind,
 }
 
@@ -68,6 +70,8 @@ enum Kind {
     Lost,
     /// `SMALL`.
     Small,
+    /// As good as nothing, but its snapshots hold more than `OWN`.
+    Snapshots,
     /// `OWN`.
     Clone,
 }
@@ -199,13 +203,13 @@ fn sets(layout: &Layout) -> Vec<Set> {
     let (by, (hidden, devs)) = (By::of(layout), hidden(layout));
     let number = |d: &Value, k: &str| d.get(k).and_then(Value::as_u64);
     let all = layout.arr(&["storage", "zfs", "tools", "datasets"]);
-    // What those right below each have in all.
+    // What those right below each take in all, with the room kept for them.
     let mut below: BTreeMap<&str, u64> = BTreeMap::new();
     for d in all {
         let up = d.get_str("name").and_then(|n| n.rsplit_once('/'));
         if let Some(((up, _), used)) = up.zip(number(d, "used")) {
             let sum = below.entry(up).or_default();
-            *sum = sum.saturating_add(used);
+            *sum = sum.saturating_add(used.max(kept_for(d, "reservation")));
         }
     }
     let set = |d: &Value| {
@@ -216,12 +220,15 @@ fn sets(layout: &Layout) -> Vec<Set> {
         let hidden = hidden.contains(&name) || ufs && devs.iter().any(|x| is_on_volume(d, x, &name));
         let beside = by.beside.iter().any(|p| name.split('/').next() == Some(p));
         let idle = || d.get_str("mounted") == Some("no") && !by.read(d);
-        // (Its snapshots may hold what it doesn't any more: the rest of `used`.)
-        let snapshots = || {
-            let own = used.unwrap_or(u64::MAX).saturating_sub(bytes.unwrap_or(0));
-            own.saturating_sub(below.get(name.as_str()).copied().unwrap_or(0))
-        };
-        let empty = || !hidden && crate::report::holds_none(d) && snapshots() <= OWN;
+        // (Its snapshots may hold what it doesn't any more: the rest of `used`, by our
+        // reckoning, so this only makes a note, and refuses nothing.  Of a pool's own
+        // dataset that has ZFS's own data too.)
+        let its = bytes.unwrap_or(0).max(kept_for(d, "refreservation"));
+        let its = its.saturating_add(below.get(name.as_str()).copied().unwrap_or(0));
+        let own = used.filter(|_| name.contains('/')).unwrap_or(0);
+        let snapshots = own.saturating_sub(its);
+        let none = !hidden && !volume && crate::report::holds_none(d);
+        let empty = || none && snapshots <= OWN;
         let there = if volume {
             for_system(layout, &name) || volume_read(layout, &name, &devs, beside)
         } else {
@@ -233,8 +240,8 @@ fn sets(layout: &Layout) -> Vec<Set> {
         let cloned = d.get_str("origin").is_some_and(|o| !matches!(o, "" | "-"));
         let kind = if cloned && used.is_some_and(|u| u <= OWN) {
             Kind::Clone
-        } else if !volume && bytes.is_some_and(|b| b <= SMALL) {
-            Kind::Small
+        } else if !volume && (none || bytes.is_some_and(|b| b <= SMALL)) {
+            if snapshots > OWN { Kind::Snapshots } else { Kind::Small }
         } else {
             Kind::Lost
         };
@@ -247,11 +254,19 @@ fn sets(layout: &Layout) -> Vec<Set> {
             beside,
             bytes,
             size,
+            snapshots,
             kind,
         };
         (!by.answers(&set)).then_some(set)
     };
     all.iter().filter_map(set).collect()
+}
+
+/// The room that dataset D keeps by its property KEY, `reservation` (it and all below it;
+/// in the `used` of the one above it alone) or `refreservation` (it alone).
+fn kept_for(d: &Value, key: &str) -> u64 {
+    let kept = d.str_at(&["properties", key, "value"]);
+    kept.and_then(|x| x.parse().ok()).unwrap_or(0)
 }
 
 /// Whether the backup has dataset NAME.  BESIDE: of a pool that the stick didn't open
@@ -584,8 +599,8 @@ impl Builder<'_> {
     /// The notes on the datasets that nothing had mounted when the dump was made, so
     /// that no backup has them (audit zfs-8): made empty.  One for those that
     /// `problems` refuses where a target has them, and one each for those that it
-    /// doesn't, as they are `SMALL`, or clones with nothing of their OWN.  Not of a
-    /// pool that this restore makes nothing of.
+    /// doesn't, as they are `SMALL` (with big snapshots or without), or clones with
+    /// nothing of their OWN.  Not of a pool that this restore makes nothing of.
     pub(crate) fn unmounted_note(&mut self) {
         let mut sets = sets(self.layout);
         let made = |x: &Set| self.zname(x.name.split('/').next().unwrap_or_default());
@@ -616,6 +631,7 @@ impl Builder<'_> {
         };
         let mut notes = Vec::new();
         let (lost, small, clones) = (of(Kind::Lost), of(Kind::Small), of(Kind::Clone));
+        let snapshots = of(Kind::Snapshots);
         if !lost.is_empty() {
             notes.push(format!(
                 "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}; they are made empty{} (mount them, or load their keys, and dump and back up again to have them)",
@@ -640,6 +656,13 @@ impl Builder<'_> {
                 "ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more ({} at most): {}; they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again",
                 human(SMALL),
                 listed(&small, shown)
+            ));
+        }
+        if !snapshots.is_empty() {
+            let held = |x: &Set| format!("{} (its snapshots hold about {}, which no backup has)", x.name, human(x.snapshots));
+            notes.push(format!(
+                "ZFS datasets that weren't mounted when the dump was made, with as good as nothing in them now but with snapshots: {}; they are made empty, without the snapshots, and a restore doesn't ask first: to keep what they hold, copy it off first (`zfs send`)",
+                listed(&snapshots, held)
             ));
         }
         if !clones.is_empty() {

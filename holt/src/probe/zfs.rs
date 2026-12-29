@@ -11,7 +11,7 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, be32, be64};
+use crate::bytes::{ByteSource, hex};
 use crate::json::{Obj, Value};
 
 /// The size of a label, which starts at a multiple of it.
@@ -194,135 +194,162 @@ pub fn unpack(b: &[u8]) -> Result<Value, String> {
     }
 }
 
+/// The XDR encoding: big-endian, everything in multiples of 4 bytes.  A list
+/// is its version and flags, then its pairs.  Each pair is its size here and
+/// its size in memory, the name, type and element count, then the value; two
+/// sizes of 0 end the list.
+fn unpack_xdr(b: &[u8]) -> Result<Value, String> {
+    let (_header, rest) = b.split_at(4);
+    Xdr { rest }.list(0)
+}
+
 struct Xdr<'a> {
-    b: &'a [u8],
-    i: usize,
+    /// What is still to be read.
+    rest: &'a [u8],
 }
 
 impl Xdr<'_> {
-    fn u32(&mut self) -> Result<u32, String> {
-        if self.i + 4 > self.b.len() {
-            return Err("nvlist truncated".into());
+    /// The list that starts here, inside DEPTH others.
+    fn list(&mut self, depth: usize) -> Result<Value, String> {
+        // autorewritten
+        if depth > MAX_DEPTH {
+            return Err("nvlist nested too deeply".into());
         }
-        let v = be32(self.b, self.i);
-        self.i += 4;
-        Ok(v)
-    }
-    fn i32(&mut self) -> Result<i32, String> {
-        self.u32().map(|v| v as i32)
-    }
-    fn u64(&mut self) -> Result<u64, String> {
-        if self.i + 8 > self.b.len() {
-            return Err("nvlist truncated".into());
+        let _version = self.u32()?;
+        let _flags = self.u32()?;
+        let mut list = Obj::new();
+        loop {
+            let pair = self.rest;
+            let size = self.u32()? as usize;
+            let size_in_memory = self.u32()?;
+            if size == 0 && size_in_memory == 0 {
+                return Ok(list.build());
+            }
+            // The size counts its own two fields, 8 bytes, too.
+            let next_pair = pair
+                .get(size..)
+                .filter(|_| size >= 8)
+                .ok_or("bad nvpair size")?;
+            let name = self.string()?;
+            let data_type = self.u32()?;
+            let nelem = self.u32()?;
+            if nelem > MAX_ELEMENTS {
+                return Err("nvpair has too many elements".into());
+            }
+            let value = match self.value(data_type, nelem, depth)? {
+                Some(value) => value,
+                None => {
+                    self.rest = next_pair;
+                    Value::Null
+                }
+            };
+            // A pair's size covers its embedded lists too.
+            if self.rest.len() != next_pair.len() {
+                return Err(format!("nvpair {name} size mismatch"));
+            }
+            list.put(&name, value);
         }
-        let v = be64(self.b, self.i);
-        self.i += 8;
-        Ok(v)
     }
-    fn opaque(&mut self, n: usize) -> Result<&[u8], String> {
-        let padded = n.checked_add(3).ok_or("bad length")? & !3;
-        if self.i + padded > self.b.len() {
-            return Err("nvlist truncated".into());
+
+    /// The value of a pair in a list at DEPTH; None, and nothing read, for a
+    /// type not known here (double, ...).
+    fn value(&mut self, data_type: u32, nelem: u32, depth: usize) -> Result<Option<Value>, String> {
+        // autorewritten
+        Ok(Some(match data_type {
+            DATA_TYPE_BOOLEAN => true.into(), // it has no value: present means true
+            DATA_TYPE_BOOLEAN_VALUE => self.boolean()?.into(),
+            // XDR has no integer of under 32 bits: each of these fills an int.
+            DATA_TYPE_BYTE | DATA_TYPE_INT8 | DATA_TYPE_UINT8 | DATA_TYPE_INT16
+            | DATA_TYPE_UINT16 | DATA_TYPE_INT32 => self.i32()?.into(),
+            DATA_TYPE_UINT32 => self.u32()?.into(),
+            DATA_TYPE_INT64 => self.i64()?.into(),
+            DATA_TYPE_UINT64 | DATA_TYPE_HRTIME => self.u64()?.into(),
+            DATA_TYPE_STRING => self.string()?.into(),
+            DATA_TYPE_NVLIST => self.list(depth + 1)?,
+
+            DATA_TYPE_BYTE_ARRAY => hex(self.opaque(nelem as usize)?).into(),
+            DATA_TYPE_BOOLEAN_ARRAY => self.counted_array(nelem, Self::boolean)?,
+            DATA_TYPE_INT8_ARRAY
+            | DATA_TYPE_UINT8_ARRAY
+            | DATA_TYPE_INT16_ARRAY
+            | DATA_TYPE_UINT16_ARRAY
+            | DATA_TYPE_INT32_ARRAY => self.counted_array(nelem, Self::i32)?,
+            DATA_TYPE_UINT32_ARRAY => self.counted_array(nelem, Self::u32)?,
+            DATA_TYPE_INT64_ARRAY => self.counted_array(nelem, Self::i64)?,
+            DATA_TYPE_UINT64_ARRAY => self.counted_array(nelem, Self::u64)?,
+            DATA_TYPE_STRING_ARRAY => self.array(nelem, Self::string)?,
+            DATA_TYPE_NVLIST_ARRAY => self.array(nelem, |xdr| xdr.list(depth + 1))?,
+            _ => return Ok(None),
+        }))
+    }
+
+    /// An array of numbers, which starts with the element count once more.
+    fn counted_array<T: Into<Value>>(
+        &mut self,
+        nelem: u32,
+        element: fn(&mut Self) -> Result<T, String>,
+    ) -> Result<Value, String> {
+        if self.u32()? != nelem {
+            return Err("array count mismatch".into());
         }
-        let s = &self.b[self.i..self.i + n];
-        self.i += padded;
-        Ok(s)
+        self.array(nelem, element)
     }
+
+    fn array<T: Into<Value>>(
+        &mut self,
+        nelem: u32,
+        element: impl Fn(&mut Self) -> Result<T, String>,
+    ) -> Result<Value, String> {
+        // autorewritten
+        let mut elements = Vec::new();
+        for _ in 0..nelem {
+            elements.push(element(self)?.into());
+        }
+        Ok(Value::Arr(elements))
+    }
+
     fn string(&mut self) -> Result<String, String> {
-        let n = self.u32()? as usize;
-        Ok(String::from_utf8_lossy(self.opaque(n)?).into_owned())
+        let len = self.u32()? as usize;
+        Ok(String::from_utf8_lossy(self.opaque(len)?).into_owned())
     }
-}
 
-fn unpack_xdr(b: &[u8]) -> Result<Value, String> {
-    let mut x = Xdr { b, i: 4 };
-    nvlist(&mut x, 0)
-}
+    /// LEN bytes, which are padded to a multiple of 4.
+    fn opaque(&mut self, len: usize) -> Result<&[u8], String> {
+        let padded_len = len.checked_next_multiple_of(4).ok_or("bad length")?;
+        let (padded, rest) = self
+            .rest
+            .split_at_checked(padded_len)
+            .ok_or("nvlist truncated")?;
+        self.rest = rest;
+        let (bytes, _padding) = padded.split_at(len);
+        Ok(bytes)
+    }
 
-fn nvlist(x: &mut Xdr<'_>, depth: usize) -> Result<Value, String> {
-    if depth > MAX_DEPTH {
-        return Err("nvlist nested too deeply".into());
+    fn boolean(&mut self) -> Result<bool, String> {
+        Ok(self.u32()? != 0)
     }
-    let _version = x.i32()?;
-    let _flags = x.u32()?;
-    let mut o = Obj::new();
-    loop {
-        let start = x.i;
-        let encoded = x.u32()? as usize;
-        let decoded = x.u32()?;
-        if encoded == 0 && decoded == 0 {
-            break;
-        }
-        if encoded < 8 || start + encoded > x.b.len() {
-            return Err("bad nvpair size".into());
-        }
-        let name = x.string()?;
-        let typ = x.i32()?;
-        let nelem = x.u32()?;
-        if nelem > MAX_ELEMENTS {
-            return Err("nvpair has too many elements".into());
-        }
-        let v = match typ {
-            1 => Value::Bool(true), // DATA_TYPE_BOOLEAN: present means true
-            2 | 3 | 4 | 5 | 22 | 23 => Value::Int(i64::from(x.i32()?)), // byte, int16, uint16, int32, int8, uint8
-            6 => Value::UInt(u64::from(x.u32()?)),
-            7 => Value::Int(x.u64()? as i64),
-            8 | 18 => Value::UInt(x.u64()?), // uint64, hrtime
-            21 => Value::Bool(x.u32()? != 0),
-            9 => Value::Str(x.string()?),
-            10 => Value::Str(crate::bytes::hex(x.opaque(nelem as usize)?)),
-            11..=16 | 24..=26 => {
-                let count = x.u32()?;
-                if count != nelem {
-                    return Err("array count mismatch".into());
-                }
-                let wide = matches!(typ, 15 | 16);
-                let mut a = Vec::with_capacity(nelem.min(4096) as usize);
-                for _ in 0..nelem {
-                    a.push(if wide {
-                        if typ == 15 {
-                            Value::Int(x.u64()? as i64)
-                        } else {
-                            Value::UInt(x.u64()?)
-                        }
-                    } else if typ == 24 {
-                        Value::Bool(x.u32()? != 0)
-                    } else if typ == 14 {
-                        Value::UInt(u64::from(x.u32()?))
-                    } else {
-                        Value::Int(i64::from(x.i32()?))
-                    });
-                }
-                Value::Arr(a)
-            }
-            17 => {
-                let mut a = Vec::new();
-                for _ in 0..nelem {
-                    a.push(Value::Str(x.string()?));
-                }
-                Value::Arr(a)
-            }
-            19 => nvlist(x, depth + 1)?,
-            20 => {
-                let mut a = Vec::new();
-                for _ in 0..nelem {
-                    a.push(nvlist(x, depth + 1)?);
-                }
-                Value::Arr(a)
-            }
-            _ => {
-                // Unknown type (double, ...): skip the pair by its size.
-                x.i = start + encoded;
-                Value::Null
-            }
-        };
-        // A pair's size covers its embedded lists too.
-        if x.i != start + encoded {
-            return Err(format!("nvpair {name} size mismatch"));
-        }
-        o.put(&name, v);
+
+    fn i32(&mut self) -> Result<i32, String> {
+        self.take().map(i32::from_be_bytes)
     }
-    Ok(o.build())
+
+    fn u32(&mut self) -> Result<u32, String> {
+        self.take().map(u32::from_be_bytes)
+    }
+
+    fn i64(&mut self) -> Result<i64, String> {
+        self.take().map(i64::from_be_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        self.take().map(u64::from_be_bytes)
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        let (bytes, rest) = self.rest.split_first_chunk().ok_or("nvlist truncated")?;
+        self.rest = rest;
+        Ok(*bytes)
+    }
 }
 
 /// The native encoding: libnvpair's in-memory nvpairs copied out.  Each

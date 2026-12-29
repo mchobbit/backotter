@@ -129,67 +129,60 @@ fn under(p: &str, t: &str) -> bool {
     p == t || p.strip_prefix(t).is_some_and(|r| r.starts_with('/'))
 }
 
-/// The target's file systems in MOUNTS, one mount each (the first, by
-/// mount order, that no later mount at the same path covers), in mount
-/// order: every mount at or under T but pseudo file systems, and but a
-/// copy, under T/dev, T/proc, T/sys or T/run, of a mount outside T (the
-/// boot stage's `mount --rbind` of the rescue system's /run brings its
-/// own, a stick's among them; Ubuntu Core's own partitions under T/run/mnt
-/// stay).
+/// The target T's file systems in MOUNTS, one mount for each superblock:
+/// the first, in mount order, with no other stacked on it at its path.  Then
+/// the superblocks whose every mount is covered so, each by its first one,
+/// opened anyway (syncfs reaches the superblock of whatever the path opens).
+/// Left out are pseudo file systems and what the boot stage's rbinds brought
+/// in (`is_rescue_copy`).
 pub(crate) fn file_systems<'a>(mounts: &'a [Mount], t: &str) -> Vec<&'a Mount> {
+    // autorewritten
     let t = if t.len() > 1 {
         t.trim_end_matches('/')
     } else {
         t
     };
-    let outside: BTreeSet<(&str, &str)> = mounts
+    let (covered, open): (Vec<&Mount>, Vec<&Mount>) = mounts
         .iter()
-        .filter(|m| !under(&m.target, t))
-        .map(|m| (m.devno.as_str(), m.root.as_str()))
-        .collect();
-    let rbound = |m: &Mount| {
-        ["dev", "proc", "sys", "run"]
-            .iter()
-            .any(|d| under(&m.target, &format!("{t}/{d}")))
-            && outside.contains(&(m.devno.as_str(), m.root.as_str()))
-    };
-    let covered = |m: &Mount| {
-        mounts
-            .iter()
-            .any(|o| o.parent == m.id && o.target == m.target)
-    };
+        .filter(|m| under(&m.target, t) && crate::mounts::is_layout_mount(m))
+        .filter(|m| !is_rescue_copy(mounts, m, t))
+        .partition(|m| is_covered(mounts, m));
     let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    let ours: Vec<&Mount> = mounts
+    open.into_iter()
+        .chain(covered)
+        .filter(|m| seen.insert(m.devno.as_str()))
+        .collect()
+}
+
+/// Whether M is a copy, under T/dev, T/proc, T/sys or T/run, of a mount
+/// outside T: the boot stage's `mount --rbind` of the rescue system's /run
+/// brings its own, a stick's among them.  Ubuntu Core's own partitions
+/// under T/run/mnt have no such mount outside, and stay.
+fn is_rescue_copy(mounts: &[Mount], m: &Mount, t: &str) -> bool {
+    ["dev", "proc", "sys", "run"]
         .iter()
-        .filter(|m| under(&m.target, t) && crate::mounts::is_layout_mount(m) && !rbound(m))
-        .collect();
-    for m in &ours {
-        if seen.contains(m.devno.as_str()) || covered(m) {
-            continue;
-        }
-        seen.insert(m.devno.as_str());
-        out.push(*m);
-    }
-    // A superblock every mount of which is covered: its first, opened
-    // anyway (syncfs reaches the superblock of whatever the path opens).
-    for m in &ours {
-        if seen.insert(m.devno.as_str()) {
-            out.push(*m);
-        }
-    }
-    out
+        .any(|d| under(&m.target, &format!("{t}/{d}")))
+        && mounts
+            .iter()
+            .any(|o| !under(&o.target, t) && o.devno == m.devno && o.root == m.root)
 }
 
-/// Whether option word W is in the comma-separated OPTS.
-fn has_word(opts: &str, w: &str) -> bool {
-    opts.split(',').any(|o| o == w)
+/// Whether one of MOUNTS is stacked on M at the same path, which then opens
+/// that one instead.
+fn is_covered(mounts: &[Mount], m: &Mount) -> bool {
+    mounts
+        .iter()
+        .any(|o| o.parent == m.id && o.target == m.target)
 }
 
-/// The mount's file system made read-only by the kernel under a read-write
-/// mount (ZFS's `readonly` aside).
+/// Whether the kernel made M's file system read-only (the superblock's
+/// options say `ro`) under a read-write mount (the mount's say `rw`): ext4's
+/// `errors=remount-ro`, btrfs's and f2fs's answer to a failed write.  Not
+/// ZFS, where the property `readonly=on`, which the boot stage sets, looks
+/// the same.
 fn gone_read_only(m: &Mount) -> bool {
-    m.fstype != "zfs" && has_word(&m.options, "rw") && has_word(&m.super_options, "ro")
+    let has = |options: &str, word: &str| options.split(',').any(|o| o == word);
+    m.fstype != "zfs" && has(&m.options, "rw") && has(&m.super_options, "ro")
 }
 
 /// The kernel name of the device at /dev path DEV (a /dev/mapper link's

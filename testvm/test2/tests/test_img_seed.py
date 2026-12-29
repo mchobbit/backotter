@@ -57,6 +57,11 @@ FAKE_FLOCK = """#!/bin/sh
 %s
 """
 
+# Seconds for one run of the script, only to stop a hang.  --builder starts a readlink for each open
+# file of this user's on the whole machine (its "in use" check): 4000 of them took 27 s at load 33,
+# and over 120 s, the limit before, on a busier machine.
+SEED_LIMIT = 900
+
 
 def wr(path, text, mode=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -138,8 +143,12 @@ class Farm(unittest.TestCase):
         wr(os.path.join(b, ".vm-update.lock"), "")
 
     def seed(self, *args):
-        r = subprocess.run([os.path.join(STICK, "img-seed.sh")] + list(args), env=self.env,
-                           capture_output=True, text=True, timeout=120)
+        try:
+            r = subprocess.run([os.path.join(STICK, "img-seed.sh")] + list(args), env=self.env,
+                               capture_output=True, text=True, timeout=SEED_LIMIT)
+        except subprocess.TimeoutExpired as e:
+            said = b"".join(x or b"" for x in (e.stdout, e.stderr)).decode("utf-8", "replace")
+            self.fail(f"img-seed.sh {' '.join(args)} was still running after {SEED_LIMIT} s; it had said:\n{said}")
         return r.returncode, r.stdout + r.stderr
 
 

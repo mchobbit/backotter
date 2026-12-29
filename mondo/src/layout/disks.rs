@@ -1163,115 +1163,141 @@ pub(super) fn given_kind(work: &Work<'_>, set: &str, gpt: bool) -> Result<Option
 
 /// The disk GRUB's boot code goes to.
 fn boot_disk(work: &mut Work<'_>, boot: &Starts) -> Result<(), Refusal> {
+    // autorewritten
     if work.uefi {
         return Ok(());
     }
-    let at = |work: &Work<'_>, n: &str| work.disks.iter().position(|d| d.name == n);
-    let path = |i: usize| format!("/storage/disks/{i}/boot_code/kind");
-    let named = boot.name.as_ref().and_then(|n| at(work, n));
-    let from = (Whence::Derived, "the place of /boot");
-    let risk = "the BIOS starts another disk, with whatever loader is on it";
-    let i = if let Some(given) = work.asked.get("boot.disk") {
+    let i = choose_boot_disk(work, boot)?;
+    let disk = &mut work.disks[i];
+    disk.grub = true;
+    // Its core needs a place, and `load` would find that out too late.  While
+    // an answer is missing, that may be why it has none.
+    match no_place_for_core(disk) {
+        Some(why) if work.marks.needs.is_empty() => Err(Refusal::new("bios_boot", why)),
+        _ => Ok(()),
+    }
+}
+
+/// The place of that disk among WORK's.
+fn choose_boot_disk(work: &mut Work<'_>, boot: &Starts) -> Result<usize, Refusal> {
+    // autorewritten
+    let place = |name: &str| work.disks.iter().position(|d| d.name == name);
+    let named = boot.name.as_deref().and_then(place);
+    if let Some(given) = work.asked.get("boot.disk") {
         let i = named.ok_or_else(|| {
             let text = format!("--set boot.disk={given}: the layout has no disk {given}");
             Refusal::new(super::make::USAGE, text)
         })?;
         let backup = boot.recorded.as_deref().map(|n| (n, "BOOTLOADER.MBR"));
-        work.marks.answered("boot.disk", path(i), given, backup);
-        i
-    } else if let (Some(i), Some(other), Some(old)) = (named, &boot.other, &boot.recorded) {
-        let name = work.disks[i].name.clone();
-        let (is, isnt) = if name == *old {
-            (
-                "which has GRUB in its MBR",
-                "with /boot, where GRUB has no room",
-            )
-        } else {
-            ("the disk of /boot", "which has GRUB in its MBR too")
-        };
-        let words = Words {
-            what: format!("the BIOS starts from {name}, {is}, and not from {other}, {isnt}"),
-            why: format!(
-                "Mondo names {old}, the first disk with GRUB in its MBR, and it may be an old one"
-            ),
-            risk: risk.into(),
-            change: vec![format!("boot.disk={other}")],
-            ..Words::default()
-        };
-        work.marks.guess("boot_disk", vec![path(i)], from, words);
-        i
-    } else if let Some(i) = named {
-        work.marks.value(
-            path(i),
-            Whence::Record,
-            "bootloader.device and BOOTLOADER.MBR",
-        );
-        i
+        work.marks
+            .answered("boot.disk", boot_code_path(i), given, backup);
+        return Ok(i);
+    }
+    let (i, guess) = match (named, &boot.other, &boot.recorded) {
+        (Some(i), Some(other), Some(old)) => (i, one_of_two(&work.disks[i].name, other, old)),
+        (Some(i), ..) => {
+            let source = "bootloader.device and BOOTLOADER.MBR";
+            work.marks.value(boot_code_path(i), Whence::Record, source);
+            return Ok(i);
+        }
+        (None, ..) => {
+            let i = boot_name(work.facts).and_then(|n| place(&n)).unwrap_or(0);
+            (i, unrecorded(&work.disks, i))
+        }
+    };
+    let from = (Whence::Derived, "the place of /boot");
+    work.marks
+        .guess("boot_disk", vec![boot_code_path(i)], from, guess);
+    Ok(i)
+}
+
+fn boot_code_path(i: usize) -> String {
+    format!("/storage/disks/{i}/boot_code/kind")
+}
+
+const WRONG_BOOT_DISK: &str = "the BIOS starts another disk, with whatever loader is on it";
+
+/// The guess that it is the disk NAME and not OTHER.  One of them is OLD, which
+/// the records name.
+fn one_of_two(name: &str, other: &str, old: &str) -> Words {
+    // autorewritten
+    let what = if name == old {
+        format!(
+            "the BIOS starts from {name}, which has GRUB in its MBR, and not from {other}, \
+             with /boot, where GRUB has no room"
+        )
     } else {
-        let i = boot_name(work.facts)
-            .and_then(|n| at(work, &n))
-            .unwrap_or(0);
-        let words = Words {
-            what: format!(
-                "the BIOS starts from {}, the disk of /boot",
-                work.disks[i].name
-            ),
-            why: "Mondo's records of the boot loader don't fit any of the disks".into(),
-            risk: risk.into(),
-            change: work
-                .disks
-                .iter()
-                .enumerate()
-                .filter(|(k, _)| *k != i)
-                .map(|(_, d)| format!("boot.disk={}", d.name))
-                .collect(),
-            ..Words::default()
-        };
-        work.marks.guess("boot_disk", vec![path(i)], from, words);
-        i
+        format!(
+            "the BIOS starts from {name}, the disk of /boot, and not from {other}, \
+             which has GRUB in its MBR too"
+        )
     };
-    let Some(d) = work.disks.get_mut(i) else {
-        return Ok(());
+    let why =
+        format!("Mondo names {old}, the first disk with GRUB in its MBR, and it may be an old one");
+    Words {
+        what,
+        why,
+        risk: WRONG_BOOT_DISK.into(),
+        change: vec![format!("boot.disk={other}")],
+        ..Words::default()
+    }
+}
+
+/// The guess that it is the one at I in DISKS, though no record that fits
+/// names one.
+fn unrecorded(disks: &[Disk], i: usize) -> Words {
+    // autorewritten
+    let name = &disks[i].name;
+    let others = disks.iter().enumerate().filter(|(k, _)| *k != i);
+    Words {
+        what: format!("the BIOS starts from {name}, the disk of /boot"),
+        why: "Mondo's records of the boot loader don't fit any of the disks".into(),
+        risk: WRONG_BOOT_DISK.into(),
+        change: others
+            .map(|(_, d)| format!("boot.disk={}", d.name))
+            .collect(),
+        ..Words::default()
+    }
+}
+
+/// Why GRUB's core has no place on D: on GPT it goes into the BIOS boot
+/// partition, else before the first one.
+fn no_place_for_core(d: &Disk) -> Option<String> {
+    // autorewritten
+    let name = &d.name;
+    if !d.gpt {
+        let first = d.parts.iter().map(|p| p.start).min();
+        let first = first.filter(|start| *start < 63)?;
+        return Some(format!(
+            "the first partition of the disk {name} starts at sector {first}, \
+             which leaves GRUB no room"
+        ));
+    }
+    let Some(p) = d.bios_boot() else {
+        return Some(format!(
+            "the disk {name} is GPT and starts by BIOS, but has no BIOS boot partition"
+        ));
     };
-    d.grub = true;
-    // Its core needs a place, and `load` would find that out too late.
-    let no = |why: String| Err(Refusal::new("bios_boot", why));
-    if !work.marks.needs.is_empty() {
-        return Ok(());
-    }
-    if d.gpt && d.bios_boot().is_none() {
-        return no(format!(
-            "the disk {} is GPT and starts by BIOS, but has no BIOS boot partition",
-            d.name
-        ));
-    }
-    let small = d.bios_boot().map(|p| p.sectors.saturating_mul(d.sector));
-    if let Some(bytes) = small.filter(|b| d.gpt && *b < CORE) {
-        return no(format!(
-            "the BIOS boot partition of the disk {} has {bytes} bytes, too few for GRUB's core",
-            d.name
-        ));
-    }
-    let first = d.parts.iter().map(|p| p.start).min().unwrap_or(u64::MAX);
-    if !d.gpt && first < 63 {
-        return no(format!(
-            "the first partition of the disk {} starts at sector {first}, which leaves GRUB no \
-             room",
-            d.name
-        ));
-    }
-    Ok(())
+    let bytes = p.sectors.saturating_mul(d.sector);
+    (bytes < CORE).then(|| {
+        format!(
+            "the BIOS boot partition of the disk {name} has {bytes} bytes, too few for GRUB's core"
+        )
+    })
 }
 
 /// The disk with the files of `/boot`, by the mountlist alone.
 pub(super) fn boot_name(facts: &Facts) -> Option<String> {
+    // autorewritten
     let rows = facts.mountlist.here()?;
-    let row = |m: &str| rows.iter().find(|r| r.mount == m);
-    let device = &row("/boot").or_else(|| row("/"))?.device;
-    let disk = |d: &str| Some(split(d.strip_prefix("/dev/")?)?.0.to_string());
+    let row = |mount: &str| rows.iter().find(|r| r.mount == mount);
+    let disk = |r: &MountRow| {
+        let (disk, _) = split(r.device.strip_prefix("/dev/")?)?;
+        Some(disk.to_string())
+    };
+    let own = row("/boot").or_else(|| row("/"))?;
     // On LVM: the first disk with a PV.
-    let pv = || rows.iter().find(|r| r.mount == "lvm");
-    disk(device).or_else(|| disk(&pv()?.device))
+    disk(own).or_else(|| row("lvm").and_then(disk))
 }
 
 #[cfg(test)]

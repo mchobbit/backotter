@@ -722,97 +722,102 @@ fn end(child: &mut std::process::Child) {
 
 /// Every file written so far, zeroed and removed, then DIR.
 fn undo(dir: &Path, written: &[(PathBuf, usize)]) {
-    use std::io::Write;
-    for (p, n) in written {
-        if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(p) {
-            let zeros = vec![0u8; (*n).min(1 << 20)];
-            let mut left = *n;
-            while left > 0 {
-                let k = left.min(zeros.len());
-                if f.write_all(&zeros[..k]).is_err() {
-                    break;
-                }
-                left -= k;
-            }
-            let _ = f.sync_all();
-        }
-        let _ = std::fs::remove_file(p);
+    for (path, len) in written {
+        // Removed even if it couldn't be zeroed.
+        let _ = zero_file(path, *len);
+        let _ = std::fs::remove_file(path);
     }
     let _ = std::fs::remove_dir(dir);
+}
+
+/// Writes LEN zeros over what PATH holds, in place (no truncating: that
+/// would free the blocks with the header still in them), and syncs them.
+fn zero_file(path: &Path, len: usize) -> std::io::Result<()> {
+    // autorewritten
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let zeros = vec![0u8; len.min(1 << 20)];
+    let mut left = len;
+    let mut wrote = Ok(());
+    while left > 0 && wrote.is_ok() {
+        let n = left.min(zeros.len());
+        wrote = file.write_all(&zeros[..n]);
+        left -= n;
+    }
+    // What was zeroed before a write failed is synced too.
+    file.sync_all().and(wrote)
 }
 
 /// Fetches the headers ENTRIES name into DIR (checked by the caller to be
 /// a new path in a private directory): each file's row for the document,
 /// else the refusal's code and why (nothing left in DIR, DIR gone).
 pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E, String)> {
+    // autorewritten
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    // The mode twice: the umask can take bits off mkdir's.
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
         .and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)))
         .map_err(|e| (E::CopyFailed, format!("{}: {e}", dir.display())))?;
-    let mut written: Vec<(PathBuf, usize)> = Vec::new();
+    let mut written = Vec::new();
     let mut rows = Vec::new();
     for e in entries {
-        let argv = f.argv(&e.file);
-        // What the archiver's dump was given: SNAPSHOT:PATH (rustic's),
-        // or SNAPSHOT PATH (restic's).
-        let from = argv
-            .iter()
-            .rposition(|a| a == "dump")
-            .map(|i| argv[i + 1..].join(" "))
-            .unwrap_or_default();
-        let what = format!("{}'s LUKS2 header ({from})", e.device);
-        let env = f.env();
-        let mut body = match run_dump(
-            &argv,
-            &env,
-            e.bytes.unwrap_or(HEADER_MAX),
-            f.stdin_null,
-            f.asks(),
-        ) {
-            Ok(b) => b,
-            Err(failed) => {
-                undo(dir, &written);
-                let (code, why) = match failed {
-                    DumpFailed::TooBig(why) => (E::HeaderMismatch, why),
-                    DumpFailed::Fetch { why, .. } => (E::HeaderFetchFailed, why),
-                };
-                return Err((code, format!("{what}: {why}")));
-            }
-        };
-        if let Some(why) = check_bytes(e, &body) {
-            crate::recovery::zeroize_bytes(&mut body);
-            undo(dir, &written);
-            return Err((
-                E::HeaderMismatch,
-                format!(
-                    "{what} isn't the header the dump kept: {why} (a snapshot other than the one the layout was dumped with?)"
-                ),
-            ));
-        }
         let path = dir.join(&e.file);
-        let wrote = crate::recoverycmd::write_new(&path, &body);
-        let n = body.len();
-        crate::recovery::zeroize_bytes(&mut body);
-        if let Err(err) = wrote {
-            undo(dir, &written);
-            return Err((E::CopyFailed, format!("{what}: {}: {err}", path.display())));
+        match fetch_one(e, &path, f) {
+            Ok((row, len)) => {
+                rows.push(row);
+                written.push((path, len));
+            }
+            Err(refused) => {
+                undo(dir, &written);
+                return Err(refused);
+            }
         }
-        written.push((path.clone(), n));
-        rows.push(
-            Obj::new()
-                .set("device", e.device.as_str())
-                .set("label", e.label.clone())
-                .set("file", e.file.as_str())
-                .set("path", path.display().to_string())
-                .set("from", from)
-                .set("bytes", n)
-                .set("sha256", e.sha256.as_str())
-                .build(),
-        );
     }
     Ok(rows)
+}
+
+/// Fetches the header E names into PATH, a new file: its row and its size,
+/// else the refusal's code and why (the bytes wiped, and no file made).
+fn fetch_one(e: &Entry, path: &Path, f: &Fetch) -> Result<(Value, usize), (E, String)> {
+    // autorewritten
+    let argv = f.argv(&e.file);
+    // What the archiver's dump was given: SNAPSHOT:PATH (rustic's),
+    // or SNAPSHOT PATH (restic's).
+    let from = match argv.iter().rposition(|a| a == "dump") {
+        Some(dump) => argv[dump + 1..].join(" "),
+        None => String::new(),
+    };
+    let what = format!("{}'s LUKS2 header ({from})", e.device);
+    let max = e.bytes.unwrap_or(HEADER_MAX);
+    let mut body =
+        run_dump(&argv, &f.env(), max, f.stdin_null, f.asks()).map_err(|failed| match failed {
+            DumpFailed::TooBig(why) => (E::HeaderMismatch, format!("{what}: {why}")),
+            DumpFailed::Fetch { why, .. } => (E::HeaderFetchFailed, format!("{what}: {why}")),
+        })?;
+    if let Some(why) = check_bytes(e, &body) {
+        crate::recovery::zeroize_bytes(&mut body);
+        return Err((
+            E::HeaderMismatch,
+            format!(
+                "{what} isn't the header the dump kept: {why} (a snapshot other than the one the layout was dumped with?)"
+            ),
+        ));
+    }
+    let wrote = crate::recoverycmd::write_new(path, &body);
+    crate::recovery::zeroize_bytes(&mut body);
+    wrote.map_err(|err| (E::CopyFailed, format!("{what}: {}: {err}", path.display())))?;
+    let row = Obj::new()
+        .set("device", e.device.as_str())
+        .set("label", e.label.clone())
+        .set("file", e.file.as_str())
+        .set("path", path.display().to_string())
+        .set("from", from)
+        .set("bytes", body.len())
+        .set("sha256", e.sha256.as_str())
+        .build();
+    Ok((row, body.len()))
 }
 
 /// `bko-holt luks-headers ARGS`: the exit status.

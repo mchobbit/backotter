@@ -1097,8 +1097,9 @@ is above 0, `schg`, `sappnd` and `sunlnk` can't be cleared: the step says so,
 and that the rescue system must be started again first.  Three things differ:
 
 - A GELI backup is named after its provider.  If the new provider has another
-  name, `load` deletes the old backup, flags and all; the new one has none, and a
-  warning gives the command.  If the old one can't be deleted, a warning says so.
+  name, `load` writes a new file, gives it the old one's flags and deletes the old
+  one.  If the flags can't be set or the old one can't be deleted, a warning says
+  so.
 - A link that leads out of the restored system while `load` runs is left as it is,
   and a warning says so: an absolute link does, as it leads into the rescue
   system then.  That holds for a GELI backup, and on the way to `/var/backups`,

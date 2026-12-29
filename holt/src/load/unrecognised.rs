@@ -47,11 +47,11 @@ pub(crate) struct Named {
     pub mounts: Vec<String>,
     /// The type at the first of them.
     pub fstype: String,
-    /// A disk with no partition table: with nothing on it, load maps no
-    /// target to it.
+    /// A whole disk.  One with no partition table and nothing on it gets no
+    /// target from load.
     pub whole: bool,
-    /// A disk with a GPT, mounted as a whole (`under_gpt`): the dump has
-    /// the table alone, and load makes that.
+    /// A disk or md array with a GPT, mounted as a whole (`under_gpt`): the
+    /// dump has the table alone, and load makes that.
     pub gpt: bool,
     /// The dump has partitions in that GPT.
     pub parts: bool,
@@ -78,7 +78,8 @@ impl Named {
         self.mounts.iter().any(|m| m == "/")
     }
 
-    /// A healthy partitioned disk, as far as the dump shows.
+    /// A healthy partitioned disk or array, as far as the dump shows: the
+    /// line in fstab is what is wrong.
     fn partitioned(&self) -> bool {
         self.parts && self.unmounted
     }
@@ -86,9 +87,11 @@ impl Named {
     /// What to do about a `partitioned` one.
     fn partitioned_fix(&self) -> &'static str {
         if self.array {
-            NAME_NO_ARRAY
+            // Naming one of its partitions is no way out: load makes none in
+            // an array (`Builder::md_partitions`).
+            "take the line out if it is left over, or, if there is a filesystem on the array itself, move its files to one on a disk's partition"
         } else {
-            NAME_THE_PARTITION
+            "name the partition in that line if one is meant, take the line out if it is left over, or, if there is a filesystem on the disk itself, move its files to one on a partition"
         }
     }
 
@@ -109,26 +112,24 @@ impl Named {
 
     /// What the dump lacks.
     fn lacks(&self) -> &'static str {
-        if self.array && self.partitioned() {
-            "it has a GPT with partitions, and a dump looks for no filesystem on such an array itself"
-        } else if self.array && self.gpt {
-            "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the array itself"
-        } else if self.partitioned() {
-            "it has a GPT with partitions, and a dump looks for no filesystem on such a disk itself"
-        } else if self.gpt {
-            "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself"
-        } else {
-            "nothing bko-holt recognises is on it"
+        // autorewritten
+        match (self.partitioned(), self.gpt, self.array) {
+            (true, _, false) => {
+                "it has a GPT with partitions, and a dump looks for no filesystem on such a disk itself"
+            }
+            (true, _, true) => {
+                "it has a GPT with partitions, and a dump looks for no filesystem on such an array itself"
+            }
+            (false, true, false) => {
+                "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself"
+            }
+            (false, true, true) => {
+                "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the array itself"
+            }
+            (false, false, _) => "nothing bko-holt recognises is on it",
         }
     }
 }
-
-/// What to do about a `partitioned` array: load makes no partitions in one
-/// (`Builder::md_partitions`), so naming one of them is no way out.
-const NAME_NO_ARRAY: &str = "take the line out if it is left over, or, if there is a filesystem on the array itself, move its files to one on a disk's partition";
-
-/// What to do about a `partitioned` one.
-const NAME_THE_PARTITION: &str = "name the partition in that line if one is meant, take the line out if it is left over, or, if there is a filesystem on the disk itself, move its files to one on a partition";
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)

@@ -284,10 +284,39 @@ fn a_file(l: &str) -> bool {
             .any(|p| l.starts_with(p))
 }
 
+/// What the link at P says; None: no link, or it can't be read.
+fn link(p: &Path) -> Option<String> {
+    let to = std::fs::read_link(p).ok()?;
+    Some(to.display().to_string())
+}
+
+/// What each link in FOLDER says; none when it can't be read.
+fn links_in(folder: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries.flatten().filter_map(|e| link(&e.path())).collect()
+}
+
+/// The program's name of the process at DIR (`/proc/PID`); empty: not known.
+fn comm_of(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("comm"))
+        .map(|s| s.trim_end().to_string())
+        .unwrap_or_default()
+}
+
+/// The PID of the parent of the process at DIR (`/proc/PID`).
+fn parent_of(dir: &Path) -> Option<String> {
+    let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
+    // pid (comm) state ppid ...: comm may hold spaces and ')'.
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(1).map(str::to_string)
+}
+
 /// Whether the processes at A and B (`/proc/PID`) share their KIND (`mnt`,
 /// `pid`) of namespace; None: not known.
 fn same_ns(a: &Path, b: &Path, kind: &str) -> Option<bool> {
-    let ns = |d: &Path| std::fs::read_link(d.join("ns").join(kind)).ok();
+    let ns = |dir: &Path| std::fs::read_link(dir.join("ns").join(kind)).ok();
     Some(ns(a)? == ns(b)?)
 }
 
@@ -295,103 +324,89 @@ fn same_ns(a: &Path, b: &Path, kind: &str) -> Option<bool> {
 /// folder at PATH.
 fn same_folder(a: &Path, b: &Path, path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let id = |d: &Path| {
-        let at = d.join("root").join(path.trim_start_matches('/'));
+    let id = |dir: &Path| {
+        // Joined with its leading `/`, PATH would replace the root.
+        let at = dir.join("root").join(path.trim_start_matches('/'));
         std::fs::metadata(at).ok().map(|m| (m.dev(), m.ino()))
     };
     id(a).is_some_and(|i| id(b) == Some(i))
 }
 
+/// The facts of process PID under PROC (`/proc`); None when its cgroup can't
+/// be read.  It may end at any point: what can't be read by then is left
+/// empty.
+fn proc_facts(proc: &Path, pid: &str) -> Option<Proc> {
+    // autorewritten
+    let dir = proc.join(pid);
+    let init = proc.join("1");
+    let comm = comm_of(&dir);
+    let cgroup = crate::ns::read_lossy(dir.join("cgroup")).ok()?;
+    let kind = server_kind(&comm);
+
+    // A service's sandbox is a mount namespace of its own, with init's PID
+    // namespace and root folder; without both, or when they can't be read,
+    // it's a container.  Asked before its files: a process that ends
+    // meanwhile then has none, while a container's files with its namespace
+    // unknown would pass for this system's.
+    let own_mounts = same_ns(&dir, &init, "mnt") == Some(false);
+    let boxed =
+        own_mounts && !(same_ns(&dir, &init, "pid") == Some(true) && same_folder(&dir, &init, "/"));
+
+    // Only a server's files, and a service's `-wal` ones, are of interest.
+    let open_links = || links_in(&dir.join("fd")).into_iter();
+    let files = if kind.is_some() {
+        open_links().filter(|l| a_file(l)).collect()
+    } else if unit_of(&cgroup).is_some() || host_unit_of(&cgroup).is_some() {
+        open_links().filter(|l| l.ends_with("-wal")).collect()
+    } else {
+        Vec::new()
+    };
+
+    // PostgreSQL's WAL and tablespaces may be links to elsewhere.
+    let mut dirs = Vec::new();
+    if kind == Some(Kind::PostgreSql) {
+        let data = dir.join("cwd");
+        dirs.extend(link(&data.join("pg_wal")));
+        dirs.extend(links_in(&data.join("pg_tblspc")));
+    }
+
+    let parent_comm = parent_of(&dir)
+        .map(|ppid| comm_of(&proc.join(ppid)))
+        .unwrap_or_default();
+    let cwd = kind.and_then(|_| link(&dir.join("cwd")));
+    // A sandbox can have another folder there (`BindPaths=`).
+    let elsewhere = own_mounts && cwd.as_ref().is_some_and(|c| !same_folder(&dir, &init, c));
+
+    Some(Proc {
+        comm,
+        cgroup,
+        cwd,
+        files,
+        dirs,
+        parent_comm,
+        contained: boxed || elsewhere,
+    })
+}
+
 /// The running processes' facts under PROC (`/proc`), but ME's (this
-/// process's own) and any that can't be read.
+/// process's own) and any whose cgroup can't be read.
 pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
-    let Ok(rd) = std::fs::read_dir(proc) else {
+    // autorewritten
+    let Ok(entries) = std::fs::read_dir(proc) else {
         return Vec::new();
     };
-    let link = |p: &Path| std::fs::read_link(p).ok().map(|l| l.display().to_string());
-    let comm_of = |pid: &str| {
-        std::fs::read_to_string(proc.join(pid).join("comm"))
-            .map(|s| s.trim_end().to_string())
-            .unwrap_or_default()
-    };
-    let init = proc.join("1");
-    let mut out = Vec::new();
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let Some(pid) = name
-            .to_str()
-            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
-        else {
-            continue;
-        };
-        if pid.parse::<u32>().ok() == Some(me) {
-            continue;
-        }
-        let dir = proc.join(pid);
-        let comm = comm_of(pid);
-        let Ok(cgroup) = crate::ns::read_lossy(dir.join("cgroup")) else {
-            continue;
-        };
-        let server = server_kind(&comm).is_some();
-        // A service's sandbox is a mount namespace of its own, with init's
-        // PID namespace and root folder; without both, or when they can't
-        // be read, it's a container.  Asked before its files: a process that
-        // ends meanwhile then has none.
-        let own_mounts = same_ns(&dir, &init, "mnt") == Some(false);
-        let boxed = own_mounts
-            && !(same_ns(&dir, &init, "pid") == Some(true) && same_folder(&dir, &init, "/"));
-        let fds = || {
-            std::fs::read_dir(dir.join("fd"))
-                .map(|fds| {
-                    fds.flatten()
-                        .filter_map(|f| link(&f.path()))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        // Only a server's files, and a service's `-wal` ones, are of
-        // interest.
-        let files: Vec<String> = if server {
-            fds().into_iter().filter(|l| a_file(l)).collect()
-        } else if unit_of(&cgroup).is_some() || host_unit_of(&cgroup).is_some() {
-            fds().into_iter().filter(|l| l.ends_with("-wal")).collect()
-        } else {
-            Vec::new()
-        };
-        // PostgreSQL's WAL and tablespaces may be links to elsewhere.
-        let dirs = if server_kind(&comm) == Some(Kind::PostgreSql) {
-            let data = dir.join("cwd");
-            let mut d: Vec<String> = link(&data.join("pg_wal")).into_iter().collect();
-            if let Ok(ts) = std::fs::read_dir(data.join("pg_tblspc")) {
-                d.extend(ts.flatten().filter_map(|t| link(&t.path())));
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let pid = name.to_str()?;
+            let is_pid = pid.bytes().all(|b| b.is_ascii_digit());
+            if !is_pid || pid.parse() == Ok(me) {
+                return None;
             }
-            d
-        } else {
-            Vec::new()
-        };
-        let parent_comm = std::fs::read_to_string(dir.join("stat"))
-            .ok()
-            .and_then(|s| {
-                // pid (comm) state ppid ...: comm may hold spaces and ')'.
-                let after = s.rsplit_once(')')?.1.to_string();
-                after.split_whitespace().nth(1).map(str::to_string)
-            })
-            .map(|ppid| comm_of(&ppid))
-            .unwrap_or_default();
-        let cwd = if server { link(&dir.join("cwd")) } else { None };
-        // A sandbox can have another folder there (`BindPaths=`).
-        let elsewhere = own_mounts && cwd.as_ref().is_some_and(|c| !same_folder(&dir, &init, c));
-        out.push(Proc {
-            comm,
-            cgroup,
-            cwd,
-            files,
-            dirs,
-            parent_comm,
-            contained: boxed || elsewhere,
-        });
-    }
-    out
+            proc_facts(proc, pid)
+        })
+        .collect()
 }
 
 /// The databases running on this machine (`/proc`).

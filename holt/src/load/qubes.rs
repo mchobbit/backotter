@@ -258,34 +258,34 @@ impl Builder<'_> {
 /// (`PCLinuxOS`, whose /bin isn't a link to usr/bin), T/bin/true where T has
 /// no /usr/bin/true.
 pub(crate) fn os_prober_off(t: &str, bin_true: bool) -> (String, String) {
+    // autorewritten
     let q = super::shell_quote;
-    let p = format!("{t}/usr/bin/os-prober");
-    let qp = q(&p);
-    let yes = q(&format!("{t}/usr/bin/true"));
+    let path = format!("{t}/usr/bin/os-prober");
+    let prober = q(&path);
+    let usr_true = q(&format!("{t}/usr/bin/true"));
     let off = if bin_true {
+        let bin_true = q(&format!("{t}/bin/true"));
         format!(
-            "[ ! -e {qp} ] || {{ f={yes}; [ -e \"$f\" ] || f={}; mount --bind \"$f\" {qp}; }}",
-            q(&format!("{t}/bin/true"))
+            "[ ! -e {prober} ] || {{ f={usr_true}; [ -e \"$f\" ] || f={bin_true}; mount --bind \"$f\" {prober}; }}"
         )
     } else {
-        format!("[ ! -e {qp} ] || mount --bind {yes} {qp}")
+        format!("[ ! -e {prober} ] || mount --bind {usr_true} {prober}")
     };
-    let on = format!(
-        "! grep -q {} /proc/self/mountinfo || umount {qp}",
-        q(&format!(" {p} "))
-    );
+    // A mount point stands between blanks in mountinfo.
+    let mounted = q(&format!(" {path} "));
+    let on = format!("! grep -q {mounted} /proc/self/mountinfo || umount {prober}");
     (off, on)
 }
 
 /// The `sh -c` script that fails unless T's grub.cfg CFG has a Xen entry.
 fn xen_check(t: &str, cfg: &str) -> String {
     let q = super::shell_quote;
-    let msg =
-        format!("{cfg}: grub2-mkconfig made no Xen entry (20_linux_xen found no /boot/xen-*.gz?)");
+    let file = q(&format!("{t}{cfg}"));
+    let message = q(&format!(
+        "{cfg}: grub2-mkconfig made no Xen entry (20_linux_xen found no /boot/xen-*.gz?)"
+    ));
     format!(
-        "grep -q '^[[:space:]]*multiboot2[[:space:]].*/xen' {} || {{ echo {} >&2; exit 1; }}",
-        q(&format!("{t}{cfg}")),
-        q(&msg)
+        "grep -q '^[[:space:]]*multiboot2[[:space:]].*/xen' {file} || {{ echo {message} >&2; exit 1; }}"
     )
 }
 

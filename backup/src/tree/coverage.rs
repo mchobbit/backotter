@@ -419,141 +419,164 @@ fn used_pvs(vg: &Value) -> BTreeSet<&str> {
 }
 
 /// What D, on which the dump recognised nothing (its `content` is null), is
-/// said as: a partition's type, and its size.  None when that is as it
-/// should be: a type with nothing to back up, a device of partitions, LVM's
-/// own layers and a thin pool (over one of `pool_parts`), one the backup has
-/// byte for byte, memory and removable media.
+/// said as: a partition's type, and its size. None when that is as it should
+/// be (`nothing_expected`), and for a device of another kind: a loop or
+/// network one, one in memory, an optical or floppy drive.
 fn unknown(d: &Value, pool_parts: &[&str]) -> Option<String> {
-    let set = |k: &[&str]| d.at(k).is_some_and(|v| !v.is_null());
-    let ty = d.get_str("type");
-    let nothing = d.get("content").is_some_and(Value::is_null)
-        && matches!(d.get_str("kind"), None | Some("disk" | "md" | "dm"));
-    let as_it_should = parted(d)
-        || set(&["dm", "lv_layer"])
-        || set(&["raw_partition"])
-        || set(&["esp_image"])
-        || ty.is_some_and(|t| {
-            parttable::NOTHING_TO_BACK_UP
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(t))
-        })
-        || d.arr_at(&["slaves"])
-            .iter()
-            .any(|s| s.as_str().is_some_and(|s| pool_parts.contains(&s)));
-    if !nothing || as_it_should {
+    // autorewritten
+    let nothing = d.get("content").is_some_and(Value::is_null);
+    let judged = matches!(d.get_str("kind"), None | Some("disk" | "md" | "dm"));
+    if !nothing || !judged || nothing_expected(d, pool_parts) {
         return None;
     }
     let size = human(d.get_u64("size_bytes").unwrap_or(0));
-    Some(match (d.get_str("type_name"), ty) {
-        (Some(n), _) => format!("{n}, {size}"),
-        (None, Some(t)) => format!("type {t}, {size}"),
+    Some(match (d.get_str("type_name"), d.get_str("type")) {
+        (Some(name), _) => format!("{name}, {size}"),
+        (None, Some(ty)) => format!("type {ty}, {size}"),
         (None, None) => size,
     })
 }
 
-/// Whether D is a device of partitions, or a disk whose GPT has none yet.  Not
-/// one with an MBR and no partition: the sector may be anything's that ends as
-/// one does (`BitLocker`'s boot sector), or a damaged one, and load makes
-/// none.  Nor a volume with a table and no partition: the kernel makes none
-/// for what is open in a LUKS container, say, and there may be some.
+/// Whether D is of a kind that nothing is recognised on: a device of
+/// partitions, one of LVM's own layers, a thin pool (over one of
+/// `pool_parts`), one the backup has byte for byte, or a partition of a type
+/// with nothing to back up.
+fn nothing_expected(d: &Value, pool_parts: &[&str]) -> bool {
+    let mut slaves = d.arr_at(&["slaves"]).iter().filter_map(Value::as_str);
+    parted(d)
+        || filled(d, &["dm", "lv_layer"])
+        || filled(d, &["raw_partition"])
+        || filled(d, &["esp_image"])
+        || is_of_type(d, parttable::NOTHING_TO_BACK_UP)
+        || slaves.any(|s| pool_parts.contains(&s))
+}
+
+/// Whether partition P is of one of TYPES (GUIDs, or an MBR's numbers).
+fn is_of_type(p: &Value, types: &[&str]) -> bool {
+    p.get_str("type")
+        .is_some_and(|ty| types.iter().any(|t| t.eq_ignore_ascii_case(ty)))
+}
+
+/// Whether D has something at PATH that isn't null.
+fn filled(d: &Value, path: &[&str]) -> bool {
+    d.at(path).is_some_and(|v| !v.is_null())
+}
+
+/// Whether D is a device of partitions, or a disk whose GPT has none yet.
+///
+/// Not a disk with an MBR and no partition: the sector may be anything's that
+/// ends as an MBR does (`BitLocker`'s boot sector), or a damaged one, and
+/// load makes none. Nor a volume with a table and no partition: the kernel
+/// makes none for what is open in a LUKS container, say, and there may be
+/// some.
 fn parted(d: &Value) -> bool {
     let disk = d.get_str("kind") == Some("disk") && zfs_volume(d).is_none();
-    let table = d.get("partition_table").is_some_and(|t| !t.is_null());
-    !d.arr_at(&["partitions"]).is_empty() || table && disk && mbr(d).is_none()
+    let empty_gpt = disk && filled(d, &["partition_table"]) && mbr(d).is_none();
+    empty_gpt || !d.arr_at(&["partitions"]).is_empty()
 }
 
 /// The MBR that D has, by its signature (empty: the dump has none).
 pub(super) fn mbr(d: &Value) -> Option<&str> {
-    let t = d.get("partition_table")?;
-    let is = matches!(t.get_str("type"), Some("dos" | "mbr"));
-    is.then(|| t.get_str("disk_signature").unwrap_or_default())
+    let table = d.get("partition_table")?;
+    let is_mbr = matches!(table.get_str("type"), Some("dos" | "mbr"));
+    is_mbr.then(|| table.get_str("disk_signature").unwrap_or_default())
 }
 
 /// The devices the system needs, by kernel name, each with why, found
 /// without its being mounted: fstab or the mount table has it at one of the
 /// system's own mount points (a `noauto` /boot; a mount another one hides),
-/// the machine started from it, or the backup has no other EFI system
-/// partition, or no /boot and it is the extended boot partition systemd-boot
-/// reads (another system's, beside a GRUB, isn't).
+/// or the machine starts by it (`boot_partitions`).
 fn needed(layout: &Value) -> BTreeMap<String, String> {
+    // autorewritten
     let mut out = BTreeMap::new();
-    for (list, dev, at) in [
+    // The first reason found stands.
+    let mut need = |dev: &str, why: String| {
+        out.entry(dev.to_string()).or_insert(why);
+    };
+    for (list, dev, path) in [
         ("fstab", "resolves_to", "file"),
         ("mounts", "device", "target"),
     ] {
         for e in layout.arr_at(&["storage", list]) {
-            if let (Some(d), Some(p)) = (e.get_str(dev), e.get_str(at)) {
-                if system_mount(p) {
-                    out.entry(d.to_string())
-                        .or_insert_with(|| format!("the system has it at {p}"));
-                }
+            if let (Some(dev), Some(path)) = (e.get_str(dev), e.get_str(path))
+                && system_mount(path)
+            {
+                need(dev, format!("the system has it at {path}"));
             }
         }
     }
-    let sources = layout.arr_at(&["storage", "backup_sources"]);
-    let in_tree = |p: &Value| {
-        sources
-            .iter()
-            .any(|s| s.get_str("device").is_some() && s.get_str("device") == p.get_str("name"))
-    };
-    let parts: Vec<&Value> = layout
-        .arr_at(&["storage", "disks"])
-        .iter()
-        .flat_map(|d| d.arr_at(&["partitions"]))
-        .collect();
-    let of_type = |p: &Value, types: &[&str]| {
-        p.get_str("type")
-            .is_some_and(|t| types.iter().any(|x| t.eq_ignore_ascii_case(x)))
-    };
-    let esp = |p: &Value| of_type(p, &[parttable::ESP, "0xef"]);
-    let has_esp = layout.str_at(&["firmware", "mode"]) == Some("bios")
-        || parts.iter().any(|p| esp(p) && in_tree(p))
-        || sources.iter().any(|s| {
-            s.get_str("fstype") == Some("vfat") && s.get_str("path").is_some_and(system_mount)
-        });
-    let reads_xbootldr = !sources.iter().any(|s| s.get_str("path") == Some("/boot"))
-        && layout
-            .str_at(&["boot", "efi", "loader_interface", "loader_info"])
-            .is_some_and(|l| l.starts_with("systemd-boot"));
-    for p in parts.into_iter().filter(|p| !in_tree(p)) {
-        let why = if p.get_str("uuid").is_some_and(|u| started_from(layout, u)) {
-            "the machine started from it"
-        } else if esp(p) && !has_esp {
-            "the backup has no other EFI system partition"
-        } else if of_type(p, &[parttable::XBOOTLDR]) && reads_xbootldr {
-            "the backup has no /boot"
-        } else {
-            continue;
-        };
-        if let Some(n) = p.get_str("name") {
-            out.entry(n.to_string()).or_insert_with(|| why.to_string());
-        }
+    for (dev, why) in boot_partitions(layout) {
+        need(dev, why.to_string());
     }
     out
 }
 
-/// Whether the machine started from the partition with PARTUUID U: its boot
-/// loader says so (`LoaderDevicePartUUID`), or the firmware's boot entry
+/// The disks' partitions that aren't in the tree and that the machine starts
+/// by, by kernel name, each with why: it started from it this time, or the
+/// backup has no other EFI system partition, or it has no /boot and this is
+/// the extended boot partition that systemd-boot reads (one beside a GRUB is
+/// another system's).
+fn boot_partitions(layout: &Value) -> Vec<(&str, &'static str)> {
+    // autorewritten
+    let sources = layout.arr_at(&["storage", "backup_sources"]);
+    let source_devices: BTreeSet<&str> =
+        sources.iter().filter_map(|s| s.get_str("device")).collect();
+    let disks = layout.arr_at(&["storage", "disks"]).iter();
+    let (in_tree, others): (Vec<_>, Vec<_>) = disks
+        .flat_map(|d| d.arr_at(&["partitions"]))
+        .filter_map(|p| Some((p.get_str("name")?, p)))
+        .partition(|(name, _)| source_devices.contains(name));
+
+    let is_esp = |p: &Value| is_of_type(p, &[parttable::ESP, "0xef"]);
+    let is_system_vfat = |s: &Value| {
+        s.get_str("fstype") == Some("vfat") && s.get_str("path").is_some_and(system_mount)
+    };
+    let needs_esp = layout.str_at(&["firmware", "mode"]) != Some("bios")
+        && !in_tree.iter().any(|(_, p)| is_esp(p))
+        && !sources.iter().any(is_system_vfat);
+
+    let loader = layout.str_at(&["boot", "efi", "loader_interface", "loader_info"]);
+    let needs_xbootldr = loader.is_some_and(|l| l.starts_with("systemd-boot"))
+        && !sources.iter().any(|s| s.get_str("path") == Some("/boot"));
+
+    let why = |p: &Value| {
+        if p.get_str("uuid").is_some_and(|u| started_from(layout, u)) {
+            Some("the machine started from it")
+        } else if needs_esp && is_esp(p) {
+            Some("the backup has no other EFI system partition")
+        } else if needs_xbootldr && is_of_type(p, &[parttable::XBOOTLDR]) {
+            Some("the backup has no /boot")
+        } else {
+            None
+        }
+    };
+    others
+        .into_iter()
+        .filter_map(|(name, p)| Some((name, why(p)?)))
+        .collect()
+}
+
+/// Whether the machine started from the partition with this PARTUUID: its
+/// boot loader says so (`LoaderDevicePartUUID`), or the firmware's boot entry
 /// it started by names it.
-fn started_from(layout: &Value, u: &str) -> bool {
-    let efi = |k: &[&str]| layout.at(&["boot", "efi"]).and_then(|e| e.at(k));
-    if efi(&["loader_interface", "loader_device_partuuid"])
-        .and_then(Value::as_str)
-        .is_some_and(|x| same_uuid(x, u))
-    {
+fn started_from(layout: &Value, partuuid: &str) -> bool {
+    // autorewritten
+    let loader = ["boot", "efi", "loader_interface", "loader_device_partuuid"];
+    let loaded_from = layout.str_at(&loader);
+    if loaded_from.is_some_and(|u| same_uuid(u, partuuid)) {
         return true;
     }
-    let Some(now) = efi(&["boot_current"]).and_then(Value::as_str) else {
+    let Some(current) = layout.str_at(&["boot", "efi", "boot_current"]) else {
         return false;
     };
-    let named = format!(",{},", u.to_ascii_lowercase());
+    let named = format!(",{},", partuuid.to_ascii_lowercase());
     layout
         .arr_at(&["boot", "efi", "entries"])
         .iter()
-        .filter(|e| e.get_str("number") == Some(now))
+        .filter(|e| e.get_str("number") == Some(current))
         .flat_map(|e| e.arr_at(&["device_path"]))
         .filter_map(Value::as_str)
-        .any(|p| p.to_ascii_lowercase().contains(&named))
+        .any(|node| node.to_ascii_lowercase().contains(&named))
 }
 
 /// Why entry L, which names device D, doesn't cover it: its partition holds

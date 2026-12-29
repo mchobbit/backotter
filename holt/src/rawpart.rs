@@ -1,20 +1,21 @@
 //! Raw GPT partitions (docs/design/gnome-os.md, GN3): partitions a backup
 //! takes as their bytes, not as a filesystem, and load writes back byte for
-//! byte.  Generic: nothing here is one system's.
+//! byte.  Generic: nothing here is one system's but for `rule_for`, which
+//! knows GNOME OS.
 //!
 //! - **dump** (`mark`): which GPT partitions are raw, by a `Rule` the caller
-//!   chooses (`rule_for`; by default the Discoverable Partitions
-//!   Specification's usr, usr-verity and usr-verity-sig types, unless they
-//!   are mounted read-write, held by something but dm-verity, or hold what
-//!   load makes itself and no dm-verity is on them).  Each gets `raw_partition` {image, why, empty,
-//!   `size_bytes`, sha256} in `storage.disks[].partitions[]`, and, unless
-//!   it's an empty slot, a backup source `fstype: "raw"` with `from: null`
-//!   at `RAWPART_DIR/<PARTUUID>.img` of the backup's tree.  An empty slot
-//!   (its GPT name one of the rule's empty labels: systemd-sysupdate's
-//!   `_empty`) keeps its GPT entry, but not its bytes: load writes zeros
-//!   (R6), so stale old data is neither backed up nor kept.  A raw
-//!   partition mounted itself (an erofs, read-only) is no backup source of
-//!   files: report leaves the mount out, as load's mount stage does.
+//!   chooses (`rule_for`).  By default it is those of the Discoverable
+//!   Partitions Specification's usr, usr-verity and usr-verity-sig types,
+//!   unless they are mounted read-write, held by something but dm-verity, or
+//!   hold what load makes itself with no dm-verity on them.  Each gets
+//!   `raw_partition` {image, why, empty, `size_bytes`, sha256} in
+//!   `storage.disks[].partitions[]`, and, unless it's an empty slot, a backup
+//!   source `fstype: "raw"` with `from: null` at `RAWPART_DIR/<PARTUUID>.img`
+//!   of the backup's tree.  An empty slot (its GPT name one of the rule's:
+//!   systemd-sysupdate's `_empty`) keeps its GPT entry, but not its bytes:
+//!   load writes zeros (R6), so stale old data is neither backed up nor kept.
+//!   A raw partition mounted itself (an erofs, read-only) is no backup source
+//!   of files: report leaves the mount out, as load's mount stage does.
 //! - **staging** (`stage`, `bko-holt rawpart-stage LAYOUT DIR`): the online
 //!   backup's step that copies each raw partition sparse to
 //!   `DIR/<PARTUUID>.img`, checking its size and SHA-256 against the dump's;
@@ -26,9 +27,9 @@
 //!   never resizes one.
 //!
 //! Images live under their own `RAWPART_DIR`, not `crate::qubes::RAW_DIR`,
-//! whose `VG/LV.img` names a volume group called `part` would collide with;
-//! by PARTUUID, which stays, not by GPT name, which a sysupdate system
-//! changes at each update.
+//! whose `VG/LV.img` names a volume group called `part` would collide with.
+//! They are named by PARTUUID, which stays, not by GPT name, which a
+//! sysupdate system changes at each update.
 
 use crate::json::{Obj, Value};
 use crate::mounts::Mount;
@@ -37,6 +38,149 @@ use crate::sys::Sys;
 /// The directory of the backup's tree that holds the raw partitions'
 /// images, one per partition at `RAWPART_DIR/<PARTUUID>.img`.
 pub const RAWPART_DIR: &str = "/.bko-holt/rawpart";
+
+/// Which GPT partitions dump takes raw.  The OS detection that knows a
+/// system (GN2's GNOME OS, say) chooses one by `rule_for`, or builds its
+/// own and calls `mark` (or `mark_with` for a rule of its own making).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rule {
+    /// A partition of one of `DPS_USR_TYPES`, whose content isn't one load
+    /// makes (`MADE`) unless dm-verity is on it.
+    pub dps_usr: bool,
+    /// A partition whose content isn't one load makes (`MADE`), or that
+    /// holds nothing bko-holt recognises, not mounted read-write.  Off by
+    /// default: a BIOS boot partition or another system's partition holds
+    /// such content too, and what load does with those is unchanged.
+    pub unmade: bool,
+    /// GPT names (exact) of an empty slot: its entry kept, zeros written.
+    pub empty_labels: &'static [&'static str],
+    /// GPT names that start so are empty slots too.
+    pub empty_prefixes: &'static [&'static str],
+}
+
+/// A raw partition: its image backed up, or an empty slot made zero.  Each
+/// with why, in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pick {
+    Image(String),
+    Empty(String),
+}
+
+impl Rule {
+    /// Every system's: DPS usr types, and sysupdate's `_empty` slot.
+    pub const GENERIC: Rule = Rule {
+        dps_usr: true,
+        unmade: false,
+        empty_labels: &["_empty"],
+        empty_prefixes: &[],
+    };
+
+    /// What the rule makes of partition P (its dump JSON), in use as U.
+    /// Never raw: one mounted read-write, or held by anything but
+    /// dm-verity (dm-crypt, LVM, md: its bytes change under use, and load
+    /// makes what holds it), and one whose content load makes itself,
+    /// which comes back as files, unless dm-verity is on it, or it is the
+    /// old data of an idle empty slot of a /usr type (`Pick::Empty`).
+    pub fn decide(&self, p: &Value, u: Use) -> Option<Pick> {
+        // autorewritten
+        if u.rw || u.held || p.get_bool("extended") == Some(true) {
+            return None;
+        }
+        let content = p.str_at(&["content", "type"]);
+        let load_makes_it = !u.verity && content.is_some_and(|t| MADE.contains(&t));
+        let why = self.why_raw(p, content, load_makes_it)?;
+
+        // A slot in use (mounted, or verity on it) isn't empty, whatever its
+        // name.  One with stale old data is, even data load would make, but
+        // not a container assemble would make on it.
+        let label = p.get_str("partlabel").unwrap_or_default();
+        let in_use = u.mounted || u.verity;
+        if self.names_empty_slot(label) && !in_use && !content.is_some_and(assembled_if_empty) {
+            return Some(Pick::Empty(format!(
+                "an empty slot (GPT name \"{label}\"): its entry is kept, and zeros written, not its old bytes; {why}"
+            )));
+        }
+        (!load_makes_it).then_some(Pick::Image(why))
+    }
+
+    /// Why the rule covers partition P, which holds CONTENT; None if it
+    /// doesn't.  A /usr type is covered even if load makes its content: it
+    /// may still be an empty slot.
+    fn why_raw(&self, p: &Value, content: Option<&str>, load_makes_it: bool) -> Option<String> {
+        // autorewritten
+        let ty = p.get_str("type").unwrap_or_default().to_ascii_lowercase();
+        if self.dps_usr && DPS_USR_TYPES.contains(&ty.as_str()) {
+            let name = p.get_str("type_name").unwrap_or(&ty);
+            return Some(format!(
+                "its type is {name}, a Discoverable Partitions /usr type: its bytes, not its files"
+            ));
+        }
+        if !self.unmade || load_makes_it {
+            return None;
+        }
+        Some(match content {
+            None => "nothing bko-holt recognises is on it".to_string(),
+            Some(t) => format!("it holds {t}, which bko-holt load can't make as it is"),
+        })
+    }
+
+    /// Whether LABEL is a GPT name the rule has for empty slots.
+    fn names_empty_slot(&self, label: &str) -> bool {
+        self.empty_labels.contains(&label)
+            || self.empty_prefixes.iter().any(|x| label.starts_with(x))
+    }
+}
+
+/// The rule for the system os-release's ID names: GNOME OS's (GN2) has
+/// `unmade` on, and its installer's empty slots (`gnomeos_usr_empty`,
+/// `gnomeos_usr_v_empty`, which sysupdate itself matches as version
+/// "empty": seen on gnomeos51, docs/design/gnome-os.md "What GN2 found");
+/// every other system takes `Rule::GENERIC`.
+pub fn rule_for(os_id: Option<&str>) -> Rule {
+    // autorewritten
+    use crate::sysupdate::gnomeos;
+    if os_id != Some(gnomeos::OS_ID) {
+        return Rule::GENERIC;
+    }
+    Rule {
+        unmade: true,
+        empty_labels: &gnomeos::EMPTY_LABELS,
+        ..Rule::GENERIC
+    }
+}
+
+/// Whether content type T on an empty slot, held by nothing, would still
+/// have load's assemble stage make something on the partition (a LUKS
+/// container is made only where it's open).
+pub(crate) fn assembled_if_empty(t: &str) -> bool {
+    t != "crypto_LUKS" && crate::load::commands::MADE_BY_ASSEMBLE.contains(&t)
+}
+
+/// Content types bko-holt load makes (format's, or assemble's): a partition
+/// holding one is not taken raw, unless dm-verity is on it.  With
+/// `Rule::unmade`, a partition holding anything else, not in use but
+/// read-only, is.  `geli` isn't in the list, though assemble makes it
+/// (`MADE_BY_ASSEMBLE`): it counts as anything else.  (`crate::qubes` has the
+/// same list for LVs, but takes only unmounted ones.)
+pub const MADE: [&str; 17] = [
+    "ext2",
+    "ext3",
+    "ext4",
+    "xfs",
+    "btrfs",
+    "f2fs",
+    "vfat",
+    "msdos",
+    "swap",
+    "bcachefs",
+    "nilfs2",
+    "jfs",
+    "crypto_LUKS",
+    "LVM2_member",
+    "linux_raid_member",
+    "zfs_member",
+    "xfs_external_log",
+];
 
 /// The Discoverable Partitions Specification's /usr, /usr verity and /usr
 /// verity signature types, for the architectures bko-holt might meet
@@ -75,138 +219,6 @@ pub const DPS_USR_TYPES: [&str; 24] = [
     "31741cc4-1a2a-4111-a581-e00b447d2d06",
     "3f324816-667b-46ae-86ee-9b0c0c6c11b4",
 ];
-
-/// Content types bko-holt load makes (format's, or assemble's): a partition
-/// holding one is not taken raw, unless dm-verity is on it.  With
-/// `Rule::unmade`, a partition holding anything else, not in use but
-/// read-only, is.  (`crate::qubes`'s rule for LVs is the same.)
-pub const MADE: [&str; 17] = [
-    "ext2",
-    "ext3",
-    "ext4",
-    "xfs",
-    "btrfs",
-    "f2fs",
-    "vfat",
-    "msdos",
-    "swap",
-    "bcachefs",
-    "nilfs2",
-    "jfs",
-    "crypto_LUKS",
-    "LVM2_member",
-    "linux_raid_member",
-    "zfs_member",
-    "xfs_external_log",
-];
-
-/// Which GPT partitions dump takes raw.  The OS detection that knows a
-/// system (GN2's GNOME OS, say) chooses one by `rule_for`, or builds its
-/// own and calls `mark` (or `mark_with` for a rule of its own making).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rule {
-    /// A partition of one of `DPS_USR_TYPES`, whose content isn't one load
-    /// makes (`MADE`) unless dm-verity is on it.
-    pub dps_usr: bool,
-    /// A partition whose content isn't one load makes (`MADE`), or that
-    /// holds nothing bko-holt recognises, not mounted read-write.  Off by
-    /// default: a BIOS boot partition or another system's partition holds
-    /// such content too, and what load does with those is unchanged.
-    pub unmade: bool,
-    /// GPT names (exact) of an empty slot: its entry kept, zeros written.
-    pub empty_labels: &'static [&'static str],
-    /// GPT names that start so are empty slots too.
-    pub empty_prefixes: &'static [&'static str],
-}
-
-impl Rule {
-    /// Every system's: DPS usr types, and sysupdate's `_empty` slot.
-    pub const GENERIC: Rule = Rule {
-        dps_usr: true,
-        unmade: false,
-        empty_labels: &["_empty"],
-        empty_prefixes: &[],
-    };
-
-    /// What the rule makes of partition P (its dump JSON), in use as U.
-    /// Never raw: one mounted read-write, or held by anything but
-    /// dm-verity (dm-crypt, LVM, md: its bytes change under use, and load
-    /// makes what holds it), and one whose content load makes itself,
-    /// which comes back as files, unless dm-verity is on it.
-    pub fn decide(&self, p: &Value, u: Use) -> Option<Pick> {
-        if u.rw || u.held || p.get("extended").and_then(Value::as_bool) == Some(true) {
-            return None;
-        }
-        let content = p.at(&["content", "type"]).and_then(Value::as_str);
-        let made = !u.verity && content.is_some_and(|t| MADE.contains(&t));
-        let ty = p
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let why = if self.dps_usr && DPS_USR_TYPES.contains(&ty.as_str()) {
-            format!(
-                "its type is {}, a Discoverable Partitions /usr type: its bytes, not its files",
-                p.get("type_name")
-                    .and_then(Value::as_str)
-                    .map_or_else(|| ty.clone(), str::to_string)
-            )
-        } else if self.unmade {
-            match content {
-                None => "nothing bko-holt recognises is on it".to_string(),
-                Some(_) if made => return None,
-                Some(t) => format!("it holds {t}, which bko-holt load can't make as it is"),
-            }
-        } else {
-            return None;
-        };
-        let label = p.get("partlabel").and_then(Value::as_str).unwrap_or("");
-        // An empty slot in use (mounted, or verity on it) isn't one; one
-        // with stale old data is, whatever the data, but not a container
-        // assemble would make on it.
-        if (self.empty_labels.contains(&label)
-            || self.empty_prefixes.iter().any(|x| label.starts_with(x)))
-            && !u.mounted
-            && !u.verity
-            && !content.is_some_and(assembled_if_empty)
-        {
-            return Some(Pick::Empty(format!(
-                "an empty slot (GPT name \"{label}\"): its entry is kept, and zeros written, not its old bytes; {why}"
-            )));
-        }
-        (!made).then_some(Pick::Image(why))
-    }
-}
-
-/// Whether content type T on an empty slot, held by nothing, would still
-/// have load's assemble stage make something on the partition (a LUKS
-/// container is made only where it's open).
-pub(crate) fn assembled_if_empty(t: &str) -> bool {
-    t != "crypto_LUKS" && crate::load::commands::MADE_BY_ASSEMBLE.contains(&t)
-}
-
-/// A raw partition: its image backed up, or an empty slot made zero.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Pick {
-    Image(String),
-    Empty(String),
-}
-
-/// The rule for the system os-release's ID names: GNOME OS's (GN2) has
-/// `unmade` on, and its installer's empty slots (`gnomeos_usr_empty`,
-/// `gnomeos_usr_v_empty`, which sysupdate itself matches as version
-/// "empty": seen on gnomeos51, docs/design/gnome-os.md "What GN2 found");
-/// every other system takes `Rule::GENERIC`.
-pub fn rule_for(os_id: Option<&str>) -> Rule {
-    match os_id {
-        Some(crate::sysupdate::gnomeos::OS_ID) => Rule {
-            unmade: true,
-            empty_labels: &crate::sysupdate::gnomeos::EMPTY_LABELS,
-            ..Rule::GENERIC
-        },
-        _ => Rule::GENERIC,
-    }
-}
 
 /// How a partition is in use on the running system.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

@@ -297,8 +297,8 @@ impl App {
     /// filesystems chosen.  The one place they are put together, so
     /// Review's plan and Restore's run are one list.
     pub(crate) fn full_load(&self, stage: Stage, erase: bool) -> Option<Load> {
-        let layout = self.layout.clone()?;
-        let mut l = Load::new(&layout, stage);
+        // autorewritten
+        let mut l = Load::new(self.layout.as_deref()?, stage);
         // Once a run's keys_done wiped the secrets (holt-json.md's open
         // question 25), the runs left (boot, close) read no backup: no
         // repository, password, sftp key or snapshot is passed until the
@@ -314,32 +314,36 @@ impl App {
         // after the wipe too): a committing run hands them to bko-holt's
         // boot stage to wipe (holt_args, `--wipe-secret`).
         l.wipe_secrets = super::sys::secret_files(&self.session.dir);
-        l.luks_header_dir = self
-            .headers
-            .as_ref()
-            .filter(|(_, from)| *from == self.snap)
-            .map(|(d, _)| d.clone());
+        // Only the headers of the snapshot chosen.
+        if let Some((dir, from)) = &self.headers {
+            if *from == self.snap {
+                l.luks_header_dir = Some(dir.clone());
+            }
+        }
         // Each NAME once: bko-holt refuses a NAME given again with another
         // file (ext-audit 013).  A name in two groups takes the first
         // group's file, as bko-holt itself did before it refused.
-        for (_, names, path) in &self.keys {
-            for n in names {
-                if !l.key_files.iter().any(|(m, _)| m == n) {
-                    l.key_files.push((n.clone(), path.clone()));
+        for (_, names, file) in &self.keys {
+            for name in names {
+                if !l.key_files.iter().any(|(given, _)| given == name) {
+                    l.key_files.push((name.clone(), file.clone()));
                 }
             }
         }
-        for (src, _, arg) in self
-            .map
-            .iter()
-            .filter(|(src, _, _)| !self.leave_out.contains(src))
-        {
-            l.map.push((src.clone(), arg.clone()));
+        for (old, _, arg) in &self.map {
+            if self.leave_out.contains(old) {
+                continue;
+            }
+            l.map.push((old.clone(), arg.clone()));
             if erase {
                 l.erase.push(arg.clone());
             }
         }
-        l.fit = self.fit.iter().map(|(s, f, _)| (s.clone(), *f)).collect();
+        l.fit = self
+            .fit
+            .iter()
+            .map(|(old, fit, _)| (old.clone(), *fit))
+            .collect();
         l.reformat = self.reformat.clone();
         l.accept_empty = self.accept_empty.clone();
         l.accept_luks_defaults = self.accept_luks_defaults.clone();
@@ -374,12 +378,12 @@ impl App {
         title: &str,
         text: &str,
     ) -> Result<crate::json::Value, Go> {
-        if let Some(f) = self.holt_lack(&HoltCmd::Load(l)) {
+        // autorewritten
+        let load = HoltCmd::Load(l);
+        if let Some(f) = self.holt_lack(&load) {
             return Err(self.problem(ui, super::Problem::holt_lacks(s::SCR_DISKS, f)));
         }
-        let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(l)) else {
-            return Err(Go::Back);
-        };
+        let mut cmd = self.holt_cmd(&load).ok_or(Go::Back)?;
         // A status is small; a plan carries the stages and the text.
         cmd.stdout_max = if l.stage == Stage::Status {
             plan::STATUS_MAX
@@ -388,30 +392,30 @@ impl App {
         };
         cmd.timeout_ms = PLAN_MS;
         let out = self.run_job(ui, s::SCR_DISKS, title, o(text), cmd)?;
-        let version = self.version.clone();
-        let doc = document(&out, format).and_then(|v| same_version(v, 1, version.as_deref()));
-        match doc {
-            Ok(v) => Ok(v),
-            Err(why) => Err(self.plan_failed(ui, &why)),
-        }
+        document(&out, format)
+            .and_then(|v| same_version(v, 1, self.version.as_deref()))
+            .map_err(|why| self.plan_failed(ui, &why))
     }
 
-    /// A plan: run, read, kept as the session's latest.
+    /// A plan, run and read.
     pub(crate) fn plan_run(&mut self, ui: &mut dyn Ui, l: &Load, text: &str) -> Result<Plan, Go> {
         let v = self.holt_doc(ui, l, "bko-holt-plan", s::PLANNING_TITLE, text)?;
-        match plan::read_plan(&v) {
-            Ok(p) => Ok(p),
-            Err(why) => Err(self.plan_failed(ui, &why)),
-        }
+        plan::read_plan(&v).map_err(|why| self.plan_failed(ui, &why))
+    }
+
+    pub(crate) fn status_run(&mut self, ui: &mut dyn Ui, l: &Load) -> Result<plan::Status, Go> {
+        let v = self.holt_doc(ui, l, "bko-holt-status", s::STATUS_TITLE, s::STATUS_TEXT)?;
+        plan::read_status(&v).map_err(|why| self.plan_failed(ui, &why))
     }
 
     /// bko-holt couldn't plan: its words, Try again, Shell, Report, Back.
     fn plan_failed(&mut self, ui: &mut dyn Ui, why: &str) -> Go {
+        // autorewritten
         let p = super::Problem {
             code: "plan_failed",
             screen: s::SCR_DISKS,
             title: s::PLAN_FAILED_TITLE.to_string(),
-            what: s::plan_failed_what(Clean::line(why, cap::PROBLEM).as_str()),
+            what: s::plan_failed_what(&line(why, cap::PROBLEM)),
             why: s::PLAN_FAILED_WHY.to_string(),
             todo: s::PLAN_FAILED_TODO.to_string(),
             fixes: Vec::new(),
@@ -427,45 +431,47 @@ impl App {
     /// a newer backup holds it (open question 15), or, from a bko-holt
     /// that can't read a snapshot's own, this bko-rescue can't fetch it.
     fn no_layout(&mut self, ui: &mut dyn Ui, n: &super::layout::NoLayout) -> Go {
-        // The backup asked first holds none of its own either (open
-        // question 15): a newer backup does.
+        // autorewritten
+        let machine = self.chosen();
+        let too_big = machine.is_some_and(super::stick::Machine::layout_too_big);
         // The stick's row says why it holds none (open question 18): the
         // advice for that reason alone.  Not said (an older bko-holt): the
         // words that offer room only if bko-holt's say so.
-        // Too big for any stick: the first words never offer another.
-        let advice = self
-            .chosen()
+        let advice = machine
             .and_then(super::stick::Machine::no_layout)
-            .map(|(_, a)| a);
-        let too_big = self
-            .chosen()
-            .is_some_and(super::stick::Machine::layout_too_big);
-        let (in_backup, on_stick) = if too_big {
-            (
-                s::NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG,
-                s::NO_LAYOUT_ON_STICK_FIRST_TOO_BIG,
-            )
-        } else {
-            (s::NO_LAYOUT_IN_BACKUP_FIRST, s::NO_LAYOUT_ON_STICK_FIRST)
+            .map(|(_, advice)| advice);
+        let todo = |first: &str, first_too_big: &str, not_said: &str| match advice {
+            // Too big for any stick: the first words never offer another.
+            Some(advice) if too_big => s::no_layout_todo(first_too_big, advice),
+            Some(advice) => s::no_layout_todo(first, advice),
+            None => not_said.to_string(),
         };
-        let (why, todo) = match (n.none_on_stick, n.none_in_backup, advice) {
-            (true, true, Some(a)) => (s::NO_LAYOUT_IN_BACKUP_WHY, s::no_layout_todo(in_backup, a)),
-            (true, true, None) => (
+        let (why, todo) = match (n.none_on_stick, n.none_in_backup) {
+            // The backup asked first holds none of its own either (open
+            // question 15): a newer backup does.
+            (true, true) => (
                 s::NO_LAYOUT_IN_BACKUP_WHY,
-                s::NO_LAYOUT_IN_BACKUP_TODO.to_string(),
+                todo(
+                    s::NO_LAYOUT_IN_BACKUP_FIRST,
+                    s::NO_LAYOUT_IN_BACKUP_FIRST_TOO_BIG,
+                    s::NO_LAYOUT_IN_BACKUP_TODO,
+                ),
             ),
-            (true, false, Some(a)) => (s::NO_LAYOUT_ON_STICK_WHY, s::no_layout_todo(on_stick, a)),
-            (true, false, None) => (
+            (true, false) => (
                 s::NO_LAYOUT_ON_STICK_WHY,
-                s::NO_LAYOUT_ON_STICK_TODO.to_string(),
+                todo(
+                    s::NO_LAYOUT_ON_STICK_FIRST,
+                    s::NO_LAYOUT_ON_STICK_FIRST_TOO_BIG,
+                    s::NO_LAYOUT_ON_STICK_TODO,
+                ),
             ),
-            _ => (s::NO_LAYOUT_WHY, s::NO_LAYOUT_TODO.to_string()),
+            (false, _) => (s::NO_LAYOUT_WHY, s::NO_LAYOUT_TODO.to_string()),
         };
         let p = super::Problem {
             code: "no_layout",
             screen: s::SCR_DISKS,
             title: s::NO_LAYOUT_TITLE.to_string(),
-            what: Clean::line(&n.what, cap::PROBLEM).as_str().to_string(),
+            what: line(&n.what, cap::PROBLEM),
             why: why.to_string(),
             todo,
             fixes: Vec::new(),
@@ -475,58 +481,63 @@ impl App {
         self.problem(ui, p)
     }
 
-    /// When the chosen backup was made: in full, and its date alone.
+    /// When the chosen backup was made, in full and its date alone, and
+    /// its size.
     pub(crate) fn snap_when(&self) -> (String, String, Option<u64>) {
+        // autorewritten
         let zone = match self.chosen() {
             Some(m) => self.zone_of(m),
             None => super::time::Zone::Offset,
         };
-        match self
-            .snaps
-            .iter()
-            .find(|x| Some(&x.id) == self.snap.as_ref())
-        {
-            Some(x) => {
-                let full = zone.show(x.time, x.offset);
-                let date: String = full.chars().take(11).collect();
-                (full, date, x.bytes)
-            }
-            None => (String::new(), String::new(), None),
-        }
+        let chosen = self.snap.as_ref();
+        let Some(snap) = self.snaps.iter().find(|x| Some(&x.id) == chosen) else {
+            return (String::new(), String::new(), None);
+        };
+        let full = zone.show(snap.time, snap.offset);
+        // `22 Nov 2026`.
+        let date = full.chars().take(11).collect();
+        (full, date, snap.bytes)
     }
 
+    /// The machine's name: the one chosen on the stick, else the one whose
+    /// backups the repository has.
     pub(crate) fn host_name(&self) -> String {
-        match self.chosen() {
-            Some(m) => m.name().as_str().to_string(),
-            None => self.host.as_deref().map_or_else(
-                || "this machine".to_string(),
-                |h| Clean::line(h, cap::HOSTNAME).as_str().to_string(),
-            ),
+        match (self.chosen(), &self.host) {
+            (Some(m), _) => m.name().as_str().to_string(),
+            (None, Some(host)) => line(host, cap::HOSTNAME),
+            (None, None) => "this machine".to_string(),
         }
     }
 
     /// Put old disk SRC on candidate C, with the fit agreed (None: as it
     /// is).
     pub(crate) fn map_to(&mut self, src: &str, c: &Disk, fit: Option<(Fit, bool)>) {
+        // autorewritten
         // What is left to do for a boot area names the disk it was to be on:
         // on another one, Review asks again.
-        if !self.map.iter().any(|(s, n, _)| s == src && *n == c.node) {
+        let stays = self
+            .map
+            .iter()
+            .any(|(old, node, _)| old == src && *node == c.node);
+        if !stays {
             let boot = std::mem::take(&mut self.accept_empty_boot);
             self.accept_empty
-                .retain(|d| !boot.iter().any(|b| b.0 == *d));
+                .retain(|dev| !boot.iter().any(|(b, _)| b == dev));
         }
-        self.map.retain(|(s, n, _)| s != src && *n != c.node);
+        // An old disk has one target, and a target one old disk.
+        self.map
+            .retain(|(old, node, _)| old != src && *node != c.node);
         self.map.push((src.to_string(), c.node.clone(), c.arg()));
-        self.fit.retain(|(s, _, _)| s != src);
-        if let Some((p, decided)) = fit {
-            self.fit.push((src.to_string(), p, decided));
+        self.fit.retain(|(old, _, _)| old != src);
+        if let Some((fit, decided)) = fit {
+            self.fit.push((src.to_string(), fit, decided));
             // bko-holt refuses --reformat with --fit (a new type
             // has no figures to resize from): Advanced's choice goes, and
             // Review doesn't offer it again.
             self.reformat.clear();
         }
         // A yes to erase a target was for the disks chosen then.
-        self.accept_empty.retain(|d| !d.starts_with("/dev/"));
+        self.accept_empty.retain(|dev| !dev.starts_with("/dev/"));
         self.serials.clear();
     }
 
@@ -813,14 +824,6 @@ impl App {
             Err(g) => return g,
         }
         self.after_disks(ui)
-    }
-
-    pub(crate) fn status_run(&mut self, ui: &mut dyn Ui, l: &Load) -> Result<plan::Status, Go> {
-        let v = self.holt_doc(ui, l, "bko-holt-status", s::STATUS_TITLE, s::STATUS_TEXT)?;
-        match plan::read_status(&v) {
-            Ok(st) => Ok(st),
-            Err(why) => Err(self.plan_failed(ui, &why)),
-        }
     }
 
     // ---- One old disk ----

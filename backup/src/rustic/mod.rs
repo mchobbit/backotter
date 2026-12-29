@@ -594,41 +594,38 @@ impl Rustic {
         }
     }
 
+    /// What rustic-bko says of itself, WHAT its whole command line: no
+    /// repository, no globals, at most MAX bytes.
+    fn about(&self, what: &str, max: u64) -> Result<Ran, Failed> {
+        let args = what.split(' ').map(String::from).collect();
+        self.run(what, Ok(args), true, max, Some(Duration::from_secs(60)))
+    }
+
     /// `rustic-bko --version`'s first line.
     ///
     /// # Errors
     ///
     /// It didn't run, or said nothing.
     pub fn version(&self) -> Result<String, Failed> {
-        let ran = self.run(
-            "--version",
-            Ok(vec!["--version".into()]),
-            true,
-            64 * KIB,
-            Some(Duration::from_secs(60)),
-        )?;
+        let ran = self.about("--version", 64 * KIB)?;
         let out = String::from_utf8_lossy(&ran.stdout);
-        match (ran.end, out.lines().next()) {
-            (End::Exit(0), Some(l)) if !l.trim().is_empty() => Ok(l.trim().to_string()),
-            _ => Err(Failed::of("--version", &ran)),
+        let line = out.lines().next().unwrap_or_default().trim();
+        if ran.end != End::Exit(0) || line.is_empty() {
+            return Err(Failed::of("--version", &ran));
         }
+        Ok(line.to_string())
     }
 
     /// The version gate (decision 3): `backup --help` must offer
-    /// `--add-file`.  Its version line.
+    /// `--add-file`. Its version line.
     ///
     /// # Errors
     ///
     /// It doesn't, or doesn't run.
     pub fn gate(&self) -> Result<String, Failed> {
+        // autorewritten
         let version = self.version()?;
-        let ran = self.run(
-            "backup --help",
-            Ok(vec!["backup".into(), "--help".into()]),
-            true,
-            4 * MIB,
-            Some(Duration::from_secs(60)),
-        )?;
+        let ran = self.about("backup --help", 4 * MIB)?;
         if ran.end != End::Exit(0) {
             return Err(Failed::of("backup --help", &ran));
         }
@@ -659,11 +656,13 @@ impl Rustic {
     ///
     /// rustic-bko's, or a config it can't be read from.
     pub fn cat_config(&self) -> Result<RepoConfig, Failed> {
-        let ran = self.ok(
-            "cat config",
-            Ok(vec!["cat".into(), "config".into()]),
-            64 * KIB,
-        )?;
+        let args = vec!["cat".into(), "config".into()];
+        let ran = self.ok("cat config", Ok(args), 64 * KIB)?;
+        Self::config_of(&ran)
+    }
+
+    /// The config that RAN, a `cat config`, wrote.
+    fn config_of(ran: &Ran) -> Result<RepoConfig, Failed> {
         parse::repo_config(&String::from_utf8_lossy(&ran.stdout))
             .map_err(|e| Failed::refused("cat config", e))
     }
@@ -671,34 +670,28 @@ impl Rustic {
     /// Whether the repository is there and opens (Targets: probed at
     /// setup and each run).
     pub fn probe(&self) -> Probe {
-        let ran = match self.run(
-            "cat config",
-            Ok(vec!["cat".into(), "config".into()]),
-            false,
-            64 * KIB,
-            Some(PROBE_TIMEOUT),
-        ) {
-            Ok(r) => r,
-            Err(f) => return Probe::Failed(f),
+        // autorewritten
+        let args = vec!["cat".into(), "config".into()];
+        let limit = Some(PROBE_TIMEOUT);
+        let ran = match self.run("cat config", Ok(args), false, 64 * KIB, limit) {
+            Ok(ran) => ran,
+            Err(e) => return Probe::Failed(e),
         };
+        let stderr = &ran.stderr;
         match ran.end {
-            End::Exit(0) => match parse::repo_config(&String::from_utf8_lossy(&ran.stdout)) {
-                Ok(c) => Probe::Opens(c),
-                Err(e) => Probe::Failed(Failed::refused("cat config", e)),
-            },
+            End::Exit(0) => Self::config_of(&ran).map_or_else(Probe::Failed, Probe::Opens),
             End::TimedOut => {
                 Probe::Unreachable(format!("no answer in {} s", PROBE_TIMEOUT.as_secs()))
             }
-            _ if parse::says_no_config(&ran.stderr) => Probe::NoConfig,
-            _ if parse::says_wrong_password(&ran.stderr) => Probe::WrongPassword,
-            _ if parse::says_unreachable(&ran.stderr) => {
-                let why = ran
-                    .stderr
+            _ if parse::says_no_config(stderr) => Probe::NoConfig,
+            _ if parse::says_wrong_password(stderr) => Probe::WrongPassword,
+            _ if parse::says_unreachable(stderr) => {
+                // The last request's own error says why.
+                let request = stderr
                     .iter()
-                    .rev()
-                    .find(|l| l.contains("error sending request"))
-                    .map_or_else(|| parse::last_word(&ran.stderr), |l| l.trim().to_string());
-                Probe::Unreachable(why)
+                    .rfind(|l| l.contains("error sending request"))
+                    .map(|l| l.trim().to_string());
+                Probe::Unreachable(request.unwrap_or_else(|| parse::last_word(stderr)))
             }
             _ => Probe::Failed(Failed::of("cat config", &ran)),
         }
@@ -710,13 +703,7 @@ impl Rustic {
     ///
     /// rustic-bko's, or a list it can't be read from.
     pub fn snapshots(&self) -> Result<Vec<Snapshot>, Failed> {
-        let ran = self.ok(
-            "snapshots",
-            Ok(vec!["snapshots".into(), "--json".into()]),
-            256 * MIB,
-        )?;
-        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
-            .map_err(|e| Failed::refused("snapshots", e))
+        self.list_snapshots(None, self.stop)
     }
 
     /// `snapshots`, run even once the stop flag is set, within
@@ -727,41 +714,48 @@ impl Rustic {
     ///
     /// As `snapshots`, or it took longer.
     pub fn snapshots_after_stop(&self) -> Result<Vec<Snapshot>, Failed> {
-        let ran = self.run_call(
-            "snapshots",
-            Ok(vec!["snapshots".into(), "--json".into()]),
-            false,
-            256 * MIB,
-            Some(AFTER_STOP),
-            None,
-            &mut |_| {},
-        )?;
-        if ran.end != End::Exit(0) {
-            return Err(Failed::of("snapshots", &ran));
-        }
-        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
-            .map_err(|e| Failed::refused("snapshots", e))
+        self.list_snapshots(Some(AFTER_STOP), None)
     }
 
-    /// Run step 9's backup.  Exit 3 is a snapshot saved less what
-    /// couldn't be read (`partial`).
+    /// `snapshots`, at most TIMEOUT long, stopped by STOP.
+    fn list_snapshots(
+        &self,
+        timeout: Option<Duration>,
+        stop: Option<&'static AtomicBool>,
+    ) -> Result<Vec<Snapshot>, Failed> {
+        // autorewritten
+        let what = "snapshots";
+        let args = Ok(vec![what.into(), "--json".into()]);
+        let ran = self.run_call(what, args, false, 256 * MIB, timeout, stop, &mut |_| {})?;
+        if ran.end != End::Exit(0) {
+            return Err(Failed::of(what, &ran));
+        }
+        parse::snapshots(&String::from_utf8_lossy(&ran.stdout))
+            .map_err(|e| Failed::refused(what, e))
+    }
+
+    /// Run step 9's backup. Exit 3 is a snapshot saved less what couldn't
+    /// be read (`partial`).
     ///
     /// # Errors
     ///
     /// Nothing saved, or no snapshot document to say what was.
     pub fn backup(&self, b: &Backup) -> Result<Saved, Failed> {
+        // autorewritten
         let mut warnings = Vec::new();
         let mut warnings_left_out = 0;
         let mut parent_warnings = 0;
-        let ran = self.run_with("backup", b.args(), false, 4 * MIB, None, &mut |l| {
-            if let Some(w) = l.strip_prefix("[WARN] ") {
-                if parse::is_parent_warning(w) {
-                    parent_warnings += 1;
-                } else if warnings.len() < parse::MAX_LISTED {
-                    warnings.push(w.to_string());
-                } else {
-                    warnings_left_out += 1;
-                }
+        // Counted as they come: only the last lines are kept.
+        let ran = self.run_with("backup", b.args(), false, 4 * MIB, None, &mut |line| {
+            let Some(warning) = line.strip_prefix("[WARN] ") else {
+                return;
+            };
+            if parse::is_parent_warning(warning) {
+                parent_warnings += 1;
+            } else if warnings.len() < parse::MAX_LISTED {
+                warnings.push(warning.to_string());
+            } else {
+                warnings_left_out += 1;
             }
         })?;
         let exit3 = match ran.end {
@@ -769,12 +763,11 @@ impl Rustic {
             End::Exit(3) => true,
             _ => return Err(Failed::of("backup", &ran)),
         };
-        let out = String::from_utf8_lossy(&ran.stdout);
-        let snapshot = bko_holt::json::parse(out.trim())
+        let snapshot = bko_holt::json::parse(String::from_utf8_lossy(&ran.stdout).trim())
             .map_err(|e| format!("its --json output: {e:?}"))
-            .and_then(|v| parse::snapshot(&v))
-            .map_err(|e| Failed {
-                said: e,
+            .and_then(|document| parse::snapshot(&document))
+            .map_err(|said| Failed {
+                said,
                 ..Failed::of("backup", &ran)
             })?;
         let partial = parse::partial(
@@ -1543,6 +1536,8 @@ echo '[{{"time":"2026-12-16T03:01:04Z","tree":"e1","paths":["/"],"hostname":"h",
         let add = TagChange::Add(vec!["x".into()]);
         let f = r.tag(&first, &add).unwrap_err();
         assert!(f.interrupted(), "{f}");
+        // (`tag` lists the snapshots first; the other calls.)
+        assert!(r.prune().unwrap_err().interrupted());
         r.after_stop();
         assert_eq!(r.tag(&first, &add).unwrap().id, now);
         let f = r

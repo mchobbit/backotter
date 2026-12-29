@@ -1,18 +1,22 @@
-//! Running rustic-bko as a child (docs/design/bko-backup.md, decision 6):
-//! its environment only what it is given (the caller's `RUSTIC_*`,
-//! `RESTIC_*` and `OPENDAL_*` never reach it), standard input empty (it
-//! never prompts), its standard output read up to a limit, its standard
-//! error read line by line through the `Redactor` into the run's log and
-//! kept (the last `KEEP_LINES` lines), a parent-death signal set (Linux:
-//! SIGTERM, should bko-backup die first), and a timeout when one is given
-//! (SIGTERM, then SIGKILL `GRACE` later).  The same stop when the caller's
-//! stop flag is set (bko-backup's own SIGTERM, SIGINT or SIGHUP: its exit
-//! path waits for the child before it unmounts the tree).  Each standard
-//! error line also goes to the caller's `each`, as it comes, so what must
-//! be read from every line is (the lines kept are only the last).
+//! Runs rustic-bko as a child (docs/design/bko-backup.md, decision 6), and
+//! the system's own tools the same way (tool.rs):
 //!
-//! Spawn from the thread that waits: the parent-death signal is the
-//! spawning thread's.
+//! - Its environment is only what the call gives: the caller's `RUSTIC_*`,
+//!   `RESTIC_*` and `OPENDAL_*` never reach it.
+//! - Its standard input is empty: it never prompts.
+//! - Its standard output is read up to a limit, and never logged.
+//! - Its standard error goes through the `Redactor` line by line, as it
+//!   comes, into the run's log and to the caller's `each`.  Only the last
+//!   `KEEP_LINES` lines are kept: what must be found wherever it stands is
+//!   looked for in `each`.
+//! - A timeout, too much output or one of the caller's two flags stops it:
+//!   SIGTERM, then, if `Call::kill` is set, SIGKILL `GRACE` later.
+//!   bko-backup's own SIGTERM, SIGINT and SIGHUP set the stop flag, and its
+//!   exit path waits for the child before it unmounts the tree; the run's
+//!   watch of its snapshots sets the halt flag.
+//! - Should bko-backup die first, the child gets a SIGTERM (Linux).  The kernel
+//!   sends that when the thread that spawned it ends, so the thread that
+//!   spawns must be the one that waits.
 
 use super::redact::Redactor;
 use crate::program::Program;
@@ -24,7 +28,7 @@ use std::time::{Duration, Instant};
 /// Standard error lines kept for the caller (every line goes to the log).
 pub const KEEP_LINES: usize = 20_000;
 
-/// Between SIGTERM and SIGKILL when a timeout ends a call.
+/// Between the SIGTERM that stops a call and its SIGKILL.
 pub const GRACE: Duration = Duration::from_secs(10);
 
 /// How a call ended.
@@ -32,28 +36,28 @@ pub const GRACE: Duration = Duration::from_secs(10);
 pub enum End {
     /// It exited with this status.
     Exit(i32),
-    /// A signal killed it.
+    /// A signal killed it, not one sent here.
     Signal(i32),
-    /// The timeout ran out: it was stopped.
+    /// Stopped: the timeout ran out.
     TimedOut,
-    /// It wrote more than the limit on standard output: it was stopped.
+    /// Stopped: it wrote more than the limit on standard output.
     TooMuch,
-    /// The caller's stop flag was set: it was stopped, or not started.
+    /// Stopped, or not started: the caller's stop flag was set.
     Stopped,
-    /// The caller's halt flag was set (the run's watch of its snapshots):
-    /// it was stopped, or not started.
+    /// Stopped, or not started: the caller's halt flag was set (the run's
+    /// watch of its snapshots).
     Halted,
 }
 
 impl std::fmt::Display for End {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            End::Exit(c) => write!(f, "exited {c}"),
-            End::Signal(s) => write!(f, "was killed by signal {s}"),
-            End::TimedOut => write!(f, "took too long and was stopped"),
-            End::TooMuch => write!(f, "wrote more than it may and was stopped"),
-            End::Stopped => write!(f, "was stopped (bko-backup is stopping)"),
-            End::Halted => write!(f, "was stopped by the run's watch of its snapshots"),
+            End::Exit(status) => write!(f, "exited {status}"),
+            End::Signal(signal) => write!(f, "was killed by signal {signal}"),
+            End::TimedOut => f.write_str("took too long and was stopped"),
+            End::TooMuch => f.write_str("wrote more than it may and was stopped"),
+            End::Stopped => f.write_str("was stopped (bko-backup is stopping)"),
+            End::Halted => f.write_str("was stopped by the run's watch of its snapshots"),
         }
     }
 }
@@ -62,10 +66,11 @@ impl std::fmt::Display for End {
 #[derive(Debug)]
 pub struct Ran {
     pub end: End,
+    /// Its standard output, unfiltered; empty after `End::TooMuch`.
     pub stdout: Vec<u8>,
-    /// Its standard error, filtered, the last `KEEP_LINES` lines.
+    /// Its standard error, filtered: the last `KEEP_LINES` lines.
     pub stderr: Vec<String>,
-    /// Lines left out of `stderr` for `KEEP_LINES` (all in the log).
+    /// How many lines came before those (in the log, if there is one).
     pub stderr_dropped: usize,
 }
 
@@ -75,6 +80,7 @@ pub struct Call<'a> {
     pub argv: &'a [String],
     /// Its whole environment.
     pub env: &'a [(String, String)],
+    /// The most bytes it may write on standard output.
     pub stdout_max: u64,
     pub timeout: Option<Duration>,
     pub redactor: &'a Redactor,
@@ -82,13 +88,13 @@ pub struct Call<'a> {
     pub stop: Option<&'a AtomicBool>,
     /// The same, set by something else than a signal (`End::Halted`).
     pub halt: Option<&'a AtomicBool>,
-    /// Where each filtered standard error line goes, with the command
-    /// line and its end.
+    /// Gets the command line, each filtered standard error line, and how
+    /// the call ended.
     pub log: Option<&'a std::fs::File>,
-    /// Stopped by SIGKILL `GRACE` after its SIGTERM (else by SIGTERM
-    /// alone, then waited for: lvcreate holds its origin suspended, its
-    /// file system frozen, until it ends, and acts on a SIGTERM once it
-    /// may).
+    /// Whether SIGKILL follows the SIGTERM after `GRACE`.  Not for lvcreate:
+    /// it holds its origin suspended, the file system on it frozen, until it
+    /// ends, and acts on a SIGTERM once it may.  Such a child is waited for,
+    /// however long it takes.
     pub kill: bool,
 }
 

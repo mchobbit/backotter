@@ -441,85 +441,104 @@ pub(crate) fn is_sha256(h: &str) -> bool {
 /// OUT is made anew, 0600, so nothing is written through a link.  Returns
 /// its SHA-256.
 fn copy_sparse(dev: &std::path::Path, out: &std::path::Path, size: u64) -> Result<String, String> {
-    use std::io::Read;
-    use std::os::unix::fs::{FileExt, OpenOptionsExt};
-    let mut f = std::fs::File::open(dev).map_err(|e| format!("{}: {e}", dev.display()))?;
-    match std::fs::remove_file(out) {
-        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-            return Err(format!("{}: {err}", out.display()));
-        }
-        _ => {}
+    // autorewritten
+    const PIECE_MAX: u64 = 1 << 20;
+    // DEV first: OUT stays as it was when DEV can't be opened.
+    let mut src = std::fs::File::open(dev).map_err(error_at(dev))?;
+    let image = make_anew(out).map_err(error_at(out))?;
+    let mut hash = crate::bytes::Sha256::new();
+    let mut buf = vec![0u8; size.min(PIECE_MAX) as usize];
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(PIECE_MAX) as usize;
+        let piece = &mut buf[..n];
+        read_piece(&mut src, piece, at, size).map_err(error_at(dev))?;
+        hash.update(piece);
+        write_data_blocks(&image, piece, at).map_err(error_at(out))?;
+        at += n as u64;
     }
-    let o = std::fs::OpenOptions::new()
+    // The length too: a hole at the end was never written.
+    image
+        .set_len(size)
+        .and_then(|()| image.sync_all())
+        .map_err(error_at(out))?;
+    Ok(hash.hex())
+}
+
+/// For `map_err`: the text of an error with PATH, which it names first.
+fn error_at<E: std::fmt::Display>(path: &std::path::Path) -> impl Fn(E) -> String {
+    move |e| format!("{}: {e}", path.display())
+}
+
+/// OUT unlinked, and made as a new file, 0600, open for writing.
+fn make_anew(out: &std::path::Path) -> std::io::Result<std::fs::File> {
+    // autorewritten
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Err(e) = std::fs::remove_file(out)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out)
-        .map_err(|e| format!("{}: {e}", out.display()))?;
-    let mut h = crate::bytes::Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut at = 0u64;
-    while at < size {
-        let want = (size - at).min(buf.len() as u64) as usize;
-        let mut n = 0;
-        while n < want {
-            match f.read(&mut buf[n..want]) {
-                Ok(0) => break,
-                Ok(k) => n += k,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    return Err(format!(
-                        "{}: reading at {}: {e}",
-                        dev.display(),
-                        at + n as u64
-                    ));
-                }
-            }
+}
+
+/// Fills PIECE from SRC, which has been read up to AT and should have SIZE
+/// bytes.  An error says how far SRC could be read.
+fn read_piece(src: &mut std::fs::File, piece: &mut [u8], at: u64, size: u64) -> Result<(), String> {
+    // autorewritten
+    use std::io::Read;
+    let mut got = 0;
+    while got < piece.len() {
+        let end = at + got as u64;
+        match src.read(&mut piece[got..]) {
+            Ok(0) => return Err(format!("ended after {end} bytes, not {size}")),
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("reading at {end}: {e}")),
         }
-        if n < want {
-            return Err(format!(
-                "{}: ended after {} bytes, not {size}",
-                dev.display(),
-                at + n as u64
-            ));
-        }
-        h.update(&buf[..n]);
-        for (i, b) in buf[..n].chunks(4096).enumerate() {
-            if b.iter().any(|&x| x != 0) {
-                o.write_all_at(b, at + (i * 4096) as u64)
-                    .map_err(|e| format!("{}: {e}", out.display()))?;
-            }
-        }
-        at += n as u64;
     }
-    o.set_len(size)
-        .and_then(|()| o.sync_all())
-        .map_err(|e| format!("{}: {e}", out.display()))?;
-    Ok(h.hex())
+    Ok(())
+}
+
+/// Writes PIECE to IMAGE at AT, but its 4 KiB blocks of zeros: they stay
+/// holes.
+fn write_data_blocks(image: &std::fs::File, piece: &[u8], at: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    const BLOCK: usize = 4096;
+    for (i, block) in piece.chunks(BLOCK).enumerate() {
+        if block.iter().any(|&b| b != 0) {
+            image.write_all_at(block, at + (i * BLOCK) as u64)?;
+        }
+    }
+    Ok(())
 }
 
 /// DIR made if it isn't there, and 0700: a directory, not a symbolic link
 /// to one (DIR has no trailing `/` or `/.`, which would follow it: `stage`
-/// takes them off), chmodded through the directory it checked (its device and inode
-/// the same as the lstat's).
+/// takes them off).  The chmod goes through the open directory, once its
+/// device and inode are seen to be the lstat's.
 fn private_dir(dir: &std::path::Path) -> Result<(), String> {
+    // autorewritten
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
-    std::fs::create_dir_all(dir).map_err(err)?;
-    let l = std::fs::symlink_metadata(dir).map_err(err)?;
-    if !l.is_dir() {
+    std::fs::create_dir_all(dir).map_err(error_at(dir))?;
+    let named = std::fs::symlink_metadata(dir).map_err(error_at(dir))?;
+    if !named.is_dir() {
         return Err(format!(
             "{}: not a directory (a symbolic link is refused)",
             dir.display()
         ));
     }
-    let d = std::fs::File::open(dir).map_err(err)?;
-    let m = d.metadata().map_err(err)?;
-    if (m.dev(), m.ino()) != (l.dev(), l.ino()) {
+    let open = std::fs::File::open(dir).map_err(error_at(dir))?;
+    let opened = open.metadata().map_err(error_at(dir))?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
         return Err(format!("{}: changed while it was checked", dir.display()));
     }
-    d.set_permissions(std::fs::Permissions::from_mode(0o700))
-        .map_err(err)
+    open.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(error_at(dir))
 }
 
 /// One image staged: its file, size and SHA-256.

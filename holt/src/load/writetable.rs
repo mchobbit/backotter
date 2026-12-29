@@ -903,30 +903,35 @@ fn write_to(
     zeros: &[(u64, u64)],
     writes: &[(u64, Vec<u8>)],
 ) -> Result<(), String> {
+    // autorewritten
     if ss == 0 || ZERO_STEP as u64 % ss != 0 {
-        return Err(format!("{dev}: sector size {ss} doesn't divide a zeroing write"));
+        return Err(format!(
+            "{dev}: sector size {ss} doesn't divide a zeroing write"
+        ));
     }
+    let spans = writes.iter().map(|(off, b)| (*off, b.len() as u64));
     if let Some((off, len)) = zeros
         .iter()
         .copied()
-        .chain(writes.iter().map(|(o, b)| (*o, b.len() as u64)))
-        .find(|(o, l)| o % ss != 0 || l % ss != 0)
+        .chain(spans)
+        .find(|(off, len)| off % ss != 0 || len % ss != 0)
     {
         return Err(format!(
             "{dev}: a write of {len} bytes at {off} isn't whole {ss}-byte sectors"
         ));
     }
-    if !zeros.is_empty() {
-        let buf = vec![0u8; ZERO_STEP];
-        for &(at, len) in zeros {
-            let mut off = 0u64;
-            while off < len {
-                let n = (len - off).min(ZERO_STEP as u64) as usize;
-                f.write_all_at(&buf[..n], at + off).map_err(|e| {
-                    format!("{dev}: zeroing {n} bytes at {} (an imaged ESP): {e}", at + off)
-                })?;
-                off += n as u64;
-            }
+    // Most disks have no imaged ESP, and need no buffer.
+    let buf = if zeros.is_empty() {
+        Vec::new()
+    } else {
+        vec![0u8; ZERO_STEP]
+    };
+    for &(start, len) in zeros {
+        for done in (0..len).step_by(ZERO_STEP) {
+            let n = (len - done).min(ZERO_STEP as u64) as usize;
+            let off = start + done;
+            f.write_all_at(&buf[..n], off)
+                .map_err(|e| format!("{dev}: zeroing {n} bytes at {off} (an imaged ESP): {e}"))?;
         }
     }
     for (off, b) in writes {
@@ -939,10 +944,9 @@ fn write_to(
 /// Whether E, from fsync on the device, says only that the device takes no
 /// fsync: POSIX's EINVAL ("not a file on which this operation is
 /// possible") or ENOSYS, which a raw disk device on some systems may give
-/// (std's `InvalidInput` and Unsupported).  ENOTSUP/EOPNOTSUPP is Unsupported
-/// too (1.85.1's std called it Uncategorized, 1.94.1's doesn't).  Its writes
-/// are done (`write_all_at` returned), so that one is let go; any other error
-/// (EIO) is the table not reaching the disk.
+/// (std's `InvalidInput` and Unsupported; ENOTSUP/EOPNOTSUPP is Unsupported
+/// too).  Its writes are done (`write_all_at` returned), so that one is let
+/// go; any other error (EIO) is the table not reaching the disk.
 pub(crate) fn sync_unsupported(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -951,53 +955,54 @@ pub(crate) fn sync_unsupported(e: &std::io::Error) -> bool {
 }
 
 pub fn main(args: &[String]) -> u8 {
+    // autorewritten
     let [layout, disk, dev, size] = args else {
         eprintln!("usage: bko-holt write-table LAYOUT DISK DEVICE SIZE_BYTES");
         return 2;
     };
-    let run = || -> Result<(), String> {
-        let text =
-            crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
-                .map_err(|e| format!("{layout}: {e}"))?;
-        let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
-        let d = v
-            .at(&["storage", "disks"])
-            .and_then(Value::as_array)
-            .and_then(|a| {
-                a.iter()
-                    .find(|x| s(x, "name").as_deref() == Some(disk.as_str()))
-            })
-            .ok_or(format!("the layout has no disk {disk}"))?;
-        // auto: found by reading (Haiku's raw disks report no size).
-        let size: u64 = if size == "auto" {
-            crate::other::haiku::probe_size(std::path::Path::new(dev))
-                .ok_or(format!("{dev}: can't tell its size"))?
-        } else {
-            size.parse()
-                .map_err(|_| format!("SIZE_BYTES {size:?} isn't a number"))?
-        };
-        // Planned and checked whole before the device is opened.
-        let writes = plan(d, size)?;
-        let zeros = zero_spans(d, size)?;
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .open(dev)
-            .map_err(|e| format!("{dev}: {e}"))?;
-        write_to(&mut &f, dev, sector_size(d), &zeros, &writes)?;
-        // File's flush does nothing: sync_all is what puts the table on
-        // the disk, so its error is the write's (the cache took the writes,
-        // the disk failed them), and the partition stage mustn't go on.
-        match f.sync_all() {
-            Err(e) if !sync_unsupported(&e) => Err(format!("{dev}: sync: {e}")),
-            _ => Ok(()),
-        }
-    };
-    match run() {
+    match write_table(layout, disk, dev, size) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("bko-holt write-table: {e}");
             1
         }
+    }
+}
+
+/// `main`'s work, its arguments as they were given.
+fn write_table(layout: &str, disk: &str, dev: &str, size: &str) -> Result<(), String> {
+    // autorewritten
+    let text =
+        crate::bytes::read_to_string_bounded(std::path::Path::new(layout), crate::LAYOUT_MAX)
+            .map_err(|e| format!("{layout}: {e}"))?;
+    let v = crate::json::parse(&text).map_err(|e| format!("{layout}: {e:?}"))?;
+    let d = v
+        .arr_at(&["storage", "disks"])
+        .iter()
+        .find(|d| d.get_str("name") == Some(disk))
+        .ok_or_else(|| format!("the layout has no disk {disk}"))?;
+    // auto: found by reading (Haiku's raw disks report no size).
+    let size: u64 = if size == "auto" {
+        crate::other::haiku::probe_size(std::path::Path::new(dev))
+            .ok_or_else(|| format!("{dev}: can't tell its size"))?
+    } else {
+        size.parse()
+            .map_err(|_| format!("SIZE_BYTES {size:?} isn't a number"))?
+    };
+    // Planned and checked whole before the device is opened.
+    let writes = plan(d, size)?;
+    let zeros = zero_spans(d, size)?;
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dev)
+        .map_err(|e| format!("{dev}: {e}"))?;
+    write_to(&mut &f, dev, sector_size(d), &zeros, &writes)?;
+    // File's flush does nothing: sync_all is what puts the table on the
+    // disk, so its error is the write's (the cache took the writes, the disk
+    // failed them), and the partition stage mustn't go on.
+    match f.sync_all() {
+        Err(e) if !sync_unsupported(&e) => Err(format!("{dev}: sync: {e}")),
+        _ => Ok(()),
     }
 }
 

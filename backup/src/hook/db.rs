@@ -2,22 +2,27 @@
 //! "Consistency model", Databases): a running PostgreSQL, MySQL or MariaDB
 //! server, and a service holding a SQLite database open in WAL mode (its
 //! `-wal` file open: the busy ones), each named by its unit, with where
-//! its data is.  Read from `/proc`, as root: a server's data directory is
-//! its working folder (both chdir into it), a SQLite database is the file
-//! beside its open `-wal`.  A server's other files (those its processes
-//! hold open outside its data folder, PostgreSQL's `pg_wal` and
-//! tablespace links) are kept with it: the warning looks at each one's file
-//! system.  A process of a user's session (`user.slice`: a browser's
-//! history) is no service and is passed over; a server with no unit (no
-//! systemd) is named by its program.  A process in another mount namespace
-//! than init's, with another root folder or PID namespace too (a container:
-//! docker, podman, systemd-nspawn, LXC; a unit's `RootDirectory=`), gives
-//! paths of its own namespace, not this system's: it is marked so, named by
-//! the host's unit it runs under (or its program), and its paths are
-//! nobody's to judge.  A service's sandbox (systemd's `ProtectSystem=`,
-//! `PrivateTmp=`) is a mount namespace too, but with this system's root
-//! folder: its paths are this system's, unless its data folder is another
-//! one here (`BindPaths=`), which is marked as a container's is.
+//! its data is.
+//!
+//! Read from `/proc`, as root: a server's data directory is its working
+//! folder (they all chdir into it), a SQLite database is the file beside its
+//! open `-wal`.  A server's other files (those its processes hold open
+//! outside its data folder, PostgreSQL's `pg_wal` and tablespace links) are
+//! kept with it: the warning looks at each one's file system.
+//!
+//! A process of a user's session (`user.slice`) belongs to no service: its
+//! SQLite databases (a browser's history) are passed over.  A server with no
+//! unit (no systemd, or in a user's session) is named by its program.
+//!
+//! A process in another mount namespace than init's, with another root
+//! folder or PID namespace too (a container: docker, podman, systemd-nspawn,
+//! LXC; a unit's `RootDirectory=`), gives paths of its own namespace, not
+//! this system's: it is marked so, named by the host's unit it runs under
+//! (or its program), and its paths are nobody's to judge.  A service's
+//! sandbox (systemd's `ProtectSystem=`, `PrivateTmp=`) is a mount namespace
+//! too, but with this system's root folder: its paths are this system's,
+//! unless its data folder is another one here (`BindPaths=`), which is
+//! marked as a container's is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -141,9 +146,10 @@ pub fn covers(cover: &str, unit: &str) -> bool {
 pub struct Proc {
     pub comm: String,
     pub cgroup: String,
+    /// Its working folder (`read_procs` asks only a server's).
     pub cwd: Option<String>,
-    /// Its open files' paths (a server's: all of them; another's: its
-    /// `-wal` files).
+    /// Its open files' paths (a server's: all but deleted ones and the
+    /// kernel's; another service's: its `-wal` files).
     pub files: Vec<String>,
     /// Folders a PostgreSQL server's data folder links to (`pg_wal`,
     /// `pg_tblspc/*`).
@@ -163,86 +169,110 @@ fn server_kind(comm: &str) -> Option<Kind> {
     }
 }
 
-/// What PROCS run: the servers (one line per unit and folder, with the
-/// folders of their other files) and the SQLite databases services hold
-/// open in WAL mode (not a package manager's: the run watches those
-/// itself).
+/// SQLite databases a package manager keeps: the run checks those itself
+/// (Consistency model, the package databases' marks).
+const PACKAGE_DBS: &[&str] = &["rpmdb.sqlite"];
+
+/// The unit P is named by: the host's for a contained one.  None: no unit.
+fn unit_name(p: &Proc) -> Option<String> {
+    if p.contained {
+        host_unit_of(&p.cgroup)
+    } else {
+        unit_of(&p.cgroup)
+    }
+}
+
+/// What tells one server from another: its kind, its unit (or program) and
+/// its data folder.
+type ServerKey<'a> = (Kind, String, &'a str);
+
+/// The server P is a process of; None: of none, or its working folder can't
+/// be a data folder (not known, not absolute, `/`).
+fn server_key(p: &Proc) -> Option<ServerKey<'_>> {
+    let kind = server_kind(&p.comm)?;
+    let data = p.cwd.as_deref()?;
+    if !data.starts_with('/') || data == "/" {
+        return None;
+    }
+    Some((kind, unit_name(p).unwrap_or_else(|| p.comm.clone()), data))
+}
+
+/// Whether P is a PostgreSQL backend: the postmaster's child, no server of
+/// its own.
+fn is_backend(p: &Proc) -> bool {
+    let postgres = |comm: &str| server_kind(comm) == Some(Kind::PostgreSql);
+    postgres(&p.comm) && postgres(&p.parent_comm)
+}
+
+/// The folders outside DATA, its server's data folder, that P has files in or
+/// links to.
+fn folders_elsewhere<'a>(p: &'a Proc, data: &str) -> impl Iterator<Item = &'a str> {
+    // autorewritten
+    let of_files = p
+        .files
+        .iter()
+        .filter(move |f| !super::under(f, data))
+        .filter_map(|f| Path::new(f).parent()?.to_str());
+    let linked = p
+        .dirs
+        .iter()
+        .map(String::as_str)
+        .filter(move |d| !super::under(d, data));
+    of_files.chain(linked).filter(|d| d.starts_with('/'))
+}
+
+/// The SQLite database whose WAL file FILE is; None: it's no such file, or a
+/// package manager's.
+fn sqlite_of(file: &str) -> Option<&str> {
+    let db = file.strip_suffix("-wal")?;
+    let name = db.rsplit('/').next()?;
+    let counts = db.starts_with('/') && !name.is_empty() && !PACKAGE_DBS.contains(&name);
+    counts.then_some(db)
+}
+
+/// What PROCS run: the servers (one per unit and folder, with the folders of
+/// their other files) and the SQLite databases services hold open in WAL
+/// mode (not a package manager's: the run watches those itself).
 pub fn found(procs: &[Proc]) -> Vec<Db> {
-    type Key = (Kind, String, String);
-    let unit = |p: &Proc| {
-        if p.contained {
-            host_unit_of(&p.cgroup)
-        } else {
-            unit_of(&p.cgroup)
+    // autorewritten
+    // Each server's `contained` and `extra`.
+    let mut servers: BTreeMap<ServerKey<'_>, (bool, BTreeSet<&str>)> = BTreeMap::new();
+    for p in procs.iter().filter(|p| !is_backend(p)) {
+        if let Some(key) = server_key(p) {
+            servers.entry(key).or_insert((p.contained, BTreeSet::new()));
         }
-    };
-    let key = |p: &Proc, kind: Kind| -> Option<Key> {
-        let cwd = p.cwd.as_ref().filter(|c| c.starts_with('/') && *c != "/")?;
-        Some((kind, unit(p).unwrap_or_else(|| p.comm.clone()), cwd.clone()))
-    };
-    let mut servers: BTreeMap<Key, (bool, BTreeSet<String>)> = BTreeMap::new();
+    }
+    // Every server process's files (a backend's too) with its server's; a
+    // container's say nothing of this system.
+    for p in procs {
+        let Some(key) = server_key(p) else { continue };
+        if let Some((false, extra)) = servers.get_mut(&key) {
+            extra.extend(folders_elsewhere(p, key.2));
+        }
+    }
+
     let mut out = Vec::new();
-    for p in procs {
-        if let Some(kind) = server_kind(&p.comm) {
-            // A PostgreSQL backend is the postmaster's child: the same.
-            let child = kind == Kind::PostgreSql
-                && matches!(p.parent_comm.as_str(), "postgres" | "postmaster");
-            if let (false, Some(k)) = (child, key(p, kind)) {
-                servers.entry(k).or_insert((p.contained, BTreeSet::new()));
-            }
-            continue;
-        }
-        let Some(unit) = unit(p) else { continue };
-        for f in &p.files {
-            let Some(db) = f.strip_suffix("-wal") else {
-                continue;
-            };
-            let name = db.rsplit('/').next().unwrap_or("");
-            if db.starts_with('/') && !name.is_empty() && !PACKAGE_DBS.contains(&name) {
-                out.push(Db {
-                    contained: p.contained,
-                    ..Db::new(Kind::Sqlite, unit.clone(), db)
-                });
-            }
-        }
-    }
-    // Every server process's files (a backend's too) with its server's.
-    for p in procs {
-        let Some(k) = server_kind(&p.comm).and_then(|kind| key(p, kind)) else {
-            continue;
-        };
-        let Some((false, extra)) = servers.get_mut(&k) else {
-            continue;
-        };
-        let cwd = &k.2;
-        for f in &p.files {
-            if let Some(dir) = Path::new(f).parent().and_then(Path::to_str) {
-                if !super::under(f, cwd) && dir.starts_with('/') {
-                    extra.insert(dir.to_string());
-                }
-            }
-        }
-        for d in &p.dirs {
-            if d.starts_with('/') && !super::under(d, cwd) {
-                extra.insert(d.clone());
-            }
-        }
-    }
-    for ((kind, unit, path), (contained, extra)) in servers {
+    for ((kind, unit, data), (contained, extra)) in servers {
         out.push(Db {
-            extra: extra.into_iter().collect(),
+            extra: extra.into_iter().map(str::to_string).collect(),
             contained,
-            ..Db::new(kind, unit, path)
+            ..Db::new(kind, unit, data)
         });
+    }
+    // A server's own files aren't looked at for SQLite's.
+    for p in procs.iter().filter(|p| server_kind(&p.comm).is_none()) {
+        let Some(unit) = unit_name(p) else { continue };
+        for db in p.files.iter().filter_map(|f| sqlite_of(f)) {
+            out.push(Db {
+                contained: p.contained,
+                ..Db::new(Kind::Sqlite, unit.as_str(), db)
+            });
+        }
     }
     out.sort();
     out.dedup();
     out
 }
-
-/// SQLite databases a package manager keeps: the run checks those itself
-/// (Consistency model, the package databases' marks).
-const PACKAGE_DBS: &[&str] = &["rpmdb.sqlite"];
 
 /// Whether an open file's path (`/proc/PID/fd`'s link) is one of a
 /// server's files: a path, not deleted, not of a kernel file system.

@@ -284,12 +284,14 @@ fn clean(path: &[u8], report: &mut Report) -> Option<RelPath> {
         .ok()
 }
 
+/// The attributes a list has for one path.
 fn xattr_block(
     target: &mut Target,
     b: &XattrBlock,
     later: &Later,
     report: &mut Report,
 ) -> Result<(), Stopped> {
+    // autoreviewed: original kept
     let Some(path) = clean(&b.path, report) else {
         return Ok(());
     };
@@ -299,12 +301,12 @@ fn xattr_block(
     let Some(at) = find(target, &path, later, b.attrs.is_empty(), report)? else {
         return Ok(());
     };
-    cut_names(target, &path, &at, b, report)?;
-    let xfs = target.mounts[target.mount_of(&path)].fstype == "xfs";
+    remove_cut_names(target, &path, &at, &b.attrs, report)?;
+    let on_xfs = target.mounts[target.mount_of(&path)].fstype == "xfs";
     for (attr, value) in &b.attrs {
         if [acl::ACCESS, acl::DEFAULT].contains(&attr.as_slice()) {
             set_acl(target, &path, &at, attr, value, report)?;
-        } else if xfs && is_set_already(attr, &b.attrs) && has_acl(&at, attr) {
+        } else if on_xfs && is_set_already(attr, &b.attrs) && has_acl(&at, attr) {
             report.counts.xattrs += 1;
         } else {
             set_attr(target, &path, &at, attr, value, report)?;
@@ -328,46 +330,40 @@ fn set_attr(
     value: &[u8],
     report: &mut Report,
 ) -> Result<(), Stopped> {
+    // autorewritten
     match sys::set_xattr(&at.dir, at.name, attr, value) {
         Ok(()) => report.counts.xattrs += 1,
-        Err(e) => {
-            let e = unless_full(target, path, "setting an attribute", e)?;
-            let text = format!("{}: {e}", show(attr));
-            report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
-        }
+        Err(e) => attr_failed(target, path, "setting an attribute", e, &show(attr), report)?,
     }
     Ok(())
 }
 
 /// star can't tell `a=b` with the value `c` from `a` with `b=c`.  Where the
-/// list has the first and star gave the second, star's goes.
-fn cut_names(
+/// list, ATTRS, has the first and star gave the second, star's goes.
+fn remove_cut_names(
     target: &Target,
     path: &RelPath,
     at: &Found<'_>,
-    b: &XattrBlock,
+    attrs: &[Xattr],
     report: &mut Report,
 ) -> Result<(), Stopped> {
-    if !b.attrs.iter().any(|(a, _)| a.contains(&b'=')) {
+    // autorewritten
+    // Hardly any list has a name with a `=`: the other files needn't be asked
+    // for theirs.
+    if !attrs.iter().any(|(a, _)| a.contains(&b'=')) {
         return Ok(());
     }
     let has = match sys::list_xattrs(&at.dir, at.name) {
-        Ok(l) => l,
+        Ok(names) => names,
         Err(e) => {
-            let e = unless_full(target, path, "listing its attributes", e)?;
-            let text = format!("those it has already can't be listed: {e}");
-            report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
-            return Ok(());
+            let what = "those it has already can't be listed";
+            return attr_failed(target, path, "listing its attributes", e, what, report);
         }
     };
-    for cut in cut_of(&b.attrs, has) {
+    for cut in cut_of(attrs, has) {
         if let Err(e) = sys::remove_xattr(&at.dir, at.name, &cut) {
-            let e = unless_full(target, path, "removing an attribute", e)?;
-            let text = format!(
-                "{}, which it didn't have, can't be removed: {e}",
-                show(&cut)
-            );
-            report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
+            let what = format!("{}, which it didn't have, can't be removed", show(&cut));
+            attr_failed(target, path, "removing an attribute", e, &what, report)?;
         }
     }
     Ok(())
@@ -375,15 +371,38 @@ fn cut_names(
 
 /// Those of the names in HAS that aren't listed and are a listed one up to
 /// a `=` in it.  Sorted, since a hostile list has a great many `=`: one
-/// look a name the file has, and none a `=`.
+/// lookup for each name the file has, and none for each `=`.
 fn cut_of(attrs: &[Xattr], mut has: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     let listed: BTreeSet<&[u8]> = attrs.iter().map(|(a, _)| a.as_slice()).collect();
     has.retain(|name| {
-        let longer = [name, &b"="[..]].concat();
-        let next = listed.range(longer.as_slice()..).next();
-        !listed.contains(name.as_slice()) && next.is_some_and(|n| n.starts_with(&longer))
+        let start = [name, &b"="[..]].concat();
+        // Those that begin with START stand together, right where it would.
+        let next = listed.range(start.as_slice()..).next();
+        !listed.contains(name.as_slice()) && next.is_some_and(|n| n.starts_with(&start))
     });
     has
+}
+
+/// DOING something to PATH's attributes gave E.  That ends the run where
+/// nothing more can be written; elsewhere it's on the report, after WHAT.
+fn attr_failed(
+    target: &Target,
+    path: &RelPath,
+    doing: &str,
+    e: io::Error,
+    what: &str,
+    report: &mut Report,
+) -> Result<(), Stopped> {
+    // autorewritten
+    let e = unless_full(target, path, doing, e)?;
+    let text = format!("{what}: {e}");
+    report.incomplete(Item::about(Code::Xattr, path.bytes(), text));
+    Ok(())
+}
+
+/// An error counts as no: setting the ACL then says what is wrong.
+fn has_acl(at: &Found<'_>, attr: &[u8]) -> bool {
+    matches!(sys::get_xattr(&at.dir, at.name, attr), Ok(Some(_)))
 }
 
 /// An ACL in the kernel's form.  An access ACL changes the mode, so that is
@@ -535,10 +554,6 @@ fn named_acls(
         }
     }
     Ok(())
-}
-
-fn has_acl(at: &Found<'_>, attr: &[u8]) -> bool {
-    matches!(sys::get_xattr(&at.dir, at.name, attr), Ok(Some(_)))
 }
 
 /// star's ACLs, then every directory's times, the deepest first.

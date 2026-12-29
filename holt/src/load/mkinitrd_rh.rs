@@ -73,40 +73,43 @@ pub(crate) const MKINITRD_ONE: &str = concat!(
 /// The kernels whose image load makes again: the dump's images the
 /// generator made (mkinitrd, or dracut where it made the ones that boot)
 /// whose kernel has its modules; and (kernel, why) for those it leaves as
-/// restored.  An image nobody could read is taken for mkinitrd's, which a
-/// kernel update runs.
+/// restored.
 pub(crate) fn kernels(layout: &Value) -> (Vec<String>, Vec<(String, &'static str)>) {
-    let arr = |p: &[&str]| -> Vec<Value> {
+    // autorewritten
+    let dracut = layout.str_at(&["boot", "initramfs", "generator"]) == Some("dracut");
+    let has_modules = |kernel: &str| {
         layout
-            .at(p)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+            .arr_at(&["boot", "kernels", "installed"])
+            .iter()
+            .any(|x| {
+                x.get_str("version") == Some(kernel)
+                    && x.get_bool("modules_installed") == Some(true)
+            })
     };
-    let dracut = layout
-        .at(&["boot", "initramfs", "generator"])
-        .and_then(Value::as_str)
-        == Some("dracut");
-    let installed = arr(&["boot", "kernels", "installed"]);
     let (mut made, mut kept) = (Vec::new(), Vec::new());
-    for i in arr(&["boot", "initramfs", "mkinitrd_rh", "images"]) {
-        let Some(k) = s(&i, "kernel") else { continue };
-        let modules = installed.iter().any(|x| {
-            s(x, "version").as_deref() == Some(&k)
-                && x.get("modules_installed").and_then(Value::as_bool) == Some(true)
-        });
-        match s(&i, "made_by").as_deref() {
-            _ if !crate::sys::safe_name(&k, b"._+~-") => {
-                kept.push((k, "isn't a kernel version's name"));
+    for image in layout.arr_at(&["boot", "initramfs", "mkinitrd_rh", "images"]) {
+        let Some(k) = s(image, "kernel") else {
+            continue;
+        };
+        let why_kept = if !crate::sys::safe_name(&k, b"._+~-") {
+            Some("isn't a kernel version's name")
+        } else if !has_modules(&k) {
+            Some("has no modules in /lib/modules")
+        } else {
+            match (image.get_str("made_by"), dracut) {
+                // One nobody could read is taken for mkinitrd's, which a
+                // kernel update runs, unless dracut makes the images here.
+                (Some("dracut"), true) | (Some("nash") | None, false) => None,
+                (None, true) => Some("has an image that couldn't be read"),
+                (Some("nash"), true) => Some("has an image mkinitrd made"),
+                (Some("dracut"), false) => Some("has an image dracut made"),
+                (Some(_), true) => Some("has an image dracut didn't make"),
+                (Some(_), false) => Some("has an image mkinitrd didn't make"),
             }
-            _ if !modules => kept.push((k, "has no modules in /lib/modules")),
-            Some("dracut") if dracut => made.push(k),
-            Some("nash") | None if !dracut => made.push(k),
-            Some("nash") => kept.push((k, "has an image mkinitrd made")),
-            None => kept.push((k, "has an image that couldn't be read")),
-            Some("dracut") => kept.push((k, "has an image dracut made")),
-            Some(_) if dracut => kept.push((k, "has an image dracut didn't make")),
-            Some(_) => kept.push((k, "has an image mkinitrd didn't make")),
+        };
+        match why_kept {
+            None => made.push(k),
+            Some(why) => kept.push((k, why)),
         }
     }
     (made, kept)

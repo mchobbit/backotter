@@ -14,17 +14,31 @@ use super::Content;
 use crate::bytes::{ByteSource, be32, be64};
 use crate::json::{Obj, Value};
 
+/// The size of a label, which starts at a multiple of it.
 const LABEL_SIZE: u64 = 256 << 10;
+/// Where a label's nvlist is, from the label's start.
 const NVLIST_OFFSET: u64 = 16 << 10;
+/// The room that it has there.
 const NVLIST_SIZE: usize = 112 << 10;
 
-/// Offsets of the four labels on a device of `size` bytes.
+/// Offsets of the four labels on a device of `size` bytes: two at its start,
+/// two at its end.  On a device too small for four, only the first.
 pub fn label_offsets(size: u64) -> Vec<u64> {
-    let psize = size - size % LABEL_SIZE;
-    if psize < 4 * LABEL_SIZE {
+    let end = size - size % LABEL_SIZE;
+    if end < 4 * LABEL_SIZE {
         return vec![0];
     }
-    vec![0, LABEL_SIZE, psize - 2 * LABEL_SIZE, psize - LABEL_SIZE]
+    vec![0, LABEL_SIZE, end - 2 * LABEL_SIZE, end - LABEL_SIZE]
+}
+
+/// The configuration in each label that has a readable one, with whether the
+/// label is one of the two at the start of the device.
+fn configs(src: &dyn ByteSource) -> impl Iterator<Item = (bool, Value)> {
+    let offsets = label_offsets(src.size()).into_iter().enumerate();
+    offsets.filter_map(|(i, offset)| {
+        let packed = src.read_at(offset + NVLIST_OFFSET, NVLIST_SIZE);
+        Some((i < 2, unpack(&packed).ok()?))
+    })
 }
 
 /// One label on a device (`labels_of`).
@@ -44,62 +58,65 @@ pub(crate) struct Label {
 
 /// The labels on a device by which ZFS takes it, wherever they are: any of
 /// the four, where `probe` goes by those at the start alone; mke2fs leaves the
-/// two at the end.  Not those that ZFS passes over (`zpool_read_label`): of a
-/// device that `zpool detach` took out, of txg 0.
+/// two at the end.
 pub(crate) fn labels_of(src: &dyn ByteSource) -> Vec<Label> {
-    let offsets = label_offsets(src.size()).into_iter().enumerate();
-    let labels = offsets.filter_map(|(i, off)| {
-        let at = off.checked_add(NVLIST_OFFSET)?;
-        let v = unpack(&src.read_at(at, NVLIST_SIZE)).ok()?;
-        let of = |k: &str| v.get(k).and_then(Value::as_u64);
-        let aux = matches!(of("state")?, 3 | 4);
-        let pool = of("pool_guid").filter(|_| !aux);
-        if !aux && (pool.is_none() || of("txg").is_none_or(|t| t == 0)) {
-            return None;
-        }
-        let tree = v.get("vdev_tree");
-        let log = tree.and_then(|t| t.get("is_log")).and_then(Value::as_u64);
-        Some(Label {
-            front: i < 2,
-            pool,
-            guid: of("guid").filter(|g| *g != 0)?,
-            data: of("top_guid").filter(|_| !aux && log.unwrap_or(0) == 0),
-        })
-    });
-    labels.collect()
+    configs(src)
+        .filter_map(|(front, config)| label(front, &config))
+        .collect()
+}
+
+/// The label that holds CONFIG; None for one that ZFS passes over
+/// (`zpool_read_label`).
+fn label(front: bool, config: &Value) -> Option<Label> {
+    // autorewritten
+    let state = config.get_u64("state")?;
+    let guid = config.get_u64("guid").filter(|&guid| guid != 0)?;
+    let spare_or_cache = matches!(state, 3 | 4);
+    if spare_or_cache {
+        return Some(Label {
+            front,
+            pool: None,
+            guid,
+            data: None,
+        });
+    }
+    let pool = config.get_u64("pool_guid")?;
+    let detached = config.get_u64("txg")? == 0; // by `zpool detach`
+    if detached {
+        return None;
+    }
+    let is_log = config.u64_at(&["vdev_tree", "is_log"]).unwrap_or(0) != 0;
+    Some(Label {
+        front,
+        pool: Some(pool),
+        guid,
+        data: config.get_u64("top_guid").filter(|_| !is_log),
+    })
 }
 
 /// What zeroes the two labels at the end of the device DEV of SIZE bytes.
 pub(crate) fn zero_end_labels(dev: &str, size: u64) -> String {
-    let labels = size / LABEL_SIZE;
-    let first = labels.saturating_sub(2);
+    let first = (size / LABEL_SIZE).saturating_sub(2);
     format!("dd if=/dev/zero of={dev} bs=256K seek={first} count=2")
 }
 
+/// The vdev that a device is, by the first of its labels that names a pool or
+/// a vdev.
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
-    let mut valid = 0;
-    let mut front = false;
-    let mut config = None;
-    for (i, off) in label_offsets(src.size()).into_iter().enumerate() {
-        let raw = src.read_at(off + NVLIST_OFFSET, NVLIST_SIZE);
-        if let Ok(v) = unpack(&raw) {
-            if v.get("pool_guid").is_some() || v.get("guid").is_some() {
-                valid += 1;
-                front |= i < 2;
-                if config.is_none() {
-                    config = Some(v);
-                }
-            }
-        }
-    }
+    // autorewritten
+    let valid: Vec<(bool, Value)> = configs(src)
+        .filter(|(_, config)| config.get("pool_guid").is_some() || config.get("guid").is_some())
+        .collect();
+    let labels_valid = valid.len() as i64;
+    let (front, config) = valid.into_iter().next()?;
     // Labels 2 and 3 sit at the end, where a disk whose last partition is a
     // vdev has them too: only a device with a label at its start is a vdev.
     if !front {
         return None;
     }
-    let cfg = config?;
-    let u = |k: &str| cfg.get(k).and_then(Value::as_u64);
-    let state = match u("state") {
+    let number = |key| config.get_u64(key);
+    let decimal = |key| number(key).map(|n| n.to_string());
+    let state = match number("state") {
         Some(0) => "active",
         Some(1) => "exported",
         Some(2) => "destroyed",
@@ -108,28 +125,25 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         Some(5) => "uninitialized",
         _ => "unknown",
     };
-    let d = Obj::new()
-        .set("labels_valid", valid)
-        .set("pool_name", cfg.get("name").cloned().unwrap_or(Value::Null))
-        .set("pool_guid", u("pool_guid").map(|g| g.to_string()))
-        .set("vdev_guid", u("guid").map(|g| g.to_string()))
-        .set("top_guid", u("top_guid").map(|g| g.to_string()))
+    let details = Obj::new()
+        .set("labels_valid", labels_valid)
+        .set("pool_name", config.get("name").cloned())
+        .set("pool_guid", decimal("pool_guid"))
+        .set("vdev_guid", decimal("guid"))
+        .set("top_guid", decimal("top_guid"))
         .set("pool_state", state)
-        .set("txg", u("txg"))
-        .set("spa_version", u("version"))
-        .set(
-            "hostname",
-            cfg.get("hostname").cloned().unwrap_or(Value::Null),
-        )
-        .set("hostid", u("hostid"));
+        .set("txg", number("txg"))
+        .set("spa_version", number("version"))
+        .set("hostname", config.get("hostname").cloned())
+        .set("hostid", number("hostid"));
     Some(Content {
         kind: "zfs_member".into(),
         usage: "filesystem",
-        uuid: u("pool_guid").map(|g| g.to_string()),
-        label: cfg.get("name").and_then(Value::as_str).map(str::to_string),
-        version: u("version").map(|v| v.to_string()),
-        details: d,
-        extra: Some(cfg),
+        uuid: decimal("pool_guid"),
+        label: config.get_str("name").map(str::to_string),
+        version: decimal("version"),
+        details,
+        extra: Some(config),
     })
 }
 

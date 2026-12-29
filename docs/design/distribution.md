@@ -6,8 +6,9 @@ rescue images, and one script downloads, installs, upgrades and caches them.
 DI1 is built, and its QEMU proof passed on debian13 and fedora44. DI2 (the
 `.deb`, the `.rpm` and their removal) is built, and its proof passed on six
 guests, two of them arm64. DI3 (the manifest, `verify-release` and the keys'
-procedure) is built and tested, but no real key exists yet. No package is
-released or signed. Nothing else is built.
+procedure) is built and tested, but no real key exists yet. DI4 (the script
+backotter-get) is built, and its proof passed on our hosts and in 30 amd64
+guests and two arm64 ones. No package is released or signed. Nothing else is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -30,9 +31,10 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
 - **The bundle.** `stick/backup-tarball.sh` makes
   `backotter-backup-VERSION-linux-ARCH.tar` for amd64 and arm64: three static
   programs (bko-backup, bko-holt, rustic-bko), about 48 MB an architecture,
-  with SHA256SUMS. The same set gives the same bytes.
+  and since DI4 the script backotter-get, with SHA256SUMS. The same set and
+  script give the same bytes.
 - **Its install.** `bko-backup setup`, as root, checks the bundle and copies it
-  to `/usr/local/lib/backotter/`. Every run checks it again and refuses a
+  to `/usr/local/lib/backotter/`. `bko-backup install` (DI4) does only that. Every run checks it again and refuses a
   folder that anyone but root can write.
 - **Fixed paths.** That folder was a constant in two places. Since DI1 the
   two known folders are in backup/src/run/place.rs (below, "Built (DI1)").
@@ -43,11 +45,12 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
   (below, "Built (DI2)"). None is released.
 - **Signatures.** Since DI3 `bko-backup verify-release` checks a release's
   signed list of files (below, "Built (DI3)"). It has no keys yet.
-- **Missing.** No upgrade or uninstall command for the tarball's copy, no
-  download site. `https://kotter.dev/` answered 404 on 2026-12-27.
+- **Upgrade and removal.** Since DI4 the script `backotter-get` does both, for
+  the packages and the tarball's copy (below, "Built (DI4)").
+- **Missing.** No download site, and no USB stick writer. `https://kotter.dev/` answered 404 on 2026-12-27.
 - arm64: the scripts can make its bundle, but bko-backup.md (BB13) records none
   assembled or tested yet, and img-publish's set of images has no arm64 one.
-  DI2 tested arm64 packages.
+  DI2 and DI4 tested arm64 packages, and DI4 the tarball.
 
 ## What the website holds
 
@@ -56,7 +59,7 @@ https://kotter.dev/sh                      the script
 https://kotter.dev/release/latest.json     the manifest, and latest.json.minisig
 https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS, and
                                            this version's own latest.json and
-                                           latest.json.minisig
+                                           latest.json.minisig, and its script, sh
 https://kotter.dev/deb/                    the APT repository
 https://kotter.dev/rpm/                    the DNF and Zypper repository
 https://kotter.dev/key/                    the public keys
@@ -133,7 +136,8 @@ curl -fsSL https://kotter.dev/sh | sh
 wget -qO- https://kotter.dev/sh | sh
 ```
 
-The site shows both, and a third way: download, read, then run.
+The site shows both, curl first (busybox's own wget may not check certificates),
+and a third way: download, read, then run.
 
 ### Rules
 
@@ -143,7 +147,7 @@ The site shows both, and a third way: download, read, then run.
   With no terminal it does only what its options say, or stops.
 - It starts as the normal user and downloads as that user. It says why it
   needs root before it asks, then uses `sudo`, `doas` or `run0`, whichever is
-  there. If none is, it prints the commands for root to run.
+  there. If none is, it prints the command that runs it again as root, and stops.
 - It never installs other software without asking.
 - Running it again is safe: it upgrades what is old and says "up to date"
   when nothing is.
@@ -153,14 +157,20 @@ The site shows both, and a third way: download, read, then run.
 ### Menu
 
 1. **Install or upgrade BackOtter.**
-2. **Get the rescue image**, and offer to write it to a USB stick.
+2. **Get the rescue image.** (DI5 adds the offer to write it to a USB stick.)
 3. **Try it without installing.**
 4. **Remove BackOtter.**
 
-As options: `sh -s -- install | image | try | remove`, with `--yes`,
-`--tarball` (no package) and `--version V`.
+As words, after `sh -s --` or `backotter-get`:
 
-After an install it always offers the image. It says plainly that an image
+```
+install [--yes] [--package | --tarball] [--version V]
+image   [--yes] [--version V] [--to FOLDER] [--platform P] [--arch A]
+try     [--yes]
+remove  [--yes]
+```
+
+After an install it always offers the image; with `--yes` it only says how to get it. It says plainly that an image
 kept only on this computer is no help when this computer's disk fails.
 
 ### Try it without installing
@@ -184,7 +194,7 @@ on a machine with no network.
   moved.
 - **Not `~/.backotter`:** root would be trusting files that a normal user can
   change, and every whole-machine backup would hold the image. bko-backup
-  leaves out only `/var/cache/backotter/rustic` today. [D4] *Recommend:* leave
+  left out only `/var/cache/backotter/rustic` before DI4. [D4] *Built:* it leaves
   out the contents of `images/` as well. That is a small exception to "a
   restore gives back everything", for files that can be downloaded again.
 - **Downloads** go to a `.part` file, resume where they stopped, and get their
@@ -283,7 +293,7 @@ These need an answer from someone qualified; this spec only names them.
 | DI1 (built) | bko-backup runs from either folder; programs started from what was checked | unit tests; a QEMU run with the bundle swapped halfway |
 | DI2 (built) | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
 | DI3 (built) | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
-| DI4 | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
+| DI4 (built) | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
 | DI5 | `bko-backup stick write` | QEMU USB disks: a blank one, one with settings, one with partition 4, the system's own disk |
 | DI6 | release.sh, repositories, staging site | a full release to staging, installed from there |
 | DI7 | the bundle on the Linux image | an image round; install and run from the stick with no network |
@@ -539,6 +549,196 @@ A2 (main, GPG), B (spare, GPG) and two papers with the passwords.
 **Not proved:** a real release, a real live stick (the key commands were tried on Debian
 13 with throwaway keys), and minisign 2, whose keys need `-E` for Debian's minisign.
 
+## Built (DI4)
+
+Code: stick/backotter-get.sh (the script), `bko-backup install`
+(backup/src/setup/place_only.rs, install.rs), stick/release_script.py (a release's list
+in the script), backup-tarball.sh and backup-package.sh (the script in the bundle and
+the packages). Tests: test_backotter_get.py, test_release_script.py, test_backup_bin.py,
+test_backup_package.py, and backup/tests/setup_whole.rs, run_whole.rs and place_root.rs.
+
+**The script is in three places.** The site's copy has the release's list in it: names,
+sizes and SHA-256. The copy in the bundle and the packages has an empty list, as it can't
+hold its own bundle's sums. It is `/usr/bin/backotter-get` from a package,
+`/usr/local/bin/backotter-get` from the tarball.
+
+| BackOtter here | How root checks a download |
+|---|---|
+| installed and whole | the installed `bko-backup verify-release`: the signature |
+| not installed, or damaged | the sums in the site's script; the shipped copy stops and names the site's |
+
+**`bko-backup install [--switch]`,** as root: puts the bundle it runs from in
+`/usr/local/lib/backotter`, or over an older one, with both links. It asks nothing, and
+leaves the settings, the timer and the cron file alone.
+- The first install on a computer reads the disk layout, as setup does: a system that
+  setup refuses gets no copy.
+- The earlier bundle stays whole until the new one is checked. From the installed folder,
+  or with the same bundle, it copies nothing, but makes the links again and clears what a
+  killed install left.
+- Files in that folder that aren't BackOtter's would be deleted with the old bundle: it
+  names them and replaces nothing, and so does setup. The script does the same before a
+  removal or a switch.
+- Exit 1: it failed. 3: refused (such files, the package is there, or it is run from the
+  package's folder). 4: a backup, a check or setup runs. `--switch` allows the package: only the
+  script gives it, and then removes the package.
+- `SBIN/bko-backup` that isn't a link is refused before anything is written, by setup too.
+  A `/usr/local/bin/backotter-get` that isn't a link is the user's own: it stays, and that
+  is said. Where other users can write in `/usr/local/bin`, that link isn't made, and that
+  is said too.
+
+**What a backup holds (D4).** `/var/cache/backotter/images` is in the backup as an empty
+folder. This changes what a backup *holds*, not how a restore writes: no code that restores
+has changed. A restored computer has no downloaded images. The user approved that
+(2026-12-28).
+
+**To test:** testvm/make-test-release.sh (Chopin) makes whole releases, with throwaway keys
+in a clone; with `--arm64 m@bigfoot.local` for arm64 too, whose bko-backup Bigfoot builds. testvm/release-server.py serves them on 127.0.0.1. testvm/backotter-get-check.sh
+runs the script on them: with `host`, the real programs, apt-get and rpm in a small root of
+its own; with a guest's name, a whole life in that guest. `BACKOTTER_BASE=URL` makes the
+script fetch from another address; every check stays the same.
+
+With `host` it passed on 2026-12-29 on Chopin (`.deb` and `.rpm`) and Cinqcent (`.deb`), both
+named `di4j-host-f`, with real installs, upgrades and removals of the package and of the plain
+programs, and with root's part killed in the middle of each. dnf and systemctl were stand-ins there.
+
+testvm/backup-bundle-check.sh, which DI4 changed, passed that day with the same releases:
+`di4j-bundle-debian13` and `di4j-bundle-fedora44-3` (Cinqcent) with the packages, `di4j-bundle-tar`
+(Chopin, debian13) with the tarball. It wants two packages that share no program, so the newer
+one's bko-holt and rustic-bko were these with a line added, as in DI2's proof.
+
+In guests it passed on 2026-12-29, all 30 amd64 ones, with one script and one pair of test
+releases. The runs are named `di4j-GUEST-f`, and `di4j-GUEST-g` for steamos3, kdelinux, vanilla3,
+openmamba, mageia10 and solus49: the test script's last change touched only these six. Their logs
+are in `~/backotter-work/get-check` on the host in the table.
+
+| Guests | Host | Proved |
+|---|---|---|
+| ubuntu26-uefi | Cinqcent | the whole life, `.deb`, sudo, also with the password typed |
+| debian13; devuan6 | Chopin; Copland | the whole life, `.deb`, sudo; devuan6 has no systemd |
+| rocky10, leap16; fedora44 | Cinqcent; Copland | the whole life, `.rpm`, sudo, SELinux enforcing with no denial |
+| microos | Cinqcent | the whole life, the plain programs on a read-only system, SELinux enforcing with no denial |
+| arch, slackware15, void-musl, alpine325 | Cinqcent | the whole life, the plain programs; doas on alpine325, sudo on the others |
+| kinoite44; nixos2605 | Chopin; Copland | `install` refuses by name and writes nothing; "try it" works |
+| steamos3, kdelinux, gnomeos51 | Chopin | `install` refuses by name and writes nothing |
+| vanilla3, truenas25, deepin25 | Cinqcent | the same |
+| uc24, guix15; proxmox9 | Cage; Copland | the same. truenas25 and proxmox9 are refused by those names, not as the Debian in their os-release |
+| openmamba; pclinuxos; tumbleweed, mageia10 | Cinqcent; Cage; Copland | `install` offers the `.rpm`; answered no, it changes nothing |
+| gentoo; solus49, artix-dinit, chimera | Cage; Copland | `install` offers the plain programs; answered no, it changes nothing |
+
+Two arm64 guests passed the whole life too, on Bigfoot on 2026-12-29 (the user allowed them
+for this proof; CLAUDE.md doesn't, so ask again next time), with releases that were built
+apart from the table's: debian13-arm64 (`.deb`, sudo; run di4arm-debian13-3) and fedora44-arm64
+(`.rpm`, sudo, SELinux enforcing with no denial; run di4arm-fedora44-2). They needed 2.9 GiB of
+disk and 2.2 GiB of memory. Their bko-holt and rustic-bko were those of Bigfoot's bundle. With `host`
+it passed on Bigfoot as well (`.deb`; run di4arm-host-4).
+
+The whole life is: try, install, setup and a backup, the image, an upgrade during a backup and
+after it, an older version, both switches (where there is a package), a killed install, a
+Ctrl-C, and the removal. Where systemd isn't (devuan6, slackware15, void-musl, alpine325), the cron
+daemon itself also starts a backup, once the time in setup's line is set to two minutes ahead (and
+Slackware's crond is restarted). It needs up to 5.1 GiB of disk and 2.1 GiB of memory
+(`--reserve 6 3`), the other guests under 0.5 and 2.3 (`--reserve 2 3`, or `2 5` for a guest
+with 4 GiB of memory).
+
+What the proof does to its throwaway copies, and says in its report:
+- It installs what a guest lacks: curl, tar (rocky10, tumbleweed), sudo or doas, and cronie on Alpine and Void.
+- It names Debian's mirror to apt on debian13-arm64, which was installed from its DVD alone.
+- It stops apt's daily jobs: a backup rightly waits for them.
+- It types the disk passphrase of deepin25 and openmamba on their keyboard.
+- It stops openmamba's desktop, which runs as the user `tester` and writes in his home.
+- Ubuntu Core has neither curl nor wget, so there the script comes as a file: nobody can type
+  `curl | sh` on it. Guix has only wget.
+- In the lists of files before and after a refusal or a "no", it leaves out by name what programs of
+  deepin25, steamos3 and openmamba themselves write, where the user `tester` can't write, and the
+  test's own folder.
+
+Void's other cron daemon, dcron, was tried apart from this (di4d-void-dcron2, Cinqcent): setup
+accepts it, and it started a backup that passed.
+
+**Known limits:**
+- A shell that ran `backotter-get` before a switch may still look for it in the old folder:
+  `hash -r`, or a new terminal, cures that.
+- A package is also installed on a system with raw volumes, or one that bko-holt doesn't
+  know: only setup reads the disks, and then refuses.
+- A killed `try` leaves its folder, `/var/cache/backotter/images/.work`, until the script next
+  works as root. No backup holds it.
+- A download that was given up stays in the user's `~/.cache/backotter`, and in backups.
+- busybox's wget may not check certificates. The signature and the sums still hold.
+- An old script is known by `release-seen` only, which the first signed check writes. So
+  after a first install with `--yes` and nothing more, an older site's script may replace a
+  damaged tarball's copy by its own older one.
+- After a kill, `apt-get` may ask for `sudo dpkg --configure -a` first. The script shows
+  those words and stops: that command finishes other packages too, so the user runs it.
+- A killed `rpm`, or `dnf` after a Ctrl-C, leaves the files that it was writing, such as
+  `bko-holt;5f1c2d3e`, in /usr/libexec/backotter, /usr/bin, /usr/sbin and
+  /usr/share/licenses/backotter, and never clears them. They do no harm. The script clears them
+  when it next upgrades or removes the package; a plain `dnf remove` doesn't.
+- Alpine comes with busybox's crond only, so setup refuses and says so. With cronie installed
+  and started instead, setup and the daily backups work there. Its mdev also names a file system
+  in /dev/disk only when the drive comes: after formatting one, plug it in again before setup.
+- Void comes with no cron daemon: setup refuses until cronie or dcron runs.
+- dcron, which is also Slackware's own crond, didn't notice a changed /etc/cron.d within five
+  minutes on Void, but did after a restart. Without one after setup, the first daily backup may be
+  missed: `/etc/rc.d/rc.crond restart` on Slackware, `sv restart dcron` on Void.
+- The plain programs need `tar` to be unpacked, which a small Rocky Linux lacks: the script says
+  so before it downloads anything.
+- fapolicyd, as DI1 says.
+
+**Defaults** (`DECISION(...)` in the code), not asked yet:
+
+| | Choice | Built |
+|---|---|---|
+| Q1 | a command that upgrades the tarball's copy without setup's questions | yes, `bko-backup install` |
+| Q2 | changes while a backup, check or setup runs | none, not even by a package |
+| Q3 | a tarball's copy where a package would fit | asks, default no, until DI6 |
+| Q4 | what `--yes` covers | only "Go on?": no setup, no switch, no image |
+| Q5 | kept images when BackOtter is removed | stay; the script names them |
+| Q6 | the image where BackOtter isn't installed, or for another system | a plain file in the current folder |
+| Q7 | "try it" also offers a shell as root | yes, asked first |
+| Q8 | no sudo, doas or run0 | root runs the script again, and then also downloads |
+| Q9 | each version's script stays on the site, as `release/V/sh` | yes. Hard to change once published |
+| Q10 | the name `backotter-get`, in /usr/bin and /usr/local/bin | yes. Hard to change once released |
+| Q11 | the guests of the proof | the amd64 ones in backotter-get-check.sh; two arm64 ones on Bigfoot, only with the user's word (given for this proof, 2026-12-29) |
+| Q12 | `/usr/local/bin` that other users can write in | the install goes on, without the link `backotter-get` there |
+
+**For DI5, the stick:** an image is kept as `/var/cache/backotter/images/I/`, with its
+`latest.json` and `latest.json.minisig` beside it: check it with these and `--older`. In the
+script, `write_stick` is the place that starts `bko-backup stick write`.
+
+**For DI6, release.sh:**
+- After the signature was checked it runs `stick/release_script.py --manifest latest.json
+  --out FILE`, and publishes FILE as `/sh` and as `release/V/sh`, last of all. So the script
+  and the signed list can't differ. A first install of an older version needs that version's
+  own script.
+- A tarball's and a package's bytes now depend on stick/backotter-get.sh too: a changed
+  script needs a new version.
+- In the script, `package_note` says that the system's updates don't bring new versions yet:
+  change it, and Q3's default, once the repositories are there.
+
+**For DI7:** the image's bundle needs backotter-get beside the three programs.
+
+**Not proved:** on arm64, a guest where the plain programs come first, and any system but
+Debian 13 and Fedora 44; a download from the real site; a real install on the guests that were only asked or
+refused. run0 and Qubes are in no guest's steps (that guest has no network): only
+test_backotter_get.py covers them, with stand-ins.
+
+## For users (for the site, later)
+
+| | Type this |
+|---|---|
+| Install | `curl -fsSL https://kotter.dev/sh \| sh -s -- install` |
+| Upgrade | `backotter-get install` |
+| Get the rescue image | `backotter-get image` |
+| Try it without installing | `curl -fsSL https://kotter.dev/sh \| sh -s -- try` |
+| Back to an older version | `backotter-get install --version V` |
+| Remove | `backotter-get remove` |
+
+- **If it stopped half-way,** run the same command again. If that isn't found, or says that
+  it can't check a download, use the Install line above: it repairs what is there and keeps
+  your settings. If `apt-get` asks for `dpkg --configure -a`, run that first, with `sudo`.
+- **Removing** keeps your backups, settings and password. To delete the settings too, see
+  the last point of the next part: you must do that by hand.
+
 ## For users of the packages (for the site, later)
 
 The commands need DI6's signed repositories and weren't tried in this form: DI2's
@@ -561,7 +761,7 @@ proof installed from files.
 - **Removing** stops the daily backups. Your backups, settings and password stay.
   It is refused while a backup runs: wait until that ends, then try again. If you
   install BackOtter again, run setup to start the daily backups again.
-- **To delete the settings and the password too,** after removing:
+- **To delete the settings, the password and the downloaded rescue images too,** after removing:
   `sudo rm -r /var/lib/backotter /var/log/backotter /var/cache/backotter`.
   Don't do this if you may still need a backup and have neither the password nor
   the recovery words elsewhere: without one of them nobody can read the backups.

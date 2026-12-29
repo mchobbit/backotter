@@ -494,7 +494,8 @@ def vitruvian_menu(both):
 # of is there; else only a dump with something to say), and the field, its
 # path without the numbers of lists' items.  A change of holt/src that adds
 # one adds it here, or a restore of any older backup has a difference.
-# Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size;
+# Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size,
+# how many files an unmounted ZFS dataset has;
 # and what it never compares), the firmware's (loader_variables, whatever the
 # source's age), and the sections of systems that no bko-holt before them
 # could back up (boot.steamos, boot.sysupdate, raw partitions).

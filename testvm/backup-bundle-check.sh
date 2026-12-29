@@ -223,11 +223,12 @@ EOS
 
 if [[ $KIND == tar ]]; then
     setup_step setup "from the unpacked folder"
-    step installed "installed: the tarball's three, the link, the timer" <<EOS
+    step installed "installed: the tarball's four, the links, the timer" <<EOS
 set -e
 cd /usr/local/lib/backotter; sha256sum -c --quiet --strict SHA256SUMS
-for f in bko-backup bko-holt rustic-bko; do cmp \$f /root/$name/linux-$arch/\$f; done
+for f in backotter-get bko-backup bko-holt rustic-bko; do cmp \$f /root/$name/linux-$arch/\$f; done
 [ "\$(readlink -f /usr/local/sbin/bko-backup)" = /usr/local/lib/backotter/bko-backup ]
+[ "\$(readlink -f /usr/local/bin/backotter-get)" = /usr/local/lib/backotter/backotter-get ]
 [ "\$(systemctl is-enabled bko-backup.timer)" = enabled ]
 EOS
     run_step
@@ -244,8 +245,8 @@ UNITS="$U/$SVC $U/$TMR $U/timers.target.wants/$TMR /var/lib/systemd/timers/stamp
 SETUP="BackOtter is installed. To set up backups of this computer, run: sudo bko-backup setup"
 OFF="this computer's settings are here, but its daily backups are OFF."
 STOPPED="BackOtter: this package's daily backups are stopped."
-if [ "$KIND" = deb ]; then PM=apt OURS="$B $C /usr/share/doc/backotter/copyright /etc/needrestart/conf.d/backotter.conf"
-else PM=zypper OURS="$B $C /usr/share/licenses/backotter/LICENSE"; command -v zypper >/dev/null || PM=dnf; fi
+if [ "$KIND" = deb ]; then PM=apt OURS="$B $C /usr/bin/backotter-get /usr/share/doc/backotter/copyright /etc/needrestart/conf.d/backotter.conf"
+else PM=zypper OURS="$B $C /usr/bin/backotter-get /usr/share/licenses/backotter/LICENSE"; command -v zypper >/dev/null || PM=dnf; fi
 fail() { echo "$*"; exit 1; }
 prop() { systemctl show "$SVC" -p "$1" --value; }
 version() { if [ "$1" = 1 ]; then echo "$V1"; else echo "$V2"; fi; }
@@ -281,11 +282,12 @@ unsaid() { [ -s "$P/said" ] || fail "nothing is known of what it said"; ! grep -
 there() {
     v=$(version "$1")
     for f in $OURS; do [ -e "$f" ] || fail "no $f"; done
-    (cd "$B" && sha256sum bko-backup bko-holt rustic-bko) | cmp - "$P/sums-$1" || fail "the programs in $B aren't package $1's"
+    (cd "$B" && sha256sum backotter-get bko-backup bko-holt rustic-bko) | cmp - "$P/sums-$1" || fail "the programs in $B aren't package $1's"
     cmp "$B/SHA256SUMS" "$P/sums-$1" || fail "SHA256SUMS in $B isn't package $1's"
     [ "$(readlink -f "$C")" = "$B/bko-backup" ] && [ "$("$C" --version)" = "bko-backup $v" ] || fail "$C isn't bko-backup $v"
+    [ "$(readlink -f /usr/bin/backotter-get)" = "$B/backotter-get" ] || fail "/usr/bin/backotter-get isn't the package's"
     if [ "$KIND" = deb ]; then
-        [ "$(grep -c '  usr/libexec/backotter/' /var/lib/dpkg/info/backotter.md5sums)" = 4 ] || fail "dpkg has no sums to check by"
+        [ "$(grep -c '  usr/libexec/backotter/' /var/lib/dpkg/info/backotter.md5sums)" = 5 ] || fail "dpkg has no sums to check by"
         o=$(dpkg -V backotter 2>&1) && [ -z "$o" ] || fail "dpkg -V: $o"
         o=$(dpkg-query -W -f '${Version} ${Status}' backotter) || fail "dpkg doesn't know backotter"
         case $o in "$v "*" ok installed") ;; *) fail "dpkg has backotter as: $o" ;; esac
@@ -471,16 +473,17 @@ for n in 1 2; do
     f=$P/$n.$KIND
     if [ "$KIND" = deb ]; then
         o="$(dpkg-deb -f "$f" Package) $(dpkg-deb -f "$f" Version) $(dpkg-deb -f "$f" Architecture)" w="backotter $(version $n) $PARCH"
-        for p in bko-backup bko-holt rustic-bko; do echo "$(dpkg-deb --fsys-tarfile "$f" | tar -xO "./usr/libexec/backotter/$p" | sha256sum | cut -d' ' -f1)  $p"; done >$P/sums-$n
+        for p in backotter-get bko-backup bko-holt rustic-bko; do echo "$(dpkg-deb --fsys-tarfile "$f" | tar -xO "./usr/libexec/backotter/$p" | sha256sum | cut -d' ' -f1)  $p"; done >$P/sums-$n
     else
         o=$(rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}' "$f") w="backotter $(version $n)-1 $PARCH"
-        for p in bko-backup bko-holt rustic-bko; do echo "$(rpm -qp --dump "$f" | awk -v p="/usr/libexec/backotter/$p" '$1 == p { print $4 }')  $p"; done >$P/sums-$n
+        for p in backotter-get bko-backup bko-holt rustic-bko; do echo "$(rpm -qp --dump "$f" | awk -v p="/usr/libexec/backotter/$p" '$1 == p { print $4 }')  $p"; done >$P/sums-$n
     fi
     [ "$o" = "$w" ] || fail "package $n is $o, want $w"
     # (No bytes at all have a sum too.)
-    [ "$(grep -v ^e3b0c44298fc1c14 $P/sums-$n | grep -cE '^[0-9a-f]{64}  (bko-backup|bko-holt|rustic-bko)$')" = 3 ] || fail "package $n's sums: $(cat $P/sums-$n)"
+    [ "$(grep -v ^e3b0c44298fc1c14 $P/sums-$n | grep -cE '^[0-9a-f]{64}  (backotter-get|bko-backup|bko-holt|rustic-bko)$')" = 4 ] || fail "package $n's sums: $(cat $P/sums-$n)"
 done
-[ "$(cat $P/sums-1 $P/sums-2 | cut -d' ' -f1 | sort -u | wc -l)" = 6 ] || fail "the packages share a program: $(cat $P/sums-1 $P/sums-2)"
+# (The script backotter-get may be the same in both.)
+[ "$(cat $P/sums-1 $P/sums-2 | grep -v backotter-get | cut -d' ' -f1 | sort -u | wc -l)" = 6 ] || fail "the packages share a program: $(cat $P/sums-1 $P/sums-2)"
 [ -z "$DOMAIN" ] || [ "$(getenforce)" = Enforcing ] || fail "SELinux isn't enforcing"
 # The guest's own daily package work, out of the way.
 for t in apt-daily apt-daily-upgrade dnf-makecache; do systemctl stop $t.timer 2>/dev/null || :; done
@@ -596,7 +599,7 @@ said "$SETUP"; unsaid "$OFF"; there 2; timer_on $L
 pm remove || fail "the removal failed"
 said "BackOtter: $U/$SVC is left as it is. It names the copy in $L."; unsaid "$STOPPED"
 gone; timer_on $L
-(cd $L && sha256sum bko-backup bko-holt rustic-bko) | cmp - $P/sums-2 || fail "the tarball's copy changed"
+(cd $L && sha256sum backotter-get bko-backup bko-holt rustic-bko) | cmp - $P/sums-2 || fail "the tarball's copy changed"
 begin; finish; snaps
 EOS
 judged beside checked 2

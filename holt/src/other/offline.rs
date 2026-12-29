@@ -894,7 +894,8 @@ mod tests {
             let offline = with_warnings(&Sys::new(t.root(), r, true), Obj::new().set("storage", storage(log, sectors)));
             let (t, r) = new("other-frame-xfs-log");
             let s = Sys::new(t.root(), r, true);
-            let running = super::super::frame(&s, super::super::Family::FreeBsd, None, "x", None, "bios", storage(log, sectors), Obj::new());
+            // (Beside FreeBSD load makes no XFS, so refuses no log of one.)
+            let running = super::super::frame(&s, super::super::Family::NetBsd, None, "x", None, "bios", storage(log, sectors), Obj::new());
             for (what, v) in [("offline", offline), ("running", running)] {
                 let marks: Vec<&str> = v
                     .arr_at(&["restore_refused"])

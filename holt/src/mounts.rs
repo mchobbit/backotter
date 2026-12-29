@@ -518,6 +518,47 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         .collect()
 }
 
+/// The BSDs' `mount -p`, whose lines look like fstab's but have names as they
+/// are, their spaces too: a tab or tabs come after a name (or type or options),
+/// and one space where it has 24 characters or more (for options: 8), so that
+/// the next column stands in line.  A mount point starts with `/`.  A line that
+/// isn't so is read as fstab's (`parse_fstab`).
+pub fn parse_mount_p(text: &str) -> Vec<FstabEntry> {
+    text.lines().flat_map(|l| mount_p_line(l).map_or_else(|| parse_fstab(l), |e| vec![e])).collect()
+}
+
+/// One line of `mount -p`, if it is one with a space in a name.
+fn mount_p_line(line: &str) -> Option<FstabEntry> {
+    if line.split_ascii_whitespace().count() <= 6 {
+        return None; // No more words than columns.
+    }
+    let first = line.find('\t')?;
+    let (spec, rest) = if first < 24 {
+        (&line[..first], &line[first..])
+    } else {
+        let at = line.find(" /").filter(|at| *at >= 24)?;
+        (&line[..at], &line[at + 1..])
+    };
+    let rest = rest.trim_start_matches('\t');
+    let tab = rest.find('\t')?;
+    // (A short mount point ends at the tab; a long one is before a space, the
+    // type and the tab.)
+    let (file, rest) = if tab < 24 { (&rest[..tab], &rest[tab..]) } else { rest[..tab].rsplit_once(' ').map(|(f, _)| (f, &rest[f.len() + 1..]))? };
+    let mut f = rest.split_ascii_whitespace();
+    let (vfstype, options) = (f.next()?.to_string(), f.next()?.to_string());
+    if !file.starts_with('/') {
+        return None;
+    }
+    Some(FstabEntry {
+        spec: spec.to_string(),
+        file: file.to_string(),
+        vfstype,
+        options,
+        freq: f.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+        passno: f.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+    })
+}
+
 /// Whether autofs alone is mounted at AT in MI: an automount that waits.
 pub fn only_autofs(mi: &[Mount], at: &str) -> bool {
     let mut there = mi.iter().filter(|m| m.target == at).peekable();
@@ -2197,5 +2238,24 @@ ARRAY /dev/md1 level=raid1 num-devices=2 UUID=00000000:11111111:22222222:3333333
                 "{conf}"
             );
         }
+    }
+
+    /// `mount -p` of MidnightBSD 4.1 (BSD night Z, 2026-12-28), which writes
+    /// the names' spaces as they are.
+    #[test]
+    fn mount_p_has_names_with_spaces() {
+        let of = |l: &str| {
+            let v = parse_mount_p(l);
+            assert_eq!(v.len(), 1, "{l:?}");
+            (v[0].spec.clone(), v[0].file.clone(), v[0].vfstype.clone(), v[0].options.clone())
+        };
+        let want = |a: &str, b: &str, c: &str, d: &str| (a.to_string(), b.to_string(), c.to_string(), d.to_string());
+        assert_eq!(of("zroot/with space\t/zroot/with space\tzfs\trw,nfsv4acls \t0 0"), want("zroot/with space", "/zroot/with space", "zfs", "rw,nfsv4acls"));
+        assert_eq!(of("zroot/a b\t\t/a b\t\t\tzfs\trw\t\t0 0"), want("zroot/a b", "/a b", "zfs", "rw"));
+        assert_eq!(of("zroot/a name of many words /mnt/a place of many words zfs\trw,noatime,nfsv4acls \t0 0"), want("zroot/a name of many words", "/mnt/a place of many words", "zfs", "rw,noatime,nfsv4acls"));
+        assert_eq!(of("zroot/a name of many words /at\t\t\tzfs\trw,noatime \t0 0"), want("zroot/a name of many words", "/at", "zfs", "rw,noatime"));
+        // The plain ones, as before.
+        assert_eq!(of("/dev/ufs/rootfs\t\t/\t\t\tufs\trw,noatime \t1 1"), want("/dev/ufs/rootfs", "/", "ufs", "rw,noatime"));
+        assert_eq!(of("devfs /dev devfs rw 0 0"), want("devfs", "/dev", "devfs", "rw"));
     }
 }

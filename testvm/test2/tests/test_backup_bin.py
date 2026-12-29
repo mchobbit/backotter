@@ -46,6 +46,7 @@ def build_note(data, commit=B40, version="0.1.0", flag=" " + UNROLL_FIX):
     return f"sha256 {sha(data)}\ncommit {commit}\nversion {version}\nrust unknown{flag}\n"
 
 THREE = ("bko-backup", "bko-holt", "rustic-bko")
+GET = os.path.join(STICK, "backotter-get.sh")
 ELF = {"linux": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\x3e\0",
        "linux-arm64": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x03\0\xb7\0"}
 # What the refresh asks each program for (searched for in one this host can't run).
@@ -469,16 +470,18 @@ class Tarball(SetCase):
             with tarfile.open(os.path.join(self.out, top + ".tar")) as t:
                 ms = {m.name: m for m in t.getmembers()}
                 self.assertEqual(sorted(ms), sorted([top, f"{top}/SHA256SUMS", f"{top}/linux-{a}"]
-                                                    + [f"{top}/linux-{a}/{n}" for n in THREE + self.FROM]))
+                                                    + [f"{top}/linux-{a}/{n}" for n in (*THREE, "backotter-get", *self.FROM)]))
                 self.assertEqual({(m.uid, m.gid, m.mtime) for m in ms.values()}, {(0, 0, 1767225600)})
-                self.assertEqual({ms[f"{top}/linux-{a}/{n}"].mode for n in THREE}, {0o755})
+                self.assertEqual({ms[f"{top}/linux-{a}/{n}"].mode for n in (*THREE, "backotter-get")}, {0o755})
                 self.assertEqual(ms[f"{top}/SHA256SUMS"].mode, 0o644)
                 # The set's form, which setup's install.rs reads one folder up; only this ARCH's lines,
-                # then what the three were built from.
+                # then the script, which isn't in the set, and what the three were built from.
                 src = (B40 + "\n", H40 + "\n", RUSTIC.replace(" (local)", ""), "0.1.0\n")
                 self.assertEqual(t.extractfile(f"{top}/SHA256SUMS").read().decode(),
                                  "".join(f"{sha(program(n, p))}  linux-{a}/{n}\n" for n in THREE)
+                                 + f"{sha(rd(GET, 'rb'))}  linux-{a}/backotter-get\n"
                                  + "".join(f"{sha(x)}  linux-{a}/{n}\n" for n, x in zip(self.FROM, src)))
+                self.assertEqual(t.extractfile(f"{top}/linux-{a}/backotter-get").read(), rd(GET, "rb"))
                 self.assertEqual([t.extractfile(f"{top}/linux-{a}/{n}").read().decode() for n in self.FROM], list(src))
 
     def test_the_same_set_gives_the_same_bytes(self):
@@ -584,6 +587,35 @@ class Tarball(SetCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("has no SHA256SUMS", r.stderr)
         self.assertFalse(os.path.exists(self.out))
+
+    def test_the_script_it_takes(self):
+        """backotter-get.sh beside backup-tarball.sh: a changed one is other bytes for a name; one that
+        holds a release's list, that sh can't read, or that isn't there makes no tarball."""
+        d = os.path.join(self.t, "stick")
+        os.mkdir(d)
+        for n in ("backup-tarball.sh", "backup-package.sh", "backup-set.sh"):
+            shutil.copy(os.path.join(STICK, n), d)
+        begin, end = "# RELEASE LINES: begin (x)\nrelease_lines() {\n    cat <<'END_RELEASE'\n", "END_RELEASE\n}\n# RELEASE LINES: end\n"
+
+        def tarball(script, *args):
+            p = os.path.join(d, "backotter-get.sh")
+            if script is None:
+                os.remove(p)
+            else:
+                wr(p, script)
+            return subprocess.run([BASH, os.path.join(d, "backup-tarball.sh"), "--out", self.out, *args], env=self.env(),
+                                  capture_output=True, text=True, timeout=120)
+        for script, say in (("#!/bin/sh\n" + begin + "release 1 0.3.0 2027-01-15T10:00:00Z\n" + end, "nothing in it"),
+                            ("#!/bin/sh\n" + (begin + end) * 2, "one block of release lines"), ("#!/bin/sh\n", "one block of release lines"),
+                            ("#!/bin/sh\n" + begin + end + "if\n", "sh can't read"), (None, "no backotter-get.sh beside")):
+            with self.subTest(say=say, script=script):
+                r = tarball(script, "amd64")
+                self.assertEqual((r.returncode, say in r.stderr), (2, True), r.stdout + r.stderr)
+                self.assertFalse(os.path.exists(self.out))
+        good = "#!/bin/sh\n" + begin + end
+        for script, args, rc in ((good, (), 0), (good + "# newer\n", (), 2), (good + "# newer\n", ("--replace",), 0)):
+            r = tarball(script, *args, "amd64")
+            self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
 
     def test_bad_usage(self):
         self.assertIn("ARCH: amd64 or arm64", self.tarball("riscv64").stderr)

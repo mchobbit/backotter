@@ -36,6 +36,7 @@ use super::unbacked::{self, FILLED, LEFT_EMPTY, Unbacked};
 use crate::bytes::ByteSource;
 use crate::json::{Obj, Value};
 use crate::mounts::FstabEntry;
+use crate::other::Family;
 use crate::parttable::Table;
 use crate::sys::Sys;
 
@@ -295,6 +296,10 @@ fn by_name(layout: &Layout) -> Vec<Apart> {
 /// layer or a snapshot of an LV.  Not one that fstab mounts, or that was
 /// mounted: load refuses that on any target (load/unrecognised.rs).
 pub(crate) fn named(layout: &Layout, n: &str) -> Option<String> {
+    // (Of a `FreeBSD` dump, geom.rs `unknown` has these, by the first bytes.)
+    if Family::of_layout(&layout.v) == Some(Family::FreeBsd) {
+        return None;
+    }
     let d = layout.device(n)?;
     // (A member of firmware RAID is a part of its array.)
     let ty = d.str_at(&["unrecognised", "type"])?;
@@ -375,7 +380,7 @@ pub(crate) fn on_disk(layout: &Layout, n: &str) -> Option<String> {
 
 /// Whether DEV has nothing but zeroes (or an erased flash's ones) where the
 /// partition stage clears a new partition, or can't be read there.
-fn blank(dev: &dyn ByteSource) -> bool {
+pub(crate) fn blank(dev: &dyn ByteSource) -> bool {
     const STEP: u64 = 64 << 10;
     let size = dev.size();
     let head = 0..size.min(ZERO_HEAD);

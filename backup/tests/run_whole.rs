@@ -778,6 +778,12 @@ fn whole_runs() {
     write(&tree.join("srv/data/a"), &noise(1, 300_000));
     write(&tree.join("srv/skip/big"), &noise(2, 100_000));
     write(&tree.join(".bko-backup-snap/1/x"), b"a snapshot's\n");
+    // The kept rescue images (D4 of distribution.md): one, and what a
+    // backotter-get at work has.
+    let images = tree.join("var/cache/backotter/images");
+    write(&images.join("0.3.0/backotter-live.img"), &noise(8, 50_000));
+    write(&images.join(".work/latest.json"), b"{}");
+    write(&tree.join("var/cache/backotter/other"), b"kept\n");
     write(&tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"), &noise(6, 4096));
     write(&tree.join("var/lib/dpkg/status"), b"Package: base-files\n");
 
@@ -813,6 +819,27 @@ fn whole_runs() {
         bko_backup::rustic::Dumped::NotInTree => {}
         bko_backup::rustic::Dumped::Bytes(_) => panic!("an excluded folder's contents backed up"),
     }
+    let ls = std::process::Command::new(&rustic_bko)
+        .args(["-P", "/dev/null", "--no-cache", "-r"])
+        .arg(&repo)
+        .args(["ls", &s.id])
+        .env("RUSTIC_PASSWORD_FILE", paths.state.join("password"))
+        .output()
+        .unwrap();
+    let ls = String::from_utf8(ls.stdout).unwrap();
+    let mut cache: Vec<&str> = ls
+        .lines()
+        .map(|l| l.trim_start_matches('/'))
+        .filter(|l| l.starts_with("var/cache/backotter/"))
+        .collect();
+    cache.sort_unstable();
+    let want = ["var/cache/backotter/images", "var/cache/backotter/other"];
+    assert_eq!(cache, want, "the images' folder, and nothing in it");
+    assert!(
+        !s.tags.iter().any(|t| t.contains("/var/cache")),
+        "{:?}",
+        s.tags
+    );
     assert_eq!(
         std::fs::read_to_string(paths.state.join("sequence"))
             .unwrap()

@@ -1,15 +1,16 @@
 # backup-package.sh: bko-backup's .deb and .rpm (docs/design/distribution.md,
 # "The packages" and "Built (DI2)").  Sourced (bash) by stick/backup-tarball.sh,
-# whose variables it reads: SET, FILES, when, and t, its scratch folder.  Both
-# hold the set's three programs in /usr/libexec/backotter with a SHA256SUMS of
-# plain names, the link /usr/sbin/bko-backup and the licence text; the .deb
+# whose variables it reads: SET, FILES, GET (the script backotter-get), when, and t,
+# its scratch folder.  Both hold the set's three programs and backotter-get in
+# /usr/libexec/backotter with a SHA256SUMS of plain names, the links
+# /usr/sbin/bko-backup and /usr/bin/backotter-get, and the licence text; the .deb
 # also a needrestart file.  Nothing is in /var, and setup writes the unit files.
 #
 #   package_ready KIND...     0 when this host can make them; else 1, why on stdout
 #   package_fits ARCH         0 when the set's ARCH can be a package; else 1, why on stdout
 #   package_name KIND ARCH VERSION [-staging]     the file's name
 #   package_deb|package_rpm ARCH VERSION FILE     makes FILE and reads it back
-# shellcheck shell=bash disable=SC2154,SC2086  # (SET, FILES, when and t are the caller's; FILES is three names)
+# shellcheck shell=bash disable=SC2154,SC2086  # (SET, FILES, GET, when and t are the caller's; FILES is three names)
 PACKAGE_HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # The GPL's text, which must be the repository's LICENSE.
 PACKAGE_GPL3=${PACKAGE_GPL3:-/usr/share/common-licenses/GPL-3}
@@ -56,10 +57,12 @@ package_name() {
 package_tree() {
     local d=$t/tree doc=usr/share/licenses/backotter/LICENSE
     [[ $1 == rpm ]] || doc=usr/share/doc/backotter/copyright
-    mkdir -p "$d/$PACKAGE_DIR" "$d/usr/sbin" "$d/${doc%/*}" &&
-        (cd "$SET/linux-$2" && cp -- $FILES "$d/$PACKAGE_DIR/") &&
-        backup_set_lines "$SET" "linux-$2" | sed 's|  linux-[a-z0-9]*/|  |' | LC_ALL=C sort -k 2 >"$d/$PACKAGE_DIR/SHA256SUMS" &&
+    mkdir -p "$d/$PACKAGE_DIR" "$d/usr/sbin" "$d/usr/bin" "$d/${doc%/*}" &&
+        (cd "$SET/linux-$2" && cp -- $FILES "$d/$PACKAGE_DIR/") && cp -- "$GET" "$d/$PACKAGE_DIR/backotter-get" &&
+        { backup_set_lines "$SET" "linux-$2" | sed 's|  linux-[a-z0-9]*/|  |' && (cd "$d/$PACKAGE_DIR" && sha256sum backotter-get); } |
+            LC_ALL=C sort -k 2 >"$d/$PACKAGE_DIR/SHA256SUMS" &&
         ln -s ../libexec/backotter/bko-backup "$d/usr/sbin/bko-backup" &&
+        ln -s ../libexec/backotter/backotter-get "$d/usr/bin/backotter-get" &&
         cat "$PACKAGE_HERE/backup-package-licence.txt" "$PACKAGE_GPL3" >"$d/$doc" || return 1
     [[ $1 == rpm ]] || {
         # DECISION(needrestart-leaves-a-backup-running): the .deb holds a file that keeps needrestart
@@ -76,7 +79,7 @@ END
 # that a folder has from OUT.)
 package_modes() {
     find "$t/tree" -type d -exec chmod 00755 {} + && find "$t/tree" -type f -exec chmod 644 {} + &&
-        (cd "$t/tree/$PACKAGE_DIR" && chmod 755 $FILES) &&
+        (cd "$t/tree/$PACKAGE_DIR" && chmod 755 $FILES backotter-get) &&
         { [[ ! -d $t/tree/DEBIAN ]] || chmod 755 "$t/tree/DEBIAN/postinst" "$t/tree/DEBIAN/prerm"; } &&
         find "$t/tree" -exec touch -h -d "@$when" {} +
 }
@@ -85,11 +88,12 @@ package_modes() {
 package_list() {
     {
         echo "drwxr-xr-x root/root /$PACKAGE_DIR"
-        printf -- "-rwxr-xr-x root/root /$PACKAGE_DIR/%s\n" $FILES
+        printf -- "-rwxr-xr-x root/root /$PACKAGE_DIR/%s\n" $FILES backotter-get
         echo "-rw-r--r-- root/root /$PACKAGE_DIR/SHA256SUMS"
         echo "lrwxrwxrwx root/root /usr/sbin/bko-backup ../libexec/backotter/bko-backup"
+        echo "lrwxrwxrwx root/root /usr/bin/backotter-get ../libexec/backotter/backotter-get"
         if [[ $1 == deb ]]; then
-            printf 'drwxr-xr-x root/root %s\n' / /etc /etc/needrestart /etc/needrestart/conf.d /usr /usr/libexec \
+            printf 'drwxr-xr-x root/root %s\n' / /etc /etc/needrestart /etc/needrestart/conf.d /usr /usr/bin /usr/libexec \
                 /usr/sbin /usr/share /usr/share/doc /usr/share/doc/backotter
             printf -- '-rw-r--r-- root/root %s\n' /usr/share/doc/backotter/copyright /etc/needrestart/conf.d/backotter.conf
         else
@@ -99,12 +103,13 @@ package_list() {
     } | LC_ALL=C sort
 }
 
-# package_back KIND ARCH <SEEN: the package, unpacked in $t/back, has the set's programs, and
+# package_back KIND ARCH <SEEN: the package, unpacked in $t/back, has the set's programs and the script, and
 # SEEN (its own list, in package_list's form) names what it should and no more.
 package_back() {
     local f
     (cd "$t/back/$PACKAGE_DIR" && sha256sum -c --quiet --strict SHA256SUMS) || return 1
     for f in $FILES; do cmp "$SET/linux-$2/$f" "$t/back/$PACKAGE_DIR/$f" || return 1; done
+    cmp "$GET" "$t/back/$PACKAGE_DIR/backotter-get" || return 1
     sed 's/ *$//' | LC_ALL=C sort | diff <(package_list "$1") - >&2 ||
         { echo "backup-package: it doesn't hold what it should (above: < should, > does)" >&2; return 1; }
 }
@@ -168,6 +173,7 @@ $(cat "$PACKAGE_HERE/backup-package-remove.sh")
 %dir /$PACKAGE_DIR
 /$PACKAGE_DIR/*
 /usr/sbin/bko-backup
+/usr/bin/backotter-get
 %dir /usr/share/licenses/backotter
 %license /usr/share/licenses/backotter/LICENSE
 END

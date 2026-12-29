@@ -63,12 +63,45 @@ const EFI_UBUNTU_IDS: [&str; 2] = ["linuxmint", "elementary"];
 /// Directories under EFI/ that an installer names after its system, beside
 /// those called by an os-release ID of `osrel::SUPPORTED`, but Aurora's
 /// (`Builder::others_vendor_dir`).  Not MX's and antiX's: their own
-/// os-release says debian, so EFI/MX can be such a "debian"'s own.
+/// os-release says debian, so EFI/MX can be such a "debian"'s own
+/// (`GAZELLE_EFI_DIRS`).
 const VENDOR_EFI_DIRS: [&str; 3] = ["microsoft", "opensuse", "redhat"];
 
 /// The directory under EFI/ that `VitruvianOS`'s installer puts its GRUB in,
 /// and the name it gives it in `GRUB_DISTRIBUTOR` (`Builder::is_vitruvian`).
 const VITRUVIAN_EFI_DIR: &str = "Vitruvian";
+
+/// The systems by gazelle-installer whose os-release is a Debian's verbatim,
+/// MX Linux and antiX (`Builder::gazelle`): the installer's `ShortName`,
+/// which is the directory under EFI/ that it puts their loader in, the
+/// `DISTRIB_ID` of their /etc/lsb-release and the first word of their GRUB
+/// menu's names (docs/design/mx.md, antix.md).
+const GAZELLE_EFI_DIRS: [&str; 2] = ["MX", "antiX"];
+
+/// The one of `GAZELLE_EFI_DIRS` that TEXT, a menu entry's title or a name,
+/// starts with, as a word: "MX 25.4 Infinity", "antiX-26.1 Stephen Kapos".
+fn gazelle_named(text: &str) -> Option<&'static str> {
+    GAZELLE_EFI_DIRS.into_iter().find(|n| {
+        let (head, rest) = (text.get(..n.len()), text.get(n.len()..));
+        head.is_some_and(|h| h.eq_ignore_ascii_case(n))
+            && !rest.is_some_and(|r| r.starts_with(|c: char| c.is_alphanumeric()))
+    })
+}
+
+/// Whether EFI/DIR is positively another system's beside NAME, one of
+/// `GAZELLE_EFI_DIRS`: an installer's name for its own, EFI/debian too.
+fn not_gazelles(name: &str, dir: &str) -> bool {
+    let twins = GAZELLE_EFI_DIRS.iter().chain([&VITRUVIAN_EFI_DIR]);
+    installers_efi_dir(dir)
+        || twins
+            .filter(|t| **t != name)
+            .any(|t| t.eq_ignore_ascii_case(dir))
+}
+
+/// What people call NAME, one of `GAZELLE_EFI_DIRS`.
+fn gazelle_called(name: &str) -> &str {
+    if name == "MX" { "MX Linux" } else { name }
+}
 
 /// A closer's script, for a device just let go of (an LV, a LUKS mapping,
 /// an md array, a pool): udev probes a device when the last writer closes
@@ -202,7 +235,7 @@ pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
         ),
     ])
     // As in settled_unless_gone.
-    .may_lack(&["mdadm", "lvs", "lvchange"])
+    .may_lack(&["mdadm", "lvs", "lvchange", "zpool"])
 }
 
 /// Takes the physical volume's label off DEV, where one is there (`Undo`).
@@ -1398,7 +1431,7 @@ fn calamares_efi_label(name: &str) -> String {
 /// K's number in V as load reads a dump's numbers: `Value::get_u64_lenient`
 /// (a number, decimal text as LUKS2 keeps its offsets and sizes, or "0x"
 /// and hex digits; `RustAudit1` H7-09).
-fn num(v: &Value, k: &str) -> Option<u64> {
+pub(super) fn num(v: &Value, k: &str) -> Option<u64> {
     v.get_u64_lenient(k)
 }
 
@@ -1505,6 +1538,9 @@ impl Names<'_> {
                     }
                 }
             }
+        }
+        if crate::other::Family::of_layout(&self.layout.v) == Some(crate::other::Family::FreeBsd) {
+            return crate::other::freebsd::layout_dev(self.layout, tail);
         }
         None
     }
@@ -1625,6 +1661,8 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         btrfs: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
+        rules_later: vec![],
+        zfs_mounted: std::cell::OnceCell::new(),
         be_mounts: vec![],
         be_restored: vec![],
         key_asks: vec![],
@@ -1831,6 +1869,12 @@ pub(crate) struct Builder<'a> {
     /// The datasets (names here) whose readonly=on `ds_props` held back: set
     /// at the end of the boot stage (`load/zfs_be.rs`).
     pub(crate) readonly_later: Vec<String>,
+    /// Quotas and delegations of the datasets made (`zfs_be::rule_cmds`), set
+    /// at the end of the boot stage: a quota set earlier would count what the
+    /// restore writes.
+    pub(crate) rules_later: Vec<Cmd>,
+    /// What the source had mounted of ZFS, and where (`Builder::mounted`).
+    pub(crate) zfs_mounted: std::cell::OnceCell<super::zfs_be::Mounted>,
     /// The inactive ZFS boot environments' datasets the dump has backup
     /// sources for, and those BEs (`load/zfs_be.rs`), worked out once.
     pub(crate) be_mounts: Vec<super::zfs_be::BeMount>,
@@ -3081,6 +3125,144 @@ echo \"$d: GRUB exited $r with that superblock back on the disk (NILFS2 wrote it
 /// `writes_efi_vars`).
 pub(crate) const GRUB_KEEP_FALLBACK: &str = "case \"$(\"$1\" --help 2>&1)\" in *--no-extra-removable*) set -- \"$@\" --no-extra-removable ;; esac; exec \"$@\"";
 
+/// EFI/debian/grub.cfg of a shared ESP given the content of EFI/ID/grub.cfg,
+/// which grub-install just wrote for MX or antiX, where the menu that it leads
+/// to isn't restored (`Builder::gazelle_stub`; docs/design/mx.md).  Run as
+/// `sh -c GRUB_DEBIAN_STUB sh ESP ID [UUID DEVICE]...`: the ESP here, their
+/// directory, and each filesystem that load made with nothing in it, by its
+/// UUID and its device here; so too each LUKS container that was closed when the
+/// dump was made, but with `-` for its device: load makes nothing in it, so one
+/// that has its header still is the old one, maybe with all that was in it (on
+/// an LV, which comes back at the same extents on the source's own disk).
+///
+/// It goes by the restored file.  Only one with nothing but what grub-install
+/// writes is understood: `cryptomount -u`, `search` by a UUID in the usual
+/// form, `set prefix`, `configfile`.  It is replaced if none of its UUIDs is on
+/// a disk of the machine now, those that load made empty aside.  Anything else
+/// leaves it byte for byte, with a `warning:` where that is because it can't be
+/// told: another file, a symbolic link, no blkid, or an array or volumes that
+/// aren't all active and readable, by sysfs and by LVM's own word (an array can
+/// be assembled and give nothing).  So too where the filesystem that load made
+/// empty is on another disk as well: the source's old one, still attached.  A
+/// LUKS container holds the file back only while it is closed; in an open one
+/// blkid sees.  EFI/ID/grub.cfg must lead to a filesystem that blkid finds, or
+/// blkid's word is worth nothing.
+///
+/// The new file is made in EFI/ID and renamed over the old one, so that a run
+/// that is killed leaves the old one or the new one, never a part, and nothing
+/// else in EFI/debian; run again, it comes to the same.
+pub(crate) const GRUB_DEBIAN_STUB: &str = r#"e=$1/EFI id=$2; shift 2
+f=$e/debian/grub.cfg own=EFI/$id/grub.cfg mine=$e/$id/grub.cfg; new=$mine.bko-new
+left() {
+  how=; [ ! -f "$mine" ] || how=". If it leads to no system that this machine keeps, run in the ESP's directory: cp $own EFI/debian/grub.cfg"
+  echo "warning: EFI/debian/grub.cfg is left as restored: $1$how" >&2
+  exit 0
+}
+ids() {
+  tr -d '\r' <"$1" | awk '
+    function id(u) {
+      u = tolower(u)
+      if (u ~ /^[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+-[0-9a-f]+$/ && length(u) == 36) return u
+      bad = 1
+    }
+    function hex(u) {
+      gsub(/-/, "", u)
+      return id(substr(u, 1, 8) "-" substr(u, 9, 4) "-" substr(u, 13, 4) "-" substr(u, 17, 4) "-" substr(u, 21))
+    }
+    NF == 0 || /^[ \t]*#/ { next }
+    $1 == "search.fs_uuid" && $3 == "root" { all = all " " id($2); n++; next }
+    $1 == "search" && / --fs-uuid / && / --set=root / { all = all " " id($NF); n++; next }
+    $1 == "cryptomount" && $2 == "-u" && NF == 3 { all = all " luks:" hex($3); next }
+    $1 == "set" && $2 ~ /^prefix=/ || $1 == "insmod" && NF == 2 { next }
+    $1 == "configfile" { menu = 1; next }
+    { bad = 1 }
+    END { if (bad || !n || !menu) exit 1; print substr(all, 2) }'
+}
+at() { blkid -c /dev/null -o device -t "UUID=$1"; }
+made() {
+  u=$1 w=$(readlink -f "$2"); shift 2
+  while [ $# -ge 2 ]; do
+    [ "$1" != "$u" ] || [ "$(readlink -f "$2")" != "$w" ] || return 0
+    shift 2
+  done
+  return 1
+}
+live() {
+  b=/sys/class/block/$1
+  size=$(cat "$b/size" 2>/dev/null); [ "${size:-0}" -gt 0 ] || return 1
+  case $1 in
+    md*) state=$(cat "$b/md/array_state" 2>/dev/null)
+      case $state in clean | active | active-idle | readonly | read-auto | write-pending) ;; *) return 1 ;; esac ;;
+  esac
+  [ "$(cat "$b/dm/suspended" 2>/dev/null)" != 1 ] || return 1
+  dd if="/dev/$1" of=/dev/null bs=4096 count=1 2>/dev/null
+}
+opened() {
+  h=$(readlink -f "$1"); h=$(ls -A "/sys/class/block/${h##*/}/holders" 2>/dev/null); [ -n "$h" ] || return 1
+  for n in $h; do live "$n" || return 1; done
+}
+volumes() {
+  g=$(pvs --devicesfile "" --noheadings -o vg_name "$1" 2>/dev/null | tr -d ' '); [ -n "$g" ] || return 1
+  lvs --devicesfile "" --noheadings -o lv_name,lv_active "$g" 2>/dev/null | awk '$2 != "active" { bad = 1 } END { exit bad || !NR }'
+}
+if [ ! -e "$f" ] && [ ! -L "$f" ]; then echo "no EFI/debian/grub.cfg on the ESP, and none is made"; exit 0; fi
+for x in "$e" "$e/debian" "$f" "$e/$id" "$mine"; do
+  if [ -L "$x" ]; then left "$x is a symbolic link"; fi
+done
+[ -f "$f" ] || left "it is no ordinary file"
+rm -f "$new"
+if cmp -s "$mine" "$f"; then echo "EFI/debian/grub.cfg is the same as $own"; exit 0; fi
+command -v blkid >/dev/null || left "blkid isn't installed here, to look for what it leads to"
+to=$(ids "$f") || left "where it leads can't be told, as it isn't as grub-install writes it"
+all=$to; empty=; to=$(echo "$all" | sed 's/luks://g')
+for x in $to; do
+  case " $* " in *" $x "*) empty=1 ;; esac
+done
+for y in $all; do
+  x=${y#luks:} on=$(at "${y#luks:}")
+  case $? in 0 | 2) ;; *) left "blkid can't say whether $x is on a disk here" ;; esac
+  for d in $on; do
+    if made "$x" "$d" "$@"; then continue; fi
+    if [ "$x" != "$y" ] && opened "$d"; then continue; fi
+    [ -z "$empty" ] || left "it leads to $x, which is on $d, and not only in what load made empty (is the source's old disk still attached, or is it an old container that the restore didn't clear?)"
+    echo "EFI/debian/grub.cfg leads to $x, which is on $d: left as restored"
+    exit 0
+  done
+done
+[ -f "$mine" ] || left "it leads to $to, which isn't restored, but there is no $own to put there"
+for x in $(ids "$mine" || echo none); do
+  [ -n "$(at "${x#luks:}")" ] || left "blkid doesn't find the filesystem that $own leads to"
+done
+for y in $(blkid -c /dev/null -s TYPE | sed -n '/"zfs_member"/d; s/^\(.*\): TYPE="\([^"]*_member\)".*/\2:\1/p; s/^\(.*\): TYPE="bcache".*/bcache:\1/p'); do
+  d=${y#*:}
+  if opened "$d"; then
+    if [ "${y%%:*}" != LVM2_member ] || volumes "$d"; then continue; fi
+  fi
+  left "it leads to $to, which may be in the volumes or the array on $d, which aren't all open"
+done
+if cp "$mine" "$new" && sync "$new" && cmp -s "$mine" "$new" && mv -f "$new" "$f"; then
+  sync -f "$f" || sync
+  echo "warning: EFI/debian/grub.cfg led to $to, which isn't restored: it now has the content of $own, and starts this system" >&2
+else
+  rm -f "$new"
+  left "it couldn't be written"
+fi"#;
+
+/// The form of UUID that `GRUB_DEBIAN_STUB` looks for.
+fn is_plain_uuid(u: &str) -> bool {
+    let lens: Vec<usize> = u.split('-').map(str::len).collect();
+    lens == [8, 4, 4, 4, 12] && u.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit())
+}
+
+/// Whether Debian's signed GRUB of package version V ("1+2.12+9+deb13u4":
+/// the packaging's, then GRUB's) reads the grub.cfg of the directory that it
+/// was started from: 2.12 does, 2.06 (Debian 12's) reads EFI/debian's alone.
+fn signed_grub_reads_own_dir(v: &str) -> bool {
+    v.split_once('+')
+        .and_then(|(_, grub)| super::reformat::package_version(grub))
+        .is_some_and(|v| v >= (2, 12))
+}
+
 /// Mageia's /boot/grub2/install.sh in the target T made to name DISK, where
 /// BIOS GRUB was just installed (docs/design/mageia.md, decision 11), by
 /// a name the restored machine gives it too; `PCLinuxOS`'s likewise
@@ -3245,7 +3427,7 @@ pub(super) fn lv_ends(vg: &Value, pv: &Value, head: u64) -> Vec<(String, u64, u6
 /// old partitions' content is all still there; wipefs saw only the disk's).
 /// A partition inside the disk's first 4 MiB is zeroed already; the
 /// extended partition holds only the EBRs sfdisk writes.
-fn zero_parts(d: &Disk, dev: &str) -> Vec<Cmd> {
+pub(crate) fn zero_parts(d: &Disk, dev: &str) -> Vec<Cmd> {
     let ss = d.sector_size;
     let (head, tail) = (ZERO_HEAD / ss, ZERO_TAIL / ss);
     let mut parts: Vec<&Part> = d
@@ -3818,6 +4000,10 @@ fn leaf(
 ) {
     let path = v.get("path").and_then(Value::as_str).unwrap_or(name);
     match names.src_of_path(path) {
+        // (The device of that name now is another, or empty: never made.)
+        Some(_) if vdev_gone(names, v, name) => problems.push(format!(
+            "{VDEV}{path} {GONE}, and the pool can't be made without it"
+        )),
         Some(src) => {
             leaves.push(src.clone());
             words.push(names.node(&src));
@@ -3826,9 +4012,147 @@ fn leaf(
     }
 }
 
+/// The imported pool P without the devices that were gone when the dump was
+/// made (`vdev_gone`), or that hold nothing now (wiped since: their disk needs
+/// no target), where the pool is whole without them, and what to say of each:
+/// a cache device or hot spare, which holds nothing another device doesn't,
+/// and all but one of a mirror's.  A disk that died is the usual reason for a
+/// restore, and none to refuse it.  Not a raidz's, which `zpool create` makes
+/// only with all of its devices.
+fn without_gone(names: &Names<'_>, p: &Value) -> (Value, Vec<String>) {
+    let pool = s(p, "name").unwrap_or_default();
+    let mut p = p.clone();
+    let mut said = Vec::new();
+    let path = |n: &str, v: &Value| s(v, "path").unwrap_or_else(|| n.to_string());
+    let guid = imported_guid(&p);
+    let gone = |n: &str, v: &Value| {
+        if v.get("vdevs").is_some() {
+            return false;
+        }
+        let src = names.src_of_path(&path(n, v));
+        let empty = |src: &String| names.layout.disk(src).is_some_and(|d| !d.used);
+        if vdev_gone(names, v, n) || src.as_ref().is_some_and(empty) {
+            return true;
+        }
+        // One that wasn't in use: its name may be another device's since, so
+        // it is the pool's only where the pool's label is on it.
+        let open = matches!(v.get_str("state"), None | Some("ONLINE" | "DEGRADED" | "AVAIL" | "INUSE"));
+        !open && !src.is_some_and(|src| has_label(names.layout, &src, &pool, guid.as_deref()))
+    };
+    // (`leaf` refuses one that is left, and `one_of` makes the other of a pair.)
+    fn mark(v: &mut Value, gone: &dyn Fn(&str, &Value) -> bool) {
+        if let Some(Value::Obj(kids)) = v.get_mut("vdevs") {
+            for (n, k) in kids {
+                if gone(n, k) {
+                    k.put("not_present", 1u64);
+                }
+                mark(k, gone);
+            }
+        }
+    }
+    if let Some(v) = p.get_mut("vdevs") {
+        mark(v, &gone);
+        if let Some(Value::Obj(logs)) = v.get_mut("logs") {
+            for (n, k) in logs {
+                if gone(n, k) {
+                    k.put("not_present", 1u64);
+                }
+                mark(k, &gone);
+            }
+        }
+    }
+    for (k, word, class) in [("l2cache", "cache device", "cache"), ("spares", "hot spare", "spare")] {
+        if let Some(Value::Obj(kids)) = p.at_mut(&["vdevs", k]) {
+            // (A label of such a device may have no pool's name.)
+            let unproven = |n: &str, v: &Value| {
+                let src = names.src_of_path(&path(n, v)).filter(|_| !vdev_gone(names, v, n));
+                src.and_then(|d| names.layout.content(&d)).is_some_and(|c| c.get_str("type") == Some("zfs_member"))
+            };
+            let mut left = [Vec::new(), Vec::new()];
+            kids.retain(|(n, v)| {
+                let g = gone(n, v);
+                if g {
+                    left[usize::from(unproven(n, v))].push(path(n, v));
+                }
+                !g
+            });
+            for (left, was) in left.iter().zip([GONE, "was not in use when the dump was made and is not proven to be this pool's"]) {
+                if !left.is_empty() {
+                    said.push(format!("ZFS pool {pool}: its {word} {} {was}, and held none of the pool's files: a restore makes the pool without it.  To give the pool another: zpool add {pool} {class} DEVICE", left.join(", ")));
+                }
+            }
+        }
+    }
+    let mut mirrors = |tops: &mut Vec<(String, Value)>| {
+        for (n, v) in tops {
+            if v.get_str("vdev_type") != Some("mirror") {
+                continue;
+            }
+            let Some(Value::Obj(kids)) = v.get_mut("vdevs") else {
+                continue;
+            };
+            let left: Vec<String> = kids.iter().filter(|(n, v)| gone(n, v)).map(|(n, v)| path(n, v)).collect();
+            if left.is_empty() || left.len() == kids.len() {
+                continue;
+            }
+            kids.retain(|(n, v)| !gone(n, v));
+            let (first, one) = kids[0].clone();
+            let now = if kids.len() == 1 { "one disk, not a mirror" } else { "a mirror of those left" };
+            let loud = if kids.len() == 1 { "WARNING: " } else { "" };
+            said.push(format!("{loud}ZFS pool {pool}: {} of its {n} was gone or empty when the dump was made: a restore makes {n} without it, {now}.  To add a disk to it after a restore: zpool attach {pool} {} DEVICE", left.join(", "), path(&first, &one)));
+            if kids.len() == 1 {
+                (*n, *v) = (first, one);
+            }
+        }
+    };
+    if let Some(Value::Obj(root)) = p.at_mut(&["vdevs", "vdevs"]) {
+        if let Some(Value::Obj(tops)) = root.first_mut().and_then(|(_, r)| r.get_mut("vdevs")) {
+            mirrors(tops);
+        }
+    }
+    if let Some(Value::Obj(tops)) = p.at_mut(&["vdevs", "logs"]) {
+        mirrors(tops);
+    }
+    (p, said)
+}
+
+/// Whether PROBLEM is `leaf`'s with a device of pool P that has vanished: that
+/// the layout doesn't know, and that the pool didn't use (by its state, or it
+/// is named by its GUID alone).  One in use that the dump left out has other
+/// words (`unbacked`, `rawvol`).
+pub(crate) fn vanished(p: &Value, problem: &str) -> bool {
+    fn any(v: &Value, name: &str, of: &dyn Fn(&str) -> bool) -> bool {
+        let path = v.get_str("path").unwrap_or(name);
+        let guid_only = path.len() >= 10 && path.bytes().all(|b| b.is_ascii_digit());
+        let closed = matches!(v.get_str("state"), Some("CANT_OPEN" | "UNAVAIL" | "REMOVED" | "FAULTED" | "OFFLINE"));
+        let here = (guid_only || closed || v.get("not_present").is_some()) && of(path);
+        let kids = v.get("vdevs").and_then(Value::as_object);
+        here || kids.into_iter().flatten().any(|(n, k)| any(k, n, of))
+    }
+    let of = |path: &str| problem.contains(&format!("{VDEV}{path}{UNKNOWN}"));
+    let trees = ["vdevs", "logs", "l2cache", "spares"].map(|k| p.at(&["vdevs", k]).and_then(Value::as_object));
+    trees.into_iter().flatten().flatten().any(|(n, v)| any(v, n, &of))
+}
+
+/// Whether device SRC of layout L, or what GELI on it holds, has a label of
+/// the pool POOL (GUID, where the dump has it).
+fn has_label(l: &Layout, src: &str, pool: &str, guid: Option<&str>) -> bool {
+    let base = l.device(src.strip_suffix(".eli").unwrap_or(src));
+    let inner = base.and_then(|d| d.at(&["geli", "content"]));
+    l.content(src).into_iter().chain(inner).any(|c| {
+        let its = guid_text(c.get("pool_guid"));
+        c.get_str("type") == Some("zfs_member")
+            && match (guid, its) {
+                (Some(g), Some(its)) => g == its,
+                _ => c.get_str("label") == Some(pool),
+            }
+    })
+}
+
 /// `leaf`'s problem with a vdev, around its path.
 const VDEV: &str = "ZFS vdev ";
 const UNKNOWN: &str = " isn't a device the layout knows";
+pub(crate) const GONE: &str = "was gone or empty when the dump was made";
 
 /// `Builder::pool`'s problems with the classes of vdev of pool NAME (P) that
 /// version 1 doesn't make.
@@ -3851,6 +4175,7 @@ pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
         nowhere: RefCell::default(),
     };
     let mut probs = vec![];
+    let (p, _) = &without_gone(&names, p);
     let root = p.at(&["vdevs", "vdevs"]).and_then(Value::as_object);
     let root = root.and_then(|o| o.first()).and_then(|(_, r)| r.get("vdevs"));
     let more = ["logs", "l2cache", "spares", "special", "dedup"].map(|k| p.at(&["vdevs", k]));
@@ -3859,6 +4184,19 @@ pub(crate) fn vdev_refusals(layout: &Layout, p: &Value) -> Vec<String> {
     }
     probs.extend(unmade_classes(&s(p, "name").unwrap_or_default(), p));
     probs
+}
+
+/// What a restore of LAYOUT makes the imported pool P without (`without_gone`).
+pub(crate) fn made_without(layout: &Layout, p: &Value) -> Vec<String> {
+    let mapping = Mapping::default();
+    let names = Names {
+        layout,
+        mapping: &mapping,
+        made: BTreeMap::new(),
+        nowhere: RefCell::default(),
+    };
+    let said = without_gone(&names, p).1;
+    said.into_iter().map(|t| t.trim_start_matches("WARNING: ").to_string()).collect()
 }
 
 /// The paths of those that LAYOUT has no device for.  The dump says so, of
@@ -4151,7 +4489,7 @@ pub(crate) fn zvols_of(layout: &Layout, pool: &str) -> Vec<(String, String)> {
 }
 
 /// Dataset properties `zfs create -o` can't take.
-const DS_PROPS_SKIP: [&str; 7] = [
+const DS_PROPS_SKIP: [&str; 9] = [
     "pbkdf2salt",
     "objsetid",
     "guid",
@@ -4159,6 +4497,12 @@ const DS_PROPS_SKIP: [&str; 7] = [
     "keystatus",
     "encryptionroot",
     "mounted",
+    // How many file systems and snapshots there are, which zfs keeps on every
+    // dataset once a `filesystem_limit` or `snapshot_limit` is set anywhere
+    // above it, and lists as its own (source `local`): zfs refuses a create
+    // that names them.
+    "filesystem_count",
+    "snapshot_count",
 ];
 
 /// An LVM metadata value in its text format.
@@ -5375,6 +5719,8 @@ impl Builder<'_> {
             }
         }
         for p in pools {
+            let (p, said) = without_gone(&self.names, &p);
+            self.notes.extend(said);
             let mut words = vec![];
             let mut leaves = vec![];
             let mut probs = vec![];
@@ -5411,8 +5757,9 @@ impl Builder<'_> {
             }
         }
         let mut left: Vec<_> = items.into_iter().collect();
+        let mut out = if self.fam == Some(crate::other::Family::FreeBsd) { self.glabels_below() } else { vec![] };
         // GELI providers first: what sits on them is made on their .eli nodes.
-        let mut out = self.geli_assemble(&mut have);
+        out.extend(self.geli_assemble(&mut have));
         // So too OpenBSD's softraid volumes, on their DUIDs.
         out.extend(self.softraid_assemble());
         while let Some(i) = self.next_ready(&left, &have) {
@@ -7558,6 +7905,37 @@ impl Builder<'_> {
         }
     }
 
+    /// The devices with a label of pool NAME (P) that aren't among its LEAVES:
+    /// `zpool replace` and `zpool detach` leave the old disk its label.  Said,
+    /// and close's check doesn't look for the pool there.
+    fn left_labels(&mut self, name: &str, p: &Value, leaves: &[String]) {
+        let Some(l) = self.pool_labels(p) else { return };
+        let Some(guid) = guid_text(l.get("pool_guid")) else { return };
+        // (With something else on it now, it is refused.)
+        if label_taken(self.layout, &l).is_some() {
+            return;
+        }
+        let mut left: Vec<String> = Vec::new();
+        for d in &self.layout.disks {
+            for n in std::iter::once(&d.name).chain(d.parts.iter().map(|p| &p.name)) {
+                let c = self.layout.content(n).filter(|c| c.get_str("type") == Some("zfs_member"));
+                let its = c.and_then(|c| guid_text(c.get("pool_guid"))).as_ref() == Some(&guid);
+                // (A whole disk of Linux's ZFS has it on its partition.)
+                let member = leaves.contains(n) || leaves.contains(&d.name);
+                if its && !member && !self.zfs_set_aside.contains(n) {
+                    left.push(n.clone());
+                }
+            }
+        }
+        if !left.is_empty() {
+            self.notes.push(format!(
+                "ZFS pool {name}: {} still had its label, but was no longer in it when the dump was made (after `zpool replace` or `zpool detach`, say): nothing is made there",
+                left.join(", ")
+            ));
+            self.zfs_set_aside.extend(left);
+        }
+    }
+
     /// The hostid in the source's labels of pool NAME (the dump's
     /// `storage.zfs.pools_from_labels`), where load runs on Linux (spl's
     /// hostid, `under_hostid`): what the restored pool is made and imported
@@ -7619,6 +7997,8 @@ impl Builder<'_> {
             }
         }
         self.aside_notes(&name, aside);
+        self.left_labels(&name, p, &leaves);
+        self.notes.extend(super::zfs_be::wont_fit(p, &self.layout.v).map(|w| format!("WARNING: {w}")));
         // zpool refuses a device named twice ("one or more vdevs refer to
         // the same device"), at assemble, after the wipe: a gone device's
         // old name that another device has now, say (audit lead-2).
@@ -7652,6 +8032,8 @@ impl Builder<'_> {
             a.extend(["-t".into(), here.clone()]);
         }
         self.truenas_pool_name(&name, &here);
+        // The pool's own user properties: `zpool create -o` takes none.
+        let mut own: Vec<String> = Vec::new();
         for (k, v) in p
             .get("local_properties")
             .and_then(Value::as_object)
@@ -7666,6 +8048,10 @@ impl Builder<'_> {
                 .map(str::to_string)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
             {
+                if k.contains(':') {
+                    own.push(format!("{k}={v}"));
+                    continue;
+                }
                 a.push("-o".into());
                 a.push(format!("{k}={v}"));
             }
@@ -7721,6 +8107,7 @@ impl Builder<'_> {
         }
         if let Some(ds) = self.dataset(&name) {
             self.new_key(&ds, out);
+            self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             for (k, v) in self.ds_props(&ds, true) {
                 a.push("-O".into());
                 a.push(format!("{k}={v}"));
@@ -7838,6 +8225,11 @@ impl Builder<'_> {
                 "ZFS pool {name}: no pool GUID in the dump, so it gets a new one"
             )),
         }
+        for p in own {
+            // (A ZFS before 2.2 has none.)
+            let set = r#"zpool set "$1" "$2" || printf '%s\n' "warning: this system's ZFS can't set the source's property $1 on pool $2" >&2"#;
+            out.push(Cmd::script(set, &[p.as_str(), here.as_str()]).warns().why("the source pool's user property"));
+        }
         // zpool create mounts the pool's own dataset (FreeBSD's zroot, at
         // /zroot) at once; mount mounts it again in its place, after /.
         let qhere = shell_quote(&here);
@@ -7883,15 +8275,13 @@ impl Builder<'_> {
         // (On Linux, udev and its workers' mount namespaces can keep the
         // pool busy for a moment after the last unmount.)
         let export = ["zpool", "export", here.as_str()];
+        let listed = ["zpool", "list", "-H", "-o", "name", here.as_str()];
+        let gone = format!("{here}: not imported, nothing to export");
         self.closers.push(
             if self.fam.map_or(true, super::super::other::Family::on_linux) {
-                settled_unless_gone(
-                    &["zpool", "list", "-H", "-o", "name", &here],
-                    &format!("{here}: not imported, nothing to export"),
-                    &export,
-                )
+                settled_unless_gone(&listed, &gone, &export)
             } else {
-                Cmd::new(&export)
+                unless_gone(&listed, &gone, &export)
             },
         );
         // Under another name here, the pool's own dataset would mount at
@@ -8045,7 +8435,7 @@ impl Builder<'_> {
         out.push(Cmd::new(&["sh", "-c", &format!("umask 077; {make_key}")]).why(format!("ZFS encryption root {name}: a new {fmt} key (the data is all rewritten by the restore)")));
     }
 
-    fn dataset(&self, name: &str) -> Option<Value> {
+    pub(super) fn dataset(&self, name: &str) -> Option<Value> {
         self.layout
             .v
             .at(&["storage", "zfs", "tools", "datasets"])
@@ -8113,6 +8503,19 @@ impl Builder<'_> {
                 }
                 continue;
             }
+            // What a quota counts can be more here than on the source (its
+            // files were written before `compression` or `copies` was changed,
+            // or shared blocks): the restore would stop at it.  Set at the end
+            // of the boot stage.
+            if matches!(k.as_str(), "quota" | "refquota") && val.parse().is_ok_and(|n: u64| n > 0) {
+                let c = super::zfs_be::quota_cmd(k, &val, &self.zname(&name));
+                if !self.rules_later.iter().any(|x| x.argv == c.argv) {
+                    self.rules_later.push(c);
+                }
+                continue;
+            }
+            let openzfs = self.fam.is_none_or(crate::other::Family::on_linux) || self.fam == Some(crate::other::Family::FreeBsd);
+            let val = if k == "xattr" && val == "on" && openzfs && self.xattr_on_was_dir(&name) { "dir".into() } else { val };
             out.push((k.clone(), val));
         }
         // Properties set only when a dataset is made, which `zfs get -s
@@ -8179,7 +8582,7 @@ impl Builder<'_> {
                         // A passphrase kept in a file inside the encrypted
                         // datasets (ZFSBootMenu's /etc/zfs/zroot.key) can't
                         // be read before they exist.
-                        let kept = self.key_file_in_tree(ds).map(|p| format!(" (the source keeps its passphrase in {p}, inside the encrypted datasets: give that passphrase)")).unwrap_or_default();
+                        let kept = self.key_file_kept(ds).map(|p| format!(" (the source keeps its passphrase in {p}: give that passphrase)")).unwrap_or_default();
                         self.coded(Problem::new(ProblemCode::KeyNeeded, format!("ZFS encryption root {name}: give its new key with --key-file {name}=FILE{kept}")).with("name", &name).with("group", &name).with("kind", "zfs"));
                     }
                     format!("{RUN_DIR}/keys/{}", name.replace('/', "_"))
@@ -9517,9 +9920,13 @@ pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
 /// Whether `format` makes nothing of a content for its kind alone, on a
 /// system of the family FAM (none: Linux): NTFS and exFAT, whose device it
 /// leaves empty; swap on a system other than Linux, which needs no format;
+/// what another system has beside `FreeBSD` (`beside_freebsd`);
 /// and a FAT whose bytes the partition stage has written (IMAGED: its
 /// partition's `esp_image`).
 pub(super) fn passed_over(c: &Value, fam: Option<crate::other::Family>, imaged: bool) -> bool {
+    if crate::other::geom::is_foreign(fam, c) {
+        return true;
+    }
     match maker("", c, fam) {
         Ok(Maker::LeftEmpty) => true,
         Ok(Maker::Swap) => fam.is_some_and(|f| !f.on_linux()),
@@ -9809,6 +10216,9 @@ impl Builder<'_> {
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
             let ty = s(&c, "type").unwrap_or_default();
+            if self.beside_freebsd(&src, &ty) {
+                continue;
+            }
             if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
                 // (One beside an own tree is among `apart_notes`' already.)
                 let said = self.unbacked.iter().any(|x| x.dev == src);
@@ -10281,7 +10691,7 @@ impl Builder<'_> {
                 self.opts.key_file(&name).is_none() && matches!(fmt.as_str(), "raw" | "hex");
             let refuse = |this: &mut Self| {
                 if need_random {
-                    let kept = this.key_file_in_tree(&ds).map(|p| format!(" (the source keeps its {fmt} key in {p}, inside the encrypted datasets: give that key)")).unwrap_or_default();
+                    let kept = this.key_file_kept(&ds).map(|p| format!(" (the source keeps its {fmt} key in {p}: give that key)")).unwrap_or_default();
                     this.problem_once_coded(Problem::new(ProblemCode::KeyNeeded, format!("ZFS encryption root {name}: give its new key with --key-file {name}=FILE{kept}")).with("name", &name).with("group", &name).with("kind", "zfs"));
                 }
             };
@@ -11491,9 +11901,11 @@ impl Builder<'_> {
                 } else {
                     ""
                 };
-                self.notes.push(format!(
-                    "ZFS volume {name}: made empty; archivers back up files, not zvols{pve}"
-                ));
+                self.notes.push(if ds.get("ufs").is_some_and(|u| !u.is_null()) {
+                    self.zvol_ufs_said(&ds, &name)
+                } else {
+                    format!("ZFS volume {name}: made empty; archivers back up files, not zvols{pve}")
+                });
             } else if self.fam != Some(crate::other::Family::Illumos) {
                 a.push("-u".into());
             }
@@ -11526,6 +11938,9 @@ impl Builder<'_> {
                 let qhere = shell_quote(&here);
                 out.push(Cmd::new(&["sh", "-c", &format!("[ \"$(zfs get -H -o value mounted {qhere})\" != yes ] || zfs unmount {qhere}")]));
             }
+            let newfs = self.zvol_newfs(&ds, &here);
+            out.extend(newfs);
+            self.rules_later.extend(super::zfs_be::rule_cmds(&ds, &here));
             self.datasets.push(here);
         }
     }
@@ -11774,7 +12189,7 @@ impl Builder<'_> {
     /// makes the link (and fail there), and the ESP's files would go
     /// nowhere the restored system has them.  Only the one mount of E's
     /// spec, of its type, a safe path that ends in FILE's last component.
-    fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
+    pub(crate) fn fstab_real_mount_point(&self, e: &Value, file: &str) -> Option<String> {
         if self.fam != Some(crate::other::Family::FreeBsd) {
             return None;
         }
@@ -12111,6 +12526,15 @@ impl Builder<'_> {
                 self.skipped_line_problems(fstab, e, &file, &ty);
                 continue;
             }
+            if self.was_hidden(&s(e, "spec").unwrap_or_default(), &file) {
+                // (Said: `hidden_disks_note`, `bsd_unmounted_note`; and what becomes of
+                // the line, where another disk's is mounted at its place.)
+                if let Some(src) = s(e, "resolves_to") {
+                    let src = crate::other::geli::fstab_src(self.layout, e, src);
+                    self.bsd_line_unmounted(e, &file, &src);
+                }
+                continue;
+            }
             // FreeBSD: mounted where the source had it, below a link's
             // target (fstab_real_mount_point).
             let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
@@ -12147,6 +12571,16 @@ impl Builder<'_> {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) was on a disk missing from the backup: the ESP copy {dev} has its UUID now, and the boot stage mounts it there, with its own files (the missing disk's aren't in the backup)"
                     ));
+                } else if self.zvol_ufs(&s(e, "spec").unwrap_or_default()).is_some() {
+                    // (`zvol_mounts` has it, if the source had it mounted.)
+                } else if ty == "zfs" && !legacy_source && self.fam == Some(crate::other::Family::FreeBsd) {
+                    // (`legacy_mounts` has those the source had mounted.)
+                    let ds = s(e, "spec").unwrap_or_default();
+                    if !self.legacy_sources().iter().any(|(p, d)| *p == file && *d == ds) {
+                        self.notes.push(format!(
+                            "fstab's {file} is the ZFS dataset {ds}, which wasn't mounted there when the dump was made; not mounted for the restore"
+                        ));
+                    }
                 } else if !legacy_source {
                     self.notes.push(format!(
                         "fstab's {file} ({ty}) isn't on the layout's disks; not mounted"
@@ -12224,7 +12658,10 @@ impl Builder<'_> {
             // A line whose btrfs subvolume was gone, or at whose place nothing
             // was mounted when the source was dumped: the backup has the files
             // of what is below (load/unlisted.rs).
-            if self.gone_line(e, &file, &src) || self.line_unmounted(e, &file, &src) {
+            if self.gone_line(e, &file, &src)
+                || self.line_unmounted(e, &file, &src)
+                || self.bsd_line_unmounted(e, &file, &src)
+            {
                 // (Whether it is mounted or not, a line that the dump misread
                 // is refused.)
                 let has = |o: &str| super::unlisted::has_option(e, o);
@@ -12337,6 +12774,9 @@ impl Builder<'_> {
                     format!("{opts},errors=remount-ro")
                 };
             }
+            if opts == "defaults" {
+                opts = crate::other::Family::no_mount_options(self.fam).into();
+            }
             let c = Cmd::new(&["mount", "-t", &ty, "-o", &opts, &dev, &dir]);
             ms.push((
                 file.clone(),
@@ -12429,6 +12869,20 @@ impl Builder<'_> {
             {
                 continue;
             }
+            // FreeBSD: mounted where the source had it, and not at all where
+            // it had it unmounted (load/zfs_be.rs).
+            if self.fam == Some(crate::other::Family::FreeBsd) && mp != "legacy" {
+                if s(&ds, "mounted").as_deref() == Some("no") || self.was_hidden(&name, &mp) {
+                    continue;
+                }
+                if let Some(at) = self.mounted_elsewhere(&ds, &mp) {
+                    let dir = format!("{target}{at}");
+                    let c = Cmd::new(&["mount", "-t", "zfs", &self.zname(&name), &dir]);
+                    ms.push((at.clone(), c.why(format!("where the source had it mounted when the dump was made, and so where the backup has its files; the restored system mounts it by its own settings (mountpoint={mp})"))));
+                    out_mkdir.push(dir);
+                    continue;
+                }
+            }
             if let Some(top) = not_root
                 .iter()
                 .find(|n| **n == name || name.starts_with(&format!("{n}/")))
@@ -12496,6 +12950,8 @@ impl Builder<'_> {
         // their sources' paths (load/zfs_be.rs).
         let have: Vec<String> = ms.iter().map(|(p, _)| p.clone()).collect();
         let extra = self.legacy_mounts(&have);
+        ms.extend(extra);
+        let extra = self.zvol_mounts();
         ms.extend(extra);
         let extra = self.be_mount_cmds();
         // (illumos' aren't `mount`s: zfs-mount makes no directory.)
@@ -12586,6 +13042,7 @@ impl Builder<'_> {
         // on a filesystem load makes again (load/unlisted.rs): mounted
         // there, so that its files go back on it.
         self.unlisted_mounts(&mut ms);
+        self.by_hand_mounts(&mut ms);
         self.mount_hidden_esps(&mut ms);
         // The NTFS and exFAT lines not mounted: what the backup has under
         // them left out of the restore, unless a mount point of the tree is
@@ -12616,8 +13073,15 @@ impl Builder<'_> {
             && super::zimaos::of(&self.layout.v).is_none()
             && easyos.is_none()
         {
-            self.problems
-                .push("nothing in fstab or the ZFS datasets mounts /".into());
+            // A target mistyped: no fault of the backup's.
+            let mapping = self.names.mapping;
+            let untargeted = !mapping.problems.is_empty()
+                && self.layout.disks.iter().any(|d| mapping.target_of(&d.name).is_none());
+            self.problems.push(if untargeted {
+                "/ can't be restored while a disk of the source has no target".into()
+            } else {
+                "nothing in fstab or the ZFS datasets mounts /".into()
+            });
         }
         self.last.mounts.clone_from(&ms);
         // openKylin's mount points the physical root lacks (load/ostree.rs).
@@ -12842,6 +13306,11 @@ impl Builder<'_> {
             bko_globs.push(format!("!{}/**", crate::luksfetch::BKO_DIR));
             bko_globs.push(format!("!{}", crate::luksfetch::BKO_DIR));
         }
+        // `.zfs` of a dataset with snapdir=visible, which a backup of the
+        // running system goes through (load/zfs_be.rs).
+        let snapdir_globs = self.snapdir_globs();
+        let snapdirs = !snapdir_globs.is_empty();
+        bko_globs.extend(snapdir_globs);
         // FreeBSD's UFS journals, each its new file system's own.
         let journals = crate::other::freebsd::journal_paths(&self.layout.v);
         let journals_any = !journals.is_empty();
@@ -12976,6 +13445,11 @@ impl Builder<'_> {
             if bes {
                 bko_why.push_str(
                     "; and what the backup has of boot environments that aren't mounted here",
+                );
+            }
+            if snapdirs {
+                bko_why.push_str(
+                    "; and ZFS datasets' .zfs, their snapshots as snapdir=visible shows them: no file of theirs, and nothing can be written there",
                 );
             }
             let why = if only_bko {
@@ -13154,6 +13628,7 @@ impl Builder<'_> {
                 let f = s(e, "file")?;
                 Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))
             })
+            .chain(self.by_hand_fats())
             .filter(|f| f.starts_with('/') && f != "/")
             .map(|f| f.trim_matches('/').to_string())
             .collect();
@@ -14135,7 +14610,42 @@ impl Builder<'_> {
         first.extend(self.tree_esp_unmount_cmds());
         first.extend(self.tree_esp_boot_efi_mount());
         out.splice(at..at, first);
+        out.append(&mut self.rules_later);
         out.extend(self.readonly_sets());
+        out
+    }
+
+    /// Where the restored system finds each ZFS encryption root's key, as the
+    /// source did: they were made with --key-file's files, which only this
+    /// system has.
+    pub(crate) fn key_locations(&self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for ds in self
+            .layout
+            .v
+            .at(&["storage", "zfs", "tools", "datasets"])
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+        {
+            let name = s(&ds, "name").unwrap_or_default();
+            let pool = name.split('/').next().unwrap_or("");
+            if s(&ds, "encryptionroot").as_deref() != Some(name.as_str())
+                || !self.pools.contains(&self.zname(pool))
+            {
+                continue;
+            }
+            let loc = s(&ds, "keylocation").unwrap_or("prompt".into());
+            out.push(
+                Cmd::new(&[
+                    "zfs",
+                    "set",
+                    &format!("keylocation={loc}"),
+                    &self.zname(&name),
+                ])
+                .why(format!("{name}: unlocks as the source did")),
+            );
+        }
         out
     }
 
@@ -14192,32 +14702,7 @@ impl Builder<'_> {
         // Translate dataset pool prefixes through self.zname() so a renamed
         // target pool (when the rescue host already has a pool of the same
         // name) never touches the host pool's keylocation or cachefile.
-        for ds in self
-            .layout
-            .v
-            .at(&["storage", "zfs", "tools", "datasets"])
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-        {
-            let name = s(&ds, "name").unwrap_or_default();
-            let pool = name.split('/').next().unwrap_or("");
-            if s(&ds, "encryptionroot").as_deref() != Some(name.as_str())
-                || !self.pools.contains(&self.zname(pool))
-            {
-                continue;
-            }
-            let loc = s(&ds, "keylocation").unwrap_or("prompt".into());
-            out.push(
-                Cmd::new(&[
-                    "zfs",
-                    "set",
-                    &format!("keylocation={loc}"),
-                    &self.zname(&name),
-                ])
-                .why(format!("{name}: unlocks as the source did")),
-            );
-        }
+        out.extend(self.key_locations());
         for p in self
             .layout
             .v
@@ -14663,8 +15148,12 @@ impl Builder<'_> {
                 // passed over, not whether EFI/ID has a shim to copy.  Nor
                 // does it for V\OS, which has no shim: another system's
                 // started it.
+                // Nor where, with no entry, the ESP scan's directory gave way
+                // to MX's or antiX's own.
                 let vitruvian = self.is_vitruvian();
-                let via_shim = if passed_over || vitruvian {
+                let gave_way = self.entry_bootloader_id().is_none()
+                    && !self.found_bootloader_id().eq_ignore_ascii_case(&id);
+                let via_shim = if passed_over || vitruvian || gave_way {
                     dir_has(self.grub_esp_files(), &id, &format!("/{}", n.shim))
                 } else {
                     via_shim
@@ -14768,6 +15257,11 @@ impl Builder<'_> {
                     }
                 }
                 self.notes.extend(self.maybe_vitruvian(&id));
+                self.notes.extend(self.gazelle_warning(&id));
+                self.notes
+                    .extend(self.gazelle_old_grub(&first_owns, written));
+                self.notes.extend(self.gazelle_start(&first_owns, written));
+                self.notes.extend(self.gazelle_stub_note(&id));
                 self.notes.extend(first);
                 // A booting fallback that is a copy of another directory's
                 // loader (no boot entry, GRUB's directory not the one it
@@ -14879,6 +15373,7 @@ impl Builder<'_> {
                 if self.opts.removable && !debian {
                     out.push(self.grub_removable_copy(&t, &esp, &id, via_shim));
                 }
+                out.extend(self.gazelle_stub(&t, &esp, &id));
                 self.remake_grub_cfg(&t, &mut out);
             }
             // Through shim (openSUSE's sdbootutil): the ESP's shim, its
@@ -16957,10 +17452,7 @@ impl Builder<'_> {
     /// os-release ID and the boot entries say.
     fn vitruvian_efi_dir(&self) -> Option<String> {
         self.is_vitruvian().then(|| {
-            self.grub_esp_files()
-                .iter()
-                .filter_map(|f| efi_dir_of(&s(f, "path")?))
-                .find(|d| d.eq_ignore_ascii_case(VITRUVIAN_EFI_DIR))
+            self.grub_esp_dir(VITRUVIAN_EFI_DIR)
                 .unwrap_or_else(|| VITRUVIAN_EFI_DIR.into())
         })
     }
@@ -16969,8 +17461,12 @@ impl Builder<'_> {
     /// EFI/debian and in EFI/Vitruvian on GRUB's ESP, and with a name of the
     /// user's own as `GRUB_DISTRIBUTOR`: it may be a `VitruvianOS`, whose
     /// GRUB then goes to EFI/ID, a real Debian's.  Not where EFI/ID is
-    /// EFI/Vitruvian already, nor for the name of a system known not to be one.
+    /// EFI/Vitruvian already, nor for the name of a system known not to be
+    /// one, nor for a sure MX Linux or antiX (`gazelle`).
     fn maybe_vitruvian(&self, id: &str) -> Option<String> {
+        if self.gazelle().is_some() {
+            return None;
+        }
         let name = self.literal_distributor()?;
         let first = name.split_whitespace().next()?;
         let grub = format!("/{}", self.boot_names().grub);
@@ -16983,6 +17479,441 @@ impl Builder<'_> {
             && has("debian")
             && has(VITRUVIAN_EFI_DIR))
         .then(|| format!("WARNING: GRUB is written to EFI/{id}, but this system may be VitruvianOS, whose os-release is Debian's too: the ESP has a GRUB in EFI/debian and in EFI/{VITRUVIAN_EFI_DIR}, and GRUB_DISTRIBUTOR, by which load tells the two apart, is {name:?}. If it is VitruvianOS, EFI/debian is another system's: set GRUB_DISTRIBUTOR=\"{VITRUVIAN_EFI_DIR}\" in its /etc/default/grub, dump and back up again"))
+    }
+
+    /// Which of MX Linux and antiX the source is, whose os-release is a
+    /// Debian's verbatim: by `DISTRIB_ID` in its /etc/lsb-release, which a
+    /// Debian doesn't have (`os.distrib_id`), unless GRUB's menu or a literal
+    /// `GRUB_DISTRIBUTOR` names another; in a dump without it (an older
+    /// one), by GRUB's menu, whose first entry has its name, together with
+    /// `GRUB_DISTRIBUTOR`, which takes that name from /etc/lsb-release or is
+    /// it.  Both, since a Debian's menu can have MX's entries (os-prober's,
+    /// after its own).  Never by the ESP, which a real Debian may share.
+    /// None in doubt: load goes by the ID, as for a Debian
+    /// (`gazelle_warning` says so).
+    fn gazelle(&self) -> Option<&'static str> {
+        if self.layout.str_at(&["os", "id"]) != Some("debian") || self.is_vitruvian() {
+            return None;
+        }
+        let menu = self.gazelle_menu();
+        let literal = self.literal_distributor().filter(|d| !d.trim().is_empty());
+        if let Some(d) = self.layout.str_at(&["os", "distrib_id"]) {
+            let name = GAZELLE_EFI_DIRS
+                .into_iter()
+                .find(|n| n.eq_ignore_ascii_case(d))?;
+            let debians = literal
+                .and_then(|l| l.split_whitespace().next())
+                .is_some_and(|w| w.eq_ignore_ascii_case("debian"));
+            let another = |n: Option<&str>| n.is_some_and(|n| n != name);
+            return (!debians && !another(menu) && !another(literal.and_then(gazelle_named)))
+                .then_some(name);
+        }
+        let name = menu?;
+        (self.distributor_reads_lsb_release() || literal.and_then(gazelle_named) == Some(name))
+            .then_some(name)
+    }
+
+    /// The one of `GAZELLE_EFI_DIRS` that the first entry of the source's
+    /// GRUB menu names.  Not an os-prober's entry, for a system elsewhere.
+    fn gazelle_menu(&self) -> Option<&'static str> {
+        self.layout
+            .arr(&["boot", "grub", "grub_cfg", "entries"])
+            .first()
+            .and_then(Value::as_str)
+            .filter(|t| !t.contains("(on /dev/"))
+            .and_then(gazelle_named)
+    }
+
+    /// Whether the source's `GRUB_DISTRIBUTOR` is a command that reads
+    /// /etc/lsb-release, as MX's and antiX's /etc/default/grub have it.
+    /// (Debian's runs `lsb_release` or reads os-release.)
+    fn distributor_reads_lsb_release(&self) -> bool {
+        self.layout
+            .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
+            .is_some_and(|d| d.contains(['$', '`']) && d.contains("/etc/lsb-release"))
+    }
+
+    /// Whether GRUB's ESP has a shim or GRUB in EFI/DIR.
+    fn esp_dir_has_loader(&self, dir: &str) -> bool {
+        let n = self.boot_names();
+        [n.shim, n.grub]
+            .iter()
+            .any(|f| dir_has(self.grub_esp_files(), dir, &format!("/{f}")))
+    }
+
+    /// EFI/NAME on GRUB's ESP, spelled as the ESP spells it.
+    fn grub_esp_dir(&self, name: &str) -> Option<String> {
+        self.grub_esp_files()
+            .iter()
+            .filter_map(|f| efi_dir_of(&s(f, "path")?))
+            .find(|d| d.eq_ignore_ascii_case(name))
+    }
+
+    /// MX's or antiX's own directory under EFI/, spelled as GRUB's ESP
+    /// spells it, where the source is one (`gazelle`), its loader is there,
+    /// and another system's directory with a loader is on an ESP of the
+    /// source's too (`not_gazelles`): EFI/debian is a real Debian's then,
+    /// whatever the os-release ID and the boot entries say.  None: load goes
+    /// by the ID, the entries and the ESP as for any Debian.  (A lone MX has
+    /// an EFI/debian too, but with a grub.cfg alone: its installer puts it
+    /// there, for Debian's signed GRUB where EFI/BOOT starts it.)
+    fn gazelle_efi_dir(&self) -> Option<String> {
+        let name = self.gazelle().filter(|n| self.esp_dir_has_loader(n))?;
+        let shared = self
+            .layout
+            .arr(&["boot", "esps"])
+            .iter()
+            .filter_map(|e| e.at(&["contents", "files"])?.as_array())
+            .flatten()
+            .filter_map(|f| s(f, "path"))
+            .filter(|p| p.to_ascii_lowercase().ends_with(".efi"))
+            .filter_map(|p| efi_dir_of(&p))
+            .any(|d| not_gazelles(name, &d));
+        self.grub_esp_dir(name).filter(|_| shared)
+    }
+
+    /// The WARNING for a source that is, or may be, MX Linux or antiX, with
+    /// GRUB written to EFI/ID, where that can hurt another system or this
+    /// one: no loader is in its own directory, so whose the one in EFI/ID is
+    /// can't be told; or the dump leaves in doubt whether it is one, and both
+    /// directories have a loader.
+    fn gazelle_warning(&self, id: &str) -> Option<String> {
+        let Some(name) = self.gazelle() else {
+            return self.maybe_gazelle(id);
+        };
+        let called = gazelle_called(name);
+        (!self.esp_dir_has_loader(name) && not_gazelles(name, id) && self.esp_dir_has_loader(id))
+            .then(|| format!("WARNING: GRUB is written to EFI/{id}, over the loader that is there, but this system is {called}, whose installer uses EFI/{name}, and the dump lists no loader in that directory on the ESP: whose the one in EFI/{id} is can't be told. If it is another system's, run grub-install --bootloader-id={name} on the source, then dump and back up again before you restore; or copy EFI/{id} back from the backup after the restore"))
+    }
+
+    /// Whether EFI/debian on GRUB's ESP is positively not this system's: its
+    /// grub.cfg names a filesystem that is neither this one's /boot nor its
+    /// /.  Else it may be, on MX or antiX too: a plain grub-install puts GRUB
+    /// there where `GRUB_DISTRIBUTOR` says Debian.
+    fn debian_dir_is_anothers(&self) -> bool {
+        let on: Vec<&str> = self
+            .layout
+            .arr(&[
+                "boot",
+                "esps",
+                &self.grub_esp(),
+                "contents",
+                "debian_grub_stub",
+                "search_uuids",
+            ])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let leaves = self.leaves();
+        let own: Vec<String> = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .filter(|e| matches!(s(e, "file").as_deref(), Some("/" | "/boot")))
+            .filter_map(|e| s(e, "resolves_to"))
+            .filter_map(|d| s(&leaves.iter().find(|(n, _)| *n == d)?.1, "uuid"))
+            .collect();
+        !on.is_empty()
+            && !own.is_empty()
+            && !on
+                .iter()
+                .any(|x| own.iter().any(|u| u.eq_ignore_ascii_case(x)))
+    }
+
+    /// For MX and antiX beside another system, with --reformat of the
+    /// filesystem GRUB reads: a WARNING where the first entry in the source's
+    /// boot order that starts anything (`loader_of`, OWNS and WRITTEN as
+    /// there) starts EFI/debian's GRUB, not through a shim, and that GRUB may
+    /// be this system's own (`debian_dir_is_anothers`).  Nothing where this
+    /// system's own entry goes first.
+    fn gazelle_old_grub(&self, owns: &[String], written: bool) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        if self.opts.reformats.is_empty()
+            || !self.reformat_reaches_grub()
+            || self.own_first.is_some()
+            || self.debian_dir_is_anothers()
+        {
+            return None;
+        }
+        let entries = self.layout_entries();
+        let order = self.boot_order();
+        let (file, l) = order
+            .iter()
+            .filter_map(|n| entries.iter().find(|e| s(e, "number").as_ref() == Some(n)))
+            .find_map(|e| Some((s(e, "file")?, self.loader_of(e, owns, written)?)))?;
+        let shim = file.to_ascii_lowercase().ends_with(self.boot_names().shim);
+        let debians = matches!(l, Loader::Other(d, _) if d.eq_ignore_ascii_case("debian"));
+        let own = &owns[0];
+        (debians && !shim).then(|| format!("WARNING: --reformat: the first entry in the boot order that starts anything starts {file}, left as restored. If that is this system's own GRUB (a plain grub-install puts it in EFI/debian where GRUB_DISTRIBUTOR says Debian), it reads /boot only as the old filesystem type and stops in grub rescue, and the firmware doesn't go on to EFI/{own}'s. After the restore, {}", own_first_fix(own)))
+    }
+
+    /// GRUB's ESP, as the dump has it.
+    fn grub_esp_value(&self) -> Option<&Value> {
+        let i = self.grub_esp().parse::<usize>().ok()?;
+        self.layout.arr(&["boot", "esps"]).get(i)
+    }
+
+    /// For MX and antiX beside another system: why the menu that EFI/debian's
+    /// grub.cfg on GRUB's ESP leads to isn't restored, where the dump shows
+    /// that (`menu_not_restored`).  Not one on a raw volume, which comes back.
+    fn debians_menu_lost(&self) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        let esp = self.grub_esp_value()?;
+        let (why, _) = self
+            .menu_not_restored("debian", esp)
+            .filter(|(_, known)| *known)?;
+        let on = esp
+            .at(&["contents", "debian_grub_stub", "search_uuids"])?
+            .as_array()?;
+        let named = |c: &Value| {
+            s(c, "uuid").is_some_and(|u| {
+                on.iter()
+                    .filter_map(Value::as_str)
+                    .any(|x| x.eq_ignore_ascii_case(&u))
+            })
+        };
+        let raw = self
+            .leaves()
+            .iter()
+            .any(|(n, c)| named(c) && self.is_raw_volume(n));
+        (!raw).then_some(why)
+    }
+
+    /// Whether the boot stage may give EFI/debian/grub.cfg the content of
+    /// EFI/ID's (`gazelle_stub`): ID, where GRUB goes, is MX's or antiX's own
+    /// directory beside another system's.
+    fn may_correct_stub(&self, id: &str) -> bool {
+        self.gazelle_efi_dir()
+            .is_some_and(|d| d.eq_ignore_ascii_case(id))
+    }
+
+    /// The step for MX and antiX beside another system, after grub-install:
+    /// EFI/debian/grub.cfg on the ESP at ESP leads to this system where the
+    /// Debian that it leads to isn't restored (user, 2026-12-28), as after
+    /// their installer, which copies EFI/ID/grub.cfg there.  Debian's signed
+    /// GRUB, which is theirs, reads it from EFI/BOOT, and before 2.12 from any
+    /// directory.  The script decides, by the restored file and the disks that
+    /// are there then (`GRUB_DEBIAN_STUB`).
+    fn gazelle_stub(&self, t: &str, esp: &str, id: &str) -> Option<Cmd> {
+        if !self.may_correct_stub(id) {
+            return None;
+        }
+        let mut args = vec![format!("{t}{esp}"), id.to_string()];
+        for (n, c) in self.leaves() {
+            let ty = s(&c, "type").unwrap_or_default();
+            let closed = self.is_closed_luks(&n, &c);
+            let filled = MADE_BY_ASSEMBLE.contains(&ty.as_str()) || self.has_files(&n, &c);
+            if filled && !closed || self.is_raw_volume(&n) {
+                continue;
+            }
+            let uuid = s(&c, "uuid").map(|u| u.to_ascii_lowercase());
+            if let (Some(u), Some(dev)) = (uuid.filter(|u| is_plain_uuid(u)), self.names.dev(&n)) {
+                args.extend([u, if closed { "-".into() } else { dev }]);
+            }
+        }
+        // DECISION(mx-debian-grub-cfg): on an ESP that MX or antiX shares, EFI/debian/grub.cfg is made
+        // to start this system when the Debian that it starts isn't restored, as their installer does.
+        // Alternative: leave it as the backup has it. User, 2026-12-28.
+        Some(
+            Cmd::script(GRUB_DEBIAN_STUB, &args)
+                .why(format!("EFI/debian/grub.cfg gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, if what it leads to isn't restored and is on no other disk of the machine; else it stays as it is", gazelle_called(self.gazelle().unwrap_or(id))))
+                .warns()
+                .may_lack(&["blkid", "pvs", "lvs"]),
+        )
+    }
+
+    /// Whether C on the source device N is a LUKS container that nothing was
+    /// open on when the dump was made: load makes nothing in it.
+    fn is_closed_luks(&self, n: &str, c: &Value) -> bool {
+        let dms = self.layout.arr(&["storage", "dm_devices"]).iter();
+        s(c, "type").as_deref() == Some("crypto_LUKS")
+            && !dms
+                .filter_map(|d| s(d, "name"))
+                .any(|d| self.sits_on(&d, n, 0))
+    }
+
+    /// Whether the source had an `is_closed_luks` on a volume or an array, whose
+    /// start the partition stage doesn't zero as a partition's: on the source's
+    /// own disk it may be there whole after the restore.
+    fn closed_luks_may_stay(&self) -> bool {
+        self.leaves().iter().any(|(n, c)| {
+            let on_disk = |d: &Disk| d.name == *n || d.parts.iter().any(|p| p.name == *n);
+            self.is_closed_luks(n, c)
+                && !self.is_raw_volume(n)
+                && !self.layout.disks.iter().any(on_disk)
+        })
+    }
+
+    /// Whether `gazelle_stub`'s step for ID corrects EFI/debian/grub.cfg by
+    /// what the dump shows: then why.  (What the file says after all, and
+    /// another disk of the machine, can still keep it as it is.)
+    fn stub_corrected(&self, id: &str) -> Option<String> {
+        let why = self
+            .debians_menu_lost()
+            .filter(|_| self.may_correct_stub(id))?;
+        let stub = self
+            .grub_esp_value()?
+            .at(&["contents", "debian_grub_stub"])?;
+        let on = stub.get("search_uuids")?.as_array()?;
+        let understood = on.iter().all(|u| u.as_str().is_some_and(is_plain_uuid))
+            && s(stub, "configfile").is_some();
+        understood.then_some(why)
+    }
+
+    /// The note for `stub_corrected`.
+    fn gazelle_stub_note(&self, id: &str) -> Option<String> {
+        let why = self.stub_corrected(id)?;
+        let kept = if self.closed_luks_may_stay() {
+            ". It also stays, with that warning, if it leads into a LUKS container that was closed when the dump was made and that is still on its volume or array here"
+        } else {
+            ""
+        };
+        Some(format!(
+            "EFI/debian/grub.cfg: {why}. After grub-install it gets the content of EFI/{id}/grub.cfg, as {}'s installer gives it, so that a GRUB that reads it starts this system; not if another disk of the machine has that filesystem then, such as the source's old disk, still attached: the file then stays as restored, and, where load made that filesystem empty here, a warning gives the command that corrects it{kept}. Everything else in EFI/debian stays as restored",
+            gazelle_called(self.gazelle()?)
+        ))
+    }
+
+    /// For MX and antiX beside another system, their directories OWNS: a
+    /// WARNING where what the restored machine starts may stop with no menu.
+    ///
+    /// Debian's signed GRUB 2.12 reads the grub.cfg of the directory it was
+    /// started from, and only with none there EFI/debian/grub.cfg; 2.06
+    /// (Debian 12's) reads that one alone (all booted: docs/design/mx.md).  In
+    /// EFI/OWNS[0] grub-install writes it with the signed GRUB (an unsigned one
+    /// has its menu's place in itself), so with 2.12 an entry for that
+    /// directory needs no EFI/debian.  EFI/BOOT has none, whoever's GRUB it is:
+    /// this system's, by WRITTEN or as a copy, or another's
+    /// (`menu_not_restored`).  Behind a shim an fbx64.efi there goes before
+    /// GRUB: it makes an entry for each directory with a BOOTX64.CSV, in the
+    /// ESP's order, and starts the first.
+    ///
+    /// Not where EFI/debian/grub.cfg is corrected (`stub_corrected`): every one
+    /// of these GRUBs then starts this system, but for another system's that
+    /// doesn't read it.
+    fn gazelle_start(&self, owns: &[String], written: bool) -> Option<String> {
+        self.gazelle_efi_dir()?;
+        let (own, n) = (&owns[0], self.boot_names());
+        let norm = super::efidedupe::norm_path;
+        let entries = self.layout_entries();
+        let order = self.boot_order();
+        let start = if self.opts.no_nvram {
+            None
+        } else if let Some((e, _)) = &self.own_first {
+            s(e, "file")
+        } else {
+            order
+                .iter()
+                .filter_map(|x| entries.iter().find(|e| s(e, "number").as_ref() == Some(x)))
+                .find(|e| self.loader_of(e, owns, written).is_some())
+                .and_then(|e| s(e, "file"))
+        };
+        let files = self.grub_esp_files();
+        let has = |p: &str| {
+            files
+                .iter()
+                .any(|f| s(f, "path").is_some_and(|x| x.eq_ignore_ascii_case(p)))
+        };
+        let copies = |d: &str, f: &str| self.esp_files_same(n.fallback, &format!("EFI/{d}/{f}"));
+        let by_fallback = start.as_ref().is_none_or(|f| norm(f) == norm(n.fallback));
+        let mine = written || owns.iter().any(|d| copies(d, n.shim) || copies(d, n.grub));
+        // (grub-install uses the packages that are installed.)
+        let package = |p: &str| self.layout.str_at(&["boot", "packages", p]);
+        let own_shim =
+            dir_has(files, own, &format!("/{}", n.shim)) || package("shim-signed").is_some();
+        let shim = if written || !by_fallback {
+            own_shim
+        } else {
+            owns.iter().any(|d| copies(d, n.shim))
+        };
+        let version = package(&format!("grub-efi-{}-signed", n.debian));
+        let signed = shim || version.is_some();
+        let corrected = self.stub_corrected(own).is_some();
+        let lost = self.debians_menu_lost().filter(|_| signed && !corrected);
+
+        let starts_own = start
+            .as_ref()
+            .and_then(|f| efi_dir_of(&norm(f)))
+            .is_some_and(|d| d.eq_ignore_ascii_case(own));
+        if !version.is_some_and(signed_grub_reads_own_dir) && (starts_own || by_fallback && mine) {
+            let why = lost?;
+            let which = version.map_or("of a version that the dump doesn't have".into(), |v| {
+                format!("version {v}")
+            });
+            return Some(format!(
+                "WARNING: this system may not start by itself on the restored machine: its signed GRUB, {which}, may read only EFI/debian/grub.cfg, even when it is started from EFI/{own} (2.12 and later look in their own directory first). That file is left as restored, and {why}. After the restore, copy EFI/{own}/grub.cfg over it, on the ESP, as this system's installer does"
+            ));
+        }
+        if !by_fallback || has("EFI/BOOT/grub.cfg") {
+            return None;
+        }
+        if !mine {
+            // (An entry for another system's is `put_own_first`'s.)
+            let Loader::Other(d, esp) = self.fallback_loader(owns, written)? else {
+                return None;
+            };
+            self.menu_not_restored(&d, esp)?;
+            if corrected && d.eq_ignore_ascii_case("debian") && copies(&d, n.shim) {
+                return None;
+            }
+            return start
+                .is_none()
+                .then(|| self.may_not_start(owns, &self.fallback_kept(owns)));
+        }
+        let why = lost?;
+        let (fb, fbx) = (n.fallback, format!("fb{}.efi", n.efi));
+        let csv = format!("BOOT{}.CSV", n.efi.to_ascii_uppercase());
+        let stops = if !shim || !has(&format!("EFI/BOOT/{fbx}")) {
+            format!(
+                "the fallback {fb} is this system's signed GRUB, which is Debian's: with no grub.cfg in EFI/BOOT it reads EFI/debian/grub.cfg, left as restored, and {why}"
+            )
+        } else if has(&format!("EFI/debian/{csv}")) {
+            format!(
+                "the fallback {fb} starts EFI/BOOT/{fbx}, which makes a boot entry for each directory that has a {csv}, and starts the first in the ESP's order: it may be EFI/debian's loader, and {why}"
+            )
+        } else {
+            return None;
+        };
+        Some(if start.is_some() {
+            format!(
+                "WARNING: this system may not start by itself on the restored machine: the first entry in the boot order that starts anything is for EFI/BOOT, and {stops}. After the restore, {}",
+                own_first_fix(own)
+            )
+        } else {
+            self.may_not_start(owns, &stops)
+        })
+    }
+
+    /// `gazelle_warning`'s, for a source that says it is Debian and that
+    /// `gazelle` doesn't take for MX Linux or antiX, though something in the
+    /// dump speaks for it, or, in a dump with no `DISTRIB_ID`, GRUB has a name
+    /// of the user's own.
+    fn maybe_gazelle(&self, id: &str) -> Option<String> {
+        if self.layout.str_at(&["os", "id"]) != Some("debian") || self.is_vitruvian() {
+            return None;
+        }
+        let distrib = self.layout.str_at(&["os", "distrib_id"]);
+        let first = self
+            .literal_distributor()
+            .and_then(|d| d.split_whitespace().next());
+        let named = self.literal_distributor().and_then(gazelle_named);
+        let users_own = first.is_some_and(|w| !w.eq_ignore_ascii_case("debian")) && named.is_none();
+        let speaks = |n: &str| {
+            distrib.is_some_and(|d| d.eq_ignore_ascii_case(n))
+                || self.gazelle_menu() == Some(n)
+                || named == Some(n)
+                || (distrib.is_none() && (self.distributor_reads_lsb_release() || users_own))
+        };
+        let name = GAZELLE_EFI_DIRS.into_iter().find(|n| {
+            not_gazelles(n, id)
+                && self.esp_dir_has_loader(id)
+                && self.esp_dir_has_loader(n)
+                && speaks(n)
+        })?;
+        let called = gazelle_called(name);
+        Some(format!(
+            "WARNING: GRUB is written to EFI/{id}, but this system may be {called}, whose os-release is Debian's too: the ESP has a loader in EFI/{id} and in EFI/{name}, and the dump's DISTRIB_ID, GRUB_DISTRIBUTOR and GRUB menu, by which load tells the two apart, don't settle it. If it is {called}, EFI/{id} is another system's: see that its /etc/lsb-release has DISTRIB_ID={name} and that its /etc/default/grub names no other system, then dump and back up again with this version of bko-holt"
+        ))
     }
 
     /// Whether the source's grub-install is Ubuntu's, by its package's
@@ -17069,7 +18000,10 @@ impl Builder<'_> {
     /// `GRUB_DISTRIBUTOR` can differ (elementary's EFI/ubuntu and
     /// EFI/elementary, Linux Lite's EFI/Linux_Lite and EFI/linux), and the
     /// fallback can be a copy of either's loader.  `VitruvianOS`'s is its
-    /// own alone, not the ID's "debian" (`vitruvian_efi_dir`).
+    /// own alone, not the ID's "debian" (`vitruvian_efi_dir`).  Nor is
+    /// "debian" MX's or antiX's beside another system: its own goes before
+    /// one that is another's, and one of the user's choosing stays
+    /// (`gazelle_efi_dir`).
     fn own_efi_dirs(&self, id: &str) -> Vec<String> {
         if let Some(own) = self.vitruvian_efi_dir() {
             return vec![own];
@@ -17080,7 +18014,7 @@ impl Builder<'_> {
             .str_at(&["boot", "grub", "default_grub", "GRUB_DISTRIBUTOR"])
             .filter(|d| !d.contains(['$', '`']));
         let lmde = self.is_lmde();
-        let names: Vec<String> = [
+        let mut names: Vec<String> = [
             distributor
                 .filter(|d| d.contains([' ', '/', '(', ')']))
                 .map(calamares_efi_label),
@@ -17095,6 +18029,15 @@ impl Builder<'_> {
         .into_iter()
         .flatten()
         .collect();
+        if let Some(own) = self.gazelle_efi_dir() {
+            names.retain(|n| !self.others_vendor_dir(n));
+            if self.others_vendor_dir(id) {
+                return std::iter::once(own).chain(names).collect();
+            }
+            if own.eq_ignore_ascii_case(id) {
+                names.push(own);
+            }
+        }
         if names.iter().any(|n| n.eq_ignore_ascii_case(id)) {
             return std::iter::once(id.to_string()).chain(names).collect();
         }
@@ -17137,9 +18080,14 @@ impl Builder<'_> {
     /// shim and GRUB, in EFI/fedora, so no installer of its own makes that
     /// directory, and one by that name is a chosen one.  For `VitruvianOS`
     /// any but its own counts as one (`vitruvian_efi_dir`, `whose_dir`).
+    /// For MX and antiX beside another system EFI/debian does too
+    /// (`gazelle_efi_dir`).
     fn others_vendor_dir(&self, dir: &str) -> bool {
         if let Some(own) = self.vitruvian_efi_dir() {
             return !own.eq_ignore_ascii_case(dir);
+        }
+        if let Some(name) = self.gazelle().filter(|_| self.gazelle_efi_dir().is_some()) {
+            return not_gazelles(name, dir);
         }
         let parents: &[&str] = match self.layout.str_at(&["os", "id"]) {
             Some("biglinux") => &["arch", "manjaro"],
@@ -17153,9 +18101,14 @@ impl Builder<'_> {
 
     /// What the plan calls EFI/DIR, a directory for which `others_vendor_dir`
     /// holds.  Beside `VitruvianOS` one by no installer's name may be of its
-    /// user's making (EFI/vos), its GRUB V\OS's own.
+    /// user's making (EFI/vos), its GRUB V\OS's own.  Beside MX and antiX
+    /// EFI/debian may be theirs (`debian_dir_is_anothers`).
     fn whose_dir(&self, dir: &str) -> &'static str {
-        if self.is_vitruvian() && !installers_efi_dir(dir) {
+        let vos = self.is_vitruvian() && !installers_efi_dir(dir);
+        let may_be_gazelles = dir.eq_ignore_ascii_case("debian")
+            && self.gazelle().is_some()
+            && !self.debian_dir_is_anothers();
+        if vos || may_be_gazelles {
             "which may be another system's"
         } else {
             "another system's"
@@ -17260,7 +18213,9 @@ impl Builder<'_> {
             }
             note += &format!("to start it from EFI/{own}, make one (efibootmgr --create --loader){}", self.rescue_hint());
         }
-        if let (true, Some(Loader::Other(d, _))) = (reformat_grub, started.and_then(loader)) {
+        // (`gazelle_old_grub`'s WARNING says it otherwise.)
+        let warned = self.gazelle_old_grub(&owns, written).is_some();
+        if let (true, Some(Loader::Other(d, _))) = (reformat_grub && !warned, started.and_then(loader)) {
             note += &format!("; --reformat: EFI/{d}'s loader and menu were made for the old filesystem type, so if this system doesn't start from there, start EFI/{own}'s loader");
         }
 
@@ -17356,7 +18311,7 @@ impl Builder<'_> {
     }
 
     /// What becomes of the fallback loader, which load doesn't write, for the
-    /// notes on `VitruvianOS`, its directories OWNS.
+    /// notes on `VitruvianOS`, MX and antiX, their directories OWNS.
     fn fallback_kept(&self, owns: &[String]) -> String {
         let fb = self.boot_names().fallback;
         let there = self
@@ -17448,10 +18403,7 @@ impl Builder<'_> {
             return None;
         }
         let own = &owns[0];
-        let fix = match self.own_entry(own) {
-            Some((_, _, cmd)) => format!("make an entry for EFI/{own}'s loader, which goes first ({cmd})"),
-            None => own_first_fix(own),
-        } + &self.rescue_hint();
+        let fix = self.own_entry_fix(own);
         let reformat_grub = !self.opts.reformats.is_empty() && self.reformat_reaches_grub();
         let entries = self.layout_entries();
         let order = self.boot_order();
@@ -17533,12 +18485,28 @@ impl Builder<'_> {
             Some((by, Loader::Unknown)) => return Some(format!("the loader that started the source, {by}, {same}. Whose it is isn't known (this system's old GRUB, or another system's); to start this system from EFI/{own}, {fix}")),
             _ => {}
         }
+        Some(self.may_not_start(owns, &self.fallback_kept(owns)))
+    }
+
+    /// How to make a boot entry for EFI/OWN's loader after the restore.
+    fn own_entry_fix(&self, own: &str) -> String {
+        let fix = match self.own_entry(own) {
+            Some((_, _, cmd)) => format!("make an entry for EFI/{own}'s loader, which goes first ({cmd})"),
+            None => own_first_fix(own),
+        };
+        fix + &self.rescue_hint()
+    }
+
+    /// The WARNING where no entry that is made starts this system, its
+    /// directories OWNS, nor, by WHY, does the fallback.
+    fn may_not_start(&self, owns: &[String], why: &str) -> String {
+        let own = &owns[0];
         let none = if self.opts.no_nvram {
             "--no-nvram: no boot entry is made".to_string()
         } else {
             format!("no boot entry that starts EFI/{own}'s loader is made, the source's boot order having none")
         };
-        Some(format!("WARNING: this system may not start by itself on the restored machine: {none}, and {}. After the restore, {fix}", self.fallback_kept(owns)))
+        format!("WARNING: this system may not start by itself on the restored machine: {none}, and {why}. After the restore, {}", self.own_entry_fix(own))
     }
 
     /// Where the first boot entry in the source's `BootOrder` that starts
@@ -17608,7 +18576,14 @@ impl Builder<'_> {
         if self.opts.no_nvram {
             return Some(format!("--no-nvram: no boot entry is made. With the source's: {head}; load would make {what} first, the source's others after it in their order: {how}"));
         }
-        let note = format!("{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are");
+        let but = if other.eq_ignore_ascii_case("debian") && self.gazelle_stub_note(own).is_some() {
+            ", but for its grub.cfg"
+        } else {
+            ""
+        };
+        let note = format!(
+            "{head}, so {what} is made first, the source's others after it in their order, EFI/{other}'s files left as they are{but}"
+        );
         // DECISION(own-boot-entry-first): where the first boot entry would stop at another system's
         // GRUB prompt, this system's goes first. Alternative: keep the source's order.
         // User, 2026-12-15.
@@ -18207,15 +19182,25 @@ impl Builder<'_> {
     }
 
     /// With no boot entry (`entry_bootloader_id`), the directory the ESP
-    /// says (`esp_loader_dirs`): the one holding the shim or GRUB image; of
-    /// several, by the steps below, never another system's directory when
-    /// the source's is named (user, 2026-12-13).  Spelled as the ESP
-    /// spells it.
+    /// says: `VitruvianOS`'s own ahead of all, since its ID names a real
+    /// Debian's; `found_bootloader_id`'s, but MX's or antiX's own where that
+    /// is another system's (`gazelle_efi_dir`).
     fn esp_bootloader_id(&self) -> String {
-        // V\OS's own, ahead of all: its ID names a real Debian's.
         if let Some(own) = self.vitruvian_efi_dir() {
             return own;
         }
+        let found = self.found_bootloader_id();
+        match self.gazelle_efi_dir() {
+            Some(own) if self.others_vendor_dir(&found) => own,
+            _ => found,
+        }
+    }
+
+    /// The directory the ESP says (`esp_loader_dirs`): the one holding the
+    /// shim or GRUB image; of several, by the steps below, never another
+    /// system's directory when the source's is named (user, 2026-12-13).
+    /// Spelled as the ESP spells it.
+    fn found_bootloader_id(&self) -> String {
         let (found, fallback, _) = self.esp_loader_dirs();
         let Some((first_found, _)) = found.first() else {
             return "debian".into();

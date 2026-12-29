@@ -26,7 +26,9 @@
 #   BIN_DIR: restic-bko and rustic-bko for Linux (roundN/bin/linux)
 # Prints "PASS|FAIL|LIMIT need: detail", writes results.json beside the
 # logs (~/backotter-work/stictest1/uc24/logs/PREFIX-*), exits 0 if
-# nothing FAILs.  Takes a guest slot and a cmp-run.sh reservation itself.
+# nothing FAILs.  NEED_FILTER keeps the lines that match it, and every "FAIL
+# harness" line: a need that wasn't judged can't pass.  Takes a guest slot and
+# a cmp-run.sh reservation itself.
 # STC_SCRATCH_DIR (default /mnt/bko-ram) is where its scratch (QEMU's
 # --snapshot overlay, the scratch and work disks) goes; outside the RAM
 # disk (/bkoscratch, when the RAM disk is taken) it reserves no RAM disk.
@@ -83,9 +85,14 @@ for f in "$BIN/restic-bko" "$BIN/rustic-bko" "${BKO_TESTVM:-$WORK/testvm}/compar
     vm_put "$f" "/root/bk/$(basename "$f")" || { echo "FAIL harness: copying $f"; exit 2; }
 done
 T=3600 vm_ssh "bash /root/bk/inner.sh $GUEST" >"$LOGS/check.out" 2>&1
-echo "inner exit $?" >>"$LOGS/check.out"
+rc=$?
+echo "inner exit $rc" >>"$LOGS/check.out"
 T=300 vm_ssh "cat /root/bk/logs.tar" 2>"$LOGS/tar.err" | tar xf - -C "$LOGS" 2>>"$LOGS/tar.err"
 cp "$S/vm/serial.log" "$LOGS/serial.log" 2>/dev/null
+# No line yet, not even a FAIL harness: inner.sh never got to its judge (it died, or the
+# connection or its time went).  A FAIL, before the non-root run's line, which could PASS alone.
+grep -qE '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" ||
+    echo "FAIL harness: no result from the judge (inner exit $rc)" >>"$LOGS/check.out"
 # The non-root run, judged as run-all.sh judges nonroot-rt.sh's log.
 nr=$(python3 "${BKO_TESTVM:-$WORK/testvm}/compare/verdict.py" judge nonroot "$LOGS/nonroot.log" --full "$LOGS/nonroot.log" 2>&1)
 echo "$nr" >"$LOGS/nonroot.verdict"
@@ -101,7 +108,7 @@ if not rows: print("FAIL non-root backup and restore (uid 4321): no verdict: " +
 elif bad: print("FAIL non-root backup and restore (uid 4321): " + json.dumps(bad)[:900])
 else: print(f"PASS non-root backup and restore (uid 4321): {len(rows)} rows pass (verdict.py judge nonroot)")
 PY
-grep -E '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" | { [[ -n $FILTER ]] && grep -E -- "$FILTER" || cat; } | tee "$LOGS/lines.txt"
+grep -E '^(PASS|FAIL|LIMIT) ' "$LOGS/check.out" | { [[ -n $FILTER ]] && grep -E -e "$FILTER" -e '^FAIL harness: ' || cat; } | tee "$LOGS/lines.txt"
 python3 - "$LOGS" "$GUEST" "$BIN" >"$LOGS/results.json" <<'PY'
 import json, sys, os, re
 L = sys.argv[1]

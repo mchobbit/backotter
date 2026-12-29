@@ -102,7 +102,7 @@ pub struct Running {
     /// The command, as `command_of` names it; None: not known.
     pub command: Option<&'static str>,
     /// The log folder of the run it makes; None: it makes none (a dry
-    /// run, `check`, `prune`, `setup`, `stick`), or hasn't its folder yet.
+    /// run, `check`, `prune`, `setup`, `install`, `stick`), or hasn't its folder yet.
     pub run: Option<String>,
 }
 
@@ -123,6 +123,7 @@ fn command_of(line: &[u8]) -> Option<&'static str> {
         Command::Prune { dry_run: true } => Some("prune --dry-run"),
         Command::Prune { .. } => Some("prune"),
         Command::Setup { .. } => Some("setup"),
+        Command::Install { .. } => Some("install"),
         Command::Stick { .. } => Some("stick"),
         Command::StickRepair { .. } => Some("stick repair"),
         Command::Help
@@ -774,6 +775,7 @@ mod tests {
             ("bko-backup prune", Some("prune")),
             ("bko-backup prune --dry-run", Some("prune --dry-run")),
             ("bko-backup setup --answers /root/a.json", Some("setup")),
+            ("bko-backup install --switch", Some("install")),
             ("bko-backup stick --stick ab", Some("stick")),
             ("bko-backup stick repair", Some("stick repair")),
             ("flock /run/backotter/bko-backup.lock sleep 9", None),

@@ -4187,6 +4187,41 @@ fn what_backotter_does_not_restore_is_erased_only_on_a_yes() {
         assert!(!q.contains("anew") && !q.contains("recognise") && !q.contains("mount it"), "{q}");
         assert_eq!(t.app.accept_empty_gone, ["sda3"]);
     }
+    // Something was mounted by FUSE, on FreeBSD: the backup may have it.
+    let fuse = maybe.replace(r#""unmounted""#, r#""fuse""#);
+    let p = plan::problem(&crate::json::parse(&fuse).unwrap());
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+    assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+    ui.done();
+    let q = one_spaced(&ui.flat("Erase its only copy?", 0));
+    for s in ["something was mounted by FUSE, and the backup doesn't say from which device, so it isn't known whether the backup has its files.", "and this may be its only copy."] {
+        assert!(q.contains(s), "{s:?}: {q}");
+    }
+    assert!(!q.contains("nothing had it mounted"), "{q}");
+}
+
+/// The same of an ext4, an XFS or a btrfs, which bko-holt restores on Linux, and so
+/// doesn't call `left_empty`: on FreeBSD it makes none, so none is an earlier restore's.
+#[test]
+fn what_fuse_may_have_mounted_is_no_earlier_restores() {
+    for ty in ["ext4", "xfs", "btrfs"] {
+        let json = format!(r#"{{"code": "only_copy", "text": "x", "dev": "vtbd1p1", "target": "vtbd1", "type": "{ty}", "mount": "", "why": "fuse", "way": null, "undated": true}}"#);
+        let p = plan::problem(&crate::json::parse(&json).unwrap());
+        let mut t = disks_t("app-lovelace", false);
+        let mut ui = Shots::new(script(&[&[B(20), Reply::Yes]]));
+        assert!(t.app.review_problem(&mut ui, &p) == Go::Stay);
+        ui.done();
+        let q = one_spaced(&ui.flat(s::ONLY_COPY_PART_TITLE, 0));
+        for x in [
+            &format!("vtbd1p1 ({ty}) is on /dev/vtbd1 right now, and this may be its only copy: when the backup was made, something was mounted by FUSE"),
+            "the restore erases vtbd1p1 and leaves its place EMPTY.",
+            "say No and copy off what it holds, or back it up another way.",
+        ] {
+            assert!(q.contains(x), "{x:?}: {q}");
+        }
+        assert!(!q.contains("earlier restore") && !q.contains("anew") && !q.contains("mount it"), "{q}");
+    }
 }
 
 /// A btrfs's seed device (`only_copy` with `seed_of`, QA 66): the backup has
@@ -6495,6 +6530,31 @@ fn another_backup_than_the_disks_starts_again() {
     assert!(review.contains("No problems found."), "{review}");
     let stages: Vec<holt_args::Stage> = t.app.reviewed.iter().map(|l| l.stage.clone()).collect();
     assert_eq!(stages, [holt_args::Stage::Only("close".into()), holt_args::Stage::Only("partition".into()), holt_args::Stage::Through("close".into())]);
+}
+
+/// On FreeBSD an earlier restore's mounts, pool or GELI keep the disk open:
+/// bko-holt says so in words of its own (plan.rs `still_open`), with the code
+/// that Start again's `--only close` answers.
+#[test]
+fn start_again_closes_what_freebsd_still_has_open() {
+    for held in ["/dev/vdbp3 mounted at /mnt/bko-target", "pool zroot imported", "/dev/vdbp3.eli"] {
+        let mut t = disks_t("app-rec-debian13-again", false);
+        let said = format!("vda -> /dev/vdb: an earlier restore is still open there ({held}), so it can't be written: run the same with --only close --commit first, then run this again");
+        t.seen.borrow_mut().problems = Some(Box::leak(format!(r#"{{"code": "ours_busy", "text": "{said}", "disk": "vda", "target": "vdb"}}"#).into_boxed_str()));
+        let (once, new) = (b"for md1".to_vec(), b"a new one".to_vec());
+        let mut ui = Shots::new(script(&[
+            &to_disks(),
+            &[B(B_DONE), P, P, Secrets(vec![once]), P],
+            &[B(B_GO_ON), B(B_START_AGAIN), Secrets(vec![new.clone(), new])],
+            &[P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, Reply::Quit],
+        ]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let review = ui.flat("Ready to restore", 0);
+        assert!(review.contains("No problems found."), "{review}");
+        let stages: Vec<holt_args::Stage> = t.app.reviewed.iter().map(|l| l.stage.clone()).collect();
+        assert_eq!(stages, [holt_args::Stage::Only("close".into()), holt_args::Stage::Only("partition".into()), holt_args::Stage::Through("close".into())]);
+    }
 }
 
 /// stick-three's api document as a bko-holt that writes

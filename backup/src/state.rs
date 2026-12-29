@@ -17,7 +17,9 @@
 //! - `lvm-live`: the thin LVs a run stopped at their pool's ceiling, read
 //!   live by every run until setup (which removes it) (`LVM_LIVE`);
 //! - `damaged`, `read-all`, `read-packs`, `read-share` (run/owed.rs) and
-//!   `pruned` (run/forget.rs): Run steps 11, 13 and 14.
+//!   `pruned` (run/forget.rs): Run steps 11, 13 and 14;
+//! - `release-seen`: one line, the highest release number `verify-release`
+//!   has seen (release/mod.rs), there before setup too.
 //!
 //! These are the tool's own files: the directory and each file must be
 //! the tool's user's and closed to everyone else (0700, 0600); every write
@@ -65,6 +67,9 @@ pub const PRUNED: &str = "pruned";
 /// asking, under the same install ID; with `recovery_key` it knows that
 /// the words of one open it.  Removed once setup writes the state.
 pub const SETUP_MADE: &str = "setup-made";
+
+/// The highest number of a release whose signature was good.
+pub const RELEASE_SEEN: &str = "release-seen";
 
 pub const STICKS_FORMAT: &str = "bko-backup-sticks";
 

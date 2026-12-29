@@ -9,11 +9,13 @@ description = "Back up the running Linux system with rustic-bko, its disk layout
 license = "GPL-3.0-or-later"
 publish = false
 
-# bko-holt's library and nothing else (docs/design/bko-backup.md, decision
-# 2): it builds offline as bko-holt does.  rustic-bko runs beside it as a
-# child process, never linked (decision 3).
+# bko-holt's library, and one library of another's, a copy of which is here
+# (vendor/README.md; docs/design/bko-backup.md, decision 2, and D8 of
+# distribution.md): it builds offline as bko-holt does.  rustic-bko runs
+# beside it as a child process, never linked (decision 3).
 [dependencies]
 bko-holt = { path = "../holt" }
+minisign-verify = { path = "vendor/minisign-verify" }
 
 [lib]
 name = "bko_backup"

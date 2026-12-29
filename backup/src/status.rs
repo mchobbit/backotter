@@ -125,7 +125,10 @@ fn command_of(line: &[u8]) -> Option<&'static str> {
         Command::Setup { .. } => Some("setup"),
         Command::Stick { .. } => Some("stick"),
         Command::StickRepair { .. } => Some("stick repair"),
-        Command::Help | Command::Version { .. } | Command::Status { .. } => None,
+        Command::Help
+        | Command::Version { .. }
+        | Command::Status { .. }
+        | Command::VerifyRelease { .. } => None,
     }
 }
 

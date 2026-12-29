@@ -92,6 +92,7 @@ all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
 -	stick/backup-set.sh	none	what a whole backup-bin is, for the scripts that write, promote and pack it
 -	stick/bko-bin-install.sh	none	installs a round's archivers as bko-bin, which the bins digest covers
 -	stick/backup-tarball.sh	none	makes bko-backup's release tarballs and packages from backup-bin
+-	stick/release_manifest.py	none	writes the release manifest from finished files
 -	stick/backup-package.sh	none	makes bko-backup's .deb and .rpm, for backup-tarball.sh
 -	stick/backup-package-install.sh	none	the packages' script after an install
 -	stick/backup-package-remove.sh	none	the packages' script before a removal

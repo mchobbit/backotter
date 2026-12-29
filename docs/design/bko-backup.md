@@ -176,8 +176,10 @@ by name, rather than make a backup that would restore wrong.
    boot-menu.md gets a line saying so.
 2. **Its own crate on bko-holt's library.**  A crate `bko-backup` at the
    repository's top (`backup/`), depending on bko-holt by path
-   (`../holt`) and on nothing else; same edition, MSRV (1.95 since 2026-12-28) and lint
-   policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
+   (`../holt`) and, since DI3, on one library of another's,
+   `minisign-verify`, a copy of which is in `backup/vendor/`
+   (distribution.md, D8); on nothing else.  Same edition, MSRV (1.95 since
+   2026-12-28) and lint policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
    planning, recovery and JSON code (made `pub` where they aren't).
    Outside `holt/` so a bko-backup-only commit doesn't make HoltTest2's
    106 cells due (t2's `holt_code_paths`); the few bko-holt changes it
@@ -272,7 +274,9 @@ by name, rather than make a backup that would restore wrong.
     they hold only while a snapshot in the repository carries
     `bko-read-owed`, so a restored older state can't lose an owed read;
     the tag approved by the user 2026-12-16); and `read-share`, the share
-    of the old packs the next run reads (Run step 11).
+    of the old packs the next run reads (Run step 11); and
+    `release-seen`, the highest release number that `verify-release` has
+    seen, which may be there before setup (distribution.md, "Built (DI3)").
 
 ## CLI
 
@@ -284,6 +288,7 @@ bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
 bko-backup stick repair [--stick ID]
 bko-backup check [--full] [--repair]
 bko-backup prune [--dry-run]
+bko-backup verify-release [--older] [--list] MANIFEST [FILE...]
 bko-backup --version [--json]
 ```
 
@@ -339,6 +344,9 @@ bko-backup --version [--json]
   is dropped, so that a prune that can't pass (lost blobs, no room for
   the index) costs no backup (exit 1), and again after, the drive
   synced in between.  `--dry-run` says what would go.
+- `verify-release`: is this download a real BackOtter release, and not an
+  older one?  It needs no setup and no repository, and has exit statuses of
+  its own (distribution.md, "Built (DI3)").
 
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal

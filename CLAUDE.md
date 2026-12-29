@@ -18,6 +18,9 @@ docs/ottergrind1.md; a new controller machine: docs/ottergrind1-setup.md).
   claim. It commits only on its own branches, never on `main` or the forks'
   `backotter`. Heavy builds and tests there run in `bko.slice` (4 GB, 2 cores),
   since the machine also runs Plex and Samba.
+  It may log in to the six farm hosts (user, same day) for its own builds and
+  code tests: spread them with `testvm/pick-host --reserve`, start `holt-warm`
+  tags with `gmkthree-`, and keep to "Farm etiquette". No t2 runs from there.
 - Push when you think it's appropriate, without asking (user, 2026-12-25), in
   accordance with the best practices at
   https://gitmore.io/resources/checklists/git-workflow-standards-checklist

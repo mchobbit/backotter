@@ -625,12 +625,6 @@ As `root-meta`: a file's birth time is read on Linux alone (`rootmeta::born`), a
 
 - lib-bko_holt load::grubmeta::tests::born_is_the_files_birth_time
 
-## memfd: freebsd netbsd openbsd dragonfly illumos
-
-cryptsetup is given a private copy of a LUKS header in a memfd, which is Linux's (`lukscopy::anonymous`), so a damaged header is refused with another reason than the test has. Headers are kept by Linux's dump alone.
-
-- lib-bko_holt luksheader::tests::big_headers_are_streamed
-
 ## no-proc: freebsd openbsd
 
 The dump of MocaccinoOS (Linux alone) removes the directories of dumps that were killed, and tells those by /proc/PID (`boot::packages::luet_stale`). Without /proc it leaves them.

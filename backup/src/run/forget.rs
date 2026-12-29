@@ -67,6 +67,93 @@ use crate::state::{self, PRUNED};
 use bko_holt::json::Obj;
 use std::path::Path;
 
+/// A snapshot's day, week and month in its own offset, as rustic's
+/// `equal_day`, `equal_week` and `equal_month` compare them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Civil {
+    year: i64,
+    month: u32,
+    yday: u32,
+    iso_week: u32,
+    /// The year `iso_week` belongs to (2025-12-30 is in week 1 of 2026),
+    /// which rustic's `equal_week` leaves out; the slots here do as it
+    /// does.
+    iso_year: i64,
+}
+
+fn leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The year, the month and the day of the year (both from 1) of the day
+/// DAYS after 1970-01-01 (H. Hinnant's `civil_from_days`).
+fn year_month_yday(days: i64) -> (i64, u32, u32) {
+    // autorewritten
+    // Counted in years that start on 1 March, so a leap day is a year's
+    // last, and in eras of 400 years, after which the calendar repeats.
+    // 0000-03-01 is 719,468 days before 1970-01-01.
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let era_day = days.rem_euclid(146_097);
+    let era_year = (era_day - era_day / 1460 + era_day / 36_524 - era_day / 146_096) / 365;
+    let march_day = era_day - (365 * era_year + era_year / 4 - era_year / 100);
+    let march_month = (5 * march_day + 2) / 153;
+    let march_year = era * 400 + era_year;
+
+    // January and February end the year that began the March before.
+    let (year, month, yday) = if march_month < 10 {
+        let before_march = 59 + i64::from(leap(march_year));
+        (march_year, march_month + 3, before_march + march_day + 1)
+    } else {
+        (march_year + 1, march_month - 9, march_day - 305)
+    };
+    let small = |n: i64| u32::try_from(n).unwrap_or(1);
+    (year, small(month), small(yday))
+}
+
+/// The date of `LOCAL_SECS`, seconds since 1970 with the offset added.
+fn civil(local_secs: i64) -> Civil {
+    // autorewritten
+    let days = local_secs.div_euclid(86_400);
+    let (year, month, yday) = year_month_yday(days);
+    // An ISO week runs from Monday and belongs to the year its Thursday is
+    // in.  1970-01-01 was a Thursday, 3 days after a Monday.
+    let since_monday = (days + 3).rem_euclid(7);
+    let (iso_year, _, thursday) = year_month_yday(days - since_monday + 3);
+    Civil {
+        year,
+        month,
+        yday,
+        iso_week: (thursday - 1) / 7 + 1,
+        iso_year,
+    }
+}
+
+/// The offset east of UTC, in seconds, that S's time was written with
+/// (rustic-bko writes the system's); 0 for `Z`, and when it can't be read.
+fn offset_of(s: &Snapshot) -> i64 {
+    seconds_east(&s.time).unwrap_or(0)
+}
+
+/// The `+HH:MM` or `-HH:MM` that TIME ends with, in seconds.
+fn seconds_east(time: &str) -> Option<i64> {
+    // autorewritten
+    let offset = time.get(time.len().checked_sub(6)?..)?;
+    let sign = match offset.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let hours: i64 = offset.get(1..3)?.parse().ok()?;
+    let minutes: i64 = offset.get(4..6)?.parse().ok()?;
+    let sound = offset.as_bytes()[3] == b':' && hours < 24 && minutes < 60;
+    sound.then_some(sign * (hours * 3600 + minutes * 60))
+}
+
+fn civil_of(s: &Snapshot) -> Civil {
+    civil(s.utc.0 + offset_of(s))
+}
+
 /// Open question 14: an `inconsistent:WHAT` snapshot is forgotten once
 /// this old (seconds) ...
 pub const INCONSISTENT_AGE: i64 = 7 * 86_400;
@@ -108,102 +195,6 @@ pub struct Selection {
 /// run's own snapshot is `partial:N` and it is stamped at or after the
 /// group's newest complete checked one.
 pub const PARTIAL_RUN: &str = "this run partial";
-
-/// A snapshot's day, week and month in its own offset, as rustic's
-/// `equal_day`, `equal_week` and `equal_month` compare them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Civil {
-    year: i64,
-    month: u32,
-    yday: u32,
-    iso_week: u32,
-    /// The year `iso_week` belongs to (2025-12-30 is in week 1 of 2026),
-    /// which rustic's `equal_week` leaves out; the slots here do as it
-    /// does.
-    iso_year: i64,
-}
-
-/// Days since 1970-01-01 to (year, month, day) (H. Hinnant's
-/// `civil_from_days`).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (
-        y,
-        u32::try_from(m).unwrap_or(1),
-        u32::try_from(d).unwrap_or(1),
-    )
-}
-
-fn leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-/// ISO weeks in year Y: 53 when it starts on a Thursday, or on a Wednesday
-/// in a leap year.
-fn iso_weeks(y: i64) -> u32 {
-    let p = |y: i64| (y + y.div_euclid(4) - y.div_euclid(100) + y.div_euclid(400)).rem_euclid(7);
-    if p(y) == 4 || p(y - 1) == 3 { 53 } else { 52 }
-}
-
-/// The days of a common year before each month.
-const BEFORE: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-
-fn civil(local_secs: i64) -> Civil {
-    let days = local_secs.div_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let yday = BEFORE[(month - 1) as usize] + day + u32::from(month > 2 && leap(year));
-    // ISO weekday, 1 Monday .. 7 Sunday (1970-01-01 a Thursday).
-    let wd = u32::try_from((days + 3).rem_euclid(7) + 1).unwrap_or(1);
-    let w = (i64::from(yday) - i64::from(wd) + 10).div_euclid(7);
-    let (iso_year, iso_week) = if w < 1 {
-        (year - 1, iso_weeks(year - 1))
-    } else if w > i64::from(iso_weeks(year)) {
-        (year + 1, 1)
-    } else {
-        (year, u32::try_from(w).unwrap_or(1))
-    };
-    Civil {
-        year,
-        month,
-        yday,
-        iso_week,
-        iso_year,
-    }
-}
-
-/// The offset east of UTC, in seconds, that S's time was written with
-/// (rustic-bko writes the system's); 0 when it can't be read.
-fn offset_of(s: &Snapshot) -> i64 {
-    let t = s.time.as_bytes();
-    if t.last().is_some_and(|b| matches!(b, b'Z' | b'z')) {
-        return 0;
-    }
-    if t.len() < 6 || t[t.len() - 3] != b':' {
-        return 0;
-    }
-    let tail = &s.time[s.time.len() - 6..];
-    let sign = match tail.as_bytes()[0] {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return 0,
-    };
-    match (tail[1..3].parse::<i64>(), tail[4..6].parse::<i64>()) {
-        (Ok(h), Ok(m)) if h < 24 && m < 60 => sign * (h * 3600 + m * 60),
-        _ => 0,
-    }
-}
-
-fn civil_of(s: &Snapshot) -> Civil {
-    civil(s.utc.0 + offset_of(s))
-}
 
 fn newest_first(a: &Snapshot, b: &Snapshot) -> std::cmp::Ordering {
     (b.utc, &b.id).cmp(&(a.utc, &a.id))

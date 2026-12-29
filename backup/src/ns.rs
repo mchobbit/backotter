@@ -129,17 +129,6 @@ pub fn bind(from: &str, to: &Path) -> std::io::Result<()> {
     )
 }
 
-/// The text of P (a mount table, fstab) as bko-holt reads it (`Sys::read`):
-/// a byte that isn't UTF-8, which a mount point's name or a comment can
-/// hold, is U+FFFD (`tree::exact` tells a path with one).
-///
-/// # Errors
-///
-/// read(2)'s.
-pub fn read_lossy(p: impl AsRef<Path>) -> std::io::Result<String> {
-    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned())
-}
-
 #[cfg(target_os = "linux")]
 fn read(p: &str) -> Result<String, String> {
     read_lossy(p).map_err(|e| format!("{p}: {e}"))
@@ -176,6 +165,17 @@ fn mode_700(d: &Path) -> Result<(), String> {
     } else {
         Err(format!("{} isn't a directory of mode 0700", d.display()))
     }
+}
+
+/// The text of P (a mount table, fstab) as bko-holt reads it (`Sys::read`):
+/// a byte that isn't UTF-8, which a mount point's name or a comment can
+/// hold, is U+FFFD (`tree::exact` tells a path with one).
+///
+/// # Errors
+///
+/// read(2)'s.
+pub fn read_lossy(p: impl AsRef<Path>) -> std::io::Result<String> {
+    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// The `Threads:` count in STATUS (/proc/self/status).
@@ -295,6 +295,49 @@ pub(crate) mod sys {
         #[link_name = "umount2"]
         fn umount2_2(target: *const c_char, flags: c_int) -> c_int;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+    }
+
+    /// This thread (the process's only one) in a copy of its mount
+    /// namespace.
+    pub(crate) fn unshare_mounts() -> Result<(), Error> {
+        if unshare(CLONE_NEWNS) == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn mount(
+        source: Option<&str>,
+        target: &str,
+        fstype: Option<&str>,
+        flags: c_ulong,
+        data: Option<&str>,
+    ) -> Result<(), Error> {
+        let c = |s: Option<&str>| s.map(CString::new).transpose().map_err(Error::other);
+        let (src, dst, ty, opts) = (c(source)?, c(Some(target))?, c(fstype)?, c(data)?);
+        let ptr = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        // SAFETY: each pointer is null, which mount(2) takes for a source,
+        // type or data it doesn't need, or a NUL-terminated string that
+        // lives to the end of this function.
+        let rc = unsafe { mount_2(ptr(&src), ptr(&dst), ptr(&ty), flags, ptr(&opts).cast()) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    }
+
+    pub(crate) fn umount2(target: &str, flags: c_int) -> Result<(), Error> {
+        let t = CString::new(target).map_err(Error::other)?;
+        // SAFETY: a NUL-terminated string that lives to the end of this
+        // function.
+        let rc = unsafe { umount2_2(t.as_ptr(), flags) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
     }
 
     /// `BTRFS_IOC_SNAP_DESTROY`: `_IOW(0x94, 15, struct btrfs_ioctl_vol_args)`,
@@ -465,49 +508,6 @@ pub(crate) mod sys {
         flags |= BTRFS_SUBVOL_RDONLY;
         // SAFETY: as above.
         let rc = unsafe { ioctl(fd, BTRFS_IOC_SUBVOL_SETFLAGS, std::ptr::from_ref(&flags)) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::last_os_error())
-        }
-    }
-
-    /// This thread (the process's only one) in a copy of its mount
-    /// namespace.
-    pub(crate) fn unshare_mounts() -> Result<(), Error> {
-        if unshare(CLONE_NEWNS) == 0 {
-            Ok(())
-        } else {
-            Err(Error::last_os_error())
-        }
-    }
-
-    pub(crate) fn mount(
-        source: Option<&str>,
-        target: &str,
-        fstype: Option<&str>,
-        flags: c_ulong,
-        data: Option<&str>,
-    ) -> Result<(), Error> {
-        let c = |s: Option<&str>| s.map(CString::new).transpose().map_err(Error::other);
-        let (src, dst, ty, opts) = (c(source)?, c(Some(target))?, c(fstype)?, c(data)?);
-        let ptr = |s: &Option<CString>| s.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
-        // SAFETY: each pointer is null, which mount(2) takes for a source,
-        // type or data it doesn't need, or a NUL-terminated string that
-        // lives to the end of this function.
-        let rc = unsafe { mount_2(ptr(&src), ptr(&dst), ptr(&ty), flags, ptr(&opts).cast()) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::last_os_error())
-        }
-    }
-
-    pub(crate) fn umount2(target: &str, flags: c_int) -> Result<(), Error> {
-        let t = CString::new(target).map_err(Error::other)?;
-        // SAFETY: a NUL-terminated string that lives to the end of this
-        // function.
-        let rc = unsafe { umount2_2(t.as_ptr(), flags) };
         if rc == 0 {
             Ok(())
         } else {

@@ -124,58 +124,68 @@ pub(crate) enum Stop {
 /// with another sector size could keep them in its metadata.
 const SURE_FROM: u64 = 64 * 1024;
 
-/// One bit for each 4 KiB block of the disk seen so far.
+/// One bit for each 4 KiB block of the disk seen so far, in chunks of 1 GiB.
 #[derive(Default)]
 struct Seen(HashMap<u64, Box<[u64]>>);
 
 impl Seen {
-    /// A chunk is 1 GiB.
+    /// A chunk's words, and its blocks.
     const WORDS: usize = 4096;
     const BLOCKS: u64 = 64 * Self::WORDS as u64;
 
     /// Marks those of the COUNT blocks from block FIRST that BEFORE hasn't; how many
     /// these are.
     fn mark(&mut self, first: u64, count: u64, before: &Seen) -> u64 {
-        let (mut at, end) = (first, first.saturating_add(count));
+        // autorewritten
+        let end = first.saturating_add(count);
         let mut new = 0;
+        let mut at = first;
         while at < end {
-            let old = before.0.get(&(at / Self::BLOCKS));
-            let stop = end.min((at / Self::BLOCKS + 1) * Self::BLOCKS);
-            while at < stop {
-                let bit = at % 64;
-                let n = (64 - bit).min(stop - at);
-                let mask = (u64::MAX >> (64 - n)) << bit;
-                let i = usize::try_from(at % Self::BLOCKS / 64).unwrap_or(0);
-                let mask = mask & !old.map_or(0, |o| o[i]);
-                if mask != 0 {
-                    new += u64::from(mask.count_ones());
-                    let chunk = self.0.entry(at / Self::BLOCKS);
+            let chunk = at / Self::BLOCKS;
+            let start = chunk * Self::BLOCKS;
+            let stop = end.min(start + Self::BLOCKS);
+            let old = before.0.get(&chunk);
+            for (word, bits) in Self::words(at - start, stop - start) {
+                let new_bits = bits & !old.map_or(0, |old| old[word]);
+                if new_bits != 0 {
                     let empty = || vec![0; Self::WORDS].into_boxed_slice();
-                    chunk.or_insert_with(empty)[i] |= mask;
+                    self.0.entry(chunk).or_insert_with(empty)[word] |= new_bits;
+                    new += u64::from(new_bits.count_ones());
                 }
-                at += n;
             }
+            at = stop;
         }
         new
     }
 
+    /// Each word of a chunk that has blocks of FROM..TO, with their bits in it.
+    fn words(from: u64, to: u64) -> impl Iterator<Item = (usize, u64)> {
+        (from / 64..to.div_ceil(64)).map(move |word| {
+            let start = word * 64;
+            let from_on = u64::MAX << from.saturating_sub(start);
+            let up_to = u64::MAX >> (start + 64).saturating_sub(to);
+            (usize::try_from(word).unwrap_or(0), from_on & up_to)
+        })
+    }
+
     /// Has all of O too.
     fn take(&mut self, o: Seen) {
-        for (at, words) in o.0 {
-            match self.0.entry(at) {
-                Entry::Vacant(e) => {
-                    e.insert(words);
+        // autorewritten
+        for (chunk, words) in o.0 {
+            match self.0.entry(chunk) {
+                Entry::Vacant(free) => {
+                    free.insert(words);
                 }
-                Entry::Occupied(mut e) => {
-                    e.get_mut()
-                        .iter_mut()
-                        .zip(&words)
-                        .for_each(|(a, b)| *a |= b);
+                Entry::Occupied(mut ours) => {
+                    for (our, word) in ours.get_mut().iter_mut().zip(words) {
+                        *our |= word;
+                    }
                 }
             }
         }
     }
 
+    /// The memory it takes, with some for the map's own of each chunk.
     fn bytes(&self) -> u64 {
         self.0.len() as u64 * (Self::WORDS as u64 * 8 + 64)
     }

@@ -32,8 +32,10 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 WT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 SCRIPT = os.path.join(WT, "stick", "backotter-get.sh")
-PATHS = os.environ.get("PATH", "") + ":/usr/sbin:/sbin"
-SHELLS = [n for n in ("dash", "bash", "busybox") if shutil.which(n)]
+# The system's own programs come first: a stand-in earlier on the caller's PATH (Claude Code puts a script named rm there)
+# needs what the small world doesn't have.
+PATHS = os.pathsep.join(["/usr/bin", "/bin", "/usr/sbin", "/sbin", *filter(None, [os.environ.get("PATH")])])
+SHELLS = [n for n in ("dash", "bash", "busybox") if shutil.which(n, path=PATHS)]
 JOBS = int(os.environ.get("GET_TEST_JOBS") or os.cpu_count() or 2)
 
 P, T = "/usr/libexec/backotter", "/usr/local/lib/backotter"
@@ -66,7 +68,7 @@ _spec.loader.exec_module(server)
 
 def shell_argv(shell, path=None):
     """The words that start SHELL (bash under the name sh)."""
-    return [path or shutil.which(shell)], {"dash": ["dash"], "bash": ["sh"], "busybox": ["busybox", "sh"]}[shell]
+    return [path or shutil.which(shell, path=PATHS)], {"dash": ["dash"], "bash": ["sh"], "busybox": ["busybox", "sh"]}[shell]
 
 
 def with_lines(lines):
@@ -579,11 +581,13 @@ def namespaces():
 
 
 LINUX = namespaces()
-TMP = None
+TMP = UMASK = None
 
 
 def setUpModule():
-    global TMP
+    global TMP, UMASK
+    # Many systems give a user 002; then the group could change every folder of the world, which the script rightly refuses.
+    UMASK = os.umask(0o022)
     TMP = tempfile.mkdtemp(prefix="di4-get-")
     if LINUX:
         folder = os.path.join(TMP, "site")
@@ -596,6 +600,7 @@ def setUpModule():
 
 
 def tearDownModule():
+    os.umask(UMASK)
     shutil.rmtree(TMP, ignore_errors=True)
 
 

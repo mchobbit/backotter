@@ -184,15 +184,6 @@ fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>, slow: bool) -> (Obj
     (props, gone != Some(true))
 }
 
-/// What dump read of a btrfs through a mount of its own: its fsid, the
-/// kernel name of the device it mounted, and the value.
-#[derive(Debug, Clone)]
-pub(crate) struct Record {
-    pub uuid: String,
-    pub dev: String,
-    pub value: Value,
-}
-
 /// A seed device (`btrfstune -S 1`) that another btrfs is built on.
 pub(super) struct Seed {
     /// The btrfs it is of, which is another one.
@@ -371,20 +362,43 @@ fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
         .collect()
 }
 
-/// storage.btrfs.  One entry per filesystem: per fsid, but for single-device
-/// filesystems that share one (`SteamOS`'s two rootfs from one image, a
-/// cloned partition: `alone`), each its own entry, a mounted one first.
-/// A thin pool's own devices are none of a btrfs's (`thin_pool_own`).
-/// KNOWN: allocation profiles read earlier while
-/// a mount of dump's own was there (`ABRoot`'s future root,
+/// What dump read of a btrfs through a mount of its own: its fsid, the
+/// kernel name of the device it mounted, and the value.
+#[derive(Debug, Clone)]
+pub(crate) struct Record {
+    pub uuid: String,
+    pub dev: String,
+    pub value: Value,
+}
+
+/// A btrfs that gets an entry of its own in storage.btrfs.
+struct Entry<'a> {
+    uuid: String,
+    devs: Vec<&'a Dev>,
+    /// Whether another entry has the UUID too.
+    twin: bool,
+}
+
+impl Entry<'_> {
+    /// Its record in LIST: of two with one fsid, a record is the one's whose
+    /// device it was read from.
+    fn record(&self, list: &[Record]) -> Option<Value> {
+        let has = |name: &str| self.devs.iter().any(|d| d.b.name == name);
+        list.iter()
+            .find(|r| r.uuid == self.uuid && (!self.twin || has(&r.dev)))
+            .map(|r| r.value.clone())
+    }
+}
+
+/// storage.btrfs, an entry for each of `entries`.  KNOWN: allocation profiles
+/// read earlier while a mount of dump's own was there (`ABRoot`'s future root,
 /// `crate::abroot::Dump::btrfs_profiles`; `SteamOS`'s other slot,
 /// `crate::steamos::Dump::btrfs_profiles`), for a filesystem sysfs no longer
 /// shows; `KNOWN_TOP`: its `top_level` read the same way (`SteamOS`'s other
 /// rootfs, `crate::steamos::Dump::btrfs_top_levels`), for a filesystem no
-/// mount reaches now.  Of two entries with one fsid, a record is the one's
-/// whose device it was read from.  BUILT: those built on seeds
-/// (`built_on_seeds`).  SIZES: with how much each subvolume holds, for a dump
-/// that a restore reads (`sizes_json`).
+/// mount reaches now.  BUILT: those built on seeds (`built_on_seeds`).
+/// SIZES: with how much each subvolume holds, for a dump that a restore reads
+/// (`sizes_json`).
 pub(super) fn btrfs_json(
     sys: &Sys,
     ctx: &Ctx<'_>,
@@ -393,254 +407,310 @@ pub(super) fn btrfs_json(
     known_top: &[Record],
     sizes: bool,
 ) -> Value {
-    let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
+    // autorewritten
+    let json = |e: &Entry<'_>| {
+        let seeds = built.get(&e.uuid).map(Vec::as_slice);
+        entry_json(sys, ctx, e, seeds, known, known_top, sizes)
+    };
+    let entries = entries(sys, ctx);
+    Value::Arr(entries.iter().map(json).collect())
+}
+
+/// One entry per filesystem: per fsid, but for single-device filesystems
+/// that share one (`SteamOS`'s two rootfs from one image, a cloned
+/// partition: `alone`), each its own entry, a mounted one first, and for
+/// copies of a btrfs's devices (`copies_apart`).  A thin pool's own devices
+/// are none of a btrfs's (`thin_pool_own`).
+fn entries<'a>(sys: &Sys, ctx: &Ctx<'a>) -> Vec<Entry<'a>> {
+    // autorewritten
+    let mut by_uuid: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     for d in ctx.devs {
         if d.fs_type().as_deref() == Some("btrfs") && !thin_pool_own(ctx, d) {
-            if let Some(u) = d.fs_uuid() {
-                fss.entry(u).or_default().push(d);
+            if let Some(uuid) = d.fs_uuid() {
+                by_uuid.entry(uuid).or_default().push(d);
             }
         }
     }
-    // (uuid, its devices, whether another entry has the uuid too)
-    let mut entries: Vec<(String, Vec<&Dev>, bool)> = Vec::new();
-    for (uuid, mut devs) in fss {
+    let mut entries = Vec::new();
+    for (uuid, mut devs) in by_uuid {
+        let entry = |devs, twin| Entry {
+            uuid: uuid.clone(),
+            devs,
+            twin,
+        };
         if devs.len() > 1 && devs.iter().all(|d| alone(ctx, d)) {
             devs.sort_by_key(|d| mounts_of(sys, ctx, &[d]).is_empty());
-            entries.extend(devs.into_iter().map(|d| (uuid.clone(), vec![d], true)));
+            entries.extend(devs.into_iter().map(|d| entry(vec![d], true)));
         } else if let Some((members, copies)) = copies_apart(sys, ctx, &uuid, &devs) {
-            entries.push((uuid.clone(), members, true));
-            entries.extend(copies.into_iter().map(|d| (uuid.clone(), vec![d], true)));
+            entries.push(entry(members, true));
+            entries.extend(copies.into_iter().map(|d| entry(vec![d], true)));
         } else {
-            entries.push((uuid, devs, false));
+            entries.push(entry(devs, false));
         }
     }
-    let mut out = Vec::new();
-    for (uuid, devs, twin) in entries {
-        let sysfs = format!("/sys/fs/btrfs/{uuid}");
-        let record = |list: &[Record]| {
-            list.iter()
-                .find(|r| r.uuid == uuid && (!twin || devs.iter().any(|d| d.b.name == r.dev)))
-                .map(|r| r.value.clone())
-        };
-        let all = mounts_of(sys, ctx, &devs);
-        // Of two with one fsid, the kernel gives the name to one (the other
-        // gets a temporary one while mounted): sysfs's UUID is this one's
-        // only if it lists the device.
-        let ours = !twin
-            || devs
-                .iter()
-                .any(|d| sys.exists(&format!("{sysfs}/devices/{}", d.b.name)));
-        let alloc = ours.then(|| btrfs_allocation(sys, &uuid)).flatten();
-        let alloc = alloc.or_else(|| record(known));
-        // The mounts of a subvolume's own root: not binds of a directory in
-        // one (ostree's /etc, its FSROOT /root/ostree/deploy/.../etc, carries
-        // the same subvol=/root as /sysroot, and may come first).
-        let mut mounts: Vec<&Mount> = all
-            .iter()
-            .copied()
-            .filter(|m| m.is_subvolume_root())
-            .collect();
-        if mounts.is_empty() {
-            mounts = all.clone();
+    entries
+}
+
+/// ENTRY's JSON; SEEDS are those it is built on, the rest is `btrfs_json`'s.
+fn entry_json(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    entry: &Entry<'_>,
+    seeds: Option<&[Seed]>,
+    known: &[Record],
+    known_top: &[Record],
+    sizes: bool,
+) -> Value {
+    // autorewritten
+    let Entry { uuid, devs, twin } = entry;
+    let sysfs = format!("/sys/fs/btrfs/{uuid}");
+    let all = mounts_of(sys, ctx, devs);
+    // Of two with one fsid, the kernel gives the name to one (the other
+    // gets a temporary one while mounted): sysfs's UUID is this one's
+    // only if it lists the device.
+    let is_listed = |d: &&Dev| sys.exists(&format!("{sysfs}/devices/{}", d.b.name));
+    let ours = !twin || devs.iter().any(is_listed);
+    let allocation = ours.then(|| btrfs_allocation(sys, uuid)).flatten();
+    let allocation = allocation.or_else(|| entry.record(known));
+    let features = (ours && sys.is_dir(&sysfs)).then(|| sys.list(&format!("{sysfs}/features")));
+    // Quotas: sysfs has a qgroups directory while they're enabled.
+    let has_quotas = || sys.is_dir(&format!("{sysfs}/qgroups"));
+
+    // The mounts of a subvolume's own root: not binds of a directory in
+    // one (ostree's /etc, its FSROOT /root/ostree/deploy/.../etc, carries
+    // the same subvol=/root as /sysroot, and may come first).
+    let roots = all.iter().copied().filter(|m| m.is_subvolume_root());
+    let roots: Vec<&Mount> = roots.collect();
+    let mounts = if roots.is_empty() { &all } else { &roots };
+    let (asked, hung) = mount_to_ask(sys, ctx, mounts, &all);
+    // (Nor is a property read through one that gave no answer.)
+    let mut reach = mounts.clone();
+    reach.retain(|m| !hung.contains(&m.target.as_str()));
+
+    // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
+    // as read earlier through a mount of dump's own.
+    let mut top_level = match uncovered_path(ctx.mounts, &reach, "") {
+        Some(path) => top_level_json(sys, &path, features.as_deref()),
+        None => entry.record(known_top).unwrap_or(Value::Null),
+    };
+    let mut subvolumes = Value::Null;
+    let mut default = Value::Null;
+    let mut qgroups = Value::Null;
+    if let Some(m) = asked {
+        subvolumes = subvolumes_json(sys, ctx, uuid, &m.target, &reach);
+        default = default_json(sys, uuid, &m.target);
+        if subvolumes.is_null() {
+            warn_unlisted(sys, uuid, &m.target, &default);
         }
-        let mut subvols = Value::Null;
-        let mut default = Value::Null;
-        let mut qgroups = Value::Null;
-        let features: Option<Vec<String>> =
-            (ours && sys.is_dir(&sysfs)).then(|| sys.list(&format!("{sysfs}/features")));
-        // Asked at a mount that is what's there: where another covers it
-        // (`crate::mounts::hidden`), that one's filesystem would answer.
-        // Any directory of this one will do, a file bound somewhere won't.
-        // A covered place isn't even looked at, and any other within the
-        // time limit: a dead network mount there, or above it, would hang.
-        // One that gives no answer is never asked, by no fallback either:
-        // btrfs would hang there too.
-        let seen = |m: &&&Mount| !crate::mounts::hidden(ctx.mounts, m);
-        let mut hung: Vec<&str> = Vec::new();
-        let mut at = None;
-        for m in mounts.iter().chain(&all).filter(seen) {
-            if hung.contains(&m.target.as_str()) {
-                continue;
-            }
-            match sys.look_within(&m.target, None, Path::is_dir) {
-                Some(true) => {
-                    at = Some(m);
-                    break;
-                }
-                Some(false) => {}
-                None => hung.push(&m.target),
-            }
+        if ours && has_quotas() {
+            qgroups = qgroups_json(sys, uuid, &m.target);
         }
-        let answered = |m: &&&Mount| !hung.contains(&m.target.as_str());
-        let at = at.or_else(|| mounts.first().filter(seen).filter(answered));
-        // (Nor is a property read through it.)
-        let reach: Vec<&Mount> = mounts.iter().copied().filter(|m| answered(&m)).collect();
-        // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
-        // as read earlier through a mount of dump's own.
-        let mut top_level = uncovered_path(ctx.mounts, &reach, "").map_or_else(
-            || record(known_top).unwrap_or(Value::Null),
-            |p| top_level_json(sys, &p, features.as_deref()),
-        );
-        if let Some(m) = at {
-            if let Ok(out) = sys.run_slow(
-                "btrfs",
-                &["subvolume", "list", "-a", "-p", "-u", "-q", &m.target],
-            ) {
-                // The read-only subvolumes' IDs; None when the list failed.
-                let ro: Option<std::collections::HashSet<u64>> = sys
-                    .run_slow("btrfs", &["subvolume", "list", "-a", "-r", &m.target])
-                    .ok()
-                    .map(|o| {
-                        o.lines()
-                            .filter_map(parse_btrfs_subvol_line)
-                            .filter_map(|v| v.get("id").and_then(Value::as_u64))
-                            .collect()
-                    });
-                let (mut ro_unread, mut compression_unread) = (Vec::new(), Vec::new());
-                let list = out
-                    .lines()
-                    .filter_map(parse_btrfs_subvol_line)
-                    .map(|mut v| {
-                        let id = v.get("id").and_then(Value::as_u64).unwrap_or(0);
-                        let is_ro = ro.as_ref().map(|r| r.contains(&id));
-                        let path = v.get("path").and_then(Value::as_str).map(str::to_string);
-                        let (props, unread) = path
-                            .as_deref()
-                            .and_then(|p| uncovered_path(ctx.mounts, &reach, p))
-                            .map(|p| btrfs_properties(sys, &p, is_ro, false))
-                            .map_or((Value::Null, false), |(p, u)| (p.build(), u));
-                        // Without the list, its own property says it.
-                        let is_ro = is_ro.or_else(|| ro_property(&props));
-                        let name = || path.clone().unwrap_or_else(|| format!("ID {id}"));
-                        if is_ro.is_none() {
-                            ro_unread.push(name());
-                        }
-                        if unread {
-                            compression_unread.push(name());
-                        }
-                        if let Value::Obj(o) = &mut v {
-                            o.push(("readonly".into(), is_ro.map_or(Value::Null, Value::Bool)));
-                            o.push(("properties".into(), props));
-                            if unread {
-                                o.push((COMPRESSION_UNREAD.into(), Value::Bool(true)));
-                            }
-                        }
-                        v
-                    })
-                    .collect();
-                subvols = Value::Arr(list);
-                if !ro_unread.is_empty() {
-                    sys.warn(format!("btrfs {uuid}: `btrfs subvolume list -r` and `btrfs property get` failed: whether {} is read-only isn't recorded", some_of(&ro_unread)));
-                }
-                if !compression_unread.is_empty() {
-                    sys.warn(format!("btrfs {uuid}: `btrfs property get` failed: the compression property of {} isn't recorded", some_of(&compression_unread)));
-                }
-            }
-            match sys.run_slow("btrfs", &["subvolume", "get-default", &m.target]) {
-                Ok(out) => {
-                    default =
-                        parse_btrfs_subvol_line(out.trim()).unwrap_or(Value::from(out.trim()));
-                }
-                Err(why) => sys.warn(format!("btrfs {uuid}: `btrfs subvolume get-default {}` {why}: its default subvolume isn't recorded", m.target)),
-            }
-            if subvols.is_null() {
-                // Without its list, load can't make its subvolumes: say so
-                // (NixOS's btrfs is in /run/current-system/sw/bin, Guix's in
-                // /run/current-system/profile/sbin).  It makes those the
-                // mounts name, but refuses a default that isn't in the list.
-                let text = format!(
-                    "btrfs {uuid}: `btrfs subvolume list {}` failed or btrfs isn't installed: its subvolumes aren't listed",
-                    m.target
-                );
-                match default.get("id").and_then(Value::as_u64) {
-                    Some(id) if id != 5 => sys.warn_refused(format!("{text}, its default (ID {id}) among them: bko-holt load refuses this layout; dump and back up again once that command works"), None),
-                    _ => sys.warn(text),
-                }
-            }
-            // Quotas: sysfs has a qgroups directory while they're enabled.
-            if ours && sys.is_dir(&format!("{sysfs}/qgroups")) {
-                qgroups = match sys.run_slow(
-                    "btrfs",
-                    &["qgroup", "show", "-p", "-r", "-e", "--raw", &m.target],
-                ) {
-                    Ok(out) => Value::Arr(parse_btrfs_qgroups(&out)),
-                    Err(why) => {
-                        sys.warn(format!("btrfs {uuid}: `btrfs qgroup show {}` {why}: its quota groups and limits aren't recorded, and a restore turns quotas on without them", m.target));
-                        Obj::new().set("error", "btrfs qgroup show failed").build()
-                    }
-                };
-            }
-            // A top level that is mounted, but not seen (one whose mount only
-            // gives no answer isn't hidden).
-            let hidden = uncovered_path(ctx.mounts, &mounts, "").is_none() && sys.privileged;
-            if let (true, Some(at)) = (hidden, btrfs_reachable_path(&all, "")) {
-                let features = features.as_deref();
-                let read = hidden_top_level(sys, &uuid, &devs[0].b.name, &at, &subvols, features);
+        // A top level that is mounted, but not seen (one whose mount only
+        // gives no answer isn't hidden).
+        if uncovered_path(ctx.mounts, mounts, "").is_none() && sys.privileged {
+            if let Some(hidden) = btrfs_reachable_path(&all, "") {
+                let (dev, features) = (&devs[0].b.name, features.as_deref());
+                let read = hidden_top_level(sys, uuid, dev, &hidden, &subvolumes, features);
                 top_level = read.unwrap_or(top_level);
             }
-        } else if let Some(m) = mounts.first() {
-            let mut lost = "its subvolumes and its default subvolume";
-            if ours && sys.is_dir(&format!("{sysfs}/qgroups")) {
-                lost = "its subvolumes, its default subvolume, its quota groups and limits";
-                qgroups = Obj::new().set("error", "no mount reaches it").build();
+        }
+    } else if let Some(m) = mounts.first() {
+        let mut lost = "its subvolumes and its default subvolume";
+        if ours && has_quotas() {
+            lost = "its subvolumes, its default subvolume, its quota groups and limits";
+            qgroups = Obj::new().set("error", "no mount reaches it").build();
+        }
+        match hung.first() {
+            Some(h) => sys.warn(format!("btrfs {uuid}: no answer at {h} within the time limit (a hung NFS or FUSE mount above it?): {lost} aren't recorded; dump again once it answers")),
+            None => sys.warn(format!("btrfs {uuid}: another mount covers it at {}: {lost} aren't recorded; unmount what covers it and dump again", m.target)),
+        }
+    }
+    let mut space = None;
+    if let Some(m) = asked.filter(|_| sizes) {
+        space = sizes_json(sys, ctx, uuid, m, &reach, &mut subvolumes);
+        if let Some(space) = &mut space {
+            let metadata = metadata_bytes(sys, &sysfs);
+            space.put_some("metadata_bytes", metadata.filter(|_| ours));
+        }
+    }
+    let quota_enabled = (ours && sys.is_dir(&sysfs)).then(has_quotas);
+
+    let names: Vec<&str> = devs.iter().map(|d| d.b.name.as_str()).collect();
+    Obj::new()
+        .set("uuid", uuid.as_str())
+        .set("label", devs.first().and_then(|d| d.fs_label()))
+        .set("devices", names)
+        .set_some("seeds", seeds.map(seeds_json))
+        .set("mounted", !all.is_empty())
+        .set("features", features)
+        .set("allocation_profiles", allocation)
+        .set("mounted_subvolumes", mounted_json(mounts))
+        .set("subvolumes", subvolumes)
+        .set("default_subvolume", default)
+        .set("top_level", top_level)
+        .set("quota_enabled", quota_enabled)
+        .set("qgroups", qgroups)
+        .set_some("space", space)
+        .build()
+}
+
+/// The mount to ask a btrfs's commands at, one of MOUNTS or else of ALL, and
+/// the mount points that gave no answer.  One that is what's there: where
+/// another covers it (`crate::mounts::hidden`), that one's filesystem would
+/// answer.  Any directory of this one will do, a file bound somewhere won't.
+/// A covered place isn't even looked at, and any other within the time limit:
+/// a dead network mount there, or above it, would hang.  One that gives no
+/// answer is never asked, by no fallback either: btrfs would hang there too.
+fn mount_to_ask<'a>(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    mounts: &[&'a Mount],
+    all: &[&'a Mount],
+) -> (Option<&'a Mount>, Vec<&'a str>) {
+    // autorewritten
+    let is_hidden = |m: &Mount| crate::mounts::hidden(ctx.mounts, m);
+    let mut hung = Vec::new();
+    for &m in mounts.iter().chain(all) {
+        let at = m.target.as_str();
+        if is_hidden(m) || hung.contains(&at) {
+            continue;
+        }
+        match sys.look_within(at, None, Path::is_dir) {
+            Some(true) => return (Some(m), hung),
+            Some(false) => {}
+            None => hung.push(at),
+        }
+    }
+    // None is a directory: the first all the same, where it can be asked.
+    let first = mounts.first().copied();
+    let first = first.filter(|m| !is_hidden(m) && !hung.contains(&m.target.as_str()));
+    (first, hung)
+}
+
+/// The subvolumes of the btrfs UUID, as listed at the mount point AT, each
+/// with whether it is read-only and its properties, read where a mount of
+/// REACH shows it.  Null when the list failed.
+fn subvolumes_json(sys: &Sys, ctx: &Ctx<'_>, uuid: &str, at: &str, reach: &[&Mount]) -> Value {
+    // autorewritten
+    let list = ["subvolume", "list", "-a", "-p", "-u", "-q", at];
+    let Ok(out) = sys.run_slow("btrfs", &list) else {
+        return Value::Null;
+    };
+    let id_of = |subvolume: &Value| subvolume.get_u64("id");
+    // The read-only ones' IDs; None when that list failed.
+    let readonly = sys.run_slow("btrfs", &["subvolume", "list", "-a", "-r", at]);
+    let readonly = readonly.ok().map(|out| {
+        let listed = out.lines().filter_map(parse_btrfs_subvol_line);
+        listed
+            .filter_map(|s| id_of(&s))
+            .collect::<std::collections::HashSet<u64>>()
+    });
+
+    let mut subvolumes = Vec::new();
+    let (mut ro_unread, mut compression_unread) = (Vec::new(), Vec::new());
+    for mut subvolume in out.lines().filter_map(parse_btrfs_subvol_line) {
+        let id = id_of(&subvolume).unwrap_or(0);
+        let path = subvolume.get_str("path").map(str::to_string);
+        let ro = readonly.as_ref().map(|ids| ids.contains(&id));
+        let shown = path.as_deref();
+        let shown = shown.and_then(|p| uncovered_path(ctx.mounts, reach, p));
+        let (properties, unread) = match shown {
+            Some(shown) => {
+                let (properties, unread) = btrfs_properties(sys, &shown, ro, false);
+                (properties.build(), unread)
             }
-            match hung.first() {
-                Some(h) => sys.warn(format!("btrfs {uuid}: no answer at {h} within the time limit (a hung NFS or FUSE mount above it?): {lost} aren't recorded; dump again once it answers")),
-                None => sys.warn(format!("btrfs {uuid}: another mount covers it at {}: {lost} aren't recorded; unmount what covers it and dump again", m.target)),
+            None => (Value::Null, false),
+        };
+        // Without the list, its own property says it.
+        let ro = ro.or_else(|| ro_property(&properties));
+        if let Value::Obj(o) = &mut subvolume {
+            o.push(("readonly".into(), ro.into()));
+            o.push(("properties".into(), properties));
+            if unread {
+                o.push((COMPRESSION_UNREAD.into(), true.into()));
             }
         }
-        let space = at.filter(|_| sizes).and_then(|m| {
-            let held = sizes_json(sys, ctx, &uuid, m, &reach, &mut subvols)?;
-            Some(match metadata_bytes(sys, &sysfs).filter(|_| ours) {
-                Some(n) => held.set("metadata_bytes", n),
-                None => held,
-            })
-        });
-        out.push(
-            Obj::new()
-                .set("uuid", uuid.as_str())
-                .set("label", devs.first().and_then(|d| d.fs_label()))
-                .set(
-                    "devices",
-                    devs.iter().map(|d| d.b.name.clone()).collect::<Vec<_>>(),
-                )
-                .set_some(
-                    "seeds",
-                    built.get(&uuid).map(|l| {
-                        let one = |s: &Seed| {
-                            let o = Obj::new().set("uuid", s.uuid.as_str());
-                            o.set("device", s.device.as_str()).build()
-                        };
-                        l.iter().map(one).collect::<Vec<Value>>()
-                    }),
-                )
-                .set("mounted", !all.is_empty())
-                .set("features", features)
-                .set("allocation_profiles", alloc.unwrap_or(Value::Null))
-                .set("mounted_subvolumes", {
-                    // By mount point: the mount order isn't the layout's.
-                    let mut ms: Vec<_> = mounts
-                        .iter()
-                        .map(|m| (m.target.clone(), m.btrfs_subvol()))
-                        .collect();
-                    ms.sort();
-                    ms.into_iter()
-                        .map(|(t, sv)| Obj::new().set("target", t).set("subvol", sv).build())
-                        .collect::<Vec<_>>()
-                })
-                .set("subvolumes", subvols)
-                .set("default_subvolume", default)
-                .set("top_level", top_level)
-                .set(
-                    "quota_enabled",
-                    (ours && sys.is_dir(&sysfs)).then(|| sys.is_dir(&format!("{sysfs}/qgroups"))),
-                )
-                .set("qgroups", qgroups)
-                .set_some("space", space)
-                .build(),
-        );
+        subvolumes.push(subvolume);
+        let name = || path.clone().unwrap_or_else(|| format!("ID {id}"));
+        if ro.is_none() {
+            ro_unread.push(name());
+        }
+        if unread {
+            compression_unread.push(name());
+        }
     }
-    Value::Arr(out)
+    if !ro_unread.is_empty() {
+        sys.warn(format!("btrfs {uuid}: `btrfs subvolume list -r` and `btrfs property get` failed: whether {} is read-only isn't recorded", some_of(&ro_unread)));
+    }
+    if !compression_unread.is_empty() {
+        sys.warn(format!("btrfs {uuid}: `btrfs property get` failed: the compression property of {} isn't recorded", some_of(&compression_unread)));
+    }
+    Value::Arr(subvolumes)
+}
+
+/// The default subvolume of the btrfs UUID, mounted at AT, as btrfs prints
+/// it where that is no line of a list; null, and a warning, when it couldn't
+/// be read.
+fn default_json(sys: &Sys, uuid: &str, at: &str) -> Value {
+    // autorewritten
+    match sys.run_slow("btrfs", &["subvolume", "get-default", at]) {
+        Ok(out) => {
+            let out = out.trim();
+            parse_btrfs_subvol_line(out).unwrap_or_else(|| out.into())
+        }
+        Err(why) => {
+            sys.warn(format!("btrfs {uuid}: `btrfs subvolume get-default {at}` {why}: its default subvolume isn't recorded"));
+            Value::Null
+        }
+    }
+}
+
+/// Says that the subvolumes of the btrfs UUID couldn't be listed at AT.
+/// Without its list, load can't make them (NixOS's btrfs is in
+/// /run/current-system/sw/bin, Guix's in /run/current-system/profile/sbin).
+/// It makes those the mounts name, but refuses a DEFAULT that isn't in the
+/// list.
+fn warn_unlisted(sys: &Sys, uuid: &str, at: &str, default: &Value) {
+    let text = format!(
+        "btrfs {uuid}: `btrfs subvolume list {at}` failed or btrfs isn't installed: its subvolumes aren't listed"
+    );
+    match default.get_u64("id") {
+        Some(id) if id != 5 => sys.warn_refused(format!("{text}, its default (ID {id}) among them: bko-holt load refuses this layout; dump and back up again once that command works"), None),
+        _ => sys.warn(text),
+    }
+}
+
+/// The quota groups of the btrfs UUID, mounted at AT.
+fn qgroups_json(sys: &Sys, uuid: &str, at: &str) -> Value {
+    let show = ["qgroup", "show", "-p", "-r", "-e", "--raw", at];
+    match sys.run_slow("btrfs", &show) {
+        Ok(out) => parse_btrfs_qgroups(&out).into(),
+        Err(why) => {
+            sys.warn(format!("btrfs {uuid}: `btrfs qgroup show {at}` {why}: its quota groups and limits aren't recorded, and a restore turns quotas on without them"));
+            Obj::new().set("error", "btrfs qgroup show failed").build()
+        }
+    }
+}
+
+/// The seed devices a btrfs is built on.
+fn seeds_json(seeds: &[Seed]) -> Vec<Obj> {
+    let one = |s: &Seed| {
+        let o = Obj::new().set("uuid", s.uuid.as_str());
+        o.set("device", s.device.as_str())
+    };
+    seeds.iter().map(one).collect()
+}
+
+/// Which subvolume MOUNTS have where, by mount point: the mount order isn't
+/// the layout's.
+fn mounted_json(mounts: &[&Mount]) -> Vec<Obj> {
+    let of = |m: &&Mount| (m.target.clone(), m.btrfs_subvol());
+    let mut mounted: Vec<_> = mounts.iter().map(of).collect();
+    mounted.sort();
+    mounted
+        .into_iter()
+        .map(|(target, subvol)| Obj::new().set("target", target).set("subvol", subvol))
+        .collect()
 }
 
 /// The bytes of metadata a mounted btrfs has in use, one copy of them.

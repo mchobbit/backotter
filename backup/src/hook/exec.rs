@@ -224,20 +224,19 @@ fn others_can_change(p: &Path, me: u32) -> Option<String> {
 #[cfg(target_os = "linux")]
 mod sys {
     use std::ffi::{c_int, c_long, c_uint, c_ulong};
+    use std::io::{Error, Result};
+
     pub(super) const SIGTERM: c_int = 15;
     pub(super) const SIGKILL: c_int = 9;
-    const PR_SET_PDEATHSIG: c_int = 1;
     const ESRCH: i32 = 3;
+    const PR_SET_PDEATHSIG: c_int = 1;
     const F_SETFD: c_int = 2;
     const FD_CLOEXEC: c_int = 1;
+    const RLIMIT_NOFILE: c_int = 7;
     /// `close_range(2)` (Linux 5.11 for its `CLOEXEC` flag): the same number
     /// on every architecture.
     const SYS_CLOSE_RANGE: c_long = 436;
     const CLOSE_RANGE_CLOEXEC: c_uint = 1 << 2;
-    const RLIMIT_NOFILE: c_int = 7;
-    /// Where `close_range` can't, the descriptors marked one by one, up to
-    /// the soft limit but at most this many.
-    const FD_LOOP_MAX: c_ulong = 1 << 17;
 
     #[repr(C)]
     struct Rlimit {
@@ -260,41 +259,15 @@ mod sys {
         fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
     }
 
-    /// Every descriptor above 2 closed at the exec (those bko-backup was
-    /// started with included: a caller's `flock` or pipe is no hook's).
-    /// Async-signal-safe, no allocation.
-    fn cloexec_above_2() {
-        let first: c_uint = 3;
-        // SAFETY: close_range takes three integers; with
-        // CLOSE_RANGE_CLOEXEC it only marks descriptors.
-        let rc = unsafe { syscall(SYS_CLOSE_RANGE, first, c_uint::MAX, CLOSE_RANGE_CLOEXEC) };
-        if rc == 0 {
-            return;
-        }
-        let mut r = Rlimit { cur: 0, max: 0 };
-        // SAFETY: R is a live struct of getrlimit's layout.
-        let top = if unsafe { getrlimit(RLIMIT_NOFILE, &raw mut r) } == 0 {
-            r.cur.min(FD_LOOP_MAX)
-        } else {
-            1024
-        };
-        let top = c_int::try_from(top).unwrap_or(c_int::MAX);
-        for fd in 3..top {
-            // SAFETY: F_SETFD takes one int; an fd not open gives EBADF.
-            unsafe {
-                fcntl(fd, F_SETFD, FD_CLOEXEC);
-            }
-        }
-    }
-
     /// In the child, between fork and exec: a session of its own (its own
     /// process group, no controlling terminal), `UMASK`, no other
     /// descriptor past the exec, SIGTERM when the parent (PARENT) dies, an
     /// error should it be gone already.  Only async-signal-safe calls, no
-    /// allocation.
-    pub(super) fn child(parent: c_int) -> std::io::Result<()> {
+    /// allocation, here and in what it calls.
+    pub(super) fn child(parent: c_int) -> Result<()> {
+        // autorewritten
         if setsid() < 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(Error::last_os_error());
         }
         umask(super::UMASK);
         cloexec_above_2();
@@ -302,20 +275,62 @@ mod sys {
         // the call reads no memory of ours.
         let rc = unsafe { prctl(PR_SET_PDEATHSIG, c_ulong::from(SIGTERM.unsigned_abs())) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error());
+            return Err(Error::last_os_error());
         }
+        // Asked for first, looked at after: a parent that dies in between
+        // is caught by one or the other.
         if getppid() != parent {
-            return Err(std::io::Error::from_raw_os_error(ESRCH));
+            return Err(Error::from_raw_os_error(ESRCH));
         }
         Ok(())
     }
+
+    /// Every descriptor above 2 closed at the exec (those bko-backup was
+    /// started with included: a caller's `flock` or pipe is no hook's).
+    /// Marked, not closed now: a failed exec is told to the parent through
+    /// one of them.
+    fn cloexec_above_2() {
+        // autorewritten
+        let first: c_uint = 3;
+        // SAFETY: close_range takes three integers; with
+        // CLOSE_RANGE_CLOEXEC it only marks descriptors.
+        let rc = unsafe { syscall(SYS_CLOSE_RANGE, first, c_uint::MAX, CLOSE_RANGE_CLOEXEC) };
+        if rc == 0 {
+            return;
+        }
+        // An older kernel: one by one.
+        for fd in 3..fd_top() {
+            // SAFETY: F_SETFD takes one int; an fd not open gives EBADF.
+            unsafe {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+            }
+        }
+    }
+
+    /// Where marking one by one ends: the soft limit on descriptors, but at
+    /// most 131072 (one above that is missed); 1024 when the limit can't be
+    /// read.
+    fn fd_top() -> c_int {
+        const MOST: c_int = 1 << 17;
+        let mut limit = Rlimit { cur: 0, max: 0 };
+        // SAFETY: LIMIT is a live struct of getrlimit's layout.
+        let rc = unsafe { getrlimit(RLIMIT_NOFILE, &raw mut limit) };
+        if rc != 0 {
+            return 1024;
+        }
+        c_int::try_from(limit.cur).map_or(MOST, |n| n.min(MOST))
+    }
 }
 
+/// Elsewhere (macOS, the BSDs) a hook gets its session and umask, but no
+/// parent-death signal, and keeps the descriptors not marked close-on-exec.
 #[cfg(not(target_os = "linux"))]
 mod sys {
     use std::ffi::c_int;
+
     pub(super) const SIGTERM: c_int = 15;
     pub(super) const SIGKILL: c_int = 9;
+
     // SAFETY: setsid(2), umask(2) and kill(2) take integers and no
     // pointer (mode_t is 16 bits on the BSDs and macOS).
     unsafe extern "C" {
@@ -324,13 +339,43 @@ mod sys {
         pub(super) safe fn kill(pid: c_int, sig: c_int) -> c_int;
     }
 
+    /// In the child, between fork and exec: only async-signal-safe calls,
+    /// no allocation.
     pub(super) fn child(_parent: c_int) -> std::io::Result<()> {
         if setsid() < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        umask(0o022);
+        umask(0o022); // `UMASK`, as a mode_t
         Ok(())
     }
+}
+
+/// C's command, EXE (its `argv[0]` resolved), ready to start as the head of
+/// this file says.  C's argv isn't empty.
+fn command(exe: &Path, c: &Cmd<'_>) -> std::process::Command {
+    // autorewritten
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.arg0(&c.argv[0])
+        .args(&c.argv[1..])
+        .env_clear()
+        .env("PATH", PATH)
+        .env("HOME", HOME)
+        .env("BKO_BACKUP_STAGE", c.stage.as_str())
+        .env("BKO_BACKUP_STAMP", c.stamp)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let parent = i32::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: the closure runs in the child between fork and exec and
+    // makes only async-signal-safe calls (setsid, umask, close_range or
+    // fcntl, getrlimit, prctl, getppid), allocating nothing.
+    unsafe {
+        cmd.pre_exec(move || sys::child(parent));
+    }
+    cmd
 }
 
 /// SIG to the process group PID leads (never to "every process", -1, or
@@ -516,31 +561,6 @@ fn read(pipe: impl Read, s: &Shared, done: &mpsc::Sender<()>) {
     raw.fill(0);
     carry.fill(0);
     let _ = done.send(());
-}
-
-fn command(exe: &Path, c: &Cmd<'_>) -> std::process::Command {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let mut cmd = Command::new(exe);
-    cmd.arg0(&c.argv[0])
-        .args(&c.argv[1..])
-        .env_clear()
-        .env("PATH", PATH)
-        .env("HOME", HOME)
-        .env("BKO_BACKUP_STAGE", c.stage.as_str())
-        .env("BKO_BACKUP_STAMP", c.stamp)
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let parent = i32::try_from(std::process::id()).unwrap_or(0);
-    // SAFETY: the closure runs in the child between fork and exec and
-    // makes only async-signal-safe calls (setsid, umask, close_range or
-    // fcntl, getrlimit, prctl, getppid), allocating nothing.
-    unsafe {
-        cmd.pre_exec(move || sys::child(parent));
-    }
-    cmd
 }
 
 /// Waits for CHILD (PID, its group's too), stopping the group (SIGTERM,

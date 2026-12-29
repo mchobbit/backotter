@@ -695,27 +695,161 @@ pub enum Change {
     Remove,
 }
 
-/// The file a change of NAME is staged in, and the one its earlier copy
-/// is held in until every change is made.
-fn staged(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
-    (
-        dir.join(format!("{name}.staged")),
-        dir.join(format!("{name}.old")),
-    )
+/// What moves a file: `std::fs::rename`, or a test's that can fail.
+type Rename<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
+
+/// One change of `replace_all_by`, and where its files are.
+struct Step<'a> {
+    name: &'a str,
+    change: &'a Change,
+    /// Whether NAME is in SECRETS: its files that go are zeroed first (what
+    /// an earlier call left is, whatever this says).
+    secret: bool,
+    /// NAME itself.
+    live: PathBuf,
+    /// `NAME.staged`: the new file, until it is renamed over NAME.
+    staged: PathBuf,
+    /// `NAME.old`: the earlier file, held until every change is made.
+    held: PathBuf,
+}
+
+impl<'a> Step<'a> {
+    fn new(dir: &Path, name: &'a str, change: &'a Change, secret: bool) -> Self {
+        Step {
+            name,
+            change,
+            secret,
+            live: dir.join(name),
+            staged: dir.join(format!("{name}.staged")),
+            held: dir.join(format!("{name}.old")),
+        }
+    }
+
+    /// Whether the held copy is there and is another file than NAME.
+    fn held_differs(&self) -> bool {
+        let id = |p: &Path| p.symlink_metadata().ok().map(|m| (m.dev(), m.ino()));
+        let (live, held) = (id(&self.live), id(&self.held));
+        held.is_some() && held != live
+    }
+
+    /// Writes the new file, and holds the earlier one.
+    fn stage(&self) -> std::io::Result<()> {
+        if let Change::Write(bytes) = self.change {
+            write_new(&self.staged, bytes)?;
+        }
+        match if_there(self.live.symlink_metadata())? {
+            None => Ok(()),
+            Some(m) if m.is_file() => std::fs::hard_link(&self.live, &self.held),
+            Some(_) => Err(std::io::Error::other("not a plain file")),
+        }
+    }
+
+    /// Makes the change itself.
+    fn make(&self, rename: Rename<'_>) -> std::io::Result<()> {
+        match self.change {
+            Change::Write(_) => rename(&self.staged, &self.live),
+            Change::Remove => if_there(std::fs::remove_file(&self.live)).map(|_| ()),
+        }
+    }
+
+    /// Puts NAME back as it was: the earlier file, or none where there was
+    /// none.  An error says what the user must do.
+    fn undo(&self, rename: Rename<'_>) -> Result<(), String> {
+        // autorewritten
+        if self.held.symlink_metadata().is_ok() {
+            rename(&self.held, &self.live).map_err(|e| {
+                format!(
+                    "the earlier {} couldn't be put back ({e}) and is kept as {}: rename it to {}",
+                    self.name,
+                    self.held.display(),
+                    self.live.display()
+                )
+            })
+        } else {
+            drop_file(&self.live, self.secret).map_err(|e| {
+                format!(
+                    "{} is new and couldn't be removed ({e}): remove it",
+                    self.live.display()
+                )
+            })
+        }
+    }
+
+    /// Removes the staged file and the held copy of a change that wasn't
+    /// made, or was undone.  A held copy that is another file than NAME
+    /// couldn't be put back, and stays.
+    fn clean(&self) {
+        let _ = drop_file(&self.staged, self.secret);
+        if !self.held_differs() {
+            let _ = std::fs::remove_file(&self.held);
+        }
+    }
 }
 
 /// P zeroed (when SECRET) and removed; nothing when it isn't there.
 fn drop_file(p: &Path, secret: bool) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(p) {
-        Ok(m) => {
-            if secret && m.is_file() {
-                crate::run::zero_file(p, m.len());
-            }
-            std::fs::remove_file(p)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+    let Some(m) = if_there(p.symlink_metadata())? else {
+        return Ok(());
+    };
+    if secret && m.is_file() {
+        crate::run::zero_file(p, m.len());
     }
+    std::fs::remove_file(p)
+}
+
+/// Clears the leftovers of a setup that was killed between its renames, or
+/// that couldn't put a file back.  While the last change's new file is still
+/// staged, that change wasn't made: the held copies are the earlier files
+/// that count, and go back.  Else all was made, and they only go.
+fn clear_leftovers(steps: &[Step<'_>], rename: Rename<'_>) -> Result<(), String> {
+    // autorewritten
+    // Asked first: that file goes too, below.
+    let unfinished = steps
+        .last()
+        .is_some_and(|last| last.staged.symlink_metadata().is_ok());
+    for step in steps {
+        let _ = drop_file(&step.staged, true);
+        let differs = step.held_differs();
+        if unfinished && differs {
+            rename(&step.held, &step.live).map_err(|e| {
+                format!(
+                    "{} is the earlier {}, kept by a setup that stopped, and can't be put back ({e}): rename it to {}, then run setup again",
+                    step.held.display(),
+                    step.name,
+                    step.live.display()
+                )
+            })?;
+        } else {
+            // One that is still the file itself (killed before its rename)
+            // is only unlinked, never zeroed.
+            let _ = drop_file(&step.held, differs);
+        }
+    }
+    Ok(())
+}
+
+/// Undoes the first MADE of STEPS, and cleans up after them all, or all but
+/// the last when a file couldn't be put back; says what the files now are.
+fn undo_all(dir: &Path, steps: &[Step<'_>], made: usize, rename: Rename<'_>) -> String {
+    // autorewritten
+    let mut not_back: Vec<String> = steps[..made]
+        .iter()
+        .filter_map(|s| s.undo(rename).err())
+        .collect();
+    // The last change's new file stays when a file couldn't be put back: it
+    // tells the next call to do that.
+    let cleaned = steps.len() - usize::from(!not_back.is_empty());
+    steps[..cleaned].iter().for_each(Step::clean);
+    if let Err(e) = sync_dir(dir) {
+        not_back.push(format!("{} couldn't be synced ({e})", dir.display()));
+    }
+    if not_back.is_empty() {
+        return "the earlier files are back".into();
+    }
+    format!(
+        "not all is as it was, and runs may fail until it is: {}",
+        not_back.join("; ")
+    )
 }
 
 /// CHANGES made in DIR (made when missing) as one: every new file written
@@ -743,142 +877,45 @@ fn replace_all_by(
     dir: &Path,
     changes: &[(&str, Change)],
     secrets: &[&str],
-    rename: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    rename: Rename<'_>,
 ) -> Result<(), String> {
+    // autorewritten
     ensure_dir(dir)?;
-    let secret = |n: &str| secrets.contains(&n);
-    // Whether NAME's held copy is there and is another file than NAME.
-    let differs = |name: &str| {
-        let live = std::fs::symlink_metadata(dir.join(name)).ok();
-        std::fs::symlink_metadata(staged(dir, name).1)
-            .is_ok_and(|a| live.is_none_or(|b| a.ino() != b.ino() || a.dev() != b.dev()))
-    };
-    // Leftovers of a setup that was killed between its renames, or that
-    // couldn't put a file back.  While the last change's new file is still
-    // staged, that change wasn't made: the held copies are the earlier files
-    // that count, and go back.  Else all was made, and they only go.  One
-    // that is still the file itself (killed before its rename) is only
-    // unlinked, never zeroed.
-    let unfinished = changes
-        .last()
-        .is_some_and(|(name, _)| staged(dir, name).0.symlink_metadata().is_ok());
-    for (name, _) in changes {
-        let (st, old) = staged(dir, name);
-        let _ = drop_file(&st, true);
-        if !differs(name) {
-            let _ = drop_file(&old, false);
-        } else if !unfinished {
-            let _ = drop_file(&old, true);
-        } else {
-            let p = dir.join(name);
-            rename(&old, &p).map_err(|e| {
-                format!(
-                    "{} is the earlier {name}, kept by a setup that stopped, and can't be put back ({e}): rename it to {}, then run setup again",
-                    old.display(),
-                    p.display()
-                )
-            })?;
+    let steps: Vec<Step<'_>> = changes
+        .iter()
+        .map(|(name, change)| Step::new(dir, name, change, secrets.contains(name)))
+        .collect();
+    let sync = || sync_dir(dir).map_err(at_path(dir));
+
+    clear_leftovers(&steps, rename)?;
+
+    for (i, step) in steps.iter().enumerate() {
+        if let Err(e) = step.stage() {
+            steps[..=i].iter().for_each(Step::clean);
+            return Err(format!("can't write {}: {e}", step.live.display()));
         }
     }
-    let clean = |upto: usize| {
-        for (name, _) in &changes[..upto] {
-            let (st, old) = staged(dir, name);
-            let _ = drop_file(&st, secret(name));
-            // One that is another file than NAME couldn't be put back.
-            if !differs(name) {
-                let _ = std::fs::remove_file(&old);
-            }
-        }
-    };
-    for (i, (name, c)) in changes.iter().enumerate() {
-        let (st, old) = staged(dir, name);
-        let p = dir.join(name);
-        let r = (|| -> std::io::Result<()> {
-            if let Change::Write(bytes) = c {
-                let mut f = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .open(&st)?;
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-                f.write_all(bytes)?;
-                f.sync_all()?;
-            }
-            match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.is_file() => std::fs::hard_link(&p, &old),
-                Ok(_) => Err(std::io::Error::other("not a plain file")),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            }
-        })();
-        if let Err(e) = r {
-            clean(i + 1);
-            return Err(format!("can't write {}: {e}", p.display()));
-        }
-    }
-    let sync = || std::fs::File::open(dir).and_then(|d| d.sync_all());
     if let Err(e) = sync() {
-        clean(changes.len());
-        return Err(format!("{}: {e}", dir.display()));
+        steps.iter().for_each(Step::clean);
+        return Err(e);
     }
-    for (i, (name, c)) in changes.iter().enumerate() {
-        let (st, _) = staged(dir, name);
-        let p = dir.join(name);
-        let r = match c {
-            Change::Write(_) => rename(&st, &p),
-            Change::Remove => match std::fs::remove_file(&p) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                r => r,
-            },
-        };
-        if let Err(e) = r {
-            // Back as they were: each earlier file, or none where there
-            // was none.
-            let mut not_back = Vec::new();
-            for (name, _) in &changes[..i] {
-                let (_, old) = staged(dir, name);
-                let p = dir.join(name);
-                if old.symlink_metadata().is_ok() {
-                    if let Err(e) = rename(&old, &p) {
-                        not_back.push(format!(
-                            "the earlier {name} couldn't be put back ({e}) and is kept as {}: rename it to {}",
-                            old.display(),
-                            p.display()
-                        ));
-                    }
-                } else if let Err(e) = drop_file(&p, secret(name)) {
-                    not_back.push(format!(
-                        "{} is new and couldn't be removed ({e}): remove it",
-                        p.display()
-                    ));
-                }
-            }
-            // The last change's new file stays when a file couldn't be put
-            // back: it tells the next call to do that.
-            clean(changes.len() - usize::from(!not_back.is_empty()));
-            if let Err(e) = sync() {
-                not_back.push(format!("{} couldn't be synced ({e})", dir.display()));
-            }
+
+    for (i, step) in steps.iter().enumerate() {
+        if let Err(e) = step.make(rename) {
+            let now = undo_all(dir, &steps, i, rename);
             return Err(format!(
-                "can't put {} in place: {e}; {}",
-                p.display(),
-                if not_back.is_empty() {
-                    "the earlier files are back".to_string()
-                } else {
-                    format!(
-                        "not all is as it was, and runs may fail until it is: {}",
-                        not_back.join("; ")
-                    )
-                }
+                "can't put {} in place: {e}; {now}",
+                step.live.display()
             ));
         }
     }
-    sync().map_err(|e| format!("{}: {e}", dir.display()))?;
+    sync()?;
+
     // One that can't be removed now goes at the next call.
-    for (name, _) in changes {
-        let _ = drop_file(&staged(dir, name).1, secret(name));
+    for step in &steps {
+        let _ = drop_file(&step.held, step.secret);
     }
-    sync().map_err(|e| format!("{}: {e}", dir.display()))
+    sync()
 }
 
 #[cfg(test)]

@@ -85,44 +85,30 @@ impl Secret {
     /// One more character, as UTF-8; false (and nothing kept) when it
     /// doesn't fit whole.
     pub fn push_char(&mut self, c: char) -> bool {
-        let mut tmp = [0u8; 4];
-        let n = c.encode_utf8(&mut tmp).len();
-        let ok = self.len + n <= CAP;
-        if ok {
-            self.buf[self.len..self.len + n].copy_from_slice(&tmp[..n]);
-            self.len += n;
+        let end = self.len + c.len_utf8();
+        if end > CAP {
+            return false;
         }
-        wipe(&mut tmp);
-        ok
+        // Encoded in place, so there is no encoded copy on the stack to wipe.
+        c.encode_utf8(&mut self.buf[self.len..end]);
+        self.len = end;
+        true
     }
 
     /// Take off the last character (its UTF-8 continuation bytes with it),
     /// zeroing what it held.  False when empty.
     pub fn pop_char(&mut self) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        let last = self.len - 1;
-        let mut start = last;
-        if self.buf[last] & 0xc0 == 0x80 {
-            // Back over continuation bytes to the lead byte, at most three.
-            let mut s = last;
-            while s > 0 && last - s < 3 && self.buf[s] & 0xc0 == 0x80 {
-                s -= 1;
-            }
-            let lead = self.buf[s];
-            let want = match lead {
-                0xf0.. => 4,
-                0xe0.. => 3,
-                0xc0.. => 2,
-                _ => 0,
-            };
-            // A whole character goes whole; stray bytes (plain mode reads
-            // bytes) go one at a time.
-            if want == self.len - s {
-                start = s;
-            }
-        }
+        // autorewritten
+        // A lead byte with just the continuation bytes it calls for goes
+        // whole; stray bytes (plain mode reads bytes) go one at a time.
+        let n = match self.expose() {
+            [] => return false,
+            [.., 0xf0..=0xff, 0x80..=0xbf, 0x80..=0xbf, 0x80..=0xbf] => 4,
+            [.., 0xe0..=0xef, 0x80..=0xbf, 0x80..=0xbf] => 3,
+            [.., 0xc0..=0xdf, 0x80..=0xbf] => 2,
+            _ => 1,
+        };
+        let start = self.len - n;
         wipe(&mut self.buf[start..self.len]);
         self.len = start;
         true

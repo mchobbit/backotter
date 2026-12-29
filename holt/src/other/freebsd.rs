@@ -823,6 +823,23 @@ pub(crate) fn hidden_text((m, by): (&Value, &Value)) -> String {
     )
 }
 
+impl crate::load::commands::Builder<'_> {
+    /// `FreeBSD`: the notes on the UFS and FAT file systems that another mount hid
+    /// (`hidden_mounts`), but one that is made again on a disk, which has a note of
+    /// its own (`bsd_unmounted_note`), and a dataset (load/zfslost.rs has those).
+    pub(crate) fn hidden_disks_note(&mut self) {
+        if self.fam != Some(super::Family::FreeBsd) {
+            return;
+        }
+        let mounts = self.mounts_here();
+        let noted = |m: &Value| m.get_str("device").is_some_and(|d| self.not_restored(d));
+        let hidden = hidden_mounts(&mounts).into_iter();
+        let hidden = hidden.filter(|(m, _)| m.get_str("fstype") != Some("zfs") && !noted(m));
+        let said: Vec<String> = hidden.map(hidden_text).collect();
+        self.notes.extend(said);
+    }
+}
+
 /// The ZFS volume that SPEC is, by /dev/zvol/VOLUME or by the label or the ID
 /// of the UFS on it (`glabel status`: `sysctl kern.geom.conftxt` has those of
 /// the disks and memory disks alone).

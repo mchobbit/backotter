@@ -5,6 +5,7 @@
 #   vtbd0 (16 GiB) -> /dev/sdq
 #
 # Notes:
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): zroot (96 KiB), zroot/ROOT (96 KiB), zroot/usr (96 KiB), zroot/var (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - fstab's /proc (procfs) isn't on the layout's disks; not mounted
 #   - fstab's /compat/linux/proc (linprocfs) isn't on the layout's disks; not mounted
 #   - fstab's /tmp (tmpfs) isn't on the layout's disks; not mounted

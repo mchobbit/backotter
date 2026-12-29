@@ -4,6 +4,9 @@
 # Disks:
 #   vtbd0 (16 GiB) -> /dev/sdq
 #   vtbd1 (16 GiB) -> /dev/sdr
+#
+# Notes:
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): zroot/ROOT (96 KiB), zroot/usr (96 KiB), zroot/var (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 
 # ---- partition ----
 # the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)

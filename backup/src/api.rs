@@ -24,7 +24,15 @@ pub const DOCUMENTS: &[(&str, &[u64])] = &[
 /// exits 1, "not built yet", so a caller (`BackShot1`, a test) can tell
 /// before it runs one.
 pub const BUILT: &[&str] = &[
-    "version", "help", "setup", "run", "status", "check", "stick", "prune",
+    "version",
+    "help",
+    "setup",
+    "run",
+    "status",
+    "check",
+    "stick",
+    "prune",
+    "verify-release",
 ];
 
 /// Whether A is `--json` or `--json=N`.
@@ -94,9 +102,17 @@ pub fn error_doc(stop: &Stop) -> String {
 /// Writes TEXT on standard output, ignoring errors: a reader gone must not
 /// panic the tool (`print!` would).
 pub fn write_stdout(text: &str) {
-    let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    let _ = write_whole(&mut std::io::stdout().lock(), text);
+}
+
+/// Writes TEXT to OUT, all of it.
+///
+/// # Errors
+///
+/// It couldn't: OUT may hold a part of it.
+pub fn write_whole(out: &mut impl Write, text: &str) -> std::io::Result<()> {
+    out.write_all(text.as_bytes())?;
+    out.flush()
 }
 
 /// TEXT on standard error, errors ignored: `eprintln!` panics when the

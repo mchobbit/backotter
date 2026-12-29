@@ -5339,7 +5339,7 @@ impl Builder<'_> {
 
     /// crypttab line E's key field when it has `keyscript=decrypt_keyctl`
     /// (the name the key is kept under at boot), else None.
-    fn keyctl_key(e: &Value) -> Option<String> {
+    pub(crate) fn keyctl_key(e: &Value) -> Option<String> {
         let opts: Vec<&str> = match e.get("options") {
             Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).collect(),
             Some(Value::Str(o)) => o.split(',').collect(),
@@ -5719,8 +5719,8 @@ impl Builder<'_> {
             .filter_map(|p| {
                 let n = s(p, "name")?;
                 let ty = p
-                    .at(&["content", "type"])
-                    .and_then(Value::as_str)
+                    .str_at(&["content", "type"])
+                    .or(p.str_at(&["unrecognised", "type"]))
                     .unwrap_or("nothing recognised")
                     .to_string();
                 Some((n, ty))
@@ -6246,6 +6246,15 @@ impl Builder<'_> {
         // OpenRC's dmcrypt opens it with a key file whose slot the dump
         // found: never the passphrase's cost.
         let dmcrypt_key = self.dmcrypt_key(&name, &open_as, s(&c, "uuid").as_deref());
+        // Likewise the slot of the key file crypttab opens it with: never
+        // the passphrase's cost, where that slot is the first.  Only where a
+        // passphrase stays, --key-file's or the one GRUB asks for: the
+        // temporary key alone, which boot removes, takes the first's still.
+        let grub = self.grub_reads_boot_through(&name);
+        let pin = self.crypttab_key_file_slot(&open_as, &c);
+        let tab_file = self
+            .crypttab_key(&name, &open_as, s(&c, "uuid").as_deref(), pin)
+            .filter(|_| grub || self.opts.key_file(&open_as).is_some());
         if version == "1" {
             if let Some(ci) = s(&c, "cipher") {
                 a.push(format!("--cipher={ci}"));
@@ -6263,8 +6272,9 @@ impl Builder<'_> {
             // (no benchmark), as LUKS2's below: GRUB's cryptomount (Guix,
             // whose installer makes LUKS1) takes as long to open it as it
             // did there.  Where the dump found the first to be dmcrypt's
-            // key file's, the passphrase's own, as far as it could tell.
-            let own = dmcrypt_key.and_then(|(_, other)| other);
+            // or crypttab's key file's, the passphrase's own, as far as it
+            // could tell.
+            let own = dmcrypt_key.or(tab_file).and_then(|(_, other)| other);
             if let Some(t) = own.or_else(|| num(&c, "keyslot_iterations")).filter(|&t| t > 0) {
                 a.push(format!("--pbkdf-force-iterations={t}"));
             }
@@ -6282,27 +6292,32 @@ impl Builder<'_> {
             // decision, 2026-12-14).
             // A keyslot the dump found a key file opening
             // (`content.key_files`) isn't the passphrase's: left out of
-            // the choice while another is left (load/lukskeys.rs).
+            // the choice while another is left (load/lukskeys.rs).  So too
+            // crypttab's key file's, where it is the first
+            // (`past_key_file`).
             // When GRUB reads /boot through it, GRUB's cryptomount asks for
             // the passphrase first, and GRUB before 2.14 opens PBKDF2
             // keyslots only: the keyslot is PBKDF2 always, at the cost
             // `luks_grub_passphrase_keyslot` copies (crypto-3, the user's
             // decision, 2026-12-21), or benchmarked here where the dump
             // leaves that in doubt, and a note says why.
-            let grub = self.grub_reads_boot_through(&name);
-            let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
-            let view = self.passphrase_cost_view(&name, &c, file_slot, dmcrypt_key.map(|(n, _)| n));
+            let view = self.passphrase_cost_view(&name, &c, pin.filter(|_| grub), dmcrypt_key.map(|(n, _)| n));
+            let past = tab_file.and_then(|(n, _)| Self::past_key_file(&view, n, grub));
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             // DECISION(luks-passphrase-cost): a new passphrase's keyslot costs what the source's
             // did, and is PBKDF2 where GRUB opens it. Alternative: let cryptsetup measure this PC.
             // User, 2026-12-21.
             let (ks, doubt) = if grub {
-                match luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()) {
+                let chosen = match &past {
+                    Some(p) => luks_grub_keyslot_past_key_file(p, argon2.as_deref()),
+                    None => luks_grub_passphrase_keyslot(&c, &view, argon2.as_deref()),
+                };
+                match chosen {
                     Ok(k) => (k, None),
                     Err(d) => (Value::Null, Some(d)),
                 }
             } else {
-                (luks_passphrase_keyslot(&view), None)
+                (luks_passphrase_keyslot(past.as_ref().unwrap_or(&view)), None)
             };
             // Whose recorded key size is the volume key's.  With nothing
             // copied, a keyslot that may be the passphrase's still, which
@@ -11666,77 +11681,6 @@ impl Builder<'_> {
         self.unmounted_note();
     }
 
-    /// The datasets the dump found unmounted, so a backup has no source for
-    /// them, that held more than 1 MiB (freebsd-bs1's `check_coverage`
-    /// threshold, which empty containers stay under): made empty, said
-    /// (audit zfs-8), as a locked boot environment is by the dump.  Only
-    /// where the dump lists its backup sources (older ones don't) and has
-    /// none for the dataset.
-    fn unmounted_note(&mut self) {
-        // FreeBSD's dump lists no backup sources: its backup has what is
-        // mounted, and the dump warned of the same datasets.
-        if self.fam == Some(crate::other::Family::FreeBsd) {
-            self.notes.extend(crate::report::unmounted_data(
-                self.layout.arr(&["storage", "zfs", "tools", "datasets"]),
-                self.booted_zfs_root().as_deref(),
-            ));
-            // (Of a pool that this restore has none of, nothing is made empty.)
-            let here = |m: &Value| {
-                let source = m.get_str("source").unwrap_or_default();
-                let pool = source.split('/').next().unwrap_or_default();
-                m.get_str("fstype") != Some("zfs") || self.pools.contains(&self.zname(pool))
-            };
-            // (A UFS or FAT that is made again on a disk has a note of its own:
-            // `bsd_unmounted_note`.)
-            let noted = |m: &Value| s(m, "device").is_some_and(|d| self.not_restored(&d));
-            let mounts = self.mounts_here();
-            let hidden = crate::other::freebsd::hidden_mounts(&mounts);
-            let said: Vec<String> = hidden.into_iter().filter(|(m, _)| here(m) && !noted(m)).map(crate::other::freebsd::hidden_text).collect();
-            self.notes.extend(said);
-            return;
-        }
-        let Some(sources) = self
-            .layout
-            .v
-            .at(&["storage", "backup_sources"])
-            .and_then(Value::as_array)
-        else {
-            return;
-        };
-        let backed: Vec<String> = sources.iter().filter_map(|b| s(b, "source")).collect();
-        let empty: Vec<String> = self
-            .layout
-            .arr(&["storage", "zfs", "tools", "datasets"])
-            .iter()
-            .filter(|d| {
-                s(d, "type").as_deref() == Some("filesystem")
-                    && s(d, "mounted").as_deref() == Some("no")
-                    && num(d, "referenced").is_some_and(|r| r > 1 << 20)
-                    && s(d, "name").is_some_and(|n| !backed.contains(&n))
-            })
-            .filter_map(|d| {
-                Some(format!(
-                    "{} ({})",
-                    s(d, "name")?,
-                    crate::report::human(num(d, "referenced")?)
-                ))
-            })
-            .collect();
-        if empty.is_empty() {
-            return;
-        }
-        let (shown, more) = empty.split_at(empty.len().min(10));
-        self.notes.push(format!(
-            "ZFS datasets that weren't mounted when the dump was made, so the backup has none of their files: {}{}; they are made empty (mount them, or load their keys, and dump and back up again to have them)",
-            shown.join(", "),
-            if more.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} more", more.len())
-            }
-        ));
-    }
-
     fn make_dataset(&mut self, ds: &Value, out: &mut Vec<Cmd>) {
         let ds = ds.clone();
         let name = s(&ds, "name").unwrap_or_default();
@@ -12412,7 +12356,7 @@ impl Builder<'_> {
                 continue;
             }
             if self.was_hidden(&s(e, "spec").unwrap_or_default(), &file) {
-                // (Said: `unmounted_note`, `bsd_unmounted_note`; and what becomes of
+                // (Said: `hidden_disks_note`, `bsd_unmounted_note`; and what becomes of
                 // the line, where another disk's is mounted at its place.)
                 if let Some(src) = s(e, "resolves_to") {
                     let src = crate::other::geli::fstab_src(self.layout, e, src);
@@ -19640,7 +19584,7 @@ const KEY_FILES: &str = "left out as a key file's (as the dump found, or cryptta
 /// times slower, so a count under this one is no benchmark's: somebody chose
 /// it, as for a random key, which needs none (1000 is cryptsetup's least,
 /// and what systemd-cryptenroll gives its own).
-const WEAK_PASSPHRASE_ITERATIONS: u64 = 100_000;
+pub(crate) const WEAK_PASSPHRASE_ITERATIONS: u64 = 100_000;
 
 /// The luks2 keyslots of C, the whole LUKS2 content, that may be the
 /// passphrase's which GRUB asks for, and those left out as key files'.  The
@@ -19792,6 +19736,37 @@ pub(crate) fn luks_grub_passphrase_keyslot(
         Ok(most.clone())
     } else {
         Err(KeyslotDoubt { why, hash: new_hash, first })
+    }
+}
+
+/// The same where crypttab's key file has the first keyslot, which PAST is
+/// without (`Builder::past_key_file`): what the key file's cost is doesn't
+/// matter.  With too few iterations for a passphrase, none is copied; nor
+/// with a hash that GRUB may not know: PAST doesn't show that the key file's
+/// keyslot, or a cheap one, has another, and GRUB may have opened that one.
+fn luks_grub_keyslot_past_key_file(past: &Value, argon2: Option<&str>) -> Result<Value, KeyslotDoubt> {
+    let k = luks_grub_passphrase_keyslot(past, past, argon2)?;
+    let most = format!(
+        "beside crypttab's key file's keyslot, the source's PBKDF2 keyslot with the most iterations is {}",
+        keyslots_called(std::slice::from_ref(&k))
+    );
+    let mut why = Vec::new();
+    if let Some(n) = num(&k, "kdf_iterations").filter(|&n| n < WEAK_PASSPHRASE_ITERATIONS) {
+        why.push(format!("{most}, whose {n} are too few for a typed passphrase (under {WEAK_PASSPHRASE_ITERATIONS}) and aren't copied"));
+    }
+    // (The digest's hash is one GRUB knows: it checked it, whatever keyslot
+    // it opened.)
+    let hash = s(&k, "kdf_hash");
+    if hash.as_deref() != Some("sha256") && (hash.is_none() || hash != luks2_digest_hash(past)) {
+        why.push(format!(
+            "{most}, whose hash ({}) is neither sha256 nor known to be the volume key digest's: the passphrase may have opened another keyslot, and GRUB may not know this one's hash, so neither a hash nor iterations are copied",
+            hash.as_deref().unwrap_or("not recorded")
+        ));
+    }
+    if why.is_empty() {
+        Ok(k)
+    } else {
+        Err(KeyslotDoubt { why, hash: None, first: k })
     }
 }
 

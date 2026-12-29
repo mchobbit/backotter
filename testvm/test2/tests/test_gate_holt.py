@@ -341,7 +341,7 @@ def passed():
     logs = {"cargo-test.log": fx("cargo-test.log"), "golden.log": "test result: ok. 18 passed; 0 failed; 0 ignored; "
             "0 measured; 0 filtered out; finished in 6.2s\n", "redact-corpus.log": tg.fx("holt", "redact-corpus-pass.log"),
             "pinned.log": fx("pinned.log"), "audit-ledger.md": ledger()}
-    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "cargo-test", "golden-plans", "redact-corpus")}
+    steps = {s: {"rc": 0, "secs": 9, "note": ""} for s in ("msrv", "haiku", "cargo-test", "golden-plans", "redact-corpus")}
     return dict(steps, pinned={"rc": 101, "secs": 13, "note": ""}), logs, tg.fx_json("holt", "diff-clean.json")
 
 
@@ -556,11 +556,12 @@ me=$(basename "$0")
 tc=${1#+}; shift
 [[ ${1:-} == -V ]] && { echo "$me $tc (fake 2026-01-01)"; exit 0; }
 echo "$* SPEC=${BKO_HOLT_NEED_SPEC-unset} ROOT=${BKO_HOLT_NEED_ROOT-unset} DUMPS=${BKO_HOLT_DUMPS:+set}" >>"$FAKE_LOG"
+echo "$1 ${CARGO_PROFILE_DEV_OPT_LEVEL-unset} ${CARGO_PROFILE_DEV_DEBUG-unset}" >>"$FAKE_LOG.profile"
 case "$*" in
     *golden_plans*) cp "$FAKE_FX/../p3/holt/diff-clean.json" "$BKO_HOLT_PLANS_OUT/diff.json"; cat "$FAKE_FX/../p3/holt/golden-pass.log" ;;
     *redact_dumps*) cat "$FAKE_FX/../p3/holt/redact-corpus-pass.log" ;;
     *--exact*) cat "$FAKE_FX/pinned.log"; exit 101 ;;
-    test*) cat "$FAKE_FX/cargo-test.log" ;;
+    test*) eval "${FAKE_TEST:-}"; cat "$FAKE_FX/cargo-test.log" ;;
 esac
 exit 0
 """
@@ -578,7 +579,7 @@ class Script(unittest.TestCase):
             world.write(self.bin, n, FAKE_CARGO, 0o755)
         world.write(self.bin, "rustup", "#!/bin/bash\nexit 0\n", 0o755)
         world.write(self.bin, "mountpoint", "#!/bin/bash\nexit 0\n", 0o755)
-        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.85", "holt/tests/golden_plans.rs": "",
+        for p, t in {"holt/Cargo.toml": tg.HOLT_TOML % "1.95", "holt/tests/golden_plans.rs": "",
                      "holt/tests/corpus/debian12/src.json": "{}", AUDIT_LEDGER: ledger()}.items():
             world.write(self.top, p, t)
         text = tg.read_file(tg.HoltTestScript.SCRIPT)
@@ -614,13 +615,44 @@ class Script(unittest.TestCase):
         self.assertEqual({c.split(" SPEC=")[1] for c in calls if "--test" in c or "--exact" in c or c.startswith("check")},
                          {"unset ROOT=unset DUMPS=", "unset ROOT=unset DUMPS=set"})
 
+    def test_every_cargo_step_builds_with_the_same_settings(self):
+        """Whatever the caller's: unlike ones would build the shared target directory anew at each step."""
+        self.run_it(CARGO_PROFILE_DEV_OPT_LEVEL="0", CARGO_PROFILE_DEV_DEBUG="2")
+        self.assertEqual(tg.read_file(self.log + ".profile").splitlines(),
+                         ["check 1 line-tables-only"] * 2 + ["test 1 line-tables-only"] * 4)
+        self.assertIn("\nCARGO_PROFILE_DEV_OPT_LEVEL=1\nCARGO_PROFILE_DEV_DEBUG=line-tables-only\n", self.sh("--check").stdout)
+
+    @unittest.skipUnless(hasattr(os, "O_NOATIME"), "Linux alone can read a directory and leave its atime")
+    def test_the_sampler_leaves_a_directorys_atime(self):
+        """scenarios::openkylin's had become "now" (2026-12-28): the sampler's du had read the directory
+        that the test had just set."""
+        kept = os.path.join(self.d, "atimes")
+        set_, see = 'touch -a -d @1000000000 "$TMPDIR/d"', f'stat -c %X "$TMPDIR/d" >>"{kept}"'
+        self.run_it(FAKE_TEST=f'mkdir "$TMPDIR/d"; {set_}; sleep 1; {see}; ls "$TMPDIR/d"; {see}')
+        sampled, listed = tg.read_file(kept).split()
+        if listed == "1000000000":
+            self.skipTest("a read sets no atime on this file system")
+        self.assertEqual(sampled, "1000000000")
+
+    def test_the_peak_is_what_du_counts(self):
+        """Allocated blocks, an inode once, in directories below too; a tree that went away before the end counts."""
+        du = os.path.join(self.d, "du")
+        _, info, _ = self.run_it(FAKE_TEST=f"""
+            mkdir -p "$TMPDIR/a/b"; cd "$TMPDIR/a"
+            head -c 3000000 /dev/zero | tr '\\0' x >b/full; ln b/full link; ln -s b sym
+            dd if=/dev/zero of=b/sparse bs=1 count=1 seek=900000000 2>/dev/null
+            du -sk "$TMPDIR/.." | cut -f1 >"{du}"; sleep 1; rm -r "$TMPDIR/a" """)
+        want = int(tg.read_file(du))
+        self.assertGreater(want, 2900)
+        self.assertAlmostEqual(int(info["ram_peak_kib"]), want, delta=100)      # (.peak itself, plans/)
+
     def test_no_spec(self):
         o, info, calls = self.run_it("--no-spec", "its codes have uncommitted edits")
         self.assertEqual((o.verdict, info["no_spec"]), ("PASS", "its codes have uncommitted edits"))
         self.assertIn("test --locked --offline --no-fail-fast -- --skip golden_ --skip the_spec_lists_every_code SPEC=1 ROOT=unset DUMPS=", calls)
         self.assertEqual(o.extra["skipped"][judge.SPEC_TEST], "its codes have uncommitted edits")
         r = self.sh("--check", "--no-spec", "x")
-        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.94.1 test --locked --offline --no-fail-fast -- --skip golden_ "
+        self.assertIn("cargo-test: " + os.path.join(self.bin, "cargo") + " +1.95.0 test --locked --offline --no-fail-fast -- --skip golden_ "
                       "--skip the_spec_lists_every_code\n", r.stdout)
         r = self.sh("--check", "--no-spec")
         self.assertEqual((r.returncode, r.stderr), (2, "holt-test: --no-spec says why\n"))

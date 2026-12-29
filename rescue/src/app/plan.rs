@@ -135,6 +135,13 @@ impl Problem {
     }
 }
 
+impl Problem {
+    /// Whether it is an `only_copy` of what the restore makes nothing in place of.
+    pub fn is_unmade(&self) -> bool {
+        self.code == "only_copy" && (self.unrecognised || self.left_empty) && self.seed_of.is_none()
+    }
+}
+
 impl Lack {
     /// (A bko-holt that says no `why` is from before it refused the others.)
     pub fn of(p: &Problem) -> Lack {
@@ -154,6 +161,11 @@ impl Lack {
     /// backup has some of its files, or others for its place.
     pub fn empties(self) -> bool {
         matches!(self, Lack::Unmounted | Lack::UnmountedApart | Lack::OwnTree)
+    }
+
+    /// Whether no backup of the system ever has it, mounted or not.
+    pub fn apart(self) -> bool {
+        matches!(self, Lack::UnmountedApart | Lack::OwnTree)
     }
 }
 
@@ -397,7 +409,8 @@ pub struct Problem {
     /// NAME `--key-file` takes.
     pub name: Option<String>,
     /// `disk_not_in_backup`'s: the old disks, as `--leave-out-disk` takes
-    /// them (a `bystanders` note's: the disks left alone).
+    /// them (a `bystanders` note's: the disks left alone).  `only_copy`'s,
+    /// with `os` and `images`: those that may be left out instead.
     pub disks: Vec<String>,
     /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
     /// Core`, `SteamOS`).
@@ -452,12 +465,25 @@ pub struct Problem {
     /// `only_copy`'s: it can't be told whether what is there is the one the
     /// dump found or one an earlier restore made.
     pub undated: bool,
+    /// `only_copy`'s: bko-holt doesn't know what is there but by its name
+    /// (BitLocker, ReiserFS), so the restore makes nothing in its place.
+    pub unrecognised: bool,
+    /// `only_copy`'s: an NTFS or exFAT, which the restore doesn't make either.
+    pub left_empty: bool,
     /// `only_copy`'s, where it is of several LVs: each one's own, the first
     /// being the one that the other fields are of.
     pub lvs: Vec<Problem>,
     /// `only_copy`'s of an md array: its partitions that nothing mounted, each
     /// with its type, in words (`md0p2 (ext4)`).  The backup may have the others.
     pub partitions: Vec<String>,
+    /// `only_copy`'s of an imported ZFS pool (`pool`): its volumes, and its
+    /// datasets that nothing mounted, by name.  No backup has them.  With a
+    /// volume there is no `way`.
+    pub datasets: Vec<String>,
+    /// Whether another mount hid one of those datasets.
+    pub hides: bool,
+    /// Whether the rescue stick made the backup, and hadn't opened that pool.
+    pub beside: bool,
     /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `mbr`, `gap` or
     /// `boot_areas`.
     pub what: Option<String>,
@@ -511,8 +537,13 @@ pub(crate) fn problem(p: &Value) -> Problem {
         container_at: st(p, "container_at"),
         unread: st(p, "unread"),
         undated: p.get_bool("undated") == Some(true),
+        unrecognised: p.get_bool("unrecognised") == Some(true),
+        left_empty: p.get_bool("left_empty") == Some(true),
         lvs: p.arr_at(&["lvs"]).iter().map(problem).collect(),
         partitions: strs(p, "partitions"),
+        datasets: p.arr_at(&["datasets"]).iter().filter_map(|d| st(d, "name")).collect(),
+        hides: p.arr_at(&["datasets"]).iter().any(|d| d.get_bool("hidden") == Some(true)),
+        beside: p.get_bool("beside") == Some(true),
         what: st(p, "what"),
         boots: st(p, "boots"),
         loader: p.get_bool("loader") == Some(true),

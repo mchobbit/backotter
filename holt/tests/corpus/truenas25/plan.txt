@@ -7,6 +7,7 @@
 # Notes:
 #   - ZFS: 25.10.6's datasets audit, data, home, root, var/log were clones of 25.10.8's snapshots; they come back as full copies (no snapshot is remade)
 #   - ZFS: 25.10.7's datasets audit, data, home, root, var/log were clones of 25.10.8's snapshots; they come back as full copies (no snapshot is remade)
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): boot-pool (96 KiB), boot-pool/ROOT (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 #   - fstab's /run/lock (tmpfs) isn't on the layout's disks; not mounted
 #   - ZFS dataset boot-pool/.system/cores was also mounted at /var/lib/systemd/coredump on the source: mounted at /var/db/system/cores only here (its files are restored once; the restored system mounts it again)
 #   - TrueNAS: 3 boot environments restored (active 25.10.8); GRUB reinstalled on 1 disk and 1 ESP, its menu rebuilt

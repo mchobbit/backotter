@@ -1834,6 +1834,8 @@ def lovelace_leave_out():
     for k in ((), keys):
         w(load("status", k, [("sda", CT), ("sdb", WD)]), STATUS_FRESH)
     w(load("plan", keys, [("sda", CT), ("sdb", WD)], 2, only=True), plan(cands, both, maps=[1, 2], keys_given=True, only=True, extra_problems=[NOT_IN_BACKUP]))
+    # Left out on Review, and no passphrase asked for what is left.
+    w(load("plan", maps=[("sda", CT)], erase=1, only=True, leave=out), plan(cands, ct, maps=[1], keys_given=True, only=True, left_out=out))
     with open(os.path.join(SC, scen, "README"), "w") as f:
         f.write("Hand-written by ../../make-disk-fixtures.py: lovelace, its sdb holding none of the backup\n"
                 "(disk_not_in_backup, audit 2026-12-14 A6) until --leave-out-disk sdb.\n")

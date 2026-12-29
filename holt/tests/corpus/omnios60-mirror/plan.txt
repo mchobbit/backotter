@@ -12,6 +12,7 @@
 #   - ZFS volume rpool/swap: made empty; archivers back up files, not zvols
 #   - ZFS: omnios-r151060-backup-1 (rpool/ROOT/omnios-r151060-backup-1) was a clone of omnios-r151060's snapshots; it comes back as a full copy (no snapshot is remade)
 #   - ZFS pool rpool: the inactive boot environments come back as full copies: about 811 MiB more than on the source
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): rpool/ROOT (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 
 # ---- partition ----
 # c3t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly, and the ESP c3t0d0s0 as the source's bytes (zeroed whole, then its non-zero runs)

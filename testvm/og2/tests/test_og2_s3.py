@@ -21,6 +21,7 @@ from og2lib import guestrt as GR
 from og2lib import hostrun as HR
 from og2lib import jobs as J
 from og2lib import listings as LS
+from og2lib import parity as P
 from og2lib import plants as PL
 from og2lib import props as PR
 from og2lib import regress as RG
@@ -465,6 +466,96 @@ class ListingTest(S3Case):
              "f": dict(e, holes=[], xattrs={"system.posix_acl_access": acl[:-16].hex()}, flags=0x1010)}
         got = sorted((d[1], d[2]) for d in LS.fsmeta_diffs(b, a))
         self.assertEqual(got, [("acl", "mask"), ("holes lost", "holes"), ("user-xattr", "user.*")])
+
+    # fsmeta.py's rules of 433282cf3, by both judges: fsmeta_diffs is og2's own copy of them.
+
+    ACL = "02000000" "01000600ffffffff" "04000400ffffffff" "20000400ffffffff"
+    KINDS = {"selinux": "other-xattr", "capability": "other-xattr", "trusted-xattr": "other-xattr"}
+
+    def judged(self, b, a, kind="file"):
+        """fsmeta_diffs of one KIND entry with B's fields and its restore with A's; fsmeta.differences
+        must find the same kinds."""
+        e = {"type": kind, "mode": 0o644, "uid": 0, "gid": 0, "mtime": 1, "atime": 1, "xattrs": {}, "flags": 0}
+        if kind == "file":
+            e.update(size=3, sha256="x", holes=False, hole_blocks=0)
+        before, after = {"p": dict(e, **b)}, {"p": dict(e, **a)}
+        ds = LS.fsmeta_diffs(before, after)
+        self.assertEqual({d[1] for d in ds}, {self.KINDS.get(k, k) for k in P.fsmeta().differences(before, after)},
+                         (b, a, kind))
+        return ds
+
+    def test_fsmeta_project_ids(self):
+        for b, a, differs in ((0, 42, True), (42, 0, True), (42, None, True), (42, 43, True), (42, 42, False),
+                              (0, 0, False), (0, None, False), (None, 0, False), (None, 42, False)):
+            for kind, ek in (("file", "file"), ("dir", "dir")):
+                ds = self.judged({"projid": b}, {"projid": a}, kind)
+                self.assertEqual([d[:4] for d in ds], [("p", "project ID", "projid", ek)] if differs else [], (b, a, kind))
+        self.assertEqual(self.judged({}, {"projid": 42}), [])                  # an older record: unknown
+        self.assertEqual(len(self.judged({"projid": 42}, {})), 1)
+
+    def test_fsmeta_other_type_is_only_that(self):
+        f = {"type": "file", "holes": True, "hole_blocks": 1, "projid": 0}
+        d = {"type": "dir", "projid": 42}
+        self.assertEqual([x[1] for x in self.judged(f, d)], ["type"])
+
+    def test_fsmeta_unreadable_xattrs(self):
+        self.assertEqual(LS.UNREADABLE, P.fsmeta().UNREADABLE)
+        eio, eperm = (LS.UNREADABLE + x.hex() for x in (b"EIO", b"EPERM"))
+        for name, good, kind, attr in (("system.posix_acl_access", self.ACL, "acl", "system.posix_acl_access"),
+                                       ("system.posix_acl_default", self.ACL, "acl", "system.posix_acl_default"),
+                                       ("user.a", "31", "user-xattr", "user.*"),
+                                       ("security.selinux", "6c", "other-xattr", "security.selinux"),
+                                       ("(list)", None, "other-xattr", "(list)")):
+            said = "absent" if good is None else f"{len(good) // 2} bytes"
+            for b, a, text in ((eio, eio, "unreadable (EIO) -> unreadable (EIO)"),
+                               (eio, eperm, "unreadable (EIO) -> unreadable (EPERM)"),
+                               (eio, good, f"unreadable (EIO) -> {said}"), (good, eio, f"{said} -> unreadable (EIO)"),
+                               (eio, None, "unreadable (EIO) -> absent"), (None, eio, "absent -> unreadable (EIO)")):
+                ds = self.judged(*({"xattrs": {} if v is None else {name: v}} for v in (b, a)), kind="dir")
+                self.assertEqual(ds, [("p", kind, attr, "dir", f"{kind}: p: {name} {text}")])
+
+    def test_fsmeta_unreadable_beside_a_loss(self):
+        # An unreadable ACL doesn't hide what else the restore lost, nor the other ACL's own class.
+        b = {"system.posix_acl_access": LS.UNREADABLE + b"EIO".hex(), "system.posix_acl_default": self.ACL,
+             "user.a": "31"}
+        ds = self.judged({"xattrs": b}, {"xattrs": {"system.posix_acl_access": self.ACL}}, kind="dir")
+        self.assertEqual(sorted(d[1:3] for d in ds), [("acl", "default:user-obj"), ("acl", "system.posix_acl_access"),
+                                                      ("user-xattr", "user.*")])
+
+    def test_bcachefs_project_id_0_is_none(self):
+        # By fsmeta.py's records and by the guest's own listing (getfattr -m - names it as well).
+        name = "bcachefs_effective.project"
+        stat = "P ./p\nS regular file|0|0|644|1|3|0,0|1.0|1.0\n"
+        for b, a, differs in ((None, "30", False), ("30", None, False), ("30", "300a", False), ("3432", "3432", False),
+                              (None, "3432", True), ("3432", None, True), ("30", "3432", True), ("3432", "30", True),
+                              ("3432", "3433", True)):
+            want = [("p", "other-xattr", name, "file")] if differs else []
+            ds = self.judged(*({"xattrs": {} if v is None else {name: v}} for v in (b, a)))
+            self.assertEqual([d[:4] for d in ds], want, (b, a))
+            src, dst = (LS.parse_listing(stat + (f"X {name}=0x{v}\n" if v else "")) for v in (b, a))
+            self.assertEqual([d[:4] for d in LS.listing_diffs(src, dst)], want, (b, a))
+        for v in (None, "", "30", "300a", "3000", "2030", "3030", "3432", "0a", "00", LS.UNREADABLE + b"EIO".hex()):
+            for n in (name, "user.project"):
+                xs = {} if v is None else {n: v}
+                self.assertEqual(LS.xattr_value(xs, n), P.fsmeta().xattr_value(xs, n), (n, v))
+
+    def test_fsmeta_only_diffs_make_sigs(self):
+        tree = C.generate(1, "linux-f2fs")
+        p = next(e["path"] for e in tree["entries"] if e["kind"] == "dir")
+        path = bytes.fromhex(p).decode("utf-8", "surrogateescape")
+        bad = {n: LS.UNREADABLE + b"EIO".hex() for n in ("(list)", "system.posix_acl_access")}
+        e = {"type": "dir", "mode": 0o755, "uid": 0, "gid": 0, "mtime": 1, "xattrs": bad, "projid": 0}
+        od = os.path.join(self.tmp, "od-fsmeta")
+        os.makedirs(od)
+        for x, rec in (("src", {path: e}), ("dst", {path: dict(e, projid=42)})):
+            with open(os.path.join(od, f"{x}.fsmeta.json"), "w") as f:
+                json.dump(rec, f)
+        raws = GR.raw_findings(GR.diffs_of("rustic-rustic", od, tree), tree, C.caps("linux-f2fs"), {"rustic": "v"},
+                               "artifacts/cases/1.case")
+        self.assertEqual(sorted((r["fields"]["fsmeta_kind"], r["fields"]["attr"], r["fields"]["entry_kind"]) for r in raws),
+                         [("acl", "system.posix_acl_access", "dir"), ("other-xattr", "(list)", "dir"),
+                          ("project ID", "projid", "dir")])
+        self.assertEqual(len({S.of(r)[2] for r in raws}), 3)
 
 
 # --- the job on a stand-in layer -----------------------------------------------------------------------

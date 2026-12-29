@@ -26,7 +26,10 @@ import sys
 
 from . import OG2_DIR, Og2Error, expand, sha256_hex
 
-STABLE = "1.94.1"                         # §7.2: every stable og2 build (og2-fuzz, plants/check-local.sh too)
+STABLE = "1.95.0"                         # §7.2: every stable og2 build (og2-fuzz, plants/check-local.sh too)
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX = "-C llvm-args=-unroll-runtime=false"
 BUILD_TIMEOUT_S = 3600
 RUN_TIMEOUT_S = 300
 
@@ -65,8 +68,11 @@ class Runner:
         self.timeout = timeout
 
     def cmd(self, argv, cwd=None, env=None, timeout=None):
+        full = dict(os.environ, **(env or {}))
+        if "RUSTFLAGS" in (env or {}):
+            full.pop("CARGO_ENCODED_RUSTFLAGS", None)   # (cargo would take it instead of RUSTFLAGS)
         try:
-            r = subprocess.run(argv, cwd=cwd, env=dict(os.environ, **(env or {})), stdout=subprocess.PIPE,
+            r = subprocess.run(argv, cwd=cwd, env=full, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                timeout=timeout or self.timeout or RUN_TIMEOUT_S)
         except FileNotFoundError as e:

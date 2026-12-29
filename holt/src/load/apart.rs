@@ -5,7 +5,9 @@
 //! a filesystem of another system (UFS, erofs).  A restore leaves its
 //! partition empty, and no backup of such a system ever has what is on it.  On
 //! an LV or an md array there, which load puts back where it was, what is left
-//! of it isn't cleared; and an md array comes back without its partitions.
+//! of it isn't cleared; and an md array comes back without its partitions.  So
+//! is what was mounted on a data disk whose volume group is on the
+//! system's disk too (`unbacked::on_a_tied_disk`).
 //! `dump` warns of each, and `load` notes it; where the target of a restore
 //! holds it right now, load refuses the plan (load/unbacked.rs
 //! `only_copy_problems`) unless `--accept-empty` names it, but for `SteamOS`'s
@@ -17,6 +19,10 @@
 //! partition, so the dump says which it is (`unrecognised`).  A target load
 //! looks at itself, as a dump older than that doesn't say it: what an earlier
 //! restore made there is blank, as the partition stage clears it.
+//!
+//! On any other system the same goes for what udev has a name for and no probe
+//! knows, where nothing had it in use (`by_name`): only what is named, as a
+//! partition may well hold what is no one's (a boot loader's code).
 //!
 //! Nothing is said of a partition that is there for something else (`quiet`),
 //! as long as neither a probe nor udev knows better, or that is the system's
@@ -30,6 +36,7 @@ use super::unbacked::{self, FILLED, LEFT_EMPTY, Unbacked};
 use crate::bytes::ByteSource;
 use crate::json::{Obj, Value};
 use crate::mounts::FstabEntry;
+use crate::other::Family;
 use crate::parttable::Table;
 use crate::sys::Sys;
 
@@ -242,12 +249,81 @@ fn holds(layout: &Layout, n: &str, quiet: bool) -> Option<(Holds, bool)> {
     Some((of, true))
 }
 
-/// Every such partition of LAYOUT, and what is in LUKS, on LVM or on md there.
+/// Every such partition of LAYOUT, and what is in LUKS, on LVM or on md there;
+/// and those of `by_name`.
 pub(crate) fn all(layout: &Layout) -> Vec<Apart> {
     let all = by_type(layout).into_iter();
     let known = |a: &Apart| a.seen || !matches!(a.holds, Holds::Unknown(_));
     all.filter_map(|(a, quiet)| (!quiet || known(&a)).then_some(a))
+        .chain(by_name(layout))
         .collect()
+}
+
+/// Each device of LAYOUT that `named` has a type for: a whole disk with no
+/// table on any system but `SteamOS`; a partition, an LV, an md array and what
+/// is in LUKS where the backup isn't the system's own tree.  (An md array's
+/// partitions are `unbacked::lost_md_partitions`'.)
+fn by_name(layout: &Layout) -> Vec<Apart> {
+    // DECISION(only-copy-unknown-type): a restore in place over something with a type that udev
+    // names and bko-holt doesn't know (BitLocker, ReiserFS), which nothing had in use at the
+    // backup, is refused until --accept-empty. What has no name gets a note at most. Alternative:
+    // only a note. User, 2026-12-28.
+    if super::steamos::of(&layout.v).is_some() {
+        return Vec::new();
+    }
+    let any = crate::covered::tree_of(&layout.v).is_none();
+    let parts = layout.disks.iter().flat_map(|d| &d.parts);
+    let parts = parts.filter(|p| !p.extended).map(|p| p.name.as_str());
+    let over = ["md_arrays", "dm_devices"].into_iter();
+    let over = over.flat_map(|k| layout.arr(&["storage", k]));
+    let over = over.filter_map(|d| d.get_str("name"));
+    let disks = layout.disks.iter().map(|d| d.name.as_str());
+    disks
+        .chain(parts.chain(over).filter(|_| any))
+        .filter_map(|n| {
+            Some(Apart {
+                dev: n.to_string(),
+                holds: Holds::Unknown(Some(named(layout, n)?)),
+                at: Vec::new(),
+                seen: true,
+            })
+        })
+        .collect()
+}
+
+/// The type that the dump has for what is on device N of LAYOUT and no probe
+/// knows, if no backup has it: nothing had it mounted or open, nor is it a
+/// layer or a snapshot of an LV.  Not one that fstab mounts, or that was
+/// mounted: load refuses that on any target (load/unrecognised.rs).
+pub(crate) fn named(layout: &Layout, n: &str) -> Option<String> {
+    // (Of a `FreeBSD` dump, geom.rs `unknown` has these, by the first bytes.)
+    if Family::of_layout(&layout.v) == Some(Family::FreeBsd) {
+        return None;
+    }
+    let d = layout.device(n)?;
+    // (A member of firmware RAID is a part of its array.)
+    let ty = d.str_at(&["unrecognised", "type"])?;
+    let ty = Some(ty).filter(|t| !t.ends_with("_raid_member"))?;
+    let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
+    let some = |k: &str| !d.arr_at(&[k]).is_empty();
+    let on = |list: &str| {
+        let mut entries = layout.arr(&["storage", list]).iter();
+        entries.any(|e| e.get_str("device") == Some(n))
+    };
+    let layer = |d: &Value| d.str_at(&["dm", "lv_layer"]).map(str::to_string);
+    let cow = |x: &String| layout.device(x).and_then(layer).as_deref() == Some("cow");
+    let used = some("holders")
+        || some("mounted_at")
+        || ["raw_partition", "raw_volume", "esp_image"]
+            .into_iter()
+            .any(set)
+        || ["mounts", "backup_sources", "swaps"].into_iter().any(on)
+        || layer(d).is_some()
+        || layout.slaves(n).iter().any(cow)
+        || super::unrecognised::named(&layout.v)
+            .iter()
+            .any(|x| x.dev == n);
+    (!used).then(|| ty.to_string())
 }
 
 /// The same, with those that aren't said for their partition's type (`quiet`),
@@ -268,7 +344,7 @@ fn by_type(layout: &Layout) -> Vec<(Apart, bool)> {
         .filter_map(|(n, quiet)| {
             let (holds, seen) = holds(layout, n, quiet)?;
             let dev = n.to_string();
-            let at = unbacked::extra_at(layout, n)?;
+            let at = unbacked::extra_at(layout, n).or_else(|| unbacked::on_a_tied_disk(layout, n))?;
             let it = Apart {
                 dev,
                 holds,
@@ -321,6 +397,11 @@ pub(crate) fn blank(dev: &dyn ByteSource) -> bool {
         })
     };
     same(0) || same(0xff)
+}
+
+/// The same of the device at PATH, or it can't be opened.
+pub(crate) fn is_blank(sys: &Sys, path: &str) -> bool {
+    sys.open_dev(path).is_none_or(|f| blank(&f))
 }
 
 /// The partition of target T that is P of disk D of the source: in a GPT by
@@ -387,7 +468,7 @@ pub(crate) fn found(
         same_kind.any(|c| {
             let shows = c.to_json();
             if id(&p.content) && id(&shows) {
-                unbacked::same_container(&p.content, &shows, false)
+                unbacked::same_container(&p.content, &shows)
             } else {
                 here
             }
@@ -395,6 +476,31 @@ pub(crate) fn found(
     };
     let mut on = std::iter::once(&t.b).chain(t.parts.iter());
     on.find(is_it).map(crate::blockdev::BlockDev::dev_path)
+}
+
+/// Where target T is whole disk D of the source, which holds what no probe knows
+/// (`by_name`): its device, and whether it is that disk for sure, by its
+/// identity; where one of the two has none, it may be, if it is as big.  Or why
+/// that disk can't be read.
+pub(crate) fn found_whole(
+    sys: &Sys,
+    t: &TargetDisk,
+    d: &Disk,
+) -> Option<Result<(String, bool), String>> {
+    let same = super::target::same_identity(d, &t.b);
+    let may = !super::target::other_disk(d, &t.b) && t.b.size_bytes == d.size_bytes;
+    if !(same || may) || t.table.is_some() {
+        return None;
+    }
+    let (there, why) = super::target::read_dev(sys, &t.b, |f| {
+        let found = crate::probe::probe_all(f);
+        (found.is_empty() && !blank(f), found.is_empty())
+    });
+    match there {
+        Some((true, _)) => Some(Ok((t.b.dev_path(), same))),
+        Some((_, false)) => None,
+        _ => why.map(Err),
+    }
 }
 
 /// How the dump's and the plan's words call device N of LAYOUT: an LV as VG/LV,
@@ -439,7 +545,7 @@ pub(crate) fn dumped(
                 if quiet && name.is_none() && by_udev.as_deref().is_none_or(no_files) {
                     continue;
                 }
-                if sys.open_dev(&path).is_none_or(|f| blank(&f)) {
+                if is_blank(sys, &path) {
                     continue;
                 }
                 *name = by_udev.or(name.take());
@@ -540,14 +646,25 @@ impl Builder<'_> {
     }
 
     /// A WARNING note, `not_restored`, for each of `all` that the dump saw
-    /// something on: it comes back empty (`closed_lv_note` has a LUKS
+    /// something on: it comes back empty (a whole disk isn't made: target.rs's
+    /// note says what is on it; `closed_lv_note` has a LUKS
     /// container's, and an md member's on an LV, commands.rs `md_partitions` a
     /// partition table's, load/steamos.rs `SteamOS`'s); and each of them for `only_copy_problems`, which looks at the target.
     pub(crate) fn apart_notes(&mut self) {
-        let Some((os, tree)) = unbacked::own_tree(&self.layout.v) else {
+        if super::steamos::of(&self.layout.v).is_some() {
             return;
-        };
+        }
+        let own = unbacked::own_tree(&self.layout.v)
+            .map(|(os, tree)| format!("the backup of {os} is its own tree, {tree}"));
         for a in all(self.layout) {
+            // (left_out.rs has a note, and a question, of its own.)
+            if super::left_out::is(self.layout, &a.dev) {
+                continue;
+            }
+            if self.layout.disk(&a.dev).is_some() {
+                self.unbacked.push(Unbacked::apart(self.layout, &a));
+                continue;
+            }
             let part = self.layout.disks.iter().flat_map(|d| &d.parts);
             let part = part.map(|p| &p.name).any(|n| *n == a.dev);
             // (What is in LUKS can't be seen on a target.)
@@ -563,11 +680,11 @@ impl Builder<'_> {
             {
                 continue;
             }
-            let own = format!("the backup of {os} is its own tree, {tree}");
             let (why, what) = if a.at.is_empty() {
-                (format!("{}, and {own}", a.holds.unread()), "unmounted_fs")
+                let and = own.as_ref().map_or(String::new(), |o| format!(", and {o}"));
+                (format!("{}{and}", a.holds.unread()), "unmounted_fs")
             } else {
-                let at = a.at.join(", ");
+                let (at, own) = (a.at.join(", "), own.clone().unwrap_or_default());
                 let why = format!("it was mounted at {at} when the dump was made, but {own}");
                 (why, "not_in_tree")
             };

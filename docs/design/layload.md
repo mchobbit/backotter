@@ -624,7 +624,14 @@ live on.
   group in the dump, or a member of no md array in it, gets a note: nothing
   is made on it and nothing puts its content back (`closed_lv_note`).  Since
   2026-12-28 a restore in place over the LUKS container or the md member is
-  refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`).
+  refused too, until `--accept-empty VG/LV` (`only_copy`, `lost_lv`), as is one
+  over a filesystem on an md array that runs on an LV.  So it is, since that day, on a data disk of a system whose backup is its own tree
+  (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core), where the backup has the
+  image of a raw volume beside it; `--leave-out-disk` is the other way there.
+  Where the volume group is on that system's own disk too, that way isn't
+  there, and what was mounted on the data disk is refused as well: an LV, and
+  on KDE Linux, Tiny Hat and Ubuntu Core a plain partition or an md array too
+  (`on_a_tied_disk`; the user, 2026-12-28).
 - Raw volumes (`raw_volume` in the dump, `load/rawvol.rs`): an unmounted LV
   that is a Qubes volume, a thin snapshot or the origin of one, or that
   holds a partition table or nothing load can make, comes back as its
@@ -1387,8 +1394,14 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   than being a problem; `plan` says as what (see `assemble`).  Not a raw
   volume that load makes something on (a LUKS container, LVM, md, ZFS, a
   btrfs over other devices too): that is refused with it or without, and the
-  source must be dumped and backed up again (qubes.md).  One LV each
-  time; a name that isn't such an LV is a problem.  Also a boot area the
+  source must be dumped and backed up again (qubes.md).  One name each
+  time; one that answers for nothing is a problem.  Also what no backup has
+  and a target holds now (`only_copy`; only-copy-rule.md): `DEV`, a partition,
+  disk, array or LV by its name in the layout (`sda3`); a ZFS pool, one of its
+  devices, or a volume or dataset of it (with all below it); a partition,
+  array or container with content that only udev has a name for, which is
+  erased, with nothing made there; and a target that isn't blank (`/dev/vdb`),
+  for what bko-backup left out.  Also a boot area the
   dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
   a partition, or the whole source disk for boot code in none; the restore
   goes on without it, and `plan` says what is left to do.  A disk that
@@ -1431,7 +1444,16 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   raw volume's image of (an LV that is a virtual machine's disk) but not the
   files that were mounted beside it, or (2026-12-25) of a ZFS pool that was
   imported there; left out, that image isn't written
-  either.  Such a pool whose disk can't be left out, as it is on the system's
+  either.  Where nothing was mounted or imported there, the disk is made, and
+  what is on another LV of it (a filesystem mounted nowhere, a LUKS container
+  that was closed, a member of an md array that wasn't running), or on a
+  partition of an md array there that nothing had mounted, is refused
+  only in a restore in place, until `--accept-empty` names it or
+  `--leave-out-disk` the disk (`only_copy`; the user, 2026-12-28); bko-rescue
+  and bko-stick-restore offer both.  The rule behind these, for every kind of
+  device, for a ZFS pool's volumes and unmounted datasets, and for what only
+  udev has a name for (BitLocker, ReiserFS), is in only-copy-rule.md.  So a disk
+  with raw volumes alone may be left out too.  Such a pool whose disk can't be left out, as it is on the system's
   own disk, wholly or with one device, is refused until `--accept-empty`
   names one of its devices.  SRC is the layout's name for it (`sdb`, or
   `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
@@ -2212,7 +2234,9 @@ The JSON records how each container was made but never a key.
   size, sector size, data offset (`--offset`), header and keyslot area sizes,
   label, subsystem and UUID, and the KDF (argon2id, argon2i or pbkdf2) and
   cost of the source's passphrase keyslot: on deepin the one its own
-  `usec-full-crypt` token names, else the first that no token names.  With
+  `usec-full-crypt` token names, else the first that no token names and
+  that isn't known to be a key file's (crypttab's: "Keys follow the original
+  system", below).  With
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
   default, benchmarked on this machine.  A LUKS2 container GRUB reads /boot
   through has a rule of its own, next.  The keys follow how the original
@@ -2245,8 +2269,9 @@ The JSON records how each container was made but never a key.
      - when one of them is argon2 and the source's GRUB is 2.14 or later, or
        the dump doesn't give its version: the passphrase's may be that one,
        and every PBKDF2 one a key file's, whose cost can be far below what a
-       typed passphrase needs (the dump doesn't try crypttab's key file, nor
-       one only the initramfs knows of);
+       typed passphrase needs (the dump's record of crypttab's own key file
+       counts only where that has the first keyslot, 7, and the dump doesn't
+       try one only the initramfs knows of);
      - when the PBKDF2 ones don't all have the same hash: the one with the
        most iterations may be a key file's, and GRUB may not open a keyslot
        by its hash (`grub-install` and the like take a LUKS2 container to
@@ -2281,6 +2306,17 @@ The JSON records how each container was made but never a key.
      first keyslot's: that one can be unbound (`cryptsetup luksAddKey
      --unbound`), with a key of its own, of another size than the volume
      key.
+  7. Where the dump found crypttab's key file opening the first keyslot that
+     no token names, and crypttab has no `key-slot=` (the user's decision,
+     2026-12-28), that keyslot is left out altogether: 3 chooses among the
+     rest, and 4 doesn't look at it, however many iterations it has.  Left
+     out too are the PBKDF2 ones under 100000 iterations, a random key's;
+     where only such ones are left, nothing is copied, and a note says so.
+     Nor is it when the one to copy has a hash that is neither sha256 nor
+     the source's volume key digest's, which GRUB checked: the one GRUB
+     opened may be among those left out, and GRUB may not know this hash.
+     The benchmarked keyslot's hash is the digest's then.
+     (Where it is the only keyslot no token names, it stays, as in 2.)
 
   Known limits: an older GRUB with argon2 patched in is taken for the
   release when its package has GRUB's usual name, or it isn't in the system
@@ -2532,8 +2568,23 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   iterations), and its PBKDF2's hash or else the volume key digest's, as
   without the record.  The other keys keep out of its number as for a
   recorded `key_files` slot, above: the temporary key takes the highest
-  other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest;
-  their costs stay as they were.  Where the source had that one slot only
+  other slot, the passphrase GRUB asks for (or `--key-file`'s) the lowest.
+  Their cost is the first keyslot's that no token holds.  Where that is the
+  key file's, and a passphrase stays in the container (`--key-file`'s, or the
+  one GRUB asks for), it is the next one's: the passphrase keeps its own (the
+  user's decision, 2026-12-28; until then it got the key file's, which can be
+  far too low for a passphrase).  Passed over on the way: a PBKDF2 keyslot
+  under 100000 iterations, a random key's, unless the key file's own has
+  fewer still; in LUKS2 a keyslot whose key has another size than the volume
+  key (`luksAddKey --unbound`; one of the same size can't be told, and lends
+  its cost); in LUKS1 one that clevis holds.  Where several other keyslots
+  are left, the passphrase takes the first usable one's cost, since the dump
+  can't tell whose it is.  With none left, the cost is the
+  key file's, as before: the key file may hold the passphrase itself.  LUKS1's
+  is the record's `other_iterations`, which the dump has only where the key
+  file's slot is the first active one.  Where GRUB reads /boot through a LUKS2
+  one, its rule 7, above, decides.
+  Where the source had that one slot only
   and `--key-file` gives a key, that key has slot 0 and the file
   cryptsetup's choice.  crypttab's `key-slot=` decides the numbers where it
   is there.  With no record, or one that doesn't fit, all is as in the next
@@ -2689,7 +2740,8 @@ btrfs geometry and features.
   f2fs, nilfs2, JFS (not with an external log), bcachefs (on one device,
   unencrypted), FAT and swap, and on the other systems their own (UFS/FFS,
   HAMMER2, BFS, ZFS).  NTFS and exFAT partitions, say a Windows install next
-  to Linux, are left empty, and `plan` says so;
+  to Linux, are left empty, and `plan` says so (and refuses to erase one that
+  nothing had mounted on its own disk, until `--accept-empty`);
 - multipath, dm-integrity and dm-verity devices;
 - a PCLinuxOS root on LUKS, LVM or md RAID (its nash image;
   docs/design/pclinuxos.md).
@@ -2731,7 +2783,7 @@ is that the half that erases disks is also on every machine that's backed
 up, which is why `plan` is the default, nothing is written without
 `--commit`, and disks in use are refused.
 
-It keeps dump's rules: no dependencies, builds with Debian 13's cargo, and
+It keeps dump's rules: no dependencies, builds with cargo alone, and
 the system's own tools for every write.
 
 ## Decisions (2026-11-05)

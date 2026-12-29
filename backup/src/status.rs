@@ -125,7 +125,10 @@ fn command_of(line: &[u8]) -> Option<&'static str> {
         Command::Setup { .. } => Some("setup"),
         Command::Stick { .. } => Some("stick"),
         Command::StickRepair { .. } => Some("stick repair"),
-        Command::Help | Command::Version { .. } | Command::Status { .. } => None,
+        Command::Help
+        | Command::Version { .. }
+        | Command::Status { .. }
+        | Command::VerifyRelease { .. } => None,
     }
 }
 
@@ -305,8 +308,12 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
     let (runs, running) = last_runs(&paths.logs, &|| h.lock_holder());
     let mut machine = None;
     let look = run::Opening::Look;
-    let backups =
-        run::open_repository(h.host(), &st, look, &mut machine, None, &mut |_| {}).map(|o| {
+    let backups = h
+        .open_bundle(&mut |_| {})
+        .and_then(|p| {
+            run::open_repository(h.host(), &st, &p, look, &mut machine, None, &mut |_| {})
+        })
+        .map(|o| {
             let (checked, unchecked, damaged_tagged) = sort_out(&o.snaps);
             let missing = checked.map_or(0, files_missing);
             let checked = checked.map(|s| {
@@ -443,6 +450,11 @@ pub fn human(s: &Status) -> String {
                 ));
             }
         }
+        // Not the repository's fault: nothing asked it.
+        Err(e) if matches!(e.code, "bundle" | "upgraded" | "two_bundles") => o.push(format!(
+            "the repository wasn't read, as BackOtter's own programs can't be used now ({}): {}",
+            e.code, e.text
+        )),
         Err(e) => o.push(format!(
             "the repository can't be read now ({}): {}",
             e.code, e.text
@@ -684,6 +696,17 @@ mod tests {
             "{h}"
         );
         assert!(h.contains("can't be read now (target_absent)"), "{h}");
+        // The bundle's fault isn't called the repository's.
+        let mut s = s;
+        for code in ["bundle", "upgraded", "two_bundles"] {
+            s.backups = Err(Stop::new(crate::exit::Exit::Failed, code, "why"));
+            let h = human(&s);
+            assert!(
+                h.contains(&format!("programs can't be used now ({code}): why\n")),
+                "{h}"
+            );
+            assert!(!h.contains("repository can't be read"), "{h}");
+        }
         assert!(h.contains("check --repair"), "{h}");
         assert!(h.contains("no stick written yet"), "{h}");
         assert!(
@@ -696,7 +719,6 @@ mod tests {
         assert_eq!(d.get("damaged"), Some(&Value::Bool(true)));
         assert_eq!(d.get("running"), Some(&Value::Null));
         // The newest goes on.
-        let mut s = s;
         let newest = &mut s.runs.as_mut().unwrap()[0];
         newest.code = RUNNING.into();
         newest.text = String::new();
@@ -745,6 +767,7 @@ mod tests {
     fn commands_named() {
         for (line, name) in [
             ("/usr/local/lib/backotter/bko-backup run", Some("run")),
+            ("/usr/libexec/backotter/bko-backup run", Some("run")),
             ("bko-backup run --json --dry-run", Some("run --dry-run")),
             ("bko-backup check --full", Some("check")),
             ("bko-backup check --full --repair", Some("check --repair")),

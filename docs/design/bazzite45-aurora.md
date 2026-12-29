@@ -2,8 +2,11 @@
 
 2026-12-26. Asked for by the user after a comparison with DistroWatch's top
 100. **Approved by the user 2026-12-26, with every recommended choice.** P1 is
-done ("What P1 found", at the end). P2 is committed and its tests pass, but no
-restore has been run yet ("What P2 did", after that). It extends
+done ("What P1 found", at the end), and so is P2 ("What P2 did", after that).
+P3 is done too ("What P3 found"): its restore tests passed on all three systems,
+and the user approved the restore comparison on 2026-12-28. P4 has registered
+`kinoite45` and is done ("What P4 did"): HoltTest2, SticTest2 and GuestTest2 all
+pass. This document extends
 docs/design/bazzite.md, which holds the design; only the differences are here.
 *Check* marks what no one has seen on a running 45 system yet.
 
@@ -175,7 +178,7 @@ Compared with `kinoite44` as built on 2026-11-11:
   Anaconda 45 and `bootc install` both set this at install time (from their
   sources). A Bazzite upgraded from 44 should therefore keep the old form, so
   **both forms must work.** load's check of the entries should pass with the new form, because it
-  follows the link; no restore has shown it yet.
+  follows the link; P3's restores showed that it does.
 - **fstab mounts /boot with `ro`** (44: `defaults`). Anaconda 45 writes this for
   every ostree or bootc install (from its source). load's plan leaves the `ro`
   out while it restores, as it must.
@@ -192,9 +195,9 @@ Compared with `kinoite44` as built on 2026-11-11:
 
 All three exit with 3. To see past that, dump ran in a mount namespace of its
 own where os-release said 44 (and, for Aurora, `ID=bazzite`). So **dump
-has not yet run on a system it knows as `aurora`.** Load planned a restore to a
-blank disk: no problems, and the same format, mount and `efibootmgr` commands
-for all three.
+had not yet run on a system it knows as `aurora`** (P3 did that). Load planned a
+restore to a blank disk: no problems, and the same format, mount and
+`efibootmgr` commands for all three.
 
 ### bootc's composefs backend
 
@@ -366,7 +369,7 @@ IMAGE_VERSION="45.20261222.1"
 ## What P2 did
 
 2026-12-27. **State: the code is committed. bko-holt's full test suite and
-bko-mondo's tests pass. No restore has been run: P3 does the restores.** What a
+bko-mondo's tests pass. No restore was run in P2: P3 did the restores.** What a
 restore writes should be the
 same as before, for every system that was supported already. One line of `load`
 was changed to keep it so: `load` takes a directory on the ESP that has the name
@@ -406,8 +409,8 @@ loader is in `EFI/fedora`.
 
 **Left for later pieces**
 
-- P3: any restore. What a Bazzite upgraded from 44 really has in its boot
-  entries is seen only in P5.
+- P3: any restore (done since). What a Bazzite upgraded from 44 really has in
+  its boot entries is seen only in P5.
 - P4: `kinoite45` in `testvm/test2/classes.json`, the limits, estimates and
   RAM sizes, SticTest1 and HoltTest1's family 1F, `holt/tests/corpus`, and
   bko-mondo's `tests/matrix.tsv`, which has a row for each guest.
@@ -416,3 +419,160 @@ loader is in `EFI/fedora`.
   off, from the rescue stick) looks for an `/etc/fstab` and an os-release at the
   top of a file system. By its code it opens neither kind of image-based system
   here; that was not tried.
+
+## What P3 found
+
+2026-12-28, on Clementi. **State: HoltTest1 passed on all three systems, and the
+user approved the comparison the same day.** bko-holt 0.2.6 was built from
+958a9cc54, which includes P2, and read each system's real os-release. The
+archiver was the shipped rustic-bko (round rel22). The images are P1's, by the
+same digests. No restore output had to change.
+
+| | Kinoite 45 | Bazzite 45 | Aurora 45 |
+|---|---|---|---|
+| Run | `p3k2/kinoite45` | `p3b1/kinoite45-bazzite` | `p3a1/kinoite45-aurora` |
+| Result | PASS | PASS | PASS |
+| Time | 23 min 20 s | 16 min 52 s | 16 min 58 s |
+| Default deployment | Kinoite 45 | Bazzite 45 | Aurora 45 |
+| Rollback deployment | Kinoite 45 | Bazzite 45 | Kinoite 45 |
+| Both boot, before and after | yes | yes | yes |
+| Failed units, default | `systemd-remount-fs` | `bootloader-update` | both of these |
+| Failed units, rollback | `systemd-remount-fs` | `bootloader-update` | `systemd-remount-fs` |
+| Dump's warnings | none | none | none |
+| `ostree fsck` | 66 commits, no errors | 323, no errors | 323, no errors |
+| Paths compared | 540,225 | 828,124 | 713,988 |
+| Peak disk | 12.3 GiB | 18.1 GiB | 18.6 GiB |
+
+The failed units were the same before the backup and after the restore. The
+records are in `/bkoscratch/holttest1d/<run>` on Clementi: `report.txt`,
+`logs/fsjudge.txt` (files), `logs/judge.txt` (dumps), and `logs/probe-src.txt`
+and `logs/probe-dst.txt`.
+
+**The same before and after**, by a read-only script run in both systems
+(`HT_PROBE`): the repository's config, refs and origins, the composefs digests,
+the boot links and entries, a hash of each file in /boot and on the ESP,
+bootupd's state, grubenv, fstab with its `ro` for /boot, the mounts, and the
+changes in /etc. On Kinoite and Bazzite one line differs: `systemd-run` printed
+an "invocation ID" before the restore and not after.
+
+**Differences in the files.** The judge counted none. It set these aside, under
+its existing rules:
+
+| | Kinoite 45 | Bazzite 45 | Aurora 45 |
+|---|---|---|---|
+| Hard-linked symlinks restored as separate symlinks | 95,928 | 132,646 | 109,819 |
+| `var/log/bko-holt` and its `load.log`, added by load | 2 | 2 | 2 |
+| Time of `var/log`, changed by that | 1 | 1 | 1 |
+
+The archivers link regular files again, but not symlinks. Those symlinks are all
+in `ostree/deploy` and `ostree/repo`. Each one has the right target, owner,
+label and times, and every regular file kept its links. A second script, which
+sets nothing aside, listed the same paths and no others.
+
+**Differences in the dumps.** None in 837, 842 and 846 fields. Set aside: 32, 35
+and 40 fields that a new file system or a new boot always changes (times, space
+used, btrfs generations and subvolume UUIDs, zram and, on Aurora, device
+numbers).
+
+**load's warnings.** Two lines in each run: 19 files on the ESP had the inode
+flag 0x40000000, which the file system there doesn't take. Other guests' runs
+have the same lines. The comparison shows no difference in flags.
+
+**bootc's composefs backend.** Aurora 45 was installed with it, booted, and
+refused by dump with exit 3 and the message P2 wrote.
+
+**One change to the harness.** HoltTest1 picks the rollback by writing grubenv,
+which failed on the first Kinoite run (`p3k1`) because 45 mounts /boot `ro`.
+For guests named `kinoite45*` it now makes /boot writable for that one command
+and then `ro` again. The judge and its lists are unchanged. The code is a
+`# t2-only: ro-boot` block in `ht1.sh`, which keyed no HoltTest cell then (since P4,
+only `holt:kinoite45`).
+
+**What later pieces should know**
+
+- P4: `kinoite45`'s entry in `testvm/test2/holt/spec.json` needs
+  `only:testvm/holttest1d/ht1.sh#ro-boot`, as openKylin's has for `kylin`. Then
+  `ro-boot` can come out of `BY_HAND` in `testvm/test2/stic/check-manifests.py`.
+- These runs worked on an SSD (`HT_RAM=0`), not in RAM. The memory peak was
+  5.0 GiB, for Bazzite.
+- Not tested: Bazzite's or Aurora's own installer's layout (P5, P6), and the
+  shipped bko-holt in `holt-bin`, which P3 didn't use.
+
+## What P4 did
+
+2026-12-28. **State: `kinoite45` is registered beside `kinoite44`. Its corpus dump
+and golden plan are in, and the guest is published to vm-store as
+`i5def7af1ec31c421`, on all six hosts. P4 is done:
+HoltTest2, SticTest2 and GuestTest2 all pass.** Merged into `main` as ccd9fc0de.
+
+**The first runs (2026-12-28)**
+
+- **HoltTest2:** PASS on Cinqcent, in the RAM disk (`t2h-20261228T1912-4e86`,
+  12 min 51 s). 0 differences in the files and in the dumps, and the restored
+  rollback boots. Peaks: 9.1 GiB of RAM disk and 3.9 GiB of memory.
+- **SticTest2:** PASS on Clementi (`t2s-20261228T2050-0cf4`, round rel22), and
+  `kinoite44` again on Cage, as the fix below changed its check too. Before that, by
+  hand: the first trial's pass was false ("The false pass", below), and trial
+  `p4t2`, with the fix, gave 64 PASS, 8 LIMIT and 0 FAIL on both, need for need the
+  same.
+- **GuestTest2:** PASS on Cage (`t2v-20261228T2049-90d1`). The first run
+  (`t2v-20261228T1913-c307`, Chopin) found no fault, but 24 log lines were new for
+  this guest. 23 are accepted for `kinoite44`; the other is `systemd-tmpfiles[N]:
+  fchmod() of / failed: Read-only file system`. The user accepted all 24 on
+  2026-12-28.
+
+**Registered**
+
+- **Test2:** a HoltTest2 source in family 1F, a GuestTest2 guest and a SticTest2
+  check. Nothing is held (`holds.json`), because its dump is in the corpus.
+- **HoltTest1:** families, `holttest1all.batch`, the RAM-disk size (14 GiB, and
+  5 GiB of memory) and RescueGrind1's list. The size is measured: the peaks of
+  P3's run `p3k2`, by `ram-size.sh`'s rule. It is one run, on an SSD.
+- **The `ro-boot` block** in `ht1.sh` now keys `holt:kinoite45`, and only that.
+  A second block of that name makes HoltTest1 fail if the report lacks the
+  restored rollback's boot, as it does for `kinoite44`.
+- **SticTest1:** `testvm/stictest1/kinoite45/check.sh`. All that runs in the guest,
+  and the judge, are `kinoite44`'s files. Two of them changed after the trial.
+- **Corpus:** the dump of `p3k2`, collected and redacted by the usual tools. The
+  golden plan differs from `kinoite44`'s only in what newer dumps say of FAT,
+  btrfs and ext4's orphan file size (`orphan_file_size=128`).
+- **bko-mondo:** a row that says Mondo can't back it up, as for `kinoite44`.
+- **`rebuild-one.sh`** can build it again. It takes what the `:45` tag names then.
+
+**The false pass (trial run `p4t1` on Cinqcent, 2026-12-28)**
+
+- **What happened:** the check passed with one result, the non-root backup. The
+  judge had crashed for btrfs, ext4 and vfat, so nothing had judged them.
+- **Cause:** Fedora 45 has Python 3.15, which no longer has `load_module()`.
+  `kinoite44`'s `judge.py` loaded `fsmeta.py` with it. `inner.sh` ignored the crash,
+  and `check.sh` looked only for FAIL lines.
+- **Fix:** `judge.py` loads `fsmeta.py` in a way that Python 3.13 to 3.15 all have. A
+  judge that crashes or gives no result is now a FAIL for its file system, in
+  both Kinoite checks, and `NEED_FILTER` can't hide it. Unit tests cover both.
+- **What the trial's records say:** the fixed judge, run on the Mac on a copy of
+  them, gives no FAIL: 65 passes and 8 limits with the non-root line, as many as
+  `kinoite44` has. This doesn't replace a new run.
+
+**Estimates, not measurements**
+
+- SticTest2's time (404 s) and GuestTest2's (951 s) are `kinoite44`'s. The 951 s is
+  the median of its 57 measured runs, passed or not.
+- HoltTest2's (1400 s) is measured, but on a busy host's SSD. In a RAM disk it
+  should be shorter.
+
+**Known limits carried over from `kinoite44`**
+
+- GuestTest2: the four that `kinoite44` has. P1 and P3 saw two of them on 45: the
+  failed `systemd-remount-fs`, and so the state "degraded". P3 also saw one error
+  from `findmnt --verify`, but not its text. The fourth, `/` shown as full, is
+  expected of composefs.
+- SticTest2: `kinoite44`'s four btrfs and three FAT limits. One of them, the
+  restore onto `compress=zstd:1`, stays listed although `kinoite44`'s own runs have
+  always passed it. The trial's records pass it too.
+- **Added after the trial:** `kinoite44`'s two ext4 limits (birth times; project
+  IDs), which the user accepted for 45 on 2026-12-28.
+
+**Not registered, on purpose**
+
+- BackShot2: `kinoite45` is in its `EXCLUDE` list, as "later". The user chose to
+  keep `kinoite44` whole there; that choice is still to be made for this one.

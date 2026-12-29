@@ -111,9 +111,9 @@ maxlen() { # libFuzzer's -max_len for TARGET: json and layout 1 MiB (§4.1)
     esac
 }
 
-# Rust 1.94.1 (§7.2; og2lib/local.py stable_env): a build host's default is another version, a controller
+# Rust 1.95.0 (§7.2; og2lib/local.py stable_env): a build host's default is another version, a controller
 # without it uses its own stable, a host job without it is refused
-stable=1.94.1
+stable=1.95.0
 pin_stable() {
     for tc in "${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$stable"-*; do
         [ -d "$tc" ] && export RUSTUP_TOOLCHAIN=$stable && return 0
@@ -121,8 +121,11 @@ pin_stable() {
     [ -z "${OG2_JOB:-}" ] || { echo "og2-fuzz: no Rust $stable toolchain on this host (§7.2)" >&2; return 1; }
 }
 
-replay_bin() {
-    (pin_stable && cd "$og2/targets" && cargo build --offline -q --release --features overlay --bin og2-replay) >&2 || exit 1
+# Rust issue 164297: Rust before 1.100.0 can silently make wrong code.  This flag stops it.
+# Every build of ours gets it, whatever its Rust; when it may go: docs/rust-fault-164297.md.
+UNROLL_FIX='-C llvm-args=-unroll-runtime=false'
+replay_bin() { # (cargo would take CARGO_ENCODED_RUSTFLAGS instead of RUSTFLAGS)
+    (pin_stable && cd "$og2/targets" && unset CARGO_ENCODED_RUSTFLAGS && RUSTFLAGS=$UNROLL_FIX cargo build --offline -q --release --features overlay --bin og2-replay) >&2 || exit 1
     echo "${CARGO_TARGET_DIR:-$og2/targets/target}/release/og2-replay"
 }
 

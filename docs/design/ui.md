@@ -735,7 +735,7 @@ The UI is a separate binary that runs `bko-holt` and `rustic-bko` the way
 an administrator would, and reads their JSON.  It never links bko-holt's
 code to call it directly:
 
-- bko-holt keeps its rules: no dependencies, builds with Debian 13's cargo,
+- bko-holt keeps its rules: no dependencies, builds with cargo alone,
   and ships as one file.  A UI toolkit is a dependency.
 - Whatever the UI does, an administrator can do by hand with the same
   commands, and the UI can show them (see "Review").  Nothing it does is
@@ -1042,7 +1042,7 @@ termios raw mode, the window size, `poll` on standard input and a handful
 of VT100 escape sequences, with the widgets above on top: about 1,400 to
 1,900 lines.  It uses hand-written `extern "C"` declarations the way
 `holt/src/sys.rs` does, so bko-rescue keeps bko-holt's rules (no
-dependencies, Debian 13's cargo, one file) and builds the way
+dependencies, cargo alone, one file) and builds the way
 `testvm/holttest1d/build-holt.sh` builds bko-holt.
 
 Why not a library (researched 2026-11-19, each claim checked against

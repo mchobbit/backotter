@@ -32,7 +32,7 @@ pub struct Namespace {
 /// Why: the run then stops (exit 1) before it has made anything.
 #[cfg(target_os = "linux")]
 pub fn enter() -> Result<Namespace, String> {
-    use sys::{MS_NODEV, MS_NOEXEC, MS_NOSUID, MS_PRIVATE, MS_REC};
+    use sys::{MS_NODEV, MS_NOSUID, MS_PRIVATE, MS_REC};
     // This thread's own view: /proc/self is the thread-group leader's.
     const MOUNTINFO: &str = "/proc/thread-self/mountinfo";
     const NS: &str = "/proc/thread-self/ns/mnt";
@@ -72,11 +72,13 @@ pub fn enter() -> Result<Namespace, String> {
     for d in missing.iter().rev() {
         make_dir(d)?;
     }
+    // (Not noexec: the checked bko-holt and rustic-bko run from here,
+    // program.rs.)
     sys::mount(
         Some("bko-backup"),
         RUN_DIR,
         Some("tmpfs"),
-        MS_NOSUID | MS_NODEV | MS_NOEXEC,
+        MS_NOSUID | MS_NODEV,
         Some("mode=0700"),
     )
     .map_err(|e| format!("can't mount a tmpfs at {RUN_DIR}: {e}"))?;

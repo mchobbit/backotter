@@ -6,7 +6,7 @@ driven with stubs: the loop (three failures in a row bring the menu, however lon
 an end with 0 brings it and resets the count, the menu's Enter goes back, no bko-rescue keeps
 it up), the dry run's flag (and its menu refusing items 5 and 6), the boot's run first, the
 busy menu before each start, --menu, the console's size and font, TERM where getty gave none,
-the shell's $ENV, the scan's folder per console, the first notes (the failed-units line too), the doubled
+the shell's $ENV, the scan's folder per console, the first notes (the failed-units line, the address), the doubled
 font on a large screen.  Last, where a bko-rescue is built (rescue/target, or BKO_RESCUE_BIN), the
 real thing on a pty through stick/boot-test.py's Console: its first screen, the shell, the
 menu from there, and back.  No host, no VM."""
@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import termios
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -334,6 +336,187 @@ class LinuxLoop(LoopCases, unittest.TestCase):
                       r.stdout, r.stderr)
         r, log = lib.run('first_notes() { echo notes >>"$LOG"; }\nlaunch', codes=(1, 0))
         self.assertEqual(log, ["notes", "run ", "stty sane", "run ", "stty sane", "menu left"], r.stderr)
+
+    KEY_NOTE = ("Remote access is ON, for the SSH keys on this stick:\n  256 SHA256:x me@pc (ED25519)\n"
+                "Log in as backotter, at the address above.\n")
+    ADDRESS = "  enp1s0           UP             192.0.2.7/24 "
+
+    PROMPT = '\nEnter: start bko-rescue (or wait %d s; "menu" in its shell shows this again) '
+
+    def notes(self, lib, note, note_s, ram=""):
+        """first_notes with NOTE as /run/backotter/remote-access; ip finds ADDRESS once the
+        file "up" is there, and logs each call; clear says so."""
+        with open(os.path.join(lib.dir, "note"), "w") as f:
+            f.write(note)
+        return (f'ram_line() {{ printf "%s" "{ram}"; }}\nfailed_line() {{ :; }}\nhostname() {{ echo pc; }}\n'
+                f'clear() {{ printf "<clear>"; }}\nNOTE_S={note_s}\n'
+                f'ip() {{ echo ip >>"$LOG"; [ ! -e "$T/up" ] || echo "{self.ADDRESS[2:]}"; }}\n'
+                'eval "$(sed -n "/^first_notes() {/,/^}/p" "$SELF" | sed "s|/run/backotter/remote-access|$T/note|g")"\n'
+                'first_notes; echo end')
+
+    def notes_on_a_tty(self, lib, note_s, steps, hup=False):
+        """The same on a pty: STEPS are (seconds after the first screen, function of the pty's
+        fd).  The screen's text and the seconds from the first screen to the end."""
+        body = ("trap '' HUP\n" if hup else "") + self.notes(lib, self.KEY_NOTE, note_s)
+        with open(lib.log, "w"):
+            pass
+
+        def text():
+            with open(os.path.join(lib.dir, "out"), encoding="utf-8") as f:
+                return f.read()
+
+        master, slave = os.openpty()
+        # No echo: nothing here reads the master, and on macOS the last close of the slave waits
+        # for what is unread there, for good once a process of the session has opened /dev/tty,
+        # as its /bin/sh does (2026-12-28: bash never got through its exit).
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        with open(os.path.join(lib.dir, "out"), "wb") as out:
+            p = subprocess.Popen([BASH, "-c", f'BKO_CONSOLE_LIB=1 . "{LINUX}"\nSELF="{LINUX}"\n' + lib.stubs() + body],
+                                 stdin=slave, stdout=out, stderr=out, start_new_session=True)
+            os.close(slave)
+            try:
+                give_up = time.monotonic() + 30
+                while "Enter: start bko-rescue" not in text():
+                    self.assertLess(time.monotonic(), give_up, text())
+                    time.sleep(0.01)
+                began = time.monotonic()
+                for at, step in steps:
+                    time.sleep(max(0, began + at - time.monotonic()))
+                    step(master)
+                self.assertEqual(p.wait(timeout=30), 0)
+                return text(), time.monotonic() - began
+            finally:
+                # The master first: closing it ends such a wait, and a kill does not.
+                try:
+                    os.close(master)
+                except OSError:
+                    pass    # a step closed it
+                if p.poll() is None:
+                    p.kill()
+                    p.wait(timeout=30)
+
+    def test_the_first_notes_show_the_address_above_the_remote_access_note(self):
+        lib = self.lib()
+        open(os.path.join(lib.dir, "up"), "w").close()
+        r, log = lib.run(self.notes(lib, self.KEY_NOTE, 8), stdin="\n")
+        self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\nNetwork:\n" + self.ADDRESS + "\n\n"
+                         + self.KEY_NOTE + self.PROMPT % 8 + "\nend\n", r.stderr)
+        self.assertEqual(log, ["ip"])
+        # The status screen's words are the same ones: one function.
+        with open(LINUX) as f:
+            src = f.read()
+        self.assertEqual(src.count("ip -brief -4 address show"), 1)
+        show = src[src.index("\nshow_status() {"):]
+        self.assertIn("\n    network_part\n", show[:show.index("\n}\n")])
+
+    def test_the_first_notes_without_an_address_to_name(self):
+        lib = self.lib()
+        # No remote-access note: no Network part, and no look for an address.
+        r, log = lib.run(self.notes(lib, "", 8, ram="Low-RAM mode"), stdin="\n")
+        self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\nLow-RAM mode\n" + self.PROMPT % 8 + "\nend\n",
+                         r.stderr)
+        self.assertEqual(log, [])
+        # remote-access's own note (menu item 2) has the address in its ssh lines: not twice.
+        own = "Remote access is ON.  Connect with:\n  ssh backotter@192.0.2.7\nPassword: x\n"
+        open(os.path.join(lib.dir, "up"), "w").close()
+        r, log = lib.run(self.notes(lib, own, 8), stdin="\n")
+        self.assertEqual(r.stdout, "<clear>BackOtter rescue stick, on pc\n\n" + own + self.PROMPT % 8 + "\nend\n", r.stderr)
+        self.assertEqual(log, [])
+
+    def test_the_first_notes_are_drawn_again_once_an_address_comes(self):
+        lib = self.lib()
+        up = os.path.join(lib.dir, "up")
+        text, took = self.notes_on_a_tty(lib, 4, [(1.5, lambda fd: open(up, "w").close())])
+        head = "<clear>BackOtter rescue stick, on pc\n\nNetwork:\n"
+        self.assertEqual(text, head + "  no IPv4 address yet\n\n" + self.KEY_NOTE + self.PROMPT % 4
+                         + head + self.ADDRESS + "\n\n" + self.KEY_NOTE + self.PROMPT % 2 + "\nend\n")
+        self.assertGreater(took, 3.5)
+        self.assertLess(took, 6)        # 4 s in all, not 4 more
+
+    def test_the_first_notes_with_no_address_are_drawn_once_for_the_whole_wait(self):
+        text, took = self.notes_on_a_tty(self.lib(), 2, [])
+        self.assertEqual((text.count("<clear>"), text.count("Enter: ")), (1, 1), text)
+        self.assertGreater(took, 1.5)
+        self.assertLess(took, 4)
+
+    def test_enter_skips_the_first_notes_with_and_without_an_address(self):
+        for up in (False, True):
+            # At once; and after a tick, with something typed before it.
+            for steps, least in (([(0.2, lambda fd: os.write(fd, b"\n"))], 0),
+                                 ([(0.5, lambda fd: os.write(fd, b"x")), (1.4, lambda fd: os.write(fd, b"\n"))], 1.3)):
+                with self.subTest(up=up, least=least):
+                    lib = self.lib()
+                    if up:
+                        open(os.path.join(lib.dir, "up"), "w").close()
+                    text, took = self.notes_on_a_tty(lib, 20, steps)
+                    self.assertTrue(text.endswith("\nend\n"), text)
+                    self.assertGreater(took, least)
+                    self.assertLess(took, 10)
+        # One read for the whole wait: bash loses an Enter that comes as a "read -t 1"'s time
+        # runs out (2026-12-28: 5 of 160 sent near the ticks of a loop of them).
+        with open(LINUX) as f:
+            src = f.read()
+        body = src[src.index("\nfirst_notes() {"):]
+        self.assertEqual(re.findall(r"^ *read .*", body[:body.index("\n}\n")], re.M), ['    read -r -t "$NOTE_S" _'])
+
+    def test_an_address_after_enter_draws_nothing_over_bko_rescue(self):
+        lib = self.lib()
+        up = os.path.join(lib.dir, "up")
+        notes = self.notes
+        self.notes = lambda *a: notes(*a) + "; sleep 2.5; echo rescue"      # bko-rescue, still up
+        text, _ = self.notes_on_a_tty(lib, 20, [(0.2, lambda fd: os.write(fd, b"\n")),
+                                                (0.5, lambda fd: open(up, "w").close())])
+        self.assertTrue(text.endswith("\nend\nrescue\n"), text)
+        self.assertNotIn(self.ADDRESS, text)
+
+    def test_the_first_notes_end_at_once_with_no_terminal_to_read_from(self):
+        lib = self.lib()
+        began = time.monotonic()
+        r, log = lib.run(self.notes(lib, self.KEY_NOTE, 20), stdin="")
+        self.assertEqual(r.stdout.count("<clear>"), 1, r.stdout)
+        self.assertEqual(log, ["ip"], "one look for an address: the first read ended it")
+        self.assertTrue(r.stdout.endswith("\nend\n"), r.stdout)
+        # Hung up, the signal ignored: read fails, and must not be taken for the time being up.
+        lib = self.lib()
+        text, _ = self.notes_on_a_tty(lib, 20, [(0.2, os.close)], hup=True)
+        with open(lib.log) as f:
+            self.assertEqual(f.read(), "ip\n")
+        self.assertEqual(text.count("<clear>"), 1, text)
+        self.assertTrue(text.endswith("\nend\n"), text)
+        self.assertLess(time.monotonic() - began, 15)
+
+    def test_enter_in_the_middle_of_a_redraw_leaves_nothing_to_write(self):
+        # The job starts no program that writes to the terminal: one outlives the job's end, and
+        # an external clear then wiped bko-rescue's first screen (2026-12-28: 26 of 1500).
+        lib = self.lib()
+        up = os.path.join(lib.dir, "up")
+        slow = os.path.join(lib.dir, "bin", "clear")
+        os.mkdir(os.path.dirname(slow))
+        with open(slow, "w") as f:
+            f.write('#!/bin/sh\nsleep 0.8\nprintf "<wipe>"\n')
+        os.chmod(slow, 0o755)
+        notes = self.notes
+        self.notes = lambda *a: (notes(*a).replace('clear() { printf "<clear>"; }', "unset -f clear; PATH=$T/bin:$PATH; hash -r")
+                                 + "; sleep 1.5; echo rescue")
+        # The job looks at 1 s and draws; Enter at 1.4 s.
+        text, _ = self.notes_on_a_tty(lib, 20, [(0.1, lambda fd: open(up, "w").close()),
+                                                (1.4, lambda fd: os.write(fd, b"\n"))])
+        self.assertEqual(text.partition("\nend\n")[2], "rescue\n", text)
+        self.assertEqual(text.count("<wipe>BackOtter rescue stick, on pc\n"), 2, text)
+
+    @unittest.skipUnless(shutil.which("clear"), "no clear here")
+    def test_the_first_notes_clear_the_screen_as_clear_does(self):
+        lib = self.lib()
+        body = self.notes(lib, self.KEY_NOTE, 1).replace('clear() { printf "<clear>"; }', "unset -f clear")
+        for term in ("linux", "vt220", None):
+            env = {k: v for k, v in os.environ.items() if k != "TERM"} | ({"TERM": term} if term else {})
+            want = subprocess.run(["clear"], env=env, capture_output=True, text=True).stdout
+            self.assertEqual(bool(want), term is not None)
+            r, _ = lib.run(("" if term else "unset TERM\n") + body, stdin="\n", env={"TERM": term or ""})
+            self.assertTrue(r.stdout.startswith(want + "BackOtter rescue stick, on pc\n\nNetwork:"), (term, r.stdout))
+            self.assertTrue(r.stdout.endswith("\nend\n"), r.stdout)
 
     def test_the_failed_units_line(self):
         lib = self.lib()

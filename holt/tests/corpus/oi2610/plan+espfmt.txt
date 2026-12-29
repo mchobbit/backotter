@@ -12,6 +12,7 @@
 #   - ZFS: openindiana's datasets its root, var were clones of openindiana-2026:12:02's snapshots; they come back as full copies (no snapshot is remade)
 #   - ZFS: openindiana-2026:11:16's datasets its root, var were clones of openindiana-2026:12:02's snapshots; they come back as full copies (no snapshot is remade)
 #   - ZFS pool rpool: the inactive boot environments come back as full copies: about 2.1 GiB more than on the source
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): rpool/ROOT (24 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
 
 # ---- partition ----
 # c2t0d0 -> /dev/sdq: the source's table, GUIDs and boot code exactly

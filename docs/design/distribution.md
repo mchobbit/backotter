@@ -1,9 +1,13 @@
 # Spec: getting BackOtter to users (kotter.dev)
 
-Status: draft 2026-12-27. The user agreed the direction that day: the website
-hosts packages, tarballs and rescue images, and one script downloads,
-installs, upgrades and caches them. The decisions in "Decisions for the
-user" are open. Nothing is built.
+Status: D1-D8 approved by the user 2026-12-28, all as recommended. The user
+agreed the direction on 2026-12-27: the website hosts packages, tarballs and
+rescue images, and one script downloads, installs, upgrades and caches them.
+DI1 is built, and its QEMU proof passed on debian13 and fedora44. DI2 (the
+`.deb`, the `.rpm` and their removal) is built, and its proof passed on six
+guests, two of them arm64. DI3 (the manifest, `verify-release` and the keys'
+procedure) is built and tested, but no real key exists yet. No package is
+released or signed. Nothing else is built.
 
 Labels: **[D…]** is a decision for the user, with a recommendation.
 **[A…]** is an assumption that a test must check.
@@ -30,22 +34,29 @@ are still offered for download); the systems `bko-backup setup` refuses in v1
 - **Its install.** `bko-backup setup`, as root, checks the bundle and copies it
   to `/usr/local/lib/backotter/`. Every run checks it again and refuses a
   folder that anyone but root can write.
-- **Fixed paths.** That folder is a constant in two places:
-  `BUNDLE` (backup/src/run/mod.rs) and `BUNDLE_HOLT` (backup/src/tree/mod.rs).
+- **Fixed paths.** That folder was a constant in two places. Since DI1 the
+  two known folders are in backup/src/run/place.rs (below, "Built (DI1)").
 - **Images.** `stick/img-publish.sh SET` compresses a proven set of images on a
   build host. It doesn't upload anything. The Linux image was 1.28 GB raw and
   0.99 GB as `.xz` when measured (img-speed.md). The bundle isn't on the image.
-- **Missing.** No packages, no signatures, no upgrade or uninstall command, no
+- **Packages.** Since DI2 the same script also makes a `.deb` and an `.rpm`
+  (below, "Built (DI2)"). None is released.
+- **Signatures.** Since DI3 `bko-backup verify-release` checks a release's
+  signed list of files (below, "Built (DI3)"). It has no keys yet.
+- **Missing.** No upgrade or uninstall command for the tarball's copy, no
   download site. `https://kotter.dev/` answered 404 on 2026-12-27.
 - arm64: the scripts can make its bundle, but bko-backup.md (BB13) records none
   assembled or tested yet, and img-publish's set of images has no arm64 one.
+  DI2 tested arm64 packages.
 
 ## What the website holds
 
 ```
 https://kotter.dev/sh                      the script
 https://kotter.dev/release/latest.json     the manifest, and latest.json.minisig
-https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS
+https://kotter.dev/release/VERSION/        tarballs, .deb, .rpm, SHA256SUMS, and
+                                           this version's own latest.json and
+                                           latest.json.minisig
 https://kotter.dev/deb/                    the APT repository
 https://kotter.dev/rpm/                    the DNF and Zypper repository
 https://kotter.dev/key/                    the public keys
@@ -62,7 +73,8 @@ limit on those; each file must be under 2 GiB, so the Linux image fits. A
 mirror can't change a file unnoticed, because the signed manifest has its
 SHA-256.
 
-A published file never changes. A new build gets a new version. Old versions
+A published file never changes, except the manifest and its signature: a corrected
+list or a change of keys replaces them. A new build gets a new version. Old versions
 stay available, because an old backup may be easiest to restore with the
 image of its time.
 
@@ -97,13 +109,15 @@ or other packages at first; those systems use the tarball.
 - **The package doesn't set up backups.** It installs files and prints "now run
   `sudo bko-backup setup`". Setup needs answers and a password.
 - **Upgrade during a backup.** A package manager may replace the programs while
-  a run is using them. The run must not mix versions: it opens bko-holt and
-  rustic-bko when it checks them, and starts them from those open files
-  afterwards. [A2] This works inside the run's private mount namespace.
+  a run is using them. The run must not mix versions: it copies bko-holt and
+  rustic-bko into RAM when it checks them, and starts those copies afterwards
+  (below, "Built (DI1)": why not from the open files, as first planned). [A2]
+  This works inside the run's private mount namespace.
 - **Removing.** Removing the package stops and removes the timer or cron file.
   It never touches backups, and it leaves `/var/lib/backotter/` (the settings
   and the repository password) and says so. An APT purge doesn't delete it
-  either: that password may be the user's only copy.
+  either: that password may be the user's only copy. The logs and the cache
+  stay too. While a backup, a check or setup runs, the removal is refused.
 - **One kind at a time.** If the tarball's copy is there, the script asks to
   switch: it installs the package, points the timer at it, checks that, then
   removes the old copy. Setup refuses to continue while both are there.
@@ -238,9 +252,11 @@ user's say-so:
    img-publish's checks.
 2. Makes the tarballs, packages, repositories, manifest and the script with
    its SHA-256 values.
-3. Stops. The user signs on their own machine.
+3. Stops. The user signs `latest.json` on a PC that is offline, started from a
+   Debian live stick (docs/release-keys.md). It checks the signature.
 4. Uploads to a staging address, and installs from there in the test guests
-   below.
+   below. A fault found here means a new number, and a new version for each
+   file that is built again.
 5. On the user's yes: uploads the files first, and the manifest and script
    last, so nobody is pointed at a file that isn't there yet.
 
@@ -252,6 +268,10 @@ These need an answer from someone qualified; this spec only names them.
 
 - **Source code.** Publishing the images means passing on GPL programs (Linux,
   GRUB and many more), which brings a duty to offer their source.
+- **Libraries' licences.** The Rust libraries built into the three programs have
+  licences of their own. The packages hold the text of one (minisign-verify),
+  and say that the others' are missing. The tarballs hold no licence text at
+  all, which both the MIT licence and the GPL ask for: do that in DI6.
 - **Ubuntu's name.** The Linux image is a changed Ubuntu. Canonical's rules on
   passing on changed versions, and on its trademarks, must be read.
 - **ZFS and firmware** on the images: the terms for passing them on.
@@ -260,9 +280,9 @@ These need an answer from someone qualified; this spec only names them.
 
 | Step | What | Proof |
 |---|---|---|
-| DI1 | bko-backup runs from either folder; programs started from open files | unit tests; a QEMU run with the bundle swapped halfway |
-| DI2 | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
-| DI3 | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
+| DI1 (built) | bko-backup runs from either folder; programs started from what was checked | unit tests; a QEMU run with the bundle swapped halfway |
+| DI2 (built) | `.deb` and `.rpm` from the backup-bin set; removal | install, setup, run, upgrade, remove in debian13, ubuntu26, a Fedora guest with SELinux on, and leap16 |
+| DI3 (built) | the manifest, `verify-release`, the keys' procedure | tests with a wrong key, an altered file and an older release |
 | DI4 | the script: install, upgrade, remove, try, cache | `dash`, `bash` and busybox `sh`; every guest family, and a cut-off at each step |
 | DI5 | `bko-backup stick write` | QEMU USB disks: a blank one, one with settings, one with partition 4, the system's own disk |
 | DI6 | release.sh, repositories, staging site | a full release to staging, installed from there |
@@ -272,7 +292,284 @@ These need an answer from someone qualified; this spec only names them.
 DI1, DI3 and DI5 don't depend on each other. DI2 needs DI1. DI4 needs DI1 to
 DI3. DI7 can come later.
 
-## Decisions for the user
+## Built (DI1)
+
+Code: backup/src/run/place.rs (which folder), program.rs (a program's checked
+copy), run/bundle.rs (`open`), setup/install.rs (`in_place`). Tests:
+their unit tests, tests/prune_whole.rs, run_whole.rs and setup_whole.rs, and as
+root tests/place_root.rs.
+
+QEMU runs (`di1`, testvm/bko-backup-proof), 2026-12-28:
+
+- At 1fb5336ab, debian13 passed. On fedora44, SELinux refused the timer's run
+  from the tarball's folder (below, "SELinux").
+- With the cure, debian13 (run di1b) and fedora44 with SELinux enforcing (di1g)
+  passed: the bundle swapped halfway in both folders, the timer's runs from
+  both, and a half-replaced package. No denial named BackOtter. The backup made
+  during the swap in the package's folder was restored, compared and booted;
+  the tarball's was checked, not restored.
+- No real `.deb` or `.rpm` was installed: `di1` puts the files where a package
+  would, and replaces them as dpkg and rpm do. DI2 tested real ones.
+
+**Which bundle.**
+
+- A command uses the bundle in the folder its own program is in, links
+  resolved, when that is `/usr/local/lib/backotter` or
+  `/usr/libexec/backotter`. That holds even while both folders have one.
+- A bko-backup that runs from anywhere else (an unpacked tarball, a test build)
+  uses the one installed bundle, and says so when that is another version
+  (`status` doesn't say it). With two installed it is refused (exit 3,
+  `two_bundles`). With none it says to install one.
+- bko-backup reads its own path once, before it enters its private mount
+  namespace. When it was the only process in the earlier one (a unit with
+  `PrivateTmp=yes`) and `/usr` or `/usr/local` is a mount of its own, the
+  kernel afterwards tells the path from that mount's root.
+- "Installed" means that any of the three programs or SHA256SUMS is there. An
+  empty folder doesn't count.
+
+**Setup.**
+
+- From `/usr/libexec/backotter` it copies nothing and makes no link. It checks
+  the bundle as a run does, and that the running program is the one in
+  SHA256SUMS. The timer or cron line names
+  `/usr/libexec/backotter/bko-backup`.
+- It refuses before it writes anything (exit 3) when both folders have a bundle
+  (`two_bundles`), and when a tarball's setup would add a second one
+  (`package_installed`). The message says how to keep either.
+- It looks again just before it installs the bundle, as a package may have come
+  since. By then it may have made a new repository. If it refuses then, it says
+  that, and that setup again takes that repository as this machine's.
+- When the package is upgraded whole while setup runs, setup stops (exit 4,
+  `upgraded`) if that came before it checked the programs it starts. If it came
+  later, setup ends with the ones it checked, and says that the package was
+  upgraded.
+- Once the old folder is removed, setup from the package keeps the settings and
+  rewrites the timer or cron line.
+- `/usr/local/sbin` comes before `/usr/sbin` on PATH. So setup from the package
+  says when a `bko-backup` there is a dead link or another program. It doesn't
+  remove it: switching is DI4's work.
+- SELinux: files in `/usr/local/lib` have the label for libraries (`lib_t`). A
+  program that systemd starts from there stays in systemd's own domain
+  (`init_t`), which may not use the disks or the backup drive. So the service
+  starts bko-backup through `/usr/bin/env`, from both folders. It then runs in
+  `unconfined_service_t`: `di1` shows it on fedora44 from both folders. By hand,
+  it was also tried from the tarball's folder on rocky10 and leap16, all
+  enforcing. Setup sets no label and no policy rule. A machine
+  set up before this gets the new service file when setup runs again.
+
+**No mixed versions.**
+
+- bko-holt and rustic-bko are read once. The bytes whose sums were checked are
+  written to the command's private folder in RAM (`/run/bko-backup`, root's
+  alone), and every start uses those copies until the command ends. That
+  includes the rustic-bko that bko-holt starts (`--archiver`).
+- The plan was to start both from their open files. rustic-bko can't: as it
+  starts, its framework (abscissa) looks up the path of the file it runs from,
+  and it aborts when that file has been replaced. Changing that needs a change
+  in the fork.
+- The copies use about 45 MB of RAM during a command. The folder is no longer
+  mounted `noexec`, since the copies run from it.
+- A bundle replaced in part fails its check. A run then asks whether a package
+  manager is at work. If so, it is put off (exit 4). If not, it checks once
+  more, since the upgrade may have just ended; a second failure is exit 1.
+- `check`, `prune`, `stick` and `setup` aren't put off. They stop, and say to
+  try again after the upgrade. `status` doesn't stop: it prints what it knows
+  without the repository, says that BackOtter's own programs can't be used now
+  and why, and exits 0.
+- When the whole bundle was replaced between the start of an installed
+  bko-backup and its check, the command stops with exit 4 (`upgraded`): that
+  bko-backup is older than the programs it would start. (`status` says it and
+  exits 0, as above.)
+- [A2] holds in the root test, on Debian. [A1] holds on fedora44
+  (`di1`).
+
+**Before the next backup-bin release.** The condition was that a run started by
+the timer, with SELinux enforcing, may start the copies in `/run`. It is met:
+`di1` on fedora44, 2026-12-28. The 0.1.0 tarballs of 2026-12-27 have the old
+service file, and a published file never changes, so the cure needs a new
+version number.
+
+**Known limit: fapolicyd.** This service, on some RHEL and Fedora systems, lets
+only trusted programs start, and it trusts a file by its path. So the copies in
+`/run/bko-backup` aren't trusted, even where the installed files were. With
+fapolicyd enforcing, expect backups to fail until its rules allow that folder.
+We haven't tested it.
+
+## Built (DI2)
+
+Code: stick/backup-tarball.sh (`--kinds`) and stick/backup-package*. Tests:
+testvm/test2/tests/test_backup_package*.py and backup/tests/setup_whole.rs.
+
+- **To build:** `stick/backup-tarball.sh --kinds tar,deb,rpm`, on a host with
+  Debian's `rpm`. Each package is read back and compared with the set.
+- **Contents:** the programs, SHA256SUMS, the link and the licence text. The
+  `.deb` also has a file that keeps needrestart (Ubuntu's, after each apt call)
+  from restarting a running backup. Neither holds a timer or anything in `/var`.
+- **Version:** backup/Cargo.toml's, `X.Y.Z`, digits only. The first is 0.2.0, as
+  0.1.0 doesn't know the packages' folder. New packaging alone needs a new one.
+- **Settings rule:** an upgrade doesn't run setup. So from 0.2.0 on, each
+  version's backups go on with every earlier package's settings. A release that
+  can't do that needs the user's yes, and says at the upgrade that backups are
+  stopped until setup runs again. A test tries a sample (backup/tests/data) up
+  to the opening of the repository.
+
+| Case | What happens |
+|---|---|
+| First install | one line: run setup |
+| Any install or upgrade; settings there, no timer or cron file | says that daily backups are off, and how to start them |
+| Upgrade, downgrade, reinstall | silent; the timer goes on |
+| Upgrade during a backup | the backup ends with the programs it began with |
+| Remove or purge | the timer or cron file goes; it says what stays |
+| Remove during a backup, check or setup | refused; the package and the timer stay |
+| Remove, the timer starts the tarball's copy | copy and timer stay; it says so |
+| Remove, the service or cron file starts something else | it stays; it says to check that it still works |
+
+**The proof,** 2026-12-28, by testvm/backup-bundle-check.sh with 0.2.0 and 0.2.1
+and each guest's own package manager. One `.deb` pair passed on debian13 and
+ubuntu26-uefi, one `.rpm` pair on fedora44 and leap16 (Cinqcent, Chopin), and
+the arm64 pairs on debian13-arm64 and fedora44-arm64 (Bigfoot). ubuntu26-uefi
+passed at its second run, after a fix in the test script.
+
+- Only host tests cover the cron file, and a removal during a check or setup.
+- SELinux was enforcing on the three `.rpm` guests; no denial named BackOtter.
+  On all six, two folders restored from a backup had 0 differences.
+- **A release must be built and proved again.** These packages were built from
+  main at 08f144b32 plus DI2, before the 28 commits of 2026-12-28 that end in
+  0bc55b438. Some of those change bko-backup and bko-holt.
+- Built with Rust 1.95.0 (rustic-bko 0.12.0+backotter.13: 1.94.1), dpkg 1.22.22
+  and rpm 4.20.1. Packing the same set twice gave the same bytes.
+- **Not proved:** RHEL, openSUSE and needrestart on arm64, a root read live on an
+  `.rpm` system, a root on LVM or ZFS, a real system without systemd, Fedora 45's
+  signature rule, fapolicyd, a whole computer's restore, a real tarball beside the
+  package (its folder was made from the package's programs), and an upgrade to new
+  code (0.2.1 had only a new version number and new sums).
+- The user allowed installing `rpm` on Chopin, and running the two arm64 guests on
+  Bigfoot for this proof (2026-12-28). CLAUDE.md doesn't allow those guests with
+  this script: ask again next time.
+
+**Known limits.** Package work during a backup, even a refused removal, makes it
+end `inconsistent` where the root is read live (ext4 or XFS without LVM
+snapshots); the next one is good. A killed backup's snapshots go at the next
+backup: run one before removing. After a refused removal, dpkg may list the
+package as marked for removal (`ri`) until it is removed or installed again.
+Unattended upgrades and some graphical installers don't show a package's words;
+`bko-backup status` also says when there is no timer. A release that changes the
+service file must say "run setup again".
+
+**Defaults** (`DECISION(...)` in the code). The user was told of these and hasn't
+changed them: no removal during a backup; logs and cache stay; 0.2.0; the
+needrestart file; the settings rule; and "BackOtter" as maintainer, until the real
+name before DI8. Told on 2026-12-29: a package's removal leaves the tarball's copy,
+and the licence text names "BackOtter" as copyright holder.
+
+## Built (DI3)
+
+Code: stick/release_manifest.py writes the manifest, backup/src/release/ checks it
+(DI5 needs only its `Here::this_machine`, `checked` and `check_file`. The last gives the
+file's entry: DI5 must refuse any but kind `image`, platform `linux` and the right `arch`).
+Tests: test_release_manifest.py, the unit tests and backup/tests/release_whole.rs,
+with keys made for tests only. The user's part: docs/release-keys.md.
+
+**The manifest,** `latest.json`, and its signature `latest.json.minisig`:
+- `number` goes up by one at every signing, published or not.
+- `keys` names the two public keys, for the user to compare at a signing. No program
+  reads it. It shows a key that was changed in the repository, but is no help if the
+  computer that builds releases is itself broken into.
+- A key given twice is an error, and one that a program doesn't know is ignored, so
+  a later release can add some. A change of meaning needs `schema` 2.
+- The tool refuses a release that isn't whole, a file whose name is in one of the
+  `--previous` manifests with other bytes, and packages that don't hold the tarball's
+  programs.
+
+**The public keys** come from backup/release-keys when bko-backup is built. No option,
+setting or environment variable adds or skips one. **Now there are none,** so
+`verify-release` refuses every release. Later the user's two lines go there, `main KEY`
+and `spare KEY`. Without them no release can be made: the tool writes no manifest
+unless both are there, each in a form that bko-backup can read, and each bko-backup
+holds this very file. A test release (DI4, DI6) is made in a clone, from a commit that
+is never pushed and has two throwaway keys.
+
+**`bko-backup verify-release [--older] [--list] MANIFEST [FILE...]`,** as root. The
+first check that fails ends it:
+
+| Check | Exit, code |
+|---|---|
+| it has keys; Linux; root; no other one at work | 3 `no_release_keys`, `not_linux`, `not_root`; 4 `busy` |
+| the number kept can be read | 2 `bad_state` |
+| only root can change the files and folders, and no folder is reached by a link | 3 `not_closed` |
+| the signature, before anything is read as JSON; then the form | 1 `bad_signature`, `bad_manifest`; 3 `newer_manifest` |
+| no lower number than the highest seen, and no lower version than its own (`--older` skips this) | 3 `older_release` |
+| each FILE: its name is listed, its size, its SHA-256 | 1 `bad_file` |
+| the answer could be written, whole | 1 `stdout` |
+
+The highest number seen is in `/var/lib/backotter/release-seen`. **Known limit:** a
+site that hides a new release looks like one with nothing new; the date is shown.
+
+**For DI4, the script:**
+- *BackOtter is installed:* download as the user. As root, make a new folder, `cd -P`
+  into it and `cp` the manifest and signature there, never `mv`. Run the *installed*
+  `bko-backup verify-release --list latest.json`: a line for each file, `file KIND
+  PLATFORM ARCH VERSION SIZE SHA256 NAME URL` (skip lines with another first word).
+  `cp` the files beside it, check them by name, and use only these copies.
+- *`--version V`:* `release/V/latest.json` with `--older`; compare the version printed.
+- *Not installed* (first install, "try it", the image alone): only the sums written in
+  the script, so release.sh writes the images' sums there too.
+- *A kept image* keeps its manifest and signature, checked with `--older`. If the
+  signature is bad, fetch that version's again once: a change of keys renews it.
+
+**For DI6, release.sh:**
+- It keeps every signed manifest, once `minisign -V` with a key of backup/release-keys has
+  taken it, and gives each as `--previous`. Never the site's. It checks the last one again
+  before each release. After a change of keys the user signs that one again first.
+- It runs bko-backup's unit tests on the released commit: they refuse the tests' own keys.
+- It refuses a set whose COMMIT isn't on `origin/main`.
+- Staging: the manifest has the final URLs. A test setting of the script gives another
+  base address, and it fetches `BASE/NAME`; the signed sizes and sums still hold.
+- To choose: GPG-sign each `.rpm` before the manifest (two trips to the offline PC; a
+  new line in SHA256SUMS), or only the repository's data (one trip). Recommended: one,
+  if Fedora (45 too), RHEL and openSUSE take it in a test.
+- Images need X.Y.Z in their names, and img-publish must keep the raw Linux one (D6).
+
+**Defaults the user may change:** Ed25519 minisign keys; a GPG key of RSA 4096 with no
+end date and no mail address; images in mchobbit/backotter's GitHub releases, tag
+`vX.Y.Z` (fixed at the first release); `--older` exists; no number kept counts as the
+first check; keys are used only on a PC from a Debian live stick, offline; sticks A and
+A2 (main, GPG), B (spare, GPG) and two papers with the passwords.
+
+**Not proved:** a real release, a real live stick (the key commands were tried on Debian
+13 with throwaway keys), and minisign 2, whose keys need `-E` for Debian's minisign.
+
+## For users of the packages (for the site, later)
+
+The commands need DI6's signed repositories and weren't tried in this form: DI2's
+proof installed from files.
+
+| | Debian, Ubuntu | Fedora, RHEL | openSUSE |
+|---|---|---|---|
+| Install | `sudo apt update && sudo apt install backotter` | `sudo dnf install backotter` | `sudo zypper install backotter` |
+| Upgrade | `sudo apt update && sudo apt install --only-upgrade backotter` | `sudo dnf upgrade backotter` | `sudo zypper update backotter` |
+| Remove | `sudo apt remove backotter` | `sudo dnf remove backotter` | `sudo zypper remove backotter` |
+
+- **After installing,** run `sudo bko-backup setup`. Until then nothing is backed up.
+- **Upgrading** keeps your settings and your daily backups. Don't upgrade while a
+  backup runs (`sudo bko-backup status` shows it). If you did, let the next backup
+  replace that one.
+- **After going back to an older version,** run `sudo bko-backup status`. If it
+  stops with an error about `config.json`, that version can't read the newer
+  settings, and no backups are made. Run setup again, with the same backup drive
+  and password. It has forgotten what you left out and your hooks: give them again.
+- **Removing** stops the daily backups. Your backups, settings and password stay.
+  It is refused while a backup runs: wait until that ends, then try again. If you
+  install BackOtter again, run setup to start the daily backups again.
+- **To delete the settings and the password too,** after removing:
+  `sudo rm -r /var/lib/backotter /var/log/backotter /var/cache/backotter`.
+  Don't do this if you may still need a backup and have neither the password nor
+  the recovery words elsewhere: without one of them nobody can read the backups.
+  Don't do it either if you want to go on with the same backups later, or if the
+  removal said that another copy of BackOtter is still there: that copy uses the
+  same files.
+
+## Decisions (all approved as recommended, 2026-12-28)
 
 | | Question | Recommended |
 |---|---|---|

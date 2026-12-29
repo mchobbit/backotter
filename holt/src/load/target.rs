@@ -715,6 +715,14 @@ pub(crate) fn same_identity(src: &Disk, t: &BlockDev) -> bool {
     matches!((&src.serial, &t.serial, &src.model, &t.model), (Some(a), Some(b), Some(m), Some(n)) if !a.is_empty() && a == b && m == n)
 }
 
+/// Whether T is SRC by its identity, or by its serial alone where a model isn't known
+/// (a virtio disk of bhyve has none): enough to ask about what is on it, not to map it.
+pub(crate) fn same_disk(src: &Disk, t: &BlockDev) -> bool {
+    let serial = known(&src.serial).is_some() && known(&src.serial) == known(&t.serial);
+    let no_model = known(&src.model).is_none() || known(&t.model).is_none();
+    same_identity(src, t) || serial && no_model && !other_disk(src, t)
+}
+
 /// Whether SRC and T are known to be two disks: both have a WWID and
 /// they differ, or both a serial and those differ.  Where either side
 /// lacks them (a virtio disk with no serial, a USB bridge that hides it,

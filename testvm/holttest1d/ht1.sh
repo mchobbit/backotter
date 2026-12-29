@@ -3021,6 +3021,23 @@ kylin_lacks_check() {
     fi
 }
 # t2-only-end
+# t2-only: ro-boot
+# Anaconda 45 writes /boot with `ro` in the fstab of every ostree or bootc
+# install (docs/design/bazzite45-aurora.md, "New on 45"), so grub2-editenv
+# can't write grubenv there: both commands first remount /boot rw when it is
+# ro, and ro again as they end, whatever they end with.  The names are of
+# Kinoite 45 and of overlays of it.  (A t2-only block: only holt:kinoite45
+# keys it, by its only: item, as openkylin's has for kylin.)
+case $G in
+kinoite45*)
+OSTREE_RW='case ",$(findmnt -no OPTIONS /boot | head -n 1)," in
+*,ro,*) mount -o remount,rw /boot || exit 1
+    trap "r=\$?; sync; mount -o remount,ro /boot || r=1; exit \$r" EXIT ;;
+esac
+'
+OSTREE_OTHER=$OSTREE_RW$OSTREE_OTHER OSTREE_UNSET=$OSTREE_RW$OSTREE_UNSET ;;
+esac
+# t2-only-end
 # The source's baseline: its two BLS entries (B5 and B6 need the two
 # deployments B1 built), each deployment booted, and the default again for
 # the dump, with grubenv as it was.  The rollback reboots in the same QEMU,
@@ -6226,6 +6243,23 @@ uc24-fde)
 source 3 uc24-fde uc24-fde:
 verify 12 uc24-fde cell c:
 verify 1 uc24-fde the restored disk booted through the source's NVRAM entry
+EOF
+    }
+    ;;
+esac
+# t2-only-end
+# t2-only: ro-boot
+# Kinoite 45's row, kinoite44's in the list above (p3k2 said it), in a block so that only
+# holt:kinoite45 keys it.
+case $G in
+kinoite45)
+    eval "$(declare -f ht_always | sed '1s/ht_always/ht_always_listed/')"
+    ht_always() {
+        local listed; listed=$(ht_always_listed)
+        [[ -n $listed ]] || return 0
+        printf '%s\n' "$listed"
+        cat <<'EOF'
+verify 1 kinoite45 ostree: the restored rollback boot
 EOF
     }
     ;;

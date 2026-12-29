@@ -15,9 +15,9 @@
 //! spawning thread's.
 
 use super::redact::Redactor;
+use crate::program::Program;
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,7 @@ pub struct Ran {
 
 /// One call.
 pub struct Call<'a> {
-    pub exe: &'a Path,
+    pub exe: &'a Program,
     pub argv: &'a [String],
     /// Its whole environment.
     pub env: &'a [(String, String)],
@@ -245,9 +245,11 @@ fn wait(
 }
 
 fn command(call: &Call<'_>) -> std::process::Command {
+    use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    let mut c = Command::new(call.exe);
-    c.args(call.argv)
+    let mut c = Command::new(call.exe.start());
+    c.arg0(call.exe.name())
+        .args(call.argv)
         .env_clear()
         .envs(call.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
@@ -255,7 +257,6 @@ fn command(call: &Call<'_>) -> std::process::Command {
         .stderr(Stdio::piped());
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::process::CommandExt;
         let parent = i32::try_from(std::process::id()).unwrap_or(0);
         // SAFETY: the closure runs in the child between fork and exec and
         // makes only async-signal-safe calls (prctl, getppid), allocating
@@ -265,6 +266,22 @@ fn command(call: &Call<'_>) -> std::process::Command {
         }
     }
     c
+}
+
+/// Starts C.  A program just written (program.rs) can be busy for a moment:
+/// a child another thread started meanwhile has it open for writing until
+/// it runs its own program.
+fn spawn(mut c: std::process::Command) -> std::io::Result<std::process::Child> {
+    let mut tries = 100;
+    loop {
+        match c.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries > 0 => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
 }
 
 /// Runs CALL to its end, each filtered standard error line also given to
@@ -280,9 +297,11 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
     // filtered all the same.
     log_line(
         log.as_mut(),
-        &call
-            .redactor
-            .line(&format!("$ {} {}", call.exe.display(), call.argv.join(" "))),
+        &call.redactor.line(&format!(
+            "$ {} {}",
+            call.exe.name().display(),
+            call.argv.join(" ")
+        )),
     );
     let unstarted = if call.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
         Some(End::Stopped)
@@ -300,9 +319,15 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
             stderr_dropped: 0,
         });
     }
-    let mut child = command(call)
-        .spawn()
-        .map_err(|e| format!("{} couldn't be started: {e}", call.exe.display()))?;
+    let mut child = spawn(command(call)).map_err(|e| {
+        let (name, start) = (call.exe.name(), call.exe.start());
+        let copy = if start == name {
+            String::new()
+        } else {
+            format!(" (its checked copy, {})", start.display())
+        };
+        format!("{}{copy} couldn't be started: {e}", name.display())
+    })?;
     let pid = i32::try_from(child.id()).unwrap_or(0);
     let over = AtomicBool::new(false);
     let out = child.stdout.take();
@@ -344,7 +369,7 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
         }
         (None, Err(e)) => {
             stdout.fill(0);
-            return Err(format!("{}: {e}", call.exe.display()));
+            return Err(format!("{}: {e}", call.exe.name().display()));
         }
     };
     if end == End::TooMuch {
@@ -379,7 +404,7 @@ mod tests {
         let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
         run(
             &Call {
-                exe: Path::new("/bin/sh"),
+                exe: &Program::from("/bin/sh"),
                 argv: &argv,
                 env: &env,
                 stdout_max: max,
@@ -410,7 +435,7 @@ mod tests {
         let start = Instant::now();
         let r = run(
             &Call {
-                exe: Path::new("/bin/sh"),
+                exe: &Program::from("/bin/sh"),
                 argv: &argv,
                 env: &env,
                 stdout_max: 100,
@@ -526,7 +551,7 @@ mod tests {
         let argv = vec!["-c".to_string(), "exec sleep 30".to_string()];
         let red = Redactor::new();
         let call = Call {
-            exe: Path::new("/bin/sh"),
+            exe: &Program::from("/bin/sh"),
             argv: &argv,
             env: &[],
             stdout_max: 10,
@@ -563,7 +588,7 @@ mod tests {
         let mut seen = Vec::new();
         let r = run(
             &Call {
-                exe: Path::new("/bin/sh"),
+                exe: &Program::from("/bin/sh"),
                 argv: &argv,
                 env: &[],
                 stdout_max: 10,
@@ -602,7 +627,7 @@ mod tests {
         let red = Redactor::new();
         run(
             &Call {
-                exe: Path::new("/bin/sh"),
+                exe: &Program::from("/bin/sh"),
                 argv: &argv,
                 env: &[],
                 stdout_max: 10,
@@ -623,7 +648,7 @@ mod tests {
         );
         let missing = run(
             &Call {
-                exe: Path::new("/nonexistent/rustic-bko"),
+                exe: &Program::from("/nonexistent/rustic-bko"),
                 argv: &[],
                 env: &[],
                 stdout_max: 10,

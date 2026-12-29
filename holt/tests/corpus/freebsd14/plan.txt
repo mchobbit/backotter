@@ -5,7 +5,8 @@
 #   vtbd0 (16 GiB) -> /dev/sdq
 #
 # Notes:
-#   - ZFS boot environments that weren't the running one when the dump was made, so the backup has none of their files: zroot/ROOT/14.5-RELEASE_2026-11-06_085140 (551 MiB); they are made empty, so none of them can be started (to have one, start it, and dump and back up that too)
+#   - ZFS datasets that weren't mounted when the dump was made and take no more room than an empty one, or little more (256 KiB at most): zroot/ROOT (96 KiB), zroot/usr (96 KiB), zroot/var (96 KiB); they are made empty, and a restore doesn't ask first, though a few small files may be in one: if so, mount it, then dump and back up again
+#   - ZFS clones that weren't mounted when the dump was made, and have as good as nothing of their own (1 MiB at most), like a snapshot: zroot/ROOT/14.5-RELEASE_2026-11-06_085140; the backup has none of their files, so none of them can be started, and a restore doesn't ask first: to keep one, mount it, then dump and back up again
 
 # ---- partition ----
 # the new partitions' old content zeroed through /dev/sdq, before its table names them (blocks of 512 bytes, at their start= sectors)

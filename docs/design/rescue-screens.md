@@ -2446,7 +2446,25 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   reason, with `undated` it says that an earlier restore may have made
   what is there.  With `lvs` (2026-12-25), several LVs in one problem, the
   problem's screen lists them all, and its fix asks about each in turn, until a
-  No.  With `seed_of`, a btrfs's seed device, it is "Leave the
+  No; it says to mount them, but not where none has a `way` (2026-12-28, beside
+  a system backed up as its own partitions).  With `disks` (2026-12-28: beside a
+  raw volume on such a system's data disk) there is a second fix, < Leave the
+  disk out >, which asks as `disk_not_in_backup`'s does, and the help says that
+  the volume's image isn't written then; bko-stick-restore asks the same once
+  the disks are chosen, and names `--accept-empty` for the other way.  With
+  `partitions`, an md array's, the words say to mount them and back up again
+  only where there is a `way` (2026-12-28).  With `datasets` (2026-12-28), a ZFS
+  pool's volumes and datasets, it is "Erase what the backup lacks?": why the
+  backup lacks them, what a yes erases and the question come first, and then
+  the name of each, however many (the text scrolls; past 64 KiB of names, how
+  many more there are).  The problem's own screen shows bko-holt's text, or,
+  where that is too long for it, how many parts of the pool it is about.  To
+  keep them: `way`, "and back up again", or copy them off; with `way` null (a
+  volume is among them) only the latter.  With `unrecognised` (2026-12-28), what
+  bko-holt knows by its name alone, the question says that the restore erases it
+  and puts nothing of it back, never that it is made anew, whatever the `why`;
+  Changes says "sda3 is erased: what is on it isn't in the backup", and
+  bko-stick-restore heads it "Erased".  With `seed_of`, a btrfs's seed device, it is "Leave the
   seed device empty?": the files are in the backup, and go to the drive
   that was added; where it names several btrfs, the words are of all of
   them, and with `why` those of one this doesn't know, as it may be of one

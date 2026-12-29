@@ -31,7 +31,9 @@
 #       lines of every hunk, files the release lacks whole.  The file's
 #       comments also say whether the import commit itself was the release
 #       plus marked hunks only (files dropped, hunks without a "BackOtter"
-#       near them)
+#       near them).  The other crates in vendor/ are left out, and the file
+#       says so: they are releases too, with the few changes that their
+#       README.md names
 #   holt  every .rs file under holt/, whole; paths relative to holt/ (cargo's
 #       workspace root there)
 #
@@ -165,7 +167,7 @@ scope_fork() {
         echo "# rule: in files stock..commit touches, lines git blame -w -M -C gives to one of our commits (subject"
         echo "#   \"backotter:\", or no cherry-pick line), and lines the diff adds that plain git blame -w gives to"
         echo "#   one, but for those that read as a line the diff removes; files one of ours added, whole;"
-        echo "#   vendor/walkdir: the diff from crates.io"
+        echo "#   vendor/walkdir: the diff from crates.io; not here: the other crates in vendor/ (their README.md)"
         echo "# upstream commits in stock..commit (not ours): $(( $(git -C "$g" rev-list --count "$stock..$c") - $(wc -l <"$tmp/ours") ))"
         sed 's/^/# ours without the backotter: prefix: /' "$tmp/unprefixed"
         echo "# PATH START-END, relative to the repository root"
@@ -175,7 +177,7 @@ scope_fork() {
     while IFS=$'\t' read -r st path p2; do
         [[ -n ${p2:-} ]] && path=$p2   # renames and copies: the new path
         case $st in D*) continue ;; esac
-        [[ $path == vendor/walkdir/* ]] && continue
+        [[ $path == vendor/* ]] && continue
         git -C "$g" cat-file -p "$c:$path" >"$tmp/blob"
         LC_ALL=C grep -qI '' "$tmp/blob" || continue   # binary or empty
         how=blame
@@ -193,7 +195,7 @@ scope_fork() {
     done < <(git -C "$g" diff --name-status -M "$stock" "$c")
 
     # What the diff removes, whitespace aside (a line we moved reads so).
-    git -C "$g" diff -w -U0 --no-color -M "$stock" "$c" -- . ':!vendor/walkdir' |
+    git -C "$g" diff -w -U0 --no-color -M "$stock" "$c" -- . ':!vendor' |
         awk '/^diff --git / { h = 0; next } /^@@ / { h = 1; next }
             h && /^-/ { l = substr($0, 2); gsub(/[ \t\r]/, "", l); print l }' | sort -u >"$tmp/removed"
     # Blame in parallel, one porcelain file per path (/ as %), with -M -C

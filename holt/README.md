@@ -181,10 +181,12 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
 - Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments;
   antiX 26.1 on 13, runit and legacy BIOS, docs/design/antix.md;
   MX Linux 25.3 and 25.4 on 13, sysvinit, LUKS2 / and /home, docs/design/mx.md;
-  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md),
+  VitruvianOS (V\OS) 0.7.0 on 13, its trixie build, by Debian's own os-release, restored in HoltTest1 on UEFI and ext4, no real machine yet, docs/design/vitruvian.md;
+  Voyager 13.7 on 13, by Debian's own os-release, not tested itself, docs/design/voyager.md),
   Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
   Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
-  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04
+  (Voyager 26.04.1 on 26.04, by Ubuntu's own os-release, not tested itself, docs/design/voyager.md), Linux Mint 22,
   Linux Mint 27 (Ubuntu 26.04 underneath with initramfs-tools; live-installer's
   encrypted install: LUKS2 ext4 / without LVM, ext4 /boot, a swapfile; docs/design/mint27.md),
   LMDE 7 (Linux Mint Debian Edition: Debian 13 underneath, GRUB in EFI/debian; live-installer's encrypted install:
@@ -309,7 +311,7 @@ refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
   boot areas.
 
 HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
-has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1
+has which pass; Bazzite's are `kinoite44` and `kinoite45`, its Kinoite base, and BackShot1
 is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
 `chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
 root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,
@@ -369,10 +371,11 @@ native encryption with its key file in each initramfs, in HoltTest1V:
 (the clone as a full copy), takes the passphrase by `--key-file`, rebuilds
 the default one's initramfs, installs no loader and makes both NVRAM
 entries; docs/design/zfsbootmenu.md).  Build it static
-(`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target
-x86_64-unknown-linux-gnu`) to run it on musl systems such as Alpine and Void
+(`RUSTFLAGS="-C target-feature=+crt-static -C llvm-args=-unroll-runtime=false"
+cargo build --release --target x86_64-unknown-linux-gnu`; "Building" says why
+the second flag) to run it on musl systems such as Alpine and Void
 too; on the other systems, build it there
-(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.85).
+(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.95).
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
 from the devices themselves.  As another user `dump` falls back to udev's
 database and says so under `warnings`; `load` won't plan from such a dump.
@@ -754,7 +757,10 @@ hand, then `--only boot`.
   is all that a backup has of a data disk: where a filesystem was mounted
   beside the LV, or a ZFS pool imported, `load` refuses that disk, as it would
   come back empty, until `--leave-out-disk` names it; the image isn't written
-  then (`src/load/unbacked.rs`).  A pool on the system's own disk, wholly or
+  then (`src/load/unbacked.rs`).  What nothing had mounted or open on another
+  LV there (a filesystem, a closed LUKS container, a member of an md array)
+  `load` refuses only on the source's own disk, until `--accept-empty VG/LV`
+  or `--leave-out-disk`.  A pool on the system's own disk, wholly or
   with one device, can't be left out: `load` refuses it, on new disks too,
   until `--accept-empty` with one of its devices has it made empty (one that
   `load` can't make, as on plain dm-crypt, it refuses for that).  A partition of your own on the system's disk
@@ -771,10 +777,26 @@ hand, then `--only boot`.
   null), which a blank partition hasn't.  (A partition of swap's or a reserved
   type has it only where udev names what is there; closed LUKS on one is
   refused too, unless crypttab opens it for swap.)  Beside SteamOS's `load`
-  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system a whole disk without
-  a partition table has `unrecognised` too, where udev names what is on it:
-  `dump` warns that no backup has that, and a restore needs no target for the
-  disk, so it doesn't erase it.
+  only warns of one, and refuses a type that it can't make (`src/load/apart.rs`).  On any system but
+  SteamOS a partition, an md array, an open LUKS container and a whole disk
+  without a partition table have `unrecognised` too, where udev names what is
+  on it (BitLocker, ReiserFS) and nothing had it in use: `dump` warns that no
+  backup has that, and `load` refuses to erase it on the source's own disk
+  until `--accept-empty` names it.  A whole disk needs no target, so only a
+  restore of another disk onto it is refused.  An NTFS or exFAT (Windows'
+  partition) that nothing had mounted is warned of and refused in the same way:
+  `load` doesn't make those, and leaves their place empty.
+- What no backup of files has of an imported ZFS pool: its volumes (a Proxmox
+  virtual machine's disk) and the datasets that nothing had mounted, or that
+  another mount hid.  A restore destroys the pool and makes it anew, so onto
+  the pool's own disks `load` refuses (exit 4), and names each, until
+  `--accept-empty POOL` (or a device of the pool) gives up all of it, or
+  `--accept-empty POOL/DATASET` that one and what is below it.  A restore of
+  a Proxmox server in place, from a script too, needs that.  Copy the volumes
+  off first (`zfs send`; vzdump).  Not refused: a blank or other disk, a
+  dataset of 256 KiB or less, a clone with next to nothing of its own (a note
+  names those), a dataset that FreeBSD's or MidnightBSD's dump knows to be empty,
+  and swap (`src/load/zfslost.rs`).
 - `boot`: which loader boots the machine and why (`loader.evidence`), the
   UEFI boot entries with device paths decoded, tied to partitions and kept
   raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,
@@ -933,6 +955,10 @@ instead: only the key file's keyslot comes back (its code in `--json` is
 `other`).  A LUKS2 header kept by `dump --keep-luks-header` brings them all
 back, but for one with a requirement that load refuses (above).
 
+Where crypttab's key file came before the passphrase in the source's header,
+the new passphrase's keyslot still costs what the passphrase's did there, not
+what the key file's did (docs/design/layload.md, "Keys follow the original system").
+
 A volume group whose LVM metadata the dump couldn't read on any of its PVs
 (a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of
 it, and where a filesystem in it was mounted, `plan` refuses the layout and
@@ -1056,6 +1082,12 @@ or by `bectl mount`.  Not in the backup, and so:
   is on its partitions.
 - `.zfs` of a dataset with snapdir=visible: a backup that goes through it has
   the files of every snapshot again.  `load` leaves them out.
+
+Onto the pool's own disks, `load` refuses to erase the datasets and volumes of
+that list, one problem for each pool, until `--accept-empty` names the pool, or
+the dataset or volume (`load`'s part on what no backup has of a pool, above).
+Another boot environment too, if it has more than 1 MiB of its own: `bectl
+create` makes one that has nothing of its own, which only a note names.
 
 An encrypted dataset with a key of its own looks for its key file
 (`keylocation`) where the source's did.  If the key file in the backup isn't
@@ -1206,21 +1238,31 @@ bko-recovery-words check aban abil able ...   # or the words on standard input
 
 ## Building
 
-No dependencies; builds offline with Debian 13's own cargo (1.85):
+No dependencies; builds offline with Rust 1.95 or later (rustup's: Debian 13's
+own, 1.85, is too old):
 
 ```
-cargo build --release      # target/release/bko-holt (and bko-recovery-words)
+RUSTFLAGS='-C llvm-args=-unroll-runtime=false' cargo build --release
+# target/release/bko-holt (and bko-recovery-words)
 ```
+
+Don't leave that flag out: Rust before 1.100.0 has a fault that can silently
+make a wrong program (Rust issue 164297), and the flag stops it.  Our build
+scripts add it themselves.  All about it, and when it may go:
+`docs/rust-fault-164297.md`.
 
 The shipped Linux binary is built on Chopin by
-`testvm/holttest1d/build-holt.sh linux` with rustup's 1.94.1, named in
+`testvm/holttest1d/build-holt.sh linux` with rustup's 1.95.0, named in
 `RUSTUP_TOOLCHAIN` (`HOLT_RUST_TOOLCHAIN` changes it), never the host's
-rustup default: that is the Rust the shipped builds have used, so a host
-whose default changes (Chopin's reinstall reset it) still builds the same.
-Holt itself still builds with 1.85 (`rust-version`).  Without that
-toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
+rustup default: a host whose default changes (Chopin's reinstall reset it)
+still builds the same.  1.95 is also the oldest Rust that bko-holt promises
+to build with (`rust-version`).  Without that
+toolchain it stops and says how to add it (`rustup toolchain install 1.95.0
 --profile minimal`).  The other systems build with their own packaged Rust,
-1.85 or later.
+1.95 or later, but for Haiku, whose newest is 1.94.1: `build-holt.sh haiku`
+passes cargo `--ignore-rust-version` until HaikuPorts has 1.95.  So the code
+must not use anything newer than 1.94.1 yet: gate:holt and gate:rescue
+check that too (their `haiku` step).
 
 `testvm/list-decisions [NAME]` lists the design decisions marked in the
 source (`DECISION(name)`), of every program here.

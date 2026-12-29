@@ -29,3 +29,6 @@ name != "" {
     if (match(text, /(User, [0-9]+-[0-9]+-[0-9]+|Default, not asked)\./)) { text = substr(text, 1, RSTART + RLENGTH - 1); done_with(1) }
 }
 END { done_with(0); exit bad }'
+st=$?
+[ "$st" -ne 123 ] || st=1  # GNU xargs makes 123 of awk's 1; BSD's passes the 1 on
+exit "$st"

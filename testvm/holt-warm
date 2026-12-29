@@ -16,7 +16,7 @@
 #       mondo/'s sources and layout fixtures there (the files holt's tests read
 #       beside holt/), then cargo test --offline under that host's cmp-run.sh
 #       --reserve 1 4 (WEAR_TAG holt-warm:TAG), Rust HOLT_RUST_TOOLCHAIN
-#       (default 1.94.1, holt-bin's): testvm/holt-warm-host.sh test, whose
+#       (default 1.95.0, holt-bin's): testvm/holt-warm-host.sh test, whose
 #       header says how many CPUs it takes and which debug information it
 #       builds; CARGO_BUILD_JOBS, RUST_TEST_THREADS, CARGO_PROFILE_DEV_DEBUG and
 #       CARGO_PROFILE_TEST_DEBUG set here go with it.  --host
@@ -64,7 +64,7 @@ ROOT=${BKO_HOLT_WARM_ROOT:-/bkoscratch/holt-warm}
 STATE=${BKO_HOLT_WARM_STATE:-$HOME/backotter-work/holt-warm}
 PICK=${BKO_PICK_HOST:-$HERE/pick-host}
 HOSTS_PY=$HERE/test2/t2lib/hosts.py
-TC=${HOLT_RUST_TOOLCHAIN:-1.94.1}
+TC=${HOLT_RUST_TOOLCHAIN:-1.95.0}
 CAP=${BKO_HOLT_WARM_CAP:-80}
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=15)
 # GiB of RAM disk (TMPDIR alone: target/ is on the SSD) and of memory.  In the

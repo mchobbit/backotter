@@ -176,8 +176,10 @@ by name, rather than make a backup that would restore wrong.
    boot-menu.md gets a line saying so.
 2. **Its own crate on bko-holt's library.**  A crate `bko-backup` at the
    repository's top (`backup/`), depending on bko-holt by path
-   (`../holt`) and on nothing else; same edition, MSRV 1.85 and lint
-   policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
+   (`../holt`) and, since DI3, on one library of another's,
+   `minisign-verify`, a copy of which is in `backup/vendor/`
+   (distribution.md, D8); on nothing else.  Same edition, MSRV (1.95 since
+   2026-12-28) and lint policy, `lto` and `strip`.  It uses bko-holt's dump pipeline, stick
    planning, recovery and JSON code (made `pub` where they aren't).
    Outside `holt/` so a bko-backup-only commit doesn't make HoltTest2's
    106 cells due (t2's `holt_code_paths`); the few bko-holt changes it
@@ -192,11 +194,15 @@ by name, rather than make a backup that would restore wrong.
    round, as their own bin set `backup-bin` (`linux-<arch>/{bko-backup,
    bko-holt, rustic-bko}` and one SHA256SUMS), built from that round's
    holt-bin and bko-bin files, never inside holt-bin (BB13).  Installed
-   together under `/usr/local/lib/backotter/` (open question 2).
+   together under `/usr/local/lib/backotter/` (open question 2) by setup,
+   or in `/usr/libexec/backotter/` by a package (distribution.md, "Built
+   (DI1)"); a command uses the bundle its own program is in.
    bko-backup runs the bundle's bko-holt for the read-backs
    (`snapshot-layout`, `luks-headers`), the commands a restore runs, and
-   for hint commands, always with `--archiver
-   /usr/local/lib/backotter/rustic-bko`, never a rustic-bko from PATH.
+   for hint commands; the read-backs with `--archiver` naming the
+   bundle's rustic-bko, never a rustic-bko from PATH.  Both programs are
+   started from copies in RAM of the bytes it checked, so a bundle
+   replaced meanwhile never mixes versions (DI1).
 5. **The snapshot format is bko-stick-backup's.**  `--as-path /` over a
    tree, the tool's own files with `--add-file` (system.json, LUKS2
    headers), `--set-atime yes`, `--group-by host,label`, `--host` the
@@ -268,7 +274,9 @@ by name, rather than make a backup that would restore wrong.
     they hold only while a snapshot in the repository carries
     `bko-read-owed`, so a restored older state can't lose an owed read;
     the tag approved by the user 2026-12-16); and `read-share`, the share
-    of the old packs the next run reads (Run step 11).
+    of the old packs the next run reads (Run step 11); and
+    `release-seen`, the highest release number that `verify-release` has
+    seen, which may be there before setup (distribution.md, "Built (DI3)").
 
 ## CLI
 
@@ -280,6 +288,7 @@ bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
 bko-backup stick repair [--stick ID]
 bko-backup check [--full] [--repair]
 bko-backup prune [--dry-run]
+bko-backup verify-release [--older] [--list] MANIFEST [FILE...]
 bko-backup --version [--json]
 ```
 
@@ -335,6 +344,9 @@ bko-backup --version [--json]
   is dropped, so that a prune that can't pass (lost blobs, no room for
   the index) costs no backup (exit 1), and again after, the drive
   synced in between.  `--dry-run` says what would go.
+- `verify-release`: is this download a real BackOtter release, and not an
+  older one?  It needs no setup and no repository, and has exit statuses of
+  its own (distribution.md, "Built (DI3)").
 
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal
@@ -363,7 +375,7 @@ refuses: see setup step 11).
    dump refuses, a system in "Refused in v1".  It runs the dry run's checks
    and shows what a backup would capture and how (the capture table,
    below).
-2. Install the bundle (open question 2).
+2. Install the bundle (open question 2); a package's stays where it is.
 3. **What is backed up.**  Every file system the system mounts or names
    in fstab (and every ZFS dataset of its pools), listed by disk with
    model, size and serial.  The internal disks the system needs (dump's
@@ -451,7 +463,9 @@ install.rs, schedule.rs, live.rs the machine's), backup/src/status.rs;
 whole-setup test tests/setup_whole.rs with rustic-bko .10 and bko-holt, no
 root).*  Where this section left it open:
 - Order: refusals, the bundle found and checked (and `/usr/local/lib`,
-  `/usr/local/sbin` and the folders above them closed to other users),
+  `/usr/local/sbin` and the folders above them closed to other users; a
+  package's bundle only checked where it is, and two bundles refused
+  first of all: DI1),
   then the target (step 4) before the disks (step 3), so the target's
   file system is never offered to be left out and a disk holding it
   can't be recorded (a target on a disk the system needs is refused,
@@ -626,14 +640,20 @@ root).*  Where this section left it open:
   the words go off the screen (scroll-back too) before two are typed
   back, three tries, and the words typed back go off it after.
 - Hooks (step 10): built in BB9 (see "Hooks", Built (BB9)).
-- Step 11: the service runs `/usr/local/lib/backotter/bko-backup run`,
+- Step 11: the service runs
+  `/usr/bin/env /usr/local/lib/backotter/bko-backup run`
+  (a package's: `/usr/bin/env /usr/libexec/backotter/bko-backup run`),
   the file `bundle::verify` checks, never the `/usr/local/sbin` link
   (that is for people to type) (`Type=oneshot`, `Nice=10`, idle I/O,
   exit 4 counted a success: the timer tries again; `KillMode=mixed`,
   `TimeoutStopSec` from the hooks, since BB9's review: see "Hooks"), the
   timer daily,
   `Persistent=true`, spread over an hour; it must be active and listed
-  after `enable --now`.  Without systemd, `/etc/cron.d/bko-backup` at a
+  after `enable --now`.  Env is there because SELinux would otherwise keep
+  a run from `/usr/local/lib` in systemd's own domain and refuse it the
+  disks (distribution.md, "Built (DI1)"); `SyslogIdentifier=bko-backup`
+  keeps that name on the journal's lines.  Without systemd,
+  `/etc/cron.d/bko-backup` at a
   random minute and hour, the job's output to `logger -t bko-backup`
   where there is one; dcron (told by its program: "dillon's cron daemon",
   `cron.update`) reads that folder's lines without a user field and
@@ -652,7 +672,8 @@ root).*  Where this section left it open:
   then exchanged with the old one in one step, `renameat2
   RENAME_EXCHANGE`, or moved in where the file system can't; SHA256SUMS
   flat) and the link `/usr/local/sbin/bko-backup`.  A file there that
-  isn't a link is refused.  An identical bundle is left as it is.
+  isn't a link is refused.  An identical bundle is left as it is.  Run
+  from `/usr/libexec/backotter/`, setup copies and links nothing (DI1).
 - `status`: no lock, nothing written (the repository opened as a dry
   run opens it); the last 5 runs' result.json, what holds the run lock
   now, the newest checked
@@ -727,7 +748,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    repository"; open question 11 for a restored copy).
    Busy checks (exit 4): a package
    manager holds its lock (dpkg, rpm, pacman, apk, xbps, zypper, emerge),
-   an updater from bs1-common's `UPDATERS` list is active.
+   an updater from bs1-common's `UPDATERS` list is active.  They come
+   after the repository is opened; but when the bundle's check fails, they
+   are asked at once: a package manager at work may be upgrading the bundle
+   itself, so the run is put off (exit 4), not failed (DI1).
 2. **Hold awake** for the whole run (logind inhibitor: sleep, idle, lid),
    as bs1-common's `hold_awake`.
 3. **Dump** in-process through `bko_holt::dump_layout` (BB0: the whole of
@@ -839,7 +863,7 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     is said and tagged (open question 14); a signal stops the run only
     after that, within 60 s.
 11. **Read-back**, every step against the new snapshot ID, every bko-holt
-    call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
+    call with `--archiver` naming the checked rustic-bko: `rustic-bko
     check ID --read-data --read-data-new --read-data-parent C
     --read-data-subset N/7`, C the group's newest checked snapshot and N
     the share of the old packs whose turn it is: the state's
@@ -1088,8 +1112,11 @@ this spec left it open, and what later steps fill in:
   a local repository is taken as this machine's by the folder it is in,
   which this install ID names, and its recorded ID; a REST one isn't
   (exit 1).
-- The bundle's SHA256SUMS (`/usr/local/lib/backotter`) is checked each
-  run; a mismatch stops it (exit 1).  Its folder, that folder's parents
+- The bundle's SHA256SUMS (`/usr/local/lib/backotter`, or a package's
+  `/usr/libexec/backotter`) is checked by each command that starts its
+  programs; a mismatch stops it (exit 1; a run is put off, exit 4, when a
+  package manager is at work), except `status`, which says it, prints the
+  rest and exits 0.  Its folder, that folder's parents
   and each file must be closed to other users' writes (a sticky folder
   root owns is allowed); no link is followed.
 - Review of BB6: system.json (step 1, the hardware check) is read from
@@ -2143,11 +2170,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   coverage judged (Run step 4).  A LUKS2 volume left out, or only there
   while something left out is open, has no header in it, so the snapshot
   hasn't its header either: the read-back asks for the layout's.
-  `storage.left_out`, absent where there is nothing, lists in words what
+  `storage.left_out`, empty where there is nothing (absent then in layouts
+  from before 2026-12-29), lists in words what
   isn't in the backup: what setup left out, also on a disk it doesn't record,
   and what every run only says, as setup has no question for it (a volume or
   a disk with nothing recognised on it, datasets and ZFS volumes; Run step
-  4).  Where that list is, load asks (load/left_out.rs).  Each device of it
+  4).  Where that list has something, load asks (load/left_out.rs).  Each device of it
   that the layout has is marked too, `"left_out": true`, so that load has no
   other note or question about it.
   What load would look into or refuse (LUKS, md, LVM or ZFS members, GELI,
@@ -3183,6 +3211,7 @@ the other way); BB15 follows on the user's go.
   backup/Cargo.toml.  A tarball there that was changed, or has no line in its
   SHA256SUMS, stops the script: it never gets a new sum.  The machine's user runs
   `sudo ./backotter-backup-VERSION-linux-ARCH/linux-ARCH/bko-backup setup`.
+  With `--kinds` it can also make a `.deb` and an `.rpm` (distribution.md, "Built (DI2)").
 - **The bundle's proof.**  `testvm/backup-bundle-check.sh RUN GUEST TARBALL`
   installs a tarball in a guest and uses it: unpack, `setup --answers`,
   `run`, `check --full`, `status`, bko-holt's `snapshot-layout` of the
@@ -3190,13 +3219,14 @@ the other way); BB15 follows on the user's go.
   Chopin, debian13, 2026-12-22, a staged amd64 set (bko-backup and bko-holt
   of this branch, rustic-bko .10): PASS in under two minutes; a tarball with
   one byte added to bko-holt FAILs.  arm64's has not been run: part 2, step 9.
+  With two packages it proves those instead (distribution.md, "Built (DI2)").
 - **HoltTest2.**  t2's `holt_code_paths` is `holt/` alone and no family
   watches `backup/`, so a bko-backup commit makes no cell due (tested).
 - **Not built: the bundle on the image** (open question 2's partition 1,
   `backotter/bin/linux-ARCH/`).  It changes what the Linux image carries: its
   bins digest, provenance, boot checks and the 256 MiB partition's room
-  (about 48 MB an architecture).  A step of its own; until then the tarball
-  is the only way to install.
+  (about 48 MB an architecture).  A step of its own; until then only the tarball
+  and the packages (not released yet) install it.
 
 Scratch builds of f4255a43 (promoted nowhere; Chopin and Bigfoot,
 `~/backotter-work/bko-backup-bb13/bin`):
@@ -3385,6 +3415,7 @@ the same sets go out with that round's images.
    (partition 1, `backotter/bin/linux-<arch>/`) so a plugged-in stick can
    install it.  `bko-backup setup` copies the bundle to
    `/usr/local/lib/backotter/` (bko-backup linked from `/usr/local/sbin`).
+   A `.deb` or `.rpm` is the other way (distribution.md).
    Immutable systems, NixOS and Guix, where that doesn't work, are
    refused in v1.
 3. **REST and the store layout.**  backup-store.md says every location uses

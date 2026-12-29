@@ -149,6 +149,8 @@ holt/src/qubes.rs	parse_all_status	text	dmsetup status (text arm qubes::parse_al
 holt/src/qubes.rs	parse_pool_status	text	
 holt/src/qubes.rs	parse_thin_status	text	
 holt/src/qubes.rs	parse_xml	text	
+holt/src/rawpart.rs	parse	waiver	rawpart-stage's own arguments from the command line; the layout file it names goes to json::parse
+holt/src/rawpart.rs	read_piece	waiver	fills a buffer of at most 1 MiB from a partition's device, to copy and hash it; no parsing
 holt/src/recovery.rs	decode	secrets	words to entropy, under recovery::check (arms 2, 3)
 holt/src/redact/scrub.rs	scrub_keys	secrets	under scrub_passwords (arm 0)
 holt/src/redact/scrub.rs	scrub_logins	secrets	under scrub_passwords (arm 0)

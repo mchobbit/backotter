@@ -465,21 +465,6 @@ pub(crate) fn run_dump(
     run_dump_within(argv, env, max, stdin_null, asks, None)
 }
 
-/// Ends CHILD: with SIGTERM first, as restic then takes its lock off the
-/// repository.  Not waited for once it's killed: asleep in the kernel (a
-/// dead NFS server) it outlives that.
-fn end(child: &mut std::process::Child) {
-    if let Ok(pid) = i32::try_from(child.id()) {
-        crate::sys::send_signal(pid, crate::sys::SIGTERM);
-    }
-    let asked = Instant::now();
-    while !matches!(child.try_wait(), Ok(Some(_))) && asked.elapsed() < crate::sys::KILL_GRACE {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _ = child.kill();
-    let _ = child.try_wait();
-}
-
 /// `run_dump`, ended and given up where there's a LIMIT and its output
 /// hasn't ended by then.
 pub(crate) fn run_dump_within(
@@ -490,7 +475,33 @@ pub(crate) fn run_dump_within(
     asks: bool,
     limit: Option<Duration>,
 ) -> Result<Vec<u8>, DumpFailed> {
-    run_dump_or_to(argv, env, max, stdin_null, asks, limit, None)
+    // autorewritten
+    use std::process::ChildStdout;
+    let mut archiver = Archiver::prepare(argv, env)?;
+    let Some(limit) = limit else {
+        let mut running = archiver.start(stdin_null, asks)?;
+        let read = match running.child.stdout.take() {
+            Some(mut pipe) => read_capped(&mut pipe, max),
+            None => Ok(Vec::new()),
+        };
+        return running.finish(read, max, None);
+    };
+    // Where there's a LIMIT, its output has a thread of its own too, as its
+    // standard error has: given up, both are left behind with what still has
+    // the pipes (a program the archiver ran).
+    let (to, output) = std::sync::mpsc::channel();
+    let reader = pipe_thread(&archiver.prog, move |mut pipe: ChildStdout| {
+        let _ = to.send(read_capped(&mut pipe, max));
+    })?;
+    let mut running = archiver.start(stdin_null, asks)?;
+    let Some(pipe) = running.child.stdout.take() else {
+        return running.finish(Ok(Vec::new()), max, Some(limit));
+    };
+    let _ = reader.with(Some(pipe));
+    match output.recv_timeout(limit) {
+        Ok(read) => running.finish(read, max, Some(limit)),
+        Err(_) => Err(running.give_up("gave no answer in", limit)),
+    }
 }
 
 /// `run_dump`, each piece of its output given to TO as it comes, and none
@@ -504,141 +515,209 @@ pub(crate) fn run_dump_to(
     limit: Duration,
     to: &mut dyn FnMut(&[u8]),
 ) -> Result<(), DumpFailed> {
-    run_dump_or_to(argv, env, 0, stdin_null, asks, Some(limit), Some(to)).map(|_| ())
+    // autorewritten
+    use std::process::ChildStdout;
+    let mut archiver = Archiver::prepare(argv, env)?;
+    // A few pieces at a time, so that none pile up.
+    let (piece_to, pieces) = std::sync::mpsc::sync_channel(4);
+    let reader = pipe_thread(&archiver.prog, move |mut pipe: ChildStdout| {
+        send_pieces(&mut pipe, &piece_to);
+    })?;
+    let mut running = archiver.start(stdin_null, asks)?;
+    // MAX is 0 below: none of it is kept.
+    let Some(pipe) = running.child.stdout.take() else {
+        return running.finish(Ok(Vec::new()), 0, Some(limit)).map(|_| ());
+    };
+    let _ = reader.with(Some(pipe));
+    match take_pieces(&pieces, limit, asks, to) {
+        Some(read) => running.finish(read, 0, Some(limit)).map(|_| ()),
+        None => Err(running.give_up("wasn't done after", limit)),
+    }
 }
 
-fn run_dump_or_to(
-    argv: &[String],
-    env: &[(String, String)],
-    max: u64,
-    stdin_null: bool,
-    asks: bool,
-    limit: Option<Duration>,
-    to: Option<&mut dyn FnMut(&[u8])>,
-) -> Result<Vec<u8>, DumpFailed> {
-    use crate::sys::Aside;
-    use std::process::{ChildStderr, ChildStdout, Command, Stdio};
-    use std::sync::mpsc::channel;
-    // Its empty profile made (load/archprofile.rs), kept until it is done.
-    let ready = crate::load::archprofile::ready(argv).map_err(DumpFailed::fetch)?;
-    let argv = &ready.argv;
-    let prog = argv
-        .first()
-        .ok_or_else(|| DumpFailed::fetch("no archiver".into()))?;
-    // --repo-file's address, read now (crate::repofile).
-    let address = crate::repofile::for_env(env).map_err(DumpFailed::fetch)?;
-    // Standard error in a thread of its own, so a full pipe there can't
-    // stop the dump (its last 16 KiB kept).  Where there's a LIMIT, its
-    // output too: both are left behind with what still has the pipes (a
-    // program the archiver ran).
-    let no_thread = |e| DumpFailed::fetch(format!("{prog} wasn't started: no thread for it: {e}"));
-    let (err_to, err_of) = channel();
-    let errs = Aside::new(move |mut p: ChildStderr| err_to.send(tail_of(&mut p)));
-    let errs = errs.map_err(no_thread)?;
-    let (out_to, out_of) = channel();
-    let outs = |_| Aside::new(move |mut p: ChildStdout| out_to.send(read_capped(&mut p, max)));
-    let outs = limit.filter(|_| to.is_none()).map(outs);
-    let outs = outs.transpose().map_err(no_thread)?;
-    // Where its pieces go to TO: a few at a time, so that none pile up.
-    let (piece_to, piece_of) = std::sync::mpsc::sync_channel(4);
-    let pieces = |_| Aside::new(move |mut p: ChildStdout| send_pieces(&mut p, &piece_to));
-    let pieces = to.as_ref().map(pieces).transpose().map_err(no_thread)?;
-    // An sftp repository's ssh masters ended when it is done
-    // (crate::sftp::Masters), dropped after the wait below.
-    let masters = crate::sftp::Masters::for_env(env);
-    let mut c = Command::new(prog);
-    masters.set(&mut c);
-    // The archiver's thread cap, when ENV names one (load/archcap.rs).
-    crate::load::archcap::pin(&mut c, env);
-    c.args(&argv[1..])
-        .envs(env.iter().map(|(k, v)| (k, v)))
-        .stdout(Stdio::piped())
-        .stderr(if asks {
-            Stdio::inherit()
-        } else {
-            Stdio::piped()
-        });
-    if let Some(a) = &address {
-        a.set(&mut c);
+/// A thread that reads a pipe of PROG's with WORK, once it is given one.
+/// Made before PROG is started: without a thread nothing runs.
+fn pipe_thread<P: Send + 'static>(
+    prog: &str,
+    work: impl FnOnce(P) + Send + 'static,
+) -> Result<crate::sys::Aside<P, ()>, DumpFailed> {
+    crate::sys::Aside::new(work)
+        .map_err(|e| DumpFailed::fetch(format!("{prog} wasn't started: no thread for it: {e}")))
+}
+
+/// What an archiver needs, from before its start until it's done.
+struct Archiver<'a> {
+    prog: String,
+    env: &'a [(String, String)],
+    /// Reads its standard error, whose end (`tail_of`) then comes to `err`;
+    /// nothing comes when that is the terminal's.  None once it was started.
+    err_reader: Option<crate::sys::Aside<std::process::ChildStderr, ()>>,
+    err: std::sync::mpsc::Receiver<Vec<u8>>,
+    /// --repo-file's address (`crate::repofile`).
+    address: Option<crate::repofile::Address>,
+    /// Its argv, and the empty profile for rustic-bko (load/archprofile.rs),
+    /// kept until it is done: dropping this can remove that file.
+    ready: crate::load::archprofile::Ready,
+}
+
+impl<'a> Archiver<'a> {
+    fn prepare(argv: &[String], env: &'a [(String, String)]) -> Result<Self, DumpFailed> {
+        // autorewritten
+        let ready = crate::load::archprofile::ready(argv).map_err(DumpFailed::fetch)?;
+        let Some(prog) = ready.argv.first().cloned() else {
+            return Err(DumpFailed::fetch("no archiver".into()));
+        };
+        let address = crate::repofile::for_env(env).map_err(DumpFailed::fetch)?;
+        // Standard error in a thread of its own, so a full pipe there can't
+        // stop the dump.
+        let (to, err) = std::sync::mpsc::channel();
+        let err_reader = pipe_thread(&prog, move |mut pipe| {
+            let _ = to.send(tail_of(&mut pipe));
+        })?;
+        Ok(Archiver {
+            prog,
+            env,
+            err_reader: Some(err_reader),
+            err,
+            address,
+            ready,
+        })
     }
-    if stdin_null {
-        c.stdin(Stdio::null());
-    }
-    let mut child = c
-        .spawn()
-        .map_err(|e| DumpFailed::fetch(format!("{prog} couldn't be started: {e}")))?;
-    let _ = errs.with(child.stderr.take());
-    let late = |child: &mut std::process::Child, limit: Duration, how: &str| {
-        end(child);
-        let secs = limit.as_secs();
-        Err(DumpFailed::fetch(format!("{prog} {how} {secs} s")))
-    };
-    let read = match (child.stdout.take(), outs, limit) {
-        (Some(pipe), None, Some(limit)) if to.is_some() => {
-            let _ = pieces.map(|p| p.with(Some(pipe)));
-            let read = to.and_then(|to| take_pieces(&piece_of, limit, asks, to));
-            let Some(read) = read else {
-                return late(&mut child, limit, "wasn't done after");
-            };
-            read
-        }
-        (Some(pipe), Some(outs), Some(limit)) => {
-            let _ = outs.with(Some(pipe));
-            let Ok(read) = out_of.recv_timeout(limit) else {
-                return late(&mut child, limit, "gave no answer in");
-            };
-            read
-        }
-        (Some(mut pipe), ..) => read_capped(&mut pipe, max),
-        (None, ..) => Ok(Vec::new()),
-    };
-    // Stopped before its end (more than the dump kept, or a read that
-    // failed): killed, so the wait can't block on an archiver still
-    // writing.
-    let over = read.as_ref().map_or(true, |b| b.len() as u64 > max);
-    if over {
-        let _ = child.kill();
-    }
-    let status = child.wait();
-    let err = match limit {
-        Some(limit) => err_of.recv_timeout(limit).unwrap_or_default(),
-        None => err_of.recv().unwrap_or_default(),
-    };
-    let err = match &address {
-        Some(a) => a.scrub(&err),
-        None => err,
-    };
-    let fail = |body: &mut Vec<u8>, why: DumpFailed| {
-        crate::recovery::zeroize_bytes(body);
-        Err(why)
-    };
-    let mut body = match read {
-        Ok(b) => b,
-        Err((mut b, why)) => return fail(&mut b, DumpFailed::fetch(format!("{prog}: {why}"))),
-    };
-    if over {
-        return fail(
-            &mut body,
-            DumpFailed::TooBig(format!("{prog} wrote more than {max} bytes")),
-        );
-    }
-    match status {
-        Ok(s) if s.success() => Ok(body),
-        Ok(s) => {
-            let said = last_line(&err);
-            let how = s.code().map_or_else(
-                || "was killed by a signal".to_string(),
-                |c| format!("exited {c}"),
-            );
-            let why = if said.is_empty() {
-                format!("{prog} {how}")
+
+    fn start(&mut self, stdin_null: bool, asks: bool) -> Result<Running<'_>, DumpFailed> {
+        // autorewritten
+        use std::process::{Command, Stdio};
+        let masters = crate::sftp::Masters::for_env(self.env);
+        let mut command = Command::new(&self.prog);
+        masters.set(&mut command);
+        // The archiver's thread cap, when ENV names one (load/archcap.rs).
+        crate::load::archcap::pin(&mut command, self.env);
+        command
+            .args(&self.ready.argv[1..])
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdout(Stdio::piped())
+            .stderr(if asks {
+                Stdio::inherit()
             } else {
-                format!("{prog} {how}: {said}")
-            };
-            fail(&mut body, DumpFailed::Fetch { why, said })
+                Stdio::piped()
+            });
+        if let Some(address) = &self.address {
+            address.set(&mut command);
         }
-        Err(e) => fail(&mut body, DumpFailed::fetch(format!("{prog}: {e}"))),
+        if stdin_null {
+            command.stdin(Stdio::null());
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| DumpFailed::fetch(format!("{} couldn't be started: {e}", self.prog)))?;
+        if let Some(reader) = self.err_reader.take() {
+            let _ = reader.with(child.stderr.take());
+        }
+        Ok(Running {
+            child,
+            _masters: masters,
+            archiver: self,
+        })
     }
+}
+
+/// An archiver that was started.
+struct Running<'a> {
+    child: std::process::Child,
+    /// An sftp repository's ssh masters (`crate::sftp::Masters`), ended when
+    /// this is dropped: after the archiver, as they carry its connection.
+    _masters: crate::sftp::Masters,
+    /// Borrowed, so that its profile goes last: after the masters, and after
+    /// the caller's receiver of the output, if it has one.  With that gone,
+    /// `send_pieces` stops at its next piece, which closes the pipe a program
+    /// the archiver left behind may write to; `read_capped` reads on.
+    archiver: &'a Archiver<'a>,
+}
+
+impl Running<'_> {
+    /// Waits for its end, its output read: READ, when that is no more than
+    /// MAX bytes and it did well, else why not (READ's bytes wiped).  Its
+    /// standard error is waited for no longer than LIMIT, where there's one:
+    /// a program the archiver ran may still have that pipe.
+    fn finish(
+        mut self,
+        read: Result<Vec<u8>, (Vec<u8>, String)>,
+        max: u64,
+        limit: Option<Duration>,
+    ) -> Result<Vec<u8>, DumpFailed> {
+        // autorewritten
+        let (mut body, unread) = match read {
+            Ok(body) => (body, None),
+            Err((body, why)) => (body, Some(why)),
+        };
+        let too_big = body.len() as u64 > max;
+        // Stopped before its end (more than the dump kept, or a read that
+        // failed): killed, so the wait can't block on an archiver still
+        // writing.
+        if too_big || unread.is_some() {
+            let _ = self.child.kill();
+        }
+        let status = self.child.wait();
+        let err = match limit {
+            Some(limit) => self.archiver.err.recv_timeout(limit).unwrap_or_default(),
+            None => self.archiver.err.recv().unwrap_or_default(),
+        };
+        let err = match &self.archiver.address {
+            Some(address) => address.scrub(&err),
+            None => err,
+        };
+        let prog = &self.archiver.prog;
+        let failed = match (unread, status) {
+            (Some(why), _) => DumpFailed::fetch(format!("{prog}: {why}")),
+            _ if too_big => DumpFailed::TooBig(format!("{prog} wrote more than {max} bytes")),
+            (None, Err(e)) => DumpFailed::fetch(format!("{prog}: {e}")),
+            (None, Ok(status)) if status.success() => return Ok(body),
+            (None, Ok(status)) => ended_badly(prog, status, last_line(&err)),
+        };
+        crate::recovery::zeroize_bytes(&mut body);
+        Err(failed)
+    }
+
+    /// Ends it, as its output hasn't ended within LIMIT, and says HOW that
+    /// went.  What still has its pipes (a program the archiver ran) is left
+    /// behind, and so are the threads that read them.
+    fn give_up(mut self, how: &str, limit: Duration) -> DumpFailed {
+        end(&mut self.child);
+        let prog = &self.archiver.prog;
+        DumpFailed::fetch(format!("{prog} {how} {} s", limit.as_secs()))
+    }
+}
+
+/// PROG ran and failed.  SAID is what `last_line` made of its standard
+/// error: it can be empty.
+fn ended_badly(prog: &str, status: std::process::ExitStatus, said: String) -> DumpFailed {
+    // autorewritten
+    let how = match status.code() {
+        Some(code) => format!("exited {code}"),
+        None => "was killed by a signal".to_string(),
+    };
+    let why = if said.is_empty() {
+        format!("{prog} {how}")
+    } else {
+        format!("{prog} {how}: {said}")
+    };
+    DumpFailed::Fetch { why, said }
+}
+
+/// Ends CHILD: with SIGTERM first, as restic then takes its lock off the
+/// repository.  Not waited for once it's killed: asleep in the kernel (a
+/// dead NFS server) it outlives that.
+fn end(child: &mut std::process::Child) {
+    // autorewritten
+    if let Ok(pid) = i32::try_from(child.id()) {
+        crate::sys::send_signal(pid, crate::sys::SIGTERM);
+    }
+    let asked = Instant::now();
+    while !matches!(child.try_wait(), Ok(Some(_))) && asked.elapsed() < crate::sys::KILL_GRACE {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.try_wait();
 }
 
 /// Every file written so far, zeroed and removed, then DIR.

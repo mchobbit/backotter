@@ -441,43 +441,71 @@ pub(crate) fn warn(sys: &Sys, v: &Value) {
 }
 
 /// The two signs an older bko-holt's dump gives of a boot area it read in
-/// part and kept as if whole: an ESP kept raw because its FAT couldn't be
-/// read (since 2026-12-18), and a FreeBSD started by BIOS with nothing but
-/// zeros in every boot partition of its own.  FILES: `Builder::boot_files`.
+/// part and kept as if whole, each with its disk: `damaged_esp`'s, then
+/// `codeless_boot_partitions`'.  FILES: `Builder::boot_files`.
 fn old_signs(v: &Value, files: &BootFiles) -> Vec<(String, String)> {
-    let mut out = Vec::new();
+    // autorewritten
     let Some(fam) = Family::of_layout(v) else {
-        return out;
+        return Vec::new();
     };
-    let own = own_boot_type(v);
-    let mut code: Vec<(&str, &str, bool)> = Vec::new();
-    for d in arr(v, &["storage", "disks"]) {
+    let mut signs: Vec<_> = partitions_with_disks(v)
+        .filter_map(|(disk, dev, p)| damaged_esp(disk, dev, p))
+        .collect();
+    if fam == Family::FreeBsd && bios(v) {
+        signs.extend(codeless_boot_partitions(v, files));
+    }
+    signs
+}
+
+/// Every partition of V: its disk's name, its own, and the partition.
+fn partitions_with_disks(v: &Value) -> impl Iterator<Item = (&str, &str, &Value)> {
+    arr(v, &["storage", "disks"]).iter().flat_map(|d| {
         let disk = s(d, "name").unwrap_or_default();
-        for p in arr(d, &["partitions"]) {
-            let dev = s(p, "name").unwrap_or_default();
-            if let Some(why) = p
-                .str_at(&["esp_image_format", "why"])
-                .filter(|w| w.ends_with("can't be read") && p.get("esp_image").is_some())
-            {
-                out.push((disk.to_string(), format!(
-                    "WARNING: {dev}: the dump's copy of this EFI system partition may be damaged: a read error stopped the look at its FAT ({why}), and that bko-holt kept zeros for what it couldn't read; it is written back as it is, so if the restored machine doesn't start, put its boot loader there again"
-                )));
-            }
-            if s(p, "type").is_some_and(|t| t.eq_ignore_ascii_case(own)) {
-                code.push((disk, dev, p.str_at(&["boot_code", "kind"]) == Some("empty")));
-            }
-        }
+        arr(d, &["partitions"])
+            .iter()
+            .map(move |p| (disk, s(p, "name").unwrap_or_default(), p))
+    })
+}
+
+/// The first sign: P, partition DEV on DISK, is an ESP kept raw because its
+/// FAT couldn't be read.  Dumps have said why one is kept raw since
+/// 2026-12-18, and have kept no image of one with a read error since
+/// 2026-12-22.
+fn damaged_esp(disk: &str, dev: &str, p: &Value) -> Option<(String, String)> {
+    let why = p.str_at(&["esp_image_format", "why"])?;
+    if !why.ends_with("can't be read") || p.get("esp_image").is_none() {
+        return None;
     }
-    if fam == Family::FreeBsd && bios(v) && code.iter().all(|c| c.2) {
-        let ty = boot_type(own).unwrap_or_default();
-        for (disk, dev, _) in code {
-            out.push((disk.to_string(), format!(
-                "WARNING: {dev}: the dump found no boot code in this {ty} partition, though the source started by BIOS: an older bko-holt said that of one it couldn't read too; if the restored machine doesn't start, {}",
-                bootcode_again(v, dev, files)
-            )));
-        }
+    let text = format!(
+        "WARNING: {dev}: the dump's copy of this EFI system partition may be damaged: a read error stopped the look at its FAT ({why}), and that bko-holt kept zeros for what it couldn't read; it is written back as it is, so if the restored machine doesn't start, put its boot loader there again"
+    );
+    Some((disk.to_string(), text))
+}
+
+/// The second sign, of a FreeBSD started by BIOS: nothing but zeros in every
+/// boot partition of its own.  With code in one of them (a mirror's twin),
+/// that one started it, and there is nothing to say.
+fn codeless_boot_partitions(v: &Value, files: &BootFiles) -> Vec<(String, String)> {
+    // autorewritten
+    let own = own_boot_type(v);
+    let boot_partitions: Vec<_> = partitions_with_disks(v)
+        .filter(|(_, _, p)| s(p, "type").is_some_and(|t| t.eq_ignore_ascii_case(own)))
+        .collect();
+    let empty = |p: &Value| p.str_at(&["boot_code", "kind"]) == Some("empty");
+    if !boot_partitions.iter().all(|(_, _, p)| empty(p)) {
+        return Vec::new();
     }
-    out
+    let ty = boot_type(own).unwrap_or_default();
+    boot_partitions
+        .into_iter()
+        .map(|(disk, dev, _)| {
+            let again = bootcode_again(v, dev, files);
+            let text = format!(
+                "WARNING: {dev}: the dump found no boot code in this {ty} partition, though the source started by BIOS: an older bko-holt said that of one it couldn't read too; if the restored machine doesn't start, {again}"
+            );
+            (disk.to_string(), text)
+        })
+        .collect()
 }
 
 /// The type of the boot partitions that start V's system.  A disk it shares
@@ -510,6 +538,7 @@ struct BootFiles {
 impl BootFiles {
     /// The rescue system's own: FreeBSD's.
     fn rescue() -> Self {
+        // autoreviewed: original kept
         Self {
             from: "from this rescue system",
             open: String::new(),
@@ -522,25 +551,32 @@ impl BootFiles {
     }
 }
 
+/// What gpart calls partition P's type, where it is a boot partition of the
+/// other of FreeBSD and `MidnightBSD`, not of V's system.
+fn others_boot_type(v: &Value, p: &Value) -> Option<&'static str> {
+    let ty = s(p, "type")?;
+    if ty.eq_ignore_ascii_case(own_boot_type(v)) {
+        return None;
+    }
+    boot_type(ty)
+}
+
 /// How to put FreeBSD's boot code back in the source's partition DEV, once
 /// restored.
 fn bootcode_again(v: &Value, dev: &str, files: &BootFiles) -> String {
+    // autorewritten
     let part = device_in(v, dev);
-    if let Some(other) = part
-        .and_then(|p| s(p, "type"))
-        .filter(|t| !t.eq_ignore_ascii_case(own_boot_type(v)))
-        .and_then(boot_type)
-    {
+    if let Some(other) = part.and_then(|p| others_boot_type(v, p)) {
         return format!(
             "put its boot code back from the system it belongs to: this {other} partition doesn't start the one restored"
         );
     }
-    let zfs = arr(v, &["storage", "mounts"])
+    let zfs_root = arr(v, &["storage", "mounts"])
         .iter()
         .any(|m| s(m, "target") == Some("/") && s(m, "fstype") == Some("zfs"));
-    let n = part
-        .and_then(|p| p.get("number"))
-        .and_then(Value::as_u64)
+    let code = if zfs_root { "gptzfsboot" } else { "gptboot" };
+    let number = part
+        .and_then(|p| p.get_u64("number"))
         .map_or_else(|| "N".to_string(), |n| n.to_string());
     let BootFiles {
         from,
@@ -551,8 +587,7 @@ fn bootcode_again(v: &Value, dev: &str, files: &BootFiles) -> String {
         ..
     } = files;
     format!(
-        "write it again {from}: {open}gpart bootcode -p {root}/boot/{} -i {n} DISK{close} ({know}DISK: the new disk)",
-        if zfs { "gptzfsboot" } else { "gptboot" }
+        "write it again {from}: {open}gpart bootcode -p {root}/boot/{code} -i {number} DISK{close} ({know}DISK: the new disk)"
     )
 }
 

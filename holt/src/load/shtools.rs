@@ -104,9 +104,9 @@ pub(crate) const TOOLS: &[&str] = &[
 
 /// The other words in a command's place: the restored system's ld.so
 /// (transactional.rs), and bko-holt as the key steps and the btrfs snapshots'
-/// call it.
+/// call it; and the command that a function was given (other/flags.rs).
 #[cfg(debug_assertions)]
-const VARIABLES: &[&str] = &["$l", "\"$l\"", "\"${BKO_HOLT:-bko-holt}\"", "\"$holt\""];
+const VARIABLES: &[&str] = &["$l", "\"$l\"", "\"${BKO_HOLT:-bko-holt}\"", "\"$holt\"", "\"${@}\""];
 
 /// A script's own arguments, as a command of it.
 const ARGS: &str = "\"$@\"";

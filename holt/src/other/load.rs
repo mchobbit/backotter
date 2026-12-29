@@ -3,6 +3,7 @@
 //! ZFS (pools, datasets, mounts) and the archiver's restore are load's own
 //! (commands.rs), with this system's device names.
 
+use super::flags::{NO_SNAP, unheld};
 use super::{Family, Found, RawDisk, freebsd, read_disk, try_open};
 use crate::blockdev::{BlockDev, Kind};
 use crate::json::Value;
@@ -1692,9 +1693,8 @@ impl Builder<'_> {
             }
             if snap_dir == Some(false) {
                 let top = format!("{t}{}", if file == "/" { "" } else { file.as_str() });
-                let (snap, top) = (q(&format!("{top}/.snap")), q(&top));
                 let r = format!("{RUN_DIR}/snapref");
-                out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {snap} ] || {{ touch -r {top} {r} && rmdir {snap} && touch -r {r} {top}; }}")]).why(format!("{file} had no .snap on the source (its directory's times kept)")));
+                out.push(Cmd::script(NO_SNAP, &[top, r]).warns().why(format!("{file} had no .snap on the source (its directory's times kept)")));
             }
         }
         out.extend(self.zfs_key_file_checks(&t).into_iter().map(Cmd::key_step));
@@ -1739,6 +1739,7 @@ impl Builder<'_> {
         };
         out.push(
             crate::load::commands::log_copy(&t, &logdir)
+                .warns()
                 .why("this restore's log, on the restored system"),
         );
         out
@@ -2103,13 +2104,10 @@ fn cache_pools(
 /// say, that it isn't empty will do, as ZFS writes all of it or deletes it.  Else once
 /// more.  On a root on ZFS too, where it does no harm.
 ///
-/// `put` writes one restored file.  The restore gave it the source's flags; the four that
-/// stop a write to it, for root too (0x60006: `SF_IMMUTABLE`, `SF_APPEND`, `UF_IMMUTABLE`,
-/// `UF_APPEND`; tried on UFS and ZFS, 2026-12-29), are cleared for the write, and all its
-/// flags are then as they were, whether it was written or not.  No signal ends it in
-/// between; a power cut can, and SIGKILL: the file is then without those four.  A folder's own flags
-/// don't matter to a write in place.
-const FREEBSD_CACHE: &str = r#"[ $# -gt 0 ] || { echo "warning: the restored system has no zpool.cache that this step can write, though the source had one (it isn't in the backup, or it is a link, or its folder leads outside the restored system): the restored system may not find its pools at its start, but for the one it starts from. If so, import each once in it: zpool import -f POOL" >&2; exit 0; }; next="run this step again. If it fails again, start the restored system: it stops at its start (single-user mode), or starts without the files of a pool. In both cases, run there: mount -u / && zpool import -f POOL, for each pool that zpool list doesn't show"; has_all() { [ -s "$f" ] || return 1; has=$(zdb -C -U "$f" 2>/dev/null); case $has in *pool_guid:*) ;; *) return 0 ;; esac; for g in $guids; do printf '%s\n' "$has" | grep -q "pool_guid: $g\$" || return 1; done; }; set_cache() { guids=; for p; do guids="$guids $(zpool get -H -o value guid "$p")"; for try in 1 2; do true > "$f" && fsync "$f" "${f%/*}" && zpool set cachefile="$f" "$p" || { echo "ZFS couldn't write its cache file ($f), for the reason above, so the restored system's zpool.cache still names the old pools: it wouldn't find these at its start: $*. Put that right (is there room? df $f), then $next" >&2; return 1; }; has_all && continue 2; done; echo "ZFS didn't write its cache file ($f), though zpool set reported no error, so the restored system's zpool.cache still names the old pools: it wouldn't find these at its start: $*. To put it right, $next" >&2; return 1; done; }; put() { held=; o=$(stat -f %Of "$1"); [ $((0$o & 0x60006)) = 0 ] || held=$(stat -f %Sf "$1"); trap '' HUP INT QUIT TERM; [ -z "$held" ] || chflags noschg,nouchg,nosappnd,nouappnd "$1" || held=; cat "$f" > "$1" && fsync "$1"; r=$?; [ -z "$held" ] || chflags "$o" "$1" || echo "warning: $1 had the flags $held, as on the source. This step cleared them to write the file, and couldn't set them again. Set them now: chflags $held $1" >&2; trap - HUP INT QUIT TERM; [ $r = 0 ] || echo "The restored system's zpool.cache ($1) couldn't be written, for the reason above, so that system may not find its pools at its start. Put that right (is there room? df $1; does a flag stop it? ls -lo $1, and sysctl kern.securelevel, which must be 0 or less for root to clear one), then $next" >&2; return $r; };"#;
+/// `put` writes one restored file, whatever flags the source's had (`flags::unheld`).  No
+/// signal ends it in between; a power cut can, and SIGKILL.  A folder's own flags don't
+/// matter to a write in place.
+const FREEBSD_CACHE: &str = concat!(unheld!(), r#" [ $# -gt 0 ] || { echo "warning: the restored system has no zpool.cache that this step can write, though the source had one (it isn't in the backup, or it is a link, or its folder leads outside the restored system): the restored system may not find its pools at its start, but for the one it starts from. If so, import each once in it: zpool import -f POOL" >&2; exit 0; }; next="run this step again. If it fails again, start the restored system: it stops at its start (single-user mode), or starts without the files of a pool. In both cases, run there: mount -u / && zpool import -f POOL, for each pool that zpool list doesn't show"; has_all() { [ -s "$f" ] || return 1; has=$(zdb -C -U "$f" 2>/dev/null); case $has in *pool_guid:*) ;; *) return 0 ;; esac; for g in $guids; do printf '%s\n' "$has" | grep -q "pool_guid: $g\$" || return 1; done; }; set_cache() { guids=; for p; do guids="$guids $(zpool get -H -o value guid "$p")"; for try in 1 2; do true > "$f" && fsync "$f" "${f%/*}" && zpool set cachefile="$f" "$p" || { echo "ZFS couldn't write its cache file ($f), for the reason above, so the restored system's zpool.cache still names the old pools: it wouldn't find these at its start: $*. Put that right (is there room? df $f), then $next" >&2; return 1; }; has_all && continue 2; done; echo "ZFS didn't write its cache file ($f), though zpool set reported no error, so the restored system's zpool.cache still names the old pools: it wouldn't find these at its start: $*. To put it right, $next" >&2; return 1; done; }; fill() { cat "$f" > "$1" && fsync "$1"; }; put() { trap '' HUP INT QUIT TERM; unheld "$1" fill "$1"; r=$?; trap - HUP INT QUIT TERM; [ $r = 0 ] || echo "The restored system's zpool.cache ($1) couldn't be written, for the reason above, so that system may not find its pools at its start. Put that right (is there room? df $1; does a flag stop it? ls -lo $1, and sysctl kern.securelevel, which must be 0 or less for root to clear one), then $next" >&2; return $r; };"#);
 
 /// `freebsd_efi_check`: for each ESP, $1 its directory, $2 its partition and $3
 /// that's GUID.  Silent where there is no loader to start.

@@ -29,7 +29,8 @@
 //! hard links), so nothing is written through: a new file, with the log's
 //! mode and times, as `cp -a` gave them.  DIR's other entries, and the
 //! restored files anywhere else, are left as they are.  It prints where the
-//! log went; the first failure is an error (exit status 1).
+//! log went; the first failure is an error (exit status 1), but on `FreeBSD`
+//! and `MidnightBSD` a warning (exit status 0: `not_copied`).
 
 use super::RUN_DIR;
 use super::rewrite::resolve_in_target;
@@ -223,10 +224,26 @@ pub fn main(args: &[String]) -> u8 {
             0
         }
         Err(e) => {
-            eprintln!("bko-holt log-copy: {e}");
-            1
+            let (said, code) = not_copied(&e, dir, &src, cfg!(target_os = "freebsd"));
+            eprintln!("bko-holt log-copy: {said}");
+            code
         }
     }
+}
+
+/// What `main` says when E kept the log SRC out of DIR, and its exit status.  FREEBSD
+/// (`MidnightBSD` too): a warning, as all is restored by then, and a flag of the
+/// source's (`schg` on /var/log) must not fail the restore.  The flag stays: it guards
+/// that system's logs, and this one is only ours.  Elsewhere
+/// an error, as before: a step after it may need the copy (ostree.rs's label).
+fn not_copied(e: &str, dir: &str, src: &str, freebsd: bool) -> (String, u8) {
+    if !freebsd {
+        return (e.to_string(), 1);
+    }
+    let said = format!(
+        "warning: this restore's log isn't in the restored system's {dir}: {e}. The restore doesn't need it there, and a log that is there is an earlier restore's. To keep this one, copy {src} before you stop the rescue system"
+    );
+    (said, 0)
 }
 
 #[cfg(test)]
@@ -255,6 +272,17 @@ mod tests {
             Ok(Dir::Made(p)) => p,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A restored /var/log with the flag schg: on `FreeBSD` the restore goes on, with a
+    /// warning on one line, which load shows (`Cmd::warns`).
+    #[test]
+    fn a_log_that_cant_be_copied_fails_no_freebsd_restore() {
+        let e = "/t/var/log/bko-holt: Operation not permitted (os error 1)";
+        assert_eq!(not_copied(e, "/t/var/log/bko-holt", "/r/log", false), (e.to_string(), 1));
+        let (said, code) = not_copied(e, "/t/var/log/bko-holt", "/r/log", true);
+        assert!(code == 0 && said.starts_with("warning: ") && !said.contains('\n'), "{said}");
+        assert!(said.contains(e) && said.contains("copy /r/log before"), "{said}");
     }
 
     fn read(p: impl AsRef<Path>) -> String {

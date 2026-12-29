@@ -1078,12 +1078,24 @@ file, that system stops at its start (single-user mode) if a line of fstab needs
 the pool, and otherwise starts without the pool's files.  If there is
 no such file that it can write, though the source had one (it isn't in the
 backup, or it is a link, or its folder leads outside the restored system), `load`
-warns.  If the file has a flag that stops a write (`schg`, `uchg`, `sappnd` or
-`uappnd`; `ls -lo` shows it), `load` clears it, writes the file, and sets it
-again, also when the write failed.  If the power goes or the step is
-killed in that moment, the file loses the flag: running `load` again writes the file but can't know the flag, as
-the dump doesn't have it.  Then set it by hand on the restored system, for
-instance `chflags schg /etc/zfs/zpool.cache`.
+warns.
+
+A file or folder of the source can have a flag that stops a write or a deletion
+(`schg`, `uchg`, `sappnd` or `uappnd`; `ls -lo` shows it).  On FreeBSD and
+MidnightBSD `load` clears it for a moment where it must, and sets it again, also
+when the write failed or you press Ctrl-C: on `zpool.cache`, on GELI's metadata
+backups (`/var/backups/*.eli`, `/boot/*.eli`) and their folder, and on the top
+folder of a UFS that had no `.snap`.  If it can't set a flag again, a warning
+names the file and gives the command.  If the power goes or the step is killed in
+that moment, the flag is lost: running `load` again can't know it, as the dump
+doesn't have it.  Then set it by hand on the restored system, for instance
+`chflags schg /etc/zfs/zpool.cache`.  Two things differ:
+
+- A GELI backup is named after its provider.  If the new provider has another
+  name, `load` deletes the old backup, flags and all; the new one has none, and a
+  warning gives the command.  If the old one can't be deleted, a warning says so.
+- `load` clears no flag for the copy of its own log in `/var/log/bko-holt`.  If a
+  flag or anything else stops that copy, `load` warns and goes on.
 
 On FreeBSD and MidnightBSD, a backup of the running system has the ZFS
 datasets that are mounted, and `load` mounts each where the source had it:

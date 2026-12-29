@@ -54,7 +54,7 @@ RUSTIC_STRICT_EXIT=true rustic-bko -P /run/bko-holt/archiver-profile.toml --repo
 # the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
 rm -rf /run/bko-holt/keys
 # / had no .snap on the source (its directory's times kept)
-sh -c '[ ! -d /mnt/bko-target/.snap ] || { touch -r /mnt/bko-target /run/bko-holt/snapref && rmdir /mnt/bko-target/.snap && touch -r /run/bko-holt/snapref /mnt/bko-target; }'
+sh -c 'stops=0x60006; unheld() ( p=$1; shift; held=; o=$(stat -L -f %Of "$p" 2>/dev/null); [ $((0$o & $stops)) != 0 ] || { "${@}"; exit; }; held=$(stat -L -f %Sf "$p"); chflags noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk "$p" || { held=; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$o" "$p" || echo "warning: $p had the flags $held, as on the source. This step cleared them for a moment, and couldn'\''t set them again. Set them now: chflags $held $p" >&2; exit $r ); gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; [ ! -d "$1"/.snap ] || { trap '\'''\'' HUP INT QUIT TERM; unheld "$1" gone "$1" "$2"; }' sh /mnt/bko-target /run/bko-holt/snapref
 # this restore's log, on the restored system
 bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
 

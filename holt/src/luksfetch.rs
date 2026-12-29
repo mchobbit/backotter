@@ -180,11 +180,11 @@ pub fn repo_path(file: &str) -> String {
 pub struct Fetch {
     pub repo: String,
     /// --repo-file FILE, whose address `repo` then only stands for
-    /// (crate::repofile).
+    /// (`crate::repofile`).
     pub repo_file: Option<String>,
     pub password_file: Option<String>,
     /// --ssh-key FILE: the key that logs in to an sftp repository's server
-    /// (crate::sftp).
+    /// (`crate::sftp`).
     pub ssh_key: Option<String>,
     pub snapshot: String,
     pub archiver: String,
@@ -218,9 +218,10 @@ impl Fetch {
     }
 
     /// The variables the archiver runs with: an sftp repository's
-    /// (crate::sftp) or --repo-file's (crate::repofile), and the thread cap's (load/archcap.rs), else none.
+    /// (`crate::sftp`) or --repo-file's (`crate::repofile`), then the thread
+    /// cap's (load/archcap.rs); none without any of these.
     pub fn env(&self) -> Vec<(String, String)> {
-        let mut env = self.repo_args().1;
+        let (_, mut env) = self.repo_args();
         env.extend(crate::load::archcap::env(self.archiver_threads));
         env
     }
@@ -231,9 +232,7 @@ impl Fetch {
     pub fn env_cap() -> Option<u32> {
         crate::load::archcap::from_env().ok().flatten()
     }
-}
 
-impl Fetch {
     /// The archiver's argv for one header: `ARCHIVER [-P PROFILE]
     /// --repository REPO [--password-file FILE] --no-progress dump
     /// SNAPSHOT:PATH` (restic's takes SNAPSHOT and PATH, and no profile:
@@ -246,9 +245,11 @@ impl Fetch {
     /// The archiver's argv for PATH in the snapshot (a `SNAPSHOT:SUBPATH`
     /// snapshot puts SUBPATH first): `snapshot-layout`'s system.json too.
     pub fn argv_path(&self, path: &str) -> Vec<String> {
+        // autorewritten
         let mut pre = vec![self.archiver.clone()];
         pre.extend(crate::load::archprofile::args(&self.archiver));
-        pre.extend(self.repo_args().0);
+        let (repo, _) = self.repo_args();
+        pre.extend(repo);
         if let Some(p) = &self.password_file {
             pre.extend(["--password-file".to_string(), p.clone()]);
         }
@@ -389,7 +390,10 @@ fn tail_of(r: &mut impl Read) -> Vec<u8> {
         }
     }
     if split {
-        let start = all.iter().position(|&b| b == b'\n').map_or(all.len(), |i| i + 1);
+        let start = all
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(all.len(), |i| i + 1);
         all.drain(..start);
     }
     all
@@ -540,10 +544,10 @@ fn run_dump_or_to(
         .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(if asks {
-        Stdio::inherit()
-    } else {
-        Stdio::piped()
-    });
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        });
     if let Some(a) = &address {
         a.set(&mut c);
     }
@@ -563,7 +567,9 @@ fn run_dump_or_to(
         (Some(pipe), None, Some(limit)) if to.is_some() => {
             let _ = pieces.map(|p| p.with(Some(pipe)));
             let read = to.and_then(|to| take_pieces(&piece_of, limit, asks, to));
-            let Some(read) = read else { return late(&mut child, limit, "wasn't done after") };
+            let Some(read) = read else {
+                return late(&mut child, limit, "wasn't done after");
+            };
             read
         }
         (Some(pipe), Some(outs), Some(limit)) => {
@@ -669,8 +675,13 @@ pub fn fetch(entries: &[Entry], dir: &Path, f: &Fetch) -> Result<Vec<Value>, (E,
             .unwrap_or_default();
         let what = format!("{}'s LUKS2 header ({from})", e.device);
         let env = f.env();
-        let mut body = match run_dump(&argv, &env, e.bytes.unwrap_or(HEADER_MAX), f.stdin_null, f.asks())
-        {
+        let mut body = match run_dump(
+            &argv,
+            &env,
+            e.bytes.unwrap_or(HEADER_MAX),
+            f.stdin_null,
+            f.asks(),
+        ) {
             Ok(b) => b,
             Err(failed) => {
                 undo(dir, &written);
@@ -805,9 +816,7 @@ pub fn main(args: &[String]) -> u8 {
         Err(e) => return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {e}")),
     };
     let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
-    if let Some(why) =
-        crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json)
-    {
+    if let Some(why) = crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json) {
         return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {why}"));
     }
     if json {
@@ -923,7 +932,14 @@ mod tests {
             let argv = ["/bin/sh", "-c", script].map(String::from);
             let mut got = 0;
             let began = Instant::now();
-            let r = run_dump_to(&argv, &[], true, false, Duration::from_millis(limit), &mut |b| got += b.len());
+            let r = run_dump_to(
+                &argv,
+                &[],
+                true,
+                false,
+                Duration::from_millis(limit),
+                &mut |b| got += b.len(),
+            );
             assert!(began.elapsed() < Duration::from_secs(20), "{script}");
             (r.is_ok(), got)
         };
@@ -941,16 +957,28 @@ mod tests {
     fn an_sftp_dumps_masters_dir_is_its_own() {
         let env = [("OPENDAL_ENDPOINT".to_string(), "ssh://nas:22".to_string())];
         let sh = |script: &str| vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()];
-        let out = run_dump(&sh("test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\""), &env, 4096, true, false)
-            .unwrap();
+        let out = run_dump(
+            &sh("test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\""),
+            &env,
+            4096,
+            true,
+            false,
+        )
+        .unwrap();
         let d = String::from_utf8(out).unwrap();
         assert!(d.starts_with('/'), "{d}");
         assert!(!Path::new(&d).exists(), "{d}");
         // Killed over its cap: gone too.
         let t = TempDir::new("luksfetch-masters");
         let said = t.path().join("dir");
-        let script = format!("printf %s \"$XDG_STATE_HOME\" > {}; exec yes", said.display());
-        assert!(matches!(run_dump(&sh(&script), &env, 64, true, false), Err(DumpFailed::TooBig(_))));
+        let script = format!(
+            "printf %s \"$XDG_STATE_HOME\" > {}; exec yes",
+            said.display()
+        );
+        assert!(matches!(
+            run_dump(&sh(&script), &env, 64, true, false),
+            Err(DumpFailed::TooBig(_))
+        ));
         let d = std::fs::read_to_string(&said).unwrap();
         assert!(d.starts_with('/') && !Path::new(&d).exists(), "{d}");
     }
@@ -984,7 +1012,9 @@ mod tests {
         let mut r = R(vec![Ok(b"cd".to_vec()), other, Ok(b"ab".to_vec())]);
         assert_eq!(tail_of(&mut r), b"ab");
         // Lines of 4096 bytes, the newline theirs: the last 4 whole.
-        let mut r = R((0..5).map(|_| Ok([vec![b'x'; 4095], vec![b'\n']].concat())).collect());
+        let mut r = R((0..5)
+            .map(|_| Ok([vec![b'x'; 4095], vec![b'\n']].concat()))
+            .collect());
         assert_eq!(tail_of(&mut r).len(), 16384);
     }
 
@@ -1000,12 +1030,27 @@ mod tests {
         let blank = vec![b'\n'; 16384 - (url.len() - k)];
         let input = [vec![b'x'; 100], url.as_bytes().to_vec(), blank].concat();
         let before = &input[input.len() - 16384..];
-        assert!(last_line(before).contains("s3cret"), "the case is the leak's");
+        assert!(
+            last_line(before).contains("s3cret"),
+            "the case is the leak's"
+        );
         let kept = tail_of(&mut std::io::Cursor::new(input));
-        assert!(kept.iter().all(|&b| b == b'\n'), "{}", String::from_utf8_lossy(&kept));
+        assert!(
+            kept.iter().all(|&b| b == b'\n'),
+            "{}",
+            String::from_utf8_lossy(&kept)
+        );
         assert_eq!(last_line(&kept), "");
         // A cut at a line's start keeps that line.
-        let mut r = std::io::Cursor::new([vec![b'z'; 99], b"\n".to_vec(), vec![b'w'; 16383], b"\n".to_vec()].concat());
+        let mut r = std::io::Cursor::new(
+            [
+                vec![b'z'; 99],
+                b"\n".to_vec(),
+                vec![b'w'; 16383],
+                b"\n".to_vec(),
+            ]
+            .concat(),
+        );
         assert_eq!(tail_of(&mut r).len(), 16384);
     }
 
@@ -1165,7 +1210,10 @@ mod tests {
         let env = keyed.env();
         assert_eq!(env[0], ("OPENDAL_ENDPOINT".into(), "ssh://nas:22".into()));
         assert_eq!(env[1], ("OPENDAL_ROOT".into(), "/bko".into()));
-        assert_eq!(env.last().unwrap(), &("OPENDAL_KEY".into(), "/k/ssh-key".into()));
+        assert_eq!(
+            env.last().unwrap(),
+            &("OPENDAL_KEY".into(), "/k/ssh-key".into())
+        );
         assert_eq!(keyed.argv("h.img"), f.argv("h.img"));
         let sub = fetcher(Path::new("/usr/bin/rustic-bko"), "1a2b3c4d:/mnt/src");
         assert_eq!(
@@ -1232,7 +1280,10 @@ mod tests {
         );
         // Each run read its empty profile (load/archprofile.rs): as any
         // user but root, a file of its own, gone after the run.
-        assert!(argv.starts_with("profile:empty\n-P\n") && !argv.contains("profile:bad"), "{argv}");
+        assert!(
+            argv.starts_with("profile:empty\n-P\n") && !argv.contains("profile:bad"),
+            "{argv}"
+        );
         let profile = argv.lines().nth(2).unwrap();
         assert!(
             profile.ends_with(crate::load::archprofile::NAME)

@@ -16,7 +16,8 @@
 /// step `warns`.
 ///
 /// The caller sets `$t`, the target.  A warning is read once load has unmounted that, so
-/// its commands are for the restored system, with a path as that system has it (`seen`).
+/// its commands are for the restored system, with a path as that system has it (`seen`),
+/// in quotes for a shell where it needs them (`quoted`).
 /// What a step says that fails is for this system: the target is still there then.
 ///
 /// (`"${@}"`: `"$@"` is the script's own command to load/shtools.rs.)
@@ -26,7 +27,7 @@
 /// would end the step in between.  A power cut leaves PATH without those flags.
 macro_rules! unheld {
     () => {
-        r#"stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; seen() { p=${1#"$t"}; p=${p:-/}; case $p in *[!A-Za-z0-9/._-]*) p="'$p'" ;; esac; printf %s "$p"; }; has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: this rescue system's kern.securelevel is above 0, and can't be lowered while it runs. Start the rescue system again, and go on with load --only open, then --only mount, restore, boot and close" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
+        r#"stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; quoted() { p=$1; q=; case $p in *[!A-Za-z0-9/._-]*) while case $p in *\'*) ;; *) false ;; esac; do q=$q${p%%\'*}"'\\''"; p=${p#*\'}; done; p="'$q$p'" ;; esac; printf %s "$p"; }; seen() { p=${1#"$t"}; quoted "${p:-/}"; }; has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: this rescue system's kern.securelevel is above 0, and can't be lowered while it runs. Start the rescue system again, and go on with load --only open, then --only mount, restore, boot and close" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
     };
 }
 pub(crate) use unheld;
@@ -231,6 +232,22 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
             r.run(&s, &[t, p], &[]).1
         };
         assert_eq!((seen("/m", "/m"), seen("/m", "/m/a b"), seen("/m", "/m/v/x.eli")), ("/\n".into(), "'/a b'\n".into(), "/v/x.eli\n".into()));
+        // Review, 2026-12-29: one with a ' in it too (the GPT label "it's b"), so that a shell
+        // reads back what the file is called, in the command of a warning too.
         let _ = r.run("chmod -R u+w \"$1\"", &[&top.display().to_string()], &[]);
+        for name in ["it's b", "'", "''a'", "$(x)`y`\\"] {
+            let back = format!("eval \"set -- $(cat)\"; printf %s \"$1\"");
+            let o = Command::new("sh").args(["-c", &format!("printf %s \"$1\" | {{ {back}; }}"), "sh", seen("/m", &format!("/m/{name}")).trim_end()]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&o.stdout), format!("/{name}"));
+            let f = r.root.join(name);
+            std::fs::write(&f, "").unwrap();
+            r.flag(&f, "400000");
+            let s = format!("{} t=$1; unheld \"$2\" true", unheld!());
+            let (ok, said) = r.run(&s, &[r.root.to_str().unwrap(), f.to_str().unwrap()], &[("REFUSE", "set")]);
+            let cmd = said.trim_end().rsplit_once("system, run: ").unwrap().1.replace(" schg ", " 400000 ").replace('/', &format!("{}/", r.root.display()));
+            assert!(ok && r.flags(&f) == "0", "{said}");
+            let _ = r.run(&cmd, &[], &[]);
+            assert_eq!(r.flags(&f), "400000", "{cmd}");
+        }
     }
 }

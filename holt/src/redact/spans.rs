@@ -239,46 +239,46 @@ fn card_name_macs(s: &str) -> Vec<(usize, usize)> {
 /// The MAC addresses in an EFI load option (`load_option_hex`: attributes,
 /// the device path's length, the description in UTF-16 to its NUL, then
 /// the device path): each `MAC()` node's (type 3, subtype 11) first six
-/// bytes, as 12 lower-case hex digits, none all zero or all ff.  A load
-/// option that doesn't parse gives what was read before it stopped.
+/// bytes, as 12 lower-case hex digits, none all zero or all ff, each once.
+/// A load option that doesn't parse gives what was read before it stopped.
 pub(super) fn load_option_macs(h: &str) -> Vec<String> {
+    // autorewritten
     let h = h.trim();
     if h.len() % 2 != 0 || !h.bytes().all(is_hex) {
         return Vec::new();
     }
-    let b = hex_bytes(&h.to_ascii_lowercase());
-    if b.len() < 6 {
+    let option = hex_bytes(h);
+    if option.len() < 6 {
         return Vec::new();
     }
-    let path_len = usize::from(u16::from_le_bytes([b[4], b[5]]));
-    let mut i = 6;
-    while i + 1 < b.len() && (b[i], b[i + 1]) != (0, 0) {
-        i += 2;
-    }
-    i += 2;
-    let end = i.saturating_add(path_len).min(b.len());
-    let mut out = Vec::new();
-    while i + 4 <= end {
-        let (ty, sub, len) = (
-            b[i],
-            b[i + 1],
-            usize::from(u16::from_le_bytes([b[i + 2], b[i + 3]])),
-        );
-        if len < 4 || i + len > end || (ty, sub) == (0x7f, 0xff) {
+    let path_len = usize::from(u16::from_le_bytes([option[4], option[5]]));
+    let described = &option[6..];
+    let Some(nul) = described.chunks_exact(2).position(|unit| unit == [0, 0]) else {
+        return Vec::new();
+    };
+    // Behind the path there can be optional data, which is no node.
+    let path = &described[2 * nul + 2..];
+    let mut path = &path[..path_len.min(path.len())];
+
+    let mut macs = Vec::new();
+    while let [kind, subtype, low, high, ..] = *path {
+        let len = usize::from(u16::from_le_bytes([low, high]));
+        let path_ends = (kind, subtype) == (0x7f, 0xff);
+        // A node is at least its own four bytes of head.
+        if path_ends || len < 4 || len > path.len() {
             break;
         }
-        if (ty, sub) == (3, 11) && len >= 10 {
-            let mac: String = b[i + 4..i + 10]
-                .iter()
-                .map(|x| format!("{x:02x}"))
-                .collect();
-            if mac.bytes().any(|c| c != b'0') && mac != "ffffffffffff" && !out.contains(&mac) {
-                out.push(mac);
+        let (node, rest) = path.split_at(len);
+        path = rest;
+        if (kind, subtype) == (3, 11) && len >= 10 {
+            let mac = &node[4..10];
+            let digits: String = mac.iter().map(|byte| format!("{byte:02x}")).collect();
+            if mac != [0; 6] && mac != [0xff; 6] && !macs.contains(&digits) {
+                macs.push(digits);
             }
         }
-        i += len;
     }
-    out
+    macs
 }
 
 /// A user name as /etc/passwd allows it.

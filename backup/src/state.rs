@@ -140,15 +140,17 @@ impl State {
     ///
     /// Exit 2: an exclude it can't, named.
     pub fn excludes_ok(&self) -> Result<(), Stop> {
-        for e in &self.config.excludes {
-            config::exclude_ok(e).map_err(|e| {
+        // autorewritten
+        self.config
+            .excludes
+            .iter()
+            .try_for_each(|e| config::exclude_ok(e))
+            .map_err(|e| {
                 bad(format!(
                     "{}: {e}; then run `bko-backup setup` again",
                     self.dir.join(CONFIG).display()
                 ))
-            })?;
-        }
-        Ok(())
+            })
     }
 
     pub fn rest_url_file(&self) -> Option<PathBuf> {
@@ -168,6 +170,23 @@ fn bad(text: impl Into<String>) -> Stop {
     Stop::new(Exit::Usage, "bad_state", text)
 }
 
+/// NAME in DIR (up to MAX bytes) as PARSE reads it, an error of PARSE's said
+/// with the file's path; None when it isn't there.
+fn parsed<T>(
+    dir: &Path,
+    name: &str,
+    max: u64,
+    parse: impl FnOnce(&str) -> Result<T, String>,
+) -> Result<Option<T>, Stop> {
+    // autorewritten
+    let Some(text) = read_own(dir, name, max).map_err(bad)? else {
+        return Ok(None);
+    };
+    parse(&text)
+        .map(Some)
+        .map_err(|e| bad(format!("{}: {e}", dir.join(name).display())))
+}
+
 /// Reads the state in DIR (`STATE_DIR` but in tests).
 ///
 /// # Errors
@@ -175,75 +194,55 @@ fn bad(text: impl Into<String>) -> Stop {
 /// Exit 2: not set up (no DIR, no config.json), or a file that is wrong,
 /// missing, or open to other users, named.
 pub fn load(dir: &Path) -> Result<State, Stop> {
+    // autorewritten
     if !check_dir(dir).map_err(bad)? {
         return Err(not_set_up(dir, "no state"));
     }
-    let Some(text) = read_own(dir, CONFIG, CONFIG_MAX).map_err(bad)? else {
-        return Err(not_set_up(dir, "no config.json"));
-    };
-    let cfg_path = dir.join(CONFIG);
-    let config = Config::parse(&text).map_err(|e| bad(format!("{}: {e}", cfg_path.display())))?;
-    let id_path = dir.join(INSTALL_ID);
-    let install_id = read_own(dir, INSTALL_ID, SMALL_MAX)
-        .map_err(bad)?
-        .ok_or_else(|| bad(format!("no {}: setup writes it first", id_path.display())))
-        .and_then(|t| {
-            InstallId::parse(&t).map_err(|e| bad(format!("{}: {e}", id_path.display())))
-        })?;
+
+    let config = parsed(dir, CONFIG, CONFIG_MAX, Config::parse)?
+        .ok_or_else(|| not_set_up(dir, "no config.json"))?;
+    let install_id = parsed(dir, INSTALL_ID, SMALL_MAX, InstallId::parse)?.ok_or_else(|| {
+        let path = dir.join(INSTALL_ID);
+        bad(format!("no {}: setup writes it first", path.display()))
+    })?;
+
     // The password is rustic-bko's to read: here only that it is there,
     // the tool's, closed to others, and not empty.
+    let password = dir.join(PASSWORD);
     match secret_meta(dir, PASSWORD).map_err(bad)? {
-        None => return Err(bad(format!("no {}", dir.join(PASSWORD).display()))),
-        Some(m) if m.len() == 0 => {
-            return Err(bad(format!("{} is empty", dir.join(PASSWORD).display())));
-        }
+        None => return Err(bad(format!("no {}", password.display()))),
+        Some(m) if m.len() == 0 => return Err(bad(format!("{} is empty", password.display()))),
         Some(_) => {}
     }
-    let rest_login = match read_own(dir, REST_URL, SMALL_MAX).map_err(bad)? {
-        // A login in config.json's URL without its file would reach the
-        // server with no password: a prompt or a refusal every run.
-        None if matches!(&config.target, Target::Rest { url } if has_login(url)) => {
-            return Err(bad(format!(
-                "config.json's REST target has a login but {} is missing: run `bko-backup setup` again",
-                dir.join(REST_URL).display()
-            )));
-        }
-        None => false,
-        Some(t) => {
-            rest_url_matches(&t, &config.target)
-                .map_err(|e| bad(format!("{}: {e}", dir.join(REST_URL).display())))?;
-            true
-        }
-    };
-    let sequence = match read_own(dir, SEQUENCE, SMALL_MAX).map_err(bad)? {
-        None => 0,
-        Some(t) => t.trim().parse::<u64>().map_err(|_| {
-            bad(format!(
-                "{}: not a whole number",
-                dir.join(SEQUENCE).display()
-            ))
-        })?,
-    };
-    let layouts_since = match read_own(dir, LAYOUTS_SINCE, SMALL_MAX).map_err(bad)? {
-        None => None,
-        Some(t) => parse_layouts_since(&t, &config.repository_id)
-            .map_err(|e| bad(format!("{}: {e}", dir.join(LAYOUTS_SINCE).display())))?,
-    };
-    let sticks = match read_own(dir, STICKS, SMALL_MAX).map_err(bad)? {
-        None => Vec::new(),
-        Some(t) => {
-            parse_sticks(&t).map_err(|e| bad(format!("{}: {e}", dir.join(STICKS).display())))?
-        }
-    };
-    let lvm_live = match read_own(dir, LVM_LIVE, SMALL_MAX).map_err(bad)? {
-        None => Vec::new(),
-        Some(t) => parse_lvm_live(&t).map_err(|e| {
-            bad(format!(
-                "{}: {e} (setup again removes it)",
-                dir.join(LVM_LIVE).display()
-            ))
-        })?,
-    };
+
+    let rest_login = parsed(dir, REST_URL, SMALL_MAX, |text| {
+        rest_url_matches(text, &config.target)
+    })?
+    .is_some();
+    // A login in config.json's URL without its file would reach the
+    // server with no password: a prompt or a refusal every run.
+    if !rest_login && matches!(&config.target, Target::Rest { url } if has_login(url)) {
+        return Err(bad(format!(
+            "config.json's REST target has a login but {} is missing: run `bko-backup setup` again",
+            dir.join(REST_URL).display()
+        )));
+    }
+
+    let sequence = parsed(dir, SEQUENCE, SMALL_MAX, |text| {
+        text.trim().parse().map_err(|_| "not a whole number".into())
+    })?
+    .unwrap_or(0);
+    let layouts_since = parsed(dir, LAYOUTS_SINCE, SMALL_MAX, |text| {
+        parse_layouts_since(text, &config.repository_id)
+    })?
+    // None: no file, or another repository's time.
+    .flatten();
+    let sticks = parsed(dir, STICKS, SMALL_MAX, parse_sticks)?.unwrap_or_default();
+    let lvm_live = parsed(dir, LVM_LIVE, SMALL_MAX, |text| {
+        parse_lvm_live(text).map_err(|e| format!("{e} (setup again removes it)"))
+    })?
+    .unwrap_or_default();
+
     Ok(State {
         dir: dir.to_path_buf(),
         install_id,

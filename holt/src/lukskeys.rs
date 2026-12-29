@@ -88,6 +88,45 @@ pub(crate) const CALAMARES_KEY_FILE: &str = "/crypto_keyfile.bin";
 /// limit, 8 MiB): a larger one isn't a key file it reads whole.
 const KEY_FILE_MAX: u64 = 8 << 20;
 
+/// Whether the absolute path K is written in its one plain form: no empty
+/// component (`//`, a trailing `/`), no `.` or `..`.  The boot stage's
+/// check of the restored file (`bko-holt key-path --expect`,
+/// `crate::keylink`) compares the path as text with the one it resolves to,
+/// so `/./crypto_keyfile.bin` would never match.
+pub(crate) fn normal_path(k: &str) -> bool {
+    k.strip_prefix('/')
+        .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
+}
+
+/// Whether K names a file a restore brings back: an absolute path, no
+/// `..`, not systemd's path:device form, not under /dev, /proc, /sys or
+/// /run (load's `restorable_key_file`, the same rule), written in its
+/// one plain form (`normal_path`).
+fn restorable(k: &str) -> bool {
+    crate::load::commands::restorable_key_file(k) && normal_path(k)
+}
+
+/// Whether K, in SYS's tree, is a regular file of 1 byte to `KEY_FILE_MAX`
+/// with no symbolic link anywhere on its path (neither it nor a directory
+/// above it): what cryptsetup reads is then the file the backup has.
+pub(crate) fn plain_file(sys: &Sys, k: &str) -> bool {
+    // autorewritten
+    if !restorable(k) {
+        return false;
+    }
+    let path = sys.p(k);
+    let regular = std::fs::symlink_metadata(&path)
+        .is_ok_and(|m| m.is_file() && (1..=KEY_FILE_MAX).contains(&m.len()));
+    if !regular {
+        return false;
+    }
+    // With a link above it, the path resolves to another one.  So does one
+    // in the upper layer of /etc's overlay (`Sys::p`): never plain.
+    let root = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
+    let as_written = root.join(k.trim_start_matches('/'));
+    std::fs::canonicalize(&path).is_ok_and(|resolved| resolved == as_written)
+}
+
 /// How long the dump's key tests may take, all containers together, before
 /// crypttab's key files are tried no more (`record`).
 const TESTS_LIMIT: Duration = Duration::from_secs(30);
@@ -106,42 +145,6 @@ pub(crate) fn slots_of(version: &str) -> u64 {
     } else {
         LUKS2_SLOTS
     }
-}
-
-/// Whether K names a file a restore brings back: an absolute path, no
-/// `..`, not systemd's path:device form, not under /dev, /proc, /sys or
-/// /run (load's `restorable_key_file`, the same rule), written in its
-/// one plain form (`normal_path`).
-fn restorable(k: &str) -> bool {
-    crate::load::commands::restorable_key_file(k) && normal_path(k)
-}
-
-/// Whether the absolute path K is written in its one plain form: no empty
-/// component (`//`, a trailing `/`), no `.` or `..`.  The boot stage's
-/// check of the restored file (`bko-holt key-path --expect`,
-/// crate::keylink) compares the path as text with the one it resolves to,
-/// so `/./crypto_keyfile.bin` would never match.
-pub(crate) fn normal_path(k: &str) -> bool {
-    k.strip_prefix('/')
-        .is_some_and(|r| r.split('/').all(|c| !matches!(c, "" | "." | "..")))
-}
-
-/// Whether K, in SYS's tree, is a regular file of 1 byte to `KEY_FILE_MAX`
-/// with no symbolic link anywhere on its path (neither it nor a directory
-/// above it): what cryptsetup reads is then the file the backup has.
-pub(crate) fn plain_file(sys: &Sys, k: &str) -> bool {
-    if !restorable(k) {
-        return false;
-    }
-    let p = sys.p(k);
-    let Ok(m) = std::fs::symlink_metadata(&p) else {
-        return false;
-    };
-    if !m.file_type().is_file() || m.len() == 0 || m.len() > KEY_FILE_MAX {
-        return false;
-    }
-    let root = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
-    std::fs::canonicalize(&p).is_ok_and(|c| c == root.join(k.trim_start_matches('/')))
 }
 
 /// The key slot cryptsetup's `--verbose` output says opened: its
@@ -199,7 +202,11 @@ fn luks1_iterations(sys: &Sys, node: &str, n: u64) -> Option<u64> {
 /// that no key file opened may be anyone's, and cost far less).  HELD:
 /// slots that aren't a passphrase's, never taken.
 fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]) -> Option<u64> {
-    let opened = |i: u64| found.iter().any(|e| e.get("slot").and_then(Value::as_u64) == Some(i));
+    let opened = |i: u64| {
+        found
+            .iter()
+            .any(|e| e.get("slot").and_then(Value::as_u64) == Some(i))
+    };
     let others: Vec<(u64, u64)> = (0..LUKS1_SLOTS)
         .filter(|&i| i != n)
         .filter_map(|i| Some((i, luks1_iterations(sys, node, i)?)))
@@ -208,7 +215,10 @@ fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]
         return None;
     }
     let mut own = others.iter().filter(|(i, _)| !held.contains(i));
-    own.clone().find(|(i, _)| !opened(*i)).or_else(|| own.next()).map(|(_, c)| *c)
+    own.clone()
+        .find(|(i, _)| !opened(*i))
+        .or_else(|| own.next())
+        .map(|(_, c)| *c)
 }
 
 /// Whether ITERATIONS of PBKDF2 are too few for a typed passphrase, as a
@@ -216,7 +226,8 @@ fn other_iterations(sys: &Sys, node: &str, n: u64, found: &[Value], held: &[u64]
 /// slot: under `WEAK_PASSPHRASE_ITERATIONS`, unless FILE, the iterations of
 /// the key file's own, are fewer still.
 pub(crate) fn too_cheap(iterations: u64, file: Option<u64>) -> bool {
-    iterations < crate::load::commands::WEAK_PASSPHRASE_ITERATIONS && file.is_none_or(|f| f >= iterations)
+    iterations < crate::load::commands::WEAK_PASSPHRASE_ITERATIONS
+        && file.is_none_or(|f| f >= iterations)
 }
 
 /// For crypttab's key file in slot N of the LUKS1 header on NODE:
@@ -225,7 +236,10 @@ pub(crate) fn too_cheap(iterations: u64, file: Option<u64>) -> bool {
 fn past_key_file(sys: &Sys, node: &str, n: u64) -> Option<u64> {
     let file = luks1_iterations(sys, node, n);
     let mut held = clevis_slots(sys, node)?;
-    held.extend((0..LUKS1_SLOTS).filter(|&i| luks1_iterations(sys, node, i).is_some_and(|c| too_cheap(c, file))));
+    held.extend(
+        (0..LUKS1_SLOTS)
+            .filter(|&i| luks1_iterations(sys, node, i).is_some_and(|c| too_cheap(c, file))),
+    );
     other_iterations(sys, node, n, &[], &held)
 }
 
@@ -236,9 +250,17 @@ fn clevis_slots(sys: &Sys, node: &str) -> Option<Vec<u64>> {
     use crate::bytes::{ByteSource, be32};
     let src = sys.open_dev(node)?;
     let sectors = be32(&src.read_exact_at(0, 4096)?, 104);
-    let len = usize::try_from(u64::from(sectors) * 512).ok()?.min(16 << 20);
+    let len = usize::try_from(u64::from(sectors) * 512)
+        .ok()?
+        .min(16 << 20);
     let slots = crate::source::parse::luksmeta_clevis(&src.read_exact_at(0, len)?);
-    Some(slots.unwrap_or_default().iter().filter_map(|s| s.parse().ok()).collect())
+    Some(
+        slots
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| s.parse().ok())
+            .collect(),
+    )
 }
 
 /// What `test_key` found of a key file on a LUKS device.
@@ -266,7 +288,11 @@ fn device_id(sys: &Sys, node: &str) -> String {
     let root = std::fs::canonicalize(sys.root()).unwrap_or_else(|_| sys.root().to_path_buf());
     std::fs::canonicalize(sys.p(node))
         .ok()
-        .and_then(|c| c.strip_prefix(&root).ok().map(|r| format!("/{}", r.display())))
+        .and_then(|c| {
+            c.strip_prefix(&root)
+                .ok()
+                .map(|r| format!("/{}", r.display()))
+        })
         .unwrap_or_else(|| node.to_string())
 }
 
@@ -276,12 +302,32 @@ fn device_id(sys: &Sys, node: &str) -> String {
 /// device (`Sys::key_test` keeps the answer; `record` and
 /// `crate::keyboard::dracut_key` both ask).  The caller has checked the
 /// dump runs commands, as root.
-pub(crate) fn test_key(sys: &Sys, k: &str, on: &crate::lukscopy::Header<'_>, version: &str, header: &Value) -> KeyTest {
-    test_key_for(sys, k, on, version, header, "a restore gives it no key slot")
+pub(crate) fn test_key(
+    sys: &Sys,
+    k: &str,
+    on: &crate::lukscopy::Header<'_>,
+    version: &str,
+    header: &Value,
+) -> KeyTest {
+    test_key_for(
+        sys,
+        k,
+        on,
+        version,
+        header,
+        "a restore gives it no key slot",
+    )
 }
 
 /// `test_key`, a warning of it saying what the restore does then: ELSE.
-fn test_key_for(sys: &Sys, k: &str, on: &crate::lukscopy::Header<'_>, version: &str, header: &Value, else_: &str) -> KeyTest {
+fn test_key_for(
+    sys: &Sys,
+    k: &str,
+    on: &crate::lukscopy::Header<'_>,
+    version: &str,
+    header: &Value,
+    else_: &str,
+) -> KeyTest {
     if let Some(t) = kept_test(sys, k, on.node()) {
         return t;
     }
@@ -297,7 +343,14 @@ pub(crate) fn kept_test(sys: &Sys, k: &str, node: &str) -> Option<KeyTest> {
 }
 
 /// `test_key`'s one cryptsetup test.
-fn test_key_once(sys: &Sys, k: &str, on: &crate::lukscopy::Header<'_>, version: &str, header: &Value, else_: &str) -> KeyTest {
+fn test_key_once(
+    sys: &Sys,
+    k: &str,
+    on: &crate::lukscopy::Header<'_>,
+    version: &str,
+    header: &Value,
+    else_: &str,
+) -> KeyTest {
     let node = on.node();
     let untested = |why: String| {
         sys.warn(format!("{node}: the key file {k} wasn't tested, so whether it is a key of the container isn't known, and {else_}: {why}"));
@@ -355,9 +408,22 @@ fn affordable(sys: &Sys, version: &str, content: &Value) -> bool {
         (content.get_u64_lenient("keyslots_active"), 0)
     } else {
         let held = token_slots(content);
-        let slots = content.get("keyslots").and_then(Value::as_array).into_iter().flatten();
-        let open = slots.clone().filter(|k| k.get_u64_lenient("id").is_some_and(|i| !held.contains(&i))).count();
-        (Some(open as u64), slots.filter_map(|k| k.get_u64_lenient("kdf_memory")).max().unwrap_or(0))
+        let slots = content
+            .get("keyslots")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        let open = slots
+            .clone()
+            .filter(|k| k.get_u64_lenient("id").is_some_and(|i| !held.contains(&i)))
+            .count();
+        (
+            Some(open as u64),
+            slots
+                .filter_map(|k| k.get_u64_lenient("kdf_memory"))
+                .max()
+                .unwrap_or(0),
+        )
     };
     open.is_some_and(|n| (1..=4).contains(&n))
         && crate::load::kernelfs::available_kib(sys).is_none_or(|kib| kib / 2 >= memory)
@@ -375,18 +441,31 @@ struct Line {
 impl Line {
     /// The entries of `storage.crypttab`.
     fn crypttab(v: &Value) -> Vec<Line> {
-        Self::all(v, |e| !e.get("options").map(Value::compact).is_some_and(|o| o.contains("keyfile-offset=") || o.contains("keyfile-size=")))
+        Self::all(v, |e| {
+            !e.get("options")
+                .map(Value::compact)
+                .is_some_and(|o| o.contains("keyfile-offset=") || o.contains("keyfile-size="))
+        })
     }
 
     /// The entries of `storage.dmcrypt`: without those with a detached
     /// header or a loop file, which load refuses.  `options=` are
     /// cryptsetup's own (`-l` is --keyfile-size).
     fn dmcrypt(v: &Value) -> Vec<Line> {
-        let list = v.get("entries").and_then(Value::as_array).into_iter().flatten();
-        let made = list.filter(|e| e.get_str("header").is_none() && e.get_str("loop_file").is_none()).cloned().collect();
+        let list = v
+            .get("entries")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        let made = list
+            .filter(|e| e.get_str("header").is_none() && e.get_str("loop_file").is_none())
+            .cloned()
+            .collect();
         Self::all(&Value::Arr(made), |e| {
-            !e.get_str("cryptsetup_options")
-                .is_some_and(|o| o.split_whitespace().any(|w| w.starts_with("-l") || w.starts_with("--keyfile-")))
+            !e.get_str("cryptsetup_options").is_some_and(|o| {
+                o.split_whitespace()
+                    .any(|w| w.starts_with("-l") || w.starts_with("--keyfile-"))
+            })
         })
     }
 
@@ -421,12 +500,32 @@ impl Line {
 /// and dracut's `install_items` one, `rd.luks.key=`'s path among them),
 /// crypttab's other key files) that open it (`test_key`), each with the
 /// key slot it opened.
-pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, dmcrypt: &Value, initramfs_keys: &[String]) {
-    record_within(sys, sections, crypttab, dmcrypt, initramfs_keys, TESTS_LIMIT);
+pub(crate) fn record(
+    sys: &Sys,
+    sections: &mut [&mut Vec<Value>],
+    crypttab: &Value,
+    dmcrypt: &Value,
+    initramfs_keys: &[String],
+) {
+    record_within(
+        sys,
+        sections,
+        crypttab,
+        dmcrypt,
+        initramfs_keys,
+        TESTS_LIMIT,
+    );
 }
 
 /// `record`, with LIMIT for `TESTS_LIMIT`.
-fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, dmcrypt: &Value, initramfs_keys: &[String], limit: Duration) {
+fn record_within(
+    sys: &Sys,
+    sections: &mut [&mut Vec<Value>],
+    crypttab: &Value,
+    dmcrypt: &Value,
+    initramfs_keys: &[String],
+    limit: Duration,
+) {
     if !sys.privileged || !sys.runs_commands() {
         return;
     }
@@ -439,13 +538,20 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
         .collect();
     candidates.sort();
     candidates.dedup();
-    if candidates.is_empty() && !openrc.iter().any(|l| l.key.as_deref().is_some_and(|k| plain_file(sys, k))) {
+    if candidates.is_empty()
+        && !openrc
+            .iter()
+            .any(|l| l.key.as_deref().is_some_and(|k| plain_file(sys, k)))
+    {
         return;
     }
     let entry = |k: &str, slot: Option<u64>, version: &str, node: &str| {
         let mut e = Obj::new().set("key_file", k).set("slot", slot);
         if version == "1" {
-            e.put_some("iterations", slot.and_then(|n| luks1_iterations(sys, node, n)));
+            e.put_some(
+                "iterations",
+                slot.and_then(|n| luks1_iterations(sys, node, n)),
+            );
         }
         e.build()
     };
@@ -463,7 +569,11 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
         if c.get("type").and_then(Value::as_str) != Some("crypto_LUKS") {
             return;
         }
-        let version = c.get("version").and_then(Value::as_str).unwrap_or("2").to_string();
+        let version = c
+            .get("version")
+            .and_then(Value::as_str)
+            .unwrap_or("2")
+            .to_string();
         // LUKS2 without its tokens in the dump: which slots a token
         // holds isn't known, and a token could open a slot by itself
         // (systemd-tpm2's) while the test reads as the file's.  Not tried.
@@ -477,7 +587,11 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
         // The slot its own key file K opens, the one crypttab or dmcrypt
         // (LATE's index) gives it.
         let mut own_slot = |k: &str, whole: bool, by: usize| {
-            if !(whole && plain_file(sys, k) && sys.installed("cryptsetup") && affordable(sys, &version, c)) {
+            if !(whole
+                && plain_file(sys, k)
+                && sys.installed("cryptsetup")
+                && affordable(sys, &version, c))
+            {
                 return None;
             }
             if spent >= limit {
@@ -511,12 +625,15 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
             return;
         }
         // dmcrypt does: asked too, and the candidates tried still.
-        let own = Line::key_of(&openrc, &name).and_then(|(k, whole)| Some((k, own_slot(k, whole, 1)?)));
+        let own =
+            Line::key_of(&openrc, &name).and_then(|(k, whole)| Some((k, own_slot(k, whole, 1)?)));
         let start = Instant::now();
         let header = crate::lukscopy::Header::new(sys, &node);
         let mut found = Vec::new();
         for k in &candidates {
-            let (KeyTest::Opens(slot) | KeyTest::Unsaid(slot)) = test_key(sys, k, &header, &version, c) else {
+            let (KeyTest::Opens(slot) | KeyTest::Unsaid(slot)) =
+                test_key(sys, k, &header, &version, c)
+            else {
                 continue;
             };
             found.push(entry(k, slot, &version, &node));
@@ -549,7 +666,11 @@ fn record_within(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Value, 
             }
         }
     }
-    for (whose, late) in ["crypttab's", "/etc/conf.d/dmcrypt's"].iter().zip(&late).filter(|(_, l)| !l.is_empty()) {
+    for (whose, late) in ["crypttab's", "/etc/conf.d/dmcrypt's"]
+        .iter()
+        .zip(&late)
+        .filter(|(_, l)| !l.is_empty())
+    {
         sys.warn(format!("{whose} key file wasn't tried on {}: the tests before took {} s or more; its key slot there may come back with another number and cost", late.join(", "), limit.as_secs()));
     }
 }
@@ -563,15 +684,28 @@ mod tests {
     #[test]
     fn normal_path_is_the_plain_form() {
         assert!(normal_path("/crypto_keyfile.bin") && normal_path("/etc/keys/x.key"));
-        for k in ["//crypto_keyfile.bin", "/./crypto_keyfile.bin", "/etc/keys/", "/etc/../x", "crypto_keyfile.bin", "/"] {
+        for k in [
+            "//crypto_keyfile.bin",
+            "/./crypto_keyfile.bin",
+            "/etc/keys/",
+            "/etc/../x",
+            "crypto_keyfile.bin",
+            "/",
+        ] {
             assert!(!normal_path(k), "{k}");
         }
     }
 
     #[test]
     fn unlocked_slot_reads_verbose_output() {
-        assert_eq!(unlocked_slot("Key slot 1 unlocked.\nCommand successful.\n"), Some(1));
-        assert_eq!(unlocked_slot("No usable token is available.\nKey slot 0 unlocked.\n"), Some(0));
+        assert_eq!(
+            unlocked_slot("Key slot 1 unlocked.\nCommand successful.\n"),
+            Some(1)
+        );
+        assert_eq!(
+            unlocked_slot("No usable token is available.\nKey slot 0 unlocked.\n"),
+            Some(0)
+        );
         assert_eq!(unlocked_slot("Command successful.\n"), None);
         assert_eq!(unlocked_slot("Key slot x unlocked.\n"), None);
     }
@@ -593,7 +727,12 @@ mod tests {
         Value::Arr(
             lines
                 .iter()
-                .map(|(to, k)| Obj::new().set("resolves_to", *to).set("key_file", *k).build())
+                .map(|(to, k)| {
+                    Obj::new()
+                        .set("resolves_to", *to)
+                        .set("key_file", *k)
+                        .build()
+                })
                 .collect(),
         )
     }
@@ -621,15 +760,30 @@ mod tests {
         let t = tree("lukskeys-record");
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
         let r = FakeRunner::default()
-            .with(&format!("{TEST} {}", on("vda2")), "Key slot 1 unlocked.\nCommand successful.\n")
-            .with(&format!("{TEST} {}", on("vda3")), "Key slot 1 unlocked.\nCommand successful.\n");
+            .with(
+                &format!("{TEST} {}", on("vda2")),
+                "Key slot 1 unlocked.\nCommand successful.\n",
+            )
+            .with(
+                &format!("{TEST} {}", on("vda3")),
+                "Key slot 1 unlocked.\nCommand successful.\n",
+            );
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut disks = vec![disk(vec![luks("vda2", "2", "[]"), luks("vda3", "2", "[]")])];
-        record(&sys, &mut [&mut disks], &tab(&[("vda2", None), ("vda3", None)]), &Value::Null, &[]);
+        record(
+            &sys,
+            &mut [&mut disks],
+            &tab(&[("vda2", None), ("vda3", None)]),
+            &Value::Null,
+            &[],
+        );
         for i in ["0", "1"] {
             assert_eq!(
-                disks[0].at(&["partitions", i, "content", "key_files"]).map(Value::compact).as_deref(),
+                disks[0]
+                    .at(&["partitions", i, "content", "key_files"])
+                    .map(Value::compact)
+                    .as_deref(),
                 Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1}]"#)
             );
         }
@@ -646,29 +800,42 @@ mod tests {
         let opens = "Key slot 0 unlocked.\n";
         let run = |sys: &Sys, d: &mut Vec<Value>, crypttab: &Value| {
             record(sys, &mut [d], crypttab, &Value::Null, &[]);
-            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact)
+            d[0].at(&["partitions", "0", "content", "key_files"])
+                .map(Value::compact)
         };
         // crypttab names the key file for it, no key slot is known; not tried.
         let r = FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), opens);
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
-        assert_eq!(run(&sys, &mut d, &tab(&[("vda2", Some("/crypto_keyfile.bin"))])), None);
+        assert_eq!(
+            run(&sys, &mut d, &tab(&[("vda2", Some("/crypto_keyfile.bin"))])),
+            None
+        );
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
         // The key file doesn't open it (cryptsetup exits 2): nothing, and
         // no warning.
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default().exits(&format!("{TEST} {}", on("vda2")), 2)), true);
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().exits(&format!("{TEST} {}", on("vda2")), 2)),
+            true,
+        );
         let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
         assert_eq!(run(&sys, &mut d, &Value::Null), None);
         assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
         // The test fails otherwise (exit 1: no memory for argon2, an old
         // cryptsetup) or doesn't finish: nothing recorded, and a warning.
-        for r in [FakeRunner::default().exits(&format!("{TEST} {}", on("vda2")), 1), FakeRunner::default()] {
+        for r in [
+            FakeRunner::default().exits(&format!("{TEST} {}", on("vda2")), 1),
+            FakeRunner::default(),
+        ] {
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
             assert_eq!(run(&sys, &mut d, &Value::Null), None);
             assert!(
-                sys.warnings().iter().any(|w| w.starts_with("/dev/vda2: cryptsetup's test of the key file /crypto_keyfile.bin ")),
+                sys.warnings().iter().any(|w| w.starts_with(
+                    "/dev/vda2: cryptsetup's test of the key file /crypto_keyfile.bin "
+                )),
                 "{:?}",
                 sys.warnings()
             );
@@ -683,7 +850,11 @@ mod tests {
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
         // Not root, or --sysroot: nothing runs.
         for sys in [
-            Sys::new(t.root(), Box::new(FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), opens)), false),
+            Sys::new(
+                t.root(),
+                Box::new(FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), opens)),
+                false,
+            ),
             Sys::sysroot(t.root(), true),
         ] {
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
@@ -691,12 +862,24 @@ mod tests {
         }
         // A token's slot (systemd-tpm2 opened it, not the file): left out;
         // external tokens are kept out of the test.
-        let r = FakeRunner::default().with(&format!("{TEST} --disable-external-tokens {}", on("vda2")), opens);
+        let r = FakeRunner::default().with(
+            &format!("{TEST} --disable-external-tokens {}", on("vda2")),
+            opens,
+        );
         let sys = Sys::new(t.root(), Box::new(r), true);
-        let mut d = vec![disk(vec![luks("vda2", "2", r#"[{"id":"0","type":"systemd-tpm2","keyslots":["0"]}]"#)])];
+        let mut d = vec![disk(vec![luks(
+            "vda2",
+            "2",
+            r#"[{"id":"0","type":"systemd-tpm2","keyslots":["0"]}]"#,
+        )])];
         assert_eq!(run(&sys, &mut d, &Value::Null), None);
         // No key file, or a link in its place: nothing tried.
-        for (n, setup) in [("lukskeys-nofile", 0), ("lukskeys-link", 1), ("lukskeys-dirlink", 2), ("lukskeys-empty", 3)] {
+        for (n, setup) in [
+            ("lukskeys-nofile", 0),
+            ("lukskeys-link", 1),
+            ("lukskeys-dirlink", 2),
+            ("lukskeys-empty", 3),
+        ] {
             let t = tree(n);
             match setup {
                 1 => {
@@ -714,12 +897,22 @@ mod tests {
             }
             let r = FakeRunner::default()
                 .with(&format!("{TEST} {}", on("vda2")), opens)
-                .with(&format!("cryptsetup open --test-passphrase --verbose --key-file=/keys/k.bin {}", on("vda2")), opens);
+                .with(
+                    &format!(
+                        "cryptsetup open --test-passphrase --verbose --key-file=/keys/k.bin {}",
+                        on("vda2")
+                    ),
+                    opens,
+                );
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
             // /keys/k.bin is crypttab's for another container, reached through a link.
-            assert_eq!(run(&sys, &mut d, &tab(&[("vda9", Some("/keys/k.bin"))])), None, "{n}");
+            assert_eq!(
+                run(&sys, &mut d, &tab(&[("vda9", Some("/keys/k.bin"))])),
+                None,
+                "{n}"
+            );
             assert!(calls.borrow().is_empty(), "{n}: {:?}", calls.borrow());
         }
     }
@@ -745,7 +938,9 @@ mod tests {
         let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
         record(&sys, &mut [&mut d], &Value::Null, &Value::Null, &[]);
         assert_eq!(
-            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
+            d[0].at(&["partitions", "0", "content", "key_files"])
+                .map(Value::compact)
+                .as_deref(),
             Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1}]"#)
         );
         assert!(std::fs::read(t.p("/dev/vda2")).unwrap() == vec![3u8; 70_000]);
@@ -759,31 +954,60 @@ mod tests {
     fn token_holding_no_slot_is_no_guard() {
         let t = tree("lukskeys-slotless-token");
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
-        let r = FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), "Command successful.\n");
+        let r =
+            FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), "Command successful.\n");
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let tokens = r#"[{"id":"0","type":"systemd-recovery","keyslots":[]}]"#;
         let mut d = vec![disk(vec![luks("vda2", "2", tokens)])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", None)]), &Value::Null, &[]);
+        record(
+            &sys,
+            &mut [&mut d],
+            &tab(&[("vda2", None)]),
+            &Value::Null,
+            &[],
+        );
         assert_eq!(
-            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
+            d[0].at(&["partitions", "0", "content", "key_files"])
+                .map(Value::compact)
+                .as_deref(),
             Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":null}]"#)
         );
         assert_eq!(*calls.borrow(), [format!("{TEST} {}", on("vda2"))]);
         assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
         // A token holding a slot: guarded, and no slot said is said so.
         let guarded = format!("{TEST} --disable-external-tokens {}", on("vda2"));
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default().with(&guarded, "Command successful.\n")), true);
-        let h = crate::json::parse(r#"{"tokens":[{"type":"systemd-tpm2","keyslots":["0"]}]}"#).unwrap();
-        assert_eq!(test_key(&sys, "/crypto_keyfile.bin", &crate::lukscopy::Header::new(&sys, "/dev/vda2"), "2", &h), KeyTest::Unsaid(None));
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(&guarded, "Command successful.\n")),
+            true,
+        );
+        let h =
+            crate::json::parse(r#"{"tokens":[{"type":"systemd-tpm2","keyslots":["0"]}]}"#).unwrap();
+        assert_eq!(
+            test_key(
+                &sys,
+                "/crypto_keyfile.bin",
+                &crate::lukscopy::Header::new(&sys, "/dev/vda2"),
+                "2",
+                &h
+            ),
+            KeyTest::Unsaid(None)
+        );
     }
 
     /// NAME's content with these LUKS2 key slots (ID, KDF, KiB of memory),
     /// or LUKS1's count of them.
     fn with_slots(name: &str, tokens: &str, slots: &[(u32, &str, u64)]) -> Value {
-        let ks: Vec<String> = slots.iter().map(|(i, k, m)| format!(r#"{{"id":"{i}","kdf":"{k}","kdf_memory":{m}}}"#)).collect();
+        let ks: Vec<String> = slots
+            .iter()
+            .map(|(i, k, m)| format!(r#"{{"id":"{i}","kdf":"{k}","kdf_memory":{m}}}"#))
+            .collect();
         let mut d = luks(name, "2", tokens);
-        d.get_mut("content").unwrap().put("keyslots", crate::json::parse(&format!("[{}]", ks.join(","))).unwrap());
+        d.get_mut("content").unwrap().put(
+            "keyslots",
+            crate::json::parse(&format!("[{}]", ks.join(","))).unwrap(),
+        );
         d
     }
 
@@ -804,38 +1028,97 @@ mod tests {
         h[256..260].copy_from_slice(&0x00ac_71f3_u32.to_be_bytes());
         h[260..264].copy_from_slice(&1_000_000_u32.to_be_bytes());
         t.file("/dev/vda2", h);
-        let test = |d: &str| format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/x.key {}", on(d));
+        let test = |d: &str| {
+            format!(
+                "cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/x.key {}",
+                on(d)
+            )
+        };
         let one = |d: Value, keyed: &Value, r: FakeRunner| {
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut ds = vec![disk(vec![d])];
             record(&sys, &mut [&mut ds], keyed, &Value::Null, &[]);
-            assert!(!ds[0].compact().contains("notforthedump") && ds[0].at(&["partitions", "0", "content", "key_files"]).is_none());
-            let got = ds[0].at(&["partitions", "0", "content", "crypttab_key_file"]).map(Value::compact);
+            assert!(
+                !ds[0].compact().contains("notforthedump")
+                    && ds[0]
+                        .at(&["partitions", "0", "content", "key_files"])
+                        .is_none()
+            );
+            let got = ds[0]
+                .at(&["partitions", "0", "content", "crypttab_key_file"])
+                .map(Value::compact);
             let n = calls.borrow().len();
             (got, n, sys.warnings())
         };
-        let keyed = tab(&[("vda2", Some("/etc/keys/x.key")), ("vda3", Some("/etc/keys/x.key"))]);
-        let opens = |d: &str, n: u32| FakeRunner::default().with(&test(d), &format!("Key slot {n} unlocked.\nCommand successful.\n"));
+        let keyed = tab(&[
+            ("vda2", Some("/etc/keys/x.key")),
+            ("vda3", Some("/etc/keys/x.key")),
+        ]);
+        let opens = |d: &str, n: u32| {
+            FakeRunner::default().with(
+                &test(d),
+                &format!("Key slot {n} unlocked.\nCommand successful.\n"),
+            )
+        };
         let mut one_luks1 = luks("vda2", "1", "null");
-        one_luks1.get_mut("content").unwrap().put("keyslots_active", crate::json::parse("2").unwrap());
+        one_luks1
+            .get_mut("content")
+            .unwrap()
+            .put("keyslots_active", crate::json::parse("2").unwrap());
         assert_eq!(
             one(one_luks1.clone(), &keyed, opens("vda2", 1)),
-            (Some(r#"{"key_file":"/etc/keys/x.key","slot":1,"iterations":1000000}"#.into()), 1, vec![])
+            (
+                Some(r#"{"key_file":"/etc/keys/x.key","slot":1,"iterations":1000000}"#.into()),
+                1,
+                vec![]
+            )
         );
-        let two = with_slots("vda3", "[]", &[(0, "argon2id", 1_048_576), (1, "pbkdf2", 0)]);
+        let two = with_slots(
+            "vda3",
+            "[]",
+            &[(0, "argon2id", 1_048_576), (1, "pbkdf2", 0)],
+        );
         for n in [0, 1] {
             let want = format!(r#"{{"key_file":"/etc/keys/x.key","slot":{n}}}"#);
-            assert_eq!(one(two.clone(), &keyed, opens("vda3", n)), (Some(want), 1, vec![]));
+            assert_eq!(
+                one(two.clone(), &keyed, opens("vda3", n)),
+                (Some(want), 1, vec![])
+            );
         }
         // It opens nothing: no record, no word.  The test fails: a warning.
-        assert_eq!(one(two.clone(), &keyed, FakeRunner::default().exits(&test("vda3"), 2)), (None, 1, vec![]));
-        let (got, _, warned) = one(two.clone(), &keyed, FakeRunner::default().exits(&test("vda3"), 1));
-        assert!(got.is_none() && warned.len() == 1 && warned[0].ends_with("isn't known, and its key slot may come back with another number and cost"), "{warned:?}");
+        assert_eq!(
+            one(
+                two.clone(),
+                &keyed,
+                FakeRunner::default().exits(&test("vda3"), 2)
+            ),
+            (None, 1, vec![])
+        );
+        let (got, _, warned) = one(
+            two.clone(),
+            &keyed,
+            FakeRunner::default().exits(&test("vda3"), 1),
+        );
+        assert!(
+            got.is_none()
+                && warned.len() == 1
+                && warned[0].ends_with(
+                    "isn't known, and its key slot may come back with another number and cost"
+                ),
+            "{warned:?}"
+        );
         // A token's slot, or none named: no record.
-        let held = with_slots("vda3", r#"[{"id":"0","type":"systemd-recovery","keyslots":["1"]}]"#, &[(0, "argon2id", 1000), (1, "pbkdf2", 0)]);
+        let held = with_slots(
+            "vda3",
+            r#"[{"id":"0","type":"systemd-recovery","keyslots":["1"]}]"#,
+            &[(0, "argon2id", 1000), (1, "pbkdf2", 0)],
+        );
         for out in ["Key slot 1 unlocked.\n", "Command successful.\n"] {
-            let r = FakeRunner::default().with(&test("vda3").replace("x.key ", "x.key --disable-external-tokens "), out);
+            let r = FakeRunner::default().with(
+                &test("vda3").replace("x.key ", "x.key --disable-external-tokens "),
+                out,
+            );
             assert_eq!(one(held.clone(), &keyed, r), (None, 1, vec![]), "{out}");
         }
         // Not tried: the file isn't there; crypttab reads a part of it; the
@@ -847,8 +1130,18 @@ mod tests {
             (two.clone(), &gone),
             (two, &part),
             (with_slots("vda3", "[]", &many), &keyed),
-            (with_slots("vda3", r#"[{"id":"0","type":"systemd-tpm2","keyslots":["0"]}]"#, &[(0, "pbkdf2", 0)]), &keyed),
-            (with_slots("vda3", "[]", &[(0, "argon2id", 2_000_001)]), &keyed),
+            (
+                with_slots(
+                    "vda3",
+                    r#"[{"id":"0","type":"systemd-tpm2","keyslots":["0"]}]"#,
+                    &[(0, "pbkdf2", 0)],
+                ),
+                &keyed,
+            ),
+            (
+                with_slots("vda3", "[]", &[(0, "argon2id", 2_000_001)]),
+                &keyed,
+            ),
         ] {
             assert_eq!(one(d, keyed, opens("vda3", 0)), (None, 0, vec![]));
         }
@@ -857,11 +1150,29 @@ mod tests {
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let slots = [(0, "pbkdf2", 0)];
-        let mut ds = vec![disk(vec![with_slots("vda2", "[]", &slots), with_slots("vda3", "[]", &slots)])];
-        record_within(&sys, &mut [&mut ds], &keyed, &Value::Null, &[], Duration::ZERO);
-        assert!(calls.borrow().is_empty() && !ds[0].compact().contains("crypttab_key_file"), "{:?}", calls.borrow());
+        let mut ds = vec![disk(vec![
+            with_slots("vda2", "[]", &slots),
+            with_slots("vda3", "[]", &slots),
+        ])];
+        record_within(
+            &sys,
+            &mut [&mut ds],
+            &keyed,
+            &Value::Null,
+            &[],
+            Duration::ZERO,
+        );
+        assert!(
+            calls.borrow().is_empty() && !ds[0].compact().contains("crypttab_key_file"),
+            "{:?}",
+            calls.borrow()
+        );
         let w = sys.warnings();
-        assert!(w.len() == 1 && w[0].starts_with("crypttab's key file wasn't tried on /dev/vda2, /dev/vda3: "), "{w:?}");
+        assert!(
+            w.len() == 1
+                && w[0].starts_with("crypttab's key file wasn't tried on /dev/vda2, /dev/vda3: "),
+            "{w:?}"
+        );
     }
 
     /// An entry of `storage.dmcrypt` giving /dev/D the key file K, MORE
@@ -893,9 +1204,19 @@ mod tests {
             h[at + 4..at + 8].copy_from_slice(&n.to_be_bytes());
         }
         t.file("/dev/vda2", h);
-        let test = |k: &str, d: &str| format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/{k}.key {}", on(d));
+        let test = |k: &str, d: &str| {
+            format!(
+                "cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/{k}.key {}",
+                on(d)
+            )
+        };
         // What DATA's test and ROOT's say (a slot; None: exit 2) on D.
-        let one = |d: Value, dev: &str, dm: &Value, tab: &Value, (data, root): (Option<u32>, Option<u32>), limit: Duration| {
+        let one = |d: Value,
+                   dev: &str,
+                   dm: &Value,
+                   tab: &Value,
+                   (data, root): (Option<u32>, Option<u32>),
+                   limit: Duration| {
             let mut r = FakeRunner::default();
             for (k, n) in [("data", data), ("root", root)] {
                 r = match n {
@@ -909,62 +1230,179 @@ mod tests {
             record_within(&sys, &mut [&mut ds], tab, dm, &[], limit);
             let c = ds[0].at(&["partitions", "0", "content"]).unwrap();
             let got = |k: &str| c.get(k).map(Value::compact).unwrap_or_default();
-            let n = calls.borrow().iter().filter(|c| **c == test("data", dev)).count();
-            (got("crypttab_key_file"), got("key_files"), n, sys.warnings())
+            let n = calls
+                .borrow()
+                .iter()
+                .filter(|c| **c == test("data", dev))
+                .count();
+            (
+                got("crypttab_key_file"),
+                got("key_files"),
+                n,
+                sys.warnings(),
+            )
         };
         let root = tab(&[("vda9", Some("/etc/keys/root.key"))]);
-        let two = with_slots("vda3", "[]", &[(0, "argon2id", 1_048_576), (1, "argon2id", 1_048_576)]);
+        let two = with_slots(
+            "vda3",
+            "[]",
+            &[(0, "argon2id", 1_048_576), (1, "argon2id", 1_048_576)],
+        );
         let dm = openrc("vda3", "/etc/keys/data.key", "");
         let rec = |n: u32| format!(r#"{{"key_file":"/etc/keys/data.key","slot":{n}}}"#);
         let pass = r#"[{"key_file":"/etc/keys/root.key","slot":0}]"#.to_string();
-        assert_eq!(one(two.clone(), "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT), (rec(1), pass.clone(), 1, vec![]));
+        assert_eq!(
+            one(
+                two.clone(),
+                "vda3",
+                &dm,
+                &root,
+                (Some(1), Some(0)),
+                TESTS_LIMIT
+            ),
+            (rec(1), pass.clone(), 1, vec![])
+        );
         // No crypttab: no candidate, dmcrypt's file still tried.
-        assert_eq!(one(two.clone(), "vda3", &dm, &Value::Null, (Some(0), None), TESTS_LIMIT), (rec(0), String::new(), 1, vec![]));
+        assert_eq!(
+            one(
+                two.clone(),
+                "vda3",
+                &dm,
+                &Value::Null,
+                (Some(0), None),
+                TESTS_LIMIT
+            ),
+            (rec(0), String::new(), 1, vec![])
+        );
         // It opens nothing; a file that isn't there, a gpg key, one on
         // another device, part of a file, a detached header, a loop file;
         // too little memory: the record of `key_files` alone.
         let nothing = |n: usize| (String::new(), pass.clone(), n, vec![]);
-        assert_eq!(one(two.clone(), "vda3", &dm, &root, (None, Some(0)), TESTS_LIMIT), nothing(1));
+        assert_eq!(
+            one(
+                two.clone(),
+                "vda3",
+                &dm,
+                &root,
+                (None, Some(0)),
+                TESTS_LIMIT
+            ),
+            nothing(1)
+        );
         for dm in [
             openrc("vda3", "/etc/keys/gone.key", ""),
             openrc("vda3", "/etc/keys/data.key:gpg", ""),
-            openrc("vda3", "/etc/keys/data.key:LABEL=KEYS", r#","remdev":"LABEL=KEYS""#),
-            openrc("vda3", "/etc/keys/data.key", r#","cryptsetup_options":"--allow-discards --keyfile-size=32""#),
-            openrc("vda3", "/etc/keys/data.key", r#","cryptsetup_options":"-l 32""#),
+            openrc(
+                "vda3",
+                "/etc/keys/data.key:LABEL=KEYS",
+                r#","remdev":"LABEL=KEYS""#,
+            ),
+            openrc(
+                "vda3",
+                "/etc/keys/data.key",
+                r#","cryptsetup_options":"--allow-discards --keyfile-size=32""#,
+            ),
+            openrc(
+                "vda3",
+                "/etc/keys/data.key",
+                r#","cryptsetup_options":"-l 32""#,
+            ),
             openrc("vda3", "/etc/keys/data.key", r#","header":"/boot/h.img""#),
             openrc("vda3", "/etc/keys/data.key", r#","loop_file":"/srv/c.img""#),
             openrc("vda8", "/etc/keys/data.key", ""),
         ] {
-            assert_eq!(one(two.clone(), "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT), nothing(0), "{}", dm.compact());
+            assert_eq!(
+                one(
+                    two.clone(),
+                    "vda3",
+                    &dm,
+                    &root,
+                    (Some(1), Some(0)),
+                    TESTS_LIMIT
+                ),
+                nothing(0),
+                "{}",
+                dm.compact()
+            );
         }
-        let big = with_slots("vda3", "[]", &[(0, "argon2id", 1_048_576), (1, "argon2id", 2_000_001)]);
-        assert_eq!(one(big, "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT), nothing(0));
+        let big = with_slots(
+            "vda3",
+            "[]",
+            &[(0, "argon2id", 1_048_576), (1, "argon2id", 2_000_001)],
+        );
+        assert_eq!(
+            one(big, "vda3", &dm, &root, (Some(1), Some(0)), TESTS_LIMIT),
+            nothing(0)
+        );
         // A slot a token holds is no key file's.
-        let held = with_slots("vda3", r#"[{"id":"0","type":"systemd-recovery","keyslots":["1"]}]"#, &[(0, "pbkdf2", 0), (1, "pbkdf2", 0)]);
+        let held = with_slots(
+            "vda3",
+            r#"[{"id":"0","type":"systemd-recovery","keyslots":["1"]}]"#,
+            &[(0, "pbkdf2", 0), (1, "pbkdf2", 0)],
+        );
         let guarded = |k: &str| test(k, "vda3").replace(".key ", ".key --disable-external-tokens ");
-        let r = FakeRunner::default().with(&guarded("data"), "Key slot 1 unlocked.\n").with(&guarded("root"), "Key slot 0 unlocked.\n");
+        let r = FakeRunner::default()
+            .with(&guarded("data"), "Key slot 1 unlocked.\n")
+            .with(&guarded("root"), "Key slot 0 unlocked.\n");
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut ds = vec![disk(vec![held])];
         record(&sys, &mut [&mut ds], &root, &dm, &[]);
-        assert!(!ds[0].compact().contains("crypttab_key_file") && ds[0].compact().contains(&pass), "{}", ds[0].compact());
+        assert!(
+            !ds[0].compact().contains("crypttab_key_file") && ds[0].compact().contains(&pass),
+            "{}",
+            ds[0].compact()
+        );
         // No time left: said, the candidates tried as ever.
-        let (own, files, n, w) = one(two.clone(), "vda3", &dm, &root, (Some(1), Some(0)), Duration::ZERO);
+        let (own, files, n, w) = one(
+            two.clone(),
+            "vda3",
+            &dm,
+            &root,
+            (Some(1), Some(0)),
+            Duration::ZERO,
+        );
         assert_eq!((own.as_str(), files, n), ("", pass, 0));
-        assert!(w.len() == 1 && w[0].starts_with("/etc/conf.d/dmcrypt's key file wasn't tried on /dev/vda3: "), "{w:?}");
+        assert!(
+            w.len() == 1
+                && w[0].starts_with("/etc/conf.d/dmcrypt's key file wasn't tried on /dev/vda3: "),
+            "{w:?}"
+        );
         // crypttab gives the container a key: its alone is tried.
         let keyed = tab(&[("vda3", Some("/etc/keys/root.key"))]);
         let root0 = r#"{"key_file":"/etc/keys/root.key","slot":0}"#.to_string();
-        assert_eq!(one(two, "vda3", &dm, &keyed, (Some(1), Some(0)), TESTS_LIMIT), (root0, String::new(), 0, vec![]));
+        assert_eq!(
+            one(two, "vda3", &dm, &keyed, (Some(1), Some(0)), TESTS_LIMIT),
+            (root0, String::new(), 0, vec![])
+        );
         // LUKS1: its iterations, and, where it is the first active slot,
         // those of the passphrase's: the first other one no key file
         // opened, else the first other.
         let mut v1 = luks("vda2", "1", "null");
-        v1.get_mut("content").unwrap().put("keyslots_active", crate::json::parse("3").unwrap());
+        v1.get_mut("content")
+            .unwrap()
+            .put("keyslots_active", crate::json::parse("3").unwrap());
         let dm = openrc("vda2", "/etc/keys/data.key", "");
-        for (data, other_key, n, other) in [(1, Some(3), 1_000_000, Some(6_000_000)), (1, None, 1_000_000, Some(3_000_000)), (3, Some(1), 3_000_000, None), (6, Some(3), 6_000_000, None)] {
-            let (own, ..) = one(v1.clone(), "vda2", &dm, &root, (Some(data), other_key), TESTS_LIMIT);
+        for (data, other_key, n, other) in [
+            (1, Some(3), 1_000_000, Some(6_000_000)),
+            (1, None, 1_000_000, Some(3_000_000)),
+            (3, Some(1), 3_000_000, None),
+            (6, Some(3), 6_000_000, None),
+        ] {
+            let (own, ..) = one(
+                v1.clone(),
+                "vda2",
+                &dm,
+                &root,
+                (Some(data), other_key),
+                TESTS_LIMIT,
+            );
             let other = other.map_or(String::new(), |i| format!(r#","other_iterations":{i}"#));
-            assert_eq!(own, format!(r#"{{"key_file":"/etc/keys/data.key","slot":{data},"iterations":{n}{other}}}"#));
+            assert_eq!(
+                own,
+                format!(
+                    r#"{{"key_file":"/etc/keys/data.key","slot":{data},"iterations":{n}{other}}}"#
+                )
+            );
         }
     }
 
@@ -986,7 +1424,10 @@ mod tests {
         t.file("/dev/vda3", h);
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let found = [Obj::new().set("key_file", "/k").set("slot", 1u64).build()];
-        assert_eq!(other_iterations(&sys, "/dev/vda2", 0, &found, &[]), Some(2000));
+        assert_eq!(
+            other_iterations(&sys, "/dev/vda2", 0, &found, &[]),
+            Some(2000)
+        );
         assert_eq!(other_iterations(&sys, "/dev/vda2", 1, &[], &[]), None);
         assert_eq!(other_iterations(&sys, "/dev/vda3", 1, &[], &[]), None);
     }
@@ -1018,26 +1459,48 @@ mod tests {
                 h[at..at + 16].copy_from_slice(&crate::source::parse::CLEVIS_UUID);
             }
             t.file("/dev/vda2", h);
-            let test = format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/x.key {}", on("vda2"));
+            let test = format!(
+                "cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/x.key {}",
+                on("vda2")
+            );
             let r = FakeRunner::default().with(&test, &format!("Key slot {file} unlocked.\n"));
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "1", "null")])];
-            d[0].at_mut(&["partitions", "0", "content"]).unwrap().put("keyslots_active", slots.len() as u64);
-            record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/x.key"))]), &Value::Null, &[]);
-            let e = d[0].at(&["partitions", "0", "content", "crypttab_key_file"]).unwrap();
+            d[0].at_mut(&["partitions", "0", "content"])
+                .unwrap()
+                .put("keyslots_active", slots.len() as u64);
+            record(
+                &sys,
+                &mut [&mut d],
+                &tab(&[("vda2", Some("/etc/keys/x.key"))]),
+                &Value::Null,
+                &[],
+            );
+            let e = d[0]
+                .at(&["partitions", "0", "content", "crypttab_key_file"])
+                .unwrap();
             assert_eq!(e.get_u64("slot"), Some(u64::from(file)));
             e.get_u64("other_iterations")
         };
         const K: u32 = 1000;
         assert_eq!(other(&[(0, 500 * K), (1, 600 * K)], &[], 0), Some(600_000));
-        assert_eq!(other(&[(2, 500 * K), (4, 600 * K), (5, 700 * K)], &[], 2), Some(600_000));
-        assert_eq!(other(&[(0, 500 * K), (1, 300 * K), (2, 700 * K)], &[1], 0), Some(700_000));
+        assert_eq!(
+            other(&[(2, 500 * K), (4, 600 * K), (5, 700 * K)], &[], 2),
+            Some(600_000)
+        );
+        assert_eq!(
+            other(&[(0, 500 * K), (1, 300 * K), (2, 700 * K)], &[1], 0),
+            Some(700_000)
+        );
         assert_eq!(other(&[(0, 500 * K), (1, 300 * K)], &[1], 0), None);
         assert_eq!(other(&[(0, 500 * K), (1, 600 * K)], &[], 1), None);
         assert_eq!(other(&[(3, 500 * K)], &[], 3), None);
         // A random key's few are passed over (layout A), or leave none (B),
         // unless the key file's own are fewer still.
-        assert_eq!(other(&[(0, 500 * K), (1, K), (2, 700 * K)], &[], 0), Some(700_000));
+        assert_eq!(
+            other(&[(0, 500 * K), (1, K), (2, 700 * K)], &[], 0),
+            Some(700_000)
+        );
         assert_eq!(other(&[(0, 500 * K), (1, 99_999)], &[], 0), None);
         assert_eq!(other(&[(0, 500 * K), (1, 100 * K)], &[], 0), Some(100_000));
         assert_eq!(other(&[(0, K), (1, K), (2, 3 * K)], &[], 0), Some(3000));
@@ -1049,11 +1512,18 @@ mod tests {
     fn crypttab_keyed_devices_are_not_tried() {
         let t = tree("lukskeys-keyed");
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
-        let r = FakeRunner::default().with(&format!("{TEST} {}", on("vda3")), "Key slot 1 unlocked.\n");
+        let r =
+            FakeRunner::default().with(&format!("{TEST} {}", on("vda3")), "Key slot 1 unlocked.\n");
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]"), luks("vda3", "1", "[]")])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", Some("/etc/keys/root.key")), ("vda3", None)]), &Value::Null, &[]);
+        record(
+            &sys,
+            &mut [&mut d],
+            &tab(&[("vda2", Some("/etc/keys/root.key")), ("vda3", None)]),
+            &Value::Null,
+            &[],
+        );
         assert_eq!(*calls.borrow(), [format!("{TEST} {}", on("vda3"))]);
     }
 
@@ -1064,25 +1534,52 @@ mod tests {
         let t = tree("lukskeys-other");
         t.file("/etc/keys/home.key", vec![1u8; 64]);
         let r = FakeRunner::default().with(
-            &format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/home.key {}", on("vda2")),
+            &format!(
+                "cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/home.key {}",
+                on("vda2")
+            ),
             "Command successful.\n",
         );
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-        record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some("/etc/keys/home.key"))]), &Value::Null, &[]);
+        record(
+            &sys,
+            &mut [&mut d],
+            &tab(&[("vda2", None), ("vda3", Some("/etc/keys/home.key"))]),
+            &Value::Null,
+            &[],
+        );
         assert_eq!(
-            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
+            d[0].at(&["partitions", "0", "content", "key_files"])
+                .map(Value::compact)
+                .as_deref(),
             Some(r#"[{"key_file":"/etc/keys/home.key","slot":null}]"#)
         );
         // The same file written otherwise (`//`, `/./`): not tried, since
         // the boot stage's check compares the path as text.
         for k in ["//etc/keys/home.key", "/etc/./keys/home.key"] {
-            let r = FakeRunner::default().with(&format!("cryptsetup open --test-passphrase --verbose --key-file={k} {}", on("vda2")), "Key slot 1 unlocked.\n");
+            let r = FakeRunner::default().with(
+                &format!(
+                    "cryptsetup open --test-passphrase --verbose --key-file={k} {}",
+                    on("vda2")
+                ),
+                "Key slot 1 unlocked.\n",
+            );
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
-            record(&sys, &mut [&mut d], &tab(&[("vda2", None), ("vda3", Some(k))]), &Value::Null, &[]);
-            assert_eq!(d[0].at(&["partitions", "0", "content", "key_files"]), None, "{k}");
+            record(
+                &sys,
+                &mut [&mut d],
+                &tab(&[("vda2", None), ("vda3", Some(k))]),
+                &Value::Null,
+                &[],
+            );
+            assert_eq!(
+                d[0].at(&["partitions", "0", "content", "key_files"]),
+                None,
+                "{k}"
+            );
             assert!(calls.borrow().is_empty(), "{k}: {:?}", calls.borrow());
         }
     }

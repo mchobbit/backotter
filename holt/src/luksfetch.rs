@@ -820,196 +820,159 @@ fn fetch_one(e: &Entry, path: &Path, f: &Fetch) -> Result<(Value, usize), (E, St
     Ok((row, body.len()))
 }
 
+/// The options that take a value.
+const VALUE_FLAGS: &[&str] = &[
+    "--repo",
+    "--repo-file",
+    "--password-file",
+    "--ssh-key",
+    "--snapshot",
+    "--archiver",
+];
+
 /// `bko-holt luks-headers ARGS`: the exit status.
 pub fn main(args: &[String]) -> u8 {
-    const VALUE_FLAGS: &[&str] = &[
-        "--repo",
-        "--repo-file",
-        "--password-file",
-        "--ssh-key",
-        "--snapshot",
-        "--archiver",
-    ];
+    // autorewritten
     if jsonout::asks_for_help(args, VALUE_FLAGS) {
         print!("{USAGE}");
         return 0;
     }
     let json = jsonout::find_json_flag(args, VALUE_FLAGS).is_some();
-    let refuse = |exit: u8, code: E, line: String| -> u8 {
-        if json {
-            jsonout::write_stdout(&jsonout::error_doc(exit, code, &line));
-        }
-        if exit == 2 && code == E::BadArgs {
-            eprintln!("{line}\n\n{USAGE}");
-        } else {
-            eprintln!("{line}");
-        }
-        exit
+    let Err((exit, code, why)) = run(args, json) else {
+        return 0;
     };
-    if let Some(e) = jsonout::schema_error(args, VALUE_FLAGS) {
-        return refuse(2, E::SchemaUnknown, format!("bko-holt luks-headers: {e}"));
+    let line = format!("bko-holt luks-headers: {why}");
+    if json {
+        jsonout::write_stdout(&jsonout::error_doc(exit, code, &line));
     }
-    let mut pos: Vec<String> = Vec::new();
+    if code == E::BadArgs {
+        eprintln!("{line}\n\n{USAGE}");
+    } else {
+        eprintln!("{line}");
+    }
+    exit
+}
+
+/// `main` but for the help: the refusal is its exit status, code and why.
+fn run(args: &[String], json: bool) -> Result<(), (u8, E, String)> {
+    // autorewritten
+    if let Some(e) = jsonout::schema_error(args, VALUE_FLAGS) {
+        return Err((2, E::SchemaUnknown, e));
+    }
+    let (layout, dir, f) = command_line(args, json).map_err(|why| (2, E::BadArgs, why))?;
+    if !Path::new(&dir).is_absolute() {
+        return Err((2, E::OutUnsafe, "DIR isn't an absolute path".into()));
+    }
+    if let Some(why) = crate::recoverycmd::out_unsafe(&dir) {
+        let why = why.replace("OUT must be a new file", "DIR must be a new directory");
+        return Err((2, E::OutUnsafe, format!("{dir}: {why}")));
+    }
+    // No core dumps: the archiver holds the repository's key, and this
+    // process each header (Secrets, item 10).
+    crate::sys::no_core_dumps();
+    let kept =
+        kept_headers(&layout).map_err(|(code, why)| (1, code, format!("{layout}: {why}")))?;
+    let rows = fetch(&kept, Path::new(&dir), &f).map_err(|(code, why)| (1, code, why))?;
+    if json {
+        let doc = jsonout::header("bko-holt-luks-headers")
+            .set("layout", layout)
+            .set("dir", dir)
+            .set("snapshot", f.snapshot)
+            .set("repo_dir", REPO_DIR)
+            .set("headers", rows)
+            .build();
+        jsonout::write_stdout(&jsonout::line(&doc));
+    } else if rows.is_empty() {
+        println!("{layout} kept no LUKS2 header: {dir} is empty");
+    } else {
+        for row in &rows {
+            println!(
+                "{}: {}'s LUKS2 header, {} bytes, the dump's SHA-256",
+                row.get_str("path").unwrap_or(""),
+                row.get_str("device").unwrap_or(""),
+                row.get_u64("bytes").unwrap_or(0)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// ARGS as LAYOUT, DIR and what to fetch from, else what is wrong with them.
+fn command_line(args: &[String], json: bool) -> Result<(String, String, Fetch), String> {
+    // autorewritten
+    let mut positional = Vec::new();
     let mut repo = None;
     let mut repo_file = None;
     let mut password_file = None;
     let mut ssh_key = None;
     let mut snapshot = None;
     let mut archiver = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        let slot = match a.as_str() {
-            a if jsonout::is_json_flag(a) => continue,
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let slot = match arg.as_str() {
             "--repo" => &mut repo,
             "--repo-file" => &mut repo_file,
             "--password-file" => &mut password_file,
             "--ssh-key" => &mut ssh_key,
             "--snapshot" => &mut snapshot,
             "--archiver" => &mut archiver,
-            a if a.starts_with('-') => {
-                return refuse(
-                    2,
-                    E::BadArgs,
-                    format!("bko-holt luks-headers: unknown argument {a:?}"),
-                );
-            }
+            a if jsonout::is_json_flag(a) => continue,
+            a if a.starts_with('-') => return Err(format!("unknown argument {a:?}")),
             _ => {
-                pos.push(a.clone());
+                positional.push(arg.clone());
                 continue;
             }
         };
-        match it.next() {
-            Some(v) if slot.is_none() => *slot = Some(v.clone()),
-            Some(_) => {
-                return refuse(
-                    2,
-                    E::BadArgs,
-                    format!("bko-holt luks-headers: {a} is given twice"),
-                );
-            }
-            None => {
-                return refuse(
-                    2,
-                    E::BadArgs,
-                    format!("bko-holt luks-headers: {a} needs a value"),
-                );
-            }
+        match args.next() {
+            None => return Err(format!("{arg} needs a value")),
+            Some(_) if slot.is_some() => return Err(format!("{arg} is given twice")),
+            Some(value) => *slot = Some(value.clone()),
         }
     }
-    let [layout_path, dir] = pos.as_slice() else {
-        return refuse(
-            2,
-            E::BadArgs,
-            "bko-holt luks-headers: give the layout and the directory to fetch its headers into"
-                .into(),
-        );
+    let Ok([layout, dir]) = <[String; 2]>::try_from(positional) else {
+        return Err("give the layout and the directory to fetch its headers into".into());
     };
     let what = "the headers are fetched from";
-    let repo = match crate::repofile::chosen(repo, repo_file.as_deref(), json, what) {
-        Ok(r) => r,
-        Err(e) => return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {e}")),
-    };
+    let repo = crate::repofile::chosen(repo, repo_file.as_deref(), json, what)?;
     let archiver = archiver.unwrap_or_else(|| DEFAULT_ARCHIVER.to_string());
     if let Some(why) = crate::sftp::args_refused(&archiver, Some(&repo), ssh_key.as_deref(), json) {
-        return refuse(2, E::BadArgs, format!("bko-holt luks-headers: {why}"));
+        return Err(why);
     }
     if json {
         // Nothing asks under --json, and the password file is checked as
         // load checks it (holt-json.md, "Secrets" 4).
         let Some(p) = &password_file else {
-            return refuse(2, E::BadArgs, "bko-holt luks-headers: --repo: give the repository's password with --password-file FILE (under --json nothing asks for it)".into());
+            return Err("--repo: give the repository's password with --password-file FILE (under --json nothing asks for it)".into());
         };
-        if let Some((_, why)) =
-            crate::load::plan::key_file_unsafe(&crate::sys::Sys::host(), p, false)
-        {
-            return refuse(
-                2,
-                E::BadArgs,
-                format!(
-                    "bko-holt luks-headers: --password-file {p}: {why}; under --json it must be a private file of bko-holt's own user"
-                ),
-            );
+        let host = crate::sys::Sys::host();
+        if let Some((_, why)) = crate::load::plan::key_file_unsafe(&host, p, false) {
+            return Err(format!(
+                "--password-file {p}: {why}; under --json it must be a private file of bko-holt's own user"
+            ));
         }
     }
-    if !Path::new(dir).is_absolute() {
-        return refuse(
-            2,
-            E::OutUnsafe,
-            "bko-holt luks-headers: DIR isn't an absolute path".into(),
-        );
-    }
-    if let Some(why) = crate::recoverycmd::out_unsafe(dir) {
-        let why = why.replace("OUT must be a new file", "DIR must be a new directory");
-        return refuse(
-            2,
-            E::OutUnsafe,
-            format!("bko-holt luks-headers: {dir}: {why}"),
-        );
-    }
-    // No core dumps: the archiver holds the repository's key, and this
-    // process each header (Secrets, item 10).
-    crate::sys::no_core_dumps();
-    let say = |what: String| format!("bko-holt luks-headers: {what}");
-    let text = match crate::bytes::read_to_string_bounded(Path::new(layout_path), crate::LAYOUT_MAX)
-    {
-        Ok(t) => t,
-        Err(e) => return refuse(1, E::LayoutUnreadable, say(format!("{layout_path}: {e}"))),
-    };
-    let v = match crate::json::parse(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            return refuse(
-                1,
-                E::LayoutNotJson,
-                say(format!("{layout_path}: not JSON ({e})")),
-            );
-        }
-    };
-    if let Err(e) = crate::load::layout::Layout::from_json(v.clone()) {
-        return refuse(1, E::LayoutRefused, say(format!("{layout_path}: {e}")));
-    }
-    let list = match entries(&v) {
-        Ok(l) => l,
-        Err(e) => return refuse(1, E::LayoutRefused, say(format!("{layout_path}: {e}"))),
-    };
-    let snapshot = snapshot.unwrap_or_else(|| "latest".to_string());
     let f = Fetch {
         repo,
         repo_file,
         password_file,
         ssh_key,
-        snapshot: snapshot.clone(),
+        snapshot: snapshot.unwrap_or_else(|| "latest".to_string()),
         archiver,
         stdin_null: json,
         archiver_threads: Fetch::env_cap(),
     };
-    match fetch(&list, Path::new(dir), &f) {
-        Ok(rows) => {
-            if json {
-                let doc = jsonout::header("bko-holt-luks-headers")
-                    .set("layout", layout_path.as_str())
-                    .set("dir", dir.as_str())
-                    .set("snapshot", snapshot.as_str())
-                    .set("repo_dir", REPO_DIR)
-                    .set("headers", rows)
-                    .build();
-                jsonout::write_stdout(&jsonout::line(&doc));
-            } else if rows.is_empty() {
-                println!("{layout_path} kept no LUKS2 header: {dir} is empty");
-            } else {
-                for r in &rows {
-                    println!(
-                        "{}: {}'s LUKS2 header, {} bytes, the dump's SHA-256",
-                        r.get_str("path").unwrap_or(""),
-                        r.get_str("device").unwrap_or(""),
-                        r.get_u64("bytes").unwrap_or(0)
-                    );
-                }
-            }
-            0
-        }
-        Err((code, line)) => refuse(1, code, say(line)),
-    }
+    Ok((layout, dir, f))
+}
+
+/// The headers the dump in the file LAYOUT kept, once load would take that
+/// dump, else the refusal's code and why.
+fn kept_headers(layout: &str) -> Result<Vec<Entry>, (E, String)> {
+    let text = crate::bytes::read_to_string_bounded(Path::new(layout), crate::LAYOUT_MAX)
+        .map_err(|e| (E::LayoutUnreadable, e.to_string()))?;
+    let dump =
+        crate::json::parse(&text).map_err(|e| (E::LayoutNotJson, format!("not JSON ({e})")))?;
+    crate::load::layout::Layout::from_json(dump.clone()).map_err(|e| (E::LayoutRefused, e))?;
+    entries(&dump).map_err(|e| (E::LayoutRefused, e))
 }
 
 #[cfg(test)]

@@ -34,39 +34,68 @@ fn s(v: &Value, k: &str) -> Option<String> {
 ///   is over /etc/blkid meanwhile (where that mount fails, mkinitrd runs
 ///   without it).
 ///
-/// The directory's mtime is kept in it, as `.delete.map.bko-holt` (made in
-/// /tmp, then renamed in, once the owner's delete.map is aside), and taken
-/// out again last.  A kill while mkinitrd runs (bko-holt's SIGKILL after a
-/// stop, a power cut) leaves it, the owner's file aside and mkinitrd's
-/// delete.map (audit mut-9b): with it there, a run again is a rerun, which
-/// removes that delete.map first, puts nothing aside again (what is aside
-/// is the owner's) and keeps the first run's mtime.  Without it, a
-/// delete.map.bko-holt already there is the owner's too (a stop before the
-/// mark was made, or an older bko-holt's kill): it isn't overwritten.
+/// The directory's mtime is kept as that of a mark in it, put there before
+/// anything else changes and taken out last: `.delete.map.bko-holt.owner`
+/// where there is a file of the owner's, else `.delete.map.bko-holt.none`.
+/// It gets that mtime in /tmp and is renamed in, so a half-made one is never
+/// in the directory (unless /tmp is another filesystem).  A kill (bko-holt's
+/// SIGKILL after a stop, a power cut) leaves the mark, and a run again is
+/// then a rerun, which keeps the first run's mtime:
+/// - with delete.map.bko-holt there, or without an owner's file, a
+///   delete.map is mkinitrd's (audit mut-9b) and is removed;
+/// - with the owner's mark and nothing aside, delete.map is the owner's, not
+///   yet put aside or already put back: it is put aside (again).
 ///
-/// Its variables: k the kernel, c installkernel's settings, m delete.map, q
-/// the kept mtime's file, w set when there is an mtime to give back, o when
-/// there is an owner's file to put back, b when the tmpfs is mounted, s the
-/// exit status (mkinitrd's, or 1 where only the putting back failed).
+/// Taking the mark out changes the directory's mtime, so the mark goes to
+/// /tmp and is removed there once the mtime is back.  One found there, with
+/// none in the directory, is from a kill between the two: the directory gets
+/// its mtime first.
+///
+/// An older bko-holt's mark, `.delete.map.bko-holt`, doesn't say whether
+/// there is an owner's file, so it is renamed to the one that fits.  With
+/// nothing aside, a delete.map is taken for mkinitrd's only if it is root's
+/// and just what delete.map.gz unpacks to.  So an owner's file that is the
+/// same is lost there, and one mkinitrd had only begun to write stays.
+///
+/// Without a mark, a delete.map.bko-holt already there is the owner's too (an
+/// older bko-holt's kill): it isn't overwritten, and it ends as delete.map,
+/// over one that is there.
+///
+/// Its variables: k the kernel, c installkernel's settings, d the directory,
+/// m delete.map, a the owner's put aside, q the mark, t the mark in /tmp, w
+/// set when there is an mtime to give back, o when there is an owner's file
+/// to put back, b when the tmpfs is mounted, s the exit status (mkinitrd's,
+/// or 1 where only the putting back failed).
 pub(crate) const MKINITRD_ONE: &str = concat!(
     r#"k=$1; "#,
     r#"[ -d "/lib/modules/$k/kernel" ] || { echo "kernel $k has no modules: its restored /boot/initrd-$k.img stays"; exit 0; }; "#,
     r#"INITRDOPTS=; c=/etc/sysconfig/installkernel; [ ! -f "$c" ] || . "$c"; "#,
     // Keep the owner's delete.map and the directory's mtime.
-    r#"m=/usr/lib/kbd/keymaps/i386/include/delete.map; q=${m%/*}/.delete.map.bko-holt; w=; o=; "#,
+    r#"d=/usr/lib/kbd/keymaps/i386/include; m=$d/delete.map; a=$m.bko-holt; "#,
+    r#"q=$d/.delete.map.bko-holt; t=/tmp/.delete.map.bko-holt; w=; o=; "#,
+    r#"has() { [ -e "$1" ] || [ -L "$1" ]; }; "#,
+    r#"roots() { [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]; }; "#,
+    r#"unpacked() { roots "$m" && gzip -dc "$m.gz" | cmp -s - "$m"; }; "#,
     r#"if [ -f "$m.gz" ]; then "#,
-    r#"if [ -e "$q" ]; then rm -f "$m" || exit; "#,
-    r#"else w=$(mktemp) && touch -r "${m%/*}" "$w" || exit; "#,
-    r#"if [ ! -e "$m.bko-holt" ] && [ ! -L "$m.bko-holt" ] && { [ -e "$m" ] || [ -L "$m" ]; }; then mv "$m" "$m.bko-holt" || exit; fi; "#,
-    r#"mv -f "$w" "$q" || exit; fi; "#,
-    r#"w=1; [ ! -e "$m.bko-holt" ] && [ ! -L "$m.bko-holt" ] || o=1; fi; "#,
+    // In /tmp what isn't a file of root's is someone else's: it stays, and
+    // the mark gets another name.
+    r#"while has "$t" && ! roots "$t"; do t=$t.; done; "#,
+    // An older bko-holt's mark.
+    r#"if [ -e "$q" ]; then "#,
+    r#"if has "$a" || { has "$m" && ! unpacked; }; then mv "$q" "$q.owner"; else mv "$q" "$q.none"; fi || exit; fi; "#,
+    r#"if [ -e "$q.owner" ] || [ -e "$q.none" ]; then "#,
+    r#"if has "$a" || [ -e "$q.none" ]; then rm -f "$m" || exit; fi; "#,
+    r#"else [ ! -e "$t" ] || touch -r "$t" "$d" || exit; "#,
+    r#"rm -f "$t.new" && touch -r "$d" "$t.new" || exit; "#,
+    r#"if has "$m" || has "$a"; then mv "$t.new" "$q.owner"; else mv "$t.new" "$q.none"; fi || exit; fi; "#,
+    r#"w=1; if [ -e "$q.owner" ]; then o=1; q=$q.owner; has "$a" || mv "$m" "$a" || exit; else q=$q.none; fi; fi; "#,
     // The image, with the blkid cache covered.
     r#"b=; [ ! -d /etc/blkid ] || { mount -n -t tmpfs tmpfs /etc/blkid && b=1; }; "#,
     r#"mkinitrd -f "/boot/initrd-$k.img" "$k" $INITRDOPTS; s=$?; "#,
     r#"[ -z "$b" ] || umount -n /etc/blkid || umount -n -l /etc/blkid; "#,
     // Put back what was kept, the mtime last: the rename before it sets one.
-    r#"[ -z "$o" ] || mv -f "$m.bko-holt" "$m" || [ "$s" -ne 0 ] || s=1; "#,
-    r#"[ -z "$w" ] || { w=$(mktemp) && mv -f "$q" "$w" && touch -r "$w" "${m%/*}" && rm -f "$w"; } || [ "$s" -ne 0 ] || s=1; "#,
+    r#"[ -z "$o" ] || mv -f "$a" "$m" || [ "$s" -ne 0 ] || s=1; "#,
+    r#"[ -z "$w" ] || { mv -f "$q" "$t" && touch -r "$t" "$d" && rm -f "$t"; } || [ "$s" -ne 0 ] || s=1; "#,
     r#"exit "$s""#,
 );
 

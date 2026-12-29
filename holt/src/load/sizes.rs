@@ -433,43 +433,44 @@ fn partition_past_end(disk: &super::layout::Disk, path: &str, p: &super::layout:
     Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", disk.name.as_str()).with(key, id)
 }
 
-/// Every device of the dump holding a filesystem (or swap, a LUKS container
-/// or an md member) bigger than itself, whether load makes that or not (but
-/// not one that a thin pool's own device shows: `on_pools`), or an XFS that
-/// load makes and `xfs_counts` refuses.
+/// Every device of the dump V that load refuses V for (`refusals`), as the
+/// plan's problems.
 pub fn problems(v: &Value) -> Vec<Problem> {
-    let mut out = Vec::new();
-    each_refusal(v, &mut |dev, text| {
-        out.push(Problem::new(ProblemCode::LayoutInconsistent, text).with("dev", dev));
-    });
-    out
+    refusals(v)
+        .into_iter()
+        .map(|(dev, why)| Problem::new(ProblemCode::LayoutInconsistent, why).with("dev", dev))
+        .collect()
 }
 
 /// Marks in the dump OUT as refused by load whatever `problems` will refuse
-/// it for: a filesystem bigger than its device, or an XFS whose internal log
-/// mkfs.xfs makes no room for (an older mkfs.xfs's, or left so by
-/// `xfs_growfs`) or whose counts it takes from nobody.
+/// it for: a content bigger than its device, or an XFS mkfs.xfs won't make
+/// again (an older mkfs.xfs's log, say, or one `xfs_growfs` left so).
 pub(crate) fn warn(sys: &crate::sys::Sys, out: &Value) {
-    each_refusal(out, &mut |_, w| {
-        sys.warn_refused(format!("{w}; bko-holt load refuses this layout; its files are backed up as usual"), None);
-    });
+    for (_, why) in refusals(out) {
+        sys.warn_refused(format!("{why}; bko-holt load refuses this layout; its files are backed up as usual"), None);
+    }
 }
 
-/// Calls F with each device of the dump V that load refuses V for, and why:
-/// `problems` and `warn`, one check for both.
-fn each_refusal(v: &Value, f: &mut dyn FnMut(&str, String)) {
-    let (none, pools) = (unmade(v), on_pools(v));
-    let one_of = |l: &[&Value], c: &Value| l.iter().any(|n| std::ptr::eq(*n, c));
-    each_device(v, &mut |dev, size, c| {
-        let Some(c) = c.filter(|c| !c.is_null()) else {
-            return;
+/// Each device of the dump V that load refuses V for, and why; one check for
+/// `problems` and `warn`.  That is an XFS that load makes and mkfs.xfs doesn't
+/// (`xfs_counts`), and a filesystem, swap, LUKS container or md member bigger
+/// than its device (`past_device`), whether load makes it or not, but not one
+/// that a thin pool's own device shows (`on_pools`).
+fn refusals(v: &Value) -> Vec<(String, String)> {
+    // autorewritten
+    let (unmade, on_pools) = (unmade(v), on_pools(v));
+    // (The very same entry: another device may hold an equal one.)
+    let among = |list: &[&Value], c: &Value| list.iter().any(|x| std::ptr::eq(*x, c));
+    let mut out = Vec::new();
+    for Device { name, size, content } in devices(v) {
+        let Some(c) = content.filter(|c| !c.is_null()) else {
+            continue;
         };
-        let counts = xfs_counts(dev, c).filter(|_| !one_of(&none, c));
-        let past = past_device(dev, size, c).filter(|_| !one_of(&pools, c));
-        for text in counts.into_iter().chain(past) {
-            f(dev, text);
-        }
-    });
+        let counts = xfs_counts(&name, c).filter(|_| !among(&unmade, c));
+        let past = past_device(&name, size, c).filter(|_| !among(&on_pools, c));
+        out.extend(counts.into_iter().chain(past).map(|why| (name.to_string(), why)));
+    }
+    out
 }
 
 /// What the dump V has on its thin pools' own devices (layout.rs
@@ -481,122 +482,151 @@ fn each_refusal(v: &Value, f: &mut dyn FnMut(&str, String)) {
 /// load makes nothing there: the thin LV is an entry of its own, held to its
 /// own size.
 fn on_pools(v: &Value) -> Vec<&Value> {
-    let dms = v.arr_at(&["storage", "dm_devices"]).iter();
-    dms.filter(|d| super::layout::thin_pool_own(v, d))
+    v.arr_at(&["storage", "dm_devices"])
+        .iter()
+        .filter(|d| super::layout::thin_pool_own(v, d))
         .filter_map(|d| d.get("content"))
         .collect()
 }
 
-/// The contents in the dump V that load doesn't make, so that nothing a mkfs
-/// asks of one is asked of them, nor that their numbers are ones a device has
-/// (layout.rs `impossible_numbers`); only that each fits its device
-/// (`past_device`), but for a thin pool's.  commands.rs `format` passes over
-/// each:
-/// - What comes back as the bytes it was, whatever they are: a raw volume's
-///   and a raw partition's.
+/// The contents in the dump V that load doesn't make: commands.rs `format`
+/// passes over each.  So nothing a mkfs asks of one is asked of them, nor that
+/// their numbers are ones a device has (layout.rs `impossible_numbers`); only
+/// that each fits its device (`past_device`), but for a thin pool's.  One that
+/// is passed over for two reasons is in the list twice.  They are
+/// - what a thin pool's own devices show, a thin LV's (`on_pools`);
+/// - what `format` makes nothing of for its kind (`passed_over`): NTFS and
+///   exFAT, whose device comes back empty, swap on a system other than Linux,
+///   and what another system has beside `FreeBSD`;
+/// - some of what is on a disk or its partitions (`unmade_on_disk`), and on a
+///   dm device or its partitions (`unmade_on_dms`).
+pub(super) fn unmade(v: &Value) -> Vec<&Value> {
+    // autorewritten
+    let family = crate::other::Family::of_layout(v);
+    let mut out = on_pools(v);
+    let contents = devices(v).into_iter().filter_map(|d| d.content);
+    out.extend(contents.filter(|c| super::commands::passed_over(c, family, false)));
+    for d in v.arr_at(&["storage", "disks"]) {
+        out.extend(unmade_on_disk(v, family, d));
+    }
+    out.extend(unmade_on_dms(v));
+    out
+}
+
+/// What load doesn't make on the disk D of the dump V, of the system FAMILY:
 /// - What a ZFS volume holds, or its partitions (a virtual machine's disk):
-///   the volume comes back empty.  Not a LUKS container on the volume
-///   itself, say (Ubuntu's keystore), which assemble makes.
-/// - What it makes nothing of for its kind (`passed_over`): NTFS and exFAT,
-///   whose device comes back empty, swap on a system other than Linux, and
-///   the FAT of an unmounted ESP, written as it was (`esp_image`).
+///   the volume comes back empty.  Not a LUKS container on the volume itself,
+///   say (Ubuntu's keystore), which assemble makes.  A RAM disk's likewise.
 /// - The leftover on a whole disk under an MBR table
 ///   (`Builder::leftover_under_table`).
-/// - What a thin pool's own devices show, a thin LV's (`on_pools`).
-/// - What crypttab makes anew at each boot (`Layout::random_key_crypt`), and
-///   GNOME OS's /usr, a dm-verity device over raw partitions.
-pub(super) fn unmade(v: &Value) -> Vec<&Value> {
-    let set = |x: &Value, k: &str| x.get(k).is_some_and(|r| !r.is_null());
-    fn parts(d: &Value) -> impl Iterator<Item = &Value> {
-        let of = |k: &str| d.arr_at(&[k]).iter();
-        of("partitions").chain(of("label_partitions"))
-    }
-    let assembled = |c: &Value| {
-        let ty = c.get_str("type").unwrap_or("");
-        super::commands::MADE_BY_ASSEMBLE.contains(&ty)
-    };
-    let fam = crate::other::Family::of_layout(v);
-    let passed = |c: &Value, imaged| super::commands::passed_over(c, fam, imaged);
-    let mut out = on_pools(v);
-    each_device(v, &mut |_, _, c| out.extend(c.filter(|c| passed(c, false))));
-    for d in v.arr_at(&["storage", "disks"]) {
-        let zvol = crate::rawpart::unmapped_kind(d);
-        let own = d.get("content").filter(|c| !c.is_null() && !assembled(c));
-        let left = |d: &Value| {
-            super::layout::disk_in(d)
-                .is_ok_and(|d| super::commands::Builder::leftover_under_table(v, &d))
-        };
-        out.extend(own.filter(|_| zvol || left(d)));
-        for p in parts(d) {
-            let bytes = zvol || set(p, "raw_partition");
-            let imaged = p.get("esp_image").is_some();
-            out.extend(p.get("content").filter(|c| bytes || passed(c, imaged)));
-        }
-    }
+/// - A raw partition's, which comes back as the bytes it was.
+/// - The FAT of an unmounted ESP, written as it was (`esp_image`).
+fn unmade_on_disk<'a>(v: &Value, family: Option<crate::other::Family>, d: &'a Value) -> Vec<&'a Value> {
+    // autorewritten
+    use super::commands::{Builder, MADE_BY_ASSEMBLE, passed_over};
+    let emptied = crate::rawpart::unmapped_kind(d);
+    let assembled = |c: &Value| MADE_BY_ASSEMBLE.contains(&c.get_str("type").unwrap_or(""));
+    let leftover = || super::layout::disk_in(d).is_ok_and(|disk| Builder::leftover_under_table(v, &disk));
+    let whole = d
+        .get("content")
+        .filter(|c| !c.is_null() && !assembled(c))
+        .filter(|_| emptied || leftover());
+    let on_partitions = partitions(d).filter_map(|p| {
+        let whatever = emptied || given(p, "raw_partition");
+        let imaged = p.get("esp_image").is_some();
+        p.get("content").filter(|c| whatever || passed_over(c, family, imaged))
+    });
+    whole.into_iter().chain(on_partitions).collect()
+}
+
+/// What load doesn't make on the dm devices of the dump V:
+/// - A raw volume's, and its partitions', which come back as the bytes they
+///   were, whatever they are.
+/// - What crypttab makes anew at each boot (`Layout::random_key_crypt`).
+/// - GNOME OS's /usr, a dm-verity device over raw partitions.
+fn unmade_on_dms(v: &Value) -> Vec<&Value> {
+    // autorewritten
     let dms = v.arr_at(&["storage", "dm_devices"]);
-    let at = |d: &Value, k: &str, x: &str| d.str_at(&["dm", k]) == Some(x);
+    let is = |d: &Value, key: &str, what: &str| d.str_at(&["dm", key]) == Some(what);
     let gnomeos = super::gnomeos::of(v).is_some();
-    // (Only a layout can say it, and few dumps have such a device.)
-    let plain = dms.iter().any(|d| at(d, "crypt_type", "PLAIN"));
-    let layout = plain.then(|| super::layout::Layout { v: v.clone(), disks: Vec::new() });
-    let at_boot = |d: &Value| {
+    // (Only a Layout can say whose key is random.  It takes a copy of the
+    // dump, so it's made only where a device may have one: few dumps do.)
+    let layout = dms
+        .iter()
+        .any(|d| is(d, "crypt_type", "PLAIN"))
+        .then(|| super::layout::Layout { v: v.clone(), disks: Vec::new() });
+    let new_at_boot = |d: &Value| {
         let name = d.get_str("name").unwrap_or("");
         layout.as_ref().is_some_and(|l| l.random_key_crypt(name).is_some())
     };
+    let mut out = Vec::new();
     for d in dms {
-        let raw = set(d, "raw_volume");
-        if raw || at_boot(d) || gnomeos && at(d, "target", "verity") {
+        let raw = given(d, "raw_volume");
+        if raw || new_at_boot(d) || (gnomeos && is(d, "target", "verity")) {
             out.extend(d.get("content"));
         }
         if raw {
-            out.extend(parts(d).filter_map(|p| p.get("content")));
+            out.extend(partitions(d).filter_map(|p| p.get("content")));
         }
     }
     out
 }
 
-/// Calls F with every device of the dump V: its name, its size and what it
-/// holds.
-fn each_device<'a>(v: &'a Value, f: &mut dyn FnMut(&str, Option<u64>, Option<&'a Value>)) {
-    for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
-        for d in v
-            .at(&["storage", sect])
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            if d.get("kind").and_then(Value::as_str) == Some("ram") {
+/// A device of the dump, its size in bytes (None where the dump gives none),
+/// and what it holds.
+struct Device<'a> {
+    /// Most are the dump's own text, not copied.
+    name: std::borrow::Cow<'a, str>,
+    size: Option<u64>,
+    content: Option<&'a Value>,
+}
+
+/// Every device of the dump V but its RAM disks, in its order: each disk, md
+/// array, dm device and softraid volume, then its partitions; each followed by
+/// the GELI provider on it.
+fn devices(v: &Value) -> Vec<Device<'_>> {
+    // autorewritten
+    let mut out = Vec::new();
+    for section in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
+        for d in v.arr_at(&["storage", section]) {
+            if d.get_str("kind") == Some("ram") {
                 continue;
             }
+            out.push(Device { name: named(d).into(), size: u(d, "size_bytes"), content: d.get("content") });
+            out.extend(geli_provider(d));
             let sector = u(d, "logical_sector_size").unwrap_or(512).max(512);
-            let name = named(d);
-            f(&name, u(d, "size_bytes"), d.get("content"));
-            // A GELI provider (FreeBSD's): its content against its provsize.
-            let geli = |f: &mut dyn FnMut(&str, Option<u64>, Option<&'a Value>), p: &'a Value| {
-                if let Some(g) = p.get("geli").filter(|g| !g.is_null()) {
-                    let prov = g.get("provider").and_then(Value::as_str).map_or_else(
-                        || {
-                            format!(
-                                "{}.eli",
-                                p.get("name").and_then(Value::as_str).unwrap_or("?")
-                            )
-                        },
-                        str::to_string,
-                    );
-                    f(&prov, u(g, "provsize"), g.get("content"));
-                }
-            };
-            geli(f, d);
-            for k in ["partitions", "label_partitions"] {
-                for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
-                    let size = u(p, "size_bytes")
-                        .or_else(|| u(p, "sectors").map(|n| n.saturating_mul(sector)));
-                    f(p.get("name").and_then(Value::as_str).unwrap_or("?"), size, p.get("content"));
-                    geli(f, p);
-                }
+            for p in partitions(d) {
+                let by_sectors = || Some(u(p, "sectors")?.saturating_mul(sector));
+                out.push(Device {
+                    name: p.get_str("name").unwrap_or("?").into(),
+                    size: u(p, "size_bytes").or_else(by_sectors),
+                    content: p.get("content"),
+                });
+                out.extend(geli_provider(p));
             }
         }
     }
+    out
+}
+
+/// The partitions of the device D, its table's and then its BSD label's.
+fn partitions(d: &Value) -> impl Iterator<Item = &Value> {
+    d.arr_at(&["partitions"]).iter().chain(d.arr_at(&["label_partitions"]))
+}
+
+/// The GELI provider (`FreeBSD`'s) on the disk or partition D, where it has
+/// one: its content is held to its provsize.
+fn geli_provider(d: &Value) -> Option<Device<'_>> {
+    let geli = d.get("geli").filter(|g| !g.is_null())?;
+    let name = geli
+        .get_str("provider")
+        .map_or_else(|| format!("{}.eli", d.get_str("name").unwrap_or("?")).into(), Into::into);
+    Some(Device { name, size: u(geli, "provsize"), content: geli.get("content") })
+}
+
+/// Whether D has a K that isn't null.
+fn given(d: &Value, k: &str) -> bool {
+    d.get(k).is_some_and(|x| !x.is_null())
 }
 
 #[cfg(test)]

@@ -127,15 +127,18 @@ impl Secret {
         self.len == CAP
     }
 
-    /// How many `*` show: characters, a stray byte counted as one.
+    /// How many `*` show: one for each byte that isn't a UTF-8
+    /// continuation byte.  That is one for each character, one for a stray
+    /// lead byte and none for a stray continuation byte.
     pub fn chars(&self) -> usize {
-        self.buf[..self.len].iter().filter(|&&b| b & 0xc0 != 0x80).count()
+        self.expose().iter().filter(|&&b| b & 0xc0 != 0x80).count()
     }
 
     /// Whether any byte isn't ASCII: a console's keymap may send other
     /// bytes than the source system's desktop did, so the screens say so.
     pub fn non_ascii(&self) -> bool {
-        self.buf[..self.len].iter().any(|&b| b >= 0x80)
+        // Not is_ascii: unoptimised, it leaves 8-byte pieces of the secret on the dead stack.
+        self.expose().iter().any(|&b| b >= 0x80)
     }
 
     /// The bytes, to write to a key file or compare.  Named so every use

@@ -190,51 +190,22 @@ pub(super) fn bad_format(what: &str, format: &str) -> Refusal {
 ///
 /// The first of the design's "Refusals" that holds.
 pub fn check(facts: &Facts) -> Result<Family, Refusal> {
-    let family = system(facts);
-    // Before it asks for the system everything else must be well: the answer would
-    // be for nothing.  And what is missing, or odd, says more.
-    if family.as_ref().is_err_and(|e| !asks_for_system(e)) {
-        return family;
+    match system(facts) {
+        Err(why) if !asks_for_system(&why) => Err(why),
+        // The question which system it is comes last: what is missing, or odd, says more,
+        // and with such a backup the answer would be for nothing.
+        family => all_else(facts).and(family),
     }
-    all_else(facts)?;
-    family
 }
 
 /// The same for all but the system's name.
 fn all_else(facts: &Facts) -> Result<(), Refusal> {
-    let x86 = ["usr/lib64/ld-linux-x86-64.so.2", DEBIAN_LOADER];
-    if !x86.iter().any(|l| facts.names.kept.contains_key(*l)) {
-        // A backup of some directories can lack it too, or have only the link to it:
-        // what is missing says more.  But a machine of another kind can do without
-        // GRUB.
-        if missing(facts)?.iter().any(|m| *m != GRUB_DIR) {
-            whole(facts)?;
-        }
-        return Err(Refusal::new(
-            "arch",
-            "the system isn't x86-64: the backup has no ld-linux-x86-64.so.2",
-        ));
-    }
+    // autorewritten
+    x86_64(facts)?;
     whole(facts)?;
     let rows = mountlist(facts)?;
-    if let Some(r) = rows.iter().find(|r| r.mount == "image") {
-        return Err(Refusal::new(
-            "partition_image",
-            format!(
-                "{} was saved as a partition image (`-x`), which can't be restored",
-                show(r.device.as_bytes())
-            ),
-        ));
-    }
-    // Each is as if it weren't there where the kernel itself says which
-    // arrays there were.  `make::unread` tells of it.
-    if facts.mdstat.here().is_none() {
-        facts.raidtab.needed()?;
-        facts.mdadm.needed()?;
-    }
-    facts.fstab.needed()?;
-    // No other record says for certain that nothing was encrypted.
-    facts.crypttab.needed()?;
+    no_image(rows)?;
+    system_files_readable(facts)?;
     signs::check(facts)?;
     // Only now: such a row mostly comes from RAID, and that says more.
     if let Some(row) = super::mountlist::odd(rows) {
@@ -243,43 +214,87 @@ fn all_else(facts: &Facts) -> Result<(), Refusal> {
     signs::formats(facts)
 }
 
+/// Refuses a backup without the loader of x86-64's programs, by either of its paths.
+fn x86_64(facts: &Facts) -> Result<(), Refusal> {
+    // autorewritten
+    let loaders = ["usr/lib64/ld-linux-x86-64.so.2", DEBIAN_LOADER];
+    if loaders.iter().any(|l| facts.names.kept.contains_key(*l)) {
+        return Ok(());
+    }
+    // A backup of some directories can lack it too, or have only the link to it: then
+    // what is missing says more.  But GRUB's directory alone doesn't count, for a
+    // machine of another kind can do without GRUB.
+    if missing(facts)?.iter().any(|what| *what != GRUB_DIR) {
+        whole(facts)?;
+    }
+    Err(Refusal::new(
+        "arch",
+        "the system isn't x86-64: the backup has no ld-linux-x86-64.so.2",
+    ))
+}
+
+/// Refuses a backup with a partition image: Mondo's `-x` saves a partition as it is,
+/// whatever is on it.
+fn no_image(rows: &[MountRow]) -> Result<(), Refusal> {
+    let Some(image) = rows.iter().find(|r| r.mount == "image") else {
+        return Ok(());
+    };
+    let device = show(image.device.as_bytes());
+    Err(Refusal::new(
+        "partition_image",
+        format!("{device} was saved as a partition image (`-x`), which can't be restored"),
+    ))
+}
+
+/// Refuses a bad file, if a layout can't be made without what it says.
+fn system_files_readable(facts: &Facts) -> Result<(), Refusal> {
+    // autorewritten
+    // Where the kernel itself says which arrays there were, a bad list of them is as
+    // if it weren't there.  `make::unread` tells of it.
+    if facts.mdstat.here().is_none() {
+        facts.raidtab.needed()?;
+        facts.mdadm.needed()?;
+    }
+    facts.fstab.needed()?;
+    // No other record says for certain that nothing was encrypted.
+    facts.crypttab.needed()?;
+    Ok(())
+}
+
 /// Why Mindi has written -1 as the size in ROW, as far as the log tells, and what
 /// helps.  It asks fdisk, and then `df`, which only knows what is mounted: nothing of
 /// LVM's.  `None`: it isn't that, or fdisk had the size.
 fn no_size(facts: &Facts, row: &MountRow) -> Option<Refusal> {
+    // autorewritten
     if row.size != RowSize::Unknown {
         return None;
     }
-    let device = &row.device;
-    let (why, first) = match facts.fdisk.here() {
-        Some(disks) if disks.is_empty() => (
-            "Probably fdisk wasn't installed on the old machine: Mindi asks it for the sizes, and \
-             the log has nothing from it",
-            "install fdisk there",
-        ),
-        Some(disks) => {
-            let has = |d: &Disk| d.device == *device || d.parts.iter().any(|p| p.device == *device);
-            if disks.iter().any(has) {
-                return None;
-            }
-            (
-                "Probably the disk wasn't there during the backup: the log's list of disks doesn't \
-                 have it, and with `nofail` in /etc/fstab a system starts without a disk",
-                "connect the disk, or take its line out of /etc/fstab",
-            )
-        }
+    let listed =
+        |d: &Disk| d.device == row.device || d.parts.iter().any(|p| p.device == row.device);
+    let (why, cure) = match facts.fdisk.here() {
         None => (
             "Either fdisk wasn't installed on the old machine, which Mindi asks for the sizes, or \
              the disk wasn't there during the backup, as can be with `nofail` in /etc/fstab",
             "install fdisk there, and connect the disk or take its line out of /etc/fstab",
         ),
+        Some(disks) if disks.is_empty() => (
+            "Probably fdisk wasn't installed on the old machine: Mindi asks it for the sizes, and \
+             the log has nothing from it",
+            "install fdisk there",
+        ),
+        Some(disks) if disks.iter().any(listed) => return None,
+        Some(_) => (
+            "Probably the disk wasn't there during the backup: the log's list of disks doesn't \
+             have it, and with `nofail` in /etc/fstab a system starts without a disk",
+            "connect the disk, or take its line out of /etc/fstab",
+        ),
     };
     let text = format!(
         "{}, line {} has no size for {}, only -1.  {why}.  bko-mondo doesn't make a size up.  If \
-         the old machine still runs: {first}, and make a new backup",
+         the old machine still runs: {cure}, and make a new backup",
         super::mountlist::WHAT,
         row.line,
-        show(device.as_bytes()),
+        show(row.device.as_bytes()),
     );
     Some(Refusal::new("not_understood", text))
 }

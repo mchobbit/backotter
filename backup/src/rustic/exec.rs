@@ -389,279 +389,539 @@ pub fn run(call: &Call<'_>, each: &mut (dyn FnMut(&str) + Send)) -> Result<Ran, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bko_holt::testutil::TempDir;
+    use std::io::{Error, ErrorKind};
 
-    fn sh(script: &str, max: u64, timeout: Option<Duration>, red: &Redactor) -> Ran {
-        sh_stop(script, max, timeout, red, None)
+    /// A script for sh, with what a call of it borrows.
+    struct Script {
+        exe: Program,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        red: Redactor,
     }
 
-    fn sh_stop(
-        script: &str,
-        max: u64,
-        timeout: Option<Duration>,
-        red: &Redactor,
-        stop: Option<&AtomicBool>,
-    ) -> Ran {
-        let argv = vec!["-c".to_string(), script.to_string()];
-        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
-        run(
-            &Call {
-                exe: &Program::from("/bin/sh"),
-                argv: &argv,
-                env: &env,
-                stdout_max: max,
-                timeout,
-                redactor: red,
-                stop,
-                halt: None,
-                log: None,
-                kill: true,
-            },
-            &mut |_| {},
-        )
-        .unwrap()
-    }
+    impl Script {
+        fn new(script: &str) -> Self {
+            Script {
+                exe: "/bin/sh".into(),
+                argv: vec!["-c".into(), script.into()],
+                env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                red: Redactor::new(),
+            }
+        }
 
-    /// Without KILL, a timeout sends only SIGTERM, and the child is waited
-    /// for however long it takes to end (here past `GRACE` would be too
-    /// slow to test: it ignores the SIGTERM and ends by itself).
-    #[test]
-    fn term_only() {
-        let argv = vec![
-            "-c".to_string(),
-            "trap '' TERM; i=0; while [ $i -lt 30 ]; do i=$((i+1)); sleep 0.1; done; echo done"
-                .to_string(),
-        ];
-        let env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
-        let red = Redactor::new();
-        let start = Instant::now();
-        let r = run(
-            &Call {
-                exe: &Program::from("/bin/sh"),
-                argv: &argv,
-                env: &env,
-                stdout_max: 100,
-                timeout: Some(Duration::from_millis(200)),
-                redactor: &red,
+        /// The call the tests start from: no timeout, flag or log.
+        fn call(&self) -> Call<'_> {
+            // autorewritten
+            Call {
+                exe: &self.exe,
+                argv: &self.argv,
+                env: &self.env,
+                stdout_max: 1000,
+                timeout: None,
+                redactor: &self.red,
                 stop: None,
                 halt: None,
                 log: None,
-                kill: false,
-            },
-            &mut |_| {},
-        )
-        .unwrap();
-        assert_eq!(r.end, End::TimedOut);
-        assert_eq!(String::from_utf8_lossy(&r.stdout), "done\n");
-        assert!(start.elapsed() >= Duration::from_secs(2));
+                kill: true,
+            }
+        }
+    }
+
+    /// Runs CALL, which must start.
+    fn ran(call: &Call<'_>) -> Ran {
+        run(call, &mut |_| {}).unwrap()
+    }
+
+    /// Runs CALL, and sets FLAG at its first line of standard error: by
+    /// then the script has its traps set, however slow the machine.
+    fn ran_until_ready(call: &Call<'_>, flag: &AtomicBool) -> Ran {
+        run(call, &mut |_| flag.store(true, Ordering::SeqCst)).unwrap()
+    }
+
+    fn text(bytes: &[u8]) -> &str {
+        std::str::from_utf8(bytes).unwrap()
+    }
+
+    /// Runs CALL with a log: what it gave, and the log.
+    fn logged(call: &Call<'_>) -> (Result<Ran, String>, String) {
+        let t = TempDir::new("bkob-exec");
+        let p = t.path().join("log");
+        let f = std::fs::File::create(&p).unwrap();
+        let log = Some(&f);
+        let r = run(&Call { log, ..*call }, &mut |_| {});
+        (r, std::fs::read_to_string(&p).unwrap())
+    }
+
+    /// Gives each of its reads in turn, then the end.
+    struct Reads(VecDeque<Result<&'static [u8], ErrorKind>>);
+
+    impl Read for Reads {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = self.0.pop_front().unwrap_or(Ok(b""))?;
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn how_it_ended_in_words() {
+        // autorewritten
+        for (end, words) in [
+            (End::Exit(3), "exited 3"),
+            (End::Signal(9), "was killed by signal 9"),
+            (End::TimedOut, "took too long and was stopped"),
+            (End::TooMuch, "wrote more than it may and was stopped"),
+            (End::Stopped, "was stopped (bko-backup is stopping)"),
+            (
+                End::Halted,
+                "was stopped by the run's watch of its snapshots",
+            ),
+        ] {
+            assert_eq!(end.to_string(), words);
+        }
     }
 
     #[test]
     fn output_and_status() {
-        let r = sh(
-            "printf out; echo err1 >&2; echo err2 >&2; exit 3",
-            100,
-            None,
-            &Redactor::new(),
-        );
+        let s = Script::new("printf out; echo err1 >&2; echo err2 >&2; exit 3");
+        let r = ran(&s.call());
         assert_eq!(r.end, End::Exit(3));
         assert_eq!(r.stdout, b"out");
         assert_eq!(r.stderr, ["err1", "err2"]);
         assert_eq!(r.stderr_dropped, 0);
+        // Not taken for a signal, as a shell says those.
+        assert_eq!(ran(&Script::new("exit 200").call()).end, End::Exit(200));
     }
 
     #[test]
-    fn environment_is_only_what_is_given() {
-        let r = sh(
-            "echo \"[${RUSTIC_PASSWORD-unset}] [${HOME-unset}] [$PATH]\"",
-            100,
-            None,
-            &Redactor::new(),
+    fn killed_by_signal() {
+        assert_eq!(ran(&Script::new("kill -9 $$").call()).end, End::Signal(9));
+    }
+
+    #[test]
+    fn gets_only_what_is_given() {
+        // autorewritten
+        let mut s = Script::new(
+            "echo \"[${RUSTIC_PASSWORD-unset}] [${HOME-unset}] [$PATH] [$SECOND]\"; \
+             echo \"$# [$1] [$2]\"",
         );
+        s.env.push(("SECOND".into(), "a  b".into()));
+        s.argv.extend(["sh", "", "c  d"].map(String::from));
         assert_eq!(
-            String::from_utf8_lossy(&r.stdout),
-            "[unset] [unset] [/usr/bin:/bin]\n"
+            text(&ran(&s.call()).stdout),
+            "[unset] [unset] [/usr/bin:/bin] [a  b]\n2 [] [c  d]\n"
         );
         // Standard input is empty: a prompt reads nothing.
-        let r = sh(
-            "read x; echo \"[${x-none}] $?\"",
-            100,
-            None,
-            &Redactor::new(),
+        let s = Script::new(
+            "read x; echo \"[${x-none}] $?\"; [ /dev/stdin -ef /dev/null ] && echo null",
         );
-        assert_eq!(String::from_utf8_lossy(&r.stdout), "[] 1\n");
+        assert_eq!(text(&ran(&s.call()).stdout), "[] 1\nnull\n");
+    }
+
+    /// A copy is what starts, under the program's own name.
+    #[test]
+    fn a_copy_keeps_the_name() {
+        let t = TempDir::new("bkob-exec-copy");
+        let shell = std::fs::read("/bin/sh").unwrap();
+        let mut s = Script::new("printf %s \"$0\"");
+        s.exe = Program::copied("/nonexistent/sh".as_ref(), &shell, t.path()).unwrap();
+        assert_eq!(text(&ran(&s.call()).stdout), "/nonexistent/sh");
+    }
+
+    /// A program still open for writing is tried again, for about a second.
+    /// Some kernels start such a one at once: there this proves nothing.
+    #[test]
+    fn busy_program_is_tried_again() {
+        // autorewritten
+        use std::os::unix::fs::OpenOptionsExt;
+        let t = TempDir::new("bkob-exec-busy");
+        let p = t.path().join("busy");
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&p)
+            .unwrap();
+        writer.write_all(b"#!/bin/sh\nexit 7\n").unwrap();
+        let mut s = Script::new("");
+        s.exe = p.as_path().into();
+        if std::process::Command::new(&p).status().is_ok() {
+            return;
+        }
+        let t = Instant::now();
+        let e = spawn(command(&s.call())).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ExecutableFileBusy);
+        assert!(t.elapsed() >= Duration::from_secs(1));
+        assert!(t.elapsed() < GRACE);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                drop(writer);
+            });
+            assert_eq!(ran(&s.call()).end, End::Exit(7));
+        });
+    }
+
+    /// The parent-death signal is the spawning thread's: one that ends
+    /// takes its child along.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dies_with_its_parent() {
+        // autorewritten
+        use std::os::unix::process::ExitStatusExt;
+        let s = Script::new("exec sleep 30");
+        let mut child = std::thread::scope(|scope| {
+            scope
+                .spawn(|| spawn(command(&s.call())).unwrap())
+                .join()
+                .unwrap()
+        });
+        assert_eq!(child.wait().unwrap().signal(), Some(sys::SIGTERM));
     }
 
     #[test]
     fn stderr_filtered_stdout_not() {
-        let mut red = Redactor::new();
-        red.learn_url_password("s%40cret");
-        let r = sh(
-            "echo 'rest:http://u:s%40cret@h/r s@cret' >&2; printf s@cret",
-            100,
-            None,
-            &red,
-        );
+        // autorewritten
+        let mut s = Script::new("echo 'rest:http://u:s%40cret@h/r s@cret' >&2; printf s@cret");
+        s.red.learn_url_password("s%40cret");
+        let mut seen = Vec::new();
+        let r = run(&s.call(), &mut |l| seen.push(l.to_string())).unwrap();
         // Ours makes it `***`; bko-holt's last net then writes a URL's
         // password as REDACTED.
         assert_eq!(r.stderr, ["rest:http://u:REDACTED@h/r ***"]);
+        assert_eq!(seen, r.stderr);
         assert_eq!(r.stdout, b"s@cret");
+        // Nor does the log see it, in the command line either.
+        let (_, log) = logged(&s.call());
+        assert!(!log.contains("cret@"), "{log}");
+        assert!(!log.contains("s@cret"), "{log}");
+        assert_eq!(log.matches("REDACTED").count(), 2, "{log}");
     }
 
+    /// Whatever ends a line goes, and nothing else; bytes that are not
+    /// UTF-8 are replaced; an empty line, and a last one without its
+    /// newline, are lines.
     #[test]
-    fn too_much_is_stopped() {
-        let r = sh("yes 0123456789", 1000, None, &Redactor::new());
-        assert_eq!(r.end, End::TooMuch);
-        assert_eq!(r.stdout.len(), 0);
-    }
-
-    #[test]
-    fn timeout_stops_it() {
-        let t = Instant::now();
-        let r = sh(
-            "exec sleep 30",
-            10,
-            Some(Duration::from_millis(200)),
-            &Redactor::new(),
-        );
-        assert_eq!(r.end, End::TimedOut);
-        assert!(t.elapsed() < Duration::from_secs(5));
-    }
-
-    #[test]
-    fn stop_flag_stops_it() {
-        let stop = AtomicBool::new(false);
-        let t = Instant::now();
-        let r = std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
-                stop.store(true, Ordering::SeqCst);
-            });
-            sh_stop("exec sleep 30", 10, None, &Redactor::new(), Some(&stop))
+    fn lines_of_stderr() {
+        let raw: &[u8] = b" one \r\n\n\xfftwo\nth\rree\r\r\nlast";
+        let mut seen = Vec::new();
+        let (kept, dropped) = read_stderr(raw, &Redactor::new(), None, &mut |l| {
+            seen.push(l.to_string());
         });
-        assert_eq!(r.end, End::Stopped);
-        assert!(t.elapsed() < Duration::from_secs(5));
-        // Set already: not started.
-        let r = sh_stop("echo ran >&2", 10, None, &Redactor::new(), Some(&stop));
-        assert_eq!(r.end, End::Stopped);
-        assert_eq!(r.stderr, Vec::<String>::new());
+        assert_eq!(kept, [" one ", "", "\u{fffd}two", "th\rree", "last"]);
+        assert_eq!(seen, kept);
+        assert_eq!(dropped, 0);
     }
 
     #[test]
-    fn halt_flag_stops_it() {
-        let halt = AtomicBool::new(false);
-        let argv = vec!["-c".to_string(), "exec sleep 30".to_string()];
-        let red = Redactor::new();
-        let call = Call {
-            exe: &Program::from("/bin/sh"),
-            argv: &argv,
-            env: &[],
-            stdout_max: 10,
-            timeout: None,
-            redactor: &red,
-            stop: None,
-            halt: Some(&halt),
-            log: None,
-            kill: true,
-        };
-        let t = Instant::now();
-        let r = std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
-                halt.store(true, Ordering::SeqCst);
-            });
-            run(&call, &mut |_| {}).unwrap()
-        });
-        assert_eq!(r.end, End::Halted);
-        assert!(t.elapsed() < Duration::from_secs(5));
-        // Set already: not started.
-        assert_eq!(run(&call, &mut |_| {}).unwrap().end, End::Halted);
+    fn keeps_the_last_lines() {
+        for over in [0, 1, 3] {
+            let lines: Vec<String> = (0..KEEP_LINES + over).map(|i| i.to_string()).collect();
+            let raw = lines.join("\n");
+            let (kept, dropped) = read_stderr(raw.as_bytes(), &Redactor::new(), None, &mut |_| {});
+            assert_eq!(dropped, over);
+            assert!(kept == lines[over..], "{over}: not the last lines");
+        }
     }
 
     #[test]
     fn each_line_seen_past_the_tail() {
-        let argv = vec![
-            "-c".to_string(),
-            format!(
-                "echo first >&2; i=0; while [ $i -lt {} ]; do echo x; i=$((i+1)); done >&2",
-                KEEP_LINES + 2
-            ),
-        ];
-        let mut seen = Vec::new();
-        let r = run(
-            &Call {
-                exe: &Program::from("/bin/sh"),
-                argv: &argv,
-                env: &[],
-                stdout_max: 10,
-                timeout: None,
-                redactor: &Redactor::new(),
-                stop: None,
-                halt: None,
-                log: None,
-                kill: true,
-            },
-            &mut |l| {
-                if seen.len() < 2 {
-                    seen.push(l.to_string());
-                }
-            },
-        )
+        // autorewritten
+        let s = Script::new(&format!(
+            "echo first >&2; i=0; while [ $i -lt {} ]; do echo x; i=$((i+1)); done >&2",
+            KEEP_LINES + 2
+        ));
+        let mut first = None;
+        let mut count = 0;
+        let r = run(&s.call(), &mut |l| {
+            first.get_or_insert_with(|| l.to_string());
+            count += 1;
+        })
         .unwrap();
-        assert_eq!(seen, ["first", "x"]);
+        assert_eq!(first.as_deref(), Some("first"));
+        assert_eq!(count, KEEP_LINES + 3);
         assert_eq!(r.stderr.len(), KEEP_LINES);
         assert_eq!(r.stderr_dropped, 3);
         assert!(!r.stderr.contains(&"first".to_string()));
     }
 
+    /// An interrupted read is made again; another failure ends the output,
+    /// and what came before is kept (of standard error, the whole lines).
     #[test]
-    fn killed_by_signal() {
-        let r = sh("kill -9 $$", 10, None, &Redactor::new());
-        assert_eq!(r.end, End::Signal(9));
+    fn failed_reads() {
+        // autorewritten
+        let reads = || {
+            Reads(VecDeque::from([
+                Ok(&b"one\nt"[..]),
+                Err(ErrorKind::Interrupted),
+                Ok(b"wo\npart"),
+                Err(ErrorKind::Other),
+                Ok(b"never\n"),
+            ]))
+        };
+        let over = AtomicBool::new(false);
+        assert_eq!(text(&read_stdout(reads(), 100, &over)), "one\ntwo\npart");
+        assert!(!over.load(Ordering::SeqCst));
+        let (kept, _) = read_stderr(reads(), &Redactor::new(), None, &mut |_| {});
+        assert_eq!(kept, ["one", "two"]);
+    }
+
+    /// The limit counts over all reads, and nothing is read once it is passed.
+    #[test]
+    fn reading_stops_over_the_limit() {
+        for (max, left) in [(6, 0), (5, 1)] {
+            let mut reads = Reads(VecDeque::from([Ok(&b"123"[..]), Ok(b"456"), Ok(b"")]));
+            let over = AtomicBool::new(false);
+            read_stdout(&mut reads, max, &over);
+            assert_eq!(reads.0.len(), left);
+            assert_eq!(over.into_inner(), left == 1);
+        }
+    }
+
+    /// Both outputs are read at once, each more than a pipe holds, and
+    /// until whoever has them open is done.
+    #[test]
+    fn outputs_read_to_their_end() {
+        // autorewritten
+        let s = Script::new(
+            "head -c 200000 /dev/zero | tr '\\0' e >&2; head -c 200000 /dev/zero; \
+             (sleep 0.3; echo late >&2) & exit 0",
+        );
+        let r = ran(&Call {
+            stdout_max: 200_000,
+            ..s.call()
+        });
+        assert_eq!(r.end, End::Exit(0));
+        assert_eq!(r.stdout, vec![0; 200_000]);
+        assert_eq!(r.stderr, ["e".repeat(200_000) + "late"]);
+    }
+
+    #[test]
+    fn too_much_is_stopped() {
+        // autorewritten
+        let s = Script::new("yes 0123456789");
+        let r = ran(&s.call());
+        assert_eq!(r.end, End::TooMuch);
+        assert_eq!(r.stdout, b"");
+        // The limit itself is not too much; one more is, also when it
+        // ended by itself.
+        let s = Script::new("printf 12345");
+        for (stdout_max, end, stdout) in [(5, End::Exit(0), "12345"), (4, End::TooMuch, "")] {
+            let r = ran(&Call {
+                stdout_max,
+                ..s.call()
+            });
+            assert_eq!((r.end, text(&r.stdout)), (end, stdout));
+        }
+        // One that a closed pipe doesn't end gets the SIGTERM.
+        let s = Script::new("printf 12345; exec sleep 30");
+        let t = Instant::now();
+        let r = ran(&Call {
+            stdout_max: 4,
+            ..s.call()
+        });
+        assert_eq!(r.end, End::TooMuch);
+        assert!(t.elapsed() < GRACE);
+    }
+
+    #[test]
+    fn timeout_stops_it() {
+        // autorewritten
+        let timeout = Some(Duration::from_millis(200));
+        let s = Script::new("exec sleep 30");
+        let t = Instant::now();
+        let r = ran(&Call {
+            timeout,
+            ..s.call()
+        });
+        assert_eq!(r.end, End::TimedOut);
+        assert!(t.elapsed() >= Duration::from_millis(200));
+        assert!(t.elapsed() < GRACE);
+        // One that ends in time isn't touched.
+        let r = ran(&Call {
+            timeout: Some(Duration::from_secs(60)),
+            ..Script::new("exit 4").call()
+        });
+        assert_eq!(r.end, End::Exit(4));
+    }
+
+    #[test]
+    fn stop_flag_stops_it() {
+        // autorewritten
+        let flag = AtomicBool::new(false);
+        let s = Script::new("echo ready >&2; exec sleep 30");
+        let call = Call {
+            stop: Some(&flag),
+            ..s.call()
+        };
+        let t = Instant::now();
+        let r = ran_until_ready(&call, &flag);
+        assert_eq!(r.end, End::Stopped);
+        assert_eq!(r.stderr, ["ready"]);
+        assert!(t.elapsed() < GRACE);
+    }
+
+    #[test]
+    fn halt_flag_stops_it() {
+        // autorewritten
+        let flag = AtomicBool::new(false);
+        let s = Script::new("echo ready >&2; exec sleep 30");
+        let call = Call {
+            halt: Some(&flag),
+            ..s.call()
+        };
+        let t = Instant::now();
+        assert_eq!(ran_until_ready(&call, &flag).end, End::Halted);
+        assert!(t.elapsed() < GRACE);
+    }
+
+    /// With a flag set already it isn't started (which would fail here), and
+    /// the log says so.
+    #[test]
+    fn not_started_with_a_flag_set() {
+        // autorewritten
+        let (set, unset) = (AtomicBool::new(true), AtomicBool::new(false));
+        let mut s = Script::new("x");
+        s.exe = "/nonexistent/rustic-bko".into();
+        for (stop, halt, end) in [
+            (&set, &unset, End::Stopped),
+            (&unset, &set, End::Halted),
+            (&set, &set, End::Stopped),
+        ] {
+            let (r, log) = logged(&Call {
+                stop: Some(stop),
+                halt: Some(halt),
+                ..s.call()
+            });
+            let r = r.unwrap();
+            assert_eq!(r.end, end);
+            assert_eq!(r.stdout, b"");
+            assert_eq!(r.stderr, Vec::<String>::new());
+            assert_eq!(
+                log,
+                format!("$ /nonexistent/rustic-bko -c x\nrustic-bko {end}\n")
+            );
+        }
+    }
+
+    /// A stop sends one SIGTERM and lets the child end in its own time:
+    /// what it does then still counts, but not how it ends.  With `kill`
+    /// too, until `GRACE` has passed.
+    #[test]
+    fn term_only() {
+        // autorewritten
+        let s = Script::new(
+            "trap 'echo term; i=300' TERM; i=0; echo ready >&2; \
+             while [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done; \
+             sleep 0.3; echo done; exit 5",
+        );
+        for kill in [false, true] {
+            let flag = AtomicBool::new(false);
+            let call = Call {
+                stop: Some(&flag),
+                kill,
+                ..s.call()
+            };
+            let r = ran_until_ready(&call, &flag);
+            assert_eq!(r.end, End::Stopped);
+            assert_eq!(text(&r.stdout), "term\ndone\n");
+        }
+    }
+
+    /// What ignores the SIGTERM gets SIGKILL `GRACE` later with `kill`, and
+    /// is waited for without.
+    #[test]
+    #[ignore = "takes more than GRACE, 12 s"]
+    fn killed_after_grace() {
+        // autorewritten
+        std::thread::scope(|scope| {
+            for (kill, then, stdout) in [
+                (true, "exec sleep 60", ""),
+                (false, "sleep 12; echo done", "done\n"),
+            ] {
+                scope.spawn(move || {
+                    let s = Script::new(&format!("trap '' TERM; echo ready >&2; {then}"));
+                    let flag = AtomicBool::new(false);
+                    let call = Call {
+                        stop: Some(&flag),
+                        kill,
+                        ..s.call()
+                    };
+                    let t = Instant::now();
+                    let r = ran_until_ready(&call, &flag);
+                    assert_eq!((r.end, text(&r.stdout)), (End::Stopped, stdout));
+                    assert!(t.elapsed() >= GRACE);
+                    assert!(t.elapsed() < Duration::from_secs(60));
+                });
+            }
+        });
+    }
+
+    /// A caller's `each` that panics loses the lines, not the call.
+    #[test]
+    fn each_that_panics() {
+        let s = Script::new("printf out; echo err >&2; exit 3");
+        let r = run(&s.call(), &mut |_| panic!("as the test wants")).unwrap();
+        assert_eq!(r.end, End::Exit(3));
+        assert_eq!(r.stdout, b"out");
+        assert_eq!(r.stderr, Vec::<String>::new());
+        assert_eq!(r.stderr_dropped, 0);
     }
 
     #[test]
     fn log_gets_every_line() {
-        let t = bko_holt::testutil::TempDir::new("bkob-exec");
-        let p = t.path().join("log");
-        let f = std::fs::File::create(&p).unwrap();
-        let argv = vec!["-c".to_string(), "echo one >&2; echo two >&2".to_string()];
-        let red = Redactor::new();
-        run(
-            &Call {
-                exe: &Program::from("/bin/sh"),
-                argv: &argv,
-                env: &[],
-                stdout_max: 10,
-                timeout: None,
-                redactor: &red,
-                stop: None,
-                halt: None,
-                log: Some(&f),
-                kill: true,
-            },
-            &mut |_| {},
-        )
-        .unwrap();
-        let log = std::fs::read_to_string(&p).unwrap();
+        let s = Script::new("echo one >&2; echo >&2; echo two >&2; echo out");
+        let (r, log) = logged(&s.call());
+        assert_eq!(r.unwrap().end, End::Exit(0));
         assert_eq!(
             log,
-            "$ /bin/sh -c echo one >&2; echo two >&2\none\ntwo\nrustic-bko exited 0\n"
+            "$ /bin/sh -c echo one >&2; echo >&2; echo two >&2; echo out\n\
+             one\n\ntwo\nrustic-bko exited 0\n"
         );
-        let missing = run(
-            &Call {
-                exe: &Program::from("/nonexistent/rustic-bko"),
-                argv: &[],
-                env: &[],
-                stdout_max: 10,
-                timeout: None,
-                redactor: &red,
-                stop: None,
-                halt: None,
-                log: None,
-                kill: true,
-            },
-            &mut |_| {},
-        );
-        assert!(missing.unwrap_err().contains("couldn't be started"));
+    }
+
+    /// `each` gets a line once the log has it.
+    #[test]
+    fn logged_before_each() {
+        // autorewritten
+        let t = TempDir::new("bkob-exec-order");
+        let path = t.path().join("log");
+        let file = std::fs::File::create(&path).unwrap();
+        let s = Script::new("echo one >&2; echo two >&2");
+        let call = Call {
+            log: Some(&file),
+            ..s.call()
+        };
+        let mut logs = Vec::new();
+        let mut each = |_: &str| logs.push(std::fs::read_to_string(&path).unwrap());
+        assert_eq!(run(&call, &mut each).unwrap().end, End::Exit(0));
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0].ends_with("\none\n"), "{logs:?}");
+        assert!(logs[1].ends_with("\none\ntwo\n"), "{logs:?}");
+    }
+
+    /// The error names the program, and its copy when that is what failed;
+    /// the log has the command line alone.
+    #[test]
+    fn couldnt_be_started() {
+        // autorewritten
+        const NAME: &str = "/nonexistent/rustic-bko";
+        let t = TempDir::new("bkob-exec-start");
+        let copied = Program::copied(NAME.as_ref(), b"#!/nonexistent/sh\n", t.path()).unwrap();
+        let copy = format!(" (its checked copy, {})", copied.start().display());
+        let why = Error::from_raw_os_error(2);
+        for (exe, copy) in [(NAME.into(), String::new()), (copied, copy)] {
+            let s = Script {
+                exe,
+                ..Script::new("x")
+            };
+            let (r, log) = logged(&s.call());
+            assert_eq!(
+                r.unwrap_err(),
+                format!("{NAME}{copy} couldn't be started: {why}")
+            );
+            assert_eq!(log, format!("$ {NAME} -c x\n"));
+        }
     }
 }

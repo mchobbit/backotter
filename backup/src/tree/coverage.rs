@@ -1195,11 +1195,13 @@ pub(super) fn unnamed(d: &Dev, devs: &[Dev]) -> bool {
 }
 
 /// Every ZFS pool on the recorded disks is imported, or left out by setup
-/// (said in SAID), a destroyed one too, as load asks about it.  One with
-/// something else on a device of it now can't be left out: that would go with
-/// it; nor can that device where the labels are a spare's or an imported
-/// pool's.  Not refused otherwise: one that isn't the imported pool of its
-/// name (the dump warns of it).  Refusals go to R.
+/// (said in SAID); a destroyed one too, as load asks about it. Refusals go
+/// to R.
+///
+/// One with something else on a device of it now can't be left out: that
+/// would go with it. Nor can that device where the labels are a spare's or an
+/// imported pool's. Not refused otherwise: one that isn't the imported pool
+/// of its name (the dump warns of it).
 pub fn pools(
     layout: &Value,
     devs: &[Dev],
@@ -1207,192 +1209,227 @@ pub fn pools(
     said: &mut Vec<String>,
     r: &mut Refusals,
 ) {
+    // autorewritten
     let left_out = left_out(devs, setup);
     // (`filesystems` refuses an array that doesn't run, with its way out.)
     let stopped =
         |d: &Dev| d.fstype.as_deref() == Some("linux_raid_member") && d.holders.is_empty();
-    let refused = |t: &Taken| {
+    let is_refused = |t: &Taken| {
         !left_out.contains(&t.dev) && !devs.iter().any(|d| d.name == t.dev && stopped(d))
     };
-    for t in labels_taken(layout).into_iter().flatten() {
-        if refused(&t) {
-            r.uncovered(
-                "uncovered",
-                format!("{}, so a restore would be refused", t.why),
-                &t.todo,
-                Err(format!("what {} holds now would go with it", t.dev)),
-            );
-        }
+    let taken = labels_taken(layout).into_iter().flatten();
+    for t in taken.filter(is_refused) {
+        r.uncovered(
+            "uncovered",
+            format!("{}, so a restore would be refused", t.why),
+            &t.todo,
+            Err(format!("what {} holds now would go with it", t.dev)),
+        );
     }
     for p in label_pools(layout) {
-        if p.taken.as_ref().is_some_and(refused) {
-            continue;
-        }
         let named = setup.left_out_pool(&p.guid);
-        if (p.imported.is_some() || p.namesake) && !named {
+        // (A namesake isn't imported, but another pool of its name is.)
+        let pool_or_name_imported = p.imported.is_some() || p.namesake;
+        if p.taken.as_ref().is_some_and(is_refused) || pool_or_name_imported && !named {
             continue;
         }
-        let name = &p.name;
-        let what = format!("ZFS pool {name} (on {})", p.on.join(", "));
-        let gone = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
-        if gone || named || setup.left_out_dataset(name) {
+        let what = format!("ZFS pool {} (on {})", p.name, p.on.join(", "));
+        let on_left_out = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
+        if on_left_out || named || setup.left_out_dataset(&p.name) {
             said.push(format!(
                 "{what}: left out by setup: a restore doesn't bring it back"
             ));
             continue;
         }
-        let line = layout.arr_at(&["storage", "fstab"]).iter().find_map(|e| {
-            let of = e.get_str("type") == Some("zfs") && pool_of(e.get_str("spec")?) == name;
-            e.get_str("file").filter(|f| of && system_mount(f))
-        });
         r.uncovered(
             "uncovered",
             format!(
                 "{what} isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back"
             ),
             "import it (and mount what is in it) before the run",
-            match line {
-                Some(at) => Err(format!("the system has it at {at}")),
-                None => Ok(LeftOut {
-                    id: match p.guid.as_str() {
-                        "" => LeftOutId::Dataset(name.clone()),
-                        g => LeftOutId::Pool {
-                            name: name.clone(),
-                            guid: g.to_string(),
-                        },
-                    },
-                    path: None,
-                }),
-            },
+            pool_way_out(layout, p),
         );
     }
 }
 
-/// Every one of ENTRIES is at a path the layout can name: one that isn't
-/// UTF-8 has U+FFFD in the dump (`exact`), another path.  Refusals go to R.
-pub fn named(entries: &[Entry], devs: &[Dev], r: &mut Refusals) {
-    let unnamed = |e: &Entry| -> Option<String> {
-        let from = match &e.origin {
-            Origin::Live { from } => from.as_str(),
-            _ => "",
-        };
-        let p = [e.path.as_str(), from].into_iter().find(|p| !exact(p))?;
-        Some(p.to_string())
+/// What setup leaves pool P out by: its GUID, or its name when its labels
+/// have none.
+///
+/// # Errors
+///
+/// Why setup can't: fstab has a dataset of it at one of the system's own
+/// mount points.
+fn pool_way_out(layout: &Value, p: LabelPool) -> Result<LeftOut, String> {
+    // autorewritten
+    let of_pool = |line: &&Value| {
+        line.get_str("type") == Some("zfs")
+            && line.get_str("spec").map(pool_of) == Some(p.name.as_str())
     };
-    let dev = |e: &Entry| devs.iter().find(|d| e.device.as_ref() == Some(&d.name));
-    let rest: Vec<Entry> = entries
-        .iter()
-        .filter(|e| unnamed(e).is_none())
-        .cloned()
-        .collect();
+    let lines = layout.arr_at(&["storage", "fstab"]).iter().filter(of_pool);
+    let mut mount_points = lines.filter_map(|line| line.get_str("file"));
+    if let Some(at) = mount_points.find(|at| system_mount(at)) {
+        return Err(format!("the system has it at {at}"));
+    }
+    let LabelPool { name, guid, .. } = p;
+    let id = if guid.is_empty() {
+        LeftOutId::Dataset(name)
+    } else {
+        LeftOutId::Pool { name, guid }
+    };
+    Ok(LeftOut { id, path: None })
+}
+
+/// Every one of ENTRIES is at a path the layout can name: one that isn't
+/// UTF-8 has U+FFFD in the dump (`exact`), another path. Refusals go to R.
+pub fn named(entries: &[Entry], devs: &[Dev], r: &mut Refusals) {
+    // autorewritten
+    let nameable = entries.iter().filter(|e| inexact_path(e).is_none());
+    let nameable: Vec<Entry> = nameable.cloned().collect();
     for e in entries {
-        let Some(p) = unnamed(e) else {
+        let Some(path) = inexact_path(e) else {
             continue;
         };
-        let by = match dev(e) {
-            _ if e.fstype == "zfs" => dataset_way_out(&e.source, &e.path, &rest),
-            None => Err(NO_NAME.to_string()),
-            // What is mounted of it elsewhere would go with it.
-            Some(d) => rest
-                .iter()
-                .find(|o| dev(o).is_some_and(|x| x.name == d.name || same_fs_other_device(x, d)))
-                .map_or_else(
-                    || way_out(d, devs),
-                    |o| Err(format!("it is in the backup at {} too", o.path)),
-                ),
+        let way_out = if e.fstype == "zfs" {
+            dataset_way_out(&e.source, &e.path, &nameable)
+        } else {
+            device_way_out(e, &nameable, devs)
         };
         r.uncovered(
             "uncovered",
             format!(
-                "{} ({}): its mount point {p} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere",
+                "{} ({}): its mount point {path} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere",
                 e.source, e.fstype
             ),
             "mount it at another path",
-            by,
+            way_out,
         );
     }
 }
 
+/// The path of E, or the one it is bound from, that isn't the one on disk.
+fn inexact_path(e: &Entry) -> Option<&str> {
+    let from = match &e.origin {
+        Origin::Live { from } => Some(from.as_str()),
+        _ => None,
+    };
+    let mut paths = std::iter::once(e.path.as_str()).chain(from);
+    paths.find(|p| !exact(p))
+}
+
+/// What setup leaves out the file system of E by.
+///
+/// # Errors
+///
+/// Why setup can't: `way_out`'s reasons, or one of the entries REST is of it
+/// too, and would go with it.
+fn device_way_out(e: &Entry, rest: &[Entry], devs: &[Dev]) -> Result<LeftOut, String> {
+    // autorewritten
+    let dev_of = |e: &Entry| devs.iter().find(|d| e.device.as_ref() == Some(&d.name));
+    let Some(d) = dev_of(e) else {
+        return Err(NO_NAME.to_string());
+    };
+    let same_fs = |x: &Dev| x.name == d.name || same_fs_other_device(x, d);
+    match rest.iter().find(|o| dev_of(o).is_some_and(same_fs)) {
+        Some(o) => Err(format!("it is in the backup at {} too", o.path)),
+        None => way_out(d, devs),
+    }
+}
+
 /// Every btrfs subvolume on the recorded disks is in the tree: mounted, or
-/// under a subvolume that is (the dump's `properties`, null for one no
-/// mount reaches).  Not judged: one that holds others that are (openSUSE's
-/// `@`, its own files only their mount points), Timeshift's snapshots
-/// (load doesn't make them), the tool's own `/.bko-backup-snap`, and a
-/// btrfs setup left out.  A mounted one whose subvolumes the dump couldn't
-/// list is said in SAID.  Refusals go to R.
+/// under a subvolume that is (`reached`). Refusals go to R. A mounted btrfs
+/// whose subvolumes the dump couldn't list is said in SAID.
+///
+/// Not judged: a btrfs setup left out, and the subvolumes of `not_judged`.
 pub fn subvolumes(layout: &Value, setup: &Setup<'_>, said: &mut Vec<String>, r: &mut Refusals) {
+    // autorewritten
     let left_out = left_out(&devices(layout), setup);
     for fs in layout.arr_at(&["storage", "btrfs"]) {
         let uuid = fs.get_str("uuid").unwrap_or("?");
         let on = fs.arr_at(&["devices"]);
-        let gone = |d: &Value| d.as_str().is_some_and(|d| left_out.contains(d));
-        if setup.left_out_uuid(uuid) || (!on.is_empty() && on.iter().all(gone)) {
+        let is_out = |d: &Value| d.as_str().is_some_and(|d| left_out.contains(d));
+        if setup.left_out_uuid(uuid) || !on.is_empty() && on.iter().all(is_out) {
             continue;
         }
-        let Some(subs) = fs.get("subvolumes").and_then(Value::as_array) else {
-            if fs.get("mounted").and_then(Value::as_bool) == Some(true) {
+        let Some(subvols) = fs.get_arr("subvolumes") else {
+            if fs.get_bool("mounted") == Some(true) {
                 said.push(format!(
                     "btrfs {uuid}: its subvolumes couldn't be listed, so one that is mounted nowhere is in no backup and can't be named"
                 ));
             }
             continue;
         };
-        let path = |v: &Value| {
-            let p = v.get_str("path").unwrap_or("");
-            p.strip_prefix("<FS_TREE>/")
-                .unwrap_or(p)
-                .trim_matches('/')
-                .to_string()
-        };
-        let reached = |v: &Value| !matches!(v.get("properties"), None | Some(Value::Null));
-        for v in subs.iter().filter(|v| !reached(v)) {
-            let p = path(v);
-            let holds_reached = subs
-                .iter()
-                .any(|w| reached(w) && path(w).starts_with(&format!("{p}/")));
-            if p.is_empty()
-                || holds_reached
-                || timeshift_snapshot(&p)
-                || p == crate::sweep::BTRFS_DIR
-                || p.starts_with(&format!("{}/", crate::sweep::BTRFS_DIR))
-            {
+        for v in subvols {
+            let path = subvol_path(v);
+            if reached(v) || not_judged(path, subvols) {
                 continue;
             }
             let id = v
-                .get("id")
-                .and_then(Value::as_u64)
+                .get_u64("id")
                 .map_or_else(String::new, |n| format!(" (ID {n})"));
             r.add(
                 "uncovered_subvol",
                 format!(
-                    "btrfs {uuid}: subvolume {p}{id} is mounted nowhere and under no subvolume that is, so it wouldn't be in the backup and a restore would make it empty: mount it (in fstab, so the restored system mounts it too), or delete it if it isn't needed"
+                    "btrfs {uuid}: subvolume {path}{id} is mounted nowhere and under no subvolume that is, so it wouldn't be in the backup and a restore would make it empty: mount it (in fstab, so the restored system mounts it too), or delete it if it isn't needed"
                 ),
             );
         }
     }
 }
 
+/// Whether a mount reaches subvolume V: the dump has its `properties`, null
+/// for one that none does.
+fn reached(v: &Value) -> bool {
+    v.get("properties").is_some_and(|p| !p.is_null())
+}
+
+/// Subvolume V's path from the top of its file system, "" for the top itself.
+fn subvol_path(v: &Value) -> &str {
+    let path = v.get_str("path").unwrap_or("");
+    let path = path.strip_prefix("<FS_TREE>/").unwrap_or(path);
+    path.trim_matches('/')
+}
+
+/// Whether the subvolume at PATH, which no mount reaches, is none to refuse:
+/// the top level, one that holds others of SUBVOLS that are reached
+/// (openSUSE's `@`, its own files only their mount points), Timeshift's
+/// snapshots (load doesn't make them), and the tool's own `/.bko-backup-snap`.
+fn not_judged(path: &str, subvols: &[Value]) -> bool {
+    // autorewritten
+    let is_under = |path: &str, dir: &str| {
+        let below = path.strip_prefix(dir);
+        below.is_some_and(|p| p.starts_with('/'))
+    };
+    let own = crate::sweep::BTRFS_DIR;
+    path.is_empty()
+        || path == own
+        || is_under(path, own)
+        || timeshift_snapshot(path)
+        || subvols
+            .iter()
+            .any(|v| reached(v) && is_under(subvol_path(v), path))
+}
+
 /// Load's rule (load/commands.rs `timeshift_snapshot`): a subvolume
 /// `timeshift-btrfs/snapshots/NAME/@...` at the top level.
-fn timeshift_snapshot(p: &str) -> bool {
-    p.strip_prefix("timeshift-btrfs/snapshots/")
-        .and_then(|r| r.split_once('/'))
+fn timeshift_snapshot(path: &str) -> bool {
+    let snapshot = path.strip_prefix("timeshift-btrfs/snapshots/");
+    snapshot
+        .and_then(|s| s.split_once('/'))
         .is_some_and(|(name, sub)| !name.is_empty() && sub.starts_with('@') && !sub.contains('/'))
 }
 
 /// The target's file system isn't on a recorded disk.
 pub fn target(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
-    let Some(t) = setup.target_uuid else {
+    // autorewritten
+    let Some(target) = setup.target_uuid else {
         return;
     };
-    if let Some(d) = devs
-        .iter()
-        .find(|d| d.uuid.as_deref().is_some_and(|u| same_uuid(u, t)))
-    {
+    let is_target = |d: &&Dev| d.uuid.as_ref().is_some_and(|u| same_uuid(u, target));
+    if let Some(d) = devs.iter().find(is_target) {
         r.add(
             "target_recorded",
             format!(
-                "the backup drive's file system (UUID {t}) is {}, on a recorded disk: it would be in its own backup",
+                "the backup drive's file system (UUID {target}) is {}, on a recorded disk: it would be in its own backup",
                 d.name
             ),
         );

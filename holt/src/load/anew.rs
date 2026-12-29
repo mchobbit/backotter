@@ -635,35 +635,41 @@ pub(crate) fn older(
     built: &Built,
     sys: &Sys,
 ) -> Option<String> {
+    // autorewritten
     let known = known(layout, mapping, system, built, sys);
     if known.older.is_empty() && known.held.is_empty() {
         return None;
     }
     let of = [Stage::Assemble, Stage::Format];
     let there = looked_at(&of, layout, mapping, system, built, sys);
-    let (members, there): (Vec<_>, Vec<_>) = there
+    let (members, file_systems): (Vec<_>, Vec<_>) = there
         .into_iter()
         .partition(|(p, _)| p.stage == Stage::Assemble);
-    let first = there.into_iter().find(|(_, f)| f.is_of(&known.older));
+    let mut file_systems = file_systems.into_iter();
+    if let Some((p, _)) = file_systems.find(|(_, f)| f.is_of(&known.older)) {
+        return Some(p.node);
+    }
     // The disks with an array's member that is as it was when it was made:
     // the next read of the array may show another half than this one.
     let held = members.into_iter().filter(|(_, f)| f.is_of(&known.held));
     let held: Vec<String> = held.flat_map(|(p, _)| p.disks).collect();
-    let on_held = || {
-        let places = places(layout, mapping, system, built).into_iter();
-        let mut on = places.filter(|p| p.stage == Stage::Format && p.on(&held));
-        on.find(|p| !plain(system, &p.node) && sys.exists(&p.node))
-    };
-    let first = first.map(|(p, _)| p);
-    let first = first.or_else(|| (!held.is_empty()).then(on_held).flatten());
-    first.map(|p| p.node)
+    if held.is_empty() {
+        return None;
+    }
+    places(layout, mapping, system, built)
+        .into_iter()
+        .filter(|p| p.stage == Stage::Format && p.on(&held))
+        .map(|p| p.node)
+        .find(|node| !plain(system, node) && sys.exists(node))
+}
+
+fn older_text(node: &str) -> String {
+    format!("what is on {node} is older than this session's partition stage")
 }
 
 /// The mount stage's, where NODE is `older`: mounted, it would count as made.
 pub(crate) fn older_problem(node: &str) -> Problem {
-    let text = format!(
-        "what is on {node} is older than this session's partition stage: format makes it anew"
-    );
+    let text = format!("{}: format makes it anew", older_text(node));
     Problem::new(ProblemCode::Other, text)
 }
 
@@ -673,6 +679,13 @@ pub(crate) fn unfinished(layout: &Layout, mapping: &Mapping, sys: &Sys) -> Optio
     [Stage::Assemble, Stage::Format]
         .into_iter()
         .find(|s| status::unfinished_here(*s, layout, mapping, sys))
+}
+
+fn unfinished_text(s: Stage) -> String {
+    format!(
+        "this session's {} stage stopped or failed before its end",
+        s.name()
+    )
 }
 
 /// Whether something that assemble made is closed.
@@ -691,6 +704,7 @@ pub(crate) fn unfinished_problem(
     mapping: &Mapping,
     built: &Built,
 ) -> Option<(Problem, String)> {
+    // autorewritten
     let s = unfinished(layout, mapping, sys)?;
     let again = WouldRun {
         remaking: vec![s],
@@ -711,8 +725,8 @@ pub(crate) fn unfinished_problem(
         then = format!("to start again, run {way}, which wipes it first");
     }
     let text = format!(
-        "this session's {} stage stopped or failed before its end, and what it didn't come to may be missing; {then}",
-        s.name()
+        "{}, and what it didn't come to may be missing; {then}",
+        unfinished_text(s)
     );
     Some((Problem::new(ProblemCode::Other, text), way))
 }
@@ -729,64 +743,38 @@ pub(crate) fn problems(
     built: &Built,
     would: &WouldRun,
 ) -> Vec<Problem> {
+    // autorewritten
     let takes = |s: &Stage| would.partition || would.remaking.contains(s);
     let taking: Vec<Stage> = TAKING.into_iter().filter(takes).collect();
-    let mut out = Vec::new();
     // (Not root, the disks can't be read and the plan is refused for that.)
     if !sys.privileged || taking.is_empty() {
-        return out;
+        return Vec::new();
     }
-    // A target refused already isn't refused twice.
-    let refused = |tgt: &str| {
-        let codes = [
-            ProblemCode::NotBlank,
-            ProblemCode::Held,
-            ProblemCode::InUse,
-            ProblemCode::UseUnknown,
-        ];
-        let mut all = mapping.problems.iter();
-        all.any(|p| codes.contains(&p.code) && p.str_field("target") == Some(tgt))
-    };
     let targets: Vec<_> = mapping
         .pairs
         .iter()
         .filter_map(|(src, tgt)| Some((src, layout.disk(src)?, system.disk(tgt)?)))
-        .filter(|(_, _, t)| !t.blank() && !target::is_erased(opts, t, sys) && !refused(&t.b.name))
+        .filter(|(_, _, t)| !t.blank() && !target::is_erased(opts, t, sys))
+        .filter(|(_, _, t)| !refused_already(mapping, &t.b.name))
         .collect();
     if targets.is_empty() {
-        return out;
+        return Vec::new();
     }
     let known = known(layout, mapping, system, built, sys);
     let mut there = looked_at(&taking, layout, mapping, system, built, sys);
-    // Nor is what another disk has in a node of that name the target's (the
+    // What another disk has in a node of that name isn't the target's (the
     // plan is refused for the node: target::bystander_problems).
     let disks: Vec<&str> = mapping.pairs.iter().map(|(_, t)| t.as_str()).collect();
     let others = target::elsewhere(opts, system, sys, &disks, &built.made);
     there.retain(|(p, _)| others.iter().all(|e| e.node != p.node));
     let stopped = unfinished(layout, mapping, sys);
-    // Why mount wouldn't take what is there either.
-    let stuck = || {
-        let part = |s: Stage| {
-            format!(
-                "this session's {} stage stopped or failed before its end",
-                s.name()
-            )
-        };
-        let older = || {
-            let node = older(layout, mapping, system, built, sys)?;
-            Some(format!(
-                "what is on {node} is older than this session's partition stage"
-            ))
-        };
-        stopped.map(part).or_else(older)
-    };
     let whole = whole_arrays(layout, mapping, built, sys, &known, &there);
     // An array made again as it was holds what it held.
     let again = |p: &Place| {
         !would.partition
-            && !p.disks.iter().any(|d| built.empties(p.stage, d))
             && p.stage == Stage::Assemble
             && whole.contains(&p.dev)
+            && !p.disks.iter().any(|d| built.empties(p.stage, d))
     };
     // Where assemble makes only such ones first, whether format is due shows
     // once they are there: it asks then.
@@ -796,62 +784,99 @@ pub(crate) fn problems(
         !all.is_empty() && all.iter().all(again)
     };
     there.retain(|(p, f)| {
-        !known.knows(f) && !again(p) && !(arrays_first && p.stage == Stage::Format)
+        let asked_later = arrays_first && p.stage == Stage::Format;
+        !known.knows(f) && !again(p) && !asked_later
     });
-    // Where assemble made what a file system was in anew (with --erase),
-    // beside one that is there still.
-    let empty = || {
-        let fam = Family::of_layout(&layout.v);
-        let mut nodes = built.filesystems.iter().map(|f| &f.0);
-        let node = nodes.find(|n| sys.exists(n) && status::kind_at(sys, fam, n).is_none())?;
-        Some(format!("there is no file system on {node}"))
-    };
+    let mut out = Vec::new();
     for (src, d, t) in targets {
         let on = std::slice::from_ref(src);
         let Some((p, f)) = there.iter().find(|(p, _)| p.on(on)) else {
             continue;
         };
         let (path, what) = (t.path(), format!("{} ({})", p.node, f.kind));
-        out.push(if would.partition {
+        if would.partition {
             let text = format!(
                 "{src} -> {path}: as far as load can tell, a restore may be in {what}; give --erase {path} to wipe it"
             );
             let ours = t.is_ours(d, &target::layout_uuids(layout));
-            Problem::new(ProblemCode::EraseRequired, text)
+            let problem = Problem::new(ProblemCode::EraseRequired, text)
                 .with("disk", src)
                 .with("target", &t.b.name)
                 .with("ours", ours)
-                .with("same_identity", target::same_identity(d, &t.b))
-        } else {
-            let stage = p.stage.name();
-            let open = match p.stage {
-                // (It ended, and no format stage has begun.)
-                Stage::Assemble if known.due && known.made.is_empty() => {
-                    "--only open, then --only format"
-                }
-                Stage::Format if !closed(built, sys) => "--only mount",
-                _ => "--only open, then --only mount",
-            };
-            let format_too = [None, Some(Stage::Format)];
-            let empty = || (p.stage == Stage::Format).then(empty).flatten();
-            let go_on = match stuck().or_else(empty) {
-                // Format asks itself, once what assemble made is open.
-                Some(why) if p.stage == Stage::Assemble && format_too.contains(&stopped) => {
-                    format!("{why}; to go on, run --only open, then --only format and the stages after it")
-                }
-                Some(why) => format!("{why}, so there is no going on with it"),
-                None => format!("to go on with it, run {open} and the stages after it"),
-            };
-            let text = format!(
-                "{src} -> {path}: {stage} would make {what} anew, and as far as load can tell a restore may be in it; {go_on}; to start again, run --only partition with --erase {path}, which wipes it first"
-            );
-            Problem::new(ProblemCode::RemakeAfterRestore, text)
-                .with("disk", src)
-                .with("target", &t.b.name)
-                .with("stage", stage)
-        });
+                .with("same_identity", target::same_identity(d, &t.b));
+            out.push(problem);
+            continue;
+        }
+        let stage = p.stage.name();
+        let open = match p.stage {
+            // (It ended, and no format stage has begun.)
+            Stage::Assemble if known.due && known.made.is_empty() => {
+                "--only open, then --only format"
+            }
+            Stage::Format if !closed(built, sys) => "--only mount",
+            _ => "--only open, then --only mount",
+        };
+        let go_on = match stuck(p.stage, stopped, layout, mapping, system, built, sys) {
+            // Format asks itself, once what assemble made is open.
+            Some(why) if p.stage == Stage::Assemble && stopped != Some(Stage::Assemble) => {
+                format!(
+                    "{why}; to go on, run --only open, then --only format and the stages after it"
+                )
+            }
+            Some(why) => format!("{why}, so there is no going on with it"),
+            None => format!("to go on with it, run {open} and the stages after it"),
+        };
+        let text = format!(
+            "{src} -> {path}: {stage} would make {what} anew, and as far as load can tell a restore may be in it; {go_on}; to start again, run --only partition with --erase {path}, which wipes it first"
+        );
+        let problem = Problem::new(ProblemCode::RemakeAfterRestore, text)
+            .with("disk", src)
+            .with("target", &t.b.name)
+            .with("stage", stage);
+        out.push(problem);
     }
     out
+}
+
+/// Whether the plan refuses target TGT anyway: it isn't refused twice.
+fn refused_already(mapping: &Mapping, tgt: &str) -> bool {
+    let codes = [
+        ProblemCode::NotBlank,
+        ProblemCode::Held,
+        ProblemCode::InUse,
+        ProblemCode::UseUnknown,
+    ];
+    let mut all = mapping.problems.iter();
+    all.any(|p| codes.contains(&p.code) && p.str_field("target") == Some(tgt))
+}
+
+/// Why mount wouldn't take what is there either, which stage AT would make
+/// anew.  STOPPED: the `unfinished` stage.
+fn stuck(
+    at: Stage,
+    stopped: Option<Stage>,
+    layout: &Layout,
+    mapping: &Mapping,
+    system: &System,
+    built: &Built,
+    sys: &Sys,
+) -> Option<String> {
+    // autorewritten
+    if let Some(s) = stopped {
+        return Some(unfinished_text(s));
+    }
+    if let Some(node) = older(layout, mapping, system, built, sys) {
+        return Some(older_text(&node));
+    }
+    if at != Stage::Format {
+        return None;
+    }
+    // Where assemble made what a file system was in anew (with --erase),
+    // beside one that is there still.
+    let fam = Family::of_layout(&layout.v);
+    let mut nodes = built.filesystems.iter().map(|f| &f.0);
+    let node = nodes.find(|n| sys.exists(n) && status::kind_at(sys, fam, n).is_none())?;
+    Some(format!("there is no file system on {node}"))
 }
 
 /// The members (the source's names) of the dump's arrays that hold what they
@@ -868,40 +893,44 @@ fn whole_arrays(
     known: &Left,
     there: &[(Place, Found)],
 ) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    // autorewritten
+    let mut whole = BTreeSet::new();
     let began = status::assemble_began(layout, mapping, sys);
-    let was = |dev: &str| {
-        began
-            .as_ref()
-            .is_none_or(|x| x.whole.iter().any(|y| y == dev))
+    let was_whole = |dev: &str| {
+        let began = began.as_ref();
+        began.is_none_or(|b| b.whole.iter().any(|x| x == dev))
     };
-    for a in layout.arr(&["storage", "md_arrays"]) {
-        let members = a.at(&["md", "members"]).and_then(Value::as_array);
-        let members = members.into_iter().flatten().filter_map(|m| {
-            let dev = m.get_str("device")?;
-            (!built.md_left_out.iter().any(|x| x == dev)).then_some((dev, m))
-        });
-        let found: Option<Vec<(&str, &State)>> = members
-            .map(|(dev, m)| {
-                let (_, f) = there.iter().find(|(p, _)| p.dev == dev && was(dev))?;
-                let state = f.array.as_ref().filter(|_| !f.is_of(&known.held))?;
-                same_member(layout, dev, m, f, state).then_some((dev, state))
-            })
+    // The state of the dump's member M, which DEV was: None if that isn't
+    // there, or isn't as it was.
+    let state = |dev: &str, m: &Value| {
+        let (_, f) = there.iter().find(|(p, _)| p.dev == dev)?;
+        let state = f.array.as_ref()?;
+        let as_it_was = was_whole(dev) && !f.is_of(&known.held);
+        (as_it_was && same_member(layout, dev, m, f, state)).then_some(state)
+    };
+    for array in layout.arr(&["storage", "md_arrays"]) {
+        let members = array.arr_at(&["md", "members"]).iter();
+        let members: Vec<(&str, &Value)> = members
+            .filter_map(|m| Some((m.get_str("device")?, m)))
+            .filter(|(dev, _)| !built.md_left_out.iter().any(|x| x == dev))
             .collect();
-        let Some(found) = found else { continue };
-        if State::agree(&found.iter().map(|x| x.1).collect::<Vec<_>>()) {
-            out.extend(found.iter().map(|x| x.0.to_string()));
+        // (None as soon as one isn't there.)
+        let states: Option<Vec<&State>> = members.iter().map(|(dev, m)| state(dev, m)).collect();
+        if states.is_some_and(|all| State::agree(&all)) {
+            whole.extend(members.iter().map(|(dev, _)| (*dev).to_string()));
         }
     }
-    out
+    whole
 }
 
 /// Whether F, whose superblock says STATE, is the member of the dump's array
 /// that DEV was, M there.
 fn same_member(layout: &Layout, dev: &str, m: &Value, f: &Found, state: &State) -> bool {
+    // autorewritten
     let Some(was) = layout.content(dev) else {
         return false;
     };
+    // (What the dump lacks is no difference.)
     let same = |k: &&str| was.get(k).is_none_or(|x| f.content.get(k) == Some(x));
     let level = was.get_str("level").unwrap_or_default();
     let how = |c: &Value| md_layout_name(level, c.get_u64("layout")?);

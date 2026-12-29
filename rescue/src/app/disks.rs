@@ -830,6 +830,7 @@ impl App {
     /// The list for old disk I: None to go back to the overview (which
     /// plans again), else where to.
     fn one_disk(&mut self, ui: &mut dyn Ui, p: &Plan, i: usize) -> Option<Go> {
+        // autoreviewed: original kept
         let pair = p.disks.get(i)?.clone();
         let src = pair.source.name.clone();
         let offered: Vec<Disk> = p
@@ -933,6 +934,7 @@ impl App {
         pair: &Pair,
         offered: &[Disk],
     ) -> (Vec<Clean>, Vec<Clean>, Vec<(usize, Clean)>) {
+        // autoreviewed: original kept
         let src = &pair.source.name;
         let mut items = Vec::new();
         let mut plain_items = Vec::new();
@@ -984,6 +986,7 @@ impl App {
     /// Candidate C taken for PAIR: true when it is (back to the
     /// overview), false to choose again, else where to go.
     fn take(&mut self, ui: &mut dyn Ui, p: &Plan, pair: &Pair, c: &Disk) -> Result<bool, Go> {
+        // autoreviewed: original kept
         let src = pair.source.name.clone();
         let z = c.size_for(&src).cloned().unwrap_or_default();
         match fits(c.size_for(&src)) {
@@ -1470,7 +1473,304 @@ impl Room<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::path::{Path, PathBuf};
+    use std::rc::Rc;
+
     use super::*;
+    use crate::app::{Opts, Os, Snap, Step, Where, sys};
+    use crate::secret::Secret;
+    use crate::ui::{Act, Input, Password, Progress, Question, TextView, Tick, Words};
+
+    const GB: u64 = 1_000_000_000;
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    // Words.
+
+    #[test]
+    fn an_old_disk_in_words() {
+        // autorewritten
+        assert_eq!(disk_name(Some("Crucial P3"), "sdb"), "Crucial P3");
+        assert_eq!(disk_name(Some(" P3 "), "sdb"), " P3 ");
+        assert_eq!(disk_name(Some("  "), "sdb"), "sdb");
+        assert_eq!(disk_name(None, "sdb"), "sdb");
+        assert_eq!(disk_name(Some(&"x".repeat(50)), "sdb").len(), cap::MODEL);
+        assert_eq!(serial_of(None), None);
+        assert_eq!(serial_of(Some("a\u{1b}b")), some("a?b"));
+        assert_eq!(serial_of(Some(&"x".repeat(50))).unwrap().len(), cap::SERIAL);
+
+        let mut p = Pair::default();
+        p.source.name = "vda".into();
+        p.source.size_bytes = 500 * GB;
+        assert_eq!(role(&p), s::ROLE_NOTHING);
+        p.source.mounts = ["/srv", "/a\n", "/b", "/c"].map(String::from).into();
+        assert_eq!(role(&p), "/srv, /a?, /b", "the first three");
+        assert_eq!(old_disk(1, &p), "Old disk 2: vda, 500 GB, /srv, /a?, /b");
+        p.source.mounts.push("/".into());
+        assert_eq!(role(&p), s::ROLE_SYSTEM, "wherever / comes");
+        p.source.mounts.clear();
+        p.source.system = true;
+        assert_eq!(role(&p), s::ROLE_SYSTEM);
+    }
+
+    #[test]
+    fn contents_and_refusals_in_words() {
+        // autorewritten
+        let mut d = Disk {
+            node: "sdb".into(),
+            blank: true,
+            ..Disk::default()
+        };
+        assert_eq!(contents(&d), s::BLANK);
+        d.blank = false;
+        assert_eq!(contents(&d), s::BLANK, "nothing found");
+        let photos = plan::Content {
+            dev: "sdb1".into(),
+            kind: Some("ext4".into()),
+            label: Some("photos".into()),
+            size_bytes: None,
+            used_bytes: Some(312 * GB),
+        };
+        d.contents = vec![photos.clone()];
+        let one = "has data: 1 partition, ext4 \"photos\", 312 GB used";
+        assert_eq!(contents(&d), one);
+        // A read error: never "blank", and said of what was found too.
+        d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());
+        assert_eq!(contents(&d), format!("{one}; {}", s::UNREAD));
+        d.contents.clear();
+        assert_eq!(contents(&d), s::UNREAD);
+        assert_eq!(
+            s::it(&contents(&d)),
+            "It can't all be read, and may be failing"
+        );
+        d.blank = true;
+        assert_eq!(contents(&d), s::UNREAD);
+
+        // Two are named; one on the whole disk is no partition.
+        d = Disk {
+            node: "sdb".into(),
+            ..Disk::default()
+        };
+        let whole = plan::Content {
+            dev: "sdb".into(),
+            label: Some(String::new()),
+            ..plan::Content::default()
+        };
+        d.contents = vec![whole.clone()];
+        assert_eq!(contents(&d), "has data: unknown");
+        d.contents = vec![whole.clone(), photos.clone()];
+        let two = "unknown; ext4 \"photos\", 312 GB used";
+        assert_eq!(contents(&d), format!("has data: 1 partition, {two}"));
+        d.contents = vec![whole, photos.clone(), photos];
+        assert_eq!(contents(&d), format!("has data: 2 partitions, {two}; ..."));
+
+        for (code, words) in [
+            ("boot_disk", s::REFUSED_STICK),
+            ("backup_drive", s::REFUSED_BACKUP),
+            ("running_root", s::REFUSED_ROOT),
+            ("in_use", s::REFUSED_IN_USE),
+            ("use_unknown", s::REFUSED_UNKNOWN),
+            ("read_only", s::REFUSED_READ_ONLY),
+            ("sector_size", s::REFUSED_SECTOR),
+        ] {
+            assert_eq!(refusal(code, "x"), words);
+        }
+        assert_eq!(
+            refusal("frobbed", "sdq is frobbed\u{1b}[2J"),
+            "sdq is frobbed?[2J",
+            "an unknown code: bko-holt's text, cleaned"
+        );
+    }
+
+    // The size line.
+
+    /// A verdict on old disk sda, its largest partition / on sda3.
+    fn size(verdict: &str, change_pct: f64) -> Size {
+        // autorewritten
+        Size {
+            source: "sda".into(),
+            verdict: verdict.into(),
+            fit_pct: Some(4),
+            change_pct: Some(change_pct),
+            partition: Some("sda3".into()),
+            mount: Some("/".into()),
+            old_bytes: Some(465 * GB),
+            new_bytes: Some(445 * GB),
+            data_fits: Some(true),
+            ..Size::default()
+        }
+    }
+
+    /// `size_line` for old disk sda, 500 GB, and a disk of BYTES with
+    /// verdict Z.
+    fn line_of(bytes: u64, z: &Size, fit: bool, fill_lv: bool) -> (String, Option<String>) {
+        // autorewritten
+        let mut src = Pair::default();
+        src.source.name = "sda".into();
+        src.source.size_bytes = 500 * GB;
+        let c = Disk {
+            size_bytes: bytes,
+            sizes: vec![z.clone()],
+            ..Disk::default()
+        };
+        let (row, why) = size_line(&src, &c, fit, fill_lv);
+        (row.unwrap_or_default(), why)
+    }
+
+    #[test]
+    fn the_size_line_of_a_disk_that_can_be_taken() {
+        // autorewritten
+        let same = (String::new(), None);
+        assert_eq!(line_of(500 * GB, &size("same", 0.0), true, true), same);
+        let mut other = size("smaller", 4.3);
+        other.source = "sdb".into();
+        assert_eq!(line_of(480 * GB, &other, true, true), same, "no verdict");
+
+        let bigger_free = "2.00 TB bigger: left free";
+        let mut grows = size("bigger", 400.0);
+        grows.grow_to = Some(2400 * GB);
+        for (bytes, z, row) in [
+            (
+                480,
+                size("smaller_slack", 4.0),
+                "20.0 GB smaller: only free space at the end is lost",
+            ),
+            (
+                480,
+                size("smaller", 10.0),
+                "20.0 GB smaller: / would shrink from 465 GB to 445 GB",
+            ),
+            (
+                480,
+                size("smaller", 10.1),
+                "much smaller: / would shrink from 465 GB to 445 GB, 10.1 %",
+            ),
+            (
+                480,
+                size("beyond_limit", 60.0),
+                "much smaller: / would shrink from 465 GB to 445 GB, 60.0 %",
+            ),
+            (
+                520,
+                size("bigger", 4.3),
+                "20.0 GB bigger: / would grow from 465 GB to 445 GB (you choose)",
+            ),
+            (2500, size("bigger", 400.0), bigger_free),
+            (
+                2500,
+                grows,
+                "2.00 TB bigger: left free, or / grows (you choose)",
+            ),
+        ] {
+            let smaller = bytes < 500;
+            assert_eq!(line_of(bytes * GB, &z, true, true), (row.into(), None));
+            // No --fit on the stick: a smaller disk can't be taken, and a
+            // bigger one only as it is.
+            let (row_without, why) = line_of(bytes * GB, &z, false, false);
+            assert_eq!(why, smaller.then(|| s::NO_FIT_SMALLER.to_string()));
+            if smaller {
+                assert_eq!(row_without, row);
+            } else {
+                assert!(row_without.ends_with("bigger: left free"), "{row_without}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_size_line_of_a_disk_that_cant() {
+        // autorewritten
+        let mut z = size("data_wont_fit", 40.0);
+        z.used_bytes = Some(300 * GB);
+        z.most_bytes = Some(200 * GB);
+        z.needed_bytes = Some(310 * GB);
+        let (row, why) = line_of(250 * GB, &z, true, true);
+        assert_eq!(row, s::row_wont_fit("/", "300 GB", "200 GB"));
+        assert_eq!(why, Some(s::wont_fit("/", "300 GB", "200 GB", "310 GB")));
+
+        z.verdict = "cant_resize".into();
+        let (row, why) = line_of(250 * GB, &z, true, true);
+        assert_eq!(row, s::row_cant_resize("/", Some("300 GB")));
+        let ours = s::cant_resize(s::CANT_RESIZE_WHY, "/", Some("300 GB"));
+        assert_eq!(why, Some(ours));
+        z.why = some("it is ZFS\n");
+        z.used_bytes = None;
+        let (row, why) = line_of(250 * GB, &z, true, true);
+        assert_eq!(row, s::row_cant_resize("/", None));
+        assert_eq!(why, Some(s::cant_resize("it is ZFS?", "/", None)));
+
+        z.verdict = "odd\u{7}".into();
+        let (row, why) = line_of(250 * GB, &z, true, true);
+        assert_eq!(row, s::row_unknown("odd?"));
+        assert_eq!(why, Some(s::unknown_verdict("odd?")));
+    }
+
+    /// A verdict whose partition holds LVM: what is mounted keeps its size,
+    /// but its LV can grow with it.
+    fn lvm(name: Option<&str>, mount: Option<&str>) -> Size {
+        // autorewritten
+        let mut z = size("bigger", 400.0);
+        z.grow_to = Some(2400 * GB);
+        z.grow_stays = some("sda3 is an LVM physical volume");
+        z.grow_lv = Some(plan::GrowLv {
+            possible: true,
+            name: name.map(str::to_string),
+            mount: mount.map(str::to_string),
+            old_bytes: Some(448 * GB),
+            to_bytes: Some(2300 * GB),
+            ..plan::GrowLv::default()
+        });
+        z
+    }
+
+    #[test]
+    fn what_grows_and_what_stays() {
+        // autorewritten
+        let mut z = size("bigger", 400.0);
+        assert_eq!(grow_of(&z), ("/".into(), None));
+        z.mount = None;
+        assert_eq!(mount_of(&z), "sda3");
+        z.partition = None;
+        assert_eq!(mount_of(&z), "the largest partition");
+
+        let mut z = lvm(Some("vg/root"), Some("/"));
+        let stays = s::stays(Some("/"), "sda3 is an LVM physical volume");
+        assert_eq!(grow_of(&z), ("sda3".into(), Some(stays)));
+        let lv = ("/".into(), "vg/root".into(), 2300 * GB);
+        assert_eq!(lv_grows(&z), Some(lv));
+        // The row names the mount only where its LV can grow too.
+        let row = |z: &Size, fill_lv| line_of(2500 * GB, z, true, fill_lv).0;
+        let grows = |m: &str| format!("2.00 TB bigger: left free, or {m} grows (you choose)");
+        assert_eq!(row(&z, true), grows("/"));
+        assert_eq!(row(&z, false), grows("sda3"));
+        z.grow_lv.as_mut().unwrap().possible = false;
+        assert_eq!(lv_grows(&z), None);
+        assert_eq!(row(&z, true), grows("sda3"));
+
+        z = lvm(Some("vg/root"), None);
+        let lv = ("vg/root".into(), "vg/root".into(), 2300 * GB);
+        assert_eq!(lv_grows(&z), Some(lv), "no mount: by its name");
+        z.grow_lv.as_mut().unwrap().to_bytes = None;
+        assert_eq!(lv_grows(&z), None);
+        assert_eq!(lv_grows(&lvm(None, Some("/"))), None);
+    }
+
+    #[test]
+    fn a_refused_fits_reason_put_short() {
+        // autorewritten
+        for (why, short) in [
+            ("--fit sda=fill-lv: no room: none", "no room: none"),
+            ("--fit sda fill: no room", "--fit sda fill: no room"),
+            ("no room: --fit sda", "no room: --fit sda"),
+            ("--fit sda=1: a\nb", "a?b"),
+        ] {
+            assert_eq!(why_short(why), short);
+        }
+        assert_eq!(why_short(&"x".repeat(300)).len(), cap::LINE);
+    }
 
     /// The much bigger screen's body with its third row (review of
     /// 2026-12-10): rescue-screens.md's own case whole; long models, an
@@ -1478,17 +1778,13 @@ mod tests {
     /// sentences, and then fit.
     #[test]
     fn the_lv_body_fits_the_screen() {
+        // autorewritten
         let body = |old: &str, new: &str, x: &s::GrowLvText, unused: Option<&str>, drop: usize| {
-            let mut t = s::was_is(1, old, "500 GB", new, "2.50 TB", "2.00 TB", false);
-            t.push_str("\n\n");
-            t + &s::much_bigger_lv_text_short(
-                "2.00 TB",
-                x,
-                ("465 GB", "2.20 TB"),
-                ("448 GB", "2.10 TB"),
-                unused,
-                drop,
-            )
+            let head = s::was_is(1, old, "500 GB", new, "2.50 TB", "2.00 TB", false);
+            let sizes = ("465 GB", "2.20 TB");
+            let lv_sizes = ("448 GB", "2.10 TB");
+            let text = s::much_bigger_lv_text_short("2.00 TB", x, sizes, lv_sizes, unused, drop);
+            format!("{head}\n\n{text}")
         };
         let x = s::GrowLvText {
             part: "sda3",
@@ -1496,13 +1792,8 @@ mod tests {
             lv: "vg/root",
             luks: true,
         };
-        assert!(lv_body_fits(&body(
-            "Samsung SSD 870 EVO 500GB",
-            "CT1000P3PSSD8",
-            &x,
-            None,
-            0
-        )));
+        let (old, new) = ("Samsung SSD 870 EVO 500GB", "CT1000P3PSSD8");
+        assert!(lv_body_fits(&body(old, new, &x, None, 0)));
         let x = s::GrowLvText {
             part: "nvme0n1p3",
             mount: "/",
@@ -1515,48 +1806,993 @@ mod tests {
         );
         assert!(!lv_body_fits(&body(old, new, &x, Some("80.0 GB"), 0)));
         assert!((0..=2).any(|d| lv_body_fits(&body(old, new, &x, Some("80.0 GB"), d))));
+
+        // Eleven rows, and no more.
+        assert!(lv_body_fits(&["x"; 11].join("\n")));
+        assert!(!lv_body_fits(&["x"; 12].join("\n")));
+    }
+
+    // The step itself, with bko-holt's documents and the user's answers
+    // made up.
+
+    /// A system whose bko-holt answers each run with the next document.
+    struct Holt {
+        docs: Rc<RefCell<VecDeque<String>>>,
+        ran: Rc<RefCell<Vec<String>>>,
+    }
+
+    struct Done(String);
+
+    impl sys::Job for Done {
+        fn poll(&mut self) -> Option<sys::Output> {
+            Some(sys::Output {
+                code: Some(0),
+                stdout: self.0.clone().into_bytes(),
+                ..sys::Output::default()
+            })
+        }
+        fn kill(&mut self) {}
+    }
+
+    impl sys::Sys for Holt {
+        fn start(&mut self, c: sys::Cmd) -> Box<dyn sys::Job> {
+            self.ran.borrow_mut().push(c.line());
+            let doc = self.docs.borrow_mut().pop_front();
+            Box::new(Done(doc.expect("a run more than the test has answers for")))
+        }
+        fn which(&self, name: &str) -> Option<PathBuf> {
+            Some(Path::new("/bin").join(name))
+        }
+        fn now(&self) -> i64 {
+            0
+        }
+        fn run_base(&self) -> PathBuf {
+            PathBuf::from("/nowhere")
+        }
+        fn exists(&self, _: &Path) -> bool {
+            false
+        }
+        fn alive(&self, _: u32) -> bool {
+            false
+        }
+        fn proc_start(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn read(&self, _: &Path, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn read_tail(&self, _: &Path, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn room(&self, _: &Path) -> Option<(u64, u64)> {
+            None
+        }
+        fn ports(&self) -> Option<Vec<sys::Port>> {
+            None
+        }
+        fn reachable(&mut self, _: &str, _: u16, _: u64) -> bool {
+            false
+        }
+        fn shell(&mut self) {}
+        fn sleep_ms(&mut self, _: u64) {}
+        fn start_load(
+            &mut self,
+            _: sys::Cmd,
+            _: sys::How,
+            _: &Path,
+            _: &Path,
+        ) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
+            unreachable!("Disks starts no restore")
+        }
+        fn attach(
+            &mut self,
+            _: Option<u32>,
+            _: &Path,
+            _: &Path,
+            _: Option<&str>,
+        ) -> Result<Box<dyn sys::Running>, String> {
+            unreachable!("Disks starts no restore")
+        }
+    }
+
+    /// The user: the answers in turn, then Quit; and the menus, lists and
+    /// messages shown.
+    #[derive(Default)]
+    struct User {
+        answers: VecDeque<Answer<usize>>,
+        plain: bool,
+        menus: Vec<Menu>,
+        radios: Vec<Radio>,
+        messages: Vec<Message>,
+    }
+
+    impl User {
+        fn next(&mut self) -> Answer<usize> {
+            self.answers.pop_front().unwrap_or(Answer::Quit)
+        }
+    }
+
+    impl Ui for User {
+        fn menu(&mut self, d: &Menu) -> Answer<usize> {
+            self.menus.push(d.clone());
+            self.next()
+        }
+        fn radio(&mut self, d: &Radio) -> Answer<usize> {
+            self.radios.push(d.clone());
+            self.next()
+        }
+        fn message(&mut self, d: &Message) -> Answer<()> {
+            self.messages.push(d.clone());
+            self.next().map(|_| ())
+        }
+        /// Row 1 is Yes.
+        fn yes_no(&mut self, _: &Question) -> Answer<bool> {
+            self.next().map(|row| row == 1)
+        }
+        fn view(&mut self, _: &TextView) -> Answer<()> {
+            self.next().map(|_| ())
+        }
+        fn progress(&mut self, _: &Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
+            while tick() != Tick::Done {}
+            Answer::Ok(())
+        }
+        fn full_screen(&self) -> bool {
+            !self.plain
+        }
+        fn input(&mut self, _: &Input) -> Answer<String> {
+            unreachable!("Disks has no field")
+        }
+        fn password(&mut self, _: &Password) -> Answer<Secret> {
+            unreachable!("Disks has no field")
+        }
+        fn words(&mut self, _: &Words) -> Answer<Secret> {
+            unreachable!("Disks has no field")
+        }
+    }
+
+    struct Test {
+        app: App,
+        docs: Rc<RefCell<VecDeque<String>>>,
+        ran: Rc<RefCell<Vec<String>>>,
+        base: PathBuf,
+    }
+
+    impl Drop for Test {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.base);
+        }
+    }
+
+    impl Test {
+        /// A session that has its layout, with a bko-holt that takes every
+        /// `--fit`.  NAME: the test's own.
+        fn new(name: &str) -> Test {
+            // autorewritten
+            let id = std::process::id();
+            let base = std::env::temp_dir().join(format!("bko-disks-{name}-{id}"));
+            let (docs, ran) = (Rc::default(), Rc::default());
+            let holt = Holt {
+                docs: Rc::clone(&docs),
+                ran: Rc::clone(&ran),
+            };
+            let opts = Opts {
+                holt: None,
+                rustic: "rustic-bko".into(),
+                dry_run: false,
+            };
+            let wh = Where {
+                os: Os::Linux,
+                ssh: false,
+                serial: false,
+            };
+            let session = sys::Session::new(&base).unwrap();
+            let layout = session.bytes_file("layout.json", b"{}").unwrap();
+            let mut app = App::new(Box::new(holt), session, opts, wh);
+            app.layout = Some(layout);
+            app.version = some("1");
+            app.fit_per_disk = true;
+            app.fit_fill_lv = true;
+            Test {
+                app,
+                docs,
+                ran,
+                base,
+            }
+        }
+
+        /// Disks once: bko-holt's documents DOCS, the user's ANSWERS.
+        fn disks<const D: usize, const A: usize>(
+            &mut self,
+            docs: [String; D],
+            answers: [Answer<usize>; A],
+        ) -> (Go, User) {
+            // autorewritten
+            self.docs.borrow_mut().extend(docs);
+            let mut user = User {
+                answers: answers.into(),
+                ..User::default()
+            };
+            let go = self.app.disks(&mut user);
+            assert!(self.docs.borrow().is_empty(), "every document was read");
+            assert!(user.answers.is_empty(), "every answer was taken");
+            (go, user)
+        }
+
+        /// The last run's arguments after its layout.
+        fn last_args(&self) -> String {
+            let ran = self.ran.borrow();
+            let (_, args) = ran.last().unwrap().split_once("layout.json ").unwrap();
+            args.to_string()
+        }
+    }
+
+    /// sdb is chosen, found by its serial, or not chosen.
+    const BY_MAP: &str = r#"{"node":"sdb","matched_by":"map","same_identity":true}"#;
+    const BY_SERIAL: &str = r#"{"node":"sdb","matched_by":"serial","same_identity":true}"#;
+    const NOWHERE: &str = "null";
+
+    /// A plan for old disk sda, 500 GB, and this computer's sdb of GBYTES:
+    /// sda's TARGET, the verdict's other members SIZE, the PROBLEMS.
+    fn plan_of(target: &str, gbytes: u64, size: &str, problems: &str) -> String {
+        // autorewritten
+        let sha = "0".repeat(64);
+        let of = if target == NOWHERE { "null" } else { "\"sda\"" };
+        format!(
+            r#"{{"format":"bko-holt-plan","schema":1,"version":"1","plan_sha256":"{sha}",
+            "disks":[{{"source":{{"name":"sda","size_bytes":500000000000,"model":"Old","serial":"S1",
+                "mounts":["/"]}},"target":{target}}}],
+            "candidates":[{{"node":"sdb","size_bytes":{gbytes}000000000,"model":"New","serial":"C1",
+                "target_of":{of},"blank":true,"sizes":[{{"source":"sda","partition":"sda3","mount":"/",
+                "old_bytes":465000000000,"new_bytes":445000000000,{size}}}]}}],
+            "problems":[{problems}]}}"#
+        )
+    }
+
+    const SAME: &str = r#""verdict":"same""#;
+    const SMALLER: &str = r#""verdict":"smaller","fit_pct":5,"change_pct":4.3,"data_fits":true"#;
+    const REFUSED: &str = r#"{"code":"fit_refused","disk":"sda","text":"--fit sda=x: no room"}"#;
+    const STATUS: &str = r#"{"format":"bko-holt-status","schema":1,"version":"1"}"#;
+
+    /// sda was put on sdb, with FIT agreed, and nothing else was.
+    #[track_caller]
+    fn on_sdb(app: &App, fit: Option<(Fit, bool)>) {
+        let map = [("sda".into(), "sdb".into(), "/dev/sdb".into())];
+        assert_eq!(app.map, map);
+        let fit = fit.map(|(fit, decided)| ("sda".to_string(), fit, decided));
+        assert_eq!(app.fit, Vec::from_iter(fit));
+    }
+
+    /// How `plan_of`'s old disk is named.
+    const OLD: &str = "Old disk 1: Old, 500 GB, the system";
+
+    /// The overview of the plan DOC, left by Back.
+    fn shown(t: &mut Test, doc: &str, plain: bool) -> Menu {
+        t.docs.borrow_mut().push_back(doc.to_string());
+        let mut user = User {
+            answers: [Answer::Back].into(),
+            plain,
+            ..User::default()
+        };
+        assert_eq!(t.app.disks(&mut user), Go::Back, "to Snapshot");
+        user.menus.remove(0)
+    }
+
+    fn acts(buttons: &[Button]) -> Vec<Act> {
+        buttons.iter().map(|b| b.act).collect()
     }
 
     #[test]
-    fn contents_and_refusals_in_words() {
-        let mut d = Disk {
+    fn the_overview_says_where_an_old_disk_goes() {
+        // autorewritten
+        let mut t = Test::new("overview");
+        t.app.host = some("lovelace");
+        t.app.snap = some("a7");
+        t.app.snaps = vec![Snap {
+            id: "a7".into(),
+            time: 1_795_309_200,
+            offset: 3600,
+            hostname: "lovelace".into(),
+            tags: Vec::new(),
+            bytes: Some(61 * GB),
+            path: None,
+            original: None,
+        }];
+        t.app.layout_for = t.app.snap.clone();
+        let (full, date, bytes) = t.app.snap_when();
+        assert_eq!((date.as_str(), bytes), ("22 Nov 2026", Some(61 * GB)));
+        assert!(full.starts_with("22 Nov 2026 02:00"), "{full}");
+
+        let wwid = plan_of(&BY_SERIAL.replace("serial", "wwid"), 500, SAME, "");
+        let no_serial = plan_of(BY_SERIAL, 500, SAME, "").replace(r#""serial":"C1","#, "");
+        let unread = plan_of(BY_MAP, 500, SAME, "").replace("\"blank\":true", "\"unread\":\"io\"");
+        let new = "New, 500 GB, serial C1";
+        let may_fail = format!("{new}\n     {}", s::UNREAD);
+        // The disk it goes to, and whether that is by the user's choice; else
+        // it is the old disk itself.
+        for (doc, goes, by_you) in [
+            (plan_of(BY_MAP, 500, SAME, ""), new.to_string(), true),
+            (unread, may_fail, true),
+            (
+                plan_of(BY_SERIAL, 500, SAME, ""),
+                s::same_disk("its serial C1"),
+                false,
+            ),
+            (wwid, s::same_disk(s::BY_WWID), false),
+            (no_serial, s::same_disk(s::BY_IDENTITY), false),
+        ] {
+            let m = shown(&mut t, &doc, false);
+            let chosen = if by_you { s::CHOSEN_BY_YOU } else { "" };
+            let erased = format!("{:<49}{chosen:>17}", format!("     {}", s::WILL_BE_ERASED));
+            assert_eq!(
+                m.items[0].0.as_str(),
+                format!("{OLD}\n  -> {goes}\n{erased}")
+            );
+            let own = s::own_disk(1, "lovelace", s::ROLE_SYSTEM, "22 Nov 2026");
+            assert_eq!(m.after.as_str(), if by_you { "" } else { &own });
+            assert_eq!((m.start, m.focus_button), (0, Some(0)));
+            assert_eq!(acts(&m.buttons), [Act::Other(B_DONE), Act::Back]);
+
+            // Plain mode has the same in sentences.
+            let m = shown(&mut t, &doc, true);
+            let goes = goes.lines().next().unwrap();
+            let failing = if doc.contains("unread") {
+                "  It can't all be read, and may be failing.\n"
+            } else {
+                ""
+            };
+            let lost = if by_you {
+                s::PLAIN_ERASED.to_string()
+            } else {
+                s::plain_own("22 Nov 2026")
+            };
+            let goes = s::plain_goes(goes, by_you);
+            assert_eq!(
+                m.plain_text.unwrap().as_str(),
+                format!("lovelace had 1 disk.\n{OLD}.\n{failing}  {goes}\n  {lost}\n")
+            );
+            assert_eq!(m.plain_items, [o(&s::change_where(1))]);
+            let buttons = [Act::Other(B_DONE), Act::Back, Act::Shell];
+            assert_eq!(acts(&m.buttons), buttons);
+        }
+
+        // Found so, but not the disk it was.
+        let other = BY_SERIAL.replace("true", "false");
+        let m = shown(&mut t, &plan_of(&other, 500, SAME, ""), false);
+        let row = format!("{OLD}\n  -> {new}\n");
+        assert!(m.items[0].0.as_str().starts_with(&row));
+        assert_eq!(m.after.as_str(), "");
+    }
+
+    #[test]
+    fn the_overview_says_what_no_old_disk_goes_to() {
+        // autorewritten
+        let mut t = Test::new("not-used");
+        t.app.layout_note = some("The note.");
+        let boot = r#""candidates":[{"node":"sdc","size_bytes":32000000000,"model":"Boot",
+            "refused":{"code":"boot_disk","text":"x"}},"#;
+        let doc = plan_of(NOWHERE, 500, SAME, "").replace("\"candidates\":[", boot);
+        let m = shown(&mut t, &doc, false);
+        let nowhere = format!("{OLD}\n  -> {}", s::NO_TARGET);
+        assert_eq!(m.items[0].0.as_str(), nowhere);
+        assert_eq!((m.start, m.focus_button), (0, None));
+        let stick = s::REFUSED_STICK;
+        let unused = format!(
+            "Not used:     New, 500 GB, serial C1\n              {}",
+            s::BLANK
+        );
+        assert_eq!(
+            m.after.as_str(),
+            format!("The note.\nNot offered:  Boot, 32.0 GB: {stick}\n{unused}")
+        );
+
+        let m = shown(&mut t, &doc, true);
+        let nowhere = s::PLAIN_NO_TARGET;
+        let head = format!("this machine had 1 disk.\n{OLD}.\n  {nowhere}\nThe note.\n");
+        let blank = s::it(s::BLANK);
+        let unused = format!("Not used: New, 500 GB, serial C1.\n  {blank}.");
+        assert_eq!(
+            m.plain_text.unwrap().as_str(),
+            format!("{head}Not offered: Boot, 32.0 GB: {stick}.\n{unused}")
+        );
+
+        // The focus is on the first old disk with nowhere to go.
+        let placed = format!(r#""disks":[{{"source":{{"name":"vdb"}},"target":{BY_MAP}}},"#);
+        let m = shown(&mut t, &doc.replace("\"disks\":[", &placed), false);
+        assert_eq!((m.items.len(), m.start, m.focus_button), (2, 1, None));
+    }
+
+    #[test]
+    fn ok_on_the_overview_goes_on_only_with_a_plan_that_can_be() {
+        // autorewritten
+        let mut t = Test::new("done");
+        let (go, _) = t.disks([plan_of(NOWHERE, 500, SAME, "")], [Answer::Button(B_DONE)]);
+        assert_eq!((go, t.ran.borrow().len()), (Go::Stay, 1), "no other plan");
+        let notice = t.app.disks_notice.clone();
+        assert_eq!(notice, Some(s::missing_target(1)));
+
+        // Every mapping is named, and what is wrong with it said.
+        t.app.status = Some(plan::Status::default());
+        t.app.fit = vec![("sda".into(), Fit::Pct(5), true)];
+        let taken = r#"{"code":"held","text":"no"},{"code":"in_use","text":"sdb is in use"}"#;
+        let found = plan_of(BY_SERIAL, 500, SAME, "");
+        let bad = plan_of(BY_MAP, 500, SAME, taken);
+        let (go, user) = t.disks([found.clone(), bad], [Answer::Button(B_DONE)]);
+        assert_eq!(go, Go::Stay);
+        let said = user.menus[0].notice.as_ref().map(Clean::as_str);
+        assert_eq!(said, notice.as_deref(), "said once");
+        assert!(t.last_args().contains("--map sda=/dev/sdb"));
+        on_sdb(&t.app, Some((Fit::Pct(5), true)));
+        assert_eq!(t.app.disks_notice, Some(s::disk_problem("sdb is in use")));
+        assert!(t.app.status.is_some(), "not asked again yet");
+        assert_eq!(t.app.plan.as_ref().unwrap().problems.len(), 2);
+
+        // On, with what was accepted for the disks as they were.
+        t.app.accept_empty = vec!["/dev/sdb".into()];
+        t.app.resume = Some(true);
+        let good = plan_of(BY_MAP, 500, SAME, "");
+        // The passphrases' step asks the status once more: no answer is kept.
+        let docs = [found, good, STATUS.into(), STATUS.into()];
+        let (go, _) = t.disks(docs, [Answer::Button(B_DONE)]);
+        assert_eq!(go, Go::To(Step::Review));
+        assert_eq!(t.app.disks_notice, None);
+        assert_eq!(t.app.accept_empty, ["/dev/sdb"], "mapped so already");
+        assert_eq!(t.app.resume, None);
+        let ran = t.ran.borrow();
+        let is_status = |line: &&String| line.contains("--only status");
+        let status: Vec<&String> = ran.iter().filter(is_status).collect();
+        assert_eq!(status.len(), 2);
+        assert!(!status.iter().any(|line| line.contains("--erase")));
+    }
+
+    #[test]
+    fn a_disk_that_holds_none_of_the_backup_is_asked_about_once() {
+        // autorewritten
+        let mut t = Test::new("left-out");
+        let problem = r#"{"code":"disk_not_in_backup","text":"x","disks":["sda"]}"#;
+        let doc = || plan_of(NOWHERE, 500, SAME, problem);
+        let (go, user) = t.disks([doc()], [Answer::Ok(0), Answer::Back]);
+        assert_eq!((go, user.menus.len()), (Go::Back, 1), "No: the overview");
+        assert!(t.app.plan.is_some());
+        shown(&mut t, &doc(), false);
+        t.app.leave_out_asked.clear();
+        let (go, user) = t.disks([doc()], [Answer::Ok(1)]);
+        assert_eq!((go, user.menus.len()), (Go::Stay, 0), "Yes: planned again");
+        assert_eq!(t.app.leave_out, ["sda"]);
+
+        // Its row asks again: No takes it back in.
+        let (go, user) = t.disks([doc()], [Answer::Ok(0), Answer::Quit]);
+        assert_eq!((go, t.app.leave_out.len()), (Go::Quit, 1));
+        assert!(user.menus[0].items[0].0.as_str().ends_with(s::LEFT_OUT_ROW));
+        assert_eq!(user.menus[0].focus_button, Some(0), "nothing to choose");
+        let (go, _) = t.disks([doc()], [Answer::Ok(0), Answer::Ok(0)]);
+        assert_eq!(go, Go::Stay);
+        assert!(t.app.leave_out.is_empty());
+    }
+
+    #[test]
+    fn a_disks_list_says_what_it_has_and_what_it_cant() {
+        // autorewritten
+        let mut t = Test::new("list");
+        let others = r#""candidates":[
+            {"node":"sdc","size_bytes":1,"model":"Boot","refused":{"code":"boot_disk","text":"x"}},
+            {"node":"sdd","size_bytes":1,"model":"Other","target_of":"vda"},"#;
+        let second = r#""target":null},{"source":{"name":"vda"},"target":null}"#;
+        let doc = plan_of(NOWHERE, 500, SAME, "")
+            .replace("\"target\":null}", second)
+            .replace("\"candidates\":[", others);
+        let (go, user) = t.disks([doc.clone()], [Answer::Ok(0), Answer::Back]);
+        assert_eq!(go, Go::Stay, "Back is the overview");
+        let used = format!("{:<15}Other, for old disk 2", s::ALREADY_USED);
+        let refused = format!("{:<15}Boot, 0.00 MB: {}", s::NOT_OFFERED, s::REFUSED_STICK);
+        let r = &user.radios[0];
+        assert_eq!(r.after.as_str(), format!("{used}\n{refused}"));
+        assert_eq!((r.items.len(), r.chosen), (1, Some(0)));
+        assert_eq!(
+            r.items[0].as_str(),
+            format!("{:<24} 500 GB  serial C1\n  {}", "New", s::BLANK)
+        );
+        assert_eq!(r.plain_items[0].as_str(), "New, 500 GB, serial C1");
+        assert!(r.text.as_str().contains("\n  serial S1\n\n"));
+
+        // A long serial has a row of its own, and none of it is cut.
+        let long = "0123456789".repeat(4);
+        let wide = doc.replace("\"C1\"", &format!("{long:?}"));
+        let (_, user) = t.disks([wide], [Answer::Ok(0), Answer::Quit]);
+        let row = user.radios[0].items[0].as_str().to_string();
+        assert_eq!(
+            row,
+            format!("{:<24} 500 GB\n  serial {long}\n  {}", "New", s::BLANK)
+        );
+
+        // Nothing to choose from: said, with the same lines.
+        let none = doc.replace("\"target_of\":null", "\"target_of\":\"sdx\"");
+        let (go, user) = t.disks([none], [Answer::Ok(0), Answer::Ok(0)]);
+        assert_eq!((go, user.radios.len()), (Go::Stay, 0));
+        let text = user.messages[0].text.as_str();
+        assert!(
+            text.contains(s::NO_CANDIDATES) && text.contains(&refused),
+            "{text}"
+        );
+
+        // The focus starts on the disk it goes to, then on the one picked.
+        // A refused one isn't taken, and says why.
+        let cant = r#""verdict":"cant_resize""#;
+        let small = r#""candidates":[{"node":"sde","size_bytes":1,"serial":"E1",
+            "sizes":[{"source":"sda","verdict":"cant_resize"}]},"#;
+        let two = plan_of(BY_MAP, 400, cant, "").replace("\"candidates\":[", small);
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Ok(1), Answer::Back];
+        let (_, user) = t.disks([two], answers);
+        let chosen: Vec<_> = user.radios.iter().map(|r| r.chosen).collect();
+        assert_eq!(chosen, [Some(1), Some(0), Some(1)]);
+        let r = &user.radios[0];
+        let (row, why) = &r.blocked[1];
+        assert_eq!((*row, r.blocked.len()), (1, 2));
+        assert!(why.as_str().starts_with(s::CANT_RESIZE_WHY));
+        let plain = format!("New, 400 GB, serial C1: {}", s::TOO_SMALL);
+        assert_eq!(r.plain_items[1].as_str(), plain);
+
+        // A row filled to its last cell isn't broken.
+        let room = usize::from(crate::widgets::list::ROW_W) - 4;
+        let serial = "7".repeat(room - 40);
+        let mount = "m".repeat(room - 2 - s::row_cant_resize("", None).len());
+        let full = plan_of(NOWHERE, 400, cant, "")
+            .replace("\"C1\"", &format!("{serial:?}"))
+            .replace("\"mount\":\"/\"", &format!("\"mount\":{mount:?}"));
+        let (_, user) = t.disks([full], [Answer::Ok(0), Answer::Quit]);
+        let rows: Vec<&str> = user.radios[0].items[0].as_str().lines().collect();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!((rows[0].len(), rows[2].len()), (room, room));
+
+        // The same size: taken as it is.
+        let (go, _) = t.disks([doc], [Answer::Ok(0), Answer::Ok(0)]);
+        assert_eq!(go, Go::Stay);
+        on_sdb(&t.app, None);
+    }
+
+    #[test]
+    fn a_disk_a_little_smaller_is_an_offer() {
+        // autorewritten
+        let mut t = Test::new("smaller");
+        let doc = || plan_of(NOWHERE, 480, SMALLER, "");
+        // Raw output comes back to the offer; Another disk to the list.
+        let answers = [
+            Answer::Ok(0),
+            Answer::Ok(0),
+            Answer::Button(B_RAW),
+            Answer::Back,
+            Answer::Button(B_ANOTHER),
+            Answer::Back,
+        ];
+        let (go, user) = t.disks([doc(), doc()], answers);
+        assert_eq!((go, user.radios.len()), (Go::Stay, 2));
+        assert_eq!(user.radios[1].chosen, Some(0));
+        assert!(t.app.map.is_empty());
+        assert!(t.last_args().contains("--map sda=/dev/sdb"));
+        assert!(t.last_args().contains("--fit sda=5"));
+        let (msg, again) = (&user.messages[0], &user.messages[1]);
+        assert_eq!(msg.text, again.text);
+        let (shrink, another) = (Act::Other(B_SHRINK), Act::Other(B_ANOTHER));
+        assert_eq!(acts(&msg.buttons), [shrink, another, Act::Other(B_RAW)]);
+        assert_eq!(msg.focus, 1, "a fix is never the default");
+        let was = s::was_is(1, "Old", "500 GB", "New", "480 GB", "20.0 GB", true);
+        let sizes = s::shrink_text(true, "/", "465 GB", "445 GB", "4.3", None, true);
+        let text = format!("{was}\n\n{sizes}\n\n{}", s::OR_ANOTHER);
+        assert_eq!(msg.text.as_str(), text);
+
+        // Only free space is lost; another disk's problem isn't this one's.
+        let slack = SMALLER.replace("smaller", "smaller_slack");
+        let slack = |problems: &str| plan_of(NOWHERE, 480, &slack, problems);
+        let other = REFUSED.replace("\"sda\"", "\"vdb\"");
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Button(B_SHRINK)];
+        let (_, user) = t.disks([slack(""), slack(&other)], answers);
+        assert!(user.messages[0].text.as_str().contains(s::SLACK_TEXT));
+        on_sdb(&t.app, Some((Fit::Pct(5), false)));
+
+        // Quit from Raw output is Quit.
+        let raw = Answer::Button(B_RAW);
+        let answers = [Answer::Ok(0), Answer::Ok(0), raw, Answer::Quit];
+        let (go, user) = t.disks([doc(), doc()], answers);
+        assert_eq!((go, user.messages.len()), (Go::Quit, 1));
+
+        // Refused by the second plan: nothing to take.
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Quit];
+        let refused = plan_of(NOWHERE, 480, SMALLER, REFUSED);
+        let (go, user) = t.disks([doc(), refused], answers);
+        assert_eq!(go, Go::Quit);
+        let msg = &user.messages[0];
+        assert_eq!(
+            (acts(&msg.buttons), msg.focus),
+            (vec![another, Act::Other(B_RAW)], 0)
+        );
+        let why = s::fit_refused("--fit sda=x: no room");
+        assert_eq!(msg.text.as_str(), format!("{was}\n\n{why}"));
+    }
+
+    #[test]
+    fn a_disk_a_little_bigger_grows_or_keeps_its_sizes() {
+        // autorewritten
+        let mut t = Test::new("bigger");
+        let bigger = r#""verdict":"bigger","fit_pct":4,"change_pct":4.3"#;
+        let stays = format!(r#"{bigger},"grow":{{"possible":true,"mount_stays":"it is LVM"}}"#);
+        for (size, part, last) in [
+            (bigger, "/", "way.".to_string()),
+            (
+                &stays,
+                "sda3",
+                format!("way.\n{}", s::stays(Some("/"), "it is LVM")),
+            ),
+        ] {
+            let doc = || plan_of(NOWHERE, 520, size, "");
+            let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Button(B_SHRINK)];
+            let (_, user) = t.disks([doc(), doc()], answers);
+            let msg = &user.messages[0];
+            let text = msg.text.as_str();
+            let grow = s::grow_text(part == "/", part, "465 GB", "445 GB", "4.3", "20.0 GB");
+            assert!(text.contains(&grow) && text.ends_with(&last), "{text}");
+            let (grow, keep) = (Act::Other(B_SHRINK), Act::Other(B_KEEP));
+            assert_eq!(acts(&msg.buttons), [grow, keep, Act::Other(B_RAW)]);
+            assert_eq!((msg.focus, msg.buttons[0].label.as_str()), (1, s::BTN_GROW));
+            on_sdb(&t.app, Some((Fit::Pct(4), false)));
+
+            let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Button(B_KEEP)];
+            t.disks([doc(), doc()], answers);
+            on_sdb(&t.app, None);
+        }
+    }
+
+    #[test]
+    fn no_layout_or_no_plan_is_a_problem_screen() {
+        // autorewritten
+        let mut t = Test::new("problem");
+        let (go, user) = t.disks(["nonsense".into()], [Answer::Back]);
+        assert_eq!(go, Go::Back);
+        let text = user.messages[0].text.as_str();
+        assert!(text.contains(s::PLAN_FAILED_WHY), "{text}");
+
+        // The second plan's: Try again is the list, Back the overview.
+        let doc = || plan_of(NOWHERE, 480, SMALLER, "");
+        let failed = || [doc(), "nonsense".into()];
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Back];
+        let (go, user) = t.disks(failed(), answers);
+        assert_eq!((go, user.radios.len()), (Go::Stay, 1));
+        let again = Answer::Button(crate::app::B_TRY);
+        let answers = [Answer::Ok(0), Answer::Ok(0), again, Answer::Back];
+        let (go, user) = t.disks(failed(), answers);
+        assert_eq!((go, user.radios.len()), (Go::Stay, 2));
+
+        t.app.layout = None;
+        let (go, user) = t.disks([], [Answer::Back]);
+        assert_eq!(go, Go::Back);
+        let text = user.messages[0].text.as_str();
+        assert!(text.contains(s::NO_LAYOUT_WHY) && text.contains(s::NO_LAYOUT_TODO));
+    }
+
+    #[test]
+    fn a_disk_much_smaller_is_the_users_decision() {
+        // autorewritten
+        let mut t = Test::new("much-smaller");
+        let past = SMALLER.replace("4.3", "40.0");
+        let doc = || plan_of(NOWHERE, 300, &past, "");
+        let list = || [Answer::Ok(0), Answer::Ok(0)];
+        let [a, b] = list();
+        let (_, user) = t.disks([doc(), doc()], [a, b, Answer::Ok(1), Answer::Back]);
+        assert!(t.app.map.is_empty(), "the other row is Choose another disk");
+        let r = &user.radios[1];
+        assert_eq!((r.chosen, r.none.as_str()), (None, s::CHOOSE_ONE_FIRST));
+        assert_eq!(
+            r.items,
+            [
+                o("Shrink / to 445 GB and restore onto New"),
+                o(s::CHOOSE_ANOTHER)
+            ]
+        );
+        assert_eq!(r.items, r.plain_items);
+        assert!(r.text.as_str().ends_with(s::DECIDE_WHY));
+        let [a, b] = list();
+        t.disks([doc(), doc()], [a, b, Answer::Ok(0)]);
+        on_sdb(&t.app, Some((Fit::Pct(5), true)));
+
+        // Refused, or past what an older bko-holt's --fit took: only
+        // another disk, and no second plan for the latter.
+        t.app.map.clear();
+        let refused = plan_of(NOWHERE, 300, &past, REFUSED);
+        let why = s::fit_refused("--fit sda=x: no room");
+        let beyond = plan_of(NOWHERE, 300, &past.replace("smaller", "beyond_limit"), "");
+        for (docs, why) in [
+            (vec![doc(), refused], why.as_str()),
+            (vec![beyond], s::BEYOND_LIMIT),
+        ] {
+            t.docs.borrow_mut().extend(docs);
+            let [a, b] = list();
+            let (_, user) = t.disks([], [a, b, Answer::Ok(0), Answer::Back]);
+            let r = &user.radios[1];
+            assert_eq!(r.items, [o(s::CHOOSE_ANOTHER)]);
+            assert!(r.text.as_str().ends_with(why), "{}", r.text.as_str());
+            assert!(t.app.map.is_empty());
+        }
+    }
+
+    /// Much bigger, the partition LVM's, and its LV can grow with it.
+    const LVM: &str = r#""verdict":"bigger","change_pct":400.0,"grow":{"possible":true,
+        "to_bytes":2400000000000,"mount_stays":"it is LVM","lv":{"possible":true,"name":"vg/root",
+        "mount":"/","old_bytes":448000000000,"to_bytes":2300000000000}}"#;
+
+    #[test]
+    fn a_disk_much_bigger_keeps_the_old_sizes_or_grows() {
+        // autorewritten
+        let mut t = Test::new("much-bigger");
+        let doc = || plan_of(NOWHERE, 2500, LVM, "");
+        let refused = || plan_of(NOWHERE, 2500, LVM, REFUSED);
+        let keep = o("Keep the old sizes, and leave 2.00 TB free");
+        let grow = o("Grow sda3 to 2.40 TB, to fill the disk");
+        let grow_lv = o(&s::grow_lv_row("sda3", "/", "vg/root", "2.30 TB", false));
+
+        // Keeping, chosen at first, needs no second plan.
+        let (_, user) = t.disks([doc()], [Answer::Ok(0), Answer::Ok(0), Answer::Ok(0)]);
+        let r = &user.radios[1];
+        assert_eq!(r.chosen, Some(0));
+        assert!(r.empty_takes);
+        assert_eq!(r.items, [keep.clone(), grow.clone(), grow_lv]);
+        on_sdb(&t.app, None);
+
+        for (row, fit, arg) in [(1, Fit::Fill, "sda=fill"), (2, Fit::FillLv, "sda=fill-lv")] {
+            let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Ok(row)];
+            t.disks([doc(), doc()], answers);
+            let args = t.last_args();
+            assert!(args.split(' ').any(|a| a == arg), "{args}");
+            on_sdb(&t.app, Some((fit, true)));
+        }
+
+        // The LV refused: its row goes, the text says why, and the list
+        // names the partition again.  Then Grow refused too.
+        let answers = [
+            Answer::Ok(0),
+            Answer::Ok(0),
+            Answer::Ok(2),
+            Answer::Ok(1),
+            Answer::Back,
+            Answer::Back,
+        ];
+        let (_, user) = t.disks([doc(), refused(), refused()], answers);
+        let [list, _, no_lv, no_grow, list_again] = user.radios.as_slice() else {
+            panic!("{} lists", user.radios.len());
+        };
+        assert_eq!(no_lv.items, [keep.clone(), grow]);
+        let why = s::stays(Some("/"), "no room");
+        assert!(
+            no_lv.text.as_str().ends_with(&why),
+            "{}",
+            no_lv.text.as_str()
+        );
+        assert_eq!(no_grow.items, [keep]);
+        let text = no_grow.text.as_str();
+        assert!(text.ends_with(": --fit sda=x: no room"), "{text}");
+        assert!(list.items[0].as_str().contains("or / grows"));
+        assert!(list_again.items[0].as_str().contains("or sda3 grows"));
+        assert_eq!(t.app.lv_refused, [("sda".into(), "sdb".into())]);
+    }
+
+    #[test]
+    fn why_a_much_bigger_disk_isnt_filled() {
+        // autorewritten
+        let mut t = Test::new("not-filled");
+        let grow_sda3 = "Grow sda3 to 2.40 TB, to fill the disk";
+        let no_lv = LVM.replace(
+            r#""lv":{"possible":true,"#,
+            r#""lv":{"possible":false,"why":"--fit sda=fill-lv: it is thin","#,
+        );
+        let elsewhere = no_lv.replace(r#""mount":"/""#, r#""mount":"/srv""#);
+        for (size, row, end) in [
+            // An LV that can't: why, about its own mount.
+            (no_lv, grow_sda3, s::stays(Some("/"), "it is thin")),
+            (elsewhere, grow_sda3, s::stays(Some("/srv"), "it is thin")),
+            // What is mounted grows by itself: the LV's row isn't needed.
+            (
+                LVM.replace(r#""mount_stays":"it is LVM","#, ""),
+                "Grow / to 2.40 TB, to fill the disk",
+                "either way.".into(),
+            ),
+            (
+                LVM.replace(
+                    r#""lv":{"possible":true"#,
+                    r#""unused_bytes":5000000,"lv":{"possible":false"#,
+                ),
+                "Grow sda3 to 2.40 TB, as far as it reaches",
+                s::stays(Some("/"), "it is LVM"),
+            ),
+        ] {
+            let doc = plan_of(NOWHERE, 2500, &size, "");
+            let (_, user) = t.disks([doc], [Answer::Ok(0), Answer::Ok(0), Answer::Quit]);
+            let r = &user.radios[1];
+            assert_eq!(r.items[1..], [o(row)]);
+            let text = r.text.as_str();
+            assert!(text.ends_with(&end), "{text}");
+            assert_eq!(
+                text.contains("leaving 5.00 MB unused"),
+                row.contains("reaches")
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_lv_text_loses_its_last_sentences() {
+        // autorewritten
+        let mut t = Test::new("long");
+        let model = "New 1234567 1234567 1234567 1234567";
+        let head = s::was_is(1, "Old", "500 GB", model, "2.50 TB", "2.00 TB", false);
+        // Longer and longer names of the LV, so that each length is shown.
+        let mut dropped = Vec::new();
+        for n in 1..=7 {
+            let lv = format!("vg/{}", "root-lv-".repeat(n));
+            let x = s::GrowLvText {
+                part: "sda3",
+                mount: "/",
+                lv: &lv,
+                luks: true,
+            };
+            let body = |drop| {
+                let (part, lv) = (("465 GB", "2.40 TB"), ("448 GB", "2.30 TB"));
+                let unused = Some("80.0 GB");
+                let text = s::much_bigger_lv_text_short("2.00 TB", &x, part, lv, unused, drop);
+                format!("{head}\n\n{text}")
+            };
+            let drop = (0..2).find(|d| lv_body_fits(&body(*d))).unwrap_or(2);
+            let doc = plan_of(NOWHERE, 2500, LVM, "")
+                .replace("\"New\"", &format!("{model:?}"))
+                .replace("\"vg/root\"", &format!("{lv:?},\"luks\":true"))
+                .replace("\"lv\":{", "\"unused_bytes\":80000000000,\"lv\":{");
+            let (_, user) = t.disks([doc], [Answer::Ok(0), Answer::Ok(0), Answer::Quit]);
+            assert_eq!(user.radios[1].text.as_str(), body(drop));
+            dropped.push(drop);
+        }
+        for drop in 0..=2 {
+            assert!(dropped.contains(&drop), "{drop}: {dropped:?}");
+        }
+    }
+
+    /// The second plan asks for this fit in place of the old one: an option
+    /// given twice is refused.
+    #[test]
+    fn the_second_plan_names_a_disk_once() {
+        // autorewritten
+        let mut t = Test::new("once");
+        t.app.map = vec![("sda".into(), "sdb".into(), "/dev/sdb".into())];
+        t.app.fit = vec![("sda".into(), Fit::Pct(3), true)];
+        let doc = || plan_of(NOWHERE, 480, SMALLER, "");
+        let answers = [Answer::Ok(0), Answer::Ok(0), Answer::Quit];
+        t.disks([doc(), doc()], answers);
+        let args = t.last_args();
+        for once in ["--map sda=/dev/sdb", "--erase /dev/sdb", "--fit sda=5"] {
+            let option = once.split_once(' ').unwrap().0;
+            let count = args.split(' ').filter(|a| *a == option).count();
+            assert!(count == 1 && args.contains(once), "{option}: {args}");
+        }
+    }
+
+    #[test]
+    fn a_stick_without_fit_changes_no_size() {
+        // autorewritten
+        let mut t = Test::new("no-fit");
+        t.app.fit_per_disk = false;
+        t.app.fit_fill_lv = false;
+        let smaller = plan_of(NOWHERE, 480, SMALLER, "");
+        let (_, user) = t.disks([smaller], [Answer::Ok(0), Answer::Ok(0), Answer::Back]);
+        assert_eq!(user.radios[0].blocked, [(0, o(s::NO_FIT_SMALLER))]);
+        assert!(t.app.map.is_empty(), "not taken, whatever the list says");
+
+        let little = LVM.replace("400.0", "4.0,\"fit_pct\":4");
+        for (size, title) in [
+            (LVM, s::MUCH_BIGGER_TITLE),
+            (&little, s::LITTLE_BIGGER_TITLE),
+        ] {
+            let doc = plan_of(NOWHERE, 2500, size, "");
+            let (_, user) = t.disks([doc], [Answer::Ok(0), Answer::Ok(0), Answer::Ok(0)]);
+            let r = &user.radios[1];
+            assert_eq!((r.chrome.title.as_str(), r.items.len()), (title, 1));
+            assert!(r.text.as_str().ends_with(s::NO_FIT_ON_STICK));
+            on_sdb(&t.app, None);
+        }
+    }
+
+    // What the runs are given.
+
+    #[test]
+    fn a_new_choice_forgets_what_was_agreed_for_the_old_one() {
+        // autorewritten
+        let mut t = Test::new("map");
+        let app = &mut t.app;
+        let sdb = Disk {
             node: "sdb".into(),
-            blank: true,
+            path: "/dev/sdb".into(),
             ..Disk::default()
         };
-        assert_eq!(contents(&d), s::BLANK);
-        d.blank = false;
-        d.contents = vec![plan::Content {
-            dev: "sdb1".into(),
-            kind: Some("ext4".into()),
-            label: Some("photos".into()),
-            size_bytes: None,
-            used_bytes: Some(312_000_000_000),
-        }];
+        let accepted = ["vg/lv", "sda1", "/dev/sdb"].map(String::from);
+        app.map = vec![("sdx".into(), "sdb".into(), "/dev/sdb".into())];
+        app.reformat = vec![("/".into(), "xfs".into())];
+        app.accept_empty = accepted.clone().into();
+        app.accept_empty_boot = vec![("sda1".into(), None)];
+        app.map_to("sda", &sdb, None);
+        on_sdb(app, None);
+        assert_eq!(app.accept_empty, ["vg/lv"], "nor the boot area's");
+        assert!(app.accept_empty_boot.is_empty());
+        assert_eq!(app.reformat.len(), 1);
+
+        // The same disk again, now with a fit.
+        app.accept_empty = accepted.into();
+        app.accept_empty_boot = vec![("sda1".into(), None)];
+        app.map_to("sda", &sdb, Some((Fit::Fill, true)));
+        on_sdb(app, Some((Fit::Fill, true)));
+        assert_eq!(app.accept_empty, ["vg/lv", "sda1"]);
+        assert_eq!(app.accept_empty_boot.len(), 1);
+        assert!(app.reformat.is_empty(), "never with a fit");
+    }
+
+    #[test]
+    fn the_one_list_of_arguments() {
+        // autorewritten
+        let mut t = Test::new("load");
+        let app = &mut t.app;
+        let pair = |old: &str, node: &str| (old.into(), node.into(), format!("/dev/{node}"));
+        app.map = vec![pair("sda", "sdb"), pair("sdc", "sdd"), pair("sde", "sdb")];
+        app.leave_out = vec!["sdc".into()];
+        app.fit = vec![("sda".into(), Fit::Pct(5), true)];
+        app.snap = some("a7");
+        app.password = Some("/s/password".into());
+        app.location = crate::app::repo::place("/mnt/backup");
+        app.headers = Some(("/s/headers".into(), some("a7")));
+        let names = |names: &[&str]| names.iter().map(|n| String::from(*n)).collect();
+        app.keys = vec![
+            ("one".into(), names(&["root", "srv"]), "/s/k1".into()),
+            ("two".into(), names(&["srv", "home"]), "/s/k2".into()),
+        ];
+
+        let l = app.full_load(Stage::Plan, true).unwrap();
+        let map = [("sda", "/dev/sdb"), ("sde", "/dev/sdb")];
         assert_eq!(
-            contents(&d),
-            "has data: 1 partition, ext4 \"photos\", 312 GB used"
+            l.map,
+            map.map(|(old, arg)| (old.to_string(), arg.to_string()))
         );
-        // A read error: never "blank", and said of what was found too.
-        d.unread = Some("sdb1 can't be read at byte 0 (Input/output error (os error 5))".into());
+        assert_eq!(l.erase, ["/dev/sdb", "/dev/sdb"]);
+        assert_eq!(l.leave_out_disk, ["sdc"]);
+        assert_eq!(l.fit, [("sda".to_string(), Fit::Pct(5))]);
+        assert_eq!(l.repo.as_deref(), Some("/mnt/backup"));
         assert_eq!(
-            contents(&d),
-            format!(
-                "has data: 1 partition, ext4 \"photos\", 312 GB used; {}",
-                s::UNREAD
-            )
+            (l.snapshot, l.password_file),
+            (some("a7"), Some("/s/password".into()))
         );
-        d.contents.clear();
-        assert_eq!(contents(&d), s::UNREAD);
+        assert_eq!(l.luks_header_dir, Some("/s/headers".into()));
+        let keys = [("root", "/s/k1"), ("srv", "/s/k1"), ("home", "/s/k2")];
         assert_eq!(
-            s::it(&contents(&d)),
-            "It can't all be read, and may be failing"
+            l.key_files,
+            keys.map(|(name, file)| (name.to_string(), file.into()))
         );
-        assert_eq!(refusal("boot_disk", "x"), s::REFUSED_STICK);
-        assert_eq!(
-            refusal("frobbed", "sdq is frobbed\u{1b}[2J"),
-            "sdq is frobbed?[2J",
-            "an unknown code: bko-holt's text, cleaned"
+        assert!(l.only_disk.is_empty(), "every disk is a candidate");
+        assert!(
+            app.full_load(Stage::Status, false)
+                .unwrap()
+                .erase
+                .is_empty()
         );
+        let review = app.review_load(Stage::Plan, true).unwrap();
+        assert_eq!(review.only_disk, ["/dev/sdb", "/dev/sdd"], "each once");
+
+        // The secrets wiped, and another backup chosen.
+        app.secrets_wiped = true;
+        app.snap = some("b8");
+        let l = app.full_load(Stage::Plan, true).unwrap();
+        assert_eq!((l.repo, l.snapshot, l.password_file), (None, None, None));
+        assert_eq!(l.luks_header_dir, None);
+        assert_eq!(l.key_files.len(), 3);
+        app.layout = None;
+        assert!(app.full_load(Stage::Plan, true).is_none());
+    }
+
+    #[test]
+    fn a_machine_without_a_name_or_a_backup() {
+        let mut t = Test::new("names");
+        assert_eq!(t.app.host_name(), "this machine");
+        t.app.host = some("ada\u{1b}");
+        assert_eq!(t.app.host_name(), "ada?");
+        assert_eq!(t.app.snap_when(), (String::new(), String::new(), None));
     }
 }

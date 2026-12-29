@@ -195,28 +195,32 @@ pub(super) fn is_on(work: &Work<'_>, spec: &str, name: &str) -> bool {
     resolve(work, spec, None).is_some_and(|(n, _)| n == name)
 }
 
-/// Whether SPEC of a line of fstab names a disk's file system, not a network
+/// Whether the line L of fstab names a disk's file system, not a network
 /// share, a file or the kernel's own.
 fn on_disk(l: &FstabLine) -> bool {
-    const NOT: [&str; 7] = ["sr", "cdrom", "dvd", "fd", "loop", "zram", "shm"];
+    // autorewritten
+    const TAGS: [&str; 4] = ["UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
+    const NO_DISKS: [&str; 7] = ["sr", "cdrom", "dvd", "fd", "loop", "zram", "shm"];
     // `/dev/shm/x`; all others with one more `/` are volumes, whatever their
     // group's name begins with: `/dev/srv/home`.
-    const DIRS: [&str; 2] = ["fd", "shm"];
-    let tags = ["UUID=", "LABEL=", "PARTUUID=", "PARTLABEL="];
-    if tags.iter().any(|t| l.spec.starts_with(t)) {
+    const NO_GROUPS: [&str; 2] = ["fd", "shm"];
+    if TAGS.iter().any(|t| l.spec.starts_with(t)) {
         return true;
     }
     // A bind mount can be of any path.
     if option(l, "bind") || option(l, "rbind") {
         return false;
     }
-    let name = l.spec.strip_prefix("/dev/");
-    name.is_some_and(|n| match n.split_once('/') {
-        Some((dir, _)) => !DIRS.contains(&dir),
-        None => !NOT.iter().any(|x| n.starts_with(x)),
-    })
+    let Some(name) = l.spec.strip_prefix("/dev/") else {
+        return false;
+    };
+    match name.split_once('/') {
+        Some((dir, _)) => !NO_GROUPS.contains(&dir),
+        None => !NO_DISKS.iter().any(|n| name.starts_with(n)),
+    }
 }
 
+/// Whether L has the option NAME, one without a value.
 fn option(l: &FstabLine, name: &str) -> bool {
     l.options.split(',').any(|o| o == name)
 }
@@ -234,121 +238,118 @@ fn is_swap(l: &FstabLine) -> bool {
 ///
 /// `reference`: something the system can't do without names a device that
 /// isn't in the layout.  `records_disagree` where fstab and the mountlist do.
+/// `esp`: an EFI system partition isn't in fstab.
 pub(super) fn plan(work: &mut Work<'_>) -> Result<Refs, Refusal> {
+    // autorewritten
+    // First, as all that follows looks devices up by these names too.
     partition_names(work)?;
     let mut open = Named::default();
-    let mut refs = Refs {
-        fstab: fstab(work, &mut open)?,
-        ..Refs::default()
-    };
-    root_words(work, &refs.fstab, &mut open)?;
+    let fstab = fstab(work, &mut open)?;
+    root_words(work, &fstab, &mut open)?;
     other_words(work);
     open.say(work);
-    unmounted(work, &refs.fstab);
-    covered(work, &refs.fstab);
-    unused(work, &refs.fstab);
-    refs.mounts = mounts(work);
-    refs.swaps = work
-        .facts
-        .swaps
-        .here()
-        .into_iter()
-        .flatten()
-        .map(|s| {
-            let o = Obj::new().set("file", s.path.as_str());
-            o.set("type", s.kind.as_str()).build()
-        })
-        .collect();
-    Ok(refs)
+    unmounted(work, &fstab);
+    covered(work, &fstab);
+    unused(work, &fstab);
+    let mounts = mounts(work);
+    let swaps = work.facts.swaps.here().into_iter().flatten();
+    let swaps = swaps.map(|s| {
+        let file = Obj::new().set("file", s.path.as_str());
+        file.set("type", s.kind.as_str()).build()
+    });
+    Ok(Refs {
+        fstab,
+        mounts,
+        swaps: swaps.collect(),
+    })
 }
 
 /// A PARTUUID or PARTLABEL isn't in any record together with its partition:
 /// the mount point says which one it is, and so the partition gets it back.
 fn partition_names(work: &mut Work<'_>) -> Result<(), Refusal> {
+    // autorewritten
     let facts = work.facts;
-    let mut all: Vec<(String, String, Option<String>)> = Vec::new();
     for l in facts.fstab.here().into_iter().flatten() {
-        let name = if is_swap(l) {
-            let rows = facts.mountlist.here().into_iter().flatten();
-            let mut swaps: Vec<_> = rows.filter(|r| r.mount == "swap").collect();
-            if swaps.len() > 1 {
-                // Mindi has the name's value where the UUID should be.
-                let value = tag(&l.spec, "PARTUUID").or_else(|| tag(&l.spec, "PARTLABEL"));
-                let own = |id: &String| value.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(id));
-                swaps.retain(|r| r.id.as_ref().is_some_and(own));
-            }
-            let only = <[_; 1]>::try_from(swaps).ok();
-            only.and_then(|[r]| work.device(&r.device))
-        } else {
-            work.at(&l.file).map(Into::into)
-        };
-        all.push(("/etc/fstab".into(), l.spec.clone(), name));
+        if let Some(name) = device_meant(work, l) {
+            name_partition(work, &name, "/etc/fstab", &l.spec)?;
+        }
     }
-    let root = work.at("/").map(ToString::to_string);
-    let roots = roots(facts).into_iter();
-    all.extend(roots.map(|(what, spec)| (what, spec, root.clone())));
-    for (what, spec, name) in all {
-        let (uuid, label) = (tag(&spec, "PARTUUID"), tag(&spec, "PARTLABEL"));
-        if uuid.is_none() && label.is_none() {
-            continue;
-        }
-        let Some((i, j)) = name.and_then(|n| work.part(&n)) else {
-            continue;
-        };
-        if !work.disks[i].gpt {
-            continue;
-        }
-        let path = format!("/storage/disks/{i}/partitions/{j}");
-        let old = &work.disks[i].parts[j];
-        let twice = |old: &str| {
-            let new = show(spec.as_bytes());
-            Refusal::new(
-                "reference",
-                format!(
-                    "{what} names {new}, but {} is {old} already",
-                    work.disks[i].parts[j].name
-                ),
-            )
-        };
-        if let Some(u) = uuid.and_then(|u| guid(&u)) {
-            match &old.uuid {
-                Some(o) if *o == u => {}
-                Some(o) => return Err(twice(&format!("PARTUUID={o}"))),
-                None => {
-                    let mut parts = work.disks.iter().flat_map(|d| &d.parts);
-                    if let Some(p) = parts.find(|p| p.uuid.as_ref() == Some(&u)) {
-                        return Err(Refusal::new(
-                            "reference",
-                            format!("{what} names PARTUUID={u}, which {} has already", p.name),
-                        ));
-                    }
-                    work.marks
-                        .value(format!("{path}/uuid"), Whence::File, &what);
-                    work.disks[i].parts[j].uuid = Some(u);
-                }
-            }
-        } else if let Some(l) = label {
-            // GPT has room for 36 characters of UTF-16.
-            if l.encode_utf16().count() > 36 {
-                return Err(twice(
-                    "the only partition it could be, and the name is too long",
-                ));
-            }
-            match &old.label {
-                Some(o) if *o == l => {}
-                Some(o) => return Err(twice(&format!("PARTLABEL={}", show(o.as_bytes())))),
-                None => {
-                    work.marks
-                        .value(format!("{path}/partlabel"), Whence::File, &what);
-                    work.disks[i].parts[j].label = Some(l);
-                }
-            }
+    if let Some(root) = work.at("/").map(ToString::to_string) {
+        for (what, spec) in roots(facts) {
+            name_partition(work, &root, &what, &spec)?;
         }
     }
     Ok(())
 }
 
-/// Names that a new disk may not have.
+/// The device that the line L of fstab must mean, whatever it calls it: the one at
+/// its mount point, or the only swap that it can be.
+fn device_meant(work: &Work<'_>, l: &FstabLine) -> Option<String> {
+    // autorewritten
+    if !is_swap(l) {
+        return work.at(&l.file).map(Into::into);
+    }
+    let rows = work.facts.mountlist.here().into_iter().flatten();
+    let mut swaps: Vec<&MountRow> = rows.filter(|r| r.mount == "swap").collect();
+    if swaps.len() > 1 {
+        // Mindi has the name's value where the UUID should be.
+        let value = tag(&l.spec, "PARTUUID").or_else(|| tag(&l.spec, "PARTLABEL"))?;
+        let own = |id: &String| id.eq_ignore_ascii_case(&value);
+        swaps.retain(|r| r.id.as_ref().is_some_and(own));
+    }
+    let [row] = swaps[..] else {
+        return None;
+    };
+    work.device(&row.device)
+}
+
+/// Gives the partition NAME the PARTUUID or PARTLABEL that WHAT has for it as SPEC.
+/// Only GPT has these: an MBR's PARTUUID is made of what is known.
+fn name_partition(work: &mut Work<'_>, name: &str, what: &str, spec: &str) -> Result<(), Refusal> {
+    // autorewritten
+    let place = work.part(name).filter(|(i, _)| work.disks[*i].gpt);
+    let Some((i, j)) = place else {
+        return Ok(());
+    };
+    let part = &work.disks[i].parts[j];
+    let path = format!("/storage/disks/{i}/partitions/{j}");
+    let refusal = |text: String| Err(Refusal::new("reference", format!("{what} names {text}")));
+    let already = |is: &str| {
+        let spec = show(spec.as_bytes());
+        refusal(format!("{spec}, but {} is {is} already", part.name))
+    };
+    if let Some(uuid) = tag(spec, "PARTUUID").and_then(|u| guid(&u)) {
+        if let Some(old) = &part.uuid {
+            if *old == uuid {
+                return Ok(());
+            }
+            return already(&format!("PARTUUID={old}"));
+        }
+        let mut parts = work.disks.iter().flat_map(|d| &d.parts);
+        if let Some(p) = parts.find(|p| p.uuid.as_ref() == Some(&uuid)) {
+            return refusal(format!("PARTUUID={uuid}, which {} has already", p.name));
+        }
+        work.marks.value(path + "/uuid", Whence::File, what);
+        work.disks[i].parts[j].uuid = Some(uuid);
+    } else if let Some(label) = tag(spec, "PARTLABEL") {
+        // GPT has room for 36 characters of UTF-16.
+        if label.encode_utf16().count() > 36 {
+            return already("the only partition it could be, and the name is too long");
+        }
+        if let Some(old) = &part.label {
+            if *old == label {
+                return Ok(());
+            }
+            return already(&format!("PARTLABEL={}", show(old.as_bytes())));
+        }
+        work.marks.value(path + "/partlabel", Whence::File, what);
+        work.disks[i].parts[j].label = Some(label);
+    }
+    Ok(())
+}
+
+/// Names that a new disk may not have, and what has them: one open point for all of
+/// a kind.
 #[derive(Debug, Default)]
 struct Named {
     kernel: BTreeSet<String>,
@@ -357,14 +358,16 @@ struct Named {
 
 impl Named {
     fn add(&mut self, how: How, text: String) {
-        match how {
-            How::Safe => {}
-            How::Kernel => drop(self.kernel.insert(text)),
-            How::Hardware => drop(self.hardware.insert(text)),
-        }
+        let all = match how {
+            How::Safe => return,
+            How::Kernel => &mut self.kernel,
+            How::Hardware => &mut self.hardware,
+        };
+        all.insert(text);
     }
 
     fn say(self, work: &mut Work<'_>) {
+        // autorewritten
         for (code, all, by) in [
             ("device_name", self.kernel, "the kernel's name"),
             ("hardware_name", self.hardware, "a name of the hardware"),
@@ -372,9 +375,8 @@ impl Named {
             if all.is_empty() {
                 continue;
             }
-            let list: Vec<String> = all.into_iter().collect();
             let words = Words {
-                what: list.join("; "),
+                what: Vec::from_iter(all).join("; "),
                 why: format!("that is {by}, and the new disk may have another"),
                 risk: "then the system doesn't find it.  Edit the line after the restore, \
                        before the first start"

@@ -13,20 +13,20 @@ use std::path::Path;
 /// "system": [...]}) from /sys/fs/btrfs/UUID/allocation, which is there
 /// only while the filesystem is mounted: None when it isn't.
 pub(crate) fn btrfs_allocation(sys: &Sys, uuid: &str) -> Option<Value> {
+    // autorewritten
     let sysfs = format!("/sys/fs/btrfs/{uuid}");
     if !sys.is_dir(&sysfs) {
         return None;
     }
-    let mut alloc = Obj::new();
+    let mut allocation = Obj::new();
     for kind in ["data", "metadata", "system"] {
-        let profiles: Vec<String> = sys
-            .list(&format!("{sysfs}/allocation/{kind}"))
-            .into_iter()
-            .filter(|p| sys.is_dir(&format!("{sysfs}/allocation/{kind}/{p}")))
-            .collect();
-        alloc.put(kind, profiles);
+        // Each profile in use is a directory there, beside files of numbers.
+        let dir = format!("{sysfs}/allocation/{kind}");
+        let mut profiles = sys.list(&dir);
+        profiles.retain(|name| sys.is_dir(&format!("{dir}/{name}")));
+        allocation.put(kind, profiles);
     }
-    Some(alloc.build())
+    Some(allocation.build())
 }
 
 /// A btrfs top level's record (storage.btrfs[].`top_level`), read at PATH,
@@ -37,30 +37,36 @@ pub(crate) fn btrfs_allocation(sys: &Sys, uuid: &str) -> Option<Value> {
 /// subvolumes under it not counted): load's doesn't-fit check.  `readonly`
 /// is null, and a warning, when it couldn't be read.
 pub(crate) fn top_level_json(sys: &Sys, path: &str, features: Option<&[String]>) -> Value {
+    // autorewritten
     // Subvolume 5 is never in `subvolume list -r`: its ro is asked.
     let (props, unread) = btrfs_properties(sys, path, None, true);
     let props = props.build();
-    let ro = ro_property(&props);
-    if ro.is_none() {
+    let readonly = ro_property(&props);
+    if readonly.is_none() {
         sys.warn(format!("btrfs at {path}: `btrfs property get` failed: whether its top level is read-only isn't recorded"));
     }
-    let zstd = features.is_some_and(|f| f.iter().any(|x| x == "compress_zstd"));
-    let uncompressed = zstd
-        .then(|| sys.run_slow("du", &["-sxb", path]).ok())
-        .flatten()
-        .and_then(|o| o.split_whitespace().next()?.parse::<u64>().ok());
-    if zstd && uncompressed.is_none() {
-        sys.warn(format!("btrfs at {path}: `du -sxb` failed: what its files take uncompressed isn't recorded, so bko-holt load can't check that they fit"));
+    let mut uncompressed = None;
+    if features.is_some_and(|all| all.iter().any(|f| f == "compress_zstd")) {
+        uncompressed = apparent_size(sys, path);
+        if uncompressed.is_none() {
+            sys.warn(format!("btrfs at {path}: `du -sxb` failed: what its files take uncompressed isn't recorded, so bko-holt load can't check that they fit"));
+        }
     }
-    let mut o = Obj::new()
-        .set("readonly", ro)
+    let mut top = Obj::new()
+        .set("readonly", readonly)
         .set("properties", props)
         .set("uncompressed_bytes", uncompressed);
     if unread {
         sys.warn(format!("btrfs at {path}: `btrfs property get` failed: its top level's compression property isn't recorded"));
-        o.put(COMPRESSION_UNREAD, true);
+        top.put(COMPRESSION_UNREAD, true);
     }
-    o.build()
+    top.build()
+}
+
+/// What the files at PATH, on its filesystem alone, add up to by their sizes.
+fn apparent_size(sys: &Sys, path: &str) -> Option<u64> {
+    let out = sys.run_slow("du", &["-sxb", path]).ok()?;
+    out.split_whitespace().next()?.parse().ok()
 }
 
 /// Set (true) on a subvolume or a top level whose compression property
@@ -69,17 +75,17 @@ pub(crate) const COMPRESSION_UNREAD: &str = "compression_unread";
 
 /// A subvolume's `ro` property, where it was read.
 fn ro_property(props: &Value) -> Option<bool> {
-    props.get("ro").and_then(Value::as_str).map(|r| r == "true")
+    props.get_str("ro").map(|ro| ro == "true")
 }
 
 /// The first few of NAMES, and how many more there are.
 pub(crate) fn some_of(names: &[String]) -> String {
     const SHOWN: usize = 5;
-    let first = names[..names.len().min(SHOWN)].join(", ");
-    match names.len().saturating_sub(SHOWN) {
-        0 => first,
-        n => format!("{first} and {n} more"),
+    if names.len() <= SHOWN {
+        return names.join(", ");
     }
+    let (first, more) = names.split_at(SHOWN);
+    format!("{} and {} more", first.join(", "), more.len())
 }
 
 /// The record (`top_level_json`) of the top level of the btrfs UUID on the
@@ -95,6 +101,7 @@ fn hidden_top_level(
     subvolumes: &Value,
     features: Option<&[String]>,
 ) -> Option<Value> {
+    // autorewritten
     let at = format!("{RUN_DIR}/btrfs-{uuid}");
     let words = RoMountWords {
         cant_make: format!(
@@ -107,16 +114,16 @@ fn hidden_top_level(
             "btrfs {uuid}: its top level is still mounted read-only at {at}; `umount {at}` when this dump is done"
         ),
     };
-    let paths = subvolumes.as_array().into_iter().flatten();
-    let paths = paths.filter_map(|s| s.get_str("path"));
-    let paths: Vec<&str> = paths.map(|p| p.trim_start_matches("<FS_TREE>/")).collect();
+    let subvolumes = subvolumes.as_array().map_or(&[][..], Vec::as_slice);
+    let paths: Vec<&str> = subvolumes
+        .iter()
+        .filter_map(|s| s.get_str("path"))
+        .map(|path| path.trim_start_matches("<FS_TREE>/"))
+        .collect();
     let opts = "ro,noexec,nodev,nosuid,subvolid=5";
     sys.with_ro_mount("btrfs", opts, &format!("/dev/{dev}"), &at, &words, |at| {
         let mut top = top_level_json(sys, at, features);
-        if let Value::Obj(o) = &mut top {
-            let own = has_own_files(sys, at, "", &paths);
-            o.push(("own_files".into(), Value::Bool(own)));
-        }
+        top.put("own_files", has_own_files(sys, at, "", &paths));
         top
     })
 }
@@ -125,12 +132,56 @@ fn hidden_top_level(
 /// level, mounted at AT, holds anything but SUBVOLUMES and the directories that
 /// lead to them.
 fn has_own_files(sys: &Sys, at: &str, dir: &str, subvolumes: &[&str]) -> bool {
+    // autorewritten
     sys.list(&format!("{at}/{dir}")).iter().any(|name| {
-        let (path, inside) = (format!("{dir}{name}"), format!("{dir}{name}/"));
-        let leads = || subvolumes.iter().any(|s| s.starts_with(&inside));
-        !subvolumes.contains(&path.as_str())
-            && (!leads() || has_own_files(sys, at, &inside, subvolumes))
+        let path = format!("{dir}{name}");
+        if subvolumes.contains(&path.as_str()) {
+            return false;
+        }
+        let inside = format!("{path}/");
+        let leads_to_one = subvolumes.iter().any(|s| s.starts_with(&inside));
+        !leads_to_one || has_own_files(sys, at, &inside, subvolumes)
     })
+}
+
+/// A subvolume's properties: `btrfs property get` for the subvolume (ro)
+/// and for its root directory's inode (compression).  RO is the subvolume's
+/// flag from `btrfs subvolume list -r` when that answered: the same flag
+/// `property get -t s` reads, without a run per subvolume (ext-audit 014).
+/// With them, whether the second couldn't be read: not where PATH isn't
+/// there (a subvolume deleted since the list), which is like one no mount
+/// reaches.  SLOW: with `run_slow`'s limit, for a
+/// query made once; one per subvolume would add up where btrfs hangs.
+fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>, slow: bool) -> (Obj, bool) {
+    // autorewritten
+    let get = |kind: &str| {
+        let args = ["property", "get", "-t", kind, path];
+        if slow {
+            sys.run_slow("btrfs", &args).ok()
+        } else {
+            sys.run("btrfs", &args)
+        }
+    };
+    let mut props = Obj::new();
+    let mut keep = |out: &str| {
+        for (name, value) in out.lines().filter_map(|l| l.trim().split_once('=')) {
+            props.put(name, value);
+        }
+    };
+    match ro {
+        Some(ro) => keep(if ro { "ro=true" } else { "ro=false" }),
+        None => keep(&get("s").unwrap_or_default()),
+    }
+    if let Some(out) = get("i") {
+        keep(&out);
+        return (props, false);
+    }
+    // (No answer within the time limit isn't "not there".)
+    let gone = sys.look_within(path, None, |p| {
+        p.symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    });
+    (props, gone != Some(true))
 }
 
 /// What dump read of a btrfs through a mount of its own: its fsid, the
@@ -878,47 +929,6 @@ fn shows(all: &[Mount], m: &Mount, path: &str) -> bool {
         m = n;
     }
     false
-}
-
-/// A subvolume's properties: `btrfs property get` for the subvolume (ro)
-/// and for its root directory's inode (compression).  RO is the subvolume's
-/// flag from `btrfs subvolume list -r` when that answered: the same flag
-/// `property get -t s` reads, without a run per subvolume (ext-audit 014).
-/// With them, whether the second couldn't be read: not where PATH isn't
-/// there (a subvolume deleted since the list), which is like one no mount
-/// reaches.  SLOW: with `run_slow`'s limit, for a
-/// query made once; one per subvolume would add up where btrfs hangs.
-fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>, slow: bool) -> (Obj, bool) {
-    let mut o = Obj::new();
-    let mut unread = false;
-    let kinds: &[&str] = match ro {
-        Some(r) => {
-            o.put("ro", if r { "true" } else { "false" });
-            &["i"]
-        }
-        None => &["s", "i"],
-    };
-    for &t in kinds {
-        let args = ["property", "get", "-t", t, path];
-        let out = if slow {
-            sys.run_slow("btrfs", &args).ok()
-        } else {
-            sys.run("btrfs", &args)
-        };
-        if let Some(out) = out {
-            for (k, v) in out.lines().filter_map(|l| l.trim().split_once('=')) {
-                o.put(k, v);
-            }
-        } else if t == "i" {
-            // (No answer within the time limit isn't "not there".)
-            let gone = sys.look_within(path, None, |p| {
-                p.symlink_metadata()
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            });
-            unread = gone != Some(true);
-        }
-    }
-    (o, unread)
 }
 
 /// `btrfs qgroup show -p -r -e --raw`: qgroupid, referenced, exclusive,

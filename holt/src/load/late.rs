@@ -555,7 +555,8 @@ pub fn no_space(err: &str) -> Option<&'static str> {
 /// and the targets (`status::restore_mark_text`).
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Missing {
-    /// Of how many.
+    /// Of how many, without the live system's, though `all` may have one of those; 0 also
+    /// where `read` can't tell.
     pub total: usize,
     /// The boot stage and close have ended since: `--through` runs the restore
     /// again for them.  Till then it goes on, so that the live system comes
@@ -576,6 +577,7 @@ pub enum State {
     NotInBackup,
 }
 
+/// Their words in JSON.
 const STATES: [(State, &str); 3] = [
     (State::Incomplete, "incomplete"),
     (State::Inexact, "inexact"),
@@ -599,25 +601,10 @@ pub struct Lacks {
 
 impl Missing {
     pub fn of(failed: &[Failed], total: usize) -> Self {
-        let kept = |f: &Failed| f.left.as_ref().and_then(|l| l.kept.clone());
-        let one = |f: &Failed| Lacks {
-            path: f.late.name.clone(),
-            state: match f.late.kind {
-                _ if f.is_absent => State::NotInBackup,
-                Kind::Opens | Kind::Makes | Kind::Other => State::Incomplete,
-                Kind::ReadOnly | Kind::Quota | Kind::Mounts | Kind::Id => State::Inexact,
-            },
-            at: f.late.at.clone(),
-            gone: f.gone(),
-            kept: kept(f),
-            kept_at: kept(f).and(f.late.kept_at.clone()),
-            text: f.text(),
-        };
-        let all = failed.iter().map(one).collect();
         Self {
             total,
             due: false,
-            all,
+            all: failed.iter().map(Lacks::of).collect(),
         }
     }
 
@@ -637,13 +624,9 @@ impl Missing {
 
     /// The names of those that failed, each once.
     pub fn names(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        for n in self.failed().filter_map(|x| x.path.as_deref()) {
-            if !out.contains(&n) {
-                out.push(n);
-            }
-        }
-        out
+        let mut seen = BTreeSet::new();
+        let all = self.failed().filter_map(|x| x.path.as_deref());
+        all.filter(|n| seen.insert(*n)).collect()
     }
 
     /// How many failed.
@@ -659,18 +642,19 @@ impl Missing {
 
     /// The same, and which; and which the backup hasn't got.
     pub fn text(&self) -> String {
-        let names = self.names().join(", ");
+        // autorewritten
         let mut out = Vec::new();
         if self.is_failure() {
+            let names = self.names().join(", ");
             let colon = if names.is_empty() { "" } else { ": " };
             out.push(format!("{}{colon}{names}", self.count()));
         }
         let absent: Vec<&str> = self.absent().filter_map(|x| x.path.as_deref()).collect();
         if !absent.is_empty() {
             let s = if absent.len() == 1 { "" } else { "s" };
+            let names = absent.join(", ");
             out.push(format!(
-                "the backup hasn't got the btrfs snapshot{s} {}",
-                absent.join(", ")
+                "the backup hasn't got the btrfs snapshot{s} {names}"
             ));
         }
         out.join("; ")
@@ -681,6 +665,7 @@ impl Missing {
         self.all.iter().map(Lacks::json).collect()
     }
 
+    /// The line for `RUN_DIR/snapshots.failed`.
     pub fn mark(&self) -> String {
         let doc = Obj::new()
             .set("total", self.total)
@@ -692,37 +677,55 @@ impl Missing {
     /// What `mark` wrote.  What can't be read is one that is missing, so that
     /// nothing takes the restore for whole.
     pub fn read(text: &str) -> Self {
-        let v = crate::json::parse(text).ok();
-        let list = v
-            .as_ref()
-            .and_then(|v| v.get("missing"))
-            .and_then(Value::as_array);
-        let all: Vec<_> = list.into_iter().flatten().map(Lacks::read).collect();
-        let Some(v) = v.filter(|_| !all.is_empty()) else {
-            return Self {
-                due: true,
-                all: vec![Lacks {
-                    text: "which ones can't be read any more".into(),
-                    ..Lacks::default()
-                }],
-                ..Self::default()
+        // autorewritten
+        let doc = crate::json::parse(text).unwrap_or(Value::Null);
+        let all = doc.get_arr("missing").into_iter().flatten();
+        let all: Vec<_> = all.map(Lacks::read).collect();
+        if all.is_empty() {
+            let unknown = Lacks {
+                text: "which ones can't be read any more".into(),
+                ..Lacks::default()
             };
-        };
-        let total = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+            return Self {
+                total: 0,
+                due: true,
+                all: vec![unknown],
+            };
+        }
+        let total = doc.get_u64("total").and_then(|n| n.try_into().ok());
         Self {
-            total: usize::try_from(total).unwrap_or(0),
-            due: v.get("due").and_then(Value::as_bool) != Some(false),
+            total: total.unwrap_or_default(),
+            due: doc.get_bool("due") != Some(false),
             all,
         }
     }
 }
 
 impl Lacks {
+    fn of(f: &Failed) -> Self {
+        // autorewritten
+        let kept = f.left.as_ref().and_then(|l| l.kept.clone());
+        Self {
+            path: f.late.name.clone(),
+            state: match f.late.kind {
+                _ if f.is_absent => State::NotInBackup,
+                Kind::Opens | Kind::Makes | Kind::Other => State::Incomplete,
+                Kind::ReadOnly | Kind::Quota | Kind::Mounts | Kind::Id => State::Inexact,
+            },
+            at: f.late.at.clone(),
+            gone: f.gone(),
+            kept_at: f.late.kept_at.clone().filter(|_| kept.is_some()),
+            kept,
+            text: f.text(),
+        }
+    }
+
     fn json(&self) -> Value {
+        // autorewritten
         let state = STATES.iter().find(|(s, _)| *s == self.state);
         Obj::new()
             .set("path", self.path.clone())
-            .set("state", state.map(|(_, w)| *w))
+            .set("state", state.map(|(_, word)| *word))
             .set("at", self.at.clone())
             .set("gone", self.gone.clone())
             .set("kept_as", self.kept.clone())
@@ -731,22 +734,20 @@ impl Lacks {
             .build()
     }
 
+    /// What `json` made; what isn't there or can't be read is as in the default.
     fn read(x: &Value) -> Self {
-        let s = |k: &str| x.get_str(k).map(str::to_string);
+        // autorewritten
+        let text = |key| x.get_str(key).map(String::from);
         let state = STATES.iter().find(|(_, w)| x.get_str("state") == Some(w));
-        let gone = x
-            .get("gone")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten();
+        let gone = x.get_arr("gone").into_iter().flatten();
         Self {
-            path: s("path"),
+            path: text("path"),
             state: state.map(|(s, _)| *s).unwrap_or_default(),
-            at: s("at"),
-            gone: gone.filter_map(Value::as_str).map(str::to_string).collect(),
-            kept: s("kept_as"),
-            kept_at: s("kept_at"),
-            text: s("text").unwrap_or_default(),
+            at: text("at"),
+            gone: gone.filter_map(Value::as_str).map(String::from).collect(),
+            kept: text("kept_as"),
+            kept_at: text("kept_at"),
+            text: text("text").unwrap_or_default(),
         }
     }
 }

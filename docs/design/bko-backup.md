@@ -790,7 +790,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      out); one whose key isn't loaded is refused unless setup left it
      out.  Said, not refused: one nothing mounts that is `mountpoint=legacy`,
      or that has files but no mount point (none, or `canmount=off`), and a
-     volume with no device (`volmode=none`, its key not loaded);
+     volume with no device (`volmode=none`, its key not loaded).  One that is
+     mounted but not in the tree (another mount hides it) is refused, unless
+     setup left it out, or it has neither files nor a mount point of its own;
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
      dump, a destroyed one too.  Said (by the dump): an old one with the

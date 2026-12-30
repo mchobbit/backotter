@@ -43,26 +43,35 @@ pub(crate) fn is_id(id: &str) -> bool {
 }
 
 /// Whether THERE, the copy marks' snapshot, is OPTS's: the same path, and
-/// the same ID or one the start of the other.
+/// the same ID or one the start of the other.  Unknown: the ID that a word
+/// among them stands for isn't known.
 pub(crate) fn same(there: &str, opts: &Options, sys: &Sys) -> Same {
-    let ((a, a_path), (b, b_path)) = (parts(there), parts(&opts.snapshot));
-    if a_path != b_path || !(is_id(a) || is_id(b) || a == b) {
+    // autorewritten
+    let (copied, copied_path) = parts(there);
+    let (given, given_path) = parts(&opts.snapshot);
+    if copied_path != given_path {
         return Same::No;
     }
-    if !is_id(a) {
-        return Same::Unknown("the archiver didn't say which it was as that copy began".into());
+    if !is_id(copied) {
+        // The ID that word has now says nothing of then.  Two words that
+        // differ count as two snapshots.
+        return if is_id(given) || given == copied {
+            Same::Unknown("the archiver didn't say which it was as that copy began".into())
+        } else {
+            Same::No
+        };
     }
     match id_now(opts, sys) {
-        Ok(b) if a.starts_with(&b) || b.starts_with(a) => Same::Yes,
+        Ok(now) if copied.starts_with(&now) || now.starts_with(copied) => Same::Yes,
         Ok(_) => Same::No,
         Err(why) => Same::Unknown(why),
     }
 }
 
-/// OPTS's snapshot by its ID, with the path given, or why it isn't known.
+/// OPTS's snapshot by its ID, with the path as given, or why it isn't known.
 pub(crate) fn named(opts: &Options, sys: &Sys) -> Result<String, String> {
-    let path = opts.snapshot.find(':').map_or("", |i| &opts.snapshot[i..]);
-    id_now(opts, sys).map(|id| id + path)
+    let (word, _) = parts(&opts.snapshot);
+    id_now(opts, sys).map(|id| id + &opts.snapshot[word.len()..])
 }
 
 /// The ID OPTS's snapshot has now: the one given, or the archiver's answer.

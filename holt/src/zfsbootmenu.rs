@@ -33,13 +33,16 @@
 //! The boot environments are those `crate::zfs_be::list` finds by
 //! `ZFSBootMenu`'s rule, each with the kernels and initramfs files in its
 //! own /boot, which `ZFSBootMenu` boots from: the booted one's from the
-//! running tree, an inactive one's through a private read-only mount under
-//! /run/bko-holt, unmounted at once (as `crate::boot::read_unmounted_esp`
-//! reads an ESP).  A BE whose key isn't loaded can't be read:
+//! running tree; those of one mounted somewhere else than at / from there
+//! (`mounted_boot`); an inactive one's through a private read-only mount
+//! under /run/bko-holt, unmounted at once (as
+//! `crate::boot::read_unmounted_esp` reads an ESP).  A BE whose key isn't
+//! loaded can't be read:
 //! `crate::zfs_be::backup_sources` already warns of it, and its entry says
 //! `read: false`.
 
 use crate::json::{Obj, Value};
+use crate::mounts::{self, Mount};
 use crate::sys::{RUN_DIR, RoMountWords, Sys, safe_name};
 use crate::zfs_be::{BootEnv, Rule};
 use std::fs::File;
@@ -478,6 +481,53 @@ fn inactive_boot(sys: &Sys, be: &BootEnv) -> Option<BootFiles> {
     })
 }
 
+/// Whether BE, a mounted one, is the booted one, by the mount table ALL: the
+/// dataset at /, or, where / is no dataset, the one that / is an overlay of
+/// (a live system).  Where ALL is empty (it can't be read), it is if it's
+/// the ONLY one mounted.  A table can lack just the / (in a chroot into a
+/// plain directory): then none is.
+fn is_booted(all: &[Mount], be: &BootEnv, only: bool) -> bool {
+    let mut datasets = all.iter().rev().filter(|m| m.fstype == "zfs");
+    if let Some(root) = datasets.find(|m| m.target == "/" && !m.source.contains('@')) {
+        return root.source == be.dataset;
+    }
+    let Some(root) = mounts::seen_at(all, "/") else {
+        return only && all.is_empty();
+    };
+    all.iter()
+        .any(|m| is_whole(m, &be.dataset) && root.views_in(&m.target))
+}
+
+/// Whether M is a mount of the dataset DS, not a bind of a directory in it.
+fn is_whole(m: &Mount, ds: &str) -> bool {
+    m.fstype == "zfs" && m.source == ds && m.root == "/"
+}
+
+/// A mounted BE's /boot listing: the running tree's for the booted one
+/// (`is_booted`), else what is where the mount table ALL has the BE, or its
+/// child for /boot.  Where ALL doesn't show that one (the child isn't
+/// mounted, another mount hides it, or only a directory of it is bound
+/// somewhere) the BE goes as an inactive one: the folder the child belongs
+/// over is empty, and /boot is another system's.
+fn mounted_boot(sys: &Sys, all: &[Mount], be: &BootEnv, only: bool) -> Option<BootFiles> {
+    if is_booted(all, be, only) {
+        return Some(boot_files(sys, "/boot"));
+    }
+    let child = be
+        .children
+        .iter()
+        .find(|c| c.mountpoint == "/boot" && c.path.is_some());
+    let (ds, boot) = child.map_or((&be.dataset, "/boot"), |c| (&c.dataset, ""));
+    let seen = all
+        .iter()
+        .rev()
+        .find(|m| is_whole(m, ds) && !mounts::hidden(all, m));
+    match seen {
+        Some(m) => Some(boot_files(sys, &format!("{}{boot}", m.target))),
+        None => inactive_boot(sys, be),
+    }
+}
+
 /// The user property KEY of the dataset DS, its own or inherited: its value
 /// and the dataset that sets it, the nearest of DS and its ancestors in the
 /// dump's tools.datasets (which has a property only where it is set).
@@ -505,7 +555,22 @@ pub(crate) fn json(sys: &Sys, images: &[Image], tools: &Value) -> Value {
     let mut pools: Vec<&str> = bes.iter().map(|be| be.pool.as_str()).collect();
     pools.dedup();
     let pools: Vec<Value> = pools.iter().map(|name| pool_json(tools, name)).collect();
-    let bes: Vec<Value> = bes.iter().map(|be| be_json(sys, tools, be)).collect();
+    let table = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    let all = mounts::parse_mountinfo(&table);
+    let only = bes.iter().filter(|be| be.mounted).count() == 1;
+    let bes: Vec<Value> = bes
+        .iter()
+        .map(|be| {
+            let files = if be.locked {
+                None
+            } else if be.inactive() {
+                inactive_boot(sys, be)
+            } else {
+                mounted_boot(sys, &all, be, only)
+            };
+            be_json(tools, be, files)
+        })
+        .collect();
     Obj::new()
         .set("images", images.iter().map(Image::json).collect::<Vec<_>>())
         .set("pools", pools)
@@ -525,16 +590,9 @@ fn pool_json(tools: &Value, name: &str) -> Value {
     Obj::new().set("name", name).set("bootfs", bootfs).build()
 }
 
-/// An entry of boot.zfsbootmenu's `bes`.
-fn be_json(sys: &Sys, tools: &Value, be: &BootEnv) -> Value {
+/// An entry of boot.zfsbootmenu's `bes`; FILES None: its /boot wasn't read.
+fn be_json(tools: &Value, be: &BootEnv, files: Option<BootFiles>) -> Value {
     // autorewritten
-    let files = if be.locked {
-        None
-    } else if be.inactive() {
-        inactive_boot(sys, be)
-    } else {
-        Some(boot_files(sys, "/boot"))
-    };
     let read = files.is_some();
     let BootFiles { kernels, initramfs } = files.unwrap_or_default();
     let (commandline, set_on) = user_prop(tools, &be.dataset, COMMANDLINE).unzip();
@@ -927,6 +985,9 @@ mod tests {
             t.file(&file.replace('@', AT), "");
         }
         t.symlink("/boot/linux", "linux-2");
+        t.file("/mnt/be/boot/vmlinuz-e", "");
+        let mounted = "1 0 0:1 / / rw - zfs z/ROOT/booted rw\n2 1 0:2 / /mnt/be rw - zfs z/ROOT/elsewhere rw\n";
+        t.file("/proc/self/mountinfo", mounted);
         let tools = r#"{"datasets": [
             {"name": "boot-pool/ROOT/25", "mountpoint": "legacy", "mounted": "yes"},
             {"name": "w/locked", "mountpoint": "/", "mounted": "yes", "keystatus": "unavailable"},
@@ -976,14 +1037,13 @@ ZFSBootMenu: z/ROOT/stuck/boot is still mounted read-only at @stuck; `umount @st
         assert_eq!(said.lines().count(), 3);
         let want = r#"{"images":[],"pools":[{"name":"w","bootfs":""},{"name":"x","bootfs":null},{"name":"y","bootfs":null},{"name":"z","bootfs":"z/ROOT/booted"}],"bes":["#;
         assert!(v.compact().starts_with(want));
-        // (A fault: `elsewhere` is given the booted one's files.)
         let want = r#"name dataset pool bootfs mounted origin commandline commandline_from locked read kernels initramfs
 ["locked","w/locked","w",false,true,null,null,null,true,false,[],[]]
 ["locked-child","x/a/locked-child","x",false,false,null,"far","x",true,false,[],[]]
 ["y","y","y",false,false,null,null,null,true,false,[],[]]
 ["booted","z/ROOT/booted","z",true,true,null,"near","z/ROOT",false,true,["kernel","linux","linux-2","vmlinux","vmlinuz-1"],["initramfs-1.img","initrd"]]
 ["child","z/ROOT/child","z",false,false,"z/ROOT/booted@s","near","z/ROOT",false,true,[],["initrd-c"]]
-["elsewhere","z/ROOT/elsewhere","z",false,true,null,"near","z/ROOT",false,true,["kernel","linux","linux-2","vmlinux","vmlinuz-1"],["initramfs-1.img","initrd"]]
+["elsewhere","z/ROOT/elsewhere","z",false,true,null,"near","z/ROOT",false,true,["vmlinuz-e"],[]]
 ["file","z/ROOT/file","z",false,false,null,"near","z/ROOT",false,false,[],[]]
 ["le-g_a.c+y","z/ROOT/le-g_a.c+y","z",false,false,null,"","z/ROOT/le-g_a.c+y",false,true,["linux-l"],[]]
 ["nomount","z/ROOT/nomount","z",false,false,null,"near","z/ROOT",false,false,[],[]]
@@ -993,6 +1053,7 @@ ZFSBootMenu: z/ROOT/stuck/boot is still mounted read-only at @stuck; `umount @st
         assert_eq!(table(v.arr_at(&["bes"])), want);
         // Not privileged: only the mounted ones', an empty /boot, no mount tried (and said to fail).
         let t = Tree::new("zbm-empty");
+        t.file("/proc/self/mountinfo", mounted);
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
         let v = json(&sys, &[], &tools).compact();
         assert_eq!(v.matches(r#""read":true,"kernels":[]"#).count(), 2);
@@ -1002,5 +1063,114 @@ ZFSBootMenu: z/ROOT/stuck/boot is still mounted read-only at @stuck; `umount @st
         assert!(root_is_be(&bes));
         bes.retain(|be| be.rule == Rule::TrueNas || !be.mounted);
         assert!(!root_is_be(&bes));
+    }
+
+    /// What is read of the BEs z/a and z/b, which `zfs list` calls mounted, by
+    /// the mount table: the kernels in their /boot, or why there are none.
+    #[test]
+    fn mounted_environments() {
+        const AT: &str = "/run/bko-holt/zbm-be-";
+        const A_AT_ROOT: &str = "1 0 0:1 / / - zfs z/a rw";
+        const B: &str = "2 1 0:2 / /mnt/b - zfs z/b rw";
+        const LIVE: &str = "1 0 0:9 / / - overlay o rw,lowerdir=/x:/run/a,upperdir=/run/up/u";
+        let t = Tree::new("zbm-mounted");
+        for file in [
+            "/boot",
+            "/mnt/b/boot",
+            "/mnt/b b/boot",
+            "/mnt/child",
+            "/run/a/boot",
+        ] {
+            t.file(
+                &format!("{file}/vmlinuz{}", file.replace(['/', ' '], "-")),
+                "",
+            );
+        }
+        t.file(&format!("{AT}b/vmlinuz-private"), "");
+        let private = format!("mount -t zfs -o ro,zfsutil,nodev,nosuid,noexec z/b/boot {AT}b");
+        let read = |mounts: &[&str], a: &str, child: &str| {
+            t.file(
+                "/proc/self/mountinfo",
+                mounts.join("\n").replace(" - ", " rw - "),
+            );
+            let runner = FakeRunner::default()
+                .with(&private, "")
+                .with(&format!("umount {AT}b"), "");
+            let tools = format!(
+                r#"{{"datasets": [{{"name": "z/a", "mountpoint": "/", "mounted": "{a}"}},
+                    {{"name": "z/b", "mountpoint": "/", "mounted": "yes"}}{child}]}}"#
+            );
+            let sys = Sys::new(t.root(), Box::new(runner), true);
+            let v = json(&sys, &[], &parse(&tools).unwrap());
+            let kernels = |be: &Value| match be.get("read").and_then(Value::as_bool) {
+                Some(true) => be.get("kernels").unwrap().compact(),
+                _ => "unread".to_string(),
+            };
+            let bes: Vec<String> = v.arr_at(&["bes"]).iter().map(kernels).collect();
+            bes.join(" ")
+        };
+        let both = |mounts: &[&str]| read(mounts, "yes", "");
+        let booted = r#"["vmlinuz-boot"]"#;
+        let there = r#"["vmlinuz-boot"] ["vmlinuz-mnt-b-boot"]"#;
+        assert_eq!(both(&[A_AT_ROOT, B]), there);
+        // (In the order of the table, the last at / is the one on top.)
+        assert_eq!(
+            both(&[
+                "1 0 0:3 / / - tmpfs t rw",
+                "3 1 0:1 / / - zfs z/a rw",
+                "2 3 0:2 / /mnt/b - zfs z/b rw"
+            ]),
+            there
+        );
+        // A path with a space; another place hidden by what is mounted over it.
+        let odd = r"4 1 0:2 / /mnt/b\040b - zfs z/b rw";
+        let hidden = [
+            "5 1 0:2 / /srv/b - zfs z/b rw",
+            "6 1 0:5 / /srv - tmpfs t rw",
+        ];
+        let odd = [A_AT_ROOT, odd, hidden[0], hidden[1]];
+        assert_eq!(both(&odd), r#"["vmlinuz-boot"] ["vmlinuz-mnt-b-b-boot"]"#);
+        // Only a directory of it, a snapshot of it, or nothing.
+        let unread = format!("{booted} unread");
+        for b in [
+            "2 1 0:2 /boot /mnt/b - zfs z/b rw",
+            "2 1 0:2 / /mnt/b - zfs z/b@s ro",
+            "",
+        ] {
+            assert_eq!(both(&[A_AT_ROOT, b]), unread, "{b}");
+        }
+        // / is an overlay of z/a, or it isn't a BE's at all.
+        assert_eq!(both(&[LIVE, "3 1 0:1 / /run/a - zfs z/a rw", B]), there);
+        let disk = "1 0 8:1 / / - ext4 /dev/sda1 rw";
+        let a = "3 1 0:1 / /run/a - zfs z/a rw";
+        assert_eq!(
+            both(&[disk, a, B]),
+            r#"["vmlinuz-run-a-boot"] ["vmlinuz-mnt-b-boot"]"#
+        );
+        // No table: the one that is mounted is the booted one; of two, none is known to be.
+        assert!(read(&[], "no", "").ends_with(booted));
+        assert_eq!(both(&[]), "unread unread");
+        // A table without / (in a chroot): it is read where it is, the only one or not.
+        let only_there = r#"unread ["vmlinuz-mnt-b-boot"]"#;
+        assert_eq!(read(&[B], "no", ""), only_there);
+        // Its child for /boot, mounted or not, and one that is only a container.
+        let child = r#", {"name": "z/b/boot", "mountpoint": "/boot"}"#;
+        let mounted = "7 2 0:7 / /mnt/child - zfs z/b/boot rw";
+        assert_eq!(
+            read(&[A_AT_ROOT, B, mounted], "yes", child),
+            format!(r#"{booted} ["vmlinuz-mnt-child"]"#)
+        );
+        assert_eq!(
+            read(&[A_AT_ROOT, B], "yes", child),
+            format!(r#"{booted} ["vmlinuz-private"]"#)
+        );
+        let none = child.replace('}', r#", "canmount": "off"}"#);
+        assert_eq!(read(&[A_AT_ROOT, B], "yes", &none), there);
+        // The booted one's child is in its place: /boot.
+        let at_boot = [
+            "1 0 0:2 / / - zfs z/b rw",
+            "7 1 0:7 / /boot - zfs z/b/boot rw",
+        ];
+        assert!(read(&at_boot, "no", child).ends_with(booted));
     }
 }

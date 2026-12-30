@@ -173,31 +173,163 @@ fn steps(
 mod tests {
     use super::*;
 
-    fn hex(parts: &[&[u8]]) -> String {
-        let mut m = Md5::new();
-        for p in parts {
-            m.update(p);
-        }
-        format!("{:032x}", u128::from_be_bytes(m.finish()))
+    fn hex(sum: [u8; 16]) -> String {
+        format!("{:032x}", u128::from_be_bytes(sum))
     }
 
+    fn sum_of(data: &[u8]) -> String {
+        let mut m = Md5::new();
+        m.update(data);
+        hex(m.finish())
+    }
+
+    /// Fed with `data` in pieces of `size` bytes, and with an empty one after each.
+    fn in_pieces(data: &[u8], size: usize) -> Md5 {
+        let mut m = Md5::new();
+        for piece in data.chunks(size) {
+            m.update(piece);
+            m.update(b"");
+        }
+        m
+    }
+
+    /// The first `n` bytes that `seq 20000` prints.
+    fn seq(n: usize) -> Vec<u8> {
+        let lines = (1..=20000).flat_map(|line| format!("{line}\n").into_bytes());
+        lines.take(n).collect()
+    }
+
+    /// `seq 20000 | head -c 100 | md5sum`
+    const FIRST_100: &str = "c4095b9c7c0a5d8dc6472ecb3fb7395e";
+    /// `seq 20000 | head -c 1000 | md5sum`
+    const FIRST_1000: &str = "532188f9cac7db2a7a5ceef07c37b78e";
+
     #[test]
-    fn the_rfcs_own_examples() {
-        assert_eq!(hex(&[b""]), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(hex(&[b"abc"]), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            hex(&[&b"1234567890".repeat(8)]),
-            "57edf4a22be3c955ac49da2e2107b67a"
-        );
+    fn the_rfcs_own_suite() {
+        // autorewritten
+        let digits = "1234567890".repeat(8);
+        for (text, sum) in [
+            ("", "d41d8cd98f00b204e9800998ecf8427e"),
+            ("a", "0cc175b9c0f1b6a831c399e269772661"),
+            ("abc", "900150983cd24fb0d6963f7d28e17f72"),
+            ("message digest", "f96b697d7cb7938d525a2f31aaf161d0"),
+            (
+                "abcdefghijklmnopqrstuvwxyz",
+                "c3fcd3d76192e4007dfb496cca67e13b",
+            ),
+            (
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+                "d174ab98d277d9f5a5611c2c9f419d9f",
+            ),
+            (&digits, "57edf4a22be3c955ac49da2e2107b67a"),
+        ] {
+            assert_eq!(sum_of(text.as_bytes()), sum, "the sum of {text:?}");
+        }
+    }
+
+    /// The padding needs 9 bytes: up to 55 in the last block leave room for it,
+    /// 56 don't.  The sums are from `seq 20000 | head -c N | md5sum`.
+    #[test]
+    fn lengths_around_the_edges_of_a_block() {
+        // autorewritten
+        for (n, sum) in [
+            (55, "d40834a119e920bc60b23b2951a60b47"),
+            (56, "b01f2d23ca9d4c06bba84de3649380e8"),
+            (57, "85830de91950405809817e6b78e3aa10"),
+            (63, "128cb56f6db1f32400f26343fcbda5bc"),
+            (64, "b6339e1fdcaba124554753323e81973e"),
+            (65, "bb77019a1fab56c20505f34a5ac971f5"),
+            (119, "3c61a073cc04cf141a6c37c90ac70148"),
+            (120, "6dd6367857c58eb0a7d6d740efa35e2e"),
+            (127, "612a7f9a3c255ca4cfcdb12cb55ef416"),
+            (128, "30f8a5c9ee885f1c7b8360903fd972c6"),
+        ] {
+            let data = seq(n);
+            assert_eq!(sum_of(&data), sum, "the sum of {n} bytes");
+            for size in [1, 7, 60] {
+                let pieced = hex(in_pieces(&data, size).finish());
+                assert_eq!(pieced, sum, "{n} bytes in pieces of {size}");
+            }
+        }
+    }
+
+    /// `seq 20000 | md5sum`: more bytes than 16 bits can count.
+    #[test]
+    fn one_big_piece() {
+        let sum = "e071f707df7bbeee2a6a1eb48011ddd0";
+        assert_eq!(sum_of(&seq(108_894)), sum, "the sum of 108,894 bytes");
     }
 
     #[test]
     fn the_pieces_it_comes_in_change_nothing() {
-        let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
-        let whole = hex(&[&data]);
-        for n in [1, 55, 56, 63, 64, 65, 200] {
-            let parts: Vec<&[u8]> = data.chunks(n).collect();
-            assert_eq!(hex(&parts), whole, "{n}");
+        let data = seq(1000);
+        for size in 1..=200 {
+            let m = in_pieces(&data, size);
+            assert_eq!(m.len, 1000, "the length, in pieces of {size} bytes");
+            assert_eq!(hex(m.finish()), FIRST_1000, "in pieces of {size} bytes");
+        }
+    }
+
+    #[test]
+    fn default_is_the_same_as_new() {
+        let (mut one, mut two) = (Md5::default(), Md5::new());
+        assert_eq!((one.len, one.state), (two.len, two.state), "at the start");
+        one.update(b"abc");
+        two.update(b"abc");
+        assert_eq!(hex(one.finish()), hex(two.finish()), "the sum of \"abc\"");
+    }
+
+    #[test]
+    fn a_clone_goes_its_own_way() {
+        // autorewritten
+        let data = seq(1000);
+        let mut m = Md5::new();
+        m.update(&data[..100]);
+        let mut clone = m.clone();
+        m.update(&[b'x'; 200]);
+        assert_eq!(hex(clone.clone().finish()), FIRST_100, "a clone at 100");
+        clone.update(&data[100..]);
+        assert_eq!(hex(clone.finish()), FIRST_1000, "a clone that went on");
+    }
+
+    /// 4 GiB is too much to sum here.  But a sum is the state after the padding,
+    /// so md5sum's sum of 4 GiB of zeros is the state after those zeros and their
+    /// padding block P (0x80, 59 zeros, 8, 3 zeros).  The expected sum is md5sum's,
+    /// of the zeros and P.
+    #[test]
+    fn a_length_over_32_bits() {
+        // autorewritten
+        let zeros: u128 = 0xc9a5_a687_8d97_b48c_c965_c1e4_1859_f034;
+        let mut m = Md5::new();
+        for (word, bytes) in m.state.iter_mut().zip(zeros.to_be_bytes().chunks(4)) {
+            *word = u32::from_le_bytes(bytes.try_into().unwrap());
+        }
+        m.len = (4 << 30) + 64;
+        assert_eq!(
+            hex(m.finish()),
+            "20627bec78ca20d72aa1824c292cc6c1",
+            "the sum of 4 GiB of zeros and P"
+        );
+    }
+
+    /// The RFC keeps the low 64 bits of the length in bits.  So a multiple of 2^61
+    /// bytes before the text counts for nothing, once the state is a new one again.
+    /// 7 * 2^61 is one too, and so is 2^64, for which `len` is 0.
+    #[test]
+    fn a_length_that_wraps() {
+        // autorewritten
+        for (before, name) in [(1 << 61, "2^61"), (7 << 61, "7 * 2^61"), (0, "2^64")] {
+            let mut m = Md5::new();
+            m.len = u64::wrapping_sub(before, 64);
+            m.update(&[b'x'; 64]);
+            assert_eq!(m.len, before, "the length after {name} bytes");
+            m.state = Md5::new().state;
+            m.update(b"abc");
+            assert_eq!(
+                hex(m.finish()),
+                "900150983cd24fb0d6963f7d28e17f72",
+                "the sum of \"abc\" after {name} bytes"
+            );
         }
     }
 }

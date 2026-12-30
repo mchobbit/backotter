@@ -7812,6 +7812,12 @@ fn lsblk_s(dev: &str, disk: &str) -> (Vec<String>, String) {
 /// ubuntu26-raid's ESP copies on vdb1 and vdc1 that nothing mounts.  ROOT
 /// is the root's files beside etc/os-release.
 fn esp_machine(root: &[(&str, &str)], copies: bool, esp_label: &str) -> Fake {
+    let ids = [(PU_B, "E2"), (PU_C, "E3")];
+    esp_machine_of(root, copies.then_some(ids), esp_label)
+}
+
+/// `esp_machine` with COPIES' PARTUUIDs and volume IDs, vdb1's first.
+fn esp_machine_of(root: &[(&str, &str)], copies: Option<[(&str, &str); 2]>, esp_label: &str) -> Fake {
     let esp = |name: &str, pu: &str| {
         n(name, "part", "vfat")
             .set("parttype", ESP_TYPE.to_ascii_uppercase())
@@ -7824,9 +7830,9 @@ fn esp_machine(root: &[(&str, &str)], copies: bool, esp_label: &str) -> Fake {
             .kid(esp("/dev/vda1", "0a0a0a0a-0000-4000-8000-000000000001").uuid("E1"))
             .kid(n("/dev/vda2", "part", "ext4").uuid("R1")),
     ];
-    if copies {
-        disks.push(n("/dev/vdb", "disk", "").kid(esp("/dev/vdb1", PU_B).uuid("E2")));
-        disks.push(n("/dev/vdc", "disk", "").kid(esp("/dev/vdc1", PU_C).uuid("E3")));
+    if let Some([(pu_b, id_b), (pu_c, id_c)]) = copies {
+        disks.push(n("/dev/vdb", "disk", "").kid(esp("/dev/vdb1", pu_b).uuid(id_b)));
+        disks.push(n("/dev/vdc", "disk", "").kid(esp("/dev/vdc1", pu_c).uuid(id_c)));
     }
     let t = tree(&disks);
     let mut all = vec![stick()];
@@ -8000,6 +8006,71 @@ fn an_esp_on_a_disk_with_a_slash_in_its_name_is_named() {
         assert_eq!(super::slashed_esp(&state), None, "{dev}");
     }
     assert!(super::source_untold("x", None).contains("then `bko-holt source open` and the dump again"));
+}
+
+/// Cloned disks: the copies on vdb and vdc have one PARTUUID, so neither goes
+/// by it, or the second would hide the first.  Each has a place of its own, in
+/// the document, the state and the mounts alike: by its volume ID, or by its
+/// kernel name where that is the same too.  The close takes both away, also
+/// after a crash between the two mounts.
+#[test]
+fn esp_copies_with_one_partuuid_dont_hide_each_other() {
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n";
+    let root = [("etc/fstab", fstab), ("boot/efi/.k", ""), ("run/x", "")];
+    let (b, c) = ("4F3E-A1B2", "5A3E-A1B2");
+    for (ids, names) in [([b, c], [b, c]), ([b, b], ["vdb1", "vdc1"])] {
+        let f = esp_machine_of(&root, Some(ids.map(|id| (PU_B, id))), "");
+        let (code, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+        ok_or_show(code, &v, &f);
+        let paths = names.map(|name| format!("/run/bko-esp/{name}"));
+        let ats = names.map(|name| format!("{WORK}/esp/{name}"));
+        let extra: Vec<String> = extra_kinds(&v).into_iter().map(|(_, target)| target).collect();
+        assert_eq!(extra, paths);
+        let mut st = super::state::State::load(&f, STATE).unwrap().unwrap();
+        for (i, dev) in ["vdb1", "vdc1"].into_iter().enumerate() {
+            let e = &st.tree_esps[i];
+            assert_eq!((e.dev.as_str(), &e.path, &e.at), (dev, &paths[i], &ats[i]));
+            assert!(f.called(&format!("/dev/{dev} {}", ats[i])));
+        }
+        assert_eq!(f.mounted()[3..], ats);
+        // As if it had died before the second mount: recorded, not made, and
+        // no copy named in the state yet.
+        assert!(f.run(&["umount", &ats[1]]).ok());
+        st.tree_esps.clear();
+        st.save(&f, false).unwrap();
+        assert_eq!(super::close(&f, STATE).0, 0);
+        all_closed(&f, &["/dev/vda", "/dev/vdb", "/dev/vdc"]);
+        let calls = f.calls.borrow();
+        let off = |t: &str| calls.iter().rposition(|c| *c == format!("umount {t}")).unwrap();
+        assert!(off(&ats[0]) < off(&format!("{WORK}/esp")));
+    }
+}
+
+/// What a dump finds in the state after source open mounted two ESP copies on
+/// cloned disks (vdb1 and vdc1, one PARTUUID), whose volume IDs are VOLUMES.
+pub(crate) fn twin_esps(volumes: [&str; 2]) -> Vec<crate::sys::TreeEsp> {
+    let root = [("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"), ("boot/efi/.k", ""), ("run/x", "")];
+    let f = esp_machine_of(&root, Some(volumes.map(|id| (PU_B, id))), "");
+    let (code, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+    ok_or_show(code, &v, &f);
+    super::state::State::load(&f, STATE).unwrap().unwrap().tree_esps
+}
+
+/// The dump takes the state of `twin_esps`' two copies, whichever names their
+/// places have.
+#[test]
+fn a_dump_takes_the_places_of_esps_with_one_partuuid() {
+    let root = [("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"), ("boot/efi/.k", ""), ("run/x", "")];
+    for (ids, names) in [(["1A34-ABCD", "1A34-ABCE"], ["1A34-ABCD", "1A34-ABCE"]), (["1A34-ABCD"; 2], ["vdb1", "vdc1"])] {
+        let f = esp_machine_of(&root, Some(ids.map(|id| (PU_B, id))), "");
+        let (code, v) = open(&f, &opts(&["vda", "vdb", "vdc"], &[]));
+        ok_or_show(code, &v, &f);
+        let state = f.files.borrow()[STATE].clone();
+        let source = super::source_of(Ok(state), (1, 2), Some((3, 4)), |at| (at == ALT).then_some((1, 2)));
+        let esps = source.unwrap().unwrap().tree_esps;
+        let paths: Vec<&str> = esps.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, names.map(|name| format!("/run/bko-esp/{name}")));
+    }
 }
 
 /// A root with no /run directory (the snapshot would get one it never

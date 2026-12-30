@@ -954,7 +954,8 @@ pub struct TreeBe {
 }
 
 /// An ESP of the opened source that the installed system never mounts:
-/// its kernel name (vdb1), its path in the backup (/run/bko-esp/PARTUUID),
+/// its kernel name (vdb1), its path in the backup (/run/bko-esp/PARTUUID, or
+/// another name where two have one PARTUUID: source/extra.rs, `esp_key`),
 /// the options the opener mounted it with, and where it is mounted on the
 /// stick, outside the tree (`at`; the backup puts it at its path, E2).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

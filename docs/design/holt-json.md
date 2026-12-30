@@ -1847,7 +1847,11 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
     mounts no ESP, the root has the generator, and the ESP is on the
     root's disk.
   - `esp_copy`: every other ESP that nothing mounts (a RAID's copies,
-    proxmox-boot-tool's), `target` `/run/bko-esp/PARTUUID`.  Since E2
+    proxmox-boot-tool's), `target` `/run/bko-esp/PARTUUID`.  Two or more
+    of them with one PARTUUID (cloned disks, since 2026-12-30) go by their
+    FAT volume IDs instead, `/run/bko-esp/1234-ABCD`, or by their kernel
+    names where those are the same too: at one place the last one mounted
+    hid the others.  Since E2
     (the user, 2026-12-10) nothing is mounted over the root's /run: each
     is mounted read-only on the stick at `at`
     (`/run/bko-holt/source/esp/PARTUUID`, on a small tmpfs of the

@@ -25,8 +25,9 @@ use super::redactor::Redactor;
 use super::scrub::{is_network_mount, mount_entry, scrub_passwords, scrub_value};
 use super::seal::Sealer;
 use super::shapes::{
-    Login, SAID_BEFORE, ip_param_host, ip_spans, iqn_spans, json_names, mail_spans, media_users,
-    mount_logins, opened, path_logins, private_host, raw_logins, text_logins, word_logins,
+    Login, SAID_BEFORE, esp_places, ip_param_host, ip_spans, iqn_spans, json_names, mail_spans,
+    media_users, mount_logins, opened, path_logins, private_host, raw_logins, text_logins,
+    word_logins,
 };
 use super::spans::{
     hex_bytes, is_alnum, is_hex, link_serials, load_option_macs, lvm_spans, mac_spans, md_spans,
@@ -799,6 +800,15 @@ impl Collector {
         }
         for serial in link_serials(s) {
             self.add(Ident::Name(Kind::Serial, serial));
+        }
+        // An ESP copy's place: a volume ID that no key says is one (a kernel
+        // name, as every device's, is kept).
+        for name in esp_places(s) {
+            if is_mbr_partuuid(name) {
+                self.hex(&name[..8], Kind::Id);
+            } else {
+                self.odd_uuid(name);
+            }
         }
         // udisks' mount points.  A folder in /media can be anything else:
         // replaced only there.

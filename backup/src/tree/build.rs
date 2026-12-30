@@ -208,89 +208,91 @@ fn make_dir_700(d: &Path) -> Result<(), Stop> {
     }
 }
 
-/// The walk from DIR (held) down COMPONENTS: the deepest directory there
-/// is, and how many components were found.
+/// The walk from DIR (held) down COMPS: the deepest directory there is, and
+/// how many components were found.  SHOWN is where it is to lead.
 ///
 /// # Errors
 ///
 /// A component is a link or not a directory (refused), or can't be read.
 fn walk(dir: File, comps: &[&str], shown: &str) -> Result<(File, usize), Stop> {
+    // autorewritten
+    let unread = |e: std::io::Error| failed(format!("{shown}: {e}"));
     let mut cur = dir;
     for (i, c) in comps.iter().enumerate() {
-        let p = format!("{}/{c}", fd_path(&cur));
-        match hold(&p, 0) {
-            Ok(Some(f)) => {
-                let m = f.metadata().map_err(|e| failed(format!("{shown}: {e}")))?;
-                let at = comps[..=i].join("/");
-                if m.file_type().is_symlink() {
-                    return Err(refused(
-                        "tree_link",
-                        format!(
-                            "/{at} is a symbolic link on the way to {shown} in the tree: refused, as a link could lead a mount elsewhere"
-                        ),
-                    ));
-                }
-                if !m.is_dir() {
-                    return Err(refused(
-                        "tree_link",
-                        format!("/{at} isn't a directory, on the way to {shown} in the tree"),
-                    ));
-                }
-                cur = f;
-            }
-            Ok(None) => return Ok((cur, i)),
-            Err(e) => return Err(failed(format!("{shown}: {e}"))),
+        let Some(next) = hold(&format!("{}/{c}", fd_path(&cur)), 0).map_err(unread)? else {
+            return Ok((cur, i));
+        };
+        // Of what is held, so nothing can take its place after the check.
+        let kind = next.metadata().map_err(unread)?.file_type();
+        if !kind.is_dir() {
+            let at = comps[..=i].join("/");
+            let why = if kind.is_symlink() {
+                format!(
+                    "/{at} is a symbolic link on the way to {shown} in the tree: refused, as a link could lead a mount elsewhere"
+                )
+            } else {
+                format!("/{at} isn't a directory, on the way to {shown} in the tree")
+            };
+            return Err(refused("tree_link", why));
         }
+        cur = next;
     }
     Ok((cur, comps.len()))
 }
 
-/// The directories under DIR (held), parents first (`a`, `a/b`), each
+/// The directories under DIR (held), each after its parent (`a`, `a/b`),
 /// with its metadata; an error naming the first entry that isn't a
 /// directory, or saying there are more than `STAGE_DIRS_MAX`.
 fn skeleton(dir: &File, shown: &str) -> Result<Vec<(String, bko_holt::json::Value)>, String> {
-    let mut out = Vec::new();
-    let mut todo = vec![(
-        String::new(),
-        dir.try_clone().map_err(|e| format!("{shown}: {e}"))?,
-    )];
+    // autorewritten
+    let mut dirs = Vec::new();
+    let top = dir.try_clone().map_err(|e| format!("{shown}: {e}"))?;
+    // The directories still to read, held: `` for DIR, then `a/`, `a/b/`.
+    let mut todo = vec![(String::new(), top)];
     while let Some((rel, at)) = todo.pop() {
-        let mut names: Vec<(String, std::fs::FileType)> = Vec::new();
-        for e in std::fs::read_dir(fd_path(&at)).map_err(|e| format!("{shown}/{rel}: {e}"))? {
-            let e = e.map_err(|e| format!("{shown}/{rel}: {e}"))?;
-            let n = e
-                .file_name()
-                .into_string()
-                .map_err(|n| format!("{shown}/{rel}: {n:?} isn't UTF-8"))?;
-            let t = e
-                .file_type()
-                .map_err(|e| format!("{shown}/{rel}{n}: {e}"))?;
-            names.push((n, t));
-        }
-        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let here = format!("{shown}/{rel}");
         let mut subs = Vec::new();
-        for (n, t) in names {
-            let r = format!("{rel}{n}");
-            if !t.is_dir() {
-                return Err(format!("{shown}/{r} isn't a directory"));
+        for (name, kind) in sorted_entries(&at, &here)? {
+            if !kind.is_dir() {
+                return Err(format!("{here}{name} isn't a directory"));
             }
-            if out.len() >= STAGE_DIRS_MAX {
+            if dirs.len() >= STAGE_DIRS_MAX {
                 return Err(format!(
                     "{shown} holds more than {STAGE_DIRS_MAX} directories"
                 ));
             }
-            let f = hold(&format!("{}/{n}", fd_path(&at)), O_DIRECTORY)
-                .map_err(|e| format!("{shown}/{r}: {e}"))?
-                .ok_or_else(|| format!("{shown}/{r} went away"))?;
-            let meta = crate::rootmeta::root_meta(Path::new(&format!("{}/.", fd_path(&f))))
-                .map_err(|e| format!("{shown}/{r}: {e}"))?;
-            out.push((r.clone(), meta));
-            subs.push((format!("{r}/"), f));
+            let sub = hold(&format!("{}/{name}", fd_path(&at)), O_DIRECTORY)
+                .map_err(|e| format!("{here}{name}: {e}"))?
+                .ok_or_else(|| format!("{here}{name} went away"))?;
+            // `/.`: the directory, not the link that its descriptor's path is.
+            let meta = crate::rootmeta::root_meta(Path::new(&format!("{}/.", fd_path(&sub))))
+                .map_err(|e| format!("{here}{name}: {e}"))?;
+            dirs.push((format!("{rel}{name}"), meta));
+            subs.push((format!("{rel}{name}/"), sub));
         }
         // Depth first, in name order: every directory after its parent.
         todo.extend(subs.into_iter().rev());
     }
-    Ok(out)
+    Ok(dirs)
+}
+
+/// What the directory AT holds, by name; HERE is its path with a slash.
+fn sorted_entries(at: &File, here: &str) -> Result<Vec<(String, std::fs::FileType)>, String> {
+    // autorewritten
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(fd_path(at)).map_err(|e| format!("{here}: {e}"))? {
+        let entry = entry.map_err(|e| format!("{here}: {e}"))?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|n| format!("{here}: {n:?} isn't UTF-8"))?;
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("{here}{name}: {e}"))?;
+        all.push((name, kind));
+    }
+    all.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(all)
 }
 
 impl Tree {

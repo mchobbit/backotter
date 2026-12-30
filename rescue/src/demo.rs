@@ -768,139 +768,175 @@ impl Drop for Run {
     }
 }
 
+/// The last words of every ending but Done.
+const SAFE: &str = "Nothing in the backup has been changed.";
+
+/// An ending's title, its text, and the summary page's words for it.
+type Ending = (&'static str, String, String);
+
 /// How a run ended, from what its events said (`f`), its exit status, its
 /// stderr's lines and whether Cancel stopped it.  Whatever doesn't make it
 /// plainly done (a refusal, problems, a stop, an internal error, a skip
 /// for a reason this bko-rescue doesn't know) isn't Done (Principle 6).
 pub fn judge(f: &Follow, status: Option<ExitStatus>, raw: Vec<Clean>, stopped: bool) -> Outcome {
-    let safe = "Nothing in the backup has been changed.";
-    let code = status.and_then(|s| s.code());
-    let mk = |title: &str, text: String, short: String| Outcome {
-        title: Clean::line(title, cap::LINE),
-        text: Clean::text(&text, cap::PROBLEM),
-        short,
-        raw: raw.clone(),
-    };
-    let not_dry = f.not_dry();
-    if stopped && f.error.is_none() && not_dry.is_none() {
-        return mk(
-            "Stopped",
-            format!("The fake bko-holt was stopped, so its restore stopped half way.  {safe}"),
-            "stopped".to_string(),
-        );
-    }
+    let (title, text, short) = we_stopped_it(f, stopped).unwrap_or_else(|| it_ended(f, status));
+    Outcome { title: Clean::line(title, cap::LINE), text: Clean::text(&text, cap::PROBLEM), short, raw }
+}
+
+/// The ending when bko-rescue stopped the run.  What was wrong with the
+/// run comes first: it is said whether or not Cancel was pressed too.
+fn we_stopped_it(f: &Follow, cancelled: bool) -> Option<Ending> {
+    // autorewritten
+    let title = "Problem: the restore was stopped";
     if let Some(e) = &f.error {
-        return mk(
-            "Problem: the restore was stopped",
-            format!("bko-holt's events didn't make sense, so it was stopped: {}.  {safe}", e.as_str()),
-            "stopped: bad events".to_string(),
-        );
+        let text = format!("bko-holt's events didn't make sense, so it was stopped: {}.  {SAFE}", e.as_str());
+        return Some((title, text, "stopped: bad events".to_string()));
     }
-    if let Some(why) = not_dry {
+    if let Some(why) = f.not_dry() {
         let said = match why {
             NotDry::Commits => "bko-holt said it would write to the disks, which the demo never asks for",
             NotDry::NotDryRun => "bko-holt didn't say this is a dry run (BKO_HOLT_NO_COMMIT), which the demo always asks for",
             NotDry::Ran => "bko-holt ran a command instead of only showing it, which the demo never asks for",
         };
-        return mk("Problem: the restore was stopped", format!("{said}, so it was stopped.  {safe}"), format!("stopped: {}", why.short()));
+        return Some((title, format!("{said}, so it was stopped.  {SAFE}"), format!("stopped: {}", why.short())));
     }
-    let status_words = match (code, status) {
+    cancelled.then(|| {
+        let text = format!("The fake bko-holt was stopped, so its restore stopped half way.  {SAFE}");
+        ("Stopped", text, "stopped".to_string())
+    })
+}
+
+/// The ending of a run that ended by itself, from its last events and its
+/// exit status.
+fn it_ended(f: &Follow, status: Option<ExitStatus>) -> Ending {
+    // autorewritten
+    let code = status.and_then(|s| s.code());
+    let ended = match (code, status) {
         (Some(c), _) => format!("exit status {c}"),
         (None, Some(_)) => "killed by a signal".to_string(),
         (None, None) => "no exit status".to_string(),
     };
     if let Some(r) = &f.refusal {
-        let exit = r.exit.map_or("no exit status in it".to_string(), |e| format!("exit status {e}"));
-        return mk(
-            "Problem: bko-holt refused the run",
-            format!("bko-holt refused it before doing anything: {}\n\n(code {}, {exit}; bko-holt ended with {status_words}.)  {safe}", r.text.as_str(), r.code.as_str()),
-            format!("refused: {}", r.code.as_str()),
-        );
+        return ended_refused(r, &ended);
     }
     if f.ended == Some(101) {
-        let what = f.failed.as_ref().map(|x| format!("  It said: {}", x.text.as_str())).unwrap_or_default();
-        return mk(
+        let said = f.failed.as_ref().map(|x| format!("  It said: {}", x.text.as_str())).unwrap_or_default();
+        return (
             "Problem: bko-holt failed",
-            format!("bko-holt stopped on an internal error: report it.{what}\n\n{safe}"),
-            format!("internal error ({status_words})"),
+            format!("bko-holt stopped on an internal error: report it.{said}\n\n{SAFE}"),
+            format!("internal error ({ended})"),
         );
     }
     if f.ended == Some(5) || f.stopped == Some(true) {
-        return mk(
+        return (
             "Stopped",
-            format!("bko-holt stopped on request, between commands, and said so (exit 5).  {safe}"),
-            format!("stopped by bko-holt ({status_words})"),
+            format!("bko-holt stopped on request, between commands, and said so (exit 5).  {SAFE}"),
+            format!("stopped by bko-holt ({ended})"),
         );
     }
-    if let Some(ps) = &f.problems {
-        let mut t = "bko-holt's checks found problems, so it ran nothing:\n".to_string();
-        for (c, text) in ps {
-            t.push_str(&format!("\n  {}: {}", c.as_str(), text.as_str()));
-        }
-        if ps.is_empty() {
-            t.push_str("\n  (it named none)");
-        }
-        let first = ps.first().map_or("none named", |(c, _)| c.as_str());
-        return mk("Problem: nothing ran", format!("{t}\n\n{safe}"), format!("blocked: {first} ({status_words})"));
+    if let Some(problems) = &f.problems {
+        return ended_blocked(problems, &ended);
     }
-    match (&f.failed, f.ended) {
-        (None, Some(0)) if code == Some(0) && f.odd_skip => mk(
+    if let Some(x) = &f.failed {
+        return ended_failed(x, &ended);
+    }
+    let title = "Problem: the restore failed";
+    match f.ended {
+        Some(0) if code == Some(0) => ended_well(f),
+        Some(e) => (
+            title,
+            format!("bko-holt's end event says exit {e}, and it ended with {ended}.  {SAFE}"),
+            format!("failed ({ended})"),
+        ),
+        None => (
+            title,
+            format!("bko-holt ended with {ended} and without its end event.  {SAFE}"),
+            format!("failed ({ended}, no end event)"),
+        ),
+    }
+}
+
+/// A refusal document came instead of events.
+fn ended_refused(r: &Refusal, ended: &str) -> Ending {
+    // autorewritten
+    let (code, text) = (r.code.as_str(), r.text.as_str());
+    let exit = r.exit.map_or("no exit status in it".to_string(), |e| format!("exit status {e}"));
+    (
+        "Problem: bko-holt refused the run",
+        format!(
+            "bko-holt refused it before doing anything: {text}\n\n(code {code}, {exit}; bko-holt ended with {ended}.)  {SAFE}"
+        ),
+        format!("refused: {code}"),
+    )
+}
+
+/// bko-holt's checks found problems, so it ran nothing: their codes and
+/// texts, a line each.
+fn ended_blocked(problems: &[(Clean, Clean)], ended: &str) -> Ending {
+    // autorewritten
+    let mut list: String = problems.iter().map(|(code, text)| format!("\n  {}: {}", code.as_str(), text.as_str())).collect();
+    if problems.is_empty() {
+        list.push_str("\n  (it named none)");
+    }
+    let first = problems.first().map_or("none named", |(code, _)| code.as_str());
+    (
+        "Problem: nothing ran",
+        format!("bko-holt's checks found problems, so it ran nothing:\n{list}\n\n{SAFE}"),
+        format!("blocked: {first} ({ended})"),
+    )
+}
+
+/// A stage failed: what it said, what that means, its last lines.
+fn ended_failed(x: &Failure, ended: &str) -> Ending {
+    // autorewritten
+    let (stage, said) = (x.stage.as_str(), x.text.as_str());
+    let mut text = format!("Stage {stage} failed: {said}\n\n{}", failure_help(x));
+    // The tail, unless the text has it already (bko-holt's does).
+    if x.tail.iter().any(|l| !said.contains(l.as_str())) {
+        text.push_str("\n\nIts last lines:");
+        for l in &x.tail {
+            text.push_str("\n    ");
+            text.push_str(l.as_str());
+        }
+    }
+    text.push_str(&format!("\n\nbko-holt ended with {ended}.  {SAFE}"));
+    ("Problem: the restore failed", text, format!("failed in {stage}: {} ({ended})", x.code.as_str()))
+}
+
+/// Exit status 0, in the end event and of the process: Done, if every
+/// stage is known to be through.
+fn ended_well(f: &Follow) -> Ending {
+    // autorewritten
+    let unclear = |what: &str, short: &str| {
+        (
             "Problem: the restore can't be called done",
-            format!("bko-holt ended with exit status 0, but it skipped a stage for a reason this bko-rescue doesn't know, so the disks' status would have to be read first.  {safe}"),
-            "unclear: a stage skipped for an unknown reason".to_string(),
-        ),
-        (None, Some(0)) if code == Some(0) && f.unfinished().is_some() => {
-            let (name, why) = f.unfinished().unwrap_or_default();
-            mk(
-                "Problem: the restore can't be called done",
-                format!("bko-holt ended with exit status 0, but stage {name} {why}, so the disks' status would have to be read first.  {safe}"),
-                format!("unclear: stage {name} {why}"),
-            )
-        }
-        (None, Some(0)) if code == Some(0) => {
-            let dry = if f.would > 0 {
-                format!("  It was a dry run: {} commands would have run, and none did.", f.would)
-            } else {
-                String::new()
-            };
-            mk(
-                "Done",
-                format!(
-                    "The fake restore went through every stage, {} events in all, and ended with exit status 0.{dry}  \
-                     The key file and the password file it was given are removed.",
-                    f.events
-                ),
-                "done".to_string(),
-            )
-        }
-        (Some(x), _) => {
-            let mut t = format!("Stage {} failed: {}\n\n{}", x.stage.as_str(), x.text.as_str(), failure_help(x));
-            // The tail, unless the text has it already (bko-holt's does).
-            if x.tail.iter().any(|l| !x.text.as_str().contains(l.as_str())) {
-                t.push_str("\n\nIts last lines:");
-                for l in &x.tail {
-                    t.push_str(&format!("\n    {}", l.as_str()));
-                }
-            }
-            t.push_str(&format!("\n\nbko-holt ended with {status_words}.  {safe}"));
-            mk("Problem: the restore failed", t, format!("failed in {}: {} ({status_words})", x.stage.as_str(), x.code.as_str()))
-        }
-        (None, Some(e)) => mk(
-            "Problem: the restore failed",
-            format!("bko-holt's end event says exit {e}, and it ended with {status_words}.  {safe}"),
-            format!("failed ({status_words})"),
-        ),
-        (None, None) => mk(
-            "Problem: the restore failed",
-            format!("bko-holt ended with {status_words} and without its end event.  {safe}"),
-            format!("failed ({status_words}, no end event)"),
-        ),
+            format!("bko-holt ended with exit status 0, but {what}, so the disks' status would have to be read first.  {SAFE}"),
+            format!("unclear: {short}"),
+        )
+    };
+    if f.odd_skip {
+        return unclear("it skipped a stage for a reason this bko-rescue doesn't know", "a stage skipped for an unknown reason");
     }
+    if let Some((name, why)) = f.unfinished() {
+        let stage = format!("stage {name} {why}");
+        return unclear(&stage, &stage);
+    }
+    let dry = match f.would {
+        0 => String::new(),
+        n => format!("  It was a dry run: {n} commands would have run, and none did."),
+    };
+    let text = format!(
+        "The fake restore went through every stage, {} events in all, and ended with exit status 0.{dry}  \
+         The key file and the password file it was given are removed.",
+        f.events
+    );
+    ("Done", text, "done".to_string())
 }
 
 /// A failure's words of help, by its code (holt-json.md, "Failures"); a
 /// code this bko-rescue doesn't know gets the general ones.
 fn failure_help(x: &Failure) -> String {
+    // autoreviewed: original kept
     let program = x.program.as_ref().map(|p| format!(" ({})", p.as_str())).unwrap_or_default();
     match x.code.as_str() {
         "cmd_failed" => format!("A command{program} failed."),

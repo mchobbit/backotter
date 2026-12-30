@@ -25,11 +25,11 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::{Disk, Layout};
-use super::{trial, unbacked, writetable};
+use super::{rewrite, trial, unbacked, writetable};
 use crate::json::Value;
 use crate::other::{Family, softraid};
 use crate::report::human;
-use crate::{rawpart, wholedisk};
+use crate::{rawpart, store, wholedisk};
 
 /// The text KEY of V, if it has one.
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -427,6 +427,30 @@ fn boots_alone(l: &Layout, n: &str) -> bool {
     disks.next().is_some_and(|d| s(d, "name") == Some(n)) && disks.next().is_none()
 }
 
+/// What NixOS or Guix System, dumped in L, needs before it starts without
+/// its disk N, if its initrd mounts something from there: what fstab says so
+/// of (NixOS's: /nix/store, /var/lib and /var/log among them), and the store,
+/// which Guix's fstab doesn't say it of.  That is built into the initrd, and
+/// fstab is made anew, so a change to fstab, as `leave_out` advises, doesn't
+/// help there.  (Elsewhere systemd's initrd reads the restored fstab.)
+fn start_without(l: &Layout, n: &str) -> Option<String> {
+    let system = store::system(l.str_at(&["os", "id"]))?;
+    let by_fstab = |path: &str| {
+        let mut fstab = l.arr(&["storage", "fstab"]).iter();
+        fstab.any(|e| s(e, "file") == Some(path) && s(e, "options").is_some_and(rewrite::in_initrd))
+    };
+    let mut at = mounted(l, n);
+    at.retain(|p| p == system.store || by_fstab(p));
+    if at.is_empty() {
+        return None;
+    }
+    let (name, how) = (system.name, system.without_a_disk);
+    Some(format!(
+        "without that disk the restored {name} won't start by itself until its configuration is changed (with the old disk still attached it may), as its initrd mounts {} by what was built into it: {how}; editing /etc/fstab doesn't help, as {name} makes it anew",
+        at.join(", ")
+    ))
+}
+
 /// Whether --leave-out-disk may leave out the disk N of L, of a system that
 /// is no tree of its own: only one load can't make, and the system doesn't
 /// need.  The note that says what comes of it, or why not.
@@ -447,6 +471,9 @@ pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
     };
     if was_swap(l, n) {
         said += "; it was swap";
+    }
+    if let Some(start) = start_without(l, n) {
+        return Some(Ok(format!("{said}; {start}")));
     }
     let option = if Family::of_layout(&l.v).is_some() {
         "noauto"
@@ -759,9 +786,14 @@ fn never_warning(
         (Some(Err(None)), None) => {
             format!("{refuses}; {IN_BACKUP}: {MOVE}, then dump and back up again")
         }
-        (None, None) => format!(
-            "{refuses} unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); {ELSEWHERE} (--exclude-disk {n} leaves it out)"
-        ),
+        (None, None) => {
+            let start = layout.filter(|l| needed(l, n).is_none());
+            let start = start.and_then(|l| start_without(l, n));
+            let start = start.map_or(String::new(), |s| format!("; {s}"));
+            format!(
+                "{refuses} unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); {ELSEWHERE} (--exclude-disk {n} leaves it out){start}"
+            )
+        }
     };
     (text, option)
 }
@@ -924,8 +956,9 @@ impl Builder<'_> {
                 at.join(", ")
             )
         };
+        let start = start_without(self.layout, n).map_or(String::new(), |s| format!("; {s}"));
         format!(
-            "give load --leave-out-disk {n} to restore without that disk{but}; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
+            "give load --leave-out-disk {n} to restore without that disk{but}{start}; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell"
         )
     }
 }
@@ -1791,6 +1824,43 @@ mod tests {
         let fstab = r#""fstab": [{"spec": "/dev/sdbs1b", "type": "swap"}]"#;
         let l = layout("freebsd", &two_disks(at_0, &[fstab]));
         assert_eq!(leave_out(&l, "sdb"), Some(Ok(noauto.to_string())));
+    }
+
+    /// Each place that the initrd mounts is named, in the mounts' order, and
+    /// no other; dump says nothing of it where the disk can't be left out.
+    #[test]
+    fn what_starts_without_a_disk() {
+        let of = |id: &str, more: &str| {
+            let lists = format!(
+                r#""mounts": [{{"device": "sdb", "target": "/var/log"}}, {{"device": "sdb", "target": "/srv"}}, {{"device": "sdb", "target": "/nix/store"}}, {{"device": "sda", "target": "/x"}}{more}],
+                "fstab": [{{"file": "/var/log", "options": "rw,x-initrd.mount"}}, {{"file": "/srv", "options": "x-initrd.mountx"}}, {{"file": "/x", "options": "x-initrd.mount"}}, {{"file": "/srv"}}]"#
+            );
+            let mut v = dump("linux", &two_disks(EMPTY_MBR, &[&lists]));
+            let os = v.at_mut(&["os"]).unwrap();
+            os.put("id", id);
+            if id == "nixos" {
+                os.put("version_id", "26.05");
+            }
+            v
+        };
+        let start = |v: &Value| start_without(&Layout::from_json(v.clone()).unwrap(), "sdb");
+        let v = of("nixos", "");
+        let said = start(&v).unwrap();
+        assert!(
+            said.contains("as its initrd mounts /var/log, /nix/store by what"),
+            "{said}"
+        );
+        assert!(dump_warnings(&v)[0].0.contains(&said));
+        assert_eq!(start(&of("debian", "")), None);
+
+        let v = of("nixos", r#", {"device": "sdb", "target": "/usr"}"#);
+        assert!(start(&v).is_some());
+        assert!(!dump_warnings(&v)[0].0.contains("won't start"));
+        let l = Layout::from_json(v).unwrap();
+        assert_eq!(
+            leave_out(&l, "sdb"),
+            Some(Err("the system's /usr is on it".to_string()))
+        );
     }
 
     // ---- older tables, older dumps, lost PVs ----

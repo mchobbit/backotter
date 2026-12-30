@@ -618,30 +618,83 @@ pub fn may_be_easyos_disk(d: &Value) -> bool {
         && parts(d).any(|p| fstype(p) == "ext4")
 }
 
-/// The SHA-256 of the file at ABS, None unreadable.
-fn sha(sys: &Sys, abs: &str) -> Option<String> {
-    crate::bytes::sha256_file(&sys.p(abs)).ok()
+// ---- reading the working partition ---------------------------------------
+
+/// BASE and REL as one path, with no slash at its end (so "" for BASE "/"
+/// alone).
+fn join(base: &str, rel: &str) -> String {
+    let base = base.trim_end_matches('/');
+    match rel.trim_matches('/') {
+        "" => base.to_string(),
+        rel => format!("{base}/{rel}"),
+    }
+}
+
+/// F(Some(BASE)) with the ext4 P readable at BASE: where it is mounted at
+/// AT (live), else a read-only mount of dump's own under `RUN_DIR`
+/// (`crate::rolog`: a dirty journal replayed into a throwaway snapshot,
+/// never into the source), removed after; F(None) when that can't be made,
+/// and in LOG why its journal is in the way.
+/// Offline only past the first case: a live dump never gets here with the
+/// partition elsewhere (`collect_at` refuses it unread), so it makes no
+/// mount on a running `EasyOS`, whose /run is a directory of the session.
+fn with_read<R: Default>(
+    sys: &Sys,
+    p: &Value,
+    at: &str,
+    tag: &str,
+    log: &mut Vec<String>,
+    f: impl FnOnce(Option<&str>) -> R,
+) -> R {
+    // autorewritten
+    if !at.is_empty() && mounted_at(p).iter().any(|m| m == at) {
+        return f(Some(at));
+    }
+    let kname = name(p);
+    if !sys.privileged || !crate::sys::safe_name(&kname, b"-_") {
+        return f(None);
+    }
+    let own = format!("{RUN_DIR}/easyos-{tag}");
+    let dev = node(p);
+    let words = RoMountWords {
+        cant_make: format!("EasyOS: can't make {own} to read {dev}"),
+        mount_failed: format!(
+            "EasyOS: a read-only mount of {dev} at {own} failed, so boot.easyos doesn't say what \
+             it holds"
+        ),
+        still_mounted: format!(
+            "EasyOS: {dev} is still mounted read-only at {own}; `umount {own}` when this dump is \
+             done"
+        ),
+    };
+    // F is called once: in the mount, or after it wasn't made.
+    let mut f = Some(f);
+    let mut call = |base: Option<&str>| f.take().map(|f| f(base));
+    let mounted = crate::rolog::with_ro_mount(sys, fstype(p), &dev, &kname, &own, &words, |base| {
+        call(Some(base))
+    });
+    let result = mounted.unwrap_or_else(|why| {
+        log.push(format!("EasyOS: {why}"));
+        None
+    });
+    result.flatten().or_else(|| call(None)).unwrap_or_default()
 }
 
 /// The inode flags of the directory at ABS: Ok(None) where its file system
 /// keeps none (or it isn't there).
 fn dir_flags(sys: &Sys, abs: &str) -> Result<Option<u32>, String> {
-    use crate::load::unflag::Flags;
-    let p = sys.p(abs);
-    let f = match std::fs::File::open(&p) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.to_string()),
-    };
-    crate::load::unflag::Kernel
-        .get(&f)
-        .map_err(|e| e.to_string())
+    use crate::load::unflag::{Flags, Kernel};
+    match std::fs::File::open(sys.p(abs)) {
+        Ok(dir) => Kernel.get(&dir).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The directories of the partition mounted at BASE, every one the backup
-/// covers, whose flags (FLAGS_OF, by path) say they have an fscrypt policy
+/// covers, whose flags (`FLAGS_OF`, by path) say they have an fscrypt policy
 /// (`ENCRYPT_FL`), and those whose flags or entries couldn't be read
-/// ("unknown" is not "no"); as paths relative to BASE.  EasyOS sets its
+/// ("unknown" is not "no"); as paths relative to BASE.  `EasyOS` sets its
 /// policies on `FSCRYPT_DIRS`, but easy.sfs ships fscryptctl and the ext4
 /// has `encrypt`, so one may be on any directory.  The walk keeps to
 /// BASE's file system (another mounted there isn't this backup's source)
@@ -651,139 +704,414 @@ pub fn fscrypt_dirs(
     base: &str,
     flags_of: &dyn Fn(&str) -> Result<Option<u32>, String>,
 ) -> (Vec<String>, Vec<String>) {
+    // autorewritten
     use std::os::unix::fs::MetadataExt;
     let (mut enc, mut unread) = (Vec::new(), Vec::new());
     let Ok(top) = std::fs::symlink_metadata(sys.p(base)) else {
         return (enc, unread);
     };
-    let dev = top.dev();
+    // Depth first, in name order: the next one is the last.
     let mut todo = vec![String::new()];
     while let Some(rel) = todo.pop() {
-        let abs = if rel.is_empty() {
-            base.to_string()
-        } else {
-            join(base, &rel)
-        };
-        let shown = if rel.is_empty() {
-            "/".to_string()
-        } else {
-            rel.clone()
+        let (abs, shown) = match rel.as_str() {
+            "" => (base.to_string(), "/"),
+            r => (join(base, r), r),
         };
         match flags_of(&abs) {
-            Ok(Some(f)) if f & ENCRYPT_FL != 0 => {
-                // Everything below inherits the policy: named once.
-                enc.push(shown);
-                continue;
+            // Everything below inherits the policy: named once.
+            Ok(Some(flags)) if flags & ENCRYPT_FL != 0 => enc.push(shown.to_string()),
+            Ok(_) => {
+                let (mut names, failed) = subdirs(&sys.p(&abs), top.dev());
+                unread.extend(failed.map(|e| format!("{shown} ({e})")));
+                names.sort_unstable();
+                todo.extend(names.into_iter().rev().map(|n| match rel.as_str() {
+                    "" => n,
+                    r => format!("{r}/{n}"),
+                }));
             }
-            Ok(_) => {}
-            Err(e) => {
-                unread.push(format!("{shown} ({e})"));
-                continue;
-            }
+            Err(e) => unread.push(format!("{shown} ({e})")),
         }
-        let rd = match std::fs::read_dir(sys.p(&abs)) {
-            Ok(rd) => rd,
-            Err(e) => {
-                unread.push(format!("{shown} ({e})"));
-                continue;
-            }
-        };
-        let mut subs = Vec::new();
-        for e in rd {
-            let e = match e {
-                Ok(e) => e,
-                Err(err) => {
-                    unread.push(format!("{shown} ({err})"));
-                    break;
-                }
-            };
-            let Ok(m) = std::fs::symlink_metadata(e.path()) else {
-                continue;
-            };
-            if !m.is_dir() || m.dev() != dev {
-                continue;
-            }
-            let n = e.file_name().to_string_lossy().into_owned();
-            subs.push(if rel.is_empty() {
-                n
-            } else {
-                format!("{rel}/{n}")
-            });
-        }
-        subs.sort_unstable();
-        // Depth first, in name order.
-        todo.extend(subs.into_iter().rev());
     }
     (enc, unread)
 }
 
+/// The names of the directories in DIR on the file system DEV (no symlink
+/// followed), and the error that ended the reading, if one did.
+fn subdirs(dir: &std::path::Path, dev: u64) -> (Vec<String>, Option<std::io::Error>) {
+    // autorewritten
+    use std::os::unix::fs::MetadataExt;
+    let mut names = Vec::new();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return (names, Some(e)),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return (names, Some(e)),
+        };
+        // One that can't be looked at any more is gone.
+        if std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir() && m.dev() == dev) {
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    (names, None)
+}
+
 /// LIST, at most `FSCRYPT_SHOWN` of it, with how many more.
 fn some_of(list: &[String]) -> String {
-    let mut s = list
-        .iter()
-        .take(FSCRYPT_SHOWN)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if list.len() > FSCRYPT_SHOWN {
-        s.push_str(&format!(" and {} more", list.len() - FSCRYPT_SHOWN));
-    }
-    s
-}
-
-// ---- reading -------------------------------------------------------------
-
-fn join(base: &str, rel: &str) -> String {
-    let rel = rel.trim_matches('/');
-    if rel.is_empty() {
-        base.trim_end_matches('/').to_string()
-    } else {
-        format!("{}/{rel}", base.trim_end_matches('/'))
+    let (shown, more) = list.split_at(list.len().min(FSCRYPT_SHOWN));
+    let shown = shown.join(", ");
+    match more.len() {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
     }
 }
 
-/// F(Some(BASE)) with the ext4 P readable at BASE: where it is mounted at
-/// AT (live), else a read-only mount of dump's own under `RUN_DIR`
-/// (`crate::rolog`: a dirty journal replayed into a throwaway snapshot,
-/// never into the source), removed after; F(None) when that can't be made.
-/// Offline only past the first case: a live dump never gets here with the
-/// partition elsewhere (`build` refuses it unread), so it makes no mount on
-/// a running EasyOS, whose /run is a directory of the session.
-fn with_read<R: Default>(
-    sys: &Sys,
-    p: &Value,
-    at: &str,
-    tag: &str,
-    log: &mut Vec<String>,
-    f: impl FnOnce(Option<&str>) -> R,
-) -> R {
-    if !at.is_empty() && mounted_at(p).iter().any(|m| m == at) {
-        return f(Some(at));
-    }
-    if !sys.privileged || !crate::sys::safe_name(&name(p), b"-_") {
-        return f(None);
-    }
-    let own = format!("{RUN_DIR}/easyos-{tag}");
-    let dev = node(p);
-    let words = RoMountWords {
-        cant_make: format!("EasyOS: can't make {own} to read {dev}"),
-        mount_failed: format!(
-            "EasyOS: a read-only mount of {dev} at {own} failed, so boot.easyos doesn't say what it holds"
-        ),
-        still_mounted: format!(
-            "EasyOS: {dev} is still mounted read-only at {own}; `umount {own}` when this dump is done"
-        ),
-    };
-    let mut f = Some(f);
-    match crate::rolog::with_ro_mount(sys, fstype(p), &dev, &name(p), &own, &words, |b| {
-        f.take().map(|g| g(Some(b)))
-    }) {
-        Ok(Some(Some(r))) => r,
-        Ok(_) => f.map_or_else(R::default, |g| g(None)),
-        Err(e) => {
-            log.push(format!("EasyOS: {e}"));
-            f.map_or_else(R::default, |g| g(None))
+/// What the live or offline caller knows of the running system.
+struct Seen {
+    live: bool,
+    /// Live: `/etc/DISTRO_SPECS`.
+    specs: Option<Specs>,
+    pupstate: Option<Pupstate>,
+    /// The kernel's command line's (live) or limine.conf's (offline).
+    wkg: Wkg,
+}
+
+/// What was read off the partition.
+struct Collected {
+    wkg: Value,
+    session: Value,
+    distro: Value,
+    os: Option<OsRelease>,
+    arch: Option<String>,
+    read: bool,
+}
+
+/// Nothing read.
+impl Default for Collected {
+    fn default() -> Self {
+        Self {
+            wkg: Value::Null,
+            session: Value::Null,
+            distro: Value::Null,
+            os: None,
+            arch: None,
+            read: false,
         }
+    }
+}
+
+/// Reads the working directory DIR on the partition at BASE.
+fn collect(sys: &Sys, base: &str, dir: &str, m: &Seen, said: &mut Said) -> Collected {
+    // autorewritten
+    let at = join(base, dir);
+    let shown = match dir {
+        "" => "/".to_string(),
+        dir => format!("{dir}/"),
+    };
+    let w = WkgDir {
+        sys,
+        base,
+        dir,
+        at,
+        shown,
+    };
+    let (specs, source) = w.release(m, said);
+    check_specs(sys, &specs, &source, said);
+    let wkg = w.wkg_json(&specs, m, said);
+    let session = w.session_json(said);
+    Collected {
+        wkg,
+        session,
+        distro: distro_json(&specs, &source),
+        os: Some(os_release(&specs)),
+        arch: Some("x86_64".into()),
+        read: true,
+    }
+}
+
+/// The release in `DISTRO_SPECS`, read in SOURCE, checked: `EasyOS` 7.5 for
+/// amd64, 7.5.3 the one tried.
+fn check_specs(sys: &Sys, specs: &Specs, source: &str, said: &mut Said) {
+    // autorewritten
+    if !specs.is_easyos() {
+        said.refuse(
+            code::DISTRO,
+            format!(
+                "EasyOS: {source} has no DISTRO_NAME_NORMAL='EasyOS', so which system this is \
+                 isn't known"
+            ),
+        );
+    }
+    let in_series = |v: &str| v.strip_prefix(SERIES).is_some_and(|v| v.starts_with('.'));
+    match specs.version.as_deref() {
+        None => said.refuse(
+            code::DISTRO,
+            format!("EasyOS: no DISTRO_VERSION in {source}"),
+        ),
+        Some(v) if !in_series(v) => said.refuse(
+            code::DISTRO,
+            format!(
+                "EasyOS: DISTRO_VERSION is {v}: bko-holt supports EasyOS {SERIES} (Excalibur, \
+                 checked on {CHECKED}) only"
+            ),
+        ),
+        Some(CHECKED) => {}
+        Some(v) => said.warn(
+            sys,
+            code::VERSION,
+            format!(
+                "EasyOS: this is {v}; bko-holt's EasyOS support was checked on {CHECKED} (the \
+                 layout, the session and Limine's files are read as 7.5.3 has them)"
+            ),
+        ),
+    }
+    if let Some(arch) = specs.target_arch.as_deref().filter(|a| *a != "amd64") {
+        said.refuse(
+            code::DISTRO,
+            format!("EasyOS: DISTRO_TARGETARCH is {arch}: only amd64 is supported"),
+        );
+    }
+}
+
+/// boot.easyos.distro: the release, read in SOURCE.
+fn distro_json(specs: &Specs, source: &str) -> Value {
+    // autorewritten
+    Obj::new()
+        .set("source", source)
+        .set("name", specs.name.clone())
+        .set("name_normal", specs.name_normal.clone())
+        .set("version", specs.version.clone())
+        .set("binary_compat", specs.binary_compat.clone())
+        .set("compat_version", specs.compat_version.clone())
+        .set("target_arch", specs.target_arch.clone())
+        .build()
+}
+
+/// The working directory DIR on the partition at BASE.
+struct WkgDir<'a> {
+    sys: &'a Sys,
+    base: &'a str,
+    dir: &'a str,
+    /// Its path here.
+    at: String,
+    /// It in a message, with its slash.
+    shown: String,
+}
+
+impl WkgDir<'_> {
+    /// The path here of its file REL.
+    fn path(&self, rel: &str) -> String {
+        join(&self.at, rel)
+    }
+
+    /// The release, and where that was read: live `/etc/DISTRO_SPECS`;
+    /// offline the initrd's (a plain cpio), which says which sfs it mounts.
+    fn release(&self, m: &Seen, said: &mut Said) -> (Specs, String) {
+        // autorewritten
+        if m.live {
+            let specs = m.specs.clone().unwrap_or_default();
+            return (specs, DISTRO_SPECS.to_string());
+        }
+        let initrd = format!("{}{INITRD}", self.shown);
+        let cpio = self.sys.read_bytes(&self.path(INITRD));
+        if let Some(text) = cpio.as_deref().and_then(initrd_specs) {
+            return (parse_specs(&text), format!("{initrd} etc/DISTRO_SPECS"));
+        }
+        said.refuse(
+            code::DISTRO,
+            format!(
+                "EasyOS: {initrd} isn't a plain cpio with etc/DISTRO_SPECS (as 7.5.3's is), so \
+                 which release it boots, and so which sfs, isn't known"
+            ),
+        );
+        (Specs::default(), initrd)
+    }
+
+    /// boot.easyos.wkg, with what refuses the dump in it: a file the boot
+    /// needs missing, lockdown, an fscrypt policy, the session in zram.
+    fn wkg_json(&self, specs: &Specs, m: &Seen, said: &mut Said) -> Value {
+        // autorewritten
+        let (sys, shown) = (self.sys, &self.shown);
+        let [kernel, initrd, sfs] = self.boot_files(specs, said);
+        if self.has(LOCKDOWN) {
+            said.refuse(
+                code::LOCKDOWN,
+                format!(
+                    "EasyOS: {shown}{LOCKDOWN} is there: the next boot runs in lockdown (the \
+                     working partition unmounted, everything in RAM), so nothing of it would be \
+                     on the disk; remove it (the initrd menu's \"Remove lockdown\") and dump then"
+                ),
+            );
+        }
+        let fscrypt = self.check_fscrypt(said);
+        let zramtl = sys.read(&self.path(ZRAMTL));
+        if m.live {
+            let unknown = Pupstate::default();
+            let pupstate = m.pupstate.as_ref().unwrap_or(&unknown);
+            if let Some(why) = zram_refusal(zramtl.as_deref(), pupstate) {
+                said.refuse(code::ZRAM, why);
+            }
+        }
+        let fsckme = self.has(FSCKME);
+        if !m.live && fsckme {
+            said.warn(
+                sys,
+                code::UNCLEAN,
+                format!(
+                    "EasyOS: {shown}{FSCKME} is there: EasyOS wasn't shut down cleanly, so the \
+                     session may be as a power cut left it"
+                ),
+            );
+        }
+        // A second look, after the walk: what the dump records.
+        let lockdown = self.has(LOCKDOWN);
+        // Whether the partition's root has lost+found: the image's ext4
+        // (made by its author) has none, and load's mke2fs makes one, which
+        // load then removes (load/easyos.rs, `lost_found_cmd`).
+        let lost_found = self.is_real_dir(&join(self.base, "lost+found"));
+        Obj::new()
+            .set("read", true)
+            .set("kernel", kernel)
+            .set("initrd", initrd)
+            .set("sfs", sfs)
+            .set("zramtl", zramtl.as_deref().map(str::trim))
+            .set("lockdown_flg", lockdown)
+            .set("fsckme_flg", fsckme)
+            .set("root_lost_found", lost_found)
+            .set("fscrypt", fscrypt)
+            .build()
+    }
+
+    /// The kernel, the initrd and the sfs the initrd mounts (SPECS's: where
+    /// the first boot moved it, else, never booted, easy.sfs in the
+    /// directory).
+    fn boot_files(&self, specs: &Specs, said: &mut Said) -> [Value; 3] {
+        // autorewritten
+        let shown = &self.shown;
+        let kernel = self.file_json(KERNEL);
+        let initrd = self.file_json(INITRD);
+        let moved = specs.sfs_rel();
+        let sfs = moved
+            .as_deref()
+            .map(|rel| self.file_json(rel))
+            .filter(|sfs| !sfs.is_null())
+            .unwrap_or_else(|| self.file_json(IMAGE_SFS));
+        for (file, what) in [(&kernel, KERNEL), (&initrd, INITRD)] {
+            if file.is_null() {
+                said.refuse(
+                    code::NOT_EASYOS,
+                    format!("EasyOS: the working directory {shown} has no {what}"),
+                );
+            }
+        }
+        if sfs.is_null() {
+            let moved = moved.map_or_else(
+                || "sfs/easyos/<compat>/<release>/easy_<version>_<arch>.sfs".to_string(),
+                |rel| join(self.dir, &rel),
+            );
+            said.refuse(
+                code::NOT_EASYOS,
+                format!(
+                    "EasyOS: the working directory {shown} has neither {IMAGE_SFS} nor {moved}: \
+                     the sfs this initrd mounts isn't there"
+                ),
+            );
+        }
+        [kernel, initrd, sfs]
+    }
+
+    /// The path in the partition, size and SHA-256 of the directory's file
+    /// REL, or null when it isn't one.
+    fn file_json(&self, rel: &str) -> Value {
+        // autorewritten
+        let (sys, abs) = (self.sys, self.path(rel));
+        if !sys.is_file(&abs) || sys.readlink(&abs).is_some() {
+            return Value::Null;
+        }
+        Obj::new()
+            .set("path", join(self.dir, rel))
+            .set("size_bytes", sys.file_size(&abs))
+            .set("sha256", crate::bytes::sha256_file(&sys.p(&abs)).ok())
+            .build()
+    }
+
+    /// The directories with an fscrypt policy, of every one of the
+    /// partition: the backup is all of it.
+    fn check_fscrypt(&self, said: &mut Said) -> Vec<String> {
+        // autorewritten
+        let sys = self.sys;
+        let (enc, unread) = fscrypt_dirs(sys, self.base, &|dir| dir_flags(sys, dir));
+        if !enc.is_empty() {
+            said.refuse(
+                code::FSCRYPT,
+                format!(
+                    "EasyOS: an fscrypt policy (EasyOS's folder encryption, set with a boot \
+                     password, or fscryptctl's) is on the working partition's {}: the files \
+                     there are kept encrypted on the disk, under keys of that password, and a \
+                     restore can't make the same encrypted names, contents and policies again, \
+                     so it wouldn't be the source's; bko-holt supports EasyOS installed with no \
+                     password (ENTER at the first boot's password prompt) and no other policy",
+                    some_of(&enc)
+                ),
+            );
+        }
+        if !unread.is_empty() {
+            said.refuse(
+                code::FSCRYPT,
+                format!(
+                    "EasyOS: whether the working partition's {} has an fscrypt policy couldn't be \
+                     read (its inode flags or its entries), so whether the backup would be of \
+                     encrypted files isn't known",
+                    some_of(&unread)
+                ),
+            );
+        }
+        enc
+    }
+
+    /// boot.easyos.session: the overlay's upper and its work directory.
+    fn session_json(&self, said: &mut Said) -> Value {
+        // autorewritten
+        let (sys, shown) = (self.sys, &self.shown);
+        let upper = self.path(UPPER);
+        let work = self.path(TEMPWORK);
+        if !self.is_real_dir(&upper) {
+            said.refuse(
+                code::SESSION,
+                format!(
+                    "EasyOS: the working directory {shown} has no {UPPER}/: EasyOS hasn't booted \
+                     from it, or this is an older layout (before 2025's .session/session1)"
+                ),
+            );
+        }
+        // overlayfs's own work/ (and whatever a boot left): load restores it
+        // empty, as EasyOS's initrd empties it at each boot; said, no warning.
+        let work_entries = sys.list(&work);
+        let count = if sys.is_dir(&upper) {
+            crate::puppy::count_upper(&sys.p(&upper))
+        } else {
+            None
+        };
+        let count = count.as_ref();
+        Obj::new()
+            .set("upper", sys.is_dir(&upper))
+            .set("tempwork", sys.is_dir(&work))
+            .set("tempwork_entries", work_entries)
+            .set("upper_entries", count.map(|c| c.entries))
+            .set("whiteouts", count.map(|c| c.whiteouts))
+            .set("other_devices", count.map(|c| c.other_devices))
+            .build()
+    }
+
+    fn has(&self, rel: &str) -> bool {
+        self.sys.exists(&self.path(rel))
+    }
+
+    /// Whether ABS is a directory, and no link to one.
+    fn is_real_dir(&self, abs: &str) -> bool {
+        self.sys.is_dir(abs) && self.sys.readlink(abs).is_none()
     }
 }
 
@@ -926,39 +1254,6 @@ fn sources_of(f: &Found, at: &str, live: bool) -> Vec<BackupSource> {
     out
 }
 
-/// What the live or offline caller knows of the running system.
-struct Seen {
-    live: bool,
-    /// Live: /etc/DISTRO_SPECS.
-    specs: Option<Specs>,
-    pupstate: Option<Pupstate>,
-    /// The kernel's command line's (live) or limine.conf's (offline).
-    wkg: Wkg,
-}
-
-/// What was read off the partition.
-struct Collected {
-    wkg: Value,
-    session: Value,
-    distro: Value,
-    os: Option<OsRelease>,
-    arch: Option<String>,
-    read: bool,
-}
-
-impl Default for Collected {
-    fn default() -> Self {
-        Self {
-            wkg: Value::Null,
-            session: Value::Null,
-            distro: Value::Null,
-            os: None,
-            arch: None,
-            read: false,
-        }
-    }
-}
-
 /// boot.easyos and what goes with it in the rest of the dump.
 pub struct Dump {
     pub json: Value,
@@ -1000,173 +1295,6 @@ fn finish(
         arch,
         refusals,
     }
-}
-
-/// A file's size and SHA-256, or null when it isn't one.
-fn file_json(sys: &Sys, abs: &str, rel: &str) -> Value {
-    if !sys.is_file(abs) || sys.readlink(abs).is_some() {
-        return Value::Null;
-    }
-    Obj::new()
-        .set("path", rel)
-        .set("size_bytes", sys.file_size(abs))
-        .set("sha256", sha(sys, abs))
-        .build()
-}
-
-/// The release in DISTRO_SPECS checked: EasyOS 7.5 for amd64, 7.5.3 the one
-/// tried.
-fn check_specs(sys: &Sys, specs: &Specs, source: &str, said: &mut Said) {
-    if !specs.is_easyos() {
-        said.refuse(code::DISTRO, format!("EasyOS: {source} has no DISTRO_NAME_NORMAL='EasyOS', so which system this is isn't known"));
-    }
-    match specs.version.as_deref() {
-        Some(v) if v.strip_prefix(SERIES).is_some_and(|r| r.starts_with('.')) => {
-            if v != CHECKED {
-                said.warn(sys, code::VERSION, format!("EasyOS: this is {v}; bko-holt's EasyOS support was checked on {CHECKED} (the layout, the session and Limine's files are read as 7.5.3 has them)"));
-            }
-        }
-        Some(v) => said.refuse(code::DISTRO, format!("EasyOS: DISTRO_VERSION is {v}: bko-holt supports EasyOS {SERIES} (Excalibur, checked on {CHECKED}) only")),
-        None => said.refuse(code::DISTRO, format!("EasyOS: no DISTRO_VERSION in {source}")),
-    }
-    if let Some(a) = specs.target_arch.as_deref().filter(|a| *a != "amd64") {
-        said.refuse(
-            code::DISTRO,
-            format!("EasyOS: DISTRO_TARGETARCH is {a}: only amd64 is supported"),
-        );
-    }
-}
-
-/// Reads the working directory DIR on the partition at BASE.
-fn collect(sys: &Sys, base: &str, dir: &str, m: &Seen, said: &mut Said) -> Collected {
-    let mut c = Collected {
-        read: true,
-        ..Collected::default()
-    };
-    let d = join(base, dir);
-    let shown = if dir.is_empty() {
-        "/".to_string()
-    } else {
-        format!("{dir}/")
-    };
-    // The release: live /etc/DISTRO_SPECS; offline the initrd's (a plain
-    // cpio), which says which sfs it mounts.
-    let (specs, source) = if m.live {
-        (
-            m.specs.clone().unwrap_or_default(),
-            DISTRO_SPECS.to_string(),
-        )
-    } else {
-        let from_initrd = sys
-            .read_bytes(&join(&d, INITRD))
-            .as_deref()
-            .and_then(initrd_specs)
-            .map(|t| parse_specs(&t));
-        match from_initrd {
-            Some(sp) => (sp, format!("{shown}{INITRD} etc/DISTRO_SPECS")),
-            None => {
-                said.refuse(code::DISTRO, format!("EasyOS: {shown}{INITRD} isn't a plain cpio with etc/DISTRO_SPECS (as 7.5.3's is), so which release it boots, and so which sfs, isn't known"));
-                (Specs::default(), format!("{shown}{INITRD}"))
-            }
-        }
-    };
-    check_specs(sys, &specs, &source, said);
-    c.arch = Some("x86_64".into());
-    c.distro = Obj::new()
-        .set("source", source)
-        .set("name", specs.name.clone())
-        .set("name_normal", specs.name_normal.clone())
-        .set("version", specs.version.clone())
-        .set("binary_compat", specs.binary_compat.clone())
-        .set("compat_version", specs.compat_version.clone())
-        .set("target_arch", specs.target_arch.clone())
-        .build();
-    c.os = Some(os_release(&specs));
-    // The kernel, the initrd and the sfs the initrd mounts: where the first
-    // boot moved it, else (never booted) easy.sfs in the directory.
-    let kernel = file_json(sys, &join(&d, KERNEL), &join(dir, KERNEL));
-    let initrd = file_json(sys, &join(&d, INITRD), &join(dir, INITRD));
-    let moved = specs.sfs_rel().map(|r| join(dir, &r));
-    let sfs = moved
-        .as_deref()
-        .map(|r| file_json(sys, &join(base, r), r))
-        .filter(|v| !v.is_null())
-        .unwrap_or_else(|| file_json(sys, &join(&d, IMAGE_SFS), &join(dir, IMAGE_SFS)));
-    for (v, what) in [(&kernel, KERNEL), (&initrd, INITRD)] {
-        if v.is_null() {
-            said.refuse(
-                code::NOT_EASYOS,
-                format!("EasyOS: the working directory {shown} has no {what}"),
-            );
-        }
-    }
-    if sfs.is_null() {
-        said.refuse(code::NOT_EASYOS, format!("EasyOS: the working directory {shown} has neither {IMAGE_SFS} nor {}: the sfs this initrd mounts isn't there", moved.as_deref().unwrap_or("sfs/easyos/<compat>/<release>/easy_<version>_<arch>.sfs")));
-    }
-    // Lockdown, fscrypt and the session's mode.
-    if sys.exists(&join(&d, LOCKDOWN)) {
-        said.refuse(code::LOCKDOWN, format!("EasyOS: {shown}{LOCKDOWN} is there: the next boot runs in lockdown (the working partition unmounted, everything in RAM), so nothing of it would be on the disk; remove it (the initrd menu's \"Remove lockdown\") and dump then"));
-    }
-    // Every directory of the partition: the backup is all of it.
-    let (enc, unread) = fscrypt_dirs(sys, base, &|p| dir_flags(sys, p));
-    if !enc.is_empty() {
-        said.refuse(code::FSCRYPT, format!("EasyOS: an fscrypt policy (EasyOS's folder encryption, set with a boot password, or fscryptctl's) is on the working partition's {}: the files there are kept encrypted on the disk, under keys of that password, and a restore can't make the same encrypted names, contents and policies again, so it wouldn't be the source's; bko-holt supports EasyOS installed with no password (ENTER at the first boot's password prompt) and no other policy", some_of(&enc)));
-    }
-    if !unread.is_empty() {
-        said.refuse(code::FSCRYPT, format!("EasyOS: whether the working partition's {} has an fscrypt policy couldn't be read (its inode flags or its entries), so whether the backup would be of encrypted files isn't known", some_of(&unread)));
-    }
-    let zramtl = sys.read(&join(&d, ZRAMTL));
-    if m.live {
-        if let Some(r) = zram_refusal(
-            zramtl.as_deref(),
-            m.pupstate.as_ref().unwrap_or(&Pupstate::default()),
-        ) {
-            said.refuse(code::ZRAM, r);
-        }
-    }
-    let fsckme = sys.exists(&join(&d, FSCKME));
-    if !m.live && fsckme {
-        said.warn(sys, code::UNCLEAN, format!("EasyOS: {shown}{FSCKME} is there: EasyOS wasn't shut down cleanly, so the session may be as a power cut left it"));
-    }
-    c.wkg = Obj::new()
-        .set("read", true)
-        .set("kernel", kernel)
-        .set("initrd", initrd)
-        .set("sfs", sfs)
-        .set("zramtl", zramtl.as_deref().map(str::trim))
-        .set("lockdown_flg", sys.exists(&join(&d, LOCKDOWN)))
-        .set("fsckme_flg", fsckme)
-        // Whether the partition's root has lost+found: the image's ext4
-        // (made by its author) has none, and load's mke2fs makes one, which
-        // load then removes (load/easyos.rs, `lost_found_cmd`).
-        .set("root_lost_found", {
-            let lf = join(base, "lost+found");
-            sys.is_dir(&lf) && sys.readlink(&lf).is_none()
-        })
-        .set("fscrypt", enc)
-        .build();
-    // The session: the overlay's upper and its work directory.
-    let upper = join(&d, UPPER);
-    let work = join(&d, TEMPWORK);
-    if !sys.is_dir(&upper) || sys.readlink(&upper).is_some() {
-        said.refuse(code::SESSION, format!("EasyOS: the working directory {shown} has no {UPPER}/: EasyOS hasn't booted from it, or this is an older layout (before 2025's .session/session1)"));
-    }
-    // overlayfs's own work/ (and whatever a boot left): load restores it
-    // empty, as EasyOS's initrd empties it at each boot; said, no warning.
-    let work_entries = sys.list(&work);
-    let count = sys
-        .is_dir(&upper)
-        .then(|| crate::puppy::count_upper(&sys.p(&upper)))
-        .flatten();
-    c.session = Obj::new()
-        .set("upper", sys.is_dir(&upper))
-        .set("tempwork", sys.is_dir(&work))
-        .set("tempwork_entries", work_entries)
-        .set("upper_entries", count.as_ref().map(|x| x.entries))
-        .set("whiteouts", count.as_ref().map(|x| x.whiteouts))
-        .set("other_devices", count.as_ref().map(|x| x.other_devices))
-        .build();
-    c
 }
 
 fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {

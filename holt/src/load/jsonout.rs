@@ -588,56 +588,66 @@ fn reformat_possible(v: &Value) -> bool {
         .any(|p| matches!(p.str_field("reason"), Some("not_linux" | "own_tools")))
 }
 
-/// START and every source device under it: the slaves of a mapping, the members
-/// of an array, the chunks of a softraid volume, and the array or volume that a
-/// partition is on.
-fn stacked_on(layout: &Layout, start: &str) -> Vec<String> {
-    let mut all = vec![start.to_string()];
-    let mut i = 0;
-    while i < all.len() && i < 64 {
-        let mut under = layout.slaves(&all[i]);
-        for sect in ["md_arrays", "softraid_volumes"] {
-            for v in layout.arr(&["storage", sect]) {
-                if v.get_str("name") == Some(all[i].as_str()) {
-                    let chunks = v.arr_at(&["softraid", "chunks"]).iter();
-                    under.extend(chunks.filter_map(Value::as_str).map(str::to_string));
-                } else if ["partitions", "label_partitions"].iter().any(|k| {
-                    let mut parts = v.arr_at(&[k]).iter();
-                    parts.any(|p| p.get_str("name") == Some(all[i].as_str()))
-                }) {
-                    under.extend(v.get_str("name").map(str::to_string));
-                }
+/// The partitions of DEVICE, a BSD disklabel's too.
+fn partitions_of(device: &Value) -> impl Iterator<Item = &Value> {
+    let kinds = ["partitions", "label_partitions"];
+    kinds.into_iter().flat_map(|kind| device.arr_at(&[kind]))
+}
+
+/// The source devices right under DEV: the slaves of a mapping, the members
+/// of an array, the chunks of a softraid volume, and the array or volume that
+/// a partition is on.
+fn right_under(layout: &Layout, dev: &str) -> Vec<String> {
+    // autorewritten
+    let is_dev = |d: &Value| d.get_str("name") == Some(dev);
+    let mut under = layout.slaves(dev);
+    for section in ["md_arrays", "softraid_volumes"] {
+        for volume in layout.arr(&["storage", section]) {
+            if is_dev(volume) {
+                let chunks = volume.arr_at(&["softraid", "chunks"]).iter();
+                under.extend(chunks.filter_map(Value::as_str).map(str::to_string));
+            } else if partitions_of(volume).any(is_dev) {
+                under.extend(volume.get_str("name").map(str::to_string));
             }
         }
-        for s in under {
-            if !all.contains(&s) {
-                all.push(s);
-            }
-        }
-        i += 1;
     }
-    all
+    under
+}
+
+/// START and every source device under it, level by level (`right_under`).
+/// Only the first 64 are looked under, whatever the dump says.
+fn stacked_on(layout: &Layout, start: &str) -> Vec<String> {
+    // autorewritten
+    let mut stack = vec![start.to_string()];
+    for i in 0..64 {
+        let Some(dev) = stack.get(i) else { break };
+        for under in right_under(layout, dev) {
+            if !stack.contains(&under) {
+                stack.push(under);
+            }
+        }
+    }
+    stack
 }
 
 /// The mount points of the source's fstab (non-swap, absolute) that sit on
 /// any of DEVS (source names) or on what's stacked under them.
 fn mounts_on(layout: &Layout, devs: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for e in layout.arr(&["storage", "fstab"]) {
-        let (Some(file), Some(r)) = (e.get_str("file"), e.get_str("resolves_to")) else {
+    // autorewritten
+    let mut mounts: Vec<String> = Vec::new();
+    for entry in layout.arr(&["storage", "fstab"]) {
+        let (Some(at), Some(dev)) = (entry.get_str("file"), entry.get_str("resolves_to")) else {
             continue;
         };
-        if !file.starts_with('/')
-            || e.get_str("type") == Some("swap")
-            || out.iter().any(|m| m == file)
+        if at.starts_with('/')
+            && entry.get_str("type") != Some("swap")
+            && !mounts.iter().any(|m| m == at)
+            && stacked_on(layout, dev).iter().any(|d| devs.contains(d))
         {
-            continue;
-        }
-        if stacked_on(layout, r).iter().any(|x| devs.contains(x)) {
-            out.push(file.to_string());
+            mounts.push(at.to_string());
         }
     }
-    out
+    mounts
 }
 
 /// What the source disk D held: the mount points on it (the plan's
@@ -649,35 +659,11 @@ fn mounts_on(layout: &Layout, devs: &[String]) -> Vec<String> {
 /// weren't mounted, but none at `/` (an old boot environment, another machine's
 /// copy) or where something else was.
 fn held_by(layout: &Layout, d: &Disk) -> (Vec<String>, bool) {
-    // Its partitions, the BSDs' disklabel partitions, where their filesystems
-    // are, and what GELI opened of them.
-    let mut devs: Vec<String> = Vec::new();
-    for x in layout.device(&d.name) {
-        let parts = ["partitions", "label_partitions"];
-        let parts = parts.iter().flat_map(|k| x.arr_at(&[k]));
-        for y in std::iter::once(x).chain(parts) {
-            let names = [y.get_str("name"), y.str_at(&["geli", "provider"])];
-            devs.extend(names.into_iter().flatten().map(str::to_string));
-        }
-    }
-    let on = |x: &str| stacked_on(layout, x).iter().any(|y| devs.contains(y));
-
-    let imported = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
-    let labels = layout.arr(&["storage", "zfs", "pools_from_labels"]).iter();
-    let pools: Vec<&str> = labels
-        .filter(|l| {
-            !matches!(
-                label_pool(l, imported),
-                LabelPool::Aux | LabelPool::Namesake(_)
-            )
-        })
-        .filter(|l| {
-            let mut members = l.arr_at(&["member_devices"]).iter();
-            members.any(|m| m.as_str().is_some_and(on))
-        })
-        .filter_map(|l| l.get_str("name"))
-        .collect();
-    let in_pool = |name: &str| pools.contains(&name.split('/').next().unwrap_or(name));
+    // autorewritten
+    let devs = devices_of(layout, d);
+    let on_disk = |dev: &str| stacked_on(layout, dev).iter().any(|x| devs.contains(x));
+    let pools = pools_on(layout, on_disk);
+    let in_pool = |dataset: &str| pools.contains(&pool_of(dataset));
 
     let mounts = layout.arr(&["storage", "mounts"]);
     let mounted = mounts
@@ -685,125 +671,158 @@ fn held_by(layout: &Layout, d: &Disk) -> (Vec<String>, bool) {
         .filter(|m| m.get("alias_of").is_none())
         .filter(|m| match m.get_str("fstype") {
             Some("zfs") => m.get_str("source").is_some_and(in_pool),
-            _ => covered::devices(&layout.v, m).into_iter().any(on),
+            _ => covered::devices(&layout.v, m).into_iter().any(on_disk),
         })
         .filter_map(|m| m.get_str("target"));
-    let datasets = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
-    let idle = datasets
-        .filter(|x| x.get_str("name").is_some_and(in_pool) && x.get_str("canmount") != Some("off"))
-        .filter_map(|x| x.get_str("mountpoint"))
-        .filter(|at| *at != "/" && !mounts.iter().any(|m| m.get_str("target") == Some(*at)));
-    let mut out = mounts_on(layout, &devs);
-    for at in mounted.chain(idle).filter(|at| at.starts_with('/')) {
-        if !out.iter().any(|m| m == at) {
-            out.push(at.to_string());
-        }
-    }
+    let taken = |at: &str| mounts.iter().any(|m| m.get_str("target") == Some(at));
+    let not_mounted = layout
+        .arr(&["storage", "zfs", "tools", "datasets"])
+        .iter()
+        .filter(|ds| ds.get_str("name").is_some_and(in_pool))
+        .filter(|ds| ds.get_str("canmount") != Some("off"))
+        .filter_map(|ds| ds.get_str("mountpoint"))
+        .filter(|at| *at != "/" && !taken(at));
+    let in_fstab = mounts_on(layout, &devs);
+    let seen = mounted.chain(not_mounted).filter(|at| at.starts_with('/'));
+    let held = each_once(in_fstab.iter().map(String::as_str).chain(seen));
 
     // A system whose backup is its own tree may have had no `/` on a disk (Tiny
     // Hat, Ubuntu Core, ZimaOS): all files backed up there are the system's.  An
     // image of a raw volume or partition may be a data disk's.
-    let own = covered::tree_of(&layout.v).is_some();
+    let own_tree = covered::tree_of(&layout.v).is_some();
+    let of_system = |source: &Value| {
+        if own_tree {
+            source.get_str("fstype") != Some("raw")
+        } else {
+            source.get_str("path") == Some("/")
+        }
+    };
     let mut sources = layout.arr(&["storage", "backup_sources"]).iter();
-    let system = out.iter().any(|m| m == "/")
-        || sources.any(|b| {
-            let of_it = if own {
-                b.get_str("fstype") != Some("raw")
-            } else {
-                b.get_str("path") == Some("/")
-            };
-            of_it && b.get_str("device").is_some_and(on)
-        });
-    (out, system)
+    let system = held.iter().any(|at| at == "/")
+        || sources.any(|b| of_system(b) && b.get_str("device").is_some_and(on_disk));
+    (held, system)
+}
+
+/// The source devices that are disk D's own: itself, its partitions, the BSDs'
+/// disklabel partitions, where their filesystems are, and what GELI opened of
+/// them.
+fn devices_of(layout: &Layout, d: &Disk) -> Vec<String> {
+    // autorewritten
+    let Some(disk) = layout.device(&d.name) else {
+        return Vec::new();
+    };
+    std::iter::once(disk)
+        .chain(partitions_of(disk))
+        .flat_map(|x| [x.get_str("name"), x.str_at(&["geli", "provider"])])
+        .flatten()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The ZFS pools with a member that is `ON_DISK`, by their labels: not a hot
+/// spare's or a cache device's label, nor that of another pool with an
+/// imported one's name.
+fn pools_on(layout: &Layout, on_disk: impl Fn(&str) -> bool) -> Vec<&str> {
+    // autorewritten
+    let imported = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+    layout
+        .arr(&["storage", "zfs", "pools_from_labels"])
+        .iter()
+        .filter(|label| match label_pool(label, imported) {
+            LabelPool::Aux | LabelPool::Namesake(_) => false,
+            LabelPool::Imported | LabelPool::NotImported => true,
+        })
+        .filter(|label| {
+            let mut members = label.arr_at(&["member_devices"]).iter();
+            members.any(|m| m.as_str().is_some_and(&on_disk))
+        })
+        .filter_map(|label| label.get_str("name"))
+        .collect()
+}
+
+/// The pool that ZFS dataset DATASET is in.
+fn pool_of(dataset: &str) -> &str {
+    dataset.split_once('/').map_or(dataset, |(pool, _)| pool)
+}
+
+/// Each of NAMES once, where it comes first.
+fn each_once<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut once: Vec<String> = Vec::new();
+    for name in names {
+        if !once.iter().any(|n| n == name) {
+            once.push(name.to_string());
+        }
+    }
+    once
 }
 
 /// The keys a person answers, grouped (holt-json.md, the plan's `keys`):
 /// the builders' (LUKS, kept headers, GELI, softraid), then each ZFS
 /// encryption root the plan makes.
 fn keys_json(layout: &Layout, opts: &Options, p: &Planned) -> Value {
-    let mut asks: Vec<KeyAsk> = p.built.keys.clone();
-    asks.extend(zfs_key_asks(layout, opts, &p.built, &p.problems));
-    let mut groups: Vec<(String, Vec<&KeyAsk>)> = Vec::new();
-    for a in &asks {
+    // autorewritten
+    let zfs = zfs_key_asks(layout, opts, &p.built, &p.problems);
+    let mut groups: Vec<Vec<&KeyAsk>> = Vec::new();
+    for ask in p.built.keys.iter().chain(&zfs) {
         match groups
             .iter_mut()
-            .find(|(g, members)| *g == a.group && members.first().is_some_and(|m| m.kind == a.kind))
+            .find(|g| g[0].group == ask.group && g[0].kind == ask.kind)
         {
-            Some((_, members)) => members.push(a),
-            None => groups.push((a.group.clone(), vec![a])),
+            Some(group) => group.push(ask),
+            None => groups.push(vec![ask]),
         }
     }
-    let datasets = layout.arr(&["storage", "zfs", "tools", "datasets"]);
-    let out: Vec<Value> = groups
-        .iter()
-        .map(|(g, members)| {
-            let first = members[0];
-            let mut names: Vec<String> = Vec::new();
-            let mut devices: Vec<String> = Vec::new();
-            for m in members {
-                for n in &m.names {
-                    if !names.contains(n) {
-                        names.push(n.clone());
-                    }
-                }
-                for d in &m.devices {
-                    if !devices.contains(d) {
-                        devices.push(d.clone());
-                    }
-                }
-            }
-            let provides: Vec<String> = members
-                .iter()
-                .flat_map(|m| m.provides.iter().cloned())
-                .collect();
-            let holds: Vec<String> = if first.kind == "zfs" {
-                // Each mount point once, of the datasets that mount (a
-                // pool's own dataset at / with canmount=off holds nothing).
-                let mut holds: Vec<String> = Vec::new();
-                for m in datasets
-                    .iter()
-                    .filter(|d| {
-                        d.get_str("name")
-                            .is_some_and(|n| n == g || n.starts_with(&format!("{g}/")))
-                            && d.get_str("canmount") != Some("off")
-                    })
-                    .filter_map(|d| d.get_str("mountpoint").filter(|m| m.starts_with('/')))
-                {
-                    if !holds.iter().any(|h| h == m) {
-                        holds.push(m.to_string());
-                    }
-                }
-                holds
-            } else {
-                mounts_on(layout, &provides)
-            };
-            let unlock = if members.iter().any(|m| m.unlock == "passphrase") {
-                "passphrase"
-            } else {
-                first.unlock
-            };
-            Obj::new()
-                .set("group", g.as_str())
-                .set("kind", first.kind)
-                .set("names", names)
-                .set("devices", devices)
-                .set("holds", holds)
-                .set("unlock", unlock)
-                .set("given", members.iter().all(|m| m.given))
-                .set("new_ok", first.kind != "luks_kept_header")
-                .set(
-                    "min_bytes",
-                    members.iter().map(|m| m.min_bytes).max().unwrap_or(1),
-                )
-                .set(
-                    "max_bytes",
-                    members.iter().map(|m| m.max_bytes).min().unwrap_or(512),
-                )
-                .set("shared_at_boot", members.len() > 1)
-                .build()
-        })
-        .collect();
-    Value::Arr(out)
+    Value::Arr(groups.iter().map(|g| key_json(layout, g)).collect())
+}
+
+/// One of the plan's `keys`: the asks of one group (at least one), all of one
+/// kind.
+fn key_json(layout: &Layout, asks: &[&KeyAsk]) -> Value {
+    // autorewritten
+    let (group, kind) = (asks[0].group.as_str(), asks[0].kind);
+    let names = asks.iter().flat_map(|a| &a.names).map(String::as_str);
+    let devices = asks.iter().flat_map(|a| &a.devices).map(String::as_str);
+    let holds = if kind == "zfs" {
+        mounts_below(layout, group)
+    } else {
+        let provides = asks.iter().flat_map(|a| a.provides.iter().cloned());
+        mounts_on(layout, &provides.collect::<Vec<_>>())
+    };
+    let unlock = if asks.iter().any(|a| a.unlock == "passphrase") {
+        "passphrase"
+    } else {
+        asks[0].unlock
+    };
+    Obj::new()
+        .set("group", group)
+        .set("kind", kind)
+        .set("names", each_once(names))
+        .set("devices", each_once(devices))
+        .set("holds", holds)
+        .set("unlock", unlock)
+        .set("given", asks.iter().all(|a| a.given))
+        .set("new_ok", kind != "luks_kept_header")
+        // What every one of them takes.
+        .set("min_bytes", asks.iter().map(|a| a.min_bytes).max())
+        .set("max_bytes", asks.iter().map(|a| a.max_bytes).min())
+        .set("shared_at_boot", asks.len() > 1)
+        .build()
+}
+
+/// Each mount point once, of ZFS dataset ROOT and those below it that mount
+/// (a pool's own dataset at / with canmount=off holds nothing).
+fn mounts_below(layout: &Layout, root: &str) -> Vec<String> {
+    // autorewritten
+    let in_root = |name: &str| {
+        name.strip_prefix(root)
+            .is_some_and(|below| below.is_empty() || below.starts_with('/'))
+    };
+    let datasets = layout.arr(&["storage", "zfs", "tools", "datasets"]).iter();
+    let mounts = datasets
+        .filter(|ds| ds.get_str("name").is_some_and(in_root))
+        .filter(|ds| ds.get_str("canmount") != Some("off"))
+        .filter_map(|ds| ds.get_str("mountpoint"));
+    each_once(mounts.filter(|at| at.starts_with('/')))
 }
 
 /// Each ZFS encryption root the plan makes, as a key ask (the plan's
@@ -816,6 +835,11 @@ pub(crate) fn zfs_key_asks(
     built: &super::commands::Built,
     problems: &super::codes::Problems,
 ) -> Vec<KeyAsk> {
+    // autorewritten
+    use super::codes::ProblemCode;
+    // A pool's own dataset (rpool, the usual encryption root) is made by zpool
+    // create: it's in `pools`, not `datasets`.
+    let made = |name: &str| built.datasets.iter().chain(&built.pools).any(|d| d == name);
     let mut asks = Vec::new();
     for ds in layout.arr(&["storage", "zfs", "tools", "datasets"]) {
         let Some(name) = ds.get_str("name") else {
@@ -824,51 +848,54 @@ pub(crate) fn zfs_key_asks(
         if ds.get_str("encryptionroot") != Some(name) {
             continue;
         }
-        let pool = name.split('/').next().unwrap_or(name);
-        // A pool's own dataset (rpool, the usual encryption root) is made
-        // by zpool create: it's in `pools`, not `datasets`.
-        let here = |n: &str| built.datasets.iter().chain(&built.pools).any(|d| d == n);
-        let renamed = format!("{}{}", target::temp_pool_name(pool), &name[pool.len()..]);
-        if !here(name) && !here(&renamed) {
+        let pool = pool_of(name);
+        let renamed = target::temp_pool_name(pool) + &name[pool.len()..];
+        if !made(name) && !made(&renamed) {
             continue;
         }
-        let fmt = ds.get_str("keyformat").unwrap_or_default();
-        let refused = problems.iter().any(|x| {
-            x.code == super::codes::ProblemCode::KeyNeeded && x.str_field("name") == Some(name)
-        });
-        let unlock = match fmt {
-            "passphrase" => "passphrase",
-            _ if refused => "key_file_elsewhere",
-            _ => "temporary",
+        let format = ds.get_str("keyformat");
+        let refused = problems
+            .iter()
+            .any(|p| p.code == ProblemCode::KeyNeeded && p.str_field("name") == Some(name));
+        let unlock = if format == Some("passphrase") {
+            "passphrase"
+        } else if refused {
+            "key_file_elsewhere"
+        } else {
+            "temporary"
         };
-        let (min, max) = match fmt {
-            "raw" => (32, 32),
-            "hex" => (64, 64),
+        let (min_bytes, max_bytes) = match format {
+            Some("raw") => (32, 32),
+            Some("hex") => (64, 64),
             _ => (8, 512),
         };
-        let mut devices = Vec::new();
-        for d in &layout.disks {
-            for (dev, c) in std::iter::once((&d.name, &d.content))
-                .chain(d.parts.iter().map(|x| (&x.name, &x.content)))
-            {
-                if c.get_str("type") == Some("zfs_member") && c.get_str("label") == Some(pool) {
-                    devices.push(dev.clone());
-                }
-            }
-        }
         asks.push(KeyAsk {
             kind: "zfs",
             group: name.to_string(),
             names: vec![name.to_string()],
-            devices,
+            devices: members_of(layout, pool),
             provides: Vec::new(),
             unlock,
             given: opts.key_file(name).is_some(),
-            min_bytes: min,
-            max_bytes: max,
+            min_bytes,
+            max_bytes,
         });
     }
     asks
+}
+
+/// The disks and partitions that are members of ZFS pool POOL.
+fn members_of(layout: &Layout, pool: &str) -> Vec<String> {
+    // autorewritten
+    let devices = layout.disks.iter().flat_map(|d| {
+        let parts = d.parts.iter().map(|p| (&p.name, &p.content));
+        std::iter::once((&d.name, &d.content)).chain(parts)
+    });
+    devices
+        .filter(|(_, c)| c.get_str("type") == Some("zfs_member"))
+        .filter(|(_, c)| c.get_str("label") == Some(pool))
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 /// The LUKS2 tokens the restore doesn't bring back (TPM2, FIDO2, a
@@ -876,57 +903,42 @@ pub(crate) fn zfs_key_asks(
 /// LAYOUT is the one the stages build from: a disk that --leave-out-disk or
 /// --pools leaves out stays as it is, with its enrolments.
 pub(crate) fn tokens_json(layout: &Layout) -> Vec<Value> {
-    let v = &layout.v;
+    // autorewritten
     let mut out = Vec::new();
-    let mut devs: Vec<(String, Value)> = Vec::new();
-    for sect in ["disks", "md_arrays", "dm_devices"] {
-        for d in layout.arr(&["storage", sect]) {
-            for x in std::iter::once(d).chain(
-                d.get("partitions")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten(),
-            ) {
-                if let (Some(n), Some(c)) = (x.get_str("name"), x.get("content")) {
-                    devs.push((n.to_string(), c.clone()));
-                }
-            }
-        }
-    }
-    for (name, c) in devs {
-        if c.get_str("type") != Some("crypto_LUKS") || crate::luksheader::kept(v, &name).is_some() {
+    for dev in super::layout::all_devices(&layout.v) {
+        let (Some(name), Some(content)) = (dev.get_str("name"), dev.get("content")) else {
+            continue;
+        };
+        if content.get_str("type") != Some("crypto_LUKS")
+            || crate::luksheader::kept(&layout.v, name).is_some()
+        {
             continue;
         }
-        let container = layout
-            .arr(&["storage", "dm_devices"])
-            .iter()
-            .find(|d| {
-                d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt")
-                    && d.get("slaves")
-                        .and_then(Value::as_array)
-                        .is_some_and(|s| s.iter().any(|x| x.as_str() == Some(name.as_str())))
-            })
-            .and_then(|d| {
-                d.at(&["dm", "dm_name"])
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or(name);
-        for t in c
-            .get("tokens")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        let container = mapping_of(layout, name).unwrap_or(name);
+        for token in content.arr_at(&["tokens"]) {
             out.push(
                 Obj::new()
-                    .set("container", container.as_str())
-                    .set("kind", t.get_str("type"))
+                    .set("container", container)
+                    .set("kind", token.get_str("type"))
                     .build(),
             );
         }
     }
     out
+}
+
+/// The name of the mapping that opened LUKS container DEV on the source.
+fn mapping_of<'a>(layout: &'a Layout, dev: &str) -> Option<&'a str> {
+    // autorewritten
+    let on_dev = |d: &Value| {
+        let mut slaves = d.arr_at(&["slaves"]).iter();
+        slaves.any(|s| s.as_str() == Some(dev))
+    };
+    layout
+        .arr(&["storage", "dm_devices"])
+        .iter()
+        .find(|d| d.str_at(&["dm", "target"]) == Some("crypt") && on_dev(d))?
+        .str_at(&["dm", "dm_name"])
 }
 
 /// For each mount point --reformat could name, the types it could become

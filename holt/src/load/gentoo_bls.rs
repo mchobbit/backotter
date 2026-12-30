@@ -358,9 +358,7 @@ impl Builder<'_> {
         // notes on kernels without modules are wanted all the same.
         let mut cmds = Vec::new();
         if generator == Some("dracut") {
-            for (kernel, initrd) in &images {
-                cmds.extend(self.bls_image(t, kernel, esp, initrd));
-            }
+            cmds = self.bls_dracut(t, esp, &images);
         }
         if !unplain.is_empty() {
             return Vec::new();
@@ -375,21 +373,45 @@ impl Builder<'_> {
         cmds
     }
 
-    /// dracut's step for `kernel`'s image, `initrd` on the ESP; None, with a
-    /// note, for a kernel without modules, whose restored image stays.
-    fn bls_image(&mut self, t: &str, kernel: &Value, esp: &str, initrd: &str) -> Option<Cmd> {
+    /// dracut's step for each image of `images`, entries with their initrds:
+    /// one for an image that several entries name, for the first that has the
+    /// modules.  A note, once, on an image that none has them for.
+    fn bls_dracut(&mut self, t: &str, esp: &str, images: &[(&Value, &str)]) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        let mut remade = Vec::new();
+        let mut stay = Vec::new();
+        for (kernel, initrd) in images {
+            match self.bls_image(t, kernel, esp, initrd) {
+                Ok(_) if remade.contains(initrd) => {}
+                Ok(cmd) => {
+                    remade.push(*initrd);
+                    cmds.push(cmd);
+                }
+                Err(note) => stay.push((*initrd, note)),
+            }
+        }
+        for (initrd, note) in stay {
+            if !remade.contains(&initrd) && !self.notes.contains(&note) {
+                self.notes.push(note);
+            }
+        }
+        cmds
+    }
+
+    /// dracut's step for `kernel`'s image, `initrd` on the ESP; Err is the
+    /// note on a kernel without modules, whose restored image stays.
+    fn bls_image(&self, t: &str, kernel: &Value, esp: &str, initrd: &str) -> Result<Cmd, String> {
         // autorewritten
         let version = s(kernel, "version").unwrap_or_default();
         let image = format!("{esp}{initrd}");
         if kernel.get_bool("modules_installed") != Some(true) {
-            self.notes.push(format!(
+            return Err(format!(
                 "Gentoo: kernel {version} has no /lib/modules/{version}, so dracut can't remake \
                  its initramfs; the restored {image} stays"
             ));
-            return None;
         }
         let dracut = self.dracut_one(t, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB, &version, &image);
-        Some(dracut.why(format!(
+        Ok(dracut.why(format!(
             "kernel {version}'s initramfs on the ESP, where installkernel's bls layout put it and \
              systemd-boot's entry {} names it, with the restored image's modules and resume",
             bls_entry(kernel)
@@ -1746,6 +1768,34 @@ mod tests {
             vec![dracut(DRACUT_ONE_IMAGE, "", "/efi/i", "?")],
         );
         assert_eq!(bls(&[(KERNELS, bare)]), want);
+    }
+
+    /// An image that several entries name is remade once, for the first of
+    /// them, and one that stays is noted once.
+    #[test]
+    fn bls_entries_with_one_image() {
+        let entries = |modules: [bool; 3]| {
+            let entry = |(name, modules)| {
+                format!(
+                    r#"{{"entry": "{name}.conf", "version": "6.2", "token": "mid", "linux": "/mid/6.2/linux", "initrd": "/mid/6.2/initrd", "modules_installed": {modules}}}"#
+                )
+            };
+            let kernels: Vec<String> = ["b", "a", "c"]
+                .into_iter()
+                .zip(modules)
+                .map(entry)
+                .collect();
+            bls(&[(KERNELS, &format!("[{}]", kernels.join(", ")))])
+        };
+        let image = "/efi/mid/6.2/initrd";
+        let of = |entry: &str| vec![dracut(DRACUT_ONE_IMAGE, "6.2", image, entry)];
+        let remade = [remakes("/efi/mid/")];
+        assert_eq!(entries([true; 3]), sd_plan(&[], &remade, of("b.conf")));
+        let stays = [no_modules("6.2", image)];
+        assert_eq!(entries([false; 3]), sd_plan(&[], &stays, vec![]));
+        // Nothing says that an image stays which another entry has remade.
+        let last = entries([false, false, true]);
+        assert_eq!(last, sd_plan(&[], &remade, of("c.conf")));
     }
 
     /// Each initrd path that leaves the ESP is refused, whatever makes the

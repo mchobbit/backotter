@@ -1156,23 +1156,38 @@ pub fn home_of(text: &str, uid: u32) -> Option<String> {
 /// (holt-json.md, Secrets 6).  Only a regular file (lstat) is
 /// overwritten: anything else in its place is only unlinked.
 pub fn wipe_file(path: &Path) {
-    if let Ok(m) = fs::symlink_metadata(path) {
-        if m.is_file() {
-            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
-                let zeros = [0u8; 4096];
-                let mut left = m.len();
-                while left > 0 {
-                    let n = left.min(zeros.len() as u64) as usize;
-                    if f.write_all(&zeros[..n]).is_err() {
-                        break;
-                    }
-                    left -= n as u64;
+    // autorewritten
+    if let Some(m) = fs::symlink_metadata(path).ok().filter(|m| m.is_file()) {
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let zeros = [0u8; 4096];
+            let mut left = m.len();
+            while left > 0 {
+                let n = left.min(zeros.len() as u64) as usize;
+                if f.write_all(&zeros[..n]).is_err() {
+                    break;
                 }
-                let _ = f.sync_data();
+                left -= n as u64;
             }
+            let _ = f.sync_data();
         }
     }
     let _ = fs::remove_file(path);
+}
+
+/// A new file at PATH, 0600; an error if anything is there.
+fn new_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+}
+
+/// A new directory at DIR, 0700 whatever our umask.
+fn new_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// What is in DIR, as far as it can be read.
+fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(dir).into_iter().flatten().flatten()
 }
 
 /// The secret files a session writes (holt-json.md's open question 25):
@@ -1193,14 +1208,7 @@ pub fn is_secret_name(name: &str) -> bool {
 /// bko-rescue is doing then (holt-json.md's open question 25, review of
 /// 2026-12-10).
 pub fn secret_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out: Vec<PathBuf> = fs::read_dir(dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| is_secret_name(&e.file_name().to_string_lossy()))
-                .map(|e| e.path())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut out: Vec<PathBuf> = entries(dir).filter(|e| is_secret_name(&e.file_name().to_string_lossy())).map(|e| e.path()).collect();
     out.sort();
     out
 }
@@ -1212,14 +1220,13 @@ pub fn secret_files(dir: &Path) -> Vec<PathBuf> {
 /// (the events being written, the layout, the LUKS2 headers) stay.  The
 /// names wiped.
 pub fn wipe_secrets(dir: &Path) -> Vec<String> {
+    // autorewritten
     let mut gone = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if is_secret_name(&name) {
-                wipe_file(&e.path());
-                gone.push(name);
-            }
+    for e in entries(dir) {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if is_secret_name(&name) {
+            wipe_file(&e.path());
+            gone.push(name);
         }
     }
     gone.sort();
@@ -1230,22 +1237,21 @@ pub fn wipe_secrets(dir: &Path) -> Vec<String> {
 /// isn't there: a real directory (not a symlink), owned by `uid` when
 /// given.
 pub fn own_dir(dir: &Path, uid: Option<u32>) -> io::Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?,
+    // autorewritten
+    match new_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
+        made => made?,
     }
     let m = fs::symlink_metadata(dir)?;
     if !m.is_dir() {
         return Err(io::Error::other(format!("{} is not a directory", dir.display())));
     }
-    if m.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::other(format!("{} can be read by others (mode {:o})", dir.display(), m.permissions().mode() & 0o777)));
+    let mode = m.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(io::Error::other(format!("{} can be read by others (mode {mode:o})", dir.display())));
     }
-    if let Some(u) = uid {
-        if m.uid() != u {
-            return Err(io::Error::other(format!("{} isn't bko-rescue's own (owner {})", dir.display(), m.uid())));
-        }
+    if uid.is_some_and(|u| u != m.uid()) {
+        return Err(io::Error::other(format!("{} isn't bko-rescue's own (owner {})", dir.display(), m.uid())));
     }
     Ok(())
 }
@@ -1266,23 +1272,21 @@ pub struct Session {
 
 impl Session {
     pub fn new(base: &Path) -> io::Result<Session> {
+        // autorewritten
         own_dir(base, None)?;
         let pid = std::process::id();
         for i in 0..1000 {
             let d = base.join(format!("s-{pid}-{i}"));
-            match fs::DirBuilder::new().mode(0o700).create(&d) {
-                Ok(()) => {
-                    fs::set_permissions(&d, fs::Permissions::from_mode(0o700))?;
-                    let me = fs::symlink_metadata(&d)?.uid();
-                    // The base is ours too: made by us, or root's /run
-                    // made it for root, who we are.
-                    let s = Session { dir: d, keep: None };
-                    own_dir(base, Some(me))?;
-                    return Ok(s);
-                }
+            match new_dir(&d) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(e),
+                made => made?,
             }
+            let me = fs::symlink_metadata(&d)?.uid();
+            let s = Session { dir: d, keep: None };
+            // The base is ours too: made by us, or root's /run made it for
+            // root, who we are.
+            own_dir(base, Some(me))?;
+            return Ok(s);
         }
         Err(io::Error::other("no free name for bko-rescue's directory"))
     }
@@ -1302,32 +1306,38 @@ impl Session {
 
     /// A file of strings, one a line, for `report-bug --strip-file`.
     pub fn strip_file(&self, lines: &[String]) -> io::Result<PathBuf> {
-        let p = self.path("strip");
-        wipe_file(&p);
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
-        let written = lines.iter().try_for_each(|l| {
-            let one: String = l.chars().filter(|c| !c.is_control()).collect();
-            f.write_all(one.as_bytes())?;
-            f.write_all(b"\n")
-        });
-        if let Err(e) = written {
-            wipe_file(&p);
-            return Err(e);
-        }
-        Ok(p)
+        self.write_new("strip", |f| {
+            lines.iter().try_for_each(|l| {
+                let one: String = l.chars().filter(|c| !c.is_control()).collect();
+                f.write_all(one.as_bytes())?;
+                f.write_all(b"\n")
+            })
+        })
     }
 
     /// BYTES in a new 0600 file `name`, one of ours there wiped first
     /// (an old stick's layout, copied off its read-only folder).
     pub fn bytes_file(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        self.write_new(name, |f| f.write_all(bytes))
+    }
+
+    /// A new 0600 file `name`, one of ours there wiped first, for WRITE to
+    /// fill; wiped when that fails.
+    fn write_new(&self, name: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<PathBuf> {
         let p = self.path(name);
         wipe_file(&p);
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
-        if let Err(e) = f.write_all(bytes) {
-            wipe_file(&p);
-            return Err(e);
-        }
+        let mut f = new_file(&p)?;
+        write(&mut f).inspect_err(|_| wipe_file(&p))?;
         Ok(p)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let in_use = self.keep.is_some_and(|pid| pid.is_none_or(crate::term::ffi::exists));
+        if !in_use {
+            end_session(&self.dir);
+        }
     }
 }
 
@@ -1349,35 +1359,23 @@ pub fn wipe_dir(dir: &Path) {
 }
 
 fn wipe_in(dir: &Path, top: bool) {
+    // autorewritten
     let dev = fs::symlink_metadata(dir).ok().map(|m| m.dev());
-    if let Ok(rd) = fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            // symlink_metadata: a link is never followed.
-            match fs::symlink_metadata(&p) {
-                Ok(m) if m.is_dir() => {
-                    if top && e.file_name() == super::layout::HEADERS_DIR && Some(m.dev()) == dev {
-                        wipe_in(&p, false);
-                    } else {
-                        let _ = fs::remove_dir(&p);
-                    }
+    for e in entries(dir) {
+        let p = e.path();
+        // symlink_metadata: a link is never followed.
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => {
+                if top && e.file_name() == super::layout::HEADERS_DIR && Some(m.dev()) == dev {
+                    wipe_in(&p, false);
+                } else {
+                    let _ = fs::remove_dir(&p);
                 }
-                _ => wipe_file(&p),
             }
+            _ => wipe_file(&p),
         }
     }
     let _ = fs::remove_dir(dir);
-}
-
-impl Drop for Session {
-    fn drop(&mut self) {
-        if let Some(pid) = self.keep {
-            if pid.is_none_or(crate::term::ffi::exists) {
-                return;
-            }
-        }
-        end_session(&self.dir);
-    }
 }
 
 #[cfg(test)]

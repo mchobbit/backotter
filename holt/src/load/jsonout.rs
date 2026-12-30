@@ -1585,368 +1585,864 @@ pub fn archiver_warning(line: &str) -> Option<(String, Option<String>)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::codes::{FailureCode, ProblemCode};
+    use super::super::fit::{self, By, DataFit, DiskFit, Fit, LvFit, PartFit};
+    use super::super::layout::sample;
+    use super::super::plan::{self, JsonFacts};
+    use super::super::{Parsed, RUN_DIR, Stage, parse_args, status};
     use super::*;
+    use crate::bytes::sha256_hex;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
     use std::ffi::OsStr;
+    use std::io::{BufRead, BufReader, Read};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, ChildStdout, Command, Stdio};
 
-    fn s(a: &[&str]) -> Vec<String> {
+    // ---- helpers -----------------------------------------------------------
+
+    fn strings(a: &[&str]) -> Vec<String> {
         a.iter().map(ToString::to_string).collect()
     }
 
-    /// Every --json line is redacted once more: a repository URL's password
-    /// as `REDACTED` wherever it is in the document, the line still JSON.
-    #[test]
-    fn a_line_holds_no_url_password() {
-        let v = Obj::new()
-            .set("text", "x rest:https://u:s3cret@h/r y")
-            .set("tail", Value::Arr(vec![Value::from("\"sftp://a:b\\\"c@h/\" said")]))
-            .build();
-        let l = line(&v);
-        assert!(!l.contains("s3cret"), "{l}");
-        let back = crate::json::parse(l.trim_end()).unwrap();
-        assert_eq!(back.get_str("text"), Some("x rest:https://u:REDACTED@h/r y"));
+    fn parsed(text: &str) -> Value {
+        crate::json::parse(text).unwrap_or_else(|e| panic!("{}: {text}", e.message))
     }
 
-    /// A --json line hides what load.log and a bug report hide (audit
-    /// P-7): a heredoc's CIFS fstab line inside a string, a pass= item;
-    /// the line is still JSON, and a document with none is as it was.
-    #[test]
-    fn a_line_holds_no_mount_secret() {
-        let text = "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs username=u,pass=Pw'1,uid=1 0 0\nEOF\n";
-        let v = Obj::new()
-            .set("text", text)
-            .set(
-                "argv",
-                Value::Arr(vec![Value::from("--secret"), Value::from("Pw2")]),
-            )
-            .build();
-        let l = line(&v);
-        assert!(!l.contains("Pw"), "{l}");
-        let back = crate::json::parse(l.trim_end()).unwrap();
-        assert_eq!(
-            back.get_str("text"),
-            Some(
-                "cat > /mnt/bko-target/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs <mount-options> 0 0\nEOF\n"
-            )
-        );
-        let plain = Obj::new()
-            .set("text", "mkfs.ext4 -L root /dev/sdq2")
-            .build();
-        assert_eq!(line(&plain), plain.compact() + "\n");
+    /// GOT is WANT, a JSON text (its white space aside): every key, in this
+    /// order, and null told from absent.
+    #[track_caller]
+    fn assert_json(got: impl Into<Value>, want: &str) {
+        assert_eq!(got.into().compact(), parsed(want).compact());
     }
 
-    #[test]
-    fn no_commit_values() {
-        assert_eq!(no_commit_value(None), None);
-        assert_eq!(no_commit_value(Some(OsStr::new(""))), None);
-        assert_eq!(no_commit_value(Some(OsStr::new("0"))), None);
-        for v in ["1", "yes", "true", "00", " 0", "0 ", "no", "false"] {
-            assert_eq!(
-                no_commit_value(Some(OsStr::new(v))).as_deref(),
-                Some(v),
-                "{v:?}"
-            );
+    /// The strings of V's list at PATH.
+    fn list<'a>(v: &'a Value, path: &[&str]) -> Vec<&'a str> {
+        v.arr_at(path).iter().filter_map(Value::as_str).collect()
+    }
+
+    /// The first of V's list at LIST whose KEY is IS.
+    #[track_caller]
+    fn entry<'a>(v: &'a Value, list: &str, key: &str, is: &str) -> &'a Value {
+        let mut all = v.arr_at(&[list]).iter();
+        all.find(|x| x.get_str(key) == Some(is))
+            .unwrap_or_else(|| panic!("no {list} with {key} {is}"))
+    }
+
+    fn keys_of(v: &Value) -> Vec<&str> {
+        let kv = v.as_object().unwrap();
+        kv.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    /// The codes of a plan document's problems.
+    fn codes(doc: &Value) -> Vec<&str> {
+        let problems = doc.arr_at(&["problems"]).iter();
+        problems.filter_map(|p| p.get_str("code")).collect()
+    }
+
+    fn layout(text: &str) -> Layout {
+        Layout::from_json(parsed(text)).unwrap()
+    }
+
+    /// The layout of a Debian dump whose `storage` is STORAGE.
+    fn debian(storage: &str) -> Layout {
+        layout(&format!(
+            r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}}, "storage": {storage}}}"#
+        ))
+    }
+
+    /// The recorded dump NAME.
+    fn corpus(name: &str) -> Value {
+        let at = env!("CARGO_MANIFEST_DIR");
+        parsed(&std::fs::read_to_string(format!("{at}/tests/corpus/{name}/src.json")).unwrap())
+    }
+
+    /// Adds NEW, a JSON text, to V's list at PATH.
+    fn add(v: &mut Value, path: &[&str], new: &str) {
+        let list = v.at_mut(path).and_then(Value::as_array_mut);
+        list.unwrap().push(parsed(new));
+    }
+
+    /// load's options for `l.json` and ARGS.
+    fn options(args: &[&str]) -> Options {
+        match parse_args(&strings(&[&["l.json"], args].concat())) {
+            Ok(Parsed::Run(o)) => o,
+            _ => panic!("{args:?}"),
         }
-        use std::os::unix::ffi::OsStrExt;
-        assert!(no_commit_value(Some(OsStr::from_bytes(b"\xff"))).is_some());
+    }
+
+    /// A rescue system: vdb blank and 16 GiB (the sample's size), its udev
+    /// by-id link and serial; vdc 8 GiB with an ext4 on it; sda the stick;
+    /// every tool, and `BackOtter`'s rustic-bko.
+    struct Rescue {
+        tree: Tree,
+        sys: Sys,
+    }
+
+    impl Rescue {
+        fn new(tag: &str) -> Self {
+            // autorewritten
+            const TOOLS: &str = "wipefs dd sfdisk udevadm mke2fs tune2fs mkswap mkfs.btrfs btrfs \
+                mkdir mount umount chroot cp sh bash cryptsetup grub-install update-grub rustic-bko";
+            let tree = Tree::new(tag);
+            tree.disk("vdb", "253:16", &[], 512)
+                .file("/sys/block/vdb/size", "33554432\n")
+                .file(
+                    "/run/udev/data/b253:16",
+                    "S:disk/by-id/virtio-SER1\nE:ID_SERIAL_SHORT=SER1\n",
+                );
+            let ext4 = crate::probe::ext::sample::image(0x0004, 0x0002 | 0x0040, 0x0001, "photos");
+            tree.disk("vdc", "253:32", &[], 512)
+                .file("/sys/block/vdc/size", "16777216\n")
+                .file("/dev/vdc", &ext4);
+            tree.disk("sda", "8:0", &[], 512)
+                .file("/sys/block/sda/size", "30000000\n")
+                .partition("sda", "sda3", "8:3", 3, 2048, 65536, &[])
+                .file(
+                    "/run/udev/data/b8:3",
+                    "E:ID_FS_TYPE=vfat\nE:ID_FS_LABEL=BACKOTTER\n",
+                );
+            tree.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            for tool in TOOLS.split_whitespace() {
+                tree.file(&format!("/usr/sbin/{tool}"), "");
+            }
+            tree.bko_holt();
+            let rustic = (
+                "/usr/sbin/rustic-bko --version",
+                "rustic 0.12.0+backotter.4\n",
+            );
+            let runner = FakeRunner::default().with(rustic.0, rustic.1);
+            let sys = Sys::new(tree.root(), Box::new(runner), true);
+            Self { tree, sys }
+        }
+
+        /// `load::run` of LAYOUT with ARGS, --json among them: its exit, its
+        /// document and its standard error.
+        fn run(&self, layout: &str, args: &[&str]) -> (u8, Value, String) {
+            let (code, out, err) = crate::load::run(&options(args), layout, &self.sys);
+            assert!(
+                out.ends_with('\n') && out.matches('\n').count() == 1,
+                "not one line: {out}"
+            );
+            (code, parsed(&out), err)
+        }
+
+        /// The document of LAYOUT with ARGS, a line of them, and --json.
+        fn doc(&self, layout: &str, args: &str) -> Value {
+            let mut args: Vec<&str> = args.split_whitespace().collect();
+            args.push("--json");
+            self.run(layout, &args).1
+        }
+
+        /// What `load::run` checks for the document of LAYOUT with ARGS.
+        fn check(&self, layout: &Layout, args: &str) -> (Options, Planned) {
+            let opts = options(&args.split_whitespace().collect::<Vec<_>>());
+            let planned = plan::check(layout, &opts, &self.sys);
+            (opts, planned)
+        }
+
+        /// The document of LAYOUT with P, what a check with OPTS found.
+        fn doc_of(&self, layout: &Layout, opts: &Options, p: &Planned) -> Value {
+            parsed(&plan_doc(layout, opts, &self.sys, "", p, 0, ""))
+        }
+
+        fn mode(&self, path: &str, mode: u32) {
+            std::fs::set_permissions(self.tree.p(path), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+
+        /// /k/NAME holding TEXT, as private as --json wants a key file.
+        fn key_file(&self, name: &str, text: &str) {
+            let path = format!("/k/{name}");
+            self.tree.file(&path, text);
+            self.mode("/k", 0o700);
+            self.mode(&path, 0o600);
+        }
+    }
+
+    /// The sample's own partition table, as found on the source's disk.
+    fn own_table() -> Vec<u8> {
+        // autorewritten
+        let mut table = vec![0u8; 512];
+        table[440..444].copy_from_slice(&0x1f2e_3d4c_u32.to_le_bytes());
+        for (slot, start, sectors) in [
+            (0, 2048, 1_953_792),
+            (1, 1_955_840, 3_905_536),
+            (2, 5_861_376, 27_693_056),
+        ] {
+            crate::parttable::build::mbr_entry(&mut table, slot, 0, 0x83, start, sectors);
+        }
+        table
+    }
+
+    // ---- the protocol ------------------------------------------------------
+
+    #[test]
+    fn what_turns_the_dry_run_lock_on() {
+        // autorewritten
+        let value = |v: &[u8]| no_commit_value(Some(OsStr::from_bytes(v)));
+        assert_eq!(no_commit_value(None), None);
+        for off in ["", "0"] {
+            assert_eq!(value(off.as_bytes()), None, "{off:?}");
+        }
+        for on in ["1", "yes", "true", "00", " 0", "0 ", "no", "false"] {
+            assert_eq!(value(on.as_bytes()).as_deref(), Some(on));
+        }
+        assert_eq!(value(b"a\xff").as_deref(), Some("a\u{fffd}"));
+        // This process's own.
+        let own = std::env::var_os("BKO_HOLT_NO_COMMIT");
+        assert_eq!(no_commit(), no_commit_value(own.as_deref()));
+        assert_eq!(dry_run(), no_commit().is_some());
+    }
+
+    #[test]
+    fn what_the_lock_says() {
+        // autorewritten
         assert_eq!(
-            no_commit_refusal("1"),
-            "bko-holt load: BKO_HOLT_NO_COMMIT=1 is set (a dry run), so --commit is refused; nothing was written to any disk"
+            no_commit_refusal("yes"),
+            "bko-holt load: BKO_HOLT_NO_COMMIT=yes is set (a dry run), so --commit is refused; nothing was written to any disk"
         );
         assert_eq!(
             helper_refusal("raw-write"),
             "bko-holt raw-write: BKO_HOLT_NO_COMMIT is set (a dry run), so nothing is written"
         );
+        assert_eq!(
+            exists_refusal("stick", "/tmp/out"),
+            "bko-holt stick: /tmp/out: BKO_HOLT_NO_COMMIT is set (a dry run), so only a new file is written, and this one is there already"
+        );
     }
 
+    /// --json, a schema that isn't written and the help are found in a flag's
+    /// place only: not as --snapshot's or --map's value, nor after `--`.
     #[test]
-    fn json_in_a_flags_place_only() {
-        let vf = &["--snapshot", "--map"];
-        assert_eq!(
-            find_json_flag(&s(&["l.json", "--json"]), vf),
-            Some("--json")
-        );
-        assert_eq!(
-            find_json_flag(&s(&["--json=1", "l.json"]), vf),
-            Some("--json=1")
-        );
-        assert_eq!(
-            find_json_flag(&s(&["l.json", "--snapshot", "--json"]), vf),
-            None
-        );
-        assert_eq!(
-            find_json_flag(&s(&["l.json", "--snapshot", "--json", "--json"]), vf),
-            Some("--json")
-        );
-        assert_eq!(
-            find_json_flag(&s(&["l.json", "--map", "--json", "--frob"]), vf),
-            None
-        );
-        assert_eq!(find_json_flag(&s(&["--", "--json"]), vf), None);
-        assert_eq!(find_json_flag(&s(&["--jsonx", "--JSON"]), vf), None);
-        assert_eq!(find_json_flag(&s(&["l.json", "--snapshot"]), vf), None);
-        assert_eq!(find_json_flag(&s(&[]), vf), None);
-        // A bad schema wherever it stands; the help in a flag's place only.
-        assert_eq!(
-            schema_error(&s(&["l.json", "--json", "--json=2"]), vf).as_deref(),
-            Some("--json=2: this bko-holt writes schema 1 of its JSON documents only")
-        );
-        assert_eq!(
-            schema_error(&s(&["--json=1", "l.json", "--json"]), vf),
-            None
-        );
-        assert_eq!(
-            schema_error(&s(&["--snapshot", "--json=2", "--json"]), vf),
-            None
-        );
-        assert_eq!(schema_error(&s(&["--", "--json=2"]), vf), None);
-        assert!(
-            asks_for_help(&s(&["--json=2", "--help"]), vf)
-                && asks_for_help(&s(&["-h", "--json"]), vf)
-        );
-        assert!(
-            !asks_for_help(&s(&["--snapshot", "--help", "--json"]), vf)
-                && !asks_for_help(&s(&["--json", "--", "-h"]), vf)
-        );
+    fn flags_in_a_flags_place_only() {
+        // autorewritten
+        const BAD: Option<&str> = Some("--json=2");
+        for (args, json, bad_schema, help) in [
+            ("", None, None, false),
+            ("l.json --json", Some("--json"), None, false),
+            ("--json=1 l.json --json", Some("--json=1"), None, false),
+            ("--jsonx --JSON json --helpx", None, None, false),
+            ("l.json --snapshot --json", None, None, false),
+            (
+                "l.json --snapshot --json --json",
+                Some("--json"),
+                None,
+                false,
+            ),
+            ("l.json --map --json --frob", None, None, false),
+            ("l.json --snapshot", None, None, false),
+            ("--mapped --json", Some("--json"), None, false),
+            // --map is --snapshot's value here, so --json isn't its.
+            ("--snapshot --map --json", Some("--json"), None, false),
+            ("--snapshot --json=2 --json", Some("--json"), None, false),
+            ("--json --json=2 --json=3", Some("--json"), BAD, false),
+            ("--json=2 --help", BAD, BAD, true),
+            ("-h --json", Some("--json"), None, true),
+            ("--snapshot --help --json", Some("--json"), None, false),
+            ("--snapshot -- -h", None, None, true),
+            ("-- --json=2 -h", None, None, false),
+            ("--json -- --help --json=2", Some("--json"), None, false),
+        ] {
+            let args = strings(&args.split_whitespace().collect::<Vec<_>>());
+            let flags = &["--snapshot", "--map"];
+            assert_eq!(find_json_flag(&args, flags), json, "{args:?}");
+            let bad_schema = bad_schema.map(|flag| check_schema(flag).unwrap_err());
+            assert_eq!(schema_error(&args, flags), bad_schema, "{args:?}");
+            assert_eq!(asks_for_help(&args, flags), help, "{args:?}");
+        }
     }
 
     #[test]
     fn schemas() {
-        assert!(check_schema("--json").is_ok());
-        assert!(check_schema("--json=1").is_ok());
-        for f in [
-            "--json=2",
-            "--json=0",
-            "--json=",
-            "--json=one",
-            "--json=01x",
+        // autorewritten
+        for flag in ["--json", "--json=1"] {
+            assert!(is_json_flag(flag));
+            assert_eq!(check_schema(flag), Ok(()));
+        }
+        for flag in ["--json=2", "--json=0", "--json=", "--json=one", "--json=1x"] {
+            assert!(is_json_flag(flag));
+            let why = "this bko-holt writes schema 1 of its JSON documents only";
+            assert_eq!(check_schema(flag), Err(format!("{flag}: {why}")));
+        }
+        assert!(!is_json_flag("--jsonx") && !is_json_flag("json"));
+    }
+
+    /// V, a document or an event, with NOW for the time it was made at.
+    #[track_caller]
+    fn made_now(mut v: Value) -> Value {
+        let made = v.get_str("generated").unwrap();
+        let shape = made.replace(|c: char| c.is_ascii_digit(), "0");
+        assert_eq!(shape, "0000-00-00T00:00:00Z", "{made}");
+        v.put("generated", "NOW");
+        v
+    }
+
+    /// LINE, a whole document, made NOW.
+    #[track_caller]
+    fn document(line: &str) -> Value {
+        assert!(
+            line.ends_with('\n') && line.matches('\n').count() == 1,
+            "{line}"
+        );
+        made_now(parsed(line))
+    }
+
+    #[test]
+    fn error_document() {
+        // autorewritten
+        let text = " bko-holt load: what is \"--frob\" \n\n";
+        assert_json(
+            document(&error_doc(2, ErrorCode::BadArgs, text)),
+            &format!(
+                r#"{{"format": "bko-holt-error", "schema": 1, "version": "{}", "generated": "NOW", "dry_run": {},
+                    "exit": 2, "code": "bad_args", "text": " bko-holt load: what is \"--frob\" "}}"#,
+                env!("CARGO_PKG_VERSION"),
+                dry_run()
+            ),
+        );
+        assert_eq!(
+            ErrorCode::ALL.map(ErrorCode::as_str).join(" "),
+            "bad_args no_commit layout_unreadable layout_not_json layout_refused arch_mismatch \
+             schema_unknown json_not_here out_unsafe config_not_ok no_such_machine two_machines \
+             machine_not_ok no_layout copy_failed header_fetch_failed header_mismatch \
+             no_system_json system_fetch_failed system_refused not_root boot_write_failed \
+             boot_env_unread"
+        );
+    }
+
+    /// `documents` has only what this bko-holt writes: a reader that needs a
+    /// plan stops before its first plan (J2).  `dump_schemas` are those load
+    /// reads, which marker.py copies into the stick's marker (open question 11).
+    #[test]
+    fn api_document() {
+        // autorewritten
+        let (version, dry_run) = (env!("CARGO_PKG_VERSION"), dry_run());
+        let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
+        let dump_schema = super::super::layout::SCHEMA;
+        let features = Value::from(FEATURES.to_vec()).compact();
+        let want = format!(
+            r#"{{"format": "bko-holt-api", "schema": 1, "version": "{version}", "generated": "NOW", "dry_run": {dry_run},
+                "documents": {{"plan": [1], "status": [1], "events": [1], "stick": [1], "recovery": [1], "stick_copy": [1],
+                               "luks_headers": [1], "snapshot_layout": [1], "source": [1], "stick_boot": [1], "error": [1]}},
+                "dump_schemas": [{dump_schema}], "features": {features}, "platform": {{"os": "{os}", "arch": "{arch}"}},
+                "run_dir": "{RUN_DIR}", "no_commit": {dry_run}}}"#
+        );
+        assert_json(document(&api_doc()), &want);
+    }
+
+    /// What this bko-holt says that it has, whole.  Load takes each flag that
+    /// bko-rescue passes and an older bko-holt refuses (open question 50): a
+    /// value flag, so `--json`'s first pass skips its value.
+    #[test]
+    fn the_flag_features_are_listed_and_taken() {
+        // autorewritten
+        assert_eq!(
+            FEATURES.join(" "),
+            "no_commit_env stop progress candidates sizes stick recovery_words stick_copy luks_headers \
+             snapshot_layout open_stage fit_per_disk fit_fill_lv layouts_since stick_boot_default \
+             only_disk wipe_secret ssh_key repo_file loop_mounts"
+        );
+        for flag in ["--only-disk", "--wipe-secret", "--ssh-key", "--repo-file"] {
+            assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
+        }
+    }
+
+    /// In the environment of `child`'s process: what becomes of it.
+    const CHILD: &str = "BKO_JSONOUT_TEST_CHILD";
+
+    /// Not a test by itself: with CHILD set, what a process says of the lock,
+    /// once its standard input ends.  Then it is KILLED, with nothing more
+    /// written out; or it exits, with 7 if it knows that some of it was lost.
+    #[test]
+    fn child() {
+        // autorewritten
+        let Some(end) = std::env::var_os(CHILD) else {
+            return;
+        };
+        println!("START");
+        std::io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        let l = layout(&sample::bios_mbr());
+        let start = start_event(&l, &options(&["--commit"]), &[], None);
+        write_stdout(&format!("{:?}\n", no_commit()));
+        write_stdout(&error_doc(1, ErrorCode::NoCommit, ""));
+        write_stdout(&api_doc());
+        write_stdout(&event_line(start));
+        if end == "KILLED" {
+            write_stdout("the end, without a newline");
+            let kill = Command::new("sh").args(["-c", "kill -9 $PPID"]).status();
+            panic!("still here: {kill:?}");
+        }
+        std::process::exit(if crate::print::lost().is_some() { 7 } else { 0 });
+    }
+
+    /// `child`'s process, under the lock, once it has begun; and its standard
+    /// output from there on.
+    fn child_until(end: &str) -> (Child, BufReader<ChildStdout>) {
+        // autorewritten
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([&format!("{module}::child"), "--exact", "--nocapture"])
+            .env(CHILD, end)
+            .env(NO_COMMIT_VAR, OsStr::from_bytes(b"a\xff"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.ends_with("START\n") {
+            line.clear();
+            assert_ne!(said.read_line(&mut line).unwrap(), 0, "it never began");
+        }
+        (child, said)
+    }
+
+    /// The lock is on by the environment alone, and each document says so.
+    /// All of it is written at once.
+    #[test]
+    fn what_a_process_under_the_lock_writes() {
+        // autorewritten
+        let (mut child, mut said) = child_until("KILLED");
+        drop(child.stdin.take());
+        let mut text = String::new();
+        said.read_to_string(&mut text).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9), "{text}");
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let [value, error, api, start, end] = lines[..] else {
+            panic!("{text}")
+        };
+        assert_eq!(value, "Some(\"a\u{fffd}\")\n");
+        for (doc, key) in [(error, "dry_run"), (api, "dry_run"), (api, "no_commit")] {
+            assert_eq!(document(doc).get_bool(key), Some(true), "{key}: {doc}");
+        }
+        // Whether the run was asked to write is another matter.
+        for key in ["commit", "dry_run"] {
+            assert_eq!(document(start).get_bool(key), Some(true), "{key}: {start}");
+        }
+        assert_eq!(end, "the end, without a newline");
+    }
+
+    /// Nobody reads standard output any more: the run goes on to its end,
+    /// which knows it.
+    #[test]
+    fn an_error_on_standard_output_is_kept() {
+        let (mut child, said) = child_until("EXIT");
+        drop(said);
+        drop(child.stdin.take());
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    /// A --json line hides what load.log and a bug report hide (audit P-7),
+    /// wherever it is in the document: a repository URL's password, a mount's
+    /// options, a secret's value, a recovery key.  It is still JSON.
+    #[test]
+    fn a_line_holds_no_secret() {
+        // autorewritten
+        let key = ["12345"; 8].join("-");
+        for (text, shown) in [
+            (
+                "x rest:https://u:s3cret@h/r y",
+                "x rest:https://u:REDACTED@h/r y",
+            ),
+            (
+                "\"sftp://a:s3cret\\\"c@h/\" said",
+                "\"sftp://a:REDACTED@h/\" said",
+            ),
+            (
+                "cat > /t/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs username=u,pass=s3cret'1,uid=1 0 0\nEOF\n",
+                "cat > /t/etc/fstab <<'EOF'\n//nas/s /mnt/a cifs <mount-options> 0 0\nEOF\n",
+            ),
+            ("password=my s3cret phrase", "password=<password>"),
+            (key.as_str(), "<recovery-key>"),
+            // None in it: as it is.
+            (
+                "mkfs.ext4 -L \"root\"\t/dev/sdq2",
+                "mkfs.ext4 -L \"root\"\t/dev/sdq2",
+            ),
         ] {
+            let doc = |text: &str| {
+                Obj::new()
+                    .set("a", vec![Obj::new().set("text", text)])
+                    .build()
+            };
+            assert_eq!(line(&doc(text)), doc(shown).compact() + "\n");
+        }
+        let argv = Obj::new().set("argv", vec!["--secret", "s3cret"]).build();
+        assert!(!line(&argv).contains("s3cret"), "{}", line(&argv));
+        // A mount as the dump has it.
+        let mount = |options| {
+            let spec = Obj::new().set("spec", "//nas/s").set("file", "/mnt/a");
+            spec.set("type", "cifs").set("options", options).build()
+        };
+        let shown = mount("<mount-options>").compact() + "\n";
+        assert_eq!(line(&mount("credentials=/root/nas")), shown);
+    }
+
+    // ---- a step ------------------------------------------------------------
+
+    /// A command as a stage has it, with all a step may say.
+    fn full_step() -> Cmd {
+        let mut c = Cmd::new(&["chroot", "/t", "sh", "-c", "cat"]).why("so");
+        c.env = vec![("B".into(), "2".into()), ("A".into(), String::new())];
+        c.stdin = Some("né".into());
+        c.archiver = true;
+        c
+    }
+
+    #[test]
+    fn a_step_in_the_document() {
+        // autorewritten
+        let hash = sha256_hex("né".as_bytes());
+        assert_json(
+            cmd_json(&full_step()),
+            &format!(
+                r#"{{"kind": "run", "argv": ["chroot", "/t", "sh", "-c", "cat"], "env": [["LC_ALL", "C"], ["B", "2"], ["A", ""]],
+                    "why": "so", "path": null, "dev": null, "stdin": "né", "stdin_bytes": 3, "stdin_sha256": "{hash}",
+                    "private": false, "archiver": true}}"#
+            ),
+        );
+        // Those load makes itself have no environment.
+        let rest = r#""stdin": null, "stdin_bytes": null, "stdin_sha256": null, "private": false, "archiver": false}"#;
+        let mut check = Cmd::read_back("/dev/vdb1", &Value::Null);
+        check.env = vec![("B".into(), "2".into())];
+        assert_json(
+            cmd_json(&check),
+            &format!(
+                r#"{{"kind": "check", "argv": [], "env": [], "why": null, "path": null, "dev": "/dev/vdb1", {rest}"#
+            ),
+        );
+        assert_json(
+            cmd_json(&Cmd::note("look")),
+            &format!(
+                r#"{{"kind": "note", "argv": [], "env": [], "why": "look", "path": null, "dev": null, {rest}"#
+            ),
+        );
+        // A check whatever else it has, and a note without a word.
+        check.write = Some("/t/f".into());
+        assert_eq!((kind(&check), kind(&Cmd::default())), ("check", "note"));
+    }
+
+    /// A private write's text is in neither the plan's stages nor its text.
+    #[test]
+    fn private_writes_are_not_shown() {
+        // autorewritten
+        const TEXT: &str = "password=hunter2\nimage=/vmlinuz\n";
+        let open = Cmd::write_file("/t/lilo.conf", TEXT.to_string());
+        let shown = cmd_json(&open);
+        assert_eq!(
+            (shown.get_str("kind"), shown.get_str("stdin")),
+            (Some("write"), Some(TEXT))
+        );
+        let mut private = open.private();
+        private.archiver = true;
+        assert_json(
+            cmd_json(&private),
+            &format!(
+                r#"{{"kind": "write", "argv": [], "env": [], "why": null, "path": "/t/lilo.conf", "dev": null, "stdin": null,
+                    "stdin_bytes": 32, "stdin_sha256": "{}", "private": true, "archiver": true}}"#,
+                sha256_hex(TEXT.as_bytes())
+            ),
+        );
+        assert!(private.shell().contains("hunter2"));
+        assert_eq!(
+            private.shell_elided(),
+            "cat > /t/lilo.conf <<'EOF'\n# (32 bytes, private: not shown)\nEOF\n"
+        );
+        // Any other step is shell()'s.
+        let other = Cmd::new(&["mkdir", "-p", "/x"]);
+        assert_eq!(other.shell_elided(), other.shell());
+    }
+
+    // ---- the plan's hash ---------------------------------------------------
+
+    /// The hash is of this text, whatever wrote it: an older bko-holt's plan
+    /// has the same.
+    #[test]
+    fn what_the_plan_hash_is_over() {
+        // autorewritten
+        let on = Rescue::new("json-hash-text");
+        on.tree
+            .file("/sys/block/vdb/device/serial", " K1\n")
+            .file("/sys/block/vdb/device/wwid", "naa.5\n")
+            // (udev's word for vdc isn't the kernel's.)
+            .file("/run/udev/data/b253:32", "E:ID_SERIAL_SHORT=SER2\n");
+        let l = layout(&sample::bios_mbr());
+        let (_, mut p) = on.check(&l, "--map vda=vdb");
+        let mut kept = Cmd::new(&["header-back", "/here/vda3.hdr"]);
+        kept.planned_argv = Some(strings(&["header-back", "SHA"]));
+        let check = Cmd::read_back("/dev/vdb1", &Value::Null);
+        let write = Cmd::write_file("/t/f", "x".into()).private().why("why");
+        p.built.stages = vec![
+            (Stage::Format, vec![full_step(), kept]),
+            (Stage::Boot, vec![check, write]),
+        ];
+        p.mapping.pairs.push(("vdy".into(), "gone".into()));
+        p.mapping.pairs.push(("vdz".into(), "vdc".into()));
+        let text = format!(
+            r#"{{"stages": [
+                {{"stage": "format", "commands": [
+                    {{"kind": "run", "argv": ["chroot", "/t", "sh", "-c", "cat"], "env": [["LC_ALL", "C"], ["B", "2"], ["A", ""]],
+                      "path": null, "dev": null, "stdin_sha256": "{}"}},
+                    {{"kind": "run", "argv": ["header-back", "SHA"], "env": [["LC_ALL", "C"]], "path": null, "dev": null, "stdin_sha256": null}}]}},
+                {{"stage": "boot", "commands": [
+                    {{"kind": "check", "argv": [], "env": [], "path": null, "dev": "/dev/vdb1", "stdin_sha256": null}},
+                    {{"kind": "write", "argv": [], "env": [], "path": "/t/f", "dev": null, "stdin_sha256": "{}"}}]}}],
+              "targets": [
+                {{"source": "vda", "node": "vdb", "by_id": "/dev/disk/by-id/virtio-SER1", "size_bytes": 17179869184, "serial": "K1", "wwid": "naa.5"}},
+                {{"source": "vdz", "node": "vdc", "by_id": null, "size_bytes": 8589934592, "serial": "", "wwid": ""}}]}}"#,
+            sha256_hex("né".as_bytes()),
+            sha256_hex(b"x")
+        );
+        assert_eq!(
+            plan_sha256(&p.built, &p.mapping, &p.system, &on.sys),
+            sha256_hex(parsed(&text).compact().as_bytes())
+        );
+    }
+
+    /// The hash binds the run to what was reviewed (J20): the same for the
+    /// same plan; another for another target size or serial, and then
+    /// --expect-plan with the old one is `plan_changed`.
+    #[test]
+    fn plan_hash() {
+        // autorewritten
+        let on = Rescue::new("json-plan-hash");
+        let dump = sample::bios_mbr();
+        let args = "--map vda=vdb --repo /srv/r";
+        let hash = || {
+            on.doc(&dump, args)
+                .get_str("plan_sha256")
+                .unwrap()
+                .to_string()
+        };
+        let first = hash();
+        let expecting = format!("{args} --expect-plan {first}");
+        assert!(!codes(&on.doc(&dump, &expecting)).contains(&"plan_changed"));
+        // The disk swapped for one of another size.
+        on.tree.file("/sys/block/vdb/size", "33554440\n");
+        let doc = on.doc(&dump, &expecting);
+        let changed = entry(&doc, "problems", "code", "plan_changed");
+        assert_eq!(changed.get_str("expected"), Some(first.as_str()));
+        assert_eq!(changed.get_str("got"), doc.get_str("plan_sha256"));
+        // And for one with another kernel serial.
+        on.tree.file("/sys/block/vdb/device/serial", "OTHER\n");
+        assert_ne!(Some(hash().as_str()), changed.get_str("got"));
+        // A malformed one, or one without --json, is a bad argument.
+        let refusal = |args: &[&str]| parse_args(&strings(args)).unwrap_err();
+        assert!(
+            refusal(&["l", "--json", "--expect-plan", "abc"]).contains("64 lower-case hex digits")
+        );
+        assert!(refusal(&["l", "--expect-plan", &first]).contains("is for --json runs"));
+    }
+
+    // ---- this machine and the source ---------------------------------------
+
+    #[test]
+    fn how_this_machine_booted() {
+        // autorewritten
+        const EFI: &str = "/sys/firmware/efi";
+        const VARIABLES: &str = "/sys/firmware/efi/efivars";
+        const BOOT_ORDER: &str = "/sys/firmware/efi/efivars/BootOrder";
+        let mounted = |fstype: &str, options: &str| {
+            format!(
+                "22 1 0:20 / /sys rw - sysfs sysfs rw\n30 22 0:27 / {VARIABLES} {options} shared:9 - {fstype} {fstype} rw\n"
+            )
+        };
+        let efivarfs = |options: &str| mounted("efivarfs", options);
+        let l = layout(&sample::bios_mbr());
+        for (there, mountinfo, boot_mode, efivars) in [
+            ("", String::new(), "bios", false),
+            ("", efivarfs("rw"), "bios", true),
+            (EFI, String::new(), "uefi", false),
+            (VARIABLES, String::new(), "uefi", false),
+            (BOOT_ORDER, String::new(), "uefi", true),
+            (BOOT_ORDER, efivarfs("ro,nosuid"), "uefi", false),
+            (BOOT_ORDER, efivarfs("nosuid,ro,rwx"), "uefi", false),
+            (VARIABLES, efivarfs("nosuid,rw"), "uefi", true),
+            (VARIABLES, mounted("efifs", "rw"), "uefi", false),
+            // Mounted twice: the first counts.
+            (VARIABLES, efivarfs("ro") + &efivarfs("rw"), "uefi", false),
+        ] {
+            let tree = Tree::new("json-here");
+            if there == BOOT_ORDER {
+                tree.file(there, "");
+            } else if !there.is_empty() {
+                tree.dir(there);
+            }
+            tree.file("/proc/self/mountinfo", &mountinfo);
+            let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
             assert_eq!(
-                check_schema(f).unwrap_err(),
-                format!("{f}: this bko-holt writes schema 1 of its JSON documents only")
+                (boot_mode_here(&sys), efivars_here(&sys)),
+                (Some(boot_mode), Some(efivars)),
+                "{there} {mountinfo}"
+            );
+            let here = here_json(&l, &sys);
+            assert_eq!(here.get_str("boot_mode"), Some(boot_mode));
+            assert_eq!(here.get_bool("efivars"), Some(efivars));
+        }
+    }
+
+    /// Whether this is the source machine goes by the DMI UUID, case aside.
+    #[test]
+    fn this_machine() {
+        // autorewritten
+        let source = |uuid: &str| {
+            let host = format!(r#""host": {{"dmi": {{"product_uuid": {uuid}}}, "#);
+            layout(&sample::bios_mbr().replace(r#""host": {"#, &host))
+        };
+        for (theirs, ours, uuid, same) in [
+            (r#""4C4C-aa""#, "4c4c-AA\n", r#""4c4c-AA""#, true),
+            (r#""4C4C-aa""#, "4c4c-ab\n", r#""4c4c-ab""#, false),
+            ("null", "4c4c\n", r#""4c4c""#, false),
+            (r#""4c4c""#, "\n", "null", false),
+            ("null", "", "null", false),
+        ] {
+            let tree = Tree::new("json-same");
+            tree.file("/sys/class/dmi/id/product_uuid", ours);
+            let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), same);
+            assert_json(
+                here_json(&source(theirs), &sys),
+                &format!(
+                    r#"{{"dmi_uuid": {uuid}, "boot_mode": "bios", "efivars": false, "arch": "{}", "privileged": {same}, "same_machine": {same}}}"#,
+                    std::env::consts::ARCH
+                ),
             );
         }
     }
 
     #[test]
-    fn error_document() {
-        let codes: Vec<&str> = ErrorCode::ALL.iter().map(|c| c.as_str()).collect();
-        assert_eq!(
-            codes,
-            [
-                "bad_args",
-                "no_commit",
-                "layout_unreadable",
-                "layout_not_json",
-                "layout_refused",
-                "arch_mismatch",
-                "schema_unknown",
-                "json_not_here",
-                "out_unsafe",
-                "config_not_ok",
-                "no_such_machine",
-                "two_machines",
-                "machine_not_ok",
-                "no_layout",
-                "copy_failed",
-                "header_fetch_failed",
-                "header_mismatch",
-                "no_system_json",
-                "system_fetch_failed",
-                "system_refused",
-                "not_root",
-                "boot_write_failed",
-                "boot_env_unread"
-            ]
+    fn the_source() {
+        // autorewritten
+        assert_json(
+            source_json(&layout(&sample::bios_mbr())),
+            r#"{"hostname": "deb13", "os": {"id": "debian", "version_id": "13", "name": "debian 13"}, "family": "linux", "arch": null,
+                "boot_mode": "bios", "loader": "grub", "generated": null, "dmi_uuid": null, "reformat_possible": true}"#,
         );
-        let d = error_doc(
-            2,
-            ErrorCode::BadArgs,
-            "bko-holt load: unknown argument \"--frob\"\n",
+        assert_json(
+            source_json(&Layout::from_json(corpus("freebsd15-mirror")).unwrap()),
+            r#"{"hostname": "host-1", "os": {"id": "freebsd", "version_id": "15.1", "name": "FreeBSD 15.1-RELEASE"}, "family": "freebsd", "arch": "x86_64",
+                "boot_mode": "bios", "loader": "freebsd", "generated": "2026-11-08T02:51:26Z", "dmi_uuid": null, "reformat_possible": false}"#,
         );
-        assert!(d.ends_with('\n') && d.matches('\n').count() == 1, "{d}");
-        let v = crate::json::parse(&d).unwrap();
-        assert_eq!(v.get_str("format"), Some("bko-holt-error"));
-        assert_eq!(v.get_u64("schema"), Some(1));
-        assert_eq!(v.get_str("version"), Some(env!("CARGO_PKG_VERSION")));
-        assert!(v.get_str("generated").unwrap().ends_with('Z'));
-        assert!(v.get_bool("dry_run").is_some());
-        assert_eq!(v.get_u64("exit"), Some(2));
-        assert_eq!(v.get_str("code"), Some("bad_args"));
-        assert_eq!(
-            v.get_str("text"),
-            Some("bko-holt load: unknown argument \"--frob\"")
-        );
-        let keys: Vec<&str> = v
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "format",
-                "schema",
-                "version",
-                "generated",
-                "dry_run",
-                "exit",
-                "code",
-                "text"
-            ]
-        );
+        // How it booted, by `firmware.mode`, else the loader's.
+        for (mode, loader, boot_mode) in [
+            (r#""uefi""#, r#""bios""#, "uefi"),
+            (r#""bios""#, r#""uefi""#, "uefi"),
+            (r#""bios""#, r#""unknown""#, "bios"),
+            (r#""unknown""#, r#""uefi""#, "unknown"),
+            ("null", r#""unknown""#, "unknown"),
+            ("null", r#""uefi""#, "uefi"),
+            ("null", "null", "bios"),
+        ] {
+            let text = format!(
+                r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13", "architecture": "arm64"}}, "storage": {{}},
+                    "firmware": {{"mode": {mode}}}, "boot": {{"loader": {{"firmware": {loader}}}}}}}"#
+            );
+            let source = source_json(&layout(&text));
+            assert_eq!(
+                source.get_str("boot_mode"),
+                Some(boot_mode),
+                "{mode} {loader}"
+            );
+            assert_eq!(source.get_str("arch"), Some("arm64"));
+        }
+        // The machine as uname has it goes before the system's own name for it.
+        let mut v = parsed(&sample::bios_mbr());
+        v.at_mut(&["os"]).unwrap().put("machine", "aarch64");
+        v.at_mut(&["os"]).unwrap().put("architecture", "arm64");
+        let dmi = Obj::new().set("product_uuid", "4C4C-aa");
+        v.at_mut(&["host"]).unwrap().put("dmi", dmi.build());
+        let source = source_json(&Layout::from_json(v).unwrap());
+        assert_eq!(source.get_str("arch"), Some("aarch64"));
+        assert_eq!(source.get_str("dmi_uuid"), Some("4C4C-aa"));
     }
 
+    /// Not off Linux, nor where the system's own tools name its filesystems;
+    /// but always for a layout --reformat has edited.  What it says of one
+    /// mount is no matter.
     #[test]
-    fn api_document() {
-        let d = api_doc();
-        assert_eq!(d.matches('\n').count(), 1);
-        let v = crate::json::parse(&d).unwrap();
-        assert_eq!(v.get_str("format"), Some("bko-holt-api"));
-        assert_eq!(v.get_u64("schema"), Some(1));
-        assert_eq!(v.get_str("version"), Some(env!("CARGO_PKG_VERSION")));
-        let schemas = |doc: &str| {
-            v.at(&["documents", doc])
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
+    fn where_reformat_is_built() {
+        // autorewritten
+        for (name, possible) in [
+            ("debian13", true),
+            // (Its root can't be another type, for a reason of its own.)
+            ("fedora44-raid", true),
+            ("freebsd15", false),
+            ("nixos2605", false),
+            ("kinoite44", false),
+        ] {
+            let mut l = Layout::from_json(corpus(name)).unwrap();
+            let says = |l: &Layout| source_json(l).get_bool("reformat_possible");
+            assert_eq!(says(&l), Some(possible), "{name}");
+            l.v.put("load_reformat", Value::Null);
+            assert_eq!(says(&l), Some(true), "{name}");
+        }
+    }
+
+    // ---- what a disk held --------------------------------------------------
+
+    /// A mount is on every device under it: a mapping's slaves, an array's
+    /// members, a softraid volume's chunks, and what a partition is on.
+    #[test]
+    fn the_mounts_on_a_device() {
+        // autorewritten
+        let l = debian(
+            r#"{"disks": [{"name": "sda", "partitions": [{"name": "sda1"}, {"name": "sda2"}]}, {"name": "sdb"}],
+                "md_arrays": [{"name": "md0", "slaves": ["sda1", "sdb"], "partitions": [{"name": "md0p1"}, {"name": "md0p2"}]}],
+                "dm_devices": [{"name": "dm-0", "slaves": ["md0p1"]}],
+                "softraid_volumes": [{"name": "sd1", "label_partitions": [{"name": "sd1a"}], "softraid": {"chunks": ["sda2", "sdc"]}}],
+                "fstab": [
+                    {"file": "/", "type": "ext4", "resolves_to": "dm-0"},
+                    {"file": "/second", "type": "ext4", "resolves_to": "md0p2"},
+                    {"file": "none", "type": "swap", "resolves_to": "sda2"},
+                    {"file": "none", "type": "ext4", "resolves_to": "sda2"},
+                    {"file": "/swapped", "type": "swap", "resolves_to": "sda2"},
+                    {"file": "/unknown", "type": "ext4", "resolves_to": null},
+                    {"type": "ext4", "resolves_to": "sda2"},
+                    {"file": "/obsd", "type": "ffs", "resolves_to": "sd1a"},
+                    {"file": "/b", "type": "ext4", "resolves_to": "sda2"},
+                    {"file": "/a", "type": "ext4", "resolves_to": "sda2"},
+                    {"file": "/b", "type": "ext4", "resolves_to": "sda2"},
+                    {"file": "/other", "type": "ext4", "resolves_to": "sdz1"}]}"#,
+        );
+        for (devs, mounts) in [
+            (&["sda1"][..], &["/", "/second"][..]),
+            (&["sdb"], &["/", "/second"]),
+            (&["md0"], &["/", "/second"]),
+            (&["md0p1"], &["/"]),
+            (&["dm-0"], &["/"]),
+            (&["md0p2"], &["/second"]),
+            (&["sd1"], &["/obsd"]),
+            (&["sdc"], &["/obsd"]),
+            (&["sda2"], &["/obsd", "/b", "/a"]),
+            (&["sda2", "sdb"], &["/", "/second", "/obsd", "/b", "/a"]),
+            (&["sda"], &[]),
+            (&[], &[]),
+        ] {
+            assert_eq!(mounts_on(&l, &strings(devs)), mounts, "{devs:?}");
+        }
+    }
+
+    /// A stack is looked under 64 devices deep, and one that is damaged, a
+    /// device on itself, ends.
+    #[test]
+    fn a_stack_has_an_end() {
+        // autorewritten
+        let mapping = |n: u32, on: u32| format!(r#"{{"name": "dm-{n}", "slaves": ["dm-{on}"]}}"#);
+        let on_first = |mappings: Vec<String>| {
+            debian(&format!(
+                r#"{{"disks": [], "dm_devices": [{}], "fstab": [{{"file": "/", "resolves_to": "dm-0"}}]}}"#,
+                mappings.join(", ")
+            ))
         };
-        assert_eq!(schemas("error"), Some(vec![1]));
-        // Only what this bko-holt writes is listed: a reader that needs a
-        // plan stops before its first plan (J2).
-        assert_eq!(
-            v.get("documents").and_then(Value::as_object).map(Vec::len),
-            Some(DOCUMENTS.len())
-        );
-        assert!(
-            v.get_arr("features")
-                .unwrap()
-                .iter()
-                .any(|f| f.as_str() == Some("no_commit_env"))
-        );
-        // The dump schemas load reads, which marker.py copies into the
-        // stick's marker (open question 11).
-        let dumps: Vec<u64> = v
-            .get_arr("dump_schemas")
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_u64)
-            .collect();
-        assert_eq!(dumps, crate::load::layout::DUMP_SCHEMAS);
-        assert_eq!(dumps, [crate::load::layout::SCHEMA]);
-        assert_eq!(v.str_at(&["platform", "os"]), Some(std::env::consts::OS));
-        assert_eq!(
-            v.str_at(&["platform", "arch"]),
-            Some(std::env::consts::ARCH)
-        );
-        assert_eq!(v.get_str("run_dir"), Some(super::super::RUN_DIR));
-        assert_eq!(v.get_bool("no_commit"), v.get_bool("dry_run"));
-    }
-
-    // ---- the plan document (RT10c, RT10d) --------------------------------
-
-    use crate::load::layout::sample;
-    use crate::load::{Parsed, parse_args};
-    use crate::sys::{FakeRunner, Sys};
-    use crate::testutil::Tree;
-
-    const TOOLS: [&str; 19] = [
-        "wipefs",
-        "dd",
-        "sfdisk",
-        "udevadm",
-        "mke2fs",
-        "tune2fs",
-        "mkswap",
-        "mkfs.btrfs",
-        "btrfs",
-        "mkdir",
-        "mount",
-        "umount",
-        "chroot",
-        "cp",
-        "sh",
-        "bash",
-        "cryptsetup",
-        "grub-install",
-        "update-grub",
-    ];
-
-    /// A rescue system: vdb blank and 16 GiB (the sample's size), its udev
-    /// by-id link and serial; vdc 8 GiB with an ext4 on it; sda the stick;
-    /// every tool, and `BackOtter`'s rustic-bko.
-    fn rescue(name: &str) -> Tree {
-        let t = Tree::new(name);
-        t.disk("vdb", "253:16", &[], 512)
-            .file("/sys/block/vdb/size", "33554432\n");
-        t.file(
-            "/run/udev/data/b253:16",
-            "S:disk/by-id/virtio-SER1\nE:ID_SERIAL_SHORT=SER1\n",
-        );
-        let ext = crate::probe::ext::sample::image(0x0004, 0x0002 | 0x0040, 0x0001, "photos");
-        t.disk("vdc", "253:32", &[], 512)
-            .file("/sys/block/vdc/size", "16777216\n")
-            .file("/dev/vdc", &ext);
-        t.disk("sda", "8:0", &[], 512)
-            .file("/sys/block/sda/size", "30000000\n");
-        t.partition("sda", "sda3", "8:3", 3, 2048, 65536, &[]);
-        t.file(
-            "/run/udev/data/b8:3",
-            "E:ID_FS_TYPE=vfat\nE:ID_FS_LABEL=BACKOTTER\n",
-        );
-        t.file("/proc/self/mountinfo", "")
-            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
-        for p in TOOLS.iter().chain(["rustic-bko"].iter()) {
-            t.file(&format!("/usr/sbin/{p}"), "");
-        }
-        t.bko_holt();
-        t
-    }
-
-    fn sys_of(t: &Tree) -> Sys {
-        Sys::new(
-            t.root(),
-            Box::new(FakeRunner::default().with(
-                "/usr/sbin/rustic-bko --version",
-                "rustic 0.12.0+backotter.4\n",
-            )),
-            true,
-        )
-    }
-
-    fn opts(a: &[&str]) -> Options {
-        let mut v = vec!["l.json".to_string()];
-        v.extend(a.iter().map(ToString::to_string));
-        match parse_args(&v).unwrap() {
-            Parsed::Run(o) => o,
-            Parsed::Help => unreachable!(),
-        }
-    }
-
-    /// `load::run` with A: its exit, and its standard output as a document.
-    fn plan(layout: &str, a: &[&str], s: &Sys) -> (u8, Value, String) {
-        let (code, out, err) = crate::load::run(&opts(a), layout, s);
-        assert!(
-            out.ends_with('\n') && out.matches('\n').count() == 1,
-            "not one line: {out}"
-        );
-        (
-            code,
-            crate::json::parse(&out).unwrap_or_else(|e| panic!("{}: {out}", e.message)),
-            err,
-        )
-    }
-
-    fn codes(v: &Value) -> Vec<String> {
-        v.arr_at(&["problems"])
-            .iter()
-            .filter_map(|p| p.get_str("code").map(str::to_string))
-            .collect()
-    }
-
-    fn dump(name: &str) -> Value {
-        let at = env!("CARGO_MANIFEST_DIR");
-        let p = format!("{at}/tests/corpus/{name}/src.json");
-        crate::json::parse(&std::fs::read_to_string(p).unwrap()).unwrap()
+        let deep = on_first((0..70).map(|n| mapping(n, n + 1)).collect());
+        assert_eq!(mounts_on(&deep, &strings(&["dm-64"])), ["/"]);
+        assert!(mounts_on(&deep, &strings(&["dm-65"])).is_empty());
+        let round = on_first(vec![mapping(0, 1), mapping(1, 0)]);
+        assert_eq!(stacked_on(&round, "dm-0"), ["dm-0", "dm-1"]);
     }
 
     /// What each used disk of dump V held, as `disks[].source` says it.
@@ -1964,30 +2460,32 @@ mod tests {
     /// held nothing: whatever the system names its root by.
     #[test]
     fn every_dump_has_its_system_on_a_disk() {
-        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
-        let (mut dumps, mut bad) = (0, Vec::new());
-        for e in std::fs::read_dir(corpus).unwrap() {
-            let e = e.unwrap();
-            if !e.path().join("src.json").is_file() {
+        // autorewritten
+        let all = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let mut dumps = 0;
+        for at in std::fs::read_dir(all).unwrap().map(|e| e.unwrap().path()) {
+            if !at.join("src.json").is_file() {
                 continue;
             }
             dumps += 1;
-            let name = e.file_name().to_string_lossy().into_owned();
-            let disks = held(dump(&name));
-            let nothing = |d: &(String, Vec<String>, bool)| d.1.is_empty() && !d.2;
-            if !disks.iter().any(|d| d.2) || disks.iter().any(nothing) {
-                bad.push((name, disks));
+            let name = at.file_name().unwrap().to_str().unwrap();
+            let disks = held(corpus(name));
+            assert!(
+                disks.iter().any(|(_, _, system)| *system),
+                "{name}: {disks:?}"
+            );
+            for (_, mounts, system) in &disks {
+                assert!(*system || !mounts.is_empty(), "{name}: {disks:?}");
             }
         }
         assert!(dumps > 100, "{dumps}");
-        assert!(bad.is_empty(), "{} of {dumps}: {bad:#?}", bad.len());
     }
 
     /// Where the root has no fstab line that leads to a partition of the disk: a
     /// ZFS mirror, the BSDs' labels, a system with no `/` on a disk.
     #[test]
     fn what_a_disk_held_without_an_fstab_line() {
-        let all = |name: &str| held(dump(name));
+        // autorewritten
         for (name, disks) in [
             ("freebsd15-mirror", 2),
             ("freebsd15-geli", 1),
@@ -1999,16 +2497,21 @@ mod tests {
             ("dragonfly6", 1),
             ("gnomeos51", 1),
         ] {
-            let got = all(name);
-            assert_eq!(got.len(), disks, "{name}: {got:?}");
-            for (disk, mounts, system) in got {
-                assert!(system && mounts.iter().any(|m| m == "/"), "{name}: {disk} {mounts:?}");
+            let all = held(corpus(name));
+            assert_eq!(all.len(), disks, "{name}: {all:?}");
+            for (disk, mounts, system) in all {
+                let root = mounts.iter().any(|m| m == "/");
+                assert!(system && root, "{name}: {disk} {mounts:?}");
             }
         }
         // No second views, and no `/`, which wasn't on the disk.
-        let (_, mounts, system) = all("tinyhat64").remove(0);
-        assert_eq!((mounts, system), (s(&["/persist", "/media/vda1"]), true));
-        let (_, mounts, system) = all("steamos3").remove(0);
+        let vda = (
+            "vda".to_string(),
+            strings(&["/persist", "/media/vda1"]),
+            true,
+        );
+        assert_eq!(held(corpus("tinyhat64")), [vda]);
+        let (_, mounts, system) = held(corpus("steamos3")).remove(0);
         assert!(system && mounts.iter().any(|m| m == "/home"), "{mounts:?}");
         assert!(!mounts.iter().any(|m| m == "/nix"), "{mounts:?}");
     }
@@ -2017,1117 +2520,384 @@ mod tests {
     /// disk.
     #[test]
     fn a_softraid_volumes_mounts_are_its_chunks_disks() {
-        let mut v = dump("openbsd8");
-        let text = r#"[{"name": "sd1", "label_partitions": [{"name": "sd1a"}], "softraid": {"chunks": ["sd0a"]}}]"#;
+        // autorewritten
+        let mut v = corpus("openbsd8");
         let storage = v.at_mut(&["storage"]).unwrap();
-        storage.put("softraid_volumes", crate::json::parse(text).unwrap());
+        storage.put(
+            "softraid_volumes",
+            parsed(r#"[{"name": "sd1", "label_partitions": [{"name": "sd1a"}], "softraid": {"chunks": ["sd0a"]}}]"#),
+        );
         storage.put("fstab", Value::Arr(vec![]));
-        let mounts = r#"[{"target": "/", "source": "/dev/sd1a", "device": "sd1a", "fstype": "ffs"}]"#;
-        storage.put("mounts", crate::json::parse(mounts).unwrap());
-        assert_eq!(held(v), [("sd0".to_string(), s(&["/"]), true)]);
+        storage.put(
+            "mounts",
+            parsed(
+                r#"[{"target": "/", "source": "/dev/sd1a", "device": "sd1a", "fstype": "ffs"}]"#,
+            ),
+        );
+        assert_eq!(held(v), [("sd0".to_string(), strings(&["/"]), true)]);
     }
 
     /// Where the backup is the system's own tree, a data disk that it has only an
     /// image from, of a raw volume or of a raw partition, isn't the system's.
     #[test]
     fn a_raw_image_beside_an_own_tree_isnt_the_system() {
-        let mut v = dump("tinyhat64");
-        for (at, new) in [
-            ("disks", r#"{"name": "sdy", "size_bytes": 1000204886016, "content": {"type": "LVM2_member"}}"#),
-            ("disks", r#"{"name": "sdz", "size_bytes": 1000204886016, "partition_table": {"type": "gpt"}, "partitions": [{"name": "sdz1"}]}"#),
-            ("dm_devices", r#"{"name": "dm-9", "slaves": ["sdy"], "raw_volume": {"image": "/.bko-holt/raw/nas/blob.img"}}"#),
-            ("backup_sources", r#"{"path": "/.bko-holt/raw/nas/blob.img", "device": "dm-9", "fstype": "raw"}"#),
-            ("backup_sources", r#"{"path": "/.bko-holt/rawpart/x.img", "device": "sdz1", "fstype": "raw"}"#),
+        // autorewritten
+        let mut v = corpus("tinyhat64");
+        for (list, new) in [
+            (
+                "disks",
+                r#"{"name": "sdy", "size_bytes": 1000204886016, "content": {"type": "LVM2_member"}}"#,
+            ),
+            (
+                "disks",
+                r#"{"name": "sdz", "size_bytes": 1000204886016, "partition_table": {"type": "gpt"}, "partitions": [{"name": "sdz1"}]}"#,
+            ),
+            (
+                "dm_devices",
+                r#"{"name": "dm-9", "slaves": ["sdy"], "raw_volume": {"image": "/.bko-holt/raw/nas/blob.img"}}"#,
+            ),
+            (
+                "backup_sources",
+                r#"{"path": "/.bko-holt/raw/nas/blob.img", "device": "dm-9", "fstype": "raw"}"#,
+            ),
+            (
+                "backup_sources",
+                r#"{"path": "/.bko-holt/rawpart/x.img", "device": "sdz1", "fstype": "raw"}"#,
+            ),
         ] {
-            let new = crate::json::parse(new).unwrap();
-            let all = v.at_mut(&["storage", at]).and_then(Value::as_array_mut);
-            all.unwrap().push(new);
+            add(&mut v, &["storage", list], new);
         }
         let system: Vec<(String, bool)> = held(v).into_iter().map(|(d, _, s)| (d, s)).collect();
         let want = [("vda", true), ("sdy", false), ("sdz", false)];
         assert_eq!(system, want.map(|(d, s)| (d.to_string(), s)));
     }
 
+    /// Elsewhere the system is where `/` was backed up from, though nothing
+    /// says that it was mounted; not where an old copy of one is.
+    #[test]
+    fn the_system_is_where_the_root_was_backed_up_from() {
+        // autorewritten
+        let of = |path: &str| {
+            let l = debian(&format!(
+                r#"{{"disks": [{{"name": "sda", "content": {{"type": "ext4"}}}}, {{"name": "sdb", "content": {{"type": "zfs_member", "label": "old"}}}}],
+                    "zfs": {{"pools_from_labels": [{{"name": "old", "pool_guid": "1", "state": 0, "member_devices": ["sdb"]}}],
+                             "tools": {{"datasets": [{{"name": "old/ROOT", "mountpoint": "/", "canmount": "on"}}, {{"name": "old/srv", "mountpoint": "/srv"}}]}}}},
+                    "backup_sources": [{{"path": "/"}}, {{"path": "{path}", "device": "sda", "fstype": "ext4"}}]}}"#
+            ));
+            [&l.disks[0], &l.disks[1]].map(|d| held_by(&l, d))
+        };
+        let old = (strings(&["/srv"]), false);
+        assert_eq!(of("/"), [(vec![], true), old.clone()]);
+        assert_eq!(of("/home"), [(vec![], false), old]);
+    }
+
     /// A data disk is told from the system's: by what was mounted from it without
     /// an fstab line, and by its pool's datasets, but not by one that would be
     /// mounted where the system's own is (another machine's copy, received).
+    /// Nor is a pool on a disk that is there only by its name, or as a spare.
     #[test]
     fn a_data_disk_isnt_the_system() {
-        let mut v = dump("proxmox9-mirror");
-        let list = |v: &mut Value, at: &[&str], new: &str| {
-            let new = crate::json::parse(new).unwrap();
-            v.at_mut(at).and_then(Value::as_array_mut).unwrap().push(new);
-        };
-        for disk in [
-            r#"{"name": "sdy", "size_bytes": 1000204886016, "content": {"type": "zfs_member", "label": "tank"}}"#,
-            r#"{"name": "sdz", "size_bytes": 1000204886016, "content": {"type": "ext4"}}"#,
-        ] {
-            list(&mut v, &["storage", "disks"], disk);
+        // autorewritten
+        let mut v = corpus("proxmox9-mirror");
+        for disk in ["sdw", "sdx", "sdy"] {
+            let member = r#"{"type": "zfs_member", "label": "tank"}"#;
+            let disk = format!(
+                r#"{{"name": "{disk}", "size_bytes": 1000204886016, "content": {member}}}"#
+            );
+            add(&mut v, &["storage", "disks"], &disk);
         }
-        let mounted = r#"{"target": "/media/photos", "source": "/dev/sdz", "device": "sdz", "fstype": "ext4"}"#;
-        list(&mut v, &["storage", "mounts"], mounted);
-        let zfs = ["storage", "zfs"];
-        let label = r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["sdy"]}"#;
-        list(&mut v, &[zfs[0], zfs[1], "pools_from_labels"], label);
+        let ext4 = r#"{"name": "sdz", "size_bytes": 1000204886016, "content": {"type": "ext4"}}"#;
+        add(&mut v, &["storage", "disks"], ext4);
+        for mount in [
+            r#"{"target": "/media/photos", "source": "/dev/sdz", "device": "sdz", "fstype": "ext4"}"#,
+            r#"{"target": "relative", "source": "/dev/sdz", "device": "sdz", "fstype": "ext4"}"#,
+            r#"{"target": "/view", "source": "/dev/sdz", "device": "sdz", "fstype": "ext4", "alias_of": "/media/photos"}"#,
+            r#"{"target": "/tank/seen", "source": "tank/seen", "device": null, "fstype": "zfs"}"#,
+            r#"{"target": "/of-none", "source": null, "device": null, "fstype": "zfs"}"#,
+        ] {
+            add(&mut v, &["storage", "mounts"], mount);
+        }
+        for label in [
+            r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["sdy"]}"#,
+            r#"{"name": "tank", "pool_guid": "78", "state": 1, "member_devices": ["sdx"]}"#,
+            r#"{"name": null, "pool_guid": null, "state": 3, "member_devices": ["sdw"]}"#,
+            r#"{"name": "pond", "pool_guid": "79", "state": 0, "member_devices": [null]}"#,
+        ] {
+            add(&mut v, &["storage", "zfs", "pools_from_labels"], label);
+        }
         let pool = r#"{"name": "tank", "properties": {"guid": "77"}}"#;
-        list(&mut v, &[zfs[0], zfs[1], "tools", "imported_pools"], pool);
+        add(&mut v, &["storage", "zfs", "tools", "imported_pools"], pool);
         for (name, at, canmount) in [
             ("tank", "/tank", "on"),
+            ("tank/again", "/tank", "on"),
             ("tank/copy/ROOT/pve-1", "/", "noauto"),
             ("tank/copy/data", "/var/lib/vz", "on"),
             ("tank/empty", "/tank/empty", "off"),
+            ("tank/old", "legacy", "on"),
+            ("tankard", "/tankard", "on"),
+            ("pond", "/pond", "on"),
         ] {
-            let d = format!(r#"{{"name": "{name}", "mountpoint": "{at}", "canmount": "{canmount}"}}"#);
-            list(&mut v, &[zfs[0], zfs[1], "tools", "datasets"], &d);
+            let dataset =
+                format!(r#"{{"name": "{name}", "mountpoint": "{at}", "canmount": "{canmount}"}}"#);
+            add(&mut v, &["storage", "zfs", "tools", "datasets"], &dataset);
         }
-        let got = held(v);
-        assert!(got[0].2 && got[1].2, "{got:?}");
-        assert_eq!(got[2], ("sdy".to_string(), s(&["/tank"]), false));
-        assert_eq!(got[3], ("sdz".to_string(), s(&["/media/photos"]), false));
+        let nameless = r#"{"name": null, "mountpoint": "/nameless", "canmount": "on"}"#;
+        add(&mut v, &["storage", "zfs", "tools", "datasets"], nameless);
+        let disks = held(v);
+        assert!(disks[0].2 && disks[1].2, "{disks:?}");
+        let data = [
+            ("sdw", &[][..]),
+            ("sdx", &[]),
+            ("sdy", &["/tank/seen", "/tank"]),
+            ("sdz", &["/media/photos"]),
+        ];
+        assert_eq!(
+            disks[2..],
+            data.map(|(d, at)| (d.to_string(), strings(at), false))
+        );
     }
 
-    /// The largest partition's mount and space in use are those of a place where
-    /// it was seen.  Where another mount hid it, the dump has the size of that:
-    /// hidden everywhere, how full it was isn't known.
+    // ---- the keys and the tokens -------------------------------------------
+
+    /// One row of `keys` for each group and kind of key, in the order asked;
+    /// what its containers say, once.
     #[test]
-    fn the_largest_partition_isnt_as_full_as_what_hid_it() {
-        let t = rescue("json-hidden");
-        let sys = sys_of(&t);
-        let mount = |at: &str, used: u64, over: &str| {
-            let of = r#""source": "/dev/vda3", "device": "vda3", "fstype": "btrfs", "root": "/""#;
-            format!(
-                r#"{{"target": "{at}", {of}, "size_bytes": 14178844672, "used_bytes": {used}{over}}}"#
-            )
+    fn keys_are_asked_in_groups() {
+        // autorewritten
+        let on = Rescue::new("json-groups");
+        let l = layout(&sample::bios_mbr());
+        let (opts, mut p) = on.check(&l, "--map vda=vdb");
+        assert_json(keys_json(&l, &opts, &p), "[]");
+        let ask = |kind, name: &str, on: &[&str], provides: &str, unlock| KeyAsk {
+            kind,
+            group: "g".to_string(),
+            names: strings(&[name, "both"]),
+            devices: strings(on),
+            provides: strings(&[provides]),
+            unlock,
+            given: true,
+            min_bytes: 1,
+            max_bytes: 512,
         };
-        let over = r#", "covered_by": {"target": "/a", "source": "/dev/x1", "fstype": "ext4", "device": null, "root": "/", "seen": "all"}"#;
-        let largest = |mounts: &[String]| {
-            let dump = sample::fittable();
-            let (before, rest) = dump.split_once("\"mounts\": [").unwrap();
-            let (_, after) = rest.split_once(']').unwrap();
-            let mounts = mounts.join(", ");
-            let dump = format!("{before}\"backup_sources\": [], \"mounts\": [{mounts}]{after}");
-            let (_, doc, _) = plan(&dump, &["--map", "vda=vdb", "--json"], &sys);
-            let of = doc.arr_at(&["disks"])[0].at(&["source", "largest"]);
-            let of = of.unwrap();
-            let at = of.get_str("mount").map(str::to_string);
-            (at, of.get_u64("used_bytes"))
-        };
-        let (hidden, seen) = (mount("/a", 7, over), mount("/mnt/b", 9, ""));
-        for mounts in [[hidden.clone(), seen.clone()], [seen, hidden.clone()]] {
-            assert_eq!(largest(&mounts), (Some("/mnt/b".to_string()), Some(9)));
-        }
-        assert_eq!(largest(&[hidden]), (Some("/a".to_string()), None));
-        let told = largest(&[mount("/a", 7, "")]);
-        assert_eq!(told, (Some("/a".to_string()), Some(7)));
+        p.built.keys = vec![
+            ask("luks", "a", &["vda1", "vda2"], "vda3", "temporary"),
+            ask("luks_kept_header", "k", &["vda9"], "vda9", "old_passphrase"),
+            KeyAsk {
+                given: false,
+                min_bytes: 8,
+                max_bytes: 64,
+                ..ask("luks", "b", &["vda2", "vda4"], "vda1", "passphrase")
+            },
+            ask("geli", "c", &["vda5"], "vda5", "temporary"),
+            ask("geli", "d", &["vda6"], "vda6", "key_file_elsewhere"),
+        ];
+        assert_json(
+            keys_json(&l, &opts, &p),
+            r#"[{"group": "g", "kind": "luks", "names": ["a", "both", "b"], "devices": ["vda1", "vda2", "vda4"], "holds": ["/", "/boot"],
+                 "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 8, "max_bytes": 64, "shared_at_boot": true},
+                {"group": "g", "kind": "luks_kept_header", "names": ["k", "both"], "devices": ["vda9"], "holds": [],
+                 "unlock": "old_passphrase", "given": true, "new_ok": false, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false},
+                {"group": "g", "kind": "geli", "names": ["c", "both", "d"], "devices": ["vda5", "vda6"], "holds": [],
+                 "unlock": "temporary", "given": true, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": true}]"#,
+        );
     }
 
-    /// Every field of the plan document, in the spec's order, and what text
-    /// mode prints for the same arguments in its `text`.
+    /// A ZFS encryption root that the plan makes, by its own name or the one
+    /// its pool has while it is restored, is a key: which one, by its
+    /// keyformat.
     #[test]
-    fn plan_document() {
-        let t = rescue("json-plan");
-        let s = sys_of(&t);
-        let l = sample::fittable();
-        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
-        let (code, v, err) = plan(&l, &a, &s);
-        let keys: Vec<&str> = v
-            .as_object()
-            .unwrap()
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .collect();
-        assert_eq!(
-            keys,
-            [
-                "format",
-                "schema",
-                "version",
-                "generated",
-                "dry_run",
-                "ok",
-                "exit",
-                "plan_sha256",
-                "layout",
-                "args",
-                "source",
-                "here",
-                "disks",
-                "candidates",
-                "erase",
-                "keys",
-                "tokens",
-                "reformat",
-                "fit",
-                "problems",
-                "notes",
-                "stages",
-                "open",
-                "text"
-            ]
-        );
-        assert_eq!(v.get_str("format"), Some("bko-holt-plan"));
-        // Under --json nothing asks: no --password-file is a problem.
-        assert_eq!(
-            (code, v.get_bool("ok"), v.get_u64("exit")),
-            (4, Some(false), Some(4))
-        );
-        assert_eq!(codes(&v), ["password_needed"]);
-        // Standard error is text mode's, which finds no problem here.
-        assert_eq!(err, "");
-        // The text plan, byte for byte, as text mode prints it.
-        let (tcode, text, terr) = crate::load::run(&opts(&a[..4]), &l, &s);
-        assert_eq!((tcode, terr.as_str()), (0, err.as_str()));
-        assert_eq!(v.get_str("text"), Some(text.as_str()));
-        assert!(text.contains("--no-progress restore"), "{text}");
-        assert_eq!(
-            v.arr_at(&["args"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            [
-                "load", "l.json", "--map", "vda=vdb", "--repo", "/srv/r", "--json"
-            ]
-        );
-        assert_eq!(v.str_at(&["layout", "path"]), Some("l.json"));
-        assert_eq!(
-            v.str_at(&["layout", "sha256"]),
-            Some(crate::bytes::sha256_hex(l.as_bytes()).as_str())
-        );
-        let sha = v.get_str("plan_sha256").unwrap();
-        assert!(
-            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "{sha}"
-        );
-        // The source and here.
-        assert_eq!(
-            (
-                v.str_at(&["source", "hostname"]),
-                v.str_at(&["source", "family"]),
-                v.str_at(&["source", "boot_mode"])
-            ),
-            (Some("deb13"), Some("linux"), Some("bios"))
-        );
-        assert_eq!(
-            (
-                v.str_at(&["source", "loader"]),
-                v.bool_at(&["source", "reformat_possible"])
-            ),
-            (Some("grub"), Some(true))
-        );
-        assert_eq!(
-            (
-                v.str_at(&["here", "boot_mode"]),
-                v.bool_at(&["here", "efivars"]),
-                v.bool_at(&["here", "same_machine"])
-            ),
-            (Some("bios"), Some(false), Some(false))
-        );
-        // The one disk: its source, its largest partition and the target.
-        let d = &v.arr_at(&["disks"])[0];
-        assert_eq!(d.str_at(&["source", "name"]), Some("vda"));
-        assert_eq!(d.str_at(&["source", "table"]), Some("dos"));
-        assert_eq!(
-            d.arr_at(&["source", "mounts"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            ["/", "/boot"]
-        );
-        assert_eq!(
-            (
-                d.str_at(&["source", "largest", "partition"]),
-                d.str_at(&["source", "largest", "holds"]),
-                d.str_at(&["source", "largest", "mount"])
-            ),
-            (Some("vda3"), Some("btrfs"), Some("/"))
-        );
-        assert_eq!(
-            d.u64_at(&["source", "largest", "used_bytes"]),
-            Some(2_147_483_648)
-        );
-        let tg = d.get("target").unwrap();
-        assert_eq!(
-            (tg.get_str("node"), tg.get_str("path"), tg.get_str("by_id")),
-            (
-                Some("vdb"),
-                Some("/dev/vdb"),
-                Some("/dev/disk/by-id/virtio-SER1")
-            )
-        );
-        assert_eq!(
-            (
-                tg.get_str("serial"),
-                tg.get_str("matched_by"),
-                tg.get_bool("same_identity"),
-                tg.get_bool("blank")
-            ),
-            (Some("SER1"), Some("map"), Some(false), Some(true))
-        );
-        assert_eq!(
-            (
-                tg.get_bool("ours"),
-                tg.get_bool("recorded"),
-                tg.get_bool("erase"),
-                tg.get_bool("will_erase")
-            ),
-            (Some(false), Some(false), Some(false), Some(true))
-        );
-        assert_eq!(
-            tg.arr_at(&["writes"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            ["partition", "format"]
-        );
-        assert!(
-            tg.get("size").is_some_and(Value::is_null),
-            "the same size: {tg:?}"
-        );
-        // The candidates: every disk here, the target among them.
-        let c = |n: &str| {
-            v.arr_at(&["candidates"])
-                .iter()
-                .find(|c| c.get_str("node") == Some(n))
-                .cloned()
-                .unwrap_or_else(|| panic!("no {n}"))
-        };
-        assert_eq!(v.arr_at(&["candidates"]).len(), 3);
-        let vdb = c("vdb");
-        assert_eq!(
-            (
-                vdb.get_str("target_of"),
-                vdb.get_bool("erase_needed"),
-                vdb.get("refused").map(Value::is_null)
-            ),
-            (Some("vda"), Some(false), Some(true))
-        );
-        assert_eq!(vdb.arr_at(&["sizes"])[0].get_str("verdict"), Some("same"));
-        let stick = c("sda");
-        assert_eq!(stick.str_at(&["refused", "code"]), Some("boot_disk"));
-        let vdc = c("vdc");
-        assert!(vdc.get("target_of").is_some_and(Value::is_null));
-        assert_eq!(
-            (
-                vdc.get_bool("blank"),
-                vdc.get_bool("erase_needed"),
-                vdc.get_u64("size_bytes")
-            ),
-            (Some(false), Some(true), Some(8 << 30))
-        );
-        let ct = &vdc.arr_at(&["contents"])[0];
-        assert_eq!(
-            (ct.get_str("dev"), ct.get_str("type"), ct.get_str("label")),
-            (Some("vdc"), Some("ext4"), Some("photos"))
-        );
-        assert!(ct.get_u64("used_bytes").is_some(), "{ct:?}");
-        // Half the size: the 13 GiB root would have to give up 8 GiB of 13,
-        // more than --fit-largest takes, and its 2 GiB fit: since RT10n
-        // `--fit vda=61` takes it, so it's smaller, not beyond_limit.
-        let z = &vdc.arr_at(&["sizes"])[0];
-        assert_eq!(
-            (
-                z.get_str("source"),
-                z.get_str("verdict"),
-                z.get_bool("data_fits")
-            ),
-            (Some("vda"), Some("smaller"), Some(true)),
-            "{z:?}"
-        );
-        assert!(z.get_u64("fit_pct").is_some_and(|p| p > 50), "{z:?}");
-        // Stages: the --json run's argv, the archiver tagged.
-        let stages = v.arr_at(&["stages"]);
-        assert_eq!(
-            stages
-                .iter()
-                .filter_map(|s| s.get_str("name"))
-                .collect::<Vec<_>>(),
-            [
-                "partition",
-                "assemble",
-                "format",
-                "mount",
-                "restore",
-                "boot",
-                "close"
-            ]
-        );
-        let restore = stages[4]
-            .arr_at(&["commands"])
-            .iter()
-            .find(|c| c.get_bool("archiver") == Some(true))
-            .cloned()
-            .unwrap();
-        let argv: Vec<&str> = restore
-            .arr_at(&["argv"])
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let profile = super::super::archprofile::path();
-        assert_eq!(
-            argv,
-            [
-                "rustic-bko",
-                "-P",
-                profile.as_str(),
-                "--repository",
-                "/srv/r",
-                "--json-progress",
-                "--progress-interval",
-                "1s",
-                "restore",
-                "--numeric-id",
-                "--target-metadata",
-                "--glob",
-                "!/.bko-holt/luks-headers/**",
-                "--glob",
-                "!/.bko-holt/luks-headers",
-                "--glob",
-                "!/.bko-holt/system.json",
-                "--glob",
-                "!/.bko-holt/source-open.json",
-                "--glob",
-                "!/.bko-holt/**",
-                "--glob",
-                "!/.bko-holt",
-                "latest",
-                "/mnt/bko-target"
-            ]
-        );
-        assert_eq!(
-            restore.get("env").unwrap().compact(),
-            r#"[["LC_ALL","C"],["RUSTIC_STRICT_EXIT","true"]]"#
-        );
-        assert_eq!(restore.get_str("kind"), Some("run"));
-        // No key here, no token, no fit; the reformat options per mount.
-        assert!(
-            v.arr_at(&["keys"]).is_empty()
-                && v.arr_at(&["tokens"]).is_empty()
-                && v.arr_at(&["fit"]).is_empty()
-        );
-        let rf = v.arr_at(&["reformat"]);
-        let root = rf.iter().find(|r| r.get_str("mount") == Some("/")).unwrap();
-        assert_eq!(root.get_str("type"), Some("btrfs"));
-        assert!(
-            root.at(&["to", "ext4"]).is_some() && root.at(&["to", "xfs"]).is_some(),
-            "{root:?}"
-        );
-        // With a --reformat given, the options are still the dump's: the
-        // second plan's for / as the first's, its type the dump's.
-        let (_, v3, _) = plan(
-            &l,
-            &[
-                "--map",
-                "vda=vdb",
-                "--repo",
-                "/srv/r",
-                "--reformat",
-                "/=ext4",
-                "--json",
-            ],
-            &s,
-        );
-        let root3 = v3
-            .arr_at(&["reformat"])
-            .iter()
-            .find(|r| r.get_str("mount") == Some("/"))
-            .cloned()
-            .unwrap_or_else(|| panic!("{:?}", v3.get("reformat")));
-        assert_eq!(root3.compact(), root.compact());
-        assert_eq!(v3.arr_at(&["reformat"]).len(), rf.len());
-        // A password file that isn't there is unsafe; a private one is
-        // what was missing: no problem, exit 0.
-        let (code, v2, _) = plan(
-            &l,
-            &[
-                "--map",
-                "vda=vdb",
-                "--repo",
-                "/srv/r",
-                "--password-file",
-                "/srv/pw",
-                "--json",
-            ],
-            &s,
-        );
-        assert_eq!((code, codes(&v2)), (4, vec!["key_file_unsafe".to_string()]));
-        t.file("/k/pw", "pw");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(t.p("/k/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(t.p("/k"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (code, v2, _) = plan(
-            &l,
-            &[
-                "--map",
-                "vda=vdb",
-                "--repo",
-                "/srv/r",
-                "--password-file",
-                "/k/pw",
-                "--json",
-            ],
-            &s,
-        );
-        assert_eq!((code, codes(&v2)), (0, Vec::<String>::new()));
-        assert_eq!(v2.get_bool("ok"), Some(true));
-    }
-
-    /// A BIOS dump of two 4 GiB disks, vda and vdb, each with one
-    /// partition (vda1, vdb1) holding VDA1 and VDB1, and STORAGE's other
-    /// fields (`md_arrays`, `dm_devices`, fstab, crypttab).
-    fn two_disks(vda1: &str, vdb1: &str, storage: &str) -> String {
-        two_named([("vda", "vda1"), ("vdb", "vdb1")], vda1, vdb1, storage)
-    }
-
-    /// `two_disks` with the disks and their partitions named NAMES.
-    fn two_named(names: [(&str, &str); 2], vda1: &str, vdb1: &str, storage: &str) -> String {
-        let disk = |(n, p): (&str, &str), sig: &str, content: &str| {
+    fn the_keys_of_zfs() {
+        // autorewritten
+        let on = Rescue::new("json-zfs-keys");
+        let dataset = |name: &str, root: &str, format: &str, at: &str, canmount: &str| {
             format!(
-                r#"{{"name": "{n}", "kind": "disk", "size_bytes": 4294967296, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null,
-                  "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "{sig}"}},
-                  "partitions": [{{"name": "{p}", "number": 1, "start_lba": 2048, "sectors": 8386560, "type": "0x83", "bootable": true, "content": {content}}}],
-                  "content": null, "boot_code": {{"kind": "grub2"}}}}"#
+                r#"{{"name": "{name}", "encryptionroot": "{root}", "keyformat": "{format}", "mountpoint": "{at}", "canmount": "{canmount}"}}"#
             )
         };
-        format!(
-            r#"{{"format": "bko-holt", "schema": 1, "privileged": true, "host": {{"hostname": "two"}}, "os": {{"id": "debian", "version_id": "13"}}, "firmware": {{"mode": "bios"}},
-              "storage": {{"disks": [{}, {}], "lvm": {{"volume_groups": []}}, "zfs": {{"pools_from_labels": [], "tools": null}}, "btrfs": [], "xfs_external_logs": [], "mounts": [], "swaps": [], {storage}}},
-              "boot": {{"loader": {{"name": "grub", "firmware": "bios", "via_shim": false}}, "efi": null, "grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}}},
-                       "kernels": {{"installed": [{{"version": "6.12.48+deb13-amd64", "running": true}}]}}}}}}"#,
-            disk(names[0], "1f2e3d4c", vda1),
-            disk(names[1], "1f2e3d4d", vdb1)
-        )
-    }
+        let datasets = [
+            r#"{"name": null, "encryptionroot": null, "mountpoint": "/nameless"}"#.to_string(),
+            dataset("tank", "tank", "passphrase", "/", "off"),
+            dataset("tank/a", "tank", "passphrase", "/a", "on"),
+            dataset("tank/a2", "tank", "passphrase", "/a", "on"),
+            dataset("tank/old", "tank", "passphrase", "legacy", "on"),
+            dataset("tank/raw", "tank/raw", "raw", "/raw", "on"),
+            dataset("tank/raw/in", "tank/raw", "raw", "/raw/in", "noauto"),
+            dataset("tank/rawest", "-", "none", "/rawest", "on"),
+            dataset("tank/hex", "tank/hex", "hex", "none", "on"),
+            r#"{"name": "tank/odd", "encryptionroot": "tank/odd"}"#.to_string(),
+            dataset("tank/left", "tank/left", "raw", "/left", "on"),
+            dataset("pond/x", "pond/x", "raw", "/x", "on"),
+        ];
+        let l = debian(&format!(
+            r#"{{"disks": [
+                   {{"name": "sda", "partition_table": {{"type": "gpt"}}, "partitions": [
+                       {{"name": "sda1", "number": 1, "type": "x", "start_lba": 2048, "sectors": 8, "content": {{"type": "zfs_member", "label": "tank"}}}},
+                       {{"name": "sda2", "number": 2, "type": "x", "start_lba": 4096, "sectors": 8, "content": {{"type": "zfs_member", "label": "pond"}}}},
+                       {{"name": "sda3", "number": 3, "type": "x", "start_lba": 8192, "sectors": 8, "content": {{"type": "ext4", "label": "tank"}}}}]}},
+                   {{"name": "sdb", "content": {{"type": "zfs_member", "label": "tank"}}}}],
+                 "zfs": {{"tools": {{"datasets": [{}]}}}}}}"#,
+            datasets.join(", ")
+        ));
+        let sample = layout(&sample::bios_mbr());
+        let (_, mut p) = on.check(&sample, "--map vda=vdb");
+        p.built.pools = strings(&["tank"]);
+        p.built.datasets = strings(&["tank/raw", "tank/hex", "tank/odd", "tank/a", "pond_bko/x"]);
+        p.problems.0.clear();
+        let refusal = super::super::codes::Problem::new(ProblemCode::KeyNeeded, "no key");
+        p.problems.push(refusal.with("name", "tank/hex"));
+        let other = super::super::codes::Problem::new(ProblemCode::NoSuchDisk, "no disk");
+        p.problems.push(other.with("name", "tank/raw"));
+        let opts = options(&["--key-file", "tank=/k/0"]);
 
-    /// An ext4 of UUID U, as the sample's.
-    fn ext4(u: &str) -> String {
-        format!(
-            r#"{{"type": "ext4", "usage": "filesystem", "uuid": "{u}", "label": null, "block_size": 4096, "inode_size": 256, "inodes": 61056, "blocks_per_group": 32768,
-               "features": ["has_journal", "ext_attr", "resize_inode", "dir_index", "filetype", "extent", "64bit", "flex_bg", "sparse_super", "large_file", "huge_file", "dir_nlink", "extra_isize", "metadata_csum"],
-               "hash_seed": "9a6c1c0e-aaaa-4bbb-8ccc-dddddddddddd", "flex_bg_size": 16, "reserved_blocks": 12211, "blocks": 244224}}"#
-        )
-    }
-
-    /// Each target's `writes` in the plan of LAYOUT with vda on vdb and
-    /// vdb on vdc.
-    fn writes_of(name: &str, layout: &str) -> Vec<(String, Vec<String>)> {
-        writes_mapped(name, layout, ["vda", "vdb"])
-    }
-
-    /// `writes_of` with source disks SRC on vdb and vdc.
-    fn writes_mapped(name: &str, layout: &str, src: [&str; 2]) -> Vec<(String, Vec<String>)> {
-        let t = rescue(name);
-        let s = sys_of(&t);
-        let (m0, m1) = (format!("{}=vdb", src[0]), format!("{}=vdc", src[1]));
-        let (_, v, _) = plan(layout, &["--map", &m0, "--map", &m1, "--json"], &s);
-        v.arr_at(&["disks"])
-            .iter()
-            .map(|d| {
+        let ask = |name: &str, on: &[&str], unlock, given, (min_bytes, max_bytes)| KeyAsk {
+            kind: "zfs",
+            group: name.to_string(),
+            names: strings(&[name]),
+            devices: strings(on),
+            provides: vec![],
+            unlock,
+            given,
+            min_bytes,
+            max_bytes,
+        };
+        assert_eq!(
+            zfs_key_asks(&l, &opts, &p.built, &p.problems),
+            [
+                ask("tank", &["sda1", "sdb"], "passphrase", true, (8, 512)),
+                ask("tank/raw", &["sda1", "sdb"], "temporary", false, (32, 32)),
+                ask(
+                    "tank/hex",
+                    &["sda1", "sdb"],
+                    "key_file_elsewhere",
+                    false,
+                    (64, 64)
+                ),
+                ask("tank/odd", &["sda1", "sdb"], "temporary", false, (8, 512)),
+                ask("pond/x", &["sda2"], "temporary", false, (32, 32)),
+            ]
+        );
+        // After the builders' in `keys`; each holds the mount points of its
+        // datasets that mount.
+        p.built.keys = vec![ask("tank", &[], "temporary", true, (1, 1))];
+        p.built.keys[0].kind = "geli";
+        let keys = keys_json(&l, &opts, &p);
+        let rows = keys.as_array().unwrap().iter();
+        let rows: Vec<_> = rows
+            .map(|k| {
                 (
-                    d.str_at(&["target", "node"])
-                        .unwrap_or_default()
-                        .to_string(),
-                    d.arr_at(&["target", "writes"])
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect(),
+                    k.get_str("group").unwrap(),
+                    k.get_str("kind").unwrap(),
+                    list(k, &["holds"]),
                 )
             })
-            .collect()
-    }
-
-    /// `RustAudit1` HD2-01: an md RAID1 over both disks, its ext4 made on
-    /// /dev/md/0, which names neither target: both targets are written by
-    /// assemble (mdadm --create) and by format (mke2fs on the array).
-    #[test]
-    fn writes_md_raid1_on_two_targets() {
-        let member = |n: u32| {
-            format!(
-                r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "bc000000-0000-4000-8000-000000000003", "label": "two:0", "version": "1.2", "metadata": "1.2", "level": "raid1", "raid_disks": 2, "device_number": {n}}}"#
-            )
-        };
-        let md = format!(
-            r#""md_arrays": [{{"name": "md0", "kind": "md", "size_bytes": 4291821568, "slaves": ["vda1", "vdb1"], "partitions": [], "content": {},
-                "md": {{"level": "raid1", "raid_disks": 2, "metadata_version": "1.2", "chunk_size": 0, "layout": "0", "uuid": "bc000000:00004000:80000000:00000003", "name": "two:0", "devname": "0",
-                        "members": [{{"device": "vda1", "slot": "0", "state": "in_sync"}}, {{"device": "vdb1", "slot": "1", "state": "in_sync"}}]}}}}],
-              "dm_devices": [], "crypttab": null,
-              "fstab": [{{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "md0"}}]"#,
-            ext4("0b0e2c6e-1111-4222-8333-444455556666")
-        );
-        let w = writes_of("json-writes-md", &two_disks(&member(0), &member(1), &md));
-        assert_eq!(w.len(), 2, "{w:?}");
-        for (t, w) in &w {
-            assert!(
-                w.iter().any(|s| s == "assemble") && w.iter().any(|s| s == "format"),
-                "{t}: {w:?}"
-            );
-        }
-    }
-
-    /// `RustAudit1` HD2-01: LUKS on vda1 (its ext4 made on /dev/mapper/NAME)
-    /// beside a plain ext4 on vdb1: vda's target is written by assemble and
-    /// format, vdb's by format alone.
-    #[test]
-    fn writes_luks_beside_plain() {
-        let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "bc000000-0000-4000-8000-000000000011", "label": null, "version": "2"}"#;
-        let rest = format!(
-            r#""md_arrays": [],
-              "dm_devices": [{{"name": "dm-0", "kind": "dm", "size_bytes": 4275044352, "slaves": ["vda1"], "partitions": [], "content": {},
-                              "dm": {{"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2", "luks_uuid": "bc000000-0000-4000-8000-000000000011"}}}}],
-              "crypttab": [{{"name": "cryptroot", "device": "UUID=bc000000-0000-4000-8000-000000000011", "key_file": null, "options": ["luks"], "resolves_to": "vda1"}}],
-              "fstab": [{{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "dm-0"}},
-                        {{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556667", "file": "/srv", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vdb1"}}]"#,
-            ext4("0b0e2c6e-1111-4222-8333-444455556666")
-        );
-        let w = writes_of(
-            "json-writes-luks",
-            &two_disks(luks, &ext4("0b0e2c6e-1111-4222-8333-444455556667"), &rest),
-        );
-        let of = |t: &str| {
-            w.iter()
-                .find(|(n, _)| n == t)
-                .map_or_else(|| panic!("no {t}: {w:?}"), |(_, w)| w.clone())
-        };
-        let (vdb, vdc) = (of("vdb"), of("vdc"));
-        assert!(
-            vdb.iter().any(|s| s == "assemble") && vdb.iter().any(|s| s == "format"),
-            "vdb: {vdb:?}"
-        );
-        assert!(
-            vdc.iter().any(|s| s == "format") && !vdc.iter().any(|s| s == "assemble"),
-            "vdc: {vdc:?}"
-        );
-    }
-
-    /// `RustAudit1` HD2-01: a stage is a target's only where it makes
-    /// something on that target's source disk: vdb1 holds nothing to
-    /// format, so vdb's target gets no format.
-    #[test]
-    fn writes_only_where_made() {
-        let empty = r"null";
-        let rest = r#""md_arrays": [], "dm_devices": [], "crypttab": null,
-              "fstab": [{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "vda1"}]"#;
-        let w = writes_of(
-            "json-writes-only",
-            &two_disks(&ext4("0b0e2c6e-1111-4222-8333-444455556666"), empty, rest),
-        );
-        let of = |t: &str| {
-            w.iter()
-                .find(|(n, _)| n == t)
-                .map_or_else(|| panic!("no {t}: {w:?}"), |(_, w)| w.clone())
-        };
-        assert!(of("vdb").iter().any(|s| s == "format"), "{w:?}");
-        assert!(
-            !of("vdc").iter().any(|s| s == "format" || s == "assemble"),
-            "{w:?}"
-        );
-    }
-
-    /// `RustAudit1` HD2-01's over-report half: source disks whose names
-    /// start alike (sda and sdab, nvme0n1 and nvme0n10) are each their own,
-    /// whichever of the two holds the filesystem: the other's target gets
-    /// no format.
-    #[test]
-    fn writes_prefix_alike_disks() {
-        let fs = ext4("0b0e2c6e-1111-4222-8333-444455556666");
-        for (i, (a, b)) in [
-            (("sda", "sda1"), ("sdab", "sdab1")),
-            (("nvme0n1", "nvme0n1p1"), ("nvme0n10", "nvme0n10p1")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            for (made, on) in [(a, "vdb"), (b, "vdc")] {
-                let (one, two) = if made == a {
-                    (fs.as_str(), "null")
-                } else {
-                    ("null", fs.as_str())
-                };
-                let rest = format!(
-                    r#""md_arrays": [], "dm_devices": [], "crypttab": null,
-                      "fstab": [{{"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "{}"}}]"#,
-                    made.1
-                );
-                let w = writes_mapped(
-                    &format!("json-writes-prefix-{i}-{on}"),
-                    &two_named([a, b], one, two, &rest),
-                    [a.0, b.0],
-                );
-                assert_eq!(w.len(), 2, "{made:?}: {w:?}");
-                for (t, w) in &w {
-                    assert_eq!(
-                        w.iter().any(|s| s == "format"),
-                        t == on,
-                        "{} made, {t}: {w:?}",
-                        made.1
-                    );
-                }
-            }
-        }
-    }
-
-    /// The plan's hash binds the run to what was reviewed (J20): the same
-    /// for the same plan; another for another target size or serial, and
-    /// then --expect-plan with the old one is `plan_changed`.
-    #[test]
-    fn plan_hash() {
-        let t = rescue("json-plan-hash");
-        let s = sys_of(&t);
-        let l = sample::bios_mbr();
-        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
-        let sha = |a: &[&str]| {
-            plan(&l, a, &s)
-                .1
-                .get_str("plan_sha256")
-                .unwrap()
-                .to_string()
-        };
-        let first = sha(&a);
-        assert_eq!(sha(&a), first);
-        let mut with = a.to_vec();
-        with.extend(["--expect-plan", &first]);
-        let (_, v, _) = plan(&l, &with, &s);
-        assert!(
-            !codes(&v).contains(&"plan_changed".to_string()),
-            "{:?}",
-            codes(&v)
-        );
-        // The disk swapped for one of another size.
-        t.file("/sys/block/vdb/size", "33554440\n");
-        let (_, v, _) = plan(&l, &with, &s);
-        let p = v
-            .arr_at(&["problems"])
-            .iter()
-            .find(|p| p.get_str("code") == Some("plan_changed"))
-            .cloned()
-            .unwrap_or_else(|| panic!("{:?}", codes(&v)));
+            .collect();
         assert_eq!(
-            (p.get_str("expected"), p.get_str("got")),
-            (Some(first.as_str()), v.get_str("plan_sha256"))
-        );
-        t.file("/sys/block/vdb/size", "33554432\n");
-        assert_eq!(sha(&a), first);
-        // Its kernel serial.
-        t.file("/sys/block/vdb/device/serial", "OTHER\n");
-        assert_ne!(sha(&a), first);
-        // A malformed one, or one without --json, is a bad argument.
-        let args = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert!(
-            parse_args(&args(&["l", "--json", "--expect-plan", "abc"]))
-                .unwrap_err()
-                .contains("64 lower-case hex digits")
-        );
-        assert!(
-            parse_args(&args(&["l", "--expect-plan", &first]))
-                .unwrap_err()
-                .contains("is for --json runs")
+            rows,
+            [
+                ("tank", "geli", vec![]),
+                (
+                    "tank",
+                    "zfs",
+                    vec!["/a", "/raw", "/raw/in", "/rawest", "/left"]
+                ),
+                ("tank/raw", "zfs", vec!["/raw", "/raw/in"]),
+                ("tank/hex", "zfs", vec![]),
+                ("tank/odd", "zfs", vec![]),
+                ("pond/x", "zfs", vec!["/x"]),
+            ]
         );
     }
 
-    /// `open` (open question 38): what `--only open` would run, a stage's
-    /// commands, listed beside the stages and outside `plan_sha256`: the
-    /// hash is the same with them as without.  Empty with nothing to open.
+    /// The tokens a new LUKS2 header doesn't have, by the container's mapping
+    /// where the dump has one; a kept header brings its own.
     #[test]
-    fn open_is_listed_not_hashed() {
-        let t = rescue("json-plan-open");
-        let s = sys_of(&t);
-        let l = sample::luks_keyfile();
-        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
-        let (_, v, _) = plan(&l, &a, &s);
-        let open = v.arr_at(&["open"]);
-        // The container read back, then opened with load's temporary key.
-        assert_eq!(open.len(), 2, "{}", v.get("open").unwrap().compact());
-        assert_eq!(open[0].get_str("kind"), Some("check"));
-        assert_eq!(open[0].get_str("dev"), Some("/dev/vdb3"));
-        let argv: Vec<&str> = open[1].arr_at(&["argv"]).iter().filter_map(Value::as_str).collect();
-        assert!(
-            argv[0] == "sh" && argv[2].contains("|| cryptsetup open --key-file="),
-            "{argv:?}"
+    fn the_tokens_to_enrol_again() {
+        // autorewritten
+        let l = debian(
+            r#"{"disks": [
+                  {"name": "sda", "partition_table": {"type": "gpt"}, "partitions": [
+                      {"name": "sda1", "content": {"type": "crypto_LUKS", "tokens": [{"type": "systemd-tpm2"}, {"type": "systemd-fido2"}, {}]}},
+                      {"name": "sda2", "content": {"type": "crypto_LUKS", "tokens": [{"type": "kept"}]}},
+                      {"name": "sda3", "content": {"type": "ext4", "tokens": [{"type": "ext4"}]}},
+                      {"name": "sda4", "content": {"type": "crypto_LUKS"}}, {"name": "sda5"}]},
+                  {"name": "sdb", "content": {"type": "crypto_LUKS", "tokens": [{"type": "closed"}]}}],
+                "md_arrays": [{"name": "md0", "content": {"type": "crypto_LUKS", "tokens": [{"type": "on-md"}]}}],
+                "dm_devices": [
+                  {"name": "dm-0", "slaves": ["sda1"], "dm": {"target": "linear", "dm_name": "no"}},
+                  {"name": "dm-1", "slaves": ["sdx", "sda1"], "dm": {"target": "crypt", "dm_name": "cryptroot"}},
+                  {"name": "dm-2", "slaves": ["md0"], "dm": {"target": "crypt"}},
+                  {"name": "dm-3", "slaves": ["md0"], "dm": {"target": "crypt", "dm_name": "second"}},
+                  {"name": "dm-4", "slaves": [], "dm": {"target": "linear"}, "content": {"type": "crypto_LUKS", "tokens": [{"type": "on-lv"}]}}],
+                "luks_headers": [{"device": "sda2"}]}"#,
         );
-        // As `--only open` plans them.
-        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let o = opts(&["--map", "vda=vdb", "--repo", "/srv/r", "--only", "open"]);
-        let p = super::super::plan::check(&lay, &o, &s);
-        let want: Vec<Value> = p.built.stage(crate::load::Stage::Open).iter().map(cmd_json).collect();
-        assert_eq!(v.get("open").unwrap().compact(), Value::Arr(want).compact());
-        // Not hashed: the same hash with open's commands gone.
-        let o = opts(&a);
-        let mut p = super::super::plan::check(&lay, &o, &s);
-        let with = plan_sha256(&p.built, &p.mapping, &p.system, &s);
-        assert_eq!(v.get_str("plan_sha256"), Some(with.as_str()));
-        assert!(!p.built.open.is_empty());
-        p.built.open.clear();
-        assert_eq!(plan_sha256(&p.built, &p.mapping, &p.system, &s), with);
-        // Nothing to open: an empty list.
-        let (_, v, _) = plan(&sample::bios_mbr(), &a, &s);
-        assert_eq!(v.get("open").unwrap().compact(), "[]");
-    }
-
-    /// Open question 50: each flag bko-rescue passes that an older bko-holt
-    /// refuses has its api feature, and load takes it (a value flag, so
-    /// `--json`'s first pass skips its value).
-    #[test]
-    fn the_flag_features_are_listed_and_taken() {
-        for (feature, flag) in [
-            ("only_disk", "--only-disk"),
-            ("wipe_secret", "--wipe-secret"),
-            ("ssh_key", "--ssh-key"),
-            ("repo_file", "--repo-file"),
-        ] {
-            assert!(FEATURES.contains(&feature), "{feature}");
-            assert!(crate::load::VALUE_FLAGS.contains(&flag), "{flag}");
-        }
-        let mut seen = std::collections::HashSet::new();
-        assert!(FEATURES.iter().all(|f| seen.insert(*f)), "each feature once");
-    }
-
-    /// `--fit SRC=fill-lv` (open question 37) in the plan document: `fit[].lv`
-    /// (null for fill), `grow.lv` on the bigger candidate, the api's
-    /// `fit_fill_lv`, and a `plan_sha256` of its own (the group's metadata
-    /// and the mkfs size differ).  The open stage's LV size gate, before
-    /// the group is activated, for both flags.
-    #[test]
-    fn fill_lv_in_the_plan() {
-        assert!(FEATURES.contains(&"fit_fill_lv"));
-        let t = rescue("json-plan-fill-lv");
-        t.file("/sys/block/vdb/size", format!("{}\n", 33_554_432 + 2_097_152));
-        let s = sys_of(&t);
-        let l = sample::fittable_lvm(false);
-        let a = |f: &str| ["--map", "vda=vdb", "--repo", "/srv/r", "--json", "--fit", f].map(str::to_string);
-        let run = |f: &str| {
-            let a = a(f);
-            let a: Vec<&str> = a.iter().map(String::as_str).collect();
-            plan(&l, &a, &s).1
-        };
-        let (fill, lv) = (run("vda=fill"), run("vda=fill-lv"));
-        assert!(!codes(&lv).contains(&"fit_refused".to_string()), "{:?}", codes(&lv));
-        let f = &fill.arr_at(&["fit"])[0];
-        assert_eq!((f.get_str("pct"), f.get("lv")), (Some("fill"), Some(&Value::Null)));
-        let f = &lv.arr_at(&["fit"])[0];
-        assert_eq!((f.get_str("pct"), f.get_str("flag")), (Some("fill-lv"), Some("--fit vda=fill-lv")));
-        let (old, new) = (3252 * 4_194_304u64, 3508 * 4_194_304u64);
-        assert_eq!(
-            f.get("lv").unwrap().compact(),
-            format!(r#"{{"name":"vg0/root","mount":"/","what":"ext4","old_bytes":{old},"new_bytes":{new}}}"#)
+        assert_json(
+            tokens_json(&l),
+            r#"[{"container": "cryptroot", "kind": "systemd-tpm2"}, {"container": "cryptroot", "kind": "systemd-fido2"},
+                {"container": "cryptroot", "kind": null}, {"container": "sdb", "kind": "closed"},
+                {"container": "md0", "kind": "on-md"}, {"container": "dm-4", "kind": "on-lv"}]"#,
         );
-        assert!(
-            f.arr_at(&["notes"]).iter().any(|n| n.as_str() == Some("vg0/root grows by 1 GiB (all 256 new extents), and its ext4 with it")),
-            "{}",
-            f.compact()
-        );
-        assert_ne!(fill.get_str("plan_sha256"), lv.get_str("plan_sha256"));
-        // The candidate's verdict: fill leaves / its size, fill-lv grows it.
-        let vdb = fill
-            .arr_at(&["candidates"])
-            .iter()
-            .find(|c| c.get_str("node") == Some("vdb"))
-            .cloned()
-            .unwrap();
-        let z = vdb.arr_at(&["sizes"]).iter().find(|z| z.get_str("source") == Some("vda")).cloned().unwrap();
-        assert!(z.at(&["grow", "mount_stays"]).and_then(Value::as_str).is_some(), "{}", z.compact());
-        assert_eq!(
-            z.at(&["grow", "lv"]).unwrap().compact(),
-            format!(r#"{{"possible":true,"name":"vg0/root","mount":"/","old_bytes":{old},"to_bytes":{new},"why":null,"luks":false}}"#)
-        );
-        // The open stage: the LV's size checked before vgchange, this
-        // plan's for each flag.
-        for (flag, bytes, other) in [("vda=fill", old, "--fit vda=fill-lv"), ("vda=fill-lv", new, "--fit vda=fill")] {
-            let doc = run(flag);
-            let open = doc.arr_at(&["open"]);
-            let at = open
-                .iter()
-                .position(|c| c.arr_at(&["argv"]).get(2).and_then(Value::as_str).is_some_and(|x| x.contains("-o lv_size vg0/root")))
-                .unwrap_or_else(|| panic!("{flag}: no gate in {open:?}"));
-            let script = open[at].arr_at(&["argv"])[2].as_str().unwrap().to_string();
-            assert!(script.contains(&format!("[ \"$s\" = {bytes} ]")) && script.contains(&format!("{other} made it")), "{script}");
-            let vgchange = open
-                .iter()
-                .position(|c| c.arr_at(&["argv"]).first().and_then(Value::as_str) == Some("vgchange"))
-                .unwrap();
-            assert!(at < vgchange, "{open:?}");
-            // Run, with lvs saying the LV's size there: this plan's passes,
-            // the other flag's is refused, named.
-            assert_eq!(lv_gate(&script, bytes), (true, String::new()));
-            let (ok, err) = lv_gate(&script, if bytes == old { new } else { old });
-            assert!(!ok && err.contains(&format!("{other} made it")) && err.contains("--erase /dev/vdb"), "{err}");
-        }
-        // Without fill or fill-lv: no gate.
-        let doc = run("vda=60");
-        let open = doc.arr_at(&["open"]);
-        assert!(!open.iter().any(|c| c.compact().contains("lv_size")), "{open:?}");
-        // The PV inside LUKS on the partition, which status can't read
-        // before the unlock: the gate comes after the open, before vgchange.
-        let l = sample::fittable_lvm(true);
-        let a = ["--map", "vda=vdb", "--repo", "/srv/r", "--json", "--fit", "vda=fill-lv"];
-        let doc = plan(&l, &a, &s).1;
-        let open = doc.arr_at(&["open"]);
-        let pos = |f: &dyn Fn(&Value) -> bool| open.iter().position(|c| f(c)).unwrap_or_else(|| panic!("{open:?}"));
-        let unlock = pos(&|c| c.compact().contains("cryptsetup open"));
-        let gate = pos(&|c| c.compact().contains("-o lv_size vg0/root"));
-        let vgchange = pos(&|c| c.arr_at(&["argv"]).first().and_then(Value::as_str) == Some("vgchange"));
-        assert!(unlock < gate && gate < vgchange, "{open:?}");
-        let script = open[gate].arr_at(&["argv"])[2].as_str().unwrap().to_string();
-        assert!(script.contains("/dev/mapper/"), "{script}");
-        let (ok, err) = lv_gate(&script, old);
-        assert!(!ok && err.contains("--fit vda=fill made it"), "{err}");
-    }
-
-    /// The open stage's LV size gate SCRIPT run by sh, `lvs` a shell
-    /// function that says THERE bytes: whether it passes, and what it says.
-    fn lv_gate(script: &str, there: u64) -> (bool, String) {
-        let out = std::process::Command::new("sh")
-            .args(["-c", &format!("lvs() {{ echo '  {there}'; }}; {script}")])
-            .output()
-            .unwrap();
-        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
-    }
-
-    /// The erase gate (J19): the source's own disk as found (its table the
-    /// layout's, so `is_ours`) needs --erase or this session's record, under
-    /// --json and, since audit mut-1, in text mode too.
-    #[test]
-    fn erase_gate() {
-        let t = rescue("json-plan-gate");
-        let mut table = vec![0u8; 512];
-        table[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
-        for (slot, start, n) in [
-            (0, 2048, 1_953_792),
-            (1, 1_955_840, 3_905_536),
-            (2, 5_861_376, 27_693_056),
-        ] {
-            crate::parttable::build::mbr_entry(&mut table, slot, 0, 0x83, start, n);
-        }
-        t.file("/dev/vdb", &table);
-        let s = sys_of(&t);
-        let l = sample::bios_mbr();
-        let a = [
-            "--map",
-            "vda=vdb",
-            "--repo",
-            "/srv/r",
-            "--password-file",
-            "/k/pw",
-            "--json",
-        ];
-        t.file("/k/pw", "pw");
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(t.p("/k/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::set_permissions(t.p("/k"), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let (code, v, _) = plan(&l, &a, &s);
-        assert_eq!((code, codes(&v)), (4, vec!["erase_required".to_string()]));
-        let p = &v.arr_at(&["problems"])[0];
-        assert_eq!(
-            (
-                p.get_str("disk"),
-                p.get_str("target"),
-                p.get_bool("ours"),
-                p.get_bool("same_identity")
-            ),
-            (Some("vda"), Some("vdb"), Some(true), Some(false))
-        );
-        assert!(
-            p.get_str("text")
-                .unwrap()
-                .contains("give --erase /dev/vdb to wipe it"),
-            "{p:?}"
-        );
-        let tg = v.at(&["disks", "0", "target"]).unwrap();
-        assert_eq!(
-            (
-                tg.get_bool("ours"),
-                tg.get_bool("blank"),
-                tg.get_bool("recorded")
-            ),
-            (Some(true), Some(false), Some(false))
-        );
-        assert_eq!(
-            v.at(&["candidates"])
-                .unwrap()
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|c| c.get_str("node") == Some("vdb"))
-                .and_then(|c| c.get_bool("erase_needed")),
-            Some(true)
-        );
-        // Text mode: the same gate (audit mut-1; it had none, and took the
-        // source's own disk as found for load's own).
-        let (tcode, out, err) = crate::load::run(&opts(&a[..6]), &l, &s);
-        assert!(
-            tcode == 4 && format!("{out}{err}").contains("--erase /dev/vdb to wipe it"),
-            "{tcode}: {out}{err}"
-        );
-        // --erase passes it, and the plan wipes.
-        let mut erase = a.to_vec();
-        erase.extend(["--erase", "/dev/vdb"]);
-        let (code, v, _) = plan(&l, &erase, &s);
-        assert_eq!(code, 0, "{:?}", codes(&v));
-        assert_eq!(
-            v.at(&["disks", "0", "target"])
-                .and_then(|t| t.get_bool("will_erase")),
-            Some(true)
-        );
-        assert_eq!(
-            v.arr_at(&["erase"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            ["/dev/vdb"]
-        );
-        // This session's record of the table: passes without --erase, and
-        // the partition stage is done.
-        let o = opts(&erase);
-        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let m = target::prepare(&lay, &o, &s).mapping;
-        let (path, text) = &m.records[0];
-        t.file(path, text.as_str());
-        let (code, v, _) = plan(&l, &a, &s);
-        assert_eq!(code, 0, "{:?}", codes(&v));
-        let tg = v.at(&["disks", "0", "target"]).unwrap();
-        assert_eq!(
-            (tg.get_bool("recorded"), tg.get_bool("will_erase")),
-            (Some(true), Some(false))
-        );
-        // A blank disk needs nothing.
-        std::fs::remove_file(t.p(path)).unwrap();
-        t.file("/dev/vdb", "");
-        let (code, v, _) = plan(&l, &a, &s);
-        assert_eq!(code, 0, "{:?}", codes(&v));
     }
 
     /// Two LUKS2 containers on the sample's disk, cryptswap (vda2) and
     /// cryptroot (vda3, holding /): crypttab's OPTIONS for both.
     fn two_luks(options: &str) -> String {
+        // autorewritten
+        const SWAP: &str = r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#;
+        const BTRFS: &str = r#"{"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#;
         let luks = |uuid: &str| {
             format!(
-                r#""content": {{"type": "crypto_LUKS", "usage": "crypto", "uuid": "{uuid}", "label": null, "version": "2", "tokens": [{{"type": "systemd-tpm2"}}]}}"#
+                r#""content": {{"type": "crypto_LUKS", "usage": "crypto", "uuid": "{uuid}-0000-4000-8000-000000000002", "label": null, "version": "2", "tokens": [{{"type": "systemd-tpm2"}}]}}"#
             )
         };
+        let mapping = |dm: &str, size: u64, on: &str, name: &str, content: &str| {
+            format!(
+                r#"{{"name": "{dm}", "kind": "dm", "size_bytes": {size}, "slaves": ["{on}"], "holders": [], {content},
+                    "dm": {{"dm_name": "{name}", "mapper_path": "/dev/mapper/{name}", "target": "crypt", "crypt_type": "LUKS2"}}}}"#
+            )
+        };
+        let btrfs = format!(
+            r#""content": {BTRFS}, "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []}}"#
+        );
+        let mappings = [
+            mapping("dm-0", 1_980_000_000, "vda2", "cryptswap", SWAP),
+            mapping("dm-1", 14_178_844_672, "vda3", "cryptroot", &btrfs),
+        ];
+        let line = |name: &str, uuid: &str, dev: &str| {
+            format!(
+                r#"{{"name": "{name}", "device": "UUID={uuid}-0000-4000-8000-000000000002", "key_file": "none", "options": {options}, "resolves_to": "{dev}"}}"#
+            )
+        };
+        let crypttab = [
+            line("cryptswap", "a1a1a1a1", "vda2"),
+            line("cryptroot", "a3a3a3a3", "vda3"),
+        ];
         sample::bios_mbr()
-            .replace(r#""content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}"#, &luks("a1a1a1a1-0000-4000-8000-000000000002"))
+            .replace(SWAP, &luks("a1a1a1a1"))
             .replacen(
-                r#""content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
-                &format!(r#"{}, "x": {{"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#, luks("a3a3a3a3-0000-4000-8000-000000000003")),
+                &format!(r#""content": {BTRFS}"#),
+                &format!(r#"{}, "x": {BTRFS}"#, luks("a3a3a3a3")),
                 1,
             )
             .replace(
                 r#""dm_devices": []"#,
-                r#""dm_devices": [
-                  {"name": "dm-0", "kind": "dm", "size_bytes": 1980000000, "slaves": ["vda2"], "holders": [],
-                   "content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096},
-                   "dm": {"dm_name": "cryptswap", "mapper_path": "/dev/mapper/cryptswap", "target": "crypt", "crypt_type": "LUKS2"}},
-                  {"name": "dm-1", "kind": "dm", "size_bytes": 14178844672, "slaves": ["vda3"], "holders": [],
-                   "content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []},
-                   "dm": {"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2"}}]"#,
+                &format!(r#""dm_devices": [{}]"#, mappings.join(", ")),
             )
             .replace(r#""devices": ["vda3"]"#, r#""devices": ["dm-1"]"#)
             .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "dm-1""#)
             .replace(r#""resolves_to": "vda2""#, r#""resolves_to": "dm-0""#)
             .replace(
                 r#""crypttab": null"#,
-                &format!(
-                    r#""crypttab": [{{"name": "cryptswap", "device": "UUID=a1a1a1a1-0000-4000-8000-000000000002", "key_file": "none", "options": {options}, "resolves_to": "vda2"}},
-                                   {{"name": "cryptroot", "device": "UUID=a3a3a3a3-0000-4000-8000-000000000003", "key_file": "none", "options": {options}, "resolves_to": "vda3"}}]"#
-                ),
+                &format!(r#""crypttab": [{}]"#, crypttab.join(", ")),
             )
     }
 
-    /// holt-json.md's open question 25: once boot's key steps ran in this
-    /// RUN_DIR for this layout on these targets (keys.done holds the copy
-    /// marks' text), a status or a run of boot or close asks for no key
-    /// (boot skips its key steps), and so does a plan of a run that skips
-    /// every stage before boot (the copy complete, no partition stage); a
-    /// run that makes the containers again (anything before boot), a plan
-    /// of one, or a marker another restore left still does.
-    #[test]
-    fn no_key_needed_once_boots_key_steps_ran() {
-        let t = rescue("json-plan-keys-done");
-        let s = sys_of(&t);
-        let l = two_luks(r#"["luks"]"#);
-        let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let needed = |a: &[&str]| -> usize {
-            let (_, v, _) = plan(&l, a, &s);
-            v.arr_at(&["problems"])
-                .iter()
-                .filter(|p| p.get_str("code") == Some("key_needed"))
-                .count()
-        };
-        let late = |o: &Options| {
-            let p = super::super::plan::check(&lay, o, &s);
-            crate::load::plan::keys_done_late(&lay, o, &s, &p.system, &p.mapping)
-        };
-        let through = ["--map", "vda=vdb", "--json"];
-        let boot = ["--map", "vda=vdb", "--only", "boot", "--json"];
-        assert_eq!(needed(&through), 2);
-        let marker = crate::load::status::keys_done_marker();
-        let mark = crate::load::status::restore_mark_text(
-            &lay,
-            &super::super::plan::check(&lay, &opts(&through), &s).mapping,
-        );
-        // Not this restore's marker: an older bko-holt's empty one, or
-        // another layout's on other targets.
-        for other in ["", "layout other 2026-01-01T00:00:00Z\ntarget vda vdc\n"] {
-            t.file(&marker, other);
-            assert!(!late(&opts(&boot)), "{other:?}");
-        }
-        t.file(&marker, &mark);
-        let mut o = opts(&boot);
-        assert!(late(&o));
-        o.only = Some(crate::load::Stage::Close);
-        assert!(late(&o));
-        for early in [
-            crate::load::Stage::Partition,
-            crate::load::Stage::Assemble,
-            crate::load::Stage::Restore,
-        ] {
-            o.only = Some(early);
-            assert!(!late(&o), "{early:?}");
-        }
-        // A mount stage only with this copy complete (below).
-        o.only = Some(crate::load::Stage::Mount);
-        assert!(!late(&o));
-        let all = opts(&["--map", "vda=vdb", "--repo", "/r", "--through", "close", "--json"]);
-        assert!(!late(&all));
-        // A plan: its run would make the disks again (no table there yet,
-        // no copy complete), so the keys are asked for.
-        assert_eq!(needed(&through), 2);
-        // The layout's table on the target and this copy complete: the
-        // planned run skips every stage before boot.
-        let mut table = vec![0u8; 512];
-        table[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
-        for (slot, start, n) in [
-            (0, 2048, 1_953_792),
-            (1, 1_955_840, 3_905_536),
-            (2, 5_861_376, 27_693_056),
-        ] {
-            crate::parttable::build::mbr_entry(&mut table, slot, 0, 0x83, start, n);
-        }
-        t.file("/dev/vdb", &table);
-        t.file(&crate::load::status::restore_done_marker(), &mark);
-        assert_eq!(needed(&through), 0);
-        // Go on's mount, boot, close once the tree was closed after a
-        // failed boot stage (audit review P-1): its mount asks for none.
-        let mount = opts(&["--map", "vda=vdb", "--only", "mount", "--json"]);
-        let keys = |o: &Options| {
-            super::super::plan::check(&lay, o, &s)
-                .problems
-                .0
-                .iter()
-                .filter(|p| p.code == super::super::codes::ProblemCode::KeyNeeded)
-                .count()
-        };
-        assert_eq!(keys(&mount), 0);
-        assert!(late(&mount));
-        // Without this copy's restore.done, its mount asks for them.
-        let done = std::fs::read(t.p(&crate::load::status::restore_done_marker())).unwrap();
-        std::fs::remove_file(t.p(&crate::load::status::restore_done_marker())).unwrap();
-        assert_eq!(keys(&mount), 2);
-        t.file(&crate::load::status::restore_done_marker(), done);
-        // Begun again with --erase: the partition stage runs, so it does.
-        assert_eq!(needed(&["--map", "vda=vdb", "--erase", "/dev/vdb", "--json"]), 2);
-        std::fs::remove_file(t.p(&marker)).unwrap();
-        assert_eq!(needed(&through), 2);
-        assert!(!late(&opts(&boot)));
+    /// The fields FIELD of DOC's problems of code CODE.
+    fn of_problems<'a>(doc: &'a Value, code: &str, field: &str) -> Vec<&'a str> {
+        let problems = doc.arr_at(&["problems"]).iter();
+        problems
+            .filter(|p| p.get_str("code") == Some(code))
+            .filter_map(|p| p.get_str(field))
+            .collect()
     }
 
     /// The keys: one group per container, or one for the containers the
@@ -3136,247 +2906,149 @@ mod tests {
     /// the tokens not restored.
     #[test]
     fn keys_and_their_files() {
-        let t = rescue("json-plan-keys");
-        let s = sys_of(&t);
-        let keys = |v: &Value| v.arr_at(&["keys"]).to_vec();
-        let base = ["--map", "vda=vdb", "--json"];
+        // autorewritten
+        let on = Rescue::new("json-plan-keys");
         // Each its own.
-        let l = two_luks(r#"["luks"]"#);
-        let (_, v, _) = plan(&l, &base, &s);
-        let k = keys(&v);
-        assert_eq!(k.len(), 2, "{k:?}");
-        assert_eq!(
-            (
-                k[0].get_str("group"),
-                k[0].get_str("kind"),
-                k[0].get_str("unlock"),
-                k[0].get_bool("given")
-            ),
-            (
-                Some("cryptswap"),
-                Some("luks"),
-                Some("passphrase"),
-                Some(false)
-            )
+        let own = two_luks(r#"["luks"]"#);
+        let doc = on.doc(&own, "--map vda=vdb");
+        assert_json(
+            doc.get("keys").unwrap().clone(),
+            r#"[{"group": "cryptswap", "kind": "luks", "names": ["cryptswap"], "devices": ["vda2"], "holds": [], "unlock": "passphrase",
+                 "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false},
+                {"group": "cryptroot", "kind": "luks", "names": ["cryptroot"], "devices": ["vda3"], "holds": ["/"], "unlock": "passphrase",
+                 "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": false}]"#,
         );
         assert_eq!(
-            (
-                k[0].get_bool("new_ok"),
-                k[0].get_u64("min_bytes"),
-                k[0].get_u64("max_bytes"),
-                k[0].get_bool("shared_at_boot")
-            ),
-            (Some(true), Some(1), Some(512), Some(false))
-        );
-        assert_eq!(
-            k[1].arr_at(&["holds"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            ["/"]
-        );
-        assert_eq!(
-            k[1].arr_at(&["devices"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            ["vda3"]
-        );
-        let needed: Vec<(Option<&str>, Option<&str>)> = v
-            .arr_at(&["problems"])
-            .iter()
-            .filter(|p| p.get_str("code") == Some("key_needed"))
-            .map(|p| (p.get_str("name"), p.get_str("group")))
-            .collect();
-        assert_eq!(
-            needed,
-            [
-                (Some("cryptswap"), Some("cryptswap")),
-                (Some("cryptroot"), Some("cryptroot"))
-            ]
-        );
-        // Text mode asks on the terminal, as ever: no problem.
-        let (code, out, _) = crate::load::run(&opts(&base[..2]), &l, &s);
-        assert!(
-            !out.contains("give its new passphrase with --key-file"),
-            "{code}: {out}"
-        );
-        // The tokens a new LUKS2 header doesn't have.
-        assert_eq!(
-            v.get("tokens").unwrap().compact(),
-            r#"[{"container":"cryptswap","kind":"systemd-tpm2"},{"container":"cryptroot","kind":"systemd-tpm2"}]"#
-        );
-        // One passphrase for both at boot: one group.
-        let l = two_luks(r#"["luks", "keyscript=decrypt_keyctl"]"#);
-        let (_, v, _) = plan(&l, &base, &s);
-        let k = keys(&v);
-        assert_eq!(k.len(), 1, "{k:?}");
-        assert_eq!(
-            k[0].arr_at(&["names"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
+            of_problems(&doc, "key_needed", "name"),
             ["cryptswap", "cryptroot"]
         );
         assert_eq!(
-            (
-                k[0].get_str("group"),
-                k[0].get_bool("shared_at_boot"),
-                k[0].get_str("unlock")
-            ),
-            (Some("cryptswap"), Some(true), Some("passphrase"))
+            of_problems(&doc, "key_needed", "group"),
+            ["cryptswap", "cryptroot"]
+        );
+        assert_json(
+            doc.get("tokens").unwrap().clone(),
+            r#"[{"container": "cryptswap", "kind": "systemd-tpm2"}, {"container": "cryptroot", "kind": "systemd-tpm2"}]"#,
+        );
+        // Text mode asks on the terminal, as ever: no problem.
+        let (code, text, _) = crate::load::run(&options(&["--map", "vda=vdb"]), &own, &on.sys);
+        assert!(
+            !text.contains("give its new passphrase with --key-file"),
+            "{code}: {text}"
+        );
+        // One passphrase for both at boot: one group.
+        let shared = on.doc(
+            &two_luks(r#"["luks", "keyscript=decrypt_keyctl"]"#),
+            "--map vda=vdb",
+        );
+        assert_json(
+            shared.get("keys").unwrap().clone(),
+            r#"[{"group": "cryptswap", "kind": "luks", "names": ["cryptswap", "cryptroot"], "devices": ["vda2", "vda3"], "holds": ["/"],
+                 "unlock": "passphrase", "given": false, "new_ok": true, "min_bytes": 1, "max_bytes": 512, "shared_at_boot": true}]"#,
         );
         // The key files: private, of this user, no newline at the end of
         // a passphrase's.
-        let l = two_luks(r#"["luks"]"#);
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &str, m: u32| {
-            std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(m)).unwrap();
+        let with = |swap: &str, root: &str| {
+            let files = format!("--key-file cryptswap={swap} --key-file cryptroot={root}");
+            on.doc(&own, &format!("--map vda=vdb {files}"))
         };
-        t.file("/k/0", "secret");
-        mode("/k", 0o700);
-        mode("/k/0", 0o600);
-        let with = |extra: &[&str]| {
-            let mut a = base.to_vec();
-            a.extend([
-                "--key-file",
-                "cryptswap=/k/0",
-                "--key-file",
-                "cryptroot=/k/0",
-            ]);
-            a.extend(extra);
-            plan(&l, &a, &s).1
-        };
-        let v = with(&[]);
-        assert!(codes(&v).is_empty(), "{:?}", codes(&v));
-        assert!(keys(&v).iter().all(|k| k.get_bool("given") == Some(true)));
-        let unsafe_check = |v: &Value| {
-            v.arr_at(&["problems"])
-                .iter()
-                .filter(|p| p.get_str("code") == Some("key_file_unsafe"))
-                .filter_map(|p| p.get_str("check").map(str::to_string))
-                .collect::<Vec<_>>()
-        };
-        t.file("/k/0", "secret\n");
-        mode("/k/0", 0o600);
-        assert_eq!(unsafe_check(&with(&[])), ["newline", "newline"]);
-        t.file("/k/0", "secret");
-        mode("/k/0", 0o644);
-        assert_eq!(unsafe_check(&with(&[])), ["mode", "mode"]);
-        mode("/k/0", 0o600);
-        mode("/k", 0o755);
-        assert_eq!(unsafe_check(&with(&[])), ["dir_mode", "dir_mode"]);
-        mode("/k", 0o700);
-        t.symlink("/k/1", "0");
-        let mut a = base.to_vec();
-        a.extend([
-            "--key-file",
-            "cryptswap=/k/1",
-            "--key-file",
-            "cryptroot=k/0",
-        ]);
-        assert_eq!(unsafe_check(&plan(&l, &a, &s).1), ["regular", "absolute"]);
-        // An sftp repository's key file is checked as one (crate::sftp).
-        t.file("/k/ssh", "-----BEGIN OPENSSH PRIVATE KEY-----\n");
-        mode("/k/ssh", 0o644);
-        let mut a = base.to_vec();
-        a.extend(["--repo", "sftp://nas/bko", "--password-file", "/k/0", "--ssh-key", "/k/ssh"]);
-        let v = plan(&l, &a, &s).1;
-        assert_eq!(unsafe_check(&v), ["mode"]);
-        assert!(
-            v.arr_at(&["problems"])
-                .iter()
-                .any(|p| p.get_str("text").is_some_and(|t| t.starts_with("--ssh-key /k/ssh: "))),
-            "{v:?}"
-        );
-        // --repo-file: the file checked as a key file, then that it holds a
-        // rest-server's address; the plan names the file, never the address
-        // nor its login (crate::repofile).
-        let address = crate::repofile::tests::ADDRESS;
-        t.file("/k/url", format!("{address}\n"));
-        let mut a = base.to_vec();
-        a.extend(["--repo-file", "/k/url", "--password-file", "/k/0"]);
-        mode("/k/url", 0o644);
-        let v = plan(&l, &a, &s).1;
-        assert_eq!(unsafe_check(&v), ["mode"]);
-        mode("/k/url", 0o600);
-        let (_, v, err) = plan(&l, &a, &s);
-        assert_eq!(unsafe_check(&v), Vec::<String>::new());
-        assert!(!codes(&v).contains(&"repo_has_password".to_string()));
-        let all = format!("{}{err}", v.compact());
-        assert!(!all.contains("nas.local") && !all.contains("s3"), "{all}");
+        let refused = |doc: &Value| of_problems(doc, "key_file_unsafe", "check").join(" ");
+        on.key_file("0", "secret");
+        let good = with("/k/0", "/k/0");
+        assert!(codes(&good).is_empty(), "{:?}", codes(&good));
+        let mut keys = good.arr_at(&["keys"]).iter();
+        assert!(keys.all(|k| k.get_bool("given") == Some(true)));
+        on.key_file("line", "secret\n");
+        on.key_file("open", "secret");
+        on.mode("/k/open", 0o644);
+        assert_eq!(refused(&with("/k/line", "/k/open")), "newline mode");
+        on.mode("/k", 0o755);
+        assert_eq!(refused(&with("/k/0", "/k/0")), "dir_mode dir_mode");
+        on.mode("/k", 0o700);
+        on.tree.symlink("/k/1", "0");
+        assert_eq!(refused(&with("/k/1", "k/0")), "regular absolute");
+    }
+
+    /// The repository's own files are checked as key files are: an sftp
+    /// one's key (`crate::sftp`), and --repo-file, which must also hold a
+    /// rest-server's address; the plan names the file, never the address nor
+    /// its login (`crate::repofile`).
+    #[test]
+    fn the_repositorys_files() {
+        // autorewritten
+        let on = Rescue::new("json-repo-files");
+        let dump = two_luks(r#"["luks"]"#);
+        let refused = |doc: &Value| of_problems(doc, "key_file_unsafe", "check").join(" ");
+        on.key_file("pw", "secret");
+        on.key_file("ssh", "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        on.mode("/k/ssh", 0o644);
+        let sftp = "--map vda=vdb --repo sftp://nas/bko --password-file /k/pw --ssh-key /k/ssh";
+        let doc = on.doc(&dump, sftp);
+        assert_eq!(refused(&doc), "mode");
+        let text = of_problems(&doc, "key_file_unsafe", "text")[0];
+        assert!(text.starts_with("--ssh-key /k/ssh: "), "{text}");
+
+        let args = "--map vda=vdb --repo-file /k/url --password-file /k/pw";
+        on.key_file("url", &format!("{}\n", crate::repofile::tests::ADDRESS));
+        on.mode("/k/url", 0o644);
+        assert_eq!(refused(&on.doc(&dump, args)), "mode");
+        on.mode("/k/url", 0o600);
+        let args_and_json: Vec<&str> = args.split(' ').chain(["--json"]).collect();
+        let (_, doc, err) = on.run(&dump, &args_and_json);
+        assert_eq!(refused(&doc), "");
+        assert!(!codes(&doc).contains(&"repo_has_password"));
+        let all = doc.compact() + &err;
+        for secret in ["nas.local", "s3%40", "s3@"] {
+            assert!(!all.contains(secret), "{secret}: {all}");
+        }
         assert!(all.contains(r#"["BKO_REPO_FILE","/k/url"]"#), "{all}");
+        let text = doc.get_str("text").unwrap();
         assert!(
-            v.get_str("text")
-                .unwrap()
-                .contains("export RUSTIC_REPOSITORY=\"$(cat /k/url)\""),
-            "{all}"
-        );
-        // By hand, restic reads its own variable.
-        let mut r = a.clone();
-        r.extend(["--archiver", "/opt/restic-bko"]);
-        let v = plan(&l, &r, &s).1;
-        let text = v.get_str("text").unwrap();
-        assert!(
-            text.contains("export RESTIC_REPOSITORY=\"$(cat /k/url)\"")
-                && !text.contains("RUSTIC_REPOSITORY"),
+            text.contains("export RUSTIC_REPOSITORY=\"$(cat /k/url)\""),
             "{text}"
         );
-        t.file("/k/url", "sftp://nas/bko\n");
-        mode("/k/url", 0o600);
-        let v = plan(&l, &a, &s).1;
-        assert_eq!(unsafe_check(&v), ["address"]);
-        // A password in the repository's URL: refused, and nowhere in the
-        // document (args, the commands, their reasons, text), nor on
-        // standard error.
-        let mut a = base.to_vec();
-        a.extend([
-            "--key-file",
-            "cryptswap=/k/0",
-            "--key-file",
-            "cryptroot=/k/0",
-            "--repo",
-            "rest:https://me:hunter2@nas:8000/r",
-            "--password-file",
-            "/k/0",
-        ]);
-        let (code, v, err) = plan(&l, &a, &s);
-        let c = codes(&v);
+        // By hand, restic reads its own variable.
+        let doc = on.doc(&dump, &format!("{args} --archiver /opt/restic-bko"));
+        let text = doc.get_str("text").unwrap();
         assert!(
-            code == 4 && c.contains(&"repo_has_password".to_string()),
-            "{code}: {c:?}"
+            text.contains("export RESTIC_REPOSITORY=\"$(cat /k/url)\""),
+            "{text}"
         );
+        assert!(!text.contains("RUSTIC_REPOSITORY"), "{text}");
+        on.key_file("url", "sftp://nas/bko\n");
+        assert_eq!(refused(&on.doc(&dump, args)), "address");
+    }
+
+    /// A password in the repository's URL: refused, and nowhere in the
+    /// document (args, the commands, their reasons, text), nor on standard
+    /// error.
+    #[test]
+    fn a_password_in_the_repositorys_url() {
+        // autorewritten
+        const SHOWN: &str = "rest:https://me:REDACTED@nas:8000/r";
+        let on = Rescue::new("json-url-password");
+        on.key_file("pw", "secret");
+        let args =
+            "--map vda=vdb --repo rest:https://me:hunter2@nas:8000/r --password-file /k/pw --json";
+        let args: Vec<&str> = args.split(' ').collect();
+        let (code, doc, err) = on.run(&sample::bios_mbr(), &args);
+        assert_eq!((code, codes(&doc)), (4, vec!["repo_has_password"]));
+        let all = doc.compact() + &err;
+        assert!(!all.contains("hunter2"), "{all}");
+        assert!(list(&doc, &["args"]).contains(&SHOWN), "{all}");
+        assert!(doc.get_str("text").unwrap().contains(SHOWN), "{all}");
         assert!(
-            !v.compact().contains("hunter2") && !err.contains("hunter2"),
-            "{}",
-            v.compact()
+            all.contains(&format!(r#""--repository","{SHOWN}""#)),
+            "{all}"
         );
-        assert!(
-            v.arr_at(&["args"])
-                .iter()
-                .any(|x| x.as_str() == Some("rest:https://me:REDACTED@nas:8000/r")),
-            "{:?}",
-            v.get("args")
-        );
-        assert!(
-            v.get_str("text")
-                .unwrap()
-                .contains("rest:https://me:REDACTED@nas:8000/r")
-        );
-        assert!(
-            v.compact()
-                .contains(r#""--repository","rest:https://me:REDACTED@nas:8000/r""#),
-            "{}",
-            v.compact()
-        );
-        for (r, has) in [
+        for (repo, has) in [
             ("sftp://u:p@h/x", true),
             ("rest:https://u@h/", false),
             ("/srv/r", false),
             ("sftp:u@h:/x", false),
             ("s3:https://h/b", false),
         ] {
-            assert_eq!(crate::load::plan::repo_has_password(r), has, "{r}");
+            assert_eq!(plan::repo_has_password(repo), has, "{repo}");
         }
     }
 
@@ -3385,14 +3057,24 @@ mod tests {
     /// is of what would run.
     #[test]
     fn a_password_that_is_not_refused_is_not_shown() {
-        let t = rescue("json-repo-password");
-        let s = sys_of(&t);
-        let l = sample::bios_mbr();
-        let doc = |repo: &str| {
-            let base = ["--map", "vda=vdb", "--json", "--password-file", "/k/0"];
-            let (_, v, err) = plan(&l, &[&base[..], &["--repo", repo]].concat(), &s);
-            assert!(!codes(&v).contains(&"repo_has_password".to_string()));
-            (v.get_str("plan_sha256").unwrap().to_string(), v, err)
+        // autorewritten
+        let on = Rescue::new("json-repo-password");
+        let run = |repo: &str| {
+            let args = [
+                "--map",
+                "vda=vdb",
+                "--json",
+                "--password-file",
+                "/k/0",
+                "--repo",
+                repo,
+            ];
+            let (_, doc, err) = on.run(&sample::bios_mbr(), &args);
+            assert!(!codes(&doc).contains(&"repo_has_password"));
+            (
+                doc.get_str("plan_sha256").unwrap().to_string(),
+                doc.compact() + &err,
+            )
         };
         for (repo, shown) in [
             (
@@ -3404,61 +3086,610 @@ mod tests {
                 "rclone::smb,host=nas,pass=<password>",
             ),
         ] {
-            let (hash, v, err) = doc(repo);
-            let all = v.compact() + &err;
+            let (hash, all) = run(repo);
             for word in ["Tr1f", "0rce", "w1sdom"] {
                 assert!(!all.contains(word), "{word}: {all}");
             }
-            assert!(all.contains(&format!(r#""--repo","{shown}""#)), "{all}");
-            assert!(
-                all.contains(&format!(r#""--repository","{shown}""#)),
-                "{all}"
-            );
-            assert!(
-                all.contains(&format!("snapshot latest of {shown}, with")),
-                "{all}"
-            );
-            assert_ne!(hash, doc(shown).0);
-            // Nor where a step writes it to a file.
-            let mut cmd = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
-            cmd.repo = Some(repo.into());
+            for part in [
+                format!(r#""--repo","{shown}""#),
+                format!(r#""--repository","{shown}""#),
+                format!("snapshot latest of {shown}, with"),
+            ] {
+                assert!(all.contains(&part), "{part}: {all}");
+            }
+            assert_ne!(hash, run(shown).0);
+            // Nor where a step has it, in its argv or in a file it writes.
             let shown = shown.replace("<password>", "REDACTED");
-            let json = cmd_json(&cmd);
-            assert_eq!(json.get_str("stdin"), Some(&*format!("-r {shown}")));
+            let mut step = Cmd::write_file("/run/bko-holt/a.sh", format!("-r '{repo}'"));
+            step.repo = Some(repo.into());
+            step.argv = vec![repo.into()];
+            let json = cmd_json(&step);
+            assert_eq!(json.get_str("stdin"), Some(format!("-r {shown}").as_str()));
+            assert_eq!(list(&json, &["argv"]), [shown.as_str()]);
+            assert_eq!(json.get_u64("stdin_bytes"), Some(repo.len() as u64 + 5));
+            let event = cmd_event("restore", 1, 1, &step, false, None);
+            assert_eq!(list(&event, &["argv"]), [shown.as_str()]);
+            assert_eq!(event.get("stdin_bytes"), json.get("stdin_bytes"));
         }
     }
 
-    /// A private write's text is in neither the plan's stages nor its text.
+    /// holt-json.md's open question 25: once boot's key steps ran in this
+    /// `RUN_DIR` for this layout on these targets (keys.done holds the copy
+    /// marks' text), a status or a run of boot or close asks for no key
+    /// (boot skips its key steps), and so does a plan of a run that skips
+    /// every stage before boot (the copy complete, no partition stage); a
+    /// run that makes the containers again (anything before boot), a plan
+    /// of one, or a marker another restore left still does.
     #[test]
-    fn private_writes_are_not_shown() {
-        use crate::load::commands::Cmd;
-        let c = Cmd::write_file(
-            "/mnt/bko-target/etc/lilo.conf.bko-holt",
-            "password=hunter2\nimage=/vmlinuz\n".to_string(),
-        )
-        .private();
+    fn no_key_needed_once_boots_key_steps_ran() {
+        // autorewritten
+        const RUN: &str = "--map vda=vdb";
+        const MOUNT: &str = "--map vda=vdb --only mount --json";
+        let on = Rescue::new("json-plan-keys-done");
+        let dump = two_luks(r#"["luks"]"#);
+        let l = layout(&dump);
+        // The keys a plan asks for, the document's and the checks'.
+        let needed = |args: &str| {
+            let doc = on.doc(&dump, args);
+            of_problems(&doc, "key_needed", "name").len()
+        };
+        let asked = |args: &str| {
+            let problems = on.check(&l, args).1.problems;
+            let keys = problems.iter().filter(|p| p.code == ProblemCode::KeyNeeded);
+            keys.count()
+        };
+        // Whether a run with ARGS on this machine as P has it asks for none.
+        let late = |p: &Planned, args: &str| {
+            let args = format!("--map vda=vdb --json {args}");
+            let opts = options(&args.split(' ').collect::<Vec<_>>());
+            plan::keys_done_late(&l, &opts, &on.sys, &p.system, &p.mapping)
+        };
+        assert_eq!(needed(RUN), 2);
+        let keys_done = status::keys_done_marker();
+        let restore_done = status::restore_done_marker();
+        let (_, p) = on.check(&l, "--map vda=vdb --json");
+        let mark = status::restore_mark_text(&l, &p.mapping);
+        // Not this restore's marker: an older bko-holt's empty one, or
+        // another layout's on other targets.
+        for other in ["", "layout other 2026-01-01T00:00:00Z\ntarget vda vdc\n"] {
+            on.tree.file(&keys_done, other);
+            assert!(!late(&p, "--only boot"), "{other:?}");
+        }
+        on.tree.file(&keys_done, &mark);
+        for (args, skips) in [
+            ("--only boot", true),
+            ("--only close", true),
+            ("--only partition", false),
+            ("--only assemble", false),
+            ("--only restore --repo /r", false),
+            // A mount stage only with this copy complete (below).
+            ("--only mount", false),
+            ("--through close --repo /r", false),
+        ] {
+            assert_eq!(late(&p, args), skips, "{args}");
+        }
+        // A plan: its run would make the disks again (no table there yet,
+        // no copy complete), so the keys are asked for.
+        assert_eq!(needed(RUN), 2);
+        // The layout's table on the target and this copy complete: the
+        // planned run skips every stage before boot.
+        on.tree.file("/dev/vdb", own_table());
+        on.tree.file(&restore_done, &mark);
+        assert_eq!(needed(RUN), 0);
+        // Go on's mount, boot, close once the tree was closed after a
+        // failed boot stage (audit review P-1): its mount asks for none.
+        assert_eq!(asked(MOUNT), 0);
+        let (_, p) = on.check(&l, MOUNT);
+        assert!(late(&p, "--only mount"));
+        // Without this copy's restore.done, its mount asks for them.
+        std::fs::remove_file(on.tree.p(&restore_done)).unwrap();
+        assert_eq!(asked(MOUNT), 2);
+        on.tree.file(&restore_done, &mark);
+        // Begun again with --erase: the partition stage runs, so it does.
+        assert_eq!(needed("--map vda=vdb --erase /dev/vdb"), 2);
+        std::fs::remove_file(on.tree.p(&keys_done)).unwrap();
+        assert_eq!(needed(RUN), 2);
+        assert!(!late(&p, "--only boot"));
+    }
+
+    // ---- the plan document -------------------------------------------------
+
+    /// Every field of the plan document, in the spec's order, and what text
+    /// mode prints for the same arguments in its `text`.
+    #[test]
+    fn plan_document() {
+        // autorewritten
+        let on = Rescue::new("json-plan");
+        let dump = sample::fittable() + "\n";
+        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
+        let (code, doc, err) = on.run(&dump, &args);
         assert_eq!(
-            c.shell_elided(),
-            "cat > /mnt/bko-target/etc/lilo.conf.bko-holt <<'EOF'\n# (32 bytes, private: not shown)\nEOF\n"
+            keys_of(&doc).join(" "),
+            "format schema version generated dry_run ok exit plan_sha256 layout args source here \
+             disks candidates erase keys tokens reformat fit problems notes stages open text"
         );
-        assert!(c.shell().contains("hunter2"));
-        let j = cmd_json(&c);
-        assert!(!j.compact().contains("hunter2"), "{}", j.compact());
+        assert_eq!(doc.get_str("format"), Some("bko-holt-plan"));
+        // Under --json nothing asks: no --password-file is a problem.
+        assert_eq!(codes(&doc), ["password_needed"]);
         assert_eq!(
-            (
-                j.get_str("kind"),
-                j.get("stdin").map(Value::is_null),
-                j.get_u64("stdin_bytes")
+            (code, doc.get_u64("exit"), doc.get_bool("ok")),
+            (4, Some(4), Some(false))
+        );
+        // Text mode finds no problem here; standard error is as it has it.
+        let (text_code, text, text_err) = crate::load::run(&options(&args[..4]), &dump, &on.sys);
+        assert_eq!((text_code, text_err.as_str(), err.as_str()), (0, "", ""));
+        assert_eq!(doc.get_str("text"), Some(text.as_str()));
+        assert!(text.contains("--no-progress restore"), "{text}");
+        assert_eq!(
+            list(&doc, &["args"]),
+            [&["load", "l.json"], &args[..]].concat()
+        );
+        assert_json(
+            doc.get("layout").unwrap().clone(),
+            &format!(
+                r#"{{"path": "l.json", "sha256": "{}"}}"#,
+                sha256_hex(dump.as_bytes())
             ),
-            (Some("write"), Some(true), Some(32))
         );
+        let hash = doc.get_str("plan_sha256").unwrap();
+        assert!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{hash}"
+        );
+        let l = layout(&dump);
+        assert_json(source_json(&l), &doc.get("source").unwrap().compact());
+        assert_json(here_json(&l, &on.sys), &doc.get("here").unwrap().compact());
+        let reformat = reformat_json(&l, &dump, &options(&args));
+        assert_json(reformat, &doc.get("reformat").unwrap().compact());
+        // No key here, no token, no fit, no --erase, nothing to open.
+        for none in ["erase", "keys", "tokens", "fit", "open"] {
+            assert_eq!(doc.get(none), Some(&Value::Arr(vec![])), "{none}");
+        }
+        // The stages: the --json run's argv, the archiver tagged.
+        let stages = doc.arr_at(&["stages"]).iter();
+        let names: Vec<&str> = stages.filter_map(|s| s.get_str("name")).collect();
         assert_eq!(
-            j.get_str("stdin_sha256"),
-            Some(crate::bytes::sha256_hex(b"password=hunter2\nimage=/vmlinuz\n").as_str())
+            names.join(" "),
+            "partition assemble format mount restore boot close"
         );
-        // Any other step is shell()'s.
-        let n = Cmd::new(&["mkdir", "-p", "/x"]);
-        assert_eq!(n.shell_elided(), n.shell());
+        let mut steps = entry(&doc, "stages", "name", "restore")
+            .arr_at(&["commands"])
+            .iter();
+        let restore = steps
+            .find(|c| c.get_bool("archiver") == Some(true))
+            .unwrap();
+        assert_eq!(restore.get_str("kind"), Some("run"));
+        assert_eq!(
+            list(restore, &["argv"]).join(" "),
+            format!(
+                "rustic-bko -P {} --repository /srv/r --json-progress --progress-interval 1s restore \
+                 --numeric-id --target-metadata --glob !/.bko-holt/luks-headers/** --glob !/.bko-holt/luks-headers \
+                 --glob !/.bko-holt/system.json --glob !/.bko-holt/source-open.json --glob !/.bko-holt/** \
+                 --glob !/.bko-holt latest /mnt/bko-target",
+                super::super::archprofile::path()
+            )
+        );
+        assert_json(
+            restore.get("env").unwrap().clone(),
+            r#"[["LC_ALL", "C"], ["RUSTIC_STRICT_EXIT", "true"]]"#,
+        );
+        // A password file that isn't there is unsafe; a private one is
+        // what was missing: no problem, exit 0.
+        let with = |file: &str| on.run(&dump, &[&args[..], &["--password-file", file]].concat());
+        let (code, doc, _) = with("/srv/pw");
+        assert_eq!((code, codes(&doc)), (4, vec!["key_file_unsafe"]));
+        on.key_file("pw", "pw");
+        let (code, doc, _) = with("/k/pw");
+        assert_eq!(
+            (code, doc.get_u64("exit"), doc.get_bool("ok")),
+            (0, Some(0), Some(true))
+        );
+        assert!(codes(&doc).is_empty(), "{:?}", codes(&doc));
+    }
+
+    /// The sample with a second disk that holds nothing: no plan is about it.
+    fn beside_an_empty_disk() -> String {
+        let mut dump = parsed(&sample::fittable());
+        add(
+            &mut dump,
+            &["storage", "disks"],
+            r#"{"name": "vdy", "size_bytes": 1000204886016}"#,
+        );
+        dump.compact()
+    }
+
+    /// One of `disks`: the source's, with its largest partition, and its
+    /// target.
+    #[test]
+    fn a_disk_and_its_target() {
+        // autorewritten
+        let on = Rescue::new("json-target");
+        let doc = on.doc(&beside_an_empty_disk(), "--map vda=vdb");
+        assert_json(
+            doc.get("disks").unwrap().clone(),
+            r#"[{"source": {"name": "vda", "size_bytes": 17179869184, "model": null, "serial": null, "wwid": null, "sector": 512, "table": "dos",
+                   "mounts": ["/", "/boot"], "system": true,
+                   "largest": {"partition": "vda3", "size_bytes": 14178844672, "holds": "btrfs", "mount": "/", "used_bytes": 2147483648}},
+                 "target": {"node": "vdb", "path": "/dev/vdb", "by_id": "/dev/disk/by-id/virtio-SER1", "size_bytes": 17179869184,
+                   "model": null, "serial": "SER1", "wwid": null, "sector": 512, "transport": "virtio", "removable": false,
+                   "matched_by": "map", "same_identity": false, "blank": true, "contents": [], "ours": false, "recorded": false,
+                   "erase": false, "will_erase": true, "writes": ["partition", "format"], "size": null}}]"#,
+        );
+        // One of another size, and with something on it.
+        let doc = on.doc(&sample::fittable(), "--map vda=vdc");
+        let target = doc.at(&["disks", "0", "target"]).unwrap();
+        let candidate = entry(&doc, "candidates", "node", "vdc");
+        assert_eq!(target.get("size"), candidate.at(&["sizes", "0"]));
+        assert_eq!(target.get("contents"), candidate.get("contents"));
+        // A GPT, and a disk without a table, which has no largest partition.
+        let l = debian(
+            r#"{"disks": [
+                  {"name": "sda", "model": "M", "serial": "S", "wwid": "W", "logical_sector_size": 4096, "partition_table": {"type": "gpt"}, "partitions": []},
+                  {"name": "sdb", "content": {"type": "ext4"}}]}"#,
+        );
+        let (opts, p) = on.check(&l, "");
+        let doc = on.doc_of(&l, &opts, &p);
+        let rest = r#""mounts": [], "system": false, "largest": null}, "target": null"#;
+        assert_json(
+            doc.get("disks").unwrap().clone(),
+            &format!(
+                r#"[{{"source": {{"name": "sda", "size_bytes": 0, "model": "M", "serial": "S", "wwid": "W", "sector": 4096, "table": "gpt", {rest}}},
+                    {{"source": {{"name": "sdb", "size_bytes": 0, "model": null, "serial": null, "wwid": null, "sector": 512, "table": null, {rest}}}]"#
+            ),
+        );
+    }
+
+    /// Of three source disks, vdy holds nothing: no plan is about it.  A disk
+    /// here that isn't a target is the source's if it's any's, a target only
+    /// if it's that of its own source disk.
+    #[test]
+    fn two_source_disks_and_one_left_out() {
+        // autorewritten
+        let on = Rescue::new("json-two-disks");
+        on.tree.file("/dev/vdb", own_table());
+        let mut dump = parsed(&beside_an_empty_disk());
+        let disks = dump.at_mut(&["storage", "disks"]).unwrap();
+        let disks = disks.as_array_mut().unwrap();
+        // vdz, like vda, by other identifiers, comes before it.
+        let mut vdz = disks[0].compact();
+        for (vda, other) in [
+            ("vda", "vdz"),
+            ("1f2e3d4c", "1f2e3d4d"),
+            ("-8", "-9"),
+            ("-4", "-5"),
+        ] {
+            vdz = vdz.replace(vda, other);
+        }
+        disks.insert(0, parsed(&vdz));
+        disks.rotate_right(1);
+        let dump = dump.compact();
+        for (args, targets, target_of, ours) in [
+            ("--map vda=vdc", [None, Some("vdc")], None, true),
+            (
+                "--map vda=vdc --map vdz=vdb",
+                [Some("vdb"), Some("vdc")],
+                Some("vdz"),
+                false,
+            ),
+        ] {
+            let doc = on.doc(&dump, args);
+            let rows = doc.arr_at(&["disks"]).iter();
+            let rows: Vec<_> = rows
+                .map(|d| (d.str_at(&["source", "name"]), d.str_at(&["target", "node"])))
+                .collect();
+            assert_eq!(rows, [(Some("vdz"), targets[0]), (Some("vda"), targets[1])]);
+            let vdb = entry(&doc, "candidates", "node", "vdb");
+            let sizes = vdb.arr_at(&["sizes"]).iter();
+            let sizes: Vec<_> = sizes.filter_map(|s| s.get_str("source")).collect();
+            assert_eq!(sizes, ["vdz", "vda"]);
+            assert_eq!(vdb.get_str("target_of"), target_of);
+            assert_eq!(vdb.get_bool("ours"), Some(ours), "{args}");
+        }
+    }
+
+    /// `candidates`: every disk here, the stick and the target among them.
+    #[test]
+    fn the_candidates() {
+        // autorewritten
+        let on = Rescue::new("json-candidates");
+        let dump = beside_an_empty_disk();
+        let doc = on.doc(&dump, "--map vda=vdb");
+        let l = layout(&dump);
+        let row = |disk: &str, size: u64, rest: &str| {
+            let verdict = fit::verdict(&l.v, "vda", disk, size).to_json().compact();
+            format!(
+                r#"{{"node": "{disk}", "path": "/dev/{disk}", "size_bytes": {size}, "serial_shared": false, "ours": false, {rest}, "sizes": [{verdict}]}}"#
+            )
+        };
+        let rows = [
+            row(
+                "sda",
+                15_360_000_000,
+                r#""target_of": null, "blank": false, "contents": [], "erase_needed": true,
+                   "refused": {"code": "boot_disk", "text": "sda is the disk this system booted from; never a target"}"#,
+            ),
+            row(
+                "vdb",
+                17_179_869_184,
+                r#""target_of": "vda", "blank": true, "contents": [], "erase_needed": false, "refused": null"#,
+            ),
+            row(
+                "vdc",
+                8 << 30,
+                r#""target_of": null, "blank": false, "erase_needed": true, "refused": null,
+                   "contents": [{"dev": "vdc", "type": "ext4", "label": "photos", "size_bytes": 8589934592, "used_bytes": 67108864}]"#,
+            ),
+        ];
+        let candidates = doc.arr_at(&["candidates"]);
+        assert_eq!(candidates.len(), rows.len());
+        for (candidate, row) in candidates.iter().zip(&rows) {
+            assert_eq!(
+                keys_of(candidate).join(" "),
+                "node path by_id size_bytes model serial wwid sector transport removable \
+                 serial_shared target_of ours blank contents refused erase_needed sizes"
+            );
+            for (key, value) in parsed(row).as_object().unwrap() {
+                assert_eq!(candidate.get(key), Some(value), "{key} of {row}");
+            }
+        }
+        // Half the size: the 13 GiB root would have to give up 8 GiB of 13,
+        // more than --fit-largest takes, and its 2 GiB fit: since `RT10n`
+        // `--fit vda=61` takes it, so it's smaller, not beyond_limit.
+        let size = &candidates[2].arr_at(&["sizes"])[0];
+        assert_eq!(size.get_str("verdict"), Some("smaller"));
+        assert_eq!(size.get_bool("data_fits"), Some(true));
+        assert!(size.get_u64("fit_pct").is_some_and(|p| p > 50), "{size:?}");
+    }
+
+    /// What a disk here is: its sector size is 512 at least, and why it isn't
+    /// known what is on it is there only where it is so.
+    #[test]
+    fn a_disk_here() {
+        // autorewritten
+        let on = Rescue::new("json-disk");
+        on.tree
+            .disk("vdd", "253:48", &[], 4096)
+            .disk("vde", "253:64", &[], 0)
+            .file("/sys/block/vdd/size", "2048\n")
+            .file("/sys/block/vdd/removable", "1\n")
+            .file("/sys/block/vdd/device/model", "M\n")
+            .file("/sys/block/vdd/device/wwid", "naa.5\n")
+            .file("/sys/block/vde/size", "2048\n");
+        std::fs::remove_file(on.tree.p("/dev/vdd")).unwrap();
+        let doc = on.doc(&sample::bios_mbr(), "--map vda=vdb");
+        let told = |disk: &str| {
+            let candidate = entry(&doc, "candidates", "node", disk);
+            let fields = candidate.as_object().unwrap().iter();
+            let of_disk = fields.take_while(|(key, _)| key != "serial_shared");
+            Value::Obj(of_disk.cloned().collect())
+        };
+        let vdd = told("vdd");
+        let unread = vdd.get_str("unread").unwrap();
+        assert!(unread.starts_with("vdd "), "{unread}");
+        assert_json(
+            vdd.clone(),
+            &format!(
+                r#"{{"node": "vdd", "path": "/dev/vdd", "by_id": null, "size_bytes": 1048576, "model": "M", "serial": null,
+                    "wwid": "naa.5", "sector": 4096, "transport": "virtio", "removable": true, "unread": "{unread}"}}"#
+            ),
+        );
+        assert_json(
+            told("vde"),
+            r#"{"node": "vde", "path": "/dev/vde", "by_id": null, "size_bytes": 1048576, "model": null, "serial": null,
+                "wwid": null, "sector": 512, "transport": "virtio", "removable": false}"#,
+        );
+    }
+
+    /// How a target came to be a source disk's: by --map, by the WWID that
+    /// both have, or else by the serial.
+    #[test]
+    fn what_matched_a_target() {
+        // autorewritten
+        let on = Rescue::new("json-matched");
+        on.tree.file("/sys/block/vdb/device/model", "M\n");
+        on.tree
+            .file("/sys/block/vdb/device/wwid", "naa.5000c500a1b2c3d4\n");
+        let source = |wwid: &str| {
+            let ids = format!(r#""model": "M", "serial": "SER1", "wwid": {wwid}"#);
+            sample::bios_mbr().replace(r#""model": null, "serial": null, "wwid": null"#, &ids)
+        };
+        for (wwid, args, matched_by, same) in [
+            (r#""naa.5000c500a1b2c3d4""#, "", "wwid", true),
+            (r#""naa.5000c500a1b2c3d4""#, "--map vda=vdb", "map", true),
+            (r#""""#, "", "serial", true),
+            ("null", "", "serial", true),
+            (r#""naa.6""#, "--map vda=vdb", "map", false),
+        ] {
+            let doc = on.doc(&source(wwid), args);
+            let target = doc.at(&["disks", "0", "target"]).unwrap();
+            assert_eq!(target.get_str("node"), Some("vdb"), "{wwid} {args}");
+            assert_eq!(
+                target.get_str("matched_by"),
+                Some(matched_by),
+                "{wwid} {args}"
+            );
+            assert_eq!(
+                target.get_bool("same_identity"),
+                Some(same),
+                "{wwid} {args}"
+            );
+        }
+    }
+
+    /// Another WWID than the source's, or an empty one on both sides, matched
+    /// nothing.
+    #[test]
+    fn what_did_not_match_a_target() {
+        // autorewritten
+        let on = Rescue::new("json-unmatched");
+        for (theirs, ours) in [("naa.6", "naa.5"), ("", "")] {
+            let mut dump = parsed(&sample::bios_mbr());
+            let vda = dump.at_mut(&["storage", "disks", "0"]).unwrap();
+            vda.put("wwid", theirs);
+            let l = Layout::from_json(dump).unwrap();
+            let (opts, mut p) = on.check(&l, "");
+            p.mapping.pairs = vec![("vda".into(), "vdb".into())];
+            let mut disks = p.system.disks.iter_mut();
+            let vdb = disks.find(|t| t.b.name == "vdb").unwrap();
+            vdb.b.wwid = Some(ours.into());
+            let doc = on.doc_of(&l, &opts, &p);
+            let matched_by = doc.str_at(&["disks", "0", "target", "matched_by"]);
+            assert_eq!(matched_by, Some("serial"), "{theirs:?} {ours:?}");
+        }
+    }
+
+    /// Without a target: null, and no candidate is one.  Two disks of one serial
+    /// are said to share it; one of none shares nothing.
+    #[test]
+    fn no_target_and_a_shared_serial() {
+        // autorewritten
+        let on = Rescue::new("json-serials");
+        on.tree
+            .file("/run/udev/data/b253:32", "E:ID_SERIAL_SHORT=SER1\n");
+        let doc = on.doc(&sample::bios_mbr(), "");
+        assert_eq!(doc.at(&["disks", "0", "target"]), Some(&Value::Null));
+        for (node, shared) in [("vdb", true), ("vdc", true), ("sda", false)] {
+            let candidate = entry(&doc, "candidates", "node", node);
+            assert_eq!(candidate.get("target_of"), Some(&Value::Null), "{node}");
+            assert_eq!(candidate.get_bool("serial_shared"), Some(shared), "{node}");
+        }
+        // Nor do two of an empty one.
+        let l = layout(&sample::bios_mbr());
+        let (opts, mut p) = on.check(&l, "");
+        for disk in &mut p.system.disks {
+            disk.b.serial = Some(String::new());
+        }
+        let doc = on.doc_of(&l, &opts, &p);
+        for candidate in doc.arr_at(&["candidates"]) {
+            assert_eq!(candidate.get_bool("serial_shared"), Some(false));
+        }
+    }
+
+    /// The largest partition's mount and space in use are those of a place where
+    /// it was seen.  Where another mount hid it, the dump has the size of that:
+    /// hidden everywhere, how full it was isn't known.  Where it wasn't mounted
+    /// itself, what is in it says how full it was: here a BSD's disklabel.
+    #[test]
+    fn the_largest_partition_isnt_as_full_as_what_hid_it() {
+        // autorewritten
+        const HIDDEN: &str = r#", "covered_by": {"target": "/a", "source": "/dev/x1", "fstype": "ext4", "device": null, "root": "/", "seen": "all"}"#;
+        let on = Rescue::new("json-hidden");
+        let mount = |at: &str, dev: &str, used: u64, covered_by: &str| {
+            format!(
+                r#"{{"target": "{at}", "source": "/dev/{dev}", "device": "{dev}", "fstype": "btrfs", "root": "/",
+                    "size_bytes": 14178844672, "used_bytes": {used}{covered_by}}}"#
+            )
+        };
+        let hidden = mount("/a", "vda3", 7, HIDDEN);
+        let seen = mount("/mnt/b", "vda3", 9, "");
+        let inside = mount("/c", "vda3a", 5, "");
+        for (mounts, at, used) in [
+            (format!("{hidden}, {seen}"), Some("/mnt/b"), Some(9)),
+            (format!("{seen}, {hidden}"), Some("/mnt/b"), Some(9)),
+            (hidden, Some("/a"), None),
+            (format!("{inside}, {seen}"), Some("/mnt/b"), Some(9)),
+            (inside, None, Some(5)),
+        ] {
+            let mut dump = parsed(&sample::fittable());
+            let storage = dump.at_mut(&["storage"]).unwrap();
+            storage.put("backup_sources", Value::Arr(vec![]));
+            storage.put("mounts", parsed(&format!("[{mounts}]")));
+            let vda = storage.at_mut(&["disks", "0"]).unwrap();
+            vda.put("label_partitions", parsed(r#"[{"name": "vda3a"}]"#));
+            let doc = on.doc(&dump.compact(), "--map vda=vdb");
+            let largest = doc.at(&["disks", "0", "source", "largest"]).unwrap();
+            assert_eq!(largest.get_str("mount"), at, "{mounts}");
+            assert_eq!(largest.get_u64("used_bytes"), used, "{mounts}");
+        }
+    }
+
+    /// The erase gate (J19): the source's own disk as found (its table the
+    /// layout's, so `is_ours`) needs --erase or this session's record, under
+    /// --json and, since audit mut-1, in text mode too.
+    #[test]
+    fn erase_gate() {
+        // autorewritten
+        let on = Rescue::new("json-plan-gate");
+        let dump = sample::bios_mbr();
+        let args = "--map vda=vdb --repo /srv/r --password-file /k/pw";
+        on.tree.file("/dev/vdb", own_table());
+        on.key_file("pw", "pw");
+        let flags = |target: &Value, keys: &[&str]| -> Vec<bool> {
+            keys.iter().map(|k| target.get_bool(k).unwrap()).collect()
+        };
+        let doc = on.doc(&dump, args);
+        assert_eq!(codes(&doc), ["erase_required"]);
+        let problem = entry(&doc, "problems", "code", "erase_required");
+        assert_eq!(problem.get_str("disk"), Some("vda"));
+        assert_eq!(problem.get_str("target"), Some("vdb"));
+        assert_eq!(flags(problem, &["ours", "same_identity"]), [true, false]);
+        let text = problem.get_str("text").unwrap();
+        assert!(text.contains("give --erase /dev/vdb to wipe it"), "{text}");
+        let target = doc.at(&["disks", "0", "target"]).unwrap();
+        assert_eq!(
+            flags(target, &["ours", "blank", "recorded", "erase"]),
+            [true, false, false, false]
+        );
+        let candidate = entry(&doc, "candidates", "node", "vdb");
+        assert_eq!(
+            flags(candidate, &["ours", "blank", "erase_needed"]),
+            [true, false, true]
+        );
+        // Text mode: the same gate (audit mut-1; it had none, and took the
+        // source's own disk as found for load's own).
+        let in_text = options(&args.split(' ').collect::<Vec<_>>());
+        let (code, out, err) = crate::load::run(&in_text, &dump, &on.sys);
+        let all = out + &err;
+        assert!(
+            code == 4 && all.contains("--erase /dev/vdb to wipe it"),
+            "{code}: {all}"
+        );
+        // --erase of another disk isn't this one's.
+        let doc = on.doc(&dump, &format!("{args} --erase /dev/vdc"));
+        let target = doc.at(&["disks", "0", "target"]).unwrap();
+        assert_eq!(flags(target, &["erase"]), [false]);
+        // --erase passes it, and the plan wipes.
+        let erase = format!("{args} --erase /dev/vdb");
+        let doc = on.doc(&dump, &erase);
+        assert!(codes(&doc).is_empty(), "{:?}", codes(&doc));
+        let target = doc.at(&["disks", "0", "target"]).unwrap();
+        assert_eq!(
+            flags(target, &["erase", "will_erase", "recorded"]),
+            [true, true, false]
+        );
+        assert_eq!(list(&doc, &["erase"]), ["/dev/vdb"]);
+        // This session's record of the table: passes without --erase, and
+        // the partition stage is done.
+        let l = layout(&dump);
+        let opts = options(&erase.split(' ').collect::<Vec<_>>());
+        let records = target::prepare(&l, &opts, &on.sys).mapping.records;
+        let (record, text) = &records[0];
+        on.tree.file(record, text);
+        let doc = on.doc(&dump, args);
+        assert!(codes(&doc).is_empty(), "{:?}", codes(&doc));
+        let target = doc.at(&["disks", "0", "target"]).unwrap();
+        assert_eq!(flags(target, &["recorded", "will_erase"]), [true, false]);
+        assert_eq!(list(target, &["writes"]), ["format"]);
+        // It holds for the candidate too, be it the target or not; another
+        // disk isn't ours.
+        let elsewhere = on.doc(&dump, "--map vda=vdc");
+        for (doc, node, want) in [
+            (&doc, "vdb", [true, false, false]),
+            (&elsewhere, "vdb", [true, false, false]),
+            (&elsewhere, "vdc", [false, false, true]),
+        ] {
+            let candidate = entry(doc, "candidates", "node", node);
+            assert_eq!(
+                flags(candidate, &["ours", "blank", "erase_needed"]),
+                want,
+                "{node}"
+            );
+        }
+        // Of a target, it is what the run found; text mode's checks give none.
+        let (opts, p) = on.check(&l, args);
+        let doc = on.doc_of(&l, &opts, &p);
+        let candidate = entry(&doc, "candidates", "node", "vdb");
+        assert_eq!(flags(candidate, &["erase_needed"]), [true]);
     }
 
     /// OG4 cnames-2: the dump's `ambiguous` fstab entry is a
@@ -3467,50 +3698,850 @@ mod tests {
     /// keeps the name.
     #[test]
     fn duplicate_name_note_in_the_document() {
-        let tree = rescue("json-dup-name");
-        let sys = sys_of(&tree);
-        let layout = sample::fittable().replace(
-            "\"spec\": \"UUID=0b0e2c6e-1111-4222-8333-444455556666\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\"",
-            "\"spec\": \"PARTLABEL=a\\\"b\", \"file\": \"/boot\", \"type\": \"ext4\", \"options\": \"defaults\", \"freq\": 0, \"passno\": 2, \"resolves_to\": \"vda1\", \"ambiguous\": {\"devices\": [\"vda1\", \"sdb1\", \"sdc1\"], \"picked_by\": \"first\", \"link\": \"/dev/disk/by-partlabel/a\\\\x22b\"}",
+        // autorewritten
+        const TEXT: &str = "fstab's /boot (PARTLABEL=a\"b): three partitions have that GPT name, vda1, sdb1 and sdc1; vda1 is taken as the one it names, the first found: nothing in the dump says which one udev's link /dev/disk/by-partlabel/a\\x22b pointed to; only vda1 of them is restored, so the restored system has the name once";
+        let on = Rescue::new("json-dup-name");
+        let mut dump = parsed(&sample::fittable());
+        let boot = dump.at_mut(&["storage", "fstab", "1"]).unwrap();
+        assert_eq!(boot.get_str("file"), Some("/boot"));
+        boot.put("spec", "PARTLABEL=a\"b");
+        boot.put(
+            "ambiguous",
+            parsed(r#"{"devices": ["vda1", "sdb1", "sdc1"], "picked_by": "first", "link": "/dev/disk/by-partlabel/a\\x22b"}"#),
         );
-        let args = ["--map", "vda=vdb", "--repo", "/srv/r", "--json"];
-        let (_, v, _) = plan(&layout, &args, &sys);
-        let notes: Vec<&Value> = v
-            .arr_at(&["notes"])
-            .iter()
-            .filter(|x| x.get_str("code") == Some("duplicate_name"))
-            .collect();
-        assert_eq!(notes.len(), 1, "{}", v.pretty());
-        let note = notes[0];
-        let text = "fstab's /boot (PARTLABEL=a\"b): three partitions have that GPT name, vda1, sdb1 and sdc1; vda1 is taken as the one it names, the first found: nothing in the dump says which one udev's link /dev/disk/by-partlabel/a\\x22b pointed to; only vda1 of them is restored, so the restored system has the name once";
-        assert_eq!(note.get_str("text"), Some(text));
+        let doc = on.doc(&dump.compact(), "--map vda=vdb --repo /srv/r");
+        let notes = doc.arr_at(&["notes"]).iter();
+        let codes_of_notes: Vec<&str> = notes.filter_map(|n| n.get_str("code")).collect();
         assert_eq!(
+            codes_of_notes
+                .iter()
+                .filter(|c| **c == "duplicate_name")
+                .count(),
+            1
+        );
+        let note = entry(&doc, "notes", "code", "duplicate_name");
+        for (key, value) in [
+            ("text", TEXT),
+            ("spec", "PARTLABEL=a\"b"),
+            ("mount", "/boot"),
+            ("picked", "vda1"),
+            ("picked_by", "first"),
+            ("link", "/dev/disk/by-partlabel/a\\x22b"),
+        ] {
+            assert_eq!(note.get_str(key), Some(value), "{key}");
+        }
+        assert_eq!(list(note, &["devices"]), ["vda1", "sdb1", "sdc1"]);
+        assert_eq!(codes(&doc), ["password_needed"]);
+        let text = doc.get_str("text").unwrap();
+        assert!(text.contains(&format!("#   - {TEXT}\n")), "{text}");
+    }
+
+    /// `open` (open question 38): what `--only open` would run, a stage's
+    /// commands, listed beside the stages and outside `plan_sha256`: the
+    /// hash is the same with them as without.
+    #[test]
+    fn open_is_listed_not_hashed() {
+        // autorewritten
+        let on = Rescue::new("json-plan-open");
+        let dump = sample::luks_keyfile();
+        let doc = on.doc(&dump, "--map vda=vdb --repo /srv/r");
+        let open = doc.arr_at(&["open"]);
+        // The container read back, then opened with load's temporary key.
+        assert_eq!(open.len(), 2, "{open:?}");
+        assert_eq!(open[0].get_str("kind"), Some("check"));
+        assert_eq!(open[0].get_str("dev"), Some("/dev/vdb3"));
+        let argv = list(&open[1], &["argv"]);
+        assert_eq!(argv[0], "sh");
+        assert!(
+            argv[2].contains("|| cryptsetup open --key-file="),
+            "{argv:?}"
+        );
+        // As `--only open` plans them.
+        let l = layout(&dump);
+        let (_, p) = on.check(&l, "--map vda=vdb --repo /srv/r --only open");
+        let planned = p.built.stage(Stage::Open).iter().map(cmd_json);
+        assert_eq!(open, planned.collect::<Vec<_>>());
+        // Not hashed: the same hash with open's commands gone.
+        let (_, mut p) = on.check(&l, "--map vda=vdb --repo /srv/r --json");
+        let hash = |p: &Planned| plan_sha256(&p.built, &p.mapping, &p.system, &on.sys);
+        assert_eq!(doc.get_str("plan_sha256"), Some(hash(&p).as_str()));
+        let with = hash(&p);
+        assert!(!p.built.open.is_empty());
+        p.built.open.clear();
+        assert_eq!(hash(&p), with);
+    }
+
+    /// What the --json run found out itself is taken as it is; without it
+    /// (text mode's checks) the document has what the layout says.
+    #[test]
+    fn the_facts_of_the_run() {
+        // autorewritten
+        let on = Rescue::new("json-facts");
+        let dump = two_luks(r#"["luks"]"#);
+        let l = layout(&dump);
+        let (opts, mut p) = on.check(&l, "--map vda=vdb");
+        let doc = |p: &Planned| parsed(&plan_doc(&l, &opts, &on.sys, &dump, p, 9, "T"));
+        p.problems.0.clear();
+        let without = doc(&p);
+        // `ok` says that there is no problem, whatever the exit status.
+        assert_eq!(without.get_bool("ok"), Some(true));
+        assert_eq!(without.get("plan_sha256"), Some(&Value::Null));
+        assert_eq!(without.arr_at(&["tokens"]).len(), 2);
+        assert_eq!(
+            (without.get_u64("exit"), without.get_str("text")),
+            (Some(9), Some("T"))
+        );
+        p.json = Some(JsonFacts {
+            plan_sha256: "abc".into(),
+            recorded: strings(&["vdb", "vdc"]),
+            partition_runs: false,
+            writes: vec![
+                ("vdc".into(), vec!["boot"]),
+                ("vdb".into(), vec!["mount", "close"]),
+            ],
+            tokens: vec![Value::Null],
+        });
+        let with = doc(&p);
+        assert_eq!(with.get_str("plan_sha256"), Some("abc"));
+        assert_json(with.get("tokens").unwrap().clone(), "[null]");
+        for (doc, recorded, writes) in [
+            (&without, false, &[][..]),
+            (&with, true, &["mount", "close"]),
+        ] {
+            let target = doc.at(&["disks", "0", "target"]).unwrap();
+            assert_eq!(target.get_bool("recorded"), Some(recorded));
+            assert_eq!(target.get_bool("will_erase"), Some(false));
+            assert_eq!(list(target, &["writes"]), writes);
+            // One recorded isn't the source's by that.
+            let candidate = entry(doc, "candidates", "node", "vdb");
+            assert_eq!(candidate.get_bool("ours"), Some(false));
+        }
+    }
+
+    // ---- --reformat and --fit in the plan ----------------------------------
+
+    /// What each mount point could become: every type but its own, null or the
+    /// refusal it would get, which is never another mount point's.
+    #[test]
+    fn what_reformat_could_make() {
+        // autorewritten
+        let dump = sample::fittable();
+        let choices = |l: &Layout, text: &str, args: &str| {
+            let args: Vec<&str> = args.split_whitespace().collect();
+            reformat_json(l, text, &options(&args))
+        };
+        let mut l = layout(&dump);
+        let refusal = |to: &str| {
+            let why = "GRUB reads /boot from it; under GRUB, --reformat makes ext4 only";
+            format!(
+                r#"{{"code": "reformat_refused", "reason": "grub_reads", "text": "--reformat /boot={to}: {why}"}}"#
+            )
+        };
+        let of_dump = format!(
+            r#"[{{"mount": "/", "type": "btrfs", "to": {{"ext4": null, "xfs": null}}}},
+                {{"mount": "/boot", "type": "ext4", "to": {{"xfs": {}, "btrfs": {}}}}}]"#,
+            refusal("xfs"),
+            refusal("btrfs")
+        );
+        for args in ["", "--reformat /=ext4", "--reformat /boot=xfs"] {
+            assert_json(choices(&l, &dump, args), &of_dump);
+        }
+        // In the plan, whose layout the run's own --reformat has edited.
+        let on = Rescue::new("json-reformat");
+        for args in ["--map vda=vdb", "--map vda=vdb --reformat /=ext4"] {
+            let doc = on.doc(&dump, args);
+            assert_json(doc.get("reformat").unwrap().clone(), &of_dump);
+        }
+        // The layout that --reformat has edited: still the dump's.
+        l.v.put("load_reformat", Value::Arr(vec![]));
+        assert_json(choices(&l, &dump, "--reformat /=ext4"), &of_dump);
+        // Edited before it was given, a dump that can't be read again, and a
+        // system whose own tools name its filesystems: none.
+        let edited = l.v.compact();
+        for (text, args) in [
+            (dump.as_str(), ""),
+            (edited.as_str(), "--reformat /=ext4"),
+            ("{", "--reformat /=ext4"),
+            ("{}", "--reformat /=ext4"),
+        ] {
+            assert_json(choices(&l, text, args), "[]");
+        }
+        let nixos = Layout::from_json(corpus("nixos2605")).unwrap();
+        assert_json(choices(&nixos, "", ""), "[]");
+    }
+
+    /// Its mount points are fstab's, each once, on a filesystem --reformat
+    /// knows.
+    #[test]
+    fn where_reformat_could_make_it() {
+        // autorewritten
+        let mut v = parsed(&sample::fittable());
+        add(&mut v, &["storage", "fstab"], r#"{"file": "/nowhere"}"#);
+        for (file, ty, dev) in [
+            ("/", "xfs", "vda1"),
+            ("relative", "ext4", "vda1"),
+            ("/swap", "swap", "vda1"),
+            ("/on-swap", "ext4", "vda2"),
+            ("/on-none", "ext4", "sdz9"),
+            ("/again", "auto", "vda1"),
+        ] {
+            let line = format!(
+                r#"{{"file": "{file}", "type": "{ty}", "options": "defaults", "resolves_to": "{dev}"}}"#
+            );
+            add(&mut v, &["storage", "fstab"], &line);
+        }
+        let choices = reformat_json(&Layout::from_json(v).unwrap(), "", &options(&[]));
+        let rows = choices.as_array().unwrap().iter();
+        let rows: Vec<_> = rows
+            .map(|r| (r.get_str("mount").unwrap(), r.get_str("type").unwrap()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("/", "btrfs"), ("/boot", "ext4"), ("/again", "ext4")]
+        );
+    }
+
+    /// `fit`'s figures, as the fit has them.
+    #[test]
+    fn a_fit_in_the_document() {
+        // autorewritten
+        let disk = DiskFit {
+            disk: "vda".into(),
+            target: "vdb".into(),
+            by: By::FillLv,
+            sector: 4096,
+            old_size: 1,
+            new_size: 2,
+            old_last: 3,
+            new_last: 4,
+            part: Some(PartFit {
+                number: 5,
+                name: "vda5".into(),
+                what: "LVM".into(),
+                old_sectors: 7,
+                new_sectors: 6,
+            }),
+            moved: vec![(8, -9), (10, 11)],
+            fits: vec![DataFit {
+                dev: "dm-1".into(),
+                kind: "ext4".into(),
+                size: 12,
+                shrink: 13,
+                used: 14,
+                free: 15,
+                need: 16,
+            }],
+            notes: strings(&["n"]),
+            edits: vec![],
+            unused_bytes: 17,
+            stays: Some("s".into()),
+            lv: Some(LvFit {
+                name: "vg/root".into(),
+                mount: None,
+                what: "xfs".into(),
+                old_bytes: 18,
+                new_bytes: 19,
+            }),
+        };
+        let bare = DiskFit {
+            by: By::Pct(60),
+            part: None,
+            moved: vec![],
+            fits: vec![],
+            notes: vec![],
+            lv: None,
+            ..disk.clone()
+        };
+        let fit = Fit {
+            disks: vec![disk, bare],
+            ..Fit::default()
+        };
+        let sizes = r#""sector": 4096, "old_bytes": 1, "new_bytes": 2, "old_last_sector": 3, "new_last_sector": 4"#;
+        let want = format!(
+            r#"[{{"disk": "vda", "target": "vdb", "pct": "fill-lv", "flag": "--fit vda=fill-lv", {sizes},
+                 "partition": {{"number": 5, "name": "vda5", "what": "LVM", "old_sectors": 7, "new_sectors": 6}},
+                 "moved": [{{"number": 8, "sectors": -9}}, {{"number": 10, "sectors": 11}}],
+                 "data": [{{"dev": "dm-1", "kind": "ext4", "size_bytes": 12, "shrink_bytes": 13, "used_bytes": 14, "free_bytes": 15, "need_bytes": 16}}],
+                 "lv": {{"name": "vg/root", "mount": null, "what": "xfs", "old_bytes": 18, "new_bytes": 19}}, "notes": ["n"]}},
+                {{"disk": "vda", "target": "vdb", "pct": 60, "flag": "--fit vda=60", {sizes},
+                 "partition": null, "moved": [], "data": [], "lv": null, "notes": []}}]"#
+        );
+        for args in [["--fit", "vda=fill"], ["--fit-largest", "9"]] {
+            assert_json(fit_json(&options(&args), &fit), &want);
+        }
+        assert_json(fit_json(&options(&[]), &fit), "[]");
+    }
+
+    /// On a disk of half the size the root gives way, and the swap behind it,
+    /// which is where it was in the sample, moves with its end.
+    #[test]
+    fn a_fit_moves_what_is_behind() {
+        // autorewritten
+        let on = Rescue::new("json-fit");
+        let dump = sample::fittable()
+            .replace(r#""start_lba": 5861376"#, r#""start_lba": 1955840"#)
+            .replace(
+                r#""number": 2, "start_lba": 1955840"#,
+                r#""number": 2, "start_lba": 29648896"#,
+            );
+        let doc = on.doc(&dump, "--map vda=vdc --erase vdc --fit vda=fill");
+        assert_json(
+            doc.get("fit").unwrap().clone(),
+            r#"[{"disk": "vda", "target": "/dev/vdc", "pct": "fill", "flag": "--fit vda=fill", "sector": 512,
+                 "old_bytes": 17179869184, "new_bytes": 8589934592, "old_last_sector": 33554431, "new_last_sector": 16777215,
+                 "partition": {"number": 3, "name": "vda3", "what": "btrfs", "old_sectors": 27693056, "new_sectors": 10915840},
+                 "moved": [{"number": 2, "sectors": -16777216}],
+                 "data": [{"dev": "vda3", "kind": "btrfs", "size_bytes": 14178844672, "shrink_bytes": 8589934592,
+                           "used_bytes": 2147483648, "free_bytes": 12031361024, "need_bytes": 9663676416}],
+                 "lv": null, "notes": []}]"#,
+        );
+    }
+
+    /// Where the list COMMANDS has the first step that MATCHES.
+    #[track_caller]
+    fn place(commands: &[Value], matches: impl Fn(&Value) -> bool) -> usize {
+        let place = commands.iter().position(matches);
+        place.unwrap_or_else(|| panic!("none in {commands:?}"))
+    }
+
+    /// The open stage's LV size gate SCRIPT run by sh, `lvs` a shell
+    /// function that says THERE bytes: whether it passes, and what it says.
+    fn lv_gate(script: &str, there: u64) -> (bool, String) {
+        let out = Command::new("sh")
+            .args(["-c", &format!("lvs() {{ echo '  {there}'; }}; {script}")])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), said)
+    }
+
+    /// `--fit SRC=fill-lv` (open question 37) in the plan document: `fit[].lv`
+    /// (null for fill), `grow.lv` on the bigger candidate, the api's
+    /// `fit_fill_lv`, and a `plan_sha256` of its own (the group's metadata
+    /// and the mkfs size differ).  The open stage's LV size gate, before
+    /// the group is activated, for both flags.
+    #[test]
+    fn fill_lv_in_the_plan() {
+        // autorewritten
+        const OLD: u64 = 3252 * 4_194_304;
+        const NEW: u64 = 3508 * 4_194_304;
+        assert!(FEATURES.contains(&"fit_fill_lv"));
+        let on = Rescue::new("json-plan-fill-lv");
+        on.tree.file(
+            "/sys/block/vdb/size",
+            format!("{}\n", 33_554_432 + 2_097_152),
+        );
+        let on_plain = sample::fittable_lvm(false);
+        let run = |dump: &str, fit: &str| {
+            on.doc(
+                dump,
+                &format!("--map vda=vdb --repo /srv/r --fit vda={fit}"),
+            )
+        };
+        let (fill, fill_lv) = (run(&on_plain, "fill"), run(&on_plain, "fill-lv"));
+        assert!(
+            !codes(&fill_lv).contains(&"fit_refused"),
+            "{:?}",
+            codes(&fill_lv)
+        );
+        assert_ne!(fill.get_str("plan_sha256"), fill_lv.get_str("plan_sha256"));
+        let fit = &fill.arr_at(&["fit"])[0];
+        assert_eq!(
+            (fit.get_str("pct"), fit.get("lv")),
+            (Some("fill"), Some(&Value::Null))
+        );
+        let fit = &fill_lv.arr_at(&["fit"])[0];
+        assert_eq!(fit.get_str("pct"), Some("fill-lv"));
+        assert_eq!(fit.get_str("flag"), Some("--fit vda=fill-lv"));
+        assert_json(
+            fit.get("lv").unwrap().clone(),
+            &format!(
+                r#"{{"name": "vg0/root", "mount": "/", "what": "ext4", "old_bytes": {OLD}, "new_bytes": {NEW}}}"#
+            ),
+        );
+        let grows = "vg0/root grows by 1 GiB (all 256 new extents), and its ext4 with it";
+        assert!(list(fit, &["notes"]).contains(&grows), "{fit:?}");
+        // The candidate's verdict: fill leaves / its size, fill-lv grows it.
+        let vdb = entry(&fill, "candidates", "node", "vdb");
+        let grow = entry(vdb, "sizes", "source", "vda").get("grow").unwrap();
+        assert!(grow.get_str("mount_stays").is_some(), "{grow:?}");
+        assert_json(
+            grow.get("lv").unwrap().clone(),
+            &format!(
+                r#"{{"possible": true, "name": "vg0/root", "mount": "/", "old_bytes": {OLD}, "to_bytes": {NEW}, "why": null, "luks": false}}"#
+            ),
+        );
+        // The open stage: the LV's size checked before vgchange, this
+        // plan's for each flag.
+        let gate = |c: &Value| c.compact().contains("-o lv_size vg0/root");
+        let vgchange = |c: &Value| list(c, &["argv"]).first() == Some(&"vgchange");
+        for (doc, bytes, others, made_by) in
+            [(&fill, OLD, NEW, "fill-lv"), (&fill_lv, NEW, OLD, "fill")]
+        {
+            let open = doc.arr_at(&["open"]);
+            let at = place(open, gate);
+            assert!(at < place(open, vgchange), "{open:?}");
+            let script = list(&open[at], &["argv"])[2];
+            assert!(
+                script.contains(&format!("[ \"$s\" = {bytes} ]")),
+                "{script}"
+            );
+            // Run, with lvs saying the LV's size there: this plan's passes,
+            // the other flag's is refused, named.
+            assert_eq!(lv_gate(script, bytes), (true, String::new()));
+            let (ok, said) = lv_gate(script, others);
+            assert!(
+                !ok && said.contains(&format!("--fit vda={made_by} made it")),
+                "{said}"
+            );
+            assert!(said.contains("--erase /dev/vdb"), "{said}");
+        }
+        // Without fill or fill-lv: no gate.
+        let open = run(&on_plain, "60").get("open").unwrap().compact();
+        assert!(!open.contains("lv_size"), "{open}");
+        // The PV inside LUKS on the partition, which status can't read
+        // before the unlock: the gate comes after the open, before vgchange.
+        let doc = run(&sample::fittable_lvm(true), "fill-lv");
+        let open = doc.arr_at(&["open"]);
+        let at = place(open, gate);
+        let unlock = place(open, |c| c.compact().contains("cryptsetup open"));
+        assert!(unlock < at && at < place(open, vgchange), "{open:?}");
+        let script = list(&open[at], &["argv"])[2];
+        assert!(script.contains("/dev/mapper/"), "{script}");
+        let (ok, said) = lv_gate(script, OLD);
+        assert!(!ok && said.contains("--fit vda=fill made it"), "{said}");
+    }
+
+    // ---- the stages that write a target (`RustAudit1` HD2-01) --------------
+
+    /// An ext4 of UUID, as the sample's.
+    fn ext4(uuid: &str) -> String {
+        format!(
+            r#"{{"type": "ext4", "usage": "filesystem", "uuid": "{uuid}", "label": null, "block_size": 4096, "inode_size": 256, "inodes": 61056, "blocks_per_group": 32768,
+               "features": ["has_journal", "ext_attr", "resize_inode", "dir_index", "filetype", "extent", "64bit", "flex_bg", "sparse_super", "large_file", "huge_file", "dir_nlink", "extra_isize", "metadata_csum"],
+               "hash_seed": "9a6c1c0e-aaaa-4bbb-8ccc-dddddddddddd", "flex_bg_size": 16, "reserved_blocks": 12211, "blocks": 244224}}"#
+        )
+    }
+
+    const ROOT_UUID: &str = "0b0e2c6e-1111-4222-8333-444455556666";
+    const SRV_UUID: &str = "0b0e2c6e-1111-4222-8333-444455556667";
+
+    /// fstab's line for the ext4 of UUID on source device DEV, at FILE.
+    fn fstab_line(uuid: &str, file: &str, dev: &str) -> String {
+        format!(
+            r#"{{"spec": "UUID={uuid}", "file": "{file}", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "{dev}"}}"#
+        )
+    }
+
+    /// The `writes` of the targets vdb and vdc in the plan of a BIOS dump of
+    /// two 4 GiB disks restored to them: each DISKS a disk, its one partition
+    /// and what that holds, and STORAGE the dump's other storage fields.
+    fn writes(on: &Rescue, disks: [(&str, &str, &str); 2], storage: &str) -> [String; 2] {
+        // autorewritten
+        let disk = |(disk, part, content): (&str, &str, &str), signature: &str| {
+            format!(
+                r#"{{"name": "{disk}", "kind": "disk", "size_bytes": 4294967296, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null,
+                  "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "{signature}"}},
+                  "partitions": [{{"name": "{part}", "number": 1, "start_lba": 2048, "sectors": 8386560, "type": "0x83", "bootable": true, "content": {content}}}],
+                  "content": null, "boot_code": {{"kind": "grub2"}}}}"#
+            )
+        };
+        let dump = format!(
+            r#"{{"format": "bko-holt", "schema": 1, "privileged": true, "host": {{"hostname": "two"}}, "os": {{"id": "debian", "version_id": "13"}}, "firmware": {{"mode": "bios"}},
+              "storage": {{"disks": [{}, {}], "lvm": {{"volume_groups": []}}, "zfs": {{"pools_from_labels": [], "tools": null}}, "btrfs": [], "xfs_external_logs": [], "mounts": [], "swaps": [], {storage}}},
+              "boot": {{"loader": {{"name": "grub", "firmware": "bios", "via_shim": false}}, "efi": null, "grub": {{"debconf": {{"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}}}},
+                       "kernels": {{"installed": [{{"version": "6.12.48+deb13-amd64", "running": true}}]}}}}}}"#,
+            disk(disks[0], "1f2e3d4c"),
+            disk(disks[1], "1f2e3d4d")
+        );
+        let maps = format!("--map {}=vdb --map {}=vdc", disks[0].0, disks[1].0);
+        let doc = on.doc(&dump, &maps);
+        let targets = ["0", "1"].map(|i| doc.at(&["disks", i, "target"]).unwrap());
+        assert_eq!(
+            targets.map(|t| t.get_str("node")),
+            [Some("vdb"), Some("vdc")]
+        );
+        targets.map(|t| list(t, &["writes"]).join(" "))
+    }
+
+    /// An md RAID1 over both disks, its ext4 made on /dev/md/0, which names
+    /// neither target: both targets are written by assemble (mdadm --create)
+    /// and by format (mke2fs on the array).
+    #[test]
+    fn writes_md_raid1_on_two_targets() {
+        // autorewritten
+        let member = |n: u32| {
+            format!(
+                r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "bc000000-0000-4000-8000-000000000003", "label": "two:0", "version": "1.2", "metadata": "1.2", "level": "raid1", "raid_disks": 2, "device_number": {n}}}"#
+            )
+        };
+        let storage = format!(
+            r#""md_arrays": [{{"name": "md0", "kind": "md", "size_bytes": 4291821568, "slaves": ["vda1", "vdb1"], "partitions": [], "content": {},
+                "md": {{"level": "raid1", "raid_disks": 2, "metadata_version": "1.2", "chunk_size": 0, "layout": "0", "uuid": "bc000000:00004000:80000000:00000003", "name": "two:0", "devname": "0",
+                        "members": [{{"device": "vda1", "slot": "0", "state": "in_sync"}}, {{"device": "vdb1", "slot": "1", "state": "in_sync"}}]}}}}],
+              "dm_devices": [], "crypttab": null, "fstab": [{}]"#,
+            ext4(ROOT_UUID),
+            fstab_line(ROOT_UUID, "/", "md0")
+        );
+        let disks = [("vda", "vda1", &*member(0)), ("vdb", "vdb1", &*member(1))];
+        let both = "partition assemble format";
+        assert_eq!(
+            writes(&Rescue::new("json-writes-md"), disks, &storage),
+            [both, both]
+        );
+    }
+
+    /// LUKS on vda1 (its ext4 made on /dev/mapper/NAME) beside a plain ext4 on
+    /// vdb1: vda's target is written by assemble and format, vdb's by format
+    /// alone.
+    #[test]
+    fn writes_luks_beside_plain() {
+        // autorewritten
+        const LUKS: &str = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "bc000000-0000-4000-8000-000000000011", "label": null, "version": "2"}"#;
+        let storage = format!(
+            r#""md_arrays": [],
+              "dm_devices": [{{"name": "dm-0", "kind": "dm", "size_bytes": 4275044352, "slaves": ["vda1"], "partitions": [], "content": {},
+                              "dm": {{"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2", "luks_uuid": "bc000000-0000-4000-8000-000000000011"}}}}],
+              "crypttab": [{{"name": "cryptroot", "device": "UUID=bc000000-0000-4000-8000-000000000011", "key_file": null, "options": ["luks"], "resolves_to": "vda1"}}],
+              "fstab": [{}, {}]"#,
+            ext4(ROOT_UUID),
+            fstab_line(ROOT_UUID, "/", "dm-0"),
+            fstab_line(SRV_UUID, "/srv", "vdb1")
+        );
+        let disks = [("vda", "vda1", LUKS), ("vdb", "vdb1", &*ext4(SRV_UUID))];
+        assert_eq!(
+            writes(&Rescue::new("json-writes-luks"), disks, &storage),
+            ["partition assemble format", "partition format"]
+        );
+    }
+
+    /// A stage is a target's only where it makes something on that target's
+    /// source disk: the disk that holds nothing to format gets no format.  Nor
+    /// does one whose name only starts like that of the disk that does (sda
+    /// and sdab, nvme0n1 and nvme0n10).
+    #[test]
+    fn writes_only_where_made() {
+        // autorewritten
+        let on = Rescue::new("json-writes-only");
+        let fs = ext4(ROOT_UUID);
+        let (made, bare) = ("partition format", "partition");
+        for (a, b, root, want) in [
+            (("vda", "vda1"), ("vdb", "vdb1"), "vda1", [made, bare]),
+            (("sda", "sda1"), ("sdab", "sdab1"), "sdab1", [bare, made]),
             (
-                note.get_str("spec"),
-                note.get_str("mount"),
-                note.get_str("picked"),
-                note.get_str("picked_by"),
-                note.get_str("link")
+                ("nvme0n1", "nvme0n1p1"),
+                ("nvme0n10", "nvme0n10p1"),
+                "nvme0n10p1",
+                [bare, made],
+            ),
+        ] {
+            let disks =
+                [a, b].map(|(disk, part)| (disk, part, if part == root { &*fs } else { "null" }));
+            let line = fstab_line(ROOT_UUID, "/", root);
+            let storage = format!(
+                r#""md_arrays": [], "dm_devices": [], "crypttab": null, "fstab": [{line}]"#
+            );
+            assert_eq!(writes(&on, disks, &storage), want, "{root}");
+        }
+    }
+
+    // ---- the events --------------------------------------------------------
+
+    #[test]
+    fn a_text_is_clipped_on_a_characters_boundary() {
+        // autorewritten
+        for (max, clip) in [
+            (0, ""),
+            (1, "a"),
+            (2, "a"),
+            (3, "aé"),
+            (5, "aé"),
+            (6, "aé€"),
+            (7, "aé€b"),
+            (99, "aé€b"),
+        ] {
+            assert_eq!(clipped("aé€b", max), clip, "{max}");
+        }
+    }
+
+    /// An event line is as long as a reader takes, at most: its long strings go
+    /// by their size and hash, those over 1024 bytes first, then 256, then 64.
+    #[test]
+    fn an_event_line_fits() {
+        // autorewritten
+        const MAX: usize = 64 * 1024;
+        assert_eq!((EVENT_LINE_MAX, EVENT_TEXT_MAX), (MAX, 16 * 1024));
+        // An event with N texts of each length, those over LEFT bytes by
+        // their size and hash.
+        let with = |texts: &[(usize, usize)], left: usize| {
+            let mut all = Vec::new();
+            for &(n, len) in texts {
+                let text = "x".repeat(len);
+                let value = if len <= left {
+                    text.into()
+                } else {
+                    let hash = sha256_hex(text.as_bytes());
+                    Obj::new()
+                        .set("bytes", len as u64)
+                        .set("sha256", hash)
+                        .build()
+                };
+                all.extend(vec![value; n]);
+            }
+            event("e").set("in", Obj::new().set("texts", all)).build()
+        };
+        let short = [(1, 1025), (1, 1024), (1, 257)];
+        // A line of the most bytes that fit, and MORE.
+        let over = |more: usize| {
+            let frame = with(&[&short[..], &[(1, 0)]].concat(), MAX).compact().len() + 1;
+            [&short[..], &[(1, MAX - frame + more)]].concat()
+        };
+        for (texts, left, fits) in [
+            (&over(0)[..], MAX, true),
+            (&over(1), 1024, true),
+            (&[(100, 257), (200, 256)], 256, true),
+            (&[(200, 600), (1, 300)], 256, true),
+            (&[(1, 257), (260, 256), (9, 64)], 64, true),
+            (&[(560, 65), (460, 64)], 64, false),
+        ] {
+            let line = event_line(with(texts, MAX));
+            let same = line == with(texts, left).compact() + "\n";
+            assert!(same, "{texts:?}");
+            assert_eq!(line.len() <= MAX, fits, "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn the_start_event() {
+        // autorewritten
+        let l = layout(
+            &sample::bios_mbr().replace(r#""schema": 1"#, r#""schema": 1, "generated": "THEN""#),
+        );
+        let start = |args: &[&str], stages: &[(&str, usize)], hash| {
+            made_now(start_event(&l, &options(args), stages, hash))
+        };
+        let want = |commit: bool, rest: &str| {
+            format!(
+                r#"{{"event": "start", "format": "bko-holt-events", "schema": 1, "version": "{}", "generated": "NOW", "pid": {},
+                    "commit": {commit}, "dry_run": {}, {rest}, "layout": {{"hostname": "deb13", "generated": "THEN"}}}}"#,
+                env!("CARGO_PKG_VERSION"),
+                std::process::id(),
+                dry_run()
+            )
+        };
+        let nothing = r#""stages": [], "stage_commands": {}, "plan_sha256": null, "log": null"#;
+        assert_json(start(&[], &[], None), &want(false, nothing));
+        let args = ["--commit", "--only", "mount"];
+        let stages = [("mount", 3), ("boot", 0)];
+        let two = format!(
+            r#""stages": ["mount", "boot"], "stage_commands": {{"mount": 3, "boot": 0}}, "plan_sha256": "h", "log": "{RUN_DIR}/log/load.log""#
+        );
+        assert_json(start(&args, &stages, Some("h")), &want(true, &two));
+    }
+
+    #[test]
+    fn a_steps_event() {
+        // autorewritten
+        const LONG: usize = 16 * 1024;
+        let mut step = full_step();
+        // (The last is long in bytes, not in characters.)
+        step.argv = vec![
+            "x".repeat(LONG),
+            "x".repeat(LONG + 1),
+            "é".repeat(LONG / 2 + 1),
+        ];
+        assert_json(
+            cmd_event("boot", 2, 5, &step, true, Some((1, 3))),
+            &format!(
+                r#"{{"event": "cmd", "stage": "boot", "n": 2, "of": 5, "kind": "run", "argv": ["{}", {{"bytes": 16385, "sha256": "{}"}}, {{"bytes": 16386, "sha256": "{}"}}],
+                    "env": [["LC_ALL", "C"], ["B", "2"], ["A", ""]], "why": "so", "path": null, "dev": null, "stdin_bytes": 3,
+                    "private": false, "archiver": {{"part": 1, "parts": 3}}, "would": true}}"#,
+                step.argv[0],
+                sha256_hex(step.argv[1].as_bytes()),
+                sha256_hex(step.argv[2].as_bytes())
+            ),
+        );
+        let write = Cmd::write_file("/t/f", "ab".into()).private();
+        assert_json(
+            cmd_event("boot", 3, 5, &write, false, None),
+            r#"{"event": "cmd", "stage": "boot", "n": 3, "of": 5, "kind": "write", "argv": [], "env": [], "why": null, "path": "/t/f",
+                "dev": null, "stdin_bytes": 2, "private": true, "archiver": null, "would": false}"#,
+        );
+        let check = Cmd::read_back("/dev/vdb1", &Value::Null);
+        let event = cmd_event("boot", 4, 5, &check, false, None);
+        assert_eq!(event.get_str("dev"), Some("/dev/vdb1"));
+    }
+
+    #[test]
+    fn the_failed_event() {
+        // autorewritten
+        let facts = FailFacts {
+            status: Some(5),
+            signal: Some(-9),
+            tail: vec!["é".repeat(2049), "last".into()],
+        };
+        let step = Cmd::new(&["/sbin/mkfs", "-q"]);
+        let text = "x".repeat(16 * 1024 + 1);
+        assert_json(
+            failed_event(
+                Some("format"),
+                Some(3),
+                FailureCode::CmdFailed,
+                Some(&step),
+                &facts,
+                &text,
+                Some("/log"),
+            ),
+            &format!(
+                r#"{{"event": "failed", "stage": "format", "n": 3, "code": "cmd_failed", "program": "mkfs", "argv": ["/sbin/mkfs", "-q"],
+                    "status": 5, "signal": -9, "text": "{}", "tail": ["{}", "last"], "log": "/log"}}"#,
+                &text[1..],
+                "é".repeat(2048)
+            ),
+        );
+        // The run's own failure: no step.
+        assert_json(
+            failed_event(
+                None,
+                None,
+                FailureCode::LockHeld,
+                None,
+                &FailFacts::default(),
+                "held",
+                None,
+            ),
+            r#"{"event": "failed", "stage": null, "n": null, "code": "lock_held", "program": null, "argv": null,
+                "status": null, "signal": null, "text": "held", "tail": [], "log": null}"#,
+        );
+    }
+
+    #[test]
+    fn the_program_a_step_runs() {
+        // autorewritten
+        for (argv, program) in [
+            ("", None),
+            ("/usr/sbin/mkfs.ext4 -L chroot", Some("mkfs.ext4")),
+            ("chroot /t grub-install /dev/vda", Some("grub-install")),
+            (
+                "chroot /t env A=1 B=/x=y /sbin/update-grub C=2",
+                Some("update-grub"),
+            ),
+            ("/usr/bin/env A=1 mke2fs", Some("mke2fs")),
+            ("env -u=A mke2fs", Some("-u=A")),
+            ("env chroot /t env sh -c true", Some("sh")),
+            (
+                "chroot /t sh -c KEEP sh grub-install --target=x",
+                Some("grub-install"),
             ),
             (
-                Some("PARTLABEL=a\"b"),
-                Some("/boot"),
-                Some("vda1"),
-                Some("first"),
-                Some("/dev/disk/by-partlabel/a\\x22b")
-            )
+                "sh -c KEEP sh env A=1 /sbin/grub2-install",
+                Some("grub2-install"),
+            ),
+            ("sh -c true sh grub-install", Some("sh")),
+            ("sh KEEP -c sh grub-install", Some("sh")),
+            // Nothing behind them.
+            ("/sbin/chroot /t", Some("chroot")),
+            ("chroot", Some("chroot")),
+            ("env A=1", Some("env")),
+            ("/bin/sh -c KEEP", Some("sh")),
+            ("vgcfgrestore -f x vg", Some("vgcfgrestore")),
+        ] {
+            let words = argv.split_whitespace();
+            let words = words.map(|w| if w == "KEEP" { GRUB_KEEP_FALLBACK } else { w });
+            let step = Cmd::new(&words.collect::<Vec<_>>());
+            assert_eq!(program_of(&step).as_deref(), program, "{argv}");
+        }
+        // vgcfgrestore's, behind its look at the mappings.
+        let opened = super::super::vgname::Opened {
+            name: "vg".into(),
+            uuid: None,
+        };
+        let step =
+            super::super::vgname::restore_step(&[opened], "vg", Cmd::new(&["vgcfgrestore", "vg"]));
+        assert_eq!(step.argv[0], "sh");
+        assert_eq!(program_of(&step).as_deref(), Some("vgcfgrestore"));
+    }
+
+    #[test]
+    fn the_end_event() {
+        // autorewritten
+        assert_json(
+            end_event(0, false, 2.0, 0),
+            r#"{"event": "end", "exit": 0, "stopped": false, "secs": 2.0}"#,
         );
-        assert_eq!(
-            note.arr_at(&["devices"])
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>(),
-            ["vda1", "sdb1", "sdc1"]
+        assert_json(
+            end_event(5, true, 0.25, 1),
+            r#"{"event": "end", "exit": 5, "stopped": true, "secs": 0.25, "snapshots_missing": 1}"#,
         );
-        assert_eq!(codes(&v), ["password_needed"]);
-        assert!(
-            v.get_str("text")
-                .is_some_and(|t| t.contains(&format!("#   - {text}\n")))
-        );
+        for (millis, seconds) in [(0, 0.0), (4, 0.0), (5, 0.01), (1234, 1.23), (61_996, 62.0)] {
+            let took = secs(std::time::Duration::from_millis(millis));
+            assert!((took - seconds).abs() < 1e-9, "{millis}: {took}");
+        }
+    }
+
+    #[test]
+    fn colour_codes_are_stripped() {
+        // autorewritten
+        for (line, plain) in [
+            ("", ""),
+            ("é [31m", "é [31m"),
+            ("\u{1b}[1;31mred\u{1b}[0m é", "red é"),
+            ("a\u{1b}[@b\u{1b}[5~c\u{1b}[?25hd", "abcd"),
+            ("\u{1b}[\u{1b}[1mx", "1mx"),
+            // Not a code of these, and one cut short.
+            ("a\u{1b}(Bb\u{1b}", "a(Bb"),
+            ("\u{1b}\u{1b}[mx", "x"),
+            ("a\u{1b}[31", "a"),
+        ] {
+            assert_eq!(strip_ansi(line), plain, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn what_the_archiver_says() {
+        // autorewritten
+        let all = r#" {"message_type": "status", "bytes_done": 3, "total_bytes": 9, "seconds_elapsed": 1}"#;
+        for (line, status) in [
+            (all, Some((Some(3), Some(9), Some(1)))),
+            (
+                r#"{"message_type": "status", "total_bytes": "9"}"#,
+                Some((None, None, None)),
+            ),
+            (r#"{"message_type": "summary", "bytes_done": 3}"#, None),
+            (r#"{"bytes_done": 3}"#, None),
+            (r#"{"message_type": "status""#, None),
+            (r#"["status"]"#, None),
+            ("restoring", None),
+            ("", None),
+        ] {
+            assert_eq!(archiver_status(line), status, "{line}");
+        }
+        for (line, warning) in [
+            (
+                "[WARN] restore /a b: no: such\n",
+                Some(("restore /a b: no: such", Some("/a b"))),
+            ),
+            (
+                "12:00 \u{1b}[33m[WARN]\u{1b}[0m restore /a",
+                Some(("restore /a", None)),
+            ),
+            (
+                "[WARN] restore /a:b: no",
+                Some(("restore /a:b: no", Some("/a:b"))),
+            ),
+            (
+                "[WARN] can't restore /a: no",
+                Some(("can't restore /a: no", None)),
+            ),
+            ("[WARN] slow: [WARN] x  ", Some(("slow: [WARN] x", None))),
+            ("[WARN]", None),
+            ("[INFO] restore /a: b", None),
+        ] {
+            let got = archiver_warning(line);
+            let got = got
+                .as_ref()
+                .map(|(text, item)| (text.as_str(), item.as_deref()));
+            assert_eq!(got, warning, "{line:?}");
+        }
     }
 }

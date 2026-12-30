@@ -232,8 +232,55 @@ impl Collector {
     }
 }
 
+/// Where a login name stands that is said to be one: [before, after].
+const USER_FORMS: [(&str, &str); 9] = [
+    ("", "@"),
+    ("//", ":"),
+    (" by ", ""),
+    ("iscsi:", ":"),
+    ("curlftpfs#", ":"),
+    ("username=", ""),
+    ("user=", ""),
+    ("\"username\":\"", "\""),
+    ("\"username\": \"", "\""),
+];
+
+/// Where a server stands that is said to be one, besides `SAID_BEFORE`.
+const SERVER_FORMS: [(&str, &str); 13] = [
+    ("//", ""),
+    // The kernel's CIFS messages.
+    ("\\\\", ""),
+    ("@", ""),
+    ("", ":/"),
+    // Ceph's monitors.
+    ("", ":6789"),
+    ("", ":3300"),
+    ("iscsi:", ":"),
+    ("nbd:", ":"),
+    ("sftp:", ":"),
+    ("Connection to ", ""),
+    (", not ", ""),
+    ("\"hostname\":\"", "\""),
+    ("\"hostname\": \"", "\""),
+];
+
+/// Whether NAME, a login name or a domain, is someone's own.
+fn own_name(name: &str) -> bool {
+    user_like(name) && !generic_login(name)
+}
+
+/// Whether WORD, of a line of text, says that the line is about a network
+/// mount: a filesystem's type (`nfs`, `cifs`), or `mount.nfs:`.
+fn says_network(word: &str) -> bool {
+    let word = word.trim_end_matches(':');
+    let fstype = word.strip_prefix("mount.").unwrap_or(word);
+    // NFS has no credentials to hide, so `is_network_mount` leaves it out.
+    matches!(fstype, "nfs" | "nfs4") || is_network_mount(fstype, "")
+}
+
 impl Collector {
-    /// The addresses in S (FREE: `ip_spans`) and its iSCSI names.
+    /// The e-mail and IP addresses in S (FREE text or not: `ip_spans`) and
+    /// its iSCSI names.
     fn addresses(&mut self, s: &str, free: bool) {
         for (a, b) in mail_spans(s).into_iter().chain(ip_spans(s, free)) {
             self.add(Ident::Name(Kind::Address, s[a..b].to_string()));
@@ -246,90 +293,83 @@ impl Collector {
     /// The servers and login names S names in a form that is theirs alone:
     /// USER@HOST:/PATH, a kernel command line's network root and `ip=`.
     fn names(&mut self, s: &str) {
-        for l in path_logins(s) {
-            self.login(&l);
+        // autoreviewed: original kept
+        for login in path_logins(s) {
+            self.login(&login);
         }
-        for w in s.split(|c: char| c.is_whitespace() || "\"'".contains(c)) {
-            for l in word_logins(w) {
-                self.login(&l);
+        for word in s.split(|c: char| c.is_whitespace() || "\"'".contains(c)) {
+            for login in word_logins(word) {
+                self.login(&login);
             }
-            if let Some(h) = ip_param_host(w) {
-                self.add(Ident::Name(Kind::Hostname, h.to_string()));
+            if let Some(host) = ip_param_host(word) {
+                self.add(Ident::Name(Kind::Hostname, host.to_string()));
             }
         }
     }
 
-    /// A server that something names, and its login name.  A server's name
-    /// without a domain ("nas", "backup") is a word of the text too:
-    /// replaced only where it is said to be a server, as a login name that
-    /// is too short to be a word is.
-    fn login(&mut self, l: &Login) {
-        let mut user = l.user.as_deref();
+    /// A server that something names, and its login name.
+    fn login(&mut self, login: &Login) {
+        if let Some(user) = &login.user {
+            self.login_name(user);
+        }
+        if let Some(host) = &login.host {
+            self.server(host, login);
+        }
+    }
+
+    fn login_name(&mut self, user: &str) {
+        // autorewritten
+        let mut name = user;
         // CORP\zelda (in JSON CORP\\zelda): as it stands, and each alone.
-        if let Some((domain, name)) = user.and_then(|u| u.rsplit_once('\\')) {
-            self.add(Ident::Name(Kind::User, user.unwrap_or(name).to_string()));
+        if let Some((domain, alone)) = user.rsplit_once('\\') {
+            self.add(Ident::Name(Kind::User, user.to_string()));
             let domain = domain.trim_end_matches('\\');
-            if user_like(domain) && !generic_login(domain) {
+            if own_name(domain) {
                 self.add(Ident::Name(Kind::User, domain.to_string()));
             }
-            user = Some(name);
+            name = alone;
         }
-        if let Some(u) = user.filter(|u| user_like(u) && !generic_login(u)) {
-            self.add(Ident::Name(Kind::User, u.to_string()));
-            let forms = [
-                ("", "@"),
-                ("//", ":"),
-                (" by ", ""),
-                ("iscsi:", ":"),
-                ("curlftpfs#", ":"),
-                ("username=", ""),
-                ("user=", ""),
-                ("\"username\":\"", "\""),
-                ("\"username\": \"", "\""),
-            ];
-            self.said(Kind::User, u, &forms);
-        }
-        let Some(h) = l.host.as_deref() else { return };
-        if h.parse::<IpAddr>().is_ok() {
-            self.addresses(&format!("//{h}"), false);
-        } else if private_host(h) && h.contains(char::is_alphabetic) {
-            if h.contains('.') {
-                self.add(Ident::Name(Kind::Hostname, h.to_string()));
-                return;
-            }
-            let mut forms = vec![
-                ("//", ""),
-                // The kernel's CIFS messages.
-                ("\\\\", ""),
-                ("@", ""),
-                ("", ":/"),
-                // Ceph's monitors.
-                ("", ":6789"),
-                ("", ":3300"),
-                ("iscsi:", ":"),
-                ("nbd:", ":"),
-                ("sftp:", ":"),
-                ("Connection to ", ""),
-                (", not ", ""),
-                ("\"hostname\":\"", "\""),
-                ("\"hostname\": \"", "\""),
-            ];
-            forms.extend(SAID_BEFORE.map(|before| (before, "")));
-            if l.said {
-                forms.push((" on ", ""));
-            }
-            if l.list {
-                forms.push(("", ","));
-            }
-            self.said(Kind::Hostname, h, &forms);
+        if own_name(name) {
+            self.add(Ident::Name(Kind::User, name.to_string()));
+            // One too short to be replaced as a word is replaced in these
+            // forms all the same.
+            self.said(Kind::User, name, &USER_FORMS);
         }
     }
 
-    /// A NAME replaced only between one of FORMS' two texts.
+    /// HOST, which LOGIN names.  One without a domain ("nas", "backup") is a
+    /// word of the text too: replaced only where it is said to be a server.
+    fn server(&mut self, host: &str, login: &Login) {
+        // autorewritten
+        if host.parse::<IpAddr>().is_ok() {
+            // `//` says that four numbers are no version (`ip_spans`).
+            self.addresses(&format!("//{host}"), false);
+            return;
+        }
+        // Not a public site, nor a number.
+        if !private_host(host) || !host.contains(char::is_alphabetic) {
+            return;
+        }
+        if host.contains('.') {
+            self.add(Ident::Name(Kind::Hostname, host.to_string()));
+            return;
+        }
+        let mut forms = SERVER_FORMS.to_vec();
+        forms.extend(SAID_BEFORE.map(|before| (before, "")));
+        if login.said {
+            forms.push((" on ", ""));
+        }
+        if login.list {
+            forms.push(("", ","));
+        }
+        self.said(Kind::Hostname, host, &forms);
+    }
+
+    /// A NAME replaced only between the two texts of one of FORMS.
     fn said(&mut self, kind: Kind, name: &str, forms: &[(&str, &str)]) {
         let forms = forms
             .iter()
-            .map(|(a, b)| [(*a).to_string(), name.to_string(), (*b).to_string()])
+            .map(|(before, after)| [before, name, after].map(str::to_string))
             .collect();
         self.add(Ident::Keyed(kind, name.to_string(), forms));
     }
@@ -337,19 +377,15 @@ impl Collector {
     /// The servers in S's lines about a network mount (vfstab's, an
     /// attached fstab's, `mount.nfs: ... while mounting nas:/export`).
     fn mount_lines(&mut self, s: &str) {
+        // autorewritten
         for line in s.lines() {
-            let words: Vec<&str> = line
-                .split_whitespace()
-                .map(|w| w.trim_matches(|c: char| "#\"',;()".contains(c)))
-                .collect();
-            let network = words.iter().any(|w| {
-                let t = w.trim_end_matches(':');
-                let t = t.strip_prefix("mount.").unwrap_or(t);
-                matches!(t, "nfs" | "nfs4") || is_network_mount(t, "")
-            });
-            if network {
-                for l in words.iter().flat_map(|w| mount_logins(w, true)) {
-                    self.login(&l);
+            let words = || {
+                line.split_whitespace()
+                    .map(|w| w.trim_matches(|c: char| "#\"',;()".contains(c)))
+            };
+            if words().any(says_network) {
+                for login in words().flat_map(|w| mount_logins(w, true)) {
+                    self.login(&login);
                 }
             }
         }

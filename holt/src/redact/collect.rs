@@ -730,141 +730,138 @@ fn md_host(label: &str) -> Option<&str> {
 impl Collector {
     /// A blob's bytes, decoded as `Redactor::value` decodes them.
     fn blob(&mut self, key: &str, s: &str) {
-        let b = if is_b64_key(key) {
-            crate::bytes::unbase64(s)
-        } else if s.len() % 2 == 0 && s.bytes().all(is_hex) {
-            Some(hex_bytes(&s.to_ascii_lowercase()))
+        // autorewritten
+        let bytes = if is_b64_key(key) {
+            crate::bytes::unbase64(s).unwrap_or_default()
+        } else if s.len().is_multiple_of(2) && s.bytes().all(is_hex) {
+            hex_bytes(s)
         } else {
-            None
+            Vec::new()
         };
-        if let Some(b) = b.filter(|b| !b.is_empty()) {
-            self.blobs.push(b);
+        if !bytes.is_empty() {
+            self.blobs.push(bytes);
         }
     }
 
+    /// An identifier known by its hex digits, FORM being how it is written:
+    /// eight digits or more, not all 0.
     fn hex(&mut self, form: &str, kind: Kind) {
-        let digits: String = form
-            .chars()
-            .filter(char::is_ascii_hexdigit)
-            .collect::<String>()
-            .to_ascii_lowercase();
-        if digits.len() >= 8 && digits.bytes().any(|c| c != b'0') {
-            let known = self.idents.iter_mut().find_map(|i| match i {
-                Ident::Hex(d, f, k) if *d == digits => Some((f, *k)),
-                _ => None,
-            });
-            match known {
-                None => self.add(Ident::Hex(digits, form.to_string(), kind)),
-                // A FAT on a whole disk has its volume ID as the disk
-                // signature too (mkfs.fat's): the form with the dash stands
-                // for both.
-                Some((f, k)) if k == kind && form.contains('-') && !f.contains('-') => {
-                    *f = form.to_string();
-                }
-                Some(_) => {}
-            }
-        }
-    }
-
-    fn key_path(&mut self, t: &str) {
-        // crypttab's "path:device" form; a device isn't a key file.
-        let p = t.split(':').next().unwrap_or("");
-        if p.starts_with('/') && !p.starts_with("/dev/") && p.len() > 1 && !p.ends_with('/') {
-            self.add(Ident::Path(Kind::KeyFile, p.to_string()));
-        }
-    }
-
-    /// Identifiers inside any text: UUIDs, LVM UUIDs, md UUIDs, MACs, and
-    /// user names in home directories.
-    fn scan(&mut self, s: &str) {
-        if !s.bytes().any(|c| c == b'-' || c == b':' || c == b'/') {
+        // autorewritten
+        let mut digits = form.to_ascii_lowercase();
+        digits.retain(|c| c.is_ascii_hexdigit());
+        if digits.len() < 8 || digits.bytes().all(|c| c == b'0') {
             return;
         }
-        for (a, b) in uuid_spans(s) {
-            let u = s[a..b].to_ascii_lowercase();
-            if let Ok(arr) = <[u8; 16]>::try_from(hex_bytes(&u.replace('-', ""))) {
-                self.add(Ident::Uuid(arr, Kind::Uuid));
+        let known = self.idents.iter_mut().find_map(|i| match i {
+            Ident::Hex(d, f, k) if *d == digits => Some((f, *k)),
+            _ => None,
+        });
+        match known {
+            None => self.add(Ident::Hex(digits, form.to_string(), kind)),
+            // A FAT on a whole disk has its volume ID as the disk signature
+            // too (mkfs.fat's): the form with the dash stands for both.
+            Some((first, k)) if k == kind && form.contains('-') && !first.contains('-') => {
+                *first = form.to_string();
             }
+            Some(_) => {}
         }
-        for (a, b) in md_spans(s) {
-            let u = s[a..b].to_ascii_lowercase().replace(':', "");
-            if let Ok(arr) = <[u8; 16]>::try_from(hex_bytes(&u)) {
-                self.add(Ident::Uuid(arr, Kind::Uuid));
+    }
+
+    /// A key file's path, also in crypttab's "path:device" form.  A device
+    /// isn't a key file, nor is a folder.
+    fn key_path(&mut self, t: &str) {
+        let path = t.split(':').next().unwrap_or("");
+        if path.starts_with('/') && !path.starts_with("/dev/") && !path.ends_with('/') {
+            self.add(Ident::Path(Kind::KeyFile, path.to_string()));
+        }
+    }
+
+    /// Identifiers inside any text: UUIDs, md UUIDs, LVM UUIDs, MACs, the
+    /// serials in links, and user names in mount points and homes.
+    fn scan(&mut self, s: &str) {
+        // autorewritten
+        // Most of a dump's strings end here.  Of all that follows only a MAC
+        // address without colons (enx525400123456, MAC(525400123456)) can be
+        // in a text that has none of these.
+        if !s.bytes().any(|c| matches!(c, b'-' | b':' | b'/')) {
+            return;
+        }
+        for (a, b) in uuid_spans(s).into_iter().chain(md_spans(s)) {
+            if let Ok(id) = <[u8; 16]>::try_from(hex_bytes(&s[a..b].replace(['-', ':'], ""))) {
+                self.add(Ident::Uuid(id, Kind::Uuid));
             }
         }
         for (a, b) in lvm_spans(s) {
             self.add(Ident::Lvm(s[a..b].replace('-', "")));
         }
         for (a, b) in mac_spans(s) {
-            let d = s[a..b].replace([':', '-'], "").to_ascii_lowercase();
-            if d.bytes().any(|c| c != b'0') && d != "ffffffffffff" {
-                if !self
-                    .idents
-                    .iter()
-                    .any(|i| matches!(i, Ident::Hex(x, _, _) if *x == d))
-                {
-                    self.add(Ident::Hex(d, s[a..b].to_string(), Kind::Mac));
-                }
-            }
+            self.mac(&s[a..b]);
         }
-        for ser in link_serials(s) {
-            self.add(Ident::Name(Kind::Serial, ser));
+        for serial in link_serials(s) {
+            self.add(Ident::Name(Kind::Serial, serial));
         }
         // udisks' mount points.  A folder in /media can be anything else:
         // replaced only there.
-        for (u, run) in media_users(s) {
+        for (user, run) in media_users(s) {
             if run {
-                self.add(Ident::Name(Kind::User, u.to_string()));
+                self.add(Ident::Name(Kind::User, user.to_string()));
             } else {
-                self.said(Kind::User, u, &[("/media/", "")]);
+                self.said(Kind::User, user, &[("/media/", "")]);
             }
         }
-        for pre in ["/home/", "USERDATA/", "@home/"] {
-            let mut from = 0;
-            while let Some(i) = s[from..].find(pre) {
-                let st = from + i + pre.len();
-                // A path that starts there, not one inside another
-                // (DragonFly's kernel names its build's /usr/obj/home/USER/),
-                // but for the homes of systems whose /home is a link:
-                // ostree's /var/home (Silverblue, Kinoite, Bazzite) and
-                // FreeBSD 13's /usr/home, themselves where a path starts
-                // (RustAudit1 HD4-01); illumos's /export/home, one below
-                // /mnt or in a pool there, and one in a btrfs subvolume
-                // (@system/home).  "@home" is a subvolume's whole name.
-                let head = &s[..from + i];
-                let path_char = |c: char| c.is_alphanumeric() || "/_-.@".contains(c);
-                let path = &head[head
-                    .char_indices()
-                    .rev()
-                    .take_while(|&(_, c)| path_char(c))
-                    .last()
-                    .map_or(head.len(), |(i, _)| i)..];
-                let home = match pre {
-                    "/home/" => {
-                        ["", "/var", "/usr", "/export", "/mnt"].contains(&path)
-                            || path.ends_with('@')
-                            || path.strip_prefix("/mnt/").is_some_and(|p| !p.contains('/'))
-                            || path.rsplit('/').next().is_some_and(|p| p.starts_with('@'))
-                    }
+        self.home_users(s);
+    }
+
+    /// A MAC address, in the form it was first seen in; neither
+    /// 00:00:00:00:00:00 nor the broadcast address.
+    fn mac(&mut self, form: &str) {
+        let digits = form.replace([':', '-'], "").to_ascii_lowercase();
+        let known = |i: &Ident| matches!(i, Ident::Hex(d, _, _) if *d == digits);
+        if digits != "000000000000" && digits != "ffffffffffff" && !self.idents.iter().any(known) {
+            self.add(Ident::Hex(digits, form.to_string(), Kind::Mac));
+        }
+    }
+
+    /// The user names in home directories, Ubuntu's datasets for them
+    /// (`USERDATA/zelda_x7k2p9`) and btrfs's subvolumes (@home/zelda).
+    fn home_users(&mut self, s: &str) {
+        // autorewritten
+        for homes in ["/home/", "USERDATA/", "@home/"] {
+            for (at, _) in s.match_indices(homes) {
+                let (head, rest) = (&s[..at], &s[at + homes.len()..]);
+                let real = match homes {
+                    "/home/" => home_follows(head),
+                    // "@home" is a subvolume's whole name.
                     "@home/" => !head.ends_with(char::is_alphanumeric),
                     _ => true,
                 };
-                if !home {
-                    from = st;
-                    continue;
+                let ends = |c| "/\"' \t\n:,;)]}".contains(c) || (homes == "USERDATA/" && c == '_');
+                let user = rest.split(ends).next().unwrap_or("");
+                if real && user_like(user) && !GENERIC_USERS.contains(&user) {
+                    self.add(Ident::Name(Kind::User, user.to_string()));
                 }
-                let rest = &s[st..];
-                let end = rest
-                    .find(|c: char| {
-                        "/\"' \t\n:,;)]}".contains(c) || (pre == "USERDATA/" && c == '_')
-                    })
-                    .unwrap_or(rest.len());
-                let u = &rest[..end];
-                if user_like(u) && !GENERIC_USERS.contains(&u) {
-                    self.add(Ident::Name(Kind::User, u.to_string()));
-                }
-                from = st;
             }
         }
     }
+}
+
+/// Whether a "/home/" right after HEAD holds the users' homes: where a path
+/// starts, not inside another (`DragonFly`'s kernel names its build's
+/// /usr/obj/home/USER/), but for
+/// - systems whose /home is a link: ostree's /var/home (Silverblue, Kinoite,
+///   Bazzite) and FreeBSD 13's /usr/home, themselves where a path starts
+///   (`RustAudit1` HD4-01), and illumos's /export/home;
+/// - one in /mnt or in a pool there;
+/// - one in a btrfs subvolume (@system/home) or right after an '@'.
+fn home_follows(head: &str) -> bool {
+    // autorewritten
+    let in_path = |c: char| c.is_alphanumeric() || "/_-.@".contains(c);
+    let path = &head[head.trim_end_matches(in_path).len()..];
+    let folder = path.rsplit('/').next().unwrap_or("");
+    ["", "/var", "/usr", "/export", "/mnt"].contains(&path)
+        || path
+            .strip_prefix("/mnt/")
+            .is_some_and(|pool| !pool.contains('/'))
+        || folder.starts_with('@')
+        || folder.ends_with('@')
 }

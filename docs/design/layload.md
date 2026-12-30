@@ -845,17 +845,23 @@ efivarfs bound in):
      nothing, and its note names kernels that still have an image in
      /boot.  ugrd (GF7) remakes each `/boot/initramfs-K.img` in the chroot
      as installkernel's hook does, `ugrd --no-rotate --kver K` into a new
-     file that gets the old image's mode and owner and then replaces it
+     file that gets the old image's mode, owner, ACL, xattrs and SELinux
+     label (`cp --attributes-only`) and then replaces it
      (a failed run leaves the restored one), with the restored
      `config.toml` as it is, host-only and validated against the restored
      mounts; refused without ugrd installed, with a detached header or a
-     key file missing at the dump.  The `bls` layout with systemd-boot
+     key file missing at the dump.  An image that is a symlink stays one:
+     the file it leads to is remade, or the step fails if that isn't a
+     regular file of the restored system.  The `bls` layout with systemd-boot
      (GF5): dracut remakes the initrd each systemd-boot entry names on the
      ESP, `ESP/TOKEN/KVER/initrd` (plain `DRACUT_ONE_IMAGE`: the ESP is
      vfat), only for entries under this machine's entry token (else its
      machine ID); another system's or a hand-written entry is kept with a
      note, and none under the token while others exist (a reinstalled
-     ESP) is refused.  The `uki` layout (GF8): only the dist-kernel's
+     ESP) is refused.  The kernel's version is KVER, or the entry's
+     own `version` where only that has modules (`version_by_entry` in the
+     dump); where an older dump has the entry's without saying so, the
+     image stays, with a note.  The `uki` layout (GF8): only the dist-kernel's
      prebuilt `generic-uki` with no generator, kept as restored in
      `ESP/EFI/Linux` (each checked against the dump's size, or noted where
      the dump has none), nothing remade.  Refused by name: genkernel, an unknown generator (images in

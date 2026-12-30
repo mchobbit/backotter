@@ -874,8 +874,10 @@ hand, then `--only boot`.
 - `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
   built for) and `split_usr` (/bin not a link into /usr); with
   installkernel's `bls` layout, `bls` (the ESP the entries were read on,
-  `machine_id`, `entry_token`, and each entry's kernel, version, token,
-  initrd and its size, and whether its modules are there); and
+  `machine_id`, `entry_token`, and each entry's kernel, version (its
+  directory's name; the entry's own where only that has modules, with
+  `version_by_entry: true`), token, initrd and its size, and whether its
+  modules are there); and
   `generic_uki: true` when a distribution kernel has USE=generic-uki.
   `boot.initramfs.ugrd`, when /etc/ugrd/config.toml exists: its
   `[cryptsetup.NAME]` containers in crypttab's shape (`key_present` too),

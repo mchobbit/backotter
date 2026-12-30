@@ -22,8 +22,8 @@
 //!
 //! ugrd writes to a new file beside the image (the hook, too, has it write
 //! elsewhere, to installkernel's staging area).  That file gets the restored
-//! image's mode and owner and then replaces it, so a failed run leaves the
-//! restored image as it was.
+//! image's mode, owner, ACL, xattrs and SELinux label and then replaces it, so
+//! a failed run leaves the restored image as it was.
 //!
 //! ugrd's validation passes in a rescue chroot, with the rescue kernel's
 //! /proc/crypto and /proc/cmdline: the `gentoo-ugrd` guest's HoltTest1 has
@@ -36,7 +36,12 @@ use crate::json::Value;
 /// `sh -c UGRD_ONE_IMAGE sh K IMAGE`: IMAGE remade by ugrd for kernel K.
 /// ugrd writes `.bko-holt-ugrd-K` in IMAGE's directory, which is moved over
 /// IMAGE.  When a step fails, or ugrd's file is empty, IMAGE stays as it was,
-/// and the script fails.  An IMAGE that is a symlink is replaced by a file.
+/// and the script fails.  Where IMAGE is a symlink, it stays, and all this is
+/// done to the file it leads to, under the restored system's root as the
+/// script runs in its chroot.  That must be a regular file, and not in one of
+/// the rescue system's file systems that load binds there (/dev, /proc, /sys
+/// and /run): else the script fails and changes nothing.  Where two kernels'
+/// images lead to one file, it ends up as the last one's.
 ///
 /// ugrd builds in `$TMPDIR/initramfs_build` (its `tmpdir`, /tmp by default)
 /// and leaves that there, with a copy of every key file it puts in the image.
@@ -57,10 +62,23 @@ use crate::json::Value;
 /// last one left, in /tmp only directories (not symlinks) by TMPDIR's name
 /// that belong to whoever runs it.
 ///
-/// ugrd's file gets IMAGE's mode and owner before the move; ugrd's own stay
-/// where it replaces no regular file.
+/// Before the move, ugrd's file gets all attributes of a regular IMAGE but
+/// the times: mode, owner, ACL, xattrs and SELinux label (without one,
+/// ugrd's own stay).  GNU cp with `--attributes-only` leaves the contents of a
+/// file that is there alone.  It takes the label as the xattr it is where the
+/// rescue kernel runs without SELinux, else by the context.  An xattr or a
+/// label that can't be set is a message on stderr, not a failure; a file
+/// system without them (a vfat /boot) is neither.  An owner, mode or ACL that
+/// can't be set fails the script.  A cp built without xattr or ACL support
+/// leaves them out and says nothing.  An ACL that ugrd's file gets from its
+/// directory's default stays where IMAGE has none.
 pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
     "k=$1; i=$2; ",
+    // A link: from here on i is the file it leads to, j.
+    r#"if [ -h "$i" ]; then j=$(readlink -f "$i"); "#,
+    r#"case $j in /dev/* | /proc/* | /sys/* | /run/*) f=; ;; *) f=$j ;; esac; "#,
+    r#"[ -f "$f" ] || { echo "ugrd: $i is a link to ${j:-nothing}, not to a regular file "#,
+    r#"of the restored system: its image isn't remade" >&2; exit 1; }; i=$j; fi; "#,
     // n: ugrd's file, beside the restored one, so that mv only renames it.
     r#"n="${i%/*}/.bko-holt-ugrd-$k"; "#,
     // The clean-up.  d: TMPDIR, once there is one.
@@ -73,10 +91,8 @@ pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
     r#"d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; "#,
     r#"TMPDIR="$d" ugrd --no-rotate --kver "$k" "$n" || exit; "#,
     r#"[ -s "$n" ] || { echo "ugrd made no image at $n" >&2; exit 1; }; "#,
-    // o: IMAGE's "MODE UID:GID".
-    r#"o=; if [ -f "$i" ] && [ ! -h "$i" ]; then o=$(stat -c '%a %u:%g' "$i") || exit; fi; "#,
-    // The owner first: chown can clear bits of the mode.
-    r#"if [ -n "$o" ]; then chown "${o#* }" "$n" && chmod "${o%% *}" "$n" || exit; fi; "#,
+    r#"if [ -f "$i" ] && [ ! -h "$i" ]; then "#,
+    r#"cp -a --no-preserve=timestamps --attributes-only "$i" "$n" || exit; fi; "#,
     r#"mv -f "$n" "$i" || exit"#,
 );
 
@@ -176,7 +192,7 @@ impl Builder<'_> {
             let image = format!("/boot/initramfs-{version}.img");
             cmds.push(
                 Cmd::new(&["chroot", t, "sh", "-c", UGRD_ONE_IMAGE, "sh", &version, &image])
-                    .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode and owner")),
+                    .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode, owner, ACL, xattrs and label")),
             );
         }
         if with_image {
@@ -268,7 +284,7 @@ mod tests {
     fn remade(version: &str) -> Cmd {
         let image = format!("/boot/initramfs-{version}.img");
         Cmd::new(&["chroot", TARGET, "sh", "-c", UGRD_ONE_IMAGE, "sh", version, &image])
-            .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode and owner"))
+            .why(format!("kernel {version}'s initramfs, by ugrd as installkernel runs it (--no-rotate), from the restored /etc/ugrd/config.toml and the restored system's mounts, with the restored image's mode, owner, ACL, xattrs and label"))
     }
 
     fn texts(texts: &[&str]) -> Vec<String> {
@@ -589,29 +605,66 @@ mod tests {
 
     const WRITES: &str = r#"printf new >"$n""#;
 
-    /// ugrd's image replaces the old one with its mode and owner, and is
-    /// never in its place before it has them.
+    /// ugrd's image replaces the old one with its attributes, and is never in
+    /// its place before it has them.
     #[test]
     fn one_image_remade() {
         // autorewritten
         let b = Bench::with_image();
-        let image = b.boot("i.img").metadata().unwrap();
         let ran = b.run(WRITES);
         assert_eq!(ran, (0, String::new(), texts(&["i.img 640: new"])));
-        let owner = format!("{}:{}", image.uid(), image.gid());
         let n = "B/.bko-holt-ugrd-6.1";
         let tmp = b.dir.path().join("tmp").display().to_string();
         let calls = [
             format!("rm -f {n}"),
             format!("mktemp -d {tmp}/.bko-holt-ugrd.XXXXXX"),
             format!("ugrd --no-rotate --kver 6.1 {n}"),
-            "stat -c %a %u:%g B/i.img".into(),
-            format!("chown {owner} {n}"),
-            format!("chmod 640 {n}"),
+            format!("cp -a --no-preserve=timestamps --attributes-only B/i.img {n}"),
             format!("mv -f {n} B/i.img"),
             format!("rm -rf {n} TMP"),
         ];
         assert_eq!(b.calls(), calls);
+    }
+
+    /// The new image has the old one's xattrs and ACL (where the file system
+    /// and the programs to set them with are there), but ugrd's mtime.
+    #[test]
+    fn one_image_attributes() {
+        let b = Bench::with_image();
+        let did = |program: &str, args: &[&str]| {
+            let mut tool = Command::new(program);
+            let out = tool.args(args).arg(b.boot("i.img")).output();
+            out.is_ok_and(|out| out.status.success())
+        };
+        let xattr = did("setfattr", &["-n", "user.bko", "-v", "x"]);
+        let acl = did("setfacl", &["-m", &format!("u:{}:r", owner(&b))]);
+        if !xattr || !acl {
+            crate::skip::skip("no user xattrs or no ACLs here: only the rest is checked");
+        }
+        let attributes = || {
+            let shown = |program: &str, args: &[&str]| {
+                let mut tool = Command::new(program);
+                let out = tool.args(args).arg(b.boot("i.img")).output();
+                out.map(|out| String::from_utf8(out.stdout).unwrap())
+                    .unwrap_or_default()
+            };
+            let mode = b.boot("i.img").metadata().unwrap().mode();
+            let xattrs = shown("getfattr", &["-d", "--absolute-names"]);
+            (mode, xattrs, shown("getfacl", &["-p"]))
+        };
+        let old = attributes();
+        assert!(!xattr || old.1.contains("user.bko=\"x\""), "{old:?}");
+        assert!(!acl || old.2.contains("mask::r--"), "{old:?}");
+        let writes = r#"printf new >"$n" && touch -d @1500000000 "$n""#;
+        let (status, said, _) = b.run(writes);
+        assert_eq!((status, &*said), (0, ""));
+        assert_eq!(attributes(), old);
+        assert_eq!(b.boot("i.img").metadata().unwrap().mtime(), 1_500_000_000);
+        assert_eq!(std::fs::read(b.boot("i.img")).unwrap(), b"new");
+    }
+
+    fn owner(b: &Bench) -> u32 {
+        b.boot("i.img").metadata().unwrap().uid()
     }
 
     /// When ugrd fails, or makes no image, its status or 1 is the script's,
@@ -777,13 +830,64 @@ mod tests {
         }
     }
 
-    /// An image that is a symlink is replaced by ugrd's file.
+    /// An image that is a symlink stays one, and the file it leads to, by
+    /// however many links, gets the new image with its own mode, with ugrd's
+    /// file beside it.
     #[test]
     fn one_image_a_link() {
         let b = Bench::with_image();
-        std::fs::rename(b.boot("i.img"), b.boot("real")).unwrap();
-        symlink("real", b.boot("i.img")).unwrap();
-        let made = texts(&["i.img 600: new", "real 640: old"]);
-        assert_eq!(b.run(WRITES), (0, String::new(), made));
+        std::fs::create_dir(b.dir.path().join("real")).unwrap();
+        let real = b.dir.path().join("real/i.img");
+        std::fs::rename(b.boot("i.img"), &real).unwrap();
+        symlink("../real/i.img", b.boot("next")).unwrap();
+        symlink("next", b.boot("i.img")).unwrap();
+        let links = texts(&["i.img -> next", "next -> ../real/i.img"]);
+        let writes = r#"echo "$n" >"$TMPDIR/../../beside"; printf new >"$n""#;
+        assert_eq!(b.run(writes), (0, String::new(), links));
+        let mode = real.metadata().unwrap().mode() & 0o7777;
+        assert_eq!(
+            (std::fs::read_to_string(&real).unwrap(), mode),
+            ("new".into(), 0o640)
+        );
+        let beside = real.parent().unwrap().canonicalize().unwrap();
+        let beside = beside.join(".bko-holt-ugrd-6.1").display().to_string();
+        assert_eq!(b.lines("beside"), [beside]);
+        assert_eq!(real.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    /// A link that leads to no regular file of the restored system is
+    /// refused, and nothing is changed.
+    #[test]
+    fn one_image_a_link_elsewhere() {
+        for to in [
+            "gone",
+            "gone/further",
+            "i.img",
+            ".",
+            "/dev/null",
+            "/proc/self/status",
+        ] {
+            let b = Bench::new();
+            symlink(to, b.boot("i.img")).unwrap();
+            let (status, said, left) = b.run(WRITES);
+            assert_eq!(
+                (status, left),
+                (1, texts(&[&format!("i.img -> {to}")])),
+                "{to}"
+            );
+            let link = b.boot("i.img").display().to_string();
+            let refusal = "of the restored system: its image isn't remade\n";
+            assert!(
+                said.starts_with(&format!("ugrd: {link} is a link to ")),
+                "{said}"
+            );
+            assert!(said.ends_with(refusal), "{said}");
+            assert!(
+                !b.lines("log")
+                    .iter()
+                    .any(|call| !call.starts_with("readlink ")),
+                "{to}"
+            );
+        }
     }
 }

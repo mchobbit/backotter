@@ -985,7 +985,18 @@ pub struct Stage {
 
 impl Stage {
     fn new(name: &str) -> Stage {
-        Stage { name: Clean::line(name, 32), state: State::Waiting, from_ms: 0, took_ms: None, would: 0, ran: 0, ran_well: 0, commands: None, would_restore: None }
+        // autoreviewed: original kept
+        Stage {
+            name: Clean::line(name, 32),
+            state: State::Waiting,
+            from_ms: 0,
+            took_ms: None,
+            would: 0,
+            ran: 0,
+            ran_well: 0,
+            commands: None,
+            would_restore: None,
+        }
     }
 }
 
@@ -1001,8 +1012,9 @@ pub struct WouldRestore {
 }
 
 impl WouldRestore {
-    fn of(v: &Value) -> Option<WouldRestore> {
-        let w = v.get("would_restore").filter(|w| matches!(w, Value::Obj(_)))?;
+    /// A `stage_done` event's, if it has the object.
+    fn of(done: &Value) -> Option<WouldRestore> {
+        let w = done.get("would_restore").filter(|w| matches!(w, Value::Obj(_)))?;
         Some(WouldRestore { files: w.get_u64("files"), bytes: w.get_u64("bytes"), not_run: w.get_u64("not_run").unwrap_or(0) })
     }
 
@@ -1010,12 +1022,10 @@ impl WouldRestore {
     /// figure.
     pub fn figures(&self) -> Option<String> {
         let files = self.files.map(|n| format!("{} file{}", thousands(n), if n == 1 { "" } else { "s" }));
-        let what = match (files, self.bytes.map(crate::app::plan::gb)) {
-            (Some(f), Some(b)) => format!("{f}, {b}"),
-            (Some(x), None) | (None, Some(x)) => x,
-            (None, None) => return None,
-        };
-        Some(what)
+        match (files, self.bytes.map(crate::app::plan::gb)) {
+            (Some(files), Some(bytes)) => Some(format!("{files}, {bytes}")),
+            (files, bytes) => files.or(bytes),
+        }
     }
 
     /// "would restore 184,233 files, 41.7 GB", a stage's row.
@@ -1105,7 +1115,7 @@ pub struct Follow {
     pub started: bool,
     pub commit: Option<bool>,
     pub dry_run: Option<bool>,
-    /// bko-holt load's own pid, from `start` (for RT12's Cancel).
+    /// bko-holt load's own pid, from `start` (for the app's Cancel).
     pub pid: Option<u64>,
     /// `start`'s version, plan hash, log and the layout's hostname.
     pub version: Option<String>,
@@ -1168,6 +1178,7 @@ pub struct Follow {
 
 /// The stages' names in plain words (rescue-screens.md, "9. Restore").
 pub fn stage_label(name: &str) -> Option<&'static str> {
+    // autoreviewed: original kept
     Some(match name {
         "open" => "Open the disks",
         "partition" => "Make partitions",
@@ -1183,47 +1194,45 @@ pub fn stage_label(name: &str) -> Option<&'static str> {
 
 /// What a program does, in plain words, for the "Now:" line.
 fn doing(prog: &str) -> String {
+    // autorewritten
     let base = prog.rsplit('/').next().unwrap_or(prog);
-    let w = match base {
+    let what = match base {
         "sfdisk" | "sgdisk" | "parted" | "gpart" | "fdisk" | "disklabel" | "wipefs" => "making partitions",
         "cryptsetup" | "geli" => "setting up encryption",
         "mdadm" | "lvcreate" | "vgcreate" | "pvcreate" | "zpool" => "setting up RAID and volumes",
         "zfs" => "making datasets",
+        "newfs" | "mkswap" => "making a filesystem",
+        _ if base.starts_with("mkfs") || base.starts_with("mke2fs") => "making a filesystem",
         "mount" | "umount" => "readying the filesystems",
         "rustic-bko" | "restic-bko" => "copying your files back",
         "grub-install" | "grub-mkconfig" | "update-grub" | "efibootmgr" | "bootctl" => "making it bootable",
-        b if b.starts_with("mkfs") || b.starts_with("mke2fs") || b == "newfs" || b == "mkswap" => "making a filesystem",
         _ => return format!("running {}", Clean::line(base, 64).as_str()),
     };
-    w.to_string()
+    what.to_string()
 }
 
 /// Bytes in GB or TB, decimal, three significant figures.
 pub fn size(n: u64) -> String {
     let gb = n as f64 / 1e9;
     let (v, unit) = if gb >= 1000.0 { (gb / 1000.0, "TB") } else { (gb, "GB") };
-    if v >= 100.0 {
-        format!("{v:.0} {unit}")
-    } else if v >= 10.0 {
-        format!("{v:.1} {unit}")
-    } else {
-        format!("{v:.2} {unit}")
-    }
+    let decimals = match v {
+        100.0.. => 0,
+        10.0.. => 1,
+        _ => 2,
+    };
+    format!("{v:.decimals$} {unit}")
 }
 
 /// 184233 as 184,233.
 pub fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{},{:03}", thousands(n / 1000), n % 1000)
     }
-    out
 }
 
+/// A time in seconds, or in minutes from two on.
 fn secs(ms: u64) -> String {
     let s = ms / 1000;
     if s >= 120 {

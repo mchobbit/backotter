@@ -21,7 +21,7 @@ use super::codes::{Problem, ProblemCode};
 use super::commands::{Builder, imported_guid, pool_devices, zvols_of};
 use super::layout::Layout;
 use super::rootmeta;
-use super::target::{Mapping, System};
+use super::target::{Mapping, System, TargetDisk};
 use super::{Options, elsewhere, unbacked};
 use crate::covered::{self, Hidden};
 use crate::json::{Obj, Value};
@@ -455,65 +455,79 @@ fn all_read(
     upper.peek().is_some() && upper.all(|x| all_read(layout, x, hidden, lists, depth + 1))
 }
 
-/// Whether NAME, `--accept-empty`'s, is dataset SET, or what that is under.  Not a
-/// name that a device or an LV has too: it answers for that.
-fn names(layout: &Layout, name: &str, set: &str) -> bool {
-    let below = set.strip_prefix(name);
-    below.is_some_and(|x| x.is_empty() || x.starts_with('/')) && !unbacked::is_device(layout, name)
+/// An imported pool that has something that may be lost (`Kind::Lost`).
+struct Pool<'a> {
+    name: &'a str,
+    /// Its entry in `imported_pools`.
+    entry: &'a Value,
+    /// Its `data_devices`.
+    devices: Vec<String>,
+    /// What may be lost: one at least.
+    sets: Vec<Set>,
 }
 
-/// The devices of LAYOUT's imported pool P, by each name that `--accept-empty`
-/// takes.
-fn device_names(layout: &Layout, on: &[String]) -> Vec<String> {
-    let names = |d: &String| {
-        let first = unbacked::lv_name(layout, d).unwrap_or_else(|| d.clone());
-        std::iter::once(first).chain(unbacked::names_of(layout, d))
-    };
+/// LAYOUT's imported pools that have something that may be lost (`Kind::Lost`).
+fn pools(layout: &Layout) -> Vec<Pool<'_>> {
+    // autorewritten
+    let mut lost = sets(layout);
+    lost.retain(|x| x.kind == Kind::Lost);
+    let imported = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
+    let pools = imported.iter().filter_map(|entry| {
+        let name = entry.get_str("name")?;
+        let sets = lost.iter().filter(|x| pool_of(&x.name) == name);
+        let sets: Vec<Set> = sets.cloned().collect();
+        let devices = data_devices(layout, entry);
+        // (One in a raw volume comes back with its bytes.)
+        let in_raw = |d: &String| unbacked::in_a_raw_volume(layout, d);
+        let comes_back = !devices.is_empty() && devices.iter().all(in_raw);
+        (!sets.is_empty() && !comes_back).then_some(Pool {
+            name,
+            entry,
+            devices,
+            sets,
+        })
+    });
+    pools.collect()
+}
+
+/// The devices of LAYOUT's imported pool ENTRY that hold its data: not its caches and
+/// spares, nor its logs, which can outlive all that no backup has of it.
+fn data_devices(layout: &Layout, entry: &Value) -> Vec<String> {
+    let mut entry = entry.clone();
+    if let Some(Value::Obj(classes)) = entry.at_mut(&["vdevs"]) {
+        classes.retain(|(class, _)| !matches!(class.as_str(), "l2cache" | "spares" | "logs"));
+    }
+    pool_devices(layout, &entry).0
+}
+
+/// DEVICES, a pool's, by each name that `--accept-empty` takes: of each its own first (an
+/// LV's is VG/LV), then its other names, and those of what it is in or on.
+fn device_names(layout: &Layout, devices: &[String]) -> Vec<String> {
+    // autorewritten
     let mut all: Vec<String> = Vec::new();
-    for n in on.iter().flat_map(names) {
-        if !all.contains(&n) {
-            all.push(n);
+    for d in devices {
+        let own = unbacked::lv_name(layout, d).unwrap_or_else(|| d.clone());
+        for name in std::iter::once(own).chain(unbacked::names_of(layout, d)) {
+            if !all.contains(&name) {
+                all.push(name);
+            }
         }
     }
     all
 }
 
-/// The devices of LAYOUT's imported pool P that hold its data: not its caches and
-/// spares, nor its logs, which can outlive all that no backup has of it.
-fn data_devices(layout: &Layout, p: &Value) -> Vec<String> {
-    let mut p = p.clone();
-    if let Some(Value::Obj(classes)) = p.at_mut(&["vdevs"]) {
-        classes.retain(|(class, _)| !matches!(class.as_str(), "l2cache" | "spares" | "logs"));
-    }
-    pool_devices(layout, &p).0
-}
-
-/// LAYOUT's imported pools that have something that no backup has, each with its
-/// `data_devices`.
-fn pools(layout: &Layout) -> Vec<(&Value, Vec<String>, Vec<Set>)> {
-    let mut all = sets(layout);
-    all.retain(|x| x.kind == Kind::Lost);
-    let pools = layout.arr(&["storage", "zfs", "tools", "imported_pools"]);
-    let of = pools.iter().filter_map(|p| {
-        let name = p.get_str("name")?;
-        let its = all
-            .iter()
-            .filter(|x| x.name.split('/').next() == Some(name));
-        let its: Vec<Set> = its.cloned().collect();
-        let on = data_devices(layout, p);
-        // (One in a raw volume comes back with its bytes.)
-        let raw = !on.is_empty() && on.iter().all(|d| unbacked::in_a_raw_volume(layout, d));
-        (!its.is_empty() && !raw).then_some((p, on, its))
-    });
-    of.collect()
+/// Whether NAME, `--accept-empty`'s, answers for SET: it is that, or what that is under.
+/// Not a name that a device or an LV has too: it answers for that.
+fn answers_for(layout: &Layout, name: &str, set: &Set) -> bool {
+    is_within(&set.name, name) && !unbacked::is_device(layout, name)
 }
 
 /// Whether `--accept-empty` NAME answers for something that `problems` may ask
 /// about.
 pub(crate) fn accepts(layout: &Layout, name: &str) -> bool {
-    pools(layout).iter().any(|(_, on, sets)| {
-        device_names(layout, on).iter().any(|n| n == name)
-            || sets.iter().any(|x| names(layout, name, &x.name))
+    pools(layout).iter().any(|pool| {
+        let mut devices = device_names(layout, &pool.devices).into_iter();
+        devices.any(|n| n == name) || pool.sets.iter().any(|x| answers_for(layout, name, x))
     })
 }
 
@@ -530,6 +544,7 @@ pub(crate) fn problems(
     system: &System,
     mapping: &Mapping,
 ) -> Vec<Problem> {
+    // autorewritten
     // DECISION(only-copy-rule): a restore onto a disk that holds something right now that the dump
     // knows of and the backup is known to lack is refused, until --accept-empty names it or
     // --leave-out-disk leaves its disk out; ZFS volumes and datasets are included. Alternative: a
@@ -538,136 +553,240 @@ pub(crate) fn problems(
         return Vec::new();
     }
     let wiped = unbacked::wiped(layout, sys, system, mapping);
-    let asked = pools(layout).into_iter().filter_map(|(p, on, mut sets)| {
-        let devs = device_names(layout, &on);
-        let given = |n: &String| devs.contains(n);
-        sets.retain(|x| !opts.accept_empty.iter().any(|n| names(layout, n, &x.name)));
-        if sets.is_empty() || opts.accept_empty.iter().any(given) {
+    let accepted = &opts.accept_empty;
+    let refused = pools(layout).into_iter().filter_map(|mut pool| {
+        let names = device_names(layout, &pool.devices);
+        let is_accepted = |x: &Set| accepted.iter().any(|n| answers_for(layout, n, x));
+        pool.sets.retain(|x| !is_accepted(x));
+        if pool.sets.is_empty() || accepted.iter().any(|n| names.contains(n)) {
             return None;
         }
-        let (t, held) = unbacked::pool_now(fam, layout, sys, &wiped, &on)?;
-        let its = problem(layout, p, &devs[0], &sets, &t.path(), &t.b.name, held);
-        Some(its.with("names", devs))
+        // (Only now: this reads the targets.)
+        let (target, held) = unbacked::pool_now(fam, layout, sys, &wiped, &pool.devices)?;
+        Some(problem(layout, &pool, names, target, held))
     });
-    asked.collect()
+    refused.collect()
 }
 
-/// `problems`' of pool P, whose first device is DEV, with SETS, of which target ON
-/// (its path; NAME) has a device as HELD says.
+/// The problem of POOL, whose devices have NAMES (`device_names`), and of which TARGET has
+/// one as HELD says: where, and whether it is the dump's, or why that isn't known.
 fn problem(
     layout: &Layout,
-    p: &Value,
-    dev: &str,
-    sets: &[Set],
-    on: &str,
-    name: &str,
+    pool: &Pool<'_>,
+    names: Vec<String>,
+    target: &TargetDisk,
     held: Result<(String, unbacked::Is), String>,
 ) -> Problem {
-    let pool = p.get_str("name").unwrap_or_default();
-    let guid = imported_guid(p).unwrap_or_default();
-    let list: Vec<String> = sets.iter().map(Set::shown).collect();
-    // (One whose UFS the dump knows is like a dataset: mounted, it is in a backup.)
-    let raw = |x: &&Set| x.volume && !x.ufs;
-    let volumes = sets.iter().any(|x| raw(&x));
-    let beside = sets.iter().any(|x| !x.volume && x.beside);
-    let idle = sets.iter().any(|x| !raw(&x) && !x.hidden) && !beside;
-    let ufs: Vec<&str> = sets.iter().filter(|x| x.ufs).map(|x| x.name.as_str()).collect();
-    let those = match (sets.iter().any(|x| !x.volume), ufs.is_empty()) {
-        (_, true) => "those datasets",
-        (true, false) => "those datasets, and the volumes with a UFS,",
-        (false, false) => "the volumes with a UFS",
-    };
-    let hidden = sets.iter().any(|x| x.hidden);
-    let mut why = Vec::new();
-    if volumes {
-        why.push("a backup has files, not volumes".to_string());
-    }
-    if beside {
-        why.push("the rescue stick didn't open this pool, which was imported already, so it read none of its datasets".into());
-    }
-    why.extend(match (idle, hidden) {
-        (true, true) => Some(format!("{those} were mounted nowhere, or hidden by another mount, when the dump was made")),
-        (true, false) if volumes => Some(format!("{those} were mounted nowhere when the dump was made")),
-        (true, false) if sets.len() == 1 => Some("it was mounted nowhere when the dump was made".into()),
-        (true, false) => Some("they were mounted nowhere when the dump was made".into()),
-        (false, true) if volumes => Some(format!("another mount hid {} when the dump was made", those.trim_end_matches(','))),
-        (false, true) if sets.len() == 1 => Some("another mount hid it when the dump was made".into()),
-        (false, true) => Some("other mounts hid them when the dump was made".into()),
-        (false, false) => None,
-    });
-    let why = why.join(", and ");
-    let (it, copy) = match sets.len() {
-        1 => ("it", "its only copy"),
-        _ => ("them", "their only copy"),
-    };
-    let what = format!("no backup has its {} ({why})", list.join(", "));
-    // (By the pool's name, if that is all and can be given.)
-    let short = [pool, dev]
-        .into_iter()
-        .find(|n| super::layout_name(n) && (*n == dev || !unbacked::is_device(layout, n)));
-    let short = short.unwrap_or(dev);
-    let odd = !sets.iter().all(|x| super::layout_name(&x.name));
-    let odd = if odd {
-        "; one that has a space in its name goes by what it is below"
-    } else {
-        ""
-    };
-    let accept = format!(
-        "give --accept-empty {short} to restore onto {on} without {it} (or the name of a volume or dataset, for that and what is below it{odd})"
-    );
-    let way = (!volumes).then(|| match (idle, hidden) {
-        _ if beside => format!("export the pool on the rescue stick (`zpool export {pool}`)"),
-        (_, false) => format!("mount {it}"),
-        (true, true) => format!("mount {it}, with nothing over {it}"),
-        (false, true) => format!("unmount what hides {it}"),
-    });
-    let todo = match &way {
-        Some(way) => {
-            format!("{way}, then dump and back up again (or copy off what is in {it}), or")
-        }
-        None => {
-            let mount = if ufs.is_empty() || beside {
-                String::new()
-            } else {
-                let nothing = if hidden { ", with nothing over it" } else { "" };
-                format!("mount the UFS on {}{nothing}, then dump and back up again, and ", ufs.join(", "))
-            };
-            format!("{mount}copy off what you need of {} (`zfs send`; Proxmox: vzdump), then", if mount.is_empty() { it } else { "the others" })
-        }
-    };
-    let text = match &held {
-        Ok((at, is)) => format!(
-            "ZFS pool {pool} is on {at} right now{}, and {what}: this {} {copy}, and the restore would erase {it}, with the snapshots; {todo} {accept}",
-            is.says,
-            if is.sure { "is" } else { "may be" },
-        ),
-        Err(why) => format!(
-            "ZFS pool {pool}: {why}, so it isn't known whether it is still on {on}; {what}: this may be {copy}, and the restore would erase {it}, with the snapshots; copy off what can still be read of {on}, or restore onto another disk, or {accept}"
-        ),
-    };
-    let sets = sets.iter().map(|x| {
-        Obj::new()
-            .set("name", x.name.as_str())
-            .set("kind", if x.volume { "volume" } else { "filesystem" })
-            .set("bytes", x.bytes)
-            .set_some("hidden", x.hidden.then_some(true))
-            .build()
-    });
-    let p = Problem::new(ProblemCode::OnlyCopy, text)
+    // autorewritten
+    let words = Words::of(pool);
+    let dev = &names[0];
+    let accept = words.accept(layout, dev, &target.path());
+    let text = words.text(&target.path(), &held, &accept);
+    let lost: Vec<Value> = pool.sets.iter().map(field).collect();
+    let mut p = Problem::new(ProblemCode::OnlyCopy, text)
         .with("dev", dev)
-        .with("target", name)
+        .with("target", target.b.name.as_str())
         .with("type", "zfs")
         .with("mount", "")
         .with("why", "datasets")
-        .with("way", way)
-        .with("pool", pool)
-        .with("guid", guid)
-        .with("datasets", Value::Arr(sets.collect()));
-    let p = if beside { p.with("beside", true) } else { p };
-    match held {
+        .with("way", words.way())
+        .with("pool", pool.name)
+        .with("guid", imported_guid(pool.entry).unwrap_or_default())
+        .with("datasets", lost);
+    if words.beside {
+        p = p.with("beside", true);
+    }
+    p = match held {
         Ok((_, is)) if !is.sure => p.with("undated", true),
         Ok(_) => p,
         Err(why) => p.with("unread", why),
+    };
+    p.with("names", names)
+}
+
+/// SET, in a problem's field `datasets`.
+fn field(set: &Set) -> Value {
+    Obj::new()
+        .set("name", set.name.as_str())
+        .set("kind", if set.volume { "volume" } else { "filesystem" })
+        .set("bytes", set.bytes)
+        .set_some("hidden", set.hidden.then_some(true))
+        .build()
+}
+
+/// What a problem's words go by.
+struct Words<'a> {
+    pool: &'a str,
+    sets: &'a [Set],
+    /// There is a volume that has no UFS that the dump knows.  (One that has is like a
+    /// dataset: mounted, it is in a backup.)
+    raw: bool,
+    /// The volumes that have one.
+    ufs: Vec<&'a str>,
+    /// There is a dataset of a pool that the stick didn't open (`By`).
+    beside: bool,
+    /// There is one that nothing had mounted, in a pool that was looked into.
+    idle: bool,
+}
+
+impl<'a> Words<'a> {
+    fn of(pool: &'a Pool<'_>) -> Self {
+        // autorewritten
+        let sets = &pool.sets;
+        let is_raw = |x: &Set| x.volume && !x.ufs;
+        let beside = sets.iter().any(|x| !x.volume && x.beside);
+        let ufs = sets.iter().filter(|x| x.ufs);
+        Self {
+            pool: pool.name,
+            sets,
+            raw: sets.iter().any(is_raw),
+            ufs: ufs.map(|x| x.name.as_str()).collect(),
+            beside,
+            idle: !beside && sets.iter().any(|x| !is_raw(x) && !x.hidden),
+        }
+    }
+
+    /// Whether another mount hid one of them.
+    fn hidden(&self) -> bool {
+        self.sets.iter().any(|x| x.hidden)
+    }
+
+    /// Whether it is about one alone.
+    fn one(&self) -> bool {
+        self.sets.len() == 1
+    }
+
+    fn them(&self) -> &'static str {
+        if self.one() { "it" } else { "them" }
+    }
+
+    /// The whole text.  ON: the target's path; HELD: `problem`'s; ACCEPT: how to go on.
+    fn text(
+        &self,
+        on: &str,
+        held: &Result<(String, unbacked::Is), String>,
+        accept: &str,
+    ) -> String {
+        // autorewritten
+        let (found, sure, todo) = match held {
+            Ok((at, is)) => (
+                format!(" is on {at} right now{}, and", is.says),
+                if is.sure { "is" } else { "may be" },
+                self.todo(),
+            ),
+            Err(why) => (
+                format!(": {why}, so it isn't known whether it is still on {on};"),
+                "may be",
+                format!(
+                    "copy off what can still be read of {on}, or restore onto another disk, or"
+                ),
+            ),
+        };
+        let list: Vec<String> = self.sets.iter().map(Set::shown).collect();
+        let lacks = format!("no backup has its {} ({})", list.join(", "), self.why());
+        let their = if self.one() { "its" } else { "their" };
+        let (pool, them) = (self.pool, self.them());
+        format!(
+            "ZFS pool {pool}{found} {lacks}: this {sure} {their} only copy, and the restore would erase {them}, with the snapshots; {todo} {accept}"
+        )
+    }
+
+    /// Why no backup has them.
+    fn why(&self) -> String {
+        // autorewritten
+        let mut why = Vec::new();
+        if self.raw {
+            why.push("a backup has files, not volumes".to_string());
+        }
+        if self.beside {
+            why.push("the rescue stick didn't open this pool, which was imported already, so it read none of its datasets".to_string());
+        }
+        let unseen = self.unseen();
+        why.extend(unseen.map(|x| format!("{x} when the dump was made")));
+        why.join(", and ")
+    }
+
+    /// How those that a mount would have brought into the backup weren't seen.  Beside a
+    /// raw volume, which no mount would, it says which those are.
+    fn unseen(&self) -> Option<String> {
+        // autorewritten
+        let those = match (self.sets.iter().any(|x| !x.volume), self.ufs.is_empty()) {
+            (_, true) => "those datasets",
+            (true, false) => "those datasets, and the volumes with a UFS,",
+            (false, false) => "the volumes with a UFS",
+        };
+        let unseen = match (self.idle, self.hidden()) {
+            (false, false) => return None,
+            (true, true) => format!("{those} were mounted nowhere, or hidden by another mount,"),
+            (true, false) if self.raw => format!("{those} were mounted nowhere"),
+            (true, false) if self.one() => "it was mounted nowhere".to_string(),
+            (true, false) => "they were mounted nowhere".to_string(),
+            (false, true) if self.raw => {
+                format!("another mount hid {}", those.trim_end_matches(','))
+            }
+            (false, true) if self.one() => "another mount hid it".to_string(),
+            (false, true) => "other mounts hid them".to_string(),
+        };
+        Some(unseen)
+    }
+
+    /// What to do for the next backup to have all of them; None: nothing simple, as one is
+    /// a raw volume.
+    fn way(&self) -> Option<String> {
+        // autorewritten
+        if self.raw {
+            return None;
+        }
+        let (pool, them) = (self.pool, self.them());
+        Some(if self.beside {
+            format!("export the pool on the rescue stick (`zpool export {pool}`)")
+        } else if !self.hidden() {
+            format!("mount {them}")
+        } else if self.idle {
+            format!("mount {them}, with nothing over {them}")
+        } else {
+            format!("unmount what hides {them}")
+        })
+    }
+
+    /// What to do first, up to `accept`'s words.
+    fn todo(&self) -> String {
+        // autorewritten
+        let them = self.them();
+        if let Some(way) = self.way() {
+            return format!(
+                "{way}, then dump and back up again (or copy off what is in {them}), or"
+            );
+        }
+        let copy = |x| format!("copy off what you need of {x} (`zfs send`; Proxmox: vzdump), then");
+        if self.ufs.is_empty() || self.beside {
+            return copy(them);
+        }
+        // (No way for all, but one for the volumes with a UFS.)
+        let (ufs, rest) = (self.ufs.join(", "), copy("the others"));
+        let over = if self.hidden() {
+            ", with nothing over it"
+        } else {
+            ""
+        };
+        format!("mount the UFS on {ufs}{over}, then dump and back up again, and {rest}")
+    }
+
+    /// How to restore onto ON all the same: by the pool's name, if that is all and can be
+    /// given, or by DEV, the first of its devices.
+    fn accept(&self, layout: &Layout, dev: &str, on: &str) -> String {
+        // autorewritten
+        let by_pool = super::layout_name(self.pool) && !unbacked::is_device(layout, self.pool);
+        let short = if by_pool { self.pool } else { dev };
+        let odd = if self.sets.iter().all(|x| super::layout_name(&x.name)) {
+            ""
+        } else {
+            "; one that has a space in its name goes by what it is below"
+        };
+        let them = self.them();
+        format!(
+            "give --accept-empty {short} to restore onto {on} without {them} (or the name of a volume or dataset, for that and what is below it{odd})"
+        )
     }
 }
 

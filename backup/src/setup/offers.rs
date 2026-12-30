@@ -92,7 +92,8 @@ pub struct Luks {
     pub name: String,
     pub version: String,
     pub uuid: String,
-    /// Keyslots a passphrase or recovery key opens.
+    /// Keyslots a passphrase or recovery key opens.  LUKS1's: one text for
+    /// each active one, or `?` alone when the count can't be true.
     pub usable: Vec<String>,
     /// Keyslots a machine token holds, each with its token's type.
     pub machine: Vec<(String, String)>,
@@ -112,6 +113,9 @@ pub fn luks(layout: &Value) -> Vec<Luks> {
     on_disks.chain(on_others).filter_map(luks_on).collect()
 }
 
+/// How many keyslots a LUKS1 header has, active or not.
+const LUKS1_KEYSLOTS: u64 = 8;
+
 /// The LUKS volume on DEVICE, if that is what it holds.  What the dump
 /// doesn't say of it is `?`.
 fn luks_on(device: &Value) -> Option<Luks> {
@@ -126,7 +130,11 @@ fn luks_on(device: &Value) -> Option<Luks> {
         // LUKS1 has no tokens, and the dump only counts its keyslots.  A
         // volume of unknown version is read as LUKS2's.
         let n = content.get_u64("keyslots_active").unwrap_or(0);
-        let counted = (0..n).map(|i| format!("{i} of {n} active")).collect();
+        let counted = if n <= LUKS1_KEYSLOTS {
+            (0..n).map(|i| format!("{i} of {n} active")).collect()
+        } else {
+            vec!["?".to_string()]
+        };
         (counted, Vec::new())
     } else {
         luks2_keyslots(content)
@@ -191,7 +199,9 @@ pub fn luks_lines(vols: &[Luks]) -> Vec<String> {
 /// VOL and what opens it, on one line.
 fn luks_line(vol: &Luks) -> String {
     // autorewritten
-    let usable = if vol.version == "1" {
+    let usable = if vol.version == "1" && vol.usable == ["?"] {
+        "? active keyslot(s)".to_string()
+    } else if vol.version == "1" {
         format!("{} active keyslot(s)", vol.usable.len())
     } else if vol.usable.is_empty() {
         "no keyslot a passphrase or recovery key opens".to_string()
@@ -582,9 +592,15 @@ mod tests {
             let layout = vda3(&format!(r#""version": "1", {members}"#));
             assert_eq!(luks(&layout), [vol("1", usable, &[])], "{members}");
         }
-        // The count is taken as it is, though LUKS1 has only 8 keyslots.
-        let ten = vda3(r#""version": "1", "keyslots_active": 10"#);
-        assert_eq!(luks(&ten)[0].usable.len(), 10);
+        // LUKS1 has 8 keyslots: a higher count is damage, and tells nothing.
+        for (count, said) in [(u64::MAX, "?"), (9, "?"), (8, "8")] {
+            let layout = vda3(&format!(r#""version": "1", "keyslots_active": {count}"#));
+            let lines = luks_lines(&luks(&layout));
+            let want = format!("LUKS1 volume vda3 (UUID u3): {said} active keyslot(s)");
+            assert_eq!(lines[0], want, "{count}");
+            // Never that no passphrase opens it.
+            assert_eq!(drive_luks_lines(&layout, "u3"), [TYPED], "{count}");
+        }
     }
 
     #[test]

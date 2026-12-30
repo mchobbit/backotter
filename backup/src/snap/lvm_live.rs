@@ -962,21 +962,569 @@ impl Drop for Made {
     }
 }
 
+/// All that starts a tool or mounts runs in a process of namespaces of its
+/// own (`confined`), where the folders of the system's tools hold stand-ins
+/// alone: scripts that log how they were called and answer as the test says.
+///
+/// Not tested: the tools' time limits, that no SIGKILL ends lvcreate and
+/// lvremove, `wait_device` giving up and the last lvremove (10 s each), a
+/// watch whose thread can't be started, a poisoned lock.
 #[cfg(test)]
 mod tests {
-    use super::{dm_name, plain};
+    use super::*;
+    use std::fs::{self, create_dir_all, read_to_string, write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    /// Has, in the process that a test runs itself again in, the namespaces
+    /// of the first one.
+    const OUTSIDE: &str = "BKO_TEST_LVM_LIVE";
+    /// Covers every folder where the machine could be reached with a tmpfs of
+    /// its own, then runs its arguments, the test program.  All after `ready`
+    /// must work.
+    const BOX: &str = r#"set -e; mkdir -p /sys
+        dirs=$(readlink -f /dev /sys /usr/sbin /usr/bin /sbin /bin | sort -u); mount -t tmpfs bko-test-lvm /run; echo ready; mkdir /run/real
+        for t in sh mount mkdir env; do cp "$(command -v $t)" /run/real/; done
+        : >/run/log >/run/real/null; mount --bind /dev/null /run/real/null
+        for d in $dirs; do /run/real/mount -t tmpfs bko-test-lvm "$d"; done
+        : >/dev/null; /run/real/mount --bind /run/real/null /dev/null; /run/real/mkdir /dev/mapper; exec "$@""#;
+    const TOOLS: &str = "lvs lvcreate lvremove lvmconfig dmsetup losetup holt";
+    /// What answers can use: `$n`, this is the Nth such call; `note`, the call
+    /// goes into the log; `lv VG/LV ATTR DATA% METADATA%`, a line of the room;
+    /// `fail WHY`.
+    const STAND_IN: &str = r#"#!/run/real/sh
+        call="${0##*/} $*" n=1
+        while read -r past; do [ "$past" != "$call" ] || n=$((n+1)); done </run/calls
+        echo "$call" >>/run/calls
+        note() { echo "$call" >>/run/log; }; fail() { echo "$*" >&2; exit 5; }
+        lv() { echo "  ${1%/*}|${1#*/}|100|x||$2|$3|$4|4|20|"; }
+        . /run/answers"#;
+    /// The answers when all goes well: what changes something is noted.  A call
+    /// that isn't written so fails.
+    const USUAL: &str = r#""NAMES "*) echo "  home"; echo "  [pool_tdata]";;
+        "TAGS "*) echo "  mine,bko-backup";;
+        "holt ro-mount "*) note; [ -e "$4" ] || fail no device; /run/real/mount -t tmpfs -o ro "$4" "$5";;
+        "lvremove -y "*) note; [ ! -e /run/bko-backup/lvm ] || fail a view is left;;
+        "lvcreate "*|"dmsetup resume "*) note;; "dmsetup info "*|"losetup -n "*) ;;
+        *) fail "not expected: $call";;"#;
+    /// How the tests write what is long, one on each line: the starts of the
+    /// tools' calls, and a run's name, as a device-mapper name has it too.
+    const SHORT: &str = "CLASSIC --snapshot --extents 7 --name bko-backup-20260101-000000.0 --addtag bko-backup --setactivationskip y --ignoreactivationskip --permission r
+NAMES lvs --noheadings -a -o lv_name
+TAGS lvs --noheadings -o lv_tags
+ROOM lvs --noheadings --nosuffix --units b --separator | -o vg_name,lv_name,lv_size,segtype,pool_lv,lv_attr,data_percent,metadata_percent,vg_extent_size,vg_free_count,lv_profile
+DMRUN bko--backup--20260101--000000
+RUN bko-backup-20260101-000000";
+
+    fn long(text: &str) -> String {
+        let shorts = SHORT.lines().map(|l| l.split_once(' ').unwrap());
+        shorts.fold(text.into(), |t, (short, long)| t.replace(short, long))
+    }
+
+    /// Runs TEST, all of a test function, in namespaces of its own: the test
+    /// program is run there again for that function alone, by the command BY
+    /// if one is given.
+    fn confined(by: &str, test: impl Fn()) {
+        // autorewritten
+        if let Ok(outside) = std::env::var(OUTSIDE) {
+            check_confined(&outside);
+            TOOLS.split(' ').for_each(|name| put_tool(name, STAND_IN));
+            tools("");
+            return test();
+        }
+        // CRATE::MODULE::FUNCTION::{{closure}}.  Were it another, no test
+        // would run there, and this one fail.
+        let name = std::any::type_name_of_val(&test).trim_end_matches("::{{closure}}");
+        let name = name.split_once("::").unwrap().1;
+        let ran = std::process::Command::new("timeout")
+            .args("-k5 60 unshare -Urmpf --kill-child sh -c".split(' '))
+            .args([BOX, "sh"])
+            .args(by.split_whitespace())
+            .arg(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--nocapture", "--test-threads=1"])
+            .env(OUTSIDE, namespaces().concat())
+            .output()
+            .unwrap();
+        if !ran.stdout.starts_with(b"ready") {
+            return eprintln!("{name}: not tested, no namespaces: {ran:?}");
+        }
+        let [out, err] = [&ran.stdout, &ran.stderr].map(|b| String::from_utf8_lossy(b));
+        let passed = ran.status.success() && out.contains(" 1 passed;");
+        assert!(passed, "{}\n{out}\n{err}", ran.status);
+    }
+
+    /// This process's namespaces of users and of mounts, each `KIND:[NUMBER]`.
+    fn namespaces() -> [String; 2] {
+        let links = ["/proc/self/ns/user", "/proc/self/ns/mnt"];
+        links.map(|l| fs::read_link(l).unwrap().display().to_string())
+    }
+
+    /// Stops the test unless its namespaces are others than OUTSIDE, no mount
+    /// is shared with another one, and a tmpfs of `BOX`'s is over every folder
+    /// where the machine's tools and devices are, those of the tools empty.
+    fn check_confined(outside: &str) {
+        // autorewritten
+        let is_new = |own: &String| !outside.contains(own);
+        assert!(outside.starts_with("user:[") && namespaces().iter().all(is_new));
+        let table = read_to_string("/proc/thread-self/mountinfo").unwrap();
+        assert_eq!(crate::ns::propagated(&table), [""; 0], "shared");
+        let mounts = bko_holt::mounts::parse_mountinfo(&table);
+        for dir in ["/run", "/dev", "/sys"].iter().chain(tool::DIRS) {
+            let at = fs::canonicalize(dir).unwrap();
+            let m = crate::ns::mount_at(&mounts, &at).unwrap();
+            let is = (Path::new(&m.target), &*m.fstype, &*m.source);
+            assert_eq!(is, (&*at, "tmpfs", "bko-test-lvm"));
+            let empty = fs::read_dir(&at).unwrap().next().is_none();
+            assert!(empty || !tool::DIRS.contains(dir), "{dir} has tools");
+        }
+    }
+
+    fn put_tool(name: &str, script: &str) {
+        let at = format!("/usr/sbin/{name}");
+        write(&at, script).unwrap();
+        fs::set_permissions(at, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    /// From now on the tools answer so, and have had no call: ANSWERS, branches
+    /// of a shell's `case` on the call, before the `USUAL` ones.
+    fn tools(answers: &str) {
+        let text = long(&format!("case $call in\n{answers}\n{USUAL}\nesac\n"));
+        // At once: the watch may be asking.
+        write("/run/answers.new", text).unwrap();
+        fs::rename("/run/answers.new", "/run/answers").unwrap();
+        write("/run/calls", "").unwrap();
+    }
+
+    /// Adds LINES, each `WHAT: LINE`, to the log, where the tools' calls are too.
+    fn log(what: &str, lines: impl IntoIterator<Item = impl std::fmt::Display>) {
+        let mut f = fs::File::options().append(true).open("/run/log").unwrap();
+        let lines = lines.into_iter().map(|l| format!("{what}: {l}\n"));
+        std::io::Write::write_all(&mut f, lines.collect::<String>().as_bytes()).unwrap();
+    }
+
+    fn log_faults(f: &Faults) {
+        let ceiling = |c: &Ceiling| format!("{} ({}) in {}: {}", c.lv, c.path, c.pool, c.why);
+        log("ceiling", f.ceiling.iter().map(ceiling));
+        log("overflowed", &f.overflowed);
+        log("said", &f.said);
+    }
+
+    /// The log since it was last read must have WANT's lines.
+    #[track_caller]
+    fn logged(want: &str) {
+        let log = read_to_string("/run/log").unwrap();
+        write("/run/log", "").unwrap();
+        let mut got = log.lines();
+        for wanted in long(want).lines().map(str::trim) {
+            assert_eq!(got.next(), Some(wanted), "in\n{log}");
+        }
+        assert_eq!(got.next(), None, "in\n{log}");
+    }
+
+    /// LVS of vg (else `VG/LVS`), each `LV:EXTENTS` for a classic snapshot (`LV`:
+    /// of 7) or `LV:thin`, with `:FSTYPE` if it isn't ext4.
+    fn plan(lvs: &str) -> VgPlan {
+        // autorewritten
+        let (vg, lvs) = lvs.split_once('/').unwrap_or(("vg", lvs));
+        let snap = |s: &str| {
+            let parts: Vec<&str> = s.split(':').collect();
+            let (how, pool) = (*parts.get(1).unwrap_or(&"7"), format!("{vg}/pool"));
+            let classic = how.parse().ok().map(|extents| How::Classic { extents });
+            lvm::Snap {
+                path: format!("/{}", parts[0]),
+                lv: parts[0].into(),
+                fstype: (*parts.get(2).unwrap_or(&"ext4")).into(),
+                how: classic.unwrap_or(How::Thin { pool }),
+            }
+        };
+        let (vg, snaps) = (vg.into(), lvs.split(' ').map(snap).collect());
+        VgPlan { vg, snaps }
+    }
+
+    const STAMP: &str = "20260101-000000";
+
+    /// The snapshots of PLANS (a `, ` between them), made: RUN.0, RUN.1...  As
+    /// if of tmpfs, since ext4 can't be mounted here.
+    fn made(plans: &str) -> Made {
+        let mut m = Made::default();
+        for lvs in plans.split(", ") {
+            m.snap(&plan(lvs), STAMP, &mut |_| {}).unwrap();
+        }
+        m.lvs.iter_mut().for_each(|l| l.fstype = "tmpfs".into());
+        write("/run/log", "").unwrap();
+        m
+    }
+
+    /// `take` for each of PLANS, which fails: logs what is said, and why it
+    /// failed (of a mount not all: its numbers are never the same).
+    fn take(plans: &str) {
+        for lvs in plans.split(", ") {
+            let mut m = Made::default();
+            let (mut say, holt) = (|l: &str| log("said", [l]), "/usr/sbin/holt".into());
+            let end = m.take(&plan(lvs), STAMP, &holt, &mut Taken::default(), &mut say);
+            // (Drained: its release would take as long again.)
+            let held = format!("{} held", m.lvs.drain(..).len());
+            log(&held, end.unwrap_err().split(" is Some(").take(1));
+        }
+    }
+
+    /// Waits until F comes true, for as long as a busy machine may need.
+    #[track_caller]
+    fn soon(f: impl Fn() -> bool) {
+        let from = Instant::now();
+        while !f() {
+            assert!(from.elapsed() < Duration::from_secs(10), "it never came");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The device-mapper device NAME.  Its link in /dev/mapper leads right to its
+    /// folder in /sys: only that folder's name counts.
+    fn put_device(name: &str) {
+        let at = long(&format!("/sys/block/{name}.dm"));
+        create_dir_all(format!("{at}/dm")).unwrap();
+        write(format!("{at}/dm/name"), long(name) + "\n").unwrap();
+        symlink(at, long(&format!("/dev/mapper/{name}"))).unwrap();
+    }
+
+    fn mount_tmpfs(source: &str, at: &str) {
+        create_dir_all(at).unwrap();
+        sys::mount(Some(&long(source)), at, Some("tmpfs"), 0, None).unwrap();
+    }
 
     #[test]
     fn names() {
-        for n in ["vg", "rl_host-1", "bko-backup-20261221-101500.0", "a+b"] {
-            assert!(plain(n), "{n}");
-        }
-        for n in ["", "-x", ".", "..", "a/b", "a b", "a\n"] {
-            assert!(!plain(n), "{n:?}");
-        }
-        assert_eq!(
-            dm_name("rl_host-1", "bko-backup-20261221-101500.0"),
-            "rl_host--1-bko--backup--20261221--101500.0"
-        );
+        let names = ",vg,h_1-x,-x,a+b,.,..,...,a/b,a b,a\n,é".split(',');
+        let plain_ones: Vec<&str> = names.filter(|n| plain(n)).collect();
+        assert_eq!(plain_ones, ["vg", "h_1-x", "a+b", "..."]);
+        assert!(plain(&"a".repeat(127)) && !plain(&"a".repeat(128)));
+        assert_eq!(dm_name("rl_host-1", "a--b.0"), "rl_host--1-a----b.0");
+    }
+
+    #[test]
+    fn reads() {
+        // autorewritten
+        confined("", || {
+            // The threshold can't be read the third time.
+            tools("'ROOM vg b') lv vg/a;; 'ROOM broken') lv broken/a; exit 5;;
+                'lvmconfig --typeconfig full activation/thin_pool_autoextend_threshold') echo thin_pool_autoextend_threshold=70; [ $n != 3 ] || exit 5;;");
+            for (vgs, want) in [
+                ("vg -x b", r#"["vg"] ["vg/a"] Some(70)"#),
+                ("broken", "[] [] Some(70)"),
+                ("-x", "[] [] None"),
+                ("vg b", r#"["vg"] ["vg/a"] None"#),
+            ] {
+                let f = facts(&vgs.split(' ').map(String::from).collect::<Vec<_>>());
+                let (vgs, lvs, threshold) = (f.vgs.keys(), f.lvs.keys(), f.thin_autoextend);
+                assert_eq!(format!("{vgs:?} {lvs:?} {threshold:?}"), want);
+            }
+
+            mount_tmpfs("below", "/run/a/b");
+            mount_tmpfs("on-top", "/run/a/b");
+            assert_eq!(mount_at("/run/a/b").unwrap().unwrap().source, "on-top");
+            assert!(mount_at("/run/a").unwrap().is_none());
+
+            put_device("other");
+            let why = wait_device("/dev/mapper/other", "x").unwrap_err();
+            assert_eq!(why, "/dev/mapper/other isn't the device-mapper device x");
+
+            // An lvs that can tell is asked once, and nothing is waited for (on
+            // a busy machine one try may be slow, not all).
+            tools("'TAGS vg/x') echo bko-backup2,x;; 'TAGS vg/gone') fail it is not found;;");
+            let at_once = |_| {
+                let from = Instant::now();
+                let tagged = ["ours", "x", "gone"].map(|lv| lv_tagged_retry("vg", lv).unwrap());
+                assert_eq!(tagged, [Some(true), Some(false), None]);
+                from.elapsed() < Duration::from_secs(1)
+            };
+            assert!((0..5).any(at_once));
+        });
+    }
+
+    /// The first LV can't be viewed: its file system is none that can be
+    /// mounted here.  An `lvs` that can't tell is asked three times.
+    #[test]
+    fn takes() {
+        // autorewritten
+        confined("", || {
+            put_device("vg-DMRUN.0");
+            take("home:7 srv:thin one:1");
+            logged("lvcreate CLASSIC vg/home
+                said: LVM vg/home (/home): snapshot vg/RUN.0 of 7 extents
+                lvcreate --snapshot --name RUN.1 --addtag bko-backup --setactivationskip y --ignoreactivationskip --permission r vg/srv
+                said: LVM vg/srv (/srv): thin snapshot vg/RUN.1 in vg/pool
+                lvcreate --snapshot --extents 1 --name RUN.2 --addtag bko-backup --setactivationskip y --ignoreactivationskip --permission r vg/one
+                said: LVM vg/one (/one): snapshot vg/RUN.2 of 1 extent
+                holt ro-mount -t ext4 /dev/mapper/vg-DMRUN.0 /run/bko-backup/lvm/0
+                3 held: LVM vg/home (/home): /run/bko-backup/lvm/0: the view of /dev/mapper/vg-DMRUN.0");
+            tools("'NAMES none') fail no VG;; 'NAMES taken') echo ' [RUN.0]';; lvcreate*killed/a) kill -9 $$;;
+                'TAGS other/'*) echo bko-backup2,x;; 'TAGS made/'*|'TAGS killed/'*) fail locked $n;;");
+            take("-v/a, none/a, vg/-l b, vg/a:7:btrfs b, taken/a b, other/a b, made/a, killed/a");
+            logged("0 held: LVM volume group -v: its name isn't one lvcreate is given
+                0 held: LVM volume group none: `NAMES none` exited 5: no VG
+                0 held: LVM vg/-l (/-l): its name isn't one lvcreate is given
+                0 held: LVM vg/a (/a): btrfs isn't snapshotted
+                0 held: LVM taken/a (/a): taken/RUN.0 there already, not made by this run
+                lvcreate CLASSIC other/a
+                0 held: LVM other/a (/a): lvcreate made no other/RUN.0 tagged bko-backup
+                lvcreate CLASSIC made/a
+                1 held: LVM made/a (/a): whether lvcreate made made/RUN.0 couldn't be read (`TAGS made/RUN.0` exited 5: locked 3)
+                1 held: LVM killed/a (/a): `lvcreate CLASSIC killed/a` was killed by signal 9");
+            let end = Made::default().snap(&plan("a"), "today", &mut |_| {});
+            assert!(end.unwrap_err().ends_with("today\" isn't a run's stamp"));
+        });
+    }
+
+    /// The devices left suspended are listed in another order than they must be
+    /// resumed in, with another's and one that isn't suspended.
+    #[test]
+    fn takes_after_a_failed_lvcreate() {
+        // autorewritten
+        confined("", || {
+            tools("lvcreate*) fail full;; 'TAGS clean/'*) fail locked;; 'TAGS late/'*) [ $n = 2 ] || fail locked; echo bko-backup;;
+                'TAGS '*) fail it is not found;; 'dmsetup resume c-DMRUN.0') fail busy;;
+                'dmsetup info -c --noheadings --separator | -o name,suspended') echo 't-a|Active'
+                    for d in c-a ' c-DMRUN.0 ' c-x c-DMRUN.0-cow c-a-real t-pool t-pool-tpool; do echo \"$d|Suspended \"; done;;");
+            take("clean/a, late/a, c/a, t/a:thin");
+            put_tool("dmsetup", "#!/nowhere");
+            take("c/a");
+            logged("0 held: LVM clean/a (/a): `lvcreate CLASSIC clean/a` exited 5: full
+                1 held: LVM late/a (/a): `lvcreate CLASSIC late/a` exited 5: full
+                dmsetup resume c-a-real
+                dmsetup resume c-DMRUN.0-cow
+                dmsetup resume c-a
+                said: LVM c/a (/a): lvcreate left c-a-real suspended: resumed
+                said: LVM c/a (/a): lvcreate left c-DMRUN.0-cow suspended: resumed
+                said: LVM c/a (/a): lvcreate left c-DMRUN.0 suspended and it couldn't be resumed (`dmsetup resume c-DMRUN.0` exited 5: busy): writes to it hang until `dmsetup resume c-DMRUN.0`
+                said: LVM c/a (/a): lvcreate left c-a suspended: resumed
+                0 held: LVM c/a (/a): `lvcreate CLASSIC c/a` exited 5: full
+                dmsetup resume t-pool-tpool
+                dmsetup resume t-pool
+                said: LVM t/a (/a): lvcreate left t-pool-tpool suspended: resumed
+                said: LVM t/a (/a): lvcreate left t-pool suspended: resumed
+                0 held: LVM t/a (/a): `lvcreate --snapshot --name RUN.0 --addtag bko-backup --setactivationskip y --ignoreactivationskip --permission r t/a` exited 5: full
+                said: LVM c/a (/a): whether lvcreate left a device suspended couldn't be read (dmsetup)
+                0 held: LVM c/a (/a): `lvcreate CLASSIC c/a` exited 5: full");
+        });
+    }
+
+    #[test]
+    fn views() {
+        // autorewritten
+        confined("", || {
+            // What is mounted in /run is shared (MS_SHARED), until it is made
+            // private.
+            sys::mount(None, "/run", None, 1 << 20, None).unwrap();
+            put_device("vg-DMRUN.0");
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                put_device("vg-DMRUN.1");
+            });
+            let (mut m, p) = (made("a:7 b:thin"), plan("b:thin a:7"));
+            let (mut taken, holt) = (Taken::default(), "/usr/sbin/holt".into());
+            m.views(&p, &holt, &mut taken).unwrap();
+            let why = m.views(&p, &holt, &mut taken).unwrap_err();
+            assert_eq!(why, "LVM vg/b (/b): its snapshot wasn't made");
+            let v = &taken.entries["/a"];
+            assert_eq!((&*v.at, &*v.root), ("/run/bko-backup/lvm/1", "/"));
+            assert!(v.snapshot && !v.unmounted && taken.entries.contains_key("/b"));
+            let shared = crate::ns::propagated(&read_to_string("/proc/self/mountinfo").unwrap());
+            assert_eq!(shared, ["/run"]);
+            assert_eq!(fs::metadata("/run/bko-backup").unwrap().mode(), 0o40_700);
+            // One mounted over, one held open: both go, before the LVs do.
+            mount_tmpfs("x", "/run/bko-backup/lvm/0");
+            let _open = fs::File::open("/run/bko-backup/lvm/1").unwrap();
+            assert_eq!(m.release(), ["LVM: 2 snapshots removed"]);
+
+            // Whatever isn't the snapshot, whole and read-only, is no view of it.
+            // VOLUME GROUP: what bko-holt does => what comes of it.
+            let cases = "replayed: $m -t tmpfs -o ro /dev/mapper/bko-holt-12-x $5 => Ok(())
+                other: $m -t tmpfs -o ro /dev/mapper/bko-holt-x $5 => lvm/0: the view of /dev/mapper/other-
+                writable: $m -t tmpfs $4 $5 => lvm/0: the view of /dev/mapper/writable-
+                type: $m -t ramfs -o ro $4 $5 => lvm/0: the view of /dev/mapper/type-
+                part: $m -t tmpfs $4 $5; /run/real/mkdir $5/a; $m --bind $5/a $5; $m -o remount,bind,ro $5 => lvm/0: the view of /dev/mapper/part-
+                failed: $m -t tmpfs -o ro $4 $5; fail bad => /run/bko-backup/lvm/0` exited 5: bad
+                none: : => LVM none/a (/a): /run/bko-backup/lvm/0 can't be made private: ";
+            for case in cases.lines() {
+                let (vg, case) = case.trim_start().split_once(": ").unwrap();
+                let (does, want) = case.split_once(" => ").unwrap();
+                put_device(&format!("{vg}-DMRUN.0"));
+                let lvs = format!("{vg}/a");
+                m = made(&lvs);
+                assert!(!m.is_empty());
+                tools(&format!("holt*) m=/run/real/mount; {does};;"));
+                let end = format!("{:?}", m.views(&plan(&lvs), &holt, &mut taken));
+                assert!(end.contains(want), "{vg}: {end}");
+                assert_eq!(m.release(), ["LVM: 1 snapshot removed"], "{vg}");
+            }
+        });
+    }
+
+    #[test]
+    fn checks() {
+        // autorewritten
+        confined("", || {
+            let m = made("wg/z, vg/a:thin c");
+            let look = |stops: bool, room: &str| {
+                tools(&format!("'ROOM vg wg') {room};;"));
+                let mut found = Found::default();
+                // Again: nothing more is said.
+                let both = [(); 2].map(|()| check(&m.lvs, 90, &mut found));
+                assert_eq!(both, [stops; 2], "{room}");
+                log_faults(&found.faults);
+            };
+            let fine = "lv wg/RUN.0 swi-aos--- 99.99; lv vg/RUN.2 swi-aos--- 99.99; lv vg/pool twi-aotz-- 89.99 89.99";
+            look(false, fine);
+            look(true, &format!("{fine}; lv vg/pool twi-aotz-- 90.00 1.00"));
+            look(true, &format!("{fine}; lv vg/pool twi-aotz-- 1.00 91.20"));
+            look(true, &format!("{fine}; lv wg/RUN.0 swi-I-s--- 5.00"));
+            look(true, "echo");
+            // All of them, then a classic one alone.  Only the third read
+            // succeeds: it has the count start anew.
+            for (lvs, stops) in [(&m.lvs[..], true), (&m.lvs[..1], false)] {
+                tools(&format!("'ROOM '*) [ $n = 3 ] || fail locked; {fine};;"));
+                let mut found = Found::default();
+                let stopped: Vec<bool> = (0..7).map(|_| check(lvs, 90, &mut found)).collect();
+                assert_eq!(stopped, [false, false, false, false, false, stops, stops]);
+                log_faults(&found.faults);
+            }
+            logged("ceiling: vg/a (/a) in vg/pool: its data is 90.00% full
+                ceiling: vg/a (/a) in vg/pool: its metadata is 91.20% full
+                overflowed: LVM snapshot wg/RUN.0 of wg/z (/z)
+                ceiling: vg/a (/a) in vg/pool: it isn't there
+                overflowed: LVM snapshot wg/RUN.0 of wg/z (/z)
+                overflowed: LVM snapshot vg/RUN.2 of vg/c (/c)
+                ceiling: vg/a (/a) in vg/pool: its room couldn't be read 3 times in a row
+                said: the LVM snapshots' room couldn't be read 3 times in a row: their overflow is checked again before they are removed");
+            // With none there nothing is asked, by the last look neither.
+            tools("");
+            assert!(!check(&[], 90, &mut Found::default()));
+            assert!(Made::default().faults().is_empty());
+            assert_eq!(read_to_string("/run/calls").unwrap(), "");
+        });
+    }
+
+    #[test]
+    fn watches() {
+        // autorewritten
+        confined("", || {
+            let halted = || HALT.load(Ordering::SeqCst);
+            // Until two whole checks have been made since the last `tools`.
+            let checked = || {
+                let calls = || read_to_string("/run/calls").unwrap();
+                soon(|| calls().matches(&long("ROOM")).count() >= 3);
+            };
+            let snap = |m: &mut Made, lvs: &str| m.snap(&plan(lvs), STAMP, &mut |_| {});
+            // An earlier run's.
+            HALT.store(true, Ordering::SeqCst);
+            let mut m = Made::default();
+            m.watch(90, Duration::from_millis(20));
+            // The first one asked for stands.
+            m.watch(1, WATCH_EVERY);
+            tools("'ROOM '*) lv vg/pool x 50.00;;");
+            snap(&mut m, "a:thin").unwrap();
+            checked();
+            assert!(!halted());
+            tools("'ROOM '*) lv vg/pool x 95.00;;");
+            soon(halted);
+            // Nothing takes it back: no better room, no other snapshot.
+            tools("'ROOM '*) lv vg/pool x 50.00;;");
+            snap(&mut m, "-").unwrap_err();
+            checked();
+            assert!(halted());
+            // One made since is watched too: it has overflowed.
+            snap(&mut m, "b").unwrap();
+            tools("'ROOM '*) lv vg/pool x 50.00; lv vg/RUN.1 swi-I-s---;;");
+            checked();
+            let found = lock_found(&m.watch.as_ref().unwrap().found).faults.clone();
+            // The last look finds it too, and doesn't say it again.
+            assert_eq!(m.faults().overflowed, found.overflowed);
+            assert!(m.watch.is_none() && !m.release().is_empty());
+            assert!(m.armed.is_none() && lock_watched(&m.watched).is_empty());
+            // The last look alone.
+            let mut last = made("a:thin fine full gone");
+            log_faults(&found);
+            tools("'ROOM vg') lv vg/RUN.1 swi-aos--- 1.00; lv vg/RUN.2 swi-I-s--- 1.00;;");
+            log_faults(&last.faults());
+            tools("'ROOM vg') fail locked;;");
+            last.lvs.truncate(2);
+            log_faults(&last.faults());
+            logged("ceiling: vg/a (/a) in vg/pool: its data is 95.00% full
+                overflowed: LVM snapshot vg/RUN.1 of vg/b (/b)
+                overflowed: LVM snapshot vg/RUN.2 of vg/full (/full)
+                overflowed: LVM snapshot vg/RUN.3 of vg/gone (/gone)
+                overflowed: LVM snapshot vg/RUN.1 of vg/fine (/fine) (whether it overflowed couldn't be read)");
+        });
+    }
+
+    /// std's `Command` panics when a program can't be started and the child that
+    /// was to run it can't be waited for, as where SIGCHLD is ignored.
+    #[test]
+    fn a_check_that_panics() {
+        // autorewritten
+        confined("/run/real/env --ignore-signal=CHLD", || {
+            put_tool("lvs", "#!/nowhere");
+            let l = MadeLv {
+                vg: "vg".into(),
+                name: "x".into(),
+                origin: "a".into(),
+                path: "/a".into(),
+                fstype: "ext4".into(),
+                how: How::Classic { extents: 1 },
+                viewed: false,
+            };
+            let mut m = Made::default();
+            lock_watched(&m.watched).push(l.clone());
+            m.lvs.push(l);
+            m.watch(90, Duration::from_millis(20));
+            soon(|| HALT.load(Ordering::SeqCst));
+            // No tool can be used for a last look, or for the release.
+            m.lvs.clear();
+            let said = "the LVM snapshots' watch stopped (it panicked): the backup was stopped";
+            assert_eq!(m.faults().said, [said]);
+        });
+    }
+
+    /// Each volume group's LV has another end.
+    #[test]
+    fn releases() {
+        // autorewritten
+        confined("", || {
+            let mut m = made("fine/a, home/a, untagged/a, gone/a, locked/a, busy/a, lost/a, bad/a");
+            // Another's.
+            m.lvs[1].name = "home".into();
+            // A killed ro-mount left two loop devices.
+            tools("'losetup -n '*) for n in 7 8; do echo /dev/loop$n /run/bko-holt/bko-holt-4194999-x.cow; done;;
+                'losetup -d /dev/loop7') note;; 'losetup -d /dev/loop8') fail busy;;
+                'TAGS untagged/'*) echo x;; 'TAGS gone/'*) fail Failed to find it;; 'TAGS locked/'*) fail locked $n;;
+                'lvremove -y busy/'*) [ $n = 3 ] || fail it is in use;;
+                'lvremove -y lost/'*) fail it is not found;; 'lvremove -y bad/'*) fail bad;;");
+            log("said", m.release());
+            log("left", [m.left().join(" ")]);
+            logged("losetup -d /dev/loop7
+                lvremove -y fine/RUN.0
+                said: removed loop device /dev/loop7 (a killed bko-holt ro-mount's)
+                said: `losetup -d /dev/loop8` exited 5: busy
+                said: LVM snapshot bad/RUN.7 of bad/a (/a): `lvremove -y bad/RUN.7` exited 5: bad: the next run sweeps it
+                said: LVM snapshot locked/RUN.4 of locked/a (/a): its tag can't be read (`TAGS locked/RUN.4` exited 5: locked 3): the next run sweeps it
+                said: LVM snapshot untagged/RUN.2 of untagged/a (/a): it isn't tagged bko-backup any more: left alone
+                said: LVM: 2 snapshots removed
+                left: bad/RUN.7 locked/RUN.4 untagged/RUN.2");
+            tools("");
+            assert_eq!(m.release(), [""; 0], "again");
+            assert_eq!(read_to_string("/run/calls").unwrap(), "", "again");
+            // Dropped, it is released too; and the watch, which sleeps by then,
+            // ends soon all the same.
+            m = made("a");
+            m.watch(90, WATCH_EVERY);
+            std::thread::sleep(Duration::from_millis(50));
+            let from = Instant::now();
+            drop(m);
+            assert!(from.elapsed() < WATCH_EVERY / 2);
+            logged("lvremove -y vg/RUN.0");
+            // An lvremove that can't be started.
+            m = made("a");
+            put_tool("lvremove", "#!/nowhere");
+            assert!(m.release()[0].contains("): can't be removed (/usr/sbin/lvremove"));
+        });
     }
 }

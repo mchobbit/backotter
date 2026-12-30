@@ -3,9 +3,9 @@
 //! wrong with (`notes`).  `render` prints it.
 
 use crate::entry::RelPath;
-use std::mem::size_of;
 
-/// `cli::main`'s answers.  holt's numbers where the meaning is the same.
+// `cli::main`'s answers.  holt's numbers where the meaning is the same.
+
 pub const EXIT_OK: u8 = 0;
 /// Writing began and couldn't go on: the tree is not usable as it is.
 pub const EXIT_FAILED: u8 = 1;
@@ -95,6 +95,7 @@ pub enum Code {
 
 impl Code {
     pub const fn name(self) -> &'static str {
+        // autoreviewed: original kept
         match self {
             Self::SetDamaged => "set_damaged",
             Self::AfterDamage => "after_damage",

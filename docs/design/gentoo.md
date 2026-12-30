@@ -715,7 +715,7 @@ the user says so.
 - **genkernel, ugrd, UKIs** (`uki_generator`), **shim**, and installkernel
   layouts other than `grub`/`compat` (systemd-boot's `bls` among them):
   refused by `load` with a message naming them. Since gentoo-finish.md
-  (code only, "Status"): ugrd (GF7), the `bls` layout (GF5) and the `uki`
+  (tried on its guests, "Status"): ugrd (GF7), the `bls` layout (GF5) and the `uki`
   layout with the prebuilt `generic-uki` (GF8) are planned; genkernel,
   shim, dracut- and ukify-made UKIs and the other layouts stay refused,
   and Secure Boot with the owner's own keys is refused too (GF1(c)).

@@ -27,7 +27,8 @@
 //!
 //! ugrd's validation passes in a rescue chroot, with the rescue kernel's
 //! /proc/crypto and /proc/cmdline: the `gentoo-ugrd` guest's HoltTest1 has
-//! shown it (gentoo-finish.md, GF7).  The plan's note still says "untested".
+//! shown it (gentoo-finish.md, GF7).  The plan's note says so, and that no
+//! real machine has shown it yet.
 
 use super::commands::{Builder, Cmd, restorable_key_file};
 use crate::json::Value;
@@ -179,7 +180,7 @@ impl Builder<'_> {
             );
         }
         if with_image {
-            self.notes.push("Gentoo: ugrd remakes the initramfs in the rescue system's chroot, host-only and validated against the restored mounts; untested on a booted restore until the gentoo-ugrd guest's HoltTest1 passes (gentoo-finish.md GF7)".into());
+            self.notes.push("Gentoo: ugrd remakes the initramfs in the rescue system's chroot, host-only and validated against the restored mounts; tried on the gentoo-ugrd guest (LUKS2, btrfs), whose restored system booted (HoltTest1, 2026-12-26), not yet on a real machine (gentoo-finish.md GF7)".into());
         } else {
             self.problems.push("Gentoo: the initramfs generator is ugrd, but no kernel in /boot has an initramfs to remake".into());
         }
@@ -232,7 +233,7 @@ mod tests {
     const KERNELS: [&str; 3] = ["boot", "kernels", "installed"];
     const CONTAINERS: [&str; 4] = ["boot", "initramfs", "ugrd", "cryptsetup"];
 
-    const UNTESTED: &str = "Gentoo: ugrd remakes the initramfs in the rescue system's chroot, host-only and validated against the restored mounts; untested on a booted restore until the gentoo-ugrd guest's HoltTest1 passes (gentoo-finish.md GF7)";
+    const TRIED: &str = "Gentoo: ugrd remakes the initramfs in the rescue system's chroot, host-only and validated against the restored mounts; tried on the gentoo-ugrd guest (LUKS2, btrfs), whose restored system booted (HoltTest1, 2026-12-26), not yet on a real machine (gentoo-finish.md GF7)";
 
     /// Gentoo's part of the plan for `UGRD` with the values at these paths
     /// set: its problems, its notes, and the initramfs step's commands.
@@ -281,7 +282,7 @@ mod tests {
         // autorewritten
         assert_eq!(
             plan(&[], &[]),
-            (vec![], texts(&[UNTESTED]), vec![remade("6.1")])
+            (vec![], texts(&[TRIED]), vec![remade("6.1")])
         );
         let installed = r#"[
             {"version": "6.4", "dir": null, "initrd_bytes": 0, "modules_installed": true},
@@ -296,12 +297,12 @@ mod tests {
         let stays = ["6.0", "5.9"].map(|v| {
             format!("Gentoo: kernel {v} has no /lib/modules/{v}, so ugrd can't remake its initramfs; the restored one stays")
         });
-        let notes = texts(&[&stays[0], &stays[1], UNTESTED]);
+        let notes = texts(&[&stays[0], &stays[1], TRIED]);
         let got = plan(&[(&KERNELS, installed)], &[]);
         assert_eq!(got, (vec![], notes, vec![remade("6.4"), remade("5.8")]));
         // An image, though none to remake.
         let one = r#"[{"version": "6.0", "initrd_bytes": 9}]"#;
-        let notes = texts(&[&stays[0], UNTESTED]);
+        let notes = texts(&[&stays[0], TRIED]);
         assert_eq!(plan(&[(&KERNELS, one)], &[]), (vec![], notes, vec![]));
         let problem = "Gentoo: the initramfs generator is ugrd, but no kernel in /boot has an initramfs to remake";
         for none in ["[]", r#"[{"version": "6.0"}]"#, r#"[{"initrd_bytes": 9}]"#] {
@@ -386,7 +387,7 @@ mod tests {
             header(""),
             missing("", "/k2"),
         ];
-        let notes = texts(&[&lines[0], &lines[1], UNTESTED]);
+        let notes = texts(&[&lines[0], &lines[1], TRIED]);
         assert_eq!(plan(&changes, &[]), (problems.clone(), notes, cmds.clone()));
 
         // --key-file answers for its own container's key_type alone.
@@ -400,14 +401,14 @@ mod tests {
             &keys[2],
         ];
         problems.remove(2);
-        let notes = texts(&[&given("c", gpg, "/k.gpg"), &lines[0], &lines[1], UNTESTED]);
+        let notes = texts(&[&given("c", gpg, "/k.gpg"), &lines[0], &lines[1], TRIED]);
         assert_eq!(
             plan(&changes, &args),
             (problems.clone(), notes, cmds.clone())
         );
         problems.remove(2);
         let notes = [given("c", gpg, "/k.gpg"), given("d", command, "/k")];
-        let notes = [&notes[..], &lines, &texts(&[UNTESTED])].concat();
+        let notes = [&notes[..], &lines, &texts(&[TRIED])].concat();
         let args = [&args[..], &["--key-file", "d=/root/k"]].concat();
         assert_eq!(plan(&changes, &args), (problems, notes, cmds));
     }

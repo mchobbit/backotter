@@ -319,24 +319,24 @@ has which pass; Bazzite's are `kinoite44` and `kinoite45`, its Kinoite base, and
 is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
 `chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
 root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,
-and `gentoo-systemd`, LVM on LUKS, in HoltTest1G (passed 2026-11-12, before
-docs/design/gentoo-finish.md's GF1 and not rerun since), and BackShot1
+and `gentoo-systemd`, LVM on LUKS, in HoltTest1G (passed 2026-11-12, and
+2026-12-26 with docs/design/gentoo-finish.md's GF1), and BackShot1
 passed on the first Thinkpad (OpenRC, LVM) and twice on the A100 (systemd
 with LVM on LUKS2, `gentoo-2.18-20261127-203852`; OpenRC on btrfs,
-`gentoo-2.18-20261201-140722`).  Since GF1-GF8 (code only, not yet run on
-the farm) `load` also puts dracut's image's mode and owner back
-(`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
+`gentoo-2.18-20261201-140722`).  Since GF1-GF8 (HoltTest1 passed on their
+guests, 2026-12-26 and 27) `load` also puts dracut's image's mode and owner
+back (`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
 installkernel's `bls` layout under systemd-boot (only this machine's
 entry token's entries; a reinstalled ESP is refused), keeps the prebuilt
 `generic-uki` of the `uki` layout as restored, remakes ugrd's images in
-the chroot (untested in a rescue chroot until `gentoo-ugrd` runs), and
+the chroot (tried on `gentoo-ugrd`, not yet on a real machine), and
 reads, checks and re-keys OpenRC's `/etc/conf.d/dmcrypt` volumes
 (`storage.dmcrypt`); it refuses on Gentoo a ZFS root, split-usr, Secure
 Boot with the owner's own keys and no shim, a missing ESP that fstab
 names, genkernel, an unknown generator, and dracut- or ukify-made UKIs,
 and notes a musl CHOST as untested.  Their guests, `gentoo-btrfs`,
 `gentoo-sdboot`, `gentoo-uki`, `gentoo-luks` and `gentoo-ugrd`, are in
-HoltTest1G but held: not built yet (docs/design/gentoo.md, "Status");
+HoltTest1G but held: built, not published (docs/design/gentoo.md, "Status");
 Solus's is `solus49` in HoltTest1Obscure, ext4 under Secure Boot with its ESP at /boot and out of fstab: `dump` refuses until the ESP is mounted (`clr-boot-manager mount-boot`), `load` keeps clr-boot-manager's shim, systemd-boot, kernels and entries from the restored ESP and makes only the NVRAM entry; Slackware's are `slackware15`, LILO in the MBR with the huge kernel and no initrd, and `slackware15-uefi`, ELILO in `EFI/Slackware` with mkinitrd's initrd on XFS, in HoltTest1Obscure (not run yet; golden plans from live dumps): `load` reruns `lilo` on a copy of lilo.conf with root= by name, or remakes the initrd and copies it to the ESP, and restores onto disks that keep the source's device names (Slackware -current too, by its VERSION_CODENAME, with geninitrd's `/boot/initrd-VERSION.img`: the Thinkpad's pinned snapshot, `bs1-slackware-current` in the corpus); AnduinOS's is `anduinos2` in HoltTest1U, Btrfs
 under Secure Boot, whose MOK-signed GRUB `load` keeps from the restored ESP;
 KDE neon's is `neon24` in HoltTest1U, ext4 under Secure Boot through shim in

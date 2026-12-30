@@ -862,9 +862,9 @@ efivarfs bound in):
      /boot, no install.conf, no dracut), dracut- and ukify-made UKIs, other
      layouts, an image at `/lib/modules/K/initrd` (but not the kept
      generic UKI's own, from the backup); at plan time also a ZFS
-     root and split-usr (a musl CHOST is a note).  All of GF1-GF8 is code
-     only so far: the guests that test it aren't built (gentoo.md,
-     "Status").  installkernel's `.old` copies come back as they were,
+     root and split-usr (a musl CHOST is a note).  HoltTest1 has passed on
+     the guests of GF1-GF8; the five new ones aren't published yet
+     (gentoo.md, "Status").  installkernel's `.old` copies come back as they were,
      with a note;
    - booster (PikaOS, docs/design/pikaos.md; `booster.yaml`'s keys under
      `boot.initramfs.booster`): `booster build --force --kernel-version K

@@ -797,27 +797,39 @@ pub(super) fn bytes(work: &Work<'_>, name: &str) -> u64 {
     lv.map_or(0, |l| l.bytes)
 }
 
+/// The one of ROWS that counts for the device NAME: that of the place it goes by, else the
+/// last.  NAMED gives a row's device and place.  One of another device can be there too,
+/// by a wrong digit in its name.
+fn row_of<'a, R>(
+    work: &Work<'_>,
+    name: &str,
+    rows: &'a Found<Vec<R>>,
+    named: impl Fn(&R) -> (&str, &str),
+) -> Option<&'a R> {
+    // autorewritten
+    let mount = work.contents.get(name)?.mount.as_deref();
+    let own = |r: &&R| work.device(named(r).0).as_deref() == Some(name);
+    let own = rows.here()?.iter().filter(own);
+    own.max_by_key(|r| Some(named(r).1) == mount)
+}
+
 /// `df`'s total, used and available of NAME, in bytes.  Not where the total is more
 /// than the device has, so that one of them is wrong.
 pub(super) fn df(work: &Work<'_>, name: &str) -> Option<(u64, u64, u64)> {
-    let mount = work.contents.get(name)?.mount.as_deref();
-    let rows = work.facts.df.here()?.iter();
-    let own = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
     // It shows a device once, wherever it is mounted.
-    let row = own.max_by_key(|r| Some(r.target.as_str()) == mount)?;
-    let b = |k: u64| k.checked_mul(1024);
-    let all = Some((b(row.total)?, b(row.used)?, b(row.available)?));
+    let row = row_of(work, name, &work.facts.df, |r| (&r.device, &r.target))?;
+    let total = row.total.checked_mul(1024)?;
+    let used = row.used.checked_mul(1024)?;
+    let available = row.available.checked_mul(1024)?;
     let device = bytes(work, name);
-    all.filter(|(total, ..)| resized(work, name) || device == 0 || *total <= device)
+    let can_be = total <= device || device == 0 || resized(work, name);
+    can_be.then_some((total, used, available))
 }
 
-/// The same of `df -i`.  One of another device can be there too, by a wrong digit in
-/// its name.
+/// The same of `df -i`.
 fn df_inodes<'a>(work: &Work<'a>, name: &str) -> Option<&'a InodeRow> {
-    let mount = work.contents.get(name)?.mount.as_deref();
-    let rows = work.facts.df_inodes.here()?.iter();
-    let own = rows.filter(|r| work.device(&r.device).as_deref() == Some(name));
-    own.max_by_key(|r| Some(r.target.as_str()) == mount)
+    let rows = &work.facts.df_inodes;
+    row_of(work, name, rows, |r| (&r.device, &r.target))
 }
 
 /// The largest blocks that `df`'s numbers leave possible on NAME.  The kernel
@@ -832,14 +844,19 @@ pub(super) fn most(work: &Work<'_>, name: &str) -> u64 {
 /// Whether `df` proves that NAME's blocks were of 1024 bytes: two of its numbers are
 /// odd.  A single one can be so by a wrong digit in a damaged log.
 fn least_is_sure(work: &Work<'_>, name: &str) -> bool {
-    let odd = |n: &u64| n / EXT_LEAST % 2 == 1;
-    df(work, name).is_some_and(|(t, u, a)| [t, u, a].iter().filter(|n| odd(n)).count() > 1)
+    df(work, name).is_some_and(|(total, used, available)| {
+        let all = [total, used, available].into_iter();
+        all.filter(|n| n / EXT_LEAST % 2 == 1).count() >= 2
+    })
 }
 
 /// Total less used, in BLOCK, where it can be true for a file system of
 /// BLOCKS.
 fn free(work: &Work<'_>, name: &str, block: u64, blocks: u64) -> Option<u64> {
-    let (total, used, _) = df(work, name).filter(|_| !resized(work, name))?;
+    if resized(work, name) {
+        return None;
+    }
+    let (total, used, _) = df(work, name)?;
     let free = total.checked_sub(used)? / block;
     (free < blocks).then_some(free)
 }
@@ -847,21 +864,22 @@ fn free(work: &Work<'_>, name: &str, block: u64, blocks: u64) -> Option<u64> {
 /// Whether the user has given NAME another size: what `df` counted there says
 /// nothing of the new one.
 pub(super) fn resized(work: &Work<'_>, name: &str) -> bool {
-    let what = if work.part(name).is_some() {
-        "sectors"
-    } else {
-        "extents"
-    };
+    let is_part = work.part(name).is_some();
+    let what = if is_part { "sectors" } else { "extents" };
     work.asked.has(&format!("{}.{what}", work.called(name)))
 }
 
 /// A device that the user has made too small for its own files.
 fn shrunk(work: &Work<'_>) -> Result<(), Refusal> {
+    // autorewritten
     for name in work.contents.keys().filter(|n| resized(work, n)) {
-        let (called, all) = (work.called(name), bytes(work, name));
-        if let Some((_, used, _)) = df(work, name).filter(|(_, used, _)| *used > all) {
+        let all = bytes(work, name);
+        if let Some((_, used, _)) = df(work, name)
+            && used > all
+        {
             let text = format!(
-                "--set gives {called} {} KiB, but {} KiB were in use there",
+                "--set gives {} {} KiB, but {} KiB were in use there",
+                work.called(name),
                 all / 1024,
                 used / 1024
             );
@@ -873,28 +891,29 @@ fn shrunk(work: &Work<'_>) -> Result<(), Refusal> {
 
 /// The disks that NAME is on, and the bytes in a sector of each.
 fn disks_of(work: &Work<'_>, name: &str) -> Vec<(usize, u64)> {
-    let of = |n: &str| work.part(n).map(|(i, _)| (i, work.disks[i].sector));
-    if let Some(one) = of(name) {
+    let disk = |n: &str| work.part(n).map(|(i, _)| (i, work.disks[i].sector));
+    if let Some(one) = disk(name) {
         return vec![one];
     }
     let lv = work.volumes.lvs.iter().find(|l| l.name == name);
     let under = lv.into_iter().flat_map(|l| &l.slaves);
-    under.filter_map(|s| of(s)).collect()
+    under.filter_map(|s| disk(s)).collect()
 }
 
 /// The bytes in a sector of NAME, the biggest of the disks it is on: no block
 /// can be smaller.
 pub(super) fn sector(work: &Work<'_>, name: &str) -> u64 {
-    let all = disks_of(work, name).into_iter().map(|d| d.1);
+    let all = disks_of(work, name).into_iter().map(|(_, bytes)| bytes);
     all.max().unwrap_or(512)
 }
 
 /// Disks with sectors that are larger than the blocks that `df` counts there: one of
 /// the two is wrong.
 fn larger_than_blocks(work: &mut Work<'_>) {
+    // autorewritten
     let mut all: BTreeMap<(usize, u64), Vec<String>> = BTreeMap::new();
-    let names = work.contents.iter();
-    for (name, _) in names.filter(|(_, c)| c.ext() || c.kind == "xfs") {
+    let counted = work.contents.iter();
+    for (name, _) in counted.filter(|(_, c)| c.ext() || c.kind == "xfs") {
         let blocks = most(work, name);
         for disk in disks_of(work, name).into_iter().filter(|d| blocks < d.1) {
             all.entry(disk).or_default().push(work.called(name));
@@ -920,16 +939,14 @@ fn larger_than_blocks(work: &mut Work<'_>) {
 
 /// Whether V is a kernel's version: a number, a dot, a number.
 pub(super) fn is_kernel(v: &str) -> bool {
-    kernel_version(v).is_some()
-        && v.split_once('.')
-            .is_some_and(|(a, _)| a.parse::<u32>().is_ok())
+    let major = v.split_once('.').map(|(major, _)| major);
+    major.is_some_and(|m| m.parse::<u32>().is_ok()) && kernel_version(v).is_some()
 }
 
+/// The version of the oldest kernel that the system can start with.
 pub(super) fn oldest(facts: &Facts) -> Option<(u32, u32)> {
-    boot::kernels(facts)
-        .iter()
-        .filter_map(|v| kernel_version(v))
-        .min()
+    let all = boot::kernels(facts);
+    all.iter().filter_map(|v| kernel_version(v)).min()
 }
 
 /// mke2fs makes one with fewer blocks only at times.

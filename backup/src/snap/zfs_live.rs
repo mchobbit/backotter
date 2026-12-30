@@ -245,58 +245,62 @@ fn checked_name(stamp: &str, pool: &str, datasets: &[String]) -> Result<String, 
 }
 
 impl Made {
-    /// Step 3 for pool P, once `snap` made its snapshot: the views, put in
-    /// TAKEN.
+    /// Step 3 for pool P, once `snap` made its snapshot: the views, one per
+    /// entry, put in TAKEN.
     ///
     /// # Errors
     ///
     /// Why a step failed.
     pub fn views(&mut self, p: &PoolPlan, taken: &mut Taken) -> Result<(), String> {
-        let shown = format!("ZFS pool {}", p.pool);
-        let fail = |e: String| format!("{shown}: {e}");
-        let Some(i) = self
-            .pools
-            .iter()
-            .position(|m| m.pool == p.pool && !m.viewed)
-        else {
+        // autorewritten
+        let fail = |e: String| format!("ZFS pool {}: {e}", p.pool);
+        let mut unviewed = self.pools.iter_mut().filter(|m| !m.viewed);
+        let Some(made) = unviewed.find(|m| m.pool == p.pool) else {
             return Err(fail("its snapshot wasn't made".into()));
         };
-        self.pools[i].viewed = true;
-        let snap = self.pools[i].snap.clone();
-        // 3. The views: one per entry.
+        made.viewed = true;
         for d in &p.datasets {
-            let name = format!("{}@{snap}", d.dataset);
-            let at = format!("{VIEW_DIR}/{}", self.views.len());
-            make_dir_700(Path::new(&at)).map_err(fail)?;
-            self.views.push(at.clone());
-            let args = ["-n", "-t", "zfs", "-o", VIEW_OPTIONS, "--", &name, &at];
-            let o = tool::system("mount", &args, T).map_err(fail)?;
-            if !o.ok() {
-                return Err(fail(o.why(&tool::shown("mount", &args))));
-            }
-            sys::mount(None, &at, None, sys::MS_PRIVATE, None)
-                .map_err(|e| fail(format!("{at} can't be made private: {e}")))?;
-            match mount_at(&at).map_err(fail)? {
-                Some(m)
-                    if m.fstype == "zfs"
-                        && m.source == name
-                        && m.root == "/"
-                        && m.options.split(',').any(|o| o == "ro") => {}
-                m => return Err(fail(format!("{at}: the view of {name} is {m:?}"))),
-            }
-            taken.entries.insert(
-                d.path.clone(),
-                View {
-                    at,
-                    root: "/".into(),
-                    snapshot: true,
-                    unmounted: d.unmounted,
-                },
-            );
+            let name = format!("{}@{}", d.dataset, made.snap);
+            let at = mount_view(&name, &mut self.views).map_err(fail)?;
+            let view = View {
+                at,
+                root: "/".into(),
+                snapshot: true,
+                unmounted: d.unmounted,
+            };
+            taken.entries.insert(d.path.clone(), view);
         }
         Ok(())
     }
+}
 
+/// The snapshot NAME mounted in the next folder of `VIEW_DIR`, private and
+/// checked; where that is.  It is added to VIEWS, for `release`.
+fn mount_view(name: &str, views: &mut Vec<String>) -> Result<String, String> {
+    // autorewritten
+    let at = format!("{VIEW_DIR}/{}", views.len());
+    make_dir_700(Path::new(&at))?;
+    // Held before it is mounted: a mount that fails may still have mounted
+    // it, and the folder is there in any case.
+    views.push(at.clone());
+    let args = ["-n", "-t", "zfs", "-o", VIEW_OPTIONS, "--", name, &at];
+    must_run("mount", &args)?;
+    sys::mount(None, &at, None, sys::MS_PRIVATE, None)
+        .map_err(|e| format!("{at} can't be made private: {e}"))?;
+    match mount_at(&at)? {
+        Some(m)
+            if m.fstype == "zfs"
+                && m.source == name
+                && m.root == "/"
+                && m.options.split(',').any(|o| o == "ro") =>
+        {
+            Ok(at)
+        }
+        other => Err(format!("{at}: the view of {name} is {other:?}")),
+    }
+}
+
+impl Made {
     /// Everything taken away (the tree released first: nothing may hold a
     /// view); what is said.  Again: nothing.
     pub fn release(&mut self) -> Vec<String> {

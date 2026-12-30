@@ -99,75 +99,265 @@ fn split_key(line: &str, fields: usize) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
-    fn keys(k: &[&str]) -> Vec<String> {
-        k.iter().map(ToString::to_string).collect()
+    /// Holds what `records` tells of TEXT to WANT.  So that the cases can be
+    /// read, a `|` stands for a tab in TEXT, KEYS and WANT.
+    #[track_caller]
+    fn check(text: &str, keys: &[&str], fields: usize, want: &[Option<&str>]) {
+        let tabs = |s: &str| s.replace('|', "\t");
+        let text = tabs(text);
+        let keys: Vec<String> = keys.iter().map(|key| tabs(key)).collect();
+        let want: Vec<Option<String>> = want.iter().map(|rest| rest.map(tabs)).collect();
+        let want: Vec<Option<&str>> = want.iter().map(Option::as_deref).collect();
+        let got = records(&text, &keys, fields);
+        assert_eq!(got, want, "{text:?}, {keys:?}, {fields} fields");
     }
 
-    /// The usual text, every record one line: each is taken, an empty value
-    /// and a tab in a value included (the caller knows what ends a record).
+    /// What zfs prints for records with these KEYS and VALUES (`|`: a tab).
+    fn text_of(keys: &[&str], values: &[&str]) -> String {
+        let lines = keys.iter().zip(values).map(|(k, v)| format!("{k}|{v}\n"));
+        lines.collect()
+    }
+
+    #[test]
+    fn free_text_columns() {
+        // autorewritten
+        for col in [
+            "mountpoint",
+            "keylocation",
+            "org.zfsbootmenu:active",
+            "com.sun:auto-snapshot:daily",
+            ":",
+        ] {
+            assert!(free_text(col), "{col}");
+        }
+        let plain = "name type used available referenced canmount mounted encryption \
+            encryptionroot keyformat keystatus origin compression recordsize volsize \
+            volblocksize acltype xattr dnodesize normalization utf8only casesensitivity \
+            atime relatime copies";
+        for col in plain.split(' ') {
+            assert!(!free_text(col), "{col}");
+        }
+        for col in ["", "Mountpoint", "mountpoint ", "mountpoints", "keylocatio"] {
+            assert!(!free_text(col), "{col:?}");
+        }
+    }
+
+    /// The usual text, every record one line: each is taken.
     #[test]
     fn plain_records_are_taken() {
-        let k = keys(&["a\tp", "a\tq", "a/b\tp"]);
-        assert_eq!(
-            records("a\tp\tx y\tlocal\na\tq\t\tlocal\na/b\tp\tx\ty\treceived\n", &k, 2),
-            [Some("x y\tlocal"), Some("\tlocal"), Some("x\ty\treceived")]
+        // autorewritten
+        let (one, two, three) = (Some("1"), Some("2"), Some("3"));
+        check(
+            "a|p|1|local\na|q|2|local\na/b|p|3|received\n",
+            &["a|p", "a|q", "a/b|p"],
+            2,
+            &[Some("1|local"), Some("2|local"), Some("3|received")],
         );
-        assert_eq!(records("a\t1\nb c\t2\t\n", &keys(&["a", "b c"]), 1), [Some("1"), Some("2\t")]);
-        assert!(records("", &[], 2).is_empty());
-        assert_eq!(records("", &keys(&["a\tp"]), 2), [None]);
-        // A name that begins another's is its own.
-        assert_eq!(records("a\t1\na/b\t2\n", &keys(&["a", "a/b"]), 1), [Some("1"), Some("2")]);
+        // A name that begins another's, or that a value repeats, is its own.
+        let keys = ["a", "a/b", "b c"];
+        check("a|1\na/b|a\nb c|3\n", &keys, 1, &[one, Some("a"), three]);
+        // Capitals make another name.
+        check("A|1\na|2\n", &["a", "A"], 1, &[two, one]);
+        check("A|1\n", &["a"], 1, &[None]);
+        // In another order than the names: each is still its own.
+        check("c|3\na|1\nb|2\n", &["a", "b", "c"], 1, &[one, two, three]);
     }
 
-    /// A value of several lines leaves its own record open, and no other.
+    /// What follows the key's tab is given as it is, a tab in it included
+    /// (the caller knows what ends a record).
+    #[test]
+    fn the_rest_of_a_line_is_given_as_it_is() {
+        for rest in ["", "|local", "x|y|local", " x ", "\r", "ü €"] {
+            let keys = ["a", "ü", "b"];
+            check(&text_of(&keys, &[rest; 3]), &keys, 1, &[Some(rest); 3]);
+        }
+    }
+
+    /// One newline ends the text, or none does.  Another is an empty line,
+    /// which may be the last value's: this record is open.
+    #[test]
+    fn the_end_of_the_text() {
+        // autorewritten
+        let one = Some("1");
+        for (end, last) in [
+            ("", Some("2")),
+            ("\n", Some("2")),
+            ("\n\n", None),
+            ("\n\n\n", None),
+        ] {
+            check(&format!("a|1\nb|2{end}"), &["a", "b"], 1, &[one, last]);
+            check(&format!("b|2{end}"), &["b"], 1, &[last]);
+        }
+        // An empty line before the first record is nobody's.
+        check("\na|1\n", &["a"], 1, &[one]);
+    }
+
+    #[test]
+    fn no_text_or_no_keys() {
+        for text in ["", "\n", "\n\n", "a", "a\n", "|", "a|1\n"] {
+            check(text, &[], 1, &[]);
+            check(text, &["b", "c"], 1, &[None, None]);
+        }
+    }
+
+    /// A value of several lines leaves its own record open, and no other,
+    /// be it the first, one between or the last.
     #[test]
     fn a_value_of_more_lines_leaves_only_its_own_record_open() {
-        let k = keys(&["a\tp", "a\tq", "b\tp", "c\tp"]);
-        for v in ["x\ny", "x\tlocal\ny", "\n", "x\n", "\n\n", "x\ty\n\t\t\n", "x\nd\tz\t1\tlocal", "x\nb\n", "x\nb\tpp\t1"] {
-            let t = format!("a\tp\t1\tlocal\na\tq\t{v}\tlocal\nb\tp\t2\tlocal\nc\tp\t3\tlocal\n");
-            assert_eq!(records(&t, &k, 2), [Some("1\tlocal"), None, Some("2\tlocal"), Some("3\tlocal")], "{v:?}");
+        // autorewritten
+        let keys = ["a|p", "a|q", "b|p", "c|p"];
+        for value in [
+            "\n",
+            "\n\n",
+            "x\n",
+            "x\ny",
+            "x|local\ny",
+            "x|y\n||\n",
+            // Lines that nearly begin with a key.
+            "x\nb\n",
+            "x\nb|p",
+            "x\nb|pp|1",
+            "x\n b|p|1",
+            "x\nd|z|1|local",
+        ] {
+            for open in 0..keys.len() {
+                let mut values = ["1"; 4];
+                values[open] = value;
+                let mut want = [Some("1"); 4];
+                want[open] = None;
+                check(&text_of(&keys, &values), &keys, 2, &want);
+            }
         }
-        // The last record's.
-        assert_eq!(records("a\tp\t1\tlocal\na\tq\tx\ny\tlocal\n", &k[..2], 2), [Some("1\tlocal"), None]);
-        assert_eq!(records("a\tp\t1\tlocal\na\tq\tx\n\tlocal\n", &k[..2], 2), [Some("1\tlocal"), None]);
     }
 
-    /// A value with another record's line in it: that record isn't taken
-    /// from it, wherever the value's own is (before it, after it), nor is
-    /// the true one, as nothing tells them apart; nor the record before
-    /// either, whose end it is.
+    /// A value with another record's line in it (audit r2names-2): that
+    /// record isn't taken from it, nor is the true one, as nothing tells
+    /// them apart; nor the record before either, whose end it would show.
     #[test]
-    fn a_made_up_record_is_never_taken() {
-        let k = keys(&["a\tp", "b\tp", "c\tp", "d\tp"]);
-        let evil = "x\tlocal\nc\tp\tEVIL";
-        let t = format!("a\tp\t{evil}\tlocal\nb\tp\t2\tlocal\nc\tp\t3\tlocal\nd\tp\t4\tlocal\n");
-        assert_eq!(records(&t, &k, 2), [None, None, None, Some("4\tlocal")]);
-        let t = format!("a\tp\t1\tlocal\nb\tp\t2\tlocal\nc\tp\t3\tlocal\nd\tp\t{evil}\tlocal\n");
-        assert_eq!(records(&t, &k, 2), [Some("1\tlocal"), None, None, None]);
-        // The next record's, so that the value seems to end where it begins.
-        let t = "a\tp\tx\tlocal\nb\tp\tEVIL\tlocal\nb\tp\t2\tlocal\nc\tp\t3\tlocal\nd\tp\t4\tlocal\n";
-        assert_eq!(records(t, &k, 2), [None, None, Some("3\tlocal"), Some("4\tlocal")]);
-        // Its own again, as if its value were another.
-        let t = "a\tp\t1\tlocal\nb\tp\tx\tlocal\nb\tp\tEVIL\tlocal\nc\tp\t3\tlocal\nd\tp\t4\tlocal\n";
-        assert_eq!(records(t, &k, 2), [None, None, Some("3\tlocal"), Some("4\tlocal")]);
+    fn of_lines_with_the_same_key_none_is_taken() {
+        // autorewritten
+        let keys = ["a|p", "b|p", "c|p", "d|p"];
+        let (two, four) = (Some("2|local"), Some("4|local"));
+        // a's value makes up two lines of c's: with the true one, three.
+        let text = "a|p|x\nc|p|EVIL\nc|p|EVIL|local\nb|p|2|local\nc|p|3|local\nd|p|4|local\n";
+        check(text, &keys, 2, &[None, None, None, four]);
+        // The true line's twin, to the letter: still two.
+        let text = "a|p|x|local\nb|p|2|local\nb|p|2|local\nc|p|3|local\nd|p|4|local\n";
+        check(text, &keys, 2, &[None, None, Some("3|local"), four]);
+        // d's true line counts, though its value has more lines.
+        let text = "a|p|x|local\nd|p|EVIL|local\nb|p|2|local\nc|p|3|local\nd|p|4\nmore|local\n";
+        check(text, &keys, 2, &[None, two, None, None]);
+        // Two values with the same line, of a record that went.
+        let text = "a|p|x\nd|p|EVIL\nb|p|x\nd|p|EVIL\nc|p|1\n";
+        check(text, &keys, 2, &[None, None, Some("1"), None]);
+    }
+
+    /// The same wherever the value's own record is, before the one it makes
+    /// up or after it: also where the line is the next record's, so that the
+    /// value seems to end where it begins, or its own again, as if its value
+    /// were another.
+    #[test]
+    fn a_made_up_record_is_not_taken_wherever_it_is() {
+        // autorewritten
+        let keys = ["a|p", "b|p", "c|p", "d|p"];
+        for liar in 0..keys.len() {
+            for victim in 0..keys.len() {
+                for more in ["", "\ny|local", "\n"] {
+                    let value = format!("x|local\n{}|EVIL|local{more}", keys[victim]);
+                    let mut values = ["1|local"; 4];
+                    values[liar] = &value;
+                    let mut want = [Some("1|local"); 4];
+                    want[liar] = None;
+                    want[victim] = None;
+                    if victim > 0 {
+                        want[victim - 1] = None;
+                    }
+                    check(&text_of(&keys, &values), &keys, 2, &want);
+                }
+            }
+        }
+    }
+
+    /// A known limit, not a wish: b's record isn't in the text, so the line
+    /// that a's value holds for it is the only one, and is taken for it.
+    #[test]
+    fn a_made_up_record_is_taken_where_the_true_one_is_missing() {
+        let want = [Some("x"), Some("EVIL"), Some("3")];
+        check("a|x\nb|EVIL\nc|3\n", &["a", "b", "c"], 1, &want);
     }
 
     /// A record that came between the two commands leaves the one before it
     /// open, one that went only itself.
     #[test]
     fn records_that_came_or_went_leave_only_their_place_open() {
-        let k = keys(&["a", "b", "c", "d"]);
-        assert_eq!(records("a\t1\nc\t3\nd\t4\n", &k, 1), [Some("1"), None, Some("3"), Some("4")]);
-        assert_eq!(records("a\t1\nb\t2\nc\t3\n", &k, 1), [Some("1"), Some("2"), Some("3"), None]);
-        assert_eq!(records("a\t1\nb\t2\nbb\t9\nc\t3\nd\t4\n", &k, 1), [Some("1"), None, Some("3"), Some("4")]);
-        assert_eq!(records("a\t1\nb\t2\nc\t3\nd\t4\ne\t5\n", &k, 1), [Some("1"), Some("2"), Some("3"), None]);
-        // In another order than the names: each is still its own.
-        assert_eq!(records("b\t2\na\t1\n", &k[..2], 1), [Some("1"), Some("2")]);
+        // autorewritten
+        let (a, b, c) = (Some("1"), Some("2"), Some("3"));
+        for (text, want) in [
+            ("new|9\na|1\nb|2\nc|3\n", [a, b, c]),
+            ("a|1\nnew|9\nb|2\nc|3\n", [None, b, c]),
+            ("a|1\nb|2\nbb|9\nc|3\n", [a, None, c]),
+            ("a|1\nb|2\nc|3\nnew|9\n", [a, b, None]),
+            ("b|2\nc|3\n", [None, b, c]),
+            ("a|1\nc|3\n", [a, None, c]),
+            ("a|1\nb|2\n", [a, b, None]),
+            ("c|3\n", [None, None, c]),
+            ("new|9\n", [None; 3]),
+        ] {
+            check(text, &["a", "b", "c"], 1, &want);
+        }
     }
 
+    /// A key is FIELDS fields and the tab after them; 0 is as 1.
     #[test]
-    fn free_text_columns() {
-        assert!(free_text("mountpoint") && free_text("keylocation") && free_text("org.zfsbootmenu:active"));
-        assert!(!free_text("name") && !free_text("keystatus") && !free_text("origin"));
+    fn a_key_has_as_many_fields_as_asked_for() {
+        // autorewritten
+        let keys = ["a", "a|b", "a|b|c", "a|b|c|d"];
+        for (fields, want) in [
+            (0, [Some("b|c|d"), None, None, None]),
+            (1, [Some("b|c|d"), None, None, None]),
+            (2, [None, Some("c|d"), None, None]),
+            (3, [None, None, Some("d"), None]),
+            // No tab is after the fourth field, and there is no fifth.
+            (4, [None; 4]),
+            (5, [None; 4]),
+            (usize::MAX, [None; 4]),
+        ] {
+            check("a|b|c|d\n", &keys, fields, &want);
+        }
+        // A line with too few fields is no record, and ends none.
+        check("a|p|1\na|q\n", &["a|p", "a|q"], 2, &[None, None]);
+    }
+
+    /// Keys that no name makes: empty fields are fields as any other, and a
+    /// key with a newline is on no line.
+    #[test]
+    fn odd_keys() {
+        check("|1\na|2\n", &["", "a"], 1, &[Some("1"), Some("2")]);
+        check("||1\na||2\n", &["|", "a|"], 2, &[Some("1"), Some("2")]);
+        check("a\nb|1\n", &["a\nb", "b"], 1, &[None, Some("1")]);
+        check("a\r|1\n", &["a", "a\r"], 1, &[None, Some("1")]);
+    }
+
+    /// A key given more than once has its record at its last place, and is
+    /// still one key: its line counts once.
+    #[test]
+    fn a_repeated_key_is_told_at_its_last_place() {
+        let keys = ["a", "b", "a", "a", "c"];
+        let (a, b, c) = (Some("1"), Some("2"), Some("3"));
+        check("a|1\nb|2\nc|3\n", &keys, 1, &[None, b, None, a, c]);
+        check("a|1\na|1\nb|2\nc|3\n", &keys, 1, &[None, b, None, None, c]);
+    }
+
+    /// No time is measured here; but if each line were looked for in all the
+    /// others, this would run for over a minute, and that is noticed.
+    #[test]
+    fn a_long_text_is_no_trouble() {
+        let keys: Vec<String> = (0..100_000).map(|i| format!("pool/{i}")).collect();
+        let text: String = keys.iter().map(|k| [k, "\t", k, "\n"].concat()).collect();
+        let want: Vec<_> = keys.iter().map(|k| Some(k.as_str())).collect();
+        assert!(records(&text, &keys, 1) == want);
+        // (So many that a count of 8 or 16 bits would come round to 1.)
+        let same = "pool/7\tx\n".repeat(65_537);
+        assert!(records(&same, &keys, 1).iter().all(Option::is_none));
     }
 }

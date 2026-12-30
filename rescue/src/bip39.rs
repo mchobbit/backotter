@@ -1,6 +1,7 @@
-//! BIP39's English word list, for the recovery key screen's completion
-//! (rescue-screens.md, "Recovery key"): a word filled in after four
-//! letters, and a word that can't be on the list named as it is typed.
+//! BIP39's English word list, for the recovery key screen
+//! (rescue-screens.md, "Recovery key"): there a word is completed from its
+//! first four letters, and one that can't be on the list is named as it is
+//! typed.
 //!
 //! The list isn't secret and is fixed by BIP39.  holt-json.md's open
 //! question 9 (where bko-rescue gets it) is unanswered; this takes the
@@ -31,10 +32,10 @@ pub fn list() -> &'static [&'static str] {
 
 /// The words starting with `prefix` (lower case a-z).
 pub fn starting(prefix: &str) -> &'static [&'static str] {
-    let l = list();
-    let from = l.partition_point(|w| *w < prefix);
-    let to = from + l[from..].iter().take_while(|w| w.starts_with(prefix)).count();
-    &l[from..to]
+    // In alphabetical order they are neighbours, from where `prefix` itself would be.
+    let words = list();
+    let rest = &words[words.partition_point(|w| *w < prefix)..];
+    &rest[..rest.partition_point(|w| w.starts_with(prefix))]
 }
 
 /// What the letters typed so far say.

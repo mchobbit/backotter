@@ -1,6 +1,15 @@
 //! The flags that stop a step of load's boot stage on `FreeBSD` and `MidnightBSD`
 //! (chflags(1)): the restore gave the restored files and folders the source's.
 
+/// `seen PATH`: PATH as the restored system has it, without the target `$t`, and in quotes
+/// for a shell where it needs them (`quoted`).
+macro_rules! seen {
+    () => {
+        r#"quoted() { p=$1; q=; case $p in *[!A-Za-z0-9/._-]*) while case $p in *\'*) ;; *) false ;; esac; do q=$q${p%%\'*}"'\\''"; p=${p#*\'}; done; p="'$q$p'" ;; esac; printf %s "$p"; }; seen() { p=${1#"$t"}; quoted "${p:-/}"; };"#
+    };
+}
+pub(crate) use seen;
+
 /// The shell function `unheld PATH COMMAND...`: runs COMMAND with those flags of PATH
 /// off that stop it, for root too, and then gives PATH all its flags as they were,
 /// whether COMMAND failed or not (its exit status is COMMAND's).  They are the ones in
@@ -27,7 +36,11 @@
 /// would end the step in between.  A power cut leaves PATH without those flags.
 macro_rules! unheld {
     () => {
-        r#"stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; quoted() { p=$1; q=; case $p in *[!A-Za-z0-9/._-]*) while case $p in *\'*) ;; *) false ;; esac; do q=$q${p%%\'*}"'\\''"; p=${p#*\'}; done; p="'$q$p'" ;; esac; printf %s "$p"; }; seen() { p=${1#"$t"}; quoted "${p:-/}"; }; has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began, and can't be lowered while it runs. Start a rescue system that doesn't raise it. If no disk, volume or dataset of this restore is unlocked by a key file, go on there with load --only open, then --only mount, restore, boot and close. If one is, a restart loses its temporary key: run the whole load again, unless you gave load that key with --key-file" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
+        concat!(
+            "stops=0x60006; off=noschg,nouchg,nosappnd,nouappnd,nosunlnk,nouunlnk; ",
+            crate::other::flags::seen!(),
+            r#" has() { o=$(stat -L -f %Of "$1" 2>/dev/null); [ $((0$o & $2)) != 0 ]; }; stuck() { has "$1" $stops && [ "$(sysctl -n kern.securelevel 2>/dev/null || echo 0)" -gt 0 ]; }; unheld() ( p=$1; shift; held=; has "$p" $stops || { "${@}"; exit; }; was=$o; held=$(stat -L -f %Sf "$p"); chflags $off "$p" || { held=; ! stuck "$p" || echo "No flag of $(seen "$p") can be cleared: kern.securelevel was raised above 0 in this rescue system after the restore began, and can't be lowered while it runs. Start a rescue system that doesn't raise it. If no disk, volume or dataset of this restore is unlocked by a key file, go on there with load --only open, then --only mount, restore, boot and close. If one is, a restart loses its temporary key: run the whole load again, unless you gave load that key with --key-file" >&2; "${@}"; exit; }; "${@}"; r=$?; [ ! -e "$p" ] || chflags "$was" "$p" || echo "warning: $(seen "$p") had the flags $held on the source. This step cleared them for a moment, and couldn't set them again. On the restored system, run: chflags $held $(seen "$p")" >&2; exit $r );"#
+        )
     };
 }
 pub(crate) use unheld;
@@ -41,36 +54,70 @@ pub(crate) const NO_SNAP: &str = concat!(
     r#" t=$(cd -P "$3" && pwd -P) || exit 1; u=$(cd -P "$1" 2>/dev/null && pwd -P) || exit 0; { [ -d "$u"/.snap ] && [ ! -L "$u"/.snap ]; } || exit 0; case $u/ in "$t"/*) ;; *) echo "warning: ${1#"$3"} leads out of the restored system while load runs (to $u): its .snap is left as it is" >&2; exit 0 ;; esac; [ -z "$(ls -A "$u"/.snap)" ] || { echo "warning: $(seen "$u"/.snap) has something in it, so it stays as the backup has it, though the source had no .snap when its layout was dumped. If you don't need it, delete it on the restored system" >&2; exit 0; }; gone() { touch -r "$1" "$2" && { stops=0x160016; unheld "$1"/.snap rmdir "$1"/.snap; } && touch -r "$2" "$1"; }; trap '' HUP INT QUIT TERM; unheld "$u" gone "$u" "$2""#
 );
 
-/// `geli::backup_script`'s functions: in the folder `$b`, from the directory `$d`.
+/// `salt FILE`: the start of the salt of a GELI provider, or of the one that a metadata
+/// backup is of; nothing if FILE is empty, damaged or not there.  geli init makes another
+/// each time, and geli setkey keeps it.
+macro_rules! salt {
+    () => {
+        r#" salt() { x=$(geli dump "$1" 2>/dev/null | grep Salt); printf %.16s "${x##* }"; };"#
+    };
+}
+pub(crate) use salt;
+
+/// `geli::backup_script`'s functions, for the folder `$b` and load's own `$d`, in RAM.  Its
+/// doc says how they work together; `$salts` and `$news` are the new providers' salts and
+/// their backups' new names.
 ///
-/// `mark` writes the record in RAM (`$c`), and `keep` the one in the folder, of `$salt` and
-/// what `had` prints; `back` gives the folder its times and flags as `$c` has them, and ends that.
-/// `both OCTAL FILE` is OCTAL with FILE's flags too, `same OCTAL FILE` gives FILE those,
-/// and `bare FILE` takes off what stops a write.
-///
-/// `salt FILE` is the salt of a provider, or of the one that a backup is of; none if FILE is
-/// empty or damaged.  `flush FILE...` waits until FILE and the folder are on the disk, names
-/// and flags too: `sync` only starts that on UFS, whose soft updates take half a minute.
-/// `move OLD NEW` renames so that the disk always has one of the names: a rename on UFS can
-/// be there with the old one gone and the new one not yet (hard stops of a VM, 2026-12-29).
-/// `wr I FILE` writes backup I over FILE without emptying it first, for the same reason.
-///
-/// `alone I OLD OTHER...`: OLD, a link to one of OTHER (other providers' old ones) or one
-/// file with it, is a file of its own from here on (not where that one is a link to OLD).
-/// `take I OCTAL NEW TMP OLD...`: one of OLD is TMP then (which is one of this restore only
-/// where its record was read), or stays where it is NEW already; the others are deleted.
-/// `put I OCTAL NEW TMP`: that gets its name NEW, backup I unless it has that, and its flags.
-///
-/// `del OLD` deletes a backup, `left OLD` says what to do about one that is still there, and
-/// `rest I NOW OLD` that the old metadata has another name, before `del` (NOW: where the
-/// new is).
+/// Small ones: `is` (there is something, a link to nothing too), `octal` (a file's flags),
+/// `same OCTAL FILE` (gives it those), `bare FILE` (takes off those that are in the way),
+/// `was KEY` (the flags that the note has for it), `flush FILE...` (waits until they and
+/// the folder are on the disk: on UFS `sync` only starts that), `wr I FILE` (writes backup
+/// I there without emptying the file first, so that a cut leaves the old or the new one).
 ///
 /// `inside FILE`: whether FILE is no link, or one that leads to something in the target
 /// `$t`; `ours FILE` also that it is a file.  Nothing else is written, deleted or given
 /// flags: an absolute link leads into the rescue system here.  `away` and `stay` say it.
+///
+/// `look I DEV SALT NEW OLD... . TGT` decides for one provider, and changes nothing;
+/// `take`, `drop` and `put` do it for all.  `del FILE` deletes one, and says where its old
+/// metadata still is; `left FILE` says what to do about one that couldn't be deleted.
 pub(crate) const GELI_WRITE: &str = concat!(
     unheld!(),
-    r#" octal() { stat -L -f %Of "$1" 2>/dev/null; }; both() { printf %o $((0$1 | 0$(octal "$2"))); }; same() { [ -z "$1" ] || [ $(((0$1 ^ 0$(octal "$2")) & ~0x800)) = 0 ] || chflags "$1" "$2" || echo "warning: $(seen "$2") couldn't be given its flags from the source. On the restored system, run: chflags $1 $(seen "$2")" >&2; }; bare() { ! has "$1" $stops || chflags $off "$1" 2>/dev/null || unheld "$1" true; }; mark() { echo "$k $id" > "$c".new && touch -r "${a:-$b}" "$c".new && mv -f "$c".new "$c"; }; salt() { x=$(geli dump "$1" 2>/dev/null | grep Salt); printf %s "${x##* }"; }; flush() { fsync "${@}" "$b" || sync; }; move() { { ln -Pf "$1" "$2" 2>/dev/null && flush "$2" && rm -f "$1"; } || mv -f "$1" "$2"; }; keep() { h="$b"/.bko-had; rm -f "$h".new && { echo "$salt"; had; } > "$h".new && { [ -z "$k" ] || touch -r "$c" "$h".new; } && flush "$h".new && move "$h".new "$h" && flush; }; back() { has "$b" $stops || touch -r "$c" "$b" || echo "warning: $(seen "$b"): its times aren't the source's" >&2; same "$k" "$b"; flush; rm -f "$c"; }; inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; }; ours() { [ -f "$1" ] && inside "$1"; }; away() { inside "$1" || echo "warning: $(seen "$1") is a link that leads out of the restored system while load runs, or to nothing: it is left as it is. If it is a GELI metadata backup, it is an old provider's: never give it to geli restore, or the new provider would be lost. On the restored system, delete it, or write it again: geli backup PROVIDER $(seen "$1") (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)" >&2; }; stay() { echo "warning: the new GELI metadata backup of $1 couldn't be written in $(seen "$b"), as its name there is such a link. Any other backup of it there is the old provider's: never give it to geli restore" >&2; }; is() { [ -e "$1" ] || [ -L "$1" ]; }; wr() { ! is "$2" || bare "$2"; dd if="$d/$1" of="$2" conv=notrunc status=none && truncate -s "$(stat -f %z "$d/$1")" "$2"; }; rmold() { rm -f "$1" 2>"$d"/why; }; gone() ( stops=0x160016; if [ -L "$1" ]; then rmold "$1"; else unheld "$1" rmold "$1"; fi ); del() { gone "$1"; ! is "$1" || left "$1" >&2; }; rest() { if [ ! -e "$3" ]; then :; elif [ -L "$3" ]; then x=$(realpath "$3"); cmp -s "$d/$1" "$x" || echo "warning: $(seen "$3") was a link to $(seen "$x"), which still is an old provider's GELI metadata backup. Never give that to geli restore: the new provider would be lost" >&2; elif [ ! "$3" -ef "$2" ] && [ "$(stat -f %l "$3")" -gt 1 ]; then echo "warning: $(seen "$3"), an old provider's GELI metadata backup, has another name too (inode $(stat -f %i "$3"), flags $(octal "$3")), which stays, without those flags. Never give that to geli restore: the new provider would be lost" >&2; fi; }; alone() { i=$1; z=$2; shift 2; for x; do if [ "$z" -ef "$x" ] && if [ -L "$x" ]; then [ -L "$z" ] && case /$(readlink "$x") in */"${z##*/}") false ;; esac; fi; then [ -L "$z" ] && l="a link to" || l="another name of"; echo "warning: $(seen "$z") was $l another provider's GELI metadata backup, $(seen "$x"). Both would have the same metadata now, so it is written as a file of its own" >&2; del "$z"; is "$z" || wr "$i" "$z"; return; fi; done; }; take() { i=$1; w=$2; new=$3; tmp=$4; shift 4; y=; [ -n "$a" ] || rm -f "$tmp"; if is "$tmp"; then y=$tmp; else n=; for z; do [ "$z" != "$new" ] || [ -z "$(salt "$z")" ] || n=$new; done; for z in "$n" "${@}"; do [ -n "$y" ] || [ -L "$z" ] || [ ! -f "$z" ] || y=$z; done; for z in "$n" "${@}"; do [ -n "$y" ] || [ ! -f "$z" ] || y=$z; done; [ -z "$y" ] || [ "$y" = "$new" ] || { (stops=0x160016; [ -L "$y" ] || bare "$y"; move "$y" "$tmp" 2>"$d"/why) && y=$tmp || y=; }; fi; [ -n "$y" ] && [ "$y" = "$new" ] || { y=$tmp; wr "$i" "$y" || { same "$w" "$y"; return 1; }; flush "$y"; }; for z; do [ "$z" = "$y" ] || ! is "$z" || { rest "$i" "$y" "$z"; del "$z"; }; done; [ ! -L "$y" ] || [ -e "$y" ] || { rm -f "$y" && wr "$i" "$y"; }; }; put() { if is "$4"; then [ -L "$3" ] || ! is "$3" || (stops=0x160016; bare "$3"); move "$4" "$3" || return 1; fi; y=0; [ ! -L "$3" ] || [ -e "$3" ] || rm -f "$3"; cmp -s "$d/$1" "$3" || wr "$1" "$3" || y=1; ! is "$3" || same "$2" "$3"; [ ! -e "$3" ] || flush "$3"; return $y; }; left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); x="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { x="chflags $off $n && $x"; w=1; }; [ $((0$k & $stops)) = 0 ] || { x="chflags $off $(seen "$b") && $x; chflags $k $(seen "$b")"; w=1; }; [ -z "$w" ] || x="$x (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $x"; };"#
+    salt!(),
+    r#" is() { [ -e "$1" ] || [ -L "$1" ]; };"#,
+    r#" octal() { stat -L -f %Of "$1" 2>/dev/null; };"#,
+    r#" same() { [ $(((0$1 ^ 0$(octal "$2")) & ~0x800)) = 0 ] || chflags "$1" "$2" || echo "warning: $(seen "$2") couldn't be given its flags from the source. On the restored system, run: chflags $1 $(seen "$2")" >&2; };"#,
+    r#" bare() { ! has "$1" $stops || chflags $off "$1" 2>/dev/null || unheld "$1" true; };"#,
+    r#" was() { sed -n "s/^$1 //p" "$h" 2>/dev/null; };"#,
+    r#" flush() { fsync "${@}" "$b" || sync; };"#,
+    r#" wr() { ! is "$2" || bare "$2"; dd if="$d/$1" of="$2" conv=notrunc status=none && truncate -s "$(stat -f %z "$d/$1")" "$2" && flush "$2"; };"#,
+    r#" inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; };"#,
+    r#" ours() { [ -f "$1" ] && inside "$1"; };"#,
+    r#" away() { inside "$1" || echo "warning: $(seen "$1") is a link that leads out of the restored system while load runs, or to nothing: it is left as it is. If it is a GELI metadata backup, it is an old provider's: never give it to geli restore, or the new provider would be lost. On the restored system, delete it, or write it again: geli backup PROVIDER $(seen "$1") (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)" >&2; };"#,
+    r#" stay() { echo "warning: the new GELI metadata backup of $1 couldn't be written in $(seen "$b"), as its name there is such a link. Any other backup of it there is the old provider's: never give it to geli restore" >&2; };"#,
+    // `y` is the file that stays, `$d/mine` has those that go, and `w` is the flags.
+    r#" look() { i=$1; dev=$2; s=$3; new=$4; shift 4; y=; e=; late=; to=; w=$(was "$s"); had=$w; : > "$d"/mine; for n; do [ "$n" != . ] || { late=1; continue; };"#,
+    // A link by a new name that the source can't have had isn't its backup.
+    r#" f="$b/$n.eli"; ours "$f" || continue; [ -z "$late" ] || [ ! -L "$f" ] || continue; x=$(salt "$f"); u=;"#,
+    // `u`: empty, or by now another provider's; and it stays where that has this name.
+    // (By this new name without a note: the two were one file in the run before.)
+    r#" if [ "$x" != "$s" ]; then case $salts in *" $x "*) u=1 ;; esac; case $n/$x in "$new"/) had=1; e=$n; continue ;; esac; [ -z "$late" ] || { [ "$noted$u$n" != "1$new" ] || had=1; continue; }; case $u$news in 1*"/$n/"*) if [ "$n" = "$new" ] || [ ! -L "$f" ]; then [ -n "$x" ] && [ "$n" != "$new" ] || had=1; continue; fi ;; esac; fi;"#,
+    // `to`: the one that the new name, a link, leads to.
+    r#" had=1; if [ "$n" = "$new" ]; then y=$n; else printf '%s\n' "$n" >> "$d"/mine; [ -L "$f" ] || { [ -n "$y$u" ] || y=$n; [ ! "$f" -ef "$b/$new.eli" ] || to=$n; }; fi; done;"#,
+    r#" [ ! -L "$b/$new.eli" ] || y=${to:-$y};"#,
+    // From a run that was cut.
+    r#" n=.bko-$s; if [ "$y" = "$new" ]; then ! is "$b/$n.eli" || echo "$n" >> "$d"/mine; elif [ "$(salt "$b/$n.eli")" = "$s" ]; then had=1; y=$n; fi;"#,
+    r#" y=${y:-$e}; [ -n "$had" ] || return 0; [ "$y" = "$n" ] || inside "$b/$new.eli" || { stay "$dev"; return 0; }; [ -n "$s" ] || geli dump "$dev" || exit 1; geli backup "$dev" "$d/$i" || exit 1;"#,
+    // `r`: more than a write in place.  (A link by the new name goes with the old ones.)
+    r#" w=${w:-$(octal "$b/$y.eli")}; [ "$y" = "$new" ] && [ ! -s "$d"/mine ] && [ $((0$w & $stops)) = 0 ] || r=1; [ "$y" = "$new" ] || [ ! -L "$b/$new.eli" ] || echo "$new" >> "$d"/mine; cat "$d"/mine >> "$d"/old; echo "$s ${w:-0}" >> "$d"/had; printf '%s\n' "$i/${w:-0}/$new/$y/$b/$n.eli" >> "$d"/todo; };"#,
+    // (`-`: its own salt, where a power cut left the old name alone, already written.)
+    r#" take() { while IFS=/ read -r i w new y tmp; do [ "$y" = "$new" ] || { [ "$b/$y.eli" = "$tmp" ] || { ! is "$tmp" || { bare "$tmp"; rm -f "$tmp"; }; x=$(salt "$b/$y.eli"); [ "$tmp" != "$b/.bko-$x.eli" ] || x=-; case $salts in *" $x "*) ;; *) bare "$b/$y.eli"; ln -P "$b/$y.eli" "$tmp" 2>/dev/null ;; esac; }; wr "$i" "$tmp" || return 1; }; done < "$d"/todo; };"#,
+    // Links first, or a cut would leave one that leads to nothing.
+    r#" drop() { for q in -L -e; do while IFS= read -r n; do [ ! $q "$b/$n.eli" ] || del "$b/$n.eli"; done < "$d"/old; flush; done; };"#,
+    r#" put() { while IFS=/ read -r i w new y tmp; do f="$b/$new.eli"; bad=; if [ "$y" = "$new" ]; then [ -e "$f" ] || rm -f "$f"; cmp -s "$d/$i" "$f" || wr "$i" "$f" || bad=1; else ! is "$f" || del "$f"; bare "$tmp"; { ln -P "$tmp" "$f" && flush "$f" && rm -f "$tmp"; } || mv -f "$tmp" "$f" || return 1; fi; same "$w" "$f"; flush "$f"; [ -z "$bad" ] || return 1; done < "$d"/todo; };"#,
+    r#" rmold() { rm -f "$1" 2>"$d"/why; };"#,
+    r#" del() ( x=$(salt "$1"); o=; case $salts in *" $x "*) ;; *) if [ -L "$1" ]; then o="was a link to $(seen "$(realpath "$1")"), and the new one is a file of its own"; elif [ "$(stat -f %l "$1")" -gt 1 ]; then o="has another name too (inode $(stat -f %i "$1"), flags $(octal "$1")), which stays without those flags"; fi ;; esac; [ -z "$o" ] || echo "warning: $(seen "$1"), an old provider's GELI metadata backup, $o. Unless load writes that file again too, never give it to geli restore: the new provider would be lost" >&2; if [ -L "$1" ]; then rmold "$1"; else unheld "$1" rmold "$1"; fi; ! is "$1" || left "$1" >&2 );"#,
+    r#" left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); x="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { x="chflags $off $n && $x"; w=1; }; [ $((0$k & 0x60006)) = 0 ] || { x="chflags $off $(seen "$b") && $x; chflags $k $(seen "$b")"; w=1; }; [ -z "$w" ] || x="$x (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $x"; };"#,
 );
 
 #[cfg(test)]
@@ -96,7 +143,7 @@ on() { [ $((0$(of "$1") & $2)) != 0 ]; }
 no() { echo "${0##*/}: $1: Operation not permitted" >&2; exit 1; }
 "#;
     // (A write that a flag stops, the mode stops here.)
-    const FAKES: [(&str, &str); 12] = [
+    const FAKES: [(&str, &str); 13] = [
         (
             "stat",
             r#"case "$1 $2" in "-f %l") exec /usr/bin/stat -c %h "$3" ;; "-f %i") exec /usr/bin/stat -c %i "$3" ;; "-f %z") exec /usr/bin/stat -c %s "$3" ;; esac
@@ -124,11 +171,13 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
         ("dd", "eval \"$DD\"; exec /usr/bin/dd \"$@\"\n"),
         (
             "ln",
-            r#"[ $# = 3 ] && [ "$1" = -Pf ] || exit 2; [ -L "$2" ] || ! on "$2" 0x160016 || no "$2"; ! on "${3%/*}" 0x60006 || no "$3"
+            r#"[ $# = 3 ] && [ "$1" = -P ] || exit 2; [ -L "$2" ] || ! on "$2" 0x160016 || no "$2"; ! on "${3%/*}" 0x60006 || no "$3"
 [ ! -f "$3" ] || [ -L "$3" ] || { ! on "$3" 0x160016 || no "$3"; }; eval "$MV"; exec /usr/bin/ln "$@"
 "#,
         ),
         ("sysctl", "[ \"$*\" = \"-n kern.securelevel\" ] && echo \"${LEVEL:--1}\"\n"),
+        // (FreeBSD's fails where there is nothing, as GNU's does with -e.)
+        ("realpath", "PATH=/usr/bin:/bin exec realpath -e \"$1\"\n"),
         ("geli", GELI),
         ("fsync", "for f; do [ -e \"$f\" ] || exit 1; done\n"),
     ];
@@ -136,7 +185,7 @@ echo "$o" >"$f"; if on "$2" 0x20002 || { [ -f "$2" ] && on "$2" 0x60006; }; then
     /// geli's `dump`, of a device or of a file with a backup, which has a salt for each
     /// contents, and no more than an error for an empty file (the lines are indented so by
     /// 15.1's); and `backup`: the device's name, and `$KEY`, by which setkey changed it.
-    pub(crate) const GELI: &str = r#"[ "$1" != dump ] || { l=$2; [ ! -f "$2" ] || read -r l <"$2"; case $l in "") echo "geli: Cannot read metadata from file $2." >&2; exit 1 ;; /dev/*) l=${l#/dev/}; l=${l%% *} ;; *) l=${l%% *}-${l#* } ;; esac; printf 'Metadata on %s:\n     magic: GEOM::ELI\n      Salt: %s\n' "$2" "${l}0123456789abcdef"; exit; }; echo "$2$KEY" >"$3"
+    pub(crate) const GELI: &str = r#"[ "$1" != dump ] || { l=$2; case $2 in /dev/*) ;; *) l=; [ ! -f "$2" ] || read -r l <"$2" ;; esac; case $l in "") echo "geli: Cannot read metadata from file $2." >&2; exit 1 ;; /dev/*) l=${l#/dev/}; l=${l%% *} ;; *) l=${l%% *}-${l#* } ;; esac; printf 'Metadata on %s:\n     magic: GEOM::ELI\n      Salt: %s\n' "$2" "${l}0123456789abcdef"; exit; }; echo "$2$KEY" >"$3"
 "#;
 
     impl Rig {

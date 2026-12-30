@@ -244,117 +244,112 @@ pub fn remakes_swapfiles(c: &Change) -> bool {
 /// of its subvolumes is None, the new filesystem's already: a stub
 /// rewritten once, or written fresh, stays as it is.
 pub fn grub_path(v: &Value, c: &Change, path: &str, relative: bool) -> Option<String> {
+    // autorewritten
     if c.from != "btrfs" || !path.starts_with('/') {
         return None;
     }
     let fs = arr(v, &["storage", "btrfs"])
         .iter()
-        .find(|f| s(f, "uuid").as_deref() == Some(c.uuid.as_str()))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mounts: Vec<(String, String)> = arr(v, &["storage", "fstab"])
+        .find(|f| f.get_str("uuid") == Some(c.uuid.as_str()))
+        .unwrap_or(&Value::Null);
+    // Its mounts: where, and which subvolume.
+    let mounts: Vec<(&str, String)> = arr(v, &["storage", "fstab"])
         .iter()
-        .filter(|e| {
-            s(e, "resolves_to").as_deref() == Some(c.src.as_str())
-                && s(e, "type").as_deref() != Some("swap")
-        })
+        .filter(|e| e.get_str("resolves_to") == Some(c.src.as_str()))
+        .filter(|e| e.get_str("type") != Some("swap"))
         .filter_map(|e| {
-            Some((
-                s(e, "file")?,
-                mounted_subvolume(&s(e, "options").unwrap_or_default(), &fs),
-            ))
+            let options = e.get_str("options").unwrap_or_default();
+            Some((e.get_str("file")?, mounted_subvolume(options, fs)))
         })
         .collect();
-    let mut p = path.trim_matches('/').to_string();
-    if relative {
-        let def = mounted_subvolume("", &fs);
-        if !def.is_empty() {
-            p = if p.is_empty() {
-                def
-            } else {
-                format!("{def}/{p}")
-            };
-        }
-    }
-    let inside = |sv: &str| sv.is_empty() || p == sv || p.starts_with(&format!("{sv}/"));
+
+    // PATH from the top level, without its outer slashes, as a subvolume's.
+    let start = if relative {
+        mounted_subvolume("", fs)
+    } else {
+        String::new()
+    };
+    let from_top = format!("{start}/{}", path.trim_matches('/'));
+    let from_top = from_top.trim_matches('/');
+
     // Only a path inside one of its subvolumes is the old btrfs's: any
     // other (/boot/grub, /EFI/...) is the new filesystem's already (the
     // stub after the rewrite, or one grub-install wrote fresh), which a
     // mount of the top level (subvolid=5 at /mnt/top, /.btrfsroot) would
     // otherwise take to /mnt/top/boot/grub: GRUB at the grub> prompt.
-    let mut subs: Vec<String> = arr(&fs, &["subvolumes"])
+    let is_in_a_subvolume = arr(fs, &["subvolumes"])
         .iter()
-        .filter_map(|x| s(x, "path"))
-        .map(|x| {
-            x.trim_start_matches("<FS_TREE>/")
-                .trim_matches('/')
-                .to_string()
-        })
-        .collect();
-    subs.extend(mounts.iter().map(|(_, sv)| sv.clone()));
-    if !subs.iter().any(|sv| !sv.is_empty() && inside(sv)) {
+        .filter_map(listed_path)
+        .chain(mounts.iter().map(|(_, subvol)| subvol.as_str()))
+        .any(|subvol| !subvol.is_empty() && below_subvolume(from_top, subvol).is_some());
+    if !is_in_a_subvolume {
         return None;
     }
-    let (at, sv) = mounts
+
+    let (at, _, rest) = mounts
         .iter()
-        .filter(|(_, sv)| inside(sv))
-        .max_by_key(|(_, sv)| sv.len())?;
-    let rest = if sv.is_empty() {
-        p.as_str()
-    } else {
-        p[sv.len()..].trim_start_matches('/')
-    };
-    let restored = match (at.as_str(), rest) {
-        (a, "") => a.to_string(),
-        ("/", r) => format!("/{r}"),
-        (a, r) => format!("{a}/{r}"),
+        .filter_map(|(at, subvol)| Some((*at, subvol, below_subvolume(from_top, subvol)?)))
+        .max_by_key(|(_, subvol, _)| subvol.len())?;
+    let restored = match (at, rest) {
+        (_, "") => at.to_string(),
+        ("/", _) => format!("/{rest}"),
+        _ => format!("{at}/{rest}"),
     };
     // Another mount of it below that one hides it there: not restored.
-    if mounts
+    let is_hidden = mounts
         .iter()
-        .any(|(t, _)| t != at && under(t, at) && under(&restored, t))
-        || !under(&restored, &c.mount)
-    {
+        .any(|(other, _)| *other != at && under(other, at) && under(&restored, other));
+    if is_hidden || !under(&restored, &c.mount) {
         return None;
     }
-    let new = if c.mount == "/" {
+
+    let mut new = if c.mount == "/" {
         restored
     } else {
         restored[c.mount.len()..].to_string()
     };
-    let new = if new.is_empty() { "/".to_string() } else { new };
-    let new = if path.len() > 1 && path.ends_with('/') && !new.ends_with('/') {
-        format!("{new}/")
-    } else {
-        new
-    };
+    // The root itself; and a directory's slash at the end stays.
+    let ends_in_slash = path.len() > 1 && path.ends_with('/');
+    if new.is_empty() || ends_in_slash && !new.ends_with('/') {
+        new.push('/');
+    }
     (new != path).then_some(new)
 }
 
+/// PATH from SUBVOL's root, where it is in it, both from the btrfs's top
+/// level (which is SUBVOL "").
+fn below_subvolume<'a>(path: &'a str, subvol: &str) -> Option<&'a str> {
+    if subvol.is_empty() {
+        return Some(path);
+    }
+    under(path, subvol).then(|| path[subvol.len()..].trim_start_matches('/'))
+}
+
 /// The options of a reformatted filesystem's fstab entry: the generic ones
-/// kept, the rest dropped (and returned).  What follows a quote that isn't closed
-/// mount doesn't read, but others may (systemd): kept as it is, at the end, if all
-/// of it is generic.
+/// kept, the rest dropped (and returned).  What follows a quote that isn't
+/// closed mount doesn't read, but others may (systemd): kept as it is, at the
+/// end, if all of it is generic.
 pub fn generic_options(o: &str) -> (String, Vec<String>) {
-    let (all, open) = split_options(o);
-    let mut keep = Vec::new();
-    let mut drop: Vec<String> = Vec::new();
+    // autorewritten
     let is_generic =
         |x: &str| GENERIC_OPTIONS.contains(&x) || x.starts_with("x-") || x.starts_with("comment=");
-    let all = all.into_iter().map(|x| (x, is_generic(x)));
+    let (closed, open) = split_options(o);
+    let closed = closed.into_iter().map(|x| (x, is_generic(x)));
     let open = open.map(|x| (x, x.split(',').all(is_generic)));
-    for (x, is_kept) in all.chain(open).filter(|(x, _)| !x.is_empty()) {
-        let to = if is_kept { &mut keep } else { &mut drop };
-        to.push(x.to_string());
+
+    let mut kept: Vec<&str> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    for (option, is_kept) in closed.chain(open) {
+        if is_kept {
+            kept.push(option);
+        } else if !option.is_empty() {
+            dropped.push(option.to_string());
+        }
     }
-    (
-        if keep.is_empty() {
-            "defaults".to_string()
-        } else {
-            keep.join(",")
-        },
-        drop,
-    )
+    if kept.is_empty() {
+        kept.push("defaults");
+    }
+    (kept.join(","), dropped)
 }
 
 /// Whether mount finds a filesystem of type FS by an fstab entry's type TY:
@@ -365,58 +360,55 @@ pub fn finds(ty: &str, fs: &str) -> bool {
 }
 
 /// An fstab entry's type TY, its filesystem being TO now instead of FROM: TO
-/// in FROM's place, so `auto` stays as it is.
+/// in FROM's place, and only once, so `auto` stays as it is.
 pub fn fstab_type(ty: &str, from: &str, to: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    for t in ty.split(',').map(|t| if t == from { to } else { t }) {
-        if t != to || !out.contains(&to) {
-            out.push(t);
+    let mut types: Vec<&str> = Vec::new();
+    for t in ty.split(',') {
+        let t = if t == from { to } else { t };
+        if t != to || !types.contains(&to) {
+            types.push(t);
         }
     }
-    out.join(",")
+    types.join(",")
 }
 
+/// The ID of a btrfs's top level.
+const TOP_LEVEL: u64 = 5;
+
 /// A btrfs mount's subvolume path from its options (subvol=/@ -> "@"), or
-/// by subvolid= from the filesystem's list; "" for the top level.
+/// by subvolid= from the filesystem's list, else its default subvolume's;
+/// "" for the top level.
 fn mounted_subvolume(options: &str, fs: &Value) -> String {
+    // autorewritten
     // fstab's \040 decoded, as libmount does (audit records-2).
-    let opts = unescape(options);
-    if let Some(p) = last_value(&opts, "subvol=") {
-        return p.trim_matches('/').to_string();
+    let options = unescape(options);
+    if let Some(path) = last_value(&options, "subvol=") {
+        return path.trim_matches('/').to_string();
     }
-    if let Some(id) = last_value(&opts, "subvolid=").and_then(|i| i.parse::<u64>().ok()) {
-        if id == 5 {
-            return String::new();
+    let path_of = |id: u64| {
+        if id == TOP_LEVEL {
+            return Some("");
         }
-        if let Some(p) = arr(fs, &["subvolumes"])
+        arr(fs, &["subvolumes"])
             .iter()
-            .find(|x| x.get("id").and_then(Value::as_u64) == Some(id))
-            .and_then(|x| s(x, "path"))
-        {
-            return p
-                .trim_start_matches("<FS_TREE>/")
-                .trim_matches('/')
-                .to_string();
-        }
-    }
-    // No option: the default subvolume.
-    let def = fs
-        .at(&["default_subvolume", "id"])
-        .and_then(Value::as_u64)
-        .unwrap_or(5);
-    if def == 5 {
-        return String::new();
-    }
-    arr(fs, &["subvolumes"])
-        .iter()
-        .find(|x| x.get("id").and_then(Value::as_u64) == Some(def))
-        .and_then(|x| s(x, "path"))
-        .map(|p| {
-            p.trim_start_matches("<FS_TREE>/")
-                .trim_matches('/')
-                .to_string()
-        })
+            .find(|sub| sub.get_u64("id") == Some(id))
+            .and_then(listed_path)
+    };
+    let default = fs.u64_at(&["default_subvolume", "id"]);
+    last_value(&options, "subvolid=")
+        .and_then(|id| id.parse().ok())
+        .and_then(path_of)
+        // No option, or an ID that isn't listed.
+        .or_else(|| path_of(default.unwrap_or(TOP_LEVEL)))
         .unwrap_or_default()
+        .to_string()
+}
+
+/// The path of SUB, one of `storage.btrfs[].subvolumes`, from the top level
+/// (`<FS_TREE>/@home` -> "@home").
+fn listed_path(sub: &Value) -> Option<&str> {
+    let path = sub.get_str("path")?;
+    Some(path.trim_start_matches("<FS_TREE>/").trim_matches('/'))
 }
 
 /// Whether the source's boot loader reads the filesystem on SRC: GRUB, with

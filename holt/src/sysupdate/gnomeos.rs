@@ -1,21 +1,25 @@
-//! GNOME OS's part of `boot.sysupdate` (docs/design/gnome-os.md, GN2): on
-//! top of the generic transfers, versions and UKIs (`crate::sysupdate`),
-//! its A/B `/usr` slots (an erofs and its dm-verity hash, raw GPT
-//! partitions: `crate::rawpart`), which one is booted, which slot each
-//! UKI's `usrhash=` leads to, the ESP gpt-auto mounts, shim in
-//! `EFI/org.gnome.os`, the root (btrfs, LUKS2 sealed to the TPM2 where
-//! there is one: its header kept by default), and v1's refusals.
+//! GNOME OS's part of `boot.sysupdate` (docs/design/gnome-os.md, GN2), on
+//! top of the generic transfers, versions and UKIs (`crate::sysupdate`):
+//! its A/B `/usr` slots and which of them is booted, the slot each UKI
+//! boots, the root (dump keeps its LUKS2 header by default), the ESP with
+//! shim, the swap files, and what version 1 refuses to back up.
+//!
+//! A slot is two raw GPT partitions (`crate::rawpart`): usr, an erofs, and
+//! usr-verity, its dm-verity hash.  By the DPS (the Discoverable Partitions
+//! Specification) their PARTUUIDs are the root hash: the usr partition's 128
+//! bits, then the usr-verity partition's.  A UKI names it as `usrhash=` to
+//! boot the slot.
 //!
 //! What the guests showed (gnomeos51, gnomeos51-tpm; "What GN2 found"):
-//! `/usr` is `/dev/mapper/usr`, dm uuid `CRYPT-VERITY-<the hash
-//! superblock's UUID>-usr`, its slaves the booted usr and usr-verity
-//! partitions; that UUID is the same in both slots, so a slot is found by
-//! its PARTUUIDs, never by it.  Per the DPS each slot's root hash is its
-//! usr PARTUUID's 128 bits then its usr-verity PARTUUID's, which is the
-//! `usrhash=` of the UKI that boots it.  The installer's (and the initrd
-//! repart's) empty pair is `gnomeos_usr_empty` / `gnomeos_usr_v_empty`,
-//! which sysupdate matches as version "empty" and ranks below every real
-//! version; here they are empty slots, never a version.
+//! - `/usr` is `/dev/mapper/usr`, whose dm uuid is `CRYPT-VERITY-<the hash
+//!   superblock's UUID>-usr`.  That UUID is the same in both slots, so it
+//!   never tells which one is booted: the device's slaves do, which are the
+//!   booted slot's two partitions.
+//! - The installer names its empty pair `gnomeos_usr_empty` and
+//!   `gnomeos_usr_v_empty`, and so does the initrd's repart.  sysupdate takes
+//!   them for a version "empty", older than every real one; here they are an
+//!   empty slot, never a version.
+//! - The root is a btrfs, in LUKS2 sealed to the TPM2 where there is one.
 
 use super::{Input, Instance, Part, Read, UkiFile, cmdline_arg};
 use crate::json::{Obj, Value};
@@ -23,21 +27,24 @@ use crate::mounts::Mount;
 use crate::osrel::OsRelease;
 use crate::sys::Sys;
 
+/// os-release's ID.
 pub(crate) const OS_ID: &str = "org.gnome.os";
 /// The usr transfer's target pattern ([seen] 81-gnomeos-usr.transfer).
 pub(crate) const USR_PATTERN: &str = "gnomeos_usr_@v";
 /// The usr-verity transfer's ([seen] 80-gnomeos-usr-verity.transfer).
 pub(crate) const VERITY_PATTERN: &str = "gnomeos_usr_v_@v";
-/// The GPT names of an empty slot: sysupdate's own, and the installer's
-/// (and the initrd repart's, seen remaking a deleted pair) pair.
+/// The GPT names of an empty slot's partitions: sysupdate's own, then the
+/// two the installer gives (and the initrd's repart, seen remaking a deleted
+/// slot).
 pub(crate) const EMPTY_LABELS: [&str; 3] = ["_empty", "gnomeos_usr_empty", "gnomeos_usr_v_empty"];
-/// shim, signed by GNOME's key, and the systemd-boot it loads.
+/// shim, signed by GNOME's key, on the ESP.
 pub(crate) const SHIM: &str = "EFI/org.gnome.os/shimx64.efi";
+/// The systemd-boot that shim loads.
 pub(crate) const SYSTEMD_BOOT: &str = "EFI/systemd/systemd-bootx64.efi";
-/// The GPT types sysupdate gives a usr or usr-verity partition while it
-/// writes it (partial) or before it's made current (pending): derived from
-/// systemd's app IDs, not DPS types (docs/design/gnome-os.md, "What GN1
-/// found").
+/// The GPT types a usr or usr-verity partition has while sysupdate writes it
+/// (partial), and from then until it is made current (pending).  systemd
+/// derives them from its app IDs; they are no DPS types
+/// (docs/design/gnome-os.md, "What GN1 found").
 pub(crate) const PARTIAL_PENDING: [(&str, &str); 4] = [
     (
         "cbd16ce6-c684-4b88-a682-abc55864d645",
@@ -51,20 +58,23 @@ pub(crate) const PARTIAL_PENDING: [(&str, &str); 4] = [
     ("ac8558b5-455e-4869-8c5e-d8272455c06a", "usr, pending"),
 ];
 
-/// Whether LABEL is an empty slot's GPT name on the system OS.
+/// Whether LABEL is the GPT name of an empty slot's partition.  `_empty` is
+/// that on every sysupdate system, the installer's names only on GNOME OS.
 pub(crate) fn empty_label(os: Option<&OsRelease>, label: &str) -> bool {
     label == "_empty"
         || (os.and_then(|o| o.get("ID")) == Some(OS_ID) && EMPTY_LABELS.contains(&label))
 }
 
-/// A slot's root hash by the DPS: its usr PARTUUID's 32 hex digits, then its
-/// usr-verity PARTUUID's.
+/// A slot's root hash by the DPS: the 32 hex digits of its usr partition's
+/// PARTUUID, then those of its usr-verity partition's.
 pub(crate) fn roothash(usr: &str, verity: &str) -> String {
-    let h = |u: &str| u.replace('-', "").to_ascii_lowercase();
-    format!("{}{}", h(usr), h(verity))
+    format!("{usr}{verity}")
+        .replace('-', "")
+        .to_ascii_lowercase()
 }
 
-/// What dump knows beside the sysupdate input: the dump's own sections.
+/// The sections of the dump that GNOME OS's part reads, beside the rest of
+/// `Input`.
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
     pub disks: &'a [Value],
@@ -75,6 +85,7 @@ pub(crate) struct Facts<'a> {
 /// GNOME OS's part of the dump.
 pub(crate) struct GnomeOs {
     pub json: Value,
+    /// Also in `json`, where load finds them.
     pub refusals: Vec<String>,
     pub warnings: Vec<String>,
     /// The LUKS devices whose headers dump keeps by default (the root's).
@@ -84,32 +95,49 @@ pub(crate) struct GnomeOs {
 }
 
 impl GnomeOs {
-    /// Every LUKS device's header must be among HEADERS (the dump's
-    /// `storage.luks_headers`): one that isn't is refused, as on Ubuntu
-    /// Core, since load keeps the header (the TPM2 token and the recovery
-    /// key's keyslot) and can't without it.
+    /// Refuses each LUKS device that HEADERS (the dump's
+    /// `storage.luks_headers`) has no header of, as on Ubuntu Core: load puts
+    /// that very header back, for the TPM2 token and the recovery key's
+    /// keyslot in it.  DIR is where dump put the header files.
     pub(crate) fn require_headers(&mut self, sys: &Sys, headers: &[Value], dir: &str) {
-        let kept = |d: &str| {
-            headers
-                .iter()
-                .any(|h| h.get("device").and_then(Value::as_str) == Some(d))
-        };
-        let missing: Vec<String> = self.luks.iter().filter(|d| !kept(d)).cloned().collect();
-        for d in &missing {
-            self.refusals.push(format!("GNOME OS: the LUKS2 header of {d} wasn't kept (the warnings say why): load keeps it, with its TPM2 token and recovery key, and can't restore the root without it; dump again as root, with cryptsetup and room in the header directory"));
+        // autorewritten
+        let (kept, missing): (Vec<&String>, Vec<&String>) = self
+            .luks
+            .iter()
+            .partition(|luks| headers.iter().any(|h| s(h, "device") == Some(luks)));
+        for device in missing {
+            self.refusals.push(format!(
+                "GNOME OS: the LUKS2 header of {device} wasn't kept (the warnings say why): \
+                 load keeps it, with its TPM2 token and recovery key, and can't restore the \
+                 root without it; dump again as root, with cryptsetup and room in the header \
+                 directory"
+            ));
         }
-        if !self.luks.is_empty() && missing.len() < self.luks.len() {
-            sys.warn(format!("GNOME OS: the root's LUKS2 header is a file in {dir}{}: keep it with this dump, in the same directory as the layout (load looks there, or in its --luks-header-dir)", if dir == crate::luksheader::DEFAULT_DIR { " (RAM, gone at the next boot)" } else { "" }));
+        if !kept.is_empty() {
+            let in_ram = if dir == crate::luksheader::DEFAULT_DIR {
+                " (RAM, gone at the next boot)"
+            } else {
+                ""
+            };
+            sys.warn(format!(
+                "GNOME OS: the root's LUKS2 header is a file in {dir}{in_ram}: keep it with \
+                 this dump, in the same directory as the layout (load looks there, or in its \
+                 --luks-header-dir)"
+            ));
         }
-        if let Some(v) = self.json.get_mut("refusals") {
-            *v = Value::from(self.refusals.clone());
+        // The JSON was made before the headers were kept.
+        if let Some(refusals) = self.json.get_mut("refusals") {
+            *refusals = self.refusals.clone().into();
         }
     }
 }
 
-fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
-    v.get(k).and_then(Value::as_str)
-}
+/// The note on the root's backup source: what is backed up is the btrfs as it
+/// is on disk, not the tree that the running system shows.
+pub(crate) const ROOT_NOTE: &str = "GNOME OS: / is the btrfs top level as it is on disk \
+    (a non-recursive bind): /etc there is the upper of the confext overlay at /etc, its \
+    whiteouts and opaque directories included, never the merged view; /usr is the booted \
+    slot, taken raw with the other slot (docs/design/gnome-os.md, \"One tree convention\")";
 
 /// What the parts of `read` have to say.
 #[derive(Default)]
@@ -118,9 +146,10 @@ struct Told {
     warnings: Vec<String>,
 }
 
-/// The note on the root's backup source: the physical btrfs root, never
-/// the merged view.
-pub(crate) const ROOT_NOTE: &str = "GNOME OS: / is the btrfs top level as it is on disk (a non-recursive bind): /etc there is the upper of the confext overlay at /etc, its whiteouts and opaque directories included, never the merged view; /usr is the booted slot, taken raw with the other slot (docs/design/gnome-os.md, \"One tree convention\")";
+/// The string at KEY.
+fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str)
+}
 
 struct Slot<'a> {
     version: Option<String>,

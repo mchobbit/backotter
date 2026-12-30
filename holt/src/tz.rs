@@ -453,283 +453,293 @@ pub(crate) fn json(sys: &Sys, fam: Option<Family>, generated: &str) -> Value {
         .build()
 }
 
-/// Seconds since 1970 of `YYYY-MM-DDTHH:MM:SSZ`.
+/// The seconds of a day.
+const DAY: i64 = 86_400;
+
+/// Seconds since 1970 of `YYYY-MM-DDTHH:MM:SSZ`, as `report::rfc3339` writes
+/// it; not a check of it (a wrong colon, a sign or February 31 passes).
 pub(crate) fn parse_utc(s: &str) -> Option<i64> {
+    // autorewritten
     let b = s.as_bytes();
     if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
         return None;
     }
-    let n = |r: std::ops::Range<usize>| -> Option<i64> { s.get(r)?.parse().ok() };
-    let (y, mo, d) = (n(0..4)?, n(5..7)?, n(8..10)?);
-    let (h, mi, se) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
-        return None;
-    }
-    Some(days_from_civil(y, mo as u32, d as u32) * 86_400 + h * 3600 + mi * 60 + se)
+    let number = |at: std::ops::Range<usize>| s.get(at)?.parse::<i64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
+    let (month, day) = (u32::try_from(month).ok()?, u32::try_from(day).ok()?);
+    // Second 60 is a leap second.
+    let sane = (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && second <= 60;
+    sane.then(|| days_from_civil(year, month, day) * DAY + hour * 3600 + minute * 60 + second)
 }
 
-/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+/// Days since 1970-01-01 of a civil date (after Howard Hinnant's algorithm).
+/// Month 13 is the next year's January.
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let m = i64::from(m);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    // Years from March 1, so that a leap day is a year's last.
+    let (year, months) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let leap_days = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+    // From March on, every five months have 153 days.
+    let day_of_year = (153 * i64::from(months) + 2) / 5 + i64::from(d) - 1;
+    // 1970-01-01 is day 719,468 from March 1 of year 0.
+    year * 365 + leap_days + day_of_year - 719_468
 }
 
 /// The year of a day since 1970-01-01.
 fn year_of_day(z: i64) -> i64 {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let y = yoe + era * 400;
-    if mp >= 10 { y + 1 } else { y }
+    // autorewritten
+    // Counted in mean years (400 are 146,097 days), a January 1 comes up to
+    // a day early.  So the mean year of the day after Z is Z's year or, in
+    // its last days, the next one.
+    let year = 1970 + ((z + 1) * 400).div_euclid(146_097);
+    if z < days_from_civil(year, 1, 1) {
+        year - 1
+    } else {
+        year
+    }
 }
 
-fn leap(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-/// When a POSIX rule's change happens in a year.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Date {
-    /// `Jn`: day 1-365, February 29 never counted.
-    Julian(u32),
-    /// `n`: day 0-365, February 29 counted.
-    Zero(u32),
-    /// `Mm.w.d`: day d (0 Sunday) of week w (5 the last) of month m.
-    Month(u32, u32, u32),
-}
-
-/// A POSIX TZ rule (`CET-1CEST,M3.5.0,M10.5.0/3`), as a TZif file's footer
-/// holds it: bko-rescue's `time::Rule`, which reads the same text.
+/// A POSIX TZ rule (`CET-1CEST,M3.5.0,M10.5.0/3`), as a `TZif` file's footer
+/// holds it.  bko-rescue's `time::Rule` reads the same text: the two must
+/// agree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rule {
-    std: String,
-    /// Seconds east of UTC (POSIX writes west).
-    std_off: i32,
-    dst: Option<Dst>,
+    standard: Clock,
+    summer: Option<Summer>,
 }
 
+/// What the clocks show for a part of the year.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Dst {
-    name: String,
-    off: i32,
-    start: (Date, i32),
-    end: (Date, i32),
+struct Clock {
+    abbreviation: String,
+    /// Seconds east of UTC (POSIX writes west).
+    offset: i32,
 }
 
-struct P<'a> {
-    b: &'a [u8],
-    i: usize,
+/// Summer time, from one change of a year to the other: across the new year
+/// in the south, and in Ireland, whose `IST-1GMT0` has the winter here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Summer {
+    clock: Clock,
+    start: Change,
+    end: Change,
 }
 
-impl P<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.b.get(self.i).copied()
-    }
+/// A change to or from summer time: its date, and the seconds after that
+/// day's midnight, by the clock in force before the change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Change {
+    date: Date,
+    time: i32,
+}
 
-    fn name(&mut self) -> Option<String> {
-        let (start, end);
-        if self.peek() == Some(b'<') {
-            self.i += 1;
-            start = self.i;
-            while self
-                .peek()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'-')
-            {
-                self.i += 1;
-            }
-            end = self.i;
-            if self.peek() != Some(b'>') {
-                return None;
-            }
-            self.i += 1;
-        } else {
-            start = self.i;
-            while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
-                self.i += 1;
-            }
-            end = self.i;
+/// The day of the year a change happens on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Date {
+    /// `Jn`: day 1-365, February 29 never counted.
+    Julian(i64),
+    /// `n`: day 0-365, February 29 counted.
+    Zero(i64),
+    /// `Mm.w.d`: day d (0 Sunday) of week w (5 the last) of month m.
+    Month(u32, i64, i64),
+}
+
+impl Rule {
+    /// The rule S holds, white space around it aside; None when it is none
+    /// or is over 128 bytes.
+    pub(crate) fn parse(s: &str) -> Option<Rule> {
+        // autorewritten
+        let s = s.trim();
+        if s.len() > 128 {
+            return None;
         }
-        (end - start >= 3 && end - start <= 16)
-            .then(|| String::from_utf8_lossy(&self.b[start..end]).to_string())
-    }
-
-    fn num(&mut self, max: u32) -> Option<u32> {
-        let start = self.i;
-        let mut n: u32 = 0;
-        while let Some(c) = self.peek().filter(u8::is_ascii_digit) {
-            n = n.checked_mul(10)?.checked_add(u32::from(c - b'0'))?;
-            self.i += 1;
-        }
-        (self.i > start && n <= max).then_some(n)
-    }
-
-    /// `[+-]hh[:mm[:ss]]`, in seconds; hours up to `max_h`.
-    fn time(&mut self, max_h: u32) -> Option<i32> {
-        let sign = match self.peek() {
-            Some(b'-') => {
-                self.i += 1;
-                -1
-            }
-            Some(b'+') => {
-                self.i += 1;
-                1
-            }
-            _ => 1,
+        let mut text = Text(s);
+        let standard = Clock {
+            abbreviation: text.abbreviation()?,
+            offset: text.offset()?,
         };
-        let h = self.num(max_h)?;
-        let mut s = h * 3600;
+        let summer = if text.0.is_empty() {
+            None
+        } else {
+            Some(text.summer(standard.offset)?)
+        };
+        text.0.is_empty().then_some(Rule { standard, summer })
+    }
+
+    /// The offset (seconds east) and the abbreviation at time T.
+    pub(crate) fn at(&self, t: i64) -> (i32, &str) {
+        let standard = &self.standard;
+        let clock = match &self.summer {
+            Some(summer) if summer.holds(t, standard.offset) => &summer.clock,
+            _ => standard,
+        };
+        (clock.offset, &clock.abbreviation)
+    }
+}
+
+impl Summer {
+    /// Whether it is summer time at time T, STANDARD the offset outside it.
+    fn holds(&self, t: i64, standard: i32) -> bool {
+        let year = year_of_day((t + i64::from(standard)).div_euclid(DAY));
+        let start = self.start.in_year(year, standard);
+        let end = self.end.in_year(year, self.clock.offset);
+        if start < end {
+            (start..end).contains(&t)
+        } else {
+            !(end..start).contains(&t)
+        }
+    }
+}
+
+impl Change {
+    /// When it happens in YEAR, in seconds since 1970; OFFSET is that of the
+    /// clock in force before it.
+    fn in_year(&self, year: i64, offset: i32) -> i64 {
+        self.date.in_year(year) * DAY + i64::from(self.time) - i64::from(offset)
+    }
+}
+
+impl Date {
+    /// The day since 1970-01-01 it is in YEAR.
+    fn in_year(&self, year: i64) -> i64 {
+        // autorewritten
+        match *self {
+            // Day 60 is March 1, in a leap year too.
+            Date::Julian(n) if n >= 60 => days_from_civil(year, 3, 1) + n - 60,
+            Date::Julian(n) => days_from_civil(year, 1, 1) + n - 1,
+            Date::Zero(n) => days_from_civil(year, 1, 1) + n,
+            Date::Month(month, week, weekday) => {
+                let first = days_from_civil(year, month, 1);
+                // 1970-01-01 was a Thursday (4).
+                let day = first + (weekday - (first + 4)).rem_euclid(7) + (week - 1) * 7;
+                // The last week is the fourth in a month without a fifth.
+                if day < days_from_civil(year, month + 1, 1) {
+                    day
+                } else {
+                    day - 7
+                }
+            }
+        }
+    }
+}
+
+/// What is left of a rule's text.  Each method takes its piece off the
+/// front; None: there is no such piece.
+struct Text<'a>(&'a str);
+
+impl<'a> Text<'a> {
+    /// Takes C, if it is next.
+    fn eat(&mut self, c: char) -> bool {
+        self.expect(c).is_some()
+    }
+
+    fn expect(&mut self, c: char) -> Option<()> {
+        self.0 = self.0.strip_prefix(c)?;
+        Some(())
+    }
+
+    /// The characters up to the first that isn't WANTED, maybe none.
+    fn take_while(&mut self, wanted: impl Fn(char) -> bool) -> &'a str {
+        let end = self.0.find(|c| !wanted(c)).unwrap_or(self.0.len());
+        let (taken, rest) = self.0.split_at(end);
+        self.0 = rest;
+        taken
+    }
+
+    /// A number without a sign, within LIMITS.
+    fn number<T>(&mut self, limits: std::ops::RangeInclusive<T>) -> Option<T>
+    where
+        T: std::str::FromStr + PartialOrd,
+    {
+        let digits = self.take_while(|c| c.is_ascii_digit());
+        digits.parse().ok().filter(|n| limits.contains(n))
+    }
+
+    /// `CET`, or `<+0530>` where it isn't all letters.
+    fn abbreviation(&mut self) -> Option<String> {
+        let name = if self.eat('<') {
+            let name = self.take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-'));
+            self.expect('>')?;
+            name
+        } else {
+            self.take_while(|c| c.is_ascii_alphabetic())
+        };
+        (3..=16).contains(&name.len()).then(|| name.to_string())
+    }
+
+    /// `[+-]hh[:mm[:ss]]`, in seconds; hours up to `max_hours`.
+    fn time(&mut self, max_hours: i32) -> Option<i32> {
+        // autorewritten
+        let negative = self.eat('-');
+        if !negative {
+            self.eat('+');
+        }
+        let mut seconds = self.number(0..=max_hours)? * 3600;
         for unit in [60, 1] {
-            if self.peek() != Some(b':') {
+            if !self.eat(':') {
                 break;
             }
-            self.i += 1;
-            s += self.num(59)? * unit;
+            seconds += self.number(0..=59)? * unit;
         }
-        Some(sign * i32::try_from(s).ok()?)
+        Some(if negative { -seconds } else { seconds })
     }
 
-    fn date(&mut self) -> Option<(Date, i32)> {
-        let d = match self.peek()? {
-            b'J' => {
-                self.i += 1;
-                Date::Julian(self.num(365).filter(|n| *n >= 1)?)
-            }
-            b'M' => {
-                self.i += 1;
-                let m = self.num(12).filter(|n| *n >= 1)?;
-                if self.peek() != Some(b'.') {
-                    return None;
-                }
-                self.i += 1;
-                let w = self.num(5).filter(|n| *n >= 1)?;
-                if self.peek() != Some(b'.') {
-                    return None;
-                }
-                self.i += 1;
-                Date::Month(m, w, self.num(6)?)
-            }
-            _ => Date::Zero(self.num(365)?),
+    /// An offset, written west of UTC, in seconds east.
+    fn offset(&mut self) -> Option<i32> {
+        self.time(24).map(|west| -west)
+    }
+
+    /// `CEST[-2][,M3.5.0,M10.5.0/3]`, STANDARD the offset outside it.
+    fn summer(&mut self, standard: i32) -> Option<Summer> {
+        // autorewritten
+        let abbreviation = self.abbreviation()?;
+        let offset = if self.0.is_empty() || self.0.starts_with(',') {
+            standard + 3600
+        } else {
+            self.offset()?
         };
-        let at = if self.peek() == Some(b'/') {
-            self.i += 1;
+        let (start, end) = if self.0.is_empty() {
+            // No dates given: the US's, as glibc takes them.
+            let at_two = |date| Change { date, time: 7200 };
+            (at_two(Date::Month(3, 2, 0)), at_two(Date::Month(11, 1, 0)))
+        } else {
+            self.expect(',')?;
+            let start = self.change()?;
+            self.expect(',')?;
+            (start, self.change()?)
+        };
+        let clock = Clock {
+            abbreviation,
+            offset,
+        };
+        Some(Summer { clock, start, end })
+    }
+
+    /// `M10.5.0/3`: a date, and the time of the change, 2:00 if not given.
+    fn change(&mut self) -> Option<Change> {
+        // autorewritten
+        let date = if self.eat('J') {
+            Date::Julian(self.number(1..=365)?)
+        } else if self.eat('M') {
+            let month = self.number(1..=12)?;
+            self.expect('.')?;
+            let week = self.number(1..=5)?;
+            self.expect('.')?;
+            Date::Month(month, week, self.number(0..=6)?)
+        } else {
+            Date::Zero(self.number(0..=365)?)
+        };
+        let time = if self.eat('/') {
             // RFC 8536's extension: -167 to 167 hours.
             self.time(167)?
         } else {
             7200
         };
-        Some((d, at))
-    }
-}
-
-impl Rule {
-    pub(crate) fn parse(s: &str) -> Option<Rule> {
-        let s = s.trim();
-        if s.len() > 128 {
-            return None;
-        }
-        let mut p = P {
-            b: s.as_bytes(),
-            i: 0,
-        };
-        let std = p.name()?;
-        let std_off = -p.time(24)?;
-        if p.peek().is_none() {
-            return Some(Rule {
-                std,
-                std_off,
-                dst: None,
-            });
-        }
-        let name = p.name()?;
-        let off = if matches!(p.peek(), Some(b',') | None) {
-            std_off + 3600
-        } else {
-            -p.time(24)?
-        };
-        // No dates given: the US's, as glibc takes them.
-        let (start, end) = if p.peek() == Some(b',') {
-            p.i += 1;
-            let a = p.date()?;
-            if p.peek() != Some(b',') {
-                return None;
-            }
-            p.i += 1;
-            (a, p.date()?)
-        } else {
-            ((Date::Month(3, 2, 0), 7200), (Date::Month(11, 1, 0), 7200))
-        };
-        if p.peek().is_some() {
-            return None;
-        }
-        Some(Rule {
-            std,
-            std_off,
-            dst: Some(Dst {
-                name,
-                off,
-                start,
-                end,
-            }),
-        })
-    }
-
-    /// The offset (seconds east) and the abbreviation at time `t`.
-    pub(crate) fn at(&self, t: i64) -> (i32, &str) {
-        let Some(d) = &self.dst else {
-            return (self.std_off, &self.std);
-        };
-        let y = year_of_day((t + i64::from(self.std_off)).div_euclid(86_400));
-        // The changes in this year, in UTC: the start is given in standard
-        // time, the end in summer time.
-        let start = day_of(y, d.start.0) * 86_400 + i64::from(d.start.1) - i64::from(self.std_off);
-        let end = day_of(y, d.end.0) * 86_400 + i64::from(d.end.1) - i64::from(d.off);
-        let summer = if start < end {
-            t >= start && t < end
-        } else {
-            !(t >= end && t < start)
-        };
-        if summer {
-            (d.off, &d.name)
-        } else {
-            (self.std_off, &self.std)
-        }
-    }
-}
-
-/// The day since 1970 of a rule's date in year `y`.
-fn day_of(y: i64, d: Date) -> i64 {
-    let jan1 = days_from_civil(y, 1, 1);
-    match d {
-        Date::Julian(n) => {
-            let n = i64::from(n) - 1;
-            // February 29 isn't counted: from March on, a leap year's day
-            // is one later.
-            jan1 + n + i64::from(leap(y) && n >= 59)
-        }
-        Date::Zero(n) => jan1 + i64::from(n),
-        Date::Month(m, w, wd) => {
-            let first = days_from_civil(y, m, 1);
-            // 1970-01-01 was a Thursday (4).
-            let first_wd = (first + 4).rem_euclid(7);
-            let mut day = first + (i64::from(wd) - first_wd).rem_euclid(7) + (i64::from(w) - 1) * 7;
-            let next = if m == 12 {
-                days_from_civil(y + 1, 1, 1)
-            } else {
-                days_from_civil(y, m + 1, 1)
-            };
-            while day >= next {
-                day -= 7;
-            }
-            day
-        }
+        Some(Change { date, time })
     }
 }
 

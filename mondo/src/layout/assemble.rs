@@ -20,19 +20,20 @@ pub const SCHEMA: u64 = 2;
 
 /// The layout and its `mondo` block.
 pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
+    // autorewritten
     let disks: Vec<Value> = work.disks.iter().map(|d| disk(work, d)).collect();
-    let dm: Vec<Value> = work.volumes.lvs.iter().map(|l| volume(work, l)).collect();
-    let mut storage = Obj::new().set("disks", disks).set("dm_devices", dm).set(
-        "lvm",
-        Obj::new().set("volume_groups", work.volumes.groups.clone()),
-    );
-    if !work.trees.is_empty() {
-        storage.put("btrfs", btrfs::section(work));
-    }
+    let volumes: Vec<Value> = work.volumes.lvs.iter().map(|lv| volume(work, lv)).collect();
+    let groups = work.volumes.groups.clone();
     let sources = btrfs::sources(work, &boot.refs.mounts);
-    if !sources.is_empty() {
-        storage.put("backup_sources", sources);
-    }
+    let storage = Obj::new()
+        .set("disks", disks)
+        .set("dm_devices", volumes)
+        .set("lvm", Obj::new().set("volume_groups", groups))
+        .set_some("btrfs", unless_empty(btrfs::section(work)))
+        .set_some("backup_sources", unless_empty(sources))
+        .set("fstab", boot.refs.fstab)
+        .set("mounts", boot.refs.mounts)
+        .set("swaps", boot.refs.swaps);
     Obj::new()
         .set("format", format(work, answers))
         .set("schema", 1u64)
@@ -40,25 +41,29 @@ pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
         .set("host", boot.host)
         .set("os", boot.os)
         .set("firmware", boot.firmware)
-        .set(
-            "storage",
-            storage
-                .set("fstab", boot.refs.fstab)
-                .set("mounts", boot.refs.mounts)
-                .set("swaps", boot.refs.swaps),
-        )
+        .set("storage", storage)
         .set("boot", boot.section)
         .set("mondo", mondo(work, answers))
         .build()
 }
 
-/// Nothing loads a draft.  An answer waits for a yes too.
-fn format(work: &Work<'_>, answers: &Answers) -> &'static str {
-    let open = !work.marks.open.is_empty() || !answers.0.is_empty();
-    if open { DRAFT } else { READY }
+/// LIST, for a key that is there only with something in it.
+fn unless_empty(list: Vec<Value>) -> Option<Vec<Value>> {
+    (!list.is_empty()).then_some(list)
 }
 
-/// LAYOUT with the open points that there are by now: one was about it.
+/// A draft, which nothing loads, if the user has something to accept: an open
+/// point, or an answer (`--set`).
+fn format(work: &Work<'_>, answers: &Answers) -> &'static str {
+    if work.marks.open.is_empty() && answers.0.is_empty() {
+        READY
+    } else {
+        DRAFT
+    }
+}
+
+/// Brings LAYOUT up to date with the open points of WORK: `room` finds one only
+/// by looking at the layout.
 pub(super) fn opened(layout: &mut Value, work: &Work<'_>, answers: &Answers) {
     layout.put("format", format(work, answers));
     layout.put("mondo", mondo(work, answers));

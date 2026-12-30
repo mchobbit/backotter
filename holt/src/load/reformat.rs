@@ -19,6 +19,7 @@
 
 use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::layout::{find_device, for_each_device_mut};
+use super::{abroot, deepin, easyos, gnomeos, kdelinux, nitrux, ostree, puppy, tinyhat, zimaos};
 pub use crate::fsprofiles::kernel_version;
 use crate::fsprofiles::{EXT4_BASE, XFS_PROFILES};
 use crate::json::{Obj, Value};
@@ -411,80 +412,78 @@ fn listed_path(sub: &Value) -> Option<&str> {
     Some(path.trim_start_matches("<FS_TREE>/").trim_matches('/'))
 }
 
+/// Where the source's boot loader finds the kernels, and on which device:
+/// /boot, or / with no /boot of its own (or none on a known device).
+fn kernels_mount(v: &Value) -> Option<(&'static str, &str)> {
+    let fstab = arr(v, &["storage", "fstab"]);
+    ["/boot", "/"].into_iter().find_map(|at| {
+        let entry = fstab.iter().find(|e| e.get_str("file") == Some(at))?;
+        Some((at, entry.get_str("resolves_to")?))
+    })
+}
+
 /// Whether the source's boot loader reads the filesystem on SRC: GRUB, with
 /// /boot on it (or no /boot of its own, and it holds /).
 fn loader_reads(v: &Value, src: &str) -> bool {
-    if v.at(&["boot", "loader", "name"]).and_then(Value::as_str) != Some("grub") {
-        return false;
-    }
-    let fstab = arr(v, &["storage", "fstab"]);
-    let on = |file: &str| {
-        fstab
-            .iter()
-            .find(|e| s(e, "file").as_deref() == Some(file))
-            .and_then(|e| s(e, "resolves_to"))
-    };
-    match on("/boot") {
-        Some(b) => b == src,
-        None => on("/").as_deref() == Some(src),
-    }
+    v.str_at(&["boot", "loader", "name"]) == Some("grub")
+        && kernels_mount(v).is_some_and(|(_, device)| device == src)
 }
 
-/// Whether a file NAME on an ESP is a rEFInd EFI driver for the filesystem
+/// Whether PATH, a file on an ESP, is a rEFInd EFI driver for the filesystem
 /// type TY: `TY_ARCH.efi` (or `TY.efi`) in a `drivers...` directory
 /// (`EFI/refind/drivers_x64/ext4_x64.efi`), case aside as FAT has it.
-fn refind_driver(path: &str, ty: &str) -> bool {
-    let p = path.to_ascii_lowercase();
-    let mut parts: Vec<&str> = p.split('/').collect();
-    let Some(file) = parts.pop() else {
+fn is_refind_driver(path: &str, ty: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    let Some((dir, file)) = path.rsplit_once('/') else {
         return false;
     };
-    let Some(stem) = file.strip_suffix(".efi") else {
-        return false;
-    };
-    parts.last().is_some_and(|d| d.starts_with("drivers"))
-        && (stem == ty || stem.split_once('_').is_some_and(|(t, _)| t == ty))
+    crate::boot::is_drivers_dir(dir)
+        && file.strip_suffix(".efi").is_some_and(|stem| {
+            stem == ty || stem.split_once('_').is_some_and(|(driver, _)| driver == ty)
+        })
 }
 
-/// What a dump's ESP file lists left out of rEFInd's drivers.
-#[derive(Debug, PartialEq)]
-enum Unlisted {
-    /// These `drivers*` directories (`truncated_drivers`), not listed whole.
-    Dirs(Vec<String>),
-    /// Not known: a list of `ESP_INVENTORY_CAP` files or more from a dump
-    /// older than the `truncated` flag (it walked EFI/ in name order and
-    /// stopped there, so a large theme in EFI/BOOT could hide
-    /// EFI/refind's drivers), or one flagged without the directories.
-    Unknown,
-}
-
-/// Whether the dump's ESP lists (`boot.esps[].contents`, esp_inventory's)
-/// left out any of a `drivers*` directory's files; None when every one is
-/// listed whole, as far as the dump says.
-fn refind_drivers_unlisted(v: &Value) -> Option<Unlisted> {
-    let mut dirs: Vec<String> = Vec::new();
-    let mut unknown = false;
-    for c in arr(v, &["boot", "esps"])
+/// What the dump's ESP lists (`boot.esps[].contents`, `esp_inventory`'s) may
+/// have left out of rEFInd's drivers, as (what the list does, the way out):
+/// files of the `drivers*` directories in `truncated_drivers`, not listed
+/// whole; or that isn't known, for a list of `ESP_INVENTORY_CAP` files or
+/// more from a dump older than the `truncated` flag, or for one flagged
+/// without the directories.  None when every `drivers*` directory is listed
+/// whole, as far as the dump says.
+fn refind_drivers_unlisted(v: &Value) -> Option<(String, &'static str)> {
+    // autorewritten
+    let cap = crate::boot::ESP_INVENTORY_CAP;
+    let mut cut: Vec<&str> = Vec::new();
+    for list in arr(v, &["boot", "esps"])
         .iter()
-        .filter_map(|e| e.get("contents"))
-        .filter(|c| !c.is_null())
+        .filter_map(|esp| esp.get("contents"))
     {
-        match c.get("truncated").and_then(Value::as_bool) {
-            Some(false) => {}
-            Some(true) => match c.get("truncated_drivers").and_then(Value::as_array) {
-                Some(d) => dirs.extend(d.iter().filter_map(Value::as_str).map(str::to_string)),
-                None => unknown = true,
-            },
-            None => unknown |= arr(c, &["files"]).len() >= crate::boot::ESP_INVENTORY_CAP,
-        }
+        let dirs = match list.get_bool("truncated") {
+            Some(false) => continue,
+            Some(true) => list.get_arr("truncated_drivers"),
+            // A dump older than the flag walked EFI/ in name order and stopped
+            // at the cap, so a large theme in EFI/BOOT could hide EFI/refind's
+            // drivers.
+            None if arr(list, &["files"]).len() < cap => continue,
+            None => None,
+        };
+        // Cut short, and where isn't known: whatever the other lists say.
+        let Some(dirs) = dirs else {
+            return Some((
+                format!(
+                    "stops at {cap} files, and the bko-holt that made it didn't say what it left out"
+                ),
+                "dump the source again with this bko-holt, or restore without this --reformat",
+            ));
+        };
+        cut.extend(dirs.iter().filter_map(Value::as_str));
     }
-    if unknown {
-        Some(Unlisted::Unknown)
-    } else if dirs.is_empty() {
-        None
-    } else {
-        Some(Unlisted::Dirs(dirs))
-    }
+    (!cut.is_empty()).then(|| {
+        (
+            format!("leaves out files of {}", cut.join(", ")),
+            "restore without this --reformat",
+        )
+    })
 }
 
 /// rEFInd and --reformat of the filesystem on SRC (type FROM) to TO, when
@@ -495,8 +494,9 @@ fn refind_drivers_unlisted(v: &Value) -> Option<Unlisted> {
 /// driver and no TO one, or no TO one listed and a `drivers*` directory not
 /// listed whole (or maybe not, in a dump older than the `truncated` flag),
 /// and no kernels on the ESP either way.  Ok with a note: the dump lists
-/// no ESP's files, or no FROM driver either (rEFInd reads it some other
-/// way), so whether it reads TO isn't known.
+/// no ESP's files, or the ESP has kernels of its own, or no FROM driver
+/// either (rEFInd reads it some other way), so whether it reads TO isn't
+/// known.
 fn refind_reads(
     v: &Value,
     src: &str,
@@ -504,225 +504,202 @@ fn refind_reads(
     to: &str,
     what: &str,
 ) -> Result<Option<String>, String> {
-    if v.at(&["boot", "loader", "name"]).and_then(Value::as_str) != Some("refind") {
+    // autorewritten
+    if v.str_at(&["boot", "loader", "name"]) != Some("refind") {
         return Ok(None);
     }
-    let fstab = arr(v, &["storage", "fstab"]);
-    let on = |file: &str| {
-        fstab
-            .iter()
-            .find(|e| s(e, "file").as_deref() == Some(file))
-            .and_then(|e| s(e, "resolves_to"))
-    };
-    let reads = match on("/boot") {
-        Some(b) => b == src,
-        None => on("/").as_deref() == Some(src),
-    };
-    if !reads {
+    let Some((kernels_at, _)) = kernels_mount(v).filter(|(_, device)| *device == src) else {
         return Ok(None);
-    }
-    let files: Vec<String> = arr(v, &["boot", "esps"])
+    };
+    let files: Vec<&str> = arr(v, &["boot", "esps"])
         .iter()
-        .flat_map(|e| arr(e, &["contents", "files"]))
-        .filter_map(|f| s(f, "path"))
+        .flat_map(|esp| arr(esp, &["contents", "files"]))
+        .filter_map(|f| f.get_str("path"))
         .collect();
-    let has = |ty: &str| files.iter().any(|p| refind_driver(p, ty));
-    if has(to) {
+    let has_driver = |ty: &str| files.iter().any(|f| is_refind_driver(f, ty));
+    if has_driver(to) {
         return Ok(None);
     }
     if files.is_empty() {
-        return Ok(Some(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, which comes back as it was, and the dump doesn't list the ESP's files: unless the ESP has a {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS), the restored system won't boot")));
+        return Ok(Some(format!(
+            "{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, which comes back as it was, and the dump doesn't list the ESP's files: unless the ESP has a {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS), the restored system won't boot"
+        )));
     }
     // Kernels on the ESP itself (a hook's copies, unified kernel images):
     // rEFInd may boot those, which no driver reads; said, not refused.
-    let esp_kernels = files.iter().any(|p| crate::boot::is_esp_kernel(p));
-    if has(from) && !esp_kernels {
-        return Err(format!("{what}: rEFInd reads the kernels from it with the ESP's {from} driver, and the ESP has no {to} driver{}, so it wouldn't find them", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
+    if files.iter().any(|f| crate::boot::is_esp_kernel(f)) {
+        return Ok(Some(format!(
+            "{what}: rEFInd may read the kernels from it, and the ESP has no {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS); the ESP holds kernels of its own, which rEFInd boots without one: if it boots the ones on {kernels_at} instead, the restored system won't boot"
+        )));
+    }
+    let never = if to == "xfs" {
+        " (rEFInd has none for XFS)"
+    } else {
+        ""
+    };
+    if has_driver(from) {
+        return Err(format!(
+            "{what}: rEFInd reads the kernels from it with the ESP's {from} driver, and the ESP has no {to} driver{never}, so it wouldn't find them"
+        ));
     }
     // A drivers directory the dump didn't list whole: whether it has a
     // FROM driver and no TO one isn't known, and that unknown refuses
     // (audit list A item 13).
-    if !esp_kernels {
-        if let Some(cut) = refind_drivers_unlisted(v) {
-            let (why, way) = match cut {
-                Unlisted::Dirs(d) => (
-                    format!("leaves out files of {}", d.join(", ")),
-                    "restore without this --reformat",
-                ),
-                Unlisted::Unknown => (
-                    format!("stops at {} files, and the bko-holt that made it didn't say what it left out", crate::boot::ESP_INVENTORY_CAP),
-                    "dump the source again with this bko-holt, or restore without this --reformat",
-                ),
-            };
-            return Err(format!("{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, and the dump's list of the ESP's files {why}, so whether the ESP has a driver for {from} and none for {to} isn't known{}; {way}", if to == "xfs" { " (rEFInd has none for XFS)" } else { "" }));
-        }
+    if let Some((why, way_out)) = refind_drivers_unlisted(v) {
+        return Err(format!(
+            "{what}: rEFInd reads the kernels from it through an EFI driver on the ESP, and the dump's list of the ESP's files {why}, so whether the ESP has a driver for {from} and none for {to} isn't known{never}; {way_out}"
+        ));
     }
-    if esp_kernels {
-        return Ok(Some(format!("{what}: rEFInd may read the kernels from it, and the ESP has no {to} driver (EFI/refind/drivers_*/; rEFInd has none for XFS); the ESP holds kernels of its own, which rEFInd boots without one: if it boots the ones on {} instead, the restored system won't boot", if on("/boot").is_some() { "/boot" } else { "/" })));
-    }
-    Ok(Some(format!("{what}: rEFInd reads the kernels from it, and the ESP has no {from} driver and no {to} driver (EFI/refind/drivers_*/), so how it reads them isn't known: if it is through a driver, the restored system won't boot")))
+    Ok(Some(format!(
+        "{what}: rEFInd reads the kernels from it, and the ESP has no {from} driver and no {to} driver (EFI/refind/drivers_*/), so how it reads them isn't known: if it is through a driver, the restored system won't boot"
+    )))
+}
+
+/// What finds a system's own part of a layout: Some on that system.
+type Of = fn(&Value) -> Option<&Value>;
+
+/// The systems whose own tools write their fstab and boot configuration, by
+/// what tells each, in the order they are asked; the store systems
+/// (`store::system`: NixOS, Guix) come after them.  Their boot stages aren't
+/// the one that runs `bko-holt rewrite`, and each keeps what names its
+/// filesystems elsewhere: ostree's and `ABRoot`'s own configuration, NixOS's
+/// and Guix's in the store.
+const OWN_TOOLS: [(Of, &str); 11] = [
+    (deepin::of, "deepin"),
+    (nitrux::of, "Nitrux"),
+    (ostree::of, "an ostree system"),
+    (abroot::of, "an ABRoot system"),
+    (kdelinux::of, "KDE Linux"),
+    (gnomeos::of, "GNOME OS"),
+    (steamos_id, "SteamOS"),
+    (tinyhat::of, "Tiny Hat"),
+    (puppy::of, "Puppy Linux"),
+    (zimaos::of, "ZimaOS"),
+    (easyos::of, "EasyOS"),
+];
+
+/// V's os-release ID, when it is `SteamOS`'s.
+fn steamos_id(v: &Value) -> Option<&Value> {
+    v.at(&["os", "id"])
+        .filter(|id| id.as_str() == Some(crate::steamos::OS_ID))
 }
 
 /// Why --reformat can't be done on layout V at all: one it edited already,
 /// a source that isn't Linux, or one whose own tools write its fstab and
 /// boot configuration.
 fn layout_refusal(v: &Value) -> Option<Problem> {
+    // autorewritten
     if v.get("load_reformat").is_some() {
-        return Some(refused(
-            "edited",
-            None,
-            None,
-            "this layout was edited by --reformat already; give the dump itself".into(),
-        ));
+        let text = "this layout was edited by --reformat already; give the dump itself";
+        return Some(refused("edited", None, None, text.into()));
     }
     if crate::other::Family::of_layout(v).is_some() {
-        return Some(refused(
-            "not_linux",
-            None,
-            None,
-            "--reformat is for Linux sources only".into(),
-        ));
+        let text = "--reformat is for Linux sources only";
+        return Some(refused("not_linux", None, None, text.into()));
     }
-    // Their boot stages aren't the one that runs `bko-holt rewrite`, and
-    // each keeps what names its filesystems elsewhere: ostree's and ABRoot's
-    // own configuration, NixOS's and Guix's in the store.
-    let id = v.at(&["os", "id"]).and_then(Value::as_str);
-    let other = if crate::load::deepin::of(v).is_some() {
-        Some("deepin".to_string())
-    } else if crate::load::nitrux::of(v).is_some() {
-        Some("Nitrux".to_string())
-    } else if crate::load::ostree::of(v).is_some() {
-        Some("an ostree system".to_string())
-    } else if crate::load::abroot::of(v).is_some() {
-        Some("an ABRoot system".to_string())
-    } else if crate::load::kdelinux::of(v).is_some() {
-        Some("KDE Linux".to_string())
-    } else if crate::load::gnomeos::of(v).is_some() {
-        Some("GNOME OS".to_string())
-    } else if id == Some(crate::steamos::OS_ID) {
-        Some("SteamOS".to_string())
-    } else if crate::load::tinyhat::of(v).is_some() {
-        Some("Tiny Hat".to_string())
-    } else if crate::load::puppy::of(v).is_some() {
-        Some("Puppy Linux".to_string())
-    } else if crate::load::zimaos::of(v).is_some() {
-        Some("ZimaOS".to_string())
-    } else if crate::load::easyos::of(v).is_some() {
-        Some("EasyOS".to_string())
-    } else {
-        crate::store::system(id).map(|st| st.name.to_string())
-    };
-    other.map(|o| refused("own_tools", None, None, format!("--reformat isn't built for {o}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite")))
+    let own = OWN_TOOLS.iter().find(|(of, _)| of(v).is_some());
+    let system = own.map(|(_, name)| *name).or_else(|| {
+        let store = crate::store::system(v.str_at(&["os", "id"]))?;
+        Some(store.name)
+    })?;
+    let text = format!(
+        "--reformat isn't built for {system}: its fstab and boot configuration come from its own tools, which load's boot stage doesn't rewrite"
+    );
+    Some(refused("own_tools", None, None, text))
 }
 
 /// Why / can't be made another type on layout V for what boots it (WHAT,
-/// the --reformat): a LILO or ELILO append= that gives the kernel the
-/// root's type or options (rootfstype=, Slackware's init's rootfs=,
-/// rootflags=), which load doesn't rewrite in lilo.conf or elilo.conf; or
-/// a Slackware initrd that load can't make again for the new type
-/// (docs/design/slackware.md): 15.0's mkinitrd is replayed from the
+/// the --reformat): its LILO or ELILO (`append_refusal`), or its Slackware
+/// initrd (`initrd_refusal`).
+fn root_boot_refusal(v: &Value, what: &str) -> Option<String> {
+    append_refusal(v, what).or_else(|| initrd_refusal(v, what))
+}
+
+/// A LILO or ELILO append= that gives the kernel the root's type or options
+/// (rootfstype=, Slackware's init's rootfs=, rootflags=), which load doesn't
+/// rewrite in lilo.conf or elilo.conf.
+fn append_refusal(v: &Value, what: &str) -> Option<String> {
+    // autorewritten
+    let lilo = v.at(&["boot", "lilo"]).map(|c| (c, "lilo.conf"));
+    let elilo = arr(v, &["boot", "elilo", "configs"]).iter();
+    let elilo = elilo.map(|c| (c, "elilo.conf"));
+    lilo.into_iter().chain(elilo).find_map(|(config, name)| {
+        // The global ones, then each image's.
+        let word = std::iter::once(config)
+            .chain(arr(config, &["images"]))
+            .flat_map(|x| [x.get_str("append"), x.get_str("addappend")])
+            .flatten()
+            .flat_map(str::split_whitespace)
+            .find(|word| {
+                ["rootfstype=", "rootfs=", "rootflags="]
+                    .iter()
+                    .any(|option| word.starts_with(option))
+            })?;
+        let conf = config.get_str("conf").unwrap_or(name);
+        Some(format!("{what}: {conf}'s append= gives the kernel {word}, for the old type, and bko-holt load doesn't rewrite lilo.conf or elilo.conf; take it out there and back up again"))
+    })
+}
+
+/// A Slackware initrd that load can't make again for the new type
+/// (docs/design/slackware.md).
+fn initrd_refusal(v: &Value, what: &str) -> Option<String> {
+    // autorewritten
+    let initramfs = v.at(&["boot", "initramfs"])?;
+    match initramfs.get_str("generator")? {
+        "mkinitrd" => mkinitrd_refusal(initramfs).map(|why| {
+            format!("{what}: Slackware's initrd has to be made again for the new type, and {why}")
+        }),
+        "geninitrd" => geninitrd_refusal(initramfs).map(|why| {
+            format!("{what}: geninitrd's initrd images have to be made again for the new type, and {why}")
+        }),
+        _ => None,
+    }
+}
+
+/// What `mkinitrd -F` and geninitrd's GENERATOR=mkinitrd read.
+const MKINITRD_CONF: &str = "/etc/mkinitrd.conf, whose ROOTFS and MODULE_LIST name the old type and which bko-holt load doesn't rewrite";
+
+/// Why load can't run 15.0's mkinitrd again: it is replayed from the
 /// source's /boot/initrd-tree/command_line with -f and -m for the new type
 /// (commands.rs `mkinitrd_cmd`), and /etc/mkinitrd.conf's ROOTFS and
-/// `MODULE_LIST`, which `mkinitrd -F` reads, aren't rewritten; -current's
-/// geninitrd is run as its `mkinitrd_command_generator.sh`, which probes the
-/// new filesystem itself, and not by mkinitrd.conf or an override script.
-fn root_boot_refusal(v: &Value, what: &str) -> Option<String> {
-    let mut appends: Vec<(String, String)> = Vec::new();
-    let mut take = |conf: String, x: &Value| {
-        for k in ["append", "addappend"] {
-            if let Some(a) = s(x, k) {
-                appends.push((conf.clone(), a));
-            }
+/// `MODULE_LIST`, which `mkinitrd -F` reads, aren't rewritten.
+fn mkinitrd_refusal(initramfs: &Value) -> Option<String> {
+    // autorewritten
+    let command = initramfs.str_at(&["mkinitrd", "command_line"]);
+    let mut words = command.unwrap_or_default().split_whitespace();
+    let Some(program) = words.next() else {
+        return Some(format!(
+            "there's no /boot/initrd-tree/command_line to make it by: mkinitrd -F would read {MKINITRD_CONF}"
+        ));
+    };
+    if program.rsplit('/').next() != Some("mkinitrd") {
+        return Some("/boot/initrd-tree/command_line isn't a mkinitrd command".into());
+    }
+    if words.any(|word| word == "-F") {
+        return Some(format!("its command (mkinitrd -F) reads {MKINITRD_CONF}"));
+    }
+    arr(initramfs, &["mkinitrd", "kernels"])
+        .is_empty()
+        .then(|| "no kernel has /lib/modules to make it for".into())
+}
+
+/// Why load can't run -current's geninitrd again: it is run as its
+/// `mkinitrd_command_generator.sh`, which probes the new filesystem itself,
+/// and not by mkinitrd.conf or an override script.
+fn geninitrd_refusal(initramfs: &Value) -> Option<String> {
+    // autorewritten
+    let why = match initramfs.str_at(&["geninitrd", "runs"]) {
+        Some("mkinitrd_command_generator.sh") => return None,
+        Some("mkinitrd") => format!("its GENERATOR=mkinitrd reads {MKINITRD_CONF}"),
+        Some("override") => {
+            "it runs a GENINITRD_OVERRIDE_SCRIPT, which bko-holt load doesn't run".into()
+        }
+        other => {
+            let generator = other.unwrap_or("unknown");
+            format!("its generator ({generator}) isn't one bko-holt load runs")
         }
     };
-    if let Some(l) = v.at(&["boot", "lilo"]).filter(|l| !l.is_null()) {
-        let conf = s(l, "conf").unwrap_or_else(|| "lilo.conf".into());
-        take(conf.clone(), l);
-        for i in arr(l, &["images"]) {
-            take(conf.clone(), i);
-        }
-    }
-    for c in arr(v, &["boot", "elilo", "configs"]) {
-        let conf = s(c, "conf").unwrap_or_else(|| "elilo.conf".into());
-        take(conf.clone(), c);
-        for i in arr(c, &["images"]) {
-            take(conf.clone(), i);
-        }
-    }
-    for (conf, a) in &appends {
-        if let Some(w) = a.split_whitespace().find(|w| {
-            ["rootfstype=", "rootfs=", "rootflags="]
-                .iter()
-                .any(|p| w.starts_with(p))
-        }) {
-            return Some(format!(
-                "{what}: {conf}'s append= gives the kernel {w}, for the old type, and bko-holt load doesn't rewrite lilo.conf or elilo.conf; take it out there and back up again"
-            ));
-        }
-    }
-    let conf_note = "/etc/mkinitrd.conf, whose ROOTFS and MODULE_LIST name the old type and which bko-holt load doesn't rewrite";
-    match v
-        .at(&["boot", "initramfs", "generator"])
-        .and_then(Value::as_str)
-    {
-        Some("mkinitrd") => {
-            let m = v
-                .at(&["boot", "initramfs", "mkinitrd"])
-                .cloned()
-                .unwrap_or(Value::Null);
-            let words: Vec<String> = s(&m, "command_line")
-                .map(|c| c.split_whitespace().map(str::to_string).collect())
-                .unwrap_or_default();
-            let kernels = m
-                .get("kernels")
-                .and_then(Value::as_array)
-                .is_some_and(|k| !k.is_empty());
-            if words.is_empty() {
-                return Some(format!(
-                    "{what}: Slackware's initrd has to be made again for the new type, and there's no /boot/initrd-tree/command_line to make it by: mkinitrd -F would read {conf_note}"
-                ));
-            }
-            if words.first().and_then(|p| p.rsplit('/').next()) != Some("mkinitrd") {
-                return Some(format!(
-                    "{what}: Slackware's initrd has to be made again for the new type, and /boot/initrd-tree/command_line isn't a mkinitrd command"
-                ));
-            }
-            if words.iter().any(|w| w == "-F") {
-                return Some(format!(
-                    "{what}: Slackware's initrd has to be made again for the new type, and its command (mkinitrd -F) reads {conf_note}"
-                ));
-            }
-            if !kernels {
-                return Some(format!(
-                    "{what}: Slackware's initrd has to be made again for the new type, and no kernel has /lib/modules to make it for"
-                ));
-            }
-        }
-        Some("geninitrd") => match v
-            .at(&["boot", "initramfs", "geninitrd", "runs"])
-            .and_then(Value::as_str)
-        {
-            Some("mkinitrd_command_generator.sh") => {}
-            Some("mkinitrd") => {
-                return Some(format!(
-                    "{what}: geninitrd's initrd images have to be made again for the new type, and its GENERATOR=mkinitrd reads {conf_note}"
-                ));
-            }
-            Some("override") => {
-                return Some(format!(
-                    "{what}: geninitrd's initrd images have to be made again for the new type, and it runs a GENINITRD_OVERRIDE_SCRIPT, which bko-holt load doesn't run"
-                ));
-            }
-            other => {
-                return Some(format!(
-                    "{what}: geninitrd's initrd images have to be made again for the new type, and its generator ({}) isn't one bko-holt load runs",
-                    other.unwrap_or("unknown")
-                ));
-            }
-        },
-        _ => {}
-    }
-    None
+    Some(why)
 }
 
 /// The filesystem a --reformat names, as the layout has it.

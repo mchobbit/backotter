@@ -112,24 +112,21 @@ fn is_number(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The kernel name of the whole disk FLAG's SPEC names, among DISKS.
+/// The kernel name of the whole disk FLAG's SPEC names, among DISKS.  A
+/// kernel name goes before a serial that reads the same; a path is never
+/// taken for a serial.
 ///
 /// # Errors
 ///
 /// Why SPEC names no whole disk here: a partition, a name or path no disk
-/// here has, a serial of none or of two disks.
+/// here has, a serial of none or of several disks.
 pub fn resolve(sys: &Sys, flag: &str, spec: &str, disks: &[Here<'_>]) -> Result<String, String> {
-    let names = || {
-        disks
-            .iter()
-            .map(|d| d.name)
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
+    // autorewritten
     if spec.is_empty() {
         return Err(format!("{flag} needs a disk"));
     }
-    let name = if spec.starts_with('/') {
+    let is_path = spec.starts_with('/');
+    let name = if is_path {
         crate::load::target::resolve_name(sys, spec)
     } else {
         spec.to_string()
@@ -137,50 +134,66 @@ pub fn resolve(sys: &Sys, flag: &str, spec: &str, disks: &[Here<'_>]) -> Result<
     if disks.iter().any(|d| d.name == name) {
         return Ok(name);
     }
-    let of = disks
+    let partition_of = disks
         .iter()
         .find(|d| d.parts.contains(&name.as_str()))
         .or_else(|| disks.iter().find(|d| looks_like_partition(d.name, &name)));
-    if let Some(d) = of {
+    if let Some(disk) = partition_of {
         return Err(format!(
             "{flag} {spec}: names partition {name}; give its disk, {}",
-            d.name
+            disk.name
         ));
     }
-    if !spec.starts_with('/') {
-        let mut by_serial: Vec<&str> = disks
-            .iter()
-            .filter(|d| d.serials.iter().any(|s| s == spec))
-            .map(|d| d.name)
-            .collect();
-        // An eMMC's boot partitions have its serial: the eMMC is meant.
-        let all = by_serial.clone();
-        by_serial.retain(|n| companion_of(n, disks).is_none_or(|b| !all.contains(&b)));
-        match by_serial.as_slice() {
-            [one] => return Ok((*one).to_string()),
-            [] => {}
-            many if all_namespaces(many) => {
-                return Err(format!(
-                    "{flag} {spec}: that serial is the NVMe controller's, which its namespaces {} all have; give the namespace by its kernel name, such as {flag} {}",
-                    many.join(", "),
-                    many[0]
-                ));
-            }
-            many => {
-                return Err(format!(
-                    "{flag} {spec}: {} disks have that serial ({}); give one by its kernel name or a /dev/disk/by-path link",
-                    many.len(),
-                    many.join(", ")
-                ));
-            }
-        }
+    if !is_path && let Some(disk) = disk_with_serial(flag, spec, disks)? {
+        return Ok(disk.to_string());
     }
-    let what = if spec.starts_with('/') {
+    let why = if is_path {
         "that is no whole disk here"
     } else {
         "no whole disk here has that name or serial"
     };
-    Err(format!("{flag} {spec}: {what} (disks here: {})", names()))
+    let here: Vec<&str> = disks.iter().map(|d| d.name).collect();
+    Err(format!(
+        "{flag} {spec}: {why} (disks here: {})",
+        here.join(", ")
+    ))
+}
+
+/// The one disk of DISKS that FLAG's SERIAL means; None if no disk has it.
+///
+/// # Errors
+///
+/// More than one disk has it, and how to name one of them.
+fn disk_with_serial<'a>(
+    flag: &str,
+    serial: &str,
+    disks: &[Here<'a>],
+) -> Result<Option<&'a str>, String> {
+    // autorewritten
+    let having: Vec<&str> = disks
+        .iter()
+        .filter(|d| d.serials.iter().any(|s| s == serial))
+        .map(|d| d.name)
+        .collect();
+    // An eMMC's hardware partitions have its serial: the eMMC is meant.
+    let meant: Vec<&str> = having
+        .iter()
+        .copied()
+        .filter(|name| companion_of(name, disks).is_none_or(|emmc| !having.contains(&emmc)))
+        .collect();
+    match meant.as_slice() {
+        [] => Ok(None),
+        [disk] => Ok(Some(*disk)),
+        [first, ..] if all_namespaces(&meant) => Err(format!(
+            "{flag} {serial}: that serial is the NVMe controller's, which its namespaces {} all have; give the namespace by its kernel name, such as {flag} {first}",
+            meant.join(", ")
+        )),
+        _ => Err(format!(
+            "{flag} {serial}: {} disks have that serial ({}); give one by its kernel name or a /dev/disk/by-path link",
+            meant.len(),
+            meant.join(", ")
+        )),
+    }
 }
 
 /// --only-disk's and --exclude-disk's lists, each as kernel names, in the
@@ -189,44 +202,61 @@ pub fn resolve(sys: &Sys, flag: &str, spec: &str, disks: &[Here<'_>]) -> Result<
 ///
 /// # Errors
 ///
-/// As `resolve`'s, of the first spec that names no whole disk here; or a
-/// disk named by both lists.
+/// As `resolve`'s, of the first spec that names no whole disk here
+/// (--only-disk's go first); or a disk named by both lists.
 pub fn resolve_lists(
     sys: &Sys,
     only: &[String],
     exclude: &[String],
     disks: &[Here<'_>],
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let mut out = (Vec::new(), Vec::new());
-    for (flag, given, list) in [
-        ("--only-disk", only, &mut out.0),
-        ("--exclude-disk", exclude, &mut out.1),
-    ] {
-        for spec in given {
-            let n = resolve(sys, flag, spec, disks)?;
-            if !list.contains(&n) {
-                list.push(n);
-            }
-        }
-    }
-    if let Some(n) = out.0.iter().find(|n| out.1.contains(n)) {
+    // autorewritten
+    let only = resolve_list(sys, "--only-disk", only, disks)?;
+    let exclude = resolve_list(sys, "--exclude-disk", exclude, disks)?;
+    if let Some(name) = only.iter().find(|name| exclude.contains(name)) {
         return Err(format!(
-            "{n} is named by both --only-disk and --exclude-disk; give it to one of them"
+            "{name} is named by both --only-disk and --exclude-disk; give it to one of them"
         ));
     }
-    let (only, exclude) = (out.0.clone(), out.1.clone());
-    for (list, other) in [(&mut out.0, &exclude), (&mut out.1, &only)] {
-        let named = list.clone();
-        for d in disks {
-            if companion_of(d.name, disks).is_some_and(|b| named.iter().any(|n| n == b))
-                && !other.iter().any(|n| n == d.name)
-                && !list.iter().any(|n| n == d.name)
-            {
-                list.push(d.name.to_string());
-            }
+    Ok((
+        with_companions(&only, &exclude, disks),
+        with_companions(&exclude, &only, disks),
+    ))
+}
+
+/// The kernel names of the disks FLAG's SPECS name, once each.
+fn resolve_list(
+    sys: &Sys,
+    flag: &str,
+    specs: &[String],
+    disks: &[Here<'_>],
+) -> Result<Vec<String>, String> {
+    // autorewritten
+    let mut names = Vec::new();
+    for spec in specs {
+        let name = resolve(sys, flag, spec, disks)?;
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
-    Ok(out)
+    Ok(names)
+}
+
+/// NAMED, then the hardware partitions of the eMMCs in it that neither it nor
+/// OTHER, the other flag's list, names.
+fn with_companions(named: &[String], other: &[String], disks: &[Here<'_>]) -> Vec<String> {
+    // autorewritten
+    let has = |list: &[String], name: &str| list.iter().any(|n| n == name);
+    let mut names = named.to_vec();
+    for disk in disks {
+        if companion_of(disk.name, disks).is_some_and(|emmc| has(named, emmc))
+            && !has(other, disk.name)
+            && !has(&names, disk.name)
+        {
+            names.push(disk.name.to_string());
+        }
+    }
+    names
 }
 
 /// The disks a dump keeps, of DISKS (every whole disk here a dump keeps

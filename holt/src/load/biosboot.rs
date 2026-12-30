@@ -274,58 +274,269 @@ impl Builder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::commands::{Built, build};
+    use crate::load::{Options, Stage, layout::Layout, target::Mapping};
 
-    #[test]
-    fn names_dev_whole_names_only() {
-        assert!(names_dev(
-            "grub-install --target=i386-pc /dev/vda",
-            "/dev/vda"
-        ));
-        assert!(names_dev(
-            "grub-bios-setup --directory=\"$d\" /dev/vda; x",
-            "/dev/vda"
-        ));
-        assert!(names_dev("x '/dev/vda' y", "/dev/vda"));
-        assert!(!names_dev(
-            "grub-install --target=i386-pc /dev/vda1",
-            "/dev/vda"
-        ));
-        assert!(!names_dev("/dev/nvme0n1p2", "/dev/nvme0n1"));
-        assert!(names_dev("/dev/vda1 and /dev/vda", "/dev/vda"));
+    /// A GPT disk of 4 MiB with ENTRIES in its protective MBR, boot code of
+    /// KIND, and GRUB's core and boot sector in NAME2, a BIOS boot partition.
+    fn disk(name: &str, kind: &str, entries: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "size_bytes": 4194304, "logical_sector_size": 512,
+                "boot_code": {{"kind": "{kind}", "grub_core_in": "partition", "grub_core_present": true}},
+                "partition_table": {{"type": "gpt", "protective_mbr": {{"entries": {entries}}}}},
+                "partitions": [
+                {{"name": "{name}1", "number": 1, "start_lba": 2048, "sectors": 1024, "type": "0fc63daf", "boot_code": null}},
+                {{"name": "{name}2", "number": 2, "start_lba": 4096, "sectors": 512, "type": "{BIOS_BOOT}", "boot_code": "grub2"}}]}}"#
+        )
+    }
+
+    /// TEXT with OLD, at the first place it is, replaced by NEW.
+    fn edited(text: &str, old: &str, new: &str) -> String {
+        assert!(text.contains(old), "no {old} in {text}");
+        text.replacen(old, new, 1)
+    }
+
+    /// The mapping of PAIRS, each "SOURCE:TARGET".
+    fn onto(pairs: &str) -> Mapping {
+        let pairs = pairs.split(' ').filter_map(|p| p.split_once(':'));
+        Mapping {
+            pairs: pairs.map(|(s, t)| (s.into(), t.into())).collect(),
+            ..Mapping::default()
+        }
+    }
+
+    /// The plan for an `AnduinOS` with DISKS; BOOT is the dump's `boot`.
+    fn plan(firmware: &str, boot: &str, disks: &[String], mapping: &Mapping) -> Built {
+        let disks = disks.join(",");
+        let dump = format!(
+            r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "anduinos", "version_id": "2"}},
+                "firmware": {{"mode": "{firmware}"}}, "boot": {boot}, "storage": {{"disks": [{disks}]}}}}"#
+        );
+        let layout = Layout::from_json(crate::json::parse(&dump).unwrap()).unwrap();
+        build(&layout, &Options::new("l.json"), mapping)
+    }
+
+    /// The plan for DISK alone, sda, onto a target whose name needs quoting.
+    fn plan_of(firmware: &str, disk: String) -> Built {
+        plan(firmware, "{}", &[disk], &onto("sda:vd!b"))
+    }
+
+    /// The plan's notes on boot code and MBR entries.
+    fn warnings(b: &Built) -> Vec<&str> {
+        let ours = |n: &&str| n.contains("BIOS too") || n.contains("MBR ");
+        b.notes.iter().map(String::as_str).filter(ours).collect()
+    }
+
+    /// A dump's `entries` with one MBR entry.
+    fn one_entry(number: &str, ty: &str, start: u64, sectors: u64) -> String {
+        format!(
+            r#"[{{"number": {number}, "type": "{ty}", "start_lba": {start}, "sectors": {sectors}}}]"#
+        )
+    }
+
+    /// The command that writes the MBR's entries, if the plan has one.
+    fn entries_cmd(b: &Built) -> Option<&Cmd> {
+        let writes = |c: &&Cmd| c.argv.iter().any(|a| a.contains("count=64"));
+        b.stage(Stage::Partition).iter().find(writes)
+    }
+
+    /// The slots that command says it writes; "none" without one.
+    fn slots(b: &Built) -> &str {
+        let why = entries_cmd(b).and_then(|c| c.why.as_deref());
+        why.map_or("none", |w| w.split_once(": slot ").unwrap().1)
     }
 
     #[test]
-    fn writes_bios_code_needs_both() {
-        let c = |a: &[&str]| Cmd::new(a);
-        assert!(writes_bios_code(
-            &[c(&[
-                "chroot",
-                "/t",
-                "grub-install",
-                "--target=i386-pc",
-                "/dev/vda"
-            ])],
-            "/dev/vda"
-        ));
-        assert!(!writes_bios_code(
-            &[c(&[
-                "chroot",
-                "/t",
-                "grub-install",
-                "--target=x86_64-efi",
-                "/dev/vda"
-            ])],
-            "/dev/vda"
-        ));
-        assert!(!writes_bios_code(
-            &[c(&[
-                "chroot",
-                "/t",
-                "grub-install",
-                "--target=i386-pc",
-                "/dev/vdb"
-            ])],
-            "/dev/vda"
-        ));
+    fn bios_boot_code_is_grubs_i386_pc_on_the_device() {
+        // autorewritten
+        let cmd = |line: &str| Cmd::new(&line.split(' ').collect::<Vec<_>>());
+        for (line, writes) in [
+            ("chroot /t grub-install --target=i386-pc /dev/vda", true),
+            ("chroot /t grub-install --target=x86_64-efi /dev/vda", false),
+            ("grub-bios-setup -d \"$d\" /dev/vda x /dev/vda1", true),
+            ("grub2-bios-setup '/dev/vda'", true),
+            // Longer names that start with the device's.
+            ("grub-bios-setup /dev/vda1 /dev/vda", true),
+            ("grub-bios-setup /dev/vda1 /dev/vda2", false),
+            ("grub-bios-setup /dev/vdab", false),
+            ("grub-bios-setup /dev/vda\u{e9}", false),
+        ] {
+            assert_eq!(writes_bios_code(&[cmd(line)], "/dev/vda"), writes, "{line}");
+            let script = Cmd::new(&["sh"]).input(line.into());
+            assert_eq!(writes_bios_code(&[script], "/dev/vda"), writes, "{line}");
+        }
+        let two = ["grub-efi /dev/vda", "grub --target=i386-pc /dev/vdb"].map(cmd);
+        assert!(!writes_bios_code(&two, "/dev/vda"));
+        assert!(writes_bios_code(&two, "/dev/vdb"));
+        let with_input = cmd("grub-bios-setup /dev/vda").input("1".into());
+        assert!(writes_bios_code(&[with_input], "/dev/vda"));
+    }
+
+    /// audit cmds2-3: each disk with a target, in the dump's order.
+    #[test]
+    fn a_uefi_disk_that_boots_by_bios_too_is_warned_of() {
+        // autorewritten
+        let mut disks = ["sda", "sdb", "sde", "sdd", "sdc"].map(|d| disk(d, "grub2", "[]"));
+        disks[2] = edited(&disks[2], BIOS_BOOT, "0fc63daf");
+        disks[3] = edited(&disks[3], "true", "false");
+        let to = onto("sdc:nvme0n1 sdd:vdd sde:vde sda:vdb");
+        let sda = "WARNING: sda boots by BIOS too (GRUB's core is in its BIOS boot partition, sda2), but this restore writes no BIOS boot code, so /dev/vdb boots by UEFI only; to boot it by BIOS as well, install GRUB for BIOS by hand after the restore: `grub-install --target=i386-pc /dev/vdb` in a chroot of the restored system from the rescue (with /dev, /proc and /sys bound in), or the same on the restored system once it is up, naming the disk as it does";
+        let sdc = sda.replace("sda", "sdc").replace("vdb", "nvme0n1");
+        let want = [sda.to_string(), sdc];
+        assert_eq!(warnings(&plan("uefi", "{}", &disks, &to)), want);
+        let b = plan("uefi", r#"{"grub": {"dir": "/boot/grub2"}}"#, &disks, &to);
+        assert_eq!(warnings(&b), want.map(|w| w.replace("grub-", "grub2-")));
+
+        // AnduinOS's own boot stage writes the BIOS GRUB, where the core was.
+        let signed = r#"{"loader": {"name": "grub", "firmware": "uefi", "mok": {}}}"#;
+        let disks = [disks[0].clone(), edited(&disks[4], "true", "false")];
+        let b = plan("uefi", signed, &disks, &to);
+        assert!(warnings(&b).is_empty(), "{:#?}", b.notes);
+        let boot = b.stage(Stage::Boot);
+        assert!(writes_bios_code(boot, "/dev/vdb"));
+        assert!(!writes_bios_code(boot, "/dev/nvme0n1"));
+    }
+
+    /// audit r2fields-8: each disk with a target, in the dump's order; how
+    /// to write a generic MBR goes by the table.
+    #[test]
+    fn a_generic_mbr_that_starts_a_partitions_grub_is_warned_of() {
+        // autorewritten
+        let mut disks = ["sdd", "sde", "sda", "sdb", "sdc"].map(|d| disk(d, "syslinux", "[]"));
+        disks[0] = edited(&disks[0], "syslinux", "grub2");
+        disks[1] = edited(&disks[1], "\"grub2\"", "null");
+        disks[4] = edited(&disks[4], "gpt", "dos");
+        let to = onto("sdc:nvme0n1 sda:vdb sdd:vdd sde:vde");
+        let warned = |debconf: &str| {
+            let boot = r#"{"grub": {"debconf": {"grub-pc/install_devices": "ON"}}}"#;
+            let b = plan("bios", &boot.replace("ON", debconf), &disks, &to);
+            warnings(&b).join("\n")
+        };
+        let sda = "WARNING: sda's MBR holds generic boot code (syslinux's MBR or the like), not GRUB's, which starts the GRUB installed in its partition sda2; Linux dumps don't record the MBR's code, so /dev/vdb's MBR gets none and the disk won't start by BIOS; after the restore, put boot code in /dev/vdb's MBR by hand from the rescue: a generic MBR again (`dd if=/usr/lib/syslinux/mbr/gptmbr.bin of=/dev/vdb bs=440 count=1`), or GRUB itself (`grub-install --target=i386-pc /dev/vdb` in a chroot of the restored system)";
+        let sdc = "WARNING: sdc's MBR holds generic boot code (syslinux's MBR or the like), not GRUB's, which starts the GRUB installed in its partition sdc2; Linux dumps don't record the MBR's code, so /dev/nvme0n1's MBR gets none and the disk won't start by BIOS; after the restore, put boot code in /dev/nvme0n1's MBR by hand from the rescue: a generic MBR again (`install-mbr /dev/nvme0n1`, or `dd if=/usr/lib/syslinux/mbr/mbr.bin of=/dev/nvme0n1 bs=440 count=1`), or GRUB itself (`grub-install --target=i386-pc /dev/nvme0n1` in a chroot of the restored system)";
+        assert_eq!(warned("/dev/sda, /dev/sdc"), format!("{sda}\n{sdc}"));
+
+        // A boot stage that installs GRUB to a partition of the same disk.
+        let to_vdb1 = " by BIOS (and the boot stage's grub-install to /dev/vdb1 has no --force, which GRUB needs to install to a partition, so that step can fail);";
+        let sda = edited(sda, " by BIOS;", to_vdb1);
+        assert_eq!(warned("/dev/sda, /dev/sda1"), format!("{sda}\n{sdc}"));
+        let sdc = edited(sdc, " by BIOS;", &to_vdb1.replace("vdb1", "nvme0n1p2"));
+        let to_parts = warned("/dev/sdc2, /dev/sda1, /dev/sda2");
+        assert_eq!(to_parts, format!("{sda}\n{sdc}"));
+
+        let b = plan("bios", r#"{"grub": {"dir": "/boot/grub2"}}"#, &disks, &to);
+        assert!(warnings(&b)[0].contains("(`grub2-install --target"));
+    }
+
+    /// The kinds of boot code, and edits of a disk's record: what the WARNING
+    /// says then ("" for no WARNING).
+    #[test]
+    fn only_such_disks_are_warned_of() {
+        // autorewritten
+        for (firmware, kind, old, new, says) in [
+            ("uefi", "grub2", "21686148", "0FC63DAF", ""),
+            ("uefi", "grub2", "6e6f", "6E6F", "partition, sda2)"),
+            ("uefi", "grub2", "0fc63daf", BIOS_BOOT, "partition, sda1)"),
+            ("uefi", "grub2", "boot_code", "code", ""),
+            ("uefi", "grub2", "\"partition\"", "\"mbr_gap\"", ""),
+            ("uefi", "grub2", "true", "\"true\"", ""),
+            ("uefi", "grub-legacy", "", "", ""),
+            ("uefi", "syslinux", "", "", ""),
+            ("bios", "grub2", "", "", ""),
+            ("bios", "grub-legacy", "", "", ""),
+            ("bios", "none", "", "", ""),
+            ("bios", "lilo", "kind", "sort", ""),
+            ("bios", "windows", "", "", "a Windows MBR's boot code, not"),
+            ("bios", "unknown", "", "", "unrecognised boot code, not"),
+            ("bios", "isohybrid", "", "", "isohybrid boot code, not"),
+            ("bios", "lilo", "grub2", "grub-legacy", "lilo boot code,"),
+            ("bios", "lilo", "grub2", "not grub", ""),
+            ("bios", "lilo", "partition_table", "table", "(`install-mbr"),
+            ("bios", "lilo", "null", "\"grub2\"", "partition sda1;"),
+        ] {
+            let b = plan_of(firmware, edited(&disk("sda", kind, "[]"), old, new));
+            let said = warnings(&b).concat();
+            let as_told = said.contains(says) && said.is_empty() == says.is_empty();
+            assert!(as_told, "{firmware} {kind} {old} => {new}: {said}");
+        }
+    }
+
+    /// audit fit-1, cmds-4: each entry in its slot, every byte the
+    /// source's; those that can't be written are warned of.
+    #[test]
+    fn a_hybrid_mbrs_entries_are_written_over_sfdisks() {
+        // autorewritten
+        let entries = r#"[
+            {"number": 1, "type": "0xee", "start_lba": 1, "sectors": 2047, "chs_start": "000200", "chs_end": "1f2000"},
+            {"number": 3, "type": "0x0c", "start_lba": 2048, "sectors": 1024, "bootable": true, "chs_start": "202100", "chs_end": "feffff"},
+            {"number": 4, "type": "0x05", "start_lba": 4096, "sectors": 512},
+            {"number": 5, "type": "0x83", "start_lba": 4097, "sectors": 511, "logical": true}]"#;
+        let b = plan_of("uefi", disk("sda", "none", entries));
+        let script = concat!(
+            r"printf '\000\000\002\000\356\037\040\000\001\000\000\000\377\007\000\000",
+            r"\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000",
+            r"\200\040\041\000\014\376\377\377\000\010\000\000\000\004\000\000",
+            r"\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000'",
+            " | dd of='/dev/vd!b' bs=1 seek=446 count=64 conv=notrunc status=none"
+        );
+        let want = Cmd::new(&["sh", "-c", script]).why("the source's MBR entries beside the GPT, over sfdisk's protective one: slot 1 type 0xee sectors 1+2047, slot 3 type 0x0c partition 1, active");
+        assert_eq!(entries_cmd(&b), Some(&want));
+        let want = "WARNING: sda's MBR beside the GPT holds entry 4 (type 0x05, an extended partition), entry 5 (type 0x83, a logical partition), which bko-holt load doesn't write back; /dev/vd!b gets the other entries only; if anything on this machine needs them, make them again by hand after the restore (gdisk's recovery menu: r, then h)";
+        assert_eq!(warnings(&b), [want]);
+    }
+
+    /// The slots written for each source's one entry: none where sfdisk's own
+    /// protective MBR is the same.
+    #[test]
+    fn a_plain_protective_mbr_is_left_to_sfdisk() {
+        // autorewritten
+        for (number, ty, start, sectors, want) in [
+            ("1", "0xee", 1, 8191, "none"),
+            ("\"1\"", "0xee", 1, 8191, "none"),
+            ("null", "0xee", 1, 8191, "none"),
+            ("\"3\"", "0xee", 1, 8191, "3 type 0xee sectors 1+8191"),
+            ("1", "0x83", 4096, 512, "1 type 0x83 partition 2"),
+            // A partition's start or length, but not both.
+            ("4", "0x07", 2048, 1023, "4 type 0x07 sectors 2048+1023"),
+            ("4", "0x07", 2047, 1024, "4 type 0x07 sectors 2047+1024"),
+            // Each byte of the two in its place.
+            ("4", "0x07", 16_909_060, 1, "4 type 0x07 sectors 16909060+1"),
+            ("4", "0x07", 1, 16_909_060, "4 type 0x07 sectors 1+16909060"),
+            // An empty slot isn't told of.
+            ("3", "0x00", 2048, 1024, ""),
+        ] {
+            let entry = one_entry(number, ty, start, sectors);
+            let b = plan_of("uefi", disk("sda", "none", &entry));
+            assert_eq!(slots(&b), want, "{entry}");
+        }
+        assert_eq!(slots(&plan_of("uefi", disk("sda", "none", "[]"))), "none");
+    }
+
+    /// An 0xEE entry that reached the source's end (4 MiB) reaches the
+    /// target's (8 MiB), but only if the mapping lists this disk as BIGGER
+    /// and knows its target's size (SIZED: the disk whose size it knows).
+    #[test]
+    fn a_protective_entry_reaches_a_bigger_targets_end() {
+        // autorewritten
+        let first = disk("sdc", "none", &one_entry("1", "0x05", 1, 8191));
+        for (sector, bigger, sized, own, sectors) in [
+            ("512", "sda", "sda", 8191, 16383),
+            ("512", "sda", "sdb", 8191, 8191),
+            ("512", "sdb", "sda", 8191, 8191),
+            ("4096", "sda", "sda", 1023, 2047),
+            ("4096", "sdb", "sda", 1023, 1023),
+        ] {
+            let entries = one_entry("2", "0xee", 1, own);
+            let disk = edited(&disk("sda", "none", &entries), "512", sector);
+            let mapping = Mapping {
+                bigger: vec!["sdx".into(), bigger.into()],
+                target_bytes: vec![("sdx".into(), 1), (sized.into(), 8 << 20)],
+                ..onto("sda:vdb sdc:vdc")
+            };
+            let b = plan("uefi", "{}", &[first.clone(), disk], &mapping);
+            let want = format!("2 type 0xee sectors 1+{sectors}");
+            assert_eq!(slots(&b), want, "{sector} {bigger} {sized}");
+            assert_eq!(warnings(&b).len(), 1, "sdc's extended entry");
+        }
     }
 }

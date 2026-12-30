@@ -158,6 +158,10 @@ enum Known {
 /// one set.
 const NAMES_MAX: usize = 256 << 20;
 
+/// What a name takes besides its own bytes: its place in the map, and the free
+/// ones that a map has when it has just grown.
+const NAME_COST: usize = 192;
+
 /// `Entry::file` for a format whose hard links give only a path.  The path
 /// alone doesn't tell which file is meant: a set can have several of that
 /// path, and star goes by the inode number, which a new file can get from a
@@ -165,14 +169,16 @@ const NAMES_MAX: usize = 256 << 20;
 #[derive(Debug, Default)]
 pub struct NamesByPath {
     files: HashMap<(RelPath, Marks), Known>,
+    /// The last number given; the first is 1.
     count: u64,
+    /// What `files` takes, at most `NAMES_MAX`.
     cost: usize,
-    /// Some didn't fit.
+    /// Some names didn't fit.
     lacks: bool,
 }
 
 impl NamesByPath {
-    /// A member of its own at PATH.
+    /// The number of a new file: a member of its own at PATH.
     pub fn member(&mut self, path: RelPath, marks: Marks) -> u64 {
         self.count += 1;
         self.add(path, marks, Known::File(self.count));
@@ -184,31 +190,16 @@ impl NamesByPath {
         self.add(path, marks, Known::Skipped);
     }
 
-    fn add(&mut self, path: RelPath, marks: Marks, what: Known) {
-        let cost = path.bytes().len() + 192; // with the map's own room
-        let full = self.cost + cost > NAMES_MAX;
-        match self.files.entry((path, marks)) {
-            Entry::Occupied(mut e) => {
-                if *e.get() != what {
-                    e.insert(Known::Several);
-                }
-            }
-            Entry::Vacant(_) if full => self.lacks = true,
-            Entry::Vacant(e) => {
-                e.insert(what);
-                self.cost += cost;
-            }
-        }
-    }
-
-    /// The file that a link at PATH to TO is a name of.
+    /// The number of the file that a link at PATH to TO is a name of.  A later
+    /// link can be to PATH.
     ///
     /// # Errors
     ///
-    /// The set hasn't had it, or it can't be told which it is.
+    /// Why the link can't be made: the set hasn't had such a file, it can't be
+    /// made itself, or it can't be told which it is.
     pub fn link(&mut self, path: RelPath, to: &RelPath, marks: Marks) -> Result<u64, String> {
-        let known = self.files.get(&(to.clone(), marks));
-        let why = match known {
+        // autorewritten
+        let why = match self.files.get(&(to.clone(), marks)) {
             Some(&Known::File(file)) => {
                 self.add(path, marks, Known::File(file));
                 return Ok(file);
@@ -222,6 +213,22 @@ impl NamesByPath {
             None => "and the set has no file of that name before it with its owner, mode and time",
         };
         Err(format!("a hard link to {}, {why}", to.show()))
+    }
+
+    /// Remembers, if there is room, that a link to PATH with these marks means
+    /// WHAT.  If it has meant something else before, it can't be told any more.
+    fn add(&mut self, path: RelPath, marks: Marks, what: Known) {
+        // autorewritten
+        let cost = self.cost + path.bytes().len() + NAME_COST;
+        match self.files.entry((path, marks)) {
+            Entry::Occupied(known) if *known.get() == what => {}
+            Entry::Occupied(mut known) => *known.get_mut() = Known::Several,
+            Entry::Vacant(place) if cost <= NAMES_MAX => {
+                place.insert(what);
+                self.cost = cost;
+            }
+            Entry::Vacant(_) => self.lacks = true,
+        }
     }
 }
 

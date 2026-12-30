@@ -1,9 +1,10 @@
 //! `bko-holt stick --json`'s document (holt-json.md, `bko-holt-stick`,
 //! D11): the stick's config partition and the machines on it, read into
-//! what the Machine screen shows.  Every string from it is cleaned before
-//! it is shown; unknown values fail closed (Principle 6): a machine
-//! whose `state` isn't `ok` can't be chosen, a `config.state` that isn't
-//! `ok` is a stick with no settings.
+//! what the Machine screen shows.
+//!
+//! Every string from it is cleaned before it is shown.  Unknown values
+//! fail closed (Principle 6): a machine whose `state` isn't `ok` can't be
+//! chosen, and a stick whose `config.state` isn't `ok` has no settings.
 
 use crate::json::Value;
 use crate::text::{cap, Clean};
@@ -69,10 +70,13 @@ pub const LEFT_OUT_CODES: &[&str] = &["system_too_big", "stick_full"];
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OnStick {
     Present,
-    /// The backup tool left it out for the stick's room: CODE
-    /// (`system_too_big`, `stick_full`, or None when it named another),
-    /// BYTES the whole file's size, when bko-holt gave it.
-    LeftOut { code: Option<&'static str>, bytes: Option<u64> },
+    /// The backup tool left it out for the stick's room.  `code` is one of
+    /// `LEFT_OUT_CODES`, None when it named another; `bytes` the size of the
+    /// whole file, when bko-holt gave it with such a code.
+    LeftOut {
+        code: Option<&'static str>,
+        bytes: Option<u64>,
+    },
     /// It carries none, and doesn't say why.
     None,
     /// Not said: a bko-holt from before the member, or one this doesn't
@@ -81,16 +85,111 @@ pub enum OnStick {
 }
 
 impl OnStick {
-    fn read(v: Option<&Value>) -> OnStick {
-        let Some(v) = v.filter(|v| v.as_object().is_some()) else { return OnStick::Unknown };
-        match v.get_str("state") {
+    fn read(layout: Option<&Value>) -> OnStick {
+        // autorewritten
+        let Some(layout) = layout else { return OnStick::Unknown };
+        match layout.get_str("state") {
             Some("present") => OnStick::Present,
             Some("none") => OnStick::None,
             Some("left_out") => {
-                let code = v.get_str("code").and_then(|c| LEFT_OUT_CODES.iter().copied().find(|&k| k == c));
-                OnStick::LeftOut { code, bytes: code.and(v.get_u64("bytes")) }
+                let named = layout.get_str("code");
+                let code = LEFT_OUT_CODES.iter().copied().find(|&code| named == Some(code));
+                // A size means nothing without the reason it belongs to.
+                OnStick::LeftOut { code, bytes: code.and(layout.get_u64("bytes")) }
             }
             _ => OnStick::Unknown,
+        }
+    }
+}
+
+/// The text of member K; an empty one says nothing, so it is None too.
+fn opt_str(v: &Value, k: &str) -> Option<String> {
+    v.get_str(k).filter(|text| !text.is_empty()).map(str::to_string)
+}
+
+/// `Debian 13`, `FreeBSD 15.0`: a row's `os` in words, None without an `id`.
+pub fn os_label(os: &Value) -> Option<String> {
+    // autorewritten
+    let id = os.get_str("id")?;
+    let name = match OS_NAMES.iter().find(|(known, _)| *known == id) {
+        Some((_, name)) => name.to_string(),
+        None => capitalized(id),
+    };
+    Some(match opt_str(os, "version_id") {
+        Some(version) => format!("{name} {version}"),
+        None => name,
+    })
+}
+
+fn capitalized(word: &str) -> String {
+    let mut rest = word.chars();
+    let first = rest.next();
+    first.into_iter().flat_map(char::to_uppercase).chain(rest).collect()
+}
+
+/// The drive a local repository is on (bko-backup's `repository.drive`,
+/// docs/design/bko-backup.md, "Targets and repository layout"): its file
+/// system's UUID, the hints it is looked for by when the UUID can't be
+/// (its label, its disk's serial, its type), and the repository's path
+/// from the file system's top.  Every string is cleaned before it is shown.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drive {
+    pub uuid: String,
+    pub label: Option<String>,
+    pub serial: Option<String>,
+    pub fstype: Option<String>,
+    pub path: String,
+    /// The LUKS container its file system is in (an encrypted drive), by
+    /// its UUID: all that is here of it while it is locked.  None too in a
+    /// backup from before bko-backup named it.
+    pub luks_uuid: Option<String>,
+}
+
+/// The longest UUID taken: a GPT or btrfs one is 36 characters, a FAT
+/// serial 9, an NTFS one 16.
+pub const DRIVE_UUID_MAX: usize = 64;
+
+impl Drive {
+    /// The row's `repository.drive`, when it is one this can look for: a
+    /// UUID of letters, digits and `-` only, and a path from the top of
+    /// plain names (no `.`, `..` or empty one, nothing absolute, no control
+    /// character).  Anything else is none (fail closed: the machine's
+    /// address then decides whether it can be chosen).
+    pub fn read(v: Option<&Value>) -> Option<Drive> {
+        let v = v.filter(|v| v.as_object().is_some())?;
+        let is_uuid = |u: &String| u.len() <= DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let uuid = opt_str(v, "uuid").filter(is_uuid)?;
+        let path = opt_str(v, "path")?;
+        if path.len() > cap::LINE || path.starts_with('/') || path.chars().any(char::is_control) || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
+            return None;
+        }
+        let hint = |k: &str| opt_str(v, k).map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.chars().any(char::is_control));
+        let luks_uuid = opt_str(v, "luks_uuid").filter(is_uuid);
+        Some(Drive { uuid, label: hint("label"), serial: hint("serial"), fstype: hint("fstype"), path, luks_uuid })
+    }
+
+    /// How the screens name it: `the drive labelled L (ext4, serial S)`,
+    /// `encrypted` first when it is, else by its UUID; cleaned.
+    pub fn words(&self) -> String {
+        let clean = |x: &str| Clean::line(x, 48).as_str().to_string();
+        let mut more = Vec::new();
+        if self.luks_uuid.is_some() {
+            more.push(s::DRIVE_ENCRYPTED.to_string());
+        }
+        if let Some(t) = &self.fstype {
+            more.push(clean(t));
+        }
+        if let Some(sn) = &self.serial {
+            more.push(s::drive_serial(&clean(sn)));
+        }
+        let head = match &self.label {
+            Some(l) => s::drive_labelled(&clean(l)),
+            None => s::drive_by_uuid(&clean(&self.uuid)),
+        };
+        if more.is_empty() {
+            head
+        } else {
+            format!("{head} ({})", more.join(", "))
         }
     }
 }
@@ -183,73 +282,6 @@ impl Machine {
     }
 }
 
-/// The drive a local repository is on (bko-backup's `repository.drive`,
-/// docs/design/bko-backup.md, "Targets and repository layout"): its file
-/// system's UUID, the hints it is looked for by when the UUID can't be
-/// (its label, its disk's serial, its type), and the repository's path
-/// from the file system's top.  Every string is cleaned before it is shown.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Drive {
-    pub uuid: String,
-    pub label: Option<String>,
-    pub serial: Option<String>,
-    pub fstype: Option<String>,
-    pub path: String,
-    /// The LUKS container its file system is in (an encrypted drive), by
-    /// its UUID: all that is here of it while it is locked.  None too in a
-    /// backup from before bko-backup named it.
-    pub luks_uuid: Option<String>,
-}
-
-/// The longest UUID taken: a GPT or btrfs one is 36 characters, a FAT
-/// serial 9, an NTFS one 16.
-pub const DRIVE_UUID_MAX: usize = 64;
-
-impl Drive {
-    /// The row's `repository.drive`, when it is one this can look for: a
-    /// UUID of letters, digits and `-` only, and a path from the top of
-    /// plain names (no `.`, `..` or empty one, nothing absolute, no control
-    /// character).  Anything else is none (fail closed: the machine's
-    /// address then decides whether it can be chosen).
-    pub fn read(v: Option<&Value>) -> Option<Drive> {
-        let v = v.filter(|v| v.as_object().is_some())?;
-        let is_uuid = |u: &String| u.len() <= DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-        let uuid = opt_str(v, "uuid").filter(is_uuid)?;
-        let path = opt_str(v, "path")?;
-        if path.len() > cap::LINE || path.starts_with('/') || path.chars().any(char::is_control) || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
-            return None;
-        }
-        let hint = |k: &str| opt_str(v, k).map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.chars().any(char::is_control));
-        let luks_uuid = opt_str(v, "luks_uuid").filter(is_uuid);
-        Some(Drive { uuid, label: hint("label"), serial: hint("serial"), fstype: hint("fstype"), path, luks_uuid })
-    }
-
-    /// How the screens name it: `the drive labelled L (ext4, serial S)`,
-    /// `encrypted` first when it is, else by its UUID; cleaned.
-    pub fn words(&self) -> String {
-        let clean = |x: &str| Clean::line(x, 48).as_str().to_string();
-        let mut more = Vec::new();
-        if self.luks_uuid.is_some() {
-            more.push(s::DRIVE_ENCRYPTED.to_string());
-        }
-        if let Some(t) = &self.fstype {
-            more.push(clean(t));
-        }
-        if let Some(sn) = &self.serial {
-            more.push(s::drive_serial(&clean(sn)));
-        }
-        let head = match &self.label {
-            Some(l) => s::drive_labelled(&clean(l)),
-            None => s::drive_by_uuid(&clean(&self.uuid)),
-        };
-        if more.is_empty() {
-            head
-        } else {
-            format!("{head} ({})", more.join(", "))
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Stick {
     /// `ok`, `missing`, `damaged`, `two_sticks`, `unreadable`, or a state
@@ -268,26 +300,6 @@ pub struct Stick {
     /// not read, nothing to check.
     pub fat_id: Option<super::pending::FatId>,
     pub machines: Vec<Machine>,
-}
-
-fn opt_str(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
-}
-
-/// `Debian 13`, `FreeBSD 15.0`.
-pub fn os_label(os: &Value) -> Option<String> {
-    let id = os.get("id").and_then(Value::as_str)?;
-    let name = match OS_NAMES.iter().find(|(k, _)| *k == id) {
-        Some((_, n)) => n.to_string(),
-        None => {
-            let mut c = id.chars();
-            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
-        }
-    };
-    Some(match os.get("version_id").and_then(Value::as_str) {
-        Some(v) if !v.is_empty() => format!("{name} {v}"),
-        _ => name,
-    })
 }
 
 /// The document, checked: its format and schema, and the version the api

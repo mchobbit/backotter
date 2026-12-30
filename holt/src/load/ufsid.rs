@@ -144,36 +144,45 @@ fn set(f: &File, id: (u32, u32)) -> Result<u32, String> {
 /// An ID as the dump has it (its content's `uuid`) and GEOM shows it; None
 /// for no such one, and for a zero one, which GEOM makes no name of.
 pub fn parse_id(s: &str) -> Option<(u32, u32)> {
-    let ok = s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let word = |r| u32::from_str_radix(s.get(r)?, 16).ok();
-    let (a, b) = (word(0..8).filter(|_| ok)?, word(8..16)?);
-    (a != 0 || b != 0).then_some((a, b))
+    // from_str_radix alone would take a sign too.
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let word = |digits| u32::from_str_radix(s.get(digits)?, 16).ok();
+    let id = (word(0..8)?, word(8..16)?);
+    (id != (0, 0)).then_some(id)
 }
 
 pub fn main(args: &[String]) -> u8 {
-    let may_fail = args.first().is_some_and(|a| a == "--may-fail");
-    let args = &args[usize::from(may_fail)..];
-    let (Some(dev), Some(id), None) = (
-        args.first().filter(|d| !d.starts_with('-')),
-        args.get(1).and_then(|a| parse_id(a)),
-        args.get(2),
-    ) else {
+    // autorewritten
+    let (may_fail, args) = match args {
+        [flag, rest @ ..] if flag == "--may-fail" => (true, rest),
+        _ => (false, args),
+    };
+    let dev_and_id = match args {
+        [dev, id] if !dev.starts_with('-') => parse_id(id).map(|id| (dev, id)),
+        _ => None,
+    };
+    let Some((dev, id)) = dev_and_id else {
         eprintln!("usage: bko-holt ufs-id [--may-fail] DEV ID (16 hexadecimal digits)");
         return 2;
     };
-    let r = OpenOptions::new()
+    let result = OpenOptions::new()
         .read(true)
         .write(true)
         .open(dev)
         .map_err(|e| e.to_string())
         .and_then(|f| set(&f, id));
-    match r {
+    match result {
         Ok(n) => {
             println!("ufs-id: {dev}: {:08x}{:08x} in {n} superblocks", id.0, id.1);
             0
         }
         Err(e) if may_fail => {
-            eprintln!("warning: bko-holt ufs-id: {dev}: {e}: this UFS keeps the new ID newfs gave it (no line of the source's fstab names the old one)");
+            eprintln!(
+                "warning: bko-holt ufs-id: {dev}: {e}: this UFS keeps the new ID newfs gave it \
+                 (no line of the source's fstab names the old one)"
+            );
             0
         }
         Err(e) => {

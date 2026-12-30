@@ -3,7 +3,6 @@
 
 use super::Builder;
 use super::cmd::Cmd;
-use super::names::s;
 use crate::load::{RUN_DIR, shell_quote};
 
 /// Every path's atime under the target, T/dev and T/run listed apart (see
@@ -22,7 +21,7 @@ use crate::load::{RUN_DIR, shell_quote};
 /// symlinks, run/shm; F4, docs/design/stick-stacks.md) are listed apart,
 /// each to its own `RUN_DIR/atimes.before.NAME.gz` (`atimes_apart`), and
 /// only where the directory is on T's own file system (`find`'s `%D`, the
-/// st_dev): never the boot stage's binds of the rescue system's /dev and
+/// `st_dev`): never the boot stage's binds of the rescue system's /dev and
 /// /run over them, nor a mount below them (`-xdev`, and no record of a
 /// mount point itself: load's tree ESPs at run/bko-esp, `TrueNAS`'s boot
 /// environments at run/bko-be).  "restore" puts one back only when its
@@ -75,7 +74,7 @@ use crate::load::{RUN_DIR, shell_quote};
 /// listed, not pruned with the rest of T/run: Ubuntu Core's whole tree is
 /// in run/mnt (load/snapcore.rs), Tiny Hat's ESP and TINYHAT in run/tinyhat
 /// (load/tinyhat.rs).  The rest of T/run is listed apart, as without
-/// (`-mindepth 1`: T/run itself and RUN_KEEP's directory are the main
+/// (`-mindepth 1`: T/run itself and `RUN_KEEP`'s directory are the main
 /// list's).
 pub(crate) fn atimes_cmd_in(
     t: &str,
@@ -84,6 +83,7 @@ pub(crate) fn atimes_cmd_in(
     dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
+    // autoreviewed: original kept
     let exe = std::env::current_exe()
         .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
     atimes_script(RUN_DIR, &exe, t, what, prune, dirs, run_keep)
@@ -92,35 +92,36 @@ pub(crate) fn atimes_cmd_in(
 /// The `find` of `atimes_cmd_in`'s listing (one, or a group of two with
 /// DIRS), unsorted.
 fn atimes_find(t: &str, prune: &[String], dirs: &[String], run_keep: Option<&str>) -> String {
-    let more: String = prune
-        .iter()
-        .map(|p| format!(" -o -path {}", shell_quote(p)))
-        .collect();
-    let qt = shell_quote(t);
-    let run = if let Some(k) = run_keep {
-        format!(
+    // autorewritten
+    let under = |p: &str| shell_quote(&format!("{t}/{p}"));
+    let run = match run_keep {
+        Some(keep) => format!(
             "\\( -path {} ! -path {} ! -path {} \\)",
-            shell_quote(&format!("{t}/run/*")),
-            shell_quote(&format!("{t}/run/{k}")),
-            shell_quote(&format!("{t}/run/{k}/*"))
-        )
-    } else {
-        format!("-path {}", shell_quote(&format!("{t}/run")))
+            under("run/*"),
+            under(&format!("run/{keep}")),
+            under(&format!("run/{keep}/*"))
+        ),
+        None => format!("-path {}", under("run")),
     };
-    let mut find = format!(
-        "find {qt} \\( -path {} -o -path {} -o -path {} -o {run}{more} \\) -prune -o -printf '%A@\\t%p\\0'",
-        shell_quote(&format!("{t}/dev")),
-        shell_quote(&format!("{t}/proc")),
-        shell_quote(&format!("{t}/sys"))
+    let more = prune
+        .iter()
+        .map(|p| format!(" -o -path {}", shell_quote(p)));
+    let find = format!(
+        "find {} \\( -path {} -o -path {} -o -path {} -o {run}{} \\) -prune -o -printf '%A@\\t%p\\0'",
+        shell_quote(t),
+        under("dev"),
+        under("proc"),
+        under("sys"),
+        more.collect::<String>()
     );
-    if !dirs.is_empty() {
-        let dirs: Vec<String> = dirs.iter().map(|d| shell_quote(d)).collect();
-        find = format!(
-            "{{ {find}; find {} -maxdepth 0 -printf '%A@\\t%p\\0'; }}",
-            dirs.join(" ")
-        );
+    if dirs.is_empty() {
+        return find;
     }
-    find
+    let dirs: Vec<String> = dirs.iter().map(|d| shell_quote(d)).collect();
+    format!(
+        "{{ {find}; find {} -maxdepth 0 -printf '%A@\\t%p\\0'; }}",
+        dirs.join(" ")
+    )
 }
 
 /// `atimes_cmd_in`'s listing: every record, sorted for `comm`, on stdout.
@@ -130,46 +131,92 @@ pub(crate) fn atimes_list(
     dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
+    // autoreviewed: original kept
     format!(
         "{} | LC_ALL=C sort -z",
         atimes_find(t, prune, dirs, run_keep)
     )
 }
 
-/// The directories of T that `atimes_cmd_in` lists apart (F4), each as
-/// (NAME, its path, what of it the main list has): dev, and run; with
-/// RUN_KEEP, T/run/RUN_KEEP (and T/run itself) is the main list's.
-fn atimes_apart(t: &str, run_keep: Option<&str>) -> Vec<(&'static str, String, Option<String>)> {
-    vec![
-        ("dev", format!("{t}/dev"), None),
-        (
-            "run",
-            format!("{t}/run"),
-            run_keep.map(|k| format!("{t}/run/{k}")),
-        ),
-    ]
+/// A directory of the target that `atimes_cmd_in` lists apart (F4).
+struct Apart {
+    /// Its path, and that quoted.
+    dir: String,
+    quoted: String,
+    /// What of it the main list has.  With `RUN_KEEP`, `T/run/RUN_KEEP`; and
+    /// T/run itself is the main list's then.
+    main: Option<String>,
+    /// Its list, and that while it is written, quoted.
+    list: String,
+    part: String,
 }
 
-/// bash: whether the directory D (quoted) is on T's own file system, the
-/// `$tdev` the script set: what the restore put there, not a mount over it.
-fn atimes_apart_here(qd: &str) -> String {
-    format!(
-        "{{ [ -n \"$tdev\" ] && [ \"$(find {qd} -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }}"
-    )
-}
+impl Apart {
+    /// Those of T, with their lists in RUN.
+    fn all(run: &str, t: &str, run_keep: Option<&str>) -> [Self; 2] {
+        // autorewritten
+        let apart = |name: &str, main: Option<String>| {
+            let dir = format!("{t}/{name}");
+            let list = format!("{run}/atimes.before.{name}.gz");
+            Self {
+                quoted: shell_quote(&dir),
+                dir,
+                main,
+                part: shell_quote(&format!("{list}.part")),
+                list: shell_quote(&list),
+            }
+        };
+        let keep = run_keep.map(|k| format!("{t}/run/{k}"));
+        [apart("dev", None), apart("run", keep)]
+    }
 
-/// bash: the records of D (quoted) and of all below it on T's file system,
-/// unsorted: `-xdev` doesn't go into a mount, and the loop drops the record
-/// of the mount point itself (its st_dev is the mount's).  With MAIN (what
-/// of D the main list has), neither D itself nor MAIN and what is below it.
-/// `find`'s status is ignored, as the main listing's is.
-fn atimes_apart_find(qd: &str, main: Option<&str>) -> String {
-    let skip = main.map_or_else(String::new, |m| {
-        format!(" -mindepth 1 -path {} -prune -o", shell_quote(m))
-    });
-    format!(
-        "{{ find {qd} -xdev{skip} -printf '%D\\t%A@\\t%p\\0'; true; }} | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${{r%%$'\\t'*}}\" = \"$tdev\" ]; then printf '%s\\0' \"${{r#*$'\\t'}}\"; fi; done )"
-    )
+    /// bash: whether it is on T's own file system, the `$tdev` the script
+    /// set: what the restore put there, not a mount over it.
+    fn is_here(&self) -> String {
+        format!(
+            "{{ [ -n \"$tdev\" ] && [ \"$(find {} -maxdepth 0 -printf %D 2>/dev/null)\" = \"$tdev\" ]; }}",
+            self.quoted
+        )
+    }
+
+    /// bash: the records of it and of all below it on T's file system, sorted:
+    /// `-xdev` doesn't go into a mount, and the loop drops the record of the
+    /// mount point itself (its `st_dev` is the mount's).  Of one that the main
+    /// list has a part of, neither itself nor that part and what is below it.
+    /// `find`'s status is ignored, as the main listing's is.
+    fn records(&self) -> String {
+        // autorewritten
+        let skip = self
+            .main
+            .as_ref()
+            .map(|main| format!(" -mindepth 1 -path {} -prune -o", shell_quote(main)));
+        format!(
+            "{{ find {} -xdev{} -printf '%D\\t%A@\\t%p\\0'; true; }} | ( LC_ALL=C; while IFS= read -r -d '' r; do if [ \"${{r%%$'\\t'*}}\" = \"$tdev\" ]; then printf '%s\\0' \"${{r#*$'\\t'}}\"; fi; done ) | LC_ALL=C sort -z",
+            self.quoted,
+            skip.unwrap_or_default()
+        )
+    }
+
+    /// bash: writes its list, if it is here.
+    fn write(&self) -> String {
+        let (here, records) = (self.is_here(), self.records());
+        let Self { list, part, .. } = self;
+        format!(
+            "{{ ! {here} || {{ {records} | gzip -1 > {part} && mv -f {part} {list} || {{ rm -f {part}; false; }}; }}; }}"
+        )
+    }
+
+    /// bash: the records of its list that changed since, if it has one.
+    fn changed(&self) -> String {
+        let (here, records, list) = (self.is_here(), self.records(), &self.list);
+        let said = shell_quote(&format!(
+            "atimes: {}: its atimes not put back: it is not on the restored file system now",
+            self.dir
+        ));
+        format!(
+            "if [ ! -f {list} ]; then :; elif {here}; then gzip -dc {list} | LC_ALL=C comm -z -23 - <({records}); else printf '%s\\n' {said} >&2; fi"
+        )
+    }
 }
 
 /// `atimes_cmd_in` with the list in RUN (a directory of the tests' own) and
@@ -183,62 +230,51 @@ pub(crate) fn atimes_script(
     dirs: &[String],
     run_keep: Option<&str>,
 ) -> String {
-    let r = shell_quote(run);
-    let b = shell_quote(&format!("{run}/atimes.before.gz"));
-    let part = shell_quote(&format!("{run}/atimes.before.gz.part"));
-    let find = atimes_find(t, prune, dirs, run_keep);
+    // autorewritten
+    let in_run = |name: &str| shell_quote(&format!("{run}/{name}"));
+    let list = in_run("atimes.before.gz");
+    let part = in_run("atimes.before.gz.part");
+    let [dev, run_dir] = Apart::all(run, t, run_keep);
     // T's st_dev, which an apart directory must be on to be listed.
-    let tdev = format!(
-        "tdev=$(find {} -maxdepth 0 -printf %D 2>/dev/null); ",
+    let start = format!(
+        "set -o pipefail; tdev=$(find {} -maxdepth 0 -printf %D 2>/dev/null); ",
         shell_quote(t)
     );
-    let apart = atimes_apart(t, run_keep);
-    // Every apart list a "before" may find, RUN_KEEP or not.
-    let mut gone = String::new();
-    for name in ["dev", "run"] {
-        gone.push_str(&format!(
-            " {} {}",
-            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
-            shell_quote(&format!("{run}/atimes.before.{name}.gz.part"))
-        ));
-    }
-    let mut write_apart = String::new();
-    let mut back_apart = String::new();
-    for (name, d, main) in &apart {
-        let qd = shell_quote(d);
-        let (bd, pd) = (
-            shell_quote(&format!("{run}/atimes.before.{name}.gz")),
-            shell_quote(&format!("{run}/atimes.before.{name}.gz.part")),
-        );
-        let (here, list) = (
-            atimes_apart_here(&qd),
-            atimes_apart_find(&qd, main.as_deref()),
-        );
-        let said = shell_quote(&format!(
-            "atimes: {d}: its atimes not put back: it is not on the restored file system now"
-        ));
-        write_apart.push_str(&format!(
-            "{{ ! {here} || {{ {list} | LC_ALL=C sort -z | gzip -1 > {pd} && mv -f {pd} {bd} || {{ rm -f {pd}; false; }}; }}; }} && "
-        ));
-        back_apart.push_str(&format!(
-            "if [ ! -f {bd} ]; then :; elif {here}; then gzip -dc {bd} | LC_ALL=C comm -z -23 - <({list} | LC_ALL=C sort -z); else printf '%s\\n' {said} >&2; fi && "
-        ));
-    }
-    let write = format!(
-        "mkdir -p -m 700 {r} && rm -f {old} {oldafter} {b} {part}{gone} && {{ {{ {find}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && {write_apart}mv -f {part} {b} || {{ rm -f {part}; false; }}; }}",
-        old = shell_quote(&format!("{run}/atimes.before")),
-        oldafter = shell_quote(&format!("{run}/atimes.after")),
-    );
-    if what == "before" {
-        format!("set -o pipefail; {tdev}{write}")
-    } else if what == "if-missing" {
-        format!("set -o pipefail; {tdev}[ -s {b} ] || {{ {write}; }}")
-    } else {
-        format!(
-            "set -o pipefail; {tdev}{{ {back_apart}gzip -dc {b} | LC_ALL=C comm -z -23 - <({}); }} | {} atimes-back",
+    if !matches!(what, "before" | "if-missing") {
+        return format!(
+            "{start}{{ {} && {} && gzip -dc {list} | LC_ALL=C comm -z -23 - <({}); }} | {} atimes-back",
+            dev.changed(),
+            run_dir.changed(),
             atimes_list(t, prune, dirs, run_keep),
             shell_quote(exe)
-        )
+        );
+    }
+    // The lists a "before" may find: an older bko-holt's, the main one, and
+    // every apart one, `RUN_KEEP` or not.
+    let (older, older_after) = (in_run("atimes.before"), in_run("atimes.after"));
+    let found = [
+        &older,
+        &older_after,
+        &list,
+        &part,
+        &dev.list,
+        &dev.part,
+        &run_dir.list,
+        &run_dir.part,
+    ]
+    .map(String::as_str);
+    let write = format!(
+        "mkdir -p -m 700 {} && rm -f {} && {{ {{ {}; true; }} | LC_ALL=C sort -z | gzip -1 > {part} && {} && {} && mv -f {part} {list} || {{ rm -f {part}; false; }}; }}",
+        shell_quote(run),
+        found.join(" "),
+        atimes_find(t, prune, dirs, run_keep),
+        dev.write(),
+        run_dir.write()
+    );
+    if what == "before" {
+        format!("{start}{write}")
+    } else {
+        format!("{start}[ -s {list} ] || {{ {write}; }}")
     }
 }
 
@@ -261,35 +297,28 @@ impl Builder<'_> {
     /// The read-only shared snapshots, as paths in the target: made
     /// read-only in the restore stage, which nothing reads after.
     pub(crate) fn ro_shared(&self) -> Vec<String> {
+        // autorewritten
         let t = &self.opts.target;
-        self.btrfs
-            .values()
-            .flat_map(|p| p.shared.iter())
-            .flat_map(|x| {
-                let me = x.readonly.then(|| format!("{t}{}", x.backup));
-                let kids = x
-                    .children
-                    .iter()
-                    .filter(|c| c.readonly && !x.readonly)
-                    .map(move |c| format!("{t}{}/{}", x.backup, c.rest));
-                me.into_iter().chain(kids)
-            })
-            .collect()
+        let mut out = Vec::new();
+        for x in self.btrfs.values().flat_map(|p| &p.shared) {
+            let at = format!("{t}{}", x.backup);
+            if x.readonly {
+                out.push(at);
+            } else {
+                let nested = x.children.iter().filter(|c| c.readonly);
+                out.extend(nested.map(|c| format!("{at}/{}", c.rest)));
+            }
+        }
+        out
     }
 
     /// Every mount the mount stage makes, as a path of the restored system
     /// (`/` for the root).
     pub(super) fn tree_mount_points(&self) -> Vec<String> {
-        self.mount_points
-            .iter()
-            .filter_map(|d| d.strip_prefix(self.opts.target.as_str()))
-            .map(|r| {
-                if r.is_empty() {
-                    "/".to_string()
-                } else {
-                    r.to_string()
-                }
-            })
+        let dirs = self.mount_points.iter();
+        let below = dirs.filter_map(|d| d.strip_prefix(self.opts.target.as_str()));
+        below
+            .map(|p| if p.is_empty() { "/" } else { p }.to_string())
             .collect()
     }
 
@@ -312,13 +341,15 @@ impl Builder<'_> {
     /// Tiny Hat's ESP and TINYHAT under T/run/tinyhat, Puppy's ESP under
     /// T/run/puppy).
     pub(crate) fn atimes(&self, t: &str, what: &str) -> String {
-        let keep = if crate::load::snapcore::of(&self.layout.v).is_some() {
+        // autorewritten
+        let v = &self.layout.v;
+        let keep = if crate::load::snapcore::of(v).is_some() {
             Some("mnt")
-        } else if crate::load::tinyhat::of(&self.layout.v).is_some() {
+        } else if crate::load::tinyhat::of(v).is_some() {
             Some("tinyhat")
-        } else if crate::load::puppy::of(&self.layout.v).is_some() {
+        } else if crate::load::puppy::of(v).is_some() {
             Some("puppy")
-        } else if crate::load::easyos::of(&self.layout.v).is_some() {
+        } else if crate::load::easyos::of(v).is_some() {
             Some("easyos")
         } else {
             None
@@ -356,31 +387,25 @@ impl Builder<'_> {
     /// dataset properties as the source's.  Only for dracut: no other
     /// generator records the root's options.
     pub(super) fn root_atime_remount(&self, t: &str) -> Option<Cmd> {
+        // autorewritten
         if self.layout.str_at(&["boot", "initramfs", "generator"]) != Some("dracut") {
             return None;
         }
-        let m = self
-            .layout
-            .arr(&["storage", "mounts"])
-            .iter()
-            .find(|m| s(m, "target").as_deref() == Some("/"))?;
-        let o = s(m, "options")?;
-        let has = |x: &str| o.split(',').any(|y| y == x);
-        let mut a = if has("noatime") {
+        let mut mounts = self.layout.arr(&["storage", "mounts"]).iter();
+        let root = mounts.find(|m| m.get_str("target") == Some("/"))?;
+        let source = root.get_str("options")?;
+        let has = |option: &str| source.split(',').any(|o| o == option);
+        let atime = if has("noatime") {
             "noatime"
         } else if has("relatime") {
             "atime,relatime"
         } else {
             "atime,strictatime"
-        }
-        .to_string();
-        if has("nodiratime") {
-            a.push_str(",nodiratime");
-        }
-        Some(
-            Cmd::new(&["mount", "-o", &format!("remount,{a}"), t]).why(format!(
-                "/ with the source's atime options ({o}), for host-only dracut's rootflags="
-            )),
-        )
+        };
+        let dirs = if has("nodiratime") { ",nodiratime" } else { "" };
+        let options = format!("remount,{atime}{dirs}");
+        Some(Cmd::new(&["mount", "-o", &options, t]).why(format!(
+            "/ with the source's atime options ({source}), for host-only dracut's rootflags="
+        )))
     }
 }

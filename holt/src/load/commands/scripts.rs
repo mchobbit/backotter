@@ -1,6 +1,27 @@
 //! The fixed shell texts of the boot stage's longer steps (`Cmd::script`):
 //! dracut's, initramfs-tools' and GRUB's.
 
+/// HUP, INT and TERM end the shell with 129, 130 and 143, and so by its EXIT
+/// trap: dash runs none on a fatal signal.
+macro_rules! exit_on_signals {
+    () => {
+        "trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; "
+    };
+}
+
+/// A loop over the kernels with modules in the tree, `k` each one's
+/// directory: BODY makes its image and leaves its status in `s`.  The first
+/// failure ends the script, and no kernel at all is one.
+macro_rules! each_kernel {
+    ($($body:expr),+ $(,)?) => {
+        concat!(
+            "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+            $($body,)+
+            "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+        )
+    };
+}
+
 /// `dracut_keep_read`!'s first part: `l` and `m`.
 macro_rules! dracut_keep_mods {
     ($ls:literal) => {
@@ -69,7 +90,7 @@ macro_rules! dracut_keep_done {
 /// `u MAJ:MIN` prints a block device and those under it (a partition's
 /// disk, an LV's PVs, an array's members), as dracut's
 /// `check_block_and_slaves_all` follows them: `..` only when it is a block
-/// device.  An NVMe disk's is its controller's character device, and
+/// device.  An `NVMe` disk's is its controller's character device, and
 /// /dev/block/MAJ:MIN of that number is another device or none.
 macro_rules! dracut_tab_fns {
     () => {
@@ -184,8 +205,7 @@ macro_rules! dracut_tab_warn {
 /// had (etc/cmdline.d/95resume.conf, from the source's swap) by
 /// --include.  Without them the restored machine can't resume from
 /// hibernation (docs/design/leap16.md).
-pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
-    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+pub(crate) const DRACUT_EACH_KERNEL: &str = each_kernel!(
     dracut_keep_read!(
         "-k \"${k##*/}\"",
         "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
@@ -194,27 +214,26 @@ pub(crate) const DRACUT_EACH_KERNEL: &str = concat!(
     dracut_keep_args!(),
     "; ",
     dracut_keep_done!(),
-    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
 /// `DRACUT_EACH_KERNEL` for a source with a crypttab: each remade image also
 /// keeps the crypttab lines the restored one had (`dracut_keep_tab`!).
 pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
     dracut_tab_fns!(),
-    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
-    dracut_keep_read!(
-        "-k \"${k##*/}\"",
-        "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
-    ),
-    dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
-    dracut_keep_tab!(
-        "--kver \"${k##*/}\" ",
-        "",
-        "-k \"${k##*/}\" -f etc/crypttab"
-    ),
-    dracut_keep_done!(),
-    dracut_tab_warn!("of kernel ${k##*/}"),
-    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+    each_kernel!(
+        dracut_keep_read!(
+            "-k \"${k##*/}\"",
+            "-k \"${k##*/}\" -f etc/cmdline.d/95resume.conf"
+        ),
+        dracut_tab_read!("-k \"${k##*/}\" -f etc/crypttab"),
+        dracut_keep_tab!(
+            "--kver \"${k##*/}\" ",
+            "",
+            "-k \"${k##*/}\" -f etc/crypttab"
+        ),
+        dracut_keep_done!(),
+        dracut_tab_warn!("of kernel ${k##*/}"),
+    )
 );
 
 /// openmamba's (docs/design/openmamba.md, "Kernel and initramfs"):
@@ -234,15 +253,13 @@ pub(crate) const DRACUT_EACH_KERNEL_TAB: &str = concat!(
 /// reads that same file, so the remade image keeps the restored one's
 /// modules and resume, as `DRACUT_EACH_KERNEL`'s do.  Only the option and
 /// the image's name differ (a unit test holds it to that).
-pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL: &str = concat!(
-    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
+pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL: &str = each_kernel!(
     "i=\"/boot/initramfs-${k##*/}.img\"; ",
     dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
     "dracut --force --hostonly ",
     dracut_keep_args!(),
     " \"$i\" \"${k##*/}\"; ",
     dracut_keep_done!(),
-    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
 );
 
 /// `OPENMAMBA_DRACUT_EACH_KERNEL` for a source with a crypttab (its
@@ -250,18 +267,18 @@ pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL: &str = concat!(
 /// on each of its dracut runs, each kernel's image named and read as there.
 pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL_TAB: &str = concat!(
     dracut_tab_fns!(),
-    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; ",
-    "i=\"/boot/initramfs-${k##*/}.img\"; ",
-    dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
-    dracut_tab_read!("-f etc/crypttab \"$i\""),
-    dracut_keep_tab!(
-        "--hostonly ",
-        " \"$i\" \"${k##*/}\"",
-        "-f etc/crypttab \"$i\""
-    ),
-    dracut_keep_done!(),
-    dracut_tab_warn!("of kernel ${k##*/}"),
-    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+    each_kernel!(
+        "i=\"/boot/initramfs-${k##*/}.img\"; ",
+        dracut_keep_read!("\"$i\"", "-f etc/cmdline.d/95resume.conf \"$i\""),
+        dracut_tab_read!("-f etc/crypttab \"$i\""),
+        dracut_keep_tab!(
+            "--hostonly ",
+            " \"$i\" \"${k##*/}\"",
+            "-f etc/crypttab \"$i\""
+        ),
+        dracut_keep_done!(),
+        dracut_tab_warn!("of kernel ${k##*/}"),
+    )
 );
 
 /// `DRACUT_ONE_IMAGE`'s script, with PRE before what it reads and POST
@@ -269,7 +286,7 @@ pub(crate) const OPENMAMBA_DRACUT_EACH_KERNEL_TAB: &str = concat!(
 /// with a crypttab: the crypttab lines kept too (`dracut_keep_tab`!), so PRE
 /// is before its first dracut and POST after its last.
 macro_rules! dracut_one_image {
-    ($pre:literal, $post:literal) => {
+    ($pre:expr, $post:expr) => {
         dracut_one_image!(
             @ "",
             $pre,
@@ -278,7 +295,7 @@ macro_rules! dracut_one_image {
             $post
         )
     };
-    (tab, $pre:literal, $post:literal) => {
+    (tab, $pre:expr, $post:expr) => {
         dracut_one_image!(
             @ dracut_tab_fns!(),
             $pre,
@@ -287,7 +304,7 @@ macro_rules! dracut_one_image {
             concat!($post, dracut_tab_warn!("$i"))
         )
     };
-    (@ $fns:expr, $pre:literal, $read:expr, $run:expr, $post:expr) => {
+    (@ $fns:expr, $pre:expr, $read:expr, $run:expr, $post:expr) => {
         concat!(
             $fns,
             "k=$1; i=$2; ",
@@ -299,6 +316,21 @@ macro_rules! dracut_one_image {
             $post,
             "exit \"$s\""
         )
+    };
+}
+
+/// `o`, the mode and owner of the image `i`; empty unless it is a regular
+/// file, not a link.
+macro_rules! image_mode {
+    () => {
+        "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; "
+    };
+}
+
+/// `image_mode`!'s `o` given back to `i`, when dracut's status `s` is 0.
+macro_rules! image_mode_back {
+    () => {
+        "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
     };
 }
 
@@ -362,26 +394,27 @@ pub(crate) const DRACUT_BSDTAR_READ: &str = dracut_bsdtar_read!();
 /// image here would drop the source's storage drivers and resume.
 pub(crate) const DRACUT_EACH_KERNEL_BSDTAR: &str = concat!(
     dracut_bsdtar_read!(),
-    "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; i=\"/boot/initrd-${k##*/}.img\"; l=; m=; a=; f=; ",
-    "if [ ! -f \"$i\" ]; then if [ -d \"/efi/Default\" ] || [ -d \"/boot/Default\" ] || [ -d \"/boot/efi/Default\" ]; then u=Default; ",
-    "elif [ -s \"/etc/machine-id\" ]; then read -r u < \"/etc/machine-id\"; [ \"$u\" != uninitialized ] || u=Default; else u=Default; fi; ",
-    "j=; for g in \"/efi/$u/${k##*/}/initrd\" \"/boot/$u/${k##*/}/initrd\" \"/boot/efi/$u/${k##*/}/initrd\" \"$k/initrd\" \"$k/initramfs.img\" \"/boot/initramfs-${k##*/}.img\" \"/usr/lib/modules/${k##*/}/initramfs.img\"; do [ -f \"$g\" ] && { j=$g; break; }; done; ",
-    "[ -n \"$j\" ] || for g in \"/boot/\"initr*\"${k##*/}\"*; do [ -f \"$g\" ] && j=$g; break; done; ",
-    "if [ -n \"$j\" ]; then echo \"${k##*/} has no $i: read $j instead, the image lsinitrd -k finds\" >&2; i=$j; ",
-    "else echo \"${k##*/} has no $i, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept\" >&2; fi; fi; ",
-    "if [ -f \"$i\" ]; then l=$(bko_ls \"$i\"); e=$?; ",
-    "[ \"$e\" -ne 2 ] || { echo \"$i: not read, for want of the tool above: stopped before dracut, which would make it again without its kernel modules and resume\" >&2; exit 2; }; ",
-    "[ \"$e\" -eq 0 ] && [ -n \"$l\" ] || { l=; echo \"$i: bsdtar can't read it: made again without its kernel modules and resume kept\" >&2; }; fi; ",
-    "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^\\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; ",
-    "for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do printf '%s\\n' \"$l\" | grep -qxF \"$d/modules.txt\" || continue; ",
-    "if bko_main \"$i\" 2>/dev/null | bsdtar -xOf - \"$d/modules.txt\" 2>/dev/null | grep -qx resume; then a=resume; ",
-    "r=$(bko_main \"$i\" 2>/dev/null | bsdtar -xOf - etc/cmdline.d/95resume.conf 2>/dev/null); ",
-    "[ -z \"$r\" ] || { f=$(mktemp) && printf '%s\\n' \"$r\" > \"$f\"; } || exit; fi; break; done; ",
-    "dracut --force --kver \"${k##*/}\" ",
-    dracut_keep_args!(),
-    "; ",
-    dracut_keep_done!(),
-    "[ \"$s\" -eq 0 ] || exit \"$s\"; n=$((n + 1)); done; [ \"$n\" -gt 0 ]"
+    each_kernel!(
+        "i=\"/boot/initrd-${k##*/}.img\"; l=; m=; a=; f=; ",
+        "if [ ! -f \"$i\" ]; then if [ -d \"/efi/Default\" ] || [ -d \"/boot/Default\" ] || [ -d \"/boot/efi/Default\" ]; then u=Default; ",
+        "elif [ -s \"/etc/machine-id\" ]; then read -r u < \"/etc/machine-id\"; [ \"$u\" != uninitialized ] || u=Default; else u=Default; fi; ",
+        "j=; for g in \"/efi/$u/${k##*/}/initrd\" \"/boot/$u/${k##*/}/initrd\" \"/boot/efi/$u/${k##*/}/initrd\" \"$k/initrd\" \"$k/initramfs.img\" \"/boot/initramfs-${k##*/}.img\" \"/usr/lib/modules/${k##*/}/initramfs.img\"; do [ -f \"$g\" ] && { j=$g; break; }; done; ",
+        "[ -n \"$j\" ] || for g in \"/boot/\"initr*\"${k##*/}\"*; do [ -f \"$g\" ] && j=$g; break; done; ",
+        "if [ -n \"$j\" ]; then echo \"${k##*/} has no $i: read $j instead, the image lsinitrd -k finds\" >&2; i=$j; ",
+        "else echo \"${k##*/} has no $i, nor an image where lsinitrd -k looks: dracut makes one with no kernel modules or resume kept\" >&2; fi; fi; ",
+        "if [ -f \"$i\" ]; then l=$(bko_ls \"$i\"); e=$?; ",
+        "[ \"$e\" -ne 2 ] || { echo \"$i: not read, for want of the tool above: stopped before dracut, which would make it again without its kernel modules and resume\" >&2; exit 2; }; ",
+        "[ \"$e\" -eq 0 ] && [ -n \"$l\" ] || { l=; echo \"$i: bsdtar can't read it: made again without its kernel modules and resume kept\" >&2; }; fi; ",
+        "for p in $(printf '%s\\n' \"$l\" | sed -n 's|^\\(\\(usr/\\)*lib/modules/[^ ]*\\.ko[.a-z0-9]*\\)$|\\1|p'); do [ -e \"/$p\" ] && b=${p##*/} && m=\"$m ${b%%.ko*}\"; done; ",
+        "for d in lib64/dracut lib/dracut usr/lib64/dracut usr/lib/dracut; do printf '%s\\n' \"$l\" | grep -qxF \"$d/modules.txt\" || continue; ",
+        "if bko_main \"$i\" 2>/dev/null | bsdtar -xOf - \"$d/modules.txt\" 2>/dev/null | grep -qx resume; then a=resume; ",
+        "r=$(bko_main \"$i\" 2>/dev/null | bsdtar -xOf - etc/cmdline.d/95resume.conf 2>/dev/null); ",
+        "[ -z \"$r\" ] || { f=$(mktemp) && printf '%s\\n' \"$r\" > \"$f\"; } || exit; fi; break; done; ",
+        "dracut --force --kver \"${k##*/}\" ",
+        dracut_keep_args!(),
+        "; ",
+        dracut_keep_done!(),
+    )
 );
 
 /// `DRACUT_EACH_KERNEL`'s dracut for one kernel and one image, both named:
@@ -400,19 +433,14 @@ pub(crate) const DRACUT_ONE_IMAGE: &str = dracut_one_image!("", "");
 /// (not a link) is read; with none, dracut's mode stays.  A failed chown or
 /// chmod is the script's failure.  Gentoo's alone (`gentoo_initramfs`):
 /// the other users of `DRACUT_ONE_IMAGE` keep it as it is.
-pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str = dracut_one_image!(
-    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
-    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
-);
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE: &str =
+    dracut_one_image!(image_mode!(), image_mode_back!());
 
 /// `DRACUT_ONE_IMAGE_KEEP_MODE` for a source with a crypttab: the mode and
 /// owner IMAGE had before the first dracut, put back after the last (user,
 /// 2026-12-14).
-pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE_TAB: &str = dracut_one_image!(
-    tab,
-    "o=; if [ -f \"$i\" ] && [ ! -h \"$i\" ]; then o=$(stat -c '%a %u:%g' \"$i\") || exit; fi; ",
-    "[ \"$s\" -ne 0 ] || [ -z \"$o\" ] || { chown \"${o#* }\" \"$i\" && chmod \"${o%% *}\" \"$i\"; } || s=$?; "
-);
+pub(crate) const DRACUT_ONE_IMAGE_KEEP_MODE_TAB: &str =
+    dracut_one_image!(tab, image_mode!(), image_mode_back!());
 
 /// `DRACUT_ONE_IMAGE` for a source with a crypttab (`dracut_keep_tab`!).
 pub(crate) const DRACUT_ONE_IMAGE_TAB: &str = dracut_one_image!(tab, "", "");
@@ -446,7 +474,44 @@ if [ -n \"$a\" ] && [ ! -e \"$c\" ]; then if [ -z \"$g\" ]; then w=$(mktemp) && 
 printf 'add_dracutmodules+=\" resume \"\\n' > \"$c\" || exit; fi; dracut-rebuild; s=$?; \
 u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 
-/// KaOS (docs/design/kaos.md): the images Limine's two entries boot,
+/// The dracut drop-in `c` in `d` (/etc/dracut.conf.d) that `KAOS_DRACUT` and
+/// `MOCACCINO_DRACUT` make while the system's own tool runs.  Its cleanup, the
+/// function `u`, run at most once: while `g` is set, `c` goes, and `d` gets
+/// back the mtime `e` keeps, or, made for the drop-in (`o`), is removed and
+/// /etc gets its own back, as `DRACUT_REBUILD_RESUME` does.  HUP, INT and
+/// TERM are ignored from its start.
+macro_rules! drop_in_away {
+    () => {
+        "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; "
+    };
+}
+
+/// Whether the drop-in can be made: a file of its name already there (a
+/// dangling symlink too) is left alone, and so is a `d` that is there but
+/// not a directory.
+macro_rules! drop_in_free {
+    () => {
+        "[ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }"
+    };
+}
+
+/// The drop-in's directory, made if need be, and what `u` needs to undo it.
+/// The signals are ignored while `d` is made until `u` knows to remove it,
+/// then trapped again, before the tool runs, which would inherit an ignored
+/// signal.
+macro_rules! drop_in_place {
+    () => {
+        concat!(
+            "e=$(mktemp) || exit; ",
+            "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; ",
+            "else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; ",
+            exit_on_signals!(),
+            "fi; "
+        )
+    };
+}
+
+/// `KaOS` (docs/design/kaos.md): the images Limine's two entries boot,
 /// `/boot/initramfs-linux.img` and `/boot/initramfs-linux-fallback.img`,
 /// remade as on the source, by linux's pacman hook (99-linux.hook's
 /// `/usr/share/libalpm/scripts/dracut-install`, which builds both for the
@@ -456,7 +521,7 @@ u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 /// (`DRACUT_EACH_KERNEL`'s --kver) would write an image nothing boots.
 ///
 /// Without the hook script: the same two dracut commands, for the one
-/// kernel with modules in /lib/modules (KaOS isn't usr-merged); more than
+/// kernel with modules in /lib/modules (`KaOS` isn't usr-merged); more than
 /// one, and which goes with vmlinuz-linux can't be told.  Only where linux's
 /// files are all there already (both images and /boot/vmlinuz-linux):
 /// otherwise the names are wrong for this system, and the step fails rather
@@ -464,46 +529,40 @@ u || [ \"$s\" -ne 0 ] || s=1; exit \"$s\"";
 ///
 /// What `DRACUT_EACH_KERNEL` keeps, kept here too (t2h-20261118T2037-e7d1):
 /// a host-only dracut in the rescue system's chroot takes the rescue
-/// kernel's loaded modules, and what that kernel has built in KaOS's may
+/// kernel's loaded modules, and what that kernel has built in `KaOS`'s may
 /// have as a module.  The hook takes no arguments, so the restored
 /// `/boot/initramfs-linux.img`'s kernel modules still in the tree
 /// (`dracut_keep_read`!) and its resume module go into a drop-in,
 /// `/etc/dracut.conf.d/zz-bko-holt-keep.conf` (`add_drivers`,
-/// `add_dracutmodules`), while the images are made, and it is removed after;
-/// dracut.conf.d gets back the mtime it had (or, made for it, is removed
-/// and /etc gets its mtime back), as `DRACUT_REBUILD_RESUME` does.  Not the
+/// `add_dracutmodules`), while the images are made, and it is removed after
+/// (`drop_in_away`!).  Not the
 /// image's 95resume.conf (not even read: `dracut_keep_read`! with one
 /// argument): both commands are --no-hostonly-cmdline, so resume= is
 /// Limine's command line's, as on the source.  dracut sources the drop-in
 /// as bash, so a module name outside [A-Za-z0-9_-] fails the step before
-/// anything is written.  A drop-in of that name already there (a dangling
-/// symlink too) is left alone and none is made; so where dracut.conf.d is
-/// there but not a directory.
+/// anything is written.
 ///
 /// The hook's script returns only its last command's status, so either way
 /// both images must be newer than a mark made before (dated 2 s back, past
 /// the coarse clock that stamps files), or the step fails.  The drop-in
 /// (with the mtimes put back), the mark and the other temporary file go on
-/// every exit, a signal's too: an EXIT trap, its cleanup run at most once,
-/// and HUP, INT and TERM exit 129, 130 and 143 (dash runs no EXIT trap on a
-/// fatal signal).  Those three are ignored from the cleanup's start, and
-/// while a dracut.conf.d is made for the drop-in until the cleanup knows to
-/// remove it (then trapped again, before the hook or dracut runs, which
-/// would inherit an ignored signal).
+/// every exit, a signal's too (an EXIT trap).
 pub(crate) const KAOS_DRACUT: &str = concat!(
     "h=/usr/share/libalpm/scripts/dracut-install; i=/boot/initramfs-linux.img; j=/boot/initramfs-linux-fallback.img; z=/boot/vmlinuz-linux; ",
     "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; g=; o=; ",
-    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
-    "trap 'u || echo \"KaOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
+    drop_in_away!(),
+    "trap 'u || echo \"KaOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\"' EXIT; ",
+    exit_on_signals!(),
     "w=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
     "if [ ! -x \"$h\" ]; then for x in \"$i\" \"$j\" \"$z\"; do [ -e \"$x\" ] || { echo \"KaOS: no $h, and no $x: not linux's images to remake\" >&2; exit 1; }; done; ",
     "n=0; for k in /lib/modules/*; do [ -d \"$k/kernel\" ] || continue; n=$((n + 1)); v=${k##*/}; done; ",
     "[ \"$n\" -eq 1 ] || { echo \"KaOS: no $h, and $n kernels with modules in /lib/modules, where $i is one kernel's\" >&2; exit 1; }; fi; ",
     dracut_keep_read!("\"$i\""),
-    "if [ -n \"$m$a\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }; then ",
+    "if [ -n \"$m$a\" ] && ",
+    drop_in_free!(),
+    "; then ",
     "case $m in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\ -]*) echo \"KaOS: a kernel module in $i has a name outside [A-Za-z0-9_-], not for $c\" >&2; exit 1 ;; esac; ",
-    "e=$(mktemp) || exit; ",
-    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
+    drop_in_place!(),
     "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$a\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$a\"; } > \"$c\" || exit 1; fi; ",
     "if [ -x \"$h\" ]; then \"$h\" </dev/null; s=$?; ",
     "else dracut -f --no-hostonly-cmdline \"$i\" --kver \"$v\" && dracut -f --no-hostonly --no-hostonly-cmdline \"$j\" --kver \"$v\"; s=$?; fi; ",
@@ -550,8 +609,9 @@ pub(crate) const KAOS_DRACUT: &str = concat!(
 /// `KAOS_DRACUT`.
 pub(crate) const MOCACCINO_DRACUT: &str = concat!(
     "d=/etc/dracut.conf.d; c=$d/zz-bko-holt-keep.conf; w=; e=; x=; g=; o=; B=; ",
-    "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; rm -f \"$c\" || return; if [ -n \"$o\" ]; then rmdir \"$d\" && touch -r \"$e\" /etc; else touch -r \"$e\" \"$d\"; fi; }; ",
-    "trap 'u || echo \"MocaccinoOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\" \"$x\" \"$B\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; ",
+    drop_in_away!(),
+    "trap 'u || echo \"MocaccinoOS: $c not taken away again\" >&2; rm -f \"$w\" \"$e\" \"$x\" \"$B\"' EXIT; ",
+    exit_on_signals!(),
     "command -v mocaccino-dracut >/dev/null || { echo \"MocaccinoOS: no mocaccino-dracut in the restored system\" >&2; exit 1; }; ",
     "h() { r=; printf '%s\\n' \"$l\" | sed -n '/^dracut modules:$/,/^=/p' | grep -qx crypt && r=crypt; for p in \"$@\"; do p=${p#/}; printf '%s\\n' \"$l\" | awk -v f=\"$p\" '$NF == f { y = 1 } END { exit !y }' && r=\"$r $p\"; done; printf '%s\\n' \"$r\"; }; ",
     "w=$(mktemp) && x=$(mktemp) && B=$(mktemp) && touch -d \"@$(($(date +%s) - 2))\" \"$w\" || exit; ",
@@ -566,10 +626,11 @@ pub(crate) const MOCACCINO_DRACUT: &str = concat!(
     "M=\"$M $m\"; [ -z \"$a\" ] || A=resume; K=\"$K $k\"; n=$((n + 1)); printf '%s|%s|%s\\n' \"$i\" \"$(h \"$@\")\" \"$v\" >> \"$x\" || exit; done; ",
     "[ \"$n\" -gt 0 ] || { echo \"MocaccinoOS: no /boot/kernel-*-mocaccino with its /boot/initramfs-*: no image of mocaccino-dracut's to remake\" >&2; exit 1; }; ",
     "m=; for b in $(printf '%s\\n' $M | sort -u); do y=1; if [ \"$n\" -gt 1 ]; then for k in $K; do modinfo -k \"$k\" \"$b\" >/dev/null 2>&1 || { y=; break; }; done; fi; [ -z \"$y\" ] || m=\"$m $b\"; done; ",
-    "if [ -n \"$m$A$P\" ] && [ ! -e \"$c\" ] && [ ! -L \"$c\" ] && { [ -d \"$d\" ] || { [ ! -e \"$d\" ] && [ ! -L \"$d\" ]; }; }; then ",
+    "if [ -n \"$m$A$P\" ] && ",
+    drop_in_free!(),
+    "; then ",
     "case $m in *[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\ -]*) echo \"MocaccinoOS: a kernel module in a restored image has a name outside [A-Za-z0-9_-], not for $c\" >&2; exit 1 ;; esac; ",
-    "e=$(mktemp) || exit; ",
-    "if [ -d \"$d\" ]; then touch -r \"$d\" \"$e\" && g=1 || exit; else trap '' HUP INT TERM; touch -r /etc \"$e\" && mkdir \"$d\" && o=1 && g=1 || exit; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; fi; ",
+    drop_in_place!(),
     "{ [ -z \"$m\" ] || printf 'add_drivers+=\" %s \"\\n' \"${m# }\"; [ -z \"$A\" ] || printf 'add_dracutmodules+=\" %s \"\\n' \"$A\"; [ -z \"$P\" ] || printf 'kernel_cmdline+=\" %s \"\\n' \"$P\"; } > \"$c\" || exit 1; fi; ",
     "mocaccino-dracut --rebuild-all </dev/null; s=$?; ",
     "u || { echo \"MocaccinoOS: $c not taken away again\" >&2; [ \"$s\" -ne 0 ] || s=1; }; ",
@@ -630,7 +691,7 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 /// (unmkinitramfs, in the chroot), its open mapping (`/dev/dm-N`, opened by
 /// assemble and still open: its key isn't needed) goes in a file of the
 /// rescue system's that is bound over T/proc/swaps while COMMAND runs,
-/// its line as the kernel's swap_show writes it: the path padded with
+/// its line as the kernel's `swap_show` writes it: the path padded with
 /// spaces to column 40 (at least one), then `partition` and tabs.  The
 /// hook reads the device with `grep ^/dev/ /proc/swaps | sort -rnk3 |
 /// head -n 1 | cut -d " " -f 1` (initramfs-tools' resume hook too), so a
@@ -652,7 +713,9 @@ unmkinitramfs \"$i\" \"$d\" 2>/dev/null; r=$(cat \"$d/conf/conf.d/zz-resume-auto
 pub(crate) const CRYPT_SWAPS_VIEW: &str = concat!(
     "set -f; t=$1; shift; n=; while [ $# -gt 0 ] && [ \"$1\" != -- ]; do n=\"$n $1\"; shift; done; [ $# -gt 1 ] || exit 2; shift; ",
     "v=$t/proc/swaps; f=; g=; k=; m=; h=; ",
-    "a() { trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; }; ",
+    "a() { ",
+    exit_on_signals!(),
+    "}; ",
     "u() { trap '' HUP INT TERM; [ -n \"$g\" ] || return 0; g=; umount \"$v\" || { echo \"$v: the view of the swaps not taken away\" >&2; return 1; }; }; ",
     "b() { [ -z \"$h\" ] || { h=; touch -r \"$m\" \"$t/tmp\" || { echo \"$t/tmp: its times not put back\" >&2; return 1; }; }; [ -z \"$m\" ] || rm -f \"$m\"; m=; }; ",
     "trap 'u; rm -f \"$f\"; b' EXIT; a; ",

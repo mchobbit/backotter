@@ -21,6 +21,8 @@
 pub use bko_holt::repofile::{percent_decode, percent_encode, url_password};
 
 use bko_holt::recovery::zeroize_string;
+use bko_holt::redact::{scrub_passwords, scrub_recovery_keys};
+use std::borrow::Cow;
 
 /// The secrets to take out of each line, wiped from memory when dropped.
 #[derive(Default)]
@@ -54,51 +56,47 @@ impl Redactor {
         self.secrets.is_empty()
     }
 
-    /// Learns a REST login's password as the URL holds it (ENCODED, its
-    /// percent-encoding as written): that text, its decoded bytes, and
-    /// the decoded bytes encoded again as bs1-rustic's `urlenc` writes
-    /// them (when either differs).  An empty one is no secret.
+    /// Learns a REST login's password from ENCODED, as the URL holds it: that
+    /// text, the password decoded, and that encoded again as bs1-rustic's
+    /// `urlenc` writes it (the URL may have lower-case hex, or encode a
+    /// character that needs none).  One that can't be decoded is learned only
+    /// as it is.
     pub fn learn_url_password(&mut self, encoded: &str) {
-        self.learn(encoded);
+        self.learn(encoded.to_string());
         if let Some(raw) = percent_decode(encoded) {
-            let again = percent_encode(raw.as_bytes());
-            self.learn(&again);
-            self.learn(&raw);
-            let mut raw = raw;
-            zeroize_string(&mut raw);
+            self.learn(percent_encode(raw.as_bytes()));
+            self.learn(raw);
         }
     }
 
-    /// Learns a password as it is (the repository's, for what hooks
-    /// write: docs/design/bko-backup.md, "Hooks"), and percent-encoded.
+    /// Learns a password as it is (the repository's, for what hooks write:
+    /// docs/design/bko-backup.md, "Hooks"), and percent-encoded.
     pub fn learn_password(&mut self, pw: &str) {
-        self.learn(pw);
-        let mut enc = percent_encode(pw.as_bytes());
-        if enc != pw {
-            self.learn(&enc);
-        }
-        zeroize_string(&mut enc);
+        self.learn(pw.to_string());
+        self.learn(percent_encode(pw.as_bytes()));
     }
 
-    fn learn(&mut self, s: &str) {
-        if s.is_empty() || self.secrets.iter().any(|k| k == s) {
-            return;
+    /// Takes FORM itself, not a copy: it is kept, to be wiped at the drop, or
+    /// wiped here.  An empty one is no secret.
+    fn learn(&mut self, mut form: String) {
+        if form.is_empty() || self.secrets.contains(&form) {
+            zeroize_string(&mut form);
+        } else {
+            let at = self.secrets.partition_point(|f| f.len() >= form.len());
+            self.secrets.insert(at, form);
         }
-        self.secrets.push(s.to_string());
-        // Longest first: a form that holds another goes whole.
-        self.secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     }
 
     /// LINE with every secret written as `***`, then bko-holt's scrubs.
     pub fn line(&self, line: &str) -> String {
-        let mut out = line.to_string();
-        for s in &self.secrets {
-            if out.contains(s.as_str()) {
-                out = out.replace(s.as_str(), "***");
+        let mut text = Cow::Borrowed(line);
+        for form in &self.secrets {
+            // Most lines hold none, and replace() would copy them all the same.
+            if text.contains(form) {
+                text = Cow::Owned(text.replace(form, "***"));
             }
         }
-        let out = bko_holt::redact::scrub_passwords(&out).into_owned();
-        bko_holt::redact::scrub_recovery_keys(&out).into_owned()
+        scrub_recovery_keys(&scrub_passwords(&text)).into_owned()
     }
 }
 

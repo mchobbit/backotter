@@ -56,7 +56,7 @@ pub fn arch() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
-        a => a,
+        other => other,
     }
 }
 
@@ -72,78 +72,62 @@ pub struct Source {
     pub files: Vec<(String, PathBuf, String)>,
 }
 
-/// The bundle around FOLDER, for ARCH: `FOLDER/SHA256SUMS` (names plain,
-/// or under `linux-ARCH/` with the files in `FOLDER/linux-ARCH/`), else
-/// `FOLDER/../SHA256SUMS` naming `linux-ARCH/NAME` (FOLDER being that
-/// `linux-ARCH`).
+/// The bundle around FOLDER, for ARCH: `FOLDER/SHA256SUMS`, else (FOLDER
+/// being the tarball's `linux-ARCH`) `FOLDER/../SHA256SUMS`.  Either names
+/// the files plain (they are beside it) or under `linux-ARCH/`.
 ///
 /// # Errors
 ///
 /// No sums, or sums that don't name the three programs for ARCH.
 pub fn find(folder: &Path, arch: &str) -> Result<Source, Stop> {
+    // autorewritten
     let mut tried = Vec::new();
-    let mut candidates = vec![folder.to_path_buf()];
-    if let Some(up) = folder.parent() {
-        candidates.push(up.to_path_buf());
-    }
-    for top in candidates {
+    for top in folder.ancestors().take(2) {
         let sums = top.join(SUMS);
-        tried.push(sums.display().to_string());
-        let Ok(text) = std::fs::read_to_string(&sums) else {
-            continue;
-        };
-        let mut files = Vec::new();
-        for l in text.lines().filter(|l| !l.trim().is_empty()) {
-            let Some((hash, name)) = l.split_once("  ").or_else(|| l.split_once(" *")) else {
-                return Err(fail(format!(
-                    "{}: {l:?} isn't `HASH  NAME`",
-                    sums.display()
-                )));
-            };
-            let name = name.trim_end();
-            if !crate::rustic::parse::is_id(hash) {
-                return Err(fail(format!(
-                    "{}: {l:?} isn't `HASH  NAME`",
-                    sums.display()
-                )));
-            }
-            let (dir, base) = match name.split_once('/') {
-                Some((d, b)) => (Some(d), b),
-                None => (None, name),
-            };
-            if dir.is_some_and(|d| d != format!("linux-{arch}")) {
-                continue;
-            }
-            if !FILES.contains(&base) && base != GET {
-                continue;
-            }
-            let at = match dir {
-                Some(d) => top.join(d).join(base),
-                None => top.join(base),
-            };
-            files.push((base.to_string(), at, hash.to_string()));
+        match std::fs::read_to_string(&sums) {
+            Ok(text) => return source_named_by(sums, &text, top, arch),
+            // (Also one that can't be read, or isn't text.)
+            Err(_) => tried.push(sums.display().to_string()),
         }
-        for need in FILES.into_iter().chain([GET]) {
-            let n = files.iter().filter(|(n, _, _)| n == need).count();
-            if n > 1 {
-                return Err(fail(format!(
-                    "{} names {need} for linux-{arch} twice",
-                    sums.display()
-                )));
-            }
-            if n == 0 && need != GET {
-                return Err(fail(format!(
-                    "{} doesn't name {need} for linux-{arch}",
-                    sums.display()
-                )));
-            }
-        }
-        return Ok(Source { sums, files });
     }
     Err(fail(format!(
         "no bundle here: none of {} is there (run the bko-backup of a backup-bin set, from its tarball or a stick)",
         tried.join(", ")
     )))
+}
+
+/// The bundle for ARCH that TEXT, what SUMS in the folder TOP holds, names.
+/// Other architectures' files and other names are passed over.
+fn source_named_by(sums: PathBuf, text: &str, top: &Path, arch: &str) -> Result<Source, Stop> {
+    // autorewritten
+    let at = sums.display();
+    let ours = format!("linux-{arch}");
+    let mut files = Vec::new();
+    for l in text.lines().filter(|l| !l.trim().is_empty()) {
+        let (hash, name) = l
+            .split_once("  ")
+            .or_else(|| l.split_once(" *"))
+            .filter(|(hash, _)| crate::rustic::parse::is_id(hash))
+            .ok_or_else(|| fail(format!("{at}: {l:?} isn't `HASH  NAME`")))?;
+        let name = name.trim_end();
+        let base = match name.split_once('/') {
+            Some((dir, base)) if dir == ours => base,
+            Some(_) => continue,
+            None => name,
+        };
+        if FILES.contains(&base) || base == GET {
+            files.push((base.to_string(), top.join(name), hash.to_string()));
+        }
+    }
+    for need in FILES.into_iter().chain([GET]) {
+        match files.iter().filter(|(name, _, _)| name == need).count() {
+            1 => {}
+            0 if need == GET => {}
+            0 => return Err(fail(format!("{at} doesn't name {need} for {ours}"))),
+            _ => return Err(fail(format!("{at} names {need} for {ours} twice"))),
+        }
+    }
+    Ok(Source { sums, files })
 }
 
 /// Each file of SRC read and checked against its sum; RUNNING, the
@@ -154,24 +138,24 @@ pub fn find(folder: &Path, arch: &str) -> Result<Source, Stop> {
 /// A file that can't be read or has another sum; another bko-backup
 /// running.
 fn read_checked(src: &Source, running: &[u8]) -> Result<Vec<(String, Vec<u8>, String)>, Stop> {
+    // autorewritten
     let mut out = Vec::new();
-    for (name, at, want) in &src.files {
-        let b = std::fs::read(at).map_err(|e| fail(format!("{}: {e}", at.display())))?;
-        let got = bko_holt::bytes::sha256_hex(&b);
+    for (name, path, want) in &src.files {
+        let at = path.display();
+        let bytes = std::fs::read(path).map_err(|e| fail(format!("{at}: {e}")))?;
+        let got = bko_holt::bytes::sha256_hex(&bytes);
         if got != *want {
             return Err(fail(format!(
-                "{} has SHA-256 {got}, {} says {want}: the bundle is damaged",
-                at.display(),
+                "{at} has SHA-256 {got}, {} says {want}: the bundle is damaged",
                 src.sums.display()
             )));
         }
-        if name == BACKUP && b != running {
+        if name == BACKUP && bytes != running {
             return Err(fail(format!(
-                "this bko-backup isn't the bundle's {}: run that one instead",
-                at.display()
+                "this bko-backup isn't the bundle's {at}: run that one instead"
             )));
         }
-        out.push((name.clone(), b, got));
+        out.push((name.clone(), bytes, got));
     }
     Ok(out)
 }

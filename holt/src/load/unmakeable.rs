@@ -24,7 +24,7 @@
 
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
-use super::layout::Layout;
+use super::layout::{Disk, Layout};
 use super::writetable;
 use crate::json::Value;
 use crate::other::{Family, softraid};
@@ -321,116 +321,149 @@ fn unplaced(l: &Layout) -> Vec<(String, String)> {
 /// Why the system L was dumped from needs its disk N, if it does: it can't
 /// be left out then.
 fn needed(l: &Layout, n: &str) -> Option<String> {
+    // autorewritten
     let one = [n.to_string()];
-    let on = |d: &str| d != n && l.on_disks(d, &one, 0);
-    for (list, what) in [("md_arrays", "the md array"), ("dm_devices", "the volume")] {
-        let mut over = l.arr(&["storage", list]).iter();
-        if let Some(x) = over.find_map(|x| s(x, "name").filter(|x| on(x))) {
-            return Some(format!("{what} {x} is on it"));
-        }
-    }
-    if let Some(vg) = l
-        .arr(&["storage", "lvm", "volume_groups"])
-        .iter()
-        .find(|g| {
-            let mut pvs = arr(g, &["physical_volumes"]).iter();
-            pvs.any(|p| s(p, "device").is_some_and(|d| l.on_disks(d, &one, 0)))
-        })
-    {
-        return Some(format!(
-            "the volume group {} is on it",
-            s(vg, "name").unwrap_or_default()
-        ));
-    }
-    let mut volumes = l.arr(&["storage", "softraid_volumes"]).iter();
-    if let Some(x) = volumes.find(|x| {
-        let chunks = arr(x, &["softraid", "chunks"]).iter();
-        let mut under = chunks.chain(x.at(&["softraid", "key_disk"]));
-        under.any(|c| c.as_str().is_some_and(|c| l.on_disks(c, &one, 0)))
-    }) {
-        return Some(format!(
-            "the softraid volume {} is on it",
-            s(x, "name").unwrap_or_default()
-        ));
+    let on = |dev: &str| l.on_disks(dev, &one, 0);
+    if let Some(stack) = stack_on(l, n, on) {
+        return Some(stack);
     }
     let disk = l.disk(n)?;
-    // (On a disklabel's partition or in GELI too.)
-    let names = std::iter::once(&disk.name).chain(disk.parts.iter().map(|p| &p.name));
-    let label = l
-        .device(n)
-        .map_or(&[][..], |d| arr(d, &["label_partitions"]));
-    let mut contents = std::iter::once(&disk.content)
-        .chain(disk.parts.iter().map(|p| &p.content))
-        .chain(names.filter_map(|p| l.device(p)?.at(&["geli", "content"])))
-        .chain(label.iter().filter_map(|p| p.get("content")));
-    if contents.any(|c| s(c, "type") == Some("zfs_member")) {
+    if holds_vdev(l, disk) {
         return Some("a ZFS pool's vdev is on it".to_string());
     }
     let mut logs = l.arr(&["storage", "xfs_external_logs"]).iter();
-    if logs.any(|x| s(x, "log_device").is_some_and(|d| l.on_disks(d, &one, 0))) {
+    if logs.any(|x| s(x, "log_device").is_some_and(on)) {
         return Some("another filesystem's log is on it".to_string());
     }
-    let system = |p: &&String| {
-        let top = |x: &str| **p == x || p.starts_with(&format!("{x}/"));
-        matches!(p.as_str(), "/" | "/efi" | "/esp" | "/var" | "/nix" | "/gnu")
-            || ["/boot", "/usr", "/etc"].into_iter().any(top)
-    };
-    if let Some(p) = mounted(l, n).iter().find(system) {
+    if let Some(p) = mounted(l, n).iter().find(|p| is_systems(p)) {
         return Some(format!("the system's {p} is on it"));
     }
-    if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| system(&p)) {
+    if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| is_systems(p)) {
         return Some(format!("the system's {p} may be on it ({why})"));
     }
-    let other = Family::of_layout(&l.v).is_some();
-    let boots = |d: &Value| {
-        d.at(&["boot_code", "kind"])
-            .and_then(Value::as_str)
-            .is_some_and(|k| {
-                matches!(k, "grub2" | "grub-legacy" | "syslinux" | "lilo") || other && k != "none"
-            })
+    boots_alone(l, n).then(|| "the boot loader's first sector is on no other disk".to_string())
+}
+
+/// `needed`, for an md array, a volume, a volume group or a softraid volume
+/// of L's that is on its disk N, even if on other disks too: the first.  ON:
+/// whether a device is on N.
+fn stack_on(l: &Layout, n: &str, on: impl Fn(&str) -> bool) -> Option<String> {
+    // autorewritten
+    for (list, what) in [("md_arrays", "the md array"), ("dm_devices", "the volume")] {
+        let mut names = l
+            .arr(&["storage", list])
+            .iter()
+            .filter_map(|x| s(x, "name"));
+        // (ON says it of N itself too.)
+        if let Some(x) = names.find(|x| *x != n && on(x)) {
+            return Some(format!("{what} {x} is on it"));
+        }
+    }
+    let has_pv = |vg: &&Value| {
+        let mut pvs = arr(vg, &["physical_volumes"]).iter();
+        pvs.any(|p| s(p, "device").is_some_and(&on))
     };
-    let disks = l.arr(&["storage", "disks"]);
-    let has = |d: &&Value| boots(d);
-    let bios = l.v.at(&["firmware", "mode"]).and_then(Value::as_str) != Some("uefi");
-    let ours = disks.iter().filter(has).any(|d| s(d, "name") == Some(n));
-    (bios && ours && disks.iter().filter(has).count() == 1)
-        .then(|| "the boot loader's first sector is on no other disk".to_string())
+    let mut vgs = l.arr(&["storage", "lvm", "volume_groups"]).iter();
+    if let Some(vg) = vgs.find(has_pv) {
+        let name = s(vg, "name").unwrap_or_default();
+        return Some(format!("the volume group {name} is on it"));
+    }
+    let has_chunk = |x: &&Value| {
+        let chunks = arr(x, &["softraid", "chunks"]).iter();
+        let mut under = chunks.chain(x.at(&["softraid", "key_disk"]));
+        under.any(|c| c.as_str().is_some_and(&on))
+    };
+    let mut volumes = l.arr(&["storage", "softraid_volumes"]).iter();
+    let x = volumes.find(has_chunk)?;
+    let name = s(x, "name").unwrap_or_default();
+    Some(format!("the softraid volume {name} is on it"))
+}
+
+/// Whether a ZFS pool's vdev is on DISK of L or on a partition of it, in GELI
+/// too, or on a disklabel's partition.
+fn holds_vdev(l: &Layout, disk: &Disk) -> bool {
+    // autorewritten
+    let zfs = Some("zfs_member");
+    let in_geli = |name: &str| {
+        let device = l.device(name);
+        device.is_some_and(|d| d.str_at(&["geli", "content", "type"]) == zfs)
+    };
+    let on_label = |d: &Value| {
+        let mut parts = arr(d, &["label_partitions"]).iter();
+        parts.any(|p| p.str_at(&["content", "type"]) == zfs)
+    };
+    let mut parts = disk.parts.iter();
+    s(&disk.content, "type") == zfs
+        || in_geli(&disk.name)
+        || parts.any(|p| s(&p.content, "type") == zfs || in_geli(&p.name))
+        || l.device(&disk.name).is_some_and(on_label)
+}
+
+/// Whether the system can't do without what is mounted at PATH.
+fn is_systems(path: &str) -> bool {
+    let in_top = |top: &str| {
+        let rest = path.strip_prefix(top);
+        rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+    };
+    matches!(path, "/" | "/efi" | "/esp" | "/var" | "/nix" | "/gnu")
+        || ["/boot", "/usr", "/etc"].into_iter().any(in_top)
+}
+
+/// Whether N alone of L's disks has a boot loader's first sector, and the
+/// system wasn't started by UEFI, as far as the dump says.
+fn boots_alone(l: &Layout, n: &str) -> bool {
+    // autorewritten
+    if l.str_at(&["firmware", "mode"]) == Some("uefi") {
+        return false;
+    }
+    let other = Family::of_layout(&l.v).is_some();
+    let has_loader = |d: &&Value| match d.str_at(&["boot_code", "kind"]) {
+        Some("grub2" | "grub-legacy" | "syslinux" | "lilo") => true,
+        // (Another system's own code is one, whatever it is called.)
+        Some(kind) => other && kind != "none",
+        None => false,
+    };
+    let mut disks = l.arr(&["storage", "disks"]).iter().filter(has_loader);
+    disks.next().is_some_and(|d| s(d, "name") == Some(n)) && disks.next().is_none()
 }
 
 /// Whether --leave-out-disk may leave out the disk N of L, of a system that
 /// is no tree of its own: only one load can't make, and the system doesn't
 /// need.  The note that says what comes of it, or why not.
 pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
-    let d = l.arr(&["storage", "disks"]);
-    why(&l.v, d.iter().find(|d| s(d, "name") == Some(n))?)?;
-    if let Some(w) = needed(l, n) {
-        return Some(Err(w));
+    // autorewritten
+    let mut disks = l.arr(&["storage", "disks"]).iter();
+    why(&l.v, disks.find(|d| s(d, "name") == Some(n))?)?;
+    if let Some(need) = needed(l, n) {
+        return Some(Err(need));
     }
-    let at = mounted(l, n);
-    let mut said = String::new();
-    if !at.is_empty() {
-        said += &format!(
-            "; it was mounted at {0}, or is by fstab: what the backup has under {0} is restored into the filesystem above, which needs the room for it",
-            at.join(", ")
-        );
-    }
-    let swap = [
-        ("swaps", "device", "file"),
-        ("fstab", "resolves_to", "spec"),
-    ]
-    .into_iter()
-    .any(|(k, dev, name)| {
-        l.arr(&["storage", k])
-            .iter()
-            .any(|e| (k == "swaps" || s(e, "type") == Some("swap")) && is_on(l, e, dev, name, n))
-    });
-    if swap {
+    let at = mounted(l, n).join(", ");
+    let mut said = if at.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; it was mounted at {at}, or is by fstab: what the backup has under {at} is restored into the filesystem above, which needs the room for it"
+        )
+    };
+    if was_swap(l, n) {
         said += "; it was swap";
     }
-    let opt = Family::of_layout(&l.v).map_or("nofail", |_| "noauto");
+    let option = if Family::of_layout(&l.v).is_some() {
+        "noauto"
+    } else {
+        "nofail"
+    };
     Some(Ok(format!(
-        "{said}; the restored fstab's lines for it stay, if it has any: take them out, or give them {opt}, before booting without that disk"
+        "{said}; the restored fstab's lines for it stay, if it has any: take them out, or give them {option}, before booting without that disk"
     )))
+}
+
+/// Whether L's disk N, or a partition of it, was swap or is by fstab.
+fn was_swap(l: &Layout, n: &str) -> bool {
+    let mut swaps = l.arr(&["storage", "swaps"]).iter();
+    let mut fstab = l.arr(&["storage", "fstab"]).iter();
+    swaps.any(|e| is_on(l, e, "device", "file", n))
+        || fstab.any(|e| s(e, "type") == Some("swap") && is_on(l, e, "resolves_to", "spec", n))
 }
 
 /// How to clear the older GPT under what is on N itself, a THING ("disk" or

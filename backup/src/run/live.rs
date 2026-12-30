@@ -590,35 +590,36 @@ impl Host for System {
     }
 
     fn build_tree(&mut self, plan: &Plan, say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
-        let o = build::Options::new(self.holt()?);
-        let t = build::Tree::build(plan, &o, say)?;
-        let dir = t.dir.clone();
-        self.tree = Some(t);
+        let tree = build::Tree::build(plan, &build::Options::new(self.holt()?), say)?;
+        let dir = tree.dir.clone();
+        self.tree = Some(tree);
         Ok(dir)
     }
 
     fn release_tree(&mut self) -> Vec<String> {
-        self.tree
-            .take()
-            .map(|mut t| t.release())
-            .unwrap_or_default()
+        match self.tree.take() {
+            Some(mut tree) => tree.release(),
+            None => Vec::new(),
+        }
     }
 
     fn snap_facts(&mut self, layout: &Value, tree: &Plan) -> snap::Facts {
+        // autorewritten
         let mut zfs = snap::zfs_live::facts(&snap::zfs::wanted(&tree.entries));
         zfs.held.clone_from(&self.swept.zfs_live);
+        let btrfs = snap::btrfs::filesystems(layout)
+            .into_iter()
+            .map(|f| {
+                let facts = snap::btrfs::Facts {
+                    usage: btrfs_usage(&f.uuid),
+                    carriers: carriers(&f.uuid),
+                    held: self.swept.btrfs_live.get(&f.uuid).cloned(),
+                };
+                (f.uuid, facts)
+            })
+            .collect();
         snap::Facts {
-            btrfs: snap::btrfs::filesystems(layout)
-                .into_iter()
-                .map(|f| {
-                    let facts = snap::btrfs::Facts {
-                        usage: btrfs_usage(&f.uuid),
-                        carriers: carriers(&f.uuid),
-                        held: self.swept.btrfs_live.get(&f.uuid).cloned(),
-                    };
-                    (f.uuid, facts)
-                })
-                .collect(),
+            btrfs,
             swap_files: swap_files(),
             zfs,
             lvm: snap::lvm_live::facts(&snap::lvm_vgs(layout, &tree.entries)),
@@ -631,6 +632,7 @@ impl Host for System {
         stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<snap::Taken, Stop> {
+        // autoreviewed: original kept
         // The watch from the first LVM snapshot made on.
         self.lvm_snaps
             .watch(sp.thin_stop_pct, snap::lvm_live::WATCH_EVERY);
@@ -652,8 +654,10 @@ impl Host for System {
         sp: &snap::SnapPlan,
         say: &mut dyn FnMut(&str),
     ) -> Result<snap::Taken, Stop> {
-        let mut taken = snap::Taken::default();
+        // autorewritten
+        let _ = say;
         let holt = self.holt()?;
+        let mut taken = snap::Taken::default();
         for g in &sp.groups {
             match g {
                 snap::Group::Btrfs(p) => self.snaps.views(p, &mut taken),
@@ -662,7 +666,6 @@ impl Host for System {
             }
             .map_err(|e| snapshot_failed(&e))?;
         }
-        let _ = say;
         Ok(taken)
     }
 
@@ -671,20 +674,21 @@ impl Host for System {
     }
 
     fn still_ro(&mut self, from: &str) -> bool {
-        ns::read_lossy("/proc/thread-self/mountinfo").is_ok_and(|t| {
-            bko_holt::mounts::parse_mountinfo(&t)
-                .iter()
-                .rev()
-                .find(|m| m.target == from)
-                .is_some_and(|m| m.super_options.split(',').next() == Some("ro"))
-        })
+        let Ok(info) = ns::read_lossy("/proc/thread-self/mountinfo") else {
+            return false;
+        };
+        // The last there is the one on top.
+        bko_holt::mounts::parse_mountinfo(&info)
+            .iter()
+            .rfind(|m| m.target == from)
+            .is_some_and(|m| m.super_options.split(',').next() == Some("ro"))
     }
 
     fn release_snapshots(&mut self) -> Vec<String> {
-        let mut out = self.lvm_snaps.release();
-        out.extend(self.zfs_snaps.release());
-        out.extend(self.snaps.release());
-        out
+        let mut said = self.lvm_snaps.release();
+        said.extend(self.zfs_snaps.release());
+        said.extend(self.snaps.release());
+        said
     }
 
     fn watch_flag(&self) -> Option<&'static AtomicBool> {
@@ -704,10 +708,7 @@ impl Host for System {
     }
 
     fn stick_media(&mut self) -> Option<&mut dyn crate::stick::Media> {
-        Some(
-            self.stick
-                .get_or_insert_with(crate::stick::live::Live::default),
-        )
+        Some(self.stick.get_or_insert_default())
     }
 
     fn target_room(&self) -> Option<TargetRoom> {
@@ -719,13 +720,10 @@ impl Host for System {
     /// As bko-holt's dump reads them.
     fn host_facts(&self) -> Value {
         let sys = Sys::host();
-        let dmi = Obj::new().set(
-            "product_uuid",
-            sys.read_trim("/sys/class/dmi/id/product_uuid"),
-        );
-        let host = Obj::new()
-            .set("hostname", sys.read_trim("/proc/sys/kernel/hostname"))
-            .set("dmi", dmi);
+        let uuid = sys.read_trim("/sys/class/dmi/id/product_uuid");
+        let hostname = sys.read_trim("/proc/sys/kernel/hostname");
+        let dmi = Obj::new().set("product_uuid", uuid);
+        let host = Obj::new().set("hostname", hostname).set("dmi", dmi);
         Obj::new().set("host", host).build()
     }
 
@@ -772,21 +770,20 @@ fn sys_u64(p: &Path) -> Option<u64> {
 /// devices' sizes, less what its chunks hold, and its data chunks' free
 /// space.  None: something couldn't be read.
 fn btrfs_usage(uuid: &str) -> Option<snap::btrfs::Usage> {
+    // autorewritten
     let base = Path::new("/sys/fs/btrfs").join(uuid);
     let mut size = 0u64;
-    for d in std::fs::read_dir(base.join("devices")).ok()? {
-        let d = d.ok()?;
-        size = size.checked_add(sys_u64(&d.path().join("size"))?.checked_mul(512)?)?;
+    for device in std::fs::read_dir(base.join("devices")).ok()? {
+        let sectors = sys_u64(&device.ok()?.path().join("size"))?;
+        // In sectors of 512 bytes, whatever the device's own are.
+        size = size.checked_add(sectors.checked_mul(512)?)?;
     }
+    let chunks = |kind: &str, what: &str| sys_u64(&base.join("allocation").join(kind).join(what));
     let mut allocated = 0u64;
-    for k in ["data", "metadata", "system"] {
-        allocated = allocated.checked_add(sys_u64(
-            &base.join("allocation").join(k).join("disk_total"),
-        )?)?;
+    for kind in ["data", "metadata", "system"] {
+        allocated = allocated.checked_add(chunks(kind, "disk_total")?)?;
     }
-    let data = base.join("allocation/data");
-    let data_free =
-        sys_u64(&data.join("disk_total"))?.saturating_sub(sys_u64(&data.join("disk_used"))?);
+    let data_free = chunks("data", "disk_total")?.saturating_sub(chunks("data", "disk_used")?);
     (size > 0).then_some(snap::btrfs::Usage {
         size,
         unallocated: size.saturating_sub(allocated),
@@ -798,46 +795,41 @@ fn btrfs_usage(uuid: &str) -> Option<snap::btrfs::Usage> {
 /// /dev/null`: the devices themselves, not a cache).  None: blkid
 /// couldn't tell.
 fn carriers(uuid: &str) -> Option<Vec<String>> {
-    let blkid = tool::which("blkid")?;
-    let o = tool::run(
-        &blkid.into(),
-        &[
-            "-c".into(),
-            "/dev/null".into(),
-            "-o".into(),
-            "device".into(),
-            "-t".into(),
-            format!("UUID={uuid}"),
-        ],
+    // autorewritten
+    use crate::rustic::exec::End;
+    let tag = format!("UUID={uuid}");
+    let o = tool::system(
+        "blkid",
+        &["-c", "/dev/null", "-o", "device", "-t", &tag],
         Duration::from_secs(60),
     )
     .ok()?;
-    match o.end {
-        // 2: none found.
-        crate::rustic::exec::End::Exit(0 | 2) => {}
-        _ => return None,
+    // 2: none found.
+    if !matches!(o.end, End::Exit(0 | 2)) {
+        return None;
     }
     o.stdout
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(|l| {
-            let p = std::fs::canonicalize(l).ok()?;
-            p.file_name().map(|n| n.to_string_lossy().into_owned())
+        .map(|node| {
+            let device = std::fs::canonicalize(node).ok()?;
+            Some(device.file_name()?.to_string_lossy().into_owned())
         })
         .collect()
 }
 
 /// The active swap files (`/proc/swaps`'s `file` lines).
 fn swap_files() -> Vec<String> {
+    // autorewritten
     ns::read_lossy("/proc/swaps")
         .unwrap_or_default()
         .lines()
         .skip(1)
         .filter_map(|l| {
-            let mut w = l.split_whitespace();
-            let name = w.next()?;
-            (w.next() == Some("file")).then(|| name.replace("\\040", " "))
+            let mut fields = l.split_whitespace();
+            let (name, kind) = (fields.next()?, fields.next()?);
+            (kind == "file").then(|| name.replace("\\040", " "))
         })
         .collect()
 }

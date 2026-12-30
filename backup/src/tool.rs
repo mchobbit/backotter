@@ -1,10 +1,13 @@
-//! The system's own tools (mount, zpool, zfs, lvs, btrfs, clr-boot-manager,
-//! systemd-detect-virt) run as children: found in the system's own
-//! directories only (never the caller's PATH), with an environment of
-//! their own (`PATH` those directories, `LC_ALL=C`), standard input empty,
-//! a timeout, and the parent-death signal rustic-bko's calls get
-//! (rustic/exec.rs).  They run in the tool's mount namespace, so a mount
-//! one makes is the tool's alone.
+//! Runs the system's own tools (mount, zpool, zfs, lvs, btrfs,
+//! clr-boot-manager, systemd-detect-virt) as children, and bko-holt the same
+//! way.  The tools are looked for in the system's own directories only, never
+//! in the caller's `PATH`.
+//!
+//! A child's environment is its own: `PATH` (those directories) and
+//! `LC_ALL=C`, since its output is parsed.  Like rustic-bko (rustic/exec.rs),
+//! it has an empty standard input and a timeout, and gets a SIGTERM should
+//! bko-backup die first (Linux).  It runs in bko-backup's mount namespace:
+//! what it mounts, only bko-backup and its children see.
 
 use crate::program::Program;
 use crate::rustic::exec::{self, Call, End};
@@ -15,14 +18,16 @@ use std::time::Duration;
 /// Where the system's tools are looked for, in this order.
 pub const DIRS: &[&str] = &["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
-/// The children's `PATH`.
+/// The children's `PATH`: `DIRS`.
 pub const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
-/// NAME in `DIRS`: the first that is an executable file.
+/// NAME's path in the first of `DIRS` that has it as a program: a regular
+/// file, or a link to one, that someone may execute.  An absolute NAME is that
+/// path, whatever the directory.
 pub fn which(name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    DIRS.iter().map(|d| Path::new(d).join(name)).find(|p| {
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    DIRS.iter().map(|dir| Path::new(dir).join(name)).find(|at| {
+        std::fs::metadata(at).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     })
 }
 

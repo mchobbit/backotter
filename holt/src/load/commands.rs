@@ -272,201 +272,68 @@ impl Built {
     /// The problems in their order, each with its code (`other` where its
     /// site has none yet).
     pub fn coded_problems(&self) -> Problems {
+        let coded = |t: &String| self.codes.iter().find(|p| p.text == *t).cloned();
         self.problems
             .iter()
-            .map(|t| {
-                self.codes
-                    .iter()
-                    .find(|p| p.text == *t)
-                    .cloned()
-                    .unwrap_or_else(|| t.into())
-            })
+            .map(|t| coded(t).unwrap_or_else(|| t.into()))
             .collect()
     }
 
     /// The notes, as `coded_problems`.
     pub fn coded_notes(&self) -> Notes {
+        let coded = |t: &String| self.note_codes.iter().find(|n| n.text == *t).cloned();
         self.notes
             .iter()
-            .map(|t| {
-                self.note_codes
-                    .iter()
-                    .find(|n| n.text == *t)
-                    .cloned()
-                    .unwrap_or_else(|| t.into())
-            })
+            .map(|t| coded(t).unwrap_or_else(|| t.into()))
             .collect()
     }
 }
 
+/// The plan of LAYOUT onto MAPPING's targets.  The steps' order counts: each
+/// adds its problems and notes to the lists, and uses what those before it
+/// found out.
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
+    // autorewritten
     // A filesystem that was hidden where fstab has it, but read at another
     // place, comes back there (load/elsewhere.rs).
     let mut hidden = crate::covered::Hidden::of(&layout.v);
     let (settled, moved) = super::elsewhere::settle(layout, &mut hidden).unzip();
-    let dumped = layout;
-    let layout = settled.as_ref().unwrap_or(layout);
     let mut b = Builder {
-        layout,
-        dumped,
-        opts,
-        names: Names {
-            layout,
-            mapping,
-            made: BTreeMap::new(),
-            nowhere: RefCell::default(),
-        },
-        problems: vec![],
-        notes: vec![],
-        codes: vec![],
-        note_codes: vec![],
-        closers: vec![],
-        openers: vec![],
-        undo: vec![],
-        opened: vec![],
-        kept: vec![],
-        pools: vec![],
-        filesystems: vec![],
-        datasets: vec![],
-        mount_points: vec![],
-        mounted_later: vec![],
-        fam: crate::other::Family::of_layout(&layout.v),
-        btrfs: BTreeMap::new(),
-        not_made: BTreeMap::new(),
-        readonly_later: vec![],
-        rules_later: vec![],
-        zfs_mounted: std::cell::OnceCell::new(),
-        be_mounts: vec![],
-        be_restored: vec![],
-        key_asks: vec![],
-        luks_anew: vec![],
-        key_files_added: BTreeMap::new(),
-        under: BTreeMap::new(),
-        accepted: BTreeSet::new(),
-        luks_unread: Vec::new(),
-        unmade: BTreeSet::new(),
-        lost_said: BTreeSet::new(),
-        own_first: None,
-        unlisted_btrfs_ways: vec![],
-        unlisted_globs: vec![],
-        grub_efi_written: None,
-        zfs_set_aside: vec![],
-        zfs_stale: vec![],
-        md_left_out: vec![],
-        unbacked: vec![],
-        closed: vec![],
-        unmounted: vec![],
-        left_empty_paths: vec![],
-        restore_options: vec![],
+        dumped: layout,
         hidden,
         moved: moved.unwrap_or_default(),
-        moved_globs: vec![],
-        moved_dirs: vec![],
-        last: super::landing::Last::default(),
+        ..Builder::new(settled.as_ref().unwrap_or(layout), opts, mapping)
     };
-    b.be_mounts = b.find_be_mounts();
-    b.be_restored = b.find_restored_bes();
-    b.be_problems();
-    b.zfs_name_problems();
-    // What the dump couldn't find out because a tool it runs was missing or
-    // failed (report::zfs_tools_json, other::firmware_unknown): it would
-    // have been a wrong answer, so it is said and refused instead.
-    if let Some(e) = layout.str_at(&["storage", "zfs", "tools", "error"]) {
-        b.problems.push(format!("ZFS: {e}"));
-    }
-    if [
-        &["firmware", "mode"][..],
-        &["boot", "loader", "firmware"][..],
-    ]
-    .iter()
-    .any(|p| layout.str_at(p) == Some("unknown"))
-    {
-        b.problems.push("the dump couldn't tell UEFI from BIOS (its firmware mode is unknown; its warnings say why), so load can't choose the boot code to install: dump again once that tool works".into());
-    }
-    b.btrfs_plans();
-    b.btrfs_twin_problems();
-    b.btrfs_seeds();
-    b.btrfs_unread();
-    b.qubes_problems();
-    b.unread_problems();
-    b.qubes_note();
-    b.thin_problems();
-    b.raw_stack_problems();
-    b.rawpart_problems();
-    b.dmcrypt_problems();
-    if b.fam.is_none() {
-        b.resume_offset_note();
-        b.partition_grub_note();
-    }
-    // --reformat's findings (reformat.rs), carried in the edited layout
-    // with their codes.
-    for p in layout
-        .arr(&["load_reformat", "problems"])
-        .iter()
-        .filter_map(Problem::from_json)
-    {
-        b.coded(p);
-    }
-    for n in layout
-        .arr(&["load_reformat", "notes"])
-        .iter()
-        .filter_map(Note::from_json)
-    {
-        b.coded_note(n);
-    }
-    if !opts.reformats.is_empty() && opts.fit_largest.is_some() {
-        b.problems.push("--reformat and --fit-largest don't go together: a reformatted filesystem fills its partition as it is, and --fit-largest would resize it from figures the new type doesn't have".into());
-    }
-    if !opts.reformats.is_empty() && !opts.fits.is_empty() {
-        b.problems.push("--reformat and --fit don't go together: a reformatted filesystem fills its partition as it is, and --fit would resize it from figures the new type doesn't have".into());
-    }
-    if opts.new_uuids {
-        b.coded(Problem::new(ProblemCode::Unsupported, "--new-uuids isn't built yet: it also has to rewrite the restored fstab, crypttab and boot configuration").with("what", "--new-uuids"));
-    }
-    if opts.new_machine && super::snapcore::of(&layout.v).is_none() {
-        b.problems
-            .push("--new-machine is for an encrypted Ubuntu Core; this layout isn't one".into());
-    }
-    if opts.no_inactive_bes && b.fam != Some(crate::other::Family::Illumos) {
-        b.problems
-            .push("--no-inactive-bes is for an illumos layout's boot environments; this layout isn't illumos'".into());
-    }
+    b.dump_problems();
+    b.reformat_findings();
+    b.option_problems();
     b.steamos_unrecognised();
     b.other_disk_problems();
     b.unmakeable_problems();
+
     let partition = b.partition();
     let assemble = b.assemble();
     b.luks_defaults_unknown();
     b.boot_area_problems();
     b.unrecognised_problems();
     b.apart_notes();
-    let mut format = b.format();
-    // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
-    // `flags_cmd`); then the mark that this format stage made the working
-    // ext4, last.
-    if let Some(c) = b.easyos_flags_clear() {
-        format.push(c);
-    }
-    if let Some(c) = b.easyos_format_mark(&format) {
-        format.push(c);
-    }
+    let format = b.format_and_marks();
     let mount = b.mount();
     b.misread_problems(&[&partition, &assemble, &format], &mount);
     let restore = b.restore();
     let boot = b.boot();
     b.lost_keyslot_notes();
     let close = b.close();
+
     let thin_snapshots = b.thin_snapshots();
+    let all = [
+        &partition, &assemble, &format, &mount, &restore, &boot, &close,
+    ];
     #[cfg(debug_assertions)]
-    [
-        &partition, &assemble, &format, &mount, &restore, &boot, &close,
-    ]
-    .into_iter()
-    .flatten()
-    .for_each(|c| super::shtools::assert_declared(c, &opts.archiver));
-    let nowhere = b.nowhere_problem(&[
-        &partition, &assemble, &format, &mount, &restore, &boot, &close,
-    ]);
+    all.into_iter()
+        .flatten()
+        .for_each(|c| super::shtools::assert_declared(c, &opts.archiver));
+    let nowhere = b.nowhere_problem(&all);
     b.landing_notes();
     let space = b.space(&format, &restore);
     Built {
@@ -479,29 +346,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
             (Stage::Boot, boot),
             (Stage::Close, close),
         ],
-        problems: b.problems,
-        notes: b.notes,
-        codes: b.codes,
-        note_codes: b.note_codes,
-        made: b.names.made.into_iter().collect(),
         thin_snapshots,
-        pools: b.pools,
-        filesystems: b.filesystems,
-        datasets: b.datasets,
-        mount_points: b.mount_points,
-        mounted_later: b.mounted_later.into_iter().map(|(d, _)| d).collect(),
-        keys: b.key_asks,
-        open: b.openers,
-        undo: b.undo,
-        kept: b.kept,
-        zfs_set_aside: b.zfs_set_aside,
-        zfs_stale: b.zfs_stale,
-        md_left_out: b.md_left_out,
-        unbacked: b.unbacked,
-        closed: b.closed,
         nowhere,
-        restore_options: b.restore_options,
         space,
+        ..b.into_built()
     }
 }
 
@@ -625,7 +473,194 @@ pub(crate) struct Builder<'a> {
     pub(crate) last: super::landing::Last,
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    /// Nothing planned yet.  `build` puts in what load/elsewhere.rs settled.
+    fn new(layout: &'a Layout, opts: &'a Options, mapping: &'a Mapping) -> Self {
+        // autorewritten
+        Self {
+            layout,
+            dumped: layout,
+            opts,
+            names: Names {
+                layout,
+                mapping,
+                made: BTreeMap::new(),
+                nowhere: RefCell::default(),
+            },
+            problems: vec![],
+            notes: vec![],
+            codes: vec![],
+            note_codes: vec![],
+            closers: vec![],
+            openers: vec![],
+            undo: vec![],
+            opened: vec![],
+            kept: vec![],
+            pools: vec![],
+            filesystems: vec![],
+            datasets: vec![],
+            mount_points: vec![],
+            mounted_later: vec![],
+            fam: crate::other::Family::of_layout(&layout.v),
+            btrfs: BTreeMap::new(),
+            not_made: BTreeMap::new(),
+            readonly_later: vec![],
+            rules_later: vec![],
+            zfs_mounted: std::cell::OnceCell::new(),
+            be_mounts: vec![],
+            be_restored: vec![],
+            key_asks: vec![],
+            luks_anew: vec![],
+            key_files_added: BTreeMap::new(),
+            under: BTreeMap::new(),
+            accepted: BTreeSet::new(),
+            luks_unread: vec![],
+            unmade: BTreeSet::new(),
+            lost_said: BTreeSet::new(),
+            own_first: None,
+            unlisted_btrfs_ways: vec![],
+            unlisted_globs: vec![],
+            grub_efi_written: None,
+            zfs_set_aside: vec![],
+            zfs_stale: vec![],
+            md_left_out: vec![],
+            unbacked: vec![],
+            closed: vec![],
+            unmounted: vec![],
+            left_empty_paths: vec![],
+            restore_options: vec![],
+            hidden: crate::covered::Hidden::default(),
+            moved: vec![],
+            moved_globs: vec![],
+            moved_dirs: vec![],
+            last: super::landing::Last::default(),
+        }
+    }
+
+    /// Built, but for what the last steps of `build` give it.
+    fn into_built(self) -> Built {
+        // autorewritten
+        Built {
+            stages: vec![],
+            problems: self.problems,
+            notes: self.notes,
+            codes: self.codes,
+            note_codes: self.note_codes,
+            made: self.names.made.into_iter().collect(),
+            thin_snapshots: vec![],
+            pools: self.pools,
+            filesystems: self.filesystems,
+            datasets: self.datasets,
+            mount_points: self.mount_points,
+            mounted_later: self.mounted_later.into_iter().map(|(d, _)| d).collect(),
+            keys: self.key_asks,
+            open: self.openers,
+            undo: self.undo,
+            kept: self.kept,
+            zfs_set_aside: self.zfs_set_aside,
+            zfs_stale: self.zfs_stale,
+            md_left_out: self.md_left_out,
+            unbacked: self.unbacked,
+            closed: self.closed,
+            nowhere: vec![],
+            restore_options: self.restore_options,
+            space: vec![],
+        }
+    }
+
+    /// What the dump itself makes impossible or doubtful, before any stage.
+    fn dump_problems(&mut self) {
+        // autorewritten
+        self.be_mounts = self.find_be_mounts();
+        self.be_restored = self.find_restored_bes();
+        self.be_problems();
+        self.zfs_name_problems();
+        self.unknown_to_dump();
+        self.btrfs_plans();
+        self.btrfs_twin_problems();
+        self.btrfs_seeds();
+        self.btrfs_unread();
+        self.qubes_problems();
+        self.unread_problems();
+        self.qubes_note();
+        self.thin_problems();
+        self.raw_stack_problems();
+        self.rawpart_problems();
+        self.dmcrypt_problems();
+        if self.fam.is_none() {
+            self.resume_offset_note();
+            self.partition_grub_note();
+        }
+    }
+
+    /// What the dump couldn't find out because a tool it runs was missing or
+    /// failed (`report::zfs_tools_json`, `other::firmware_unknown`): it would
+    /// have been a wrong answer, so it is said and refused instead.
+    fn unknown_to_dump(&mut self) {
+        // autorewritten
+        if let Some(e) = self.layout.str_at(&["storage", "zfs", "tools", "error"]) {
+            self.problems.push(format!("ZFS: {e}"));
+        }
+        let firmware = [
+            self.layout.str_at(&["firmware", "mode"]),
+            self.layout.str_at(&["boot", "loader", "firmware"]),
+        ];
+        if firmware.contains(&Some("unknown")) {
+            self.problems.push("the dump couldn't tell UEFI from BIOS (its firmware mode is unknown; its warnings say why), so load can't choose the boot code to install: dump again once that tool works".into());
+        }
+    }
+
+    /// --reformat's findings (reformat.rs), carried in the edited layout
+    /// with their codes.
+    fn reformat_findings(&mut self) {
+        // autorewritten
+        let found = |what| self.layout.arr(&["load_reformat", what]).iter();
+        let problems: Vec<_> = found("problems").filter_map(Problem::from_json).collect();
+        let notes: Vec<_> = found("notes").filter_map(Note::from_json).collect();
+        for problem in problems {
+            self.coded(problem);
+        }
+        for note in notes {
+            self.coded_note(note);
+        }
+    }
+
+    /// Options that don't go together, or not with this layout.
+    fn option_problems(&mut self) {
+        // autorewritten
+        let opts = self.opts;
+        let reformats = !opts.reformats.is_empty();
+        if reformats && opts.fit_largest.is_some() {
+            self.problems.push("--reformat and --fit-largest don't go together: a reformatted filesystem fills its partition as it is, and --fit-largest would resize it from figures the new type doesn't have".into());
+        }
+        if reformats && !opts.fits.is_empty() {
+            self.problems.push("--reformat and --fit don't go together: a reformatted filesystem fills its partition as it is, and --fit would resize it from figures the new type doesn't have".into());
+        }
+        if opts.new_uuids {
+            self.coded(Problem::new(ProblemCode::Unsupported, "--new-uuids isn't built yet: it also has to rewrite the restored fstab, crypttab and boot configuration").with("what", "--new-uuids"));
+        }
+        if opts.new_machine && super::snapcore::of(&self.layout.v).is_none() {
+            self.problems.push(
+                "--new-machine is for an encrypted Ubuntu Core; this layout isn't one".into(),
+            );
+        }
+        if opts.no_inactive_bes && self.fam != Some(crate::other::Family::Illumos) {
+            self.problems
+                .push("--no-inactive-bes is for an illumos layout's boot environments; this layout isn't illumos'".into());
+        }
+    }
+
+    /// The format stage, and `EasyOS`'s marks at its end (load/easyos.rs): no
+    /// running-flag times from an earlier load (`flags_cmd`), then, last,
+    /// that this format stage made the working ext4.
+    fn format_and_marks(&mut self) -> Vec<Cmd> {
+        let mut out = self.format();
+        out.extend(self.easyos_flags_clear());
+        let mark = self.easyos_format_mark(&out);
+        out.extend(mark);
+        out
+    }
+
     /// A plan problem, unless it's listed already (two stages that check
     /// the same thing).
     pub(crate) fn problem_once(&mut self, p: String) {

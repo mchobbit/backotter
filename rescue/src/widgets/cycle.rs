@@ -1,12 +1,12 @@
 //! Advanced's filesystems (rescue-screens.md, "Advanced: another
-//! filesystem"): a list whose rows each cycle their choices with Space,
-//! the first being what it was, and under the list the focused row's
-//! note (why a type can't be had), wrapped.
+//! filesystem"): rows in their own frame, as a list's, each with choices
+//! that Space goes round, the first being what it was.
 //!
-//! - Up and Down move the focus; Space takes the row's next choice; a
-//!   row of one choice can't change, and says so.
-//! - The part's rows: the list's frame, a blank row, NOTE_ROWS for the
-//!   note.
+//! - Up and Down move the focus.  A row with one choice takes the focus
+//!   too, for its note; its state says that it can't change.
+//! - Under the frame and a blank row is the note of the row with the focus
+//!   (why a type can't be had), wrapped, in NOTE_ROWS rows.
+//! - More rows than fit scroll, with the list's markers.
 
 use crate::screen::{Canvas, DIALOG};
 use crate::term::keys::Key;
@@ -16,27 +16,37 @@ use crate::ui::CycleRow;
 use super::list::{list_window, FRAME_COL, FRAME_W, ROW_COL, ROW_W};
 use super::{TEXT_COL, TEXT_W};
 
-/// Rows under the list for the focused row's note.
+/// Rows for the note; what doesn't fit in them isn't shown.
 pub const NOTE_ROWS: u16 = 3;
-/// Cells a choice takes before the row's state.
-const CHOICE_W: usize = 9;
 
 pub struct Cycle {
     rows: Vec<CycleRow>,
+    /// Each row's choice, an index into its choices.
     pub choice: Vec<usize>,
     /// The row with the focus.
     pub cur: usize,
+    /// The first row shown when the focus last moved.
     top: usize,
+    /// Rows shown, set by the dialog's layout.
     pub window: u16,
+    /// A row's state: on its first choice, on another, with no other to have.
     words: [Clean; 3],
 }
 
 impl Cycle {
+    /// The focus starts on the first row that can change.  A `start` that
+    /// is no choice counts as the first.
     pub fn new(rows: &[CycleRow], words: [Clean; 3]) -> Cycle {
-        let choice = rows.iter().map(|r| if r.start < r.choices.len() { r.start } else { 0 }).collect();
-        // The focus starts on the first row that can change.
-        let cur = rows.iter().position(|r| r.choices.len() > 1).unwrap_or(0);
-        Cycle { rows: rows.to_vec(), choice, cur, top: 0, window: 1, words }
+        // autorewritten
+        let start = |r: &CycleRow| if r.start < r.choices.len() { r.start } else { 0 };
+        Cycle {
+            rows: rows.to_vec(),
+            choice: rows.iter().map(start).collect(),
+            cur: rows.iter().position(|r| r.choices.len() > 1).unwrap_or(0),
+            top: 0,
+            window: 1,
+            words,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -49,27 +59,41 @@ impl Cycle {
 
     /// Up, Down and Space; true when something changed.
     pub fn key(&mut self, k: Key) -> bool {
-        let n = self.rows.len();
-        if n == 0 {
+        // autorewritten
+        if self.is_empty() {
             return false;
         }
         match k {
-            Key::Up if self.cur > 0 => self.cur -= 1,
-            Key::Down if self.cur + 1 < n => self.cur += 1,
-            Key::Space => {
-                let m = self.rows[self.cur].choices.len();
-                if m < 2 {
-                    return false;
-                }
-                self.choice[self.cur] = (self.choice[self.cur] + 1) % m;
-                return true;
-            }
+            Key::Up if self.cur > 0 => self.focus(self.cur - 1),
+            Key::Down if self.cur + 1 < self.len() => self.focus(self.cur + 1),
+            Key::Space => return self.next_choice(),
             _ => return false,
         }
-        self.top = list_window(n, usize::from(self.window), self.cur, self.top).0;
         true
     }
 
+    /// Put the focus on row `i`, and scroll to it.
+    fn focus(&mut self, i: usize) {
+        self.cur = i;
+        self.top = list_window(self.len(), usize::from(self.window), i, self.top).0;
+    }
+
+    /// The next choice of the row with the focus, the first after the last;
+    /// false when it has no other.
+    fn next_choice(&mut self) -> bool {
+        let n = self.rows[self.cur].choices.len();
+        if n < 2 {
+            return false;
+        }
+        self.choice[self.cur] = (self.choice[self.cur] + 1) % n;
+        true
+    }
+}
+
+/// Cells a choice takes before the row's state.
+const CHOICE_W: usize = 9;
+
+impl Cycle {
     /// A row's text: its label, its choice, its state.
     fn row_text(&self, i: usize) -> Clean {
         let r = &self.rows[i];
@@ -78,7 +102,8 @@ impl Cycle {
             (_, 0) => &self.words[0],
             _ => &self.words[1],
         };
-        let choice = if r.choices.len() > 1 { r.choices[self.choice[i]].clone() } else { r.choices.first().cloned().unwrap_or_default() };
+        let choice =
+            if r.choices.len() > 1 { r.choices[self.choice[i]].clone() } else { r.choices.first().cloned().unwrap_or_default() };
         let pad = " ".repeat(CHOICE_W.saturating_sub(choice.width()));
         r.label.join("", &choice).join(&pad, state)
     }
@@ -122,9 +147,20 @@ mod tests {
     }
 
     fn rows() -> Vec<CycleRow> {
+        // autorewritten
         vec![
-            CycleRow { label: o("/boot      ext4    ->  "), choices: vec![o("ext4")], start: 0, note: o("/boot: GRUB reads it.") },
-            CycleRow { label: o("/srv       ext4    ->  "), choices: vec![o("ext4"), o("XFS"), o("btrfs")], start: 0, note: Clean::default() },
+            CycleRow {
+                label: o("/boot      ext4    ->  "),
+                choices: vec![o("ext4")],
+                start: 0,
+                note: o("/boot: GRUB reads it."),
+            },
+            CycleRow {
+                label: o("/srv       ext4    ->  "),
+                choices: vec![o("ext4"), o("XFS"), o("btrfs")],
+                start: 0,
+                note: Clean::default(),
+            },
         ]
     }
 

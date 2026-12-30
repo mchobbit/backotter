@@ -1010,12 +1010,8 @@ impl Sys for RealSys {
 
     fn shell(&mut self) {
         let sh = ["/bin/sh", "/system/bin/sh"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("/bin/sh");
-        {
-            use std::io::Write as _;
-            let mut o = std::io::stdout().lock();
-            let _ = o.write_all(b"A shell.  Type exit to go back to bko-rescue.\n");
-            let _ = o.flush();
-        }
+        let _ = io::stdout().write_all(b"A shell.  Type exit to go back to bko-rescue.\n");
+        let _ = io::stdout().flush();
         let _ = Command::new(sh).arg("-i").status();
     }
 
@@ -1029,8 +1025,7 @@ impl Sys for RealSys {
     }
 
     fn read_tail(&self, path: &Path, max: usize) -> Option<Vec<u8>> {
-        fs::metadata(path).ok().filter(|m| m.is_file())?;
-        Some(read_capped(path, max, true).0)
+        fs::metadata(path).is_ok_and(|m| m.is_file()).then(|| read_capped(path, max, true).0)
     }
 
     fn which(&self, name: &str) -> Option<PathBuf> {
@@ -1043,10 +1038,7 @@ impl Sys for RealSys {
 
     fn reachable(&mut self, host: &str, port: u16, ms: u64) -> bool {
         // The pty tests' servers are fakes with no network behind them.
-        if std::env::var_os(ASSUME_REACHABLE).is_some_and(|v| v == "1") {
-            return true;
-        }
-        reachable(host, port, ms)
+        assume_reachable() || reachable(host, port, ms)
     }
 
     fn run_base(&self) -> PathBuf {
@@ -1054,14 +1046,16 @@ impl Sys for RealSys {
     }
 
     fn known_hosts(&self) -> Option<PathBuf> {
+        // autorewritten
         // The pty tests' fakes: never the developer's own file.
-        if std::env::var_os(ASSUME_REACHABLE).is_some_and(|v| v == "1") {
+        if assume_reachable() {
             return None;
         }
         // Our uid: the session's directory is ours, made by us.
         let uid = fs::symlink_metadata(&self.scratch).ok()?.uid();
         let passwd = fs::read("/etc/passwd").ok().filter(|b| b.len() <= 4 << 20);
-        let home = passwd.and_then(|b| home_of(&String::from_utf8_lossy(&b), uid)).or_else(|| std::env::var("HOME").ok().filter(|h| h.starts_with('/')))?;
+        let home = passwd.and_then(|b| home_of(&String::from_utf8_lossy(&b), uid));
+        let home = home.or_else(|| std::env::var("HOME").ok().filter(|h| h.starts_with('/')))?;
         Some(Path::new(&home).join(".ssh/known_hosts"))
     }
 
@@ -1082,12 +1076,17 @@ impl Sys for RealSys {
     }
 
     fn real_path(&self, path: &Path) -> Option<PathBuf> {
-        std::fs::canonicalize(path).ok()
+        fs::canonicalize(path).ok()
     }
 
     fn room(&self, dir: &Path) -> Option<(u64, u64)> {
         crate::term::ffi::free_room(dir).ok()
     }
+}
+
+/// Whether the pty tests run us (`ASSUME_REACHABLE`).
+fn assume_reachable() -> bool {
+    std::env::var_os(ASSUME_REACHABLE).is_some_and(|v| v == "1")
 }
 
 /// `name` on PATH (or the default PATH), as an absolute path; a name
@@ -1098,32 +1097,32 @@ pub fn which(name: &str) -> Option<PathBuf> {
         let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().ok()?.join(p) };
         return is_exe(&abs).then_some(abs);
     }
-    let path = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string());
-    path.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join(name)).find(|p| is_exe(p))
+    our_path().split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join(name)).find(|p| is_exe(p))
 }
 
 fn is_exe(p: &Path) -> bool {
-    fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// Linux's wired ports, from /sys/class/net: not the loopback, not
 /// Wi-Fi (the images are wired only), not virtual.  Elsewhere None: the
 /// screen says the ports can't be listed.
 fn linux_ports() -> Option<Vec<Port>> {
+    // autorewritten
     if !cfg!(target_os = "linux") {
         return None;
     }
-    let mut v = Vec::new();
-    let rd = fs::read_dir("/sys/class/net").ok()?;
-    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    let net = Path::new("/sys/class/net");
+    let mut names: Vec<String> = fs::read_dir(net).ok()?.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
     names.sort();
+    let mut v = Vec::new();
     for n in names {
-        let d = Path::new("/sys/class/net").join(&n);
+        let d = net.join(&n);
         if n == "lo" || d.join("wireless").exists() || d.join("phy80211").exists() || !d.join("device").exists() {
             continue;
         }
         let carrier = fs::read_to_string(d.join("carrier")).ok().map(|s| s.trim() == "1");
-        let has_address = Some(ipv4_on(&n));
+        let has_address = Some(has_route(&n));
         v.push(Port { name: n, carrier, has_address });
     }
     Some(v)
@@ -1131,13 +1130,14 @@ fn linux_ports() -> Option<Vec<Port>> {
 
 /// Whether the port has a route of its own in /proc/net/route (a DHCP
 /// lease gives one).
-fn ipv4_on(name: &str) -> bool {
-    fs::read_to_string("/proc/net/route").map(|s| s.lines().skip(1).any(|l| l.split_whitespace().next() == Some(name))).unwrap_or(false)
+fn has_route(name: &str) -> bool {
+    fs::read_to_string("/proc/net/route").is_ok_and(|s| s.lines().skip(1).any(|l| l.split_whitespace().next() == Some(name)))
 }
 
 /// A TCP connection to HOST:PORT within `ms`, the name looked up on a
 /// thread of its own so a resolver that hangs can't hold the screen.
 pub fn reachable(host: &str, port: u16, ms: u64) -> bool {
+    // autoreviewed: original kept
     use std::net::{TcpStream, ToSocketAddrs};
     let (tx, rx) = std::sync::mpsc::channel();
     let h = host.to_string();

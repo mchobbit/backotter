@@ -100,6 +100,7 @@ pub(crate) struct Input<'a> {
 /// An XKB layout and variant.
 pub(crate) type Xkb = (String, Option<String>);
 
+/// The text of a file no bigger than `FILE_MAX`.
 fn small(sys: &Sys, abs: &str) -> Option<String> {
     if sys.file_size(abs)? > FILE_MAX {
         return None;
@@ -111,95 +112,120 @@ fn nonempty(s: Option<String>) -> Option<String> {
     s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
-/// `KEY=value` (quotes off, the last one) from a shell-like file.
+/// The value of the last `KEY=value` in a shell-like file, its quotes off.
 fn assignment(sys: &Sys, abs: &str, key: &str) -> Option<String> {
-    let t = small(sys, abs)?;
-    nonempty(
-        crate::boot::parse_shell_assignments(&t)
-            .into_iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v),
-    )
+    nonempty(last_assign(&small(sys, abs)?, key))
 }
 
-/// A name as safe to put in the dump: printable ASCII, no blanks, at most
-/// 64 bytes.
+/// A name as safe to put in the dump: printable ASCII without blanks, at most
+/// 64 bytes; quotes around it are taken off.
 fn word(s: &str) -> Option<String> {
-    let s = s.trim().trim_matches(|c| c == '"' || c == '\'');
-    (!s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic()))
-        .then(|| s.to_string())
+    let s = s.trim().trim_matches(['"', '\'']);
+    (!s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic())).then(|| s.to_string())
+}
+
+/// The paths of DIR's files whose names end in EXT, in `Sys::list`'s order.
+fn files_ending(sys: &Sys, dir: &str, ext: &str) -> impl Iterator<Item = String> {
+    sys.list(dir)
+        .into_iter()
+        .filter(move |f| f.ends_with(ext))
+        .map(move |f| format!("{dir}/{f}"))
+}
+
+/// LINE up to its comment.
+fn uncommented(line: &str) -> &str {
+    line.split_once('#').map_or(line, |(code, _)| code)
+}
+
+/// TEXT's lines without their comments and the blanks around them.
+fn settings(text: &str) -> impl DoubleEndedIterator<Item = &str> {
+    text.lines().map(|l| uncommented(l).trim())
+}
+
+/// The X11 model, layout, variant and options, as /etc/default/keyboard and
+/// vconsole.conf name them.
+const XKB_KEYS: [&str; 4] = ["XKBMODEL", "XKBLAYOUT", "XKBVARIANT", "XKBOPTIONS"];
+
+/// /etc/default/grub and its drop-ins.
+fn grub_defaults(sys: &Sys) -> String {
+    with_dropins(sys, "/etc/default/grub", &["/etc/default/grub.d"], ".cfg")
+}
+
+/// mkinitcpio.conf and its drop-ins.
+fn mkinitcpio_conf(sys: &Sys) -> String {
+    with_dropins(sys, "/etc/mkinitcpio.conf", &["/etc/mkinitcpio.conf.d"], ".conf")
+}
+
+/// The words of CONF's last `KEY=(...)` line, each without the MARKS around it
+/// (parentheses and quotes); None with no such line.  An array over several
+/// lines isn't read past its first.
+fn mkinitcpio_words<'a>(conf: &'a str, key: &str, marks: &[char]) -> Option<Vec<&'a str>> {
+    let array = settings(conf)
+        .rev()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))?;
+    let words = array.split_whitespace().map(|w| w.trim_matches(marks));
+    Some(words.filter(|w| !w.is_empty()).collect())
 }
 
 // ---- the console ------------------------------------------------------------
 
+/// What sets the console's keymap, the keymap's name, and the one on the
+/// kernel's command line.
 struct Console {
     source: Option<String>,
     native: Option<String>,
     cmdline: Option<String>,
 }
 
-/// A keymap file's name without its directory and extension
+/// A keymap file's name without its directory and extensions
 /// (/etc/keymap/de-latin1.bmap.gz, de-latin1.map, GRUB's de.gkb).
 fn keymap_name(p: &str) -> Option<String> {
-    let base = p.rsplit('/').next().unwrap_or(p);
-    let mut base = base;
-    for ext in [".gz", ".bmap", ".map", ".kmap", ".kbd", ".gkb"] {
-        base = base.strip_suffix(ext).unwrap_or(base);
-    }
-    word(base)
+    let file = p.rsplit('/').next().unwrap_or(p);
+    let name = [".gz", ".bmap", ".map", ".kmap", ".kbd", ".gkb"]
+        .iter()
+        .fold(file, |name, ext| name.strip_suffix(ext).unwrap_or(name));
+    word(name)
 }
 
-/// A console keymap the machine's own boot entries put on the kernel
-/// command line (`vconsole.keymap=`, `rd.vconsole.keymap=`): from
-/// /etc/kernel/cmdline, /etc/default/grub's GRUB_CMDLINE_LINUX and
-/// _DEFAULT, and the Boot Loader Specification entries' `options`.  Not
-/// /proc/cmdline: that is the running kernel's, a one-off boot's or, in a
-/// stick's chroot, the stick's (review of RT10l).  None when no entry
-/// names one, or when entries name different ones.
+/// The console keymap the boot entries put on the kernel command line
+/// (`vconsole.keymap=`, `rd.vconsole.keymap=`): None when no entry names one,
+/// or when they name different ones.
 fn boot_cmdline_keymap(sys: &Sys) -> Option<String> {
-    let lines = boot_cmdlines(sys);
-    let mut found: Vec<String> = Vec::new();
-    for l in &lines {
-        // The last one on a line wins, as the kernel's.
-        let k = l
-            .split_whitespace()
-            .filter_map(|w| {
-                w.strip_prefix("rd.vconsole.keymap=")
-                    .or_else(|| w.strip_prefix("vconsole.keymap="))
-            })
-            .last()
-            .and_then(word);
-        if let Some(k) = k {
-            if !found.contains(&k) {
-                found.push(k);
-            }
-        }
-    }
-    (found.len() == 1).then(|| found.remove(0))
+    // autorewritten
+    let mut keymaps = boot_cmdlines(sys).into_iter().filter_map(|line| {
+        // The last one on a line counts, as it does for the kernel.
+        let last = line.split_whitespace().rev().find_map(|w| {
+            w.strip_prefix("rd.vconsole.keymap=")
+                .or_else(|| w.strip_prefix("vconsole.keymap="))
+        });
+        last.and_then(word)
+    });
+    let first = keymaps.next()?;
+    keymaps.all(|k| k == first).then_some(first)
 }
 
-/// The kernel command lines the machine's own boot entries give:
-/// /etc/kernel/cmdline, /etc/default/grub's GRUB_CMDLINE_LINUX and
-/// _DEFAULT, the Boot Loader Specification entries' `options`.
+/// The kernel command lines of the machine's own boot entries:
+/// /etc/kernel/cmdline, /etc/default/grub's `GRUB_CMDLINE_LINUX` and
+/// `GRUB_CMDLINE_LINUX_DEFAULT`, and the `options` of the Boot Loader
+/// Specification's entries.  Not /proc/cmdline: that is the running kernel's,
+/// a one-off boot's or, in a stick's chroot, the stick's.
 fn boot_cmdlines(sys: &Sys) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    if let Some(t) = small(sys, "/etc/kernel/cmdline") {
-        lines.push(t);
-    }
-    let grub = with_dropins(sys, "/etc/default/grub", &["/etc/default/grub.d"], ".cfg");
-    for k in ["GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"] {
-        lines.extend(last_assign(&grub, k));
-    }
-    for d in ["/boot/loader/entries", "/efi/loader/entries", "/boot/efi/loader/entries"] {
-        for f in sys.list(d).into_iter().filter(|f| f.ends_with(".conf")).take(64) {
-            if let Some(t) = small(sys, &format!("{d}/{f}")) {
-                lines.extend(
-                    t.lines()
-                        .filter_map(|l| l.trim().strip_prefix("options"))
-                        .map(str::to_string),
-                );
-            }
+    // autorewritten
+    /// The most entries read of one directory.
+    const ENTRIES_MAX: usize = 64;
+    let mut lines: Vec<String> = small(sys, "/etc/kernel/cmdline").into_iter().collect();
+    let grub = grub_defaults(sys);
+    lines.extend(last_assign(&grub, "GRUB_CMDLINE_LINUX"));
+    lines.extend(last_assign(&grub, "GRUB_CMDLINE_LINUX_DEFAULT"));
+    for dir in [
+        "/boot/loader/entries",
+        "/efi/loader/entries",
+        "/boot/efi/loader/entries",
+    ] {
+        for entry in files_ending(sys, dir, ".conf").take(ENTRIES_MAX) {
+            let entry = small(sys, &entry).unwrap_or_default();
+            let options = entry.lines().filter_map(|l| l.trim().strip_prefix("options"));
+            lines.extend(options.map(str::to_string));
         }
     }
     lines
@@ -586,13 +612,26 @@ fn luks_device_of(sys: &Sys, uuid: &str) -> Option<(String, Option<String>)> {
 }
 
 fn linux_console(sys: &Sys) -> Console {
+    // autorewritten
+    const DEBIAN: &str = "/etc/default/keyboard";
     let cmdline = boot_cmdline_keymap(sys);
-    let found = |source: &str, native: Option<String>| Console {
-        source: Some(source.to_string()),
-        native,
-        cmdline: cmdline.clone(),
+    let (source, native) = match linux_keymap(sys) {
+        Some((file, keymap)) => (Some(file), Some(keymap)),
+        // Debian's family and Chimera: setupcon compiles the console's map from
+        // the XKB values (keyboard(5)), so it has no name.
+        None => (sys.is_file(DEBIAN).then_some(DEBIAN), None),
     };
-    let tries: [(&str, &str); 4] = [
+    Console {
+        source: source.map(str::to_string),
+        native,
+        cmdline,
+    }
+}
+
+/// The first file that names a keymap for the console, and that keymap.
+fn linux_keymap(sys: &Sys) -> Option<(&'static str, String)> {
+    // autorewritten
+    [
         // systemd (vconsole.conf(5)), NixOS's generated one included.
         ("/etc/vconsole.conf", "KEYMAP"),
         // OpenRC (Gentoo, Artix).
@@ -601,88 +640,70 @@ fn linux_console(sys: &Sys) -> Console {
         ("/etc/rc.conf", "KEYMAP"),
         // Mageia, PCLinuxOS, old SUSE.
         ("/etc/sysconfig/keyboard", "KEYTABLE"),
-    ];
-    for (f, k) in tries {
-        if let Some(v) = assignment(sys, f, k).and_then(|v| keymap_name(&v)) {
-            return found(f, Some(v));
-        }
-    }
-    // Alpine: loadkmap's binary map, named by its file.
-    if let Some(v) = assignment(sys, "/etc/conf.d/loadkmap", "KEYMAP").and_then(|v| keymap_name(&v)) {
-        return found("/etc/conf.d/loadkmap", Some(v));
-    }
-    // Slackware: rc.keymap's loadkeys line.
-    if let Some(t) = small(sys, "/etc/rc.d/rc.keymap") {
-        let v = t
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.starts_with('#'))
-            .find_map(|l| {
-                let mut w = l.split_whitespace();
-                w.find(|x| x.ends_with("loadkeys"))?;
-                w.find(|x| !x.starts_with('-')).and_then(keymap_name)
-            });
-        if v.is_some() {
-            return found("/etc/rc.d/rc.keymap", v);
-        }
-    }
-    // Debian's family and Chimera: setupcon compiles the console's map from
-    // the XKB values (keyboard(5)), so there is no native name.
-    if sys.is_file("/etc/default/keyboard") {
-        return found("/etc/default/keyboard", None);
-    }
-    Console {
-        source: None,
-        native: None,
-        cmdline,
-    }
+        // Alpine: the path of loadkmap's binary map.
+        ("/etc/conf.d/loadkmap", "KEYMAP"),
+    ]
+    .into_iter()
+    .find_map(|(file, key)| keymap_setting(sys, file, key))
+    .or_else(|| slackware_keymap(sys))
+}
+
+/// FILE, and the keymap its KEY names.
+fn keymap_setting(sys: &Sys, file: &'static str, key: &str) -> Option<(&'static str, String)> {
+    Some((file, keymap_name(&assignment(sys, file, key)?)?))
+}
+
+/// Slackware's rc.keymap, a shell script, and the first keymap a `loadkeys` in it
+/// loads.
+fn slackware_keymap(sys: &Sys) -> Option<(&'static str, String)> {
+    const RC_KEYMAP: &str = "/etc/rc.d/rc.keymap";
+    let script = small(sys, RC_KEYMAP)?;
+    let commands = script.lines().map(str::trim).filter(|l| !l.starts_with('#'));
+    let keymap = commands.map(str::split_whitespace).find_map(|mut words| {
+        words.find(|w| w.ends_with("loadkeys"))?;
+        words.find(|w| !w.starts_with('-')).and_then(keymap_name)
+    });
+    Some((RC_KEYMAP, keymap?))
 }
 
 fn other_console(sys: &Sys, fam: Family) -> Console {
-    let none = Console {
-        source: None,
-        native: None,
-        cmdline: None,
-    };
-    let found = |source: &str, native: String| Console {
-        source: Some(source.to_string()),
-        native: Some(native),
-        cmdline: None,
-    };
-    match fam {
+    // autorewritten
+    let first_word = |text: String| text.split_whitespace().next().and_then(word);
+    let keymap = match fam {
+        // rc.conf(5): rc.conf.local is read after rc.conf.
         Family::FreeBsd | Family::DragonFly => {
-            // rc.conf(5): keymap=, rc.conf.local after it.
-            let mut v = None;
-            for f in ["/etc/rc.conf", "/etc/rc.conf.local"] {
-                if let Some(k) = assignment(sys, f, "keymap").and_then(|k| keymap_name(&k)) {
-                    v = Some((f, k));
-                }
-            }
-            v.map_or(none, |(f, k)| found(f, k))
+            let [first, later] = ["/etc/rc.conf", "/etc/rc.conf.local"].map(|f| keymap_setting(sys, f, "keymap"));
+            later.or(first)
         }
         Family::NetBsd => small(sys, "/etc/wscons.conf")
-            .and_then(|t| {
-                t.lines()
-                    .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
-                    .filter_map(|l| {
-                        let mut w = l.split_whitespace();
-                        (w.next() == Some("encoding")).then(|| w.next().and_then(word))?
-                    })
-                    .last()
-            })
-            .map_or(none, |e| found("/etc/wscons.conf", e)),
+            .and_then(|t| wscons_encoding(&t))
+            .map(|encoding| ("/etc/wscons.conf", encoding)),
         Family::OpenBsd => small(sys, "/etc/kbdtype")
-            .and_then(|t| t.split_whitespace().next().and_then(word))
-            .map_or(none, |e| found("/etc/kbdtype", e)),
-        Family::Illumos => sys
-            .run(
-                "svcprop",
-                &["-p", "keymap/layout", "svc:/system/keymap:default"],
-            )
-            .and_then(|o| o.lines().next().and_then(word))
-            .map_or(none, |l| found("svc:/system/keymap:default", l)),
-        _ => none,
+            .and_then(first_word)
+            .map(|encoding| ("/etc/kbdtype", encoding)),
+        Family::Illumos => {
+            const SERVICE: &str = "svc:/system/keymap:default";
+            sys.run("svcprop", &["-p", "keymap/layout", SERVICE])
+                .and_then(|said| said.lines().next().and_then(word))
+                .map(|layout| (SERVICE, layout))
+        }
+        _ => None,
+    };
+    let (source, native) = keymap.unzip();
+    Console {
+        source: source.map(str::to_string),
+        native,
+        cmdline: None,
     }
+}
+
+/// The last `encoding NAME` of NetBSD's wscons.conf.
+fn wscons_encoding(conf: &str) -> Option<String> {
+    settings(conf).rev().find_map(|line| {
+        let mut words = line.split_whitespace();
+        words.next().filter(|w| *w == "encoding")?;
+        words.next().and_then(word)
+    })
 }
 
 // ---- XKB --------------------------------------------------------------------

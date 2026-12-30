@@ -3,10 +3,11 @@
 use super::boot::Boot;
 use super::btrfs;
 use super::disks::{Disk, Part};
+use super::facts::Facts;
 use super::fs::Content;
 use super::make::Work;
 use super::volumes::Lv;
-use super::{Answers, Open, OpenKind, Origin, Whence};
+use super::{Answers, Note, Open, OpenKind, Origin, Whence};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 
@@ -179,56 +180,60 @@ fn content(c: &Content) -> Value {
         .build()
 }
 
+/// What bko-mondo says of the layout: which backup it is from, and what of it is
+/// sure.
 fn mondo(work: &Work<'_>, answers: &Answers) -> Value {
-    let facts = work.facts;
-    let disk = |d: &Disk| {
-        Obj::new()
-            .set("name", d.name.as_str())
-            .set("size_bytes", d.bytes)
-            .set("model", d.model.as_deref().map(|m| show(m.as_bytes())))
-            .build()
-    };
-    let note = |code: &str, text: &str| Obj::new().set("code", code).set("text", text).build();
-    let notes = facts.notes.iter().chain(&work.marks.notes);
-    // An empty line is as good as none.
-    let pretty = facts.os_release.here().and_then(|o| o.get("PRETTY_NAME"));
-    let pretty = pretty.filter(|p| !p.trim().is_empty());
+    // autorewritten
+    let marks = &work.marks;
+    let notes = work.facts.notes.iter().chain(&marks.notes);
     Obj::new()
         .set("schema", SCHEMA)
         .set("version", env!("CARGO_PKG_VERSION"))
-        .set(
-            "backup",
-            Obj::new()
-                .set("serial", facts.serial.as_deref())
-                .set("made", facts.made.as_deref())
-                .set("system", pretty.map(|p| show(p.as_bytes())))
-                .set("records_sha256", facts.records_sha256.as_str()),
-        )
+        .set("backup", backup(work.facts))
         .set("grade", work.grade.clone())
         .set("answers", answers.list())
-        .set(
-            "values",
-            work.marks.values.iter().map(origin).collect::<Vec<_>>(),
-        )
-        .set("open", work.marks.open.iter().map(open).collect::<Vec<_>>())
-        .set(
-            "notes",
-            notes.map(|n| note(n.code, &n.text)).collect::<Vec<_>>(),
-        )
-        .set("disks", work.disks.iter().map(disk).collect::<Vec<_>>())
+        .set("values", list(&marks.values, origin))
+        .set("open", list(&marks.open, open))
+        .set("notes", list(notes, note))
+        .set("disks", list(&work.disks, old_disk))
         .set("accepted", Value::Null)
         .build()
 }
 
-fn whence(from: Whence) -> &'static str {
-    match from {
-        Whence::Record => "record",
-        Whence::File => "file",
-        Whence::Log => "log",
-        Whence::Derived => "derived",
-        Whence::Default => "default",
-        Whence::User => "user",
-    }
+fn list<T>(all: impl IntoIterator<Item = T>, one: fn(T) -> Value) -> Vec<Value> {
+    all.into_iter().map(one).collect()
+}
+
+/// Which backup it is.
+fn backup(facts: &Facts) -> Value {
+    // autorewritten
+    let release = facts.os_release.here();
+    // An empty line is as good as none.
+    let system = release
+        .and_then(|r| r.get("PRETTY_NAME"))
+        .filter(|name| !name.trim().is_empty());
+    Obj::new()
+        .set("serial", facts.serial.as_deref())
+        .set("made", facts.made.as_deref())
+        .set("system", system.map(|name| show(name.as_bytes())))
+        .set("records_sha256", facts.records_sha256.as_str())
+        .build()
+}
+
+/// With its model, which `disk` leaves out: by that the user finds it.
+fn old_disk(d: &Disk) -> Value {
+    Obj::new()
+        .set("name", d.name.as_str())
+        .set("size_bytes", d.bytes)
+        .set("model", d.model.as_deref().map(|m| show(m.as_bytes())))
+        .build()
+}
+
+fn note(n: &Note) -> Value {
+    Obj::new()
+        .set("code", n.code)
+        .set("text", n.text.as_str())
+        .build()
 }
 
 fn origin(v: &Origin) -> Value {
@@ -241,6 +246,7 @@ fn origin(v: &Origin) -> Value {
 }
 
 fn open(o: &Open) -> Value {
+    // autoreviewed: original kept
     let kind = match o.kind {
         OpenKind::Guess => "guess",
         OpenKind::LeftOut => "left_out",
@@ -260,4 +266,15 @@ fn open(o: &Open) -> Value {
         .set("risk", o.risk.as_str())
         .set("change", o.change.clone())
         .build()
+}
+
+fn whence(from: Whence) -> &'static str {
+    match from {
+        Whence::Record => "record",
+        Whence::File => "file",
+        Whence::Log => "log",
+        Whence::Derived => "derived",
+        Whence::Default => "default",
+        Whence::User => "user",
+    }
 }

@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Once, OnceLock, TryLockError};
+use std::sync::{Mutex, Once, OnceLock, PoisonError, TryLockError};
 
 use super::ffi::{self, Termios, TermiosBuf};
 use super::out::{Caps, Lines, Out};
@@ -16,78 +16,60 @@ use super::out::{Caps, Lines, Out};
 /// framing) and OPOST are left as the launcher set them.
 pub fn make_raw(t: &mut Termios) {
     t.c_lflag &= !(ffi::ICANON | ffi::ECHO | ffi::ECHONL | ffi::ISIG | ffi::IEXTEN);
-    t.c_iflag &= !(ffi::BRKINT
-        | ffi::ICRNL
-        | ffi::INLCR
-        | ffi::IGNCR
-        | ffi::ISTRIP
-        | ffi::INPCK
-        | ffi::IXON);
+    let breaks_and_parity = ffi::BRKINT | ffi::INPCK | ffi::ISTRIP;
+    let line_ends = ffi::ICRNL | ffi::INLCR | ffi::IGNCR;
+    t.c_iflag &= !(breaks_and_parity | line_ends | ffi::IXON);
+    // A read waits for one byte, for as long as it takes.
     t.c_cc[ffi::VMIN] = 1;
     t.c_cc[ffi::VTIME] = 0;
 }
 
 /// Whether `t` reads back as raw: every bit cleared, VMIN 1, VTIME 0.
 pub fn is_raw(t: &Termios) -> bool {
-    let mut r = *t;
-    make_raw(&mut r);
-    r.c_lflag == t.c_lflag && r.c_iflag == t.c_iflag && r.c_cc == t.c_cc
+    let mut raw = *t;
+    make_raw(&mut raw);
+    (raw.c_lflag, raw.c_iflag, raw.c_cc) == (t.c_lflag, t.c_iflag, t.c_cc)
 }
 
+/// The settings to go back to: those of the first `enter`, also when raw
+/// mode is entered twice.
 static ORIGINAL: OnceLock<TermiosBuf> = OnceLock::new();
+/// Whether there is something to put back.
 static RAW_ON: AtomicBool = AtomicBool::new(false);
 /// The profile to reset the screen for; the bytes are made at restore
 /// time, for the size the terminal has then.
 static RESET: Mutex<Option<(Lines, Caps)>> = Mutex::new(None);
-static HOOK: Once = Once::new();
 
 /// Raw mode, put back when dropped, on a panic (before the message
 /// prints) and by `restore`.
-pub struct RawMode {
-    _private: (),
-}
+pub struct RawMode(());
 
 impl RawMode {
     /// Raw mode on fd 0.  `lines` and `caps` say how to reset the screen
-    /// when putting it back (`Out::reset_bytes`).
+    /// when putting it back (`Out::reset_bytes`).  After an error some of
+    /// raw mode may be set, with nothing to drop: it takes a call of
+    /// `restore` to put that back.
     pub fn enter(lines: Lines, caps: Caps) -> io::Result<RawMode> {
-        let mut orig = TermiosBuf::new(0);
-        ffi::get_attr(0, &mut orig)?;
-        // The first original is the one to go back to, if raw mode is
-        // entered twice.
-        let orig = *ORIGINAL.get_or_init(|| orig);
-        set_reset(lines, caps);
-        HOOK.call_once(|| {
-            let prev = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                restore();
-                prev(info);
-            }));
-        });
-        let mut raw = orig;
+        // autorewritten
+        let now = settings(0)?;
+        let mut raw = *ORIGINAL.get_or_init(|| now);
         make_raw(&mut raw.t);
+        reset_for(lines, caps);
+        restore_on_panic();
+        // Said before it is done, so a panic at any moment puts it back.
         RAW_ON.store(true, Ordering::SeqCst);
         ffi::set_attr(0, ffi::TCSADRAIN, &raw)?;
-        let mut back = TermiosBuf::new(0);
-        ffi::get_attr(0, &mut back)?;
-        if !is_raw(&back.t) {
+        // tcsetattr succeeds even if it could make only some of the changes.
+        if !is_raw(&settings(0)?.t) {
             restore();
             return Err(io::Error::other("the terminal didn't take raw mode"));
         }
-        Ok(RawMode { _private: () })
+        Ok(RawMode(()))
     }
 
     /// The profile to reset for, after it changed.
     pub fn set_reset(&self, lines: Lines, caps: Caps) {
-        set_reset(lines, caps);
-    }
-}
-
-fn set_reset(lines: Lines, caps: Caps) {
-    let v = Some((lines, caps));
-    match RESET.lock() {
-        Ok(mut g) => *g = v,
-        Err(p) => *p.into_inner() = v,
+        reset_for(lines, caps);
     }
 }
 
@@ -97,29 +79,55 @@ impl Drop for RawMode {
     }
 }
 
+/// The settings `fd` has now.
+fn settings(fd: i32) -> io::Result<TermiosBuf> {
+    let mut now = TermiosBuf::new(0);
+    ffi::get_attr(fd, &mut now)?;
+    Ok(now)
+}
+
+fn reset_for(lines: Lines, caps: Caps) {
+    *RESET.lock().unwrap_or_else(PoisonError::into_inner) = Some((lines, caps));
+}
+
+/// From now on a panic first puts the terminal back, then goes on to the
+/// hook that was there, which prints the message.
+fn restore_on_panic() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            restore();
+            prev(info);
+        }));
+    });
+}
+
 /// Put the terminal back, once: the reset bytes, then the original
 /// settings (TCSADRAIN, so the bytes go out first).
 pub fn restore() {
+    // autorewritten
     if !RAW_ON.swap(false, Ordering::SeqCst) {
         return;
     }
-    let prof = match RESET.try_lock() {
-        Ok(g) => *g,
-        Err(TryLockError::Poisoned(p)) => *p.into_inner(),
+    // Never waits for the lock: a panic may have come while it was held.
+    let profile = match RESET.try_lock() {
+        Ok(held) => *held,
+        Err(TryLockError::Poisoned(held)) => *held.into_inner(),
         Err(TryLockError::WouldBlock) => None,
     };
-    let reset = match prof {
+    let reset = match profile {
         Some((lines, caps)) => {
-            let s = size();
-            Out::reset_bytes(lines, caps, s.rows, s.cols)
+            let Size { rows, cols, .. } = size();
+            Out::reset_bytes(lines, caps, rows, cols)
         }
         None => b"\x1b[0m".to_vec(),
     };
     let mut out = io::stdout();
     let _ = out.write_all(&reset);
     let _ = out.flush();
-    if let Some(o) = ORIGINAL.get() {
-        let _ = ffi::set_attr(0, ffi::TCSADRAIN, o);
+    if let Some(original) = ORIGINAL.get() {
+        let _ = ffi::set_attr(0, ffi::TCSADRAIN, original);
     }
 }
 
@@ -139,12 +147,8 @@ pub fn restore() {
 /// and a tcsetattr from a background job would stop it (SIGTTOU).
 pub fn drain_if_leader() {
     let _ = io::stdout().flush();
-    if !ffi::session_leader() {
-        return;
-    }
-    let mut t = TermiosBuf::new(0);
-    if ffi::get_attr(1, &mut t).is_ok() {
-        let _ = ffi::set_attr(1, ffi::TCSADRAIN, &t);
+    if ffi::session_leader() {
+        let _ = settings(1).and_then(|now| ffi::set_attr(1, ffi::TCSADRAIN, &now));
     }
 }
 

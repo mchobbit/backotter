@@ -28,6 +28,11 @@ fn series(release: &str) -> Option<(u64, u64)> {
     Some((numbers.next()?, numbers.next()?))
 }
 
+/// The strings of the array at PATH in V: none if there is no such array.
+fn strings_at<'a>(v: &'a Value, path: &[&str]) -> impl Iterator<Item = &'a str> {
+    v.arr_at(path).iter().filter_map(Value::as_str)
+}
+
 /// Whether V (a layout, or a part of one) has a bcachefs file system: a
 /// `type`, `fstype` or `vfstype` of `bcachefs` anywhere in it.
 fn has_bcachefs(v: &Value) -> bool {
@@ -46,63 +51,75 @@ fn has_bcachefs(v: &Value) -> bool {
 /// The warnings for writing SYSTEM to the stick whose marker is MARKER
 /// (as a document: its `kernel` and `zfs`).
 pub fn warnings(marker: &Value, system: &Value) -> Vec<Warning> {
-    let mut w = Vec::new();
-    let needed: Vec<&str> = system
-        .arr_at(&["requirements", "zfs_features"])
-        .iter()
-        .filter_map(Value::as_str)
+    [
+        zfs_features_unknown(marker, system),
+        kernel_newer(marker, system),
+        bcachefs_secure_boot(system),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn zfs_features_unknown(marker: &Value, system: &Value) -> Option<Warning> {
+    // autorewritten
+    let known: Vec<&str> = strings_at(marker, &["zfs", "features"]).collect();
+    let unknown: Vec<&str> = strings_at(system, &["requirements", "zfs_features"])
+        .filter(|feature| !known.contains(feature))
         .collect();
-    if !needed.is_empty() {
-        let has: Vec<&str> = marker
-            .arr_at(&["zfs", "features"])
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let missing: Vec<&str> = needed.into_iter().filter(|f| !has.contains(f)).collect();
-        if !missing.is_empty() {
-            let why = if marker.get("zfs").is_none_or(Value::is_null) {
-                "this stick's image has no ZFS".to_string()
-            } else {
-                format!(
-                    "this stick's OpenZFS {} doesn't know {}",
-                    marker
-                        .str_at(&["zfs", "version"])
-                        .unwrap_or("(version unknown)"),
-                    missing.join(", ")
-                )
-            };
-            w.push((
-                "zfs_features_unknown",
-                format!(
-                    "this machine's ZFS pools use {}, and {why}: the stick can't import them; write a newer image to the stick",
-                    missing.join(", ")
-                ),
-            ));
-        }
+    if unknown.is_empty() {
+        return None;
     }
-    let ours = system.str_at(&["os", "kernel"]);
-    let stick = marker.get_str("kernel");
-    if let (Some(o), Some(s)) = (ours, stick) {
-        if let (Some(a), Some(b)) = (series(o), series(s)) {
-            if a > b {
-                w.push((
-                    "kernel_newer",
-                    format!(
-                        "this machine runs kernel {o}, a newer series than the stick's {s}: the stick may lack a driver this machine needs; write a newer image to the stick"
-                    ),
-                ));
-            }
-        }
+    let unknown = unknown.join(", ");
+    let why = if marker.get("zfs").is_none_or(Value::is_null) {
+        "this stick's image has no ZFS".to_string()
+    } else {
+        let version = marker.str_at(&["zfs", "version"]);
+        let version = version.unwrap_or("(version unknown)");
+        format!("this stick's OpenZFS {version} doesn't know {unknown}")
+    };
+    Some((
+        "zfs_features_unknown",
+        format!(
+            "this machine's ZFS pools use {unknown}, and {why}: the stick can't import them; \
+             write a newer image to the stick"
+        ),
+    ))
+}
+
+/// Says nothing when either release is missing or has no series to compare.
+fn kernel_newer(marker: &Value, system: &Value) -> Option<Warning> {
+    // autorewritten
+    let ours = system.str_at(&["os", "kernel"])?;
+    let sticks = marker.get_str("kernel")?;
+    if series(ours)? > series(sticks)? {
+        Some((
+            "kernel_newer",
+            format!(
+                "this machine runs kernel {ours}, a newer series than the stick's {sticks}: \
+                 the stick may lack a driver this machine needs; write a newer image to the stick"
+            ),
+        ))
+    } else {
+        None
     }
-    if system.bool_at(&["os", "secure_boot"]) == Some(true)
-        && system.get("layout").is_some_and(has_bcachefs)
-    {
-        w.push((
+}
+
+/// Says nothing when SYSTEM came without its layout (left out for room): it
+/// can't tell.
+fn bcachefs_secure_boot(system: &Value) -> Option<Warning> {
+    // autorewritten
+    let secure_boot = system.bool_at(&["os", "secure_boot"]) == Some(true);
+    if secure_boot && system.get("layout").is_some_and(has_bcachefs) {
+        Some((
             "bcachefs_secure_boot",
-            "this machine has a bcachefs file system and booted with Secure Boot on: the stick's bcachefs module isn't signed, so a restore needs Secure Boot turned off first".to_string(),
-        ));
+            "this machine has a bcachefs file system and booted with Secure Boot on: \
+             the stick's bcachefs module isn't signed, so a restore needs Secure Boot turned off first"
+                .to_string(),
+        ))
+    } else {
+        None
     }
-    w
 }
 
 #[cfg(test)]

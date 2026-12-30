@@ -356,7 +356,12 @@ Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal
 or its prune's read failed: result `checked: true`, the read owed to
 the next run's step 11; or the local drive couldn't be synced: step
-12); 2 bad arguments or config; 3 refused (not root, not
+12; or the command would have ended with 0, but its answer couldn't be
+written whole on standard output, said on standard error as
+`bko-backup: standard output: ERROR`; for `run --json` that line also
+says that the backup was made and checked, or a dry run's checks
+passed, and the run's own records have its 0); 2 bad arguments or
+config; 3 refused (not root, not
 Linux, unsupported system or layout, an uncovered file system, a token-only LUKS volume,
 another machine's repository: said why); 4 deferred (target absent,
 system busy: the timer tries again); 5 checked but partial (files that

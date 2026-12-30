@@ -104,11 +104,13 @@ pub fn error_doc(stop: &Stop) -> String {
     line(&doc.build())
 }
 
-/// Writes TEXT on standard output, ignoring errors: a reader gone must not
-/// panic the tool (std's `print!` would).  A caller that must know the text
-/// arrived whole uses `write_whole`.
-pub fn write_stdout(text: &str) {
-    let _ = write_whole(&mut std::io::stdout().lock(), text);
+/// Writes TEXT, all of it, on standard output.
+///
+/// # Errors
+///
+/// It couldn't: a full disk, a reader gone.  (std's `print!` would panic.)
+pub fn write_stdout(text: &str) -> std::io::Result<()> {
+    write_whole(&mut std::io::stdout().lock(), text)
 }
 
 /// Writes TEXT to OUT, all of it, and flushes OUT.
@@ -331,14 +333,14 @@ mod tests {
         write!(out, "{MARK}").unwrap();
         out.flush().unwrap();
         write!(out, "held, ").unwrap();
-        write_stdout("");
+        write_stdout("").unwrap();
         write_stderr("told\n");
-        write_stdout(&long());
+        write_stdout(&long()).unwrap();
         write_stderr("told more\n");
-        write_stdout(&error_doc(&Stop::new(Exit::Damaged, "damaged", "a pack")));
+        write_stdout(&error_doc(&Stop::new(Exit::Damaged, "damaged", "a pack"))).unwrap();
         write!(io::stderr(), "{MARK}").unwrap();
         io::stdin().read_to_end(&mut Vec::new()).unwrap();
-        write_stdout("last\n");
+        let _ = write_stdout("last\n");
         write_stderr("last\n");
         std::process::exit(ENDED);
     }

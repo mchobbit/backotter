@@ -929,3 +929,1549 @@ impl Builder<'_> {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::parse;
+    use crate::load::target::Mapping;
+    use crate::load::{Parsed, commands, parse_args};
+
+    const MIB: u64 = 1 << 20;
+
+    fn json(text: &str) -> Value {
+        parse(text).unwrap_or_else(|e| panic!("{e:?}: {text}"))
+    }
+
+    /// The dump of a system of FAMILY ("linux" is none of `Family`'s) with the
+    /// lists STORAGE, and MORE beside them.
+    fn dump_with(family: &str, storage: &str, more: &str) -> Value {
+        json(&format!(
+            r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13", "family": "{family}"}}, "storage": {{{storage}}}{more}}}"#
+        ))
+    }
+
+    fn dump(family: &str, storage: &str) -> Value {
+        dump_with(family, storage, "")
+    }
+
+    fn layout(family: &str, storage: &str) -> Layout {
+        Layout::from_json(dump(family, storage)).unwrap()
+    }
+
+    /// A disk of 8 MiB, with the fields MORE.
+    fn disk(name: &str, more: &str) -> String {
+        format!(r#"{{"name": "{name}", "kind": "disk", "size_bytes": 8388608, {more}}}"#)
+    }
+
+    /// The fields of a disk whose table is an MBR with no partition.
+    const EMPTY_MBR: &str = r#""partition_table": {"type": "dos"}, "partitions": []"#;
+    /// Of one with an older GPT's remains.
+    const BARE_GPT: &str = r#""partition_table": {"type": "gpt"}, "partitions": []"#;
+    /// Of one with a table that load makes.
+    const GOOD: &str = r#""partition_table": {"type": "dos"}, "partitions": [{"name": "sda1", "number": 1, "start_lba": 2048, "sectors": 4096, "type": "0x83"}]"#;
+    /// Of one in an array that leaves its first sectors alone.
+    const MEMBER: &str = r#""content": {"type": "linux_raid_member", "metadata": "1.2"}, "partition_table": {"type": "dos"}, "partitions": []"#;
+
+    /// What a dump has besides that no older bko-holt made.
+    const NEW: &str = r#", "tool": {"features": ["whole_disk_content"]}"#;
+
+    const IS_EMPTY: &str = "its table in the dump is an MBR with no partition (a filesystem or RAID member on the whole disk, or a table that is damaged or wiped)";
+    const AT_0: &str = "its partition sdb1 starts at sector 0, over the table itself (a filesystem or an ISO image on the whole disk)";
+    const IS_EXTENDED: &str =
+        "its partition sdb2 is an extended one, which load makes for Linux systems only";
+    const CLEAR_SDB: &str = "clear that table on the source, which the array doesn't use, on each member that has one (`wipefs /dev/sdb` lists what is on the disk; `wipefs -b -f -o 0x1fe /dev/sdb`, the offset it lists for dos and only that line, clears it with the array running and keeps a copy of it in root's home)";
+
+    // ---- the table ----
+
+    #[test]
+    fn tables_load_never_makes() {
+        let code = format!(
+            r#""boot_code": {{"code_b64": "{}="}}, "partition_table": {{"type": "dos", "disk_signature": "1234abcd"}}"#,
+            "A".repeat(587)
+        );
+        let code_under_a_filesystem = format!(r#"{code}, "content": {{"type": "ext4"}}"#);
+        let table = |kind: &str, parts: &str| {
+            format!(r#""partition_table": {{"type": "{kind}"}}, "partitions": [{parts}]"#)
+        };
+        let at = |fields: &str| table("gpt", &format!(r#"{{"name": "sdb1", {fields}}}"#));
+        let empty_fat = |mark: &str, content: &str| {
+            format!(
+                r#""partition_table": {{"type": "dos", "whole_disk": {mark}}}, "content": {{"type": "{content}"}}"#
+            )
+        };
+        let both = Some(AT_0);
+        let linux = Some(IS_EMPTY);
+        for (what, fields, on_linux, on_freebsd) in [
+            ("dos, empty", table("dos", ""), linux, None),
+            ("mbr, empty", table("mbr", ""), linux, None),
+            ("gpt, empty", table("gpt", ""), None, None),
+            (
+                "no list of partitions",
+                r#""partition_table": {"type": "dos"}"#.into(),
+                linux,
+                None,
+            ),
+            ("no table", r#""partitions": []"#.into(), None, None),
+            (
+                "a type that is no text",
+                r#""partition_table": {"type": 1}"#.into(),
+                None,
+                None,
+            ),
+            (
+                "a RAM disk",
+                format!(r#""kind": "ram", {EMPTY_MBR}"#),
+                None,
+                None,
+            ),
+            (
+                "a ZFS volume",
+                format!(r#""links": ["/dev/zvol/a/b"], {EMPTY_MBR}"#),
+                None,
+                None,
+            ),
+            ("a FAT, marked", empty_fat("true", "vfat"), None, None),
+            ("a FAT, not marked", empty_fat("false", "vfat"), linux, None),
+            ("another, marked", empty_fat("true", "ext4"), linux, None),
+            ("boot code alone", code, None, None),
+            (
+                "boot code cut short",
+                r#""boot_code": {"code_b64": "AAAA"}, "partition_table": {"type": "dos", "disk_signature": "1234abcd"}"#.into(),
+                linux,
+                None,
+            ),
+            (
+                "boot code and a filesystem",
+                code_under_a_filesystem,
+                linux,
+                None,
+            ),
+            ("sector 0", at(r#""start_lba": 0"#), both, both),
+            ("sector 0 as text", at(r#""start_lba": "0x0""#), both, both),
+            ("byte 0", at(r#""start_bytes": 0"#), both, both),
+            (
+                "byte 0, a bad sector",
+                at(r#""start_lba": "x", "start_bytes": 0"#),
+                both,
+                both,
+            ),
+            (
+                "sector 1, byte 0",
+                at(r#""start_lba": 1, "start_bytes": 0"#),
+                None,
+                None,
+            ),
+            ("sector 1", at(r#""start_lba": 1"#), None, None),
+            ("no start", at(r#""number": 1"#), None, None),
+            (
+                "the first at sector 0",
+                table(
+                    "dos",
+                    r#"{"name": "a", "start_lba": 9}, {"name": "sdb1", "start_lba": 0}, {"name": "b", "start_lba": 0}"#,
+                ),
+                both,
+                both,
+            ),
+        ] {
+            // (Not by `disk`: the RAM disk gives its own kind.)
+            let d = json(&format!(r#"{{"name": "sdb", {fields}}}"#));
+            for (family, expected) in [("linux", on_linux), ("freebsd", on_freebsd)] {
+                let v = dump(family, "");
+                assert_eq!(never(&v, &d).as_deref(), expected, "{what}, {family}");
+                assert_eq!(why(&v, &d).as_deref(), expected, "{what}, {family}");
+            }
+        }
+        let unnamed = json(&format!("{{{}}}", table("gpt", r#"{"start_lba": 0}"#)));
+        assert_eq!(
+            never(&dump("linux", ""), &unnamed).unwrap(),
+            "its partition  starts at sector 0, over the table itself (a filesystem or an ISO image on the whole disk)"
+        );
+    }
+
+    #[test]
+    fn extended_partitions() {
+        let parts = |p: &str| format!(r#""partitions": [{{"name": "sdb1"}}, {p}]"#);
+        let extended_one = parts(r#"{"name": "sdb2", "extended": true}"#);
+        for (what, fields, expected) in [
+            ("extended", extended_one.clone(), Some(IS_EXTENDED)),
+            (
+                "logical",
+                parts(r#"{"name": "sdb2", "logical": true}"#),
+                Some(IS_EXTENDED),
+            ),
+            (
+                "the first of two",
+                parts(r#"{"name": "sdb2", "logical": true}, {"name": "sdb3", "extended": true}"#),
+                Some(IS_EXTENDED),
+            ),
+            (
+                "neither",
+                parts(r#"{"extended": false, "logical": "true"}"#),
+                None,
+            ),
+            ("none", r#""partitions": []"#.into(), None),
+            (
+                "a RAM disk's",
+                format!(r#""kind": "ram", {extended_one}"#),
+                None,
+            ),
+            (
+                "no name",
+                parts(r#"{"extended": true}"#),
+                Some("its partition  is an extended one, which load makes for Linux systems only"),
+            ),
+        ] {
+            let d = json(&format!("{{{fields}}}"));
+            for family in ["freebsd", "haiku", "redox"] {
+                let v = dump(family, "");
+                assert_eq!(extended(&v, &d).as_deref(), expected, "{what}, {family}");
+                assert_eq!(why(&v, &d).as_deref(), expected, "{what}, {family}");
+            }
+            assert_eq!(extended(&dump("linux", ""), &d), None, "{what}");
+        }
+        // Sector 0 is said first.
+        let d = json(
+            r#"{"partition_table": {"type": "dos"}, "partitions": [{"name": "sdb2", "extended": true}, {"name": "sdb1", "start_lba": 0}]}"#,
+        );
+        let v = dump("freebsd", "");
+        assert_eq!(why(&v, &d).as_deref(), Some(AT_0));
+        assert_eq!(extended(&v, &d).as_deref(), Some(IS_EXTENDED));
+        assert_eq!(
+            NO_EXTENDED,
+            "move what its logical partitions hold to primary ones or to another disk, and delete the extended one"
+        );
+    }
+
+    #[test]
+    fn a_table_an_array_does_not_use() {
+        let of = |content: &str, more: &str| {
+            clear_mbr(&json(&format!(
+                r#"{{"name": "sdb", "content": {content}{more}}}"#
+            )))
+        };
+        let member = r#"{"type": "linux_raid_member", "metadata": "1.2"}"#;
+        for (what, content, more, cleared) in [
+            ("1.2", member, "", true),
+            (
+                "1.2, by its other name",
+                r#"{"type": "linux_raid_member", "version": "1.2"}"#,
+                "",
+                true,
+            ),
+            (
+                "1.2 in one of the two",
+                r#"{"type": "linux_raid_member", "metadata": "x", "version": "1.2"}"#,
+                "",
+                true,
+            ),
+            (
+                "1.1, over the table",
+                r#"{"type": "linux_raid_member", "metadata": "1.1"}"#,
+                "",
+                false,
+            ),
+            ("no metadata", r#"{"type": "linux_raid_member"}"#, "", false),
+            (
+                "no member",
+                r#"{"type": "ext4", "version": "1.2"}"#,
+                "",
+                false,
+            ),
+            ("nothing", "null", "", false),
+            ("no partition", member, r#", "partitions": []"#, true),
+            ("a partition", member, r#", "partitions": [{}]"#, false),
+            (
+                "no code",
+                member,
+                r#", "boot_code": {"kind": "none"}"#,
+                true,
+            ),
+            (
+                "some code",
+                member,
+                r#", "boot_code": {"kind": "unknown"}"#,
+                true,
+            ),
+            ("code of no kind", member, r#", "boot_code": {}"#, true),
+            (
+                "a loader",
+                member,
+                r#", "boot_code": {"kind": "grub2"}"#,
+                false,
+            ),
+            (
+                "Windows'",
+                member,
+                r#", "boot_code": {"kind": "windows"}"#,
+                false,
+            ),
+        ] {
+            let expected = cleared.then_some(CLEAR_SDB);
+            assert_eq!(of(content, more).as_deref(), expected, "{what}");
+        }
+        assert_eq!(
+            clear_mbr(&json(&format!(r#"{{"content": {member}}}"#))),
+            None
+        );
+        assert_eq!(clear_mbr(&json(r#"{"name": "sdb"}"#)), None);
+    }
+
+    /// The fields of a table of TYPE whose disk was 4 MiB once, with
+    /// partitions of (first sector, sectors).
+    fn copied(kind: &str, parts: &[(u64, u64)]) -> String {
+        let guid = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        let ptype = if kind == "gpt" { guid } else { "0x83" };
+        let parts: Vec<String> = (1..)
+            .zip(parts)
+            .map(|(n, (start, sectors))| {
+                format!(
+                    r#"{{"name": "ada0p{n}", "number": {n}, "start_lba": {start}, "sectors": {sectors}, "type": "{ptype}", "uuid": "cafe0000-0000-4000-8000-00000000000{n}"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#""size_bytes": 4194304, "partition_table": {{"type": "{kind}", "disk_guid": "cafe0000-0000-4000-8000-0000000000d0"}}, "partitions": [{}]"#,
+            parts.join(", ")
+        )
+    }
+
+    #[test]
+    fn tables_that_dont_fit() {
+        const CORRECT: &str = "correct that table on the source, then dump and back up again";
+        const A_SECTOR_MORE: &str = "use a disk of at least 4 MiB (4194816 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again";
+        const TO_8_MIB: &str = "use a disk of at least 8 MiB (8388608 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again";
+        const TO_9_MIB: &str = "use a disk of at least 9 MiB (9437184 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again";
+        // Partitions that end at 2, 4 and 8 MiB.
+        let three = [(2048, 2048), (4096, 4096), (8192, 8192)];
+        let huge = [(36_028_797_018_963_900, 60)];
+        let past = |names: &str, size: &str| {
+            format!("its partitions go past the end of a disk of {size} ({names})")
+        };
+        for (what, kind, parts, size, expected) in [
+            ("room for all", "dos", &three[..], 8 * MIB, None),
+            ("mbr is dos", "mbr", &three, 4 * MIB, Some((past("ada0p3", "4 MiB"), TO_8_MIB))),
+            ("a byte less", "dos", &three, 8 * MIB - 1, Some((past("ada0p3", "8 MiB"), TO_8_MIB))),
+            ("to the last sector", "dos", &[(64, 8128)], 4 * MIB, None),
+            ("a sector more", "dos", &[(64, 8129)], 4 * MIB, Some((past("ada0p1", "4 MiB"), A_SECTOR_MORE))),
+            ("the last one first", "dos", &[(8192, 8192), (2048, 2048)], 4 * MIB, Some((past("ada0p1", "4 MiB"), TO_8_MIB))),
+            ("two past it", "dos", &three[1..], 4 * MIB, Some((past("ada0p2", "4 MiB"), TO_8_MIB))),
+            ("a GPT's backup", "gpt", &three, 4 * MIB, Some((past("ada0p3", "4 MiB"), TO_9_MIB))),
+            ("a GPT, room for all", "gpt", &three, 9 * MIB, None),
+            (
+                "a GPT, no room for the backup alone",
+                "gpt",
+                &three,
+                8 * MIB,
+                Some(("partition 3 (8192..=16383) overlaps GPT metadata or exceeds device".to_string(), TO_9_MIB)),
+            ),
+            (
+                "smaller than the source",
+                "dos",
+                &three[..1],
+                3 * MIB,
+                Some((
+                    "the device (6144 sectors) is smaller than the source disk (8192)".to_string(),
+                    CORRECT,
+                )),
+            ),
+            (
+                "two that overlap",
+                "dos",
+                &[(2048, 4096), (4096, 4096)],
+                8 * MIB,
+                Some(("MBR partitions 1 and 2 overlap".to_string(), CORRECT)),
+            ),
+            ("no disk is that big", "gpt", &huge, 8 * MIB, Some(("partition 1 (36028797018963900..=36028797018963959) overlaps GPT metadata or exceeds device".to_string(), CORRECT))),
+            ("another table", "bsd", &three, 4 * MIB, None),
+        ] {
+            let d = json(&format!("{{{}}}", copied(kind, parts)));
+            let said = misfit(&dump("freebsd", ""), &d, size);
+            let expected = expected.map(|(why, way)| (why, way.to_string()));
+            assert_eq!(said, expected, "{what}");
+            assert_eq!(misfit(&dump("linux", ""), &d, size), None, "{what}");
+        }
+        let ram = json(&format!(r#"{{"kind": "ram", {}}}"#, copied("dos", &three)));
+        assert_eq!(misfit(&dump("freebsd", ""), &ram, 4 * MIB), None);
+        // Every one past the end is named that has a name; a sector is as long
+        // as the table says.
+        let d = json(
+            r#"{"size_bytes": 4194304, "partition_table": {"type": "dos", "sector_size": 4096}, "partitions": [
+                {"name": "a", "number": 1, "start_lba": 1024, "sectors": 1, "type": "83"},
+                {"number": 2, "start_lba": 1025, "sectors": 1, "type": "83"},
+                {"name": "c", "number": 3, "start_lba": "1026", "sectors": "0x2", "type": "83"}]}"#,
+        );
+        let (why, way) = misfit(&dump("netbsd", ""), &d, 4 * MIB).unwrap();
+        assert_eq!(
+            why,
+            "its partitions go past the end of a disk of 4 MiB (a, c)"
+        );
+        assert_eq!(
+            way,
+            "use a disk of at least 4 MiB (4210688 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again"
+        );
+    }
+
+    /// A GPT with no partition, of a disk whose size the dump lacks.
+    #[test]
+    fn a_disk_too_small_for_any_table() {
+        let d = json(
+            r#"{"partition_table": {"type": "gpt", "disk_guid": "cafe0000-0000-4000-8000-0000000000d0"}}"#,
+        );
+        let (why, way) = misfit(&dump("freebsd", ""), &d, 8192).unwrap();
+        assert_eq!(
+            why,
+            "the device (16 sectors) is too small for a GPT with 128 entries (needs at least 67 sectors)"
+        );
+        assert_eq!(
+            way,
+            "use a disk of at least 1 MiB (1048576 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again"
+        );
+    }
+
+    // ---- what is mounted from a disk ----
+
+    #[test]
+    fn names_a_device_was_given() {
+        for (entry, expected) in [
+            (r#"{"source": "/dev/da0s1a"}"#, Some("da0s1a")),
+            (r#"{"source": "/dev/"}"#, Some("")),
+            (r#"{"source": "da1s1d@USR"}"#, None),
+            (
+                r#"{"source": "da1s1d@USR", "fstype": "hammer2"}"#,
+                Some("da1s1d@USR"),
+            ),
+            (
+                r#"{"source": "da1s1d@USR", "type": "hammer2"}"#,
+                Some("da1s1d@USR"),
+            ),
+            (
+                r#"{"source": "x", "fstype": "ufs", "type": "hammer2"}"#,
+                None,
+            ),
+            (
+                r#"{"source": "/dev/da1@USR", "type": "hammer2"}"#,
+                Some("da1@USR"),
+            ),
+            (r#"{"spec": "/dev/da0"}"#, None),
+        ] {
+            assert_eq!(given(&json(entry), "source"), expected, "{entry}");
+        }
+    }
+
+    #[test]
+    fn what_is_on_a_disk() {
+        let storage = r#""disks": [{"name": "ada1", "partitions": [{"name": "ada1p1", "number": 1, "start_lba": 40, "sectors": 8, "type": "83"}]}, {"name": "nda0"}, {"name": "sdda0"}],
+            "dm_devices": [{"name": "dm-0", "slaves": ["ada1p1"]}]"#;
+        let (linux, freebsd) = (layout("linux", storage), layout("freebsd", storage));
+        for (entry, n, on_linux, on_freebsd) in [
+            // By the dump's device.
+            (r#"{"dev": "ada1"}"#, "ada1", true, true),
+            (r#"{"dev": "ada1p1"}"#, "ada1", true, true),
+            (r#"{"dev": "dm-0"}"#, "ada1", true, true),
+            (r#"{"dev": "dm-0"}"#, "nda0", false, false),
+            // One that the dump doesn't know there, by its name.
+            (r#"{"dev": "ada1s1a"}"#, "ada1", false, true),
+            (
+                r#"{"dev": "nda0p1", "name": "/dev/ada1s1a"}"#,
+                "ada1",
+                false,
+                false,
+            ),
+            // By the name it was given.
+            (r#"{"name": "/dev/ada1s1a"}"#, "ada1", false, true),
+            (r#"{"name": "/dev/ada10s1"}"#, "ada1", false, false),
+            (r#"{"name": "/dev/ada1"}"#, "ada1", false, false),
+            (r#"{"name": "ada1s1a"}"#, "ada1", false, false),
+            (r#"{"name": "/dev/da1s1a"}"#, "ada1", false, false),
+            // By an alias.
+            (r#"{"name": "/dev/nvd0p1"}"#, "nda0", false, true),
+            (r#"{"name": "/dev/nvd01"}"#, "nda0", false, false),
+            (r#"{"name": "/dev/nda0p1"}"#, "nda0", false, true),
+            (r#"{"name": "/dev/mmcsd0s1"}"#, "sdda0", false, true),
+            (r#"{"name": "/dev/mmcsd0s1"}"#, "nda0", false, false),
+            (r#"{"name": "/dev/nda0p1"}"#, "nvd0", false, false),
+            ("{}", "ada1", false, false),
+        ] {
+            let e = json(entry);
+            assert_eq!(
+                is_on(&linux, &e, "dev", "name", n),
+                on_linux,
+                "{entry}, {n}"
+            );
+            assert_eq!(
+                is_on(&freebsd, &e, "dev", "name", n),
+                on_freebsd,
+                "{entry}, {n}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_a_disk_was_mounted() {
+        let l = layout(
+            "freebsd",
+            r#""disks": [{"name": "ada1"}],
+            "fstab": [{"spec": "/dev/ada1s1f", "file": "/f"}, {"resolves_to": "ada1", "file": "/g"}, {"resolves_to": "ada1", "file": "none"}],
+            "backup_sources": [{"device": "ada1", "path": "/b"}, {"source": "/dev/ada1s1d", "path": "/d"}, {"device": "ada1", "path": "/a"}],
+            "mounts": [{"device": "ada1", "target": "/m"}, {"source": "/dev/ada1s1a", "target": "/a"}, {"device": "ada2", "target": "/x"}, {"device": "ada1"}]"#,
+        );
+        assert_eq!(mounted(&l, "ada1"), ["/m", "/a", "/b", "/d", "/f", "/g"]);
+        assert_eq!(mounted(&l, "ada3"), [""; 0]);
+    }
+
+    /// Eight layers of volumes, which is as many as `Layout::on_disks` follows.
+    #[test]
+    fn a_disk_far_below() {
+        let volume = |n: u8| {
+            let under = if n == 1 {
+                "sdb".into()
+            } else {
+                format!("dm-{}", n - 1)
+            };
+            format!(r#"{{"name": "dm-{n}", "slaves": ["{under}"]}}"#)
+        };
+        for (layers, on_sdb) in [(8, true), (9, false)] {
+            let volumes: Vec<String> = (1..=layers).rev().map(volume).collect();
+            let volumes = format!(r#""dm_devices": [{}]"#, volumes.join(", "));
+            let mount = format!(r#""mounts": [{{"device": "dm-{layers}", "target": "/srv"}}]"#);
+            let l = layout("linux", &two_disks(EMPTY_MBR, &[&volumes, &mount]));
+            assert_eq!(!mounted(&l, "sdb").is_empty(), on_sdb, "{layers}");
+            assert_eq!(
+                needed(&l, "sdb").as_deref(),
+                Some("the volume dm-8 is on it")
+            );
+        }
+    }
+
+    #[test]
+    fn drivers() {
+        for (n, expected) in [
+            ("da5s1a", "da"),
+            ("ufs/usr", "ufs/usr"),
+            ("mirror/gm0s1", "mirror/gm"),
+            ("lofi/1", "lofi/"),
+            ("0", ""),
+            ("", ""),
+        ] {
+            assert_eq!(driver(n), expected, "{n}");
+        }
+    }
+
+    /// Each name on its own: which of the systems have such a drive.
+    #[test]
+    fn devices_on_no_disk() {
+        use Family::{DragonFly, FreeBsd, Haiku, Illumos, NetBsd, OpenBsd};
+        let all = [FreeBsd, DragonFly, NetBsd, OpenBsd, Illumos, Haiku];
+        for (names, families) in [
+            ("ada nda nvd vtbd sdda mfisyspd", &[FreeBsd][..]),
+            ("ad nvme vbd vkd acd", &[DragonFly]),
+            ("ld", &[NetBsd]),
+            ("rd", &[OpenBsd]),
+            (
+                "da mmcsd aacd amrd idad ipsd mfid mlxd twed",
+                &[FreeBsd, DragonFly],
+            ),
+            ("wd sd", &[NetBsd, OpenBsd]),
+            ("xbd", &[FreeBsd, NetBsd]),
+            ("md", &[FreeBsd, DragonFly, NetBsd]),
+            ("cd fd", &[FreeBsd, DragonFly, NetBsd, OpenBsd]),
+            ("fuse puffs zvol/ ramdisk/", &all),
+            ("dk raid vnd vn lofi/ mirror/gm ufs/usr zvol a/zvol/ x", &[]),
+        ] {
+            for name in names.split(' ') {
+                for fam in all {
+                    let node = format!("{name}0a");
+                    let expected = families.contains(&fam);
+                    assert_eq!(is_elsewhere(fam, &node), expected, "{node}, {fam:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_may_be_on_any_disk() {
+        let storage = r#""disks": [{"name": "ada1"}],
+            "fstab": [{"spec": "NAME=data", "file": "/name"}, {"spec": "0123456789abcdef.a", "file": "/duid"}, {"spec": "0123456789abcdef", "file": "/no-letter"}, {"spec": "server:/x", "file": "/nfs"}],
+            "backup_sources": [{"source": "/dev/ufs/usr", "path": "/usr"}, {"source": "/dev/ada1s1a", "path": "/on-ada1"}, {"source": "/dev/ada2s1a", "path": "/drive"}, {"source": "tank@x", "fstype": "hammer2", "path": "/hammer2"}],
+            "mounts": [{"source": "/dev/vnd0a", "target": "/vnd"}, {"source": "/dev/vn0s1", "target": "/vn"}, {"source": "/dev/lofi/1", "target": "/lofi"}, {"source": "/dev/lofi", "target": "/no-lofi"},
+                {"device": "x", "source": "/dev/ufs/x", "target": "/known"}, {"source": "/dev/ufs/x"}, {"target": "/no-source"}, {"source": "tmpfs", "target": "/tmp"}]"#;
+        let expected = [
+            (
+                "/vnd",
+                "/dev/vnd0a is an image file's device, and that file may be there",
+            ),
+            (
+                "/vn",
+                "/dev/vn0s1 is an image file's device, and that file may be there",
+            ),
+            (
+                "/lofi",
+                "/dev/lofi/1 is an image file's device, and that file may be there",
+            ),
+            ("/no-lofi", "/dev/lofi, which the dump has on no disk"),
+            ("/usr", "/dev/ufs/usr, which the dump has on no disk"),
+            ("/hammer2", "tank@x, which the dump has on no disk"),
+            ("/name", "NAME=data, which the dump has on no disk"),
+            ("/duid", "0123456789abcdef.a, which the dump has on no disk"),
+        ];
+        let expected = expected.map(|(path, why)| (path.to_string(), why.to_string()));
+        assert_eq!(unplaced(&layout("freebsd", storage)), expected);
+        assert_eq!(unplaced(&layout("linux", storage)), []);
+
+        // A name that no list of drives has, of one of two disks.
+        let storage = r#""disks": [{"name": "c0t0d0"}, {"name": "c0t1d0"}],
+            "mounts": [{"source": "/dev/c0t0d0s0", "target": "/on-disk"}, {"source": "/dev/c0t2d0s0", "target": "/x"}]"#;
+        let expected = (
+            "/x".into(),
+            "/dev/c0t2d0s0, which the dump has on no disk".into(),
+        );
+        assert_eq!(unplaced(&layout("illumos", storage)), [expected]);
+
+        // Whatever the path, and as often as the lists have it.
+        let storage = r#""fstab": [{"spec": "/dev/ufs/a", "file": "none"}],
+            "mounts": [{"source": "/dev/ufs/c", "target": "/c"}, {"source": "/dev/ufs/c", "target": "/c"}]"#;
+        let said = unplaced(&layout("freebsd", storage));
+        let paths: Vec<&str> = said.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, ["/c", "/c", "none"]);
+    }
+
+    // ---- leaving a disk out ----
+
+    /// The lists that say that a system needs its disk sdb, and what is said;
+    /// the first of them that a dump has is.
+    const NEEDS: [(&str, &str); 7] = [
+        (
+            r#""md_arrays": [{"name": "md1"}, {"name": "sdb"}, {"name": "md0", "md": {"members": [{"device": "sdb"}]}}, {"name": "md2", "md": {"members": [{"device": "sdb"}]}}]"#,
+            "the md array md0 is on it",
+        ),
+        (
+            r#""dm_devices": [{"name": "dm-1", "slaves": ["sda"]}, {"slaves": ["sdb"]}, {"name": "dm-0", "slaves": ["sdb"]}, {"name": "dm-2", "slaves": ["sdb"]}]"#,
+            "the volume dm-0 is on it",
+        ),
+        (
+            r#""lvm": {"volume_groups": [{"name": "vg0", "physical_volumes": [{"device": "sda"}]}, {"name": "vg1", "physical_volumes": [{}, {"device": "sdb"}]}, {"name": "vg2", "physical_volumes": [{"device": "sdb"}]}]}"#,
+            "the volume group vg1 is on it",
+        ),
+        (
+            r#""softraid_volumes": [{"name": "sd3", "softraid": {"chunks": ["sda"]}}, {"name": "sd4", "softraid": {"chunks": ["sda", "sdb"]}}, {"name": "sd5", "softraid": {"chunks": ["sdb"]}}]"#,
+            "the softraid volume sd4 is on it",
+        ),
+        (
+            r#""xfs_external_logs": [{"log_device": "sda"}, {"log_device": "sdb"}]"#,
+            "another filesystem's log is on it",
+        ),
+        (
+            r#""mounts": [{"device": "sdb", "target": "/srv"}, {"device": "sdb", "target": "/usr"}, {"device": "sdb", "target": "/etc"}]"#,
+            "the system's /usr is on it",
+        ),
+        (
+            r#""fstab": [{"spec": "/dev/ufs/srv", "file": "/srv"}, {"spec": "/dev/ufs/var", "file": "/var"}, {"spec": "/dev/ufs/usr", "file": "/usr"}]"#,
+            "the system's /var may be on it (/dev/ufs/var, which the dump has on no disk)",
+        ),
+    ];
+
+    /// Two disks, sdb with the fields MORE, and the lists LISTS.
+    fn two_disks(more: &str, lists: &[&str]) -> String {
+        let disks = format!(r#""disks": [{}, {}]"#, disk("sda", GOOD), disk("sdb", more));
+        [&[disks.as_str()], lists].concat().join(", ")
+    }
+
+    #[test]
+    fn why_a_system_needs_a_disk() {
+        let boots = format!(r#"{EMPTY_MBR}, "boot_code": {{"kind": "grub2"}}"#);
+        let mut lists = NEEDS.map(|(list, _)| list).to_vec();
+        for (list, expected) in NEEDS {
+            let family = if list.contains("ufs") {
+                "freebsd"
+            } else {
+                "linux"
+            };
+            let of = |lists: &[&str]| {
+                let l = layout(family, &two_disks(&boots, lists));
+                needed(&l, "sdb")
+            };
+            // Alone, and before all that comes after it.
+            assert_eq!(of(&[list]).as_deref(), Some(expected));
+            assert_eq!(of(&lists).as_deref(), Some(expected));
+            lists.remove(0);
+        }
+        let l = layout("freebsd", &two_disks(&boots, &[]));
+        let last = "the boot loader's first sector is on no other disk";
+        assert_eq!(needed(&l, "sdb").as_deref(), Some(last));
+        assert_eq!(needed(&l, "sda"), None);
+        // A disk that the dump lacks.
+        assert_eq!(needed(&l, "sdc"), None);
+
+        // Of a disk that load has nothing to do with only what is built on it
+        // counts.
+        let ram = r#""disks": [{"name": "ram0", "kind": "ram", "content": {"type": "zfs_member"}}],
+            "mounts": [{"device": "ram0", "target": "/"}]"#;
+        assert_eq!(needed(&layout("linux", ram), "ram0"), None);
+        let under = format!(r#"{ram}, "dm_devices": [{{"name": "dm-0", "slaves": ["ram0"]}}]"#);
+        assert_eq!(
+            needed(&layout("linux", &under), "ram0").as_deref(),
+            Some("the volume dm-0 is on it")
+        );
+
+        // What names no device is on no disk.
+        for list in [
+            r#""lvm": {"volume_groups": [{"name": "vg0", "physical_volumes": [{}, {"device": 1}]}]}"#,
+            r#""softraid_volumes": [{"name": "sd4"}, {"name": "sd5", "softraid": {"chunks": [null], "key_disk": null}}]"#,
+            r#""xfs_external_logs": [{}, {"log_device": null}]"#,
+        ] {
+            let l = layout("linux", &two_disks(BARE_GPT, &[list]));
+            assert_eq!(needed(&l, "sdb"), None, "{list}");
+        }
+
+        for (list, expected) in [
+            (
+                r#""lvm": {"volume_groups": [{"physical_volumes": [{"device": "sdb"}]}]}"#,
+                "the volume group  is on it",
+            ),
+            (
+                r#""softraid_volumes": [{"softraid": {"key_disk": "sdb"}}]"#,
+                "the softraid volume  is on it",
+            ),
+        ] {
+            let l = layout("linux", &two_disks(BARE_GPT, &[list]));
+            assert_eq!(needed(&l, "sdb").as_deref(), Some(expected));
+        }
+    }
+
+    /// A pool's vdev is said before a log, and after what is built on a disk.
+    #[test]
+    fn a_vdev_anywhere_on_a_disk() {
+        let vdev = r#""content": {"type": "zfs_member"}"#;
+        let part = |fields: &str| {
+            format!(
+                r#""partition_table": {{"type": "gpt"}}, "partitions": [{{"name": "sdb1", "number": 1, "start_lba": 2048, "sectors": 8, "type": "83", {fields}}}]"#
+            )
+        };
+        let label = |fields: &str| {
+            format!(r#"{EMPTY_MBR}, "label_partitions": [{{"name": "sdb1"}}, {{{fields}}}]"#)
+        };
+        let log = NEEDS[4];
+        for (what, more, is_vdev) in [
+            ("the disk", format!("{EMPTY_MBR}, {vdev}"), true),
+            ("a partition", part(vdev), true),
+            ("a disklabel's", label(vdev), true),
+            (
+                "in GELI on the disk",
+                format!(r#"{EMPTY_MBR}, "geli": {{{vdev}}}"#),
+                true,
+            ),
+            (
+                "in GELI on a partition",
+                part(&format!(r#""geli": {{{vdev}}}"#)),
+                true,
+            ),
+            (
+                "in GELI on a disklabel's",
+                label(&format!(r#""geli": {{{vdev}}}"#)),
+                false,
+            ),
+            (
+                "another content",
+                part(r#""content": {"type": "ext4"}"#),
+                false,
+            ),
+        ] {
+            let l = layout("freebsd", &two_disks(&more, &[log.0]));
+            let expected = if is_vdev {
+                "a ZFS pool's vdev is on it"
+            } else {
+                log.1
+            };
+            assert_eq!(needed(&l, "sdb").as_deref(), Some(expected), "{what}");
+        }
+        let l = layout(
+            "linux",
+            &two_disks(&format!("{EMPTY_MBR}, {vdev}"), &[NEEDS[3].0]),
+        );
+        assert_eq!(needed(&l, "sdb").as_deref(), Some(NEEDS[3].1));
+    }
+
+    #[test]
+    fn paths_of_the_system() {
+        let system = "/ /efi /esp /var /nix /gnu /boot /boot/efi /usr /usr/local/x /etc /etc/x";
+        let others = "/srv /home /var/lib /efi/x /esp/x /nix/store /gnu/store /bootx /usrlocal /etcetera /x/usr /root";
+        for (paths, needs) in [(system, true), (others, false)] {
+            for path in paths.split(' ') {
+                let list = format!(r#""mounts": [{{"device": "sdb", "target": "{path}"}}]"#);
+                let l = layout("linux", &two_disks(EMPTY_MBR, &[&list]));
+                let expected = needs.then(|| format!("the system's {path} is on it"));
+                assert_eq!(needed(&l, "sdb"), expected, "{path}");
+
+                let list = format!(r#""fstab": [{{"spec": "/dev/ufs/x", "file": "{path}"}}]"#);
+                let l = layout("freebsd", &two_disks(EMPTY_MBR, &[&list]));
+                let expected = needs.then(|| {
+                    format!("the system's {path} may be on it (/dev/ufs/x, which the dump has on no disk)")
+                });
+                assert_eq!(needed(&l, "sdb"), expected, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_only_disk_that_boots() {
+        let code = |kind: &str| format!(r#"{EMPTY_MBR}, "boot_code": {{"kind": "{kind}"}}"#);
+        let said = |family: &str, sda: &str, sdb: &str, firmware: &str| {
+            let disks = [("sda", sda), ("sdb", sdb)].map(|(n, kind)| disk(n, &code(kind)));
+            let disks = format!(r#""disks": [{}]"#, disks.join(", "));
+            let more = format!(r#", "firmware": {{"mode": "{firmware}"}}"#);
+            let l = Layout::from_json(dump_with(family, &disks, &more)).unwrap();
+            needed(&l, "sdb").is_some()
+        };
+        for (kind, on_linux, on_openbsd) in [
+            ("grub2", true, true),
+            ("grub-legacy", true, true),
+            ("syslinux", true, true),
+            ("lilo", true, true),
+            ("windows", false, true),
+            ("unknown", false, true),
+            ("none", false, false),
+        ] {
+            assert_eq!(said("linux", "none", kind, "bios"), on_linux, "{kind}");
+            assert_eq!(said("openbsd", "none", kind, "bios"), on_openbsd, "{kind}");
+        }
+        assert!(!said("linux", "none", "grub2", "uefi"));
+        assert!(!said("linux", "lilo", "grub2", "bios"));
+        assert!(!said("linux", "grub2", "none", "bios"));
+    }
+
+    #[test]
+    fn what_comes_of_a_disk_left_out() {
+        let said = |family: &str, lists: &[&str]| {
+            let l = layout(family, &two_disks(MEMBER, lists));
+            leave_out(&l, "sdb").map(|r| r.map_err(|e| format!("needed: {e}")))
+        };
+        let nofail = "; the restored fstab's lines for it stay, if it has any: take them out, or give them nofail, before booting without that disk";
+        let mounts = r#""mounts": [{"device": "sdb", "target": "/srv"}, {"device": "sdb", "target": "/data"}]"#;
+        let mounted_at = "; it was mounted at /srv, /data, or is by fstab: what the backup has under /srv, /data is restored into the filesystem above, which needs the room for it";
+        let swap = r#""swaps": [{"device": "sdb"}]"#;
+        let by_fstab = r#""fstab": [{"resolves_to": "sdb", "type": "swap", "file": "none"}]"#;
+        let no_swap = r#""fstab": [{"resolves_to": "sdb", "type": "ext4", "file": "none"}]"#;
+        let elsewhere =
+            r#""swaps": [{"device": "sda"}], "fstab": [{"resolves_to": "sda", "type": "swap"}]"#;
+        for (lists, expected) in [
+            (&[][..], nofail.to_string()),
+            (&[mounts], format!("{mounted_at}{nofail}")),
+            (&[swap], format!("; it was swap{nofail}")),
+            (&[by_fstab], format!("; it was swap{nofail}")),
+            (&[no_swap], nofail.to_string()),
+            (&[elsewhere], nofail.to_string()),
+            (
+                &[mounts, swap],
+                format!("{mounted_at}; it was swap{nofail}"),
+            ),
+        ] {
+            assert_eq!(said("linux", lists), Some(Ok(expected)), "{lists:?}");
+        }
+        let need = format!("needed: {}", NEEDS[0].1);
+        assert_eq!(said("linux", &[NEEDS[0].0]), Some(Err(need)));
+        // Not one that load makes, nor one that the dump lacks.
+        assert_eq!(said("freebsd", &[]), None);
+        let l = layout("linux", &two_disks(EMPTY_MBR, &[]));
+        assert_eq!(leave_out(&l, "sda"), None);
+        assert_eq!(leave_out(&l, "sdc"), None);
+        // Of two by one name the first counts.
+        for (first, second, may) in [(EMPTY_MBR, GOOD, true), (GOOD, EMPTY_MBR, false)] {
+            let disks = [disk("sdb", first), disk("sdb", second)].join(", ");
+            let l = layout("linux", &format!(r#""disks": [{disks}]"#));
+            assert_eq!(leave_out(&l, "sdb").is_some(), may);
+        }
+
+        // Another system's, by the names it gave too.
+        let at_0 = r#""partition_table": {"type": "dos"}, "partitions": [{"name": "sdb1", "start_lba": 0}]"#;
+        let swap = r#""swaps": [{"file": "/dev/sdbs1b"}]"#;
+        let l = layout("freebsd", &two_disks(at_0, &[swap]));
+        let noauto = "; it was swap; the restored fstab's lines for it stay, if it has any: take them out, or give them noauto, before booting without that disk";
+        assert_eq!(leave_out(&l, "sdb"), Some(Ok(noauto.to_string())));
+        let fstab = r#""fstab": [{"spec": "/dev/sdbs1b", "type": "swap"}]"#;
+        let l = layout("freebsd", &two_disks(at_0, &[fstab]));
+        assert_eq!(leave_out(&l, "sdb"), Some(Ok(noauto.to_string())));
+    }
+
+    // ---- older tables, older dumps, lost PVs ----
+
+    const CLEAR_DISK: &str = "clear what is left of the table on the source, if none of its partitions is wanted (`wipefs /dev/sdb` lists what is on the disk; `wipefs -b -f -o OFFSET /dev/sdb` for only the gpt lines, never another's, clears one and keeps a copy of it in root's home)";
+    const CLEAR_ARRAY: &str = "clear what is left of the table on the source, if none of its partitions is wanted (`wipefs /dev/md0` lists what is on the array; `wipefs -b -f -o OFFSET /dev/md0` for only the gpt lines, never another's, clears one and keeps a copy of it in root's home)";
+
+    #[test]
+    fn clearing_an_older_gpt() {
+        assert_eq!(clear_table("sdb", "disk"), CLEAR_DISK);
+        assert_eq!(clear_table("md0", "array"), CLEAR_ARRAY);
+    }
+
+    #[test]
+    fn dumps_an_older_bko_holt_made() {
+        assert_eq!(
+            NEWER,
+            "; an older bko-holt made this dump, and one as new as this dumps what is on such a disk itself: dump again with this one first, which may be all it takes"
+        );
+        assert_eq!(newer(&dump("linux", "")), NEWER);
+        assert_eq!(newer(&dump_with("linux", "", NEW)), "");
+        assert_eq!(newer(&dump("freebsd", "")), "");
+    }
+
+    #[test]
+    fn what_a_newer_dump_may_have() {
+        let ext4 = r#"{"type": "ext4", "uuid": "11111111-2222-3333-4444-555555555555"}"#;
+        let refused = r#"{"type": "nothing load knows"}"#;
+        for (code, on_nothing, on_ext4) in [
+            ("{}", false, true),
+            (r#"{"kind": "none"}"#, false, true),
+            (r#"{"kind": "unknown"}"#, true, true),
+            (r#"{"kind": "windows"}"#, true, true),
+            (r#"{"kind": "syslinux"}"#, true, true),
+            (r#"{"kind": "grub2"}"#, false, false),
+        ] {
+            let of = |content: &str| {
+                let d = format!(r#"{{"boot_code": {code}, "content": {content}}}"#);
+                newer_may(&json(&d))
+            };
+            assert_eq!(of("null"), on_nothing, "{code}");
+            assert_eq!(of(ext4), on_ext4, "{code}");
+            assert!(!of(refused), "{code}");
+        }
+        assert!(!newer_may(&json("{}")));
+    }
+
+    /// `lost_pvs` of a dump with the lists LISTS: what each says, "is" or "may
+    /// be", and the disks and arrays.
+    fn lost(lists: &[&str]) -> Vec<String> {
+        let v = dump("linux", &lists.join(", "));
+        let all = lost_pvs(&v);
+        let on = all.iter().flat_map(|p| &p.on);
+        let on: Vec<String> = on.map(|(n, _)| n.clone()).collect();
+        assert_eq!(disks_of_lost_pvs(&v), on);
+        all.iter()
+            .map(|p| {
+                let on: Vec<String> = p.on.iter().map(|(n, t)| format!("{t} {n}")).collect();
+                let is = if p.sure { "is" } else { "may be" };
+                format!("{}: {is} on [{}]", p.says(), on.join(", "))
+            })
+            .collect()
+    }
+
+    /// The list of the mapped devices: LVs of the group VG, dm-0 on the first
+    /// of DISKS and so on, and each on sdz too.
+    fn lvs(vg: &str, disks: &[&str]) -> String {
+        let lv = |(i, disk)| {
+            format!(r#"{{"name": "dm-{i}", "dm": {{"vg": "{vg}"}}, "slaves": ["sdz", "{disk}"]}}"#)
+        };
+        let lvs: Vec<String> = disks.iter().enumerate().map(lv).collect();
+        format!(r#""dm_devices": [{}]"#, lvs.join(", "))
+    }
+
+    /// Disks sdb and sdc of 8 MiB, sdd of 16 MiB and the array md0 of 8 MiB,
+    /// each with an older GPT.
+    fn remains() -> String {
+        let sdd = format!(r#"{{"name": "sdd", "size_bytes": 16777216, {BARE_GPT}}}"#);
+        let md0 = format!(
+            r#"{{"name": "md0", "kind": "md", "size_bytes": 8388608, "content": null, {BARE_GPT}}}"#
+        );
+        format!(
+            r#""md_arrays": [{md0}], "disks": [{}, {}, {sdd}]"#,
+            disk("sdb", BARE_GPT),
+            disk("sdc", BARE_GPT)
+        )
+    }
+
+    #[test]
+    fn pvs_on_no_device() {
+        let vg = |pvs: &str| {
+            format!(
+                r#""lvm": {{"volume_groups": [{{"name": "vg0", "physical_volumes": [{pvs}]}}]}}"#
+            )
+        };
+        let pv0 =
+            |on: &str| format!("volume group vg0: its PV pv0 is on no device of the dump: {on}");
+        let of_size = |size: u64| vg(&format!(r#"{{"name": "pv0", "dev_size_bytes": {size}}}"#));
+        let no_size = vg(r#"{"name": "pv0"}"#);
+        let remains = remains();
+        for (what, vg, lvs, expected) in [
+            ("nothing known", &no_size, None, "may be on []"),
+            ("a size", &of_size(16 * MIB), None, "may be on [disk sdd]"),
+            (
+                "a size of three",
+                &of_size(8 * MIB),
+                None,
+                "may be on [disk sdb, disk sdc, array md0]",
+            ),
+            ("a size of none", &of_size(1), None, "may be on []"),
+            (
+                "LVs",
+                &no_size,
+                Some(lvs("vg0", &["sdd", "sdb"])),
+                "is on [disk sdb, disk sdd]",
+            ),
+            (
+                "an LV on the array",
+                &no_size,
+                Some(lvs("vg0", &["md0"])),
+                "is on [array md0]",
+            ),
+            (
+                "LVs, and the size of one",
+                &of_size(8 * MIB),
+                Some(lvs("vg0", &["sdd", "sdb"])),
+                "is on [disk sdb]",
+            ),
+            (
+                "an LV, and the size of others",
+                &of_size(8 * MIB),
+                Some(lvs("vg0", &["sdd"])),
+                "is on [disk sdd]",
+            ),
+            (
+                "another group's LV",
+                &of_size(16 * MIB),
+                Some(lvs("vg1", &["md0"])),
+                "may be on [disk sdd]",
+            ),
+        ] {
+            let mut lists = vec![vg.as_str(), remains.as_str()];
+            lists.extend(lvs.as_deref());
+            assert_eq!(lost(&lists)[0], pv0(expected), "{what}");
+        }
+
+        // Which PVs are.
+        let pvs = r#"{"name": "a", "device": "sda"}, {"name": "b", "device": ""}, {"device": null}, {"name": "d", "device": 1}"#;
+        assert_eq!(
+            lost(&[&vg(pvs)]),
+            [
+                "volume group vg0: its PV b is on no device of the dump: may be on []",
+                "volume group vg0: its PV (unnamed) is on no device of the dump: may be on []",
+                "volume group vg0: its PV d is on no device of the dump: may be on []",
+            ]
+        );
+        assert_eq!(lost(&[&remains]), [""; 0]);
+
+        // No size is not the same as no size.
+        let sizeless = format!(r#""disks": [{{"name": "sdb", {BARE_GPT}}}]"#);
+        assert_eq!(lost(&[&no_size, &sizeless]), [pv0("may be on []")]);
+    }
+
+    /// A PV may be on a disk of which the dump has a GPT and nothing else.
+    #[test]
+    fn disks_a_lost_pv_may_be_on() {
+        let part = r#""partition_table": {"type": "gpt"}, "partitions": [{"name": "sdb1"}]"#;
+        for (fields, fits) in [
+            (BARE_GPT.to_string(), true),
+            (format!(r#""kind": "disk", {BARE_GPT}"#), true),
+            (format!(r#""kind": "md", {BARE_GPT}"#), true),
+            (format!(r#""kind": "ram", {BARE_GPT}"#), false),
+            (format!(r#""content": null, {BARE_GPT}"#), true),
+            (
+                format!(r#""content": {{"type": "ext4"}}, {BARE_GPT}"#),
+                false,
+            ),
+            (part.to_string(), false),
+            (EMPTY_MBR.to_string(), false),
+            (r#""partitions": []"#.to_string(), false),
+        ] {
+            let d =
+                format!(r#""disks": [{{"size_bytes": 5, {fields}}}, {{"name": "sdb", {fields}}}]"#);
+            let said = lost(&[&d, &lvs("vg0", &["sdb"])]);
+            let expected = "volume group vg0 (dm-0) isn't in the dump, nor is the PV it is on: is on [disk sdb]";
+            assert_eq!(
+                said.first().map(String::as_str),
+                fits.then_some(expected),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_the_dump_lacks() {
+        let remains = remains();
+        assert_eq!(
+            lost(&[&remains, &lvs("vg0", &["sdc", "sdq", "md0"])]),
+            [
+                "volume group vg0 (dm-0, dm-1, dm-2) isn't in the dump, nor is the PV it is on: is on [disk sdc, array md0]"
+            ]
+        );
+        assert_eq!(lost(&[&remains, &lvs("vg0", &["sdq"])]), [""; 0]);
+        let has = r#""lvm": {"volume_groups": [{"name": "vg0"}]}"#;
+        assert_eq!(lost(&[&remains, has, &lvs("vg0", &["sdb"])]), [""; 0]);
+
+        // Two, after the PVs of those there are, and an LV without a name.
+        let there =
+            r#""lvm": {"volume_groups": [{"name": "vg9", "physical_volumes": [{"name": "pv9"}]}]}"#;
+        let two = r#""dm_devices": [{"name": "dm-0", "dm": {"vg": "b"}, "slaves": ["sdb"]}, {"dm": {"vg": "a"}, "slaves": ["sdc"]}, {"name": "dm-2", "dm": {"vg": "b"}}, {"name": "dm-3", "slaves": ["sdb"]}]"#;
+        assert_eq!(
+            lost(&[&remains, there, two]),
+            [
+                "volume group vg9: its PV pv9 is on no device of the dump: may be on []",
+                "volume group b (dm-0, dm-2) isn't in the dump, nor is the PV it is on: is on [disk sdb]",
+                "volume group a () isn't in the dump, nor is the PV it is on: is on [disk sdc]",
+            ]
+        );
+
+        // A group without a name is there, as far as its PV has been said.
+        let unnamed = r#""lvm": {"volume_groups": [{"physical_volumes": [{"name": "pv0"}]}]}"#;
+        assert_eq!(
+            lost(&[&remains, unnamed, &lvs("", &["sdb"])]),
+            ["volume group : its PV pv0 is on no device of the dump: is on [disk sdb]"]
+        );
+    }
+
+    #[test]
+    fn the_way_out_of_a_lost_pv() {
+        const GONE: &str = "attach the disk it is on, or, if that is gone for good, take it out of the group on the source (`vgreduce --removemissing vg0`)";
+        const REMAINS: &str = "which has a GPT with no partition, an older one's remains, so the dump has that table and not the PV";
+        let way = |on: &[(&str, &'static str)], sure: bool| {
+            let on = on.iter().map(|(n, t)| ((*n).to_string(), *t)).collect();
+            let (vg, pv) = ("vg0".to_string(), Ok("pv0".to_string()));
+            LostPv { vg, pv, on, sure }.way()
+        };
+        assert_eq!(way(&[], false), GONE);
+        assert_eq!(
+            way(&[("sdb", "disk")], true),
+            format!("it is on the disk sdb, {REMAINS}: {CLEAR_DISK}")
+        );
+        assert_eq!(
+            way(&[("sdb", "disk"), ("md0", "array")], false),
+            format!(
+                "it may be on the disk sdb or the array md0, {REMAINS}: {CLEAR_DISK}; or {CLEAR_ARRAY}; or, if it isn't there, {GONE}"
+            )
+        );
+        let clear_sdc = CLEAR_DISK.replace("sdb", "sdc");
+        assert_eq!(
+            way(&[("md0", "array"), ("sdb", "disk"), ("sdc", "disk")], true),
+            format!(
+                "it is on the disk sdb or sdc or the array md0, {REMAINS}: {CLEAR_ARRAY}; or {CLEAR_DISK}; or {clear_sdc}"
+            )
+        );
+    }
+
+    // ---- dump's warnings ----
+
+    const LEAVE: Option<&str> = Some("--leave-out-disk");
+    /// Puppy's backup is its own tree (`unbacked::own_tree`).
+    const PUPPY: &str = r#", "boot": {"puppy": {}}"#;
+    const SOURCE_SDA: &str = r#""backup_sources": [{"device": "sda1", "path": "/"}]"#;
+
+    #[test]
+    fn words_of_dump_and_load() {
+        assert_eq!(
+            ELSEWHERE,
+            "if it holds anything wanted, move that to a filesystem on a partition, or on a disk with no table; then, or if it doesn't, dump again"
+        );
+        assert_eq!(
+            MOVE,
+            "make that anew on a partition, or on a disk with no table"
+        );
+        assert_eq!(
+            IN_BACKUP,
+            "the backup has something of it, so it can't be left out"
+        );
+        assert_eq!(
+            TOGETHER,
+            "as parts of the same array, volume group, filesystem or pool are on them"
+        );
+        let of = |names: &[&str]| {
+            leave_together(&names.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert_eq!(of(&["sdb"]), "leave that disk out (--leave-out-disk sdb)");
+        assert_eq!(
+            of(&["sdb", "sdc", "sdd"]),
+            "leave out sdb and sdc and sdd together (--leave-out-disk sdb --leave-out-disk sdc --leave-out-disk sdd), as parts of the same array, volume group, filesystem or pool are on them"
+        );
+    }
+
+    /// Each way of `dump_warnings` about a disk whose table load never makes,
+    /// after what all of them begin with.
+    #[test]
+    fn dumps_warning_of_a_table() {
+        let refuses = format!(
+            "sdb: {IS_EMPTY}: bko-holt load can't make such a table again, and refuses this layout"
+        );
+        let on_sdb = r#""backup_sources": [{"device": "sda1", "path": "/"}, {"device": "sdb", "path": "/b"}]"#;
+        let array = r#""md_arrays": [{"name": "md0", "md": {"members": [{"device": "sdb"}, {"device": "sdc"}]}}]"#;
+        let on_both = r#""md_arrays": [{"name": "md0", "md": {"members": [{"device": "sdb"}, {"device": "sda1"}]}}]"#;
+        let clear = format!("{CLEAR_SDB}, then dump and back up again");
+        for (what, fields, lists, more, expected, option) in [
+            (
+                "any system's",
+                EMPTY_MBR,
+                vec![],
+                "",
+                format!(" unless it is run by hand and told to leave that disk out (--leave-out-disk sdb); {ELSEWHERE} (--exclude-disk sdb leaves it out)"),
+                None,
+            ),
+            ("in an array", MEMBER, vec![], "", format!("; {clear}"), None),
+            (
+                "beside an own tree",
+                EMPTY_MBR,
+                vec![SOURCE_SDA],
+                PUPPY,
+                format!(" unless told to leave that disk out (--leave-out-disk sdb); {ELSEWHERE} (--exclude-disk sdb leaves it out)"),
+                LEAVE,
+            ),
+            (
+                "beside an own tree, in an array",
+                MEMBER,
+                vec![SOURCE_SDA],
+                PUPPY,
+                format!(" unless told to leave that disk out (--leave-out-disk sdb); or {clear}"),
+                LEAVE,
+            ),
+            (
+                "with another disk",
+                EMPTY_MBR,
+                vec![SOURCE_SDA, array],
+                PUPPY,
+                format!(" unless told to leave out sdb and sdc together (--leave-out-disk sdb --leave-out-disk sdc), {TOGETHER}; {ELSEWHERE} (--exclude-disk sdb --exclude-disk sdc leaves them out)"),
+                LEAVE,
+            ),
+            (
+                "with the tree's own disk",
+                MEMBER,
+                vec![SOURCE_SDA, on_both],
+                PUPPY,
+                "; load can't leave it out, as what is there is partly on sda: dump again with --only-disk sda".to_string(),
+                None,
+            ),
+            (
+                "with a part of the backup",
+                EMPTY_MBR,
+                vec![on_sdb],
+                PUPPY,
+                format!("; {IN_BACKUP}: {MOVE}, then dump and back up again"),
+                None,
+            ),
+            (
+                "with a part of the backup, in an array",
+                MEMBER,
+                vec![on_sdb],
+                PUPPY,
+                format!("; {clear}"),
+                None,
+            ),
+        ] {
+            let disks = [disk("sda", GOOD), disk("sdb", fields), disk("sdc", r#""content": {"type": "linux_raid_member"}"#)];
+            let disks = format!(r#""disks": [{}]"#, disks.join(", "));
+            let storage = [vec![disks.as_str()], lists].concat().join(", ");
+            let said = dump_warnings(&dump_with("linux", &storage, more));
+            assert_eq!(said, [(format!("{refuses}{expected}"), option)], "{what}");
+        }
+        // A dump that load doesn't take has no way without the disk.
+        let mut v = dump_with("linux", &two_disks(EMPTY_MBR, &[SOURCE_SDA]), PUPPY);
+        v.put("format", "x");
+        let text = format!(
+            "{refuses} unless it is run by hand and told to leave that disk out (--leave-out-disk sdb); {ELSEWHERE} (--exclude-disk sdb leaves it out)"
+        );
+        assert_eq!(dump_warnings(&v), [(text, None)]);
+    }
+
+    /// The disks in the dump's order, and then the groups.
+    #[test]
+    fn all_of_dumps_warnings() {
+        let extended = r#""partition_table": {"type": "dos"}, "partitions": [{"name": "sdb2", "extended": true}]"#;
+        let too_big = format!(r#"{{"name": "ada0", {}}}"#, copied("dos", &[(2048, 14336)]));
+        let no_size = too_big.replace("size_bytes", "x");
+        let no_name = too_big.replace(r#""name": "ada0", "#, "");
+        let bare = disk(
+            "sdc",
+            r#""partition_table": {"type": "gpt", "disk_guid": "cafe0000-0000-4000-8000-0000000000d0"}"#,
+        );
+        let storage = format!(
+            r#""disks": [{too_big}, {no_size}, {no_name}, {}, {bare}], "lvm": {{"volume_groups": [{{"name": "vg0", "physical_volumes": [{{"name": "pv0", "dev_size_bytes": 8388608}}]}}, {{"name": "vg1", "physical_volumes": [{{"name": "pv1"}}]}}]}}"#,
+            disk("sdb", extended)
+        );
+        let said = dump_warnings(&dump("freebsd", &storage));
+        let expected = [
+            "ada0: its partitions go past the end of a disk of 4 MiB (ada0p1): bko-holt load can't write that table on a disk of the same size, and refuses this layout there; use a disk of at least 8 MiB (8388608 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again".to_string(),
+            format!("sdb: {IS_EXTENDED}: bko-holt load refuses this layout, unless the system needs nothing on that disk and load is run by hand and told to leave it out (--leave-out-disk sdb); {NO_EXTENDED}, then dump and back up again"),
+            format!("volume group vg0: its PV pv0 is on no device of the dump: bko-holt load can't make that group again, and refuses this layout; it may be on the disk sdc, which has a GPT with no partition, an older one's remains, so the dump has that table and not the PV: {}; or, if it isn't there, attach the disk it is on, or, if that is gone for good, take it out of the group on the source (`vgreduce --removemissing vg0`); then dump and back up again", CLEAR_DISK.replace("sdb", "sdc")),
+            "volume group vg1: its PV pv1 is on no device of the dump: bko-holt load can't make that group again, and refuses this layout; attach the disk it is on, or, if that is gone for good, take it out of the group on the source (`vgreduce --removemissing vg1`); then dump and back up again".to_string(),
+        ];
+        assert_eq!(said, expected.map(|text| (text, None)));
+    }
+
+    // ---- the plan's problems ----
+
+    fn built(v: Value, mapping: &Mapping) -> commands::Built {
+        let l = Layout::from_json(v).unwrap();
+        let Ok(Parsed::Run(opts)) = parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        commands::build(&l, &opts, mapping)
+    }
+
+    /// The coded problems of V's plan on MAPPING that this file's words end:
+    /// the text, and the field that names the disk or the group.
+    fn planned(v: Value, mapping: &Mapping) -> Vec<(String, String)> {
+        let problems = built(v, mapping).coded_problems().0.into_iter();
+        problems
+            .filter(|p| p.text.contains("would stop there with the disks wiped"))
+            .map(|p| {
+                assert_eq!(p.code, ProblemCode::Unsupported);
+                assert_eq!(p.fields.len(), 1, "{p:?}");
+                let (key, subject) = &p.fields[0];
+                (p.text, format!("{key} {}", subject.as_str().unwrap()))
+            })
+            .collect()
+    }
+
+    /// A run that writes the tables of sda and sdb on sdq and sdr, of TARGET
+    /// bytes.
+    fn writes(target: u64) -> Mapping {
+        let pairs = [("sda", "sdq"), ("sdb", "sdr")];
+        Mapping {
+            pairs: pairs.map(|(a, b)| (a.to_string(), b.to_string())).to_vec(),
+            target_bytes: pairs.map(|(a, _)| (a.to_string(), target)).to_vec(),
+            partition_runs: true,
+            ..Mapping::default()
+        }
+    }
+
+    #[test]
+    fn loads_problem_of_a_table() {
+        let clear = format!("{CLEAR_SDB}, then dump and back up again");
+        let array = r#""md_arrays": [{"name": "md0", "kind": "md", "md": {"members": [{"device": "sdb"}]}}]"#;
+        let together =
+            r#""btrfs": [{"uuid": "u", "devices": [{"device": "sdb"}, {"device": "sdc"}]}]"#;
+        let on_both = r#""md_arrays": [{"name": "md0", "md": {"members": [{"device": "sdb"}, {"device": "sda1"}]}}]"#;
+        let mounts = r#""mounts": [{"device": "sdb", "target": "/srv"}, {"device": "sdb", "target": "/data"}]"#;
+        let on_sdb = r#""backup_sources": [{"device": "sda1", "path": "/"}, {"device": "sdb", "path": "/b"}]"#;
+        let by_hand = "; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell";
+        for (what, fields, lists, more, expected) in [
+            (
+                "any system's",
+                EMPTY_MBR,
+                vec![],
+                "",
+                format!("give load --leave-out-disk sdb to restore without that disk{by_hand}"),
+            ),
+            (
+                "mounted",
+                EMPTY_MBR,
+                vec![mounts],
+                "",
+                format!("give load --leave-out-disk sdb to restore without that disk (what the backup has under /srv, /data is then restored into the filesystem above){by_hand}"),
+            ),
+            (
+                "needed",
+                EMPTY_MBR,
+                vec![array],
+                "",
+                format!("the md array md0 is on it, so it can't be left out: {MOVE}, then dump and back up again"),
+            ),
+            (
+                "needed, in an array",
+                MEMBER,
+                vec![array],
+                "",
+                format!("the md array md0 is on it, so it can't be left out: {clear}"),
+            ),
+            (
+                "beside an own tree",
+                EMPTY_MBR,
+                vec![SOURCE_SDA],
+                PUPPY,
+                "give load --leave-out-disk sdb to restore without that disk".to_string(),
+            ),
+            (
+                "with another disk",
+                EMPTY_MBR,
+                vec![SOURCE_SDA, together],
+                PUPPY,
+                format!("give load --leave-out-disk sdb --leave-out-disk sdc to restore without those disks, {TOGETHER}"),
+            ),
+            (
+                "with the tree's own disk",
+                EMPTY_MBR,
+                vec![SOURCE_SDA, on_both],
+                PUPPY,
+                "load can't leave it out, as what is there is partly on sda: dump again with --only-disk sda".to_string(),
+            ),
+            (
+                "with a part of the backup",
+                EMPTY_MBR,
+                vec![on_sdb],
+                PUPPY,
+                format!("{IN_BACKUP}: {MOVE}, then dump and back up again"),
+            ),
+        ] {
+            let disks = [disk("sda", GOOD), disk("sdb", fields), disk("sdc", r#""content": {"type": "btrfs"}"#)];
+            let disks = format!(r#""disks": [{}]"#, disks.join(", "));
+            let storage = [vec![disks.as_str()], lists].concat().join(", ");
+            let v = dump_with("linux", &storage, &format!("{more}{NEW}"));
+            let text = format!(
+                "sdb: {IS_EMPTY}: load can't make such a table, and the restore would stop there with the disks wiped; {expected}"
+            );
+            assert_eq!(planned(v, &writes(8 * MIB)), [(text, "disk sdb".to_string())], "{what}");
+        }
+    }
+
+    /// That a newer dump may do is said where it may have what is there.
+    #[test]
+    fn loads_problem_in_an_older_dump() {
+        for (code, said) in [("unknown", true), ("grub2", false)] {
+            let fields = format!(r#"{EMPTY_MBR}, "boot_code": {{"kind": "{code}"}}"#);
+            let v = dump("linux", &two_disks(&fields, &[]));
+            let p = planned(v, &writes(8 * MIB));
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert_eq!(p[0].0.ends_with(NEWER), said, "{}", p[0].0);
+        }
+    }
+
+    /// Haiku's or a BSD's extended partition: refused where this run writes it.
+    #[test]
+    fn loads_problem_of_an_extended_partition() {
+        let extended = r#""partition_table": {"type": "dos"}, "partitions": [{"name": "sdb2", "number": 2, "start_lba": 2048, "sectors": 8, "type": "05", "extended": true}]"#;
+        let of =
+            |lists: &[&str], m: &Mapping| planned(dump("freebsd", &two_disks(extended, lists)), m);
+        let said = |why: &str, way: &str| {
+            let text = format!(
+                "sdb: {why}: load can't make such a table, and the restore would stop there with the disks wiped; {way}"
+            );
+            vec![(text, "disk sdb".to_string())]
+        };
+        let way = "give load --leave-out-disk sdb to restore without that disk; bko-rescue and the rescue stick don't offer that: run bko-holt load by hand, in a shell";
+        let leave = said(IS_EXTENDED, way);
+        let m = writes(8 * MIB);
+        assert_eq!(of(&[], &m), leave);
+        assert_eq!(
+            of(&[NEEDS[5].0], &m),
+            said(
+                IS_EXTENDED,
+                &format!(
+                    "the system's /usr is on it, so it can't be left out: {NO_EXTENDED}, then dump and back up again"
+                )
+            )
+        );
+
+        // A table that this run doesn't write stays, but for a disk that has
+        // no target yet.
+        let mut m = writes(8 * MIB);
+        m.partition_runs = false;
+        assert_eq!(of(&[], &m), []);
+        m.pairs.pop();
+        assert_eq!(of(&[], &m), leave);
+
+        // What the mapping has said of that disk isn't said again.
+        for (code, disk, again) in [
+            (ProblemCode::Unsupported, "sdb", false),
+            (ProblemCode::Unsupported, "sda", true),
+            (ProblemCode::Other, "sdb", true),
+        ] {
+            let mut m = writes(8 * MIB);
+            m.problems
+                .push(Problem::new(code, "said").with("disk", disk));
+            assert_eq!(!of(&[], &m).is_empty(), again, "{disk}");
+        }
+
+        // One from sector 0 is refused whatever this run writes.
+        let mut m = writes(8 * MIB);
+        m.partition_runs = false;
+        let at_0 = r#""partition_table": {"type": "dos"}, "partitions": [{"name": "sdb1", "start_lba": 0}]"#;
+        let p = planned(dump("freebsd", &two_disks(at_0, &[])), &m);
+        assert_eq!(p, said(AT_0, way));
+    }
+
+    #[test]
+    fn loads_problem_of_a_table_that_doesnt_fit() {
+        // sdb was 8 MiB once, and is 4.
+        let fields = copied("dos", &[(2048, 14336)]);
+        let storage = format!(r#""disks": [{{"name": "sdb", {fields}}}]"#);
+        let of = |m: &Mapping| planned(dump("freebsd", &storage), m);
+        let text = |to: &str, size: &str| {
+            format!(
+                "sdb -> /dev/{to}: its partitions go past the end of a disk of {size} (ada0p1): load can't write the source's partition table there, and the restore would stop there with the disks wiped; use a disk of at least 8 MiB (8388608 bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again"
+            )
+        };
+        let said = |to: &str, size: &str| [(text(to, size), "disk sdb".to_string())];
+        assert_eq!(of(&writes(4 * MIB)), said("sdr", "4 MiB"));
+        assert_eq!(of(&writes(5 * MIB)), said("sdr", "5 MiB"));
+        assert_eq!(of(&writes(8 * MIB)), []);
+        // (`target_too_small` has said it.)
+        assert_eq!(of(&writes(4 * MIB - 1)), []);
+
+        let mut m = writes(4 * MIB);
+        m.partition_runs = false;
+        assert_eq!(of(&m), []);
+        let mut m = writes(4 * MIB);
+        m.target_bytes.pop();
+        assert_eq!(of(&m), []);
+        // Of two sizes for one disk the first counts.
+        m.target_bytes = [8, 4].map(|n| ("sdb".to_string(), n * MIB)).to_vec();
+        assert_eq!(of(&m), []);
+        let mut m = writes(4 * MIB);
+        m.pairs.pop();
+        assert_eq!(of(&m), said("", "4 MiB"));
+
+        // Of a disk whose size the dump lacks, any target's is enough to ask.
+        let storage = storage.replace(r#""size_bytes": 4194304, "#, "");
+        let p = planned(dump("freebsd", &storage), &writes(0));
+        assert_eq!(p, said("sdr", "0 B"));
+    }
+
+    const STOPS: &str =
+        "so load can't make the group again: the restore would stop there with the disks wiped";
+
+    /// Each of a group's, and only once: what else load says of a group or of
+    /// what it doesn't make isn't said then.
+    #[test]
+    fn loads_problem_of_a_lost_pv() {
+        let group =
+            |name: &str, pvs: &str| format!(r#"{{"name": "{name}", "physical_volumes": [{pvs}]}}"#);
+        let groups = [
+            group("vg0", r#"{"name": "a"}, {"name": "b"}"#),
+            group("vg1", r#"{"name": "c"}"#),
+        ];
+        let groups = format!(r#""lvm": {{"volume_groups": [{}]}}"#, groups.join(", "));
+        let v = dump("linux", &two_disks(EMPTY_MBR, &[&groups]));
+        let said = |vg: &str, pv: &str| {
+            let text = format!(
+                "volume group {vg}: its PV {pv} is on no device of the dump, {STOPS}; attach the disk it is on, or, if that is gone for good, take it out of the group on the source (`vgreduce --removemissing {vg}`); then dump and back up again"
+            );
+            (text, format!("vg {vg}"))
+        };
+        let m = writes(8 * MIB);
+        assert_eq!(
+            planned(v.clone(), &m)[1..],
+            [said("vg0", "a"), said("vg0", "b"), said("vg1", "c")]
+        );
+        let all = built(v, &m).problems;
+        let of_groups = all.iter().filter(|p| p.starts_with("volume group "));
+        assert_eq!(of_groups.count(), 3, "{all:#?}");
+    }
+
+    /// A group that the dump lacks is said once, however many LVs it has; and
+    /// that a newer dump may do, as a disk fits.
+    #[test]
+    fn loads_problem_of_a_lost_group() {
+        let lv = |n: u8, vg: &str, disk: &str| {
+            format!(
+                r#"{{"name": "dm-{n}", "kind": "dm", "size_bytes": 4194304, "dm": {{"vg": "{vg}", "lv": "lv{n}", "target": "linear"}}, "slaves": ["{disk}"], "content": {{"type": "ext4", "uuid": "11111111-2222-3333-4444-55555555555{n}"}}}}"#
+            )
+        };
+        // (The disk of vg1's isn't in the dump.)
+        let lvs = [
+            lv(0, "vg0", "sdb"),
+            lv(1, "vg1", "sdq"),
+            lv(2, "vg0", "sdb"),
+        ];
+        let lvs = format!(r#""dm_devices": [{}]"#, lvs.join(", "));
+        let storage = two_disks(BARE_GPT, &[&lvs]);
+        let text = format!(
+            "volume group vg0 (dm-0, dm-2) isn't in the dump, nor is the PV it is on, {STOPS}; it is on the disk sdb, which has a GPT with no partition, an older one's remains, so the dump has that table and not the PV: {CLEAR_DISK}; then dump and back up again"
+        );
+        for (tool, ends) in [(NEW, ""), ("", NEWER)] {
+            let v = dump_with("linux", &storage, tool);
+            let said = (format!("{text}{ends}"), "vg vg0".to_string());
+            assert_eq!(planned(v.clone(), &writes(8 * MIB)), [said]);
+            let mut others = built(v, &writes(8 * MIB)).problems;
+            others.retain(|p| p.contains("nothing in this layout makes"));
+            assert_eq!(
+                others,
+                ["dm-1 holds ext4, but nothing in this layout makes dm-1"]
+            );
+        }
+    }
+}

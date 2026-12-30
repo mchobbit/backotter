@@ -96,42 +96,126 @@ pub fn parse_mount_line(line: &str) -> Option<(String, String, String, String)> 
 mod tests {
     use super::*;
 
+    /// The label's numbers and DUID.
+    fn head(label: &Label) -> (u64, u64, Option<&str>) {
+        let duid = label.duid.as_deref();
+        (label.bytes_per_sector, label.total_sectors, duid)
+    }
+
+    /// Each partition as "letter size offset fstype".
+    fn parts(label: &Label) -> Vec<String> {
+        let fields = |p: &LabelPart| format!("{} {} {} {}", p.letter, p.size, p.offset, p.fstype);
+        label.parts.iter().map(fields).collect()
+    }
+
     #[test]
     fn openbsd_label() {
-        let t = "# /dev/rsd0c:\ntype: SCSI\nduid: 1a4a1728e6a303a2\nbytes/sector: 512\ntotal sectors: 33554432\nboundstart: 64\n\n16 partitions:\n#                size           offset  fstype [fsize bsize   cpg]\n  a:         29360064               64  4.2BSD   2048 16384 12960 # /\n  b:          4194304         29360128    swap                    # none\n  c:         33554432                0  unused                    \n";
-        let l = parse(t);
-        assert_eq!(l.duid.as_deref(), Some("1a4a1728e6a303a2"));
-        assert_eq!(l.total_sectors, 33_554_432);
-        assert_eq!(l.parts.len(), 3);
-        assert_eq!(
-            l.parts[0],
-            LabelPart {
-                letter: 'a',
-                size: 29_360_064,
-                offset: 64,
-                fstype: "4.2BSD".into()
-            }
-        );
-        assert_eq!(l.parts[1].fstype, "swap");
+        let text = "\
+# /dev/rsd0c:
+type: SCSI
+duid: 1a4a1728e6a303a2
+bytes/sector: 512
+total sectors: 33554432
+boundstart: 64
+
+16 partitions:
+#                size           offset  fstype [fsize bsize   cpg]
+  a:         29360064               64  4.2BSD   2048 16384 12960 # /
+  b:          4194304         29360128    swap                    # none
+  c:         33554432                0  unused
+";
+        let label = parse(text);
+        assert_eq!(head(&label), (512, 33_554_432, Some("1a4a1728e6a303a2")));
+        let wanted = [
+            "a 29360064 64 4.2BSD",
+            "b 4194304 29360128 swap",
+            "c 33554432 0 unused",
+        ];
+        assert_eq!(parts(&label), wanted);
+    }
+
+    #[test]
+    fn numbers_and_duid() {
+        for (text, wanted) in [
+            ("", (0, 0, None)),
+            ("bytes/sector: 4k\ntotal sectors: 16.0G", (512, 0, None)),
+            ("bytes/sector:\ntotal sectors:\nduid:", (512, 0, None)),
+            ("\tbytes/sector:\t4096 \r\n", (4096, 0, None)),
+            ("total sectors:\t6000000000", (0, 6_000_000_000, None)), // over 2 TiB
+            ("total sectors: 18446744073709551616", (0, 0, None)),    // over 64 bits
+            ("4 partitions:\ntotal sectors: 7", (0, 7, None)),
+            ("duid: 0000000000000000", (0, 0, None)),
+            ("duid: 0000000000000010", (0, 0, Some("0000000000000010"))),
+            ("duid: 0a\nduid: 0b", (0, 0, Some("0b"))),
+        ] {
+            assert_eq!(head(&parse(text)), wanted, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn partitions_below_the_heading_in_the_texts_order() {
+        let lines = [
+            "# 8 partitions: a comment",
+            "a: 1 1 above",
+            "\t8 partitions: ",
+            " e:  29358080      2048     4.2BSD      0     0     0  # (Cyl.      2*-  29127*)",
+            "z:\t5000000000\t6000000000\t4.2BSD", // over 2 TiB
+            "8 partitions:",
+            "e: 64 128 4.2BSD 2048 16384 1 # /a:b",
+        ];
+        let wanted = [
+            "e 29358080 2048 4.2BSD",
+            "z 5000000000 6000000000 4.2BSD",
+            "e 64 128 4.2BSD",
+        ];
+        assert_eq!(parts(&parse(&lines.join("\n"))), wanted);
+    }
+
+    #[test]
+    fn a_line_that_is_no_partition_is_passed_over() {
+        for line in [
+            "a 8 1 swap",
+            "a: 8 1",
+            "a: 14.0G 1 swap",
+            "a: 8* 1 swap",
+            "a: 8 0.1G swap",
+            "a: 8 -1 swap",
+            "a: 18446744073709551616 1 swap", // over 64 bits
+            "A: 8 1 swap",
+            "\u{e9}: 8 1 swap",
+            "ab: 8 1 swap",
+            "a : 8 1 swap",
+            ": 8 1 swap",
+        ] {
+            let label = parse(&format!("8 partitions:\n{line}\nb: 8 9 swap"));
+            assert_eq!(parts(&label), ["b 8 9 swap"], "{line:?}");
+        }
     }
 
     #[test]
     fn mount_lines() {
-        assert_eq!(
-            parse_mount_line("/dev/sd0a (1a4a1728e6a303a2.a) on / type ffs (rw, local, wxallowed, ctime=Thu Nov  5 21:11:54 2026)").unwrap(),
-            ("/dev/sd0a".into(), "/".into(), "ffs".into(), "rw,local,wxallowed,ctime=Thu Nov  5 21:11:54 2026".into())
-        );
-        assert_eq!(
-            parse_mount_line("/dev/ld0a on / type ffs (log, local)")
-                .unwrap()
-                .3,
-            "log,local"
-        );
-        assert_eq!(
-            parse_mount_line("tmpfs on /var/shm type tmpfs (local)")
-                .unwrap()
-                .1,
-            "/var/shm"
-        );
+        for (line, wanted) in [
+            (
+                "/dev/sd0a (1a4a1728e6a303a2.a) on / type ffs (rw, local, wxallowed, ctime=Thu Nov  5 21:11:54 2026)",
+                "/dev/sd0a|/|ffs|rw,local,wxallowed,ctime=Thu Nov  5 21:11:54 2026",
+            ),
+            (
+                "/dev/ld0a on / type ffs (log, local)",
+                "/dev/ld0a|/|ffs|log,local",
+            ),
+            (" ld0a  on /z type  ffs  (log)", "ld0a|/z|ffs|log"),
+            ("ld0a on /z type ffs ", "ld0a|/z|ffs|"),
+            ("a on /b on c type d (e) type f", "a|/b on c type d (e)|f|"),
+            ("ld0a on  /z  type ffs", "ld0a| /z |ffs|"),
+            ("NAME=a(b) on /z type ffs", "NAME=a(b)|/z|ffs|"),
+            ("a on /z type b (c (d), rw)", "a|/z|b|c (d),rw"),
+        ] {
+            let (spec, mount_point, fstype, options) = parse_mount_line(line).expect(line);
+            let fields = [spec, mount_point, fstype, options].join("|");
+            assert_eq!(fields, wanted, "{line:?}");
+        }
+        for line in ["", "sd0a / type ffs", "sd0a on / ffs", "a type ffs on /"] {
+            assert_eq!(parse_mount_line(line), None, "{line:?}");
+        }
     }
 }

@@ -390,3 +390,314 @@ impl Drop for Made {
         let _ = self.release();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    // They start no command, and make and remove folders only in their own
+    // TempDir (`release` also removes VIEW_DIR, if it is there and empty).
+    // A pool's name begins with a letter: those here begin with a digit or
+    // worse, so that no pool can have them, whatever a fault lets through.
+    // What the commands do is tested in tests/zfs_root.rs.
+
+    use super::{Made, MadePool, T, Taken, VIEW_DIR, VIEW_OPTIONS, facts, make_dir_700, mount_at};
+    use crate::snap::zfs::{Ds, Facts, PoolPlan};
+    use bko_holt::mounts::parse_mountinfo;
+    use bko_holt::testutil::TempDir;
+    use std::fs;
+    use std::io::Error;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::time::Duration;
+
+    const STAMP: &str = "20261216-101500";
+
+    /// POOL's plan: DATASETS, each at a path of its own.
+    fn plan(pool: &str, datasets: &[&str]) -> PoolPlan {
+        let ds = |(n, name): (usize, &&str)| Ds {
+            path: format!("/{n}"),
+            dataset: name.to_string(),
+            unmounted: false,
+        };
+        PoolPlan {
+            pool: pool.into(),
+            datasets: datasets.iter().enumerate().map(ds).collect(),
+        }
+    }
+
+    /// POOL as `snap` leaves it, with the snapshots MADE.
+    fn made_pool(pool: &str, made: &[&str]) -> MadePool {
+        MadePool {
+            pool: pool.into(),
+            snap: format!("bko-backup-{STAMP}"),
+            made: made.iter().map(ToString::to_string).collect(),
+            viewed: false,
+        }
+    }
+
+    fn mode(at: &Path) -> u32 {
+        fs::metadata(at).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_constants() {
+        assert_eq!(VIEW_DIR, "/run/bko-backup/zfs");
+        assert_eq!(VIEW_OPTIONS, "ro,nodev,nosuid,noexec");
+        assert_eq!(T, Duration::from_secs(300));
+    }
+
+    #[test]
+    fn a_folder_for_its_owner_alone() {
+        // autorewritten
+        let t = TempDir::new("bkob-zfs-live-dir");
+        let t = t.path();
+        fs::create_dir(t.join("there")).unwrap();
+        let there = mode(&t.join("there"));
+        if there & 0o700 != 0o700 {
+            // A umask that takes the owner's own rights away: TempDir couldn't
+            // look in it.
+            fs::remove_dir(t.join("there")).unwrap();
+            return;
+        }
+        make_dir_700(&t.join("a/b/c")).unwrap();
+        for made in ["a", "a/b", "a/b/c"] {
+            assert_eq!(mode(&t.join(made)), 0o700, "{made}");
+        }
+        // One that is there stays as it is.
+        make_dir_700(&t.join("there")).unwrap();
+        assert_eq!(mode(&t.join("there")), there);
+
+        fs::write(t.join("file"), "").unwrap();
+        symlink("none", t.join("dangling")).unwrap();
+        for (name, errno) in [("file", 17), ("dangling", 17), ("file/below", 20)] {
+            let at = t.join(name);
+            let want = format!("{}: {}", at.display(), Error::from_raw_os_error(errno));
+            assert_eq!(make_dir_700(&at), Err(want));
+        }
+    }
+
+    #[test]
+    fn the_mount_on_top() {
+        // autorewritten
+        let t = TempDir::new("bkob-zfs-live-mount");
+        let folder = t.path().display().to_string();
+        for at in ["", "proc", "//", &folder] {
+            assert_eq!(mount_at(at), Ok(None), "{at:?}");
+        }
+        let table = || fs::read("/proc/thread-self/mountinfo").unwrap();
+        // Other programs may mount and unmount meanwhile: then once more.
+        for _ in 0..50 {
+            let before = table();
+            let mounts = parse_mountinfo(&String::from_utf8_lossy(&before));
+            let some = || mounts.iter().rev().take(20).map(|m| &m.target);
+            let got: Vec<_> = some()
+                .map(|at| (mount_at(at).unwrap(), mount_at(&format!("{at}/")).unwrap()))
+                .collect();
+            if table() != before {
+                continue;
+            }
+            for (at, (exact, slash)) in some().zip(got) {
+                let top = mounts.iter().rfind(|m| m.target == *at);
+                assert_eq!(exact.as_ref(), top, "{at}");
+                assert_eq!(slash, None, "{at}/");
+            }
+            return;
+        }
+    }
+
+    #[test]
+    fn no_facts_of_no_datasets() {
+        assert_eq!(facts(&[]), Facts::default());
+    }
+
+    #[test]
+    fn nothing_made() {
+        let mut made = Made::default();
+        assert!(made.is_empty());
+        assert_eq!(format!("{made:?}"), "Made { pools: [], views: [] }");
+        assert!(made.release().is_empty());
+        assert!(made.is_empty());
+    }
+
+    #[test]
+    fn either_is_something_to_release() {
+        // autorewritten
+        let mut made = Made::default();
+        made.pools.push(made_pool("1", &[]));
+        assert!(!made.is_empty());
+        assert_eq!(
+            format!("{made:?}"),
+            "Made { pools: [MadePool { pool: \"1\", snap: \"bko-backup-20261216-101500\", made: [], viewed: false }], views: [] }"
+        );
+        // A pool nothing was made in: nothing to say.
+        assert!(made.release().is_empty());
+        assert!(made.is_empty());
+        let t = TempDir::new("bkob-zfs-live-either");
+        made.views.push(t.path().join("none").display().to_string());
+        assert!(!made.is_empty());
+        assert!(made.release().is_empty());
+        assert!(made.is_empty());
+    }
+
+    /// Refused before the first command, by `snap` and by `take`, which then
+    /// makes no views either.
+    #[test]
+    fn what_is_never_snapshotted() {
+        // autorewritten
+        let long = format!("1/{}", "a".repeat(224));
+        let name = "its name isn't one `zfs` can be given";
+        let length = "its name is too long for a snapshot of it (ZFS takes 255 bytes)";
+        let other = |ds: &str| format!("{ds:?} isn't a dataset of the pool");
+        let stamp = |stamp: &str| format!("{stamp:?} isn't a run's stamp");
+        for (given, datasets, want) in [
+            ("", &["1/a"][..], stamp("")),
+            ("20261216", &["1/a"], stamp("20261216")),
+            ("20261216-101500 ", &["1/a"], stamp("20261216-101500 ")),
+            ("20261216-101500-0", &["1/a"], stamp("20261216-101500-0")),
+            ("20261216-101500-100", &[], stamp("20261216-101500-100")),
+            ("20261216-101500\n", &[], stamp("20261216-101500\n")),
+            // The stamp is looked at first, a name before its pool.
+            ("x\"", &["-r"], stamp("x\"")),
+            (STAMP, &["-r"], format!("\"-r\": {name}")),
+            (STAMP, &[""], format!("\"\": {name}")),
+            (STAMP, &["1/a@b"], format!("\"1/a@b\": {name}")),
+            (STAMP, &["2//a"], format!("\"2//a\": {name}")),
+            (STAMP, &["1/a\nb"], format!("\"1/a\\nb\": {name}")),
+            (STAMP, &[&long], format!("{long:?}: {length}")),
+            (STAMP, &["2"], other("2")),
+            (STAMP, &["2/1"], other("2/1")),
+            (STAMP, &["10/a"], other("10/a")),
+            (STAMP, &[" 1/a"], other(" 1/a")),
+            // One is enough, and the first is told.
+            (STAMP, &["1", "1/a", "1/a", "2/a", "-r"], other("2/a")),
+            (STAMP, &["1/a", "-r", "2/a"], format!("\"-r\": {name}")),
+        ] {
+            let p = plan("1", datasets);
+            let want = Err(format!("ZFS pool 1: {want}"));
+            let mut said = Vec::new();
+            let mut say = |line: &str| said.push(line.to_string());
+            let mut made = Made::default();
+            assert_eq!(made.snap(&p, given, &mut say), want);
+            assert!(made.is_empty(), "{want:?}");
+
+            // Had `take` gone on to `views`, the error would be another: it
+            // has no snapshot of the pool, and so mounts nothing.
+            let mut taken = Taken::default();
+            assert_eq!(made.take(&p, given, &mut taken, &mut say), want);
+            assert!(made.is_empty(), "{want:?}");
+            assert_eq!(taken, Taken::default());
+            assert!(said.is_empty(), "{said:?}");
+        }
+        // Nor does it view an earlier snapshot of the pool.  (Only with a plan
+        // of no datasets: `views` would mount those of any other.)
+        let mut made = Made::default();
+        made.pools.push(made_pool("1", &[]));
+        let took = made.take(&plan("1", &[]), "", &mut Taken::default(), &mut |_| ());
+        assert_eq!(took, Err(format!("ZFS pool 1: {}", stamp(""))));
+        assert!(!made.pools[0].viewed);
+    }
+
+    /// Each snapshot's views are made once, in the order the snapshots were.
+    /// The plans have no datasets, so nothing is mounted.
+    #[test]
+    fn which_snapshot_is_viewed() {
+        // autorewritten
+        let mut made = Made::default();
+        made.pools = ["1", "2", "1"].map(|pool| made_pool(pool, &[])).into();
+        let not_made = |pool: &str| Err(format!("ZFS pool {pool}: its snapshot wasn't made"));
+        for (pool, want, viewed) in [
+            ("3", not_made("3"), [false, false, false]),
+            ("", not_made(""), [false, false, false]),
+            ("1", Ok(()), [true, false, false]),
+            ("1", Ok(()), [true, false, true]),
+            ("1", not_made("1"), [true, false, true]),
+            ("2", Ok(()), [true, true, true]),
+            ("2", not_made("2"), [true, true, true]),
+        ] {
+            let mut taken = Taken::default();
+            assert_eq!(made.views(&plan(pool, &[]), &mut taken), want);
+            let got: Vec<bool> = made.pools.iter().map(|p| p.viewed).collect();
+            assert_eq!(got, viewed, "{pool:?}");
+            assert_eq!(taken, Taken::default());
+            assert!(made.views.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_views_folders_go() {
+        // autorewritten
+        let t = TempDir::new("bkob-zfs-live-views");
+        let Some(folder) = t.path().to_str() else {
+            return; // A view's mount point is a String.
+        };
+        let at = |name: &str| format!("{folder}/{name}");
+        let there = |name: &str| Path::new(&at(name)).exists();
+        for name in ["a", "a/b", "a/b/c", "full", "full/kept"] {
+            fs::create_dir(at(name)).unwrap();
+            // Whatever the umask.
+            fs::set_permissions(at(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::write(at("file"), "").unwrap();
+        let mut made = Made::default();
+        // The last one first: "a" is empty only once the others are gone.
+        made.views = ["a", "a/b", "none", "full", "file", "a/b/c"].map(at).into();
+        assert!(made.release().is_empty());
+        assert!(made.is_empty());
+        assert!(!there("a"));
+        // Nothing but an empty folder, and no word of it.
+        assert!(there("full/kept") && there("file"));
+
+        // They are let go: again nothing goes.
+        fs::create_dir(at("a")).unwrap();
+        assert!(made.release().is_empty());
+        assert!(there("a"));
+
+        // What is dropped is released.
+        made.views.push(at("a"));
+        drop(made);
+        assert!(!there("a"));
+    }
+
+    /// Had one been given to `zfs destroy`, that would be said: no pool can
+    /// have it, or there is no `zfs`.
+    #[test]
+    fn what_is_never_destroyed() {
+        // autorewritten
+        let mut made = Made::default();
+        let odd = [
+            // No snapshot, or none of a run's name.
+            "",
+            "-r",
+            "1",
+            "1/a",
+            "1/bko-backup-20261216-101500",
+            "1/a@",
+            "1/a@mine",
+            "1/a@bko-backup-",
+            "1/a@bko-backup-20261216",
+            "1/a@bko-backup-20261216-101500 ",
+            "1/a@bko-backup-20261216-101500-0",
+            "1/a@bko-backup-20261216-101500.1",
+            "1/a@bko-backup-20261216-101500@x",
+            "1/a@x@bko-backup-20261216-101500",
+            "1/a@Bko-backup-20261216-101500",
+            "1/a@xbko-backup-20261216-101500",
+            "1/a@bko-backup-20261216-101500,mine",
+            "1/a@%bko-backup-20261216-101500",
+            "1/a@bko-backup-20261216-101500%",
+            // Not of a plain dataset.
+            "@bko-backup-20261216-101500",
+            "-r@bko-backup-20261216-101500",
+            "/1@bko-backup-20261216-101500",
+            "1/@bko-backup-20261216-101500",
+            "1//a@bko-backup-20261216-101500",
+            "1/../a@bko-backup-20261216-101500",
+            "1/a#b@bko-backup-20261216-101500",
+            "1/a\tb@bko-backup-20261216-101500",
+            "1/a\nb@bko-backup-20261216-101500",
+        ];
+        made.pools = vec![made_pool("1", &odd), made_pool("-r", &odd)];
+        let said = made.release();
+        assert!(said.is_empty(), "{said:?}");
+        assert!(made.is_empty());
+    }
+}

@@ -69,115 +69,113 @@ pub(super) fn opened(layout: &mut Value, work: &Work<'_>, answers: &Answers) {
     layout.put("mondo", mondo(work, answers));
 }
 
+/// One of `storage.disks`.
 fn disk(work: &Work<'_>, d: &Disk) -> Value {
-    let id = if d.gpt { "disk_guid" } else { "disk_signature" };
-    let mut table = Obj::new().set("type", if d.gpt { "gpt" } else { "dos" });
-    table.put_some("first_usable_lba", d.first_usable());
-    let table = table.set(id, d.id.as_str());
+    // autorewritten
+    let (kind, id) = if d.gpt {
+        ("gpt", "disk_guid")
+    } else {
+        ("dos", "disk_signature")
+    };
+    let table = Obj::new()
+        .set("type", kind)
+        .set_some("first_usable_lba", d.first_usable())
+        .set(id, d.id.as_str());
     let parts: Vec<Value> = d.parts.iter().map(|p| part(work, p)).collect();
-    let code = d.grub.then(|| Obj::new().set("kind", "grub2").build());
     Obj::new()
         .set("name", d.name.as_str())
         .set("size_bytes", d.bytes)
         .set("logical_sector_size", d.sector)
-        // `load` would match a disk by these.
+        // `load` would match a disk by these three.
         .set("model", Value::Null)
         .set("serial", Value::Null)
         .set("wwid", Value::Null)
         .set("content", Value::Null)
-        .set("boot_code", code)
+        .set("boot_code", d.grub.then(|| Obj::new().set("kind", "grub2")))
         .set("partition_table", table)
         .set("partitions", parts)
         .build()
 }
 
 fn part(work: &Work<'_>, p: &Part) -> Value {
-    let mut o = Obj::new()
+    // autorewritten
+    Obj::new()
         .set("name", p.name.as_str())
-        .set("number", u64::from(p.number))
+        .set("number", p.number)
         .set("start_lba", p.start)
         .set("sectors", p.sectors)
         .set("type", p.kind.as_str())
-        .set("bootable", p.active);
-    o.put_some("uuid", p.uuid.as_deref());
-    o.put_some("partlabel", p.label.as_deref());
-    // Without the key `load` makes no file system and says nothing.
-    o.set("content", content(work.contents.get(&p.name)))
+        .set("bootable", p.active)
+        .set_some("uuid", p.uuid.as_deref())
+        .set_some("partlabel", p.label.as_deref())
+        // Null if there is none.  `load` makes no file system then either, but
+        // says so if something mounts the partition; without the key it says
+        // nothing.
+        .set("content", work.contents.get(&p.name).map(content))
         .build()
 }
 
-fn content(c: Option<&Content>) -> Value {
-    let Some(c) = c else {
-        return Value::Null;
-    };
-    let mut o = Obj::new()
-        .set("type", c.kind.as_str())
-        .set("uuid", c.uuid.as_str());
-    if c.kind == "LVM2_member" {
-        return o.build();
+/// One of `storage.dm_devices`.
+fn volume(work: &Work<'_>, lv: &Lv) -> Value {
+    // autorewritten
+    let on_it = work.contents.get(&lv.name);
+    let mounts: Vec<&String> = on_it.into_iter().flat_map(Content::mounts).collect();
+    let dm = Obj::new()
+        .set("dm_name", lv.dm_name.as_str())
+        .set("mapper_path", format!("/dev/mapper/{}", lv.dm_name))
+        .set("target", "lvm")
+        .set("vg", lv.vg.as_str())
+        .set("lv", lv.volume.as_str());
+    Obj::new()
+        .set("name", lv.name.as_str())
+        .set("size_bytes", lv.bytes)
+        .set("content", on_it.map(content))
+        .set("slaves", lv.slaves.clone())
+        // A list, as in a dump.
+        .set("mounted_at", mounts)
+        .set("dm", dm)
+        .build()
+}
+
+/// What is on a partition or a volume.  A value that isn't known has no key,
+/// but for the label, which is null.
+fn content(c: &Content) -> Value {
+    // autorewritten
+    let kind = c.kind.as_str();
+    let base = Obj::new().set("type", kind).set("uuid", c.uuid.as_str());
+    if kind == "LVM2_member" {
+        return base.build();
     }
-    o.put("label", c.label.as_deref());
-    // None is what these are made with; of ext and XFS it isn't so.
-    let none = matches!(c.kind.as_str(), "btrfs" | "f2fs" | "nilfs2");
-    if none || !c.features.is_empty() {
-        o.put("features", c.features.clone());
-    }
-    if c.kind == btrfs::KIND {
-        o.put("compat_ro_features", c.compat_ro.clone());
-        o.put_some("checksum", c.checksum);
-    }
-    let bytes = if c.kind == btrfs::KIND {
+    let is_btrfs = kind == btrfs::KIND;
+    // An empty list says that these three are made with none.  ext and XFS always
+    // have some, and FAT and swap have no such key.
+    let may_have_none = is_btrfs || matches!(kind, "f2fs" | "nilfs2");
+    let features = (may_have_none || !c.features.is_empty()).then(|| c.features.clone());
+    let size = if is_btrfs {
         "total_bytes"
     } else {
         "size_bytes"
     };
-    for (key, value) in [
-        ("block_size", c.block_size),
-        ("inode_size", c.inode_size),
-        ("inodes", c.inodes),
-        ("blocks", c.blocks),
-        ("free_blocks", c.free_blocks),
-        ("reserved_blocks", c.reserved_blocks),
-        ("fat_bits", c.fat_bits),
-        ("sectors_per_cluster", c.cluster),
-        ("node_size", c.node_size),
-        ("sector_size", c.sector_size),
-        ("blocks_per_segment", c.blocks_per_segment),
-        ("reserved_segments_percentage", c.reserved),
-        (bytes, c.bytes),
-    ] {
-        o.put_some(key, value);
-    }
-    if c.env_block {
-        o.put("grub_env_block", Obj::new().build());
-    }
-    if c.kind == "swap" {
+    base.set("label", c.label.as_deref())
+        .set_some("features", features)
+        .set_some("compat_ro_features", is_btrfs.then(|| c.compat_ro.clone()))
+        .set_some("checksum", c.checksum.filter(|_| is_btrfs))
+        .set_some("block_size", c.block_size)
+        .set_some("inode_size", c.inode_size)
+        .set_some("inodes", c.inodes)
+        .set_some("blocks", c.blocks)
+        .set_some("free_blocks", c.free_blocks)
+        .set_some("reserved_blocks", c.reserved_blocks)
+        .set_some("fat_bits", c.fat_bits)
+        .set_some("sectors_per_cluster", c.cluster)
+        .set_some("node_size", c.node_size)
+        .set_some("sector_size", c.sector_size)
+        .set_some("blocks_per_segment", c.blocks_per_segment)
+        .set_some("reserved_segments_percentage", c.reserved)
+        .set_some(size, c.bytes)
+        .set_some("grub_env_block", c.env_block.then(Obj::new))
         // x86-64 has no other.
-        o.put("page_size", 4096u64);
-    }
-    o.build()
-}
-
-fn volume(work: &Work<'_>, l: &Lv) -> Value {
-    let c = work.contents.get(&l.name);
-    // A list, as in a dump.
-    let mounted = c.into_iter().flat_map(Content::mounts);
-    let mounted: Vec<String> = mounted.cloned().collect();
-    Obj::new()
-        .set("name", l.name.as_str())
-        .set("size_bytes", l.bytes)
-        .set("content", content(c))
-        .set("slaves", l.slaves.clone())
-        .set("mounted_at", mounted)
-        .set(
-            "dm",
-            Obj::new()
-                .set("dm_name", l.dm_name.as_str())
-                .set("mapper_path", format!("/dev/mapper/{}", l.dm_name))
-                .set("target", "lvm")
-                .set("vg", l.vg.as_str())
-                .set("lv", l.volume.as_str()),
-        )
+        .set_some("page_size", (kind == "swap").then_some(4096u64))
         .build()
 }
 

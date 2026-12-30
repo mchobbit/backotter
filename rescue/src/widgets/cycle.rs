@@ -90,25 +90,29 @@ impl Cycle {
     }
 }
 
-/// Cells a choice takes before the row's state.
+/// Cells a choice takes, so that the states line up.
 const CHOICE_W: usize = 9;
 
 impl Cycle {
-    /// A row's text: its label, its choice, its state.
+    /// Row `i`: its label, its choice, its state.
     fn row_text(&self, i: usize) -> Clean {
-        let r = &self.rows[i];
-        let state = match (r.choices.len(), self.choice[i]) {
-            (0 | 1, _) => &self.words[2],
-            (_, 0) => &self.words[0],
-            _ => &self.words[1],
+        // autorewritten
+        let row = &self.rows[i];
+        let chosen = self.choice[i];
+        let [as_was, changed, cant] = &self.words;
+        let nothing = Clean::default();
+        let (choice, state) = match row.choices.as_slice() {
+            [] => (&nothing, cant),
+            [only] => (only, cant),
+            all => (&all[chosen], if chosen == 0 { as_was } else { changed }),
         };
-        let choice =
-            if r.choices.len() > 1 { r.choices[self.choice[i]].clone() } else { r.choices.first().cloned().unwrap_or_default() };
         let pad = " ".repeat(CHOICE_W.saturating_sub(choice.width()));
-        r.label.join("", &choice).join(&pad, state)
+        row.label.join("", choice).join(&pad, state)
     }
 
+    /// The frame at `row`, the rows inside it, the note under it.
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
+        // autorewritten
         c.frame(row, FRAME_COL, self.window + 2, FRAME_W, DIALOG);
         let (first, count, above, below) = list_window(self.rows.len(), usize::from(self.window), self.cur, self.top);
         let mut r = row + 1;
@@ -116,10 +120,12 @@ impl Cycle {
             c.text_in(r, ROW_COL, ROW_W, &Clean::ours("^ more above"), DIALOG);
             r += 1;
         }
+        // At the list's end `count` may be more than the rows left.
         for i in (first..self.rows.len()).take(count) {
-            let a = if self.cur == i && focused { DIALOG.focus() } else { DIALOG };
-            c.text_in(r, ROW_COL, ROW_W, &self.row_text(i), a);
-            if self.cur == i && focused {
+            let lit = focused && i == self.cur;
+            let attr = if lit { DIALOG.focus() } else { DIALOG };
+            c.text_in(r, ROW_COL, ROW_W, &self.row_text(i), attr);
+            if lit {
                 c.cursor = Some((r, ROW_COL));
             }
             r += 1;
@@ -127,11 +133,14 @@ impl Cycle {
         if below {
             c.text_in(r, ROW_COL, ROW_W, &Clean::ours("v more below"), DIALOG);
         }
-        // The focused row's note, under the list and a blank row.
-        if let Some(note) = self.rows.get(self.cur).map(|r| &r.note) {
-            let at = row + self.window + 3;
-            for (k, l) in text::wrap(note, usize::from(TEXT_W)).iter().take(usize::from(NOTE_ROWS)).enumerate() {
-                c.text(at + k as u16, TEXT_COL, l, DIALOG);
+
+        // Shown without the focus too: a row's state points to it.
+        if let Some(current) = self.rows.get(self.cur) {
+            // Past the frame's two borders and the blank row.
+            let under = row + self.window + 3;
+            let note = text::wrap(&current.note, usize::from(TEXT_W));
+            for (k, line) in (0..NOTE_ROWS).zip(&note) {
+                c.text(under + k, TEXT_COL, line, DIALOG);
             }
         }
     }

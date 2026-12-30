@@ -119,7 +119,7 @@ struct MadePool {
     snap: String,
     /// The snapshots this run made (`DS@SNAP`).
     made: Vec<String>,
-    /// Its views made.
+    /// `views` was called for it, whatever that reached.
     viewed: bool,
 }
 
@@ -127,6 +127,7 @@ struct MadePool {
 #[derive(Debug, Default)]
 pub struct Made {
     pools: Vec<MadePool>,
+    /// The views' mount points, made in this order.
     views: Vec<String>,
 }
 
@@ -165,69 +166,85 @@ impl Made {
         stamp: &str,
         say: &mut dyn FnMut(&str),
     ) -> Result<(), String> {
-        let shown = format!("ZFS pool {}", p.pool);
-        let fail = |e: String| format!("{shown}: {e}");
-        let snap = crate::sweep::snap_name(stamp);
-        if !crate::sweep::is_ours(&snap) {
-            return Err(fail(format!("{stamp:?} isn't a run's stamp")));
-        }
+        // autorewritten
+        let fail = |e: String| format!("ZFS pool {}: {e}", p.pool);
         let datasets = p.names();
-        for d in &datasets {
-            if let Some(why) = super::zfs::refused(d) {
-                return Err(fail(format!("{d:?}: {why}")));
-            }
-            if crate::tree::sources::pool_of(d) != p.pool {
-                return Err(fail(format!("{d:?} isn't a dataset of the pool")));
-            }
-        }
-        let names: Vec<String> = datasets.iter().map(|d| format!("{d}@{snap}")).collect();
-        // 1. None there yet.
-        let there = existing(&datasets, &names).map_err(fail)?;
-        if !there.is_empty() {
-            return Err(fail(format!(
-                "{} there already, not made by this run",
-                there.join(", ")
-            )));
-        }
-        self.pools.push(MadePool {
-            pool: p.pool.clone(),
-            snap: snap.clone(),
-            made: Vec::new(),
-            viewed: false,
-        });
-        let i = self.pools.len() - 1;
-        // 2. One snapshot, atomic across the datasets.
-        let mut args = vec!["snapshot"];
-        args.extend(names.iter().map(String::as_str));
-        let ran = tool::system("zfs", &args, T);
-        // A clean failure made nothing (one ioctl for them all): what has
-        // the run's name now is someone else's.  Else (a timeout, it
-        // couldn't be waited for) what is there now is this run's.
-        self.pools[i].made = match &ran {
-            Ok(o) if !o.ok() && matches!(o.end, crate::rustic::exec::End::Exit(_)) => Vec::new(),
-            _ => existing(&datasets, &names).unwrap_or_else(|_| names.clone()),
-        };
-        match ran {
-            Ok(o) if o.ok() => {}
-            Ok(o) => return Err(fail(o.why(&tool::shown("zfs", &args)))),
-            Err(e) => return Err(fail(e)),
-        }
-        if self.pools[i].made.len() != names.len() {
-            return Err(fail(format!(
-                "`zfs snapshot` made {} of its {} snapshots",
-                self.pools[i].made.len(),
-                names.len()
-            )));
-        }
+        let snap = checked_name(stamp, &p.pool, &datasets).map_err(fail)?;
+        self.make(&p.pool, &datasets, &snap).map_err(fail)?;
         say(&format!(
-            "{shown}: one snapshot @{snap} of {} dataset{} ({})",
-            names.len(),
-            if names.len() == 1 { "" } else { "s" },
+            "ZFS pool {}: one snapshot @{snap} of {} dataset{} ({})",
+            p.pool,
+            datasets.len(),
+            if datasets.len() == 1 { "" } else { "s" },
             super::zfs::shown(&p.paths())
         ));
         Ok(())
     }
 
+    /// The snapshot SNAP of POOL's DATASETS made, none of them there yet.
+    fn make(&mut self, pool: &str, datasets: &[String], snap: &str) -> Result<(), String> {
+        // autorewritten
+        let names: Vec<String> = datasets.iter().map(|d| format!("{d}@{snap}")).collect();
+        // 1. None there yet.
+        let there = existing(datasets, &names)?;
+        if !there.is_empty() {
+            let there = there.join(", ");
+            return Err(format!("{there} there already, not made by this run"));
+        }
+        // 2. One snapshot, atomic across the datasets.
+        let args = with_names(&["snapshot"], &names);
+        let ran = tool::system("zfs", &args, T);
+        let made = match &ran {
+            // A clean failure made nothing (one ioctl for them all): what has
+            // the run's name now is someone else's.
+            Ok(o) if !o.ok() && matches!(o.end, crate::rustic::exec::End::Exit(_)) => Vec::new(),
+            // Else, after a timeout too, or when it couldn't be waited for,
+            // what is there now is this run's.  If that can't be listed, it
+            // may be any of them: `release` passes over one that isn't there.
+            _ => existing(datasets, &names).unwrap_or_else(|_| names.clone()),
+        };
+        let count = made.len();
+        // Held before any error is returned.
+        self.pools.push(MadePool {
+            pool: pool.to_string(),
+            snap: snap.to_string(),
+            made,
+            viewed: false,
+        });
+        let o = ran?;
+        if !o.ok() {
+            return Err(o.why(&tool::shown("zfs", &args)));
+        }
+        if count != names.len() {
+            return Err(format!(
+                "`zfs snapshot` made {count} of its {} snapshots",
+                names.len()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The name of the run STAMP's snapshot.  Err: STAMP isn't a run's, or one of
+/// DATASETS is `refused` or isn't in POOL.
+fn checked_name(stamp: &str, pool: &str, datasets: &[String]) -> Result<String, String> {
+    // autorewritten
+    let snap = crate::sweep::snap_name(stamp);
+    if !crate::sweep::is_ours(&snap) {
+        return Err(format!("{stamp:?} isn't a run's stamp"));
+    }
+    for d in datasets {
+        if let Some(why) = super::zfs::refused(d) {
+            return Err(format!("{d:?}: {why}"));
+        }
+        if crate::tree::sources::pool_of(d) != pool {
+            return Err(format!("{d:?} isn't a dataset of the pool"));
+        }
+    }
+    Ok(snap)
+}
+
+impl Made {
     /// Step 3 for pool P, once `snap` made its snapshot: the views, put in
     /// TAKEN.
     ///

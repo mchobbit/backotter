@@ -24,6 +24,10 @@ pub(crate) const MADE_BY_ASSEMBLE: [&str; 6] = [
     "geli",
 ];
 
+/// Where a sector's boot code ends: the disk signature and the partition
+/// entries follow it.
+const AFTER_BOOT_CODE: usize = 440;
+
 /// Whether `format` makes nothing of a content for its kind alone, on a
 /// system of the family FAM (none: Linux): NTFS and exFAT, whose device it
 /// leaves empty; swap on a system other than Linux, which needs no format;
@@ -35,6 +39,7 @@ pub(in crate::load) fn passed_over(
     fam: Option<crate::other::Family>,
     imaged: bool,
 ) -> bool {
+    // autoreviewed: original kept
     if crate::other::geom::is_foreign(fam, c) {
         return true;
     }
@@ -70,51 +75,46 @@ enum Maker {
 /// system of the family FAM (none: Linux), or the plan's problem where it is
 /// one load can't make at all, whatever its features.
 fn maker(src: &str, c: &Value, fam: Option<crate::other::Family>) -> Result<Maker, Problem> {
-    let refuse = |what: &str, text: String| {
+    // autorewritten
+    let refuse = |what: &str, why: String| {
+        let text = format!("{src}: {why}");
         Err(Problem::new(ProblemCode::Unsupported, text).with("what", what))
     };
-    let ty = s(c, "type").unwrap_or_default();
-    Ok(match ty.as_str() {
+    Ok(match c.get_str("type").unwrap_or_default() {
         "ext2" | "ext3" | "ext4" => Maker::Ext,
         "xfs" => Maker::Xfs,
         "btrfs" => Maker::Btrfs,
         "vfat" | "msdos" => Maker::Fat,
         "f2fs" => Maker::F2fs,
-        "bcachefs" => {
-            if c.get("encrypted").and_then(Value::as_bool) == Some(true) {
+        "bcachefs" if c.get_bool("encrypted") == Some(true) => {
+            return refuse(
+                "bcachefs_encrypted",
+                "encrypted bcachefs isn't one bko-holt load can make".into(),
+            );
+        }
+        "bcachefs" => match num(c, "nr_devices").unwrap_or(1) {
+            // No bcachefs writes that.  An older dump took a bcache
+            // superblock (whose magic bcachefs's first versions kept) for
+            // bcachefs (audit r2stacks-4).
+            0 => {
                 return refuse(
-                    "bcachefs_encrypted",
-                    format!("{src}: encrypted bcachefs isn't one bko-holt load can make"),
+                    "bcache",
+                    "the dump records bcachefs with no devices (nr_devices 0), which is most likely a bcache device (the block-layer cache, not bcachefs) that this dump's bko-holt took for bcachefs: bko-holt load can't make bcache, and won't format it as bcachefs; dump again with this bko-holt to see what it is".into(),
                 );
             }
-            // No devices: no bcachefs writes that.  An older dump took a
-            // bcache superblock (whose magic bcachefs's first versions kept)
-            // for bcachefs (audit r2stacks-4).
-            match num(c, "nr_devices").unwrap_or(1) {
-                0 => {
-                    return refuse(
-                        "bcache",
-                        format!(
-                            "{src}: the dump records bcachefs with no devices (nr_devices 0), which is most likely a bcache device (the block-layer cache, not bcachefs) that this dump's bko-holt took for bcachefs: bko-holt load can't make bcache, and won't format it as bcachefs; dump again with this bko-holt to see what it is"
-                        ),
-                    );
-                }
-                1 => Maker::Bcachefs,
-                _ => {
-                    return refuse(
-                        "bcachefs_multi_device",
-                        format!(
-                            "{src}: bcachefs on more than one device isn't one bko-holt load can make"
-                        ),
-                    );
-                }
+            1 => Maker::Bcachefs,
+            _ => {
+                return refuse(
+                    "bcachefs_multi_device",
+                    "bcachefs on more than one device isn't one bko-holt load can make".into(),
+                );
             }
-        }
+        },
         "nilfs2" => Maker::Nilfs2,
-        "jfs" if c.get("external_log").and_then(Value::as_bool) == Some(true) => {
+        "jfs" if c.get_bool("external_log") == Some(true) => {
             return refuse(
                 "jfs_external_log",
-                format!("{src}: JFS with an external log isn't one bko-holt load can make"),
+                "JFS with an external log isn't one bko-holt load can make".into(),
             );
         }
         "jfs" => Maker::Jfs,
@@ -130,76 +130,130 @@ fn maker(src: &str, c: &Value, fam: Option<crate::other::Family>) -> Result<Make
             return refuse(
                 "bcache",
                 format!(
-                    "{src}: a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, so it can't restore this layout",
-                    s(c, "role").unwrap_or_else(|| "member".into())
+                    "a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, so it can't restore this layout",
+                    c.get_str("role").unwrap_or("member")
                 ),
             );
         }
         other => {
             return refuse(
                 other,
-                format!("{src}: {other} isn't a filesystem bko-holt load can make"),
+                format!("{other} isn't a filesystem bko-holt load can make"),
             );
         }
     })
 }
 
+/// A source device that holds a filesystem or swap, which format makes.
+struct Leaf {
+    /// Its source name, and its node here.
+    src: String,
+    dev: String,
+    ty: String,
+    /// Its content in the dump.
+    c: Value,
+    /// What the mkfs step says.
+    why: String,
+    /// The partition stage has written its bytes (`esp_image`).
+    imaged: bool,
+}
+
+impl Leaf {
+    /// The step that makes it, by ARGV.
+    fn mkfs(&self, argv: Vec<String>) -> Cmd {
+        Cmd {
+            argv,
+            why: Some(self.why.clone()),
+            ..Cmd::default()
+        }
+    }
+
+    /// The step that reads it back.
+    fn read_back(&self) -> Cmd {
+        Cmd::read_back(&self.dev, &self.c)
+    }
+}
+
+/// LABEL in quotes after a space, for a filesystem that has one.
+fn label_words(c: &Value) -> String {
+    c.get_str("label")
+        .map(|l| format!(" \"{l}\""))
+        .unwrap_or_default()
+}
+
+/// The device V's name and content, where it has both.
+fn name_and_content(v: &Value) -> Option<(String, Value)> {
+    let content = v.get("content").filter(|c| !c.is_null())?;
+    Some((s(v, "name")?, content.clone()))
+}
+
+/// Whether an md array doesn't go by the size of its member M: its write
+/// journal, or one that was faulty, which `Builder::md` leaves out.
+fn set_aside(m: &Value) -> bool {
+    let slot = m.get_str("slot").unwrap_or_default();
+    let state = m.get_str("state").unwrap_or_default();
+    let mut words = state.split(',').chain([slot]);
+    slot.parse::<usize>().is_err() && words.any(|w| matches!(w.trim(), "journal" | "faulty"))
+}
+
+/// How many bytes bigger the md array or LUKS mapping D is, on devices of the
+/// sizes NOW, than on those of the sizes WAS.
+fn more_here(d: &Value, was: &[u64], now: &[u64]) -> u64 {
+    // autorewritten
+    let sum = |v: &[u64]| v.iter().copied().fold(0, u64::saturating_add);
+    let least = |v: &[u64]| v.iter().copied().min().unwrap_or(0);
+    let each = least(now).saturating_sub(least(was));
+    let md = |k: &str| d.get("md").and_then(|m| num(m, k));
+    let disks = md("raid_disks").unwrap_or(1);
+    match d.str_at(&["md", "level"]) {
+        Some("linear" | "raid0") => sum(now).saturating_sub(sum(was)),
+        Some("raid4" | "raid5") => each.saturating_mul(disks.saturating_sub(1)),
+        Some("raid6") => each.saturating_mul(disks.saturating_sub(2)),
+        Some("raid10") => {
+            let layout = md("layout").unwrap_or(0x102);
+            let (near, far) = (layout & 0xff, layout >> 8 & 0xff);
+            each.saturating_mul(disks) / (near * far).max(1)
+        }
+        _ => each,
+    }
+}
+
 impl Builder<'_> {
     /// Every source device that holds a filesystem or swap, with its content.
     pub(super) fn leaves(&self) -> Vec<(String, Value)> {
+        // autorewritten
         let mut out = Vec::new();
         for d in &self.layout.disks {
             if self.names.mapping.target_of(&d.name).is_none() {
                 continue;
             }
-            if !d.content.is_null() && !Self::leftover_under_table(&self.layout.v, d) {
-                out.push((d.name.clone(), d.content.clone()));
-                out.extend(crate::other::geli::inner_leaf(self.layout, &d.name));
-            }
-            for p in &d.parts {
-                if !p.content.is_null() {
-                    out.push((p.name.clone(), p.content.clone()));
-                    out.extend(crate::other::geli::inner_leaf(self.layout, &p.name));
+            let whole = (!Self::leftover_under_table(&self.layout.v, d))
+                .then_some((&d.name, &d.content))
+                .into_iter();
+            let parts = d.parts.iter().map(|p| (&p.name, &p.content));
+            for (name, content) in whole.chain(parts) {
+                if !content.is_null() {
+                    out.push((name.clone(), content.clone()));
+                    out.extend(crate::other::geli::inner_leaf(self.layout, name));
                 }
             }
-            for p in self
-                .layout
-                .device(&d.name)
-                .and_then(|v| v.get("label_partitions"))
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let (Some(n), Some(c)) =
-                    (s(p, "name"), p.get("content").filter(|c| !c.is_null()))
-                {
-                    out.push((n, c.clone()));
-                }
-            }
+            let labels = self.layout.device(&d.name);
+            let labels = labels.map_or(&[][..], |v| v.arr_at(&["label_partitions"]));
+            out.extend(labels.iter().filter_map(name_and_content));
         }
-        for sect in ["md_arrays", "dm_devices"] {
-            for x in self.layout.arr(&["storage", sect]) {
-                // A thin pool's own devices (its data and metadata LVs, the
-                // pool, their raid1, mirror or cache sub-LVs): what a probe
-                // found on them is a thin LV's, or nothing.  lvcreate makes
-                // them (vg).
-                if crate::load::layout::thin_pool_own(&self.layout.v, x) {
-                    continue;
-                }
-                if let (Some(n), Some(c)) =
-                    (s(x, "name"), x.get("content").filter(|c| !c.is_null()))
-                {
-                    out.push((n, c.clone()));
-                }
-            }
+        // Not a thin pool's own devices (its data and metadata LVs, the pool,
+        // their raid1, mirror or cache sub-LVs): what a probe found on them
+        // is a thin LV's, or nothing.  lvcreate makes them (vg).
+        for list in ["md_arrays", "dm_devices"] {
+            let devices = self.layout.arr(&["storage", list]).iter();
+            let devices =
+                devices.filter(|x| !crate::load::layout::thin_pool_own(&self.layout.v, x));
+            out.extend(devices.filter_map(name_and_content));
         }
         // OpenBSD's softraid volumes' disklabel partitions, once assemble
         // has planned the volume (other/softraid.rs).
-        out.extend(
-            crate::other::softraid::leaves(self.layout)
-                .into_iter()
-                .filter(|(n, _)| self.names.made.contains_key(n)),
-        );
+        let softraid = crate::other::softraid::leaves(self.layout).into_iter();
+        out.extend(softraid.filter(|(n, _)| self.names.made.contains_key(n)));
         out
     }
 
@@ -214,17 +268,15 @@ impl Builder<'_> {
     /// with no partitions, and stays.)  Members and containers, which
     /// assemble judges, are left as they are.
     pub(in crate::load) fn leftover_under_table(v: &Value, d: &Disk) -> bool {
-        if d.content.is_null()
-            || MADE_BY_ASSEMBLE.contains(&s(&d.content, "type").unwrap_or_default().as_str())
-            || d.parts.is_empty()
-            || d.table.as_ref().is_none_or(|t| t.kind != TableKind::Mbr)
-        {
+        // autorewritten
+        let ty = d.content.get_str("type").unwrap_or_default();
+        let mbr = d.table.as_ref().is_some_and(|t| t.kind == TableKind::Mbr);
+        if d.content.is_null() || !mbr || d.parts.is_empty() || MADE_BY_ASSEMBLE.contains(&ty) {
             return false;
         }
-        let names = |list: &str, key: &str| {
-            v.arr_at(&["storage", list])
-                .iter()
-                .any(|e| e.get(key).and_then(Value::as_str) == Some(d.name.as_str()))
+        let named = |(list, key): (&str, &str)| {
+            let mut entries = v.arr_at(&["storage", list]).iter();
+            entries.any(|e| e.get_str(key) == Some(&d.name))
         };
         ![
             ("fstab", "resolves_to"),
@@ -233,8 +285,8 @@ impl Builder<'_> {
             ("swaps", "device"),
             ("backup_sources", "device"),
         ]
-        .iter()
-        .any(|(list, key)| names(list, key))
+        .into_iter()
+        .any(named)
     }
 
     /// Whether SRC goes on a device mkfs.f2fs refuses to fill (`F2FS_MOST`).
@@ -247,33 +299,22 @@ impl Builder<'_> {
     /// bigger than the layout says as that makes them; and any other as the
     /// layout says, which `--fit` may have grown.
     pub(crate) fn bytes_here(&self, src: &str, depth: usize) -> Option<u64> {
+        // autorewritten
         let targets = &self.names.mapping.target_bytes;
         if let Some(&(_, b)) = targets.iter().find(|(d, _)| d == src) {
             return Some(b);
         }
         let d = self.layout.device(src)?;
         let size = num(d, "size_bytes")?;
-        let members = d.at(&["md", "members"]).and_then(Value::as_array);
-        let crypt = d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt");
-        if depth > 8 || members.is_none() && !crypt {
-            return Some(size);
-        }
-        // An array goes by neither its write journal nor a member that was
-        // faulty, which `md` leaves out.
-        let aside = |m: &Value| {
-            let slot = s(m, "slot").unwrap_or_default();
-            let state = s(m, "state").unwrap_or_default();
-            let mut words = state.split(',').chain([slot.as_str()]);
-            slot.parse::<usize>().is_err()
-                && words.any(|w| matches!(w.trim(), "journal" | "faulty"))
-        };
-        let on: Vec<String> = match members {
-            Some(m) => m
+        let on = match d.at(&["md", "members"]).and_then(Value::as_array) {
+            _ if depth > 8 => return Some(size),
+            Some(members) => members
                 .iter()
-                .filter(|m| !aside(m))
+                .filter(|m| !set_aside(m))
                 .filter_map(|m| s(m, "device"))
                 .collect(),
-            None => self.layout.slaves(src),
+            None if d.str_at(&["dm", "target"]) == Some("crypt") => self.layout.slaves(src),
+            None => return Some(size),
         };
         // What each has in the layout, and has here.
         let (was, now): (Vec<u64>, Vec<u64>) = on
@@ -283,42 +324,14 @@ impl Builder<'_> {
                 Some((was, self.bytes_here(x, depth + 1)?))
             })
             .unzip();
-        let sum = |v: &[u64]| v.iter().copied().fold(0, u64::saturating_add);
-        let least = |v: &[u64]| v.iter().copied().min().unwrap_or(0);
-        let more = least(&now).saturating_sub(least(&was));
-        let n = |k: &str| d.get("md").and_then(|m| num(m, k));
-        let disks = n("raid_disks").unwrap_or(1);
-        let more = match d.at(&["md", "level"]).and_then(Value::as_str) {
-            Some("linear" | "raid0") => sum(&now).saturating_sub(sum(&was)),
-            Some("raid4" | "raid5") => more.saturating_mul(disks.saturating_sub(1)),
-            Some("raid6") => more.saturating_mul(disks.saturating_sub(2)),
-            Some("raid10") => {
-                // Its copies: near ones by far ones.
-                let l = n("layout").unwrap_or(0x102);
-                more.saturating_mul(disks) / ((l & 0xff) * (l >> 8 & 0xff)).max(1)
-            }
-            _ => more,
-        };
-        Some(size.saturating_add(more))
+        Some(size.saturating_add(more_here(d, &was, &now)))
     }
 
     pub(super) fn format(&mut self) -> Vec<Cmd> {
+        // autorewritten
+        self.leftover_notes();
         let mut out = Vec::new();
         let mut btrfs_done: Vec<String> = Vec::new();
-        for d in &self.layout.disks {
-            if self.names.mapping.target_of(&d.name).is_some()
-                && Self::leftover_under_table(&self.layout.v, d)
-            {
-                self.notes.push(format!(
-                    "{}: the {}{} signature on the whole disk is a leftover under its partition table (nothing mounts the whole disk): it isn't made; its partitions are",
-                    d.name,
-                    s(&d.content, "type").unwrap_or_default(),
-                    s(&d.content, "label")
-                        .map(|l| format!(" \"{l}\""))
-                        .unwrap_or_default()
-                ));
-            }
-        }
         let mut on = OnMark::at(out.len());
         // Beside an own tree (not on `SteamOS`, whose plan has no way through).
         let own_tree = crate::load::unbacked::own_tree(&self.layout.v).is_some();
@@ -326,51 +339,7 @@ impl Builder<'_> {
         let apart = apart.unwrap_or_default();
         for (src, c) in self.leaves() {
             on.next(&mut out, self.disks_under(&src));
-            let ty = s(&c, "type").unwrap_or_default();
-            if self.beside_freebsd(&src, &ty) {
-                continue;
-            }
-            if MADE_BY_ASSEMBLE.contains(&ty.as_str()) {
-                // (One beside an own tree is among `apart_notes`' already.)
-                let said = self.unbacked.iter().any(|x| x.dev == src);
-                if !said && self.closed_container(&src) && !self.closed.contains(&src) {
-                    self.closed.push(src.clone());
-                }
-                self.closed_lv_note(&src, &ty);
-                continue;
-            }
-            // A raw volume (load/rawvol.rs) gets its bytes in the restore
-            // stage, whatever they hold.
-            if self.is_raw_volume(&src) {
-                continue;
-            }
-            // On GNOME OS, a dm-verity device (its /usr): nothing to make; the
-            // raw partitions under it come back byte for byte, and the
-            // restored system opens it at boot (load/gnomeos.rs; one over
-            // anything else is a problem there).
-            if let Some((_, under)) = crate::load::gnomeos::of(&self.layout.v)
-                .map(|_| crate::load::gnomeos::verity_devices(self.layout))
-                .unwrap_or_default()
-                .into_iter()
-                .find(|(n, _)| *n == src)
-            {
-                self.notes.push(format!(
-                    "{src} ({ty}) is a dm-verity device on {}: nothing is made on it; the restored system opens it at boot over the partitions the restore stage writes back byte for byte",
-                    under.join(" and ")
-                ));
-                continue;
-            }
-            // crypttab makes it, and what's on it, at boot (items()).
-            if self.layout.random_key_crypt(&src).is_some() {
-                continue;
-            }
-            let Some(dev) = self.names.dev(&src) else {
-                if !self.names.made.contains_key(&src) && !self.lost_group(&src) {
-                    self.problems.push(format!(
-                        "{src} holds {ty}, but nothing in this layout makes {src}"
-                    ));
-                    self.unread_vg_problem(&src);
-                }
+            let Some(dev) = self.format_here(&src, &c) else {
                 continue;
             };
             // (`apart_notes` has said what becomes of it.)
@@ -385,363 +354,17 @@ impl Builder<'_> {
                 self.unmounted_lv_note(&src, &c);
                 self.unbacked_note(&src, &c);
             }
-            let why = format!(
-                "{src}: {ty}{}",
-                s(&c, "label")
-                    .map(|l| format!(" \"{l}\""))
-                    .unwrap_or_default()
-            );
-            // An ESP written byte for byte by the partition stage (esp_image)
-            // isn't format's.
-            let imaged = self
-                .layout
-                .device(&src)
-                .is_some_and(|v| v.get("esp_image").is_some());
-            let made_with = maker(&src, &c, self.fam);
-            // Record only targets that format() actually formats (including
-            // supported bcachefs, and excluding unformatted non-Linux swap or
-            // unsupported bcachefs/jfs configurations).
-            let non_linux_swap = ty == "swap" && self.fam.is_some_and(|f| !f.on_linux());
-            if !imaged
-                && !non_linux_swap
-                && matches!(
-                    made_with,
-                    Ok(Maker::Ext
-                        | Maker::Xfs
-                        | Maker::Btrfs
-                        | Maker::F2fs
-                        | Maker::Bcachefs
-                        | Maker::Nilfs2
-                        | Maker::Jfs
-                        | Maker::Fat
-                        | Maker::Swap)
-                )
-            {
-                self.filesystems
-                    .push((dev.clone(), ty.clone(), s(&c, "uuid")));
-            }
-            // plan's check 4: a feature the probes can't name is one load
-            // can't ask for, nor read back.
-            let unnamed = crate::load::readback::unnamed(&c);
-            if !imaged && crate::load::readback::reads_back(&ty) && !unnamed.is_empty() {
-                self.problems.push(format!("{src}: its {ty} has features bko-holt can't name ({}), so load can't promise to make them again", unnamed.join(", ")));
-            }
-            // The types whose maker is given it, and would refuse only once
-            // the disk is wiped.
-            let size = match ty.as_str() {
-                "ext2" | "ext3" | "ext4" | "xfs" | "nilfs2" | "befs" | "ufs" => "block_size",
-                "btrfs" => "sector_size",
-                _ => "",
+            let ty = s(&c, "type").unwrap_or_default();
+            let device = self.layout.device(&src);
+            let leaf = Leaf {
+                why: format!("{src}: {ty}{}", label_words(&c)),
+                imaged: device.is_some_and(|v| v.get("esp_image").is_some()),
+                src,
+                dev,
+                ty,
+                c,
             };
-            if num(&c, size) == Some(0) {
-                self.problems.push(format!("{src}: the layout gives its {ty} a block size of 0, which none has: the layout file is damaged or was changed"));
-            }
-            let made_with = match made_with {
-                Ok(m) => m,
-                Err(p) => {
-                    self.coded(p);
-                    continue;
-                }
-            };
-            match made_with {
-                Maker::Ext => {
-                    if let Some(p) = ext_bigalloc_problem(&c) {
-                        self.problems.push(format!("{src}: {p}"));
-                    } else if let Some(p) = ext_size_problem(&c) {
-                        self.coded(
-                            Problem::new(ProblemCode::Unsupported, format!("{src}: {p}"))
-                                .with("what", "ext_size"),
-                        );
-                    }
-                    if let Some(n) = ext_orphan_note(&c) {
-                        self.notes.push(format!("{src}: {n}"));
-                    }
-                    out.push(Cmd {
-                        argv: mke2fs(&dev, &c),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    // The exact count: mke2fs takes only a percentage, and
-                    // rounds it down.
-                    if let Some(r) = num(&c, "reserved_blocks") {
-                        out.push(Cmd::new(&["tune2fs", "-r", &r.to_string(), &dev]));
-                    }
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::Xfs => {
-                    let uuid = s(&c, "uuid").unwrap_or_default();
-                    let logsrc = self
-                        .layout
-                        .arr(&["storage", "xfs_external_logs"])
-                        .iter()
-                        .find(|l| s(l, "filesystem_uuid").as_deref() == Some(uuid.as_str()))
-                        .and_then(|l| s(l, "log_device"));
-                    if let Some(ld) = &logsrc {
-                        on.add(self.disks_under(ld));
-                    }
-                    let logdev = logsrc.and_then(|ld| self.names.dev(&ld));
-                    // A realtime section (audit probe-5): mkfs.xfs would get
-                    // no -r rtdev=, and the mount the source's rtdev=.
-                    if let Some(rt) = num(&c, "realtime_blocks").filter(|&n| n > 0) {
-                        self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: its XFS has a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, so it can't restore this filesystem")).with("what", "xfs_realtime"));
-                    }
-                    if let Some((ag, n, b)) = xfs_group_past_fs(&c) {
-                        let h = |n: u64| crate::report::human(n.saturating_mul(b));
-                        self.notes.push(format!(
-                            "{src}: its XFS is one allocation group of {} ({ag} blocks) in the dump, more than the filesystem itself, {} ({n} blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made {}: the restored XFS's ag_blocks is {n}, not the source's {ag}",
-                            h(ag),
-                            h(n),
-                            h(n)
-                        ));
-                    }
-                    // A last group under 16 MiB, which xfs_growfs leaves
-                    // and mkfs.xfs doesn't make (`xfs_made`): refused where
-                    // mkfs.xfs would refuse the one group left
-                    // (`xfs_one_group_left`), said in a note else.
-                    if let (Some(m), Some(n), Some(b)) =
-                        (xfs_made(&c), num(&c, "blocks"), num(&c, "block_size"))
-                    {
-                        if m.blocks < n {
-                            let h = |n: u64| crate::report::human(n.saturating_mul(b));
-                            let stub = format!(
-                                "{src}: its XFS ends in an allocation group of {} ({} blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place); mkfs.xfs leaves it out",
-                                h(n - m.blocks),
-                                n - m.blocks
-                            );
-                            if xfs_one_group_left(&c, logdev.as_deref()).is_some() {
-                                self.coded(Problem::new(ProblemCode::Unsupported, format!("{stub}, and refuses the one group of {} ({} blocks) left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem", h(m.blocks), m.blocks)).with("what", "xfs_short_last_group"));
-                            } else {
-                                let groups = |k: u64| {
-                                    if k == 1 {
-                                        "one group".to_string()
-                                    } else {
-                                        format!("{k} groups")
-                                    }
-                                };
-                                self.notes.push(format!(
-                                    "{stub}, so the restored XFS is {} ({} blocks) in {}, not the source's {} ({n} blocks) in {}",
-                                    h(m.blocks),
-                                    m.blocks,
-                                    groups(m.groups),
-                                    h(n),
-                                    groups(m.groups + 1)
-                                ));
-                            }
-                        }
-                    }
-                    out.push(Cmd {
-                        argv: mkfs_xfs(&dev, &c, logdev.as_deref()),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::Btrfs => {
-                    let uuid = s(&c, "uuid").unwrap_or_default();
-                    if btrfs_done.contains(&uuid) {
-                        continue;
-                    }
-                    btrfs_done.push(uuid.clone());
-                    let fs = self
-                        .layout
-                        .arr(&["storage", "btrfs"])
-                        .iter()
-                        .find(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let (fs, _) = crate::load::seeds::lowered(fs, &c);
-                    let mut members: Vec<(u64, String, Option<Value>)> = vec![];
-                    for m in fs
-                        .get("devices")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|x| x.as_str())
-                    {
-                        on.add(self.disks_under(m));
-                        let mc = self.layout.content(m);
-                        let devid = mc.and_then(|c| num(c, "devid")).unwrap_or(0);
-                        members.push((
-                            devid,
-                            self.names.node(m),
-                            mc.and_then(|c| c.get("grub_env_block")).cloned(),
-                        ));
-                    }
-                    if members.is_empty() {
-                        members.push((1, dev.clone(), c.get("grub_env_block").cloned()));
-                    }
-                    members.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-                    let devs: Vec<String> = members.iter().map(|m| m.1.clone()).collect();
-                    out.push(Cmd {
-                        argv: mkfs_btrfs(&devs, &c, &fs),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    out.push(Cmd::read_back(&dev, &c));
-                    for (_, d, env) in &members {
-                        match env
-                            .as_ref()
-                            .filter(|e| !e.is_null())
-                            .map(|e| grub_env_block(d, e))
-                        {
-                            Some(Ok(cmd)) => out.push(cmd),
-                            Some(Err(e)) => self.problems.push(format!("{src}: {e}")),
-                            None => {}
-                        }
-                    }
-                    self.btrfs_inside(&uuid, &devs[0], &fs, &mut out);
-                }
-                Maker::Fat
-                    if self.fam.is_none_or(crate::other::Family::on_linux)
-                        && self
-                            .layout
-                            .device(&src)
-                            .is_none_or(|v| v.get("esp_image").is_none()) =>
-                {
-                    // A FAT on a whole disk: the disk here, by its size.
-                    let whole = self.layout.disk(&src);
-                    let here = whole.map(|d| {
-                        let m = &self.names.mapping;
-                        let here = m.target_bytes.iter().find(|(s, _)| *s == src);
-                        here.map_or(d.size_bytes, |&(_, b)| b)
-                    });
-                    match mkfs_fat_on(&dev, &c, here) {
-                        Ok(argv) => out.push(Cmd {
-                            argv,
-                            why: Some(why),
-                            ..Cmd::default()
-                        }),
-                        Err(e) => {
-                            self.problems.push(format!("{src}: {e}"));
-                            continue;
-                        }
-                    }
-                    // On a whole disk mkfs.fat 4.2 puts a partition entry in
-                    // the FAT's first sector by its own rule, older ones none;
-                    // and into FAT32's backup boot sector, its copy.
-                    if let Some(b) = whole
-                        .and_then(|d| crate::wholedisk::fat_mbr(&c, d.size_bytes, d.sector_size))
-                    {
-                        out.push(write_bytes(&dev, 440, &b).why(format!(
-                            "{src}: the partition entries in the FAT's first sector, as the source's"
-                        )));
-                        let backup = fat_backup_boot(&c).filter(|&s| s > 0);
-                        let at = backup
-                            .zip(num(&c, "bytes_per_sector"))
-                            .and_then(|(s, bps)| {
-                                usize::try_from(s.checked_mul(bps)?.checked_add(440)?).ok()
-                            });
-                        if let (Some(s), Some(at)) = (backup, at) {
-                            out.push(write_bytes(&dev, at, &b).why(format!(
-                                "{src}: the same in the FAT's backup boot sector (sector {s}), the first one's copy"
-                            )));
-                        }
-                    }
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::F2fs => {
-                    let mut argv = mkfs_f2fs(&dev, &c);
-                    if self.past_f2fs_most(&src) {
-                        let at = argv.len() - 1;
-                        argv.splice(at..at, ["-w".to_string(), "512".into()]);
-                        argv.push((F2FS_MOST / 512).to_string());
-                    }
-                    out.push(Cmd {
-                        argv,
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::Bcachefs => {
-                    out.push(Cmd {
-                        argv: mkfs_bcachefs(&dev, &c),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::Nilfs2 => {
-                    out.push(Cmd {
-                        argv: mkfs_nilfs2(&dev, &c),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    if let Some(t) = nilfs_tune(&dev, &c) {
-                        out.push(Cmd {
-                            argv: t,
-                            why: Some("the source's UUID (mkfs.nilfs2 can't set one)".into()),
-                            ..Cmd::default()
-                        });
-                    }
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::Jfs => {
-                    out.push(Cmd {
-                        argv: mkfs_jfs(&dev, &c),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    if let Some(t) = jfs_tune(&dev, &c) {
-                        out.push(Cmd {
-                            argv: t,
-                            why: Some("the source's UUID (mkfs.jfs can't set one)".into()),
-                            ..Cmd::default()
-                        });
-                        if s(&c, "version").as_deref() == Some("1") {
-                            out.push(Cmd { argv: jfs_version1(&dev), why: Some("jfs_tune -U makes the superblock version 2; mkfs.jfs's, and the source's, is 1".into()), ..Cmd::default() });
-                        }
-                    }
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::Swap if self.fam.is_some_and(|f| !f.on_linux()) => {
-                    self.notes.push(format!("{src}: swap needs no format here"));
-                }
-                Maker::Swap => {
-                    if c.get("hibernation_image").is_some_and(|h| !h.is_null()) {
-                        self.notes.push(format!("{src}: the source's swap held a hibernation image; the new swap doesn't"));
-                    }
-                    out.push(Cmd {
-                        argv: mkswap(&dev, &c),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    out.push(Cmd::read_back(&dev, &c));
-                }
-                Maker::LeftEmpty => self.notes.push(format!(
-                    "{src}: {ty} isn't restored by BackOtter; the partition is left empty"
-                )),
-                Maker::Fat
-                    if self
-                        .layout
-                        .device(&src)
-                        .is_some_and(|v| v.get("esp_image").is_some()) =>
-                {
-                    self.notes.push(format!(
-                        "{src}: the ESP, written as the source's with the partition table"
-                    ));
-                }
-                Maker::Fat => out.extend(self.other_newfs_msdos(&src, &dev, &c)),
-                Maker::Redoxfs => {
-                    self.filesystems.push((dev.clone(), ty.clone(), None));
-                    out.push(Cmd::new(&["redoxfs-mkfs", &dev]).why(format!("{src}: RedoxFS")));
-                }
-                Maker::Befs => {
-                    self.filesystems.push((dev.clone(), ty.clone(), None));
-                    let c2 = self.other_mkbfs(&src, &dev, &c);
-                    out.extend(c2);
-                }
-                Maker::Hammer2 => {
-                    self.filesystems.push((dev.clone(), ty.clone(), None));
-                    let c = self.other_newfs_hammer2(&src, &dev);
-                    out.extend(c);
-                }
-                Maker::Ufs => {
-                    self.filesystems.push((dev.clone(), ty.clone(), None));
-                    let c = self.other_newfs(&src, &dev);
-                    out.extend(c);
-                }
-            }
+            self.format_leaf(&leaf, &mut btrfs_done, &mut on, &mut out);
         }
         on.done(&mut out);
         self.datasets(&mut out);
@@ -750,5 +373,366 @@ impl Builder<'_> {
             out.extend(self.other_glabels());
         }
         out
+    }
+
+    /// Says which whole disks' signatures aren't made (`leftover_under_table`).
+    fn leftover_notes(&mut self) {
+        // autorewritten
+        for d in &self.layout.disks {
+            if self.names.mapping.target_of(&d.name).is_none()
+                || !Self::leftover_under_table(&self.layout.v, d)
+            {
+                continue;
+            }
+            self.notes.push(format!(
+                "{}: the {}{} signature on the whole disk is a leftover under its partition table (nothing mounts the whole disk): it isn't made; its partitions are",
+                d.name,
+                d.content.get_str("type").unwrap_or_default(),
+                label_words(&d.content)
+            ));
+        }
+    }
+
+    /// The node here of SRC, whose content is C; None where format makes
+    /// nothing on it, with what there is to say of that.
+    fn format_here(&mut self, src: &String, c: &Value) -> Option<String> {
+        // autorewritten
+        let ty = c.get_str("type").unwrap_or_default();
+        if self.beside_freebsd(src, ty) {
+            return None;
+        }
+        if MADE_BY_ASSEMBLE.contains(&ty) {
+            // (One beside an own tree is among `apart_notes`' already.)
+            let said = self.unbacked.iter().any(|x| x.dev == *src);
+            if !said && self.closed_container(src) && !self.closed.contains(src) {
+                self.closed.push(src.clone());
+            }
+            self.closed_lv_note(src, ty);
+            return None;
+        }
+        // A raw volume (load/rawvol.rs) gets its bytes in the restore stage,
+        // whatever they hold.
+        if self.is_raw_volume(src) {
+            return None;
+        }
+        // On GNOME OS, a dm-verity device (its /usr): nothing to make; the
+        // raw partitions under it come back byte for byte, and the restored
+        // system opens it at boot (load/gnomeos.rs; one over anything else is
+        // a problem there).
+        if crate::load::gnomeos::of(&self.layout.v).is_some() {
+            let verity = crate::load::gnomeos::verity_devices(self.layout);
+            if let Some((_, under)) = verity.into_iter().find(|(n, _)| n == src) {
+                self.notes.push(format!(
+                    "{src} ({ty}) is a dm-verity device on {}: nothing is made on it; the restored system opens it at boot over the partitions the restore stage writes back byte for byte",
+                    under.join(" and ")
+                ));
+                return None;
+            }
+        }
+        // crypttab makes it, and what's on it, at boot (items()).
+        if self.layout.random_key_crypt(src).is_some() {
+            return None;
+        }
+        let dev = self.names.dev(src);
+        if dev.is_none() && !self.names.made.contains_key(src) && !self.lost_group(src) {
+            self.problems.push(format!(
+                "{src} holds {ty}, but nothing in this layout makes {src}"
+            ));
+            self.unread_vg_problem(src);
+        }
+        dev
+    }
+
+    /// The steps that make LEAF, with the disks it's on besides its own in
+    /// ON.  `BTRFS_DONE` has the UUIDs of the btrfs filesystems made.
+    fn format_leaf(
+        &mut self,
+        leaf: &Leaf,
+        btrfs_done: &mut Vec<String>,
+        on: &mut OnMark,
+        out: &mut Vec<Cmd>,
+    ) {
+        // autorewritten
+        let Leaf {
+            src, dev, ty, c, ..
+        } = leaf;
+        let linux = self.fam.is_none_or(crate::other::Family::on_linux);
+        let made_with = maker(src, c, self.fam);
+        self.number_problems(leaf);
+        // Only what is formatted here: not an ESP written byte for byte, nor
+        // swap where that needs no format, nor what can't be made.
+        let uuid = match &made_with {
+            Err(_) | Ok(Maker::LeftEmpty) => None,
+            Ok(Maker::Redoxfs | Maker::Befs | Maker::Hammer2 | Maker::Ufs) => Some(None),
+            Ok(Maker::Swap) if !linux => None,
+            Ok(_) => (!leaf.imaged).then(|| s(c, "uuid")),
+        };
+        if let Some(uuid) = uuid {
+            self.filesystems.push((dev.clone(), ty.clone(), uuid));
+        }
+        let made_with = match made_with {
+            Ok(m) => m,
+            Err(p) => {
+                self.coded(p);
+                return;
+            }
+        };
+        match made_with {
+            Maker::Ext => self.format_ext(leaf, out),
+            Maker::Xfs => self.format_xfs(leaf, on, out),
+            Maker::Btrfs => self.format_btrfs(leaf, btrfs_done, on, out),
+            Maker::Fat if leaf.imaged => self.notes.push(format!(
+                "{src}: the ESP, written as the source's with the partition table"
+            )),
+            Maker::Fat if linux => self.format_fat(leaf, out),
+            Maker::Fat => out.extend(self.other_newfs_msdos(src, dev, c)),
+            Maker::F2fs => {
+                let mut argv = mkfs_f2fs(dev, c);
+                if self.past_f2fs_most(src) {
+                    let at = argv.len() - 1;
+                    argv.splice(at..at, ["-w".to_string(), "512".into()]);
+                    argv.push((F2FS_MOST / 512).to_string());
+                }
+                out.extend([leaf.mkfs(argv), leaf.read_back()]);
+            }
+            Maker::Bcachefs => out.extend([leaf.mkfs(mkfs_bcachefs(dev, c)), leaf.read_back()]),
+            Maker::Nilfs2 => {
+                out.push(leaf.mkfs(mkfs_nilfs2(dev, c)));
+                out.extend(nilfs_tune(dev, c).map(|argv| {
+                    Cmd::new(&argv).why("the source's UUID (mkfs.nilfs2 can't set one)")
+                }));
+                out.push(leaf.read_back());
+            }
+            Maker::Jfs => {
+                out.push(leaf.mkfs(mkfs_jfs(dev, c)));
+                if let Some(argv) = jfs_tune(dev, c) {
+                    out.push(Cmd::new(&argv).why("the source's UUID (mkfs.jfs can't set one)"));
+                    if c.get_str("version") == Some("1") {
+                        out.push(Cmd::new(&jfs_version1(dev)).why("jfs_tune -U makes the superblock version 2; mkfs.jfs's, and the source's, is 1"));
+                    }
+                }
+                out.push(leaf.read_back());
+            }
+            Maker::Swap if !linux => {
+                self.notes.push(format!("{src}: swap needs no format here"));
+            }
+            Maker::Swap => {
+                if c.get("hibernation_image").is_some_and(|h| !h.is_null()) {
+                    self.notes.push(format!(
+                        "{src}: the source's swap held a hibernation image; the new swap doesn't"
+                    ));
+                }
+                out.extend([leaf.mkfs(mkswap(dev, c)), leaf.read_back()]);
+            }
+            Maker::LeftEmpty => self.notes.push(format!(
+                "{src}: {ty} isn't restored by BackOtter; the partition is left empty"
+            )),
+            Maker::Redoxfs => {
+                out.push(Cmd::new(&["redoxfs-mkfs", dev]).why(format!("{src}: RedoxFS")));
+            }
+            Maker::Befs => out.extend(self.other_mkbfs(src, dev, c)),
+            Maker::Hammer2 => out.extend(self.other_newfs_hammer2(src, dev)),
+            Maker::Ufs => out.extend(self.other_newfs(src, dev)),
+        }
+    }
+
+    /// The problems with what the layout says of LEAF that its maker would
+    /// not say in time, or at all.
+    fn number_problems(&mut self, leaf: &Leaf) {
+        // autorewritten
+        let Leaf { src, ty, c, .. } = leaf;
+        // plan's check 4: a feature the probes can't name is one load can't
+        // ask for, nor read back.
+        let unnamed = crate::load::readback::unnamed(c);
+        if !leaf.imaged && crate::load::readback::reads_back(ty) && !unnamed.is_empty() {
+            self.problems.push(format!("{src}: its {ty} has features bko-holt can't name ({}), so load can't promise to make them again", unnamed.join(", ")));
+        }
+        // The types whose maker is given it, and would refuse only once the
+        // disk is wiped.
+        let size = match ty.as_str() {
+            "ext2" | "ext3" | "ext4" | "xfs" | "nilfs2" | "befs" | "ufs" => "block_size",
+            "btrfs" => "sector_size",
+            _ => "",
+        };
+        if num(c, size) == Some(0) {
+            self.problems.push(format!("{src}: the layout gives its {ty} a block size of 0, which none has: the layout file is damaged or was changed"));
+        }
+    }
+
+    fn format_ext(&mut self, leaf: &Leaf, out: &mut Vec<Cmd>) {
+        // autorewritten
+        let Leaf { src, dev, c, .. } = leaf;
+        if let Some(p) = ext_bigalloc_problem(c) {
+            self.problems.push(format!("{src}: {p}"));
+        } else if let Some(p) = ext_size_problem(c) {
+            let text = format!("{src}: {p}");
+            self.coded(Problem::new(ProblemCode::Unsupported, text).with("what", "ext_size"));
+        }
+        self.notes
+            .extend(ext_orphan_note(c).map(|n| format!("{src}: {n}")));
+        out.push(leaf.mkfs(mke2fs(dev, c)));
+        // The exact count: mke2fs takes only a percentage, and rounds it
+        // down.
+        if let Some(r) = num(c, "reserved_blocks") {
+            out.push(Cmd::new(&["tune2fs", "-r", &r.to_string(), dev]));
+        }
+        out.push(leaf.read_back());
+    }
+
+    fn format_xfs(&mut self, leaf: &Leaf, on: &mut OnMark, out: &mut Vec<Cmd>) {
+        // autorewritten
+        let Leaf { src, dev, c, .. } = leaf;
+        let uuid = c.get_str("uuid").unwrap_or_default();
+        let logs = self.layout.arr(&["storage", "xfs_external_logs"]);
+        let log = logs
+            .iter()
+            .find(|l| l.get_str("filesystem_uuid") == Some(uuid))
+            .and_then(|l| l.get_str("log_device"));
+        if let Some(log) = log {
+            on.add(self.disks_under(log));
+        }
+        let logdev = log.and_then(|l| self.names.dev(l));
+        let logdev = logdev.as_deref();
+        // A realtime section (audit probe-5): mkfs.xfs would get no -r
+        // rtdev=, and the mount the source's rtdev=.
+        if let Some(rt) = num(c, "realtime_blocks").filter(|&n| n > 0) {
+            self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: its XFS has a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, so it can't restore this filesystem")).with("what", "xfs_realtime"));
+        }
+        if let Some((ag, n, b)) = xfs_group_past_fs(c) {
+            let h = |n: u64| crate::report::human(n.saturating_mul(b));
+            self.notes.push(format!(
+                "{src}: its XFS is one allocation group of {} ({ag} blocks) in the dump, more than the filesystem itself, {} ({n} blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made {}: the restored XFS's ag_blocks is {n}, not the source's {ag}",
+                h(ag),
+                h(n),
+                h(n)
+            ));
+        }
+        self.xfs_short_group(src, c, logdev);
+        out.extend([leaf.mkfs(mkfs_xfs(dev, c, logdev)), leaf.read_back()]);
+    }
+
+    /// A last group under 16 MiB of the XFS C on SRC, which `xfs_growfs` leaves
+    /// and mkfs.xfs doesn't make (`xfs_made`): refused where mkfs.xfs would
+    /// refuse the one group left (`xfs_one_group_left`), said in a note else.
+    fn xfs_short_group(&mut self, src: &str, c: &Value, logdev: Option<&str>) {
+        // autorewritten
+        let (Some(made), Some(blocks), Some(block)) =
+            (xfs_made(c), num(c, "blocks"), num(c, "block_size"))
+        else {
+            return;
+        };
+        if made.blocks >= blocks {
+            return;
+        }
+        let size = |n: u64| {
+            let bytes = crate::report::human(n.saturating_mul(block));
+            format!("{bytes} ({n} blocks)")
+        };
+        let stub = format!(
+            "{src}: its XFS ends in an allocation group of {}, under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place); mkfs.xfs leaves it out",
+            size(blocks - made.blocks)
+        );
+        if xfs_one_group_left(c, logdev).is_some() {
+            self.coded(Problem::new(ProblemCode::Unsupported, format!("{stub}, and refuses the one group of {} left (\"Filesystem must have at least 2 superblocks for redundancy!\") once the disk is wiped: bko-holt load can't make this XFS, so it can't restore this filesystem", size(made.blocks))).with("what", "xfs_short_last_group"));
+            return;
+        }
+        let groups = |n: u64| match n {
+            1 => "one group".to_string(),
+            n => format!("{n} groups"),
+        };
+        self.notes.push(format!(
+            "{stub}, so the restored XFS is {} in {}, not the source's {} in {}",
+            size(made.blocks),
+            groups(made.groups),
+            size(blocks),
+            groups(made.groups + 1)
+        ));
+    }
+
+    /// The btrfs filesystem that LEAF is a device of, on all of them: once,
+    /// at the first (DONE has the UUIDs of those made).
+    fn format_btrfs(
+        &mut self,
+        leaf: &Leaf,
+        done: &mut Vec<String>,
+        on: &mut OnMark,
+        out: &mut Vec<Cmd>,
+    ) {
+        // autorewritten
+        let Leaf { src, dev, c, .. } = leaf;
+        let uuid = s(c, "uuid").unwrap_or_default();
+        if done.contains(&uuid) {
+            return;
+        }
+        done.push(uuid.clone());
+        let all = self.layout.arr(&["storage", "btrfs"]);
+        let fs = all.iter().find(|f| f.get_str("uuid") == Some(&uuid));
+        let (fs, _) = crate::load::seeds::lowered(fs.cloned().unwrap_or(Value::Null), c);
+        // Each device's devid, its node here, and GRUB's environment block.
+        let mut members: Vec<(u64, String, Option<&Value>)> = vec![];
+        for m in fs.arr_at(&["devices"]).iter().filter_map(Value::as_str) {
+            on.add(self.disks_under(m));
+            let content = self.layout.content(m);
+            members.push((
+                content.and_then(|c| num(c, "devid")).unwrap_or(0),
+                self.names.node(m),
+                content.and_then(|c| c.get("grub_env_block")),
+            ));
+        }
+        if members.is_empty() {
+            members.push((1, dev.clone(), c.get("grub_env_block")));
+        }
+        members.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let devs: Vec<String> = members.iter().map(|m| m.1.clone()).collect();
+        out.extend([leaf.mkfs(mkfs_btrfs(&devs, c, &fs)), leaf.read_back()]);
+        for (_, node, env) in members {
+            let Some(env) = env.filter(|e| !e.is_null()) else {
+                continue;
+            };
+            match grub_env_block(&node, env) {
+                Ok(step) => out.push(step),
+                Err(e) => self.problems.push(format!("{src}: {e}")),
+            }
+        }
+        self.btrfs_inside(&uuid, &devs[0], &fs, out);
+    }
+
+    fn format_fat(&mut self, leaf: &Leaf, out: &mut Vec<Cmd>) {
+        // autorewritten
+        let Leaf { src, dev, c, .. } = leaf;
+        // A FAT on a whole disk: the disk here, by its size.
+        let disk = self.layout.disk(src);
+        let here = disk.map(|d| {
+            let targets = &self.names.mapping.target_bytes;
+            let target = targets.iter().find(|(s, _)| s == src);
+            target.map_or(d.size_bytes, |&(_, bytes)| bytes)
+        });
+        match mkfs_fat_on(dev, c, here) {
+            Ok(argv) => out.push(leaf.mkfs(argv)),
+            Err(e) => {
+                self.problems.push(format!("{src}: {e}"));
+                return;
+            }
+        }
+        // On a whole disk mkfs.fat 4.2 puts a partition entry in the FAT's
+        // first sector by its own rule, older ones none; and into FAT32's
+        // backup boot sector, its copy.
+        let entries = disk.and_then(|d| crate::wholedisk::fat_mbr(c, d.size_bytes, d.sector_size));
+        if let Some(b) = entries {
+            out.push(write_bytes(dev, AFTER_BOOT_CODE, &b).why(format!(
+                "{src}: the partition entries in the FAT's first sector, as the source's"
+            )));
+            let backup = fat_backup_boot(c).filter(|&s| s > 0);
+            let at = backup
+                .zip(num(c, "bytes_per_sector"))
+                .and_then(|(s, bytes)| usize::try_from(s.checked_mul(bytes)?).ok())
+                .and_then(|at| at.checked_add(AFTER_BOOT_CODE));
+            if let (Some(s), Some(at)) = (backup, at) {
+                out.push(write_bytes(dev, at, &b).why(format!(
+                    "{src}: the same in the FAT's backup boot sector (sector {s}), the first one's copy"
+                )));
+            }
+        }
+        out.push(leaf.read_back());
     }
 }

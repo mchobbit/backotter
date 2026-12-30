@@ -1,13 +1,13 @@
 --- a/holt/src/load/commands/format.rs
 +++ b/holt/src/load/commands/format.rs
-@@ -461,6 +461,10 @@
-                         why: Some(why),
-                         ..Cmd::default()
-                     });
-+                    if let Some(l) = s(&c, "label") {
-+                        // OG2-PLANT: the label set again by an sh -c line, in double quotes (not shell_quote)
-+                        out.push(Cmd::new(&["sh", "-c", &format!("e2label {dev} \"{l}\"")]));
-+                    }
-                     // The exact count: mke2fs takes only a percentage, and
-                     // rounds it down.
-                     if let Some(r) = num(&c, "reserved_blocks") {
+@@ -571,6 +571,10 @@
+         self.notes
+             .extend(ext_orphan_note(c).map(|n| format!("{src}: {n}")));
+         out.push(leaf.mkfs(mke2fs(dev, c)));
++        if let Some(l) = s(c, "label") {
++            // OG2-PLANT: the label set again by an sh -c line, in double quotes (not shell_quote)
++            out.push(Cmd::new(&["sh", "-c", &format!("e2label {dev} \"{l}\"")]));
++        }
+         // The exact count: mke2fs takes only a percentage, and rounds it
+         // down.
+         if let Some(r) = num(c, "reserved_blocks") {

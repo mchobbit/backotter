@@ -430,6 +430,7 @@ pub fn find(disks: &[Value], said: &mut Said) -> Option<Found> {
 
 // ---- reading -------------------------------------------------------------
 
+/// REL under the directory BASE.
 fn join(base: &str, rel: &str) -> String {
     format!("{}/{rel}", base.trim_end_matches('/'))
 }
@@ -464,10 +465,8 @@ impl Logs {
 /// F(Some(BASE)) with the partition P readable at BASE: where it is mounted
 /// at AT, else a read-only mount of dump's own under `RUN_DIR`, removed
 /// after; F(None) when that can't be made.  OFFLINE (`dump --disk`): an XFS
-/// whose log isn't clean is mounted from a throwaway snapshot, its log
-/// replayed there (`crate::xfslog`), never with `norecovery` (stale) nor
-/// with recovery on the source (a write); what the log needed is noted in
-/// OFFLINE, and why when it can't be read so.
+/// whose log isn't clean is mounted from a throwaway snapshot (`way_to_mount`);
+/// what the log needed is noted in OFFLINE, and why when it can't be read so.
 fn with_read<R: Default>(
     sys: &Sys,
     p: &Value,
@@ -476,34 +475,90 @@ fn with_read<R: Default>(
     offline: Option<&std::cell::RefCell<Logs>>,
     f: impl FnOnce(Option<&str>) -> R,
 ) -> R {
+    // autorewritten
     if mounted_at(p).iter().any(|m| m == at) {
         return f(Some(at));
     }
-    let dev = node(p);
     if !sys.privileged || !crate::sys::safe_name(&name(p), b"-_") {
         return f(None);
     }
-    let own = format!("{RUN_DIR}/tinyhat-{tag}");
-    let label = s(p, &["content", "label"]).unwrap_or("?");
-    let (from, opts, snap) = match offline {
-        None => (dev.clone(), OWN_XFS_OPTIONS, None),
-        Some(logs) => {
-            let (log, how) = crate::xfslog::ready(sys, &dev, &name(p), &format!("tinyhat-{tag}"));
-            let why = crate::xfslog::why_replay(&log);
-            logs.borrow_mut().seen.push((dev.clone(), log));
-            match how {
-                Ok(h) => h,
-                Err(e) => {
-                    logs.borrow_mut().refusals.push(format!(
-                        "Tiny Hat: {label} ({dev}): {why}, and no throwaway snapshot to replay it into could be made here ({e}; device-mapper's snapshot target, dmsetup and losetup are needed): it isn't read, as a read without the log would miss its last changes and one with it would write the source disk"
-                    ));
-                    return f(None);
-                }
-            }
-        }
+    let tag = format!("tinyhat-{tag}");
+    let Some((from, options, snapshot)) = way_to_mount(sys, p, &tag, offline) else {
+        return f(None);
     };
-    let through = snap
-        .as_ref()
+    let own = format!("{RUN_DIR}/{tag}");
+    let words = mount_words(p, &from, snapshot.as_ref(), &own);
+    let mut f = Some(f);
+    let answer = sys
+        .with_ro_mount("xfs", options, &from, &own, &words, |base| {
+            // Mounted: the snapshot goes with the mount.
+            if let Some(x) = &snapshot
+                && !crate::xfslog::release_when_unmounted(sys, x)
+            {
+                sys.warn(format!(
+                    "Tiny Hat: {} (a throwaway snapshot of {}) isn't set to go when unmounted: \
+                     `dmsetup remove {}` after this dump",
+                    x.dev,
+                    node(p),
+                    x.name
+                ));
+            }
+            f.take().map(|f| f(Some(base)))
+        })
+        .flatten();
+    // F is still here when nothing was mounted.
+    let Some(f) = f else {
+        return answer.unwrap_or_default();
+    };
+    if let Some(x) = &snapshot {
+        crate::xfslog::remove(sys, x);
+    }
+    f(None)
+}
+
+/// The device, options and snapshot of a read-only mount of the XFS P.
+/// OFFLINE, one whose log isn't clean is mounted from a throwaway snapshot
+/// (named for TAG), its log replayed there (`crate::xfslog`), never with
+/// `norecovery` (stale) nor with recovery on the source (a write); None, and
+/// why in OFFLINE, when no snapshot can be made.
+fn way_to_mount(
+    sys: &Sys,
+    p: &Value,
+    tag: &str,
+    offline: Option<&std::cell::RefCell<Logs>>,
+) -> Option<crate::xfslog::How> {
+    // autorewritten
+    let dev = node(p);
+    let Some(logs) = offline else {
+        return Some((dev, OWN_XFS_OPTIONS, None));
+    };
+    let (log, how) = crate::xfslog::ready(sys, &dev, &name(p), tag);
+    let mut logs = logs.borrow_mut();
+    if let Err(e) = &how {
+        logs.refusals.push(format!(
+            "Tiny Hat: {}: {}, and no throwaway snapshot to replay it into could be made here \
+             ({e}; device-mapper's snapshot target, dmsetup and losetup are needed): it isn't \
+             read, as a read without the log would miss its last changes and one with it would \
+             write the source disk",
+            label_and_node(p),
+            crate::xfslog::why_replay(&log)
+        ));
+    }
+    logs.seen.push((dev, log));
+    how.ok()
+}
+
+/// What the dump warns of when its mount of P at OWN goes wrong; FROM is the
+/// device mounted, P's own or its SNAPSHOT's.
+fn mount_words(
+    p: &Value,
+    from: &str,
+    snapshot: Option<&crate::xfslog::Snapshot>,
+    own: &str,
+) -> RoMountWords {
+    // autorewritten
+    let what = label_and_node(p);
+    let through = snapshot
         .map(|x| {
             format!(
                 " (through {}, a throwaway snapshot of it where its log is replayed)",
@@ -511,90 +566,75 @@ fn with_read<R: Default>(
             )
         })
         .unwrap_or_default();
-    let words = RoMountWords {
-        cant_make: format!("Tiny Hat: can't make {own} to read {label} ({dev})"),
+    RoMountWords {
+        cant_make: format!("Tiny Hat: can't make {own} to read {what}"),
         mount_failed: format!(
-            "Tiny Hat: a read-only mount of {label} ({dev}){through} at {own} failed, so boot.tinyhat doesn't say what it holds"
+            "Tiny Hat: a read-only mount of {what}{through} at {own} failed, so boot.tinyhat \
+             doesn't say what it holds"
         ),
         still_mounted: format!(
-            "Tiny Hat: {from} is still mounted read-only at {own}; `umount {own}` when this dump is done"
+            "Tiny Hat: {from} is still mounted read-only at {own}; `umount {own}` when this dump \
+             is done"
         ),
-    };
-    let mut f = Some(f);
-    let r = sys
-        .with_ro_mount("xfs", opts, &from, &own, &words, |b| {
-            // Mounted: the snapshot goes with the mount.
-            if let Some(x) = &snap {
-                if !crate::xfslog::release_when_unmounted(sys, x) {
-                    sys.warn(format!("Tiny Hat: {} (a throwaway snapshot of {dev}) isn't set to go when unmounted: `dmsetup remove {}` after this dump", x.dev, x.name));
-                }
-            }
-            f.take().map(|g| g(Some(b)))
-        })
-        .flatten();
-    if r.is_none() && f.is_some() {
-        if let Some(x) = &snap {
-            crate::xfslog::remove(sys, x);
-        }
     }
-    match (r, f) {
-        (Some(r), _) => r,
-        (None, Some(g)) => g(None),
-        (None, None) => R::default(),
-    }
+}
+
+/// P in a message: "THDATA (/dev/vda3)".
+fn label_and_node(p: &Value) -> String {
+    let label = s(p, &["content", "label"]).unwrap_or("?");
+    format!("{label} ({})", node(p))
 }
 
 /// The squashfs superblock of the file at ABS (its first 96 bytes).
 fn read_super(sys: &Sys, abs: &str) -> Option<SquashfsSuper> {
     use std::io::Read;
-    let mut fh = std::fs::File::open(sys.p(abs)).ok()?;
-    let mut b = vec![0u8; 96];
-    fh.read_exact(&mut b).ok()?;
+    let mut b = [0u8; 96];
+    let mut file = std::fs::File::open(sys.p(abs)).ok()?;
+    file.read_exact(&mut b).ok()?;
     parse_squashfs_super(&b)
 }
 
 /// The ESP's part of boot.tinyhat, read off the partition P of the disk
 /// at `DISK_PATH` (FAT, `crate::fatfs`): its loaders and GRUB's environment.
 fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> (Value, Env) {
-    use crate::bytes::OffsetSource;
-    let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
-    let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
-    let base = Obj::new()
+    // autorewritten
+    let about = Obj::new()
         .set("device", name(p))
         .set("fstype", s(p, &["content", "type"]))
         .set("volume_id", s(p, &["content", "uuid"]))
         .set("label", s(p, &["content", "label"]));
+    let unread = |about: Obj| (about.set("read", false).build(), Env::default());
+
+    let start = p.get_u64("start_bytes").unwrap_or(0);
     let Some((src, start)) = sys.open_part(&node(p), disk_path, start) else {
-        return (base.set("read", false).build(), Env::default());
+        return unread(about);
     };
-    let part = OffsetSource {
+    let part = crate::bytes::OffsetSource {
         inner: &src,
         start,
-        len: size,
+        len: p.get_u64("size_bytes").unwrap_or(0),
     };
-    let vol = match crate::fatfs::Volume::open(&part) {
+    let volume = match crate::fatfs::Volume::open(&part) {
         Ok(v) => v,
         Err(e) => {
             sys.warn(format!(
                 "Tiny Hat: the ESP {} can't be read ({e}), so its grubenv isn't in the dump",
                 name(p)
             ));
-            return (base.set("read", false).build(), Env::default());
+            return unread(about);
         }
     };
-    let has = |path: &str| matches!(vol.find(path), Ok(Some(e)) if !e.dir);
-    let env_bytes = match vol.find(GRUBENV) {
-        Ok(Some(e)) if !e.dir => vol.read_file(&e, 64 << 10).ok(),
-        _ => None,
-    };
-    let env = env_bytes.as_deref().map(parse_grubenv).unwrap_or_default();
+    let file = |path: &str| volume.find(path).ok().flatten().filter(|e| !e.dir);
+    let grubenv = file(GRUBENV).and_then(|e| volume.read_file(&e, 64 << 10).ok());
+    let json = about
+        .set("read", true)
+        .set("bootx64", file(BOOTX64).is_some())
+        .set("bootia32", file(BOOTIA32).is_some())
+        .set("grubenv", grubenv.is_some())
+        .build();
     (
-        base.set("read", true)
-            .set("bootx64", has(BOOTX64))
-            .set("bootia32", has(BOOTIA32))
-            .set("grubenv", env_bytes.is_some())
-            .build(),
-        env,
+        json,
+        grubenv.as_deref().map(parse_grubenv).unwrap_or_default(),
     )
 }
 
@@ -602,53 +642,56 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> (Value, Env) {
 /// (GRUB's core.img, which exists as no file), for load to write back:
 /// the 440 bytes, and sectors 1 to the last non-zero one, each base64 with
 /// its SHA-256.  Bytes 440-511 (the id and the table) are never in it.
-/// EasyOS's too (Limine's BIOS stage 1 and 2: `crate::easyos`).  Err: they
+/// `EasyOS`'s too (Limine's BIOS stage 1 and 2: `crate::easyos`).  Err: they
 /// couldn't be read whole, and why (`boot_areas_error`, which
 /// load/bootarea.rs warns of and refuses).
 pub(crate) fn boot_areas_of(sys: &Sys, disk: &Value) -> Result<Value, String> {
-    use crate::bytes::{ByteSource, OffsetSource};
+    // autorewritten
+    use crate::bytes::{ByteSource, base64, is_zero, sha256_hex, sub};
     let path = node(disk);
     let src = sys
         .open_dev(&path)
         .ok_or_else(|| format!("{path} couldn't be opened"))?;
-    let first = parts(disk)
-        .filter_map(|p| p.get("start_lba").and_then(Value::as_u64))
-        .min();
     let mbr = src
         .read_exact_at(0, 512)
         .ok_or("the MBR's sector couldn't be read")?;
-    let code = crate::bytes::sub(&mbr, 0, 440).to_vec();
-    let bc = crate::bootcode::identify(&mbr);
-    let image = first.filter(|&f| f > 1).map(|f| {
-        crate::other::image_b64(&OffsetSource {
-            inner: &src,
-            start: 512,
-            len: (f - 1) * 512,
-        })
-    });
-    let gap = image.transpose()?.map(|img| {
-        let bytes = crate::bytes::unbase64(&img).unwrap_or_default();
-        Obj::new()
-            .set("first_sector", 1u64)
-            .set("sectors", bytes.len() / 512)
-            .set("last_sector", (bytes.len() / 512) as u64)
-            .set("bytes", bytes.len())
-            .set("sha256", crate::bytes::sha256_hex(&bytes))
-            .set("image_b64", img)
-            .build()
-    });
-    let nonzero = !crate::bytes::is_zero(&code);
+    let first = parts(disk).filter_map(|p| p.get_u64("start_lba")).min();
+    let gap = match first {
+        Some(first) if first > 1 => Some(gap_json(&src, first)?),
+        _ => None,
+    };
+    let boot = crate::bootcode::identify(&mbr);
+    let code = Some(sub(&mbr, 0, 440)).filter(|c| !is_zero(c));
     Ok(Obj::new()
         .set("disk", name(disk))
         .set("first_partition_lba", first)
-        .set("mbr_code_kind", bc.kind)
-        .set("grub_core_lba", bc.grub_core_lba)
-        .set(
-            "mbr_code_sha256",
-            nonzero.then(|| crate::bytes::sha256_hex(&code)),
-        )
-        .set("mbr_code_b64", nonzero.then(|| crate::bytes::base64(&code)))
+        .set("mbr_code_kind", boot.kind)
+        .set("grub_core_lba", boot.grub_core_lba)
+        .set("mbr_code_sha256", code.map(sha256_hex))
+        .set("mbr_code_b64", code.map(base64))
         .set("gap", gap)
+        .build())
+}
+
+/// The gap of the disk SRC: sector 1 to the last non-zero one before FIRST,
+/// the first partition's.
+fn gap_json(src: &dyn crate::bytes::ByteSource, first: u64) -> Result<Value, String> {
+    // autorewritten
+    let image = crate::other::image_b64(&crate::bytes::OffsetSource {
+        inner: src,
+        start: 512,
+        len: (first - 1) * 512,
+    })?;
+    let bytes = crate::bytes::unbase64(&image).unwrap_or_default();
+    // Counted from sector 1, the last one's number is how many there are.
+    let sectors = bytes.len() / 512;
+    Ok(Obj::new()
+        .set("first_sector", 1u64)
+        .set("sectors", sectors)
+        .set("last_sector", sectors)
+        .set("bytes", bytes.len())
+        .set("sha256", crate::bytes::sha256_hex(&bytes))
+        .set("image_b64", image)
         .build())
 }
 

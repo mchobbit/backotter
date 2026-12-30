@@ -88,35 +88,56 @@ pub(crate) const GELI_WRITE: &str = concat!(
     r#" octal() { stat -L -f %Of "$1" 2>/dev/null; };"#,
     r#" same() { [ $(((0$1 ^ 0$(octal "$2")) & ~0x800)) = 0 ] || chflags "$1" "$2" || echo "warning: $(seen "$2") couldn't be given its flags from the source. On the restored system, run: chflags $1 $(seen "$2")" >&2; };"#,
     r#" bare() { ! has "$1" $stops || chflags $off "$1" 2>/dev/null || unheld "$1" true; };"#,
-    r#" was() { sed -n "s/^$1 //p" "$h" 2>/dev/null; };"#,
+    r#" was() { sed -n "/^$1 /{s///p;q;}" "$h" 2>/dev/null; };"#,
     r#" flush() { fsync "${@}" "$b" || sync; };"#,
     r#" wr() { ! is "$2" || bare "$2"; dd if="$d/$1" of="$2" conv=notrunc status=none && truncate -s "$(stat -f %z "$d/$1")" "$2" && flush "$2"; };"#,
     r#" inside() { [ ! -L "$1" ] || { x=$(realpath "$1" 2>/dev/null) && case $x in "$t"/*) ;; *) false ;; esac; }; };"#,
     r#" ours() { [ -f "$1" ] && inside "$1"; };"#,
     r#" away() { inside "$1" || echo "warning: $(seen "$1") is a link that leads out of the restored system while load runs, or to nothing: it is left as it is. If it is a GELI metadata backup, it is an old provider's: never give it to geli restore, or the new provider would be lost. On the restored system, delete it, or write it again: geli backup PROVIDER $(seen "$1") (if ls -lo shows schg, uchg, sappnd or uappnd on the file it leads to, first run chflags 0 on that, and set the flags again afterwards)" >&2; };"#,
     r#" stay() { echo "warning: the new GELI metadata backup of $1 couldn't be written in $(seen "$b"), as its name there is such a link. Any other backup of it there is the old provider's: never give it to geli restore" >&2; };"#,
+    r#" each() { if [ "$pass" = hold ]; then hold "${@}"; else look "${@}"; fi; };"#,
+    r#" fresh() { echo "warning: $(seen "$b/$1.eli") is a new file (mode 600). $2 may not be the source's" >&2; };"#,
+    // `keep`: the names on the source whose file is still that provider's, though it has another
+    // provider's new salt.  That came through a link (load makes none), or by a second name in
+    // this folder.  But where the provider's own salt is in another file here, a run with other
+    // names wrote this one.  (`to`: its link by the new name leads there, so that isn't its
+    // own.)  A second name in the other folder (`twin`) tells nothing: the contents come first,
+    // and the file goes to the provider that they are of.
+    r#" hold() { s=$3; new=$4; shift 4; echo "$s $new" >> "$d"/who; for n; do [ "$n" != . ] || break; f="$b/$n.eli"; ours "$f" || continue; x=$(salt "$f"); if [ -z "$x" ]; then [ "$n" = "$new" ] || continue; else case $x/$salts in "$s"/*) continue ;; *" $x "*) ;; *) continue ;; esac; [ -L "$f" ] || { ! own && via; } || continue; fi; keep="$keep$n/"; done; };"#,
+    r#" own() { for q in "$b"/*.eli "$b/.bko-$s.eli"; do [ -L "$q" ] || [ "$(salt "$q")" != "$s" ] || to "$t/var/backups" || to "$t/boot" || return 0; done; return 1; };"#,
+    r#" to() { [ -L "$1/$new.eli" ] && [ "$1/$new.eli" -ef "$q" ]; };"#,
+    r#" via() { for q in "$t"/var/backups/*.eli "$t"/boot/*.eli "$b"/*.eli; do [ "$q" -ef "$f" ] || continue; [ ! -L "$q" ] || return 0; m=${q##*/}; case $q/$olds in "$f"/*) ;; "$b"/*"/${m%.eli}/"*) return 0 ;; "$b"/*) ;; *) twin="$twin$n/" ;; esac; done; return 1; };"#,
     // `y` is the file that stays, `$d/mine` has those that go, and `w` is the flags.
-    r#" look() { i=$1; dev=$2; s=$3; new=$4; shift 4; y=; e=; late=; to=; w=$(was "$s"); had=$w; : > "$d"/mine; for n; do [ "$n" != . ] || { late=1; continue; };"#,
+    r#" look() { i=$1; dev=$2; s=$3; new=$4; shift 4; y=; e=; late=; to=; c=$(was "!$s"); a=; g=; w=$(was "$s"); had=$w; : > "$d"/mine; for n; do [ "$n" != . ] || { late=1; continue; };"#,
     // A link by a new name that the source can't have had isn't its backup.
     r#" f="$b/$n.eli"; ours "$f" || continue; [ -z "$late" ] || [ ! -L "$f" ] || continue; x=$(salt "$f"); u=;"#,
     // `u`: empty, or by now another provider's; and it stays where that has this name.
-    // (By this new name without a note: the two were one file in the run before.)
-    r#" if [ "$x" != "$s" ]; then case $salts in *" $x "*) u=1 ;; esac; case $n/$x in "$new"/) had=1; e=$n; continue ;; esac; [ -z "$late" ] || { [ "$noted$u$n" != "1$new" ] || had=1; continue; }; case $u$news in 1*"/$n/"*) if [ "$n" = "$new" ] || [ ! -L "$f" ]; then [ -n "$x" ] && [ "$n" != "$new" ] || had=1; continue; fi ;; esac; fi;"#,
+    // `g`: its name stays, but another's file has that; if it has no other file, it gets a new
+    // one (`c`), and `a` has the other's new name.
+    // Its own, a second name of the file that stays by the new name, is left.
+    r#" if [ "$x" != "$s" ]; then case $keep in *"/$n/"*) [ -z "$late" ] || continue ;; *) case $salts in *" $x "*) u=1 ;; esac; case $n/$x in "$new"/) had=1; e=$n; continue ;; esac; [ -z "$late" ] || continue; case $u$news in 1*"/$n/"*) if [ "$n" = "$new" ] || [ ! -L "$f" ]; then z=; [ "$n" != "$new" ] || z=1; case $twin in *"/$n/"*) z=1 ;; esac; [ -n "$x$z" ] || had=1; [ -z "$z" ] || { had=1; g=1; a=$(sed -n "s/^$x //p" "$d"/who); }; continue; fi ;; esac ;; esac; elif [ "$n" != "$new" ] && [ ! -L "$f" ] && [ ! -L "$b/$new.eli" ] && [ "$f" -ef "$b/$new.eli" ]; then continue; fi;"#,
     // `to`: the one that the new name, a link, leads to.
     r#" had=1; if [ "$n" = "$new" ]; then y=$n; else printf '%s\n' "$n" >> "$d"/mine; [ -L "$f" ] || { [ -n "$y$u" ] || y=$n; [ ! "$f" -ef "$b/$new.eli" ] || to=$n; }; fi; done;"#,
     r#" [ ! -L "$b/$new.eli" ] || y=${to:-$y};"#,
     // From a run that was cut.
     r#" n=.bko-$s; if [ "$y" = "$new" ]; then ! is "$b/$n.eli" || echo "$n" >> "$d"/mine; elif [ "$(salt "$b/$n.eli")" = "$s" ]; then had=1; y=$n; fi;"#,
-    r#" y=${y:-$e}; [ -n "$had" ] || return 0; [ "$y" = "$n" ] || inside "$b/$new.eli" || { stay "$dev"; return 0; }; [ -n "$s" ] || geli dump "$dev" || exit 1; geli backup "$dev" "$d/$i" || exit 1;"#,
+    // From a run with other names for the disks: its files go.  Where the source had a second
+    // name for its backup here, only a note can say which one that run made.
+    r#" l=; z=$y; [ -z "$s" ] || for f in "$b"/*.eli; do case $f in *[[:cntrl:]]*) continue ;; esac; m=${f##*/}; m=${m%.eli}; case $keep in *"/$m/"*) continue ;; esac; [ "$m" != "$new" ] && [ ! -L "$f" ] && [ "$(salt "$f")" = "$s" ] || continue; q=$f; ! to "$t/var/backups" && ! to "$t/boot" || continue; [ "$y" != "$new" ] || [ ! "$f" -ef "$b/$y.eli" ] || continue; had=1; y=${y:-$m}; o=; for q in "$b"/*.eli "$b/$n.eli"; do [ "$q" = "$f" ] || [ -L "$q" ] || [ ! "$q" -ef "$f" ] || o=1; done; if [ -z "$o" ] || grep -qxFe "-$m" "$h" 2>/dev/null; then printf '%s\n' "$m" >> "$d"/mine; else l="$l $(seen "$f")"; fi; done;"#,
+    r#" [ -n "$z" ] || [ -z "$l" ] || echo "warning: the new GELI metadata backup of $dev had these names already:$l. If one of them is a name that the disk had in an earlier run of load, delete that one on the restored system" >&2;"#,
+    r#" y=${y:-$e}; [ -n "$had" ] || return 0; [ -n "$y" ] || c=${c:-$g}; [ "$y" = "$n" ] || inside "$b/$new.eli" || { stay "$dev"; return 0; }; [ -n "$s" ] || geli dump "$dev" || exit 1; geli backup "$dev" "$d/$i" || exit 1;"#,
+    r#" case $c$y in 1|1.bko-*) if [ -n "$a" ]; then fresh "$new" "The file that had this name held another provider's new metadata, and is $(seen "$b/$a.eli") now, so the mode, owner, flags and ACL of these two"; else fresh "$new" "Its mode, owner, flags and ACL"; fi; echo "!$s 1" >> "$d"/had ;; esac;"#,
     // `r`: more than a write in place.  (A link by the new name goes with the old ones.)
-    r#" w=${w:-$(octal "$b/$y.eli")}; [ "$y" = "$new" ] && [ ! -s "$d"/mine ] && [ $((0$w & $stops)) = 0 ] || r=1; [ "$y" = "$new" ] || [ ! -L "$b/$new.eli" ] || echo "$new" >> "$d"/mine; cat "$d"/mine >> "$d"/old; echo "$s ${w:-0}" >> "$d"/had; printf '%s\n' "$i/${w:-0}/$new/$y/$b/$n.eli" >> "$d"/todo; };"#,
+    r#" w=${w:-$(octal "$b/$y.eli")}; [ "$y" = "$new" ] && [ ! -s "$d"/mine ] && [ $((0$w & $stops)) = 0 ] || r=1; [ "$y" = "$new" ] || [ ! -L "$b/$new.eli" ] || echo "$new" >> "$d"/mine; cat "$d"/mine >> "$d"/old; printf '%s\n' "$s ${w:-0}" "-$new" >> "$d"/had; printf '%s\n' "$i/${w:-0}/$new/$y/$b/$n.eli" >> "$d"/todo; };"#,
+    // One that another provider keeps too (a second name) isn't renamed: `kept`.
+    r#" kept() { while IFS=/ read -r _ _ m n _; do [ "$m" != "$n" ] || [ -L "$b/$m.eli" ] || [ ! "$b/$m.eli" -ef "$1" ] || return 0; done < "$d"/todo; return 1; };"#,
     // (`-`: its own salt, where a power cut left the old name alone, already written.)
-    r#" take() { while IFS=/ read -r i w new y tmp; do [ "$y" = "$new" ] || { [ "$b/$y.eli" = "$tmp" ] || { ! is "$tmp" || { bare "$tmp"; rm -f "$tmp"; }; x=$(salt "$b/$y.eli"); [ "$tmp" != "$b/.bko-$x.eli" ] || x=-; case $salts in *" $x "*) ;; *) bare "$b/$y.eli"; ln -P "$b/$y.eli" "$tmp" 2>/dev/null ;; esac; }; wr "$i" "$tmp" || return 1; }; done < "$d"/todo; };"#,
+    r#" take() { while IFS=/ read -r i w new y tmp; do [ "$y" = "$new" ] || { [ "$b/$y.eli" = "$tmp" ] || { ! is "$tmp" || { bare "$tmp"; rm -f "$tmp"; }; x=$(salt "$b/$y.eli"); [ "$tmp" != "$b/.bko-$x.eli" ] || x=-; case $keep in *"/$y/"*) [ "$b/.bko-$x.eli" -ef "$b/$y.eli" ] || x=- ;; esac; case $salts in *" $x "*) ;; *) kept "$b/$y.eli" || { bare "$b/$y.eli"; ln -P "$b/$y.eli" "$tmp" 2>/dev/null; } ;; esac; }; wr "$i" "$tmp" || return 1; }; done < "$d"/todo; };"#,
     // Links first, or a cut would leave one that leads to nothing.
     r#" drop() { for q in -L -e; do while IFS= read -r n; do [ ! $q "$b/$n.eli" ] || del "$b/$n.eli"; done < "$d"/old; flush; done; };"#,
-    r#" put() { while IFS=/ read -r i w new y tmp; do f="$b/$new.eli"; bad=; if [ "$y" = "$new" ]; then [ -e "$f" ] || rm -f "$f"; cmp -s "$d/$i" "$f" || wr "$i" "$f" || bad=1; else ! is "$f" || del "$f"; bare "$tmp"; { ln -P "$tmp" "$f" && flush "$f" && rm -f "$tmp"; } || mv -f "$tmp" "$f" || return 1; fi; same "$w" "$f"; flush "$f"; [ -z "$bad" ] || return 1; done < "$d"/todo; };"#,
+    r#" put() { while IFS=/ read -r i w new y tmp; do f="$b/$new.eli"; bad=; if [ "$y" = "$new" ]; then [ -e "$f" ] || { rm -f "$f"; fresh "$new" "It was a link to a backup that has another name now. Its mode, owner, flags and ACL"; }; cmp -s "$d/$i" "$f" || wr "$i" "$f" || bad=1; else ! is "$f" || del "$f"; bare "$tmp"; { ln -P "$tmp" "$f" && flush "$f" && rm -f "$tmp"; } || mv -f "$tmp" "$f" || return 1; fi; same "$w" "$f"; flush "$f"; [ -z "$bad" ] || return 1; done < "$d"/todo; };"#,
     r#" rmold() { rm -f "$1" 2>"$d"/why; };"#,
-    r#" del() ( x=$(salt "$1"); o=; case $salts in *" $x "*) ;; *) if [ -L "$1" ]; then o="was a link to $(seen "$(realpath "$1")"), and the new one is a file of its own"; elif [ "$(stat -f %l "$1")" -gt 1 ]; then o="has another name too (inode $(stat -f %i "$1"), flags $(octal "$1")), which stays without those flags"; fi ;; esac; [ -z "$o" ] || echo "warning: $(seen "$1"), an old provider's GELI metadata backup, $o. Unless load writes that file again too, never give it to geli restore: the new provider would be lost" >&2; if [ -L "$1" ]; then rmold "$1"; else unheld "$1" rmold "$1"; fi; ! is "$1" || left "$1" >&2 );"#,
+    r#" del() ( x=$(salt "$1"); o=; case $salts$1 in *" $x "*|*/.bko-*) ;; *) if [ -L "$1" ]; then o="was a link to $(seen "$(realpath "$1")"), and the new one is a file of its own"; elif [ "$(stat -f %l "$1")" -gt 1 ]; then o="has another name too (inode $(stat -f %i "$1"), flags $(octal "$1")), which stays without those flags"; fi ;; esac; [ -z "$o" ] || echo "warning: $(seen "$1"), an old provider's GELI metadata backup, $o. Unless load writes that file again too, never give it to geli restore: the new provider would be lost" >&2; if [ -L "$1" ]; then rmold "$1"; else unheld "$1" rmold "$1"; fi; ! is "$1" || left "$1" >&2 );"#,
     r#" left() { e=; [ ! -f "$d"/why ] || read -r e < "$d"/why; n=$(seen "$1"); x="rm -f $n"; w=; [ -L "$1" ] || ! has "$1" 0x160016 || { x="chflags $off $n && $x"; w=1; }; [ $((0$k & 0x60006)) = 0 ] || { x="chflags $off $(seen "$b") && $x; chflags $k $(seen "$b")"; w=1; }; [ -z "$w" ] || x="$x (in single-user mode, if sysctl kern.securelevel says more than 0 there)"; echo "warning: $n is the old provider's GELI metadata backup, and couldn't be deleted (${e##*: }). Never give it to geli restore: the new provider would be lost. Delete it on the restored system: $x"; };"#,
 );
 

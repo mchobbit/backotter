@@ -1125,14 +1125,43 @@ Four things differ:
   its own flags, and the other is deleted.
   - If the backup is a link and its name changes, the new one is a plain file (mode
     600), and the link is deleted.  A warning names the file that it led to, if that
-    still has old metadata.  A link whose name stays is written through.
-  - The disk always has a whole old or a whole new backup of each provider, also
-    if the power goes.  Run the boot stage again after that.
-  - Two providers' backups can be one file: by a link that stays, or by a second name.
-    Then one of them can have the other's metadata.  After `/var/backups` and `/boot` are
-    both done, `load` reads each backup that has a new provider's name, and warns of
-    each that isn't that provider's.  A link from one of the two folders to a backup
-    in the other whose name changes is said so too.
+    still has old metadata.  A link whose name stays is written through.  But if it led
+    to a backup that gets another name, it becomes a plain file too, and a warning says
+    so.  After a cut it can stay and lead to nothing, and then a warning says that.
+  - Each provider that had a backup of its own always has a whole old or a whole new one
+    on the disk, also if the power goes.  Run the boot stage again after that.
+  - The disks can have other names when you run the boot stage again (after a restart of
+    the rescue system, with another `--map`).  `load` finds the backups that the earlier
+    run wrote by what is in them, and renames them.  None stays under an earlier name,
+    with two exceptions.  If the source's backup had a second name in that folder,
+    `load` can't tell that from the earlier one: it keeps both, and a warning names them
+    (but not if one of them is the provider's name now).  And if the second run was cut
+    and the third has other names again, a name of the second can stay, which isn't
+    said.
+  - In such a second run, a provider that had no backup can get one, if an earlier run
+    gave another's backup its old name.  A warning says that this is a new file.
+  - A backup whose name stays keeps its file on each run, and with it the mode, owner,
+    flags and ACL.  There are two exceptions, where the folder looks just as it does
+    after a run with other names.  Then what is in the backup comes first: the file goes
+    to the provider whose metadata it has, and the one whose name stays gets a new file
+    (mode 600).  No metadata is lost.  The mode, owner, flags and ACL of these two files
+    may not be the source's, and a warning names both.
+    - The first: the source had one file for two providers, by a second name (a hard
+      link) in the other folder, for instance `/var/backups/ada1p4.eli` and
+      `/boot/ada0p4.eli`.  This happens in the first run too, with no name changed.
+    - The second: a link in one folder led to another provider's backup in the other, a
+      run was cut between the two folders, and the next run gives the link's provider
+      another name.  If the other provider's name changes too, it can be left without a
+      backup in that folder, and that isn't said.
+  - Two providers' backups can be one file: by a link that stays, or by a second name in
+    the same folder.  Then one of them can have the other's metadata.  After
+    `/var/backups` and `/boot` are both done, `load` reads each backup that has a new
+    provider's name, and warns of each that isn't that provider's.  The next run leaves
+    that as it is, and warns again: write the backup again as the warning says.  A link
+    from one of the two folders to a backup in the other whose name changes is said so
+    too.
+  - `load` doesn't warn where a provider has no backup at all, as it can't know whether
+    the source had one.
   - An empty or damaged file counts too: the provider that has its name, before or
     now, gets a new backup.
 - A link that leads out of the restored system while `load` runs is left as it is,

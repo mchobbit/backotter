@@ -723,23 +723,53 @@ impl Job<'_> {
     }
 }
 
+/// What of an object's metadata couldn't be set, and is on the report.
+#[derive(Clone, Copy, Default)]
+struct Said {
+    owner: bool,
+    mode: bool,
+    times: bool,
+}
+
 impl Job<'_> {
     fn file(&mut self, holes: Holes, fill: &mut Fill<'_>) -> Result<bool, Stopped> {
+        // autorewritten
         let old = match self.look()? {
             Room::Free => None,
             Room::Old(old) => Some(old),
             Room::Dir | Room::Taken => return Ok(false),
         };
         // Not beside it: there may be no room for the two.
-        if let Some(old) = old {
-            if !self.clear(old)? {
-                return Ok(false);
-            }
+        if let Some(old) = old
+            && !self.clear(old)?
+        {
+            return Ok(false);
         }
         let file = match sys::create_file(&self.dir, self.name) {
             Ok(f) => f,
             Err(e) => return self.not_made(e),
         };
+        let Some((len, unsummed)) = self.data(file, holes, fill)? else {
+            return Ok(false);
+        };
+        self.replaced(old);
+        self.later.is_now(&self.e.path, self.e.file);
+        self.dress()?;
+        self.report.counts.files += 1;
+        self.report.counts.data(len, unsummed);
+        Ok(true)
+    }
+
+    /// The data from FILL into FILE, which is new.  How many bytes they are,
+    /// and whether they had no checksum; `None`: they can't be written, and
+    /// the file is gone again.
+    fn data(
+        &mut self,
+        file: File,
+        holes: Holes,
+        fill: &mut Fill<'_>,
+    ) -> Result<Option<(u64, bool)>, Stopped> {
+        // autorewritten
         let mut sink = FileSink::new(&file, holes);
         let mut end = fill(&mut sink);
         if !matches!(end, Err(DataError::Sink(_))) {
@@ -754,23 +784,22 @@ impl Job<'_> {
         }
         let (len, sparse, swap) = (sink.pos, sink.sparse, sink.swap);
         drop(file);
-        let unsummed = end.as_ref().is_ok_and(|e| e.unsummed);
-        match end {
+        let unsummed = match end {
             Ok(end) => {
                 if let Some(want) = self.e.size.filter(|&n| n != len) {
                     let text = format!("{len} bytes instead of {want}");
                     self.incomplete(Code::DataDamaged, text);
                 }
                 if end.zero_tail {
-                    self.note(
-                        Code::ChangedInBackup,
-                        "it changed while the backup was made; it is as Mondo caught it",
-                    );
+                    let text = "it changed while the backup was made; it is as Mondo caught it";
+                    self.note(Code::ChangedInBackup, text);
                 }
+                end.unsummed
             }
             Err(DataError::Bad(text)) => {
                 let text = format!("{text}; the first {len} bytes are there");
                 self.incomplete(Code::DataDamaged, text);
+                false
             }
             Err(DataError::Sink(SinkError::File(text))) => {
                 // Half of it is no use where the backup has it whole.
@@ -779,81 +808,77 @@ impl Job<'_> {
                     Err(e) => format!("{text}; and the part written can't be removed: {e}"),
                 };
                 self.not_there(&text);
-                return Ok(false);
+                return Ok(None);
             }
             Err(DataError::Sink(SinkError::Stop(text))) => {
                 return Err(stopped(self.target, &self.e.path, &text));
             }
-        }
+        };
         if swap {
-            self.note(
-                Code::SwapFile,
-                "it has a swap signature, so it was written without holes",
-            );
+            let text = "it has a swap signature, so it was written without holes";
+            self.note(Code::SwapFile, text);
         } else if sparse && holes != Holes::AsGiven {
-            self.note(
-                Code::MadeSparse,
-                "it took less room on the source than a full file of its length, so its blocks of \
-                 zeros weren't written: they are holes, where the file system can have any",
-            );
+            let text = "it took less room on the source than a full file of its length, so its \
+                        blocks of zeros weren't written: they are holes, where the file system \
+                        can have any";
+            self.note(Code::MadeSparse, text);
         }
-        self.replaced(old);
-        self.later.is_now(&self.e.path, self.e.file);
-        self.dress()?;
-        self.report.counts.files += 1;
-        self.report.counts.data(len, unsummed);
-        Ok(true)
+        Ok(Some((len, unsummed)))
+    }
+
+    /// Why a call that did WHAT failed.  `None`: it didn't.
+    fn why_not(&self, what: &str, did: io::Result<()>) -> Result<Option<io::Error>, Stopped> {
+        did.err()
+            .map(|e| unless_fatal(self.target, &self.e.path, what, e))
+            .transpose()
     }
 
     /// Owner, mode, xattrs, times, then a look at what the file system made
     /// of them.  A change of owner clears setuid and capabilities, so it
-    /// comes first.
+    /// comes first.  What FAT can't do is no failure of one object.
     fn dress(&mut self) -> Result<(), Stopped> {
+        // autorewritten
         let e = self.e;
-        let is_link = matches!(e.kind, Kind::Symlink { .. });
         let is_dir = e.kind == Kind::Dir;
         let fat = self.target.mounts[self.target.mount_of(&e.path)].fat;
+        let mut said = Said::default();
 
-        let mut said_owner = false;
-        if let Err(err) = sys::chown(&self.dir, self.name, e.uid, e.gid) {
-            let err = unless_fatal(self.target, &e.path, "setting its owner", err)?;
-            if !fat {
-                said_owner = true;
-                self.owner_failed(&err.to_string());
-            }
+        let owned = sys::chown(&self.dir, self.name, e.uid, e.gid);
+        let failure = self.why_not("setting its owner", owned)?;
+        if let Some(err) = failure.filter(|_| !fat) {
+            said.owner = true;
+            self.owner_failed(&err.to_string());
         }
         // Setuid for an owner it isn't meant for would be a hole.
-        let mode = if said_owner && !is_dir {
+        let mode = if said.owner && !is_dir {
             e.mode & 0o1777
         } else {
             e.mode & 0o7777
         };
-        let mut said_mode = false;
-        if !is_link {
-            if let Err(err) = sys::chmod(&self.dir, self.name, mode) {
-                let err = unless_fatal(self.target, &e.path, "setting its mode", err)?;
-                if !fat {
-                    said_mode = true;
-                    self.incomplete(Code::Mode, format!("can't be set to {mode:04o}: {err}"));
-                }
+        if !matches!(e.kind, Kind::Symlink { .. }) {
+            let set = sys::chmod(&self.dir, self.name, mode);
+            let failure = self.why_not("setting its mode", set)?;
+            if let Some(err) = failure.filter(|_| !fat) {
+                said.mode = true;
+                self.incomplete(Code::Mode, format!("can't be set to {mode:04o}: {err}"));
             }
         }
         self.xattrs()?;
         let atime = e.atime.unwrap_or(e.mtime);
-        let mut said_times = false;
         if is_dir {
             // What is made in it later changes them.
             if !self.later.dir(e.path.clone(), atime, e.mtime) {
                 self.incomplete(Code::Times, "too many directories to remember its times");
             }
-        } else if let Err(err) = sys::set_times(&self.dir, self.name, atime, e.mtime) {
-            let err = unless_fatal(self.target, &e.path, "setting its times", err)?;
-            said_times = true;
-            self.incomplete(Code::Times, format!("can't be set: {err}"));
+        } else {
+            let set = sys::set_times(&self.dir, self.name, atime, e.mtime);
+            if let Some(err) = self.why_not("setting its times", set)? {
+                said.times = true;
+                self.incomplete(Code::Times, format!("can't be set: {err}"));
+            }
         }
 
-        let got = sys::open_path(&self.dir, self.name).and_then(|f| f.metadata());
-        let got = match got {
+        let got = match sys::open_path(&self.dir, self.name).and_then(|f| f.metadata()) {
             Ok(m) => m,
             Err(err) => {
                 let err = unless_fatal(self.target, &e.path, "looking at it", err)?;
@@ -861,32 +886,40 @@ impl Job<'_> {
                 return Ok(());
             }
         };
-        let owner_differs = (got.uid(), got.gid()) != (e.uid, e.gid);
-        let mode_differs = !is_link && got.mode() & 0o7777 != mode;
-        if fat && (owner_differs || mode_differs) {
-            limited(self.target, &e.path, FAT_LIMIT, self.report);
+        self.compare(&got, mode, fat, said)
+    }
+
+    /// Reports where GOT isn't as the entry has it, but for what was SAID.
+    /// MODE is the one that was asked for.
+    fn compare(&mut self, got: &Metadata, mode: u32, fat: bool, said: Said) -> Result<(), Stopped> {
+        // autorewritten
+        let e = self.e;
+        let is_dir = e.kind == Kind::Dir;
+        let is_link = matches!(e.kind, Kind::Symlink { .. });
+        let got_mode = got.mode() & 0o7777;
+        let other_owner = (got.uid(), got.gid()) != (e.uid, e.gid);
+        let other_mode = !is_link && got_mode != mode;
+        if fat {
+            if other_owner || other_mode {
+                limited(self.target, &e.path, FAT_LIMIT, self.report);
+            }
         } else {
-            if owner_differs && !said_owner {
-                self.owner_failed(&format!(
-                    "the file system made it {}:{}",
-                    got.uid(),
-                    got.gid()
-                ));
+            if other_owner && !said.owner {
+                let (uid, gid) = (got.uid(), got.gid());
+                self.owner_failed(&format!("the file system made it {uid}:{gid}"));
                 if !is_dir && !is_link && mode & 0o6000 != 0 {
-                    // As above; it's 1777 or nothing now.
-                    if let Err(err) = sys::chmod(&self.dir, self.name, mode & 0o1777) {
-                        unless_fatal(self.target, &e.path, "setting its mode", err)?;
-                    }
+                    // As in `dress`; it's 1777 or nothing now.
+                    let set = sys::chmod(&self.dir, self.name, mode & 0o1777);
+                    self.why_not("setting its mode", set)?;
                 }
             }
-            if mode_differs && !said_mode {
-                let got = got.mode() & 0o7777;
-                let text = format!("the file system made it {got:04o} instead of {mode:04o}");
+            if other_mode && !said.mode {
+                let text = format!("the file system made it {got_mode:04o} instead of {mode:04o}");
                 self.incomplete(Code::Mode, text);
             }
         }
-        if !is_dir && !said_times {
-            times_kept(self.target, &e.path, e.mtime, &got, self.report);
+        if !is_dir && !said.times {
+            times_kept(self.target, &e.path, e.mtime, got, self.report);
         }
         Ok(())
     }
@@ -905,37 +938,40 @@ impl Job<'_> {
     /// star's own.  ACLs wait: a default one would go to whatever is made
     /// in the directory later.
     fn xattrs(&mut self) -> Result<(), Stopped> {
+        // autorewritten
+        /// So many failures are told one by one, the others counted.
+        const TOLD: usize = 8;
         let e = self.e;
+        let waits = [acl::ACCESS, acl::DEFAULT, acl::XFS[0], acl::XFS[1]];
+        let mut values = Vec::new();
         let mut failed: Vec<String> = Vec::new();
-        let mut count = 0;
-        let mut acls = Vec::new();
+        let mut more = 0;
         for (attr, value) in &e.xattrs {
-            let [file, dir] = acl::XFS;
-            if [acl::ACCESS, acl::DEFAULT, file, dir].contains(&attr.as_slice()) {
-                acls.push((attr.clone(), value.clone()));
+            if waits.contains(&attr.as_slice()) {
+                values.push((attr.clone(), value.clone()));
                 continue;
             }
-            match sys::set_xattr(&self.dir, self.name, attr, value) {
-                Ok(()) => self.report.counts.xattrs += 1,
-                Err(err) => {
-                    let err = unless_full(self.target, &e.path, "setting an attribute", err)?;
-                    count += 1;
-                    if failed.len() < 8 {
-                        failed.push(format!("{}: {err}", show(attr)));
-                    }
-                }
+            let Err(err) = sys::set_xattr(&self.dir, self.name, attr, value) else {
+                self.report.counts.xattrs += 1;
+                continue;
+            };
+            let err = unless_full(self.target, &e.path, "setting an attribute", err)?;
+            if failed.len() < TOLD {
+                failed.push(format!("{}: {err}", show(attr)));
+            } else {
+                more += 1;
             }
         }
-        if count > 0 {
-            if count > failed.len() {
-                failed.push(format!("and {} more", count - failed.len()));
-            }
+        if more > 0 {
+            failed.push(format!("and {more} more"));
+        }
+        if !failed.is_empty() {
             self.incomplete(Code::Xattr, failed.join("; "));
         }
         let acls = Acls {
             access: e.acl_access.clone(),
             default: e.acl_default.clone(),
-            values: acls,
+            values,
         };
         if !self.later.acls(&e.path, acls) {
             self.incomplete(Code::Acl, "too many ACLs to remember its own");
@@ -950,13 +986,13 @@ const FAT_LIMIT: &str = "keeps no owner and no mode, and times to two seconds on
 /// a file.
 fn limited(target: &mut Target, path: &RelPath, what: &str, report: &mut Report) {
     let i = target.mount_of(path);
-    let at = &mut target.mounts[i];
-    if at.noted {
+    let on = &mut target.mounts[i];
+    if on.noted {
         return;
     }
-    at.noted = true;
-    let text = format!("the {} file system mounted here {what}", at.fstype);
-    report.note(Item::about(Code::FileSystemLimit, at.at.bytes(), text));
+    on.noted = true;
+    let text = format!("the {} file system mounted here {what}", on.fstype);
+    report.note(Item::about(Code::FileSystemLimit, on.at.bytes(), text));
 }
 
 /// Reports a modification time that isn't the one asked for.
@@ -967,18 +1003,20 @@ pub(crate) fn times_kept(
     got: &Metadata,
     report: &mut Report,
 ) {
+    // autorewritten
     let (sec, nsec) = (got.mtime(), got.mtime_nsec());
-    if (sec, nsec) == (want.sec, i64::from(want.nsec)) {
+    let want_nsec = i64::from(want.nsec);
+    if (sec, nsec) == (want.sec, want_nsec) {
         return;
     }
     if target.mounts[target.mount_of(path)].fat && sec.abs_diff(want.sec) <= 2 {
         limited(target, path, FAT_LIMIT, report);
-    } else if sec == want.sec && nsec < want.nsec.into() {
+    } else if sec == want.sec && nsec < want_nsec {
         limited(target, path, "doesn't keep whole nanoseconds", report);
     } else {
         let text = format!(
-            "the file system made it {sec}.{nsec:09} instead of {}.{:09}",
-            want.sec, want.nsec
+            "the file system made it {sec}.{nsec:09} instead of {}.{want_nsec:09}",
+            want.sec
         );
         report.incomplete(Item::about(Code::Times, path.bytes(), text));
     }

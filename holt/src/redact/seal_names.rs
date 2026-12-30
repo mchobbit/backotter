@@ -1,4 +1,27 @@
-use super::redactor::Redactor;
+//! The pseudonyms of names, and the forms each name is replaced in: labels,
+//! hostnames, login names, serials, addresses, paths and strings to strip.
+//! (`seal_ids.rs` has those of ids.)  `Sealer::run` calls these for each name
+//! the `Collector` found.
+//!
+//! Each name gets one pseudonym, a word for its kind and a number N that counts
+//! up, and an entry that says so; `Sealer::next` passes over a pseudonym that
+//! the input holds already:
+//! - `name`: hostN, labelN, userN, serialN, addressN, nameN, in the original's
+//!   style (`numbered_like`)
+//! - `path`: a key file's folder and keyfileN.EXT; REDACTEDN for a secret
+//! - `keyed`: hostN, userN or REDACTEDN, only beside a text that says what the
+//!   value is
+//! - `strip`: strippedN
+//!
+//! A label that holds a hostname has none of its own.  A name that identifies
+//! no one is `kept`, with a reason for the summary.
+//!
+//! A form is replaced
+//! - in text, where its `Edge` fits (`sub`; `text_form` is one that `unredact`
+//!   doesn't give back);
+//! - only as the whole value of one of its kind's keys (`whole`);
+//! - in a blob, by a stand-in of its own length (`name_bin`).
+
 use super::scrub::contains_word;
 use super::seal::Sealer;
 use super::shapes::UNABLE;
@@ -7,83 +30,104 @@ use super::{Edge, Entry, Kind, Sub};
 use crate::report::udev_encode;
 
 impl Sealer {
+    /// A label of a filesystem, a partition or an md array.  HOSTS: the
+    /// hostnames that have a pseudonym; a label that holds one is replaced
+    /// through it, where the hostname is replaced as a word.
     pub(super) fn label(&mut self, l: &str, hosts: &[String]) {
-        let low = l.to_ascii_lowercase();
-        let stem = low.trim_end_matches(|c: char| c.is_ascii_digit() || c == '*');
+        // autorewritten
         // md's array name, "host:0": named through its host.
-        let host_part = l
+        let numbered = l
             .rsplit_once(':')
-            .filter(|(_, n)| n.bytes().all(|c| c.is_ascii_digit()))
-            .map(|(h, _)| h);
-        if let Some(h) = host_part {
-            if hosts.iter().any(|x| x == h) && self.word_sub(h) {
+            .filter(|(_, number)| number.bytes().all(|c| c.is_ascii_digit()));
+        if let Some((host, _)) = numbered {
+            if hosts.iter().any(|h| h == host) && self.word_sub(host) {
                 return;
             }
-            if self.generic_host(h) {
+            if self.generic_host(host) {
                 self.kept(Kind::Label, l, "an md array named after a default hostname");
                 return;
             }
         }
-        // md's array name, "host:name" with a name that isn't a number
-        // (Anaconda's localhost.localdomain:pv00): load gives md the two
-        // parts apart (--homehost, --name), so the pseudonym keeps them
-        // apart.  The name after the host is a label like any other.
-        let parts = l
-            .split_once(':')
-            .filter(|_| self.c.md_labels.contains(l))
-            .filter(|(h, n)| {
-                let host_like = h.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    && h.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'));
-                let name_like = !n.is_empty()
-                    && n.bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'));
-                host_like
-                    && name_like
-                    && !n.bytes().all(|c| c.is_ascii_digit())
-                    && !hosts.iter().any(|x| contains_word(n, x))
-            });
-        if let Some((h, n)) = parts {
-            if !self.generic_host(h) {
-                self.name(Kind::Hostname, h, "host");
-            }
-            self.label(n, hosts);
-            let pseudo = |r: &Redactor, k: Kind, o: &str| {
-                r.entries
-                    .iter()
-                    .find(|e| e.kind == k && e.original == o)
-                    .map_or(o.to_string(), |e| e.pseudonym.clone())
-            };
-            let to = format!(
-                "{}:{}",
-                pseudo(&self.r, Kind::Hostname, h),
-                pseudo(&self.r, Kind::Label, n)
-            );
-            self.whole(Kind::Label, l, &to);
+        if let Some((host, name)) = self.md_host_and_name(l, hosts) {
+            self.md_label(l, host, name, hosts);
             return;
         }
+        // Rocky's volume group "rl_HOST": the hostname is replaced in it.
         if hosts
             .iter()
             .any(|h| contains_word(l, h) && self.word_sub(h))
         {
             return;
         }
+        match self.why_label_stays(l) {
+            Some(why) => self.kept(Kind::Label, l, why),
+            None => self.name(Kind::Label, l, "label"),
+        }
+    }
+
+    /// The two parts of L, md's array name "host:name" with a name that isn't
+    /// a number (Anaconda's localhost.localdomain:pv00).  None for any other
+    /// label (a colon outside md is part of the label), and where the name
+    /// holds one of HOSTS, which is replaced in it where it is a word.
+    fn md_host_and_name<'a>(&self, l: &'a str, hosts: &[String]) -> Option<(&'a str, &'a str)> {
+        // autorewritten
+        if !self.c.md_labels.contains(l) {
+            return None;
+        }
+        let (host, name) = l.split_once(':')?;
+        let only = |s: &str, marks: &[u8]| {
+            s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || marks.contains(&c))
+        };
+        let host_like = host.starts_with(|c: char| c.is_ascii_alphabetic()) && only(host, b".-");
+        // An empty name counts as a number here.
+        let number = name.bytes().all(|c| c.is_ascii_digit());
+        let name_like = only(name, b"_.-") && !number;
+        (host_like && name_like && !hosts.iter().any(|h| contains_word(name, h)))
+            .then_some((host, name))
+    }
+
+    /// L, md's "HOST:NAME": load gives md the two parts apart (--homehost,
+    /// --name), so the pseudonym keeps them apart.  The name after the host is
+    /// a label like any other; a part that is kept stands for itself.
+    fn md_label(&mut self, l: &str, host: &str, name: &str, hosts: &[String]) {
+        // autorewritten
+        if !self.generic_host(host) {
+            self.name(Kind::Hostname, host, "host");
+        }
+        self.label(name, hosts);
+        let now = |kind: Kind, part: &str| {
+            let mut entries = self.r.entries.iter();
+            entries
+                .find(|e| e.kind == kind && e.original == part)
+                .map_or_else(|| part.to_string(), |e| e.pseudonym.clone())
+        };
+        let to = format!("{}:{}", now(Kind::Hostname, host), now(Kind::Label, name));
+        self.whole(Kind::Label, l, &to);
+    }
+
+    /// Why the label L is kept: it identifies no one, or is a pool's name.
+    fn why_label_stays(&self, l: &str) -> Option<&'static str> {
+        // autorewritten
+        let low = l.to_ascii_lowercase();
+        // swap0, EFI*: `GENERIC_LABELS` has them without the end.
+        let stem = low.trim_end_matches(|c: char| c.is_ascii_digit() || c == '*');
         if GENERIC_LABELS.contains(&stem)
             || GENERIC_LABELS.contains(&low.as_str())
             || self.c.os_words.contains(stem)
             || release_label(&low)
             || sysupdate_slot_label(&low)
         {
-            self.kept(Kind::Label, l, "a default name");
-            return;
+            Some("a default name")
+        } else if self.c.pool_labels.contains(l) {
+            Some("a ZFS pool's name, part of the layout")
+        } else {
+            None
         }
-        if self.c.pool_labels.contains(l) {
-            self.kept(Kind::Label, l, "a ZFS pool's name, part of the layout");
-            return;
-        }
-        self.name(Kind::Label, l, "label");
     }
+}
 
+impl Sealer {
     /// A name: hostname, label, user or serial.  As a word where it's long
     /// enough to be safe and isn't a word the dump uses for itself; else
     /// only as a whole value and in the places such names go (LABEL=,
@@ -269,7 +313,11 @@ impl Sealer {
                             // node (geli init -B's gpt_NODE.eli), as load's
                             // boot stage names it.
                             if pre == "gpt/" {
-                                self.nodes.push((f.replace('/', "_"), t.replace('/', "_"), orig.to_string()));
+                                self.nodes.push((
+                                    f.replace('/', "_"),
+                                    t.replace('/', "_"),
+                                    orig.to_string(),
+                                ));
                             }
                             self.nodes.push((f, t, orig.to_string()));
                         }

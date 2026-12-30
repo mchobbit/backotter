@@ -2,135 +2,172 @@
 //! (docs/design/gentoo-finish.md GF5 and GF8; the dump's side is
 //! boot/gentoo_bls.rs).
 //!
-//! installkernel's `bls` layout: each kernel's dracut image is remade where
-//! the systemd-boot entry names it, ESP/TOKEN/KVER/initrd, by the same
-//! `DRACUT_ONE_IMAGE` as the compat layout's (not its `_KEEP_MODE`: the
-//! ESP is vfat, whose files have the mount's mode and owner), or its `_TAB`
-//! for a source with a crypttab, as everywhere.  Only the
-//! entries under the token kernel-install names the directory by on the
-//! restored system (its entry token, else /etc/machine-id) are remade;
-//! another system's or a hand-written entry is kept as it was.  A source
-//! with none under it but others there (a reinstalled ESP) is refused, not
-//! given a new directory.
+//! installkernel's `bls` layout: kernel-install puts each kernel and its
+//! dracut image on the ESP, as ESP/TOKEN/KVER/linux and initrd, and a
+//! systemd-boot entry names them.  Each image is remade there, by
+//! `DRACUT_ONE_IMAGE` (or its `_TAB` for a source with a crypttab, as
+//! everywhere); not by its `_KEEP_MODE`, since on the vfat ESP every file has
+//! the mount's mode and owner.  Only the kernels in this machine's own
+//! TOKEN directory are remade, the one kernel-install will use on the
+//! restored system: named by its entry token, else by /etc/machine-id.
+//! Another system's entry, or a hand-written one, stays as it was.  A source
+//! whose entries are all of other directories (a reinstalled ESP) is refused,
+//! not given a new directory.
 //!
-//! installkernel's `uki` layout, only with the dist-kernel's prebuilt
-//! `generic-uki` and nothing made on the machine (D7): the restored
-//! ESP/EFI/Linux/*.efi are kept as they were, checked for their sizes (a
-//! missing or short one fails the step: it is what boots), and systemd-boot
-//! finds them there.  UKIs dracut or ukify make stay refused.  The
-//! package's install also leaves the UKI's initramfs at
-//! /lib/modules/KVER/initrd: it comes back from the backup, and only an
-//! image there that the dump can't tie to a kept generic UKI is refused
+//! installkernel's `uki` layout: only the distribution kernel's prebuilt
+//! `generic-uki`, with nothing made on the machine (D7); UKIs that dracut or
+//! ukify made are refused.  The restored ESP/EFI/Linux/*.efi, where
+//! systemd-boot finds them, are kept as they were, and only their sizes are
+//! checked: they are what boots, so one missing or of another size
+//! fails the step.  The package's install also leaves the UKI's initramfs at
+//! /lib/modules/KVER/initrd.  It comes back from the backup; an image there
+//! that the dump can't tie to a kept generic UKI is refused
 //! (`gentoo_uki_initrd_kept`).
 //!
-//! The boot stage's systemd-boot arm and the NVRAM entry follow, as for any
-//! systemd-boot, except that for these two layouts bootctl install runs in
-//! `BOOTCTL_KEEP_ETC`, which keeps /etc/kernel/entry-token as the source
-//! had it.
+//! The boot stage then installs systemd-boot and makes its NVRAM entry, as
+//! for any source with systemd-boot, except that for these two layouts
+//! `bootctl install` runs in `BOOTCTL_KEEP_ETC`, which keeps
+//! /etc/kernel/entry-token as the source had it.
 
 use super::commands::{Builder, Cmd, DRACUT_ONE_IMAGE, DRACUT_ONE_IMAGE_TAB};
 use crate::boot::split_pf;
 use crate::json::Value;
 
+/// The text at key `k` of the dump's object `v`.
 fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
+    v.get_str(k).map(str::to_string)
 }
 
-/// A path from the ESP's root as the dump has it: absolute, with no empty,
-/// `.` or `..` component.
+/// Whether `p` is a path as the dump has them, from the ESP's root or the
+/// system's: absolute, with no empty, `.` or `..` component.
 fn plain(p: &str) -> bool {
     p.strip_prefix('/')
-        .is_some_and(|r| r.split('/').all(|c| !c.is_empty() && c != "." && c != ".."))
+        .is_some_and(|rest| rest.split('/').all(|c| !matches!(c, "" | "." | "..")))
 }
 
-/// Whether the distribution kernel package `pf` (gentoo-kernel-bin-6.18.70_p1-r1)
-/// is kernel `k`'s: the ebuilds' KV_FULL is the version without its
-/// revision, `_p` as `-p`, then -gentoo-dist (and -bin, or what the owner's
-/// configuration adds).
+/// Whether kernel `k` is the distribution kernel package `pf`'s
+/// (gentoo-kernel-bin-6.18.70_p1-r1).  The ebuilds' KV_FULL is the version
+/// without its revision, `_p` as `-p`, then `-gentoo-dist`, then perhaps
+/// `-bin` or what the owner's configuration adds.
 fn dist_kernel_is(pf: &str, k: &str) -> bool {
-    split_pf(pf).is_some_and(|(_, v)| {
-        let pv = match v.rsplit_once("-r") {
-            Some((pv, r)) if !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()) => pv,
-            _ => v,
-        };
-        k.strip_prefix(&pv.replacen("_p", "-p", 1))
-            .and_then(|r| r.strip_prefix("-gentoo-dist"))
-            .is_some_and(|r| r.is_empty() || r.starts_with(['-', '+']))
-    })
+    let Some((_, version)) = split_pf(pf) else {
+        return false;
+    };
+    let (release, _revision) = version.split_once("-r").unwrap_or((version, ""));
+    k.strip_prefix(&release.replacen("_p", "-p", 1))
+        .and_then(|rest| rest.strip_prefix("-gentoo-dist"))
+        .is_some_and(|added| added.is_empty() || added.starts_with(['-', '+']))
 }
 
-/// Whether the UKI at `path` is kernel `k`'s by its name, as kernel-install
+/// Whether the UKI at `path` is kernel `k`'s, by the name kernel-install
 /// gives it: TOKEN-K.efi, or TOKEN-K+LEFT[-DONE].efi with boot counting
-/// (90-uki-copy.install, systemd-boot).  vfat keeps no case.
+/// (systemd's 90-uki-copy.install and systemd-boot).  In any case of
+/// letters, as vfat compares names.
 fn uki_is_for(path: &str, k: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or_default().to_ascii_lowercase();
-    let k = format!("-{}", k.to_ascii_lowercase());
-    let Some(stem) = name.strip_suffix(".efi") else { return false };
-    let uncounted = stem.rsplit_once('+').filter(|(_, c)| {
-        c.splitn(2, '-').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    });
-    stem.ends_with(&k) || uncounted.is_some_and(|(s, _)| s.ends_with(&k))
+    // autorewritten
+    let name = path
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some(stem) = name.strip_suffix(".efi") else {
+        return false;
+    };
+    let number = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    let uncounted = match stem.rsplit_once('+') {
+        Some((start, tries)) if tries.splitn(2, '-').all(number) => start,
+        _ => stem,
+    };
+    // As it is too: K itself may end in what looks like a counter.
+    let end = format!("-{}", k.to_ascii_lowercase());
+    stem.ends_with(&end) || uncounted.ends_with(&end)
 }
 
-/// The restored UKIs' check: each `PATH SIZE` pair's file there with that
-/// many bytes (ls, so no image is read).  Run outside the chroot, on the
-/// target's paths; a mismatch fails it, after naming every one.
-pub(crate) const UKI_SIZES: &str = "r=0; while [ $# -ge 2 ]; do \
-n=$(set -- $(ls -ln \"$1\" 2>/dev/null); echo \"${5:-}\"); \
-[ \"$n\" = \"$2\" ] || { echo \"gentoo: $1 is ${n:-missing}, the dump's UKI had $2 bytes\" >&2; r=1; }; \
-shift 2; done; exit \"$r\"";
+/// `sh -c UKI_SIZES sh [PATH SIZE]...`: checks that each restored UKI is
+/// there with as many bytes as the dump's.  Names every one that isn't, then
+/// fails.  Only `ls` looks at them, so no image is read.  Runs outside the
+/// chroot, on the target's paths.
+pub(crate) const UKI_SIZES: &str = concat!(
+    "r=0; while [ $# -ge 2 ]; do ",
+    // ls -l's fifth word is the size; without the file there is none.
+    r#"n=$(set -- $(ls -ln "$1" 2>/dev/null); echo "${5:-}"); "#,
+    r#"[ "$n" = "$2" ] || "#,
+    r#"{ echo "gentoo: $1 is ${n:-missing}, the dump's UKI had $2 bytes" >&2; r=1; }; "#,
+    r#"shift 2; done; exit "$r""#,
+);
 
-/// `bootctl install --no-variables` in the target (`sh -c BOOTCTL_KEEP_ETC
-/// sh TARGET`), with /etc/kernel/entry-token as the source had it.
-/// bootctl (systemd's bootctl-install.c, install_entry_token) writes the
-/// entry token there whenever it isn't the machine ID or the entry
-/// directory is made: with installkernel's bls layout (BLS type #1) the
-/// automatic --make-entry-directory is on whenever /etc/machine-id isn't on
-/// a tmpfs, so a source without the file would gain one; and a token read
-/// from the file (or /usr/lib/kernel's) is written again, atomically, as a
-/// new inode.  So: the source's file is kept by a hard link and renamed
-/// back (its inode, mode, owner, times and xattrs), one the source lacked
-/// is removed, /etc/kernel made by bootctl removed, and the mtime of the
-/// directory touched (/etc/kernel, else /etc) put back.  bootctl's status
-/// is the step's.
+/// `sh -c BOOTCTL_KEEP_ETC sh TARGET`: `bootctl install --no-variables` in
+/// TARGET, with /etc/kernel/entry-token left as the source had it.  Its
+/// status is bootctl's, or 1 when the token or the mtime can't be kept
+/// (bootctl isn't run then) or the token can't be put back.
 ///
-/// That directory's mtime is kept in it, as `.bko-entry-token.ref` (made in
-/// /tmp, then renamed in, after the link), and taken out again last: a step
-/// stopped while bootctl runs (no trap here) or a power cut leaves the link
-/// and the .ref (audit mut-8).  With a .ref there (/etc/kernel's first,
-/// /etc's) a run again is a rerun: the first run's link (or none, for a
-/// source without the file) and mtime are the source's, and nothing is
-/// kept again.
-pub(crate) const BOOTCTL_KEEP_ETC: &str = "t=$1; d=$t/etc/kernel; f=$d/entry-token; k=$d/.bko-entry-token; n=.bko-entry-token.ref; \
-if [ -e \"$d/$n\" ]; then p=$d; elif [ -e \"$t/etc/$n\" ]; then p=$t/etc; else \
-p=$d; [ -d \"$d\" ] || p=$t/etc; ref=$(mktemp) || exit 1; touch -r \"$p\" \"$ref\" || { rm -f \"$ref\"; exit 1; }; \
-rm -f \"$k\"; if [ -e \"$f\" ] || [ -L \"$f\" ]; then ln \"$f\" \"$k\" || { rm -f \"$ref\"; exit 1; }; fi; \
-mv -f \"$ref\" \"$p/$n\" || { rm -f \"$ref\"; exit 1; }; fi; \
-had=0; [ ! -e \"$k\" ] && [ ! -L \"$k\" ] || had=1; \
-chroot \"$t\" bootctl install --no-variables; r=$?; \
-if [ \"$had\" = 1 ]; then if [ \"$f\" -ef \"$k\" ]; then rm -f \"$k\"; else mv -f \"$k\" \"$f\" || r=1; fi; \
-else rm -f \"$f\"; [ \"$p\" = \"$d\" ] || rmdir \"$d\" 2>/dev/null; fi; \
-ref=$(mktemp) && mv -f \"$p/$n\" \"$ref\" && touch -r \"$ref\" \"$p\"; rm -f \"$ref\"; exit \"$r\"";
+/// bootctl writes the entry token to that file (systemd's bootctl-install.c,
+/// install_entry_token) whenever the token isn't the machine ID or the entry
+/// directory is made.  With installkernel's bls layout (BLS type #1) the
+/// automatic --make-entry-directory is on unless /etc/machine-id is on a
+/// tmpfs, so a source without the file would gain one.  A token that bootctl
+/// read from the file, or from /usr/lib/kernel's, is written again,
+/// atomically, as a new inode.
+///
+/// So the source's file is kept by a hard link and renamed back: its inode,
+/// mode, owner, times and xattrs stay.  A file the source lacked is removed,
+/// and so is an /etc/kernel that bootctl made.  The directory that changes
+/// (/etc/kernel, or /etc without one) gets its mtime back.
+///
+/// A step stopped while bootctl runs (there is no trap) or by a power cut
+/// can be run again (audit mut-8).  The directory's mtime is kept in the
+/// directory itself, by the file `.bko-entry-token.ref`, which is put there
+/// after the link and taken away last.  So where a .ref is found, the link
+/// beside /etc/kernel/entry-token (or its absence, for a source without the
+/// file) and the .ref's mtime are the source's, kept by the first run, and
+/// nothing is kept anew.  One case isn't covered: the source's file is back
+/// and the link gone, but the .ref is still there, by a stop just then or
+/// because the second `mktemp` or the `mv` after it failed.  A run again finds
+/// no link then, takes the file for bootctl's and removes it.
+pub(crate) const BOOTCTL_KEEP_ETC: &str = concat!(
+    // f: the token; k: the link that keeps the source's; p: the directory
+    // whose mtime is kept, in p/n.
+    "t=$1; d=$t/etc/kernel; f=$d/entry-token; ",
+    "k=$d/.bko-entry-token; n=.bko-entry-token.ref; ",
+    // Where an earlier run left its .ref, that directory is p.
+    r#"if [ -e "$d/$n" ]; then p=$d; elif [ -e "$t/etc/$n" ]; then p=$t/etc; else "#,
+    // The first run: keep the mtime, then the file, then put the .ref there.
+    // It is made in /tmp: a new file in p would move the mtime to keep.
+    r#"p=$d; [ -d "$d" ] || p=$t/etc; "#,
+    r#"ref=$(mktemp) || exit 1; touch -r "$p" "$ref" || { rm -f "$ref"; exit 1; }; "#,
+    r#"rm -f "$k"; if [ -e "$f" ] || [ -L "$f" ]; then ln "$f" "$k" || { rm -f "$ref"; exit 1; }; fi; "#,
+    r#"mv -f "$ref" "$p/$n" || { rm -f "$ref"; exit 1; }; fi; "#,
+    r#"had=0; [ ! -e "$k" ] && [ ! -L "$k" ] || had=1; "#,
+    r#"chroot "$t" bootctl install --no-variables; r=$?; "#,
+    // If bootctl wrote nothing, both names are one file, and rename(2) would
+    // keep both: only the link goes.
+    r#"if [ "$had" = 1 ]; then "#,
+    r#"if [ "$f" -ef "$k" ]; then rm -f "$k"; else mv -f "$k" "$f" || r=1; fi; "#,
+    r#"else rm -f "$f"; [ "$p" = "$d" ] || rmdir "$d" 2>/dev/null; fi; "#,
+    // The .ref leaves the directory before the mtime is put back.
+    r#"ref=$(mktemp) && mv -f "$p/$n" "$ref" && touch -r "$ref" "$p"; rm -f "$ref"; exit "$r""#,
+);
 
 impl Builder<'_> {
     /// The boot stage's systemd-boot install for Gentoo's bls and uki
-    /// layouts (`BOOTCTL_KEEP_ETC`): None for any other system, whose
-    /// plain `bootctl install --no-variables` stays as it is.
+    /// layouts, `BOOTCTL_KEEP_ETC` on the target `t`.  None for any other
+    /// source, which gets the plain `bootctl install --no-variables`.
     pub(super) fn gentoo_bootctl(&self, t: &str) -> Option<Cmd> {
-        if self.layout.str_at(&["os", "id"]) != Some("gentoo")
-            || !matches!(
-                self.layout.str_at(&["boot", "initramfs", "installkernel", "layout"]),
-                Some("bls" | "uki")
+        // autorewritten
+        let gentoo = self.layout.str_at(&["os", "id"]) == Some("gentoo");
+        let layout = self
+            .layout
+            .str_at(&["boot", "initramfs", "installkernel", "layout"]);
+        (gentoo && matches!(layout, Some("bls" | "uki"))).then(|| {
+            Cmd::script(BOOTCTL_KEEP_ETC, &[t]).why(
+                "bootctl install, with /etc/kernel/entry-token as the source had it (bootctl \
+                 writes the entry token there)",
             )
-        {
-            return None;
-        }
-        Some(
-            Cmd::script(BOOTCTL_KEEP_ETC, &[t])
-                .why("bootctl install, with /etc/kernel/entry-token as the source had it (bootctl writes the entry token there)"),
-        )
+        })
     }
+}
 
+impl Builder<'_> {
     /// installkernel's `bls` or `uki` layout (`layout`), with the dump's
     /// generator (boot.initramfs.generator).
     pub(super) fn gentoo_sd_layouts(&mut self, t: &str, layout: &str) -> Vec<Cmd> {
@@ -249,7 +286,9 @@ impl Builder<'_> {
         }
         out
     }
+}
 
+impl Builder<'_> {
     /// The UKIs in the mounted ESPs' EFI/Linux, as the dump lists them:
     /// each path in the restored system and size.  Err is the refusal of an
     /// ESP whose mount point isn't a plain path.

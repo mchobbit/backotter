@@ -7949,6 +7949,59 @@ fn esp_copies_are_mounted_on_the_stick_and_backed_up_d9() {
     assert!(off(&b) < off(&dir) && off(&cc) < off(&dir));
 }
 
+/// An ESP copy on a disk whose kernel name has a `/`, which the dump can't
+/// take: each open writes it again, so its refusal names the ESP, and the way
+/// out it names, an open without that disk, works.
+#[test]
+fn an_esp_on_a_disk_with_a_slash_in_its_name_is_named() {
+    const AOE: &str = "/dev/etherd/e0.0";
+    let root = [
+        ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat umask=0077 0 1\n"),
+        ("boot/efi/.k", ""),
+        ("run/.k", ""),
+    ];
+    let f = esp_machine(&root, true, "");
+    let (argv, out) = lsblk_s(&format!("{AOE}p1"), AOE);
+    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+    let named = |disks: &[&str]| {
+        let text = f.exact.borrow()[&lsblk_key(disks)].stdout.replace("/dev/vdc1", &format!("{AOE}p1"));
+        text.replace("/dev/vdc", AOE)
+    };
+    let (all, mine) = (named(&[]), named(&["/dev/vda", "/dev/vdb", "/dev/vdc"]));
+    let mut two = crate::json::parse(&mine).unwrap();
+    two.get_mut("blockdevices").unwrap().as_array_mut().unwrap().pop();
+    let f = f
+        .exact(&lsblk_key(&[]), Out::text(&all))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb", AOE]), Out::text(&mine))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&two.pretty()))
+        .content(&format!("{AOE}p1"), &[("EFI/ubuntu/grubx64.efi", "")])
+        .text(&argv, &out);
+    let dumped = || {
+        let state = f.files.borrow()[STATE].clone();
+        let esp = super::slashed_esp(&state);
+        super::state_in(&state).map(|_| ()).map_err(|why| super::source_untold(&why, esp.as_deref()))
+    };
+    for _ in 0..2 {
+        let (c, v) = open(&f, &opts(&["vda", "vdb", AOE], &[]));
+        ok_or_show(c, &v, &f);
+        let refusal = dumped().unwrap_err();
+        assert!(refusal.contains("/dev/etherd/e0.0p1 is an ESP that"), "{refusal}");
+        assert!(refusal.contains("`bko-holt source open` without that disk"), "{refusal}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+    }
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(dumped(), Ok(()));
+    assert_eq!(super::close(&f, STATE).0, 0);
+
+    // Another entry that can't be taken: the usual way out.
+    for dev in ["../sda", "a//b", "a/b c", "sda 1", "/dev/sda1"] {
+        let state = format!(r#"{{"tree_esps": [{{"dev": "{dev}"}}]}}"#);
+        assert_eq!(super::slashed_esp(&state), None, "{dev}");
+    }
+    assert!(super::source_untold("x", None).contains("then `bko-holt source open` and the dump again"));
+}
+
 /// A root with no /run directory (the snapshot would get one it never
 /// had), or whose own /run holds a bko-esp (the backup's would mix with
 /// it), leaves the copies to coverage: refused, or listed.

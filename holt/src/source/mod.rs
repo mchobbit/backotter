@@ -107,8 +107,8 @@ file keeps it for another close), 2 bad arguments or not root.
 ///
 /// # Errors
 ///
-/// Why the state file that is there can't be taken, where `/` isn't init's
-/// root: whether the dump runs in a source can't be told.
+/// The state file that is there can't be taken, where `/` isn't init's root:
+/// whether the dump runs in a source can't be told (`source_untold`).
 pub fn chrooted_source() -> Result<Option<crate::sys::SourceChroot>, String> {
     // autorewritten
     use std::io::ErrorKind::{NotADirectory, NotFound};
@@ -121,9 +121,11 @@ pub fn chrooted_source() -> Result<Option<crate::sys::SourceChroot>, String> {
         return Ok(None);
     };
     let text = std::fs::read_to_string(STATE).map_err(|e| e.to_string());
+    let esp = text.as_ref().ok().and_then(|text| slashed_esp(text));
     source_of(text, me, id("/proc/1/root"), |altroot| {
         id(&format!("/proc/1/root{altroot}"))
     })
+    .map_err(|why| source_untold(&why, esp.as_deref()))
 }
 
 /// `chrooted_source` from the state file's TEXT, or why it can't be read, and
@@ -155,11 +157,36 @@ fn source_of(
 /// entries and ZFS mount points for the machine's, and leave out what is
 /// mounted beside the tree (`crate::sys::SourceChroot`).  A close may do with
 /// less of the file than the dump; where it can't, only a restart is left, as
-/// an open refuses what is open already.
-pub fn source_untold(why: &str) -> String {
+/// an open refuses what is open already.  With `slashed_esp`'s ESP every open
+/// writes the same again: only one without its disk helps.
+fn source_untold(why: &str, esp: Option<&str>) -> String {
+    let what = format!(
+        "what source open opened can't be told ({STATE}: {why}), and a restore of a backup made now could go wrong"
+    );
+    if let Some(esp) = esp {
+        return format!(
+            "{what}: /dev/{esp} is an ESP that the installed system doesn't mount, on a disk with a `/` in its name, and bko-holt can't back up such a disk: run `bko-holt source close`, then `bko-holt source open` without that disk and the dump with --only-disk for each of the others, and copy the files of /dev/{esp} yourself, as they aren't in the backup; if the installed system has more than that ESP on the disk, bko-holt can't back it up whole"
+        );
+    }
     format!(
-        "what source open opened can't be told ({STATE}: {why}), and a restore of a backup made now could go wrong: run `bko-holt source close`, then `bko-holt source open` and the dump again; if the close is refused too, restart the rescue system (that closes everything; the disks are only open for reading) and begin again"
+        "{what}: run `bko-holt source close`, then `bko-holt source open` and the dump again; if the close is refused too, restart the rescue system (that closes everything; the disks are only open for reading) and begin again"
     )
+}
+
+/// The first ESP in the state file TEXT on a disk whose kernel name has a `/`
+/// (`etherd/e0.0`), as `state::tree_esps_of` leaves out.
+fn slashed_esp(text: &str) -> Option<String> {
+    let plain = |part: &str| {
+        let ok = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        !matches!(part, "" | "." | "..") && part.bytes().all(ok)
+    };
+    let state = crate::json::parse(text).ok()?;
+    let mut devs = state
+        .get_arr("tree_esps")?
+        .iter()
+        .filter_map(|esp| esp.get_str("dev"));
+    devs.find(|dev| dev.contains('/') && dev.split('/').all(plain))
+        .map(str::to_string)
 }
 
 /// What the installed system mounts over its own root (`state::View`: deepin
@@ -994,16 +1021,22 @@ mod source_mod_tests {
         // Half of it; then a folder and a link to nothing in its place.
         std::fs::write(STATE, &state[..40]).unwrap();
         let why = chrooted_source().unwrap_err();
-        assert!(why.starts_with("it isn't JSON"), "{why}");
-        assert_eq!(refused(), source_untold(&why));
+        assert!(why.contains("source.json: it isn't JSON"), "{why}");
+        assert_eq!(refused(), why);
         assert!(enter_source_view().is_err());
+        let esp = r#""tree_esps": [{"dev": "etherd/e0.0p1", "path": "/run/bko-esp/x"}], "steps""#;
+        std::fs::write(STATE, state.replace("\"steps\"", esp)).unwrap();
+        assert!(refused().contains("without that disk"));
         std::fs::remove_file(STATE).unwrap();
         std::fs::create_dir(STATE).unwrap();
-        assert_eq!(refused(), source_untold("Is a directory (os error 21)"));
+        assert_eq!(
+            refused(),
+            source_untold("Is a directory (os error 21)", None)
+        );
         std::fs::remove_dir(STATE).unwrap();
         std::os::unix::fs::symlink("nothing", STATE).unwrap();
         let why = "No such file or directory (os error 2)";
-        assert_eq!(refused(), source_untold(why));
+        assert_eq!(refused(), source_untold(why, None));
     }
 
     /// On real files: a lock that can't be opened while an open holds it, or

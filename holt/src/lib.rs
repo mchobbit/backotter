@@ -363,8 +363,7 @@ pub fn dump_layout_warned(
             let source = source::chrooted_source();
             // (A dump not run as root says that it reads little.)
             if let (Err(why), 0) = (&source, sys::euid()) {
-                let refusal = source::source_untold(why);
-                return Err(DumpError::new(3, refusal, false, false));
+                return Err(DumpError::new(3, why.clone(), false, false));
             }
             let source = source.unwrap_or_default();
             if source.is_some() {

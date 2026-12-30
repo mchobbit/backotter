@@ -950,8 +950,12 @@ impl Builder<'_> {
     /// The source's mounts but those of a disk left out: they cover nothing
     /// here, as the restore puts their files where they would be seen.
     pub(crate) fn mounts_here(&self) -> Vec<Value> {
-        let here = |m: &&Value| s(m, "device").is_none_or(|d| self.names.src_of_path(&d).is_some());
-        self.layout.arr(&["storage", "mounts"]).iter().filter(here).cloned().collect()
+        self.layout.arr(&["storage", "mounts"]).iter().filter(|m| self.is_here(m)).cloned().collect()
+    }
+
+    /// Whether M, one of the source's mounts, isn't of a disk left out.
+    pub(crate) fn is_here(&self, m: &Value) -> bool {
+        s(m, "device").is_none_or(|d| self.names.src_of_path(&d).is_some())
     }
 
     /// `Mounted`, worked out once: each dataset asks, and a server has

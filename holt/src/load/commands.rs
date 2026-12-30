@@ -12526,6 +12526,9 @@ impl Builder<'_> {
                 self.skipped_line_problems(fstab, e, &file, &ty);
                 continue;
             }
+            // FreeBSD: mounted where the source had it, below a link's
+            // target (fstab_real_mount_point); so what hid it, hid it there.
+            let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
             if self.was_hidden(&s(e, "spec").unwrap_or_default(), &file) {
                 // (Said: `hidden_disks_note`, `bsd_unmounted_note`; and what becomes of
                 // the line, where another disk's is mounted at its place.)
@@ -12535,9 +12538,6 @@ impl Builder<'_> {
                 }
                 continue;
             }
-            // FreeBSD: mounted where the source had it, below a link's
-            // target (fstab_real_mount_point).
-            let file = self.fstab_real_mount_point(e, &file).unwrap_or(file);
             // A spec the dump couldn't resolve (a dump before OG4 H-2's fix
             // took PARTLABEL=data,\040"x" as `data, "x`), for a mount point
             // the source had a device mounted on when it was dumped: that

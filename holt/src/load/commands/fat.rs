@@ -9,13 +9,13 @@ use crate::load::{RUN_DIR, shell_quote};
 
 /// mkfs.fat with the source's geometry.  It rounds the FAT up to whole
 /// clusters and the sectors down to whole tracks by itself, so a FAT the
-/// source's mkfs (dosfstools 3.0.28's, PCLinuxOS's) didn't align, its size no
+/// source's mkfs (dosfstools 3.0.28's, `PCLinuxOS`'s) didn't align, its size no
 /// multiple of a cluster, takes `-a` (`fat_unaligned`): the same FAT,
 /// sectors and clusters, and no rounding to whole tracks.
 /// Its `-g` is the source's geometry where the dump has it, on every
 /// target (`fat_geometry`): the source's sector count and boot sector.  In
 /// an older dump, a FAT whose sector count isn't whole 63-sector tracks
-/// takes one, or it comes out short; one that is takes it on an NVMe
+/// takes one, or it comes out short; one that is takes it on an `NVMe`
 /// target, or it fills its partition (F5).
 /// A FAT on a whole disk is told its size (`fat_disk_kib`), as the source's
 /// FAT's own: the disk here is the source's size (`mkfs_fat_on` for another).
@@ -28,52 +28,39 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
 /// disk of DISK bytes (None: the FAT's own size); an error where mkfs.fat
 /// can't make a FAT of the source's sector count there (`fat_disk_kib`).
 pub fn mkfs_fat_on(dev: &str, c: &Value, disk: Option<u64>) -> Result<Vec<String>, String> {
-    let mut a = vec!["mkfs.fat".to_string()];
-    // On a whole disk.
-    if c.get("mbr").is_some() {
-        a.push("-I".into());
-    }
+    // autorewritten
+    let on_a_disk = c.get("mbr").is_some();
     let unaligned = fat_unaligned(c);
-    if unaligned {
-        a.push("-a".into());
-    }
-    if let Some(b) = num(c, "fat_bits") {
-        a.extend(["-F".into(), b.to_string()]);
-    }
-    if let Some(u) = s(c, "uuid") {
-        a.extend(["-i".into(), u.replace('-', "")]);
-    }
-    if let Some(l) = s(c, "label") {
-        a.extend(["-n".into(), l]);
-    }
-    for (k, f) in [
-        ("bytes_per_sector", "-S"),
-        ("sectors_per_cluster", "-s"),
-        ("fats", "-f"),
-        ("reserved_sectors", "-R"),
-        ("root_entries", "-r"),
-        ("hidden_sectors", "-h"),
-    ] {
-        if let Some(n) = num(c, k).filter(|&n| n > 0 || k == "hidden_sectors") {
-            a.extend([f.into(), n.to_string()]);
-        }
-    }
     let geometry = fat_geometry(c, dev, unaligned);
-    if let Some((heads, spt)) = geometry {
-        a.extend(["-g".into(), format!("{heads}/{spt}")]);
-    }
-    if let Some(m) = num(c, "media") {
-        a.extend(["-M".into(), format!("0x{m:02x}")]);
-    }
-    if let Some(b) = fat_backup_boot(c) {
-        a.extend(["-b".into(), b.to_string()]);
+    let number = |k: &str| num(c, k).map(|n| n.to_string());
+    let not_zero = |k: &str| num(c, k).filter(|&n| n > 0).map(|n| n.to_string());
+    let options = [
+        ("-F", number("fat_bits")),
+        ("-i", s(c, "uuid").map(|u| u.replace('-', ""))),
+        ("-n", s(c, "label")),
+        ("-S", not_zero("bytes_per_sector")),
+        ("-s", not_zero("sectors_per_cluster")),
+        ("-f", not_zero("fats")),
+        ("-R", not_zero("reserved_sectors")),
+        ("-r", not_zero("root_entries")),
+        ("-h", number("hidden_sectors")),
+        ("-g", geometry.map(|(heads, spt)| format!("{heads}/{spt}"))),
+        ("-M", num(c, "media").map(|m| format!("0x{m:02x}"))),
+        ("-b", fat_backup_boot(c).map(|b| b.to_string())),
+    ];
+    let mut a = vec!["mkfs.fat".to_string()];
+    a.extend(on_a_disk.then(|| "-I".into()));
+    a.extend(unaligned.then(|| "-a".into()));
+    for (flag, value) in options {
+        if let Some(value) = value {
+            a.extend([flag.to_string(), value]);
+        }
     }
     a.push(dev.to_string());
     // A partition has the source's size.  A disk may be bigger: the FAT, of
     // the source's clusters, may not fill it.
-    if let Some(kib) = fat_disk_kib(c, disk, unaligned, geometry.map(|g| g.1))? {
-        a.push(kib.to_string());
-    }
+    let kib = fat_disk_kib(c, disk, unaligned, geometry.map(|(_, spt)| spt))?;
+    a.extend(kib.map(|n| n.to_string()));
     Ok(a)
 }
 
@@ -112,39 +99,37 @@ fn fat_disk_kib(
     unaligned: bool,
     spt: Option<u64>,
 ) -> Result<Option<u64>, String> {
-    if c.get("mbr").is_none() {
-        return Ok(None);
-    }
-    let (Some(n), Some(b)) = (
-        num(c, "total_sectors"),
-        num(c, "bytes_per_sector").filter(|&b| b > 0),
-    ) else {
+    // autorewritten
+    let sector = num(c, "bytes_per_sector").filter(|&b| b > 0);
+    let (Some(_), Some(sectors), Some(sector)) = (c.get("mbr"), num(c, "total_sectors"), sector)
+    else {
         return Ok(None);
     };
-    let fat = n.saturating_mul(b);
+    let fat = sectors.saturating_mul(sector);
     let disk = disk.unwrap_or(fat);
     if disk < fat {
         return Err(format!(
-            "its FAT has {n} sectors of {b} bytes, more than the {disk} bytes of the disk here"
+            "its FAT has {sectors} sectors of {sector} bytes, more than the {disk} bytes of the disk here"
         ));
     }
-    let odd = (disk % 1024) / b;
-    let bytes = n.saturating_sub(odd).saturating_mul(b);
-    if n >= odd && bytes % 1024 == 0 {
-        return Ok(Some(bytes / 1024));
+    // Those past the disk's last whole KiB.
+    let orphaned = (disk % 1024) / sector;
+    let told = sectors.saturating_sub(orphaned).saturating_mul(sector);
+    if sectors >= orphaned && told % 1024 == 0 {
+        return Ok(Some(told / 1024));
     }
-    if !unaligned && spt.is_some_and(|s| s > 1 && n % s == 0) {
-        return Ok(Some(bytes.div_ceil(1024)));
+    if !unaligned && spt.is_some_and(|spt| spt > 1 && sectors % spt == 0) {
+        return Ok(Some(told.div_ceil(1024)));
     }
-    let parity = |x: u64| if x % 2 == 1 { "an odd" } else { "an even" };
+    let parity = |n: u64| if n % 2 == 1 { "an odd" } else { "an even" };
     Err(format!(
-        "its FAT has {n} sectors, {} number, with no whole tracks to round to, and the disk here has {}, {} number: mkfs.fat 4.2 sizes a FAT in KiB and adds a disk's odd sector itself, so there it makes {} or {} sectors, not {n}; restore it to a disk with {} number of sectors",
-        parity(n),
-        disk / b,
-        parity(disk / b),
-        n.saturating_sub(1),
-        n.saturating_add(1),
-        parity(n)
+        "its FAT has {sectors} sectors, {} number, with no whole tracks to round to, and the disk here has {}, {} number: mkfs.fat 4.2 sizes a FAT in KiB and adds a disk's odd sector itself, so there it makes {} or {} sectors, not {sectors}; restore it to a disk with {} number of sectors",
+        parity(sectors),
+        disk / sector,
+        parity(disk / sector),
+        sectors.saturating_sub(1),
+        sectors.saturating_add(1),
+        parity(sectors)
     ))
 }
 
@@ -166,8 +151,8 @@ fn fat_unaligned(c: &Value) -> bool {
 /// The source's own, from its boot sector (`heads` and `sectors_per_track`,
 /// dumps since the review of F5, 2026-12-16), on every target: the FAT
 /// then has the source's sector count and the source's BPB, whatever the
-/// target reports (an NVMe namespace's 64/32, an eMMC's or a virtio disk's
-/// own).  With `-a` it always is, as nothing is rounded (PCLinuxOS's ESP,
+/// target reports (an `NVMe` namespace's 64/32, an eMMC's or a virtio disk's
+/// own).  With `-a` it always is, as nothing is rounded (`PCLinuxOS`'s ESP,
 /// 16/63 and 585728 sectors, no whole tracks: 2026-12-17).  Without, as
 /// long as its count is whole tracks of it, as an aligned mkfs.fat makes
 /// it; one that isn't (made by another tool) keeps its count: the source's
@@ -176,7 +161,7 @@ fn fat_unaligned(c: &Value) -> bool {
 /// Without them (an older dump), as before: QEMU's disks and the BIOS
 /// translation have 63 sectors to a track.  A source FAT of whole 63-sector
 /// tracks keeps its size there
-/// and is told nothing, as before, its geometry the target's; on an NVMe
+/// and is told nothing, as before, its geometry the target's; on an `NVMe`
 /// target (`reports_64_32`), which reports 32 sectors to a track, it is
 /// told 63 (F5, the user's decision of 2026-12-16): left to the device's
 /// 64/32, mkfs.fat made it whole 32-sector tracks, which in a partition of
@@ -187,10 +172,11 @@ fn fat_unaligned(c: &Value) -> bool {
 /// its source most likely had: mkfs.fat's own for a disk without one, where
 /// that divides it (`mkfs_fat_default_geometry`: an image file's, as Tiny
 /// Hat's 16 MiB ESP of 32768 sectors has, 2/32, which a 63-sector disk made
-/// 32760); else Linux's 64/32 for a disk that reports none (NVMe's, a
+/// 32760); else Linux's 64/32 for a disk that reports none (`NVMe`'s, a
 /// virtio disk's without one), where 32 divides it; else the largest
 /// sectors per track up to 63 that do.
 fn fat_geometry(c: &Value, dev: &str, unaligned: bool) -> Option<(u64, u64)> {
+    // autoreviewed: original kept
     let total = num(c, "total_sectors").filter(|&t| t > 0)?;
     // mkfs.fat takes 1 to 65535 of each, as the boot sector holds them.
     let word = |k: &str| num(c, k).filter(|n| (1..=65535).contains(n));
@@ -219,7 +205,7 @@ fn fat_geometry(c: &Value, dev: &str, unaligned: bool) -> Option<(u64, u64)> {
 }
 
 /// Whether DEV is on a disk Linux gives 64 heads and 32 sectors to a track
-/// whatever its size: an NVMe namespace (the nvme driver's `getgeo`).
+/// whatever its size: an `NVMe` namespace (the nvme driver's `getgeo`).
 fn reports_64_32(dev: &str) -> bool {
     dev.strip_prefix("/dev/nvme")
         .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()))
@@ -230,6 +216,7 @@ fn reports_64_32(dev: &str) -> bool {
 /// Specification's table up to 256 MiB, then LBA-Assist Translation's, as
 /// it writes them (seen on Chopin 2026-12-07).
 fn mkfs_fat_default_geometry(bytes: u64) -> (u64, u64) {
+    // autoreviewed: original kept
     const MIB: u64 = 1 << 20;
     [
         (2, 2, 16),
@@ -267,6 +254,8 @@ pub(crate) fn fat_time_option(
     source: Option<&str>,
     sys_tz_minuteswest: Option<i64>,
 ) -> Option<String> {
+    // autorewritten
+    const DAY: i64 = 24 * 60;
     let named = |o: &str| {
         o.split(',')
             .find(|x| x.starts_with("tz=") || x.starts_with("time_offset="))
@@ -279,15 +268,11 @@ pub(crate) fn fat_time_option(
         return Some(o);
     }
     // vfat refuses a time_offset beyond a day.
-    sys_tz_minuteswest
-        .filter(|m| (-24 * 60..=24 * 60).contains(m))
-        .map(|m| {
-            if m == 0 {
-                "tz=UTC".to_string()
-            } else {
-                format!("time_offset={}", -m)
-            }
-        })
+    match sys_tz_minuteswest? {
+        0 => Some("tz=UTC".to_string()),
+        west if (-DAY..=DAY).contains(&west) => Some(format!("time_offset={}", -west)),
+        _ => None,
+    }
 }
 
 impl Builder<'_> {
@@ -296,48 +281,27 @@ impl Builder<'_> {
     /// when the source had a vfat/msdos filesystem mounted there) with
     /// `fat_time_option`'s option added, and the plan saying why.
     pub(crate) fn fat_time(&self, at: &str, c: &mut Cmd) {
-        if self.fam.is_some()
-            || c.argv.len() != 7
-            || c.argv[0] != "mount"
-            || c.argv[1] != "-t"
-            || c.argv[3] != "-o"
-            || !matches!(c.argv[2].as_str(), "vfat" | "msdos" | "auto")
-        {
-            return;
-        }
-        // KDE Linux's ESP is @system/boot in the tree, /boot on the source.
-        let src_at = self.kdelinux_source_at(at);
-        let src_at = src_at.as_deref().unwrap_or(at);
-        let source: Option<String> = self
-            .layout
-            .arr(&["storage", "mounts"])
-            .iter()
-            .find(|m| {
-                s(m, "target").as_deref() == Some(src_at)
-                    && s(m, "fstype").is_some_and(|t| matches!(t.as_str(), "vfat" | "msdos"))
-            })
-            .map(|m| {
-                format!(
-                    "{},{}",
-                    s(m, "options").unwrap_or_default(),
-                    s(m, "super_options").unwrap_or_default()
-                )
-            });
-        if c.argv[2] == "auto" && source.is_none() {
-            return;
-        }
-        let tz = self
-            .layout
-            .v
-            .at(&["storage", "sys_tz_minuteswest"])
-            .and_then(Value::as_i64);
-        let Some(add) = fat_time_option(&c.argv[4], source.as_deref(), tz) else {
+        // autorewritten
+        let [mount, t, ty, o, opts, _dev, _dir] = c.argv.as_mut_slice() else {
             return;
         };
-        let why = if source
-            .as_deref()
-            .is_some_and(|o| o.split(',').any(|x| x == add))
+        if self.fam.is_some()
+            || (mount.as_str(), t.as_str(), o.as_str()) != ("mount", "-t", "-o")
+            || !matches!(ty.as_str(), "vfat" | "msdos" | "auto")
         {
+            return;
+        }
+        let source = self.fat_source_options(at);
+        if ty == "auto" && source.is_none() {
+            return;
+        }
+        let tz = self.layout.v.at(&["storage", "sys_tz_minuteswest"]);
+        let tz = tz.and_then(Value::as_i64);
+        let Some(add) = fat_time_option(opts, source.as_deref(), tz) else {
+            return;
+        };
+        let as_source = source.is_some_and(|o| o.split(',').any(|x| x == add));
+        let why = if as_source {
             format!(
                 "{add}: as the source's {at} was mounted, so FAT's local-time stamps are written as its were"
             )
@@ -351,15 +315,32 @@ impl Builder<'_> {
                 tz.unwrap_or(0)
             )
         };
-        c.argv[4] = if c.argv[4] == "defaults" {
-            add
+        if opts == "defaults" {
+            *opts = add;
         } else {
-            format!("{},{add}", c.argv[4])
-        };
+            *opts = format!("{opts},{add}");
+        }
         c.why = Some(match c.why.take() {
             Some(w) => format!("{w}; {why}"),
             None => why,
         });
+    }
+
+    /// The options of the vfat/msdos filesystem that the source had mounted
+    /// at AT.
+    fn fat_source_options(&self, at: &str) -> Option<String> {
+        // autorewritten
+        // KDE Linux's ESP is @system/boot in the tree, /boot on the source.
+        let elsewhere = self.kdelinux_source_at(at);
+        let at = elsewhere.as_deref().unwrap_or(at);
+        let m = self.layout.arr(&["storage", "mounts"]).iter().find(|m| {
+            m.get_str("target") == Some(at) && matches!(m.get_str("fstype"), Some("vfat" | "msdos"))
+        })?;
+        Some(format!(
+            "{},{}",
+            m.get_str("options").unwrap_or_default(),
+            m.get_str("super_options").unwrap_or_default()
+        ))
     }
 
     /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at
@@ -370,11 +351,16 @@ impl Builder<'_> {
     /// mount options give it, the source's as well.  The restore passes when
     /// its only errors are those, and fails as before otherwise.
     pub(super) fn msdosfs_roots_spared(&self, restore: Cmd) -> Vec<Cmd> {
-        let roots: Vec<String> = self
-            .layout
-            .arr(&["storage", "fstab"])
-            .iter()
-            .filter(|e| s(e, "type").as_deref() == Some("msdosfs") && s(e, "resolves_to").is_some())
+        // autorewritten
+        const REFUSED: [&str; 4] = [
+            "setting UID/GID failed",
+            "setting User/Group failed",
+            "chmod failed",
+            "setting file times failed",
+        ];
+        let fstab = self.layout.arr(&["storage", "fstab"]).iter();
+        let roots: Vec<String> = fstab
+            .filter(|e| e.get_str("type") == Some("msdosfs") && e.get_str("resolves_to").is_some())
             .filter_map(|e| {
                 let f = s(e, "file")?;
                 Some(self.fstab_real_mount_point(e, &f).unwrap_or(f))
@@ -389,24 +375,13 @@ impl Builder<'_> {
         let allowed = format!("{RUN_DIR}/restore.fatroots");
         let lines: String = roots
             .iter()
-            .flat_map(|r| {
-                [
-                    "setting UID/GID failed",
-                    "setting User/Group failed",
-                    "chmod failed",
-                    "setting file times failed",
-                ]
-                .map(|w| format!("[WARN] restore {r}: {w}.\n"))
-            })
+            .flat_map(|r| REFUSED.map(|w| format!("[WARN] restore {r}: {w}.\n")))
             .collect();
         let err = format!("{RUN_DIR}/restore.err");
+        let shown: Vec<String> = roots.iter().map(|r| format!("/{r}")).collect();
         let msg = shell_quote(&format!(
             "bko-holt: the restore set no owner, mode or times on the root of {}: msdosfs keeps none there",
-            roots
-                .iter()
-                .map(|r| format!("/{r}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            shown.join(", ")
         ));
         let script = format!(
             "\"$@\" 2>{err}; s=$?; cat {err} >&2; [ $s -eq 1 ] || exit $s; e=$(printf '\\033'); sed -e \"s/$e\\[[0-9;]*m//g\" -e 's/[[:space:]]*$//' {err} > {err}.plain; \

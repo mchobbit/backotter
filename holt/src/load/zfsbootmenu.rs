@@ -33,10 +33,7 @@ use super::commands::{Builder, Cmd};
 use super::shell_quote;
 use crate::json::Value;
 use crate::keylink;
-
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::to_string)
-}
+use std::collections::HashSet;
 
 /// The shell test that key file R holds the key in file K (shell words:
 /// quoted already, or a variable, `keylink::VAR`), else MSG on stderr and
@@ -103,6 +100,34 @@ impl KeyFileTexts {
             ),
         }
     }
+}
+
+/// The note on IMAGE, one of boot.zfsbootmenu's, as the dump read it (point
+/// 1 of this module's doc).
+fn zbm_image_note(image: &Value) -> String {
+    // autorewritten
+    let path = image.get_str("path").unwrap_or_default();
+    let esp = image.get_str("esp_mount").unwrap_or_default();
+    let version = match (image.get_str("version"), image.get_str("osrel")) {
+        (Some(version), _) => format!("version {version}"),
+        (None, Some(osrel)) => {
+            format!("version not recorded (its .osrel is its build system's, {osrel})")
+        }
+        (None, None) => "version not recorded".to_string(),
+    };
+    let kernel = image
+        .get_str("kernel")
+        .map(|k| format!(", kernel {k}"))
+        .unwrap_or_default();
+    // Null when the dump couldn't read it ("" from a dump before ext-audit
+    // 007).
+    let sha256 = image
+        .get_str("sha256")
+        .filter(|sum| !sum.is_empty())
+        .unwrap_or("not recorded");
+    format!(
+        "ZFSBootMenu: its image {path} on the ESP at {esp} ({version}{kernel}, SHA-256 {sha256}) comes back with the ESP; nothing is installed"
+    )
 }
 
 impl Builder<'_> {
@@ -226,112 +251,119 @@ impl Builder<'_> {
     /// The zfsbootmenu boot arm's notes and refusals (it runs nothing: the
     /// initramfs step and `efi_entries` are the stage's own).
     pub(crate) fn zfsbootmenu_boot_cmds(&mut self) -> Vec<Cmd> {
-        let zbm = self.zbm().cloned().unwrap_or(Value::Null);
-        let images: Vec<Value> = zbm
-            .get("images")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        // 1. The images, as the dump read them.
-        for i in &images {
-            let path = s(i, "path").unwrap_or_default();
-            let esp = s(i, "esp_mount").unwrap_or_default();
-            let version = match (s(i, "version"), s(i, "osrel")) {
-                (Some(v), _) => format!("version {v}"),
-                (None, Some(o)) => {
-                    format!("version not recorded (its .osrel is its build system's, {o})")
-                }
-                (None, None) => "version not recorded".to_string(),
-            };
-            let kernel = s(i, "kernel")
-                .map(|k| format!(", kernel {k}"))
-                .unwrap_or_default();
-            // Null when the dump couldn't read it ("" from a dump before
-            // ext-audit 007).
-            let sha = s(i, "sha256")
-                .filter(|h| !h.is_empty())
-                .unwrap_or_else(|| "not recorded".into());
-            self.notes.push(format!("ZFSBootMenu: its image {path} on the ESP at {esp} ({version}{kernel}, SHA-256 {sha}) comes back with the ESP; nothing is installed"));
-        }
-        // The refusals.
-        let pools: Vec<String> = self
-            .layout
-            .arr(&["storage", "zfs", "tools", "imported_pools"])
-            .iter()
-            .filter_map(|p| s(p, "name"))
-            .collect();
-        let datasets: Vec<String> = self
-            .layout
-            .arr(&["storage", "zfs", "tools", "datasets"])
-            .iter()
-            .filter_map(|d| s(d, "name"))
-            .collect();
-        for p in zbm
-            .get("pools")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
-            let name = s(p, "name").unwrap_or_default();
-            if !pools.contains(&name) {
-                self.problems.push(format!("ZFSBootMenu: its boot environments' pool {name} isn't in the layout, so nothing it boots would be restored"));
-                continue;
-            }
-            if let Some(b) = s(p, "bootfs").filter(|b| !datasets.contains(b)) {
-                self.problems.push(format!("ZFSBootMenu: pool {name}'s bootfs {b} isn't among the layout's datasets, so ZFSBootMenu would have no default boot environment"));
+        let images: Vec<String> = self.zbm_list("images").iter().map(zbm_image_note).collect();
+        self.notes.extend(images);
+        self.problems.extend(self.zbm_pool_problems());
+        self.problems.extend(self.zbm_no_image_problem());
+        self.notes.extend(self.zbm_inactive_bes_note());
+        self.notes.extend(self.zbm_no_fallback_note());
+        Vec::new()
+    }
+
+    /// boot.zfsbootmenu's list KEY, empty when the dump has none.
+    fn zbm_list(&self, key: &str) -> &[Value] {
+        self.zbm().map_or(&[], |zbm| zbm.arr_at(&[key]))
+    }
+
+    /// The refusals of the pools `ZFSBootMenu` finds its BEs on: the layout
+    /// lacks the pool, or its bootfs.
+    fn zbm_pool_problems(&self) -> Vec<String> {
+        // autorewritten
+        let names = |list: &str| -> HashSet<&str> {
+            let entries = self.layout.arr(&["storage", "zfs", "tools", list]);
+            entries.iter().filter_map(|e| e.get_str("name")).collect()
+        };
+        let pools = names("imported_pools");
+        let datasets = names("datasets");
+        let mut problems = Vec::new();
+        for pool in self.zbm_list("pools") {
+            let name = pool.get_str("name").unwrap_or_default();
+            if !pools.contains(name) {
+                problems.push(format!("ZFSBootMenu: its boot environments' pool {name} isn't in the layout, so nothing it boots would be restored"));
+            } else if let Some(bootfs) = pool.get_str("bootfs").filter(|b| !datasets.contains(b)) {
+                problems.push(format!("ZFSBootMenu: pool {name}'s bootfs {bootfs} isn't among the layout's datasets, so ZFSBootMenu would have no default boot environment"));
             }
         }
-        let made = |esp: &str| {
-            self.layout.arr(&["storage", "fstab"]).iter().any(|e| {
-                s(e, "file").as_deref() == Some(esp)
-                    && s(e, "resolves_to").is_some_and(|d| self.names.dev(&d).is_some())
+        problems
+    }
+
+    /// The refusal when none of the images comes back (point 1 of this
+    /// module's doc): that takes an ESP that fstab mounts and this layout
+    /// makes.
+    fn zbm_no_image_problem(&self) -> Option<String> {
+        // autorewritten
+        let images = self.zbm_list("images");
+        let fstab = self.layout.arr(&["storage", "fstab"]);
+        let comes_back = |esp: &str| {
+            fstab.iter().any(|line| {
+                line.get_str("file") == Some(esp)
+                    && line
+                        .get_str("resolves_to")
+                        .is_some_and(|device| self.names.dev(device).is_some())
             })
         };
-        if !images
+        let mut esps = images.iter().filter_map(|i| i.get_str("esp_mount"));
+        if esps.any(comes_back) {
+            return None;
+        }
+        let listed: Vec<String> = images
             .iter()
-            .any(|i| s(i, "esp_mount").is_some_and(|m| made(&m)))
-        {
-            let at: Vec<String> = images
-                .iter()
-                .map(|i| {
-                    format!(
-                        "{} on {}",
-                        s(i, "path").unwrap_or_default(),
-                        s(i, "esp_mount").unwrap_or_default()
-                    )
-                })
-                .collect();
-            self.problems.push(format!(
-                "ZFSBootMenu: no image of it is on an ESP that fstab mounts and this layout makes ({}), so the restore wouldn't bring it back",
-                if at.is_empty() { "the dump lists none".to_string() } else { at.join(", ") }
-            ));
+            .map(|image| {
+                let path = image.get_str("path").unwrap_or_default();
+                let esp = image.get_str("esp_mount").unwrap_or_default();
+                format!("{path} on {esp}")
+            })
+            .collect();
+        let listed = if listed.is_empty() {
+            "the dump lists none".to_string()
+        } else {
+            listed.join(", ")
+        };
+        Some(format!(
+            "ZFSBootMenu: no image of it is on an ESP that fstab mounts and this layout makes ({listed}), so the restore wouldn't bring it back"
+        ))
+    }
+
+    /// The note on the inactive BEs restored, whose /boot isn't touched
+    /// (point 3 of this module's doc).
+    fn zbm_inactive_bes_note(&self) -> Option<String> {
+        // autorewritten
+        let restored = self.restored_bes();
+        if restored.is_empty() {
+            return None;
         }
-        // 3. The inactive BEs' /boot.
-        let restored: Vec<String> = self.restored_bes().iter().map(|b| b.name.clone()).collect();
-        if !restored.is_empty() {
-            self.notes.push(format!(
-                "ZFSBootMenu: only the booted boot environment's initramfs is remade; {}'s /boot stay as restored (each holds the same /etc/hostid, and ZFSBootMenu imports the pool by name)",
-                restored.join(", ")
-            ));
-        }
-        // Without NVRAM entries (decision 7: nothing is written beyond what
-        // the ESP holds).
-        // The fallback path is the source machine's (crate::arch).
-        let fb = crate::arch::names_of_dump(&self.layout.v).fallback;
-        let fallback = images
+        let names: Vec<&str> = restored.iter().map(|be| be.name.as_str()).collect();
+        Some(format!(
+            "ZFSBootMenu: only the booted boot environment's initramfs is remade; {}'s /boot stay as restored (each holds the same /etc/hostid, and ZFSBootMenu imports the pool by name)",
+            names.join(", ")
+        ))
+    }
+
+    /// The note when the options leave out the NVRAM entries and no image is
+    /// where the firmware looks without one.  Nothing is written there: the
+    /// ESP keeps what the source had (decision 7).
+    fn zbm_no_fallback_note(&self) -> Option<String> {
+        // autorewritten
+        // The source machine's path, not the rescue system's.
+        let fallback = crate::arch::names_of_dump(&self.layout.v).fallback;
+        let left_out = if self.opts.no_nvram {
+            "--no-nvram: no NVRAM entry is made".to_string()
+        } else if self.opts.removable {
+            format!("--removable: nothing is copied to {fallback}")
+        } else {
+            return None;
+        };
+        // (The ESP is FAT, which ignores case.)
+        let mut paths = self
+            .zbm_list("images")
             .iter()
-            .any(|i| s(i, "path").is_some_and(|p| p.eq_ignore_ascii_case(fb)));
-        if (self.opts.no_nvram || self.opts.removable) && !fallback {
-            let what = if self.opts.no_nvram {
-                "--no-nvram: no NVRAM entry is made".to_string()
-            } else {
-                format!("--removable: nothing is copied to {fb}")
-            };
-            self.notes.push(format!(
-                "ZFSBootMenu: {what}, and the ESP has no ZFSBootMenu image at {fb} (the source had none), so firmware without the source's NVRAM entries won't boot the copy by itself; add an entry for its image (efibootmgr --create --loader) or copy it to that path"
-            ));
+            .filter_map(|i| i.get_str("path"));
+        if paths.any(|path| path.eq_ignore_ascii_case(fallback)) {
+            return None;
         }
-        Vec::new()
+        Some(format!(
+            "ZFSBootMenu: {left_out}, and the ESP has no ZFSBootMenu image at {fallback} (the source had none), so firmware without the source's NVRAM entries won't boot the copy by itself; add an entry for its image (efibootmgr --create --loader) or copy it to that path"
+        ))
     }
 }
 

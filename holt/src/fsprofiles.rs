@@ -76,7 +76,8 @@ const XFS_6_6: &[&str] = &[
     "nrext64",
 ];
 
-/// ext4's features as e2fsprogs 1.43 to 1.46 make them by default.
+/// ext4's features as e2fsprogs 1.43 to 1.46 make them by default, in the
+/// superblock's order.
 pub const EXT4_BASE: [&str; 14] = [
     "has_journal",
     "ext_attr",
@@ -94,7 +95,9 @@ pub const EXT4_BASE: [&str; 14] = [
     "metadata_csum",
 ];
 
-/// "6.18.60-1-lts" -> (6, 18).
+/// The two numbers a version starts with: "6.18.60-1-lts" -> (6, 18).  Any
+/// one character that is no digit may stand between them ("5-10" is a version
+/// too).  None if either is missing or doesn't fit.
 pub fn kernel_version(v: &str) -> Option<(u32, u32)> {
     let mut it = v.split(|c: char| !c.is_ascii_digit());
     Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))

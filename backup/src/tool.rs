@@ -35,24 +35,31 @@ pub fn which(name: &str) -> Option<PathBuf> {
 #[derive(Debug)]
 pub struct Out {
     pub end: End,
+    /// Its standard output, with U+FFFD for what isn't UTF-8: what came before
+    /// it was stopped, if it was, but empty after `End::TooMuch` (more than
+    /// 64 MiB).
     pub stdout: String,
-    /// Its standard error, its last lines.
+    /// Its standard error, with U+FFFD too: the last `exec::KEEP_LINES` lines.
     pub stderr: String,
 }
 
 impl Out {
+    /// Whether it ended by itself, with status 0.
     pub fn ok(&self) -> bool {
         self.end == End::Exit(0)
     }
 
-    /// `EXE ARGS ended ...: LAST LINES OF STDERR`.
+    /// Why it failed, for a message: SHOWN (its command line, see `shown`),
+    /// how it ended, and the last three lines of its standard error, if any:
+    /// `` `SHOWN` exited 1: LINE / LINE / LINE ``.
     pub fn why(&self, shown: &str) -> String {
-        let tail: Vec<&str> = self.stderr.lines().rev().take(3).collect();
-        let tail: Vec<&str> = tail.into_iter().rev().collect();
-        if tail.is_empty() {
-            format!("`{shown}` {}", self.end)
+        let mut last: Vec<&str> = self.stderr.lines().rev().take(3).collect();
+        last.reverse();
+        let ended = format!("`{shown}` {}", self.end);
+        if last.is_empty() {
+            ended
         } else {
-            format!("`{shown}` {}: {}", self.end, tail.join(" / "))
+            format!("{ended}: {}", last.join(" / "))
         }
     }
 }

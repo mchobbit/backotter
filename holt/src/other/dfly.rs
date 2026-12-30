@@ -415,110 +415,340 @@ fn swaps_json(sys: &Sys, fam: Family, names: &[String]) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parttable::build::mbr_entry;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
 
     #[test]
-    fn diskinfo_and_label64() {
-        assert_eq!(
-            parse_diskinfo(
-                "/dev/vbd0        blksize=512  offset=0x000000000000 size=0x000400000000 16384.00 MB\n"
+    fn diskinfo_lines() {
+        for (text, want) in [
+            // As the guest dragonfly6 (DragonFly 6.4.2) prints it.
+            (
+                "/dev/vbd0        blksize=512  offset=0x000000000000 size=0x000400000000 16384.00 MB\n",
+                Some((512, 1 << 34)),
             ),
-            Some((512, 1 << 34))
-        );
-        let t = "# /dev/vbd0s1:\ndiskid: 4214edb6-d687-11f1-a493-010000000000\nboot2 data base:      0x000000001000\npartitions data base: 0x0000000f8200\ndisplay block size: 1024\t# for partition display and edit only\n\n16 partitions:\n#          size     offset    fstype   fsuuid\n  a:    1048576          0    4.2BSD\t#    1024.000MB\n  b:    2097152    1048576      swap\t#    2048.000MB\n  d:   13629440    3145728   HAMMER2\t#   13310.000MB\n  a-stor_uuid: 42158474-d687-11f1-a493-010000000000\n";
-        let (base, parts) = parse_disklabel64(t);
-        assert_eq!(base, 0xf8200);
-        assert_eq!(parts.len(), 3);
-        assert_eq!(
-            parts[2],
-            L64Part {
-                letter: 'd',
-                size_kib: 13_629_440,
-                offset_kib: 3_145_728,
-                fstype: "HAMMER2".into()
-            }
-        );
-        assert_eq!(
-            resolve("vbd0s1d@ROOT", &["vbd0s1d".to_string()]).as_deref(),
-            Some("vbd0s1d")
-        );
+            ("size=0x10 blksize=4096", Some((4096, 16))),
+            ("blksize=512 size=0xffffffffffffffff", Some((512, u64::MAX))),
+            // Both are needed, and the size in hex.
+            ("", None),
+            ("/dev/vbd0 blksize=512", None),
+            ("/dev/vbd0 size=0x10", None),
+            ("blksize=512 size=1024", None),
+            ("blksize=512 xsize=0x10", None),
+            // The last of each counts, also one that is no number.
+            (
+                "blksize=512 size=0x10 blksize=2048 size=0x20",
+                Some((2048, 32)),
+            ),
+            ("blksize=512 size=0x10 blksize=x", None),
+            ("blksize=512 size=0x10 size=0x10000000000000000", None),
+            // But a size of another form isn't read at all.
+            ("blksize=512 size=0x10 size=20", Some((512, 16))),
+        ] {
+            assert_eq!(parse_diskinfo(text), want, "{text:?}");
+        }
     }
 
-    /// `RustAudit1` H1-01: a disklabel64 line whose size or offset in bytes
-    /// doesn't fit in 64 bits is no partition, not an overflow.
+    fn l64(letter: char, size_kib: u64, offset_kib: u64, fstype: &str) -> L64Part {
+        L64Part {
+            letter,
+            size_kib,
+            offset_kib,
+            fstype: fstype.into(),
+        }
+    }
+
+    /// The label of the guest dragonfly6 (`DragonFly` 6.4.2), as
+    /// testvm/make-dragonfly.sh installs it.
     #[test]
-    fn label64_past_64_bits() {
-        let t = "partitions data base: 0x0000000f8200\ndisplay block size: 4096\n  a:    1048576          0    4.2BSD\n  b:   18446744073709551615    1048576      swap\n  d:   1024    18446744073709551615   HAMMER2\n";
-        let (_, parts) = parse_disklabel64(t);
+    fn disklabel64_of_an_installation() {
+        let text = "# /dev/vbd0s1:
+diskid: 4214edb6-d687-11f1-a493-010000000000
+boot2 data base:      0x000000001000
+partitions data base: 0x0000000f8200
+display block size: 1024\t# for partition display and edit only
+
+16 partitions:
+#          size     offset    fstype   fsuuid
+  a:    1048576          0    4.2BSD\t#    1024.000MB
+  b:    2097152    1048576      swap\t#    2048.000MB
+  d:   13629440    3145728   HAMMER2\t#   13310.000MB
+  a-stor_uuid: 42158474-d687-11f1-a493-010000000000
+";
+        let parts = vec![
+            l64('a', 1_048_576, 0, "4.2BSD"),
+            l64('b', 2_097_152, 1_048_576, "swap"),
+            l64('d', 13_629_440, 3_145_728, "HAMMER2"),
+        ];
+        assert_eq!(parse_disklabel64(text), (0xf8200, parts));
+    }
+
+    #[test]
+    fn disklabel64_base() {
+        for (text, want) in [
+            ("", 0),
+            ("partitions data base: 0x8000", 0x8000),
+            ("\t partitions data base:8000 # hex anyway\r\n", 0x8000),
+            ("partitions data base: 0xffffffffffffffff", u64::MAX),
+            ("boot2 data base: 0x1000", 0),
+            // The last counts, also one that is no number.
+            (
+                "partitions data base: 0x10\npartitions data base: 0x20",
+                0x20,
+            ),
+            ("partitions data base: 0x10\npartitions data base:", 0),
+            ("partitions data base: 0x10\npartitions data base: x", 0),
+            (
+                "partitions data base: 0x10\npartitions data base: 0x10000000000000000",
+                0,
+            ),
+        ] {
+            assert_eq!(parse_disklabel64(text), (want, vec![]), "{text:?}");
+        }
+    }
+
+    /// Lines that are a partition, or none, or several.
+    #[test]
+    fn disklabel64_partitions() {
+        let most = u64::MAX / 1024;
+        for (text, want) in [
+            ("a: 8 16 swap", vec![l64('a', 8, 16, "swap")]),
+            ("\t z:8 16 swap # 1:2\r\n", vec![l64('z', 8, 16, "swap")]),
+            // Other BSDs' c is the whole disk; here it's one as the others.
+            ("c: 8 16 x", vec![l64('c', 8, 16, "x")]),
+            // Two of one letter are two.
+            (
+                "d: 1 2 x\nd: 3 4 y",
+                vec![l64('d', 1, 2, "x"), l64('d', 3, 4, "y")],
+            ),
+            // Not one lower-case ASCII letter, not three fields, or not two
+            // numbers; the line after them is read as ever.
+            (
+                "A: 8 16 x\n1: 8 16 x\n: 8 16 x\nab: 8 16 x\n\u{e9}: 8 16 x\nz: 1 2 x",
+                vec![l64('z', 1, 2, "x")],
+            ),
+            (
+                "a 8 16 x\na:\na: 8\na: 8 16\nz: 1 2 x",
+                vec![l64('z', 1, 2, "x")],
+            ),
+            (
+                "a: x 16 x\na: 8 x x\na: -8 16 x\na: 8 1.5 x\nz: 1 2 x",
+                vec![l64('z', 1, 2, "x")],
+            ),
+            // Blocks of another size, from where the label says so, in whole
+            // KiB; and 1024 again where it says none.
+            (
+                "a: 8 16 x\ndisplay block size: 4096 # bytes\nb: 8 16 x\ndisplay block size: 512\nd: 9 17 x\ndisplay block size: big\ne: 8 16 x\ndisplay block size: 0\nf: 8 16 x\ndisplay block size:\ng: 8 16 x",
+                vec![
+                    l64('a', 8, 16, "x"),
+                    l64('b', 32, 64, "x"),
+                    l64('d', 4, 8, "x"),
+                    l64('e', 8, 16, "x"),
+                    l64('f', 0, 0, "x"),
+                    l64('g', 8, 16, "x"),
+                ],
+            ),
+            // `RustAudit1` H1-01: a size or offset that doesn't fit in 64
+            // bits in bytes is no partition, not an overflow.
+            (
+                "display block size: 4096\na: 1048576 0 4.2BSD\nb: 18446744073709551615 1048576 swap\nd: 1024 18446744073709551615 HAMMER2",
+                vec![l64('a', 4_194_304, 0, "4.2BSD")],
+            ),
+            (
+                "a: 18446744073709551616 0 x\nb: 0 18446744073709551616 x",
+                vec![],
+            ),
+            ("a: 18014398509481984 0 x\nb: 0 18014398509481984 x", vec![]),
+            (
+                "a: 18014398509481983 0 x\nb: 0 18014398509481983 x",
+                vec![l64('a', most, 0, "x"), l64('b', 0, most, "x")],
+            ),
+        ] {
+            assert_eq!(parse_disklabel64(text), (0, want), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_spec_names_a_partition() {
+        let names = ["vbd0", "vbd0s1a", "vbd0s1d"].map(str::to_string);
+        for (spec, want) in [
+            ("/dev/vbd0", Some("vbd0")),
+            ("/dev/vbd0s1a", Some("vbd0s1a")),
+            ("vbd0s1a", Some("vbd0s1a")),
+            // A HAMMER2 PFS.
+            ("vbd0s1d@ROOT", Some("vbd0s1d")),
+            ("/dev/vbd0s1d@ROOT@x", Some("vbd0s1d")),
+            ("vbd0s1", None),
+            ("vbd0s1dd", None),
+            ("/dev//dev/vbd0", None),
+            ("/dev/serno/1234.s1a", None),
+            ("devfs", None),
+            ("@ROOT", None),
+            ("", None),
+        ] {
+            assert_eq!(resolve(spec, &names).as_deref(), want, "{spec:?}");
+        }
+        assert_eq!(resolve("vbd0", &[]), None);
+    }
+
+    /// kern.disks' own order, without the drives that aren't disks to back
+    /// up (by the driver's whole name) and those diskinfo gives no size of.
+    /// A disk it says nothing of is asked about again, and warned of.
+    #[test]
+    fn whole_disks() {
+        let tree = Tree::new("dfly-disks");
+        let runner = FakeRunner::default()
+            .with(
+                "sysctl -n kern.disks",
+                "vbd10 cd0 acd12 vn1 md0 cd vbd9 da7 da8 md0x cdx1\n",
+            )
+            .with("diskinfo /dev/vbd10", "blksize=512 size=0x800000")
+            .with("diskinfo /dev/vbd9", "blksize=4096 size=0x1000")
+            .with("diskinfo /dev/da8", "blksize=512")
+            .with("diskinfo /dev/md0x", "blksize=512 size=0x0")
+            .with("diskinfo /dev/cdx1", "blksize=0 size=0x200");
+        let calls = runner.calls.clone();
+        let sys = Sys::new(tree.root(), Box::new(runner), false);
+        let disk = |name: &str, sector, size| RawDisk {
+            name: name.into(),
+            path: format!("/dev/{name}"),
+            size,
+            sector,
+            model: None,
+            serial: None,
+        };
         assert_eq!(
-            parts,
-            vec![L64Part {
-                letter: 'a',
-                size_kib: 4_194_304,
-                offset_kib: 0,
-                fstype: "4.2BSD".into()
-            }]
+            disks(&sys),
+            [
+                disk("vbd10", 512, 8 << 20),
+                disk("vbd9", 4096, 4096),
+                disk("md0x", 512, 0),
+                disk("cdx1", 0, 512),
+            ]
+        );
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "sysctl -n kern.disks",
+                "diskinfo /dev/vbd10",
+                "diskinfo /dev/vbd9",
+                "diskinfo /dev/da7",
+                "diskinfo /dev/da7",
+                "diskinfo /dev/da7",
+                "diskinfo /dev/da8",
+                "diskinfo /dev/md0x",
+                "diskinfo /dev/cdx1",
+            ]
+        );
+        assert_eq!(
+            sys.warnings(),
+            [
+                "`diskinfo /dev/da7` gives no answer: this disk is left out (an empty card reader or drive, or a disk that is failing)"
+            ]
+        );
+        assert_eq!(sys.disks_unlisted(), None);
+    }
+
+    /// No answer from sysctl isn't "no disks": the dump stops for it.
+    #[test]
+    fn disks_not_listed() {
+        let tree = Tree::new("dfly-no-disks");
+        let sys = Sys::new(tree.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(disks(&sys), []);
+        assert_eq!(
+            sys.disks_unlisted().as_deref(),
+            Some("`sysctl -n kern.disks` gives no answer")
         );
     }
 
-    /// The `DragonFly` image the report tests read: an 8 MiB disk, one MBR
-    /// slice (type 0x6c) from 1 MiB, its disklabel64's data base 32 KiB in,
-    /// with UFS at a (/boot), swap at b and HAMMER2 at d (the root's PFS).
-    fn dfly_disk() -> Vec<u8> {
-        use crate::parttable::build::mbr_entry;
-        let mut img = vec![0u8; 8 << 20];
-        mbr_entry(&mut img[..512], 0, 0x80, 0x6c, 2048, 14336);
-        img[510] = 0x55;
-        img[511] = 0xaa;
-        let base = (1 << 20) + 0x8000;
-        let ufs = probe::ufs::sample::image("");
-        img[base..base + ufs.len()].copy_from_slice(&ufs);
-        let h2 = probe::hammer2::sample::image();
-        let d = base + 1152 * 1024;
-        img[d..d + h2.len()].copy_from_slice(&h2);
-        img
+    /// An empty card reader, which can't be opened (ENXIO, as a socket on
+    /// Linux), isn't a disk that gives no answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_empty_card_reader_is_no_disk() {
+        let tree = Tree::new("dfly");
+        tree.dir("/dev");
+        let _reader = std::os::unix::net::UnixListener::bind(tree.p("/dev/da0")).unwrap();
+        let runner = FakeRunner::default().with("sysctl -n kern.disks", "da0");
+        let sys = Sys::new(tree.root(), Box::new(runner), true);
+        assert_eq!(disks(&sys), []);
+        assert_eq!(sys.warnings(), Vec::<String>::new());
     }
 
-    const LABEL64: &str = "# /dev/vbd0s1:\ndiskid: 4214edb6-d687-11f1-a493-010000000000\npartitions data base: 0x000000008000\ndisplay block size: 1024\n\n16 partitions:\n#          size     offset    fstype   fsuuid\n  a:        128          0    4.2BSD\n  b:       1024        128      swap\n  d:       2048       1152   HAMMER2\n  e:          8 18014398509481983    4.2BSD\n";
+    // ---- the report ------------------------------------------------------
 
-    fn dfly_sys(t: &crate::testutil::Tree, runner: crate::sys::FakeRunner) -> Sys {
-        t.file("/dev/vbd0", dfly_disk());
-        t.file("/etc/fstab", "vbd0s1d@ROOT\t/\thammer2\trw\t1\t1\n/dev/vbd0s1a\t/boot\tufs\trw\t2\t2\n/dev/vbd0s1b\tnone\tswap\tsw\t0\t0\n");
-        t.file("/boot/loader.conf", "autoboot_delay=\"3\"\n");
-        let runner = runner
+    /// The size of the test disks.
+    const DISK: usize = 8 << 20;
+    /// Where slice 1 starts on them, and how far in its label's data base is.
+    const SLICE: usize = 1 << 20;
+    const BASE: usize = 0x8000;
+
+    /// A disk with an MBR of SLICES, each (type, first sector, sectors).
+    fn mbr_disk(slices: &[(u8, u32, u32)]) -> Vec<u8> {
+        let mut disk = vec![0; DISK];
+        for (slot, &(kind, start, sectors)) in slices.iter().enumerate() {
+            mbr_entry(&mut disk[..512], slot, 0x80, kind, start, sectors);
+        }
+        disk
+    }
+
+    /// A `DragonFly` disk: one slice (type 0x6c), as `LABEL` divides it: UFS
+    /// at a (/boot), swap at b and HAMMER2 at d (the root's PFS).  After them,
+    /// for other labels: at 3200 KiB a UFS over an old HAMMER2, at 3328 KiB
+    /// LUKS over an old UFS.
+    fn dfly_disk() -> Vec<u8> {
+        let ufs = probe::ufs::sample::image("");
+        let hammer2 = probe::hammer2::sample::image();
+        // Its headers alone: UFS's superblock, 64 KiB in, is past them, as it
+        // is past HAMMER2's sample.
+        let luks = probe::luks::sample::luks2("u", "")[..32 << 10].to_vec();
+        let mut disk = mbr_disk(&[(0x6c, 2048, 14336)]);
+        for (kib, what) in [
+            (0, &ufs),
+            (1152, &hammer2),
+            (3200, &ufs),
+            (3200, &hammer2),
+            (3328, &ufs),
+            (3328, &luks),
+        ] {
+            disk[SLICE + BASE + (kib << 10)..][..what.len()].copy_from_slice(what);
+        }
+        disk
+    }
+
+    const LABEL: &str = "# /dev/vbd0s1:
+partitions data base: 0x000000008000
+display block size: 1024
+
+16 partitions:
+#          size     offset    fstype   fsuuid
+  a:        128          0    4.2BSD
+  b:       1024        128      swap
+  d:       2048       1152   HAMMER2
+";
+
+    /// diskinfo's answer for a test disk.
+    const DISKINFO: &str = "blksize=512 offset=0x0 size=0x800000 8.00 MB\n";
+
+    /// A system on `dfly_disk`, and its tools' answers.  / answers df (RT10m),
+    /// /home and /boot don't.
+    fn dfly_system(tag: &str) -> (Tree, FakeRunner) {
+        let tree = Tree::new(tag);
+        tree.file("/dev/vbd0", dfly_disk());
+        tree.file(
+            "/etc/fstab",
+            "vbd0s1d@ROOT\t/\thammer2\trw\t1\t1\n/dev/vbd0s1b\tnone\tswap\tsw\t0\t0\nproc\t/proc\tprocfs\trw\t0\t0\n",
+        );
+        tree.file("/boot/loader.conf", "autoboot_delay=\"3\"\n");
+        let runner = FakeRunner::default()
             .with("hostname", "dfly6\n")
             .with("sysctl -n kern.disks", "cd0 vbd0 md0 vn1\n")
-            .with(
-                "diskinfo /dev/vbd0",
-                "/dev/vbd0        blksize=512  offset=0x000000000000 size=0x000000800000 8.00 MB\n",
-            )
+            .with("diskinfo /dev/vbd0", DISKINFO)
             .with(
                 "mount -p",
-                "vbd0s1d@ROOT\t/\thammer2\trw\t1 1\ndevfs\t/dev\tdevfs\trw,nosymfollow\t0 0\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\n",
+                "vbd0s1d@HOME\t/home\thammer2\trw\t1 1\nvbd0s1d@ROOT\t/\thammer2\trw\t1 1\ndevfs\t/dev\tdevfs\trw,nosymfollow\t0 0\n/dev/vbd0s1a\t/boot\tufs\trw\t2 2\n",
             )
-            .with("disklabel64 -r vbd0s1", LABEL64)
-            .with(
-                "swapctl -l",
-                "Device          512-blocks     Used    Avail Capacity  Priority\n/dev/vbd0s1b       2048        0     2048     0%    0\n",
-            );
-        Sys::new(t.root(), Box::new(runner), true)
-    }
-
-    /// `DragonFly`'s whole report off a disk image and its tools' answers:
-    /// the disk (CD, memory and vnode disks left out), the slice, the
-    /// disklabel64's partitions found inside it at the label's data base
-    /// with their contents, UFS's newfs from dumpfs -m, HAMMER2's PFS names
-    /// from where it's mounted, the mounts, fstab and swap tied to their
-    /// partitions, and the label's text kept for load.
-    #[test]
-    fn report_of_a_dragonfly_disk() {
-        let t = crate::testutil::Tree::new("dfly-report");
-        // / answers df (RT10m); /boot doesn't, and devfs isn't asked.
-        let df_root = format!("df -Pk {}", t.root().join("").display());
-        let runner = crate::sys::FakeRunner::default()
-            .with(
-                &df_root,
-                "Filesystem   1024-blocks Used Available Capacity Mounted on\nvbd0s1d@ROOT 1000 400 500 45% /\n",
-            )
+            .with("disklabel64 -r vbd0s1", LABEL)
             .with(
                 "dumpfs -m /dev/vbd0s1a",
                 "# newfs command for /dev/vbd0s1a (/dev/vbd0s1a)\nnewfs -b 32768 -f 4096 -m 8 -o time -s 256 /dev/vbd0s1a\n",
@@ -526,182 +756,488 @@ mod tests {
             .with(
                 "hammer2 pfs-list /",
                 "Type        ClusterId (pfs_clid)                 Label\nMASTER      9a6ba7c6-d687-11f1-a493-010000000000 LOCAL\nMASTER      9a6ba7c6-d687-11f1-a493-010000000001 ROOT\n",
+            )
+            .with(
+                &format!("df -Pk {}", tree.p("/").display()),
+                "Filesystem   1024-blocks Used Available Capacity Mounted on\nvbd0s1d@ROOT 1000 400 500 45% /\n",
+            )
+            .with(
+                "swapctl -l",
+                "Device          512-blocks     Used    Avail Capacity  Priority\n/dev/vbd0s1b       2048        0     2048     0%    0\n/swap                16        0       16     0%    0\n",
             );
-        let calls = runner.calls.clone();
-        let sys = dfly_sys(&t, runner);
-        let v = report(&sys, Family::DragonFly, None, "2026-12-04T00:00:00Z");
-        let at = |p: &[&str]| v.at(p).cloned();
-        let s = |p: &[&str]| at(p).and_then(|x| x.as_str().map(str::to_string));
-        let u = |p: &[&str]| at(p).and_then(|x| x.as_u64());
-        assert_eq!(s(&["host", "hostname"]).as_deref(), Some("dfly6"));
-        assert_eq!(s(&["firmware", "mode"]).as_deref(), Some("bios"));
-        assert_eq!(s(&["boot", "loader", "name"]).as_deref(), Some("dragonfly"));
-        assert_eq!(
-            s(&["boot", "loader_conf"]).as_deref(),
-            Some("autoboot_delay=\"3\"\n")
-        );
-        let disks = at(&["storage", "disks"]).unwrap();
-        assert_eq!(disks.as_array().map(Vec::len), Some(1), "{disks:?}");
-        assert_eq!(
-            s(&["storage", "disks", "0", "name"]).as_deref(),
-            Some("vbd0")
-        );
-        assert_eq!(u(&["storage", "disks", "0", "size_bytes"]), Some(8 << 20));
-        // The slice, and the label's text as disklabel64 -r printed it.
-        assert_eq!(
-            s(&["storage", "disks", "0", "partitions", "0", "name"]).as_deref(),
-            Some("vbd0s1")
-        );
-        assert_eq!(
-            u(&["storage", "disks", "0", "disklabels64", "0", "slice"]),
-            Some(1)
-        );
-        assert_eq!(
-            s(&["storage", "disks", "0", "disklabels64", "0", "text"]).as_deref(),
-            Some(LABEL64)
-        );
-        // The label's partitions: a, b and d; e, whose offset is past 64
-        // bits once in bytes, is warned of and left out.
-        let lp = |i: &str, k: &str| at(&["storage", "disks", "0", "label_partitions", i, k]);
-        let names: Vec<String> = at(&["storage", "disks", "0", "label_partitions"])
-            .and_then(|a| a.as_array().cloned())
-            .unwrap()
-            .iter()
-            .filter_map(|p| p.get("name").and_then(Value::as_str).map(str::to_string))
-            .collect();
-        assert_eq!(names, ["vbd0s1a", "vbd0s1b", "vbd0s1d"]);
-        assert!(
-            sys.warnings()
-                .iter()
-                .any(|w| w.contains("vbd0s1e") && w.contains("64 bits")),
-            "{:?}",
-            sys.warnings()
-        );
-        let base = (1u64 << 20) + 0x8000;
-        assert_eq!(lp("0", "start_bytes").and_then(|x| x.as_u64()), Some(base));
-        assert_eq!(
-            lp("0", "size_bytes").and_then(|x| x.as_u64()),
-            Some(128 * 1024)
-        );
-        assert_eq!(lp("0", "slice").and_then(|x| x.as_u64()), Some(1));
-        assert_eq!(
-            lp("0", "content")
-                .and_then(|c| c.get("type").and_then(Value::as_str).map(str::to_string))
-                .as_deref(),
-            Some("ufs")
-        );
-        assert_eq!(
-            lp("0", "newfs")
-                .and_then(|x| x.as_str().map(str::to_string))
-                .as_deref(),
-            Some("newfs -b 32768 -f 4096 -m 8 -o time -s 256 DEVICE")
-        );
-        assert_eq!(
-            lp("0", "mounted_at"),
-            Some(Value::Arr(vec!["/boot".into()]))
-        );
-        assert_eq!(
-            lp("1", "fstype")
-                .and_then(|x| x.as_str().map(str::to_string))
-                .as_deref(),
-            Some("swap")
-        );
-        assert_eq!(
-            lp("1", "start_bytes").and_then(|x| x.as_u64()),
-            Some(base + 128 * 1024)
-        );
-        assert_eq!(
-            lp("2", "start_bytes").and_then(|x| x.as_u64()),
-            Some(base + 1152 * 1024)
-        );
-        assert_eq!(
-            lp("2", "content")
-                .and_then(|c| c.get("type").and_then(Value::as_str).map(str::to_string))
-                .as_deref(),
-            Some("hammer2")
-        );
-        assert_eq!(
-            lp("2", "pfs"),
-            Some(Value::Arr(vec!["LOCAL".into(), "ROOT".into()]))
-        );
-        assert_eq!(lp("2", "mounted_at"), Some(Value::Arr(vec!["/".into()])));
-        // Mounts, fstab and swap name their partitions (a PFS by its own).
-        assert_eq!(
-            s(&["storage", "mounts", "0", "device"]).as_deref(),
-            Some("vbd0s1d")
-        );
-        assert_eq!(at(&["storage", "mounts", "1", "device"]), Some(Value::Null));
-        // The mounts' figures (RT10m).
-        assert_eq!(u(&["storage", "mounts", "0", "size_bytes"]), Some(1000 * 1024));
-        assert_eq!(u(&["storage", "mounts", "0", "used_bytes"]), Some(400 * 1024));
-        assert_eq!(u(&["storage", "mounts", "0", "available_bytes"]), Some(500 * 1024));
-        assert_eq!(at(&["storage", "mounts", "1", "size_bytes"]), None);
-        assert_eq!(at(&["storage", "mounts", "2", "used_bytes"]), None);
-        let calls = calls.borrow();
-        assert!(calls.iter().any(|c| c.starts_with("df -Pk") && c.ends_with("/boot")), "{calls:?}");
-        assert!(!calls.iter().any(|c| c.starts_with("df") && c.ends_with("/dev")), "{calls:?}");
-        assert_eq!(
-            s(&["storage", "mounts", "2", "device"]).as_deref(),
-            Some("vbd0s1a")
-        );
-        assert_eq!(
-            s(&["storage", "swaps", "0", "device"]).as_deref(),
-            Some("vbd0s1b")
-        );
-        assert_eq!(
-            u(&["storage", "swaps", "0", "size_bytes"]),
-            Some(2048 * 512)
-        );
-        assert_eq!(
-            at(&["storage", "fstab"]).and_then(|f| f.as_array().map(Vec::len)),
-            Some(3)
-        );
-        assert!(at(&["storage", "disks", "0", "boot_code"]).is_some());
+        (tree, runner)
     }
 
-    /// Without the root's privilege, or without its tools' answers, the
-    /// report says less but still frames a dump: no disk it can't read, no
-    /// PFS names or newfs it wasn't told, no fstab it can't read.
+    /// The report of the system of TREE and RUNNER, its warnings and what it
+    /// asks, both in order.  What its frame warns of and asks comes last.
+    fn report_of(tree: &Tree, runner: FakeRunner) -> (Value, Vec<String>, Vec<String>) {
+        let calls = runner.calls.clone();
+        let sys = Sys::new(tree.root(), Box::new(runner), true);
+        let os = crate::osrel::parse("ID=dragonfly\nVERSION_ID=\"6.4\"\n");
+        let v = report(&sys, Family::DragonFly, Some(&os), "2026-12-04T00:00:00Z");
+        // (df is asked of paths in TREE.)
+        let root = tree.root().display().to_string();
+        let calls = calls
+            .borrow()
+            .iter()
+            .map(|c| c.replace(&root, ""))
+            .collect();
+        (v, sys.warnings(), calls)
+    }
+
+    /// swapctl is what the report asks last: where it gives no answer, this
+    /// is the last of the report's own warnings.
+    const NO_SWAPCTL: &str =
+        "`swapctl -l` gives no answer: this dump doesn't say what swap is active";
+
+    /// What V has at PATH ("disks/0/name"), on one line;
+    /// "" for nothing there.
+    fn at(v: &Value, path: &str) -> String {
+        let keys: Vec<&str> = path.split('/').collect();
+        v.at(&keys).map_or_else(String::new, Value::compact)
+    }
+
+    /// V has at each path of WANTS what is said of it.
+    fn assert_at(v: &Value, wants: &[(&str, &str)]) {
+        for (path, want) in wants {
+            assert_eq!(at(v, path), *want, "{path}");
+        }
+    }
+
+    /// The whole of what the report says of a system, and all it asks, in
+    /// order.  Mounts, fstab and swap are tied to their partitions, a PFS to
+    /// its HAMMER2's.
+    #[test]
+    fn report_of_a_dragonfly_system() {
+        let (tree, runner) = dfly_system("dfly-report");
+        let (v, _, calls) = report_of(&tree, runner);
+        assert_at(
+            &v,
+            &[
+                ("generated", r#""2026-12-04T00:00:00Z""#),
+                ("host/hostname", r#""dfly6""#),
+                ("os/family", r#""dragonfly""#),
+                ("os/version_id", r#""6.4""#),
+                ("firmware/mode", r#""bios""#),
+                (
+                    "boot",
+                    r#"{"loader":{"name":"dragonfly","firmware":"bios","evidence":["DragonFly's boot0/boot1/boot2"]},"loader_conf":"autoboot_delay=\"3\"\n"}"#,
+                ),
+            ],
+        );
+        // Compared as text, for the order of the keys and a message that can
+        // be read.
+        let want = STORAGE.replace("\"LABEL\"", &Value::from(LABEL).compact());
+        let want = crate::json::parse(&want).unwrap().pretty();
+        let got = v.get("storage").unwrap().pretty();
+        let differ = got.lines().zip(want.lines()).find(|(g, w)| g != w);
+        assert!(
+            got == want,
+            "first difference (got, wanted; None: one only goes on longer): {differ:?} in\n{got}"
+        );
+        let (asked, by_the_frame) = calls.split_at(11);
+        assert_eq!(
+            asked,
+            [
+                "hostname",
+                "sysctl -n kern.disks",
+                "diskinfo /dev/vbd0",
+                "mount -p",
+                "disklabel64 -r vbd0s1",
+                "dumpfs -m /dev/vbd0s1a",
+                "hammer2 pfs-list /",
+                // Not of devfs, which has no size.
+                "df -Pk /home",
+                "df -Pk /",
+                "df -Pk /boot",
+                "swapctl -l",
+            ]
+        );
+        let ours = ["disklabel64 ", "dumpfs ", "hammer2 ", "df ", "swapctl "];
+        let again = |call: &&String| ours.iter().any(|tool| call.starts_with(tool));
+        assert_eq!(by_the_frame.iter().find(again), None);
+    }
+
+    /// The report's storage of `dfly_system`, but for the label's text, `LABEL`
+    /// as disklabel64 printed it.
+    const STORAGE: &str = r#"{
+  "disks": [{
+    "name": "vbd0", "path": "/dev/vbd0", "kind": "disk",
+    "size_bytes": 8388608, "size": "8 MiB", "logical_sector_size": 512,
+    "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "00000000", "problems": []},
+    "partitions": [{
+      "name": "vbd0s1", "number": 1,
+      "start_lba": 2048, "sectors": 14336, "start_bytes": 1048576, "size_bytes": 7340032,
+      "type": "0x6c", "type_name": null, "bootable": true, "logical": false, "extended": false,
+      "uuid": "00000000-01", "content": null, "mounted_at": []
+    }],
+    "label_partitions": [{
+      "name": "vbd0s1a", "letter": "a", "slice": 1,
+      "start_bytes": 1081344, "size_bytes": 131072, "fstype": "4.2BSD",
+      "content": {
+        "type": "ufs", "usage": "filesystem", "uuid": "6a1b2c3d01020304", "label": null, "version": "2",
+        "superblock_offset": 65536, "block_size": 32768, "fragment_size": 4096,
+        "cylinder_groups": 4, "inodes_per_group": 1024, "minfree": 0, "optimization": "time",
+        "extended_attributes": false, "last_mounted_on": "/"
+      },
+      "newfs": "newfs -b 32768 -f 4096 -m 8 -o time -s 256 DEVICE",
+      "mounted_at": ["/boot"]
+    }, {
+      "name": "vbd0s1b", "letter": "b", "slice": 1,
+      "start_bytes": 1212416, "size_bytes": 1048576, "fstype": "swap",
+      "content": null, "mounted_at": []
+    }, {
+      "name": "vbd0s1d", "letter": "d", "slice": 1,
+      "start_bytes": 2260992, "size_bytes": 2097152, "fstype": "HAMMER2",
+      "content": {
+        "type": "hammer2", "usage": "filesystem", "uuid": "421a271d-d687-11f1-a493-010000000000",
+        "label": null, "version": "2", "volume_size": 13958643712, "volumes": 1
+      },
+      "pfs": ["LOCAL", "ROOT"],
+      "mounted_at": ["/", "/home"]
+    }],
+    "disklabels64": [{"slice": 1, "text": "LABEL"}],
+    "boot_code": {"kind": "none", "first_bytes": "00000000000000000000000000000000", "code_b64": null},
+    "mounted_at": []
+  }],
+  "mounts": [
+    {"target": "/home", "source": "vbd0s1d@HOME", "fstype": "hammer2", "options": "rw", "device": "vbd0s1d"},
+    {"target": "/", "source": "vbd0s1d@ROOT", "fstype": "hammer2", "options": "rw", "device": "vbd0s1d",
+     "size_bytes": 1024000, "used_bytes": 409600, "available_bytes": 512000},
+    {"target": "/dev", "source": "devfs", "fstype": "devfs", "options": "rw,nosymfollow", "device": null},
+    {"target": "/boot", "source": "/dev/vbd0s1a", "fstype": "ufs", "options": "rw", "device": "vbd0s1a"}
+  ],
+  "swaps": [
+    {"file": "/dev/vbd0s1b", "size_bytes": 1048576, "device": "vbd0s1b"},
+    {"file": "/swap", "size_bytes": 8192, "device": null}
+  ],
+  "fstab": [
+    {"spec": "vbd0s1d@ROOT", "file": "/", "type": "hammer2", "options": "rw", "freq": 1, "passno": 1,
+     "resolves_to": "vbd0s1d"},
+    {"spec": "/dev/vbd0s1b", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0,
+     "resolves_to": "vbd0s1b"},
+    {"spec": "proc", "file": "/proc", "type": "procfs", "options": "rw", "freq": 0, "passno": 0,
+     "resolves_to": null}
+  ]
+}"#;
+
+    /// What the disk's report has where one of its tools gives another answer,
+    /// or none.  That costs no warning, and the tool isn't asked again.
+    #[test]
+    fn a_tool_with_another_answer() {
+        let dumpfs = "dumpfs -m /dev/vbd0s1a";
+        let pfs_list = "hammer2 pfs-list /";
+        let mount = "mount -p";
+        let label = "disklabel64 -r vbd0s1";
+        let labelled = |lines: &str| Some(format!("partitions data base: 0x8000\n{lines}"));
+        let said = |text: &str| Some(text.to_string());
+        let sixteen: String = ('a'..='p').map(|c| format!("{c}: 1 0 x\n")).collect();
+        for (command, answer, path, want) in [
+            (dumpfs, None, "label_partitions/0/newfs", ""),
+            // No newfs in it.
+            (dumpfs, said("what?"), "label_partitions/0/newfs", "null"),
+            (pfs_list, None, "label_partitions/2/pfs", "[]"),
+            (
+                pfs_list,
+                said("a b header\n\nMASTER id\nMASTER id A B\n"),
+                "label_partitions/2/pfs",
+                r#"["A"]"#,
+            ),
+            // Not mounted, so its PFSs aren't asked for.
+            (mount, said(""), "label_partitions/2/pfs", ""),
+            // Mounted elsewhere, where hammer2 has no answer.
+            (
+                mount,
+                said("vbd0s1d@HOME /home hammer2 rw 0 0\n"),
+                "label_partitions/2/pfs",
+                "[]",
+            ),
+            // Mounted over itself: said twice.
+            (
+                mount,
+                said("/dev/vbd0s1a /x ufs rw 0 0\n/dev/vbd0s1a /x ufs rw 0 0\n"),
+                "label_partitions/0/mounted_at",
+                r#"["/x","/x"]"#,
+            ),
+            (label, None, "disklabels64", "[]"),
+            // A label without partitions is kept all the same.
+            (
+                label,
+                said("?"),
+                "disklabels64",
+                r#"[{"slice":1,"text":"?"}]"#,
+            ),
+            // As many as a label has.
+            (label, Some(sixteen), "label_partitions/15/letter", r#""p""#),
+            // A UFS whose superblock is just past the partition's end.
+            (
+                label,
+                labelled("a: 64 0 4.2BSD"),
+                "label_partitions/0/content",
+                "null",
+            ),
+            // UFS over an old HAMMER2: it isn't asked for PFSs.
+            (
+                label,
+                labelled("a: 128 3200 4.2BSD"),
+                "label_partitions/0/content/other_signatures",
+                r#"["hammer2"]"#,
+            ),
+            (
+                label,
+                labelled("a: 128 3200 4.2BSD"),
+                "label_partitions/0/pfs",
+                "",
+            ),
+            // LUKS over an old UFS, whatever the label says: no newfs.
+            (
+                label,
+                labelled("a: 128 3328 4.2BSD"),
+                "label_partitions/0/content/other_signatures",
+                r#"["ufs"]"#,
+            ),
+            (
+                label,
+                labelled("a: 128 3328 4.2BSD"),
+                "label_partitions/0/newfs",
+                "",
+            ),
+        ] {
+            let (tree, mut runner) = dfly_system("dfly-report-other");
+            runner.answers.remove("swapctl -l");
+            runner.answers.remove(command);
+            if let Some(answer) = &answer {
+                runner = runner.with(command, answer);
+            }
+            let (v, warnings, calls) = report_of(&tree, runner);
+            let case = format!("{command} says {answer:?}: {path}");
+            assert_eq!(at(&v, &format!("storage/disks/0/{path}")), want, "{case}");
+            assert_eq!(warnings[0], NO_SWAPCTL, "{case}");
+            let times = calls.iter().filter(|c| *c == command).count();
+            assert_eq!(times, 1, "{case}");
+        }
+    }
+
+    /// Disks come in the order of their names, whatever kern.disks' is: here
+    /// one that can't be opened, one without a table, which is mounted whole,
+    /// and `FreeBSD`'s, whose slice isn't asked for a disklabel64.
+    #[test]
+    fn report_of_several_disks() {
+        let tree = Tree::new("dfly-report-disks");
+        tree.file("/dev/vbd9", vec![0; DISK]);
+        tree.file("/dev/vbd10", mbr_disk(&[(0xa5, 2048, 14336)]));
+        let runner = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vbd10 vbd9 da1\n")
+            .with("diskinfo /dev/vbd10", DISKINFO)
+            .with("diskinfo /dev/vbd9", DISKINFO)
+            .with("diskinfo /dev/da1", DISKINFO)
+            .with(
+                "mount -p",
+                "/dev/vbd9 /whole ufs rw 0 0\n/dev/vbd10s1 /slice ufs rw 0 0\n/dev/da1 /none ufs rw 0 0\n",
+            );
+        let (v, warnings, calls) = report_of(&tree, runner);
+        assert_at(
+            v.get("storage").unwrap(),
+            &[
+                ("disks/0/name", r#""vbd9""#),
+                ("disks/0/partition_table", "null"),
+                ("disks/0/partitions", "[]"),
+                ("disks/0/label_partitions", "[]"),
+                ("disks/0/disklabels64", "[]"),
+                ("disks/0/boot_code", ""),
+                ("disks/0/mounted_at", r#"["/whole"]"#),
+                ("disks/1/name", r#""vbd10""#),
+                ("disks/1/partitions/0/mounted_at", r#"["/slice"]"#),
+                ("disks/1/disklabels64", "[]"),
+                ("disks/1/boot_code/kind", r#""none""#),
+                ("disks/1/mounted_at", "[]"),
+                ("disks/2", ""),
+                ("mounts/0/device", r#""vbd9""#),
+                ("mounts/1/device", r#""vbd10s1""#),
+                ("mounts/2/device", "null"),
+            ],
+        );
+        assert_eq!(warnings[..2], ["/dev/da1: can't read the disk", NO_SWAPCTL]);
+        assert!(!calls.iter().any(|c| c.starts_with("disklabel64")));
+    }
+
+    /// Each `DragonFly` slice of a disk is asked for its label, and the
+    /// partitions are told by the slice's number, though another slice comes
+    /// before it and one gives no answer.
+    #[test]
+    fn report_of_several_slices() {
+        let tree = Tree::new("dfly-report-slices");
+        tree.file(
+            "/dev/da0",
+            mbr_disk(&[
+                (0xa5, 2048, 2048),
+                (0x6c, 4096, 2048),
+                (0x6c, 6144, 2048),
+                (0x6c, 8192, 2048),
+            ]),
+        );
+        let runner = FakeRunner::default()
+            .with("sysctl -n kern.disks", "da0")
+            .with("diskinfo /dev/da0", DISKINFO)
+            .with("disklabel64 -r da0s2", "a: 8 0 x")
+            .with("disklabel64 -r da0s4", "b: 8 1 x");
+        let (v, _, mut calls) = report_of(&tree, runner);
+        assert_at(
+            v.at(&["storage", "disks", "0"]).unwrap(),
+            &[
+                ("partitions/0/name", r#""da0s1""#),
+                ("partitions/3/name", r#""da0s4""#),
+                ("label_partitions/0/name", r#""da0s2a""#),
+                ("label_partitions/0/slice", "2"),
+                ("label_partitions/0/start_bytes", "2097152"),
+                ("label_partitions/1/name", r#""da0s4b""#),
+                ("label_partitions/1/slice", "4"),
+                ("label_partitions/1/start_bytes", "4195328"),
+                (
+                    "disklabels64",
+                    r#"[{"slice":2,"text":"a: 8 0 x"},{"slice":4,"text":"b: 8 1 x"}]"#,
+                ),
+            ],
+        );
+        calls.retain(|c| c.starts_with("disklabel64"));
+        assert_eq!(
+            calls,
+            [
+                "disklabel64 -r da0s2",
+                "disklabel64 -r da0s3",
+                "disklabel64 -r da0s4"
+            ]
+        );
+    }
+
+    /// A disklabel64 says what it likes: a partition whose place overflows
+    /// is warned of and left out (`RustAudit1` H1-01), one that is past the
+    /// disk's end or there twice stays.
+    #[test]
+    fn report_of_a_damaged_label() {
+        // The last KiB of 64 bits is at 18014398509481983 KiB; the slice is
+        // at 1024 KiB.
+        let far_offsets = "a: 8 18014398509481983 x\nb: 18014398509481983 18014398509480959 x\nd: 8 18014398509480960 x\ne: 8 16 x\ne: 8 0 y\n";
+        let far_base = "partitions data base: 0xffffffffffefffff\na: 8 0 x\nb: 8 1 x\n";
+        for (label, parts, left_out) in [
+            (
+                far_offsets,
+                vec![
+                    r#""vbd0s1b" 18446744073709550592 18446744073709550592 "x" []"#,
+                    r#""vbd0s1e" 1064960 8192 "x" ["/e"]"#,
+                    r#""vbd0s1e" 1048576 8192 "y" ["/e"]"#,
+                ],
+                vec!["vbd0s1a", "vbd0s1d"],
+            ),
+            (
+                far_base,
+                vec![r#""vbd0s1a" 18446744073709551615 8192 "x" []"#],
+                vec!["vbd0s1b"],
+            ),
+        ] {
+            let (tree, mut runner) = dfly_system("dfly-report-damaged");
+            runner.answers.remove("swapctl -l");
+            let runner = runner
+                .with("mount -p", "/dev/vbd0s1e /e ufs rw 0 0\n")
+                .with("disklabel64 -r vbd0s1", label);
+            let (v, warnings, _) = report_of(&tree, runner);
+            let got: Vec<String> = v
+                .arr_at(&["storage", "disks", "0", "label_partitions"])
+                .iter()
+                .map(|p| {
+                    ["name", "start_bytes", "size_bytes", "fstype", "mounted_at"]
+                        .map(|key| at(p, key))
+                        .join(" ")
+                })
+                .collect();
+            assert_eq!(got, parts);
+            let mut want: Vec<String> = left_out
+                .iter()
+                .map(|p| format!("{p}: disklabel64's offset or size doesn't fit in 64 bits"))
+                .collect();
+            want.push(NO_SWAPCTL.to_string());
+            assert_eq!(warnings[..want.len()], want);
+        }
+    }
+
+    /// Without its tools' answers the report says less, and what it lacks,
+    /// but still frames a dump: a list is asked for once more, a disk read as
+    /// far as it goes.
     #[test]
     fn report_says_less_without_its_tools() {
-        let t = crate::testutil::Tree::new("dfly-report-less");
-        let sys = dfly_sys(&t, crate::sys::FakeRunner::default());
-        let v = report(&sys, Family::DragonFly, None, "x");
-        let lp = |i: &str, k: &str| {
-            v.at(&["storage", "disks", "0", "label_partitions", i, k])
-                .cloned()
-        };
-        assert!(lp("0", "content").is_some());
-        assert!(lp("0", "newfs").is_none());
-        assert!(lp("2", "pfs").is_some_and(|p| p == Value::Arr(Vec::new())));
-        // Not privileged: the disk can't be opened, and is said so.
-        let t2 = crate::testutil::Tree::new("dfly-report-unpriv");
-        t2.file("/dev/vbd0", dfly_disk());
-        let sys = Sys::new(
-            t2.root(),
-            Box::new(
-                crate::sys::FakeRunner::default()
-                    .with("sysctl -n kern.disks", "vbd0\n")
-                    .with(
-                        "diskinfo /dev/vbd0",
-                        "/dev/vbd0 blksize=512 offset=0x0 size=0x800000\n",
-                    ),
-            ),
-            false,
+        let tree = Tree::new("dfly-report-less");
+        tree.file("/dev/vbd0", dfly_disk());
+        // A file that can't be read as one.
+        tree.dir("/etc/fstab");
+        // The first sector of d.
+        crate::bytes::fail_read(&tree.p("/dev/vbd0"), (SLICE + BASE + (1152 << 10)) as u64);
+        let label = format!("{LABEL}  e: 8 18014398509481983 x\n");
+        let runner = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vbd0\n")
+            .with("diskinfo /dev/vbd0", DISKINFO)
+            .with("disklabel64 -r vbd0s1", &label);
+        let (v, warnings, calls) = report_of(&tree, runner);
+        assert_at(
+            &v,
+            &[
+                ("host/hostname", "null"),
+                ("boot/loader_conf", "null"),
+                ("storage/mounts", "[]"),
+                ("storage/swaps", "[]"),
+                ("storage/fstab", "null"),
+                (
+                    "storage/disks/0/label_partitions/0/content/type",
+                    r#""ufs""#,
+                ),
+                ("storage/disks/0/label_partitions/2/content", "null"),
+            ],
         );
-        let v = report(&sys, Family::DragonFly, None, "x");
         assert_eq!(
-            v.at(&["storage", "disks"])
-                .and_then(|d| d.as_array().map(Vec::len)),
-            Some(0)
+            warnings[..5],
+            [
+                "`mount -p` gives no answer: this dump doesn't say what is mounted, so make a new one",
+                "vbd0s1e: disklabel64's offset or size doesn't fit in 64 bits",
+                "/dev/vbd0: can't be read at byte 2260992 (Input/output error (os error 5)): this may leave out something that is on it",
+                "/etc/fstab can't be read (Is a directory (os error 21)), so this dump doesn't say which file systems the system mounts when it starts: a restore can't check that the restored system finds them; make a new dump once the file can be read",
+                NO_SWAPCTL,
+            ]
         );
-        assert_eq!(v.at(&["storage", "fstab"]), Some(&Value::Null));
-        assert!(
-            sys.warnings()
-                .iter()
-                .any(|w| w == "/dev/vbd0: can't read the disk"),
-            "{:?}",
-            sys.warnings()
+        assert_eq!(
+            calls[..9],
+            [
+                "hostname",
+                "sysctl -n kern.disks",
+                "diskinfo /dev/vbd0",
+                "mount -p",
+                "mount -p",
+                "disklabel64 -r vbd0s1",
+                "dumpfs -m /dev/vbd0s1a",
+                "swapctl -l",
+                "swapctl -l",
+            ]
+        );
+    }
+
+    /// Without root's privilege no disk can be opened, and each is said so.
+    /// An fstab that isn't there is no warning.
+    #[test]
+    fn report_without_privilege() {
+        let (tree, mut runner) = dfly_system("dfly-report-unpriv");
+        std::fs::remove_file(tree.p("/etc/fstab")).unwrap();
+        runner.answers.remove("swapctl -l");
+        let sys = Sys::new(tree.root(), Box::new(runner), false);
+        let v = report(&sys, Family::DragonFly, None, "x");
+        assert_at(
+            v.get("storage").unwrap(),
+            &[
+                ("disks", "[]"),
+                ("mounts/1/device", "null"),
+                ("fstab", "null"),
+            ],
+        );
+        assert_eq!(
+            sys.warnings()[..2],
+            ["/dev/vbd0: can't read the disk", NO_SWAPCTL]
         );
     }
 }

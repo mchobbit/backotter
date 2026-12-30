@@ -249,6 +249,41 @@ pub fn cycle(id: u64, d: &ui::Cycle) -> Obj {
         .set("cant", text(&d.cant))
 }
 
+/// The bytes a cut view keeps free for its note, which takes at most 65:
+/// 43 of words, 20 of a count and two quotes.
+const NOTE_ROOM: usize = 256;
+
+/// Only a view (the log) comes near OUT_MAX.  One that would pass it keeps
+/// its last lines that fit, after a note of how many were left out.  The
+/// note is sent even when the chrome and the buttons leave no room for it:
+/// only then is the message over OUT_MAX.
+pub fn view(id: u64, d: &ui::TextView) -> Obj {
+    // autorewritten
+    let view_of =
+        |lines: &[Clean]| dialog("view", id, &d.chrome, &d.buttons).set("lines", texts(lines));
+    let size = |lines: &[Clean]| line(view_of(lines)).len();
+    if size(&d.lines) <= OUT_MAX {
+        return view_of(&d.lines);
+    }
+    let mut room = OUT_MAX.saturating_sub(size(&[]) + NOTE_ROOM);
+    // The first line kept, so also how many are left out.
+    let mut first = d.lines.len();
+    for l in d.lines.iter().rev() {
+        // Escaped and in its quotes, and the comma before it.
+        let bytes = text(l).compact().len() + 1;
+        if bytes > room {
+            break;
+        }
+        room -= bytes;
+        first -= 1;
+    }
+    let note = format!("({first} earlier lines left out: too many to send)");
+    let mut lines = vec![Clean::ours(&note)];
+    lines.extend_from_slice(&d.lines[first..]);
+    view_of(&lines)
+}
+
+/// The first message, before any dialog.
 pub fn hello(dry_run: bool, version: &str, os: &str) -> Obj {
     Obj::new()
         .set("bko_rescue_ui", VERSION)
@@ -259,72 +294,69 @@ pub fn hello(dry_run: bool, version: &str, os: &str) -> Obj {
         .set("os", os)
 }
 
-/// A view's lines; when the line would pass OUT_MAX, its last lines that
-/// fit, after a first line saying how many were left out.
-pub fn view(id: u64, d: &ui::TextView) -> Obj {
-    let all = dialog("view", id, &d.chrome, &d.buttons).set("lines", texts(&d.lines));
-    if line(all.clone()).len() <= OUT_MAX {
-        return all;
-    }
-    // Room for the note line and the rest of the object, generously.
-    let base = line(dialog("view", id, &d.chrome, &d.buttons).set("lines", Value::Arr(Vec::new()))).len() + 256;
-    let mut room = OUT_MAX.saturating_sub(base);
-    let mut keep = 0;
-    for l in d.lines.iter().rev() {
-        let mut e = String::new();
-        crate::json::escape(l.as_str(), &mut e);
-        let n = e.len() + 1;
-        if n > room {
-            break;
-        }
-        room -= n;
-        keep += 1;
-    }
-    let left = d.lines.len() - keep;
-    let mut lines = vec![Clean::ours(&format!("({left} earlier lines left out: too many to send)"))];
-    lines.extend(d.lines[left..].iter().cloned());
-    dialog("view", id, &d.chrome, &d.buttons).set("lines", texts(&lines))
-}
-
-/// A tick: `text` None keeps the shown text.
+/// What progress dialog `id` shows now: `text` null keeps the text shown,
+/// `pct` null is no bar.
 pub fn tick(id: u64, new_text: Option<&Clean>, pct: Option<u8>, line: &Clean) -> Obj {
     Obj::new()
         .set("type", "tick")
         .set("id", id)
-        .set("text", new_text.map_or(Value::Null, text))
+        .set("text", new_text.map(text))
         .set("pct", pct)
         .set("line", text(line))
 }
 
+/// The last tick: progress dialog `id` has ended.
 pub fn tick_done(id: u64) -> Obj {
-    Obj::new().set("type", "tick").set("id", id).set("done", true)
+    Obj::new()
+        .set("type", "tick")
+        .set("id", id)
+        .set("done", true)
 }
 
-/// A `Tick::At` as a tick, for the golden.
+/// A `Tick` as its message, for the tests: `Pipe` skips a tick that says
+/// nothing new, so it calls the two above itself.  `next_ms` isn't sent.
 pub fn tick_of(id: u64, t: &Tick) -> Obj {
     match t {
-        Tick::At { text, pct, line, .. } => tick(id, text.as_ref(), *pct, line),
+        Tick::At {
+            text, pct, line, ..
+        } => tick(id, text.as_ref(), *pct, line),
         Tick::Done => tick_done(id),
     }
 }
 
+/// An answer that a person can give, but that dialog `id` doesn't take:
+/// `notice` says why, and the dialog stays.
 pub fn refused(id: u64, notice: &Clean) -> Obj {
-    Obj::new().set("type", "refused").set("id", id).set("notice", text(notice))
+    Obj::new()
+        .set("type", "refused")
+        .set("id", id)
+        .set("notice", text(notice))
 }
 
+/// An answer to dialog `id` (or null) that no person could have given, so
+/// the GUI's own fault.  `why` says what is wrong with it, never what it
+/// held: that may be a secret.
 pub fn error(id: Option<u64>, why: &str) -> Obj {
-    Obj::new().set("type", "error").set("id", id).set("why", why)
+    Obj::new()
+        .set("type", "error")
+        .set("id", id)
+        .set("why", why)
 }
 
+/// The app asked for a shell.  It takes an id and an answer, as a dialog
+/// does.
 pub fn shell(id: u64) -> Obj {
     Obj::new().set("type", "shell").set("id", id)
 }
 
+/// The last message; `code` is the exit status.  `why` is `done`, `quit`,
+/// `signal`, `faults`, or `version`, which alone has `want`: the version
+/// this side speaks.
 pub fn bye(why: &str, code: i32) -> Obj {
-    let o = Obj::new().set("type", "bye").set("why", why).set("code", code);
-    if why == "version" {
-        o.set("want", VERSION)
-    } else {
-        o
-    }
+    let want = (why == "version").then_some(VERSION);
+    Obj::new()
+        .set("type", "bye")
+        .set("why", why)
+        .set("code", code)
+        .set_some("want", want)
 }

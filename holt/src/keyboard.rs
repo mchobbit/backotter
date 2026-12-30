@@ -1,8 +1,10 @@
-//! The dump's `keyboard` section (holt-json.md, "The dump's new facts
-//! (J15)", `keyboard`; rescue-screens.md, "What the screens need from
-//! bko-holt", item 6): the machine's keyboard layout, so the stick can offer
-//! it before the repository password, and the layout its start-up prompt
-//! takes a disk passphrase in.
+//! The machine's keyboard layout, in the dump's `keyboard` section: for the
+//! rescue stick to offer before it asks for the repository password, and to
+//! say in which layout the start-up prompt takes a disk passphrase
+//! (docs/design/holt-json.md, `keyboard`; rescue-screens.md, "What the
+//! screens need from bko-holt", item 6).  Also two facts of `boot.initramfs`:
+//! the key files an initramfs opens containers with though crypttab doesn't
+//! name them (`encrypt_hook_key`, `dracut_key`).
 //!
 //! ```text
 //! "keyboard": {
@@ -23,54 +25,43 @@
 //! }
 //! ```
 //!
-//! - `console`: what the console loads at boot, in the platform's own name
-//!   (`native`: Linux's kbd keymap, FreeBSD's vt or DragonFly's syscons
-//!   keymap, wscons's encoding, illumos's layout), the file it came from,
-//!   and a keymap the boot entries put on the kernel command line
-//!   (Linux: /etc/kernel/cmdline, /etc/default/grub, BLS entries; never
-//!   /proc/cmdline, the running kernel's).
-//! - `xkb`: the system's X11 default (the X server's config, Debian's
-//!   /etc/default/keyboard, systemd's vconsole.conf `XKB*`).
-//! - `canonical`: the layout in XKB's names, `from` `xkb` or `console`
-//!   (a console name turned into XKB's by `TABLE` and its rules, as
-//!   systemd's kbd-model-map does on Linux); null when neither says.
+//! - `console`: what the console loads at boot: the file that says so
+//!   (`source`), the keymap's name in the platform's own words (`native`:
+//!   Linux's kbd keymap, FreeBSD's vt or `DragonFly`'s syscons keymap,
+//!   wscons's encoding, illumos's layout), and the keymap Linux's boot
+//!   entries put on the kernel command line (`cmdline`; null when they
+//!   disagree).
 //! - `boot_prompt`: where an encrypted system's passphrase is typed at
-//!   start-up (`initramfs`, `grub`, `loader`, `boot`, `system`: by the
-//!   running system after switch-root, `none`), by which `builder`, with
-//!   which `native` map, `us_fallback` when no map is loaded there (null:
-//!   not known), `why` in words, and `xkb` its layout in XKB's names when
-//!   known (US for `us_fallback`), for bko-rescue's "The keyboard at
-//!   start-up".  On Linux each container is placed (`linux_asks`): under
-//!   / or /usr, or crypttab's `initramfs`, the initramfs's; crypttab's
-//!   others the running system's; `noauto`, key files and random keys ask
-//!   nothing.  Two prompts in different layouts give no layout here; the
-//!   `prompts` list says which takes which.  Plymouth isn't told apart from
-//!   its initramfs: it takes the keymap the initramfs loaded.
-//! - `prompts`: each container a start-up prompt asks the passphrase of,
-//!   at each prompt that asks it (open question 34): `kind` (the plan's
-//!   key kind: `luks`, `zfs`, `geli`, `softraid`), `name` (the dm-crypt or
-//!   crypttab name, the ZFS encryption root, the GELI provider's device,
-//!   the softraid volume), `uuid` (LUKS's, the volume's DUID), `device`
-//!   (what it sits on), `where` and `xkb` as in `boot_prompt`.  In order:
-//!   GRUB's, the initramfs's, the running system's; a container GRUB opens
-//!   and the initramfs asks again is in it twice, unless the initramfs
-//!   has a key for it (crypttab's, `cryptkey=`, `rd.luks.key=`,
-//!   mkinitcpio's /crypto_keyfile.bin).  FreeBSD: the loader's for a
-//!   GELIBOOT provider, else `system`; OpenBSD: /'s volume only.  A
-//!   container it doesn't name isn't asked at start-up.  Empty when
-//!   nothing is asked; null when not known: the dump names no /, more
-//!   than 32 entries, or too big for the section.  It names nothing
-//!   `storage` doesn't.
+//!   start-up (`where`: `initramfs`, `grub`, `loader`, `boot`, `none`, or
+//!   `system`, the running system after switch-root), which `builder` made
+//!   that prompt, the `native` keymap it loads, `us_fallback` when it loads
+//!   none (null: not known), `why` in words, and its layout in XKB's names
+//!   when known (`xkb`; US for `us_fallback`).  Two prompts in different
+//!   layouts give none here: `prompts` says which takes which.  Plymouth isn't
+//!   told apart from its initramfs, whose keymap it takes.
+//! - `prompts`: each container whose passphrase is asked at start-up, at each
+//!   prompt that asks it: `kind` (the plan's key kind: `luks`, `zfs`, `geli`,
+//!   `softraid`), `name`, `uuid` and `device` (see `Ask`), `where` and `xkb` as
+//!   in `boot_prompt`.  In order: GRUB's, the initramfs's, the running
+//!   system's.  A container GRUB opens is in it twice when the initramfs asks
+//!   again, having no key for it.  Empty: nothing is asked.  Null: not known,
+//!   as the dump names no /, or the list is longer than 32 or too big for the
+//!   section.  It names nothing `storage` doesn't.
+//! - `xkb`: the system's X11 default (the X server's configuration, Debian's
+//!   /etc/default/keyboard, vconsole.conf's or sysconfig's XKB settings).
 //! - `desktop`: the users' own layouts (KDE's kxkbrc, GNOME's dconf, Xfce's
-//!   xfconf, sway, Hyprland, COSMIC), only with dump's
-//!   `--keyboard-desktop` (open question 3); a list of `{source, layouts}`,
-//!   deduplicated, with no user name or path, at most 16 lists of 8; null
-//!   without the flag or with no user's home to read.
-//! - `at_setup`: always null here: the backup tool's to fill, with the
-//!   layout the repository password was typed in at set-up.
+//!   xfconf, sway, Hyprland, COSMIC): lists of `{source, layouts}`, each once,
+//!   with no user name or path, at most 16 lists of 8.  Null without dump's
+//!   `--keyboard-desktop`, or with no user's home to read.
+//! - `at_setup`: always null here: the backup tool puts the layout in which the
+//!   repository password was typed at set-up.
+//! - `canonical`: the layout in XKB's names, `from` `xkb`, else from the
+//!   `console`'s keymap (`to_xkb`); null when neither says.
 //!
-//! Every field may be null.  Files only, but illumos's `svcprop`.  Haiku's
-//! `Key_map` is binary: null in version 1.
+//! `boot_prompt`, its `where` and `why`, and `notes` are always there; anything
+//! else may be null.  The section reads files only, and illumos's `svcprop`;
+//! `dracut_key` also has cryptsetup try the key file.  Haiku's `Key_map` is
+//! binary, and not read.
 
 use crate::json::{Obj, Value};
 use crate::lukskeys::CALAMARES_KEY_FILE;
@@ -83,15 +74,15 @@ const FILE_MAX: u64 = 64 << 10;
 const DCONF_MAX: u64 = 8 << 20;
 /// The most homes looked in with --keyboard-desktop.
 const HOMES_MAX: usize = 64;
-/// The most layouts kept of one desktop list, and the most lists kept:
-/// the section stays well under the stick's 16 KiB (`stick::SECTION_MAX`)
-/// whatever the users write (review of RT10l).
+/// The most layouts kept of one desktop list, and the most lists kept: the
+/// section stays well under the stick's 16 KiB (`stick::SECTION_MAX`)
+/// whatever the users write.
 const LAYOUTS_MAX: usize = 8;
 const DESKTOP_MAX: usize = 16;
 
-/// What the section needs besides the files: the family (None: Linux),
-/// the dump's initramfs builder (`boot.initramfs.generator`) and its
-/// `storage`, for whether a passphrase is asked at start-up.
+/// What the section needs besides the files: the family (None: Linux), the
+/// dump's initramfs builder (`boot.initramfs.generator`) and its `storage`,
+/// which says whether a passphrase is asked at start-up.
 pub(crate) struct Input<'a> {
     pub(crate) fam: Option<Family>,
     pub(crate) generator: Option<&'a str>,
@@ -1887,204 +1878,204 @@ fn both_prompts(first: Prompt, later: &Prompt) -> Prompt {
 // ---- the users' desktops (--keyboard-desktop) ---------------------------------
 
 /// The homes of the users who can log in: /etc/passwd's, uid 1000 and up
-/// (illumos's useradd: 100 and up), below 60000, whose home is a
-/// directory.
+/// (illumos's useradd: 100 and up), below 60000, whose home is a directory.
 fn homes(sys: &Sys, fam: Option<Family>) -> Vec<String> {
-    let first: u32 = if fam == Some(Family::Illumos) { 100 } else { 1000 };
-    let Some(t) = small(sys, "/etc/passwd") else {
-        return Vec::new();
+    // autorewritten
+    let first_uid = if fam == Some(Family::Illumos) { 100 } else { 1000 };
+    let home = |line: &str| {
+        let fields: Vec<&str> = line.split(':').collect();
+        let [_, _, uid, _, _, home, ..] = fields[..] else {
+            return None;
+        };
+        let logs_in = (first_uid..60000).contains(&uid.parse::<u32>().ok()?);
+        let usable = home.starts_with('/') && home.len() > 1 && !home.contains("..");
+        (logs_in && usable).then(|| home.trim_end_matches('/').to_string())
     };
-    let mut v: Vec<String> = t
-        .lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split(':').collect();
-            let uid: u32 = f.get(2)?.parse().ok()?;
-            let home = *f.get(5)?;
-            ((first..60000).contains(&uid) && home.starts_with('/') && home.len() > 1 && !home.contains(".."))
-                .then(|| home.trim_end_matches('/').to_string())
-        })
-        .filter(|h| sys.is_dir(h))
-        .collect();
-    v.sort();
-    v.dedup();
-    v.truncate(HOMES_MAX);
-    v
+    let passwd = small(sys, "/etc/passwd").unwrap_or_default();
+    let mut homes: Vec<String> = passwd.lines().filter_map(home).filter(|h| sys.is_dir(h)).collect();
+    homes.sort();
+    homes.dedup();
+    homes.truncate(HOMES_MAX);
+    homes
 }
 
 /// XKB layouts from two comma lists, in order (`de,us` and `nodeadkeys,`).
 fn pairs(layouts: &str, variants: Option<&str>) -> Vec<Xkb> {
-    let vs: Vec<&str> = variants.map(|v| v.split(',').collect()).unwrap_or_default();
+    let mut variants = variants.unwrap_or("").split(',');
     layouts
         .split(',')
-        .enumerate()
-        .filter_map(|(i, l)| {
-            let l = l.trim();
-            xkb_name(l).then(|| {
-                let v = vs
-                    .get(i)
-                    .map(|v| v.trim())
-                    .filter(|v| xkb_name(v))
-                    .map(str::to_string);
-                (l.to_string(), v)
-            })
-        })
+        .filter_map(|l| first_xkb(l, variants.next()))
         .collect()
+}
+
+/// `pairs` of the two lists VALUE finds under these keys; none without layouts.
+fn pairs_at<'a>(value: impl Fn(&str) -> Option<&'a str>, layouts: &str, variants: &str) -> Vec<Xkb> {
+    value(layouts).map_or_else(Vec::new, |l| pairs(l, value(variants)))
 }
 
 /// KDE's kxkbrc: [Layout] `LayoutList`, `VariantList`, when `Use` isn't false.
 fn kxkbrc(t: &str) -> Vec<Xkb> {
-    let mut sect = "";
-    let (mut layouts, mut variants, mut use_) = (None, None, true);
-    for l in t.lines() {
-        let l = l.trim();
-        if l.starts_with('[') {
-            sect = l;
-            continue;
-        }
-        if sect != "[Layout]" {
-            continue;
-        }
-        match l.split_once('=') {
-            Some(("LayoutList", v)) => layouts = Some(v.to_string()),
-            Some(("VariantList", v)) => variants = Some(v.to_string()),
-            Some(("Use", v)) => use_ = v.trim() != "false",
-            _ => {}
+    // autorewritten
+    let mut section = "";
+    let (mut layouts, mut variants, mut used) = (None, None, true);
+    for line in t.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[Layout]" {
+            match line.split_once('=') {
+                Some(("LayoutList", v)) => layouts = Some(v),
+                Some(("VariantList", v)) => variants = Some(v),
+                Some(("Use", v)) => used = v.trim() != "false",
+                _ => {}
+            }
         }
     }
-    match (use_, layouts) {
-        (true, Some(l)) => pairs(&l, variants.as_deref()),
-        _ => Vec::new(),
-    }
+    layouts.filter(|_| used).map_or_else(Vec::new, |l| pairs(l, variants))
 }
 
-/// Xfce's xfconf keyboard-layout.xml: `XkbLayout` and `XkbVariant`.
+/// Xfce's xfconf keyboard-layout.xml: the properties `XkbLayout` and
+/// `XkbVariant`.
 fn xfconf(t: &str) -> Vec<Xkb> {
-    let prop = |name: &str| -> Option<String> {
-        let at = t.find(&format!("name=\"{name}\""))?;
-        let rest = &t[at..];
-        let end = rest.find('>')?;
-        let v = rest[..end].split("value=\"").nth(1)?;
-        Some(v.split('"').next()?.to_string())
+    let property = |name: &str| {
+        let (_, rest) = t.split_once(&format!("name=\"{name}\""))?;
+        let (tag, _) = rest.split_once('>')?;
+        tag.split("value=\"").nth(1)?.split('"').next()
     };
-    prop("XkbLayout").map_or_else(Vec::new, |l| pairs(&l, prop("XkbVariant").as_deref()))
+    pairs_at(property, "XkbLayout", "XkbVariant")
 }
 
-/// sway's `input ... xkb_layout de,us` and Hyprland's `kb_layout = de,us`.
+/// sway's `input ... xkb_layout de,us` and Hyprland's `kb_layout = de,us`: the
+/// first of each key with a value.
 fn wm_config(t: &str, layout_key: &str, variant_key: &str) -> Vec<Xkb> {
-    let find = |k: &str| -> Option<String> {
-        t.lines()
-            .map(|l| l.split('#').next().unwrap_or("").trim())
-            .filter_map(|l| {
-                let at = l.find(k)?;
-                let rest = l[at + k.len()..].trim_start();
-                let rest = rest.strip_prefix('=').unwrap_or(rest).trim();
-                let v = rest
-                    .trim_end_matches('}')
-                    .trim()
-                    .trim_matches(|c| c == '"' || c == '\'');
-                (!v.is_empty()).then(|| v.to_string())
-            })
-            .next()
+    // autorewritten
+    let value = |key: &str| {
+        settings(t).find_map(|line| {
+            let (_, rest) = line.split_once(key)?;
+            let rest = rest.trim_start();
+            let value = rest.strip_prefix('=').unwrap_or(rest).trim();
+            // `input * { xkb_layout "de" }` may be all on one line.
+            let value = value.trim_end_matches('}').trim().trim_matches(['"', '\'']);
+            (!value.is_empty()).then_some(value)
+        })
     };
-    find(layout_key).map_or_else(Vec::new, |l| pairs(&l, find(variant_key).as_deref()))
+    pairs_at(value, layout_key, variant_key)
 }
 
 /// COSMIC's `xkb_config` (RON): `layout: "de,us", variant: "nodeadkeys,"`.
 fn cosmic(t: &str) -> Vec<Xkb> {
-    let field = |k: &str| -> Option<String> {
-        let at = t.find(&format!("{k}:"))?;
-        let rest = &t[at + k.len() + 1..];
-        let s = rest.split('"').nth(1)?;
-        Some(s.to_string())
-    };
-    field("layout").map_or_else(Vec::new, |l| pairs(&l, field("variant").as_deref()))
+    let field = |name: &str| t.split_once(&format!("{name}:"))?.1.split('"').nth(1);
+    pairs_at(field, "layout", "variant")
 }
 
-/// GNOME's input sources from a dconf database (`~/.config/dconf/user`, a
-/// GVDB file): `/org/gnome/desktop/input-sources/sources`, an `a(ss)` of
-/// ("xkb", "de+nodeadkeys") and the like; other kinds (ibus) left out.
+/// GNOME's input sources from a dconf database (`~/.config/dconf/user`, a GVDB
+/// file): `/org/gnome/desktop/input-sources/sources`, an `a(ss)` of ("xkb",
+/// "de+nodeadkeys") and the like; other kinds (ibus) left out.
 fn dconf(b: &[u8]) -> Vec<Xkb> {
-    gvdb_value(b, "/org/gnome/desktop/input-sources/sources")
-        .and_then(|(v, ty)| (ty == b"a(ss)").then(|| array_ss(v)))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(kind, _)| kind == "xkb")
+    // autorewritten
+    let sources = match gvdb_value(b, "/org/gnome/desktop/input-sources/sources") {
+        Some((value, b"a(ss)")) => array_ss(value),
+        _ => Vec::new(),
+    };
+    let layouts = sources.into_iter().filter(|(kind, _)| *kind == "xkb");
+    layouts
         .filter_map(|(_, id)| {
-            let (l, v) = id.split_once('+').map_or((id.as_str(), None), |(l, v)| (l, Some(v)));
-            xkb_name(l).then(|| {
-                (
-                    l.to_string(),
-                    v.filter(|v| xkb_name(v)).map(str::to_string),
-                )
-            })
+            let (layout, variant) = id.split_once('+').unwrap_or((id, ""));
+            checked_xkb(layout, variant)
         })
         .collect()
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+/// A GVDB file (`GLib`'s `gvdb-format.h`, little-endian only) and the items of its
+/// root hash table.
+struct Gvdb<'a> {
+    file: &'a [u8],
+    items: &'a [[u8; 24]],
 }
 
-/// A GVDB file's value for KEY (GLib's gvdb-format.h, little-endian only):
-/// the variant's bytes and its type string.
+/// One item: its key is its parent's (`u32::MAX`: it has none) and its own part.
+#[derive(Clone, Copy)]
+struct GvdbItem<'a> {
+    parent: u32,
+    key_part: &'a [u8],
+    kind: u8,
+    /// Where in the file its value starts and ends.
+    value: (usize, usize),
+}
+
+impl<'a> Gvdb<'a> {
+    /// None too for a damaged file, or one of more items than any user's.
+    fn of(file: &'a [u8]) -> Option<Self> {
+        // autorewritten
+        const ITEMS_MAX: usize = 1 << 20;
+        if !file.starts_with(b"GVariant") {
+            return None;
+        }
+        let root = file.get(offset(file, 16)..offset(file, 20))?;
+        // Before the items: the two counts, the bloom filter, the buckets.
+        let bloom_words = offset(root, 0) & 0x07ff_ffff;
+        let tables = bloom_words.checked_add(offset(root, 4))?.checked_mul(4)?;
+        let (items, _) = root.get(8..)?.get(tables..)?.as_chunks();
+        (items.len() <= ITEMS_MAX).then_some(Self { file, items })
+    }
+
+    /// Item I; None when there is none, or its key isn't in the file.
+    fn item(&self, i: usize) -> Option<GvdbItem<'a>> {
+        let item = self.items.get(i)?;
+        let key_len = usize::from(crate::bytes::le16(item, 12));
+        Some(GvdbItem {
+            parent: crate::bytes::le32(item, 4),
+            key_part: self.file.get(offset(item, 8)..)?.get(..key_len)?,
+            kind: item[14],
+            value: (offset(item, 16), offset(item, 20)),
+        })
+    }
+
+    /// Whether KEY is ITEM's whole key: its parents' parts, then its own.  Not
+    /// when its parents are damaged.
+    fn has_key(&self, mut item: GvdbItem<'a>, mut key: &[u8]) -> bool {
+        // autorewritten
+        /// The most items a key is put together from: a damaged file's parents may
+        /// go round in a circle.
+        const PARTS_MAX: usize = 64;
+        for _ in 0..PARTS_MAX {
+            let Some(before) = key.strip_suffix(item.key_part) else {
+                return false;
+            };
+            if item.parent == u32::MAX {
+                return before.is_empty();
+            }
+            let Some(parent) = self.item(item.parent as usize) else {
+                return false;
+            };
+            (item, key) = (parent, before);
+        }
+        false
+    }
+}
+
+/// The 32-bit little-endian offset, length or count at AT of B (0 past its end).
+fn offset(b: &[u8], at: usize) -> usize {
+    crate::bytes::le32(b, at) as usize
+}
+
+/// A GVDB file's value for KEY: the variant's bytes and its type string.  None
+/// also when an item before KEY's is damaged.
 fn gvdb_value<'a>(b: &'a [u8], key: &str) -> Option<(&'a [u8], &'a [u8])> {
-    if b.get(..8)? != b"GVariant" {
-        return None;
-    }
-    let (rs, re) = (u32_at(b, 16)? as usize, u32_at(b, 20)? as usize);
-    let root = b.get(rs..re)?;
-    let n_bloom = (u32_at(root, 0)? & 0x07ff_ffff) as usize;
-    let n_buckets = u32_at(root, 4)? as usize;
-    let items_at = 8usize.checked_add(n_bloom.checked_mul(4)?)?.checked_add(n_buckets.checked_mul(4)?)?;
-    let items = root.get(items_at..)?;
-    let n = items.len() / 24;
-    if n > 1 << 20 {
-        return None;
-    }
-    // Each item's key is its parent's key and its own part.
-    let part = |i: usize| -> Option<(u32, &'a [u8], u8, usize, usize)> {
-        let it = items.get(i * 24..i * 24 + 24)?;
-        let parent = u32::from_le_bytes(it[4..8].try_into().ok()?);
-        let ks = u32::from_le_bytes(it[8..12].try_into().ok()?) as usize;
-        let kl = usize::from(u16::from_le_bytes(it[12..14].try_into().ok()?));
-        let ty = it[14];
-        let vs = u32::from_le_bytes(it[16..20].try_into().ok()?) as usize;
-        let ve = u32::from_le_bytes(it[20..24].try_into().ok()?) as usize;
-        Some((parent, b.get(ks..ks.checked_add(kl)?)?, ty, vs, ve))
-    };
-    let full = |mut i: usize| -> Option<Vec<u8>> {
-        let mut parts: Vec<&[u8]> = Vec::new();
-        for _ in 0..64 {
-            let (parent, k, ..) = part(i)?;
-            parts.push(k);
-            if parent == u32::MAX {
-                parts.reverse();
-                return Some(parts.concat());
-            }
-            i = parent as usize;
-            if i >= n {
-                return None;
-            }
+    // autorewritten
+    let gvdb = Gvdb::of(b)?;
+    for i in 0..gvdb.items.len() {
+        let item = gvdb.item(i)?;
+        if item.kind == b'v' && gvdb.has_key(item, key.as_bytes()) {
+            // A serialised variant: the value, a nul, its type.
+            let variant = b.get(item.value.0..item.value.1)?;
+            let nul = variant.iter().rposition(|c| *c == 0)?;
+            return Some((&variant[..nul], &variant[nul + 1..]));
         }
-        None
-    };
-    for i in 0..n {
-        let (_, k, ty, vs, ve) = part(i)?;
-        if ty != b'v' || !key.as_bytes().ends_with(k) {
-            continue;
-        }
-        if full(i).as_deref() != Some(key.as_bytes()) {
-            continue;
-        }
-        // A serialised variant: the value, a nul, its type.
-        let v = b.get(vs..ve)?;
-        let nul = v.iter().rposition(|c| *c == 0)?;
-        return Some((&v[..nul], &v[nul + 1..]));
     }
     None
 }
 
-/// The size of a GVariant container's framing offsets.
+/// The size of the framing offsets of a `GVariant` container of N bytes.
 fn offset_size(n: usize) -> usize {
     match n {
         0..=0xff => 1,
@@ -2093,124 +2084,133 @@ fn offset_size(n: usize) -> usize {
     }
 }
 
+/// The little-endian number of SIZE bytes at AT.
 fn read_off(b: &[u8], at: usize, size: usize) -> Option<usize> {
-    let s = b.get(at..at + size)?;
-    let mut n: usize = 0;
-    for (i, x) in s.iter().enumerate() {
-        n |= usize::from(*x) << (8 * i);
-    }
-    Some(n)
+    let bytes = b.get(at..at + size)?.iter().enumerate();
+    Some(bytes.fold(0, |n, (i, x)| n | usize::from(*x) << (8 * i)))
 }
 
-/// A serialised GVariant `a(ss)`.
-fn array_ss(v: &[u8]) -> Vec<(String, String)> {
-    let n = v.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let os = offset_size(n);
-    let Some(fo) = read_off(v, n - os, os).filter(|f| *f <= n - os) else {
+/// A serialised `GVariant` container without its last framing offset, and that
+/// offset, which must point into the rest.
+fn last_offset(container: &[u8]) -> Option<(&[u8], usize)> {
+    let size = offset_size(container.len());
+    let at = container.len().checked_sub(size)?;
+    let offset = read_off(container, at, size).filter(|o| *o <= at)?;
+    Some((&container[..at], offset))
+}
+
+/// A serialised `GVariant` `a(ss)`: the tuples, then where each of them ends.  At
+/// most its first `TUPLES_MAX`, and those before a damaged end.
+fn array_ss(v: &[u8]) -> Vec<(&str, &str)> {
+    // autorewritten
+    const TUPLES_MAX: usize = 64;
+    // The last tuple ends where the offsets start.
+    let Some((_, offsets)) = last_offset(v) else {
         return Vec::new();
     };
-    let count = (n - fo) / os;
-    let mut out = Vec::new();
+    let size = offset_size(v.len());
+    let mut tuples = Vec::new();
     let mut start = 0;
-    for i in 0..count.min(64) {
-        let Some(end) = read_off(v, fo + i * os, os).filter(|e| *e >= start && *e <= fo) else {
+    for at in (offsets..v.len()).step_by(size).take(TUPLES_MAX) {
+        let Some(end) = read_off(v, at, size).filter(|end| (start..=offsets).contains(end)) else {
             break;
         };
-        if let Some(t) = tuple_ss(&v[start..end]) {
-            out.push(t);
-        }
+        tuples.extend(tuple_ss(&v[start..end]));
         start = end;
     }
-    out
+    tuples
 }
 
-/// A serialised GVariant `(ss)`: the first string's end is the tuple's last
-/// framing offset.
-fn tuple_ss(t: &[u8]) -> Option<(String, String)> {
-    let n = t.len();
-    let os = offset_size(n);
-    let e1 = read_off(t, n.checked_sub(os)?, os)?;
-    let a = t.get(..e1)?;
-    let b = t.get(e1..n - os)?;
-    let s = |x: &[u8]| -> Option<String> {
-        let x = x.strip_suffix(&[0])?;
-        std::str::from_utf8(x).ok().map(str::to_string)
-    };
-    Some((s(a)?, s(b)?))
+/// A serialised `GVariant` `(ss)`: two strings, each with its nul, and where the
+/// first ends.
+fn tuple_ss(t: &[u8]) -> Option<(&str, &str)> {
+    fn text(with_nul: &[u8]) -> Option<&str> {
+        std::str::from_utf8(with_nul.strip_suffix(&[0])?).ok()
+    }
+    let (strings, first_end) = last_offset(t)?;
+    let (first, second) = strings.split_at(first_end);
+    Some((text(first)?, text(second)?))
 }
 
-/// The users' desktop layouts (--keyboard-desktop): per kind of desktop
-/// config, every user's list as found, the same list once; at most
-/// `DESKTOP_MAX` lists of `LAYOUTS_MAX` (true: some left out).  Null when
-/// no user's home is there to read (a /home not mounted, or encrypted).
-/// The users' files are read with `Sys::read_user_file`: no link in
-/// their last part followed, no FIFO waited on.
+/// The desktops' lists of layouts, each kept once, with its source.
+#[derive(Default)]
+struct DesktopLists {
+    kept: Vec<(&'static str, Vec<Xkb>)>,
+    /// Something was left out: more than `DESKTOP_MAX` lists, or `LAYOUTS_MAX`
+    /// layouts in one.
+    cut: bool,
+}
+
+impl DesktopLists {
+    fn add(&mut self, source: &'static str, layouts: Vec<Xkb>) {
+        // autorewritten
+        let mut list: Vec<Xkb> = Vec::new();
+        for xkb in layouts {
+            if list.contains(&xkb) {
+                continue;
+            }
+            if list.len() == LAYOUTS_MAX {
+                self.cut = true;
+                break;
+            }
+            list.push(xkb);
+        }
+        let entry = (source, list);
+        if entry.1.is_empty() || self.kept.contains(&entry) {
+            return;
+        }
+        if self.kept.len() == DESKTOP_MAX {
+            self.cut = true;
+        } else {
+            self.kept.push(entry);
+        }
+    }
+}
+
+/// The users' desktop layouts (--keyboard-desktop), and whether some were left
+/// out (`DesktopLists`).  Null when no user's home is there to read (a /home not
+/// mounted, or encrypted).  The files are the users' own, so they are read with
+/// `Sys::read_user_file`: no link in their last part followed, no FIFO waited
+/// on.
 fn desktop(sys: &Sys, fam: Option<Family>) -> (Value, bool) {
+    // autorewritten
     type Reader = fn(&str) -> Vec<Xkb>;
-    const FILES: &[(&str, &str, Reader)] = &[
+    const FILES: [(&str, &str, Reader); 5] = [
         ("kxkbrc", ".config/kxkbrc", kxkbrc),
         (
             "xfconf",
             ".config/xfce4/xfconf/xfce-perchannel-xml/keyboard-layout.xml",
             xfconf,
         ),
-        ("sway", ".config/sway/config", |t| wm_config(t, "xkb_layout", "xkb_variant")),
+        ("sway", ".config/sway/config", |t| {
+            wm_config(t, "xkb_layout", "xkb_variant")
+        }),
         ("hyprland", ".config/hypr/hyprland.conf", |t| {
             wm_config(t, "kb_layout", "kb_variant")
         }),
-        (
-            "cosmic",
-            ".config/cosmic/com.system76.CosmicComp/v1/xkb_config",
-            cosmic,
-        ),
+        ("cosmic", ".config/cosmic/com.system76.CosmicComp/v1/xkb_config", cosmic),
     ];
     let homes = homes(sys, fam);
     if homes.is_empty() {
         return (Value::Null, false);
     }
-    let mut seen: Vec<(String, Vec<Xkb>)> = Vec::new();
-    let mut cut = false;
-    let mut add = |source: &str, l: Vec<Xkb>| {
-        let mut d: Vec<Xkb> = Vec::new();
-        for x in l {
-            if !d.contains(&x) {
-                if d.len() == LAYOUTS_MAX {
-                    cut = true;
-                    break;
-                }
-                d.push(x);
+    let mut lists = DesktopLists::default();
+    for home in homes {
+        for (source, file, layouts) in FILES {
+            if let Some(text) = sys.read_user_file(&format!("{home}/{file}"), FILE_MAX) {
+                lists.add(source, layouts(&String::from_utf8_lossy(&text)));
             }
         }
-        if !d.is_empty() && !seen.iter().any(|(s, x)| s == source && *x == d) {
-            if seen.len() == DESKTOP_MAX {
-                cut = true;
-            } else {
-                seen.push((source.to_string(), d));
-            }
-        }
-    };
-    for h in homes {
-        for (source, rel, read) in FILES {
-            if let Some(b) = sys.read_user_file(&format!("{h}/{rel}"), FILE_MAX) {
-                add(source, read(&String::from_utf8_lossy(&b)));
-            }
-        }
-        if let Some(b) = sys.read_user_file(&format!("{h}/.config/dconf/user"), DCONF_MAX) {
-            add("dconf", dconf(&b));
+        if let Some(database) = sys.read_user_file(&format!("{home}/.config/dconf/user"), DCONF_MAX) {
+            lists.add("dconf", dconf(&database));
         }
     }
-    let v = seen.into_iter()
-        .map(|(source, l)| {
-            Obj::new()
-                .set("source", source)
-                .set("layouts", l.into_iter().map(xkb_obj).collect::<Vec<_>>())
-                .build()
-        })
-        .collect::<Vec<_>>();
-    (v.into(), cut)
+    let list = |(source, layouts): (&str, Vec<Xkb>)| {
+        let layouts: Vec<Value> = layouts.into_iter().map(xkb_obj).collect();
+        Obj::new().set("source", source).set("layouts", layouts).build()
+    };
+    let kept: Vec<Value> = lists.kept.into_iter().map(list).collect();
+    (kept.into(), lists.cut)
 }
 
 fn xkb_obj(x: Xkb) -> Value {
@@ -2221,128 +2221,138 @@ fn xkb_obj(x: Xkb) -> Value {
 
 /// The `keyboard` section of the system SYS.
 pub(crate) fn json(sys: &Sys, inp: &Input<'_>) -> Value {
+    // autorewritten
     let mut notes: Vec<String> = Vec::new();
     let console = match inp.fam {
         None => linux_console(sys),
-        Some(f) => other_console(sys, f),
+        Some(fam) => other_console(sys, fam),
     };
-    let x = xkb(sys, inp.fam);
-    let xkb_first = x.as_ref().and_then(|c| first_xkb(c.layout.as_deref()?, c.variant.as_deref()));
-    let console_xkb = console.native.as_deref().and_then(|n| {
-        let r = to_xkb(inp.fam, n);
-        if r.is_none() {
-            notes.push(format!("the console keymap {n} isn't in bko-holt's table"));
-        }
-        r
-    });
-    let canonical = match (&xkb_first, &console_xkb) {
-        (Some(k), _) => Some((k.clone(), "xkb")),
-        (None, Some((k, note))) => {
-            notes.extend(note.clone());
-            Some((k.clone(), "console"))
-        }
-        (None, None) => None,
-    };
-    let (p, list) = boot_prompt(sys, inp, &console);
-    if p.us_fallback == Some(true) {
-        if let Some(((l, _), _)) = &canonical {
-            if l != "us" {
-                notes.push(format!("the start-up prompt uses US: {}", p.why));
-            }
-        }
+    let x11 = xkb(sys, inp.fam);
+    let canonical = canonical_layout(inp.fam, x11.as_ref(), &console, &mut notes);
+    let (prompt, entries) = boot_prompt(sys, inp, &console);
+    if prompt.us_fallback == Some(true) && canonical.as_ref().is_some_and(|((layout, _), _)| layout != "us") {
+        notes.push(format!("the start-up prompt uses US: {}", prompt.why));
     }
-    if inp.fam == Some(Family::Haiku) {
+    let haiku = inp.fam == Some(Family::Haiku);
+    if haiku {
         notes.push("Haiku's Key_map is binary: not read in version 1".to_string());
     }
-    let desktop = if sys.keyboard_desktop() && inp.fam != Some(Family::Haiku) {
-        let (d, cut) = desktop(sys, inp.fam);
-        if cut {
-            notes.push(format!(
-                "the users' desktop layouts are cut to {DESKTOP_MAX} lists of {LAYOUTS_MAX}"
-            ));
-        }
-        d
+    let (desktop_lists, cut) = if sys.keyboard_desktop() && !haiku {
+        desktop(sys, inp.fam)
     } else {
-        Value::Null
+        (Value::Null, false)
     };
-    if p.where_ != "none" && p.xkb.is_none() && p.why.starts_with("two start-up prompts") {
+    if cut {
+        notes.push(format!(
+            "the users' desktop layouts are cut to {DESKTOP_MAX} lists of {LAYOUTS_MAX}"
+        ));
+    }
+    // `both_prompts` says so.  By the words, since the dumps have always had it so:
+    // a prompt of one container whose own name begins with them, in a layout that
+    // isn't known, gets the note too.
+    if prompt.xkb.is_none() && prompt.why.starts_with("two start-up prompts") {
         notes.push("two start-up prompts take different layouts: prompts says which takes which".to_string());
     }
-    // More than PROMPTS_MAX: null, not cut (review of open question 34: a
-    // cut list would say a container isn't asked, or is asked at one
-    // prompt only); bko-rescue then takes `boot_prompt`.
-    let list = list.filter(|v| {
-        let fits = v.len() <= PROMPTS_MAX;
-        if !fits {
-            notes.push(format!("more than {PROMPTS_MAX} start-up prompts: prompts is null"));
+    let prompts = prompts_json(entries, &mut notes);
+    let mut section = Obj::new()
+        .set("console", console_json(console))
+        .set("boot_prompt", prompt_json(prompt))
+        .set("prompts", prompts)
+        .set("xkb", x11.map(x11_json))
+        .set("desktop", desktop_lists)
+        .set("at_setup", Value::Null)
+        .set("canonical", canonical.map(canonical_json))
+        .set("notes", notes.clone())
+        .build();
+    // The section must fit the stick's 16 KiB or it is dropped whole: long names
+    // that JSON escapes can pass it, so `prompts` goes first.
+    if section.get_arr("prompts").is_some() && section.compact().len() > crate::stick::SECTION_MAX {
+        notes.push("the start-up prompts don't fit the section: prompts is null".to_string());
+        section.put("prompts", Value::Null);
+        section.put("notes", notes);
+    }
+    section
+}
+
+/// The layout in XKB's names, and whose it is: X11's, else the console's.
+fn canonical_layout(
+    fam: Option<Family>,
+    x11: Option<&XkbConf>,
+    console: &Console,
+    notes: &mut Vec<String>,
+) -> Option<(Xkb, &'static str)> {
+    // autorewritten
+    let of_x11 = x11.and_then(|c| first_xkb(c.layout.as_deref()?, c.variant.as_deref()));
+    let of_console = console.native.as_deref().and_then(|keymap| {
+        let xkb = to_xkb(fam, keymap);
+        if xkb.is_none() {
+            notes.push(format!("the console keymap {keymap} isn't in bko-holt's table"));
         }
-        fits
+        xkb
     });
-    let prompts = list.map(|v| {
-        v.into_iter()
-            .map(|e| {
-                Obj::new()
-                    .set("kind", e.ask.kind)
-                    .set("name", e.ask.name)
-                    .set("uuid", e.ask.uuid)
-                    .set("device", e.ask.device)
-                    .set("where", e.where_)
-                    .set("xkb", e.xkb.map(xkb_obj))
-                    .build()
-            })
-            .collect::<Vec<Value>>()
-    });
-    let console_v = (console.source.is_some() || console.cmdline.is_some()).then(|| {
-        Obj::new()
-            .set("source", console.source)
-            .set("native", console.native)
-            .set("cmdline", console.cmdline)
-    });
-    let xkb_v = x.map(|c| {
+    if let Some(xkb) = of_x11 {
+        return Some((xkb, "xkb"));
+    }
+    let (xkb, note) = of_console?;
+    notes.extend(note);
+    Some((xkb, "console"))
+}
+
+fn console_json(c: Console) -> Option<Obj> {
+    (c.source.is_some() || c.cmdline.is_some()).then(|| {
         Obj::new()
             .set("source", c.source)
-            .set("model", c.model)
-            .set("layout", c.layout)
-            .set("variant", c.variant)
-            .set("options", c.options)
-    });
-    let doc = |prompts: Option<Vec<Value>>, notes: &[String]| {
-        Obj::new()
-            .set("console", console_v.clone())
-            .set(
-                "boot_prompt",
-                Obj::new()
-                    .set("where", p.where_)
-                    .set("builder", p.builder.clone())
-                    .set("native", p.native.clone())
-                    .set("us_fallback", p.us_fallback)
-                    .set("why", p.why.clone())
-                    .set("xkb", p.xkb.clone().map(xkb_obj)),
-            )
-            .set("prompts", prompts)
-            .set("xkb", xkb_v.clone())
-            .set("desktop", desktop.clone())
-            .set("at_setup", Value::Null)
-            .set(
-                "canonical",
-                canonical.clone().map(|((l, v), from)| {
-                    Obj::new()
-                        .set("layout", l)
-                        .set("variant", v)
-                        .set("from", from)
-                }),
-            )
-            .set("notes", notes.to_vec())
-            .build()
-    };
-    let whole = doc(prompts.clone(), &notes);
-    // The section must fit the stick's 16 KiB or it is dropped whole:
-    // long names JSON escapes can pass it, so `prompts` goes first.
-    if prompts.is_some() && whole.compact().len() > crate::stick::SECTION_MAX {
-        notes.push("the start-up prompts don't fit the section: prompts is null".to_string());
-        return doc(None, &notes);
+            .set("native", c.native)
+            .set("cmdline", c.cmdline)
+    })
+}
+
+fn prompt_json(p: Prompt) -> Obj {
+    Obj::new()
+        .set("where", p.where_)
+        .set("builder", p.builder)
+        .set("native", p.native)
+        .set("us_fallback", p.us_fallback)
+        .set("why", p.why)
+        .set("xkb", p.xkb.map(xkb_obj))
+}
+
+/// `prompts`.  More than `PROMPTS_MAX` give null, not a cut list, which would say
+/// that a container isn't asked for, or at one prompt only; bko-rescue then takes
+/// `boot_prompt`.
+fn prompts_json(entries: Option<Vec<Entry>>, notes: &mut Vec<String>) -> Option<Vec<Obj>> {
+    let entries = entries?;
+    if entries.len() > PROMPTS_MAX {
+        notes.push(format!("more than {PROMPTS_MAX} start-up prompts: prompts is null"));
+        return None;
     }
-    whole
+    Some(entries.into_iter().map(entry_json).collect())
+}
+
+fn entry_json(e: Entry) -> Obj {
+    Obj::new()
+        .set("kind", e.ask.kind)
+        .set("name", e.ask.name)
+        .set("uuid", e.ask.uuid)
+        .set("device", e.ask.device)
+        .set("where", e.where_)
+        .set("xkb", e.xkb.map(xkb_obj))
+}
+
+fn x11_json(c: XkbConf) -> Obj {
+    Obj::new()
+        .set("source", c.source)
+        .set("model", c.model)
+        .set("layout", c.layout)
+        .set("variant", c.variant)
+        .set("options", c.options)
+}
+
+fn canonical_json(((layout, variant), from): (Xkb, &str)) -> Obj {
+    Obj::new()
+        .set("layout", layout)
+        .set("variant", variant)
+        .set("from", from)
 }
 
 #[cfg(test)]

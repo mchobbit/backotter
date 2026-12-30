@@ -367,7 +367,7 @@ fn pfs_names(sys: &Sys, point: &str) -> Vec<String> {
         .collect()
 }
 
-/// The report's mounts, each with its size and space used (RT10m).
+/// The report's mounts, each with its size and space used (`RT10m`).
 fn mounts_json(sys: &Sys, mounted: &[Mount]) -> Vec<Value> {
     // autorewritten
     let mut json: Vec<Value> = mounted
@@ -730,7 +730,7 @@ display block size: 1024
     /// diskinfo's answer for a test disk.
     const DISKINFO: &str = "blksize=512 offset=0x0 size=0x800000 8.00 MB\n";
 
-    /// A system on `dfly_disk`, and its tools' answers.  / answers df (RT10m),
+    /// A system on `dfly_disk`, and its tools' answers.  / answers df (`RT10m`),
     /// /home and /boot don't.
     fn dfly_system(tag: &str) -> (Tree, FakeRunner) {
         let tree = Tree::new(tag);
@@ -931,7 +931,7 @@ display block size: 1024
         let label = "disklabel64 -r vbd0s1";
         let labelled = |lines: &str| Some(format!("partitions data base: 0x8000\n{lines}"));
         let said = |text: &str| Some(text.to_string());
-        let sixteen: String = ('a'..='p').map(|c| format!("{c}: 1 0 x\n")).collect();
+        let sixteen: Vec<String> = ('a'..='p').map(|c| format!("{c}: 1 0 x\n")).collect();
         for (command, answer, path, want) in [
             (dumpfs, None, "label_partitions/0/newfs", ""),
             // No newfs in it.
@@ -968,7 +968,12 @@ display block size: 1024
                 r#"[{"slice":1,"text":"?"}]"#,
             ),
             // As many as a label has.
-            (label, Some(sixteen), "label_partitions/15/letter", r#""p""#),
+            (
+                label,
+                Some(sixteen.concat()),
+                "label_partitions/15/letter",
+                r#""p""#,
+            ),
             // A UFS whose superblock is just past the partition's end.
             (
                 label,

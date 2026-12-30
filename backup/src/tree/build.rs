@@ -774,92 +774,103 @@ fn apply(p: &str, _: &bko_holt::load::rootmeta::RootMeta) -> bko_holt::load::roo
     }
 }
 
-/// The live mount SRC is the whole of E's file system: its root, a btrfs
-/// subvolume's own root (the dump's `subvol`), a ZFS dataset's root.  Its type and
-/// source are the dump's.
-fn check_source(e: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
+/// The mount SRC is the whole of ENTRY's file system: its root, a btrfs
+/// subvolume's own root (the dump's `subvol`), a ZFS dataset's root.  Its
+/// type is the dump's, and a live one's source too (HOW, `Built`'s, is
+/// `live`); a view's root is the one the run made it of.
+///
+/// # Errors
+///
+/// Failed: another type or source is mounted there now, or a view has
+/// another root.  Refused (`tree_partial`): the mount shows a directory of
+/// the file system, or another btrfs subvolume than the dump's.
+fn check_source(entry: &Entry, src: &Mount, how: &str) -> Result<(), Stop> {
+    // autorewritten
+    let Entry {
+        path,
+        fstype,
+        source,
+        ..
+    } = entry;
+    let at = &src.target;
     // A view the run made: its file system's type, and exactly the root
     // (the snapshot, or the live subvolume) it was made of.
-    if let Origin::View(v) | Origin::Nested(v) = &e.origin {
-        if src.fstype != e.fstype || src.root != v.root {
+    if let Origin::View(v) | Origin::Nested(v) = &entry.origin {
+        if src.fstype != *fstype || src.root != v.root {
             return Err(failed(format!(
-                "{}: {} is a {} mount of {} now, not the {} view of {} the run made",
-                e.path, v.at, src.fstype, src.root, e.fstype, v.root
+                "{path}: {} is a {} mount of {} now, not the {fstype} view of {} the run made",
+                v.at, src.fstype, src.root, v.root
             )));
         }
         return Ok(());
     }
-    if src.fstype != e.fstype {
+    if src.fstype != *fstype {
         return Err(failed(format!(
-            "{}: {} is a {} mount now, not the dump's {}",
-            e.path, src.target, src.fstype, e.fstype
+            "{path}: {at} is a {} mount now, not the dump's {fstype}",
+            src.fstype
         )));
     }
-    if how == "live" && src.source != e.source {
+    // A hint's mount may name its device otherwise.
+    if how == "live" && src.source != *source {
         return Err(failed(format!(
-            "{}: {} is mounted from {} now, not the dump's {}",
-            e.path, src.target, src.source, e.source
+            "{path}: {at} is mounted from {} now, not the dump's {source}",
+            src.source
         )));
     }
-    let whole = match src.fstype.as_str() {
-        "btrfs" => {
-            src.is_subvolume_root()
-                && match (&e.subvol, src.btrfs_subvol()) {
-                    (Some(want), Some(have)) => want.trim_matches('/') == have.trim_matches('/'),
-                    _ => true,
-                }
-        }
+    let whole = if src.fstype == "btrfs" {
+        // The dump's subvolume, where both are known.
+        let known = entry.subvol.as_deref().zip(src.btrfs_subvol());
+        src.is_subvolume_root()
+            && known.is_none_or(|(want, have)| want.trim_matches('/') == have.trim_matches('/'))
+    } else {
         // A dataset's own mount shows its root, `/`, as any other's.
-        _ => src.root == "/",
+        src.root == "/"
     };
     if !whole {
         return Err(refused(
             "tree_partial",
             format!(
-                "{} ({} {}): {} shows {} of it, not its root, so the backup would take that directory for the whole file system: mount its root there",
-                e.path, e.fstype, e.source, src.target, src.root
+                "{path} ({fstype} {source}): {at} shows {} of it, not its root, so the backup would take that directory for the whole file system: mount its root there",
+                src.root
             ),
         ));
     }
     Ok(())
 }
 
-/// The read-only mount H makes, at DIR: its command (the bundle's
-/// bko-holt, its last word DIR), or the system's mount.
+/// The read-only mount H makes, at DIR, for the entry at PATH: its command
+/// (the bundle's bko-holt, its last word DIR), or the system's mount.
+///
+/// # Errors
+///
+/// It couldn't be run, failed or took too long, mounted nothing at DIR, or
+/// what it mounted can't be made read-only.
 fn mount_hint(h: &super::Hint, dir: &str, holt: &Program, path: &str) -> Result<(), Stop> {
-    // The command is `bko-holt SUB ARG... MOUNTPOINT` (sources.rs): the
-    // bundle's bko-holt runs SUB with its arguments, DIR for MOUNTPOINT.
-    // No `--archiver`: ro-mount and xfs-mount run no archiver and take none.
-    let out = if let Some(c) = &h.command {
-        let mut args: Vec<String> = c[1..c.len() - 1].to_vec();
+    // autorewritten
+    use crate::tool;
+    let (ran, shown) = if let Some(c) = &h.command {
+        // The command is `bko-holt SUB ARG... MOUNTPOINT` (sources.rs): the
+        // bundle's bko-holt runs SUB with its arguments, DIR for MOUNTPOINT.
+        // No `--archiver`: ro-mount and xfs-mount run no archiver and take none.
+        let mut args = c[1..c.len() - 1].to_vec();
         args.push(dir.to_string());
-        crate::tool::run(holt, &args, HINT_TIMEOUT)
-            .map(|o| (o, format!("{} {}", holt.name().display(), args.join(" "))))
+        let shown = format!("{} {}", holt.name().display(), args.join(" "));
+        (tool::run(holt, &args, HINT_TIMEOUT), shown)
     } else {
         let args = ["-t", &h.fstype, "-o", &h.options, "--", &h.device, dir];
-        crate::tool::system("mount", &args, HINT_TIMEOUT)
-            .map(|o| (o, crate::tool::shown("mount", &args)))
-    }
-    .map_err(|e| failed(format!("{path}: {e}")))?;
-    if !out.0.ok() {
-        return Err(failed(format!("{path}: {}", out.0.why(&out.1))));
+        let shown = tool::shown("mount", &args);
+        (tool::system("mount", &args, HINT_TIMEOUT), shown)
+    };
+    let ran = ran.map_err(|e| failed(format!("{path}: {e}")))?;
+    if !ran.ok() {
+        return Err(failed(format!("{path}: {}", ran.why(&shown))));
     }
     let table = mount_table()?;
-    let Some(m) = top_at(&table, dir) else {
-        return Err(failed(format!(
-            "{path}: `{}` mounted nothing at {dir}",
-            out.1
-        )));
-    };
+    let m = top_at(&table, dir)
+        .ok_or_else(|| failed(format!("{path}: `{shown}` mounted nothing at {dir}")))?;
     if !has_opt(&m.options, "ro") {
-        sys::mount(
-            None,
-            dir,
-            None,
-            sys::MS_REMOUNT | sys::MS_BIND | sys::MS_RDONLY,
-            None,
-        )
-        .map_err(|e| {
+        let read_only = sys::MS_REMOUNT | sys::MS_BIND | sys::MS_RDONLY;
+        sys::mount(None, dir, None, read_only, None).map_err(|e| {
             failed(format!(
                 "{path}: its mount at {dir} isn't read-only and can't be made so: {e}"
             ))

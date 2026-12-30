@@ -616,57 +616,60 @@ fn volume(lvs: &BTreeSet<(String, String)>, device: &str) -> bool {
 /// What device-mapper calls DEVICE, by the path itself or by one of udev's
 /// links: its name, or after `dm-uuid-` its id, `CRYPT-LUKS2-...`.
 fn mapped(device: &str) -> Option<&str> {
-    let mut dirs = ["/dev/mapper/", volumes::BY_NAME, "/dev/disk/by-id/dm-uuid-"].iter();
-    dirs.find_map(|d| device.strip_prefix(d))
+    let dirs = ["/dev/mapper/", volumes::BY_NAME, "/dev/disk/by-id/dm-uuid-"];
+    dirs.iter().find_map(|dir| device.strip_prefix(dir))
 }
 
 /// `mpatha`; or, without `user_friendly_names`, the disk's WWID.  Each also
 /// with a partition's number.
 fn multipath(name: &str) -> bool {
     // `part1-mpath-...`: a partition's id.
-    let whole = name.strip_prefix("part");
-    let whole = whole.map(|n| n.trim_start_matches(|c: char| c.is_ascii_digit()));
-    let whole = whole.and_then(|n| n.strip_prefix('-')).unwrap_or(name);
-    // An NVMe disk by its serial, `nvme.1af4-6465-...`, or its EUI.
-    let nvme = ["nvme.", "eui.", "uuid."].iter();
-    let nvme = nvme.filter_map(|p| name.strip_prefix(p));
-    let hex = |c: &str| c.starts_with(|c: char| c.is_ascii_hexdigit());
-    // `scsi_id` puts the kind before the number: 3 is NAA's, 2 EUI-64's.
-    let wwid = |first: &str, digits: usize| {
-        let id = name
-            .strip_prefix(first)
-            .and_then(|n| n.split_at_checked(digits));
-        id.is_some_and(|(id, rest)| id.bytes().all(|b| b.is_ascii_hexdigit()) && is_part(rest))
+    let whole = name.strip_prefix("part").and_then(|n| {
+        let after = n.trim_start_matches(|c: char| c.is_ascii_digit());
+        after.strip_prefix('-')
+    });
+    whole.unwrap_or(name).starts_with("mpath") || nvme(name) || wwid(name)
+}
+
+/// An `NVMe` disk by its serial, `nvme.1af4-6465-...`, its EUI or its UUID.
+fn nvme(name: &str) -> bool {
+    let mut kinds = ["nvme.", "eui.", "uuid."].iter();
+    let id = kinds.find_map(|k| name.strip_prefix(k));
+    id.is_some_and(|id| id.starts_with(|c: char| c.is_ascii_hexdigit()))
+}
+
+/// `scsi_id` puts the kind before the number: 3 is NAA's, 2 EUI-64's.
+fn wwid(name: &str) -> bool {
+    let is = |kind: char, digits| {
+        let number = name.strip_prefix(kind);
+        let number = number.and_then(|n| n.split_at_checked(digits));
+        number.is_some_and(|(n, rest)| n.bytes().all(|b| b.is_ascii_hexdigit()) && is_part(rest))
     };
-    whole.starts_with("mpath")
-        || nvme.into_iter().any(hex)
-        || wwid("3", 32)
-        || wwid("3", 16)
-        || wwid("2", 16)
+    is('3', 32) || is('3', 16) || is('2', 16)
 }
 
 /// What `kpartx` puts after a disk's name for a partition, or nothing.
 fn is_part(rest: &str) -> bool {
     let mut before = ["-part", "_part", "p"].iter();
-    let number = before.find_map(|p| rest.strip_prefix(p));
-    let number = number.map_or(rest, |n| if n.is_empty() { "?" } else { n });
-    number.len() <= 3 && number.bytes().all(|b| b.is_ascii_digit())
+    let number = before.find_map(|p| rest.strip_prefix(p)).unwrap_or(rest);
+    let is_number = matches!(number.len(), 1..=3) && number.bytes().all(|b| b.is_ascii_digit());
+    rest.is_empty() || is_number
 }
 
+/// The set of a BIOS by its name, or by its id.
 fn dmraid(name: &str) -> bool {
-    const SETS: [&str; 12] = [
-        "adaptec_", "asr_", "ddf1_", "hpt37x_", "hpt45x_", "isw_", "jmicron_", "lsi_", "nvidia_",
-        "pdc_", "sil_", "via_",
+    const STARTS: [&str; 13] = [
+        "DMRAID-", "adaptec_", "asr_", "ddf1_", "hpt37x_", "hpt45x_", "isw_", "jmicron_", "lsi_",
+        "nvidia_", "pdc_", "sil_", "via_",
     ];
-    name.starts_with("DMRAID-") || SETS.iter().any(|s| name.starts_with(s))
+    STARTS.iter().any(|s| name.starts_with(s))
 }
 
 /// Mapped devices that come and go with a program: a partition in a file,
 /// Docker's, and those `os-prober` looks into other systems with.
 fn harmless(name: &str) -> bool {
-    ["loop", "docker-", "osprober-"]
-        .iter()
-        .any(|s| name.starts_with(s))
+    let mut starts = ["loop", "docker-", "osprober-"].iter();
+    starts.any(|s| name.starts_with(s))
 }
 
 #[cfg(test)]

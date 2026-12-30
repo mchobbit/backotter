@@ -12,11 +12,13 @@
 //!
 //! The backup's tree is the three partitions, and nothing under `/`:
 //! `/run/tinyhat/boot` (p2, the initramfs's own mount point, which it
-//! detaches), `/run/tinyhat/esp` (p1, which nothing mounts) and `/persist`
-//! (THDATA, where tinyhat-persist.service mounts it).  storage.
-//! `backup_sources` is replaced by them, each not mounted there with the
-//! read-only mount a backup makes for it.  dump reads p2 through a
-//! read-only mount of its own, p1 off the partition (`crate::fatfs`).
+//! detaches), `/run/tinyhat/esp` (p1, which nothing mounts there: the udev
+//! rule automounts it at /media/NAME) and `/persist` (THDATA, where
+//! tinyhat-persist.service mounts it).  They replace
+//! `storage.backup_sources`, each not mounted there with the read-only
+//! mount a backup makes for it (p1 is read at /media/NAME too).  dump reads
+//! p2 through a read-only mount of its own, p1 off the partition
+//! (`crate::fatfs`).
 //!
 //! Live (`live`), the running system is told by os-release's ID=tinyhat;
 //! offline (`offline`, `dump --disk` from the rescue system), by the disk:
@@ -83,7 +85,8 @@ pub mod code {
     pub const MACHINE_SAVE_FILE: &str = "machine_save_file";
     /// No THDATA: mode `none`, or never booted (nothing is kept).
     pub const NO_THDATA: &str = "no_thdata";
-    /// /persist is mounted, but not from the THDATA on the Tiny Hat disk.
+    /// Live: the THDATA on the Tiny Hat disk isn't mounted at /persist
+    /// (something else is, or nothing).
     pub const PERSIST_NOT_THDATA: &str = "persist_not_thdata";
     /// An aarch64 or rpi4 image (or one with no arch.cfg).
     pub const ARCH: &str = "arch";
@@ -122,15 +125,12 @@ pub mod code {
 
 /// arch.cfg's `set tinyhat_arch=VALUE` (quotes dropped).
 pub fn parse_arch_cfg(text: &str) -> Option<String> {
-    text.lines().find_map(|l| {
-        let l = l.trim();
-        let v = l
-            .strip_prefix("set ")
-            .unwrap_or(l)
-            .trim()
-            .strip_prefix("tinyhat_arch=")?;
-        let v = v.trim().trim_matches(['"', '\'']);
-        (!v.is_empty()).then(|| v.to_string())
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let assignment = line.strip_prefix("set ").unwrap_or(line).trim();
+        let value = assignment.strip_prefix("tinyhat_arch=")?;
+        let value = value.trim().trim_matches(['"', '\'']);
+        (!value.is_empty()).then(|| value.to_string())
     })
 }
 
@@ -149,8 +149,9 @@ pub struct SquashfsSuper {
 /// The superblock at B's start (its first 96 bytes), None for anything
 /// but squashfs ("hsqs", little-endian).
 pub fn parse_squashfs_super(b: &[u8]) -> Option<SquashfsSuper> {
+    // autorewritten
     use crate::bytes::{le16, le32, le64};
-    if b.len() < 96 || &b[..4] != b"hsqs" {
+    if b.len() < 96 || !b.starts_with(b"hsqs") {
         return None;
     }
     Some(SquashfsSuper {
@@ -165,6 +166,7 @@ pub fn parse_squashfs_super(b: &[u8]) -> Option<SquashfsSuper> {
 
 /// squashfs's compressor ids.
 pub fn compression_name(id: u16) -> &'static str {
+    // autoreviewed: original kept
     match id {
         1 => "gzip",
         2 => "lzma",
@@ -188,15 +190,18 @@ pub fn root_dir_name(mkfs_time: u32) -> String {
 }
 
 /// A bzImage's version string's first word (the setup header's `HdrS` at
-/// 0x202, at 0x20e the offset less 0x200 of the string).
+/// 0x202, at 0x20e the offset less 0x200 of the string, which ends with a
+/// NUL; no more than 256 bytes of it are looked at).
 pub fn bzimage_version(b: &[u8]) -> Option<String> {
-    if b.get(0x202..0x206) != Some(b"HdrS".as_slice()) {
+    // autorewritten
+    if b.get(0x202..0x206)? != b"HdrS" {
         return None;
     }
-    let at = usize::from(u16::from_le_bytes([*b.get(0x20e)?, *b.get(0x20f)?])) + 0x200;
-    let s = b.get(at..b.len().min(at + 256))?;
-    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
-    String::from_utf8_lossy(&s[..end])
+    let offset = crate::bytes::le16(b.get(0x20e..0x210)?, 0);
+    let text = b.get(0x200 + usize::from(offset)..)?;
+    let text = &text[..text.len().min(256)];
+    let version = text.split(|&c| c == 0).next()?;
+    String::from_utf8_lossy(version)
         .split_whitespace()
         .next()
         .map(str::to_string)
@@ -204,17 +209,16 @@ pub fn bzimage_version(b: &[u8]) -> Option<String> {
 
 /// The persistence mode the kernel's command line asks for, as
 /// `/usr/lib/tinyhat/persist` reads it: `stick` unless `tinyhat.persist=`
-/// says otherwise; `tinyhat.nopersist` is `none`.
+/// says otherwise; `tinyhat.nopersist` is `none`.  The last such word wins.
 pub fn cmdline_mode(cmdline: &str) -> String {
-    let mut mode = "stick".to_string();
-    for a in cmdline.split_whitespace() {
-        if a == "tinyhat.nopersist" {
-            mode = "none".into();
-        } else if let Some(m) = a.strip_prefix("tinyhat.persist=").filter(|m| !m.is_empty()) {
-            mode = m.to_string();
-        }
-    }
-    mode
+    let mut words = cmdline.split_whitespace().rev();
+    let mode = words.find_map(|word| match word {
+        "tinyhat.nopersist" => Some("none"),
+        _ => word
+            .strip_prefix("tinyhat.persist=")
+            .filter(|mode| !mode.is_empty()),
+    });
+    mode.unwrap_or("stick").to_string()
 }
 
 /// A pacman database directory's name, `NAME-PKGVER-PKGREL`, as
@@ -222,25 +226,39 @@ pub fn cmdline_mode(cmdline: &str) -> String {
 pub fn pacman_dir(d: &str) -> Option<(String, String)> {
     let (rest, rel) = d.rsplit_once('-')?;
     let (name, ver) = rest.rsplit_once('-')?;
-    (!name.is_empty() && !ver.is_empty() && !rel.is_empty())
-        .then(|| (name.to_string(), format!("{ver}-{rel}")))
+    let whole = !name.is_empty() && !ver.is_empty() && !rel.is_empty();
+    whole.then(|| (name.to_string(), format!("{ver}-{rel}")))
 }
 
 /// The database directories `unsquashfs -l SFS var/lib/pacman/local` lists
-/// (`squashfs-root/var/lib/pacman/local/DIR/...`).
+/// (`squashfs-root/var/lib/pacman/local/DIR/...`), sorted, each once.
 pub fn squashfs_pacman_dirs(listing: &str) -> Vec<String> {
-    let mut out: Vec<String> = listing
-        .lines()
-        .filter_map(|l| {
-            let rest = l.trim().strip_prefix("squashfs-root/")?;
-            let rest = rest.strip_prefix(PACMAN_LOCAL)?.strip_prefix('/')?;
-            let d = rest.split('/').next()?;
-            (!d.is_empty()).then(|| d.to_string())
-        })
-        .collect();
-    out.sort();
-    out.dedup();
-    out
+    // autorewritten
+    let dir_of = |line: &str| -> Option<String> {
+        let path = line.trim().strip_prefix("squashfs-root/")?;
+        let entry = path.strip_prefix(PACMAN_LOCAL)?.strip_prefix('/')?;
+        let dir = entry.split('/').next()?;
+        (!dir.is_empty()).then(|| dir.to_string())
+    };
+    let mut dirs: Vec<String> = listing.lines().filter_map(dir_of).collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
+/// LOWER's database directories with the upper's ENTRIES over them, sorted:
+/// a directory added, a whiteout (true) taking the lower's away.
+pub fn merge_upper(mut lower: Vec<String>, entries: &[(String, bool)]) -> Vec<String> {
+    // autorewritten
+    for (dir, whiteout) in entries {
+        if *whiteout {
+            lower.retain(|d| d != dir);
+        } else if !lower.contains(dir) {
+            lower.push(dir.clone());
+        }
+    }
+    lower.sort();
+    lower
 }
 
 // ---- finding the disk ---------------------------------------------------
@@ -465,7 +483,12 @@ fn with_read<R: Default>(
     };
     let through = snap
         .as_ref()
-        .map(|x| format!(" (through {}, a throwaway snapshot of it where its log is replayed)", x.dev))
+        .map(|x| {
+            format!(
+                " (through {}, a throwaway snapshot of it where its log is replayed)",
+                x.dev
+            )
+        })
         .unwrap_or_default();
     let words = RoMountWords {
         cant_make: format!("Tiny Hat: can't make {own} to read {label} ({dev})"),
@@ -685,7 +708,14 @@ fn sources_of(f: &Found, live: bool, logs: &Logs) -> Vec<BackupSource> {
         let dev = node(p);
         let replay = !logs.of(&dev).is_some_and(crate::xfslog::Log::plain);
         let cmd = ["bko-holt", "xfs-mount", dev.as_str(), at].map(str::to_string);
-        source(p, at, OWN_XFS_OPTIONS, replay.then(|| cmd.to_vec()), note, false)
+        source(
+            p,
+            at,
+            OWN_XFS_OPTIONS,
+            replay.then(|| cmd.to_vec()),
+            note,
+            false,
+        )
     };
     let mut sources = vec![xfs(&f.boot, BOOT_AT, BOOT_NOTE)];
     if let Some(p) = &f.esp {
@@ -870,20 +900,6 @@ fn offline_packages(sys: &Sys, sfs: &str, upper: Option<&str>) -> Option<Vec<(St
     let mut out: Vec<(String, String)> = dirs.iter().filter_map(|d| pacman_dir(d)).collect();
     out.sort();
     Some(out)
-}
-
-/// LOWER's database directories with the upper's ENTRIES over them: a
-/// directory added, a whiteout (true) taking the lower's away.
-pub fn merge_upper(mut lower: Vec<String>, entries: &[(String, bool)]) -> Vec<String> {
-    for (d, gone) in entries {
-        if *gone {
-            lower.retain(|x| x != d);
-        } else if !lower.contains(d) {
-            lower.push(d.clone());
-        }
-    }
-    lower.sort();
-    lower
 }
 
 fn packages_json(source: &str, list: &[(String, String)]) -> Value {

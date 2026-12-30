@@ -628,26 +628,29 @@ impl Media for Fixture {
         Ok(self.markers.get(dev).cloned().flatten())
     }
 
+    /// The partition's folder.  Nothing keeps a read-only mount from being
+    /// written to: `mounts` tells which it was.
     fn mount(&mut self, dev: &str, rw: bool) -> Result<PathBuf, String> {
+        // autorewritten
         assert!(self.mounted.is_none(), "one mount at a time");
-        let p = self
-            .parts
-            .get(dev)
-            .ok_or_else(|| format!("{dev}: no such partition"))?;
-        if p.broken {
+        let Some(part) = self.parts.get(dev) else {
+            return Err(format!("{dev}: no such partition"));
+        };
+        if part.broken {
             return Err(format!("{dev}: wrong fs type, bad superblock"));
         }
-        self.log
-            .push(format!("{dev} {}", if rw { "rw" } else { "ro" }));
+        let how = if rw { "rw" } else { "ro" };
+        self.log.push(format!("{dev} {how}"));
         self.mounted = Some(dev.into());
-        Ok(p.files.path().to_path_buf())
+        Ok(part.files.path().to_path_buf())
     }
 
     fn unmount(&mut self) -> Result<(), String> {
+        // autorewritten
         let dev = self.mounted.take().ok_or("nothing mounted")?;
         self.pack(&dev);
-        if let Some(f) = self.after_unmount.take() {
-            f(self);
+        if let Some(then) = self.after_unmount.take() {
+            then(self);
         }
         if self.unmount_fails {
             return Err("umount: target is busy".into());
@@ -657,11 +660,11 @@ impl Media for Fixture {
 
     fn stick_json_step(&mut self, step: StickJsonStep) -> std::io::Result<()> {
         let dev = self.mounted.as_ref().expect("written while mounted");
-        let mut now = BTreeMap::new();
-        folder_files(self.parts[dev].files.path(), "", &mut now);
-        self.stick_json_steps.push((step, now));
+        let mut files = BTreeMap::new();
+        folder_files(self.parts[dev].files.path(), "", &mut files);
+        self.stick_json_steps.push((step, files));
         match self.stick_json_fails {
-            Some((at, kind)) if at == step => Err(kind.into()),
+            Some((at, how)) if at == step => Err(how.into()),
             _ => Ok(()),
         }
     }
@@ -671,31 +674,35 @@ impl Media for Fixture {
     }
 
     fn fsck(&mut self, dev: &str, fix: bool) -> Result<i32, String> {
-        self.fsck_log
-            .push(format!("{} {dev}", if fix { "-a" } else { "-n" }));
-        Ok(if fix { self.fsck.0 } else { self.fsck.1 })
+        let (fixed, checked) = self.fsck;
+        let (option, status) = if fix { ("-a", fixed) } else { ("-n", checked) };
+        self.fsck_log.push(format!("{option} {dev}"));
+        Ok(status)
     }
 
     fn mkfs(&mut self, dev: &str, label: &str, serial: &str) -> Result<(), String> {
+        // autorewritten
         self.mkfs_log.push(format!("{dev} {label} {serial}"));
-        let p = self.parts.get_mut(dev).ok_or("no such partition")?;
-        let files = TempDir::new("bko-backup-stick-config");
-        p.files = files;
-        p.serial = u32::from_str_radix(serial, 16).map_err(|e| e.to_string())?;
-        p.label = label.into();
-        p.broken = false;
+        let part = self.parts.get_mut(dev).ok_or("no such partition")?;
+        // The old files go first: a SERIAL that isn't hexadecimal leaves an
+        // empty folder, and the image as it was.
+        part.files = TempDir::new("bko-backup-stick-config");
+        part.serial = u32::from_str_radix(serial, 16).map_err(|e| e.to_string())?;
+        part.label = label.into();
+        part.broken = false;
         self.pack(dev);
         Ok(())
     }
 
     fn confirm(&mut self, prompt: &str) -> bool {
         self.asked.push(prompt.into());
-        if let Some(f) = self.at_confirm.take() {
-            f(self);
+        if let Some(meanwhile) = self.at_confirm.take() {
+            meanwhile(self);
         }
         self.yes
     }
 
+    /// Doesn't look at the device number: a test that does wraps this.
     fn claim(&mut self, dev: &str, _devno: &str) -> Result<(), String> {
         self.claims.push(dev.into());
         if self.claimed.iter().any(|d| d == dev) {

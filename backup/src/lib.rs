@@ -1,25 +1,37 @@
 //! bko-backup: backs up the running Linux system with rustic-bko, its disk
 //! layout (`bko-holt dump`) in each snapshot, for bko-rescue to restore
-//! (docs/design/bko-backup.md).
+//! (docs/design/bko-backup.md; the BB numbers are its build steps, the DI
+//! ones those of docs/design/distribution.md).
 //!
-//! Built so far: the command line, the exit statuses, config and state
-//! files, the install ID, the run lock, the private mount namespace, and
-//! `--version --json` (BB1); the rustic-bko driver (BB2, rustic/);
-//! system.json, `snapshot_root`, `sequence` and `layouts_since` (BB3,
-//! system.rs and rootmeta.rs); the local store's files and the runs' log
-//! folders (BB4, store.rs); the live tree, its coverage checks, the
-//! systems refused in v1 and the sweep of a killed run's snapshots (BB5,
-//! tree/, special.rs, sweep.rs, tool.rs); the run sequence, `check` and
-//! `check --repair` (BB6, run/); `setup` and `status` (BB7, setup/,
-//! status.rs); the snapshots (btrfs, ZFS, LVM), the listings and layout
-//! comparisons around them and the capture table (BB8, snap/); database
-//! hooks and the warning for a database no hook covers (BB9, hook/); the
-//! rescue stick: finding it, writing it after each pass, `stick` and
-//! `stick repair` (BB10, stick/); a rest-server's login (BB12: rustic/,
-//! `Repo::RestLogin`); `prune` (run/prune.rs); `verify-release`, the check
-//! of a downloaded release, and `install`, a tarball's bundle put in its
-//! place without setup (docs/design/distribution.md, DI3: release/, and
-//! DI4: `setup/place_only.rs`).
+//! Built so far:
+//!
+//! - BB1: the command line (cli.rs), the exit statuses, config and state
+//!   files, the install ID, the run lock, the private mount namespace, and
+//!   `--version --json` (api.rs);
+//! - BB2: the rustic-bko driver (rustic/);
+//! - BB3: system.json, `snapshot_root`, `sequence` and `layouts_since`
+//!   (system.rs, rootmeta.rs);
+//! - BB4: the local store's files and the runs' log folders (store.rs);
+//! - BB5: the live tree and its coverage checks (tree/), the systems
+//!   refused in v1 (special.rs), the sweep of a killed run's snapshots
+//!   (sweep.rs), and the system's own tools they run (tool.rs);
+//! - BB6: the run sequence, `check` and `check --repair` (run/);
+//! - BB7: `setup` and `status` (setup/, status.rs);
+//! - BB8: the snapshots (btrfs, ZFS, LVM), the listings and layout
+//!   comparisons around them and the capture table (snap/);
+//! - BB9: database hooks and the warning for a database no hook covers
+//!   (hook/);
+//! - BB10: the rescue stick: finding it, writing it after each pass, `stick`
+//!   and `stick repair` (stick/);
+//! - BB11: the keep policy, forget and prune (run/forget.rs), and `prune`
+//!   as a command (run/prune.rs);
+//! - BB12: a rest-server's login (rustic/, `Repo::RestLogin`);
+//! - DI1: which of its two folders the bundle is taken from (run/place.rs),
+//!   and its bko-holt and rustic-bko started from checked copies
+//!   (program.rs);
+//! - DI3: `verify-release`, the check of a downloaded release (release/);
+//! - DI4: `install`, a tarball's bundle put in its place without setup
+//!   (`setup/place_only.rs`).
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -52,9 +64,9 @@ pub mod tree;
 use cli::Command;
 use exit::{Exit, Stop};
 
-/// No core file of this process or its children for CMD, unless it only
-/// tells of itself: their memory, and rustic-bko's environment, hold
-/// passwords.
+/// Turns core files off for this process and its children, unless CMD only
+/// tells of the program itself: their memory, and rustic-bko's
+/// environment, hold passwords.
 fn no_cores(cmd: &Command) {
     if !matches!(cmd, Command::Help | Command::Version { .. }) {
         bko_holt::sys::no_core_dumps();

@@ -1,111 +1,122 @@
+//! The pseudonyms of ids, and the forms each id is replaced in: UUIDs, LVM's
+//! ids, hex and decimal numbers.  (`seal_names.rs` has those of names.)
+//! `Sealer::run` calls these for each id the `Collector` found.
+//!
+//! A pseudonym is as long as its original (unless N needs more digits), has
+//! its separators, and ends in a number N that counts up; `Sealer::next` passes
+//! over one that the input holds already:
+//! - `uuid`: bc000000-0000-4000-8000-00000000000N, N in hex; a machine-id's
+//!   starts with bd
+//! - `lvm`: bkoLVM and N, 32 characters
+//! - `hex`: bc, zeros and N in hex
+//! - `dec`: 1, zeros and N
+//!
+//! A form is replaced in text (`sub`), in a blob that holds it as text
+//! (`ascii_bin`), and as the id's own bytes in a blob (`bin`).
+
 use super::seal::Sealer;
 use super::spans::hex_bytes;
 use super::tables::WELL_KNOWN;
 use super::{Edge, Kind};
 
 impl Sealer {
+    /// A UUID or a machine-id, its bytes in the order of its text.  Left
+    /// alone where it is the same on every machine (a type, an EFI vendor).
     pub(super) fn uuid(&mut self, b: [u8; 16], kind: Kind) {
-        let canon = crate::bytes::uuid(&b);
-        if WELL_KNOWN.contains(&canon.as_str()) || self.c.types.contains(&canon) {
+        // autorewritten
+        use crate::bytes::{hex, uuid};
+        let (dashed, plain) = (uuid(&b), hex(&b));
+        if WELL_KNOWN.contains(&dashed.as_str()) || self.c.types.contains(&dashed) {
             return;
         }
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.original == canon || e.original == crate::bytes::hex(&b))
-        {
+        let mut entries = self.r.entries.iter();
+        if entries.any(|e| e.original == dashed || e.original == plain) {
             return;
         }
-        let tag = if kind == Kind::MachineId {
-            "mid"
+        let is_machine_id = kind == Kind::MachineId;
+        let (tag, first) = if is_machine_id {
+            ("mid", 0xbd)
         } else {
-            "uuid"
+            ("uuid", 0xbc)
         };
-        let first = if kind == Kind::MachineId { 0xbd } else { 0xbc };
+        // A version 4 UUID, as a random one is, with N in its last 4 bytes.
         let forms = self.next(tag, |n| {
-            let mut p = [0u8; 16];
+            let mut p = [0; 16];
             p[0] = first;
             p[6] = 0x40;
             p[8] = 0x80;
-            p[12..].copy_from_slice(&(n as u32).to_be_bytes());
-            vec![crate::bytes::hex(&p), crate::bytes::uuid(&p)]
+            p[12..].copy_from_slice(&n.to_be_bytes()[4..]);
+            vec![hex(&p), uuid(&p)]
         });
-        let p: Vec<u8> = hex_bytes(&forms[0]);
-        let pc = crate::bytes::uuid(&p);
-        let (oh, ph) = (crate::bytes::hex(&b), crate::bytes::hex(&p));
-        self.entry(
-            kind,
-            if kind == Kind::MachineId {
-                oh.clone()
-            } else {
-                canon.clone()
-            },
-            if kind == Kind::MachineId {
-                ph.clone()
-            } else {
-                pc.clone()
-            },
-        );
-        let colon = |h: &str| format!("{}:{}:{}:{}", &h[0..8], &h[8..16], &h[16..24], &h[24..32]);
-        for (f, t) in [
-            (canon.clone(), pc.clone()),
-            (oh.clone(), ph.clone()),
-            (colon(&oh), colon(&ph)),
-        ] {
-            self.sub(&f, &t, Edge::Any);
-            self.sub(f.to_ascii_uppercase(), t.to_ascii_uppercase(), Edge::Any);
-            self.ascii_bin(&f, &t);
-            self.ascii_bin(&f.to_ascii_uppercase(), &t.to_ascii_uppercase());
+        let pseudo = hex_bytes(&forms[0]);
+        let both = [&b[..], &pseudo[..]];
+
+        // /etc/machine-id has no dashes.
+        let [original, pseudonym] = both.map(if is_machine_id { hex } else { uuid });
+        self.entry(kind, original, pseudonym);
+        for written in [uuid, hex, md_uuid] {
+            let lower = both.map(written);
+            let upper = lower.each_ref().map(|s| s.to_ascii_uppercase());
+            for [from, to] in [lower, upper] {
+                self.ascii_bin(&from, &to);
+                self.sub(from, to, Edge::Any);
+            }
         }
         // Raw: in on-disk order, and as EFI and GPT store GUIDs.
-        self.bin(b.to_vec(), p.clone(), false);
-        let mixed = |x: &[u8]| -> Vec<u8> {
-            let mut m = x.to_vec();
-            m[0..4].reverse();
-            m[4..6].reverse();
-            m[6..8].reverse();
-            m
-        };
-        self.bin(mixed(&b), mixed(&p), false);
+        for stored in [<[u8]>::to_vec, efi_guid] {
+            let [from, to] = both.map(stored);
+            self.bin(from, to, false);
+        }
     }
 
+    /// The LVM id S, 32 letters and digits: with its dashes (6-4-4-4-4-4-6, as
+    /// LVM prints it) and without (a dm UUID).
     pub(super) fn lvm(&mut self, s: &str) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.original.replace('-', "") == s)
-        {
+        // autorewritten
+        let mut entries = self.r.entries.iter();
+        if entries.any(|e| e.original.replace('-', "") == s) {
             return;
         }
-        let dashed = |x: &str| {
-            format!(
-                "{}-{}-{}-{}-{}-{}-{}",
-                &x[0..6],
-                &x[6..10],
-                &x[10..14],
-                &x[14..18],
-                &x[18..22],
-                &x[22..26],
-                &x[26..32]
-            )
-        };
         // Both forms checked against the dump: a redacted dump redacted
         // again (check_plan on a corpus dump) has pseudonyms that appear only
         // dashed (a PV's UUID), which a new one mustn't take.
-        let forms = self.next("lvm", |n| {
-            let p = format!("bkoLVM{n:026}");
-            vec![dashed(&p), p]
+        let pseudo = self.next("lvm", |n| {
+            let plain = format!("bkoLVM{n:026}");
+            vec![dashed_lvm(&plain), plain]
         });
-        let p = forms[1].clone();
-        self.entry(Kind::Uuid, dashed(s), dashed(&p));
-        self.sub(dashed(s), dashed(&p), Edge::Any);
-        self.sub(s, &p, Edge::Any);
-        self.ascii_bin(&dashed(s), &dashed(&p));
-        self.ascii_bin(s, &p);
+        let original = [dashed_lvm(s), s.to_string()];
+        self.entry(Kind::Uuid, &original[0], &pseudo[0]);
+        for (from, to) in original.iter().zip(&pseudo) {
+            self.sub(from, to, Edge::Any);
+            self.ascii_bin(from, to);
+        }
     }
+}
 
+/// A UUID as mdadm writes it: four times 8 digits, with ':'.
+fn md_uuid(b: &[u8]) -> String {
+    let words: Vec<String> = b.chunks(4).map(crate::bytes::hex).collect();
+    words.join(":")
+}
+
+/// A UUID's bytes as EFI and GPT store them: its first three fields
+/// little-endian.
+fn efi_guid(b: &[u8]) -> Vec<u8> {
+    let mut stored = b.to_vec();
+    stored[0..4].reverse();
+    stored[4..6].reverse();
+    stored[6..8].reverse();
+    stored
+}
+
+/// An LVM id as LVM prints it.
+fn dashed_lvm(id: &str) -> String {
+    [0..6, 6..10, 10..14, 14..18, 18..22, 22..26, 26..32]
+        .map(|group| &id[group])
+        .join("-")
+}
+
+impl Sealer {
     pub(super) fn hex(&mut self, digits: &str, form: &str, kind: Kind) {
         if self
             .r

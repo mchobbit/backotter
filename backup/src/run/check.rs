@@ -1,33 +1,41 @@
-//! `bko-backup check [--full] [--repair]` (docs/design/bko-backup.md,
-//! "CLI", Run step 13, open question 19).
+//! `bko-backup check [--full] [--repair]` (docs/design/bko-backup.md, "CLI",
+//! Run steps 13 and 14, open question 19): the backups read back, and the
+//! way out of a damaged pack.
 //!
-//! - `check`: `check --read-data` of the newest snapshot; `--full`: of every
-//!   snapshot not tagged `bko-damaged`.  Never untags anything.  A pack
-//!   that fails its read marks the repository damaged (exit 6).
-//! - `check --repair`: the way out of a damaged pack.  The whole repository
-//!   read; damage it finds marked at once (so a repair that fails or is
-//!   stopped after this leaves the mark); that read stands for any read
-//!   owed (`bko-read-owed` removed, then `read-all` and `read-packs`); the
-//!   packs that failed it taken out of the index, inside Run step 14's
-//!   items 1-6 (`list packs` before and after, `read-all` and the tag on C
-//!   meanwhile); then a check without `--read-data` of each snapshot, and
-//!   those whose blobs or trees are now missing tagged `bko-unchecked` and
-//!   `bko-damaged`; the damage mark removed only when every other check
-//!   passed and the drive was synced.  The next backup uploads again the
-//!   missing blobs of files
-//!   still on the machine; the first due prune after a checked backup
-//!   forgets this tool's damaged snapshots of its group still missing
-//!   blobs or trees (open question 19, changed 2026-12-22), and keeps
-//!   those whole again.  Never `repair snapshots`.
+//! `check` reads all the data of the newest snapshot; `--full`, that of
+//! every snapshot not tagged `bko-damaged`.  It never untags anything.  A
+//! pack that fails its read marks the repository damaged (exit 6), and no
+//! backup runs until a repair has finished.
 //!
-//! Taking a pack out: on a local repository the pack's file is moved out
-//! of `repo/` into the machine's folder (`damaged-packs/ID`, kept, never
-//! deleted; `Machine::take_out_pack`), then `rustic-bko repair index`
-//! (BB2's round trip: the index then drops it).  A pack the check names
-//! is found by its whole ID in the backend's list or the index's, so one
-//! already gone (lost from the drive, or moved by a repair that was
-//! stopped before `repair index`) only leaves the index.  A REST server's files can't be moved by this tool, and
-//! no rustic-bko command drops a named pack from a repository: refused,
+//! `check --repair` takes the damaged packs out, in this order: the mark is
+//! written before anything is moved, and is the last thing to go.
+//!
+//! 1. The whole repository is read, and the damage found marked at once.
+//! 2. That read stands for any read owed: `bko-read-owed` is removed, then
+//!    `read-all` and `read-packs`.
+//! 3. The packs that failed it are taken out of the index, inside Run step
+//!    14's items 1-6 (`list packs` before and after; `read-all`, and the tag
+//!    on the group's newest checked snapshot, meanwhile).
+//! 4. Each snapshot not tagged `bko-damaged` is checked without
+//!    `--read-data`; one whose blobs or trees are now missing is tagged
+//!    `bko-unchecked` and `bko-damaged`.
+//! 5. The mark is removed, only when no check of step 4 failed for another
+//!    reason and the drive was synced.
+//!
+//! The next backup uploads again the missing blobs of files still on the
+//! machine.  The first due prune after a checked backup forgets this tool's
+//! damaged snapshots of its group that still miss blobs or trees (open
+//! question 19, changed 2026-12-22), and keeps those whole again.  Never
+//! `repair snapshots`.
+//!
+//! Taking a pack out: on a local repository its file is moved out of `repo/`
+//! into the machine's folder (`damaged-packs/ID`, kept, never deleted;
+//! `Machine::take_out_pack`), and `rustic-bko repair index` then drops it
+//! from the index.  The pack a check names is looked up by its whole ID in the
+//! backend's list and the index's, so one that is gone already (lost from the
+//! drive, or moved by a repair that was stopped before its `repair index`)
+//! only leaves the index.  A REST server's files can't be moved by this tool,
+//! and no rustic-bko command drops a named pack from a repository: refused,
 //! saying the fork change it needs.
 
 use super::decide::{self, DAMAGED_TAG, READ_OWED, Verdict};
@@ -37,7 +45,7 @@ use super::{Host, Opening, Start, open_repository};
 use crate::exit::{Exit, Stop};
 use crate::rustic::{ReadData, TagChange, UNCHECKED};
 use crate::state;
-use crate::store::{Machine, TakenOut};
+use crate::store::{self, Machine, TakenOut};
 use std::path::Path;
 
 fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
@@ -46,43 +54,41 @@ fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
 
 /// The folder in the machine's folder that takes the packs `--repair`
 /// moves out of `repo/`.
-pub const DAMAGED_PACKS: &str = crate::store::DAMAGED_PACKS;
+pub const DAMAGED_PACKS: &str = store::DAMAGED_PACKS;
 
 /// `bko-backup check`: Ok when the read passed (or `--repair` repaired).
+/// REPAIR reads the whole repository, FULL or not.
 ///
 /// # Errors
 ///
-/// Why not: damage found (6), a read that failed (1), refused (3), the
-/// target absent (4).
+/// Why not: damage found (6, even when the mark couldn't be written); a read
+/// or a repair that failed (1); not set up (2); refused (3); another run at
+/// work, or the target absent (4).
 pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Result<(), Stop> {
+    // autorewritten
     h.start(Start::Check, &mut |l| rep.say(l))?;
-    let paths = h.paths().clone();
-    let st = state::load(&paths.state)?;
+    let st = state::load(&h.paths().state)?;
     let programs = h.open_bundle(&mut |l| rep.say(l))?;
     let mut machine = None;
-    let opening = Opening::Check;
-    let o = open_repository(h, &st, &programs, opening, &mut machine, None, &mut |l| {
-        rep.say(l);
-    })?;
+    let say = &mut |l: &str| rep.say(l);
+    let o = open_repository(h, &st, &programs, Opening::Check, &mut machine, None, say)?;
     if repair {
         return self::repair(h, &o, machine.as_ref(), &st.dir, rep);
     }
+
     let ids = if full {
-        let ids = owed::whole_read_ids(&o.snaps);
-        if ids.is_empty() && !o.snaps.is_empty() {
+        owed::whole_read_ids(&o.snaps)
+    } else {
+        o.snaps.last().map(|s| s.id.clone()).into_iter().collect()
+    };
+    // A check given no ID would take every snapshot.
+    if ids.is_empty() {
+        if !o.snaps.is_empty() {
             return Err(failed(
                 "nothing_to_read",
                 "every snapshot is tagged bko-damaged: run a backup (it uploads the missing blobs again)",
             ));
         }
-        ids
-    } else {
-        o.snaps
-            .last()
-            .map(|s| vec![s.id.clone()])
-            .unwrap_or_default()
-    };
-    if ids.is_empty() {
         rep.say("the repository has no snapshot: nothing to read");
         return Ok(());
     }
@@ -98,17 +104,17 @@ pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Re
             rep.say("every pack read back");
             Ok(())
         }
-        Verdict::Damaged(p) => Err(owed::mark_damaged(
+        Verdict::Damaged(packs) => Err(owed::mark_damaged(
             &o.r,
             &st.dir,
             &o.repository_id,
-            &p,
+            &packs,
             "bko-backup check",
             &mut |l| rep.say(l),
         )),
-        Verdict::NotIndexed(p) | Verdict::Failed(p) => Err(failed(
+        Verdict::NotIndexed(found) | Verdict::Failed(found) => Err(failed(
             "check_failed",
-            format!("the check failed: {}", p.join("; ")),
+            format!("the check failed: {}", found.join("; ")),
         )),
     }
 }

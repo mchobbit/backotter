@@ -187,50 +187,41 @@ fn marks_line(meta: &std::fs::Metadata) -> String {
 /// The most differences said.
 pub const SAID_MAX: usize = 10;
 
-/// What changed from A to B, one line each (at most `SAID_MAX`, then how
-/// many more).
+/// What changed from listing A to B, one line each (at most `SAID_MAX`, then
+/// how many more).
 pub fn changes(a: &Listing, b: &Listing) -> Vec<String> {
-    let mut out = Vec::new();
-    for (k, m) in &a.entries {
-        match b.entries.get(k) {
-            None => out.push(format!("{k} went away")),
-            Some(n) if n != m => out.push(format!("{k} changed")),
-            Some(_) => {}
-        }
-    }
-    for k in b.entries.keys() {
-        if !a.entries.contains_key(k) {
-            out.push(format!("{k} was made"));
-        }
-    }
-    cap(out)
+    differences(&a.entries, &b.entries)
 }
 
-fn cap(mut out: Vec<String>) -> Vec<String> {
-    if out.len() > SAID_MAX {
-        let more = out.len() - SAID_MAX;
-        out.truncate(SAID_MAX);
-        out.push(format!("and {more} more"));
-    }
-    out
-}
-
-/// What moved between two `package_marks`.
+/// What moved between two `package_marks`, said as `changes` does.
 pub fn moved(a: &BTreeMap<String, String>, b: &BTreeMap<String, String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for (k, v) in a {
-        match b.get(k) {
-            None => out.push(format!("{k} went away")),
-            Some(w) if w != v => out.push(format!("{k} changed")),
-            Some(_) => {}
-        }
+    differences(a, b)
+}
+
+/// What went away or changed from A to B, then what was made, each part in the
+/// order of the names; past `SAID_MAX` only their number.
+fn differences<V: PartialEq>(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> Vec<String> {
+    // autorewritten
+    let gone_or_changed = a.iter().filter_map(|(name, was)| match b.get(name) {
+        None => Some((name, "went away")),
+        Some(is) if is != was => Some((name, "changed")),
+        Some(_) => None,
+    });
+    let made = b
+        .keys()
+        .filter(|name| !a.contains_key(*name))
+        .map(|name| (name, "was made"));
+    let mut all = gone_or_changed.chain(made);
+    let mut said: Vec<String> = all
+        .by_ref()
+        .take(SAID_MAX)
+        .map(|(name, what)| format!("{name} {what}"))
+        .collect();
+    let more = all.count();
+    if more > 0 {
+        said.push(format!("and {more} more"));
     }
-    for k in b.keys() {
-        if !a.contains_key(k) {
-            out.push(format!("{k} was made"));
-        }
-    }
-    cap(out)
+    said
 }
 
 #[cfg(test)]

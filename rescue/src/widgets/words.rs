@@ -139,21 +139,23 @@ impl Words {
         Clean::ours(&format!("Word {} isn't one of the recovery words.", i + 1))
     }
 
+    /// The fields from `row` down, and the line under them.  With the
+    /// focus on them, the current word's field is lit but for the cell of
+    /// the insertion point, where the cursor is.
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
-        let o = Clean::ours;
+        // autorewritten
         for i in 0..COUNT {
             let r = row + (i / PER_ROW) as u16;
-            let col = TEXT_COL + (i % PER_ROW) as u16 * STRIDE;
-            c.text(r, col, &o(&format!("{:>w$} [", i + 1, w = NUM_W)), DIALOG);
-            let f = col + NUM_W as u16 + 2;
-            c.text(r, f + CELL_W, &o("]"), DIALOG);
-            let here = focused && i == self.cur;
-            let a = if here { DIALOG.focus() } else { DIALOG };
-            c.fill(r, f, 1, CELL_W, a);
-            let at = c.text(r, f, &o(self.word(i)), a);
-            if here {
-                c.fill(r, f + at, 1, 1, DIALOG);
-                c.cursor = Some((r, f + at));
+            let number = TEXT_COL + (i % PER_ROW) as u16 * STRIDE;
+            let field = number + NUM_W as u16 + 2;
+            c.text(r, number, &Clean::ours(&format!("{:>NUM_W$} [", i + 1)), DIALOG);
+            c.fill(r, field, 1, CELL_W, DIALOG);
+            let end = field + c.text(r, field, &Clean::ours(self.word(i)), DIALOG);
+            c.text(r, field + CELL_W, &Clean::ours("]"), DIALOG);
+            if focused && i == self.cur {
+                c.recolour(r, field, 1, CELL_W, DIALOG.focus());
+                c.recolour(r, end, 1, 1, DIALOG);
+                c.cursor = Some((r, end));
             }
         }
         let line = self.line(focused);

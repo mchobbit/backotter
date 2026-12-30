@@ -269,8 +269,8 @@ pub(super) fn mount_entry(kv: &[(String, Value)]) -> Option<bool> {
 /// option's `--KEY VALUE`: lilo.conf's `password=`, CIFS's `pass=`,
 /// `password2=` and `pass2=`, Ceph's `secret=` (audit r2bugreport-3),
 /// ncpfs's `passwd=`, ecryptfs's `passphrase_passwd=` (`passwd` after
-/// `_`), and any `--passphrase=`.  The longer of two that start alike
-/// first.
+/// `_`), and any `--passphrase=`.  The order of a table of keys doesn't
+/// matter: what must be after a key tells which one it is.
 const KEYS: &[&str] = &[
     "password2",
     "password",
@@ -291,345 +291,321 @@ const COLON_KEYS: &[&str] = &["password2", "password", "passphrase", "secret"];
 /// options, where the part after the `%` or `:` is hidden.
 const USER_KEYS: &[&str] = &["username", "user"];
 
+/// What every key of the three tables starts with (a quick test).
+const KEY_STEMS: &[&str] = &["pass", "secret", "user"];
+
 /// Whether K, a JSON member's name, is a secret's (`KEYS`, any case).
 pub(super) fn is_secret_key(k: &str) -> bool {
     KEYS.iter().any(|x| k.eq_ignore_ascii_case(x))
 }
 
-/// The length of the shortest key (`pass`, `user`).
-const SHORTEST: usize = 4;
-
 /// S with the value of every item `scrub_passwords` names (`KEYS`,
 /// `COLON_KEYS`, `USER_KEYS`) replaced by `PASSWORD_MARK`, values ended as
 /// MODE says.  Not mount lines nor URLs (`scrub_secrets_as`).
 pub(super) fn scrub_keys(s: &str, mode: Values) -> Cow<'_, str> {
-    let b = s.as_bytes();
-    if b.len() <= SHORTEST || !has_key(b) {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::new();
-    let mut copied = 0;
+    // autorewritten
+    let text = s.as_bytes();
+    let mut out = Splice::new(s);
     let mut i = 0;
-    while i + SHORTEST < b.len() {
-        // Every key starts with p, s or u (a quick test).
-        let first = matches!(b[i].to_ascii_lowercase(), b'p' | b's' | b'u');
-        let Some((a, e)) = (first && key_starts(b, i))
-            .then(|| item_at(b, i, mode))
-            .flatten()
-        else {
-            i += 1;
+    while let Some(start) = next_key(text, i) {
+        let Some(value) = (Key { text, start, mode }).value() else {
+            i = start + 1;
             continue;
         };
-        if b[a..].starts_with(PASSWORD_MARK.as_bytes()) {
+        if text[value.start..].starts_with(PASSWORD_MARK.as_bytes()) {
             // Hidden already (a mount's options field, before the text it
             // is in: `scrub_mount_lines`; a second pass).
-            i = a + PASSWORD_MARK.len();
-        } else if e > a {
-            out.push_str(&s[copied..a]);
-            out.push_str(PASSWORD_MARK);
-            copied = e;
-            i = e;
-        } else {
-            i = a.max(i + 1);
+            i = value.start + PASSWORD_MARK.len();
+            continue;
+        }
+        i = value.end;
+        if !value.is_empty() {
+            out.replace(value, PASSWORD_MARK);
         }
     }
-    if copied == 0 {
-        return Cow::Borrowed(s);
-    }
-    out.push_str(&s[copied..]);
-    Cow::Owned(out)
+    out.finish()
 }
 
-/// Whether a key may start at I in B: not inside a word or a path; after
-/// `_`, after `--` (not `-` alone), after a JSON string's `\n`, `\t` and
-/// `\r`, and after dracut's `rd.iscsi.`, `rd.iscsi.in.` and `cifs` it may.
-fn key_starts(b: &[u8], i: usize) -> bool {
-    let Some(&p) = i.checked_sub(1).and_then(|j| b.get(j)) else {
-        return true;
-    };
-    let at = |j: usize| i.checked_sub(j).and_then(|k| b.get(k)).copied();
-    match p {
-        b'_' => true,
-        b'-' => at(2) == Some(b'-'),
-        b'n' | b't' | b'r' => at(2) == Some(b'\\'),
-        b'.' => b[..i].ends_with(b"rd.iscsi.") || b[..i].ends_with(b"rd.iscsi.in."),
-        b's' => b[..i].ends_with(b"cifs") && at(5).is_none_or(|c| !c.is_ascii_alphanumeric()),
-        c => !(c.is_ascii_alphanumeric() || c == b'.' || c == b'/'),
-    }
-}
-
-fn blank(c: u8) -> bool {
-    c == b' ' || c == b'\t'
-}
-
-fn skip_blanks(b: &[u8], mut j: usize) -> usize {
-    while b.get(j).copied().is_some_and(blank) {
-        j += 1;
-    }
-    j
-}
-
-/// The key of KEYS at I in B (any case): where it ends, for each one that
-/// is there (`password` and `pass` both are at `password=`).
-fn keys_at<'k>(b: &'k [u8], i: usize, keys: &'k [&str]) -> impl Iterator<Item = usize> + 'k {
-    keys.iter().filter_map(move |k| {
-        let e = i + k.len();
-        b.get(i..e)?.eq_ignore_ascii_case(k.as_bytes()).then_some(e)
+/// Where the next word that may be a key starts in B, from FROM on.
+fn next_key(b: &[u8], from: usize) -> Option<usize> {
+    (from..b.len()).find(|&i| {
+        matches!(b[i], b'p' | b's' | b'u' | b'P' | b'S' | b'U')
+            && KEY_STEMS.iter().any(|stem| word_at(b, i, stem))
+            && key_may_start(&b[..i])
     })
 }
 
-/// The span of the value to hide of the item whose key starts at I, when
-/// there is one there: (start, end); the start of `PASSWORD_MARK` when it
-/// is hidden already.
-fn item_at(b: &[u8], i: usize, mode: Values) -> Option<(usize, usize)> {
-    // KEY=VALUE
-    for k in keys_at(b, i, KEYS) {
-        let j = skip_blanks(b, k);
-        if b.get(j) == Some(&b'=') {
-            return eq_value(b, i, skip_blanks(b, j + 1), mode);
-        }
-    }
-    // --KEY VALUE
-    if i >= 2 && &b[i - 2..i] == b"--" {
-        if let Some(v) = keys_at(b, i, KEYS).find_map(|k| option_value(b, k)) {
-            return Some(v);
-        }
-    }
-    // USER%PASS, USER:PASS in a list of options.
-    if let Some(v) = keys_at(b, i, USER_KEYS)
-        .find(|&k| b.get(k) == Some(&b'='))
-        .and_then(|k| user_value(b, i, k + 1, mode))
-    {
-        return Some(v);
-    }
-    // KEY: VALUE
-    keys_at(b, i, COLON_KEYS).find_map(|k| colon_value(b, i, k))
-}
-
-/// The span of a `KEY=VALUE` item's value, which starts at V (its key at
-/// I), as MODE ends it.
-fn eq_value(b: &[u8], i: usize, v: usize, mode: Values) -> Option<(usize, usize)> {
-    let rest = &b[v..];
-    if rest.starts_with(PASSWORD_MARK.as_bytes()) {
-        return Some((v, v + PASSWORD_MARK.len()));
-    }
-    let find = |from: usize, end: &dyn Fn(&[u8]) -> bool| {
-        (from..=rest.len())
-            .find(|&k| k == rest.len() || end(&rest[k..]))
-            .unwrap_or(rest.len())
+/// Whether a key may start after BEFORE: not inside a word or a path;
+/// after `_`, after `--` (not `-` alone), after a JSON string's `\n`, `\t`
+/// and `\r`, and after dracut's `rd.iscsi.`, `rd.iscsi.in.` and `cifs` it
+/// may.
+fn key_may_start(before: &[u8]) -> bool {
+    // autorewritten
+    const LEADS: [&[u8]; 6] = [b"--", b"\\n", b"\\t", b"\\r", b"rd.iscsi.", b"rd.iscsi.in."];
+    let Some(&last) = before.last() else {
+        return true;
     };
-    let (a, e) = if mode == Values::MountOptions {
-        (0, mount_value_end(rest))
-    } else if mode == Values::Whole && i == 0 {
-        (0, rest.len())
-    } else if i > 0 && b[i - 1] == b'"' {
-        // A JSON string that starts with the item: to its end.
-        (0, json_string_end(rest))
-    } else if rest.starts_with(b"\\\"") {
-        (2, find(2, &|r| r.starts_with(b"\\\"")))
-    } else if rest.first() == Some(&b'"') {
-        // Not a JSON string's end ("password=" then `,` `}` `]` `:`).
-        if rest.get(1).is_none_or(|c| b",}]:".contains(c)) {
-            return None;
-        }
-        (1, find(1, &|r| r[0] == b'"' || r[0] == b'\n'))
-    } else if rest.first() == Some(&b'\'') {
-        (1, quoted_end(rest, b'\'')?)
-    } else {
-        let list = i > 0 && b[i - 1] == b',';
-        (0, text_value_end(rest, list))
-    };
-    Some((v + a, v + e))
+    !(is_alnum(last) || b"-./".contains(&last))
+        || LEADS.iter().any(|lead| before.ends_with(lead))
+        || before
+            .strip_suffix(b"cifs")
+            .is_some_and(|b| !b.last().is_some_and(|&c| is_alnum(c)))
 }
 
-/// The span of a `--KEY VALUE` option's value, its key ending at K: after
-/// blanks, or after `", "` (the next string of an argument list, JSON's or
-/// Rust's `{:?}`).  Not a value that starts with `-` (another option).
-fn option_value(b: &[u8], k: usize) -> Option<(usize, usize)> {
-    if b.get(k).copied().is_some_and(blank) {
-        let v = skip_blanks(b, k);
-        let rest = &b[v..];
-        let c = *rest.first()?;
-        if c == b'-' || c.is_ascii_whitespace() {
-            return None;
-        }
-        if rest.starts_with(PASSWORD_MARK.as_bytes()) {
-            return Some((v, v + PASSWORD_MARK.len()));
-        }
-        if c == b'"' || c == b'\'' {
-            return Some((v + 1, v + quoted_end(rest, c)?));
-        }
-        return Some((v, v + text_value_end(rest, false)));
-    }
-    if b.get(k..)?.starts_with(b"\",") {
-        let q = skip_blanks(b, k + 2);
-        if b.get(q) != Some(&b'"') {
-            return None;
-        }
-        let v = q + 1;
-        return Some((v, v + json_string_end(&b[v..])));
-    }
-    None
-}
-
-/// The span of the password in a user name's value, which starts at V (its
-/// key at I): the part after its `%` (mount.cifs) or `:` (curlftpfs), when
-/// it is in a list of options (MODE is `MountOptions`, or a `,` is before
-/// the key or after the value) and a user name is before it.
-fn user_value(b: &[u8], i: usize, v: usize, mode: Values) -> Option<(usize, usize)> {
-    let e = v + mount_value_end(&b[v..]);
-    let list =
-        mode == Values::MountOptions || (i > 0 && b[i - 1] == b',') || b.get(e) == Some(&b',');
-    if !list {
-        return None;
-    }
-    let p = v + b[v..e].iter().position(|&c| c == b'%' || c == b':')?;
-    (p > v && p + 1 < e).then_some((p + 1, e))
-}
-
-/// The span of a `KEY: VALUE` item's value, its key at I ending at K: a
-/// JSON member's string (`"KEY": "VALUE"`, or `\"KEY\": \"VALUE\"` inside
-/// a JSON string), or, when only blanks, `#` or `-` are before the key on
-/// its line, the rest of the line (`'VALUE'` or `"VALUE"`: inside the
-/// quotes).  A blank must follow the `:` there (YAML's rule).
-fn colon_value(b: &[u8], i: usize, k: usize) -> Option<(usize, usize)> {
-    if i >= 1 && b[i - 1] == b'"' {
-        let close: &[u8] = if i >= 2 && b[i - 2] == b'\\' {
-            b"\\\""
-        } else {
-            b"\""
-        };
-        if !b.get(k..)?.starts_with(close) {
-            return None;
-        }
-        let j = skip_blanks(b, k + close.len());
-        if b.get(j) != Some(&b':') {
-            return None;
-        }
-        let j = skip_blanks(b, j + 1);
-        if !b.get(j..)?.starts_with(close) {
-            return None;
-        }
-        let v = j + close.len();
-        let rest = &b[v..];
-        let e = if close.len() == 2 {
-            (0..=rest.len())
-                .find(|&x| x == rest.len() || rest[x..].starts_with(b"\\\""))
-                .unwrap_or(rest.len())
-        } else {
-            json_string_end(rest)
-        };
-        return Some((v, v + e));
-    }
-    let line = b[..i]
-        .iter()
-        .rposition(|&c| c == b'\n')
-        .map_or(0, |p| p + 1);
-    if !b[line..i]
-        .iter()
-        .all(|&c| matches!(c, b' ' | b'\t' | b'#' | b'-'))
-    {
-        return None;
-    }
-    let j = skip_blanks(b, k);
-    if b.get(j) != Some(&b':') || !b.get(j + 1).copied().is_some_and(blank) {
-        return None;
-    }
-    let v = skip_blanks(b, j + 1);
-    let rest = &b[v..];
-    let c = *rest.first()?;
-    if c == b'"' || c == b'\'' {
-        return Some((v + 1, v + quoted_end(rest, c)?));
-    }
-    let mut e = rest
-        .iter()
-        .position(|&c| c == b'\n' || c == b'\r')
-        .unwrap_or(rest.len());
-    while e > 0 && blank(rest[e - 1]) {
-        e -= 1;
-    }
-    Some((v, v + e))
-}
-
-/// Where the JSON string whose text starts REST ends (its closing `"`, or
-/// REST's end).
-fn json_string_end(rest: &[u8]) -> usize {
-    let mut k = 0;
-    while k < rest.len() && rest[k] != b'"' {
-        k += if rest[k] == b'\\' { 2 } else { 1 };
-    }
-    k.min(rest.len())
-}
-
-/// Where the quoted text that REST starts with (its first byte, Q) ends:
-/// at the next Q on its line.  None when there is none, or when a blank or
-/// the line's end is right after the opening Q (`'password='` then
-/// `' ...'`: no value).
-fn quoted_end(rest: &[u8], q: u8) -> Option<usize> {
-    if rest.get(1).is_none_or(u8::is_ascii_whitespace) {
-        return None;
-    }
-    let e = 1 + rest[1..].iter().position(|&c| c == q || c == b'\n')?;
-    (rest[e] == q).then_some(e)
-}
-
-/// Where a word's value at the start of REST ends, in free text: at white
-/// space; in a list of options (LIST) at a `,` that isn't `,,`; at a run of
-/// quotes and backslashes that ends the word (white space, the end, or one
-/// of `,;:)]}>|&<` after it: `sh -c '... --password=x'`, a JSON string's
-/// `"`), or at a backslash that begins a JSON string's `\n`, `\r` or `\t`.
-/// A quote inside the word (`password=Ab'cd`, `pass=a\"b c` inside a JSON
-/// string) is in the value.
-fn text_value_end(rest: &[u8], list: bool) -> usize {
-    let quote = |c: u8| matches!(c, b'"' | b'\'' | b'\\');
-    let mut k = 0;
-    while k < rest.len() {
-        let c = rest[k];
-        if c.is_ascii_whitespace() {
-            break;
-        }
-        if list && c == b',' {
-            if rest.get(k + 1) != Some(&b',') {
-                break;
-            }
-            k += 2;
-            continue;
-        }
-        if quote(c) {
-            if c == b'\\' && rest.get(k + 1).is_some_and(|n| b"nrt".contains(n)) {
-                break;
-            }
-            let mut r = k;
-            while r < rest.len() && quote(rest[r]) {
-                r += 1;
-            }
-            if r == rest.len() || rest[r].is_ascii_whitespace() || b",;:)]}>|&<".contains(&rest[r])
-            {
-                break;
-            }
-            k = r;
-            continue;
-        }
-        k += 1;
-    }
-    k
-}
-
-/// Whether B holds one of the keys, in any case (a quick test).
-fn has_key(b: &[u8]) -> bool {
-    has_any(b, KEYS) || has_any(b, USER_KEYS)
+/// Whether WORD (lower case) is at I in B, in any case.
+fn word_at(b: &[u8], i: usize, word: &str) -> bool {
+    b.get(i..i + word.len())
+        .is_some_and(|x| x.eq_ignore_ascii_case(word.as_bytes()))
 }
 
 /// Whether B holds one of WORDS (lower case), in any case.
 fn has_any(b: &[u8], words: &[&str]) -> bool {
     b.iter().enumerate().any(|(i, c)| {
         let c = c.to_ascii_lowercase();
-        words.iter().any(|w| {
-            w.as_bytes()[0] == c
-                && b.get(i..i + w.len())
-                    .is_some_and(|x| x.eq_ignore_ascii_case(w.as_bytes()))
-        })
+        words
+            .iter()
+            .any(|w| w.as_bytes()[0] == c && word_at(b, i, w))
     })
+}
+
+/// A word of TEXT, at START, that may be a key; its value ends as MODE says.
+struct Key<'t> {
+    text: &'t [u8],
+    start: usize,
+    mode: Values,
+}
+
+impl Key<'_> {
+    /// The span of the value to hide, when the word is a key with one:
+    /// empty for some empty values, at a `PASSWORD_MARK` when it is hidden
+    /// already.
+    fn value(&self) -> Option<Range<usize>> {
+        // autorewritten
+        // KEY=VALUE, blanks around the `=` or not
+        let assigned = self
+            .ends(KEYS)
+            .find_map(|end| past(self.text, skip_blanks(self.text, end), b"="));
+        if let Some(v) = assigned {
+            return self.assigned_value(skip_blanks(self.text, v));
+        }
+        self.option_value()
+            .or_else(|| self.user_password())
+            .or_else(|| self.member_value())
+            .or_else(|| self.line_value())
+    }
+
+    /// Where the word ends as each of KEYS that it is, in any case
+    /// (`password` and `pass` both are at `password=`).
+    fn ends(&self, keys: &'static [&str]) -> impl Iterator<Item = usize> {
+        keys.iter()
+            .filter(|key| word_at(self.text, self.start, key))
+            .map(|key| self.start + key.len())
+    }
+
+    /// Whether LEAD is right before the word.
+    fn follows(&self, lead: &[u8]) -> bool {
+        self.text[..self.start].ends_with(lead)
+    }
+
+    /// `KEY=VALUE`'s, which starts at V.
+    fn assigned_value(&self, v: usize) -> Option<Range<usize>> {
+        // autorewritten
+        let b = self.text;
+        match (self.mode, b[..self.start].last(), &b[v..]) {
+            (Values::MountOptions, ..) => Some(v..mount_value_end(b, v)),
+            (Values::Whole, None, _) => Some(v..b.len()),
+            // A JSON string that starts with the item: to its end.
+            (_, Some(b'"'), _) => Some(v..json_string_end(b, v)),
+            (.., [b'\\', b'"', ..]) => Some(v + 2..escaped_string_end(b, v + 2)),
+            // A JSON string's end ("password=" then `,` `}` `]` `:`).
+            (.., [b'"'] | [b'"', b',' | b'}' | b']' | b':', ..]) => None,
+            (.., [b'"', ..]) => Some(v + 1..end_at(b, v + 1, b"\"\n")),
+            (.., [b'\'', ..]) => quoted(b, v),
+            (_, before, _) => Some(v..text_value_end(b, v, before == Some(&b','))),
+        }
+    }
+
+    /// `--KEY VALUE`'s: after blanks, or after `", "` (the next string of
+    /// an argument list, JSON's or Rust's `{:?}`).  Not a value that starts
+    /// with `-` (another option).
+    fn option_value(&self) -> Option<Range<usize>> {
+        // autorewritten
+        if !self.follows(b"--") {
+            return None;
+        }
+        let b = self.text;
+        self.ends(KEYS).find_map(|end| {
+            if let Some(comma) = past(b, end, b"\",") {
+                let v = past(b, skip_blanks(b, comma), b"\"")?;
+                return Some(v..json_string_end(b, v));
+            }
+            let v = skip_blanks(b, end);
+            match *b.get(v).filter(|_| v > end)? {
+                b'"' | b'\'' => quoted(b, v),
+                c if c == b'-' || c.is_ascii_whitespace() => None,
+                _ => Some(v..text_value_end(b, v, false)),
+            }
+        })
+    }
+
+    /// The password in a user name's value: the part after its `%`
+    /// (mount.cifs) or `:` (curlftpfs), when it is in a list of options
+    /// (`MountOptions`, or a `,` is before the key or after the value) and
+    /// a user name is before it.
+    fn user_password(&self) -> Option<Range<usize>> {
+        let b = self.text;
+        let v = self.ends(USER_KEYS).find_map(|end| past(b, end, b"="))?;
+        let end = mount_value_end(b, v);
+        let list =
+            self.mode == Values::MountOptions || self.follows(b",") || past(b, end, b",").is_some();
+        let user = b[v..end].iter().position(|c| b"%:".contains(c))?;
+        let password = v + user + 1..end;
+        (list && user > 0 && !password.is_empty()).then_some(password)
+    }
+
+    /// A JSON member's string: `"KEY": "VALUE"`, or `\"KEY\": \"VALUE\"`
+    /// inside a JSON string.
+    fn member_value(&self) -> Option<Range<usize>> {
+        // autorewritten
+        let b = self.text;
+        let escaped = self.follows(b"\\\"");
+        let quote: &[u8] = if escaped { b"\\\"" } else { b"\"" };
+        if !self.follows(quote) {
+            return None;
+        }
+        self.ends(COLON_KEYS).find_map(|end| {
+            let name_end = past(b, end, quote)?;
+            let colon_end = past(b, skip_blanks(b, name_end), b":")?;
+            let v = past(b, skip_blanks(b, colon_end), quote)?;
+            let end = if escaped {
+                escaped_string_end(b, v)
+            } else {
+                json_string_end(b, v)
+            };
+            Some(v..end)
+        })
+    }
+
+    /// A line's `KEY: VALUE`, only blanks, `#` or `-` before the key: the
+    /// rest of the line (`'VALUE'` or `"VALUE"`: inside the quotes).  A
+    /// blank must follow the `:` (YAML's rule).
+    fn line_value(&self) -> Option<Range<usize>> {
+        // autorewritten
+        let b = self.text;
+        let before = b[..self.start].iter().rfind(|c| !b" \t#-".contains(c));
+        if before.is_some_and(|&c| c != b'\n') {
+            return None;
+        }
+        self.ends(COLON_KEYS).find_map(|end| {
+            let colon_end = past(b, skip_blanks(b, end), b":")?;
+            let v = skip_blanks(b, colon_end);
+            if v == colon_end {
+                return None;
+            }
+            if matches!(b.get(v)?, b'"' | b'\'') {
+                return quoted(b, v);
+            }
+            let line = &b[v..end_at(b, v, b"\r\n")];
+            let len = line.iter().rposition(|&c| !blank(c)).map_or(0, |n| n + 1);
+            Some(v..v + len)
+        })
+    }
+}
+
+/// Whether C is a space or a tab, which may be around an item's `=` or `:`.
+fn blank(c: u8) -> bool {
+    c == b' ' || c == b'\t'
+}
+
+/// Where the blanks at I in B end: I, when there are none.
+fn skip_blanks(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(|&c| blank(c)) {
+        i += 1;
+    }
+    i
+}
+
+/// Where WHAT ends in B, when it is there at I.
+fn past(b: &[u8], i: usize, what: &[u8]) -> Option<usize> {
+    b.get(i..)?.starts_with(what).then_some(i + what.len())
+}
+
+/// Where the next of the bytes STOPS is in B, from I on, or B's end.
+fn end_at(b: &[u8], i: usize, stops: &[u8]) -> usize {
+    let len = b[i..].iter().position(|c| stops.contains(c));
+    len.map_or(b.len(), |len| i + len)
+}
+
+/// Where the JSON string whose text is at I in B ends (its closing `"`, or
+/// B's end).
+fn json_string_end(b: &[u8], mut i: usize) -> usize {
+    loop {
+        match &b[i..] {
+            [] | [b'"', ..] => return i,
+            [b'\\', _, ..] => i += 2,
+            _ => i += 1,
+        }
+    }
+}
+
+/// `json_string_end` of a string inside a JSON string: at its next `\"`.
+fn escaped_string_end(b: &[u8], i: usize) -> usize {
+    let len = b[i..].windows(2).position(|w| w == b"\\\"");
+    len.map_or(b.len(), |len| i + len)
+}
+
+/// The span of the text in the quotes that open at I in B: to the next such
+/// quote on its line.  None when there is none, or when a blank or the
+/// line's end is right after the opening one (`'password='` then `' ...'`:
+/// no value).
+fn quoted(b: &[u8], i: usize) -> Option<Range<usize>> {
+    let (&quote, text) = b.get(i..)?.split_first()?;
+    if text.first()?.is_ascii_whitespace() {
+        return None;
+    }
+    let len = text.iter().position(|&c| c == quote || c == b'\n')?;
+    (text[len] == quote).then_some(i + 1..i + 1 + len)
+}
+
+/// Where a word's value at I in B ends, in free text: at white space; in a
+/// list of options (LIST) at a `,` that isn't `,,`; at a run of quotes and
+/// backslashes that ends the word (white space, the end, or one of
+/// `,;:)]}>|&<` after it: `sh -c '... --password=x'`, a JSON string's `"`),
+/// or at a backslash that begins a JSON string's `\n`, `\r` or `\t`.
+/// A quote inside the word (`password=Ab'cd`, `pass=a\"b c` inside a JSON
+/// string) is in the value.
+fn text_value_end(b: &[u8], mut i: usize, list: bool) -> usize {
+    // autorewritten
+    let ends_word = |c: &u8| c.is_ascii_whitespace() || b",;:)]}>|&<".contains(c);
+    loop {
+        match &b[i..] {
+            [] | [b'\\', b'n' | b'r' | b't', ..] => return i,
+            [c, ..] if c.is_ascii_whitespace() => return i,
+            [b',', b',', ..] if list => i += 2,
+            [b',', ..] if list => return i,
+            quotes @ [b'"' | b'\'' | b'\\', ..] => {
+                let run = quotes.iter().take_while(|c| b"\"'\\".contains(c)).count();
+                if quotes.get(run).is_none_or(ends_word) {
+                    return i;
+                }
+                i += run;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Where a mount option's value at I in B ends: at a `,` that isn't `,,`
+/// (mount.cifs's escaped comma), or white space.
+fn mount_value_end(b: &[u8], mut i: usize) -> usize {
+    loop {
+        match &b[i..] {
+            [b',', b',', ..] => i += 2,
+            [] | [b',', ..] => return i,
+            [c, ..] if c.is_ascii_whitespace() => return i,
+            _ => i += 1,
+        }
+    }
 }
 
 /// What a line must hold for `mount_option_fields` to find anything in
@@ -647,22 +623,6 @@ const MOUNT_LINE_WORDS: &[&str] = &[
     "ncp",
     "mount",
 ];
-
-/// Where a mount option's value at the start of REST ends: at a `,` that
-/// isn't `,,` (mount.cifs's escaped comma), or white space.
-fn mount_value_end(rest: &[u8]) -> usize {
-    let mut k = 0;
-    while k < rest.len() && !rest[k].is_ascii_whitespace() {
-        if rest[k] == b',' {
-            if rest.get(k + 1) != Some(&b',') {
-                break;
-            }
-            k += 1;
-        }
-        k += 1;
-    }
-    k.min(rest.len())
-}
 
 /// The network filesystems whose mount options hold, or may hold, a
 /// credential (CIFS's `password=`, Ceph's `secret=`, an sshfs `ssh_command`

@@ -504,17 +504,19 @@ impl Ask for FromFile {
 
 /// The words as setup shows them: numbered, three to a row.
 pub fn words_rows(w: &Words) -> String {
-    let mut s = String::new();
-    for (r, row) in w.words().chunks(3).enumerate() {
-        let mut line = String::new();
-        for (i, x) in row.iter().enumerate() {
-            let _ = write!(line, "{:>4}. {x:<10}", 3 * r + i + 1);
+    // autorewritten
+    // Room for all of it: a word has at most 8 letters, so a place takes 16
+    // bytes, and the trimming always leaves room for the line break.  A
+    // string that grew would leave copies of the words behind.
+    let mut rows = String::with_capacity(16 * recovery::COUNT);
+    for (n, word) in (1..).zip(w.words()) {
+        let _ = write!(rows, "{n:>4}. {word:<10}");
+        if n % 3 == 0 {
+            rows.truncate(rows.trim_end().len());
+            rows.push('\n');
         }
-        s.push_str(line.trim_end());
-        s.push('\n');
-        recovery::zeroize_string(&mut line);
     }
-    s
+    rows
 }
 
 /// Whether TYPED is word WANT as typed back: any case, in full or its
@@ -527,11 +529,28 @@ pub fn typed_word_ok(typed: &str, want: &str) -> bool {
 /// Two different places among the 12 words, from SEED.
 pub fn two_places(seed: [u8; 2]) -> [usize; 2] {
     let a = usize::from(seed[0]) % recovery::COUNT;
-    let mut b = usize::from(seed[1]) % (recovery::COUNT - 1);
-    if b >= a {
-        b += 1;
-    }
-    [a, b]
+    // One of the 11 others: from A on, each is one place further.
+    let b = usize::from(seed[1]) % (recovery::COUNT - 1);
+    [a, if b < a { b } else { b + 1 }]
+}
+
+/// `de`, `de(nodeadkeys)` or `de nodeadkeys` as XKB names.
+pub fn parse_xkb(a: &str) -> Option<Keyboard> {
+    // autorewritten
+    let (layout, variant) = match a.split_once('(') {
+        Some((layout, rest)) => (layout, rest.strip_suffix(')')?),
+        None => a.split_once(' ').unwrap_or((a, "")),
+    };
+    let (layout, variant) = (layout.trim(), variant.trim());
+    let name_ok = |s: &str| {
+        s.len() <= 32
+            && s.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+    };
+    (!layout.is_empty() && name_ok(layout) && name_ok(variant)).then(|| Keyboard::Xkb {
+        layout: layout.to_string(),
+        variant: variant.to_string(),
+    })
 }
 
 /// The person at the terminal: `/dev/tty`, read and written.
@@ -931,26 +950,6 @@ impl Ask for Terminal {
     fn first_run(&mut self) -> Result<bool, Stop> {
         self.yes("\nRun the first backup now?", true)
     }
-}
-
-/// `de`, `de(nodeadkeys)` or `de nodeadkeys` as XKB names.
-pub fn parse_xkb(a: &str) -> Option<Keyboard> {
-    let (layout, variant) = match a.split_once('(') {
-        Some((l, v)) => (l.trim(), v.strip_suffix(')')?.trim()),
-        None => match a.split_once(' ') {
-            Some((l, v)) => (l.trim(), v.trim()),
-            None => (a.trim(), ""),
-        },
-    };
-    let ok = |s: &str| {
-        s.len() <= 32
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
-    };
-    (!layout.is_empty() && ok(layout) && ok(variant)).then(|| Keyboard::Xkb {
-        layout: layout.to_string(),
-        variant: variant.to_string(),
-    })
 }
 
 /// Whether a person is at one of setup's prompts now, for the signal

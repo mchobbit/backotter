@@ -173,41 +173,49 @@ pub fn cron_time(seed: u32) -> (u32, u32) {
     (seed % 60, (seed / 60) % 24)
 }
 
-/// Whether PROGRAM (a cron daemon's file) is dcron's crond, whose
-/// /etc/cron.d lines have no user field: its log line names it ("dillon's
-/// cron daemon"), and only it signals itself through `cron.update`.
+/// The first cron daemon that reads `/etc/cron.d` among PROCS (each
+/// process's name, `/proc/PID/comm`, and its program, `/proc/PID/exe`, empty
+/// when that can't be read): how it is shown, and its program.
+///
+/// Debian's and Vixie's is `cron`; cronie's and dcron's are `crond`, on Void
+/// `cronie-crond` and `dcrond`.  busybox's is `crond` too, but reads only its
+/// crontabs folder: only its program's name tells it.
+pub fn cron_reader(procs: &[(String, String)]) -> Option<(String, String)> {
+    // autorewritten
+    let is_cron = |comm: &str| matches!(comm, "cron" | "crond" | "cronie-crond" | "dcrond");
+    let (comm, exe) = procs
+        .iter()
+        .filter(|(comm, _)| is_cron(comm))
+        .find(|(_, exe)| {
+            let file = exe.rsplit('/').next().unwrap_or_default();
+            !file.starts_with("busybox")
+        })?;
+    Some((format!("{comm} ({exe})"), exe.clone()))
+}
+
+/// Whether PROGRAM, the bytes of a cron daemon that `cron_reader` found, is
+/// dcron's: its lines in /etc/cron.d have no user field.  It names itself in
+/// a log line ("dillon's cron daemon") and signals itself through
+/// `cron.update`.  (busybox has that text too, but `cron_reader` passes it
+/// over.)
 pub fn is_dcron(program: &[u8]) -> bool {
-    let has = |n: &[u8]| program.windows(n.len()).any(|w| w == n);
+    let has = |mark: &[u8]| program.windows(mark.len()).any(|w| w == mark);
     has(b"dillon's cron daemon") || has(b"cron.update")
 }
 
-/// The cron daemon that reads `/etc/cron.d`, among PROCS (each process's
-/// name, `comm`, and the file it runs, `/proc/PID/exe`): Debian's and
-/// Vixie's `cron`, cronie's and dcron's `crond`, which Void names
-/// `cronie-crond` and `dcrond`; busybox's crond reads only its crontabs
-/// folder, so not it.  How it is shown, and its program.
-pub fn cron_reader(procs: &[(String, String)]) -> Option<(String, String)> {
-    procs
-        .iter()
-        .find(|(comm, exe)| {
-            matches!(comm.as_str(), "cron" | "crond" | "cronie-crond" | "dcrond")
-                && !exe.rsplit('/').next().unwrap_or("").starts_with("busybox")
-        })
-        .map(|(comm, exe)| (format!("{comm} ({exe})"), exe.clone()))
-}
-
-/// Whether `systemctl list-timers --all --no-legend bko-backup.timer`'s
-/// OUT lists the timer.
+/// Whether OUT, of `systemctl list-timers --all --no-legend` for `TIMER`,
+/// lists it: as a word of its own, in whatever column.
 pub fn timer_listed(out: &str) -> bool {
-    out.lines()
-        .any(|l| l.split_whitespace().any(|w| w == TIMER))
+    out.split_whitespace().any(|word| word == TIMER)
 }
 
-/// The next run as `systemctl show -p NextElapseUSecRealtime --value`
-/// gives it (empty or `n/a` when none), for `status`.
+/// When the timer starts the next run, from OUT of `systemctl show -p
+/// NextElapseUSecRealtime --value`.  Empty, `n/a` or `0` is taken as none.
 pub fn next_elapse(out: &str) -> Option<String> {
-    let t = out.trim();
-    (!t.is_empty() && t != "n/a" && t != "0").then(|| t.to_string())
+    match out.trim() {
+        "" | "n/a" | "0" => None,
+        time => Some(time.to_string()),
+    }
 }
 
 #[cfg(test)]

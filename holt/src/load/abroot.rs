@@ -70,25 +70,30 @@ pub fn marker(layout: &Value) -> &'static str {
 pub struct RootWant {
     pub label: String,
     pub empty: bool,
+    /// The filesystem's UUID, for `UUID=`.
     pub uuid: String,
+    /// The LV's device-mapper name, for `/dev/mapper/`.
     pub mapper: String,
+    /// The LV as `/dev/VG/LV`.
     pub vg_lv: String,
 }
 
 /// The consistency check of a restored tree at T, as a shell script: the
-/// master grub.cfg has `set default=0` or `1` and two configfile lines, and
-/// its default entry leads to `DEFAULT_LABEL` (the root the dump's grub.cfg
-/// booted next); each `set root=(lvm/...)` names the init LV (`INIT_LV`);
-/// each root's init/LABEL/abroot.cfg is there unless the dump found the root
-/// empty; in it, the first `linux` line with a kernel in /LABEL/ and the
-/// first `initrd` after it name files in init/LABEL/, its root= is that
-/// root's own filesystem (UUID=, /dev/mapper/ or /dev/VG/LV), and the last
-/// `search --fs-uuid` before it in its block names the init LV's
-/// filesystem (`INIT_UUID`), as `crate::abroot::parse_abroot_cfg` reads it.  A
-/// mismatch is said and fails the stage (a backup taken across an
-/// upgrade's grub.cfg swap shows here); an empty root is a warning.  The
-/// errors come after the warnings, ended by a count, so the last lines of
-/// a failure name what failed.
+/// master grub.cfg (`CHECK_MASTER`), then each root's abroot.cfg
+/// (`CHECK_ROOT`), against what the dump says.  `DEFAULT_LABEL` is the root
+/// that the dump's grub.cfg booted next, `INIT_LV` the init LV's
+/// device-mapper name (GRUB's `(lvm/NAME)`), `INIT_UUID` its filesystem's.
+///
+/// A mismatch is said and fails the stage (a backup taken across an
+/// upgrade's grub.cfg swap shows here); an empty root is a warning, unless
+/// the default entry leads to it.  The errors come after the warnings, ended
+/// by a count, so the last lines of a failure name what failed.  Two things
+/// end the check at once: a T that `readlink -f` can't resolve, without a
+/// word, and a missing grub.cfg.
+///
+/// The `CHECK_*` texts are fixed.  The dump's values go through
+/// `shell_quote`, into the variables before them and the `chk` calls, one a
+/// root, between them.
 pub fn check_script(
     t: &str,
     default_label: &str,
@@ -96,33 +101,55 @@ pub fn check_script(
     init_uuid: &str,
     roots: &[RootWant],
 ) -> String {
+    // autorewritten
     let q = super::shell_quote;
-    let mut chk = String::new();
-    for r in roots {
-        chk += &format!(
+    let vars = format!(
+        "t=$(readlink -f {}) || exit 1; want={}; ilv={}; iuuid={}; errs=; nbad=0\n",
+        q(t),
+        q(default_label),
+        q(init_lv),
+        q(init_uuid),
+    );
+    let chk = |r: &RootWant| {
+        format!(
             "chk {} {} {} {} {}\n",
             q(&r.label),
-            if r.empty { 1 } else { 0 },
+            u8::from(r.empty),
             q(&r.uuid),
             q(&r.mapper),
             q(&r.vg_lv)
-        );
-    }
-    format!(
-        r#"t=$(readlink -f {t}) || exit 1; want={want}; ilv={ilv}; iuuid={iuuid}; errs=; nbad=0
-err() {{ errs="${{errs}}abroot: $*
-"; nbad=$((nbad + 1)); }}
+        )
+    };
+    let calls: String = roots.iter().map(chk).collect();
+    [&vars, CHECK_MASTER, CHECK_ROOT, &calls, CHECK_VERDICT].concat()
+}
+
+/// `err`, and the master grub.cfg: it has `set default=0` or `1` and two
+/// configfile lines, its default entry leads to `$want` (`$dl` is where it
+/// does lead), and each `set root=(lvm/...)` names the init LV.
+const CHECK_MASTER: &str = r#"err() { errs="${errs}abroot: $*
+"; nbad=$((nbad + 1)); }
 g=$t/boot/grub/grub.cfg
-[ -f "$g" ] || {{ echo "abroot: boot/grub/grub.cfg isn't on the restored /boot" >&2; exit 1; }}
+[ -f "$g" ] || { echo "abroot: boot/grub/grub.cfg isn't on the restored /boot" >&2; exit 1; }
 d=$(sed -n 's/^[[:space:]]*set[[:space:]][[:space:]]*default=\([0-9][0-9]*\)[[:space:]]*$/\1/p' "$g" | head -n 1)
-set -- $(awk '$1 == "configfile" {{ p = $2; gsub(/"/, "", p); sub(/^\([^)]*\)/, "", p); sub(/^\//, "", p); sub(/\/.*$/, "", p); print p }}' "$g")
+set -- $(awk '$1 == "configfile" { p = $2; gsub(/"/, "", p); sub(/^\([^)]*\)/, "", p); sub(/^\//, "", p); sub(/\/.*$/, "", p); print p }' "$g")
 [ $# -eq 2 ] || err "grub.cfg has $# configfile lines, not 2"
-case $d in 0) dl=${{1:-}} ;; 1) dl=${{2:-}} ;; *) dl=; err "grub.cfg has no set default=0 or 1${{d:+ (it has default=$d)}}" ;; esac
+case $d in 0) dl=${1:-} ;; 1) dl=${2:-} ;; *) dl=; err "grub.cfg has no set default=0 or 1${d:+ (it has default=$d)}" ;; esac
 [ -z "$dl" ] || [ "$dl" = "$want" ] || err "grub.cfg's default entry ($d) leads to $dl, the dump's to $want (a backup taken across an upgrade's grub.cfg swap?)"
-for r in $(awk '$1 == "set" && $2 ~ /^root=\(lvm\// {{ sub(/^root=/, "", $2); print $2 }}' "$g"); do
+for r in $(awk '$1 == "set" && $2 ~ /^root=\(lvm\// { sub(/^root=/, "", $2); print $2 }' "$g"); do
   [ "$r" = "(lvm/$ilv)" ] || err "grub.cfg sets root=$r, not (lvm/$ilv), the init LV"
 done
-chk() {{
+"#;
+
+/// `chk LABEL EMPTY UUID MAPPER VG_LV`, a `RootWant` (EMPTY: 1 or 0): the
+/// root's init/LABEL/abroot.cfg is there unless the dump found the root
+/// empty.  In it, the first `linux` line with a kernel in /LABEL/ and the
+/// first `initrd` after it name files in init/LABEL/, its root= is that
+/// root's own filesystem (UUID=, /dev/mapper/ or /dev/VG/LV), and the last
+/// `search` before it in its block, if it is by UUID (`--fs-uuid`, `-u`),
+/// names the init LV's filesystem: the lines
+/// `crate::abroot::parse_abroot_cfg` reads.
+const CHECK_ROOT: &str = r#"chk() {
   L=$1; c=$t/boot/init/$L/abroot.cfg
   if [ ! -f "$c" ]; then
     if [ "$2" = 1 ]; then
@@ -138,16 +165,16 @@ chk() {{
   # (an upgrade's abroot.cfg is a whole generated GRUB config: its
   # 00_header can search for the font's filesystem first).
   v=$(awk -v L="$L" '
-    $1 == "menuentry" || $1 == "submenu" || $1 == "}}" {{ s = "" }}
-    $1 == "search" {{ s = ""; for (j = 2; j < NF; j++) if ($j == "--fs-uuid" || $j == "-u") s = $NF }}
-    k == "" && $1 == "linux" {{ p = $2; sub(/^\([^)]*\)/, "", p); if (index(p, "/" L "/") == 1) {{ k = $2; u = s; for (j = 3; j <= NF; j++) if ($j ~ /^root=/) {{ r = $j; sub(/^root=/, "", r); break }} }}; next }}
-    k != "" && i == "" && $1 == "initrd" {{ i = $2 }}
-    END {{ print k; print i; print r; print u }}' "$c")
+    $1 == "menuentry" || $1 == "submenu" || $1 == "}" { s = "" }
+    $1 == "search" { s = ""; for (j = 2; j < NF; j++) if ($j == "--fs-uuid" || $j == "-u") s = $NF }
+    k == "" && $1 == "linux" { p = $2; sub(/^\([^)]*\)/, "", p); if (index(p, "/" L "/") == 1) { k = $2; u = s; for (j = 3; j <= NF; j++) if ($j ~ /^root=/) { r = $j; sub(/^root=/, "", r); break } }; next }
+    k != "" && i == "" && $1 == "initrd" { i = $2 }
+    END { print k; print i; print r; print u }' "$c")
   k=$(printf '%s\n' "$v" | sed -n 1p); i=$(printf '%s\n' "$v" | sed -n 2p); r=$(printf '%s\n' "$v" | sed -n 3p); u=$(printf '%s\n' "$v" | sed -n 4p)
-  [ -n "$k" ] || {{ err "$L: abroot.cfg has no linux line with a kernel in init/$L/"; return 0; }}
+  [ -n "$k" ] || { err "$L: abroot.cfg has no linux line with a kernel in init/$L/"; return 0; }
   [ -n "$i" ] || err "$L: abroot.cfg has no initrd line after its linux line"
   for p in $k $i; do
-    f=${{p#\(*\)}}
+    f=${p#\(*\)}
     case $f in "/$L/"*) [ -f "$t/boot/init$f" ] || err "$L: abroot.cfg's $p isn't on the restored init LV" ;; *) err "$L: abroot.cfg's $p isn't in init/$L/" ;; esac
   done
   case $r in
@@ -156,16 +183,13 @@ chk() {{
     *) err "$L: abroot.cfg's root=$r isn't $L's filesystem (UUID=$3, /dev/mapper/$4 or $5)" ;;
   esac
   [ -z "$u" ] || [ "$u" = "$iuuid" ] || err "$L: abroot.cfg searches for the filesystem $u, not the init LV's ($iuuid)"
-}}
-{chk}[ -z "$errs" ] || {{ printf %s "$errs" >&2; echo "abroot: $nbad mismatches between grub.cfg, the init LV and the roots in the restored tree (a backup taken across an upgrade?)" >&2; exit 1; }}
-echo "abroot: grub.cfg boots $dl by default; each root's abroot.cfg leads to its kernel, initramfs and filesystem"
-"#,
-        t = q(t),
-        want = q(default_label),
-        ilv = q(init_lv),
-        iuuid = q(init_uuid),
-    )
 }
+"#;
+
+/// The errors and their count, or what was found right.
+const CHECK_VERDICT: &str = r#"[ -z "$errs" ] || { printf %s "$errs" >&2; echo "abroot: $nbad mismatches between grub.cfg, the init LV and the roots in the restored tree (a backup taken across an upgrade?)" >&2; exit 1; }
+echo "abroot: grub.cfg boots $dl by default; each root's abroot.cfg leads to its kernel, initramfs and filesystem"
+"#;
 
 impl Builder<'_> {
     /// The mounts `ABRoot`'s tree adds to fstab's (HAVE, the mount points

@@ -153,6 +153,16 @@ fn views(deployment: &Deployment, tree: &Tree<'_>) -> Vec<View> {
         .collect()
 }
 
+/// What a path under a view comes to.
+enum Found {
+    /// The file, by its path on the stick.
+    File(String),
+    /// A link on the way: the path from the installed system's root that it
+    /// leads to, the names after it included.
+    Link(String),
+    Nothing,
+}
+
 impl Opener<'_> {
     /// REL (from the installed system's root) through `State::view`: None
     /// where no view covers it, Some(None) where a view does and has no such
@@ -161,67 +171,77 @@ impl Opener<'_> {
     /// xattr isn't read here): what is asked for are os-release, crypttab
     /// and the like, whose directories no layer replaces.
     pub(super) fn view_path(&self, rel: &str) -> Option<Option<String>> {
+        // autorewritten
+        let view_at = |at: &str| self.state.view.iter().find(|view| view.at == at);
         let mut rel = rel.to_string();
-        'link: for _ in 0..16 {
+        // Links may go in circles.
+        for _ in 0..16 {
             let parts: Vec<&str> = rel
                 .split('/')
                 .filter(|c| !c.is_empty() && *c != ".")
                 .collect();
-            let (first, rest) = parts.split_first()?;
-            let v = self.state.view.iter().find(|v| v.at == *first)?;
-            'layer: for dir in &v.dirs {
-                let mut p = format!("{}/{dir}", self.o.altroot);
-                for (i, c) in rest.iter().enumerate() {
-                    p.push('/');
-                    p.push_str(c);
-                    if let Some(t) = self.h.readlink(&p) {
-                        let mut to = join_link(&parts[..=i], &t);
-                        for c in &rest[i + 1..] {
-                            to.push('/');
-                            to.push_str(c);
-                        }
-                        // A link out of the views (none of deepin's):
-                        // followed in the tree itself.
-                        let top = to.split('/').next().unwrap_or_default();
-                        if !self.state.view.iter().any(|v| v.at == top) {
-                            return Some(self.in_root(&self.o.altroot, &to));
-                        }
-                        rel = to;
-                        continue 'link;
+            let mut layers = view_at(parts.first()?)?.dirs.iter();
+            let found = layers.find_map(|dir| self.in_layer(dir, &parts));
+            match found.unwrap_or(Found::Nothing) {
+                Found::File(path) => return Some(Some(path)),
+                Found::Nothing => return Some(None),
+                Found::Link(to) => {
+                    // A link out of the views (none of deepin's): followed in
+                    // the tree itself.
+                    if view_at(to.split('/').next().unwrap_or_default()).is_none() {
+                        return Some(self.in_root(&self.o.altroot, &to));
                     }
-                    if !self.h.lexists(&p) {
-                        continue 'layer;
-                    }
-                    if i + 1 < rest.len() && !self.h.is_real_dir(&p) {
-                        return Some(None);
-                    }
+                    rel = to;
                 }
-                return Some(Some(p));
             }
-            return Some(None);
         }
         Some(None)
+    }
+
+    /// The path PARTS, whose first is the view's, in DIR, one of its layers;
+    /// None where this layer doesn't have it, and one below it may.
+    fn in_layer(&self, dir: &str, parts: &[&str]) -> Option<Found> {
+        // autorewritten
+        let mut file = format!("{}/{dir}", self.o.altroot);
+        for (i, name) in parts.iter().enumerate().skip(1) {
+            file.push('/');
+            file.push_str(name);
+            let rest = &parts[i + 1..];
+            if let Some(target) = self.h.readlink(&file) {
+                let mut to = join_link(&parts[..i], &target);
+                for name in rest {
+                    to.push('/');
+                    to.push_str(name);
+                }
+                return Some(Found::Link(to));
+            }
+            if !self.h.lexists(&file) {
+                return None;
+            }
+            // What is no directory hides the lower layers' directory.
+            if !rest.is_empty() && !self.h.is_real_dir(&file) {
+                return Some(Found::Nothing);
+            }
+        }
+        Some(Found::File(file))
     }
 }
 
 /// A link's target T, from the directory DIR it is in, as a path from the
 /// root without `.` or `..`.
 fn join_link(dir: &[&str], t: &str) -> String {
-    let mut out: Vec<&str> = if t.starts_with('/') {
-        Vec::new()
-    } else {
-        dir.to_vec()
-    };
-    for c in t.split('/') {
-        match c {
+    // autorewritten
+    let from_root = t.starts_with('/');
+    let mut path = if from_root { Vec::new() } else { dir.to_vec() };
+    for name in t.split('/') {
+        match name {
             "" | "." => {}
-            ".." => {
-                out.pop();
-            }
-            c => out.push(c),
+            // The root's own .. is the root.
+            ".." => drop(path.pop()),
+            _ => path.push(name),
         }
     }
-    out.join("/")
+    path.join("/")
 }
 
 #[cfg(test)]

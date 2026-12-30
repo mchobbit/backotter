@@ -33,10 +33,9 @@ use super::commands::{Builder, Cmd, restorable_key_file};
 use crate::json::Value;
 
 /// `sh -c UGRD_ONE_IMAGE sh K IMAGE`: IMAGE remade by ugrd for kernel K.
-/// ugrd writes `.bko-holt-ugrd-K` in IMAGE's directory, which gets IMAGE's
-/// mode and owner (ugrd's own stay where IMAGE is a symlink or missing) and
-/// is moved over it.  When a step fails, or ugrd's file is empty, that file
-/// is removed, IMAGE stays, and the script fails.
+/// ugrd writes `.bko-holt-ugrd-K` in IMAGE's directory, which is moved over
+/// IMAGE.  When a step fails, or ugrd's file is empty, IMAGE stays as it was,
+/// and the script fails.  An IMAGE that is a symlink is replaced by a file.
 ///
 /// ugrd builds in `$TMPDIR/initramfs_build` (its `tmpdir`, /tmp by default)
 /// and leaves that there, with a copy of every key file it puts in the image.
@@ -45,19 +44,39 @@ use crate::json::Value;
 /// restored tree.  TMPDIR wins over config.toml's `tmpdir` (ugrd's
 /// get_tmpdir runs after the config is read); with an absolute `build_dir`
 /// there, ugrd builds in that, as the source's did.
+///
+/// TMPDIR and ugrd's file go on every exit: by an EXIT trap, and by HUP's,
+/// INT's and TERM's own (129, 130 and 143), as dash runs no EXIT trap on a
+/// fatal signal.  Those call the clean-up themselves and don't just exit: a
+/// second signal (a hang-up sends two) that came between that exit and the
+/// EXIT trap's first command would end the script with nothing cleaned up.
+/// The clean-up ignores the three from its start; if it fails, so does the
+/// script.  A SIGKILL (bko-holt's, `TERM_GRACE` after a stop that ugrd
+/// outlasts) or a power cut runs no trap: a run again first removes what the
+/// last one left, in /tmp only directories (not symlinks) by TMPDIR's name
+/// that belong to whoever runs it.
+///
+/// ugrd's file gets IMAGE's mode and owner before the move; ugrd's own stay
+/// where it replaces no regular file.
 pub(crate) const UGRD_ONE_IMAGE: &str = concat!(
+    "k=$1; i=$2; ",
     // n: ugrd's file, beside the restored one, so that mv only renames it.
-    r#"k=$1; i=$2; n="${i%/*}/.bko-holt-ugrd-$k"; rm -f "$n" || exit; "#,
+    r#"n="${i%/*}/.bko-holt-ugrd-$k"; "#,
+    // The clean-up.  d: TMPDIR, once there is one.
+    r#"u() { trap '' HUP INT TERM; rm -rf "$n" ${d:+"$d"} || [ "$1" -ne 0 ] || exit 1; exit "$1"; }; "#,
+    r#"d=; trap 'u $?' EXIT; trap 'u 129' HUP; trap 'u 130' INT; trap 'u 143' TERM; "#,
+    // What a killed run left.
+    r#"rm -f "$n" || exit; "#,
+    r#"for l in /tmp/.bko-holt-ugrd.*; do if [ -d "$l" ] && [ ! -h "$l" ] && [ -O "$l" ]; then "#,
+    r#"rm -rf "$l" || exit; fi; done; "#,
+    r#"d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; "#,
+    r#"TMPDIR="$d" ugrd --no-rotate --kver "$k" "$n" || exit; "#,
+    r#"[ -s "$n" ] || { echo "ugrd made no image at $n" >&2; exit 1; }; "#,
     // o: IMAGE's "MODE UID:GID".
     r#"o=; if [ -f "$i" ] && [ ! -h "$i" ]; then o=$(stat -c '%a %u:%g' "$i") || exit; fi; "#,
-    r#"d=$(mktemp -d /tmp/.bko-holt-ugrd.XXXXXX) || exit; "#,
-    r#"TMPDIR="$d" ugrd --no-rotate --kver "$k" "$n"; s=$?; rm -rf "$d"; "#,
-    r#"if [ "$s" -eq 0 ] && [ ! -s "$n" ]; then echo "ugrd made no image at $n" >&2; s=1; fi; "#,
     // The owner first: chown can clear bits of the mode.
-    r#"if [ "$s" -eq 0 ] && [ -n "$o" ]; then "#,
-    r#"{ chown "${o#* }" "$n" && chmod "${o%% *}" "$n"; } || s=$?; fi; "#,
-    r#"if [ "$s" -eq 0 ]; then mv -f "$n" "$i" || s=$?; fi; "#,
-    r#"[ "$s" -eq 0 ] || rm -f "$n"; exit "$s""#,
+    r#"if [ -n "$o" ]; then chown "${o#* }" "$n" && chmod "${o%% *}" "$n" || exit; fi; "#,
+    r#"mv -f "$n" "$i" || exit"#,
 );
 
 /// The text at key `k` of the dump's object `v`.
@@ -176,9 +195,10 @@ mod tests {
     use crate::load::target::Mapping;
     use crate::load::{Parsed, Stage, parse_args};
     use crate::testutil::{TempDir, executable};
+    use std::io::{BufRead, BufReader, Read};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::path::PathBuf;
-    use std::process::{Command, Output};
+    use std::process::{Command, ExitStatus, Output, Stdio};
 
     const TARGET: &str = "/mnt/t";
 
@@ -395,7 +415,7 @@ mod tests {
     // ---- the script
 
     /// Stand-ins for the programs of `UGRD_ONE_IMAGE`, in a folder with a
-    /// `the boot` for the images.
+    /// `the boot` for the images and a `tmp` in place of the script's /tmp.
     struct Bench {
         dir: TempDir,
     }
@@ -406,25 +426,34 @@ mod tests {
 
     impl Bench {
         /// Each does what the real one does and notes its call in `log`, but
-        /// the call that `$FAIL` names (`rm:1`, the first rm) fails.  ugrd
-        /// leaves a build with a key file in its `$TMPDIR`, notes that in
-        /// `tmpdirs`, and then runs `$UGRD`, with the file to write as `$n`.
+        /// their `$FAIL`th call in all fails instead.  ugrd leaves a build
+        /// with a key file in its `$TMPDIR`, notes that in `tmpdirs`, and then
+        /// runs `$UGRD`, with the file to write as `$n`.  For `stopped`, the
+        /// `$STOP`th call says so when it is done and waits.
         fn new() -> Self {
             // autorewritten
             const STAND_IN: &str = r#"#!/bin/sh
                 top=${0%/*}/..; name=${0##*/}; echo "$name $*" >>"$top/log"; PATH=/usr/bin:/bin
-                [ "$FAIL" != "$name:$(grep -c "^$name " "$top/log")" ] || exit 9
-                [ "$name" = ugrd ] || exec "$name" "$@"
-                echo "$(stat -c %a "$TMPDIR") $TMPDIR" >>"$top/tmpdirs"
-                mkdir -p "$TMPDIR/initramfs_build/etc" && echo secret >"$TMPDIR/initramfs_build/etc/root.key"
-                n=$4; umask 077; eval "$UGRD""#;
+                c=0; while read -r _; do c=$((c + 1)); done <"$top/log"
+                stop() { [ "$1" != "$STOP" ] || { echo stopped >&2; read -r _; exit "${s:-1}"; }; }
+                [ "$c" != 1 ] || stop 0; [ "$FAIL" != "$c" ] || exit 9
+                if [ "$name" = ugrd ]; then
+                    echo "$(stat -c %a "$TMPDIR") $TMPDIR" >>"$top/tmpdirs"
+                    mkdir -p "$TMPDIR/initramfs_build/etc" && echo secret >"$TMPDIR/initramfs_build/etc/root.key"
+                    n=$4; (umask 077; eval "$UGRD")
+                else "$name" "$@"; fi
+                s=$?; stop "$c"; exit "$s""#;
             let dir = TempDir::new("load-ugrd");
             let bin = dir.path().join("bin");
-            std::fs::create_dir(&bin).unwrap();
-            std::fs::create_dir(dir.path().join("the boot")).unwrap();
+            for d in ["bin", "the boot", "tmp"] {
+                std::fs::create_dir(dir.path().join(d)).unwrap();
+            }
             std::fs::write(bin.join("stand-in"), STAND_IN).unwrap();
             executable(bin.join("stand-in"));
-            for tool in ["chmod", "chown", "mktemp", "mv", "rm", "stat", "ugrd"] {
+            let tools = [
+                "chmod", "chown", "cp", "mktemp", "mv", "readlink", "rm", "stat", "ugrd",
+            ];
+            for tool in tools {
                 symlink("stand-in", bin.join(tool)).unwrap();
             }
             Self { dir }
@@ -444,15 +473,37 @@ mod tests {
         }
 
         /// The script for kernel 6.1 and `i.img`.
-        fn run(&self, ugrd: &str, fail: &str) -> Ran {
-            // autorewritten
-            let path = format!("{}/bin:/usr/bin:/bin", self.dir.path().display());
-            let Output { status, stderr, .. } = Command::new("sh")
-                .args(["-c", UGRD_ONE_IMAGE, "sh", "6.1"])
+        fn command(&self, ugrd: &str) -> Command {
+            let _ = std::fs::remove_file(self.dir.path().join("log"));
+            let dir = self.dir.path().to_str().unwrap();
+            // The script has no quotes around it.
+            assert!(!dir.contains(' '), "{dir}");
+            let name = "/tmp/.bko-holt-ugrd.";
+            assert!(UGRD_ONE_IMAGE.contains(name));
+            let script = UGRD_ONE_IMAGE.replace(name, &format!("{dir}{name}"));
+            // A cargo under nohup would hand its ignored HUP on.
+            let mut sh = Command::new("env");
+            sh.args(["--default-signal=HUP,INT,TERM", "sh", "-c", &script])
+                .args(["sh", "6.1"])
                 .arg(self.boot("i.img"))
-                .envs([("PATH", path.as_str()), ("UGRD", ugrd), ("FAIL", fail)])
-                .output()
-                .unwrap();
+                .env("PATH", format!("{dir}/bin:/usr/bin:/bin"))
+                .env("UGRD", ugrd);
+            sh
+        }
+
+        fn run(&self, ugrd: &str) -> Ran {
+            self.run_failing(ugrd, 0)
+        }
+
+        /// `run`, in which the stand-ins' call `fail` fails.
+        fn run_failing(&self, ugrd: &str, fail: usize) -> Ran {
+            let out = self.command(ugrd).env("FAIL", fail.to_string()).output();
+            let Output { status, stderr, .. } = out.unwrap();
+            let said = String::from_utf8(stderr).unwrap();
+            (status.code().unwrap(), said, self.images())
+        }
+
+        fn images(&self) -> Vec<String> {
             let left = std::fs::read_dir(self.boot("")).unwrap().map(|entry| {
                 let path = entry.unwrap().path();
                 let name = path.file_name().unwrap().display();
@@ -467,8 +518,50 @@ mod tests {
             });
             let mut left: Vec<String> = left.collect();
             left.sort();
-            let said = String::from_utf8(stderr).unwrap();
-            (status.code().unwrap(), said, left)
+            left
+        }
+
+        /// The names in the script's /tmp.
+        fn tmp(&self) -> Vec<String> {
+            let names = std::fs::read_dir(self.dir.path().join("tmp")).unwrap();
+            let mut names: Vec<String> = names
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// The script gets `signals` while the stand-ins' call `stop` waits,
+        /// done (0: the first, before it does anything): how it ended.  None
+        /// if there was no such call.
+        fn stopped(&self, stop: usize, signals: &[&str]) -> Option<ExitStatus> {
+            let mut sh = self
+                .command(WRITES)
+                .env("STOP", stop.to_string())
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stderr = BufReader::new(sh.stderr.take().unwrap());
+            let mut said = String::new();
+            stderr.read_line(&mut said).unwrap();
+            let stopped = said == "stopped\n";
+            if stopped {
+                let sent = Command::new("sh")
+                    .args([
+                        "-c",
+                        r#"p=$1; shift; for s; do kill -s "$s" "$p" || exit; done"#,
+                    ])
+                    .args(["sh", &sh.id().to_string()])
+                    .args(signals)
+                    .status();
+                assert!(sent.unwrap().success());
+            }
+            // This closes its stdin, for which the stand-in waits.
+            let ended = sh.wait().unwrap();
+            // To the end: until the stand-in is gone too.
+            stderr.read_to_string(&mut said).unwrap();
+            stopped.then_some(ended)
         }
 
         fn lines(&self, file: &str) -> Vec<String> {
@@ -476,7 +569,8 @@ mod tests {
             text.lines().map(str::to_string).collect()
         }
 
-        /// The calls so far, the image's folder as B, ugrd's TMPDIR as TMP.
+        /// The last run's calls, the image's folder as B, ugrd's TMPDIR as
+        /// TMP.
         fn calls(&self) -> Vec<String> {
             // autorewritten
             let boot = self.dir.path().join("the boot").display().to_string();
@@ -501,83 +595,92 @@ mod tests {
         // autorewritten
         let b = Bench::with_image();
         let image = b.boot("i.img").metadata().unwrap();
-        let ran = b.run(WRITES, "");
+        let ran = b.run(WRITES);
         assert_eq!(ran, (0, String::new(), texts(&["i.img 640: new"])));
         let owner = format!("{}:{}", image.uid(), image.gid());
         let n = "B/.bko-holt-ugrd-6.1";
+        let tmp = b.dir.path().join("tmp").display().to_string();
         let calls = [
             format!("rm -f {n}"),
-            "stat -c %a %u:%g B/i.img".into(),
-            "mktemp -d /tmp/.bko-holt-ugrd.XXXXXX".into(),
+            format!("mktemp -d {tmp}/.bko-holt-ugrd.XXXXXX"),
             format!("ugrd --no-rotate --kver 6.1 {n}"),
-            "rm -rf TMP".into(),
+            "stat -c %a %u:%g B/i.img".into(),
             format!("chown {owner} {n}"),
             format!("chmod 640 {n}"),
             format!("mv -f {n} B/i.img"),
+            format!("rm -rf {n} TMP"),
         ];
         assert_eq!(b.calls(), calls);
     }
 
-    /// Whatever fails, its status is the script's, the old image stays the
-    /// same file, and no part of a new one is left.
+    /// When ugrd fails, or makes no image, its status or 1 is the script's,
+    /// the old image stays the same file, and no part of a new one is left.
     #[test]
     fn one_image_kept_on_failure() {
         // autorewritten
-        const NEW: &str = ".bko-holt-ugrd-6.1";
-        for (ugrd, fail, status, ugrd_ran) in [
-            (WRITES, "rm:1", 9, false),
-            (WRITES, "stat:1", 9, false),
-            (WRITES, "mktemp:1", 9, false),
-            ("exit 3", "", 3, true),
-            (r#"printf part >"$n"; exit 4"#, "", 4, true),
-            ("", "", 1, true),
-            (r#": >"$n""#, "", 1, true),
-            (WRITES, "chown:1", 9, true),
-            (WRITES, "chmod:1", 9, true),
-            (WRITES, "mv:1", 9, true),
+        for (ugrd, status) in [
+            ("exit 3", 3),
+            (r#"printf part >"$n"; exit 4"#, 4),
+            ("", 1),
+            (r#": >"$n""#, 1),
         ] {
             let b = Bench::with_image();
-            symlink("earlier", b.boot(NEW)).unwrap();
+            let new = b.boot(".bko-holt-ugrd-6.1");
+            symlink("earlier", &new).unwrap();
             let inode = || b.boot("i.img").metadata().unwrap().ino();
             let old = inode();
-            let mut left = vec!["i.img 640: old"];
-            if fail == "rm:1" {
-                left.insert(0, ".bko-holt-ugrd-6.1 -> earlier");
-            }
             let said = if status == 1 {
-                format!("ugrd made no image at {}\n", b.boot(NEW).display())
+                format!("ugrd made no image at {}\n", new.display())
             } else {
                 String::new()
             };
-            let ran = b.run(ugrd, fail);
-            assert_eq!(ran, (status, said, texts(&left)), "{ugrd} {fail}");
-            assert_eq!(inode(), old, "{ugrd} {fail}");
-            assert_eq!(
-                b.lines("tmpdirs").len(),
-                usize::from(ugrd_ran),
-                "{ugrd} {fail}"
-            );
+            let want = (status, said, texts(&["i.img 640: old"]));
+            assert_eq!(b.run(ugrd), want, "{ugrd}");
+            assert_eq!(inode(), old, "{ugrd}");
+            assert_eq!(b.tmp(), [""; 0], "{ugrd}");
         }
     }
 
-    /// Without a restored image of its own to go by, the new one is as ugrd
-    /// made it.
+    /// Whichever command fails, the script does, with the old image or the
+    /// whole new one in place, and run again it remakes the image and leaves
+    /// nothing.
     #[test]
-    fn one_image_missing_or_a_link() {
-        // autorewritten
-        let missing = Bench::new();
-        let link = Bench::with_image();
-        std::fs::rename(link.boot("i.img"), link.boot("real")).unwrap();
-        symlink("real", link.boot("i.img")).unwrap();
-        let made = "i.img 600: new";
-        for (b, left) in [(missing, vec![made]), (link, vec![made, "real 640: old"])] {
-            assert_eq!(b.run(WRITES, ""), (0, String::new(), texts(&left)));
-            let names = b.lines("log").into_iter();
-            let names: Vec<String> = names
-                .map(|call| call.split(' ').next().unwrap().into())
-                .collect();
-            assert_eq!(names, ["rm", "mktemp", "ugrd", "rm", "mv"]);
+    fn one_image_any_command_fails() {
+        for fail in 1.. {
+            let b = Bench::with_image();
+            let (status, _, left) = b.run_failing(WRITES, fail);
+            let calls = b.calls();
+            if calls.len() < fail {
+                assert!(fail > 5, "{calls:#?}");
+                break;
+            }
+            // Only the clean-up after all the rest comes after the mv.
+            let moved = calls[..fail - 1].iter().any(|call| call.starts_with("mv "));
+            let image = if moved {
+                "i.img 640: new"
+            } else {
+                "i.img 640: old"
+            };
+            assert_eq!(left, [image], "{calls:#?}");
+            assert_eq!(status, if moved { 1 } else { 9 }, "{calls:#?}");
+            assert!(moved || b.tmp().is_empty(), "{calls:#?}");
+            let again = (0, String::new(), texts(&["i.img 640: new"]));
+            assert_eq!(b.run(WRITES), again, "{calls:#?}");
+            assert_eq!(b.tmp(), [""; 0], "{calls:#?}");
         }
+    }
+
+    /// Without a restored image to go by, the new one is as ugrd made it.
+    #[test]
+    fn one_image_missing() {
+        let b = Bench::new();
+        let made = (0, String::new(), texts(&["i.img 600: new"]));
+        assert_eq!(b.run(WRITES), made);
+        let calls = b.lines("log").into_iter();
+        let names: Vec<String> = calls
+            .map(|call| call.split(' ').next().unwrap().into())
+            .collect();
+        assert_eq!(names, ["rm", "mktemp", "ugrd", "mv", "rm"]);
     }
 
     /// ugrd builds in a new private directory each time, which is gone
@@ -587,16 +690,99 @@ mod tests {
         // autorewritten
         let b = Bench::with_image();
         for ugrd in [WRITES, "exit 3", ""] {
-            b.run(ugrd, "");
+            b.run(ugrd);
+            assert_eq!(b.tmp(), [""; 0], "{ugrd}");
         }
         let mut dirs = b.lines("tmpdirs");
+        let tmp = b
+            .dir
+            .path()
+            .join("tmp/.bko-holt-ugrd.")
+            .display()
+            .to_string();
         for line in &dirs {
             let dir = line.strip_prefix("700 ").expect(line);
-            assert!(dir.starts_with("/tmp/.bko-holt-ugrd."), "{line}");
-            assert!(!std::path::Path::new(dir).exists(), "{line}");
+            assert!(dir.starts_with(&tmp), "{line}");
         }
         dirs.sort();
         dirs.dedup();
         assert_eq!(dirs.len(), 3, "{dirs:?}");
+    }
+
+    /// HUP, INT and TERM, and two of them at once: once ugrd is done, or
+    /// whichever command runs, the script ends with nothing of it left, the old
+    /// image or the whole new one in place.
+    #[test]
+    fn one_image_signalled_anywhere() {
+        for (signals, statuses) in [
+            (&["HUP"][..], &[129][..]),
+            (&["INT"], &[130]),
+            (&["TERM"], &[143]),
+            (&["HUP", "TERM"], &[129, 143]),
+            (&["TERM", "INT"], &[143, 130]),
+        ] {
+            for stop in 0.. {
+                let b = Bench::with_image();
+                let Some(ended) = b.stopped(stop, signals) else {
+                    assert!(stop > 5);
+                    break;
+                };
+                let calls = b.calls();
+                // The clean-up, the last call, ignores the signal.
+                let ignored = stop == calls.len();
+                let want = if ignored { &[0][..] } else { statuses };
+                let status = ended.code().unwrap();
+                assert!(want.contains(&status), "{status} {signals:?} {calls:#?}");
+                let moved = calls.iter().any(|call| call.starts_with("mv "));
+                let image = if moved {
+                    "i.img 640: new"
+                } else {
+                    "i.img 640: old"
+                };
+                assert_eq!(b.images(), [image], "{signals:?} {calls:#?}");
+                assert_eq!(b.tmp(), [""; 0], "{signals:?} {calls:#?}");
+            }
+        }
+    }
+
+    /// Killed (kill -9, a power cut) after any command, or before the first,
+    /// it is run again: what the first run left goes, and nothing else by its
+    /// name in /tmp.
+    #[test]
+    fn one_image_killed_anywhere() {
+        for stop in 0.. {
+            let b = Bench::with_image();
+            let tmp = b.dir.path().join("tmp");
+            std::fs::create_dir(tmp.join("kept")).unwrap();
+            std::fs::write(tmp.join("kept/key"), "x").unwrap();
+            std::fs::write(tmp.join(".bko-holt-ugrd.file"), "x").unwrap();
+            symlink("kept", tmp.join(".bko-holt-ugrd.link")).unwrap();
+            let others = b.tmp();
+            if b.stopped(stop, &["KILL"]).is_none() {
+                assert!(stop > 5);
+                break;
+            }
+            let calls = b.calls();
+            let images = b.images();
+            let whole = ["i.img 640: old", "i.img 640: new"];
+            assert!(
+                whole.contains(&images.last().unwrap().as_str()),
+                "{images:?}"
+            );
+            let again = (0, String::new(), texts(&["i.img 640: new"]));
+            assert_eq!(b.run(WRITES), again, "{calls:#?}");
+            assert_eq!(b.tmp(), others, "{calls:#?}");
+            assert!(tmp.join("kept/key").exists(), "{calls:#?}");
+        }
+    }
+
+    /// An image that is a symlink is replaced by ugrd's file.
+    #[test]
+    fn one_image_a_link() {
+        let b = Bench::with_image();
+        std::fs::rename(b.boot("i.img"), b.boot("real")).unwrap();
+        symlink("real", b.boot("i.img")).unwrap();
+        let made = texts(&["i.img 600: new", "real 640: old"]);
+        assert_eq!(b.run(WRITES), (0, String::new(), made));
     }
 }
